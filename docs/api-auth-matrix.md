@@ -3,7 +3,7 @@
 > 根据 app.js 的挂载及其引用的路由注册函数生成；不猜测文件名对应的路径。
 > 仅列出显式 HTTP 方法注册和可静态识别的鉴权。未标出守卫不代表匿名可访问；路由内部、动态中间件及对象权限靠行为测试验证。
 
-共 238 条显式路由。
+共 242 条显式路由。
 
 | 方法 | 路径 | 可识别的守卫 | 源文件 |
 | --- | --- | --- | --- |
@@ -16,6 +16,8 @@
 | GET | `/api/ai/news/jobs/:jobId/references` | 权限 ai.generate | `apps/server/routes/ai_news.js` |
 | POST | `/api/ai/news/jobs/:jobId/retry` | 权限 ai.generate | `apps/server/routes/ai_news.js` |
 | POST | `/api/ai/news/preview` | 权限 ai.generate | `apps/server/routes/ai_news.js` |
+| GET | `/api/ai/news/recoverable-drafts` | 权限 ai.generate | `apps/server/routes/ai_news.js` |
+| DELETE | `/api/ai/news/recoverable-drafts/:batchId` | 权限 ai.generate | `apps/server/routes/ai_news.js` |
 | POST | `/api/ai/news/render-preview` | 权限 ai.generate | `apps/server/routes/ai_news.js` |
 | POST | `/api/ai/news/rewrite` | 权限 ai.generate | `apps/server/routes/news_paragraphs.js` |
 | GET | `/api/ai/news/rewrites/:clientRequestId` | 权限 ai.generate | `apps/server/routes/news_paragraphs.js` |
@@ -158,6 +160,8 @@
 | GET | `/api/users/:id/idp-profiles` | 登录 | `apps/server/routes/users.js` |
 | PATCH | `/api/users/:id/role` | 登录、权限 users.manage_roles | `apps/server/routes/users.js` |
 | GET | `/api/users/access` | 未由静态检查确认 | `apps/server/lib/user_access_admin.js` |
+| POST | `/api/users/access/units` | 未由静态检查确认 | `apps/server/lib/user_access_admin.js` |
+| PATCH | `/api/users/access/units/:unitId` | 未由静态检查确认 | `apps/server/lib/user_access_admin.js` |
 | GET | `/api/users/all` | 登录、权限 users.view_all | `apps/server/routes/users.js` |
 | GET | `/api/users/duplicates` | 登录 | `apps/server/routes/users.js` |
 | POST | `/api/users/email-code` | 未由静态检查确认 | `apps/server/routes/users.js` |

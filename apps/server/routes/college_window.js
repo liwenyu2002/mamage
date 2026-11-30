@@ -13,6 +13,7 @@ const { buildMediaUrl } = require('../lib/media_access');
 const { editableSourceUrl } = require('../lib/photo_tone/artifacts.cjs');
 const storage = require('../lib/cos_storage');
 const repository = require('../lib/queries/college_window');
+const { findUserWithPermission } = require('../lib/queries/users');
 const media = require('../lib/college_window_media');
 const { canManage, consumerAllowed, readConfig, publicationText, reviewDigest, selectRequest,
   id, UUID, DIGEST, WindowError, MAX_PUBLISH, MAX_BATCH, ORIGINAL_MODE, PUBLIC_IMAGE_PATH } = require('../lib/college_window_policy');
@@ -109,9 +110,7 @@ function createCollegeWindow({
   }
 
   async function insertOriginals(conn, ids, workspaceAtCommit, { contentFilter, reviews } = {}) {
-    const [units] = await conn.query('SELECT id FROM organization_units WHERE id = ? AND organization_id = ? AND archived_at IS NULL FOR UPDATE',
-      [config.unitId, config.orgId]);
-    if (!units.length) throw changed();
+    if (!await repo.lockSourceUnit(config, conn)) throw changed();
     const current = await workspaceAtCommit(conn);
     if (!canManage(config, current)) throw changed();
     const fresh = await repo.readSources(config, current, ids, conn, { lock: true, contentFilter });
@@ -129,9 +128,7 @@ function createCollegeWindow({
   }
 
   async function batchWorkspace(job, connection) {
-    const [[user]] = await connection.query(`SELECT u.id, u.organization_id, u.role FROM users u
-      WHERE u.id = ? AND EXISTS (SELECT 1 FROM role_permissions rp WHERE rp.role = u.role AND rp.permission = 'photos.view')`,
-    [job.userId]);
+    const user = await findUserWithPermission(connection, { userId: job.userId, permission: 'photos.view' });
     if (!user || !config || (await accountState(job.userId, connection)).disabled) throw batchAccessChanged();
     let ws;
     try { ws = await workspaceFor({ user, get: name => name === 'x-mamage-unit-id' ? String(config.unitId) : undefined }, connection); }

@@ -21,12 +21,14 @@ async function main() {
   try {
     for (const width of [1440, 390, 320]) for (const canManage of [true, false]) {
       const context = await browser.newContext({ viewport: { width, height: width === 320 ? 520 : 900 } });
-      const errors = [], writes = [], unexpected = [];
+      const errors = [], writes = [], unexpected = [], unitWrites = [];
       const currentUser = { id: 1, name: '测试管理员', role: canManage ? 'superadmin' : 'admin', organization_id: 2,
         email: 'admin@example.invalid', workspaceEnabled: true, activeUnitId: 1, unitRole: 'manager', collegeAdmin: canManage,
         canManageUserAccess: canManage, permissions: ['projects.view', 'photos.view', ...(canManage ? ['users.manage_roles'] : [])], iamManaged: true, campusStudentNo: 'T001',
         facePermissions: { search: true, manage: true } };
       let rejectNext = false, rejectList = false, accessReads = 0;
+      const units = [{ id: 1, name: '测试小组' }, { id: 2, name: '第二小组' }, { id: 3, name: '学工与融媒体中心' },
+        { id: 4, name: '跨学科项目与科研组织管理小组' }];
       let teacher = { id: 3, name: '新教师', email: 'teacher@example.invalid', student_no: 'T003', role: 'visitor', iamLinked: true,
         memberships: [], collegeAdmin: false, viewOrganizationPhotos: false, facePermissions: { search: false, manage: false }, revision: 'a'.repeat(64) };
       const roots = [1, 2].map(id => ({ ...teacher, id, name: id === 1 ? '测试管理员' : '第二超管', role: 'superadmin', collegeAdmin: true, viewOrganizationPhotos: true }));
@@ -43,6 +45,20 @@ async function main() {
             teacher = { ...teacher, ...body, revision: 'b'.repeat(64) };
             return send({ ok: true, revision: teacher.revision });
           }
+          if (p.startsWith('/api/users/access/units') && ['POST', 'PATCH'].includes(req.method())) {
+            assert.ok(canManage, 'Ordinary managers must not submit organization changes');
+            const result = req.postDataJSON();
+            assert.equal(result.organizationId, 2);
+            const id = req.method() === 'POST' ? units.length + 1 : Number(p.split('/').at(-1));
+            unitWrites.push({ method: req.method(), id, ...result });
+            if (units.some(unit => unit.id !== id && unit.name === result.name)) {
+              return route.fulfill({ status: 409, json: { error: 'UNIT_NAME_EXISTS', message: '该学院已有同名组织' } });
+            }
+            const existing = units.find(unit => unit.id === id);
+            if (existing) existing.name = result.name;
+            else units.push({ id, name: result.name });
+            return route.fulfill({ status: req.method() === 'POST' ? 201 : 200, json: { id, ...result } });
+          }
           if (!['GET', 'HEAD', 'OPTIONS'].includes(req.method())) { unexpected.push(`${req.method()} ${p}`); return route.abort(); }
           if (p === '/api/users/me') return send(currentUser);
           if (p === '/api/users/all') return send({ users: [...roots, teacher] });
@@ -58,11 +74,11 @@ async function main() {
             const iamPending = ['待关联老师', teacher.email].includes(query)
               ? [{ name: '待关联老师', email: teacher.email, studentNo: 'T023', createdAt: '2026-11-18' }] : [];
             return send({ organizations: [{ id: 2, name: '测试学院' }], organizationId: 2,
-              units: [{ id: 1, name: '测试小组' }, { id: 2, name: '第二小组' }, { id: 3, name: '学工与融媒体中心' }, { id: 4, name: '跨学科项目与科研组织管理小组' }],
+              units, canManageUnits: true,
               users, iamPending, total: users.length, page: 1, pageSize: 50 });
           }
           if (p === '/api/workspaces') return send({ enabled: true, activeUnitId: 1, collegeAdmin: canManage,
-            units: [{ id: 1, name: '测试小组', role: 'manager' }], shareTargets: [] });
+            units: canManage ? units : units.slice(0, 1), shareTargets: [] });
           if (p === '/api/album-desktop') return send({ albums: [], groups: [], sharedAlbums: [], sharedFolders: [],
             preferences: { pins: [], colors: {} }, scope: { userId: 1, organizationId: 2, unitId: 1 }, workspaceRevision: 1, userRevision: 1 });
           if (p === '/api/projects/list') return send({ list: [], total: 0, hasMore: false });
@@ -77,6 +93,7 @@ async function main() {
         await page.getByText('姓名：', { exact: true }).waitFor();
         assert.equal(await page.getByRole('button', { name: '中转站', exact: true }).count(), 0);
         const panel = page.getByRole('region', { name: '用户与权限', exact: true });
+        const openUnits = panel.getByRole('button', { name: '组织管理', exact: true });
         if (canManage) {
           await panel.getByText('新教师', { exact: true }).waitFor();
           await panel.getByText('当前账号', { exact: true }).waitFor();
@@ -181,9 +198,54 @@ async function main() {
           await panel.getByText('仅看本人上传', { exact: true }).waitFor();
           assert.equal(teacher.viewOrganizationPhotos, false);
           assert.equal(teacher.facePermissions.search, true, 'Restricting photo scope does not erase a stored person grant');
+          await openUnits.click();
+          const manageUnits = page.getByRole('dialog', { name: '组织管理', exact: true });
+          await manageUnits.getByText('测试学院', { exact: true }).waitFor();
+          const name = manageUnits.getByRole('textbox', { name: '组织名称', exact: true });
+          await manageUnits.getByRole('button', { name: '新增组织', exact: true }).click();
+          assert.equal(await name.evaluate(node => node === document.activeElement), true);
+          await name.fill('   ');
+          assert.equal(await manageUnits.getByRole('button', { name: '创建组织', exact: true }).isDisabled(), true);
+          await name.fill('测试小组');
+          await name.press('Enter');
+          await manageUnits.getByRole('alert').getByText('该学院已有同名组织', { exact: true }).waitFor();
+          assert.equal(await name.inputValue(), '测试小组', 'A duplicate does not close the form');
+          await name.fill('  校园影像社  ');
+          await name.press('Enter');
+          await manageUnits.getByText('已新增「校园影像社」', { exact: true }).waitFor();
+          await manageUnits.getByRole('button', { name: '编辑「测试小组」的名称', exact: true }).click();
+          const saveName = manageUnits.getByRole('button', { name: '保存名称', exact: true });
+          assert.equal(await name.inputValue(), '测试小组');
+          assert.equal(await saveName.isDisabled(), true);
+          await name.fill('学生事务中心');
+          assert.ok(await saveName.evaluate(el => el.offsetWidth > 0));
+          if (artifacts) await manageUnits.screenshot({ path: path.join(artifacts, `organization-management-${width}.png`) });
+          await saveName.click();
+          await manageUnits.getByText('已改名为「学生事务中心」', { exact: true }).waitFor();
+          assert.deepEqual(unitWrites.slice(-2), [
+            { method: 'POST', id: 5, organizationId: 2, name: '校园影像社' },
+            { method: 'PATCH', id: 1, organizationId: 2, name: '学生事务中心' },
+          ]);
+          assert.equal(await manageUnits.evaluate(node => node.scrollWidth <= node.clientWidth), true, 'Organization names and actions fit in the dialog');
+          await manageUnits.getByRole('button', { name: '关闭组织管理', exact: true }).click();
+          assert.equal(await openUnits.evaluate(node => node === document.activeElement), true);
+          await panel.getByText('学生事务中心 · 协作者', { exact: true }).waitFor();
+          await edit.click();
+          assert.equal(await editor.getByRole('combobox', { name: '学生事务中心的角色' }).inputValue(), 'editor');
+          assert.equal(await editor.getByRole('combobox', { name: '校园影像社的角色' }).inputValue(), '', 'New groups grant no default membership');
+          await editor.getByRole('button', { name: '取消', exact: true }).click();
+          await page.locator('.mamage-user-chip').click();
+          const switchWorkspace = page.getByRole('combobox', { name: '切换工作空间' });
+          await switchWorkspace.getByRole('option', { name: '学生事务中心' }).waitFor({ state: 'attached' });
+          assert.equal(await switchWorkspace.inputValue(), '1', 'Renaming or adding a group does not switch workspaces');
+          await switchWorkspace.getByRole('option', { name: '校园影像社' }).waitFor({ state: 'attached' });
+          await page.keyboard.press('Escape');
           await panel.getByRole('textbox', { name: '搜索用户' }).fill('不存在的用户');
           await panel.getByText('没有符合条件的用户', { exact: true }).waitFor();
-        } else assert.equal(await panel.count(), 0);
+        } else {
+          assert.equal(await panel.count(), 0);
+          assert.equal(await page.getByRole('button', { name: '组织管理', exact: true }).count(), 0);
+        }
         assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1), `Overflow at ${width}`);
         assert.deepEqual(errors, []); assert.deepEqual(unexpected, []);
         cases.push({ width, canManage, passed: true });

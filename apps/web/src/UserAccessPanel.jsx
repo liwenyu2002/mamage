@@ -1,12 +1,14 @@
 import React from 'react';
+import { Building2 } from 'lucide-react';
 import { Button, GlassSelect, Input } from './ui';
 import { IconChevronLeft, IconChevronRight, IconSearch, IconSliders } from './ui/icons';
 import { request } from './services/request';
 import './UserAccessPanel.css';
 import MembershipRequestsPanel from './MembershipRequestsPanel';
+import OrganizationUnitsDialog from './OrganizationUnitsDialog';
 import UserAccessEditor, { membershipRoleLabel } from './UserAccessEditor';
 
-export default function UserAccessPanel({ currentUser }) {
+export default function UserAccessPanel({ currentUser, onWorkspaceChanged }) {
   const [query, setQuery] = React.useState('');
   const [search, setSearch] = React.useState('');
   const [organizationId, setOrganizationId] = React.useState(String(currentUser.organization_id || ''));
@@ -18,6 +20,7 @@ export default function UserAccessPanel({ currentUser }) {
   const [error, setError] = React.useState('');
   const [notice, setNotice] = React.useState('');
   const [editing, setEditing] = React.useState(null);
+  const [managingCollege, setManagingCollege] = React.useState(null);
   const [mergeSource, setMergeSource] = React.useState(null);
   const [mergeUsers, setMergeUsers] = React.useState([]);
   const [mergeTargetId, setMergeTargetId] = React.useState('');
@@ -80,12 +83,26 @@ export default function UserAccessPanel({ currentUser }) {
     setNotice(`${user.name}的权限已保存`);
     if (leavesPending || loading) refresh();
   };
+  const currentCollege = data?.organizations.find(college => Number(college.id) === Number(data.organizationId));
+  const savedUnit = (unit) => {
+    setData(value => {
+      if (Number(value?.organizationId) !== Number(unit.organizationId)) return value;
+      const existing = value.units.some(item => Number(item.id) === Number(unit.id));
+      return { ...value, units: existing ? value.units.map(item => Number(item.id) === Number(unit.id) ? unit : item) : [...value.units, unit] };
+    });
+    onWorkspaceChanged?.(unit);
+  };
   const iamPending = !loading && status === 'all' && Number(organizationId) === data?.organizationId
     && search === query.trim() ? data.iamPending || [] : [];
   return <section className="user-access-panel" aria-label="用户与权限" id="user-access-panel">
     <MembershipRequestsPanel onUpdated={refresh} />
     <header className="user-access-heading"><div><h2>用户与权限</h2><span>{data?.total ?? 0} 位用户</span></div>
-      <Button size="small" loading={loading} onClick={refresh}>刷新</Button></header>
+      <div className="user-access-heading-actions">
+        {data?.canManageUnits && currentCollege && <Button size="small" type="secondary" icon={<Building2 size={16} />}
+          disabled={loading} onClick={() => setManagingCollege(currentCollege)}>组织管理</Button>}
+        <Button size="small" loading={loading} onClick={refresh}>刷新</Button>
+      </div>
+    </header>
     <div className="user-access-filters">
       <GlassSelect label="学院" value={organizationId} disabled={loading}
         options={(data?.organizations || []).map(o => ({ value: String(o.id), label: o.name }))}
@@ -138,6 +155,8 @@ export default function UserAccessPanel({ currentUser }) {
     {editing ? <UserAccessEditor key={editing.user.id} {...editing}
       onClose={() => setEditing(null)} onSaved={saved}
       onReload={() => { setEditing(null); refresh(); }} /> : null}
+    {managingCollege && <OrganizationUnitsDialog college={managingCollege} units={data?.units ?? []}
+      onClose={() => setManagingCollege(null)} onSaved={savedUnit} />}
     {mergeSource ? <div className="user-merge-backdrop" role="dialog" aria-modal="true" aria-label="合并账号">
       <div className="user-merge-dialog">
         <header><h3>合并账号</h3><Button size="small" disabled={mergeBusy} onClick={closeMerge}>关闭</Button></header>

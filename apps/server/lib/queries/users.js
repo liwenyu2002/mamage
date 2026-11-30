@@ -21,6 +21,13 @@ async function findPasswordHash(db, userId) {
   return rows && rows.length ? rows[0].password_hash : null;
 }
 
+async function findUserWithPermission(db, { userId, permission }) {
+  const [[user]] = await db.query(`SELECT u.id, u.organization_id, u.role FROM users u
+    WHERE u.id = ? AND EXISTS (SELECT 1 FROM role_permissions rp WHERE rp.role = u.role AND rp.permission = ?)`,
+  [userId, permission]);
+  return user || null;
+}
+
 async function updatePassword(db, { userId, hash }) {
   await db.query('UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?', [hash, new Date(), userId]);
 }
@@ -54,7 +61,7 @@ async function queryRaw(db, sql, params) {
 
 module.exports = {
   USER_COLUMNS,
-  findByEmail, findByStudentNo, findPublicById, findPasswordHash, updatePassword, updateRole,
+  findByEmail, findByStudentNo, findPublicById, findPasswordHash, findUserWithPermission, updatePassword, updateRole,
   insertInvitation, lockInvitationByCode, incrementInvitationUses, queryRaw,
 };
 

@@ -96,11 +96,12 @@ function photoPlusListUrl(value) {
 
 function advanceGalleryScroll(page, point) {
   return page.evaluate(({ x, y }) => {
+    const { document } = globalThis;
     const root = document.scrollingElement;
     const scrollbox = (start) => {
       for (let element = start; element && element !== root; element = element.parentElement) {
         if (element.scrollHeight > element.clientHeight
-            && ['auto', 'scroll'].includes(getComputedStyle(element).overflowY)) return element;
+            && ['auto', 'scroll'].includes(globalThis.getComputedStyle(element).overflowY)) return element;
       }
       return null;
     };

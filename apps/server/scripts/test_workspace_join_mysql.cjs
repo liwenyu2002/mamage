@@ -1,14 +1,14 @@
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
+const os = require('node:os');
 const path = require('node:path');
 const cp = require('node:child_process');
 const mysql = require('mysql2/promise');
 const { createWorkspaceJoin } = require('../lib/workspace_join');
+const { saveOrganizationUnit } = require('../lib/user_access_admin');
 
 async function main() {
-  const root = path.resolve(__dirname, '../../..');
-  const local = path.join(root, '.local'); fs.mkdirSync(local, { recursive: true });
-  const directory = fs.mkdtempSync(path.join(local, 'mysql-join-qa-'));
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'mamage-join-qa-'));
   fs.chmodSync(directory, 0o700);
   const data = path.join(directory, 'data'), socketPath = path.join(directory, 'db.sock');
   const mysqld = process.env.MAMAGE_TEST_MYSQLD || '/opt/homebrew/bin/mysqld';
@@ -33,7 +33,8 @@ async function main() {
       CREATE TABLE organizations(id INT UNSIGNED PRIMARY KEY, name VARCHAR(150));
       CREATE TABLE users(id INT UNSIGNED PRIMARY KEY,name VARCHAR(150),email VARCHAR(255),student_no VARCHAR(40),
         role VARCHAR(30),organization_id INT UNSIGNED,active_unit_id INT UNSIGNED NULL);
-      CREATE TABLE organization_units(id INT UNSIGNED PRIMARY KEY,organization_id INT UNSIGNED,name VARCHAR(150),archived_at DATETIME NULL);
+      CREATE TABLE organization_units(id INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,organization_id INT UNSIGNED,name VARCHAR(150),archived_at DATETIME NULL,slug VARCHAR(80),
+        UNIQUE KEY uk_org_slug(organization_id,slug), KEY idx_org(organization_id), FOREIGN KEY (organization_id) REFERENCES organizations(id));
       CREATE TABLE organization_unit_memberships(unit_id INT UNSIGNED,user_id INT UNSIGNED,role VARCHAR(20),removed_at DATETIME NULL,
         PRIMARY KEY(unit_id,user_id),KEY idx_member_user(user_id,removed_at));
       CREATE TABLE organization_admin_grants(organization_id INT UNSIGNED,user_id INT UNSIGNED,PRIMARY KEY(organization_id,user_id),KEY idx_admin_user(user_id));
@@ -42,9 +43,10 @@ async function main() {
         user_id INT UNSIGNED,action VARCHAR(80),resource_type VARCHAR(40),resource_id BIGINT UNSIGNED,details JSON);
       INSERT INTO organizations VALUES(2,'Local test school');
       INSERT INTO users VALUES(1,'Root','root@example.invalid','root','superadmin',2,1),(2,'Student','student@example.invalid','student','visitor',2,NULL),
-        (3,'Manager','manager@example.invalid','manager','admin',2,1),(4,'Second student','second@example.invalid','second','visitor',2,NULL);
-      INSERT INTO organization_units VALUES(1,2,'Media',NULL);
-      INSERT INTO organization_admin_grants VALUES(2,1);
+        (3,'Manager','manager@example.invalid','manager','admin',2,1),(4,'Second student','second@example.invalid','second','visitor',2,NULL),
+        (6,'Second root','root2@example.invalid','root2','superadmin',2,1);
+      INSERT INTO organization_units VALUES(1,2,'Media',NULL,'media');
+      INSERT INTO organization_admin_grants VALUES(2,1),(2,6);
       INSERT INTO organization_unit_memberships VALUES(1,3,'manager',NULL);`);
     await connection.query(fs.readFileSync(path.join(__dirname, 'migrations/20261117_001_workspace_join_requests.sql'), 'utf8'));
     await connection.query(fs.readFileSync(path.join(__dirname, 'migrations/20261117_001_workspace_join_requests.sql'), 'utf8'));
@@ -75,11 +77,26 @@ async function main() {
     const withdrawal = await join.apply(4, { unitId: 1 });
     await join.withdraw(4, withdrawal.id);
     await assert.rejects(join.review(3, withdrawal.id, { decision: 'approve' }), error => error.code === 'JOIN_REQUEST_CHANGED');
+    process.env.ORGANIZATION_UNITS_ACTIVE = '1';
+    const created = await Promise.allSettled([1, 6].map(actor => saveOrganizationUnit(pool, actor, { organizationId: 2, name: '摄影社' })));
+    assert.equal(created.filter(item => item.status === 'fulfilled').length, 1);
+    assert.equal(created.find(item => item.status === 'rejected').reason.code, 'UNIT_NAME_EXISTS');
+    const unit = created.find(item => item.status === 'fulfilled').value;
+    assert.ok((await join.mine(4)).units.some(choice => choice.id === unit.id && choice.name === unit.name), 'New group is immediately available for application');
+    const applied = await join.apply(4, { unitId: unit.id });
+    await saveOrganizationUnit(pool, 1, { organizationId: 2, name: '影像社' }, unit.id);
+    const afterRename = await join.mine(4);
+    assert.ok(afterRename.requests.some(row => Number(row.id) === applied.id && row.unitName === '影像社' && row.status === 'pending'),
+      'Existing applications follow the new name without losing the organization');
+    const [[media]] = await pool.query('SELECT slug FROM organization_units WHERE id=1');
+    await saveOrganizationUnit(pool, 6, { organizationId: 2, name: 'Campus media' }, 1);
+    const [[unchangedGroup]] = await pool.query('SELECT ou.slug, m.role FROM organization_units ou JOIN organization_unit_memberships m ON m.unit_id=ou.id WHERE ou.id=1 AND m.user_id=2');
+    assert.deepEqual(unchangedGroup, { slug: media.slug, role: 'editor' });
     const [[version]] = await pool.query('SELECT VERSION() AS version');
     console.log(JSON.stringify({ passed: true, engine: version.version, isolatedSocket: true, networkingDisabled: true,
       migrationAppliedTwice: true, concurrentApplications: 4, createdApplications: 1, concurrentReviewers: 2,
       committedApprovals: 1, membershipRole: membership.role, notificationReadVerified: true, withdrawalVerified: true,
-      photoVisibilityMigrationVerified: true }));
+      photoVisibilityMigrationVerified: true, duplicateOrganizationNameRejected: true, renameRetainsMembershipAndApplications: true }));
   } finally {
     await pool?.end(); await connection?.end();
     if (server.exitCode === null) {

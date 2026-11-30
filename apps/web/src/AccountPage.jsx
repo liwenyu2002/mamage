@@ -11,7 +11,7 @@ const UserAccessPanel = React.lazy(() => import('./UserAccessPanel'));
 
 const { Text } = Typography;
 
-export default function AccountPage({ currentUser, onUpdated, membershipSummary }) {
+export default function AccountPage({ currentUser, onUpdated, onWorkspaceChanged, membershipSummary }) {
   const [joinOpen, setJoinOpen] = React.useState(false);
   React.useEffect(() => { if (membershipSummary?.unreadCount > 0 && !membershipSummary?.canReview) setJoinOpen(true); }, [membershipSummary?.unreadCount, membershipSummary?.canReview]);
   const [inviteCode, setInviteCode] = React.useState('');
@@ -216,7 +216,9 @@ export default function AccountPage({ currentUser, onUpdated, membershipSummary 
 
   return (
     <div style={{ maxWidth: 920, margin: '0 auto' }}>
-      {currentUser?.canManageUserAccess ? <React.Suspense fallback={<div>加载用户管理…</div>}><UserAccessPanel currentUser={currentUser} /></React.Suspense> : null}
+      {currentUser?.canManageUserAccess ? <React.Suspense fallback={<div>加载用户管理…</div>}>
+        <UserAccessPanel currentUser={currentUser} onWorkspaceChanged={onWorkspaceChanged} />
+      </React.Suspense> : null}
       {!currentUser?.canManageUserAccess && membershipSummary?.canReview ? <MembershipRequestsPanel /> : null}
       <WorkspaceJoinChooser visible={joinOpen} onClose={() => setJoinOpen(false)} />
       {currentUser?.permissions?.includes('users.view_all') ? <React.Suspense fallback={null}><OperationsPanel /></React.Suspense> : null}

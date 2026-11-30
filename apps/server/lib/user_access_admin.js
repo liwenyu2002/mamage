@@ -1,6 +1,7 @@
-const { createHash } = require('node:crypto');
+const { createHash, randomUUID } = require('node:crypto');
 const { iamConfig } = require('./iam_config');
 const { isMergeReviewNumber } = require('./iam_profile_links');
+const wsDao = require('./queries/workspaces');
 
 function fail(code, message, status = 400) {
   return Object.assign(new Error(message), { code, status });
@@ -50,6 +51,44 @@ async function accountAccess(db, userId, lock = false) {
     viewOrganizationPhotos: user.role === 'superadmin' || Number(user.view_organization_photos) === 1,
     collegeAdmin: admins.some(row => Number(row.organization_id) === Number(user.organization_id)),
     facePermissions: { search: Number(face?.college_wide) === 1, manage: Number(face?.college_wide) === 1 && Number(face?.can_manage) === 1 } };
+}
+
+async function saveOrganizationUnit(db, actorId, body, targetId = null) {
+  const orgId = id(body?.organizationId);
+  if (!orgId) throw fail('INVALID_ORGANIZATION_ID', '学院编号无效');
+  const unitId = id(targetId);
+  if (targetId !== null && !unitId) throw fail('INVALID_UNIT_ID', '组织编号无效');
+  const name = typeof body.name === 'string' ? body.name.trim().normalize('NFC') : '';
+  if (!name || name.length > 60 || /[\p{Cc}\p{Zl}\p{Zp}]/u.test(name)) {
+    throw fail('INVALID_UNIT_NAME', '请输入 1 至 60 字的组织名称，不能换行');
+  }
+  if (process.env.ORGANIZATION_UNITS_ACTIVE !== '1') throw fail('WORKSPACES_NOT_ENABLED', '当前环境未启用组织工作空间', 503);
+  const conn = await db.getConnection();
+  try {
+    await conn.beginTransaction();
+    const actor = await accessAdministrator(conn, actorId, true);
+    if (!actor.allowed) throw fail('ACCESS_ADMIN_REQUIRED', '仅超级管理员可管理组织', 403);
+    // A college's creation and rename requests share the same duplicate-name check.
+    if (!await wsDao.lockUnitCollege(conn, orgId)) throw fail('ORGANIZATION_NOT_FOUND', '学院不存在', 404);
+    const previous = unitId ? await wsDao.lockActiveUnit(conn, { orgId, unitId }) : null;
+    if (unitId && !previous) throw fail('UNIT_NOT_FOUND', '组织不存在、已停用或不属于所选学院', 404);
+    if (!unitId && !(await wsDao.listUnitNames(conn, orgId)).length) {
+      throw fail('COLLEGE_WORKSPACES_NOT_ENABLED', '该学院尚未启用组织工作空间', 409);
+    }
+    const duplicate = await wsDao.findActiveUnitByName(conn, { orgId, name });
+    if (duplicate && Number(duplicate.id) !== unitId) {
+      throw fail('UNIT_NAME_EXISTS', '该学院已有同名组织', 409);
+    }
+    const savedId = unitId ?? await wsDao.insertUnit(conn, { orgId, name, slug: `unit-${randomUUID()}` });
+    if (previous && previous.name !== name) await wsDao.renameUnit(conn, { orgId, unitId, name });
+    if (!previous || previous.name !== name) {
+      await wsDao.insertAudit(conn, { orgId, unitId: savedId, userId: actorId, action: previous ? 'workspace.unit.rename' : 'workspace.unit.create',
+        resourceType: 'unit', resourceId: savedId, details: previous ? { before: previous.name, name } : { name } });
+    }
+    await conn.commit();
+    return { id: savedId, organizationId: orgId, name };
+  } catch (error) { await conn.rollback(); throw error; }
+  finally { conn.release(); }
 }
 
 function validateAssignment(body) {
@@ -157,7 +196,7 @@ function registerUserAccessAdmin(router, { db, auth, readIamConfig = iamConfig }
       const page = Math.max(1, Math.min(10000, Number.parseInt(req.query.page, 10) || 1));
       const pending = req.query.status === 'pending';
       const [organizations] = await db.query('SELECT id, name FROM organizations ORDER BY id');
-      const [units] = await db.query('SELECT id, name FROM organization_units WHERE organization_id = ? AND archived_at IS NULL ORDER BY id', [orgId]);
+      const units = await wsDao.listUnitNames(db, orgId);
       const where = `u.organization_id = ? ${q ? "AND (u.name LIKE ? ESCAPE '!' OR u.email LIKE ? ESCAPE '!' OR u.student_no LIKE ? ESCAPE '!')" : ''}
         ${pending ? `AND u.role <> 'superadmin' AND NOT EXISTS (SELECT 1 FROM organization_unit_memberships m WHERE m.user_id = u.id AND m.removed_at IS NULL)
           AND NOT EXISTS (SELECT 1 FROM organization_admin_grants a WHERE a.user_id = u.id AND a.organization_id = u.organization_id)` : ''}`;
@@ -173,8 +212,18 @@ function registerUserAccessAdmin(router, { db, auth, readIamConfig = iamConfig }
           iamMergeReview: Boolean(row.iamLinked) && isMergeReviewNumber(row.student_no), ...access });
       }
       const iamPending = q && !pending && page === 1 ? await searchPendingIam(db, readIamConfig(), orgId, q) : [];
-      res.set('Cache-Control', 'no-store').json({ organizations, organizationId: orgId, units, users, iamPending, total: Number(total.count), page, pageSize: 50 });
+      res.set('Cache-Control', 'no-store').json({ organizations, organizationId: orgId, units, users, iamPending,
+        canManageUnits: process.env.ORGANIZATION_UNITS_ACTIVE === '1' && units.length > 0,
+        total: Number(total.count), page, pageSize: 50 });
     } catch (error) { respondError(res, error); }
+  });
+  router.post('/access/units', ...guard, async (req, res) => {
+    try { res.status(201).json(await saveOrganizationUnit(db, req.user.id, req.body)); }
+    catch (error) { respondError(res, error); }
+  });
+  router.patch('/access/units/:unitId', ...guard, async (req, res) => {
+    try { res.json(await saveOrganizationUnit(db, req.user.id, req.body, req.params.unitId)); }
+    catch (error) { respondError(res, error); }
   });
   router.put('/:id/access', ...guard, async (req, res) => {
     try { res.json(await saveAccountAccess(db, req.user.id, req.params.id, req.body)); }
@@ -182,4 +231,5 @@ function registerUserAccessAdmin(router, { db, auth, readIamConfig = iamConfig }
   });
 }
 
-module.exports = { registerUserAccessAdmin, saveAccountAccess, saveLegacyAccountRole, accountAccess, accessAdministrator, validateAssignment, displayStudentNo };
+module.exports = { registerUserAccessAdmin, saveAccountAccess, saveLegacyAccountRole, saveOrganizationUnit,
+  accountAccess, accessAdministrator, validateAssignment, displayStudentNo };

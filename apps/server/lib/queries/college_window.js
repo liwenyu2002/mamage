@@ -60,6 +60,12 @@ const SOURCE_COLUMNS = `p.id, p.project_id AS projectId, p.url AS sourceKey, p.u
   p.adjustments, p.tags, p.type, pr.name AS albumName,
   CASE WHEN p.ai_status = 'done' THEN COALESCE(NULLIF(p.description, ''), p.detailed_description) END AS aiDescription`;
 
+async function lockSourceUnit(scope, conn) {
+  const [[unit]] = await conn.query('SELECT id FROM organization_units WHERE id = ? AND organization_id = ? AND archived_at IS NULL FOR UPDATE',
+    [scope.unitId, scope.orgId]);
+  return Boolean(unit);
+}
+
 async function readSources(scope, workspace, ids, db = pool, { lock = false, contentFilter } = {}) {
   if (!ids.length) return [];
   const eligible = candidateWhere(scope, workspace, [], contentFilter);
@@ -208,4 +214,4 @@ async function withdraw(scope, workspace, id, db = pool) {
   return result.affectedRows === 1;
 }
 
-module.exports = { candidateWhere, readSources, eligibleIds, shortlist, confirmedNames, listPublished, getPublished, insertPublished, withdraw };
+module.exports = { candidateWhere, lockSourceUnit, readSources, eligibleIds, shortlist, confirmedNames, listPublished, getPublished, insertPublished, withdraw };

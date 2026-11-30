@@ -11,7 +11,7 @@ function fixture() {
   sql.function('JSON_UNQUOTE', value => value);
   sql.exec(`CREATE TABLE users(id INTEGER PRIMARY KEY, name TEXT, email TEXT, student_no TEXT, department TEXT, role TEXT, organization_id INTEGER, active_unit_id INTEGER, created_at TEXT);
     CREATE TABLE organizations(id INTEGER PRIMARY KEY, name TEXT);
-    CREATE TABLE organization_units(id INTEGER PRIMARY KEY, organization_id INTEGER, name TEXT, archived_at TEXT);
+    CREATE TABLE organization_units(id INTEGER PRIMARY KEY, organization_id INTEGER, name TEXT, archived_at TEXT, slug TEXT);
     CREATE TABLE organization_unit_memberships(unit_id INTEGER, user_id INTEGER, role TEXT, removed_at TEXT, PRIMARY KEY(unit_id,user_id));
     CREATE TABLE organization_admin_grants(organization_id INTEGER, user_id INTEGER, granted_by INTEGER, PRIMARY KEY(organization_id,user_id));
     CREATE TABLE face_search_grants(organization_id INTEGER,user_id INTEGER,college_wide INTEGER,can_manage INTEGER,granted_by INTEGER);
@@ -21,7 +21,7 @@ function fixture() {
     INSERT INTO role_permissions VALUES('visitor','photos.view'),('photographer','photos.view'),('admin','photos.view'),('superadmin','users.manage_roles');
     CREATE TABLE organization_access_audit(id INTEGER PRIMARY KEY,organization_id INTEGER,unit_id INTEGER,user_id INTEGER,action TEXT,resource_type TEXT,resource_id INTEGER,details TEXT);
     INSERT INTO organizations VALUES(2,'School'),(3,'Other school');
-    INSERT INTO organization_units VALUES(1,2,'Media',NULL),(2,2,'Business',NULL),(3,3,'Other',NULL),(4,2,'Archived','2020');
+    INSERT INTO organization_units VALUES(1,2,'Media',NULL,'media'),(2,2,'Business',NULL,'business'),(3,3,'Other',NULL,'other'),(4,2,'Archived','2020','archived');
     INSERT INTO users VALUES(1,'Root','root@example.edu','root-no',NULL,'superadmin',2,1,'2026'),
       (2,'Second root','second@example.edu','second-no',NULL,'superadmin',2,1,'2026'),
       (3,'New teacher','new@example.edu','new-no',NULL,'visitor',2,NULL,'2026'),
@@ -294,6 +294,78 @@ test('user search finds current school IAM claims without turning unresolved ide
     f.sql.prepare('INSERT INTO iam_login_identities VALUES (?,?,?)').run(5, 'unlinked-profile', 'school-iam');
     assert.deepEqual((await (await search('校园姓名')).json()).iamPending, []);
   } finally {
+    server.closeAllConnections();
+    await new Promise(resolve => server.close(resolve));
+    f.close();
+  }
+});
+
+test('organization management is superadmin-only, college-scoped and audited without changing access', async () => {
+  const previousFlag = process.env.ORGANIZATION_UNITS_ACTIVE;
+  process.env.ORGANIZATION_UNITS_ACTIVE = '1';
+  const f = fixture(), app = express(), router = express.Router();
+  f.sql.exec("INSERT INTO organizations VALUES(4,'Legacy school'); INSERT INTO organization_admin_grants VALUES(2,5,1);");
+  app.use(express.json());
+  registerUserAccessAdmin(router, { db: f.db, auth: (req, res, next) => {
+    if (!req.get('x-test-user')) return res.sendStatus(401);
+    req.user = { id: Number(req.get('x-test-user')), organization_id: 2 };
+    next();
+  } });
+  app.use('/users', router);
+  const server = app.listen(0, '127.0.0.1');
+  await new Promise(resolve => server.once('listening', resolve));
+  try {
+    const base = `http://127.0.0.1:${server.address().port}/users/access`;
+    const create = (name, { actor = 2, organizationId = 2 } = {}) => fetch(`${base}/units`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json', ...(actor ? { 'x-test-user': String(actor) } : {}) },
+      body: JSON.stringify({ organizationId, name }),
+    });
+    const rename = (unitId, name, organizationId = 2, actor = 2) => fetch(`${base}/units/${unitId}`, {
+      method: 'PATCH', headers: { 'Content-Type': 'application/json', 'x-test-user': String(actor) },
+      body: JSON.stringify({ organizationId, name }),
+    });
+    assert.equal((await create('New group', { actor: 0 })).status, 401);
+    assert.equal((await create('New group', { actor: 5 })).status, 403, 'College admins are not superadmins');
+    assert.equal((await rename(1, 'New label', 2, 3)).status, 403);
+    f.sql.exec("UPDATE users SET role='superadmin' WHERE id=5; DELETE FROM organization_admin_grants WHERE user_id=5;");
+    assert.equal((await create('New group', { actor: 5 })).status, 403, 'Role without the required grant is not enough');
+    for (const name of ['', '  ', 'two\nlines', 'x'.repeat(61), 42]) assert.equal((await create(name)).status, 400);
+    assert.equal((await create('New group', { organizationId: true })).status, 400);
+    assert.equal((await create('New group', { organizationId: 30 })).status, 404);
+    assert.equal((await create('New group', { organizationId: 4 })).status, 409, 'Do not switch a legacy college to workspace mode by creating a first unit');
+    assert.equal((await create(' Media ')).status, 409);
+    assert.equal((await rename(3, 'Wrong college')).status, 404);
+    assert.equal((await rename(4, 'Archived group')).status, 404);
+    assert.equal((await rename(1, 'Business')).status, 409);
+    const response = await create('  学生发展中心  ');
+    assert.equal(response.status, 201);
+    const created = await response.json();
+    assert.deepEqual(created, { id: 5, organizationId: 2, name: '学生发展中心' });
+    const memberState = await accountAccess(f.db, 2);
+    const renameResponse = await rename(1, ' 学生事务部 ');
+    assert.equal(renameResponse.status, 200);
+    assert.deepEqual(await renameResponse.json(), { id: 1, organizationId: 2, name: '学生事务部' });
+    assert.equal(f.sql.prepare('SELECT slug FROM organization_units WHERE id=1').get().slug, 'media');
+    assert.deepEqual(await accountAccess(f.db, 2), memberState, 'Rename preserves memberships, rights and active unit');
+    assert.equal(f.sql.prepare('SELECT COUNT(*) AS n FROM organization_unit_memberships WHERE unit_id=5').get().n, 0);
+    assert.equal((await rename(1, '学生事务部')).status, 200);
+    const get = id => fetch(`${base}?organizationId=${id}`, { headers: { 'x-test-user': '2' } }).then(res => res.json());
+    const updated = await get(2);
+    assert.equal(updated.canManageUnits, true);
+    assert.deepEqual(updated.units, [{ id: 1, name: '学生事务部' }, { id: 2, name: 'Business' }, { id: 5, name: created.name }]);
+    assert.equal((await get(4)).canManageUnits, false);
+    const audit = f.sql.prepare('SELECT user_id, unit_id, action, details FROM organization_access_audit ORDER BY id').all()
+      .map(row => ({ ...row, details: JSON.parse(row.details) }));
+    assert.deepEqual(audit, [
+      { user_id: 2, unit_id: 5, action: 'workspace.unit.create', details: { name: created.name } },
+      { user_id: 2, unit_id: 1, action: 'workspace.unit.rename', details: { before: 'Media', name: '学生事务部' } },
+    ]);
+    process.env.ORGANIZATION_UNITS_ACTIVE = '0';
+    assert.equal((await get(2)).canManageUnits, false);
+    assert.equal((await create('Disabled group')).status, 503);
+  } finally {
+    if (previousFlag === undefined) delete process.env.ORGANIZATION_UNITS_ACTIVE;
+    else process.env.ORGANIZATION_UNITS_ACTIVE = previousFlag;
     server.closeAllConnections();
     await new Promise(resolve => server.close(resolve));
     f.close();

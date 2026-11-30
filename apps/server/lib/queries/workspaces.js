@@ -21,6 +21,36 @@ async function listUnitNames(db, orgId) {
   return rows || [];
 }
 
+async function lockUnitCollege(db, orgId) {
+  const [[college]] = await db.query('SELECT id FROM organizations WHERE id = ? FOR UPDATE', [orgId]);
+  return college || null;
+}
+
+async function findActiveUnitByName(db, { orgId, name }) {
+  const [[unit]] = await db.query(
+    'SELECT id FROM organization_units WHERE organization_id = ? AND archived_at IS NULL AND name = ? LIMIT 1',
+    [orgId, name]);
+  return unit || null;
+}
+
+async function insertUnit(db, { orgId, name, slug }) {
+  const [result] = await db.query(
+    'INSERT INTO organization_units (organization_id, name, slug) VALUES (?, ?, ?)', [orgId, name, slug]);
+  return Number(result.insertId);
+}
+
+async function lockActiveUnit(db, { orgId, unitId }) {
+  const [[unit]] = await db.query(
+    'SELECT id, name FROM organization_units WHERE organization_id = ? AND id = ? AND archived_at IS NULL FOR UPDATE',
+    [orgId, unitId]);
+  return unit || null;
+}
+
+async function renameUnit(db, { orgId, unitId, name }) {
+  await db.query('UPDATE organization_units SET name = ? WHERE organization_id = ? AND id = ? AND archived_at IS NULL',
+    [name, orgId, unitId]);
+}
+
 async function setActiveUnit(db, { unitId, userId, orgId }) {
   await db.query('UPDATE users SET active_unit_id = ? WHERE id = ? AND organization_id = ?', [unitId, userId, orgId]);
 }
@@ -90,7 +120,7 @@ async function revokeFaceSearch(db, { orgId, userId }) {
 }
 
 module.exports = {
-  listUnitsForUser, listUnitNames, setActiveUnit, insertAudit,
+  listUnitsForUser, listUnitNames, lockUnitCollege, findActiveUnitByName, insertUnit, lockActiveUnit, renameUnit, setActiveUnit, insertAudit,
   lockUserRole, lockMembershipRole, updateMembershipRole, upsertMembership, findMembershipRole, removeMembership,
   findUserInOrg, grantFaceSearch, revokeFaceSearch,
 };

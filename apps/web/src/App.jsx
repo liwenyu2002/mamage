@@ -211,6 +211,7 @@ function App() {
   const personalView = selectedNav === 'personal' || personalOnly && ['projects', 'scenery', 'function'].includes(selectedNav);
   const [folderStyle, setFolderStyle] = useFolderStyle(currentUser?.id);
   const [workspaceInfo, setWorkspaceInfo] = React.useState(null);
+  const [workspaceRevision, setWorkspaceRevision] = React.useState(0);
   const [workspaceSwitching, setWorkspaceSwitching] = React.useState(false);
   const [workspacePanelOpen, setWorkspacePanelOpen] = React.useState(false);
   const [workspacePanelTab, setWorkspacePanelTab] = React.useState(null);
@@ -526,7 +527,7 @@ function App() {
       if (!cancelled) setWorkspaceInfo(null);
     });
     return () => {cancelled = true;};
-  }, [currentUser, isDemoPath]);
+  }, [currentUser, isDemoPath, workspaceRevision]);
 
   const handleWorkspaceChange = React.useCallback(async (event) => {
     const raw = event.target.value;
@@ -1753,7 +1754,10 @@ function App() {
               </LazyPanel> :
           selectedNav === 'account' ?
           <LazyPanel title="正在加载账户页">
-                <AccountPage currentUser={currentUser} membershipSummary={membershipSummary} onUpdated={(u) => {setCurrentUser(u);}} />
+                <AccountPage currentUser={currentUser} membershipSummary={membershipSummary} onUpdated={setCurrentUser}
+                onWorkspaceChanged={(unit) => {
+                  if (Number(unit.organizationId) === Number(currentUser?.organization_id)) setWorkspaceRevision(value => value + 1);
+                }} />
               </LazyPanel> :
           selectedNav === 'college-window' ?
           currentUser?.canManageCollegeWindow ?
