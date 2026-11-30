@@ -3,10 +3,13 @@ import { getUser } from './services/accountService';
 import { updatePhotoMeta } from './services/faceSearchService';
 import React from 'react';
 import { createPortal } from 'react-dom';
+import { FolderInput } from 'lucide-react';
 import { Button, Tag, Spin, Empty, Modal, Input, DateTimePicker, Toast, HexLoader, Typography } from './ui';
 import AlbumDetailsFields from './AlbumDetailsFields';
 import AlbumFormModal from './AlbumFormModal';
 import AlbumActionBar from './AlbumActionBar';
+import AlbumPhotoTransferDialog from './AlbumPhotoTransferDialog';
+import { prepareAlbumPhotoSelection } from './services/photoAlbumTransferService';
 import PhotoDescription from './PhotoDescription';
 import SearchFeedback, { SearchSkeleton } from './SearchFeedback';
 import {
@@ -661,6 +664,7 @@ function ProjectDetailInner({
   onProjectHeaderChange,
   onShareAlbum,
   shareUnitId,
+  albumCopyReceipt,
   searchRequest
 }) {
   const route = useNavigation();
@@ -752,6 +756,7 @@ function ProjectDetailInner({
   const [selectedCount, setSelectedCount] = React.useState(0);
   const [allSelected, setAllSelected] = React.useState(false);
   const [deletingPhotos, setDeletingPhotos] = React.useState(false);
+  const [albumTransfer, setAlbumTransfer] = React.useState(null);
   const ownPhotosOnly = currentUser?.photoDeleteScope === 'own';
   const canDeleteItem = React.useCallback((meta) => canDeletePhoto(meta, currentUser, {
     readOnly, projectUnitId: project?.unitId
@@ -1584,6 +1589,21 @@ function ProjectDetailInner({
     setImages(built.images);
     setPhotoMetas(built.metas);
   }, [projectId, buildImagesAndMetas, readOnly]);
+
+  const lastAlbumCopyReceipt = React.useRef(albumCopyReceipt);
+  React.useEffect(() => {
+    if (!albumCopyReceipt || lastAlbumCopyReceipt.current === albumCopyReceipt) return;
+    lastAlbumCopyReceipt.current = albumCopyReceipt;
+    if (String(albumCopyReceipt.targetProjectId) !== String(projectId)) return;
+    if (searchKeyword.trim()) {
+      setSearchPage(1);
+      setSearchRefresh(value => value + 1);
+      return;
+    }
+    let active = true;
+    reloadGalleryFromServer({ isCurrent: () => active }).catch(() => {});
+    return () => { active = false; };
+  }, [albumCopyReceipt, projectId, searchKeyword, reloadGalleryFromServer]);
 
   const importedPhotoCursor = React.useMemo(() => photoMetas.reduce((max, photo) => {
     const id = Number(photo?.id);
@@ -2848,6 +2868,36 @@ function ProjectDetailInner({
   // ========== Download helpers ==========
   const getSelectedIndexes = React.useCallback(() => Object.keys(selectedMap || {}).map((k) => Number(k)).sort((a, b) => a - b), [selectedMap]);
 
+  const openAlbumTransfer = () => {
+    const selection = getSelectedIndexes().map(index => photoMetas[index]);
+    const prepared = prepareAlbumPhotoSelection(selection.map(meta => meta && ({
+      id: getPhotoRecordId(meta), mediaType: isVideoMeta(meta) ? 'video' : 'image'
+    })));
+    if (!prepared.photoIds.length) return Toast.warning('请选择已入库的照片，此操作不支持视频');
+    const ids = new Set(prepared.photoIds);
+    const unitId = shareUnitId || currentUser?.activeUnitId || null;
+    const allowMove = canDeletePhotos && Number(project?.unitId || 0) === Number(unitId || 0) &&
+      selection.filter(meta => !isVideoMeta(meta) && ids.has(Number(getPhotoRecordId(meta)))).every(canDeleteItem);
+    setAlbumTransfer({ ...prepared, unitId, allowMove });
+  };
+
+  const handleAlbumTransferComplete = ({ mode, photoIds }) => {
+    setDeleteMode(false);setSelectedMap({});setSelectedCount(0);setAllSelected(false);
+    if (mode !== 'move') return;
+    const moved = new Set(photoIds.map(String));
+    const remaining = meta => !moved.has(String(getPhotoRecordId(meta)));
+    applyGalleryMetas(photoMetasRef.current.filter(remaining));
+    setSimGroups(null);
+    setSimPhotos({});
+    clearDirectMediaUrlCache();
+    if (searchKeyword.trim()) {
+      setSearchPage(1);
+      setSearchRefresh(value => value + 1);
+    } else {
+      reloadGalleryFromServer().catch(() => {});
+    }
+  };
+
   const getDownloadAdjustmentForMeta = React.useCallback((meta) => {
     const photoId = getPhotoRecordId(meta);
     return normalizePhotoAdjustments(photoId && photoAdjustmentsMap[photoId] || meta?.adjustments || DEFAULT_PHOTO_ADJUSTMENTS);
@@ -3004,6 +3054,7 @@ function ProjectDetailInner({
           const faceNames = extractFaceNamesFromMeta(meta, cachedFaces);
           return {
             id: pid,
+            mediaType: isVideoMeta(meta) ? 'video' : 'image',
             url: meta.originalSrc || meta.url || meta.thumbSrc || images[i] || null,
             thumbSrc: meta.thumbSrc || images[i] || null,
             originalSrc: meta.originalSrc || images[i] || null,
@@ -6021,6 +6072,8 @@ function ProjectDetailInner({
         <div className="detail-selection-inline is-expanded">
             <div className="detail-selection-actions">
               <Button className="detail-selection-btn detail-selection-btn--select" onClick={toggleSelectAll}>{allSelected ? '取消全选' : '全选'}</Button>
+              {canUploadPhotos && <Button className="detail-selection-btn" type="tertiary"
+                icon={<FolderInput size={16} />} disabled={!selectedCount} onClick={openAlbumTransfer}>转到相册</Button>}
               {canDeletePhotos && ownPhotosOnly ?
             <Button className="detail-selection-btn" onClick={selectOwnUploads} type="tertiary">仅选我上传的</Button> :
             null}
@@ -6042,6 +6095,8 @@ function ProjectDetailInner({
             </div>
           </div> :
         null}
+        {albumTransfer && <AlbumPhotoTransferDialog {...albumTransfer}
+          onClose={() => setAlbumTransfer(null)} onComplete={handleAlbumTransferComplete} />}
 
         {!isMobile && fileDragActive && canUploadPhotos ?
         <div className="detail-file-drop-overlay" aria-hidden="true">

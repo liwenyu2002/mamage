@@ -1,6 +1,7 @@
 import React from 'react';
 import ReactDOM from 'react-dom';
-import { Toast, Tooltip, Modal } from './ui';
+import { FolderInput } from 'lucide-react';
+import { Button, Toast, Tooltip, Modal } from './ui';
 import { getAll, getCount, add, clear, getMediaKind, subscribe, removeById, PHOTO_DRAG_TYPE, STATION_PHOTO_DRAG_TYPE, canDragStationPhotos } from './services/transferStore';
 import { normalizeNewsPhoto } from './utils/newsPhotoSelection';
 import { resolveAssetUrl } from './services/request';
@@ -9,6 +10,7 @@ import { cancelDirectZipJob, getDirectZipJob, listActiveDirectZipJobs, triggerDi
 import { batchVideoDownload } from './services/batchVideoDownload';
 import { getToken } from './services/authService';
 import { createPublicShare } from './services/workspaceService';
+import { prepareAlbumPhotoSelection } from './services/photoAlbumTransferService';
 
 
 
@@ -56,7 +58,7 @@ function getMediaLabel(item) {
   return getMediaKind(item) === 'video' ? '视频' : '照片';
 }
 
-export default function TransferStation({ onInternalShare, hideLauncher = false, enableDraftPhotoDrag = false }) {
+export default function TransferStation({ onInternalShare, onCopyAlbumPhotos, hideLauncher = false, enableDraftPhotoDrag = false }) {
   const detectMobile = React.useCallback(() => {
     if (typeof window === 'undefined') return false;
     const width = window.innerWidth || 0;
@@ -452,6 +454,15 @@ export default function TransferStation({ onInternalShare, hideLauncher = false,
     setShareOptionsOpen(false);
     setOpen(false);
     onInternalShare(ids);
+  };
+
+  const startAlbumCopy = () => {
+    const selection = prepareAlbumPhotoSelection(getAll());
+    if (!selection.photoIds.length) return Toast.warning('中转站内没有已入库的照片');
+    setExpanded(false);
+    setShareOptionsOpen(false);
+    setOpen(false);
+    onCopyAlbumPhotos(selection);
   };
 
   const getPhotoUrl = React.useCallback((p) => {
@@ -1090,6 +1101,8 @@ export default function TransferStation({ onInternalShare, hideLauncher = false,
         </div>
       </div>
 
+      {onCopyAlbumPhotos && count > 0 && <Button type="tertiary" size="small" onClick={startAlbumCopy}
+        icon={<FolderInput size={15} />}>复制到相册</Button>}
       <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
         {items && items.length ? items.map((p, idx) =>
       <div

@@ -43,6 +43,7 @@ const { createPhotoSearchStream } = require('../lib/photo_search_stream');
 const { resolveFolderSearchScope, resolveWorkspaceSearchScope } = require('../lib/photo_search_scope');
 const { photoOwnerFilter } = require('../lib/access_policy');
 const photosDao = require('../lib/queries/photos');
+const { listPhotoTransferTargets, transferPhotos } = require('../lib/photo_album_transfer');
 const {
   resolveWorkspace, requireProjectAccess, requirePhotoAccess, requirePhotosAccess, sendWorkspaceError,
   assertNoActiveCopySource, WorkspaceAccessError,
@@ -952,6 +953,26 @@ router.get('/search', async (req, res) => {
       try { await stream.send({ type: 'error', message: '检索暂时中断，请重试。' }); stream.end(); } catch { }
     } else res.status(500).json({ error: 'Internal server error' });
   } finally { stream?.dispose(); }
+});
+
+router.get('/album-transfer-targets', requirePermission('photos.view'), async (req, res) => {
+  try {
+    res.set('Cache-Control', 'private, no-store').json(await listPhotoTransferTargets(req));
+  } catch (error) {
+    if (sendWorkspaceError(res, error)) return;
+    console.error('[album-transfer] list failed:', error.code || error.message);
+    res.status(500).json({ error: 'ALBUM_TRANSFER_FAILED' });
+  }
+});
+
+router.post('/album-transfer', requirePermission('photos.view'), async (req, res) => {
+  try {
+    res.json(await transferPhotos(req));
+  } catch (error) {
+    if (sendWorkspaceError(res, error)) return;
+    console.error('[album-transfer] transfer failed:', error.code || error.message);
+    res.status(500).json({ error: 'ALBUM_TRANSFER_FAILED' });
+  }
 });
 
 // 照片删除

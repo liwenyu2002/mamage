@@ -10,7 +10,8 @@ const load = createRequire(path.join(root, 'apps/server/package.json'));
 const mysql = load('mysql2/promise');
 const serverRoot = path.join(root, 'apps/server');
 const suites = ['test_workspace_access', 'test_workspace_share', 'test_workspace_copy',
-  'test_workspace_internal_share_route', 'test_workspace_video_assets', 'test_workspace_desktop', 'test_distributed_runtime'];
+  'test_workspace_internal_share_route', 'test_workspace_video_assets', 'test_workspace_desktop',
+  'test_photo_album_transfer', 'test_distributed_runtime'];
 
 async function unusedPort() {
   const server = net.createServer();

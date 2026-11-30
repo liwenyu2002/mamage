@@ -283,6 +283,7 @@ module.exports = {
   positiveId,
   unitRoleAllows,
   photoDeleteScope,
+  assertPhotoDeleteOwnership,
   metadataEditScope,
   hasInternalShare,
   resolveWorkspace,

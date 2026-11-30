@@ -40,6 +40,7 @@ const ShareView = lazyWithPreload(() => import(/* webpackChunkName: "share-view"
 const AuthPage = lazyWithPreload(() => import(/* webpackChunkName: "auth-page" */'./AuthPage'));
 const CreateAlbumModal = lazyWithPreload(() => import(/* webpackChunkName: "create-album" */'./CreateAlbumModal'));
 const TransferStation = lazyWithPreload(() => import(/* webpackChunkName: "transfer-station" */'./TransferStation'));
+const AlbumPhotoTransferDialog = React.lazy(() => import('./AlbumPhotoTransferDialog'));
 const BatchVideoDownload = lazyWithPreload(() => import(/* webpackChunkName: "video-download" */'./BatchVideoDownload'));
 const PhotoPreviewOverlay = lazyWithPreload(() => import(/* webpackChunkName: "photo-preview" */'./PhotoPreviewOverlay.jsx'));
 const Scenery = lazyWithPreload(() => import(/* webpackChunkName: "scenery" */'./Scenery'));
@@ -264,6 +265,8 @@ function App() {
   const [photoPreviewDescription, setPhotoPreviewDescription] = React.useState('');
   const [photoPreviewTags, setPhotoPreviewTags] = React.useState([]);
   const [mountTransferStation, setMountTransferStation] = React.useState(false);
+  const [stationAlbumCopy, setStationAlbumCopy] = React.useState(null);
+  const [albumCopyReceipt, setAlbumCopyReceipt] = React.useState(null);
   const isSharePath = (() => {
     try {
       return typeof window !== 'undefined' && window.location && window.location.pathname && window.location.pathname.startsWith('/share/');
@@ -1518,6 +1521,7 @@ function App() {
               onProjectHeaderChange={setActiveProjectHeader}
               onShareAlbum={!isDemoPath && canShareWorkspace ? openAlbumShare : null}
               shareUnitId={workspaceInfo?.activeUnitId}
+              albumCopyReceipt={albumCopyReceipt}
               searchRequest={scopedSearchRequest} />
             }
             </LazyPanel> :
@@ -1864,6 +1868,9 @@ function App() {
       <LazySilent>
           <TransferStation hideLauncher={selectedNav === 'account' || personalView || (selectedNav === 'college-window' && (!collegeWindowActive || isMobileHeader))}
           enableDraftPhotoDrag={collegeWindowActive || (selectedNav === 'function' && canUseMediaStudio && activeMediaPlatform.editor !== 'video')}
+          onCopyAlbumPhotos={!isDemoPath && canAll('upload.photo') ? selection => setStationAlbumCopy({
+            ...selection, unitId: workspaceInfo?.activeUnitId || currentUser?.activeUnitId || null
+          }) : null}
           onInternalShare={(photoIds) => {
           if (!workspaceInfo?.activeUnitId) return Toast.warning('请先切换到部门工作空间');
           setAlbumShareProject(null);
@@ -1872,6 +1879,8 @@ function App() {
         }} />
         </LazySilent> :
       null}
+      {stationAlbumCopy && <LazySilent><AlbumPhotoTransferDialog {...stationAlbumCopy}
+        onClose={() => setStationAlbumCopy(null)} onComplete={setAlbumCopyReceipt} /></LazySilent>}
       {workspacePanelOpen ?
       <LazySilent>
           <WorkspacePanel visible={workspacePanelOpen} workspaceInfo={workspaceInfo}

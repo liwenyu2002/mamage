@@ -101,6 +101,7 @@ async function main() {
         description: 'Original description', eventDate: '2026-10-30', tags: ['original'], timelineEnabled: timeline,
         timelineSections: timeline ? [{ id: 21, name: 'Opening', sortOrder: 0 }, { id: 22, name: 'Closing', sortOrder: 1 }] : [] };
       let rejectDelete = false, rejectAlbumDelete = true, albumDeleted = false;
+      let rejectTransfer = false;
       let holdUpload = null, holdVideo = null, holdEdit = null, holdAlbumDelete = null, page;
       const base = `http://127.0.0.1:${server.address().port}`;
       const snapshot = () => ({ ...project, images: photos, count: photos.length });
@@ -115,6 +116,21 @@ async function main() {
           if (!p.startsWith('/api/')) return route.continue();
           const send = json => route.fulfill({ json });
           if (p.startsWith('/api/image/')) return route.fulfill({ contentType: 'image/jpeg', body: picture });
+          if (p === '/api/photos/album-transfer-targets') {
+            assert.equal(req.headers()['x-mamage-unit-id'], '1');
+            assert.ok(url.searchParams.get('photoIds'));
+            return send({ albums: [
+              { id: 9002, name: '本部门相册', unitName: 'Integration group', date: '2026-10-31' },
+              { id: 9003, name: '共同编辑相册', unitName: 'Other group', date: '2026-10-31', shared: true },
+            ] });
+          }
+          if (p === '/api/photos/album-transfer') {
+            const body = req.postDataJSON();
+            writes.push({ kind: 'transfer', body, unit: req.headers()['x-mamage-unit-id'] });
+            if (rejectTransfer) return route.fulfill({ status: 502, json: { error: 'ALBUM_TRANSFER_STORAGE_ERROR' } });
+            if (body.mode === 'move') photos = photos.filter(photo => !body.photoIds.includes(photo.id));
+            return send({ ...body, photoIds: body.mode === 'copy' ? body.photoIds.map(id => id + 10000) : body.photoIds });
+          }
           if (req.method() === 'POST' && p === '/api/photos/delete') {
             const body = req.postDataJSON(); writes.push({ kind: 'delete', path: p, method: req.method(), body });
             if (rejectDelete) { rejectDelete = false; return route.fulfill({ status: 403, json: { error: 'PHOTO_DELETE_FORBIDDEN' } }); }
@@ -201,6 +217,7 @@ async function main() {
         };
         const remove = dock.getByRole('button', { name: '删除所选内容', exact: true });
         await select().click();
+        if (scope === 'none') assert.equal(await page.getByRole('button', { name: '转到相册', exact: true }).count(), 0);
         assert.equal(await remove.isDisabled(), true);
         await check(12).check();
         assert.equal(await remove.isEnabled(), ['unit', 'organization'].includes(scope), 'Peer photo deletion follows scope');
@@ -330,6 +347,67 @@ async function main() {
             assert.equal(externalUploads.length, 1, 'Dragging a local file into the album still uploads once');
             assert.deepEqual(externalUploads[0].fields, { projectId: '9001', ...(timeline ? { timelineSectionId: '22' } : {}) });
           }
+
+          const transferButton = page.getByRole('button', { name: '转到相册', exact: true });
+          const transfer = page.getByRole('dialog', { name: '转到相册', exact: true });
+          const transferWrites = () => writes.filter(write => write.kind === 'transfer');
+          await select().click();
+          await check(91).check();
+          await check(92).check();
+          await transferButton.click();
+          await transfer.getByText('不含 1 个视频或未入库项目', { exact: true }).waitFor();
+          assert.equal(await transfer.getByRole('button', { name: '复制', exact: true }).getAttribute('aria-pressed'), 'true');
+          await transfer.getByRole('searchbox').fill('Other group');
+          await transfer.getByRole('radio', { name: /^共同编辑相册/ }).check();
+          assert.equal(await transfer.getByRole('radio').count(), 1);
+          await assertLayout(page, transfer);
+          await page.screenshot({ path: path.join(output, `${scope}-${width}-transfer.png`), animations: 'disabled' });
+          await transfer.getByRole('button', { name: '复制 1 张照片', exact: true }).click();
+          await transfer.waitFor({ state: 'hidden' });
+          assert.deepEqual(transferWrites()[0], { kind: 'transfer', body: { mode: 'copy', photoIds: [91], targetProjectId: 9003 }, unit: '1' });
+          await page.locator('[data-photo-id="91"]').waitFor();
+
+          const stationMenu = width < 900 ? page.getByRole('button', { name: '中转站菜单', exact: true })
+            : page.getByTitle('中转站', { exact: true });
+          const showStationAction = async action => {
+            if (!await action.isVisible() || await action.evaluate(el => getComputedStyle(el).pointerEvents === 'none')) {
+              await stationMenu.click();
+            }
+            await action.click();
+          };
+          const stationStore = width < 900 ? page.getByRole('button', { name: '存入', exact: true })
+            : page.getByTitle('存入当前选择', { exact: true });
+          const stationPreview = width < 900 ? page.getByRole('button', { name: '预览', exact: true })
+            : page.getByTitle('展开中转预览', { exact: true });
+          await select().click();
+          await check(91).check();
+          await showStationAction(stationStore);
+          const stationIds = await page.evaluate(() => JSON.parse(localStorage.getItem('photo-transfer-selection') || '[]').map(photo => Number(photo.id)));
+          assert.ok(stationIds.includes(91));
+          await showStationAction(stationPreview);
+          await page.getByRole('button', { name: '复制到相册', exact: true }).click();
+          const stationCopy = page.getByRole('dialog', { name: '复制到相册', exact: true });
+          await stationCopy.getByRole('radio', { name: /^本部门相册/ }).check();
+          assert.equal(await stationCopy.getByRole('button', { name: '移动', exact: true }).count(), 0);
+          await assertLayout(page, stationCopy);
+          await stationCopy.getByRole('button', { name: /^复制 \d+ 张照片$/ }).click();
+          await stationCopy.waitFor({ state: 'hidden' });
+          assert.deepEqual(transferWrites()[1], { kind: 'transfer', body: { mode: 'copy', photoIds: stationIds, targetProjectId: 9002 }, unit: '1' });
+          assert.deepEqual(await page.evaluate(() => JSON.parse(localStorage.getItem('photo-transfer-selection')).map(photo => Number(photo.id))), stationIds);
+
+          await transferButton.click();
+          await transfer.getByRole('button', { name: '移动', exact: true }).click();
+          await transfer.getByRole('radio', { name: /^共同编辑相册/ }).check();
+          rejectTransfer = true;
+          const move = transfer.getByRole('button', { name: '移动 1 张照片', exact: true });
+          await move.click();
+          await transfer.getByText(/本次没有改变相册/).waitFor();
+          assert.equal(await check(91).isChecked(), true);
+          rejectTransfer = false;
+          await move.click();
+          await transfer.waitFor({ state: 'hidden' });
+          await page.locator('[data-photo-id="91"]').waitFor({ state: 'detached' });
+          assert.deepEqual(transferWrites()[3], { kind: 'transfer', body: { mode: 'move', photoIds: [91], targetProjectId: 9003 }, unit: '1' });
 
           await dock.getByRole('button', { name: '打开功能', exact: true }).click();
           await page.getByRole('button', { name: '修改相册信息', exact: true }).click();
