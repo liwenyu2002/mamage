@@ -111,16 +111,20 @@ async function main() {
           const edit = panel.getByRole('button', { name: '编辑新教师的权限', exact: true });
           const search = panel.getByRole('textbox', { name: '搜索用户' });
           const review = panel.getByRole('region', { name: '校园 IAM 待关联', exact: true });
+          const waitForSearch = query => page.waitForResponse(response => {
+            const url = new URL(response.url());
+            return url.pathname === '/api/users/access' && (url.searchParams.get('q') || '') === query && response.ok();
+          });
           await panel.getByText('没有待审批的申请', { exact: true }).waitFor();
           await search.fill('待关联老师 ');
           await review.getByText('待关联老师', { exact: true }).waitFor();
           assert.equal(await panel.getByText('没有符合条件的用户', { exact: true }).count(), 0);
           assert.equal(await review.getByRole('button', { name: /权限|合并/ }).count(), 0);
-          await review.getByRole('button', { name: '查找 待关联老师 的旧账号', exact: true }).click();
+          await Promise.all([waitForSearch(teacher.email), review.getByRole('button', { name: '查找 待关联老师 的旧账号', exact: true }).click()]);
           await edit.waitFor();
           assert.equal(await search.inputValue(), teacher.email);
           assert.equal(writes.length, 0);
-          await search.clear();
+          await Promise.all([waitForSearch(''), search.clear()]);
           await panel.getByText('当前账号', { exact: true }).waitFor();
           assert.equal(await review.count(), 0);
           await edit.click();
