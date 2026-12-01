@@ -33,6 +33,7 @@ async function check(browser, width, jpeg) {
   page.on('pageerror', error => errors.push(error.message));
   await page.addInitScript(photos => {
     localStorage.setItem('mamage_jwt_token', 'test-operator');
+    localStorage.setItem('mamage-viewer-appearance', JSON.stringify({ dark: photos.length > 0 }));
     if (photos.length) localStorage.setItem('photo-transfer-selection', JSON.stringify(photos));
   }, width > 1024 ? [] : galleryPhotos);
   await page.route('**/*', route => new URL(route.request().url()).origin === base.origin ? route.continue() : route.abort());
@@ -93,7 +94,24 @@ async function check(browser, width, jpeg) {
   try {
     await page.goto(new URL('/college-window', base).href);
     await page.getByRole('heading', { name: '学院窗供图' }).waitFor();
-    await page.getByRole('textbox', { name: '选图需求' }).fill('挑两张适合相框展示的校园活动照片');
+    const field = page.getByRole('textbox', { name: '选图需求' });
+    const review = page.getByRole('group', { name: '学院窗视图' }).getByRole('button', { name: '选图确认' });
+    assert.equal(await review.getAttribute('aria-pressed'), 'true');
+    assert.equal(await field.getAttribute('maxlength'), '160');
+    await field.fill('挑两张适合相框展示的校园活动照片');
+    if (width <= 1024) {
+      assert.equal(await page.locator('html').getAttribute('data-glass-theme'), 'dark');
+      const colors = await field.evaluate(el => {
+        const probe = document.createElement('span');
+        probe.style.cssText = 'background-color:var(--glass-control-fill);color:var(--glass-ink)';
+        el.parentElement.append(probe);
+        const pair = node => [getComputedStyle(node).backgroundColor, getComputedStyle(node).color];
+        const actual = pair(el), expected = pair(probe);
+        probe.remove();
+        return { actual, expected };
+      });
+      assert.deepEqual(colors.actual, colors.expected, 'The field uses the same dark surface and text as the shared inputs');
+    }
     await page.getByRole('button', { name: 'AI 选图', exact: true }).click();
     await page.getByRole('button', { name: '预览 不选这张', exact: true }).waitFor();
     await page.getByText('本轮匹配 3 张，已加载 2 张', { exact: true }).waitFor();

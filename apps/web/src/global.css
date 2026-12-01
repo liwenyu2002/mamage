@@ -8,7 +8,7 @@
     --lg-blue: #111;
     --lg-teal: #4a4a4a;
     --lg-warm: #ffb84d;
-    --lg-radius: 22px;        /* 面板/弹窗档（与 .mamage-modal-content 一致） */
+    --lg-radius: 22px;        /* 玻璃面板 */
     --lg-radius-sm: 14px;     /* 输入框/小卡片档（与 .mamage-input-wrapper 一致） */
     --lg-radius-pill: 999px;  /* 按钮/标签胶囊档 */
     /* ui 组件库控件的玻璃参数（此前只活在 fallback 里，现在是真实旋钮） */
@@ -229,7 +229,6 @@ textarea {
     .mamage-header,
     .mamage-header.is-desktop-header.is-project-detail::before,
     .mamage-mobile-nav-panel,
-    .mamage-modal-content,
     .mamage-popover-content,
     .mamage-sidesheet-content,
     .liquid-glass-panel {
@@ -238,7 +237,6 @@ textarea {
 }
 
 .mamage-header::before,
-.mamage-modal-content::before,
 .mamage-popover-content::before,
 .mamage-sidesheet-content::before {
     content: '';
@@ -1424,7 +1422,6 @@ textarea {
     .mamage-shell::after,
     .mamage-header::before,
     .mamage-desktop-project-notch::before,
-    .mamage-modal-content::before,
     .mamage-popover-content::before,
     .mamage-sidesheet-content::before,
     .mamage-mobile-nav-backdrop,
@@ -1481,7 +1478,6 @@ textarea {
 
 @supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
     .mamage-header,
-    .mamage-modal-content,
     .mamage-popover-content,
     .mamage-sidesheet-content,
     .liquid-glass-panel,
@@ -1492,7 +1488,6 @@ textarea {
     .detail-upload-trigger,
     .detail-photo,
     .selection-bar,
-    .detail-modal .mamage-modal-content,
     .upload-preview-wrap,
     .similarity-group,
     .viewer-main,
@@ -1889,8 +1884,8 @@ textarea {
 .findme-body { display: flex; flex-direction: column; gap: 12px; }
 .findme-pick { display: flex; flex-direction: column; gap: 10px; }
 .findme-preview {
-    width: 100%; height: 200px; border-radius: 14px; overflow: hidden; cursor: pointer;
-    background: rgba(0, 0, 0, 0.04); border: 1.5px dashed rgba(0, 0, 0, 0.18);
+    width: 100%; height: 180px; border-radius: var(--mamage-control-radius); overflow: hidden; cursor: pointer;
+    background: var(--glass-control-fill); border: 1px dashed var(--glass-control-line);
     display: flex; align-items: center; justify-content: center;
 }
 .findme-preview img { width: 100%; height: 100%; object-fit: contain; background: #0a0a0a; }
@@ -1907,14 +1902,15 @@ textarea {
     object-fit: cover;
     transform: scaleX(-1);
 }
-.findme-preview-empty { display: flex; flex-direction: column; align-items: center; gap: 6px; color: #6b7280; font-size: 13px; }
-.findme-preview-icon { font-size: 34px; }
-.findme-pick-actions { display: flex; gap: 8px; flex-wrap: wrap; }
+.findme-preview-empty { display: flex; flex-direction: column; align-items: center; gap: 8px; color: var(--glass-muted); font-size: 13px; }
+.findme-preview-icon { width: 32px; height: 32px; color: var(--glass-ink); }
+.findme-note { font-size: 12px; color: var(--glass-muted); }
+.findme-note a { color: var(--glass-ink); }
 .findme-error {
     padding: 10px 12px; border-radius: 10px; font-size: 13px;
-    background: rgba(220, 38, 38, 0.08); color: #b91c1c; border: 1px solid rgba(220, 38, 38, 0.18);
+    background: var(--glass-danger-fill); color: var(--glass-danger-ink); border: 1px solid var(--glass-line);
 }
-.findme-result-head { font-size: 13px; font-weight: 700; color: #0f172a; }
+.findme-result-head { font-size: 13px; font-weight: 700; color: var(--glass-ink); }
 .findme-grid {
     display: grid; grid-template-columns: repeat(auto-fill, minmax(96px, 1fr)); gap: 8px;
     max-height: 320px; overflow-y: auto;

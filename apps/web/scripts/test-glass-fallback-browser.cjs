@@ -141,6 +141,7 @@ async function main() {
             check(material.alpha < .9, `${name}: normal material unexpectedly became opaque (${material.alpha.toFixed(3)})`);
             check(material.backdropFilter !== 'none', `${name}: normal material lost its backdrop`);
             const readableAlpha = { 'display-settings': .82, account: .82, 'album-card-menu': .82, 'album-selection-actions': .82,
+              'create-album-dialog': .82, 'share-album-dialog': .82, 'site-dark-edit-dialog': .86,
               'viewer-dark-settings': .86, 'viewer-dark-details': .86 }[name];
             if (readableAlpha) check(Math.abs(material.alpha - readableAlpha) < .01, `${name}: expected normal readable alpha ${readableAlpha}, got ${material.alpha}`);
           }
@@ -213,6 +214,27 @@ async function main() {
           await page.getByRole('button', { name: `更多操作 ${album.name}`, exact: true }).click();
           await inspect('album-card-menu', '.desktop-photo-menu');
         });
+        await step('workflow-dialogs', async () => {
+          await home();
+          await page.getByRole('button', { name: '新建相册或文件夹', exact: true }).click();
+          const create = page.getByRole('dialog', { name: '新建', exact: true });
+          await create.getByRole('textbox', { name: /相册名称/ }).fill('春季校园设计展');
+          await inspect('create-album-dialog', '.cam-modal .mamage-modal-content');
+          const buttons = await create.evaluate(node => {
+            const primary = getComputedStyle(node.querySelector('.mamage-modal-footer .mamage-button-primary'));
+            const active = getComputedStyle(node.querySelector('.mamage-segmented button[aria-pressed="true"]'));
+            return { radius: parseFloat(primary.borderTopLeftRadius), edge: primary.boxShadow,
+              shade: active.backgroundColor.match(/[\d.]+/g).slice(0, 3).map(Number) };
+          });
+          check(buttons.radius >= 20 && buttons.edge !== 'none', 'The main action should keep its glass capsule and highlight');
+          check(Math.max(...buttons.shade) - Math.min(...buttons.shade) <= 8, 'Selected controls should use the neutral glass palette');
+          await create.getByRole('button', { name: '取消', exact: true }).click();
+          await create.waitFor({ state: 'detached' });
+          await page.goto(`${base}/?folder=root`);
+          await page.getByRole('button', { name: `更多操作 ${album.name}`, exact: true }).click();
+          await page.getByRole('menuitem', { name: '共享相册', exact: true }).click();
+          await inspect('share-album-dialog', '.workspace-dialog .mamage-modal-content');
+        });
         await step('album-actions', async () => {
           await page.goto(`${base}/?projectId=9001`);
           const dock = page.getByRole('navigation', { name: '相册底部操作', exact: true }); await dock.waitFor();
@@ -276,6 +298,8 @@ async function main() {
           const actionColor = await page.locator('.detail-action-tile').first().evaluate(node => getComputedStyle(node).color);
           check(actionColor.match(/[\d.]+/g)?.slice(0, 3).every(channel => Number(channel) > 180),
             `Dark album action text is not readable: ${actionColor}`);
+          await page.getByRole('button', { name: '修改相册信息', exact: true }).click();
+          await inspect('site-dark-edit-dialog', '.detail-edit-modal .mamage-modal-content');
           await page.goto(`${base}/?projectId=9001&photoId=11`);
           const viewer = page.locator('.viewer-overlay'); await viewer.waitFor();
           await page.locator('.viewer-slide.is-active img').first().evaluate(img => img.decode());
@@ -300,7 +324,7 @@ async function main() {
           check(await page.locator('html').getAttribute('data-glass-theme') === 'light', 'Viewer switch did not restore the whole site to light');
           await page.screenshot({ path: path.join(output, `${prefix}-site-restored-light.png`), animations: 'disabled' });
         });
-        check(result.surfaces.length === 18, `Expected all 18 material surfaces, got ${result.surfaces.length}`);
+        check(result.surfaces.length === 21, `Expected all 21 material surfaces, got ${result.surfaces.length}`);
         check(result.errors.length === 0, `Page errors: ${JSON.stringify(result.errors)}`);
         check(result.unexpectedRequests.length === 0, `Blocked external requests: ${JSON.stringify(result.unexpectedRequests)}`);
         check(result.writes.length === 0, `Unexpected writes blocked: ${JSON.stringify(result.writes)}`);

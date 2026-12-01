@@ -1,5 +1,5 @@
 import React from 'react';
-import { Button, Modal, Toast } from './ui';
+import { Button, Modal, SegmentedControl, TextArea, Toast } from './ui';
 import { IconChevronRight, IconPlus, IconSparkleAI, IconClose, IconShare } from './ui/icons';
 import { request, resolveAssetUrl } from './services/request';
 import { getAll as getStationItems, getMediaKind, subscribe as subscribeStation, STATION_PHOTO_DRAG_TYPE } from './services/transferStore';
@@ -407,17 +407,16 @@ export default function CollegeWindow({ unitId, draft }) {
   return <section className="college-window" aria-labelledby="college-window-title">
     <header className="college-window-header">
       <h1 id="college-window-title">学院窗供图</h1>
-      <nav className="college-window-tabs" aria-label="学院窗">
-        <button type="button" aria-pressed={view === 'review'} disabled={Boolean(pending)} onClick={() => changeView('review')}>选图确认</button>
-        <button type="button" aria-pressed={view === 'published'} disabled={Boolean(pending)} onClick={() => changeView('published')}>已发布</button>
-      </nav>
+      <SegmentedControl className="college-window-tabs" compact label="学院窗视图" value={view}
+        options={[{ value: 'review', label: '选图确认' }, { value: 'published', label: '已发布' }]}
+        disabled={Boolean(pending)} onChange={changeView} />
     </header>
 
     {view === 'review' && <div className="college-window-search">
-      <label htmlFor="college-window-query">选图需求</label>
-      <textarea id="college-window-query" rows={2} value={query} maxLength={160}
+      <label className="mamage-field-label" htmlFor="college-window-query">选图需求</label>
+      <TextArea id="college-window-query" rows={2} value={query} maxLength={160}
         placeholder="最近三个月的校园活动，选 10 张有现场感的照片"
-        onChange={event => setQuery(event.target.value)} />
+        onChange={setQuery} />
       <div className="college-window-actions">
         <Button type="primary" icon={<IconSparkleAI />} loading={pending === 'ai'} onClick={search}
           disabled={!query.trim() || busy}>{candidates.length ? 'AI 补选' : 'AI 选图'}</Button>

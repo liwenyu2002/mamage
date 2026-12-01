@@ -18,6 +18,10 @@ async function main() {
       for (const noBackdrop of [false, true]) {
         const label = `${size.width}x${size.height}${noBackdrop ? '-no-backdrop' : ''}`;
         const context = await browser.newContext({ viewport: size, isMobile: size.width < 640, hasTouch: size.width < 900 });
+        if (noBackdrop) await context.addInitScript(() => {
+          const supports = CSS.supports.bind(CSS);
+          CSS.supports = (...args) => /^(?:-webkit-)?backdrop-filter$/.test(args[0]) ? false : supports(...args);
+        });
         const page = await context.newPage();
         const errors = [], requests = [];
         page.on('pageerror', error => errors.push(error.message));
@@ -73,9 +77,13 @@ async function main() {
         const cr = await calendar.boundingBox();
         assert(cr.x >= 0 && cr.y >= 0 && cr.x + cr.width <= size.width + 1 && cr.y + cr.height <= size.height + 1, `${label}: calendar fits`);
         assert(await calendar.evaluate(el => {
-          const parts = getComputedStyle(el).backgroundColor.match(/[\d.]+/g).map(Number);
-          return parts.length === 3 || parts[3] >= .9;
-        }), 'Calendar is readable');
+          const style = getComputedStyle(el);
+          const parts = style.backgroundColor.match(/[\d.]+/g).map(Number);
+          const alpha = parts.length === 3 ? 1 : parts[3];
+          return document.documentElement.dataset.glassFallback === 'true'
+            ? alpha >= .9
+            : alpha >= .8 && (style.backdropFilter || style.webkitBackdropFilter)?.includes('blur(');
+        }), 'Calendar uses readable glass, with a high-opacity fill only in fallback');
         await calendar.getByRole('button', { name: '15', exact: true }).click();
         assert.equal(await calendar.count(), 0);
         assert(await page.locator('.album-details-fields .mamage-dtp-value').textContent());
@@ -192,6 +200,8 @@ async function checkLayout(page, viewport) {
     const footer = el.querySelector('.mamage-modal-footer');
     return {
       surface: getComputedStyle(el.querySelector('.mamage-modal-content')).backgroundColor,
+      backdrop: getComputedStyle(el.querySelector('.mamage-modal-content')).backdropFilter,
+      fallback: document.documentElement.dataset.glassFallback === 'true',
       outline: getComputedStyle(el).outlineStyle,
       dialog: rect(el), header: rect(el.querySelector('.mamage-modal-header')), footer: rect(footer),
       body: { ...rect(body), scrollWidth: body.scrollWidth, clientWidth: body.clientWidth, scrollTop: body.scrollTop, scrollHeight: body.scrollHeight },
@@ -203,7 +213,9 @@ async function checkLayout(page, viewport) {
     };
   });
   const parts = metrics.surface.match(/[\d.]+/g)?.map(Number) || [];
-  assert(parts.length === 3 || parts[3] >= .9, 'Album form needs a readable surface without backdrop-filter');
+  const alpha = parts.length === 3 ? 1 : parts[3];
+  assert(metrics.fallback ? alpha >= .9 : alpha >= .8 && alpha < .9 && metrics.backdrop?.includes('blur('),
+    'Album editor uses readable glass and only the fallback is nearly opaque');
   assert.equal(metrics.outline, 'none', 'Dialog container has no programmatic focus outline');
   assert(metrics.dialog.x >= -1 && metrics.dialog.right <= viewport.width + 1, 'Dialog fits horizontally');
   assert(metrics.dialog.y >= -1 && metrics.dialog.bottom <= viewport.height + 1, 'Dialog fits vertically');

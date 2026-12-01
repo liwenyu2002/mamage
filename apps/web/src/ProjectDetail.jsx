@@ -2465,6 +2465,7 @@ function ProjectDetailInner({
       content: '该环节下的照片不会被删除，会回落到"未归类"。',
       okText: '删除',
       cancelText: '取消',
+      okButtonProps: { type: 'danger' },
       onOk: () => runTimelineAction(
         () => deleteTimelineSection(projectId, section.id),
         '环节已删除'
@@ -2649,6 +2650,8 @@ function ProjectDetailInner({
     if (!projectId) return Toast.warning('无效的项目ID');
     Modal.confirm({
       title: '确认删除相册',
+      okText: '删除相册',
+      okButtonProps: { type: 'danger' },
       content: '删除后将不可恢复，且可能同时删除关联照片。确定要删除该相册吗？',
       onOk: async () => {
         setDeletingProject(true);
@@ -2809,6 +2812,8 @@ function ProjectDetailInner({
 
     Modal.confirm({
       title: '确认删除所选照片',
+      okText: '删除所选内容',
+      okButtonProps: { type: 'danger' },
       content: `删除后不可恢复，确定要删除所选的 ${ids.length} 项照片或视频吗？`,
       onOk: async () => {
         setDeletingPhotos(true);
@@ -4964,6 +4969,8 @@ function ProjectDetailInner({
     if (!ids.length) return Toast.warning('请先选择要删除的照片');
     Modal.confirm({
       title: '确认删除所选照片',
+      okText: '删除所选照片',
+      okButtonProps: { type: 'danger' },
       content: `删除后不可恢复，确定要删除 ${ids.length} 张照片吗？`,
       onOk: async () => {
         const ok = await performSimDelete(ids);
@@ -4980,6 +4987,8 @@ function ProjectDetailInner({
     }
     Modal.confirm({
       title: '确认删除照片',
+      okText: '删除照片',
+      okButtonProps: { type: 'danger' },
       content: `删除后不可恢复，确定要删除「${titleText || `#${id}`}」吗？`,
       onOk: () => performSimDelete([String(id)])
     });
@@ -5770,7 +5779,7 @@ function ProjectDetailInner({
             }}
             aria-label="拍照找我">
             
-            <span className="detail-action-icon is-accent-violet" aria-hidden="true">📸</span>
+            <span className="detail-action-icon is-accent-violet" aria-hidden="true"><IconFaceScan /></span>
             <span className="detail-action-copy">
               <span className="detail-action-title">拍照找我</span>
               <span className="detail-action-desc">自拍一张，找出有你的照片</span>

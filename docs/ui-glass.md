@@ -24,6 +24,16 @@ display controls; `ui/glassAppearance.js` owns the shared, persistent appearance
   disables transitions.
 - Keep component CSS limited to layout and content. Existing-selector adapters
   in the library handle older components without duplicating material recipes.
+- Use the shared `Modal` header and footer for workflow dialogs. Put the
+  primary action in `onOk` or `footer`, not at the end of a scrolling form.
+  Both portal and native dialogs use the existing readable glass material and
+  theme blur. Only the shared no-compositor fallback uses the high-opacity fill.
+  Keep header, body and footer on one surface; avoid separate opaque bands.
+- Use `Button`, `Input` / `TextArea`, `GlassSelect` and `SegmentedControl`
+  for ordinary workflow controls. The control tokens own borders, focus,
+  selected states and theme colors. Use translucent fields and the existing
+  neutral capsules; do not add local button skins to forms. Destructive
+  confirmations use the danger variant and name the action explicitly.
 - Native focus rings, disabled/error states, and permission checks remain intact.
 - Headers with dropdown children render their material on a pseudo-element;
   applying backdrop blur to the parent prevents the dropdown seeing the page.

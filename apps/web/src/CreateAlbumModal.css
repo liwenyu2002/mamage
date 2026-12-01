@@ -12,10 +12,8 @@
 .cam-album-fields[hidden], .cam-folder-fields[hidden] { display: none; }
 .cam-create-location { display: flex; gap: 8px; margin: 0; color: var(--album-form-muted); font-size: 12px; }
 .cam-create-location strong { font-weight: 500; color: var(--glass-ink); overflow-wrap: anywhere; }
-.cam-type-switch { display: flex; gap: 4px; padding: 4px; border-radius: 24px; background: var(--glass-line); }
-.cam-type-switch button { flex: 1; min-height: 40px; border: 0; border-radius: 20px; background: transparent; color: var(--glass-muted); font: inherit; font-size: 14px; cursor: pointer; }
-.cam-type-switch button[aria-pressed='true'] { background: var(--album-form-surface); color: var(--glass-ink); box-shadow: var(--glass-edge), 0 2px 6px #00000008; font-weight: 600; }
-.cam-folder-fields { display: grid; gap: 10px; }
+.cam-type-switch { align-self: flex-start; min-width: 164px; }
+.cam-folder-fields { display: grid; gap: 8px; }
 .cam-modal--compact .cam-album-fields { gap: 18px; }
 .cam-timeline-disclosure[hidden], .cam-link-import[hidden] { display: none; }
 .cam-modal--compact .cam-timeline-panel { padding: 8px 0 0; border: 0; background: none; box-shadow: none; }
@@ -28,20 +26,20 @@
 .cam-modal--compact .cam-upload-group-title { font-size: 13px; font-weight: 500; }
 :root .cam-modal--compact .cam-media-add {
   display: flex; width: 100%; min-height: 116px; align-items: center; justify-content: center; gap: 12px;
-  padding: 20px 16px; border: 1px solid var(--glass-line); border-radius: 16px;
-  background: var(--glass-material); box-shadow: inset 0 1px 0 var(--glass-glint);
+  padding: 20px 16px; border: 1px solid var(--glass-control-line); border-radius: var(--mamage-control-radius);
+  background: var(--glass-material); box-shadow: var(--glass-edge);
   color: var(--glass-ink); font: inherit; font-size: 14px; cursor: pointer;
   transition: background 160ms ease, border-color 160ms ease;
 }
 .cam-media-add > svg:first-child { width: 28px; height: 28px; color: var(--glass-muted); flex: none; }
 .cam-media-add > svg:last-child { width: 18px; height: 18px; flex: none; margin-left: auto; }
 .cam-media-add > span { margin-right: auto; }
-:root .cam-modal--compact .cam-media-add:hover { background: var(--glass-hover); border-color: var(--glass-rim); }
-.cam-modal--compact .is-drag-over .cam-media-add { outline: 2px solid var(--glass-ink); outline-offset: -2px; }
+:root .cam-modal--compact .cam-media-add:hover { background: var(--glass-control-hover); }
+.cam-modal--compact .is-drag-over .cam-media-add { outline: 2px solid var(--glass-focus); outline-offset: -2px; }
 :root .cam-modal .is-mobile-upload .cam-upload-group { padding: 0; border: 0; background: transparent; box-shadow: none; }
 :root .cam-modal .is-mobile-upload .cam-media-add {
   display: flex; align-items: center; gap: 10px; width: 100%; min-height: 48px; padding: 10px 14px;
-  border: 0; border-radius: 8px; background: var(--glass-line); box-shadow: none;
+  border: 1px solid var(--glass-control-line); border-radius: var(--mamage-control-radius); background: var(--glass-control-fill); box-shadow: var(--glass-edge);
   color: var(--glass-ink); font: inherit; font-size: 14px; cursor: pointer;
 }
 .cam-modal .is-mobile-upload .cam-media-add > svg:first-child { width: 22px; height: 22px; }
@@ -49,19 +47,7 @@
 .cam-modal .is-mobile-upload :is(.cam-upload-group-count, .cam-upload-group-title em) { color: var(--glass-muted); }
 :root .cam-modal--compact .cam-file-picker { min-height: 32px; border: 0; border-radius: 8px; box-shadow: none; background: transparent; gap: 4px; padding: 4px 8px; }
 .cam-file-picker svg { width: 16px; height: 16px; flex: none; }
-:root .cam-modal--compact .mamage-modal-header { padding: 16px 22px 0; border: 0; }
-:root .cam-modal--compact .mamage-modal-title { font-size: 14px; font-weight: 500; color: var(--album-form-muted); }
-:root .cam-modal--compact .mamage-modal-close { width: 32px; height: 32px; flex-basis: 32px; box-shadow: none; background: var(--glass-line); }
-:root .cam-modal--compact .mamage-modal-body { padding: 12px 22px 20px; }
-:root .cam-modal--compact .mamage-modal-footer { display: flex; align-items: center; justify-content: flex-end; gap: 12px; padding: 14px 22px; background: transparent; }
-:root .cam-modal--compact .mamage-modal-footer .mamage-button { width: auto; min-width: 76px; min-height: 40px; padding: 0 20px; border-radius: 20px; font-size: 14px; }
-:root .cam-modal--compact .mamage-modal-footer .mamage-button-tertiary { margin-right: auto; padding-left: 0; min-width: 44px; background: none !important; box-shadow: none !important; border: 0; color: var(--album-form-muted); }
-:root .cam-modal--compact .mamage-modal-footer .mamage-button-primary { background: var(--glass-ink) !important; color: var(--album-form-surface) !important; box-shadow: none !important; border: 0; }
-:root .cam-modal--compact .mamage-modal-footer .mamage-button-primary:disabled { opacity: .36; }
-.cam-modal--compact .cam-type-switch { align-self: flex-start; min-width: 190px; padding: 3px; border-radius: 20px; }
-.cam-modal--compact .cam-type-switch button { min-height: 32px; font-size: 13px; padding: 0 16px; }
 @media (max-width: 360px) {
-  :root .cam-modal--compact .mamage-modal-body { padding-inline: 18px; }
   .album-field-tools { gap: 2px; }
 }
 

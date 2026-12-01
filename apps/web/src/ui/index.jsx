@@ -1,7 +1,7 @@
 import React from 'react';
 import { createRoot } from 'react-dom/client';
 import { createPortal } from 'react-dom';
-import { IconChevronRight } from './icons';
+import { IconChevronRight, IconClose } from './icons';
 import './ui.css';
 
 function cx(...parts) {
@@ -25,6 +25,7 @@ function Button({
   disabled = false,
   loading = false,
   type = 'default',
+  htmlType = 'button',
   theme = '',
   size = '',
   icon = null,
@@ -34,7 +35,7 @@ function Button({
   return (
     <button
       {...rest}
-      type="button"
+      type={htmlType}
       data-glass-button=""
       className={cx(
         'mamage-button',
@@ -49,7 +50,7 @@ function Button({
       onClick={onClick}
     >
       {loading ? <span className="mamage-button-spinner" aria-hidden="true" /> : null}
-      {icon ? <span className="mamage-button-icon" aria-hidden="true">{icon}</span> : null}
+      {icon && !loading ? <span className="mamage-button-icon" aria-hidden="true">{icon}</span> : null}
       <span className="mamage-button-content">{children}</span>
     </button>
   );
@@ -467,12 +468,12 @@ function GlassSelect({ label, value, options = [], onChange, placeholder = '请�
   </div>;
 }
 
-function SegmentedControl({ options = [], value, onChange, label, kind = 'choice', className = '' }) {
+function SegmentedControl({ options = [], value, onChange, label, kind = 'choice', compact = false, disabled = false, className = '' }) {
   const selectedIndex = Math.max(0, options.findIndex((item) => item.value === value));
   const isTabs = kind === 'tabs';
 
   const onKeyDown = (event) => {
-    if (!isTabs || !['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key) || !options.length) return;
+    if (disabled || !isTabs || !['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key) || !options.length) return;
     event.preventDefault();
     const next = event.key === 'Home' ? 0 : event.key === 'End' ? options.length - 1
       : (selectedIndex + (event.key === 'ArrowRight' ? 1 : -1) + options.length) % options.length;
@@ -480,16 +481,17 @@ function SegmentedControl({ options = [], value, onChange, label, kind = 'choice
     event.currentTarget.querySelectorAll('[role="tab"]')[next]?.focus();
   };
 
-  return <div className={cx('mamage-segmented', isTabs && 'is-tabs', className)}
+  return <div className={cx('mamage-segmented', isTabs && 'is-tabs', compact && 'is-compact', className)}
     role={isTabs ? 'tablist' : 'group'} aria-label={label}
     style={{ '--mamage-segment-count': Math.max(1, options.length) }}
     onKeyDown={onKeyDown}>
     {options.map((item) => <button type="button" key={String(item.value)}
       role={isTabs ? 'tab' : undefined}
+      disabled={disabled}
       aria-selected={isTabs ? item.value === value : undefined}
       aria-pressed={isTabs ? undefined : item.value === value}
       tabIndex={isTabs && item.value !== value ? -1 : 0}
-      onClick={() => onChange?.(item.value)}>{item.label}</button>)}
+      onClick={() => onChange?.(item.value)}>{item.icon}{item.label}</button>)}
   </div>;
 }
 
@@ -523,17 +525,19 @@ function Tag({ children, className = '', size = '', type = '', color = '', onCli
 // 品牌加载动画：六路编织六边形依次传递高亮（源自 中关村学院 loader，浅色玻璃配色版）
 const HEXLOADER_ANGLES = [0, 60, 120, 180, 240, 300];
 
-function HexLoader({ size = 44, className = '' }) {
+function HexLoader({ size = 44, decorative = false, className = '' }) {
   const uid = React.useId();
+  const pixels = size === 'small' ? 24 : Number(size) > 0 && Number.isFinite(Number(size)) ? Number(size) : 44;
   const loopId = `mamage-hexloader-loop-${uid.replace(/[^a-zA-Z0-9_-]/g, '')}`;
   return (
     <svg
       className={cx('mamage-hexloader', className)}
       viewBox="-160 -160 320 320"
-      width={size}
-      height={size}
-      role="img"
-      aria-label="加载中"
+      width={pixels}
+      height={pixels}
+      role={decorative ? undefined : 'img'}
+      aria-hidden={decorative || undefined}
+      aria-label={decorative ? undefined : '加载中'}
     >
       <defs>
         <path
@@ -561,10 +565,10 @@ function HexLoader({ size = 44, className = '' }) {
   );
 }
 
-function Spin({ tip = '加载中', size = 44, className = '' }) {
+function Spin({ tip = '加载中', size = 44, inline = false, className = '' }) {
   return (
-    <div className={cx('mamage-spin', className)}>
-      <HexLoader size={size} />
+    <div className={cx('mamage-spin', inline && 'is-inline', className)}>
+      <HexLoader size={size} decorative={Boolean(tip)} />
       {tip ? <span className="mamage-spin-tip">{tip}</span> : null}
     </div>
   );
@@ -623,18 +627,31 @@ function Modal({
   maskStyle,
   maskRef,
   zIndex,
+  lockWhilePending = false,
 }) {
   const [pending, setPending] = React.useState(false);
+  const titleId = React.useId();
+  const dialogRef = React.useRef(null);
+  const locked = lockWhilePending && pending;
+  const canDismiss = closable && !locked;
 
   // Esc 关闭（标准弹窗交互；输入法组合键期间不触发）
   React.useEffect(() => {
     if (!visible || typeof document === 'undefined') return undefined;
     const onKey = (e) => {
-      if (e.key === 'Escape' && !e.isComposing && closable) onCancel?.();
+      if (e.key !== 'Escape' || e.isComposing || e.defaultPrevented) return;
+      let topMask, topLayer = -Infinity;
+      for (const mask of document.querySelectorAll('.mamage-modal-mask')) {
+        const layer = Number.parseInt(getComputedStyle(mask).zIndex, 10) || 0;
+        if (layer >= topLayer) { topMask = mask; topLayer = layer; }
+      }
+      if (topMask !== dialogRef.current?.parentElement) return;
+      e.preventDefault();
+      if (canDismiss) onCancel?.();
     };
     document.addEventListener('keydown', onKey);
     return () => document.removeEventListener('keydown', onKey);
-  }, [visible, closable, onCancel]);
+  }, [visible, canDismiss, onCancel]);
 
   if (!visible || typeof document === 'undefined') return null;
 
@@ -655,22 +672,25 @@ function Modal({
       style={{ ...maskStyle, zIndex }}
       onMouseDown={(e) => {
         // 点遮罩空白处关闭（按下即判定，避免拖选文本误关）
-        if (maskClosable && closable && e.target === e.currentTarget) onCancel?.();
+        if (maskClosable && canDismiss && e.target === e.currentTarget) onCancel?.();
       }}
     >
       <div
+        ref={dialogRef}
         className={cx('mamage-modal', className)}
-        style={{ width, maxWidth: width ? undefined : undefined }}
+        style={{ width }}
         role="dialog"
         aria-modal="true"
-        aria-label={typeof title === 'string' ? title : undefined}
+        aria-labelledby={title ? titleId : undefined}
       >
-        <div className="mamage-modal-content">
+        <div className="mamage-modal-content" data-glass="readable">
           <div className="mamage-modal-header">
-            <div className="mamage-modal-title">{title}</div>
+            <div id={titleId} className="mamage-modal-title">{title}</div>
             {headerActions}
             {closable ? (
-              <button type="button" className="mamage-modal-close" aria-label="关闭" onClick={onCancel}>×</button>
+              <button type="button" className="mamage-modal-close" aria-label="关闭" title="关闭" disabled={locked} onClick={onCancel}>
+                <IconClose aria-hidden="true" />
+              </button>
             ) : null}
           </div>
           <div className="mamage-modal-body" style={bodyStyle}>{children}</div>
@@ -678,8 +698,8 @@ function Modal({
             <div className="mamage-modal-footer">
               {footer !== undefined ? footer : (
                 <>
-                  <Button type="tertiary" onClick={onCancel}>{cancelText}</Button>
-                  <Button type="primary" loading={pending || okButtonProps.loading} disabled={okButtonProps.disabled} onClick={runOk}>
+                  <Button type="tertiary" disabled={locked} onClick={onCancel}>{cancelText}</Button>
+                  <Button type={okButtonProps.type || 'primary'} loading={pending || okButtonProps.loading} disabled={okButtonProps.disabled} onClick={runOk}>
                     {okText}
                   </Button>
                 </>
@@ -716,21 +736,29 @@ function MotionModal({ visible, onCancel, className = '', ...rest }) {
   }} className={cx('mamage-motion-modal', leaving && 'is-leaving', className)} />;
 }
 
-Modal.confirm = function confirm({ title = '确认操作', content, okText = '确定', cancelText = '取消', onOk, onCancel } = {}) {
+Modal.confirm = function confirm({ title = '确认操作', content, okText = '确定', cancelText = '取消', okButtonProps, onOk, onCancel } = {}) {
   if (typeof document === 'undefined') return;
+  const openedFrom = document.activeElement;
   const host = document.createElement('div');
   document.body.appendChild(host);
   const root = createRoot(host);
   const cleanup = () => {
     root.unmount();
     host.remove();
+    if (openedFrom?.isConnected) openedFrom.focus({ preventScroll: true });
   };
 
   function ConfirmModal() {
+    const confirmMask = React.useRef(null);
+    React.useEffect(() => {
+      confirmMask.current?.querySelector('.mamage-modal-footer button')?.focus({ preventScroll: true });
+    }, []);
     return (
       <Modal
         visible
         title={title}
+        maskRef={confirmMask}
+        lockWhilePending
         onCancel={async () => {
           try { await onCancel?.(); } finally { cleanup(); }
         }}
@@ -739,6 +767,7 @@ Modal.confirm = function confirm({ title = '确认操作', content, okText = '�
           cleanup();
         }}
         okText={okText}
+        okButtonProps={okButtonProps}
         cancelText={cancelText}
       >
         <div className="mamage-confirm-content">{content}</div>

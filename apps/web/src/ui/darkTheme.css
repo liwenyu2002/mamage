@@ -37,11 +37,6 @@
   --liquid-glass-backdrop-rich: var(--glass-backdrop);
   --liquid-glass-caustic: linear-gradient(135deg, rgba(255, 255, 255, .05), transparent);
   --mamage-glass-shine: linear-gradient(135deg, rgba(255, 255, 255, .06), transparent);
-  --mamage-selected-bg: #3b424a;
-  --mamage-selected-border: #697684;
-  --mamage-selected-color: #f3f5f7;
-  --mamage-selected-shadow: inset 0 0 0 1px rgba(255, 255, 255, .1);
-  --mamage-selected-shadow-hover: inset 0 0 0 1px rgba(255, 255, 255, .2);
 }
 
 /* Import order must not undo the compositor fallback. */
@@ -72,44 +67,32 @@
   border-color: var(--glass-line);
   box-shadow: var(--glass-edge);
 }
-:root[data-glass-theme='dark'] :is(.mamage-modal-content, .mamage-sidesheet-content,
+:root[data-glass-theme='dark'] :is(.mamage-sidesheet-content,
   .mamage-popover-content, .mamage-dtp-pop) { color: var(--glass-ink); }
-:root[data-glass-theme='dark'] :is(.mamage-modal-mask, .mamage-sidesheet-mask) { background: rgba(0, 0, 0, .48); }
-:root[data-glass-theme='dark'] :is(.mamage-modal-title, .mamage-confirm-content,
-  .mamage-card-header-title, .mamage-typography, .mamage-typography-h3,
-  .mamage-field-label, .mamage-spin, .app-loading-title, .app-loading-state) { color: var(--glass-ink); }
+:root[data-glass-theme='dark'] .mamage-sidesheet-mask { background: rgba(0, 0, 0, .48); }
+:root[data-glass-theme='dark'] :is(.mamage-card-header-title, .mamage-typography, .mamage-typography-h3,
+  .mamage-spin:not(.is-inline), .app-loading-title, .app-loading-state) { color: var(--glass-ink); }
 :root[data-glass-theme='dark'] :is(.mamage-empty, .mamage-typography.is-tertiary,
   .app-text.is-tertiary, .app-loading-subtitle, .mamage-footer,
   .mamage-input-prefix, .mamage-input-suffix, .mamage-dtp-placeholder,
   .mamage-dtp-icon, .mamage-dtp-week span) { color: var(--glass-muted); }
-:root[data-glass-theme='dark'] :is(.mamage-input-wrapper, .mamage-select-selection,
-  .mamage-textarea-wrapper, .mamage-input-textarea-wrapper, .mamage-dtp-time select,
+:root[data-glass-theme='dark'] :is(.mamage-dtp-time select,
   .mamage-workspace-control select, .lg-dfilter-row input) {
   background: var(--glass-hover);
   color: var(--glass-ink);
   border-color: var(--glass-line);
   box-shadow: none;
 }
-:root[data-glass-theme='dark'] :is(.mamage-input-wrapper, .mamage-textarea-wrapper,
-  .mamage-input-textarea-wrapper, .mamage-nav-search-input)::placeholder { color: var(--glass-muted); opacity: 1; }
+:root[data-glass-theme='dark'] .mamage-nav-search-input::placeholder { color: var(--glass-muted); opacity: 1; }
 :root[data-glass-theme='dark'] :is(.mamage-select-selection, .mamage-workspace-control select) option {
   background: var(--app-surface); color: var(--lg-text);
 }
-:root[data-glass-theme='dark'] .mamage-button:not(.mamage-button-primary):not(.mamage-button-danger) {
-  background: var(--glass-hover);
-  color: var(--glass-ink);
-  border-color: var(--glass-line);
-  box-shadow: var(--glass-edge);
-}
-:root[data-glass-theme='dark'] :is(.mamage-modal-close, .mamage-input-clear,
-  .mamage-dtp-head button, .mamage-dtp-clear, .mamage-tabs-tab,
-  .mamage-tag, .mamage-segmented, .lg-popover-trigger, .app-inline-button) {
+:root[data-glass-theme='dark'] :is(.mamage-dtp-head button, .mamage-dtp-clear, .mamage-tabs-tab,
+  .mamage-tag, .lg-popover-trigger, .app-inline-button) {
   background: var(--glass-hover); color: var(--glass-ink); border-color: var(--glass-line);
 }
-:root[data-glass-theme='dark'] :is(.mamage-glass-select-menu button, .mamage-segmented button,
-  .mamage-glass-select-trigger, .mamage-dtp-day) { color: var(--glass-ink); }
-:root[data-glass-theme='dark'] :is(.mamage-glass-select-menu button:hover,
-  .mamage-dtp-day:hover, .mamage-dtp-head button:hover) { background: var(--glass-active); }
+:root[data-glass-theme='dark'] .mamage-dtp-day { color: var(--glass-ink); }
+:root[data-glass-theme='dark'] :is(.mamage-dtp-day:hover, .mamage-dtp-head button:hover) { background: var(--glass-active); }
 :root[data-glass-theme='dark'] :is(.mamage-dtp-day.is-selected, .mamage-dtp-ok) {
   background: var(--glass-ink); color: var(--glass-readable-fill);
 }
@@ -161,9 +144,8 @@
   .scoped-search-chips > span, .scoped-search-resources button) {
   background: var(--app-surface); border-color: var(--app-line); box-shadow: var(--glass-edge);
 }
-:root[data-glass-theme='dark'] :is(.acp-search input, .acp-form > label > input) { color: var(--lg-text); }
+:root[data-glass-theme='dark'] .acp-search input { color: var(--lg-text); }
 :root[data-glass-theme='dark'] .acp-search input::placeholder { color: var(--app-muted); }
-:root[data-glass-theme='dark'] .acp-form > label > input { background: var(--app-raised); border-color: var(--app-line); }
 :root[data-glass-theme='dark'] :is(.acp-icon:hover, .acp-directory-links > button:hover,
   .acp-directory .acp-directory-create:hover, .acp-directory .acp-folder-toggle:hover,
   .acp-folder-row:hover, .acp-shortcut:hover, .acp-collection-actions > button:hover,
@@ -272,24 +254,12 @@
 :root[data-glass-theme='dark'] .auth-qr-frame { color-scheme: light; background: #fff; }
 
 /* Administrative and sharing panels use the same semantic colors as the shell. */
-:root[data-glass-theme='dark'] :is(.workspace-album-summary, .workspace-album-summary span:first-child,
-  .workspace-tabs button, .workspace-row-main strong, .workspace-row-main span,
-  .workspace-share-context, .workspace-field-label, .workspace-mode-list strong,
-  .workspace-row button, .workspace-detail-head button, .workspace-share-detail > button,
-  .workspace-member-add button, .workspace-photo-grid a, .workspace-select-chevron,
+:root[data-glass-theme='dark'] :is(.workspace-share-context, .workspace-photo-grid a,
   .user-access-panel, .operations-panel) { color: var(--lg-text); }
-:root[data-glass-theme='dark'] :is(.workspace-empty, .workspace-mode-help,
-  .user-access-heading span, .user-access-identity > span, .user-access-identity small,
+:root[data-glass-theme='dark'] :is(.user-access-heading span, .user-access-identity > span, .user-access-identity small,
   .user-access-memberships small, .user-access-editor legend, .user-access-empty,
   .operations-muted, .operations-header span, .operations-metrics dt,
   .operations-details dt, .operations-panel th) { color: var(--app-muted); }
-:root[data-glass-theme='dark'] :is(.workspace-tabs, .workspace-mode-list,
-  .workspace-row button, .workspace-detail-head button, .workspace-share-detail > button,
-  .workspace-member-add button, .workspace-select select, .workspace-member-add input,
-  .workspace-selected-count) { background: var(--app-raised); color: var(--lg-text); border-color: var(--app-line); }
-:root[data-glass-theme='dark'] .workspace-select select option { background: var(--app-surface); color: var(--lg-text); }
-:root[data-glass-theme='dark'] :is(.workspace-tabs button.is-active, .workspace-mode-list label.is-selected) { background: var(--mamage-selected-bg); }
-:root[data-glass-theme='dark'] :is(.workspace-mode-list label.is-selected strong, .workspace-tabs button.is-active) { color: var(--mamage-selected-color); }
 :root[data-glass-theme='dark'] :is(.mamage-toast.is-error, .mamage-typography.is-danger,
   .app-text.is-danger, .auth-error, .user-access-error, .operations-error,
   .operations-failures small, .shared-folder-error) { color: var(--app-danger); }

@@ -64,7 +64,6 @@
 .acp-heading-actions .acp-time-sort { width: 174px; flex: 0 0 174px; }
 .acp-time-sort .mamage-glass-select-trigger { min-height: 38px; padding: 0 10px; font-size: 12px; }
 .acp-heading-actions > .acp-icon { border: 1px solid #fff9; background: #ffffff50; border-radius: 10px; width: 34px; height: 34px; }
-.acp-page-heading .mamage-button-neu { font-size: 12px; padding: 10px 17px; white-space: nowrap; }
 .acp-directory-trigger { display: none; }
 .acp-toolbar { padding-bottom: 16px; border-bottom: 1px solid #0000000d; }
 .acp-filters { display: flex; align-items: center; flex-wrap: wrap; gap: 12px; width: 100%; }
@@ -239,9 +238,9 @@
 .acp-search-summary > div > span:last-child { font-size: 11px; color: #414642; }
 .acp-preview-footer { position: relative; max-width: 1480px; margin: 28px auto 0; padding: 0 28px; text-align: right; font-size: 9px; color: #414642; }
 .acp-toast { position: fixed; left: 50%; bottom: 24px; transform: translateX(-50%); z-index: 30; padding: 12px 20px; border: 1px solid #fff9; border-radius: 12px; background: #fffffff0; box-shadow: 0 8px 30px #0001; font-size: 13px; max-width: calc(100vw - 24px); }
-.acp-form { display: flex; flex-direction: column; gap: 24px; padding: 10px 0; }
-.acp-form > label { display: flex; flex-direction: column; gap: 10px; font-size: 13px; }
-.acp-form > label > input { width: 100%; min-height: 44px; padding: 10px 14px; border: 1px solid #fff; border-radius: 12px; color: #111; font-size: 15px; background: #ffffff88; box-sizing: border-box; }
+.acp-form { display: flex; flex-direction: column; gap: 14px; }
+.acp-form > label { display: flex; flex-direction: column; gap: 8px; font-size: 13px; }
+.acp-form > :is(p, ul) { margin: 0; overflow-wrap: anywhere; }
 .acp-form > .mamage-button { align-self: flex-end; }
 .acp-checks { display: grid; gap: 8px; }
 .acp-checks label { display: flex; align-items: center; gap: 10px; padding: 10px 0; font-size: 14px; cursor: pointer; }
@@ -288,7 +287,6 @@
 .acp-drop-warning ul { display: flex; flex-wrap: wrap; gap: 5px 14px; margin: 8px 0; padding-left: 16px; font-size: 12px; line-height: 1.6; }
 .acp-drop-warning li { overflow-wrap: anywhere; max-width: 100%; }
 .acp-drop-confirm-actions { display: flex; justify-content: flex-end; gap: 10px; margin-top: 22px; }
-.acp-drop-confirm-actions .mamage-button-neu { font-size: 13px; padding: 12px 20px; }
 .acp-directory-modal .acp-directory { min-height: 0; flex: 0 0 auto; }
 .acp-directory-modal .acp-directory-brand, .acp-directory-modal .acp-directory-foot { display: none; }
 .acp-directory-modal .mamage-modal-body { display: flex; flex-direction: column; gap: 16px; padding: 8px 16px 20px; max-height: 72dvh; overflow-y: auto; }
@@ -323,8 +321,6 @@
   .acp-directory-trigger { display: inline-grid; width: 28px; height: 28px; flex-basis: 28px; background: #ffffff70; border: 1px solid #fff9; }
   .acp-heading-actions { gap: 6px; }
   .acp-heading-actions > .acp-icon:not(.is-needed) { display: none; }
-  .acp-page-heading .mamage-button-neu { padding: 10px 12px; font-size: 11px; }
-  .acp-page-heading .mamage-button-neu svg { width: 14px; height: 14px; }
   .acp-search { max-width: none; padding: 0 9px; gap: 6px; height: 38px; }
   .acp-search input { font-size: 11px; }
   .acp-filters { gap: 8px; }

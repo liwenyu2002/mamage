@@ -1,8 +1,13 @@
 import React from 'react';
 import { Copy, FolderInput, Search, Scissors } from 'lucide-react';
-import { Button, Modal, Spin, Toast } from './ui';
+import { Button, Input, Modal, SegmentedControl, Spin, Toast } from './ui';
 import { albumPhotoTransferError, listAlbumPhotoTransferTargets, submitAlbumPhotoTransfer } from './services/photoAlbumTransferService';
 import './AlbumPhotoTransferDialog.css';
+
+const TRANSFER_MODES = [
+  { value: 'copy', label: '复制', icon: <Copy size={15} aria-hidden="true" /> },
+  { value: 'move', label: '移动', icon: <Scissors size={15} aria-hidden="true" /> },
+];
 
 export default function AlbumPhotoTransferDialog({
   photoIds, unitId, allowMove = false, ignoredCount = 0, onClose, onComplete,
@@ -74,21 +79,16 @@ export default function AlbumPhotoTransferDialog({
       <div><strong>{count} 张照片</strong>
         {ignoredCount > 0 && <div className="album-photo-transfer__meta">不含 {ignoredCount} 个视频或未入库项目</div>}
       </div>
-      {allowMove && <div className="album-photo-transfer__modes" role="group" aria-label="操作方式">
-        <button type="button" disabled={busy} aria-pressed={mode === 'copy'} onClick={() => selectMode('copy')}><Copy size={15} aria-hidden="true" />复制</button>
-        <button type="button" disabled={busy} aria-pressed={mode === 'move'} onClick={() => selectMode('move')}><Scissors size={15} aria-hidden="true" />移动</button>
-      </div>}
+      {allowMove && <SegmentedControl className="album-photo-transfer__modes" compact label="操作方式"
+        options={TRANSFER_MODES} value={mode} onChange={selectMode} disabled={busy} />}
     </div>
     {mode === 'move' && <p className="album-photo-transfer__notice">移动后，原相册不再保留这些照片。</p>}
-    <label className="album-photo-transfer__label" htmlFor={searchId}>目标相册</label>
-    <div className="album-photo-transfer__search">
-      <Search size={17} aria-hidden="true" />
-      <input id={searchId} type="search" placeholder="搜索相册或部门" aria-label="搜索相册或部门"
-        value={query} disabled={busy} onChange={event => setQuery(event.target.value)} />
-    </div>
+    <label className="mamage-field-label" htmlFor={searchId}>目标相册</label>
+    <Input id={searchId} type="search" prefix={<Search size={17} />} placeholder="搜索相册或部门"
+      value={query} disabled={busy} onChange={setQuery} />
     {loadError ? <div className="album-photo-transfer__state" role="alert">
       <span>{loadError}</span><Button type="tertiary" size="small" onClick={() => setRetry(n => n + 1)}>重试</Button>
-    </div> : albums === null ? <div className="album-photo-transfer__state" role="status"><Spin size="small" />正在加载相册</div>
+    </div> : albums === null ? <div className="album-photo-transfer__state" role="status"><Spin size="small" inline tip="正在加载相册" /></div>
       : filtered.length === 0 ? <div className="album-photo-transfer__state">{term ? '没有找到匹配的相册' : '没有其他可写入的相册'}</div>
         : <div className="album-photo-transfer__list" role="group" aria-label="可写入的相册">
           {filtered.map(album => <label className="album-photo-transfer__album" key={album.id}>

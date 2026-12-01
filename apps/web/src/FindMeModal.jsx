@@ -3,7 +3,9 @@
 // mode='album' 需 projectId(带登录态)；mode='share' 需 shareCode(公开,无需登录)。
 // MaMage 不保存自拍；统一模型平台的调用日志留存见隐私说明。
 import React from 'react';
+import { Camera, Images } from 'lucide-react';
 import { Modal, Button } from './ui';
+import { IconFaceScan } from './ui/icons';
 import { searchByFace } from './services/faceSearchService';
 import { rewriteMediaUrlsDeep } from './services/request';
 
@@ -292,9 +294,16 @@ export default function FindMeModal({ visible, mode, projectId, shareCode, onClo
   return (
     <Modal
       visible={visible}
-      title="📸 拍照找我"
+      title="拍照找我"
       onCancel={onClose}
-      footer={null}
+      footer={cameraOpen ? <>
+        <Button type="tertiary" onClick={closeCamera}>取消拍摄</Button>
+        <Button type="primary" icon={<Camera />} disabled={!cameraReady} onClick={captureCamera}>拍摄照片</Button>
+      </> : <>
+        <Button icon={<Camera />} loading={cameraStarting} onClick={startCamera}>拍照</Button>
+        <Button icon={<Images />} onClick={() => pickerRef.current?.click()}>从相册选择</Button>
+        <Button type="primary" loading={busy || compressing} disabled={!file} onClick={submit}>开始找我</Button>
+      </>}
       width={560}
     >
       <div className="findme-body">
@@ -309,35 +318,20 @@ export default function FindMeModal({ visible, mode, projectId, shareCode, onClo
               <img src={preview} alt="待匹配照片" />
             ) : (
               <div className="findme-preview-empty">
-                <span className="findme-preview-icon">🙂</span>
+                <IconFaceScan className="findme-preview-icon" aria-hidden="true" />
                 <span>{cameraStarting ? '正在打开摄像头…' : <>上传或拍摄一张<b>单人</b>照片</>}</span>
               </div>
-            )}
-          </div>
-          <div className="findme-pick-actions">
-            {cameraOpen ? (
-              <>
-                <Button type="primary" disabled={!cameraReady} onClick={captureCamera}>拍摄照片</Button>
-                <Button onClick={closeCamera}>取消拍摄</Button>
-              </>
-            ) : (
-              <>
-                <Button disabled={cameraStarting} onClick={startCamera}>{cameraStarting ? '正在开启…' : '📷 拍照'}</Button>
-                <Button onClick={() => pickerRef.current?.click()}>🖼 从相册选择</Button>
-                <Button type="primary" loading={busy || compressing} disabled={!file || busy || compressing} onClick={submit}>
-                  {compressing ? '压缩中…' : (busy ? '识别匹配中…' : '开始找我')}
-                </Button>
-              </>
             )}
           </div>
           {/* 移动端使用系统相机；桌面端使用 getUserMedia 实时取景。 */}
           <input ref={cameraRef} type="file" accept="image/*" capture="user" style={{ display: 'none' }} onChange={(e) => { onFile(e.target.files && e.target.files[0]); e.target.value = ''; }} />
           <input ref={pickerRef} type="file" accept="image/*,.heic,.heif" style={{ display: 'none' }} onChange={(e) => { onFile(e.target.files && e.target.files[0]); e.target.value = ''; }} />
-          {compressionNotice ? <span style={{ fontSize: 12, color: compressing ? '#2563eb' : '#687386' }}>{compressionNotice}</span> : null}
-          <span style={{ fontSize: 12, color: '#9098a2' }}>MaMage 不保存自拍；模型平台可能留存调用记录。<a href="/privacy" target="_blank" rel="noopener noreferrer">隐私说明</a></span>
+          {compressionNotice ? <span className="findme-note" role="status">{compressionNotice}</span> : null}
+          <span className="findme-note">MaMage 不保存自拍；模型平台可能留存调用记录。<a href="/privacy" target="_blank" rel="noopener noreferrer">隐私说明</a></span>
         </div>
 
-        {errText ? <div className="findme-error">{errText}</div> : null}
+        {busy && <span className="findme-note" role="status">正在匹配照片</span>}
+        {errText ? <div className="findme-error" role="alert">{errText}</div> : null}
 
         {result && !errText ? (
           matches.length ? (

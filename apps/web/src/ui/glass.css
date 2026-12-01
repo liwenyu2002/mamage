@@ -21,6 +21,22 @@
   --glass-hover: rgba(255, 255, 255, .46);
   --glass-active: rgba(255, 255, 255, .78);
   --glass-line: rgba(35, 39, 43, .1);
+  --glass-control-fill: rgba(255, 255, 255, .24);
+  --glass-control-line: var(--glass-line);
+  --glass-control-hover: var(--glass-hover);
+  --glass-control-muted: #62656a;
+  --glass-focus: var(--glass-ink);
+  --glass-action-fill: #242528;
+  --glass-action-hover: #3c3e43;
+  --glass-action-ink: #fff;
+  --glass-action-edge: inset 0 .5px 0 #ffffff38, 0 2px 6px #00000012;
+  --glass-selection-rail: rgba(32, 33, 35, .07);
+  --mamage-selected-bg: var(--glass-active);
+  --mamage-selected-border: var(--glass-line);
+  --mamage-selected-color: var(--glass-ink);
+  --glass-dialog-mask: rgba(72, 74, 78, .13);
+  --glass-danger-ink: #a52e40;
+  --glass-danger-fill: #f8eaed;
   --glass-spring: cubic-bezier(.2, 1.3, .35, 1);
   --glass-duration: 620ms;
   --glass-layout-ease: cubic-bezier(.22, .8, .25, 1);
@@ -41,6 +57,14 @@
   --glass-hover: rgba(255,255,255,.09);
   --glass-active: #46494e;
   --glass-line: rgba(255,255,255,.12);
+  --glass-control-fill: var(--glass-hover);
+  --glass-control-muted: var(--glass-muted);
+  --glass-action-fill: #42454b;
+  --glass-action-hover: #51555d;
+  --glass-selection-rail: rgba(0, 0, 0, .19);
+  --glass-dialog-mask: rgba(0, 0, 0, .38);
+  --glass-danger-ink: #ffb7bf;
+  --glass-danger-fill: #452a30;
   --glass-floating-material: linear-gradient(155deg, rgba(255,255,255,.13), rgba(255,255,255,.025) 46%, rgba(255,255,255,.055)), var(--glass-floating-fill);
   --glass-floating-shadow-color: rgba(0,0,0,.28);
   color-scheme: dark;
@@ -53,7 +77,7 @@
   .mamage-dtp-pop, .album-library-panel, .acp-column-context-menu, .desktop-photo-menu,
   .acp-album-actions, .acp-collection-popup, .detail-bottom-nav,
   .detail-bottom-upload, .detail-select-fab, .detail-actions-fab,
-  .detail-selection-inline:where(.is-expanded), .mamage-modal-content,
+  .detail-selection-inline:where(.is-expanded),
   .mamage-sidesheet-content, .detail-actions-sheet, .acp-sidebar-directory,
   .scenery-toolbar, .auth-card, .viewer-topbar, .viewer-dock-actions,
   .viewer-details-panel, .viewer-tone-panel) {
@@ -64,7 +88,7 @@
   -webkit-backdrop-filter: var(--glass-backdrop) !important;
 }
 
-:root :is([data-glass='readable'], .mamage-modal-content, .mamage-sidesheet-content, .mamage-mobile-nav-panel,
+:root :is([data-glass='readable'], .mamage-sidesheet-content, .mamage-mobile-nav-panel,
   .detail-actions-sheet, .auth-card, .viewer-details-panel, .viewer-tone-panel,
   .mamage-popover-content, .mamage-dtp-pop, .album-library-panel,
   .acp-column-context-menu, .acp-album-actions, .acp-collection-popup, .desktop-photo-menu,
@@ -134,19 +158,6 @@
 }
 @keyframes glass-dialog-enter { from { transform: translateY(18px) scale(.975); } to { transform: none; } }
 
-:root [data-glass-button] {
-  transition: transform 280ms var(--glass-spring), background 160ms ease, box-shadow 160ms ease;
-}
-:root [data-glass-button]:not(.mamage-button-primary):not(.mamage-button-danger):not(.auth-primary) {
-  background: var(--glass-material);
-  border-color: transparent;
-  box-shadow: var(--glass-edge);
-}
-:root [data-glass-button]:not(.mamage-button-disabled):not(.mamage-button-primary):not(.mamage-button-danger):not(.auth-primary):hover {
-  background: var(--glass-hover);
-  box-shadow: var(--glass-edge);
-}
-:root .mamage-button-primary:not(.mamage-button-disabled),
 :root .mamage-action-button.is-primary {
   background: #242528 !important;
   border-color: transparent;
@@ -155,14 +166,7 @@
   backdrop-filter: none !important;
   -webkit-backdrop-filter: none !important;
 }
-:root .mamage-button-primary::before { content: none; }
-:root .mamage-button-primary:not(.mamage-button-disabled):hover,
 :root .mamage-action-button.is-primary:hover { background: #3c3e43 !important; }
-:root :is(.mamage-input-wrapper, .mamage-select-selection, .mamage-input-textarea-wrapper) {
-  border-color: var(--glass-line);
-  background: rgba(255,255,255,.24);
-  box-shadow: none;
-}
 
 /* A panel's clip slot stays in the layout, preventing spring overshoot over media. */
 .glass-reveal { min-width: 0; min-height: 0; overflow: hidden; }

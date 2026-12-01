@@ -67,6 +67,7 @@ const artifacts = process.env.MAMAGE_FOLDER_SHARE_QA_DIR;
           if (req.method() === 'POST') {
             posts.push({ p, body:req.postDataJSON() });
             if (p === '/api/folder-shares') { created = true; return route.fulfill({ json:{ id:10, code:'folder-public' } }); }
+            if (p === '/api/folder-shares/10/revoke') { created = false; return route.fulfill({ json:{ success:true } }); }
             if (p === '/api/share') {
               const authenticated = req.headers().authorization === 'Bearer isolated-folder-sharing-fixture';
               return route.fulfill({ status: authenticated ? 200 : 401,
@@ -321,13 +322,47 @@ const artifacts = process.env.MAMAGE_FOLDER_SHARE_QA_DIR;
         assert.equal(new URL(page.url()).searchParams.has('folder'),false,'Sharing is available from the parent card');
         for(const name of ['只读','可复制','共同编辑']) assert.equal(await dialog.getByRole('button',{name,exact:true}).count(),1);
         await dialog.getByRole('button',{name:'接收部门',exact:true}).click();await page.getByRole('option',{name:'接收部门',exact:true}).click();
-        await dialog.getByRole('button',{name:'分享给部门',exact:true}).click();
+        const expiry = dialog.getByRole('button', {name:'有效期', exact:true});
+        const expiryList = page.getByRole('listbox', {name:'有效期', exact:true});
+        const options = expiryList.getByRole('option');
+        await expiry.click();
+        await expiryList.getByRole('option',{name:'永久',exact:true}).click();
+        await dialog.getByRole('button', {name:'共同编辑', exact:true}).click();
+        assert.equal((await expiry.innerText()).trim(),'30 天');
+        await expiry.click();
+        await options.last().waitFor();
+        assert.deepEqual(await options.locator('span:first-child').allTextContents(), ['7 天','30 天','90 天']);
+        await options.last().click();
+        assert.equal((await expiry.innerText()).trim(),'90 天');
+        await dialog.locator('.mamage-modal-footer').getByRole('button',{name:'分享给部门',exact:true}).click();
         await page.waitForFunction(() => [...document.querySelectorAll('[role="tab"]')].some(tab => tab.textContent === '部门记录' && tab.getAttribute('aria-selected') === 'true'));
         assert.equal(posts[0].body.folderId,'root');assert.equal(posts[0].body.shareType,'folder');
-        await dialog.getByRole('tab',{name:'公开分享',exact:true}).click();await dialog.getByRole('button',{name:'创建外链',exact:true}).click();
-        await dialog.getByRole('button',{name:'创建外链',exact:true}).waitFor();
-        await page.waitForFunction(()=>!document.querySelector('.workspace-album-public-form button.mamage-button')?.disabled);
-        assert.ok(posts.some(post=>post.body.mode==='public'&&post.body.folderId==='root'));
+        assert.equal(posts[0].body.mode,'collaborate');
+        assert.equal(posts[0].body.expiresInDays,90);
+        assert.equal(Object.hasOwn(posts[0].body,'permanent'),false);
+        const revoke = dialog.getByRole('button',{name:'撤销',exact:true});
+        const revokeDialog = page.getByRole('dialog',{name:'撤销部门分享',exact:true});
+        const submittedRevokes = () => posts.filter(post=>post.p==='/api/folder-shares/10/revoke').length;
+        await revoke.click();
+        await revokeDialog.waitFor();
+        await page.keyboard.press('Escape');
+        await revokeDialog.waitFor({state:'detached'});
+        assert.ok(await dialog.isVisible(), 'Escape closes only the confirmation dialog');
+        assert.equal(submittedRevokes(),0,'Dismissing a confirmation must not revoke anything');
+        await revoke.click();
+        await revokeDialog.getByRole('button',{name:'撤销分享',exact:true}).click();
+        await revokeDialog.waitFor({state:'detached'});
+        await dialog.getByText('还没有发出的部门分享',{exact:true}).waitFor();
+        assert.equal(submittedRevokes(),1);
+        await dialog.getByRole('tab',{name:'公开分享',exact:true}).click();
+        await expiry.click();
+        await expiryList.getByRole('option',{name:'90 天',exact:true}).waitFor();
+        assert.equal(await expiryList.getByRole('option',{name:'永久',exact:true}).count(),0);
+        await page.keyboard.press('Escape');
+        const publicAction = dialog.locator('.mamage-modal-footer').getByRole('button',{name:'创建外链',exact:true});
+        await publicAction.click();
+        await page.waitForFunction(()=>document.querySelector('.workspace-dialog .mamage-modal-footer .mamage-button-primary')?.disabled === false);
+        assert.ok(posts.some(post=>post.p==='/api/folder-shares'&&post.body.mode==='public'&&post.body.folderId==='root'));
         if(artifacts)await page.screenshot({path:path.join(artifacts,`sharing-${style}-${width}.png`)});
         await page.goto(base+'/?folder=root');
         const albumBadge = style==='glass' ? page.locator('.desktop-album').filter({has:page.getByRole('button',{name:'进入相册 原相册',exact:true})}).locator('.project-card__sharing')

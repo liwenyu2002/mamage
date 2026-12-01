@@ -84,9 +84,10 @@ export default function AlbumDetailsFields({
       ) : null}
     </>;
   return <div className={`album-details-fields${compact ? ' album-details-fields--compact' : ''}`}>
-    <div className={`album-field${compact ? ' album-title-field' : ''}`}>
+    <div className={compact ? 'album-field album-title-field' : 'album-field'}>
       <label className="album-field-label" htmlFor={titleId}>相册名称 <span className={titleOptional ? 'album-field-optional' : 'album-field-required'}>{titleOptional ? '将从链接识别' : '*'}</span></label>
-      <Input className={compact ? 'album-title-input' : undefined} id={titleId} value={title} onChange={onTitleChange} disabled={disabled} placeholder={titlePlaceholder} autoComplete="off" />
+      <Input className={compact ? 'album-title-input' : undefined} id={titleId} value={title}
+        onChange={onTitleChange} disabled={disabled} placeholder={titlePlaceholder} autoComplete="off" />
     </div>
     {compact ? <>
       <div className="album-field-tools" role="group" aria-label="相册选项">

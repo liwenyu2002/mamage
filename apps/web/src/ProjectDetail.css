@@ -1893,22 +1893,6 @@
     width: 100%;
   }
 
-  .detail-upload-modal.mamage-modal {
-    width: calc(100vw - 20px);
-    max-width: calc(100vw - 20px);
-    margin: 0 auto;
-  }
-
-  .detail-upload-modal .mamage-modal-content {
-    padding-left: 12px;
-    padding-right: 12px;
-  }
-
-  .detail-upload-modal .mamage-modal-body {
-    padding-left: 0;
-    padding-right: 0;
-  }
-
   .detail-upload-preview-grid {
     grid-template-columns: repeat(3, minmax(0, 1fr));
     gap: 8px;
@@ -1990,21 +1974,6 @@
   /* 窄屏一行 3 图，间距再收紧 */
   .detail-masonry-columns,
   .detail-masonry-column { gap: 5px; }
-
-  .detail-upload-modal.mamage-modal {
-    width: calc(100vw - 12px);
-    max-width: calc(100vw - 12px);
-  }
-
-  .detail-upload-modal .mamage-modal-header {
-    padding-left: 12px;
-    padding-right: 12px;
-  }
-
-  .detail-upload-modal .mamage-modal-footer {
-    padding-left: 12px;
-    padding-right: 12px;
-  }
 
   .detail-upload-preview-grid {
     grid-template-columns: repeat(3, minmax(0, 1fr));
@@ -2812,17 +2781,14 @@
 
 @media (max-width: 768px) {
 
-  .detail-edit-modal .mamage-modal-content,
   .detail-sim-modal .mamage-modal-content {
     border-radius: 14px;
   }
 
-  .detail-edit-modal .mamage-modal-header,
   .detail-sim-modal .mamage-modal-header {
     padding: 12px 14px 8px;
   }
 
-  .detail-edit-modal .mamage-modal-footer,
   .detail-sim-modal .mamage-modal-footer {
     padding: 8px 12px 12px;
   }
@@ -3262,8 +3228,6 @@
   background: rgba(255, 255, 255, 0.42) !important;
 }
 
-.detail-upload-modal .mamage-modal-content,
-.detail-edit-modal .mamage-modal-content,
 .detail-sim-modal .mamage-modal-content {
   border-radius: 24px !important;
 }
@@ -6387,10 +6351,6 @@ body.mamage-viewer-open [data-transfer-station-root="1"] {
   }
 }
 
-.detail-edit-modal.album-form-modal .mamage-modal-content {
-  border-radius: 22px !important;
-}
-
 .detail-edit-modal-body {
   display: grid;
   gap: 22px;
@@ -6401,13 +6361,7 @@ body.mamage-viewer-open [data-transfer-station-root="1"] {
   display: flex;
   justify-content: flex-start;
   padding-top: 18px;
-  border-top: 1px solid rgba(30, 40, 45, 0.1);
-}
-
-.detail-edit-danger-zone .detail-edit-delete-btn {
-  min-height: 38px;
-  border-radius: 9px;
-  font-size: 12px;
+  border-top: 1px solid var(--glass-line);
 }
 
 @media (max-width: 640px) {

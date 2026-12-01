@@ -1,5 +1,5 @@
 ﻿import React from 'react';
-import { DateTimePicker, Input, Toast } from './ui';
+import { DateTimePicker, Input, SegmentedControl, Toast } from './ui';
 import { IconClose, IconPlus, IconTimelineFlow, IconDownload, IconSimilarStack } from './ui/icons';
 import AlbumDetailsFields from './AlbumDetailsFields';
 import AlbumFormModal from './AlbumFormModal';
@@ -446,13 +446,13 @@ export default function CreateAlbumModal({ visible, onClose, onCreated, createPr
     >
       <fieldset className="cam-form" disabled={submitting}>
         {parentName && <p className="cam-create-location">创建到 <strong>{parentName}</strong></p>}
-        {createFolder && allowAlbum && <div className="cam-type-switch" role="group" aria-label="新建类型">
-          <button type="button" aria-pressed={!isFolder} onClick={() => setCreationType('album')}>相册</button>
-          <button type="button" aria-pressed={isFolder} onClick={() => setCreationType('folder')}>文件夹</button>
-        </div>}
-        <div className={`cam-folder-fields${compact ? ' album-title-field' : ''}`} hidden={!isFolder}>
+        {createFolder && allowAlbum && <SegmentedControl className="cam-type-switch" compact label="新建类型"
+          options={[{ value: 'album', label: '相册' }, { value: 'folder', label: '文件夹' }]}
+          value={isFolder ? 'folder' : 'album'} onChange={setCreationType} disabled={submitting} />}
+        <div className={compact ? 'cam-folder-fields album-title-field' : 'cam-folder-fields'} hidden={!isFolder}>
           <label className="album-field-label" htmlFor="cam-folder-name">文件夹名称 <span className="album-field-required">*</span></label>
-          <Input className={compact ? 'album-title-input' : undefined} id="cam-folder-name" value={folderName} onChange={setFolderName} placeholder="文件夹名称" maxLength={80} autoComplete="off" />
+          <Input className={compact ? 'album-title-input' : undefined} id="cam-folder-name" value={folderName}
+            onChange={setFolderName} placeholder="文件夹名称" maxLength={80} autoComplete="off" />
         </div>
         <div className="cam-album-fields" hidden={isFolder}>
         <AlbumDetailsFields

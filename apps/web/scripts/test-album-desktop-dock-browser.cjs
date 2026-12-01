@@ -285,8 +285,14 @@ async function main() {
         await modal.waitFor({ state: 'detached' });
         assert.ok(!deletes.includes(emptyAlbum.id));
         await albumActions.click();
+        if (style === 'classic') {
+          await albumMenu.waitFor();
+          await page.locator('.acp-column-rail').dispatchEvent('scroll');
+          assert.ok(await albumMenu.isVisible(), 'A delayed scroll event with a stationary trigger must not dismiss its menu');
+        }
         await deleteAlbum.click();
         const confirmAlbumDelete = modal.getByRole('button', { name: '确认删除相册', exact: true });
+        assert.match(await confirmAlbumDelete.getAttribute('class'), /mamage-button-danger/);
         wrongDeleteReceipt = emptyAlbum.id;
         await confirmAlbumDelete.click();
         await modal.getByRole('alert').getByText('未收到删除确认，请刷新后查看相册是否还在', { exact: true }).waitFor({ timeout: 3500 });

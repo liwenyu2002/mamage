@@ -80,7 +80,7 @@ export default function OrganizationUnitsDialog({ college, units, onClose, onSav
     {error && <p id={errorId} role="alert" className="user-access-error">{error}</p>}
   </form>;
 
-  return createPortal(<dialog ref={dialog} className="user-access-dialog unit-management-dialog" aria-labelledby={headingId}
+  return createPortal(<dialog ref={dialog} className="user-access-dialog unit-management-dialog" data-glass="readable" aria-labelledby={headingId}
     onCancel={event => { event.preventDefault(); if (!lock.current) { if (draft) cancel(); else onClose(); } }}>
     <div className="unit-management-content">
       <header className="user-access-editor-head">

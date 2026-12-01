@@ -1,5 +1,6 @@
 import React from 'react';
-import { Button, GlassSelect, Modal, MotionModal, SegmentedControl, Toast } from './ui';
+import { Copy, Link2, X } from 'lucide-react';
+import { Button, GlassSelect, Input, Modal, MotionModal, SegmentedControl, Toast } from './ui';
 import { IconChevronRight, IconShare } from './ui/icons';
 import {
   listWorkspaceAlbums,
@@ -23,10 +24,14 @@ const MODES = [
   { value: 'copy', label: '可复制', detail: '生成独立副本，之后不随源相册变化' },
   { value: 'collaborate', label: '共同编辑', detail: '可继续上传和修改，最长 90 天' },
 ];
+const TIMED_EXPIRY_OPTIONS = [
+  { value: '7', label: '7 天' }, { value: '30', label: '30 天' }, { value: '90', label: '90 天' },
+];
+const INTERNAL_EXPIRY_OPTIONS = [...TIMED_EXPIRY_OPTIONS, { value: 'permanent', label: '永久' }];
 
 function WorkspaceSelect({ children, disabled, ...props }) {
   return <span className={`workspace-select${disabled ? ' is-disabled' : ''}`}>
-    <select {...props} disabled={disabled}>{children}</select>
+    <select {...props} className="mamage-input-wrapper" disabled={disabled}>{children}</select>
     <IconChevronRight className="workspace-select-chevron" />
   </span>;
 }
@@ -98,6 +103,12 @@ export default function WorkspacePanel({ visible, onClose, workspaceInfo, initia
   const closeTimer = React.useRef(null);
   const uploadLinkInput = React.useRef(null);
   const uploadLink = albumShareProjectId ? buildAlbumUploadUrl(albumShareProjectId, activeUnitId, publicEntryUrl()) : '';
+  const expiryOptions = mode === 'collaborate' ? TIMED_EXPIRY_OPTIONS : INTERNAL_EXPIRY_OPTIONS;
+
+  const changeMode = (next) => {
+    setMode(next);
+    if (next === 'collaborate' && expiry === 'permanent') setExpiry('30');
+  };
 
   React.useEffect(() => () => window.clearTimeout(closeTimer.current), []);
 
@@ -220,13 +231,22 @@ export default function WorkspacePanel({ visible, onClose, workspaceInfo, initia
     finally { setBusy(false); }
   };
 
-  const revoke = async (share) => {
-    if (!window.confirm('撤销后，对方将不能继续访问此分享。确定撤销吗？')) return;
-    setBusy(true);
-    try { await (share.shareType === 'folder' ? revokeFolderShare(share.id) : revokeInternalShare(share.id)); await refreshLists(); Toast.success('分享已撤销'); }
-    catch (err) { Toast.error(err.message || '撤销失败'); }
-    finally { setBusy(false); }
-  };
+  const revokeShare = (share, isPublic = false) => Modal.confirm({
+    title: isPublic ? '撤销公开链接' : '撤销部门分享',
+    content: isPublic ? '撤销后，原链接将无法继续访问。' : '撤销后，接收方将不能继续访问此分享。',
+    okText: '撤销分享',
+    okButtonProps: { type: 'danger' },
+    onOk: async () => {
+      setBusy(true);
+      try {
+        if (isPublic) await (share.folderShareId ? revokeFolderShare(share.folderShareId) : revokePublicShare(share.code));
+        else await (share.shareType === 'folder' ? revokeFolderShare(share.id) : revokeInternalShare(share.id));
+        await refreshLists();
+        Toast.success(isPublic ? '链接已撤销' : '分享已撤销');
+      } catch (err) { Toast.error(err.message || '撤销失败'); }
+      finally { setBusy(false); }
+    },
+  });
 
   const retryCopy = async (share) => {
     setBusy(true);
@@ -324,12 +344,43 @@ export default function WorkspacePanel({ visible, onClose, workspaceInfo, initia
     finally { setBusy(false); }
   };
 
+  const copyUploadLink = async () => {
+    try {
+      try {
+        if (!navigator.clipboard?.writeText) throw Error('clipboard-unavailable');
+        await navigator.clipboard.writeText(uploadLink);
+      } catch {
+        uploadLinkInput.current?.focus(); uploadLinkInput.current?.select();
+        if (!document.execCommand('copy')) throw Error('clipboard-unavailable');
+      }
+      Toast.success('上传链接已复制');
+    } catch { Toast.warning('请长按或选中上方链接复制'); }
+  };
+
   const Dialog = itemShare ? MotionModal : Modal;
+  const createAction = <Button type="primary" icon={<IconShare />} loading={busy}
+    disabled={!targetUnitId} onClick={submitShare}>分享给部门</Button>;
+  const publicAction = <Button type="primary" icon={<Link2 />} loading={busy}
+    disabled={!(itemShare || projectId)} onClick={submitPublicShare}>创建外链</Button>;
+  const currentAction = !activeUnitId || !itemShare || !canShare ? null
+    : tab === 'create' ? createAction
+      : tab === 'public' ? publicAction
+        : tab === 'upload' && albumShareProjectId
+          ? <Button type="primary" icon={<Copy />} onClick={copyUploadLink}>复制上传链接</Button>
+          : null;
+  const tabs = itemShare ? (canShare ? [
+    ['create', '部门分享'], ['public', '公开分享'], ...(!folderShareFolderId ? [['upload', '邀请上传']] : []), ['sent', '部门记录'],
+  ] : [['sent', '部门记录']]) : [
+    ['received', '与我共享'], ['sent', '已发分享'],
+    ...(canShare ? [['create', '创建分享'], ['public', '公开分享']] : []),
+    ...(canManage ? [['members', '成员']] : []),
+  ];
 
   return (
     <Dialog visible={visible && !closing} onCancel={handleCancel} title={folderShareFolderId ? '分享文件夹' : albumShareProjectId ? '分享相册' : (activeUnit?.name || '工作空间')}
       className={`workspace-dialog${itemShare ? ' is-album-share' : ''}`}
-      width={itemShare ? 700 : 920} bodyStyle={{ maxHeight: 'min(76vh, 760px)', overflowY: 'auto' }} footer={null}>
+      width={itemShare ? 560 : 920}
+      footer={currentAction ? <><Button type="tertiary" onClick={handleCancel}>取消</Button>{currentAction}</> : null}>
       {!activeUnitId ? <div className="workspace-empty">历史相册暂不支持部门分享，请先切换到一个部门。</div> : <>
         {itemShare ? (
           <div className="workspace-album-summary">
@@ -338,45 +389,17 @@ export default function WorkspacePanel({ visible, onClose, workspaceInfo, initia
             <span>{activeUnit?.name}</span>
           </div>
         ) : null}
-        {itemShare ? <SegmentedControl className="workspace-album-tabs" kind="tabs" label={folderShareFolderId ? '文件夹分享方式' : '相册分享方式'}
+        <SegmentedControl className={itemShare ? 'workspace-album-tabs' : undefined} kind="tabs"
+          label={folderShareFolderId ? '文件夹分享方式' : albumShareProjectId ? '相册分享方式' : '工作空间'}
           value={tab} onChange={(next) => { setTab(next); setDetail(null); }}
-          options={(canShare ? [
-            ['create', '部门分享'], ['public', '公开分享'], ...(!folderShareFolderId ? [['upload', '邀请上传']] : []), ['sent', '部门记录'],
-          ] : [['sent', '部门记录']]).map(([value, label]) => ({ value, label }))} />
-          : <div className="workspace-tabs" role="tablist" aria-label="工作空间">
-          {([
-            ['received', '与我共享'], ['sent', '已发分享'],
-            ...(canShare ? [['create', '创建分享']] : []),
-            ...(canShare ? [['public', '公开分享']] : []),
-            ...(canManage ? [['members', '成员']] : []),
-          ]).map(([key, label]) => (
-            <button type="button" role="tab" aria-selected={tab === key} key={key}
-              className={tab === key ? 'is-active' : ''} onClick={() => { setTab(key); setDetail(null); }}>
-              {label}
-            </button>
-          ))}
-        </div>}
+          options={tabs.map(([value, label]) => ({ value, label }))} />
 
         {tab === 'upload' && albumShareProjectId && canShare ? <div className="workspace-section">
           <label className="workspace-field">
             <span className="workspace-field-label">相册上传链接</span>
             <input ref={uploadLinkInput} className="mamage-input-wrapper" aria-label="相册上传链接" value={uploadLink} readOnly onFocus={event => event.target.select()} />
           </label>
-          <div className="workspace-album-actions">
-            <span>需要登录 · 沿用相册权限</span>
-            <Button icon={<IconShare />} theme="solid" onClick={async () => {
-              try {
-                try {
-                  if (!navigator.clipboard?.writeText) throw Error('clipboard-unavailable');
-                  await navigator.clipboard.writeText(uploadLink);
-                } catch {
-                  uploadLinkInput.current?.focus(); uploadLinkInput.current?.select();
-                  if (!document.execCommand('copy')) throw Error('clipboard-unavailable');
-                }
-                Toast.success('上传链接已复制');
-              } catch { Toast.warning('请长按或选中上方链接复制'); }
-            }}>复制上传链接</Button>
-          </div>
+          <p className="workspace-mode-help">需要登录 · 沿用相册权限</p>
         </div> : null}
 
         {tab === 'received' && <div className="workspace-section">
@@ -393,20 +416,20 @@ export default function WorkspacePanel({ visible, onClose, workspaceInfo, initia
                   <span>{expiryLabel(share.expiresAt)}</span>
                 </span>
               </div>
-              {copy?.projectId ? <button type="button" onClick={() => { onOpenProject(copy.projectId); onClose(); }}>打开副本</button>
+              {copy?.projectId ? <Button size="small" onClick={() => { onOpenProject(copy.projectId); onClose(); }}>打开副本</Button>
                 : share.mode === 'copy' && share.copyStatus === 'failed'
-                  ? <button type="button" disabled={busy} onClick={() => retryCopy(share)}>重试</button>
-                  : share.mode !== 'copy' ? <button type="button" disabled={busy} onClick={() => {
+                  ? <Button size="small" disabled={busy} onClick={() => retryCopy(share)}>重试</Button>
+                  : share.mode !== 'copy' ? <Button size="small" disabled={busy} onClick={() => {
                     if (share.shareType === 'folder') { onOpenFolder?.(share.id); onClose(); }
                     else if (share.shareType === 'album' && share.projectId) { onOpenProject(share.projectId); onClose(); }
                     else openDetail(share);
-                  }}>查看</button> : null}
+                  }}>查看</Button> : null}
             </div>;
           })}
           {detail && <div className="workspace-share-detail">
             <div className="workspace-detail-head">
               <strong>{detail.albumName || '共享照片'}</strong>
-              <button type="button" onClick={() => setDetail(null)} aria-label="关闭分享预览">×</button>
+              <Button size="small" type="tertiary" icon={<X />} onClick={() => setDetail(null)} aria-label="关闭分享预览" title="关闭分享预览" />
             </div>
             <div className="workspace-share-context">
               来自 {[detail.sourceOrganizationName, detail.sourceUnitName].filter(Boolean).join(' / ')}
@@ -414,7 +437,7 @@ export default function WorkspacePanel({ visible, onClose, workspaceInfo, initia
               {detail.createdAt ? ` · ${shortDate(detail.createdAt)}` : ''}
             </div>
             {detail.mode !== 'copy' && detail.projectId &&
-              <button type="button" onClick={() => { onOpenProject(detail.projectId); onClose(); }}>打开相册</button>}
+              <Button size="small" onClick={() => { onOpenProject(detail.projectId); onClose(); }}>打开相册</Button>}
             <div className="workspace-photo-grid">
               {(detail.photos || []).map((photo) => <a key={photo.id} href={photo.url} target="_blank" rel="noreferrer"
                 title={photo.title || '打开原片'}>
@@ -422,9 +445,9 @@ export default function WorkspacePanel({ visible, onClose, workspaceInfo, initia
                 <span>{photo.title || (photo.type === 'video' ? '视频' : '照片')}</span>
               </a>)}
             </div>
-            {detail.hasMore && <button type="button" disabled={busy} onClick={loadMoreDetail}>
-              {busy ? '加载中' : `加载更多（${detail.photos.length}/${detail.total}）`}
-            </button>}
+            {detail.hasMore && <Button size="small" loading={busy} onClick={loadMoreDetail}>
+              加载更多（{detail.photos.length}/{detail.total}）
+            </Button>}
           </div>}
         </div>}
 
@@ -439,8 +462,8 @@ export default function WorkspacePanel({ visible, onClose, workspaceInfo, initia
                   <span>{expiryLabel(share.expiresAt)}</span>
                 </span>
               </div>
-              {!share.revokedAt && <button type="button" disabled={busy} onClick={() => revoke(share)}>撤销</button>}
-              {!share.revokedAt && share.mode === 'copy' && share.copyStatus === 'failed' && <button type="button" disabled={busy} onClick={() => retryCopy(share)}>重试</button>}
+              {!share.revokedAt && <Button size="small" disabled={busy} onClick={() => revokeShare(share)}>撤销</Button>}
+              {!share.revokedAt && share.mode === 'copy' && share.copyStatus === 'failed' && <Button size="small" disabled={busy} onClick={() => retryCopy(share)}>重试</Button>}
             </div>)}
         </div>}
 
@@ -460,21 +483,13 @@ export default function WorkspacePanel({ visible, onClose, workspaceInfo, initia
           </div>
           <div className="workspace-album-mode">
             <span className="mamage-field-label">分享方式</span>
-            <SegmentedControl label="分享方式" options={modes} value={mode} onChange={(next) => {
-              setMode(next);
-              if (next === 'collaborate' && expiry === 'permanent') setExpiry('30');
-            }} />
+            <SegmentedControl label="分享方式" options={modes} value={mode} onChange={changeMode} />
             <p className="workspace-mode-help" key={mode}>{MODES.find((option) => option.value === mode)?.detail.replace('源相册', folderShareFolderId ? '源文件夹' : '源相册')}</p>
             {folderShareFolderId && <p className="workspace-mode-help">{mode === 'copy' ? '复制当前文件夹层级和本组非私密相册，之后独立保存。' : '包含本组文件夹及子文件夹中的非私密相册；新增、移入、移出实时同步。文件夹结构由来源部门维护。'}</p>}
           </div>
-          <div className="workspace-album-actions">
+          <div className="workspace-album-fields">
             <GlassSelect label="有效期" value={expiry} upward
-              options={[
-                { value: '7', label: '7 天' }, { value: '30', label: '30 天' }, { value: '90', label: '90 天' },
-                ...(mode === 'collaborate' ? [] : [{ value: 'permanent', label: '永久' }]),
-              ]} onChange={(next) => setExpiry(String(next))} />
-            <Button type="primary" theme="neu" icon={<IconShare />} loading={busy}
-              disabled={!targetUnitId} onClick={submitShare}>分享给部门</Button>
+              options={expiryOptions} onChange={(next) => setExpiry(String(next))} />
           </div>
         </div> : <div className="workspace-form">
           {!albumShareProjectId ? <label className="workspace-field"><span className="workspace-field-label">分享素材</span>
@@ -502,7 +517,7 @@ export default function WorkspacePanel({ visible, onClose, workspaceInfo, initia
             <div className="workspace-mode-list" role="radiogroup" aria-label="分享方式">
               {MODES.map((option) => <label key={option.value} className={mode === option.value ? 'is-selected' : ''}>
                 <input type="radio" name="workspace-share-mode" value={option.value} checked={mode === option.value}
-                  onChange={() => { setMode(option.value); if (expiry === 'permanent' && option.value === 'collaborate') setExpiry('30'); }} />
+                  onChange={() => changeMode(option.value)} />
                 <strong>{option.label}</strong>
               </label>)}
             </div>
@@ -510,14 +525,11 @@ export default function WorkspacePanel({ visible, onClose, workspaceInfo, initia
           </div>
           <label className="workspace-field"><span className="workspace-field-label">有效期</span>
             <WorkspaceSelect value={expiry} onChange={(event) => setExpiry(event.target.value)}>
-              <option value="7">7 天</option><option value="30">30 天</option><option value="90">90 天</option>
-              {mode !== 'collaborate' && <option value="permanent">永久</option>}
+              {expiryOptions.map(option => <option key={option.value} value={option.value}>{option.label}</option>)}
             </WorkspaceSelect>
           </label>
           <div className="workspace-form-actions">
-            <button type="button" disabled={busy || !targetUnitId} onClick={submitShare}>
-              <IconShare />{busy ? '正在处理' : '分享给部门'}
-            </button>
+            {createAction}
           </div>
         </div>)}
 
@@ -533,11 +545,7 @@ export default function WorkspacePanel({ visible, onClose, workspaceInfo, initia
                 options={[{ value: '7', label: '7 天' }, { value: '30', label: '30 天' }, { value: '90', label: '90 天' }]}
                 onChange={(next) => setPublicExpiry(String(next))} />
             </div>
-            <div className="workspace-album-actions">
-              <p>生成外链；持链接者可在有效期内查看、逐张下载。</p>
-              <Button type="primary" theme="neu" icon={<IconShare />} loading={busy}
-                onClick={submitPublicShare}>创建外链</Button>
-            </div>
+            <p className="workspace-mode-help">持链接者可在有效期内查看、逐张下载。</p>
           </div> : <div className="workspace-public-create">
             {!albumShareProjectId ? <label className="workspace-field"><span className="workspace-field-label">相册</span><WorkspaceSelect value={projectId} onChange={(event) => setProjectId(event.target.value)} aria-label="选择公开分享相册">
               <option value="">选择相册</option>
@@ -551,7 +559,7 @@ export default function WorkspacePanel({ visible, onClose, workspaceInfo, initia
             <label className="workspace-field"><span className="workspace-field-label">有效期</span><WorkspaceSelect value={publicExpiry} onChange={(event) => setPublicExpiry(event.target.value)} aria-label="公开链接有效期">
               <option value="7">7 天</option><option value="30">30 天</option><option value="90">90 天</option>
             </WorkspaceSelect></label>
-            <button type="button" disabled={busy || !(albumShareProjectId || projectId)} onClick={submitPublicShare}>创建外链</button>
+            {publicAction}
           </div>}
           {visiblePublicShares.map((share) => <div className="workspace-row" key={share.code}>
             <div className="workspace-row-main">
@@ -559,24 +567,18 @@ export default function WorkspacePanel({ visible, onClose, workspaceInfo, initia
               <span>{share.syncMode === 'automatic' ? '自动同步' : '人工确认'} · {expiryLabel(share.expiresAt)}
                 {Number(share.pendingCount) > 0 ? ` · ${share.pendingCount} 张待确认` : ''}</span>
             </div>
-            <button type="button" onClick={async () => {
+            <Button size="small" icon={<Copy />} onClick={async () => {
               const link = `${publicEntryUrl()}/share/${share.code}`;
               try { await copyText(link); Toast.success('链接已复制'); }
               catch { Toast.info('请手动复制：' + link); }
-            }}>复制链接</button>
-            {canManage && Number(share.pendingCount) > 0 && <button type="button" disabled={busy}
-              onClick={() => openPending(share.code)}>确认照片</button>}
-            <button type="button" disabled={busy} onClick={async () => {
-              if (!window.confirm('撤销这个公开链接吗？')) return;
-              setBusy(true);
-              try { await (share.folderShareId ? revokeFolderShare(share.folderShareId) : revokePublicShare(share.code)); await refreshLists(); Toast.success('链接已撤销'); }
-              catch (err) { Toast.error(err.message || '撤销失败'); }
-              finally { setBusy(false); }
-            }}>撤销</button>
+            }}>复制链接</Button>
+            {canManage && Number(share.pendingCount) > 0 && <Button size="small" disabled={busy}
+              onClick={() => openPending(share.code)}>确认照片</Button>}
+            <Button size="small" disabled={busy} onClick={() => revokeShare(share, true)}>撤销</Button>
           </div>)}
           {pendingCode && <div className="workspace-share-detail">
             <div className="workspace-detail-head"><strong>待确认照片</strong>
-              <button type="button" onClick={() => setPendingCode('')} aria-label="关闭待确认照片">×</button></div>
+              <Button size="small" type="tertiary" icon={<X />} onClick={() => setPendingCode('')} aria-label="关闭待确认照片" title="关闭待确认照片" /></div>
             <div className="workspace-photo-grid">
               {pendingPhotos.map((photo) => <label className="workspace-pending-photo" key={photo.id}>
                 <img src={photo.thumbUrl} alt={photo.title || '待确认照片'} loading="lazy" />
@@ -587,7 +589,7 @@ export default function WorkspacePanel({ visible, onClose, workspaceInfo, initia
                   <span className="workspace-pending-photo-title">{photo.title || '照片'}</span></span>
               </label>)}
             </div>
-            <button type="button" disabled={busy || !pendingIds.length} onClick={approvePending}>确认选中照片</button>
+            <Button type="primary" loading={busy} disabled={!pendingIds.length} onClick={approvePending}>确认选中照片</Button>
           </div>}
         </div>}
 
@@ -602,7 +604,7 @@ export default function WorkspacePanel({ visible, onClose, workspaceInfo, initia
             </span>)}
           </div>}
           {canManageAccounts && <div className="workspace-member-add">
-            <input value={candidateQuery} onChange={(event) => { setCandidateQuery(event.target.value); setCandidateId(''); }}
+            <Input value={candidateQuery} onChange={(value) => { setCandidateQuery(value); setCandidateId(''); }}
               placeholder="搜索姓名或邮箱" aria-label="搜索学院成员" />
             <WorkspaceSelect value={candidateId} onChange={(event) => setCandidateId(event.target.value)} aria-label="选择成员">
               <option value="">选择用户</option>
@@ -612,10 +614,10 @@ export default function WorkspacePanel({ visible, onClose, workspaceInfo, initia
               <option value="viewer">只读成员</option><option value="editor">协作者</option>
               {workspaceInfo?.collegeAdmin && <option value="manager">小组管理员</option>}
             </WorkspaceSelect>
-            <button type="button" disabled={busy || !candidateId} onClick={addMember}>添加</button>
-            {workspaceInfo?.collegeAdmin && candidateId && <button type="button" disabled={busy}
+            <Button type="primary" disabled={busy || !candidateId} onClick={addMember}>添加</Button>
+            {workspaceInfo?.collegeAdmin && candidateId && <Button disabled={busy}
               onClick={() => changeFaceGrant(candidateId, true,
-                faceGrants.some(grant => Number(grant.userId) === Number(candidateId) && Boolean(grant.canManage)))}>授权人物检索</button>}
+                faceGrants.some(grant => Number(grant.userId) === Number(candidateId) && Boolean(grant.canManage)))}>授权人物检索</Button>}
           </div>}
           {members.map((member) => <div className="workspace-row" key={member.id}>
             <div className="workspace-row-main"><strong>{member.name}</strong><span>{member.email} · {memberRoleLabel(member.role)}</span></div>
@@ -637,14 +639,19 @@ export default function WorkspacePanel({ visible, onClose, workspaceInfo, initia
                 checked={faceGrants.some(grant => Number(grant.userId) === Number(member.id) && Boolean(grant.canManage))}
                 onChange={event => changeFaceGrant(member.id, true, event.target.checked)} />人物档案维护</label>
             </div>}
-            {member.canRemove && <button type="button" disabled={busy}
-              onClick={async () => {
-                if (!window.confirm(`移除 ${member.name} 吗？`)) return;
-                setBusy(true);
-                try { await removeUnitMember(activeUnitId, member.id); setMembers(await listUnitMembers(activeUnitId)); Toast.success('已移除成员'); }
-                catch (err) { Toast.error(err.message || '移除失败'); }
-                finally { setBusy(false); }
-              }}>移除</button>}
+            {member.canRemove && <Button size="small" disabled={busy}
+              onClick={() => Modal.confirm({
+                title: '移除成员',
+                content: `移除「${member.name}」后，该成员将无法再使用此部门的权限。`,
+                okText: '移除成员',
+                okButtonProps: { type: 'danger' },
+                onOk: async () => {
+                  setBusy(true);
+                  try { await removeUnitMember(activeUnitId, member.id); setMembers(await listUnitMembers(activeUnitId)); Toast.success('已移除成员'); }
+                  catch (err) { Toast.error(err.message || '移除失败'); }
+                  finally { setBusy(false); }
+                },
+              })}>移除</Button>}
           </div>)}
         </div>}
       </>}

@@ -41,8 +41,8 @@ async function main() {
           if (p.startsWith('/api/image/')) return route.fulfill({ contentType: 'image/jpeg', body: image });
           let data = {};
           if (p === '/api/users/me') data = { id: 7, name: '李文宇', role: canCreate ? 'admin' : 'viewer', activeUnitId: 1, permissions: ['projects.view', 'photos.view', ...(canCreate ? ['projects.create'] : [])] };
-          else if (p === '/api/workspaces') data = { enabled: true, activeUnitId: 1, units: [{ id: 1, name: '学工与融媒体中心', role: 'manager' }] };
-          else if (p === '/api/album-desktop') data = { albums, groups, sharedAlbums: [], sharedFolders: [], preferences: { pins: [], colors: {} }, scope: { userId: 7, organizationId: 2, unitId: 1 }, workspaceRevision: 1, userRevision: 1 };
+          else if (p === '/api/workspaces') data = { enabled: true, activeUnitId: 1, units: [{ id: 1, name: '学工与融媒体中心', role: canCreate ? 'manager' : 'viewer' }] };
+          else if (p === '/api/album-desktop') data = { albums, groups, sharedAlbums: [], sharedFolders: [], preferences: { pins: [], colors: {} }, scope: { userId: 7, organizationId: 2, unitId: 1 }, workspaceRevision: 1, userRevision: 1, canOrganize: canCreate };
           else if (p === '/api/projects/list') data = { list: albums, total: albums.length, hasMore: false };
           else if (p === '/api/projects/9001') data = { ...albums[0], images: [], count: 0 };
           else if (p === '/api/photos') data = { list: [], total: 0, hasMore: false };
@@ -72,10 +72,19 @@ async function main() {
         if (artifacts) await page.screenshot({ path: path.join(artifacts, `${label}.png`) });
         cases.push({ width, view, canCreate, ...metrics });
         const check = (condition, message) => { if (!condition) failures.push(`${label}: ${message}`); };
-        check(metrics.controls.length === (view !== 'album' && canCreate ? 5 : 4), 'Header controls follow create permission and page');
+        check(metrics.controls.length === 4, 'The workspace dock does not duplicate a create action in the header');
         check(metrics.topbar.height <= 48 && metrics.controls.every(r => Math.abs(r.y - metrics.controls[0].y) < 2), 'Account circle wraps onto a second row');
         check(metrics.controls.every(r => r.x >= -1 && r.x + r.width <= width + 1), 'Header exceeds the viewport');
         if (view !== 'album') {
+          const create = page.getByRole('button', { name: '新建相册或文件夹', exact: true });
+          check(await create.isEnabled() === canCreate, 'The create action in the bottom dock follows workspace permissions');
+          if (canCreate) {
+            await create.click();
+            const dialog = page.getByRole('dialog', { name: '新建', exact: true });
+            await dialog.getByRole('textbox', { name: /相册名称/ }).waitFor();
+            await dialog.getByRole('button', { name: '取消', exact: true }).click();
+            await dialog.waitFor({ state: 'detached' });
+          }
           check(metrics.previews.length > 0 && metrics.previews.every(r => r.width > metrics.card.width * .4 && r.width <= metrics.card.width * 1.4 && r.height <= 400), 'Folder previews escape their card');
           check(metrics.loadedImages === metrics.imageCount, 'Preview images must render');
           if (view === 'home') check(metrics.imageCount > 0, 'Photo fixture must render');

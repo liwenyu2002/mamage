@@ -128,27 +128,35 @@ export default function FolderColumns({ groups, albums, sharedAlbums = [], share
       if (event.key !== 'Escape') return;
       event.preventDefault(); setMenu(null); returnFocusRef.current?.focus({ preventScroll: true });
     };
-    const dismiss = event => { if (!menuRef.current?.contains(event.target)) setMenu(null); };
+    const dismiss = () => setMenu(null);
+    const onScroll = event => {
+      if (menuRef.current?.contains(event.target)) return;
+      // Scroll snap can deliver its final event after a menu has opened.
+      const rect = menu.anchor.getBoundingClientRect();
+      if (!menu.anchor.isConnected || Math.abs(rect.left - menu.anchorLeft) > 1 || Math.abs(rect.top - menu.anchorTop) > 1) dismiss();
+    };
     document.addEventListener('pointerdown', outside);
     document.addEventListener('keydown', escape);
     window.addEventListener('resize', dismiss);
-    window.addEventListener('scroll', dismiss, true);
+    window.addEventListener('scroll', onScroll, true);
     return () => {
       document.removeEventListener('pointerdown', outside);
       document.removeEventListener('keydown', escape);
       window.removeEventListener('resize', dismiss);
-      window.removeEventListener('scroll', dismiss, true);
+      window.removeEventListener('scroll', onScroll, true);
     };
   }, [menu]);
 
   const showMenu = (event, entry) => {
     event.preventDefault(); event.stopPropagation();
     if (selecting) return;
-    returnFocusRef.current = event.currentTarget.closest('.acp-column-row')?.querySelector('.acp-column-row-main, .acp-column-shortcut-main');
-    const rect = event.currentTarget.getBoundingClientRect();
+    const anchor = event.currentTarget;
+    returnFocusRef.current = anchor.matches('button') ? anchor : anchor.querySelector('.acp-column-row-main, .acp-column-shortcut-main');
+    const rect = anchor.getBoundingClientRect();
     const context = event.type === 'contextmenu';
     const zoom = Number.parseFloat(getComputedStyle(document.documentElement).zoom) || 1;
-    setMenu({ entry, left: Math.max(8, Math.min(context ? event.clientX : rect.right - 198, window.innerWidth - 206 * zoom)) / zoom,
+    setMenu({ entry, anchor, anchorLeft: rect.left, anchorTop: rect.top,
+      left: Math.max(8, Math.min(context ? event.clientX : rect.right - 198, window.innerWidth - 206 * zoom)) / zoom,
       top: Math.max(8, Math.min(context ? event.clientY : rect.bottom + 5, window.innerHeight - 320 * zoom)) / zoom });
   };
   const run = action => { setMenu(null); returnFocusRef.current?.focus({ preventScroll: true }); action(); };

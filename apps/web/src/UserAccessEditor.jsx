@@ -78,7 +78,7 @@ export default function UserAccessEditor({ user, units, onClose, onSaved, onRelo
     } finally { setSaving(false); }
   };
 
-  return createPortal(<dialog className="user-access-dialog" ref={dialog} aria-labelledby={headingId}
+  return createPortal(<dialog className="user-access-dialog" data-glass="readable" ref={dialog} aria-labelledby={headingId}
     onCancel={event => { event.preventDefault(); close(); }}>
     <form className="user-access-editor" onSubmit={event => { event.preventDefault(); save(); }} aria-busy={saving}>
       <header className="user-access-editor-head">

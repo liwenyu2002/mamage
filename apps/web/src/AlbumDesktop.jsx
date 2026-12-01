@@ -1,7 +1,7 @@
 // Account-scoped desktop with shared workspace collections and production album data.
 import React from 'react';
 import { createPortal } from 'react-dom';
-import { Button, GlassSelect, MotionModal } from './ui';
+import { Button, GlassSelect, Input, MotionModal } from './ui';
 import { IconSearch, IconChevronLeft, IconChevronRight, IconGridView, IconListView,
 IconClose, IconStar, IconSparkleAI, IconSimilarStack, IconTimelineFlow, IconSliders, IconMoreStroked, IconEditStroked, IconShare, IconTrash } from './ui/icons';
 
@@ -1328,21 +1328,21 @@ function DesktopContent({ initial, userId, workspaceName, organizationName, onOp
           description: updated.description, eventDate: updated.eventDate, year: updated.year, updatedAt: updated.updatedAt } : album));
         setEditingAlbum(null);setNotice('相册已保存');
       }} /></React.Suspense>}
-    <MotionModal title={`添加到「${currentGroup?.name || ''}」`} visible={Boolean(addingAlbums && manualCollection)} onCancel={() => setAddingAlbums(false)} width={560} footer={null}>
+    <MotionModal title={`添加到「${currentGroup?.name || ''}」`} visible={Boolean(addingAlbums && manualCollection)} onCancel={() => setAddingAlbums(false)} width={560}
+      onOk={addExistingAlbums} okText={`确认加入 ${addAlbumIds.length || ''}`.trim()} okButtonProps={{ disabled: !addAlbumIds.length }}>
       <div className="collection-add-albums">
-        <label className="acp-search"><IconSearch /><input aria-label="查找已有相册" placeholder="搜索相册" value={addQuery} onChange={(event) => {setAddQuery(event.target.value);setAddLimit(60);}} /></label>
+        <Input prefix={<IconSearch />} aria-label="查找已有相册" placeholder="搜索相册" value={addQuery} onChange={(value) => {setAddQuery(value);setAddLimit(60);}} />
         <div className="collection-album-picker">{availableToAdd.slice(0, addLimit).map((album) => <label key={album.id}>
           <input type="checkbox" aria-label={`添加相册 ${album.name}`} checked={addAlbumIds.includes(album.id)} onChange={() => setAddAlbumIds((old) => old.includes(album.id) ? old.filter((id) => id !== album.id) : [...old, album.id])} />
           {album.image ? <img src={album.image} alt="" loading="lazy" decoding="async" /> : <IconSimilarStack />}
           <span><strong>{album.name}</strong><small>{album.groups.length ? groups.filter((group) => album.groups.includes(group.id)).map((group) => group.name).join('、') : '未归类'}</small></span>
         </label>)}{!availableToAdd.length && <p className="acp-empty">没有可添加的相册</p>}
           {availableToAdd.length > addLimit && <Button onClick={() => setAddLimit((value) => value + 60)}>加载更多</Button>}</div>
-        <div className="acp-drop-confirm-actions"><Button onClick={() => setAddingAlbums(false)}>取消</Button><Button type="primary" theme="neu" disabled={!addAlbumIds.length} onClick={addExistingAlbums}>确认加入 {addAlbumIds.length || ''}</Button></div>
       </div>
     </MotionModal>
-    <MotionModal title="移出文件夹" visible={Boolean(removingAlbums && manualCollection)} onCancel={() => setRemovingAlbums(false)} width={460} footer={null}>
-      <div className="acp-form"><p>将所选 {selectedAlbums.length} 个相册移出「{currentGroup?.name}」？相册、照片和其他归属都会保留。</p>
-        <div className="acp-drop-confirm-actions"><Button onClick={() => setRemovingAlbums(false)}>取消</Button><Button type="primary" theme="neu" disabled={!selectedAlbums.length} onClick={removeSelectedAlbums}>确认移出</Button></div></div>
+    <MotionModal title="移出文件夹" visible={Boolean(removingAlbums && manualCollection)} onCancel={() => setRemovingAlbums(false)} width={460}
+      onOk={removeSelectedAlbums} okText="确认移出" okButtonProps={{ disabled: !selectedAlbums.length }}>
+      <div className="mamage-confirm-content">将所选 {selectedAlbums.length} 个相册移出「{currentGroup?.name}」？相册、照片和其他归属都会保留。</div>
     </MotionModal>
     {draggedFolder && <div className="acp-folder-drag-feedback">
       <div role="status"><GroupSymbol group={draggedFolder} /><span><strong>{draggedFolder.name}</strong><small>{dropTargetId !== null ? activeMoveIssue || `松手移到${activeFolderTarget ? `「${activeFolderTarget.name}」` : '顶层'}` : '选择目标文件夹'}</small></span></div>
@@ -1356,7 +1356,7 @@ function DesktopContent({ initial, userId, workspaceName, organizationName, onOp
         <p>{folderDepthLimit.sourceId ? '请选择更浅的目标文件夹；移动时会连同全部子文件夹一起计算层级。' : '可以继续在本层整理相册，或返回上一级新建文件夹。'}</p>
         <div className="acp-drop-confirm-actions">
           {!folderDepthLimit.sourceId && <Button onClick={() => {setFolderDepthLimit(null);selectGroup(limitTarget?.parentId || 'all');}}>返回上一级</Button>}
-          <Button type="primary" theme="neu" onClick={() => setFolderDepthLimit(null)}>知道了</Button>
+          <Button type="primary" onClick={() => setFolderDepthLimit(null)}>知道了</Button>
         </div>
       </div>}
     </MotionModal>
@@ -1369,17 +1369,18 @@ function DesktopContent({ initial, userId, workspaceName, organizationName, onOp
         </button>;
         })}</div>}
     </MotionModal>
-    <MotionModal title="确认移动文件夹" visible={Boolean(movingFolder)} onCancel={() => setPendingFolderMove(null)} width={540} className="acp-drop-modal" footer={null}>
+    <MotionModal title="确认移动文件夹" visible={Boolean(movingFolder)} onCancel={() => setPendingFolderMove(null)} width={540} className="acp-drop-modal"
+      onOk={confirmFolderMove} okText="确认移动">
       {movingFolder && <div className="acp-drop-confirm acp-folder-move-confirm">
         <div className="acp-folder-move-summary"><span><GroupSymbol group={movingFolder} /></span><div><small>文件夹</small><strong>{movingFolder.name}</strong><small>{groups.filter((group) => folderPath(group, groups).some((item) => item.id === movingFolder.id) && group.id !== movingFolder.id).length} 个子文件夹 · {treeAlbums(movingFolder, albums, groups).length} 个相册</small></div></div>
         <dl className="acp-folder-move-paths"><div><dt>原位置</dt><dd>{movePathLabel(groups.find((group) => group.id === movingFolder.parentId))}</dd></div><div><dt>移动到</dt><dd>{movePathLabel(moveDestination)}</dd></div></dl>
         <p>子文件夹和相册一起移动，不复制照片，不改变原有分享与置顶。</p>
-        <div className="acp-drop-confirm-actions"><Button onClick={() => setPendingFolderMove(null)}>取消</Button><Button type="primary" theme="neu" onClick={confirmFolderMove}>确认移动</Button></div>
       </div>}
     </MotionModal>
     {notice && <div className="acp-toast" role="status">{notice}</div>}
     <MotionModal title="相册目录" visible={directoryOpen} onCancel={() => setDirectoryOpen(false)} width={320} className="acp-directory-modal" footer={null}>{directory}</MotionModal>
-    <MotionModal title={alreadyInTarget ? '已在此文件夹中' : '确认加入文件夹'} visible={Boolean(dropAlbum && dropGroup)} onCancel={() => setPendingDrop(null)} width={520} className="acp-drop-modal" footer={null}>
+    <MotionModal title={alreadyInTarget ? '已在此文件夹中' : '确认加入文件夹'} visible={Boolean(dropAlbum && dropGroup)} onCancel={() => setPendingDrop(null)} width={520} className="acp-drop-modal"
+      onOk={confirmDrop} okText="确认加入" footer={alreadyInTarget ? <Button onClick={() => setPendingDrop(null)}>我知道了</Button> : undefined}>
       {dropAlbum && dropGroup && <div className="acp-drop-confirm">
         <div className="acp-drop-summary"><img src={dropAlbum.image} alt="" /><div><span>相册</span><strong>{dropAlbum.name}</strong><small>{dropAlbum.count} 张照片</small></div></div>
         <div className="acp-drop-destination"><GroupSymbol group={dropGroup} /><div><span>{alreadyInTarget ? '所在文件夹' : '加入文件夹'}</span><strong>{dropGroup.name}</strong></div></div>
@@ -1387,27 +1388,31 @@ function DesktopContent({ initial, userId, workspaceName, organizationName, onOp
         otherDropGroups.length > 0 ? <div className="acp-drop-warning" role="note"><strong>已在其他文件夹中</strong><ul>{otherDropGroups.map((group) => <li key={group.id}>{group.name}</li>)}</ul>
             <p>确认后保留以上归属，同时加入「{dropGroup.name}」。不会复制或移动照片。</p></div> :
         <p>确认后将此相册加入「{dropGroup.name}」，不会复制或移动照片。</p>}
-        <div className="acp-drop-confirm-actions"><Button onClick={() => setPendingDrop(null)}>{alreadyInTarget ? '我知道了' : '取消'}</Button>
-          {!alreadyInTarget && <Button type="primary" theme="neu" onClick={confirmDrop}>确认加入</Button>}</div>
       </div>}
     </MotionModal>
-    <MotionModal title="编辑文件夹" visible={newGroup} onCancel={() => setNewGroup(false)} footer={null} width={460}>
-      <form className="acp-form" onSubmit={(event) => {event.preventDefault();createGroup();}}><label>名称<input autoFocus value={groupName} onChange={(event) => setGroupName(event.target.value)} placeholder="例如：2026 迎新季" maxLength={30} /></label><Button type="primary" theme="neu" onClick={createGroup} disabled={!groupName.trim()}>{editingGroup ? '保存名称' : '创建文件夹'}</Button>{editingGroup && canDeleteFolders && <Button onClick={() => {setNewGroup(false);setDeletingGroup(editingGroup);}}>删除文件夹</Button>}</form>
+    <MotionModal title="编辑文件夹" visible={newGroup} onCancel={() => setNewGroup(false)} width={460} footer={<>
+      <Button type="tertiary" onClick={() => setNewGroup(false)}>取消</Button>
+      <Button type="primary" htmlType="submit" form="acp-edit-folder-form" disabled={!groupName.trim()}>{editingGroup ? '保存名称' : '创建文件夹'}</Button>
+    </>}>
+      <form id="acp-edit-folder-form" className="acp-form" onSubmit={(event) => {event.preventDefault();createGroup();}}>
+        <label>名称<Input autoFocus value={groupName} onChange={setGroupName} placeholder="例如：2026 迎新季" maxLength={30} /></label>
+        {editingGroup && canDeleteFolders && <div><Button size="small" onClick={() => {setNewGroup(false);setDeletingGroup(editingGroup);}}>删除文件夹</Button></div>}
+      </form>
     </MotionModal>
-    <MotionModal title="删除文件夹" visible={canDeleteFolders && Boolean(deletingGroup)} onCancel={() => {if (!deletingBusy) {setDeletingGroup(null);setDeletingError('');}}} closable={!deletingBusy} width={460} footer={null}>
+    <MotionModal title="删除文件夹" visible={canDeleteFolders && Boolean(deletingGroup)} onCancel={() => {if (!deletingBusy) {setDeletingGroup(null);setDeletingError('');}}} closable={!deletingBusy} width={460}
+      onOk={() => confirmSelectionDelete({ albums: [], folders: [deletingGroup] })} okText="确认删除文件夹"
+      okButtonProps={{ type: 'danger', loading: deletingBusy, disabled: !deletingGroup }}>
       <div className="acp-form"><p>删除「{deletingGroup?.name}」仅移除归类，不会删除相册或照片，子文件夹将移到上一级。</p>
-        {deletingError && <p role="alert">{deletingError}</p>}
-        <Button type="primary" theme="neu" disabled={deletingBusy} onClick={() => confirmSelectionDelete({ albums: [], folders: [deletingGroup] })}>确认删除文件夹</Button></div>
+        {deletingError && <p role="alert">{deletingError}</p>}</div>
     </MotionModal>
     <MotionModal title={deletingSelection?.albums.length ? '确认删除相册' : '删除文件夹'} visible={canDeleteFolders && Boolean(deletingSelection)}
-    onCancel={() => {if (!deletingBusy) {setDeletingSelection(null);setDeletingError('');}}} closable={!deletingBusy} width={520} footer={null}>
+    onCancel={() => {if (!deletingBusy) {setDeletingSelection(null);setDeletingError('');}}} closable={!deletingBusy} width={520}
+    onOk={() => confirmSelectionDelete()} okText={deletingOneAlbum ? '确认删除相册' : '确认删除所选内容'}
+    okButtonProps={{ type: 'danger', loading: deletingBusy, disabled: !deletingSelection?.albums.length && !deletingSelection?.folders.length }}>
       {deletingSelection && <div className="acp-form">
         {deletingSelection.albums.length > 0 && <><p>删除后将不可恢复，且可能同时删除关联照片。确定要删除所选 {deletingSelection.albums.length} 个相册吗？</p><ul>{deletingSelection.albums.map((album) => <li key={album.id}>{album.name}</li>)}</ul></>}
         {deletingSelection.folders.length > 0 && <><p>以下 {deletingSelection.folders.length} 个文件夹仅移除归类，不会删除其中未选中的相册或照片，子文件夹将移到上一级。</p><ul>{deletingSelection.folders.map((group) => <li key={group.id}>{group.name}</li>)}</ul></>}
         {deletingError && <p role="alert">{deletingError}</p>}
-        <div className="acp-drop-confirm-actions"><Button disabled={deletingBusy} onClick={() => setDeletingSelection(null)}>取消</Button>
-          <Button type="primary" theme="neu" disabled={deletingBusy || !deletingSelection.albums.length && !deletingSelection.folders.length} onClick={() => confirmSelectionDelete()}>
-            {deletingOneAlbum ? '确认删除相册' : '确认删除所选内容'}</Button></div>
       </div>}
     </MotionModal>
     <MotionModal title={organizing?.isShared ? '添加到本组织文件夹' : '整理到文件夹'} visible={Boolean(organizing)} onCancel={() => {if (!organizingBusy) setOrganizing(null);}} width={460} footer={null}>
@@ -1417,14 +1422,15 @@ function DesktopContent({ initial, userId, workspaceName, organizationName, onOp
           onChange={(event) => {setOrganizingRoot(event.target.checked);if (event.target.checked) {setChecked([]);setOrganizingNewFolder('');}}} />
           <span>直接放在小组空间第一级（不放进文件夹）</span></label>
         <div className="acp-checks">{groups.filter((group) => group.kind !== 'smart').map((group) => <label key={group.id}><input type="checkbox" disabled={organizingBusy || organizingRoot || !canEditFolder(group)} checked={checked.includes(group.id)} onChange={(event) => setChecked((old) => event.target.checked ? [...old, group.id] : old.filter((id) => id !== group.id))} /><span>{folderPath(group, groups).map((item) => item.name).join(' / ')}</span></label>)}</div>
-        {organizing?.isShared && <label className="shared-folder-new">新建文件夹<input aria-label="新建目标文件夹名称" value={organizingNewFolder} disabled={organizingBusy || organizingRoot}
-          onChange={(event) => setOrganizingNewFolder(event.target.value)} maxLength={30} placeholder="文件夹名称（可选）" /></label>}
+        {organizing?.isShared && <label className="shared-folder-new">新建文件夹<Input aria-label="新建目标文件夹名称" value={organizingNewFolder} disabled={organizingBusy || organizingRoot}
+          onChange={setOrganizingNewFolder} maxLength={30} placeholder="文件夹名称（可选）" /></label>}
         {organizingError && <p className="shared-folder-error" role="alert">{organizingError}</p>}
-        <Button type="primary" theme="neu" onClick={saveOrganization} disabled={organizingBusy || !saverRef.current.canRetry() ||
+        <Button type="primary" onClick={saveOrganization} disabled={organizingBusy || !saverRef.current.canRetry() ||
         !organizingRoot && !albums.some((album) => album.id === organizing?.id) && !checked.length && !organizingNewFolder.trim()}>{organizingBusy ? '保存中…' : '保存'}</Button></div>
     </MotionModal>
     <MotionModal title="移动到…" visible={Boolean(placingFolder)} onCancel={() => {if (!placingBusy) setPlacingFolder(null);}}
-    closable={!placingBusy} width={460} footer={null}>
+    closable={!placingBusy} width={460} onOk={saveSharedFolderLocation} okText="保存"
+    okButtonProps={{ loading: placingBusy, disabled: !placingFolder || !saverRef.current?.canRetry() || placingFolder.targetId === sharedFolderPlacement(placingFolder.folder.id) }}>
       {placingFolder && <div className="acp-form">
         <strong>{placingFolder.folder.albumName}</strong>
         <div className="shared-folder-context">仅自己可见 · 访问权限不变</div>
@@ -1433,8 +1439,6 @@ function DesktopContent({ initial, userId, workspaceName, organizationName, onOp
           value: group.id, label: folderPath(group, groups).map((item) => item.name).join(' / ')
         }))]} onChange={(targetId) => setPlacingFolder((current) => ({ ...current, targetId }))} />
         {placingError && <p className="shared-folder-error" role="alert">{placingError}</p>}
-        <Button type="primary" theme="neu" loading={placingBusy} onClick={saveSharedFolderLocation}
-        disabled={placingBusy || !saverRef.current.canRetry() || placingFolder.targetId === sharedFolderPlacement(placingFolder.folder.id)}>保存</Button>
       </div>}
     </MotionModal>
     <MotionModal title="我的置顶" visible={pinsModal} onCancel={() => setPinsModal(false)} width={580} footer={null}>
@@ -1456,7 +1460,7 @@ function DesktopContent({ initial, userId, workspaceName, organizationName, onOp
         <div className="acp-appearance-colors"><div className="acp-color-options" role="radiogroup" aria-label="容器底色">{COLLECTION_COLORS.map((color) => <button key={color.color} role="radio" aria-checked={appearance.color === color.color} aria-label={color.name} title={color.name} style={{ background: color.color }} onClick={() => setAppearance((old) => ({ ...old, color: color.color }))} />)}</div>
           <label className="acp-custom-color"><input type="color" aria-label="自定义底色" value={appearance.color} onChange={(event) => setAppearance((old) => ({ ...old, color: event.target.value }))} /><span>自定义</span></label></div>
         <div className="acp-appearance-preview"><CollectionCard group={appearanceGroup} groups={groups} albums={albums} surfaceColor={appearance.color} preview /></div>
-        <div className="acp-appearance-actions"><Button onClick={() => setAppearance((old) => ({ ...old, color: DEFAULT_COLLECTION_COLOR }))} disabled={appearance.color === DEFAULT_COLLECTION_COLOR}>恢复默认</Button><Button type="primary" theme="neu" onClick={saveAppearance}>保存外观</Button></div></div>}
+        <div className="acp-appearance-actions"><Button onClick={() => setAppearance((old) => ({ ...old, color: DEFAULT_COLLECTION_COLOR }))} disabled={appearance.color === DEFAULT_COLLECTION_COLOR}>恢复默认</Button><Button type="primary" onClick={saveAppearance}>保存外观</Button></div></div>}
     </MotionModal>
   </div>;
 }

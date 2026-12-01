@@ -18,6 +18,20 @@ async function assertLayout(page, locator) {
   assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1), 'No horizontal overflow');
 }
 
+async function modalChrome(dialog) {
+  return dialog.evaluate(root => {
+    const measure = (selector, property) => getComputedStyle(root.querySelector(selector))[property];
+    return {
+      radius: measure('.mamage-modal-content', 'borderTopLeftRadius'),
+      headline: measure('.mamage-modal-title', 'fontSize'),
+      gutter: measure('.mamage-modal-header', 'paddingLeft'),
+      bodyGutter: measure('.mamage-modal-body', 'paddingLeft'),
+      footerGutter: measure('.mamage-modal-footer', 'paddingLeft'),
+      actionHeight: measure('.mamage-modal-footer > .mamage-button-primary', 'height'),
+    };
+  });
+}
+
 function imageFileTransfer(page, picture, name) {
   return page.evaluateHandle(({ bytes, name }) => {
     const transfer = new DataTransfer();
@@ -101,8 +115,9 @@ async function main() {
         description: 'Original description', eventDate: '2026-10-30', tags: ['original'], timelineEnabled: timeline,
         timelineSections: timeline ? [{ id: 21, name: 'Opening', sortOrder: 0 }, { id: 22, name: 'Closing', sortOrder: 1 }] : [] };
       let rejectDelete = false, rejectAlbumDelete = true, albumDeleted = false;
-      let rejectTransfer = false;
+      let rejectTransfer = false, holdTargets = null, holdTransfer = null;
       let holdUpload = null, holdVideo = null, holdEdit = null, holdAlbumDelete = null, page;
+      let findMeChrome;
       const base = `http://127.0.0.1:${server.address().port}`;
       const snapshot = () => ({ ...project, images: photos, count: photos.length });
       try {
@@ -117,6 +132,7 @@ async function main() {
           const send = json => route.fulfill({ json });
           if (p.startsWith('/api/image/')) return route.fulfill({ contentType: 'image/jpeg', body: picture });
           if (p === '/api/photos/album-transfer-targets') {
+            if (holdTargets) await holdTargets.promise;
             assert.equal(req.headers()['x-mamage-unit-id'], '1');
             assert.ok(url.searchParams.get('photoIds'));
             return send({ albums: [
@@ -127,6 +143,7 @@ async function main() {
           if (p === '/api/photos/album-transfer') {
             const body = req.postDataJSON();
             writes.push({ kind: 'transfer', body, unit: req.headers()['x-mamage-unit-id'] });
+            if (holdTransfer) await holdTransfer.promise;
             if (rejectTransfer) return route.fulfill({ status: 502, json: { error: 'ALBUM_TRANSFER_STORAGE_ERROR' } });
             if (body.mode === 'move') photos = photos.filter(photo => !body.photoIds.includes(photo.id));
             return send({ ...body, photoIds: body.mode === 'copy' ? body.photoIds.map(id => id + 10000) : body.photoIds });
@@ -197,6 +214,21 @@ async function main() {
         const dock = page.getByRole('navigation', { name: '相册底部操作', exact: true });
         await dock.waitFor();
         await page.locator('[data-photo-id="11"]').waitFor();
+        if (scope === 'unit') {
+          await dock.getByRole('button', { name: '打开功能', exact: true }).click();
+          const entry = page.getByRole('button', { name: '拍照找我', exact: true });
+          assert.equal(await entry.locator('.detail-action-icon svg').count(), 1);
+          await entry.click();
+          const findMe = page.getByRole('dialog', { name: '拍照找我', exact: true });
+          findMeChrome = await modalChrome(findMe);
+          assert.equal(await findMe.getByRole('button', { name: '开始找我' }).isDisabled(), true);
+          assert.equal(await findMe.getByRole('button', { name: '拍照', exact: true }).locator('svg').count(), 1);
+          const fileChooser = page.waitForEvent('filechooser');
+          await findMe.getByRole('button', { name: '从相册选择', exact: true }).click();
+          assert.match(await (await fileChooser).element().getAttribute('accept'), /image/);
+          await findMe.getByRole('button', { name: '关闭', exact: true }).click();
+          assert.deepEqual(writes, []);
+        }
         assert.ok((await dock.getAttribute('class')).includes('detail-bottom-nav--adaptive'));
         await assertLayout(page, dock);
         const rendered = await sharp(await dock.screenshot({ animations: 'disabled' })).stats();
@@ -244,13 +276,13 @@ async function main() {
           await confirmation.getByRole('button', { name: '取消', exact: true }).click();
           assert.equal(writes.length, 0, 'Cancelling does not delete');
           rejectDelete = true;
-          await remove.click(); await confirmation.getByRole('button', { name: '确定', exact: true }).click();
+          await remove.click(); await confirmation.getByRole('button', { name: '删除所选内容', exact: true }).click();
           await confirmation.waitFor({ state: 'hidden' });
           assert.equal(writes.length, 1, '403 must not retry through a legacy endpoint');
           assert.deepEqual(writes[0], { kind: 'delete', path: '/api/photos/delete', method: 'POST', body: { photoIds: ids } });
           assert.equal(photos.length, 5, 'Rejected deletion preserves media');
           assert.equal(await check(11).isChecked(), true, 'Rejected deletion preserves selection');
-          await remove.click(); await confirmation.getByRole('button', { name: '确定', exact: true }).click();
+          await remove.click(); await confirmation.getByRole('button', { name: '删除所选内容', exact: true }).click();
           await confirmation.waitFor({ state: 'hidden' });
           await page.locator('[data-photo-id="11"]').waitFor({ state: 'detached' });
           assert.deepEqual(writes[1].body, { photoIds: ids });
@@ -354,7 +386,16 @@ async function main() {
           await select().click();
           await check(91).check();
           await check(92).check();
+          holdTargets = gate();
           await transferButton.click();
+          const status = transfer.getByRole('status');
+          await status.waitFor();
+          if (findMeChrome) assert.deepEqual(await modalChrome(transfer), findMeChrome);
+          assert.equal(await status.innerText(), '正在加载相册');
+          const loader = status.locator('svg[aria-hidden="true"]');
+          const { width: loaderWidth, height: loaderHeight } = await loader.boundingBox();
+          assert.deepEqual([loaderWidth, loaderHeight], [24, 24]);
+          holdTargets.resolve();
           await transfer.getByText('不含 1 个视频或未入库项目', { exact: true }).waitFor();
           assert.equal(await transfer.getByRole('button', { name: '复制', exact: true }).getAttribute('aria-pressed'), 'true');
           await transfer.getByRole('searchbox').fill('Other group');
@@ -362,7 +403,10 @@ async function main() {
           assert.equal(await transfer.getByRole('radio').count(), 1);
           await assertLayout(page, transfer);
           await page.screenshot({ path: path.join(output, `${scope}-${width}-transfer.png`), animations: 'disabled' });
+          holdTransfer = gate();
           await transfer.getByRole('button', { name: '复制 1 张照片', exact: true }).click();
+          assert.equal(await transfer.getByRole('button', { name: '移动', exact: true }).isDisabled(), true);
+          holdTransfer.resolve();
           await transfer.waitFor({ state: 'hidden' });
           assert.deepEqual(transferWrites()[0], { kind: 'transfer', body: { mode: 'copy', photoIds: [91], targetProjectId: 9003 }, unit: '1' });
           await page.locator('[data-photo-id="91"]').waitFor();
@@ -412,6 +456,7 @@ async function main() {
           await dock.getByRole('button', { name: '打开功能', exact: true }).click();
           await page.getByRole('button', { name: '修改相册信息', exact: true }).click();
           const edit = page.getByRole('dialog', { name: '编辑相册', exact: true });
+          if (findMeChrome) assert.deepEqual(await modalChrome(edit), findMeChrome);
           await edit.waitFor(); await assertLayout(page, edit);
           const deleteAlbum = edit.getByRole('button', { name: '删除相册', exact: true });
           assert.equal(await deleteAlbum.count(), access.permissions.includes('projects.delete') ? 1 : 0);
@@ -443,7 +488,8 @@ async function main() {
             await confirmation.getByRole('button', { name: '取消', exact: true }).click();
             assert.ok(!writes.some(write => write.kind === 'album-delete'), 'cancelling does not delete the album');
             await deleteAlbum.click();
-            const approve = confirmation.getByRole('button', { name: '确定', exact: true });
+            const approve = confirmation.getByRole('button', { name: '删除相册', exact: true });
+            assert.match(await approve.getAttribute('class'), /mamage-button-danger/);
             await Promise.all([page.waitForRequest(req => req.method() === 'DELETE' && new URL(req.url()).pathname === '/api/projects/9001', { timeout: 3500 }),
               approve.click()]);
             await page.getByText('没有权限删除此相册', { exact: true }).waitFor();
@@ -474,6 +520,7 @@ async function main() {
         console.log(JSON.stringify({ width, scope, passed: false, error: error.message }));
         if (page) await page.screenshot({ path: path.join(output, `${scope}-${width}-failure.png`), animations: 'disabled' }).catch(() => {});
       } finally {
+        holdTargets?.resolve(); holdTransfer?.resolve();
         holdUpload?.resolve(); holdVideo?.resolve(); holdEdit?.resolve(); holdAlbumDelete?.resolve(); await context.close();
       }
     }
