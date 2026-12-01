@@ -6,6 +6,8 @@ if (process.env.DB_HOST !== '127.0.0.1' || !process.env.DB_NAME?.endsWith('_work
   throw new Error('Use a loopback-only *_workspace_test database');
 }
 process.env.ORGANIZATION_UNITS_ACTIVE = '1';
+process.env.PHOTO_PERSON_OBSERVATIONS_ENABLED = '1';
+process.env.MAMAGE_DISTRIBUTED_RUNTIME = '1';
 process.env.MEDIA_URL_SECRET = 'album-transfer-test-only';
 process.env.UPLOAD_BASE_URL = 'https://mamage.test/api/image';
 
@@ -13,7 +15,9 @@ const { pool } = require('../db');
 const storage = require('../lib/cos_storage');
 const { buildMediaUrl, authorizeMediaKey } = require('../lib/media_access');
 const { getBakedEdit } = require('../lib/photo_tone/artifacts.cjs');
+const { loadPhotoFaces, readObservations, saveObservation } = require('../lib/photo_person_observations');
 const photosRouter = require('../routes/photos');
+const facesRouter = require('../routes/faces');
 
 const create = async (sql, params) => (await pool.query(sql, params))[0].insertId;
 const readPhoto = async id => (await pool.query('SELECT * FROM photos WHERE id = ?', [id]))[0][0];
@@ -53,7 +57,9 @@ async function main() {
   const colleague = await makeUser('colleague', 'member');
   const viewer = await makeUser('viewer', 'viewer');
   const limited = await makeUser('limited', 'member', true);
-  await pool.query("INSERT IGNORE INTO role_permissions (role, permission) VALUES ('photographer', 'photos.view')");
+  const [fixturePermission] = await pool.query("INSERT IGNORE INTO role_permissions (role, permission) VALUES ('photographer', 'photos.view')");
+  await pool.query('INSERT INTO face_search_grants (organization_id, user_id, college_wide, granted_by) VALUES (?, ?, 1, ?)',
+    [org, actor, actor]);
   const makeAlbum = (name, unit = sourceUnit, orgId = org, restricted = null) => create(
     'INSERT INTO projects (uuid, name, organization_id, unit_id, restricted_to_user_id) VALUES (UUID(), ?, ?, ?, ?)',
     [name, orgId, unit, restricted]
@@ -97,20 +103,55 @@ async function main() {
   const otherUploader = await photo('colleague-only', original, colleague);
   const secondPhoto = await photo('second', second);
   const video = await photo('video', second, actor, sourceUnit, 'video');
+  const pending = await photo('pending-face', second);
+  const rejected = await photo('rejected-face', second);
+  const faceTaskKeys = [String(pending), String(rejected)];
   const readSharedPhoto = await photo('read-shared', readOnly, colleague, targetUnit);
   const privatePhoto = await photo('private', restricted, colleague);
+  const person = await create('INSERT INTO face_persons (organization_id, person_no, name) VALUES (?, ?, ?)',
+    [org, 1, 'Confirmed fixture person']);
+  await pool.query(
+    `INSERT INTO photo_faces (photo_id, project_id, organization_id, person_id, face_no,
+        bbox_x, bbox_y, bbox_w, bbox_h, bbox_unit, model_name, status)
+     VALUES (?, ?, ?, ?, 1, .1, .1, .2, .2, 'ratio', 'test', 'confirmed'),
+            (?, ?, ?, ?, 2, .1, .1, .2, .2, 'ratio', 'test', 'rejected'),
+            (?, ?, ?, ?, 3, .1, .1, .2, .2, 'ratio', 'test', 'legacy_blocked'),
+            (?, ?, ?, NULL, 1, .2, .2, .2, .2, 'ratio', 'test', 'detected'),
+            (?, ?, ?, NULL, 1, .2, .2, .2, .2, 'ratio', 'test', 'rejected')`,
+    [first, original, org, person, first, original, org, person, first, original, org, person,
+      secondPhoto, second, org, rejected, second, org]
+  );
+  await pool.query(
+    `INSERT INTO runtime_tasks (kind, dedupe_key, lane, status, payload, available_at)
+     VALUES ('face', ?, 'face', 'running', JSON_OBJECT('photoId', ?), 0),
+            ('face', ?, 'face', 'queued', JSON_OBJECT('photoId', ?), 0)`,
+    [faceTaskKeys[0], pending, faceTaskKeys[1], rejected]);
   await pool.query('UPDATE photos SET timeline_section_id = ? WHERE id = ?', [section, moved]);
   await pool.query(
     `INSERT INTO photo_faces (photo_id, project_id, organization_id, face_no, bbox_x, bbox_y, bbox_w, bbox_h, bbox_unit, model_name)
      VALUES (?, ?, ?, 1, .1, .1, .2, .2, 'ratio', 'test')`, [moved, original, org]
   );
+  const sourceFaces = await loadPhotoFaces([first, moved, secondPhoto], pool);
+  for (const face of sourceFaces) {
+    await saveObservation(face, { binding: 'clear', visibility: 'clear', colors: ['blue'],
+      observation: 'Fixture clothing observation' }, pool);
+  }
+  await pool.query(
+    'UPDATE photo_person_observations SET source_key = REPEAT(\'0\', 64) WHERE face_id = ?',
+    [sourceFaces.find(face => face.photoId === secondPhoto).id]);
+  await pool.query(
+    `INSERT INTO ai_image_embeddings (photo_id, model_name, embedding)
+     VALUES (?, 'resnet50', JSON_ARRAY(0, 0)), (?, 'resnet50', JSON_ARRAY(1, 2)), (?, 'other-model', JSON_ARRAY(3, 4))`,
+    [first, first, first]);
   const revision = randomUUID();
   const editPrefix = `uploads/photo-edits/${first}/${revision}/`;
   const baked = { photoId: first, revision, width: 1200, height: 800,
     url: editPrefix + 'image.jpg', thumbUrl: editPrefix + 'thumb.webp' };
   objects.set(baked.url, 'adjusted photo');
   objects.set(baked.thumbUrl, 'adjusted preview');
-  await pool.query('UPDATE photos SET adjustments = ? WHERE id = ?', [JSON.stringify({ exposure: 12, baked }), first]);
+  await pool.query(`UPDATE photos SET adjustments = ?, capture_time = '2026-10-01', ai_score = 92,
+    ai_quality = JSON_OBJECT('fixture', 1), ocr_text = 'fixture OCR', detailed_description = 'fixture detail' WHERE id = ?`,
+  [JSON.stringify({ exposure: 12, baked }), first]);
 
   const app = express();
   app.use(express.json());
@@ -120,6 +161,7 @@ async function main() {
     req.user = { id, role: 'photographer', organization_id: org };
     next();
   });
+  app.use('/api', facesRouter);
   app.use('/api/photos', photosRouter);
   const server = await new Promise(resolve => {
     const listener = app.listen(0, '127.0.0.1', () => resolve(listener));
@@ -182,7 +224,30 @@ async function main() {
     assert.equal(copy.photographer_id, actor);
     assert.equal(copy.title, 'first');
     assert.deepEqual(copy.tags, ['fixture']);
+    assert.equal(copy.original_filename, 'first');
+    assert.equal(copy.description, 'description');
+    assert.equal(copy.detailed_description, 'fixture detail');
+    assert.equal(copy.ocr_text, 'fixture OCR');
+    assert.equal(copy.ai_score, 92);
+    assert.deepEqual(copy.ai_quality, { fixture: 1 });
+    assert.deepEqual(copy.capture_time, (await readPhoto(first)).capture_time);
     assert.equal(copy.source_attribution.sourcePhotoId, first);
+    const [copiedFaces] = await pool.query(
+      'SELECT person_id, project_id, status FROM photo_faces WHERE photo_id = ?', [copy.id]);
+    assert.deepEqual(copiedFaces, [{ person_id: person, project_id: shared, status: 'confirmed' }],
+      'copies must retain confirmed faces under the target album');
+    const facialDetail = await request(`/${copy.id}/faces`);
+    assert.equal(facialDetail.total, 1);
+    assert.equal(Number(facialDetail.faces[0].personId), person);
+    assert.equal((await request(`/${copy.id}/faces`, { user: colleague, status: 403 })).error, 'FACE_SEARCH_GRANT_REQUIRED');
+    const [freshFace, staleFace] = (await loadPhotoFaces(copied.photoIds, pool)).sort((a, b) => a.photoId - b.photoId);
+    const observations = await readObservations([freshFace, staleFace], pool);
+    assert.notEqual(freshFace.id, sourceFaces.find(face => face.photoId === first).id);
+    assert.deepEqual(observations.get(freshFace.id).colors, ['blue']);
+    assert.equal(observations.has(staleFace.id), false, 'stale visual evidence is not reused under a new key');
+    const [embeddings] = await pool.query(
+      'SELECT model_name, embedding FROM ai_image_embeddings WHERE photo_id = ? ORDER BY model_name', [copy.id]);
+    assert.deepEqual(embeddings, [{ model_name: 'other-model', embedding: [3, 4] }, { model_name: 'resnet50', embedding: [1, 2] }]);
     assert.equal((await readPhoto(first)).project_id, original);
     assert.equal((await readPhoto(secondPhoto)).project_id, second);
     assert.deepEqual(await albumRows(shared), copied.photoIds);
@@ -192,11 +257,18 @@ async function main() {
     assert.equal(objects.get(storage.keyFromUrlOrPath(copy.url)), 'first');
     assert.equal(objects.get(copyEdit.url), 'adjusted photo');
 
+    const pendingCopy = await transfer([pending, rejected], local, 'copy');
+    faceTaskKeys.push(...pendingCopy.photoIds.map(String));
+    const [copyFaceTasks] = await pool.query("SELECT payload, status FROM runtime_tasks WHERE kind = 'face' AND dedupe_key IN (?)",
+      [pendingCopy.photoIds.map(String)]);
+    assert.deepEqual(copyFaceTasks, [{ payload: { photoId: pendingCopy.photoIds[0], uploaderId: actor }, status: 'queued' }],
+      'only an unfinished original without a reviewed face gets a new detection task');
+
     const sameUnitMove = await transfer([secondPhoto], local, 'move');
     assert.deepEqual(sameUnitMove.photoIds, [secondPhoto]);
     assert.equal((await readPhoto(secondPhoto)).url, `/uploads/units/${sourceUnit}/second.jpg`);
-    assert.deepEqual(await albumRows(second), [video]);
-    assert.deepEqual(await albumRows(local), [secondPhoto]);
+    assert.deepEqual(await albumRows(second), [video, pending, rejected]);
+    assert.deepEqual(await albumRows(local), [...pendingCopy.photoIds, secondPhoto]);
 
     const singleShare = await create(
       `INSERT INTO internal_shares (organization_id, source_unit_id, target_unit_id, share_type, mode, created_by)
@@ -224,9 +296,14 @@ async function main() {
     assert.deepEqual(await albumRows(shared), [...copied.photoIds, moved]);
     const [[face]] = await pool.query('SELECT project_id FROM photo_faces WHERE photo_id = ?', [moved]);
     assert.equal(face.project_id, shared);
-    console.log('album photo transfer: permissions, cross-unit media, independent copies, and atomic rollback passed');
+    const [movedFace] = await loadPhotoFaces([moved], pool);
+    assert.equal(movedFace.id, sourceFaces.find(face => face.photoId === moved).id);
+    assert.deepEqual((await readObservations([movedFace], pool)).get(movedFace.id).colors, ['blue']);
+    console.log('album photo transfer: permissions, independent media, face and similarity data, and rollback passed');
   } finally {
     await new Promise(resolve => server.close(resolve));
+    await pool.query("DELETE FROM runtime_tasks WHERE kind = 'face' AND dedupe_key IN (?)", [faceTaskKeys]);
+    if (fixturePermission.insertId) await pool.query('DELETE FROM role_permissions WHERE id = ?', [fixturePermission.insertId]);
   }
 }
 

@@ -1,7 +1,7 @@
 const path = require('path');
 const { pool } = require('../db');
 const cosStorage = require('./cos_storage');
-const { usableFaceSql } = require('./face_result_policy');
+const { copyUsablePhotoFaces } = require('./queries/faces');
 
 const MEDIA_FIELDS = ['url', 'thumb_url', 'public_download_url', 'playback_url'];
 let pumping = false;
@@ -226,19 +226,8 @@ async function commitCopy(job, share, photos, manifest) {
          SELECT ?, analysis_json FROM photo_video_semantics WHERE photo_id = ?`,
         [inserted.insertId, photo.id]
       );
-      await conn.query(
-        `INSERT INTO photo_faces
-           (photo_id, project_id, organization_id, person_id, face_no,
-            bbox_x, bbox_y, bbox_w, bbox_h, bbox_unit, image_width, image_height,
-            detection_score, quality_score, embedding, normalized_embedding,
-            model_name, model_version, status, face_hash, extra)
-         SELECT ?, ?, organization_id, person_id, face_no,
-                bbox_x, bbox_y, bbox_w, bbox_h, bbox_unit, image_width, image_height,
-                detection_score, quality_score, embedding, normalized_embedding,
-                model_name, model_version, status, face_hash, extra
-         FROM photo_faces WHERE photo_id = ? AND ${usableFaceSql()}`,
-        [inserted.insertId, projectId, photo.id]
-      );
+      await copyUsablePhotoFaces(conn, { sourcePhotoId: photo.id, photoId: inserted.insertId,
+        projectId, orgId: job.organization_id });
     }
     const [projectRows] = await conn.query('SELECT photo_ids FROM projects WHERE id = ? FOR UPDATE', [projectId]);
     const existing = parseJson(projectRows[0]?.photo_ids);

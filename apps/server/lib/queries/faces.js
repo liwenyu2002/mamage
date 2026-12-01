@@ -210,6 +210,25 @@ async function executeDynamic(db, { sql, params }) {
 module.exports.queryRows = queryRows;
 module.exports.executeDynamic = executeDynamic;
 
+async function copyUsablePhotoFaces(conn, { sourcePhotoId, photoId, projectId, orgId }) {
+  const [result] = await conn.query(
+    `INSERT INTO photo_faces
+       (photo_id, project_id, organization_id, person_id, face_no,
+        bbox_x, bbox_y, bbox_w, bbox_h, bbox_unit, image_width, image_height,
+        detection_score, quality_score, embedding, normalized_embedding,
+        model_name, model_version, status, face_hash, extra)
+     SELECT ?, ?, f.organization_id, person.id, f.face_no,
+            f.bbox_x, f.bbox_y, f.bbox_w, f.bbox_h, f.bbox_unit, f.image_width, f.image_height,
+            f.detection_score, f.quality_score, f.embedding, f.normalized_embedding,
+            f.model_name, f.model_version, f.status, f.face_hash, f.extra
+     FROM photo_faces f
+     LEFT JOIN face_persons person ON person.id = f.person_id AND person.organization_id = f.organization_id
+     WHERE f.photo_id = ? AND f.organization_id = ? AND ${usableFaceSql('f')}`,
+    [photoId, projectId, sourcePhotoId, orgId]
+  );
+  return result.affectedRows;
+}
+
 // ---- 检测结果落库 ----
 async function insertDetectedFace(conn, face) {
   const [result] = await conn.query(
@@ -250,6 +269,7 @@ async function listPhotoIdsByScope(db, { sql, params }) {
 }
 
 module.exports.insertDetectedFace = insertDetectedFace;
+module.exports.copyUsablePhotoFaces = copyUsablePhotoFaces;
 module.exports.updatePersonDynamic = updatePersonDynamic;
 module.exports.findShareLinkByCode = findShareLinkByCode;
 module.exports.listPhotoIdsByScope = listPhotoIdsByScope;

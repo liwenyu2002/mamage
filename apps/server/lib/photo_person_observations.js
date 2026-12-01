@@ -23,12 +23,12 @@ async function loadPhotoFaces(photoIds, db = require('../db').pool) {
   return faces;
 }
 
-async function readObservations(faces, db = require('../db').pool) {
-  if (!enabled() || !faces.length) return new Map();
+async function currentObservationRows(faces, db) {
+  if (!enabled() || !faces.length) return [];
   const [rows] = await db.query('SELECT face_id,source_key,observation_json,analyzed_at FROM photo_person_observations WHERE face_id IN (?)',
     [faces.map(face => Number(face.id))]);
   const byId = new Map(faces.map(face => [Number(face.id), face]));
-  const result = new Map();
+  const result = [];
   for (const row of rows) {
     const face = byId.get(Number(row.face_id));
     if (!face || row.source_key !== sourceKey(face) || !ratioBox(face)) continue;
@@ -36,11 +36,52 @@ async function readObservations(faces, db = require('../db').pool) {
     try { raw = typeof row.observation_json === 'string' ? JSON.parse(row.observation_json) : row.observation_json; }
     catch { continue; }
     if (!raw || raw.version !== VERSION) continue;
-    const evidence = normalizeEvidence(raw);
-    result.set(Number(face.id), { ...evidence, profile: normalizeProfile(raw.profile, evidence.binding),
-      model: modelVersion(), analyzedAt: row.analyzed_at, state: 'done' });
+    result.push({ face, raw, analyzedAt: row.analyzed_at, key: row.source_key });
   }
   return result;
+}
+
+async function readObservations(faces, db = require('../db').pool) {
+  const current = await currentObservationRows(faces, db);
+  return new Map(current.map(({ face, raw, analyzedAt }) => {
+    const evidence = normalizeEvidence(raw);
+    return [Number(face.id), { ...evidence, profile: normalizeProfile(raw.profile, evidence.binding),
+      model: modelVersion(), analyzedAt, state: 'done' }];
+  }));
+}
+
+async function captureTransferObservations(db, photoIds) {
+  return enabled() ? currentObservationRows(await loadPhotoFaces(photoIds, db), db) : [];
+}
+
+async function restoreTransferObservations(db, snapshot, photoIds) {
+  if (!snapshot.length) return;
+  const faceKey = (photoId, faceNo) => `${photoId}/${faceNo}`;
+  const byDestination = new Map(snapshot.map(previous => [
+    faceKey(photoIds.get(Number(previous.face.photoId)), previous.face.faceNo), previous,
+  ]));
+  const copies = [];
+  const faces = await loadPhotoFaces([...photoIds.values()], db);
+  for (const face of faces) {
+    const previous = byDestination.get(faceKey(face.photoId, face.faceNo));
+    if (!previous || JSON.stringify(ratioBox(face)) !== JSON.stringify(ratioBox(previous.face))) continue;
+    // The originals are byte-identical, but the cache key also includes the photo ID and storage paths.
+    const key = sourceKey(face);
+    if (Number(face.id) === Number(previous.face.id)) {
+      if (key !== previous.key) await db.query(
+        'UPDATE photo_person_observations SET source_key = ? WHERE face_id = ? AND source_key = ?',
+        [key, face.id, previous.key]
+      );
+    } else {
+      copies.push([face.id, key, JSON.stringify(previous.raw), previous.analyzedAt]);
+    }
+  }
+  for (let start = 0; start < copies.length; start += 100) {
+    await db.query(
+      'INSERT INTO photo_person_observations (face_id, source_key, observation_json, analyzed_at) VALUES ?',
+      [copies.slice(start, start + 100)]
+    );
+  }
 }
 
 async function saveObservation(face, raw, db = require('../db').pool) {
@@ -64,4 +105,5 @@ function presentPeople(faces, observations) {
   });
 }
 
-module.exports = { VERSION, enabled, sourceKey, loadPhotoFaces, readObservations, saveObservation, presentPeople };
+module.exports = { VERSION, enabled, sourceKey, loadPhotoFaces, readObservations, saveObservation, presentPeople,
+  captureTransferObservations, restoreTransferObservations };

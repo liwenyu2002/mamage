@@ -6,6 +6,9 @@ const { getBakedEdit, rawAdjustments } = require('./photo_tone/artifacts.cjs');
 const { workspacePolicy } = require('./access_policy');
 const { json } = require('./album_desktop');
 const { updateProjectPhotoIds } = require('./queries/photos');
+const { copyUsablePhotoFaces } = require('./queries/faces');
+const { captureTransferObservations, restoreTransferObservations } = require('./photo_person_observations');
+const { coordinator, distributed } = require('./distributed_runtime');
 const dao = require('./queries/photo_album_transfer');
 const { WorkspaceAccessError, resolveWorkspace, projectListScope, requirePhotosAccess,
   assertPhotoDeleteOwnership, assertNoActiveCopySource } = require('./workspace_access');
@@ -160,6 +163,8 @@ async function transferPhotos(req) {
       if (current.target.unitId !== target.unitId) throw denied('ALBUM_TRANSFER_TARGET_UNAVAILABLE', 404);
       await checkSources(currentReq, conn, ids, current.workspace, current.target, mode);
 
+      const pendingFaces = mode === 'copy' && distributed() ? await dao.findPendingFacePhotoIds(conn, ids) : new Set();
+      const observations = await captureTransferObservations(conn, ids);
       const transferred = new Map();
       const bakedCopies = [];
       for (const photo of rows) {
@@ -194,7 +199,21 @@ async function transferPhotos(req) {
         await checkSources(freshReq, conn, ids, fresh.workspace, fresh.target, mode);
       }
       const photoIds = ids.map(photoId => transferred.get(photoId));
-      if (mode === 'move') await dao.movePhotoFaces(conn, ids, targetId);
+      if (mode === 'move') {
+        await dao.movePhotoFaces(conn, ids, targetId);
+      } else {
+        for (const source of rows) {
+          const photoId = transferred.get(source.id);
+          const copied = await copyUsablePhotoFaces(conn, { sourcePhotoId: source.id, photoId, projectId: targetId, orgId: workspace.orgId });
+          await dao.copyImageEmbeddings(conn, source.id, photoId);
+          if (!copied && pendingFaces.has(source.id)) {
+            require('./face_auto_worker');
+            await coordinator.enqueue('face', photoId, { photoId, uploaderId: source.photographer_id },
+              { connection: conn, priority: 10 });
+          }
+        }
+      }
+      await restoreTransferObservations(conn, observations, transferred);
       for (const album of albums) {
         const previous = readAlbumIds(album.photo_ids);
         const next = album.id === targetId ? [...new Set([...previous, ...photoIds])]

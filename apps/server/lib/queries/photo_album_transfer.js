@@ -26,7 +26,7 @@ async function listTransferAlbums(db, { workspace, local, targetId }) {
 async function loadPhotos(db, ids, lock = false) {
   const [rows] = await db.query(
     `SELECT id, uuid, organization_id, project_id, unit_id, type,
-            url, thumb_url, public_download_url, playback_url, adjustments
+            url, thumb_url, public_download_url, playback_url, adjustments, photographer_id
      FROM photos WHERE id IN (?) ORDER BY id${lock ? ' FOR UPDATE' : ''}`, [ids]
   );
   return rows;
@@ -73,6 +73,26 @@ async function saveCopiedEdits(conn, id, adjustments) {
   await conn.query('UPDATE photos SET adjustments = ? WHERE id = ?', [adjustments, id]);
 }
 
+async function copyImageEmbeddings(conn, sourcePhotoId, photoId) {
+  await conn.query(
+    `INSERT INTO ai_image_embeddings (photo_id, model_name, embedding)
+     SELECT ?, e.model_name, e.embedding FROM ai_image_embeddings e
+     JOIN (SELECT MAX(id) AS id FROM ai_image_embeddings WHERE photo_id = ? GROUP BY model_name) latest
+       ON latest.id = e.id`,
+    [photoId, sourcePhotoId]
+  );
+}
+
+async function findPendingFacePhotoIds(conn, ids) {
+  const [rows] = await conn.query(
+    `SELECT t.dedupe_key AS photoId FROM runtime_tasks t
+     WHERE t.kind = 'face' AND t.dedupe_key IN (?) AND t.status IN ('queued', 'running')
+       AND NOT EXISTS (SELECT 1 FROM photo_faces f WHERE f.photo_id = CAST(t.dedupe_key AS UNSIGNED))`,
+    [ids.map(String)]
+  );
+  return new Set(rows.map(row => Number(row.photoId)));
+}
+
 async function movePhoto(conn, id, target, media) {
   await conn.query(
     `UPDATE photos SET project_id = ?, unit_id = ?, timeline_section_id = NULL,
@@ -90,4 +110,4 @@ async function useCurrentPermissionReads(conn) {
 }
 
 module.exports = { listTransferAlbums, loadPhotos, lockAlbums, hasLiveSelectionShare, copyPhoto,
-  saveCopiedEdits, movePhoto, movePhotoFaces, useCurrentPermissionReads };
+  saveCopiedEdits, copyImageEmbeddings, findPendingFacePhotoIds, movePhoto, movePhotoFaces, useCurrentPermissionReads };
