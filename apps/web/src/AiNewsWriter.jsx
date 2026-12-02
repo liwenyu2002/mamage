@@ -5,7 +5,7 @@ import { request, resolveAssetUrl } from './services/request';
 import { CHANNELS, startBatch, getBatch, retryJob, renderNewsPreview } from './services/newsMatrixService';
 import { pollNewsBatch } from './services/newsBatchPolling';
 import { newsDraftKey, importLegacyNewsDraft, formatNewsDate, recordNewsEdit, stepNewsEdit, isNewsBatchDone, resolveNewsPhotos,
-restoreNewsForm, hasNewsSource } from './utils/newsWriterState';
+restoreNewsForm, hasNewsSource, withoutAlbumDefaults, newsMaterialReviewInput } from './utils/newsWriterState';
 import { mergeNewsPhotos, newsAlbumDefaults, NEWS_PHOTO_LIMIT } from './utils/newsPhotoSelection';
 import { getAll as getTransferPhotos, getMediaKind, STATION_PHOTO_DRAG_TYPE, canDragStationPhotos } from './services/transferStore';
 import { wechatImportKey } from './utils/wechatDraftState';
@@ -18,6 +18,7 @@ import { renderDraftArticle, withoutImageCaptions, withoutImageGroupMarkers } fr
 import DOMPurify from 'dompurify';
 import { toPng } from 'html-to-image';
 import NewsPhotoPicker from './NewsPhotoPicker';
+import NewsMaterialReview from './NewsMaterialReview';
 import NewsArticleEditor from './NewsArticleEditor';
 import NewsDraftChat from './NewsDraftChat';
 import WechatContentTemplatePicker from './WechatContentTemplatePicker';
@@ -140,19 +141,23 @@ function NewsGenerationStatus({ startedAt, jobs, submitting, error, onReconnect 
   </div>;
 }
 
-const AiNewsWriter = ({ initialChannelKey = null, currentUser, workspaceId, headerActions, onOpenComposer, onArticleChange, restoredArticle, initialDraft, onBusyChange }) => {
-  const DRAFT_STORAGE_KEY = newsDraftKey(currentUser?.id, workspaceId);
+const AiNewsWriter = ({ initialChannelKey = null, currentUser, workspaceId, headerActions, onOpenComposer, onArticleChange, restoredArticle, initialDraft, onBusyChange, draftStorageKey, onDraftSaved, snapshotHandle }) => {
+  const DRAFT_STORAGE_KEY = draftStorageKey || newsDraftKey(currentUser?.id, workspaceId);
   const preferredChannelKey = CHANNELS.some((item) => item.key === initialChannelKey) ? initialChannelKey : null;
   const preferredChannel = CHANNELS.find((item) => item.key === preferredChannelKey) || null;
+  const isWechat = preferredChannelKey === 'wechat_article';
   const skipNextAutoSaveRef = React.useRef(false);
   const draftSnapshotRef = React.useRef(null);
+  React.useImperativeHandle(snapshotHandle, () => ({ read: () => draftSnapshotRef.current }), []);
   const storedDraftRef = React.useRef(null);
   const storeDraft = React.useCallback((draft) => {
     if (!DRAFT_STORAGE_KEY) return;
     const serialized = JSON.stringify(draft);
-    localStorage.setItem(DRAFT_STORAGE_KEY, serialized);
+    try { localStorage.setItem(DRAFT_STORAGE_KEY, serialized); }
+    catch (error) { onDraftSaved?.(false); throw error; }
     storedDraftRef.current = serialized;
-  }, [DRAFT_STORAGE_KEY]);
+    onDraftSaved?.(true);
+  }, [DRAFT_STORAGE_KEY, onDraftSaved]);
   const [hasLegacyDraft, setHasLegacyDraft] = React.useState(false);
 
   // state
@@ -215,18 +220,19 @@ const AiNewsWriter = ({ initialChannelKey = null, currentUser, workspaceId, head
   // 智能预填：出席人物 chips（来自已选照片 faceNames 汇总去重 + 手输追加），提交时并入 form.participants
   const [participantChips, setParticipantChips] = React.useState([]);
   const [participantDraft, setParticipantDraft] = React.useState('');
-  const articleSnapshot = React.useMemo(() => ({ title: activeContent.title || '', markdown: activeContent.markdownText || '',
+  const snapshotFor = React.useCallback(content => ({ title: content.title || '', markdown: content.markdownText || '',
     photos: selectedPhotos, formValues: { ...formValues, eventDate: formatNewsDate(formValues.eventDate) || null },
-    interviewText, participantChips, extra: activeContent.extra || {},
-    references: Array.isArray(activeContent.references) ? activeContent.references : null,
-    referenceStatus: activeContent.referenceStatus || null, sourceJobId: activeContent.sourceJobId || null }),
-  [activeContent.title, activeContent.markdownText, activeContent.extra, activeContent.references, activeContent.referenceStatus, activeContent.sourceJobId,
-  selectedPhotos, formValues, interviewText, participantChips]);
+    interviewText, participantChips, extra: content.extra || {},
+    references: Array.isArray(content.references) ? content.references : null,
+    referenceStatus: content.referenceStatus || null, sourceJobId: content.sourceJobId || null }),
+  [selectedPhotos, formValues, interviewText, participantChips]);
+  const articleSnapshot = React.useMemo(() => snapshotFor(activeContent), [snapshotFor, activeContent]);
+  const wechatContent = channelContent.wechat_article || EMPTY_CHANNEL_CONTENT;
   const articleReadyRef = React.useRef(false);
   React.useEffect(() => {
     if (!articleReadyRef.current) {articleReadyRef.current = true;return;}
-    onArticleChange?.(articleSnapshot);
-  }, [articleSnapshot, onArticleChange]);
+    onArticleChange?.(snapshotFor(wechatContent));
+  }, [wechatContent, snapshotFor, onArticleChange]);
   // 校验标红：某渠道被用户点「忽略」后折叠警示条，channelKey -> true
   const [collapsedWarnings, setCollapsedWarnings] = React.useState({});
 
@@ -368,7 +374,8 @@ const AiNewsWriter = ({ initialChannelKey = null, currentUser, workspaceId, head
       }
 
       if (draft.formValues && typeof draft.formValues === 'object') {
-        setFormValues((s) => ({ ...s, ...restoreNewsForm(draft.formValues) }));
+        const form = restoreNewsForm(isWechat ? withoutAlbumDefaults(draft.formValues, draft.sourceAlbumDefaults || {}) : draft.formValues);
+        setFormValues((s) => ({ ...s, ...form }));
       }
 
       if (typeof draft.referenceArticle === 'string') setReferenceArticle(draft.referenceArticle);
@@ -387,12 +394,14 @@ const AiNewsWriter = ({ initialChannelKey = null, currentUser, workspaceId, head
       if (Array.isArray(draft.selectedPhotos)) {
         setSelectedPhotos(draft.selectedPhotos);
       }
-      if (draft.sourceAlbumDefaults && typeof draft.sourceAlbumDefaults === 'object') setSourceAlbumDefaults(draft.sourceAlbumDefaults);
+      if (!isWechat && draft.sourceAlbumDefaults && typeof draft.sourceAlbumDefaults === 'object') setSourceAlbumDefaults(draft.sourceAlbumDefaults);
       if (Array.isArray(draft.participantChips)) {
         setParticipantChips(draft.participantChips);
       }
       if (draft.batchId) {
         processedJobIdsRef.current = new Set(draft.processedJobIds || []);
+        generationBaseRef.current = draft.generationBase || {};
+        setPendingResults(draft.pendingResults || {});
         setChannelJobs(draft.channelJobs || {});
         setBatchStatus(draft.batchStatus || 'pending');
         setGenerationStartedAt(draft.generationStartedAt || Date.now());
@@ -435,7 +444,7 @@ const AiNewsWriter = ({ initialChannelKey = null, currentUser, workspaceId, head
       advancedPrompt,
       participantChips,
       batchId, batchStatus, channelJobs, generationStartedAt,
-      processedJobIds: [...processedJobIdsRef.current],
+      processedJobIds: [...processedJobIdsRef.current], generationBase: generationBaseRef.current, pendingResults,
       savedAt: Date.now()
     };
     draftSnapshotRef.current = payload;
@@ -445,7 +454,7 @@ const AiNewsWriter = ({ initialChannelKey = null, currentUser, workspaceId, head
         storeDraft(draftSnapshotRef.current);
       } catch (e) {
 
-        // ignore storage quota / disabled storage
+        onDraftSaved?.(false);
       }}, 350);
     return () => clearTimeout(t);
   }, [
@@ -459,7 +468,7 @@ const AiNewsWriter = ({ initialChannelKey = null, currentUser, workspaceId, head
   activeChannelKey,
   advancedPrompt,
   participantChips,
-  batchId, batchStatus, channelJobs, generationStartedAt, DRAFT_STORAGE_KEY, storeDraft]
+  batchId, batchStatus, channelJobs, generationStartedAt, pendingResults, DRAFT_STORAGE_KEY, storeDraft, onDraftSaved]
   );
   React.useEffect(() => {
     const flush = () => {
@@ -853,13 +862,14 @@ const AiNewsWriter = ({ initialChannelKey = null, currentUser, workspaceId, head
       if (!isCurrent()) return false;
       const base = generationBaseRef.current?.[channelKey];
       const current = channelContentRef.current?.[channelKey] || {};
-      if (base && (String(current.markdownText || '') !== base.markdown || String(current.title || '') !== base.title)) {
+      if (base ? String(current.markdownText || '') !== base.markdown || String(current.title || '') !== base.title
+        : current.markdownText && current.sourceJobId !== jobId) {
         // 生成期间用户改过草稿：不静默覆盖，结果先留存，由用户选择采用或保留修改。
         setPendingResults((previous) => ({ ...previous, [channelKey]: {
             result: processed, cleaned, jobId, title: processed.title || formValues.eventName || ''
           } }));
         if (mountedRef.current) Toast.info('生成完成，但你在生成期间修改过草稿；结果已保留，可在稿件上方选择采用');
-        return false;
+        return true;
       }
       updateChannelContent(channelKey, (base) => ({
         title: processed.title || formValues.eventName || '',
@@ -945,14 +955,21 @@ const AiNewsWriter = ({ initialChannelKey = null, currentUser, workspaceId, head
     setSelectedChannels((prev) => prev.includes(key) ? prev.filter((k) => k !== key) : [...prev, key]);
   }, []);
 
+  const reportedForm = isWechat ? withoutAlbumDefaults(formValues, sourceAlbumDefaults) : formValues;
+  const reportedParticipants = [...new Set([...toNameList(reportedForm.participants), ...participantChips])].join('、');
+  const materialInput = isWechat ? newsMaterialReviewInput({ ...reportedForm, participants: reportedParticipants }, selectedPhotos, interviewText) : null;
+
   const handleGenerate = async () => {
     if (generationRunningRef.current || isGenerating) return;
     if (!selectedChannels.length) {
       Toast.warning('请至少选择一个生成渠道');
       return;
     }
-    if (!hasNewsSource(formValues, interviewText)) {
-      setInputError(formValues.writingMode === 'rewrite' ? '请先粘贴需要润色的稿件' : '再补几句活动情况，就可以开始写稿了');
+    const hasWechatDraftInput = isWechat && formValues.writingMode !== 'rewrite'
+      && (materialInput.selectedPhotos.length > 0 || Object.keys(materialInput.form).length > 0);
+    if (!hasNewsSource(reportedForm, interviewText) && !hasWechatDraftInput) {
+      setInputError(formValues.writingMode === 'rewrite' ? '请先粘贴需要润色的稿件'
+        : isWechat ? '请添加活动照片或补充活动信息' : '再补几句活动情况，就可以开始写稿了');
       setSourceOpen(true);
       requestAnimationFrame(() => document.getElementById('news-source-material')?.focus());
       return;
@@ -973,19 +990,16 @@ const AiNewsWriter = ({ initialChannelKey = null, currentUser, workspaceId, head
     setGenerationStartedAt(Date.now());
     setTrackingError('');
     try {
-      // 智能预填：出席人物 chips 只在提交时并入 form.participants，不回写到可见输入框，
-      // 避免用户还在编辑时输入框被静默改写
-      const mergedParticipantNames = toNameList(formValues.participants);
-      participantChips.forEach((n) => {if (!mergedParticipantNames.includes(n)) mergedParticipantNames.push(n);});
       const payload = {
-        form: { ...formValues, eventDate: formatNewsDate(formValues.eventDate), participants: mergedParticipantNames.join('、'),
+        form: { ...reportedForm, eventDate: formatNewsDate(reportedForm.eventDate), participants: reportedParticipants,
           confirmedParticipantNames: participantChips },
         referenceArticle: combinedReference,
         interviewText: interviewText || '',
         channels: selectedChannels,
         writingRequirements: advancedPrompt
       };
-      if (selectedPhotos && selectedPhotos.length) {
+      if (isWechat) payload.selectedPhotos = materialInput.selectedPhotos;
+      else if (selectedPhotos && selectedPhotos.length) {
         // Per backend request: only send a single thumbnail field (thumbUrl) and projectTitle
         payload.selectedPhotos = selectedPhotos.map((p, idx) => ({
           // core id/url
@@ -1009,19 +1023,17 @@ const AiNewsWriter = ({ initialChannelKey = null, currentUser, workspaceId, head
         const content = channelContentRef.current?.[channelKey] || {};
         baseSnapshot[channelKey] = { markdown: String(content.markdownText || ''), title: String(content.title || '') };
       });
-      generationBaseRef.current = baseSnapshot;
-      setPendingResults({});
       const resp = await startBatch(payload);
       if (!resp || !resp.batchId) throw new Error('批次创建失败：响应缺少 batchId');
+      generationBaseRef.current = baseSnapshot;
+      setPendingResults({});
       const initialJobs = {};
       (resp.jobs || []).forEach((j) => {initialJobs[j.channelKey] = { jobId: j.jobId, status: 'pending', error: null };});
       try {
         if (DRAFT_STORAGE_KEY) {
-          const draft = { ...(draftSnapshotRef.current || {}),
-            formValues: payload.form, selectedPhotos, selectedChannels, channelContent, activeChannelKey,
-            referenceArticle, interviewText, advancedPrompt, participantChips, sourceAlbumDefaults,
+          const draft = { ...draftSnapshotRef.current, channelContent: channelContentRef.current,
             batchId: resp.batchId, batchStatus: 'pending', channelJobs: initialJobs,
-            processedJobIds: [], generationStartedAt: Date.now() };
+            processedJobIds: [], generationBase: baseSnapshot, pendingResults: {}, generationStartedAt: Date.now() };
           draftSnapshotRef.current = draft;
           storeDraft(draft);
         }
@@ -1498,6 +1510,13 @@ const AiNewsWriter = ({ initialChannelKey = null, currentUser, workspaceId, head
 
   const acceptPhotos = (photos) => {
     setSelectedPhotos(photos);
+    if (isWechat) {
+      setFormValues(previous => withoutAlbumDefaults(previous, sourceAlbumDefaults));
+      setSourceAlbumDefaults({});
+      setInputError('');
+      setPhotoPickerOpen(false);
+      return;
+    }
     const defaults = newsAlbumDefaults(photos);
     setFormValues((previous) => ({ ...previous,
       eventName: !previous.eventName || previous.eventName === sourceAlbumDefaults.eventName ? defaults.eventName || '' : previous.eventName,
@@ -1557,13 +1576,18 @@ const AiNewsWriter = ({ initialChannelKey = null, currentUser, workspaceId, head
     </div> : <button type="button" className="news-photo-empty" onClick={() => setPhotoPickerOpen(true)}>
       <IconPlus /><span>添加活动照片</span>
     </button>}
-    {highlightSuggestion ? <details className="news-photo-clues">
+    {!isWechat && highlightSuggestion ? <details className="news-photo-clues">
       <summary>查看照片分析 <span>待确认</span></summary>
       <p>{highlightSuggestion}</p>
       <Button size="small" onClick={() => setFormValues((previous) => ({ ...previous,
         sourceMaterial: [previous.sourceMaterial, `已确认的画面描述：${highlightSuggestion}`].filter(Boolean).join('\n\n') }))}>确认采用画面描述</Button>
     </details> : null}
   </div>;
+  const materialLength = String(formValues.sourceMaterial || '').length;
+  const materialCount = <div className="news-field-count" data-over-limit={materialLength > 20000}>
+    {materialLength} 字{materialLength > 18000 ? ' / 20000' : ''}
+  </div>;
+  const shortSupplement = isWechat && formValues.writingMode !== 'rewrite';
 
   return (
     <Layout className={`news-writer${selectedReference ? ' has-reference' : ''}`} data-stage={hasManuscript ? 'document' : 'materials'}>
@@ -1620,29 +1644,32 @@ const AiNewsWriter = ({ initialChannelKey = null, currentUser, workspaceId, head
                   <h3>{formValues.writingMode === 'rewrite' ? '润色已有稿件' : preferredChannelKey === 'wechat_article' ? '写作材料' : '本次活动'}</h3>
                   <span>{preferredChannel?.name || '新闻稿'} · {formValues.targetWords} 字</span>
                 </div>
-                {preferredChannelKey === 'wechat_article' ? <div className="news-draft-choices">
-                  <WechatReferencePicker key={`references:${currentUser?.id || 'none'}:${workspaceId || 'legacy'}`} workspaceId={workspaceId}
-                  selected={Array.isArray(formValues.monitorReferences) ? formValues.monitorReferences : []}
-                  onChange={(items) => setFormValues((previous) => ({ ...previous, monitorReferences: items }))} />
-                  <WechatContentTemplatePicker key={`${currentUser?.id || 'none'}:${workspaceId || 'legacy'}`}
-                  form={formValues} workspaceId={workspaceId}
-                  onChange={(patch) => {setFormValues((previous) => ({ ...previous, ...patch }));setInputError('');}} />
-                </div> : null}
                 {photoAttachments}
-                {formValues.eventName || formValues.eventDate ? <div className="news-event-context">
+                {!isWechat && (formValues.eventName || formValues.eventDate) ? <div className="news-event-context">
                   <span>{formValues.eventName}</span><time>{formatNewsDate(formValues.eventDate)}</time>
                 </div> : null}
-                <label className="news-material-label" htmlFor="news-source-material">{formValues.writingMode === 'rewrite' ? '稿件原文' : preferredChannelKey === 'wechat_article' ? '详细信息补充' : '现场情况'}</label>
-                <TextArea id="news-source-material" className="news-material-input" aria-label={preferredChannelKey === 'wechat_article' ? '详细信息补充' : '写作材料'} value={formValues.sourceMaterial || ''}
+                <label className="news-material-label" htmlFor="news-source-material">
+                  {formValues.writingMode === 'rewrite' ? '稿件原文' : isWechat ? <>详细信息补充 <span className="news-material-optional">可选</span></> : '现场情况'}
+                </label>
+                <TextArea id="news-source-material" className={`news-material-input${shortSupplement ? ' news-material-input--supplement' : ''}`}
+                aria-label={isWechat ? '详细信息补充' : '写作材料'} value={formValues.sourceMaterial || ''}
                 aria-invalid={Boolean(inputError)} aria-describedby={inputError ? 'news-input-error' : undefined}
                 onChange={(value) => {setFormValues((previous) => ({ ...previous, sourceMaterial: value }));setInputError('');}}
-                rows={5} placeholder={formValues.writingMode === 'rewrite' ?
+                rows={shortSupplement ? 3 : 5} placeholder={formValues.writingMode === 'rewrite' ?
                 '粘贴需要润色的新闻稿原文……' :
-                preferredChannelKey === 'wechat_article' ? '补充文章需要的信息，例如活动时间、地点、参与人员、具体经过，以及希望突出的内容。' :
+                isWechat ? '例如：活动时间、地点、参与人员或现场经过' :
                 '例如：今天在报告厅举行学生实践交流，几组同学分享了项目，老师现场点评。重点写学生的实践收获。'} />
-                <div className="news-field-count" data-over-limit={String(formValues.sourceMaterial || '').length > 20000}>
-                  {String(formValues.sourceMaterial || '').length} 字{String(formValues.sourceMaterial || '').length > 18000 ? ' / 20000' : ''}
-                </div>
+                {isWechat ? <>
+                  <NewsMaterialReview key={`material:${currentUser?.id || 'none'}`} input={materialInput} workspaceId={workspaceId} disabled={isGenerating}>{materialCount}</NewsMaterialReview>
+                  <div className="news-draft-choices" role="group" aria-label="写作选项">
+                    <WechatReferencePicker key={`references:${currentUser?.id || 'none'}:${workspaceId || 'legacy'}`} workspaceId={workspaceId}
+                      selected={Array.isArray(formValues.monitorReferences) ? formValues.monitorReferences : []}
+                      onChange={(items) => setFormValues((previous) => ({ ...previous, monitorReferences: items }))} />
+                    <WechatContentTemplatePicker key={`${currentUser?.id || 'none'}:${workspaceId || 'legacy'}`}
+                      form={formValues} workspaceId={workspaceId}
+                      onChange={(patch) => {setFormValues((previous) => ({ ...previous, ...patch }));setInputError('');}} />
+                  </div>
+                </> : materialCount}
                 {inputError ? <p className="news-input-error" id="news-input-error" role="alert">{inputError}</p> : null}
                 <div className="news-primary-submit">
                   <Button className="news-generate-button" type="primary" icon={<IconSparkleAI />} onClick={handleGenerate} disabled={isGenerating || !selectedChannels.length}>
@@ -1723,7 +1750,7 @@ const AiNewsWriter = ({ initialChannelKey = null, currentUser, workspaceId, head
                     <div style={{ marginBottom: 6, fontSize: 12, color: '#444' }}>主要事实与报道重点</div>
                     <TextArea value={formValues.highlights} onChange={(v) => setFormValues((s) => ({ ...s, highlights: v }))} rows={4} placeholder="本次活动实际发生的过程、成果与报道重点" />
                     {/* 智能预填：亮点为空且能从照片标签拼出建议时才展示，纯前端字符串拼接，不调用模型 */}
-                    {!formValues.highlights && highlightSuggestion ?
+                    {!isWechat && !formValues.highlights && highlightSuggestion ?
                         <div style={{ marginTop: 6, display: 'flex', alignItems: 'flex-start', gap: 8, fontSize: 12, color: '#666', background: 'rgba(0,0,0,0.03)', borderRadius: 6, padding: '6px 8px' }}>
                         <span style={{ flex: 1 }}>照片线索：{highlightSuggestion}</span>
                         <Button size="small" onClick={() => setFormValues((s) => ({ ...s, highlights: highlightSuggestion }))}>确认采用</Button>

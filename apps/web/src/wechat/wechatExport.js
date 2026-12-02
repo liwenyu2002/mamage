@@ -4,6 +4,12 @@
 import { renderWechatHtml } from './themes.js';
 import { articleBodyMarkdown } from '../utils/newsArticle';
 import { copyContent } from '../utils/clipboard';
+import { docToHtml, flattenWeChatBgToImg, flattenObservedGalleryToImg, unproxyWeChatImages } from './docModel';
+
+export function renderClipboardArticle(doc, options) {
+  const { html, imageCount } = docToHtml(doc, { ...options, compatibleGalleries: true });
+  return { html: flattenWeChatBgToImg(flattenObservedGalleryToImg(unproxyWeChatImages(html))), imageCount };
+}
 
 /**
  * 把 { html, plainText } 写入系统剪贴板（text/html + text/plain，兼容"粘贴为纯文本"场景）。

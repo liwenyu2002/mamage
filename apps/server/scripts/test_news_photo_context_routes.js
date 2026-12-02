@@ -10,7 +10,7 @@ const db = { query: async (sql, args) => {
   if (sql.includes('SELECT ph.id,')) return [args[0].every(id => id === 1) ? [{ id: 1, project_id: 10, organization_id: 1, unit_id: 2 }] : []];
   if (sql.startsWith('SELECT id, organization_id')) return [[{ id: 10, organization_id: 1, unit_id: 2 }]];
   if (sql.includes('SELECT p.id,p.project_id')) return [[{ id: 1, project_id: 10, description: '服务器摘要', detailed_description: '服务器详细描述' }]];
-  if (sql.includes('SELECT id,name,event_date')) return [[{ id: 10, name: '服务器相册', event_date: '2026-11-03', description: '服务器背景' }]];
+  if (sql.includes('SELECT id,name,description,tags')) return [[{ id: 10, name: '服务器相册', event_date: '2026-11-03', description: '服务器背景' }]];
   if (sql.includes('FROM project_timeline_sections')) return [[{ id: 11, project_id: 10, name: '服务器环节', sort_order: 1 }]];
   if (sql.includes('FROM face_search_grants')) return [[{ college_wide: faceAllowed ? 1 : 0 }]];
   if (sql.includes('FROM org_presets')) return [[]];

@@ -70,7 +70,8 @@ async function main() {
         assert.equal(await draft.locator('.news-edit-gallery-header').count(), 5);
         await page.getByRole('button', { name: '确认内容，选择样式', exact: true }).click();
         await page.locator('.wechat-layout-templates button').filter({ hasText: '· 组图' }).first().click();
-        await page.getByRole('button', { name: '应用模板，生成排版稿', exact: true }).click();
+        await page.getByRole('button', { name: '整篇试排', exact: true }).click();
+        await page.getByRole('button', { name: '使用此排版', exact: true }).click();
         const canvas = page.locator('.cve-canvas');
         await canvas.waitFor();
         assert.equal(await canvas.locator('.cve-image-group img').count(), 30);

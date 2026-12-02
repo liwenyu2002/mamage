@@ -8,7 +8,7 @@ import {
   isArchiveLimitError, getArchiveLimitFromError,
 } from './services/wechatCompositionService';
 import { THEME_PRESETS, BUILTIN_BLOCKS_BY_ID, applyBlock } from './wechat/themes';
-import { copyWechatRichText, downloadImagePack } from './wechat/wechatExport';
+import { copyWechatRichText, downloadImagePack, renderClipboardArticle } from './wechat/wechatExport';
 import { missingRequiredFields } from './utils/wechatRequiredFields';
 import CanvasEditor from './wechat/CanvasEditor';
 import ComposerToolRail from './wechat/ComposerToolRail';
@@ -19,7 +19,7 @@ import ImageEditorModal from './wechat/ImageEditorModal';
 import ArticlePreviewModal from './wechat/ArticlePreviewModal';
 import RawImagesModal from './wechat/RawImagesModal';
 import { listFavorites, addFavorite, removeFavorite } from './services/favoritesService';
-import { makeUid, markdownToDoc, docToHtml, docToPlainText, createHistory, sanitizeRawHtml, sanitizeParaHtml, replaceRawPhotoSrc, listRawPhotos, listRawPhotoGroups, unproxyWeChatImages, flattenWeChatBgToImg, flattenObservedGalleryToImg, dequoteWeChatCssUrls } from './wechat/docModel';
+import { makeUid, markdownToDoc, docToHtml, docToPlainText, createHistory, sanitizeRawHtml, sanitizeParaHtml, replaceRawPhotoSrc, listRawPhotos, listRawPhotoGroups, unproxyWeChatImages, dequoteWeChatCssUrls } from './wechat/docModel';
 import { ARTICLE_TEMPLATES, extractPlaceholders } from './wechat/articleTemplates';
 import TemplatePanel from './wechat/TemplatePanel';
 import PhotoPickerModal from './wechat/PhotoPickerModal';
@@ -197,7 +197,7 @@ function buildInitialState(draftKey, imported) {
 }
 
 function WechatComposer({ currentUser, workspaceId, initialArticle = null, active = true, onSnapshotChange, guided = false,
-  draftStorageKey = null, onStartAiWorkflow, onDraftSaved, recoveryDraftKey, onOpenContentDraft }) {
+  draftStorageKey = null, onStartAiWorkflow, onDraftSaved, recoveryDraftKey, onOpenContentDraft, onRemoveContentDraft, preferLibrary = false }) {
   const DRAFT_KEY = draftStorageKey || wechatDraftKey(currentUser?.id, workspaceId);
   const [creationOpen, setCreationOpen] = React.useState(false);
   const [legacyAvailable, setLegacyAvailable] = React.useState(() => {
@@ -490,15 +490,16 @@ function WechatComposer({ currentUser, workspaceId, initialArticle = null, activ
   // view=manager：文件列表（新建/打开/重命名/复制/删除）；view=editor：画布编辑当前文件。
   // openId=当前编辑的服务端文件 id（null=尚未保存的新推文）；dirty=自上次保存/载入后有改动。
   // 文件列表复用上面的 archiveList* 状态（就是 /api/wechat-compositions 的列表）。
-  const [view, setView] = React.useState(initial.view);
-  const recovery = useWechatDraftRecovery(view === 'manager' ? recoveryDraftKey : null, onOpenContentDraft);
+  const [view, setView] = React.useState(preferLibrary ? 'manager' : initial.view);
+  const [parkedManual, setParkedManual] = React.useState(() => preferLibrary && initial.view === 'editor');
+  const recovery = useWechatDraftRecovery(view === 'manager' ? recoveryDraftKey : null, onOpenContentDraft, onRemoveContentDraft);
   const files = view === 'manager' ? [
     ...archiveList.map(item => ({ ...item, key: 'file:' + item.id })),
     ...recovery.drafts.map(item => ({ ...item, recovery: true })),
   ].sort((a, b) => (new Date(b.updatedAt).getTime() || 0) - (new Date(a.updatedAt).getTime() || 0)) : [];
   const [openId, setOpenId] = React.useState(initial.openId);
   const [openName, setOpenName] = React.useState('');
-  const [dirty, setDirty] = React.useState(initial.dirty);
+  const [dirty, setDirty] = React.useState(!preferLibrary && initial.dirty);
   const [saving, setSaving] = React.useState(false);
   const [leavePrompt, setLeavePrompt] = React.useState(null); // {proceed} | null：有未保存改动时的三选一离开确认
   const [saveMode, setSaveMode] = React.useState('new'); // 命名弹窗用途：'new'=首次保存新推文 | 'rename'=重命名文件
@@ -561,14 +562,16 @@ function WechatComposer({ currentUser, workspaceId, initialArticle = null, activ
   }, [blocksById, effectiveConfig]);
 
   // 推文预览的正文：与复制/手机预览同源的 docToHtml（保留代理背景图，composer 内正常加载）；仅弹层开着时算
+  const [previewOutput, setPreviewOutput] = React.useState('article');
   const previewBodyHtml = React.useMemo(() => {
     if (!articlePreviewOpen) return '';
     try {
-      return docToHtml(doc, { blocksById, globalAccent: effectiveConfig.accent, body: effectiveConfig.body, page: effectiveConfig.page }).html;
+      const render = previewOutput === 'clipboard' ? renderClipboardArticle : docToHtml;
+      return render(doc, { blocksById, globalAccent: effectiveConfig.accent, body: effectiveConfig.body, page: effectiveConfig.page }).html;
     } catch (e) {
       return '';
     }
-  }, [articlePreviewOpen, doc, blocksById, effectiveConfig]);
+  }, [articlePreviewOpen, previewOutput, doc, blocksById, effectiveConfig]);
 
   // 「本块图片」列表：按 svg 分组，供叠层图逐张替换/编辑
   const rawImagesGroups = React.useMemo(() => {
@@ -638,7 +641,7 @@ function WechatComposer({ currentUser, workspaceId, initialArticle = null, activ
   // 草稿持久化（v4：随块文档一起存 openId，标明这份草稿属于哪个服务端文件；null=未保存的新推文）；
   // 写入失败（隐私模式/配额满）静默忽略，不打断编辑
   React.useEffect(() => {
-    if (!DRAFT_KEY) return;
+    if (!DRAFT_KEY || view !== 'editor') return;
     try {
       localStorage.setItem(DRAFT_KEY, JSON.stringify({ v: 4, openId, title, digest, meta: previewMeta, doc, themeKey, blockConfig, sourceDocument }));
       onDraftSaved?.(true);
@@ -646,10 +649,10 @@ function WechatComposer({ currentUser, workspaceId, initialArticle = null, activ
       // 配额/隐私模式：提示保存失败，但不打断编辑
       onDraftSaved?.(false);
     }
-  }, [DRAFT_KEY, openId, title, digest, previewMeta, doc, themeKey, blockConfig, sourceDocument, onDraftSaved]);
+  }, [DRAFT_KEY, view, openId, title, digest, previewMeta, doc, themeKey, blockConfig, sourceDocument, onDraftSaved]);
   React.useEffect(() => {
-    onSnapshotChange?.({ title, digest, doc, blockConfig: effectiveConfig, themeKey, sourceDocument });
-  }, [onSnapshotChange, title, digest, doc, effectiveConfig, themeKey, sourceDocument]);
+    onSnapshotChange?.({ title, digest, doc, meta: previewMeta, blockConfig: effectiveConfig, themeKey, sourceDocument });
+  }, [onSnapshotChange, title, digest, doc, previewMeta, effectiveConfig, themeKey, sourceDocument]);
 
   // 在画布中插入一个新块：有选中块插其后，否则追加末尾；返回新块 uid
   const insertDocBlock = React.useCallback((block) => {
@@ -1083,13 +1086,12 @@ function WechatComposer({ currentUser, workspaceId, initialArticle = null, activ
     if (missing.length) { Toast.warning(`请先处理待补项：${missing.join('、')}`); return; }
     try {
       // 画布与复制共用 docToHtml 同源渲染（所见即所得）；标题填在公众号后台标题栏，不进正文
-      const { html, imageCount } = docToHtml(doc, { blocksById, globalAccent: effectiveConfig.accent, body: effectiveConfig.body,
-        page: effectiveConfig.page, compatibleGalleries: true });
+      const { html: wechatHtml, imageCount } = renderClipboardArticle(doc, { blocksById, globalAccent: effectiveConfig.accent, body: effectiveConfig.body,
+        page: effectiveConfig.page });
       // 复制到公众号:①把 /api/wx-img 代理链还原为原始 mmbiz(代理链仅本站预览用,微信里无效);
       // ②把原版复刻轮播的 SVG 背景图还原成 <img>(微信粘贴会剥 SVG/背景图,否则整组照片丢失);
       // ③把无文字图片容器的 CSS 背景图展平成 <img>——微信粘贴只留 <img> 并自动转存,
       // 展平后设计文的图才能进公众号(代价:丢叠层版式/交互)。手机预览不做这些(仍走代理背景图保真)。
-      const wechatHtml = flattenWeChatBgToImg(flattenObservedGalleryToImg(unproxyWeChatImages(html)));
       const exportedImages = (wechatHtml.match(/<img\b/gi) || []).length;
       const blockingProblems = [], advisoryProblems = [];
       if (imageCount > 0 && exportedImages < imageCount) blockingProblems.push(`${imageCount - exportedImages} 张图片未进入复制内容`);
@@ -1125,7 +1127,8 @@ function WechatComposer({ currentUser, workspaceId, initialArticle = null, activ
     setPreviewGen(true);
     try {
       const { html } = docToHtml(doc, { blocksById, globalAccent: effectiveConfig.accent, body: effectiveConfig.body, page: effectiveConfig.page });
-      const resp = await request('/api/wechat-preview', { method: 'POST', data: { title, digest, html } });
+      const { wxName, author, publishTime } = previewMeta;
+      const resp = await request('/api/wechat-preview', { method: 'POST', data: { title, digest, html, wxName, author, publishTime } });
       const path = resp && resp.path;
       if (!path) throw new Error('生成预览失败');
       // 绝对 URL 用当前站点 origin 拼（生产 = mamage.wenyuli.site，手机可直达；本地 dev 手机不可达但流程可测）
@@ -1138,7 +1141,7 @@ function WechatComposer({ currentUser, workspaceId, initialArticle = null, activ
     } finally {
       setPreviewGen(false);
     }
-  }, [docHasContent, doc, blocksById, effectiveConfig, title, digest]);
+  }, [docHasContent, doc, blocksById, effectiveConfig, title, digest, previewMeta]);
 
   const handleCopyPreviewUrl = React.useCallback(async () => {
     if (!previewInfo) return;
@@ -1230,6 +1233,7 @@ function WechatComposer({ currentUser, workspaceId, initialArticle = null, activ
     const nextBlockConfig = (next && next.blockConfig && typeof next.blockConfig === 'object') ? next.blockConfig : null;
     const nextThemeKey = (next && next.themeKey) || DEFAULT_THEME_KEY;
     setTitle((next && next.title) || '');
+    setPreviewMeta(next?.meta || { wxName: '', author: '', publishTime: '', coverBig: '', coverSmall: '' });
     setDigest((next && next.digest) || '');
     setThemeKey(nextThemeKey);
     setBlockConfig(nextBlockConfig);
@@ -1251,12 +1255,14 @@ function WechatComposer({ currentUser, workspaceId, initialArticle = null, activ
   // 返回文件管理器 = 关闭当前文件：清空编辑器并复位 openId，草稿随之清空 → reload 仍落管理器；
   // 需要那份内容时从列表重新打开（拉服务端干净版本）。
   const reallyGoManager = React.useCallback(() => {
+    if (DRAFT_KEY) { try { localStorage.removeItem(DRAFT_KEY); } catch { /* leave the existing recovery copy */ } }
+    setParkedManual(false);
     applyEditorState(null);
     setOpenId(null);
     setOpenName('');
     setDirty(false);
     setView('manager');
-  }, [applyEditorState]);
+  }, [applyEditorState, DRAFT_KEY]);
 
   const goToManager = React.useCallback(() => { guardLeave(reallyGoManager); }, [guardLeave, reallyGoManager]);
 
@@ -1474,6 +1480,7 @@ function WechatComposer({ currentUser, workspaceId, initialArticle = null, activ
           <div className="wxc-manager">
             <div className="wxc-manager-head">
               <h2 style={{ margin: 0 }}>公众号推文</h2>
+              {parkedManual ? <Button size="small" onClick={() => { setDirty(true); setView('editor'); }}>继续手动草稿</Button> : null}
               {legacyAvailable ? <Button size="small" theme="borderless" onClick={importLegacyDraft}>导入本机旧草稿</Button> : null}
             </div>
             <div className="wxc-manager-grid">
@@ -1893,6 +1900,8 @@ function WechatComposer({ currentUser, workspaceId, initialArticle = null, activ
         author={previewMeta.author}
         publishTime={previewMeta.publishTime}
         bodyHtml={previewBodyHtml}
+        output={previewOutput}
+        onOutputChange={setPreviewOutput}
         coverBig={previewMeta.coverBig}
         coverSmall={previewMeta.coverSmall}
         onChangeMeta={setMetaField}

@@ -1,7 +1,7 @@
 import { markdownToDoc, sanitizeParaHtml } from '../wechat/docModel';
 import { articleBodyMarkdown, hasReviewCredits, normalizeReviewCredits } from './newsArticle';
 import { BUILTIN_BLOCKS_BY_ID, THEME_PRESETS } from '../wechat/themes';
-import { arrangeImageGroups, normalizeImageGroup } from '../wechat/imageGroups';
+import { arrangeImageGroups, imageRuns, normalizeImageGroup } from '../wechat/imageGroups';
 import { withDraftImageGroups, imageGroupMetadata } from './newsImageGroups';
 
 export function workflowKey(userId, workspaceId) {
@@ -63,6 +63,7 @@ export function materializeLayout(confirmed, plan, customBlocks = {}) {
   return { title: source.title, doc: arrangeImageGroups(doc, plan.imageLayout || 'auto', imageGroup), themeKey: 'minimal',
     blockConfig: { ...THEME_PRESETS.minimal, signoff: null, accent: plan.accent, body: plan.body, page: plan.page },
     sourceDocument: { ...confirmed.article, styleBlocks, confirmedAt: confirmed.confirmedAt,
+      contentOrder: source.doc.map(block => block.uid),
       ...(imageGroup && (!plan.imageLayout || plan.imageLayout === 'auto') ? { imageGroupReference: imageGroup } : {}) } };
 }
 
@@ -105,63 +106,169 @@ export function layoutToMarkdown(doc) {
   return parts.join('\n\n').trim();
 }
 
-// 内容稿已排过版：把新内容合并进现有排版稿（文字/图片按内容匹配，保留原样式与分组），
-// 而不是重新走模板、丢掉用户在排版稿里做的样式/换图/图注调整。
-export function mergeContentIntoLayout(snapshot, layout) {
-  if (!layout?.doc?.length) throw Error('没有可同步的排版稿');
-  const brandPositions = new Map((layout.sourceDocument?.brandAssets || []).map(asset => [asset.id, asset.position]));
-  const top = [], bottom = [];
-  const previous = layout.doc.filter(block => {
-    const position = brandPositions.get(brandAssetId(block));
-    if (position !== 'top' && position !== 'bottom') return true;
-    (position === 'top' ? top : bottom).push(block);
-    return false;
+const blockType = block => block?.kind === 'para' ? 'body' : block?.type;
+const isPhoto = block => blockType(block) === 'imageCard';
+const photoSource = block => block.originalImageSrc || block.src || '';
+const blockText = block => layoutHtmlToText(block.html ?? block.content);
+const sharedTypes = new Set(['body', 'h2', 'h3', 'quote', 'imageCard', 'divider']);
+const sharedBlock = block => block?.kind !== 'raw' && !brandAssetId(block) && sharedTypes.has(blockType(block));
+
+// Exact matches give surviving content its original ID even if nearby text is inserted or deleted.
+// Pair edited blocks only between those anchors, so a new photo cannot displace an unrelated crop.
+function matchContent(incoming, previous) {
+  const key = block => `${blockType(block)}:${isPhoto(block) ? photoSource(block) : blockText(block)}`;
+  const oldKeys = previous.map(key), used = new Set();
+  const matches = incoming.map(block => {
+    const at = oldKeys.findIndex((value, index) => value === key(block) && !used.has(index));
+    if (at >= 0) used.add(at);
+    return at;
   });
-  if (snapshot.source.doc.length + top.length + bottom.length > 120) throw Error('同步后含首尾图的内容块超过 120 个，请减少内容块');
-  const used = new Set();
-  const textOf = block => String(block.content ?? block.html ?? '').replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim();
-  const styleKeys = ['blockId', 'accent', 'widthPct', 'radius', 'aspect', 'galleryStyle', 'galleryTemplate'];
-  const findIndex = (block, index) => {
-    if (block.type === 'imageCard') {
-      const bySrc = previous.findIndex((candidate, i) => !used.has(i) && candidate.type === 'imageCard' && candidate.src === block.src);
-      if (bySrc >= 0) return bySrc;
+  for (let first = 0, left = -1; first < incoming.length;) {
+    if (matches[first] >= 0) { left = matches[first++]; continue; }
+    let end = first + 1;
+    while (end < matches.length && matches[end] < 0) end++;
+    const right = end < matches.length ? matches[end] : previous.length;
+    for (let i = first; i < end; i++) {
+      for (let at = left + 1; at < right; at++) {
+        if (!used.has(at) && blockType(incoming[i]) === blockType(previous[at])) {
+          matches[i] = at; used.add(at); break;
+        }
+      }
     }
-    const text = textOf(block);
-    if (text) {
-      const byText = previous.findIndex((candidate, i) => !used.has(i) && candidate.type === block.type && textOf(candidate) === text);
-      if (byText >= 0) return byText;
+    first = end;
+  }
+  return matches;
+}
+
+function layoutContent(layout) {
+  const doc = layout.sourceDocument?.markdown?.trim() ? freezeContent(layout.sourceDocument).source.doc : [];
+  const existing = layout.doc.filter(sharedBlock);
+  const savedOrder = layout.sourceDocument?.contentOrder;
+  const order = Array.isArray(savedOrder) && savedOrder.length === doc.length ? savedOrder
+    : matchContent(doc, existing).map(index => existing[index]?.uid || null);
+  return { doc, order };
+}
+
+// Insert beside a surviving neighbour without moving it or splitting an existing gallery.
+function insertBeside(doc, entry, before, after, keepGallery = false) {
+  let at = before ? doc.findIndex(block => block.uid === before) : -1;
+  if (at >= 0) {
+    if (keepGallery && doc[at].galleryId) {
+      const group = doc[at].galleryId;
+      while (doc[at + 1]?.galleryId === group) at++;
     }
-    if (previous[index] && previous[index].type === block.type && !used.has(index)) return index;
-    let best = -1, bestDistance = Infinity;
-    previous.forEach((candidate, i) => {
-      if (used.has(i) || candidate.type !== block.type) return;
-      const distance = Math.abs(i - index);
-      if (distance < bestDistance) { best = i; bestDistance = distance; }
-    });
-    return best;
-  };
-  const nearestStyle = (type, index) => {
-    let best = null, bestDistance = Infinity;
-    previous.forEach((candidate, i) => {
-      if (candidate.type !== type) return;
-      const distance = Math.abs(i - index);
-      if (distance < bestDistance) { best = candidate; bestDistance = distance; }
-    });
-    return best;
-  };
-  const doc = snapshot.source.doc.map((block, index) => {
-    const previousIndex = findIndex(block, index);
-    const source = previousIndex >= 0 ? previous[previousIndex] : nearestStyle(block.type, index);
-    if (previousIndex >= 0 && source === previous[previousIndex]) used.add(previousIndex);
-    const next = { ...block };
-    if (source) for (const key of styleKeys) if (source[key] != null) next[key] = source[key];
-    if (block.type === 'imageCard' && !next.caption && source?.caption) next.caption = source.caption;
-    return next;
+    doc.splice(at + 1, 0, entry);
+    return;
+  }
+  at = after ? doc.findIndex(block => block.uid === after) : -1;
+  if (at >= 0 && keepGallery && doc[at].galleryId) {
+    const group = doc[at].galleryId;
+    while (doc[at - 1]?.galleryId === group) at--;
+  }
+  doc.splice(at < 0 ? doc.length : at, 0, entry);
+}
+
+export function mergeContentIntoLayout(snapshot, layout, useIncoming = false) {
+  if (!layout?.sourceDocument?.markdown?.trim()) throw Error('这份排版稿没有可对照的内容稿，请重新选样式并试排');
+  const previous = layoutContent(layout);
+  const incoming = snapshot.source.doc;
+  const byUid = new Map(layout.doc.map(block => [block.uid, block]));
+  const matches = matchContent(incoming, previous.doc);
+  const ids = matches.map(index => index >= 0 ? previous.order[index] : null);
+  const deleted = new Set(previous.order.filter(id => id && !ids.includes(id)));
+  const updates = new Map();
+  incoming.forEach((block, index) => {
+    const prior = previous.doc[matches[index]], existing = byUid.get(ids[index]);
+    if (!existing) return;
+    if (isPhoto(block)) {
+      const replaced = photoSource(prior) !== photoSource(block);
+      const recaptioned = prior.caption !== block.caption;
+      if (!useIncoming && ((replaced && photoSource(existing) !== photoSource(prior) && photoSource(existing) !== photoSource(block))
+        || (recaptioned && existing.caption !== prior.caption && existing.caption !== block.caption))) {
+        throw Object.assign(Error('内容稿和排版稿都修改了同一张图片或图题'), { code: 'PHOTO_EDIT_CONFLICT' });
+      }
+      const regrouped = prior.galleryId !== block.galleryId || prior.galleryColumns !== block.galleryColumns;
+      updates.set(existing.uid, { ...existing,
+        ...(recaptioned ? { caption: block.caption } : {}),
+        ...(regrouped ? { galleryId: block.galleryId, galleryColumns: block.galleryColumns } : {}),
+        ...(replaced ? { src: block.src, originalImageSrc: undefined } : {}) });
+    } else if ((prior.html ?? prior.content) !== (block.html ?? block.content)) {
+      updates.set(existing.uid, { ...existing, ...(existing.kind === 'para' ? { html: block.html }
+        : { content: block.content ?? blockText(block) }) });
+    }
   });
-  const imageGroup = layout.sourceDocument?.imageGroupReference || null;
-  return { ...layout, title: snapshot.source.title, doc: [...top, ...arrangeImageGroups(doc, 'auto', imageGroup), ...bottom],
-    sourceDocument: { ...(layout.sourceDocument || {}), ...snapshot.article,
-      styleBlocks: layout.sourceDocument?.styleBlocks || {}, confirmedAt: snapshot.confirmedAt } };
+  const doc = layout.doc.filter(block => !deleted.has(block.uid)).map(block => updates.get(block.uid) || block);
+  const surviving = ids.filter(id => id && byUid.has(id));
+  const members = new Set(surviving);
+  if (previous.order.filter(id => members.has(id)).some((id, index) => surviving[index] !== id)) {
+    const ordered = surviving.map(id => updates.get(id) || byUid.get(id));
+    let cursor = 0;
+    doc.forEach((block, index) => { if (members.has(block.uid)) doc[index] = ordered[cursor++]; });
+  }
+  const footer = doc.find(block => layout.sourceDocument?.brandAssets?.some(asset => asset.position === 'bottom' && asset.id === brandAssetId(block)));
+  for (let i = 0; i < incoming.length; i++) {
+    if (ids[i]) continue;
+    // A legacy canvas may have already deleted this source item before two-way sync existed.
+    if (matches[i] >= 0 && layout.sourceDocument?.markdown && !previous.order[matches[i]]) continue;
+    const block = incoming[i];
+    const near = doc.find(item => !item.manualStyle && !brandAssetId(item) && blockType(item) === blockType(block) && item.blockId);
+    const newBlock = block;
+    ids[i] = newBlock.uid;
+    insertBeside(doc, { ...newBlock, ...(newBlock.kind !== 'para' || near?.blockId
+      ? { blockId: near?.blockId || layout.blockConfig?.[blockType(block)] || THEME_PRESETS.minimal[blockType(block)] } : {}) },
+    ids.slice(0, i).reverse().find(id => id && doc.some(item => item.uid === id)),
+    ids.slice(i + 1).find(id => id && doc.some(item => item.uid === id)) || footer?.uid, true);
+  }
+  if (doc.length > 120) throw Error('同步后内容块超过 120 个，请减少内容块');
+  return { ...layout, title: snapshot.source.title, doc,
+    sourceDocument: { ...layout.sourceDocument, ...snapshot.article, contentOrder: ids, confirmedAt: snapshot.confirmedAt } };
+}
+
+export function captureStyleSource(doc, title, forAi = false) {
+  return { title: String(title || '').slice(0, 255), doc: doc.filter(sharedBlock).flatMap(block => {
+    const type = blockType(block);
+    if (isPhoto(block) && forAi && !/^(https?:\/\/|\/[^/])/.test(photoSource(block))) return [];
+    const body = type === 'body';
+    return [{ uid: block.uid, kind: body ? 'para' : block.kind, type, ...(body
+      ? { html: sanitizeParaHtml(block.html ?? String(block.content || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')) }
+      : { content: block.content || '' }),
+    ...(block.headingLevel ? { headingLevel: block.headingLevel } : {}),
+    ...(isPhoto(block) ? { src: photoSource(block), caption: block.caption || '', ...imageGroupMetadata(block) } : {}) }];
+  }) };
+}
+
+export function buildStyleTrial(layout, { source, plan, library = {}, selectionId }, force = false) {
+  const candidate = materializeLayout({ source, article: {} }, plan, library);
+  const styles = new Map(candidate.doc.map(block => [block.uid, block]));
+  const snapshots = layout.sourceDocument?.styleBlocks || {};
+  const isLegacyManual = block => !layout.sourceDocument?.styleTracking && (block.accent || block.spacing
+    || (block.blockId && !snapshots[block.blockId] && !Object.values(THEME_PRESETS).some(preset => preset[blockType(block)] === block.blockId)));
+  const preserve = block => !force && (block.manualStyle || isLegacyManual(block));
+  const groupStyle = normalizeImageGroup(plan.imageGroup);
+  const restyledImages = new Set(groupStyle ? imageRuns(layout.doc).flatMap(run => run.items.length > 1 && !run.styleId
+    && (force || run.insetPercent == null)
+    && run.items.every(({ block }) => styles.has(block.uid) && !preserve(block)) ? run.items.map(({ block }) => block.uid) : []) : []);
+  const doc = layout.doc.map(block => {
+    const assignment = styles.get(block.uid);
+    if (!assignment || blockType(block) !== blockType(assignment)) return block;
+    if (preserve(block)) return block.manualStyle ? block : { ...block, manualStyle: true };
+    const { manualStyle, ...next } = block;
+    return { ...next, blockId: assignment.blockId, accent: null, ...(force ? { spacing: null } : {}),
+      ...(restyledImages.has(block.uid) ? { galleryInsetPercent: groupStyle.insetPercent } : {}) };
+  });
+  const mergedBlocks = { ...snapshots, ...candidate.sourceDocument.styleBlocks };
+  const usedBlocks = new Set(doc.map(block => block.blockId));
+  return { ...layout, doc, blockConfig: { ...layout.blockConfig, accent: plan.accent, body: plan.body, page: plan.page },
+    sourceDocument: { ...layout.sourceDocument, styleTracking: true, styleSelectionId: selectionId,
+      styleBlocks: Object.fromEntries(Object.entries(mergedBlocks).filter(([id]) => usedBlocks.has(id))),
+ } };
+}
+
+export function layoutArtwork(layout, assets, brandSetId) {
+  const current = new Map(layout.doc.filter(brandAssetId).map(block => [brandAssetId(block), block]));
+  const next = addObservedBrandAssets({ ...layout, doc: layout.doc.filter(block => !brandAssetId(block)) }, assets);
+  return { ...next, doc: next.doc.map(block => current.get(brandAssetId(block)) || block),
+    sourceDocument: { ...next.sourceDocument, brandAssets: assets, brandSetId } };
 }
 
 export function addObservedBrandAssets(layout, assets) {

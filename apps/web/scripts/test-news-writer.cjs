@@ -99,12 +99,12 @@ test('style replacement changes only blockId, preserves all content and is undoa
   const imageStyle = { id: 'new-image', type: 'imageCard', htmlTemplate: '<img src="{{src}}"><p>{{caption}}</p>' };
   const result = replaceBlockStyle(original, 'image', imageStyle);
   assert(result.changed); assert.equal(result.error, '');
-  assert.deepEqual(result.doc[1], { ...original[1], blockId: 'new-image' });
+  assert.deepEqual(result.doc[1], { ...original[1], blockId: 'new-image', manualStyle: true });
   assert.equal(result.doc[0], original[0]); assert.equal(JSON.stringify(original), before);
   const history = createHistory(original); history.push(result.doc);
   assert.deepEqual(history.undo(), original);
   const body = replaceBlockStyle(original, 'text', { id: 'body2', type: 'body', htmlTemplate: '<blockquote>{{content}}</blockquote>' });
-  assert.deepEqual(body.doc[0], { ...original[0], blockId: 'body2' });
+  assert.deepEqual(body.doc[0], { ...original[0], blockId: 'body2', manualStyle: true });
   assert.equal(replaceBlockStyle(result.doc, 'image', imageStyle).changed, false);
 });
 
@@ -808,6 +808,23 @@ test('mergeContentIntoLayout syncs edited content into the existing styled layou
   // 新换的一张图也应继承组图样式，而不是 fallback 成纯文本块
   const swapped = mergeContentIntoLayout(freezeContent({ title: '换图', markdown: markdown.replace('/img/0.jpg', '/img/new.jpg') }), layout);
   assert.ok(swapped.doc.filter(block => block.type === 'imageCard').every(block => block.blockId === imageStyle));
+});
+
+test('syncing text preserves a manually replaced photo, caption and gallery; conflicting photo edits need a choice', () => {
+  const text = '活动。\n\n![原图](/a.jpg)\n\n![另一张](/b.jpg)';
+  const source = freezeContent({ title: '活动', markdown: text });
+  const layout = materializeLayout(source, templateLayout(source.source, THEME_PRESETS.minimal));
+  const image = layout.doc.find(block => block.src === '/a.jpg');
+  const replaced = { ...image, src: '/replacement.jpg', caption: '手动图题', galleryId: 'manual', galleryColumns: 1 };
+  const edited = { ...layout, doc: layout.doc.map(block => block === image ? replaced : block) };
+  const change = markdown => freezeContent({ title: '活动', markdown });
+  assert.deepEqual(mergeContentIntoLayout(change(text.replace('活动。', '活动开始。')), edited).doc.find(b => b.uid === image.uid), replaced);
+  const conflict = change(text.replace('/a.jpg', '/other.jpg'));
+  assert.throws(() => mergeContentIntoLayout(conflict, edited), { code: 'PHOTO_EDIT_CONFLICT' });
+  const chosen = mergeContentIntoLayout(conflict, edited, true).doc.find(b => b.uid === image.uid);
+  assert.equal(chosen.src, '/other.jpg'); assert.equal(chosen.caption, '手动图题');
+  const reordered = change('活动。\n\n![另一张](/b.jpg)\n\n![原图](/a.jpg)');
+  assert.deepEqual(mergeContentIntoLayout(reordered, edited).doc.filter(b => b.src).map(b => b.src), ['/b.jpg','/replacement.jpg']);
 });
 
 test('layoutToMarkdown writes layout text/images back and refuses raw blocks', () => {

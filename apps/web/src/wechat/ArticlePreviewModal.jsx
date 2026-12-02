@@ -34,7 +34,7 @@ const metaFields = [
 export default function ArticlePreviewModal({
   visible, onClose, isMobile,
   title = '', wxName = '', author = '', publishTime = '', bodyHtml = '',
-  coverBig = '', coverSmall = '',
+  coverBig = '', coverSmall = '', output = 'article', onOutputChange,
   onChangeMeta = () => {}, onPickCover = () => {}, onEditCover = () => {},
 }) {
   const panelId = React.useId();
@@ -57,7 +57,9 @@ export default function ArticlePreviewModal({
     </Button>}>
     <div className="wx-preview-layout">
       <div className="wx-preview-phone">
-        <SegmentedControl label="预览配色" className="wx-preview-modes" options={modes} value={mode} onChange={setMode} />
+        <div className="wx-preview-controls"><SegmentedControl label="预览配色" className="wx-preview-modes" options={modes} value={mode} onChange={setMode} />
+        {onOutputChange && <SegmentedControl label="预览内容" className="wx-preview-modes" value={output} onChange={onOutputChange}
+          options={[{ value: 'article', label: '文章效果' }, { value: 'clipboard', label: '复制效果' }]} />}</div>
         <div className="wx-preview-screen" data-mode={mode} role="region" aria-label="手机文章预览" tabIndex={0}>
           <article className="wx-preview-article">
             <h1>{titleText}</h1>

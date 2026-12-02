@@ -2,6 +2,8 @@ import React from 'react';
 import { createRoot } from 'react-dom/client';
 import '../../src/global.css';
 import '../../src/liquidGlass.css';
+import '../../src/ui/glass.css';
+import '../../src/ui/navigation.css';
 import AiNewsWriter from '../../src/AiNewsWriter';
 import WechatWorkspace from '../../src/WechatWorkspace';
 import { NewsRevisionEnvironment } from '../../src/NewsDraftChat';
@@ -64,6 +66,12 @@ window.fetch = async (url, options = {}) => {
     return nativeFetch(url, { ...options, headers });
   }
   const json = (value, status = 200) => new Response(JSON.stringify(value), { status, headers: { 'Content-Type': 'application/json' } });
+  if (pathname === '/api/ai/news/recoverable-drafts') return json({ items: [] });
+  if (pathname === '/api/ai/news/material-review') {
+    const { form, selectedPhotos } = JSON.parse(options.body);
+    return json({ albumInfo: selectedPhotos.length ? [{ id: album.id, title: album.projectName, eventDate: album.eventDate, tags: [], timeline: [] }] : [],
+      groups: form.sourceMaterial ? [{ key: 'activity', title: '活动信息', items: [{ text: form.sourceMaterial, origin: 'manual', labels: ['补充材料'] }] }] : [] });
+  }
   if (pathname === '/api/projects/list') {
     if (window.__newsQaFailAlbumRead) {
       window.__newsQaFailAlbumRead = false;

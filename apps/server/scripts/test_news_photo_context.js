@@ -19,9 +19,10 @@ function fixture({ faceGrant = true, albumDenied = false, org = 1, unit = 2, sha
       unit_id: legacy ? null : (shared ? 3 : 2), restricted_to_user_id: albumDenied ? 99 : null }]];
     if (sql.includes('FROM internal_shares s')) return [[]];
     if (sql.includes('SELECT p.id,p.project_id')) return [[{ id: 1, project_id: moved ? 11 : 10, timeline_section_id: 8,
-      title: '当前照片', original_filename: 'IMG_0001.JPG', description: '图库短摘要', detailed_description: state.longDescription,
+      title: '当前照片', original_filename: 'IMG_0001.JPG', description: '图库短摘要', detailed_description: state.longDescription, ocr_text: '已存的投影文字',
       tags: '["会议"]', photographer_id: 5, photographer_name: '摄影者', capture_time: '2026-11-03' }]];
-    if (sql.includes('SELECT id,name,event_date')) return [[{ id: 10, name: '当前相册', event_date: '2026-11-01', description: '相册背景' }]];
+    if (sql.includes('SELECT id,name,description,tags')) return [[{ id: 10, name: '当前相册', event_date: '2026-11-01', description: '相册背景',
+      tags: '["科研交流","研究生"]' }]];
     if (sql.includes('FROM project_timeline_sections')) return [[{ id: 8, project_id: 10, name: '开场', section_time: '上午', sort_order: 0 }]];
     if (sql.includes('FROM face_search_grants')) {
       assert.deepEqual(args, [org, 9]);
@@ -49,10 +50,13 @@ test('hydrates IDs, current album metadata, ordered timeline and face-bound obse
     description: '伪造说明', personObservations: [{ personId: 999 }] }], photoContext: { secret: '伪造上下文' } });
   assert.equal(result.selectedPhotos[0].projectId, 10);
   assert.equal(result.selectedPhotos[0].description, '图库短摘要');
+  assert.equal(result.selectedPhotos[0].ocrText, '已存的投影文字');
   assert.equal(result.selectedPhotos[0].originalFilename, 'IMG_0001.JPG');
   assert.deepEqual(result.selectedPhotos[0].tags, ['会议']);
   assert.equal(result.photoContext.albums[0].timeline[0].id, 8);
   assert.equal(result.photoContext.albums[0].eventDate, '2026-11-01');
+  assert.deepEqual(result.photoContext.albums[0].tags, ['科研交流', '研究生']);
+  assert.match(photoContextPrompt(result.photoContext), /"tags":\["科研交流","研究生"\]/);
   const person = result.selectedPhotos[0].people[0];
   assert.equal(person.personId, 7); assert.equal(person.faceId, 22);
   assert.equal(person.personName, '当前姓名'); assert.equal(person.heldObjects[0], '话筒');
@@ -79,12 +83,14 @@ test('all-or-nothing photo validation and invalid identifiers fail closed', asyn
   assert(!f.events.some(sql => sql.includes('SELECT p.id,p.project_id')));
 });
 
-test('per-photo shares do not expose the source album or timeline', async () => {
-  const result = await fixture({ shared: true }).load({ selectedPhotos: [{ id: 1 }] });
+test('per-photo shares do not read the source album, tags or timeline', async () => {
+  const f = fixture({ shared: true });
+  const result = await f.load({ selectedPhotos: [{ id: 1 }] });
   assert.deepEqual(result.photoContext.albums, []);
   assert.equal(result.selectedPhotos[0].albumContextStatus, 'unavailable');
   assert.equal(result.selectedPhotos[0].projectTitle, '');
   assert.equal(result.selectedPhotos[0].timelineSectionId, null);
+  assert(!f.events.some(sql => sql.includes('SELECT id,name,description,tags') || sql.includes('FROM project_timeline_sections')));
 });
 
 test('revoked shares are checked on every hydration before metadata is read', async () => {
@@ -132,7 +138,7 @@ test('duplicate IDs are hydrated once without N+1 photo or face reads', async ()
 test('explicit project references must be accessible even without photos', async () => {
   const f = fixture({ albumDenied: true });
   await assert.rejects(f.load({ projectId: 10 }), { code: 'PROJECT_NOT_FOUND' });
-  assert(!f.events.some(sql => sql.includes('SELECT id,name,event_date')));
+  assert(!f.events.some(sql => sql.includes('SELECT id,name,description,tags')));
 });
 
 test('album with no photos still supplies album context', async () => {

@@ -52,6 +52,24 @@ export function hasNewsSource(form = {}, interviewText = '') {
     || String(interviewText || '').trim());
 }
 
+export function withoutAlbumDefaults(form, defaults = {}) {
+  const inferredName = defaults.eventName && form.eventName === defaults.eventName;
+  const inferredDate = defaults.eventDate && formatNewsDate(form.eventDate) === formatNewsDate(defaults.eventDate);
+  return { ...form, ...(inferredName ? { eventName: '' } : {}), ...(inferredDate ? { eventDate: null } : {}) };
+}
+
+export function newsMaterialReviewInput(form, photos, interviewText) {
+  return {
+    form: Object.fromEntries(['sourceMaterial', 'eventName', 'eventDate', 'location', 'organizer', 'participants', 'highlights']
+      .flatMap(key => {
+        const value = key === 'eventDate' ? formatNewsDate(form[key]) : form[key];
+        return typeof value === 'string' && value.trim() ? [[key, value.trim()]] : [];
+      })),
+    interviewText: String(interviewText || '').trim(),
+    selectedPhotos: photos.map(({ id }) => ({ id })),
+  };
+}
+
 export const NEWS_EDIT_LIMIT = 10;
 function newsVersion(content, now) {
   const { history, redoHistory, editGroup, editAt, ...version } = content;

@@ -19,9 +19,9 @@ function sceneFor(form, text) {
   return null;
 }
 
-async function findAutoReferences(db, workspace, form, interviewText) {
+async function findAutoReferences(db, workspace, form, interviewText, topicClues = '') {
   const scope = scopeFor(workspace);
-  const material = [form.eventName, form.sourceMaterial, form.highlights, interviewText]
+  const material = [form.eventName, form.sourceMaterial, form.highlights, interviewText, topicClues]
     .filter(value => typeof value === 'string').join(' ').trim();
   if (!material) return [];
   const features = topicFeatures(material), scene = sceneFor(form, material), best = [];
@@ -57,11 +57,11 @@ async function findAutoReferences(db, workspace, form, interviewText) {
   return best.filter(item => item.score >= minimumScore).map(({ score, ...item }) => item);
 }
 
-async function selectReferences(db, workspace, form, supplied, interviewText, maxChars) {
+async function selectReferences(db, workspace, form, supplied, interviewText, maxChars, topicClues) {
   const existing = usedReferenceSnapshot(form, supplied);
   if (existing?.length) return { text: supplied, form, status: 'manual' };
   try {
-    const candidates = await findAutoReferences(db, workspace, form, interviewText);
+    const candidates = await findAutoReferences(db, workspace, form, interviewText, topicClues);
     if (!candidates.length) return { text: supplied, form: { ...form, monitorReferences: [] }, status: 'no_match' };
     let text = supplied;
     const selected = [];

@@ -9,13 +9,17 @@ const {
 } = require('../lib/workspace_access');
 const { renderNewsPreviewPng } = require('../lib/news_preview_renderer');
 const { getActiveTemplates } = require('../lib/channel_templates');
-const { checkAndReserveQuota } = require('../lib/ai_quota');
+const quota = require('../lib/ai_quota');
+const { checkAndReserveQuota } = quota;
 const { checkFacts, checkForbiddenWords, generateCaptions } = require('../lib/news_fact_check');
 const { normalizeContentTemplate } = require('../lib/wechat_content_template');
 const { usedReferenceSnapshot } = require('../lib/news_reference_provenance');
 const { selectReferences } = require('../lib/news_auto_references');
 const { sourceEmoji } = require('../lib/news_plain_text');
 const { hydrateNewsPhotoContext, photoContextPrompt } = require('../lib/news_photo_context');
+const { hasHumanNewsMaterial, hasWritingPhotoEvidence, photoReferenceTopic } = require('../lib/news_material_review');
+
+require('./news_material_review').registerNewsMaterialReview(router, { requirePermission, hydrateNewsPhotoContext, sendWorkspaceError, quota });
 
 // basic size limits
 const MAX_REFERENCE_CHARS = 20000;
@@ -155,6 +159,7 @@ function assemblePrompt(form, selectedPhotos, referenceArticle, interviewText, o
   }
 
   if (useChannelFormat) {
+    if (opts.photoOnly) lines.push('本次只有照片与图库记录，没有人工提供的活动材料。依据画面和可见文字起草简短的照片记录，目标字数可不满足。不要把归档标题或拍摄时间当作正式活动名称或日期，也不要猜测人名、职务、人数、地点、发言或成果。把关键缺项列在 extra.reviewNotes，正文只写材料支持的观察。');
     const contentTemplate = opts.contentTemplate;
     if (contentTemplate) {
       lines.push('\n内容结构要求：', contentTemplate.instruction);
@@ -460,6 +465,10 @@ router.post('/generate/batch', requirePermission('ai.generate'), async (req, res
     if (form.contentTemplate === 'custom' && String(form.contentOutline || '').length > 1000) {
       return res.status(413).json({ code: 4135, message: '内容结构最多 1000 字，请精简后提交' });
     }
+    const photoOnly = channels.includes('wechat_article') && form.writingMode !== 'rewrite' && !hasHumanNewsMaterial(form, interviewText);
+    if (photoOnly && !hasWritingPhotoEvidence(photoContext)) {
+      return res.status(422).json({ message: '现有照片线索还不足以写稿。现场具体做了什么？补充一句即可。' });
+    }
 
     const activeTemplates = await getActiveTemplates();
     const templateByKey = new Map(activeTemplates.map((t) => [t.channel_key, t]));
@@ -477,11 +486,12 @@ router.post('/generate/batch', requirePermission('ai.generate'), async (req, res
     if (orgId !== null && orgId !== undefined) {
       orgPreset = await aiNewsDao.findDefaultPreset(pool, orgId);
     }
-    const selectedReferences = await selectReferences(pool, workspace, form, referenceArticle, interviewText, MAX_REFERENCE_CHARS);
+    const selectedReferences = await selectReferences(pool, workspace, form, referenceArticle, interviewText, MAX_REFERENCE_CHARS,
+      channels.includes('wechat_article') ? photoReferenceTopic(photoContext) : '');
     // Validate complete prompts before reserving quota or creating any jobs.
     const contentTemplate = normalizeContentTemplate(form);
     const prompts = new Map(channels.map(key => [key, assemblePrompt(form, selectedPhotos, selectedReferences.text,
-      interviewText, { channelName: templateByKey.get(key).name, orgPreset, writingRequirements,
+      interviewText, { channelName: templateByKey.get(key).name, orgPreset, writingRequirements, photoOnly,
         contentTemplate: key === 'wechat_article' ? contentTemplate : null }) + photoContextPrompt(photoContext)]));
     if ([...prompts.values()].some(prompt => prompt.length > MAX_FULLPROMPT_CHARS)) {
       return res.status(413).json({ code: 4135, message: '素材总量过长，请精简照片描述或采访资料后提交' });

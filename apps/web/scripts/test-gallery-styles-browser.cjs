@@ -24,7 +24,8 @@ async function main() {
         await page.goto(`http://127.0.0.1:${server.address().port}/?channel=wechat`);
         await page.getByRole('button', { name: '确认内容，选择样式', exact: true }).click();
         await page.locator('.wechat-layout-templates button').filter({ hasText: '· 组图' }).first().click();
-        await page.getByRole('button', { name: '应用模板，生成排版稿', exact: true }).click();
+        await page.getByRole('button', { name: '整篇试排', exact: true }).click();
+        await page.getByRole('button', { name: '使用此排版', exact: true }).click();
         await page.locator('.cve-canvas').waitFor();
         const original = await readDoc(page);
         const photos = original.filter(block => block.type === 'imageCard');

@@ -30,9 +30,10 @@ const inViewport = async (page, locator) => {
       await page.getByRole('button', { name: '确认内容，选择样式', exact: true }).click();
       // 样式步骤：模板名可见 + 主按钮 sticky 在视口内
       await page.locator('.wechat-layout-templates button .wechat-template-name').first().waitFor();
-      const apply = page.getByRole('button', { name: '应用模板，生成排版稿', exact: true });
+      const apply = page.getByRole('button', { name: '整篇试排', exact: true });
       assert.equal(await inViewport(page, apply), true, `${width}: 样式步骤主按钮应在首屏可见`);
       await apply.click();
+      await page.getByRole('button', { name: '使用此排版', exact: true }).click();
       await page.locator('.cve-canvas').waitFor();
       // 排版稿：导出入口在顶部首屏可见（guided 流程把导出卡提前）
       const copy = page.getByRole('button', { name: '复制到公众号', exact: true });

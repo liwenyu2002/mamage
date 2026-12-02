@@ -108,7 +108,9 @@ router.post('/', requirePermission('ai.generate'), async (req, res) => {
 
     const title = body.title !== undefined && body.title !== null ? String(body.title).trim().slice(0, MAX_TITLE_LEN) : null;
     const digest = body.digest !== undefined && body.digest !== null ? String(body.digest).trim().slice(0, MAX_DIGEST_LEN) : null;
-    const html = sanitizeHtmlTemplate(rawHtml);
+    const byline = [body.wxName, body.author, body.publishTime].filter(value => typeof value === 'string' && value.trim())
+      .map(value => escapeHtml(value.trim().slice(0, 120))).join(' · ');
+    const html = (byline ? '<p style="font-size:14px;color:#64676b;margin-bottom:18px">' + byline + '</p>' : '') + sanitizeHtmlTemplate(rawHtml);
 
     const createdBy = req.user && req.user.id ? Number(req.user.id) : null;
     if (!createdBy) return res.status(401).json({ error: 'UNAUTHORIZED' });

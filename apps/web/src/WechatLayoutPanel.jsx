@@ -1,13 +1,14 @@
 import React from 'react';
 import DOMPurify from 'dompurify';
-import { Button, TextArea, SegmentedControl } from './ui';
+import { Button, Modal, TextArea, SegmentedControl } from './ui';
 import { IconSparkleAI, IconChevronLeft } from './ui/icons';
 import { request } from './services/request';
 import { THEME_PRESETS, applyBlock } from './wechat/themes';
-import { normalizeLayoutLibrary, templateLayout } from './utils/wechatWorkflow';
+import { normalizeLayoutLibrary, templateLayout, captureStyleSource, buildStyleTrial, mergeContentIntoLayout, layoutArtwork, materializeLayout } from './utils/wechatWorkflow';
+import { docToHtml } from './wechat/docModel';
 import { imageRuns } from './wechat/imageGroups';
 
-export default function WechatLayoutPanel({ confirmed, current, storageKey, onBack, onApply, onSaveContent }) {
+export default function WechatLayoutPanel({ confirmed, current, existing, active = true, storageKey, onBack, onApply, onSaveContent }) {
   const jobKey = storageKey ? `${storageKey}:layout-job` : null;
   const finishedKey = jobKey ? `${jobKey}:finished` : null;
   const readFinished = () => {
@@ -25,15 +26,47 @@ export default function WechatLayoutPanel({ confirmed, current, storageKey, onBa
   const [pending, setPending] = React.useState(() => {
     try { return JSON.parse(localStorage.getItem(jobKey) || 'null'); } catch { return null; }
   });
-  const [brandSetId, setBrandSetId] = React.useState(() => pending?.brandSetId || '');
+  const [brandChoice, setBrandSetId] = React.useState(() => pending?.brandSetId ?? null);
+  const savedAssets = existing?.sourceDocument?.brandAssets || [];
+  const savedSetId = existing?.sourceDocument?.brandSetId || observed.brandImageSets.find(set =>
+    set.assets?.some(asset => savedAssets.some(saved => saved.id === asset.id)))?.id || '';
+  const brandSetId = brandChoice ?? savedSetId;
   const [assetSelections, setAssetSelections] = React.useState(() => pending?.assetSelections || {});
   const [error, setError] = React.useState('');
   const [finished, setFinished] = React.useState(readFinished);
   const [submitting, setSubmitting] = React.useState(false);
   const busyRef = React.useRef(false);
   const [epoch, setEpoch] = React.useState(0);
-  const applyRef = React.useRef(onApply);
-  applyRef.current = onApply;
+  const [trial, setTrial] = React.useState(null);
+  const [compare, setCompare] = React.useState('trial');
+  const [accent, setAccent] = React.useState('');
+  const base = React.useMemo(() => {
+    if (!active || !existing?.sourceDocument?.markdown) return null;
+    try { return existing.sourceDocument.markdown === confirmed.article.markdown
+      ? { ...existing, title: confirmed.source.title } : mergeContentIntoLayout(confirmed, existing); }
+    catch (failure) {
+      if (failure.code !== 'PHOTO_EDIT_CONFLICT') return { failure };
+      return { ...mergeContentIntoLayout(confirmed, existing, true), photoConflict: true };
+    }
+  }, [active, confirmed, existing]);
+  const source = React.useMemo(() => base?.doc ? captureStyleSource(base.doc, base.title) : confirmed.source, [base, confirmed]);
+  React.useEffect(() => { setTrial(null); }, [active, confirmed]);
+  const startTrial = (plan, library, assets, kind, setId = brandSetId) => {
+    try {
+      if (base?.failure) throw base.failure;
+      const layout = base ? buildStyleTrial(base, { source, plan, library })
+        : materializeLayout(confirmed, plan, library);
+      setTrial({ layout: layoutArtwork(layout, assets || [], setId), kind });
+      setAccent(plan.accent); setCompare('trial'); setError('');
+    } catch (failure) { setError(failure.message || '无法试排，原稿未改变'); }
+  };
+  const candidate = React.useMemo(() => trial && ({ ...trial.layout,
+    blockConfig: { ...trial.layout.blockConfig, accent } }), [trial, accent]);
+  const preview = compare === 'current' && existing ? existing : candidate;
+  const html = React.useMemo(() => preview && docToHtml(preview.doc, {
+    blocksById: preview.sourceDocument?.styleBlocks, globalAccent: preview.blockConfig?.accent,
+    body: preview.blockConfig?.body, page: preview.blockConfig?.page,
+  }).html, [preview]);
   React.useEffect(() => {
     const controller = new AbortController();
     request('/api/wechat-style/monitor-templates', { signal: controller.signal }).then(data => {
@@ -57,8 +90,12 @@ export default function WechatLayoutPanel({ confirmed, current, storageKey, onBa
       return;
     }
     try {
-      const applied = onApply(confirmed, finished.plan, finished.library, finished.assets);
-      if (applied) { clearFinished(); setError(''); } else setError('排版未应用，原稿已保留，请重新排版');
+      const original = finished.source;
+      const shape = doc => JSON.stringify(doc.map(({ uid, ...block }) => block));
+      if (original && shape(original.doc) !== shape(source.doc)) { setError('画布已修改，请重新试排'); return; }
+      const ids = new Map(original?.doc.map((block, i) => [block.uid, source.doc[i].uid]));
+      startTrial({ ...finished.plan, blocks: finished.plan.blocks.map(row => ({ ...row, uid: ids.get(row.uid) || row.uid })) },
+        finished.library, finished.assets, 'ai', finished.brandSetId ?? brandSetId);
     } catch (failure) { setError(failure.message || '应用失败，原稿已保留'); }
   };
   const remember = value => {
@@ -86,18 +123,12 @@ export default function WechatLayoutPanel({ confirmed, current, storageKey, onBa
           if (controller.signal.aborted) return;
           const plan = { ...response.result.plan, imageLayout: pending.imageLayout || 'auto' };
           const normalized = normalizeLayoutLibrary(library.blocks || []);
-          const applied = applyRef.current(pending.confirmed, plan, normalized, pending.assets);
+          const result = { plan, library: normalized, assets: pending.assets, brandSetId: pending.brandSetId, source: pending.confirmed.source,
+            confirmedSignature: pending.confirmed.signature, at: Date.now() };
+          setFinished(result);
+          try { if (finishedKey) localStorage.setItem(finishedKey, JSON.stringify(result)); }
+          catch { setError('排版已完成，但本机未能保存。请在离开前试排'); }
           remember(null);
-          if (applied) clearFinished();
-          else {
-            // 用户已离开样式步骤：把完成结果留存，回到这里可一键应用，而不是直接丢弃。
-            try {
-              if (finishedKey) localStorage.setItem(finishedKey, JSON.stringify({ plan, library: normalized, assets: pending.assets,
-                confirmedSignature: pending.confirmed?.signature || '', at: Date.now() }));
-            } catch (e) { /* 配额/隐私模式：只能重新排版 */ }
-            setFinished(readFinished());
-            setError('AI 排版已完成，但你已离开样式选择；点「应用已完成的排版」即可应用，原稿未改变');
-          }
           return;
         }
         if (['failed', 'cancelled'].includes(response.status)) {
@@ -135,13 +166,16 @@ export default function WechatLayoutPanel({ confirmed, current, storageKey, onBa
   const run = () => {
     if (!current || !brief.trim() || pending) return;
     clearFinished();
-    submit({ confirmed, brief: brief.trim(), brandSetId, assetSelections, assets: selectedAssets,
+    submit({ confirmed: { ...confirmed, source }, brief: brief.trim(), brandSetId, assetSelections, assets: selectedAssets,
       startedAt: Date.now(), clientRequestId: typeof crypto.randomUUID === 'function' ? crypto.randomUUID()
       : `layout-${Date.now()}-${Math.random().toString(36).slice(2)}` });
   };
   const selectedTemplate = observed.templates.find(item => item.id === template);
   const brandAssets = observed.brandImageSets.find(set => set.id === brandSetId)?.assets || [];
-  const selectedAssets = brandAssets.filter(asset => assetSelections[asset.id] !== false);
+  const assetChecked = asset => assetSelections[asset.id] ?? (brandChoice !== null || !savedAssets.length || savedAssets.some(item => item.id === asset.id));
+  const selectedAssets = brandChoice === null && savedAssets.length
+    ? [...savedAssets.filter(assetChecked), ...brandAssets.filter(asset => !savedAssets.some(saved => saved.id === asset.id) && assetChecked(asset))]
+    : brandAssets.filter(assetChecked);
   const templateConfig = selectedTemplate ? { ...THEME_PRESETS.minimal, ...selectedTemplate.styleIds,
     imageGroup: selectedTemplate.imageGroup,
     accent: selectedTemplate.base?.accent || THEME_PRESETS.minimal.accent,
@@ -161,7 +195,7 @@ export default function WechatLayoutPanel({ confirmed, current, storageKey, onBa
         options={[{ value: '', label: '不加首末图' }, ...observed.brandImageSets.map(set => ({ value: set.id, label: set.name }))]} />
       {brandAssets.length ? <div className="wechat-brand-assets-list">
         {brandAssets.map(asset => <label key={asset.id}>
-          <input type="checkbox" checked={assetSelections[asset.id] !== false} onChange={event => {
+          <input type="checkbox" checked={assetChecked(asset)} onChange={event => {
             const checked = event.target.checked;
             setAssetSelections(previous => ({ ...previous, [asset.id]: checked }));
           }} />
@@ -175,7 +209,7 @@ export default function WechatLayoutPanel({ confirmed, current, storageKey, onBa
     <SegmentedControl label="排版方式" value={choice} options={[{ value: 'template', label: '已有模板' }, { value: 'ai', label: 'AI 排版' }]}
       onChange={setChoice} />
     <p className="wechat-layout-hint">{choice === 'template'
-      ? '直接套用推文观察库里保存的标题与组图样式；选中后点底部按钮生成排版稿。'
+      ? '先试排整篇，确认后再应用。'
       : '按内容稿与下方风格描述让模型生成排版；失败不会覆盖现有排版稿。'}</p>
     {groups.length ? <div className="wechat-image-layout"><span>{groups.map(run => `${run.items.length} 图组`).join(' · ')}</span></div> : null}
     {choice === 'template' ? <>
@@ -198,16 +232,29 @@ export default function WechatLayoutPanel({ confirmed, current, storageKey, onBa
         placeholder="黑白简洁的校园纪实风，导语稍突出，正文留白多一点。" />
     </div>}
     {finished && !pending ? <div className="news-generation-status" role="status"><IconSparkleAI /> AI 排版已完成，等待应用到当前内容稿
-      <Button size="small" onClick={applyFinished}>应用已完成的排版</Button>
+      <Button size="small" onClick={applyFinished}>试排 AI 结果</Button>
       <Button size="small" theme="borderless" onClick={clearFinished}>忽略</Button></div> : null}
     {pending ? <div className="news-generation-status" role="status"><IconSparkleAI /> 正在从样式库匹配排版，内容稿保持不变
       <Button size="small" theme="borderless" onClick={() => { remember(null); setError('已取消本次 AI 排版，原稿保持不变'); }}>取消这次 AI 排版</Button></div> : null}
     {error ? <p className="news-input-error" role="alert">{error}</p> : null}
     <div className="wechat-layout-actions"><Button size="small" theme="borderless" icon={<IconChevronLeft />} onClick={onBack}>返回内容稿</Button>
       {pending && error ? <Button disabled={submitting} onClick={() => submit(pending)}>重试同一任务</Button> : null}
-      {choice === 'template' ? <Button type="primary" disabled={!current || Boolean(pending) || !templateConfig} onClick={() => onApply(confirmed, templateLayout(confirmed.source, templateConfig), observed.library,
-        selectedAssets)}>应用模板，生成排版稿</Button>
+      {choice === 'template' ? <Button type="primary" disabled={!current || Boolean(pending) || !templateConfig} onClick={() =>
+        startTrial(templateLayout(source, templateConfig), observed.library, selectedAssets, 'template')}>整篇试排</Button>
         : <Button type="primary" icon={<IconSparkleAI />} disabled={!current || !brief.trim() || Boolean(pending) || submitting} onClick={run}>AI 自动排版</Button>}
     </div>
+    {active && trial && <Modal title="整篇试排" visible width={540} onCancel={() => setTrial(null)} footer={<>
+      <Button onClick={() => setTrial(null)}>取消试排</Button>
+      <Button type="primary" disabled={!current} onClick={() => {
+        if (onApply(confirmed, candidate)) { if (trial.kind === 'ai') clearFinished(); setTrial(null); }
+      }}>使用此排版</Button></>}>
+      <div className="wechat-trial-tools">
+        {existing && <SegmentedControl label="试排对比" value={compare} onChange={setCompare}
+          options={[{ value: 'current', label: '当前排版' }, { value: 'trial', label: '试排效果' }]} />}
+        <label>主题色 <input type="color" value={accent} onChange={e => { setAccent(e.target.value); setCompare('trial'); }} /></label>
+      </div>
+      {base?.photoConflict && <p className="news-input-error" role="status">同一张照片或图题在两份稿件中都改过。本次试排采用内容稿版本；取消可保留现有排版。</p>}
+      <article className="wechat-trial-article" aria-label="整篇试排效果"><h2>{preview.title}</h2><div dangerouslySetInnerHTML={{ __html: html }} /></article>
+    </Modal>}
   </section>;
 }

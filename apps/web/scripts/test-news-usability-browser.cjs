@@ -247,7 +247,8 @@ async function main() {
         const frozen = await page.evaluate(() => JSON.parse(localStorage.getItem('mamage.wechat.workflow.v1:900003:900003')).confirmed);
         assert.equal(frozen.source.doc.some(block => block.blockId || block.accent), false);
         await snapshot('wechat-styles');
-        await page.getByRole('button', { name: '应用模板，生成排版稿', exact: true }).click();
+        await page.getByRole('button', { name: '整篇试排', exact: true }).click();
+        await page.getByRole('button', { name: '使用此排版', exact: true }).click();
         await page.locator('#wxc-title-input').waitFor();
         assert.equal(await page.locator('#wxc-title-input').inputValue(), '学生分享实践项目 师生交流推进思路');
         assert.deepEqual(await page.evaluate(key => JSON.parse(localStorage.getItem(key)), `${layoutKey}:previous`), oldLayout);
@@ -276,6 +277,8 @@ async function main() {
         await page.waitForFunction(() => Object.keys(localStorage).filter(key => key.includes(':layout:')).length === 2);
         assert.equal(await page.evaluate(() => Boolean(window.__newsQaTaskEarlyPoll)), false, 'do not query a layout before its initial POST is acknowledged');
         await page.reload();
+        await page.getByRole('button', { name: '试排 AI 结果' }).click();
+        await page.getByRole('button', { name: '使用此排版', exact: true }).click();
         await page.waitForFunction(() => document.getElementById('wxc-title-input')?.value === '内容稿第二版');
         assert.equal(await page.evaluate(() => Object.keys(localStorage).filter(key => key.includes(':layout:')).length), 2);
         await snapshot('wechat-ai-layout');
@@ -526,7 +529,8 @@ async function main() {
         window.__newsCopied = { text: event.clipboardData?.getData('text/plain'), html: event.clipboardData?.getData('text/html') };
       }));
       await httpPage.getByRole('button', { name: '确认内容，选择样式', exact: true }).click();
-      await httpPage.getByRole('button', { name: '应用模板，生成排版稿', exact: true }).click();
+      await httpPage.getByRole('button', { name: '整篇试排', exact: true }).click();
+      await httpPage.getByRole('button', { name: '使用此排版', exact: true }).click();
       await httpPage.getByRole('button', { name: '复制到公众号', exact: true }).click();
       await httpPage.getByText(/已复制/).first().waitFor();
       const copied = await httpPage.evaluate(() => window.__newsCopied);

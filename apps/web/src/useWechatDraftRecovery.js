@@ -4,6 +4,7 @@ import { request } from './services/request';
 import { discardRecoverableWechatDraft, getBatch, listRecoverableWechatDrafts } from './services/newsMatrixService';
 import { normalizeNewsPhoto, NEWS_PHOTO_LIMIT } from './utils/newsPhotoSelection';
 import { hasNewsDraft } from './utils/newsWriterState';
+import { articleKey, localArticleIds } from './utils/wechatDraftState';
 
 const WECHAT = 'wechat_article';
 const statusLabels = { pending: '等待生成', running: '生成中', failed: '生成失败' };
@@ -17,7 +18,8 @@ function readSnapshot(key) {
 
 function wechatSnapshots(key, previousKey) {
   if (!key) return [];
-  return [readSnapshot(key), readSnapshot(previousKey)].filter(({ draft }) => {
+  return [readSnapshot(key), ...localArticleIds(key, localStorage).map(id => ({ ...readSnapshot(articleKey(key, id)), id })),
+    readSnapshot(previousKey)].filter(({ draft }) => {
     if (!hasNewsDraft(draft)) return false;
     // The writer also stores other platforms in this key. Don't offer to delete a different platform's draft.
     const channel = draft.selectedChannels?.[0] || draft.activeChannelKey;
@@ -47,7 +49,7 @@ async function loadRecoveryPhotos(ids = [], signal) {
   return photos;
 }
 
-export default function useWechatDraftRecovery(draftKey, onOpen) {
+export default function useWechatDraftRecovery(draftKey, onOpen, onRemove) {
   const [items, setItems] = React.useState([]);
   const [attempt, reload] = React.useReducer(value => value + 1, 0);
   const [revision, refreshLocal] = React.useReducer(value => value + 1, 0);
@@ -73,23 +75,13 @@ export default function useWechatDraftRecovery(draftKey, onOpen) {
   }, [draftKey, attempt]);
   React.useEffect(() => {
     if (!draftKey) return undefined;
-    const refresh = event => { if (event.key === draftKey || event.key === previousKey || event.key === null) refreshLocal(); };
+    const refresh = event => { if (!event.key || event.key === draftKey || event.key === previousKey || event.key.startsWith(draftKey + ':article:')) refreshLocal(); };
     window.addEventListener('storage', refresh);
     return () => {
       operationRef.current?.controller?.abort();
       window.removeEventListener('storage', refresh);
     };
   }, [draftKey, previousKey]);
-
-  const openDraft = draft => {
-    const { draft: existing, raw } = readSnapshot(draftKey);
-    if (draft && hasNewsDraft(existing)) {
-      try { localStorage.setItem(previousKey, raw); }
-      catch (_) { Toast.error('当前草稿无法保留，未切换稿件'); return false; }
-    }
-    onOpen(draft);
-    return true;
-  };
 
   const open = async item => {
     if (operationRef.current) return;
@@ -99,7 +91,8 @@ export default function useWechatDraftRecovery(draftKey, onOpen) {
         Toast.info('草稿已更新，请重新打开');
         return;
       }
-      openDraft(item.local.key === draftKey ? null : item.local.draft);
+      if (item.local.key === previousKey) onOpen(item.local.draft);
+      else onOpen(null, item.local.id || '');
       return;
     }
     const controller = new AbortController();
@@ -112,7 +105,7 @@ export default function useWechatDraftRecovery(draftKey, onOpen) {
       if (!recovery || !batch.jobs?.some(job => job.channelKey === WECHAT)) throw Error('未找到可恢复的稿件');
       const photos = await loadRecoveryPhotos(recovery.selectedPhotoIds, controller.signal);
       if (controller.signal.aborted) return;
-      const opened = openDraft({
+      onOpen({
         formValues: recovery.form, selectedPhotos: photos, interviewText: recovery.interviewText,
         advancedPrompt: recovery.writingRequirements, participantChips: recovery.participantChips,
         selectedChannels: batch.jobs.map(job => job.channelKey), activeChannelKey: WECHAT,
@@ -120,7 +113,7 @@ export default function useWechatDraftRecovery(draftKey, onOpen) {
         channelJobs: Object.fromEntries(batch.jobs.map(job => [job.channelKey, { jobId: job.jobId, status: job.status }])),
         savedAt: Date.now(),
       });
-      if (opened && photos.length < (recovery.selectedPhotoIds?.length || 0)) Toast.info('部分照片暂不可读，稿件文字仍可恢复');
+      if (photos.length < (recovery.selectedPhotoIds?.length || 0)) Toast.info('部分照片暂不可读，稿件文字仍可恢复');
     } catch (_) {
       if (!controller.signal.aborted) Toast.error('暂时无法恢复稿件，请重试');
     } finally {
@@ -142,13 +135,12 @@ export default function useWechatDraftRecovery(draftKey, onOpen) {
         Toast.info('草稿已更新，未删除');
         return;
       }
-      const targets = snapshots.filter(snapshot => item.batchId
-        ? sameBatch(snapshot.draft.batchId, item.batchId) : snapshot.key === item.local?.key);
+      const targets = snapshots.filter(snapshot => snapshot.key === item.local?.key);
       const operation = { key: item.key, action: 'delete' };
       operationRef.current = operation;
       setBusy(operation);
       try {
-        if (item.batchId) {
+        if (item.batchId && !snapshots.some(snapshot => snapshot.key !== item.local?.key && sameBatch(snapshot.draft.batchId, item.batchId))) {
           try { await discardRecoverableWechatDraft(item.batchId); }
           catch (error) {
             // A local copy may outlive its batch; it can still be discarded.
@@ -159,7 +151,9 @@ export default function useWechatDraftRecovery(draftKey, onOpen) {
           reload();
         }
         for (const snapshot of targets) {
-          if (localStorage.getItem(snapshot.key) === snapshot.raw) localStorage.removeItem(snapshot.key);
+          if (localStorage.getItem(snapshot.key) === snapshot.raw) {
+            localStorage.removeItem(snapshot.key); if (snapshot.id) onRemove?.(snapshot.id);
+          }
         }
         Toast.success('草稿已删除');
       } catch (_) {
@@ -176,7 +170,7 @@ export default function useWechatDraftRecovery(draftKey, onOpen) {
   if (draftKey) {
     for (const snapshot of local) {
       const { draft } = snapshot;
-      if (drafts.some(item => sameBatch(item.batchId, draft.batchId) || item.local.raw === snapshot.raw)) continue;
+      if (!snapshot.id && drafts.some(item => item.local.raw === snapshot.raw)) continue;
       const online = items.find(item => sameBatch(item.batchId, draft.batchId));
       drafts.push({ key: snapshot.key, local: snapshot, batchId: draft.batchId,
         name: String(draft.channelContent?.[WECHAT]?.title || online?.title || draft.formValues?.eventName

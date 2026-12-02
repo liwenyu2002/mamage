@@ -44,7 +44,8 @@ async function main() {
         }
         assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1));
         await page.screenshot({ path: path.join(output, `observed-layout-${width}.png`), fullPage: true });
-        await page.getByRole('button', { name: '应用模板，生成排版稿', exact: true }).click();
+        await page.getByRole('button', { name: '整篇试排', exact: true }).click();
+        await page.getByRole('button', { name: '使用此排版', exact: true }).click();
         await page.locator('#wxc-title-input').waitFor();
         const styled = await page.evaluate(() => JSON.parse(localStorage.getItem('wechat-composer-draft.v2:900003:900003:ai')));
         assert.equal(styled.title, '测试活动');

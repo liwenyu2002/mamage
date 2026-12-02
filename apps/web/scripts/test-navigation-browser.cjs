@@ -444,16 +444,16 @@ async function main() {
       await page.reload();
       await title.waitFor();
       assert.equal((await title.innerText()).trim(), '从线上找回的稿件');
-      await page.getByRole('button', { name: '推文列表', exact: true }).click();
+      await page.getByRole('button', { name: '回到草稿库', exact: true }).click();
       await card(pendingName).waitFor();
       assert.equal(await card(recoveredName).count(), 1);
       await open(pendingName);
       await page.getByText('正在生成初稿', { exact: true }).waitFor();
-      await page.getByRole('button', { name: '推文列表', exact: true }).click();
+      await page.getByRole('button', { name: '回到草稿库', exact: true }).click();
       await open(recoveredName);
       await title.waitFor();
       assert.equal((await title.innerText()).trim(), '从线上找回的稿件');
-      await page.getByRole('button', { name: '推文列表', exact: true }).click();
+      await page.getByRole('button', { name: '回到草稿库', exact: true }).click();
       await page.setViewportSize({ width: 390, height: 860 });
       assert.equal(await grid.evaluate(node => node.scrollWidth <= node.clientWidth), true);
       await remove(pendingName);
@@ -558,8 +558,9 @@ async function main() {
       }), true, 'both brand names fit on narrow screens');
       await page.setViewportSize({ width: 1440, height: 900 });
       await page.locator('.wechat-layout-selection').screenshot({ caret: 'initial', path: path.join(screenshotDir, 'wechat-independent-brand-style.png') });
-      const apply = page.getByRole('button', { name: '应用模板，生成排版稿', exact: true });
+      const apply = page.getByRole('button', { name: '整篇试排', exact: true });
       await apply.click();
+      await page.getByRole('button', { name: '使用此排版', exact: true }).click();
       const canvas = page.locator('.cve-canvas');
       await canvas.getByText('首节标题', { exact: true }).waitFor();
       const blocks = canvas.locator('.cve-block');
@@ -573,6 +574,7 @@ async function main() {
       assert.equal(await academy.getAttribute('aria-pressed'), 'true');
       await none.click();
       await apply.click();
+      await page.getByRole('button', { name: '使用此排版', exact: true }).click();
       await canvas.getByText('首节标题', { exact: true }).waitFor();
       assert.equal(await brands.count(), 0, 'the red-and-gold style does not insert any artwork on its own');
       assert.equal(await canvas.locator('img[src="/api/image/test.jpg"]').count(), 1, 'body photos are not removed with the artwork');
@@ -603,6 +605,8 @@ async function main() {
       assert.equal(await graduate.getAttribute('aria-pressed'), 'true');
       assert.equal(await graduateHeader.isChecked(), false);
       complete = true;
+      await page.getByRole('button', { name: '试排 AI 结果' }).click();
+      await page.getByRole('button', { name: '使用此排版', exact: true }).click();
       await canvas.getByText('首节标题', { exact: true }).waitFor();
       assert.equal(await brands.count(), 1, 'the AI job restores the selected artwork after a reload');
       assert.equal(await blocks.last().locator('img').getAttribute('src'), graduateArtwork[1].src);
@@ -658,7 +662,8 @@ async function main() {
         const thumbnail = page.getByRole('group', { name: '首末图', exact: true }).locator(`img[src="${asset.src}"]`);
         assert.equal(await thumbnail.evaluate(img => img.decode().then(() => img.naturalWidth)), 640);
       }
-      await page.getByRole('button', { name: '应用模板，生成排版稿', exact: true }).click();
+      await page.getByRole('button', { name: '整篇试排', exact: true }).click();
+      await page.getByRole('button', { name: '使用此排版', exact: true }).click();
       const canvas = page.locator('.cve-canvas');
       await canvas.getByText('PART 01', { exact: true }).waitFor();
       await canvas.getByText('PART 02', { exact: true }).waitFor();

@@ -33,7 +33,7 @@ export function replaceBlockStyle(doc, uid, style) {
     return { doc: setImageRunStyle(doc, uid, style.id, style), error: '', changed: true };
   }
   if (block.blockId === style.id) return { doc, error: '', changed: false };
-  return { doc: doc.map(item => item.uid === uid ? { ...item, blockId: style.id } : item), error: '', changed: true };
+  return { doc: doc.map(item => item.uid === uid ? { ...item, blockId: style.id, manualStyle: true } : item), error: '', changed: true };
 }
 
 export function styleDropBlock(point, elements) {

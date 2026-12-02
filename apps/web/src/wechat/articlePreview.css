@@ -24,6 +24,7 @@
   gap: 10px;
 }
 .wx-preview-modes.mamage-segmented { width: 146px; flex: 0 0 auto; }
+.wx-preview-controls { display:flex; justify-content:space-between; gap:6px; flex-wrap:wrap; }
 .wx-preview-modes button { display: flex; align-items: center; justify-content: center; gap: 6px; font-size: 12px; white-space: nowrap; }
 .wx-preview-screen {
   max-height: 64vh;
