@@ -9,6 +9,7 @@ import { downloadBlob } from './utils/downloadBlob.js';
 import AlbumTimelineEditor from './AlbumTimelineEditor';
 import SimilarPhotoCard from './SimilarPhotoCard';
 import PhotoSelectionBadges from './PhotoSelectionBadges';
+import PhotoTagPreview from './PhotoTagPreview';
 import StagedMediaPreview from './StagedMediaPreview';
 import useUploadStaging, { acceptedUploadFiles, groupStagedFiles, stagedFilesBySection, uploadFileGroups, MOBILE_MEDIA_ACCEPT, DESKTOP_MEDIA_ACCEPT } from './useUploadStaging';
 import { getMediaKind as getMediaTypeFromItem, isImageUrl, mediaDownloadName, videoFileSource } from './utils/photoMedia';
@@ -569,7 +570,6 @@ function ProjectDetailInner({
   const uploadDockRef = React.useRef(null);
   const dragPreviewRef = React.useRef(null);
   const photoMetasRef = React.useRef(photoMetas);
-  const [hoveredPhotoIdx, setHoveredPhotoIdx] = React.useState(-1);
   const [dragActive, setDragActive] = React.useState(false);
   const [uploadHover, setUploadHover] = React.useState(false);
 
@@ -3845,7 +3845,8 @@ function ProjectDetailInner({
     const photoName = meta.title || meta.originalFilename || `第 ${overallIndex + 1} 张`;
     const mediaSrc = isVideo ? meta.thumbSrc || meta.thumbUrl || src || meta.originalSrc || meta.url : src;
     const videoPosterSrc = isVideo && isImageUrl(mediaSrc) ? mediaSrc : '';
-    const semanticState = isVideo ? { tags: [], description: '', pending: false, failed: false } : getPhotoSemanticState(meta);
+    const tagPreview = !isVideo && !deleteMode ? getPhotoSemanticState(meta) : null;
+    const tagDescriptionId = captionId + '-tags';
     const photographerLabel = photographerCredit(meta) || '未知摄影师';
     const timelineLabel = getPhotoTimelineSectionLabel(meta, uploadTimelineSections);
     const adjustments = getAdjustmentForPhoto(meta);
@@ -3856,7 +3857,7 @@ function ProjectDetailInner({
       data-photo-id={getPhotoRecordId(meta) || undefined} tabIndex={-1}
       style={{ aspectRatio: galleryMode === 'grid' || searchKeywordTrimmed ? '1 / 1' : undefined, '--search-order': overallIndex % 8 }}>
       <div className="detail-photo">
-        <div style={{ position: 'relative' }}>
+        <PhotoTagPreview analysis={tagPreview} descriptionId={tagDescriptionId}>
           {isVideo ?
             <button
               type="button"
@@ -3865,8 +3866,6 @@ function ProjectDetailInner({
               draggable={!videoUnavailable}
               onDragStart={(e) => handlePhotoDragStart(e, overallIndex)}
               onDragEnd={handlePhotoDragEnd}
-              onMouseEnter={() => setHoveredPhotoIdx(overallIndex)}
-              onMouseLeave={() => setHoveredPhotoIdx(-1)}
               onClick={(e) => {
                 if (videoUploadState === 'processing') {
                   Toast.info('视频已上传，正在转码，完成后可观看');
@@ -3914,7 +3913,7 @@ function ProjectDetailInner({
             </button> :
 
             <button type="button" className="detail-photo-open"
-              aria-label={`${deleteMode ? '选择照片' : '打开照片'} ${photoName}`} aria-describedby={captionId}
+              aria-label={`${deleteMode ? '选择照片' : '打开照片'} ${photoName}`} aria-describedby={tagPreview ? `${captionId} ${tagDescriptionId}` : captionId}
               onClick={event => {
                 if (deleteMode) toggleSelect(overallIndex);
                 else openViewerAt(overallIndex, event.currentTarget.querySelector('img[data-original]')?.currentSrc || src);
@@ -3952,8 +3951,6 @@ function ProjectDetailInner({
                   }
                 } catch (err) {}
               }}
-              onMouseEnter={() => setHoveredPhotoIdx(overallIndex)}
-              onMouseLeave={() => setHoveredPhotoIdx(-1)}
               />
             </button>
 
@@ -3973,40 +3970,13 @@ function ProjectDetailInner({
               <span className="mamage-photo-checkmark" aria-hidden="true" />
             </label>
             }
-          {!isVideo && (hoveredPhotoIdx === overallIndex || semanticState.pending || semanticState.failed) && !deleteMode &&
-            <div className={`detail-tag-overlay${semanticState.pending ? ' is-analysis-pending' : ''}${semanticState.failed ? ' is-analysis-failed' : ''}`}>
-              {(() => {
-                const tags = semanticState.tags;
-                const hasTags = tags && tags.length > 0;
-                if (semanticState.pending || semanticState.failed || hasTags) {
-                  return (
-                    <div className="detail-tag-strip">
-                      {semanticState.pending &&
-                      <span className="detail-tag-chip detail-tag-chip--analysis">
-                          <span className="detail-analysis-dot" />
-                          分析中
-                        </span>
-                      }
-                      {semanticState.failed && !hasTags &&
-                      <span className="detail-tag-chip detail-tag-chip--failed">分析失败</span>
-                      }
-                    {tags.slice(0, 5).map((tag, i) =>
-                      <span key={i} className="detail-tag-chip">{tag}</span>
-                      )}
-                    </div>);
-
-                }
-                return <span className="detail-tag-empty">暂无标签</span>;
-              })()}
-            </div>
-            }
           <PhotoSelectionBadges photo={meta} aiLabel={!isVideo && showAILabels && photoAILabelMap[meta.id]}
             recommended={(photoTagsMap[meta.id] ?? readPhotoTags(meta.tags)).includes('推荐')} />
-        </div>
+        </PhotoTagPreview>
       </div>
     </div>);
 
-  }, [galleryCaptionId, title, handlePhotoDragStart, handlePhotoDragEnd, handleImageLoad, deleteMode, photoMetas, images, hoveredPhotoIdx, photoTagsMap, showAILabels, photoAILabelMap, selectedMap, toggleSelect, photographerCredit, openViewerAt, detailImageReadyMap, imageRatios, galleryMode, searchKeywordTrimmed, highlightedPhotoId, getPhotoSemanticState, getAdjustmentForPhoto, uploadTimelineSections]);
+  }, [galleryCaptionId, title, handlePhotoDragStart, handlePhotoDragEnd, handleImageLoad, deleteMode, photoMetas, images, photoTagsMap, showAILabels, photoAILabelMap, selectedMap, toggleSelect, photographerCredit, openViewerAt, detailImageReadyMap, imageRatios, galleryMode, searchKeywordTrimmed, highlightedPhotoId, getPhotoSemanticState, getAdjustmentForPhoto, uploadTimelineSections]);
 
   return (
     <div className="detail-page">

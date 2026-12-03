@@ -661,6 +661,37 @@ async function main() {
       await page.locator('.app-photo-search-card').first().waitFor();
       assert.equal(new URL(page.url()).searchParams.get('q'), 'speaker');
     },
+    async albumPhotoTagFocus(page) {
+      const items = [
+        {...photos[0], tags:['采访','校园','开幕','志愿者','横幅','会场']},
+        {...photos[1], tags:[], aiStatus:'running'},
+        {...photos[2], tags:[], aiStatus:'failed'},
+      ];
+      await page.route('**/api/projects/1?**', route => route.fulfill({json:{...album, images:items, count:3}}));
+      await page.goto(base + '/?projectId=1');
+      const cards = page.locator('.detail-photo-item');
+      const first = cards.first(), open = first.getByRole('button',{name:/打开照片/});
+      await open.waitFor();
+      await page.mouse.move(0,0);
+      assert.equal(await first.locator('.detail-tag-overlay').count(), 0);
+      await cards.nth(1).locator('.detail-tag-strip').getByText('分析中',{exact:true}).waitFor();
+      await cards.nth(2).locator('.detail-tag-strip').getByText('分析失败',{exact:true}).waitFor();
+      await open.focus();
+      await first.locator('.detail-tag-chip').first().waitFor({timeout:1500});
+      assert.deepEqual(await first.locator('.detail-tag-chip').allTextContents(), items[0].tags.slice(0,5));
+      const description = await open.evaluate(button => button.getAttribute('aria-describedby').split(/\s+/)
+        .map(id => document.getElementById(id)?.textContent).join(' '));
+      assert.match(description, /采访.*校园.*横幅/);
+      await open.hover();
+      await page.mouse.move(0,0);
+      await first.getByText('采访',{exact:true}).waitFor();
+      await open.press('Tab');
+      await first.locator('.detail-tag-overlay').waitFor({state:'detached'});
+      await open.hover();
+      await first.getByText('采访',{exact:true}).waitFor();
+      await page.mouse.move(0,0);
+      await first.locator('.detail-tag-overlay').waitFor({state:'detached'});
+    },
     async albumEntryRequests(page) {
       let lists = 0, details = 0, random = 0;
       let detail = { id:1, projectName:'直达相册', photos:photos.slice(0, 2) };

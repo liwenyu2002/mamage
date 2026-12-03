@@ -160,7 +160,7 @@ async function main() {
       assert.ok(await page.locator('.detail-photo-item .search-match-evidence').first().isVisible(), 'The reason for a match is visible on the photo');
       const albumPhoto = page.locator('.detail-photo-item').first().getByRole('button', {name:/打开照片/});
       const describedBy = await albumPhoto.getAttribute('aria-describedby');
-      assert.ok(describedBy && await page.evaluate(id => document.getElementById(id)?.textContent.includes('发言'), describedBy));
+      assert.ok(describedBy && await page.evaluate(ids => ids.split(/\s+/).some(id => document.getElementById(id)?.textContent.includes('发言')), describedBy));
       await page.getByRole('button', { name: '加载更多检索结果', exact: true }).click();
       await waitRequest(beforeAlbum, request => request.projectId === '9001' && request.page === '2');
       const albumFailure = page.locator('.detail-header--search-only').getByRole('alert');
