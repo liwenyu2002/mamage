@@ -1,9 +1,6 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
-const path = require('node:path'), babel = require('@babel/core');
-const code = babel.transformFileSync(path.join(__dirname, '../src/services/oidcLogin.js'), { presets: [require.resolve('@babel/preset-env')] }).code;
-const mod = { exports: {} }; new Function('module', 'exports', code)(mod, mod.exports);
-const { hasOidcHandoff, oidcLoginUrl, finishOidcLogin, autoStartOidcLogin } = mod.exports;
+const { hasOidcHandoff, oidcLoginUrl, finishOidcLogin, autoStartOidcLogin } = require('../src/services/oidcLogin.js');
 function fixture(hash = '#oidc_code=' + 'b'.repeat(43)) {
   const tokens = new Map([['mamage_jwt_token', 'old-user-token']]), changes = [], calls = [];
   const location = { pathname: '/login', search: '', origin: 'https://photos.example.edu', hash, replace: path => changes.push(path) };
@@ -20,6 +17,16 @@ test('OIDC handoff 复用与 IAM 相同的安全语义：先清旧身份与 hash
   assert.equal(f.calls[0].url, '/api/auth/oidc/session');
   assert.equal(f.calls[0].options.credentials, 'same-origin');
   assert.equal(JSON.parse(f.calls[0].options.body).code, 'b'.repeat(43));
+});
+test('signing in again releases the previous explicit logout hold only on success', async () => {
+  const ok = fixture();
+  ok.tokens.set('mamage_explicit_logout','1');
+  await finishOidcLogin(ok);
+  assert.equal(ok.tokens.has('mamage_explicit_logout'),false);
+  const failed = fixture('#oidc_error=OIDC_LOGIN_UNAVAILABLE');
+  failed.tokens.set('mamage_explicit_logout','1');
+  await finishOidcLogin(failed);
+  assert.equal(failed.tokens.get('mamage_explicit_logout'),'1');
 });
 test('非法/过期 handoff 与恶意回跳不会留下旧账号', async () => {
   for (const returnTo of ['https://evil.example', '//evil.example', '/api/users/me', 'javascript:alert(1)']) {

@@ -1,12 +1,6 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
-const path = require('node:path'), babel = require('@babel/core');
-const code = babel.transformFileSync(path.join(__dirname, '../src/services/iamLogin.js'), { presets: [require.resolve('@babel/preset-env')] }).code;
-const holdCode = babel.transformFileSync(path.join(__dirname, '../src/services/logoutHold.js'), { presets: [require.resolve('@babel/preset-env')] }).code;
-const hold = { exports: {} }; new Function('module', 'exports', holdCode)(hold, hold.exports);
-const mod = { exports: {} }; new Function('module', 'exports', 'require', code)(mod, mod.exports,
-  name => { if (name === './logoutHold') return hold.exports; throw Error('Unexpected dependency'); });
-const { hasIamHandoff, finishIamLogin, campusLoginUrl, autoStartCampusLogin } = mod.exports;
+const { hasIamHandoff, finishIamLogin, campusLoginUrl, autoStartCampusLogin } = require('../src/services/iamLogin.js');
 function fixture(hash = '#iam_code=' + 'a'.repeat(43)) {
   const tokens = new Map([['mamage_jwt_token', 'old-user-token']]), changes = [], calls = [];
   const location = { pathname: '/login', search: '', origin: 'https://photos.example.edu', hash, replace: path => changes.push(path) };

@@ -1,3 +1,4 @@
+import { redeemLoginCode } from './loginSession.js';
 // OIDC（Keycloak）登录的前端交接：与 iamLogin 同构，但回调 fragment 与 session 接口独立，
 // 避免和芯盾校园登录的临时码互相覆盖。
 export function hasOidcHandoff(location) {
@@ -29,17 +30,9 @@ export async function finishOidcLogin({ location = window.location, history = wi
   try {
     storage.removeItem('mamage_jwt_token');
     if (!match) return { failed: true };
-    const code = decodeURIComponent(match[1]);
-    if (!/^[\w-]{43}$/.test(code)) throw Error('Invalid handoff');
-    const response = await request('/api/auth/oidc/session', { method: 'POST', credentials: 'same-origin',
-      headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ code }) });
-    const result = await response.json();
-    if (!response.ok || typeof result.token !== 'string' || !result.token) throw Error('Login unavailable');
-    const target = new URL(result.returnTo || '/', location.origin);
-    if (target.origin !== location.origin || target.pathname.startsWith('/api/')) throw Error('Invalid destination');
-    storage.setItem('mamage_jwt_token', result.token);
-    if (target.pathname + target.search !== location.pathname + location.search) location.replace(target.pathname + target.search);
-    return { token: result.token };
+    const session = await redeemLoginCode(match[1], '/api/auth/oidc/session', {location, storage, request});
+    if (session.returnTo !== location.pathname + location.search) location.replace(session.returnTo);
+    return { token: session.token };
   } catch {
     history.replaceState({}, '', location.pathname + location.search + '#oidc_error=OIDC_LOGIN_UNAVAILABLE');
     return { failed: true };
