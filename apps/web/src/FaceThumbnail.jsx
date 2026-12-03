@@ -1,4 +1,5 @@
 import React from 'react';
+import { Image } from 'lucide-react';
 import { Typography } from './ui';
 import useFocusAfterRender from './ui/useFocusAfterRender';
 import './FaceThumbnail.css';
@@ -21,20 +22,28 @@ export default function FaceThumbnail({ face, emptyText = '无图' }) {
   </span>;
 }
 
-export function SplitFaceButton({ face, selected = false, mode, badge, disabled, onToggle }) {
+export function SplitFaceButton({ face, selected = false, mode, badge, disabled, onToggle, onInspect }) {
   const title = face.photoTitle || `照片 ${face.photoId}`;
   const score = mode === 'move' && face.scoreSeed != null ? ` · 与种子相似度 ${face.scoreSeed}` : '';
   const variant = mode === 'move' ? ' is-move' : mode === 'seed' && selected ? ' is-selected' : '';
-  return <button type="button" className={`person-split-chip${variant}`}
-    data-split-face={face.faceId} title={title + score} aria-label={title + score} aria-description={badge || undefined} aria-pressed={selected} disabled={disabled}
-    onClick={event => { event.stopPropagation(); onToggle(face.faceId, event); }}>
-    <FaceThumbnail face={face} />
-    {mode === 'seed' && selected && <span className="person-split-chip-check" aria-hidden="true">✓</span>}
-    {badge && <span className={`person-split-chip-badge${badge === '拿不准' ? ' is-undecided' : ''}`}>{badge}</span>}
-  </button>;
+  const evidenceLabel = `查看来源照片：${title}`;
+  return <div className="face-review-tile">
+    <button type="button" className={`person-split-chip${variant}`}
+      data-split-face={face.faceId} title={title + score} aria-label={title + score} aria-description={badge || undefined} aria-pressed={selected} disabled={disabled}
+      onClick={event => { event.stopPropagation(); onToggle(face.faceId, event); }}>
+      <FaceThumbnail face={face} />
+      {mode === 'seed' && selected && <span className="person-split-chip-check" aria-hidden="true">✓</span>}
+      {badge && <span className={`person-split-chip-badge${badge === '拿不准' ? ' is-undecided' : ''}`}>{badge}</span>}
+    </button>
+    {onInspect && face.thumbUrl && <button type="button" className="face-review-evidence-button"
+      title={evidenceLabel} aria-label={evidenceLabel} aria-haspopup="dialog" disabled={disabled}
+      onClick={() => onInspect(face)}>
+      <Image size={15} aria-hidden="true" />
+    </button>}
+  </div>;
 }
 
-export function FaceSplitGroups({ selection, seeds, personName, disabled, onToggle }) {
+export function FaceSplitGroups({ selection, seeds, personName, outsidePreview, disabled, onToggle, onInspect }) {
   const root = React.useRef(null);
   const focusAfterRender = useFocusAfterRender();
   const {moveList, keepList, adjusted, undecided} = selection;
@@ -51,19 +60,23 @@ export function FaceSplitGroups({ selection, seeds, personName, disabled, onTogg
     return !moved && undecided.has(id) ? '拿不准' : undefined;
   }
 
-  function group(faces, title, moved) {
-    return <div className="person-split-group" role="group" aria-label={title}>
-      <div className="person-split-group-title">{title}（{faces.length}）</div>
+  function group(faces, title, moved, retained = 0) {
+    return <div className={`person-split-group${moved ? ' face-review-group--move' : ''}`} role="group" aria-label={title}>
+      <div className="person-split-group-title"><span>{title}</span><span>{faces.length + retained} 张</span></div>
       <div className="person-split-grid">{faces.map(face => <SplitFaceButton key={face.faceId} face={face}
         mode={moved ? 'move' : 'keep'} selected={moved} badge={badge(String(face.faceId), moved)}
-        onToggle={toggle} disabled={disabled} />)}
+        onToggle={toggle} onInspect={onInspect} disabled={disabled} />)}
         {moved && !faces.length && <Typography.Text type="tertiary">没有要拆出的脸</Typography.Text>}
       </div>
+      {retained > 0 && <div className="face-review-muted face-review-retained">另 {retained} 张未列出</div>}
     </div>;
   }
 
   return <div className="person-split-groups" ref={root}>
-    {group(moveList, '拆出成新人物', true)}
-    {group(keepList, '保留给「' + personName + '」', false)}
+    {group(moveList, '拆到新人物', true)}
+    {group([
+      ...keepList.filter(face => undecided.has(String(face.faceId))),
+      ...keepList.filter(face => !undecided.has(String(face.faceId)))
+    ], `保留给${personName}`, false, outsidePreview)}
   </div>;
 }

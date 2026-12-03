@@ -84,6 +84,7 @@ import { PHOTO_DRAG_TYPE, hasDragType, isExternalFileDrag, readDraggedPhotos, wr
 import FindMeModal from './FindMeModal';
 import { faceSplitSelection } from './utils/faceSplitSelection';
 import FaceThumbnail, { FaceSplitGroups, SplitFaceButton } from './FaceThumbnail';
+import PersonFaceReview from './PersonFaceReview';
 import useFocusAfterRender from './ui/useFocusAfterRender';
 import { thumbnailRegion } from '../../server/lib/editor_shared/faceAvatarRegion.mjs';
 import FacePersonMerge, { FaceLabelChoice } from './FacePersonMerge';
@@ -659,6 +660,7 @@ function ProjectDetailInner({
   const [faceSplitConfirming, setFaceSplitConfirming] = React.useState(false);
   const faceSplitSubmittingRef = React.useRef(false);
   const faceSplitConfirmRef = React.useRef(null);
+  const faceSplitPreviewActionsRef = React.useRef(null);
   const faceSplitResumeRef = React.useRef(null);
   const faceSplitGridRef = React.useRef(null);
   const focusAfterSplitRead = useFocusAfterRender();
@@ -2855,14 +2857,15 @@ function ProjectDetailInner({
       if (faceSplitRequestRef.current === splitRequest) resetFaceSplitState();
     } catch (err) {
       console.error('splitPerson failed', err);
-      setFaceSplitError(err?.message || '拆分失败，请重试');
+      setFaceSplitError(err?.userMessage || err?.message || '拆分失败，请重试');
+      focusAfterSplitRead(() => faceSplitPreviewActionsRef.current?.querySelector('.face-review-confirm-opener'));
     } finally {
       faceSplitSubmittingRef.current = false;
       setFaceSplitSubmitting(null);
       setFaceSplitConfirming(false);
     }
   }, [facePersonData, splitSelection, faceSplitNewName, faceSplitConfirming, faceSplitSeedIds, faceSplitFaces,
-    faceSplitNextPage, resetFaceSplitState, startFaceSplit, invalidateViewerFaces, openFacePersonModal]);
+    faceSplitNextPage, resetFaceSplitState, startFaceSplit, invalidateViewerFaces, openFacePersonModal, focusAfterSplitRead]);
 
   const handleFacePersonsMerged = React.useCallback((result, profileRequest) => {
     invalidateViewerFaces();
@@ -4620,14 +4623,16 @@ function ProjectDetailInner({
                 bbox_unit: source.unit, image_width: source.imageWidth || natural?.width, image_height: source.imageHeight || natural?.height })
               : null;
 
+            const referenceFace = {
+              avatarDataUrl: facePersonData.avatarDataUrl, thumbUrl: heroPhoto?.thumbUrl || heroPhoto?.url,
+              photoTitle: facePersonData.displayName, thumbnailRegion: region,
+            };
+
             return (
               <div className="person-sheet">
-                  <div className="person-sheet-hero">
+                  {!faceSplitMode && <div className="person-sheet-hero">
                     <div className="person-sheet-avatar">
-                      <FaceThumbnail key={facePersonData.faceId || facePersonData.personId} emptyText="无头像" face={{
-                        avatarDataUrl: facePersonData.avatarDataUrl, thumbUrl: heroPhoto?.thumbUrl || heroPhoto?.url,
-                        photoTitle: facePersonData.displayName, thumbnailRegion: region,
-                      }} />
+                      <FaceThumbnail key={facePersonData.faceId || facePersonData.personId} emptyText="无头像" face={referenceFace} />
                     </div>
                     <div className="person-sheet-meta">
                       <div className="person-sheet-name-row">
@@ -4662,7 +4667,7 @@ function ProjectDetailInner({
                         style={{ flex: 1 }} />
                       
                         <Button
-                        theme="solid"
+                        theme="light"
                         type="primary"
                         onClick={() => saveFacePersonName()}
                         loading={facePersonSaving}
@@ -4676,9 +4681,9 @@ function ProjectDetailInner({
                     <Text type="tertiary" size="small">你没有人物档案维护权限</Text> :
                     null}
                     </div>
-                  </div>
+                  </div>}
 
-                  {faceLabelChoices?.length > 0 && <FaceLabelChoice
+                  {!faceSplitMode && faceLabelChoices?.length > 0 && <FaceLabelChoice
                     key={`${facePersonData.faceId}-${facePersonNameConflict?.name || ''}`}
                     name={facePersonNameConflict?.name} candidates={faceLabelChoices} saving={facePersonSaving}
                     error={facePersonNameConflict?.candidates ? facePersonError : ''}
@@ -4698,23 +4703,18 @@ function ProjectDetailInner({
                 null}
 
                   {faceSplitMode === 'select' ?
-                <div className="person-split">
-                      <div className="person-split-head">
-                        <div className="person-split-title">系统认错人了？</div>
-                        <div className="person-split-sub">
-                          点选不属于「{facePersonData.displayName || `人物#${facePersonData.personId}`}」的脸（可多选），预览中会建议本人物下相似的人脸一起拆出，由你确认后保存
-                        </div>
-                      </div>
+                <PersonFaceReview stage="select" name={facePersonData.displayName} referenceFace={referenceFace}>
+                    {inspect => <>
                       {faceSplitError ?
-                  <div className="person-split-error"><Text type="danger">{faceSplitError}</Text></div> :
+                  <div className="person-split-error" role="alert"><Text type="danger">{faceSplitError}</Text></div> :
                   null}
                       {faceSplitLoading ?
                   <div className="person-split-loading"><Text type="tertiary">正在整理该人物的人脸…</Text></div> :
 
                   <>
-                          <div className="person-split-grid" ref={faceSplitGridRef}>
+                          <div className={faceSplitFaces.length ? "person-split-grid face-review-select-grid" : "person-split-grid"} ref={faceSplitGridRef}>
                             {faceSplitFaces.map(face => <SplitFaceButton key={face.faceId} face={face} mode="seed"
-                              selected={faceSplitSeedIds.has(String(face.faceId))} onToggle={toggleFaceSplitSeed} disabled={faceSplitPreviewing} />)}
+                              selected={faceSplitSeedIds.has(String(face.faceId))} onToggle={toggleFaceSplitSeed} onInspect={inspect} disabled={faceSplitPreviewing} />)}
                             {!faceSplitFaces.length && (faceSplitError
                               ? <Button size="small" onClick={() => startFaceSplit(faceSplitResumeRef.current)}>重新读取人脸</Button>
                               : <Text type="tertiary">该人物暂无人脸数据</Text>)}
@@ -4729,13 +4729,13 @@ function ProjectDetailInner({
                         </>
                   }
                       <div className="person-split-actions">
-                        <Text type="tertiary" size="small">已选 {faceSplitSeedIds.size} 张</Text>
+                        <span className="face-review-muted" role="status">已选 {faceSplitSeedIds.size} 张</span>
                         <div className="person-split-actions-btns">
                           <Button size="small" theme="borderless" onClick={resetFaceSplitState}>取消</Button>
                           <Button
                         size="small"
                         theme="solid"
-                        type="warning"
+                        type="primary"
                         disabled={!faceSplitSeedIds.size || faceSplitLoadingMore}
                         loading={faceSplitPreviewing}
                         onClick={runFaceSplitPreview}>
@@ -4744,25 +4744,21 @@ function ProjectDetailInner({
                           </Button>
                         </div>
                       </div>
-                    </div> :
+                    </>}
+                  </PersonFaceReview> :
                 null}
 
                   {faceSplitMode === 'preview' && splitSelection ? (() => {
                   const {moveList, totalFaces, visibleTotal} = splitSelection;
                   return (
-                    <div className="person-split">
-                        <div className="person-split-head">
-                          <div className="person-split-title">拆分预览</div>
-                          <div className="person-split-sub">
-                            {visibleTotal > totalFaces && <div>本次预览 {totalFaces} 张，另有 {visibleTotal - totalFaces} 张保留原归属。</div>}
-                            拆出 {moveList.length} 张 · 保留 {Math.max(0, totalFaces - moveList.length)} 张 · 点头像可调整分组
-                          </div>
-                        </div>
+                    <PersonFaceReview stage="preview" name={facePersonData.displayName} referenceFace={referenceFace}>
+                      {inspect => <>
                         {faceSplitError ?
-                      <div className="person-split-error"><Text type="danger">{faceSplitError}</Text></div> :
+                      <div className="person-split-error" role="alert"><Text type="danger">{faceSplitError}</Text></div> :
                       null}
                         <FaceSplitGroups selection={splitSelection} seeds={faceSplitSeedIds}
-                          personName={facePersonData.displayName || `人物#${facePersonData.personId}`}
+                          personName={facePersonData.displayName}
+                          outsidePreview={Math.max(0, visibleTotal - totalFaces)} onInspect={inspect}
                           disabled={faceSplitConfirming || Boolean(faceSplitSubmitting)} onToggle={toggleFaceSplitMove} />
                         <div className="person-split-name">
                           <Input
@@ -4780,22 +4776,25 @@ function ProjectDetailInner({
                             <p id="person-split-confirm-description">从「{facePersonData.displayName || `人物#${facePersonData.personId}`}」拆出 {moveList.length} 张脸到{faceSplitNewName.trim() ? `「${faceSplitNewName.trim()}」` : '新人物'}，原人物保留 {Math.max(0, visibleTotal - moveList.length)} 张。不会删除照片。</p>
                             <div className="person-split-actions-btns">
                               <Button size="small" theme="borderless" disabled={Boolean(faceSplitSubmitting)}
-                          onClick={() => setFaceSplitConfirming(false)}>返回检查</Button>
-                              {visibleTotal - moveList.length > 1 && <Button size="small" theme="light" type="danger"
+                          onClick={() => {
+                            focusAfterSplitRead(() => faceSplitPreviewActionsRef.current?.querySelector('.face-review-confirm-opener'));
+                            setFaceSplitConfirming(false);
+                          }}>返回检查</Button>
+                              {visibleTotal - moveList.length > 1 && <Button size="small" theme="light"
                                 disabled={faceSplitSubmitting === 'save'} loading={faceSplitSubmitting === 'continue'}
                                 onClick={() => confirmFaceSplit(true)}>保存并继续核对</Button>}
                               <Button size="small" theme="solid" type="danger" disabled={faceSplitSubmitting === 'continue'}
                                 loading={faceSplitSubmitting === 'save'} onClick={() => confirmFaceSplit()}>确认并保存</Button>
                             </div>
                           </div> :
-                      <div className="person-split-actions">
-                          <Text type="tertiary" size="small">手选参考和手动移入的脸会作为新人物的识别参考。</Text>
+                      <div className="person-split-actions face-review-preview-actions" ref={faceSplitPreviewActionsRef}>
                           <div className="person-split-actions-btns">
                             <Button size="small" theme="borderless" onClick={() => setFaceSplitMode('select')}>返回重选</Button>
                             <Button
                             size="small"
                             theme="solid"
-                            type="danger"
+                            type="primary"
+                            className="face-review-confirm-opener"
                             disabled={!moveList.length}
                             onClick={() => confirmFaceSplit()}>
                             
@@ -4803,7 +4802,8 @@ function ProjectDetailInner({
                             </Button>
                           </div>
                         </div>}
-                      </div>);
+                      </>}
+                    </PersonFaceReview>);
 
                 })() : null}
 
