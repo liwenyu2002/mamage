@@ -64,7 +64,10 @@ function fixture({role='editor',collegeAdmin=false,shared=false,readShare=false,
     photosDao:require('../lib/queries/photos'), projectsDao:require('../lib/queries/projects')};
   vm.runInNewContext(source.slice(source.indexOf("router.param('id'"),source.indexOf('const AI_SEARCH_RATE_WINDOW_MS')),globals);
   vm.runInNewContext(source.slice(source.indexOf("router.patch('/:id'"),source.indexOf('module.exports = router;')),globals);app.use('/photos',router);
-  vm.runInNewContext(source.slice(source.indexOf("router.post('/assign-section'"),source.indexOf('// POST /api/photos/group-rescue')),globals);
+  const assignStart = source.indexOf("router.post('/assign-section'");
+  const assignEnd = source.indexOf('\n});', assignStart);
+  assert.ok(assignStart >= 0 && assignEnd > assignStart, 'Expected the section assignment route');
+  vm.runInNewContext(source.slice(assignStart, assignEnd + 4), globals);
   const albums=express.Router(),albumSource=fs.readFileSync(require.resolve('../routes/projects'),'utf8');
   const albumGlobals={...globals,router:albums,parseMeta:value=>value||{},parseTags:value=>value||[],normalizeTagsInput:value=>value,
     photoOwnerFilter:require('../lib/access_policy').photoOwnerFilter,
