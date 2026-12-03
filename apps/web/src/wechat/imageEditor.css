@@ -1,27 +1,12 @@
 /* 图片编辑弹层样式。类名统一 .wie- 前缀，自包含。
    视觉基调随站内其它弹层：黑白玻璃、无彩色点缀，主按钮用 linear-gradient(135deg,#2f2f2f,#101010)。 */
 
-.wie-mask {
-  position: fixed;
-  inset: 0;
-  z-index: 3600;
-  background: rgba(0, 0, 0, 0.55);
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  padding: 20px;
-  box-sizing: border-box;
-}
+.wie-panel::backdrop { background: rgba(0, 0, 0, 0.55); }
 
 .wie-panel {
   width: min(720px, 96vw);
   max-height: 92vh;
-  background: #fff;
-  border-radius: 16px;
   box-shadow: 0 24px 64px rgba(0, 0, 0, 0.4);
-  display: flex;
-  flex-direction: column;
-  overflow: hidden;
 }
 
 /* ---- 头部 ---- */

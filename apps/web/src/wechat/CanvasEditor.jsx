@@ -1,3 +1,4 @@
+import { hasOpenModal, isComposingKey } from '../utils/keyboard';
 // 公众号排版器 v3 画布编辑组件。契约：
 // /private/tmp/claude-501/-Users-liwenyu/f413e1a5-8f0f-436d-b775-8c9faffa99f1/scratchpad/canvas-editor-contracts.md
 // 约束：本文件对 doc 的所有结构性修改一律通过 onChange(nextDoc[, opts]) 交给调用方，自身不持有 doc 状态、
@@ -1448,7 +1449,7 @@ function CanvasEditor({
     const onKeyDown = (e) => {
       const t = e.target;
       if (t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.isContentEditable)) return;
-      if (document.querySelector('.semi-modal')) return;
+      if (e.defaultPrevented || isComposingKey(e) || hasOpenModal()) return;
       const key = String(e.key || '').toLowerCase();
       if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && key === 'a') {
         if (!list.length) return;

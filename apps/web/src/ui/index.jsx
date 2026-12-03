@@ -629,7 +629,7 @@ function Modal({
   React.useEffect(() => {
     if (!visible || typeof document === 'undefined') return undefined;
     const onKey = (e) => {
-      if (e.key !== 'Escape' || e.isComposing || e.defaultPrevented) return;
+      if (e.key !== 'Escape' || e.isComposing || e.defaultPrevented || document.querySelector('dialog:modal')) return;
       let topMask, topLayer = -Infinity;
       for (const mask of document.querySelectorAll('.mamage-modal-mask')) {
         const layer = Number.parseInt(getComputedStyle(mask).zIndex, 10) || 0;

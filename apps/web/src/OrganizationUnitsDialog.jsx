@@ -1,5 +1,5 @@
 import React from 'react';
-import { createPortal } from 'react-dom';
+import NativeDialog from './ui/NativeDialog';
 import { Pencil, Plus, X } from 'lucide-react';
 import { Button, Input } from './ui';
 import { request } from './services/request';
@@ -21,11 +21,6 @@ export default function OrganizationUnitsDialog({ college, units, onClose, onSav
   const name = draft?.name.trim().normalize('NFC') || '';
   const isNew = draftId === null;
 
-  React.useLayoutEffect(() => {
-    const node = dialog.current;
-    node.showModal();
-    return () => node.close();
-  }, []);
   React.useLayoutEffect(() => {
     if (draftId !== undefined) dialog.current.querySelector('input')?.focus();
     else if (focusBack.current) {
@@ -80,8 +75,8 @@ export default function OrganizationUnitsDialog({ college, units, onClose, onSav
     {error && <p id={errorId} role="alert" className="user-access-error">{error}</p>}
   </form>;
 
-  return createPortal(<dialog ref={dialog} className="user-access-dialog unit-management-dialog" data-glass="readable" aria-labelledby={headingId}
-    onCancel={event => { event.preventDefault(); if (!lock.current) { if (draft) cancel(); else onClose(); } }}>
+  return <NativeDialog dialogRef={dialog} className="user-access-dialog unit-management-dialog" data-glass="readable" aria-labelledby={headingId}
+    onDismiss={() => { if (!lock.current) { if (draft) cancel(); else onClose(); } }}>
     <div className="unit-management-content">
       <header className="user-access-editor-head">
         <div><h3 id={headingId}>组织管理</h3><small>{college.name}</small></div>
@@ -107,5 +102,5 @@ export default function OrganizationUnitsDialog({ college, units, onClose, onSav
         </ul>
       </div>
     </div>
-  </dialog>, document.body);
+  </NativeDialog>;
 }

@@ -2397,6 +2397,59 @@ async function main() {
       if (mobileStation) assert.ok(mobileMenu.x + mobileMenu.width <= mobileStation.x, 'the menu clears the transfer station');
       await page.screenshot({ caret: 'initial', path: path.join(screenshotDir, 'wechat-publish-rail-mobile.png') });
     },
+    async layoutDialogShortcuts(page) {
+      await page.route('**/api/wechat-style/import-article', route => route.fulfill({json:{
+        title:'校园采访手记', author:'校报编辑部', blocks:[
+          '<h2>把开场白留给学生</h2>',
+          '<p>操场边的长椅成了临时采访席。摄影组收好三脚架，记录组把刚才没听清的问题又问了一遍。</p>',
+          '<p>“最想让大家记住哪个瞬间？”录音笔放到两人中间，刚才一直忙着拍照的同学先开了口。</p>',
+        ], imageCount:0,
+      }}));
+      await page.goto(base + '/function/wechat-composer');
+      const blocks = page.locator('.cve-block');
+      await blocks.first().waitFor();
+      const before = await blocks.count();
+      assert.ok(before >= 2);
+      const input = page.getByPlaceholder('粘贴公众号推文链接…');
+      await input.fill('https://mp.weixin.qq.com/s/example');
+      await input.press('Enter');
+      const preview = page.locator('.wxc-ipv-panel');
+      await preview.waitFor();
+      const close = preview.getByRole('button', {name:'关闭', exact:true});
+      await close.focus();
+      await page.keyboard.press('Control+a');
+      await page.keyboard.press('Backspace');
+      assert.equal(await blocks.count(), before, 'selection and deletion in an import dialog must leave the underlying draft intact');
+      await page.keyboard.press('Control+s');
+      assert.equal(await page.locator('.mamage-modal-mask').count(), 0, 'background save stays closed');
+      assert.equal(await preview.getAttribute('aria-label'), '推文导入预览');
+      const first = preview.getByRole('checkbox', {name:'把开场白留给学生', exact:true});
+      await first.press('Space');
+      assert.equal(await first.isChecked(), false);
+      await first.press('Space');
+      assert.equal(await first.isChecked(), true);
+      await first.press('Enter');
+      const edited = preview.locator('[contenteditable="true"]');
+      await edited.fill('第一段已校对。');
+      await edited.press('Escape');
+      await preview.getByText('第一段已校对。', {exact:true}).waitFor();
+      assert.equal(await preview.isVisible(), true);
+      const revised = preview.getByRole('checkbox', {name:'第一段已校对。', exact:true});
+      assert.equal(await revised.evaluate(el => el === document.activeElement), true);
+      assert.equal(await revised.evaluate(el => el.dispatchEvent(new KeyboardEvent('keydown',
+        {key:'Escape', isComposing:true, bubbles:true, cancelable:true}))), false);
+      await page.setViewportSize({width:390, height:844});
+      await preview.screenshot({path:path.join(screenshotDir, 'wechat-import-review-390.png')});
+      for (const button of await preview.getByRole('button').all()) {
+        const box = await button.boundingBox();
+        assert.ok(box && box.x >= 0 && box.x + box.width <= 390 && box.y >= 0 && box.y + box.height <= 844);
+      }
+      await page.setViewportSize({width:1440, height:900});
+      assert.ok(await preview.isVisible());
+      await close.press('Escape');
+      await preview.waitFor({state:'hidden'});
+      assert.equal(await input.evaluate(el => document.activeElement === el), true);
+    },
     async articlePreviewDisclosure(page) {
       await page.emulateMedia({ reducedMotion: 'no-preference' });
       await page.goto(base + '/function/wechat-composer');
@@ -2481,9 +2534,11 @@ async function main() {
       await details.getByRole('button', { name: '裁剪大图封面', exact: true }).click();
       const crop = page.locator('.wie-panel');
       await crop.getByRole('button', { name: '应用', exact: true }).waitFor();
+      assert.ok(await crop.evaluate(el => el.matches(':modal') && el.contains(document.activeElement)));
       await page.keyboard.press('Escape');
       await crop.waitFor({ state: 'hidden' });
       assert.equal(await toggle.getAttribute('aria-expanded'), 'true', 'Escape only dismisses the cover cropper');
+      assert.equal(await details.getByRole('button', {name:'裁剪大图封面', exact:true}).evaluate(el => el === document.activeElement), true);
       await details.getByRole('button', { name: '裁剪大图封面', exact: true }).click();
       await crop.getByRole('button', { name: '应用', exact: true }).click();
       await crop.waitFor({ state: 'hidden' });
@@ -2647,7 +2702,7 @@ async function main() {
         localStorage.setItem('mamage.aiNewsWriter.draft.v2:7:1', JSON.stringify({ activeChannelKey: 'wechat_article',
           selectedChannels: ['wechat_article'], channelContent: { wechat_article: { title: '访谈样稿', markdownText } } }));
       });
-      if (['articlePreviewDisclosure', 'composerToolRail'].includes(name)) await context.addInitScript(testCase => {
+      if (['articlePreviewDisclosure', 'composerToolRail', 'layoutDialogShortcuts'].includes(name)) await context.addInitScript(testCase => {
         const styled = { title: '香山研学：在红叶与古建间上一堂行走的课', themeKey: 'minimal',
           meta: { wxName: '学院公众号', author: '通讯员', publishTime: '', coverBig: '/api/image/test.jpg?wide' },
           doc: [{ uid: 'header-image', kind: 'styled', type: 'imageCard', src: '/api/image/test.jpg?header', caption: '' },

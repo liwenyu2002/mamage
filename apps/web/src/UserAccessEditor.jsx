@@ -1,5 +1,5 @@
 import React from 'react';
-import { createPortal } from 'react-dom';
+import NativeDialog from './ui/NativeDialog';
 import { Check, ChevronDown, X } from 'lucide-react';
 import { Button } from './ui';
 import { request } from './services/request';
@@ -20,7 +20,6 @@ const initialAccess = user => ({
 });
 
 export default function UserAccessEditor({ user, units, onClose, onSaved, onReload }) {
-  const dialog = React.useRef(null);
   const headingId = React.useId();
   const [original] = React.useState(() => initialAccess(user));
   const [draft, setDraft] = React.useState(original);
@@ -39,11 +38,6 @@ export default function UserAccessEditor({ user, units, onClose, onSaved, onRelo
   const inactiveUnits = original.memberships.filter(member => !units.some(unit => Number(unit.id) === member.unitId));
   const disabled = saving || stale || decision === 'discard';
 
-  React.useLayoutEffect(() => {
-    const node = dialog.current;
-    node.showModal();
-    return () => node.close();
-  }, []);
 
   const update = next => {
     setDraft(next);
@@ -78,8 +72,8 @@ export default function UserAccessEditor({ user, units, onClose, onSaved, onRelo
     } finally { setSaving(false); }
   };
 
-  return createPortal(<dialog className="user-access-dialog" data-glass="readable" ref={dialog} aria-labelledby={headingId}
-    onCancel={event => { event.preventDefault(); close(); }}>
+  return <NativeDialog className="user-access-dialog" data-glass="readable" aria-labelledby={headingId}
+    onDismiss={close}>
     <form className="user-access-editor" onSubmit={event => { event.preventDefault(); save(); }} aria-busy={saving}>
       <header className="user-access-editor-head">
         <div>
@@ -157,5 +151,5 @@ export default function UserAccessEditor({ user, units, onClose, onSaved, onRelo
         </div>
       </footer>
     </form>
-  </dialog>, document.body);
+  </NativeDialog>;
 }

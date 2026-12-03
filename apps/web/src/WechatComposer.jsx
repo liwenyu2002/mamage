@@ -1,3 +1,4 @@
+import { hasOpenModal, isComposingKey } from './utils/keyboard';
 import ComposerCardAction from './wechat/ComposerCardAction';
 import { workspaceHeaders } from './utils/workspaceHeaders.mjs';
 import { changedCreationReceipt, createClientRequestId } from './utils/clientRequestId';
@@ -373,14 +374,14 @@ function WechatComposer({ currentUser, workspaceId, initialArticle = null, activ
   // （画布不拦截，父级统一处理；输入场景交还浏览器原生撤销）。saveOpen/view 用 ref 读最新值避免闭包过期。
   React.useEffect(() => {
     const onKey = (e) => {
-      if (!active) return;
+      if (!active || e.defaultPrevented || isComposingKey(e)) return;
       const mod = e.metaKey || e.ctrlKey;
       if (mod && e.key.toLowerCase() === 's') {
         e.preventDefault();
-        if (viewRef.current === 'editor' && saveOpenRef.current) saveOpenRef.current();
+        if (!hasOpenModal() && viewRef.current === 'editor') saveOpenRef.current?.();
         return;
       }
-      if (!mod || e.key.toLowerCase() !== 'z') return;
+      if (!mod || e.key.toLowerCase() !== 'z' || hasOpenModal()) return;
       const t = e.target;
       const typing = t && (t.isContentEditable || t.tagName === 'INPUT' || t.tagName === 'TEXTAREA');
       if (typing) return;
@@ -583,7 +584,9 @@ function WechatComposer({ currentUser, workspaceId, initialArticle = null, activ
   // 窄屏样式抽屉是最上层 fixed 面板：支持 Esc 关闭，避免只能靠“应用样式”才能退出。
   React.useEffect(() => {
     if (!libraryOpen) return undefined;
-    const onKeyDown = event => { if (event.key === 'Escape') setLibraryOpen(false); };
+    const onKeyDown = event => {
+      if (event.key === 'Escape' && !event.defaultPrevented && !isComposingKey(event) && !hasOpenModal()) setLibraryOpen(false);
+    };
     document.addEventListener('keydown', onKeyDown);
     return () => document.removeEventListener('keydown', onKeyDown);
   }, [libraryOpen]);
@@ -1619,7 +1622,7 @@ function WechatComposer({ currentUser, workspaceId, initialArticle = null, activ
                 onChange={(e) => setReproduceUrl(e.target.value)}
                 placeholder="粘贴公众号推文链接…"
                 onKeyDown={(e) => {
-                  if (e.key === 'Enter' && !importing) {
+                  if (e.key === 'Enter' && !importing && !isComposingKey(e)) {
                     e.preventDefault();
                     handleImportArticle();
                   }
@@ -1817,7 +1820,6 @@ function WechatComposer({ currentUser, workspaceId, initialArticle = null, activ
       <ImageEditorModal
         visible={!!imgEditTarget}
         src={imgEditTarget ? imgEditTarget.src : ''}
-        zIndex={imgEditTarget?.cover ? 10010 : undefined}
         onCancel={() => setImgEditTarget(null)}
         onApply={applyImageEdit}
       />

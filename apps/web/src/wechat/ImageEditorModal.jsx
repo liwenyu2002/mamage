@@ -1,5 +1,4 @@
 // 图片编辑弹层：裁切/旋转/翻转/比例/滤镜，纯 Canvas 实现，输出编辑后图片的 data URL。
-// 结构参照 ImportPreviewModal.jsx（createPortal 全屏弹层 + 遮罩不关/Esc 关），零 npm 新依赖。
 //
 // 坐标系与导出管线（务必先读这段再改逻辑）：
 // 1) crop={x,y,w,h} 用 [0,1] 相对量存储，相对"oriented 包围盒"——原图按 rotation 转正后的包围盒：
@@ -16,7 +15,7 @@
 // 6) 跨域：<img crossOrigin="anonymous">；toDataURL 若抛 SecurityError（无 CORS 授权，如 mmbiz 图）
 //    在弹层内示错，不静默失败、不外抛、不自动 onCancel。
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { createPortal } from 'react-dom';
+import NativeDialog from '../ui/NativeDialog';
 import './imageEditor.css';
 
 const STAGE_MAX_W = 560;
@@ -290,7 +289,7 @@ function CropOverlay({ stageRef, displayW, displayH, crop, ratioValue, onCropCha
   );
 }
 
-function ImageEditorModal({ visible, src, onCancel, onApply, zIndex }) {
+function ImageEditorModal({ visible, src, onCancel, onApply }) {
   const [loadStatus, setLoadStatus] = useState('loading'); // loading | ready | error
   const [loadErrorMsg, setLoadErrorMsg] = useState('');
   const [imgSize, setImgSize] = useState({ w: 0, h: 0 });
@@ -331,15 +330,6 @@ function ImageEditorModal({ visible, src, onCancel, onApply, zIndex }) {
       }
     }
   }, [visible, src]);
-
-  useEffect(() => {
-    if (!visible) return undefined;
-    function onKeyDown(e) {
-      if (e.key === 'Escape') onCancel();
-    }
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [visible, onCancel]);
 
   const orientedW = rotation % 180 === 0 ? imgSize.w : imgSize.h;
   const orientedH = rotation % 180 === 0 ? imgSize.h : imgSize.w;
@@ -491,9 +481,8 @@ function ImageEditorModal({ visible, src, onCancel, onApply, zIndex }) {
     filter: cssFilterString(filters),
   };
 
-  return createPortal(
-    <div className="wie-mask" style={zIndex ? { zIndex } : undefined}>
-      <div className="wie-panel" role="dialog" aria-modal="true">
+  return (
+      <NativeDialog className="wxc-editor-dialog wie-panel" aria-label="图片编辑" onDismiss={onCancel}>
         <div className="wie-header">
           <div className="wie-title">图片编辑</div>
           <button type="button" className="wie-close" onClick={onCancel} aria-label="关闭">×</button>
@@ -631,9 +620,7 @@ function ImageEditorModal({ visible, src, onCancel, onApply, zIndex }) {
           <button type="button" className="wie-btn2 wie-btn2-ghost" onClick={handleResetAll} disabled={loadStatus !== 'ready'}>重置全部</button>
           <button type="button" className="wie-btn2 wie-btn2-primary" onClick={handleApply} disabled={loadStatus !== 'ready'}>应用</button>
         </div>
-      </div>
-    </div>,
-    document.body,
+      </NativeDialog>
   );
 }
 

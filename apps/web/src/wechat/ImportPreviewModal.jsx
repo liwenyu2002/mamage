@@ -1,6 +1,4 @@
 // 推文导入预览层：整篇文章逐块渲染 + 块选择（单击 toggle / 框选批量）+ 双击原地编辑。
-// 契约：/private/tmp/claude-501/-Users-liwenyu/f413e1a5-8f0f-436d-b775-8c9faffa99f1/scratchpad/composer-v4-contracts.md 第 4 节
-// 约束：不改 WechatComposer.jsx/CanvasEditor.jsx/pointerDrag.js/themes.js/docModel.js/composer.css；本层完全自持状态与样式。
 //
 // 交互状态机（三态，同一时刻只处于一态）：
 // - 普通态：默认。滚动区 pointerdown 落在块上且未过 5px 阈值 → 单击 toggle；落空/拖动 → 进框选态。
@@ -9,7 +7,8 @@
 // - 框选态：普通态 pointerdown 后 move 超 5px 阈值 → 进入；rAF 节流用容器相对坐标算相交块预高亮；
 //   pointerup 定案（Alt=从选中里减，否则并入选中）回普通态；pointercancel 或 Esc（框选中优先响应）丢弃预案回普通态。
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { createPortal } from 'react-dom';
+import NativeDialog from '../ui/NativeDialog';
+import { isComposingKey } from '../utils/keyboard';
 import DOMPurify from 'dompurify';
 import './importPreview.css';
 
@@ -38,9 +37,6 @@ function ImportPreviewModal({ visible, result, canvasHasContent, onCancel, onImp
   const preSelectedRef = useRef(new Set());
   const lastClickRef = useRef({ index: null, time: 0 });
   const lastResultRef = useRef(null);
-  // editingIndex 的 ref 镜像：Esc 全局监听里要同步读"是否正在编辑某块"，state 闭包会滞后
-  const editingIndexRef = useRef(null);
-  editingIndexRef.current = editingIndex;
 
   // visible=true 且 result 引用变化时重置全部内部状态（同一 result 反复开合不重置，保留本地编辑）
   useEffect(() => {
@@ -88,20 +84,12 @@ function ImportPreviewModal({ visible, result, canvasHasContent, onCancel, onImp
   }
 
   function commitEdit() {
-    setEditingIndex((idx) => {
-      if (idx == null) return null;
-      const el = editBodyRef.current;
-      if (el) {
-        const html = el.innerHTML;
-        setLocalBlocks((prev) => {
-          const next = prev.slice();
-          next[idx] = html;
-          return next;
-        });
-      }
-      editBodyRef.current = null;
-      return null;
-    });
+    const el = editBodyRef.current;
+    if (editingIndex == null || !el) return;
+    const html = el.innerHTML;
+    editBodyRef.current = null;
+    setLocalBlocks(prev => prev.map((block, i) => i === editingIndex ? html : block));
+    setEditingIndex(null);
   }
 
   function toggleIndex(idx) {
@@ -267,26 +255,14 @@ function ImportPreviewModal({ visible, result, canvasHasContent, onCancel, onImp
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [editingIndex]);
 
-  useEffect(() => {
-    if (!visible) return undefined;
-    function onKeyDown(e) {
-      if (e.key !== 'Escape') return;
-      const st = pointerStateRef.current;
-      if (st.down && st.moved) {
-        resetDragVisuals();
-        return;
-      }
-      // 编辑态优先：Esc 只退出当前块编辑并提交，不关整个预览层（否则辛苦改的字连同框选全丢）
-      if (editingIndexRef.current != null) {
-        commitEdit();
-        return;
-      }
-      onCancel();
-    }
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-     
-  }, [visible, onCancel]);
+  function dismiss() {
+    const pointer = pointerStateRef.current;
+    if (pointer.down && pointer.moved) resetDragVisuals();
+    else if (editingIndex != null) {
+      commitEdit();
+      blockRefs.current[editingIndex]?.focus({ preventScroll: true });
+    } else onCancel();
+  }
 
   function selectAll() {
     setSelected(new Set(localBlocks.map((_, i) => i)));
@@ -314,9 +290,8 @@ function ImportPreviewModal({ visible, result, canvasHasContent, onCancel, onImp
   const total = localBlocks.length;
   const imageCount = result && typeof result.imageCount === 'number' ? result.imageCount : 0;
 
-  return createPortal(
-    <div className="wxc-ipv-mask">
-      <div className="wxc-ipv-panel" role="dialog" aria-modal="true">
+  return (
+      <NativeDialog className="wxc-editor-dialog wxc-ipv-panel" aria-label="推文导入预览" onDismiss={dismiss}>
         <div className="wxc-ipv-header">
           <div className="wxc-ipv-header-main">
             <div className="wxc-ipv-title">{(result && result.title) || '未命名文章'}</div>
@@ -354,6 +329,18 @@ function ImportPreviewModal({ visible, result, canvasHasContent, onCancel, onImp
                 <div
                   key={idx}
                   data-index={idx}
+                  role={isEditing ? undefined : 'checkbox'}
+                  aria-checked={isEditing ? undefined : isSelected}
+                  aria-keyshortcuts={isEditing ? undefined : 'Space Enter'}
+                  tabIndex={isEditing ? -1 : 0}
+                  onKeyDown={event => {
+                    if (event.target !== event.currentTarget || isComposingKey(event)) return;
+                    if (event.key === ' ' || event.key === 'Enter') {
+                      event.preventDefault();
+                      if (event.key === ' ') toggleIndex(idx);
+                      else setEditingIndex(idx);
+                    }
+                  }}
                   className={cls}
                   ref={(el) => { blockRefs.current[idx] = el; }}
                   onDoubleClick={() => handleBlockDoubleClick(idx)}
@@ -366,7 +353,7 @@ function ImportPreviewModal({ visible, result, canvasHasContent, onCancel, onImp
                     ref={(el) => { if (isEditing) editBodyRef.current = el; }}
                     dangerouslySetInnerHTML={isEditing ? undefined : { __html: sanitizedBlocks[idx] }}
                   />
-                  {isSelected && !isEditing ? <span className="wxc-ipv-check">✓</span> : null}
+                  {isSelected && !isEditing ? <span className="wxc-ipv-check" aria-hidden="true">✓</span> : null}
                 </div>
               );
             })}
@@ -419,9 +406,7 @@ function ImportPreviewModal({ visible, result, canvasHasContent, onCancel, onImp
             )}
           </div>
         </div>
-      </div>
-    </div>,
-    document.body,
+      </NativeDialog>
   );
 }
 

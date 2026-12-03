@@ -553,6 +553,19 @@
 }
 
 /* ── 秀米式左右工作区：左侧常驻样式库面板 + 右侧画布区 ── */
+.wxc-editor-dialog {
+  margin: auto;
+  padding: 0;
+  border: 0;
+  border-radius: 16px;
+  max-width: calc(100% - 40px);
+  background: #fff;
+  color: inherit;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+:root:has(.wxc-editor-dialog:modal) { overflow: hidden; }
 .wxc-composer {
   overflow-x: hidden;
   --wxc-side-width: clamp(200px, 19vw, 264px);
