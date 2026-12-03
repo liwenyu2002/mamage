@@ -1,4 +1,5 @@
 const { pool } = require('../../db');
+const { mediaTypeWhere } = require('./photos');
 const { publishedThumbnail } = require('../college_window_media');
 const { buildMediaUrl } = require('../media_access');
 const { displayPhotoRow } = require('../photo_tone/artifacts.cjs');
@@ -19,7 +20,7 @@ const SOURCE_OK = `
   AND ((p.project_id IS NULL AND p.unit_id = ?)
     OR (pr.id IS NOT NULL AND pr.organization_id = p.organization_id AND pr.unit_id = ?
       AND pr.restricted_to_user_id IS NULL AND COALESCE(pr.tags, '') NOT REGEXP '${RESTRICTED_TAGS}'))
-  AND p.type IN ('normal', 'cover', 'photo', 'image') AND ${SOURCE_ATTRIBUTION_OK}
+  AND p.type IN ('normal', 'cover', 'photo', 'image') AND ${mediaTypeWhere('image')} AND ${SOURCE_ATTRIBUTION_OK}
   AND COALESCE(CAST(p.tags AS CHAR CHARACTER SET utf8mb4), '') NOT REGEXP '${RESTRICTED_TAGS}'
   AND EXISTS (SELECT 1 FROM organization_units ou
     WHERE ou.id = ? AND ou.organization_id = p.organization_id AND ou.archived_at IS NULL)`;

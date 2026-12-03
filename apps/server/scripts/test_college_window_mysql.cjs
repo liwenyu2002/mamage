@@ -49,7 +49,7 @@ const schema = `
     restricted_to_user_id INT UNSIGNED, tags TEXT);
   CREATE TABLE photos(id INT UNSIGNED PRIMARY KEY, organization_id INT UNSIGNED NOT NULL, unit_id INT UNSIGNED,
     project_id INT UNSIGNED, photographer_id INT UNSIGNED, timeline_section_id INT UNSIGNED,
-    created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, url VARCHAR(255), thumb_url VARCHAR(255), tags JSON,
+    created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, url VARCHAR(255), thumb_url VARCHAR(255), playback_url VARCHAR(255), tags JSON,
     adjustments JSON, type VARCHAR(50) NOT NULL, source_attribution JSON, ai_status VARCHAR(30), ai_score INT, description TEXT,
     detailed_description TEXT, FOREIGN KEY(project_id) REFERENCES projects(id) ON DELETE SET NULL);
   CREATE TABLE project_timeline_sections(id INT UNSIGNED PRIMARY KEY);
@@ -224,6 +224,23 @@ async function verify(db, legacyBytes) {
     assert.deepEqual((await select(8)).photos.map(item => item.photoId), [7]);
     await station(99, [1], 403);
     await station(7, ['not-a-photo-id'], 400);
+    await db.query("INSERT INTO photos(id, organization_id, project_id, unit_id, photographer_id, type, url, playback_url) VALUES ?", [[
+      [80, 2, 10, 1, 7, 'normal', photoPath(80), '/transcoded/campus'],
+      [81, 2, 10, 1, 7, 'normal', 'uploads/campus.MOV?original=1', null],
+      [82, 2, 10, 1, 7, 'normal', photoPath(82), 'uploads/preview.JPG?t=1'],
+    ]]);
+    assert.deepEqual((await station(7, [80, 81, 82])).photos.map(item => item.photoId), [82],
+      'A video with a still poster and a legacy MOV stay out of the photo feed; image previews are eligible');
+    assert.deepEqual((await select(7, [1, 7, 9, 10])).photos.map(item => item.photoId), [82]);
+    await call('/manage/candidates/80/preview', 404, { user: 7 });
+    const still = (await publish([await preview(82)])).photos[0];
+    await db.query('UPDATE photos SET playback_url = ? WHERE id = 82', ['uploads/second-preview.jpeg']);
+    assert.ok((await list()).photos.some(row => row.id === still.id));
+    await db.query('UPDATE photos SET playback_url = ? WHERE id = 82', ['/transcoded/changed']);
+    assert.ok(!(await list()).photos.some(row => row.id === still.id));
+    await db.query('UPDATE photos SET playback_url = NULL WHERE id = 82');
+    await call(still.publicImagePath, 404);
+    await db.query('DELETE FROM photos WHERE id IN (80,81,82)');
     const stationBatch = await station(7, [7, 2, 3, 4, 5, 6, 8, 11, 1, 7]);
     assert.deepEqual(stationBatch.photos.map(item => item.photoId), [7, 1],
       'Only eligible scoped photos can be imported, in station order, without duplicates');
@@ -508,6 +525,24 @@ async function main() {
       VALUES (?,2,1,7,?,'{}',180,120,?,7)`, [legacyId, legacyKey, createHash('sha256').update(legacyBytes).digest('hex')]);
     const originalMigration = fs.readFileSync(path.join(__dirname, 'migrations/20261126_003_college_window_original_links.sql'), 'utf8');
     for (const stmt of splitStatements(originalMigration)) await connection.query(stmt);
+    // Upgrade an installation with active, previously reviewed releases.
+    const beforeUpgrade = [
+      [90, photoPath(90), 'uploads/preview.jpeg'], [91, photoPath(91), '/playback/old'],
+      [92, 'uploads/club.MOV', null],
+    ];
+    await connection.query("INSERT INTO photos(id, organization_id, unit_id, type, url, playback_url) VALUES ?", [
+      beforeUpgrade.map(([id, url, playback]) => [id, 2, 1, 'normal', url, playback]),
+    ]);
+    await connection.query("INSERT INTO college_window_photos(id, organization_id, unit_id, photo_id, original_url, metadata, published_by) VALUES ?", [
+      beforeUpgrade.map(([id, url]) => [photoStem(id), 2, 1, id, url, '{}', 7]),
+    ]);
+    const mediaMigration = fs.readFileSync(path.join(__dirname, 'migrations/20261203_006_college_window_media.sql'), 'utf8');
+    for (let attempt = 0; attempt < 2; attempt++) {
+      for (const stmt of splitStatements(mediaMigration)) await connection.query(stmt);
+    }
+    const [upgraded] = await connection.query('SELECT photo_id AS id, revoke_reason AS reason FROM college_window_photos WHERE photo_id >= 90 ORDER BY photo_id');
+    assert.deepEqual(upgraded.map(row => [row.id, row.reason]), [[90, null], [91, 'source_ineligible'], [92, 'source_ineligible']]);
+    await connection.query('DELETE FROM photos WHERE id IN (90,91,92)');
     db = mysql.createPool({ socketPath, user: 'root', database: 'mamage_college_window_test', connectionLimit: 4 });
     await verify(db, legacyBytes);
     console.log('College Window: original links without storage I/O, legacy renditions, exclusions, cancellation and revocation passed on isolated MySQL.');
