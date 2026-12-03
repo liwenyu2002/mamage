@@ -211,6 +211,8 @@ export default function FolderColumns({ groups, albums, sharedAlbums = [], share
     <div className="acp-column-toolbar">
       <button className="acp-icon" type="button" aria-label="返回上一页" title="返回上一页" disabled={!path.length && !chosenAlbum && !virtualGroup} onClick={back}><IconChevronLeft /></button>
       <div className="acp-column-title"><IconListView /><h1>小组空间</h1><span>{workspaceName}</span></div>
+      {!parent && !virtualGroup && !selecting && (directSharedAlbums.length > 0 || sharedFolders.length > 0) &&
+        <button className="acp-shared-entry" type="button" onClick={() => onView('shared')}>查看共享</button>}
       {!hideSearchForm && <FolderSearchForm columns folder={parent} draft={draftQuery} onDraft={onDraftQuery}
         onSearch={text => { setAlbumChoice(null); onSearch(text); }} />}
       {canReorderFolders && <button className="acp-icon" type="button" aria-label="调整本层文件夹顺序" title="调整本层文件夹顺序" onClick={onOrder} disabled={childFolders(parentId, groups).length < 2}><IconSliders /></button>}

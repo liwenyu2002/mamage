@@ -11,6 +11,31 @@
 .album-desktop .acp-content { min-width: 0; }
 .album-desktop .acp-page-heading h1 { display: block; overflow-wrap: anywhere; }
 .album-desktop .acp-page-heading h1 > span { display: inline-block; margin-inline-start: 10px; vertical-align: middle; }
+.acp-library-path.acp-folder-breadcrumb li > button {
+  overflow: visible;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.acp-shared-entry,
+.acp-shared-album-placement {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 38px;
+  gap: 6px;
+  padding: 5px 10px;
+  border: 1px solid var(--app-line, #c8d1cc);
+  border-radius: 8px;
+  background: var(--app-raised, #ffffffbf);
+  color: var(--lg-text, #111);
+  font-size: 12px;
+  font-weight: 650;
+}
+.acp-shared-entry { flex-shrink: 0; white-space: nowrap; }
+.acp-shared-album-placement { min-height: 44px; margin-top: 6px; }
+.acp-shared-album-placement svg { width: 16px; height: 16px; flex: 0 0 16px; }
+:is(.acp-shared-entry, .acp-shared-album-placement):hover { background: var(--app-hover, #eef2ef); }
+:is(.acp-shared-entry, .acp-shared-album-placement):focus-visible { outline: 2px solid currentColor; outline-offset: 2px; }
 .album-desktop .acp-albums { align-items: stretch; }
 .desktop-album { position: relative; display: flex; flex-direction: column; min-width: 0; }
 .desktop-empty-cover { display: grid; place-items: center; width: 160px; height: 108px; background: #eef1ef; color: #626e67; }
@@ -53,6 +78,11 @@
 @media (max-width: 760px) { .album-desktop .acp-heading-actions > .desktop-directory-trigger { display: grid; } }
 @media (max-width: 760px) {
   .album-desktop .acp-page-heading > .acp-folder-heading-copy { flex-basis: 100%; }
+  .album-desktop .acp-current-folder-heading { margin-bottom: 10px; }
+  .album-desktop .acp-content > .acp-folder-albums:first-child { margin-top: 0; }
+  .album-desktop .acp-heading-actions:has(.acp-shared-entry) { width: 100%; }
+  .album-desktop .acp-heading-actions:has(.acp-shared-entry) .acp-time-sort { flex: 1; width: auto; min-width: 0; }
+  .album-desktop .acp-shared-entry { min-height: 44px; }
   .album-desktop .acp-heading-actions > .acp-icon { width: 44px; height: 44px; flex-basis: 44px; }
   .album-desktop .acp-time-sort .mamage-glass-select-trigger { min-height: 44px; }
   .desktop-album .project-card__title { padding-bottom: 2px; font-size: 13px; line-height: 19px; }

@@ -6,6 +6,7 @@ const { createRequire } = require('node:module');
 const { chromium } = createRequire(path.resolve(__dirname, '../../server/package.json'))('playwright');
 
 const [build, artifacts, phase = 'after'] = process.argv.slice(2);
+const artifactPrefix = 'album-library-round2';
 const longName = '2026年校园文化艺术节暨校史主题展览志愿者团队与师生交流活动现场纪实照片归档（开幕式）';
 const folderNames = ['校园活动资料', '校园文化节筹备与现场报道', '校史展览及校园记忆专题', '大型活动现场摄影与采访', '校史展览开幕式特写'];
 const albumNames = [longName, longName.replace('开幕式', '闭幕式'), '展厅布置和布展团队', '校园开放日现场', '志愿者培训纪实', '校园风光'];
@@ -18,6 +19,109 @@ const groups = [...folderNames, '校园体育赛事', '校园人物专访', '媒
   parentId: index > 0 && index < 5 ? `folder-${index}` : null,
   projectIds: [[], [], [], [4], [1, 2, 3], [5], [6], []][index],
 }));
+const sharedAlbum = { id: 76, name: '兄弟学院迎新纪实', projectName: '兄弟学院迎新纪实', count: 18,
+  image: '/fixture-cover/2.svg', originLabel: '新闻学院', isShared: true, shareMode: 'read', canEdit: false };
+const retryFolderName = '校园媒体待归档';
+const cancelledFolderName = '应保留为草稿的文件夹';
+
+async function checkWriting({ page, home, activate, snapshot, style, state }) {
+  const create = page.getByRole('button', { name: '新建相册或文件夹', exact: true });
+  const dialog = page.getByRole('dialog', { name: '新建', exact: true });
+  const nameInput = dialog.getByRole('textbox', { name: /文件夹名称/ });
+  const submit = dialog.getByRole('button', { name: '创建文件夹', exact: true });
+  const records = name => state.writes.filter(write => write.name === name);
+  const failCreate = async name => {
+    await activate(create);
+    await dialog.waitFor();
+    if (await dialog.getByRole('button', { name: '文件夹', exact: true }).count()) {
+      await activate(dialog.getByRole('button', { name: '文件夹', exact: true }));
+    }
+    await nameInput.fill(name);
+    state.failFolder = name;
+    await activate(submit);
+    const feedback = page.getByText(phase === 'before' ? '文件夹创建失败，请重试' : /文件夹尚未保存.*再次点击/, { exact: phase === 'before' });
+    await submit.and(dialog.locator('button:not([disabled])')).waitFor();
+    await feedback.last().waitFor();
+    assert.equal(await nameInput.inputValue(), name);
+    assert.ok(await submit.isEnabled());
+    assert.ok(records(name).length >= 3 && records(name).every(record => record.status === 503));
+    assert.equal(state.groups.filter(group => group.name === name).length, 0);
+    return feedback.last().innerText();
+  };
+  await home();
+  await page.getByRole('button', { name: /打开文件夹 校园活动资料|浏览文件夹 校园活动资料/ }).first().waitFor();
+  const failureText = await failCreate(retryFolderName);
+  await snapshot('create-failure');
+  state.failFolder = null;
+  await activate(submit);
+  await dialog.waitFor({ state: 'hidden' });
+  const created = state.groups.filter(group => group.name === retryFolderName);
+  assert.equal(created.length, 1);
+  assert.ok(records(retryFolderName).length >= 4);
+  assert.deepEqual([...new Set(records(retryFolderName).map(record => record.id))], [created[0].id]);
+  await page.waitForURL(url => url.searchParams.get('folder') === created[0].id);
+
+  await failCreate(cancelledFolderName);
+  state.failFolder = null;
+  await activate(dialog.getByRole('button', { name: '取消', exact: true }));
+  await dialog.waitFor({ state: 'hidden' });
+  const search = page.getByRole('textbox', { name: /文件夹内智能检索/ }).last();
+  await search.fill(cancelledFolderName);
+  await search.press('Enter');
+  await page.waitForURL(url => url.searchParams.get('q') === cancelledFolderName);
+  const cancelledDraftPersisted = state.groups.some(group => group.name === cancelledFolderName);
+  assert.equal(cancelledDraftPersisted, phase === 'before');
+
+  state.includeShares = true;
+  await home();
+  const directAdd = page.getByRole('button', { name: `添加到本组织文件夹 ${sharedAlbum.name}`, exact: true });
+  const shareLink = page.getByRole('button', { name: '查看共享', exact: true });
+  await page.getByText(sharedAlbum.name, { exact: true }).first().waitFor();
+  const homeDirectAdd = await directAdd.isVisible();
+  const homeShareLink = await shareLink.isVisible();
+  await snapshot('shared-home');
+
+  if (phase === 'after') {
+    assert.equal(homeShareLink, true);
+    await activate(shareLink);
+  } else if (style === 'glass') {
+    assert.equal(homeDirectAdd, false);
+    const directoryTrigger = page.getByRole('button', { name: '打开相册目录', exact: true });
+    if (await directoryTrigger.isVisible()) await activate(directoryTrigger);
+    await activate(page.getByRole('button', { name: /^共享/ }).filter({ hasText: '共享' }).first());
+  } else {
+    assert.equal(homeDirectAdd, true);
+    await activate(directAdd);
+  }
+  if (phase === 'after' || style === 'glass') {
+    await page.waitForURL(url => url.searchParams.get('view') === 'shared');
+    await page.getByRole('tab', { name: /分享给我的/ }).waitFor();
+    if (phase === 'after') {
+      assert.equal(await directAdd.innerText(), '添加到文件夹');
+      await snapshot('shared-entry');
+      await activate(directAdd);
+    } else {
+      await snapshot('shared-entry');
+      await activate(page.getByRole('button', { name: `更多操作 ${sharedAlbum.name}`, exact: true }));
+      await activate(page.getByRole('menuitem', { name: '移动到…', exact: true }));
+    }
+  }
+  const picker = page.getByRole('dialog', { name: '添加到本组织文件夹', exact: true });
+  await picker.getByRole('checkbox', { name: folderNames[0], exact: true }).check();
+  assert.ok(await picker.getByRole('checkbox', { name: '媒体资料', exact: true }).isDisabled());
+  await activate(picker.getByRole('button', { name: '保存', exact: true }));
+  await picker.waitFor({ state: 'hidden' });
+  assert.deepEqual(state.groups.find(group => group.id === 'folder-1').projectIds, [76]);
+  await page.reload();
+  await page.locator('.album-desktop').waitFor();
+  if (phase === 'after') {
+    const organize = page.getByRole('button', { name: `整理共享相册 ${sharedAlbum.name}`, exact: true });
+    await activate(organize);
+    assert.equal(await picker.getByRole('checkbox', { name: folderNames[0], exact: true }).isChecked(), true);
+    await activate(picker.getByRole('button', { name: '关闭', exact: true }));
+  }
+  return { failureText, retryAttempts: records(retryFolderName).length, cancelledDraftPersisted, homeDirectAdd, homeShareLink };
+}
 const palettes = [
   ['#b2c4cb', '#465f50', '#837161', '#dbc29a'], ['#bac2cc', '#34464f', '#526675', '#ad875a'],
   ['#d2bba8', '#3c5a5c', '#827260', '#e4c2a0'], ['#b8cdd9', '#16372f', '#7d5c44', '#dbb28b'],
@@ -71,26 +175,49 @@ async function main() {
           localStorage.setItem('mamage-folder-style:v1:7', style);
         }, style);
         const errors = [], searches = [], unexpected = [];
-        let userRevision = 1;
+        const state = { groups, writes: [], workspaceRevision: 1, userRevision: 1,
+          includeShares: false, isWriting: false, failFolder: null, preferences: { pins: [], colors: {}, recentItems: [] } };
         let canOrganize = true;
         const actor = { id: 7, name: '校园媒体测试员', role: 'admin', activeUnitId: 1,
-          permissions: ['projects.view', 'photos.view', 'projects.update', 'projects.delete'] };
+          permissions: ['projects.view', 'photos.view', 'projects.update', 'projects.delete', 'projects.create'] };
         await context.route('**/*', async route => {
           const req = route.request(), url = new URL(req.url()), p = url.pathname;
           if (url.origin !== base) return route.abort();
           if (!p.startsWith('/api/')) return route.continue();
           if (p === '/api/album-desktop/state' && req.method() === 'PUT') {
-            if (req.postDataJSON()?.groups) unexpected.push('Folder structure write during browsing');
-            return route.fulfill({ json: { workspaceRevision: 1, userRevision: ++userRevision } });
+            const body = req.postDataJSON();
+            if (body.groups) {
+              if (!state.isWriting || !canOrganize) unexpected.push('Unexpected folder structure write');
+              assert.equal(body.workspaceRevision, state.workspaceRevision);
+              const draft = body.groups.find(group => [retryFolderName, cancelledFolderName].includes(group.name)
+                && !state.groups.some(saved => saved.id === group.id));
+              if (draft) {
+                const status = draft.name === state.failFolder ? 503 : 200;
+                state.writes.push({ name: draft.name, id: draft.id, status });
+                if (status === 503) return route.fulfill({ status, json: { message: '服务暂时不可用' } });
+              }
+              state.groups = body.groups;
+              state.workspaceRevision++;
+            }
+            if (body.preferences) {
+              assert.equal(body.userRevision, state.userRevision);
+              state.preferences = body.preferences;
+              state.userRevision++;
+            }
+            return route.fulfill({ json: { workspaceRevision: state.workspaceRevision, userRevision: state.userRevision } });
           }
           if (req.method() !== 'GET') { unexpected.push(`${req.method()} ${p}`); return route.abort(); }
           let data = {};
           if (p === '/api/users/me') data = canOrganize ? actor : { ...actor, role: 'user', permissions: actor.permissions.slice(0, 2) };
           else if (p === '/api/workspaces') data = { enabled: true, activeUnitId: 1, units: [{ id: 1, name: '校园融媒体中心', role: canOrganize ? 'manager' : 'viewer' }] };
-          else if (p === '/api/album-desktop') data = { albums: canOrganize ? albums : albums.map(album => ({ ...album, canEdit: false })),
-            groups: canOrganize ? groups : groups.map(group => ({ ...group, canEdit: false })), sharedAlbums: [], sharedFolders: [],
-            preferences: { pins: [], colors: {}, recentItems: [] }, workspaceRevision: 1, userRevision,
-            scope: { userId: 7, organizationId: 2, unitId: 1 }, canOrganize, canDeleteFolders: canOrganize, sharingStatuses: {} };
+          else if (p === '/api/album-desktop') {
+            const sharedPlaced = state.groups.some(group => group.projectIds.includes(sharedAlbum.id));
+            data = { albums: [...(canOrganize ? albums : albums.map(album => ({ ...album, canEdit: false }))), ...(sharedPlaced ? [sharedAlbum] : [])],
+              groups: canOrganize ? state.groups : state.groups.map(group => ({ ...group, canEdit: false })),
+              sharedAlbums: state.includeShares ? [sharedAlbum] : [], sharedFolders: [],
+              preferences: state.preferences, workspaceRevision: state.workspaceRevision, userRevision: state.userRevision,
+              scope: { userId: 7, organizationId: 2, unitId: 1 }, canOrganize, canDeleteFolders: canOrganize && !state.isWriting, sharingStatuses: {} };
+          }
           else if (p === '/api/projects/list') data = { list: albums, total: albums.length, hasMore: false };
           else if (p === '/api/projects/import-status') data = { statuses: {} };
           else if (/^\/api\/projects\/\d+$/.test(p)) data = albums.find(album => album.id === Number(p.split('/').at(-1))) || {};
@@ -107,7 +234,7 @@ async function main() {
         page.on('pageerror', error => errors.push(error.message));
         const snapshot = async name => {
           await page.evaluate(() => document.fonts.ready);
-          await page.screenshot({ path: path.join(artifacts, `album-library-${phase}-${style}-${width}-${name}.png`), animations: 'disabled' });
+          await page.screenshot({ path: path.join(artifacts, `${artifactPrefix}-${phase}-${style}-${width}-${name}.png`), animations: 'disabled' });
         };
         const activate = locator => width < 800 ? locator.tap() : locator.click();
         const summary = { style, width, height: width === 1440 ? 900 : 844 };
@@ -141,9 +268,11 @@ async function main() {
             .filter(image => image.getBoundingClientRect().right > 0 && image.getBoundingClientRect().left < innerWidth)
             .map(image => image.decode().catch(() => {})));
         });
-        summary.folder = await title.evaluate(node => {
+        summary.folder = await title.evaluate((node, currentName) => {
           const css = getComputedStyle(node);
           const labels = [...document.querySelectorAll('nav[aria-label*="当前位置"] button, nav[aria-label*="当前位置"] .acp-path-current, .acp-column-path > span')];
+          const folderTitle = document.querySelector('.acp-page-heading h1');
+          const cover = document.querySelector('.acp-folder-albums .project-card__cover-image');
           return {
             titleLines: Math.round(node.getBoundingClientRect().height / (parseFloat(css.lineHeight) || parseFloat(css.fontSize) * 1.2)),
             titleClipped: node.scrollWidth > node.clientWidth + 1 || node.scrollHeight > node.clientHeight + 1,
@@ -153,8 +282,12 @@ async function main() {
               return bounds.width && bounds.left >= trail.left - 1 && bounds.right <= trail.right + 1;
             }).map(item => item.innerText),
             titleWidth: Math.round(node.getBoundingClientRect().width),
+            ...(cover && { firstCardY: Math.round(cover.closest('article').getBoundingClientRect().top),
+              firstCoverY: Math.round(cover.getBoundingClientRect().top),
+              currentNameOccurrences: Number(folderTitle.textContent.includes(currentName)) + labels.filter(label => label.textContent === currentName).length,
+              albumCountOccurrences: document.querySelectorAll('.acp-page-heading h1 > span, .acp-folder-albums > .acp-section-heading small').length }),
           };
-        });
+        }, folderNames.at(-1));
         await snapshot('folder');
         const more = page.getByRole('button', { name: `${style === 'glass' ? '更多操作' : '文件操作'} ${longName}`, exact: true });
         const triggerOpacity = await more.evaluate(node => Number(getComputedStyle(node).opacity));
@@ -195,14 +328,20 @@ async function main() {
         if (phase === 'after') {
           assert.equal(summary.folder.documentOverflow, 0);
           assert.equal(summary.folder.titleClipped, false, 'The title must show the distinguishing suffix');
-          assert.deepEqual(summary.folder.visiblePathLabels, ['小组空间', ...folderNames]);
+          assert.deepEqual(summary.folder.visiblePathLabels, ['小组空间', ...(style === 'glass' ? folderNames.slice(0, -1) : folderNames)]);
+          if (style === 'glass') {
+            assert.equal(summary.folder.currentNameOccurrences, 1);
+            assert.equal(summary.folder.albumCountOccurrences, 1);
+            if (width === 320) assert.ok(summary.folder.firstCoverY <= 294, 'The first cover should move up by at least 40 px');
+          }
           assert.equal(summary.search.titleClipped, false);
           assert.ok(summary.menu.withinViewport && summary.menu.focused && summary.menu.restoredFocus);
           assert.equal(summary.menu.idleOpacity, 1);
           assert.ok(summary.menu.width >= (width < 800 ? 44 : 36) && summary.menu.height >= (width < 800 ? 44 : 36));
           await enterDeepFolder();
           const trail = page.getByRole('navigation', { name: /当前位置/ });
-          assert.equal(await trail.locator('[aria-current="location"]').innerText(), folderNames.at(-1));
+          if (style === 'classic') assert.equal(await trail.locator('[aria-current="location"]').innerText(), folderNames.at(-1));
+          else assert.match(await page.locator('.acp-page-heading h1').innerText(), new RegExp(folderNames.at(-1)));
           await trail.getByRole('button', { name: folderNames[2], exact: true }).press('Enter');
           await page.waitForURL(url => url.searchParams.get('folder') === 'folder-3');
           await searchInput.fill(folderNames[4]);
@@ -249,13 +388,27 @@ async function main() {
           summary.checked = { ancestorKeyboardNavigation: true, menuKeyboardNavigation: true,
             albumAndFolderSearchEntry: true, directAlbumEntry: true, readOnlyMenu: true };
         }
+        state.isWriting = true;
+        state.groups = state.groups.map(group => group.name === '媒体资料' ? { ...group, createdBy: 8, canEdit: false } : group);
+        canOrganize = true;
+        const home = async () => { await page.goto(base); await page.locator('.album-desktop .acp-content').waitFor(); };
+        summary.writes = await checkWriting({ page, home, activate, snapshot, style, state });
+        if (phase === 'after') {
+          canOrganize = false;
+          await home();
+          await activate(page.getByRole('button', { name: '查看共享', exact: true }));
+          await page.getByRole('tab', { name: /分享给我的/ }).waitFor();
+          assert.equal(await page.getByRole('button', { name: /添加到本组织文件夹|整理共享相册/ }).count(), 0);
+          await page.getByRole('button', { name: `打开相册 ${sharedAlbum.name}`, exact: true }).waitFor();
+          summary.writes.readOnlyCanOpen = true;
+        }
         assert.deepEqual(errors, []);
         assert.deepEqual(unexpected, []);
         results.push(summary);
         console.log(JSON.stringify(summary));
       } finally { await context.close(); }
     }
-    await fs.writeFile(path.join(artifacts, `album-library-${phase}-metrics.json`), JSON.stringify(results, null, 2) + '\n');
+    await fs.writeFile(path.join(artifacts, `${artifactPrefix}-${phase}-metrics.json`), JSON.stringify(results, null, 2) + '\n');
   } finally {
     await browser.close();
     await new Promise(resolve => server.close(resolve));
