@@ -78,9 +78,6 @@
 .detail-bottom-nav,
 .detail-bottom-upload,
 .detail-actions-sheet,
-.detail-selection-inline.is-expanded,
-.detail-select-fab,
-.detail-selection-btn.mamage-button,
 .detail-action-tile.mamage-button,
 .viewer-chip,
 .viewer-info-card,
@@ -130,7 +127,6 @@
   .detail-bottom-nav,
   .detail-bottom-upload,
   .detail-actions-sheet,
-  .detail-selection-inline.is-expanded,
   .viewer-tone-panel,
   .detail-sim-modal .mamage-modal-content,
   .person-sheet-modal .mamage-modal-content {

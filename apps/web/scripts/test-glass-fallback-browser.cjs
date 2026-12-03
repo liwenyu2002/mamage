@@ -247,10 +247,10 @@ async function main() {
           await page.goto(`${base}/?projectId=9001`);
           const dock = page.getByRole('navigation', { name: '相册底部操作', exact: true }); await dock.waitFor();
           await dock.getByRole('button', { name: '选择', exact: true }).click();
-          const selection = page.locator('[data-photo-id="11"] .detail-photo-select');
+          const selection = page.locator('[data-photo-id="11"] button[aria-pressed]');
           await selection.click();
-          assert.ok(await selection.locator('input').isChecked(), 'Fixture photo must actually be selected');
-          await inspect('album-selection-actions', '.detail-selection-inline.is-expanded');
+          assert.equal(await selection.getAttribute('aria-pressed'), 'true', 'Fixture photo must actually be selected');
+          await inspect('album-selection-actions', '.album-batch-bar');
         });
         await step('viewer-dark', async () => {
           await home();

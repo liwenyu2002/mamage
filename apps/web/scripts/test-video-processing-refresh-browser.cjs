@@ -43,14 +43,14 @@ const dist = process.env.MAMAGE_REFRESH_QA_DIST || path.resolve(__dirname, '../d
         await page.getByRole('button', { name: '视频转码中 校园活动 原始相机文件_001.MOV', exact: true }).waitFor();
         await page.getByRole('button', {name:'选择', exact:true}).click();
         const tile = page.locator('.detail-video-thumb');
-        const check = page.locator('.detail-photo-select input');
+        const checkedMark = tile.locator('.mamage-photo-checkmark.is-on');
         await tile.focus();
         await tile.press('Space');
-        assert.equal(await check.isChecked(), true, 'A processing clip can be selected from its thumbnail with Space');
+        assert.equal(await checkedMark.count(), 1, 'A processing clip can be selected from its thumbnail with Space');
         assert.equal(await tile.getAttribute('aria-pressed'), 'true');
         assert.equal(await tile.getAttribute('aria-label'), '选择视频 校园活动 原始相机文件_001.MOV');
         await tile.press('Enter');
-        assert.equal(await check.isChecked(), false);
+        assert.equal(await checkedMark.count(), 0);
         await page.reload();
         await page.getByRole('button', { name: '视频转码中 校园活动 原始相机文件_001.MOV', exact: true }).waitFor();
         assert.equal(await page.locator('.detail-video-thumb').count(), 1);

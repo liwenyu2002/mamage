@@ -901,6 +901,125 @@ async function main() {
       await page.locator('.mamage-search-clear').click();
       await page.locator('.detail-photo-item[data-photo-id="101"]').waitFor();
     },
+    async albumSelectionLayout(page) {
+      const output = path.resolve(__dirname, '../../../.local/pro-ux');
+      fs.mkdirSync(output, { recursive: true });
+      const media = photos.slice(0, 24);
+      await page.route('**/api/projects/1?**', route => route.fulfill({
+        json: { ...album, name: '秋季校园运动会', title: '秋季校园运动会', images: media },
+      }));
+      await page.route('**/api/users/me', route => route.fulfill({json: {
+        id: 7, role: 'admin', name: '编辑', activeUnitId: 1, photoDeleteScope:'own',
+        permissions: ['projects.view','photos.view','photos.edit','photos.delete','photos.zip','upload.photo'],
+      }}));
+      for (const width of [390, 320, 1440]) {
+        await page.setViewportSize({width, height: width > 1000 ? 900 : width === 320 ? 640 : 844});
+        await page.goto(base + '/?projectId=1');
+        const grid = page.locator('.detail-photo-item');
+        await grid.first().waitFor();
+        const select = page.getByRole('button',{name:'选择',exact:true});
+        await select.press('Enter');
+        const selection = page.getByRole('navigation',{name:'相册底部操作',exact:true});
+        const done = selection.getByRole('button',{name:'完成选择',exact:true});
+        const transfer = selection.getByRole('button',{name:'转到相册',exact:true});
+        assert.ok(await done.evaluate(el => el === document.activeElement));
+        assert.ok(await transfer.isDisabled());
+        assert.equal(await grid.first().locator('button,input,[tabindex="0"]').count(), 1, 'each media tile has one Tab stop in selection mode');
+        await grid.nth(1).getByRole('button',{pressed:false}).click();
+        await grid.nth(2).getByRole('button',{pressed:false}).click();
+        await grid.nth(5).scrollIntoViewIfNeeded();
+        assert.equal(await selection.getByRole('status').innerText(), '已选 2 项');
+        assert.ok(await transfer.isEnabled());
+        const checked = grid.locator('button[aria-pressed="true"]').first();
+        assert.ok(await checked.locator('.mamage-photo-checkmark.is-on').isVisible());
+        assert.notEqual(await checked.evaluate(el => getComputedStyle(el,'::before').boxShadow),'none');
+        await page.screenshot({path:path.join(output,'selection-after-'+width+'.png'),animations:'disabled'});
+        const box = await selection.boundingBox();
+        assert.ok(box.height <= (width > 650 ? 64 : 104));
+        assert.ok(await selection.locator('button:visible, summary:visible').evaluateAll(controls => controls.every(el => {
+          const r = el.getBoundingClientRect();
+          return r.width >= 44 && r.height >= 44 && r.x >= 0 && r.right <= innerWidth
+            && el.contains(document.elementFromPoint(r.x+r.width/2, r.y+r.height/2));
+        })));
+        const tiles = grid.locator('button[aria-pressed]');
+        await tiles.first().focus();
+        const tileCount = await tiles.count();
+        for (let index = 0; index < tileCount; index++) {
+          if (index) await page.keyboard.press('Tab');
+          const target = tiles.nth(index);
+          assert.ok(await target.evaluate(el => el === document.activeElement), 'Tab advances to the next media tile');
+          const focus = await target.evaluate(el => {
+            const rect = el.getBoundingClientRect();
+            const hit = (x,y) => document.elementFromPoint(rect.x + rect.width*x, rect.y + rect.height*y);
+            return { visible:[.25,.5,.75].some(y => [.25,.5,.75].some(x => el.contains(hit(x,y)))),
+              top:Math.round(rect.y), bottom:Math.round(rect.bottom), cover:hit(.5,.5)?.className,
+              scrollRoot:document.scrollingElement.tagName, scrollTop:Math.round(window.scrollY) };
+          });
+          assert.ok(focus.visible, 'Focused media obscured, width '+width+' index '+index+' '+JSON.stringify(focus));
+        }
+        const store = selection.getByRole('button',{name:'存入中转站',exact:true});
+        const ids = await grid.filter({has:page.getByRole('button',{pressed:true})}).evaluateAll(nodes => nodes.map(el => el.dataset.photoId));
+        const previous = await page.evaluate(() => JSON.parse(localStorage.getItem('photo-transfer-selection:7') || '[]').map(item => String(item.id)));
+        await store.click();
+        await page.waitForFunction(expected => {
+          const stored = JSON.parse(localStorage.getItem('photo-transfer-selection:7') || '[]').map(item => String(item.id));
+          return stored.length === expected.length && expected.every(id => stored.includes(id));
+        }, [...new Set([...previous,...ids])]);
+        await store.click();
+        await page.getByText('2 项已在中转站',{exact:true}).first().waitFor();
+        assert.equal(await selection.getByRole('status').innerText(), '已选 2 项');
+        await selection.getByRole('button',{name:'仅选我上传的',exact:true}).waitFor();
+        await selection.getByRole('button',{name:'全选',exact:true}).click();
+        assert.equal(await selection.getByRole('status').innerText(), '已选 24 项');
+        await selection.getByRole('button',{name:'取消全选',exact:true}).click();
+        assert.ok(await transfer.isDisabled());
+        await done.press('Enter');
+        assert.ok(await select.evaluate(el => el === document.activeElement));
+        if (width === 320) {
+          await page.evaluate(() => localStorage.setItem('mamage-viewer-appearance', JSON.stringify({dark:true})));
+          await page.reload();
+          await select.click();
+          await grid.first().getByRole('button',{pressed:false}).click();
+          await page.screenshot({path:path.join(output,'selection-dark-320.png'),animations:'disabled'});
+          const colors = await transfer.evaluate(el => [getComputedStyle(el).color, getComputedStyle(el).backgroundColor]);
+          assert.equal(await page.locator('html').getAttribute('data-glass-theme'),'dark');
+          assert.notEqual(colors[0], colors[1]);
+          await page.evaluate(() => localStorage.removeItem('mamage-viewer-appearance'));
+        }
+      }
+      await page.setViewportSize({width:320, height:640});
+      await page.route('**/api/projects/1?**', route => route.fulfill({json: {
+        ...album, images:media.map(item => ({...item,timelineSectionId:21})),
+        timelineEnabled:true, timelineSections:[{id:21,name:'检录',sortOrder:0}],
+      }}));
+      await page.goto(base + '/?projectId=1');
+      await page.locator('.detail-photo-item').first().waitFor();
+      await page.getByRole('button',{name:'选择',exact:true}).click();
+      const selection = page.getByRole('navigation',{name:'相册底部操作'});
+      await selection.getByRole('button',{name:'仅选我上传的'}).press('Enter');
+      await selection.getByRole('button',{name:'移入环节',exact:true}).click();
+      const move = page.getByRole('dialog',{name:/移入环节/});
+      await move.waitFor();
+      await page.keyboard.press('Escape');
+      await move.waitFor({state:'hidden'});
+      await page.screenshot({path:path.join(output,'selection-timeline-320.png'),animations:'disabled'});
+      assert.ok(await selection.locator('button').evaluateAll(buttons => buttons.every(el => {
+        const r = el.getBoundingClientRect();
+        return r.width >= 44 && r.height >= 44 && r.x >= 0 && r.right <= innerWidth;
+      })));
+      await page.setViewportSize({width:1100,height:800});
+      await page.evaluate(() => localStorage.setItem('mamage-ui-zoom','2'));
+      await page.reload();
+      await page.locator('.detail-photo-item').first().waitFor();
+      await page.getByRole('button',{name:'选择',exact:true}).click();
+      assert.equal(await page.locator('html').evaluate(root => Number(getComputedStyle(root).zoom)), 2);
+      const clipped = await selection.locator('button:visible').evaluateAll(buttons => buttons.filter(el => {
+        const r=el.getBoundingClientRect();
+        return r.left < 0 || r.right > innerWidth || r.bottom > innerHeight
+          || !el.contains(document.elementFromPoint(r.x+r.width/2,r.y+r.height/2));
+      }).map(el=>el.textContent));
+      assert.deepEqual(clipped, [], 'All actions remain reachable at the maximum desktop UI zoom');
+    },
     async albumTransferBatches(page) {
       let items = Array.from({length:201}, (_, i) => ({...photos[0], id:501+i}));
       const video = {...photos[0], id:900, type:'video', mediaType:'video', url:'/api/image/test.mp4'};

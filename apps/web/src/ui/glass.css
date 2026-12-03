@@ -76,8 +76,7 @@
   .mamage-popover-content,
   .mamage-dtp-pop, .album-library-panel, .acp-column-context-menu,
   .acp-album-actions, .acp-collection-popup, .detail-bottom-nav,
-  .detail-bottom-upload, .detail-select-fab, .detail-actions-fab,
-  .detail-selection-inline:where(.is-expanded),
+  .detail-bottom-upload, .detail-actions-fab,
   .mamage-sidesheet-content, .detail-actions-sheet, .acp-sidebar-directory,
   .scenery-toolbar, .auth-card, .viewer-topbar, .viewer-dock-actions,
   .viewer-details-panel, .viewer-tone-panel) {
@@ -91,8 +90,7 @@
 :root :is([data-glass='readable'], .mamage-sidesheet-content, .mamage-mobile-nav-panel,
   .detail-actions-sheet, .auth-card, .viewer-details-panel, .viewer-tone-panel,
   .mamage-popover-content, .mamage-dtp-pop, .album-library-panel,
-  .acp-column-context-menu, .acp-album-actions, .acp-collection-popup,
-  .detail-selection-inline:where(.is-expanded)) {
+  .acp-column-context-menu, .acp-album-actions, .acp-collection-popup) {
   background: var(--glass-readable-material) !important;
   box-shadow: var(--glass-edge), var(--glass-float-shadow) !important;
 }

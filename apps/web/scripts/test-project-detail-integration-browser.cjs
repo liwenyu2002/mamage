@@ -332,12 +332,13 @@ async function main() {
         }
         const select = () => dock.getByRole('button', { name: /^选择$|^完成选择/ });
         const check = id => {
-          const label = page.locator(`[data-photo-id="${id}"] .detail-photo-select`), input = label.locator('input');
+          const tile = page.locator(`[data-photo-id="${id}"] button[aria-pressed]`);
+          const isChecked = async () => await tile.getAttribute('aria-pressed') === 'true';
           const set = async value => {
-            if (await input.isChecked() !== value) await label.click();
-            assert.equal(await input.isChecked(), value);
+            if (await isChecked() !== value) await tile.click();
+            assert.equal(await isChecked(), value);
           };
-          return { check: () => set(true), uncheck: () => set(false), isChecked: () => input.isChecked() };
+          return { check: () => set(true), uncheck: () => set(false), isChecked };
         };
         const remove = dock.getByRole('button', { name: '删除所选内容', exact: true });
         await select().click();
@@ -574,7 +575,7 @@ async function main() {
           if (timeline) {
             await select().click();
             await check(15).check();
-            await page.getByRole('button', {name:'移入环节 (1)', exact:true}).click();
+            await page.getByRole('button', {name:'移入环节', exact:true}).click();
             const picker = page.getByRole('dialog', { name:/移入环节/ });
             await picker.getByRole('button', {name:'Closing', exact:true}).click();
             await picker.waitFor({state:'hidden'});

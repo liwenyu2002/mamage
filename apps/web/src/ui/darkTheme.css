@@ -333,8 +333,7 @@
   .similarity-thumb-delete:focus-visible) { background: var(--app-danger-fill); color: var(--app-danger); }
 
 /* These legacy controls declare their colors important in ProjectDetail.css. */
-:root[data-glass-theme='dark'] .detail-action-tile.mamage-button,
-:root[data-glass-theme='dark'] .detail-selection-actions .detail-selection-btn.mamage-button {
+:root[data-glass-theme='dark'] .detail-action-tile.mamage-button {
   color: var(--glass-ink) !important;
   background: var(--app-raised) !important;
   border-color: var(--glass-line) !important;
@@ -343,13 +342,6 @@
 :root[data-glass-theme='dark'] .detail-action-tile.mamage-button:is(:hover, .is-hovered, .is-active, .is-drag-active) {
   background: var(--glass-active) !important; border-color: var(--glass-muted) !important;
 }
-:root[data-glass-theme='dark'] .detail-selection-actions .detail-selection-btn--danger.mamage-button {
-  background: var(--app-danger-fill) !important; color: var(--app-danger) !important;
-}
-:root[data-glass-theme='dark'] .detail-selection-actions .detail-selection-btn--download.mamage-button {
-  background: #365473 !important; color: #f4f7fb !important;
-}
-
 /* Upload labels only; upload layout and component behavior belong to their owner. */
 :root[data-glass-theme='dark'] :is(.detail-upload-timeline-title, .detail-upload-timeline-node,
   .detail-upload-section-title, .detail-upload-section-count) { color: var(--glass-ink); }

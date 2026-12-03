@@ -29,11 +29,12 @@ import { getUser } from './services/accountService';
 import React from 'react';
 import useMaxWidth from './useMaxWidth';
 import { createPortal } from 'react-dom';
-import { FolderInput } from 'lucide-react';
 import { Button, Tag, Spin, Empty, Modal, Input, Toast, HexLoader, Typography } from './ui';
 import AlbumDetailsFields from './AlbumDetailsFields';
 import AlbumFormModal from './AlbumFormModal';
 import AlbumActionBar from './AlbumActionBar';
+import AlbumSelectionBar from './AlbumSelectionBar';
+import storeTransferItems from './storeTransferItems';
 import AlbumPhotoTransferDialog from './AlbumPhotoTransferDialog';
 import { prepareAlbumPhotoSelection } from './services/photoAlbumTransferService';
 import PhotoDescription from './PhotoDescription';
@@ -3542,11 +3543,13 @@ function ProjectDetailInner({
     };
   }, [photoMetas, images, getPhotoSemanticState, projectId, resolvedProject, title, viewerFaceMap]);
 
+  const selectedTransferItems = React.useCallback(() => selectedIndexes.map(buildTransferItem).filter(Boolean),
+    [selectedIndexes, buildTransferItem]);
   React.useEffect(() => {
     if (!stationSelectionRef) return;
-    stationSelectionRef.current = () => selectedIndexes.map(buildTransferItem).filter(Boolean);
+    stationSelectionRef.current = selectedTransferItems;
     return () => { stationSelectionRef.current = null; };
-  }, [stationSelectionRef, selectedIndexes, buildTransferItem]);
+  }, [stationSelectionRef, selectedTransferItems]);
 
   const getDragSelectionIndexes = React.useCallback(index =>
     selectedMap[index] ? selectedIndexes : [index], [selectedMap, selectedIndexes]);
@@ -3634,6 +3637,9 @@ function ProjectDetailInner({
           : event.currentTarget.querySelector('img[data-original]')?.currentSrc || src);
       },
     };
+    const selectionMark = deleteMode && <span className="detail-photo-select" aria-hidden="true">
+      <span className={`mamage-photo-checkmark${selectedMap[overallIndex] ? ' is-on' : ''}`} />
+    </span>;
     const photographerLabel = photographerCredit(meta) || '未知摄影师';
     const timelineLabel = getPhotoTimelineSectionLabel(meta, uploadTimelineSections);
     const adjustments = getAdjustmentForPhoto(meta);
@@ -3675,6 +3681,7 @@ function ProjectDetailInner({
               <span className={`detail-video-badge${videoUnavailable ? ' is-processing' : ''}`}>
                 {videoUploadState === 'failed' ? '处理失败' : videoUploadState === 'processing' ? '已上传 · 转码中' : '视频'}
               </span>
+              {selectionMark}
             </button> :
 
             <button {...tileProps} className="detail-photo-open">
@@ -3709,6 +3716,7 @@ function ProjectDetailInner({
                 } catch (err) {}
               }}
               />
+              {selectionMark}
             </button>
 
             }
@@ -3718,15 +3726,6 @@ function ProjectDetailInner({
               : <div className="detail-photo-chip" title={photographerLabel}>{photographerLabel}</div>}
             {timelineLabel && <div className="detail-photo-chip detail-photo-chip--section" title={timelineLabel}>{timelineLabel}</div>}
           </div>
-          {deleteMode &&
-            <label className="detail-photo-select" onClick={(event) => event.stopPropagation()}>
-              <input type="checkbox" className="mamage-photo-check-input"
-              checked={!!selectedMap[String(overallIndex)]}
-              onChange={() => toggleSelect(overallIndex)}
-              aria-label={`${selectedMap[String(overallIndex)] ? '取消选择' : '选择'}第 ${overallIndex + 1} 个${isVideo ? '视频' : '照片'}`} />
-              <span className="mamage-photo-checkmark" aria-hidden="true" />
-            </label>
-            }
           <PhotoSelectionBadges photo={known ?? meta} aiLabel={!isVideo && showAILabels && known?.aiLabel}
             recommended={(known?.visibleTags ?? readPhotoTags(meta.tags)).includes('推荐')} />
         </PhotoTagPreview>
@@ -3791,8 +3790,13 @@ function ProjectDetailInner({
 
       <AlbumActionBar variant="adaptive-album" selecting={deleteMode} selectedCount={selectedCount} onSelect={toggleDeleteMode}
       inactive={uploadMode || editVisible}
-      onDelete={canDeletePhotos ? confirmDelete : undefined}
-      deleteDisabled={deletingPhotos || !canDeletePhotos || !canDeleteSelection}
+      selectionContent={<AlbumSelectionBar count={selectedCount} allSelected={allSelected} onToggleAll={toggleSelectAll}
+        onStore={stationSelectionRef ? () => storeTransferItems(selectedTransferItems()) : null}
+        onDone={toggleDeleteMode} onTransfer={canUploadPhotos ? openAlbumTransfer : null}
+        onDownload={canPackDownload ? packDownloadSelected : null} onSelectOwn={canDeletePhotos && ownPhotosOnly ? selectOwnUploads : null}
+        onMoveSection={uploadTimelineSections.length && canEditPhotos ? () => setMoveSectionVisible(true) : null}
+        assigningSection={assigningSection} onDelete={canDeletePhotos ? confirmDelete : null}
+        deleteDisabled={deletingPhotos || !canDeleteSelection} />}
       onFunctions={() => setActionSheetOpen(true)} functionsOpen={actionSheetOpen}
       dragActive={!isMobile && dragActive} hovered={uploadHover} primaryDisabled={!canUploadPhotos}
       primaryLabel={!canUploadPhotos ? '上传不可用' : stagingFiles?.length ? `${stagingFiles.length} 个待上传` : '上传照片或视频'}
@@ -4233,33 +4237,6 @@ function ProjectDetailInner({
           <Button disabled={searching} loading={searching} onClick={albumSearch.loadMore}
           aria-label="加载更多检索结果">加载更多检索结果{Number.isFinite(albumSearch.total) ? `（已检索 ${images.length} / ${albumSearch.total}）` : ''}</Button>
         </div> : null}
-        {deleteMode ?
-        <div className="detail-selection-inline is-expanded">
-            <div className="detail-selection-actions">
-              <Button className="detail-selection-btn detail-selection-btn--select" onClick={toggleSelectAll}>{allSelected ? '取消全选' : '全选'}</Button>
-              {canUploadPhotos && <Button className="detail-selection-btn" type="tertiary"
-                icon={<FolderInput size={16} />} disabled={!selectedCount} onClick={openAlbumTransfer}>转到相册</Button>}
-              {canDeletePhotos && ownPhotosOnly ?
-            <Button className="detail-selection-btn" onClick={selectOwnUploads} type="tertiary">仅选我上传的</Button> :
-            null}
-              {canPackDownload ? <Button className="detail-selection-btn detail-selection-btn--download" onClick={packDownloadSelected} type="tertiary">直接下载</Button> : null}
-              {uploadTimelineSections.length > 0 ?
-            <IfCan perms={['photos.edit']}>
-                  <Button
-                className="detail-selection-btn"
-                type="tertiary"
-                disabled={selectedCount <= 0 || assigningSection}
-                loading={assigningSection}
-                onClick={() => setMoveSectionVisible(true)}
-                title={selectedCount > 0 ? `把 ${selectedCount} 张照片移入环节` : '先选择照片'}>
-                
-                    移入环节{selectedCount > 0 ? ` (${selectedCount})` : ''}
-                  </Button>
-                </IfCan> :
-            null}
-            </div>
-          </div> :
-        null}
         {albumTransfer && <AlbumPhotoTransferDialog {...albumTransfer}
           onClose={() => setAlbumTransfer(null)} onComplete={handleAlbumTransferComplete} />}
 

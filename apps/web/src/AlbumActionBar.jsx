@@ -16,13 +16,19 @@ function adaptiveOutline(expanded) {
 export default function AlbumActionBar({
   label = '相册底部操作', selecting, selectedCount = 0, onSelect, onFunctions, functionsOpen,
   primaryLabel, primaryHint, primaryDisabled = false, primaryProps = {}, dragActive = false, hovered = false,
-  variant = 'joined', inactive = false, onDelete, deleteDisabled = false,
+  variant = 'joined', inactive = false, onDelete, deleteDisabled = false, selectionContent,
 }) {
   const clipId = `album-dock-${React.useId().replace(/:/g, '')}`;
   const albumDock = variant === 'adaptive-album';
   const adaptive = variant === 'adaptive' || albumDock;
   const expanded = adaptive && (selecting || albumDock);
   const previousSelection = React.useRef(selecting);
+  const selectButton = React.useRef(null);
+  React.useLayoutEffect(() => {
+    if (albumDock && !selecting && previousSelection.current && document.activeElement === document.body) {
+      selectButton.current?.focus({ preventScroll: true });
+    }
+  }, [albumDock, selecting]);
   const [morphing, setMorphing] = React.useState(false);
   React.useEffect(() => {
     const changed = previousSelection.current !== selecting;
@@ -34,6 +40,7 @@ export default function AlbumActionBar({
     const timer = setTimeout(() => setMorphing(false), 640);
     return () => clearTimeout(timer);
   }, [variant, selecting]);
+  if (selecting && selectionContent) return inactive ? null : selectionContent;
   const outline = adaptiveOutline(expanded);
   return createPortal(<nav className={`detail-bottom-nav${variant === 'notched' ? ' detail-bottom-nav--notched' : ''}${adaptive ? ' detail-bottom-nav--adaptive' : ''}${expanded ? ' is-expanded' : ''}${morphing ? ' is-morphing' : ''}${adaptive && selecting ? ' is-selecting' : ''}${dragActive ? ' is-drag-active' : ''}`}
     aria-label={label} inert={inactive ? '' : undefined} aria-hidden={inactive || undefined}
@@ -49,7 +56,7 @@ export default function AlbumActionBar({
     {variant === 'notched' && <span className="detail-bottom-nav-surface" aria-hidden="true">
       <svg viewBox="0 0 340 60" preserveAspectRatio="none"><path d={notchPath} vectorEffect="non-scaling-stroke" /></svg>
     </span>}
-    <button type="button" className={`detail-bottom-nav-item detail-bottom-nav-item--select${selecting ? ' is-active' : ''}`}
+    <button type="button" ref={selectButton} className={`detail-bottom-nav-item detail-bottom-nav-item--select${selecting ? ' is-active' : ''}`}
       onClick={onSelect} aria-pressed={Boolean(selecting)} aria-label={adaptive && selecting ? `完成选择${selectedCount ? `，已选 ${selectedCount} 项` : ''}` : undefined}>
       <span className="detail-bottom-nav-icon detail-bottom-nav-icon--select" aria-hidden="true">{selecting ? '\u2713' : ''}</span>
       <span>{selecting ? (adaptive ? '完成' : (selectedCount ? `已选 ${selectedCount}` : '完成')) : '选择'}</span>

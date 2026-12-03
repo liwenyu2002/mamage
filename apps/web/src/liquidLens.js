@@ -23,9 +23,7 @@ const LENS_SELECTORS = [
 '.detail-bottom-nav',
 '.detail-bottom-upload',
 '.detail-actions-sheet',
-'.detail-selection-inline',
 '.viewer-tone-panel',
-'.detail-select-fab',
 '.detail-actions-fab'];
 
 
