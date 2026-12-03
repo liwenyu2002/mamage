@@ -21,7 +21,7 @@ function fixture(handler){
  vm.runInNewContext(cacheCode, { module: cacheModule, exports: cacheModule.exports, require: () => sessionModule.exports, Map });
  const sandbox={module,exports:module.exports,window:{location:{protocol:'http:'}},Map,Promise,Number,Math,JSON,encodeURIComponent,AbortController,setTimeout,clearTimeout,
   Date:class extends Date{static now(){return clock;}},
-  require(name){if(name==='./directMediaCache')return cacheModule.exports;if(name==='./request')return requestModule.exports;if(name==='./authService')return{getToken:()=>token};if(name==='./mediaDownload')return{createMediaDownloader:()=>()=>{}};throw Error(name);},
+  require(name){if(name==='../utils/photoMedia')return require('../../server/lib/editor_shared/mediaKind.mjs');if(name==='./directMediaCache')return cacheModule.exports;if(name==='./request')return requestModule.exports;if(name==='./authService')return{getToken:()=>token};if(name==='./mediaDownload')return{createMediaDownloader:()=>()=>{}};throw Error(name);},
   fetch:async(url,input)=>{calls.push({url,input});const body=await handler(url,input,{clock:()=>clock,advance:n=>{clock+=n;}});return new Response(JSON.stringify(body),{status:body.status||200,headers:{'Content-Type':'application/json'}});},
  };
  vm.runInNewContext(requestCode,{...sandbox,module:requestModule,exports:requestModule.exports,require:name=>name === './httpError.mjs' ? require('../src/services/httpError.mjs') : name === './requestDeadline' ? deadlineModule.exports : sessionModule.exports});

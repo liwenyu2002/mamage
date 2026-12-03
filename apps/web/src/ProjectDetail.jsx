@@ -10,7 +10,7 @@ import AlbumTimelineEditor from './AlbumTimelineEditor';
 import SimilarPhotoCard from './SimilarPhotoCard';
 import StagedMediaPreview from './StagedMediaPreview';
 import useUploadStaging, { acceptedUploadFiles, groupStagedFiles, stagedFilesBySection, uploadFileGroups, MOBILE_MEDIA_ACCEPT, DESKTOP_MEDIA_ACCEPT } from './useUploadStaging';
-import { getMediaKind as getMediaTypeFromItem, isImageUrl, mediaFileExtension } from './utils/photoMedia';
+import { getMediaKind as getMediaTypeFromItem, isImageUrl, mediaDownloadName, videoFileSource } from './utils/photoMedia';
 import { ViewerInfoButton, ViewerOriginalButton } from './ui/ViewerControls';
 import { createPhotoFaceRead } from './services/photoFaceRead';
 import useAlbumSelection from './useAlbumSelection';
@@ -1917,15 +1917,18 @@ function ProjectDetailInner({
   }, []);
 
   const downloadRenderedPhoto = React.useCallback(async (meta, index, options = {}) => {
-    const url = meta?.originalSrc || meta?.url || meta?.thumbSrc || images[index];
+    const video = isVideoMeta(meta);
+    const source = meta?.originalSrc || meta?.url || meta?.thumbSrc || images[index];
+    const file = video ? videoFileSource(source, getVideoPlaybackCandidate(meta)) : {url:source};
+    const url = file?.url;
     if (!url) throw new Error('无法获取媒体资源');
     const adjustments = options.adjustments || getDownloadAdjustmentForMeta(meta);
     const baseName = buildDownloadBaseName(meta, index);
 
-    if (isVideoMeta(meta) || options.forceOriginal || isDefaultPhotoAdjustments(adjustments)) {
+    if (video || options.forceOriginal || isDefaultPhotoAdjustments(adjustments)) {
       const photoId = getPhotoRecordId(meta);
-      await downloadOriginalMedia({ photoId, url, filename: `${baseName}${mediaFileExtension(url, isVideoMeta(meta) ? '' : '.jpg')}`, forceOriginal: options.forceOriginal });
-      return { rendered: false };
+      await downloadOriginalMedia({ photoId, url, filename: mediaDownloadName(baseName, file, video ? '.mp4' : '.jpg'), forceOriginal: !video && options.forceOriginal });
+      return { rendered: false, playback: file.variant === 'playback' };
     }
 
     let objectUrl = '';
@@ -1962,65 +1965,16 @@ function ProjectDetailInner({
   images]
   );
 
-  const downloadCurrentPhoto = React.useCallback(async () => {
-    const idx = viewerIndex;
-    const meta = photoMetas && photoMetas[idx] || {};
-    const url = meta.originalSrc || meta.url || meta.thumbSrc || images[idx];
-    if (!url) return Toast.warning('无法获取媒体资源');
+  const downloadOne = React.useCallback(async (index, options) => {
+    const meta = photoMetas?.[index];
     try {
-      const result = await downloadRenderedPhoto(meta, idx, {
-        adjustments: viewerToneVisible ? viewerToneDraft : undefined,
-        forceOriginal: viewerToneVisible ? viewerToneComparing || viewerToneHoldingOriginal : viewerShowOriginal,
-      });
-      Toast.success(currentViewerIsVideo ? '已开始下载视频' : result.rendered ? '已下载调色后的照片' : '已开始下载原图');
-    } catch (err) {
-      console.error('downloadCurrentPhoto error', err);
-      Toast.error(err?.message || '下载失败');
+      const result = await downloadRenderedPhoto(meta, index, options);
+      if (isVideoMeta(meta)) Toast.success(result.playback ? '已开始下载视频播放版' : '已开始下载视频');
+      else Toast.success(result.rendered ? '已下载调色后的照片' : '已开始下载原图');
+    } catch (error) {
+      Toast.error(error?.message || '下载失败');
     }
-  }, [viewerIndex, photoMetas, images, downloadRenderedPhoto, currentViewerIsVideo,
-    viewerToneVisible, viewerToneDraft, viewerToneComparing, viewerToneHoldingOriginal, viewerShowOriginal]);
-
-  const downloadSelectedIndividually = React.useCallback(async () => {
-    const idxs = selectedIndexes;
-    if (!idxs.length) return Toast.warning('未选择照片');
-    let prepared = 0;
-    let rendered = 0;
-    let failed = 0;
-    if (idxs.length > 1) Toast.info('正在准备下载照片');
-
-    for (const i of idxs) {
-      const meta = photoMetas && photoMetas[i] || {};
-      const url = meta.originalSrc || meta.url || meta.thumbSrc || images[i];
-      if (!url) continue;
-      try {
-        const result = await downloadRenderedPhoto(meta, i);
-        if (result.rendered) rendered += 1;
-        prepared += 1;
-      } catch (e) {
-        console.error('downloadSelectedIndividually item failed', e);
-        failed += 1;
-      }
-      if (prepared + failed < idxs.length) {
-        await new Promise((resolve) => setTimeout(resolve, 90));
-      }
-    }
-
-    if (prepared > 0) {
-      if (failed > 0) {
-        Toast.warning(`已下载 ${prepared}/${idxs.length} 张，${failed} 张失败`);
-      } else {
-        Toast.success(rendered > 0 ? `已开始下载 ${prepared} 张（${rendered} 张已烘焙调色）` : `已开始下载 ${prepared} 张`);
-      }
-      if (prepared > 1) {
-        Toast.info('若浏览器仅下载 1 张，请在浏览器设置里允许该站点“多文件下载”');
-      }
-    } else {
-      Toast.error('下载失败');
-    }
-  }, [selectedIndexes, photoMetas, images, downloadRenderedPhoto]);
-
-
-
+  }, [photoMetas, downloadRenderedPhoto]);
 
   const packDownloadSelected = React.useCallback(() => {
     const count = selectedIndexes.length;
@@ -2039,11 +1993,9 @@ function ProjectDetailInner({
       content: '将直接下载当前选中的照片或视频。',
       okText: '开始下载',
       cancelText: '取消',
-      onOk: () => {
-        downloadSelectedIndividually();
-      }
+      onOk: () => downloadOne(selectedIndexes[0])
     });
-  }, [selectedIndexes, downloadSelectedIndividually, photoMetas]);
+  }, [selectedIndexes, downloadOne, photoMetas]);
 
   const resolvedProject = project || initialProject;
 
@@ -5664,7 +5616,11 @@ function ProjectDetailInner({
                     className="viewer-dock-btn viewer-dock-btn--primary"
                     title={currentViewerIsVideo ? '下载该视频' : viewerToneVisible ? viewerToneComparing ? '下载原图' : '下载当前调色' : '下载该照片'}
                     disabled={viewerToneVisible && (viewerToneAnalyzing || Boolean(viewerToneError))}
-                    onClick={(e) => {e.stopPropagation();downloadCurrentPhoto();}}>
+                    onClick={event => {
+                      event.stopPropagation();
+                      downloadOne(viewerIndex, { adjustments: viewerToneVisible ? viewerToneDraft : undefined,
+                        forceOriginal: viewerToneVisible ? viewerToneComparing || viewerToneHoldingOriginal : viewerShowOriginal });
+                    }}>
                     
                     <IconDownload />
                     <span>下载</span>

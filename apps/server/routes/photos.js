@@ -4,7 +4,6 @@ const { attachVideoProcessingState } = require('../lib/video_processing_state');
 const router = express.Router();
 const { pool, buildUploadUrl, buildInternalMediaUrl } = require('../db');
 const fs = require('fs');
-const path = require('path');
 const crypto = require('crypto');
 const { populateReqUserFromAuthIfPresent } = require('../lib/request_user');
 const fetch = require('node-fetch');
@@ -66,6 +65,8 @@ const { renderAdjustedPhotoBuffer, renderPhotoToneWorkingCopy } = require('../li
 const { preparePhotoEdit } = require('../lib/photo_tone/save.cjs');
 const { getBakedEdit, editRevision, editableSourceUrl, displayPhotoRow, publicAdjustments } = require('../lib/photo_tone/artifacts.cjs');
 const ZIP_TICKET_TTL_MS = Math.max(15000, Number(process.env.PHOTO_ZIP_TICKET_TTL_MS || 2 * 60 * 1000));
+const { getMediaKind, isImageUrl, mediaFileExtension } = require('../lib/editor_shared/mediaKind.mjs');
+const { storedVideoFile } = require('../lib/video_semantic_source');
 const { createVideoDownloads, parseZipIds, archiveName, archiveRevision } = require('../lib/video_download');
 const videoDownloads = createVideoDownloads({
   pool, storage: cosStorage, requirePhotosAccess, buildMediaUrl, maxIds: MAX_ZIP_PHOTOS,
@@ -106,11 +107,6 @@ function canUseDirectStorage(req) {
     && requestProtocol(req) === 'http'
     && DIRECT_STORAGE_ALLOWED_HOSTS.has(requestHostName(req))
   );
-}
-
-function getExtFromStorageKey(key) {
-  const ext = path.extname(String(key || '').split('?')[0]);
-  return ext && /^[.][a-z0-9]{2,8}$/i.test(ext) ? ext : '';
 }
 
 function getDirectZipJobKey() {
@@ -1317,7 +1313,7 @@ async function handleZipRequest(req, res) {
     try {
       for (const row of rows) {
         if (clientClosed) break;
-        const baked = getBakedEdit(row);
+        const baked = row.type === 'video' ? null : getBakedEdit(row);
         const source = String(baked?.url || row.url || '').trim();
         if (!source) throw new Error('ZIP_ENTRY_MISSING');
         const name = zipFolder + '/' + row.name;
@@ -1516,18 +1512,22 @@ router.get('/:id/direct-url', requirePermission('photos.view'), async (req, res)
     if (!['original', 'thumb', 'public', 'playback'].includes(variant)) {
       return res.status(400).json({ error: 'invalid variant' });
     }
+    const download = req.query.download === '1';
+    const downloadVideo = download && getMediaKind(row) === 'video' && ['original', 'playback'].includes(variant);
+    const preferPlayback = variant === 'playback' && row.playbackUrl && !isImageUrl(row.playbackUrl);
+    const file = downloadVideo ? storedVideoFile(preferPlayback ? { ...row, url: null } : row) : null;
+    if (downloadVideo && !file) return res.status(409).json({ error: 'VIDEO_SOURCE_UNAVAILABLE' });
     const displayRow = req.query.original === '1' ? row : displayPhotoRow(row);
-    const raw = variant === 'thumb'
-      ? (displayRow.thumbUrl || displayRow.url)
-      : (variant === 'public'
-        ? (getBakedEdit(displayRow) ? displayRow.url : (row.publicDownloadUrl || row.url || row.thumbUrl))
-        : (variant === 'playback' ? (row.playbackUrl || row.url || row.thumbUrl) : (displayRow.url || displayRow.thumbUrl)));
+    let raw = displayRow.url || displayRow.thumbUrl;
+    if (file) raw = file.url;
+    else if (variant === 'thumb') raw = displayRow.thumbUrl || displayRow.url;
+    else if (variant === 'public' && !getBakedEdit(displayRow)) raw = row.publicDownloadUrl || row.url || row.thumbUrl;
+    else if (variant === 'playback') raw = row.playbackUrl || row.url || row.thumbUrl;
     const key = cosStorage.keyFromUrlOrPath(raw);
     if (!key) return res.status(404).json({ error: 'photo source not found' });
 
-    const download = String(req.query.download || '') === '1';
-    const fallbackName = download && row.type === 'video' ? await videoDownloads.filename(req, id)
-      : `${String(row.title || `photo-${id}`).replace(/[\\/:*?"<>|]/g, '_') || `photo-${id}`}${getExtFromStorageKey(key)}`;
+    const fallbackName = file ? await videoDownloads.filename(req, id, file)
+      : `${String(row.title || `photo-${id}`).replace(/[\\/:*?"<>|]/g, '_') || `photo-${id}`}${mediaFileExtension(key)}`;
     const signed = await cosStorage.signedGetUrl(key, {
       expires: /^(uploads\/units\/|uploads\/photo-edits\/)/.test(key)
         ? 60 : Math.max(60, Number(process.env.COS_SIGNED_READ_EXPIRES_SECONDS || 900)),

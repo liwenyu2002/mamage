@@ -3,7 +3,7 @@ import React from 'react';
 import useMaxWidth from './useMaxWidth';
 import ReactDOM from 'react-dom';
 import { Archive, ArrowDownToLine, ClipboardCopy, FolderInput, List, Share2, Trash2, X } from 'lucide-react';
-import { getMediaThumbnail, getPhotoId } from './utils/photoMedia';
+import { getMediaThumbnail, getPhotoId, countMediaItems, formatMediaSummary } from './utils/photoMedia';
 import './TransferStation.css';
 import { Button, Toast, Tooltip, Modal } from './ui';
 import { getAll, addMany, clear, getMediaKind, subscribe, removeById, canDragStationPhotos } from './services/transferStore';
@@ -33,21 +33,6 @@ async function storeItems(items) {
   if (full || invalid || memoryOnly) Toast.warning(message);
   else if (added) Toast.success(message);
   else if (duplicates) Toast.info(message);
-}
-
-function countMediaItems(items) {
-  return (items || []).reduce((summary, item) => {
-    if (getMediaKind(item) === 'video') summary.videos += 1;else
-    summary.photos += 1;
-    return summary;
-  }, { photos: 0, videos: 0 });
-}
-
-function formatMediaSummary(summary) {
-  const parts = [];
-  if (summary && summary.photos) parts.push(`${summary.photos} 张照片`);
-  if (summary && summary.videos) parts.push(`${summary.videos} 个视频`);
-  return parts.join(' · ') || '0 项媒体';
 }
 
 function getMediaLabel(item) {

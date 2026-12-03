@@ -1,3 +1,4 @@
+import { getMediaKind, videoFileSource } from '../utils/photoMedia';
 import { request } from './request';
 import { getToken } from './authService';
 import { createMediaDownloader } from './mediaDownload';
@@ -113,6 +114,7 @@ export const downloadOriginalMedia = createMediaDownloader({
     const source = value => original && value ? `${value}${value.includes('?') ? '&' : '?'}original=1` : value;
     if (!photoId || !getToken()) return source(url);
     const fresh = await request(`/api/photos/${encodeURIComponent(String(photoId))}`, { timeoutMs: 10000 });
+    if (getMediaKind(fresh) === 'video') return videoFileSource(fresh.url, fresh.playbackUrl || fresh.playback_url)?.url;
     return source(fresh?.url);
   },
 });

@@ -1,19 +1,21 @@
 const { buildInternalMediaUrl } = require('../db');
 const cosStorage = require('./cos_storage');
-const { isImageUrl } = require('./editor_shared/mediaKind.mjs');
+const { videoFileSource, mediaPath } = require('./editor_shared/mediaKind.mjs');
+
+function storedVideoFile(row, storage = cosStorage) {
+  const file = videoFileSource(row?.url, row?.playback_url || row?.playbackUrl);
+  if (!file) return null;
+  if (file.variant === 'original') return /^https?:\/\//i.test(file.url) ? file : { ...file, url: mediaPath(file.url) };
+  // Derived playback files are gallery assets, including links to retired proxy hosts.
+  const key = storage.keyFromUrlOrPath(mediaPath(file.url));
+  if (!key?.startsWith('uploads/') || !storage.isSafeKey(key)) return null;
+  return { ...file, url: key };
+}
 
 /** Resolve an analysis source without materialising a full video on the server. */
 async function resolveVideoAnalysisInput(row) {
-  let source = String(row?.url || '').trim();
-  if (!source || isImageUrl(source)) {
-    const playback = String(row?.playback_url || '').trim();
-    if (!playback || isImageUrl(playback)) throw new Error('video source missing');
-    // A derived playback asset belongs to gallery storage. Resolve its key there
-    // even if the stored link still points to an old host or carries an expired signature.
-    const key = cosStorage.keyFromUrlOrPath(playback.split(/[?#]/, 1)[0]);
-    if (!key?.startsWith('uploads/') || !cosStorage.isSafeKey(key)) throw new Error('video playback unavailable');
-    source = '/' + key;
-  }
+  const source = storedVideoFile(row)?.url;
+  if (!source) throw new Error('video source missing');
   const key = cosStorage.keyFromUrlOrPath(source);
   if (key && cosStorage.isConfigured() && cosStorage.isSafeKey(key)) {
     const signed = await cosStorage.signedGetUrl(key, { expires: 6 * 60 * 60 });
@@ -25,4 +27,4 @@ async function resolveVideoAnalysisInput(row) {
   return internal;
 }
 
-module.exports = { resolveVideoAnalysisInput };
+module.exports = { storedVideoFile, resolveVideoAnalysisInput };

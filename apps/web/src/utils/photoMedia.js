@@ -1,14 +1,7 @@
 import { getMediaKind } from '../../../server/lib/editor_shared/mediaKind.mjs';
-export { getMediaKind, isImageUrl } from '../../../server/lib/editor_shared/mediaKind.mjs';
+export { getMediaKind, isImageUrl, countMediaItems, mediaFileExtension, mediaDownloadName, videoFileSource } from '../../../server/lib/editor_shared/mediaKind.mjs';
 import { parseRecordId as parsePhotoId } from './recordId';
 export { parsePhotoId };
-
-export function mediaFileExtension(url, fallback = '') {
-  try {
-    const path = new URL(url, 'http://media.local').pathname;
-    return path.match(/\.[a-z0-9]{2,8}$/i)?.[0].toLowerCase() || fallback;
-  } catch { return fallback; }
-}
 
 export function getMediaThumbnail(item, kind = getMediaKind(item)) {
   const candidate = item?.thumbUrl || item?.thumbSrc || '';
@@ -20,4 +13,9 @@ export { mergePage as mergePhotoPage } from './mergePage';
 
 export function getPhotoId(item) {
   return parsePhotoId(item?.id) ?? parsePhotoId(item?.photoId ?? item?.photo_id);
+}
+
+export function formatMediaSummary(counts, empty = '0 项媒体') {
+  return [counts?.photos && `${counts.photos} 张照片`, counts?.videos && `${counts.videos} 个视频`]
+    .filter(Boolean).join(' · ') || empty;
 }

@@ -35,7 +35,7 @@ const dist = process.env.MAMAGE_MEDIA_QA_DIST || path.resolve(__dirname, '../dis
   const results = [];
   try {
     const cases = process.env.MAMAGE_MEDIA_QA_RED ? [{ kind: 'single-video', width: 1440, mode: 'denied' }]
-      : ['single-video', 'single-photo'].flatMap(kind => [1440, 390].map(width => ({ kind, width, mode: 'denied' })))
+      : ['single-video', 'single-photo', 'poster-video', 'camera-mov'].flatMap(kind => [1440, 390].map(width => ({ kind, width, mode: 'denied' })))
         .concat(['working', 'cors', 'refresh', 'preflight', 'eligibility'].map((mode, i) => ({ kind: 'single-video', width: i % 2 ? 390 : 1440, mode })));
     for (const { kind, width, mode } of cases) {
       const context = await browser.newContext({ viewport: { width, height: 960 }, acceptDownloads: true });
@@ -48,6 +48,8 @@ const dist = process.env.MAMAGE_MEDIA_QA_DIST || path.resolve(__dirname, '../dis
         url: `/api/image/original-${id}.${kind === 'single-video' || (kind === 'mixed' && i === 0) ? 'mp4' : 'jpg'}?ma=expired-fixture`,
         thumbUrl: '/api/image/thumb.jpg', title: '下载验收', photographerId: 7, aiStatus: 'done',
       }));
+      if (kind === 'poster-video') photos[0].playbackUrl = '/api/image/interview.mp4?ma=expired-fixture';
+      if (kind === 'camera-mov') photos[0].url = '/api/image/lecture.MOV?ma=expired-fixture';
       const album = { id: 9001, name: '下载窗口验收', images: photos, unitId: 1, adminId: 7, count: photos.length };
       const actor = { id: 7, name: '下载验收', role: 'admin', activeUnitId: 1, permissions: ['photos.view', 'photos.zip', 'projects.view', 'upload.photo'] };
       const apiCalls = []; let eligibilityCalls = 0, signatureCalls = 0;
@@ -71,7 +73,7 @@ const dist = process.env.MAMAGE_MEDIA_QA_DIST || path.resolve(__dirname, '../dis
           const responseMode = mode === 'eligibility' || (mode === 'refresh' && signatureCalls > 1) ? 'working' : mode === 'refresh' ? 'denied' : mode;
           data = { url: `${storageBase}/original.mp4?mode=${responseMode}`, expiresIn: 60 };
         }
-        else if (/^\/api\/photos\/\d+$/.test(p)) { const photo = photos.find(photo => String(photo.id) === p.split('/').pop()); data = { ...photo, url: photo.url.replace('expired-fixture', 'fresh-fixture') }; }
+        else if (/^\/api\/photos\/\d+$/.test(p)) { const photo = photos.find(photo => String(photo.id) === p.split('/').pop()); data = { ...photo, url: photo.url.replace('expired-fixture', 'fresh-fixture'), playbackUrl: photo.playbackUrl?.replace('expired-fixture', 'fresh-fixture') }; }
         else if (p === '/api/album-desktop') data = { albums: [album], groups: [], preferences: {}, scope: { userId: 7, organizationId: 2, unitId: 1 } };
         return route.fulfill({ contentType: 'application/json', body: JSON.stringify(data) });
       });
@@ -87,7 +89,8 @@ const dist = process.env.MAMAGE_MEDIA_QA_DIST || path.resolve(__dirname, '../dis
       await page.getByRole('button', { name: '全选', exact: true }).click();
       await page.getByRole('button', { name: '直接下载', exact: true }).click();
       await page.getByRole('button', { name: '开始下载', exact: true }).click();
-      await page.getByText(`已开始下载 ${photos.length} 张`, { exact: true }).waitFor();
+      const expected = kind === 'single-photo' ? '已开始下载原图' : kind === 'poster-video' ? '已开始下载视频播放版' : '已开始下载视频';
+      await page.getByText(expected, {exact:true}).waitFor();
       assert.ok((await page.evaluate(() => window.__downloadTargets)).every(target => target !== '_blank'), 'Downloads must not target a new storage error tab');
       let deadline;
       try { await Promise.race([settled, new Promise((_, reject) => { deadline = setTimeout(() => reject(Error('Download did not start')), 5000); })]); }
@@ -95,6 +98,11 @@ const dist = process.env.MAMAGE_MEDIA_QA_DIST || path.resolve(__dirname, '../dis
       assert.equal(popups.length, 0, 'Downloads must not open storage AccessDenied tabs');
       assert.equal(downloads.length, photos.length, 'Every original must reach the browser downloader');
       for (const download of downloads) { assert.equal(await download.failure(), null); assert.deepEqual(fs.readFileSync(await download.path()), payload); }
+      if (kind === 'poster-video' || kind === 'camera-mov') {
+        const target = new URL(downloads[0].url());
+        assert.equal(target.pathname, kind === 'poster-video' ? '/api/image/interview.mp4' : '/api/image/lecture.MOV');
+        assert.equal(target.searchParams.get('ma'), 'fresh-fixture');
+      }
       assert.equal(page.url(), base + '/?projectId=9001'); assert.deepEqual(errors, []);
       assert.ok(requests.every(request => !request.auth), 'Never send website bearer credentials to storage');
       const expectsDirect = ['working', 'refresh', 'preflight', 'eligibility'].includes(mode);

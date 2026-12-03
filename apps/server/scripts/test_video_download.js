@@ -54,6 +54,31 @@ test('IDs and filenames reject unsafe input; duplicate titles produce distinct s
   assert.equal(mediaFilename({ id: 8, type: 'normal', url: 'uploads/no-extension' }), 'MaMage_8.jpg');
 });
 
+test('download manifests and ZIPs use the same video file as the gallery for historical uploads', async () => {
+  const movie = 'uploads/campus/Opening.MOV', playback = 'uploads/campus/interview.mp4';
+  const f = await fixture({rows:[
+    {id:1, type:'normal', title:'开幕式', url:movie, playback_url:'uploads/campus/preview.mp4'},
+    {id:2, type:'normal', title:'采访', url:'uploads/campus/poster.jpg', playback_url:playback},
+    {id:3, type:'normal', title:'合影', url:'uploads/campus/group.jpg', playback_url:'uploads/campus/preview.jpg'},
+    {id:4, type:'video', title:'缺失视频', url:'uploads/campus/frame.jpg'},
+  ]});
+  try {
+    const manifest = await post(f.base, '/manifest', {photoIds:[1,2]});
+    assert.equal(manifest.status, 200);
+    const info = await manifest.json();
+    assert.deepEqual(info.mediaCounts, {videos:2, photos:0});
+    assert.deepEqual(info.items.map(item => item.name), ['开幕式_1.mov', '采访_2_播放版.mp4']);
+    const mixed = await (await post(f.base, '/summary', {photoIds:[1,2,3]})).json();
+    assert.deepEqual(mixed.mediaCounts, {videos:2, photos:1});
+    const zip = await post(f.base, '/zip', {photoIds:[1,2]});
+    assert.equal(zip.status, 200);
+    await zip.arrayBuffer();
+    assert.deepEqual(f.calls.reads, [movie, playback]);
+    assert.equal((await post(f.base, '/manifest', {photoIds:[3]})).status, 422);
+    assert.equal((await post(f.base, '/summary', {photoIds:[4]})).status, 409);
+  } finally { await f.close(); }
+});
+
 test('manifest is metadata-only, preserves selected order, and source never returns mixed HTTP to HTTPS', async () => {
   const f = await fixture();
   try {

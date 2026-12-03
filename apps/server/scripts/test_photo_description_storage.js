@@ -167,7 +167,7 @@ test('video analysis keeps the original or resolves the gallery playback object 
       assert.equal(await resolveVideoAnalysisInput({url:'/uploads/poster.JPG', playback_url:playback}), buildInternalMediaUrl('/uploads/derived.mp4'));
     }
     await assert.rejects(resolveVideoAnalysisInput({url:'/uploads/poster.JPG', playback_url:'/uploads/poster.webp'}), /video source missing/);
-    await assert.rejects(resolveVideoAnalysisInput({playback_url:'https://external.example.org/movie.mp4'}), /video playback unavailable/);
+    await assert.rejects(resolveVideoAnalysisInput({playback_url:'https://external.example.org/movie.mp4'}), /video source missing/);
     storage.isConfigured = () => true;
     storage.signedGetUrl = async key => ({signedUrl:'signed/' + key});
     assert.equal(await resolveVideoAnalysisInput({playback_url:'/uploads/film.mp4'}), 'signed/uploads/film.mp4');

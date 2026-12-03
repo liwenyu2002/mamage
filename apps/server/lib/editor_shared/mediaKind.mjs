@@ -4,9 +4,13 @@ const videoPath = new RegExp(VIDEO_EXTENSION_PATTERN, 'i');
 export const IMAGE_EXTENSION_PATTERN = '[.](jpe?g|png|webp|gif|avif|heic|heif|bmp|tiff?|svg|ico|jxl|apng)$';
 const imagePath = new RegExp(IMAGE_EXTENSION_PATTERN, 'i');
 
+export function mediaPath(value) {
+  return String(value || '').trim().split(/[?#]/, 1)[0];
+}
+
 export function isImageUrl(url) {
   const raw = typeof url === 'string' ? url.trim() : '';
-  return /^data:image\//i.test(raw) || imagePath.test(raw.split(/[?#]/, 1)[0]);
+  return /^data:image\//i.test(raw) || imagePath.test(mediaPath(raw));
 }
 
 export function getMediaKind(item) {
@@ -20,5 +24,30 @@ export function getMediaKind(item) {
   const url = typeof item === 'string' ? item : item.url || item.originalSrc || item.originalUrl
     || item.fullUrl || item.cosUrl || item.src || item.fileUrl || item.publicDownloadUrl
     || item.playbackUrl || item.playback_url || item.playbackSrc || item.thumbUrl || item.thumbSrc || '';
-  return videoPath.test(String(url).trim().split(/[?#]/, 1)[0]) ? 'video' : 'image';
+  return videoPath.test(mediaPath(url)) ? 'video' : 'image';
+}
+
+// Gallery rows can store a poster in the original column alongside the playable file.
+export function videoFileSource(original, playback) {
+  const url = String(original || '').trim();
+  if (url && !isImageUrl(url)) return { url, variant: 'original' };
+  const proxy = String(playback || '').trim();
+  return proxy && !isImageUrl(proxy) ? { url: proxy, variant: 'playback' } : null;
+}
+
+export function mediaFileExtension(url, fallback = '') {
+  try {
+    const path = new URL(url, 'http://media.local').pathname;
+    return path.match(/\.[a-z0-9]{2,8}$/i)?.[0].toLowerCase() || fallback;
+  } catch { return fallback; }
+}
+
+export function mediaDownloadName(base, file, fallback = '') {
+  return base + (file.variant === 'playback' ? '_播放版' : '') + mediaFileExtension(file.url, fallback);
+}
+
+export function countMediaItems(items = []) {
+  let videos = 0;
+  for (const item of items) if (getMediaKind(item) === 'video') videos++;
+  return { videos, photos: items.length - videos };
 }

@@ -332,6 +332,14 @@ test('album and selected-photo share responses use originals even without a publ
     assert.equal(response.body.photos[0].url, null);
     assert.equal(response.body.photos[0].playbackUrl, null);
     assert.equal(new URL(response.body.photos[0].thumbUrl).pathname, '/api/image/uploads/units/1/thumb.jpg');
+    f.db.exec("UPDATE photos SET type='normal',url='/uploads/units/1/interview.MOV',playback_url='/uploads/units/1/clip.mp4' WHERE id=1");
+    response = await call('/share/original-test');
+    assert.equal(response.body.photos[0].type, 'video');
+    assert.equal(new URL(response.body.photos[0].url).pathname, '/api/image/uploads/units/1/clip.mp4');
+    f.db.exec("UPDATE photos SET playback_url='/uploads/units/1/preview.jpg' WHERE id=1");
+    response = await call('/share/original-test');
+    assert.equal(response.body.photos[0].url, null);
+    assert.equal(response.body.photos[0].publicDownloadUrl, null);
   });
 });
 

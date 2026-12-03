@@ -1,4 +1,5 @@
-const path = require('node:path');
+const { getMediaKind, mediaDownloadName, countMediaItems } = require('./editor_shared/mediaKind.mjs');
+const { storedVideoFile } = require('./video_semantic_source');
 const crypto = require('node:crypto');
 const { parseRecordId } = require('./record_id');
 const { finished } = require('node:stream/promises');
@@ -36,12 +37,10 @@ function parseVideoIds(value, max = 1000) {
 }
 
 function mediaFilename(row) {
-  const ext = path.extname(String(row.url).split('?')[0]).toLowerCase();
-  const suffix = /^\.[a-z0-9]{2,8}$/.test(ext) ? ext : row.type === 'video' ? '.mp4' : '.jpg';
   const parts = [...new Set([row.projectName, row.sectionName, String(row.title || '').replace(/\.[a-z0-9]{2,8}$/i, '')]
     .map(value => safeName(value)).filter(Boolean))];
   const title = safeName(parts.join('_')) || 'MaMage';
-  return `${title}_${row.id}${suffix}`;
+  return mediaDownloadName(`${title}_${row.id}`, { url: row.url, variant: row.downloadVariant }, getMediaKind(row) === 'video' ? '.mp4' : '.jpg');
 }
 
 function videoFilename(row) { return mediaFilename({ ...row, type: 'video' }); }
@@ -73,19 +72,22 @@ function createVideoDownloads({ pool, storage, requirePhotosAccess, buildMediaUr
   async function rowsFor(req, input, videosOnly = true) {
     const ids = videosOnly ? parseVideoIds(input, maxIds) : parseZipIds(input, maxIds);
     await requirePhotosAccess(req, ids, 'read');
-    const [rows] = await pool.query(`SELECT p.id, p.url, p.title, p.type, p.adjustments, p.project_id AS projectId, pr.name AS projectName, ts.name AS sectionName
+    const [rows] = await pool.query(`SELECT p.id, p.url, p.playback_url, p.title, p.type, p.adjustments, p.project_id AS projectId, pr.name AS projectName, ts.name AS sectionName
       FROM photos p LEFT JOIN projects pr ON pr.id=p.project_id
       LEFT JOIN project_timeline_sections ts ON ts.id=p.timeline_section_id WHERE p.id IN (?) AND p.organization_id <=> ?`, [ids, req.user?.organization_id ?? null]);
     const byId = new Map(rows.map(row => [Number(row.id), row]));
     return ids.map(id => {
-      const row = displayPhotoRow(byId.get(id));
-      if (!row) { const e = new Error(videosOnly ? 'VIDEO_NOT_FOUND' : 'PHOTO_NOT_FOUND'); e.status = 404; throw e; }
-      if (videosOnly && row.type !== 'video') { const e = new Error('VIDEOS_ONLY'); e.status = 422; throw e; }
+      const raw = byId.get(id);
+      if (!raw) throw Object.assign(Error(videosOnly ? 'VIDEO_NOT_FOUND' : 'PHOTO_NOT_FOUND'), { status: 404 });
+      const video = getMediaKind(raw) === 'video';
+      if (videosOnly && !video) throw Object.assign(Error('VIDEOS_ONLY'), { status: 422 });
+      const file = video ? storedVideoFile(raw, storage) : null;
+      if (video && !file) throw Object.assign(Error('VIDEO_SOURCE_UNAVAILABLE'), { status: 409 });
+      const row = video ? { ...raw, type: 'video', url: file.url, downloadVariant: file.variant } : displayPhotoRow(raw);
       const key = storage.keyFromUrlOrPath(row.url);
-      if ((!key || !storage.isSafeKey(key) || !key.startsWith('uploads/')) && videosOnly) {
-        const e = new Error('VIDEO_SOURCE_UNAVAILABLE'); e.status = 409; throw e;
-      }
-      return { ...row, id, key: key && storage.isSafeKey(key) && key.startsWith('uploads/') ? key : null, name: mediaFilename(row) };
+      const stored = key?.startsWith('uploads/') && storage.isSafeKey(key);
+      if (videosOnly && !stored) throw Object.assign(Error('VIDEO_SOURCE_UNAVAILABLE'), { status: 409 });
+      return { ...row, id, key: stored ? key : null, name: mediaFilename(row) };
     });
   }
   async function sizeOf(key, deadline) {
@@ -124,7 +126,7 @@ function createVideoDownloads({ pool, storage, requirePhotosAccess, buildMediaUr
     return { items: rows.map(row => ({ id: row.id, name: row.name, size: row.size })),
       totalBytes: rows.reduce((sum, row) => sum + (row.size || 0), 0),
       unknownSizeCount: rows.filter(row => row.size === null).length,
-      mediaCounts: { videos: rows.filter(row => row.type === 'video').length, photos: rows.filter(row => row.type !== 'video').length },
+      mediaCounts: countMediaItems(rows),
       zipName: archiveName(rows), maxConcurrent: 2 };
   }
   async function estimateRows(input, signal) {
@@ -148,7 +150,10 @@ function createVideoDownloads({ pool, storage, requirePhotosAccess, buildMediaUr
     return describe(req, res, true);
   }
   async function summary(req, res) { return describe(req, res, false); }
-  async function filename(req, id) { return (await rowsFor(req, [id]))[0].name; }
+  async function filename(req, id, file) {
+    const [row] = await rowsFor(req, [id]);
+    return file ? mediaFilename({ ...row, url: file.url, downloadVariant: file.variant }) : row.name;
+  }
   async function source(req, res) {
     const [row] = await rowsFor(req, [req.body?.photoId]);
     const proxy = new URL(buildMediaUrl(row.url, { userId: req.user.id, photoId: row.id }), 'http://localhost');

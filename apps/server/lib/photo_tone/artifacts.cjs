@@ -1,4 +1,5 @@
 const crypto = require('node:crypto');
+const { getMediaKind } = require('../editor_shared/mediaKind.mjs');
 
 function rawAdjustments(value) {
   try { return typeof value === 'string' ? JSON.parse(value) : value; } catch { return null; }
@@ -29,7 +30,7 @@ function editableSourceUrl(url) {
 }
 function savedDisplayKey(row, key) {
   const baked = getBakedEdit(row);
-  if (!baked || row.type === 'video') return key;
+  if (!baked || getMediaKind(row) === 'video') return key;
   const normalize = value => require('../cos_storage').keyFromUrlOrPath(value);
   if (normalize(row.thumb_url || row.thumbUrl) === key) return baked.thumbUrl;
   if (normalize(row.url) === key) return baked.url;
@@ -38,7 +39,7 @@ function savedDisplayKey(row, key) {
 function displayPhotoRow(row) {
   if (!row) return row;
   const baked = getBakedEdit(row);
-  return baked && row.type !== 'video' ? { ...row, url: baked.url, thumbUrl: baked.thumbUrl } : row;
+  return baked && getMediaKind(row) !== 'video' ? { ...row, url: baked.url, thumbUrl: baked.thumbUrl } : row;
 }
 function publicAdjustments(value, id) {
   if (!value) return null;

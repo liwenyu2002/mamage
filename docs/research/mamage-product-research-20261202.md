@@ -186,3 +186,7 @@ MaMage 可以从当前稿件的图库照片编号、裁切前的原图和已有�
 Microsoft 365 的视频文档明确说明，视频在 OneDrive 或 SharePoint 内复制时会生成独立的转写副本，移动时随视频移动。编辑可在播放器里改文字，读者能点选一段文字跳到对应位置。Premiere 也允许给单个源素材选择转写语言和是否区分讲话者，再把结果带入剪辑工作。应把录像视为这份转写的来源，分享建立后替换成另一段采访时，原分享的副本还需要对应当时的录像。[Microsoft 的转写存储与复制说明](https://support.microsoft.com/en-us/clipchamp/stream-pages/view-edit-and-manage-video-transcripts-and-captions) · [Premiere 单个源文件转写](https://helpx.adobe.com/premiere/desktop/edit-projects/edit-video-using-text-based-editing/transcribe-individual-source-files.html)
 
 可用一段已转写的校园采访、一段无音轨的演出、一段分享后被替换的同名录像做交接验收。让接收人用采访中的一句话打开对应秒数，再检查无音轨素材是否重复进入转写队列、原采访副本中是否出现替换录像的台词。原文件在对象存储中原地被覆盖、数据库路径完全相同时，现有来源比较无法发现这次变化。
+
+### 交付录像时辨认原片和播放版
+
+Adobe Experience Manager Content Hub 让管理员分别配置原始素材与派生版本的下载。用户在下载时能选择可用版本，多个版本可打入一个 ZIP。对校园图库，摄影组接手剪辑时往往需要相机原片；只有网页播放版时，文件名和下载反馈都应说明实际交付的版本。[Adobe 的素材下载与版本配置](https://experienceleague.adobe.com/en/docs/experience-manager-cloud-service/content/assets/content-hub/download-assets-content-hub)

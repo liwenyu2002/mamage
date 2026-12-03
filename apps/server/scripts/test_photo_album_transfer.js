@@ -9,6 +9,7 @@ process.env.ORGANIZATION_UNITS_ACTIVE = '1';
 process.env.PHOTO_PERSON_OBSERVATIONS_ENABLED = '1';
 process.env.MAMAGE_DISTRIBUTED_RUNTIME = '1';
 process.env.MEDIA_URL_SECRET = 'album-transfer-test-only';
+process.env.DIRECT_STORAGE_ALLOWED_HOSTS = '127.0.0.1';
 process.env.UPLOAD_BASE_URL = 'https://mamage.test/api/image';
 
 const { pool } = require('../db');
@@ -489,6 +490,25 @@ async function main() {
     await pool.query("UPDATE photos SET url='/uploads/old-interview.MOV?quality=full' WHERE id=?", [fileOnly]);
     const withPlayback = await photo('old-playback', videosAlbum);
     await pool.query("UPDATE photos SET playback_url='/uploads/proxy.mp4' WHERE id=?", [withPlayback]);
+    const configured = storage.isConfigured;
+    const signedGet = storage.signedGetUrl;
+    try {
+      storage.isConfigured = () => true;
+      storage.signedGetUrl = async (key, options) => ({signedUrl:'https://media.example.test/?' +
+        new URLSearchParams({key, name:options.downloadName}), expiresIn:60});
+      for (const [id, key, suffix] of [[fileOnly, 'uploads/old-interview.MOV', '.mov'], [withPlayback, 'uploads/proxy.mp4', '_播放版.mp4']]) {
+        const signed = new URL((await request('/' + id + '/direct-url?variant=original&download=1')).url);
+        assert.equal(signed.searchParams.get('key'), key);
+        assert.ok(signed.searchParams.get('name').endsWith(suffix));
+        const media = await request('/' + id);
+        const refreshed = new URL(id === fileOnly ? media.url : media.playbackUrl);
+        assert.equal(refreshed.pathname, '/api/image/' + key);
+        assert.ok(await authorizeMediaKey(key, refreshed.searchParams.get('ma')));
+      }
+    } finally {
+      storage.isConfigured = configured;
+      storage.signedGetUrl = signedGet;
+    }
     const recentClip = await photo('current-clip', videosAlbum, actor, sourceUnit, 'video');
     const stills = [];
     for (let i = 0; i < 12; i++) stills.push(await photo('newer-still-' + i, videosAlbum));

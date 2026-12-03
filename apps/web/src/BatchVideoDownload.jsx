@@ -1,3 +1,4 @@
+import { formatMediaSummary } from './utils/photoMedia';
 import React from 'react';
 import { Button } from './ui';
 import { IconClose, IconDownload } from './ui/icons';
@@ -27,8 +28,7 @@ export default function BatchVideoDownload() {
   const failed = job.items.filter(item => ['failed', 'cancelled'].includes(item.status)).length;
   const title = labels[job.status] || '批量下载';
   const startZip = () => { void batchVideoDownload.start(job.ids, { forceZip: true, mediaKind: job.mediaKind }); };
-  const summary = [job.mediaCounts?.photos ? `${job.mediaCounts.photos} 张照片` : '',
-    job.mediaCounts?.videos ? `${job.mediaCounts.videos} 个视频` : ''].filter(Boolean).join(' · ') || `${job.ids.length} 项`;
+  const summary = formatMediaSummary(job.mediaCounts, `${job.ids.length} 项`);
   const hasSize = Number.isFinite(job.totalBytes) && job.unknownSizeCount < job.ids.length;
   return <aside className={`video-download${collapsed ? ' is-collapsed' : ''}`} aria-label="批量下载" aria-live="polite">
     <header>

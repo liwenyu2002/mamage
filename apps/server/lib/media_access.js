@@ -1,3 +1,4 @@
+const { getMediaKind, isImageUrl, mediaPath } = require('./editor_shared/mediaKind.mjs');
 const { findRequestUser } = require('./queries/users');
 const crypto = require('crypto');
 const { pool, buildUploadUrl, UPLOAD_BASE_URL } = require('../db');
@@ -46,7 +47,7 @@ function buildMediaUrl(path, context = null) {
   const url = buildUploadUrl(path);
   if (!url) return url;
   if (!context || !Number(context.photoId)) return url;
-  const key = cosStorage.keyFromUrlOrPath(path);
+  const key = cosStorage.keyFromUrlOrPath(mediaPath(path));
   const unitId = unitIdFromKey(key);
   if (!key || !key.startsWith('uploads/')) return url;
   const proxyBase = String(UPLOAD_BASE_URL || '').replace(/\/+$/, '');
@@ -74,7 +75,7 @@ function buildMediaUrl(path, context = null) {
 
 function buildShareOriginalUrl(path, context) {
   if (!context?.shareId || !context?.photoId) return null;
-  const key = cosStorage.keyFromUrlOrPath(path);
+  const key = cosStorage.keyFromUrlOrPath(mediaPath(path));
   if (!key || !key.startsWith('uploads/') || !cosStorage.isSafeKey(key)) return null;
   return editableSourceUrl(buildMediaUrl(`/${key}`, context));
 }
@@ -82,12 +83,12 @@ function buildShareOriginalUrl(path, context) {
 function publicPhotoMedia(photo, shareId) {
   const context = { shareId, photoId: photo.id };
   const signed = path => path ? buildMediaUrl(path, context) : null;
-  const video = photo.type === 'video';
+  const video = getMediaKind(photo) === 'video';
   const thumbUrl = signed(photo.thumbUrl);
-  const playbackUrl = signed(photo.playbackUrl);
+  const playbackUrl = video && isImageUrl(photo.playbackUrl) ? null : signed(photo.playbackUrl);
   const publicDownloadUrl = video ? null : signed(photo.publicDownloadUrl);
   const url = video ? playbackUrl : buildShareOriginalUrl(photo.url, context) || publicDownloadUrl || thumbUrl;
-  return { url, thumbUrl, publicDownloadUrl, playbackUrl, playback_url: playbackUrl };
+  return { ...(video ? { type: 'video' } : {}), url, thumbUrl, publicDownloadUrl, playbackUrl, playback_url: playbackUrl };
 }
 
 async function authorizeMediaKey(key, token, db = pool, context = null) {
@@ -106,7 +107,7 @@ async function authorizeMediaKey(key, token, db = pool, context = null) {
   if (!photo || (unitId && Number(photo.unit_id) !== unitId)) return false;
   const baked = getBakedEdit(photo);
   const matchingField = ['url', 'thumb_url', 'public_download_url', 'playback_url']
-    .find((field) => photo[field] && cosStorage.keyFromUrlOrPath(photo[field]) === key)
+    .find((field) => photo[field] && cosStorage.keyFromUrlOrPath(mediaPath(photo[field])) === key)
     || (baked && [baked.url, baked.thumbUrl].includes(key) ? 'edited' : null);
   if (!matchingField) return false;
   // The caller may only use this context after authorization returns true.
@@ -121,8 +122,7 @@ async function authorizeMediaKey(key, token, db = pool, context = null) {
   }
 
   if (payload.t === 'share' && Number.isSafeInteger(payload.sh)) {
-    if (photo.type === 'video' && matchingField === 'url') return false;
-    if (photo.type === 'video' && matchingField === 'public_download_url') return false;
+    if (getMediaKind(photo) === 'video' && !['thumb_url', 'playback_url'].includes(matchingField)) return false;
     const [shares] = await db.query(
       `SELECT id, share_type, project_id, sync_mode, folder_share_id, organization_id, unit_id FROM share_links
        WHERE id = ? AND organization_id = ? AND unit_id <=> ?
