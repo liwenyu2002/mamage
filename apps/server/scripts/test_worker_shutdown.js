@@ -63,6 +63,7 @@ test('memory face worker stops claiming queued photos and waits for its active j
   assert.equal(worker.enqueueFaceAutoJob({ photoId: 1 }), true);
   assert.equal(worker.enqueueFaceAutoJob({ photoId: 2 }), true);
   while (!finish) await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual([...await worker.pendingFaceIds([1, 2, 3])], [1, 2]);
   let stopped = false;
   const stop = worker.stop().then(() => { stopped = true; });
   assert.equal(worker.enqueueFaceAutoJob({ photoId: 3 }), false);
@@ -75,10 +76,12 @@ test('memory face worker stops claiming queued photos and waits for its active j
 test('Redis face consumer starts at boot without a new upload and closes owned connections', async () => {
   const events = [];
   class Connection {
+    status = 'ready';
     async quit() { events.push('connection.close'); }
   }
   class Queue {
     constructor() { events.push('queue.start'); }
+    async getJobState(id) { return ({'photo-1':'active', 'photo-2':'completed', 'photo-3':'prioritized'})[id] || 'unknown'; }
     async close() { events.push('queue.close'); }
   }
   class Worker {
@@ -92,6 +95,7 @@ test('Redis face consumer starts at boot without a new upload and closes owned c
   }, { REDIS_URL: 'redis://example.invalid:6379' });
   worker.start(); worker.start();
   assert.deepEqual(events, ['queue.start', 'worker.start']);
+  assert.deepEqual([...await worker.pendingFaceIds([1, 2, 3, 4])], [1, 3]);
   await worker.stop();
   assert.deepEqual(events, ['queue.start', 'worker.start', 'worker.close', 'queue.close', 'connection.close']);
 });

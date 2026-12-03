@@ -3,7 +3,7 @@ const { randomUUID } = require('node:crypto');
 const { enqueueLocalSimilarity, similarityPendingFor } = require('./image_similarity_jobs');
 const { getBakedEdit, rawAdjustments } = require('./photo_tone/artifacts.cjs');
 const { copyUsablePhotoFaces } = require('./queries/faces');
-const { loadPhotos, copyImageEmbeddings, pendingCopyTasks } = require('./queries/photo_album_transfer');
+const { loadPhotos, copyImageEmbeddings, photosWithoutFaceRows, pendingCopyTasks } = require('./queries/photo_album_transfer');
 const { captureTransferObservations, restoreTransferObservations } = require('./photo_person_observations');
 const { copyVideoTimeline } = require('./queries/video_semantics');
 const { coordinator, distributed } = require('./distributed_runtime');
@@ -48,6 +48,8 @@ async function copyPhotoAnalysis(conn, entries, projectId, orgId, lockedSources)
   const observations = await captureTransferObservations(conn, ids);
   const durable = distributed();
   const pending = durable ? await pendingCopyTasks(conn, ids) : new Map();
+  const localFaces = durable ? new Set() : await require('./face_auto_worker').pendingFaceIds(
+    await photosWithoutFaceRows(conn, ids.filter(id => getMediaKind(current.get(id)) !== 'video')));
   const legacy = [];
   for (const { source, photoId, media } of entries) {
     const canInherit = transferred.has(source.id);
@@ -64,7 +66,7 @@ async function copyPhotoAnalysis(conn, entries, projectId, orgId, lockedSources)
     const thumbRel = media.thumb_url || media.url;
     const semantic = isVideo ? { id: photoId, isVideo: true, priority: 'low' } : { id: photoId, relPath: thumbRel };
     const needsSimilarity = !isVideo && (!canInherit || tasks.has('image-similarity') || (!embeddings && (needsTags || similarityPendingFor(source.id))));
-    const needsFaces = !isVideo && !faces && (!canInherit || tasks.has('face'));
+    const needsFaces = !isVideo && !faces && (!canInherit || tasks.has('face') || localFaces.has(source.id));
     const face = needsFaces ? { photoId, uploaderId: source.photographer_id || null, priority: 'low' } : null;
     if (durable) {
       if (needsTags) await require('./ai_tags_worker').enqueue(semantic, { connection: conn });

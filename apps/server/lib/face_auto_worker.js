@@ -113,6 +113,9 @@ function enqueueFaceAutoJob(job, { connection } = {}) {
     { connection, priority: job.priority === 'low' ? 10 : 0 });
   if (stopping) return false;
 
+  const key = String(photoId);
+  if (pendingPhotoIds.has(key)) return false;
+  pendingPhotoIds.add(key);
   if (initBullQueue() && bullQueue) {
     const payload = {
       photoId,
@@ -126,13 +129,10 @@ function enqueueFaceAutoJob(job, { connection } = {}) {
     }).catch((err) => {
       // Dedupe conflict or transient redis errors should not crash upload flow.
       console.warn('[face_auto_worker][bullmq] enqueue failed:', err && err.message ? err.message : err);
-    });
+    }).finally(() => pendingPhotoIds.delete(key));
     return true;
   }
 
-  const key = String(photoId);
-  if (pendingPhotoIds.has(key)) return false;
-  pendingPhotoIds.add(key);
   const queued = {
     photoId,
     uploaderId: job && job.uploaderId ? Number(job.uploaderId) : null,
@@ -145,6 +145,24 @@ function enqueueFaceAutoJob(job, { connection } = {}) {
   return true;
 }
 
+// The source row is locked by the copy. Bound queue inspection so a reconnecting
+// Redis cannot hold the album transaction open. On uncertainty schedule the
+// destination independently; callers have already excluded reviewed source rows.
+async function pendingFaceIds(ids) {
+  if (!ids.length || !bullQueue) return new Set(ids.filter(id => pendingPhotoIds.has(String(id))));
+  if (bullConnection.status !== 'ready') return new Set(ids);
+  const activeStates = new Set(['waiting', 'waiting-children', 'delayed', 'prioritized', 'active']);
+  let timer;
+  try {
+    const checking = Promise.all(ids.map(async id =>
+      pendingPhotoIds.has(String(id)) || activeStates.has(await bullQueue.getJobState('photo-' + id))));
+    const states = await Promise.race([checking, new Promise(resolve => { timer = setTimeout(resolve, 1000); })]);
+    return new Set(states ? ids.filter((id, index) => states[index]) : ids);
+  } catch {
+    return new Set(ids);
+  } finally { clearTimeout(timer); }
+}
+
 function queueLength() {
   if (bullQueue) return -1;
   return queue.length + running;
@@ -153,6 +171,7 @@ function queueLength() {
 module.exports = {
   start: () => { if (!stopping && !distributed()) initBullQueue(); },
   enqueueFaceAutoJob,
+  pendingFaceIds,
   queueLength,
   async stop() {
     stopping = true;

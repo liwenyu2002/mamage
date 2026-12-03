@@ -690,6 +690,31 @@ async function main() {
     assert.equal(cleared.description, '');
     assert.equal(cleared.eventDate, null);
     assert.deepEqual(cleared.meta, {origin: 'archive'});
+    const worker = require('../lib/face_auto_worker');
+    const queued = await photo('recognition-in-progress');
+    const declined = await photo('previously-rejected');
+    const noJob = await photo('no-face-job');
+    await pool.query("UPDATE photos SET ai_status='done' WHERE id IN (?)", [[queued, declined, noJob]]);
+    await addFace(declined, original, null, 'rejected');
+    const entered = Promise.withResolvers(), resume = Promise.withResolvers();
+    duringDetection = () => { entered.resolve(); return resume.promise; };
+    let freshCopies;
+    process.env.MAMAGE_DISTRIBUTED_RUNTIME = '0';
+    process.env.PHOTO_PERSON_OBSERVATIONS_ENABLED = '0';
+    try {
+      assert.equal(worker.enqueueFaceAutoJob({photoId:queued}), true);
+      await entered.promise;
+      assert.equal(worker.enqueueFaceAutoJob({photoId:declined}), true);
+      freshCopies = (await transfer([queued, declined, noJob], shared, 'copy')).photoIds;
+      assert.deepEqual([...await worker.pendingFaceIds(freshCopies)], [freshCopies[0]]);
+    } finally {
+      resume.resolve();
+      await require('../lib/runtime_lifecycle').waitForIdle(() => worker.queueLength() === 0);
+      process.env.MAMAGE_DISTRIBUTED_RUNTIME = '1';
+      process.env.PHOTO_PERSON_OBSERVATIONS_ENABLED = '1';
+    }
+    const [freshFaces] = await pool.query('SELECT photo_id, project_id FROM photo_faces WHERE photo_id IN (?) ORDER BY photo_id', [freshCopies]);
+    assert.deepEqual(freshFaces, [{ photo_id: freshCopies[0], project_id: shared }], 'An independently scheduled copy finishes recognition in its destination album');
     console.log('album photo transfer: permissions, independent media, face and similarity data, and rollback passed');
   } finally {
     await new Promise(resolve => server.close(resolve));

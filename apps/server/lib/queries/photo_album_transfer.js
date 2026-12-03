@@ -88,6 +88,13 @@ async function copyImageEmbeddings(conn, sourcePhotoId, photoId) {
   return result.affectedRows;
 }
 
+async function photosWithoutFaceRows(conn, ids) {
+  if (!ids.length) return [];
+  const [rows] = await conn.query(
+    'SELECT p.id FROM photos p WHERE p.id IN (?) AND NOT EXISTS (SELECT 1 FROM photo_faces f WHERE f.photo_id = p.id)', [ids]);
+  return rows.map(row => row.id);
+}
+
 async function pendingCopyTasks(conn, ids) {
   if (!ids.length) return new Map();
   const [rows] = await conn.query(
@@ -137,4 +144,4 @@ async function saveReceipt(conn, { userId, requestId, hash }, photoIds) {
 }
 
 module.exports = { listTransferAlbums, loadPhotos, lockAlbums, hasLiveSelectionShare, copyPhoto,
-  saveCopiedEdits, copyImageEmbeddings, pendingCopyTasks, movePhoto, movePhotoFaces, useCurrentPermissionReads, findReceipt, saveReceipt };
+  saveCopiedEdits, copyImageEmbeddings, photosWithoutFaceRows, pendingCopyTasks, movePhoto, movePhotoFaces, useCurrentPermissionReads, findReceipt, saveReceipt };
