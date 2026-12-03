@@ -1,3 +1,4 @@
+const { photoMediaFields, photoEditFields } = require('../lib/photo_response_fields');
 const { parseRecordId } = require('../lib/record_id');
 const { readPhotoTags: parseTags, exactPhotoTag } = require('../lib/photo_tags');
 const { getScopedOrgIdFromReq } = require('../lib/gallery_scope');
@@ -59,12 +60,6 @@ function parseMeta(meta) {
     }
   }
   return meta;
-}
-
-function parsePhotoAdjustments(adjustments, id) {
-  if (!adjustments) return null;
-  try { return require('../lib/photo_tone/artifacts.cjs').publicAdjustments(adjustments, id); }
-  catch (_) { return null; }
 }
 
 // 选择封面：优先选同时包含标签 '合影' 和 '推荐' 的最新照片，次优包含 '合影'，次优包含 '推荐'，否则取最新一张
@@ -787,14 +782,11 @@ router.get('/:id', async (req, res) => {
     }
 
     project.photos = photoRows.map(p => {
-      const url = mediaUrl(req, p.url, p.id);
-      const thumbUrl = mediaUrl(req, p.thumbUrl, p.id);
-      const playbackUrl = mediaUrl(req, p.playbackUrl, p.id);
-      return { ...p,
-        tags: parseTags(p.tags, null), url, fullUrl:url, thumbUrl, fullThumbUrl:thumbUrl,
-        publicDownloadUrl: mediaUrl(req, p.publicDownloadUrl, p.id), playbackUrl, playback_url:playbackUrl,
-        description: p.description || null, adjustments: parsePhotoAdjustments(p.adjustments, p.id),
-        editRevision: require('../lib/photo_tone/artifacts.cjs').editRevision(p),
+      const resolve = path => mediaUrl(req, path, p.id);
+      const media = photoMediaFields(p, resolve);
+      return { ...p, ...media, fullUrl: media.url, fullThumbUrl: media.thumbUrl,
+        ...photoEditFields(p), publicDownloadUrl: resolve(p.publicDownloadUrl),
+        description: p.description || null,
       };
     });
 

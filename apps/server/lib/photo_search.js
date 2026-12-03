@@ -1,3 +1,4 @@
+const { photoMediaFields } = require('./photo_response_fields');
 const { photoSelectionKey } = require('./photo_copy_origin');
 const { VIDEO_MEDIA_SQL, mediaTypeWhere } = require('./queries/photos');
 const { getMediaKind } = require('./editor_shared/mediaKind.mjs');
@@ -610,6 +611,7 @@ async function searchPhotos(options = {}) {
     const list = (rows || []).map((row) => {
       const people = faceMap.get(Number(row.id)) || [];
       const tags = readPhotoTags(row.tags);
+      const faceNames = people.map(person => person.name);
       const person = people.find(item => matchedPeople.some(match => Number(match.id) === Number(item.id)));
       // Only positive, applied conditions can be cited as the reason for a particular result.
       const matchEvidence = !showingRelated && visualTerm
@@ -624,10 +626,7 @@ async function searchPhotos(options = {}) {
         timelineSectionId: row.timelineSectionId || null,
         timelineSectionName: row.timelineSectionName || null,
         timelineSectionTime: row.timelineSectionTime || null,
-        url: row.url ? buildMediaUrl(row.url, { userId: options.userId, photoId: row.id }) : null,
-        thumbUrl: row.thumbUrl ? buildMediaUrl(row.thumbUrl, { userId: options.userId, photoId: row.id }) : null,
-        playbackUrl: row.playbackUrl ? buildMediaUrl(row.playbackUrl, { userId: options.userId, photoId: row.id }) : null,
-        playback_url: row.playbackUrl ? buildMediaUrl(row.playbackUrl, { userId: options.userId, photoId: row.id }) : null,
+        ...photoMediaFields(row, raw => raw ? buildMediaUrl(raw, { userId: options.userId, photoId: row.id }) : null),
         title: row.title || null,
         originalFilename: row.originalFilename || null,
         description: row.description || null,
@@ -651,8 +650,7 @@ async function searchPhotos(options = {}) {
         createdAt: row.createdAt,
         updatedAt: row.updatedAt,
         relevanceScore: Number(row.relevanceScore) || 0,
-        faceNames: people.map((person) => person.name),
-        personNames: people.map((person) => person.name),
+        faceNames, personNames: faceNames,
         people,
       };
     });

@@ -1,5 +1,6 @@
 // routes/upload.js
 const express = require('express');
+const { photoMediaFields } = require('../lib/photo_response_fields');
 const uploadDao = require('../lib/queries/upload');
 const { parseProjectPhotoIds, updateProjectPhotoIds } = require('../lib/queries/photos');
 const { normalizeOriginalFilename } = require('../lib/original_filename');
@@ -1190,16 +1191,13 @@ function makeResponsePayload({ insertedId, projectId, timelineSectionId, relPath
   const resolvedAiStatus = aiStatus || (isVideo ? 'skipped' : 'pending');
   // 只有真正排了转码任务才报 transcoding，否则（如 VIDEO_PLAYBACK_ENABLED=0）前端会白等占位
   const processingStatus = isVideo && !playbackRel && playbackQueued ? 'transcoding' : null;
+  const media = photoMediaFields({ url: relPath, thumbUrl: thumbRel, playbackUrl: playbackRel },
+    raw => raw ? buildMediaUrl(raw, { userId: photographerId, photoId: insertedId }) : null);
   return {
     id: insertedId,
     projectId: projectId || null,
     timelineSectionId: timelineSectionId || null,
-    url: buildMediaUrl(relPath, { userId: photographerId, photoId: insertedId }),
-    thumbUrl: thumbRel ? buildMediaUrl(thumbRel, { userId: photographerId, photoId: insertedId }) : null,
-    playbackUrl: playbackRel ? buildMediaUrl(playbackRel, { userId: photographerId, photoId: insertedId }) : null,
-    playback_url: playbackRel ? buildMediaUrl(playbackRel, { userId: photographerId, photoId: insertedId }) : null,
-    fullUrl: buildMediaUrl(relPath, { userId: photographerId, photoId: insertedId }),
-    fullThumbUrl: thumbRel ? buildMediaUrl(thumbRel, { userId: photographerId, photoId: insertedId }) : null,
+    ...media, fullUrl: media.url, fullThumbUrl: media.thumbUrl,
     title,
     originalFilename: normalizeOriginalFilename(originalFilename),
     type,

@@ -1,3 +1,4 @@
+const { photoMediaFields, photoMetadata } = require('../lib/photo_response_fields');
 const { isDemoRequest, getScopedOrgIdFromReq } = require('../lib/gallery_scope');
 const express = require('express');
 const { attachVideoProcessingState } = require('../lib/video_processing_state');
@@ -63,7 +64,7 @@ const RENDER_MAX_SOURCE_BYTES = Math.max(1024 * 1024, Number(process.env.PHOTO_R
 const photoTone = require('../lib/photo_tone/engine.mjs');
 const { renderAdjustedPhotoBuffer, renderPhotoToneWorkingCopy } = require('../lib/photo_tone/render.cjs');
 const { preparePhotoEdit } = require('../lib/photo_tone/save.cjs');
-const { getBakedEdit, editRevision, editableSourceUrl, displayPhotoRow, publicAdjustments } = require('../lib/photo_tone/artifacts.cjs');
+const { getBakedEdit, editableSourceUrl, displayPhotoRow, publicAdjustments } = require('../lib/photo_tone/artifacts.cjs');
 const ZIP_TICKET_TTL_MS = Math.max(15000, Number(process.env.PHOTO_ZIP_TICKET_TTL_MS || 2 * 60 * 1000));
 const { getMediaKind, isImageUrl, mediaFileExtension } = require('../lib/editor_shared/mediaKind.mjs');
 const { storedVideoFile } = require('../lib/video_semantic_source');
@@ -376,17 +377,7 @@ function readAnalysisJson(value) {
 
 function presentListPhoto(photo, userId) {
   const resolve = raw => listMediaUrl(raw, userId, photo.id);
-  const playbackUrl = resolve(photo.playbackUrl);
-  return {
-    ...photo,
-    url: resolve(photo.url), thumbUrl: resolve(photo.thumbUrl), playbackUrl, playback_url: playbackUrl,
-    tags: photosDao.readPhotoTags(photo.tags),
-    description: photo.description || null,
-    adjustments: parsePhotoAdjustments(photo.adjustments, photo.id),
-    editRevision: editRevision(photo),
-    aiStatus: photo.aiStatus || null, aiError: photo.aiError || null,
-    aiStartedAt: photo.aiStartedAt || null, aiFinishedAt: photo.aiFinishedAt || null,
-  };
+  return { ...photo, ...photoMediaFields(photo, resolve), ...photoMetadata(photo), description: photo.description || null };
 }
 
 async function cleanupDeletedPhotoRows(rows, context) {
@@ -405,10 +396,6 @@ function clampNumber(value, min, max, fallback = 0) {
 function normalizePhotoAdjustments(input) {
   if (input === null || input === undefined) return input;
   try { return photoTone.normalizePhotoAdjustments(input); } catch (_) { return undefined; }
-}
-
-function parsePhotoAdjustments(input, id) {
-  return publicAdjustments(input, id);
 }
 
 function hasMeaningfulPhotoAdjustments(input) {
@@ -1251,7 +1238,7 @@ async function handleZipRequest(req, res) {
       return res.status(409).json({ error: 'ZIP_SELECTION_CHANGED', message: '所选素材已有更新，请重新打包' });
     }
     const streamOriginals = cosStorage.isConfigured() && rows.every(row => row.key
-      && (row.type === 'video' || getBakedEdit(row) || !hasMeaningfulPhotoAdjustments(parsePhotoAdjustments(row.adjustments))));
+      && (row.type === 'video' || getBakedEdit(row) || !hasMeaningfulPhotoAdjustments(publicAdjustments(row.adjustments))));
     if (videosOnly || streamOriginals) return await videoDownloads.streamRows(req, res, rows);
     if (res.destroyed) return;
     const releaseZip = videoDownloads.reserve();
@@ -1317,7 +1304,7 @@ async function handleZipRequest(req, res) {
         const source = String(baked?.url || row.url || '').trim();
         if (!source) throw new Error('ZIP_ENTRY_MISSING');
         const name = zipFolder + '/' + row.name;
-        const adjustments = parsePhotoAdjustments(row.adjustments);
+        const adjustments = publicAdjustments(row.adjustments);
         const render = !baked && row.type !== 'video' && hasMeaningfulPhotoAdjustments(adjustments);
         const maxBytes = render ? ZIP_MAX_RENDER_SOURCE_BYTES : row.type === 'video' ? 100 * 1024 ** 3 : ZIP_MAX_REMOTE_BYTES;
         const input = await openZipMedia(source, { maxBytes, signal: archiveController.signal });
@@ -1637,7 +1624,6 @@ router.get('/:id', requirePermission('photos.view'), async (req, res) => {
     try { await requirePhotoAccess(req, id, 'metadata'); canEdit = true; }
     catch (error) { if (!(error instanceof WorkspaceAccessError)) throw error; }
 
-    const playbackUrl = resolveUrl(p.playbackUrl);
     const response = {
       id: p.id,
       canEdit,
@@ -1646,11 +1632,8 @@ router.get('/:id', requirePermission('photos.view'), async (req, res) => {
       timelineSectionId: p.timelineSectionId || null,
       timelineSectionName: p.timelineSectionName || null,
       timelineSectionTime: p.timelineSectionTime || null,
-      url: resolveUrl(p.url),
-      thumbUrl: resolveUrl(p.thumbUrl),
+      ...photoMediaFields(p, resolveUrl),
       publicDownloadUrl: resolveUrl(p.publicDownloadUrl),
-      playbackUrl,
-      playback_url: playbackUrl,
       title: p.title,
       originalFilename: p.originalFilename || null,
       description: p.description || null,
@@ -1660,15 +1643,9 @@ router.get('/:id', requirePermission('photos.view'), async (req, res) => {
       ocrText: p.ocrText || null,
       personObservationsEnabled: process.env.PHOTO_PERSON_OBSERVATIONS_ENABLED === '1',
       sourceAttribution,
-      adjustments: parsePhotoAdjustments(p.adjustments, p.id),
-      editRevision: editRevision(p),
-      tags: photosDao.readPhotoTags(p.tags),
-      aiStatus: p.aiStatus || null,
+      ...photoMetadata(p),
       aiScore: p.aiScore !== undefined && p.aiScore !== null ? p.aiScore : null,
       aiQuality: readAnalysisJson(p.aiQuality),
-      aiError: p.aiError || null,
-      aiStartedAt: p.aiStartedAt || null,
-      aiFinishedAt: p.aiFinishedAt || null,
       videoAnalysis: readAnalysisJson(p.videoAnalysis),
       type: p.type,
       photographerId: p.photographerId || null,
@@ -1769,34 +1746,23 @@ router.patch('/:id', requirePermission('photos.edit'), async (req, res) => {
     } finally { conn.release(); }
     if (prepared) await prepared.committed().catch(error => console.warn('[photo-edit] retired artifact cleanup failed', id, error.name));
 
-    const updatedRow = await photosDao.findPhotoDetail(pool, id);
-    const rows = updatedRow ? [updatedRow] : [];
-    if (!rows || rows.length === 0) return res.status(404).json({ error: 'photo not found' });
-
-    const p = rows[0];
+    const p = await photosDao.findPhotoDetail(pool, id);
+    if (!p) return res.status(404).json({ error: 'photo not found' });
+    const resolve = raw => buildMediaUrl(raw, { userId: req.user.id, photoId: p.id });
     res.json({
       id: p.id,
       projectId: p.projectId || null,
       timelineSectionId: p.timelineSectionId || null,
       timelineSectionName: p.timelineSectionName || null,
       timelineSectionTime: p.timelineSectionTime || null,
-      url: buildMediaUrl(p.url, { userId: req.user.id, photoId: p.id }),
-      thumbUrl: buildMediaUrl(p.thumbUrl, { userId: req.user.id, photoId: p.id }),
-      publicDownloadUrl: p.publicDownloadUrl ? buildMediaUrl(p.publicDownloadUrl, { userId: req.user.id, photoId: p.id }) : null,
-      playbackUrl: p.playbackUrl ? buildMediaUrl(p.playbackUrl, { userId: req.user.id, photoId: p.id }) : null,
-      playback_url: p.playbackUrl ? buildMediaUrl(p.playbackUrl, { userId: req.user.id, photoId: p.id }) : null,
+      ...photoMediaFields(p, resolve),
+      publicDownloadUrl: p.publicDownloadUrl ? resolve(p.publicDownloadUrl) : null,
       title: p.title,
       originalFilename: p.originalFilename || null,
       description: p.description,
       descriptionSource: p.descriptionSource || null,
       tagsSource: p.tagsSource || null,
-      adjustments: parsePhotoAdjustments(p.adjustments, p.id),
-      editRevision: editRevision(p),
-      tags: photosDao.readPhotoTags(p.tags),
-      aiStatus: p.aiStatus || null,
-      aiError: p.aiError || null,
-      aiStartedAt: p.aiStartedAt || null,
-      aiFinishedAt: p.aiFinishedAt || null
+      ...photoMetadata(p),
     });
   } catch (err) {
     if (prepared && !committed) await prepared.abort().catch(error => console.warn('[photo-edit] aborted artifact cleanup failed', req.params.id, error.name));

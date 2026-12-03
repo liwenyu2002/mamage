@@ -51,7 +51,7 @@ function fixture({role='editor',collegeAdmin=false,shared=false,readShare=false,
   const permissions=load(require.resolve('../lib/permissions'),{'../db':{pool},'./workspace_access':access});
   const app=express();app.use(express.json());app.use((req,_res,next)=>{req.user={id:7,organization_id:2,role:'admin'};req.workspace={...workspace};next();});
   const router=express.Router(),source=fs.readFileSync(require.resolve('../routes/photos'),'utf8');
-  const globals={router,pool,...access,requirePermission:permissions.requirePermission,populateReqUserFromAuthIfPresent:async()=>{},console,
+  const globals={router,pool,...require('../lib/photo_response_fields'),...access,requirePermission:permissions.requirePermission,populateReqUserFromAuthIfPresent:async()=>{},console,
     normalizePhotoAdjustments:value=>value,parsePhotoAdjustments:value=>value,buildMediaUrl:value=>value,
     editRevision:()=>null, getScopedPhotoSourceRow:async(_req,id)=>state.photos.find(photo=>photo.id===id),
     cosStorage:{}, preparePhotoEdit:async({adjustments})=>({saved:adjustments,assertCurrent(){},async committed(){},async discard(){}}),

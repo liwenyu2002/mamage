@@ -39,7 +39,8 @@ mock('../db', { pool: { query: async (sql, params = []) => {
   if (sql.includes('SELECT DISTINCT pf.photo_id AS photoId')) return [[{ photoId: 101, personId: 11, name: '甲老师' }]];
   throw Error('Unexpected SQL');
 } } });
-mock('../lib/media_access', { buildMediaUrl: value => value });
+let resolveMedia = value => value;
+mock('../lib/media_access', { buildMediaUrl: (...args) => resolveMedia(...args) });
 mock('../lib/ai_photo_search', { ...ai, interpretPhotoSearch: async () => interpretation });
 mock('../lib/search_visual_index', { ...require('../lib/search_visual_index'),
   reviewCandidates: async request => visualReview(request) });
@@ -651,4 +652,20 @@ test('multiple streamed batches preserve stable order and a single final result 
   assert.deepEqual(chunks.flat(), streamPhotos.map(photo => photo.id));
   assert.deepEqual(result.list.map(photo => photo.id), streamPhotos.map(photo => photo.id));
   assert.equal(queries.filter(query => query.sql.startsWith('SELECT COUNT(*) AS total')).length, 1);
+});
+
+test('playback aliases share one signed URL from the current search request', async () => {
+  reset({}, {counts:[1]});
+  streamPhotos = [{id:101,type:'video',url:'/clip.mp4',thumbUrl:'/poster.jpg',playbackUrl:'/play.mp4'}];
+  const paths = [];
+  resolveMedia = (raw, context) => {
+    paths.push(raw);
+    assert.deepEqual(context,{userId:options.userId,photoId:101});
+    return raw + '?test=' + paths.length;
+  };
+  try {
+    const {list} = await searchPhotos({...options,q:'',mediaType:'video'});
+    assert.equal(list[0].playbackUrl,list[0].playback_url);
+    assert.deepEqual(paths.sort(), ['/clip.mp4','/play.mp4','/poster.jpg']);
+  } finally { resolveMedia = value => value; }
 });

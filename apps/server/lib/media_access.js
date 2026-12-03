@@ -44,17 +44,14 @@ function verifyPayload(token) {
 }
 
 function buildMediaUrl(path, context = null) {
-  const url = buildUploadUrl(path);
-  if (!url) return url;
-  if (!context || !Number(context.photoId)) return url;
+  if (!path || !Number(context?.photoId)) return buildUploadUrl(path);
   const key = cosStorage.keyFromUrlOrPath(mediaPath(path));
   const unitId = unitIdFromKey(key);
-  if (!key || !key.startsWith('uploads/')) return url;
+  if (!key || !key.startsWith('uploads/')) return buildUploadUrl(path);
   const proxyBase = String(UPLOAD_BASE_URL || '').replace(/\/+$/, '');
   if (!/\/api\/image$/i.test(proxyBase)) {
     throw new Error('UPLOAD_BASE_URL must use /api/image for private media');
   }
-  const proxyUrl = buildUploadUrl(`/${key}`);
   const payload = {
     v: 1, k: key, w: unitId || 0, p: Number(context.photoId),
     e: Math.floor(Date.now() / 1000) + TTL_SECONDS,
@@ -67,8 +64,9 @@ function buildMediaUrl(path, context = null) {
     payload.u = Number(context.userId);
     payload.i = Date.now();
   } else {
-    return url;
+    return buildUploadUrl(path);
   }
+  const proxyUrl = buildUploadUrl(`/${key}`);
   const separator = proxyUrl.includes('?') ? '&' : '?';
   return `${proxyUrl}${separator}ma=${signPayload(payload)}`;
 }

@@ -28,7 +28,8 @@ test('the actual upload record transaction persists the original name separately
       if (sql.includes('INSERT INTO photos')) { writes.push({ sql, params }); return [{ insertId: 55 }]; }
       throw Error('Unexpected query');
     } };
-  const context = { normalizeOriginalFilename, ensureProjectInScope: async () => {}, ensureTimelineSectionInProject: async () => {},
+  const context = { normalizeOriginalFilename,
+    photoMediaFields: require('../lib/photo_response_fields').photoMediaFields, ensureProjectInScope: async () => {}, ensureTimelineSectionInProject: async () => {},
     distributed: () => false, buildMediaUrl: value => value, JSON,
     uploadDao: require('../lib/queries/upload') };
   vm.createContext(context);

@@ -26,6 +26,7 @@ async function albumSnapshot(ownPhotosOnly = false) {
   const stateHelpers = fs.existsSync(helperPath) ? require(helperPath) : {};
   const readState = stateHelpers.attachVideoProcessingState;
   const globals = { console, pool, ...stateHelpers,
+    ...require('../lib/photo_response_fields'),
     attachVideoProcessingState: (items, options) => readState(items, { ...options, enabled: true }),
     router: { get: (_path, callback) => { handler = callback; } },
     populateReqUserFromAuthIfPresent: async () => {}, getScopedOrgIdFromReq: () => 2,
