@@ -219,10 +219,10 @@ export function IconChevronRight(props) {
 }
 
 // 星标：推荐
-export function IconStar(props) {
+export function IconStar({ filled = false, ...props }) {
   return (
     <IconBase {...props}>
-      <path d="m12 4.6 2.2 4.5 4.9.7-3.6 3.5.9 4.9-4.4-2.3-4.4 2.3.9-4.9-3.6-3.5 4.9-.7Z" />
+      <path fill={filled ? 'currentColor' : 'none'} d="m12 4.6 2.2 4.5 4.9.7-3.6 3.5.9 4.9-4.4-2.3-4.4 2.3.9-4.9-3.6-3.5 4.9-.7Z" />
     </IconBase>
   );
 }

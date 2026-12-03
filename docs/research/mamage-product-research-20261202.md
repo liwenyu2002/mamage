@@ -234,3 +234,7 @@ Word 把根据材料起草、修改选定文字、审阅后保留或放弃生成
 ### 连续核对 AI 候选照片时的键盘操作
 
 Lightroom Classic 有在标记选片后前进到下一张的组合键。W3C 的模态对话框示例将键盘焦点留在当前窗口，关闭后回到发起操作的位置。MaMage 一次审核可能连续打开多张候选，还要从相册拿图回来。用四张候选连续确认，可分别检查审核过程中能否只用键盘往前走，以及最后能否回到最初那张卡片。相册表单另需核对日历打开时的 Tab 和 Esc。[Adobe Lightroom Classic 快捷键](https://helpx.adobe.com/lightroom-classic/desktop/introduction-to-lightroom-classic/keyboard-shortcuts.html) · [W3C 模态对话框键盘操作](https://www.w3.org/WAI/ARIA/apg/patterns/dialog-modal/)
+
+### 编辑撤销选片后的结果
+
+Lightroom Classic 允许在照片上切换选片标记，再按标记筛选。Apple 照片的智能相簿会随匹配条件变化自动更新。MaMage 可用同一编辑场景检验这两项交互：搜索本活动的人工推荐，打开其中一张，取消推荐后继续核对原图，关闭预览时看到最新名单。编辑留在预览期间可以改回主意，过程中无需重跑搜索。[Adobe 选片标记](https://helpx.adobe.com/lightroom-classic/desktop/organize-photos-in-lightroom-classic/flag-label-rate-photos.html) · [Apple 智能相簿](https://support.apple.com/en-ie/guide/photos/pht6d60ca71/mac)

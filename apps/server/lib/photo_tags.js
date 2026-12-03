@@ -1,15 +1,8 @@
-// Drivers can return a JSON array, serialized JSON, or the text of a legacy string value.
+const { decodePhotoTags } = require('./editor_shared/photoTags.mjs');
+
 function readPhotoTags(value, fallback = []) {
-  if (Array.isArray(value)) return value;
-  if (typeof value !== 'string' || !value.trim()) return fallback;
-  try {
-    const decoded = JSON.parse(value);
-    if (Array.isArray(decoded)) return decoded;
-    if (typeof decoded === 'number') return [value.trim()];
-    if (typeof decoded !== 'string') return fallback;
-    value = decoded;
-  } catch { /* Plain text from an older import. */ }
-  return value.split(/[,，;；\r\n]/).map(tag => tag.trim()).filter(Boolean);
+  const tags = decodePhotoTags(value);
+  return Array.isArray(tags) ? tags : fallback;
 }
 
 // Calls supply a trusted table alias and bind the tag and its delimited-text pattern.

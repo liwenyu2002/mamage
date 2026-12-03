@@ -17,6 +17,7 @@ import { getMediaKind as getMediaTypeFromItem, isImageUrl, mediaDownloadName, vi
 import { ViewerInfoButton, ViewerOriginalButton } from './ui/ViewerControls';
 import { createPhotoFaceRead } from './services/photoFaceRead';
 import useAlbumSelection from './useAlbumSelection';
+import { withEditorPick } from '../../server/lib/editor_shared/photoTags.mjs';
 import { AI_QUALITY_TAGS, formatAiQualityTooltip, getPhotoAiLabel, getPhotoAiQuality, getPhotoAiScore, rankSimilarPhotos } from './utils/photoQuality';
 import { appendTagDraft, readAlbumTags, readPhotoTags } from './utils/photoTags';
 import TagEditor from './TagEditor';
@@ -586,6 +587,18 @@ function ProjectDetailInner({
   const timelineDefaultModeProjectRef = React.useRef(null);
   // image viewer
   const [viewerVisible, setViewerVisible] = React.useState(false);
+  const editedSearch = React.useRef(null);
+  const searchRegion = React.useRef(null);
+  React.useEffect(() => {
+    if (viewerVisible || !editedSearch.current) return;
+    const needsRefresh = editedSearch.current === albumSearchOptions;
+    editedSearch.current = null;
+    if (needsRefresh) {
+      // Refreshing unmounts the result tile that the viewer returned focus to.
+      if (document.activeElement?.closest('.detail-photo-item')) searchRegion.current?.focus({ preventScroll: true });
+      activeAlbumSearch.current?.();
+    }
+  }, [viewerVisible, albumSearchOptions]);
   const [viewerDetailsVisible, setViewerDetailsVisible] = React.useState(() => typeof window !== 'undefined' && window.innerWidth > 900);
   const viewerAppearance = useViewerAppearance();
   const [viewerDirection, setViewerDirection] = React.useState(1);
@@ -3327,16 +3340,11 @@ function ProjectDetailInner({
     setPhotoMetas(previous => previous.map(item => getPhotoRecordId(item) === photoId
       ? { ...item, tags, description, descriptionSource: data.descriptionSource, tagsSource: data.tagsSource } : item));
   }, []);
-  const saveViewerPhotoEdit = async () => {
-    if (viewerEditRequest.current || !viewerEditDirty) return;
+  const persistViewerMetadata = async payload => {
+    if (viewerEditRequest.current) return;
     if (!canEditItem(currentViewerMeta)) return Toast.warning('没有修改这张照片或视频的权限');
     if (!currentViewerPhotoId) return Toast.warning('无法获取照片 ID');
-    const payload = {};
-    if (descriptionChanged) payload.description = viewerEditDescription;
-    if (tagsChanged) {
-      const qualityTags = readPhotoTags(currentViewerMeta?.tags).filter(tag => AI_QUALITY_TAGS.includes(tag));
-      payload.tags = [...new Set([...viewerDraftTags, ...qualityTags])];
-    }
+    const picking = typeof payload.recommend === 'boolean';
     const controller = new AbortController();
     viewerEditRequest.current = controller;
     const timeout = setTimeout(() => controller.abort(), 20000);
@@ -3346,13 +3354,20 @@ function ProjectDetailInner({
       const data = await updatePhoto(currentViewerPhotoId, payload, { signal: controller.signal });
       if (viewerEditRequest.current !== controller) return;
       applyPhotoMetadata(currentViewerPhotoId, data);
-      resetViewerPhotoEdit();
-      Toast.success('已保存信息');
+      editedSearch.current = albumSearchOptions;
+      if (picking) {
+        setDraftTags(current => current && withEditorPick(current, payload.recommend));
+        Toast.success(payload.recommend ? '已标为人工推荐' : '已取消人工推荐');
+      } else {
+        resetViewerPhotoEdit();
+        Toast.success('已保存信息');
+      }
     } catch (error) {
       if (viewerEditRequest.current !== controller) return;
       const message = controller.signal.aborted ? '保存超时，请重试'
         : error.status === 403 ? '没有修改这张照片或视频的权限' : error.message || '保存失败，请重试';
-      setViewerEditError(message);
+      if (picking) Toast.error(message);
+      else setViewerEditError(message);
     } finally {
       clearTimeout(timeout);
       if (viewerEditRequest.current === controller) {
@@ -3360,6 +3375,17 @@ function ProjectDetailInner({
         setViewerEditSaving(false);
       }
     }
+  };
+
+  const saveViewerPhotoEdit = () => {
+    if (!viewerEditDirty) return;
+    const payload = {};
+    if (descriptionChanged) payload.description = viewerEditDescription;
+    if (tagsChanged) {
+      const qualityTags = readPhotoTags(currentViewerMeta?.tags).filter(tag => AI_QUALITY_TAGS.includes(tag));
+      payload.tags = [...new Set([...viewerDraftTags, ...qualityTags])];
+    }
+    return persistViewerMetadata(payload);
   };
 
   // Revalidate membership on reopen; the server reuses grouping by data revision.
@@ -3594,19 +3620,6 @@ function ProjectDetailInner({
     });
   }, [canDeleteItem, simPhotos]);
 
-  const addRecommendationTag = async () => {
-    if (!canEditItem(currentViewerMeta)) return Toast.warning('没有修改这张照片的权限');
-    if (!currentViewerPhotoId) return Toast.warning('无法获取照片 ID');
-    if (viewerSavedTags.includes('推荐')) return Toast.info('该照片已有“推荐”标签');
-    try {
-      const data = await updatePhoto(currentViewerPhotoId, { recommend: true });
-      applyPhotoMetadata(currentViewerPhotoId, data);
-      Toast.success('已添加推荐标签');
-    } catch (error) {
-      Toast.error(error.message || '添加推荐标签失败，请重试');
-    }
-  };
-
   const buildTransferItem = React.useCallback(index => {
     const meta = photoMetas[index];
     if (!meta || meta.uploadPlaceholder) return null;
@@ -3838,7 +3851,7 @@ function ProjectDetailInner({
       null}
 
       {detailSearchVisible ?
-      <div className="detail-header detail-header--search-only">
+      <section ref={searchRegion} tabIndex={-1} aria-label="当前相册内检索" className="detail-header detail-header--search-only">
           <div className="detail-header-inner">
             <SearchScopeHeading title={searchKeywordTrimmed || '当前相册内检索'}
               description={searchKeywordTrimmed ? '当前相册内检索' : undefined} />
@@ -3869,7 +3882,7 @@ function ProjectDetailInner({
           onRefresh={albumSearch.refresh} onRelated={() => albumSearch.setRelated(true)} onStrict={() => albumSearch.setRelated(false)} />
             <SearchFailure error={searchError} onRetry={albumSearchOptions ? albumSearch.retry : retryGalleryRestore} />
           </div>
-        </div> :
+        </section> :
       null}
 
       <AlbumActionBar variant="adaptive-album" selecting={deleteMode} selectedCount={selectedCount} onSelect={toggleDeleteMode}
@@ -5296,10 +5309,12 @@ function ProjectDetailInner({
                   }
                   <ViewerInfoButton open={viewerDetailsVisible && !viewerToneVisible} controls="viewer-details-panel"
                     onClick={() => { setViewerDetailsVisible(viewerToneVisible || !viewerDetailsVisible); setViewerToneVisible(false); }} />
-                  {currentViewerPhotoId && canEditTags && canEditItem(currentViewerMeta) && !viewerRecommended &&
-                    <button type="button" className="viewer-dock-btn" aria-label="添加推荐标记" title="添加推荐标记"
-                      onClick={event => { event.stopPropagation(); addRecommendationTag(); }}>
-                      <IconStar /><span>推荐</span>
+                  {currentViewerPhotoId && canEditTags && canEditItem(currentViewerMeta) &&
+                    <button type="button" className={`viewer-dock-btn${viewerRecommended ? ' is-active' : ''}`}
+                      aria-label="人工推荐" aria-pressed={viewerRecommended} title={viewerRecommended ? '取消人工推荐' : '添加人工推荐'}
+                      disabled={viewerEditSaving}
+                      onClick={event => { event.stopPropagation(); persistViewerMetadata({ recommend: !viewerRecommended }); }}>
+                      <IconStar filled={viewerRecommended} /><span>推荐</span>
                     </button>}
                   {GROUP_RESCUE_VISIBLE && !readOnly && !currentViewerIsVideo && canEditPhotos && isGroupPhotoMeta(photoMetas?.[viewerIndex]) ?
                   <button

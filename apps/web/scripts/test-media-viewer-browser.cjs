@@ -86,8 +86,9 @@ const overlap = (a, b) => Math.max(0, Math.min(a.x + a.w, b.x + b.w) - Math.max(
             const photo = photos.find(photo => String(photo.id) === p.split('/').pop());
             const payload = req.postDataJSON();
             edits.push({ id: photo.id, ...payload });
-            if (payload.recommend) {
-              photo.tags = [...new Set([...photo.tags, '推荐'])];
+            if (typeof payload.recommend === 'boolean') {
+              photo.tags = photo.tags.filter(tag => tag !== '推荐');
+              if (payload.recommend) photo.tags.push('推荐');
               photo.tagsSource = 'editor';
             } else Object.assign(photo, payload);
             if (Object.hasOwn(payload, 'description')) photo.descriptionSource = 'editor';
@@ -260,7 +261,9 @@ const overlap = (a, b) => Math.max(0, Math.min(a.x + a.w, b.x + b.w) - Math.max(
           await people.locator('summary').click();
           await assertReachable(page.locator(scenario.editable === false ? '.viewer-description' : '.viewer-edit-label').first(), 'Description after collapsing sections');
           if (detailsOnly) {
-            assert.equal(await page.locator('.viewer-edit-panel').count(), scenario.editable === false ? 0 : 1);
+            const expectedEditors = scenario.editable === false ? 0 : 1;
+            assert.equal(await page.locator('.viewer-edit-panel').count(), expectedEditors);
+            assert.equal(await page.getByRole('button', { name: '人工推荐', exact: true }).count(), expectedEditors);
             assert.equal(await page.locator('.viewer-overlay').getAttribute('data-glass-theme'), scenario.theme);
             await measure();
             assert.deepEqual(errors, []);
@@ -272,7 +275,8 @@ const overlap = (a, b) => Math.max(0, Math.min(a.x + a.w, b.x + b.w) - Math.max(
         assert.equal(await editor.count(), 1, 'Description is editable directly inside details');
         assert.match(await page.locator('label[for="viewer-description"]').innerText(), /AI 生成/);
         await editor.fill(description + '补充现场信息');
-        await page.getByRole('textbox', { name: /^标签(?: · (AI 生成|人工编辑))?$/ }).fill('现场记录，采访；现场记录');
+        const tagInput = page.getByRole('textbox', { name: /^标签(?: · (AI 生成|人工编辑))?$/ });
+        await tagInput.fill('现场记录，采访；现场记录');
         await page.getByRole('button', { name: '保存', exact: true }).click();
         await page.getByRole('button', { name: '保存', exact: true }).waitFor({ state: 'detached' });
         assert.equal(edits.length, 1);
@@ -296,17 +300,29 @@ const overlap = (a, b) => Math.max(0, Math.min(a.x + a.w, b.x + b.w) - Math.max(
           await page.getByRole('button', { name: '保存', exact: true }).click();
           await page.getByRole('button', { name: '保存', exact: true }).waitFor({ state: 'detached' });
           assert.deepEqual(edits.at(-1), { id: 11, description: '权限被撤回后的草稿' });
-          const recommend = page.getByRole('button', { name: '添加推荐标记', exact: true });
+          const recommend = page.getByRole('button', { name: '人工推荐', exact: true });
           await recommend.click();
-          await recommend.waitFor({ state: 'detached' });
+          await page.getByRole('button', { name: '人工推荐', pressed: true }).waitFor();
+          if (artifactDir) await page.screenshot({ path: path.join(artifactDir, 'manual-pick.png'), animations: 'disabled' });
           assert.deepEqual(edits.at(-1), { id: 11, recommend: true });
           assert.ok(photos[0].tags.includes('AI recommended') && photos[0].tags.includes('推荐'));
+          await editor.fill('仍在修订的图注');
+          await tagInput.fill('待保存的新标签');
+          await tagInput.press('Enter');
+          await recommend.click();
+          await page.getByRole('button', { name: '人工推荐', pressed: false }).waitFor();
+          assert.deepEqual(edits.at(-1), { id: 11, recommend: false });
+          assert.equal(await editor.inputValue(), '仍在修订的图注');
+          await page.getByRole('button', { name: '保存', exact: true }).click();
+          await page.getByRole('button', { name: '保存', exact: true }).waitFor({ state: 'detached' });
+          assert.ok(photos[0].tags.includes('待保存的新标签') && photos[0].tags.includes('AI recommended'));
+          assert.ok(!photos[0].tags.includes('推荐'));
 
         }
         if (kind === 'video') {
-          const recommend = page.getByRole('button', { name: '添加推荐标记', exact: true });
+          const recommend = page.getByRole('button', { name: '人工推荐', exact: true });
           await recommend.click();
-          await recommend.waitFor({ state: 'detached' });
+          await page.getByRole('button', { name: '人工推荐', pressed: true }).waitFor();
           await page.locator('.viewer-topbar-chip').filter({hasText:/^推荐$/}).waitFor();
           assert.deepEqual(edits.at(-1), { id:12, recommend:true });
           assert.equal(await page.locator('.detail-photo-item[data-photo-id="12"] .detail-photo-chip--floating').textContent(), '推荐');

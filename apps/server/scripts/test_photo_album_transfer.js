@@ -214,6 +214,17 @@ async function main() {
       assert.deepEqual(result.tags, ['补充标签','推荐']);
       assert.equal(result.tagsSource, 'editor');
     }
+    const removePick = () => request('/'+first,{method:'PATCH',data:{recommend:false}});
+    await pool.query('UPDATE photos SET tags=JSON_ARRAY(?,?,?,?,?) WHERE id=?',
+      ['补充标签','AI recommended',' 推荐 ','推荐','不推荐背景',first]);
+    for (const result of await Promise.all([removePick(), removePick()])) {
+      assert.deepEqual(result.tags, ['补充标签','AI recommended','不推荐背景']);
+    }
+    await pool.query("UPDATE photos SET tags=JSON_ARRAY('补充标签'), tags_source='ai' WHERE id=?", [first]);
+    assert.equal((await removePick()).tagsSource, 'ai', 'Repeated unpicking must not claim automatic tags as editor-owned');
+    await request('/'+first,{method:'PATCH',data:{recommend:'false'},status:400});
+    await request('/'+first,{method:'PATCH',data:{recommend:false,tags:[]},status:400});
+    await recommend();
     const { searchPhotos } = require('../lib/photo_search');
     const scopedSearch = (q, extra) => searchPhotos({ q, orgId: org, projectId: original, enableAi: false,
       faceSearchAllowed: false, ...extra });

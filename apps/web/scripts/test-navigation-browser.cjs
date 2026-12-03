@@ -765,6 +765,43 @@ async function main() {
       await page.locator('.acp-sidebar').waitFor();
       assert.equal(lists, 1, 'The workspace still loads its preview list');
     },
+    async albumSearchAfterMetadataEdit(page) {
+      let photo = { ...photos[0], tags: ['校园', '推荐', 'AI recommended'] };
+      let searches = 0;
+      await page.route('**/api/photos/search?**', route => {
+        const list = photo.tags.includes('推荐') ? [photo] : [];
+        searches++;
+        return route.fulfill({json:{list, total:list.length, hasMore:false, search:{scope:{type:'album', id:'1'}}}});
+      });
+      await page.route('**/api/photos/101', route => {
+        if (route.request().method() === 'PATCH') {
+          const { recommend } = route.request().postDataJSON();
+          const tags = photo.tags.filter(tag => tag !== '推荐');
+          if (recommend) tags.push('推荐');
+          photo = {...photo, tags, tagsSource:'editor'};
+        }
+        return route.fulfill({json:photo});
+      });
+      await page.goto(base + '/?projectId=1&q=人工推荐');
+      const tile = page.locator('.detail-photo-item[data-photo-id="101"]');
+      await tile.getByRole('button').first().click();
+      const viewer = page.getByRole('dialog', {name:'媒体查看器'});
+      await viewer.getByRole('button', {name:'关闭', exact:true}).click();
+      await viewer.waitFor({state:'detached'});
+      assert.equal(searches, 1, 'Just viewing a photo does not rerun the search');
+      await tile.getByRole('button').first().click();
+      for (const pressed of [true, false, true]) {
+        await viewer.getByRole('button', {name:'人工推荐', pressed}).click();
+        await viewer.getByRole('button', {name:'人工推荐', pressed:!pressed}).waitFor();
+      }
+      assert.equal(searches, 1, 'The current photo stays open while reviewing');
+      await viewer.getByRole('button', {name:'关闭', exact:true}).click();
+      await viewer.waitFor({state:'detached'});
+      await tile.waitFor({state:'detached'});
+      await page.getByText('没有匹配的照片', {exact:true}).waitFor();
+      assert.ok(await page.getByRole('region', {name:'当前相册内检索'}).evaluate(node => node === document.activeElement));
+      assert.equal(searches, 2, 'Closing the edited preview revalidates the active query once');
+    },
     async albumSearchLoadRace(page) {
       let releaseDetail;
       const gate = new Promise(resolve => { releaseDetail = resolve; });
@@ -3243,7 +3280,7 @@ async function main() {
           }
           let data = {};
           if (p === '/api/users/me') data = { id: 7, name: 'Test User', role: 'admin', activeUnitId: 1, metadataEditScope: 'own', ...(name === 'albumTransferBatches' ? {photoDeleteScope:'unit'} : {}),
-            permissions: ['projects.view', 'projects.create', 'photos.view', 'photos.edit', 'ai.generate', ...(editingMetadata ? ['projects.update'] : []), ...(name === 'albumTransferBatches' ? ['photos.delete'] : []), ...(['stationBatch', 'albumSearchLoadRace', 'albumTransferBatches'].includes(name) ? ['upload.photo'] : [])] };
+            permissions: ['projects.view', 'projects.create', 'photos.view', 'photos.edit', 'ai.generate', ...(editingMetadata ? ['projects.update'] : []), ...(name === 'albumSearchAfterMetadataEdit' ? ['tags.edit'] : []), ...(name === 'albumTransferBatches' ? ['photos.delete'] : []), ...(['stationBatch', 'albumSearchLoadRace', 'albumTransferBatches'].includes(name) ? ['upload.photo'] : [])] };
           else if (p === '/api/workspaces') data = name === 'stationMenuLegacy' ? { enabled: false }
             : { enabled: true, activeUnitId: 1, units: [{ id: 1, name: 'Test Workspace', role: 'manager' }] };
           else if (['independentBrandLayout', 'templateCarousel'].includes(name)

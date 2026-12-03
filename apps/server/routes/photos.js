@@ -1,3 +1,4 @@
+const { withEditorPick } = require('../lib/editor_shared/photoTags.mjs');
 const { photoMediaFields, photoMetadata } = require('../lib/photo_response_fields');
 const { isDemoRequest, getScopedOrgIdFromReq } = require('../lib/gallery_scope');
 const express = require('express');
@@ -1691,8 +1692,8 @@ router.patch('/:id', requirePermission('photos.edit'), async (req, res) => {
     }
 
     const recommend = req.body?.recommend;
-    if (recommend !== undefined && (recommend !== true || tags !== undefined)) {
-      return res.status(400).json({ error: 'recommend must be true and used without tags' });
+    if (recommend !== undefined && (typeof recommend !== 'boolean' || tags !== undefined)) {
+      return res.status(400).json({ error: 'recommend must be boolean and used without tags' });
     }
 
     if (typeof adjustments !== 'undefined') {
@@ -1708,7 +1709,7 @@ router.patch('/:id', requirePermission('photos.edit'), async (req, res) => {
       params.push(JSON.stringify(prepared.saved));
     }
 
-    if (!recommend && updates.length === 0) return res.status(400).json({ error: 'nothing to update' });
+    if (recommend === undefined && updates.length === 0) return res.status(400).json({ error: 'nothing to update' });
 
     // enforce organization scoping: ensure photo belongs to user's organization
     const orgId = req.user && (req.user.organization_id !== undefined && req.user.organization_id !== null) ? parseInt(req.user.organization_id, 10) : null;
@@ -1729,13 +1730,18 @@ router.patch('/:id', requirePermission('photos.edit'), async (req, res) => {
       }
       await requirePhotoAccess(req, id, 'metadata', conn);
       prepared?.assertCurrent(ownRows[0]);
-      if (recommend) {
+      if (recommend !== undefined) {
         const stored = ownRows[0].tags;
         const current = photosDao.readPhotoTags(stored) ?? (stored == null ? [] : [stored]);
-        updates.push('tags = ?', "tags_source = 'editor'");
-        params.push(JSON.stringify(current.includes('推荐') ? current : [...current, '推荐']));
+        const next = withEditorPick(current, recommend);
+        // Older imports can store a delimited string inside the JSON column.
+        if (next !== current || typeof stored === 'string') {
+          updates.push('tags = ?');
+          params.push(JSON.stringify(next));
+          if (next !== current) updates.push("tags_source = 'editor'");
+        }
       }
-      await photosDao.updateDynamic(conn, {
+      if (updates.length) await photosDao.updateDynamic(conn, {
         sql: `UPDATE photos SET ${updates.join(', ')} WHERE id = ?`, params: [...params, id],
       });
       await conn.commit();
