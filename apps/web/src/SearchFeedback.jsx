@@ -1,8 +1,9 @@
 import React from 'react';
 import SearchMatchText from './SearchMatchText';
+import PhotoAlbumLink from './PhotoAlbumLink';
 import { formatVideoSemanticTime } from './utils/videoTime';
 import { Button, Empty } from './ui';
-import { IconSimilarStack, IconSparkleAI } from './ui/icons';
+import { IconChevronRight, IconFaceScan, IconSimilarStack, IconSparkleAI } from './ui/icons';
 import './searchFeedback.css';
 
 const evidenceLabels = {
@@ -50,15 +51,45 @@ export function SearchEmpty({ search, scoped = false }) {
   return <Empty className="photo-search-empty" description={description} />;
 }
 
+function evidenceSource(evidence) {
+  return evidence?.text && evidenceLabels[evidence.source];
+}
+
 export function SearchMatchEvidence({ evidence, className = '', id }) {
-  const source = evidenceLabels[evidence?.source];
-  if (!source || !evidence.text) return null;
+  const source = evidenceSource(evidence);
+  if (!source) return null;
   const timestamp = evidence.source === 'transcript' && Number.isFinite(evidence.startSeconds) ? formatVideoSemanticTime(evidence.startSeconds) : null;
   const label = [source, timestamp, evidence.person].filter(Boolean).join(' · ');
   const content = evidence.excerpt || evidence.text;
   return <span id={id} className={`search-match-evidence ${className}`} title={label + ' · ' + content}>
     {label} · <SearchMatchText text={content} term={evidence.excerpt && evidence.text} />
   </span>;
+}
+
+export function SearchResultCaption({ photo, fallback, id }) {
+  return evidenceSource(photo.matchEvidence)
+    ? <SearchMatchEvidence id={id} evidence={photo.matchEvidence} />
+    : fallback ? <span id={id} className="search-result-caption">{fallback}</span> : null;
+}
+
+export function LibrarySearchResult({ photo, index, demo, onPreview, onAlbum }) {
+  const evidenceId = React.useId();
+  const album = photo.projectName || (photo.projectId ? `相册 #${photo.projectId}` : '来源相册未记录');
+  const people = Array.isArray(photo.faceNames) ? photo.faceNames : [];
+  const photographer = photo.photographerName ? '摄影师：' + photo.photographerName : '';
+  const hasCaption = Boolean(photographer || evidenceSource(photo.matchEvidence));
+  return <article className="app-photo-search-card search-result-enter" style={{ '--search-order': index % 8 }}>
+    <SearchPreviewButton photo={photo} onClick={() => onPreview(photo.id)} />
+    <PhotoAlbumLink projectId={photo.projectId} photoId={photo.id} demo={demo} onNavigate={onAlbum}
+      className="app-photo-search-card__meta" aria-label={`在${album}中定位${photo.title || '照片 ' + photo.id}`}
+      aria-describedby={hasCaption ? evidenceId : undefined}>
+      <strong className="app-photo-search-card__album">{album}{Boolean(photo.projectId) && <IconChevronRight aria-hidden="true" />}</strong>
+      <SearchResultCaption photo={photo} fallback={photographer} id={evidenceId} />
+      {people.length > 0 && <span className="app-photo-search-card__people" title={people.join('、')}>
+        <IconFaceScan />{people.slice(0, 3).join('、')}{people.length > 3 && ` 等 ${people.length} 人`}
+      </span>}
+    </PhotoAlbumLink>
+  </article>;
 }
 
 export function SearchResultThumbnail({ photo }) {
@@ -69,7 +100,7 @@ export function SearchResultThumbnail({ photo }) {
   </>;
 }
 
-export function SearchPreviewButton({ photo, onClick }) {
+function SearchPreviewButton({ photo, onClick }) {
   const video = photo.mediaType === 'video';
   const enabled = Boolean(photo.thumbUrl || photo.url || photo.playbackUrl);
   const title = video ? '点击预览视频' : '点击预览大图';

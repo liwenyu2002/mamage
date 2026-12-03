@@ -72,6 +72,7 @@ import { fetchRandomByProject, getPhotoById, getPhotoPersonObservations, updateP
 import { resolveAssetUrl, BASE_URL, request } from './services/request';
 import { hydrateSimilarityPhotos } from './services/similarityPhotos';
 import { findProjectPreviewIndex } from './utils/projectPreviewPhotos';
+import PhotoAlbumLink from './PhotoAlbumLink';
 import { buildPhotoFocusUrl, readPhotoFocusIntent, consumePhotoFocusIntent, focusPhotoCard } from './utils/photoFocus';
 import { getDirectMediaUrl, downloadOriginalMedia, clearDirectMediaUrlCache } from './services/directStorage';
 import { getBatchVideoDownload } from './services/batchVideoDownload';
@@ -5174,7 +5175,6 @@ function ProjectDetailInner({
                     const thumb = item.thumbUrl || item.url || '';
                     const titleText = item.title || `照片 ${idx + 1}`;
                     const albumLabel = item.projectName || (item.projectId ? `相册 #${item.projectId}` : '来源相册未记录');
-                    const albumUrl = buildPhotoFocusUrl(item.projectId, item.photoId || item.id);
                     return (
                       <article className="person-sheet-card" key={`${item.id || 'face-photo'}-${idx}`}>
                             <button
@@ -5198,9 +5198,9 @@ function ProjectDetailInner({
 
                             <div className="person-sheet-card-body">
                               <div className="person-sheet-card-title" title={titleText}>{titleText}</div>
-                              {albumUrl ? <a className="person-sheet-album-link" href={albumUrl}
-                                target="_blank" rel="noopener noreferrer" title="跳转相册">{albumLabel}</a>
-                                : <span className="person-sheet-card-title">{albumLabel}</span>}
+                              <PhotoAlbumLink className={item.projectId ? 'person-sheet-album-link' : 'person-sheet-card-title'}
+                                projectId={item.projectId} photoId={item.photoId || item.id} demo={readOnly}
+                                target="_blank" rel="noopener noreferrer" title="跳转相册">{albumLabel}</PhotoAlbumLink>
                             </div>
                           </article>);
 

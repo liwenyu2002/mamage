@@ -238,6 +238,8 @@ async function main() {
       await page.locator('.desktop-album[data-album-id="2"]').waitFor();
     },
     async sentFolderSummary(page) {
+      const sentAlbums = '**/api/internal-shares/sent';
+      await page.route(sentAlbums, route => route.fulfill({status:500,json:{message:'Fixture unavailable'}}));
       await page.goto(base + '/?view=shared');
       await page.getByRole('tab', {name:/我分享的/}).click();
       const card = page.locator('.shared-sent-block .acp-collection').first();
@@ -248,6 +250,7 @@ async function main() {
       const failure = page.getByRole('alert').filter({hasText:'相册分享记录加载失败'});
       await failure.waitFor();
       assert.equal(await page.getByText('你还没有把文件分享给其他小组').count(), 0);
+      await page.unroute(sentAlbums);
       await failure.getByRole('button', {name:'重试'}).click();
       await failure.waitFor({state:'detached'});
       await page.locator('.shared-sent-block .acp-share-meta').getByText(/副本已就绪/).waitFor();
@@ -328,6 +331,36 @@ async function main() {
       assert.equal(await input.inputValue(), '');
       await input.fill('拿话筒'); await input.press('Enter');
       await page.locator('.app-photo-search-card').first().waitFor();
+    },
+    async searchAlbumLinks(page) {
+      const found = [
+        { ...photos[0], title: '接力交棒', projectName: '秋季运动会', matchEvidence: { source: 'ocr', text: '接力', excerpt: '院系接力赛决赛' }, faceNames: ['张同学'] },
+        { ...photos[1], title: '待归档赛场照', projectName: null, projectId: null },
+      ];
+      await page.route('**/api/photos/search?**', route => route.fulfill({ json: { list: found, total: found.length } }));
+      await page.goto(base + '/?q=接力');
+      const cards = page.locator('.app-photo-search-card');
+      const meta = cards.first().locator('.app-photo-search-card__meta');
+      await meta.hover();
+      if (process.env.SEARCH_LINK_SNAPSHOT) await meta.screenshot({ path: path.join(screenshotDir, process.env.SEARCH_LINK_SNAPSHOT) });
+      const link = cards.first().getByRole('link');
+      assert.equal(await link.count(), 1, 'Album navigation is a real link with a shareable photo location');
+      assert.equal(await link.getAttribute('href'), '/?projectId=1&focusPhotoId=101');
+      assert.equal(await link.evaluate(a => document.getElementById(a.getAttribute('aria-describedby'))?.textContent), '图中文字 · 院系接力赛决赛');
+      assert.equal(await cards.last().getByRole('link').count(), 0);
+      await cards.last().getByText('来源相册未记录').waitFor();
+      const popup = page.context().waitForEvent('page');
+      await link.click({ button: 'middle' });
+      const other = await popup;
+      try {
+        await other.locator('[data-photo-id="101"].is-photo-focused').waitFor();
+        assert.equal(new URL(page.url()).searchParams.get('q'), '接力');
+      } finally { await other.close(); }
+      await link.focus();
+      await link.press('Enter');
+      await page.locator('[data-photo-id="101"].is-photo-focused').waitFor();
+      await page.goBack();
+      await cards.first().waitFor();
     },
     async searchAlbumThumbnail(page) {
       const previews = photos.slice(0, 3).map(photo => {
@@ -2753,7 +2786,7 @@ async function main() {
         ? Array.from({ length: 26 }, (_, i) => ({ ...album, id: i + 1, name: `Album ${i + 1}`, eventDate: `2026-10-${String(i + 1).padStart(2, '0')}` }))
         : [testAlbum];
       const testGroups = groups.map(group => group.id === 'events' ? { ...group, projectIds: testAlbums.map(item => item.id) } : group);
-      let sentAlbumAttempts = 0, searchAttempts = 0, nextPageAttempts = 0, scopeRevoked = false;
+      let searchAttempts = 0, nextPageAttempts = 0, scopeRevoked = false;
       const sharedSummary = {id:7, folderId:'campus', albumName:'活动系列', albumCount:37, photoCount:987,
         coverUrls:['/api/image/first.jpg','/api/image/second.jpg'], mode:'read', originLabel:'来源部门'};
       if (name === 'largeFolderRender') {
@@ -2940,7 +2973,6 @@ async function main() {
               ...(recovering ? { recovery: { form: { sourceMaterial: '原始活动材料' }, selectedPhotoIds: ready ? [101] : [] } } : {}) };
           }
           else if (name === 'sentFolderSummary' && p === '/api/internal-shares/sent') {
-            if (!sentAlbumAttempts++) return route.fulfill({status:500,json:{message:'Fixture unavailable'}});
             data = [{id:12,projectId:1,albumName:'源相册',mode:'copy',copyStatus:'ready',targetUnitName:'接收小组'}];
           }
           else if (p === '/api/folder-shares/sent') data = name === 'sentFolderSummary' ? [sharedSummary] : [];

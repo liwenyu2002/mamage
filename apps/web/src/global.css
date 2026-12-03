@@ -1339,7 +1339,7 @@
     padding: 48px 0;
 }
 
-/* 照片搜索结果卡（原为内联 slate 白卡，统一玻璃语言） */
+.app-photo-search-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 260px), 1fr)); gap: 14px; }
 .app-photo-search-card {
     overflow: hidden;
     border: 1px solid rgba(255, 255, 255, 0.6);
@@ -1352,19 +1352,19 @@
 }
 
 .app-photo-search-card__meta {
-    width: 100%;
-    border: 0;
-    border-top: 1px solid rgba(255, 255, 255, 0.55);
-    background: transparent;
+    display: grid;
+    gap: 4px;
     padding: 10px 12px;
-    text-align: left;
-    font: inherit;
+    border-top: 1px solid rgba(255, 255, 255, 0.55);
     color: var(--lg-text, #000);
+    text-decoration: none;
+    font-size: 12px;
 }
-
-.app-photo-search-card__meta:hover {
-    background: rgba(255, 255, 255, 0.4);
-}
+.app-photo-search-card__album { display: flex; align-items: center; gap: 4px; overflow-wrap: anywhere; }
+.app-photo-search-card__album svg { flex: none; height: 14px; width: 14px; }
+a.app-photo-search-card__meta:is(:hover, :focus-visible) .app-photo-search-card__album { text-decoration: underline; }
+.app-photo-search-card__meta:focus-visible { outline: 2px solid currentColor; outline-offset: -3px; }
+.app-photo-search-card__meta .search-result-caption { color: var(--lg-muted, #51565c); overflow-wrap: anywhere; }
 
 .app-search-insight {
     display: flex;

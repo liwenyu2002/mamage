@@ -1,7 +1,7 @@
 import { workspaceHeaders } from './utils/workspaceHeaders.mjs';
 import React from 'react';
 import { Button } from './ui';
-import SearchFeedback, { SearchScopeHeading, SearchCriteria, SearchEmpty, SearchFailure, SearchMatchEvidence, SearchResultThumbnail, SearchSkeleton } from './SearchFeedback';
+import SearchFeedback, { SearchScopeHeading, SearchCriteria, SearchEmpty, SearchFailure, SearchResultCaption, SearchResultThumbnail, SearchSkeleton } from './SearchFeedback';
 import usePhotoSearchResults from './usePhotoSearchResults';
 import './scopedPhotoSearch.css';
 
@@ -28,8 +28,8 @@ export default function ScopedPhotoSearch({ query, folder, scopeName, unitId, on
       aria-label={`打开${photo.mediaType === 'video' ? '视频' : '照片'} ${photo.title || photo.id}`}>
       <div className="scoped-search-image"><SearchResultThumbnail photo={photo} /></div>
       <span className="scoped-search-photo-meta"><strong>{photo.projectName || '相册'}</strong>
-        {photo.matchEvidence ? <SearchMatchEvidence id={`${evidenceId}-${photo.id}`} evidence={photo.matchEvidence} /> :
-          <span>{photo.timelineSectionName || photo.photographerName || (photo.mediaType === 'video' ? '视频' : '照片')}</span>}</span>
+        <SearchResultCaption id={`${evidenceId}-${photo.id}`} photo={photo}
+          fallback={photo.timelineSectionName || photo.photographerName || (photo.mediaType === 'video' ? '视频' : '照片')} /></span>
     </button>)}</div>
     {state.hasMore && <div className="scoped-search-more"><Button disabled={state.loading} loading={state.loading}
       onClick={state.loadMore}>加载更多</Button></div>}

@@ -3,7 +3,6 @@ import { isComposingKey } from './utils/keyboard';
 import { bindTabWorkspace } from './services/sessionToken';
 import { workspaceHeaders } from './utils/workspaceHeaders.mjs';
 import useProjectImportStatuses from './useProjectImportStatuses';
-import { buildPhotoFocusUrl } from './utils/photoFocus';
 import { setStationUser } from './services/transferStore';
 // src/App.jsx
 import React from 'react';
@@ -12,7 +11,7 @@ import { Typography, Button, Empty, Card, Toast } from './ui';
 import ProjectCard from './ProjectCard';
 import { pickProjectPreviewSrc } from './utils/projectPreviewPhotos';
 import AlbumSharingStatus from './AlbumSharingStatus';
-import SearchFeedback, { SearchCriteria, SearchEmpty, SearchFailure, SearchMatchEvidence, SearchPreviewButton, SearchSkeleton } from './SearchFeedback';
+import SearchFeedback, { SearchCriteria, SearchEmpty, SearchFailure, LibrarySearchResult, SearchSkeleton } from './SearchFeedback';
 import FolderStyleMenu, { useFolderStyle } from './folders/FolderStyleMenu';
 import ProjectLibraryToolbar from './ProjectLibraryToolbar';
 import * as authService from './services/authService';
@@ -30,7 +29,7 @@ import { canAll, clearPermissions } from './permissions/permissionStore';
 import { LiquidGlassDefs } from './liquidGlass';
 import { GlassAccountMenu, ViewerDisplaySettings, useViewerAppearance } from './ui/Glass';
 import UiZoomControl, { useUiZoom, applyDocumentZoom } from './UiZoomControl';
-import { IconFaceScan, IconChevronLeft, IconChevronRight, IconPlus } from './ui/icons';
+import { IconChevronLeft, IconChevronRight, IconPlus } from './ui/icons';
 import useNavigation, { useNavigationScroll } from './useNavigation';
 import { navigate, goBack, navigatePhotoSearch, openMediaRoute, closeMediaRoute } from './utils/navigation';
 import AppLoadingState from './ui/AppLoadingState';
@@ -220,7 +219,6 @@ function AppSession() {
   }, [projectInfoOpen]);
   const [folderSearchScope, setFolderSearchScope] = React.useState(null);
   const [folderSearchRequest, setFolderSearchRequest] = React.useState(null);
-  const [hoverPhotoSearchIdx, setHoverPhotoSearchIdx] = React.useState(-1);
   const [mountTransferStation, setMountTransferStation] = React.useState(false);
   const [stationAlbumCopy, setStationAlbumCopy] = React.useState(null);
   const [albumCopyReceipt, setAlbumCopyReceipt] = React.useState(null);
@@ -258,7 +256,6 @@ function AppSession() {
   const photoSearch = usePhotoSearchResults(searchOptions);
   const { list: photoSearchResults, loading: photoSearchLoading, error: photoSearchError, hasMore: photoSearchHasMore,
     total: photoSearchTotal, search: photoSearchMeta, phase: photoSearchPhase } = photoSearch;
-  React.useEffect(() => setHoverPhotoSearchIdx(-1), [searchOptions]);
 
   const preloadProjectDetail = React.useCallback(() => {
     if (ProjectDetail.preload) ProjectDetail.preload();
@@ -1201,73 +1198,11 @@ function AppSession() {
 
                     {!photoSearchLoading && !photoSearchError && !photoSearchResults.length && <SearchEmpty search={photoSearchMeta} />}
 
-                    {photoSearchResults.length > 0 &&
-              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(min(100%, 260px), 1fr))', gap: 14 }}>
-                        {photoSearchResults.map((photo, idx) =>
-                <div
-                  key={`${photo.id || 'p'}-${idx}`}
-                  className="app-photo-search-card search-result-enter"
-                  style={{ '--search-order': idx % 8 }}>
-                  
-                  <SearchPreviewButton photo={photo} onClick={() => openMediaRoute(photo.id, 'previewId')} />
-
-                            <button
-                    type="button"
-                    onMouseEnter={() => setHoverPhotoSearchIdx(idx)}
-                    onMouseLeave={() => setHoverPhotoSearchIdx((prev) => prev === idx ? -1 : prev)}
-                    onClick={() => {
-                      const target = buildPhotoFocusUrl(photo.projectId, photo.id, { demo: isDemoPath });
-                      if (target) { handleInitialUploadHandled(); navigate(target); }
-                    }}
-                    title={photo.projectId ? '点击进入对应相册' : ''}
-                    className="app-photo-search-card__meta"
-                    style={{
-                      cursor: photo.projectId ? 'pointer' : 'default',
-                      display: 'flex',
-                      flexDirection: 'column',
-                      gap: 4,
-                      position: 'relative',
-                      overflow: 'hidden'
-                    }}>
-                    
-                              <Text size="small" strong>
-                                {photo.projectName || `项目 #${photo.projectId || '-'}`}
-                              </Text>
-                              {photo.matchEvidence ? <SearchMatchEvidence evidence={photo.matchEvidence} /> :
-                              <Text size="small" type="tertiary" style={{ whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
-                                {photo.photographerName ? `摄影师：${photo.photographerName}` : '摄影师：-'}
-                              </Text>}
-                              {Array.isArray(photo.faceNames) && photo.faceNames.length ?
-                    <span className="app-photo-search-card__people" title={photo.faceNames.join('、')}>
-                                  <IconFaceScan />
-                                  {photo.faceNames.slice(0, 3).join('、')}{photo.faceNames.length > 3 ? ` 等 ${photo.faceNames.length} 人` : ''}
-                                </span> :
-                    null}
-                              <div
-                      style={{
-                        position: 'absolute',
-                        inset: 0,
-                        display: 'flex',
-                        alignItems: 'center',
-                        justifyContent: 'center',
-                        color: 'var(--lg-blue, #111)',
-                        fontSize: 12,
-                        fontWeight: 600,
-                        background: 'rgba(255,255,255,0.7)',
-                        backdropFilter: 'blur(6px)',
-                        WebkitBackdropFilter: 'blur(6px)',
-                        opacity: hoverPhotoSearchIdx === idx ? 1 : 0,
-                        transition: 'opacity 160ms ease',
-                        pointerEvents: 'none'
-                      }}>
-                      
-                                点击进入对应相册
-                              </div>
-                            </button>
-                          </div>
-                )}
-                      </div>
-              }
+                    {photoSearchResults.length > 0 && <div className="app-photo-search-grid">
+                      {photoSearchResults.map((photo, index) => <LibrarySearchResult key={photo.id ?? index}
+                        photo={photo} index={index} demo={isDemoPath} onPreview={id => openMediaRoute(id, 'previewId')}
+                        onAlbum={url => { handleInitialUploadHandled(); navigate(url); }} />)}
+                    </div>}
 
                     <div style={{ width: '100%', display: 'flex', justifyContent: 'center', padding: '16px 0 8px' }}>
                       {photoSearchHasMore ?
