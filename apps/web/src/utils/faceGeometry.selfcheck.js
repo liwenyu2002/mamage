@@ -20,3 +20,10 @@ const pixelBox = getFaceBoxStyle({ left: 400, top: 200, width: 10, height: 20, u
 assert(Math.abs(parseFloat(pixelBox.width) - 1) < 1e-10);
 assert.deepEqual(getFaceBoxStyle({ left: 400, top: 200, width: 10, height: 20, unit: 'pixel' }), { display: 'none' });
 console.log('face geometry: small faces, pixel coordinates, clipping and invalid bounds passed');
+
+const { thumbnailRegion } = require('../../../server/lib/editor_shared/faceAvatarRegion.mjs');
+const portrait = { image_width:400, image_height:1000 };
+const portraitRegion = thumbnailRegion({ ...portrait, bbox_x:60, bbox_y:750, bbox_w:40, bbox_h:50, bbox_unit:'px' });
+assert.deepEqual(portraitRegion, {left:33/400, top:728/1000, width:95/400, height:95/1000});
+assert.deepEqual(thumbnailRegion({ ...portrait, bbox_x:.15, bbox_y:.75, bbox_w:.1, bbox_h:.05, bbox_unit:'ratio' }), portraitRegion);
+assert.equal(thumbnailRegion({ ...portrait, bbox_x:1.2, bbox_y:.2, bbox_w:.1, bbox_h:.1, bbox_unit:'ratio' }), null);

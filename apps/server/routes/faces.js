@@ -12,7 +12,7 @@ const {
 } = require('../lib/workspace_access');
 const { detectFacesForPhoto } = require('../lib/face_detector');
 const { getFaceAvatarDataUrl } = require('../lib/face_avatar');
-const { thumbnailRegion } = require('../lib/face_avatar_region');
+const { thumbnailRegion } = require('../lib/editor_shared/faceAvatarRegion.mjs');
 const { CURRENT_FACE_REVISION, usableFaceSql, faceReviewReason } = require('../lib/face_result_policy');
 const {
   hasProtectedFaces, recordIdentityFeedback, recordSeparation, remapMergedFeedback,
@@ -162,7 +162,7 @@ function mapFaceRow(row, compact = false) {
   const top = toNumberOrNull(row.bbox_y) || 0;
   const width = toNumberOrNull(row.bbox_w) || 0;
   const height = toNumberOrNull(row.bbox_h) || 0;
-  const unit = (row.bbox_unit || 'ratio') === 'pixel' ? 'pixel' : 'ratio';
+  const unit = ['pixel', 'px'].includes(row.bbox_unit) ? 'pixel' : 'ratio';
   const faceNo = Number(row.face_no) || 1;
   const personId = row.person_id === null || row.person_id === undefined ? null : String(row.person_id);
   const personName = row.person_name ? String(row.person_name) : null;

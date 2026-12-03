@@ -1,5 +1,5 @@
 // Face detection supplies bounds in the displayed orientation. The source can be a smaller thumbnail.
-function avatarRegion(face, width, height) {
+export function avatarRegion(face, width, height) {
   if (!(width > 0 && height > 0) || face.bbox_x == null || face.bbox_y == null) return null;
   let [x, y, w, h] = [face.bbox_x, face.bbox_y, face.bbox_w, face.bbox_h].map(Number);
   if (![x, y, w, h].every(Number.isFinite) || w <= 0 || h <= 0) return null;
@@ -14,10 +14,8 @@ function avatarRegion(face, width, height) {
   return {left, top, width:side, height:side};
 }
 
-function thumbnailRegion(face) {
+export function thumbnailRegion(face) {
   const width = Number(face.image_width), height = Number(face.image_height);
   const box = avatarRegion(face, width, height);
   return box && {left:box.left/width, top:box.top/height, width:box.width/width, height:box.height/height};
 }
-
-module.exports = { avatarRegion, thumbnailRegion };

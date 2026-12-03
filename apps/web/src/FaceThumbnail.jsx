@@ -1,20 +1,21 @@
 import React from 'react';
 import './FaceThumbnail.css';
 
-export default function FaceThumbnail({ face }) {
+export default function FaceThumbnail({ face, emptyText = '无图' }) {
   const [failed, setFailed] = React.useState([]);
   const src = [face.avatarDataUrl, face.thumbUrl].find(url => url && !failed.includes(url));
   const fromPhoto = src && src !== face.avatarDataUrl;
   const box = fromPhoto && face.thumbnailRegion;
-  const style = box?.width > 0 && box?.height > 0 ? {
+  const cropped = box?.width > 0 && box?.height > 0;
+  const style = cropped ? {
     width: `${100 / box.width}%`, height: `${100 / box.height}%`,
     left: `${-100 * box.left / box.width}%`, top: `${-100 * box.top / box.height}%`,
     position: 'absolute', maxWidth: 'none', maxHeight: 'none', objectFit: 'fill'
-  } : undefined;
+  } : fromPhoto ? { objectFit: 'contain' } : undefined;
   return <span className="face-thumbnail">
     {src ? <img src={src} alt={face.photoTitle || '人脸'} style={style} loading="lazy" decoding="async"
-      onError={() => setFailed(previous => previous.includes(src) ? previous : [...previous, src])} /> : '无图'}
-    {fromPhoto && !style && <small>整图</small>}
+      onError={() => setFailed(previous => previous.includes(src) ? previous : [...previous, src])} /> : emptyText}
+    {fromPhoto && !cropped && <small>整图</small>}
   </span>;
 }
 

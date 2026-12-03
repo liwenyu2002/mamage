@@ -2,7 +2,7 @@
 // 结果内联进 profile（data URI），零额外请求、免签名 URL；内存 LRU 缓存避免重复裁剪。
 const sharp = require('sharp');
 const fetch = require('node-fetch');
-const { avatarRegion } = require('./face_avatar_region');
+const { avatarRegion } = require('./editor_shared/faceAvatarRegion.mjs');
 const { buildInternalMediaUrl } = require('../db');
 
 const SIZE = Math.max(64, Number(process.env.FACE_AVATAR_SIZE || 256));

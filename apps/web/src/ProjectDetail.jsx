@@ -81,7 +81,8 @@ import { getDirectMediaUrl, downloadOriginalMedia, clearDirectMediaUrlCache } fr
 import { getBatchVideoDownload } from './services/batchVideoDownload';
 import { PHOTO_DRAG_TYPE, hasDragType, isExternalFileDrag, readDraggedPhotos, writeDraggedPhotos } from './utils/photoDrag';
 import FindMeModal from './FindMeModal';
-import { SplitFaceButton } from './FaceThumbnail';
+import FaceThumbnail, { SplitFaceButton } from './FaceThumbnail';
+import { thumbnailRegion } from '../../server/lib/editor_shared/faceAvatarRegion.mjs';
 import FacePersonMerge, { FaceLabelChoice } from './FacePersonMerge';
 import UploadProgressSummary, { UploadReviewNotice } from './UploadProgressSummary';
 import ExternalImportModal from './ExternalImportModal';
@@ -354,7 +355,9 @@ function normalizeFaceDetections(payload) {
 
     const normalizedHint = Boolean(face.normalized ?? rect.normalized ?? data.normalized ?? root.normalized);
     const looksNormalized = Math.abs(left) <= 1.05 && Math.abs(top) <= 1.05 && Math.abs(width) <= 1.2 && Math.abs(height) <= 1.2;
-    const unit = normalizedHint || looksNormalized ? 'ratio' : 'pixel';
+    const declaredUnit = face.unit ?? rect.unit;
+    const unit = ['px', 'pixel'].includes(declaredUnit) ? 'pixel'
+      : declaredUnit === 'ratio' || normalizedHint || looksNormalized ? 'ratio' : 'pixel';
     const faceNo = face.faceNo || face.faceNumber || face.no || idx + 1;
     const faceId = String(face.faceId || face.face_id || face.id || face.trackId || `face-${faceNo}`);
     const rawPhotoId = face.photoId || face.photo_id || face.imageId || face.image_id || '';
@@ -2613,52 +2616,6 @@ function ProjectDetailInner({
     return related[idx] || related[0] || null;
   }, []);
 
-  const getFaceHeroImageStyle = React.useCallback((data, heroPhoto) => {
-    const base = { width: '100%', height: '100%', objectFit: 'cover' };
-    if (!data || !heroPhoto) return base;
-    const sourceFace = data.sourceFace || null;
-    if (!sourceFace) return base;
-    const sourceFacePhotoId = String(sourceFace.photoId || sourceFace.raw?.photoId || '').trim();
-    const heroPhotoId = String(heroPhoto.photoId || heroPhoto.id || '').trim();
-    if (!sourceFacePhotoId || !heroPhotoId || sourceFacePhotoId !== heroPhotoId) return base;
-
-    let left = toFiniteNumber(sourceFace.left);
-    let top = toFiniteNumber(sourceFace.top);
-    let width = toFiniteNumber(sourceFace.width);
-    let height = toFiniteNumber(sourceFace.height);
-    if (left === null || top === null || width === null || height === null) return base;
-
-    if (sourceFace.unit !== 'ratio') {
-      const iw = toFiniteNumber(sourceFace.imageWidth);
-      const ih = toFiniteNumber(sourceFace.imageHeight);
-      if (iw && ih) {
-        left /= iw;
-        top /= ih;
-        width /= iw;
-        height /= ih;
-      } else {
-        return base;
-      }
-    }
-
-    const cx = Math.max(0, Math.min(1, left + width / 2));
-    const cy = Math.max(0, Math.min(1, top + height / 2));
-    // Push horizontal framing slightly outward from center:
-    // right-side faces move a bit more right, left-side faces a bit more left.
-    const biasedCx = Math.max(0.04, Math.min(0.96, 0.5 + (cx - 0.5) * 1.18));
-    const faceSize = Math.max(width, height);
-    // Make avatar a face close-up: smaller face box => stronger zoom.
-    const targetFaceSizeInAvatar = 0.62;
-    const rawScale = faceSize > 0 ? targetFaceSizeInAvatar / faceSize : 1;
-    const zoom = Math.max(1, Math.min(3.4, rawScale));
-    return {
-      ...base,
-      objectPosition: `${(biasedCx * 100).toFixed(2)}% ${(cy * 100).toFixed(2)}%`,
-      transformOrigin: `${(biasedCx * 100).toFixed(2)}% ${(cy * 100).toFixed(2)}%`,
-      transform: `scale(${zoom.toFixed(3)})`
-    };
-  }, []);
-
   const resetFaceSplitState = React.useCallback(() => {
     faceSplitRequestRef.current?.abort();
     faceSplitRequestRef.current = null;
@@ -4742,23 +4699,22 @@ function ProjectDetailInner({
           (() => {
             const relatedPhotos = Array.isArray(facePersonData.relatedPhotos) ? facePersonData.relatedPhotos : [];
             const heroPhoto = facePersonHeroPhoto || relatedPhotos[0] || null;
-            // 主图优先用服务端裁好的头像(data URI)：直接铺满，无需下原图、无需 CSS 缩放定位 → 秒开不卡。
-            // 没有(旧数据/裁剪失败)才回退老路径：缩略图优先，再退原图。
-            const avatarSrc = facePersonData.avatarDataUrl || '';
-            const heroSrc = avatarSrc || (heroPhoto ? heroPhoto.thumbUrl || heroPhoto.url || '' : '');
-            const heroImgStyle = avatarSrc ?
-            { width: '100%', height: '100%', objectFit: 'cover' } :
-            getFaceHeroImageStyle(facePersonData, heroPhoto);
+            const source = facePersonData.sourceFace;
+            const sourceId = source?.photoId || source?.raw?.photoId;
+            const natural = viewerImageNaturalMap[sourceId];
+            const region = sourceId && String(sourceId) === String(heroPhoto?.photoId || heroPhoto?.id)
+              ? thumbnailRegion({ bbox_x: source.left, bbox_y: source.top, bbox_w: source.width, bbox_h: source.height,
+                bbox_unit: source.unit, image_width: source.imageWidth || natural?.width, image_height: source.imageHeight || natural?.height })
+              : null;
 
             return (
               <div className="person-sheet">
                   <div className="person-sheet-hero">
                     <div className="person-sheet-avatar">
-                      {heroSrc ?
-                    <img src={heroSrc} alt={facePersonData.displayName} style={heroImgStyle} loading="lazy" decoding="async" /> :
-
-                    <div className="person-sheet-avatar-empty">无头像</div>
-                    }
+                      <FaceThumbnail key={facePersonData.faceId || facePersonData.personId} emptyText="无头像" face={{
+                        avatarDataUrl: facePersonData.avatarDataUrl, thumbUrl: heroPhoto?.thumbUrl || heroPhoto?.url,
+                        photoTitle: facePersonData.displayName, thumbnailRegion: region,
+                      }} />
                     </div>
                     <div className="person-sheet-meta">
                       <div className="person-sheet-name-row">

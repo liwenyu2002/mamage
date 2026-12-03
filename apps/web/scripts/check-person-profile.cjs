@@ -3,6 +3,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const http = require('node:http');
 const loadServer = require('node:module').createRequire(path.resolve(__dirname, '../../server/package.json'));
+const sharp = loadServer('sharp');
 const { chromium } = process.env.PLAYWRIGHT_MODULE ? require(process.env.PLAYWRIGHT_MODULE) : loadServer('playwright');
 const root = process.env.MAMAGE_TEST_DIST || path.resolve(__dirname, '../dist');
 const photos = Array.from({ length: 246 }, (_, i) => ({ id: String(1000 - i), photoId: String(1000 - i), projectId: 9, projectName: 'Test album', canEdit:true, editRevision:'fixture-revision',
@@ -31,7 +32,8 @@ async function main() {
     const page = await browser.newPage({ viewport: { width: 1440, height: 1000 }, reducedMotion: 'reduce' }); page.setDefaultTimeout(12000);
     const errors = []; page.on('pageerror', error => errors.push(error.message));
     await page.addInitScript(() => { localStorage.setItem('mamage_jwt_token', 'isolated-person-test'); localStorage.setItem('mamage-entry-pref', 'public'); });
-    await page.route('https://profiles.test/**', route => route.fulfill({ contentType: 'image/svg+xml', headers: { 'access-control-allow-origin': '*' }, body: '<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="1000"><rect width="1600" height="1000" fill="#c2cbd0"/></svg>' }));
+    await page.route('https://profiles.test/**', route => route.fulfill({ contentType: 'image/svg+xml', headers: { 'access-control-allow-origin': '*' }, body: '<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="1000"><rect width="1600" height="1000" fill="#c2cbd0"/><circle cx="336" cy="375" r="24" fill="#da3e31"/></svg>' }));
+    await page.route('https://profiles.test/broken-avatar.svg', route => route.fulfill({contentType:'image/svg+xml', body:'broken'}));
     await page.route('**/api/**', async route => {
       const request = route.request(), url = new URL(request.url()), endpoint = url.pathname;
       let status = 200, body = {};
@@ -95,6 +97,7 @@ async function main() {
         else { const compact = url.searchParams.get('compact') === '1'; body = { person: { personId: second ? '2' : '1', name: second ? 'Person B' : 'Person A' }, avatarFaceId: second ? '102' : '101',
           relatedPhotos: photos.slice(0, second ? 2 : compact ? 24 : 246), ...(compact ? { total: second ? 2 : 246, page: 1, pageSize: 24, hasMore: !second } : { avatarDataUrl: avatarA }) }; }
       } else if (endpoint === '/api/faces/101/avatar') {
+        if (failAvatar === 'decode') return route.fulfill({json:{avatarDataUrl:'https://profiles.test/broken-avatar.svg'}});
         if (failAvatar) { await route.fulfill({ status: 503, contentType: 'application/json', body: '{"error":"Avatar unavailable"}' }); return; }
         await avatarGate;
         try { await route.fulfill({ contentType: 'application/json', body: JSON.stringify({ avatarDataUrl: avatarA }) }); } catch (_) { }
@@ -129,6 +132,13 @@ async function main() {
     assert.equal(new URL(profileRequests[0]).searchParams.get('includeAvatar'), '0');
     assert(Date.now() - started < 1500, 'Slow avatar must not block profile details');
     assert.equal(await panel.locator('.person-sheet-loading').count(), 0);
+    await page.waitForFunction(() => document.querySelector('.person-sheet-avatar img')?.naturalWidth > 0);
+    const fallback = await panel.locator('.person-sheet-avatar').screenshot({animations:'disabled'});
+    const { data, info } = await sharp(fallback).removeAlpha().raw().toBuffer({resolveWithObject:true});
+    const center = (Math.floor(info.height / 2) * info.width + Math.floor(info.width / 2)) * info.channels;
+    assert.ok(data[center] > 190 && data[center + 1] < 110 && data[center + 2] < 100,
+      'The selected face marker must be at the center while its server avatar is loading');
+
     await panel.getByRole('button', { name: /加载更多/ }).click(); await panel.getByRole('alert').waitFor();
     assert.equal(await panel.locator('.person-sheet-card').count(), 24, 'Keep existing photos if another page fails');
     await panel.getByRole('button', { name: /加载更多/ }).click(); await page.waitForFunction(() => document.querySelectorAll('.person-sheet-card').length === 48);
@@ -153,6 +163,13 @@ async function main() {
     await page.waitForFunction(() => document.querySelectorAll('.person-sheet-card').length === 24);
     assert(await panel.evaluate(node => node.scrollWidth <= node.clientWidth + 1), 'Mobile profile must not overflow');
     await page.screenshot({ path: '/tmp/mamage-person-profile-mobile.png', fullPage: true });
+    await panel.getByRole('button', { name: '关闭', exact: true }).click();
+    failAvatar = 'decode';
+    await Promise.all([page.waitForResponse('https://profiles.test/broken-avatar.svg'), faceA.click()]);
+    await page.waitForFunction(() => {
+      const image = document.querySelector('.person-sheet-avatar img');
+      return image && !image.src.includes('broken-avatar') && image.naturalWidth > 0;
+    });
     for (const modern of [false, true]) {
       structuredConflict = modern;
       await panel.getByPlaceholder('输入人物姓名').fill('刘恒');

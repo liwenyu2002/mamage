@@ -294,7 +294,7 @@
   .detail-photo-chip, .detail-tag-chip, .detail-video-badge.is-processing,
   .detail-video-processing-mark, .similarity-group-selectall, .similarity-thumb,
   .similarity-thumb-empty, .similarity-thumb-ai:not(.is-best), .similarity-thumb-delete,
-  .person-sheet-avatar, .person-sheet-avatar-empty, .person-sheet-thumb-empty,
+  .person-sheet-avatar, .person-sheet-thumb-empty,
   .person-loading-visual) {
   background: var(--app-raised);
   color: var(--glass-ink);

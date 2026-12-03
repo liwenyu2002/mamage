@@ -87,6 +87,7 @@ async function main() {
         const chips = panel.locator('.person-split-chip');
         assert.equal(await chips.nth(1).locator('img').evaluate(img => img.style.position), 'absolute');
         await chips.nth(2).getByText('整图').waitFor();
+        assert.equal(await chips.nth(2).locator('img').evaluate(img => getComputedStyle(img).objectFit), 'contain');
         await chips.first().click();
         assert.equal(await chips.first().getAttribute('aria-pressed'), 'true');
         await panel.getByRole('button', { name: '智能拆分预览', exact: true }).click();
