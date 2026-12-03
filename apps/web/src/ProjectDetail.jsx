@@ -33,7 +33,7 @@ import AlbumActionBar from './AlbumActionBar';
 import AlbumPhotoTransferDialog from './AlbumPhotoTransferDialog';
 import { prepareAlbumPhotoSelection } from './services/photoAlbumTransferService';
 import PhotoDescription, { PhotoFieldLabel } from './PhotoDescription';
-import SearchFeedback, { SearchScopeHeading, SearchCriteria, SearchEmpty, SearchFailure, describeSearchFailure, SearchMatchEvidence, SearchSkeleton } from './SearchFeedback';
+import SearchFeedback, { SearchScopeHeading, SearchCriteria, SearchEmpty, SearchFailure, SearchMatchEvidence, SearchSkeleton } from './SearchFeedback';
 import {
 
   IconClose,
@@ -67,8 +67,8 @@ import { getProjectById, updateProject, deleteProject } from './services/project
 import { canEditMetadata } from './utils/metadataEditPermissions';
 import { getToken } from './services/authService';
 import { createPhotoStatusPolling } from './services/photoStatusPolling';
-import { mergePhotoSearchPage } from './services/photoQueryService';
-import { fetchRandomByProject, searchPhotos, getPhotoById, getPhotoPersonObservations, updatePhoto, assignPhotosTimelineSection, getFacePersonInfo, getFaceAvatar, getFacePersonPhotos, labelFacePerson, renameFacePerson, warmUploadApiProbe, deletePhotos, getPhotoFaces, runGroupRescueJob, getPersonFaces, previewPersonSplit, splitPerson } from './services/photoService';
+import usePhotoSearchResults from './usePhotoSearchResults';
+import { fetchRandomByProject, getPhotoById, getPhotoPersonObservations, updatePhoto, assignPhotosTimelineSection, getFacePersonInfo, getFaceAvatar, getFacePersonPhotos, labelFacePerson, renameFacePerson, warmUploadApiProbe, deletePhotos, getPhotoFaces, runGroupRescueJob, getPersonFaces, previewPersonSplit, splitPerson } from './services/photoService';
 import { resolveAssetUrl, BASE_URL, request } from './services/request';
 import { hydrateSimilarityPhotos } from './services/similarityPhotos';
 import { findProjectPreviewIndex } from './utils/projectPreviewPhotos';
@@ -456,8 +456,18 @@ function ProjectDetailInner({
   const DISABLE_DELETE_FEATURE = !!readOnly;
 
   const searchKeyword = routeParams.get('q') || '';
-  const activeAlbumSearch = React.useRef(Boolean(searchKeyword.trim()));
-  React.useLayoutEffect(() => { activeAlbumSearch.current = Boolean(searchKeyword.trim()); }, [searchKeyword]);
+  const searchKeywordTrimmed = searchKeyword.trim();
+  const albumSearchOptions = React.useMemo(() => searchKeywordTrimmed && projectId
+    ? { q: searchKeywordTrimmed, projectId, pageSize: 200, demo: readOnly,
+      headers: readOnly || shareUnitId === undefined ? undefined : workspaceHeaders(shareUnitId) } : null,
+    [searchKeywordTrimmed, projectId, readOnly, shareUnitId]);
+  const albumSearch = usePhotoSearchResults(albumSearchOptions, { delay: 360 });
+  // A completed upload or edit refreshes whichever query is on screen at that moment.
+  const activeAlbumSearch = React.useRef(null);
+  React.useLayoutEffect(() => {
+    activeAlbumSearch.current = albumSearchOptions ? albumSearch.refresh : null;
+    return () => { activeAlbumSearch.current = null; };
+  }, [albumSearchOptions, albumSearch.refresh]);
   const [project, setProject] = React.useState(initialProject || null);
   const [images, setImages] = React.useState(() => !searchKeyword.trim() && initialProject?.images ? initialProject.images.map((it) => resolveAssetUrl(getPhotoThumbCandidate(it))) : []);
   const [photoMetas, setPhotoMetas] = React.useState(() => !searchKeyword.trim() && initialProject?.images ? initialProject.images.map(normalizeProjectImageMeta) : []);
@@ -719,18 +729,13 @@ function ProjectDetailInner({
   const isMobile = useMaxWidth(768);
   const viewerPointerRef = React.useRef({ active: false, pointerId: null, startX: 0, startY: 0 });
   const setSearchKeyword = value => navigatePhotoSearch(value, { replace: routeParams.has('q') });
-  const [searching, setSearching] = React.useState(false);
-  const [searchError, setSearchError] = React.useState('');
-  const [searchMeta, setSearchMeta] = React.useState(null);
-  const [searchPhase, setSearchPhase] = React.useState('idle');
-  const [searchRefresh, setSearchRefresh] = React.useState(0);
-  const [searchRelated, setSearchRelated] = React.useState(false);
   const [searchOpen, setSearchOpen] = React.useState(false);
-  const [searchPage, setSearchPage] = React.useState(1);
-  const [searchHasMore, setSearchHasMore] = React.useState(false);
-  const [searchTotal, setSearchTotal] = React.useState(null);
-  const searchResultsRef = React.useRef([]);
-  const searchPageStart = React.useRef(null);
+  const [galleryRestore, setGalleryRestore] = React.useState(null);
+  const [restoreAttempt, retryGalleryRestore] = React.useReducer(n => n + 1, 0);
+  const searchedProject = React.useRef(null);
+  const searching = albumSearchOptions ? albumSearch.loading : Boolean(galleryRestore?.loading);
+  const searchError = albumSearchOptions ? albumSearch.error : galleryRestore?.error;
+  const searchMeta = albumSearch.search;
   const [actionSheetOpen, setActionSheetOpen] = React.useState(false);
   const [mediaFilter, setMediaFilter] = useNavigationState('albumMediaFilter', 'all');
   const [onlyOwnUploads, setOnlyOwnUploads] = useNavigationState('albumOwnUploads', false);
@@ -739,8 +744,6 @@ function ProjectDetailInner({
     if (filterUserRef.current !== currentUser?.id) setOnlyOwnUploads(false);
     filterUserRef.current = currentUser?.id;
   }, [currentUser?.id, setOnlyOwnUploads]);
-  const searchReqSeqRef = React.useRef(0);
-  const hasSearchedRef = React.useRef(false);
 
   React.useEffect(() => {
     setActionSheetOpen(false);
@@ -1068,10 +1071,7 @@ function ProjectDetailInner({
   }, [projectId, buildImagesAndMetas, readOnly, applyGalleryMetas]);
 
   const refreshAfterAlbumEdit = React.useCallback(async ({ quiet = false } = {}) => {
-    if (activeAlbumSearch.current) {
-      setSearchPage(1);
-      setSearchRefresh(value => value + 1);
-    }
+    activeAlbumSearch.current?.();
     try {
       await reloadGalleryFromServer();
       return true;
@@ -1086,9 +1086,8 @@ function ProjectDetailInner({
     if (!albumCopyReceipt || lastAlbumCopyReceipt.current === albumCopyReceipt) return;
     lastAlbumCopyReceipt.current = albumCopyReceipt;
     if (String(albumCopyReceipt.targetProjectId) !== String(projectId)) return;
-    if (searchKeyword.trim()) {
-      setSearchPage(1);
-      setSearchRefresh(value => value + 1);
+    if (activeAlbumSearch.current) {
+      activeAlbumSearch.current();
       return;
     }
     let active = true;
@@ -1306,109 +1305,43 @@ function ProjectDetailInner({
     };
   }, [photoTagsMap, photoDescMap, photoAnalysisPendingMap]);
 
-  React.useEffect(() => {
-    setSearchError('');
-    setSearchMeta(null);
-    setSearchRelated(false);
-    setSearchPhase('idle');
-    setSearchPage(1);setSearchHasMore(false);setSearchTotal(null);searchResultsRef.current = [];
-    setSearching(false);
-    searchReqSeqRef.current = 0;
-    hasSearchedRef.current = false;
-  }, [projectId]);
-
-  React.useEffect(() => {
-    setSearchRelated(false);
-    setSearchPage(1);
-  }, [projectId, searchKeyword]);
-
-  React.useEffect(() => {
-    const controller = new AbortController();
-    const seq = searchReqSeqRef.current + 1;
-    searchReqSeqRef.current = seq;
-    const last = searchPageStart.current;
-    const samePage = last && last.page === searchPage && last.projectId === projectId
-      && last.query === searchKeyword && last.related === searchRelated;
-    const base = searchPage === 1 ? [] : samePage ? last.base : searchResultsRef.current;
-    searchPageStart.current = { page:searchPage, projectId, query:searchKeyword, related:searchRelated, base };
-    if (String(searchKeyword || '').trim() && projectId) {
-      setSearching(true);setSearchPhase('starting');setSearchError('');setSearchMeta(null);
-      if (searchPage === 1) {
-        setImages([]);setPhotoMetas([]);searchResultsRef.current = [];setSearchTotal(null);setSearchHasMore(false);
-        setDeleteMode(false);clearSelection();
-      }
-      hasSearchedRef.current = true;
+  React.useLayoutEffect(() => {
+    if (albumSearchOptions) {
+      searchedProject.current = projectId;
+      const gallery = buildImagesAndMetas({ photos: albumSearch.list });
+      setImages(gallery.images);
+      setPhotoMetas(gallery.metas);
+    } else if (searchedProject.current === projectId && projectId) {
+      setImages([]);
+      setPhotoMetas([]);
     }
-    const timer = setTimeout(async () => {
-      const q = String(searchKeyword || '').trim();
+  }, [albumSearchOptions, albumSearch.list, buildImagesAndMetas, projectId]);
 
-      if (!q) {
-        setSearchHasMore(false);setSearchTotal(null);searchResultsRef.current = [];
-        setSearchError('');
-        setSearchMeta(null);
-        setSearchPhase('idle');
-        if (!hasSearchedRef.current) {setSearching(false);return;}
-        setSearching(true);
-        try {
-          await reloadGalleryFromServer({ signal:controller.signal, isCurrent: () => searchReqSeqRef.current === seq });
-          if (searchReqSeqRef.current === seq) {
-            hasSearchedRef.current = false;
-          }
-        } catch (err) {
-          if (searchReqSeqRef.current !== seq) return;
-          setSearchError({message:'恢复全部照片失败，请重试'});
-        } finally {
-          if (searchReqSeqRef.current === seq) setSearching(false);
-        }
-        return;
-      }
+  React.useEffect(() => {
+    if (albumSearchOptions && albumSearch.page === 1 && albumSearch.loading && !albumSearch.list.length) {
+      setDeleteMode(false);
+      clearSelection();
+    }
+  }, [albumSearchOptions, albumSearch.page, albumSearch.loading, albumSearch.list.length, clearSelection]);
 
-      if (!projectId) return;
-      setSearching(true);
-      setSearchError('');
-      setSearchMeta(null);
-      let received = false;
-      const applyResponse = (resp) => {
-        if (controller.signal.aborted || searchReqSeqRef.current !== seq) return;
-        const list = mergePhotoSearchPage(base, resp?.list);
-        searchResultsRef.current = list;
-        setSearchHasMore(Boolean(resp?.hasMore));setSearchTotal(resp?.total ?? null);
-        received = received || list.length > 0;
-        setSearchMeta(resp?.search || null);
-        const gallery = buildImagesAndMetas({ photos: list });
-        setImages(gallery.images);
-        setPhotoMetas(gallery.metas);
-        hasSearchedRef.current = true;
-      };
-      try {
-        const resp = await searchPhotos({ q, projectId, page: searchPage, pageSize: 200, sort: 'relevance', smart: true,
-          demo: readOnly, related: searchRelated, signal: controller.signal,
-          onProgress: (event) => {
-            if (controller.signal.aborted || searchReqSeqRef.current !== seq) return;
-            if (event.type === 'results') {applyResponse(event.data);setSearchPhase('receiving');} else
-            if (event.type === 'status') {setSearchPhase(event.phase);if (event.search) setSearchMeta(event.search);}
-          }
-        });
-        applyResponse(resp);
-        if (!controller.signal.aborted && searchReqSeqRef.current === seq) setSearchPhase('complete');
-      } catch (err) {
+  React.useEffect(() => {
+    if (albumSearchOptions || !projectId || searchedProject.current !== projectId) {
+      setGalleryRestore(null);
+      return;
+    }
+    const controller = new AbortController();
+    setGalleryRestore({ loading: true });
+    reloadGalleryFromServer({ signal: controller.signal, isCurrent: () => !controller.signal.aborted })
+      .then(() => {
         if (controller.signal.aborted) return;
-        if (searchReqSeqRef.current !== seq) return;
-        const failure = describeSearchFailure(err);
-        if (!received || failure.scopeChanged) {
-          setSearchMeta(null);
-          if (failure.scopeChanged) {setImages([]);setPhotoMetas([]);searchResultsRef.current = [];setSearchTotal(null);}
-        }
-        setSearchPhase('error');
-        setSearchHasMore(false);
-        setSearchError(failure);
-      } finally {
-        if (!controller.signal.aborted && searchReqSeqRef.current === seq) setSearching(false);
-      }
-    }, 360);
-
-    return () => {clearTimeout(timer);controller.abort();};
-  }, [searchKeyword, searchRelated, searchRefresh, searchPage, projectId, reloadGalleryFromServer, readOnly, buildImagesAndMetas]);
+        searchedProject.current = null;
+        setGalleryRestore(null);
+      })
+      .catch(() => {
+        if (!controller.signal.aborted) setGalleryRestore({ error: { message: '恢复全部照片失败，请重试' } });
+      });
+    return () => controller.abort();
+  }, [albumSearchOptions, projectId, reloadGalleryFromServer, restoreAttempt]);
 
   React.useEffect(() => {
     setUserPermissions(getPermissions());
@@ -1508,8 +1441,7 @@ function ProjectDetailInner({
         map((r) => r && (r.response || r.photo) || null).
         filter((photo) => !!getPhotoRecordId(photo));
         if (activeAlbumSearch.current) {
-          setSearchPage(1);
-          setSearchRefresh(value => value + 1);
+          activeAlbumSearch.current();
         } else {
           const uploadedIds = prependUploadedPhotos(uploadedPhotos);
           uploadedIds.forEach(photoId => scheduleAnalysisPolling(photoId));
@@ -1879,7 +1811,7 @@ function ProjectDetailInner({
           setSimPhotos({});
           const removed = new Set([deleted, notFound].filter(Array.isArray).flat().map(String));
           if (removed.size) applyGalleryMetas(photoMetasRef.current.filter(meta => !removed.has(getPhotoRecordId(meta))));
-          if (activeAlbumSearch.current) { setSearchPage(1); setSearchRefresh(value => value + 1); }
+          activeAlbumSearch.current?.();
           void reloadGalleryFromServer().catch(() => {});
           setDeleteMode(false);clearSelection();
         } catch (err) {
@@ -1928,9 +1860,8 @@ function ProjectDetailInner({
     setSimGroups(null);
     setSimPhotos({});
     clearDirectMediaUrlCache();
-    if (searchKeyword.trim()) {
-      setSearchPage(1);
-      setSearchRefresh(value => value + 1);
+    if (activeAlbumSearch.current) {
+      activeAlbumSearch.current();
     } else {
       reloadGalleryFromServer().catch(() => {});
     }
@@ -2226,7 +2157,6 @@ function ProjectDetailInner({
     [mediaFilteredIndexes, visiblePhotoCount, images]
   );
   const hasMoreGalleryPhotos = visiblePhotoCount < mediaFilteredIndexes.length;
-  const searchKeywordTrimmed = String(searchKeyword || '').trim();
   React.useEffect(() => {
     if (!focusPhotoId || loading || error || String(project?.id || '') !== String(projectId)) return undefined;
     if (viewerVisible || initialOpenPhotoId) {
@@ -4189,7 +4119,7 @@ function ProjectDetailInner({
               <Input
               className="detail-search-input"
               value={searchKeyword}
-              onChange={(v) => {setSearchPage(1);setSearchRelated(false);setSearchKeyword(v);}}
+              onChange={setSearchKeyword}
               placeholder="描述画面、人物或质量要求"
               prefix={<IconSearch />}
               showClear />
@@ -4208,13 +4138,9 @@ function ProjectDetailInner({
             </div>}
             <SearchCriteria search={searchMeta} />
             <SearchFeedback search={searchMeta} loading={searching}
-          phase={searchPhase} found={images.length}
-          onRefresh={() => {setSearchPage(1);setSearchRefresh((value) => value + 1);}}
-          onRelated={() => {setSearchPage(1);setSearchRelated(true);}} onStrict={() => {setSearchPage(1);setSearchRelated(false);}} />
-            <SearchFailure error={searchError} onRetry={() => {
-              if (searchError.scopeChanged) setSearchPage(1);
-              setSearchRefresh(value => value + 1);
-            }} />
+          phase={albumSearch.phase} found={images.length}
+          onRefresh={albumSearch.refresh} onRelated={() => albumSearch.setRelated(true)} onStrict={() => albumSearch.setRelated(false)} />
+            <SearchFailure error={searchError} onRetry={albumSearchOptions ? albumSearch.retry : retryGalleryRestore} />
           </div>
         </div> :
       null}
@@ -4688,9 +4614,9 @@ function ProjectDetailInner({
             </Button>
           </div> :
         null}
-        {searchKeywordTrimmed && !hasMoreGalleryPhotos && searchHasMore ? <div className="detail-gallery-more">
-          <Button disabled={searching} loading={searching} onClick={() => setSearchPage((value) => value + 1)}
-          aria-label="加载更多检索结果">加载更多检索结果{Number.isFinite(searchTotal) ? `（已检索 ${images.length} / ${searchTotal}）` : ''}</Button>
+        {searchKeywordTrimmed && !hasMoreGalleryPhotos && albumSearch.hasMore ? <div className="detail-gallery-more">
+          <Button disabled={searching} loading={searching} onClick={albumSearch.loadMore}
+          aria-label="加载更多检索结果">加载更多检索结果{Number.isFinite(albumSearch.total) ? `（已检索 ${images.length} / ${albumSearch.total}）` : ''}</Button>
         </div> : null}
         {deleteMode ?
         <div className="detail-selection-inline is-expanded">

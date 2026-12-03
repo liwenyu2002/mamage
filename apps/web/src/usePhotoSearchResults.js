@@ -5,12 +5,14 @@ import { describeSearchFailure } from './services/searchFailure';
 const idle = { list: [], phase: 'idle', page: 1, loading: false, total: null, hasMore: false, search: null, error: null };
 
 // The caller memoizes the options for a submitted query and its workspace. Null suspends the search.
-export default function usePhotoSearchResults(options) {
+export default function usePhotoSearchResults(options, { delay = 0 } = {}) {
   const [result, setResult] = React.useState(idle);
   const active = React.useRef(null);
+  const timer = React.useRef();
 
   const load = React.useCallback(async (related = false, page = 1, previousPages = []) => {
     if (!options) return;
+    clearTimeout(timer.current);
     active.current?.abort();
     const controller = new AbortController();
     active.current = controller;
@@ -23,7 +25,7 @@ export default function usePhotoSearchResults(options) {
         search: response.search || null, phase: complete ? 'complete' : 'receiving', loading: !complete });
     };
     try {
-      const response = await searchPhotos({ ...options, pageSize: 24, page, related, signal: controller.signal,
+      const response = await searchPhotos({ pageSize: 24, ...options, page, related, signal: controller.signal,
         onProgress: event => {
           if (controller.signal.aborted) return;
           if (event.type === 'results') accept(event.data, false);
@@ -39,14 +41,16 @@ export default function usePhotoSearchResults(options) {
   }, [options]);
 
   React.useEffect(() => {
-    if (options) void load();
-    else setResult(idle);
-    return () => active.current?.abort();
-  }, [options, load]);
+    if (!options) setResult(idle);
+    else if (delay) timer.current = setTimeout(load, delay);
+    else void load();
+    return () => { clearTimeout(timer.current); active.current?.abort(); };
+  }, [options, delay, load]);
 
   const state = options && result.owner === options ? result : idle;
+  const refresh = React.useCallback(() => load(state.related), [load, state.related]);
   return { ...state, loading: Boolean(options) && (state === idle || state.loading),
-    refresh: () => load(state.related), setRelated: value => load(value),
+    refresh, setRelated: value => load(value),
     retry: () => load(state.related, state.page, state.previousPages),
     loadMore: () => { if (!state.loading && state.hasMore) void load(state.related, state.page + 1, state.list); } };
 }

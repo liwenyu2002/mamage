@@ -44,7 +44,7 @@ async function main() {
       const desktop = { albums, groups, scope: { userId: 7, organizationId: 2, unitId: 1 }, preferences: { pins: [], recentItems: [], colors: {}, dismissed: [] },
         canOrganize: false, canDeleteFolders: false, workspaceRevision: 1, userRevision: 1 };
       const requests = [], errors = [];
-      let writes = 0, releaseSlow, interruptNextPage = true, pendingAnalysis = true;
+      let writes = 0, releaseSlow, interruptNextPage = true, interruptAlbumPage = true, failAlbumRestore = false, pendingAnalysis = true;
       await context.route('**/api/**', async route => {
         const req = route.request(), url = new URL(req.url()), p = url.pathname;
         if (p.startsWith('/api/image/')) return route.fulfill({ contentType: 'image/jpeg', body: image });
@@ -72,6 +72,13 @@ async function main() {
           if (progressQuery && pendingAnalysis) search.analysisProgress = {visiblePhotos:4, pendingPhotos:2};
           if (params.q === '等待核验') search.visual = {pending:1, uncertain:0, retryAfterMs:1000};
           if (params.q === '范围异常') search.scope = { type: 'workspace' };
+          if (params.projectId && page === 2 && interruptAlbumPage) {
+            interruptAlbumPage = false;
+            const partial = { ...list[0], id: 19, description: '中断前的临时结果' };
+            return route.fulfill({ contentType: 'application/x-ndjson', body: [
+              { type: 'results', data: { list: [partial], search } }, { type: 'error' },
+            ].map(event => JSON.stringify(event)).join('\n') + '\n' });
+          }
           const metadata = { page, total: selected.length, hasMore: page === 1 && selected.length > batchSize, search };
           return route.fulfill({ contentType: 'application/x-ndjson', body: [
             { type: 'status', phase: 'understanding' }, { type: 'results', data: { list, search, total: null } },
@@ -84,6 +91,7 @@ async function main() {
         else if (p === '/api/projects/list') data = { list: albums, total: 3, hasMore: false };
         else if (p === '/api/projects') data = albums;
         else if (p === '/api/projects/import-status') data = { statuses: {} };
+        else if (p === '/api/projects/9001' && failAlbumRestore) return route.fulfill({ status: 503, json: { message: 'temporary outage' } });
         else if (p === '/api/projects/9001') data = { ...albums[0], images:[null,photos[0].url,photos[3].url], photo_ids:[999,11,14], photos:[photos[3],photos[0]] };
         else if (/^\/api\/projects\/\d+$/.test(p)) data = albums.find(album => album.id === Number(p.split('/').at(-1))) || {};
         else if (/^\/api\/photos\/\d+$/.test(p)) data = photos.find(photo => photo.id === Number(p.split('/').at(-1))) || {};
@@ -155,7 +163,15 @@ async function main() {
       assert.ok(describedBy && await page.evaluate(id => document.getElementById(id)?.textContent.includes('发言'), describedBy));
       await page.getByRole('button', { name: '加载更多检索结果', exact: true }).click();
       await waitRequest(beforeAlbum, request => request.projectId === '9001' && request.page === '2');
+      const albumFailure = page.locator('.detail-header--search-only').getByRole('alert');
+      await albumFailure.waitFor();
+      assert.equal(await page.locator('.detail-photo-item').count(), 2);
+      await albumFailure.getByRole('button', {name:'重试'}).click();
+      await albumFailure.waitFor({state:'hidden'});
       await page.waitForFunction(() => document.querySelectorAll('.detail-photo-item').length === 2);
+      assert.deepEqual(requests.slice(beforeAlbum).filter(request => request.projectId === '9001').map(request => request.page), ['1','2','2']);
+      assert.equal(albumRequest.pageSize, '200');
+      assert.equal(albumRequest.unitHeader, '1');
       assert.equal(new URL(page.url()).searchParams.get('projectId'), '9001');
       if (artifactDir) await page.screenshot({ animations:'disabled', path: path.join(artifactDir, `album-${style}-${width}.png`) });
       await albumPhoto.focus();
@@ -181,9 +197,16 @@ async function main() {
       await albumInput.fill('范围异常'); await albumInput.press('Enter');
       await page.locator('.detail-header--search-only').getByRole('alert').waitFor();
       assert.equal(await page.locator('.detail-photo-item').count(),0, 'A response explicitly scoped to the workspace cannot populate an album search');
+      failAlbumRestore = true;
       await page.locator('.mamage-search-clear').click();
-      await page.waitForTimeout(500);
+      await albumFailure.getByText('恢复全部照片失败，请重试').waitFor();
+      assert.equal(await page.locator('.detail-photo-item').count(), 0);
+      const searchesBeforeRestore = requests.length;
+      failAlbumRestore = false;
+      await albumFailure.getByRole('button', {name:'重试'}).click();
+      await page.waitForFunction(() => document.querySelectorAll('.detail-photo-item').length === 2);
       assert.equal(await page.locator('.detail-header--search-only').count(), 0);
+      assert.equal(requests.length, searchesBeforeRestore, 'Restoring the gallery should read the album itself');
 
       await page.goto(base, { waitUntil: 'domcontentloaded' }); await page.locator('.album-desktop').waitFor();
       await openFolder('活动');
