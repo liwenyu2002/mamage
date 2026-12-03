@@ -3,6 +3,8 @@ import { createClientRequestId } from './utils/clientRequestId';
 import { Copy, FolderInput, Search, Scissors } from 'lucide-react';
 import { Button, Input, Modal, SegmentedControl, Spin, Toast } from './ui';
 import { albumPhotoTransferError, listAlbumPhotoTransferTargets, submitAlbumPhotoTransfer } from './services/photoAlbumTransferService';
+import { albumTransferBatch } from '../../server/lib/editor_shared/albumTransferBatch.mjs';
+import PhotoTransferBatchSelect from './PhotoTransferBatchSelect';
 import './AlbumPhotoTransferDialog.css';
 
 const TRANSFER_MODES = [
@@ -25,7 +27,9 @@ export default function AlbumPhotoTransferDialog({
   const requests = React.useRef(new Map());
   const searchId = React.useId();
   const radioGroup = React.useId();
-  const count = photoIds.length;
+  const [batchStart, setBatchStart] = React.useState(0);
+  const batchIds = React.useMemo(() => albumTransferBatch(photoIds, batchStart), [photoIds, batchStart]);
+  const count = batchIds.length;
   const title = allowMove ? '转到相册' : '复制到相册';
   const target = albums?.find(album => album.id === targetId);
 
@@ -33,7 +37,7 @@ export default function AlbumPhotoTransferDialog({
     const controller = new AbortController();
     setAlbums(null);
     setLoadError('');
-    listAlbumPhotoTransferTargets({ photoIds, unitId, signal: controller.signal }).then(result => {
+    listAlbumPhotoTransferTargets({ photoIds: batchIds, unitId, signal: controller.signal }).then(result => {
       if (controller.signal.aborted) return;
       const next = result.albums || [];
       setAlbums(next);
@@ -42,7 +46,7 @@ export default function AlbumPhotoTransferDialog({
       if (!controller.signal.aborted) setLoadError(albumPhotoTransferError(error));
     });
     return () => controller.abort();
-  }, [photoIds, unitId, retry]);
+  }, [batchIds, unitId, retry]);
 
   const term = query.trim().toLocaleLowerCase();
   const filtered = (albums || []).filter(album =>
@@ -55,9 +59,9 @@ export default function AlbumPhotoTransferDialog({
     setSubmitError('');
     let result;
     try {
-      const key = JSON.stringify([unitId, mode, target.id, photoIds]);
+      const key = JSON.stringify([unitId, mode, target.id, batchIds]);
       if (!requests.current.has(key)) requests.current.set(key, createClientRequestId());
-      result = await submitAlbumPhotoTransfer({ photoIds, unitId, mode, targetProjectId: target.id, clientRequestId: requests.current.get(key) });
+      result = await submitAlbumPhotoTransfer({ photoIds: batchIds, unitId, mode, targetProjectId: target.id, clientRequestId: requests.current.get(key) });
     } catch (error) {
       setSubmitError(albumPhotoTransferError(error));
       if (error?.message === 'ALBUM_TRANSFER_TARGET_UNAVAILABLE') setRetry(n => n + 1);
@@ -68,7 +72,7 @@ export default function AlbumPhotoTransferDialog({
     }
     Toast.success(`已${mode === 'move' ? '移动' : '复制'} ${result.photoIds.length} 张照片到「${target.name}」`);
     onClose();
-    onComplete?.(result);
+    onComplete?.({ ...result, sourcePhotoIds: batchIds });
   }
 
   return <Modal visible title={title} className="album-photo-transfer"
@@ -80,12 +84,23 @@ export default function AlbumPhotoTransferDialog({
       </Button>
     </>}>
     <div className="album-photo-transfer__summary">
-      <div><strong>{count} 张照片</strong>
+      <div><strong>{photoIds.length} 张照片</strong>
         {ignoredCount > 0 && <div className="album-photo-transfer__meta">不含 {ignoredCount} 个视频或未入库项目</div>}
       </div>
       {allowMove && <SegmentedControl className="album-photo-transfer__modes" compact label="操作方式"
         options={TRANSFER_MODES} value={mode} onChange={selectMode} disabled={busy} />}
     </div>
+    {count < photoIds.length && <label className="album-photo-transfer__batch">
+      本次处理
+      <PhotoTransferBatchSelect count={photoIds.length} label="选择转移批次" start={batchStart} disabled={busy}
+        onSelect={start => {
+          setTargetId(null);
+          setAlbums(null);
+          setSubmitError('');
+          setBatchStart(start);
+        }} />
+      <span className="album-photo-transfer__meta">其余 {photoIds.length - count} 张将保持选中</span>
+    </label>}
     {mode === 'move' && <p className="album-photo-transfer__notice">移动后，原相册不再保留这些照片。</p>}
     <label className="mamage-field-label" htmlFor={searchId}>目标相册</label>
     <Input id={searchId} type="search" prefix={<Search size={17} />} placeholder="搜索相册或部门"

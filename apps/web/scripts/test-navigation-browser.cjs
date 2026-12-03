@@ -796,6 +796,58 @@ async function main() {
       await page.locator('.mamage-search-clear').click();
       await page.locator('.detail-photo-item[data-photo-id="101"]').waitFor();
     },
+    async albumTransferBatches(page) {
+      let items = Array.from({length:201}, (_, i) => ({...photos[0], id:501+i}));
+      const video = {...photos[0], id:900, type:'video', mediaType:'video', url:'/api/image/test.mp4'};
+      await page.route('**/api/projects/1?**', route => route.fulfill({json:{...album, images:[...items,video]}}));
+      const reads = [], writes = [];
+      await page.route('**/api/photos/album-transfer-targets?**', route => {
+        reads.push(new URL(route.request().url()).searchParams.get('photoIds').split(',').map(Number));
+        return route.fulfill({json:{albums:[{id:9, name:'活动归档', shared:true}]}});
+      });
+      await page.route('**/api/photos/album-transfer', route => {
+        const payload = route.request().postDataJSON();
+        writes.push(payload);
+        const ids = new Set(payload.photoIds);
+        if (payload.mode === 'move') items = items.filter(item => !ids.has(item.id));
+        return route.fulfill({json:{mode:payload.mode, photoIds:payload.photoIds.map(id => payload.mode === 'copy' ? id+10000 : id), targetProjectId:9}});
+      });
+      await page.goto(base + '/?projectId=1');
+      await page.locator('.detail-photo-item[data-photo-id="501"]').waitFor();
+      await page.getByRole('button',{name:'选择',exact:true}).click();
+      await page.getByRole('button',{name:'全选',exact:true}).click();
+      const open = page.getByRole('button',{name:'转到相册',exact:true});
+      const dialog = page.getByRole('dialog');
+      const destination = dialog.getByRole('radio',{name:/活动归档/});
+      const batch = dialog.getByRole('combobox',{name:'选择转移批次'});
+      await open.click();
+      await destination.waitFor();
+      assert.equal(reads[0].length,100,'Opening the destination picker obeys the API batch limit');
+      await batch.selectOption('200');
+      await destination.check();
+      await dialog.getByText('不含 1 个视频或未入库项目',{exact:true}).waitFor();
+      await dialog.screenshot({path:path.join(screenshotDir,'album-transfer-batches.png'),animations:'disabled'});
+      await dialog.getByRole('button',{name:'复制 1 张照片',exact:true}).click();
+      await dialog.waitFor({state:'detached'});
+      assert.equal(writes[0].photoIds.length,1);
+      assert.deepEqual(writes[0].photoIds,reads[1]);
+      await open.click();
+      await destination.check();
+      await dialog.getByRole('button',{name:'移动',exact:true}).click();
+      await dialog.getByRole('button',{name:'移动 100 张照片',exact:true}).click();
+      await dialog.waitFor({state:'detached'});
+      await page.locator('.detail-photo-item[data-photo-id="'+writes[1].photoIds[0]+'"]').waitFor({state:'detached'});
+      await open.click();
+      await destination.check();
+      assert.equal(await batch.count(),0,'The remaining 100 fit in one operation');
+      await dialog.getByRole('button',{name:'复制 100 张照片',exact:true}).click();
+      await dialog.waitFor({state:'detached'});
+      await page.getByRole('button',{name:'选择',exact:true}).waitFor();
+      assert.deepEqual(writes.map(entry=>entry.mode),['copy','move','copy']);
+      assert.deepEqual(writes.flatMap(entry=>entry.photoIds).sort((a,b)=>a-b),Array.from({length:201},(_,i)=>501+i),
+        'Every selected source was submitted exactly once and the video was skipped');
+      assert.ok(reads.every(ids=>ids.length<=100 && !ids.includes(video.id)));
+    },
     async albumSearchFailure(page) {
       await page.goto(base + '/?projectId=1');
       await page.locator('.detail-gallery').waitFor();
@@ -3070,8 +3122,8 @@ async function main() {
             if (!searchAttempts++) return route.fulfill({status:503, contentType:'text/html', body:'<h1>fixture-proxy unavailable</h1>'});
           }
           let data = {};
-          if (p === '/api/users/me') data = { id: 7, name: 'Test User', role: 'admin', activeUnitId: 1, metadataEditScope: 'own',
-            permissions: ['projects.view', 'projects.create', 'photos.view', 'photos.edit', 'ai.generate', ...(editingMetadata ? ['projects.update'] : []), ...(['stationBatch', 'albumSearchLoadRace'].includes(name) ? ['upload.photo'] : [])] };
+          if (p === '/api/users/me') data = { id: 7, name: 'Test User', role: 'admin', activeUnitId: 1, metadataEditScope: 'own', ...(name === 'albumTransferBatches' ? {photoDeleteScope:'unit'} : {}),
+            permissions: ['projects.view', 'projects.create', 'photos.view', 'photos.edit', 'ai.generate', ...(editingMetadata ? ['projects.update'] : []), ...(name === 'albumTransferBatches' ? ['photos.delete'] : []), ...(['stationBatch', 'albumSearchLoadRace', 'albumTransferBatches'].includes(name) ? ['upload.photo'] : [])] };
           else if (p === '/api/workspaces') data = name === 'stationMenuLegacy' ? { enabled: false }
             : { enabled: true, activeUnitId: 1, units: [{ id: 1, name: 'Test Workspace', role: 'manager' }] };
           else if (['independentBrandLayout', 'templateCarousel'].includes(name)

@@ -1840,8 +1840,14 @@ function ProjectDetailInner({
     setAlbumTransfer({ ...prepared, unitId, allowMove });
   };
 
-  const handleAlbumTransferComplete = ({ mode, photoIds }) => {
-    setDeleteMode(false);clearSelection();
+  const handleAlbumTransferComplete = ({ mode, photoIds, sourcePhotoIds }) => {
+    if (sourcePhotoIds.length < albumTransfer.photoIds.length) {
+      const completed = new Set(sourcePhotoIds);
+      replaceSelection(selectedIndexes.filter(index => !completed.has(Number(getPhotoRecordId(photoMetas[index])))));
+    } else {
+      setDeleteMode(false);
+      clearSelection();
+    }
     if (mode !== 'move') return;
     const moved = new Set(photoIds.map(String));
     const remaining = meta => !moved.has(String(getPhotoRecordId(meta)));

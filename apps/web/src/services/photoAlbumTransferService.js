@@ -1,3 +1,4 @@
+import { ALBUM_TRANSFER_LIMIT } from '../../../server/lib/editor_shared/albumTransferBatch.mjs';
 import { workspaceHeaders } from '../utils/workspaceHeaders.mjs';
 import { request } from './request';
 import { getMediaKind, getPhotoId } from '../utils/photoMedia';
@@ -32,7 +33,7 @@ const transferErrors = {
   ALBUM_TRANSFER_TARGET_UNAVAILABLE: '目标相册已删除、归档或没有编辑权限，请重新选择。',
   ALBUM_TRANSFER_SAME_ALBUM: '目标相册不能与原相册相同。',
   ALBUM_TRANSFER_REQUEST_CONFLICT: '本次操作的内容已改变，请关闭后重新选择照片。',
-  ALBUM_TRANSFER_LIMIT: '每次最多操作 100 张照片，请分批处理。',
+  ALBUM_TRANSFER_LIMIT: `每次最多操作 ${ALBUM_TRANSFER_LIMIT} 张照片，请分批处理。`,
   ALBUM_TRANSFER_PHOTOS_ONLY: '此操作只支持照片，不支持视频。',
   ALBUM_TRANSFER_PHOTO_SHARED: '有照片已单独分享，撤销这些分享后才可跨部门移动，也可以改为复制。',
   COPY_IN_PROGRESS: '有照片正在处理其他复制任务，请稍后重试。',

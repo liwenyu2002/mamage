@@ -231,6 +231,9 @@ async function main() {
     await writeAi(first,'再分析');
     const { albums, maxPhotos } = await request(`/album-transfer-targets?photoIds=${first},${secondPhoto}`);
     assert.equal(maxPhotos, 100);
+    const tooMany = Array.from({length:maxPhotos + 1}, (_, i) => i + 1);
+    assert.equal((await request('/album-transfer-targets?photoIds=' + tooMany.join(','), {status:413})).error, 'ALBUM_TRANSFER_LIMIT');
+    assert.equal((await transfer(tooMany, local, 'copy', 413)).error, 'ALBUM_TRANSFER_LIMIT');
     assert.deepEqual(albums.map(album => [album.id, album.shared]), [[shared, true], [stale, true], [local, false]]);
     assert.equal((await request('/album-transfer-targets', { user: viewer, status: 403 })).error, 'ALBUM_TRANSFER_FORBIDDEN');
 

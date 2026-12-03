@@ -1,3 +1,5 @@
+import { ALBUM_TRANSFER_LIMIT, albumTransferBatch } from '../../server/lib/editor_shared/albumTransferBatch.mjs';
+import PhotoTransferBatchSelect from './PhotoTransferBatchSelect';
 import { hasDragType, PHOTO_DRAG_TYPE, readDraggedPhotos, STATION_PHOTO_DRAG_TYPE, writeDraggedPhotos } from './utils/photoDrag';
 import React from 'react';
 import useMaxWidth from './useMaxWidth';
@@ -60,7 +62,7 @@ export default function TransferStation({ stationSelectionRef, onInternalShare, 
   const [batchSelection, setBatchSelection] = React.useState(null);
   const eligible = React.useMemo(() => prepareAlbumPhotoSelection(items), [items]);
   const batchIds = React.useMemo(() => {
-    if (!batchSelection) return eligible.photoIds.slice(0, 100);
+    if (!batchSelection) return albumTransferBatch(eligible.photoIds);
     return eligible.photoIds.filter(id => batchSelection.has(id));
   }, [eligible, batchSelection]);
   const chosenIds = React.useMemo(() => new Set(batchIds), [batchIds]);
@@ -68,7 +70,7 @@ export default function TransferStation({ stationSelectionRef, onInternalShare, 
   const toggleCopyItem = id => {
     const next = new Set(batchIds);
     if (next.has(id)) next.delete(id);
-    else if (next.size < 100) next.add(id);
+    else if (next.size < ALBUM_TRANSFER_LIMIT) next.add(id);
     setBatchSelection(next);
   };
   const [open, setOpen] = React.useState(false);
@@ -508,16 +510,10 @@ export default function TransferStation({ stationSelectionRef, onInternalShare, 
       {onCopyAlbumPhotos && eligible.photoIds.length > 0 && <>
         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
           <span>本次已选 {batchIds.length} 张</span>
-          {eligible.photoIds.length > 100 && <select aria-label="选择复制批次" value="" onChange={event => {
-            const start = Number(event.target.value);
-            setBatchSelection(new Set(eligible.photoIds.slice(start, start + 100)));
-          }}>
-            <option value="" disabled>按批选择</option>
-            {eligible.photoIds.filter((_, i) => i % 100 === 0).map((id, i) =>
-              <option key={id} value={i * 100}>第 {i * 100 + 1}–{Math.min(eligible.photoIds.length, (i + 1) * 100)} 张</option>)}
-          </select>}
+          <PhotoTransferBatchSelect count={eligible.photoIds.length} label="选择复制批次"
+            onSelect={start => setBatchSelection(new Set(albumTransferBatch(eligible.photoIds, start)))} />
           <button type="button" onClick={() => setBatchSelection(batchIds.length ? new Set() : null)}>
-            {batchIds.length ? '清空选择' : '选择前 ' + Math.min(100, eligible.photoIds.length) + ' 张'}
+            {batchIds.length ? '清空选择' : '选择前 ' + Math.min(ALBUM_TRANSFER_LIMIT, eligible.photoIds.length) + ' 张'}
           </button>
         </div>
         <Button type="tertiary" size="small" disabled={!batchIds.length} onClick={startAlbumCopy}
@@ -538,7 +534,7 @@ export default function TransferStation({ stationSelectionRef, onInternalShare, 
         
             {onCopyAlbumPhotos && eligibleIds.has(photoId) && <input type="checkbox"
               aria-label={`选择第 ${idx + 1} 项用于复制`} checked={chosenIds.has(photoId)}
-              disabled={!chosenIds.has(photoId) && batchIds.length >= 100}
+              disabled={!chosenIds.has(photoId) && batchIds.length >= ALBUM_TRANSFER_LIMIT}
               onChange={() => toggleCopyItem(photoId)} />}
             <div className="transfer-thumb" style={{ width: 72, height: 72, overflow: 'hidden', borderRadius: 8, flex: '0 0 72px', background: 'var(--app-raised, #f1f5f9)', position: 'relative' }}>
               {thumbnail && <img src={thumbnail} alt="" loading="lazy" decoding="async" style={{ width: '100%', height: '100%', objectFit: 'cover', display: 'block' }} />}

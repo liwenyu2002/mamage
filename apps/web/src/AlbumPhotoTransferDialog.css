@@ -61,3 +61,12 @@
   color: var(--glass-control-muted);
   font-size: 13px;
 }
+
+.album-photo-transfer__batch {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+  margin-bottom: 14px;
+  font-size: 13px;
+}

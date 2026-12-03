@@ -14,7 +14,7 @@ const { parseRecordId } = require('./record_id');
 const { WorkspaceAccessError, resolveWorkspace, projectListScope, requirePhotosAccess,
   assertPhotoDeleteOwnership, assertNoActiveCopySource } = require('./workspace_access');
 
-const MAX_PHOTOS = 100;
+const { ALBUM_TRANSFER_LIMIT } = require('./editor_shared/albumTransferBatch.mjs');
 const PHOTO_TYPES = new Set(['normal', 'cover', 'photo', 'image']);
 const denied = (code, status) => new WorkspaceAccessError(code, status);
 
@@ -29,7 +29,7 @@ function normalizeTransfer(body) {
 
 function normalizeIds(values) {
   if (!Array.isArray(values) || !values.length) throw denied('INVALID_PHOTO_IDS', 400);
-  if (values.length > MAX_PHOTOS) throw denied('ALBUM_TRANSFER_LIMIT', 413);
+  if (values.length > ALBUM_TRANSFER_LIMIT) throw denied('ALBUM_TRANSFER_LIMIT', 413);
   const ids = values.map(parseRecordId);
   if (ids.some(value => !value)) throw denied('INVALID_PHOTO_IDS', 400);
   return [...new Set(ids)];
@@ -266,7 +266,7 @@ async function listPhotoTransferTargets(req) {
   const sources = rawIds ? await requirePhotosAccess(req, normalizeIds(rawIds.split(',')), 'read') : [];
   const sourceAlbumIds = new Set(sources.map(photo => Number(photo.project_id)));
   return {
-    maxPhotos: MAX_PHOTOS,
+    maxPhotos: ALBUM_TRANSFER_LIMIT,
     albums: albums.filter(album => !sourceAlbumIds.has(album.id))
       .map(album => ({ ...album, shared: Boolean(album.unitId && album.unitId !== workspace.unitId) })),
   };
