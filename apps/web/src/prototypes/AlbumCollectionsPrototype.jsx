@@ -340,9 +340,8 @@ export default function AlbumCollectionsPrototype({ userId = 'preview:liwenyu' }
   });
   const getSortDragProps = (list, id, album) =>
     handleProps(list, id, album && getAlbumDragProps(album), endAlbumDrag, moveOne);
-  const getSortDropProps = (list, id, group) => ({
-    ...(group && getGroupDropProps(group)), ...rowProps(list, id)
-  });
+  const getSortDropProps = (list, id, group) =>
+    rowProps(list, id, group && getGroupDropProps(group));
   const getSortListProps = list => listProps(list, {
     folderDrop(event, groupId) {
       if (!isAlbumDrag(event)) return null;

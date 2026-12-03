@@ -55,8 +55,11 @@ export default function useAlbumOrderDrag() {
     };
   }
 
-  function rowProps(list, id) {
+  function rowProps(list, id, folderDrop) {
+    // A pin's inner button identifies the folder. Collection cards own their folder attributes.
+    const { onDragEnter, onDragOver, onDragLeave, onDrop } = folderDrop || {};
     return {
+      ...(list === 'collections' ? folderDrop : { onDragEnter, onDragOver, onDragLeave, onDrop }),
       'data-sort-list': list,
       'data-sort-id': id,
       'data-sort-active': source?.list === list,
