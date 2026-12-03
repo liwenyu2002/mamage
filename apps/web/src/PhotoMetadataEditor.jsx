@@ -124,24 +124,54 @@ export function usePhotoMetadataEditor({ visible, photoId, photo, canEdit, onMet
 }
 
 export default function PhotoMetadataEditor({ editor, photo }) {
-  const { saving, conflict } = editor;
-  return <fieldset className="viewer-edit-panel" disabled={saving}>
-    <label className="viewer-edit-label" htmlFor="viewer-description"><PhotoFieldLabel name="描述" source={photo.descriptionSource} /></label>
+  const { saving, conflict, error, dirty } = editor;
+  const panel = React.useRef(null);
+  const descriptionLabel = React.useRef(null);
+  const conflictHeading = React.useRef(null);
+  const errorMessage = React.useRef(null);
+  const submitted = React.useRef(null);
+
+  React.useLayoutEffect(() => {
+    if (saving || !submitted.current) return;
+    const submission = submitted.current;
+    submitted.current = null;
+    const active = document.activeElement;
+    if (submission.id !== photo.id || panel.current.closest('[inert]')) return;
+    if (active === document.body || panel.current.contains(active)) {
+      (conflictHeading.current || errorMessage.current || descriptionLabel.current)?.focus();
+    }
+  }, [saving, conflict, error, dirty, photo.id]);
+
+  function save() {
+    submitted.current = { id: photo.id };
+    editor.save();
+  }
+
+  function discard(event) {
+    if (conflict) editor.acceptCurrent();
+    else editor.reset();
+    if (event.detail === 0) descriptionLabel.current?.focus();
+  }
+
+  return <fieldset ref={panel} className="viewer-edit-panel" disabled={saving}>
+    <label ref={descriptionLabel} tabIndex={-1} className="viewer-edit-label" htmlFor="viewer-description"><PhotoFieldLabel name="描述" source={photo.descriptionSource} /></label>
     <textarea id="viewer-description" className="viewer-edit-textarea" value={editor.description}
-      onChange={event => editor.changeDescription(event.target.value)} rows={4} placeholder="添加描述" />
+      onChange={event => editor.changeDescription(event.target.value)} rows={3} placeholder="添加描述" />
     <label className="viewer-edit-label" htmlFor="viewer-tag-input"><PhotoFieldLabel name="标签" source={photo.tagsSource} /></label>
     <TagEditor id="viewer-tag-input" tags={editor.tags} onChange={editor.changeTags}
       draft={editor.tagInput} onDraftChange={editor.changeTagInput} disabled={saving} />
-    {conflict && <div className="viewer-metadata-conflict" role="alert">
-      <strong>这张照片的资料已有更新</strong>
-      {conflict.fields.includes('description') && <p>已保存的描述：{conflict.current.description || '（空）'}</p>}
-      {conflict.fields.includes('tags') && <p>已保存的标签：{conflict.current.tags.join('、') || '（空）'}</p>}
+    {(dirty || saving || error || conflict) && <div className={conflict ? 'viewer-metadata-conflict' : undefined}>
+      {conflict && <div role="alert">
+        <strong ref={conflictHeading} tabIndex={-1}>这张照片的资料已有更新</strong>
+        {conflict.fields.includes('description') && <p>已保存的描述：{conflict.current.description || '（空）'}</p>}
+        {conflict.fields.includes('tags') && <p>已保存的标签：{conflict.current.tags.join('、') || '（空）'}</p>}
+      </div>}
+      {error && <p ref={errorMessage} tabIndex={-1} className="viewer-edit-error" role="alert">{error}</p>}
+      <div className="viewer-edit-actions">
+        <span role="status">{saving ? '保存中' : conflict ? '' : '未保存'}</span>
+        <Button size="small" onClick={discard} disabled={saving}>{conflict ? '采用已保存内容' : '撤销'}</Button>
+        <Button size="small" theme="solid" type="primary" onClick={save} loading={saving}>{conflict ? '保存我的修改' : '保存'}</Button>
+      </div>
     </div>}
-    {(editor.dirty || saving || editor.error || conflict) && <div className="viewer-edit-actions">
-      <span role="status">{saving ? '保存中' : '未保存'}</span>
-      <Button size="small" onClick={conflict ? editor.acceptCurrent : editor.reset} disabled={saving}>{conflict ? '采用已保存内容' : '撤销'}</Button>
-      <Button size="small" theme="solid" type="primary" onClick={editor.save} loading={saving}>{conflict ? '保存我的修改' : '保存'}</Button>
-    </div>}
-    {editor.error && <p className="viewer-edit-error" role="alert">{editor.error}</p>}
   </fieldset>;
 }

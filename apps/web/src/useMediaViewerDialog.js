@@ -27,7 +27,11 @@ export default function useMediaViewerDialog(open, onClose, onMove) {
         actions.current.onMove(event.key === 'ArrowLeft' ? -1 : 1);
         return;
       }
-      if (event.key === 'Tab') cycleDialogTab(event, dialog);
+      if (event.key === 'Tab') {
+        // The editor can focus a message or label before the next editable control.
+        if (event.target.tabIndex === -1 && event.target.closest?.('.viewer-edit-panel')) return;
+        cycleDialogTab(event, dialog);
+      }
     };
     document.addEventListener('keydown', onKey);
     return () => {
