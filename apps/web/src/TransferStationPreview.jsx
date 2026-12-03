@@ -50,7 +50,7 @@ function useSourceFilenames(items) {
 }
 
 export default function TransferStationPreview({
-  items, summary, onBack, onInternalShare, onRemove, onDragStart, onDragEnd, copy,
+  items, summary, onBack, onInternalShare, onRemove, onDragStart, onDragEnd, copy, children,
 }) {
   const [query, setQuery] = React.useState('');
   const searchRef = React.useRef(null);
@@ -116,12 +116,13 @@ export default function TransferStationPreview({
           {batchIds.length ? '清空全部勾选' : `选择前 ${Math.min(ALBUM_TRANSFER_LIMIT, copy.eligibleIds.size)} 张`}
         </button>}
       </div>
-      <Button type="tertiary" size="small" disabled={!copyIds.length}
+      <Button id={copy.buttonId} type="tertiary" size="small" disabled={!copyIds.length}
         onClick={() => copy.onCopy(copyIds, filtering)} icon={<FolderInput size={15} />}>
         {filtering ? `复制结果中勾选的 ${copyIds.length} 张到相册` : '复制到相册'}
       </Button>
     </div>}
 
+    {children}
     <div className="transfer-preview-list" ref={listRef}>
       {results.map(({ item, index, id, filename, source }) => {
         const thumbnail = getMediaThumbnail(item);

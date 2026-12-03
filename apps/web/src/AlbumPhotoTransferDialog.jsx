@@ -1,10 +1,11 @@
 import React from 'react';
 import { Check, CircleAlert, Copy, Scissors, Search } from 'lucide-react';
-import { Button, Input, Modal, Spin, Toast } from './ui';
+import { Button, Input, Modal, Spin } from './ui';
 import { createClientRequestId } from './utils/clientRequestId';
 import { albumPhotoTransferError, listAlbumPhotoTransferTargets, submitAlbumPhotoTransfer } from './services/photoAlbumTransferService';
 import { albumTransferBatch } from '../../server/lib/editor_shared/albumTransferBatch.mjs';
 import PhotoTransferBatchSelect from './PhotoTransferBatchSelect';
+import { parseRecordId } from './utils/recordId';
 import './AlbumPhotoTransferDialog.css';
 
 const TRANSFER_MODES = [
@@ -92,8 +93,9 @@ export default function AlbumPhotoTransferDialog({
     reloadTargets();
   }
 
-  async function submit() {
+  async function submit(event) {
     if (submitLock.current || !target || !availableIds.length) return;
+    const restoreFocus = event.detail === 0;
     submitLock.current = true;
     setBusy(true);
     setSubmitError('');
@@ -113,10 +115,16 @@ export default function AlbumPhotoTransferDialog({
       setBusy(false);
       submitLock.current = false;
     }
-    const skipped = skippedIds.length ? `，跳过 ${skippedIds.length} 张` : '';
-    Toast.success(`已${action} ${result.photoIds.length} 张照片到「${target.name}」${skipped}`);
+    const destinationIds = Array.isArray(result?.photoIds) ? result.photoIds.map(parseRecordId) : [];
+    if (result?.mode !== mode || parseRecordId(result.targetProjectId) !== target.id ||
+      destinationIds.length !== availableIds.length || destinationIds.includes(null) ||
+      (mode === 'copy' && destinationIds.some(id => availableIds.includes(id)))) {
+      setSubmitError('尚未收到完整的转存回执，可重试核对本次操作。');
+      return;
+    }
     onClose();
-    onComplete?.({ ...result, sourcePhotoIds: availableIds });
+    onComplete?.({ ...result, targetProjectId: target.id, photoIds: destinationIds, sourcePhotoIds: availableIds,
+      targetName: target.name, targetDescription: target.description, skippedCount: skippedIds.length, unitId, restoreFocus });
   }
 
   return <Modal visible title={title} className="album-photo-transfer" lockBackground

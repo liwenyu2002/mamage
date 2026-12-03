@@ -356,6 +356,7 @@ async function main() {
       await pool.query('UPDATE internal_shares SET revoked_at = NOW() WHERE id = ?', [staleGrant]);
     };
     assert.equal((await transfer([first], stale, 'copy', 404)).error, 'ALBUM_TRANSFER_TARGET_UNAVAILABLE');
+    assert.equal((await request(`/api/projects/${stale}/sharing-status`, { status: 404 })).error, 'PROJECT_NOT_FOUND');
     assert.equal(objects.size, before, 'a revoked grant must not leave written files');
     assert.deepEqual((await previewTransferSources([first, sharedPreview])).availablePhotoIds, [first]);
     await transfer([first, sharedPreview], local, 'copy', 404);
@@ -366,6 +367,12 @@ async function main() {
       sourceAlbumTitle: '原始活动相册', importJobId: 42 };
     await pool.query('UPDATE photos SET source_attribution = ? WHERE id = ?', [JSON.stringify(importedSource), secondPhoto]);
     const copied = await transfer([first, secondPhoto, first], shared, 'copy');
+    const sharingStatus = await request(`/api/projects/${copied.targetProjectId}/sharing-status`);
+    assert.equal(sharingStatus.sharing.direction, 'received');
+    assert.equal(sharingStatus.sharing.mode, 'collaborate');
+    const targetDetails = await request(`/api/projects/${copied.targetProjectId}?includeFaces=0`);
+    assert.ok(targetDetails.photos.some(photo => photo.id === copied.photoIds[0]));
+    assert.ok(targetDetails.photos.every(photo => photo.id !== first));
     const importedCopy = (await readPhoto(copied.photoIds[1])).source_attribution;
     assert.equal(importedCopy.sourcePhotoId, 'vendor-photo-42');
     assert.equal(importedCopy.sourceAlbumTitle, importedSource.sourceAlbumTitle);

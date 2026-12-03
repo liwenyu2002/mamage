@@ -1183,7 +1183,7 @@ function AppSession() {
             }} /></LazyPanel> : currentProjectId ?
           <LazyPanel title="正在加载相册">
               {uploadWorkspacePending || (!isDemoPath && pageWorkspaceId === undefined) ? <AppLoadingState title="正在打开相册" /> : <ProjectDetail
-              key={`project-${currentProjectId}:${isDemoPath ? 'demo' : pageWorkspaceId ?? 'legacy'}`}
+              key={`project-${currentProjectId}:${isDemoPath ? 'demo' : pageWorkspaceId ?? 'legacy'}${route.entry.views?.albumTransferReview ? `:${route.entry.key}` : ''}`}
               projectId={currentProjectId}
               stationSelectionRef={stationSelectionRef}
               initialProject={currentProject || null}
@@ -1388,8 +1388,12 @@ function AppSession() {
       <LazySilent>
           <TransferStation key={currentUser?.id || 'anonymous'} allowPermanentPublicShare={workspaceData?.enabled === false} stationSelectionRef={stationSelectionRef} hideLauncher={selectedNav === 'account' || personalView || (selectedNav === 'college-window' && (!collegeWindowActive || isMobileHeader))}
           enableDraftPhotoDrag={collegeWindowActive || (selectedNav === 'function' && canUseMediaStudio && activeMediaPlatform.editor !== 'video')}
+          albumCopyPending={Boolean(stationAlbumCopy)}
+          albumCopyReceipt={albumCopyReceipt && albumCopyReceipt.userId === currentUser?.id &&
+            (albumCopyReceipt.unitId ?? null) === pageWorkspaceId ? albumCopyReceipt : null}
+          onDismissAlbumCopyReceipt={() => setAlbumCopyReceipt(null)}
           onCopyAlbumPhotos={!isDemoPath && canAll('upload.photo') ? selection => setStationAlbumCopy({
-            ...selection, unitId: workspaceInfo?.activeUnitId || currentUser?.activeUnitId || null
+            ...selection, unitId: pageWorkspaceId ?? null
           }) : null}
           onInternalShare={(photoIds) => {
           if (!workspaceInfo?.activeUnitId) return Toast.warning('请先切换到部门工作空间');
@@ -1400,7 +1404,8 @@ function AppSession() {
         </LazySilent> :
       null}
       {stationAlbumCopy && <LazySilent><AlbumPhotoTransferDialog {...stationAlbumCopy}
-        onClose={() => setStationAlbumCopy(null)} onComplete={setAlbumCopyReceipt} /></LazySilent>}
+        onClose={() => setStationAlbumCopy(null)}
+        onComplete={receipt => setAlbumCopyReceipt({ ...receipt, userId: currentUser?.id })} /></LazySilent>}
       {workspacePanelOpen ?
       <LazySilent>
           <WorkspacePanel visible={workspacePanelOpen} workspaceInfo={workspaceInfo}

@@ -36,6 +36,7 @@ import AlbumActionBar from './AlbumActionBar';
 import AlbumSelectionBar from './AlbumSelectionBar';
 import storeTransferItems from './storeTransferItems';
 import AlbumPhotoTransferDialog from './AlbumPhotoTransferDialog';
+import AlbumPhotoTransferReceipt from './AlbumPhotoTransferReceipt';
 import { prepareAlbumPhotoSelection } from './services/photoAlbumTransferService';
 import PhotoDescription from './PhotoDescription';
 import SearchFeedback, { SearchScopeHeading, SearchCriteria, SearchEmpty, SearchFailure, SearchMatchEvidence, SearchSkeleton } from './SearchFeedback';
@@ -449,6 +450,7 @@ function ProjectDetailInner({
   const route = useNavigation();
   const routeParams = new URL(route.url, window.location.origin).searchParams;
   const routePhotoId = routeParams.get('photoId');
+  const reviewingTransfer = Boolean(route.entry.views?.albumTransferReview);
   const DISABLE_UPLOAD_FEATURE = !!readOnly;
   const DISABLE_DELETE_FEATURE = !!readOnly;
 
@@ -541,6 +543,7 @@ function ProjectDetailInner({
   }, [projectId, currentUser?.id, shareUnitId, readOnly, albumSearchOptions, relatedSearch, clearSelection]);
   const [deletingPhotos, setDeletingPhotos] = React.useState(false);
   const [albumTransfer, setAlbumTransfer] = React.useState(null);
+  const [albumTransferReceipt, setAlbumTransferReceipt] = React.useState(null);
   const ownPhotosOnly = currentUser?.photoDeleteScope === 'own';
   const canDeleteItem = React.useCallback((meta) => canDeletePhoto(meta, currentUser, {
     readOnly, projectUnitId: project?.unitId
@@ -938,7 +941,7 @@ function ProjectDetailInner({
       });
       return previewRequest;
     }
-    const timer = !readOnly && !initialProject?.images?.length ? setTimeout(async () => {
+    const timer = !reviewingTransfer && !readOnly && !initialProject?.images?.length ? setTimeout(async () => {
       if (activeAlbumSearch.current || !detailPending) return;
       try {
         const rows = await readPreview();
@@ -1003,7 +1006,8 @@ function ProjectDetailInner({
         }
       } catch (err) {
         if (signal.aborted) return;
-        setError(err?.message || '获取项目详情失败');
+        setError(reviewingTransfer && [403, 404].includes(err?.status) ? '目标相册已删除或你已无权查看。'
+          : err?.message || '获取项目详情失败');
         if (!activeAlbumSearch.current && initialProject?.images?.length) {
           const fallback = buildImagesAndMetas(initialProject);
           setImages(fallback.images);
@@ -1022,7 +1026,7 @@ function ProjectDetailInner({
       clearTimeout(timer);
       controller.abort();
     };
-  }, [projectId, initialProject, readOnly, buildImagesAndMetas]);
+  }, [projectId, initialProject, readOnly, buildImagesAndMetas, reviewingTransfer]);
 
   const galleryReadSequence = React.useRef(0);
   const reloadGalleryFromServer = React.useCallback(async ({ isCurrent, signal } = {}) => {
@@ -1804,7 +1808,9 @@ function ProjectDetailInner({
     setAlbumTransfer({ ...prepared, unitId, allowMove });
   };
 
-  const handleAlbumTransferComplete = ({ mode, photoIds, sourcePhotoIds }) => {
+  const handleAlbumTransferComplete = receipt => {
+    const { mode, photoIds, sourcePhotoIds } = receipt;
+    setAlbumTransferReceipt(receipt);
     const hasRemainingBatch = sourcePhotoIds.length < albumTransfer.photoIds.length;
     if (hasRemainingBatch) {
       const completed = new Set(sourcePhotoIds);
@@ -3827,6 +3833,13 @@ function ProjectDetailInner({
           if (isExternalFileDrag(e.dataTransfer)) handleFilesSelected(e.dataTransfer.files);
         }
       } : {}} />
+
+      <AlbumPhotoTransferReceipt receipt={albumTransferReceipt} placement="album" onDismiss={event => {
+        if (event.detail === 0) {
+          document.querySelector('.album-batch-primary:enabled, .detail-bottom-nav-item--select')?.focus({ preventScroll: true });
+        }
+        setAlbumTransferReceipt(null);
+      }} />
 
       {actionSheetOpen ?
       <button

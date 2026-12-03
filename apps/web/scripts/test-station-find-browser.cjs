@@ -347,8 +347,8 @@ async function verifyFind(page, state, viewport, row, initial, slot, base) {
   assert.deepEqual(await storedIds(page), expectedBeforeCopy);
 
   if (viewport.width === 1440) {
-    await openPreview(page);
-    await search.fill(targetFilename);
+    await panel(page).getByRole('region', { name: '照片转存回执' }).waitFor();
+    assert.equal(await search.inputValue(), targetFilename, 'Copy keeps the station open at the same filtered results');
     await scope(page, 1, 89);
     await button(panel(page), '返回').click();
     const download = page.waitForEvent('download');

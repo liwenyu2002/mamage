@@ -21,6 +21,7 @@ import { getToken } from './services/authService';
 import useShareLink from './useShareLink';
 import { createPublicShare } from './services/workspaceService';
 import { prepareAlbumPhotoSelection } from './services/photoAlbumTransferService';
+import AlbumPhotoTransferReceipt from './AlbumPhotoTransferReceipt';
 
 function readStationMedia() {
   const items = getAll();
@@ -37,7 +38,9 @@ function readStationMedia() {
   return { items, ids: [...new Set(ids)] };
 }
 
-export default function TransferStation({ stationSelectionRef, onInternalShare, onCopyAlbumPhotos, hideLauncher = false, enableDraftPhotoDrag = false, allowPermanentPublicShare = false }) {
+export default function TransferStation({ stationSelectionRef, onInternalShare, onCopyAlbumPhotos,
+  albumCopyPending, albumCopyReceipt, onDismissAlbumCopyReceipt,
+  hideLauncher = false, enableDraftPhotoDrag = false, allowPermanentPublicShare = false }) {
   const [items, setItems] = React.useState(getAll);
   const count = items.length;
   const [batchSelection, setBatchSelection] = React.useState(null);
@@ -59,6 +62,7 @@ export default function TransferStation({ stationSelectionRef, onInternalShare, 
   const triggerRef = React.useRef(null);
   const panelRef = React.useRef(null);
   const panelId = React.useId();
+  const albumCopyId = React.useId();
   // 防重复触发：正在执行的动作 key（'pack'/'copy'/'share'）
   const [busyKey, setBusyKey] = React.useState('');
   const busyKeyRef = React.useRef('');
@@ -268,7 +272,6 @@ export default function TransferStation({ stationSelectionRef, onInternalShare, 
   const startAlbumCopy = (photoIds, filtering) => {
     const selection = { ...eligible, photoIds, ignoredCount: filtering ? 0 : eligible.ignoredCount };
     if (!selection.photoIds.length) return Toast.warning('中转站内没有已入库的照片');
-    hideMenu();
     onCopyAlbumPhotos(selection);
   };
 
@@ -392,7 +395,7 @@ export default function TransferStation({ stationSelectionRef, onInternalShare, 
   }, []);
 
   React.useEffect(() => {
-    if (!open) return undefined;
+    if (!open || albumCopyPending) return undefined;
     const onDocClick = event => {
       if (!event.composedPath().some(node => node.dataset?.transferStationRoot)) hideMenu();
     };
@@ -411,7 +414,7 @@ export default function TransferStation({ stationSelectionRef, onInternalShare, 
       document.removeEventListener('click', onDocClick);
       document.removeEventListener('keydown', onKeyDown);
     };
-  }, [open, view, hideMenu]);
+  }, [open, view, hideMenu, albumCopyPending]);
 
   const stationMediaSummary = formatMediaSummary(countMediaItems(items));
 
@@ -512,10 +515,19 @@ export default function TransferStation({ stationSelectionRef, onInternalShare, 
             onInternalShare={onInternalShare && startInternalShare} onRemove={handleRemove}
             onDragStart={handleItemDragStart} onDragEnd={handleItemDragEnd}
             copy={onCopyAlbumPhotos && {
-              batchIds, chosenIds, eligibleIds, onCopy: startAlbumCopy, toggleItem: toggleCopyItem,
+              buttonId: albumCopyId, batchIds, chosenIds, eligibleIds, onCopy: startAlbumCopy, toggleItem: toggleCopyItem,
               selectBatch: start => setBatchSelection(new Set(albumTransferBatch(eligible.photoIds, start))),
               reset: () => setBatchSelection(batchIds.length ? new Set() : null),
-            }} /> : <>
+            }}>
+            <AlbumPhotoTransferReceipt receipt={albumCopyReceipt} placement="station" onOpened={hideMenu}
+              onDismiss={event => {
+                if (event.detail === 0) {
+                  const opener = document.getElementById(albumCopyId);
+                  (opener && !opener.disabled ? opener : panelRef.current)?.focus({ preventScroll: true });
+                }
+                onDismissAlbumCopyReceipt?.();
+              }} />
+          </TransferStationPreview> : <>
           <div className="station-panel-heading"><strong>{view === 'expiry' ? '分享有效期' : '中转站'}</strong>
             {view === 'expiry' ? <button type="button" onClick={() => changeView('actions')}>返回</button> : <span>{stationMediaSummary}</span>}
           </div>

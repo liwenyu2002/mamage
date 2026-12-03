@@ -1,0 +1,60 @@
+.album-photo-transfer-receipt {
+  min-width: 0;
+  padding: 10px 12px;
+  border: 1px solid var(--glass-line);
+  border-radius: 16px;
+  background: var(--liquid-glass-material-readable, var(--app-surface, #fff));
+  color: var(--app-text);
+  font-size: 13px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.album-photo-transfer-receipt.is-album {
+  position: fixed;
+  top: max(76px, calc(env(safe-area-inset-top) + 64px));
+  left: 50%;
+  z-index: 1460;
+  width: min(460px, calc(100vw - 24px));
+  box-sizing: border-box;
+  transform: translateX(-50%);
+  box-shadow: var(--liquid-glass-shadow-tight, 0 6px 20px #1621361c);
+  backdrop-filter: var(--liquid-glass-backdrop);
+}
+
+body.mamage-viewer-open .album-photo-transfer-receipt.is-album {
+  visibility: hidden;
+}
+
+.album-photo-transfer-receipt__summary {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+}
+
+.album-photo-transfer-receipt__summary > svg {
+  flex: none;
+  color: var(--app-success, #047857);
+}
+
+.album-photo-transfer-receipt__meta {
+  color: var(--glass-control-muted);
+  margin-top: 2px;
+}
+
+.album-photo-transfer-receipt__actions {
+  display: flex;
+  justify-content: space-between;
+  gap: 6px;
+  margin-top: 4px;
+}
+
+.album-photo-transfer-receipt__actions .mamage-button {
+  min-height: 44px;
+  min-width: 44px;
+}
+
+.album-photo-transfer-receipt__error {
+  margin: 2px 0 0;
+  color: var(--glass-danger-ink);
+}
