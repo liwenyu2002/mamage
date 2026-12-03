@@ -5,6 +5,7 @@ const { getBakedEdit, rawAdjustments } = require('./photo_tone/artifacts.cjs');
 const { copyUsablePhotoFaces } = require('./queries/faces');
 const { copyImageEmbeddings, pendingCopyTasks } = require('./queries/photo_album_transfer');
 const { captureTransferObservations, restoreTransferObservations } = require('./photo_person_observations');
+const { copyVideoTimeline } = require('./queries/video_semantics');
 const { coordinator, distributed } = require('./distributed_runtime');
 
 function copiedAdjustments(photo) {
@@ -38,7 +39,12 @@ async function copyPhotoAnalysis(conn, entries, projectId, orgId) {
     const embeddings = await copyImageEmbeddings(conn, source.id, photoId);
     const tasks = pending.get(source.id) || new Set();
     const isVideo = getMediaKind(source) === 'video';
-    const needsTags = tasks.has('semantic') || copiedAiStatus(source.ai_status) === 'pending';
+    const hasTimeline = isVideo && await copyVideoTimeline(conn, source, photoId);
+    const rebuildTimeline = isVideo && !hasTimeline && source.ai_status === 'done';
+    if (rebuildTimeline) {
+      await conn.query("UPDATE photos SET ai_status = 'pending', ai_started_at = NULL, ai_finished_at = NULL, ai_error = NULL WHERE id = ?", [photoId]);
+    }
+    const needsTags = rebuildTimeline || tasks.has('semantic') || copiedAiStatus(source.ai_status) === 'pending';
     const thumbRel = media.thumb_url || media.url;
     const semantic = isVideo ? { id: photoId, isVideo: true, priority: 'low' } : { id: photoId, relPath: thumbRel };
     const needsSimilarity = !isVideo && (tasks.has('image-similarity') || (!embeddings && (needsTags || similarityPendingFor(source.id))));

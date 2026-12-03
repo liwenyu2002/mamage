@@ -1,3 +1,5 @@
+const { getMediaKind, isImageUrl } = require('./editor_shared/mediaKind.mjs');
+const { withTransaction } = require('./db_transaction');
 const { getVisionProvider, analyze, analyzePhoto, analyzeDescriptions, headRequest } = require('../ai_function/ai_for_tags/ai_for_tags');
 const { pool, buildInternalMediaUrl } = require('../db');
 const { analyzeVideo } = require('./video_analysis');
@@ -16,6 +18,18 @@ let running = 0;
 const queuedIds = new Set(); // 队列中 + 处理中的 photo id，防重复入队（上传路径与启动恢复可能同时命中）
 let stopping = false;
 const retryTimers = new Set();
+
+async function readPhotoMedia(photoId) {
+  const [[row]] = await pool.query('SELECT id,url,thumb_url,type,playback_url FROM photos WHERE id=?', [photoId]);
+  return row;
+}
+
+function unchangedMedia(row) {
+  return {
+    sql: 'id = ? AND BINARY url <=> BINARY ? AND BINARY thumb_url <=> BINARY ? AND type <=> ? AND BINARY playback_url <=> BINARY ?',
+    params: [row.id, row.url, row.thumb_url, row.type, row.playback_url],
+  };
+}
 
 async function updatePhotoAiStatus(photoId, status, options = {}) {
   if (!photoId || !status) return;
@@ -83,7 +97,7 @@ function isRetryableAiError(err) {
 
 async function scheduleRetry(item, err) {
   const currentAttempt = Math.max(0, Number(item && item.attempt) || 0);
-  if (!item || !item.id || currentAttempt >= MAX_RETRIES || !isRetryableAiError(err)) return false;
+  if (!item || !item.id || currentAttempt >= MAX_RETRIES || !(isRetryableAiError(err) || ['AI_SOURCE_CHANGED', 'ER_LOCK_WAIT_TIMEOUT', 'ER_LOCK_DEADLOCK'].includes(err?.code))) return false;
 
   const nextAttempt = currentAttempt + 1;
   const message = String((err && err.message) || err || 'temporary AI failure').slice(0, 180);
@@ -112,18 +126,17 @@ function normalizeVideoSemanticTags(analysis) {
     .filter((tag) => tag && tag.length <= 32))).slice(0, 12);
 }
 
-async function persistVideoSemantic(photoId, analysis) {
+async function persistVideoSemantic(conn, photoId, analysis) {
   try {
-    await pool.query(
+    await conn.query(
       `INSERT INTO photo_video_semantics (photo_id, analysis_json, updated_at)
        VALUES (?, ?, NOW())
        ON DUPLICATE KEY UPDATE analysis_json = VALUES(analysis_json), updated_at = NOW()`,
       [photoId, JSON.stringify(analysis)]
     );
   } catch (error) {
-    // The gallery's description and tags still save below if an older server has
-    // not yet run this new migration; only the deep timeline payload is skipped.
-    console.warn('[ai_tags_worker] save video temporal detail failed:', photoId, error && error.message ? error.message : error);
+    if (distributed() || error.code !== 'ER_NO_SUCH_TABLE') throw error;
+    console.warn('[ai_tags_worker] video timeline table missing on legacy installation:', photoId);
   }
 }
 
@@ -145,17 +158,21 @@ async function processVideoSemantic(item, row) {
   const tags = normalizeVideoSemanticTags(analysis);
   const caption = automaticDescriptionUpdate(description);
   const tagUpdate = automaticTagUpdate(tags.length ? JSON.stringify(tags) : null);
-  await persistVideoSemantic(item.id, analysis);
-  await pool.query(
-    `UPDATE photos
-     SET ${caption.sql},
-         ${tagUpdate.sql},
-         ai_status = 'done',
-         ai_error = NULL,
-         ai_finished_at = NOW()
-     WHERE id = ?`,
-    [...caption.params, ...tagUpdate.params, item.id]
-  );
+  const target = unchangedMedia(row);
+  await withTransaction(pool, async conn => {
+    const [updated] = await conn.query(
+      `UPDATE photos
+       SET ${caption.sql},
+           ${tagUpdate.sql},
+           ai_status = 'done',
+           ai_error = NULL,
+           ai_finished_at = NOW()
+       WHERE ${target.sql}`,
+      [...caption.params, ...tagUpdate.params, ...target.params]
+    );
+    if (!updated.affectedRows) throw taskError('AI_SOURCE_CHANGED', {stage:'persist'});
+    await persistVideoSemantic(conn, item.id, analysis);
+  });
   console.log('[ai_tags_worker] full-duration video semantic analysis completed', item.id, {
     duration: analysis && analysis.coverage && analysis.coverage.duration,
     segments: analysis && analysis.coverage && analysis.coverage.segmentCount,
@@ -177,24 +194,10 @@ async function _processOne(item) {
     // AI 选片 2.0：优先用原图做分析（缩略图上测锐度不可靠）。
     // 视频单独走整段时间线语义理解，绝不能复用封面帧分析。
     // 不依赖调用方传原图路径——自己查库，调用方只需给 id。
-    let originalRel = item.originalRel || null;
-    let thumbRel = item.relPath || null;
-    let isVideo = Boolean(item.isVideo || item.mediaType === 'video' || item.type === 'video');
-    let mediaRow = null;
-    try {
-      const [rows] = await pool.query('SELECT url, thumb_url, type FROM photos WHERE id = ?', [item.id]);
-      mediaRow = rows && rows[0] ? rows[0] : null;
-      if (mediaRow) {
-        isVideo = isVideo || String(mediaRow.type || '').toLowerCase() === 'video';
-        if (!originalRel) originalRel = mediaRow.url || mediaRow.thumb_url;
-        if (!thumbRel) thumbRel = mediaRow.thumb_url || mediaRow.url;
-      }
-    } catch (e) {
-      console.warn('[ai_tags_worker] lookup photo row failed:', item.id, e && e.message ? e.message : e);
-    }
-
-    if (isVideo) {
-      if (!mediaRow) throw new Error('video record missing');
+    const mediaRow = await readPhotoMedia(item.id);
+    if (!mediaRow) return;
+    const queuedVideo = item.isVideo || getMediaKind(item) === 'video';
+    if (getMediaKind(mediaRow) === 'video' || (queuedVideo && !isImageUrl(mediaRow.url || mediaRow.thumb_url))) {
       await processVideoSemantic(item, mediaRow);
       return;
     }
@@ -203,7 +206,8 @@ async function _processOne(item) {
       await updatePhotoAiStatus(item.id, 'skipped');
       return;
     }
-    const analysisRel = originalRel || thumbRel;
+    const thumbRel = mediaRow.thumb_url || mediaRow.url || item.relPath;
+    const analysisRel = mediaRow.url || mediaRow.thumb_url || item.originalRel || thumbRel;
     const imageUrl = analysisRel ? buildInternalMediaUrl(analysisRel) : null;
     const thumbUrl = thumbRel ? buildInternalMediaUrl(thumbRel) : null;
 
@@ -262,8 +266,9 @@ async function _processOne(item) {
       throw taskError('AI_GENERATION_EMPTY', {stage:'generate', reason:'empty'});
     }
 
+    const target = unchangedMedia(mediaRow);
     try {
-      await pool.query(
+      const [updated] = await pool.query(
         `UPDATE photos
          SET ${caption.sql},
              detailed_description = ?,
@@ -274,28 +279,31 @@ async function _processOne(item) {
              ai_status = 'done',
              ai_error = NULL,
              ai_finished_at = NOW()
-         WHERE id = ?`,
-        [...caption.params, detailedDescription, ...tagUpdate.params, aiScore, aiQuality, ...(hasOcr ? [result.ocrText || null] : []), item.id]
+         WHERE ${target.sql}`,
+        [...caption.params, detailedDescription, ...tagUpdate.params, aiScore, aiQuality, ...(hasOcr ? [result.ocrText || null] : []), ...target.params]
       );
+      if (!updated.affectedRows) throw taskError('AI_SOURCE_CHANGED', {stage:'persist'});
       console.log('[ai_tags_worker] updated photo', item.id, aiScore !== null ? `score=${aiScore}` : '(no score)');
       if (process.env.PHOTO_PERSON_OBSERVATIONS_ENABLED === '1') {
         try { await require('./search_visual_worker').enqueuePhoto(item.id); }
         catch { console.warn('[ai_tags_worker] person observation enqueue unavailable:', item.id); }
       }
     } catch (dbErr) {
+      if (dbErr.code === 'AI_SOURCE_CHANGED') throw dbErr;
       if (distributed()) throw taskError('AI_PERSIST_FAILED', { stage: 'persist', cause: dbErr });
       // A missing new column must not silently discard the detailed result.
       if (dbErr?.code === 'ER_BAD_FIELD_ERROR' && /detailed_description|description_source|tags_source/i.test(String(dbErr.message))) throw dbErr;
       if (dbErr && (dbErr.code === 'ER_BAD_FIELD_ERROR' || String(dbErr.message || '').includes('Unknown column'))) {
         try {
-          await pool.query(
-            `UPDATE photos SET ${caption.sql}, ${tagUpdate.sql} WHERE id = ?`,
-            [...caption.params, ...tagUpdate.params, item.id]
+          const [updated] = await pool.query(
+            `UPDATE photos SET ${caption.sql}, ${tagUpdate.sql}, ai_status = 'done', ai_error = NULL, ai_finished_at = NOW()
+             WHERE ${target.sql}`,
+            [...caption.params, ...tagUpdate.params, ...target.params]
           );
-          // 缺列降级也必须收尾 ai_status，否则照片停在 running 被 requeueStuckPhotos 永久循环重分析
-          await updatePhotoAiStatus(item.id, 'done');
+          if (!updated.affectedRows) throw taskError('AI_SOURCE_CHANGED', {stage:'persist'});
           console.warn('[ai_tags_worker] updated photo', item.id, 'WITHOUT ai_score/ai_quality — run migration 20260711_001_ai_quality.sql');
         } catch (fallbackErr) {
+          if (fallbackErr.code === 'AI_SOURCE_CHANGED') throw fallbackErr;
           console.error('[ai_tags_worker] DB update failed for', item.id, fallbackErr && fallbackErr.message ? fallbackErr.message : fallbackErr);
         }
       } else {
@@ -340,17 +348,13 @@ function _drain() {
 
 function enqueue(item, { connection } = {}) {
   if (!item || !item.id) return;
-  if (distributed()) return coordinator.enqueue('semantic', item.id, item,
-    { connection, priority: item.priority === 'low' || item.isVideo ? 100 : 0 });
+  const lowPriority = item.priority === 'low' || item.isVideo || getMediaKind(item) === 'video';
+  if (distributed()) return coordinator.enqueue('semantic', item.id, item, { connection, priority: lowPriority ? 100 : 0 });
   if (stopping) return;
   const key = String(item.id);
   if (queuedIds.has(key)) return; // 已在队列/处理中，跳过
   queuedIds.add(key);
-  if (item.priority === 'low' || item.isVideo || item.mediaType === 'video' || item.type === 'video') {
-    lowPriorityQueue.push(item);
-  } else {
-    queue.push(item);
-  }
+  (lowPriority ? lowPriorityQueue : queue).push(item);
   setImmediate(_drain);
 }
 
@@ -366,11 +370,11 @@ async function requeueStuckPhotos({ limit = 200 } = {}) {
     // 只捞"陈旧"孤儿：10 分钟内新建/开始的记录可能正被上传路径或
     // backfill 脚本（独立进程）处理，抢走会导致同一张照片双份分析
     const [rows] = await pool.query(
-      `SELECT id, thumb_url AS thumbRel, url, type
+      `SELECT id, thumb_url AS thumbRel, url, type, playback_url
        FROM photos
       WHERE (
            COALESCE(type, '') <> 'video'
-           OR (url IS NOT NULL AND url <> '')
+           OR (url IS NOT NULL AND url <> '') OR NULLIF(TRIM(playback_url), '') IS NOT NULL
          )
          AND (
            (ai_status = 'running' AND (ai_started_at IS NULL OR ai_started_at < NOW() - INTERVAL 10 MINUTE))
@@ -381,7 +385,7 @@ async function requeueStuckPhotos({ limit = 200 } = {}) {
       [Math.max(1, Math.min(2000, Number(limit) || 200))]
     );
     for (const row of rows || []) {
-      const isVideo = String(row.type || '').toLowerCase() === 'video';
+      const isVideo = getMediaKind(row) === 'video';
       await enqueue({ id: row.id, relPath: row.thumbRel || row.url, isVideo, priority: isVideo ? 'low' : 'normal' });
     }
     if (rows && rows.length) {
@@ -404,16 +408,15 @@ async function stop() {
 module.exports = { enqueue, queueLength, requeueStuckPhotos, stop };
 coordinator.register('semantic', 'vision', (item, meta) => _processOne({ ...item, attempt: meta.attempt - 1 }));
 coordinator.register('photo-description', 'vision', async item => {
-  const [rows] = await pool.query("SELECT id,url,thumb_url FROM photos WHERE id=? AND COALESCE(type,'')<>'video'", [item.photoId]);
-  if (!rows.length) return;
-  const row = rows[0];
+  const row = await readPhotoMedia(item.photoId);
+  if (!row || getMediaKind(row) === 'video') return;
   const source = row.thumb_url || row.url;
   if (!source) throw new Error('DESCRIPTION_SOURCE_MISSING');
   const result = await analyzeDescriptions(buildInternalMediaUrl(source));
   const caption = automaticDescriptionUpdate(result.description);
-  await pool.query(`UPDATE photos SET ${caption.sql},detailed_description=?
-    WHERE id=? AND url <=> ? AND thumb_url <=> ?`,
-  [...caption.params,result.detailedDescription,row.id,row.url,row.thumb_url]);
+  const target = unchangedMedia(row);
+  await pool.query(`UPDATE photos SET ${caption.sql},detailed_description=? WHERE ${target.sql}`,
+    [...caption.params, result.detailedDescription, ...target.params]);
 });
 
 // 确保用于记录 AI 错误的表存在（若不存在则创建）

@@ -5,6 +5,7 @@
  *   node scripts/backfill_video_transcripts.js --limit 3
  */
 const { pool } = require('../db');
+const { listTranscriptCandidates, readTranscriptCandidate, saveUpdatedTimeline } = require('../lib/queries/video_semantics');
 const { probeVideo } = require('../lib/video_render');
 const { resolveVideoAnalysisInput } = require('../lib/video_semantic_source');
 const { transcribeVideoAudio, isTranscriptAvailable } = require('../lib/video_transcription');
@@ -14,39 +15,11 @@ function parseArgs(argv) {
   const args = new Set(argv || []);
   const position = (argv || []).indexOf('--limit');
   const suppliedLimit = position >= 0 ? Number(argv[position + 1]) : null;
-  const limit = args.has('--all') ? 5000 : Math.max(1, Math.min(5000, Number.isFinite(suppliedLimit) ? suppliedLimit : 3));
+  const limit = args.has('--all') ? 5000 : Math.max(1, Math.min(5000, Number.isFinite(suppliedLimit) ? Math.trunc(suppliedLimit) : 3));
   return { limit };
 }
 
-function parseAnalysis(raw) {
-  if (!raw) return {};
-  if (typeof raw === 'object') return raw;
-  try { return JSON.parse(raw); } catch (_) { return {}; }
-}
-
-function transcriptNeedsBackfill(analysis) {
-  const status = String(analysis && analysis.transcript && analysis.transcript.status || '').toLowerCase();
-  return !['done', 'partial', 'no-speech'].includes(status);
-}
-
-async function loadCandidates(limit) {
-  const [rows] = await pool.query(
-    `SELECT p.id, p.url, pvs.analysis_json AS analysisJson
-       FROM photos p
-       INNER JOIN photo_video_semantics pvs ON pvs.photo_id = p.id
-      WHERE LOWER(COALESCE(p.type, '')) = 'video'
-        AND (
-          JSON_EXTRACT(pvs.analysis_json, '$.transcript') IS NULL
-          OR LOWER(COALESCE(JSON_UNQUOTE(JSON_EXTRACT(pvs.analysis_json, '$.transcript.status')), '')) NOT IN ('done', 'partial', 'no-speech')
-        )
-      ORDER BY pvs.updated_at ASC, p.id ASC
-      LIMIT ?`,
-    [limit]
-  );
-  return rows || [];
-}
-
-async function persistTranscript(row, analysis, transcript) {
+function addTranscript(analysis, transcript) {
   const next = { ...analysis };
   next.version = Math.max(5, Number(next.version) || 0);
   next.method = 'temporal-storyboards-audio-transcript-and-global-evidence';
@@ -68,12 +41,7 @@ async function persistTranscript(row, analysis, transcript) {
     ...(next.global && typeof next.global === 'object' ? next.global : {}),
     spokenHighlights: fallback.spokenHighlights,
   };
-  await pool.query(
-    `UPDATE photo_video_semantics
-        SET analysis_json = ?, updated_at = NOW()
-      WHERE photo_id = ?`,
-    [JSON.stringify(next), row.id]
-  );
+  return next;
 }
 
 async function main() {
@@ -81,28 +49,29 @@ async function main() {
   if (!isTranscriptAvailable()) {
     throw new Error('本地 whisper.cpp 或模型未就绪，无法执行视频声音转写回填');
   }
-  const rows = await loadCandidates(limit);
-  console.log(`[video-transcript-backfill] ${rows.length} video(s) queued for local transcription`);
+  const ids = await listTranscriptCandidates(pool, limit);
+  console.log(`[video-transcript-backfill] ${ids.length} video(s) queued for local transcription`);
   let completed = 0;
   let failed = 0;
-  for (const row of rows) {
-    const analysis = parseAnalysis(row.analysisJson);
-    if (!transcriptNeedsBackfill(analysis)) continue;
+  for (const id of ids) {
     try {
+      const row = await readTranscriptCandidate(pool, id);
+      if (!row) continue;
       const input = await resolveVideoAnalysisInput(row);
       const metadata = await probeVideo(input);
       const transcript = metadata.hasAudio
         ? await transcribeVideoAudio(input, metadata.duration)
         : { status: 'unavailable', segments: [], text: '', reason: 'no-audio', error: 'source has no audio stream' };
-      await persistTranscript(row, analysis, transcript);
+      const next = addTranscript(JSON.parse(row.analysisJson), transcript);
+      if (!await saveUpdatedTimeline(pool, row, next)) continue;
       completed += 1;
       console.log(`[video-transcript-backfill] ${row.id}: ${transcript.status} (${(transcript.segments || []).length} segment(s))`);
     } catch (error) {
       failed += 1;
-      console.error(`[video-transcript-backfill] ${row.id} failed:`, error && error.message ? error.message : error);
+      console.error(`[video-transcript-backfill] ${id} failed:`, error && error.message ? error.message : error);
     }
   }
-  console.log(`[video-transcript-backfill] completed=${completed} failed=${failed}`);
+  console.log(`[video-transcript-backfill] completed=${completed} skipped=${ids.length - completed - failed} failed=${failed}`);
 }
 
 main()

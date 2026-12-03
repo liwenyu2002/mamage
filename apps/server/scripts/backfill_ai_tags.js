@@ -20,6 +20,7 @@ try {
 
 const { pool } = require('../db');
 const worker = require('../lib/ai_tags_worker');
+const { mediaTypeWhere } = require('../lib/queries/photos');
 
 function argValue(name, fallback = null) {
   const prefix = `--${name}=`;
@@ -42,7 +43,7 @@ async function selectRows() {
     .map((s) => Number(s.trim()))
     .filter((n) => Number.isFinite(n) && n > 0);
 
-  const where = ["type <> 'video'", "(ai_status IS NULL OR ai_status <> 'skipped')"];
+  const where = [mediaTypeWhere('image'), "(ai_status IS NULL OR ai_status <> 'skipped')"];
   const params = [];
 
   // 显式给出 --ids 即精确意图，不再叠加孤儿状态过滤
@@ -72,7 +73,7 @@ async function selectRows() {
   }
 
   let sql = `SELECT id, thumb_url AS thumbRel, url, ai_status AS aiStatus
-             FROM photos
+             FROM photos p
              WHERE ${where.join(' AND ')}
              ORDER BY id DESC`;
   if (limit) {

@@ -97,6 +97,26 @@ async function main() {
       [ids.sourceProject, ids.org, ids.sourceUnit, `/uploads/units/${ids.sourceUnit}/film.mp4`]);
     ids.sourceVideo = video.insertId;
     await pool.query('INSERT INTO internal_share_items (share_id, photo_id) VALUES (?, ?)', [ids.share, ids.sourceVideo]);
+    const timeline = { version: 5, segments: [{ start: 0, end: 9 }], transcript: {
+      status: 'done', segments: [{ start: 2, end: 4, text: '校运会开始' }], text: '校运会开始',
+    } };
+    const variants = ['complete', 'missing', 'malformed', 'empty', 'array', 'replaced'];
+    for (const variant of variants) {
+      const [entry] = await pool.query(`INSERT INTO photos
+        (uuid, project_id, organization_id, unit_id, url, type, ai_status, ai_finished_at, description, description_source)
+        VALUES (UUID(), ?, ?, ?, ?, 'normal', 'done', NOW(), '编辑写的说明', 'editor')`,
+        [ids.sourceProject, ids.org, ids.sourceUnit, `/uploads/units/${ids.sourceUnit}/${variant}.MOV`]);
+      if (variant !== 'missing') {
+        await pool.query('INSERT INTO photo_video_semantics (photo_id, analysis_json) VALUES (?, ?)',
+          [entry.insertId, ({ malformed: 'incomplete {', empty: '{}', array: '[]' })[variant] ?? JSON.stringify(timeline)]);
+      }
+      const [[snapshot]] = await pool.query('SELECT * FROM photos WHERE id = ?', [entry.insertId]);
+      await pool.query('INSERT INTO internal_share_items (share_id, photo_id, snapshot_json) VALUES (?, ?, ?)',
+        [ids.share, entry.insertId, JSON.stringify(snapshot)]);
+      if (variant === 'replaced') {
+        await pool.query('UPDATE photos SET url = ? WHERE id = ?', ['/uploads/later-recording.MOV', entry.insertId]);
+      }
+    }
     await pool.query('UPDATE photos SET title = ? WHERE id = ?', ['Changed later', ids.sourcePhoto]);
     await pool.query('UPDATE projects SET name = ? WHERE id = ?', ['Changed album', ids.sourceProject]);
     const [job] = await pool.query(
@@ -116,12 +136,23 @@ async function main() {
     assert.equal(row.status, 'ready', row.error_code || 'copy job timed out');
     const result = typeof row.result_json === 'string' ? JSON.parse(row.result_json) : row.result_json;
     ids.copiedProject = result.projectId;
-    assert.equal(result.photoIds.length, 2);
+    assert.equal(result.photoIds.length, 2 + variants.length);
     const [[copiedVideo]] = await pool.query('SELECT id, type, ai_status, ai_started_at, url FROM photos WHERE id=?', [result.photoIds[1]]);
     assert.equal(copiedVideo.type, 'video');
     assert.equal(copiedVideo.ai_status, 'pending');
     assert.equal(copiedVideo.ai_started_at, null);
-    assert.deepEqual(semanticJobs, [{ id: copiedVideo.id, isVideo: true, priority: 'low' }]);
+    const [videoCopies] = await pool.query(`SELECT p.id, p.ai_status, p.ai_finished_at, p.description, p.description_source, v.analysis_json
+      FROM photos p LEFT JOIN photo_video_semantics v ON v.photo_id = p.id WHERE p.id IN (?) ORDER BY p.id`,
+      [result.photoIds.slice(2)]);
+    assert.equal(videoCopies[0].ai_status, 'done');
+    assert.deepEqual(JSON.parse(videoCopies[0].analysis_json), timeline);
+    assert.ok(videoCopies[0].ai_finished_at);
+    for (const [index, copy] of videoCopies.entries()) {
+      assert.deepEqual([copy.description, copy.description_source], ['编辑写的说明', 'editor']);
+      if (index > 0) assert.deepEqual([copy.ai_status, copy.ai_finished_at, copy.analysis_json], ['pending', null, null], variants[index]);
+    }
+    const pendingIds = [copiedVideo.id, ...videoCopies.slice(1).map(copy => copy.id)];
+    assert.deepEqual(semanticJobs, pendingIds.map(id => ({ id, isVideo: true, priority: 'low' })));
     assert.ok(copiedKeys.some(item => '/' + item.destination === copiedVideo.url));
     // The cluster queue must register the destination in the same transaction as its media.
     aiWorker.enqueue = enqueue;
@@ -174,8 +205,8 @@ async function main() {
     assert.equal(meta.shareLineage[1].albumName, 'Original album');
     assert.equal(meta.shareLineage[1].shareId, ids.share);
     assert.notEqual(photos[0].url, `/uploads/units/${ids.sourceUnit}/original.jpg`);
-    assert.equal(copiedKeys.length, 6);
-    assert.equal(copyAttempts, 7);
+    assert.equal(copiedKeys.length, 6 + variants.length);
+    assert.equal(copyAttempts, 7 + variants.length);
     const render = getBakedEdit(photos[0]);
     assert.ok(render);
     assert.equal(photos[0].adjustments.exposure, 12);
@@ -194,8 +225,7 @@ async function main() {
     if (ids.job) await pool.query('DELETE FROM organization_copy_jobs WHERE id = ?', [ids.job]);
     if (ids.share) await pool.query('DELETE FROM internal_share_items WHERE share_id = ?', [ids.share]);
     if (ids.share) await pool.query('DELETE FROM internal_shares WHERE id = ?', [ids.share]);
-    if (ids.sourcePhoto) await pool.query('DELETE FROM photos WHERE id = ?', [ids.sourcePhoto]);
-    if (ids.sourceVideo) await pool.query('DELETE FROM photos WHERE id = ?', [ids.sourceVideo]);
+    if (ids.sourceProject) await pool.query('DELETE FROM photos WHERE project_id = ?', [ids.sourceProject]);
     if (ids.sourceProject) await pool.query('DELETE FROM projects WHERE id = ?', [ids.sourceProject]);
     if (ids.targetUnit) await pool.query('DELETE FROM organization_unit_memberships WHERE unit_id = ?', [ids.targetUnit]);
     if (ids.sourceUnit) await pool.query('DELETE FROM organization_units WHERE id = ?', [ids.sourceUnit]);

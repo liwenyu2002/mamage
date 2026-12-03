@@ -180,3 +180,9 @@ Lightroom Classic 支持按拍摄时间或画面相似度把照片归成一组�
 Bynder 将完全相同的文件和视觉上相似的图片分别列出，并按使用者的可见权限展示。Lightroom Classic 允许摄影师查看某次推荐的依据，也可以独立更改取舍。对校园推文，这对应一个具体操作：前文已经用了某张合影，后面还有几个空图位。即使稿件里用了裁切版，编辑仍想先看到新的候选，必要时也能主动重复用图。[Bynder 重复素材审核](https://support.bynder.com/hc/en-us/articles/23257091619090-How-To-Use-Bynder-s-AI-Powered-Duplicate-Manager) · [Lightroom Classic 辅助选片](https://helpx.adobe.com/lightroom-classic/desktop/organize-photos-in-lightroom-classic/assisted-culling.html)
 
 MaMage 可以从当前稿件的图库照片编号、裁切前的原图和已有图片地址建立对照，再结合此次可见候选的复制来源，为编辑标出“稿中已用”。这种判断能解释为什么建议换一张。只有裁切后的独立图片且没有原图线索，或只有未能与稿内图片建立联系的历史副本时，仍可能重复推荐。编辑实际节省多少换图操作，需用他们的完整推文记录。
+
+### 部门接手采访录像后能否继续按原话找镜头
+
+Microsoft 365 的视频文档明确说明，视频在 OneDrive 或 SharePoint 内复制时会生成独立的转写副本，移动时随视频移动。编辑可在播放器里改文字，读者能点选一段文字跳到对应位置。Premiere 也允许给单个源素材选择转写语言和是否区分讲话者，再把结果带入剪辑工作。应把录像视为这份转写的来源，分享建立后替换成另一段采访时，原分享的副本还需要对应当时的录像。[Microsoft 的转写存储与复制说明](https://support.microsoft.com/en-us/clipchamp/stream-pages/view-edit-and-manage-video-transcripts-and-captions) · [Premiere 单个源文件转写](https://helpx.adobe.com/premiere/desktop/edit-projects/edit-video-using-text-based-editing/transcribe-individual-source-files.html)
+
+可用一段已转写的校园采访、一段无音轨的演出、一段分享后被替换的同名录像做交接验收。让接收人用采访中的一句话打开对应秒数，再检查无音轨素材是否重复进入转写队列、原采访副本中是否出现替换录像的台词。原文件在对象存储中原地被覆盖、数据库路径完全相同时，现有来源比较无法发现这次变化。

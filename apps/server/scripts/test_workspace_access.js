@@ -16,6 +16,32 @@ const { resolveFolderSearchScope } = require('../lib/photo_search_scope');
 const { listSharedAlbums } = require('../lib/shared_albums');
 const { buildMediaUrl, authorizeMediaKey } = require('../lib/media_access');
 
+async function verifyTranscriptBackfill(conn, clip) {
+  const { listTranscriptCandidates, readTranscriptCandidate, saveUpdatedTimeline } = require('../lib/queries/video_semantics');
+  assert.equal(await readTranscriptCandidate(conn, clip), undefined, 'malformed historical JSON does not break the batch');
+  const write = value => conn.query('UPDATE photo_video_semantics SET analysis_json = ? WHERE photo_id = ?', [JSON.stringify(value), clip]);
+  for (const transcript of [{status:'done'}, {status:'partial'}, {status:'no-speech'}, {status:'unavailable', reason:'no-audio'}]) {
+    await write({ transcript });
+    assert.equal(await readTranscriptCandidate(conn, clip), undefined);
+  }
+  const pending = { version:5, transcript:{status:'unavailable', reason:'runtime-unavailable'}, segments:[{start:0, end:5}] };
+  await write(pending);
+  await conn.query("UPDATE photos SET type = 'normal', url='/uploads/lecture.MOV' WHERE id = ?", [clip]);
+  assert.ok((await listTranscriptCandidates(conn, 10)).includes(clip));
+  const before = await readTranscriptCandidate(conn, clip);
+  const completed = { ...pending, transcript:{status:'done', text:'五秒钟的采访'} };
+  await conn.query("UPDATE photos SET url='/uploads/Lecture.MOV' WHERE id = ?", [clip]);
+  assert.equal(await saveUpdatedTimeline(conn, before, completed), false, 'object storage keys are case-sensitive');
+  const afterRename = await readTranscriptCandidate(conn, clip);
+  const newer = { ...pending, summary:'另一位编辑刚刚核对过' };
+  await write(newer);
+  assert.equal(await saveUpdatedTimeline(conn, afterRename, completed), false, 'a newer timeline wins');
+  const latest = await readTranscriptCandidate(conn, clip);
+  assert.deepEqual(JSON.parse(latest.analysisJson), newer);
+  assert.equal(await saveUpdatedTimeline(conn, latest, {...newer, transcript:completed.transcript}), true);
+  assert.equal(await readTranscriptCandidate(conn, clip), undefined);
+}
+
 async function insert(conn, sql, params) {
   const [result] = await conn.query(sql, params);
   return result.insertId;
@@ -91,6 +117,7 @@ async function main() {
       startSeconds: 7001.25, endSeconds: 7006.1 });
     await conn.query("UPDATE photo_video_semantics SET analysis_json = 'legacy incomplete {' WHERE photo_id = ?", [clip]);
     assert.equal(await matchesTranscript('abc'), 0);
+    await verifyTranscriptBackfill(conn, clip);
     await conn.query('DELETE FROM photos WHERE id = ?', [clip]);
     const owner = { id: ownerId, role: 'photographer', organization_id: orgId };
     const recipient = { id: recipientId, role: 'photographer', organization_id: orgId };

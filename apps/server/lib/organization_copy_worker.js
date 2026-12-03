@@ -234,11 +234,6 @@ async function commitCopy(job, share, photos, manifest, createdEdits, commitStat
           photo.description_source || null, photo.tags_source || null, photoCopyOrigin(photo)]
       );
       newPhotoIds.push(inserted.insertId);
-      await conn.query(
-        `INSERT INTO photo_video_semantics (photo_id, analysis_json)
-         SELECT ?, analysis_json FROM photo_video_semantics WHERE photo_id = ?`,
-        [inserted.insertId, photo.id]
-      );
       const photoId = inserted.insertId;
       entries.push({ source: photo, photoId, media });
       const edit = planCopiedRender(photo, photoId);
