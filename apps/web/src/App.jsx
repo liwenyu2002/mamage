@@ -132,13 +132,15 @@ function AppSession() {
   useNavigationScroll();
   const routeUrl = new URL(route.url, window.location.origin);
   const routeQuery = routeUrl.searchParams.get('q') || '';
-  const libraryRoute = ['/', '/demo', '/demo/'].includes(routeUrl.pathname);
+  const isDemoPath = /^\/demo\/?$/i.test(routeUrl.pathname);
+  const libraryRoute = routeUrl.pathname === '/' || isDemoPath;
+  const listRoute = libraryRoute && !routeUrl.searchParams.get('projectId');
   const globalQuery = libraryRoute && !routeUrl.searchParams.has('projectId') &&
   !routeUrl.searchParams.has('folder') && !routeUrl.searchParams.has('sharedFolder') ? routeQuery : '';
   const photoSearchMode = Boolean(globalQuery);
   const displaySettings = useViewerAppearance();
 
-  const [projects, setProjects] = React.useState([]);
+  const [projectResult, setProjectResult] = React.useState(null);
   const [projectPage, setProjectPage] = React.useState(1);
   const [projectHasMore, setProjectHasMore] = React.useState(false);
   const [projectTotal, setProjectTotal] = React.useState(0);
@@ -222,15 +224,6 @@ function AppSession() {
   const [mountTransferStation, setMountTransferStation] = React.useState(false);
   const [stationAlbumCopy, setStationAlbumCopy] = React.useState(null);
   const [albumCopyReceipt, setAlbumCopyReceipt] = React.useState(null);
-  const isDemoPath = (() => {
-    try {
-      if (typeof window === 'undefined' || !window.location) return false;
-      const p = String(window.location.pathname || '').toLowerCase();
-      return p === '/demo' || p === '/demo/';
-    } catch (e) {
-      return false;
-    }
-  })();
   React.useLayoutEffect(() => {
     if (isDemoPath || !currentUser?.id || pageWorkspaceId === undefined) return undefined;
     return bindTabWorkspace(workspaceHeaders(pageWorkspaceId));
@@ -247,7 +240,11 @@ function AppSession() {
     return () => applyDocumentZoom(1);
   }, [effectiveZoom]);
 
-  const latestRequestRef = React.useRef(0);
+  const previewScope = React.useMemo(() => !isDemoPath && currentUser?.id && pageWorkspaceId !== undefined
+    ? { userId: currentUser.id, organizationId: currentUser.organization_id, unitId: pageWorkspaceId } : undefined,
+  [currentUser?.id, currentUser?.organization_id, pageWorkspaceId, isDemoPath]);
+  const listScope = isDemoPath ? 'demo' : previewScope;
+  const projectRequest = React.useRef(null);
   const searchOptions = React.useMemo(() => {
     const q = globalQuery.trim();
     if (!q || (!isDemoPath && (!currentUser?.id || pageWorkspaceId === undefined || personalOnly))) return null;
@@ -295,8 +292,9 @@ function AppSession() {
   });
 
   const loadProjects = React.useCallback(async (kw = '', page = 1, pageSize = PROJECT_PAGE_SIZE) => {
-    const currentToken = latestRequestRef.current + 1;
-    latestRequestRef.current = currentToken;
+    projectRequest.current?.abort();
+    const controller = new AbortController();
+    projectRequest.current = controller;
     const normalizedKw = String(kw || '').trim();
     const normalizedPage = Number.isFinite(Number(page)) && Number(page) > 0 ? Math.floor(Number(page)) : 1;
     const normalizedPageSize = Number.isFinite(Number(pageSize)) && Number(pageSize) > 0 ? Math.floor(Number(pageSize)) : PROJECT_PAGE_SIZE;
@@ -304,7 +302,7 @@ function AppSession() {
     setLoading(true);
     setError(null);
     if (!isDemoPath && (!currentUser || currentUser.needsAssignment || pageWorkspaceId === undefined)) {
-      setProjects([]);setProjectHasMore(false);setProjectTotal(0);setLoading(false);
+      setProjectResult(null);setProjectHasMore(false);setProjectTotal(0);setLoading(false);
       return;
     }
     try {
@@ -313,33 +311,33 @@ function AppSession() {
         page: normalizedPage,
         pageSize: normalizedPageSize,
         keyword: normalizedKw || undefined,
-        demo: isDemoPath,
+        demo: isDemoPath, signal: controller.signal,
         sort: projectSort.key,
         order: projectSort.order,
         dateFrom: CALENDAR_DATE.test(projectDateFilter.from) ? projectDateFilter.from : undefined,
         dateTo: CALENDAR_DATE.test(projectDateFilter.to) ? projectDateFilter.to : undefined
       });
-      if (latestRequestRef.current !== currentToken) return;
+      if (controller.signal.aborted) return;
 
       const list = Array.isArray(response?.list) ? response.list : [];
-      setProjects(list);
+      setProjectResult({scope:listScope, list});
       setProjectPage(Number(response?.page) > 0 ? Number(response.page) : normalizedPage);
       setProjectHasMore(Boolean(response?.hasMore));
       setProjectTotal(Number(response?.total) || 0);
     } catch (err) {
-      if (latestRequestRef.current !== currentToken) return;
+      if (controller.signal.aborted) return;
       const message = err?.message || '获取项目列表失败';
       console.error('loadProjects error:', err);
       setError({ message, page: normalizedPage });
-      setProjects([]);
+      setProjectResult(null);
       setProjectHasMore(false);
       setProjectTotal(0);
     } finally {
-      if (latestRequestRef.current === currentToken) {
+      if (!controller.signal.aborted) {
         setLoading(false);
       }
     }
-  }, [isDemoPath, projectSort, projectDateFilter, currentUser, pageWorkspaceId]);
+  }, [isDemoPath, projectSort, projectDateFilter, currentUser, pageWorkspaceId, listScope]);
 
   const handleInitialUploadHandled = React.useCallback(() => {
     setAlbumUploadIntent(null);
@@ -352,8 +350,9 @@ function AppSession() {
   }, []);
 
   React.useEffect(() => {
-    if (libraryRoute) loadProjects(globalQuery, 1, PROJECT_PAGE_SIZE);
-  }, [libraryRoute, globalQuery, loadProjects]);
+    if (listRoute) loadProjects(globalQuery);
+    return () => projectRequest.current?.abort();
+  }, [listRoute, globalQuery, loadProjects]);
 
   React.useEffect(() => {
     setActiveProjectHeader(null);
@@ -596,7 +595,8 @@ function AppSession() {
   }, [selectedNav, currentUser, canUseMediaStudio]);
 
   const normalizedProjects = React.useMemo(() => {
-    const result = projects.map((project) => {
+    if (!projectResult || projectResult.scope !== listScope) return [];
+    return projectResult.list.map((project) => {
       const id = project?.id ?? project?.projectId ?? project?._id;
       const title = project?.title ?? project?.projectName ?? project?.name ?? 'Untitled Project';
       const subtitle = project?.subtitle ?? project?.tagline ?? project?.category ?? '';
@@ -638,8 +638,7 @@ function AppSession() {
       };
     }).filter((project) => project.id != null);
 
-    return result;
-  }, [projects]);
+  }, [projectResult, listScope]);
 
   const showLibraryCards = selectedNav === 'projects' && !personalView && !currentProjectId &&
     (isDemoPath || currentUser && photoSearchMode);
@@ -819,9 +818,6 @@ function AppSession() {
     });
   }, [persistProjectDateFilter]);
 
-  const previewScope = React.useMemo(() => !isDemoPath && currentUser?.id && pageWorkspaceId !== undefined
-    ? { userId: currentUser.id, organizationId: currentUser.organization_id, unitId: pageWorkspaceId } : undefined,
-  [currentUser?.id, currentUser?.organization_id, pageWorkspaceId, isDemoPath]);
   const projectGrid = showLibraryCards && <>
     <div className="project-grid">
       {loading ? <div className="mamage-grid-state"><AppLoadingState title="正在加载相册" compact /></div>
@@ -877,7 +873,7 @@ function AppSession() {
           try {
             const user = await authService.me();
             if (!user) throw Error('登录状态未能确认，请重试');
-            setCurrentUser(user);loadProjects();
+            setCurrentUser(user);
           } catch (error) {Toast.error(error?.message || '登录状态未能确认，请重试');}
         }} />
       </LazyPanel>);
@@ -1142,7 +1138,7 @@ function AppSession() {
             }} /></LazyPanel> : currentProjectId ?
           <LazyPanel title="正在加载相册">
               {uploadWorkspacePending || (!isDemoPath && pageWorkspaceId === undefined) ? <AppLoadingState title="正在打开相册" /> : <ProjectDetail
-              key={`project-${currentProjectId}:${pageWorkspaceId ?? 'legacy'}`}
+              key={`project-${currentProjectId}:${isDemoPath ? 'demo' : pageWorkspaceId ?? 'legacy'}`}
               projectId={currentProjectId}
               stationSelectionRef={stationSelectionRef}
               initialProject={currentProject || null}
@@ -1373,8 +1369,8 @@ function AppSession() {
           createProject={createProject}
           onCreated={(project, options) => {
             setShowCreateModal(false);
-            loadProjects(projectQuery, 1, PROJECT_PAGE_SIZE);
             if (options?.openAlbum && project?.id) handleSelectProject(project.id);
+            else if (listRoute) loadProjects(projectQuery);
           }} />
         
         </LazySilent> :

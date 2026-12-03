@@ -792,21 +792,6 @@ function ProjectDetailInner({
     });
   }, []);
 
-  React.useEffect(() => {
-    if (initialProject) {
-      setProject((prev) => {
-        if (!prev || initialProject.id && prev.id !== initialProject.id) {
-          return initialProject;
-        }
-        return prev;
-      });
-      if (!activeAlbumSearch.current && initialProject.images && initialProject.images.length) {
-        setImages((prev) => prev.length ? prev : initialProject.images.map((it) => resolveAssetUrl(getPhotoThumbCandidate(it))));
-        setPhotoMetas((prev) => prev.length ? prev : initialProject.images.map((it) => typeof it === 'string' ? { url: it } : { ...it, thumbSrc: resolveAssetUrl(getPhotoThumbCandidate(it)), originalSrc: resolveAssetUrl(getPhotoOriginalCandidate(it)), playbackSrc: resolveAssetUrl(getVideoPlaybackCandidate(it)) }));
-      }
-    }
-  }, [initialProject]);
-
   const uploadTimelineSections = React.useMemo(() => {
     const sourceProject = project || initialProject || null;
     return normalizeTimelineSections(sourceProject?.timelineSections || sourceProject?.timeline_sections || []);
@@ -953,7 +938,32 @@ function ProjectDetailInner({
 
   React.useEffect(() => {
     if (!projectId) return undefined;
-    let canceled = false;
+    const controller = new AbortController();
+    const { signal } = controller;
+    let detailPending = true;
+    let previewRequest;
+    function readPreview() {
+      previewRequest ??= fetchRandomByProject(projectId, 30, signal).then(result =>
+        Array.isArray(result) ? result : Array.isArray(result?.list) ? result.list : []
+      ).catch(error => {
+        previewRequest = null;
+        throw error;
+      });
+      return previewRequest;
+    }
+    const timer = !readOnly && !initialProject?.images?.length ? setTimeout(async () => {
+      if (activeAlbumSearch.current || !detailPending) return;
+      try {
+        const rows = await readPreview();
+        if (signal.aborted || !detailPending || activeAlbumSearch.current || !rows.length) return;
+        const built = buildImagesAndMetas({ images: rows });
+        if (built.images.length) {
+          setPhotoMetas(built.metas);
+          setImages(built.images);
+          setLoading(false);
+        }
+      } catch { /* The album request supplies the final result. */ }
+    }, 1600) : null;
 
     const load = async () => {
       setLoading(true);
@@ -962,22 +972,24 @@ function ProjectDetailInner({
         const detail = await getProjectById(projectId, {
           demo: readOnly,
           includeFaces: false,
-          timeoutMs: PROJECT_DETAIL_TIMEOUT_MS
+          timeoutMs: PROJECT_DETAIL_TIMEOUT_MS, signal
         });
-        if (canceled) return;
+        detailPending = false;
+        clearTimeout(timer);
+        if (signal.aborted) return;
 
         setProject(detail);
         if (activeAlbumSearch.current) return;
 
-        const previewItems = Array.isArray(detail?.previewImages) ? detail.previewImages : [];
         let built = buildImagesAndMetas(detail);
-        if (!built.images.length) built = buildImagesAndMetas({ images: previewItems });
-        if (!built.images.length) {
-          const random = await fetchRandomByProject(projectId, 30);
-          if (canceled || activeAlbumSearch.current) return;
-          const randomList = Array.isArray(random?.list) ? random.list : Array.isArray(random) ? random : [];
-          built = buildImagesAndMetas({ images: randomList });
-          if (!built.images.length) built = buildImagesAndMetas({ images: initialProject?.images || [] });
+        if (!built.images.length && !Array.isArray(detail?.photos)) {
+          built = buildImagesAndMetas({ images: detail?.previewImages });
+          if (!built.images.length && !readOnly) {
+            const rows = await readPreview();
+            if (signal.aborted || activeAlbumSearch.current) return;
+            built = buildImagesAndMetas({ images: rows });
+          }
+          if (!built.images.length) built = buildImagesAndMetas(initialProject);
         }
         setPhotoMetas(built.metas);
         setImages(built.images);
@@ -987,7 +999,7 @@ function ProjectDetailInner({
         // only fill missing names on the current rows, preserving edits and selection.
         const ownerId = meta => String(meta.photographerId || meta.userId || meta.ownerId || '');
         const missing = [...new Set(built.metas.filter(meta => !meta.photographerName).map(ownerId).filter(Boolean))];
-        for (let start = 0; start < missing.length && !canceled; start += 4) {
+        for (let start = 0; start < missing.length && !signal.aborted; start += 4) {
           const names = new Map();
           await Promise.all(missing.slice(start, start + 4).map(async id => {
             try {
@@ -997,13 +1009,13 @@ function ProjectDetailInner({
               if (name) names.set(id, name);
             } catch { /* The photo remains usable without the directory entry. */ }
           }));
-          if (!canceled && names.size) setPhotoMetas(current => current.map(meta => {
+          if (!signal.aborted && names.size) setPhotoMetas(current => current.map(meta => {
             const name = names.get(ownerId(meta));
             return name && !meta.photographerName ? { ...meta, photographerName: name } : meta;
           }));
         }
       } catch (err) {
-        if (canceled) return;
+        if (signal.aborted) return;
         setError(err?.message || '获取项目详情失败');
         if (!activeAlbumSearch.current && initialProject?.images?.length) {
           const fallback = buildImagesAndMetas(initialProject);
@@ -1011,41 +1023,19 @@ function ProjectDetailInner({
           setPhotoMetas(fallback.metas);
         }
       } finally {
-        if (!canceled) setLoading(false);
+        detailPending = false;
+        clearTimeout(timer);
+        if (!signal.aborted) setLoading(false);
       }
     };
 
     load();
 
     return () => {
-      canceled = true;
+      clearTimeout(timer);
+      controller.abort();
     };
   }, [projectId, initialProject, readOnly, buildImagesAndMetas]);
-
-  React.useEffect(() => {
-    if (!projectId || !loading || images.length > 0 || activeAlbumSearch.current) return undefined;
-    let canceled = false;
-    const timer = setTimeout(async () => {
-      try {
-        const random = await fetchRandomByProject(projectId, 30);
-        if (canceled || activeAlbumSearch.current) return;
-        const randomList = Array.isArray(random?.list) ? random.list : Array.isArray(random) ? random : [];
-        if (!randomList.length) return;
-        const built = buildImagesAndMetas({ images: randomList });
-        if (!built.images.length) return;
-        setPhotoMetas(built.metas);
-        setImages(built.images);
-        setError(null);
-        setLoading(false);
-      } catch (err) {
-
-
-        // Keep the primary detail request in charge of the final error state.
-      }}, 1600);return () => {
-      canceled = true;
-      clearTimeout(timer);
-    };
-  }, [projectId, loading, images.length, buildImagesAndMetas]);
 
   const galleryReadSequence = React.useRef(0);
   const reloadGalleryFromServer = React.useCallback(async ({ isCurrent, signal } = {}) => {
@@ -2003,7 +1993,7 @@ function ProjectDetailInner({
 
   const title = resolvedProject?.title ?? resolvedProject?.projectName ?? resolvedProject?.name ?? '未命名项目';
   const subtitle = resolvedProject?.subtitle ?? resolvedProject?.tagline ?? resolvedProject?.category ?? '';
-  const description = resolvedProject?.description ?? resolvedProject?.intro ?? resolvedProject?.description ?? '';
+  const description = resolvedProject?.description ?? resolvedProject?.intro ?? '';
   const shareLineage = Array.isArray(resolvedProject?.meta?.shareLineage) ? resolvedProject.meta.shareLineage : [];
   const latestShare = shareLineage[shareLineage.length - 1];
   const originLabel = [latestShare?.organizationName, latestShare?.unitName].filter(Boolean).join(' / ');

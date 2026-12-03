@@ -32,9 +32,9 @@ function fetchLatestByType(type, limit = 10) {
   });
 }
 
-function fetchRandomByProject(projectId, limit = 4) {
+function fetchRandomByProject(projectId, limit = 4, signal) {
   return request('/api/photos', {
-    method: 'GET',
+    method: 'GET', signal,
     data: { projectId, limit, random: 1 }
   });
 }

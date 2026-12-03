@@ -652,6 +652,48 @@ async function main() {
       await page.locator('.app-photo-search-card').first().waitFor();
       assert.equal(new URL(page.url()).searchParams.get('q'), 'speaker');
     },
+    async albumEntryRequests(page) {
+      let lists = 0, details = 0, random = 0;
+      let detail = { id:1, projectName:'直达相册', photos:photos.slice(0, 2) };
+      let releaseDetail;
+      let waitForDetail;
+      await page.route('**/api/projects/list?**', route => {
+        lists++;
+        return route.fulfill({json:{list:[album], total:1}});
+      });
+      await page.route('**/api/projects/1?**', async route => {
+        details++;
+        if (waitForDetail) await waitForDetail;
+        return route.fulfill({json:detail});
+      });
+      await page.route('**/api/photos?**', route => {
+        if (new URL(route.request().url()).searchParams.get('random') !== '1') return route.fallback();
+        random++;
+        return route.fulfill({json:{list:[photos[1]]}});
+      });
+      await page.goto(base + '/?projectId=1&focusPhotoId=101');
+      await page.locator('[data-photo-id="101"].is-photo-focused').waitFor();
+      assert.deepEqual({lists, details, random}, {lists:0, details:1, random:0}, `Opening a photo requested ${lists} lists, ${details} details and ${random} previews`);
+      detail = {id:1, projectName:'空相册', photos:[]};
+      await page.reload();
+      await page.getByText('该项目暂无图片',{exact:true}).waitFor();
+      assert.equal(random, 0, 'An explicit empty gallery is authoritative');
+      detail = {id:1, projectName:'旧版素材归档'};
+      waitForDetail = new Promise(resolve => { releaseDetail = resolve; });
+      await page.goto(base + '/?projectId=1');
+      try {
+        await page.locator('.detail-photo-item[data-photo-id="102"]').waitFor();
+      } finally { releaseDetail(); }
+      await page.getByText('旧版素材归档',{exact:true}).first().waitFor();
+      assert.equal(random, 1, 'The provisional preview is reused by a legacy response without photos');
+      detail = {id:1, projectName:'演示相册', photos:[]};
+      await page.goto(base + '/demo?projectId=1');
+      await page.getByText('该项目暂无图片',{exact:true}).waitFor();
+      assert.equal(random, 1, 'The demo does not use the signed-in random photo endpoint');
+      await page.goto(base);
+      await page.locator('.acp-sidebar').waitFor();
+      assert.equal(lists, 1, 'The workspace still loads its preview list');
+    },
     async albumSearchLoadRace(page) {
       let releaseDetail;
       const gate = new Promise(resolve => { releaseDetail = resolve; });
