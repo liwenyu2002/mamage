@@ -54,6 +54,23 @@ test('visual progress is logged as bounded metrics, never as accuracy or raw fac
   assert.ok(!JSON.stringify(event).includes('private face evidence'));
 });
 
+test('search coverage records only confirmed scope and outstanding work', () => {
+  const value = input();
+  Object.assign(value.result.search, {scope:{type:'folder',id:'private-key',name:'private-folder'},
+    analysisProgress:{pendingPhotos:3,visiblePhotos:8}});
+  value.result.search.plan.editorPick = 'include';
+  const event = buildSearchEvent(value);
+  assert.equal(event.plan.scopeType,'folder');
+  assert.equal(event.plan.editorPick,'include');
+  assert.equal(event.plan.analysisPending,true);
+  assert.ok(!JSON.stringify(event).includes('private-folder'));
+  assert.ok(!JSON.stringify(event).includes('private-key'));
+  value.result.search.analysisProgress.pendingPhotos = 11;
+  assert.equal(Object.hasOwn(buildSearchEvent(value).plan,'analysisPending'), false);
+  value.result.total = null;
+  assert.equal(buildSearchEvent(value).resultCount, null);
+});
+
 test('recording does not await the database and batches retain each event scope', async () => {
   const writes = [];
   const telemetry = createSearchTelemetry({ autoFlush: false, pool: { query: async (...args) => { writes.push(args); } }, env: {} });
@@ -123,6 +140,11 @@ test('exports require explicit organization scope, bound time windows and exclud
   const aggregate = buildSearchTelemetryExport({ organizationId: 2 });
   assert.ok(aggregate.sql.includes('GROUP BY query_text'));
   assert.ok(!aggregate.sql.includes('user_id'));
+  const overview = buildSearchTelemetryExport({organizationId:2,unitId:7,days:30,overview:true});
+  assert.deepEqual(overview.params,[2,30,7,100]);
+  assert.ok(!overview.sql.includes('query_text'));
+  assert.ok(overview.sql.includes('zeroWithPendingWork'));
+  assert.throws(() => buildSearchTelemetryExport({organizationId:2,raw:true,overview:true}), /one export format/);
 });
 
 test('ordinary application access logs do not retain raw search query strings', () => {

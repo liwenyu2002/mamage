@@ -44,6 +44,17 @@ function sanitizePlan(input) {
   return plan;
 }
 
+function resultPlan(search) {
+  const plan = sanitizePlan(search.plan ? {...search.plan, visual:search.visual} : null);
+  if (!plan) return null;
+  if (['workspace', 'folder', 'album'].includes(search.scope?.type)) plan.scopeType = search.scope.type;
+  if (['include','exclude'].includes(search.plan.editorPick)) plan.editorPick = search.plan.editorPick;
+  const {pendingPhotos, visiblePhotos} = search.analysisProgress || {};
+  if (Number.isSafeInteger(pendingPhotos) && Number.isSafeInteger(visiblePhotos)
+      && pendingPhotos >= 0 && pendingPhotos <= visiblePhotos) plan.analysisPending = pendingPhotos > 0;
+  return plan;
+}
+
 function searchRequestLogTarget(req) {
   const rootCallback = req.path === '/' && Object.keys(req.query || {}).some(key => ['code', 'state', 'error'].includes(key));
   return rootCallback || /^(?:\/api\/photos\/search\/?$|\/api\/auth\/)/i.test(req.path || '') ? req.path : req.url;
@@ -65,9 +76,9 @@ function buildSearchEvent(input, { now = Date.now(), retentionDays = 30 } = {}) 
     mode: ['ai', 'enhanced', 'literal'].includes(search.mode) ? search.mode : null,
     aiUsed: search.aiUsed === true, cached: search.cached === true,
     degraded: search.degraded === true, relaxed: search.relaxed === true,
-    resultCount: input.errorCode ? null : integer(input.result?.total, null, 0, 4294967295),
+    resultCount: input.errorCode || input.result?.total == null ? null : integer(input.result.total, null, 0, 4294967295),
     durationMs: integer(input.durationMs, 0, 0, 86400000),
-    plan: sanitizePlan(search.plan ? {...search.plan,visual:search.visual} : null), originalPlan: sanitizePlan(search.originalPlan),
+    plan: resultPlan(search), originalPlan: sanitizePlan(search.originalPlan),
     errorCode: ['SEARCH_TIMEOUT', 'SEARCH_FAILED'].includes(input.errorCode) ? input.errorCode : null,
     createdAt: sqlDate(now), expiresAt: sqlDate(now + retentionDays * 86400000),
   };

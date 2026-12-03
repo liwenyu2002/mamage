@@ -9,9 +9,11 @@ async function main() {
   for (let index = 0; index < args.length; index += 1) {
     const arg = args[index];
     if (arg === '--help') {
-      console.log('Usage: node scripts/export_search_telemetry.js --organization-id ID [--unit-id ID] [--days 7] [--limit 100] [--raw] [--output new-file.jsonl]');
+      console.log('Usage: node scripts/export_search_telemetry.js --organization-id ID [--unit-id ID] [--days 7] [--limit 100] [--raw | --overview] [--output new-file.jsonl]');
+      console.log('--overview groups first-page requests by scope and omits query text.');
       return;
     }
+    if (arg === '--overview') { options.overview = true; continue; }
     if (arg === '--raw') { options.raw = true; continue; }
     if (!names[arg] || !args[index + 1] || args[index + 1].startsWith('--')) throw Error(`Invalid option: ${arg}`);
     options[names[arg]] = args[++index];

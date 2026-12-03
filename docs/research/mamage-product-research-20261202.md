@@ -250,3 +250,7 @@ NIST 的静态人脸评测把每个身份可登记的图像数量作为独立条
 人工拆分面板允许编辑一次点选多张脸。检验纠错效果时，应该从下一次操作开始比较，并排除同一原片及其副本。否则，把一次操作里第二张被选的脸当成“已经得到反馈后的预测”，会把当时系统尚未获得的信息计入收益。这个时间顺序问题也出现在序列推荐的离线评估里。[RecSys 2025 的时间划分研究](https://doi.org/10.1145/3705328.3748164)
 
 MaMage 在固定册外参考库的回放中有 20 次错认，其中 19 次来自一次人工操作。引入该册第一张被错认的人脸后，两册合计只剩 1 张在更晚的人工操作中可供比较。现有证据更适合评估同一批次内如何帮编辑核对候选，后续纠错收益需要新一轮相互独立的活动来验证。
+
+### 零结果与尚在核验的候选
+
+Algolia 在解释零结果报表时提醒运维核对当时的筛选条件和索引版本。Elastic 的搜索分析也把请求、零结果和点击分别统计。MaMage 还有异步画面核验，例如同一次检索已经返回几张有把握的照片，还有一些在队列中。评估校园检索时应分别看空结果、已有部分结果和实际选用，历史日志缺少范围时保留“未知”。[Algolia 零结果报表说明](https://support.algolia.com/hc/en-us/articles/49926439511569-Why-does-a-query-appear-in-Searches-Without-Results-even-though-it-returns-results-when-I-test-it) · [Elastic 搜索分析说明](https://www.elastic.co/guide/en/enterprise-search/current/website-search-start.html)

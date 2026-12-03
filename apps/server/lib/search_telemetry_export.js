@@ -4,7 +4,8 @@ function positiveInteger(value, name, max) {
   return number;
 }
 
-function buildSearchTelemetryExport({ organizationId, unitId, days = 7, limit = 100, raw = false }) {
+function buildSearchTelemetryExport({ organizationId, unitId, days = 7, limit = 100, raw = false, overview = false }) {
+  if (raw && overview) throw Error('Choose one export format: --raw or --overview');
   const org = positiveInteger(organizationId, 'organizationId', 4294967295);
   const range = positiveInteger(days, 'days', 180);
   const maxRows = positiveInteger(limit, 'limit', raw ? 10000 : 1000);
@@ -13,6 +14,24 @@ function buildSearchTelemetryExport({ organizationId, unitId, days = 7, limit = 
   if (unitId !== undefined) {
     where.push('unit_id = ?');
     params.push(positiveInteger(unitId, 'unitId', 4294967295));
+  }
+  if (overview) {
+    const scope = "query_plan->>'$.scopeType'";
+    const pending = "COALESCE(CAST(query_plan->>'$.visual.pending' AS UNSIGNED), 0) > 0";
+    const analyzing = "query_plan->>'$.analysisPending' = 'true'";
+    return {
+      sql: `SELECT CASE WHEN ${scope} IN ('album','folder','workspace') THEN ${scope}
+        WHEN project_id IS NOT NULL THEN 'album' ELSE 'unknown' END AS scopeType,
+        COUNT(*) AS requests, COUNT(result_count) AS knownTotals,
+        COUNT(CASE WHEN result_count = 0 THEN 1 END) AS zeroResults,
+        COUNT(CASE WHEN result_count = 0 AND (${pending} OR ${analyzing}) THEN 1 END) AS zeroWithPendingWork,
+        COUNT(CASE WHEN result_count > 0 AND ${pending} THEN 1 END) AS resultsWithPendingVisual,
+        COUNT(CASE WHEN JSON_CONTAINS_PATH(query_plan,'one','$.visual') THEN 1 END) AS visualReports,
+        COUNT(CASE WHEN error_code IS NOT NULL THEN 1 END) AS errors,
+        ROUND(AVG(duration_ms)) AS averageMs
+        FROM photo_search_events WHERE ${where.join(' AND ')} GROUP BY scopeType ORDER BY scopeType LIMIT ?`,
+      params:[...params,maxRows],
+    };
   }
   const columns = raw
     ? `event_id AS eventId, organization_id AS organizationId, unit_id AS unitId, project_id AS projectId,
