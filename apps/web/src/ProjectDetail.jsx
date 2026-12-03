@@ -8,13 +8,14 @@ import { formatVideoSemanticTime, seekMediaTime, seekToTranscriptEvidence } from
 import { downloadBlob } from './utils/downloadBlob.js';
 import AlbumTimelineEditor from './AlbumTimelineEditor';
 import SimilarPhotoCard from './SimilarPhotoCard';
+import PhotoSelectionBadges from './PhotoSelectionBadges';
 import StagedMediaPreview from './StagedMediaPreview';
 import useUploadStaging, { acceptedUploadFiles, groupStagedFiles, stagedFilesBySection, uploadFileGroups, MOBILE_MEDIA_ACCEPT, DESKTOP_MEDIA_ACCEPT } from './useUploadStaging';
 import { getMediaKind as getMediaTypeFromItem, isImageUrl, mediaDownloadName, videoFileSource } from './utils/photoMedia';
 import { ViewerInfoButton, ViewerOriginalButton } from './ui/ViewerControls';
 import { createPhotoFaceRead } from './services/photoFaceRead';
 import useAlbumSelection from './useAlbumSelection';
-import { AI_QUALITY_TAGS, getAISelectionLabel, getAISelectionColor, formatAiQualityTooltip, getPhotoAiLabel, getPhotoAiQuality, getPhotoAiScore, rankSimilarPhotos } from './utils/photoQuality';
+import { AI_QUALITY_TAGS, formatAiQualityTooltip, getPhotoAiLabel, getPhotoAiQuality, getPhotoAiScore, rankSimilarPhotos } from './utils/photoQuality';
 import { appendTagDraft, readAlbumTags, readPhotoTags } from './utils/photoTags';
 import TagEditor from './TagEditor';
 import { albumEditPayload } from './utils/albumMetadata';
@@ -114,12 +115,7 @@ const GALLERY_RENDER_BATCH_SIZE = 96;
 const PROJECT_DETAIL_TIMEOUT_MS = 12000;
 const GROUP_RESCUE_VISIBLE = false;
 
-function getAISelectionChipClass(label) {
-  if (label === 'recommended') return 'viewer-chip--good';
-  if (label === 'medium') return 'viewer-chip--medium';
-  if (label === 'rejected') return 'viewer-chip--bad';
-  return '';
-}
+
 
 function isVideoMeta(meta) {
   return getMediaTypeFromItem(meta) === 'video';
@@ -1991,6 +1987,26 @@ function ProjectDetailInner({
 
   const resolvedProject = project || initialProject;
 
+  const photographerCredit = React.useMemo(() => {
+    const rows = [resolvedProject?.photos, resolvedProject?.images, resolvedProject?.gallery].find(Array.isArray) || [];
+    const byId = new Map();
+    for (const row of rows) {
+      const id = getPhotoRecordId(row);
+      if (id) byId.set(id, row);
+    }
+    return photo => {
+      const original = byId.get(getPhotoRecordId(photo));
+      for (const row of [photo, original]) {
+        const name = [row?.photographerName, row?.photographer_name, row?.photographer]
+          .find(value => typeof value === 'string' && value.trim());
+        if (name) return name.trim();
+      }
+      const id = photo?.photographerId || photo?.photographer_id || original?.photographerId || original?.photographer_id
+        || (typeof photo?.photographer === 'number' && photo.photographer) || (typeof original?.photographer === 'number' && original.photographer);
+      return id ? `摄影师 #${id}` : '';
+    };
+  }, [resolvedProject]);
+
   const title = resolvedProject?.title ?? resolvedProject?.projectName ?? resolvedProject?.name ?? '未命名项目';
   const subtitle = resolvedProject?.subtitle ?? resolvedProject?.tagline ?? resolvedProject?.category ?? '';
   const description = resolvedProject?.description ?? resolvedProject?.intro ?? '';
@@ -3813,6 +3829,9 @@ function ProjectDetailInner({
 
       // ignore
     }}, []);
+  const viewerCredit = [photographerCredit(currentViewerMeta), getPhotoTimelineSectionLabel(currentViewerMeta, uploadTimelineSections)]
+    .filter(Boolean).join(' · ');
+  const viewerRecommended = viewerSavedTags.includes('推荐');
   const galleryCaptionId = React.useId();
   const renderPhotoItem = React.useCallback((src, overallIndex) => {
     const readyKey = `${overallIndex}|${src}`;
@@ -3827,6 +3846,7 @@ function ProjectDetailInner({
     const mediaSrc = isVideo ? meta.thumbSrc || meta.thumbUrl || src || meta.originalSrc || meta.url : src;
     const videoPosterSrc = isVideo && isImageUrl(mediaSrc) ? mediaSrc : '';
     const semanticState = isVideo ? { tags: [], description: '', pending: false, failed: false } : getPhotoSemanticState(meta);
+    const photographerLabel = photographerCredit(meta) || '未知摄影师';
     const timelineLabel = getPhotoTimelineSectionLabel(meta, uploadTimelineSections);
     const adjustments = getAdjustmentForPhoto(meta);
     const adjustmentStyle = getPhotoAdjustmentStyle(adjustments);
@@ -3938,34 +3958,12 @@ function ProjectDetailInner({
             </button>
 
             }
-          {(() => {
-              const rawName = meta.photographerName || meta.photographer_name || meta.photographer || (meta.photographerId ? String(meta.photographerId) : null) || (meta.photographer_id ? String(meta.photographer_id) : null);
-              const hasName = rawName && String(rawName).trim();
-              let photographerLabel = null;
-              if (hasName) {
-                photographerLabel = String(rawName);
-              } else {
-                try {
-                  const list = project && (project.photos || project.images || project.gallery) || initialProject && (initialProject.photos || initialProject.images || initialProject.gallery) || [];
-                  const found = Array.isArray(list) ? list.find((p) => p && (String(p.id) === String(meta.id) || String(p.photoId) === String(meta.id))) : null;
-                  const fb = found ? found.photographerName || found.photographer || found.photographer_name || found.photographerId || found.photographer_id : null;
-                  if (fb) photographerLabel = String(fb);
-                } catch (e) {}
-                if (!photographerLabel) {
-                  photographerLabel = meta.photographerId ? `摄影师#${meta.photographerId}` : meta.photographer_id ? `摄影师#${meta.photographer_id}` : '未知摄影师';
-                }
-              }
-              return (
-                <div id={captionId} className={searchKeywordTrimmed && meta.matchEvidence ? 'detail-photo-chip-row has-search-evidence' : 'detail-photo-chip-row'}>
-                {searchKeywordTrimmed && meta.matchEvidence
-                  ? <SearchMatchEvidence className="detail-photo-chip" evidence={meta.matchEvidence} />
-                  : <div className="detail-photo-chip" title={photographerLabel}>{photographerLabel}</div>}
-                {timelineLabel ?
-                  <div className="detail-photo-chip detail-photo-chip--section" title={timelineLabel}>{timelineLabel}</div> :
-                  null}
-              </div>);
-
-            })()}
+          <div id={captionId} className={searchKeywordTrimmed && meta.matchEvidence ? 'detail-photo-chip-row has-search-evidence' : 'detail-photo-chip-row'}>
+            {searchKeywordTrimmed && meta.matchEvidence
+              ? <SearchMatchEvidence className="detail-photo-chip" evidence={meta.matchEvidence} />
+              : <div className="detail-photo-chip" title={photographerLabel}>{photographerLabel}</div>}
+            {timelineLabel && <div className="detail-photo-chip detail-photo-chip--section" title={timelineLabel}>{timelineLabel}</div>}
+          </div>
           {deleteMode &&
             <label className="detail-photo-select" onClick={(event) => event.stopPropagation()}>
               <input type="checkbox" className="mamage-photo-check-input"
@@ -4002,31 +4000,13 @@ function ProjectDetailInner({
               })()}
             </div>
             }
-          {!isVideo && showAILabels && photoAILabelMap[photoMetas?.[overallIndex]?.id] && (() => {
-              const label = photoAILabelMap[photoMetas?.[overallIndex]?.id];
-              const score = getPhotoAiScore(photoMetas?.[overallIndex]);
-              return (
-                <div className="detail-photo-chip detail-photo-chip--floating" style={{ right: 8, top: 8, color: getAISelectionColor(label) }}>
-                {getAISelectionLabel(label)}{score !== null ? ` ${score}` : ''}
-              </div>);
-
-            })()}
-          {(() => {
-              const pid = photoMetas?.[overallIndex]?.id;
-              if (isVideo || !pid) return null;
-              const hasRecommend = (photoTagsMap[pid] || []).includes('推荐');
-              if (!hasRecommend) return null;
-              return (
-                <div className="detail-photo-chip detail-photo-chip--floating" style={{ right: 8, top: showAILabels && photoAILabelMap[pid] ? 40 : 8 }}>
-                推荐
-              </div>);
-
-            })()}
+          <PhotoSelectionBadges photo={meta} aiLabel={!isVideo && showAILabels && photoAILabelMap[meta.id]}
+            recommended={(photoTagsMap[meta.id] ?? readPhotoTags(meta.tags)).includes('推荐')} />
         </div>
       </div>
     </div>);
 
-  }, [galleryCaptionId, title, handlePhotoDragStart, handlePhotoDragEnd, handleImageLoad, deleteMode, photoMetas, images, hoveredPhotoIdx, photoTagsMap, showAILabels, photoAILabelMap, selectedMap, toggleSelect, project, initialProject, openViewerAt, detailImageReadyMap, imageRatios, galleryMode, searchKeywordTrimmed, highlightedPhotoId, getPhotoSemanticState, getAdjustmentForPhoto, uploadTimelineSections]);
+  }, [galleryCaptionId, title, handlePhotoDragStart, handlePhotoDragEnd, handleImageLoad, deleteMode, photoMetas, images, hoveredPhotoIdx, photoTagsMap, showAILabels, photoAILabelMap, selectedMap, toggleSelect, photographerCredit, openViewerAt, detailImageReadyMap, imageRatios, galleryMode, searchKeywordTrimmed, highlightedPhotoId, getPhotoSemanticState, getAdjustmentForPhoto, uploadTimelineSections]);
 
   return (
     <div className="detail-page">
@@ -5227,48 +5207,14 @@ function ProjectDetailInner({
                     `${sequencePosition + 1} / ${sequenceLength} · ${viewerSeq ? '找我结果' : '我上传的'}` :
                     `${Math.min(viewerIndex + 1, images.length)} / ${images.length}`}
                   </span>
-                  <strong className="viewer-topbar-title" title={photoMetas?.[viewerIndex]?.title || ''}>
-                    {photoMetas?.[viewerIndex]?.title || (currentViewerIsVideo ? '视频预览' : '照片预览')}
+                  <strong className="viewer-topbar-title" title={currentViewerMeta?.title || ''}>
+                    {currentViewerMeta?.title || (currentViewerIsVideo ? '视频预览' : '照片预览')}
                   </strong>
-                  {(() => {
-                    const meta = photoMetas && photoMetas[viewerIndex] || {};
-                    const rawName = meta.photographerName || meta.photographer_name || meta.photographer || (meta.photographerId ? String(meta.photographerId) : null) || (meta.photographer_id ? String(meta.photographer_id) : null);
-                    let label = rawName && String(rawName).trim() ? String(rawName) : null;
-                    if (!label) {
-                      try {
-                        const list = project && (project.photos || project.images || project.gallery) || initialProject && (initialProject.photos || initialProject.images || initialProject.gallery) || [];
-                        const found = Array.isArray(list) ? list.find((p) => p && (String(p.id) === String(meta.id) || String(p.photoId) === String(meta.id))) : null;
-                        const fb = found ? found.photographerName || found.photographer || found.photographer_name || found.photographerId || found.photographer_id : null;
-                        if (fb) label = String(fb);
-                      } catch (e) {/* ignore */}
-                      if (!label) label = meta.photographerId ? `摄影师#${meta.photographerId}` : meta.photographer_id ? `摄影师#${meta.photographer_id}` : null;
-                    }
-                    const section = meta.timelineSectionName || null;
-                    const text = [label, section].filter(Boolean).join(' · ');
-                    return text ? <span className="viewer-topbar-meta" title={text}>{text}</span> : null;
-                  })()}
+                  {viewerCredit && <span className="viewer-topbar-meta" title={viewerCredit}>{viewerCredit}</span>}
                 </div>
                 <div className="viewer-topbar-right">
-                  {!currentViewerIsVideo && showAILabels && photoMetas?.[viewerIndex]?.id && photoAILabelMap[photoMetas[viewerIndex].id] ? (() => {
-                    const label = photoAILabelMap[photoMetas[viewerIndex].id];
-                    const meta = photoMetas[viewerIndex];
-                    const score = getPhotoAiScore(meta);
-                    const quality = getPhotoAiQuality(meta);
-                    return (
-                      <span
-                        className={`viewer-chip viewer-topbar-chip ${getAISelectionChipClass(label)}`}
-                        title={formatAiQualityTooltip(quality, score) || undefined}>
-                        
-                        {getAISelectionLabel(label)}{score !== null ? ` ${score}` : ''}
-                      </span>);
-
-                  })() : null}
-                  {(() => {
-                    const pid = photoMetas?.[viewerIndex]?.id;
-                    if (currentViewerIsVideo || !pid) return null;
-                    if (!(photoTagsMap[pid] || []).includes('推荐')) return null;
-                    return <span className="viewer-chip viewer-topbar-chip viewer-chip--recommend">推荐</span>;
-                  })()}
+                  <PhotoSelectionBadges viewer photo={currentViewerMeta} aiLabel={!currentViewerIsVideo && showAILabels && photoAILabelMap[currentViewerPhotoId]}
+                    recommended={viewerRecommended} />
                   {!currentViewerIsVideo && photoMetas && photoMetas[viewerIndex] ?
                   <ViewerOriginalButton original={viewerShowOriginal} onClick={() => {
                     setViewerEnableOpenZoom(false); setViewerShowOriginal(value => !value);
@@ -5570,23 +5516,11 @@ function ProjectDetailInner({
                   }
                   <ViewerInfoButton open={viewerDetailsVisible && !viewerToneVisible} controls="viewer-details-panel"
                     onClick={() => { setViewerDetailsVisible(viewerToneVisible || !viewerDetailsVisible); setViewerToneVisible(false); }} />
-                  {(() => {
-                    const meta = photoMetas?.[viewerIndex];
-                    if (!meta || !meta.id) return null;
-                    const hasRecommendTag = (photoTagsMap[meta.id] || []).includes('推荐');
-                    if (!canEditTags || !canEditItem(meta) || hasRecommendTag) return null;
-                    return (
-                      <button
-                        type="button"
-                        className="viewer-dock-btn"
-                        title="添加推荐标记"
-                        onClick={(e) => {e.stopPropagation();addRecommendationTag();}}>
-                        
-                        <IconStar />
-                        <span>推荐</span>
-                      </button>);
-
-                  })()}
+                  {currentViewerPhotoId && canEditTags && canEditItem(currentViewerMeta) && !viewerRecommended &&
+                    <button type="button" className="viewer-dock-btn" aria-label="添加推荐标记" title="添加推荐标记"
+                      onClick={event => { event.stopPropagation(); addRecommendationTag(); }}>
+                      <IconStar /><span>推荐</span>
+                    </button>}
                   {GROUP_RESCUE_VISIBLE && !readOnly && !currentViewerIsVideo && canEditPhotos && isGroupPhotoMeta(photoMetas?.[viewerIndex]) ?
                   <button
                     type="button"

@@ -198,3 +198,7 @@ Lightroom Classic 的人物视图可以核对相似照片中建议的姓名。di
 ### 相册卡片显示几张代表图
 
 Lightroom Classic 可按画面相似程度或时间组织组照，并用一张照片代表折叠后的组。对活动图库，连拍占大多数时，卡片只有一张代表图也有信息量。MaMage 在有相似度结果时采用服务端选出的图片，保留相册封面。用户进入相册仍可逐张查看。验证重点是缩略图能否打开点中的原照片，以及后台已经去重的照片是否又被预览界面补回。[Lightroom Classic 自动分组](https://helpx.adobe.com/lightroom-classic/desktop/organize-photos-in-lightroom-classic/auto-stack.html) · [组照的折叠、展开与首图](https://helpx.adobe.com/lightroom-classic/desktop/organize-photos-in-lightroom-classic/grouping-photos-stacks.html)
+
+### 选中的素材要在预览和列表里都能认出来
+
+Adobe Bridge 的缩略图视图能同时显示文件、评分和标签，编辑也能在全屏审阅时标记素材。digiKam 可以按评分、选片标记或颜色筛选。对校园活动报道来说，编辑选定一段采访录像后，回到相册仍应能认出这段素材。MaMage 已有“推荐”标签和独立的 AI 照片分级，本轮沿用这两个概念，让录像也能显示已有的推荐标签。[Bridge 内容面板](https://helpx.adobe.com/bridge/desktop/workspaces-and-panels/adjust-content-panel-display.html) · [Bridge 全屏审阅](https://helpx.adobe.com/bridge/desktop/organize-and-find-files/preview-images-and-edit-capture-time.html) · [digiKam 标签视图](https://docs.digikam.org/en/left_sidebar/labels_view.html)

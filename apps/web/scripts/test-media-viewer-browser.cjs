@@ -59,7 +59,8 @@ const overlap = (a, b) => Math.max(0, Math.min(a.x + a.w, b.x + b.w) - Math.max(
         const photos = ['landscape', 'video', 'portrait'].map((kind, index) => ({ id: index + 11, projectId: 9001, title: kind === 'video' ? '活动现场 · 竖屏视频' : '校园活动纪实照片',
           originalFilename: '相机原片文件名_'.repeat(8) + kind + (kind === 'video' ? '.MOV' : '.JPG'),
           type: kind === 'video' ? 'video' : 'normal', url: `/api/image/${kind === 'video' ? 'video.mp4' : kind + '.jpg'}`, thumbUrl: `/api/image/${kind === 'portrait' ? 'portrait' : 'landscape'}.jpg`, unitId: 1,
-          videoPlaybackUrl: '/api/image/video.mp4', photographerName: '摄影老师', photographerId: scenario.editable === false ? 8 : 7,
+          videoPlaybackUrl: '/api/image/video.mp4', photographerName: kind === 'portrait' ? null : '摄影老师',
+          timeline_section_name: kind === 'video' ? '开幕致辞' : null, photographerId: scenario.editable === false ? 8 : 7,
           editRevision: 'viewer-fixture-r1', description, descriptionSource: 'ai', tagsSource: 'ai', tags: ['校园活动', '纪实', '多人', '物资整理', 'AI recommended'], aiStatus: 'done', detailedDescription: description.repeat(8),
           personObservationsEnabled: true,
           aiScore: 80, aiQuality: { reason: '主体清楚，画面完整。', flags: [] },
@@ -139,6 +140,9 @@ const overlap = (a, b) => Math.max(0, Math.min(a.x + a.w, b.x + b.w) - Math.max(
         const media = page.locator('.viewer-slide.is-active :is(img,video).viewer-carousel-img');
         if (kind === 'video') await media.evaluate(video => new Promise(resolve => { if (video.readyState >= 1) return resolve(); video.addEventListener('loadedmetadata', resolve, { once: true }); }));
         else await media.evaluate(image => image.decode());
+        const expectedCredit = kind === 'video' ? '摄影老师 · 开幕致辞' : kind === 'portrait'
+          ? `摄影师 #${scenario.editable === false ? 8 : 7}` : '摄影老师';
+        assert.equal(await page.locator('.viewer-topbar-meta').getAttribute('title'), expectedCredit);
         if (largeAlbum) {
           assert.equal(await page.locator('.viewer-carousel :is(img,video)').count(), 1, 'Opening a large album mounts only the selected media');
         }
@@ -292,7 +296,7 @@ const overlap = (a, b) => Math.max(0, Math.min(a.x + a.w, b.x + b.w) - Math.max(
           await page.getByRole('button', { name: '保存', exact: true }).click();
           await page.getByRole('button', { name: '保存', exact: true }).waitFor({ state: 'detached' });
           assert.deepEqual(edits.at(-1), { id: 11, description: '权限被撤回后的草稿' });
-          const recommend = page.getByRole('button', { name: '推荐', exact: true });
+          const recommend = page.getByRole('button', { name: '添加推荐标记', exact: true });
           await recommend.click();
           await recommend.waitFor({ state: 'detached' });
           assert.deepEqual(edits.at(-1), { id: 11, recommend: true });
@@ -300,6 +304,12 @@ const overlap = (a, b) => Math.max(0, Math.min(a.x + a.w, b.x + b.w) - Math.max(
 
         }
         if (kind === 'video') {
+          const recommend = page.getByRole('button', { name: '添加推荐标记', exact: true });
+          await recommend.click();
+          await recommend.waitFor({ state: 'detached' });
+          await page.locator('.viewer-topbar-chip').filter({hasText:/^推荐$/}).waitFor();
+          assert.deepEqual(edits.at(-1), { id:12, recommend:true });
+          assert.equal(await page.locator('.detail-photo-item[data-photo-id="12"] .detail-photo-chip--floating').textContent(), '推荐');
           await page.getByRole('button', { name: '展开', exact: true }).click(); await measure();
           await page.getByRole('button', { name: /0:02.*0:04/ }).click();
           await page.waitForFunction(() => document.querySelector('.viewer-slide.is-active video')?.currentTime >= 1.9);

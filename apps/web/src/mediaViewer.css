@@ -378,7 +378,7 @@ body:has(.viewer-overlay--workspace.is-open) .video-download { visibility: hidde
   .viewer-overlay--workspace .viewer-topbar-title { font-size: 12px; }
   .viewer-overlay--workspace .viewer-topbar-toggle { min-width: 32px; padding: 0 8px; }
   .viewer-overlay--workspace .viewer-topbar-toggle span { display: none; }
-  .viewer-overlay--workspace .viewer-topbar-chip { display: none; }
+  .viewer-overlay--workspace .viewer-topbar-chip:not(.viewer-chip--recommend) { display: none; }
   .viewer-overlay--workspace .viewer-img-wrap { padding: 10px 4px; }
   .viewer-overlay--workspace .viewer-carousel-img { max-height: calc(100cqh - 20px); }
   .viewer-overlay--workspace .viewer-nav { width: 28px; height: 40px; }
