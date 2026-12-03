@@ -189,15 +189,19 @@ function detectNumberIssues(markdown, form) {
   return issues;
 }
 
+const quantifiedNumber = /(?<![0-9０-９.．])[-−－+＋]?(?:[0-9０-９]{1,3}(?:[,，][0-9０-９]{3})+|[0-9０-９]+)(?:[.．][0-9０-９]+)?\s*(?:万|亿)?\s*(?:余|多)?\s*(?:人次|名|人|元|项|场|[%％])/g;
+const quantityKey = value => value.normalize('NFKC').replace(/[\s,]/g, '').replace(/−/g, '-').replace(/^\+/, '');
+
 function detectUnsupportedFacts(markdown, sourceText) {
   if (typeof sourceText !== 'string') return [];
   const normalize = text => String(text || '').replace(/[\s，,。.!！?？：“”"']/g, '');
   const source = normalize(sourceText);
+  const quantities = new Set((sourceText.match(quantifiedNumber) || []).map(quantityKey));
   const text = markdown.replace(/!\[[^\]]*\]\([^)]*\)/g, '').replace(/https?:\/\/\S+/g, '');
   const issues = [];
   const seen = new Set();
   const rules = [
-    ['unsupported_number', /\d+(?:\.\d+)?(?:万|亿)?(?:余|多)?(?:名|人|万元|元|项|场|%)/g, '请核对该数据的来源'],
+    ['unsupported_number', quantifiedNumber, '请核对该数据的来源'],
     ['unsupported_quote', /“[^”\n]{8,}”/g, '请核对直接引语原文'],
     ['unsupported_speech', /(?:表示|指出|强调|要求|承诺)[，,：:]?[^。！？\n]{6,}/g, '请核对发言及归属'],
   ];
@@ -206,7 +210,8 @@ function detectUnsupportedFacts(markdown, sourceText) {
     for (const match of text.matchAll(pattern)) {
       const found = match[0];
       if (count >= 5) break;
-      if (seen.has(found) || source.includes(normalize(found))) continue;
+      const supported = type === 'unsupported_number' ? quantities.has(quantityKey(found)) : source.includes(normalize(found));
+      if (seen.has(found) || supported) continue;
       seen.add(found);
       count += 1;
       issues.push({ type, found, expect: '本次活动素材中的依据', message,
@@ -277,4 +282,4 @@ function generateCaptions({ photos } = {}) {
   return list.map((p) => ({ photoId: p && p.id, caption: buildCaption(p) }));
 }
 
-module.exports = { checkFacts, checkForbiddenWords, generateCaptions };
+module.exports = { detectUnsupportedFacts, checkFacts, checkForbiddenWords, generateCaptions };

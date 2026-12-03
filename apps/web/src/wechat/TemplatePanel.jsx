@@ -12,7 +12,7 @@ export default function TemplatePanel({
   slots, emptyCanvas,
   aiBusy,
   onAiFill,
-  aiBrief,
+  aiBrief, needsReview,
   onAiBriefChange,
 }) {
   const [aiOpen, setAiOpen] = React.useState(false);
@@ -68,6 +68,7 @@ export default function TemplatePanel({
             ) : (
               <div className="tpl-ai-empty">{!emptyCanvas ? '当前稿件没有待填内容，可追加一个模板。' : '填写活动简报后，可按模板起草正文。'}</div>
             )}
+            {needsReview.length > 0 && <p className="tpl-ai-empty" role="status">请在简报中补充「{needsReview.join('、')}」的依据后重试。</p>}
             <textarea
               className="tpl-ai-brief"
               value={aiBrief}

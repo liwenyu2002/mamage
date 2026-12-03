@@ -1,6 +1,6 @@
 const crypto = require('node:crypto');
 const { sourcesFromInput } = require('./news_paragraphs');
-const { checkFacts } = require('./news_fact_check');
+const { detectUnsupportedFacts } = require('./news_fact_check');
 const { requestStructuredPlan } = require('./wechat_layout');
 
 function invalid(message = '请检查内容稿和改稿要求') { return Object.assign(Error(message), { status: 400 }); }
@@ -165,8 +165,7 @@ function validateRevisionPlan(raw, input) {
   if (!Array.isArray(questions) || questions.length > 3 || questions.some(question => typeof question !== 'string' || !question.trim() || question.length > 300)) throw invalid('补充材料问题格式不正确');
   const plan = { title: raw.title, blocks, ...(questions.length ? { questions } : {}) };
   validateEditScope(plan, input);
-  const issues = checkFacts({ markdown: text, sourceText: input.sourceText, form: {}, personNames: [] }).issues;
-  if (issues.some(issue => ['unsupported_number', 'unsupported_quote', 'unsupported_speech'].includes(issue.type))) throw invalid('建议包含缺乏来源的数据、引语或发言，原稿已保留');
+  if (detectUnsupportedFacts(text, input.sourceText).length) throw invalid('建议包含缺乏来源的数据、引语或发言，原稿已保留');
   return plan;
 }
 function assembleRevisionPlan(raw, input) {

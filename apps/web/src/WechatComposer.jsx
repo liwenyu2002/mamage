@@ -259,6 +259,7 @@ function WechatComposer({ currentUser, workspaceId, initialArticle = null, activ
   const [appliedTemplateKey, setAppliedTemplateKey] = React.useState(null);
   const [aiBusy, setAiBusy] = React.useState(false);
   const [aiBrief, setAiBrief] = React.useState('');
+  const [fillReview, setFillReview] = React.useState([]);
 
   const blocksFromTemplate = React.useCallback((tpl) => markdownToDoc(tpl.markdown, { blockConfig }), [blockConfig]);
 
@@ -271,6 +272,7 @@ function WechatComposer({ currentUser, workspaceId, initialArticle = null, activ
   const cancelFill = React.useCallback(() => {
     fillRequest.current?.abort();
     fillRequest.current = null;
+    setFillReview([]);
     setAiBusy(false);
   }, []);
   React.useEffect(() => () => fillRequest.current?.abort(), [scopeHeaders]);
@@ -305,6 +307,7 @@ function WechatComposer({ currentUser, workspaceId, initialArticle = null, activ
     const keys = starter ? draftPlaceholders({doc:templateDoc, title:starter.titleTemplate, digest:starter.digestTemplate}) : slots;
     const controller = new AbortController();
     fillRequest.current = controller;
+    setFillReview([]);
     setAiBusy(true);
     try {
       const response = await request('/api/wechat-compositions/ai-fill', {
@@ -314,6 +317,8 @@ function WechatComposer({ currentUser, workspaceId, initialArticle = null, activ
       if (controller.signal.aborted) return;
       const current = currentDraft.current;
       if (starter && current.doc !== started.doc) return Toast.info('正文已有修改，已保留当前内容');
+      const review = Array.isArray(response.needsReview) ? response.needsReview : [];
+      setFillReview(review);
       const input = starter ? { ...current, doc:templateDoc } : current;
       const next = fillTemplateDraft(input, started, response, {title:TITLE_LIMIT, digest:DIGEST_LIMIT});
       const bodyChanged = next.doc.some((block, i) => block !== input.doc[i]);
@@ -322,7 +327,7 @@ function WechatComposer({ currentUser, workspaceId, initialArticle = null, activ
       if (next.digest !== current.digest) setDigest(next.digest);
       if (bodyChanged || next.title !== current.title || next.digest !== current.digest) {
         Toast.success(next.filled ? `已填充 ${next.filled} 项模板内容` : '已更新标题或摘要');
-      } else {
+      } else if (!review.length) {
         Toast.info('当前稿件没有可应用的填充内容');
       }
     } catch (error) {
@@ -1538,7 +1543,7 @@ function WechatComposer({ currentUser, workspaceId, initialArticle = null, activ
                   slots={slots} emptyCanvas={emptyCanvas}
                   aiBusy={aiBusy}
                   onAiFill={handleAiFill}
-                  aiBrief={aiBrief}
+                  aiBrief={aiBrief} needsReview={fillReview}
                   onAiBriefChange={setAiBrief}
                 />
               </div>

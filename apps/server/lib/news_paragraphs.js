@@ -1,4 +1,4 @@
-const { checkFacts } = require('./news_fact_check');
+const { checkFacts, detectUnsupportedFacts } = require('./news_fact_check');
 const crypto = require('node:crypto');
 
 const normalize = value => String(value || '').replace(/[^\p{L}\p{N}]/gu, '').toLowerCase();
@@ -88,8 +88,7 @@ function validateParagraphRewrite(markdown, rewrite) {
   if (typeof markdown !== 'string' || !markdown.trim() || markdown.length > 6000 || /^\s*#/m.test(markdown)
     || /!\[|https?:\/\//.test(markdown)) throw new Error('局部改写返回了无效内容，请重试');
   const sourceText = rewrite.sourceText || '';
-  const issues = checkFacts({ markdown, sourceText, form: {}, personNames: [] }).issues;
-  if (issues.some(issue => ['unsupported_number', 'unsupported_quote', 'unsupported_speech'].includes(issue.type))) {
+  if (detectUnsupportedFacts(markdown, sourceText).length) {
     throw new Error('局部改写出现缺乏依据的数据、引语或发言，已保留原文');
   }
   const oldQuotes = [...String(rewrite.original || '').matchAll(/“([^”]{4,})”/g)].map(match => match[1]);

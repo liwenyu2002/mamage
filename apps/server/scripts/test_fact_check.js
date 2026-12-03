@@ -18,6 +18,15 @@ function check(name, fn) {
   }
 }
 
+check('核对完整数字、单位、小数和千位分隔符', () => {
+  const flags = (markdown, sourceText) => checkFacts({markdown, sourceText}).issues.filter(issue => issue.type === 'unsupported_number').map(issue => issue.found);
+  assert.deepEqual(flags('来了20人。', '实际到场120人。'), ['20人']);
+  assert.deepEqual(flags('提供15万元。', '预算为1.5万元。'), ['15万元']);
+  assert.deepEqual(flags('有120人。', '活动共120人次。'), ['120人']);
+  assert.deepEqual(flags('展出1,250项，完成率５０％。', '汇总 1250 项，完成率50%。'), []);
+  assert.deepEqual(flags('展出1,250项。', '清单列出250项。'), ['1,250项']);
+});
+
 // 1. 人名一字之差 -> 应报 suspect；精确匹配 -> 不应报
 check('人名核对：一字之差报 issue，精确匹配不报', () => {
   const withTypo = checkFacts({

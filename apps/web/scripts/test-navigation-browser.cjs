@@ -2051,7 +2051,8 @@ async function main() {
     },
     async templateFillDuringEdits(page) {
       const file = {id:82,name:'双语活动稿',draftKind:'layout',revision:1, title:'{{活动名称}}',digest:'{{活动摘要}}',
-        doc:[{uid:'body',kind:'para',html:'<p>报道 {{ 活动名称 }}</p>'}]};
+        doc:[{uid:'body',kind:'para',html:'<p>报道 {{ 活动名称 }}</p>'},
+          {uid:'quote',kind:'para',html:'<p>{{发言原文}}</p>'}]};
       await page.route('**/api/wechat-compositions', route => route.fulfill({json:{items:[file]}}));
       await page.route('**/api/wechat-compositions/82', route => route.fulfill({json:file}));
       let respond;
@@ -2069,11 +2070,23 @@ async function main() {
       await page.getByRole('button',{name:'AI 正在撰写…'}).waitFor();
       await page.locator('#wxc-title-input').fill('编辑最终核对的标题');
       await page.locator('#wxc-digest-input').fill('编辑补充的供图背景');
-      respond({values:{活动名称:'校园开放日'}});
+      respond({values:{活动名称:'校园开放日'}, needsReview:['发言原文']});
       await fill.waitFor();
       assert.equal(await page.locator('#wxc-title-input').inputValue(),'编辑最终核对的标题');
       assert.equal(await page.locator('#wxc-digest-input').inputValue(),'编辑补充的供图背景');
       await page.locator('.cve-block[data-cve-uid="body"]').getByText('报道 校园开放日',{exact:true}).waitFor();
+      const review = page.getByRole('status').filter({hasText:'请在简报中补充「发言原文」'});
+      await review.waitFor();
+      await page.locator('.cve-block[data-cve-uid="quote"]').getByText('{{发言原文}}',{exact:true}).waitFor();
+      const original = '这次活动给了我一个提问的机会。';
+      await page.locator('.tpl-ai-brief').fill('采访记录：' + original);
+      const next = page.waitForRequest(req => req.url().endsWith('/ai-fill'));
+      await fill.click();
+      assert.equal((await next).postDataJSON().brief,'采访记录：' + original);
+      await page.getByRole('button',{name:'AI 正在撰写…'}).waitFor();
+      respond({values:{发言原文:original}, needsReview:[]});
+      await page.locator('.cve-block[data-cve-uid="quote"]').getByText(original,{exact:true}).waitFor();
+      await review.waitFor({state:'detached'});
       assert.ok(await fill.isDisabled(),'A completed article has no remaining template fields');
     },
     async templateFillSwitchDraft(page) {
