@@ -1,4 +1,5 @@
-const { VIDEO_MEDIA_SQL } = require('./queries/photos');
+const { photoSelectionKey } = require('./photo_copy_origin');
+const { VIDEO_MEDIA_SQL, mediaTypeWhere } = require('./queries/photos');
 const { getMediaKind } = require('./editor_shared/mediaKind.mjs');
 const { LIVE_RECIPIENT_GRANT } = require('./queries/internal_shares');
 const { readPhotoTags, exactPhotoTag } = require('./photo_tags');
@@ -326,6 +327,9 @@ async function searchPhotos(options = {}) {
   const plan = filenameQuery
     ? { ...interpreted.plan, unknownPeople: [], identityUncertain: false, faceSearchUnavailable: false }
     : resolveSearchIntent(query, interpreted.plan, peopleRows, { faceSearchAllowed });
+  const mediaFilter = mediaTypeWhere(options.mediaType);
+  const conflictingMedia = mediaFilter && plan.mediaType !== 'all' && plan.mediaType !== options.mediaType;
+  const videoOnly = plan.mediaType === 'video' || options.mediaType === 'video';
   const literalTokens = tokenizeLiteralQuery(query);
   const explicitPersonTerms = plan.people;
   const personGroups = explicitPersonTerms.map((term) => rowsMatchingPersonTerm(peopleRows, term));
@@ -354,7 +358,7 @@ async function searchPhotos(options = {}) {
   const relatedEligible = faceSearchAllowed && matchedPeople.length > 0 && !plan.unknownPeople.length
     && !plan.identityUncertain && mustTerms.length > 0;
   const showingRelated = options.related === true && relatedEligible;
-  const visualRequest = !options.collegeWindow && !filenameQuery && visualSearchEnabled(options) && plan.mediaType !== 'video' && !plan.faceSearchUnavailable && !plan.identityUncertain
+  const visualRequest = !options.collegeWindow && !filenameQuery && visualSearchEnabled(options) && !videoOnly && !plan.faceSearchUnavailable && !plan.identityUncertain
     && !plan.unknownPeople.length ? compileVisualConditions({ ...plan, mustTerms: showingRelated ? [] : mustTerms }, matchedPeople,
       { semantic: process.env.SEARCH_VISUAL_SEMANTIC_ENABLED === '1', anonymous: process.env.PHOTO_PERSON_OBSERVATIONS_ENABLED === '1' }) : null;
   let visual = null;
@@ -418,8 +422,8 @@ async function searchPhotos(options = {}) {
     whereParams.push(...eligibility.params);
   }
 
-  if (plan.mediaType === 'video') where.push(VIDEO_MEDIA_SQL);
-  if (plan.mediaType === 'image') where.push(`NOT ${VIDEO_MEDIA_SQL}`);
+  const mediaCondition = mediaFilter || mediaTypeWhere(plan.mediaType);
+  if (mediaCondition) where.push(conflictingMedia ? '1 = 0' : mediaCondition);
   if (editorPick) {
     const pick = exactPhotoTag('p', '推荐');
     where.push(`(${pick.sql}) = ?`);
@@ -571,7 +575,7 @@ async function searchPhotos(options = {}) {
     if (!total && options.readAlbumAnalysisProgress && projectId && options.userId && page === 1
       && rawQuery && !filenameQuery && !editorPick && !visualRequest && !options.collegeWindow
       && !hasMetadataFilter && !plan.personCount && !plan.peopleOnly
-      && plan.mediaType !== 'video' && !plan.faceSearchUnavailable && !plan.identityUncertain
+      && !videoOnly && !plan.faceSearchUnavailable && !plan.identityUncertain
       && !explicitPersonTerms.length && !plan.excludePeople.length && !plan.unknownPeople.length && !matchedPeople.length
       && (mustTerms.length || shouldTerms.length || plan.quality !== 'any')) {
       analysisProgress = await options.readAlbumAnalysisProgress();
@@ -590,9 +594,11 @@ async function searchPhotos(options = {}) {
       ? 'ORDER BY COALESCE(p.ai_score, 0) DESC, relevanceScore DESC, p.created_at DESC, p.id DESC'
       : 'ORDER BY relevanceScore DESC, COALESCE(p.ai_score, 0) DESC, p.created_at DESC, p.id DESC';
 
+  const selectingImages = options.mediaType === 'image' && Boolean(options.userId) && !options.collegeWindow;
   const resultColumns = options.collegeWindow ? 'p.id' : `p.id, p.uuid, p.project_id AS projectId, pr.name AS projectName,
     p.timeline_section_id AS timelineSectionId, pts.name AS timelineSectionName,
     pts.section_time AS timelineSectionTime, p.url, p.thumb_url AS thumbUrl,
+    ${selectingImages ? 'p.copy_origin_id, p.source_attribution, p.organization_id,' : ''}
     p.playback_url AS playbackUrl, p.title, p.original_filename AS originalFilename, p.description, p.adjustments, p.tags,
     p.description_source AS descriptionSource, p.tags_source AS tagsSource,
     ${includeEvidenceExcerpt ? 'p.detailed_description AS evidenceDescription,' : ''}
@@ -632,6 +638,7 @@ async function searchPhotos(options = {}) {
       return {
         id: row.id,
         uuid: row.uuid,
+        ...(selectingImages ? { selectionKey: photoSelectionKey(row, options.userId) } : {}),
         projectId: row.projectId,
         projectName: row.projectName || null,
         timelineSectionId: row.timelineSectionId || null,
@@ -716,7 +723,7 @@ async function searchPhotos(options = {}) {
         id: String(row.id), name: row.name, photoCount: row.photoCount,
       })),
       unknownPeople: faceSearchAllowed ? plan.unknownPeople : [],
-      relatedAvailable: total === 0 && relatedEligible && !showingRelated && !visualRequest,
+      relatedAvailable: total === 0 && !conflictingMedia && relatedEligible && !showingRelated && !visualRequest,
       ...(visual ? { visual } : {}),
       ...(analysisProgress ? { analysisProgress } : {}),
       matchType: showingRelated ? 'related' : 'strict',

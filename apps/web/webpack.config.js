@@ -134,6 +134,7 @@ module.exports = (_env, argv) => ({
         use: {
           loader: 'babel-loader',
           options: {
+            cwd: __dirname,
             plugins: [['@babel/plugin-transform-runtime', { version: require('@babel/runtime/package.json').version }]],
             presets: [
               '@babel/preset-env',

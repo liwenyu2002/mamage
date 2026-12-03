@@ -1,5 +1,5 @@
 import { marked } from 'marked';
-import { markdownLines, sanitizeArticleHtml } from './newsMarkdown';
+import { markdownLines, sanitizeArticleBody, sanitizeArticleHtml } from './newsMarkdown';
 import { groupDraftImages, renderDraftArticle, withoutImageGroupMarkers } from './newsArticle';
 import { newsPhotoUrls, withArticleDescriptions, indexArticleDescriptions } from './newsPhotoSelection';
 
@@ -89,6 +89,23 @@ function addFigure(image) {
   }
 }
 
+// The HTML clipboard and exported long image also render outside the site's stylesheet.
+function formatImageGroups(body) {
+  for (const group of body.querySelectorAll('section.news-draft-image-group[data-gallery-columns]')) {
+    const columns = group.dataset.galleryColumns;
+    if (!['1', '2', '3'].includes(columns)) continue;
+    Object.assign(group.style, { display: 'grid', gridTemplateColumns: `repeat(${columns}, minmax(0, 1fr))`,
+      gap: '8px', margin: '24px 0' });
+    for (const figure of group.querySelectorAll(':scope > section > figure')) {
+      figure.parentElement.style.minWidth = '0';
+      figure.style.margin = '0';
+      const img = figure.querySelector('img');
+      if (img) Object.assign(img.style, { width: '100%', height: 'auto', aspectRatio: columns === '1' ? 'auto' : '4 / 3',
+        objectFit: 'contain', backgroundColor: '#f3f4f5' });
+    }
+  }
+}
+
 export function renderNewsPreviewHtml(markdown, fallbackHtml, selectedPhotos, articlePhotos) {
   const draft = markdown && normalizeDraftMarkdown(markdown);
   const html = draft ? renderDraftArticle(draft) : fallbackHtml;
@@ -106,5 +123,8 @@ export function renderNewsPreviewHtml(markdown, fallbackHtml, selectedPhotos, ar
     const description = altFor(href);
     if (description !== undefined) image.alt = description;
   });
-  return sanitizeArticleHtml(doc.body.innerHTML);
+  const body = sanitizeArticleBody(doc.body.innerHTML);
+  if (!body) return '';
+  formatImageGroups(body);
+  return body.innerHTML;
 }

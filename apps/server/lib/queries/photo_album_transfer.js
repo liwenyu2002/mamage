@@ -1,3 +1,4 @@
+const { photoCopyOrigin } = require('../photo_copy_origin');
 const { LIVE_RECIPIENT_GRANT } = require('./internal_shares');
 
 async function listTransferAlbums(db, { workspace, local, targetId }) {
@@ -27,7 +28,7 @@ async function listTransferAlbums(db, { workspace, local, targetId }) {
 
 async function loadPhotos(db, ids, lock = false) {
   const [rows] = await db.query(
-    `SELECT id, uuid, organization_id, project_id, unit_id, type,
+    `SELECT id, uuid, organization_id, project_id, unit_id, type, copy_origin_id,
             url, thumb_url, public_download_url, playback_url, adjustments, source_attribution, photographer_id, ai_status
      FROM photos WHERE id IN (?) ORDER BY id${lock ? ' FOR UPDATE' : ''}`, [ids]
   );
@@ -60,14 +61,14 @@ async function copyPhoto(conn, photo, target, media, adjustments, attribution) {
        (uuid, project_id, unit_id, organization_id, url, thumb_url, public_download_url, playback_url,
         title, tags, type, capture_time, photographer_id, description, detailed_description, ocr_text,
         adjustments, original_filename, ai_status, ai_error, ai_score, ai_quality, ai_finished_at, source_attribution,
-        description_source, tags_source)
+        description_source, tags_source, copy_origin_id)
      SELECT UUID(), ?, ?, organization_id, ?, ?, ?, ?, title, tags, type, capture_time,
         photographer_id, description, detailed_description, ocr_text, ?, original_filename,
         IF(ai_status IN ('queued', 'running', 'processing'), 'pending', ai_status),
-        ai_error, ai_score, ai_quality, ai_finished_at, COALESCE(?, source_attribution), description_source, tags_source
+        ai_error, ai_score, ai_quality, ai_finished_at, COALESCE(?, source_attribution), description_source, tags_source, ?
      FROM photos WHERE id = ?`,
     [target.id, target.unitId, media.url, media.thumb_url, media.public_download_url,
-      media.playback_url, adjustments, attribution, photo.id]
+      media.playback_url, adjustments, attribution, photoCopyOrigin(photo), photo.id]
   );
   return inserted.insertId;
 }

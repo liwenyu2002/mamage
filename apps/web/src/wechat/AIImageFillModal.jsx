@@ -3,6 +3,7 @@ import { Modal } from '../ui';
 import { searchPhotos } from '../services/photoQueryService';
 import { mapConcurrent } from '../../../server/lib/editor_shared/mapConcurrent.mjs';
 import { pickerPhoto } from './pickerPhoto';
+import { selectSlotPhotos } from './selectSlotPhotos.mjs';
 
 export default function AIImageFillModal({ visible, ...props }) {
   return visible ? <ImageFill {...props} /> : null;
@@ -18,7 +19,7 @@ function ImageFill({ onClose, slots, headers, onApply }) {
     try {
       const responses = await mapConcurrent(queries, 4, async semantic => {
         try {
-          const data = await searchPhotos({ q: semantic + ' 推荐', pageSize: 6, headers, signal });
+          const data = await searchPhotos({ q: semantic + ' 推荐', mediaType: 'image', pageSize: 6, headers, signal });
           return [semantic, { items: (data.list || []).map(photo => pickerPhoto(photo)).filter(Boolean), hint: data.search?.relaxedHint }];
         } catch {
           return [semantic, { items: [], failed: true }];
@@ -28,12 +29,9 @@ function ImageFill({ onClose, slots, headers, onApply }) {
       const byQuery = new Map(responses);
       setResults(previous => {
         const next = { ...previous };
-        const used = new Set(Object.values(previous).filter(slot => !slot.skipped).map(slot => slot.selectedId));
+        const picks = selectSlotPhotos(pending, byQuery, previous);
         for (const slot of pending) {
-          const result = byQuery.get(slot.semantic);
-          const selectedId = result.items.find(photo => !used.has(photo.id))?.id;
-          if (selectedId) used.add(selectedId);
-          next[slot.uid] = { ...result, selectedId, skipped: false };
+          next[slot.uid] = { ...byQuery.get(slot.semantic), selectedId: picks.get(slot.uid), skipped: false };
         }
         return next;
       });
@@ -60,7 +58,7 @@ function ImageFill({ onClose, slots, headers, onApply }) {
   });
 
   return <Modal visible title="AI 配图" onCancel={onClose} footer={null} width={720}>
-    <div className="aif-intro">按图位检索照片。可换选或跳过，确认后才会替换。</div>
+    <div className="aif-intro">按图位查找 AI 推荐照片，同一照片及其副本优先只选一次。可换选或跳过，确认后替换。</div>
     {loading && <div className="ppk-empty" role="status">正在检索候选照片…</div>}
     {slots.map(slot => {
       const row = results[slot.uid];
@@ -82,7 +80,7 @@ function ImageFill({ onClose, slots, headers, onApply }) {
               <img src={it.thumbUrl} alt={it.description || `照片 ${it.id}`} loading="lazy" />
             </button>)}
           </div>
-          {!row.selectedId && !row.skipped && <div className="aif-none">候选照片已用于其他图位，可点选复用。</div>}
+          {!row.selectedId && !row.skipped && <div className="aif-none">这些照片或其副本已用于其他图位，可点选复用。</div>}
         </> : <div className="aif-none">{row.failed ? '检索暂时失败' : '没有匹配照片，此图位保留。'}</div>}
       </div>;
     })}

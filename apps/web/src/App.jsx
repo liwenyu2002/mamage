@@ -9,7 +9,7 @@ import useMaxWidth from './useMaxWidth';
 import { Typography as UiTypography, Button as UiButton, Empty as UiEmpty, Card as UiCard, Toast } from './ui';
 import ProjectCard from './ProjectCard';
 import AlbumSharingStatus from './AlbumSharingStatus';
-import SearchFeedback, { SearchCriteria, SearchEmpty, SearchFailure, describeSearchFailure, SearchMatchEvidence, SearchPreviewButton, SearchSkeleton } from './SearchFeedback';
+import SearchFeedback, { SearchCriteria, SearchEmpty, SearchFailure, SearchMatchEvidence, SearchPreviewButton, SearchSkeleton } from './SearchFeedback';
 import FolderStyleMenu, { useFolderStyle } from './folders/FolderStyleMenu';
 import ProjectLibraryToolbar from './ProjectLibraryToolbar';
 import * as authService from './services/authService';
@@ -20,7 +20,7 @@ import { buildAlbumUploadUrl, readAlbumUploadIntent, rememberAlbumUploadIntent, 
 import PrivacyPage from './PrivacyPage';
 import MediaStudioNav from './MediaStudioNav';
 import { fetchProjectList, createProject } from './services/projectService';
-import { mergePhotoSearchPage, normalizeSearchPhoto, searchPhotos } from './services/photoQueryService';
+import usePhotoSearchResults from './usePhotoSearchResults';
 import { fetchWorkspaces, setActiveWorkspace } from './services/workspaceService';
 import { resolveAssetUrl } from './services/request';
 import { canAll, clearPermissions } from './permissions/permissionStore';
@@ -58,7 +58,7 @@ const PersonalWorkspace = lazyWithPreload(() => import(/* webpackChunkName: "per
 const CollegeWindow = lazyWithPreload(() => import(/* webpackChunkName: "college-window" */'./CollegeWindow.jsx'));
 
 const PROJECT_PAGE_SIZE = 24;
-const SEARCH_SUGGESTIONS = ['拿话筒的邹欣', '刘铁岩单人照', '举奖杯的人', '王婧琦的单人照', '穿白衣服的人', '多人合影'];
+const SEARCH_SUGGESTIONS = ['拿话筒的人', '迎新活动', '举奖杯的人', '颁奖合影', '穿白衣服的人', '多人合影'];
 const SEARCH_SUGGESTION_KEY = 'mamage-search-suggestion:v1';
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 
@@ -240,7 +240,7 @@ function AppSession() {
     requestAnimationFrame(() => headerSearchRef.current?.focus());
   }, []);
   React.useEffect(() => {
-    setMobileHeaderPanel(null);
+    setMobileHeaderPanel(headerSearchRef.current && document.activeElement === headerSearchRef.current ? 'search' : null);
     setProjectInfoOpen(false);
   }, [isMobileHeader, currentProjectId]);
   React.useEffect(() => {
@@ -253,13 +253,6 @@ function AppSession() {
   }, [projectInfoOpen]);
   const [folderSearchScope, setFolderSearchScope] = React.useState(null);
   const [folderSearchRequest, setFolderSearchRequest] = React.useState(null);
-  const [photoSearchResults, setPhotoSearchResults] = React.useState([]);
-  const [photoSearchLoading, setPhotoSearchLoading] = React.useState(false);
-  const [photoSearchError, setPhotoSearchError] = React.useState(null);
-  const [photoSearchHasMore, setPhotoSearchHasMore] = React.useState(false);
-  const [photoSearchPage, setPhotoSearchPage] = React.useState(1);
-  const [photoSearchTotal, setPhotoSearchTotal] = React.useState(0);
-  const [photoSearchMeta, setPhotoSearchMeta] = React.useState(null);
   const [hoverPhotoSearchIdx, setHoverPhotoSearchIdx] = React.useState(-1);
   const [mountTransferStation, setMountTransferStation] = React.useState(false);
   const [stationAlbumCopy, setStationAlbumCopy] = React.useState(null);
@@ -290,14 +283,15 @@ function AppSession() {
   }, [effectiveZoom]);
 
   const latestRequestRef = React.useRef(0);
-  const latestPhotoSearchReqRef = React.useRef(0);
-  const photoSearchAbortRef = React.useRef(null);
-  const photoSearchResultsRef = React.useRef([]);
-  const [photoSearchPhase, setPhotoSearchPhase] = React.useState('idle');
-  React.useEffect(() => () => {
-    latestPhotoSearchReqRef.current += 1;
-    photoSearchAbortRef.current?.abort();
-  }, []);
+  const searchOptions = React.useMemo(() => {
+    const q = globalQuery.trim();
+    if (!q || (!isDemoPath && (!currentUser?.id || pageWorkspaceId === undefined || personalOnly))) return null;
+    return { q, demo: isDemoPath, headers: isDemoPath ? undefined : workspaceHeaders(pageWorkspaceId) };
+  }, [globalQuery, currentUser?.id, pageWorkspaceId, personalOnly, isDemoPath]);
+  const photoSearch = usePhotoSearchResults(searchOptions);
+  const { list: photoSearchResults, loading: photoSearchLoading, error: photoSearchError, hasMore: photoSearchHasMore,
+    total: photoSearchTotal, search: photoSearchMeta, phase: photoSearchPhase } = photoSearch;
+  React.useEffect(() => setHoverPhotoSearchIdx(-1), [searchOptions]);
 
   const preloadProjectDetail = React.useCallback(() => {
     if (ProjectDetail.preload) ProjectDetail.preload();
@@ -392,92 +386,6 @@ function AppSession() {
       window.history.replaceState(window.history.state, '', url);
     }
   }, []);
-
-  const clearPhotoSearchState = React.useCallback(() => {
-    latestPhotoSearchReqRef.current += 1;
-    photoSearchAbortRef.current?.abort();
-    setPhotoSearchResults([]);
-    photoSearchResultsRef.current = [];
-    setPhotoSearchPhase('idle');
-    setPhotoSearchLoading(false);
-    setPhotoSearchError(null);
-    setPhotoSearchHasMore(false);
-    setPhotoSearchPage(1);
-    setPhotoSearchTotal(0);
-    setPhotoSearchMeta(null);
-    setHoverPhotoSearchIdx(-1);
-  }, []);
-
-  const loadPhotoSearchResults = React.useCallback(async ({ kw = '', page = 1, append = false, related = false, previousPages } = {}) => {
-    const trimmed = String(kw || '').trim();
-    if (!trimmed) {
-      clearPhotoSearchState();
-      return;
-    }
-
-    const currentToken = latestPhotoSearchReqRef.current + 1;
-    latestPhotoSearchReqRef.current = currentToken;
-    photoSearchAbortRef.current?.abort();
-    const controller = new AbortController();
-    photoSearchAbortRef.current = controller;
-    setPhotoSearchLoading(true);
-    setPhotoSearchPhase('starting');
-    setPhotoSearchTotal(null);
-    setPhotoSearchError(null);
-    const base = append ? previousPages ?? photoSearchResultsRef.current : [];
-    if (!append) {photoSearchResultsRef.current = [];setPhotoSearchResults([]);setPhotoSearchMeta(null);}
-    let received = false;
-    const applyResponse = (response) => {
-      if (controller.signal.aborted || latestPhotoSearchReqRef.current !== currentToken) return;
-      const mapped = (response?.list || []).map(normalizeSearchPhoto);
-      const next = mergePhotoSearchPage(base, mapped);
-      received = received || mapped.length > 0;
-      photoSearchResultsRef.current = next;
-      setPhotoSearchResults(next);
-      setPhotoSearchPage(page);
-      setPhotoSearchTotal(response?.total ?? null);
-      setPhotoSearchHasMore(Boolean(response?.hasMore));
-      setPhotoSearchMeta(response?.search || null);
-    };
-    try {
-      const response = await searchPhotos({
-        q: trimmed,
-        page,
-        pageSize: 24,
-        sort: 'relevance',
-        smart: true,
-        demo: isDemoPath,
-        related, signal: controller.signal,
-        onProgress: (event) => {
-          if (controller.signal.aborted || latestPhotoSearchReqRef.current !== currentToken) return;
-          if (event.type === 'results') {applyResponse(event.data);setPhotoSearchPhase('receiving');} else
-          if (event.type === 'status') {
-            setPhotoSearchPhase(event.phase);
-            if (event.search) setPhotoSearchMeta(event.search);
-          }
-        }
-      });
-      if (latestPhotoSearchReqRef.current !== currentToken) return;
-
-      applyResponse(response);
-      setPhotoSearchPhase('complete');
-    } catch (err) {
-      if (controller.signal.aborted) return;
-      if (latestPhotoSearchReqRef.current !== currentToken) return;
-      const failure = describeSearchFailure(err);
-      setPhotoSearchError({ ...failure, retry: failure.scopeChanged ? { kw: trimmed, related }
-        : { kw: trimmed, page, related, append, previousPages: base } });
-      setPhotoSearchPhase('error');
-      if ((!append && !received) || failure.scopeChanged) {
-        setPhotoSearchResults([]);photoSearchResultsRef.current = [];setPhotoSearchMeta(null);setPhotoSearchTotal(null);
-      }
-      setPhotoSearchHasMore(false);
-    } finally {
-      if (latestPhotoSearchReqRef.current === currentToken) {
-        setPhotoSearchLoading(false);
-      }
-    }
-  }, [clearPhotoSearchState, isDemoPath]);
 
   React.useEffect(() => {
     if (libraryRoute) loadProjects(globalQuery, 1, PROJECT_PAGE_SIZE);
@@ -617,12 +525,12 @@ function AppSession() {
   const handleSearchSubmit = React.useCallback(() => {
     const trimmed = keyword.trim();
     if (!trimmed && (currentProjectId || folderSearchScope)) handleSearchClear();
-    else updateHeaderSearch(trimmed || searchSuggestion);
+    else {
+      const submitted = trimmed || searchSuggestion;
+      setKeyword(submitted);
+      updateHeaderSearch(submitted);
+    }
   }, [keyword, currentProjectId, folderSearchScope, handleSearchClear, searchSuggestion, updateHeaderSearch]);
-  const handlePhotoSearchLoadMore = React.useCallback(() => {
-    if (photoSearchLoading || !photoSearchHasMore) return;
-    loadPhotoSearchResults({ kw: globalQuery, page: photoSearchPage + 1, append: true, related: photoSearchMeta?.matchType === 'related' });
-  }, [photoSearchLoading, photoSearchHasMore, loadPhotoSearchResults, globalQuery, photoSearchPage, photoSearchMeta]);
 
   const closePhotoPreview = React.useCallback(() => closeMediaRoute('previewId'), []);
 
@@ -697,17 +605,9 @@ function AppSession() {
     setKeyword(params.get('q') || '');
     setFolderSearchRequest(null);
     setMobileNavVisible(false);
-    setMobileHeaderPanel(null);
+    setMobileHeaderPanel(headerSearchRef.current && document.activeElement === headerSearchRef.current ? 'search' : null);
     setProjectInfoOpen(false);
   }, [route.url, currentUser, globalQuery]);
-  React.useEffect(() => {
-    if (!globalQuery || (!isDemoPath && (!currentUser?.id || pageWorkspaceId === undefined || personalOnly))) {
-      clearPhotoSearchState();
-      return undefined;
-    }
-    loadPhotoSearchResults({ kw: globalQuery });
-    return () => photoSearchAbortRef.current?.abort();
-  }, [globalQuery, currentUser?.id, pageWorkspaceId, personalOnly, isDemoPath, clearPhotoSearchState, loadPhotoSearchResults]);
   const previewId = routeUrl.searchParams.get('previewId');
   const previewPhoto = React.useMemo(() => previewId
     ? photoSearchResults.find(photo => String(photo.id) === previewId) : null, [previewId, photoSearchResults]);
@@ -1316,9 +1216,9 @@ function AppSession() {
                   <SearchCriteria search={photoSearchMeta} />
                   <SearchFeedback search={photoSearchMeta} loading={photoSearchLoading}
             phase={photoSearchPhase} found={photoSearchResults.length}
-            onRefresh={() => loadPhotoSearchResults({ kw: globalQuery, related: photoSearchMeta?.matchType === 'related' })}
-            onRelated={() => loadPhotoSearchResults({ kw: globalQuery, related: true })}
-            onStrict={() => loadPhotoSearchResults({ kw: globalQuery })} />
+            onRefresh={photoSearch.refresh}
+            onRelated={() => photoSearch.setRelated(true)}
+            onStrict={() => photoSearch.setRelated(false)} />
 
                   <div>
                     <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 10 }}>
@@ -1332,7 +1232,7 @@ function AppSession() {
               }
 
                     {!photoSearchLoading && photoSearchError && <SearchFailure error={photoSearchError}
-                      onRetry={() => loadPhotoSearchResults(photoSearchError.retry)} />}
+                      onRetry={photoSearch.retry} />}
 
                     {!photoSearchLoading && !photoSearchError && !photoSearchResults.length && <SearchEmpty search={photoSearchMeta} />}
 
@@ -1406,7 +1306,7 @@ function AppSession() {
 
                     <div style={{ width: '100%', display: 'flex', justifyContent: 'center', padding: '16px 0 8px' }}>
                       {photoSearchHasMore ?
-                <Button loading={photoSearchLoading} onClick={handlePhotoSearchLoadMore}>加载更多</Button> :
+                <Button loading={photoSearchLoading} onClick={photoSearch.loadMore}>加载更多</Button> :
 
                 !photoSearchLoading && !photoSearchError && photoSearchResults.length > 0 ? <Text type="tertiary">已显示全部结果</Text> : null
                 }

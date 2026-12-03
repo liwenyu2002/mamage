@@ -1128,3 +1128,17 @@ test('distinct picture descriptions reach the rich text editor, frozen layout an
   assert.match(observedGalleryHtml(blocks, observed), /aria-hidden="true"/);
   assert.match(observedGalleryHtml(blocks, observed, { compatible:true }), /alt="手指向“入口” &amp; A"/);
 });
+
+test('picture suggestions fill the most slots with distinct sources and preserve earlier editorial choices', async () => {
+  const { selectSlotPhotos } = await import('../src/wechat/selectSlotPhotos.mjs');
+  const photo = (id, key = id) => ({ id, selectionKey: key });
+  const slot = semantic => ({ uid: semantic, semantic });
+  const queries = new Map([['stage', { items: [photo('first', 'a'), photo('second', 'b')] }],
+    ['podium', { items: [photo('copy', 'a')] }]]);
+  const slots = [slot('stage'), slot('podium')];
+  assert.deepEqual([...selectSlotPhotos(slots, queries, {})], [['stage', 'second'], ['podium', 'copy']]);
+  const previous = { manual: { selectedId: 'chosen', items: [photo('chosen', 'b')] } };
+  assert.deepEqual([...selectSlotPhotos(slots, queries, previous)], [['stage', 'first']]);
+  previous.manual.skipped = true;
+  assert.equal(selectSlotPhotos(slots, queries, previous).size, 2);
+});

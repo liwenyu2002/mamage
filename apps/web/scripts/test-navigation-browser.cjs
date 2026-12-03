@@ -1390,11 +1390,12 @@ async function main() {
       });
       await page.route('**/api/photos/search?**', route => {
         const req = route.request(), q = new URL(req.url()).searchParams.get('q');
+        assert.equal(new URL(req.url()).searchParams.get('mediaType'), 'image');
         requests.push([q, req.headers()['x-mamage-unit-id']]);
         if (q === '采访 推荐' && fail) { fail = false; return route.fulfill({ status: 503, json: { error: '稍后再试' } }); }
-        const ids = q === '采访 推荐' ? [2,3] : [1,2];
+        const ids = q === '采访 推荐' ? [2,3] : [1,41,2];
         return route.fulfill({ json: { list: [{ id: 89, url: '/clip.mov', thumbUrl:'/clip.jpg' },
-          ...ids.map(id => ({ id, url: '/qa-' + id + '.jpg', title: '活动照片 ' + id }))] } });
+          ...ids.map(id => ({ id, selectionKey: 'source-' + (id === 41 ? 1 : id), url: '/qa-' + id + '.jpg', title: '活动照片 ' + id }))] } });
       });
       await page.goto(base + '/function/wechat-composer');
       await page.getByTitle('打开「采访配图」').click();
@@ -1407,6 +1408,7 @@ async function main() {
       assert.equal(await slots.count(), 3);
       assert.equal(await slots.nth(0).getByRole('button', { name: '活动照片 1' }).getAttribute('aria-pressed'), 'true');
       assert.equal(await slots.nth(1).getByRole('button', { name: '活动照片 2' }).getAttribute('aria-pressed'), 'true');
+      assert.equal(await slots.nth(1).getByRole('button', { name: '活动照片 41' }).getAttribute('aria-pressed'), 'false');
       await slots.nth(1).getByRole('button', { name: '跳过此图' }).click();
       await dialog.getByRole('button', { name: '重试 1 个图位' }).click();
       await slots.nth(2).getByRole('button', { name: '活动照片 2' }).waitFor();
@@ -1429,6 +1431,54 @@ async function main() {
       assert.equal(await kept.locator('img').getAttribute('alt'), '海报上的“校庆”二字');
       assert.equal(await kept.locator('[data-cve-slot="caption"]').innerText(), '编辑裁切图');
 
+    },
+    async pickerSearchPages(page) {
+      const file = { id: 82, name: '采访选图', draftKind: 'layout', revision: 1,
+        doc: [{ uid: 'cover', kind: 'styled', type: 'imageCard', blockId: 'builtin-imageCard-minimal-underline',
+          src: '/api/image/test.jpg', caption: '原始图题' }] };
+      await page.route('**/api/wechat-compositions', route => route.fulfill({ json: { items: [file] } }));
+      await page.route('**/api/wechat-compositions/82', route => route.fulfill({ json: file }));
+      const queries = [];
+      let secondPageCalls = 0;
+      const photo = id => ({ id, title: '现场 ' + id, url: '/api/image/test.jpg?photo=' + id });
+      await page.route('**/api/photos/search?**', route => {
+        const request = route.request(), params = new URL(request.url()).searchParams;
+        assert.equal(request.headers()['x-mamage-unit-id'], '1');
+        assert.equal(params.get('mediaType'), 'image');
+        const page = Number(params.get('page'));
+        queries.push([params.get('q'), page]);
+        if (page === 2 && ++secondPageCalls === 1) {
+          const partial = { type: 'results', data: { list: [photo(99)] } };
+          return route.fulfill({ contentType: 'application/x-ndjson', body: JSON.stringify(partial) + '\n{"type":"error"}\n' });
+        }
+        return route.fulfill({ json: { list: (page === 1 ? [1, 2] : [2, 3]).map(photo), total: 3, hasMore: page === 1 } });
+      });
+      await page.goto(base + '/function/wechat-composer');
+      await page.getByTitle('打开「采访选图」').click();
+      await page.locator('.cve-canvas [data-cve-uid="cover"] img').click();
+      const dialog = page.getByRole('dialog', { name: '选择照片（替换当前图片）' });
+      await dialog.getByRole('tab', { name: 'AI 搜图' }).click();
+      const input = dialog.getByRole('textbox');
+      await input.fill('采访');
+      assert.deepEqual(queries, []);
+      await input.press('Enter');
+      await dialog.getByRole('button', { name: '现场 1', exact: true }).waitFor();
+      await input.fill('活动');
+      await dialog.locator('.wxc-photopick-thumb').first().waitFor({ state: 'detached' });
+      assert.deepEqual(queries, [['采访', 1]]);
+      await dialog.getByRole('button', { name: 'AI 搜图', exact: true }).click();
+      await dialog.getByRole('button', { name: '加载更多照片' }).click();
+      await dialog.getByRole('alert').waitFor();
+      assert.equal(await dialog.locator('.wxc-photopick-thumb').count(), 3);
+      await dialog.getByRole('button', { name: '重试' }).click();
+      await dialog.getByRole('button', { name: '现场 3' }).waitFor();
+      assert.deepEqual(await dialog.locator('.wxc-photopick-thumb img').evaluateAll(images => images.map(img => img.alt)), ['现场 1','现场 2','现场 3']);
+      assert.deepEqual(queries, [['采访', 1], ['活动', 1], ['活动', 2], ['活动', 2]]);
+      await dialog.screenshot({ path: path.join(screenshotDir, 'wechat-picker-search-page-two.png'), animations: 'disabled' });
+      await dialog.getByRole('button', { name: '现场 3' }).click();
+      const updated = page.locator('.cve-canvas [data-cve-uid="cover"]');
+      assert.match(await updated.locator('img').getAttribute('src'), /photo=3/);
+      assert.equal(await updated.locator('[data-cve-slot="caption"]').innerText(), '原始图题');
     },
     async favoriteKeyboardActions(page) {
       const file = {id:83, name:'收藏选材', revision:1, draftKind:'layout', doc:[{uid:'start',kind:'para',html:'编辑原稿'}]};

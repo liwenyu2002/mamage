@@ -168,3 +168,9 @@ MaMage 已有带起止时间的转写。本轮先把和编辑目标有关的原�
 Adobe Experience Manager Assets 的示例为替代文本、活动类型等字段分别配置生成条件。活动类型可限制在特定标签下，编辑先用有代表性的照片预览生成结果，再抽查低置信度样本。校园图库可以用迎新报到、会议合影、运动抓拍三种素材做对照，分别记录编辑是否保留标签、是否重写图题、是否纠正读屏描述。模型自身的置信度只能帮助安排核对顺序。[Adobe 字段级元数据实践](https://experienceleague.adobe.com/en/docs/experience-manager-cloud-service/content/assets/best-practices/brand-aware-metadata-best-practices)
 
 此次先把编辑确认后的各字段完整交给下一个环节。新闻稿预览和 Word 导出的核对使用同一张照片，检查可见图题与图片属性。推文换图时清除上一张的描述，裁切同一张照片时保留描述，编辑可在排版画布修改。以上验证覆盖本地浏览器和实际生成的文件。真实稿件中生成描述的准确率、在微信后台粘贴后能保留哪些属性，仍需分别实测。
+
+## 同一张图在多处候选中出现时
+
+Lightroom Classic 支持按拍摄时间或画面相似度把照片归成一组，浏览时可以展开。Apple 照片允许摄影者在连拍中逐张选择，并保留其余照片。这两种流程都给编辑留出了重看相邻画面的机会。[Adobe 组照说明](https://helpx.adobe.com/ca/lightroom-classic/desktop/organize-photos-in-lightroom-classic/auto-stack.html) · [Apple 连拍选片说明](https://support.apple.com/guide/photos/view-photo-bursts-pht8745d2677/mac)
+
+在 MaMage，一张图经过跨册复制会有新的照片编号。编辑同时为“致辞”和“活动现场”配图时，候选可能包含原片及其副本。候选版用已知复制来源安排默认选项，编辑仍可主动复用。两张连拍即使构图接近，也可能分别记录握手前后两个时刻。这一版保留它们各自的候选资格。若进一步引入相似画面分组，可让两名校园编辑标注“同一时刻可互换”和“必须分别保留”的样例，再比较漏选关键动作的比例和每组挑片耗时。

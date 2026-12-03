@@ -12,6 +12,12 @@ const VIDEO_MEDIA_SQL = `(p.type = 'video' OR p.type LIKE 'video/%' OR p.type LI
   OR LOWER(SUBSTRING_INDEX(SUBSTRING_INDEX(p.url, '?', 1), '#', 1)) REGEXP '${VIDEO_EXTENSION_PATTERN}')`;
 
 
+function mediaTypeWhere(mediaType) {
+  if (mediaType === 'video') return VIDEO_MEDIA_SQL;
+  if (mediaType === 'image') return `NOT ${VIDEO_MEDIA_SQL}`;
+  return null;
+}
+
 /** 取照片原始文件行（同组织范围）；photoId 为空或跨组织时返回 null */
 async function findScopedPhotoSource(db, id, orgId) {
   let sql = 'SELECT id, url, thumb_url AS thumbUrl, public_download_url AS publicDownloadUrl, playback_url AS playbackUrl,'
@@ -55,7 +61,7 @@ async function updateProjectPhotoIds(conn, projectId, photoIds) {
 }
 
 module.exports = {
-  VIDEO_MEDIA_SQL, findScopedPhotoSource,
+  VIDEO_MEDIA_SQL, mediaTypeWhere, findScopedPhotoSource,
   deletePhotosByIds,
   lockProjectPhotoIds,
   parseProjectPhotoIds, updateProjectPhotoIds,

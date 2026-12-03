@@ -24,7 +24,7 @@ async function main() {
   fs.mkdirSync(path.join(output, 'gallery-shots'), { recursive: true });
   try {
     for (const width of [1440, 390]) {
-      const context = await browser.newContext({ viewport: { width, height: 960 }, isMobile: width === 390, hasTouch: width === 390 });
+      const context = await browser.newContext({ permissions: ['clipboard-read','clipboard-write'], viewport: { width, height: 960 }, isMobile: width === 390, hasTouch: width === 390 });
       const page = await context.newPage();
       const errors = [];
       page.on('pageerror', error => errors.push(error.message));
@@ -60,6 +60,21 @@ async function main() {
         assert(Math.abs(first.y - third.y) < 2 && first.x < second.x && second.x < third.x, 'three preview images share a row');
         assert.equal((await preview.innerText()).includes('mamage-image-group'), false);
         await page.getByRole('tab', { name: '编辑', exact: true }).click();
+        const source = page.locator('details.news-source-editor');
+        if (!await source.evaluate(el => el.open)) await source.locator('summary').click();
+        await source.getByRole('button', { name: '复制 HTML', exact: true }).click();
+        await page.getByText('已复制为 HTML', { exact: true }).waitFor();
+        const copied = await page.evaluate(() => navigator.clipboard.readText());
+        const recipient = await context.newPage();
+        try {
+          await recipient.setViewportSize({ width, height: 960 });
+          await recipient.setContent('<base href="' + new URL(page.url()).origin + '/">' + copied);
+          assert.equal(await recipient.locator('img').count(), 30);
+          const figures = recipient.locator('.news-draft-image-group').first().locator('figure');
+          const [a, b, c] = await Promise.all([0, 1, 2].map(i => figures.nth(i).boundingBox()));
+          assert(Math.abs(a.y - c.y) < 2 && a.x < b.x && b.x < c.x, 'copied HTML preserves three columns without the application stylesheet');
+          assert(await recipient.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1));
+        } finally { await recipient.close(); }
         await photos.first().scrollIntoViewIfNeeded();
         await page.waitForFunction(() => [...document.querySelectorAll('.news-edit-photo img')].slice(0, 5).every(img => img.complete && img.naturalWidth > 0));
         await page.screenshot({ path: path.join(output, `gallery-shots/${width}-content-groups.png`) });

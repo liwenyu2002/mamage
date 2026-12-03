@@ -1,0 +1,52 @@
+import React from 'react';
+import { mergePhotoSearchPage, normalizeSearchPhoto, searchPhotos } from './services/photoQueryService';
+import { describeSearchFailure } from './services/searchFailure';
+
+const idle = { list: [], phase: 'idle', page: 1, loading: false, total: null, hasMore: false, search: null, error: null };
+
+// The caller memoizes the options for a submitted query and its workspace. Null suspends the search.
+export default function usePhotoSearchResults(options) {
+  const [result, setResult] = React.useState(idle);
+  const active = React.useRef(null);
+
+  const load = React.useCallback(async (related = false, page = 1, previousPages = []) => {
+    if (!options) return;
+    active.current?.abort();
+    const controller = new AbortController();
+    active.current = controller;
+    const initial = { ...idle, owner: options, list: previousPages, previousPages, related, page };
+    setResult({ ...initial, loading: true, phase: 'starting' });
+    const accept = (response, complete) => {
+      if (controller.signal.aborted) return;
+      const list = mergePhotoSearchPage(previousPages, response.list.map(normalizeSearchPhoto));
+      setResult({ ...initial, list, total: response.total ?? null, hasMore: Boolean(response.hasMore),
+        search: response.search || null, phase: complete ? 'complete' : 'receiving', loading: !complete });
+    };
+    try {
+      const response = await searchPhotos({ ...options, pageSize: 24, page, related, signal: controller.signal,
+        onProgress: event => {
+          if (controller.signal.aborted) return;
+          if (event.type === 'results') accept(event.data, false);
+          else if (event.type === 'status') setResult(old => ({ ...old, phase: event.phase, search: event.search || old.search }));
+        } });
+      accept(response, true);
+    } catch (cause) {
+      if (controller.signal.aborted) return;
+      const error = describeSearchFailure(cause);
+      setResult(old => ({ ...(error.scopeChanged ? { ...initial, list: [], previousPages: [], page: 1 } : old),
+        loading: false, phase: 'error', hasMore: false, error }));
+    }
+  }, [options]);
+
+  React.useEffect(() => {
+    if (options) void load();
+    else setResult(idle);
+    return () => active.current?.abort();
+  }, [options, load]);
+
+  const state = options && result.owner === options ? result : idle;
+  return { ...state, loading: Boolean(options) && (state === idle || state.loading),
+    refresh: () => load(state.related), setRelated: value => load(value),
+    retry: () => load(state.related, state.page, state.previousPages),
+    loadMore: () => { if (!state.loading && state.hasMore) void load(state.related, state.page + 1, state.list); } };
+}

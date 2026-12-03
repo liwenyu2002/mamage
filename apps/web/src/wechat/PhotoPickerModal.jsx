@@ -1,8 +1,9 @@
 import React from 'react';
-import { Modal, Toast } from '../ui';
+import { Button, Modal } from '../ui';
 import AlbumPanel from './AlbumPanel';
 import { pickerPhoto } from './pickerPhoto';
-import { searchPhotos } from '../services/photoQueryService';
+import usePhotoSearchResults from '../usePhotoSearchResults';
+import SearchFeedback, { SearchEmpty, SearchFailure } from '../SearchFeedback';
 
 // 三源选图弹窗：中转站 / 相册 / AI 搜图。
 // 修"换图死路"：原来只有中转站一个源，而编辑器内没有入站入口；现在相册浏览与
@@ -36,51 +37,46 @@ function PhotoGrid({ items, onPick, emptyText }) {
 
 function AiSearchTab({ onPick, headers }) {
   const [q, setQ] = React.useState('');
-  const [items, setItems] = React.useState([]);
-  const [hint, setHint] = React.useState('');
-  const [busy, setBusy] = React.useState(false);
-  const [searched, setSearched] = React.useState(false);
-
-  const active = React.useRef(null);
-  React.useEffect(() => () => active.current?.abort(), [headers]);
-
-  const run = React.useCallback(() => {
+  const [submitted, setSubmitted] = React.useState('');
+  const options = React.useMemo(() => submitted ? { q: submitted, headers, mediaType: 'image' } : null, [submitted, headers]);
+  const search = usePhotoSearchResults(options);
+  const items = React.useMemo(() => search.list.map(photo => pickerPhoto(photo)).filter(Boolean), [search.list]);
+  const submit = event => {
+    event.preventDefault();
     const query = q.trim();
-    if (!query) { Toast.warning('输入描述，如：讲台演讲 特写 推荐'); return; }
-    active.current?.abort();
-    const controller = new AbortController();
-    active.current = controller;
-    setItems([]);
-    setBusy(true);
-    setHint('');
-    searchPhotos({ q: query, pageSize: 24, headers, signal: controller.signal })
-      .then(result => {
-        if (controller.signal.aborted) return;
-        setItems((result.list || []).map(photo => pickerPhoto(photo)).filter(Boolean));
-        setHint(result.search?.relaxedHint || '');
-      })
-      .catch(error => { if (!controller.signal.aborted) setHint(error.message || '搜索失败，请重试'); })
-      .finally(() => { if (!controller.signal.aborted) { setBusy(false); setSearched(true); } });
-  }, [q, headers]);
+    if (!query) return;
+    if (query === submitted) search.setRelated(false);
+    else setSubmitted(query);
+  };
 
   return (
     <div>
-      <div className="ppk-search-row">
+      <form className="ppk-search-row" onSubmit={submit}>
         <input
           className="ppk-search-input"
           value={q}
-          onChange={(e) => setQ(e.target.value)}
-          onKeyDown={(e) => { if (e.key === 'Enter') run(); }}
-          placeholder="自然语言搜全库：如「王婧琦 讲台 特写」或「颁奖 合影 推荐」"
+          onChange={event => {
+            const value = event.target.value;
+            setQ(value);
+            if (submitted && value.trim() !== submitted) setSubmitted('');
+          }}
+          onKeyDown={event => { if (event.key === 'Enter' && event.nativeEvent.isComposing) event.preventDefault(); }}
+          aria-label="描述要查找的照片"
+          placeholder="如「颁奖合影」或「讲台上的演讲特写」"
         />
-        <button type="button" className="ppk-search-btn" disabled={busy} onClick={run}>
-          {busy ? '搜索中…' : 'AI 搜图'}
+        <button type="submit" className="ppk-search-btn" disabled={!q.trim() || search.loading}>
+          {search.loading ? '搜索中…' : 'AI 搜图'}
         </button>
-      </div>
-      {hint ? <div className="ppk-hint">{hint}</div> : null}
-      {busy && !items.length ? <div className="ppk-empty">AI 正在理解并检索照片…</div> : null}
-      {!busy && searched && !hint && !items.length ? <div className="ppk-empty">没有匹配的照片，换个说法试试（如加「推荐」、去「特写」）</div> : null}
-      {items.length > 0 && <PhotoGrid items={items} onPick={onPick} />}
+      </form>
+      {submitted && <>
+        <SearchFeedback search={search.search} loading={search.loading} phase={search.phase} found={items.length}
+          displayedTotal={search.total} onRefresh={search.refresh}
+          onRelated={() => search.setRelated(true)} onStrict={() => search.setRelated(false)} />
+        <SearchFailure error={search.error} onRetry={search.retry} />
+        {!search.loading && !search.error && !items.length && <SearchEmpty search={search.search} />}
+        {items.length > 0 && <PhotoGrid items={items} onPick={onPick} />}
+        {search.hasMore && <Button disabled={search.loading} onClick={search.loadMore}>加载更多照片</Button>}
+      </>}
     </div>
   );
 }

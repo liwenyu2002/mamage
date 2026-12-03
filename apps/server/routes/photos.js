@@ -537,8 +537,8 @@ router.get('/', requirePermission('photos.view'), async (req, res) => {
       params.push(workspace.userId);
     }
 
-    if (req.query.mediaType === 'video') conds.push(photosDao.VIDEO_MEDIA_SQL);
-    if (req.query.mediaType === 'image') conds.push(`NOT ${photosDao.VIDEO_MEDIA_SQL}`);
+    const mediaCondition = photosDao.mediaTypeWhere(req.query.mediaType);
+    if (mediaCondition) conds.push(mediaCondition);
     if (paged && cursor) { conds.push('p.id < ?'); params.push(cursor); }
     if (type) {
       conds.push('p.type = ?');
@@ -721,6 +721,10 @@ router.get('/search', async (req, res) => {
       return res.status(401).json({ error: 'Missing Authorization Bearer token' });
     }
 
+    const mediaType = req.query.mediaType;
+    if (mediaType !== undefined && !photosDao.mediaTypeWhere(mediaType)) {
+      return res.status(400).json({ error: 'invalid mediaType' });
+    }
     const hasProjectIdParam = req.query.projectId !== undefined && req.query.projectId !== null && String(req.query.projectId).trim() !== '';
     let projectId = null;
     if (hasProjectIdParam) {
@@ -748,6 +752,7 @@ router.get('/search', async (req, res) => {
       await stream.send({ type: 'status', phase: 'starting' });
     }
     const result = await runPhotoSearch({
+      mediaType,
       q: req.query.q || '',
       page: req.query.page,
       pageSize: req.query.pageSize,

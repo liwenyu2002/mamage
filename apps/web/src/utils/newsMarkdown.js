@@ -7,14 +7,18 @@ export function parseNewsMarkdown(value, options = {}) {
   return marked.parse(String(value || ''), { gfm: true, mangle: false, headerIds: false, ...options });
 }
 
-export function sanitizeArticleHtml(dirty) {
+export function sanitizeArticleBody(dirty) {
   try {
     return DOMPurify.sanitize(String(dirty || ''), {
       FORBID_TAGS: ['style', 'form', 'input', 'iframe', 'object', 'embed', 'script'],
-      FORBID_ATTR: ['style']
+      FORBID_ATTR: ['style'], RETURN_DOM: true
     });
   } catch (e) {
     console.error('sanitizeHtml error', e);
-    return '';
+    return null;
   }
+}
+
+export function sanitizeArticleHtml(dirty) {
+  return sanitizeArticleBody(dirty)?.innerHTML || '';
 }

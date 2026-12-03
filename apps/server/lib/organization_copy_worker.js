@@ -1,3 +1,4 @@
+const { photoCopyOrigin } = require('./photo_copy_origin');
 const path = require('path');
 const { pool } = require('../db');
 const cosStorage = require('./cos_storage');
@@ -217,8 +218,8 @@ async function commitCopy(job, share, photos, manifest, createdEdits, commitStat
             playback_url, title, tags, ai_status, ai_error, ai_score, ai_quality,
             ai_started_at, ai_finished_at, type, capture_time, photographer_id,
             description, detailed_description, ocr_text, adjustments, organization_id, unit_id, source_attribution, original_filename,
-            description_source, tags_source)
-         VALUES (UUID(), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            description_source, tags_source, copy_origin_id)
+         VALUES (UUID(), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         [projectId, sectionId, media.url, media.thumb_url || null,
           media.public_download_url || null, media.playback_url || null,
           photo.title, photo.tags ? JSON.stringify(parseJson(photo.tags)) : null,
@@ -230,7 +231,7 @@ async function commitCopy(job, share, photos, manifest, createdEdits, commitStat
           photo.photographer_id, photo.description, photo.detailed_description || null, photo.ocr_text,
           photo.adjustments ? JSON.stringify(copiedAdjustments(photo)) : null,
           job.organization_id, job.target_unit_id, JSON.stringify(attribution), photo.original_filename || null,
-          photo.description_source || null, photo.tags_source || null]
+          photo.description_source || null, photo.tags_source || null, photoCopyOrigin(photo)]
       );
       newPhotoIds.push(inserted.insertId);
       await conn.query(

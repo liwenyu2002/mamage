@@ -1,3 +1,4 @@
+const { getMediaKind } = require('./editor_shared/mediaKind.mjs');
 const { randomUUID } = require('node:crypto');
 const { enqueueLocalSimilarity, similarityPendingFor } = require('./image_similarity_jobs');
 const { getBakedEdit, rawAdjustments } = require('./photo_tone/artifacts.cjs');
@@ -36,7 +37,7 @@ async function copyPhotoAnalysis(conn, entries, projectId, orgId) {
     const faces = await copyUsablePhotoFaces(conn, { sourcePhotoId: source.id, photoId, projectId, orgId });
     const embeddings = await copyImageEmbeddings(conn, source.id, photoId);
     const tasks = pending.get(source.id) || new Set();
-    const isVideo = source.type === 'video';
+    const isVideo = getMediaKind(source) === 'video';
     const needsTags = tasks.has('semantic') || copiedAiStatus(source.ai_status) === 'pending';
     const thumbRel = media.thumb_url || media.url;
     const semantic = isVideo ? { id: photoId, isVideo: true, priority: 'low' } : { id: photoId, relPath: thumbRel };

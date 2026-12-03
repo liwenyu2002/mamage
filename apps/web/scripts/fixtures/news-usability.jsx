@@ -99,6 +99,12 @@ window.fetch = async (url, options = {}) => {
     return json({ ...photo, url: photo.url + '&fresh=1', description: '编辑刚核实的活动现场画面', descriptionSource: 'editor',
       tags: ['活动'], tagsSource: 'ai' });
   }
+  if (pathname === '/api/photos/search') {
+    if (target.searchParams.get('mediaType') !== 'image') return json({}, 400);
+    const page = Number(target.searchParams.get('page')), size = Number(target.searchParams.get('pageSize'));
+    const images = photos.filter(photo => photo.type !== 'video');
+    return json({ list: images.slice((page - 1) * size, page * size), total: images.length, hasMore: page * size < images.length });
+  }
   if (pathname === '/api/photos') {
     const cursor = target.searchParams.get('cursor'), limit = Number(target.searchParams.get('limit'));
     if (target.searchParams.get('mediaType') !== 'image' || cursor === null || !limit) return json({}, 400);

@@ -509,6 +509,16 @@ async function main() {
     assert.equal(lastVideos.nextCursor, null);
     assert.equal((await transfer([fileOnly], local, 'copy', 400)).error, 'ALBUM_TRANSFER_PHOTOS_ONLY');
     assert.equal((await transfer([withPlayback], local, 'move', 400)).error, 'ALBUM_TRANSFER_PHOTOS_ONLY');
+    const searchUrl = '/search?projectId=' + videosAlbum + '&mediaType=image&sort=newest&pageSize=7';
+    const searchFirst = await request(searchUrl);
+    const searchNext = await request(searchUrl + '&page=2');
+    assert.deepEqual([...searchFirst.list, ...searchNext.list].map(row => row.id), stills.toReversed());
+    assert.deepEqual([searchFirst.total, searchFirst.hasMore, searchNext.total, searchNext.hasMore], [12, true, 12, false]);
+    assert.equal((await request(searchUrl + '&q=' + encodeURIComponent('只看视频'))).total, 0);
+    const videosFound = await request('/search?projectId=' + videosAlbum + '&mediaType=video');
+    assert.equal(videosFound.total, 4);
+    assert.ok(videosFound.list.every(row => row.mediaType === 'video'));
+    await request('/search?mediaType=other', { status: 400 });
     const imagesUrl = '/?projectId=' + videosAlbum + '&mediaType=image&limit=7&cursor=';
     const firstImages = await request(imagesUrl);
     assert.deepEqual(firstImages.list.map(row => row.id), stills.toReversed().slice(0, 7));
@@ -516,6 +526,25 @@ async function main() {
     const lastImages = await request(imagesUrl + firstImages.nextCursor);
     assert.deepEqual(lastImages.list.map(row => row.id), stills.toReversed().slice(7));
     assert.equal(lastImages.hasMore, false);
+    const sourceId = stills[2];
+    const getKey = async (albumId, id) => {
+      const found = await request('/search?mediaType=image&pageSize=200&projectId=' + albumId);
+      const item = found.list.find(row => row.id === id);
+      assert.ok(item?.selectionKey);
+      assert.equal(Object.hasOwn(item, 'copy_origin_id'), false);
+      return item.selectionKey;
+    };
+    const sourceKey = await getKey(videosAlbum, sourceId);
+    assert.notEqual(await getKey(videosAlbum, stills[1]), sourceKey);
+    const firstCopyId = (await transfer([sourceId], local, 'copy')).photoIds[0];
+    assert.equal((await readPhoto(firstCopyId)).copy_origin_id, sourceId);
+    assert.equal(await getKey(local, firstCopyId), sourceKey);
+    await pool.query('UPDATE photos SET copy_origin_id=NULL WHERE id=?', [firstCopyId]);
+    assert.equal(await getKey(local, firstCopyId), sourceKey, 'historical same-unit object keys identify the direct source');
+    const nextCopyId = (await transfer([firstCopyId], shared, 'copy')).photoIds[0];
+    assert.equal((await readPhoto(nextCopyId)).copy_origin_id, sourceId);
+    assert.equal(await getKey(shared, nextCopyId), sourceKey);
+    assert.equal(await getKey(shared, copied.photoIds[1]), await getKey(local, secondPhoto));
     const dated = [await makeAlbum('Calendar A'), await makeAlbum('Calendar B')];
     await pool.query("UPDATE projects SET event_date='2024-02-29', created_at='2024-01-01' WHERE id IN (?)", [dated]);
     for (const [index, expected] of dated.toReversed().entries()) {

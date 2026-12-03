@@ -131,7 +131,7 @@ async function main() {
       process.env.MAMAGE_DISTRIBUTED_RUNTIME = '1';
       await conn.beginTransaction();
       await require('../lib/photo_copy_metadata').copyPhotoAnalysis(conn, [{
-        source: { id: ids.sourceVideo, type: 'video', ai_status: 'running' }, photoId: copiedVideo.id, media: copiedVideo,
+        source: { id: ids.sourceVideo, type: 'normal', url: '/uploads/archive.MOV', ai_status: 'running' }, photoId: copiedVideo.id, media: copiedVideo,
       }], ids.copiedProject, ids.org);
       const [tasks] = await conn.query('SELECT kind, priority, payload FROM runtime_tasks WHERE dedupe_key=?', [String(copiedVideo.id)]);
       assert.deepEqual(tasks, [{ kind: 'semantic', priority: 100, payload: semanticJobs[0] }]);
@@ -159,6 +159,7 @@ async function main() {
     assert.equal(photoOrigin.sourceOrganizationName, 'Copy test');
     assert.equal(photoOrigin.sourceUnitName, 'source');
     assert.equal(photoOrigin.shareId, ids.share);
+    assert.equal(photos[0].copy_origin_id, photoOrigin.sourcePhotoId);
     const [[copiedProject]] = await pool.query(
       `SELECT name, meta, DATE_FORMAT(event_date, '%Y-%m-%d') AS eventDate FROM projects WHERE id = ?`,
       [ids.copiedProject]);

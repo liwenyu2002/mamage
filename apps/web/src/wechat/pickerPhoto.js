@@ -9,6 +9,7 @@ export function pickerPhoto(raw, album) {
   const url = resolveAssetUrl(original) || thumbUrl;
   if (id == null || id === '' || !url) return null;
   return { id: String(id), url, fullUrl: url, thumbUrl: thumbUrl || url, aiScore: raw.aiScore ?? null,
+    ...(raw.selectionKey ? { selectionKey: raw.selectionKey } : {}),
     ...(typeof raw.altText === 'string' ? { altText: raw.altText } : {}),
     description: raw.description || raw.title || raw.projectTitle || '',
     projectId: String(raw.projectId ?? album?.id ?? ''), projectTitle: raw.projectName || raw.projectTitle || album?.name || '' };

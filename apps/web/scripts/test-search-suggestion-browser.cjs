@@ -4,7 +4,7 @@ const { createRequire } = require('node:module');
 const { chromium } = createRequire(path.resolve(__dirname, '../../server/package.json'))('playwright');
 const { userAccessProfile } = require('../../server/lib/access_policy');
 const dist = path.resolve(process.env.MAMAGE_SEARCH_QA_DIST || path.join(__dirname, '../dist'));
-const suggestions = ['拿话筒的邹欣', '刘铁岩单人照', '举奖杯的人', '王婧琦的单人照', '穿白衣服的人', '多人合影'];
+const suggestions = ['拿话筒的人', '迎新活动', '举奖杯的人', '颁奖合影', '穿白衣服的人', '多人合影'];
 const suggestionKey = 'mamage-search-suggestion:v1';
 
 async function main() {
@@ -51,9 +51,17 @@ async function main() {
         const page = await context.newPage(); page.on('pageerror', error => errors.push(error.message));
         await page.goto(base);
         const input = page.locator('.mamage-nav-search-input');
+        const focusSearch = async () => {
+          await input.focus();
+          if (width < 600) await page.locator('.mamage-nav-search-input:not([placeholder="搜索"])').waitFor();
+        };
+        await page.locator('.album-desktop').waitFor();
+        await focusSearch();
         const firstSuggestion = (await input.getAttribute('placeholder')).replace('试试：', '');
         assert.ok(suggestions.includes(firstSuggestion));
         await page.reload();
+        await page.locator('.album-desktop').waitFor();
+        await focusSearch();
         const suggestion = (await input.getAttribute('placeholder')).replace('试试：', '');
         assert.ok(suggestions.includes(suggestion));
         assert.notEqual(suggestion, firstSuggestion, 'refresh must not repeat the previous suggestion');
@@ -66,6 +74,7 @@ async function main() {
           const sent = new URL((await request).url()).searchParams;
           assert.equal(sent.get('q'), query.trim() || suggestion);
           assert.equal(await input.inputValue(), query.trim() || suggestion);
+          await focusSearch();
           assert.equal(await input.getAttribute('placeholder'), `试试：${suggestion}`, 'ordinary rerenders must not change the suggestion');
         }
         await page.locator('.mamage-nav-search-field').getByRole('button', { name: '清空搜索', exact: true }).click();
@@ -78,7 +87,9 @@ async function main() {
         for (const [index, expected] of suggestions.entries()) {
           await page.evaluate(({ key, random }) => { sessionStorage.removeItem(key); sessionStorage.setItem('qa-suggestion-random', String(random)); },
             { key: suggestionKey, random: (index + 0.5) / suggestions.length });
-          await page.reload();
+          await page.goto(base);
+          await page.locator('.album-desktop').waitFor();
+          await focusSearch();
           assert.equal(await input.getAttribute('placeholder'), `试试：${expected}`);
           const request = page.waitForRequest(req => new URL(req.url()).pathname === '/api/photos/search');
           await input.press('Enter');
@@ -86,7 +97,7 @@ async function main() {
         }
         for (const [url, placeholder] of [['/?folder=fixture', '在「测试文件夹」内搜索'], ['/?projectId=84', '在当前相册内搜索']]) {
           await page.goto(base + url);
-          await page.locator('.mamage-nav-search-input').waitFor();
+          await focusSearch();
           await page.waitForFunction(expected => document.querySelector('.mamage-nav-search-input')?.placeholder === expected, placeholder);
           const count = searches.length;
           await input.press('Enter');

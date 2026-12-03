@@ -50,7 +50,7 @@ export default function AlbumPanel({ headers, onInsertPhoto, onToggleFavorite, f
   const query = photoQuery.trim();
   const loadPhotos = React.useCallback(async (page, signal, cursor) => {
     const response = query
-      ? await searchPhotos({ q: query, projectId: currentAlbum.id, page, pageSize: PHOTO_PAGE_SIZE, signal, headers })
+      ? await searchPhotos({ q: query, projectId: currentAlbum.id, mediaType: 'image', page, pageSize: PHOTO_PAGE_SIZE, signal, headers })
       : await fetchAlbumMediaPage(currentAlbum.id, { mediaType: 'image', limit: PHOTO_PAGE_SIZE, cursor, signal, headers });
     return { ...response, list: response.list.map(photo => pickerPhoto(photo, currentAlbum)).filter(Boolean) };
   }, [currentAlbum, query, headers]);
