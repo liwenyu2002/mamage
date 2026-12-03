@@ -147,6 +147,7 @@ const artifacts = process.env.MAMAGE_FOLDER_SHARE_QA_DIR;
           const failed = workspace.getByRole('alert').filter({hasText:'相册分享记录加载失败'});
           await failed.waitFor();
           assert.equal(await workspace.getByText('暂无收到的分享').count(), 0);
+          if (artifacts) await workspace.screenshot({path:path.join(artifacts,'partial-share-inbox.png')});
           assert.equal(unrelatedRequests.length, 0, 'Opening the inbox must only load received shares');
           await page.unroute(receivedAlbums);
           await failed.getByRole('button', {name:'重试'}).click();
