@@ -13,7 +13,8 @@ const DEFAULT_DASHSCOPE_BASE_URL = 'https://dashscope.aliyuncs.com/compatible-mo
 const DEFAULT_OLLAMA_BASE_URL = 'http://127.0.0.1:11434';
 const DEFAULT_OLLAMA_MODEL = 'qwen2.5vl:3b';
 
-const QUALITY_TAGS = new Set(['AI rejected', 'AI medium', 'AI recommended']);
+const { AI_QUALITY_TAGS } = require('../../lib/editor_shared/photoQuality.mjs');
+const QUALITY_TAGS = new Set(AI_QUALITY_TAGS);
 const STANDARD_TAGS = [
   '特写', '近景', '中景', '全景', '远景',
   '长焦', '标准焦段', '超广角',

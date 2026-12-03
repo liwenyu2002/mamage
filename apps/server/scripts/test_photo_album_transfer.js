@@ -33,6 +33,7 @@ const readPhoto = async id => (await pool.query('SELECT * FROM photos WHERE id =
 const albumRows = async id => (await pool.query('SELECT photo_ids FROM projects WHERE id = ?', [id]))[0][0].photo_ids;
 
 async function main() {
+  await require('./test_photo_quality_policy').verifyPhotoQualitySql(pool);
   const objects = new Map();
   let failCopy = () => false;
   let onCopy = null;
@@ -224,6 +225,12 @@ async function main() {
     assert.ok(!(await scopedSearch('排除人工推荐')).list.some(photo => Number(photo.id) === first));
     assert.ok(!(await scopedSearch('AI 推荐')).list.some(photo => Number(photo.id) === first));
     assert.ok((await scopedSearch('AI 中等')).list.some(photo => Number(photo.id) === first));
+    await pool.query("UPDATE photos SET ai_quality=JSON_REMOVE(ai_quality, '$.tier'), tags=JSON_QUOTE(?) WHERE id=?",
+      ['校园活动，AI rejected；推荐', first]);
+    assert.ok((await scopedSearch('AI 不推荐')).list.some(photo => Number(photo.id) === first),
+      'Search reads the same legacy defect tag as the album badge, even on a high-scoring photo');
+    assert.ok(!(await scopedSearch('AI 推荐')).list.some(photo => Number(photo.id) === first));
+    await pool.query("UPDATE photos SET ai_quality=JSON_SET(ai_quality, '$.tier', 'medium') WHERE id=?", [first]);
     const onlyMine = await scopedSearch('人工推荐', { ownPhotosOnly: true, userId: limited });
     assert.deepEqual(onlyMine.list, []);
     await request('/'+first,{method:'PATCH',data:{tags:[],recommend:true},status:400});

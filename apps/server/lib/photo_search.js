@@ -11,7 +11,7 @@ const { usableFaceSql } = require('./face_result_policy');
 const { splitEditorPickQuery, resolveSearchIntent, equivalents, canResolvePhotoSearchLocally } = require('./photo_search_intent');
 const { compileVisualConditions } = require('./person_visual_evidence');
 const { visualSearchEnabled, reviewCandidates } = require('./search_visual_index');
-const { qualityFilterSql } = require('./photo_quality_policy');
+const { qualityFilter } = require('./photo_quality_policy');
 
 const MAX_PAGE_SIZE = 200;
 const MAX_QUERY_LEN = 160;
@@ -405,7 +405,11 @@ async function searchPhotos(options = {}) {
     where.push(`(${pick.sql}) = ?`);
     whereParams.push(...pick.params, editorPick === 'include' ? 1 : 0);
   }
-  if (['recommended', 'medium', 'rejected'].includes(plan.quality)) where.push(qualityFilterSql(plan.quality));
+  if (['recommended', 'medium', 'rejected'].includes(plan.quality)) {
+    const quality = qualityFilter(plan.quality);
+    where.push(quality.sql);
+    whereParams.push(...quality.params);
+  }
   if (plan.dateFrom) {
     where.push('COALESCE(p.capture_time, DATE(p.created_at)) >= ?');
     whereParams.push(plan.dateFrom);

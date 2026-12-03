@@ -1,6 +1,7 @@
 import { readPhotoTags } from './photoTags';
 
-export const AI_QUALITY_TAGS = ['AI rejected', 'AI recommended', 'AI medium'];
+import { photoQualityTier } from '../../../server/lib/editor_shared/photoQuality.mjs';
+export { AI_QUALITY_TAGS } from '../../../server/lib/editor_shared/photoQuality.mjs';
 
 export function getPhotoAiScore(photo) {
   const value = photo?.aiScore ?? photo?.ai_score;
@@ -17,15 +18,7 @@ export function getPhotoAiQuality(photo) {
 }
 
 export function getPhotoAiLabel(photo, tags = readPhotoTags(photo?.tags)) {
-  const tier = getPhotoAiQuality(photo)?.tier;
-  if (['rejected', 'recommended', 'medium'].includes(tier)) return tier;
-  if (tags.includes('AI rejected') || tags.includes('不推荐')) return 'rejected';
-  if (tags.includes('AI recommended')) return 'recommended';
-  if (tags.includes('AI medium') || tags.includes('中等')) return 'medium';
-  const score = getPhotoAiScore(photo);
-  if (score === null) return null;
-  if (score <= 40) return 'rejected';
-  return score >= 75 ? 'recommended' : 'medium';
+  return photoQualityTier(getPhotoAiQuality(photo)?.tier, tags, getPhotoAiScore(photo));
 }
 
 export function rankSimilarPhotos(group, photos) {

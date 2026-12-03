@@ -5,7 +5,8 @@
 // 综合分与三档映射全部在这里用固定权重计算，模型不做算术。
 
 const sharp = require('sharp');
-const { REJECT_MAX, RECOMMEND_MIN, FATAL_SCORE_CAP } = require('../../lib/photo_quality_policy');
+const { scoreTier } = require('../../lib/editor_shared/photoQuality.mjs');
+const FATAL_SCORE_CAP = 45;
 
 const ANALYSIS_MAX_EDGE = 1280; // 分析用图最长边（技术指标与模型输入共用同一份）
 
@@ -160,13 +161,11 @@ function composeQuality(tech, modelQuality) {
   if (fatal.length) score100 = Math.min(score100, FATAL_SCORE_CAP);
   score100 = Math.max(0, Math.min(100, score100));
 
-  let tier = 'medium';
-  if (fatal.length || score100 <= REJECT_MAX) tier = 'rejected';
-  else if (score100 >= RECOMMEND_MIN) tier = 'recommended';
+  const tier = fatal.length ? 'rejected' : scoreTier(score100);
 
   let reason = String((modelQuality && modelQuality.reason) || '').replace(/\s+/g, ' ').trim().slice(0, 60) || null;
   if (!reason && flags.length) reason = `存在问题：${flags.join('、')}`;
-  if (!reason && score100 >= 75) reason = '画质与构图俱佳，适合优先选用';
+  if (!reason && tier === 'recommended') reason = '画质与构图俱佳，适合优先选用';
 
   return {
     score: score100,

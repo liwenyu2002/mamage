@@ -54,7 +54,8 @@ test('quality search uses mutually exclusive stored-label buckets with the same 
     assert.ok(count);
     assert.doesNotMatch(count.sql, /ai_score\s*(?:>=|<)\s*55/,
       '41-54 point medium photos must not also match rejected search');
-    assert.match(count.sql, /CASE[\s\S]+END = '(?:medium|rejected|recommended)'/);
+    assert.match(count.sql, /CASE[\s\S]+END = \?/);
+    assert.ok(count.params.includes(quality));
   }
 });
 

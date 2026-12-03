@@ -9,7 +9,7 @@ function readPhotoTags(value, fallback = []) {
     if (typeof decoded !== 'string') return fallback;
     value = decoded;
   } catch { /* Plain text from an older import. */ }
-  return value.split(/[,，;；]/).map(tag => tag.trim()).filter(Boolean);
+  return value.split(/[,，;；\r\n]/).map(tag => tag.trim()).filter(Boolean);
 }
 
 // Calls supply a trusted table alias and bind the tag and its delimited-text pattern.
@@ -22,7 +22,7 @@ function exactPhotoTag(alias, tag) {
             CASE WHEN JSON_VALID(${text}) THEN COALESCE(JSON_CONTAINS(${text}, JSON_QUOTE(?)), 0)
                  ELSE ${text} REGEXP ? END
           ELSE COALESCE(JSON_CONTAINS(${column}, JSON_QUOTE(?)), 0) END`,
-    params: [tag, `(^|[,，;；])[[:space:]]*${escaped}[[:space:]]*($|[,，;；])`, tag],
+    params: [tag, `(^|[,，;；\r\n])[[:space:]]*${escaped}[[:space:]]*($|[,，;；\r\n])`, tag],
   };
 }
 
