@@ -119,3 +119,14 @@ test('deadline cancels the upstream request and a failed response never leaks pr
   const failed = await interpretPhotoSearch('模型失败的校园活动');
   assert.equal(failed.fallbackReason, 'model_failed');
 });
+
+test('valid JSON with the wrong shape falls back and does not populate the search cache', async () => {
+  const query = '舞台上正在排练节目';
+  responder = async () => response([{mustTerms:['错误条件']}]);
+  const invalid = await interpretPhotoSearch(query);
+  assert.equal(invalid.fallbackReason, 'model_failed');
+  responder = async () => response({mustTerms:['排练']});
+  const repaired = await interpretPhotoSearch(query);
+  assert.equal(repaired.aiUsed, true);
+  assert.equal(repaired.cached, false);
+});

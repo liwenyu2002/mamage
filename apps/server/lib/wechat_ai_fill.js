@@ -1,26 +1,13 @@
 // 推文模板 AI 填充：把"结构化模板的占位符清单 + 用户简报"交给文本模型，
 // 返回 { title, digest, values } 严格 JSON，前端据此把 {{占位符}} 替换成成稿文案。
 // 模型配置与搜索解析同源（AI_TEXT_API_KEY / AI_TEXT_BASE_URL，分销商优先）。
-const OpenAI = require('openai').default || require('openai');
+const { textModelConfig, requestTextObject } = require('./structured_text_model');
 
 const REQUEST_TIMEOUT_MS = Math.max(5000, Number(process.env.WECHAT_AI_FILL_TIMEOUT_MS || 45000));
 const MAX_SLOTS = 24;
 
-function getClientConfig() {
-  const apiKey = process.env.AI_TEXT_API_KEY || process.env.OPENAI_API_KEY || '';
-  const baseURL = process.env.AI_TEXT_BASE_URL || process.env.DASHSCOPE_BASE_URL || undefined;
-  const model = process.env.WECHAT_AI_FILL_MODEL || process.env.AI_TEXT_MODEL || 'deepseek-chat';
-  return { apiKey, baseURL, model };
-}
-
-function parseJsonObject(content) {
-  const text = String(content || '').trim();
-  if (!text) return null;
-  try { return JSON.parse(text); } catch (e) { /* continue */ }
-  const start = text.indexOf('{');
-  const end = text.lastIndexOf('}');
-  if (start < 0 || end <= start) return null;
-  try { return JSON.parse(text.slice(start, end + 1)); } catch (e) { return null; }
+function modelText(value) {
+  return typeof value === 'string' || Number.isFinite(value) ? String(value) : '';
 }
 
 /**
@@ -29,7 +16,7 @@ function parseJsonObject(content) {
  * @param {object} [opts] { titleHint }
  */
 async function aiFillArticleTemplate(slots, brief, opts = {}) {
-  const cfg = getClientConfig();
+  const cfg = textModelConfig(process.env.WECHAT_AI_FILL_MODEL);
   if (!cfg.apiKey) {
     const err = new Error('AI_TEXT_API_KEY_NOT_CONFIGURED');
     err.status = 503;
@@ -45,7 +32,6 @@ async function aiFillArticleTemplate(slots, brief, opts = {}) {
     throw err;
   }
 
-  const client = cfg.baseURL ? new OpenAI({ apiKey: cfg.apiKey, baseURL: cfg.baseURL }) : new OpenAI({ apiKey: cfg.apiKey });
   const system = [
     '你是高校公众号的资深推文创作者。用户给出一篇推文模板的占位符清单（带编号）和活动简报，你负责为每个占位符撰写成稿文案。',
     '只输出一个 JSON 对象，不要解释，不要 markdown 代码块。结构固定为：',
@@ -66,47 +52,33 @@ async function aiFillArticleTemplate(slots, brief, opts = {}) {
     ...safeSlots.map((s, i) => `${i + 1}. ${s.label}${s.key !== s.label ? `（${s.key}）` : ''}${s.hint ? ` | 补充说明: ${s.hint}` : ''}`),
   ].filter(Boolean).join('\n');
 
-  const response = await Promise.race([
-    client.chat.completions.create({
-      model: cfg.model,
-      messages: [
-        { role: 'system', content: system },
-        { role: 'user', content: user },
-      ],
-      temperature: 0.6,
-      max_tokens: 2200,
-    }),
-    new Promise((_, reject) => setTimeout(() => { const e = new Error('AI_FILL_TIMEOUT'); e.status = 504; reject(e); }, REQUEST_TIMEOUT_MS)),
-  ]);
-
-  const parsed = parseJsonObject(response && response.choices && response.choices[0] && response.choices[0].message
-    ? response.choices[0].message.content
-    : '');
-  if (!parsed || typeof parsed !== 'object' || !parsed.values) {
-    const err = new Error('AI_FILL_INVALID_JSON');
-    err.status = 502;
-    throw err;
-  }
+  const parsed = await requestTextObject(cfg, {
+    messages: [
+      { role: 'system', content: system },
+      { role: 'user', content: user },
+    ],
+    temperature: 0.6,
+    max_tokens: 2200,
+  }, { timeout: REQUEST_TIMEOUT_MS, timeoutCode: 'AI_FILL_TIMEOUT' });
 
   // 数组按下标对齐（首选）；对象按键名精确/宽松匹配兜底（历史格式/模型自由发挥）
   const normKey = (k) => String(k || '').replace(/[\s：:]/g, '').toLowerCase();
   const keyMap = new Map(safeSlots.map((s) => [normKey(s.key), s.key]));
-  const values = {};
-  if (Array.isArray(parsed.values)) {
-    safeSlots.forEach((s, i) => {
-      const v = parsed.values[i];
-      if (v != null && String(v).trim()) values[s.key] = String(v);
-    });
-  } else if (parsed.values && typeof parsed.values === 'object') {
-    for (const [rk, rv] of Object.entries(parsed.values)) {
-      const key = keyMap.get(normKey(rk));
-      if (key && rv != null && String(rv).trim() && values[key] == null) values[key] = String(rv);
-    }
+  const values = new Map();
+  const positional = Array.isArray(parsed?.values);
+  const entries = positional
+    ? safeSlots.map((slot, i) => [slot.key, parsed.values[i]])
+    : Object.entries(parsed?.values && typeof parsed.values === 'object' ? parsed.values : {})
+      .map(([rawKey, value]) => [keyMap.get(normKey(rawKey)), value]);
+  for (const [key, value] of entries) {
+    const text = modelText(value);
+    if (key && text.trim() && (positional || !values.has(key))) values.set(key, text);
   }
+  if (!values.size) throw Object.assign(new Error('AI_FILL_INVALID_JSON'), { status: 502 });
   return {
-    title: parsed.title ? String(parsed.title).slice(0, 64) : null,
-    digest: parsed.digest ? String(parsed.digest).slice(0, 120) : null,
-    values,
+    title: modelText(parsed.title).slice(0, 64) || null,
+    digest: modelText(parsed.digest).slice(0, 120) || null,
+    values: Object.fromEntries(values),
     model: cfg.model,
   };
 }

@@ -1,4 +1,4 @@
-const { OpenAI } = require('openai');
+const { textModelConfig, requestTextObject } = require('./structured_text_model');
 
 const CACHE_TTL_MS = Math.max(60 * 1000, Number(process.env.AI_SEARCH_CACHE_TTL_MS || 10 * 60 * 1000));
 const CACHE_MAX = Math.max(20, Number(process.env.AI_SEARCH_CACHE_MAX || 300));
@@ -212,25 +212,6 @@ function shouldUseAiPhotoSearch(query, enabled = true) {
   return /(?:帮我|请找|适合|包含|出现|同时|不要|排除|最好|最新|推荐|中等|不推荐|摄影师|相册|环节|拍摄|人物|同框)/.test(raw);
 }
 
-function parseJsonObject(content) {
-  const text = String(content || '').trim();
-  if (!text) return null;
-  try { return JSON.parse(text); } catch (e) { /* continue */ }
-  const start = text.indexOf('{');
-  const end = text.lastIndexOf('}');
-  if (start < 0 || end <= start) return null;
-  try { return JSON.parse(text.slice(start, end + 1)); } catch (e) { return null; }
-}
-
-function getClientConfig() {
-  const apiKey = process.env.AI_TEXT_API_KEY || process.env.OPENAI_API_KEY || '';
-  // 与 validateAi 一致：AI_TEXT_BASE_URL 优先（分销商 key 配分销商端点），
-  // DASHSCOPE_BASE_URL 仅作兜底——优先级写反会把分销商 key 打到阿里云官方端点吃 401。
-  const baseURL = process.env.AI_TEXT_BASE_URL || process.env.DASHSCOPE_BASE_URL || undefined;
-  const model = process.env.AI_SEARCH_MODEL || process.env.AI_TEXT_MODEL || 'deepseek-chat';
-  return { apiKey, baseURL, model };
-}
-
 function cacheGet(key) {
   const row = cache.get(key);
   if (!row) return null;
@@ -249,10 +230,7 @@ function cacheSet(key, value) {
   while (cache.size > CACHE_MAX) cache.delete(cache.keys().next().value);
 }
 
-async function callSearchModel(query, selection = false) {
-  const { apiKey, baseURL, model } = getClientConfig();
-  if (!apiKey) throw new Error('AI_TEXT_API_KEY_NOT_CONFIGURED');
-  const client = new OpenAI({ apiKey, ...(baseURL ? { baseURL } : {}), maxRetries: 0 });
+async function callSearchModel(query, selection, config) {
   const today = new Date(Date.now() + 8 * 3600000).toISOString().slice(0, 10);
   const system = (selection ? [
     `你把高校展示照片的选图需求转成搜索条件。今天是北京时间 ${today}。仅输出精简 JSON，省略无条件的字段。`,
@@ -276,28 +254,16 @@ async function callSearchModel(query, selection = false) {
     'dateFrom/dateTo 只能是 YYYY-MM-DD 或 null。没有信息的数组给 []，枚举字段使用默认 all/any/relevance。',
   ]).join('\n');
   const timeout = selection ? Math.max(REQUEST_TIMEOUT_MS, 25_000) : REQUEST_TIMEOUT_MS;
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeout);
-  let response;
-  try {
-    response = await client.chat.completions.create({
-    model,
+  const parsed = await requestTextObject(config, {
     messages: [
       { role: 'system', content: system },
       { role: 'user', content: String(query || '').slice(0, 160) },
     ],
     temperature: 0.1,
     max_tokens: selection ? 1800 : 900,
-    }, { signal: controller.signal, timeout });
-  } catch (error) {
-    if (controller.signal.aborted || error?.name === 'APIConnectionTimeoutError') throw new Error('AI_SEARCH_TIMEOUT');
-    throw error;
-  } finally { clearTimeout(timer); }
-  const parsed = parseJsonObject(response && response.choices && response.choices[0] && response.choices[0].message
-    ? response.choices[0].message.content
-    : '');
+  }, { timeout, timeoutCode: 'AI_SEARCH_TIMEOUT', maxRetries: 0 });
   if (!parsed) throw new Error('AI_SEARCH_INVALID_JSON');
-  return { plan: normalizePhotoSearchPlan(parsed, query), model };
+  return { plan: normalizePhotoSearchPlan(parsed, query), model: config.model };
 }
 
 async function interpretPhotoSearch(query, options = {}) {
@@ -306,7 +272,7 @@ async function interpretPhotoSearch(query, options = {}) {
     return { plan: heuristic, aiUsed: false, cached: false, fallbackReason: null, model: null };
   }
 
-  const cfg = getClientConfig();
+  const cfg = textModelConfig(process.env.AI_SEARCH_MODEL);
   if (!cfg.apiKey) {
     return { plan: heuristic, aiUsed: false, cached: false, fallbackReason: 'not_configured', model: null };
   }
@@ -317,7 +283,7 @@ async function interpretPhotoSearch(query, options = {}) {
   if (inflight.has(key)) return inflight.get(key);
   if (inflight.size >= MAX_INFLIGHT) return { plan: heuristic, aiUsed: false, cached: false, fallbackReason: 'busy', model: null };
 
-  const task = callSearchModel(query, selection)
+  const task = callSearchModel(query, selection, cfg)
     .then(({ plan, model }) => {
       // “仅此人物”属于明确且高风险的排他条件，模型漏字段时保留规则解析结果。
       const mergedPlan = { ...plan, peopleOnly: Boolean(plan.peopleOnly || heuristic.peopleOnly),
