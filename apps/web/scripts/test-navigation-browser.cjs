@@ -2049,6 +2049,79 @@ async function main() {
         for (const endpoint of ['favorites','ai/news/recoverable-drafts']) assert.ok(calls.some(call => call.endpoint === endpoint && call.unit === '1'));
       } finally { await peer.close(); }
     },
+    async templateFillDuringEdits(page) {
+      const file = {id:82,name:'双语活动稿',draftKind:'layout',revision:1, title:'{{活动名称}}',digest:'{{活动摘要}}',
+        doc:[{uid:'body',kind:'para',html:'<p>报道 {{ 活动名称 }}</p>'}]};
+      await page.route('**/api/wechat-compositions', route => route.fulfill({json:{items:[file]}}));
+      await page.route('**/api/wechat-compositions/82', route => route.fulfill({json:file}));
+      let respond;
+      await page.route('**/api/wechat-compositions/ai-fill', async route => {
+        const values = Object.fromEntries(route.request().postDataJSON().slots.map(slot => [slot.key,'模型生成的正文']));
+        const reply = await new Promise(resolve => { respond = resolve; });
+        await route.fulfill({json:{title:'模型标题', digest:'模型摘要', values, ...reply}}).catch(() => {});
+      });
+      await page.goto(base + '/function/wechat-composer');
+      await page.getByTitle('打开「双语活动稿」').click();
+      await page.getByRole('tab',{name:'模板',exact:true}).click();
+      await page.getByRole('button',{name:/AI 填充占位文/}).click();
+      const fill = page.getByRole('button',{name:'生成并填入模板'});
+      await fill.click();
+      await page.getByRole('button',{name:'AI 正在撰写…'}).waitFor();
+      await page.locator('#wxc-title-input').fill('编辑最终核对的标题');
+      await page.locator('#wxc-digest-input').fill('编辑补充的供图背景');
+      respond({values:{活动名称:'校园开放日'}});
+      await fill.waitFor();
+      assert.equal(await page.locator('#wxc-title-input').inputValue(),'编辑最终核对的标题');
+      assert.equal(await page.locator('#wxc-digest-input').inputValue(),'编辑补充的供图背景');
+      await page.locator('.cve-block[data-cve-uid="body"]').getByText('报道 校园开放日',{exact:true}).waitFor();
+      assert.ok(await fill.isDisabled(),'A completed article has no remaining template fields');
+    },
+    async templateFillSwitchDraft(page) {
+      const file = {id:82,name:'原稿',draftKind:'layout',revision:1,title:'原稿标题',digest:'',
+        doc:[{uid:'old',kind:'para',html:'<p>{{活动名称}}</p>'}]};
+      await page.route('**/api/wechat-compositions', route => route.fulfill({json:{items:[file]}}));
+      await page.route('**/api/wechat-compositions/82', route => route.fulfill({json:file}));
+      let releaseFirst, firstStarted, firstFinished, calls = 0;
+      const started = new Promise(resolve => { firstStarted = resolve; });
+      const finished = new Promise(resolve => { firstFinished = resolve; });
+      await page.route('**/api/wechat-compositions/ai-fill', async route => {
+        const first = ++calls === 1;
+        if (first) await new Promise(resolve => { releaseFirst = resolve; firstStarted(); });
+        const values = Object.fromEntries(route.request().postDataJSON().slots.map(slot => [slot.key,first ? '先前稿件的内容' : '校园文化展回顾']));
+        try {
+          await route.fulfill({json:{values,title:first ? '旧请求标题' : '校园文化展', digest:'简报摘要'}});
+        } catch (error) { if (!first) throw error; }
+        finally { if (first) firstFinished(); }
+      });
+      await page.goto(base + '/function/wechat-composer');
+      await page.getByTitle('打开「原稿」').click();
+      await page.getByRole('tab',{name:'模板',exact:true}).click();
+      await page.getByRole('button',{name:/AI 填充占位文/}).click();
+      await page.locator('.tpl-ai-brief').fill('这是一号稿件的专用采访材料');
+      await page.getByRole('button',{name:'生成并填入模板'}).click();
+      await started;
+      try {
+        await page.locator('.wxc-editor-bar').getByRole('button',{name:/文件管理/}).click();
+        await page.getByRole('button',{name:'新建推文',exact:true}).click();
+        await page.getByRole('button',{name:'自定义编辑台',exact:true}).click();
+        await page.locator('#wxc-title-input').waitFor();
+      } finally { releaseFirst(); }
+      await finished;
+      if (!await page.locator('.tpl-ai-brief').isVisible()) {
+        await page.getByRole('tab',{name:'模板',exact:true}).click();
+        if (!await page.locator('.tpl-ai-brief').isVisible()) await page.getByRole('button',{name:/AI 填充占位文/}).click();
+      }
+      const draft = page.getByRole('button',{name:'根据简报起草'});
+      assert.equal(await page.locator('.tpl-ai-brief').inputValue(),'','The brief stays with its original draft');
+      assert.ok(await draft.isDisabled());
+      assert.equal(await page.locator('#wxc-title-input').inputValue(),'','A late reply belongs to the earlier file');
+      await page.locator('.tpl-ai-brief').fill('校内举办了校园文化展，以现场展板与编辑记录为准。');
+      await draft.click();
+      await page.locator('.cve-block').getByText('校园文化展回顾',{exact:true}).first().waitFor();
+      assert.equal(await page.locator('#wxc-title-input').inputValue(),'校园文化展');
+      assert.equal(await page.locator('#wxc-digest-input').inputValue(),'简报摘要');
+      assert.equal(calls,2);
+    },
     async compositionSaveRace(page) {
       let file = { id: 88, name: '迎新推文', title: '原始标题', digest: '', doc: [], draftKind: 'layout' };
       let release;

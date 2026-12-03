@@ -9,13 +9,12 @@ export default function TemplatePanel({
   placeholderImageCount,
   onAppendTemplate,
   appliedTemplateKey,
-  docPlaceholderText,
+  slots, emptyCanvas,
   aiBusy,
   onAiFill,
   aiBrief,
   onAiBriefChange,
 }) {
-  const slots = React.useMemo(() => extractPlaceholders(docPlaceholderText), [docPlaceholderText]);
   const [aiOpen, setAiOpen] = React.useState(false);
 
   return (
@@ -67,7 +66,7 @@ export default function TemplatePanel({
                 {slots.map((k) => <span key={k} className="tpl-chip">{k}</span>)}
               </div>
             ) : (
-              <div className="tpl-ai-empty">画布里暂无 {'{{占位符}}'}。先套用上面的模板，或直接输入简报让 AI 起草。</div>
+              <div className="tpl-ai-empty">{!emptyCanvas ? '当前稿件没有待填内容，可追加一个模板。' : '填写活动简报后，可按模板起草正文。'}</div>
             )}
             <textarea
               className="tpl-ai-brief"
@@ -79,10 +78,10 @@ export default function TemplatePanel({
             <button
               type="button"
               className="tpl-btn is-primary is-block"
-              disabled={aiBusy}
+              disabled={aiBusy || (!slots.length && (!emptyCanvas || !aiBrief.trim()))}
               onClick={() => onAiFill()}
             >
-              {aiBusy ? 'AI 正在撰写…' : '生成并填入模板'}
+              {aiBusy ? 'AI 正在撰写…' : !slots.length && emptyCanvas ? '根据简报起草' : '生成并填入模板'}
             </button>
           </div>
         ) : null}

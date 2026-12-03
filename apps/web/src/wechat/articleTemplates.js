@@ -3,6 +3,7 @@
 // 约定：占位符名即语义（活动名称/时间/地点…），AI 填充时按名生成；模板改动注意保持
 // markdown 语法与 markdownToDoc 支持的子集一致（##/### 标题、> 引用、--- 分隔线、![..](..) 图片卡、普通段落）。
 
+import { escapeHtml } from '../utils/escapeHtml';
 import { PLACEHOLDER_IMAGE } from './imagePlaceholders';
 export { PLACEHOLDER_IMAGE };
 
@@ -206,18 +207,35 @@ export const ARTICLE_TEMPLATES = [
   },
 ];
 
-// 从任意文本里提取 {{占位符}} 键列表（去重、保序）
+const placeholder = /\{\{([^{}]{2,40})\}\}/g;
+
 export function extractPlaceholders(text) {
-  const out = [];
-  const seen = new Set();
-  const re = /\{\{([^{}]{2,40})\}\}/g;
-  let m;
-  while ((m = re.exec(String(text || '')))) {
-    const key = m[1].trim();
-    if (key && !seen.has(key)) {
-      seen.add(key);
-      out.push(key);
-    }
-  }
-  return out;
+  const keys = Array.from(String(text || '').matchAll(placeholder), match => match[1].trim());
+  return [...new Set(keys.filter(Boolean))];
+}
+
+export function draftPlaceholders({ doc, title, digest }) {
+  return extractPlaceholders([title, digest, ...doc.flatMap(block => [block.html, block.content, block.caption])].join('\n'));
+}
+
+export function fillTemplateDraft(draft, started, response, limits) {
+  const filled = new Set();
+  const replace = (text, html = false) => typeof text === 'string' ? text.replace(placeholder, (token, raw) => {
+    const key = raw.trim(), value = response.values?.[key];
+    if (typeof value !== 'string' || !value.trim()) return token;
+    filled.add(key);
+    return html ? escapeHtml(value).replace(/\n/g, '<br>') : value;
+  }) : text;
+  const header = field => {
+    const current = draft[field];
+    if (current !== started[field]) return current;
+    const next = current ? replace(current) : response[field] || current;
+    return next === current ? current : Array.from(next).slice(0, limits[field]).join('');
+  };
+  const doc = draft.doc.map(block => {
+    const html = replace(block.html, true), content = replace(block.content), caption = replace(block.caption);
+    return html === block.html && content === block.content && caption === block.caption
+      ? block : { ...block, html, content, caption };
+  });
+  return { doc, title: header('title'), digest: header('digest'), filled: filled.size };
 }
