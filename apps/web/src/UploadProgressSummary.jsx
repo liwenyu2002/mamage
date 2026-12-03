@@ -1,5 +1,6 @@
 import { formatBytes } from './utils/formatBytes';
 import React from 'react';
+import ProgressTrack from './ui/ProgressTrack';
 import { IconChevronRight } from './ui/icons';
 import {
   formatUploadRemainingTime,
@@ -55,16 +56,7 @@ export default function UploadProgressSummary({ progress }) {
           <small>{formatBytes(progress.loadedBytes)} / {formatBytes(progress.totalBytes)}</small>
         </div>
       </div>
-      <div
-        className="upload-summary-track"
-        role="progressbar"
-        aria-label="文件传输进度"
-        aria-valuemin={0}
-        aria-valuemax={100}
-        aria-valuenow={percent}
-      >
-        <span style={{ width: `${percent}%` }} />
-      </div>
+      <ProgressTrack className="upload-summary-track" label="文件传输进度" value={percent} />
       <div className="upload-summary-activity">
         <span title={activeLabel}>{activeLabel}</span>
         {remaining ? <span>{remaining}</span> : null}

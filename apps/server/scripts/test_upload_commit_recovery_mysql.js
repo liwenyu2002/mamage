@@ -152,10 +152,20 @@ async function main() {
   assert.equal((await one('SELECT status FROM external_import_items WHERE id=?',[duplicate.itemId])).status,'skipped');
   const target = await insert("INSERT INTO projects(uuid,name,organization_id) VALUES(UUID(),'Moved originals',?)",[org]);
   await pool.query('UPDATE photos SET project_id=? WHERE id=?',[target,latest.id]);
+  const imports = require('../lib/queries/external_imports');
+  const sourcesIn = id => imports.listAttributedSources(pool,{projectId:id,args:[id]});
+  assert.equal(Number((await sourcesIn(project))[0].photo_count),1, 'moved media no longer contributes to the original album source count');
   const moved = await newImport('restarted.jpg',target);
   await runJob(moved.job);
   assert.equal((await one('SELECT photo_id FROM external_import_items WHERE id=?',[moved.itemId])).photo_id,latest.id);
   assert.equal(downloads,beforeDuplicate,'a photo already in the destination avoids a fetch even if an editor moved it there');
+  assert.equal(Number((await sourcesIn(target))[0].photo_count),1);
+  await insert(`INSERT INTO external_import_items(job_id,provider_photo_id,filename,asset_url,preview_url,status,error_code)
+    VALUES(?,'raw-file','raw.CR3',?,?,'skipped','UNSUPPORTED_RAW')`, [moved.job.id,source,source]);
+  const skipped = (await imports.countItemsByStatus(pool,moved.job.id)).find(row => row.status === 'skipped');
+  assert.deepEqual([Number(skipped.count),Number(skipped.existingCount)],[2,1]);
+  const issues = await imports.listIssuesPage(pool,{jobId:moved.job.id,afterItemId:0});
+  assert.deepEqual(issues.map(row => row.filename),['raw.CR3']);
   const repeat = await newImport('restarted.jpg');
   await runJob(repeat.job);
   assert.equal((await one('SELECT status FROM external_import_items WHERE id=?',[repeat.itemId])).status,'done');

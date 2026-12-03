@@ -1,5 +1,6 @@
 import React from 'react';
 import { Button } from './ui';
+import ProgressTrack from './ui/ProgressTrack';
 import {
   cancelExternalImport,
   getExternalImport,
@@ -165,16 +166,18 @@ function ExternalImportStatus({ projectId, loading, initialPhotoCursor, refreshK
 
   const done = Number(job?.counts?.done || 0);
   const skipped = Number(job?.counts?.skipped || 0);
+  const existing = Math.min(skipped, Number(job?.existingPhotoCount || 0));
+  const otherSkipped = skipped - existing;
   const failed = Number(job?.counts?.failed || 0);
+  const hasIssues = Boolean(failed || job?.scanErrorCode || job?.issues?.length);
   const knownTotal = Math.max(Number(job?.reportedTotal || 0), Number(job?.discoveredCount || 0));
   const determinate = Boolean(job?.reportedTotal || job?.scanStatus === 'completed');
-  const progress = knownTotal ? Math.min(100, Math.round(((done + skipped + failed) / knownTotal) * 100)) : 0;
   const stateLabel = job?.status === 'queued' ? '等待解析'
     : job?.status === 'running' ? (job.scanStatus === 'completed' ? '正在转存' : '正在解析并转存')
       : job?.status === 'paused' ? (job.scanErrorCode === 'SOURCE_RATE_LIMIT' ? '来源限流，稍后继续' : '稍后继续')
         : job?.status === 'cancelled' ? '已停止'
           : job?.status === 'completed_with_errors' ? '部分照片未转存'
-            : '转存完成';
+            : otherSkipped && hasIssues ? '部分素材已跳过' : '转存完成';
   const showJob = job && Number(job.projectId) === Number(projectId) && !(job.status === 'completed' && dismissed);
 
   if (!showJob && !sources.length && !error) return null;
@@ -188,7 +191,7 @@ function ExternalImportStatus({ projectId, loading, initialPhotoCursor, refreshK
             <span className="external-import-banner-title" title={job.sourceTitle}>{job.sourceTitle}</span>
             <span className="external-import-banner-counts">
               发现 {job.discoveredCount}{job.reportedTotal ? ` / ${job.reportedTotal}` : ''} · 转存 {done}
-              {skipped ? ` · 已有 ${skipped}` : ''}{failed ? ` · 失败 ${failed}` : ''}
+              {existing ? ` · 已有 ${existing}` : ''}{otherSkipped ? ` · 跳过 ${otherSkipped}` : ''}{failed ? ` · 失败 ${failed}` : ''}
             </span>
             <div className="external-import-banner-actions">
               {job.canControl && ACTIVE.has(job.status) && !job.cancelRequested ? (
@@ -203,7 +206,7 @@ function ExternalImportStatus({ projectId, loading, initialPhotoCursor, refreshK
                   setDismissed(true);
                 }}>收起</Button>
               ) : null}
-              {(failed || job.scanErrorCode) ? (
+              {hasIssues ? (
                 <Button type="tertiary" size="small" onClick={toggleIssues}>
                   {showIssues ? '收起详情' : '查看详情'}
                 </Button>
@@ -211,10 +214,8 @@ function ExternalImportStatus({ projectId, loading, initialPhotoCursor, refreshK
             </div>
           </div>
           {ACTIVE.has(job.status) ? (
-            <div className={`external-import-track${determinate ? '' : ' is-indeterminate'}`} role="progressbar"
-              aria-valuemin={0} aria-valuemax={determinate ? knownTotal || 1 : undefined} aria-valuenow={determinate ? done + skipped + failed : undefined}>
-              <span style={determinate ? { width: `${progress}%` } : undefined} />
-            </div>
+            <ProgressTrack className="external-import-track" label="链接转存进度" max={knownTotal}
+              value={determinate ? done + skipped + failed : null} />
           ) : null}
           {job.cancelRequested && ACTIVE.has(job.status) ? <span className="external-import-detail">当前照片完成后停止</span> : null}
           {job.activeFileName && job.status === 'running' ? <span className="external-import-detail">正在处理 {job.activeFileName}</span> : null}

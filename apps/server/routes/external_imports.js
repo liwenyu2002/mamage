@@ -112,11 +112,12 @@ router.get('/jobs/:id', requirePermission('photos.view'), async (req, res) => {
   try {
     const { job, access } = await findJob(req, id);
     const counts = await importDao.countItemsByStatus(pool, id);
-    const issues = await importDao.listIssues(pool, { jobId: id, limit: 20 });
+    const issues = await importDao.listIssuesPage(pool, { jobId: id, afterItemId: 0, limit: 20 });
     const activeFileName = await importDao.findActiveItemName(pool, id);
     return res.json({
       ...serializeJob(job, access),
       counts: Object.fromEntries(counts.map((row) => [row.status, Number(row.count)])),
+      existingPhotoCount: Number(counts.find(row => row.status === 'skipped')?.existingCount || 0),
       activeFileName,
       issues,
     });

@@ -258,3 +258,7 @@ Algolia 在解释零结果报表时提醒运维核对当时的筛选条件和索
 ### 两位编辑核对同一张照片
 
 Lightroom Classic 会标出目录和文件中的元数据冲突，让编辑选用要保留的版本。校园图库有一个更细的情形：一位同事核对图注，另一位同事补上活动标签。这两次修改可以同时保留，只有两个人改动同一项时才需要选择。HTTP 的条件请求也以防止覆盖他人更新为设计目标。MaMage 网页在保存时带上开始编辑时的字段值，由服务端在照片行锁内核对，冲突时返回 409 和最新内容。[Adobe 对元数据冲突的说明](https://helpx.adobe.com/lightroom-classic/desktop/organize-photos-in-lightroom-classic/advanced-metadata-actions.html) [RFC 9110 的写入前置条件](https://www.rfc-editor.org/rfc/rfc9110.html#section-13.1.1)
+
+### 导入结束后，哪些照片实际可用
+
+Lightroom Classic 在导入前按原文件名、拍摄时间和文件大小识别疑似重复。Immich CLI 提供试运行和结构化结果，供导入者核对将新增的文件。MaMage 的链接转存可以依据来源平台的照片编号确认同一素材是否已在目标相册。编辑还需要看到另一类结果：格式不受支持时，要能展开具体文件名，决定是否另交一份 JPEG。[Lightroom Classic 导入选项](https://helpx.adobe.com/lightroom-classic/desktop/import-photos/photo-video-import-options.html) [Immich CLI 的导入与试运行](https://docs.immich.app/features/command-line-interface/)

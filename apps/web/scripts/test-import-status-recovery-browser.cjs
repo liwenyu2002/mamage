@@ -18,7 +18,7 @@ const html = '<html><head><title>502 Bad Gateway</title></head><body>nginx/1.28.
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   const base = `http://127.0.0.1:${server.address().port}`, browser = await chromium.launch(), cases = [];
   try {
-    for (const width of [1440, 390]) {
+    for (const width of [1440, 390, 320]) {
       const context = await browser.newContext({ viewport: { width, height: 900 } });
       const state = { list: 'failure', active: false, jobFailure: false, updatesFailure: false, listReads: 0, jobReads: 0, writes: [] };
       const errors = [];
@@ -48,7 +48,16 @@ const html = '<html><head><title>502 Bad Gateway</title></head><body>nginx/1.28.
           else if (p === '/api/external-imports/jobs') {
             state.listReads++;
             if (state.list === 'failure') return route.fulfill({ status: 502, contentType: 'text/html', body: html });
-            data = { sources: [], jobs: state.active ? [{ id: 100, status: 'completed_with_errors' }] : [] };
+            data = { sources: [], jobs: state.raw ? [{ id: 101, status:'completed' }] : state.active ? [{ id: 100, status: 'completed_with_errors' }] : [] };
+          } else if (p === '/api/external-imports/jobs/101') {
+            data = { id:101, projectId:76, status:'completed', scanStatus:'completed', sourceTitle:'运动会闭幕式',
+              discoveredCount:5, counts:{ done:2, skipped:3 }, ...(state.legacy ? {} : {existingPhotoCount:1}),
+              issues:[{ id:3, filename:'闭幕式合影.CR3', errorCode:'UNSUPPORTED_RAW' }] };
+          } else if (p === '/api/external-imports/jobs/101/updates') {
+            data = {photos:[],sections:[],hasMore:false};
+          } else if (p === '/api/external-imports/jobs/101/issues') {
+            data = { issues:[{ id:3, filename:'闭幕式合影.CR3', errorCode:'UNSUPPORTED_RAW' },
+              { id:4, filename:'颁奖典礼.NEF', errorCode:'UNSUPPORTED_RAW' }], hasMore:false };
           } else if (p === '/api/external-imports/jobs/100') {
             state.jobReads++;
             if (state.jobFailure) return route.fulfill({ status: 503, contentType: 'text/html', body: html });
@@ -89,6 +98,17 @@ const html = '<html><head><title>502 Bad Gateway</title></head><body>nginx/1.28.
         assert.ok(state.writes.every(p => p.endsWith('/resume') || /\/rendered$/.test(p)));
         assert.equal(await photos.count(), 1); assert.deepEqual(errors, []);
         if (artifacts) await page.screenshot({ path: path.join(artifacts, `recovered-${width}.png`) });
+        state.raw = true;
+        const counts = banner.locator('.external-import-banner-counts');
+        await banner.getByText('运动会闭幕式',{exact:true}).waitFor();
+        assert.match(await counts.innerText(), /已有 1.*跳过 2/);
+        await banner.getByRole('button',{name:'查看详情'}).click();
+        await banner.getByText('颁奖典礼.NEF · RAW 暂不支持，已跳过',{exact:true}).waitFor();
+        assert.equal(await banner.getByRole('button',{name:'继续转存'}).count(),0);
+        if (artifacts) await banner.screenshot({path:path.join(artifacts,`skipped-${width}.png`)});
+        state.legacy = true;
+        await page.waitForFunction(() => /跳过 3/.test(document.querySelector('.external-import-banner-counts')?.textContent));
+        assert.doesNotMatch(await counts.innerText(), /已有/);
         cases.push({ width, noHtml: true, listRecovery: true, jobRecovery: true, updatesRecovery: true, actionErrorRetained: true, photosRetained: true });
       } finally { await context.close(); }
     }

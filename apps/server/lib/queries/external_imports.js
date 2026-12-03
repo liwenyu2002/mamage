@@ -16,7 +16,8 @@ async function listAttributedSources(db, { projectId, ownerSql = '', args }) {
     `SELECT MAX(j.id) AS id, j.source_url, MAX(j.source_title) AS source_title,
             MIN(j.created_at) AS started_at, COUNT(DISTINCT i.photo_id) AS photo_count
        FROM external_import_jobs j
-       LEFT JOIN external_import_items i ON i.job_id = j.id AND i.status = 'done'
+       JOIN external_import_items i ON i.job_id = j.id AND i.status IN ('done','skipped') AND i.error_code IS NULL
+       JOIN photos ph ON ph.id = i.photo_id AND ph.project_id = j.project_id
       WHERE j.project_id = ?${ownerSql} AND j.attribution_visible = 1
       GROUP BY j.source_url ORDER BY MAX(j.id) DESC LIMIT 30`, args);
   return rows || [];
@@ -24,16 +25,8 @@ async function listAttributedSources(db, { projectId, ownerSql = '', args }) {
 
 async function countItemsByStatus(db, jobId) {
   const [rows] = await db.query(
-    'SELECT status, COUNT(*) AS count FROM external_import_items WHERE job_id = ? GROUP BY status', [jobId]);
-  return rows || [];
-}
-
-async function listIssues(db, { jobId, limit = 20 }) {
-  const [rows] = await db.query(
-    `SELECT id, filename, status, error_code AS errorCode
-       FROM external_import_items
-      WHERE job_id = ? AND (status = 'failed' OR (status = 'skipped' AND error_code IS NOT NULL))
-      ORDER BY id LIMIT ?`, [jobId, limit]);
+    `SELECT status, COUNT(*) AS count, SUM(status = 'skipped' AND photo_id IS NOT NULL AND error_code IS NULL) AS existingCount
+       FROM external_import_items WHERE job_id = ? GROUP BY status`, [jobId]);
   return rows || [];
 }
 
@@ -108,7 +101,7 @@ async function requeueJob(conn, jobId) {
 }
 
 module.exports = {
-  findJob, listProjectJobs, listAttributedSources, countItemsByStatus, listIssues, findActiveItemName,
+  findJob, listProjectJobs, listAttributedSources, countItemsByStatus, findActiveItemName,
   listPhotosPage, listSections, listIssuesPage, requestCancel,
   lockProject, findConflictingJobs, resetFailedItems, requeueJob,
 };
