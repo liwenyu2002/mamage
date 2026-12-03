@@ -134,6 +134,7 @@ function AppSession() {
   const route = useNavigation();
   useNavigationScroll();
   const routeUrl = new URL(route.url, window.location.origin);
+  const reviewingAlbumTransfer = Boolean(route.entry.views?.albumTransferReview);
   const routeQuery = routeUrl.searchParams.get('q') || '';
   const isDemoPath = /^\/demo\/?$/i.test(routeUrl.pathname);
   const libraryRoute = routeUrl.pathname === '/' || isDemoPath;
@@ -692,10 +693,10 @@ function AppSession() {
   });
 
   const currentProject = React.useMemo(() => {
-    if (!currentProjectId) return null;
+    if (!currentProjectId || reviewingAlbumTransfer) return null;
     const sid = String(currentProjectId);
     return normalizedProjects.find((project) => String(project.id) === sid) || null;
-  }, [normalizedProjects, currentProjectId]);
+  }, [normalizedProjects, currentProjectId, reviewingAlbumTransfer]);
   const activeWorkspaceUnit = workspaceInfo?.units?.find(unit => Number(unit.id) === Number(workspaceInfo.activeUnitId));
   const activeWorkspaceRole = activeWorkspaceUnit?.role;
   const canShareWorkspace = Boolean(workspaceInfo?.activeUnitId && (
@@ -1183,7 +1184,7 @@ function AppSession() {
             }} /></LazyPanel> : currentProjectId ?
           <LazyPanel title="正在加载相册">
               {uploadWorkspacePending || (!isDemoPath && pageWorkspaceId === undefined) ? <AppLoadingState title="正在打开相册" /> : <ProjectDetail
-              key={`project-${currentProjectId}:${isDemoPath ? 'demo' : pageWorkspaceId ?? 'legacy'}${route.entry.views?.albumTransferReview ? `:${route.entry.key}` : ''}`}
+              key={`project-${currentProjectId}:${isDemoPath ? 'demo' : pageWorkspaceId ?? 'legacy'}${reviewingAlbumTransfer ? `:${route.entry.key}` : ''}`}
               projectId={currentProjectId}
               stationSelectionRef={stationSelectionRef}
               initialProject={currentProject || null}

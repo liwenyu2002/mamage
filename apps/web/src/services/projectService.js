@@ -42,11 +42,11 @@ async function fetchProjectImportStatuses(ids, { demo = false, signal, headers }
   });
 }
 
-async function getProjectById(id, { demo = false, includeFaces = true, timeoutMs, signal, headers } = {}) {
+async function getProjectById(id, { demo = false, includeFaces = true, timeoutMs, signal, headers, cache } = {}) {
   return request(`/api/projects/${id}`, {
     method: 'GET',
     data: { includeFaces: includeFaces ? 1 : 0, demo: demo ? 1 : undefined },
-    timeoutMs, signal, headers,
+    timeoutMs, signal, headers, cache,
   });
 }
 

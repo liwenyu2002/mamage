@@ -962,7 +962,8 @@ function ProjectDetailInner({
         const detail = await getProjectById(projectId, {
           demo: readOnly,
           includeFaces: false,
-          timeoutMs: PROJECT_DETAIL_TIMEOUT_MS, signal
+          timeoutMs: PROJECT_DETAIL_TIMEOUT_MS, signal,
+          cache: reviewingTransfer ? 'no-store' : undefined,
         });
         detailPending = false;
         clearTimeout(timer);
@@ -1006,8 +1007,14 @@ function ProjectDetailInner({
         }
       } catch (err) {
         if (signal.aborted) return;
-        setError(reviewingTransfer && [403, 404].includes(err?.status) ? '目标相册已删除或你已无权查看。'
-          : err?.message || '获取项目详情失败');
+        if (reviewingTransfer && [403, 404].includes(err?.status)) {
+          setProject(null);
+          setImages([]);
+          setPhotoMetas([]);
+          setError('目标相册已删除或你已无权查看。');
+          return;
+        }
+        setError(err?.message || '获取项目详情失败');
         if (!activeAlbumSearch.current && initialProject?.images?.length) {
           const fallback = buildImagesAndMetas(initialProject);
           setImages(fallback.images);
@@ -4100,7 +4107,8 @@ function ProjectDetailInner({
         }
 
         {!loading && error &&
-        <div style={{ width: '100%', display: 'flex', justifyContent: 'center', padding: '60px 0' }}>
+        <div role={reviewingTransfer ? 'alert' : undefined}
+          style={{ width: '100%', display: 'flex', justifyContent: 'center', padding: '60px 0' }}>
             <Text type="danger">{error}</Text>
           </div>
         }

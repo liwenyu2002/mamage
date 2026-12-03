@@ -60,7 +60,7 @@ async function fixture(browser, base, viewport, images, { station = false, canMo
     ...seedPhotos[index % seedPhotos.length], id: 1001 + index,
   })) : seedPhotos;
   const state = { photos: [...photos, video], targets, unavailable: large ? [] : [106], reads: [], writes: [], errors: [],
-    destinationPhotos: {}, albumChecks: [], destinationReads: [] };
+    destinationPhotos: {}, albumChecks: [], destinationReads: [], committedTransfers: new Map() };
   const actor = { id: 7, name: '摄影编辑', role: 'admin', activeUnitId: 1, metadataEditScope: 'own', photoDeleteScope: 'unit',
     permissions: ['projects.view', 'photos.view', 'photos.edit', 'upload.photo', ...(canMove ? ['photos.delete'] : [])] };
   const album = { id: 1, name: sourceName, title: sourceName, unitId: 1, adminId: 7,
@@ -95,16 +95,19 @@ async function fixture(browser, base, viewport, images, { station = false, canMo
       return (async () => {
         if (state.waitForSubmit) await state.waitForSubmit;
         if (state.submitError) return route.fulfill({ status: state.submitError.status, json: { error: state.submitError.code } });
-        const { mode, photoIds, targetProjectId } = payload;
-        const copiedIds = mode === 'move' ? photoIds : photoIds.map(id => id + 10000);
-        if (state.incompleteReceipt) return route.fulfill({ json: { mode, targetProjectId } });
-        state.destinationPhotos[targetProjectId] = [
-          { ...seedPhotos[0], id: 2099, projectId: targetProjectId, title: '相册中原有的照片.jpg' },
-          ...copiedIds.map((id, index) => ({ ...seedPhotos[index % seedPhotos.length],
-            id, projectId: targetProjectId, title: `本批照片 ${index + 1}.jpg` })),
-        ];
-        if (mode === 'move') state.photos = state.photos.filter(photo => !photoIds.includes(photo.id));
-        return route.fulfill({ json: { mode, photoIds: copiedIds, targetProjectId } });
+        const { mode, photoIds, targetProjectId, clientRequestId } = payload;
+        if (!state.committedTransfers.has(clientRequestId)) {
+          const copiedIds = mode === 'move' ? photoIds : photoIds.map(id => id + 10000);
+          state.destinationPhotos[targetProjectId] = [
+            { ...seedPhotos[0], id: 2099, projectId: targetProjectId, title: '相册中原有的照片.jpg' },
+            ...copiedIds.map((id, index) => ({ ...seedPhotos[index % seedPhotos.length],
+              id, projectId: targetProjectId, title: `本批照片 ${index + 1}.jpg` })),
+          ];
+          if (mode === 'move') state.photos = state.photos.filter(photo => !photoIds.includes(photo.id));
+          state.committedTransfers.set(clientRequestId, { mode, photoIds: copiedIds, targetProjectId });
+        }
+        const result = state.committedTransfers.get(clientRequestId);
+        return route.fulfill(state.transferResponse?.(result) || { json: result });
       })();
     }
     if (request.method() !== 'GET') {
@@ -124,15 +127,24 @@ async function fixture(browser, base, viewport, images, { station = false, canMo
         if (state.checkStatus) return route.fulfill({ status: state.checkStatus, json: { error: 'PROJECT_NOT_FOUND' } });
         if (state.unknownAccess) return route.fulfill({ json: {} });
         data = { sharing: target?.shared ? { direction: 'received', mode: 'collaborate', originLabel: target.unitName } : null };
+        if (state.revokeAfterCheck) {
+          state.checkStatus = state.detailStatus = state.revokeAfterCheck;
+          state.revokeAfterCheck = null;
+        }
       } else {
         state.destinationReads.push({ id: target?.id, unit });
+        if (state.waitForDetails) return state.waitForDetails.then(() =>
+          route.fulfill({ status: state.detailStatus, json: { error: 'PROJECT_NOT_FOUND' } }));
         if (unit !== '1' || state.detailStatus) return route.fulfill({ status: state.detailStatus || 403, json: { error: 'PROJECT_NOT_FOUND' } });
         const photos = state.destinationPhotos[target?.id] || [];
         data = { ...target, title: target?.name, adminId: target?.shared ? 22 : 7, canEdit: true,
           photos, photoIds: photos.map(photo => photo.id), count: photos.length };
       }
     }
-    else if (endpoint === '/api/projects/list') data = { list: [album], total: 1, hasMore: false };
+    else if (endpoint === '/api/projects/list') {
+      const list = [album, ...(state.cachedAlbum ? [state.cachedAlbum] : [])];
+      data = { list, total: list.length, hasMore: false };
+    }
     else if (endpoint === '/api/album-desktop') data = { albums: [album], groups: [], sharedAlbums: [],
       preferences: { pins: [], recentItems: [], colors: {} }, scope: { userId: 7, unitId: 1 }, workspaceRevision: 1, userRevision: 1 };
     else if (endpoint === '/api/projects/import-status') data = { statuses: {} };
@@ -169,7 +181,7 @@ async function checkDestination(page, state, projectId, photoId) {
 }
 
 async function openAlbum(page, base) {
-  await page.goto(base + '/?projectId=1');
+  if (base) await page.goto(base + '/?projectId=1');
   await page.locator('.detail-photo-item').first().waitFor();
   await exact(page, '选择').click();
   await exact(page, '全选').click();
@@ -328,13 +340,29 @@ async function keyboardAndMove(browser, base, images) {
     await capture(page, dialog, 'after', 'error', sizes[0].width);
     assert.equal(await destination.isChecked(), true);
     state.submitError = null;
+    for (const transferResponse of [
+      () => ({ contentType: 'application/json', body: '{' }),
+      result => ({ json: { ...result, targetProjectId: 9 } }),
+      result => ({ json: { ...result, photoIds: [...result.photoIds.slice(0, -1), 199] } }),
+    ]) {
+      state.transferResponse = transferResponse;
+      await primary(dialog).click();
+      await dialog.getByRole('alert').getByText(/尚未收到完整的转存回执/).waitFor();
+      assert.equal(await receipt(page).count(), 0);
+      await page.locator('.detail-photo-item[data-photo-id="101"]').waitFor({ state: 'attached' });
+      assert.equal(state.committedTransfers.size, 1);
+    }
+    state.transferResponse = null;
     await primary(dialog).click();
     await dialog.waitFor({ state: 'hidden' });
     await page.locator('.detail-photo-item[data-photo-id="101"]').waitFor({ state: 'detached' });
     await page.locator('.detail-photo-item[data-photo-id="106"]').waitFor();
     await receipt(page).getByRole('status').getByText(/已移动 5 张照片到/).waitFor();
     await receipt(page).getByText(/跳过 1 张/).waitFor();
-    assert.deepEqual(state.writes[0], state.writes[1], 'Retry keeps the same idempotency key and request');
+    assert.equal(state.writes.length, 5);
+    assert.match(state.writes[0].clientRequestId, /^[a-zA-Z0-9_-]+$/);
+    for (const retry of state.writes.slice(1)) assert.deepEqual(retry, state.writes[0]);
+    assert.equal(state.committedTransfers.size, 1);
     assert.deepEqual(state.writes[1].photoIds, [101, 102, 103, 104, 105]);
     assert.equal(state.writes[1].targetProjectId, 10);
     assert.equal(state.writes[1].mode, 'move');
@@ -351,7 +379,7 @@ async function keyboardAndMove(browser, base, images) {
   } finally {
     await context.close();
   }
-  return '键盘、同名确认、移动、提交等待、整批失败重试、跳过一张';
+  return '键盘移动、提交等待、已提交后损坏 JSON / 错误目标册 / 错误照片编号、同请求重试、跳过一张';
 }
 
 async function loadAndCopy(browser, base, images) {
@@ -489,15 +517,24 @@ async function sameAlbumFromStation(browser, base, images) {
     const dialog = page.getByRole('dialog', { name: '复制到相册', exact: true });
     await dialog.locator('.album-photo-transfer__album').filter({ hasText: longName })
       .filter({ hasText: '校园摄影部' }).getByRole('radio').check();
-    state.incompleteReceipt = true;
-    await primary(dialog).click();
-    await dialog.getByRole('alert').getByText(/尚未收到完整的转存回执/).waitFor();
-    assert.equal(await receipt(page).count(), 0);
-    state.incompleteReceipt = false;
+    for (const transferResponse of [
+      ({ mode, targetProjectId }) => ({ json: { mode, targetProjectId } }),
+      result => ({ json: { ...result, photoIds: [result.photoIds[0], String(result.photoIds[0])] } }),
+    ]) {
+      state.transferResponse = transferResponse;
+      await primary(dialog).click();
+      await dialog.getByRole('alert').getByText(/尚未收到完整的转存回执/).waitFor();
+      assert.equal(await receipt(page).count(), 0);
+      assert.equal(state.committedTransfers.size, 1);
+    }
+    state.transferResponse = null;
     await primary(dialog).focus();
     await page.keyboard.press('Enter');
     await dialog.waitFor({ state: 'hidden' });
-    assert.deepEqual(state.writes[0], state.writes[1]);
+    assert.equal(state.writes.length, 3);
+    assert.match(state.writes[0].clientRequestId, /^[a-zA-Z0-9_-]+$/);
+    for (const retry of state.writes.slice(1)) assert.deepEqual(retry, state.writes[0]);
+    assert.equal(state.committedTransfers.size, 1);
     assert.equal(await trigger.evaluate(node => node === document.activeElement), true,
       await page.evaluate(() => document.activeElement.outerHTML.slice(0, 360)));
     // The former success toast expired after 2.8 seconds. The action must still be reachable.
@@ -510,7 +547,59 @@ async function sameAlbumFromStation(browser, base, images) {
   } finally {
     await context.close();
   }
-  return '相册内中转复制到当前册、回执异常后原请求重试、光标回到入口、回执持续可操作';
+  return '相册内中转复制到当前册、已提交后缺失回执或重复照片编号、同请求重试、回执持续可操作';
+}
+
+async function revokedBetweenReads(browser, base, images, viewport, status) {
+  const { context, page, state } = await fixture(browser, base, viewport, images);
+  const staleTitle = '撤权前缓存的共享相册';
+  const staleMedia = '/api/image/cached-shared-photo.jpg';
+  state.cachedAlbum = { id: 10, name: staleTitle, unitId: 2, images: [staleMedia] };
+  await context.addInitScript(() => {
+    const fetch = window.fetch.bind(window);
+    window.fetch = (url, options) => {
+      if (typeof url === 'string' && new URL(url, location.href).pathname === '/api/projects/10') {
+        window.targetDetailCache = options?.cache || 'default';
+      }
+      return fetch(url, options);
+    };
+  });
+  let releaseDetail;
+  try {
+    const loadedList = page.waitForResponse(response => new URL(response.url()).pathname === '/api/projects/list' && response.ok());
+    await page.goto(base);
+    await loadedList;
+    await exact(page, `打开相册 ${sourceName}`).first().click();
+    const { dialog } = await openAlbum(page);
+    await sharedRow(dialog).getByRole('radio').check();
+    await primary(dialog).click();
+    await receipt(page).getByText(/已复制 5 张照片到/).waitFor();
+
+    state.revokeAfterCheck = status;
+    state.waitForDetails = new Promise(resolve => { releaseDetail = resolve; });
+    await review(page).click();
+    await page.waitForURL(url => url.searchParams.get('projectId') === '10');
+    await page.waitForFunction(() => window.targetDetailCache !== undefined);
+    assert.equal(await page.getByText(staleTitle, { exact: true }).count(), 0);
+    assert.equal(await page.locator(`img[src*="${staleMedia}"], .detail-photo-item`).count(), 0);
+    assert.equal(await page.evaluate(() => window.targetDetailCache), 'no-store');
+    releaseDetail();
+    await page.getByRole('alert').getByText('目标相册已删除或你已无权查看。', { exact: true }).waitFor();
+    await page.locator('.detail-loading-state').waitFor({ state: 'hidden' });
+    assert.equal(await page.getByText(staleTitle, { exact: true }).count(), 0);
+    assert.equal(await page.locator(`img[src*="${staleMedia}"], .detail-photo-item, .is-photo-focused`).count(), 0);
+    assert.deepEqual(state.albumChecks[0], { id: 10, unit: '1' });
+    assert.deepEqual(state.destinationReads, [{ id: 10, unit: '1' }]);
+    await exact(page, '返回上一页').click();
+    await page.waitForURL(url => url.searchParams.get('projectId') === '1');
+    await page.locator('.detail-photo-item[data-photo-id="101"]').waitFor();
+    assert.equal(await exact(page, '选择').isEnabled(), true);
+    assert.deepEqual(state.errors, []);
+  } finally {
+    releaseDetail?.();
+    await context.close();
+  }
+  return `共享预检通过后详情返回 ${status}，未采用缓存、结束加载并能返回普通源相册`;
 }
 
 async function keyboardCopyAndMissingPhoto(browser, base, images) {
@@ -552,6 +641,8 @@ async function main() {
     const viewports = [];
     for (const viewport of sizes) viewports.push(await compare(browser, base, images, viewport));
     const flows = before ? [] : [
+      await revokedBetweenReads(browser, base, images, sizes[0], 403),
+      await revokedBetweenReads(browser, base, images, sizes[1], 404),
       await keyboardAndMove(browser, base, images),
       await loadAndCopy(browser, base, images),
       await copyFromStation(browser, base, images),

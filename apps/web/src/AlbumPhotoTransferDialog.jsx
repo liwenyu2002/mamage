@@ -12,6 +12,7 @@ const TRANSFER_MODES = [
   { value: 'copy', label: '复制', Icon: Copy },
   { value: 'move', label: '移动', Icon: Scissors },
 ];
+const UNCONFIRMED_RECEIPT = '尚未收到完整的转存回执，可重试核对本次操作。';
 
 function describeAlbums(albums) {
   const counts = new Map();
@@ -107,7 +108,7 @@ export default function AlbumPhotoTransferDialog({
         photoIds: availableIds, unitId, mode, targetProjectId: target.id, clientRequestId: requests.current.get(key),
       });
     } catch (error) {
-      setSubmitError(albumPhotoTransferError(error));
+      setSubmitError(error instanceof SyntaxError ? UNCONFIRMED_RECEIPT : albumPhotoTransferError(error));
       if (error?.message === 'ALBUM_TRANSFER_TARGET_UNAVAILABLE') setTargetId(null);
       if (['ALBUM_TRANSFER_TARGET_UNAVAILABLE', 'PHOTO_NOT_FOUND'].includes(error?.message)) reloadTargets();
       return;
@@ -118,8 +119,10 @@ export default function AlbumPhotoTransferDialog({
     const destinationIds = Array.isArray(result?.photoIds) ? result.photoIds.map(parseRecordId) : [];
     if (result?.mode !== mode || parseRecordId(result.targetProjectId) !== target.id ||
       destinationIds.length !== availableIds.length || destinationIds.includes(null) ||
-      (mode === 'copy' && destinationIds.some(id => availableIds.includes(id)))) {
-      setSubmitError('尚未收到完整的转存回执，可重试核对本次操作。');
+      new Set(destinationIds).size !== destinationIds.length ||
+      (isMove ? destinationIds.some((id, index) => id !== availableIds[index])
+        : destinationIds.some(id => availableIds.includes(id)))) {
+      setSubmitError(UNCONFIRMED_RECEIPT);
       return;
     }
     onClose();

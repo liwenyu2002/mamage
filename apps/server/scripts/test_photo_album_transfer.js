@@ -150,7 +150,7 @@ async function main() {
     `INSERT INTO internal_shares (organization_id, source_unit_id, target_unit_id, share_type, mode, project_id, created_by)
      VALUES (?, ?, ?, 'album', ?, ?, ?)`, [org, unit, sourceUnit, mode, album, actor]
   );
-  await makeGrant(shared, 'collaborate');
+  const sharedGrant = await makeGrant(shared, 'collaborate');
   await makeGrant(readOnly, 'read');
   const staleGrant = await makeGrant(stale, 'collaborate');
   await makeGrant(archived, 'collaborate', archivedUnit);
@@ -800,6 +800,11 @@ async function main() {
     }
     const [freshFaces] = await pool.query('SELECT photo_id, project_id FROM photo_faces WHERE photo_id IN (?) ORDER BY photo_id', [freshCopies]);
     assert.deepEqual(freshFaces, [{ photo_id: freshCopies[0], project_id: shared }], 'An independently scheduled copy finishes recognition in its destination album');
+    const reviewStatus = await request(`/api/projects/${shared}/sharing-status`);
+    assert.equal(reviewStatus.sharing.mode, 'collaborate');
+    await pool.query('UPDATE internal_shares SET revoked_at = NOW() WHERE id = ?', [sharedGrant]);
+    const afterRevocation = await request(`/api/projects/${shared}?includeFaces=0`, { status: 404 });
+    assert.deepEqual(afterRevocation, { error: 'PROJECT_NOT_FOUND' });
     console.log('album photo transfer: permissions, independent media, face and similarity data, and rollback passed');
   } finally {
     await new Promise(resolve => server.close(resolve));
