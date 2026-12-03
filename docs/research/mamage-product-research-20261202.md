@@ -230,3 +230,7 @@ Word 把根据材料起草、修改选定文字、审阅后保留或放弃生成
 ### 人数和采访原话进入版面之前
 
 美联社的编辑原则要求直接引语保留原话，转述时要忠实保留原意，并交代与报道有关的来源背景。面向校园供稿，模板中的“参与者原话”可以直接和本次采访简报核对。若模型给出了材料中找不到的引语，编辑仍可先采用已有依据的活动名称，回来补原文。对人数采用完整数字和单位的核对，可在进入版面前拦住把 120 人写成 20 人这类错误。材料本身的真实性及发言人归属还需编辑判断。[美联社的引语及来源规范](https://www.ap.org/about/news-values-and-principles/telling-the-story/)
+
+### 连续核对 AI 候选照片时的键盘操作
+
+Lightroom Classic 有在标记选片后前进到下一张的组合键。W3C 的模态对话框示例将键盘焦点留在当前窗口，关闭后回到发起操作的位置。MaMage 一次审核可能连续打开多张候选，还要从相册拿图回来。用四张候选连续确认，可分别检查审核过程中能否只用键盘往前走，以及最后能否回到最初那张卡片。相册表单另需核对日历打开时的 Tab 和 Esc。[Adobe Lightroom Classic 快捷键](https://helpx.adobe.com/lightroom-classic/desktop/introduction-to-lightroom-classic/keyboard-shortcuts.html) · [W3C 模态对话框键盘操作](https://www.w3.org/WAI/ARIA/apg/patterns/dialog-modal/)

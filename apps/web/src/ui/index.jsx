@@ -1,4 +1,6 @@
 import { movePopupFocus } from './PopupMenu';
+import { cycleDialogTab, useModalFocus } from './dialogFocus';
+import { isComposingKey } from '../utils/keyboard';
 import React from 'react';
 import { createRoot } from 'react-dom/client';
 import { createPortal } from 'react-dom';
@@ -170,6 +172,11 @@ function DateTimePicker({ className = '', popoverClassName = '', followScroll = 
   });
   const triggerRef = React.useRef(null);
   const popRef = React.useRef(null);
+  const popId = React.useId();
+  const closePop = React.useCallback(() => {
+    setOpen(false);
+    triggerRef.current?.focus({ preventScroll: true });
+  }, []);
 
   const updatePosition = React.useCallback(() => {
     if (!triggerRef.current) return;
@@ -207,6 +214,12 @@ function DateTimePicker({ className = '', popoverClassName = '', followScroll = 
 
   React.useEffect(() => {
     if (!open) return undefined;
+    const onKey = event => {
+      if (event.key !== 'Escape' || event.defaultPrevented || isComposingKey(event)) return;
+      if (event.target !== triggerRef.current && !popRef.current?.contains(event.target)) return;
+      event.preventDefault();
+      closePop();
+    };
     const onDown = (e) => {
       if (popRef.current && popRef.current.contains(e.target)) return;
       if (triggerRef.current && triggerRef.current.contains(e.target)) return;
@@ -217,20 +230,22 @@ function DateTimePicker({ className = '', popoverClassName = '', followScroll = 
       if (followScroll) updatePosition();
       else setOpen(false);
     };
+    document.addEventListener('keydown', onKey, true);
     document.addEventListener('mousedown', onDown);
     window.addEventListener('scroll', onScroll, true);
     window.addEventListener('resize', onScroll);
     return () => {
+      document.removeEventListener('keydown', onKey, true);
       document.removeEventListener('mousedown', onDown);
       window.removeEventListener('scroll', onScroll, true);
       window.removeEventListener('resize', onScroll);
     };
-  }, [open, followScroll, updatePosition]);
+  }, [open, followScroll, updatePosition, closePop]);
 
   const commitDate = (d) => {
     const base = parsed || { hh: 9, mi: 0 };
     onChange?.(formatDateTimeValue({ y: view.y, mo: view.mo, d, hh: base.hh, mi: base.mi }, dateOnly));
-    if (dateOnly) setOpen(false); // 只选日期时点选即完成
+    if (dateOnly) closePop(); // 只选日期时点选即完成
   };
   const commitTime = (hh, mi) => {
     const now = new Date();
@@ -265,7 +280,7 @@ function DateTimePicker({ className = '', popoverClassName = '', followScroll = 
   }
 
   const pop = open && pos && typeof document !== 'undefined' ? createPortal(
-    <div ref={popRef} className={cx('mamage-dtp-pop', popoverClassName)} style={pos} role="dialog" aria-label="选择日期时间">
+    <div ref={popRef} id={popId} className={cx('mamage-dtp-pop', popoverClassName)} style={pos} role="dialog" aria-label="选择日期时间">
       <div className="mamage-dtp-head">
         <button type="button" onClick={() => shiftMonth(-1)} aria-label="上个月">‹</button>
         <span>{view.y} 年 {view.mo} 月</span>
@@ -300,9 +315,9 @@ function DateTimePicker({ className = '', popoverClassName = '', followScroll = 
       </div>
       <div className="mamage-dtp-foot">
         {clearable ? (
-          <button type="button" className="mamage-dtp-clear" onClick={() => { onChange?.(null); setOpen(false); }}>清除</button>
+          <button type="button" className="mamage-dtp-clear" onClick={() => { onChange?.(null); closePop(); }}>清除</button>
         ) : <span />}
-        <button type="button" className="mamage-dtp-ok" onClick={() => setOpen(false)}>完成</button>
+        <button type="button" className="mamage-dtp-ok" onClick={closePop}>完成</button>
       </div>
     </div>,
     document.body,
@@ -313,6 +328,7 @@ function DateTimePicker({ className = '', popoverClassName = '', followScroll = 
       <button
         type="button"
         ref={triggerRef}
+        aria-controls={popId} aria-haspopup="dialog" aria-expanded={open}
         title={title}
         disabled={disabled}
         className={cx('mamage-input-wrapper mamage-dtp-trigger', className)}
@@ -618,24 +634,27 @@ function Modal({
   maskRef,
   zIndex,
   lockWhilePending = false,
+  lockBackground = false,
 }) {
   const [pending, setPending] = React.useState(false);
   const titleId = React.useId();
   const dialogRef = React.useRef(null);
   const locked = lockWhilePending && pending;
   const canDismiss = closable && !locked;
+  useModalFocus(visible, dialogRef, lockBackground);
 
-  // Esc 关闭（标准弹窗交互；输入法组合键期间不触发）
+  // Only the topmost modal handles keyboard navigation.
   React.useEffect(() => {
     if (!visible || typeof document === 'undefined') return undefined;
     const onKey = (e) => {
-      if (e.key !== 'Escape' || e.isComposing || e.defaultPrevented || document.querySelector('dialog:modal')) return;
+      if (!['Tab', 'Escape'].includes(e.key) || isComposingKey(e) || e.defaultPrevented || document.querySelector('dialog:modal')) return;
       let topMask, topLayer = -Infinity;
       for (const mask of document.querySelectorAll('.mamage-modal-mask')) {
         const layer = Number.parseInt(getComputedStyle(mask).zIndex, 10) || 0;
         if (layer >= topLayer) { topMask = mask; topLayer = layer; }
       }
       if (topMask !== dialogRef.current?.parentElement) return;
+      if (e.key === 'Tab') { cycleDialogTab(e, dialogRef.current); return; }
       e.preventDefault();
       if (canDismiss) onCancel?.();
     };
@@ -667,6 +686,7 @@ function Modal({
     >
       <div
         ref={dialogRef}
+        tabIndex={-1}
         className={cx('mamage-modal', className)}
         style={{ width }}
         role="dialog"
@@ -728,14 +748,12 @@ function MotionModal({ visible, onCancel, className = '', ...rest }) {
 
 Modal.confirm = function confirm({ title = '确认操作', content, okText = '确定', cancelText = '取消', okButtonProps, onOk, onCancel } = {}) {
   if (typeof document === 'undefined') return;
-  const openedFrom = document.activeElement;
   const host = document.createElement('div');
   document.body.appendChild(host);
   const root = createRoot(host);
   const cleanup = () => {
     root.unmount();
     host.remove();
-    if (openedFrom?.isConnected) openedFrom.focus({ preventScroll: true });
   };
 
   function ConfirmModal() {

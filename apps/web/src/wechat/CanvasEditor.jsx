@@ -695,7 +695,7 @@ function BlockToolbar({
       }
 
       {isImageCard &&
-      <div className="cve-toolbar-row cve-toolbar-row--ctx" onPointerDown={toolbarRowGuard}>
+      <div className="cve-toolbar-row cve-toolbar-row--ctx" onPointerDown={event => event.stopPropagation()}>
           <span className="cve-toolbar-label">组图</span>
           <div role="group" aria-label="组图列数">
             {[1, 2, 3].map((columns) => <button key={columns} type="button" className={`cve-toolbar-btn${(block.galleryColumns || 1) === columns ? ' is-on' : ''}`}
@@ -706,7 +706,7 @@ function BlockToolbar({
         </div>
       }
       {isImageCard &&
-      <div className="cve-toolbar-row cve-toolbar-row--ctx" onPointerDown={toolbarRowGuard}>
+      <div className="cve-toolbar-row cve-toolbar-row--ctx" onPointerDown={event => event.stopPropagation()}>
           <span className="cve-toolbar-label">宽</span>
           {IMG_WIDTH_CHOICES.map((w) =>
         <button key={w} type="button" className={`cve-toolbar-btn${(imgStyle.widthPct || 100) === w ? ' is-on' : ''}`} onClick={() => onImgStyle({ ...imgStyle, widthPct: w })}>{w}%</button>

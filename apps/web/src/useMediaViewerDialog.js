@@ -1,4 +1,6 @@
 import React from 'react';
+import { cycleDialogTab } from './ui/dialogFocus';
+import { isComposingKey } from './utils/keyboard';
 
 export default function useMediaViewerDialog(open, onClose, onMove) {
   const dialogRef = React.useRef(null);
@@ -12,7 +14,7 @@ export default function useMediaViewerDialog(open, onClose, onMove) {
     const previous = document.activeElement;
     (closeButtonRef.current || dialog).focus({ preventScroll: true });
     const onKey = event => {
-      if (event.defaultPrevented || (!dialog.contains(event.target) && document.activeElement !== document.body)) return;
+      if (event.defaultPrevented || isComposingKey(event) || (!dialog.contains(event.target) && document.activeElement !== document.body)) return;
       if (event.key === 'Escape') {
         event.stopPropagation();
         event.preventDefault();
@@ -25,16 +27,7 @@ export default function useMediaViewerDialog(open, onClose, onMove) {
         actions.current.onMove(event.key === 'ArrowLeft' ? -1 : 1);
         return;
       }
-      if (event.key !== 'Tab') return;
-      const controls = [...dialog.querySelectorAll('button, a[href], input, textarea, select, video[controls], summary, [tabindex]')]
-        .filter(element => !element.matches(':disabled, [tabindex="-1"]') && !element.closest('[inert], [aria-hidden="true"]')
-          && element.getClientRects().length && getComputedStyle(element).visibility !== 'hidden');
-      const first = controls[0], last = controls[controls.length - 1];
-      const active = document.activeElement;
-      if (!controls.includes(active) || active === (event.shiftKey ? first : last)) {
-        event.preventDefault();
-        ((event.shiftKey ? last : first) || dialog).focus({ preventScroll: true });
-      }
+      if (event.key === 'Tab') cycleDialogTab(event, dialog);
     };
     document.addEventListener('keydown', onKey);
     return () => {

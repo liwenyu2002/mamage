@@ -1188,7 +1188,11 @@ async function main() {
         const cue = dialog.getByRole('button', { name: /录下了第一段/ });
         await cue.focus(); await page.keyboard.press('Enter');
         assert.equal(await cue.getAttribute('aria-pressed'), 'true');
-        await page.waitForFunction(() => { const video = document.querySelector('.ve-transcript-cut video'); return video?.paused && video.currentTime >= 5.90 && video.currentTime < 6.15; }).catch(async () => {
+        // The 3.6-second excerpt must actually play after loading and seeking.
+        await page.waitForFunction(() => {
+          const video = document.querySelector('.ve-transcript-cut video');
+          return video?.paused && video.currentTime >= 5.90 && video.currentTime < 6.15;
+        }, undefined, { timeout: 15000 }).catch(async () => {
           const state = await dialog.locator('video').evaluate(v => [v.currentTime, v.paused, v.duration, v.readyState, v.error?.code]);
           throw Error('试听结束状态 ' + JSON.stringify(state));
         });
@@ -1809,6 +1813,9 @@ async function main() {
       assert.equal(JSON.stringify(saved.doc).includes('selectionKey'), false);
       // Edit the screen-reader description independently of the printed caption.
       const kept = page.locator('[data-cve-uid="slot-0"].cve-block');
+      await kept.locator('[data-cve-slot="caption"]').click();
+      await kept.getByRole('button', {name:'75%', exact:true}).click();
+      assert.equal(await kept.locator('img').evaluate(img => img.style.width), '75%', 'Changing photo width commits the active caption');
       await kept.locator('[data-cve-slot="caption"]').click();
       await page.getByRole('button', {name:'替代文本',exact:true}).click();
       const description = page.getByRole('dialog', {name:'图片替代文本'});
@@ -3295,7 +3302,10 @@ async function main() {
         if (name === 'draftRecovery') assert.deepEqual([...discardedDrafts], [503, 502, 501]);
         results.push({ name, passed: true });
       }
-      catch (error) { results.push({ name, passed: false, error: error.message.split('\n').slice(0, 4).join('\n'), url: page.url(), errors }); }
+      catch (error) {
+        const at = error.stack?.split('\n').find(line => line.includes(__filename + ':'))?.trim();
+        results.push({ name, passed: false, error: error.message.slice(0, 800), at, url: page.url(), errors });
+      }
       finally { await context.close(); }
     }
     console.log(JSON.stringify(results, null, 2));

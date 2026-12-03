@@ -74,7 +74,9 @@ async function main() {
         await page.getByRole('button', { name: '删除标签 校园活动' }).click();
         await page.getByRole('button', { name: '删除标签 劳动' }).click();
         assert.equal(await page.locator('.album-tag').count(), 0);
-        await page.getByRole('button', { name: '选择活动日期' }).click();
+        const dateTrigger = page.getByRole('button', { name: '选择活动日期' });
+        const calendarId = await dateTrigger.getAttribute('aria-controls');
+        await dateTrigger.click();
         const calendar = page.locator('.album-form-calendar');
         await calendar.waitFor();
         await page.waitForTimeout(650);
@@ -89,7 +91,15 @@ async function main() {
             ? alpha >= .9
             : alpha >= .8 && (style.backdropFilter || style.webkitBackdropFilter)?.includes('blur(');
         }), 'Calendar uses readable glass, with a high-opacity fill only in fallback');
+        await dateTrigger.focus();
+        await page.keyboard.press('Tab');
+        assert.ok(await calendar.evaluate(el => el.contains(document.activeElement)), 'Tab enters the open calendar');
+        await page.keyboard.press('Escape');
+        assert.equal(await calendar.count(), 0);
+        assert.ok(await dateTrigger.evaluate(el => el === document.activeElement), 'Closing the calendar returns to its trigger');
+        await page.keyboard.press('Enter');
         await calendar.getByRole('button', { name: '15', exact: true }).click();
+        assert.equal(await page.evaluate(() => document.activeElement.getAttribute('aria-controls')), calendarId);
         assert.equal(await calendar.count(), 0);
         assert(await page.locator('.album-details-fields .mamage-dtp-value').textContent());
 
