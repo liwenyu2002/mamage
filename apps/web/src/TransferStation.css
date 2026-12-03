@@ -60,5 +60,125 @@
   .station-action-grid button:hover, .station-expiry-grid button:hover, .station-trigger:hover { background: var(--app-raised, #f2f4f6); }
 }
 .station-launcher button:focus-visible { outline: 2px solid currentColor; outline-offset: 2px; }
-.transfer-preview-panel { display: grid; gap: 10px; }
-.transfer-item-remove { padding: 3px 0; font-weight: 600; }
+.station-panel.is-preview {
+  display: flex;
+}
+.transfer-preview-panel {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+.transfer-preview-heading, .transfer-preview-controls {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 4px 8px;
+  font-size: 13px;
+}
+.transfer-preview-summary {
+  color: var(--app-muted, #516071);
+  font-size: 12px;
+}
+.transfer-preview-filter, .transfer-preview-copy {
+  display: grid;
+  gap: 4px;
+  flex: none;
+}
+.transfer-preview-search {
+  display: flex;
+  gap: 6px;
+}
+.transfer-preview-search input {
+  flex: 1;
+  box-sizing: border-box;
+  min-width: 0;
+  min-height: 42px;
+  padding: 6px 9px;
+  border: 1px solid var(--app-line, #d9dde2);
+  border-radius: 9px;
+  background: var(--app-surface, #fff);
+  color: inherit;
+  font: inherit;
+  font-size: 16px;
+}
+.transfer-preview-search input::-webkit-search-cancel-button { display: none; }
+.transfer-preview-heading button, .transfer-preview-search button, .transfer-preview-controls button {
+  min-height: 32px;
+  padding: 3px 4px;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+.transfer-preview-controls .mamage-select-selection {
+  min-height: 34px;
+  padding-inline: 7px;
+  font-size: 12px;
+}
+.transfer-preview-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-height: min-content;
+  min-width: 0;
+  padding: 2px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+.transfer-preview-list:has(.transfer-media-item) { min-height: 88px; }
+.transfer-preview-list .transfer-media-item {
+  display: flex;
+  align-items: center;
+  flex: none;
+  gap: 8px;
+  padding: 6px 8px;
+  border: 1px solid var(--app-line, rgba(255,255,255,0.66));
+  border-radius: 12px;
+  background: var(--app-surface, rgba(255,255,255,0.55));
+  cursor: grab;
+}
+.transfer-preview-list input[type="checkbox"] { flex: none; }
+.transfer-preview-list .transfer-thumb {
+  position: relative;
+  flex: 0 0 72px;
+  height: 72px;
+  overflow: hidden;
+  border-radius: 8px;
+  background: var(--app-raised, #f1f5f9);
+}
+.transfer-thumb img { display: block; width: 100%; height: 100%; object-fit: cover; }
+.transfer-thumb span {
+  position: absolute;
+  right: 4px;
+  bottom: 4px;
+  padding: 2px 5px;
+  border-radius: 6px;
+  background: rgba(15,23,42,0.78);
+  color: #fff;
+  font-size: 10px;
+  font-weight: 700;
+}
+.transfer-item-details {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  font-size: 13px;
+}
+.transfer-item-remove { padding: 4px 0; font-weight: 600; }
+.transfer-preview-list .transfer-empty {
+  display: grid;
+  gap: 4px;
+  padding: 16px 6px;
+  text-align: center;
+  font-size: 13px;
+  color: var(--app-muted, #516071);
+}

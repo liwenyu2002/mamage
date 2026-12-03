@@ -1,14 +1,14 @@
 import { ALBUM_TRANSFER_LIMIT, albumTransferBatch } from '../../server/lib/editor_shared/albumTransferBatch.mjs';
-import PhotoTransferBatchSelect from './PhotoTransferBatchSelect';
+import TransferStationPreview from './TransferStationPreview';
 import { hasDragType, PHOTO_DRAG_TYPE, readDraggedPhotos, STATION_PHOTO_DRAG_TYPE, writeDraggedPhotos } from './utils/photoDrag';
 import React from 'react';
 import useMaxWidth from './useMaxWidth';
 import storeTransferItems from './storeTransferItems';
 import ReactDOM from 'react-dom';
 import { Archive, ArrowDownToLine, ClipboardCopy, FolderInput, List, Share2, Trash2, X } from 'lucide-react';
-import { getMediaThumbnail, getPhotoId, countMediaItems, formatMediaSummary } from './utils/photoMedia';
+import { getPhotoId, countMediaItems, formatMediaSummary } from './utils/photoMedia';
 import './TransferStation.css';
-import { Button, Toast, Tooltip, Modal } from './ui';
+import { Toast, Tooltip, Modal } from './ui';
 import { getAll, clear, getMediaKind, subscribe, removeById, canDragStationPhotos } from './services/transferStore';
 import { normalizeNewsPhoto } from './utils/newsPhotoSelection';
 import { resolveAssetUrl } from './services/request';
@@ -21,10 +21,6 @@ import { getToken } from './services/authService';
 import useShareLink from './useShareLink';
 import { createPublicShare } from './services/workspaceService';
 import { prepareAlbumPhotoSelection } from './services/photoAlbumTransferService';
-
-function getMediaLabel(item) {
-  return getMediaKind(item) === 'video' ? '视频' : '照片';
-}
 
 function readStationMedia() {
   const items = getAll();
@@ -269,8 +265,8 @@ export default function TransferStation({ stationSelectionRef, onInternalShare, 
     onInternalShare(selection.ids);
   };
 
-  const startAlbumCopy = () => {
-    const selection = { ...eligible, photoIds: batchIds };
+  const startAlbumCopy = (photoIds, filtering) => {
+    const selection = { ...eligible, photoIds, ignoredCount: filtering ? 0 : eligible.ignoredCount };
     if (!selection.photoIds.length) return Toast.warning('中转站内没有已入库的照片');
     hideMenu();
     onCopyAlbumPhotos(selection);
@@ -476,88 +472,6 @@ export default function TransferStation({ stationSelectionRef, onInternalShare, 
     </div> :
   null;
 
-  const previewPanelNode = open && view === 'preview' && <div className="transfer-preview-panel">
-      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', padding: '0 6px' }}>
-        <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
-          <div style={{ fontSize: 13, color: 'var(--app-text, #0f172a)', fontWeight: 700 }}>已存入 ({count})</div>
-          <div style={{ fontSize: 11, color: 'var(--app-muted, #64748b)' }}>{stationMediaSummary}</div>
-        </div>
-        <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-          {onInternalShare && <button type="button" onClick={startInternalShare}
-        style={{ border: 0, background: 'transparent', color: 'var(--app-text, #111)', fontSize: 12, fontWeight: 700, cursor: 'pointer' }}>
-            内部分享
-          </button>}
-          <button type="button" style={{ border: 0, background: 'transparent', color: 'var(--app-text, #26333b)', fontSize: 12, cursor: 'pointer' }}
-        onClick={() => changeView('actions')}>返回</button>
-        </div>
-      </div>
-
-      {onCopyAlbumPhotos && eligible.photoIds.length > 0 && <>
-        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
-          <span>本次已选 {batchIds.length} 张</span>
-          <PhotoTransferBatchSelect count={eligible.photoIds.length} label="选择复制批次"
-            onSelect={start => setBatchSelection(new Set(albumTransferBatch(eligible.photoIds, start)))} />
-          <button type="button" onClick={() => setBatchSelection(batchIds.length ? new Set() : null)}>
-            {batchIds.length ? '清空选择' : '选择前 ' + Math.min(ALBUM_TRANSFER_LIMIT, eligible.photoIds.length) + ' 张'}
-          </button>
-        </div>
-        <Button type="tertiary" size="small" disabled={!batchIds.length} onClick={startAlbumCopy}
-          icon={<FolderInput size={15} />}>复制到相册</Button>
-      </>}
-      <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-        {items && items.length ? items.map((p, idx) => {
-          const thumbnail = getMediaThumbnail(p);
-          const photoId = getPhotoId(p);
-          return <div
-        key={p.id || p.url}
-        className="transfer-media-item"
-        draggable
-        onDragStart={(e) => handleItemDragStart(e, p)}
-        onDragEnd={handleItemDragEnd}
-        title="拖出这项素材"
-        style={{ display: 'flex', alignItems: 'center', gap: 10, padding: '6px 8px', borderRadius: 12, background: 'var(--app-surface, rgba(255,255,255,0.55))', border: '1px solid var(--app-line, rgba(255,255,255,0.66))', cursor: 'grab' }}>
-        
-            {onCopyAlbumPhotos && eligibleIds.has(photoId) && <input type="checkbox"
-              aria-label={`选择第 ${idx + 1} 项用于复制`} checked={chosenIds.has(photoId)}
-              disabled={!chosenIds.has(photoId) && batchIds.length >= ALBUM_TRANSFER_LIMIT}
-              onChange={() => toggleCopyItem(photoId)} />}
-            <div className="transfer-thumb" style={{ width: 72, height: 72, overflow: 'hidden', borderRadius: 8, flex: '0 0 72px', background: 'var(--app-raised, #f1f5f9)', position: 'relative' }}>
-              {thumbnail && <img src={thumbnail} alt="" loading="lazy" decoding="async" style={{ width: '100%', height: '100%', objectFit: 'cover', display: 'block' }} />}
-              <span style={{ position: 'absolute', right: 4, bottom: 4, padding: '2px 5px', borderRadius: 6, background: 'rgba(15,23,42,0.78)', color: '#fff', fontSize: 10, fontWeight: 700 }}>
-                {getMediaLabel(p)}
-              </span>
-            </div>
-            <div style={{ flex: 1, display: 'flex', flexDirection: 'column', gap: 6, minWidth: 0 }}>
-              <div style={{ fontSize: 12, color: 'var(--app-text, #1e293b)' }}>
-                {p.projectTitle ?
-            <>
-                    来自
-                    <span style={{ fontWeight: 700, color: 'var(--app-text, #111)', display: 'inline', whiteSpace: 'normal', wordBreak: 'break-word', margin: '0 4px' }}>
-                      {p.projectTitle.length > 12 ? p.projectTitle.slice(0, 12) + '...' : p.projectTitle}
-                    </span>
-                    的{getMediaLabel(p)}
-                  </> :
-            p.id || p.url || '未命名'}
-              </div>
-              {!photoId && <small>缺少图库编号</small>}
-              <div style={{ display: 'flex', gap: 8 }}>
-                <button type="button" className="transfer-item-remove" onClick={() => handleRemove(p)}>移出中转站</button>
-              </div>
-            </div>
-          </div>;
-      }) :
-      <div className="transfer-empty" style={{ padding: '22px 12px', color: 'var(--app-muted, rgba(20,32,50,0.5))', textAlign: 'center', fontSize: 12.5, display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 8 }}>
-            <svg width="30" height="30" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-              <path d="M4 8h16M6 8l1.2 11a2 2 0 0 0 2 1.8h5.6a2 2 0 0 0 2-1.8L18 8M9 8V6a3 3 0 0 1 6 0v2" />
-            </svg>
-            <span>中转站还是空的</span>
-            <span style={{ fontSize: 11.5 }}>在相册里选择照片或视频后点"存入"即可暂存到这里</span>
-          </div>
-      }
-      </div>
-    </div>;
-
-
   // Keep download state mounted while removing the media launcher from account administration.
   if (hideLauncher) return <>{shareLinkDialog}{resumedTaskTray}</>;
 
@@ -592,8 +506,16 @@ export default function TransferStation({ stationSelectionRef, onInternalShare, 
       {!isMobile && <a className="station-feedback" href="https://aqzp8yijm6s.feishu.cn/share/base/form/shrcnwu5HlSiXlpt6JiqumTVKec"
         target="_blank" rel="noopener noreferrer">反馈问题</a>}
       {isMobile ? trigger : <Tooltip content="选中素材后存入，或直接拖到中转站" position="left">{trigger}</Tooltip>}
-      {open && <section ref={panelRef} id={panelId} className="station-panel" tabIndex={-1} aria-label="中转站操作">
-        {view === 'preview' ? previewPanelNode : <>
+      {open && <section ref={panelRef} id={panelId} className={`station-panel${view === 'preview' ? ' is-preview' : ''}`} tabIndex={-1} aria-label="中转站操作">
+        {view === 'preview' ?
+          <TransferStationPreview items={items} summary={stationMediaSummary} onBack={() => changeView('actions')}
+            onInternalShare={onInternalShare && startInternalShare} onRemove={handleRemove}
+            onDragStart={handleItemDragStart} onDragEnd={handleItemDragEnd}
+            copy={onCopyAlbumPhotos && {
+              batchIds, chosenIds, eligibleIds, onCopy: startAlbumCopy, toggleItem: toggleCopyItem,
+              selectBatch: start => setBatchSelection(new Set(albumTransferBatch(eligible.photoIds, start))),
+              reset: () => setBatchSelection(batchIds.length ? new Set() : null),
+            }} /> : <>
           <div className="station-panel-heading"><strong>{view === 'expiry' ? '分享有效期' : '中转站'}</strong>
             {view === 'expiry' ? <button type="button" onClick={() => changeView('actions')}>返回</button> : <span>{stationMediaSummary}</span>}
           </div>
