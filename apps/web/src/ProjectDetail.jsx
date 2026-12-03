@@ -13,12 +13,13 @@ import PhotoSelectionBadges from './PhotoSelectionBadges';
 import PhotoTagPreview from './PhotoTagPreview';
 import StagedMediaPreview from './StagedMediaPreview';
 import useUploadStaging, { acceptedUploadFiles, groupStagedFiles, stagedFilesBySection, uploadFileGroups, MOBILE_MEDIA_ACCEPT, DESKTOP_MEDIA_ACCEPT } from './useUploadStaging';
-import { getMediaKind as getMediaTypeFromItem, isImageUrl, mediaDownloadName, videoFileSource } from './utils/photoMedia';
+import { mergeAlbumPhotoMetadata } from './utils/albumPhotoMetadata';
+import { getPhotoRecordId, getMediaKind as getMediaTypeFromItem, isImageUrl, mediaDownloadName, videoFileSource } from './utils/photoMedia';
 import { ViewerInfoButton, ViewerOriginalButton } from './ui/ViewerControls';
 import { createPhotoFaceRead } from './services/photoFaceRead';
 import useAlbumSelection from './useAlbumSelection';
 import { withEditorPick } from '../../server/lib/editor_shared/photoTags.mjs';
-import { AI_QUALITY_TAGS, formatAiQualityTooltip, getPhotoAiLabel, getPhotoAiQuality, getPhotoAiScore, rankSimilarPhotos } from './utils/photoQuality';
+import { AI_QUALITY_TAGS, formatAiQualityTooltip, getPhotoAiQuality, getPhotoAiScore, rankSimilarPhotos } from './utils/photoQuality';
 import { appendTagDraft, readAlbumTags, readPhotoTags } from './utils/photoTags';
 import TagEditor from './TagEditor';
 import { albumEditPayload } from './utils/albumMetadata';
@@ -158,15 +159,6 @@ function getVideoPlaybackCandidate(item) {
   return item.playbackSrc || item.playbackUrl || item.playback_url || item.playback || item.webPlaybackUrl || item.web_playback_url || '';
 }
 
-function getPhotoRecordId(item) {
-  if (!item || typeof item !== 'object') return null;
-  if (item.uploadPlaceholder) return null;
-  const raw = item.id || item.photoId || item.photo_id || item.imageId || item.image_id || null;
-  if (raw === null || raw === undefined) return null;
-  const sid = String(raw).trim();
-  return sid || null;
-}
-
 function HistogramView({ histogram }) {
   const bins = Array.isArray(histogram) && histogram.length ? histogram : Array(256).fill(0);
   const max = Math.max(1, ...bins);
@@ -190,7 +182,6 @@ function HistogramView({ histogram }) {
 
 function extractPhotoSemantic(photo) {
   const allTags = readPhotoTags(photo && photo.tags);
-  const aiLabel = getPhotoAiLabel(photo, allTags);
   const tags = allTags.filter((tag) => !AI_QUALITY_TAGS.includes(tag));
   const description = String(photo && (photo.description || photo.desc) || '').trim();
   const aiStatus = normalizePhotoAiStatus(photo && (
@@ -204,7 +195,6 @@ function extractPhotoSemantic(photo) {
   return {
     tags,
     description,
-    aiLabel,
     aiStatus,
     analysisPending: ACTIVE_ANALYSIS_STATUSES.has(aiStatus),
     analysisFailed: aiStatus === 'failed',
@@ -674,8 +664,10 @@ function ProjectDetailInner({
     }
   }, [faceSplitConfirming]);
   // parsed photo tags and descriptions indexed by photo ID
-  const [photoTagsMap, setPhotoTagsMap] = React.useState({});
-  const [photoDescMap, setPhotoDescMap] = React.useState({});
+  const [photoInfo, setPhotoInfo] = React.useState(() => new Map());
+  const rememberPhotoMetadata = React.useCallback(photos => {
+    setPhotoInfo(previous => mergeAlbumPhotoMetadata(previous, photos));
+  }, []);
   const [photoAnalysisPendingMap, setPhotoAnalysisPendingMap] = React.useState({});
   const photoPolling = React.useMemo(() => createPhotoStatusPolling(getPhotoById),
     [projectId, readOnly, currentUser?.id, shareUnitId]);
@@ -687,7 +679,6 @@ function ProjectDetailInner({
   // AI selection mode toggle
   const [showAILabels, setShowAILabels] = React.useState(false);
   // AI quality labels (recommended/medium/rejected) indexed by photo ID
-  const [photoAILabelMap, setPhotoAILabelMap] = React.useState({});
   // viewer-based photo edit (tags & description)
   const [viewerEditSaving, setViewerEditSaving] = React.useState(false);
   const [viewerEditError, setViewerEditError] = React.useState('');
@@ -894,6 +885,16 @@ function ProjectDetailInner({
     if (next.length !== current.length) applyGalleryMetas(next);
   }, [applyGalleryMetas]);
 
+  const rememberAlbumPhotos = React.useCallback(metas => {
+    rememberPhotoMetadata(metas);
+    const adjustments = {};
+    for (const meta of metas) {
+      const id = getPhotoRecordId(meta);
+      if (id && Object.hasOwn(meta, 'adjustments')) adjustments[id] = normalizePhotoAdjustments(meta.adjustments);
+    }
+    if (Object.keys(adjustments).length) setPhotoAdjustmentsMap(previous => ({ ...previous, ...adjustments }));
+  }, [rememberPhotoMetadata]);
+
   // helper: construct aligned images (src strings) and metas (original objects) from project detail
   const buildImagesAndMetas = React.useCallback((detail) => {
     if (!detail) return { images: [], metas: [] };
@@ -906,10 +907,6 @@ function ProjectDetailInner({
         if (id) records.set(id, photo);
       }
     }
-    const tagsMap = {};
-    const descMap = {};
-    const aiLabelMap = {};
-    const adjustmentsMap = {};
     const metas = [];
     items.forEach((item, index) => {
       if (!item) return;
@@ -920,32 +917,10 @@ function ProjectDetailInner({
       if (!meta.thumbSrc) return;
       meta.id = meta.id || id;
       metas.push(meta);
-      if (!meta.id) return;
-      const semantic = extractPhotoSemantic(meta);
-      if (Object.hasOwn(meta, 'tags')) {
-        tagsMap[meta.id] = semantic.tags;
-      }
-      if (Object.hasOwn(meta, 'tags') || getPhotoAiScore(meta) !== null) aiLabelMap[meta.id] = semantic.aiLabel;
-      if (Object.hasOwn(meta, 'description') || Object.hasOwn(meta, 'desc')) {
-        descMap[meta.id] = Object.hasOwn(meta, 'description') ? meta.description ?? '' : meta.desc ?? '';
-      }
-      if (Object.hasOwn(meta, 'adjustments')) adjustmentsMap[meta.id] = normalizePhotoAdjustments(meta.adjustments);
     });
-    // Omitted fields retain the prior value. Explicit empty fields clear it.
-    if (Object.keys(tagsMap).length) {
-      setPhotoTagsMap((prev) => ({ ...(prev || {}), ...tagsMap }));
-    }
-    if (Object.keys(descMap).length) {
-      setPhotoDescMap((prev) => ({ ...(prev || {}), ...descMap }));
-    }
-    if (Object.keys(aiLabelMap).length) {
-      setPhotoAILabelMap((prev) => ({ ...(prev || {}), ...aiLabelMap }));
-    }
-    if (Object.keys(adjustmentsMap).length) {
-      setPhotoAdjustmentsMap((prev) => ({ ...(prev || {}), ...adjustmentsMap }));
-    }
+    rememberAlbumPhotos(metas);
     return { images: metas.map(meta => meta.thumbSrc), metas };
-  }, []);
+  }, [rememberAlbumPhotos]);
 
   React.useEffect(() => {
     if (!projectId) return undefined;
@@ -1139,9 +1114,7 @@ function ProjectDetailInner({
     const semantic = extractPhotoSemantic(photo);
     const normalized = normalizePhotoForGallery(photo);
 
-    setPhotoTagsMap((prev) => ({ ...(prev || {}), [photoId]: semantic.tags }));
-    setPhotoDescMap((prev) => ({ ...(prev || {}), [photoId]: semantic.description }));
-    setPhotoAILabelMap((prev) => ({ ...(prev || {}), [photoId]: semantic.aiLabel }));
+    rememberPhotoMetadata([photo]);
 
     if (normalized) {
       setPhotoMetas((prev) => {
@@ -1168,49 +1141,34 @@ function ProjectDetailInner({
     }
 
     return semantic.hasAnalysis || !semantic.analysisPending;
-  }, []);
+  }, [rememberPhotoMetadata]);
 
   const prependUploadedPhotos = React.useCallback((photos) => {
-    const normalized = (Array.isArray(photos) ? photos : []).
-    map(normalizePhotoForGallery).
-    filter(Boolean);
-    if (!normalized.length) return [];
-
-    const patchesById = {};
-    normalized.forEach(({ meta }) => {
-      const photoId = getPhotoRecordId(meta);
-      if (!photoId) return;
-      patchesById[photoId] = meta;
-      const semantic = extractPhotoSemantic(meta);
-      setPhotoTagsMap((prev) => ({ ...(prev || {}), [photoId]: semantic.tags }));
-      setPhotoDescMap((prev) => ({ ...(prev || {}), [photoId]: semantic.description }));
-      setPhotoAILabelMap((prev) => ({ ...(prev || {}), [photoId]: semantic.aiLabel }));
-      if (semantic.analysisPending) {
-        setPhotoAnalysisPendingMap((prev) => ({ ...(prev || {}), [photoId]: true }));
-      }
-      if (meta.adjustments) {
-        setPhotoAdjustmentsMap((prev) => ({ ...(prev || {}), [photoId]: normalizePhotoAdjustments(meta.adjustments) }));
-      }
-    });
-
-    const currentMetas = Array.isArray(photoMetasRef.current) ? photoMetasRef.current : [];
-    const existingIds = new Set(currentMetas.map((meta) => getPhotoRecordId(meta)).filter(Boolean));
-    const freshMetas = normalized.
-    filter(({ meta }) => !existingIds.has(getPhotoRecordId(meta))).
-    map(({ meta }) => meta);
-    const updatedExisting = currentMetas.map((meta) => {
-      const photoId = getPhotoRecordId(meta);
-      return photoId && patchesById[photoId] ? { ...(meta || {}), ...patchesById[photoId] } : meta;
-    });
-    const nextMetas = [...freshMetas, ...updatedExisting];
-    applyGalleryMetas(nextMetas);
-    return normalized.map(({ meta }) => getPhotoRecordId(meta)).filter(Boolean);
-  }, [applyGalleryMetas]);
-
-  const scheduleAnalysisPolling = React.useCallback((id) => {
-    if (photoPolling.start('analysis', id, mergePhotoAnalysisResult)) {
-      setPhotoAnalysisPendingMap((prev) => prev[id] ? prev : { ...prev, [id]: true });
+    const updates = new Map();
+    for (const photo of photos) {
+      const entry = normalizePhotoForGallery(photo);
+      if (entry) updates.set(entry.meta.id, { ...updates.get(entry.meta.id), ...entry.meta });
     }
+    if (!updates.size) return [];
+    rememberAlbumPhotos([...updates.values()]);
+    const existing = photoMetasRef.current;
+    const fresh = new Map(updates);
+    const updated = existing.map(meta => {
+      const id = getPhotoRecordId(meta);
+      fresh.delete(id);
+      return updates.has(id) ? { ...meta, ...updates.get(id) } : meta;
+    });
+    applyGalleryMetas([...fresh.values(), ...updated]);
+    return [...updates.keys()];
+  }, [applyGalleryMetas, rememberAlbumPhotos]);
+
+  const scheduleAnalysisPolling = React.useCallback(ids => {
+    const pending = ids.filter(id => photoPolling.start('analysis', id, mergePhotoAnalysisResult));
+    if (!pending.length) return;
+    setPhotoAnalysisPendingMap(previous => {
+      const changed = pending.filter(id => !previous[id]);
+      return changed.length ? { ...previous, ...Object.fromEntries(changed.map(id => [id, true])) } : previous;
+    });
   }, [photoPolling, mergePhotoAnalysisResult]);
 
   const mergeVideoSemanticResult = React.useCallback((photo) => {
@@ -1273,40 +1231,38 @@ function ProjectDetailInner({
   React.useEffect(() => {
     if (readOnly) return;
     const metas = Array.isArray(photoMetas) ? photoMetas : [];
+    const pending = [];
     metas.forEach((meta) => {
       const photoId = getPhotoRecordId(meta);
       if (!photoId) return;
       const semantic = extractPhotoSemantic(meta);
       if (semantic.analysisPending && !semantic.hasAnalysis) {
-        scheduleAnalysisPolling(photoId);
+        pending.push(photoId);
       }
       if (isVideoMeta(meta) && getVideoUploadState(meta) === 'processing') {
         scheduleVideoPlaybackPolling(photoId);
       }
     });
+    scheduleAnalysisPolling(pending);
   }, [readOnly, photoMetas, scheduleAnalysisPolling, scheduleVideoPlaybackPolling]);
 
   const getPhotoSemanticState = React.useCallback((meta) => {
     const photoId = getPhotoRecordId(meta);
     const semantic = extractPhotoSemantic(meta);
-    const hasMappedTags = photoId && Object.prototype.hasOwnProperty.call(photoTagsMap || {}, photoId);
-    const mappedTags = hasMappedTags ? photoTagsMap[photoId] : undefined;
-    const hasMappedDesc = photoId && Object.prototype.hasOwnProperty.call(photoDescMap || {}, photoId);
-    const description = hasMappedDesc ? String(photoDescMap[photoId] || '').trim() : semantic.description;
-    const tags = Array.isArray(mappedTags) ? mappedTags : semantic.tags;
-    const hasAnalysis = Boolean(description || Array.isArray(tags) && tags.length);
-    const aiStatus = semantic.aiStatus;
-    const statusPending = ACTIVE_ANALYSIS_STATUSES.has(aiStatus);
+    const known = photoInfo.get(photoId);
+    const description = String(known?.description ?? semantic.description).trim();
+    const tags = known?.visibleTags ?? semantic.tags;
+    const hasAnalysis = Boolean(description || tags.length);
     return {
       photoId,
       description,
-      tags: Array.isArray(tags) ? tags : [],
+      tags,
       hasAnalysis,
-      aiStatus,
+      aiStatus: semantic.aiStatus,
       failed: semantic.analysisFailed,
-      pending: Boolean(photoId && (photoAnalysisPendingMap[photoId] || statusPending) && !hasAnalysis)
+      pending: Boolean(photoId && (photoAnalysisPendingMap[photoId] || semantic.analysisPending) && !hasAnalysis)
     };
-  }, [photoTagsMap, photoDescMap, photoAnalysisPendingMap]);
+  }, [photoInfo, photoAnalysisPendingMap]);
 
   React.useLayoutEffect(() => {
     if (albumSearchOptions) {
@@ -1447,7 +1403,7 @@ function ProjectDetailInner({
           activeAlbumSearch.current();
         } else {
           const uploadedIds = prependUploadedPhotos(uploadedPhotos);
-          uploadedIds.forEach(photoId => scheduleAnalysisPolling(photoId));
+          scheduleAnalysisPolling(uploadedIds);
         }
         void reloadGalleryFromServer().catch(() => {});
       }
@@ -2041,12 +1997,12 @@ function ProjectDetailInner({
     (photoMetas || []).forEach((meta) => {
       const photoId = getPhotoRecordId(meta);
       if (!photoId) return;
-      const label = photoAILabelMap[photoId];
+      const label = photoInfo.get(photoId)?.aiLabel;
       if (!isVideoMeta(meta) && label) stats[label]++;
     });
     stats.total = stats.recommended + stats.medium + stats.rejected;
     return stats;
-  }, [photoMetas, photoAILabelMap]);
+  }, [photoMetas, photoInfo]);
 
   const toggleAILabels = React.useCallback(() => {
     const nextVisible = !showAILabels;
@@ -2366,8 +2322,10 @@ function ProjectDetailInner({
     return meta.thumbSrc || images[index] || meta.originalSrc || meta.url || '';
   }, [photoMetas, images, directMediaUrlMap]);
 
-  const currentViewerMeta = React.useMemo(() => photoMetas?.[viewerIndex] || null, [photoMetas, viewerIndex]);
-  const currentViewerPhotoId = React.useMemo(() => getPhotoRecordId(currentViewerMeta), [currentViewerMeta]);
+  const viewerRow = photoMetas[viewerIndex] ?? null;
+  const currentViewerPhotoId = getPhotoRecordId(viewerRow);
+  const viewerInfo = photoInfo.get(currentViewerPhotoId);
+  const currentViewerMeta = React.useMemo(() => viewerInfo ? { ...viewerRow, ...viewerInfo } : viewerRow, [viewerRow, viewerInfo]);
   React.useLayoutEffect(() => {
     if (!viewerVisible || !currentViewerPhotoId) return;
     const controller = new AbortController();
@@ -3296,8 +3254,8 @@ function ProjectDetailInner({
   }, [canUploadPhotos]);
 
   // ========== Photo Editing Handlers ==========
-  const viewerSavedDescription = photoDescMap[currentViewerPhotoId] ?? currentViewerMeta?.description ?? '';
-  const viewerSavedTags = photoTagsMap[currentViewerPhotoId] ?? extractPhotoSemantic(currentViewerMeta).tags;
+  const viewerSavedDescription = currentViewerMeta?.description ?? currentViewerMeta?.desc ?? '';
+  const viewerSavedTags = viewerInfo?.visibleTags ?? extractPhotoSemantic(currentViewerMeta).tags;
   const viewerEditDescription = draftDescription ?? viewerSavedDescription;
   const viewerEditTags = draftTags ?? viewerSavedTags;
   const viewerDraftTags = appendTagDraft(viewerEditTags, viewerEditTagInput);
@@ -3335,11 +3293,10 @@ function ProjectDetailInner({
   const applyPhotoMetadata = React.useCallback((photoId, data) => {
     const tags = readPhotoTags(data.tags);
     const description = data.description ?? '';
-    setPhotoTagsMap(previous => ({ ...previous, [photoId]: tags.filter(tag => !AI_QUALITY_TAGS.includes(tag)) }));
-    setPhotoDescMap(previous => ({ ...previous, [photoId]: description }));
+    rememberPhotoMetadata([{ ...data, id: photoId }]);
     setPhotoMetas(previous => previous.map(item => getPhotoRecordId(item) === photoId
       ? { ...item, tags, description, descriptionSource: data.descriptionSource, tagsSource: data.tagsSource } : item));
-  }, []);
+  }, [rememberPhotoMetadata]);
   const persistViewerMetadata = async payload => {
     if (viewerEditRequest.current) return;
     if (!canEditItem(currentViewerMeta)) return Toast.warning('没有修改这张照片或视频的权限');
@@ -3708,6 +3665,7 @@ function ProjectDetailInner({
     const isVideo = isVideoMeta(meta);
     const videoUploadState = isVideo ? getVideoUploadState(meta) : '';
     const videoUnavailable = videoUploadState === 'processing' || videoUploadState === 'failed';
+    const known = photoInfo.get(getPhotoRecordId(meta));
     const captionId = `${galleryCaptionId}-${overallIndex}`;
     const mediaName = meta.title || meta.originalFilename || `第 ${overallIndex + 1} ${isVideo ? '个' : '张'}`;
     const mediaSrc = isVideo ? meta.thumbSrc || meta.thumbUrl || src || meta.originalSrc || meta.url : src;
@@ -3823,13 +3781,13 @@ function ProjectDetailInner({
               <span className="mamage-photo-checkmark" aria-hidden="true" />
             </label>
             }
-          <PhotoSelectionBadges photo={meta} aiLabel={!isVideo && showAILabels && photoAILabelMap[meta.id]}
-            recommended={(photoTagsMap[meta.id] ?? readPhotoTags(meta.tags)).includes('推荐')} />
+          <PhotoSelectionBadges photo={known ?? meta} aiLabel={!isVideo && showAILabels && known?.aiLabel}
+            recommended={(known?.visibleTags ?? readPhotoTags(meta.tags)).includes('推荐')} />
         </PhotoTagPreview>
       </div>
     </div>);
 
-  }, [galleryCaptionId, title, handlePhotoDragStart, handlePhotoDragEnd, handleGalleryImageLoad, deleteMode, photoMetas, images, photoTagsMap, showAILabels, photoAILabelMap, selectedMap, toggleSelect, photographerCredit, openViewerAt, loadedRatios, ratioFor, galleryMode, searchKeywordTrimmed, highlightedPhotoId, getPhotoSemanticState, getAdjustmentForPhoto, uploadTimelineSections]);
+  }, [galleryCaptionId, title, handlePhotoDragStart, handlePhotoDragEnd, handleGalleryImageLoad, deleteMode, photoMetas, images, photoInfo, showAILabels, selectedMap, toggleSelect, photographerCredit, openViewerAt, loadedRatios, ratioFor, galleryMode, searchKeywordTrimmed, highlightedPhotoId, getPhotoSemanticState, getAdjustmentForPhoto, uploadTimelineSections]);
 
   return (
     <div className="detail-page">
@@ -5006,7 +4964,7 @@ function ProjectDetailInner({
                   {viewerCredit && <span className="viewer-topbar-meta" title={viewerCredit}>{viewerCredit}</span>}
                 </div>
                 <div className="viewer-topbar-right">
-                  <PhotoSelectionBadges viewer photo={currentViewerMeta} aiLabel={!currentViewerIsVideo && showAILabels && photoAILabelMap[currentViewerPhotoId]}
+                  <PhotoSelectionBadges viewer photo={currentViewerMeta} aiLabel={!currentViewerIsVideo && showAILabels && viewerInfo?.aiLabel}
                     recommended={viewerRecommended} />
                   {!currentViewerIsVideo && photoMetas && photoMetas[viewerIndex] ?
                   <ViewerOriginalButton original={viewerShowOriginal} onClick={() => {
@@ -5098,7 +5056,7 @@ function ProjectDetailInner({
                     <button type="button" aria-label="关闭信息" title="关闭信息" onClick={() => setViewerDetailsVisible(false)}><IconClose /></button>
                   </div>
                 {photoMetas && photoMetas[viewerIndex] ? (() => {
-                      const meta = photoMetas[viewerIndex] || {};
+                      const meta = currentViewerMeta;
                       const state = getPhotoSemanticState(meta);
                       const { description, tags, pending } = state;
                       const hasDesc = !!description;
@@ -5258,7 +5216,7 @@ function ProjectDetailInner({
                               loadPeople={readOnly ? undefined : getPhotoPersonObservations} />
                             
                               {(() => {
-                              const meta = photoMetas[viewerIndex] || {};
+                              const meta = currentViewerMeta;
                               const quality = getPhotoAiQuality(meta);
                               const score = getPhotoAiScore(meta);
                               if (!quality || !quality.reason && score === null) return null;

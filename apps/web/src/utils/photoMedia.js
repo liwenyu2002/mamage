@@ -11,6 +11,15 @@ export function getMediaThumbnail(item, kind = getMediaKind(item)) {
 
 export { mergePage as mergePhotoPage } from './mergePage';
 
+export function getPhotoRecordId(item) {
+  if (!item || typeof item !== 'object') return null;
+  if (item.uploadPlaceholder) return null;
+  const raw = item.id || item.photoId || item.photo_id || item.imageId || item.image_id || null;
+  if (raw === null || raw === undefined) return null;
+  const sid = String(raw).trim();
+  return sid || null;
+}
+
 export function getPhotoId(item) {
   return parsePhotoId(item?.id) ?? parsePhotoId(item?.photoId ?? item?.photo_id);
 }

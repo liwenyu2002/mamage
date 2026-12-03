@@ -765,6 +765,37 @@ async function main() {
       await page.locator('.acp-sidebar').waitFor();
       assert.equal(lists, 1, 'The workspace still loads its preview list');
     },
+    async albumPartialMetadata(page) {
+      const evaluated = { ...photos[0], aiScore:82, aiQuality:{tier:'rejected', reason:'主体被遮挡'}, tags:['推荐'], description:'手写图注', descriptionSource:'editor' };
+      const tierOnly = { ...photos[1], aiQuality:{tier:'medium'} };
+      await page.route('**/api/projects/1?**', route => route.fulfill({json:{...album, images:[evaluated, tierOnly]}}));
+      await page.route('**/api/photos/search?**', route => route.fulfill({json:{
+        list:[{ ...photos[0], aiScore:82 }], total:1, hasMore:false, search:{scope:{type:'album', id:'1'}},
+      }}));
+      await page.goto(base + '/?projectId=1');
+      const tools = page.getByRole('button', {name:'打开功能', exact:true});
+      const first = page.locator('.detail-photo-item[data-photo-id="101"]');
+      await first.waitFor();
+      await tools.click();
+      await page.getByRole('button', {name:'AI 选片', exact:true}).click();
+      await first.getByText('AI不推荐 82', {exact:true}).waitFor();
+      await tools.click();
+      await page.getByRole('button', {name:'搜索照片', exact:true}).click();
+      await page.getByPlaceholder('描述画面、人物或质量要求').fill('现场');
+      await page.getByText('检索完成 · 已显示 1 张', {exact:true}).waitFor();
+      const badge = first.getByText('AI不推荐 82', {exact:true});
+      await badge.waitFor();
+      assert.match(await badge.getAttribute('title'), /主体被遮挡/);
+      await first.locator('.detail-photo-chip--floating').filter({hasText:/^推荐$/}).waitFor();
+      await first.getByRole('button').first().click();
+      const viewer = page.getByRole('dialog', {name:'媒体查看器'});
+      const description = viewer.getByRole('textbox', {name:'描述 · 人工编辑'});
+      if (!await description.count()) await viewer.getByRole('button', {name:'显示信息'}).click();
+      assert.equal(await description.inputValue(), '手写图注');
+      await viewer.getByRole('button', {name:'关闭', exact:true}).click();
+      await page.locator('.mamage-search-clear').click();
+      await page.locator('.detail-photo-item[data-photo-id="102"]').getByText('AI中等', {exact:true}).waitFor();
+    },
     async albumSearchAfterMetadataEdit(page) {
       let photo = { ...photos[0], tags: ['校园', '推荐', 'AI recommended'] };
       let searches = 0;

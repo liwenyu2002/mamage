@@ -218,6 +218,24 @@ test('gallery and similar-photo badges agree on stored defects and score-only re
   assert.deepEqual([...lowerIds], ['6']);
 });
 
+test('partial album, search and upload records retain known fields and clear supplied empty values', () => {
+  const { mergeAlbumPhotoMetadata } = load('src/utils/albumPhotoMetadata.js');
+  const initial = mergeAlbumPhotoMetadata(new Map(), [{image_id:7, tags:'合影，推荐;AI rejected',
+    desc:'人工图注', description_source:'editor', ai_score:86}, {id:8, ai_quality:{tier:'medium'}}]);
+  const combined = mergeAlbumPhotoMetadata(initial, [{id:7, aiScore:96}, {id:7, tags_source:'ai'}]);
+  assert.notEqual(combined, initial);
+  assert.equal(combined.get('8'), initial.get('8'));
+  assert.equal(initial.get('7').aiScore, 86);
+  assert.equal(combined.get('7').aiLabel, 'rejected');
+  assert.deepEqual(combined.get('7').visibleTags, ['合影','推荐']);
+  assert.equal(combined.get('7').descriptionSource, 'editor');
+  assert.equal(combined.get('7').tagsSource, 'ai');
+  assert.equal(combined.get('8').aiLabel, 'medium');
+  assert.equal(mergeAlbumPhotoMetadata(combined, [{id:7, url:'/asset'}, {id:9, tags:[], uploadPlaceholder:true}]), combined);
+  const cleared = mergeAlbumPhotoMetadata(combined, [{id:7, description:null, desc:'过期', tags:null, descriptionSource:null}]).get('7');
+  assert.deepEqual([cleared.description, cleared.descriptionSource, cleared.visibleTags, cleared.aiLabel], ['',null,[],'recommended']);
+});
+
 test('similarity view reuses album photos including deletion ownership and AI scores', async () => {
   let calls = 0;
   const photos = await hydrateSimilarityPhotos([[1, 2], [2, 3]], [1, 2, 3].map(id => ({ id,
