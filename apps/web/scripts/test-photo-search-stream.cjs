@@ -48,6 +48,15 @@ test('interrupted streams retain already displayed photos without claiming compl
   });
 });
 
+test('scope denial discards the provisional snapshot and preserves the status', async () => {
+  for (const status of [401, 403, 404]) {
+    const frames = [batch([{ id: 1 }]), { type: 'error', status }];
+    const response = wrap(frames.map(event => JSON.stringify(event)).join('\n') + '\n');
+    await assert.rejects(readPhotoSearchStream(response), error =>
+      error.status === status && error.code === 'SEARCH_SCOPE_CHANGED' && !error.partialResult);
+  }
+});
+
 test('cancellation stops callbacks and closes a blocked reader', async () => {
   let cancelled = false;
   const controller = new AbortController();

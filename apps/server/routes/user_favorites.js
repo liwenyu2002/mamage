@@ -1,3 +1,5 @@
+const { readJsonColumn } = require('../lib/json_column');
+const { sanitizeHtmlTemplate } = require('../lib/wechat_html_template');
 // routes/user_favorites.js
 // 用户个人收藏（样式块/照片）：与 wechat_style_blocks（组织级样式库）解耦，
 // 全部按 req.user.id 隔离，一用户一份收藏；styleBlock 收藏落 payload 快照，
@@ -8,14 +10,7 @@ const router = express.Router();
 const favDao = require('../lib/queries/user_favorites');
 const { pool } = require('../db');
 const { requirePermission } = require('../lib/permissions');
-const { resolveWorkspace, sendWorkspaceError } = require('../lib/workspace_access');
-
-function favoriteScope(workspace) {
-  if (!workspace.enabled) return { sql: '', params: [] };
-  return workspace.unitId
-    ? { sql: ' AND unit_id = ?', params: [workspace.unitId] }
-    : { sql: ' AND unit_id IS NULL', params: [] };
-}
+const { workspaceUnitScope, resolveWorkspace, sendWorkspaceError } = require('../lib/workspace_access');
 
 // snippet=画布框选收藏的元素片段（payload.blocks 是 DocBlock 数组,可原样再插入画布）
 const ALLOWED_KINDS = new Set(['styleBlock', 'photo', 'snippet']);
@@ -26,49 +21,12 @@ const MAX_PAYLOAD_BYTES = 32 * 1024; // 32KB（styleBlock/photo）
 const MAX_SNIPPET_PAYLOAD_BYTES = 2 * 1024 * 1024;
 const MAX_FAVORITES_PER_KIND = 200;
 
-// 服务端正则清洗（与 routes/wechat_style.js 的 sanitizeHtmlTemplate 同步维护）。
-// ⚠️ 正则清洗天然不完备，这里是纵深防御的第二道；真正的防线是 CanvasEditor 渲染前的
-// 客户端 DOMPurify（htmlTemplate 唯一进 innerHTML 的地方）。此处至少堵住已知绕过：
-// on* 事件属性前既可能是空白、也可能是 `/`（如 <svg/onload=>，经典标签分隔符绕过），
-// 两种前缀都要命中；同时剥 iframe/object/embed 与 javascript: 伪协议。
-function sanitizeHtmlTemplate(html) {
-  let out = String(html || '');
-  out = out.replace(/<(script|style|iframe|object|embed)\b[^>]*>[\s\S]*?<\/\1\s*>/gi, '');
-  out = out.replace(/<(iframe|object|embed)\b[^>]*>/gi, ''); // 无闭合标签的残体
-  // on* 事件属性：前缀 [\s/] 覆盖 "空白分隔" 与 "斜杠分隔" 两种写法，替换为单个空格防 token 粘连
-  out = out.replace(/[\s/]on[a-z]+\s*=\s*"[^"]*"/gi, ' ');
-  out = out.replace(/[\s/]on[a-z]+\s*=\s*'[^']*'/gi, ' ');
-  out = out.replace(/[\s/]on[a-z]+\s*=\s*[^\s>]+/gi, ' ');
-  // href/src 里的 javascript:/vbscript: 伪协议（容忍 & 实体与空白混淆）
-  out = out.replace(/(href|src)\s*=\s*(["']?)\s*(?:javascript|vbscript)\s*:[^"'>\s]*/gi, '$1=$2#');
-  // SMIL <animate>/<set> 能在运行时把祖先 <a> 的 href 改写成 javascript: 伪协议（DOMPurify 默认因此整标签
-  // 剥除；本站放行 SMIL 以保留可点击 SVG 交互，公开预览是服务端直出、不过客户端 DOMPurify，故这里补齐同等
-  // 防线）：剥掉 attributeName 指向 href/xlink:href、或 to/from/by/values 携带伪协议的危险动画元素，保留安全动画。
-  out = out.replace(/<(animate|animatetransform|animatemotion|animatecolor|set)\b[^>]*>(?:[\s\S]*?<\/\1\s*>)?/gi, (m) => {
-    if (/attributeName\s*=\s*["']?\s*(?:xlink:)?href\b/i.test(m)) return '';
-    if (/\b(?:to|from|by|values)\s*=\s*["'][^"']*(?:javascript|vbscript)\s*:/i.test(m)) return '';
-    return m;
-  });
-  return out;
-}
-
-// mysql2 通常已把 JSON 列解析为对象；个别驱动/连接参数下会退化成字符串，这里兜底。
-function parseMaybeJson(value, fallback) {
-  if (value == null) return fallback;
-  if (typeof value === 'object') return value;
-  try {
-    return JSON.parse(value);
-  } catch (e) {
-    return fallback;
-  }
-}
-
 function rowToFavorite(row) {
   return {
     id: row.id,
     kind: row.kind,
     refKey: row.ref_key,
-    payload: parseMaybeJson(row.payload, null),
+    payload: readJsonColumn(row.payload, null),
     createdAt: row.created_at,
   };
 }
@@ -82,7 +40,7 @@ router.get('/', requirePermission('ai.generate'), async (req, res) => {
     }
 
     const userId = req.user.id;
-    const scope = favoriteScope(await resolveWorkspace(req));
+    const scope = workspaceUnitScope(await resolveWorkspace(req));
     const params = [userId, ...scope.params];
     let sql = `SELECT * FROM user_favorites WHERE user_id = ?${scope.sql}`;
     if (kind) {
@@ -148,7 +106,7 @@ router.post('/', requirePermission('ai.generate'), async (req, res) => {
 
     const userId = req.user.id;
     const workspace = await resolveWorkspace(req);
-    const scope = favoriteScope(workspace);
+    const scope = workspaceUnitScope(workspace);
 
     const existingRow = await favDao.findByRef(pool, { userId, scope, kind, refKey });
     if (existingRow) {
@@ -190,7 +148,7 @@ router.delete('/:id', requirePermission('ai.generate'), async (req, res) => {
     if (!id) return res.status(400).json({ code: 4001, message: 'invalid id' });
 
     const userId = req.user.id;
-    const scope = favoriteScope(await resolveWorkspace(req));
+    const scope = workspaceUnitScope(await resolveWorkspace(req));
     const owned = await favDao.findOwnedId(pool, { id, userId, scope });
     if (!owned) return res.status(404).json({ code: 4041, message: 'favorite not found' });
 

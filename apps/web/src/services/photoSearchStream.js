@@ -1,3 +1,5 @@
+import { isSearchScopeFailure } from './searchFailure';
+
 export async function readPhotoSearchStream(response, { signal, onProgress, rewrite = value => value } = {}) {
   if (!response.headers.get('content-type')?.includes('application/x-ndjson')) {
     let result;
@@ -23,7 +25,12 @@ export async function readPhotoSearchStream(response, { signal, onProgress, rewr
     try { event = rewrite(JSON.parse(line)); } catch { throw Error('检索连接格式异常。'); }
     if (event.type === 'heartbeat') return;
     if (result) throw Error('检索连接返回了重复结果。');
-    if (event.type === 'error') throw Error('检索暂时中断，已显示的结果可以继续查看。');
+    if (event.type === 'error') {
+      if (isSearchScopeFailure({status:event.status})) {
+        throw Object.assign(Error('检索范围已变化。'), { status: event.status, code: 'SEARCH_SCOPE_CHANGED' });
+      }
+      throw Error('检索暂时中断，已显示的结果可以继续查看。');
+    }
     if (event.type === 'results') {
       if (!Array.isArray(event.data?.list)) throw Error('检索结果格式异常。');
       for (const photo of event.data.list) {
@@ -58,7 +65,7 @@ export async function readPhotoSearchStream(response, { signal, onProgress, rewr
     if (!result) throw Error('检索连接中断，请重试。');
     return result;
   } catch (error) {
-    if (snapshot) error.partialResult = snapshot;
+    if (snapshot && !isSearchScopeFailure(error) && !signal?.aborted) error.partialResult = snapshot;
     throw error;
   } finally {
     signal?.removeEventListener('abort', cancel);

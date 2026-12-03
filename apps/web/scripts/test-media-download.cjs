@@ -1,8 +1,8 @@
-const fs = require('node:fs'), path = require('node:path'), assert = require('node:assert/strict');
+const assert = require('node:assert/strict');
 const { test } = require('node:test');
-const modulePromise = import('data:text/javascript;base64,' + fs.readFileSync(path.resolve(__dirname, '../src/services/mediaDownload.js')).toString('base64'));
+const downloaded = require('../src/services/mediaDownload.js');
 async function fixture(options = {}) {
-  const { createMediaDownloader } = await modulePromise;
+  const { createMediaDownloader } = downloaded;
   const calls = { clicks: [], requests: [], direct: [], fresh: 0, cancels: 0 };
   const download = createMediaDownloader({
     getOrigin: () => 'http://website.test', probeTimeoutMs: options.timeoutMs || 50,

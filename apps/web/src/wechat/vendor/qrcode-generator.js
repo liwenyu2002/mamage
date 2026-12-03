@@ -2286,12 +2286,5 @@ var qrcode = function() {
 
 }();
 
-(function (factory) {
-  if (typeof define === 'function' && define.amd) {
-      define([], factory);
-  } else if (typeof exports === 'object') {
-      module.exports = factory();
-  }
-}(function () {
-    return qrcode;
-}));
+// MaMage imports this vendored library as an ES module in Vite and Webpack.
+export default qrcode;

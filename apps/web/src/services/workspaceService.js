@@ -1,24 +1,24 @@
 import { request } from './request';
-import { clearDirectMediaUrlCache } from './directStorage';
+import { clearDirectMediaUrlCache } from './directMediaCache';
 
-export const fetchWorkspaces = () => request('/api/workspaces');
+export const fetchWorkspaces = options => request('/api/workspaces', options);
 export const listWorkspaceAlbums = () => request('/api/workspaces/albums');
 
 export const setActiveWorkspace = async (unitId) => {
-  const result = await request('/api/workspaces/active', { method: 'POST', data: { unitId } });
+  const result = await request('/api/workspaces/active', { method: 'POST', accountWorkspace: true, data: { unitId } });
   clearDirectMediaUrlCache();
   return result;
 };
 
 export const listReceivedShares = () => request('/api/internal-shares/received');
-export const listSentShares = () => request('/api/internal-shares/sent');
+export const listSentShares = options => request('/api/internal-shares/sent', options);
 export const getInternalShare = (id, offset = 0) => request(`/api/internal-shares/${id}`, {
   data: { offset },
 });
 export const createInternalShare = (data) => request('/api/internal-shares', { method: 'POST', data });
 export const revokeInternalShare = (id) => request(`/api/internal-shares/${id}/revoke`, { method: 'POST' });
 export const listReceivedFolderShares = () => request('/api/folder-shares/received');
-export const listSentFolderShares = () => request('/api/folder-shares/sent');
+export const listSentFolderShares = options => request('/api/folder-shares/sent', options);
 export const getFolderShare = (id) => request(`/api/folder-shares/${id}`, { timeoutMs: 20000 });
 export const createFolderShare = (data) => request('/api/folder-shares', { method: 'POST', data });
 export const revokeFolderShare = (id) => request(`/api/folder-shares/${id}/revoke`, { method: 'POST' });

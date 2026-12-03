@@ -19,12 +19,12 @@ function load(relativePath) {
   }).code, file);
   return instance.exports;
 }
-const { newsDraftKey, importLegacyNewsDraft, formatNewsDate, archiveNewsContent, resolveNewsPhotos,
+const { newsDraftKey, importLegacyNewsDraft, formatNewsDate, archiveNewsContent,
   hasNewsSource, newsMaterialFromForm, restoreNewsForm, recordNewsEdit, stepNewsEdit, NEWS_EDIT_LIMIT } = load('src/utils/newsWriterState.js');
 const { pollNewsBatch } = load('src/services/newsBatchPolling.js');
 const { normalizeNewsPhoto, mergeNewsPhotos, newsAlbumDefaults } = load('src/utils/newsPhotoSelection.js');
 const { wechatDraftKey, wechatAiDraftKey, wechatImportKey, hasWechatDraft } = load('src/utils/wechatDraftState.js');
-const { articleBlocks, changeArticleBlock, articleBodyMarkdown, withoutImageCaptions, withoutImageGroupMarkers, normalizeReviewCredits, renderDraftArticle } = load('src/utils/newsArticle.js');
+const { articleBlocks, resolveNewsPhotos, changeArticleBlock, articleBodyMarkdown, withoutImageCaptions, withoutImageGroupMarkers, normalizeReviewCredits, renderDraftArticle } = load('src/utils/newsArticle.js');
 const { freezeContent, materializeLayout, templateLayout, contentSignature, workflowKey, addObservedBrandAssets, normalizeLayoutLibrary, mergeContentIntoLayout, layoutToMarkdown } = load('src/utils/wechatWorkflow.js');
 const { revisionSource, revisionPhotoReferences, applyRevision, revisionTarget, contextualRevisionTarget, revisionContinuation, REVISION_ACTIONS } = load('src/utils/newsRevision.js');
 const { sourceRanges, floatingPosition } = load('src/utils/newsEditorSelection.js');
@@ -41,7 +41,68 @@ const { hydrateSimilarityPhotos } = load('src/services/similarityPhotos.js');
 const { missingRequiredFields } = load('src/utils/wechatRequiredFields.js');
 const { referenceFindings } = load('src/utils/wechatReferences.js');
 const { referenceText, usedReferenceSnapshot } = require('../../server/lib/news_reference_provenance');
-const { isBackupName, backupKindFromName } = load('src/utils/wechatDraftState.js');
+const { compositionBackupKind, compositionName } = load('src/utils/wechatDraftState.js');
+
+const { toNameList, extractFaceNames } = load('src/utils/photoPeople.js');
+const { newsPhotoSupplyLine } = load('src/utils/newsArticle.js');
+const { normalizeDraftMarkdown } = load('src/utils/newsArticlePreview.js');
+test('canvas, preview and exported paragraphs share typography and resolve missing styles consistently', () => {
+  const { paragraphTypography, renderWechatHtmlRaw, lookupBlock, DEFAULT_BLOCK_IDS, BUILTIN_BLOCKS_BY_ID } = load('src/wechat/themes.js');
+  const body = { fontSize: 17, lineHeight: 1.9, color: '#234567', justify: false, textIndent: true, letterSpacing: 0, paraSpacing: 0 };
+  const style = paragraphTypography(body);
+  assert.equal(style.letterSpacing, '0px');
+  assert.equal(style.marginBottom, '0px');
+  const expected = `font-size:${style.fontSize};line-height:${style.lineHeight};color:${style.color};letter-spacing:${style.letterSpacing};text-align:${style.textAlign};text-indent:${style.textIndent};margin:0 0 ${style.marginBottom};`;
+  assert.ok(renderWechatHtmlRaw('校园报道', { blockConfig: { body } }).html.includes(expected));
+  assert.ok(docToHtmlRaw([{ kind: 'para', html: '校园报道' }], { body }).html.includes(expected));
+  assert.equal(lookupBlock({}, 'imageCard'), BUILTIN_BLOCKS_BY_ID[DEFAULT_BLOCK_IDS.imageCard]);
+  assert.throws(() => lookupBlock({ custom: { type: 'quote' } }, 'h2', 'custom'), /类型不匹配/);
+});
+test('preview preserves authored indentation and encoded URLs when repairing legacy headings and images', () => {
+  const href = 'https://campus.test:8080/a%28B%29.jpg?title=A%26B';
+  const text = '  - 项目\n    - 子项\n\n\u3000正文＃保留\n\n~~~text\n＃示例\n~~~';
+  assert.equal(normalizeDraftMarkdown('＃标题\n' + text), '# 标题\n' + text);
+  assert.equal(normalizeDraftMarkdown(`![我的图说](![旧图说](${href}))`), `![我的图说](${href})`);
+  assert.equal(normalizeDraftMarkdown(`![](${encodeURIComponent('![原题](' + href + ')')})`), `![原题](${href})`);
+  assert.equal(normalizeDraftMarkdown(`![原图](${href})`), `![原图](${href})`);
+});
+test('only manuscript headings and bylines affect titles, review layout and Word credits', () => {
+  const { articleTitle, hasReviewCredits } = load('src/utils/newsArticle.js');
+  const literal = '~~~~md\r\n# 示例标题\r\n初审：示例甲\r\n\r\n终审：示例乙\r\n供图：示例单位\r\n~~~\r\n~~~~';
+  const body = literal + '\r\n\r\n# 学院通讯 ###\r\n\r\n![现场](PHOTO:2)';
+  assert.equal(normalizeReviewCredits(body), body);
+  assert.equal(articleTitle(body), '学院通讯');
+  assert.equal(articleTitle(literal), undefined);
+  assert.equal(articleTitle('活动简报\n======'), '活动简报');
+  assert.equal(hasReviewCredits(literal), false);
+  assert.equal(newsPhotoSupplyLine(body, [{ id: 2, photographerName: '融媒体组' }]), '供图：融媒体组');
+  const withCredits = body + '\r\n\r\n初审：甲\r\n\r\n终审：乙';
+  assert.equal(normalizeReviewCredits(withCredits), body + '\r\n\r\n初审：甲  \r\n终审：乙');
+  assert.equal(hasReviewCredits(withCredits), true);
+  const frozen = freezeContent({ title: '学院通讯', markdown: withCredits });
+  const layout = templateLayout(frozen.source, { review: 'review' });
+  assert.equal(frozen.source.doc.filter(block => block.headingLevel === 1).length, 1);
+  assert.equal(layout.blocks.filter(block => block.styleId === 'review').length, 1);
+  assert.equal(layout.blocks.at(-1).styleId, 'review');
+  assert.equal(articleTitle('> # 引用标题\n\n    # 缩进示例'), undefined);
+});
+
+test('Word credits follow the actual manuscript images and preserve authored bylines', () => {
+  const photos = [{ id: 1, fullUrl: '/a(1).jpg', photographerName: '资料组' },
+    { id: 2, url: '/copy.jpg', photographerName: '相册甲' }, { id: 3, url: '/copy.jpg', photographerName: '相册乙' }];
+  assert.equal(newsPhotoSupplyLine('> [![配图](PHOTO:2)](/活动)\n\n```md\n![示例](PHOTO:1)\n```', photos), '供图：相册甲');
+  assert.equal(newsPhotoSupplyLine('![一](/a%281%29.jpg)\n\n![二](PHOTO:1)', photos), '供图：资料组');
+  assert.equal(newsPhotoSupplyLine('![二](PHOTO:2)\n\n![一](PHOTO:1)', photos), '供图：相册甲、资料组');
+  assert.equal(newsPhotoSupplyLine('![归属不清](/copy.jpg)\n\n![缺失](PHOTO:99)', photos), '');
+  assert.equal(newsPhotoSupplyLine('![一](PHOTO:1)\n\n**摄影：编辑确认的姓名**', photos), '');
+});
+test('gallery, transfer and writing tools read the same legacy names and face records', () => {
+  assert.deepEqual(toNameList('甲、乙，甲| 丙 '), ['甲', '乙', '丙']);
+  assert.deepEqual(extractFaceNames({ people: [{ name: '甲' }, { person_name: '乙' }, { label: '甲' }, {}, 'face#99'] }), ['甲', '乙']);
+  assert.deepEqual(extractFaceNames({ face_name_list: '人脸1', faces: [{ personName: '丙' }] }), ['丙']);
+  assert.deepEqual(extractFaceNames({ faces: [{ name: '甲' }] }, [{ personName: '乙' }]), ['乙']);
+  assert.deepEqual(extractFaceNames({ faces: [{ name: '甲' }] }, []), []);
+});
 
 test('observed templates preserve all photos and captions through replacement, export and reload', () => {
   const { templateFromSource } = require('../../server/lib/wechat_observed_gallery_templates');
@@ -131,6 +192,30 @@ test('style drag targets block interiors, leaving edges and gaps available for i
   assert.equal(styleDropBlock({ x: 50, y: 12 }, elements), null);
   assert.equal(styleDropBlock({ x: 50, y: 125 }, elements), null);
   assert.equal(styleDropBlock({ x: 50, y: 20 }, [element('short', 0, 10, 100, 20)]).uid, 'short');
+});
+
+test('gallery and similar-photo badges agree on stored defects and score-only records', () => {
+  const { getPhotoAiLabel, rankSimilarPhotos } = load('src/utils/photoQuality.js');
+  const { readPhotoTags } = load('src/utils/photoTags.js');
+  assert.deepEqual(readPhotoTags(' 校庆，活动 '), ['校庆', '活动']);
+  assert.deepEqual(readPhotoTags('["主题",null,{},2026]'), ['主题','2026']);
+  assert.deepEqual(readPhotoTags('null'), []);
+  assert.deepEqual(readPhotoTags(JSON.stringify('合影， 推荐；毕业季;校友')), ['合影','推荐','毕业季','校友']);
+  assert.deepEqual(readPhotoTags(['摄影，构图']), ['摄影，构图']);
+  for (const [score, tags, label] of [[null, [], null], [0, [], 'rejected'], [40, [], 'rejected'],
+    [41, [], 'medium'], [74, [], 'medium'], [75, [], 'recommended'], [45, ['AI rejected'], 'rejected'],
+    [80, ['AI recommended','AI rejected'], 'rejected'], [null, ['推荐'], null]]) {
+    assert.equal(getPhotoAiLabel({ ai_score: score, tags }), label);
+  }
+  assert.equal(getPhotoAiLabel({aiScore: 45, aiQuality: {tier: 'rejected'}, tags: ['推荐','AI recommended']}), 'rejected');
+  assert.equal(getPhotoAiLabel({ai_score: 80, ai_quality: '{"tier":"recommended"}', tags: ['AI rejected']}), 'recommended');
+  assert.equal(getPhotoAiLabel({aiScore: 51, aiQuality: {tier: 'invalid'}, tags: ['不推荐']}), 'rejected');
+  const { lowerIds, topIds } = rankSimilarPhotos([1,2,3,4,5,6], {
+    1: { aiScore: 88, tags: [] }, 2: { aiScore: 88, tags: [] }, 3: { aiScore: 45, tags: ['推荐'] },
+    4: { aiScore: 39 }, 5: { aiScore: null, tags: [] }, 6: { aiScore: 41, tags: '[]' },
+  });
+  assert.deepEqual([...topIds], ['1','2']);
+  assert.deepEqual([...lowerIds], ['6']);
 });
 
 test('similarity view reuses album photos including deletion ownership and AI scores', async () => {
@@ -612,6 +697,25 @@ test('photo selection excludes videos, keeps original URLs and caps unique photo
   assert.equal(merged[0].confirmedParticipantNames, undefined);
 });
 
+test('album, copy and news workers agree on historical video fields and opaque photo URLs', () => {
+  const { getMediaKind } = load('src/services/transferStore.js');
+  const { prepareAlbumPhotoSelection } = load('src/services/photoAlbumTransferService.js');
+  const examples = [
+    { id: 1, url: '/asset/opaque', content_type: 'video/quicktime' },
+    { id: 2, url: '/asset/movie.OGV#t=20' },
+    { id: 3, url: '/asset/archive.mkv?key=signed' },
+    { id: 4, url: '/asset/poster.jpg', media_type: 'video' },
+    { id: 5, url: '/asset/photo.jpg?ref=movie.mp4', playbackUrl: '/same/picture.jpg' },
+  ];
+  assert.equal(getMediaKind({url:'/photo-posters/preview.jpg', playbackUrl:'/proxy/opaque'}), 'video');
+  assert.deepEqual(examples.map(getMediaKind), ['video', 'video', 'video', 'video', 'image']);
+  assert.deepEqual(prepareAlbumPhotoSelection(examples), { photoIds: [5], ignoredCount: 4 });
+  assert.deepEqual(examples.map(photo => normalizeNewsPhoto(photo)?.id ?? null), [null, null, null, null, 5]);
+  for (const id of [true, [1], '1e2', '1.0', 0, -1, 'not-an-id']) {
+    assert.equal(normalizeNewsPhoto({id, url: '/real.jpg'}), null);
+  }
+});
+
 test('document editor maps cross-paragraph selections to fresh token ranges without crossing photo captions', () => {
   const markdown = '# 标题\n\n第一段的前后文字。\n\n![图注不改](/photo.jpg?key=private)\n\n第二段的前后文字。';
   const doc = editorDocument(markdown), entries = editorMarkdown(doc).entries;
@@ -690,6 +794,11 @@ test('export and layout do not duplicate the title, or remove a different body h
   assert.equal(articleBodyMarkdown('# 已确认标题\n\n正文。\n\n![图注](/image.jpg)', '已确认标题'), '正文。\n\n![图注](/image.jpg)');
   assert.equal(articleBodyMarkdown('# 正文内不同标题\n\n正文。', '稿件标题'), '# 正文内不同标题\n\n正文。');
   assert.equal(articleBodyMarkdown('原有纯正文。', '旧稿标题'), '原有纯正文。');
+  const source = '[出处]: https://example.test/issue\r\n\r\n# 标题\r\n\r\n请见[出处]。\r\n\r\n';
+  assert.equal(articleBodyMarkdown(source, '标题'), source.replace('# 标题\r\n\r\n', ''));
+  const group = imageGroupMarker({ galleryId: 'g', galleryColumns: 2 }).replace(/\n/g, '\r\n');
+  const picture = '![人工图题](/image.jpg "归档原题")\r\n';
+  assert.equal(withoutImageGroupMarkers(source + group + picture), source + picture);
 });
 
 test('drafts are scoped by user and workspace; anonymous users do not restore a shared draft', () => {
@@ -738,10 +847,24 @@ test('manual legacy import preserves the manuscript without confirming machine-r
   assert.throws(() => importLegacyNewsDraft(null));
 });
 test('PHOTO replacement supports relative media URLs and preserves captions without nested markdown', () => {
+  assert.equal(resolveNewsPhotos('![现场图](PHOTO:7)\n\n摄影：甲', [{ id: 7, fullUrl: '/api/image/photo(1).jpg' }, { id: 7 }]),
+    '![现场图](/api/image/photo%281%29.jpg)\n\n摄影：甲');
   assert.equal(resolveNewsPhotos('![现场图](PHOTO:7)', [{ id: 7, url: '/api/image/photo.jpg?ma=signature' }]),
     '![现场图](/api/image/photo.jpg?ma=signature)');
   assert.equal(resolveNewsPhotos('![现场图](PHOTO:7)', [{ id: 7, url: 'javascript:alert(1)' }]), '![现场图](PHOTO:7)');
 });
+test('only Markdown image destinations in the generated manuscript are resolved', () => {
+  const real = '![同一张图](PHOTO:7)';
+  const mixed = ['~~~md', real, '~~~', '', '`' + real + '`', '', '\\' + real,
+    '    ', '[原样链接](PHOTO:7)', '', '    ' + real, '',
+    '> [![加注](<PHOTO:7> "原标题")](/详情)', '', '- ' + real, '', '![缺失图](PHOTO:8)', '', '![加\\]注](PHOTO:7)'];
+  const expected = mixed.slice();
+  expected[12] = '> [![加注](</原片%281%29.jpg> "原标题")](/详情)';
+  expected[18] = '![加\\]注](/原片%281%29.jpg)';
+  expected[14] = '- ![同一张图](/原片%281%29.jpg)';
+  assert.equal(resolveNewsPhotos(mixed.join('\r\n'), [{ id: 7, url: '/原片(1).jpg' }]), expected.join('\r\n'));
+});
+
 test('polling tolerates temporary failures and stops at a terminal status', async () => {
   let calls = 0;
   const seen = [];
@@ -877,11 +1000,131 @@ test('splitGallery/mergeGallery handle layout image groups', () => {
   assert.equal(mergeGallery(doc, ['i1', 'p']), doc, 'non-image blocks cannot merge');
 });
 
-test('backup names are separated from tweet files', () => {
-  assert.equal(isBackupName('校园活动 · 内容稿 · 2026/11/6 21:50:00'), true);
-  assert.equal(isBackupName('校园活动 · 排版稿 · 2026/11/6 21:50:00'), true);
-  assert.equal(isBackupName('校园活动推文'), false);
-  assert.equal(backupKindFromName('校园活动 · 内容稿 · 2026/11/6'), 'content');
-  assert.equal(backupKindFromName('校园活动 · 排版稿 · 2026/11/6'), 'layout');
-  assert.equal(backupKindFromName('校园活动推文'), null);
+test('files and backups retain their purpose across long titles and older archive formats', () => {
+  const legacy = name => compositionBackupKind({ name, draftKind: 'layout' });
+  assert.equal(legacy('校园活动 · 排版稿 · 2026/11/6 21:50:00'), 'layout');
+  assert.equal(legacy('校园活动 · 排版稿 · 2026/11/6'), 'layout');
+  assert.equal(legacy('校园活动 · 排版稿 · 会审意见'), null);
+  assert.equal(compositionBackupKind({ name: '长'.repeat(120), draftKind: 'content' }), 'content');
+  assert.equal(compositionBackupKind({ name: '内容归档', draftKind: 'layout', isBackup: true }), 'layout');
+  assert.equal(compositionBackupKind({ name: '活动 · 排版稿 · 2026/11/6', draftKind: 'layout', isBackup: false }), null);
+  const suffix = ' · 排版稿 · 2026/11/6 21:50:00';
+  const name = compositionName('迎'.repeat(120 - suffix.length - 1) + '🎓毕业', suffix);
+  assert.ok(name.length <= 120 && name.endsWith(suffix));
+  assert.equal(name.includes('\uFFFD') || /[\uD800-\uDBFF](?![\uDC00-\uDFFF])/.test(name), false);
+});
+
+test('queued station edits stay with the initiating login even if account events arrive late', async () => {
+  const station = load('src/services/transferStore.js');
+  const previousWindow = global.window, previousStorage = global.localStorage;
+  const data = new Map([['mamage_jwt_token','first-session']]);
+  global.localStorage = {getItem:key=>data.get(key), setItem:(key,value)=>data.set(key,value), removeItem:key=>data.delete(key)};
+  let release;
+  global.window = {navigator:{locks:{request:(_key, work)=>new Promise(resolve=>{ release = () => resolve(work()); })}}};
+  try {
+    station.setStationUser(7);
+    const oldLogin = station.addMany([{id:81}]);
+    data.set('mamage_jwt_token','second-session');
+    release();
+    assert.equal(await oldLogin, null);
+    const oldScope = station.addMany([{id:82}]);
+    station.setStationUser(9);
+    station.setStationUser(7);
+    release();
+    assert.equal(await oldScope, null);
+    assert.equal(station.getCount(), 0);
+    assert.equal(data.has('photo-transfer-selection:7'), false);
+  } finally {
+    station.setStationUser(null);
+    if (previousWindow === undefined) delete global.window; else global.window = previousWindow;
+    if (previousStorage === undefined) delete global.localStorage; else global.localStorage = previousStorage;
+  }
+});
+
+test('storing a full album writes and notifies once and counts repeated media IDs across input formats', async () => {
+  const station = load('src/services/transferStore.js');
+  const previous = global.localStorage;
+  const entries = new Map();
+  let writes = 0;
+  global.localStorage = {
+    getItem: key => entries.get(key), setItem: (key, value) => { writes++; entries.set(key, value); },
+    removeItem: key => entries.delete(key),
+  };
+  station.setStationUser(17);
+  let notifications = 0;
+  const stop = station.subscribe(() => { notifications++; });
+  notifications = 0;
+  try {
+    const batch = Array.from({ length: 1000 }, (_, index) => ({
+      id: index + 1, url: '/fixture/shared-original', tags: '["归档","活动"]', projectId: 44, eventDate: '2026-12-02',
+    }));
+    const result = await station.addMany(batch);
+    assert.equal(writes, 1);
+    assert.equal(notifications, 1);
+    assert.deepEqual(result, { added: 1000, duplicates: 0, full: 0, invalid: 0 });
+    assert.deepEqual(await station.addMany([{ ...batch[0], id: '1' }, { id: 1001, url: '/new' }, null]),
+      { added: 0, duplicates: 1, full: 1, invalid: 1 });
+    assert.equal(writes, 1);
+    assert.deepEqual(station.getAll()[0].tags, ['归档', '活动']);
+    assert.equal(station.getAll()[0].eventDate, '2026-12-02');
+    assert.equal(station.getAll()[0].projectId, 44);
+    await station.removeById('1');
+    assert.equal(station.getCount(), 999);
+    global.localStorage.setItem = () => { throw new Error('fixture storage unavailable'); };
+    assert.equal(await station.removeById('2'), false, 'A failed removal write must be reported to the caller');
+    assert.equal(station.getCount(), 998);
+    assert.equal(await station.clear(), true, 'Clearing frees the storage entry without allocating another one');
+    assert.equal(entries.has('photo-transfer-selection:17'), false);
+    assert.equal(station.getCount(), 0);
+  } finally {
+    stop();
+    station.setStationUser(null);
+    if (previous === undefined) delete global.localStorage; else global.localStorage = previous;
+  }
+});
+
+test('cropped images and inline artwork count in the layout and export while saved template slots remain available', () => {
+  const { PLACEHOLDER_IMAGE, PREVIEW_IMG, isPlaceholderImage } = load('src/wechat/imagePlaceholders.js');
+  const { computeDocStats, markdownToDoc } = load('src/wechat/docModel.js');
+  const { ARTICLE_TEMPLATES } = load('src/wechat/articleTemplates.js');
+  const legacy = markdownToDoc(ARTICLE_TEMPLATES[0].markdown).filter(block => block.type === 'imageCard');
+  assert.ok(legacy.length && legacy.every(block => isPlaceholderImage(block.src)));
+  const png = 'data:image/png;base64,ABCD', art = 'data:image/svg+xml,%3Csvg%2F%3E';
+  const doc = [PLACEHOLDER_IMAGE, PREVIEW_IMG, '', png, art].map(src => ({ ...legacy[0], src }));
+  doc.push({ kind:'raw', html:`<img alt="placeholder" src="${PLACEHOLDER_IMAGE}"><img src='${png}'><img src=/images/art.jpg>` });
+  assert.equal(computeDocStats(doc).images, 4);
+  assert.equal(docToHtmlRaw(doc).imageCount, 4);
+  assert.equal(isPlaceholderImage(png), false);
+  assert.equal(isPlaceholderImage(art), false);
+});
+
+test('distinct picture descriptions reach the rich text editor, frozen layout and copied HTML without changing the caption', () => {
+  const { withArticleDescriptions, indexArticleDescriptions } = load('src/utils/newsPhotoSelection.js');
+  const source = [{ id: 1, url: '/a.jpg' }, { id: 2, url: '/b.jpg' }];
+  const photos = withArticleDescriptions(source, [{ id: 1, alt: '手指向“入口” & A', caption: '新生报到' }]);
+  const altFor = indexArticleDescriptions(photos);
+  assert.equal(altFor('/a.jpg'), photos[0].altText);
+  assert.equal(altFor('/b.jpg'), undefined);
+  assert.equal(indexArticleDescriptions([{...photos[0], altText:''}, ...photos])('/a.jpg'), '');
+  assert.deepEqual(withArticleDescriptions(source, null), source);
+  assert.equal(indexArticleDescriptions([...photos, {id:3, url:'/a.jpg'}])('/a.jpg'), undefined);
+  assert.equal(indexArticleDescriptions([{altText:'缺少编号'}])('/other.jpg'), undefined);
+  const markdown = '![新生报到](/a.jpg)\n\n![第二张](/b.jpg)';
+  const editor = editorDocument(markdown, altFor);
+  assert.equal(editor.firstChild.attrs.altText, photos[0].altText);
+  assert.equal(editor.firstChild.textContent, '新生报到');
+  const article = { title:'校园', markdown, photos };
+  assert.notEqual(contentSignature(article), contentSignature({...article, photos:source}));
+  const frozen = freezeContent(article), layout = materializeLayout(frozen, templateLayout(frozen.source, THEME_PRESETS.minimal));
+  const html = docToHtmlRaw(layout.doc).html;
+  assert.match(html, /<img[^>]*alt="手指向“入口” &amp; A"[^>]*src="\/a.jpg"/);
+  assert.match(html, /新生报到/);
+  assert(!html.match(/<img[^>]*alt="手指向“入口” &amp; A"[^>]*src="\/b.jpg"/));
+  const observed = { type:'imageGroup', source:'observed', galleryKind:'carousel', slots:2,
+    htmlTemplate:'<svg><image href="{{photo_0}}" data-gallery-slot="0"></image><image href="{{photo_1}}" data-gallery-slot="1"></image><image href="{{photo_0}}" data-gallery-slot="0"></image></svg>' };
+  const { observedGalleryHtml } = load('src/wechat/observedGallery.js');
+  const blocks = layout.doc.filter(b => b.type === 'imageCard');
+  assert.match(observedGalleryHtml(blocks, observed), /aria-label="手指向“入口” &amp; A"/);
+  assert.match(observedGalleryHtml(blocks, observed), /aria-hidden="true"/);
+  assert.match(observedGalleryHtml(blocks, observed, { compatible:true }), /alt="手指向“入口” &amp; A"/);
 });

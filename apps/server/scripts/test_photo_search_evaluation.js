@@ -64,8 +64,43 @@ test('cold and cached response times are reported separately', () => {
   assert.equal(report.summary.latency.warm.p50Ms, 20);
 });
 
+test('unrun queries and failed responses cannot masquerade as passing hard constraints', () => {
+  const input = {...dataset, queries:[...dataset.queries,{id:'missing',q:'礼堂'}]};
+  const rows = [{id:'clothes',status:503},{id:'clothes',photoIds:['c']}];
+  const report = evaluatePhotoSearch(input, rows);
+  assert.equal(report.summary.hardConstraintQueries,1);
+  assert.equal(report.summary.hardConstraintViolationRate,1);
+  assert.deepEqual(report.summary.missingQueryIds,['missing']);
+  assert.equal(report.summary.attemptedQueries,1);
+  assert.equal(evaluatePhotoSearch(dataset,[rows[0]]).summary.hardConstraintViolationRate,null);
+});
+
 test('invalid and incomplete supposedly complete datasets are rejected', () => {
   assert.throws(() => evaluatePhotoSearch({ ...dataset, queries: [dataset.queries[0], dataset.queries[0]] }, []), /unique/);
   assert.throws(() => evaluatePhotoSearch({ ...dataset, queries: [{ ...dataset.queries[0], grades: { a: 3 } }] }, []), /explicitly grade/);
   assert.throws(() => evaluatePhotoSearch(dataset, [{ id: 'unknown' }]), /Missing judgments/);
+});
+
+test('repeated cached lookups cannot give an easy query extra weight', () => {
+  const queries = ['easy', 'hard'].map(id => ({ id, judgmentsComplete: true, grades: { a: 3, b: 0 }, excludedPhotoIds: ['b'] }));
+  const report = evaluatePhotoSearch({ schemaVersion: 1, corpusPhotoIds: ['a', 'b'], queries }, [
+    { id: 'easy', photoIds: ['a'] }, { id: 'easy', photoIds: ['a'], search: { cached: true } },
+    { id: 'hard', photoIds: ['b'] },
+  ]);
+  assert.equal(report.summary.runs, 3);
+  assert.equal(report.summary.fullyJudgedQueries, 2);
+  assert.equal(report.summary.measuredPrecisionQueries, 2);
+  assert.equal(report.summary.precisionAt10, .05);
+  assert.equal(report.summary.ndcgAt10, .5);
+  assert.equal(report.summary.hardConstraintQueries, 2);
+  assert.equal(report.summary.hardConstraintViolationRate, .5);
+});
+
+test('a nonempty response with a missing photo ID cannot count as a correct empty result', () => {
+  const input = { schemaVersion: 1, corpusPhotoIds: ['a'], queries: [{ id: 'empty', grades: { a: 0 }, judgmentsComplete: true }] };
+  const report = evaluatePhotoSearch(input, [{ id: 'empty', list: [{ title: 'unidentified' }] }]);
+  assert.equal(report.summary.responseErrors, 1);
+  assert.equal(report.summary.fullyJudgedQueries, 0);
+  assert.equal(report.summary.emptyQueriesMeasured, 0);
+  assert.equal(report.runs[0].correctEmpty, null);
 });

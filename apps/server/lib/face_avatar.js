@@ -2,10 +2,10 @@
 // 结果内联进 profile（data URI），零额外请求、免签名 URL；内存 LRU 缓存避免重复裁剪。
 const sharp = require('sharp');
 const fetch = require('node-fetch');
+const { avatarRegion } = require('./face_avatar_region');
 const { buildInternalMediaUrl } = require('../db');
 
 const SIZE = Math.max(64, Number(process.env.FACE_AVATAR_SIZE || 256));
-const MARGIN = 0.45; // 人脸框外扩比例（留出头发/下巴，观感更像头像）
 const CACHE_MAX = Math.max(20, Number(process.env.FACE_AVATAR_CACHE_MAX || 300));
 const FETCH_TIMEOUT = 20000;
 
@@ -24,26 +24,11 @@ function cacheSet(key, val) {
   while (cache.size > CACHE_MAX) cache.delete(cache.keys().next().value);
 }
 
-// bbox 归一化为 0~1 比例（库里既可能是 ratio，也可能是像素值）
-function toRatioBox(face) {
-  let x = Number(face.bbox_x), y = Number(face.bbox_y);
-  let w = Number(face.bbox_w), h = Number(face.bbox_h);
-  if (![x, y, w, h].every(Number.isFinite) || w <= 0 || h <= 0) return null;
-  const unit = String(face.bbox_unit || '').toLowerCase();
-  const looksPixel = unit === 'pixel' || unit === 'px' || w > 1.5 || h > 1.5;
-  if (looksPixel) {
-    const iw = Number(face.image_width), ih = Number(face.image_height);
-    if (!Number.isFinite(iw) || !Number.isFinite(ih) || iw <= 0 || ih <= 0) return null;
-    x /= iw; y /= ih; w /= iw; h /= ih;
-  }
-  return { x, y, w, h };
-}
-
 async function fetchPhotoBuffer(rel) {
   const url = buildInternalMediaUrl(rel);
   if (!url) throw new Error('no media url');
   const resp = await fetch(url, { timeout: FETCH_TIMEOUT });
-  if (!resp.ok) throw new Error(`fetch photo ${resp.status}`);
+  if (!resp.ok) throw Object.assign(new Error('Photo read failed'), {status:resp.status});
   return Buffer.from(await resp.arrayBuffer());
 }
 
@@ -54,40 +39,36 @@ async function fetchPhotoBuffer(rel) {
  */
 async function getFaceAvatarDataUrl(faceRow, size = SIZE) {
   if (!faceRow || !faceRow.id) return null;
-  const key = `${faceRow.id}:${size}`;
+  const rel = faceRow.photo_url || faceRow.photo_thumb_url;
+  if (!rel) return null;
+  const key = JSON.stringify([faceRow.id, size, rel, faceRow.bbox_x, faceRow.bbox_y, faceRow.bbox_w,
+    faceRow.bbox_h, faceRow.bbox_unit, faceRow.image_width, faceRow.image_height]);
   const hit = cacheGet(key);
   if (hit !== undefined) return hit;
+  if (pending.has(key)) return pending.get(key);
 
-  try {
-    const box = toRatioBox(faceRow);
-    const rel = faceRow.photo_url || faceRow.photo_thumb_url;
-    if (!box || !rel) { cacheSet(key, null); return null; }
-
-    const src = await fetchPhotoBuffer(rel);
-    const meta = await sharp(src).metadata();
-    const IW = meta.width, IH = meta.height;
-    if (!IW || !IH) { cacheSet(key, null); return null; }
-
-    const bw = box.w * IW, bh = box.h * IH;
-    const ex = bw * MARGIN, ey = bh * MARGIN;
-    const left = Math.max(0, Math.round(box.x * IW - ex));
-    const top = Math.max(0, Math.round(box.y * IH - ey));
-    const width = Math.max(8, Math.min(IW - left, Math.round(bw + ex * 2)));
-    const height = Math.max(8, Math.min(IH - top, Math.round(bh + ey * 2)));
-
-    const out = await sharp(src)
-      .extract({ left, top, width, height })
-      .resize(size, size, { fit: 'cover' })
-      .jpeg({ quality: 82, progressive: true })
-      .toBuffer();
-    const dataUrl = `data:image/jpeg;base64,${out.toString('base64')}`;
-    cacheSet(key, dataUrl);
+  const work = renderAvatar(faceRow, rel, size).then(dataUrl => {
+    if (dataUrl) cacheSet(key, dataUrl);
     return dataUrl;
-  } catch (e) {
-    console.warn('face avatar failed for face', faceRow.id, e && e.message);
-    cacheSet(key, null); // 失败也缓存，避免每次打开都重试拖慢接口
+  }).catch(error => {
+    console.warn('face avatar failed for face', faceRow.id, error.status || error.code || error.name);
     return null;
-  }
+  }).finally(() => pending.delete(key));
+  pending.set(key, work);
+  return work;
+}
+
+const pending = new Map();
+async function renderAvatar(face, rel, size) {
+  const src = await fetchPhotoBuffer(rel);
+  const image = sharp(src);
+  const meta = await image.metadata();
+  const { width, height } = meta.autoOrient || meta;
+  const region = avatarRegion(face, width, height);
+  if (!region) return null;
+  const out = await image.autoOrient().extract(region).resize(size, size)
+    .jpeg({ quality: 82, progressive: true }).toBuffer();
+  return `data:image/jpeg;base64,${out.toString('base64')}`;
 }
 
 module.exports = { getFaceAvatarDataUrl, SIZE };

@@ -6,6 +6,7 @@ const ROOT = path.join(__dirname, '..');
 process.env.JWT_SECRET = process.env.JWT_SECRET || 'face-merge-test';
 
 const writes = { moved: [], updated: [], deleted: [], commits: 0, rollbacks: 0 };
+let profileReads = 0, failProfile = false;
 const feedback = { events: [], samples: [], remaps: [], pairs: [] };
 const persons = {
   10: { id: 10, name: '保留的人', note: null, coverFaceId: null },
@@ -31,6 +32,7 @@ async function query(sql, params = []) {
     { person_low_id: 20, person_high_id: 30, event_id: 3 },
   ]];
   if (statement.startsWith('INSERT INTO face_person_separations')) { feedback.pairs.push(params); return [{ affectedRows: 1 }]; }
+  if (statement.includes('SELECT id, role, organization_id FROM users')) return [[{ id: Number(params[0]), organization_id: 1, role: Number(params[0]) === 42 ? 'photographer' : 'admin' }]];
   if (statement.includes('SELECT role FROM users')) return [[{ role: Number(params[0]) === 42 ? 'photographer' : 'admin' }]];
   if (statement.includes('SELECT organization_id FROM users')) return [[{ organization_id: 1 }]];
   if (statement.startsWith('SELECT active_unit_id, view_organization_photos FROM users')) return [[{ active_unit_id: null, view_organization_photos: 1 }]];
@@ -56,6 +58,8 @@ async function query(sql, params = []) {
     return [{ affectedRows: 1 }];
   }
   if (statement.includes('FROM face_persons WHERE id = ?')) {
+    profileReads++;
+    if (failProfile) throw new Error('profile temporarily unavailable');
     const row = person(params[0]);
     return [row ? [{ ...row, organizationId: 1, personId: String(row.id), personNo: row.id, createdAt: new Date(), updatedAt: new Date() }] : []];
   }
@@ -114,7 +118,7 @@ async function main() {
   try {
     const admin = jwt.sign({ id: 1 }, process.env.JWT_SECRET, { expiresIn: '5m' });
     const photographer = jwt.sign({ id: 42 }, process.env.JWT_SECRET, { expiresIn: '5m' });
-    const payload = { targetPersonId: 10, sourcePersonIds: [20], referenceFaceIds: [200] };
+    const payload = { targetPersonId: 10, sourcePersonIds: [20], referenceFaceIds: [200], referenceSelection:'manual' };
 
     assert.strictEqual((await call(server, 'POST', '/api/persons/merge', photographer, payload)).status, 403);
     assert.strictEqual((await call(server, 'POST', '/api/persons/merge', admin, { targetPersonId: 10, sourcePersonIds: [] })).status, 400);
@@ -140,6 +144,20 @@ async function main() {
     assert.strictEqual(missing.status, 404);
     assert.strictEqual(writes.rollbacks, 1);
     assert.strictEqual(writes.commits, 1);
+    const legacy = await call(server,'POST','/api/persons/merge',admin,{...payload, referenceSelection:undefined});
+    assert.strictEqual(legacy.status,200);
+    assert(feedback.samples.slice(2).every(row => row[4] === 'group'), 'Old clients submit rendered thumbnails without a per-face click');
+    failProfile = true;
+    const before = profileReads;
+    const receipt = await call(server,'POST','/api/persons/merge',admin,{...payload, includeProfiles:false});
+    assert.strictEqual(receipt.status,200, 'A committed merge returns its receipt independently of profile reads');
+    assert.strictEqual(receipt.body.profile, undefined);
+    assert.strictEqual(profileReads,before);
+    const degraded = await call(server,'POST','/api/persons/merge',admin,payload);
+    assert.strictEqual(degraded.status,200, 'A legacy client must not repeat a committed merge if the optional profile read failed');
+    assert.strictEqual(degraded.body.ok,true);
+    assert.strictEqual(degraded.body.targetPersonId,'10');
+    assert.strictEqual(degraded.body.profile,null);
     console.log('✓ face person merge: authorization, transaction, missing-source rollback passed');
   } finally {
     await new Promise((resolve) => server.close(resolve));

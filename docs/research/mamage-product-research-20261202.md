@@ -1,0 +1,170 @@
+# MaMage 校园图库产品研究
+
+2026-12-02 · 面向 MaMage 产品团队。产品比较依据下文所列产品的官方资料。MaMage 的代码核对和线上汇总见[本轮验收记录](../audits/20261202-product-and-ai.md)。
+
+**编辑应能查到图注中人名的出处，也能在改正一次错认后找到需要复核的草稿。** 建议先选一个迎新相册，走通从部门供图、中文找图到公众号图注复核的流程。AI 可以先帮编辑找到候选图，涉及姓名、角色和动作的表述逐项核实。
+
+## 调研事实
+
+| 产品 | 官方文档记录的具体行为 |
+| --- | --- |
+| Immich | CLIP 支持用自由文本查找画面，元数据无需含有查询原词。高级筛选可指定相册、一张或多张人脸、日期范围。官方把查询语言列为选模型的条件，并列出多语言模型。文档未给出中文校园合影的命中率。[搜索与模型选择](https://docs.immich.app/features/searching/) |
+| PhotoPrism | 单图的标签页区分自动识别和人工添加。移除该图的自动标签后可恢复。在标签总表改名会影响所有使用该标签的照片。单张合影认错人时，可以撤去那张脸的姓名，留空或改指他人。[单图编辑](https://docs.photoprism.app/user-guide/organize/edit/) · [标签操作范围](https://docs.photoprism.app/user-guide/organize/labels/) · [更正人物归属](https://docs.photoprism.app/user-guide/organize/people/#change-people-assignments) |
+| Synology Photos | DSM 7.3 规格列出了用于接收照片和视频的公开征集链接。相册可单独配置共享权限，共享空间也可只对选定用户开放协作。[Synology Photos 技术规格](https://www.synology.com/en-eu/dsm/7.3/software_spec/synology_photos) |
+| ResourceSpace | 在文档所述的投稿配置中，供稿人可先补齐素材字段，再送审。管理员从待办进入审核，也可把多份待审素材加入集合后批量批准。哪些用户可免审取决于用户组权限。[投稿与批量审核](https://www.resourcespace.com/knowledge-base/resourceadmin/user-contributions) |
+| Adobe Lightroom | 桌面端导出时可选择加入 Content Credentials，选择包含创作者与编辑活动等信息，并选择附在文件中或发布到凭证云。这份记录覆盖图片的制作和编辑历史。[桌面端导出与凭证内容](https://helpx.adobe.com/lightroom/desktop/edit-photos/content-credentials-lightroom.html) |
+| digiKam | 相似图检索可以限定相册和标签。结果以一张参考图为起点列出相似项，允许设置参考图的选择规则。图库管理员可只更新新增或变更图片的指纹。[相似图与重复图手册](https://docs.digikam.org/en/left_sidebar/similarity_view.html) |
+| Adobe Experience Manager Assets | 单图的自动标签带模型置信分，编辑可移除某个自动标签，也可单独填写关键词。管理员可以定义层级标签和命名空间，维护部门共同使用的分类。[Assets 元数据与标签管理](https://experienceleague.adobe.com/en/docs/experience-manager-cloud-service/content/assets/assets-view/metadata-assets-view) |
+| Google Photos | 将短时间内拍摄的相似照片叠放，用户可以改选封面、拆开照片组，也可以只分享勾选项。当用户明确选择保留一张并删除其余照片时，才确认移入垃圾箱。[Android 照片堆叠与分享](https://support.google.com/photos/answer/14169846) |
+| Apple 照片 | iPhone、iPad 的“重复项目”由用户确认合并。文档说明会合并较高画质与相关资料，其他副本进入“最近删除”。具体哪些校园业务字段应合并，仍需 MaMage 自己定义。[Apple 重复项目与恢复](https://support.apple.com/en-ie/104967) |
+| Eagle | 导入文件时遇到重复提示，可以引用已有文件并将其加入另一个文件夹，也可以明确保留两个文件。前一种方式允许同一文件组织在多个文件夹里。[重复导入的处理方式](https://en.eagle.cool/support/article/notify-me-when-images-are-duplicated) |
+
+同一个运动会建了两本相册时，可借鉴 digiKam 的范围选择，让编辑先选出这两本，再并排比较同一时刻的照片。应保留两个部门各自使用一张照片的业务关系。试点时可混放同一文件的副本、裁切版和同场连拍，分别记录每类被正确找出的数量、错分数量，以及编辑整理完两本相册所用时间。
+
+Lightroom Classic 的辅助选片会展示主体清晰度、眼部清晰度等判断依据，并允许编辑更改选中或淘汰状态。对校园编辑来说，技术分接近的两张照片可能记录了不同的交棒或握手瞬间。MaMage 的候选版本在相似组里标出并列最高，只有分数严格较低且有删除权限的照片才可由快捷按钮勾选。已有推荐标记和未评分照片留给编辑逐张处理。[Lightroom Classic 辅助选片](https://helpx.adobe.com/lightroom-classic/desktop/organize-photos-in-lightroom-classic/assisted-culling.html)
+
+Google Photos 将相似照片放进堆叠后，允许用户更改堆叠封面，分享时也可只分享选中的素材。MaMage 在手机相似组里把高分原因做成可展开的控件。只在已有质量分析给出维度、问题或理由时提供展开，点击评分可以核对“主体清晰”等原始判断，点击照片继续看大图。在当前筛选以外的照片可以另开相册并定位，原来的选片现场保留。[Google Photos 照片堆叠](https://support.google.com/photos/answer/14169846) · [Lightroom Classic 辅助选片](https://helpx.adobe.com/lightroom-classic/desktop/organize-photos-in-lightroom-classic/assisted-culling.html)
+
+同一活动分成两个相册后，“整理显示顺序”“复制给另一个部门独立管理”和“合并重复文件”各有不同的验收标准。第一次试点可让编辑整理两本测试相册，记录整理完成时间、原图保留情况，以及复制后的人脸、图注、调色版本和供图限制是否仍可核对。对来源相同但已有不同人工图注的两张副本，保留两个相册内各自的记录，先把差异显示给有权查看两册的人。
+
+IPTC 将作者、出版时采用的署名行、图注和无障碍替代文本设为不同字段。MaMage 的普通上传接口将登录用户写入 `photographer_id`。推文编辑可用这个账号联系供图人；给代传照片署名时，应以编辑核实的作者和供图单位为准。无障碍替代文本则取决于图片在当前页面的用途，例如选图按钮需要表达动作，稿件中的现场照片需要传达与报道相关的画面信息。[IPTC 照片元数据指南](https://www.iptc.org/std/photometadata/documentation/userguide/) · [W3C 图片替代文本决策树](https://www.w3.org/WAI/tutorials/images/decision-tree/)
+
+### 中文横幅和投影文字
+
+iPhone 照片的“实况文本”可以选取图中的一段文字或全文并复制。Google 相册的 Lens 也允许编辑选择要复制的词。校园编辑要引用舞台横幅的活动全名时，可以在原图旁核对文字，再把需要的部分粘进稿件。MaMage 已保存整段 OCR，第一步可以直接复用这份结果。按字定位到画面还需要识别结果保存文字框坐标。[Apple 实况文本指南](https://support.apple.com/en-gb/guide/iphone/iph37fdd714b/26/ios/26) · [Google 相册中使用 Lens](https://support.google.com/photos/answer/7539151?co=GENIE.Platform%3DAndroid&hl=en)
+
+MaMage 的识图提示要求只摘录清楚的画面文字，横幅、屏幕和指示牌均可作为线索。现有结果只存文字。对于“找有青年论坛横幅的照片”，第一步可以把实际命中的短句呈现给编辑，让其对照原图。若要在横幅上画框，需有真实的识别坐标。PaddleOCR 的通用流程能分别输出文本、识别分数和多边形位置，适合用作同一批样本的对照。[MaMage 识图提示](../../apps/server/ai_function/ai_for_tags/ai_for_tags.js) · [PaddleOCR 输出字段](https://www.paddleocr.ai/latest/en/version3.x/pipeline_usage/OCR.html)
+
+可从同一活动挑选远景横幅、倾斜投影、局部遮挡和无可读文字四类照片。先由两名编辑独立抄录可辨内容，再记录每种方案对活动名和日期的完整读对率、无字图误报数，以及编辑从搜索结果定位到原文的时间。按相册拆分开发与验收样本，同一照片的副本留在同一组。现有语义识图没有为每个词返回置信分，界面只显示实际保存的摘录。
+
+## 用跨活动照片检验人物推荐
+
+NIST 的一对多评测分别统计图库中有本人的查询和图库中没有本人的查询。后者需要计入把陌生人误配给已有档案的次数。Immich 的文档说明，相似距离和附近人脸数量都会影响能否形成一组。对校园图库，可以请两场活动的编辑分别确认出镜名单，先用第一场人物资料找第二场，再互换方向。把首次到场、只在合影里出现、已有其他活动参考照的人分开计数，同时记录补标和拆错组所需的编辑时间。具体阈值仍须用 MaMage 自己的向量和参考规则评估。[NIST 一对多识别评测](https://pages.nist.gov/frvt/html/frvt1N.html) · [Immich 人脸识别](https://docs.immich.app/features/facial-recognition/)
+
+### 编辑怎样处理拿不准的人脸
+
+Apple 照片允许在一个人物下逐张接受或拒绝新增建议。Lightroom Classic 在人物视图中让摄影师确认建议姓名，之后还可以修改已命名的分组。digiKam 另有忽略操作，方便用户处理无需编目的人脸。[Apple 照片人物核对](https://support.apple.com/en-asia/guide/photos/phtad9d981ab/mac) · [Lightroom Classic 人脸识别](https://helpx.adobe.com/lightroom-classic/desktop/organize-photos-in-lightroom-classic/face-recognition.html) · [digiKam 人物视图](https://docs.digikam.org/en/left_sidebar/people_view.html)
+
+MaMage 的候选版本在合影的人脸详情里显示具体待核对原因，例如两个候选得分接近，或与人工参考照不一致。遇到曾被人工拆开的两人，编辑能辨认系统为何保留疑似状态。下一步可让编辑在同一屏查看本次合影与各候选的授权参考照，并提供“暂时跳过”。试点时分开统计每确认一张所需时间、跳过数和后来被纠正的归属数。跳过的照片继续等待证据。
+
+## 图注署名和合成照片来源
+
+IPTC 把创作者、发稿时要求展示的署名和权利声明分别记录。建议 MaMage 在供稿时把“谁上传了文件”和“版面应如何署名”作为两个问题。运动会照片由学院宣传员代传时，供图人可以选现有部门，摄影作者和署名文字留给编辑核实。若上线文件元数据导入，可用同一批分别含有、缺少或冲突署名的原片验收，逐项比较写稿、Word 导出和学院窗最后展示的名字。[IPTC 照片元数据用户指南](https://www.iptc.org/std/photometadata/documentation/userguide/)
+
+合影救场会产生新的照片。内容凭证允许衍生文件引用来源素材，并记录编辑动作。建议先在内部合成记录中显示基底照片和实际采用的参考图，让编辑能逐一打开核对。若以后支持签名导出，可用原件、已签名导出件、导出后修改像素三份文件测试完整性验证。图注里的人名和活动事实仍由供稿与审核记录支撑。[Content Authenticity Initiative 的来源素材与验证说明](https://opensource.contentauthenticity.org/docs/getting-started/)
+
+## 相册中的副本与原图
+
+Lightroom Classic 的虚拟副本保存另一套调整，多个版本可以共用同一个原始文件。digiKam 的版本视图让编辑从派生图追溯原图和编辑步骤。MaMage 有独立的部门权限和删除操作。建议在编辑核对副本时呈现已有的来源相册和供图信息，并按当前查看权限决定能否打开原相册。验收可以从一张已导入、已标人脸的照片开始，跨部门复制后分别编辑图注、删除原记录，再验证目标相册能正常打开照片并清楚区分原供图部门和现管理部门。[Adobe 的照片与虚拟副本说明](https://helpx.adobe.com/dk/lightroom-classic/desktop/manage-catalogs-and-files/photos.html) · [digiKam 的版本视图](https://docs.digikam.org/en/right_sidebar/versions_view.html)
+
+## 编辑用词和推荐标签
+
+Lightroom Classic 允许为关键词维护上级和同义词，并单独选择导出时是否携带它们。Experience Manager Assets 允许编辑移除不合适的 AI 标签，也可以提高某个标签对当前素材的检索权重。两者给校园图库的启发是把“换个说法搜同一活动”和“编辑选定这张照片”分别记录。院系简称可以在查询时展开，单图被标为“推荐”则应能追溯到该图的实际标签。[Lightroom Classic 关键词与导出选项](https://helpx.adobe.com/in/lightroom-classic/desktop/organize-photos-in-lightroom-classic/keywords.html) · [Experience Manager Assets 智能标签审核](https://experienceleague.adobe.com/en/docs/experience-manager-cloud-service/content/assets/manage/smart-tags)
+
+试点可从编辑实际用过的十组院系名称或活动别称开始。每组保留原查询和应找到的照片，比较启用别称前后的前五张结果，并检查其他院系是否出现无关命中。另用带有“推荐”“不推荐”“合影花絮”的照片验收封面选择，逐张核对编辑能否从结果返回原相册。这样的测试可以分别发现词表覆盖不足和筛选条件过宽。
+
+## 活动主办方怎样把选片意见交还给编辑
+
+Pixieset 允许同一组相片建立多份选片清单。客户可以给单张照片留下修改意见，摄影师能查看清单、导出文件名，或者把选择复制到新集合。单张备注仅对填写者和摄影师可见。Immich 的内部相册支持查看者和编辑者，公开链接则单独设置有效期和允许执行的操作。[Pixieset 选片清单](https://help.pixieset.com/hc/en-us/articles/115003733131-Using-favorite-lists-for-client-proofing) · [备注可见范围](https://help.pixieset.com/hc/en-us/articles/115003733191-Allowing-clients-to-add-notes-on-favorite-photos) · [摄影师查看与导出](https://help.pixieset.com/hc/en-us/articles/115002991071-How-can-I-review-my-client-s-Favorite-Activity) · [Immich 分享设置](https://docs.immich.app/features/sharing/)
+
+MaMage 已能用中转站取一组图、在授权相册间复制，再生成公开分享。一次活动若由主办方挑封面、编辑挑正文配图，可以试用两份按用途命名的选片清单。每条意见关联稳定的照片编号，重新打开时复核共享范围。在这样的小试点里，AI 可以把多条意见按照片归并，保留原话和定位入口，由编辑确认冲突意见。用真实交接记录“靠截图重新辨认照片”的次数、从收到清单到定稿的时间，以及汇总是否漏掉原意。此功能尚未实现。
+
+## 让编辑看清智能文件夹的筛选条件
+
+Apple 照片允许把一组明确条件保存为智能相簿，之后自动显示满足条件的照片和视频。digiKam 可以让本地语言模型将自然语言转换成高级搜索条件，用户可以检查和编辑条件，并再次使用保存的查询。[Apple 智能相簿说明](https://support.apple.com/en-ie/guide/photos/pht6d60ca71/mac) [digiKam 搜索说明](https://docs.digikam.org/en/left_sidebar/search_view.html)
+
+MaMage 可以先试一个低成本场景。编辑输入“找 2024 年新生报到的相册”，AI 给出“活动年份 2024”和“相册名称含报到”的可修改条件，把无法从现有字段判定的“新生”标出来让编辑确认。由现有相册查询执行，结果继续遵守当前小组和共享授权。试点可记录两项指标，分别是编辑改了哪个条件，以及最终选用的相册是否出现在前十条。本轮已统一现有智能文件夹的数据读取，自然语言生成条件属于待验证方案。
+
+## 让编辑分清检索条件和中断原因
+
+Apple 照片支持按标题、图注、关键词、日期和图中文字查找，也可在输入时组合地点和月份等建议。Lightroom 网页版把关键词检索和明确的筛选条件放在同一流程里，例如只看照片、只看视频、按星级和旗标筛选。这两份产品说明没有提供校园图库上的命中率。[Apple 照片搜索](https://support.apple.com/en-mide/guide/photos/pht64de33e5a/mac) · [Lightroom 网页版搜索与筛选](https://helpx.adobe.com/lightroom/web/create-albums-and-organize-photos/add-and-organize-photos/search-and-filter-photos.html)
+
+MaMage 的三个检索入口现在复用同一组条件标签，编辑可以核对当前采用的是条件匹配、AI 解析还是视觉核验。验收时应分别记录真正返回零张、只完成部分视觉核验、请求中断和权限变化。测重复搜索时，还要区分用户换了条件和用户只是重试同一页，否则会高估检索失败次数。
+
+## 上传完成后，编辑什么时候能搜到照片
+
+Ente 在移动端设置里显示索引进度，桌面搜索栏也可能显示进度。PhotoPrism 允许选择子文件夹重新索引，并明确保留人工输入的标签、人物、标题和图注。两者给编辑提供了不同层次的反馈。前者回答“什么时候可以搜”，后者回答“重新处理会不会改掉我已经整理的内容”。[Ente 机器学习和索引](https://help-content.ente.io/help/photos/features/search-and-discovery/machine-learning) · [PhotoPrism 重新索引说明](https://docs.photoprism.app/user-guide/library/originals/)
+
+MaMage 候选版已在相册内的画面内容检索接入待分析数量。刚上传一组会场照片、检索没有命中时，编辑能看到本相册可见照片总数和其中排队或正在进行画面分析的张数，可用原条件重新检索。隔离数据库验证了获分享相册和仅限本人照片两种权限；手机与桌面验证了处理完成后重新检索能出现结果。人脸核对、视频分析和逐字 OCR 各有自己的处理过程。接下来的试点可记录从上传到第一次成功找到横幅照片要多久，以及查看进度后是否仍重复上传。
+
+## 智能文件夹里的检索范围
+
+Lightroom Classic 和 Mac 版“照片”都允许用条件定义动态集合，素材满足条件后会自动进入视图。MaMage 的智能文件夹按活动年份、相册名称和指定来源文件夹筛选相册。学院编辑打开“本年迎新”再搜“签到”，需要知道检索的对象是符合这些规则的相册；进入普通活动文件夹时，子文件夹也在范围内。可以用两本活动名称相似、年份不同的相册检验这个区别。[Lightroom Classic 合集规则](https://helpx.adobe.com/lightroom-classic/desktop/organize-photos-in-lightroom-classic/photo-collections.html) · [Apple 照片智能相簿](https://support.apple.com/en-ie/guide/photos/pht6d60ca71/mac)
+
+## 批量选片与重新分析
+
+Photo Mechanic 的联系表提供返回上次预览照片、打标、清除标记和设星级的键盘操作。digiKam 的质量扫描允许只处理尚未有人标记的照片。两种做法都让编辑能明确控制已经完成的选片工作。[Photo Mechanic 联系表快捷键](https://docs.camerabits.com/support/solutions/articles/48000317837-keyboard-shortcuts-windows) · [digiKam 质量扫描](https://docs.digikam.org/en/maintenance_tools/maintenance_quality.html)
+
+可用一批活动连拍测试 MaMage 的选片流程。请两位编辑各自先手动选出拟发照片，再查看模型推荐，记录为了决定是否采用推荐而打开原图的次数、合影中需要放大的人脸数和最后撤销的推荐数。界面可以优先处理未审照片，明确保留人工推荐。候选版已支持键盘打开相似组照片、在手机展开模型对单图的解释，并能区分关闭分析与模型返回空结果。批量人工采纳率仍需要编辑实际操作才能测量。
+
+## 活动素材交付
+
+Lightroom Classic 可以给导出文件按序号命名，并让编辑选择遇到重名时如何处理。digiKam 在批处理队列中并列展示原文件名和目标文件名，允许按另一版本保存。给学院供图人交付「迎新／报到」和「迎新／开幕式」各一张同名相机照片时，编辑需要从解压后的文件名辨认活动、环节和照片，核对调色后的画面也同样重要。[Lightroom Classic 导出设置](https://helpx.adobe.com/lightroom-classic/desktop/export-photos/export-files-disk-or-cd.html) · [digiKam 批处理队列设置](https://docs.digikam.org/en/batch_queue/queue_settings.html)
+
+MaMage 的交付验收可以用一张已调色照片和一个原视频。解压后核对两个文件的数量、名称、像素或原始字节，再移除一个测试源文件重试。第二次如果仍然给出可正常解压的单文件包，编辑会漏交素材。对重复导出还应在相册改名、移动环节和重新调色后各做一次，检查最新包内的名称与画面。
+
+## 相似连拍和跨相册副本
+
+Immich 允许逐图选留。如果只保留一张，会把其他图的相册归属和部分元数据归到保留图；保留多张时可将它们叠放。digiKam 允许指定参考相册，也可以仅在参考相册外查找相似图。PhotoPrism 则能把同源但不同格式、色彩或尺寸的文件收进一组。这三种设计分别回答了留哪张、在哪找和怎样呈现不同版本。[Immich 重复照片审核](https://docs.immich.app/features/duplicates-utility/) · [digiKam 相似视图](https://docs.digikam.org/en/left_sidebar/similarity_view.html) · [PhotoPrism 文件堆叠](https://docs.photoprism.app/user-guide/organize/stacks/)
+
+MaMage 编辑主动复制到宣传部的照片可能仍需要留在学院原相册。一个适合试点的入口是编辑先选定自己可读的两本活动相册，界面分别展示已知来源相同的副本和视觉近似的连拍，让编辑核对每本相册里的用途、图注与人物标注。可以先用 10 组连拍、10 组跨相册主动复制、5 组后期调色版本记录编辑的选择，以及误把两组稿件当成同一交付的次数。试点先提供逐组对照和打开相册，涉及素材删除、元数据合并的动作由人明确决定。
+
+## MaMage 的起点
+
+美国国家标准与技术研究院维护的 trec_eval 将单查询计算和跨查询汇总分开，并能指定汇总时采用的查询集合。MaMage 还会为延迟测试重复发送同一个查询。比较两个排序版本时，应让每个已标注查询取得相同权重，另行统计每次请求的耗时和失败。MaMage 的 nDCG 使用指数增益，直接与使用原始等级作增益的工具比较前需要对齐定义。[trec_eval 的查询汇总选项](https://github.com/usnistgov/trec_eval/blob/main/trec_eval.h) · [trec_eval 的 nDCG 增益定义](https://github.com/usnistgov/trec_eval/blob/main/m_ndcg_cut.c)
+
+仓库记录了相册内检索、文件夹递归检索，以及“仅看本人上传”的组织可见范围。推文生成和改稿会依照片 ID 重新读取有权访问的配图资料。人物通过照片、人脸和人物 ID 关联。学院窗另有供图范围和禁止外发规则。以下建议沿用这些约束。[范围检索](../audits/20261017-scoped-ai-search.md) · [组织可见性](../organization-photo-visibility.md) · [推文配图上下文](../news-photo-context.md) · [学院窗供图](../college-window.md)
+
+## 给读者的图注和给读屏用户的图片说明
+
+IPTC 为新闻照片的描述、无障碍替代文本、描述撰写者和发布署名分别定义了字段。W3C 的示例强调，图片在这篇文章中传达了什么，决定读屏用户需要听到哪些信息。供图账号本身不能证明摄影作者身份。[IPTC 照片元数据标准](https://www.iptc.org/std/photometadata/specification/IPTC-PhotoMetadata-2025.1.html) · [W3C 信息性图片示例](https://www.w3.org/WAI/tutorials/images/informative/)
+
+可在迎新活动稿做一次成对试写。正文图注“学生志愿者介绍报到流程”需要供稿记录支持；画面里确实可见的“志愿者指向展板右下方的二维码”可以作为候选替代文本。编辑分别核对两句，网页保留图注和图片说明各自的位置，Word 保留可见图注与图片属性里的说明。验收时还应将图片紧邻的下一句正文逐字核对，避免它被误收进图注。
+
+## 从视频里找到一句话
+
+Adobe Premiere 将转写文本、素材元数据和画面搜索分别呈现。同一视频可以命中不同时间段，编辑打开画面结果后可直接查看对应区间。Azure AI Video Indexer 的输出为语音、画面文字等线索分别提供出现时间。两者说明了时间点对交付剪辑的价值，未提供适用于学校录音条件的识别准确率。[Premiere 媒体搜索说明](https://helpx.adobe.com/ca/premiere/desktop/organize-media/file-organization/media-intelligence-and-search-panel.html) · [Azure 视频索引结果结构](https://learn.microsoft.com/en-us/azure/azure-video-indexer/insights-overview)
+
+MaMage 已有内网转写、时间段和相册内视频搜索。先在单条视频里让编辑输入一句话，回到对应的原声进行核对，可直接利用现有数据。建议用校内访谈选十处原话，覆盖同音人名、掌声、连续重复词和长片尾段，记录首次定位耗时、跳转与人工时间点的偏差。供稿人身份、发言人身份和画面中的人物应分别核实。
+
+## 两名编辑同时改一篇稿
+
+Ghost 要求更新文章时带上读稿时取得的更新时间，用于识别内容冲突。WordPress 的自动保存可在浏览器崩溃或断网后用于恢复，编辑可单独比较修订版本。这两种做法对应校园编辑的两个不同问题：别人的新稿是否会被覆盖，以及自己刚写的字还能不能找回。[Ghost 文章更新接口](https://docs.ghost.org/admin-api/posts/updating-a-post) · [WordPress 修订与自动保存](https://wordpress.org/documentation/article/revisions/)
+
+MaMage 还有一个特殊的写入者。用户保存稿件后，后台可能稍后把正文中的图片替换为自有存储地址。这个动作需要核对最初读取的正文。编辑修改标题或正文则应使用用户编辑版本号。验收可以在保存期间继续输入，并在另一标签页更新同一篇稿，确认每次保存对应的内容、落库的作者和编辑最终看到的标题。
+
+## 迁移建议与试点验收
+
+以下数字均为拟定验收目标。使用测试工作空间、虚构姓名和有使用许可的活动图，先由两名编辑独立标记标准答案并核对分歧。
+
+1. **优先做图注出处。** 在公众号草稿里点选 AI 建议的图注，可打开对应原图，看到每个姓名、动作的依据，分别注明人工确认的人物关联、AI 画面描述或编辑补录的活动材料。模型建议保留生成时间和模型版本，采纳时记录审核人。例如，即使已确认陈老师在场，要写“陈老师为新生颁奖”，仍须核对活动记录或供稿人说明。出处留在内部草稿，复制公众号正文时只带已采纳的图注。抽查 20 条图注，20 条均能定位原图。另设 10 条缺依据的姓名或职务，进入已确认图注的数量为 0。
+2. **把合影纠错限定到一张脸。** 在原图上允许审核人选择“认错人”，可改指或暂留未知。保存前列出引用这张脸的草稿，保存后将对应图注标为待复核，保留原稿和修改记录。避免因一次错认批量改名，也避免 AI 重跑覆盖人工决定。用 10 例双人合影错配验收，相关草稿全部提示复核，其他人物、同名者及无关图注误改 0 处。
+3. **让中文查询显示实际生效的条件。** 例如“在迎新相册找上周穿红马甲引导新生的志愿者”，结果页显示相册和具体日期，每张候选图注明衣着、动作来自哪个人物或仅来自整张画面。证据不足的图放入“相似候选”，由编辑展开。避免把甲穿红衣、乙在引导的合影算作严格命中。在同一测试图库用 20 条有标准答案的查询比较现有界面与试点界面，至少 16 条在前五张找到可用图，选定首张可用图的中位耗时至少下降 20%。另测 10 次跨部门或仅本人可见的查询，结果与计数泄露均为 0。
+4. **让部门交付有明确的接手人。** 学院供稿人在活动相册勾选照片送融媒体编辑复核。待办显示来源部门、相册和提交人，可逐图退回并写明缺少的资料。只为已有阅图权限的人派单，采纳仅对本次选图生效。避免照搬公开征集链接或将相册整批批准等同于可外发。用两部门走查 12 张图，含 3 张须退回、2 张禁止外发。3 张退回图均能回到原供稿人，2 张受限图进入外发清单的数量为 0。
+5. **给 AI 标签保留人的决定。** 从易混的“讲座／答辩”做起，在单图并排显示标签、生成来源和审核状态，提供“采纳、改词、驳回”。重新分析可提出新建议，保留人工改词和驳回记录。部门自定义词只在该部门生效。取 20 张已纠错照片重跑一次，人工决定全部保留，其他相册同名标签被改写 0 次。
+
+### 访客打开分享链接
+
+Lightroom 将公开链接、定向邀请、JPG 下载、照片元数据与位置信息分别设置。校园照片平台也应分别验收访客在网页看图、取原文件，以及查看附加信息时得到的内容。首次打开活动分享时，先展示照片和入口，自拍检索与文件夹组件只在实际使用时加载。此次改动测量了入口资源和交互，分享是否允许下载仍沿用现有规则。[Adobe Lightroom 分享设置](https://helpx.adobe.com/lightroom/mobile/share-save-and-export/create-shared-albums-for-others-to-contribute.html)
+
+苹果“预览”允许直接选择并复制照片中文字。MaMage 已保存的识别结果是一段文字，当前可以先在检索摘要及完整识别文本里标记命中词，方便编辑核对横幅名称、标点和大小写。若以后要在照片画面上圈出具体文字，需要在识别时保留每行或每个词的位置，并验证缩放和旋转后的定位。[Apple 预览中的实况文本](https://support.apple.com/en-gb/guide/preview/prvw625a5b2c/11.0/mac/27)
+
+## 采访剪辑的恢复与分析成本
+
+Kdenlive 打开工程时会检查是否有较新的自动保存内容。编辑还可以从当前工程的备份列表选择一个旧版本。这两个入口分别服务于断电后继续工作、主动找回改动前的内容。[Kdenlive 自动保存](https://docs.kdenlive.org/en/project_and_asset_management/file_management/auto_save.html) · [Kdenlive 工程备份](https://docs.kdenlive.org/en/project_and_asset_management/file_management/backup.html)
+
+MaMage 的共用电脑还需要考虑账号和小组。浏览器里的剪辑进度要能说明所属工作空间以及是否已收到云端确认。两台设备改同一云端工程时，保留当前时间线、让编辑另存，可以直接用已有的工程版本号实现。项目级历史版本列表仍是后续选项。
+
+Premiere 可以从本机缓存复用画面分析，也可以将分析结果放在素材旁的文件中，让另一台电脑继续使用。对 MaMage 的启发是复用已经入库的镜头分析，并让编辑分清技术分段、成功识别的画面以及缺失的转写。内网摄录素材可用一段静音演出、一段带采访人声的视频及一次视觉模型暂时不可用来检验这三种状态。[Premiere 的媒体分析与转写缓存](https://helpx.adobe.com/premiere/desktop/organize-media/file-organization/manage-media-intelligence-metadata.html)
+
+### 用采访原话选镜头
+
+Premiere 的转写和素材时间码相连，编辑可以在采访文字中选择一句话并插入时间线。Kdenlive 的语音编辑器也可以将选中的转写片段插入播放头所在位置。这对校史口述或毕业采访尤其有价值，编辑通常记得一句话，却记不住它在几十分钟素材中的位置。[Premiere 文字剪辑](https://helpx.adobe.com/sg/premiere/desktop/edit-projects/edit-video-using-text-based-editing/add-clips-to-the-timeline-using-text-based-editing.html) · [Kdenlive 语音编辑器](https://docs.kdenlive.org/en/effects_and_filters/speech_to_text.html)
+
+MaMage 已有带起止时间的转写。本轮先把和编辑目标有关的原话送到粗剪工具，记录实际取用的素材数，并用采访后段的句子检查选段。候选版也支持在原片转写里搜索原话、试听并加入时间线。用合成校园广播核对了 2.332 至 5.937 秒这一句在电脑和手机上的取段、入轨与撤销。
+
+### AI 配图进入稿件后的核对
+
+Adobe Experience Manager Assets 的示例为替代文本、活动类型等字段分别配置生成条件。活动类型可限制在特定标签下，编辑先用有代表性的照片预览生成结果，再抽查低置信度样本。校园图库可以用迎新报到、会议合影、运动抓拍三种素材做对照，分别记录编辑是否保留标签、是否重写图题、是否纠正读屏描述。模型自身的置信度只能帮助安排核对顺序。[Adobe 字段级元数据实践](https://experienceleague.adobe.com/en/docs/experience-manager-cloud-service/content/assets/best-practices/brand-aware-metadata-best-practices)
+
+此次先把编辑确认后的各字段完整交给下一个环节。新闻稿预览和 Word 导出的核对使用同一张照片，检查可见图题与图片属性。推文换图时清除上一张的描述，裁切同一张照片时保留描述，编辑可在排版画布修改。以上验证覆盖本地浏览器和实际生成的文件。真实稿件中生成描述的准确率、在微信后台粘贴后能保留哪些属性，仍需分别实测。

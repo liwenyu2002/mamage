@@ -212,7 +212,7 @@ async function main() {
         await step('album-card-menu', async () => {
           await page.goto(`${base}/?folder=root`);
           await page.getByRole('button', { name: `更多操作 ${album.name}`, exact: true }).click();
-          await inspect('album-card-menu', '.desktop-photo-menu');
+          await inspect('album-card-menu', '.acp-collection-popup');
         });
         await step('workflow-dialogs', async () => {
           await home();

@@ -131,14 +131,13 @@
 
 /* ── 删除角标：卡片右上角圆钮，两种卡片共用同一份不透明胶囊配方，禁 backdrop-filter ── */
 
-.wxc-fav-block-del,
-.wxc-fav-photo-del {
+.wxc-fav-remove {
   position: absolute;
   top: 6px;
   right: 6px;
   z-index: 2;
-  width: 20px;
-  height: 20px;
+  width: 26px;
+  height: 26px;
   display: flex;
   align-items: center;
   justify-content: center;
@@ -154,8 +153,7 @@
   transition: background 120ms ease, color 120ms ease, border-color 120ms ease;
 }
 
-.wxc-fav-block-del:hover,
-.wxc-fav-photo-del:hover {
+.wxc-fav-remove:hover {
   background: #c0392b;
   border-color: #c0392b;
   color: #fff;

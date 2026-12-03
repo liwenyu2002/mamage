@@ -1,0 +1,31 @@
+import React from 'react';
+import { isBrowserUndisplayableImage, isVideoFile, undisplayableFormatLabel } from './services/photoService';
+import { getUploadPhaseLabel } from './utils/uploadProgress';
+
+export default function StagedMediaPreview({ item, prefix, sections, unassignedLabel, disabled, progress, onRemove, onAssign, onPreviewError }) {
+  const { file, preview, key, sectionId } = item;
+  const video = isVideoFile(file);
+  const showStatus = progress && progress.phase !== 'queued';
+  const failed = progress?.status === 'rejected';
+  const done = progress?.status === 'fulfilled';
+  const placeholder = video ? 'VIDEO' : undisplayableFormatLabel(file);
+  const badge = video ? '视频' : isBrowserUndisplayableImage(file) ? '转JPEG' : '预览失败';
+
+  return <div role="group" aria-label={file.name} title={file.name}
+    className={`${prefix}-item${video ? ' is-video' : ''}${sections?.length ? ' has-section-select' : ''}`}>
+    {preview && !video ? <img className={`${prefix}-media`} src={preview} alt={file.name} onError={() => onPreviewError(preview)} /> : <>
+      <span className={`${prefix}-video-placeholder`}><span>{placeholder}</span></span>
+      {!showStatus && <span className={`${prefix}-video-badge`}>{badge}</span>}
+    </>}
+    <button type="button" className={`${prefix}-remove`} aria-label="移除媒体" title="移除" disabled={disabled}
+      onClick={event => { event.stopPropagation(); onRemove(key); }}>×</button>
+    {showStatus && <span className={`${prefix}-status${done ? ' is-done' : failed ? ' is-failed' : ''}`}>
+      {getUploadPhaseLabel(progress.phase, progress.status)}
+    </span>}
+    {sections?.length ? <select className={`${prefix}-section`} value={sectionId} aria-label="调整媒体环节"
+      disabled={disabled} onChange={event => onAssign(key, event.target.value)}>
+      <option value="">{unassignedLabel}</option>
+      {sections.map(section => <option key={section.sectionId} value={section.sectionId}>{section.name || '未命名环节'}</option>)}
+    </select> : null}
+  </div>;
+}

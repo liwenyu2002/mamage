@@ -44,6 +44,15 @@ async function dragPhotoToStation(page, picture) {
   const source = page.locator('[data-photo-id="11"] .detail-photo-img').first();
   const station = page.locator('[data-transfer-station-root="1"]').getByTitle('中转站', { exact: true });
   await station.waitFor();
+  const unrelated = await page.evaluateHandle(() => {
+    const data = new DataTransfer();
+    data.setData('text/plain', '相册名称');
+    return data;
+  });
+  try {
+    await station.dispatchEvent('dragover', { dataTransfer: unrelated });
+    assert.equal(await page.locator('.station-launcher.is-drag-over').count(), 0, 'dragging text past the station leaves it closed');
+  } finally { await unrelated.dispose(); }
   const dataTransfer = await imageFileTransfer(page, picture, 'already-in-album.jpg');
   try {
     await source.dispatchEvent('dragstart', { dataTransfer });
@@ -58,7 +67,7 @@ async function dragPhotoToStation(page, picture) {
     await station.dispatchEvent('dragover', { dataTransfer });
     await station.dispatchEvent('drop', { dataTransfer });
     await source.dispatchEvent('dragend', { dataTransfer });
-    await page.waitForFunction(() => JSON.parse(localStorage.getItem('photo-transfer-selection') || '[]')
+    await page.waitForFunction(() => JSON.parse(localStorage.getItem('photo-transfer-selection:7') || '[]')
       .some(photo => Number(photo.id) === 11));
     assert.equal(await upload, false, 'Dragging an existing photo into the station must not upload a copy to the album');
     assert.equal(await page.getByRole('dialog', { name: '上传照片与视频', exact: true }).count(), 0);
@@ -104,18 +113,27 @@ async function main() {
       const user = { id: 7, name: 'Integration user', role: workspace.userRole, organization_id: 2, activeUnitId: 1,
         workspaceEnabled: true, unitRole: workspace.role, collegeAdmin: workspace.collegeAdmin, ...access };
       let photos = [
-        { id: 11, photographerId: 7, type: 'normal', title: 'Own photo' },
+        { id: 11, photographerId: 7, type: 'normal', title: 'Own photo', tags: ['运动会'], faceNames: ['甲同学'], photographerName: '供图甲' },
         { id: 12, photographerId: 8, type: 'normal', title: 'Peer photo' },
         { id: 13, photographerId: 7, type: 'video', title: 'Own video', processingStatus: 'failed' },
         { id: 14, photographerId: 8, type: 'video', title: 'Peer video', processingStatus: 'failed' },
         { id: 15, photographerId: null, type: 'normal', title: 'Unknown owner' },
       ].map(photo => ({ ...photo, projectId: 9001, unitId: 1, url: `/api/image/${photo.id}.jpg`,
         thumbUrl: `/api/image/${photo.id}.jpg`, aiStatus: 'skipped', ...(timeline ? { timelineSectionId: 21 } : {}) }));
+      const similar = [
+        ['并列第一 A', 84], ['并列第一 B', 84], ['尚未评分', null],
+        ['已加推荐', 70, ['推荐']], ['本人较低分', 63], ['同组较低分', 60],
+      ].map(([title, aiScore, tags = []], index) => ({
+        ...photos[0], id: 201 + index, photographerId: index === 5 ? 8 : 7, title, aiScore, tags,
+        ...(index === 0 ? {aiQuality:{tier:'recommended',dims:{sharpness:86},reason:'主体清晰，发言动作完整'}} : {}),
+      }));
       let project = { id: 9001, title: 'Integration album', name: 'Integration album', adminId: 7, unitId: 1,
         description: 'Original description', eventDate: '2026-10-30', tags: ['original'], timelineEnabled: timeline,
         timelineSections: timeline ? [{ id: 21, name: 'Opening', sortOrder: 0 }, { id: 22, name: 'Closing', sortOrder: 1 }] : [] };
+      let rejectSectionRefresh = false;
       let rejectDelete = false, rejectAlbumDelete = true, albumDeleted = false;
       let rejectTransfer = false, holdTargets = null, holdTransfer = null;
+      const transferRequestIds = [];
       let holdUpload = null, holdVideo = null, holdEdit = null, holdAlbumDelete = null, page;
       let findMeChrome;
       const base = `http://127.0.0.1:${server.address().port}`;
@@ -131,6 +149,7 @@ async function main() {
           if (!p.startsWith('/api/')) return route.continue();
           const send = json => route.fulfill({ json });
           if (p.startsWith('/api/image/')) return route.fulfill({ contentType: 'image/jpeg', body: picture });
+          if (p === '/api/faces/find-me') return send({ matches: [{photoId: 12, title: '唯一命中', thumbUrl: '/api/image/12.jpg'}] });
           if (p === '/api/photos/album-transfer-targets') {
             if (holdTargets) await holdTargets.promise;
             assert.equal(req.headers()['x-mamage-unit-id'], '1');
@@ -141,12 +160,40 @@ async function main() {
             ] });
           }
           if (p === '/api/photos/album-transfer') {
-            const body = req.postDataJSON();
+            const { clientRequestId, ...body } = req.postDataJSON();
+            assert.match(clientRequestId || '', /^[a-zA-Z0-9_-]{16,64}$/);
+            transferRequestIds.push(clientRequestId);
             writes.push({ kind: 'transfer', body, unit: req.headers()['x-mamage-unit-id'] });
             if (holdTransfer) await holdTransfer.promise;
             if (rejectTransfer) return route.fulfill({ status: 502, json: { error: 'ALBUM_TRANSFER_STORAGE_ERROR' } });
             if (body.mode === 'move') photos = photos.filter(photo => !body.photoIds.includes(photo.id));
             return send({ ...body, photoIds: body.mode === 'copy' ? body.photoIds.map(id => id + 10000) : body.photoIds });
+          }
+          if (p.startsWith('/api/projects/9001/timeline-sections') && req.method() !== 'GET') {
+            const body = req.postDataJSON();
+            writes.push({kind:'timeline', path:p, method:req.method(), body});
+            rejectSectionRefresh = true;
+            const rows = project.timelineSections;
+            if (p.endsWith('/reorder')) {
+              project.timelineSections = body.sectionIds.map((id, index) => ({...rows.find(row => String(row.id) === String(id)), sortOrder:index}));
+              return send({ok:true});
+            }
+            if (req.method() === 'DELETE') {
+              project.timelineSections = rows.filter(row => row.id !== 23);
+              return send({ok:true});
+            }
+            const changed = req.method() === 'POST' ? {id:23, projectId:9001, sortOrder:rows.length, ...body}
+              : {...rows.find(row => row.id === 23), ...body};
+            project.timelineSections = req.method() === 'POST' ? [...rows, changed]
+              : rows.map(row => row.id === 23 ? changed : row);
+            return send(changed);
+          }
+          if (req.method() === 'POST' && p === '/api/photos/assign-section') {
+            const body = req.postDataJSON();
+            writes.push({ kind:'section', body });
+            photos = photos.map(photo => body.photoIds.includes(photo.id) ? { ...photo, timelineSectionId:body.timelineSectionId } : photo);
+            rejectSectionRefresh = true;
+            return send({ ok:true, updated:body.photoIds.length, timelineSectionId:body.timelineSectionId, notFoundIds:[] });
           }
           if (req.method() === 'POST' && p === '/api/photos/delete') {
             const body = req.postDataJSON(); writes.push({ kind: 'delete', path: p, method: req.method(), body });
@@ -201,11 +248,15 @@ async function main() {
           ], groups: [], sharedAlbums: [], sharedFolders: [], preferences: { pins: [], colors: {}, recentItems: [] },
           workspaceRevision: 1, userRevision: 1, canOrganize: false, canDeleteFolders: false,
           scope: { userId: 7, organizationId: 2, unitId: 1 } });
-          if (p === '/api/projects/9001') return send(snapshot());
+          if (p === '/api/projects/9001' && rejectSectionRefresh) {
+            rejectSectionRefresh = false;
+            return route.fulfill({ status:503, body:'<html>unavailable</html>', contentType:'text/html' });
+          }
+          if (p === '/api/projects/9001') return send(req.frame().page() === page ? snapshot() : {...snapshot(), images:[...photos,...similar]});
           if (p === '/api/photos') return send({ list: photos, total: photos.length });
-          if (/^\/api\/photos\/\d+$/.test(p)) return send(photos.find(photo => photo.id === Number(p.split('/').at(-1))) || {});
+          if (/^\/api\/photos\/\d+$/.test(p)) return send([...photos, ...similar].find(photo => photo.id === Number(p.split('/').at(-1))) || {});
           if (p === '/api/projects/import-status') return send({ statuses: {} });
-          if (p === '/api/similarity/groups/simple') return send({ groups: [], photos: {} });
+          if (p === '/api/similarity/groups/simple') return send({ groups: [similar.map(photo => photo.id)] });
           return send([]);
         });
         page = await context.newPage(); page.setDefaultTimeout(8000);
@@ -214,6 +265,40 @@ async function main() {
         const dock = page.getByRole('navigation', { name: '相册底部操作', exact: true });
         await dock.waitFor();
         await page.locator('[data-photo-id="11"]').waitFor();
+        await dock.getByRole('button', { name: '打开功能', exact: true }).click();
+        await page.getByRole('button', { name: '查看相似照片', exact: true }).click();
+        const comparison = page.getByRole('dialog', { name: '相似照片分组', exact: true });
+        await comparison.locator('.similarity-thumb').nth(5).waitFor();
+        if (scope === 'unit') {
+          const top = comparison.locator('.similarity-thumb').first();
+          const reason = top.locator('summary[aria-label*="选片依据"]');
+          await reason.focus(); await reason.press('Enter');
+          assert.ok(await top.getByText('主体清晰，发言动作完整', {exact:false}).isVisible());
+          await page.screenshot({path:path.join(output, 'similarity-reason-' + width + '.png'), animations:'disabled'});
+          await reason.press('Enter');
+          const preview = top.getByRole('link', {name:'打开照片 并列第一 A', exact:true});
+          assert.equal(await preview.getAttribute('href'), '/?projectId=9001&focusPhotoId=201');
+          const opened = context.waitForEvent('page');
+          await preview.focus(); await preview.press('Enter');
+          const target = await opened;
+          await target.locator('.detail-photo-item.is-photo-focused[data-photo-id="201"]').waitFor();
+          await target.close();
+          assert.ok(await comparison.isVisible());
+        }
+        const bulk = comparison.getByRole('button', { name: '批量选择', exact: true });
+        if (scope === 'none') {
+          assert.equal(await bulk.count(), 0);
+        } else {
+          await bulk.click();
+          await comparison.locator('.similarity-group-keepbest').click();
+          const checked = await comparison.locator('.similarity-thumb.is-selected .similarity-thumb-title').allTextContents();
+          assert.deepEqual(checked, scope === 'own' ? ['本人较低分'] : ['本人较低分', '同组较低分'],
+            'Tied highest, unscored and previously recommended photos stay available for individual review');
+          assert.equal(await comparison.locator('.similarity-thumb-ai.is-best').count(), 2);
+          await page.screenshot({ path: path.join(output, scope + '-' + width + '-similarity.png'), animations: 'disabled' });
+        }
+        await comparison.getByRole('button', { name: '关闭', exact: true }).click();
+        assert.deepEqual(writes, [], 'Assisted selection never issues a delete request');
         if (scope === 'unit') {
           await dock.getByRole('button', { name: '打开功能', exact: true }).click();
           const entry = page.getByRole('button', { name: '拍照找我', exact: true });
@@ -226,7 +311,14 @@ async function main() {
           const fileChooser = page.waitForEvent('filechooser');
           await findMe.getByRole('button', { name: '从相册选择', exact: true }).click();
           assert.match(await (await fileChooser).element().getAttribute('accept'), /image/);
-          await findMe.getByRole('button', { name: '关闭', exact: true }).click();
+          await findMe.locator('input[type=file]:not([capture])').setInputFiles({name: 'test.jpg', mimeType: 'image/jpeg', buffer: picture});
+          await findMe.getByRole('button', {name: '开始找我'}).click();
+          await findMe.getByRole('button', {name: '唯一命中'}).click();
+          await page.getByText('1 / 1 · 找我结果', {exact: true}).waitFor();
+          await page.keyboard.press('ArrowRight');
+          assert.equal(new URL(page.url()).searchParams.get('photoId'), '12');
+          await page.keyboard.press('Escape');
+          await page.waitForURL(url => !url.searchParams.has('photoId'));
           assert.deepEqual(writes, []);
         }
         assert.ok((await dock.getAttribute('class')).includes('detail-bottom-nav--adaptive'));
@@ -259,6 +351,22 @@ async function main() {
         assert.equal(await remove.isEnabled(), scope !== 'none');
         await check(13).check();
         assert.equal(await remove.isEnabled(), scope !== 'none', 'Own video has the same permission as own photo');
+        if (width > 1024 && scope === 'own') {
+          const drag = await page.evaluateHandle(() => new DataTransfer());
+          const source = page.locator('[data-photo-id="11"] .detail-photo-img').first();
+          try {
+            await source.dispatchEvent('dragstart', { dataTransfer: drag });
+            const items = await drag.evaluate(value => JSON.parse(value.getData('application/x-mamage-photo')));
+            assert.deepEqual(items.map(item => [Number(item.id), item.mediaType]), [[11, 'image'], [13, 'video']]);
+            assert.ok(items.every(item => Number(item.projectId) === 9001 && item.eventDate === '2026-10-30'));
+            assert.deepEqual(items[0].faceNames, ['甲同学']);
+            assert.deepEqual(items[0].tags, ['运动会']);
+            assert.equal(items[0].photographerName, '供图甲');
+          } finally {
+            await source.dispatchEvent('dragend', { dataTransfer: drag });
+            await drag.dispose();
+          }
+        }
         await check(14).check();
         assert.equal(await remove.isEnabled(), ['unit', 'organization'].includes(scope), 'Peer video cannot bypass ownership');
         await check(14).uncheck();
@@ -373,8 +481,14 @@ async function main() {
           await page.locator('[data-photo-id="91"]').waitFor();
           await page.locator('[data-photo-id="92"]').waitFor();
 
+          await select().click();
+          await check(91).check();
+          await check(92).check();
           if (width > 1024 && ['own', 'unit'].includes(scope)) {
             await dragLocalImageToAlbum(page, picture, timeline);
+            assert.equal(await check(91).isChecked(), true, 'Earlier selected photo survives a prepend');
+            assert.equal(await check(92).isChecked(), true, 'Earlier selected video survives a prepend');
+            assert.equal(await check(93).isChecked(), false, 'A new upload must never inherit an existing selection');
             const externalUploads = writes.filter(write => write.name === 'file-from-computer.jpg');
             assert.equal(externalUploads.length, 1, 'Dragging a local file into the album still uploads once');
             assert.deepEqual(externalUploads[0].fields, { projectId: '9001', ...(timeline ? { timelineSectionId: '22' } : {}) });
@@ -383,9 +497,6 @@ async function main() {
           const transferButton = page.getByRole('button', { name: '转到相册', exact: true });
           const transfer = page.getByRole('dialog', { name: '转到相册', exact: true });
           const transferWrites = () => writes.filter(write => write.kind === 'transfer');
-          await select().click();
-          await check(91).check();
-          await check(92).check();
           holdTargets = gate();
           await transferButton.click();
           const status = transfer.getByRole('status');
@@ -426,8 +537,14 @@ async function main() {
           await select().click();
           await check(91).check();
           await showStationAction(stationStore);
-          const stationIds = await page.evaluate(() => JSON.parse(localStorage.getItem('photo-transfer-selection') || '[]').map(photo => Number(photo.id)));
+          await page.waitForFunction(() => JSON.parse(localStorage.getItem('photo-transfer-selection:7') || '[]').some(photo => Number(photo.id) === 91));
+          const stationIds = await page.evaluate(() => JSON.parse(localStorage.getItem('photo-transfer-selection:7') || '[]').map(photo => Number(photo.id)));
           assert.ok(stationIds.includes(91));
+          const storedPhoto = await page.evaluate(() => JSON.parse(localStorage.getItem('photo-transfer-selection:7')).find(photo => Number(photo.id) === 91));
+          assert.equal(Number(storedPhoto.projectId), 9001);
+          assert.equal(storedPhoto.eventDate, '2026-10-30');
+          await showStationAction(stationStore);
+          await page.getByText('1 项已在中转站', { exact: true }).waitFor();
           await showStationAction(stationPreview);
           await page.getByRole('button', { name: '复制到相册', exact: true }).click();
           const stationCopy = page.getByRole('dialog', { name: '复制到相册', exact: true });
@@ -437,7 +554,7 @@ async function main() {
           await stationCopy.getByRole('button', { name: /^复制 \d+ 张照片$/ }).click();
           await stationCopy.waitFor({ state: 'hidden' });
           assert.deepEqual(transferWrites()[1], { kind: 'transfer', body: { mode: 'copy', photoIds: stationIds, targetProjectId: 9002 }, unit: '1' });
-          assert.deepEqual(await page.evaluate(() => JSON.parse(localStorage.getItem('photo-transfer-selection')).map(photo => Number(photo.id))), stationIds);
+          assert.deepEqual(await page.evaluate(() => JSON.parse(localStorage.getItem('photo-transfer-selection:7')).map(photo => Number(photo.id))), stationIds);
 
           await transferButton.click();
           await transfer.getByRole('button', { name: '移动', exact: true }).click();
@@ -452,6 +569,41 @@ async function main() {
           await transfer.waitFor({ state: 'hidden' });
           await page.locator('[data-photo-id="91"]').waitFor({ state: 'detached' });
           assert.deepEqual(transferWrites()[3], { kind: 'transfer', body: { mode: 'move', photoIds: [91], targetProjectId: 9003 }, unit: '1' });
+          assert.equal(transferRequestIds[3], transferRequestIds[2], 'Retry uses the same operation ID');
+          assert.equal(new Set(transferRequestIds.slice(0, 3)).size, 3, 'Independent operations have distinct IDs');
+          if (timeline) {
+            await select().click();
+            await check(15).check();
+            await page.getByRole('button', {name:'移入环节 (1)', exact:true}).click();
+            const picker = page.getByRole('dialog', { name:/移入环节/ });
+            await picker.getByRole('button', {name:'Closing', exact:true}).click();
+            await picker.waitFor({state:'hidden'});
+            await page.locator('.detail-timeline-section').filter({hasText:'Closing'}).locator('[data-photo-id="15"]').waitFor();
+            await page.getByText('修改已保存，相册信息暂未刷新', {exact:true}).waitFor();
+            assert.deepEqual(writes.filter(write => write.kind === 'section').map(write => write.body), [{photoIds:[15], timelineSectionId:22}]);
+            await dock.getByRole('button', {name:'打开功能', exact:true}).click();
+            await page.getByRole('button', {name:'编辑时间线环节', exact:true}).click();
+            const editor = page.getByRole('dialog', {name:'编辑时间线', exact:true});
+            await editor.getByRole('textbox', {name:'新环节名称'}).fill('颁奖');
+            await editor.getByRole('button', {name:'添加环节'}).click();
+            const award = editor.locator('.timeline-editor-row').filter({has:page.getByRole('group', {name:'调整环节顺序：颁奖'})});
+            await award.getByRole('textbox').fill('颁奖典礼');
+            await award.getByRole('button', {name:'保存'}).click();
+            const ceremony = editor.locator('.timeline-editor-row').filter({has:page.getByRole('group', {name:'调整环节顺序：颁奖典礼'})});
+            await ceremony.getByRole('button', {name:'上移环节'}).press('Enter');
+            await page.waitForFunction(() => document.querySelectorAll('.timeline-editor-row input[type=text]')[1]?.value === '颁奖典礼');
+            await editor.getByRole('status').filter({hasText:'环节顺序已更新，相册信息暂未刷新'}).waitFor();
+            assert.equal(await page.locator('.mamage-toast').filter({hasText:'环节顺序已更新'}).count(), 0);
+            await page.waitForFunction(() => !document.querySelector('.mamage-toast'));
+            await assertLayout(page, editor);
+            await editor.screenshot({path:path.join(output, 'timeline-editor-' + width + '.png'), animations:'disabled'});
+            await ceremony.getByRole('button', {name:'删除', exact:true}).click();
+            await page.getByRole('dialog', {name:/删除环节「颁奖典礼」/}).getByRole('button', {name:'删除',exact:true}).click();
+            await ceremony.waitFor({state:'detached'});
+            await editor.getByRole('button', {name:'完成',exact:true}).click();
+            assert.deepEqual(writes.filter(write => write.kind === 'timeline').map(write => write.method), ['POST','PATCH','POST','DELETE']);
+
+          }
 
           await dock.getByRole('button', { name: '打开功能', exact: true }).click();
           await page.getByRole('button', { name: '修改相册信息', exact: true }).click();
@@ -474,10 +626,12 @@ async function main() {
           await edit.getByRole('button', { name: '取消', exact: true }).click();
           assert.equal(await edit.isVisible(), true, 'An in-flight edit cannot be dismissed');
           const saved = writes.find(write => write.kind === 'edit');
-          assert.deepEqual(saved.body, { projectName: 'Updated album', description: 'Updated description', eventDate: '2026-10-30', tags: ['original'] });
+          assert.deepEqual(saved.body, { projectName: 'Updated album', description: 'Updated description' });
           assert.equal(saved.authorization, 'Bearer isolated-project-detail-integration');
           holdEdit.resolve(); await edit.waitFor({ state: 'hidden' });
           await page.waitForFunction(() => !document.getElementById('root').inert);
+          assert.equal(project.eventDate, '2026-10-30');
+          assert.deepEqual(project.tags, ['original']);
           await assertLayout(page, dock);
 
           if (access.permissions.includes('projects.delete')) {

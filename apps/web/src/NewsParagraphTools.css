@@ -1,0 +1,21 @@
+.news-paragraph-tools { margin: 0 0 16px; border-top: 1px solid #e0e0e0; border-bottom: 1px solid #e0e0e0; background: #ffffff47; }
+.news-paragraph-tools > summary { display: flex; align-items: center; gap: 12px; padding: 12px 0; font-size: 13px; font-weight: 600; cursor: pointer; list-style: none; }
+.news-paragraph-tools > summary::-webkit-details-marker { display: none; }
+.news-paragraph-tools > summary svg { width: 16px; height: 16px; margin-left: auto; transition: transform 150ms ease; }
+.news-paragraph-tools[open] > summary svg { transform: rotate(90deg); }
+.news-paragraph-tools > summary small { color: #707070; font-weight: 400; }
+.news-paragraph-body, .news-paragraph-proposal { padding: 0 0 16px; }
+.news-paragraph-body > select { width: 100%; max-width: 100%; min-width: 0; padding: 8px 10px; border: 1px solid #dadada; border-radius: 6px; background: #ffffffa6; color: #363636; font: inherit; font-size: 13px; }
+.news-paragraph-original, .news-paragraph-diff p { white-space: pre-wrap; overflow-wrap: anywhere; font-size: 14px; line-height: 1.8; }
+.news-paragraph-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin: 10px 0; }
+.news-paragraph-actions > span { margin-right: auto; }
+.news-paragraph-muted { color: #757575; font-size: 12px; }
+.news-paragraph-error, .news-paragraph-issues { color: #a64039; font-size: 12px; line-height: 1.7; }
+.news-paragraph-references blockquote { margin: 10px 0; padding: 0 12px; border-left: 2px solid #9e9e9e; }
+.news-paragraph-references cite { color: #6c6c6c; font-size: 11px; font-style: normal; }
+.news-paragraph-references p { margin: 4px 0; font-size: 12px; line-height: 1.7; white-space: pre-wrap; overflow-wrap: anywhere; }
+.news-paragraph-diff { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 20px; padding: 14px 0; border-top: 1px solid #e0e0e0; }
+.news-paragraph-diff strong { font-size: 12px; color: #6c6c6c; }
+.news-paragraph-diff p { margin: 8px 0 0; }
+@media (max-width: 640px) { .news-paragraph-diff { grid-template-columns: minmax(0, 1fr); } }
+.news-result-surface > .news-paragraph-tools { margin: 0 24px 12px; }

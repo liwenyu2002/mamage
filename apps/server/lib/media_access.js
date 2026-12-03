@@ -1,3 +1,4 @@
+const { findRequestUser } = require('./queries/users');
 const crypto = require('crypto');
 const { pool, buildUploadUrl, UPLOAD_BASE_URL } = require('../db');
 const cosStorage = require('./cos_storage');
@@ -7,6 +8,12 @@ const { getBakedEdit, editableSourceUrl } = require('./photo_tone/artifacts.cjs'
 const SECRET = process.env.MEDIA_URL_SECRET || process.env.JWT_SECRET || '';
 const TTL_SECONDS = Math.max(60, Math.min(24 * 3600,
   Number(process.env.WORKSPACE_MEDIA_URL_TTL_SECONDS) || 4 * 3600));
+
+async function currentMediaUser(userId, issuedAt, db = pool) {
+  if (!await require('./iam_account_guard').allowMedia(userId, issuedAt, db)) return null;
+  if (await require('./oidc_assignment_guard').isOidcAssignmentPending(userId, { db })) return null;
+  return findRequestUser(db, userId);
+}
 
 function unitIdFromKey(key) {
   const match = /^uploads\/units\/(\d+)\//.exec(String(key || ''));
@@ -72,6 +79,17 @@ function buildShareOriginalUrl(path, context) {
   return editableSourceUrl(buildMediaUrl(`/${key}`, context));
 }
 
+function publicPhotoMedia(photo, shareId) {
+  const context = { shareId, photoId: photo.id };
+  const signed = path => path ? buildMediaUrl(path, context) : null;
+  const video = photo.type === 'video';
+  const thumbUrl = signed(photo.thumbUrl);
+  const playbackUrl = signed(photo.playbackUrl);
+  const publicDownloadUrl = video ? null : signed(photo.publicDownloadUrl);
+  const url = video ? playbackUrl : buildShareOriginalUrl(photo.url, context) || publicDownloadUrl || thumbUrl;
+  return { url, thumbUrl, publicDownloadUrl, playbackUrl, playback_url: playbackUrl };
+}
+
 async function authorizeMediaKey(key, token, db = pool, context = null) {
   const unitId = unitIdFromKey(key);
   const payload = verifyPayload(token);
@@ -95,10 +113,7 @@ async function authorizeMediaKey(key, token, db = pool, context = null) {
   if (context) context.photo = photo;
 
   if (payload.t === 'user' && Number.isSafeInteger(payload.u)) {
-    if (!await require('./iam_account_guard').allowMedia(payload.u, payload.i, db)) return false;
-    if (await require('./oidc_assignment_guard').isOidcAssignmentPending(payload.u, { db })) return false;
-    const [users] = await db.query('SELECT id, role, organization_id FROM users WHERE id = ? LIMIT 1', [payload.u]);
-    const user = users[0];
+    const user = await currentMediaUser(payload.u, payload.i, db);
     if (!user || Number(user.organization_id) !== Number(photo.organization_id)) return false;
     const req = { user, get() { return undefined; } };
     try { await requirePhotoAccess(req, payload.p, 'read', db); return true; }
@@ -111,26 +126,19 @@ async function authorizeMediaKey(key, token, db = pool, context = null) {
     const [shares] = await db.query(
       `SELECT id, share_type, project_id, sync_mode, folder_share_id, organization_id, unit_id FROM share_links
        WHERE id = ? AND organization_id = ? AND unit_id <=> ?
-         AND revoked_at IS NULL AND expires_at > NOW() LIMIT 1`,
+         AND revoked_at IS NULL AND (expires_at > NOW() OR (unit_id IS NULL AND expires_at IS NULL)) LIMIT 1`,
       [payload.sh, photo.organization_id, photo.unit_id]
     );
     const share = shares[0];
     if (!share) return false;
-    if (share.folder_share_id) {
-      const scope = require('./folder_shares').publicFolderPhotoScope(share);
-      const [memberships] = await db.query(`SELECT 1 FROM photos p WHERE p.id = ? AND ${scope.sql} LIMIT 1`, [photo.id, ...scope.params]);
-      if (!memberships.length) return false;
-      if (share.sync_mode === 'automatic') return true;
+    if (!share.folder_share_id && share.share_type === 'project' && (!share.unit_id || share.sync_mode === 'automatic')) {
+      return Number(share.project_id) === Number(photo.project_id);
     }
-    if (share.share_type === 'project' && Number(share.project_id) !== Number(photo.project_id)) return false;
-    if (share.share_type === 'project' && share.sync_mode === 'automatic') return true;
-    const [items] = await db.query(
-      'SELECT 1 FROM share_link_items WHERE share_id = ? AND photo_id = ? LIMIT 1',
-      [share.id, photo.id]
-    );
+    const { from, where, params } = require('./queries/share_links').publicPhotoSelection(share, { photoId: photo.id });
+    const [items] = await db.query(`SELECT 1 FROM ${from} WHERE ${where} LIMIT 1`, params);
     return items.length > 0;
   }
   return false;
 }
 
-module.exports = { unitIdFromKey, buildMediaUrl, buildShareOriginalUrl, authorizeMediaKey, verifyPayload };
+module.exports = { currentMediaUser, unitIdFromKey, buildMediaUrl, buildShareOriginalUrl, publicPhotoMedia, authorizeMediaKey, verifyPayload };

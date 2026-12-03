@@ -270,33 +270,11 @@
 
 .cam-timeline-row {
   display: grid;
-  grid-template-columns: 20px minmax(0, 1.2fr) minmax(168px, 0.95fr) 34px;
+  grid-template-columns: auto minmax(0, 1.2fr) minmax(168px, 0.95fr) 34px;
   gap: 8px;
   align-items: center;
   min-width: 0;
   border-radius: 10px;
-}
-
-.cam-timeline-row.is-drag-over {
-  outline: 2px solid rgba(76, 141, 255, 0.75);
-}
-
-.cam-timeline-row.is-dragging {
-  opacity: 0.5;
-}
-
-.cam-timeline-drag {
-  cursor: grab;
-  user-select: none;
-  text-align: center;
-  color: rgba(20, 32, 50, 0.45);
-  font-size: 15px;
-  line-height: 1;
-}
-
-.cam-timeline-move {
-  display: flex;
-  gap: 2px;
 }
 
 .cam-timeline-name,
@@ -430,7 +408,7 @@
     grid-template-columns: 70px minmax(0, 1fr) 34px;
   }
 
-  .cam-timeline-move { grid-column: 1; grid-row: 1; }
+  .cam-timeline-row > .timeline-order-controls { grid-column: 1; grid-row: 1; }
   .cam-timeline-name { grid-column: 2; grid-row: 1; }
   .cam-timeline-time {
     grid-column: 1 / -1;

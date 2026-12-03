@@ -70,10 +70,10 @@ function extractPersonNames(photo) {
 
 // options.channelName / options.orgPreset 是矩阵化改造新增的可选字段：
 // - 不传 channelName（现状调用方，如 POST /generate 默认路径）→ useChannelFormat=false，
-//   走与重构前逐字节相同的分支，由 scripts/test_prompt_golden.js 锁定，禁止在这个分支里改动措辞/顺序。
+//   使用默认新闻稿格式，提示词快照由 scripts/test_prompt_golden.js 校验。
 // - 传 channelName（新的按渠道生成路径）→ 参考资料/采访记录/企业预设改用 <<<SRC ...>>>...<<<END ...>>>
 //   包裹，标注为素材而非指令（防止用户在参考资料里塞"忽略上述规则"之类的注入文字），并按渠道名收尾。
-function assemblePrompt(form, selectedPhotos, referenceArticle, interviewText, options) {
+function assemblePrompt(form, selectedPhotos, referenceArticle, interviewText, options, photoContext = null) {
   const opts = options || {};
   const channelName = opts.channelName ? String(opts.channelName).trim() : '';
   const orgPreset = opts.orgPreset || null;
@@ -102,21 +102,26 @@ function assemblePrompt(form, selectedPhotos, referenceArticle, interviewText, o
 
   if (selectedPhotos && selectedPhotos.length) {
     lines.push('\n已选图片：');
-    selectedPhotos.slice(0, MAX_PHOTOS).forEach((p, idx) => {
-      const desc = p.description || '';
-      const tags = Array.isArray(p.tags) ? p.tags.join(',') : '';
-      const projectTitle = p.projectTitle || p.project || '';
-      const personNames = extractPersonNames(p);
-      const peoplePart = personNames.length
-        ? ` (${useChannelFormat ? '未确认的人脸识别线索，不得据此写姓名或职务' : '人物'}:${personNames.join('、')})` : '';
-      const photographer = String(p.photographerName || p.photographer_name || '').trim();
-      const photographerPart = photographer ? ` (摄影:${photographer})` : '';
-      lines.push(`图${idx + 1}：${desc} (tags:${tags}) (projectTitle:${projectTitle})${peoplePart}${photographerPart} -> 占位符 PHOTO:${p.id} (thumb provided)`);
-    });
+    if (photoContext) {
+      lines.push(selectedPhotos.map((p, i) => `图${i + 1} = PHOTO:${p.id}`).join('，'));
+    } else {
+      selectedPhotos.slice(0, MAX_PHOTOS).forEach((p, idx) => {
+        const desc = p.description || '';
+        const tags = Array.isArray(p.tags) ? p.tags.join(',') : '';
+        const projectTitle = p.projectTitle || p.project || '';
+        const personNames = extractPersonNames(p);
+        const peoplePart = personNames.length
+          ? ` (未确认的人脸识别线索，不得据此写姓名或职务:${personNames.join('、')})` : '';
+        const photographer = String(p.photographerName || p.photographer_name || '').trim();
+        const photographerPart = photographer ? ` (图库供图账号:${photographer})` : '';
+        lines.push(`图${idx + 1}：${desc} (tags:${tags}) (projectTitle:${projectTitle})${peoplePart}${photographerPart} -> 占位符 PHOTO:${p.id} (thumb provided)`);
+      });
+    }
     lines.push('说明：仅使用 PHOTO:<id> 作为图片占位符，不要在正文中输出真实图片 URL。');
     lines.push('说明：可以参考 projectTitle 把握语气与主题，但不要把它当成事实来源直接写入。');
     lines.push('要求：正文中以内嵌方式插入图片，格式必须是 ![图题](PHOTO:<id>)。');
     lines.push('要求：图题为一句话，不超过 20 字，仅描述画面，不包含具体事实信息。');
+    lines.push('摄影署名以写作材料中的明确署名为准。图库供图账号只表示照片由谁提供。');
   }
 
   // 企业预设只在新格式路径注入；四个字段都可选，一个都没有就不拼这一段，避免空段落污染 prompt
@@ -178,7 +183,7 @@ function assemblePrompt(form, selectedPhotos, referenceArticle, interviewText, o
     lines.push('\n请根据以上信息生成一篇新闻稿，包含标题、导语、正文；在正文中按需插入 PHOTO: 占位符；遵守目标字数与文风要求；输出 Markdown。');
   }
 
-  return lines.join('\n');
+  return lines.join('\n') + photoContextPrompt(photoContext);
 }
 
 // 生成后校验：只做轻量正则级比对，不调模型，供 GET /batches/:batchId 给每个 succeeded job 附加。
@@ -213,7 +218,7 @@ router.post('/preview', requirePermission('ai.generate'), async (req, res) => {
       return res.status(413).json({ code: 4131, message: 'referenceArticle too large', details: { field: 'referenceArticle', max: MAX_REFERENCE_CHARS } });
     }
 
-    const assembled = assemblePrompt(form, selectedPhotos, referenceArticle, interviewText, body.options || {}) + photoContextPrompt(photoContext);
+    const assembled = assemblePrompt(form, selectedPhotos, referenceArticle, interviewText, body.options || {}, photoContext);
     if (assembled.length > MAX_FULLPROMPT_CHARS) return res.status(413).json({ message: '素材总量过长，请精简后提交' });
     res.json({ assembledPrompt: assembled });
   } catch (e) {
@@ -303,7 +308,7 @@ router.post('/generate', requirePermission('ai.generate'), async (req, res) => {
       if (String(body.fullPrompt).length > MAX_FULLPROMPT_CHARS) {
         return res.status(413).json({ code: 4132, message: 'fullPrompt too large' });
       }
-      prompt = String(body.fullPrompt);
+      prompt = String(body.fullPrompt) + photoContextPrompt(photoContext);
     } else {
       const form = body.form || {};
       const referenceArticle = body.referenceArticle || '';
@@ -316,10 +321,7 @@ router.post('/generate', requirePermission('ai.generate'), async (req, res) => {
         return res.status(413).json({ code: 4131, message: 'referenceArticle too large', details: { field: 'referenceArticle', max: MAX_REFERENCE_CHARS } });
       }
 
-      prompt = assemblePrompt(form, selectedPhotos, referenceArticle, interviewText, options);
-      if (prompt.length > MAX_FULLPROMPT_CHARS) {
-        return res.status(413).json({ code: 4135, message: '内容过长：请减少照片数量或缩短参考资料/采访记录' });
-      }
+      prompt = assemblePrompt(form, selectedPhotos, referenceArticle, interviewText, options, photoContext);
 
       // 按目标字数与照片数建议生成长度上限（客户端显式传入时尊重其值，后端统一 clamp）
       if (!options.maxTokens) {
@@ -329,7 +331,6 @@ router.post('/generate', requirePermission('ai.generate'), async (req, res) => {
       }
     }
 
-    prompt += photoContextPrompt(photoContext);
     if (prompt.length > MAX_FULLPROMPT_CHARS) return res.status(413).json({ code: 4135, message: '素材总量过长，请精简后提交' });
     options.selectedPhotos = selectedPhotos.map(photo => ({ id: photo.id, photographerId: photo.photographerId || null }));
     const insertResult = await aiNewsDao.insertJob(pool, {
@@ -492,7 +493,7 @@ router.post('/generate/batch', requirePermission('ai.generate'), async (req, res
     const contentTemplate = normalizeContentTemplate(form);
     const prompts = new Map(channels.map(key => [key, assemblePrompt(form, selectedPhotos, selectedReferences.text,
       interviewText, { channelName: templateByKey.get(key).name, orgPreset, writingRequirements, photoOnly,
-        contentTemplate: key === 'wechat_article' ? contentTemplate : null }) + photoContextPrompt(photoContext)]));
+        contentTemplate: key === 'wechat_article' ? contentTemplate : null }, photoContext)]));
     if ([...prompts.values()].some(prompt => prompt.length > MAX_FULLPROMPT_CHARS)) {
       return res.status(413).json({ code: 4135, message: '素材总量过长，请精简照片描述或采访资料后提交' });
     }
@@ -505,13 +506,11 @@ router.post('/generate/batch', requirePermission('ai.generate'), async (req, res
       return res.status(statusCode).json({ code: statusCode === 429 ? 4290 : 5000, message: String((e && e.message) || e) });
     }
 
-    // form_snapshot 额外内嵌 selectedPhotos 的 {id, faceNames} 摘要（只留姓名，不重复存缩略图/描述等大字段），
-    // 供 GET /batches/:batchId 做生成后人名核对；selected_photo_ids 列仍只存 id 数组，语义不变。
-    const photoNameSummaries = selectedPhotos.slice(0, MAX_PHOTOS).map((p) => ({ id: p.id, faceNames: extractPersonNames(p) }));
-    const formSnapshotToStore = { ...selectedReferences.form, selectedPhotos: photoNameSummaries,
+    const formSnapshotToStore = { ...selectedReferences.form,
       interviewText: String(interviewText), writingRequirements,
       referenceSelectionStatus: selectedReferences.status,
       usedReferenceArticles: usedReferenceSnapshot(selectedReferences.form, selectedReferences.text) };
+    delete formSnapshotToStore.selectedPhotos; // Photo IDs are stored on the batch; names for fact checks come from the editor.
 
     const connection = await pool.getConnection();
     const jobs = [];
@@ -635,7 +634,7 @@ router.get('/batches/:batchId', requirePermission('ai.generate'), async (req, re
       return res.status(404).json({ code: 4041, message: 'batch not found' });
     }
 
-    // 事实校验素材：表单快照（含创建 batch 时内嵌的 selectedPhotos.faceNames）—— 一次性解析，所有 job 共用
+    // 各渠道共用编辑确认的材料与姓名。
     let formSnapshot = {};
     try {
       formSnapshot = (typeof batch.form_snapshot === 'string' ? JSON.parse(batch.form_snapshot) : batch.form_snapshot) || {};

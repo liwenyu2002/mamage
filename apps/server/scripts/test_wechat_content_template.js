@@ -50,5 +50,17 @@ test('custom structure is delimited as preference, not facts or an output protoc
     assert.match(prompt, /结构中的示例不作为事实来源/);
     assert.match(prompt, /不要自行生成初审、终审署名或姓名/);
     assert.doesNotMatch(assemblePrompt({}, [], '', '', {}), /内容结构要求/);
+    const photoPrompt = assemblePrompt({}, [{ id: 9, photographerName: '活动资料组' }], '', '', { channelName: '官网新闻' });
+    assert.match(photoPrompt, /图库供图账号:活动资料组/);
+    assert.doesNotMatch(photoPrompt, /摄影:活动资料组/);
   } finally { await pool.end(); }
+});
+
+test('review names inside examples survive verbatim and new credits remain outside open fences', () => {
+  const body = ['~~~~txt', '初审：示例', '', '', '终审：示例  ', '~~~'].join('\r\n');
+  const result = prepareReviewPlaceholders('**初审**：原稿署名\r\n\r\n' + body, { reviewCredits: true });
+  assert.ok(result.markdown.includes(body + '\r\n~~~~\r\n\r\n初审：待填写  \r\n终审：待填写'));
+  assert.equal(result.reviewNotes.length, 1);
+  assert.match(result.reviewNotes[0], /原稿署名/);
+  assert.equal(addReviewPlaceholders(result.markdown, { reviewCredits: true }), result.markdown);
 });

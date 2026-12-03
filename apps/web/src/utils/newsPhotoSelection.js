@@ -1,13 +1,69 @@
+import { getMediaKind, getPhotoId, parsePhotoId } from './photoMedia';
+
+export { parsePhotoId as newsPhotoId };
 export const NEWS_PHOTO_LIMIT = 30;
 
+function photoUrlCandidates(photo) {
+  return [photo.url, photo.fullUrl, photo.thumbUrl, photo.thumbSrc, photo.thumb, photo.src];
+}
+
+export function newsPhotoUrls(photos) {
+  const byId = new Map();
+  for (const photo of photos || []) {
+    if (photo?.id == null) continue;
+    const url = photoUrlCandidates(photo)
+      .find(value => typeof value === 'string' && /^(https?:\/\/|\/[^/])/.test(value));
+    if (url) byId.set(String(photo.id), url);
+  }
+  return byId;
+}
+
+// Map a draft image only when the ID is selected or the URL belongs to exactly one selected photo.
+export function indexArticlePhotoReferences(photos) {
+  const ids = new Set();
+  const urls = new Map();
+  for (const photo of Array.isArray(photos) ? photos : []) {
+    const id = getPhotoId(photo);
+    if (!id) continue;
+    ids.add(id);
+    for (const url of photoUrlCandidates(photo)) {
+      if (typeof url !== 'string' || !url) continue;
+      for (const href of [url, url.replace(/\(/g, '%28').replace(/\)/g, '%29')]) {
+        urls.set(href, urls.has(href) && urls.get(href) !== id ? null : id);
+      }
+    }
+  }
+  return href => {
+    const id = /^PHOTO:\d+$/.test(href || '') ? parsePhotoId(href.slice(6)) : urls.get(href);
+    return ids.has(id) ? id : null;
+  };
+}
+
+// Article captions remain editable in Markdown. A separate description follows only its own source image.
+export function withArticleDescriptions(selected = [], generated = []) {
+  const descriptions = new Map((Array.isArray(generated) ? generated : []).filter(photo => getPhotoId(photo) && typeof photo?.alt === 'string' && typeof photo.caption === 'string'
+    && photo.alt.trim() && photo.alt !== photo.caption).map(photo => [getPhotoId(photo), photo.alt.trim()]));
+  return (Array.isArray(selected) ? selected : []).map(photo => {
+    const text = descriptions.get(getPhotoId(photo));
+    return text && photo.altText == null ? { ...photo, altText: text } : photo;
+  });
+}
+
+export function indexArticleDescriptions(photos = []) {
+  const idFor = indexArticlePhotoReferences(photos);
+  const text = new Map();
+  for (const photo of photos || []) {
+    const id = getPhotoId(photo);
+    if (id && !text.has(id) && typeof photo.altText === 'string') text.set(id, photo.altText);
+  }
+  return href => text.get(idFor(href));
+}
+
 export function normalizeNewsPhoto(photo, album = {}) {
-  if (!photo) return null;
-  const video = [photo.type, photo.mediaType, photo.media_type, photo.mimeType, photo.mime_type]
-    .some(value => /^video(?:\/|$)/i.test(String(value || '')));
-  if (video || /\.(mp4|mov|m4v|webm)(?:\?|$)/i.test(photo.url || photo.fullUrl || '')) return null;
-  const id = Number(photo.id);
+  if (!photo || getMediaKind(photo) === 'video') return null;
+  const id = getPhotoId(photo);
   const url = photo.url || photo.fullUrl || photo.thumbUrl || photo.thumbSrc || photo.thumb;
-  if (!Number.isSafeInteger(id) || id <= 0 || !url) return null;
+  if (!id || !url) return null;
   return { ...photo, id, url, thumbUrl: photo.thumbUrl || photo.thumbSrc || photo.thumb || url,
     description: photo.description || photo.caption || '',
     projectId: photo.projectId || photo.project_id || album.id || null,

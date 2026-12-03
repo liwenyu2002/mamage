@@ -1,3 +1,5 @@
+import { fetchAlbumMediaPage } from './albumMediaPage';
+import { confirmDirectUpload, requireUploadReceipt } from './uploadReceipt';
 import { request } from './request';
 import { MAX_VIDEO_UPLOAD_BYTES, MAX_VIDEO_UPLOAD_TEXT, MAX_VIDEO_API_FALLBACK_BYTES } from '../constants/videoUpload';
 
@@ -7,12 +9,12 @@ const VIDEO_API = '/api';
 const videoRequest = (path, options) => request(`${VIDEO_API}${path}`, options);
 const MAX_EDITOR_VIDEO_BYTES = MAX_VIDEO_UPLOAD_BYTES;
 
-async function requestRoughCut(payload) {
-  return videoRequest('/ai/video/rough-cut', { method: 'POST', data: payload, timeoutMs: 120000 });
+async function requestRoughCut(payload, options = {}) {
+  return videoRequest('/ai/video/rough-cut', { method: 'POST', ...options, data: payload, timeoutMs: 120000 });
 }
 
-async function listVideoAssets() {
-  return videoRequest('/video-projects/assets');
+async function listVideoAssets(headers) {
+  return videoRequest('/video-projects/assets', { headers });
 }
 
 function emitProgress(callback, event) {
@@ -60,10 +62,10 @@ function uploadSignedPost(upload, file, onProgress) {
   });
 }
 
-async function abortDirectVideoAsset(sessionId) {
+async function abortDirectVideoAsset(sessionId, headers) {
   if (!sessionId) return;
   try {
-    await videoRequest('/video-projects/assets/direct/abort', { method: 'POST', data: { sessionId } });
+    await videoRequest('/video-projects/assets/direct/abort', { method: 'POST', data: { sessionId }, headers });
   } catch (_) {
     // The server cleans up incomplete short-lived uploads as a second line of defense.
   }
@@ -74,7 +76,13 @@ function shouldFallbackToServer(error, file) {
   return !error || ![401, 403, 413, 415].includes(Number(error.status));
 }
 
-async function uploadVideoAsset(file, metadata = {}, { onProgress } = {}) {
+export function confirmVideoAsset(sessionId, headers) {
+  return confirmDirectUpload(() => videoRequest('/video-projects/assets/direct/complete', {
+    method: 'POST', data: { sessionId }, headers, timeoutMs: 60000,
+  }), { readId: result => result?.asset?.assetId, message: '服务器尚未确认素材，点击「核对上传」可取回回执' });
+}
+
+async function uploadVideoAsset(file, metadata = {}, { onProgress, headers } = {}) {
   if (!file) throw new Error('请选择视频文件');
   if (Number(file.size) > MAX_EDITOR_VIDEO_BYTES) {
     const error = new Error(`视频不能超过 ${MAX_VIDEO_UPLOAD_TEXT}`);
@@ -93,17 +101,18 @@ async function uploadVideoAsset(file, metadata = {}, { onProgress } = {}) {
   let sessionId = null;
   try {
     emitProgress(onProgress, { phase: 'preparing', loaded: 0, total: file.size || 0 });
-    const init = await videoRequest('/video-projects/assets/direct/init', { method: 'POST', data: payload });
+    const init = await videoRequest('/video-projects/assets/direct/init', { method: 'POST', data: payload, headers });
     sessionId = init && init.sessionId;
     await uploadSignedPost(init && init.upload, file, (event) => emitProgress(onProgress, {
       phase: 'uploading', loaded: event.loaded, total: event.total || file.size || 0,
     }));
-    emitProgress(onProgress, { phase: 'completing', loaded: file.size || 0, total: file.size || 0 });
-    const result = await videoRequest('/video-projects/assets/direct/complete', { method: 'POST', data: { sessionId } });
+    emitProgress(onProgress, { phase: 'completing', sessionId, loaded: file.size || 0, total: file.size || 0 });
+    const result = await confirmVideoAsset(sessionId, headers);
     emitProgress(onProgress, { phase: 'done', loaded: file.size || 0, total: file.size || 0 });
     return result;
   } catch (error) {
-    await abortDirectVideoAsset(sessionId);
+    if (error.directUploadCompletionUnknown || error.directUploadCompletionRejected) throw error;
+    await abortDirectVideoAsset(sessionId, headers);
     if (!shouldFallbackToServer(error, file)) {
       if (Number(file.size) > MAX_VIDEO_API_FALLBACK_BYTES && !error.userMessage) {
         error.userMessage = '超过 5GB 的视频必须直传对象存储，请检查网络或稍后重试';
@@ -115,73 +124,59 @@ async function uploadVideoAsset(file, metadata = {}, { onProgress } = {}) {
   const form = new FormData();
   form.append('file', file);
   emitProgress(onProgress, { phase: 'fallback', loaded: 0, total: file.size || 0 });
-  const response = await videoRequest('/video-projects/assets', { method: 'POST', data: form, timeoutMs: 30 * 60 * 1000 });
+  const response = await videoRequest('/video-projects/assets', { method: 'POST', data: form, headers, timeoutMs: 30 * 60 * 1000 });
   emitProgress(onProgress, { phase: 'done', loaded: file.size || 0, total: file.size || 0 });
-  return response;
+  return requireUploadReceipt(response, response?.asset?.assetId);
 }
 
-async function analyzeVideoAsset(assetId) {
+async function analyzeVideoAsset(assetId, options = {}) {
   // Full-duration temporal understanding samples and understands the whole
   // timeline. A five-minute browser deadline is too short for longer sources.
-  return videoRequest(`/video-projects/assets/${assetId}/analyze`, { method: 'POST', timeoutMs: 30 * 60 * 1000 });
+  return videoRequest(`/video-projects/assets/${assetId}/analyze`, { ...options, method: 'POST', timeoutMs: 30 * 60 * 1000 });
 }
 
-async function listVideoProjects() {
-  return videoRequest('/video-projects');
+async function listVideoProjects(headers) {
+  return videoRequest('/video-projects', { headers });
 }
 
-async function createVideoProject(payload) {
-  return videoRequest('/video-projects', { method: 'POST', data: payload });
+async function createVideoProject(payload, headers) {
+  return videoRequest('/video-projects', { method: 'POST', data: payload, headers });
 }
 
-async function getVideoProject(id) {
-  return videoRequest(`/video-projects/${id}`);
+async function getVideoProject(id, headers) {
+  return videoRequest(`/video-projects/${id}`, { headers });
 }
 
-async function updateVideoProject(id, payload) {
-  return videoRequest(`/video-projects/${id}`, { method: 'PUT', data: payload });
+async function updateVideoProject(id, payload, headers) {
+  return videoRequest(`/video-projects/${id}`, { method: 'PUT', data: payload, headers });
 }
 
 async function deleteVideoProject(id) {
   return videoRequest(`/video-projects/${id}`, { method: 'DELETE' });
 }
 
-async function startVideoRender(projectId, options = {}) {
-  return videoRequest(`/video-projects/${projectId}/render`, { method: 'POST', data: options });
+async function startVideoRender(projectId, options = {}, headers) {
+  return videoRequest(`/video-projects/${projectId}/render`, { method: 'POST', data: options, headers });
 }
 
-async function getVideoRender(jobId) {
-  return videoRequest(`/video-projects/renders/${jobId}`);
+async function getVideoRender(jobId, headers) {
+  return videoRequest(`/video-projects/renders/${jobId}`, { headers });
 }
 
-async function cancelVideoRender(jobId) {
-  return videoRequest(`/video-projects/renders/${jobId}/cancel`, { method: 'POST' });
+async function cancelVideoRender(jobId, headers) {
+  return videoRequest(`/video-projects/renders/${jobId}/cancel`, { method: 'POST', headers });
 }
 
-async function listProductionProjects({ page = 1, pageSize = 100, keyword = '' } = {}) {
-  const response = await request('/api/projects/list', {
-    method: 'GET',
-    data: { page, pageSize, keyword },
-  });
-  return {
-    list: Array.isArray(response && response.list) ? response.list : [],
-    total: Number(response && response.total) || 0,
-    hasMore: Boolean(response && response.hasMore),
-    page: Number(response && response.page) || page,
-  };
-}
-
-async function listProductionProjectMedia(projectId, limit = 500) {
-  const response = await request('/api/photos', {
-    method: 'GET',
-    data: { projectId, limit, includeVideoAnalysis: true },
-    timeoutMs: 60000,
-  });
-  if (Array.isArray(response)) return response;
-  if (Array.isArray(response && response.photos)) return response.photos;
-  if (Array.isArray(response && response.list)) return response.list;
-  if (Array.isArray(response && response.items)) return response.items;
-  return [];
+async function listProductionProjectMedia(projectId, options = {}) {
+  const media = [];
+  let cursor = '';
+  const limit = 100;
+  for (;;) {
+    const page = await fetchAlbumMediaPage(projectId, { ...options, cursor, limit, mediaType: 'video', includeVideoAnalysis: true });
+    media.push(...page.list);
+    if (!page.hasMore) return media;
+    cursor = page.nextCursor;
+  }
 }
 
 export {
@@ -197,6 +192,5 @@ export {
   startVideoRender,
   getVideoRender,
   cancelVideoRender,
-  listProductionProjects,
   listProductionProjectMedia,
 };

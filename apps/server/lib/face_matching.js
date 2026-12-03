@@ -1,4 +1,4 @@
-const { normalize, cosine, referenceScore, isSeparatedAmbiguity } = require('./face_feedback');
+const { normalize, cosine, prepareReferenceScores, scorePreparedReferences, isSeparatedAmbiguity } = require('./face_feedback');
 const { isUsableFaceResult } = require('./face_result_policy');
 
 function sameEmbeddingSpace(candidate, space) {
@@ -47,8 +47,8 @@ function scoreIdentityProfile(vector, profile) {
   const recentBest = recent.length ? Math.max(...recent.map((vec) => cosine(vector, vec))) : -1;
   const automaticScore = centroid && recent.length ? 0.7 * centroidScore + 0.3 * recentBest
     : centroid ? centroidScore : recentBest;
-  const references = (profile.feedbackReferences || []).filter((row) => row.vec?.length === vector.length);
-  const reviewedScore = references.length ? referenceScore(vector, references) : null;
+  const prepared = profile.feedbackReferenceScores ?? (profile.feedbackReferences?.length ? prepareReferenceScores(profile.feedbackReferences) : null);
+  const reviewedScore = prepared ? scorePreparedReferences(vector, prepared) : null;
   return { score: reviewedScore ?? automaticScore, automaticScore, referenceScore: reviewedScore };
 }
 

@@ -12,6 +12,8 @@ const { pool } = require('../db');
 const {
   resolveWorkspace, requireProjectAccess, requirePhotoAccess, requirePhotosAccess,
 } = require('../lib/workspace_access');
+const { resolveFolderSearchScope } = require('../lib/photo_search_scope');
+const { listSharedAlbums } = require('../lib/shared_albums');
 const { buildMediaUrl, authorizeMediaKey } = require('../lib/media_access');
 
 async function insert(conn, sql, params) {
@@ -67,6 +69,29 @@ async function main() {
     const photoA = await makePhoto(projectA, unitA, keyA);
     const photoB = await makePhoto(projectB, unitB, `uploads/units/${unitB}/photo-b.jpg`);
     const legacyPhoto = await makePhoto(legacyProject, null, 'uploads/legacy.jpg');
+    const clip = await makePhoto(projectA, unitA, 'uploads/lecture.mp4');
+    await conn.query("UPDATE photos SET type = 'video' WHERE id = ?", [clip]);
+    const { textMatch, addTranscriptEvidence } = require('../lib/photo_search');
+    const transcript = { text: '答'.repeat(300000), segments: [{ start: 7001.25, end: 7006.1, text: '课程末尾 ABC_100%#' }] };
+    const matchesTranscript = async term => {
+      const match = textMatch(term, false);
+      const [rows] = await conn.query(`SELECT p.id FROM photos p JOIN projects pr ON pr.id = p.project_id
+        LEFT JOIN project_timeline_sections pts ON 0 LEFT JOIN users u ON 0 WHERE p.id = ? AND ${match.sql}`, [clip, ...match.params]);
+      return rows.length;
+    };
+    for (const extra of [{}, { indexTruncated: true }]) {
+      await conn.query('REPLACE INTO photo_video_semantics (photo_id, analysis_json) VALUES (?, ?)',
+        [clip, JSON.stringify({ transcript: { ...transcript, ...extra } })]);
+      assert.equal(await matchesTranscript('abc_100%#'), 1);
+      assert.equal(await matchesTranscript('abcX100%#'), 0);
+    }
+    const result = [{ id: clip, type: 'video' }];
+    await addTranscriptEvidence(result, [{ term: 'abc_100%#', pattern: /abc_100%#/i }], conn);
+    assert.deepEqual(result[0].matchEvidence, { source: 'transcript', text: 'abc_100%#', excerpt: '课程末尾 ABC_100%#',
+      startSeconds: 7001.25, endSeconds: 7006.1 });
+    await conn.query("UPDATE photo_video_semantics SET analysis_json = 'legacy incomplete {' WHERE photo_id = ?", [clip]);
+    assert.equal(await matchesTranscript('abc'), 0);
+    await conn.query('DELETE FROM photos WHERE id = ?', [clip]);
     const owner = { id: ownerId, role: 'photographer', organization_id: orgId };
     const recipient = { id: recipientId, role: 'photographer', organization_id: orgId };
     const oldAdmin = { id: oldAdminId, role: 'admin', organization_id: orgId };
@@ -86,6 +111,28 @@ async function main() {
        (organization_id, source_unit_id, target_unit_id, share_type, mode, project_id, created_by, expires_at)
        VALUES (?, ?, ?, 'album', 'read', ?, ?, DATE_ADD(NOW(), INTERVAL 1 DAY))`,
       [orgId, unitA, unitB, projectA, ownerId]);
+    const recipientScope = await resolveWorkspace(request(recipient, unitB), conn);
+    const privateAlbum = await makeProject(unitB, 'private album');
+    await conn.query('UPDATE projects SET restricted_to_user_id = ? WHERE id = ?', [ownerId, privateAlbum]);
+    await conn.query('UPDATE projects SET event_date = ? WHERE id IN (?)', ['2024-02-29', [projectA, projectB, privateAlbum]]);
+    const filing = [
+      {id:'placed', kind:'manual', projectIds:[projectA]},
+      {id:'private', kind:'manual', restrictedToUserId:ownerId, projectIds:[projectB]},
+      {id:'year', kind:'smart', name:'2024 相册', rule:{year:'2024',text:'album'}},
+      {id:'filtered', kind:'smart', name:'限定来源', rule:{group:'placed',year:'2024',text:'album'}},
+      {id:'hidden-source', kind:'smart', name:'不可见来源', rule:{group:'private'}},
+    ];
+    await conn.query('INSERT INTO album_desktop_workspaces (organization_id, unit_key, state) VALUES (?, ?, ?)',
+      [orgId, unitB, JSON.stringify({groups:filing})]);
+    const smartSearch = id => resolveFolderSearchScope(recipientScope, id, conn);
+    const smart = await smartSearch('year');
+    assert.deepEqual(new Set(smart.projectIds), new Set([projectA, projectB]));
+    assert.deepEqual(smart.sharedProjectIds, [projectA]);
+    assert.deepEqual((await smartSearch('filtered')).projectIds, [projectA]);
+    assert.deepEqual((await smartSearch('hidden-source')).projectIds, []);
+    const received = (await listSharedAlbums(recipientScope, conn)).find(album=>album.id === projectA);
+    assert.equal(received.eventDate, '2024-02-29');
+    assert.equal(received.year, '2024');
     assert.equal((await requirePhotoAccess(request(recipient, unitB), photoA, 'read', conn)).photo_id, photoA);
     await denied(() => requirePhotoAccess(request(recipient, unitB), photoA, 'edit', conn));
 
@@ -98,6 +145,8 @@ async function main() {
     assert.equal(await authorizeMediaKey(keyA, token, conn), false);
     await conn.query('UPDATE users SET view_organization_photos = 1 WHERE id = ?', [recipientId]);
     await conn.query('UPDATE internal_shares SET revoked_at = NOW() WHERE id = ?', [shareId]);
+    assert.deepEqual((await smartSearch('year')).projectIds, [projectB]);
+    assert.deepEqual((await smartSearch('filtered')).projectIds, []);
     assert.equal(await authorizeMediaKey(keyA, token, conn), false);
     await conn.query('UPDATE internal_shares SET revoked_at = NULL, mode = ? WHERE id = ?', ['collaborate', shareId]);
     assert.equal((await requirePhotoAccess(request(recipient, unitB), photoA, 'edit', conn)).photo_id, photoA);

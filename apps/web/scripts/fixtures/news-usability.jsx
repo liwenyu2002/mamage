@@ -15,11 +15,12 @@ const params = new URLSearchParams(location.search);
 let userId = Number(params.get('user')) || 900003;
 let workspaceId = Number(params.get('workspace')) || 900003;
 const backendKey = `news-usability-fixture:${userId}:${workspaceId}`;
-const album = { id: 9101, projectName: '学生实践交流', eventDate: '2026-10-24', photoCount: 41, coverThumbUrl: '/__news-qa/images/1681.jpg' };
+const album = { id: 9101, projectName: '学生实践交流', eventDate: '2026-10-24', photoCount: 43, coverThumbUrl: '/__news-qa/images/1681.jpg' };
 const imageIds = [1681,1682,1683,1685,1686,1687,1688,1689,1691,1693,1695,1696];
-const photos = Array.from({ length: 41 }, (_, i) => ({ id: 9201 + i, projectId: album.id,
-  url: `/__news-qa/images/${imageIds[i % imageIds.length]}.jpg?original=1`, thumbUrl: `/__news-qa/images/${imageIds[i % imageIds.length]}.jpg`,
-  description: '活动现场交流画面', faceNames: ['待确认候选'], type: i === 10 ? 'video' : 'normal' }));
+const photos = Array.from({ length: 43 }, (_, i) => ({ id: 9201 + i, projectId: album.id,
+  url: `${i === 0 ? window.location.origin : ''}/__news-qa/images/${imageIds[i % imageIds.length]}.jpg?original=1${i === 0 ? '&label=%28A%26B%29' : ''}`,
+  thumbUrl: `/__news-qa/images/${imageIds[i % imageIds.length]}.jpg`,
+  description: '活动现场交流画面', photographerName: '校园资料组', faceNames: ['待确认候选'], type: i === 10 ? 'video' : 'normal' }));
 const nativeFetch = window.fetch.bind(window);
 let liveRevision = false;
 let liveBackend = false;
@@ -68,9 +69,15 @@ window.fetch = async (url, options = {}) => {
   const json = (value, status = 200) => new Response(JSON.stringify(value), { status, headers: { 'Content-Type': 'application/json' } });
   if (pathname === '/api/ai/news/recoverable-drafts') return json({ items: [] });
   if (pathname === '/api/ai/news/material-review') {
+    window.__materialReviewCalls = (window.__materialReviewCalls || 0) + 1;
     const { form, selectedPhotos } = JSON.parse(options.body);
-    return json({ albumInfo: selectedPhotos.length ? [{ id: album.id, title: album.projectName, eventDate: album.eventDate, tags: [], timeline: [] }] : [],
-      groups: form.sourceMaterial ? [{ key: 'activity', title: '活动信息', items: [{ text: form.sourceMaterial, origin: 'manual', labels: ['补充材料'] }] }] : [] });
+    const groups = [];
+    if (form.sourceMaterial) groups.push({ key: 'activity', title: '活动信息', items: [{ text: form.sourceMaterial, origin: 'manual', labels: ['补充材料'] }] });
+    if (selectedPhotos.length) groups.push({ key: 'visuals', title: '画面与照片文字', items: [{ text: '活动现场交流画面', origin: 'photo',
+      labels: selectedPhotos.map((_, i) => `照片 ${i + 1} · 画面描述`), photoIds: selectedPhotos.map(photo => photo.id) }] });
+    groups.push({ key: 'people', title: '人物', items: [{ text: window.__reviewedPerson || '待复核的候选人物',
+      origin: 'photo', labels: [window.__reviewedPerson ? '照片 1 · 人工点选归属' : '照片 1 · 候选人物待核对'] }] });
+    return json({ albumInfo: selectedPhotos.length ? [{ id: album.id, title: album.projectName, eventDate: album.eventDate, tags: [], timeline: [] }] : [], groups });
   }
   if (pathname === '/api/projects/list') {
     if (window.__newsQaFailAlbumRead) {
@@ -84,9 +91,20 @@ window.fetch = async (url, options = {}) => {
     }
     return json({ list: target.searchParams.get('keyword') ? [] : [album], hasMore: false });
   }
-  if (pathname === '/api/photos/search') {
-    const page = Number(target.searchParams.get('page') || 1);
-    return json({ list: photos.slice((page - 1) * 40, page * 40), hasMore: page === 1, total: photos.length });
+  const detail = /^\/api\/photos\/(\d+)$/.exec(pathname);
+  if (detail) {
+    if (new Headers(options.headers).get('X-Mamage-Unit-Id') !== String(workspaceId)) return json({}, 403);
+    const photo = photos.find(item => String(item.id) === detail[1]);
+    if (!photo || window.__denyMaterialSource) return json({}, 404);
+    return json({ ...photo, url: photo.url + '&fresh=1', description: '编辑刚核实的活动现场画面', descriptionSource: 'editor',
+      tags: ['活动'], tagsSource: 'ai' });
+  }
+  if (pathname === '/api/photos') {
+    const cursor = target.searchParams.get('cursor'), limit = Number(target.searchParams.get('limit'));
+    if (target.searchParams.get('mediaType') !== 'image' || cursor === null || !limit) return json({}, 400);
+    const all = photos.filter(photo => photo.type !== 'video' && (!cursor || photo.id < Number(cursor))).toReversed();
+    const list = all.slice(0, limit);
+    return json({ list, hasMore: all.length > limit, nextCursor: all.length > limit ? String(list.at(-1).id) : null });
   }
   if (pathname.endsWith('/generate/batch')) {
     const payload = JSON.parse(options.body), id = Date.now();

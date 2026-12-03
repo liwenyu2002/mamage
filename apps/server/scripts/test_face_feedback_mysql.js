@@ -38,6 +38,17 @@ async function main() {
     memory = await loadFeedbackMemory(isolated, 2);
     assert.deepStrictEqual([...memory.references.keys()], [10]);
     assert.deepStrictEqual([...memory.separations], ['10:30']);
+    const oldPreview = {...face, id:501, person_id:10, photo_id:201};
+    const confirmMerge = async details => recordIdentityFeedback(isolated, {orgId:2,action:'merge',details,
+      assignments:[{face:oldPreview,personId:10,kind:'explicit'}]});
+    await confirmMerge({});
+    let selected = await loadFeedbackMemory(isolated, 2, {photoIds:[201]});
+    assert.equal(selected.references.get(10)[0].sample_kind,'group', 'A historic merge preview only has group evidence');
+    let [[persisted]] = await isolated.query('SELECT sample_kind FROM face_identity_feedback WHERE face_id=501');
+    assert.equal(persisted.sample_kind,'explicit','Resolving historical evidence does not rewrite the gallery');
+    await confirmMerge({referenceSelection:'manual'});
+    selected = await loadFeedbackMemory(isolated, 2, {photoIds:[201]});
+    assert.equal(selected.references.get(10)[0].sample_kind,'explicit');
     await conn.rollback();
     const [[stats]] = await isolated.query('SELECT COUNT(*) AS count FROM face_feedback_events');
     assert.strictEqual(stats.count, 0, 'rollback must include both assignment memory and audit events');

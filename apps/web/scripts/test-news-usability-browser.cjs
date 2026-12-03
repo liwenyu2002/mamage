@@ -53,13 +53,102 @@ async function seedDraftOnReload(page, key, draft) {
   await page.reload();
 }
 
+async function verifyDraftImagePack(browser, base) {
+  const context = await browser.newContext({ permissions: ['clipboard-read', 'clipboard-write'] });
+  try {
+    const page = await context.newPage();
+    await page.goto(base + '?channel=wechat');
+    const src = id => `/__news-qa/images/${id}.jpg`;
+    const photos = [1681, 1682, 1683].map(id => ({ id, url: src(id) }));
+    const markdownText = [
+      '![末张提前](PHOTO:1683)',
+      `<div><img alt="三名学生在展板前交流" src="${src(1685)}"> <em>学生展示课程作品</em></div>`,
+      `<div><img src="${src(1682)}"><em>预告</em>：活动将在本周五继续。</div>`,
+      '![再次出现](PHOTO:1683)',
+      '```md\n![示例](PHOTO:1681)\n```',
+    ].join('\n\n');
+    const seed = text => seedDraftOnReload(page, draftKey, {
+      channelContent: { wechat_article: { title: '编辑选图', markdownText: text, photos } },
+      selectedPhotos: photos, selectedChannels: ['wechat_article'], activeChannelKey: 'wechat_article',
+      formValues: { sourceMaterial: '活动现场记录' },
+    });
+    await seed(markdownText);
+    const source = page.locator('details.news-source-editor');
+    await source.locator('summary').click();
+    await source.getByRole('button', { name: '复制 HTML', exact: true }).click();
+    await page.getByText('已复制为 HTML', { exact: true }).waitFor();
+    const copied = await page.evaluate(() => navigator.clipboard.readText());
+    await page.getByRole('tab', { name: '预览', exact: true }).click();
+    const article = page.locator('.news-article-preview > div').first();
+    assert.equal(await article.innerHTML(), copied, 'HTML export preserves the current preview and its image URLs');
+    assert.equal(await article.locator('figure').nth(1).locator('figcaption').innerText(), '学生展示课程作品');
+    assert.equal(await article.locator('figure').nth(1).locator('img').getAttribute('alt'), '三名学生在展板前交流');
+    assert.equal(await article.locator('figure').nth(2).locator('figcaption').count(), 0);
+    assert.equal(await article.locator('em').innerText(), '预告');
+    assert.ok((await article.innerText()).includes('活动将在本周五继续。'));
+    const webp = await createRequire(path.join(root, '../server/package.json'))('sharp')({
+      create: { width: 6, height: 5, channels: 3, background: '#80af95' },
+    }).webp().toBuffer();
+    await page.route('**' + src(1685), route => route.fulfill({ contentType: 'image/webp', body: webp }));
+    const downloads = [];
+    page.on('download', file => downloads.push(file));
+    const pack = page.getByRole('button', { name: '图片包', exact: true });
+    await pack.evaluate(el => { el.click(); el.click(); });
+    await page.getByText('已将 4 张图片交给浏览器下载', { exact: true }).waitFor();
+    assert.deepEqual(downloads.map(file => file.suggestedFilename()),
+      ['编辑选图_图1.jpg', '编辑选图_图2.webp', '编辑选图_图3.jpg', '编辑选图_图4.jpg']);
+    for (const [i, id] of [1683, 1685, 1682, 1683].entries()) {
+      const expected = id === 1685 ? webp : await (await context.request.get(base + src(id))).body();
+      assert.deepEqual(fs.readFileSync(await downloads[i].path()), expected);
+    }
+    await seed('![已取到](PHOTO:1683)\n\n![待补](PHOTO:999)');
+    await page.getByRole('tab', { name: '预览', exact: true }).click();
+    await pack.click();
+    await page.getByText('第 2 张配图缺少地址，请补图后再下载', { exact: true }).waitFor();
+    assert.equal(downloads.length, 4);
+    await page.goto(base);
+    await seedDraftOnReload(page, draftKey, {
+      channelContent: { press_release: { title: '编辑选图', markdownText, photos } },
+      selectedChannels: ['press_release'], activeChannelKey: 'press_release', formValues: { sourceMaterial: '编辑已核对的材料' },
+    });
+    const file = page.waitForEvent('download');
+    await page.getByRole('button', { name: '导出 Word 文档', exact: true }).click();
+    const docx = await (await file).path();
+    const xml = require('node:child_process').execFileSync('unzip', ['-p', docx, 'word/document.xml'], { encoding: 'utf8' });
+    assert.equal((xml.match(/<w:drawing>/g) || []).length, 4);
+    assert.match(xml, /<wp:docPr[^>]*descr="三名学生在展板前交流"/);
+    assert.match(xml, /<w:t[^>]*>学生展示课程作品<\/w:t>/);
+    assert.ok(xml.includes('活动将在本周五继续。'));
+    assert.ok(!xml.includes('&lt;img'));
+    assert.ok(xml.includes('![示例](PHOTO:1681)'), 'the example stays as code and does not fetch a real image');
+    // A large file can finish after an account switch. Only the initiating session may receive it.
+    await page.route('**' + src(1683), async route => {
+      if (route.request().resourceType() === 'fetch') await page.evaluate(() => localStorage.setItem('mamage_jwt_token', 'another-test-session'));
+      await route.continue();
+    });
+    const beforeSwitch = downloads.length;
+    await page.getByRole('button', { name: '导出 Word 文档', exact: true }).click();
+    await page.getByText('登录账号已切换', { exact: true }).waitFor();
+    assert.equal(downloads.length, beforeSwitch);
+    await page.goto(base + '?channel=wechat');
+    await seed(markdownText);
+    await page.getByRole('tab', { name: '预览', exact: true }).click();
+    await page.evaluate(() => localStorage.removeItem('mamage_jwt_token'));
+    await pack.click();
+    await page.getByText('登录账号已切换', { exact: true }).waitFor();
+    assert.equal(downloads.length, beforeSwitch);
+
+
+  } finally { await context.close(); }
+}
+
 async function main() {
   fs.mkdirSync(output, { recursive: true });
   const config = require('../webpack.config')({}, { mode: 'development' });
   await new Promise((resolve, reject) => require('webpack')({ ...config, context: root, entry: './scripts/fixtures/news-usability.jsx',
     devtool: false, output: { ...config.output, path: path.join(output, 'dist') }, optimization: { splitChunks: false } }, (error, stats) =>
     error || stats.hasErrors() ? reject(error || Error(stats.toString({ all: false, errors: true }))) : resolve()));
-  const server = createServer();
+  const server = createServer({ syntheticImages: true });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   const base = `http://127.0.0.1:${server.address().port}`;
   const browser = await chromium.launch({ args: ['--host-resolver-rules=MAP mamage.test 127.0.0.1', '--no-proxy-server'] });
@@ -73,6 +162,14 @@ async function main() {
       page.on('console', message => { if (message.type() === 'error') errors.push(message.text()); });
       // The fixture has no real API. Observe model submissions without allowing a production request.
       await page.addInitScript(() => {
+        window.__editedArticleParses = 0;
+        const parse = DOMParser.prototype.parseFromString;
+        DOMParser.prototype.parseFromString = function (input, type) {
+          if (type === 'text/html' && String(input).includes('人工确认：学生在报告厅') && String(input).includes('<img')) {
+            window.__editedArticleParses++;
+          }
+          return parse.call(this, input, type);
+        };
         const original = Storage.prototype.setItem;
         Storage.prototype.setItem = function (key, value) {
           if (key.startsWith('news-usability-fixture:')) {
@@ -111,13 +208,13 @@ async function main() {
         await page.getByRole('dialog').getByRole('button', { name: '相册', exact: true }).click();
         await page.getByRole('button', { name: /学生实践交流/ }).click();
         const dialog = page.getByRole('dialog');
-        await dialog.getByRole('button', { name: '选择照片 9201', exact: true }).waitFor();
+        await dialog.getByRole('button', { name: '选择照片 9243', exact: true }).waitFor();
         assert.equal(await dialog.getByRole('button', { name: '选择照片 9211', exact: true }).count(), 0, 'video is excluded');
         await dialog.getByRole('button', { name: '选择本页', exact: true }).click();
         await dialog.getByRole('status').filter({ hasText: '30 / 30' }).waitFor();
         await dialog.getByRole('button', { name: '加载更多', exact: true }).click();
-        await dialog.getByRole('button', { name: '选择照片 9241', exact: true }).waitFor();
-        await dialog.getByRole('button', { name: '选择照片 9241', exact: true }).click();
+        await dialog.getByRole('button', { name: '选择照片 9201', exact: true }).waitFor();
+        await dialog.getByRole('button', { name: '选择照片 9201', exact: true }).click();
         assert.equal(await dialog.locator('.news-picker-photo[aria-pressed="true"]').count(), 30);
         await dialog.getByRole('button', { name: '清空选择', exact: true }).click();
         await dialog.getByRole('button', { name: '选择照片 9201', exact: true }).click();
@@ -139,16 +236,59 @@ async function main() {
         assert.deepEqual(writes[0].form.confirmedParticipantNames, []);
         assert.deepEqual(writes[0].channels, ['press_release']);
         assert.equal(writes[0].selectedPhotos.length, 2);
+        assert.ok(writes[0].selectedPhotos.every(photo => Number.isSafeInteger(photo.id) && Object.keys(photo).length === 1),
+          'The writer sends selected record IDs and the server supplies current photo metadata');
         assert.equal(await material.isVisible(), false, 'material collapses after generation');
         assert.equal(await page.getByText('段落与来源', { exact: true }).count(), 0, 'the old paragraph panel is removed');
         await page.getByRole('complementary', { name: 'AI 建议补充' }).waitFor();
         await page.locator('.news-edit-photo img').first().evaluate(image => image.decode());
         assert.equal(await page.locator('.news-edit-photo img').first().evaluate(image => image.naturalWidth > 0), true);
+        if (width === 1440) {
+          const sharp = createRequire(path.join(root, '../server/package.json'))('sharp');
+          const webp = await sharp({create:{width:48,height:32,channels:4,background:'#527ba2aa'}}).webp().toBuffer();
+          const imagePath = '**/__news-qa/images/1681.jpg*';
+          await page.route(imagePath, route => route.fulfill({contentType:'image/webp',body:webp}));
+          const download = page.waitForEvent('download');
+          await page.getByRole('button', { name: '导出 Word 文档', exact: true }).click();
+          const docx = await (await download).path();
+          const xml = require('node:child_process').execFileSync('unzip', ['-p', docx, 'word/document.xml'], { encoding: 'utf8' });
+          assert.equal(xml.split('学生分享实践项目 师生交流推进思路').length - 1, 1);
+          assert.equal((xml.match(/<w:drawing>/g) || []).length, 2);
+          assert.equal((xml.match(/<wp:docPr[^>]*descr="活动交流现场"/g) || []).length, 2);
+          assert.equal(xml.split('供图：校园资料组').length - 1, 1);
+          assert.ok(!xml.includes('摄影：校园资料组'));
+          const unzip = args => require('node:child_process').execFileSync('unzip', args);
+          const png = unzip(['-Z1',docx]).toString().split('\n').find(name=>/^word\/media\/.+\.png$/.test(name));
+          assert.ok(png,'WebP served from a historical .jpg URL must embed as a Word-compatible image');
+          const embedded = await sharp(unzip(['-p',docx,png])).metadata();
+          assert.equal(embedded.format,'png'); assert.equal(embedded.width,48); assert.equal(embedded.hasAlpha,true);
+          await page.unroute(imagePath);
+          await page.route(imagePath, route => route.fulfill({contentType:'text/html',body:'<html>Temporary notice</html>'}));
+          const partialDownload = page.waitForEvent('download');
+          await page.getByRole('button', {name:'导出 Word 文档',exact:true}).click();
+          const partialPath = await (await partialDownload).path();
+          const partial = unzip(['-p',partialPath,'word/document.xml']).toString();
+          assert.equal((partial.match(/<w:drawing>/g)||[]).length,1);
+          assert.ok(partial.includes('配图待补'));
+          await page.getByText('已导出 Word，1 张配图待补', {exact:true}).waitFor();
+          await snapshot('news-word-missing-image');
+          await page.unroute(imagePath);
+
+        }
         await snapshot('news-draft');
         await page.getByRole('tab', { name: '编辑', exact: true }).click();
         await page.getByRole('textbox', { name: '稿件标题', exact: true }).fill('人工修改的标题');
         await page.getByRole('textbox', { name: '正文段落 1', exact: true }).fill('人工确认：学生在报告厅展示实践成果，教师参与交流。');
         await page.getByRole('textbox', { name: '图片说明', exact: true }).first().fill('人工确认的活动现场');
+        assert.equal(await page.evaluate(() => window.__editedArticleParses), 0, 'editing must not render a hidden preview');
+        await page.getByRole('tab', { name: '预览', exact: true }).click();
+        const article = page.getByRole('tabpanel', { name: '稿件预览' });
+        await article.getByText('人工确认的活动现场', { exact: true }).waitFor();
+        const previewPhoto = article.getByRole('img', { name: '人工确认的活动现场', exact: true });
+        assert.equal(await previewPhoto.getAttribute('src'), base + '/__news-qa/images/1681.jpg?original=1&label=%28A%26B%29');
+        await previewPhoto.evaluate(image => image.decode());
+        assert.ok(await page.evaluate(() => window.__editedArticleParses > 0), 'preview renders current edits on demand');
+        await page.getByRole('tab', { name: '编辑', exact: true }).click();
         assert.equal(await page.getByRole('textbox', { name: '稿件正文', exact: true }).isVisible(), false, 'source is optional, not the main editor');
         await snapshot('news-edit');
         await page.getByRole('button', { name: '补充材料 / 重新生成', exact: true }).click();
@@ -403,7 +543,7 @@ async function main() {
         assert.equal(await credits.isChecked(), true);
         assert.equal(await credits.isVisible(), false, 'review credits stay in advanced settings');
         assert.equal(await page.getByRole('button', { name: 'AI 生成结构', exact: true }).count(), 0);
-        await page.getByText('详细信息补充', { exact: true }).waitFor();
+        await page.getByRole('textbox', { name: '详细信息补充', exact: true }).waitFor();
         await page.getByRole('button', { name: '文章类型', exact: true }).waitFor();
         await material.fill('学生进行了现场交流。');
         await page.getByRole('button', { name: '选择参考文章', exact: true }).click();
@@ -466,7 +606,9 @@ async function main() {
         // Twelve separate edits retain exactly ten undo steps, including across reloads.
         const isolatedKey = 'mamage.aiNewsWriter.draft.v2:900004:900003';
         for (let index = 1; index <= 6; index++) {
-          await legacyBody.fill(`独立正文修改 ${index}`);
+          await legacyBody.click();
+          await page.keyboard.press('ControlOrMeta+a');
+          await page.keyboard.insertText(`独立正文修改 ${index}`);
           await page.waitForFunction(({ key, value }) => JSON.parse(localStorage.getItem(key) || '{}').channelContent?.wechat_article?.markdownText === value,
             { key: isolatedKey, value: `独立正文修改 ${index}` });
           await page.getByRole('textbox', { name: '稿件标题', exact: true }).fill(`独立标题修改 ${index}`);
@@ -489,7 +631,9 @@ async function main() {
         await page.getByRole('textbox', { name: '正文段落 1', exact: true }).fill('撤销后开始新的编辑');
         await page.waitForFunction(key => JSON.parse(localStorage.getItem(key) || '{}').channelContent?.wechat_article?.redoHistory?.length === 0, isolatedKey);
         assert.equal(await page.getByRole('button', { name: '重做编辑', exact: true }).isDisabled(), true);
-        await page.getByRole('textbox', { name: '正文段落 1', exact: true }).fill('');
+        await page.getByRole('textbox', { name: '正文段落 1', exact: true }).click();
+        await page.keyboard.press('ControlOrMeta+a');
+        await page.keyboard.press('Backspace');
         await page.waitForFunction(key => JSON.parse(localStorage.getItem(key) || '{}').channelContent?.wechat_article?.markdownText === '', isolatedKey);
         assert.equal(await page.getByRole('button', { name: '撤销编辑', exact: true }).isVisible(), true, 'clearing the draft cannot hide its undo control');
         await page.getByRole('button', { name: '撤销编辑', exact: true }).click();
@@ -510,6 +654,8 @@ async function main() {
         throw error;
       } finally { await context.close(); }
     }
+    await verifyDraftImagePack(browser, base);
+    cases.push({ editedPhotoOrder: true, copiedFigureCaptions: true, actualMediaBytes: true, missingPhotoPreflight: true });
     const httpContext = await browser.newContext();
     try {
       const httpPage = await httpContext.newPage();
@@ -539,6 +685,15 @@ async function main() {
       assert.equal(copied.text.split('HTTP复制测试').length - 1, 1, 'plain-text clipboard fallback includes the title once');
       assert.equal(copied.html.includes('HTTP复制测试'), false, 'rich article body does not duplicate the separate title field');
       assert.equal(await httpPage.locator('#wxc-title-input').inputValue(), 'HTTP复制测试');
+      const publishing = httpPage.getByRole('group', { name: '发布操作', exact: true });
+      await publishing.getByRole('button', { name: '更多', exact: true }).click();
+      await httpPage.getByRole('menuitem', { name: '复制 Markdown', exact: true }).click();
+      await httpPage.getByText('已复制 Markdown', { exact: true }).waitFor({timeout:3000});
+      assert.match(await httpPage.evaluate(() => window.__newsCopied.text), /仅复制已确认的新闻事实/);
+      await publishing.getByRole('button', { name: '更多', exact: true }).click();
+      await httpPage.getByRole('menuitem', { name: '复制 SVG 源码', exact: true }).click();
+      await httpPage.getByText(/^已复制 SVG 源码/).waitFor({timeout:3000});
+      assert.match(await httpPage.evaluate(() => window.__newsCopied.text), /<section/);
       await httpPage.goto(httpBase);
       await seedDraftOnReload(httpPage, draftKey, {
         channelContent: { press_release: { title: 'HTTP新闻稿', markdownText: '# HTTP新闻稿\n\n纯文本复制。', photos: [] } },

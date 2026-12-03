@@ -37,13 +37,15 @@ const artifacts = process.env.MAMAGE_VIDEO_QA_DIR;
         else window.showDirectoryPicker = async () => {
           window.__videoTest.picker++;
           return { getDirectoryHandle: async () => ({
-            getFileHandle: async name => ({ createWritable: async () => {
+            getFileHandle: async (name, options) => {
+              if (!options?.create) throw new DOMException('Missing', 'NotFoundError');
+              return { createWritable: async () => {
               window.__videoTest.active++; window.__videoTest.max = Math.max(window.__videoTest.max, window.__videoTest.active);
               let size = 0;
               return { write: async value => { size += value.byteLength; await new Promise(resolve => setTimeout(resolve, 15)); },
                 close: async () => { window.__videoTest.saved.push({ name, size }); window.__videoTest.active--; },
                 abort: async () => { window.__videoTest.active--; } };
-            } }), removeEntry: async () => {},
+            } }; }, removeEntry: async () => {},
           }) };
         };
       }, mode);
@@ -52,7 +54,7 @@ const artifacts = process.env.MAMAGE_VIDEO_QA_DIR;
         url: `/api/image/original.${isPhoto(id) ? 'jpg' : 'mp4'}`, thumbUrl: '/api/image/thumb.jpg', title: '活动现场', photographerId: 7, aiStatus: 'done' }));
       const album = { id: 9001, name: '批量视频验收', images: photos, unitId: 1, adminId: 7, count: photos.length };
       const actor = { id: 7, name: '下载验收', role: 'admin', activeUnitId: 1, permissions: ['photos.view', 'photos.zip', 'projects.view', 'upload.photo'] };
-      if (mode.startsWith('transfer-')) await context.addInitScript(photos => localStorage.setItem('photo-transfer-selection', JSON.stringify(photos)), photos);
+      if (mode.startsWith('transfer-')) await context.addInitScript(photos => localStorage.setItem('photo-transfer-selection:7', JSON.stringify(photos)), photos);
       const calls = [], errors = [];
       await context.route('**/api/**', async route => {
         const req = route.request(), p = new URL(req.url()).pathname; calls.push({ p, method: req.method() });

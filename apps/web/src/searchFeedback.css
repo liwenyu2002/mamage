@@ -1,3 +1,6 @@
+.scoped-search-heading, .scoped-search-heading > div { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 12px; }
+.scoped-search-heading { justify-content: space-between; padding: 8px 0 12px; font-size: 13px; }
+.scoped-search-heading strong { font-size: 15px; overflow-wrap: anywhere; }
 .search-feedback {
   position: relative;
   overflow: hidden;
@@ -44,3 +47,35 @@
   .search-feedback__copy { flex-basis: 100%; }
   .search-skeleton { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
 }
+.search-match-evidence {
+  display: block;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12px;
+}
+
+.search-text-match {
+  color: inherit;
+  background: transparent;
+  font-weight: 750;
+  text-decoration: underline;
+  text-underline-offset: .16em;
+}
+.viewer-info-card .search-match-evidence, .viewer-semantic-panel .search-match-evidence {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.search-preview-button { display: block; position: relative; width: 100%; aspect-ratio: 4 / 3; overflow: hidden;
+  padding: 0; border: 0; background: var(--app-hover, #e5e7eb); cursor: zoom-in; }
+.search-preview-button:disabled { cursor: default; }
+.search-preview-button img { display: block; width: 100%; height: 100%; object-fit: cover; }
+.search-media-badge { position: absolute; left: 8px; bottom: 8px; padding: 3px 7px; border-radius: 6px;
+  background: #19212ce0; color: white; font-size: 12px; line-height: 1.5; }
+
+.photo-search-error { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 12px; padding: 12px 0; color: var(--app-danger, #a12c35); }
+
+.photo-search-empty { width: 100%; box-sizing: border-box; padding: 48px 16px; }

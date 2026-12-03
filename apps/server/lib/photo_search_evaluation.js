@@ -1,5 +1,6 @@
 function idsFromRows(rows) {
-  return (Array.isArray(rows) ? rows : []).map(row => String(row && typeof row === 'object' ? row.id : row)).filter(id => id && id !== 'undefined' && id !== 'null');
+  return (Array.isArray(rows) ? rows : []).map(row => row && typeof row === 'object' ? row.id : row)
+    .filter(id => typeof id === 'string' ? Boolean(id.trim()) : Number.isFinite(id)).map(String);
 }
 
 function percentile(values, percent) {
@@ -31,7 +32,10 @@ function validateDataset(dataset) {
       if (!corpus.has(id) || !Number.isInteger(grade) || grade < 0 || grade > 3) throw Error('Grades must reference corpus IDs and use integers 0..3');
     }
     for (const key of ['allowedPhotoIds', 'excludedPhotoIds']) {
-      if (query[key] !== undefined && (!Array.isArray(query[key]) || idsFromRows(query[key]).some(id => !corpus.has(id)))) {
+      const values = query[key];
+      if (values === undefined) continue;
+      const ids = idsFromRows(values);
+      if (!Array.isArray(values) || ids.length !== values.length || ids.some(id => !corpus.has(id))) {
         throw Error(`${key} must contain corpus IDs`);
       }
     }
@@ -48,7 +52,8 @@ function evaluatePhotoSearch(dataset, results) {
   const runs = (Array.isArray(results) ? results : []).filter(result => !result.type || result.type === 'case').map(result => {
     const query = queries.get(String(result.id));
     if (!query) throw Error(`Missing judgments for query ${result.id}`);
-    const rawIds = idsFromRows(result.list || result.photoIds);
+    const resultRows = result.list ?? result.photoIds;
+    const rawIds = idsFromRows(resultRows);
     const ids = [...new Set(rawIds)];
     const outsideCorpus = ids.filter(id => !corpus.has(id));
     const grades = query.grades || {};
@@ -56,7 +61,7 @@ function evaluatePhotoSearch(dataset, results) {
     const positiveIds = Object.keys(grades).filter(id => grades[id] > 0);
     const judgedTop10 = top10.filter(id => Object.hasOwn(grades, id));
     const responseOk = !result.error && (result.status === undefined || result.status === 200)
-      && (Array.isArray(result.list) || Array.isArray(result.photoIds));
+      && Array.isArray(resultRows) && rawIds.length === resultRows.length;
     const measurable = query.judgmentsComplete === true && !outsideCorpus.length && responseOk;
     const hasRelevant = positiveIds.length > 0;
     const hitsAt10 = top10.filter(id => grades[id] > 0).length;
@@ -68,35 +73,44 @@ function evaluatePhotoSearch(dataset, results) {
     const hardViolations = ids.filter(id => (allowed && !allowed.has(id)) || excluded.has(id));
     return {
       id: String(result.id), query: query.q, category: query.category || 'uncategorized', responseOk,
-      returned: rawIds.length, duplicateIds: rawIds.length - ids.length, outsideCorpus,
+      returned: Array.isArray(resultRows) ? resultRows.length : 0, duplicateIds: rawIds.length - ids.length, outsideCorpus,
       judgmentsComplete: query.judgmentsComplete === true,
       judgedTop10: judgedTop10.length, returnedTop10: top10.length,
       precisionAt10: measurable && hasRelevant ? hitsAt10 / 10 : null,
       recallAt50: measurable && hasRelevant ? hitsAt50 / positiveIds.length : null,
       ndcgAt10: measurable && ideal > 0 ? dcg(top10.map(id => grades[id] || 0)) / ideal : null,
       correctEmpty: measurable && !hasRelevant ? ids.length === 0 : null,
-      hardConstraintsMeasured: allowed !== null || query.excludedPhotoIds !== undefined,
+      hardConstraintsMeasured: responseOk && (allowed !== null || query.excludedPhotoIds !== undefined),
       hardViolationIds: hardViolations,
       elapsedMs: typeof result.elapsedMs === 'number' ? result.elapsedMs : null,
       cached: result.search?.cached === true,
       relaxed: result.search?.relaxed === true,
     };
   });
-  const metric = key => runs.map(run => run[key]).filter(value => typeof value === 'number');
-  const constraintsMeasured = runs.filter(run => run.hardConstraintsMeasured);
-  const emptyMeasured = runs.filter(run => typeof run.correctEmpty === 'boolean');
+  const byQuery = new Map();
+  for (const run of runs) {
+    if (!byQuery.has(run.id)) byQuery.set(run.id, []);
+    byQuery.get(run.id).push(run);
+  }
+  const groups = [...byQuery.values()];
+  const queryMeans = key => groups.map(group => mean(group.map(run => run[key]).filter(Number.isFinite))).filter(Number.isFinite);
+  const precision = queryMeans('precisionAt10');
+  const constraints = groups.filter(group => group.some(run => run.hardConstraintsMeasured));
+  const empty = groups.filter(group => group.some(run => typeof run.correctEmpty === 'boolean'));
   return {
     schemaVersion: 1,
-    note: 'Precision@10 uses a fixed denominator of 10. Accuracy is unmeasured without complete human judgments; model scores are not ground truth.',
+    note: 'Precision@10 uses a fixed denominator of 10. Each measured query has equal weight. A query fails its constraints if any measured run violates them. Ranking metrics require complete judgments.',
     summary: {
       runs: runs.length, responseErrors: runs.filter(run => !run.responseOk).length,
-      fullyJudgedQueries: runs.filter(run => run.judgmentsComplete && !run.outsideCorpus.length).length,
-      measuredPrecisionQueries: metric('precisionAt10').length,
-      precisionAt10: mean(metric('precisionAt10')), recallAt50: mean(metric('recallAt50')), ndcgAt10: mean(metric('ndcgAt10')),
-      hardConstraintQueries: constraintsMeasured.length,
-      hardConstraintViolationRate: constraintsMeasured.length ? constraintsMeasured.filter(run => run.hardViolationIds.length).length / constraintsMeasured.length : null,
-      emptyQueriesMeasured: emptyMeasured.length,
-      falsePositiveEmptyQueries: emptyMeasured.filter(run => !run.correctEmpty).length,
+      aggregation: 'per-query', expectedQueries: queries.size, attemptedQueries: byQuery.size,
+      missingQueryIds: [...queries.keys()].filter(id => !byQuery.has(id)),
+      fullyJudgedQueries: groups.filter(group => group.some(run => run.responseOk && run.judgmentsComplete && !run.outsideCorpus.length)).length,
+      measuredPrecisionQueries: precision.length,
+      precisionAt10: mean(precision), recallAt50: mean(queryMeans('recallAt50')), ndcgAt10: mean(queryMeans('ndcgAt10')),
+      hardConstraintQueries: constraints.length,
+      hardConstraintViolationRate: mean(constraints.map(group => Number(group.some(run => run.hardConstraintsMeasured && run.hardViolationIds.length)))),
+      emptyQueriesMeasured: empty.length,
+      falsePositiveEmptyQueries: empty.filter(group => group.some(run => run.correctEmpty === false)).length,
       latency: { cold: latencyStats(runs.filter(run => !run.cached)), warm: latencyStats(runs.filter(run => run.cached)) },
     },
     runs,

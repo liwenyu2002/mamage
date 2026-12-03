@@ -56,14 +56,16 @@ async function main() {
     page.on('pageerror', (error) => errors.push(error.message));
     const url = `${process.env.PREVIEW_URL || 'http://localhost:5188'}/__prototype/album-collections#collections`;
     await page.goto(url, { waitUntil: 'domcontentloaded' });
-    await page.waitForFunction(() => [...document.querySelectorAll('.acp-fan-cover img')].every((img) => img.complete && img.naturalWidth));
     const cards = page.locator('.acp-all-collections .acp-collection');
+    await cards.first().waitFor();
+    await page.waitForFunction(() => [...document.querySelectorAll('.acp-fan-cover img')].every(img => img.complete));
     const desktopCards = await cards.count();
+    assert.equal(desktopCards, 4, 'Exercise every folder in the prototype fixture');
     for (let index = 0; index < desktopCards; index += 1) {
       const card = cards.nth(index);
       const trigger = await approachFromPhoto(page, card);
       await trigger.click();
-      let menu = card.getByRole('menu');
+      const menu = page.getByRole('menu', {name: '相册集操作 ' + await card.getAttribute('aria-label')});
       await menu.waitFor();
       assert.equal(await menu.locator('button').count(), 3);
       const pin = menu.getByRole('menuitemcheckbox');
@@ -72,7 +74,6 @@ async function main() {
       await menu.waitFor({ state: 'hidden' });
       assert.equal(await page.getByRole('dialog').count(), 0, 'Pinning must not open an album');
       await trigger.click();
-      menu = card.getByRole('menu');
       assert.notEqual(await menu.getByRole('menuitemcheckbox').getAttribute('aria-checked'), wasPinned);
       await menu.getByRole('menuitem', { name: /^调整外观/ }).click();
       await page.getByRole('dialog').waitFor();
@@ -81,7 +82,6 @@ async function main() {
       await page.getByRole('dialog').waitFor({ state: 'hidden' });
       await trigger.focus();
       await trigger.press('ArrowDown');
-      menu = card.getByRole('menu');
       await menu.waitFor();
       assert(await menu.locator('button').first().evaluate((el) => el === document.activeElement));
       await page.keyboard.press('End');
@@ -91,7 +91,7 @@ async function main() {
       assert(await trigger.evaluate((el) => el === document.activeElement));
     }
     await cards.first().locator('.acp-collection-more').click();
-    await cards.first().getByRole('menuitem', { name: /^查看全部相册/ }).click();
+    await page.getByRole('menu').getByRole('menuitem', { name: /^查看全部相册/ }).click();
     assert((await page.locator('.acp-page-heading h1').innerText()).includes('党团与校园活动'));
     assert.equal(await page.locator('.acp-albums .acp-album').count(), 4);
     for (const width of [390, 320]) {
@@ -102,13 +102,12 @@ async function main() {
       const card = mobile.locator('.acp-all-collections .acp-collection').first();
       const trigger = card.locator('.acp-collection-more');
       await trigger.tap();
-      let menu = card.getByRole('menu');
+      const menu = mobile.getByRole('menu', {name: '相册集操作 ' + await card.getAttribute('aria-label')});
       await menu.waitFor();
       const pin = menu.getByRole('menuitemcheckbox');
       const wasPinned = await pin.getAttribute('aria-checked');
       await pin.tap();
       await trigger.tap();
-      menu = card.getByRole('menu');
       assert.notEqual(await menu.getByRole('menuitemcheckbox').getAttribute('aria-checked'), wasPinned);
       await menu.getByRole('menuitem', { name: /^调整外观/ }).tap();
       await mobile.getByRole('dialog').waitFor();

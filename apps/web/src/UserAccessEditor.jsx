@@ -149,11 +149,10 @@ export default function UserAccessEditor({ user, units, onClose, onSaved, onRelo
             <Button size="small" disabled={saving} onClick={decision === 'grant' ? () => setDecision('') : close}>
               {decision === 'grant' ? '返回编辑' : '取消'}</Button>
             {stale ? <Button size="small" type="primary" theme="solid" onClick={onReload}>关闭并刷新列表</Button>
-              : <button type="submit" className="mamage-button mamage-button-primary mamage-button-solid mamage-button-small"
-                data-glass-button="" disabled={disabled || !changes}>
-                <span className="mamage-button-icon" aria-hidden="true"><Check size={16} /></span>
-                <span className="mamage-button-content">{saving ? '保存中…' : decision === 'grant' ? '确认授予并保存' : '保存权限'}</span>
-              </button>}
+              : <Button htmlType="submit" type="primary" theme="solid" size="small" icon={<Check size={16} />}
+                loading={saving} disabled={disabled || !changes}>
+                {saving ? '保存中…' : decision === 'grant' ? '确认授予并保存' : '保存权限'}
+              </Button>}
           </>}
         </div>
       </footer>

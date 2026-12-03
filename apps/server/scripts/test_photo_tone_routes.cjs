@@ -37,7 +37,7 @@ async function fixture({ denied = false, saved = false } = {}) {
   };
   const param = source.slice(source.indexOf("router.param('id'"), source.indexOf('const AI_SEARCH_RATE_WINDOW_MS'));
   const helpers = source.slice(source.indexOf('function normalizePhotoAdjustments('), source.indexOf('async function fetchImageBufferFromUrl('));
-  const format = source.slice(source.indexOf('function normalizeRenderFormat('), source.indexOf('function parseProjectPhotoIds('));
+  const format = source.slice(source.indexOf('function normalizeRenderFormat('), source.indexOf('// GET /api/photos -'));
   const routes = source.slice(source.indexOf('// POST /api/photos/:id/rendered'), source.indexOf('// 内网对象存储直连'));
   vm.runInNewContext(param + helpers + format + routes, context);
   const app = express(); app.use(express.json());
@@ -100,4 +100,34 @@ test('saved download returns stored bytes while full-resolution editing still re
     assert.ok(f.calls.urls[1].includes('original=1'));
     assert.equal(f.calls.access.length, 2);
   } finally { await f.close(); }
+});
+
+
+test('render input caps unknown-length sources while reading and releases rejected HTTP bodies', async () => {
+  const http = require('node:http');
+  const server = http.createServer((req, res) => {
+    if (req.url === '/page') { res.writeHead(200, {'Content-Type':'text/html'}); res.end('not a photo'); return; }
+    res.setHeader('Content-Type','image/jpeg');
+    if (req.url === '/good') { res.end('synthetic pixels'); return; }
+    const block = Buffer.alloc(65536);
+    res.write(block);
+    const interval = setInterval(() => res.write(block), 2);
+    res.on('close', () => { clearInterval(interval); closed = true; });
+  });
+  let closed = false;
+  server.listen(0,'127.0.0.1');
+  await new Promise(resolve=>server.once('listening',resolve));
+  const base = 'http://127.0.0.1:' + server.address().port;
+  const context = {fetch:require('node-fetch'),AbortController,setTimeout,clearTimeout,
+    buildInternalMediaUrl:url=>url,RENDER_SOURCE_TIMEOUT_MS:1200,RENDER_MAX_SOURCE_BYTES:1024*1024,
+    boundedMediaStream:require('../lib/media_read_stream').boundedMediaStream,
+    bufferStream:require('node:stream/consumers').buffer};
+  vm.runInNewContext(source.slice(source.indexOf('async function fetchImageBufferFromUrl('),source.indexOf('function normalizeRenderFormat(')),context);
+  try {
+    assert.equal((await context.fetchImageBufferFromUrl(base+'/good')).buffer.toString(),'synthetic pixels');
+    await assert.rejects(context.fetchImageBufferFromUrl(base+'/page'),{status:415});
+    await assert.rejects(context.fetchImageBufferFromUrl(base+'/large'),{status:413});
+    for (let i=0; !closed && i<50; i++) await new Promise(resolve=>setTimeout(resolve,10));
+    assert.ok(closed,'the renderer must release the remote file as soon as the size limit is reached');
+  } finally { server.closeAllConnections(); await new Promise(resolve => server.close(resolve)); }
 });

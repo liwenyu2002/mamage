@@ -1,95 +1,10 @@
 const { OpenAI } = require('openai');
 
-const MAX_SOURCES = 60;
+const { clamp } = require('../../lib/editor_shared/videoTimeline.mjs');
+const { cleanText, quotedPhrases } = require('../../lib/editor_shared/videoEvidence.mjs');
+const { prepareRoughCutSources } = require('../../lib/editor_shared/roughCutSources.mjs');
 const MAX_CLIPS = 80;
 const MAX_PROJECTS = 20;
-
-function clamp(value, min, max) {
-  const number = Number(value);
-  if (!Number.isFinite(number)) return min;
-  return Math.max(min, Math.min(max, number));
-}
-
-function cleanText(value, max = 500) {
-  return String(value || '').replace(/\s+/g, ' ').trim().slice(0, max);
-}
-
-function compactTemporalSegments(input, max = 12) {
-  const source = Array.isArray(input) ? input : [];
-  const normalized = source.map((segment) => ({
-    start: clamp(segment && segment.start, 0, 4 * 60 * 60),
-    end: clamp(segment && segment.end, 0, 4 * 60 * 60),
-    summary: cleanText(segment && segment.summary, 180),
-    scene: cleanText(segment && segment.scene, 120),
-    eventStage: cleanText(segment && segment.eventStage, 120),
-    tags: (Array.isArray(segment && segment.tags) ? segment.tags : []).map((tag) => cleanText(tag, 32)).filter(Boolean).slice(0, 8),
-    keyObjects: (Array.isArray(segment && segment.keyObjects) ? segment.keyObjects : []).map((item) => cleanText(item, 64)).filter(Boolean).slice(0, 6),
-    visibleText: (Array.isArray(segment && segment.visibleText) ? segment.visibleText : []).map((item) => cleanText(item, 120)).filter(Boolean).slice(0, 6),
-    actions: (Array.isArray(segment && segment.actions) ? segment.actions : []).map((action) => cleanText(action, 48)).filter(Boolean).slice(0, 4),
-    keyMoment: Boolean(segment && segment.keyMoment),
-  })).filter((segment) => segment.end - segment.start >= 0.05);
-  if (normalized.length <= max) return normalized;
-  const selected = new Map();
-  normalized.filter((segment) => segment.keyMoment).slice(0, Math.ceil(max / 2)).forEach((segment) => selected.set(`${segment.start}-${segment.end}`, segment));
-  for (let index = 0; selected.size < max && index < max; index += 1) {
-    const sourceIndex = Math.round((index / Math.max(1, max - 1)) * (normalized.length - 1));
-    const segment = normalized[sourceIndex];
-    selected.set(`${segment.start}-${segment.end}`, segment);
-  }
-  return Array.from(selected.values()).sort((left, right) => left.start - right.start).slice(0, max);
-}
-
-function normalizeSources(input) {
-  return (Array.isArray(input) ? input : [])
-    .map((item, index) => ({
-      id: cleanText(item && item.id, 120) || `source-${index + 1}`,
-      name: cleanText(item && item.name, 200) || `素材 ${index + 1}`,
-      duration: clamp(item && item.duration, 0, 4 * 60 * 60),
-      description: cleanText(item && item.description, 500),
-      projectId: cleanText(item && item.projectId, 120),
-      projectName: cleanText(item && item.projectName, 200),
-      timelineSectionName: cleanText(item && item.timelineSectionName, 160),
-      photographerName: cleanText(item && item.photographerName, 120),
-      createdAt: cleanText(item && item.createdAt, 80),
-      aiScore: Number.isFinite(Number(item && item.aiScore)) ? Number(item.aiScore) : null,
-      aiQuality: cleanText(item && item.aiQuality, 80),
-      analysis: item && item.analysis && typeof item.analysis === 'object' ? {
-        summary: cleanText(item.analysis.summary, 240),
-        semanticStatus: cleanText(item.analysis.semanticStatus, 24),
-        coverage: item.analysis.coverage && typeof item.analysis.coverage === 'object' ? {
-          duration: clamp(item.analysis.coverage.duration, 0, 4 * 60 * 60),
-          segmentCount: clamp(item.analysis.coverage.segmentCount, 0, 48),
-          visualSegments: clamp(item.analysis.coverage.visualSegments, 0, 48),
-        } : null,
-        global: item.analysis.global && typeof item.analysis.global === 'object' ? {
-          title: cleanText(item.analysis.global.title, 120),
-          description: cleanText(item.analysis.global.description, 360),
-          summary: cleanText(item.analysis.global.summary, 360),
-          totalSemantic: cleanText(item.analysis.global.totalSemantic || item.analysis.global.detailedSummary, 1800),
-          detailedSummary: cleanText(item.analysis.global.totalSemantic || item.analysis.global.detailedSummary, 1800),
-          event: cleanText(item.analysis.global.event, 160),
-          setting: cleanText(item.analysis.global.setting, 160),
-          tags: (Array.isArray(item.analysis.global.tags) ? item.analysis.global.tags : []).map((tag) => cleanText(tag, 32)).filter(Boolean).slice(0, 12),
-          keyEntities: (Array.isArray(item.analysis.global.keyEntities) ? item.analysis.global.keyEntities : []).map((item) => cleanText(item, 100)).filter(Boolean).slice(0, 12),
-          visibleText: (Array.isArray(item.analysis.global.visibleText) ? item.analysis.global.visibleText : []).map((item) => cleanText(item, 120)).filter(Boolean).slice(0, 12),
-          searchTerms: (Array.isArray(item.analysis.global.searchTerms) ? item.analysis.global.searchTerms : []).map((item) => cleanText(item, 80)).filter(Boolean).slice(0, 20),
-          keyMoments: compactTemporalSegments(item.analysis.global.keyMoments, 8),
-        } : null,
-        segments: compactTemporalSegments(item.analysis.segments, 12),
-        scenes: (Array.isArray(item.analysis.scenes) ? item.analysis.scenes : []).slice(0, 80).map((scene) => ({
-          start: clamp(scene.start, 0, 4 * 60 * 60), end: clamp(scene.end, 0, 4 * 60 * 60), duration: clamp(scene.duration, 0, 600),
-        })),
-        silences: (Array.isArray(item.analysis.silences) ? item.analysis.silences : []).slice(0, 80).map((silence) => ({
-          start: clamp(silence.start, 0, 4 * 60 * 60), end: clamp(silence.end, 0, 4 * 60 * 60),
-        })),
-      } : null,
-      tags: (Array.isArray(item && item.tags) ? item.tags : [])
-        .map((tag) => cleanText(tag, 40))
-        .filter(Boolean)
-        .slice(0, 12),
-    }))
-    .filter((item) => item.duration > 0.15);
-}
 
 function normalizeProjects(input) {
   return (Array.isArray(input) ? input : []).slice(0, MAX_PROJECTS).map((project, index) => ({
@@ -101,54 +16,49 @@ function normalizeProjects(input) {
   }));
 }
 
-function interleaveSourcesByProject(sources) {
-  const groups = new Map();
-  sources.forEach((source, index) => {
-    const group = source.projectId || `local-${index}`;
-    if (!groups.has(group)) groups.set(group, []);
-    groups.get(group).push(source);
-  });
-  const queues = Array.from(groups.values());
-  const interleaved = [];
-  let offset = 0;
-  while (interleaved.length < sources.length) {
-    queues.forEach((queue) => { if (queue[offset]) interleaved.push(queue[offset]); });
-    offset += 1;
-  }
-  return interleaved;
-}
-
 function heuristicRoughCut({ sources, projects = [], brief, targetDuration, style, aspectRatio }) {
   const target = clamp(targetDuration || 45, 5, 600);
   const clipLength = style === 'dynamic' ? 3.2 : style === 'documentary' ? 7 : style === 'social' ? 4.2 : 5;
   const clips = [];
+  const phrases = quotedPhrases(brief);
+  const quotes = new Map();
+  for (const source of sources) {
+    const cue = source.analysis?.transcript?.segments?.find(item =>
+      item.end - item.start >= 0.35 && item.end - item.start <= target && phrases.some(phrase => item.text.includes(phrase)));
+    if (cue) quotes.set(source, cue);
+  }
+  const ordered = [...sources.filter(source => quotes.has(source)), ...sources.filter(source => !quotes.has(source))];
   let total = 0;
   let round = 0;
+  let previousQuote = false;
 
   while (total < target - 0.1 && clips.length < MAX_CLIPS && round < 20) {
     let added = false;
-    for (let index = 0; index < sources.length && total < target - 0.1; index += 1) {
-      const source = sources[index];
+    for (let index = 0; index < ordered.length && total < target - 0.1; index += 1) {
+      const source = ordered[index];
+      const matched = round === 0 && quotes.get(source);
+      const quote = matched && matched.end - matched.start <= target - total ? matched : null;
       const usable = Math.min(clipLength, target - total, source.duration);
-      if (usable < 0.35) continue;
+      if (usable < 0.15) continue;
       const maxStart = Math.max(0, source.duration - usable);
       const ratio = ((round * 0.37) + (index * 0.19)) % 0.92;
       const semanticSegments = source.analysis && Array.isArray(source.analysis.segments) ? source.analysis.segments : [];
       const semanticCandidates = semanticSegments.filter((segment) => segment.keyMoment || (segment.actions && segment.actions.length) || segment.summary);
       const semantic = semanticCandidates.length ? semanticCandidates[(round + index) % semanticCandidates.length] : null;
       const scene = source.analysis && source.analysis.scenes && source.analysis.scenes[(round + index) % source.analysis.scenes.length];
-      const start = semantic
+      const start = quote ? quote.start : semantic
         ? Math.min(maxStart, Math.max(0, semantic.start))
         : scene ? Math.min(maxStart, Math.max(0, scene.start)) : Math.min(maxStart, maxStart * ratio);
-      const end = Math.min(source.duration, start + usable);
+      const end = quote ? quote.end : Math.min(source.duration, start + usable);
       clips.push({
         sourceId: source.id,
         start: Number(start.toFixed(2)),
         end: Number(end.toFixed(2)),
         speed: 1,
-        transition: clips.length ? (style === 'dynamic' ? 'flash' : 'dissolve') : 'none',
-        reason: (semantic && semantic.summary) || source.description || `${source.projectName ? `${source.projectName} · ` : ''}${source.name} 的代表性片段`,
+        transition: !clips.length ? 'none' : quote || previousQuote ? 'cut' : style === 'dynamic' ? 'flash' : 'dissolve',
+        reason: (quote && '转写原文：' + quote.text) || (semantic && semantic.summary) || source.description || `${source.projectName ? `${source.projectName} · ` : ''}${source.name} 的代表性片段`,
       });
+      previousQuote = Boolean(quote);
       total += end - start;
       added = true;
     }
@@ -190,9 +100,9 @@ function normalizePlan(rawPlan, sources, fallbackInput) {
   (Array.isArray(rawPlan && rawPlan.clips) ? rawPlan.clips : []).slice(0, MAX_CLIPS).forEach((clip) => {
     const source = sourceMap.get(String(clip && clip.sourceId));
     if (!source) return;
-    const start = clamp(clip.start, 0, source.duration);
-    const end = clamp(clip.end, start, source.duration);
-    if (end - start < 0.15) return;
+    if (clip.start == null || clip.end == null) return;
+    const start = Number(clip.start), end = Number(clip.end);
+    if (!Number.isFinite(start) || !Number.isFinite(end) || start < 0 || end > source.duration || end - start < 0.15) return;
     clips.push({
       sourceId: source.id,
       start: Number(start.toFixed(2)),
@@ -202,7 +112,7 @@ function normalizePlan(rawPlan, sources, fallbackInput) {
       reason: cleanText(clip.reason, 240),
     });
   });
-  if (!clips.length) return heuristicRoughCut({ ...fallbackInput, sources });
+  if (!clips.length) return null;
 
   return {
     title: cleanText(rawPlan.title, 100) || cleanText(fallbackInput.brief, 60) || 'AI 粗剪方案',
@@ -219,8 +129,8 @@ function normalizePlan(rawPlan, sources, fallbackInput) {
   };
 }
 
-async function generateRoughCut(input = {}) {
-  const sources = interleaveSourcesByProject(normalizeSources(input.sources)).slice(0, MAX_SOURCES);
+async function generateRoughCut(input = {}, { signal } = {}) {
+  const { sources } = prepareRoughCutSources(input.sources, input.brief);
   if (!sources.length) {
     const error = new Error('至少需要一个包含时长的视频素材');
     error.status = 400;
@@ -242,13 +152,15 @@ async function generateRoughCut(input = {}) {
 
   const model = process.env.AI_VIDEO_MODEL || process.env.AI_TEXT_MODEL || process.env.OPENAI_MODEL || 'gpt-4o-mini';
   const baseURL = process.env.AI_TEXT_BASE_URL || process.env.DASHSCOPE_BASE_URL || undefined;
-  const client = baseURL ? new OpenAI({ apiKey, baseURL }) : new OpenAI({ apiKey });
+  const client = new OpenAI({ apiKey, baseURL, timeout: 90000, maxRetries: 0 });
   const system = [
     '你是专业视频粗剪导演。根据素材元数据与用户目标生成结构化剪辑方案。',
     '只返回 JSON 对象，不要 Markdown。不得虚构 sourceId，不得给出超出素材时长的入点/出点。',
     '优先建立开场、发展、高潮、收束的叙事；避免连续重复同一素材，除非只有一个素材。',
     '若提供多个 projects，结合项目名称、日期、标签和描述建立跨项目叙事，并尽量平衡各项目的代表性镜头。',
     '素材可能包含 projectName、timelineSectionName、photographerName、aiScore、aiQuality，以及 analysis.global / analysis.segments 的全程时间线语义；应优先依照这些真实时间段内容选取片段，不要只按视频开头或单张封面判断。',
+    'analysis.transcript.segments 是节选的带时间码转写。采访选段优先匹配剪辑目标中的原话，保留句子起止。只能引用提供的转写文字，不可从画面概述编造台词。',
+    'transcript.coverage 只表示实际覆盖范围；缺少转写的时段按现有画面信息选择。captions 是剪辑文案，不可将新写文案冒充人物原话。',
     'clips 每项字段：sourceId,start,end,speed,transition,reason。transition 只能是 none/cut/dissolve/fade/flash。',
     '根字段：title,summary,targetDuration,aspectRatio,clips,captions,musicMood,notes。',
     'captions 每项字段：at,text。总片段数不超过 80。',
@@ -260,13 +172,16 @@ async function generateRoughCut(input = {}) {
       { role: 'system', content: system },
       { role: 'user', content: JSON.stringify(request) },
     ],
-  });
+  }, { signal });
   const content = response && response.choices && response.choices[0] && response.choices[0].message
     ? response.choices[0].message.content
     : '';
   const parsed = extractJson(content);
-  if (!parsed) throw new Error('模型未返回有效的粗剪 JSON');
-  return { provider: 'model', model, plan: normalizePlan(parsed, sources, request) };
+  const plan = normalizePlan(parsed, sources, request);
+  if (plan) return { provider: 'model', model, plan };
+  const fallback = heuristicRoughCut(request);
+  fallback.notes = ['模型未返回可用片段，本次已使用本地规则编排。'];
+  return { provider: 'heuristic', model: null, plan: fallback };
 }
 
 module.exports = { generateRoughCut, heuristicRoughCut, normalizePlan };

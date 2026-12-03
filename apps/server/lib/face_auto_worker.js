@@ -1,3 +1,4 @@
+const { envBool } = require('./face_settings');
 const { detectAndClusterPhoto } = require('./face_auto_pipeline');
 const { coordinator, distributed } = require('./distributed_runtime');
 async function runFaceJob(options) {
@@ -18,13 +19,6 @@ let bullQueue = null;
 let bullWorker = null;
 let bullConnection = null;
 let stopping = false;
-
-function envBool(name, fallback) {
-  const raw = process.env[name];
-  if (raw === undefined || raw === null || String(raw).trim() === '') return fallback;
-  const s = String(raw).trim().toLowerCase();
-  return s === '1' || s === 'true' || s === 'yes' || s === 'y';
-}
 
 function getConcurrency() {
   const raw = Number(process.env.FACE_AUTO_WORKER_CONCURRENCY || 1);

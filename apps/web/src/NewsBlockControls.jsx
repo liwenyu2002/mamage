@@ -8,7 +8,7 @@ import { MAX_WECHAT_GROUP_PHOTOS } from './utils/newsImageGroups';
 const formats = [{ value: 'paragraph', symbol: 'T', label: '正文' }, { value: 'h1', symbol: 'H1', label: '一级标题' },
   { value: 'h2', symbol: 'H2', label: '二级标题' }, { value: 'h3', symbol: 'H3', label: '三级标题' }];
 
-export default function NewsBlockControls({ editorRef, revision, onAction, children }) {
+export default function NewsBlockControls({ editorRef, revision, resolvePhotoId, onAction, children }) {
   const frame = React.useRef(null), panel = React.useRef(null);
   const [layout, setLayout] = React.useState({ doc: null, blocks: [], end: 0 });
   const [hovered, setHovered] = React.useState(-1), [menu, setMenu] = React.useState(null);
@@ -31,6 +31,7 @@ export default function NewsBlockControls({ editorRef, revision, onAction, child
         galleryId: group?.id, groupStart: imageIndex === 0, groupTop: header ? (header.getBoundingClientRect().top - rect.top) / scale : null,
         canSplitBefore: imageIndex > 0, canSplitAfter: imageIndex >= 0 && imageIndex < group.items.length - 1,
         canMergeNext: Boolean(nextGroup && nextGroup.items.length < MAX_WECHAT_GROUP_PHOTOS),
+        photoHref: node.type.name === 'photo' ? node.attrs.href : null,
         hasCaption: node.type.name === 'photo' && Boolean(node.textContent.trim()),
         style: node.type.name === 'heading' ? `h${node.attrs.depth}` : node.type.name === 'photo' ? 'photo' : 'paragraph' });
     });
@@ -117,6 +118,8 @@ export default function NewsBlockControls({ editorRef, revision, onAction, child
           aria-pressed={menu.style === format.value} onClick={() => act('format', format.value)}>{format.symbol}</button>)}
       </div> : null}
       <div className="news-block-menu-actions">
+        {menu.photoHref && resolvePhotoId?.(menu.photoHref) ? <button type="button" onClick={() => act('source')}>
+          <IconSimilarStack /><span>核对图库原图</span></button> : null}
         {menu.style === 'photo' ? <button type="button" onClick={() => act(menu.hasCaption ? 'removeCaption' : 'addCaption')}>
           <IconInfoEdit /><span>{menu.hasCaption ? '移除图题' : '添加图题'}</span></button> : null}
         {menu.style === 'photo' && menu.canSplitBefore ? <button type="button" onClick={() => act('splitBefore')}><IconSimilarStack /><span>从此图开始新组</span></button> : null}

@@ -8,8 +8,8 @@ const DEFAULT_WHISPER_ROOT = path.join(os.homedir(), 'whisper.cpp');
 const DEFAULT_WHISPER_CLI = path.join(DEFAULT_WHISPER_ROOT, 'build', 'bin', 'whisper-cli');
 const DEFAULT_WHISPER_MODEL = path.join(DEFAULT_WHISPER_ROOT, 'models', 'ggml-large-v3-q5_0.bin');
 
-function boundedNumber(name, fallback, minimum, maximum) {
-  const value = Number(process.env[name]);
+function boundedNumber(input, fallback, minimum, maximum) {
+  const value = Number(input);
   if (!Number.isFinite(value)) return fallback;
   return Math.max(minimum, Math.min(maximum, value));
 }
@@ -19,26 +19,31 @@ function rounded(value, digits = 3) {
   return Math.round((Number(value) || 0) * factor) / factor;
 }
 
-function transcriptConfig() {
-  const cli = process.env.VIDEO_TRANSCRIPT_WHISPER_CLI || DEFAULT_WHISPER_CLI;
-  const model = process.env.VIDEO_TRANSCRIPT_MODEL_PATH || DEFAULT_WHISPER_MODEL;
-  const enabled = String(process.env.VIDEO_TRANSCRIPT_ENABLED || '1') !== '0';
+function transcriptConfig(env = process.env) {
+  const cli = env.VIDEO_TRANSCRIPT_WHISPER_CLI || DEFAULT_WHISPER_CLI;
+  const model = env.VIDEO_TRANSCRIPT_MODEL_PATH || DEFAULT_WHISPER_MODEL;
+  const enabled = String(env.VIDEO_TRANSCRIPT_ENABLED || '1') !== '0';
   return {
     enabled,
-    serviceURL: String(process.env.VIDEO_TRANSCRIPT_SERVICE_URL || '').replace(/\/+$/, ''),
-    serviceToken: process.env.VIDEO_TRANSCRIPT_SERVICE_TOKEN || '',
+    serviceURL: String(env.VIDEO_TRANSCRIPT_SERVICE_URL || '').replace(/\/+$/, ''),
+    serviceToken: env.VIDEO_TRANSCRIPT_SERVICE_TOKEN || '',
     cli,
     model,
-    language: String(process.env.VIDEO_TRANSCRIPT_LANGUAGE || 'zh').trim() || 'zh',
-    threads: Math.round(boundedNumber('VIDEO_TRANSCRIPT_THREADS', 4, 1, 12)),
-    maxSeconds: boundedNumber('VIDEO_TRANSCRIPT_MAX_SECONDS', 7200, 30, 6 * 60 * 60),
-    prompt: String(process.env.VIDEO_TRANSCRIPT_PROMPT || '中关村学院，北京大学，团代会，校园融媒体，学生工作').trim(),
+    language: String(env.VIDEO_TRANSCRIPT_LANGUAGE || 'zh').trim() || 'zh',
+    threads: Math.round(boundedNumber(env.VIDEO_TRANSCRIPT_THREADS, 4, 1, 12)),
+    maxSeconds: boundedNumber(env.VIDEO_TRANSCRIPT_MAX_SECONDS, 7200, 30, 6 * 60 * 60),
+    prompt: String(env.VIDEO_TRANSCRIPT_PROMPT || '中关村学院，北京大学，团代会，校园融媒体，学生工作').trim(),
   };
 }
 
-function isTranscriptAvailable() {
-  const config = transcriptConfig();
-  return Boolean(config.enabled && (config.serviceURL ? config.serviceToken.length >= 32 : fs.existsSync(config.cli) && fs.existsSync(config.model)));
+function isTranscriptAvailable(config = transcriptConfig()) {
+  if (!config.enabled) return false;
+  if (config.serviceURL) return config.serviceToken.length >= 32;
+  try {
+    fs.accessSync(config.cli, fs.constants.X_OK);
+    fs.accessSync(config.model, fs.constants.R_OK);
+    return fs.statSync(config.cli).isFile() && fs.statSync(config.model).isFile();
+  } catch { return false; }
 }
 
 async function requestRemoteTranscript(audioPath, config, timeoutMs) {
@@ -101,8 +106,9 @@ function runCommand(command, args, options = {}) {
 }
 
 function parseOffset(value) {
+  if (value == null || String(value).trim() === '') return null;
   const number = Number(value);
-  return Number.isFinite(number) ? Math.max(0, number / 1000) : null;
+  return Number.isFinite(number) && number >= 0 ? number / 1000 : null;
 }
 
 function parseWhisperTimestamp(value) {
@@ -119,28 +125,35 @@ function cleanTranscriptText(value) {
   return String(value || '')
     .replace(/\s+/g, ' ')
     .replace(/^\s*[\[（(](?:blank[_\s-]*audio|music|silence|静音)[\]）)]\s*$/i, '')
-    .trim()
-    .slice(0, 1000);
+    .trim();
 }
 
-function normalizeWhisperSegments(payload, maximumDuration) {
-  const seen = new Set();
-  const source = Array.isArray(payload && payload.transcription) ? payload.transcription : [];
-  return source.reduce((segments, item) => {
-    const text = cleanTranscriptText(item && item.text);
-    if (!text) return segments;
-    const offsets = item && item.offsets && typeof item.offsets === 'object' ? item.offsets : {};
-    const timestamps = item && item.timestamps && typeof item.timestamps === 'object' ? item.timestamps : {};
-    const start = parseOffset(offsets.from) ?? parseWhisperTimestamp(timestamps.from) ?? 0;
-    const end = parseOffset(offsets.to) ?? parseWhisperTimestamp(timestamps.to) ?? start;
-    const safeStart = rounded(Math.min(Math.max(0, start), maximumDuration));
-    const safeEnd = rounded(Math.min(Math.max(safeStart, end), maximumDuration));
-    const duplicateKey = `${text.toLowerCase()}|${Math.round(safeStart)}`;
-    if (seen.has(duplicateKey)) return segments;
-    seen.add(duplicateKey);
-    segments.push({ start: safeStart, end: safeEnd, text });
-    return segments;
-  }, []).slice(0, 4000);
+function whisperResult(payload, duration, fullDuration) {
+  if (!Array.isArray(payload?.transcription)) throw new Error('invalid transcription result');
+  const segments = [], seen = new Set();
+  let truncated = false;
+  for (const item of payload.transcription) {
+    const fullText = cleanTranscriptText(item?.text);
+    if (!fullText) continue;
+    const start = rounded(parseOffset(item.offsets?.from) ?? parseWhisperTimestamp(item.timestamps?.from) ?? 0);
+    if (start > duration) continue;
+    const end = rounded(Math.min(duration, Math.max(start, parseOffset(item.offsets?.to) ?? parseWhisperTimestamp(item.timestamps?.to) ?? start)));
+    const text = fullText.slice(0, 1000).replace(/[\uD800-\uDBFF]$/, '');
+    const key = `${start}|${end}|${text}`;
+    if (seen.has(key)) continue;
+    if (segments.length >= 4000) { truncated = true; break; }
+    if (text.length < fullText.length) truncated = true;
+    segments.push({ start, end, text });
+    seen.add(key);
+  }
+  const joined = segments.map(item => item.text).join('\n');
+  const text = joined.slice(0, 300000).replace(/[\uD800-\uDBFF]$/, '');
+  const complete = duration >= fullDuration && !truncated;
+  return {
+    status: complete ? (segments.length ? 'done' : 'no-speech') : 'partial',
+    segments, text, indexTruncated: text.length < joined.length,
+    coverage: { start: 0, end: rounded(duration), duration: rounded(duration), complete, truncated },
+  };
 }
 
 function transcriptionTimeoutMs(duration) {
@@ -163,17 +176,17 @@ async function transcribeVideoAudio(input, duration = 0, options = {}) {
   const config = transcriptConfig();
   const fullDuration = Math.max(0, Number(duration) || 0);
   if (!config.enabled || options.enabled === false) return { status: 'disabled', segments: [], text: '' };
-  if (!isTranscriptAvailable()) {
+  if (!isTranscriptAvailable(config)) {
     return {
       status: 'unavailable',
       provider: 'whisper.cpp',
       model: path.basename(config.model),
       segments: [],
       text: '',
-      error: 'local whisper runtime unavailable',
+      reason: 'runtime-unavailable', error: 'local whisper runtime unavailable',
     };
   }
-  if (fullDuration <= 0) return { status: 'unavailable', segments: [], text: '', error: 'video duration unavailable' };
+  if (fullDuration <= 0) return { status: 'unavailable', segments: [], text: '', reason: 'duration-unavailable', error: 'video duration unavailable' };
 
   const coverageDuration = Math.min(fullDuration, config.maxSeconds);
   const ownsWorkDir = !options.workDir;
@@ -207,21 +220,11 @@ async function transcribeVideoAudio(input, duration = 0, options = {}) {
       ], { label: '本地声音转写', timeoutMs: transcriptionTimeoutMs(coverageDuration) });
       payload = JSON.parse(await fs.promises.readFile(outputJsonPath, 'utf8'));
     }
-    const segments = normalizeWhisperSegments(payload, coverageDuration);
-    const text = segments.map((segment) => segment.text).join('\n').slice(0, 300000);
     return {
-      status: segments.length ? (coverageDuration < fullDuration ? 'partial' : 'done') : 'no-speech',
+      ...whisperResult(payload, coverageDuration, fullDuration),
       provider: 'whisper.cpp',
       model: path.basename(config.model),
       language: config.language,
-      segments,
-      text,
-      coverage: {
-        start: 0,
-        end: rounded(coverageDuration),
-        duration: rounded(coverageDuration),
-        complete: coverageDuration >= fullDuration,
-      },
       generatedAt: new Date().toISOString(),
     };
   } catch (error) {
@@ -246,6 +249,7 @@ async function transcribeVideoAudio(input, duration = 0, options = {}) {
 }
 
 module.exports = {
+  whisperResult,
   isTranscriptAvailable,
   transcriptConfig,
   transcribeVideoAudio,

@@ -1,8 +1,6 @@
 const assert = require('node:assert/strict');
-const fs = require('node:fs');
-const vm = require('node:vm');
-const path = require('node:path');
-const source = fs.readFileSync(path.join(__dirname, '../src/services/photoService.js'), 'utf8');
+const loadPhotoService = require('./fixtures/photo-service.cjs');
+const receiptHelpers = require('../src/services/uploadReceipt.js');
 const file = { name: 'test.jpg', size: 10, type: 'image/jpeg' };
 
 function harness({ failAllCompletions = false, failThumbnail = false } = {}) {
@@ -28,9 +26,7 @@ function harness({ failAllCompletions = false, failThumbnail = false } = {}) {
       return { id: 77 };
     },
   };
-  vm.createContext(context);
-  vm.runInContext(source.slice(source.indexOf('async function abortDirectUpload('), source.indexOf('async function uploadViaApi(')), context);
-  vm.runInContext(source.slice(source.indexOf('function shouldFallbackToApi('), source.indexOf('function parseErrorBody(')), context);
+  loadPhotoService(Object.assign(context, receiptHelpers), ['abortDirectUpload', 'completeDirectUpload', 'uploadViaDirectCos', 'shouldFallbackToApi']);
   return { context, calls, finishOriginal: () => finishOriginal() };
 }
 

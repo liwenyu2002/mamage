@@ -55,9 +55,21 @@ function isSimpleIdentityQuery(query, registry) {
   return !remainder && !/合影|合照/.test(query);
 }
 
+// Parse the editor's explicit pick separately so a model cannot turn it into an AI score.
+function splitEditorPickQuery(query) {
+  const match = /(排除|去掉|不含|不要|没有|不是|并非|未经|未被|未|非)?(?:被)?(?:人工推荐|编辑推荐|已?标(?:记)?为推荐)(?:过|标签|标记)?(?:的|(?=$|[\s，。！？、,!?]|照片|图片|相片|视频|录像))/.exec(query);
+  if (!match) return { remaining: query, editorPick: null };
+  let remaining = (query.slice(0, match.index) + ' ' + query.slice(match.index + match[0].length)).trim();
+  const simple = /^(?:(?:请|帮我)?(?:找|搜索)|只看|仅看)?\s*(照片|图片|相片|视频|录像)?$/.exec(remaining);
+  if (simple) remaining = simple[1] ? '只看' + simple[1] : '';
+  return { remaining, editorPick: match[1] ? 'exclude' : 'include' };
+}
+
 function canResolvePhotoSearchLocally(query, registry) {
   if (isSimpleIdentityQuery(query, registry)) return true;
   const plan = resolveSearchIntent(query, heuristicPhotoSearchPlan(query), registry);
+  if ((plan.quality !== 'any' || plan.mediaType !== 'all') && !plan.people.length
+    && !plan.mustTerms.length && !plan.excludeTerms.length && !plan.unknownPeople.length) return true;
   if (plan.personCount === 1 && !plan.people.length && !plan.mustTerms.length && !plan.excludeTerms.length) return true;
   if (!plan.people.length && !plan.unknownPeople.length && [...plan.mustTerms, ...plan.excludeTerms].length
     && [...plan.mustTerms, ...plan.excludeTerms].every(term => visualCondition(term)?.kind === 'color')) return true;
@@ -142,4 +154,4 @@ function resolveSearchIntent(query, rawPlan, registry = [], { faceSearchAllowed 
   };
 }
 
-module.exports = { resolveSearchIntent, equivalents, isSimpleIdentityQuery, canResolvePhotoSearchLocally };
+module.exports = { splitEditorPickQuery, resolveSearchIntent, equivalents, isSimpleIdentityQuery, canResolvePhotoSearchLocally };

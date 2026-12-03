@@ -1,4 +1,7 @@
+import { readDraggedPhotos } from './utils/photoDrag';
+import { getMediaKind, parsePhotoId } from './utils/photoMedia';
 import React from 'react';
+import useMaxWidth from './useMaxWidth';
 import { createPortal } from 'react-dom';
 import { Layout, Card, Button, Toast, Spin, Typography } from './ui';
 import { getAll as getTransferAll, subscribe as subscribeTransfer } from './services/transferStore';
@@ -12,8 +15,8 @@ const { Text } = Typography;
 function normalizeStationItems(items) {
   const out = [];
   (items || []).forEach((p) => {
-    const idNum = Number(p && p.id);
-    if (!Number.isFinite(idNum) || idNum <= 0) return;
+    const idNum = parsePhotoId(p?.id);
+    if (!idNum || getMediaKind(p) === 'video') return;
     out.push({
       id: String(idNum),
       thumbUrl: resolveAssetUrl(p.thumbSrc || p.thumbUrl || p.url) || '',
@@ -34,13 +37,8 @@ function GroupRescue() {
   const [step, setStep] = React.useState('');
   const [result, setResult] = React.useState(null); // { kind: 'done'|'noop'|'failed', ... }
   const [previewOpen, setPreviewOpen] = React.useState(false); // 结果原图全屏预览
-  const [isMobile, setIsMobile] = React.useState(() => (typeof window !== 'undefined' ? window.innerWidth <= 768 : false));
+  const isMobile = useMaxWidth(768);
 
-  React.useEffect(() => {
-    const onResize = () => setIsMobile(window.innerWidth <= 768);
-    window.addEventListener('resize', onResize);
-    return () => window.removeEventListener('resize', onResize);
-  }, []);
 
   // 实时镜像中转站：新存入的照片立即出现在网格里
   React.useEffect(() => subscribeTransfer((items) => setStationItems(normalizeStationItems(items))), []);
@@ -88,14 +86,10 @@ function GroupRescue() {
   const onDrop = React.useCallback((e) => {
     e.preventDefault();
     setDragHover(false);
-    let payload = null;
-    try {
-      const raw = e.dataTransfer.getData('application/x-mamage-photo') || e.dataTransfer.getData('application/json') || '';
-      if (raw) payload = JSON.parse(raw);
-    } catch (err) { payload = null; }
-    if (!payload) return;
-    const list = normalizeStationItems(Array.isArray(payload) ? payload : [payload]);
-    const badCount = (Array.isArray(payload) ? payload.length : 1) - list.length;
+    const items = readDraggedPhotos(e.dataTransfer);
+    if (!items.length) return;
+    const list = normalizeStationItems(items);
+    const badCount = items.length - list.length;
     if (list.length) {
       setPicked((prev) => {
         const next = Object.assign({}, prev);
@@ -105,7 +99,7 @@ function GroupRescue() {
       setBaseId((b) => b || list[0].id);
       Toast.success(`已选入 ${list.length} 张`);
     }
-    if (badCount > 0) Toast.warning(`${badCount} 张缺少照片编号，无法参与合成`);
+    if (badCount > 0) Toast.warning(`${badCount} 项不属于已入库照片，无法参与合成`);
   }, []);
 
   const start = React.useCallback(async () => {

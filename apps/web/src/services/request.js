@@ -1,14 +1,15 @@
+import { readErrorBody, serverMessage } from './httpError.mjs';
+import { requestDeadline } from './requestDeadline';
 // src/services/request.js
 // 浏览器端的请求封装，基于 fetch
-const DEFAULT_BASE_URL = '';
-import { getToken } from './authService';
+import { assertCurrentSession, getToken, sessionHeaders } from './sessionToken';
 
-const hostname = typeof window !== 'undefined' ? window.location.hostname : '';
-const isLocalHost = hostname === 'localhost' || hostname === '127.0.0.1';
-// 允许通过 window.__MAMAGE_API_BASE__ 在部署时覆盖；本地默认走相对路径配合 devServer 代理
-const BASE_URL = typeof window !== 'undefined' && window.__MAMAGE_API_BASE__
-  ? window.__MAMAGE_API_BASE__
-  : (isLocalHost ? '' : DEFAULT_BASE_URL);
+const BASE_URL = (typeof window !== 'undefined' && window.__MAMAGE_API_BASE__) || '';
+
+function apiUrl(path) {
+  const base = (typeof window !== 'undefined' && window.__MAMAGE_API_BASE__) || BASE_URL;
+  return String(base).replace(/\/+$/, '') + path;
+}
 
 // Use the backend-provided BASE_URL for asset URLs when available.
 // Do NOT automatically fall back to DEFAULT_BASE_URL for relative asset paths —
@@ -36,138 +37,85 @@ function waitForGatewayRetry(signal) {
 
 async function request(path, options = {}) {
   const method = (options.method || 'GET').toUpperCase();
-  let url = `${BASE_URL}${path}`;
+  let url = apiUrl(path);
   const isFormData = typeof FormData !== 'undefined' && options.data instanceof FormData;
-  const headers = Object.assign(isFormData ? {} : { 'Content-Type': 'application/json' }, options.headers || {});
 
-  // Request body logging is opt-in; uploads and batch edits should stay quiet by default.
-  const LOG_REQUESTS = typeof window !== 'undefined' && Boolean(window.__MAMAGE_LOG_REQUESTS);
-  const pushRequestLog = async (entry) => {
-    try {
-      if (typeof window === 'undefined') return;
-      window.__MAMAGE_POST_LOGS = window.__MAMAGE_POST_LOGS || [];
-      window.__MAMAGE_POST_LOGS.unshift(entry);
-      // limit to 200 entries
-      if (window.__MAMAGE_POST_LOGS.length > 200) window.__MAMAGE_POST_LOGS.length = 200;
-    } catch (e) {
-      // ignore
-    }
-  };
-
-  // 如果 localStorage 中存有 token，则自动注入 Authorization 头
-  try {
-    const token = typeof getToken === 'function' ? getToken() : null;
-    if (token && !headers['Authorization']) {
-      headers['Authorization'] = `Bearer ${token}`;
-    }
-  } catch (e) {
-    // ignore
-  }
-
+  const trace = typeof window !== 'undefined' && window.__MAMAGE_LOG_REQUESTS && method !== 'GET';
+  const started = trace ? Date.now() : 0;
+  const supplied = options.headers || {};
+  const token = Object.keys(supplied).some(key => key.toLowerCase() === 'authorization') ? null : getToken();
+  const headers = sessionHeaders(token, { ...(isFormData ? {} : { 'Content-Type': 'application/json' }), ...supplied },
+    path.startsWith('/api/') && !options.accountWorkspace && !options.data?.demo);
   const fetchOpts = { method, headers, credentials: options.credentials || 'same-origin' };
-  let timeoutId = null;
-  if (options.timeoutMs && typeof AbortController !== 'undefined') {
-    const controller = new AbortController();
-    fetchOpts.signal = controller.signal;
-    timeoutId = setTimeout(() => controller.abort(), Number(options.timeoutMs));
-  } else if (options.signal) {
-    fetchOpts.signal = options.signal;
-  }
 
-  const sanitizeHeadersForLog = (input) => {
-    const out = Object.assign({}, input || {});
-    Object.keys(out).forEach((key) => {
-      if (String(key).toLowerCase() === 'authorization') out[key] = '[redacted]';
-    });
-    return out;
-  };
+  if (options.cache) fetchOpts.cache = options.cache;
 
   // GET 参数拼接
   if (method === 'GET' && options.data && Object.keys(options.data).length) {
-    const qs = new URLSearchParams(options.data).toString();
-    url += (path.includes('?') ? '&' : '?') + qs;
+    const qs = new URLSearchParams(Object.entries(options.data).filter(([, value]) => value != null)).toString();
+    if (qs) url += (path.includes('?') ? '&' : '?') + qs;
   } else if (options.data) {
     // FormData 交给浏览器补 multipart boundary；其他请求默认发送 JSON。
     fetchOpts.body = isFormData ? options.data : JSON.stringify(options.data);
   }
 
-  // Log outgoing request body when enabled (don't log sensitive tokens)
-  if (LOG_REQUESTS && method !== 'GET') {
-    try {
-      const isForm = (typeof FormData !== 'undefined') && (options.data instanceof FormData);
-      let bodyPreview = null;
-      if (isForm) {
-        // collect fields (do not include full file blobs)
-        const obj = {};
-        for (const pair of options.data.entries()) {
-          const k = pair[0];
-          const v = pair[1];
-          if (v && typeof v === 'object' && v instanceof File) {
-            obj[k] = { filename: v.name, size: v.size, type: v.type };
-          } else {
-            obj[k] = String(v).slice(0, 1024);
-          }
-        }
-        bodyPreview = obj;
-      } else if (fetchOpts.body) {
-        try { bodyPreview = JSON.parse(fetchOpts.body); } catch (e) { bodyPreview = String(fetchOpts.body).slice(0, 2000); }
-      }
-      const entry = { time: Date.now(), method, url, headers: sanitizeHeadersForLog(headers), body: bodyPreview };
-      // don't await push to avoid blocking
-      pushRequestLog(entry);
-      // also print a compact debug line
-       
-      console.debug('[request] OUT', method, url, bodyPreview);
-    } catch (e) {
-      // ignore logging errors
-    }
-  }
-
-  let res;
+  const deadline = requestDeadline(options.signal, options.timeoutMs);
+  const { signal } = deadline;
+  if (signal) fetchOpts.signal = signal;
+  let status;
+  const checkAccount = () => {
+    if (token) assertCurrentSession(token);
+  };
   try {
-    res = await fetch(url, fetchOpts);
+    let res = await fetch(url, fetchOpts);
+    status = res.status;
+    checkAccount();
     // Only explicitly opted-in status reads can be replayed, never writes or streams.
     if (options.retryGateway === true && method === 'GET' && !options.readResponse
       && GATEWAY_STATUSES.has(res.status)) {
       await res.body?.cancel();
-      await waitForGatewayRetry(fetchOpts.signal);
+      await waitForGatewayRetry(signal);
+      checkAccount();
       res = await fetch(url, fetchOpts);
+      status = res.status;
+      checkAccount();
     }
+    const result = await readResponse(res, options.readResponse);
+    checkAccount();
+    return result;
   } catch (err) {
-    if (err && err.name === 'AbortError') {
-      const timeoutErr = new Error('请求超时，请稍后重试');
-      timeoutErr.status = 408;
-      timeoutErr.cause = err;
-      throw timeoutErr;
-    }
-    throw err;
+    checkAccount();
+    throw deadline.error(err);
   } finally {
-    if (timeoutId) clearTimeout(timeoutId);
+    deadline.close();
+    if (trace && (!token || token === getToken())) {
+      const resource = /^\/api\/(photos|projects|upload|users|news|workspaces|folders|video-projects)(?:[/?]|$)/.exec(path)?.[1] || 'api';
+      const log = Array.isArray(window.__MAMAGE_POST_LOGS) ? window.__MAMAGE_POST_LOGS : [];
+      log.unshift({ time: started, method, resource, status, durationMs: Date.now() - started });
+      window.__MAMAGE_POST_LOGS = log.slice(0, 200);
+    }
   }
+}
+
+async function readResponse(res, reader) {
   if (!res.ok) {
     const text = await res.text();
-    let detail = '';
-    try {
-      const parsed = text ? JSON.parse(text) : null;
-      const message = parsed && (parsed.message || parsed.error);
-      if (typeof message === 'string' && !/<[^>]*>|<!doctype/i.test(message)) detail = message.trim().slice(0, 300);
-    } catch (e) {
-      // Proxy HTML and infrastructure diagnostics belong in the body, not the UI.
-    }
+    const body = readErrorBody({ body: text });
     const fallback = GATEWAY_STATUSES.has(res.status) ? '服务暂时不可用，请稍后重试'
       : res.status === 401 ? '登录已过期，请重新登录'
         : res.status === 403 ? '没有操作权限'
           : res.status === 404 ? '请求的内容不存在'
             : res.status === 429 ? '请求过于频繁，请稍后重试'
               : `请求失败（${res.status}），请稍后重试`;
-    const err = new Error(detail || fallback);
+    const err = new Error(serverMessage(body) || fallback);
     err.status = res.status;
     err.body = text;
+    err.details = body;
     throw err;
   }
 
   const ct = res.headers.get('content-type') || '';
-  if (typeof options.readResponse === 'function') return options.readResponse(res);
+  if (typeof reader === 'function') return reader(res);
   if (ct.includes('application/json')) return rewriteMediaUrlsDeep(await res.json());
   return res.text();
 }
@@ -218,4 +166,4 @@ function resolveAssetUrl(src) {
 
 // rewriteMediaUrlsDeep 导出给"不走 request() 封装的裸 fetch"用（分享页 App 加载器/拍照找我等），
 // 否则内网入口打开时这些响应里的媒体地址不会被改写、仍绕公网隧道
-export { BASE_URL, ABSOLUTE_API_BASE, request, resolveAssetUrl, rewriteMediaUrlsDeep };
+export { BASE_URL, ABSOLUTE_API_BASE, apiUrl, request, resolveAssetUrl, rewriteMediaUrlsDeep };

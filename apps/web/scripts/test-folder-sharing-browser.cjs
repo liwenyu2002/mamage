@@ -52,6 +52,8 @@ const artifacts = process.env.MAMAGE_FOLDER_SHARE_QA_DIR;
         const originalPreferences = { pins: ['group:root','album:76'], recentItems: [], colors: {}, dismissed: [] };
         let groups = originalGroups, preferences = originalPreferences, workspaceRevision = 1, userRevision = 1, sharedActive = true;
         let created = false, sharingVisible = true, desktopReads = 0, statusReads = 0;
+        let failShareListRefresh = false;
+        const exerciseCopyFallback = style === 'glass' && width === 1440;
         const sentStatus = {direction:'sent',targetUnitNames:['接收部门','另一个名称比较长的部门'],public:true};
         await context.route('**/api/**', async route => {
           const req = route.request(), url = new URL(req.url()), p = url.pathname;
@@ -64,9 +66,16 @@ const artifacts = process.env.MAMAGE_FOLDER_SHARE_QA_DIR;
             if (body.preferences) { assert.equal(body.userRevision, userRevision++); preferences = body.preferences; }
             return route.fulfill({ json: { workspaceRevision, userRevision } });
           }
+          if (p === '/api/faces/find-me/share') {
+            const fields = await new Response(req.postDataBuffer(), {headers: {'Content-Type': req.headers()['content-type']}}).formData();
+            assert.equal(fields.get('projectId'), '76');
+            assert.equal(fields.get('shareCode'), 'folder-public');
+            assert.equal(req.headers().authorization, undefined);
+            return route.fulfill({json: {matches: [{photoId: photo.id, title: '本册结果', thumbUrl: photo.thumbUrl}]}});
+          }
           if (req.method() === 'POST') {
             posts.push({ p, body:req.postDataJSON() });
-            if (p === '/api/folder-shares') { created = true; return route.fulfill({ json:{ id:10, code:'folder-public' } }); }
+            if (p === '/api/folder-shares') { created = true; failShareListRefresh = exerciseCopyFallback && req.postDataJSON().mode === 'public'; return route.fulfill({ json:{ id:10, code:'folder-public' } }); }
             if (p === '/api/folder-shares/10/revoke') { created = false; return route.fulfill({ json:{ success:true } }); }
             if (p === '/api/share') {
               const authenticated = req.headers().authorization === 'Bearer isolated-folder-sharing-fixture';
@@ -76,6 +85,10 @@ const artifacts = process.env.MAMAGE_FOLDER_SHARE_QA_DIR;
             unexpected.push(p); return route.abort();
           }
           if (!['GET','HEAD','OPTIONS'].includes(req.method())) { unexpected.push(p); return route.abort(); }
+          if (p === '/api/share/mine' && failShareListRefresh) {
+            failShareListRefresh = false;
+            return route.fulfill({ status: 403, json: { error: 'SHARE_LIST_UNAVAILABLE' } });
+          }
           let data = {};
           if (p === '/api/users/me') data = { id:7, role:'admin', name:'验收', activeUnitId:1, metadataEditScope:'unit', permissions:['projects.view','photos.view','projects.update','upload.photo','photos.edit','photos.zip'] };
           else if (p === '/api/workspaces') data = { enabled:true, activeUnitId:1, units:[{id:1,name:'测试部门',role:'manager'}], shareTargets:[{id:1,name:'测试部门'},{id:2,name:'接收部门'}] };
@@ -296,6 +309,16 @@ const artifacts = process.env.MAMAGE_FOLDER_SHARE_QA_DIR;
           const card=page.locator('.acp-collection[aria-label="测试共享文件夹"]');await card.waitFor();
           await card.locator('.acp-fan-stage').hover({position:{x:80,y:30}});
           await page.waitForFunction(()=>document.querySelector('.acp-collection[aria-label="测试共享文件夹"]')?.classList.contains('is-expanded'));
+          if (width === 1440) {
+            await card.locator('.acp-collection-tools').evaluate(async el => {
+              for (const motion of el.getAnimations()) await motion.finished;
+            });
+            const stage = await card.locator('.acp-fan-stage').boundingBox();
+            const more = await card.locator('.acp-collection-more').boundingBox();
+            await page.mouse.move(stage.x + stage.width * .875, stage.y + 25);
+            await page.mouse.move(more.x + more.width / 2, more.y + more.height / 2, { steps: 20 });
+            assert.ok(await card.evaluate(el => el.classList.contains('is-expanded')), 'Preview stays open on the way to More');
+          }
           const label=card.locator('.acp-collection-label');await label.hover();
           await page.waitForFunction(()=>!document.querySelector('.acp-collection[aria-label="测试共享文件夹"]')?.classList.contains('is-expanded'));
           // Click in place, without moving to a distant blank area or chasing a moving caption.
@@ -360,7 +383,19 @@ const artifacts = process.env.MAMAGE_FOLDER_SHARE_QA_DIR;
         assert.equal(await expiryList.getByRole('option',{name:'永久',exact:true}).count(),0);
         await page.keyboard.press('Escape');
         const publicAction = dialog.locator('.mamage-modal-footer').getByRole('button',{name:'创建外链',exact:true});
+        if (exerciseCopyFallback) await page.evaluate(() => {
+          Object.defineProperty(navigator, 'clipboard', { configurable: true, value: undefined });
+          document.execCommand = () => false;
+        });
         await publicAction.click();
+        if (exerciseCopyFallback) {
+          const link = page.getByRole('textbox', { name: '分享链接', exact: true });
+          await link.waitFor({ timeout: 3500 });
+          assert.equal(await link.inputValue(), base + '/share/folder-public');
+          await page.getByRole('button', { name: '完成', exact: true }).click();
+          await page.getByText('分享已保存，记录列表未能刷新', { exact: true }).waitFor();
+          assert.equal(posts.filter(post => post.p === '/api/folder-shares' && post.body.mode === 'public').length, 1);
+        }
         await page.waitForFunction(()=>document.querySelector('.workspace-dialog .mamage-modal-footer .mamage-button-primary')?.disabled === false);
         assert.ok(posts.some(post=>post.p==='/api/folder-shares'&&post.body.mode==='public'&&post.body.folderId==='root'));
         if(artifacts)await page.screenshot({path:path.join(artifacts,`sharing-${style}-${width}.png`)});
@@ -389,7 +424,7 @@ const artifacts = process.env.MAMAGE_FOLDER_SHARE_QA_DIR;
         else await page.locator('.shared-folder-row').filter({hasText:'子文件夹'}).click();
         assert.ok((await page.getByRole('region',{name:'共享文件夹内容'}).innerText()).includes('子层相册'));
         if (style === 'glass' && width === 1440) {
-          await page.evaluate(photos => localStorage.setItem('photo-transfer-selection', JSON.stringify(photos)), [photo]);
+          await page.evaluate(photos => localStorage.setItem('photo-transfer-selection:7', JSON.stringify(photos)), [photo]);
           await page.goto(base + '/?projectId=76');
           await page.getByTitle('中转站', { exact:true }).click();
           await page.getByTitle('分享中转站', { exact:true }).click();
@@ -405,6 +440,14 @@ const artifacts = process.env.MAMAGE_FOLDER_SHARE_QA_DIR;
         await page.goto(base+'/share/folder-public');await page.getByRole('region',{name:'共享文件夹内容'}).waitFor();
         await page.locator('.project-card__open').first().click();await page.getByRole('heading',{name:'公开相册',exact:true}).waitFor();
         assert.equal(await page.locator('.share-photo').count(),1);
+        await page.getByRole('button', {name: '拍照找我'}).click();
+        const search = page.getByRole('dialog', {name: '拍照找我'});
+        await search.locator('input[type=file]:not([capture])').setInputFiles({name: 'fixture.jpg', mimeType: 'image/jpeg', buffer: image});
+        await search.getByRole('button', {name: '开始找我'}).click();
+        await search.getByRole('button', {name: '本册结果'}).click();
+        const viewer = page.getByRole('dialog', {name: '照片查看器'});
+        await viewer.getByText('1 / 1 · 找我结果').waitFor();
+        await viewer.getByRole('button', {name: '关闭', exact: true}).click();
         assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1),'No mobile overflow');
         assert.deepEqual(errors,[]);assert.deepEqual(unexpected,[]);
         cases.push({style,width,parentCardSharing:true,folderModes:4,sharedStatus:true,unsharedHidden:true,liveFolderBrowse:true,publicFolderBrowse:true,captionClosesFan:style==='glass',cardStatus:true,pinnedCardStatus:true,batchRefresh:true,noStatusPersistence:true,nativeFolderPlacements:true});

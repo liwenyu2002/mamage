@@ -1,3 +1,5 @@
+import { isMediaResponse } from './downloadResponse.js';
+
 export function createMediaDownloader({ getDirectUrl, getFallbackUrl, fetchFile = (...args) => fetch(...args),
   getDocument = () => document, getOrigin = () => window.location.origin, probeTimeoutMs = 5000 }) {
   async function probeAttachment(url, simple = false) {
@@ -9,9 +11,8 @@ export function createMediaDownloader({ getDirectUrl, getFallbackUrl, fetchFile 
       if (!['http:', 'https:'].includes(parsed.protocol)) return { ok: false };
       // A bounded Range GET validates the actual signed GET, without buffering a video or sending our bearer token.
       response = await fetchFile(parsed.href, { headers: simple ? {} : { Range: 'bytes=0-0' }, credentials: 'omit', cache: 'no-store', signal: controller.signal });
-      const ok = response.ok && [200, 206].includes(response.status)
-        && /^attachment\s*(?:;|$)/i.test(response.headers.get('content-disposition') || '')
-        && !/(?:xml|html|json)/i.test(response.headers.get('content-type') || '');
+      const ok = isMediaResponse(response, true)
+        && /^attachment\s*(?:;|$)/i.test(response.headers.get('content-disposition') || '');
       return { ok, retryable: !ok };
     } catch (_) { return { ok: false, retryable: !controller.signal.aborted, network: !controller.signal.aborted }; }
     finally {

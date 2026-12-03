@@ -1,3 +1,5 @@
+const { cleanText, compactTranscriptSegments } = require('../../lib/editor_shared/videoEvidence.mjs');
+const { clamp } = require('../../lib/editor_shared/videoTimeline.mjs');
 const { OpenAI } = require('openai');
 const { callOllamaGenerate, parseVisionResponse } = require('../ai_for_tags/ai_for_tags');
 
@@ -12,16 +14,6 @@ function totalSemanticMinimumLength(duration) {
   if (seconds >= 10) return 380;
   if (seconds >= 4) return 240;
   return 120;
-}
-
-function clamp(value, min, max) {
-  const number = Number(value);
-  if (!Number.isFinite(number)) return min;
-  return Math.max(min, Math.min(max, number));
-}
-
-function cleanText(value, max = 240) {
-  return String(value || '').replace(/\s+/g, ' ').trim().slice(0, max);
 }
 
 function cleanSentence(value, max = 240) {
@@ -362,21 +354,6 @@ async function analyzeGlobalEvidenceBoard(evidenceJpeg, context = {}) {
     console.warn(`[video-semantic] global evidence ${primary} failed, fallback to ${fallback}:`, error && error.message ? error.message : error);
     return analyzeGlobalEvidenceWithProvider(fallback, evidenceJpeg, context);
   }
-}
-
-function compactTranscriptSegments(transcript, limit = 80) {
-  const source = Array.isArray(transcript && transcript.segments) ? transcript.segments : [];
-  const normalized = source.map((item) => ({
-    start: Number(item && item.start) || 0,
-    end: Number(item && item.end) || Number(item && item.start) || 0,
-    text: cleanText(item && item.text, 220),
-  })).filter((item) => item.text);
-  if (normalized.length <= limit) return normalized;
-  const indexes = new Set();
-  for (let index = 0; index < limit; index += 1) {
-    indexes.add(Math.round((index / Math.max(1, limit - 1)) * (normalized.length - 1)));
-  }
-  return Array.from(indexes).sort((left, right) => left - right).map((index) => normalized[index]);
 }
 
 function transcriptHighlights(transcript, limit = 8) {

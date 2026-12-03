@@ -24,7 +24,7 @@ async function main() {
   };
   try {
     assert(LEGACY_PREDICATE.includes("'$.clusterMatchMargin'"));
-    assert(LEGACY_PREDICATE.includes("sample_kind IN ('explicit', 'group')"));
+    assert(LEGACY_PREDICATE.includes("sample_kind IN ('explicit', 'group', 'inherited')"));
     assert.deepEqual(await quarantineLegacyFaces(pool), { dryRun: true, faces: 1, photos: 1 });
     assert.equal(writes.length, 0);
     const result = await quarantineLegacyFaces(pool, { apply: true, backupDir: path.join(directory, 'success') });

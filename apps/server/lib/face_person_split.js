@@ -1,29 +1,11 @@
 // 人物拆分核心：用户标出「系统认错人」的种子脸后，用 embedding 把该人物
 // 名下所有脸重新二分——贴近种子脸的跟着搬去新人物，贴近其余脸的留下。
 // 与自动归类共享质心/近期样本评分；拆分建议排除待判脸自身，分差不足时交给人工确认。
-const { normalize: normalizeVector, cosine } = require('./face_feedback');
+const { envNum } = require('./face_settings');
+const { parseStoredJson, normalize: normalizeVector, cosine } = require('./face_feedback');
 const { scoreIdentityProfile } = require('./face_matching');
 const DEFAULT_RECENT_VECS = 5;
 const DEFAULT_ASSIGN_MARGIN = 0.03;
-
-function envNum(name, fallback) {
-  const raw = process.env[name];
-  if (raw === undefined || raw === null || String(raw).trim() === '') return fallback;
-  const n = Number(raw);
-  return Number.isFinite(n) ? n : fallback;
-}
-
-function parseJsonMaybe(v) {
-  if (v === null || v === undefined) return null;
-  if (Array.isArray(v)) return v;
-  if (Buffer.isBuffer(v)) {
-    try { return JSON.parse(v.toString('utf8')); } catch (e) { return null; }
-  }
-  if (typeof v === 'string') {
-    try { return JSON.parse(v); } catch (e) { return null; }
-  }
-  return null;
-}
 
 function faceVector(faceRow) {
   return normalizeVector(faceRow.normalized_embedding) || normalizeVector(faceRow.embedding);
@@ -136,7 +118,7 @@ module.exports = {
   DEFAULT_ASSIGN_MARGIN,
   splitFacesBySeeds,
   faceVector,
-  parseJsonMaybe,
+  parseJsonMaybe: parseStoredJson,
   normalizeVector,
   cosine,
 };

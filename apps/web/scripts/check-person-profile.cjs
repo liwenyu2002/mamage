@@ -4,16 +4,19 @@ const path = require('node:path');
 const http = require('node:http');
 const { chromium } = require(process.env.PLAYWRIGHT_MODULE || 'playwright');
 const root = process.env.MAMAGE_TEST_DIST || path.resolve(__dirname, '../dist');
-const photos = Array.from({ length: 246 }, (_, i) => ({ id: String(1000 - i), photoId: String(1000 - i), projectId: 9, projectName: 'Test album',
+const photos = Array.from({ length: 246 }, (_, i) => ({ id: String(1000 - i), photoId: String(1000 - i), projectId: 9, projectName: 'Test album', canEdit:true, editRevision:'fixture-revision',
   url: `https://profiles.test/${i}.svg`, thumbUrl: `https://profiles.test/${i}.svg`, title: `Photo ${i}`, width: 1600, height: 1000 }));
 const avatar = color => `data:image/svg+xml,${encodeURIComponent(`<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256"><rect width="256" height="256" fill="${color}"/></svg>`)}`;
 const avatarA = avatar('#c86666'), avatarB = avatar('#6699cc');
 let releaseAvatar;
 const avatarGate = new Promise(resolve => { releaseAvatar = resolve; });
 let releaseProfile, profileGate, holdProfile = false;
-let deny = false, failNextPage = true, failAvatar = false, structuredConflict = false;
-const profileRequests = [], pageRequests = [];
-const nameSearches = [], writes = [];
+let failReferencePage = true, deny = false, failNextPage = true, failAvatar = false, structuredConflict = false;
+let releaseFaces, facesStarted;
+const facesGate = new Promise(resolve => { releaseFaces = resolve; });
+const sawFaces = new Promise(resolve => { facesStarted = resolve; });
+const profileRequests = [], pageRequests = [], faceReads = [];
+const nameSearches = [], writes = [], profileEdits = [], bindings = [], merges = [];
 const server = http.createServer((req, res) => {
   const file = path.join(root, new URL(req.url, 'http://localhost').pathname);
   const target = fs.existsSync(file) && fs.statSync(file).isFile() ? file : path.join(root, 'index.html');
@@ -31,18 +34,45 @@ async function main() {
     await page.route('**/api/**', async route => {
       const request = route.request(), url = new URL(request.url()), endpoint = url.pathname;
       let status = 200, body = {};
-      if (endpoint === '/api/users/me') body = { id: 999, name: 'UI test', role: 'superadmin', permissions: ['photos.view', 'photos.update', 'faces.label', 'faces.merge', 'projects.update'] };
+      if (endpoint === '/api/users/me') body = { id: 999, name: 'UI test', role: 'superadmin', metadataEditScope:'organization', permissions: ['photos.view', 'photos.edit', 'photos.update', 'faces.label', 'faces.merge', 'projects.update'] };
       else if (endpoint === '/api/workspaces') body = { enabled: false, units: [] };
+      else if (endpoint === '/api/faces/103/person') body = {face:{id:103, faceNo:3, personId:null, label:'人脸#3', reviewReason:'前两位候选得分接近'}, relatedPhotos:[]};
+      else if (endpoint === '/api/faces/label') {
+        const change = request.postDataJSON(); bindings.push(change);
+        if (!change.personId) { status=409; body = {error:'AMBIGUOUS_PERSON_NAME', message:'找到多份同名人物档案，请先核对要关联的人物。',
+          candidates:[{personId:'3', name:'刘恒', employeeNo:'E3', department:'宣传部'},{personId:'4', name:'刘恒', employeeNo:'E4', department:'体育部'}]}; }
+        else body = {person:{personId:'4', name:'刘恒'}, relatedPhotos:[]};
+      }
       else if (endpoint === '/api/persons/1' && request.method() === 'PATCH') {
         writes.push(request.postDataJSON()); status = 409;
         body = { error: 'person name already exists', ...(structuredConflict ? { message: '该姓名已被其他有效人物使用，请先核对。', existingPersonId: '3' } : {}) };
+      } else if (endpoint === '/api/persons/4' && request.method() === 'PATCH') {
+        profileEdits.push(request.postDataJSON());
+        body = {person: {personId:'4', name:'刘恒', employeeNo:'E4', department:'体育部', ...request.postDataJSON()}};
+      } else if (endpoint === '/api/persons/merge') {
+        merges.push(request.postDataJSON()); status = 409; body = {error:'请返回核对'};
       } else if (endpoint === '/api/persons') {
         nameSearches.push(url.searchParams.get('q'));
-        body = { list: [{ personId: '3', name: '刘恒', faceCount: 4 }], hasMore: false };
-      } else if (/\/persons\/[13]\/faces$/.test(endpoint)) body = { faces: [{ faceId: '301', avatarDataUrl: avatarB }], total: 4 };
+        body = { list: [{ personId: '3', name: '刘恒', employeeNo: 'E3', department:'宣传部', faceCount: 4 },
+          { personId: '4', name: '刘恒', employeeNo: 'E4', department:'体育部', faceCount: 3 }], hasMore: false };
+      } else if (/\/persons\/[134]\/faces$/.test(endpoint)) {
+        assert.equal(url.searchParams.get('pageSize'), '4'); assert.equal(url.searchParams.get('compact'), '1');
+        const id = endpoint.split('/')[3];
+        assert.equal(url.searchParams.get('order'), 'albums');
+        const more = url.searchParams.get('page') === '2';
+        if (id === '4' && more && failReferencePage) {
+          failReferencePage = false; status = 503; body = {error:'第二页暂不可用'};
+        } else {
+          body = { faces: [{ faceId: id + (more ? '02' : '01'), avatarDataUrl: avatarB, projectName: more ? '秋季交流会' : '新生讲座' }],
+            total: id === '4' ? 2 : 1, hasMore: id === '4' && !more };
+        }
+      }
       else if (endpoint === '/api/projects/9') body = { id: 9, projectName: 'Test album', images: [photos[0]], photos: [photos[0]], photoCount: 1, timelineSections: [] };
       else if (endpoint === '/api/photos/1000') body = photos[0];
-      else if (endpoint === '/api/photos/1000/faces') body = { faces: [101, 102].map((id, i) => ({ id, faceId: id, personId: i + 1, personName: i ? 'Person B' : 'Person A', photoId: 1000, faceNo: i + 1, left: .2 + i * .3, top: .25, width: .12, height: .25, unit: 'ratio', imageWidth: 1600, imageHeight: 1000 })) };
+      else if (endpoint === '/api/photos/1000/faces') {
+        faceReads.push(request.url()); facesStarted(); await facesGate;
+        assert.equal(url.searchParams.get('compact'), '1');
+        body = { faces: [101, 102, 103].map((id, i) => ({ id, faceId: id, personId: i === 2 ? 33 : i + 1, personName: ['Person A', 'Person B', '过期的缓存姓名'][i], photoId: 1000, faceNo: i + 1, left: .2 + i * .3, top: .25, width: .12, height: .25, unit: 'ratio', imageWidth: 1600, imageHeight: 1000 })) }; }
       else if (/\/faces\/(101|102)\/person$/.test(endpoint)) {
         profileRequests.push(request.url());
         const second = endpoint.includes('/102/');
@@ -71,6 +101,13 @@ async function main() {
     });
     await page.goto(`http://127.0.0.1:${server.address().port}/?projectId=9&photoId=1000`, { waitUntil: 'domcontentloaded' });
     await page.getByRole('button', { name: '人脸框', exact: true }).click();
+    await sawFaces;
+    await page.getByRole('button', {name:'调色',exact:true}).click();
+    await page.getByRole('region', {name:'照片调色'}).waitFor();
+    await page.waitForTimeout(75);
+    releaseFaces();
+    assert.equal(faceReads.length,1,'The tone editor and visible overlay must share the pending face request');
+    await page.getByRole('button', {name:'关闭调色',exact:true}).click();
     const faceA = page.locator('.viewer-face-box').filter({ hasText: 'Person A' });
     const faceB = page.locator('.viewer-face-box').filter({ hasText: 'Person B' });
     await faceA.waitFor(); const faceBox = await faceA.boundingBox();
@@ -124,13 +161,95 @@ async function main() {
       assert.equal(writes.length, modern ? 2 : 1, 'Conflicts must not automatically merge or retry writes');
       assert(await panel.evaluate(node => node.scrollWidth <= node.clientWidth + 1), 'Mobile conflict actions must not overflow');
       if (modern) await page.screenshot({ path: '/tmp/mamage-person-name-conflict-mobile.png', fullPage: true });
+      if (modern) {
+        const first = panel.getByRole('button', {name: /刘恒.*#3/});
+        const second = panel.getByRole('button', {name: /刘恒.*#4/});
+        await first.click();
+        const left = panel.locator('.person-profile-editor').first(), right = panel.locator('.person-profile-editor').last();
+        await left.getByRole('button', {name: /^资料/}).click();
+        assert.equal(await left.getByRole('textbox', {name: '姓名'}).inputValue(), 'Person A');
+        await left.getByRole('button', {name:'取消'}).click();
+        await right.getByRole('button', {name: /^资料/}).click();
+        await right.getByRole('textbox', {name:'职位/身份'}).fill('甲档案的草稿');
+        await second.click();
+        assert.equal(await right.locator('input').count(), 0, 'Switching the selected person closes its previous draft');
+        await right.getByRole('button', {name: /^资料/}).click();
+        assert.equal(await right.getByRole('textbox', {name:'学工号'}).inputValue(), 'E4');
+        assert.equal(await right.getByRole('textbox', {name:'职位/身份'}).inputValue(), '');
+        await right.getByRole('textbox', {name:'职位/身份'}).fill('指导老师');
+        await right.getByRole('button', {name:'保存资料'}).click();
+        await right.getByRole('button', {name: /^资料/}).waitFor();
+        assert.deepEqual(profileEdits, [{title:'指导老师'}]);
+        await right.getByRole('button', {name: /^资料/}).click();
+        assert.equal(await right.getByRole('textbox', {name:'职位/身份'}).inputValue(), '指导老师');
+        await right.getByRole('button', {name:'取消'}).click();
+        const refs = panel.locator('.person-reference-choice');
+        assert.equal(await refs.count(), 2);
+        assert.equal(await refs.first().getAttribute('aria-pressed'), 'false');
+        await panel.getByRole('button', {name:'下一步'}).click();
+        await panel.getByRole('button', {name:'确认合并'}).click();
+        await panel.locator('.person-merge-submit-error').waitFor();
+        assert.deepEqual(merges[0].referenceFaceIds, [], 'Displayed faces alone do not constitute explicit reviews');
+        await panel.getByRole('button', {name:'返回', exact:true}).click();
+        await refs.first().click();
+        const samples = panel.locator('.person-merge-sample').last();
+        await samples.getByRole('button', {name:'更多人脸'}).click();
+        await samples.getByRole('alert').waitFor();
+        assert.equal(await refs.first().getAttribute('aria-pressed'), 'true');
+        await samples.getByRole('button', {name:'重试'}).click();
+        const older = samples.getByRole('button', {name:/用作人工参考照，秋季交流会/});
+        await older.click();
+        assert.equal(await refs.count(), 3);
+        const referenceDir = path.resolve(__dirname,'../../../.local/person-profile-qa');
+        fs.mkdirSync(referenceDir,{recursive:true});
+        await panel.getByRole('region',{name:'合并人物'}).screenshot({path:path.join(referenceDir,'explicit-reference-mobile.png'),animations:'disabled'});
+        await panel.getByRole('button', {name:'下一步'}).click();
+        await panel.getByText('已点选 2 张人工参考照。').waitFor();
+        await panel.getByRole('button', {name:'确认合并'}).click();
+        await panel.locator('.person-merge-submit-error').waitFor();
+        assert.deepEqual(merges[1].referenceFaceIds, ['101','402']);
+        assert.equal(merges[1].referenceSelection, 'manual');
+        await panel.getByRole('button', {name:'返回', exact:true}).click();
+      }
       await panel.getByRole('button', { name: '取消', exact: true }).click();
     }
-    await panel.getByRole('button', { name: '关闭', exact: true }).click(); deny = true;
+    await panel.getByRole('button', { name: '关闭', exact: true }).click();
+    await page.locator('.viewer-face-box').nth(2).click();
+    await panel.getByText('待核对 · 前两位候选得分接近').waitFor();
+    assert.equal(await panel.getByPlaceholder('输入姓名并绑定到该人脸').inputValue(), '');
+    assert.equal(await panel.getByRole('button', {name:'合并人物'}).count(), 0);
+    const reasonDir = path.resolve(__dirname, '../../../.local/person-profile-qa');
+    fs.mkdirSync(reasonDir, {recursive:true});
+    await panel.screenshot({path:path.join(reasonDir,'unassigned-review-mobile.png'), animations:'disabled'});
+    await panel.getByPlaceholder('输入姓名并绑定到该人脸').fill('刘恒');
+    await panel.getByRole('button', {name: '保存姓名'}).click();
+    const choices = panel.getByRole('region', {name: '选择同名人物'});
+    await choices.getByRole('button', {name: /刘恒.*体育部.*E4/}).click();
+    await choices.locator('.person-merge-faces img').first().waitFor();
+    const artifactDir = path.resolve(__dirname, '../../../.local/person-profile-qa');
+    fs.mkdirSync(artifactDir, {recursive: true});
+    assert.ok((await choices.boundingBox()).width > 255, 'Disambiguation should use the sheet width on a phone');
+    await choices.screenshot({path: path.join(artifactDir, 'same-name-selection-mobile.png'), animations:'disabled'});
+    assert.ok(await panel.evaluate(node => node.scrollWidth <= node.clientWidth + 1));
+    assert.deepEqual(bindings, [{faceId:'103', personName:'刘恒'}]);
+    await choices.getByRole('button', {name: '关联到所选人物'}).click();
+    await choices.waitFor({state:'detached'});
+    await panel.getByRole('button', {name:'关闭', exact:true}).click();
+    assert.deepEqual(bindings.at(-1), {faceId:'103',personId:'4'});
+    assert.match(await page.locator('.viewer-face-box').nth(2).innerText(), /刘恒/);
+    deny = true;
     const count = profileRequests.length; await faceA.click(); await panel.locator('.person-sheet-error').waitFor(); await page.waitForTimeout(100);
     assert.equal(profileRequests.length, count + 1, 'Permission errors must not retry every legacy route');
+    assert(await panel.getByRole('button', {name:'保存姓名'}).isDisabled());
+    assert.equal(await panel.getByText('暂无关联照片').count(), 0);
+    deny = false;
+    await panel.getByRole('button', {name:'重新读取'}).click();
+    await page.waitForFunction(() => document.querySelectorAll('.person-sheet-card').length === 24);
+    assert(await panel.getByRole('button', {name:'保存姓名'}).isDisabled(), 'An unchanged name should not submit an edit');
+    await panel.getByPlaceholder('输入人物姓名').fill('Person A 已核对');
+    assert(await panel.getByRole('button', {name:'保存姓名'}).isEnabled());
     assert.deepEqual(errors, []);
-    console.log(JSON.stringify({ productionApp: true, fixtureOnly: true, firstPage: 24, total: 246, independentAvatar: true, paginationRetry: true, staleAvatarIgnored: true, staleProfileIgnored: true, nameConflict: true, noAutomaticMerge: true, faceGeometryUnchanged: true, mobile: true, errors }));
-  } finally { releaseAvatar(); releaseProfile?.(); await browser.close(); await new Promise(resolve => server.close(resolve)); }
+    console.log(JSON.stringify({ productionApp: true, fixtureOnly: true, firstPage: 24, total: 246, independentAvatar: true, paginationRetry: true, staleAvatarIgnored: true, staleProfileIgnored: true, nameConflict: true, isolatedProfileDrafts: true, disambiguatedLabel: true, noAutomaticMerge: true, faceGeometryUnchanged: true, mobile: true, errors }));
+  } finally { releaseFaces(); releaseAvatar(); releaseProfile?.(); await browser.close(); await new Promise(resolve => server.close(resolve)); }
 }
 main().catch(error => { console.error(error); server.close(); process.exitCode = 1; });

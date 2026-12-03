@@ -40,7 +40,13 @@ async function main() {
       const context = await browser.newContext({ viewport: { width, height: 900 }, isMobile: mobile, hasTouch: mobile,
         reducedMotion: 'reduce', serviceWorkers: 'block' });
       const errors = [], unexpected = [], uploads = [], creates = [];
-      let timeline = false, releaseUploads = null, uploadGate = null;
+      const lostCreate = width === 390 && dark;
+      let timeline = false, releaseUploads = null, uploadGate = null, rejectNextFile = '';
+      const reassignMissing = width === 320 && dark;
+      const incompleteSections = width === 1440 || reassignMissing;
+      let canReadSections = false;
+      let lostReceipt = false, directParts = 0;
+      const completionSessions = [];
       const sections = [{ id: 21, name: 'Opening', sortOrder: 0 }, { id: 22, name: 'Closing', sortOrder: 1 }];
       let photos = [{ id: 11, projectId: 9001, unitId: 1, photographerId: 7, type: 'normal',
         url: '/api/image/fixture.png', thumbUrl: '/api/image/fixture.png', aiStatus: 'skipped' }];
@@ -48,6 +54,9 @@ async function main() {
       const album = () => ({ ...projects[0], images: photos, count: photos.length, timelineEnabled: timeline, timelineSections: timeline ? sections : [] });
       try {
         await context.addInitScript(dark => {
+          const revoke = URL.revokeObjectURL.bind(URL);
+          window.releasedPreviews = [];
+          URL.revokeObjectURL = url => { window.releasedPreviews.push(url); revoke(url); };
           localStorage.setItem('mamage_jwt_token', 'isolated-mobile-upload-fixture');
           localStorage.setItem('mamage-folder-style:v1:7', 'glass');
           localStorage.setItem('mamage-viewer-appearance', JSON.stringify({ dark, blur: 20 }));
@@ -59,15 +68,39 @@ async function main() {
           const send = json => route.fulfill({ json });
           if (p === '/api/projects' && req.method() === 'POST') {
             const body = req.postDataJSON(); creates.push(body);
+            if (lostCreate && creates.length > 1) {
+              assert.deepEqual(creates[1], creates[0], 'Retry sends the identical creation ID and album fields');
+              return send(projects.find(item => item.id === 9100));
+            }
             const project = { id: 9100, name: body.projectName, title: body.projectName, adminId: 7, unitId: 1, canEdit: true,
               timelineEnabled: body.timelineEnabled, timelineSections: (body.timelineSections || []).map((section, index) => ({ ...section, id: 201 + index })) };
-            projects.push(project); return send(project);
+            projects.push(project);
+            if (lostCreate) return route.fulfill({ status:200, contentType:'text/html', body:'<html>upstream unavailable</html>' });
+            return send(incompleteSections ? {...project, timelineSections:project.timelineSections.slice(0,1)} : project);
+          }
+          if (lostReceipt && p === '/api/upload/video/direct/init') return send({
+            sessionId:'fixture-session', transport:'proxy', partSize:5242880, partCount:1, partUploadUrlPath:'/api/upload/video/direct/fixture-part/{partNumber}',
+          });
+          if (lostReceipt && p === '/api/upload/video/direct/fixture-part/1') {
+            directParts++;
+            return send({etag:'fixture-etag'});
+          }
+          if (lostReceipt && p === '/api/upload/video/direct/complete') {
+            const {sessionId, parts} = req.postDataJSON();
+            completionSessions.push(sessionId);
+            assert.deepEqual(parts, [{partNumber:1, etag:'fixture-etag'}]);
+            if (completionSessions.length === 1) uploads.push({path:p, name:'fixture.mp4', projectId:'9100', timelineSectionId:'202'});
+            return route.fulfill({status:503, json:{error:'fixture lost receipt after commit'}});
           }
           if (/^\/api\/upload\/(photo|video)\/direct\/init$/.test(p)) return route.fulfill({ status: 409, json: { error: 'DIRECT_UPLOAD_UNAVAILABLE' } });
           if (['/api/upload/photo', '/api/upload/video'].includes(p) && req.method() === 'POST') {
             const form = await new Response(req.postDataBuffer(), { headers: { 'Content-Type': req.headers()['content-type'] } }).formData();
             const file = form.get('file');
             const fields = Object.fromEntries([...form.entries()].filter(([key]) => key !== 'file'));
+            if (file.name === rejectNextFile) {
+              rejectNextFile = '';
+              return route.fulfill({status:422,json:{error:'fixture rejection before storage'}});
+            }
             uploads.push({ path: p, name: file.name, ...fields });
             if (uploadGate) await uploadGate;
             const photo = { id: 100 + uploads.length, projectId: Number(fields.projectId), unitId: 1, photographerId: 7,
@@ -85,6 +118,7 @@ async function main() {
             preferences: { pins: [], colors: {}, recentItems: [] }, canOrganize: true, canDeleteFolders: true,
             scope: { userId: 7, organizationId: 2, unitId: 1 }, workspaceRevision: 1, userRevision: 1 });
           if (p === '/api/projects/9001') return send(album());
+          if (p === '/api/projects/9100' && incompleteSections && !canReadSections) return send({...projects.at(-1), timelineSections:projects.at(-1).timelineSections.slice(0,1)});
           if (p === '/api/projects/9100') return send({ ...projects.at(-1), photoCount: uploads.filter(item => item.projectId === '9100').length });
           if (p === '/api/projects/list') return send({ list: projects, total: projects.length, hasMore: false });
           if (p === '/api/photos') return send({ list: photos, total: photos.length, hasMore: false });
@@ -122,6 +156,20 @@ async function main() {
         const theme = await page.locator('html').getAttribute('data-glass-theme');
         if (dark) assert.equal(theme, 'dark'); else assert.ok(theme === null || theme === 'light');
         const add = modal.getByRole('button', { name: '添加照片或视频', exact: true });
+        if (width === 390 && !dark) {
+          await chooseFiles(add, [media[0]]);
+          const preview = await modal.locator('.cam-preview-media').getAttribute('src');
+          await page.evaluate(() => {
+            history.pushState(null, '', '/?projectId=9001');
+            window.dispatchEvent(new PopStateEvent('popstate'));
+          });
+          await page.getByRole('navigation', {name:'相册底部操作'}).waitFor();
+          assert.ok(await page.evaluate(url => window.releasedPreviews.includes(url), preview),
+            'Navigating away must release a staged blob without a full document reload');
+          await page.goBack();
+          await page.getByRole('button', {name:'新建相册或文件夹', exact:true}).click();
+          await modal.waitFor();
+        }
         if (mobile) {
           await noDropPresentation(modal);
           const bounds = await add.boundingBox(); assert.ok(bounds.height >= 44 && bounds.height <= 56, 'Mobile picker is a tap button, not a dropzone');
@@ -153,20 +201,76 @@ async function main() {
         await modal.getByPlaceholder('环节 2', { exact: true }).fill('Closing');
         await modal.locator('.cam-preview-section').first().selectOption('1');
         await modal.locator('.cam-preview-section').last().selectOption('2');
+        const firstSection = modal.getByPlaceholder('环节 1', {exact:true});
+        await firstSection.fill('');
+        if (width === 1440) {
+          await modal.getByRole('button', {name:'创建', exact:true}).click();
+          await page.getByText('请先为已分配媒体的环节填写名称', {exact:true}).waitFor();
+          assert.equal(creates.length, 0);
+          await firstSection.fill('Closing');
+          await modal.getByRole('button', {name:'创建', exact:true}).click();
+          await page.getByText('环节名称重复，请改名后再创建', {exact:true}).waitFor();
+          assert.equal(creates.length, 0);
+        }
+        await firstSection.fill('Opening');
+        assert.equal(await modal.locator('.cam-upload-group').filter({has:page.getByText('Opening',{exact:true}).and(page.locator('.cam-upload-group-title > span'))}).locator('.cam-preview-item').count(), 1,
+          'Editing a section name must retain its selected photos');
         await modal.getByRole('button', { name: '移除媒体' }).last().click();
         const closing = modal.locator('.cam-upload-group').filter({ has: page.locator('.cam-upload-group-title', { hasText: 'Closing' }) });
         await chooseFiles(closing.getByRole('button', { name: '添加', exact: true }), [media[1]]);
         assert.equal(await modal.locator('.cam-preview-item').count(), 2);
         if (mobile) await noDropPresentation(modal);
         await page.screenshot({ path: path.join(output, `create-staged-${label}.png`) });
+        const retryCreated = width === 390 && !dark;
+        if (retryCreated) rejectNextFile = 'fixture.mp4';
+        lostReceipt = width === 320 && !dark;
         uploadGate = new Promise(resolve => { releaseUploads = resolve; });
         await modal.getByRole('button', { name: '创建', exact: true }).click();
+        if (lostCreate) {
+          await page.getByText('尚未收到建册确认，可以重试本次创建', {exact:true}).waitFor();
+          assert.equal(uploads.length, 0);
+          assert.match(creates[0].clientRequestId, /^[a-zA-Z0-9_-]{16,64}$/);
+          await modal.getByRole('button', { name:'创建', exact:true }).click();
+        }
+        if (incompleteSections) {
+          const recovery = page.getByRole('dialog', {name:'相册已创建'});
+          await recovery.getByRole('alert').filter({hasText:'尚未确认媒体对应的环节'}).waitFor();
+          assert.equal(creates.length, 1); assert.equal(uploads.length, 0);
+          if (reassignMissing) {
+            await recovery.getByRole('button', {name:'将「Closing」的 1 个文件放入未归类', exact:true}).click();
+            await recovery.getByRole('status').filter({hasText:'已保留 2 个待上传文件'}).waitFor();
+          } else canReadSections = true;
+          await recovery.getByRole('button', {name:'重试 2 个文件', exact:true}).click();
+        }
         for (let i = 0; i < 150 && !uploads.length; i++) await page.waitForTimeout(50);
-        assert.ok(uploads.length > 0); assert.ok(await modal.getByRole('button', { name: /创建/ }).last().isDisabled());
+        assert.ok(uploads.length > 0); assert.ok(await (incompleteSections ? page.getByRole('dialog', {name:'相册已创建'}).getByRole('button', {name:/重试/}) : modal.getByRole('button', { name: /创建/ }).last()).isDisabled());
         releaseUploads(); uploadGate = null; releaseUploads = null;
+        if (retryCreated) {
+          const recovery = page.getByRole('dialog', {name:'相册已创建'});
+          await recovery.waitFor();
+          assert.equal(creates.length, 1);
+          assert.equal(uploads.length, 1);
+          assert.ok(await recovery.getByText('fixture.mp4', {exact:true}).first().isVisible());
+          await recovery.getByRole('button', {name:'重试 1 个文件', exact:true}).click();
+          await recovery.waitFor({state:'detached'});
+        }
+        if (lostReceipt) {
+          const recovery = page.getByRole('dialog', {name:'相册已创建'});
+          await recovery.getByRole('link', {name:/打开相册核对/}).waitFor();
+          assert.equal(await recovery.getByRole('link', {name:/打开相册核对/}).getAttribute('href'), '/?projectId=9100');
+          assert.equal(await recovery.getByRole('button', {name:/重试/}).count(), 0);
+          assert.ok(await recovery.getByRole('status').getByText('fixture.mp4').isVisible());
+          assert.deepEqual(completionSessions, ['fixture-session','fixture-session']);
+          assert.equal(directParts, 1);
+          await recovery.getByRole('button', {name:'完成', exact:true}).click();
+          await recovery.waitFor({state:'detached'});
+          lostReceipt = false;
+        }
+        if (incompleteSections) await page.getByRole('dialog', {name:'相册已创建'}).waitFor({state:'detached'});
         await modal.waitFor({ state: 'detached' });
-        assert.equal(creates.length, 1);
-        assert.deepEqual(uploads.map(item => [item.name, item.projectId, item.timelineSectionId]), [['fixture.png', '9100', '201'], ['fixture.mp4', '9100', '202']]);
+        assert.equal(creates.length, lostCreate ? 2 : 1);
+        assert.equal(projects.filter(item => item.id === 9100).length, 1);
+        assert.deepEqual(uploads.map(item => [item.name, item.projectId, item.timelineSectionId]), [['fixture.png', '9100', '201'], ['fixture.mp4', '9100', reassignMissing ? undefined : '202']]);
 
         for (timeline of [false, true]) {
           const before = uploads.length;
@@ -216,6 +320,14 @@ async function main() {
           await modal.locator('.detail-upload-preview-media').evaluate(image => image.decode());
           if (mobile) await noDropPresentation(modal);
           await page.screenshot({ path: path.join(output, `project-${timeline ? 'timeline' : 'plain'}-${label}.png`) });
+          if (!timeline && width === 390 && !dark) {
+            rejectNextFile = 'fixture.mp4';
+            await modal.getByRole('button', { name: '确认上传', exact:true }).click();
+            await page.waitForFunction(() => document.querySelectorAll('.detail-upload-preview-item').length === 1 &&
+              !document.querySelector('.detail-upload-preview-item select:disabled'));
+            assert.equal(await modal.getByRole('group', { name: 'fixture.mp4', exact: true }).count(), 1);
+            assert.equal(uploads.slice(before).filter(row => row.name === 'fixture.png').length,1);
+          }
           await modal.getByRole('button', { name: '确认上传', exact: true }).click();
           await modal.waitFor({ state: 'detached' });
           const uploaded = uploads.slice(before);
@@ -227,13 +339,17 @@ async function main() {
         if (!mobile) {
           const before = uploads.length;
           await addDragFile(true);
+          await drag.evaluate(transfer => {
+            transfer.items.add(new File(['camera fixture'], 'camera.DNG', {type:''}));
+            transfer.items.add(new File(['notes'], 'notes.txt', {type:'text/plain'}));
+          });
           const target = page.locator('.detail-timeline-section').filter({ has: page.locator('.detail-timeline-title', { hasText: 'Opening' }) });
           await target.dispatchEvent('dragenter', { dataTransfer: drag });
           await target.dispatchEvent('dragover', { dataTransfer: drag });
           await target.dispatchEvent('drop', { dataTransfer: drag });
-          for (let i = 0; i < 150 && uploads.length < before + 2; i++) await page.waitForTimeout(50);
-          assert.equal(uploads.length, before + 2, 'Desktop mixed-media drop uploads exactly once');
-          assert.deepEqual(uploads.slice(before).map(item => [item.name, item.timelineSectionId]).sort(), [['drag.mp4', '21'], ['drag.png', '21']]);
+          for (let i = 0; i < 150 && uploads.length < before + 3; i++) await page.waitForTimeout(50);
+          assert.equal(uploads.length, before + 3, 'Desktop mixed-media drop uploads exactly once');
+          assert.deepEqual(uploads.slice(before).map(item => [item.name, item.timelineSectionId]).sort(), [['camera.DNG', '21'], ['drag.mp4', '21'], ['drag.png', '21']]);
           await page.getByRole('dialog', { name: '上传照片与视频', exact: true }).waitFor({ state: 'hidden' });
         }
         assert.deepEqual(errors, []); assert.deepEqual(unexpected, []);

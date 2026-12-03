@@ -60,8 +60,8 @@
 :root[data-glass-theme='dark'] .mamage-dynamic-backdrop:where(:not(.viewer-backdrop)) { filter: invert(.9); }
 
 /* Shared controls and portals, including those mounted directly under body. */
-:root[data-glass-theme='dark'] :is(.mamage-card, .app-card, .app-empty-state,
-  .mamage-toast, .operations-panel, .lg-popover-menu, .lan-entry-banner) {
+:root[data-glass-theme='dark'] :is(.mamage-card,
+  .mamage-toast, .operations-panel, .lan-entry-banner) {
   background: var(--glass-readable-material);
   color: var(--glass-ink);
   border-color: var(--glass-line);
@@ -73,11 +73,11 @@
 :root[data-glass-theme='dark'] :is(.mamage-card-header-title, .mamage-typography, .mamage-typography-h3,
   .mamage-spin:not(.is-inline), .app-loading-title, .app-loading-state) { color: var(--glass-ink); }
 :root[data-glass-theme='dark'] :is(.mamage-empty, .mamage-typography.is-tertiary,
-  .app-text.is-tertiary, .app-loading-subtitle, .mamage-footer,
+  .app-loading-subtitle, .mamage-footer,
   .mamage-input-prefix, .mamage-input-suffix, .mamage-dtp-placeholder,
   .mamage-dtp-icon, .mamage-dtp-week span) { color: var(--glass-muted); }
 :root[data-glass-theme='dark'] :is(.mamage-dtp-time select,
-  .mamage-workspace-control select, .lg-dfilter-row input) {
+  .mamage-workspace-control select) {
   background: var(--glass-hover);
   color: var(--glass-ink);
   border-color: var(--glass-line);
@@ -88,7 +88,7 @@
   background: var(--app-surface); color: var(--lg-text);
 }
 :root[data-glass-theme='dark'] :is(.mamage-dtp-head button, .mamage-dtp-clear, .mamage-tabs-tab,
-  .mamage-tag, .lg-popover-trigger, .app-inline-button) {
+  .mamage-tag, .lg-popover-trigger) {
   background: var(--glass-hover); color: var(--glass-ink); border-color: var(--glass-line);
 }
 :root[data-glass-theme='dark'] .mamage-dtp-day { color: var(--glass-ink); }
@@ -141,7 +141,7 @@
 :root[data-glass-theme='dark'] :is(.acp-directory-team, .acp-search,
   .acp-shortcut, .acp-section-spotlight, .shared-album-entry, .shared-folder-row,
   .acp-folder-root-drop, .acp-folder-move-summary > span, .project-card__import,
-  .scoped-search-chips > span, .scoped-search-resources button) {
+  .scoped-search-resources button) {
   background: var(--app-surface); border-color: var(--app-line); box-shadow: var(--glass-edge);
 }
 :root[data-glass-theme='dark'] .acp-search input { color: var(--lg-text); }
@@ -158,7 +158,7 @@
   background: var(--mamage-selected-bg); box-shadow: var(--glass-edge);
 }
 :root[data-glass-theme='dark'] :is(.acp-toast, .acp-folder-drag-feedback,
-  .acp-collection-drop-label, .desktop-album-menu summary) { background: var(--app-raised); color: var(--lg-text); }
+  .acp-collection-drop-label) { background: var(--app-raised); color: var(--lg-text); }
 :root[data-glass-theme='dark'] :is(.project-card.project-card--visual, .acp-album-compact) {
   border-color: var(--app-line); box-shadow: var(--glass-edge), var(--liquid-glass-shadow-tight);
 }
@@ -233,7 +233,6 @@
 :root[data-glass-theme='dark'] .album-library-radio { border-color: var(--app-muted); }
 :root[data-glass-theme='dark'] [aria-checked='true'] > .album-library-radio::after { background: var(--lg-text); }
 :root[data-glass-theme='dark'] :is(.album-library-divider, .acp-folder-context i) { background: var(--app-line); }
-:root[data-glass-theme='dark'] .app-search-relaxed { background: #253443; color: #b3cee9; }
 
 /* Auth has its own opaque layout. Keep the QR substrate white for scanning. */
 :root[data-glass-theme='dark'] .auth-page-root .mamage-input-wrapper {
@@ -261,7 +260,7 @@
   .operations-muted, .operations-header span, .operations-metrics dt,
   .operations-details dt, .operations-panel th) { color: var(--app-muted); }
 :root[data-glass-theme='dark'] :is(.mamage-toast.is-error, .mamage-typography.is-danger,
-  .app-text.is-danger, .auth-error, .user-access-error, .operations-error,
+  .auth-error, .user-access-error, .operations-error,
   .operations-failures small, .shared-folder-error) { color: var(--app-danger); }
 :root[data-glass-theme='dark'] :is(.mamage-toast.is-warning, .user-access-memberships .is-pending) { color: var(--app-warning); }
 :root[data-glass-theme='dark'] :is(.mamage-toast.is-success, .user-access-notice) { color: var(--app-success); }
@@ -296,7 +295,7 @@
   .detail-video-processing-mark, .similarity-group-selectall, .similarity-thumb,
   .similarity-thumb-empty, .similarity-thumb-ai:not(.is-best), .similarity-thumb-delete,
   .person-sheet-avatar, .person-sheet-avatar-empty, .person-sheet-thumb-empty,
-  .person-split-chip-empty, .person-loading-visual) {
+  .person-loading-visual) {
   background: var(--app-raised);
   color: var(--glass-ink);
   border-color: var(--glass-line);

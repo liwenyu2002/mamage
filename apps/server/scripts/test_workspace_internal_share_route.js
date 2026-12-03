@@ -53,6 +53,100 @@ async function loginThroughIam(origin, subject) {
   return (await session.json()).token;
 }
 
+async function checkAlbumWriteReceipts(origin, token, orgId) {
+  const dao = require('../lib/queries/projects');
+  const readSummary = dao.findProjectSummary;
+  const albumName = 'Receipt ' + crypto.randomUUID();
+  const rename = albumName + ' renamed';
+  const headers = { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' };
+  const post = (path, body) => fetch(origin + '/api/projects' + path, {
+    method: 'POST', headers, body: JSON.stringify(body),
+  });
+  const payload = { projectName: albumName, tags: ['开幕'], timelineEnabled: true, timelineSections: [{ name: '开幕' }] };
+  try {
+    dao.findProjectSummary = async () => { throw Error('simulated receipt read failure'); };
+    assert.equal((await post('', payload)).status, 500);
+    const [[failedCreate]] = await pool.query('SELECT COUNT(*) AS count FROM projects WHERE organization_id = ? AND name = ?', [orgId, albumName]);
+    assert.equal(Number(failedCreate.count), 0, 'a rejected create can be retried without creating another album');
+    dao.findProjectSummary = readSummary;
+    const created = await post('', payload);
+    assert.equal(created.status, 200);
+    const album = await created.json();
+    assert.deepEqual(album.tags, ['开幕']);
+    assert.equal(album.timelineSections.length, 1);
+    assert.ok(album.timelineSections[0].id > 0);
+    dao.findProjectSummary = async () => { throw Error('simulated edit receipt failure'); };
+    assert.equal((await post('/' + album.id + '/update', {projectName:rename})).status, 500);
+    const [[stored]] = await pool.query('SELECT name FROM projects WHERE id = ?', [album.id]);
+    assert.equal(stored.name, albumName, 'failed edit receipt rolls back the rename');
+    dao.findProjectSummary = readSummary;
+    const saved = await post('/' + album.id + '/update', {projectName:rename});
+    assert.equal(saved.status, 200);
+    const edited = await saved.json();
+    assert.equal(edited.projectName, rename);
+    assert.deepEqual(edited.timelineSections, album.timelineSections);
+    assert.deepEqual(edited.tags, album.tags);
+
+    const tooMany = Array.from({length:51}, (_, i) => ({name:'环节 ' + (i + 1)}));
+    assert.equal((await post('', {...payload, timelineSections:tooMany})).status, 400);
+    assert.equal((await post('/' + album.id + '/update', {projectName:rename, timelineSections:tooMany})).status, 400);
+    const [[kept]] = await pool.query('SELECT COUNT(*) AS count FROM project_timeline_sections WHERE project_id = ?', [album.id]);
+    assert.equal(Number(kept.count), 1, 'an oversized bulk edit keeps all prior assignments');
+    const sectionPath = '/' + album.id + '/timeline-sections';
+    const sectionId = album.timelineSections[0].id;
+    const patch = (id, body) => fetch(origin + '/api/projects' + sectionPath + '/' + id, {
+      method: 'PATCH', headers, body: JSON.stringify(body),
+    });
+    const readSection = dao.findTimelineSectionRow;
+    try {
+      dao.findTimelineSectionRow = async () => { throw Error('simulated section receipt read failure'); };
+      assert.equal((await patch(sectionId, {name:'报告'})).status, 500);
+    } finally { dao.findTimelineSectionRow = readSection; }
+    const [[section]] = await pool.query('SELECT name FROM project_timeline_sections WHERE id = ?', [sectionId]);
+    assert.equal(section.name, '开幕', 'failed section receipt must roll back the rename');
+    assert.equal((await patch(sectionId, {name:'报告'})).status, 200);
+    const simultaneousAdds = await Promise.all(Array.from({length:6}, () => post(sectionPath, {name:'讨论'})));
+    assert.deepEqual(simultaneousAdds.map(result => result.status).sort(), [201,409,409,409,409,409]);
+    const distinctAdds = await Promise.all(['提问', '总结', '闭幕'].map(name => post(sectionPath, {name})));
+    const distinct = await Promise.all(distinctAdds.map(result => result.json()));
+    assert.deepEqual(distinct.map(row => row.sortOrder).sort(), [2,3,4]);
+    const malformedOrder = await post(sectionPath + '/reorder', {sectionIds:[sectionId + 'x']});
+    assert.equal(malformedOrder.status, 400);
+    assert.equal((await patch(sectionId + 'x', {name:'坏编号'})).status, 400);
+
+    const additional = tooMany.map((item, index) => [album.id, item.name, index + 5]);
+    await pool.query('INSERT INTO project_timeline_sections (project_id, name, sort_order) VALUES ?', [additional]);
+    const [beforeOrder] = await pool.query('SELECT id FROM project_timeline_sections WHERE project_id = ? ORDER BY sort_order, id', [album.id]);
+    const olderAlbumOrder = beforeOrder.map(row => row.id).reverse();
+    assert.equal((await post(sectionPath + '/reorder', {sectionIds:olderAlbumOrder})).status, 200);
+    const [afterOrder] = await pool.query('SELECT id, sort_order FROM project_timeline_sections WHERE project_id = ? ORDER BY sort_order, id', [album.id]);
+    assert.deepEqual(afterOrder.map(row => row.id), olderAlbumOrder);
+    assert.deepEqual(afterOrder.map(row => row.sort_order), olderAlbumOrder.map((_, index) => index));
+
+    const replayName = albumName + ' concurrent';
+    const keyed = { ...payload, projectName:replayName, clientRequestId:crypto.randomUUID(),
+      externalImportUrl:'https://gallery.example.test/event/123' };
+    const responses = await Promise.all([post('', keyed), post('', keyed)]);
+    assert.deepEqual(responses.map(response => response.status), [200,200]);
+    const receipts = await Promise.all(responses.map(response => response.json()));
+    assert.equal(receipts[0].id, receipts[1].id, 'simultaneous duplicate submissions must create one album');
+    assert.equal(receipts[0].externalImportJobId, receipts[1].externalImportJobId);
+    assert.deepEqual(receipts[0].timelineSections, receipts[1].timelineSections);
+    const [[jobCount]] = await pool.query('SELECT COUNT(*) AS count FROM external_import_jobs WHERE project_id = ?', [receipts[0].id]);
+    assert.equal(Number(jobCount.count), 1);
+    assert.deepEqual((await (await post('', keyed)).json()).timelineSections, receipts[0].timelineSections);
+    assert.equal((await post('', {...keyed, projectName:rename})).status, 409);
+    await pool.query('DELETE FROM external_import_jobs WHERE project_id = ?', [receipts[0].id]);
+    await pool.query('DELETE FROM projects WHERE id = ?', [receipts[0].id]);
+    assert.equal((await post('', keyed)).status, 404, 'a late retry must not recreate an album someone removed');
+  } finally {
+    dao.findProjectSummary = readSummary;
+    const names = [albumName, rename, albumName + ' concurrent'];
+    await pool.query('DELETE FROM external_import_jobs WHERE project_id IN (SELECT id FROM projects WHERE organization_id = ? AND name IN (?))', [orgId, names]);
+    await pool.query('DELETE FROM projects WHERE organization_id = ? AND name IN (?)', [orgId, names]);
+  }
+}
+
 async function main() {
   const suffix = crypto.randomBytes(10).toString('hex');
   const ids = {};
@@ -171,6 +265,7 @@ async function main() {
       assert.equal(Number(user.id), userId);
       assert.equal(user.iamManaged, true);
     }
+    await checkAlbumWriteReceipts(origin, token(ids.owner), ids.org);
     const catalogUrl = base.replace(/\/internal-shares$/, '/organizations');
     assert.equal((await fetch(catalogUrl)).status, 401, 'the organization catalog is not public');
     const catalogHeaders = { Authorization: `Bearer ${token(ids.owner)}` };
@@ -307,6 +402,18 @@ async function main() {
       [ids.project, ids.org, ids.sourceUnit, `/uploads/units/${ids.sourceUnit}/later.jpg`,
         `/uploads/units/${ids.sourceUnit}/later-thumb.jpg`]);
     ids.laterPhoto = laterPhoto.insertId;
+    await pool.query("UPDATE photos SET ai_status = 'pending' WHERE id = ?", [ids.laterPhoto]);
+    const searchAlbum = async query => {
+      const params = new URLSearchParams({projectId:String(ids.project), q:query});
+      const response = await fetch(apiBase + '/photos/search?' + params, { headers:faceHeaders });
+      assert.equal(response.status, 200);
+      return response.json();
+    };
+    const waiting = await searchAlbum('学术报告横幅');
+    assert.equal(waiting.total, 0);
+    assert.deepEqual(waiting.search.analysisProgress, {visiblePhotos:2, pendingPhotos:1},
+      'an authorized shared album counts its own visible images');
+    assert.equal((await searchAlbum('missing-file.jpg')).search.analysisProgress, undefined);
     const firstPage = await fetch(`${base}/${ids.liveShare}?limit=1`, { headers: faceHeaders });
     assert.equal(firstPage.status, 200);
     const firstPageData = await firstPage.json();
@@ -324,6 +431,8 @@ async function main() {
     const ownOnlyData = await ownOnlyPage.json();
     assert.equal(ownOnlyData.total, 0);
     assert.deepEqual(ownOnlyData.photos, []);
+    assert.equal((await searchAlbum('学术报告横幅')).search.analysisProgress, undefined,
+      'another uploader’s pending photo cannot contribute to personal-only counts');
     await pool.query('UPDATE users SET view_organization_photos = 1 WHERE id = ?', [ids.recipient]);
     await pool.query('INSERT INTO organization_unit_memberships (unit_id, user_id, role) VALUES (?, ?, ?)',
       [ids.targetUnit, ids.owner, 'manager']);

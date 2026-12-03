@@ -3,16 +3,8 @@
 // 约定：占位符名即语义（活动名称/时间/地点…），AI 填充时按名生成；模板改动注意保持
 // markdown 语法与 markdownToDoc 支持的子集一致（##/### 标题、> 引用、--- 分隔线、![..](..) 图片卡、普通段落）。
 
-// 占位图：灰底山形 SVG，画布上明确可见"此处待换图"
-export const PLACEHOLDER_IMAGE = 'data:image/svg+xml;utf8,' + encodeURIComponent(
-  '<svg xmlns="http://www.w3.org/2000/svg" width="640" height="360">'
-  + '<rect width="640" height="360" fill="#e3e7ec"/>'
-  + '<circle cx="320" cy="150" r="34" fill="#f7f8fa"/>'
-  + '<path d="M80 320 L240 190 L400 280 L520 220 L570 320 Z" fill="#b9c1cc"/>'
-  + '<path d="M180 320 L300 230 L430 320 Z" fill="#c9d0da"/>'
-  + '<text x="320" y="70" text-anchor="middle" font-family="PingFang SC, sans-serif" font-size="26" fill="#8a94a3">占位图 · 点击即可换图</text>'
-  + '</svg>'
-);
+import { PLACEHOLDER_IMAGE } from './imagePlaceholders';
+export { PLACEHOLDER_IMAGE };
 
 // 每个模板附 slots 提示（key 同 markdown 内占位符一致），供 AI 面板展示与后端提示
 export const ARTICLE_TEMPLATES = [

@@ -1,16 +1,22 @@
+import FolderCoverImage from '../folders/FolderCoverImage';
+import useFolderCoverFan from '../folders/useFolderCoverFan';
+import GroupSymbol from '../folders/GroupSymbol';
+import { directFolderAlbums } from '../folders/folderTree';
+import useAlbumSortLayout, { orderKey, reorderItems, replaceOrderedItems } from '../folders/useAlbumSortLayout';
 // Selected design: sidebar directory and compact personal shortcuts.
 // All state, including per-viewer appearance preferences, stays in memory; no production API is called.
+import CardActionMenu from '../folders/CardActionMenu';
 import React from 'react';
+import useDesktopSectionJump from '../folders/useDesktopSectionJump';
 import { Button, MotionModal } from '../ui';
 import { IconSearch, IconPlus, IconChevronLeft, IconChevronRight, IconGridView, IconListView,
-  IconClose, IconStar, IconSparkleAI, IconSimilarStack, IconTimelineFlow, IconSliders, IconMoreStroked } from '../ui/icons';
+  IconClose, IconStar, IconSparkleAI, IconSimilarStack, IconSliders } from '../ui/icons';
 import { LiquidGlassDefs } from '../liquidGlass';
 import ProjectCard from '../ProjectCard';
 import ProjectLibraryToolbar from '../ProjectLibraryToolbar';
 import { PROJECT_PREVIEW_LIMIT } from '../services/projectPreviewService';
 import './albumCollectionsSidebar.css';
 
-const SUPPORTS_FAN_DEPTH = typeof CSS !== 'undefined' && CSS.supports('translate', '0 0 1px');
 const ALBUM_DRAG_TYPE = 'application/x-mamage-album';
 const ORDER_DRAG_TYPE = 'application/x-mamage-album-order';
 const photo = (id) => `https://images.unsplash.com/${id}?auto=format&fit=crop&w=800&q=80`;
@@ -55,23 +61,6 @@ const DESKTOP_SECTIONS = [
   { id: 'updates', name: '最近更新', Icon: IconListView },
 ];
 
-function groupAlbums(group, albums) {
-  if (group.kind === 'smart') return albums.filter((album) => (!group.rule.year || album.year === group.rule.year)
-    && (!group.rule.group || album.groups.includes(group.rule.group)) && (!group.rule.text || album.name.includes(group.rule.text)));
-  return albums.filter((album) => album.groups.includes(group.id));
-}
-
-const orderKey = (item) => String(typeof item === 'object' ? item.id : item);
-function reorderItems(items, sourceId, targetId, position) {
-  const source = items.findIndex((item) => orderKey(item) === sourceId);
-  if (source < 0 || sourceId === targetId || !items.some((item) => orderKey(item) === targetId)) return items;
-  const next = [...items];
-  const [item] = next.splice(source, 1);
-  const destination = next.findIndex((entry) => orderKey(entry) === targetId) + (position === 'after' ? 1 : 0);
-  if (source === destination) return items;
-  next.splice(destination, 0, item);
-  return next;
-}
 
 // Simulate a few intents to preview the interface; this is not an AI search engine.
 function demoSearch(query) {
@@ -81,59 +70,19 @@ function demoSearch(query) {
   return { year, group, text, literal: !year && !group && !text ? query.trim() : '' };
 }
 
-function GroupSymbol({ group }) {
-  const Icon = { timeline: IconTimelineFlow, image: IconSimilarStack, grid: IconGridView, smart: IconSparkleAI }[group.symbol] || IconGridView;
-  return <Icon />;
-}
-
 function AlbumCard({ album, groups, onOpen, onOrganize, pinned, onPin, dragProps }) {
   const [menuOpen, setMenuOpen] = React.useState(false);
-  const [menuPosition, setMenuPosition] = React.useState({});
-  const cardRef = React.useRef(null);
-  const triggerRef = React.useRef(null);
-  const menuRef = React.useRef(null);
-  const menuId = React.useId();
   const group = groups.find((item) => album.groups.includes(item.id));
   const previews = React.useMemo(() => IMAGES.filter((image) => image !== album.image).slice(0, PROJECT_PREVIEW_LIMIT), [album.image]);
-  const openMenu = () => {
-    const bounds = cardRef.current.getBoundingClientRect();
-    const above = bounds.top + 150 > window.innerHeight;
-    setMenuPosition({ right: Math.min(0, bounds.right - 196), top: above ? 'auto' : 44, bottom: above ? 'calc(100% + 4px)' : 'auto' });
-    setMenuOpen(true);
-  };
-  React.useEffect(() => {
-    if (!menuOpen) return undefined;
-    menuRef.current?.querySelector('button')?.focus({ preventScroll: true });
-    const outside = (event) => { if (!cardRef.current?.contains(event.target)) setMenuOpen(false); };
-    const escape = (event) => { if (event.key === 'Escape') { setMenuOpen(false); triggerRef.current?.focus({ preventScroll: true }); } };
-    const dismiss = () => setMenuOpen(false);
-    document.addEventListener('pointerdown', outside); document.addEventListener('keydown', escape);
-    window.addEventListener('scroll', dismiss, { passive: true }); window.addEventListener('resize', dismiss);
-    return () => {
-      document.removeEventListener('pointerdown', outside); document.removeEventListener('keydown', escape);
-      window.removeEventListener('scroll', dismiss); window.removeEventListener('resize', dismiss);
-    };
-  }, [menuOpen]);
-  const runAction = (action) => { setMenuOpen(false); triggerRef.current?.focus({ preventScroll: true }); action(); };
-  return <div ref={cardRef} className={`acp-album desktop-album${menuOpen ? ' is-menu-open' : ''}`} {...dragProps}
-    onBlur={(event) => { if (!event.currentTarget.contains(event.relatedTarget)) setMenuOpen(false); }}>
+  return <div className={`acp-album desktop-album${menuOpen ? ' is-menu-open' : ''}`} {...dragProps}>
     <ProjectCard title={album.name} cover={album.image} thumbnails={previews} count={album.count} date={album.time}
       subtitle={group?.name || '未归类'} pinned={pinned} onClick={() => { setMenuOpen(false); onOpen(album); }}
       onPreviewOpen={photo => { setMenuOpen(false); onOpen({ ...album, previewSrc: photo.src }); }} />
-    <button ref={triggerRef} className="desktop-album-menu-trigger" title="更多操作" aria-label={`更多操作 ${album.name}`} aria-haspopup="menu"
-      aria-expanded={menuOpen} aria-controls={menuOpen ? menuId : undefined} onClick={() => menuOpen ? setMenuOpen(false) : openMenu()}
-      onKeyDown={(event) => { if (['ArrowDown', 'ArrowUp'].includes(event.key)) { event.preventDefault(); openMenu(); } }}><IconMoreStroked /></button>
-    {menuOpen && <div ref={menuRef} id={menuId} className="acp-collection-actions acp-album-actions" role="menu" aria-label={`相册操作 ${album.name}`} style={menuPosition}
-      onKeyDown={(event) => {
-        if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) return;
-        event.preventDefault();
-        const buttons = [...event.currentTarget.querySelectorAll('button')];
-        const index = buttons.indexOf(document.activeElement);
-        buttons[event.key === 'Home' ? 0 : event.key === 'End' ? buttons.length - 1 : (index + (event.key === 'ArrowDown' ? 1 : -1) + buttons.length) % buttons.length]?.focus({ preventScroll: true });
-      }}>
-      <button role="menuitemcheckbox" aria-checked={pinned} onClick={() => runAction(() => onPin(`album:${album.id}`))}><IconStar /><span>{pinned ? '取消置顶' : '置顶相册'}</span></button>
-      <button role="menuitem" onClick={() => runAction(() => onOrganize(album))}><IconListView /><span>整理到相册集</span></button>
-    </div>}
+    <CardActionMenu name={album.name} subject="相册" triggerClass="desktop-album-menu-trigger" open={menuOpen} setOpen={setMenuOpen}
+      actions={[
+        { Icon: IconStar, checked: pinned, label: pinned ? '取消置顶' : '置顶相册', select: () => onPin('album:' + album.id) },
+        { Icon: IconListView, label: '整理到相册集', select: () => onOrganize(album) },
+      ]} />
   </div>;
 }
 
@@ -148,175 +97,54 @@ const CollectionCaption = React.memo(function CollectionCaption({ group, album, 
 
 function CollectionCard({ group, albums, onSelect, onOpen, pinned, onPin, onAppearance, surfaceColor = DEFAULT_COLLECTION_COLOR, preview = false,
   getAlbumDragProps, dropProps, sortDragProps, dropActive = false, isAlbumDragging = false, dropMessage }) {
-  const items = React.useMemo(() => groupAlbums(group, albums), [group, albums]);
+  const items = React.useMemo(() => directFolderAlbums(group, albums), [group, albums]);
   const covers = React.useMemo(() => items.slice(0, 9), [items]);
   const photoCount = React.useMemo(() => items.reduce((sum, album) => sum + album.count, 0), [items]);
-  const [expanded, setExpanded] = React.useState(false);
-  const [folderTarget, setFolderTarget] = React.useState(false);
-  const [activeIndex, setActiveIndex] = React.useState(0);
   const [menuOpen, setMenuOpen] = React.useState(false);
-  const [menuBelow, setMenuBelow] = React.useState(false);
-  const cardRef = React.useRef(null);
-  const coverRefs = React.useRef([]);
-  const footerRef = React.useRef(null);
-  const toolsRef = React.useRef(null);
-  const menuTriggerRef = React.useRef(null);
-  const menuRef = React.useRef(null);
-  const menuId = React.useId();
-  const boundsRef = React.useRef(null);
-  const pointerType = React.useRef('mouse');
-  const activeRef = React.useRef(0);
-  const pendingRef = React.useRef(0);
-  const frameRef = React.useRef(null);
-  const active = covers[Math.min(activeIndex, covers.length - 1)];
-  const selectIndex = (index) => { if (index !== activeRef.current) { activeRef.current = index; setActiveIndex(index); } };
-  const cancelScrub = () => { if (frameRef.current !== null) cancelAnimationFrame(frameRef.current); frameRef.current = null; };
-  const openMenu = () => {
-    const bounds = menuTriggerRef.current.getBoundingClientRect();
-    setMenuBelow(bounds.top < 164 && window.innerHeight - bounds.bottom > bounds.top);
-    cancelScrub(); setExpanded(false); setMenuOpen(true);
-  };
-  const closeMenu = () => { setMenuOpen(false); menuTriggerRef.current?.focus({ preventScroll: true }); };
-  const runAction = (action) => { closeMenu(); action(); };
-  const fitFanToViewport = () => {
-    const card = cardRef.current;
-    if (!card) return;
-    const bounds = card.getBoundingClientRect();
-    // Read both bounds before changing the fan styles; also refresh the scrub range on resize.
-    boundsRef.current = card.querySelector('.acp-fan-stage').getBoundingClientRect();
-    const nearEdge = Math.min(bounds.left, window.innerWidth - bounds.right) < 40;
-    card.style.setProperty('--fan-open-spread', nearEdge ? '28%' : '43%');
-    card.style.setProperty('--fan-open-angle', nearEdge ? '12deg' : '15deg');
-  };
-  React.useEffect(() => {
-    const next = Math.min(activeRef.current, Math.max(0, covers.length - 1));
-    if (next !== activeRef.current) selectIndex(next);
-  }, [covers.length]);
-  React.useEffect(() => () => cancelScrub(), []);
-  React.useEffect(() => {
-    if (isAlbumDragging) { cancelScrub(); setExpanded(false); setMenuOpen(false); }
-  }, [isAlbumDragging]);
-  React.useEffect(() => {
-    if (!menuOpen) return undefined;
-    menuRef.current?.querySelector('[role^="menuitem"]')?.focus({ preventScroll: true });
-    const outside = (event) => {
-      if (toolsRef.current?.contains(event.target)) return;
-      cancelScrub(); setMenuOpen(false); setExpanded(false);
-    };
-    const dismiss = () => setMenuOpen(false);
-    document.addEventListener('pointerdown', outside);
-    window.addEventListener('resize', dismiss);
-    window.addEventListener('scroll', dismiss, true);
-    return () => {
-      document.removeEventListener('pointerdown', outside);
-      window.removeEventListener('resize', dismiss);
-      window.removeEventListener('scroll', dismiss, true);
-    };
-  }, [menuOpen]);
-  React.useEffect(() => {
-    if (!expanded) return undefined;
-    const closeOutside = (event) => { if (!cardRef.current?.contains(event.target)) { cancelScrub(); setExpanded(false); } };
-    document.addEventListener('pointerdown', closeOutside);
-    window.addEventListener('resize', fitFanToViewport);
-    return () => { document.removeEventListener('pointerdown', closeOutside); window.removeEventListener('resize', fitFanToViewport); };
-  }, [expanded]);
-  const scrub = (event, immediate = false) => {
-    if (event.pointerType !== 'mouse' || !covers.length || menuOpen || isAlbumDragging) return;
-    const bounds = boundsRef.current;
-    if (!bounds) return;
-    const fraction = Math.max(0, Math.min(.999, (event.clientX - bounds.left) / bounds.width));
-    const next = Math.floor(fraction * covers.length);
-    pendingRef.current = next;
-    if (immediate) { cancelScrub(); selectIndex(next); return; }
-    if (frameRef.current !== null || next === activeRef.current) return;
-    frameRef.current = requestAnimationFrame(() => {
-      frameRef.current = null;
-      if (pendingRef.current !== activeRef.current) selectIndex(pendingRef.current);
-    });
-  };
-  const openCover = (event, index) => {
-    if (preview) return;
-    if (pointerType.current === 'touch' && event.detail !== 0 && (!expanded || activeIndex !== index)) {
-      if (!expanded) fitFanToViewport();
-      selectIndex(index); setExpanded(true); return;
-    }
-    onOpen(covers[event.detail === 0 || pointerType.current !== 'mouse' || !expanded ? index : activeRef.current]);
-  };
-  return <article {...dropProps} ref={cardRef} className={`acp-collection${expanded && active ? ' is-expanded' : ''}${folderTarget ? ' is-folder-target' : ''}${menuOpen ? ' is-menu-open' : ''}${dropActive ? group.kind === 'smart' ? ' is-drop-blocked' : ' is-drop-target' : ''}`} aria-label={group.name}
-    style={{ '--acp-accent': group.color, '--acp-tint': group.tint, '--acp-surface': surfaceColor }}
-    onPointerDown={(event) => { pointerType.current = event.pointerType; }}
-    onPointerLeave={(event) => { if (event.pointerType === 'mouse') { cancelScrub(); setExpanded(false); setFolderTarget(false); } }}
-    onBlur={(event) => { if (!event.currentTarget.contains(event.relatedTarget)) { cancelScrub(); setExpanded(false); setMenuOpen(false); } }}
-    onKeyDown={(event) => {
-      if (event.key === 'Escape') { cancelScrub(); setExpanded(false); footerRef.current?.focus(); }
-      if (!event.target.closest('.acp-fan-cover') || !['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
-      event.preventDefault();
-      const next = event.key === 'Home' ? 0 : event.key === 'End' ? covers.length - 1
-        : (activeIndex + (event.key === 'ArrowRight' ? 1 : -1) + covers.length) % covers.length;
-      coverRefs.current[next]?.focus();
-    }}>
-    <div className="acp-fan-viewport"><div className="acp-fan-stage" onPointerEnter={(event) => {
-      if (event.pointerType !== 'mouse' || menuOpen || isAlbumDragging) return;
-      fitFanToViewport();
-      setFolderTarget(false); setExpanded(true); scrub(event, true);
-    }} onPointerMove={scrub}>
+  const fan = useFolderCoverFan(covers.length, {
+    blocked: menuOpen || isAlbumDragging, onOpen: index => onOpen(covers[index]),
+  });
+  const { expanded, activeIndex, folderTarget } = fan;
+  const active = covers[activeIndex];
+  React.useEffect(() => { if (isAlbumDragging) setMenuOpen(false); }, [isAlbumDragging]);
+  return <article {...dropProps} {...fan.cardProps} className={`acp-collection${expanded && active ? ' is-expanded' : ''}${folderTarget ? ' is-folder-target' : ''}${menuOpen ? ' is-menu-open' : ''}${dropActive ? group.kind === 'smart' ? ' is-drop-blocked' : ' is-drop-target' : ''}`} aria-label={group.name}
+    style={{ '--acp-accent': group.color, '--acp-tint': group.tint, '--acp-surface': surfaceColor }}>
+    <div className="acp-fan-viewport"><div className="acp-fan-stage" {...fan.stageProps}>
       {covers.map((album, index) => {
-        const position = covers.length === 1 ? 0 : (index / (covers.length - 1)) * 2 - 1;
-        return <button {...(!preview && getAlbumDragProps?.(album))} key={album.id} ref={(element) => { coverRefs.current[index] = element; }}
+        const cover = fan.coverProps(index);
+        return <button {...(!preview && getAlbumDragProps?.(album))} key={album.id} {...cover}
           className={`acp-fan-cover${expanded && index === activeIndex ? ' is-active' : ''}`} disabled={preview}
-          aria-label={`预览相册 ${album.name}`} aria-pressed={expanded && index === activeIndex}
-          style={{ '--fan-position': position, '--fan-arc': Math.abs(position), '--fan-depth': 10 + covers.length - index,
-            zIndex: SUPPORTS_FAN_DEPTH ? undefined : expanded && index === activeIndex ? 30 : 10 + covers.length - index }}
-          onFocus={(event) => { if (event.currentTarget.matches(':focus-visible')) { if (!expanded) fitFanToViewport(); cancelScrub(); selectIndex(index); setExpanded(true); } }}
-          onClick={(event) => openCover(event, index)}><img src={album.image} alt="" loading="lazy" draggable={false} />
+          aria-label={`预览相册 ${album.name}`}><FolderCoverImage src={album.image} />
           <span className="acp-fan-album-stamp" aria-hidden="true"><IconSimilarStack /><span>{album.count}</span></span></button>;
       })}
       {!covers.length && <span className="acp-fan-empty"><GroupSymbol group={group} /></span>}
     </div></div>
     {dropActive && <span className="acp-collection-drop-label" role="status"><GroupSymbol group={group} />{dropMessage}</span>}
     {items.length > 9 && <span className="acp-fan-overflow">+{items.length - 9}</span>}
-    <div className="acp-collection-glass" onPointerEnter={event => {
-      if (event.pointerType === 'mouse') { cancelScrub(); setFolderTarget(expanded || folderTarget); setExpanded(false); }
-    }}>
+    <div className="acp-collection-glass">
       <div className="acp-collection-frost" aria-hidden="true">{covers.slice(0, 3).map((album) => <img src={album.image} alt="" key={album.id} loading="lazy" draggable={false} />)}</div>
-      <button {...sortDragProps} ref={footerRef} className="acp-collection-label" disabled={preview}
+      <button {...sortDragProps} {...fan.footerProps} className="acp-collection-label" disabled={preview}
         aria-label={`打开文件夹 ${group.name}`}
-        onFocus={() => { cancelScrub(); setExpanded(false); }}
-        onClick={() => { cancelScrub(); setExpanded(false); onSelect(group.id); }}>
+        onClick={() => { fan.collapse(); onSelect(group.id); }}>
         <CollectionCaption group={group} albumCount={items.length} photoCount={photoCount} visible={!expanded || !active} />
         {covers.map((album, index) => <CollectionCaption key={album.id} group={group} album={album} index={index}
           coverCount={covers.length} visible={expanded && index === activeIndex} />)}
       </button>
     </div>
-    <div ref={toolsRef} className="acp-collection-tools">
-      <button ref={menuTriggerRef} className="acp-collection-more" disabled={preview} title="更多操作"
-        aria-label={`更多操作 ${group.name}`} aria-haspopup="menu" aria-expanded={menuOpen} aria-controls={menuOpen ? menuId : undefined}
-        onClick={() => menuOpen ? closeMenu() : openMenu()} onKeyDown={(event) => {
-          if (['ArrowDown', 'ArrowUp'].includes(event.key)) { event.preventDefault(); openMenu(); }
-        }}><IconMoreStroked /></button>
-      {menuOpen && <div ref={menuRef} id={menuId} className={`acp-collection-actions${menuBelow ? ' is-below' : ''}`} role="menu" aria-label={`相册集操作 ${group.name}`}
-        onKeyDown={(event) => {
-          if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); closeMenu(); return; }
-          if (event.key === 'Tab') { setMenuOpen(false); return; }
-          if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) return;
-          event.preventDefault(); event.stopPropagation();
-          const buttons = [...menuRef.current.querySelectorAll('[role^="menuitem"]')];
-          const index = buttons.indexOf(document.activeElement);
-          const next = event.key === 'Home' ? 0 : event.key === 'End' ? buttons.length - 1
-            : (index + (event.key === 'ArrowDown' ? 1 : -1) + buttons.length) % buttons.length;
-          buttons[next]?.focus({ preventScroll: true });
-        }}>
-        <button role="menuitem" aria-label={`查看全部相册 ${group.name}`} onClick={() => runAction(() => onSelect(group.id))}><IconGridView /><span>查看全部相册</span></button>
-        <button role="menuitemcheckbox" aria-checked={pinned} className={pinned ? 'is-pinned' : ''} aria-label={`${pinned ? '取消置顶' : '置顶'} ${group.name}`}
-          onClick={() => runAction(() => onPin(`group:${group.id}`))}><IconStar /><span>{pinned ? '取消置顶' : '置顶相册集'}</span></button>
-        <button role="menuitem" aria-label={`调整外观 ${group.name}`} onClick={() => runAction(() => onAppearance(group))}><IconSliders /><span>我的外观</span></button>
-      </div>}
+    <div className="acp-collection-tools">
+      <CardActionMenu name={group.name} subject="相册集" triggerClass="acp-collection-more" open={menuOpen} setOpen={setMenuOpen}
+        disabled={preview} beforeOpen={fan.targetFolder} actions={[
+          { Icon: IconGridView, label: '查看全部相册', ariaLabel: '查看全部相册 ' + group.name, select: () => onSelect(group.id) },
+          { Icon: IconStar, checked: pinned, label: pinned ? '取消置顶' : '置顶相册集',
+            ariaLabel: (pinned ? '取消置顶 ' : '置顶 ') + group.name, className: pinned ? 'is-pinned' : undefined, select: () => onPin('group:' + group.id) },
+          { Icon: IconSliders, label: '我的外观', ariaLabel: '调整外观 ' + group.name, select: () => onAppearance(group) },
+        ]} />
     </div>
   </article>;
 }
 
 function AlbumShortcut({ album, group, albums, onOpen, onSelect, sortDragProps, sortDropProps, dropTargetId, description }) {
-  const items = group ? groupAlbums(group, albums) : [];
+  const items = group ? directFolderAlbums(group, albums) : [];
   const name = group?.name || album.name;
   return <article {...sortDropProps} className={`acp-shortcut acp-shortcut-${group?.layout || 'album'}${group && dropTargetId === group.id ? group.kind === 'smart' ? ' is-drop-blocked' : ' is-drop-target' : ''}`} style={{ '--acp-accent': group?.color || '#515c67', '--acp-tint': group?.tint || '#e6e9ec' }}>
     <button {...sortDragProps} data-collection-id={group?.id} title={`${name}${description ? `\n${description}` : ''}\n拖拽调整顺序`} aria-label={group ? `打开相册集 ${name}` : `打开 ${name}`} onClick={() => group ? onSelect(group.id) : onOpen(album)}>
@@ -351,11 +179,11 @@ function AlbumDirectory({ groups, albums, sections, selected, view, isDesktop, a
     <div className="acp-directory-heading"><h2>相册集</h2><button className="acp-icon" title="新建相册集" aria-label="新建目录相册集" onClick={onCreate}><IconPlus /></button></div>
     <div className="acp-directory-links">{groups.filter((group) => group.kind !== 'smart').map((group) => <button {...getGroupDropProps(group)} key={group.id} className={`${selected === group.id ? 'is-selected' : ''}${dropTargetId === group.id ? ' is-drop-target' : ''}`}
       aria-current={selected === group.id ? 'page' : undefined} style={{ '--acp-accent': group.color, '--acp-tint': group.tint }} onClick={() => onSelect(group.id)}>
-      <span className="acp-directory-symbol is-collection"><GroupSymbol group={group} /></span><span>{group.name}</span><small>{groupAlbums(group, albums).length}</small></button>)}</div>
+      <span className="acp-directory-symbol is-collection"><GroupSymbol group={group} /></span><span>{group.name}</span><small>{directFolderAlbums(group, albums).length}</small></button>)}</div>
     <div className="acp-directory-heading"><h2>智能相册集</h2><IconSparkleAI /></div>
     <div className="acp-directory-links">{groups.filter((group) => group.kind === 'smart').map((group) => <button {...getGroupDropProps(group)} key={group.id} className={`${selected === group.id ? 'is-selected' : ''}${dropTargetId === group.id ? ' is-drop-blocked' : ''}`}
       aria-current={selected === group.id ? 'page' : undefined} style={{ '--acp-accent': group.color, '--acp-tint': group.tint }} onClick={() => onSelect(group.id)}>
-      <span className="acp-directory-symbol is-collection"><GroupSymbol group={group} /></span><span>{group.name}</span><small>{groupAlbums(group, albums).length}</small></button>)}</div>
+      <span className="acp-directory-symbol is-collection"><GroupSymbol group={group} /></span><span>{group.name}</span><small>{directFolderAlbums(group, albums).length}</small></button>)}</div>
     <div className="acp-directory-foot"><span />当前小组织空间</div>
   </nav>;
 }
@@ -371,8 +199,6 @@ export default function AlbumCollectionsPrototype({ userId = 'preview:liwenyu' }
   const [selected, setSelected] = React.useState('all');
   const [view, setView] = React.useState('all');
   const [activeSection, setActiveSection] = React.useState('desktop');
-  const [jumpRequest, setJumpRequest] = React.useState(null);
-  const mainRef = React.useRef(null);
   const [draftQuery, setDraftQuery] = React.useState('');
   const [query, setQuery] = React.useState('');
   const [sort, setSort] = React.useState({ key: 'createdAt', order: 'desc' });
@@ -397,39 +223,14 @@ export default function AlbumCollectionsPrototype({ userId = 'preview:liwenyu' }
   const dropTargetRef = React.useRef(null);
   const sortSourceRef = React.useRef(null);
   const sortTargetRef = React.useRef(null);
-  const sortLayoutRef = React.useRef(null);
-  const sortCleanupRef = React.useRef(null);
-  const sortCleanupNodesRef = React.useRef(new Set());
+  const { startLayout, finishLayout, previewLayout, slotAt } = useAlbumSortLayout();
   const endAlbumDrag = React.useCallback(() => {
-    const layout = sortLayoutRef.current;
-    if (layout) {
-      layout.animations.forEach((animation) => animation.cancel());
-      layout.ghost?.remove();
-      layout.slots.forEach(({ node }) => { node.style.transform = 'none'; sortCleanupNodesRef.current.add(node); });
-      if (sortCleanupRef.current !== null) cancelAnimationFrame(sortCleanupRef.current);
-      sortCleanupRef.current = requestAnimationFrame(() => {
-        sortCleanupRef.current = null;
-        // Finish the drop's layout before restoring the ordinary hover transitions.
-        const activeNodes = new Set(sortLayoutRef.current?.slots.map(({ node }) => node));
-        layout.slots[0]?.node.getBoundingClientRect();
-        sortCleanupNodesRef.current.forEach((node) => {
-          if (activeNodes.has(node)) return;
-          node.style.removeProperty('transform'); node.style.removeProperty('transition');
-        });
-        sortCleanupNodesRef.current.clear();
-      });
-    }
+    finishLayout();
     draggedAlbumRef.current = null; dropTargetRef.current = null;
     setDraggedAlbumId(null); setDropTargetId(null);
     sortSourceRef.current = null; sortTargetRef.current = null;
-    sortLayoutRef.current = null;
     setSortSource(null); setSortTarget(null);
-  }, []);
-  React.useEffect(() => () => {
-    if (sortCleanupRef.current !== null) cancelAnimationFrame(sortCleanupRef.current);
-    sortLayoutRef.current?.animations.forEach((animation) => animation.cancel());
-    sortLayoutRef.current?.ghost?.remove();
-  }, []);
+  }, [finishLayout]);
   React.useEffect(() => {
     if (draggedAlbumId === null && !sortSource) return undefined;
     const escape = (event) => { if (event.key === 'Escape') endAlbumDrag(); };
@@ -465,6 +266,7 @@ export default function AlbumCollectionsPrototype({ userId = 'preview:liwenyu' }
     .sort((a, b) => ((Date.parse(a[sort.key] || a.createdAt) || 0) - (Date.parse(b[sort.key] || b.createdAt) || 0)) * (sort.order === 'asc' ? 1 : -1));
   const currentGroup = groups.find((group) => group.id === selected);
   const home = !currentGroup && view === 'all' && !query;
+  const { mainRef, setJumpRequest } = useDesktopSectionJump(home);
   const selectGroup = (id) => { setSelected(id); setView('all'); setQuery(''); setDraftQuery(''); setDirectoryOpen(false); setJumpRequest(null); setActiveSection('desktop'); };
   const selectView = (id) => { setView(id); setSelected('all'); setQuery(''); setDraftQuery(''); setDirectoryOpen(false); setJumpRequest(null); };
   const jumpToSection = (id) => {
@@ -472,49 +274,19 @@ export default function AlbumCollectionsPrototype({ userId = 'preview:liwenyu' }
     if (id === 'updates') setCollapsed((old) => old.filter((key) => key !== 'recent'));
     setActiveSection(id); setJumpRequest({ id });
   };
-  React.useEffect(() => {
-    if (!home) { if (jumpRequest) setJumpRequest(null); return undefined; }
-    if (!jumpRequest) return undefined;
-    const target = jumpRequest.id === 'desktop' ? mainRef.current : mainRef.current?.querySelector(`[data-desktop-section="${jumpRequest.id}"]`);
-    if (!target) return undefined;
-    const spotlight = target.querySelector(':scope > .acp-section-spotlight');
-    if (!spotlight) return undefined;
-    const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-    let timer;
-    let animation;
-    const highlight = () => {
-      window.removeEventListener('scroll', settled);
-      window.clearTimeout(timer);
-      if (reducedMotion) {
-        spotlight.classList.add('is-located');
-        timer = window.setTimeout(() => spotlight.classList.remove('is-located'), 1000);
-        return;
-      }
-      animation = spotlight.animate([
-        { opacity: 0 }, { opacity: 1, offset: .2 }, { opacity: .15, offset: .45 },
-        { opacity: .85, offset: .65 }, { opacity: 0 },
-      ], { duration: 1300, easing: 'ease-out' });
-    };
-    // Debounce completion, with no geometry reads while the page is scrolling.
-    const settled = () => { window.clearTimeout(timer); timer = window.setTimeout(highlight, 140); };
-    const frame = window.requestAnimationFrame(() => {
-      window.addEventListener('scroll', settled, { passive: true });
-      target.scrollIntoView({ behavior: reducedMotion ? 'instant' : 'smooth', block: 'start' });
-      settled();
-    });
-    return () => {
-      window.cancelAnimationFrame(frame); window.removeEventListener('scroll', settled); window.clearTimeout(timer);
-      animation?.cancel(); spotlight.classList.remove('is-located');
-    };
-  }, [home, jumpRequest]);
   const organize = (album) => { setOrganizing(album); setChecked(album.groups); };
   const draggedAlbum = albums.find((album) => album.id === draggedAlbumId);
   const dropAlbum = albums.find((album) => album.id === pendingDrop?.albumId);
   const dropGroup = groups.find((group) => group.id === pendingDrop?.groupId);
   const alreadyInTarget = Boolean(dropAlbum && dropGroup && dropAlbum.groups.includes(dropGroup.id));
   const otherDropGroups = dropAlbum ? groups.filter((group) => group.id !== dropGroup?.id && dropAlbum.groups.includes(group.id)) : [];
-  const orderLists = { pins, collections: groups };
-  const orderSetters = { pins: setPins, collections: setGroups };
+  const pinOptions = [...groups.map((group) => ({ key: `group:${group.id}`, name: group.name, type: group.kind === 'smart' ? '智能相册集' : '相册集' })),
+    ...albums.map((album) => ({ key: `album:${album.id}`, name: album.name, type: '相册' }))];
+  const availablePins = new Set(pinOptions.map(item => item.key));
+  const visiblePins = pins.filter(key => availablePins.has(key));
+  const orderLists = { pins: visiblePins, collections: groups };
+  const orderSetters = { pins: next => setPins(old => replaceOrderedItems(old, next)),
+    collections: setGroups };
   const orderNames = { pins: '我的置顶', collections: '相册集' };
   const reorder = (list, sourceId, targetId, position) => {
     const next = reorderItems(orderLists[list], sourceId, targetId, position);
@@ -527,25 +299,7 @@ export default function AlbumCollectionsPrototype({ userId = 'preview:liwenyu' }
     const target = items[index + direction];
     if (index >= 0 && target) reorder(list, id, orderKey(target), direction < 0 ? 'before' : 'after');
   };
-  const previewSort = (target) => {
-    const layout = sortLayoutRef.current;
-    if (!layout) return;
-    const next = target ? reorderItems(layout.items, sortSourceRef.current.id, target.id, target.position) : layout.items;
-    const destinations = new Map(next.map((item, index) => [orderKey(item), layout.slots[index]]));
-    const frames = layout.slots.map((slot) => {
-      const destination = destinations.get(slot.id);
-      return { node: slot.node, from: getComputedStyle(slot.node).transform,
-        to: `translate3d(${destination.left - slot.left}px, ${destination.top - slot.top}px, 0)` };
-    });
-    layout.animations.forEach((animation) => animation.cancel()); layout.animations.clear();
-    const reduceMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-    frames.forEach(({ node, from, to }) => {
-      node.style.transform = to;
-      if (!reduceMotion) {
-        layout.animations.set(node, node.animate([{ transform: from }, { transform: to }], { duration: 190, easing: 'cubic-bezier(.2,.8,.2,1)' }));
-      }
-    });
-  };
+  const previewSort = target => previewLayout(sortSourceRef.current?.id, target);
   const clearSortTarget = () => {
     if (sortTargetRef.current) { previewSort(null); sortTargetRef.current = null; setSortTarget(null); }
   };
@@ -604,21 +358,7 @@ export default function AlbumCollectionsPrototype({ userId = 'preview:liwenyu' }
       event.dataTransfer.setData(ORDER_DRAG_TYPE, JSON.stringify(source));
       if (!album) event.dataTransfer.setData('text/plain', id);
       event.dataTransfer.effectAllowed = album ? 'copyMove' : 'move';
-      const card = event.currentTarget.closest('[data-sort-list]');
-      const container = card.parentElement;
-      const slots = [...container.children].map((node) => ({ id: node.dataset.sortId, node,
-        left: node.offsetLeft, top: node.offsetTop, width: node.offsetWidth, height: node.offsetHeight }));
-      const ghost = card.cloneNode(true);
-      ghost.removeAttribute('data-sort-list'); ghost.removeAttribute('data-sort-id');
-      ghost.removeAttribute('data-collection-id');
-      ghost.classList.add('acp-drag-ghost'); ghost.setAttribute('aria-hidden', 'true');
-      const bounds = card.getBoundingClientRect();
-      Object.assign(ghost.style, { position: 'fixed', left: '-10000px', top: '0', width: `${bounds.width}px`, height: `${bounds.height}px`, margin: '0', transform: 'none', transition: 'none' });
-      document.querySelector('.acp-page').appendChild(ghost);
-      event.dataTransfer.setDragImage(ghost, event.clientX - bounds.left, event.clientY - bounds.top);
-      requestAnimationFrame(() => ghost.remove());
-      slots.forEach(({ node }) => { node.style.transition = 'none'; });
-      sortLayoutRef.current = { list, container, slots, items: orderLists[list], animations: new Map(), ghost };
+      startLayout(event, list);
       sortSourceRef.current = source; setSortSource(source);
     },
     onDragEnd: endAlbumDrag,
@@ -631,17 +371,9 @@ export default function AlbumCollectionsPrototype({ userId = 'preview:liwenyu' }
   const sortPosition = (event, list) => {
     const source = sortSourceRef.current;
     if (!source || source.list !== list || !Array.from(event.dataTransfer.types).includes(ORDER_DRAG_TYPE)) return null;
-    const layout = sortLayoutRef.current;
-    const bounds = layout.container.getBoundingClientRect();
-    if (event.clientX < bounds.left || event.clientX > bounds.right || event.clientY < bounds.top || event.clientY > bounds.bottom) return null;
-    const x = event.clientX - bounds.left + layout.container.scrollLeft;
-    const y = event.clientY - bounds.top + layout.container.scrollTop;
-    const slot = layout.slots.reduce((nearest, candidate) => {
-      const distance = (item) => (x - item.left - item.width / 2) ** 2 + (y - item.top - item.height / 2) ** 2;
-      return distance(candidate) < distance(nearest) ? candidate : nearest;
-    });
-    const vertical = list === 'collections' && (layout.slots.length < 2 || layout.slots[1].top > layout.slots[0].top);
-    const fraction = vertical ? (y - slot.top) / slot.height : (x - slot.left) / slot.width;
+    const hit = slotAt(event, list);
+    if (!hit) return null;
+    const { slot, fraction } = hit;
     const groupId = list === 'collections' ? slot.id : list === 'pins' && slot.id.startsWith('group:') ? slot.id.slice(6) : null;
     // Use the original slots, not the animated card bounds, to prevent oscillating targets.
     if (groupId && isAlbumDrag(event) && fraction > .22 && fraction < .78) {
@@ -737,7 +469,7 @@ export default function AlbumCollectionsPrototype({ userId = 'preview:liwenyu' }
     getAlbumDragProps={getAlbumDragProps} dropProps={{ ...getGroupDropProps(group), ...getSortDropProps('collections', group.id, group) }}
     sortDragProps={!query ? getSortDragProps('collections', group.id) : {}} dropActive={dropTargetId === group.id} isAlbumDragging={draggedAlbumId !== null || Boolean(sortSource)}
     dropMessage={group.kind === 'smart' ? '智能相册集 · 按规则收录' : draggedAlbum?.groups.includes(group.id) ? '已在此相册集中' : `加入「${group.name}」`} />;
-  const libraryGroups = isLibraryView && query ? groups.filter(group => group.name.includes(query) || groupAlbums(group, filtered).length > 0) : groups;
+  const libraryGroups = isLibraryView && query ? groups.filter(group => group.name.includes(query) || directFolderAlbums(group, filtered).length > 0) : groups;
   const collectionsSection = <section className="acp-collections-section" id="collections" data-desktop-section="collections" aria-label="相册集">
     <span className="acp-section-spotlight" aria-hidden="true" /><div className="acp-section-heading"><h2>相册集</h2>
       <div className="acp-section-controls"><span className="acp-caption">{libraryGroups.length} 个</span><button className="acp-icon" title="调整相册集顺序" aria-label="调整相册集顺序" onClick={() => setOrderModal('collections')}><IconSliders /></button></div>
@@ -751,10 +483,6 @@ export default function AlbumCollectionsPrototype({ userId = 'preview:liwenyu' }
       aria-expanded={!collapsed.includes(key)}><IconChevronRight className={collapsed.includes(key) ? '' : 'is-expanded'} /><h2>{name}</h2><span>{items.length}</span></button></div>
     {!collapsed.includes(key) && <div className="acp-section-content">{grid(items)}</div>}
   </section>;
-  const pinOptions = [...groups.map((group) => ({ key: `group:${group.id}`, name: group.name, type: group.kind === 'smart' ? '智能相册集' : '相册集' })),
-    ...albums.map((album) => ({ key: `album:${album.id}`, name: album.name, type: '相册' }))];
-  const availablePins = new Set(pinOptions.map(item => item.key));
-  const visiblePins = pins.filter(key => availablePins.has(key));
   const desktopSections = DESKTOP_SECTIONS.filter(({ id }) => id !== 'pins' || visiblePins.length > 0);
   React.useEffect(() => {
     if (activeSection === 'pins' && !visiblePins.length) {
@@ -776,7 +504,7 @@ export default function AlbumCollectionsPrototype({ userId = 'preview:liwenyu' }
       <aside className="acp-sidebar"><div className="acp-sidebar-directory">{directory}</div></aside>
       <main className="acp-main" ref={mainRef} id="desktop" data-desktop-section="desktop">
         <div className="acp-page-heading"><div><div className="acp-breadcrumb">学工与融媒体中心 <span>/</span> {currentGroup ? <button onClick={() => selectGroup('all')}>相册</button> : '素材库'}</div>
-          <h1>{currentGroup?.name || ({ all: '我的桌面', library: '全部相册', recent: '最近更新', unfiled: '未归类' }[view])}<span>{currentGroup ? groupAlbums(currentGroup, albums).length : albums.length} 个相册</span></h1></div>
+          <h1>{currentGroup?.name || ({ all: '我的桌面', library: '全部相册', recent: '最近更新', unfiled: '未归类' }[view])}<span>{currentGroup ? directFolderAlbums(currentGroup, albums).length : albums.length} 个相册</span></h1></div>
         </div>
         <div className="acp-toolbar"><div className="acp-filters"><form className="acp-search" onSubmit={(event) => { event.preventDefault(); search(draftQuery); }}><IconSparkleAI />
             <input aria-label="搜索相册或相册集" placeholder="描述你想找的相册…" value={draftQuery} onChange={(event) => { setDraftQuery(event.target.value); if (!event.target.value) setQuery(''); }} />
@@ -797,7 +525,7 @@ export default function AlbumCollectionsPrototype({ userId = 'preview:liwenyu' }
             {collectionsSection}
             {section('最近更新', [...filtered].sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt)).slice(0, 6), 'recent')}
           </> : currentGroup ? <><div className="acp-group-caption"><button className="acp-text-button" onClick={() => selectGroup('all')}><IconChevronLeft /> 返回相册</button>{currentGroup.kind === 'smart'
-              ? <span className="acp-smart-rule"><IconSparkleAI />{currentGroup.rule.year || '全部年份'} · {groups.find((group) => group.id === currentGroup.rule.group)?.name || currentGroup.rule.text || '全部活动'} · 自动更新</span> : <span>小组织共用</span>}</div>{grid(groupAlbums(currentGroup, filtered))}</>
+              ? <span className="acp-smart-rule"><IconSparkleAI />{currentGroup.rule.year || '全部年份'} · {groups.find((group) => group.id === currentGroup.rule.group)?.name || currentGroup.rule.text || '全部活动'} · 自动更新</span> : <span>小组织共用</span>}</div>{grid(directFolderAlbums(currentGroup, filtered))}</>
             : <>{isLibraryView && groups.length > 0 && collectionsSection}{query && <div className="acp-search-summary"><div><IconSparkleAI /><span>“{query}”</span><span>{filtered.length} 个匹配相册</span></div><button className="acp-text-button" onClick={saveSearch}><IconStar /> 保存为智能相册集</button></div>}
               {section(view === 'unfiled' ? '未归类' : view === 'recent' ? '最近更新' : query ? '搜索结果' : '全部相册', view === 'recent' ? filtered.slice(0, 6) : filtered, 'results')}</>}
         </div>

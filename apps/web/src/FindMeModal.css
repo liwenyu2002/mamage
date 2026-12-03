@@ -1,0 +1,47 @@
+/* ==== 拍照找我（FindMeModal，相册页/分享页共用）==== */
+.findme-body { display: flex; flex-direction: column; gap: 12px; }
+.findme-pick { display: flex; flex-direction: column; gap: 10px; }
+.findme-preview {
+    width: 100%; height: 180px; border-radius: var(--mamage-control-radius); overflow: hidden; cursor: pointer;
+    background: var(--glass-control-fill); border: 1px dashed var(--glass-control-line);
+    display: flex; align-items: center; justify-content: center;
+}
+.findme-preview img { width: 100%; height: 100%; object-fit: contain; background: #0a0a0a; }
+.findme-preview.is-camera {
+    height: min(46vh, 360px);
+    min-height: 220px;
+    cursor: default;
+    background: #0a0a0a;
+    border: 1px solid rgba(255, 255, 255, 0.3);
+}
+.findme-preview video {
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    transform: scaleX(-1);
+}
+.findme-preview-empty { display: flex; flex-direction: column; align-items: center; gap: 8px; color: var(--glass-muted); font-size: 13px; }
+.findme-preview-icon { width: 32px; height: 32px; color: var(--glass-ink); }
+.findme-note { font-size: 12px; color: var(--glass-muted); }
+.findme-note a { color: var(--glass-ink); }
+.findme-error {
+    padding: 10px 12px; border-radius: 10px; font-size: 13px;
+    background: var(--glass-danger-fill); color: var(--glass-danger-ink); border: 1px solid var(--glass-line);
+}
+.findme-result-head { font-size: 13px; font-weight: 700; color: var(--glass-ink); }
+.findme-grid {
+    display: grid; grid-template-columns: repeat(auto-fill, minmax(96px, 1fr)); gap: 8px;
+    max-height: 320px; overflow-y: auto;
+}
+.findme-cell {
+    position: relative; padding: 0; border: none; border-radius: 10px; overflow: hidden;
+    cursor: pointer; background: #eee; aspect-ratio: 1;
+}
+.findme-cell img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.findme-cell:hover { outline: 2px solid #111; }
+.findme-sim {
+    position: absolute; right: 4px; bottom: 4px; padding: 1px 6px; border-radius: 999px;
+    background: rgba(17, 17, 17, 0.78); color: #fff; font-size: 10.5px; font-weight: 700;
+    font-variant-numeric: tabular-nums;
+}
+.findme-empty { padding: 14px; border-radius: 10px; background: rgba(0, 0, 0, 0.04); color: #4b5563; font-size: 13px; }

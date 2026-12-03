@@ -13,6 +13,8 @@ assert.throws(() => validateGroups([{ id: 'campus', name: '越权', projectIds: 
 assert.throws(() => validateGroups([{id:'x',name:'一'},{id:'x',name:'二'}], ids));
 assert.throws(() => validateGroups([{id:'x',name:' '}], ids));
 assert.throws(() => validateGroups([{id:'x',name:'年份',kind:'smart',rule:{year:'bad'}}], ids));
+assert.deepEqual(validateGroups([{ id:'term', name:'活动', kind:'smart', rule:{year:'2026', text:'活动', group:'campus'} }], ids)[0].rule,
+  {year:'2026', text:'活动', group:'campus'});
 const preferences = validatePreferences({ pins: ['album:1','album:99','group:campus','group:hidden'],
   recentItems: [{id:1,visitedAt:1},{id:1},{id:99}], colors:{campus:'#fafafa',hidden:'#ffffff'}, dismissed:[1,99] },groups,ids);
 assert.deepEqual(preferences.pins,['album:1','group:campus']);

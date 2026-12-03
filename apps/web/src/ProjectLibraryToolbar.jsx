@@ -1,3 +1,4 @@
+import PopupMenu from './ui/PopupMenu';
 import React from 'react';
 import { IconChevronLeft, IconChevronRight, IconClose, IconSliders, IconTimelineFlow } from './ui/icons';
 import { calendarDateKey, calendarMonthDays, selectCalendarRange, shiftCalendarDay, shiftCalendarMonth } from './utils/projectCalendar';
@@ -100,22 +101,13 @@ export default function ProjectLibraryToolbar({ sort = {}, dateFilter = {}, onSo
       {hasDate && <button type="button" className="album-library-clear lg-popover-clear" aria-label="清除时间范围" title="清除时间范围"
         onClick={() => onDateFilterChange?.({ from: '', to: '' })}><IconClose /></button>}
     </div>
-    {open === 'sort' && <div ref={panelRef} id={`${id}-sort`} className="album-library-panel album-library-sort-menu" role="menu" aria-label="相册排序方式"
-      onKeyDown={event => {
-        if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) return;
-        event.preventDefault();
-        const items = [...panelRef.current.querySelectorAll('[role="menuitemradio"]')];
-        const index = items.indexOf(document.activeElement);
-        const next = event.key === 'Home' ? 0 : event.key === 'End' ? items.length - 1
-          : (index + (event.key === 'ArrowDown' ? 1 : -1) + items.length) % items.length;
-        items[next]?.focus();
-      }}>
+    {open === 'sort' && <PopupMenu ref={panelRef} id={`${id}-sort`} className="album-library-panel album-library-sort-menu" aria-label="相册排序方式">
       {SORT_OPTIONS.map(option => <button type="button" key={`${option.key}-${option.order}`} role="menuitemradio" aria-label={option.label}
         aria-checked={current === option} onClick={() => { onSortChange?.({ key: option.key, order: option.order }); close(); }}>
         <span><strong>{option.short}</strong><small>{option.detail}</small></span>
         <span className="album-library-radio" aria-hidden="true" />
       </button>)}
-    </div>}
+    </PopupMenu>}
     {open === 'date' && <div ref={panelRef} id={`${id}-date`} className="album-library-panel album-library-date-panel" role="dialog" aria-label="按时间筛选">
       <div className="album-library-range-fields" role="group" aria-label="活动日期范围">
         {['from', 'to'].map(value => <button type="button" key={value} data-range-endpoint={value} aria-pressed={endpoint === value}

@@ -92,11 +92,36 @@ test('pasted activity material and rewrite intent reach the model without mandat
   assert(!checked.issues.some(issue => issue.type === 'unsupported_number'));
 });
 
+test('hydrated photo evidence appears once and each photo keeps its ordered placeholder', () => {
+  const { PHOTO_CONTEXT_RULES } = require('../lib/news_photo_context');
+  const photos = [{ id: 12, description: '蓝色签到台旁有两块展板' }, { id: 7, description: '投影上的日程表' }];
+  const context = { version: 1, rules: PHOTO_CONTEXT_RULES, albums: [], photos };
+  for (const options of [{}, { channelName: '官网新闻' }, { channelName: '公众号图文' }]) {
+    const prompt = assemblePrompt({}, photos, '', '', options, context);
+    assert.match(prompt, /图1 = PHOTO:12，图2 = PHOTO:7/);
+    for (const phrase of [PHOTO_CONTEXT_RULES, ...photos.map(photo => photo.description)]) {
+      assert.equal(prompt.split(phrase).length - 1, 1);
+    }
+  }
+});
+
 test('all channel templates are subordinate to factual boundaries', () => {
   const system = buildSystemPrompt({ channelTemplate: { prompt_fragments: { systemRules: ['必须补充量化成效'] } } });
   assert.match(system, /不得.*编造|禁止.*编造/);
   assert.match(system, /引语/);
   assert.match(system, /人工确认/);
+});
+
+test('default and stored channel prompts keep visual descriptions separate from editorial names', () => {
+  const old = '已选图片信息中给出人物姓名（people/faceNames/personNames）时，图题必须优先包含对应人物姓名；没有人名时再写中性图题。';
+  for (const options of [{}, { channelTemplate: { prompt_fragments: { systemRules: [old, '文末保留编辑署名'] } } }]) {
+    const prompt = buildSystemPrompt(options);
+    assert.match(prompt, /photos\[\]\.caption/);
+    assert.match(prompt, /photos\[\]\.alt/);
+    assert.match(prompt, /编辑明确核实了该照片中的人物/);
+    assert.ok(!prompt.includes(old));
+    if (options.channelTemplate) assert.match(prompt, /文末保留编辑署名/);
+  }
 });
 
 test('unsupported attendance, attributed speech and quotations are review warnings', () => {
@@ -137,11 +162,12 @@ async function generate(body) {
 }
 
 test('batch route stores writing requirements and a complete job matrix before enqueue', async () => {
-  const response = await generate({ form: { eventName: '校园活动', targetWords: '500-800' },
+  const response = await generate({ form: { eventName: '校园活动', targetWords: '500-800', selectedPhotos: [{ id: 77, faceNames: ['旧字段'] }] },
     channels: ['press_release', 'weibo'], interviewText: '末尾采访事实', writingRequirements: '突出学生实践' });
   assert.equal(response.statusCode, 202);
   assert.equal(response.body.jobs.length, 2);
   const snapshot = JSON.parse(inserts[0].values[3]);
+  assert.equal(snapshot.selectedPhotos, undefined, 'The writing form snapshot only keeps the editor’s participant list');
   assert.equal(snapshot.interviewText, '末尾采访事实');
   assert.equal(snapshot.writingRequirements, '突出学生实践');
   for (const job of inserts.slice(1)) {

@@ -29,6 +29,13 @@ async function main() {
     assert.strictEqual(spec.clips[1].kind, 'blank');
     assert.strictEqual(spec.clips[1].outPoint, 2);
 
+    for (const [field, count, message] of [['clips', 121, /120/], ['audioClips', 25, /24/], ['captions', 501, /500/]]) {
+      const oversized = { ...project, [field]: Array.from({ length: count }, () => ({ ...project.clips[0] })) };
+      await assert.rejects(buildRenderSpec(oversized, rows), message);
+    }
+    await assert.rejects(buildRenderSpec({ ...project, clips: [...project.clips, { sourceId: 'missing' }] }, rows), /素材/);
+    await assert.rejects(buildRenderSpec({ ...project, audioClips: [{ ...project.clips[0] }] }, rows), /音轨/);
+
     const proxyUrl = videoStorage.mediaProxyUrl('uploads/video-editor/assets/1/2/demo.mp4');
     assert(proxyUrl.startsWith('/api/image/uploads/video-editor/assets/1/2/demo.mp4'));
 
@@ -44,6 +51,16 @@ async function main() {
     const duration = Number(execFileSync(ffprobe, ['-v', 'error', '-show_entries', 'format=duration', '-of', 'default=nw=1:nk=1', blankOutput], { encoding: 'utf8' }).trim());
     assert(duration >= 0.2 && duration <= 0.5);
 
+    const chain = [2, 0.2, 0.8].map((outPoint, i) => ({ kind: 'blank', inPoint: 0, outPoint, transition: i === 2 ? 'fade' : 'cut' }));
+    const withCaptions = { tracks: [{ type: 'video', primary: true, clips: chain }, { type: 'caption', id: 'T1',
+      clips: [{ start: 1.25, end: 1.5, text: '转场前的采访' }] }] };
+    const shortShotOutput = path.join(tempDir, 'short-shot.mp4');
+    const actual = await renderProject({ project: withCaptions, assetRows: [], outputPath: shortShotOutput,
+      options: { width: 320, height: 320, fps: 25, preset: 'ultrafast' } });
+    assert(Math.abs(actual.duration - 2.9) < 0.001, 'fade uses half the previous shot, including a short middle shot');
+    const tracks = JSON.parse(execFileSync(ffprobe, ['-v','error','-show_streams','-of','json',shortShotOutput], { encoding: 'utf8' })).streams;
+    assert(Math.abs(Number(tracks.find(track => track.codec_type === 'video').duration) - 2.9) < 0.09);
+    assert(tracks.some(track => track.codec_type === 'subtitle'), 'stored T1 captions are included in the actual MP4');
     const ffmpeg = process.env.FFMPEG_PATH || 'ffmpeg';
     const firstSource = path.join(tempDir, 'first.mp4');
     const secondSource = path.join(tempDir, 'second.mp4');
@@ -80,6 +97,7 @@ async function main() {
       '-c:v', 'libx264', '-pix_fmt', 'yuv420p', temporalSource,
     ], { stdio: 'ignore' });
     const temporal = await analyzeVideo(temporalSource, 7, { semantic: false, includeAudio: false });
+    assert.equal(temporal.transcript.status, 'disabled');
     assert.strictEqual(temporal.version, 5);
     assert.strictEqual(temporal.coverage.complete, true);
     assert(temporal.segments.length >= 2, 'temporal analysis should cover multiple consecutive segments');

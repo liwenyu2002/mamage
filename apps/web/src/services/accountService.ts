@@ -1,7 +1,7 @@
 // src/services/accountService.ts
 // 账号 / 邀请码 / 角色接口统一出口。
 // 约定：返回 { ok, status, data }（不做抛错包装），调用方保留原有的分支与提示逻辑。
-import { getToken } from './authService';
+import { assertCurrentSession, getToken, sessionHeaders } from './sessionToken';
 
 /** 统一的返回信封：调用方据此分支，不抛错 */
 export interface ServiceEnvelope<T = unknown> {
@@ -24,14 +24,12 @@ async function raw<T = unknown>(path: string, { method = 'GET', body, signal }: 
     method,
     credentials: 'same-origin',
     signal,
-    headers: {
-      ...(body ? JSON_HEADERS : null),
-      ...(token ? { Authorization: `Bearer ${token}` } : null),
-    } as Record<string, string>,
+    headers: sessionHeaders(token, body ? JSON_HEADERS : {}),
     ...(body ? { body: JSON.stringify(body) } : null),
   });
   let data: T | null = null;
   try { data = (await response.json()) as T; } catch { data = null; }
+  assertCurrentSession(token);
   return { ok: response.ok, status: response.status, data };
 }
 

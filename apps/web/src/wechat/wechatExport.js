@@ -1,3 +1,6 @@
+import { getToken, assertCurrentSession } from '../services/sessionToken';
+import { downloadBlob } from '../utils/downloadBlob.js';
+import { readImageFile } from '../utils/imageFile.js';
 // 公众号导出：剪贴板写入 + 图片包下载。
 // 渲染逻辑已收敛到 themes.js 的 renderWechatHtml——本文件不再自己跑 marked/DOMPurify，
 // 避免预览和"复制富文本"两条路径各自渲染出不一致的 HTML。
@@ -81,7 +84,7 @@ export async function copyWechatRichTextLegacy({ title, markdown, photosMap }) {
 }
 
 /**
- * 逐张下载已选图片，文件名 `${baseName}_图N.jpg`，下载间隔 300ms 防止浏览器批量拦截。
+ * 逐张下载已选图片，文件名 `${baseName}_图N.原格式`，下载间隔 300ms 防止浏览器批量拦截。
  * photos: [{id, url}]。任意一张 fetch/下载失败立即 throw（禁止静默跳过导致用户以为下载齐了）。
  * 返回成功下载的张数。
  */
@@ -89,39 +92,22 @@ export async function downloadImagePack({ photos, baseName }) {
   const list = Array.isArray(photos) ? photos : [];
   if (!list.length) throw new Error('没有可下载的图片');
 
+  const session = getToken();
   const safeBase = String(baseName || 'wechat').replace(/[\\/:*?"<>|]/g, '_');
-  let done = 0;
-
-  for (let i = 0; i < list.length; i += 1) {
-    const photo = list[i] || {};
-    if (!photo.url) throw new Error(`第 ${i + 1} 张图片（id=${photo.id}）缺少 url，无法下载`);
-
-    let blob;
+  const urls = list.map(photo => photo?.url || photo?.fullUrl || photo?.thumbUrl || photo?.thumbSrc || photo?.thumb || photo?.src);
+  const missing = urls.findIndex(url => !url || /^PHOTO:/i.test(url));
+  if (missing >= 0) throw new Error(`第 ${missing + 1} 张配图缺少地址，请补图后再下载`);
+  for (const [index, url] of urls.entries()) {
+    assertCurrentSession(session);
     try {
-      // 图片可能与前端不同源，若源站未开放 CORS 这里会失败——属于基础设施限制，直接抛出让用户知悉
-      const resp = await fetch(photo.url);
-      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-      blob = await resp.blob();
-    } catch (e) {
-      throw new Error(`第 ${i + 1} 张图片（id=${photo.id}）下载失败：${e && e.message ? e.message : e}`);
+      const { blob, format } = await readImageFile(url);
+      assertCurrentSession(session);
+      downloadBlob(blob, `${safeBase}_图${index + 1}.${format}`);
+    } catch (error) {
+      if (error.code === 'AUTH_SESSION_CHANGED') throw error;
+      throw new Error(`第 ${index + 1} 张配图未能下载，已有 ${index} 张交给浏览器`);
     }
-
-    const objectUrl = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = objectUrl;
-    a.download = `${safeBase}_图${i + 1}.jpg`;
-    document.body.appendChild(a);
-    a.click();
-    document.body.removeChild(a);
-    // 延迟释放，太早 revoke 在部分浏览器上会中断尚未完成的下载
-    setTimeout(() => URL.revokeObjectURL(objectUrl), 5000);
-
-    done += 1;
-    if (i < list.length - 1) {
-       
-      await new Promise((resolve) => setTimeout(resolve, 300));
-    }
+    if (index < urls.length - 1) await new Promise(resolve => setTimeout(resolve, 300));
   }
-
-  return done;
+  return urls.length;
 }

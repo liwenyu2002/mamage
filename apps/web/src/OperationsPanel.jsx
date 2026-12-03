@@ -1,3 +1,4 @@
+import { buildPhotoFocusUrl } from './utils/photoFocus';
 import React from 'react';
 import { Button } from './ui';
 import { IconInfoEdit } from './ui/icons';
@@ -13,41 +14,60 @@ const percent = value => Number.isFinite(value) ? `${(value * 100).toFixed(1)}%`
 
 export default function OperationsPanel() {
   const [status, setStatus] = React.useState(null);
-  const [error, setError] = React.useState('');
+  const [readError, setReadError] = React.useState('');
+  const [evaluationError, setEvaluationError] = React.useState('');
+  const statusRequest = React.useRef(null);
+  const evaluationVersion = React.useRef(0);
   const [busy, setBusy] = React.useState(false);
   const [importing, setImporting] = React.useState(false);
   const input = React.useRef(null);
-  const refresh = React.useCallback(async signal => {
+  const refresh = React.useCallback(async () => {
+    statusRequest.current?.abort();
+    const controller = new AbortController();
+    statusRequest.current = controller;
+    const version = evaluationVersion.current;
     setBusy(true);
     try {
-      const next = await request('/api/operations/status', { signal });
-      if (signal?.aborted) return;
-      setStatus(next); setError('');
-    } catch (e) { if (!signal?.aborted) setError(e.message || '运行状态暂时不可用'); }
-    finally { if (!signal?.aborted) setBusy(false); }
+      const next = await request('/api/operations/status', {signal:controller.signal, timeoutMs:15000});
+      if (controller.signal.aborted) return;
+      setStatus(previous => version === evaluationVersion.current || !previous ? next : {...next, evaluation:previous.evaluation});
+      setReadError('');
+    } catch (error) {
+      if (controller.signal.aborted) return;
+      if (error.status === 401 || error.status === 403) setStatus(null);
+      setReadError(error.message || '运行状态暂时不可用');
+    } finally {
+      if (!controller.signal.aborted) setBusy(false);
+    }
   }, []);
   React.useEffect(() => {
-    const controller = new AbortController();
-    void refresh(controller.signal);
-    const timer = window.setInterval(() => { if (!document.hidden) void refresh(controller.signal); }, 30000);
-    return () => { controller.abort(); window.clearInterval(timer); };
+    void refresh();
+    const timer = window.setInterval(() => { if (!document.hidden) void refresh(); }, 30000);
+    return () => { statusRequest.current?.abort(); window.clearInterval(timer); };
   }, [refresh]);
   const importEvaluation = async event => {
     const file = event.target.files?.[0]; event.target.value = '';
     if (!file) return;
-    if (file.size > 1024 * 1024) { setError('评测文件不能超过 1 MB'); return; }
+    if (file.size > 1024 * 1024) { setEvaluationError('评测文件不能超过 1 MB'); return; }
     setImporting(true);
     try {
       const data = JSON.parse(await file.text());
       const evaluation = await request('/api/operations/evaluations', { method: 'POST', data });
-      setStatus(previous => ({ ...previous, evaluation })); setError('');
-    } catch (e) { setError(e.message || '评测文件无法导入'); }
+      evaluationVersion.current++;
+      setStatus(previous => previous && ({ ...previous, evaluation })); setEvaluationError('');
+    } catch (error) {
+      if (error.status === 401 || error.status === 403) {
+        statusRequest.current?.abort();
+        setBusy(false); setStatus(null);
+        setReadError(error.message || '没有操作权限');
+      } else setEvaluationError(error.message || '评测文件无法导入');
+    }
     finally { setImporting(false); }
   };
   return <section className="operations-panel" aria-label="运行状态">
-    <header className="operations-header"><div><h2>运行状态</h2><span>{status ? time(status.checkedAt) : '正在读取'}</span></div>
+    <header className="operations-header"><div><h2>运行状态</h2><span>{status ? time(status.checkedAt) : busy ? '正在读取' : '暂未取得运行数据'}</span></div>
       <Button size="small" loading={busy} onClick={() => refresh()}>刷新</Button></header>
-    {error ? <div className="operations-error" role="alert">{error}</div> : null}
+    {readError ? <div className="operations-error" role="alert">{readError}</div> : null}
     {status ? <>
       <div className="operations-alerts" role="status">{status.alerts.length ? status.alerts.map(alert =>
         <span key={alert.code} data-severity={alert.severity}>{alert.title}</span>) : <span data-severity="healthy">运行正常</span>}</div>
@@ -70,26 +90,28 @@ export default function OperationsPanel() {
         </tbody></table></div>
         {status.failures.length ? <ul className="operations-failures">{status.failures.map(item => <li key={item.id}>
           <span>{item.filename || `媒体 #${item.id}`}</span><small>{item.errorCode === 'LEGACY_MODEL_NOT_FOUND' ? '历史模型不可用' : '分析失败'}</small>
-          {item.projectId ? <a href={`/?projectId=${item.projectId}&focusPhotoId=${item.id}`} title="查看媒体" aria-label={`查看媒体 ${item.id}`}><IconInfoEdit /></a> : null}
+          {item.projectId ? <a href={buildPhotoFocusUrl(item.projectId, item.id)} title="查看媒体" aria-label={`查看媒体 ${item.id}`}><IconInfoEdit /></a> : null}
         </li>)}</ul> : null}
       </div>
       <div className="operations-band"><header className="operations-subheader"><h3>检索与评测</h3>
         <input ref={input} type="file" accept="application/json,.json" hidden onChange={importEvaluation} />
         <Button size="small" loading={importing} onClick={() => input.current?.click()}>导入标注评测</Button></header>
+        {evaluationError && <div className="operations-error" role="alert">{evaluationError}</div>}
         <dl className="operations-details"><div><dt>近七日检索</dt><dd>{status.search.count}</dd></div>
           <div><dt>检索 P95</dt><dd>{status.search.p95Ms === null ? '未测' : `${status.search.p95Ms} ms`}</dd></div>
           <div><dt>请求失败</dt><dd>{status.search.errors}</dd></div>
           <div><dt>空结果</dt><dd>{status.search.empty}</dd></div></dl>
         {status.regression ? <p className="operations-muted">算法回归 {status.regression.passed} / {status.regression.cases} · {time(status.regression.createdAt)}</p> : null}
-        {status.evaluation ? <dl className="operations-details"><div><dt>前十条准确率</dt><dd>{percent(status.evaluation.summary?.precisionAt10)}</dd></div>
-          <div><dt>召回率</dt><dd>{percent(status.evaluation.summary?.recallAt50)}</dd></div>
+        {status.evaluation ? <><dl className="operations-details"><div><dt>前十条查准率</dt><dd>{percent(status.evaluation.summary?.precisionAt10)}</dd></div>
+          <div><dt>前五十条召回率</dt><dd>{percent(status.evaluation.summary?.recallAt50)}</dd></div>
           <div><dt>硬约束违规率</dt><dd>{percent(status.evaluation.summary?.hardConstraintViolationRate)}</dd></div></dl>
+          {status.evaluation.summary?.aggregation === 'per-query' && <p className="operations-muted">共 {status.evaluation.summary.expectedQueries} 个查询，其中 {status.evaluation.summary.measuredPrecisionQueries} 个可计算查准率。</p>}</>
           : <p className="operations-muted">尚无完整人工标注评测</p>}
       </div>
       <div className="operations-band"><h3>学校接入</h3><dl className="operations-details">
         <div><dt>内网 HTTPS</dt><dd>{status.integrations.https ? '已配置' : '待学校域名与证书'}</dd></div>
         <div><dt>钉钉登录</dt><dd>{status.integrations.dingtalk ? '已配置' : '待学校应用凭证'}</dd></div>
-        <div><dt>声音转写</dt><dd>{status.integrations.transcription ? '已启用' : '暂停'}</dd></div>
+        <div><dt>声音转写</dt><dd>{({ disabled: '已暂停', configured: '已配置', unavailable: '转写环境未就绪' }[status.integrations.transcriptionStatus] || (status.integrations.transcription ? '已配置' : '未启用'))}</dd></div>
       </dl></div>
     </> : null}
   </section>;

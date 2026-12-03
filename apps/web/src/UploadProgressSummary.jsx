@@ -1,12 +1,24 @@
+import { formatBytes } from './utils/formatBytes';
 import React from 'react';
 import { IconChevronRight } from './ui/icons';
 import {
-  formatUploadBytes,
   formatUploadRemainingTime,
   getUploadPhaseLabel,
   getUploadProgressTitle,
 } from './utils/uploadProgress';
 import './UploadProgressSummary.css';
+
+export function UploadReviewNotice({ files, projectId }) {
+  if (!files.length) return null;
+  return (
+    <div className="upload-summary upload-review" role="status">
+      <strong>{files.length} 个文件需要核对</strong>
+      <p>服务器未能确认上传结果。请打开相册查看这些文件是否已入库。</p>
+      <ul>{files.map(({key, file}) => <li key={key}>{file.name}</li>)}</ul>
+      <a href={`/?projectId=${encodeURIComponent(projectId)}`} target="_blank" rel="noreferrer">打开相册核对（新窗口）</a>
+    </div>
+  );
+}
 
 export default function UploadProgressSummary({ progress }) {
   const [detailsOpen, setDetailsOpen] = React.useState(false);
@@ -16,7 +28,7 @@ export default function UploadProgressSummary({ progress }) {
   if (!progress) return null;
 
   const total = progress.totalFiles || progress.order?.length || 0;
-  const finished = (progress.completedFiles || 0) + (progress.failedFiles || 0);
+  const finished = (progress.completedFiles || 0) + (progress.failedFiles || 0) + (progress.reviewFiles || 0);
   const transferringDone = total > finished && progress.totalBytes > 0
     && progress.loadedBytes >= progress.totalBytes;
   const reportedPercent = Math.max(0, Math.min(100, Number(progress.percent) || 0));
@@ -36,11 +48,11 @@ export default function UploadProgressSummary({ progress }) {
       <div className="upload-summary-head">
         <div className="upload-summary-heading">
           <strong aria-live="polite">{title}</strong>
-          <span>已完成 {progress.completedFiles || 0} / {total}{progress.failedFiles ? ` · ${progress.failedFiles} 个失败` : ''}</span>
+          <span>已完成 {progress.completedFiles || 0} / {total}{progress.failedFiles ? ` · ${progress.failedFiles} 个失败` : ''}{progress.reviewFiles ? ` · ${progress.reviewFiles} 个待核对` : ''}</span>
         </div>
         <div className="upload-summary-metric">
           <b>{transferringDone ? '处理中' : `${percent}%`}</b>
-          <small>{formatUploadBytes(progress.loadedBytes)} / {formatUploadBytes(progress.totalBytes)}</small>
+          <small>{formatBytes(progress.loadedBytes)} / {formatBytes(progress.totalBytes)}</small>
         </div>
       </div>
       <div
@@ -65,7 +77,7 @@ export default function UploadProgressSummary({ progress }) {
           </summary>
           {detailsOpen ? <div className="upload-summary-files">
             {(progress.order || []).map((key) => progress.items?.[key]).filter(Boolean).map((item) => {
-              const failed = item.status === 'rejected' || item.phase === 'failed';
+              const failed = item.phase !== 'unconfirmed' && (item.status === 'rejected' || item.phase === 'failed');
               const done = item.status === 'fulfilled' || item.phase === 'done';
               const error = failed && (item.error?.userMessage || item.error?.message || (typeof item.error === 'string' ? item.error : ''));
               return (

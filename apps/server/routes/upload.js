@@ -1,6 +1,7 @@
 // routes/upload.js
 const express = require('express');
 const uploadDao = require('../lib/queries/upload');
+const { parseProjectPhotoIds, updateProjectPhotoIds } = require('../lib/queries/photos');
 const { normalizeOriginalFilename } = require('../lib/original_filename');
 const router = express.Router();
 const fs = require('fs');
@@ -13,7 +14,8 @@ const { pipeline } = require('stream/promises');
 const multer = require('multer');
 const sharp = require('sharp');
 const { v4: uuidv4 } = require('uuid');
-const { pool, buildInternalMediaUrl } = require('../db');
+const { pool } = require('../db');
+const { enqueueLocalSimilarity } = require('../lib/image_similarity_jobs');
 const cosStorage = require('../lib/cos_storage');
 const { buildMediaUrl } = require('../lib/media_access');
 const { resolveWorkspace, requireProjectAccess, WorkspaceAccessError } = require('../lib/workspace_access');
@@ -790,7 +792,7 @@ function buildObjectKeys(projectId, originalName, mimeType, mediaType = 'image',
   const originalKey = `${keyPrefix}/${filename}`;
   const thumbKey = mediaType === 'video'
     ? `${keyPrefix}/previews/poster_${path.basename(filename, ext)}.jpg`
-    : `${keyPrefix}/thumbs/thumb_${path.basename(filename, ext)}.jpg`;
+    : cosStorage.imageThumbnailKey(originalKey);
   const publicDownloadKey = mediaType === 'image'
     ? `${keyPrefix}/public/public_${path.basename(filename, ext)}.jpg`
     : null;
@@ -807,21 +809,6 @@ function buildObjectKeys(projectId, originalName, mimeType, mediaType = 'image',
     publicDownloadRel: publicDownloadKey ? `/${publicDownloadKey}` : null,
     playbackRel: playbackKey ? `/${playbackKey}` : null,
   };
-}
-
-function parseProjectPhotoIds(existing) {
-  if (!existing) return [];
-  if (Array.isArray(existing)) return existing.map(Number).filter(Number.isFinite);
-  if (typeof existing === 'string') {
-    try {
-      const parsed = JSON.parse(existing);
-      if (Array.isArray(parsed)) return parsed.map(Number).filter(Number.isFinite);
-    } catch (e) {
-      // fall back to comma-separated legacy values
-    }
-    return existing.split(',').map((s) => Number(String(s).trim())).filter(Number.isFinite);
-  }
-  return [];
 }
 
 async function ensureProjectInScope(db, projectId, orgId, req = null) {
@@ -881,11 +868,10 @@ async function ensureTimelineSectionInProject(db, projectId, orgId, timelineSect
 
 async function appendPhotoIdToProject(conn, projectId, insertedId) {
   if (!projectId || !insertedId) return;
-  const projRow = await uploadDao.findProjectPhotoIdsForUpdate(conn, projectId);
+  const projRow = await uploadDao.findProjectPhotoIdsForUpdate(conn, projectId, insertedId);
   if (!projRow) return;
   const arr = parseProjectPhotoIds(projRow.photo_ids);
-  if (!arr.includes(insertedId)) arr.push(insertedId);
-  await uploadDao.writeProjectPhotoIds(conn, projectId, arr);
+  if (!arr.includes(insertedId)) await updateProjectPhotoIds(conn, projectId, [...arr, insertedId]);
 }
 
 async function createPhotoRecord(payload) {
@@ -1141,59 +1127,6 @@ async function maybeTranscodeToJpeg(file) {
   return false;
 }
 
-function fetchBuffer(url, maxBytes, timeoutMs) {
-  return new Promise((resolve, reject) => {
-    const client = String(url || '').startsWith('https') ? require('https') : require('http');
-    const req = client.get(url, (response) => {
-      if (response.statusCode < 200 || response.statusCode >= 300) {
-        response.resume();
-        reject(new Error(`FETCH_FAILED_${response.statusCode}`));
-        return;
-      }
-      const chunks = [];
-      let total = 0;
-      response.on('data', (chunk) => {
-        total += chunk.length;
-        if (total > maxBytes) {
-          req.destroy(new Error('FETCH_TOO_LARGE'));
-          return;
-        }
-        chunks.push(chunk);
-      });
-      response.on('end', () => resolve(Buffer.concat(chunks)));
-    });
-    req.setTimeout(timeoutMs, () => req.destroy(new Error('FETCH_TIMEOUT')));
-    req.on('error', reject);
-  });
-}
-
-const similarityPending = { normal: [], low: [] };
-const similarityQueuedIds = new Set();
-let similarityRunning = 0;
-
-function drainSimilarityQueue() {
-  const concurrency = Math.max(1, Math.min(2, Number(process.env.IMAGE_SIMILARITY_POST_UPLOAD_CONCURRENCY) || 1));
-  while (similarityRunning < concurrency) {
-    const item = similarityPending.normal.shift() || similarityPending.low.shift();
-    if (!item) return;
-    similarityRunning += 1;
-    Promise.resolve().then(async () => {
-      const imageSim = require('../lib/image_similarity');
-      const thumbUrl = buildInternalMediaUrl(item.thumbRel);
-      const buffer = item.thumbBuffer || await fetchBuffer(thumbUrl,
-        Number(process.env.IMAGE_SIMILARITY_FETCH_MAX_BYTES || 5 * 1024 * 1024),
-        Number(process.env.IMAGE_SIMILARITY_FETCH_TIMEOUT_MS || 15000));
-      const embedding = await imageSim.encodeImageFromBuffer(buffer);
-      await imageSim.saveEmbedding(item.insertedId, embedding);
-    }).catch((err) => console.error('[image_similarity] encode/save failed', err && err.message ? err.message : err))
-      .finally(() => {
-        similarityRunning -= 1;
-        similarityQueuedIds.delete(String(item.insertedId));
-        setImmediate(drainSimilarityQueue);
-      });
-  }
-}
-
 async function enqueuePostUploadJobs({ insertedId, thumbRel, thumbBuffer, photographerId, priority = 'normal' }) {
   if (distributed()) {
     await require('../lib/ai_tags_worker').enqueue({ id: insertedId, relPath: thumbRel, priority });
@@ -1208,12 +1141,7 @@ async function enqueuePostUploadJobs({ insertedId, thumbRel, thumbBuffer, photog
     console.error('[upload] enqueue ai analyze failed:', err && err.message ? err.message : err);
   }
 
-  if (!similarityQueuedIds.has(String(insertedId))) {
-    similarityQueuedIds.add(String(insertedId));
-    similarityPending[priority === 'low' ? 'low' : 'normal'].push({ insertedId, thumbRel,
-      thumbBuffer: priority === 'low' ? null : thumbBuffer });
-    setImmediate(drainSimilarityQueue);
-  }
+  enqueueLocalSimilarity({ insertedId, thumbRel, thumbBuffer, priority });
 
   try {
     const faceAutoWorker = require('../lib/face_auto_worker');
@@ -2061,14 +1989,6 @@ router.enqueuePublicDownloadDerivative = enqueuePublicDownloadDerivative;
 coordinator.register('public-download', 'derivative', payload => enqueuePublicDownloadDerivative(payload, true));
 coordinator.register('video-playback', 'video', payload => enqueueVideoPlaybackTranscode(payload, true));
 coordinator.register('video-postprocess', 'video', payload => enqueueDirectVideoPostProcess(payload, true));
-coordinator.register('image-similarity', 'similarity', async item => {
-  const imageSim = require('../lib/image_similarity');
-  const buffer = await fetchBuffer(buildInternalMediaUrl(item.thumbRel),
-    Number(process.env.IMAGE_SIMILARITY_FETCH_MAX_BYTES || 5 * 1024 * 1024),
-    Number(process.env.IMAGE_SIMILARITY_FETCH_TIMEOUT_MS || 15000));
-  await imageSim.saveEmbedding(item.insertedId, await imageSim.encodeImageFromBuffer(buffer));
-});
-
 router.startSharedCleanup = async () => {
   await sweepStaleVideoTemps();
   scheduleDirectVideoCleanup();

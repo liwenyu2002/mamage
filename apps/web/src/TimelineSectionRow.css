@@ -1,0 +1,14 @@
+.timeline-section-row { min-width: 0; border-radius: 10px; }
+.timeline-section-row[data-drag-over] { outline: 2px solid var(--accent, #4c8dff); }
+.timeline-section-row[data-dragging] { opacity: .5; }
+.timeline-order-controls { display: flex; gap: 2px; align-items: center; }
+.timeline-order-controls button {
+  display: inline-grid; place-items: center; width: 28px; height: 32px; padding: 0; cursor: pointer;
+  color: inherit; background: var(--album-field-fill, transparent); border: 1px solid var(--glass-line, currentColor); border-radius: 8px;
+}
+.timeline-order-controls button:disabled { opacity: .35; cursor: default; }
+.timeline-order-grip { display: inline-flex; align-items: center; cursor: grab; user-select: none; }
+@media (max-width: 768px), (pointer: coarse) {
+  .timeline-order-grip { display: none; }
+  .timeline-order-controls button { width: 32px; height: 34px; }
+}

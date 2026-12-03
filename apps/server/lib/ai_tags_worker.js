@@ -1,10 +1,11 @@
-const { analyze, analyzePhoto, analyzeDescriptions, headRequest } = require('../ai_function/ai_for_tags/ai_for_tags');
+const { getVisionProvider, analyze, analyzePhoto, analyzeDescriptions, headRequest } = require('../ai_function/ai_for_tags/ai_for_tags');
 const { pool, buildInternalMediaUrl } = require('../db');
 const { analyzeVideo } = require('./video_analysis');
 const { probeVideo } = require('./video_render');
 const { resolveVideoAnalysisInput } = require('./video_semantic_source');
 const { coordinator, distributed } = require('./distributed_runtime');
 const { planFailure, taskError, errorDetails } = require('./background_task_failure');
+const { automaticDescriptionUpdate, automaticTagUpdate } = require('./photo_editorial_metadata');
 
 const CONCURRENCY = 1; // 串行处理，避免并发调用耗尽本地视觉模型
 const MAX_RETRIES = Math.max(0, Math.min(3, Number(process.env.AI_TAGS_MAX_RETRIES || 1)));
@@ -74,7 +75,7 @@ async function updatePhotoAiStatus(photoId, status, options = {}) {
 function isRetryableAiError(err) {
   const code = String((err && err.code) || '').toUpperCase();
   const message = String((err && err.message) || err || '').toLowerCase();
-  if (['AI_REQUEST_TIMEOUT', 'AI_REQUEST_ABORTED', 'ETIMEDOUT', 'ECONNRESET', 'ECONNREFUSED', 'EPIPE'].includes(code)) return true;
+  if (['AI_GENERATION_EMPTY', 'AI_REQUEST_TIMEOUT', 'AI_REQUEST_ABORTED', 'ETIMEDOUT', 'ECONNRESET', 'ECONNREFUSED', 'EPIPE'].includes(code)) return true;
   if (/deadline exceeded|request timeout|socket timeout|response aborted|socket hang up|connection reset|connection refused/.test(message)) return true;
   const status = Number(err && err.statusCode);
   return Number.isFinite(status) && status >= 500 && status < 600;
@@ -142,16 +143,18 @@ async function processVideoSemantic(item, row) {
     ? String(analysis.global.description || analysis.global.summary).slice(0, 2000)
     : null;
   const tags = normalizeVideoSemanticTags(analysis);
+  const caption = automaticDescriptionUpdate(description);
+  const tagUpdate = automaticTagUpdate(tags.length ? JSON.stringify(tags) : null);
   await persistVideoSemantic(item.id, analysis);
   await pool.query(
     `UPDATE photos
-     SET description = COALESCE(?, description),
-         tags = COALESCE(?, tags),
+     SET ${caption.sql},
+         ${tagUpdate.sql},
          ai_status = 'done',
          ai_error = NULL,
          ai_finished_at = NOW()
      WHERE id = ?`,
-    [description, tags.length ? JSON.stringify(tags) : null, item.id]
+    [...caption.params, ...tagUpdate.params, item.id]
   );
   console.log('[ai_tags_worker] full-duration video semantic analysis completed', item.id, {
     duration: analysis && analysis.coverage && analysis.coverage.duration,
@@ -196,6 +199,10 @@ async function _processOne(item) {
       return;
     }
 
+    if (getVisionProvider() === 'off') {
+      await updatePhotoAiStatus(item.id, 'skipped');
+      return;
+    }
     const analysisRel = originalRel || thumbRel;
     const imageUrl = analysisRel ? buildInternalMediaUrl(analysisRel) : null;
     const thumbUrl = thumbRel ? buildInternalMediaUrl(thumbRel) : null;
@@ -241,68 +248,60 @@ async function _processOne(item) {
       }
     }
 
-    if (result) {
-      if (distributed() && result.descriptionReviewError) throw result.descriptionReviewError;
-      const description = result.description || null;
-      const detailedDescription = result.detailedDescription || null;
-      const tags = (result.tags && result.tags.length) ? JSON.stringify(result.tags) : null;
-      const tagUpdate = require('./college_window_policy').automaticTags(tags);
-      const aiScore = Number.isFinite(result.score) ? Math.max(0, Math.min(100, Math.round(result.score))) : null;
-      const aiQuality = result.quality ? JSON.stringify(result.quality) : null;
-      const ocrText = typeof result.ocrText === 'string' && result.ocrText ? result.ocrText : null;
+    if (distributed() && result?.descriptionReviewError) throw result.descriptionReviewError;
+    const description = result?.description?.trim() || null;
+    const detailedDescription = result?.detailedDescription?.trim() || null;
+    const tags = Array.isArray(result?.tags) && result.tags.length ? JSON.stringify(result.tags) : null;
+    const caption = automaticDescriptionUpdate(description);
+    const tagUpdate = automaticTagUpdate(tags);
+    const aiScore = Number.isFinite(result?.score) ? Math.max(0, Math.min(100, Math.round(result.score))) : null;
+    const aiQuality = result?.quality ? JSON.stringify(result.quality) : null;
+    const hasOcr = typeof result?.ocrText === 'string';
 
-      // 如果模型返回了空结果（没有 description 且没有 tags），在终端打印详细信息以便排查
-      if (!description && !tags) {
+    if (!description && !detailedDescription && !tags && aiScore === null && !aiQuality && !(hasOcr && result.ocrText.trim())) {
+      throw taskError('AI_GENERATION_EMPTY', {stage:'generate', reason:'empty'});
+    }
+
+    try {
+      await pool.query(
+        `UPDATE photos
+         SET ${caption.sql},
+             detailed_description = ?,
+             ${tagUpdate.sql},
+             ai_score = COALESCE(?, ai_score),
+             ai_quality = COALESCE(?, ai_quality),
+             ${hasOcr ? 'ocr_text = ?,' : ''}
+             ai_status = 'done',
+             ai_error = NULL,
+             ai_finished_at = NOW()
+         WHERE id = ?`,
+        [...caption.params, detailedDescription, ...tagUpdate.params, aiScore, aiQuality, ...(hasOcr ? [result.ocrText || null] : []), item.id]
+      );
+      console.log('[ai_tags_worker] updated photo', item.id, aiScore !== null ? `score=${aiScore}` : '(no score)');
+      if (process.env.PHOTO_PERSON_OBSERVATIONS_ENABLED === '1') {
+        try { await require('./search_visual_worker').enqueuePhoto(item.id); }
+        catch { console.warn('[ai_tags_worker] person observation enqueue unavailable:', item.id); }
+      }
+    } catch (dbErr) {
+      if (distributed()) throw taskError('AI_PERSIST_FAILED', { stage: 'persist', cause: dbErr });
+      // A missing new column must not silently discard the detailed result.
+      if (dbErr?.code === 'ER_BAD_FIELD_ERROR' && /detailed_description|description_source|tags_source/i.test(String(dbErr.message))) throw dbErr;
+      if (dbErr && (dbErr.code === 'ER_BAD_FIELD_ERROR' || String(dbErr.message || '').includes('Unknown column'))) {
         try {
-          console.warn('[ai_tags_worker] empty result from AI for photoId=', item.id);
-        } catch (logErr) {
-          console.error('[ai_tags_worker] failed to print empty result for', item.id, logErr && logErr.message ? logErr.message : logErr);
+          await pool.query(
+            `UPDATE photos SET ${caption.sql}, ${tagUpdate.sql} WHERE id = ?`,
+            [...caption.params, ...tagUpdate.params, item.id]
+          );
+          // 缺列降级也必须收尾 ai_status，否则照片停在 running 被 requeueStuckPhotos 永久循环重分析
+          await updatePhotoAiStatus(item.id, 'done');
+          console.warn('[ai_tags_worker] updated photo', item.id, 'WITHOUT ai_score/ai_quality — run migration 20260711_001_ai_quality.sql');
+        } catch (fallbackErr) {
+          console.error('[ai_tags_worker] DB update failed for', item.id, fallbackErr && fallbackErr.message ? fallbackErr.message : fallbackErr);
         }
+      } else {
+        await updatePhotoAiStatus(item.id, 'failed', { error: dbErr && dbErr.message ? dbErr.message : dbErr });
+        console.error('[ai_tags_worker] DB update failed for', item.id, dbErr && dbErr.message ? dbErr.message : dbErr);
       }
-
-      try {
-        await pool.query(
-          `UPDATE photos
-           SET description = COALESCE(?, description),
-               detailed_description = ?,
-               tags = ${tagUpdate.sql},
-               ai_score = COALESCE(?, ai_score),
-               ai_quality = COALESCE(?, ai_quality),
-               ocr_text = COALESCE(?, ocr_text),
-               ai_status = 'done',
-               ai_error = NULL,
-               ai_finished_at = NOW()
-           WHERE id = ?`,
-          [description, detailedDescription, ...tagUpdate.params, aiScore, aiQuality, ocrText, item.id]
-        );
-        console.log('[ai_tags_worker] updated photo', item.id, aiScore !== null ? `score=${aiScore}` : '(no score)');
-        if (process.env.PHOTO_PERSON_OBSERVATIONS_ENABLED === '1') {
-          try { await require('./search_visual_worker').enqueuePhoto(item.id); }
-          catch { console.warn('[ai_tags_worker] person observation enqueue unavailable:', item.id); }
-        }
-      } catch (dbErr) {
-        if (distributed()) throw taskError('AI_PERSIST_FAILED', { stage: 'persist', cause: dbErr });
-        // A missing new column must not silently discard the detailed result.
-        if (dbErr?.code === 'ER_BAD_FIELD_ERROR' && /detailed_description/i.test(String(dbErr.message))) throw dbErr;
-        if (dbErr && (dbErr.code === 'ER_BAD_FIELD_ERROR' || String(dbErr.message || '').includes('Unknown column'))) {
-          try {
-            await pool.query(
-              `UPDATE photos SET description = COALESCE(?, description), tags = ${tagUpdate.sql} WHERE id = ?`,
-              [description, ...tagUpdate.params, item.id]
-            );
-            // 缺列降级也必须收尾 ai_status，否则照片停在 running 被 requeueStuckPhotos 永久循环重分析
-            await updatePhotoAiStatus(item.id, 'done');
-            console.warn('[ai_tags_worker] updated photo', item.id, 'WITHOUT ai_score/ai_quality — run migration 20260711_001_ai_quality.sql');
-          } catch (fallbackErr) {
-            console.error('[ai_tags_worker] DB update failed for', item.id, fallbackErr && fallbackErr.message ? fallbackErr.message : fallbackErr);
-          }
-        } else {
-          await updatePhotoAiStatus(item.id, 'failed', { error: dbErr && dbErr.message ? dbErr.message : dbErr });
-          console.error('[ai_tags_worker] DB update failed for', item.id, dbErr && dbErr.message ? dbErr.message : dbErr);
-        }
-      }
-    } else {
-      await updatePhotoAiStatus(item.id, 'done');
     }
   } catch (err) {
     if (distributed()) {
@@ -339,10 +338,10 @@ function _drain() {
     });
 }
 
-function enqueue(item) {
+function enqueue(item, { connection } = {}) {
   if (!item || !item.id) return;
   if (distributed()) return coordinator.enqueue('semantic', item.id, item,
-    { priority: item.priority === 'low' || item.isVideo ? 100 : 0 });
+    { connection, priority: item.priority === 'low' || item.isVideo ? 100 : 0 });
   if (stopping) return;
   const key = String(item.id);
   if (queuedIds.has(key)) return; // 已在队列/处理中，跳过
@@ -411,9 +410,10 @@ coordinator.register('photo-description', 'vision', async item => {
   const source = row.thumb_url || row.url;
   if (!source) throw new Error('DESCRIPTION_SOURCE_MISSING');
   const result = await analyzeDescriptions(buildInternalMediaUrl(source));
-  await pool.query(`UPDATE photos SET description=?,detailed_description=?
+  const caption = automaticDescriptionUpdate(result.description);
+  await pool.query(`UPDATE photos SET ${caption.sql},detailed_description=?
     WHERE id=? AND url <=> ? AND thumb_url <=> ?`,
-  [result.description,result.detailedDescription,row.id,row.url,row.thumb_url]);
+  [...caption.params,result.detailedDescription,row.id,row.url,row.thumb_url]);
 });
 
 // 确保用于记录 AI 错误的表存在（若不存在则创建）

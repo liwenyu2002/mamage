@@ -1,3 +1,4 @@
+import { downloadBlob } from './utils/downloadBlob.js';
 import React from 'react';
 import { Images, Plus, Download, Trash2, ArrowLeft, ArrowRight, SlidersHorizontal, FileDown, PanelsTopLeft, Ruler, Users, ShieldCheck, X, FileImage, Pencil } from 'lucide-react';
 import { Button, GlassSelect } from './ui';
@@ -13,7 +14,7 @@ import { getMyMembershipRequests } from './services/workspaceJoinService';
 import { DEFAULT_PHOTO_ADJUSTMENTS, buildPhotoAdjustments, getToneAdjustmentKey } from './utils/photoAdjustments';
 import { rotatedSize, cropPixels, fitCropAspect, straightenedCrop } from '../../server/lib/photo_tone/geometry.mjs';
 import { printDimensions } from './utils/personalImageLayout';
-import { readPersonalFile, exportPersonalImage, exportPersonalZip, renderPersonalCollage, encodePersonalCanvas, downloadPersonalBlob } from './utils/personalImageTools';
+import { readPersonalFile, exportPersonalImage, exportPersonalZip, renderPersonalCollage, encodePersonalCanvas } from './utils/personalImageTools';
 import './PersonalWorkspace.css';
 import { getNavigation } from './utils/navigation';
 
@@ -202,20 +203,20 @@ export default function PersonalWorkspace({ currentUser, membershipSummary, onEn
         const { exportPersonalPdf } = await import(/* webpackChunkName: "personal-pdf" */ './utils/personalPdf');
         const result = await exportPersonalPdf(items, { ...pdf, signal: abort.signal }, (done, total) => setProgress(`${done} / ${total} 页`));
         if (!alive.current || abort.signal.aborted) return;
-        downloadPersonalBlob(result.blob, result.name); setResult({ pages: result.pages, bytes: result.blob.size });
+        downloadBlob(result.blob, result.name); setResult({ pages: result.pages, bytes: result.blob.size });
       } else if (tool === 'collage') {
         const result = await encodePersonalCanvas(collageCanvas.current, { format: 'png', maxEdge: Math.max(collageSize.width, collageSize.height), signal: abort.signal });
         if (!alive.current || abort.signal.aborted) return;
-        downloadPersonalBlob(result.blob, 'mamage-figure-panels.png'); setResult({ ...result, bytes: result.blob.size });
+        downloadBlob(result.blob, 'mamage-figure-panels.png'); setResult({ ...result, bytes: result.blob.size });
       } else if (tool === 'compress' && items.length > 1) {
         const result = await exportPersonalZip(items, { format, maxEdge, targetKB: limitSize ? targetKB : 0, allowResize, signal: abort.signal }, (done, total) => setProgress(`${done} / ${total}`));
         if (!alive.current || abort.signal.aborted) return;
-        downloadPersonalBlob(result.blob, 'mamage-images.zip'); setResult({ count: result.results.length, bytes: result.blob.size });
+        downloadBlob(result.blob, 'mamage-images.zip'); setResult({ count: result.results.length, bytes: result.blob.size });
       } else {
         const result = await exportPersonalImage(active, { format, maxEdge: tool === 'compress' ? maxEdge : Math.max(output.width, output.height),
           targetKB: tool === 'compress' && limitSize ? targetKB : 0, allowResize, signal: abort.signal });
         if (!alive.current || abort.signal.aborted) return;
-        downloadPersonalBlob(result.blob, result.name); setResult({ ...result, bytes: result.blob.size });
+        downloadBlob(result.blob, result.name); setResult({ ...result, bytes: result.blob.size });
         if (tool === 'edit' || tool === 'markup') setItems(previous => previous.map(item => item.id === active.id ? { ...item, exportedKey: editKey } : item));
       }
     } catch (e) { if (e.name !== 'AbortError' && alive.current) setError(e.message); }

@@ -21,7 +21,7 @@ export default function TemplatePanel({
   return (
     <div className="tpl-panel">
       <div className="tpl-panel-hint">
-        模板包含<b>占位文</b>与<b>占位图</b>：占位文由 AI 按简报生成；占位图<b>直接点它</b>即可换图（支持相册浏览与 AI 搜图），或用下方「AI 配图」批量选。
+        模板包含<b>占位文</b>与<b>占位图</b>：占位文由 AI 按简报生成；占位图<b>直接点它</b>即可换图（支持相册浏览与 AI 搜图），或用下方「为占位图配图」批量选。
       </div>
 
       <div className="tpl-list">
@@ -58,6 +58,8 @@ export default function TemplatePanel({
         >
           ✨ AI 填充占位文{slots.length ? `（待填 ${slots.length} 处）` : ''}
         </button>
+        {placeholderImageCount > 0 && <button type="button" className="tpl-btn is-block"
+          disabled={aiBusy} onClick={onAutoImageFill}>为 {placeholderImageCount} 张占位图配图</button>}
         {aiOpen ? (
           <div className="tpl-ai-body">
             {slots.length ? (
@@ -82,16 +84,6 @@ export default function TemplatePanel({
             >
               {aiBusy ? 'AI 正在撰写…' : '生成并填入模板'}
             </button>
-            {typeof placeholderImageCount === 'number' && placeholderImageCount > 0 ? (
-              <button
-                type="button"
-                className="tpl-btn is-block"
-                disabled={aiBusy}
-                onClick={() => onAutoImageFill && onAutoImageFill()}
-              >
-                🖼 AI 配图（{placeholderImageCount} 张占位图）
-              </button>
-            ) : null}
           </div>
         ) : null}
       </div>

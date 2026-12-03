@@ -1,3 +1,4 @@
+import { requestDeadline } from './requestDeadline';
 import { isNewsBatchDone } from '../utils/newsWriterState';
 
 function delay(ms, signal) {
@@ -13,12 +14,9 @@ export async function pollNewsBatch({ id, getBatch, onResponse, onError, signal,
   hiddenIntervalMs = 15000, requestTimeoutMs = 20000, isHidden = () => document.hidden }) {
   let failures = 0;
   while (!signal.aborted) {
-    const requestController = new AbortController();
-    const abort = () => requestController.abort();
-    signal.addEventListener('abort', abort, { once: true });
-    const timer = setTimeout(abort, requestTimeoutMs);
+    const deadline = requestDeadline(signal, requestTimeoutMs);
     try {
-      const response = await getBatch(id, { signal: requestController.signal });
+      const response = await getBatch(id, { signal: deadline.signal });
       if (signal.aborted) return;
       await onResponse(response, () => !signal.aborted);
       if (signal.aborted) return;
@@ -32,8 +30,7 @@ export async function pollNewsBatch({ id, getBatch, onResponse, onError, signal,
       if (fatal) return;
       failures += 1;
     } finally {
-      clearTimeout(timer);
-      signal.removeEventListener('abort', abort);
+      deadline.close();
     }
     await delay(isHidden() ? hiddenIntervalMs : Math.min(15000, intervalMs * 2 ** failures), signal);
   }

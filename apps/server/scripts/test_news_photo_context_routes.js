@@ -67,7 +67,8 @@ test('preview, generate and batch send authorized authoritative context even for
   }
   assert.equal((await submit(news, '/generate/batch', material)).statusCode, 202);
   containsContext(jobs.at(-1)[5]);
-  assert.deepEqual(JSON.parse(batches.at(-1)[3]).selectedPhotos[0].faceNames, ['当前人物']);
+  assert.equal(JSON.parse(batches.at(-1)[3]).selectedPhotos, undefined);
+  assert.deepEqual(JSON.parse(batches.at(-1)[4]), [1]);
 });
 
 test('both revision routes hydrate selected photos without turning AI context into confirmed facts', async () => {
@@ -94,7 +95,8 @@ test('server grant removal suppresses face metadata in model inputs and batch sn
   try {
     assert.equal((await submit(news, '/generate/batch', material)).statusCode, 202);
     assert.doesNotMatch(jobs.at(-1)[5], /当前人物|过期姓名/);
-    assert.deepEqual(JSON.parse(batches.at(-1)[3]).selectedPhotos[0].faceNames, []);
+    assert.doesNotMatch(batches.at(-1)[3], /当前人物|过期姓名|faceNames/);
+    assert.deepEqual(JSON.parse(batches.at(-1)[4]), [1]);
     assert.equal((await submit(wechat, '/revision', revision)).statusCode, 202);
     assert.doesNotMatch(jobs.at(-1)[2], /当前人物|过期姓名/);
   } finally { faceAllowed = true; }

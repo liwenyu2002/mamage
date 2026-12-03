@@ -24,6 +24,7 @@ async function main() {
           if (sessionStorage.getItem('block-seeded')) return;
           sessionStorage.setItem('block-seeded', '1');
           localStorage.setItem(draftKey, JSON.stringify({ channelContent: { wechat_article: { title: '学生实践交流', markdownText: markdown, photos: [] } },
+            selectedPhotos: [{id:9201,url:'/__news-qa/images/1681.jpg?old=1',thumbUrl:'/__news-qa/images/1681.jpg'}],
             activeChannelKey: 'wechat_article', selectedChannels: ['wechat_article'] }));
         }, { draftKey, markdown });
         await page.goto(`http://127.0.0.1:${server.address().port}/?channel=wechat`);
@@ -112,7 +113,34 @@ async function main() {
         const originalURL = await photo.locator('img').getAttribute('src');
         const photoIndex = Number(await photo.getAttribute('data-news-index'));
         const photoHandle = page.getByRole('button', { name: `编辑第 ${photoIndex + 1} 个内容块`, exact: true });
-        await photoHandle.hover(); await photoHandle.click(); await menu.getByRole('button', { name: '移除图题', exact: true }).click();
+        await photoHandle.hover(); await photoHandle.click();
+        const checkSource = async () => {
+          await menu.getByRole('button',{name:'核对图库原图'}).click();
+          const viewer = page.getByRole('dialog',{name:'照片预览'});
+          await viewer.waitFor();
+          const captionCard = viewer.getByRole('region',{name:'稿件图题'});
+          if (!(await captionCard.isVisible())) {
+            const info = viewer.locator('[aria-controls="photo-preview-details"]');
+            if (await info.getAttribute('aria-expanded') !== 'true') await info.click();
+          }
+          await captionCard.getByText('活动现场',{exact:true}).waitFor();
+          await viewer.getByText('编辑刚核实的活动现场画面',{exact:true}).waitFor();
+          assert.match(await viewer.locator('.viewer-carousel-img').getAttribute('src'), /fresh=1/);
+          await viewer.locator('.viewer-details-panel').screenshot({path:path.join(output, 'caption-evidence-'+width+'.png')});
+          await viewer.getByRole('button',{name:'关闭预览'}).click();
+          assert.equal(await photoHandle.evaluate(node=>node===document.activeElement), true);
+        };
+        await checkSource();
+        await page.evaluate(() => {window.__denyMaterialSource = true;});
+        await photoHandle.click();
+        await menu.getByRole('button',{name:'核对图库原图'}).click();
+        const deniedViewer = page.getByRole('dialog',{name:'照片预览'});
+        await deniedViewer.getByText('这张照片已移除或当前没有查看权限').waitFor();
+        assert.equal(await deniedViewer.locator('.viewer-carousel-img').count(),0);
+        await deniedViewer.getByRole('button',{name:'关闭预览'}).click();
+        await page.evaluate(() => {window.__denyMaterialSource = false;});
+        await photoHandle.click();
+        await menu.getByRole('button', { name: '移除图题', exact: true }).click();
         assert.equal(await caption.isVisible(), false);
         assert.equal(await caption.evaluate(element => element.contains(document.activeElement)), false, 'keyboard focus never remains in the removed caption');
         assert.equal(await photo.locator('img').getAttribute('src'), originalURL, 'removing a caption never changes the photo');
@@ -139,7 +167,7 @@ async function main() {
         assert.equal(await photo.locator('img').getAttribute('src'), originalURL);
         assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1));
         assert.deepEqual(errors, []);
-        console.log(JSON.stringify({ width, passed: true, blockMenu: true, hoveredTargetOnly: true, gapInsertion: true, blankReload: true, undoRedo: true, photoCaptionToggle: true }));
+        console.log(JSON.stringify({ width, passed: true, blockMenu: true, hoveredTargetOnly: true, gapInsertion: true, blankReload: true, undoRedo: true, photoCaptionToggle: true, scopedCaptionSource: true }));
       } catch (error) {
         await page.screenshot({ path: path.join(output, `block-controls-failure-${width}.png`), fullPage: true }); throw error;
       } finally { await context.close(); }

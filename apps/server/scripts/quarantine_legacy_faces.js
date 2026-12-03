@@ -3,14 +3,14 @@ const path = require('path');
 const os = require('os');
 const zlib = require('zlib');
 const crypto = require('crypto');
-const { LEGACY_BLOCKED_STATUS, usableFaceSql } = require('../lib/face_result_policy');
+const { LEGACY_BLOCKED_STATUS, usableFaceSql, PROTECTED_FEEDBACK_KINDS_SQL } = require('../lib/face_result_policy');
 
 // Only the deployed 2026-10-09 matcher writes clusterMatchMargin. Explicit human feedback is separate.
 const LEGACY_PREDICATE = `JSON_EXTRACT(f.extra, '$.recognitionRevision') IS NULL
   AND JSON_EXTRACT(f.extra, '$.clusterMatchMargin') IS NULL
   AND ${usableFaceSql('f')}
   AND NOT EXISTS (SELECT 1 FROM face_identity_feedback reviewed
-    WHERE reviewed.face_id = f.id AND reviewed.sample_kind IN ('explicit', 'group'))`;
+    WHERE reviewed.face_id = f.id AND reviewed.sample_kind IN ${PROTECTED_FEEDBACK_KINDS_SQL})`;
 
 async function quarantineLegacyFaces(pool, { apply = false, backupDir } = {}) {
   if (!apply) {

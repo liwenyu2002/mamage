@@ -1,10 +1,11 @@
 const express = require('express');
 const router = express.Router();
 const crypto = require('crypto');
+const { parseRecordId } = require('../lib/record_id');
 
 const shareDao = require('../lib/queries/share_links');
 const { pool } = require('../db');
-const { buildMediaUrl, buildShareOriginalUrl } = require('../lib/media_access');
+const { buildMediaUrl, publicPhotoMedia } = require('../lib/media_access');
 const { loadPublicFolderShare } = require('../lib/public_folder_share');
 const { publicFolderPhotoScope } = require('../lib/folder_shares');
 const { requirePermission } = require('../lib/permissions');
@@ -96,20 +97,19 @@ router.post('/', requirePermission('photos.view'), async (req, res) => {
             expiresAt = new Date(Date.now() + seconds * 1000);
         }
 
+        const projectId = shareType === 'project' ? parseRecordId(body.projectId) : null;
+        const photoIds = shareType === 'collection' && Array.isArray(body.photoIds)
+            ? [...new Set(body.photoIds.map(parseRecordId))] : null;
+        if (shareType === 'project' && !projectId) {
+            return res.status(400).json({ error: 'INVALID_PARAM', message: 'projectId is required for project share' });
+        }
+        if (shareType === 'collection' && (!photoIds?.length || photoIds.includes(null))) {
+            return res.status(400).json({ error: 'INVALID_PARAM', message: 'photoIds must contain a valid ID for each selected photo' });
+        }
+
         conn = await pool.getConnection();
         await conn.beginTransaction();
-
-        let projectId = null;
-        let photoIds = null;
-
         if (shareType === 'project') {
-            projectId = body.projectId !== undefined && body.projectId !== null ? parseInt(body.projectId, 10) : null;
-            if (!projectId || Number.isNaN(projectId)) {
-                await conn.rollback();
-                conn.release(); conn = null;
-                return res.status(400).json({ error: 'INVALID_PARAM', message: 'projectId is required for project share' });
-            }
-
             const projRows = await shareDao.findProjectInOrg(conn, { projectId, orgId });
             if (!projRows.length) {
                 await conn.rollback();
@@ -123,18 +123,6 @@ router.post('/', requirePermission('photos.view'), async (req, res) => {
         }
 
         if (shareType === 'collection') {
-            const raw = Array.isArray(body.photoIds) ? body.photoIds : [];
-            photoIds = raw
-                .map((n) => parseInt(n, 10))
-                .filter((n) => Number.isFinite(n) && n > 0);
-            // de-dup
-            photoIds = Array.from(new Set(photoIds));
-
-            if (!photoIds.length) {
-                await conn.rollback();
-                conn.release(); conn = null;
-                return res.status(400).json({ error: 'INVALID_PARAM', message: 'photoIds must be a non-empty array for collection share' });
-            }
             if (workspace.enabled || workspace.ownPhotosOnly) {
                 const sourcePhotos = await requirePhotosAccess(req, photoIds, 'read', conn);
                 if (sourcePhotos.some((photo) => Number(photo.unit_id) !== workspace.unitId)) {
@@ -365,108 +353,25 @@ router.get('/:code', async (req, res) => {
             });
         }
 
-        const limit = normalizeLimit(req.query.limit, 100);
-        const offset = normalizeOffset(req.query.offset);
+        const photoId = parseRecordId(req.query.photoId);
+        if (req.query.photoId != null && !photoId) return res.status(400).json({ error: 'INVALID_PHOTO' });
+        const cursor = req.query.cursor;
+        const limit = photoId ? 1 : normalizeLimit(req.query.limit, 100);
+        const offset = photoId ? 0 : normalizeOffset(req.query.offset);
         if (share.folder_share_id) {
             const projectId = req.query.projectId == null ? null : Number(req.query.projectId);
             if (req.query.projectId != null && (!Number.isSafeInteger(projectId) || projectId <= 0)) return res.status(400).json({ error: 'INVALID_PROJECT' });
-            const data = await loadPublicFolderShare(pool, share, { projectId, limit, offset });
+            const data = await loadPublicFolderShare(pool, share, { projectId, photoId, limit, offset, cursor });
             if (!data) return res.status(404).json({ error: 'NOT_FOUND' });
-            return res.json(data);
+            return res.json({ ...data, remainingSeconds });
         }
 
-        let photos = [];
         let timelineSections = [];
-
-        if (share.share_type === 'project') {
-            try {
-                timelineSections = await shareDao.listTimelineSections(pool, share.project_id);
-            } catch (e) {
-                timelineSections = [];
-            }
-            const pRows = await shareDao.queryRows(pool, { sql:
-                `
-						SELECT
-							p.id,
-							p.uuid,
-							p.project_id      AS projectId,
-							p.timeline_section_id AS timelineSectionId,
-							pts.name          AS timelineSectionName,
-							pts.section_time  AS timelineSectionTime,
-							p.url,
-							p.thumb_url       AS thumbUrl,
-							p.public_download_url AS publicDownloadUrl,
-						p.playback_url    AS playbackUrl,
-						p.title,
-						p.description,
-						p.tags,
-						p.type,
-						p.photographer_id AS photographerId,
-						u.name            AS photographerName,
-						p.created_at      AS createdAt,
-						p.updated_at      AS updatedAt
-						FROM photos p
-						LEFT JOIN users u ON p.photographer_id = u.id
-						LEFT JOIN project_timeline_sections pts ON p.timeline_section_id = pts.id
-						${share.unit_id && share.sync_mode === 'approval'
-                            ? 'JOIN share_link_items approved ON approved.photo_id = p.id AND approved.share_id = ?' : ''}
-						WHERE p.project_id = ? AND p.organization_id = ?
-                        ${share.unit_id ? 'AND p.unit_id = ?' : ''}
-					ORDER BY p.created_at DESC
-					LIMIT ? OFFSET ?
-				`,
-                params: [...(share.unit_id && share.sync_mode === 'approval' ? [share.id] : []),
-                    share.project_id, share.organization_id,
-                    ...(share.unit_id ? [share.unit_id] : []), limit, offset] });
-            photos = pRows;
-        } else {
-            const pRows = await shareDao.queryRows(pool, { sql:
-                `
-					SELECT
-							p.id,
-							p.uuid,
-							p.project_id      AS projectId,
-							p.timeline_section_id AS timelineSectionId,
-							pts.name          AS timelineSectionName,
-							pts.section_time  AS timelineSectionTime,
-							p.url,
-						p.thumb_url       AS thumbUrl,
-						p.public_download_url AS publicDownloadUrl,
-						p.playback_url    AS playbackUrl,
-						p.title,
-						p.description,
-						p.tags,
-						p.type,
-						p.photographer_id AS photographerId,
-						u.name            AS photographerName,
-						p.created_at      AS createdAt,
-						p.updated_at      AS updatedAt,
-						s.sort_order      AS sortOrder
-						FROM share_link_items s
-						INNER JOIN photos p ON s.photo_id = p.id
-						LEFT JOIN users u ON p.photographer_id = u.id
-						LEFT JOIN project_timeline_sections pts ON p.timeline_section_id = pts.id
-						WHERE s.share_id = ? AND p.organization_id = ?
-                        ${share.unit_id ? 'AND p.unit_id = ?' : ''}
-					ORDER BY s.sort_order ASC, s.id ASC
-					LIMIT ? OFFSET ?
-				`,
-                params: [share.id, share.organization_id,
-                    ...(share.unit_id ? [share.unit_id] : []), limit, offset] });
-            photos = pRows || [];
+        if (share.share_type === 'project' && !photoId) {
+            timelineSections = await shareDao.listTimelineSections(pool, share.project_id).catch(() => []);
         }
-
-        const mapped = photos.map((p) => ({
-            ...p,
-            url: (p.type !== 'video'
-                ? (buildShareOriginalUrl(p.url, { shareId: share.id, photoId: p.id })
-                    || buildMediaUrl(p.publicDownloadUrl || p.thumbUrl, { shareId: share.id, photoId: p.id }))
-                : buildMediaUrl(p.playbackUrl || p.thumbUrl, { shareId: share.id, photoId: p.id })),
-            thumbUrl: p.thumbUrl ? buildMediaUrl(p.thumbUrl, { shareId: share.id, photoId: p.id }) : null,
-            publicDownloadUrl: p.publicDownloadUrl ? buildMediaUrl(p.publicDownloadUrl, { shareId: share.id, photoId: p.id }) : null,
-            playbackUrl: p.playbackUrl ? buildMediaUrl(p.playbackUrl, { shareId: share.id, photoId: p.id }) : null,
-            playback_url: p.playbackUrl ? buildMediaUrl(p.playbackUrl, { shareId: share.id, photoId: p.id }) : null,
-        }));
+        const { photos, hasMore, nextCursor } = await shareDao.listPublicPhotos(pool, share, { photoId, limit, offset, cursor });
+        const mapped = photos.map(photo => ({ ...photo, ...publicPhotoMedia(photo, share.id) }));
 
         res.json({
             code: share.code,
@@ -481,11 +386,12 @@ router.get('/:code', async (req, res) => {
             revokedAt: revokedAtIso,
             remainingSeconds,
             timelineSections,
-            photos: mapped,
+            photos: mapped, hasMore, nextCursor,
             limit,
             offset
         });
     } catch (err) {
+        if (err.code === 'INVALID_CURSOR') return res.status(400).json({ error: err.code });
         console.error('[GET /api/share/:code] error:', err && err.stack ? err.stack : err);
         res.status(500).json({ error: 'Internal server error' });
     }

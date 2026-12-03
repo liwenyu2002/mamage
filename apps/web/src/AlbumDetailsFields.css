@@ -195,7 +195,7 @@
   border-color: var(--glass-control-line);
 }
 :root .album-form-modal :is(.mamage-dtp-placeholder, .mamage-dtp-icon, .cam-section-heading span,
-  .cam-link-import-note, .cam-timeline-toggle em, .cam-timeline-drag, .cam-upload-group-title em,
+  .cam-link-import-note, .cam-timeline-toggle em, .cam-upload-group-title em,
   .cam-upload-group-count, .cam-upload-group-empty) { color: var(--album-form-muted); }
 :root .album-form-modal :is(.cam-section-heading, .cam-timeline-toggle, .cam-upload-section) { color: var(--glass-ink); }
 :root .album-form-modal :is(.cam-icon-button, .cam-add-section, .cam-file-picker) {

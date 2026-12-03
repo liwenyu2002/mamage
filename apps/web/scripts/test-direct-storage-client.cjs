@@ -2,18 +2,31 @@ const fs=require('node:fs'),path=require('node:path'),vm=require('node:vm'),asse
 const {test}=require('node:test');
 const {createRequire}=require('node:module'),runtime=createRequire(path.resolve(__dirname,'../package.json'));
 const {transformSync,parseSync,traverse,types,transformFromAstSync}=runtime('@babel/core');
-const code=transformSync(fs.readFileSync(path.resolve(__dirname,'../src/services/directStorage.js'),'utf8'),{
-  filename:'directStorage.js',configFile:false,babelrc:false,plugins:[runtime.resolve('@babel/plugin-transform-modules-commonjs')],
-}).code;
+function compileService(name) {
+  return transformSync(fs.readFileSync(path.resolve(__dirname, '../src/services/' + name + '.js'), 'utf8'), {
+    filename: name + '.js', configFile: false, babelrc: false, plugins: [runtime.resolve('@babel/plugin-transform-modules-commonjs')],
+  }).code;
+}
+const code = compileService('directStorage');
+const cacheCode = compileService('directMediaCache');
+const requestCode = compileService('request');
+const sessionCode = compileService('sessionToken');
+const deadlineModule = { exports: {} };
+vm.runInNewContext(compileService('requestDeadline'), { module: deadlineModule, exports: deadlineModule.exports, AbortController, setTimeout, clearTimeout });
 function fixture(handler){
  let clock=100000,token='actor-a';const calls=[],module={exports:{}};
+ const cacheModule = { exports: {} };
+ const requestModule={exports:{}},sessionModule={exports:{}};
+ vm.runInNewContext(sessionCode,{module:sessionModule,exports:sessionModule.exports,localStorage:{getItem:()=>token}});
+ vm.runInNewContext(cacheCode, { module: cacheModule, exports: cacheModule.exports, require: () => sessionModule.exports, Map });
  const sandbox={module,exports:module.exports,window:{location:{protocol:'http:'}},Map,Promise,Number,Math,JSON,encodeURIComponent,AbortController,setTimeout,clearTimeout,
   Date:class extends Date{static now(){return clock;}},
-  require(name){if(name==='./request')return{BASE_URL:'',request:async()=>({})};if(name==='./authService')return{getToken:()=>token};if(name==='./mediaDownload')return{createMediaDownloader:()=>()=>{}};throw Error(name);},
-  fetch:async(url,input)=>{calls.push({url,input});const body=await handler(url,input,{clock:()=>clock,advance:n=>{clock+=n;}});return{ok:body.status?body.status<400:true,status:body.status||200,json:async()=>body};},
+  require(name){if(name==='./directMediaCache')return cacheModule.exports;if(name==='./request')return requestModule.exports;if(name==='./authService')return{getToken:()=>token};if(name==='./mediaDownload')return{createMediaDownloader:()=>()=>{}};throw Error(name);},
+  fetch:async(url,input)=>{calls.push({url,input});const body=await handler(url,input,{clock:()=>clock,advance:n=>{clock+=n;}});return new Response(JSON.stringify(body),{status:body.status||200,headers:{'Content-Type':'application/json'}});},
  };
+ vm.runInNewContext(requestCode,{...sandbox,module:requestModule,exports:requestModule.exports,require:name=>name === './httpError.mjs' ? require('../src/services/httpError.mjs') : name === './requestDeadline' ? deadlineModule.exports : sessionModule.exports});
  vm.runInNewContext(code,sandbox,{filename:'directStorage.js'});
- return{api:module.exports,calls,advance:n=>{clock+=n;},setToken:value=>{token=value;}};
+ return{api:module.exports,calls,bind:unit=>sessionModule.exports.bindTabWorkspace({'x-mamage-unit-id':unit}),advance:n=>{clock+=n;},setToken:value=>{token=value;}};
 }
 test('a transient eligibility error does not disable direct downloads until the page reloads',async()=>{
  let attempts=0;const f=fixture(async url=>{if(url.endsWith('direct-status')){if(++attempts===1)throw Error('temporary network');return{eligible:true};}return{url:'http://storage/fresh',expiresIn:60};});
@@ -69,7 +82,7 @@ test('changing the active workspace clears signed links only after the server ac
  const module={exports:{}};let clears=0,allowed=true;
  vm.runInNewContext(source,{module,exports:module.exports,require(name){
   if(name==='./request')return{request:async()=>{if(!allowed)throw Error('forbidden');return{ok:true};}};
-  if(name==='./directStorage')return{clearDirectMediaUrlCache:()=>{clears++;}};throw Error(name);
+  if(name==='./directMediaCache')return{clearDirectMediaUrlCache:()=>{clears++;}};throw Error(name);
  }});
  await module.exports.setActiveWorkspace(2);assert.equal(clears,1);
  allowed=false;await assert.rejects(module.exports.setActiveWorkspace(3),/forbidden/);assert.equal(clears,1);
@@ -104,4 +117,14 @@ test('opening or saving a photo edit clears signed links through the page actual
  assert.equal(state.direct['12:original'],'keep');
  assert.equal(state.images[0],'/edited-thumb.jpg?edit=new-revision');
  assert.equal(state.metas[0].adjustments.exposure,0.7);
+});
+
+test('switching the displayed workspace requests a fresh signed media URL even with the same login and photo ID', async () => {
+  const f = fixture(async (url, request) => url.endsWith('direct-status') ? {eligible:true}
+    : {url:'http://storage/unit-' + request.headers['x-mamage-unit-id'], expiresIn:900});
+  f.bind('8');
+  assert.equal(await f.api.getDirectMediaUrl('4'), 'http://storage/unit-8');
+  f.bind('legacy');
+  assert.equal(await f.api.getDirectMediaUrl('4'), 'http://storage/unit-legacy');
+  assert.equal(f.calls.filter(call => call.url.includes('direct-url')).length, 2);
 });

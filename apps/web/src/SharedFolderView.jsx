@@ -7,6 +7,7 @@ import { CollectionCard } from './folders/GlassFolders';
 import { folderPath } from './folders/folderTree';
 import ProjectCard from './ProjectCard';
 import CardSharingStatus from './CardSharingStatus';
+import SharingStatusLine from './SharingStatusLine';
 import useNavigation from './useNavigation';
 import { navigate, goBack } from './utils/navigation';
 import './sharedAlbums.css';
@@ -37,7 +38,8 @@ export function SharedFolders({ folders = [], onOpen, onPlace, onPin, pins = [],
 
 export function FolderShareBrowser({ data, onOpen, onBack, folderStyle = 'glass', initialFolderId }) {
   const route = useNavigation();
-  const { share, albums } = data;
+  const { share } = data;
+  const albums = React.useMemo(() => data.albums.map(album => ({ ...album, image: resolveAssetUrl(album.image) })), [data.albums]);
   const groups = React.useMemo(() => data.groups.map(group => ({ ...group, sharing: {
     direction: 'received', originLabel: share.originLabel, mode: share.mode,
   } })), [data.groups, share.originLabel, share.mode]);
@@ -65,15 +67,15 @@ export function FolderShareBrowser({ data, onOpen, onBack, folderStyle = 'glass'
       {path.map(group => <React.Fragment key={group.id}><IconChevronRight /><button aria-current={group.id === current.id ? 'page' : undefined} onClick={() => setSelected(group.id)}>{group.name}</button></React.Fragment>)}
     </nav>
     <h1>{current.name}</h1>
-    <div className="album-sharing-status"><IconShare /><span>来自 {share.originLabel} · {share.mode === 'collaborate' ? '共同编辑' : '只读'} · 实时共享</span></div>
+    <SharingStatusLine label="文件夹共享状态">来自 {share.originLabel || '分享者'} · {share.mode === 'collaborate' ? '共同编辑' : '只读'} · 实时共享</SharingStatusLine>
     {children.length > 0 && <div className={folderStyle === 'classic' ? 'shared-folder-rows' : 'acp-all-collections'}>
       {children.map(group => folderStyle === 'classic' ? <button className="shared-folder-row" key={group.id} onClick={() => setSelected(group.id)}>
         <span className="acp-column-folder-glyph" aria-hidden="true" /><span className="acp-column-row-copy"><strong>{group.name}</strong><CardSharingStatus item={group} type="文件夹" /></span><IconChevronRight />
-      </button> : <CollectionCard key={group.id} group={group} groups={groups} albums={albums.map(album => ({ ...album, image: resolveAssetUrl(album.image) }))}
+      </button> : <CollectionCard key={group.id} group={group} groups={groups} albums={albums}
         onSelect={setSelected} onOpen={onOpen} />)}
     </div>}
     {items.length > 0 && <div className="acp-albums">{items.map(album => <ProjectCard key={album.id} {...album} title={album.name}
-      cover={resolveAssetUrl(album.image)} previewsEnabled={!data.public} onClick={() => onOpen(album)} onPreviewOpen={photo => onOpen(album, photo)} />)}</div>}
+      cover={album.image} previewsEnabled={!data.public} onClick={() => onOpen(album)} onPreviewOpen={photo => onOpen(album, photo)} />)}</div>}
     {!children.length && !items.length && <div className="shared-folder-empty"><IconGridView /><p>这个文件夹暂时没有可查看的内容</p></div>}
   </section>;
 }

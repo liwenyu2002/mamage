@@ -1,3 +1,4 @@
+import { workspaceHeaders } from '../utils/workspaceHeaders.mjs';
 import { request } from './request';
 import { getToken } from './authService';
 
@@ -18,6 +19,9 @@ export function fetchProjectPreviews(id, { scope, revision = '' } = {}) {
   const token = getToken();
   if (authToken !== token) { authToken = token; epoch++; cache.clear(); inFlight.clear(); }
   const currentEpoch = epoch;
+  const checkSession = () => {
+    if (currentEpoch !== epoch || getToken() !== token) throw new Error('PREVIEW_SESSION_CHANGED');
+  };
   const unit = scope ? scope.unitId || 'legacy' : '';
   const key = `${epoch}:${scope?.organizationId || ''}:${unit}:${id}:${revision}`;
   const cached = cache.get(key);
@@ -25,24 +29,24 @@ export function fetchProjectPreviews(id, { scope, revision = '' } = {}) {
   if (inFlight.has(key)) return inFlight.get(key);
   const promise = new Promise((resolve, reject) => {
     queue.push({ resolve, reject, task: () => {
-      if (getToken() !== token) throw new Error('PREVIEW_SESSION_CHANGED');
+      checkSession();
       return request(`/api/projects/${encodeURIComponent(id)}/previews`, {
-        timeoutMs: 8000, headers: scope ? { 'x-mamage-unit-id': String(unit) } : undefined,
+        timeoutMs: 8000, headers: scope ? workspaceHeaders(unit) : undefined,
       }).catch(error => {
+        checkSession();
         if (error.status !== 404) throw error;
         // Keep local frontends usable against a backend not yet upgraded.
         return request('/api/photos', { data: { projectId: id, limit: PROJECT_PREVIEW_LIMIT + 1, random: 1 }, timeoutMs: 8000,
-          headers: scope ? { 'x-mamage-unit-id': String(unit) } : undefined });
+          headers: scope ? workspaceHeaders(unit) : undefined });
       });
     } });
     drain();
   }).then(result => {
+    checkSession();
     const list = Array.isArray(result?.list) ? result.list : [];
-    if (currentEpoch === epoch) {
-      cache.delete(key);
-      cache.set(key, { list, expires: Date.now() + 30000 });
-      while (cache.size > 120) cache.delete(cache.keys().next().value);
-    }
+    cache.delete(key);
+    cache.set(key, { list, expires: Date.now() + 30000 });
+    while (cache.size > 120) cache.delete(cache.keys().next().value);
     return list;
   }).finally(() => { if (inFlight.get(key) === promise) inFlight.delete(key); });
   inFlight.set(key, promise);

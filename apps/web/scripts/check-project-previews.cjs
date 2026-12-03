@@ -3,7 +3,7 @@ const babel = require('@babel/core');
 const code = babel.transformFileSync(require('node:path').join(__dirname, '../src/services/projectPreviewService.js'), { presets: [require.resolve('@babel/preset-env')] }).code;
 let token = 'test-a', active = 0, peak = 0, fail = false, missingEndpoint = false;
 const calls = [], mod = { exports: {} };
-new Function('require', 'module', 'exports', code)(name => name === './authService' ? { getToken: () => token } : {
+new Function('require', 'module', 'exports', code)(name => name.endsWith('workspaceHeaders.mjs') ? require('../src/utils/workspaceHeaders.mjs') : name === './authService' ? { getToken: () => token } : {
   request: async (path, options) => {
     calls.push({ path, options }); peak = Math.max(peak, ++active);
     await new Promise(resolve => setTimeout(resolve, 5)); active--;
@@ -31,5 +31,11 @@ const load = mod.exports.fetchProjectPreviews;
   assert.equal(mod.exports.PROJECT_PREVIEW_LIMIT, 20);
   assert.equal(calls.at(-1).options.data.limit, 21);
   assert.equal(calls.at(-1).options.headers['x-mamage-unit-id'], '10');
+  const pending = load(1001, { scope });
+  await new Promise(resolve => setTimeout(resolve, 1));
+  const beforeChange = calls.length;
+  token = 'next-fixture-account';
+  await assert.rejects(pending, /PREVIEW_SESSION_CHANGED/);
+  assert.equal(calls.length, beforeChange, 'An obsolete 404 cannot issue a compatibility request as the new user');
   console.log('PASS: preview request coalescing, revision/auth/workspace isolation, concurrency=3, caching, retry and old-backend fallback');
 })().catch(error => { console.error(error); process.exitCode = 1; });

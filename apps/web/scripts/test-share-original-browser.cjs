@@ -9,6 +9,7 @@ const { chromium } = runtime('playwright');
 const sharp = runtime('sharp');
 const dist = path.resolve(process.env.MAMAGE_SHARE_QA_DIST || path.join(__dirname, '../dist'));
 const digest = data => crypto.createHash('sha256').update(data).digest('hex');
+const focused = locator => locator.evaluate(element => element === document.activeElement);
 
 async function main() {
   const images = {
@@ -16,11 +17,16 @@ async function main() {
     '/api/image/thumb.jpg': await sharp({ create: { width: 160, height: 106, channels: 3, background: '#547b9e' } }).jpeg().toBuffer(),
     '/api/image/public.jpg': await sharp({ create: { width: 1000, height: 666, channels: 3, background: '#547b9e' } }).jpeg().toBuffer(),
   };
+  const video = require('node:child_process').execFileSync(process.env.FFMPEG_PATH || 'ffmpeg',
+    ['-v','error','-f','lavfi','-i','color=c=blue:s=160x96:r=4','-t','1','-c:v','libx264',
+      '-movflags','frag_keyframe+empty_moov','-f','mp4','pipe:1']);
   const server = http.createServer((req, res) => {
     const pathname = new URL(req.url, 'http://fixture').pathname;
+    if (pathname === '/api/image/stream') { res.setHeader('Content-Type', 'video/mp4'); res.end(video); return; }
     if (images[pathname]) { res.setHeader('Content-Type', 'image/jpeg'); res.end(images[pathname]); return; }
     const file = path.join(dist, pathname);
-    const target = file.startsWith(dist + '/') && fs.existsSync(file) && fs.statSync(file).isFile() ? file : path.join(dist, 'index.html');
+    const entry = pathname.startsWith('/share/') ? 'public-share.html' : 'index.html';
+    const target = file.startsWith(dist + '/') && fs.existsSync(file) && fs.statSync(file).isFile() ? file : path.join(dist, entry);
     res.setHeader('Content-Type', target.endsWith('.js') ? 'application/javascript' : target.endsWith('.css') ? 'text/css' : 'text/html');
     fs.createReadStream(target).pipe(res);
   });
@@ -31,11 +37,43 @@ async function main() {
       const context = await browser.newContext({ viewport: { width, height: 950 }, acceptDownloads: true });
       try {
         const requested = [], errors = [], popups = [];
-        await context.route('**/api/**', route => {
+        let releaseOldSearch, oldSearchStarted;
+        const oldSearch = new Promise(resolve => { oldSearchStarted = resolve; });
+        let searchCount = 0, retryDetail = false;
+        const details = [], pageQueries = [];
+        const outsidePage = { id: 107, type: 'normal', title: '后页照片.jpg', url: '/api/image/original.jpg', thumbUrl: '/api/image/thumb.jpg' };
+        await context.route('**/api/**', async route => {
           const url = new URL(route.request().url()); requested.push(url.pathname);
+          if (url.pathname === '/api/share/paged') {
+            const cursor = url.searchParams.get('cursor');
+            pageQueries.push(cursor);
+            const ids = cursor ? [3, 4] : [1, 2];
+            return route.fulfill({json: {title: '翻页测试', limit: 2, hasMore: !cursor, nextCursor: cursor ? null : 'next-page',
+              photos: ids.map(id => ({id, title: '第' + id + '张', url: '/api/image/original.jpg', thumbUrl: '/api/image/thumb.jpg'}))}});
+          }
+          if (url.pathname === '/api/faces/find-me/share') {
+            const attempt = ++searchCount;
+            if (attempt === 1) {
+              oldSearchStarted();
+              await new Promise(resolve => { releaseOldSearch = resolve; });
+            }
+            const ids = attempt === 1 ? [2] : attempt === 2 ? [107, 1] : [1];
+            return route.fulfill({json: { matches: ids.map(photoId => ({photoId, title: '匹配照片' + photoId, thumbUrl: '/api/image/thumb.jpg'})) }});
+          }
+          if (url.pathname === '/api/share/test-original' && url.searchParams.has('photoId')) {
+            const id = url.searchParams.get('photoId');
+            details.push(id);
+            if (retryDetail) { retryDetail = false; return route.fulfill({status: 503, json: {}}); }
+            return route.fulfill({json: {photos: id === '107' ? [outsidePage] : []}});
+          }
+          if (url.pathname === '/api/image/stream') return route.fulfill({contentType: 'video/mp4', body: video});
           if (images[url.pathname]) return route.fulfill({ contentType: 'image/jpeg', body: images[url.pathname] });
           if (url.pathname === '/api/share/test-original') return route.fulfill({ json: { code:'test-original', shareType:'project', title:'测试相册',
-            photos:[{id:1,type:'normal',title:'测试照片.jpg',url:'/api/image/original.jpg',thumbUrl:'/api/image/thumb.jpg',publicDownloadUrl:'/api/image/public.jpg'}] } });
+            photos:[1, 2].map(id => ({ id, type:'normal', title:`测试照片${id}.jpg`,
+              url:'/api/image/original.jpg', thumbUrl:'/api/image/thumb.jpg', publicDownloadUrl:'/api/image/public.jpg' })).concat([
+                {id: 3, type: 'video', url: '/api/image/thumb.jpg?legacy', thumbUrl: '/api/image/thumb.jpg', title: '校园比赛'},
+                {id: 4, type: 'video', url: '/api/image/thumb.jpg?legacy', thumbUrl: '/api/image/thumb.jpg', playbackUrl: '/api/image/stream', title: '校园比赛'},
+              ]) } });
           return route.fulfill({ status:404, json:{} });
         });
         const page = await context.newPage(); page.on('pageerror', error => errors.push(error.message));
@@ -47,6 +85,18 @@ async function main() {
         assert.equal(requested.includes('/api/image/original.jpg'),false,'loading the gallery never preloads the full image');
         await photo.click();
         const viewer = page.getByRole('dialog', { name:'照片查看器' }), media = viewer.locator('img.sv-media');
+        const close = viewer.getByRole('button', { name: '关闭', exact: true });
+        assert.equal(await viewer.getAttribute('aria-modal'), 'true');
+        assert.equal(await focused(close), true, 'opening a viewer focuses its close button');
+        await page.keyboard.press('Shift+Tab');
+        const last = viewer.getByRole('button', { name: width > 768 ? '下一张' : '下载', exact: true });
+        assert.equal(await focused(last), true);
+        await page.keyboard.press('Tab');
+        assert.equal(await focused(close), true, 'Tab wraps instead of reaching the background gallery');
+        await page.keyboard.press('ArrowRight');
+        await page.waitForURL(url => url.searchParams.get('previewId') === '2');
+        await page.keyboard.press('ArrowLeft');
+        await page.waitForURL(url => url.searchParams.get('previewId') === '1');
         await media.evaluate(image => image.decode());
         assert.equal(await media.evaluate(image => image.naturalWidth),160);
         await viewer.getByRole('button', { name:'原图', exact:true }).click();
@@ -59,8 +109,68 @@ async function main() {
         assert.equal(digest(Buffer.concat(chunks)),digest(images['/api/image/original.jpg']),'download bytes must match the actual original');
         assert.equal(new URL(download.url()).pathname,'/api/image/original.jpg');
         assert.equal(popups.length,0,'download must not open another window');
+        await page.keyboard.press('Escape');
+        await viewer.waitFor({ state: 'detached' });
+        assert.equal(await focused(photo), true, 'closing the viewer restores the triggering photo');
+        await page.getByRole('button', {name: '查看第 3 张视频'}).click();
+        await viewer.getByText('暂无可播放的视频').waitFor({timeout: 3500});
+        assert.equal(await viewer.locator('video').count(), 0, 'A poster is not a playable video');
+        assert.ok(await viewer.getByRole('button', {name: '下载', exact: true}).isDisabled());
+        await page.keyboard.press('ArrowRight');
+        await viewer.locator('video').waitFor();
+        assert.equal(new URL(await viewer.locator('video').evaluate(el => el.src)).pathname, '/api/image/stream');
+        const videoDownload = page.waitForEvent('download');
+        await viewer.getByRole('button', {name: '下载', exact: true}).click();
+        const movie = await videoDownload;
+        const movieBytes = [];
+        for await (const chunk of await movie.createReadStream()) movieBytes.push(chunk);
+        assert.equal(digest(Buffer.concat(movieBytes)), digest(video));
+        assert.doesNotMatch(movie.suggestedFilename(), /[.]jpe?g$/i);
+        await page.keyboard.press('Escape');
+        const launch = page.getByRole('button', {name: '拍照找我', exact: true});
+        const findMe = page.getByRole('dialog', {name: '拍照找我'});
+        const search = async name => {
+          await findMe.locator('input[type=file]:not([capture])').setInputFiles({name, mimeType: 'image/jpeg', buffer: images['/api/image/thumb.jpg']});
+          await findMe.getByRole('button', {name: '开始找我'}).click();
+        };
+        await launch.click(); await search('first.jpg'); await oldSearch;
+        await findMe.getByRole('button', {name: '关闭', exact: true}).click();
+        await launch.click(); await search('second.jpg');
+        const second = findMe.getByRole('button', {name: '匹配照片107', exact: true});
+        await second.waitFor();
+        releaseOldSearch();
+        await page.waitForFunction(() => !document.querySelector('.findme-note[role=status]'));
+        await second.click();
+        await viewer.getByText('后页照片.jpg', {exact: true}).waitFor({timeout: 4000});
+        assert.equal(await viewer.locator('.sv-counter').innerText(), '1 / 2 · 找我结果');
+        await page.keyboard.press('ArrowRight');
+        await viewer.getByText('测试照片1.jpg', {exact: true}).waitFor();
+        assert.equal(await viewer.locator('.sv-counter').innerText(), '2 / 2 · 找我结果');
+        await page.keyboard.press('ArrowRight');
+        assert.equal(new URL(page.url()).searchParams.get('previewId'), '1');
+        await page.keyboard.press('Escape');
+        await launch.click(); await search('single.jpg');
+        await findMe.getByRole('button', {name: '匹配照片1', exact: true}).click();
+        assert.equal(await viewer.locator('.sv-counter').innerText(), '1 / 1 · 找我结果');
+        await page.keyboard.press('Escape');
+        retryDetail = true;
+        await page.goto(page.url().split('?')[0] + '?previewId=107');
+        await viewer.getByRole('button', {name: '重试'}).click();
+        await viewer.getByText('后页照片.jpg', {exact: true}).waitFor();
+        await page.keyboard.press('Escape');
+        await photo.waitFor();
+        await page.goto(page.url().split('?')[0] + '?previewId=108');
+        await viewer.getByText('这张照片已移出分享或已删除').waitFor();
+        assert.deepEqual(details, ['107', '107', '107', '108'], 'each off-page lookup requests only the selected ID');
+        const galleryUrl = 'http://127.0.0.1:' + server.address().port + '/share/paged';
+        await page.goto(galleryUrl);
+        await page.getByRole('button', {name: '加载更多照片'}).click();
+        await page.getByRole('button', {name: '查看第 4 张照片'}).waitFor();
+        assert.equal(await page.getByRole('button', {name: '加载更多照片'}).count(), 0);
+        assert.equal(await page.locator('.share-gallery-toolbar strong').innerText(), '作品 4');
+        assert.deepEqual(pageQueries, [null, 'next-page']);
         assert.deepEqual(errors,[]);
-        console.log(JSON.stringify({width,thumb:160,original:2400,originalDownload:true,newWindow:false,passed:true}));
+        console.log(JSON.stringify({width,thumb:160,original:2400,originalDownload:true,videoDownload:true,pagedFaceMatches:true,fullLastPage:true,directPreviewRetry:true,newWindow:false,passed:true}));
       } finally { await context.close(); }
     }
   } finally { await browser.close(); server.closeAllConnections(); await new Promise(resolve => server.close(resolve)); }

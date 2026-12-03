@@ -1,7 +1,10 @@
 ﻿const express = require('express');
 const router = express.Router();
 const { pool } = require('../db');
+const { LIVE_RECIPIENT_GRANT } = require('../lib/queries/internal_shares');
+const facesDao = require('../lib/queries/faces');
 const { buildMediaUrl } = require('../lib/media_access');
+const { parseRecordId } = require('../lib/record_id');
 const { requirePermission } = require('../lib/permissions');
 const { requireFaceAccess } = require('../lib/face_access');
 const {
@@ -9,7 +12,8 @@ const {
 } = require('../lib/workspace_access');
 const { detectFacesForPhoto } = require('../lib/face_detector');
 const { getFaceAvatarDataUrl } = require('../lib/face_avatar');
-const { CURRENT_FACE_REVISION, usableFaceSql } = require('../lib/face_result_policy');
+const { thumbnailRegion } = require('../lib/face_avatar_region');
+const { CURRENT_FACE_REVISION, usableFaceSql, faceReviewReason } = require('../lib/face_result_policy');
 const {
   hasProtectedFaces, recordIdentityFeedback, recordSeparation, remapMergedFeedback,
 } = require('../lib/face_feedback');
@@ -103,8 +107,7 @@ function appendVisiblePhotoScope(sql, workspace, params) {
       SELECT 1 FROM internal_shares s
       WHERE s.organization_id = ? AND s.target_unit_id = ?
         AND (s.target_user_id IS NULL OR s.target_user_id = ?)
-        AND s.mode IN ('read', 'collaborate') AND s.revoked_at IS NULL
-        AND (s.expires_at IS NULL OR s.expires_at > NOW())
+        AND s.mode IN ('read', 'collaborate') AND ${LIVE_RECIPIENT_GRANT}
         AND ((s.share_type = 'album' AND s.project_id = p.project_id)
           OR (s.share_type = 'collection' AND EXISTS (
             SELECT 1 FROM internal_share_items si
@@ -127,6 +130,7 @@ function schemaErrorResponse(res, err, endpointTag) {
 }
 
 function detectorErrorResponse(res, err, endpointTag) {
+  if (err?.status === 409) return res.status(409).json({ error: err.message });
   const code = err && err.code ? String(err.code) : '';
   if (!code.startsWith('FACE_')) return null;
   return res.status(503).json({
@@ -138,19 +142,22 @@ function detectorErrorResponse(res, err, endpointTag) {
   });
 }
 
-function parsePersonIdArray(input) {
-  if (Array.isArray(input)) {
-    return input
-      .map((x) => Number(x))
-      .filter((x) => Number.isFinite(x) && x > 0)
-      .map((x) => Math.floor(x));
-  }
-  const one = Number(input);
-  if (!Number.isFinite(one) || one <= 0) return [];
-  return [Math.floor(one)];
+function recordIds(input) {
+  const values = input == null ? [] : Array.isArray(input) ? input : [input];
+  const ids = values.map(parseRecordId);
+  if (ids.includes(null)) throw Object.assign(new Error('记录编号须为正整数，请重新选择'), { status: 400 });
+  return [...new Set(ids)];
 }
 
-function mapFaceRow(row) {
+function faceColumns(compact) {
+  if (!compact) return 'pf.*';
+  return `pf.id, pf.face_no, pf.photo_id, pf.project_id, pf.person_id, pf.bbox_x, pf.bbox_y, pf.bbox_w, pf.bbox_h,
+    pf.bbox_unit, pf.image_width, pf.image_height, pf.detection_score, pf.quality_score, pf.model_name,
+    pf.model_version, pf.status, pf.created_at, pf.updated_at, pf.organization_id,
+    JSON_UNQUOTE(JSON_EXTRACT(pf.extra, '$.clusterDecision')) AS cluster_decision`;
+}
+
+function mapFaceRow(row, compact = false) {
   const left = toNumberOrNull(row.bbox_x) || 0;
   const top = toNumberOrNull(row.bbox_y) || 0;
   const width = toNumberOrNull(row.bbox_w) || 0;
@@ -189,8 +196,8 @@ function mapFaceRow(row) {
     modelName: row.model_name || null,
     modelVersion: row.model_version || null,
     status: row.status || 'detected',
-    embedding: parseJsonMaybe(row.embedding),
-    normalizedEmbedding: parseJsonMaybe(row.normalized_embedding),
+    ...(compact ? { reviewReason: faceReviewReason(row.status, row.person_id, row.cluster_decision) }
+      : { embedding: parseJsonMaybe(row.embedding), normalizedEmbedding: parseJsonMaybe(row.normalized_embedding) }),
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   };
@@ -217,6 +224,7 @@ async function getPhotoBasic(photoId, orgId) {
       id,
       project_id AS projectId,
       organization_id AS organizationId,
+      unit_id AS unitId,
       url,
       thumb_url AS thumbUrl,
       public_download_url AS publicDownloadUrl,
@@ -231,11 +239,11 @@ async function getPhotoBasic(photoId, orgId) {
   return rows && rows.length ? rows[0] : null;
 }
 
-async function listFacesByPhotoId(photoId, orgId) {
+async function listFacesByPhotoId(photoId, orgId, db = pool, compact = false) {
   const params = [photoId];
   let sql = `
     SELECT
-      pf.*,
+      ${faceColumns(compact)},
       fp.name AS person_name
     FROM photo_faces pf
     LEFT JOIN face_persons fp ON pf.person_id = fp.id
@@ -243,15 +251,15 @@ async function listFacesByPhotoId(photoId, orgId) {
   `;
   sql = appendOrgScope(sql, 'pf', orgId, params);
   sql += ' ORDER BY pf.face_no ASC, pf.id ASC';
-  const rows = await facesDao.queryRows(pool, { sql, params });
-  return (rows || []).map(mapFaceRow);
+  const rows = await facesDao.queryRows(db, { sql, params });
+  return (rows || []).map(row => mapFaceRow(row, compact));
 }
 
-async function getFaceWithPerson(faceId, orgId, workspace = null) {
+async function getFaceWithPerson(faceId, orgId, workspace = null, compact = false) {
   const params = [faceId];
   let sql = `
     SELECT
-      pf.*,
+      ${faceColumns(compact)},
       fp.name AS person_name,
       fp.note AS person_note,
       fp.person_no AS person_no,
@@ -272,7 +280,7 @@ async function getFaceWithPerson(faceId, orgId, workspace = null) {
   return rows && rows.length ? rows[0] : null;
 }
 
-function relatedPhotoScope(personId, orgId, workspace) {
+function personFaceScope(personId, orgId, workspace) {
   const params = [personId];
   let sql = `FROM photo_faces pf
     JOIN photos p ON pf.photo_id = p.id
@@ -286,7 +294,7 @@ function relatedPhotoScope(personId, orgId, workspace) {
 async function listRelatedPhotosByPersonId(personId, orgId, limit = null, userId = null, workspace = null, offset = null) {
   const hasLimit = Number.isFinite(Number(limit)) && Number(limit) > 0;
   const safeLimit = hasLimit ? Math.max(1, Math.min(5000, Number(limit))) : null;
-  const scope = relatedPhotoScope(personId, orgId, workspace);
+  const scope = personFaceScope(personId, orgId, workspace);
   const params = [...scope.params];
   let sql = `
     SELECT DISTINCT
@@ -318,7 +326,7 @@ function profileReadOptions(req) {
 }
 
 async function relatedPhotosPage(personId, orgId, userId, workspace, page, pageSize) {
-  const scope = relatedPhotoScope(personId, orgId, workspace);
+  const scope = personFaceScope(personId, orgId, workspace);
   const [photos, total] = await Promise.all([
     listRelatedPhotosByPersonId(personId, orgId, pageSize, userId, workspace, (page - 1) * pageSize),
     facesDao.countRelatedPhotos(pool, scope),
@@ -425,6 +433,17 @@ async function upsertFacesForPhoto({ photoId, orgId, incomingFaces, force }) {
     try {
       await conn.beginTransaction();
 
+      const current = await facesDao.lockPhotoLocation(conn, photoId);
+      if (!current) { await conn.rollback(); return { notFound: true }; }
+      if (Number(current.projectId) !== Number(photo.projectId) || Number(current.unitId) !== Number(photo.unitId)
+        || Number(current.organizationId) !== Number(photo.organizationId)) {
+        throw Object.assign(new Error('识别期间照片的位置已变更，请重新打开照片'), { status: 409 });
+      }
+      if (!incomingProvided && !force && await facesDao.countUsablePhotoFaces(conn, photoId, { lock: true })) {
+        const faces = await listFacesByPhotoId(photoId, orgId, conn);
+        await conn.rollback();
+        return { notFound: false, photo, faces, detectApplied: false, detectorMeta: null, message: 'faces loaded from cache' };
+      }
       await facesDao.deleteFacesOfPhoto(conn, { photoId, orgId });
       if (await hasProtectedFaces(conn, photoId, orgId)) {
         throw Object.assign(new Error('已保留人工纠正的人脸，请刷新后重试'), { status: 409 });
@@ -473,12 +492,24 @@ async function upsertFacesForPhoto({ photoId, orgId, incomingFaces, force }) {
   };
 }
 
+// Profile decoration runs after the write has committed. Its availability must not change the write receipt.
+async function readCommittedProfile(req, orgId, identity) {
+  if (req.body?.includeProfiles === false) return undefined;
+  try {
+    return await buildFaceProfile({ ...identity, orgId, userId: req.user.id, workspace: req.workspace,
+      ...profileReadOptions(req) });
+  } catch (error) {
+    console.warn('[faces] committed profile read unavailable', error.code || error.name);
+    return null;
+  }
+}
+
 async function buildFaceProfile({ faceId, personId, orgId, userId = null, workspace = null, compact = false, includeAvatar = true, page = 1, pageSize = 24 }) {
   let faceRow = null;
   let targetPersonId = Number.isFinite(Number(personId)) && Number(personId) > 0 ? Number(personId) : null;
 
-  if (!targetPersonId && Number.isFinite(Number(faceId)) && Number(faceId) > 0) {
-    faceRow = await getFaceWithPerson(Number(faceId), orgId, workspace);
+  if (parseRecordId(faceId)) {
+    faceRow = await getFaceWithPerson(Number(faceId), orgId, workspace, compact);
     if (!faceRow) return null;
     targetPersonId = faceRow.person_id ? Number(faceRow.person_id) : null;
   }
@@ -556,10 +587,7 @@ async function buildFaceProfile({ faceId, personId, orgId, userId = null, worksp
   }
 
   if (!person) {
-    if (!faceRow && Number.isFinite(Number(faceId)) && Number(faceId) > 0) {
-      faceRow = await getFaceWithPerson(Number(faceId), orgId, workspace);
-      if (!faceRow) return null;
-    }
+    if (!faceRow) return null;
 
     const faceNo = faceRow ? (Number(faceRow.face_no) || 1) : 1;
     person = {
@@ -585,8 +613,7 @@ async function buildFaceProfile({ faceId, personId, orgId, userId = null, worksp
     }
   }
 
-  const face = faceRow ? mapFaceRow(faceRow) : null;
-  if (compact && face) { delete face.embedding; delete face.normalizedEmbedding; }
+  const face = faceRow ? mapFaceRow(faceRow, compact) : null;
   if (compact && !photoPage) {
     const total = relatedPhotos.length;
     if (page > 1) relatedPhotos = [];
@@ -601,7 +628,7 @@ async function buildFaceProfile({ faceId, personId, orgId, userId = null, worksp
   let avatarFaceRow = faceRow;
   const coverId = person && person.coverFaceId ? Number(person.coverFaceId) : null;
   if (coverId && (!faceRow || Number(faceRow.id) !== coverId)) {
-    const coverRow = await getFaceWithPerson(coverId, orgId, workspace);
+    const coverRow = await getFaceWithPerson(coverId, orgId, workspace, true);
     if (coverRow) avatarFaceRow = coverRow;
   }
   const avatarDataUrl = includeAvatar && avatarFaceRow ? await getFaceAvatarDataUrl(avatarFaceRow) : null;
@@ -622,6 +649,14 @@ async function buildFaceProfile({ faceId, personId, orgId, userId = null, worksp
   };
 }
 
+async function sendPhotoFaces(req, res, photoId, orgId) {
+  const photo = await getPhotoBasic(photoId, orgId);
+  if (!photo) return res.status(404).json({ error: 'photo not found' });
+  const compact = req.query.compact === '1';
+  const faces = await listFacesByPhotoId(photoId, orgId, pool, compact);
+  return res.json({ photoId, projectId: photo.projectId || null, faces, total: faces.length, ...(compact ? {} : { list: faces }) });
+}
+
 router.get('/faces', requirePermission('photos.view'), async (req, res) => {
   try {
     const orgId = getOrgIdFromReq(req);
@@ -629,10 +664,7 @@ router.get('/faces', requirePermission('photos.view'), async (req, res) => {
     const personId = req.query.personId ? Number(req.query.personId) : null;
 
     if (photoId && Number.isFinite(photoId) && photoId > 0) {
-      const photo = await getPhotoBasic(photoId, orgId);
-      if (!photo) return res.status(404).json({ error: 'photo not found' });
-      const faces = await listFacesByPhotoId(photoId, orgId);
-      return res.json({ photoId, projectId: photo.projectId || null, faces, list: faces, total: faces.length });
+      return await sendPhotoFaces(req, res, photoId, orgId);
     }
 
     if (personId && Number.isFinite(personId) && personId > 0) {
@@ -649,7 +681,7 @@ router.get('/faces', requirePermission('photos.view'), async (req, res) => {
       sql = appendVisiblePhotoScope(sql, req.workspace, params);
       sql += ' ORDER BY pf.created_at DESC, pf.id DESC LIMIT 500';
       const rows = await facesDao.queryRows(pool, { sql, params });
-      const faces = (rows || []).map(mapFaceRow);
+      const faces = (rows || []).map(row => mapFaceRow(row));
       return res.json({ personId: String(personId), faces, list: faces, total: faces.length });
     }
 
@@ -687,7 +719,6 @@ router.post('/faces/detect', requirePermission('photos.view'), async (req, res) 
     });
   } catch (err) {
     console.error('POST /api/faces/detect error:', err && err.stack ? err.stack : err);
-    if (err.status === 409) return res.status(409).json({ error: err.message });
     if (schemaErrorResponse(res, err, 'POST /api/faces/detect')) return;
     if (detectorErrorResponse(res, err, 'POST /api/faces/detect')) return;
     return res.status(500).json({ error: 'Internal server error' });
@@ -707,24 +738,28 @@ router.post('/faces/label', requirePermission('photos.view'), async (req, res) =
     const faceRow = await getFaceWithPerson(faceId, orgId, req.workspace);
     if (!faceRow) return res.status(404).json({ error: 'face not found' });
 
+    let targetPersonId = null;
     const conn = await pool.getConnection();
     try {
       await conn.beginTransaction();
 
       const lockedFaces = await facesDao.lockFaceById(conn, { faceId, orgId });
       if (!lockedFaces.length) throw new Error('face not found');
-      let targetPersonId = null;
       if (personIdRaw !== undefined && personIdRaw !== null && String(personIdRaw).trim() !== '') {
         const pid = Number(personIdRaw);
-        if (!Number.isFinite(pid) || pid <= 0) throw new Error('invalid personId');
+        if (!parseRecordId(personIdRaw)) { await conn.rollback(); return res.status(400).json({error: 'invalid personId'}); }
 
         const personRow = await facesDao.findPersonIdForLabel(conn, { personId: pid, orgId, appendOrgScope });
-        if (!personRow) throw new Error('person not found');
+        if (!personRow) { await conn.rollback(); return res.status(404).json({error: 'person not found'}); }
         targetPersonId = pid;
       } else if (personName) {
-        const existingPersonId = await facesDao.findPersonIdByName(conn, { name: personName, orgId, appendOrgScope });
-        if (existingPersonId) {
-          targetPersonId = existingPersonId;
+        const candidates = await facesDao.findLabelCandidates(conn, { name: personName, orgId });
+        if (candidates.length > 1) {
+          await conn.rollback();
+          return res.status(409).json({ error: 'AMBIGUOUS_PERSON_NAME', message: '找到多份同名人物档案，请先核对要关联的人物。', candidates });
+        }
+        if (candidates.length) {
+          targetPersonId = Number(candidates[0].personId);
         } else {
           const nextNo = await facesDao.nextPersonNoScoped(conn, { orgId, appendOrgScope });
           const ins = await facesDao.insertFacePersonSimple(conn, { orgId, personNo: nextNo, name: personName,
@@ -745,8 +780,8 @@ router.post('/faces/label', requirePermission('photos.view'), async (req, res) =
       conn.release();
     }
 
-    const profile = await buildFaceProfile({ faceId, personId: null, orgId, userId: req.user.id, workspace: req.workspace });
-    return res.json(profile);
+    const profile = await readCommittedProfile(req, orgId, { faceId });
+    return res.json(profile || { ok: true, faceId: String(faceId), personId: targetPersonId == null ? null : String(targetPersonId), profilePending: true });
   } catch (err) {
     console.error('POST /api/faces/label error:', err && err.stack ? err.stack : err);
     if (schemaErrorResponse(res, err, 'POST /api/faces/label')) return;
@@ -787,7 +822,7 @@ router.get('/faces/:faceId/avatar', requirePermission('photos.view'), async (req
   try {
     const faceId = Number(req.params.faceId);
     if (!Number.isSafeInteger(faceId) || faceId <= 0) return res.status(400).json({ error: 'invalid faceId' });
-    const row = await getFaceWithPerson(faceId, getOrgIdFromReq(req), req.workspace);
+    const row = await getFaceWithPerson(faceId, getOrgIdFromReq(req), req.workspace, true);
     if (!row) return res.status(404).json({ error: 'face not found' });
     res.set('Cache-Control', 'private, no-store');
     return res.json({ faceId: String(faceId), avatarDataUrl: await getFaceAvatarDataUrl(row) });
@@ -797,80 +832,28 @@ router.get('/faces/:faceId/avatar', requirePermission('photos.view'), async (req
   }
 });
 
-router.get('/faces/:faceId/person', requirePermission('photos.view'), async (req, res) => {
+async function readFaceProfile(req, res) {
   try {
-    const orgId = getOrgIdFromReq(req);
-    const faceId = Number(req.params.faceId);
-    if (!Number.isFinite(faceId) || faceId <= 0) return res.status(400).json({ error: 'invalid faceId' });
-
-    const profile = await buildFaceProfile({ faceId, personId: null, orgId, userId: req.user.id, workspace: req.workspace, ...profileReadOptions(req) });
-    if (!profile) return res.status(404).json({ error: 'face not found' });
+    const rawFaceId = req.params.faceId ?? req.query.faceId;
+    const faceId = parseRecordId(rawFaceId);
+    if (rawFaceId != null && !faceId) return res.status(400).json({error:'invalid faceId'});
+    const personId = faceId ? null : parseRecordId(req.query.personId);
+    if (!faceId && !personId) return res.status(400).json({error:'faceId or personId is required'});
+    const profile = await buildFaceProfile({ faceId, personId, orgId:getOrgIdFromReq(req),
+      userId:req.user.id, workspace:req.workspace, ...profileReadOptions(req) });
+    if (!profile) return res.status(404).json({error: faceId ? 'face not found' : 'person not found'});
     return res.json(profile);
   } catch (err) {
-    console.error('GET /api/faces/:faceId/person error:', err && err.stack ? err.stack : err);
-    if (schemaErrorResponse(res, err, 'GET /api/faces/:faceId/person')) return;
-    return res.status(500).json({ error: 'Internal server error' });
+    console.error('GET face profile error:', err);
+    if (schemaErrorResponse(res, err, 'GET face profile')) return;
+    return res.status(500).json({error:'Internal server error'});
   }
-});
+}
 
-router.get('/faces/:faceId', requirePermission('photos.view'), async (req, res, next) => {
-  try {
-    const rawFaceId = req.params.faceId ? String(req.params.faceId).trim().toLowerCase() : '';
-    if (rawFaceId === 'person' || rawFaceId === 'profile') return next();
-
-    const orgId = getOrgIdFromReq(req);
-    const faceId = Number(req.params.faceId);
-    if (!Number.isFinite(faceId) || faceId <= 0) return res.status(400).json({ error: 'invalid faceId' });
-
-    const profile = await buildFaceProfile({ faceId, personId: null, orgId, userId: req.user.id, workspace: req.workspace, ...profileReadOptions(req) });
-    if (!profile) return res.status(404).json({ error: 'face not found' });
-    return res.json(profile);
-  } catch (err) {
-    console.error('GET /api/faces/:faceId error:', err && err.stack ? err.stack : err);
-    if (schemaErrorResponse(res, err, 'GET /api/faces/:faceId')) return;
-    return res.status(500).json({ error: 'Internal server error' });
-  }
-});
-
-router.get('/faces/person', requirePermission('photos.view'), async (req, res) => {
-  try {
-    const orgId = getOrgIdFromReq(req);
-    const faceId = req.query.faceId ? Number(req.query.faceId) : null;
-    const personId = req.query.personId ? Number(req.query.personId) : null;
-
-    if ((!faceId || !Number.isFinite(faceId)) && (!personId || !Number.isFinite(personId))) {
-      return res.status(400).json({ error: 'faceId or personId is required' });
-    }
-
-    const profile = await buildFaceProfile({ faceId, personId, orgId, userId: req.user.id, workspace: req.workspace, ...profileReadOptions(req) });
-    if (!profile) return res.status(404).json({ error: 'person/face not found' });
-    return res.json(profile);
-  } catch (err) {
-    console.error('GET /api/faces/person error:', err && err.stack ? err.stack : err);
-    if (schemaErrorResponse(res, err, 'GET /api/faces/person')) return;
-    return res.status(500).json({ error: 'Internal server error' });
-  }
-});
-
-router.get('/faces/profile', requirePermission('photos.view'), async (req, res) => {
-  try {
-    const orgId = getOrgIdFromReq(req);
-    const faceId = req.query.faceId ? Number(req.query.faceId) : null;
-    const personId = req.query.personId ? Number(req.query.personId) : null;
-
-    if ((!faceId || !Number.isFinite(faceId)) && (!personId || !Number.isFinite(personId))) {
-      return res.status(400).json({ error: 'faceId or personId is required' });
-    }
-
-    const profile = await buildFaceProfile({ faceId, personId, orgId, userId: req.user.id, workspace: req.workspace, ...profileReadOptions(req) });
-    if (!profile) return res.status(404).json({ error: 'person/face not found' });
-    return res.json(profile);
-  } catch (err) {
-    console.error('GET /api/faces/profile error:', err && err.stack ? err.stack : err);
-    if (schemaErrorResponse(res, err, 'GET /api/faces/profile')) return;
-    return res.status(500).json({ error: 'Internal server error' });
-  }
-});
+router.get('/faces/person', requirePermission('photos.view'), readFaceProfile);
+router.get('/faces/profile', requirePermission('photos.view'), readFaceProfile);
+router.get('/faces/:faceId/person', requirePermission('photos.view'), readFaceProfile);
+router.get('/faces/:faceId', requirePermission('photos.view'), readFaceProfile);
 
 router.get('/persons', requirePermission('faces.view'), async (req, res) => {
   try {
@@ -952,7 +935,7 @@ router.get('/persons', requirePermission('faces.view'), async (req, res) => {
       list,
       persons: list,
       total,
-      page: Math.floor(page),
+      page,
       pageSize,
       hasMore: offset + list.length < total,
       q,
@@ -970,15 +953,14 @@ router.post('/persons/merge', requirePermission('faces.merge'), async (req, res)
     if (!Number.isFinite(orgId) || orgId <= 0) return res.status(400).json({ error: 'organization_id is required' });
 
     const body = req.body || {};
-    const targetPersonId = Number(body.targetPersonId || body.toPersonId);
+    const targetPersonId = parseRecordId(body.targetPersonId ?? body.toPersonId);
     if (!Number.isFinite(targetPersonId) || targetPersonId <= 0) {
       return res.status(400).json({ error: 'targetPersonId is required' });
     }
 
     const rawSources = body.sourcePersonIds ?? body.fromPersonIds ?? body.sourcePersonId ?? body.fromPersonId;
-    let sourcePersonIds = parsePersonIdArray(rawSources)
+    const sourcePersonIds = recordIds(rawSources)
       .filter((id) => id !== targetPersonId);
-    sourcePersonIds = Array.from(new Set(sourcePersonIds));
     if (!sourcePersonIds.length) {
       return res.status(400).json({ error: 'at least one source person id is required' });
     }
@@ -1001,7 +983,7 @@ router.post('/persons/merge', requirePermission('faces.merge'), async (req, res)
 
       const feedbackFaces = await facesDao.lockFacesOfPersons(conn, { orgId,
         personIds: [targetPersonId, ...sourcePersonIds] });
-      const referenceIds = new Set(parseFaceIdArray(body.referenceFaceIds || []));
+      const referenceIds = new Set(recordIds(body.referenceFaceIds || []));
       const ownedIds = new Set(feedbackFaces.map((face) => Number(face.id)));
       if ([...referenceIds].some((id) => !ownedIds.has(id))) {
         throw Object.assign(new Error('reference face does not belong to merged persons'), { status: 400 });
@@ -1010,9 +992,10 @@ router.post('/persons/merge', requirePermission('faces.merge'), async (req, res)
       movedFaces = await facesDao.moveFacesToPerson(conn, { orgId, targetPersonId, sourcePersonIds });
       await remapMergedFeedback(conn, orgId, targetPersonId, sourcePersonIds);
       await recordIdentityFeedback(conn, { orgId, userId: req.user.id, action: 'merge',
-        details: { targetPersonId, sourcePersonIds },
+        details: { targetPersonId, sourcePersonIds,
+          ...(body.referenceSelection === 'manual' ? { referenceSelection: 'manual' } : {}) },
         assignments: feedbackFaces.map((face) => ({ face, personId: targetPersonId,
-          kind: referenceIds.has(Number(face.id)) ? 'explicit' : 'group' })),
+          kind: body.referenceSelection === 'manual' && referenceIds.has(Number(face.id)) ? 'explicit' : 'group' })),
       });
 
       const mergedName = target.name || ((sourceRows || []).map((r) => (r.name ? String(r.name).trim() : '')).find(Boolean) || null);
@@ -1043,7 +1026,7 @@ router.post('/persons/merge', requirePermission('faces.merge'), async (req, res)
       conn.release();
     }
 
-    const profile = await buildFaceProfile({ faceId: null, personId: targetPersonId, orgId, userId: req.user.id, workspace: req.workspace });
+    const profile = await readCommittedProfile(req, orgId, { personId: targetPersonId });
     return res.json({
       ok: true,
       organizationId: orgId,
@@ -1075,12 +1058,7 @@ const SPLIT_GRID_AVATAR_SIZE = 112;      // 选择器/预览网格用小头像�
 const SPLIT_MAX_PREVIEW_AVATARS = 240;   // 预览最多现场裁多少张头像，超出的回退照片缩略图
 const SPLIT_AVATAR_CONCURRENCY = 6;
 
-function parseFaceIdArray(input) {
-  const arr = Array.isArray(input) ? input : [input];
-  return Array.from(new Set(
-    arr.map((x) => Number(x)).filter((x) => Number.isFinite(x) && x > 0).map((x) => Math.floor(x))
-  ));
-}
+const SPLIT_PREVIEW_LIMIT = 5000;
 
 async function mapWithConcurrency(items, limit, fn) {
   const out = new Array(items.length);
@@ -1106,29 +1084,6 @@ async function splitGridAvatar(row) {
   return getFaceAvatarDataUrl(preferThumb, SPLIT_GRID_AVATAR_SIZE);
 }
 
-async function loadPersonFacesWithPhoto(personId, orgId, workspace = null) {
-  const params = [personId];
-  let sql = `
-    SELECT
-      pf.*,
-      p.title AS photo_title,
-      p.description AS photo_description,
-      p.project_id AS photo_project_id,
-      pr.name AS project_name,
-      p.url AS photo_url,
-      p.thumb_url AS photo_thumb_url
-    FROM photo_faces pf
-    JOIN photos p ON p.id = pf.photo_id
-    LEFT JOIN projects pr ON pr.id = p.project_id
-    WHERE pf.person_id = ? AND ${usableFaceSql('pf')}
-  `;
-  sql = appendOrgScope(sql, 'pf', orgId, params);
-  sql = appendVisiblePhotoScope(sql, workspace, params);
-  sql += ' ORDER BY pf.created_at DESC, pf.id DESC LIMIT 5000';
-  const rows = await facesDao.queryRows(pool, { sql, params });
-  return rows || [];
-}
-
 function toSplitFaceItem(row, score, userId = null) {
   const item = {
     faceId: String(row.id),
@@ -1141,6 +1096,7 @@ function toSplitFaceItem(row, score, userId = null) {
     status: row.status || 'detected',
     createdAt: row.created_at || null,
     avatarDataUrl: null,
+    thumbnailRegion: thumbnailRegion(row),
   };
   if (score) {
     item.scoreSeed = Number(Number(score.scoreSeed).toFixed(4));
@@ -1176,19 +1132,18 @@ async function getPersonRow(connOrPool, personId, orgId, lock = false) {
 router.get('/persons/:personId/faces', requirePermission('faces.view'), async (req, res) => {
   try {
     const orgId = getOrgIdFromReq(req);
-    const personId = Number(req.params.personId);
+    const personId = parseRecordId(req.params.personId);
     if (!Number.isFinite(personId) || personId <= 0) return res.status(400).json({ error: 'invalid personId' });
 
-    let page = Number(req.query.page || 1);
-    let pageSize = Number(req.query.pageSize || 48);
-    if (!Number.isFinite(page) || page <= 0) page = 1;
-    if (!Number.isFinite(pageSize) || pageSize <= 0) pageSize = 48;
-    pageSize = Math.max(12, Math.min(120, Math.floor(pageSize)));
-    const offset = (Math.floor(page) - 1) * pageSize;
-
-    const rows = await loadPersonFacesWithPhoto(personId, orgId, req.workspace);
-    const total = rows.length;
-    const pageRows = rows.slice(offset, offset + pageSize);
+    const compact = req.query.compact === '1';
+    const page = Math.min(parseRecordId(req.query.page) || 1, 1000000);
+    const pageSize = Math.max(compact ? 1 : 12, Math.min(120, parseRecordId(req.query.pageSize) || 48));
+    const offset = (page - 1) * pageSize;
+    const scope = personFaceScope(personId, orgId, req.workspace);
+    const [pageRows, total] = await Promise.all([
+      facesDao.listPersonFacePage(pool, scope, pageSize, offset, req.query.order),
+      facesDao.countPersonFaces(pool, scope),
+    ]);
     const items = pageRows.map((row) => toSplitFaceItem(row, null, req.user.id));
     await attachAvatars(items, new Map(pageRows.map((r) => [Number(r.id), r])), pageSize);
 
@@ -1199,7 +1154,7 @@ router.get('/persons/:personId/faces', requirePermission('faces.view'), async (r
       total,
       hasMore: offset + items.length < total,
       faces: items,
-      list: items,
+      ...(compact ? {} : { list: items }),
     });
   } catch (err) {
     console.error('GET /api/persons/:personId/faces error:', err && err.stack ? err.stack : err);
@@ -1212,16 +1167,21 @@ router.get('/persons/:personId/faces', requirePermission('faces.view'), async (r
 router.post('/persons/:personId/split-preview', requirePermission('faces.merge'), async (req, res) => {
   try {
     const orgId = getOrgIdFromReq(req);
-    const personId = Number(req.params.personId);
+    const personId = parseRecordId(req.params.personId);
     if (!Number.isFinite(personId) || personId <= 0) return res.status(400).json({ error: 'invalid personId' });
 
     const person = await getPersonRow(pool, personId, orgId);
     if (!person) return res.status(404).json({ error: 'person not found' });
 
-    const seedFaceIds = parseFaceIdArray(req.body && req.body.seedFaceIds);
+    const seedFaceIds = recordIds(req.body && req.body.seedFaceIds);
     if (!seedFaceIds.length) return res.status(400).json({ error: 'seedFaceIds is required' });
 
-    const rows = await loadPersonFacesWithPhoto(personId, orgId, req.workspace);
+    if (seedFaceIds.length >= SPLIT_PREVIEW_LIMIT) return res.status(400).json({ error: '单次拆分预览最多可选择 4999 张种子人脸' });
+    const scope = personFaceScope(personId, orgId, req.workspace);
+    const [rows, visibleTotal] = await Promise.all([
+      facesDao.listSplitPreviewFaces(pool, scope, seedFaceIds, SPLIT_PREVIEW_LIMIT),
+      facesDao.countPersonFaces(pool, scope),
+    ]);
     if (rows.length < 2) return res.status(400).json({ error: '该人物脸太少，无法拆分' });
 
     const ownedIds = new Set(rows.map((r) => Number(r.id)));
@@ -1251,6 +1211,7 @@ router.post('/persons/:personId/split-preview', requirePermission('faces.merge')
       margin: result.margin,
       stats: {
         totalFaces: rows.length,
+        visibleTotal,
         seedCount: result.seeds.length,
         moveCount: moveItems.length,
         keepCount: keepItems.length,
@@ -1261,6 +1222,7 @@ router.post('/persons/:personId/split-preview', requirePermission('faces.merge')
       undecidedFaces: undecidedItems,
     });
   } catch (err) {
+    if (err?.status === 400) return res.status(400).json({error:err.message});
     console.error('POST /api/persons/:personId/split-preview error:', err && err.stack ? err.stack : err);
     if (schemaErrorResponse(res, err, 'POST /api/persons/:personId/split-preview')) return;
     return res.status(500).json({ error: 'Internal server error' });
@@ -1272,15 +1234,20 @@ router.post('/persons/:personId/split', requirePermission('faces.merge'), async 
   try {
     const orgId = getOrgIdFromReq(req);
     if (!Number.isFinite(orgId) || orgId <= 0) return res.status(400).json({ error: 'organization_id is required' });
-    const personId = Number(req.params.personId);
+    const personId = parseRecordId(req.params.personId);
     if (!Number.isFinite(personId) || personId <= 0) return res.status(400).json({ error: 'invalid personId' });
 
     const body = req.body || {};
-    const moveFaceIds = parseFaceIdArray(body.moveFaceIds);
+    const moveFaceIds = recordIds(body.moveFaceIds);
     if (!moveFaceIds.length) return res.status(400).json({ error: 'moveFaceIds is required' });
-    const seedFaceIds = parseFaceIdArray(body.seedFaceIds || []);
+    const seedFaceIds = recordIds(body.seedFaceIds || []);
     if (seedFaceIds.some((id) => !moveFaceIds.includes(id))) {
       return res.status(400).json({ error: 'seed faces must be included in moved faces' });
+    }
+    const keepIds = recordIds(body.keepFaceIds || []);
+    const movedIdSet = new Set(moveFaceIds);
+    if (keepIds.some(id => movedIdSet.has(id)) || moveFaceIds.length + keepIds.length > SPLIT_PREVIEW_LIMIT) {
+      return res.status(400).json({ error: '拆分分组无效，请重新预览' });
     }
     const newPersonName = body.newPersonName !== undefined && body.newPersonName !== null
       ? String(body.newPersonName).trim().slice(0, 80)
@@ -1309,13 +1276,17 @@ router.post('/persons/:personId/split', requirePermission('faces.merge'), async 
       const person = await getPersonRow(conn, personId, orgId, true);
       if (!person) throw Object.assign(new Error('person not found'), { status: 404 });
 
-      const rows = await facesDao.lockUsableFacesOfPerson(conn, personId, orgId);
+      const scope = personFaceScope(personId, orgId, req.workspace);
+      const rows = await facesDao.lockSplitAssignments(conn, scope, [...moveFaceIds, ...keepIds]);
       const ownedIds = new Set((rows || []).map((r) => Number(r.id)));
       const foreign = moveFaceIds.filter((id) => !ownedIds.has(id));
       if (foreign.length) {
         throw Object.assign(new Error(`these faces do not belong to person ${personId}: ${foreign.join(',')}`), { status: 400 });
       }
-      if (moveFaceIds.length >= ownedIds.size) {
+      if (keepIds.some(id => !ownedIds.has(id))) {
+        throw Object.assign(new Error('部分人物归属已变更，请重新预览'), { status: 409 });
+      }
+      if (!keepIds.length && moveFaceIds.length >= await facesDao.countPersonFaces(conn, scope)) {
         throw Object.assign(new Error('至少保留一张脸给原人物；如果想整体改名请用重命名'), { status: 400 });
       }
 
@@ -1325,9 +1296,7 @@ router.post('/persons/:personId/split', requirePermission('faces.merge'), async 
       newPersonId = ins.insertId;
 
       // 逐脸合并 extra（记录拆分来源，方便审计/回滚定位）
-      const moveRows = await facesDao.listFaceExtras(conn, moveFaceIds);
-      const movedIdSet = new Set(moveFaceIds);
-      for (const mr of (moveRows || [])) {
+      for (const mr of rows) {
         if (!movedIdSet.has(Number(mr.id))) continue;
         const extra = parseJsonMaybe(mr.extra);
         const mergedExtra = JSON.stringify({
@@ -1367,8 +1336,8 @@ router.post('/persons/:personId/split', requirePermission('faces.merge'), async 
     }
 
     const [originalProfile, newPersonProfile] = await Promise.all([
-      buildFaceProfile({ faceId: null, personId, orgId, userId: req.user.id, workspace: req.workspace }),
-      buildFaceProfile({ faceId: null, personId: newPersonId, orgId, userId: req.user.id, workspace: req.workspace }),
+      readCommittedProfile(req, orgId, { personId }),
+      readCommittedProfile(req, orgId, { personId: newPersonId }),
     ]);
 
     return res.json({
@@ -1391,7 +1360,7 @@ router.post('/persons/:personId/split', requirePermission('faces.merge'), async 
 router.patch('/persons/:personId', requirePermission('faces.label'), async (req, res) => {
   try {
     const orgId = getOrgIdFromReq(req);
-    const personId = Number(req.params.personId);
+    const personId = parseRecordId(req.params.personId);
     if (!Number.isFinite(personId) || personId <= 0) return res.status(400).json({ error: 'invalid personId' });
 
     const body = req.body || {};
@@ -1427,50 +1396,25 @@ router.patch('/persons/:personId', requirePermission('faces.label'), async (req,
         : cleanJson(body.tags, 'tags');
     const profileJson = cleanJson(body.profile, 'profile');
 
-    // 同名不再直接拒绝：只有「同名且无法区分」（工号相同，或双方都没有工号/部门）时才拦截
-    if (personName) {
-      const dupParams = [personName, personId];
-      let dupSql = `SELECT id, employee_no AS employeeNo, department FROM face_persons WHERE name = ? AND id <> ?
-        AND EXISTS (SELECT 1 FROM photo_faces active WHERE active.person_id = face_persons.id AND ${usableFaceSql('active')})`;
-      dupSql = appendOrgScope(dupSql, 'face_persons', orgId, dupParams);
-      const dupRows = await facesDao.queryRows(pool, { sql: dupSql, params: dupParams });
-      const nextNo = employeeNo === undefined ? null : employeeNo;
-      const nextDept = department === undefined ? null : department;
-      const conflict = (dupRows || []).find(row => {
-        if (nextNo && row.employeeNo && row.employeeNo === nextNo) return true;
-        if (!nextNo && !row.employeeNo && (nextDept || row.department)) return !nextDept || nextDept === row.department;
-        return false;
-      });
-      if (conflict) {
-        return res.status(409).json({
-          error: 'person identity already exists',
-          message: '同名且工号/部门相同的有效人物已存在，请先在合并人物里核对人脸；如需区分请补工号或部门。',
-          existingPersonId: String(conflict.id),
-        });
-      }
+    const fields = { name: personName, employee_no: employeeNo, department, title, alias, email, phone, summary,
+      tags, profile: profileJson, importance, note: text(body.note, 4000) };
+    if (Object.values(fields).every(value => value === undefined)) {
+      return res.status(400).json({ error: '没有可更新的字段' });
+    }
+    const updated = await facesDao.updatePersonProfile(pool, { personId, orgId, userId: req.user.id, fields });
+    if (updated.missing) return res.status(404).json({ error: 'person not found' });
+    if (updated.conflictId) {
+      return res.status(409).json({ error: 'person identity already exists', existingPersonId: String(updated.conflictId),
+        message: '已有同名档案，现有学工号或部门无法区分。请核对人物，或补充不同的学工号或部门。' });
     }
 
-    const sets = [], updParams = [];
-    const push = (column, value) => { if (value !== undefined) { sets.push(`${column} = ?`); updParams.push(value); } };
-    push('name', personName); push('employee_no', employeeNo); push('department', department); push('title', title);
-    push('alias', alias); push('email', email); push('phone', phone); push('summary', summary);
-    push('tags', tags); push('profile', profileJson); push('importance', importance);
-    if (body.note !== undefined) push('note', text(body.note, 4000));
-    if (!sets.length) return res.status(400).json({ error: '没有可更新的字段' });
-    sets.push('updated_by = ?'); updParams.push(req.user.id);
-    sets.push('updated_at = CURRENT_TIMESTAMP');
-    updParams.push(personId);
-    let updSql = 'UPDATE face_persons SET ' + sets.join(', ') + ' WHERE id = ?';
-    updSql = appendOrgScope(updSql, 'face_persons', orgId, updParams);
-    const updated = await facesDao.updatePersonDynamic(pool, { sql: updSql, params: updParams });
-    if (!updated) {
-      return res.status(404).json({ error: 'person not found' });
-    }
-
-    const profile = await buildFaceProfile({ faceId: null, personId, orgId, userId: req.user.id, workspace: req.workspace });
-    if (!profile) return res.status(404).json({ error: 'person not found' });
-    return res.json(profile);
+    const profile = await readCommittedProfile(req, orgId, { personId });
+    return res.json(profile || { ok: true, personId: String(personId), profilePending: true });
   } catch (err) {
+    if (err.status === 400) return res.status(400).json({ error: err.message });
+    if (err.code === 'ER_LOCK_DEADLOCK' || err.code === 'ER_LOCK_WAIT_TIMEOUT') {
+      return res.status(409).json({ error: 'PROFILE_EDIT_CONFLICT', message: '人物资料正在被其他编辑更新，请重试。' });
+    }
     console.error('PATCH /api/persons/:personId error:', err && err.stack ? err.stack : err);
     if (schemaErrorResponse(res, err, 'PATCH /api/persons/:personId')) return;
     return res.status(500).json({ error: 'Internal server error' });
@@ -1480,7 +1424,7 @@ router.patch('/persons/:personId', requirePermission('faces.label'), async (req,
 router.get('/persons/:personId', requirePermission('photos.view'), async (req, res) => {
   try {
     const orgId = getOrgIdFromReq(req);
-    const personId = Number(req.params.personId);
+    const personId = parseRecordId(req.params.personId);
     if (!Number.isFinite(personId) || personId <= 0) return res.status(400).json({ error: 'invalid personId' });
 
     const profile = await buildFaceProfile({ faceId: null, personId, orgId, userId: req.user.id, workspace: req.workspace, ...profileReadOptions(req) });
@@ -1496,7 +1440,7 @@ router.get('/persons/:personId', requirePermission('photos.view'), async (req, r
 router.get('/persons/:personId/photos', requirePermission('photos.view'), async (req, res) => {
   try {
     const orgId = getOrgIdFromReq(req);
-    const personId = Number(req.params.personId);
+    const personId = parseRecordId(req.params.personId);
     const all = String(req.query.all || '').trim().toLowerCase();
     const useAll = all === '1' || all === 'true' || all === 'yes' || all === 'y';
     const limit = useAll ? null : (req.query.limit ? Number(req.query.limit) : 200);
@@ -1524,7 +1468,7 @@ router.get('/photos/:photoId/faces/observations', requirePermission('photos.view
     const profiles = require('../lib/photo_person_observations');
     if (!profiles.enabled()) return res.json({ status: 'disabled', people: [] });
     const photoId = Number(req.params.photoId);
-    const faces = await profiles.loadPhotoFaces([photoId]);
+    const faces = await profiles.loadPhotoFaces([photoId], pool, getOrgIdFromReq(req));
     const observations = await profiles.readObservations(faces);
     return res.json({ photoId, status: observations.size < faces.length ? 'incomplete' : 'done',
       people: profiles.presentPeople(faces, observations) });
@@ -1555,11 +1499,7 @@ router.get('/photos/:photoId/faces', requirePermission('photos.view'), async (re
       });
     }
 
-    const photo = await getPhotoBasic(photoId, orgId);
-    if (!photo) return res.status(404).json({ error: 'photo not found' });
-
-    const faces = await listFacesByPhotoId(photoId, orgId);
-    return res.json({ photoId, projectId: photo.projectId || null, faces, list: faces, total: faces.length });
+    return await sendPhotoFaces(req, res, photoId, orgId);
   } catch (err) {
     console.error('GET /api/photos/:photoId/faces error:', err && err.stack ? err.stack : err);
     if (schemaErrorResponse(res, err, 'GET /api/photos/:photoId/faces')) return;
@@ -1634,7 +1574,7 @@ router.post('/photos/:photoId/faces', requirePermission('photos.view'), async (r
 
 // ---------------------------------------------------------------------------
 // 拍照找我：上传单人照 → 检测 → 在相册/分享范围内按人脸相似度找本人照片。
-// 自拍不入库不进对象存储（lib/find_me 临时文件用完即删）。
+// 自拍只在内存中解码，随后交给已配置的模型服务。
 // ---------------------------------------------------------------------------
 const multer = require('multer');
 const { findMe, FindMeError, checkRateLimit } = require('../lib/find_me');
@@ -1663,10 +1603,7 @@ router.post('/faces/find-me', requirePermission('photos.view'), (req, res) => {
       const result = await findMe(req.file && req.file.buffer,
         { projectId, orgId, unitId: project.unit_id || null,
           photographerId: workspace.ownPhotosOnly ? workspace.userId : null,
-          mediaContext: { userId: req.user.id } });
-      if (workspace.enabled && result?.person) {
-        result.person = { matched: true, bestSim: result.person.bestSim };
-      }
+          mediaContext: { userId: req.user.id }, includePersonName: !workspace.enabled });
       return res.json(result);
     } catch (err) {
       return findMeErrorResponse(res, err);
@@ -1688,47 +1625,14 @@ router.post('/faces/find-me/share', (req, res) => {
       if (s.revoked_at) return res.status(410).json({ error: 'REVOKED' });
       if (s.expires_at && new Date(s.expires_at).getTime() <= Date.now()) return res.status(410).json({ error: 'EXPIRED' });
 
-      let scope;
-      if (s.folder_share_id) {
-        const condition = require('../lib/folder_shares').publicFolderPhotoScope(s, 'ph');
-        const photoIds = await facesDao.listPhotoIdsByScope(pool, {
-          sql: `SELECT ph.id AS photo_id FROM photos ph WHERE ${condition.sql}${s.sync_mode === 'approval'
-            ? ' AND EXISTS (SELECT 1 FROM share_link_items approved WHERE approved.share_id = ? AND approved.photo_id = ph.id)' : ''}`,
-          params: [...condition.params, ...(s.sync_mode === 'approval' ? [s.id] : [])] });
-        scope = { photoIds };
-      } else if (s.share_type === 'collection') {
-        const photoIds = await facesDao.listPhotoIdsByScope(pool, {
-          sql: `SELECT si.photo_id FROM share_link_items si JOIN photos ph ON ph.id = si.photo_id
-                 WHERE si.share_id = ? AND ph.organization_id = ?
-                   ${s.unit_id ? 'AND ph.unit_id = ?' : ''}`,
-          params: [s.id, s.organization_id, ...(s.unit_id ? [s.unit_id] : [])] });
-        scope = { photoIds };
-      } else if (s.share_type === 'project') {
-        if (s.unit_id && s.sync_mode === 'approval') {
-          const photoIds = await facesDao.listPhotoIdsByScope(pool, {
-            sql: `SELECT si.photo_id FROM share_link_items si JOIN photos ph ON ph.id = si.photo_id
-                   WHERE si.share_id = ? AND ph.organization_id = ? AND ph.unit_id = ?`,
-            params: [s.id, s.organization_id, s.unit_id] });
-          scope = { photoIds };
-        } else {
-          scope = { projectId: Number(s.project_id),
-            orgId: s.organization_id === null ? null : Number(s.organization_id),
-            unitId: s.unit_id || null };
-        }
-      } else {
+      if (!s.folder_share_id && !['collection', 'project'].includes(s.share_type)) {
         return res.status(400).json({ error: 'UNSUPPORTED_SHARE_TYPE' });
       }
-
-      scope.orgId = s.organization_id == null ? null : Number(s.organization_id);
-      scope.mediaContext = { shareId: s.id };
-      const result = await findMe(req.file && req.file.buffer, scope);
-      // Anonymous links never reveal the shared college person library.
-      if (result && result.person) {
-        result.person = {
-          matched: true,
-          bestSim: result.person.bestSim,
-        };
-      }
+      const projectId = parseRecordId(req.body.projectId);
+      if (req.body.projectId != null && !projectId) return res.status(400).json({ error: 'INVALID_PROJECT' });
+      const result = await findMe(req.file && req.file.buffer, {
+        share: s, projectId, orgId: s.organization_id, mediaContext: { shareId: s.id }, includePersonName: false,
+      });
       return res.json(result);
     } catch (err) {
       return findMeErrorResponse(res, err);
@@ -1736,5 +1640,5 @@ router.post('/faces/find-me/share', (req, res) => {
   });
 });
 
-module.exports = router;const facesDao = require('../lib/queries/faces');
+module.exports = router;
 

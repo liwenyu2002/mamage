@@ -23,6 +23,7 @@ async function query(sql, params = []) {
     if (/WHERE pf\.photo_id = \?/.test(statement)) selected = selected.filter((f) => f.photo_id === Number(params[0]));
     if (/WHERE pf\.person_id = \?/.test(statement)) selected = selected.filter((f) => f.person_id === Number(params[0]));
     if (statement.includes('legacy_blocked')) selected = selected.filter((f) => f.status !== 'legacy_blocked');
+    if (statement.startsWith('SELECT COUNT(*)')) return [[{ total: selected.length }]];
     if (statement.startsWith('SELECT DISTINCT')) return [selected.map((f) => ({ id: f.photo_id }))];
     return [selected];
   }

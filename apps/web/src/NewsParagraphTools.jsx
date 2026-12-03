@@ -1,4 +1,6 @@
 import React from 'react';
+import { createClientRequestId } from './utils/clientRequestId';
+import './NewsParagraphTools.css';
 import { Button } from './ui';
 import { IconChevronRight, IconSparkleAI } from './ui/icons';
 import { request } from './services/request';
@@ -82,8 +84,7 @@ export default function NewsParagraphTools({ markdown, form, confirmedNames, int
   const rewrite = async mode => {
     if (!selected || report?.base !== markdown || submitting || pending) return;
     const snapshot = { base: markdown, start: selected.start, end: selected.end, original: selected.text,
-      mode, sourceInput: sources, clientRequestId: typeof crypto.randomUUID === 'function' ? crypto.randomUUID()
-        : `paragraph-${Date.now()}-${Math.random().toString(36).slice(2)}` };
+      mode, sourceInput: sources, clientRequestId: createClientRequestId() };
     if (storedKey) localStorage.setItem(storedKey, JSON.stringify(snapshot));
     setPending(snapshot); setProposal(null);
     await submitSnapshot(snapshot);

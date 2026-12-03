@@ -73,8 +73,8 @@ export default function OrganizationUnitsDialog({ college, units, onClose, onSav
         onChange={value => { setDraft(previous => ({ ...previous, name: value })); setError(''); }} />
       <div className="unit-management-buttons">
         <Button type="tertiary" size="small" disabled={busy} onClick={() => cancel()}>取消</Button>
-        <button type="submit" data-glass-button="" className="mamage-button mamage-button-primary mamage-button-small"
-          disabled={busy || !name || name.length > 60 || name === draft.original}>{busy ? '保存中…' : isNew ? '创建组织' : '保存名称'}</button>
+        <Button htmlType="submit" type="primary" size="small" loading={busy}
+          disabled={!name || name.length > 60 || name === draft.original}>{busy ? '保存中…' : isNew ? '创建组织' : '保存名称'}</Button>
       </div>
     </div>
     {error && <p id={errorId} role="alert" className="user-access-error">{error}</p>}

@@ -1,13 +1,22 @@
+const { parseRecordId } = require('./record_id');
+const { readJsonColumn } = require('./json_column');
 const { randomUUID } = require('crypto');
 
 function invalid(message, status = 400) {
   return Object.assign(new Error(message), { status });
 }
 
-function json(value, fallback) {
-  if (value == null) return fallback;
-  if (typeof value === 'object') return value;
-  try { return JSON.parse(value); } catch (_) { return fallback; }
+
+function validProjectIds(values) {
+  return [...new Set((Array.isArray(values) ? values : []).map(parseRecordId).filter(Boolean))];
+}
+
+function canReadFolder(folder, workspace) {
+  return Boolean(folder && (!folder.restrictedToUserId || Number(folder.restrictedToUserId) === workspace.userId || workspace.collegeAdmin));
+}
+
+function albumActivityYear({ eventDate, createdAt }) {
+  return eventDate ? String(eventDate).slice(0, 4) : String(new Date(createdAt).getFullYear());
 }
 
 function validateGroups(value, albumIds) {
@@ -25,9 +34,11 @@ function validateGroups(value, albumIds) {
     const rule = group.rule || {};
     const year = String(rule.year || '');
     if (year && !/^\d{4}$/.test(year)) throw invalid('年份不正确');
+    if (kind === 'smart' && rule.group && !/^[a-zA-Z0-9_-]{1,80}$/.test(rule.group)) throw invalid('智能文件夹的来源不正确');
     const parentId = group.parentId == null || group.parentId === '' ? null : String(group.parentId);
     return { id, name, kind, parentId, projectIds: kind === 'smart' ? [] : projectIds,
-      rule: kind === 'smart' ? { year, text: String(rule.text || '').trim().slice(0, 100) } : {},
+      rule: kind === 'smart' ? { year, text: String(rule.text || '').trim().slice(0, 100),
+        ...(rule.group ? {group: String(rule.group)} : {}) } : {},
       symbol: kind === 'smart' ? 'smart' : ['timeline', 'image', 'grid'].includes(group.symbol) ? group.symbol : 'grid',
       layout: kind === 'smart' ? 'rule' : ['stack', 'panorama', 'mosaic'].includes(group.layout) ? group.layout : 'stack',
       color: /^#[a-fA-F0-9]{6}$/.test(group.color || '') ? group.color : '#515c67',
@@ -121,4 +132,4 @@ function authorizeFolderChanges(stored, submitted, { userId, canManage, canDelet
   return authorized;
 }
 
-module.exports = { invalid, json, validateGroups, validatePreferences, authorizeFolderChanges };
+module.exports = { albumActivityYear, canReadFolder, validProjectIds, invalid, json: readJsonColumn, validateGroups, validatePreferences, authorizeFolderChanges };

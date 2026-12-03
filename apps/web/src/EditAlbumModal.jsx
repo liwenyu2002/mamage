@@ -2,13 +2,15 @@ import React from 'react';
 import { Button } from './ui';
 import AlbumDetailsFields from './AlbumDetailsFields';
 import AlbumFormModal from './AlbumFormModal';
+import { albumEditPayload } from './utils/albumMetadata';
+import { eventDateKey } from './utils/projectCalendar';
 import { updateProject } from './services/projectService';
 import './CreateAlbumModal.css';
 
 export default function EditAlbumModal({ album, headers, onClose, onSaved, saveProject = updateProject }) {
   const [title, setTitle] = React.useState(album.name || album.title || '');
   const [description, setDescription] = React.useState(album.description || '');
-  const [eventDate, setEventDate] = React.useState(album.eventDate ? new Date(album.eventDate) : null);
+  const [eventDate, setEventDate] = React.useState(() => eventDateKey(album.eventDate));
   const [saving, setSaving] = React.useState(false);
   const [error, setError] = React.useState('');
   const pending = React.useRef(false);
@@ -17,14 +19,15 @@ export default function EditAlbumModal({ album, headers, onClose, onSaved, saveP
   const save = async () => {
     if (pending.current || !title.trim()) return;
     pending.current = true; setSaving(true); setError('');
-    const date = eventDate instanceof Date
-      ? `${eventDate.getFullYear()}-${String(eventDate.getMonth() + 1).padStart(2, '0')}-${String(eventDate.getDate()).padStart(2, '0')}`
-      : eventDate ? String(eventDate).slice(0, 10) : null;
-    const payload = { projectName: title.trim(), description: description.trim(), eventDate: date };
+    const payload = albumEditPayload(album, { title, description, eventDate });
     try {
-      await saveProject(album.id, payload, { headers });
-      if (alive.current) onSaved({ ...album, name: payload.projectName, title: payload.projectName,
-        description: payload.description, eventDate: date, year: String(new Date(date || album.createdAt).getFullYear()), updatedAt: new Date().toISOString() });
+      const saved = await saveProject(album.id, payload, { headers });
+      const date = eventDateKey(saved?.eventDate === undefined ? eventDate : saved.eventDate);
+      const name = saved?.projectName || payload.projectName;
+      if (alive.current) onSaved({ ...album, name, title: name,
+        description: saved?.description ?? description.trim(), eventDate: date || null,
+        year: (date || eventDateKey(album.createdAt)).slice(0, 4),
+        updatedAt: saved?.updatedAt || new Date().toISOString() });
     } catch (failure) {
       let message = '保存失败，请稍后重试';
       try { message = JSON.parse(failure.body).message || message; } catch (_) { /* Keep a readable fallback. */ }

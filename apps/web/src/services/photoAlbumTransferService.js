@@ -1,15 +1,13 @@
+import { workspaceHeaders } from '../utils/workspaceHeaders.mjs';
 import { request } from './request';
-import { getMediaKind } from './transferStore';
-
-const headersForUnit = unitId => ({ 'x-mamage-unit-id': String(unitId || 'legacy') });
+import { getMediaKind, getPhotoId } from '../utils/photoMedia';
 
 export function prepareAlbumPhotoSelection(items) {
   const ids = new Set();
   let ignoredCount = 0;
   for (const item of items) {
-    const rawId = item?.id ?? item?.photoId ?? item?.photo_id;
-    const photoId = ['number', 'string'].includes(typeof rawId) && /^\d+$/.test(String(rawId)) ? Number(rawId) : 0;
-    if (Number.isSafeInteger(photoId) && photoId > 0 && getMediaKind(item) === 'image') ids.add(photoId);
+    const photoId = getPhotoId(item);
+    if (photoId && getMediaKind(item) === 'image') ids.add(photoId);
     else ignoredCount += 1;
   }
   return { photoIds: [...ids], ignoredCount };
@@ -17,12 +15,12 @@ export function prepareAlbumPhotoSelection(items) {
 
 export const listAlbumPhotoTransferTargets = ({ photoIds, unitId, signal }) =>
   request('/api/photos/album-transfer-targets', {
-    data: { photoIds: photoIds.join(',') }, headers: headersForUnit(unitId), signal, retryGateway: true
+    data: { photoIds: photoIds.join(',') }, headers: workspaceHeaders(unitId), signal, retryGateway: true
   });
 
-export const submitAlbumPhotoTransfer = ({ photoIds, unitId, mode, targetProjectId }) =>
+export const submitAlbumPhotoTransfer = ({ photoIds, unitId, mode, targetProjectId, clientRequestId }) =>
   request('/api/photos/album-transfer', {
-    method: 'POST', data: { photoIds, targetProjectId, mode }, headers: headersForUnit(unitId)
+    method: 'POST', data: { photoIds, targetProjectId, mode, clientRequestId }, headers: workspaceHeaders(unitId)
   });
 
 const transferErrors = {
@@ -33,6 +31,7 @@ const transferErrors = {
   ALBUM_TRANSFER_MOVE_FORBIDDEN: '只可移动当前部门内有权限移除的照片。',
   ALBUM_TRANSFER_TARGET_UNAVAILABLE: '目标相册已删除、归档或没有编辑权限，请重新选择。',
   ALBUM_TRANSFER_SAME_ALBUM: '目标相册不能与原相册相同。',
+  ALBUM_TRANSFER_REQUEST_CONFLICT: '本次操作的内容已改变，请关闭后重新选择照片。',
   ALBUM_TRANSFER_LIMIT: '每次最多操作 100 张照片，请分批处理。',
   ALBUM_TRANSFER_PHOTOS_ONLY: '此操作只支持照片，不支持视频。',
   ALBUM_TRANSFER_PHOTO_SHARED: '有照片已单独分享，撤销这些分享后才可跨部门移动，也可以改为复制。',

@@ -1,9 +1,15 @@
+import { bindTabWorkspace } from './services/sessionToken';
+import { workspaceHeaders } from './utils/workspaceHeaders.mjs';
+import useProjectImportStatuses from './useProjectImportStatuses';
+import { buildPhotoFocusUrl } from './utils/photoFocus';
+import { setStationUser } from './services/transferStore';
 // src/App.jsx
 import React from 'react';
-import { Typography as UiTypography, Button as UiButton, Empty as UiEmpty, Card as UiCard, Toast, HexLoader } from './ui';
+import useMaxWidth from './useMaxWidth';
+import { Typography as UiTypography, Button as UiButton, Empty as UiEmpty, Card as UiCard, Toast } from './ui';
 import ProjectCard from './ProjectCard';
 import AlbumSharingStatus from './AlbumSharingStatus';
-import SearchFeedback, { SearchSkeleton } from './SearchFeedback';
+import SearchFeedback, { SearchCriteria, SearchEmpty, SearchFailure, describeSearchFailure, SearchMatchEvidence, SearchPreviewButton, SearchSkeleton } from './SearchFeedback';
 import FolderStyleMenu, { useFolderStyle } from './folders/FolderStyleMenu';
 import ProjectLibraryToolbar from './ProjectLibraryToolbar';
 import * as authService from './services/authService';
@@ -13,18 +19,18 @@ import { hasOidcHandoff, finishOidcLogin } from './services/oidcLogin';
 import { buildAlbumUploadUrl, readAlbumUploadIntent, rememberAlbumUploadIntent, storedAlbumUploadIntent, clearAlbumUploadIntent } from './utils/albumUploadLink';
 import PrivacyPage from './PrivacyPage';
 import MediaStudioNav from './MediaStudioNav';
-import { fetchProjectList, fetchProjectImportStatuses, createProject } from './services/projectService';
-import { searchPhotos } from './services/photoQueryService';
+import { fetchProjectList, createProject } from './services/projectService';
+import { mergePhotoSearchPage, normalizeSearchPhoto, searchPhotos } from './services/photoQueryService';
 import { fetchWorkspaces, setActiveWorkspace } from './services/workspaceService';
-import { resolveAssetUrl, rewriteMediaUrlsDeep } from './services/request';
-import { canAll } from './permissions/permissionStore';
+import { resolveAssetUrl } from './services/request';
+import { canAll, clearPermissions } from './permissions/permissionStore';
 import { LiquidGlassDefs } from './liquidGlass';
 import { GlassAccountMenu, ViewerDisplaySettings, useViewerAppearance } from './ui/Glass';
 import UiZoomControl, { useUiZoom, applyDocumentZoom } from './UiZoomControl';
-import { IconFaceScan, IconSparkleAI, IconChevronLeft, IconChevronRight, IconPlus } from './ui/icons';
+import { IconFaceScan, IconChevronLeft, IconChevronRight, IconPlus } from './ui/icons';
 import useNavigation, { useNavigationScroll } from './useNavigation';
-import { navigate, goBack, openMediaRoute, closeMediaRoute } from './utils/navigation';
-import { fetchPublicShare } from './services/shareService';
+import { navigate, goBack, navigatePhotoSearch, openMediaRoute, closeMediaRoute } from './utils/navigation';
+import AppLoadingState from './ui/AppLoadingState';
 import useMembershipNotifications from './useMembershipNotifications';
 import './WorkspaceJoin.css';
 
@@ -36,7 +42,6 @@ const lazyWithPreload = (loader) => {
 
 const AlbumDesktop = lazyWithPreload(() => import(/* webpackChunkName: "album-desktop" */'./AlbumDesktop'));
 const ProjectDetail = lazyWithPreload(() => import(/* webpackChunkName: "project-detail" */'./ProjectDetail'));
-const ShareView = lazyWithPreload(() => import(/* webpackChunkName: "share-view" */'./ShareView'));
 const AuthPage = lazyWithPreload(() => import(/* webpackChunkName: "auth-page" */'./AuthPage'));
 const CreateAlbumModal = lazyWithPreload(() => import(/* webpackChunkName: "create-album" */'./CreateAlbumModal'));
 const TransferStation = lazyWithPreload(() => import(/* webpackChunkName: "transfer-station" */'./TransferStation'));
@@ -93,16 +98,6 @@ function formatHeaderDate(val) {
   } catch (e) {
     return '';
   }
-}
-
-function AppLoadingState({ title = '正在加载', subtitle = '请稍候', compact = false }) {
-  return (
-    <div className={`app-loading-state${compact ? ' is-compact' : ''}`}>
-      <HexLoader size={compact ? 46 : 60} className="app-loading-mark" />
-      <div className="app-loading-title">{title}</div>
-      {subtitle ? <div className="app-loading-subtitle">{subtitle}</div> : null}
-    </div>);
-
 }
 
 function LazyPanel({ children, title = '正在加载功能' }) {
@@ -165,18 +160,19 @@ try {
   }
 } catch (e) {/* ignore */}
 
-function App() {
+function AppSession() {
+  const stationSelectionRef = React.useRef(null);
   const route = useNavigation();
   useNavigationScroll();
   const routeUrl = new URL(route.url, window.location.origin);
   const routeQuery = routeUrl.searchParams.get('q') || '';
-  const globalQuery = ['/', '/demo'].includes(routeUrl.pathname) && !routeUrl.searchParams.has('projectId') &&
+  const libraryRoute = ['/', '/demo', '/demo/'].includes(routeUrl.pathname);
+  const globalQuery = libraryRoute && !routeUrl.searchParams.has('projectId') &&
   !routeUrl.searchParams.has('folder') && !routeUrl.searchParams.has('sharedFolder') ? routeQuery : '';
-  // 搜索态仍由本地状态驱动；路由层的 globalQuery 只用于返回/前进恢复。
+  const photoSearchMode = Boolean(globalQuery);
   const displaySettings = useViewerAppearance();
 
   const [projects, setProjects] = React.useState([]);
-  const [projectImportStatuses, setProjectImportStatuses] = React.useState({});
   const [projectPage, setProjectPage] = React.useState(1);
   const [projectHasMore, setProjectHasMore] = React.useState(false);
   const [projectTotal, setProjectTotal] = React.useState(0);
@@ -206,12 +202,19 @@ function App() {
   const [showCreateModal, setShowCreateModal] = React.useState(false);
   const [functionPage, setFunctionPage] = React.useState(null);
   const [currentUser, setCurrentUser] = React.useState(null);
+  React.useLayoutEffect(() => { setStationUser(currentUser?.id); }, [currentUser?.id]);
   const collegeWindowDraft = React.useMemo(() => ({ current: null }), [currentUser?.id, currentUser?.activeUnitId]);
   const collegeWindowActive = selectedNav === 'college-window' && currentUser?.canManageCollegeWindow;
   const personalOnly = Boolean(currentUser?.needsAssignment);
   const personalView = selectedNav === 'personal' || personalOnly && ['projects', 'scenery', 'function'].includes(selectedNav);
   const [folderStyle, setFolderStyle] = useFolderStyle(currentUser?.id);
-  const [workspaceInfo, setWorkspaceInfo] = React.useState(null);
+  const [workspaceSnapshot, setWorkspaceSnapshot] = React.useState(null);
+  const workspaceLoaded = Boolean(currentUser && workspaceSnapshot?.userId === currentUser.id);
+  const workspaceData = workspaceLoaded ? workspaceSnapshot.data : null;
+  const workspaceInfo = workspaceData?.enabled ? workspaceData : null;
+  // /users/me already includes the active unit on current servers. Older responses need the workspace lookup.
+  const pageWorkspaceId = workspaceData ? workspaceInfo?.activeUnitId ?? null
+    : workspaceLoaded ? currentUser?.activeUnitId ?? null : currentUser?.activeUnitId;
   const [workspaceRevision, setWorkspaceRevision] = React.useState(0);
   const [workspaceSwitching, setWorkspaceSwitching] = React.useState(false);
   const [workspacePanelOpen, setWorkspacePanelOpen] = React.useState(false);
@@ -225,7 +228,7 @@ function App() {
       return false;
     }
   });
-  const [isMobileHeader, setIsMobileHeader] = React.useState(() => typeof window !== 'undefined' ? window.innerWidth <= 1024 : false);
+  const isMobileHeader = useMaxWidth(1024);
   const [uiZoom, setUiZoom] = useUiZoom();
   const [mobileNavVisible, setMobileNavVisible] = React.useState(false);
   const [projectInfoOpen, setProjectInfoOpen] = React.useState(false);
@@ -233,6 +236,9 @@ function App() {
   const headerBrandRef = React.useRef(null);
   const headerAlbumContentRef = React.useRef(null);
   const headerSearchRef = React.useRef(null);
+  const focusHeaderSearch = React.useCallback(() => {
+    requestAnimationFrame(() => headerSearchRef.current?.focus());
+  }, []);
   React.useEffect(() => {
     setMobileHeaderPanel(null);
     setProjectInfoOpen(false);
@@ -245,11 +251,8 @@ function App() {
     document.addEventListener('keydown', escape);
     return () => {document.removeEventListener('pointerdown', outside);document.removeEventListener('keydown', escape);};
   }, [projectInfoOpen]);
-  const [shareMode, setShareMode] = React.useState(false);
-  const [shareInitialProject, setShareInitialProject] = React.useState(null);
-  const [photoSearchMode, setPhotoSearchMode] = React.useState(false);
   const [folderSearchScope, setFolderSearchScope] = React.useState(null);
-  const [scopedSearchRequest, setScopedSearchRequest] = React.useState(null);
+  const [folderSearchRequest, setFolderSearchRequest] = React.useState(null);
   const [photoSearchResults, setPhotoSearchResults] = React.useState([]);
   const [photoSearchLoading, setPhotoSearchLoading] = React.useState(false);
   const [photoSearchError, setPhotoSearchError] = React.useState(null);
@@ -258,22 +261,9 @@ function App() {
   const [photoSearchTotal, setPhotoSearchTotal] = React.useState(0);
   const [photoSearchMeta, setPhotoSearchMeta] = React.useState(null);
   const [hoverPhotoSearchIdx, setHoverPhotoSearchIdx] = React.useState(-1);
-  const [photoPreviewVisible, setPhotoPreviewVisible] = React.useState(false);
-  const [photoPreviewSrc, setPhotoPreviewSrc] = React.useState('');
-  const [photoPreviewTitle, setPhotoPreviewTitle] = React.useState('');
-  const [photoPreviewOriginalFilename, setPhotoPreviewOriginalFilename] = React.useState('');
-  const [photoPreviewDescription, setPhotoPreviewDescription] = React.useState('');
-  const [photoPreviewTags, setPhotoPreviewTags] = React.useState([]);
   const [mountTransferStation, setMountTransferStation] = React.useState(false);
   const [stationAlbumCopy, setStationAlbumCopy] = React.useState(null);
   const [albumCopyReceipt, setAlbumCopyReceipt] = React.useState(null);
-  const isSharePath = (() => {
-    try {
-      return typeof window !== 'undefined' && window.location && window.location.pathname && window.location.pathname.startsWith('/share/');
-    } catch (e) {
-      return false;
-    }
-  })();
   const isDemoPath = (() => {
     try {
       if (typeof window === 'undefined' || !window.location) return false;
@@ -283,11 +273,16 @@ function App() {
       return false;
     }
   })();
+  React.useLayoutEffect(() => {
+    if (isDemoPath || !currentUser?.id || pageWorkspaceId === undefined) return undefined;
+    return bindTabWorkspace(workspaceHeaders(pageWorkspaceId));
+  }, [currentUser?.id, isDemoPath, pageWorkspaceId]);
+
   const membershipSummary = useMembershipNotifications(isDemoPath ? null : currentUser?.id);
 
   // 整体界面缩放：仅在桌面端的主应用视图生效（分享/登录/加载页强制 1，避免它们被缩放却没有控件可复位）。
   // 用 layoutEffect 在绘制前应用，避免刷新时从 100% 跳到已保存缩放的闪烁。
-  const inMainAppView = !isSharePath && !authLoading && (currentUser || isDemoPath);
+  const inMainAppView = !authLoading && (currentUser || isDemoPath);
   const effectiveZoom = inMainAppView && !isMobileHeader && !personalView ? uiZoom : 1;
   React.useLayoutEffect(() => {
     applyDocumentZoom(effectiveZoom);
@@ -350,7 +345,7 @@ function App() {
     setProjectQuery(normalizedKw);
     setLoading(true);
     setError(null);
-    if (!isDemoPath && (!currentUser || currentUser.needsAssignment)) {
+    if (!isDemoPath && (!currentUser || currentUser.needsAssignment || pageWorkspaceId === undefined)) {
       setProjects([]);setProjectHasMore(false);setProjectTotal(0);setLoading(false);
       return;
     }
@@ -375,8 +370,7 @@ function App() {
       setProjectTotal(Number(response?.total) || 0);
     } catch (err) {
       if (latestRequestRef.current !== currentToken) return;
-      // 灞曠ず鏇磋缁嗙殑閿欒淇℃伅锛堝悗绔彲鑳芥惡甯?body锛?
-      const message = err?.body || err?.message || '获取项目列表失败';
+      const message = err?.message || '获取项目列表失败';
       console.error('loadProjects error:', err);
       setError(message);
       setProjects([]);
@@ -387,7 +381,7 @@ function App() {
         setLoading(false);
       }
     }
-  }, [isDemoPath, projectSort, projectDateFilter, currentUser]);
+  }, [isDemoPath, projectSort, projectDateFilter, currentUser, pageWorkspaceId]);
 
   const handleInitialUploadHandled = React.useCallback(() => {
     setAlbumUploadIntent(null);
@@ -414,7 +408,7 @@ function App() {
     setHoverPhotoSearchIdx(-1);
   }, []);
 
-  const loadPhotoSearchResults = React.useCallback(async ({ kw = '', page = 1, append = false, related = false } = {}) => {
+  const loadPhotoSearchResults = React.useCallback(async ({ kw = '', page = 1, append = false, related = false, previousPages } = {}) => {
     const trimmed = String(kw || '').trim();
     if (!trimmed) {
       clearPhotoSearchState();
@@ -430,20 +424,16 @@ function App() {
     setPhotoSearchPhase('starting');
     setPhotoSearchTotal(null);
     setPhotoSearchError(null);
-    const base = append ? photoSearchResultsRef.current : [];
+    const base = append ? previousPages ?? photoSearchResultsRef.current : [];
     if (!append) {photoSearchResultsRef.current = [];setPhotoSearchResults([]);setPhotoSearchMeta(null);}
     let received = false;
     const applyResponse = (response) => {
       if (controller.signal.aborted || latestPhotoSearchReqRef.current !== currentToken) return;
-      const mapped = (Array.isArray(response?.list) ? response.list : []).map((item) => ({ ...item,
-        url: item?.url ? resolveAssetUrl(item.url) : null,
-        thumbUrl: item?.thumbUrl ? resolveAssetUrl(item.thumbUrl) : item?.url ? resolveAssetUrl(item.url) : null
-      }));
-      const next = [...new Map([...base, ...mapped].map((photo) => [String(photo.id), photo])).values()];
+      const mapped = (response?.list || []).map(normalizeSearchPhoto);
+      const next = mergePhotoSearchPage(base, mapped);
       received = received || mapped.length > 0;
       photoSearchResultsRef.current = next;
       setPhotoSearchResults(next);
-      setPhotoSearchMode(true);
       setPhotoSearchPage(page);
       setPhotoSearchTotal(response?.total ?? null);
       setPhotoSearchHasMore(Boolean(response?.hasMore));
@@ -474,11 +464,12 @@ function App() {
     } catch (err) {
       if (controller.signal.aborted) return;
       if (latestPhotoSearchReqRef.current !== currentToken) return;
-      const message = err?.body || err?.message || '搜索照片失败';
-      setPhotoSearchError(message);
+      const failure = describeSearchFailure(err);
+      setPhotoSearchError({ ...failure, retry: failure.scopeChanged ? { kw: trimmed, related }
+        : { kw: trimmed, page, related, append, previousPages: base } });
       setPhotoSearchPhase('error');
-      if (!append && !received || [401, 403].includes(Number(err?.status))) {
-        setPhotoSearchResults([]);photoSearchResultsRef.current = [];setPhotoSearchMeta(null);
+      if ((!append && !received) || failure.scopeChanged) {
+        setPhotoSearchResults([]);photoSearchResultsRef.current = [];setPhotoSearchMeta(null);setPhotoSearchTotal(null);
       }
       setPhotoSearchHasMore(false);
     } finally {
@@ -489,47 +480,31 @@ function App() {
   }, [clearPhotoSearchState, isDemoPath]);
 
   React.useEffect(() => {
-    loadProjects();
-  }, [loadProjects]);
+    if (libraryRoute) loadProjects(globalQuery, 1, PROJECT_PAGE_SIZE);
+  }, [libraryRoute, globalQuery, loadProjects]);
 
   React.useEffect(() => {
     setActiveProjectHeader(null);
     setProjectInfoOpen(false);
   }, [currentProjectId]);
 
-  React.useEffect(() => {
-    if (typeof window === 'undefined') return undefined;
-    let frame = 0;
-    const apply = () => {
-      frame = 0;
-      setIsMobileHeader(window.innerWidth <= 1024);
-    };
-    const onResize = () => {
-      if (frame) return;
-      frame = window.requestAnimationFrame(apply);
-    };
-    apply();
-    window.addEventListener('resize', onResize);
-    window.addEventListener('orientationchange', onResize);
-    return () => {
-      if (frame) window.cancelAnimationFrame(frame);
-      window.removeEventListener('resize', onResize);
-      window.removeEventListener('orientationchange', onResize);
-    };
-  }, []);
 
   React.useEffect(() => {
     if (!currentUser || isDemoPath) {
-      setWorkspaceInfo(null);
+      setWorkspaceSnapshot(null);
       return undefined;
     }
-    let cancelled = false;
-    fetchWorkspaces().then((info) => {
-      if (!cancelled) setWorkspaceInfo(info && info.enabled ? info : null);
-    }).catch(() => {
-      if (!cancelled) setWorkspaceInfo(null);
-    });
-    return () => {cancelled = true;};
+    const controller = new AbortController();
+    const save = data => {
+      if (!controller.signal.aborted) setWorkspaceSnapshot({userId:currentUser.id, data});
+    };
+    const options = { signal: controller.signal, timeoutMs: 10000 };
+    fetchWorkspaces(options).catch(error => {
+      // The page's membership may have been removed since /users/me was read.
+      if (error.status === 403 && !controller.signal.aborted) return fetchWorkspaces({ ...options, accountWorkspace: true });
+      throw error;
+    }).then(save, () => save(null));
+    return () => controller.abort();
   }, [currentUser, isDemoPath, workspaceRevision]);
 
   const handleWorkspaceChange = React.useCallback(async (event) => {
@@ -600,13 +575,6 @@ function App() {
 
   // load current user on app start (fetch permissions from backend)
   React.useEffect(() => {
-    // If this is a public share page, skip the global auth check to avoid
-    // redirecting/showing the login UI before share content is loaded.
-    if (isSharePath) {
-      setAuthLoading(false);
-      return;
-    }
-
     let canceled = false;
     (async () => {
       setAuthLoading(true);
@@ -619,76 +587,44 @@ function App() {
         // u now includes permissions array from backend: { id, username, role, permissions: [...] }
         setCurrentUser(u);
       } catch (e) {
-        setCurrentUser(null);
+        if (!canceled && e?.code !== 'AUTH_SESSION_CHANGED') setCurrentUser(null);
       } finally {
         if (!canceled) setAuthLoading(false);
       }
     })();
     return () => {canceled = true;};
-  }, [isSharePath]);
+  }, []);
 
-  const handleSearchSubmit = React.useCallback(() => {
-    let trimmed = String(keyword || '').trim();
-    if (currentProjectId || selectedNav === 'projects' && folderSearchScope) {
-      const url = new URL(window.location.href);
-      if (trimmed) url.searchParams.set('q', trimmed);else url.searchParams.delete('q');
-      navigate(url);
+  const updateHeaderSearch = React.useCallback(query => {
+    const url = new URL(window.location.href);
+    const projectId = url.searchParams.get('projectId');
+    const folderId = url.searchParams.get('folder');
+    if (!projectId && folderId && folderSearchScope?.folderId === folderId) {
+      // Use the folder's save-before-search path for both search inputs.
+      setFolderSearchRequest({ q: query, folderId });
       return;
     }
-    trimmed = trimmed || searchSuggestion;
-    setKeyword(trimmed);
-    setSelectedNav('projects');
-    setCurrentProjectId(null);
-    try {
-      const url = new URL(window.location.href);
-      url.searchParams.delete('projectId');
-      const base = isDemoPath ? '/demo' : url.pathname && url.pathname !== '/' ? '/' : url.pathname || '/';
-      url.searchParams.set('q', trimmed);
-      navigate(base + url.search);
-    } catch (e) {
-
-
-      // ignore
-    }}, [keyword, searchSuggestion, currentProjectId, selectedNav, folderSearchScope, isDemoPath]);
+    if (query && !projectId && !folderId) {
+      url.pathname = isDemoPath ? '/demo' : '/';
+      url.searchParams.delete('sharedFolder');
+    }
+    navigatePhotoSearch(query, { location: url });
+  }, [folderSearchScope, isDemoPath]);
+  const handleSearchClear = React.useCallback(() => {
+    setKeyword('');
+    updateHeaderSearch('');
+  }, [updateHeaderSearch]);
+  const handleSearchSubmit = React.useCallback(() => {
+    const trimmed = keyword.trim();
+    if (!trimmed && (currentProjectId || folderSearchScope)) handleSearchClear();
+    else updateHeaderSearch(trimmed || searchSuggestion);
+  }, [keyword, currentProjectId, folderSearchScope, handleSearchClear, searchSuggestion, updateHeaderSearch]);
   const handlePhotoSearchLoadMore = React.useCallback(() => {
     if (photoSearchLoading || !photoSearchHasMore) return;
-    loadPhotoSearchResults({ kw: keyword, page: photoSearchPage + 1, append: true, related: photoSearchMeta?.matchType === 'related' });
-  }, [photoSearchLoading, photoSearchHasMore, loadPhotoSearchResults, keyword, photoSearchPage, photoSearchMeta]);
+    loadPhotoSearchResults({ kw: globalQuery, page: photoSearchPage + 1, append: true, related: photoSearchMeta?.matchType === 'related' });
+  }, [photoSearchLoading, photoSearchHasMore, loadPhotoSearchResults, globalQuery, photoSearchPage, photoSearchMeta]);
 
-  const openPhotoPreview = React.useCallback((photo) => {
-    const src = photo?.thumbUrl || photo?.url || '';
-    if (!src) return;
-    let tags = [];
-    if (Array.isArray(photo?.tags)) {
-      tags = photo.tags.map((t) => String(t).trim()).filter(Boolean);
-    } else if (typeof photo?.tags === 'string') {
-      const raw = photo.tags.trim();
-      if (raw) {
-        try {
-          const parsed = JSON.parse(raw);
-          if (Array.isArray(parsed)) {
-            tags = parsed.map((t) => String(t).trim()).filter(Boolean);
-          } else {
-            tags = raw.split(',').map((t) => t.trim()).filter(Boolean);
-          }
-        } catch (e) {
-          tags = raw.split(',').map((t) => t.trim()).filter(Boolean);
-        }
-      }
-    }
-
-    setPhotoPreviewSrc(src);
-    setPhotoPreviewTitle(photo?.title || photo?.projectName || '照片预览');
-    setPhotoPreviewOriginalFilename(photo?.originalFilename || '');
-    setPhotoPreviewDescription(photo?.description ? String(photo.description) : '');
-    setPhotoPreviewTags(tags.slice(0, 20));
-    setPhotoPreviewVisible(true);
-  }, []);
-
-  const closePhotoPreview = React.useCallback(() => {
-    if (new URLSearchParams(window.location.search).has('previewId')) closeMediaRoute('previewId');else
-    setPhotoPreviewVisible(false);
-  }, []);
+  const closePhotoPreview = React.useCallback(() => closeMediaRoute('previewId'), []);
 
   const handleSelectProject = React.useCallback((projectId, photo = {}) => {
     handleInitialUploadHandled();
@@ -735,108 +671,11 @@ function App() {
     loadProjects(projectQuery, projectPage + 1, PROJECT_PAGE_SIZE);
   }, [loading, projectHasMore, projectPage, projectQuery, loadProjects]);
 
-  // Public links are loaded separately from the authenticated workspace routes.
   React.useEffect(() => {
-    try {
-      const path = window.location.pathname;
-      if (path === '/login' && readAlbumUploadIntent(window.location.href)) {
-        navigate('/' + window.location.search, { replace: true });
-      }
-      // handle public share links served by SPA: /share/:code
-      if (path && path.startsWith('/share/')) {
-        const code = path.split('/')[2];
-        if (code) {
-          (async () => {
-            try {
-              const resp = await fetchPublicShare(code, { limit: 100 });
-              // 分享页是匿名入口，服务层已内置 credentials；这里统一做内网媒体地址改写
-              const data = rewriteMediaUrlsDeep(resp.data);
-
-              if (resp && resp.ok && data) {
-                // successful share response
-                if (data) {
-                  // build a normalized share object that preserves potential metadata
-                  const meta = {
-                    shareCode: code, // 分享页打包下载要用它鉴权（公开链接无登录态）
-                    createdBy: data.createdBy || data.owner || null,
-                    creatorName: data.creatorName || data.creator || data.sharedBy || data.ownerName || null,
-                    createdAt: data.createdAt || data.created || null,
-                    expiresAt: typeof data.expiresAt !== 'undefined' ? data.expiresAt : data.expires || null,
-                    remainingSeconds: typeof data.remainingSeconds === 'number' ? data.remainingSeconds : typeof data.remaining_seconds === 'number' ? data.remaining_seconds : null
-                  };
-
-                  // 公开文件夹分享：把 folder 原样带给 ShareView，由 PublicFolderView 渲染分栏浏览
-                  if (data.folder) {
-                    setShareInitialProject(Object.assign({ folder: data.folder,
-                      title: data.title || data.folder?.share?.originLabel || '共享文件夹' }, meta));
-                  } else if (data.project) {
-                    setShareInitialProject(Object.assign({}, data.project, meta));
-                  } else if (Array.isArray(data.photos) || Array.isArray(data.list) || Array.isArray(data.images)) {
-                    setShareInitialProject(Object.assign({}, data, {
-                      title: data.title || data.projectName || '照片分享',
-                      photos: data.photos || data.list || data.images
-                    }, meta));
-                  } else if (Array.isArray(data)) {
-                    setShareInitialProject(Object.assign({ title: '分享', images: data }, meta));
-                  } else if (data.items) {
-                    setShareInitialProject(Object.assign({ title: data.title || '分享', images: data.items }, meta));
-                  } else {
-                    // fallback: pass raw data as images if it contains urls
-                    const arr = [];
-                    if (data && typeof data === 'object') {
-                      Object.keys(data).forEach((k) => {if (Array.isArray(data[k])) arr.push(...data[k]);});
-                    }
-                    if (arr.length) setShareInitialProject(Object.assign({ title: data.title || '分享', images: arr }, meta));
-                  }
-                  setShareMode(true);
-                  return;
-                }
-              }
-
-              // If response is not ok (e.g. 410) but server returned JSON with message/meta,
-              // map common fields and provide a friendly message fallback so the UI can display it.
-              if (resp && !resp.ok && data && typeof data === 'object') {
-                const meta = {
-                  createdBy: data.createdBy || data.owner || data.created_by || null,
-                  creatorName: data.creatorName || data.creator || data.sharedBy || data.ownerName || data.name || null,
-                  createdAt: data.createdAt || data.created || null,
-                  expiresAt: typeof data.expiresAt !== 'undefined' ? data.expiresAt : data.expires || null,
-                  remainingSeconds: typeof data.remainingSeconds === 'number' ? data.remainingSeconds : typeof data.remaining_seconds === 'number' ? data.remaining_seconds : null,
-                  error: data.error || null,
-                  message: data.message || (data.error === 'EXPIRED' ? '分享链接已过期' : data.error === 'REVOKED' ? '分享链接已被撤销' : null)
-                };
-
-                setShareInitialProject(Object.assign({}, data, meta));
-                setShareMode(true);
-                return;
-              }
-              setShareInitialProject({
-                shareCode: code,
-                error: 'LOAD_FAILED',
-                message: '分享内容暂时无法加载，请稍后重试。'
-              });
-              setShareMode(true);
-            } catch (e) {
-              setShareInitialProject({
-                shareCode: code,
-                error: 'LOAD_FAILED',
-                message: '网络连接失败，请检查网络后重试。'
-              });
-              setShareMode(true);
-            }
-          })();
-        }
-      }
-    } catch (e) {
-
-
-      // ignore
-    }}, []);
-  const lastGlobalQuery = React.useRef('');
-  React.useEffect(() => {
-    lastGlobalQuery.current = '';
-    clearPhotoSearchState();
-  }, [currentUser?.id, workspaceInfo?.activeUnitId, clearPhotoSearchState]);
+    if (window.location.pathname === '/login' && readAlbumUploadIntent(window.location.href)) {
+      navigate('/' + window.location.search, { replace: true });
+    }
+  }, []);
   React.useEffect(() => {
     const url = new URL(route.url, window.location.origin),params = url.searchParams;
     if (url.pathname.startsWith('/share/')) return;
@@ -856,24 +695,25 @@ function App() {
     setCurrentProjectId(projectId);
     setPendingOpenPhotoId(projectId ? params.get('photoId') : null);
     setKeyword(params.get('q') || '');
-    setScopedSearchRequest(null);
+    setFolderSearchRequest(null);
     setMobileNavVisible(false);
     setMobileHeaderPanel(null);
     setProjectInfoOpen(false);
   }, [route.url, currentUser, globalQuery]);
   React.useEffect(() => {
-    if (!globalQuery || !currentUser && !isDemoPath) return;
-    if (lastGlobalQuery.current === globalQuery) return;
-    lastGlobalQuery.current = globalQuery;
-    loadProjects(globalQuery, 1, PROJECT_PAGE_SIZE);
+    if (!globalQuery || (!isDemoPath && (!currentUser?.id || pageWorkspaceId === undefined || personalOnly))) {
+      clearPhotoSearchState();
+      return undefined;
+    }
     loadPhotoSearchResults({ kw: globalQuery });
-  }, [globalQuery, currentUser, workspaceInfo?.activeUnitId, isDemoPath, loadProjects, loadPhotoSearchResults]);
+    return () => photoSearchAbortRef.current?.abort();
+  }, [globalQuery, currentUser?.id, pageWorkspaceId, personalOnly, isDemoPath, clearPhotoSearchState, loadPhotoSearchResults]);
   const previewId = routeUrl.searchParams.get('previewId');
+  const previewPhoto = React.useMemo(() => previewId
+    ? photoSearchResults.find(photo => String(photo.id) === previewId) : null, [previewId, photoSearchResults]);
   React.useEffect(() => {
-    const photo = photoSearchResults.find((item) => String(item.id) === previewId);
-    if (photo) {openMediaRoute(photo.id, 'previewId');openPhotoPreview(photo);} else
-    setPhotoPreviewVisible(false);
-  }, [previewId, photoSearchResults, openPhotoPreview]);
+    if (previewPhoto) openMediaRoute(previewPhoto.id, 'previewId');
+  }, [previewPhoto]);
 
   const canUseMediaStudio = Boolean(
     currentUser &&
@@ -954,45 +794,11 @@ function App() {
     return result;
   }, [projects]);
 
-  const visibleProjectIds = normalizedProjects.map((project) => project.id).join(',');
-  React.useEffect(() => {
-    if (selectedNav !== 'projects' || currentProjectId || !currentUser && !isDemoPath || !visibleProjectIds) return undefined;
-    const ids = visibleProjectIds.split(',');
-    let disposed = false;
-    let inFlight = false;
-    let timer;
-    const schedule = () => {
-      window.clearTimeout(timer);
-      if (!disposed) timer = window.setTimeout(refresh, 15000);
-    };
-    const refresh = async () => {
-      if (disposed || inFlight) return;
-      if (document.hidden) {schedule();return;}
-      inFlight = true;
-      try {
-        const response = await fetchProjectImportStatuses(ids, { demo: isDemoPath });
-        if (!disposed) setProjectImportStatuses(response?.statuses || {});
-      } catch (err) {
-
-
-        // Album cards stay usable if the optional status request fails.
-      } finally {inFlight = false;schedule();
-      }
-    };
-    const onVisibility = () => {
-      if (!document.hidden && !inFlight) {
-        window.clearTimeout(timer);
-        refresh();
-      }
-    };
-    refresh();
-    document.addEventListener('visibilitychange', onVisibility);
-    return () => {
-      disposed = true;
-      window.clearTimeout(timer);
-      document.removeEventListener('visibilitychange', onVisibility);
-    };
-  }, [visibleProjectIds, selectedNav, currentProjectId, currentUser, isDemoPath]);
+  const showLibraryCards = selectedNav === 'projects' && !personalView && !currentProjectId &&
+    (isDemoPath || currentUser && photoSearchMode);
+  const projectImportStatuses = useProjectImportStatuses(showLibraryCards ? normalizedProjects : [], {
+    userId: currentUser?.id, unitId: pageWorkspaceId, demo: isDemoPath,
+  });
 
   const currentProject = React.useMemo(() => {
     if (!currentProjectId) return null;
@@ -1179,29 +985,6 @@ function App() {
   const projectToolbar = <ProjectLibraryToolbar sort={projectSort} dateFilter={projectDateFilter}
   onSortChange={handleProjectSortSelect} onDateFilterChange={handleProjectDateFilterChange} />;
 
-  if (isSharePath) {
-    if (shareMode && shareInitialProject) {
-      return (
-        <div style={{ minHeight: '100vh' }}>
-          {/* 与主站同款六向断环纹样背景（fixed 层，z-index:-1） */}
-          <div className="mamage-dynamic-backdrop" aria-hidden="true" />
-          <LazyPanel title="正在打开分享内容">
-            <ShareView
-              share={shareInitialProject}
-              onBack={() => {try {window.history.replaceState({}, '', '/');window.location.reload();} catch (e) {window.location.href = '/';}}} />
-            
-          </LazyPanel>
-        </div>);
-
-    }
-    return (
-      <div style={{ width: '100%', height: '100vh', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
-        <div className="mamage-dynamic-backdrop" aria-hidden="true" />
-        <AppLoadingState title="正在打开分享内容" subtitle="正在整理相册信息" />
-      </div>);
-
-  }
-
   if (authLoading) {
     return (
       <div style={{ width: '100%', height: '100vh', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
@@ -1321,7 +1104,7 @@ function App() {
               <input
                   ref={headerSearchRef}
                   className="mamage-nav-search-input"
-                  aria-label={currentProjectId ? '当前相册内智能检索' : folderSearchScope ? '当前文件夹内智能检索' : '用自然语言搜索项目、照片、人物或场景'}
+                  aria-label={currentProjectId ? '当前相册内智能检索' : folderSearchScope?.folderId === 'all' ? '当前小组内智能检索' : folderSearchScope ? '当前文件夹内智能检索' : '用自然语言搜索项目、照片、人物或场景'}
                   placeholder={isMobileHeader && mobileHeaderPanel !== 'search' ? '搜索' : currentProjectId ? '在当前相册内搜索' : folderSearchScope ? `在「${folderSearchScope.name}」内搜索` : `试试：${searchSuggestion}`}
                   value={keyword}
                   onFocus={() => {if (isMobileHeader) {setProjectInfoOpen(false);setMobileHeaderPanel('search');}}}
@@ -1341,17 +1124,7 @@ function App() {
                   type="button"
                   className="mamage-search-clear"
                   aria-label="清空搜索"
-                  onClick={() => {
-                    // 清空输入的同时退出搜索结果态，回到项目列表（与"搜索空关键词"行为一致）
-                    setKeyword('');
-                    if (currentProjectId || selectedNav === 'projects' && folderSearchScope) {
-                      setScopedSearchRequest({ q: '', projectId: currentProjectId || null,
-                        folderId: currentProjectId ? null : folderSearchScope.folderId, revision: {} });
-                      return;
-                    }
-                    clearPhotoSearchState();
-                    loadProjects('', 1, PROJECT_PAGE_SIZE);
-                  }}>
+                  onClick={handleSearchClear}>
                   
                   ×
                 </button> :
@@ -1506,9 +1279,10 @@ function App() {
               setCurrentUser(user);navigate('/');
             }} /></LazyPanel> : currentProjectId ?
           <LazyPanel title="正在加载相册">
-              {uploadWorkspacePending ? <AppLoadingState title="正在打开上传相册" /> : <ProjectDetail
-              key={`project-${currentProjectId}`}
+              {uploadWorkspacePending || (!isDemoPath && pageWorkspaceId === undefined) ? <AppLoadingState title="正在打开相册" /> : <ProjectDetail
+              key={`project-${currentProjectId}:${pageWorkspaceId ?? 'legacy'}`}
               projectId={currentProjectId}
+              stationSelectionRef={stationSelectionRef}
               initialProject={currentProject || null}
               currentUser={currentUser}
               onBack={handleBackToList}
@@ -1519,10 +1293,10 @@ function App() {
               onInitialUploadHandled={handleInitialUploadHandled}
               onInitialOpenPhotoHandled={handleInitialPhotoOpened}
               onProjectHeaderChange={setActiveProjectHeader}
+              onFocusHeaderSearch={isMobileHeader ? focusHeaderSearch : undefined}
               onShareAlbum={!isDemoPath && canShareWorkspace ? openAlbumShare : null}
               shareUnitId={workspaceInfo?.activeUnitId}
-              albumCopyReceipt={albumCopyReceipt}
-              searchRequest={scopedSearchRequest} />
+              albumCopyReceipt={albumCopyReceipt} />
             }
             </LazyPanel> :
 
@@ -1530,32 +1304,21 @@ function App() {
           photoSearchMode ?
           <div>
                   <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap', marginBottom: 12 }}>
-                    <Text>{`“${String(keyword || '').trim()}”的搜索结果`}</Text>
+                    <Text>{`“${globalQuery}”的搜索结果`}</Text>
                     <Button
                 size="small"
-                onClick={handleBackToList}>
+                onClick={handleSearchClear}>
                 
                       清空搜索
                     </Button>
                   </div>
 
-                  {photoSearchMeta && Array.isArray(photoSearchMeta.chips) && photoSearchMeta.chips.length ?
-            <div className="app-search-insight" aria-label="智能搜索理解结果">
-                      <span className={`app-search-insight__mode${photoSearchMeta.aiUsed ? ' is-ai' : ''}`}>
-                        <IconSparkleAI />
-                        {photoSearchMeta.visual ? '视觉核验' : photoSearchMeta.aiUsed ? 'AI 解析' : '条件匹配'}
-                      </span>
-                      <div className="app-search-insight__chips">
-                        {photoSearchMeta.chips.map((chip) => <span key={chip}>{chip}</span>)}
-                      </div>
-                    </div> :
-            null}
-
+                  <SearchCriteria search={photoSearchMeta} />
                   <SearchFeedback search={photoSearchMeta} loading={photoSearchLoading}
             phase={photoSearchPhase} found={photoSearchResults.length}
-            onRefresh={() => loadPhotoSearchResults({ kw: keyword, related: photoSearchMeta?.matchType === 'related' })}
-            onRelated={() => loadPhotoSearchResults({ kw: keyword, related: true })}
-            onStrict={() => loadPhotoSearchResults({ kw: keyword })} />
+            onRefresh={() => loadPhotoSearchResults({ kw: globalQuery, related: photoSearchMeta?.matchType === 'related' })}
+            onRelated={() => loadPhotoSearchResults({ kw: globalQuery, related: true })}
+            onStrict={() => loadPhotoSearchResults({ kw: globalQuery })} />
 
                   <div>
                     <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 10 }}>
@@ -1568,18 +1331,10 @@ function App() {
                       </div>
               }
 
-                    {!photoSearchLoading && photoSearchError &&
-              <div style={{ width: '100%', display: 'flex', justifyContent: 'center', padding: '40px 0' }}>
-                        <Text type="danger">{photoSearchError}</Text>
-                      </div>
-              }
+                    {!photoSearchLoading && photoSearchError && <SearchFailure error={photoSearchError}
+                      onRetry={() => loadPhotoSearchResults(photoSearchError.retry)} />}
 
-                    {!photoSearchLoading && !photoSearchError && photoSearchResults.length === 0 &&
-              <div style={{ width: '100%', display: 'flex', justifyContent: 'center', padding: '48px 0' }}>
-                        <Empty description={photoSearchMeta?.visual && !photoSearchMeta.visual.coverageComplete ?
-                '暂未确认符合条件的照片' : '没有匹配的照片'} />
-                      </div>
-              }
+                    {!photoSearchLoading && !photoSearchError && !photoSearchResults.length && <SearchEmpty search={photoSearchMeta} />}
 
                     {photoSearchResults.length > 0 &&
               <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(min(100%, 260px), 1fr))', gap: 14 }}>
@@ -1589,41 +1344,15 @@ function App() {
                   className="app-photo-search-card search-result-enter"
                   style={{ '--search-order': idx % 8 }}>
                   
-                            <button
-                    type="button"
-                    onClick={() => {openPhotoPreview(photo);openMediaRoute(photo.id, 'previewId');}}
-                    title={photo.thumbUrl || photo.url ? '点击预览大图' : ''}
-                    style={{
-                      width: '100%',
-                      border: 'none',
-                      padding: 0,
-                      background: 'transparent',
-                      cursor: photo.thumbUrl || photo.url ? 'zoom-in' : 'default',
-                      display: 'block'
-                    }}>
-                    
-                              <div className="detail-photo-item" style={{ width: '100%', overflow: 'hidden', transform: 'none' }}>
-                                <div className="detail-photo" style={{ overflow: 'hidden', background: '#e5e7eb', transform: 'none', aspectRatio: '4 / 3' }}>
-                                  {photo.thumbUrl || photo.url ?
-                        <img
-                          src={photo.thumbUrl || photo.url}
-                          alt={photo.title || 'photo'}
-                          loading="lazy"
-                          decoding="async"
-                          className="detail-photo-img is-ready"
-                          style={{ width: '100%', height: '100%', objectFit: 'cover', cursor: photo.thumbUrl || photo.url ? 'zoom-in' : 'default' }} /> :
-
-                        null}
-                                </div>
-                              </div>
-                            </button>
+                  <SearchPreviewButton photo={photo} onClick={() => openMediaRoute(photo.id, 'previewId')} />
 
                             <button
                     type="button"
                     onMouseEnter={() => setHoverPhotoSearchIdx(idx)}
                     onMouseLeave={() => setHoverPhotoSearchIdx((prev) => prev === idx ? -1 : prev)}
                     onClick={() => {
-                      if (photo.projectId) handleSelectProject(String(photo.projectId));
+                      const target = buildPhotoFocusUrl(photo.projectId, photo.id, { demo: isDemoPath });
+                      if (target) { handleInitialUploadHandled(); navigate(target); }
                     }}
                     title={photo.projectId ? '点击进入对应相册' : ''}
                     className="app-photo-search-card__meta"
@@ -1639,9 +1368,10 @@ function App() {
                               <Text size="small" strong>
                                 {photo.projectName || `项目 #${photo.projectId || '-'}`}
                               </Text>
+                              {photo.matchEvidence ? <SearchMatchEvidence evidence={photo.matchEvidence} /> :
                               <Text size="small" type="tertiary" style={{ whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
                                 {photo.photographerName ? `摄影师：${photo.photographerName}` : '摄影师：-'}
-                              </Text>
+                              </Text>}
                               {Array.isArray(photo.faceNames) && photo.faceNames.length ?
                     <span className="app-photo-search-card__people" title={photo.faceNames.join('、')}>
                                   <IconFaceScan />
@@ -1706,9 +1436,8 @@ function App() {
           currentUser && !isDemoPath ?
           <LazyPanel title="正在加载我的桌面"><AlbumDesktop folderStyle={folderStyle} footer={appFooter} currentUser={currentUser} workspaceInfo={workspaceInfo}
             onOpen={handleSelectProject} onShare={canShareWorkspace ? openAlbumShare : undefined} sharingOpen={workspacePanelOpen}
-            sort={projectSort} dateFilter={projectDateFilter} toolbar={projectToolbar}
-            projectPreviews={normalizedProjects} importStatuses={projectImportStatuses}
-            onSearchScopeChange={setFolderSearchScope} searchRequest={scopedSearchRequest} /></LazyPanel> :
+            sort={projectSort} projectPreviews={normalizedProjects}
+            onSearchScopeChange={setFolderSearchScope} searchRequest={folderSearchRequest} mobileHeaderSearch={isMobileHeader} /></LazyPanel> :
 
           <>
                   {projectToolbar}
@@ -1775,19 +1504,19 @@ function App() {
                 <MediaStudioNav platforms={MEDIA_STUDIO_PLATFORMS} active={activeMediaPlatform}
                   onSelect={handleNavigateMediaPlatform} onPreload={preloadMediaPlatform} />
                 <div className="media-studio-workspace">
-                  {activeMediaPlatform.editor === 'wechat' ?
+                  {pageWorkspaceId === undefined ? <AppLoadingState title="正在打开工作空间" compact /> : activeMediaPlatform.editor === 'wechat' ?
               <LazyPanel title="正在加载推文编辑台">
-                      <WechatComposer key={`${currentUser?.id}:${workspaceInfo?.activeUnitId || 'legacy'}`}
-                currentUser={currentUser} workspaceId={workspaceInfo?.activeUnitId} />
+                      <WechatComposer key={`${currentUser?.id}:${pageWorkspaceId || 'legacy'}`}
+                currentUser={currentUser} workspaceId={pageWorkspaceId} />
                     </LazyPanel> :
               activeMediaPlatform.editor === 'video' ?
               <LazyPanel title="正在加载视频剪辑工作台">
-                      <VideoEditor />
+                      <VideoEditor key={`${currentUser.id}:${pageWorkspaceId || 'legacy'}`} userId={currentUser.id} workspaceId={pageWorkspaceId} />
                     </LazyPanel> :
 
               <LazyPanel title={`正在加载${activeMediaPlatform.label}编辑台`}>
-                      <AiNewsWriter key={`${currentUser?.id}:${workspaceInfo?.activeUnitId || 'legacy'}`}
-                currentUser={currentUser} workspaceId={workspaceInfo?.activeUnitId}
+                      <AiNewsWriter key={`${currentUser?.id}:${pageWorkspaceId || 'legacy'}`}
+                currentUser={currentUser} workspaceId={pageWorkspaceId}
                 initialChannelKey={activeMediaPlatform.key} />
                     </LazyPanel>
               }
@@ -1846,19 +1575,14 @@ function App() {
         </div>
       </main>
 
-      {photoPreviewVisible ?
-      <LazySilent>
-          <PhotoPreviewOverlay
-          visible={photoPreviewVisible}
-          src={photoPreviewSrc}
-          title={photoPreviewTitle}
-          originalFilename={photoPreviewOriginalFilename}
-          description={photoPreviewDescription}
-          tags={photoPreviewTags}
+      {previewPhoto && <LazySilent>
+        <PhotoPreviewOverlay key={previewPhoto.id} visible
+          mediaType={previewPhoto.mediaType} src={previewPhoto.thumbUrl} originalSrc={previewPhoto.url}
+          videoSrc={previewPhoto.mediaType === 'video' ? previewPhoto.playbackUrl || previewPhoto.url : null}
+          title={previewPhoto.title || previewPhoto.projectName}
+          metadata={previewPhoto} tagLimit={20} showEvidence={!isDemoPath}
           onClose={closePhotoPreview} />
-        
-        </LazySilent> :
-      null}
+      </LazySilent>}
 
       {!currentProjectId && !columnWorkspace ? appFooter : null}
       {mountTransferStation ?
@@ -1866,7 +1590,7 @@ function App() {
       null}
       {mountTransferStation ?
       <LazySilent>
-          <TransferStation hideLauncher={selectedNav === 'account' || personalView || (selectedNav === 'college-window' && (!collegeWindowActive || isMobileHeader))}
+          <TransferStation key={currentUser?.id || 'anonymous'} allowPermanentPublicShare={workspaceData?.enabled === false} stationSelectionRef={stationSelectionRef} hideLauncher={selectedNav === 'account' || personalView || (selectedNav === 'college-window' && (!collegeWindowActive || isMobileHeader))}
           enableDraftPhotoDrag={collegeWindowActive || (selectedNav === 'function' && canUseMediaStudio && activeMediaPlatform.editor !== 'video')}
           onCopyAlbumPhotos={!isDemoPath && canAll('upload.photo') ? selection => setStationAlbumCopy({
             ...selection, unitId: workspaceInfo?.activeUnitId || currentUser?.activeUnitId || null
@@ -1915,4 +1639,18 @@ function App() {
 
 }
 
-export default App;
+export default function App() {
+  const [session, setSession] = React.useState(0);
+  React.useEffect(() => {
+    const onStorage = event => {
+      if (event.storageArea !== window.localStorage || (event.key !== authService.TOKEN_KEY && event.key !== null)) return;
+      clearPermissions();
+      setStationUser(null);
+      delete window.__MAMAGE_POST_LOGS;
+      setSession(previous => previous + 1);
+    };
+    window.addEventListener('storage', onStorage);
+    return () => window.removeEventListener('storage', onStorage);
+  }, []);
+  return <AppSession key={session} />;
+}

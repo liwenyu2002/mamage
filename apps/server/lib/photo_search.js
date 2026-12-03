@@ -1,8 +1,12 @@
+const { VIDEO_MEDIA_SQL } = require('./queries/photos');
+const { getMediaKind } = require('./editor_shared/mediaKind.mjs');
+const { LIVE_RECIPIENT_GRANT } = require('./queries/internal_shares');
+const { readPhotoTags, exactPhotoTag } = require('./photo_tags');
 const { pool } = require('../db');
 const { buildMediaUrl } = require('./media_access');
 const { describePhotoSearchPlan, interpretPhotoSearch, extractNegatedClothing, normalizePhotoSearchPlan } = require('./ai_photo_search');
 const { usableFaceSql } = require('./face_result_policy');
-const { resolveSearchIntent, equivalents, canResolvePhotoSearchLocally } = require('./photo_search_intent');
+const { splitEditorPickQuery, resolveSearchIntent, equivalents, canResolvePhotoSearchLocally } = require('./photo_search_intent');
 const { compileVisualConditions } = require('./person_visual_evidence');
 const { visualSearchEnabled, reviewCandidates } = require('./search_visual_index');
 const { qualityFilterSql } = require('./photo_quality_policy');
@@ -41,22 +45,53 @@ function isMediaFilenameQuery(query) {
   return /^[^/\\\r\n]+\.(?:jpe?g|png|heic|heif|tiff?|webp|gif|bmp|avif|cr[23]|nef|arw|dng|raf|rw2|orf|pef|srw|mp4|mov|m4v|mkv|avi|mts|m2ts|webm|3gp)$/i.test(query);
 }
 
-function parseTags(raw) {
-  if (!raw) return [];
-  if (Array.isArray(raw)) return raw;
-  try {
-    const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) ? parsed : [];
-  } catch (e) {
-    return String(raw).split(/[;,，；]/).map((s) => s.trim()).filter(Boolean);
-  }
-}
-
 function parseJsonObject(raw) {
   if (!raw) return null;
   if (typeof raw === 'object') return raw;
   try { return JSON.parse(raw); } catch (e) { return null; }
 }
+
+function evidenceExcerpt(value, index, length) {
+  let start = Math.max(0, index - 14);
+  let end = Math.min(value.length, index + length + 14);
+  // The bounds are UTF-16 offsets. Keep emoji at either edge intact.
+  if (start && /[\uDC00-\uDFFF]/.test(value[start])) start--;
+  if (end < value.length && /[\uDC00-\uDFFF]/.test(value[end])) end++;
+  return (start ? '…' : '') + value.slice(start, end).replace(/\s+/g, ' ').trim() + (end < value.length ? '…' : '');
+}
+
+function findTextEvidence(photo, tags, patterns, includeExcerpt) {
+  if (!patterns.length) return null;
+  const fields = [
+    ['filename', photo.originalFilename], ['title', photo.title],
+    ...tags.filter(tag => typeof tag === 'string').map(tag => ['tag', tag]),
+    ['ocr', photo.ocrText], ['description', photo.description], ['description', photo.evidenceDescription],
+    ['album', photo.projectName], ['section', photo.timelineSectionName],
+  ];
+  for (const [source, value] of fields) {
+    if (typeof value !== 'string' || !value) continue;
+    for (const { term, pattern } of patterns) {
+      const hit = pattern.exec(value);
+      if (hit) {
+        const excerpt = includeExcerpt && (source === 'ocr' || source === 'description')
+          ? evidenceExcerpt(value, hit.index, hit[0].length) : null;
+        return { source, text: term, ...(excerpt && excerpt !== term ? { excerpt } : {}) };
+      }
+    }
+  }
+  return null;
+}
+
+// Older analyses kept a 300k-character search prefix and the remaining timed segments in JSON.
+const transcriptMatchSql = `EXISTS (
+  SELECT 1 FROM photo_video_semantics v WHERE v.photo_id = p.id AND ${VIDEO_MEDIA_SQL} AND IF(JSON_VALID(v.analysis_json), (
+    LOWER(COALESCE(JSON_UNQUOTE(JSON_EXTRACT(v.analysis_json, '$.transcript.text')), '')) LIKE ? ESCAPE '#'
+    OR (COALESCE(JSON_EXTRACT(v.analysis_json, '$.transcript.indexTruncated') = TRUE,
+          OCTET_LENGTH(JSON_UNQUOTE(JSON_EXTRACT(v.analysis_json, '$.transcript.text'))) >= 299999)
+      AND JSON_SEARCH(LOWER(JSON_EXTRACT(v.analysis_json, '$.transcript.segments')),
+        'one', ?, '#', '$[*].text') IS NOT NULL)
+  ), FALSE)
+)`;
 
 function textMatch(term, includeFaces = true) {
   const like = `%${escapeLikeToken(String(term || '').toLowerCase())}%`;
@@ -82,17 +117,42 @@ function textMatch(term, includeFaces = true) {
           AND fp_text.organization_id = p.organization_id
           AND LOWER(COALESCE(fp_text.name, '')) LIKE ? ESCAPE '#'
       )` : ''}
-      OR (LOWER(COALESCE(p.type, '')) = 'video' AND EXISTS (
-        SELECT 1
-        FROM photo_video_semantics pvs_text
-        WHERE pvs_text.photo_id = p.id
-          AND LOWER(COALESCE(JSON_UNQUOTE(JSON_EXTRACT(pvs_text.analysis_json, '$.transcript.text')), '')) LIKE ? ESCAPE '#'
-      ))
+      OR (${transcriptMatchSql})
     )`,
     params: includeFaces
-      ? Array(13).fill(like)
-      : Array(12).fill(like),
+      ? Array(14).fill(like)
+      : Array(13).fill(like),
   };
+}
+
+async function addTranscriptEvidence(list, patterns, db = pool) {
+  const videos = new Map(list.filter(photo => !photo.matchEvidence && getMediaKind(photo) === 'video').map(photo => [Number(photo.id), photo]));
+  if (!videos.size || !patterns.length) return;
+  const clauses = patterns.map(() => "LOWER(speech.spoken) LIKE ? ESCAPE '#'");
+  const [rows] = await db.query(`SELECT v.photo_id AS photoId, hit.spoken, hit.startSeconds, hit.endSeconds
+    FROM photo_video_semantics v
+    JOIN LATERAL (
+      SELECT speech.spoken, speech.startSeconds, speech.endSeconds
+      FROM JSON_TABLE(IF(JSON_VALID(v.analysis_json), v.analysis_json, '{}'), '$.transcript.segments[*]' COLUMNS (
+        positionNo FOR ORDINALITY, spoken TEXT PATH '$.text' NULL ON ERROR,
+        startSeconds DOUBLE PATH '$.start' NULL ON ERROR, endSeconds DOUBLE PATH '$.end' NULL ON ERROR
+      )) AS speech
+      WHERE speech.startSeconds >= 0 AND (${clauses.join(' OR ')})
+      ORDER BY speech.positionNo LIMIT 1
+    ) AS hit ON TRUE
+    WHERE v.photo_id IN (?)`, [...patterns.map(({ term }) => `%${escapeLikeToken(term.toLowerCase())}%`), [...videos.keys()]]);
+  for (const row of rows) {
+    const photo = videos.get(Number(row.photoId));
+    if (!photo || typeof row.spoken !== 'string') continue;
+    for (const { term, pattern } of patterns) {
+      const match = pattern.exec(row.spoken);
+      if (!match) continue;
+      const start = Number(row.startSeconds);
+      photo.matchEvidence = { source: 'transcript', text: term, excerpt: evidenceExcerpt(row.spoken, match.index, match[0].length),
+        startSeconds: start, endSeconds: Math.max(start, Number(row.endSeconds) || start) };
+      break;
+    }
+  }
 }
 
 function fieldGroupMatch(terms, sqlExpression) {
@@ -175,13 +235,8 @@ function buildScoreParts(terms, matchedPeople, includeFaces = true) {
     params.push(contain);
     sql.push(`CASE WHEN LOWER(COALESCE(p.ocr_text, '')) LIKE ? ESCAPE '#' THEN ${Math.round(13 * weight)} ELSE 0 END`);
     params.push(contain);
-    sql.push(`CASE WHEN LOWER(COALESCE(p.type, '')) = 'video' AND EXISTS (
-      SELECT 1
-      FROM photo_video_semantics pvs_score
-      WHERE pvs_score.photo_id = p.id
-        AND LOWER(COALESCE(JSON_UNQUOTE(JSON_EXTRACT(pvs_score.analysis_json, '$.transcript.text')), '')) LIKE ? ESCAPE '#'
-    ) THEN ${Math.round(14 * weight)} ELSE 0 END`);
-    params.push(contain);
+    sql.push(`CASE WHEN ${transcriptMatchSql} THEN ${Math.round(14 * weight)} ELSE 0 END`);
+    params.push(contain, contain);
     sql.push(`CASE WHEN LOWER(CONCAT_WS(' ', u.name, u.nickname, u.student_no)) LIKE ? ESCAPE '#' THEN ${Math.round(12 * weight)} ELSE 0 END`);
     params.push(contain);
     if (includeFaces) {
@@ -250,7 +305,9 @@ async function searchPhotos(options = {}) {
   const checkActive = () => options.signal?.throwIfAborted();
   const notify = async event => { checkActive(); await options.onProgress?.(event); checkActive(); };
   checkActive();
-  const query = String(options.q || '').trim().slice(0, MAX_QUERY_LEN);
+  const rawQuery = String(options.q || '').trim().slice(0, MAX_QUERY_LEN);
+  const filenameQuery = isMediaFilenameQuery(rawQuery);
+  const { remaining: query, editorPick } = filenameQuery ? { remaining: rawQuery } : splitEditorPickQuery(rawQuery);
   const page = Math.max(1, Math.floor(Number(options.page) || 1));
   const pageSize = Math.max(1, Math.min(MAX_PAGE_SIZE, Math.floor(Number(options.pageSize) || 20)));
   const offset = (page - 1) * pageSize;
@@ -258,10 +315,9 @@ async function searchPhotos(options = {}) {
   const orgId = options.orgId === null ? null : Number(options.orgId);
   const unitId = Number(options.unitId) > 0 ? Number(options.unitId) : null;
   const faceSearchAllowed = !options.ownPhotosOnly && options.faceSearchAllowed !== false;
-  const filenameQuery = isMediaFilenameQuery(query);
   const peopleRows = faceSearchAllowed && !filenameQuery ? await findPeople(orgId, query) : [];
   checkActive();
-  const localIntent = filenameQuery || canResolvePhotoSearchLocally(query, peopleRows);
+  const localIntent = filenameQuery || !query || canResolvePhotoSearchLocally(query, peopleRows);
   await notify({ type: 'status', phase: localIntent ? 'searching' : 'understanding' });
   const interpreted = filenameQuery
     ? { plan: normalizePhotoSearchPlan({ mustTerms: [query], termGroups: [[query]] }, query), aiUsed: false, cached: false, fallbackReason: null }
@@ -287,15 +343,10 @@ async function searchPhotos(options = {}) {
     uniqueStrings(plan.shouldTerms, 12).map((term) => stripMatchedPersonNames(term, matchedPeople)),
     12
   ).filter((term) => !matchedNames.has(term.toLowerCase()));
-  const hasStructuredFilter = plan.mediaType !== 'all'
-    || plan.personCount === 1
-    || plan.quality !== 'any'
-    || plan.dateFrom
-    || plan.dateTo
-    || plan.projects.length
-    || plan.timelineSections.length
-    || plan.photographers.length
-    || plan.excludeTerms.length;
+  const hasMetadataFilter = Boolean(plan.dateFrom || plan.dateTo || plan.projects.length
+    || plan.timelineSections.length || plan.photographers.length);
+  const hasStructuredFilter = editorPick || plan.mediaType !== 'all' || plan.personCount === 1
+    || plan.quality !== 'any' || hasMetadataFilter || plan.excludeTerms.length;
   if (!mustTerms.length && !shouldTerms.length && !explicitPersonTerms.length && !hasStructuredFilter && query
     && !(options.collegeWindow && interpreted.aiUsed)) {
     mustTerms = literalTokens.length ? literalTokens : [query];
@@ -333,15 +384,7 @@ async function searchPhotos(options = {}) {
             AND s.source_unit_id = pr.unit_id AND s.target_unit_id = ?
             AND (s.target_user_id IS NULL OR s.target_user_id = ?)
             AND s.share_type = 'album' AND s.mode IN ('read', 'collaborate')
-            AND s.revoked_at IS NULL AND (s.expires_at IS NULL OR s.expires_at > NOW())
-            AND (s.folder_share_id IS NULL OR EXISTS (
-              SELECT 1 FROM folder_shares fs
-              WHERE fs.id = s.folder_share_id AND fs.organization_id = s.organization_id
-                AND fs.source_unit_id = s.source_unit_id AND fs.target_unit_id = s.target_unit_id
-                AND (fs.target_user_id IS NULL OR fs.target_user_id = s.target_user_id)
-                AND fs.mode IN ('read', 'collaborate')
-                AND fs.revoked_at IS NULL AND (fs.expires_at IS NULL OR fs.expires_at > NOW())
-            ))
+            AND ${LIVE_RECIPIENT_GRANT}
         ))`);
         whereParams.push(unitId, options.userId);
       } else {
@@ -375,8 +418,13 @@ async function searchPhotos(options = {}) {
     whereParams.push(...eligibility.params);
   }
 
-  if (plan.mediaType === 'video') where.push("LOWER(COALESCE(p.type, '')) = 'video'");
-  if (plan.mediaType === 'image') where.push("LOWER(COALESCE(p.type, '')) <> 'video'");
+  if (plan.mediaType === 'video') where.push(VIDEO_MEDIA_SQL);
+  if (plan.mediaType === 'image') where.push(`NOT ${VIDEO_MEDIA_SQL}`);
+  if (editorPick) {
+    const pick = exactPhotoTag('p', '推荐');
+    where.push(`(${pick.sql}) = ?`);
+    whereParams.push(...pick.params, editorPick === 'include' ? 1 : 0);
+  }
   if (['recommended', 'medium', 'rejected'].includes(plan.quality)) where.push(qualityFilterSql(plan.quality));
   if (plan.dateFrom) {
     where.push('COALESCE(p.capture_time, DATE(p.created_at)) >= ?');
@@ -394,10 +442,9 @@ async function searchPhotos(options = {}) {
   const photographerMatch = fieldGroupMatch(plan.photographers, "CONCAT_WS(' ', u.name, u.nickname, u.student_no)");
   if (photographerMatch) { where.push(photographerMatch.sql); whereParams.push(...photographerMatch.params); }
 
-  mustTerms.forEach((term) => {
-    if (showingRelated) return;
-    if (visualRequest && !visualRequest.remainingMustTerms.includes(term)) return;
-    const group = plan.termGroups.find(values => values[0] === term) || equivalents(term);
+  const textGroups = (showingRelated ? [] : visualRequest ? visualRequest.remainingMustTerms : mustTerms)
+    .map(term => plan.termGroups.find(values => values[0] === term) || equivalents(term));
+  textGroups.forEach((group) => {
     const matches = group.map(value => textMatch(value, false));
     where.push(`(${matches.map(match => match.sql).join(' OR ')})`);
     matches.forEach(match => whereParams.push(...match.params));
@@ -415,7 +462,7 @@ async function searchPhotos(options = {}) {
   });
   if (plan.faceSearchUnavailable || plan.identityUncertain) where.push('1 = 0');
   if (faceSearchAllowed && plan.personCount === 1) {
-    where.push("LOWER(COALESCE(p.type, '')) <> 'video'");
+    where.push(`NOT ${VIDEO_MEDIA_SQL}`);
     if (!explicitPersonTerms.length) {
       // A single detected face can still be surrounded by an audience facing away.
       where.push(`COALESCE(JSON_CONTAINS(p.tags, '"单人"'), 0) = 1
@@ -469,9 +516,15 @@ async function searchPhotos(options = {}) {
     LEFT JOIN projects pr ON p.project_id = pr.id
     LEFT JOIN project_timeline_sections pts ON p.timeline_section_id = pts.id
   `;
+  const evidenceTerms = [...new Set([...textGroups.flat(), ...(showingRelated ? [] : shouldTerms)])];
+  const evidencePatterns = evidenceTerms.map(term => ({
+    term, pattern: new RegExp(term.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'iu'),
+  }));
+  const includeEvidenceExcerpt = Boolean(options.userId && evidencePatterns.length);
+  const visualTerm = visualRequest && mustTerms.find(term => !visualRequest.remainingMustTerms.includes(term));
   if (visualRequest) {
     await notify({ type: 'status', phase: 'verifying' });
-    where.push("COALESCE(p.type,'image') <> 'video'");
+    where.push(`NOT ${VIDEO_MEDIA_SQL}`);
     const limit = Math.max(20,Math.min(1000,Number(process.env.SEARCH_VISUAL_CANDIDATE_LIMIT)||128));
     const [candidates] = visualRequest.anonymous ? [[]] : await pool.query(`SELECT p.id AS visualCandidateId ${baseFrom}
       WHERE ${where.join(' AND ')} ORDER BY COALESCE(p.ai_score,0) DESC,p.created_at DESC,p.id DESC LIMIT ?`, [...whereParams,limit+1]);
@@ -509,11 +562,22 @@ async function searchPhotos(options = {}) {
     }
   }
   const whereSql = `WHERE ${where.join(' AND ')}`;
+  let analysisProgress = null;
   const countTotal = async () => {
     checkActive();
     const [countRows] = await pool.query(`SELECT COUNT(*) AS total ${baseFrom} ${whereSql}`, whereParams);
     checkActive();
-    return countRows && countRows[0] ? Number(countRows[0].total) || 0 : 0;
+    const total = Number(countRows?.[0]?.total) || 0;
+    if (!total && options.readAlbumAnalysisProgress && projectId && options.userId && page === 1
+      && rawQuery && !filenameQuery && !editorPick && !visualRequest && !options.collegeWindow
+      && !hasMetadataFilter && !plan.personCount && !plan.peopleOnly
+      && plan.mediaType !== 'video' && !plan.faceSearchUnavailable && !plan.identityUncertain
+      && !explicitPersonTerms.length && !plan.excludePeople.length && !plan.unknownPeople.length && !matchedPeople.length
+      && (mustTerms.length || shouldTerms.length || plan.quality !== 'any')) {
+      analysisProgress = await options.readAlbumAnalysisProgress();
+      checkActive();
+    }
+    return total;
   };
 
   const scoreTerms = uniqueStrings([...mustTerms, ...shouldTerms, ...plan.termGroups.flat(), ...plan.projects, ...plan.timelineSections, ...plan.photographers], 18);
@@ -526,20 +590,23 @@ async function searchPhotos(options = {}) {
       ? 'ORDER BY COALESCE(p.ai_score, 0) DESC, relevanceScore DESC, p.created_at DESC, p.id DESC'
       : 'ORDER BY relevanceScore DESC, COALESCE(p.ai_score, 0) DESC, p.created_at DESC, p.id DESC';
 
+  const resultColumns = options.collegeWindow ? 'p.id' : `p.id, p.uuid, p.project_id AS projectId, pr.name AS projectName,
+    p.timeline_section_id AS timelineSectionId, pts.name AS timelineSectionName,
+    pts.section_time AS timelineSectionTime, p.url, p.thumb_url AS thumbUrl,
+    p.playback_url AS playbackUrl, p.title, p.original_filename AS originalFilename, p.description, p.adjustments, p.tags,
+    p.description_source AS descriptionSource, p.tags_source AS tagsSource,
+    ${includeEvidenceExcerpt ? 'p.detailed_description AS evidenceDescription,' : ''}
+    p.ocr_text AS ocrText, p.ai_status AS aiStatus, p.ai_error AS aiError,
+    p.ai_started_at AS aiStartedAt, p.ai_finished_at AS aiFinishedAt,
+    p.ai_score AS aiScore, p.ai_quality AS aiQuality, p.type,
+    p.photographer_id AS photographerId,
+    COALESCE(NULLIF(u.name, ''), NULLIF(u.nickname, '')) AS photographerName,
+    p.capture_time AS captureTime, p.created_at AS createdAt, p.updated_at AS updatedAt`;
   const readBatch = async (limit, batchOffset) => {
     checkActive();
     const [rows] = await pool.query(
       `SELECT
-         p.id, p.uuid, p.project_id AS projectId, pr.name AS projectName,
-         p.timeline_section_id AS timelineSectionId, pts.name AS timelineSectionName,
-         pts.section_time AS timelineSectionTime, p.url, p.thumb_url AS thumbUrl,
-         p.playback_url AS playbackUrl, p.title, p.original_filename AS originalFilename, p.description, p.adjustments, p.tags,
-         p.ocr_text AS ocrText, p.ai_status AS aiStatus, p.ai_error AS aiError,
-         p.ai_started_at AS aiStartedAt, p.ai_finished_at AS aiFinishedAt,
-         p.ai_score AS aiScore, p.ai_quality AS aiQuality, p.type,
-         p.photographer_id AS photographerId,
-         COALESCE(NULLIF(u.name, ''), NULLIF(u.nickname, '')) AS photographerName,
-         p.capture_time AS captureTime, p.created_at AS createdAt, p.updated_at AS updatedAt,
+         ${resultColumns},
          ${score.sql || '0'} AS relevanceScore
        ${baseFrom}
        ${whereSql}
@@ -554,8 +621,14 @@ async function searchPhotos(options = {}) {
       ? await loadFaceNamesForPhotos((rows || []).map((row) => row.id), orgId)
       : new Map();
     checkActive();
-    return (rows || []).map((row) => {
+    const list = (rows || []).map((row) => {
       const people = faceMap.get(Number(row.id)) || [];
+      const tags = readPhotoTags(row.tags);
+      const person = people.find(item => matchedPeople.some(match => Number(match.id) === Number(item.id)));
+      // Only positive, applied conditions can be cited as the reason for a particular result.
+      const matchEvidence = !showingRelated && visualTerm
+        ? { source: 'visual', text: visualTerm, ...(person && !visualRequest.anonymous ? { person: person.name } : {}) }
+        : findTextEvidence(row, tags, evidencePatterns, includeEvidenceExcerpt) || (person ? { source: 'person', text: person.name } : null);
       return {
         id: row.id,
         uuid: row.uuid,
@@ -571,8 +644,11 @@ async function searchPhotos(options = {}) {
         title: row.title || null,
         originalFilename: row.originalFilename || null,
         description: row.description || null,
+        descriptionSource: row.descriptionSource || null,
+        tagsSource: row.tagsSource || null,
         adjustments: parseJsonObject(row.adjustments),
-        tags: parseTags(row.tags),
+        tags,
+        ...(matchEvidence ? { matchEvidence } : {}),
         ocrText: row.ocrText || null,
         aiStatus: row.aiStatus || null,
         aiError: row.aiError || null,
@@ -581,6 +657,7 @@ async function searchPhotos(options = {}) {
         aiScore: row.aiScore === null || row.aiScore === undefined ? null : Number(row.aiScore),
         aiQuality: parseJsonObject(row.aiQuality),
         type: row.type,
+        mediaType: getMediaKind(row),
         photographerId: row.photographerId || null,
         photographerName: row.photographerName || null,
         captureTime: row.captureTime || null,
@@ -592,6 +669,11 @@ async function searchPhotos(options = {}) {
         people,
       };
     });
+    if (includeEvidenceExcerpt) {
+      await addTranscriptEvidence(list, evidencePatterns);
+      checkActive();
+    }
+    return list;
   };
 
   const makeResult = (list, total) => ({
@@ -600,7 +682,7 @@ async function searchPhotos(options = {}) {
     pageSize,
     total,
     hasMore: total === null ? null : page * pageSize < total,
-    q: query,
+    q: rawQuery,
     tokens: mustTerms,
     sort,
     search: {
@@ -624,17 +706,19 @@ async function searchPhotos(options = {}) {
         timelineSections: plan.timelineSections,
         mediaType: plan.mediaType,
         quality: plan.quality,
+        ...(editorPick ? { editorPick } : {}),
         dateFrom: plan.dateFrom,
         dateTo: plan.dateTo,
         sort,
       },
-      chips: describePhotoSearchPlan({ ...plan, mustTerms }, matchedPeople),
+      chips: describePhotoSearchPlan({ ...plan, mustTerms, editorPick }, matchedPeople),
       matchedPeople: matchedPeople.map((row) => ({
         id: String(row.id), name: row.name, photoCount: row.photoCount,
       })),
       unknownPeople: faceSearchAllowed ? plan.unknownPeople : [],
       relatedAvailable: total === 0 && relatedEligible && !showingRelated && !visualRequest,
       ...(visual ? { visual } : {}),
+      ...(analysisProgress ? { analysisProgress } : {}),
       matchType: showingRelated ? 'related' : 'strict',
       relaxed: showingRelated,
       relaxedHint: showingRelated ? `以下仅匹配人物与其他筛选条件，尚未确认「${mustTerms.join('、')}」` : null,
@@ -684,6 +768,7 @@ async function searchPhotos(options = {}) {
 }
 
 module.exports = {
+  addTranscriptEvidence,
   escapeLikeToken,
   searchPhotos,
   textMatch,

@@ -1,6 +1,10 @@
+import { readErrorBody } from './httpError.mjs';
+import { confirmDirectUpload, markUploadUnconfirmed, requireUploadReceipt } from './uploadReceipt';
+import { mapConcurrent } from '../../../server/lib/editor_shared/mapConcurrent.mjs';
+import { assertCurrentSession, getToken, sessionHeaders } from './sessionToken';
 // src/services/photoService.js
 import { request, BASE_URL } from './request';
-import { fetchLatestByType, fetchRandomByProject, searchPhotos } from './photoQueryService';
+import { fetchLatestByType, fetchRandomByProject, getPhotoById, searchPhotos } from './photoQueryService';
 import { MAX_VIDEO_UPLOAD_BYTES, MAX_VIDEO_UPLOAD_TEXT, MAX_VIDEO_API_FALLBACK_BYTES } from '../constants/videoUpload';
 
 // 默认串行(并发 1，原 4)：公网经 cloudflared 慢隧道(~0.37MB/s)上传，多张并发会把带宽切分，
@@ -34,8 +38,7 @@ function setUploadProbeDebugState(base, source, extra = {}) {
 function isVideoFile(file) {
   const mime = String(file && file.type || '').toLowerCase();
   if (mime.startsWith('video/')) return true;
-  const name = String(file && file.name || '').toLowerCase();
-  return /\.(mp4|m4v|mov|webm|ogv|ogg)$/i.test(name);
+  return SUPPORTED_VIDEO_EXTS.has(getFileExt(file?.name));
 }
 
 function getUploadFileLimitError(file) {
@@ -49,11 +52,6 @@ function getUploadFileLimitError(file) {
     return err;
   }
   return null;
-}
-
-function getAuthHeaders(extra = {}) {
-  const token = typeof window !== 'undefined' ? localStorage.getItem('mamage_jwt_token') || '' : '';
-  return Object.assign({}, extra, token ? { Authorization: `Bearer ${token}` } : {});
 }
 
 function normalizeApiBase(base) {
@@ -196,7 +194,8 @@ async function requestUploadJson(path, options = {}, uploadApiBase = '') {
 
   const method = (options.method || 'GET').toUpperCase();
   let url = resolveUploadApiUrl(path, base);
-  const headers = getAuthHeaders(Object.assign({ 'Content-Type': 'application/json' }, options.headers || {}));
+  const token = getToken();
+  const headers = sessionHeaders(token, { 'Content-Type': 'application/json', ...options.headers });
   const fetchOpts = {
     method,
     headers,
@@ -210,6 +209,7 @@ async function requestUploadJson(path, options = {}, uploadApiBase = '') {
   }
   const resp = await fetch(url, fetchOpts);
   const text = await resp.text();
+  assertCurrentSession(token);
   if (!resp.ok) {
     const err = new Error(`Request failed ${resp.status} ${resp.statusText}`);
     err.status = resp.status;
@@ -299,27 +299,18 @@ async function requestWithUploadProgress({ url, method = 'POST', headers = {}, b
   });
 }
 
-async function getPhotoById(photoId, options = {}) {
-  if (photoId === undefined || photoId === null || String(photoId).trim() === '') {
-    throw new Error('getPhotoById: photoId is required');
-  }
-  return request(`/api/photos/${encodeURIComponent(String(photoId).trim())}`, {
-    method: 'GET', signal: options.signal
-  });
-}
-
 async function getPhotoPersonObservations(photoId, { signal } = {}) {
   if (!/^\d+$/.test(String(photoId))) throw new Error('Invalid photo ID');
   return request(`/api/photos/${encodeURIComponent(String(photoId))}/faces/observations`, { method: 'GET', signal });
 }
 
-async function updatePhoto(photoId, data = {}) {
+async function updatePhoto(photoId, data = {}, { signal } = {}) {
   if (photoId === undefined || photoId === null || String(photoId).trim() === '') {
     throw new Error('updatePhoto: photoId is required');
   }
   return request(`/api/photos/${encodeURIComponent(String(photoId).trim())}`, {
     method: 'PATCH',
-    data
+    data, signal
   });
 }
 
@@ -329,10 +320,15 @@ async function assignPhotosTimelineSection(photoIds, sectionId) {
   map((v) => Number(v)).
   filter((n) => Number.isFinite(n) && n > 0);
   if (!ids.length) throw new Error('assignPhotosTimelineSection: photoIds is required');
-  return request('/api/photos/assign-section', {
+  const result = await request('/api/photos/assign-section', {
     method: 'POST',
     data: { photoIds: ids, timelineSectionId: sectionId === null || sectionId === undefined ? null : Number(sectionId) }
   });
+  if (!Number.isSafeInteger(result?.updated) || result.updated < 0) {
+    const message = '尚未收到移动确认，请刷新相册查看照片所在环节';
+    throw Object.assign(new Error(message), {userMessage:message});
+  }
+  return result;
 }
 
 async function detectPhotoFaces(photoId, { force = false, projectId } = {}) {
@@ -371,7 +367,7 @@ async function getPhotoFaces(photoId, { projectId, signal } = {}) {
   }
   const sid = String(photoId).trim();
   const encodedId = encodeURIComponent(sid);
-  const baseData = {};
+  const baseData = { compact: '1' };
   if (projectId !== undefined && projectId !== null && String(projectId).trim() !== '') {
     baseData.projectId = String(projectId).trim();
   }
@@ -386,7 +382,7 @@ async function getPhotoFaces(photoId, { projectId, signal } = {}) {
     try {
       return await request(c.url, { method: c.method, data: c.data, signal });
     } catch (e) {
-      if (signal?.aborted || e?.status === 401 || e?.status === 403) throw e;
+      if (signal?.aborted || ![404, 405].includes(e?.status)) throw e;
       lastErr = e;
     }
   }
@@ -403,29 +399,18 @@ async function getFacePersonInfo({ faceId, personId, projectId, compact = true, 
   const q = {};
   if (compact) {q.compact = '1';q.pageSize = pageSize;q.includeAvatar = '0';}
   if (sid) q.faceId = sid;
-  if (pid) q.personId = pid;
-  if (projectId !== undefined && projectId !== null && String(projectId).trim() !== '') {
-    q.projectId = String(projectId).trim();
-  }
+  else q.personId = pid;
+  if (projectId != null && String(projectId).trim()) q.projectId = String(projectId).trim();
 
-  const candidates = [];
-  if (sid) {
-    const encodedFaceId = encodeURIComponent(sid);
-    candidates.push({ url: `/api/faces/${encodedFaceId}/person`, method: 'GET' });
-    candidates.push({ url: `/api/faces/${encodedFaceId}`, method: 'GET' });
-  }
-  if (pid) {
-    const encodedPersonId = encodeURIComponent(pid);
-    candidates.push({ url: `/api/persons/${encodedPersonId}`, method: 'GET' });
-    candidates.push({ url: `/api/persons/${encodedPersonId}/photos`, method: 'GET' });
-  }
-  candidates.push({ url: '/api/faces/person', method: 'GET', data: { ...q } });
-  candidates.push({ url: '/api/faces/profile', method: 'GET', data: { ...q } });
+  const encoded = encodeURIComponent(sid || pid);
+  const urls = sid ? [`/api/faces/${encoded}/person`, `/api/faces/${encoded}`] : [`/api/persons/${encoded}`];
+  urls.push('/api/faces/person', '/api/faces/profile');
+  if (!sid) urls.push(`/api/persons/${encoded}/photos`);
 
-  let lastErr = null;
-  for (const c of candidates) {
+  let lastErr;
+  for (const url of urls) {
     try {
-      return await request(c.url, { method: c.method, data: { ...q, ...c.data }, signal });
+      return await request(url, { method: 'GET', data: q, signal });
     } catch (e) {
       if (signal?.aborted || ![404, 405].includes(e?.status)) throw e;
       lastErr = e;
@@ -469,9 +454,9 @@ async function renameFacePerson({ personId, personName } = {}) {
   });
 }
 
-async function listFacePersons({ q = '', page = 1, pageSize = 20 } = {}) {
+async function listFacePersons({ q = '', page = 1, pageSize = 20, signal } = {}) {
   return request('/api/persons', {
-    method: 'GET',
+    method: 'GET', signal,
     data: {
       q: String(q || '').trim(),
       page,
@@ -503,22 +488,24 @@ async function mergeFacePersons({ targetPersonId, sourcePersonIds, referenceFace
     data: {
       targetPersonId: target,
       sourcePersonIds: sources,
-      referenceFaceIds: referenceFaceIds || []
+      referenceFaceIds: referenceFaceIds || [],
+      referenceSelection: 'manual',
+      includeProfiles: false
     }
   });
 }
 
 // 系统认错人了？——人物拆分三连：拉脸列表（带头像）→ 智能拆分预览 → 执行拆分
-async function getPersonFaces({ personId, page = 1, pageSize = 48 } = {}) {
+async function getPersonFaces({ personId, page = 1, pageSize = 48, order, signal } = {}) {
   const pid = personId !== undefined && personId !== null ? String(personId).trim() : '';
   if (!pid) throw new Error('getPersonFaces: personId is required');
   return request(`/api/persons/${encodeURIComponent(pid)}/faces`, {
-    method: 'GET',
-    data: { page, pageSize }
+    method: 'GET', signal,
+    data: { compact: '1', page, pageSize, order }
   });
 }
 
-async function previewPersonSplit({ personId, seedFaceIds } = {}) {
+async function previewPersonSplit({ personId, seedFaceIds, signal } = {}) {
   const pid = personId !== undefined && personId !== null ? String(personId).trim() : '';
   if (!pid) throw new Error('previewPersonSplit: personId is required');
   const seeds = Array.isArray(seedFaceIds) ?
@@ -527,11 +514,11 @@ async function previewPersonSplit({ personId, seedFaceIds } = {}) {
   if (!seeds.length) throw new Error('previewPersonSplit: seedFaceIds is required');
   return request(`/api/persons/${encodeURIComponent(pid)}/split-preview`, {
     method: 'POST',
-    data: { seedFaceIds: seeds }
+    data: { seedFaceIds: seeds }, signal
   });
 }
 
-async function splitPerson({ personId, moveFaceIds, seedFaceIds, newPersonName } = {}) {
+async function splitPerson({ personId, moveFaceIds, seedFaceIds, keepFaceIds, newPersonName } = {}) {
   const pid = personId !== undefined && personId !== null ? String(personId).trim() : '';
   if (!pid) throw new Error('splitPerson: personId is required');
   const moves = Array.isArray(moveFaceIds) ?
@@ -541,8 +528,10 @@ async function splitPerson({ personId, moveFaceIds, seedFaceIds, newPersonName }
   return request(`/api/persons/${encodeURIComponent(pid)}/split`, {
     method: 'POST',
     data: {
+      includeProfiles: false,
       moveFaceIds: moves,
       seedFaceIds: seedFaceIds || [],
+      keepFaceIds,
       newPersonName: newPersonName || undefined
     }
   });
@@ -622,6 +611,7 @@ const RAW_EXTS_LIST = ['.dng', '.cr2', '.cr3', '.crw', '.nef', '.nrw', '.arw', '
 // avif 浏览器可显示、sharp 可处理，纯增；heic/heif/tiff/RAW 浏览器 <img> 显示不了（由后端转 JPEG）。
 const SUPPORTED_IMAGE_EXTS = new Set(['.jpg', '.jpeg', '.png', '.webp', '.gif', '.avif', '.heic', '.heif', '.tif', '.tiff', ...RAW_EXTS_LIST]);
 const SUPPORTED_VIDEO_EXTS = new Set(['.mp4', '.m4v', '.mov', '.webm', '.ogg', '.ogv']);
+export const DESKTOP_MEDIA_ACCEPT = ['image/*','video/*', ...SUPPORTED_IMAGE_EXTS, ...SUPPORTED_VIDEO_EXTS].join(',');
 const SUPPORTED_IMAGE_MIMES = new Set(['image/jpeg', 'image/png', 'image/webp', 'image/gif', 'image/avif', 'image/heic', 'image/heif', 'image/tiff']);
 const SUPPORTED_VIDEO_MIMES = new Set(['video/mp4', 'video/quicktime', 'video/webm', 'video/ogg', 'video/x-m4v']);
 
@@ -655,7 +645,7 @@ export function undisplayableFormatLabel(file) {
 }
 
 // 上传前校验：不支持的格式直接返回原因（就地拦掉，不跑进度条），支持则返回 null。
-function getUnsupportedReason(file) {
+export function getUnsupportedReason(file) {
   if (!file) return '空文件';
   const ext = getFileExt(file.name);
   const mime = String(file.type || '').toLowerCase().split(';')[0].trim();
@@ -665,11 +655,6 @@ function getUnsupportedReason(file) {
   const label = ext ? ext.slice(1).toUpperCase() : mime || '未知类型';
   return `暂不支持「${label}」格式，请用 JPG / PNG / HEIC / GIF / WebP 图片或 MP4 / MOV 视频`;
 }
-
-
-
-
-
 
 
 function canTryDirectUpload(file) {
@@ -790,6 +775,10 @@ async function abortDirectUpload(initData, uploadApiBase = '') {
     // cleanup is best-effort
   }}
 
+function completeDirectUpload(path, data, uploadApiBase) {
+  return confirmDirectUpload(() => requestUploadJson(path, { method: 'POST', data }, uploadApiBase));
+}
+
 async function uploadViaDirectCos(file, fields, { onProgress, uploadApiBase = '' } = {}) {
   const initPayload = {
     projectId: fields.projectId,
@@ -813,7 +802,6 @@ async function uploadViaDirectCos(file, fields, { onProgress, uploadApiBase = ''
     data: initPayload
   }, uploadApiBase);
 
-  let completionStarted = false;
   try {
     emitUploadProgress(onProgress, {
       file,
@@ -859,23 +847,10 @@ async function uploadViaDirectCos(file, fields, { onProgress, uploadApiBase = ''
       loaded: total,
       total
     });
-    const completionOptions = {
-      method: 'POST',
-      data: Object.assign({}, initPayload, {
-        sessionToken: initData.sessionToken,
-        originalKey: initData.original && initData.original.key,
-        thumbKey: initData.thumb && initData.thumb.key
-      })
-    };
-    completionStarted = true;
-    let response;
-    try {
-      response = await requestUploadJson('/api/upload/photo/direct/complete', completionOptions, uploadApiBase);
-    } catch (error) {
-      if (error.status && error.status !== 409 && error.status < 500) throw error;
-      await new Promise((resolve) => setTimeout(resolve, 300));
-      response = await requestUploadJson('/api/upload/photo/direct/complete', completionOptions, uploadApiBase);
-    }
+    const response = await completeDirectUpload('/api/upload/photo/direct/complete', {
+      ...initPayload, sessionToken:initData.sessionToken,
+      originalKey:initData.original?.key, thumbKey:initData.thumb?.key,
+    }, uploadApiBase);
     emitUploadProgress(onProgress, {
       file,
       phase: 'done',
@@ -885,123 +860,49 @@ async function uploadViaDirectCos(file, fields, { onProgress, uploadApiBase = ''
     });
     return response;
   } catch (err) {
-    if (!completionStarted) await abortDirectUpload(initData, uploadApiBase);else
-    err.directUploadCompletionUnknown = true;
+    if (!err.directUploadCompletionUnknown && !err.directUploadCompletionRejected) await abortDirectUpload(initData, uploadApiBase);
     err.directUploadFailed = true;
     throw err;
   }
 }
 
 async function uploadViaApi(formData, { onProgress, file, uploadApiBase = '' } = {}) {
-  const uploadUrl = resolveUploadApiUrl('/api/upload/photo', uploadApiBase);
-  let apiUploadTotal = file && file.size || 0;
-
-  console.debug('[photoService] uploading to', uploadUrl);
-  emitUploadProgress(onProgress, {
-    file: file || formData.get('file'),
-    phase: 'uploading',
-    loaded: 0,
-    total: file && file.size || 0
-  });
-  const resp = await requestWithUploadProgress({
-    url: uploadUrl,
-    method: 'POST',
-    body: formData,
-    headers: getAuthHeaders(),
-    withCredentials: true,
-    onProgress: (event) => {
-      if (event.total) apiUploadTotal = event.total;
-      emitUploadProgress(onProgress, {
-        file: file || formData.get('file'),
-        phase: 'uploading',
-        loaded: event.loaded,
-        total: event.total || apiUploadTotal
-      });
-    }
-  });
-  if (resp.status < 200 || resp.status >= 300) {
-    const err = new Error(`upload failed ${resp.status} for ${uploadUrl}`);
-    err.status = resp.status;
-    err.body = resp.responseText || '';
-
-    console.warn('[photoService] upload endpoint returned', resp.status, 'for', uploadUrl, 'response:', resp.responseText || '');
-    throw err;
-  }
-  const ct = readHeader(resp.headers, 'content-type') || '';
-  const text = resp.responseText || '';
-  const total = apiUploadTotal || Math.max(Number(file && file.size) || 0, text.length || 0);
-  emitUploadProgress(onProgress, {
-    file: file || formData.get('file'),
-    phase: 'done',
-    status: 'fulfilled',
-    loaded: total,
-    total
-  });
-  if (ct.includes('application/json')) return text ? JSON.parse(text) : {};
-  return { data: text };
-}
-
-async function uploadViaVideoApi(formData, { onProgress, file, uploadApiBase = '' } = {}) {
-  const uploadUrl = resolveUploadApiUrl('/api/upload/video', uploadApiBase);
-  let uploadTotal = file && file.size || 0;
-  let uploadTransferred = false;
-  const targetFile = file || formData.get('file');
-  const markServerProcessing = () => {
-    if (uploadTransferred) return;
-    uploadTransferred = true;
-    emitUploadProgress(onProgress, {
-      file: targetFile,
-      phase: 'completing',
-      loaded: uploadTotal || targetFile && targetFile.size || 0,
-      total: uploadTotal || targetFile && targetFile.size || 0
-    });
+  const target = file || formData.get('file');
+  const path = isVideoFile(target) ? '/api/upload/video' : '/api/upload/photo';
+  let total = target.size;
+  let transferred = false;
+  const report = (phase, loaded) => emitUploadProgress(onProgress, {file:target, phase, loaded, total});
+  const finishTransfer = () => {
+    if (transferred) return;
+    transferred = true;
+    report('completing', total);
   };
-  emitUploadProgress(onProgress, {
-    file: targetFile,
-    phase: 'uploading',
-    loaded: 0,
-    total: uploadTotal
-  });
-  const resp = await requestWithUploadProgress({
-    url: uploadUrl,
-    method: 'POST',
-    body: formData,
-    headers: getAuthHeaders(),
-    withCredentials: true,
-    onProgress: (event) => {
-      if (event.total) uploadTotal = event.total;
-      const total = event.total || uploadTotal;
-      if (total && event.loaded >= total) {
-        markServerProcessing();
-        return;
-      }
-      emitUploadProgress(onProgress, {
-        file: targetFile,
-        phase: 'uploading',
-        loaded: event.loaded,
-        total
-      });
-    },
-    onUploadComplete: markServerProcessing
-  });
-  if (resp.status < 200 || resp.status >= 300) {
-    const err = new Error(`video upload failed ${resp.status} for ${uploadUrl}`);
-    err.status = resp.status;
-    err.body = resp.responseText || '';
-    throw err;
+  report('uploading', 0);
+  try {
+    const response = await requestWithUploadProgress({
+      url:resolveUploadApiUrl(path, uploadApiBase), method:'POST', body:formData,
+      headers:sessionHeaders(getToken()), withCredentials:true,
+      onProgress:event => {
+        if (event.total) total = event.total;
+        if (total && event.loaded >= total) finishTransfer();
+        else report('uploading', event.loaded);
+      },
+      onUploadComplete:finishTransfer,
+    });
+    if (response.status < 200 || response.status >= 300) {
+      const error = new Error(`上传请求失败（${response.status}）`);
+      error.status = response.status;
+      error.body = response.responseText;
+      throw error;
+    }
+    transferred = true;
+    const receipt = requireUploadReceipt(JSON.parse(response.responseText));
+    emitUploadProgress(onProgress, {file:target, phase:'done', status:'fulfilled', loaded:total, total});
+    return receipt;
+  } catch (error) {
+    if (error.status >= 500 || (transferred && !error.status)) throw markUploadUnconfirmed(error);
+    throw error;
   }
-  const ct = readHeader(resp.headers, 'content-type') || '';
-  const text = resp.responseText || '';
-  const total = uploadTotal || Math.max(Number(file && file.size) || 0, text.length || 0);
-  emitUploadProgress(onProgress, {
-    file: targetFile,
-    phase: 'done',
-    status: 'fulfilled',
-    loaded: total,
-    total
-  });
-  if (ct.includes('application/json')) return text ? JSON.parse(text) : {};
-  return { data: text };
 }
 
 const DIRECT_VIDEO_UPLOAD_CONCURRENCY = 3;
@@ -1056,7 +957,7 @@ async function uploadViaDirectVideoPartProxy(init, file, { onProgress, uploadApi
     const response = await requestWithUploadProgress({
       url: uploadUrl,
       method: 'PUT',
-      headers: getAuthHeaders({ 'Content-Type': 'application/octet-stream' }),
+      headers: sessionHeaders(getToken(), { 'Content-Type': 'application/octet-stream' }),
       body,
       withCredentials: true,
       onProgress: (event) => {
@@ -1097,13 +998,11 @@ async function uploadViaDirectVideoPartProxy(init, file, { onProgress, uploadApi
     });
     await Promise.all(workers);
     emitUploadProgress(onProgress, { file, phase: 'completing', loaded: file.size || 0, total: file.size || 0 });
-    const response = await requestUploadJson('/api/upload/video/direct/complete', {
-      method: 'POST', data: { sessionId, parts: etags }
-    }, uploadApiBase);
+    const response = await completeDirectUpload('/api/upload/video/direct/complete', { sessionId, parts:etags }, uploadApiBase);
     emitUploadProgress(onProgress, { file, phase: 'done', status: 'fulfilled', loaded: file.size || 0, total: file.size || 0 });
     return response;
   } catch (err) {
-    await abortDirectVideoUpload(sessionId, uploadApiBase);
+    if (!err.directUploadCompletionUnknown && !err.directUploadCompletionRejected) await abortDirectVideoUpload(sessionId, uploadApiBase);
     err.directUploadFailed = true;
     throw err;
   }
@@ -1138,11 +1037,11 @@ async function uploadViaDirectVideo(file, fields, { onProgress, uploadApiBase = 
         });
       });
       emitUploadProgress(onProgress, { file, phase: 'completing', loaded: file.size || 0, total: file.size || 0 });
-      const response = await requestUploadJson('/api/upload/video/direct/complete', { method: 'POST', data: { sessionId } }, uploadApiBase);
+      const response = await completeDirectUpload('/api/upload/video/direct/complete', {sessionId}, uploadApiBase);
       emitUploadProgress(onProgress, { file, phase: 'done', status: 'fulfilled', loaded: file.size || 0, total: file.size || 0 });
       return response;
     } catch (err) {
-      await abortDirectVideoUpload(sessionId, uploadApiBase);
+      if (!err.directUploadCompletionUnknown && !err.directUploadCompletionRejected) await abortDirectVideoUpload(sessionId, uploadApiBase);
       err.directUploadFailed = true;
       throw err;
     }
@@ -1209,15 +1108,13 @@ async function uploadViaDirectVideo(file, fields, { onProgress, uploadApiBase = 
     });
     await Promise.all(workers);
     emitUploadProgress(onProgress, { file, phase: 'completing', loaded: file.size || 0, total: file.size || 0 });
-    const response = await requestUploadJson('/api/upload/video/direct/complete', {
-      method: 'POST', data: { sessionId, parts: etags }
-    }, uploadApiBase);
+    const response = await completeDirectUpload('/api/upload/video/direct/complete', { sessionId, parts:etags }, uploadApiBase);
     emitUploadProgress(onProgress, { file, phase: 'done', status: 'fulfilled', loaded: file.size || 0, total: file.size || 0 });
     return response;
   } catch (err) {
     // 直传分片遇到网络级失败（如 HTTPS 页面指向不可达端点、跨网防火墙）时，
     // 放弃该会话并改走代理通道重试一次；HTTP 层错误（4xx/5xx）不重试。
-    if (isNetworkLevelError(err)) {
+    if (!err.directUploadCompletionUnknown && isNetworkLevelError(err)) {
       await abortDirectVideoUpload(sessionId, uploadApiBase);
       try {
         const retryInit = await requestUploadJson('/api/upload/video/direct/init', {
@@ -1232,7 +1129,7 @@ async function uploadViaDirectVideo(file, fields, { onProgress, uploadApiBase = 
         throw err;
       }
     }
-    await abortDirectVideoUpload(sessionId, uploadApiBase);
+    if (!err.directUploadCompletionUnknown && !err.directUploadCompletionRejected) await abortDirectVideoUpload(sessionId, uploadApiBase);
     err.directUploadFailed = true;
     throw err;
   }
@@ -1240,7 +1137,7 @@ async function uploadViaDirectVideo(file, fields, { onProgress, uploadApiBase = 
 
 function shouldFallbackToApi(err, file) {
   if (!err) return true;
-  if (err.directUploadCompletionUnknown) return false;
+  if (err.directUploadCompletionUnknown || err.directUploadCompletionRejected) return false;
   // 大于 5GB 的文件不能落 Mac Mini 临时盘，直传失败时直接报错并清理会话。
   if (Number(file && file.size) > MAX_VIDEO_API_FALLBACK_BYTES) return false;
   if (err.status === 413 || err.status === 415) return false;
@@ -1248,17 +1145,9 @@ function shouldFallbackToApi(err, file) {
   return true;
 }
 
-function parseErrorBody(err) {
-  if (!err || !err.body || typeof err.body !== 'string') return null;
-  try {
-    return JSON.parse(err.body);
-  } catch (e) {
-    return null;
-  }
-}
 
 function isDirectUploadUnavailable(err) {
-  const payload = parseErrorBody(err);
+  const payload = readErrorBody(err);
   return err && err.status === 409 && payload && payload.error === 'DIRECT_UPLOAD_UNAVAILABLE';
 }
 
@@ -1266,106 +1155,56 @@ function isDirectUploadUnavailable(err) {
 // 如果 tags 为数组，会自动转为 JSON 字符串
 async function uploadPhotos(formDataOrObj, { onProgress } = {}) {
   const { file, fields, formData } = normalizeUploadPayload(formDataOrObj);
+  if (!file || typeof file.size !== 'number') {
+    const message = '请选择要上传的照片或视频';
+    throw Object.assign(new Error(message), { userMessage:message });
+  }
   const limitError = getUploadFileLimitError(file);
   if (limitError) throw limitError;
   const uploadApiBase = await getUploadApiBase();
-  try {
-    if (isVideoFile(file)) {
-      try {
-        return await uploadViaDirectVideo(file, fields, { onProgress, uploadApiBase });
-      } catch (directErr) {
-        if (isDirectUploadUnavailable(directErr)) {
-          if (typeof window !== 'undefined') window.__MAMAGE_DISABLE_DIRECT_UPLOAD__ = true;
-        } else {
-          // 5GB 以内保留原视频接口作兼容兜底；更大的文件必须留在对象存储直传链路。
-          console.warn('[photoService] direct video upload failed, fallback to API upload:', directErr);
-        }
-        if (!shouldFallbackToApi(directErr, file)) {
-          if (Number(file && file.size) > MAX_VIDEO_API_FALLBACK_BYTES && !directErr.userMessage) {
-            directErr.userMessage = '超过 5GB 的视频必须直传对象存储，请检查网络或稍后重试';
-          }
-          throw directErr;
-        }
-        emitUploadProgress(onProgress, { file, phase: 'fallback', loaded: 0, total: file && file.size ? file.size : 0 });
-        return await uploadViaVideoApi(formData, { onProgress, file, uploadApiBase });
+  const video = isVideoFile(file);
+  if (video || canTryDirectUpload(file)) {
+    const direct = video ? uploadViaDirectVideo : uploadViaDirectCos;
+    try {
+      return await direct(file, fields, {onProgress, uploadApiBase});
+    } catch (error) {
+      if (isDirectUploadUnavailable(error) && typeof window !== 'undefined') {
+        window.__MAMAGE_DISABLE_DIRECT_UPLOAD__ = true;
       }
-    }
-    if (canTryDirectUpload(file)) {
-      try {
-        return await uploadViaDirectCos(file, fields, { onProgress, uploadApiBase });
-      } catch (directErr) {
-        if (isDirectUploadUnavailable(directErr)) {
-          if (typeof window !== 'undefined') window.__MAMAGE_DISABLE_DIRECT_UPLOAD__ = true;
-        } else {
-
-          console.warn('[photoService] direct upload failed, fallback to API upload:', directErr);
+      if (!shouldFallbackToApi(error, video ? file : undefined)) {
+        if (video && file.size > MAX_VIDEO_API_FALLBACK_BYTES && !error.userMessage) {
+          error.userMessage = '超过 5GB 的视频必须直传对象存储，请检查网络或稍后重试';
         }
-        if (!shouldFallbackToApi(directErr)) throw directErr;
-        emitUploadProgress(onProgress, {
-          file,
-          phase: 'fallback',
-          loaded: 0,
-          total: file && file.size ? file.size : 0
-        });
+        throw error;
       }
+      emitUploadProgress(onProgress, {file, phase:'fallback', loaded:0, total:file.size});
     }
-    return await uploadViaApi(formData, { onProgress, file, uploadApiBase });
-  } catch (e) {
-
-    console.error('[photoService] upload attempt failed', e);
-    throw e;
   }
-}
-
-async function runLimited(items, limit, worker) {
-  const queue = Array.from(items || []);
-  const results = new Array(queue.length);
-  let cursor = 0;
-  const workerCount = Math.min(Math.max(1, Number(limit) || DEFAULT_UPLOAD_CONCURRENCY), queue.length);
-  const workers = Array.from({ length: workerCount }, async () => {
-    while (cursor < queue.length) {
-      const idx = cursor;
-      cursor += 1;
-      try {
-        results[idx] = await worker(queue[idx], idx);
-      } catch (err) {
-        results[idx] = {
-          status: 'rejected',
-          file: queue[idx],
-          fileName: queue[idx] && queue[idx].name,
-          fileSize: queue[idx] && queue[idx].size,
-          fileLastModified: queue[idx] && queue[idx].lastModified,
-          error: err
-        };
-      }
-    }
-  });
-  await Promise.all(workers);
-  return results;
+  return uploadViaApi(formData, {onProgress, file, uploadApiBase});
 }
 
 async function uploadPhotoFiles(files, { projectId, timelineSectionId, title, type, tags, concurrency = DEFAULT_UPLOAD_CONCURRENCY, onProgress } = {}) {
-  return runLimited(files, concurrency, async (file, index) => {
+  return mapConcurrent(files, Number(concurrency) || DEFAULT_UPLOAD_CONCURRENCY, async (file, index) => {
     const report = (event) => emitUploadProgress(onProgress, {
       ...(event || {}),
       file,
       fileName: file && file.name,
       index
     });
-    // 上传前格式校验：不支持的直接判失败，不上传、不跑进度条（避免"跑满再失败"）
-    const unsupportedReason = getUnsupportedReason(file);
-    if (unsupportedReason) {
-      report({ phase: 'failed', status: 'rejected', error: unsupportedReason, unsupported: true, loaded: 0, total: 0 });
-      const err = new Error(unsupportedReason);
-      err.unsupported = true;
-      throw err;
-    }
-    report({
-      phase: 'queued',
-      loaded: 0,
-      total: file && file.size ? file.size : 0
-    });
     try {
+      // 上传前格式校验：不支持的直接判失败，不上传、不跑进度条（避免"跑满再失败"）
+      const unsupportedReason = getUnsupportedReason(file);
+      if (unsupportedReason) {
+        report({ phase: 'failed', status: 'rejected', error: unsupportedReason, unsupported: true, loaded: 0, total: 0 });
+        const err = new Error(unsupportedReason);
+        err.unsupported = true;
+        throw err;
+      }
+      report({
+        phase: 'queued',
+        loaded: 0,
+        total: file && file.size ? file.size : 0
+      });
       const response = await uploadPhotos({ file, projectId, timelineSectionId, title, type, tags }, { onProgress: report });
       report({
         phase: 'done',
@@ -1382,12 +1221,13 @@ async function uploadPhotoFiles(files, { projectId, timelineSectionId, title, ty
         id: response && response.id
       };
     } catch (err) {
-      report({
-        phase: 'failed',
+      if (!err?.unsupported) report({
+        phase: err?.uploadCompletionUnknown ? 'unconfirmed' : 'failed',
         status: 'rejected',
-        error: err && (err.message || String(err))
+        error: err?.userMessage || err?.message
       });
-      throw err;
+      return { status: 'rejected', file, fileName: file?.name, fileSize: file?.size,
+        fileLastModified: file?.lastModified, error: err };
     }
   });
 }
@@ -1429,6 +1269,7 @@ async function runGroupRescueJob(params, onStep) {
 }
 
 export {
+  isVideoFile,
   fetchLatestByType,
   fetchRandomByProject,
   searchPhotos,

@@ -16,6 +16,11 @@ let faceVersions = [];
 async function query(sql, params = []) {
   const statement = String(sql).replace(/\s+/g, ' ').trim();
   if (statement.startsWith('SELECT id FROM face_identity_feedback')) return [[]];
+  if (statement.includes('FROM face_feedback_events e')) {
+    return [feedbackRows.filter(row => row.sample_kind === 'explicit').map(row => ({
+      action:'label', face_id:row.face_id, event_id:row.event_id, kind:'explicit', from_person_id:null, to_person_id:row.person_id
+    }))];
+  }
   if (statement.includes('FROM face_identity_feedback')) {
     assert(statement.includes('model_name = ?') && statement.includes('model_version <=> ?'));
     return [feedbackRows];
@@ -70,7 +75,7 @@ stub('lib/face_cluster_config', {
   DEFAULT_MATCH_THRESHOLD: 0.36,
 });
 
-const { detectAndClusterPhoto } = require('../lib/face_auto_pipeline');
+const { detectAndClusterPhoto, loadBurstSiblingFaces } = require('../lib/face_auto_pipeline');
 const row = (personId, vector, modelName = 'buffalo_l', modelVersion = null) => ({
   personId, normalizedEmbedding: vector, modelName, modelVersion,
 });
@@ -95,6 +100,12 @@ async function main() {
   assert.equal(inserted[18], 'suspect');
   assert.equal(decision(), 'manual_reference_conflict');
   assert.equal(createdPersons, 0, 'contradictory evidence requires review, not a duplicate identity');
+
+  siblings = [{ photoId: 11, personId: 526, ne: Buffer.from('[]'), e: JSON.stringify('[3,4]'),
+    modelName: 'buffalo_l', modelVersion: null, bbox_x: .1, bbox_y: .1, bbox_w: .2, bbox_h: .2 }];
+  const nearby = await loadBurstSiblingFaces({ query }, 10, 90, { modelName: 'buffalo_l', modelVersion: null });
+  assert.deepEqual(nearby.map(face => face.vec), [[.6, .8]], 'Older stored embeddings can supply a valid vector when the normalized field is empty');
+  siblings = [];
 
   feedbackRows = [reference(526, [0, 1], 'legacy')];
   await run();

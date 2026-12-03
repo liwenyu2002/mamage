@@ -1,9 +1,10 @@
+import { workspaceHeaders } from './utils/workspaceHeaders.mjs';
 import React from 'react';
 import useNavigation from './useNavigation';
 import { navigate } from './utils/navigation';
 import { Button, Modal, Toast } from './ui';
 import { IconListView, IconDownload, IconSimilarStack } from './ui/icons';
-import { wechatAiDraftKey, wechatImportKey, hasWechatDraft, articleKey, newArticleId } from './utils/wechatDraftState';
+import { wechatAiDraftKey, wechatImportKey, hasWechatDraft, articleKey, newArticleId, compositionName, readDraftSnapshot } from './utils/wechatDraftState';
 import { hasNewsDraft, newsDraftKey } from './utils/newsWriterState';
 import { workflowKey, contentSignature, freezeContent, mergeContentIntoLayout, layoutToMarkdown } from './utils/wechatWorkflow';
 import { saveComposition } from './services/wechatCompositionService';
@@ -14,7 +15,7 @@ import './newsWriter.css';
 const Composer = React.lazy(() => import('./WechatComposer'));
 const Writer = React.lazy(() => import('./AiNewsWriter'));
 const Monitor = React.lazy(() => import('./WechatMonitor'));
-function read(key) { try { return key ? JSON.parse(localStorage.getItem(key) || 'null') : null; } catch { return null; } }
+const read = key => readDraftSnapshot(key).draft;
 function plainText(html) {
   const element = typeof document !== 'undefined' ? document.createElement('div') : null;
   if (element) { element.innerHTML = String(html || ''); return (element.textContent || '').trim(); }
@@ -57,6 +58,7 @@ export default function WechatWorkspace({ currentUser, workspaceId, initialMode 
 function ArticleWorkspace({ currentUser, workspaceId, initialMode, session, openArticle }) {
   const route = useNavigation();
   const workspaceView = new URL(route.url, window.location.origin).searchParams.get('view') === 'monitor' ? 'monitor' : 'writing';
+  const scopeHeaders = React.useMemo(() => workspaceHeaders(workspaceId), [workspaceId]);
   const draftKey = articleKey(wechatAiDraftKey(currentUser?.id, workspaceId), session.id);
   const libraryKey = newsDraftKey(currentUser?.id, workspaceId);
   const contentKey = articleKey(libraryKey, session.id);
@@ -212,7 +214,8 @@ function ArticleWorkspace({ currentUser, workspaceId, initialMode, session, open
         payload = styled;
       }
       const label = kind === 'content' ? '内容稿' : '排版稿';
-      await saveComposition({ ...payload, draftKind: kind, name: `${payload.title || '未命名图文'} · ${label} · ${new Date().toLocaleString('zh-CN')}`.slice(0, 120) });
+      const suffix = ` · ${label} · ${new Date().toLocaleString('zh-CN')}`;
+      await saveComposition({ ...payload, draftKind: kind, isBackup: true, name: compositionName(payload.title || '未命名图文', suffix) }, scopeHeaders);
       Toast.success(`${label}已备份`);
     } catch (error) { Toast.error(error.message || '备份失败，当前稿件未改变'); }
     finally { savingRef.current = false; setSaving(false); }
@@ -303,7 +306,7 @@ function ArticleWorkspace({ currentUser, workspaceId, initialMode, session, open
       <Writer currentUser={currentUser} workspaceId={workspaceId} initialChannelKey="wechat_article" onOpenComposer={confirmContent}
         draftStorageKey={contentKey} snapshotHandle={snapshotHandle} onDraftSaved={onContentSaved} onArticleChange={setArticle} onBusyChange={onBusyChange} restoredArticle={restoredArticle} initialDraft={initialContentDraft} />
     </React.Suspense></div>
-    {confirmed ? <div hidden={stage !== 'styles'}><WechatLayoutPanel confirmed={confirmed} current={contentCurrent}
+    {confirmed ? <div hidden={stage !== 'styles'}><WechatLayoutPanel headers={scopeHeaders} confirmed={confirmed} current={contentCurrent}
       active={stage === 'styles'} existing={styled} storageKey={stateKey} onBack={openContentStage} onApply={applyLayout} onSaveContent={() => saveBackup('content')} /></div> : null}
     {composer ? <div className={`wechat-split-stage${splitView ? ' is-split' : ''}`} hidden={stage !== 'styled'}>
       {splitView ? <ContentReference confirmed={confirmed} /> : null}
@@ -316,7 +319,7 @@ function ArticleWorkspace({ currentUser, workspaceId, initialMode, session, open
       {legacyAvailable ? <Button size="small" theme="borderless" onClick={() => restoreLocal('wechat-composer-draft', true)}>导入旧排版草稿</Button> : null}
       {hasWechatDraft(read(`${draftKey}:previous`)) ? <Button size="small" theme="borderless" onClick={() => restoreLocal(`${draftKey}:previous`)}>恢复上一份排版草稿</Button> : null}
     </div>
-    {backupsOpen ? <WechatDraftBackups onClose={() => setBackupsOpen(false)} onRestore={restore} /> : null}
+    {backupsOpen ? <WechatDraftBackups headers={scopeHeaders} onClose={() => setBackupsOpen(false)} onRestore={restore} /> : null}
     </>}
     </div>
   </div>;

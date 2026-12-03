@@ -1,5 +1,6 @@
 const { createHash } = require('node:crypto');
-const { extname } = require('node:path');
+const { parse, extname } = require('node:path').posix;
+const { UUID } = require('./college_window_policy');
 const storage = require('./cos_storage');
 const { readStreamToBuffer } = require('./public_download_variant');
 
@@ -21,6 +22,15 @@ function originalObject(url, unitId, store = storage) {
   return contentType ? { key, extension, contentType } : null;
 }
 
+// Publish only the uploader's thumbnail belonging to this exact original.
+function publishedThumbnail(row, unitId, store = storage) {
+  if (!row.thumbUrl || !row.originalUrl) return null;
+  const original = originalObject(row.originalUrl, unitId, store);
+  if (!original || !UUID.test(parse(original.key).name)) return null;
+  const key = storage.imageThumbnailKey(original.key);
+  return store.keyFromUrlOrPath(row.thumbUrl) === key ? { key, contentType: 'image/jpeg' } : null;
+}
+
 async function load(objectKey, expectedSha, store = storage) {
   if (!/^integrations\/college-window\/[a-f0-9-]{36}\.jpg$/.test(objectKey)) throw new Error('COLLEGE_WINDOW_INVALID_KEY');
   const file = await store.getObject(objectKey, { signal: AbortSignal.timeout(15_000) });
@@ -29,4 +39,4 @@ async function load(objectKey, expectedSha, store = storage) {
   return bytes;
 }
 
-module.exports = { originalObject, load };
+module.exports = { originalObject, publishedThumbnail, load };

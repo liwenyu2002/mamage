@@ -74,7 +74,7 @@
    clear. A compound selector inside :is() otherwise raises the entire rule. */
 :root :is([data-glass], .mamage-header:where(:not(.is-project-detail)), .mamage-mobile-nav-panel,
   .mamage-popover-content,
-  .mamage-dtp-pop, .album-library-panel, .acp-column-context-menu, .desktop-photo-menu,
+  .mamage-dtp-pop, .album-library-panel, .acp-column-context-menu,
   .acp-album-actions, .acp-collection-popup, .detail-bottom-nav,
   .detail-bottom-upload, .detail-select-fab, .detail-actions-fab,
   .detail-selection-inline:where(.is-expanded),
@@ -91,7 +91,7 @@
 :root :is([data-glass='readable'], .mamage-sidesheet-content, .mamage-mobile-nav-panel,
   .detail-actions-sheet, .auth-card, .viewer-details-panel, .viewer-tone-panel,
   .mamage-popover-content, .mamage-dtp-pop, .album-library-panel,
-  .acp-column-context-menu, .acp-album-actions, .acp-collection-popup, .desktop-photo-menu,
+  .acp-column-context-menu, .acp-album-actions, .acp-collection-popup,
   .detail-selection-inline:where(.is-expanded)) {
   background: var(--glass-readable-material) !important;
   box-shadow: var(--glass-edge), var(--glass-float-shadow) !important;

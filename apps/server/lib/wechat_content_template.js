@@ -1,3 +1,6 @@
+const crypto = require('node:crypto');
+const { markdownLines, appendArticleBlock, reviewRole } = require('./editor_shared/markdownLines.mjs');
+
 const CONTENT_TEMPLATES = Object.freeze({
   auto: '根据本次材料自主组织内容结构，不要编造缺失事实。',
   activity: '按导语、活动过程与结尾组织内容；仅在材料支持时使用对应段落。',
@@ -17,13 +20,14 @@ function normalizeContentTemplate(form) {
 function prepareReviewPlaceholders(markdown, template) {
   if (!template?.reviewCredits || !String(markdown || '').trim()) return { markdown, reviewNotes: [] };
   const removed = [];
-  const result = String(markdown).split(/\r?\n/).filter(line => {
-    if (!/^\s*(?:[-*]\s+)?(?:\*{1,2}|_{1,2})?(?:初审|终审)(?:\*{1,2}|_{1,2})?\s*[：:]/.test(line)) return true;
-    if (line.length > 120) return true;
+  const eol = markdown.includes('\r\n') ? '\r\n' : '\n';
+  const result = markdownLines(markdown).filter(entry => {
+    const { line } = entry;
+    if (!reviewRole(entry) || line.length > 120) return true;
     if (!/待填写\s*[*_]*\s*$/.test(line)) removed.push(line.trim());
     return false;
-  }).join('\n').trimEnd();
-  return { markdown: `${result}\n\n初审：待填写  \n终审：待填写`,
+  }).map(entry => entry.line).join('\n');
+  return { markdown: appendArticleBlock(result, '初审：待填写  ' + eol + '终审：待填写', eol),
     reviewNotes: removed.map(line => `AI 原稿含有审核署名或相关文字，已改为待填写，请核对原文：${line}`) };
 }
 function addReviewPlaceholders(markdown, template) { return prepareReviewPlaceholders(markdown, template).markdown; }
@@ -54,4 +58,3 @@ async function generateContentTemplate({ options }, dependencies = {}) {
 }
 
 module.exports = { CONTENT_TEMPLATES, normalizeContentTemplate, addReviewPlaceholders, prepareReviewPlaceholders, buildTemplateRequest, generateContentTemplate };
-const crypto = require('node:crypto');

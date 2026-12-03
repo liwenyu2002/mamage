@@ -1,8 +1,23 @@
+import VideoTranscriptCut from './VideoTranscriptCut';
+import { workspaceHeaders } from './utils/workspaceHeaders.mjs';
+import { getVideoTranscript } from '../../server/lib/editor_shared/videoEvidence.mjs';
+import { prepareRoughCutSources } from '../../server/lib/editor_shared/roughCutSources.mjs';
+import VideoTrackEditor from './VideoTrackEditor';
+import { buildOffsets, captionRange, clamp, clipDuration, renderLimitMessage, timelineDuration, trackClips } from '../../server/lib/editor_shared/videoTimeline.mjs';
+import { changedCreationReceipt, createClientRequestId } from './utils/clientRequestId';
+import { downloadBlob } from './utils/downloadBlob.js';
+import { mapConcurrent } from '../../server/lib/editor_shared/mapConcurrent.mjs';
+import { getMediaThumbnail, getMediaKind } from './utils/photoMedia';
+import { readPhotoTags } from './utils/photoTags';
 import React from 'react';
-import { Toast } from './ui';
+import { videoAnalysisLabel, visualAnalysisStatus } from './utils/videoAnalysis';
+import useAlbumPages from './useAlbumPages';
+import { Modal, Toast } from './ui';
+import { readDraftSnapshot } from './utils/localDraftSnapshot';
 import {
   requestRoughCut,
   uploadVideoAsset,
+  confirmVideoAsset,
   analyzeVideoAsset,
   listVideoAssets,
   listVideoProjects,
@@ -12,12 +27,11 @@ import {
   startVideoRender,
   getVideoRender,
   cancelVideoRender,
-  listProductionProjects,
   listProductionProjectMedia,
 } from './services/videoEditorService';
 import './VideoEditor.css';
 
-const PROJECT_KEY = 'mamage_video_editor_project_v1';
+const LEGACY_PROJECT_KEY = 'mamage_video_editor_project_v1';
 const DEFAULT_BRIEF = '提炼活动亮点，开头快速吸引注意，中段交代过程，结尾自然收束。';
 const STYLE_OPTIONS = [
   { key: 'balanced', label: '均衡叙事' },
@@ -30,12 +44,6 @@ function uid(prefix = 'id') {
   return `${prefix}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
 }
 
-function clamp(value, min, max) {
-  const number = Number(value);
-  if (!Number.isFinite(number)) return min;
-  return Math.max(min, Math.min(max, number));
-}
-
 function formatTime(value, withFrames = false) {
   const seconds = Math.max(0, Number(value) || 0);
   const minutes = Math.floor(seconds / 60);
@@ -44,35 +52,8 @@ function formatTime(value, withFrames = false) {
   return `${String(minutes).padStart(2, '0')}:${String(rest).padStart(2, '0')}${withFrames ? `:${String(frames).padStart(2, '0')}` : ''}`;
 }
 
-function clipDuration(clip) {
-  return Math.max(0, (Number(clip.outPoint) - Number(clip.inPoint)) / Math.max(0.01, Number(clip.speed) || 1));
-}
-
 function isBlankClip(clip) {
   return Boolean(clip && clip.kind === 'blank');
-}
-
-function transitionOverlap(previous, clip) {
-  const transition = String(clip && clip.transition || '').toLowerCase();
-  if (!previous || !['dissolve', 'fade', 'flash'].includes(transition)) return 0;
-  const overlap = Math.min(0.35, clipDuration(previous) / 2, clipDuration(clip) / 2);
-  return overlap >= 0.08 ? overlap : 0;
-}
-
-function projectDuration(clips) {
-  const offsets = buildOffsets(clips);
-  return offsets.length ? offsets[offsets.length - 1].end : 0;
-}
-
-function buildOffsets(clips) {
-  let cursor = 0;
-  return (Array.isArray(clips) ? clips : []).map((clip, index, list) => {
-    const duration = clipDuration(clip);
-    const overlap = index ? transitionOverlap(list[index - 1], clip) : 0;
-    const item = { clip, start: Math.max(0, cursor - overlap), end: Math.max(0, cursor - overlap) + duration, duration, overlap };
-    cursor = item.end;
-    return item;
-  });
 }
 
 function normalizeClipTransitions(clips) {
@@ -82,29 +63,32 @@ function normalizeClipTransitions(clips) {
   }));
 }
 
-function readVideoFile(file) {
+function readVideoFile(file, signal) {
   return new Promise((resolve, reject) => {
     const url = URL.createObjectURL(file);
     const video = document.createElement('video');
+    const fail = () => {
+      release();
+      URL.revokeObjectURL(url);
+      reject(new Error('无法读取视频：' + file.name));
+    };
+    const timer = setTimeout(fail, 15000);
+    function release() {
+      clearTimeout(timer);
+      signal.removeEventListener('abort', fail);
+      video.onloadedmetadata = video.onerror = null;
+      video.removeAttribute('src');
+      video.load();
+    }
     video.preload = 'metadata';
     video.onloadedmetadata = () => {
-      resolve({
-        id: uid('source'),
-        name: file.name,
-        url,
-        duration: Number.isFinite(video.duration) ? video.duration : 0,
-        width: video.videoWidth || 0,
-        height: video.videoHeight || 0,
-        size: file.size || 0,
-        type: file.type || 'video/mp4',
-        origin: 'local',
-        offline: false,
-      });
+      const source = { id: uid('source'), name: file.name, url, duration: Number.isFinite(video.duration) ? video.duration : 0,
+        width: video.videoWidth, height: video.videoHeight, size: file.size, type: file.type || 'video/mp4', origin: 'local', offline: false };
+      release();
+      resolve(source);
     };
-    video.onerror = () => {
-      URL.revokeObjectURL(url);
-      reject(new Error(`无法读取视频：${file.name}`));
-    };
+    video.onerror = fail;
+    signal.addEventListener('abort', fail, { once: true });
     video.src = url;
   });
 }
@@ -117,63 +101,47 @@ function projectLabel(project) {
   return String((project && (project.projectName || project.name || project.title)) || `项目 ${projectIdentity(project)}`);
 }
 
-function normalizeTags(value) {
-  if (Array.isArray(value)) return value.map(String).filter(Boolean);
-  if (!value) return [];
-  if (typeof value === 'string') {
-    try {
-      const parsed = JSON.parse(value);
-      if (Array.isArray(parsed)) return parsed.map(String).filter(Boolean);
-    } catch (_) { /* comma-separated legacy tags */ }
-    return value.split(/[,，]/).map((item) => item.trim()).filter(Boolean);
-  }
-  return [];
-}
-
 function isProductionVideo(item) {
-  const type = String((item && (item.type || item.mediaType || item.mimeType)) || '').toLowerCase();
-  const url = String((item && (item.playbackUrl || item.url || item.publicDownloadUrl)) || '');
-  return Boolean(item && item.playbackUrl)
-    || type === 'video'
-    || type.startsWith('video/')
-    || /\.(mp4|mov|m4v|webm|mkv|avi|ogv|ogg)(?:[?#]|$)/i.test(url);
+  return Boolean(item?.playbackUrl) || getMediaKind(item) === 'video';
 }
 
 function normalizeProductionVideo(item, project) {
   const photoId = String((item && (item.id ?? item.photoId)) || uid('production-media'));
   const projectId = projectIdentity(project) || String(item.projectId || '');
   const url = item.playbackUrl || item.url || item.publicDownloadUrl || '';
-  const duration = Number(item.duration || item.durationSeconds || item.videoDuration || (item.metadata && item.metadata.duration)) || 0;
+  const analysis = item.videoAnalysis || item.video_analysis || item.analysis || null;
+  const analyzedDuration = analysis?.coverage?.complete ? analysis.coverage.duration : 0;
+  const duration = Number(item.duration || item.durationSeconds || item.videoDuration || item.metadata?.duration || analyzedDuration) || 0;
   return {
     id: `production-${projectId}-${photoId}`,
     productionPhotoId: photoId,
     productionProjectId: projectId,
     productionProjectName: projectLabel(project),
-    name: String(item.title || item.name || `视频 ${photoId}`),
+    name: String(item.title || item.name || item.originalFilename || `视频 ${photoId}`),
     url,
     serverUrl: url,
-    thumbUrl: item.thumbUrl || item.url || '',
+    thumbUrl: getMediaThumbnail(item, 'video') || '',
     duration,
     width: Number(item.width || item.videoWidth || (item.metadata && item.metadata.width)) || 0,
     height: Number(item.height || item.videoHeight || (item.metadata && item.metadata.height)) || 0,
     size: Number(item.size || item.fileSize) || 0,
     type: item.mimeType || item.type || 'video/mp4',
-    tags: normalizeTags(item.tags),
+    tags: readPhotoTags(item.tags),
     description: item.description || '',
     timelineSectionName: item.timelineSectionName || '',
     photographerName: item.photographerName || '',
     createdAt: item.createdAt || '',
     aiScore: item.aiScore,
     aiQuality: item.aiQuality,
-    analysis: item.videoAnalysis || item.video_analysis || item.analysis || null,
+    analysis,
     origin: 'production',
     remote: true,
     offline: !url,
   };
 }
 
-function hydrateRemoteVideoMetadata(source) {
-  if (!source || !source.url || (source.duration > 0 && source.width > 0 && source.height > 0)) return Promise.resolve(source);
+function hydrateRemoteVideoMetadata(source, signal) {
+  if (!source.url || source.duration > 0 || signal.aborted) return Promise.resolve(source);
   return new Promise((resolve) => {
     const video = document.createElement('video');
     let settled = false;
@@ -181,11 +149,15 @@ function hydrateRemoteVideoMetadata(source) {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      signal.removeEventListener('abort', onAbort);
+      video.onloadedmetadata = video.onerror = null;
       video.removeAttribute('src');
       video.load();
       resolve({ ...source, ...patch });
     };
-    const timer = setTimeout(() => finish(), 15000);
+    const onAbort = () => finish();
+    signal.addEventListener('abort', onAbort, { once: true });
+    const timer = setTimeout(onAbort, 15000);
     video.preload = 'metadata';
     video.muted = true;
     video.onloadedmetadata = () => finish({
@@ -196,6 +168,18 @@ function hydrateRemoteVideoMetadata(source) {
     video.onerror = () => finish();
     video.src = source.url;
   });
+}
+
+async function readVideoAlbums(albums, headers, signal) {
+  return mapConcurrent(albums, 4, async project => {
+    try {
+      const media = await listProductionProjectMedia(projectIdentity(project), { headers, signal });
+      return { project, videos: media.filter(isProductionVideo).map(item => normalizeProductionVideo(item, project)) };
+    } catch (error) {
+      if (signal.aborted) throw error;
+      return { project, error };
+    }
+  }, signal);
 }
 
 function serializableProject(project) {
@@ -236,7 +220,39 @@ function projectFingerprint(project) {
   return JSON.stringify(snapshot);
 }
 
-function VideoEditor() {
+function BackgroundAudio({ clip, source, playhead }) {
+  const ref = React.useRef(null);
+  const time = (Number(clip.inPoint) || 0) + playhead - (Number(clip.timelineStart) || 0);
+  const sync = React.useCallback(() => {
+    const audio = ref.current;
+    if (!audio || !audio.readyState) return;
+    audio.volume = clamp(clip.volume ?? 0.35, 0, 1);
+    if (Math.abs(audio.currentTime - time) > 0.2) audio.currentTime = Math.max(0, time);
+    if (audio.paused) audio.play().catch(() => {});
+  }, [clip.volume, time]);
+  React.useEffect(sync, [sync]);
+  return <audio ref={ref} data-preview-audio="" src={source.url} preload="auto" onLoadedMetadata={sync} />;
+}
+
+function VideoEditor({ userId, workspaceId }) {
+  const draftKey = `mamage_video_editor_project_v2:${userId}:${workspaceId || 'legacy'}`;
+  const scopeHeaders = React.useMemo(() => workspaceHeaders(workspaceId), [workspaceId]);
+  const [legacyAvailable, setLegacyAvailable] = React.useState(() => {
+    const { draft } = readDraftSnapshot(LEGACY_PROJECT_KEY);
+    return Array.isArray(draft?.clips) && Boolean(draft.serverProjectId || draft.clips.length || draft.sources?.length
+      || draft.captions?.length || draft.name && draft.name !== '未命名视频工程');
+  });
+  const generation = React.useRef(0);
+  const projectWork = React.useRef(null);
+  const workSignal = React.useCallback(() => {
+    if (!projectWork.current || projectWork.current.signal.aborted) projectWork.current = new AbortController();
+    return projectWork.current.signal;
+  }, []);
+  const cloudVersion = React.useRef(null);
+  const creationKey = React.useRef(null);
+  const [conflict, setConflict] = React.useState('');
+  const loadRequest = React.useRef(0);
+
   const videoRef = React.useRef(null);
   const fileInputRef = React.useRef(null);
   const sourcesRef = React.useRef([]);
@@ -245,6 +261,9 @@ function VideoEditor() {
   const [clips, setClips] = React.useState([]);
   const [audioClips, setAudioClips] = React.useState([]);
   const [captions, setCaptions] = React.useState([]);
+  const [transcriptId, setTranscriptId] = React.useState(null);
+  const transcriptSource = sources.find(source => source.id === transcriptId);
+  const [trackEdit, setTrackEdit] = React.useState(null);
   const [captionDraft, setCaptionDraft] = React.useState('');
   const [selectedSourceId, setSelectedSourceId] = React.useState(null);
   const [selectedClipId, setSelectedClipId] = React.useState(null);
@@ -265,13 +284,12 @@ function VideoEditor() {
   const [autoSaveStatus, setAutoSaveStatus] = React.useState('idle');
   const [projectId, setProjectId] = React.useState(null);
   const [projects, setProjects] = React.useState([]);
-  const [productionProjects, setProductionProjects] = React.useState([]);
-  const [selectedProductionProjectIds, setSelectedProductionProjectIds] = React.useState([]);
+  const [selectedProjects, setSelectedProjects] = React.useState([]);
   const [sourceProjects, setSourceProjects] = React.useState([]);
   const [projectPickerOpen, setProjectPickerOpen] = React.useState(false);
   const [projectSearch, setProjectSearch] = React.useState('');
-  const [productionProjectsBusy, setProductionProjectsBusy] = React.useState(false);
-  const [productionProjectsError, setProductionProjectsError] = React.useState('');
+  const removeSelectedAlbum = id => setSelectedProjects(items => items.filter(item => projectIdentity(item) !== id));
+  const albumPages = useAlbumPages(projectSearch, { enabled: projectPickerOpen, headers: scopeHeaders });
   const [projectImportBusy, setProjectImportBusy] = React.useState(false);
   const [cloudBusy, setCloudBusy] = React.useState(false);
   const [uploadingCount, setUploadingCount] = React.useState(0);
@@ -289,93 +307,77 @@ function VideoEditor() {
   React.useEffect(() => { sourcesRef.current = sources; }, [sources]);
   React.useEffect(() => { projectIdRef.current = projectId; }, [projectId]);
   React.useEffect(() => () => {
+    generation.current++;
+    projectWork.current?.abort();
     sourcesRef.current.forEach((source) => {
       if (source.url && source.url.startsWith('blob:')) URL.revokeObjectURL(source.url);
     });
   }, []);
 
-  React.useEffect(() => {
-    try {
-      const raw = localStorage.getItem(PROJECT_KEY);
-      if (!raw) return;
-      const saved = JSON.parse(raw);
-      if (!saved || !Array.isArray(saved.clips)) return;
-      skipAutoSaveRef.current = true;
-      projectIdRef.current = saved.serverProjectId || null;
-      setProjectId(saved.serverProjectId || null);
-      setProjectName(saved.name || '未命名视频工程');
-      setAspectRatio(saved.aspectRatio || '16:9');
-      setSources(Array.isArray(saved.sources) ? saved.sources.map((source) => ({
-        ...source,
-        url: source.url || '',
-        serverUrl: source.url || '',
-        offline: !(source.assetId || source.productionPhotoId || source.url),
-      })) : []);
-      setClips(saved.clips);
-      setAudioClips(Array.isArray(saved.audioClips) ? saved.audioClips : []);
-      setCaptions(Array.isArray(saved.captions) ? saved.captions : []);
-      setBrief((saved.ai && saved.ai.brief) || DEFAULT_BRIEF);
-      setTargetDuration(Number(saved.ai && saved.ai.targetDuration) || 45);
-      setEditStyle((saved.ai && saved.ai.style) || 'balanced');
-      const restoredProjects = Array.isArray(saved.productionProjects) ? saved.productionProjects : [];
-      setSourceProjects(restoredProjects);
-      setSelectedProductionProjectIds(restoredProjects.map(projectIdentity).filter(Boolean));
-      setSelectedClipId(saved.clips[0] ? saved.clips[0].id : null);
-      setSavedAt(saved.updatedAt || '');
-    } catch (error) {
-      console.warn('[VideoEditor] restore project failed', error);
-    }
+  const restoreProject = React.useCallback((saved, restoredSources, synced) => {
+    generation.current++; savePromiseRef.current = null;
+    projectWork.current?.abort();
+    setAiBusy(false); setProjectImportBusy(false); setUploadingCount(0);
+    setProjectPickerOpen(false); setProjectSearch(''); setIsPlaying(false); setTrackEdit(null); setTranscriptId(null); setCaptionDraft('');
+    for (const source of sourcesRef.current) if (source.url?.startsWith('blob:')) URL.revokeObjectURL(source.url);
+    skipAutoSaveRef.current = synced ? 'saved' : 'local';
+    const id = saved.serverProjectId || null;
+    cloudVersion.current = id && Number.isSafeInteger(saved.cloudVersion) ? saved.cloudVersion : null;
+    creationKey.current = id ? null : saved.creationKey || null;
+    setConflict(saved.conflict || (id && !cloudVersion.current ? 'changed' : ''));
+    projectIdRef.current = id;
+    setProjectId(id);
+    setProjectName(saved.name || '未命名视频工程');
+    setAspectRatio(saved.aspectRatio || saved.canvas?.aspectRatio || '16:9');
+    setSources(restoredSources || (Array.isArray(saved.sources) ? saved.sources.map(source => ({
+      ...source, url: source.url || '', serverUrl: source.url || '',
+      uploadPhase: source.pendingUploadSession ? 'unconfirmed' : source.uploadPhase,
+      offline: !(source.assetId || source.productionPhotoId || source.url),
+    })) : []));
+    const clips = trackClips(saved, 'video');
+    setClips(clips);
+    setAudioClips(trackClips(saved, 'audio'));
+    setCaptions(trackClips(saved, 'caption'));
+    setBrief(saved.ai?.brief || DEFAULT_BRIEF);
+    setTargetDuration(Number(saved.ai?.targetDuration) || 45);
+    setEditStyle(saved.ai?.style || 'balanced');
+    const restored = Array.isArray(saved.productionProjects) ? saved.productionProjects : [];
+    setSourceProjects(restored);
+    setSelectedProjects(restored.filter(projectIdentity));
+    setSelectedClipId(clips[0]?.id || null);
+    setSelectedSourceId(null); setHistory([]); setFuture([]); setPlayhead(0); setRenderJob(null); setAiResult(null);
+    setSavedAt(saved.updatedAt || '');
+    setCloudBusy(false);
   }, []);
 
   React.useEffect(() => {
-    listVideoProjects().then((response) => setProjects(response.projects || [])).catch(() => {});
-  }, []);
-
-  const loadProductionProjectOptions = React.useCallback(async () => {
-    setProductionProjectsBusy(true);
-    setProductionProjectsError('');
-    try {
-      const collected = [];
-      let page = 1;
-      let hasMore = true;
-      while (hasMore && page <= 10) {
-        const response = await listProductionProjects({ page, pageSize: 100 });
-        collected.push(...response.list);
-        hasMore = response.hasMore;
-        page += 1;
-      }
-      const unique = Array.from(new Map(collected.map((project) => [projectIdentity(project), project])).values()).filter((project) => projectIdentity(project));
-      setProductionProjects(unique);
-    } catch (error) {
-      setProductionProjectsError(error && error.status === 401 ? '请先登录生产系统后再选择项目' : (error.message || '生产项目读取失败'));
-    } finally {
-      setProductionProjectsBusy(false);
-    }
-  }, []);
-
-  React.useEffect(() => { loadProductionProjectOptions(); }, [loadProductionProjectOptions]);
-
-  const visibleProductionProjects = React.useMemo(() => {
-    const keyword = projectSearch.trim().toLowerCase();
-    if (!keyword) return productionProjects;
-    return productionProjects.filter((project) => {
-      const haystack = [projectLabel(project), project.description, project.eventDate, ...(normalizeTags(project.tags))].join(' ').toLowerCase();
-      return haystack.includes(keyword);
-    });
-  }, [productionProjects, projectSearch]);
+    const { draft } = readDraftSnapshot(draftKey);
+    if (Array.isArray(draft?.clips) || Array.isArray(draft?.tracks)) restoreProject(draft, null, draft.cloudSynced === true);
+  }, [draftKey, restoreProject]);
 
   React.useEffect(() => {
-    if (!renderJobId || !['queued', 'running'].includes(renderJobStatus)) return undefined;
-    const timer = setInterval(async () => {
+    let active = true;
+    listVideoProjects(scopeHeaders).then(response => { if (active) setProjects(response.projects || []); }).catch(() => {});
+    return () => { active = false; };
+  }, [scopeHeaders]);
+
+
+  React.useEffect(() => {
+    if (!renderJobId || !['queued', 'running'].includes(renderJobStatus)) return;
+    let active = true, timer;
+    const poll = async () => {
       try {
-        const response = await getVideoRender(renderJobId);
-        setRenderJob(response.job);
-        if (response.job.status === 'completed') Toast.success('视频导出完成');
-        if (response.job.status === 'failed') Toast.error(response.job.error || '视频导出失败');
-      } catch (_) { /* 下次轮询重试 */ }
-    }, 1500);
-    return () => clearInterval(timer);
-  }, [renderJobId, renderJobStatus]);
+        const { job } = await getVideoRender(renderJobId, scopeHeaders);
+        if (!active) return;
+        setRenderJob(current => current?.id === job.id && ['queued','running'].includes(current.status) ? job : current);
+        if (job.status === 'completed') Toast.success('视频导出完成');
+        if (job.status === 'failed') Toast.error(job.error || '视频导出失败');
+      } catch { /* Retry a temporary read failure. */ }
+      if (active) timer = setTimeout(poll, 1500);
+    };
+    timer = setTimeout(poll, 1500);
+    return () => { active = false; clearTimeout(timer); };
+  }, [renderJobId, renderJobStatus, scopeHeaders]);
 
   const snapshot = React.useCallback(() => ({ clips, audioClips, captions }), [clips, audioClips, captions]);
   const pushHistory = React.useCallback(() => {
@@ -400,24 +402,28 @@ function VideoEditor() {
   }, [future, snapshot]);
 
   const offsets = React.useMemo(() => buildOffsets(clips), [clips]);
-  const duration = React.useMemo(() => projectDuration(clips), [clips]);
-  const hasUnrenderableClips = React.useMemo(() => clips.some((clip) => {
+  const duration = offsets.at(-1)?.end || 0;
+  const renderLimit = renderLimitMessage({ clips, audioClips, captions });
+  const hasUnrenderableClips = React.useMemo(() => [...clips, ...audioClips].some((clip) => {
     if (isBlankClip(clip)) return false;
     const source = sources.find((item) => item.id === clip.sourceId);
     return !source || !(source.assetId || source.productionPhotoId);
-  }), [clips, sources]);
+  }), [clips, audioClips, sources]);
   const selectedClip = React.useMemo(() => clips.find((clip) => clip.id === selectedClipId) || null, [clips, selectedClipId]);
   const activeInfo = React.useMemo(() => {
     if (!offsets.length) return null;
-    return offsets.find((item, index) => playhead >= item.start && (playhead < item.end || index === offsets.length - 1)) || offsets[0];
+    return offsets.findLast(item => playhead >= item.start) || offsets[0];
   }, [offsets, playhead]);
   const activeSource = React.useMemo(() => (
     activeInfo ? sources.find((source) => source.id === activeInfo.clip.sourceId) || null : null
   ), [activeInfo, sources]);
   const activeIsBlank = Boolean(activeInfo && isBlankClip(activeInfo.clip));
   const currentCaption = React.useMemo(() => (
-    captions.find((caption) => playhead >= Number(caption.at) && playhead <= Number(caption.at) + 3.5) || null
-  ), [captions, playhead]);
+    captions.find(caption => {
+      const { start, end } = captionRange(caption, duration);
+      return playhead >= start && playhead < end;
+    }) || null
+  ), [captions, duration, playhead]);
 
   const seekTo = React.useCallback((next) => {
     setPlayhead(clamp(next, 0, duration || 0));
@@ -440,9 +446,8 @@ function VideoEditor() {
   const activeBlank = activeClip ? isBlankClip(activeClip) : false;
 
   React.useEffect(() => {
-    if (!activeClipId || selectedClipId === activeClipId) return;
-    setSelectedClipId(activeClipId);
-  }, [activeClipId, selectedClipId]);
+    if (activeClipId) setSelectedClipId(activeClipId);
+  }, [activeClipId]);
 
   React.useEffect(() => {
     const video = videoRef.current;
@@ -451,31 +456,24 @@ function VideoEditor() {
     video.playbackRate = activeClipSpeed;
     video.volume = clamp(activeClipVolume, 0, 1);
     video.muted = Number(activeClipVolume) === 0;
-    if (Math.abs((video.currentTime || 0) - desired) > 0.25) {
-      try { video.currentTime = clamp(desired, activeClipIn, activeClipOut); } catch (e) { /* metadata not ready */ }
+    if (Math.abs((video.currentTime || 0) - desired) > (isPlaying ? 0.25 : 0.04)) {
+      try { video.currentTime = clamp(desired, activeClipIn, activeClipOut); } catch { /* Metadata is still loading. */ }
     }
-    if (isPlaying) video.play().catch(() => setIsPlaying(false));
-    else video.pause();
+    if (isPlaying && video.paused) video.play().catch(() => { if (video === videoRef.current && video.paused) setIsPlaying(false); });
+    if (!isPlaying && !video.paused) video.pause();
   }, [activeClipId, activeClipVolume, activeSourceUrl, isPlaying, activeClipIn, activeClipOut, activeClipSpeed, activeStart, playhead]);
 
-  React.useEffect(() => {
-    const video = videoRef.current;
-    if (!video || !activeClipId || !activeSourceUrl) return;
-    const desired = activeClipIn + ((playhead - activeStart) * activeClipSpeed);
-    if (Math.abs((video.currentTime || 0) - desired) <= 0.04) return;
-    try { video.currentTime = clamp(desired, activeClipIn, activeClipOut); } catch (_) { /* metadata not ready */ }
-  }, [playhead, activeClipId, activeSourceUrl, activeClipIn, activeClipOut, activeClipSpeed, activeStart]);
-
+  const playheadRef = React.useRef(playhead);
+  playheadRef.current = playhead;
   React.useEffect(() => {
     if (!isPlaying || !activeClipId || !activeBlank) return undefined;
     let frame = null;
-    let cursor = clamp(playhead, activeStart, activeEnd);
-    let previousTime = null;
+    let previousTime = performance.now();
     const tick = (now) => {
-      if (previousTime === null) previousTime = now;
       const elapsed = Math.max(0, (now - previousTime) / 1000);
       previousTime = now;
-      cursor = Math.min(activeEnd, cursor + elapsed);
+      const cursor = Math.min(activeEnd, playheadRef.current + elapsed);
+      playheadRef.current = cursor;
       setPlayhead(cursor);
       if (cursor >= activeEnd - 0.001) {
         if (activeEnd >= duration - 0.001) setIsPlaying(false);
@@ -485,7 +483,7 @@ function VideoEditor() {
     };
     frame = window.requestAnimationFrame(tick);
     return () => { if (frame !== null) window.cancelAnimationFrame(frame); };
-  }, [isPlaying, activeClipId, activeBlank, activeEnd, activeStart, duration, playhead]);
+  }, [isPlaying, activeClipId, activeBlank, activeEnd, duration]);
 
   const handleVideoTimeUpdate = React.useCallback((event) => {
     if (!activeInfo) return;
@@ -505,66 +503,99 @@ function VideoEditor() {
     setPlayhead(clamp(global, activeInfo.start, activeInfo.end));
   }, [activeInfo, offsets, duration]);
 
-  const importFiles = React.useCallback(async (files) => {
-    const list = Array.from(files || []).filter((file) => String(file.type || '').startsWith('video/') || /\.(mp4|mov|m4v|webm|ogv|ogg)$/i.test(file.name));
-    if (!list.length) return Toast.warning('请选择视频文件');
-    try {
-      const loaded = await Promise.all(list.map(readVideoFile));
-      pushHistory();
-      setSources((previous) => {
-        const next = previous.slice();
-        loaded.forEach((source) => {
-          const offlineIndex = next.findIndex((item) => item.offline && item.name === source.name);
-          if (offlineIndex >= 0) next[offlineIndex] = { ...source, id: next[offlineIndex].id };
-          else next.push(source);
-        });
-        return next;
-      });
-      setClips((previous) => {
-        const next = previous.slice();
-        loaded.forEach((source) => {
-          const offline = sources.find((item) => item.offline && item.name === source.name);
-          const sourceId = offline ? offline.id : source.id;
-          if (!next.some((clip) => clip.sourceId === sourceId)) {
-            next.push({ id: uid('clip'), sourceId, inPoint: 0, outPoint: source.duration, speed: 1, transition: next.length ? 'cut' : 'none' });
-          }
-        });
-        return next;
-      });
-      setSelectedSourceId(loaded[0] ? loaded[0].id : null);
-      setUploadingCount(list.length);
-      Toast.success(`已导入 ${loaded.length} 个视频素材，正在上传以支持云端保存和导出`);
-      loaded.forEach((localSource, index) => {
-        uploadVideoAsset(list[index], localSource, {
-          onProgress: (event) => setSources((previous) => previous.map((source) => source.id === localSource.id ? {
-            ...source,
-            uploadPhase: event.phase,
-            uploadProgress: event.total ? Math.round((event.loaded / event.total) * 100) : source.uploadProgress,
-          } : source)),
-        }).then((response) => {
-          const asset = response.asset;
-          setSources((previous) => previous.map((source) => source.id === localSource.id ? {
-            ...source,
-            assetId: asset.assetId,
-            serverUrl: asset.url,
-            hasAudio: asset.hasAudio,
-            offline: false,
-            uploadPhase: 'done',
-            uploadProgress: 100,
-          } : source));
-        }).catch((error) => {
-          Toast.warning(`${localSource.name} 上传失败，仍可本地剪辑：${error.message || ''}`);
-        }).finally(() => setUploadingCount((count) => Math.max(0, count - 1)));
-      });
-    } catch (error) {
-      Toast.error(error.message || '读取视频失败');
-    }
-  }, [sources, pushHistory]);
+  const patchSource = React.useCallback((id, patch) => {
+    setSources(items => items.map(source => source.id === id ? { ...source, ...patch } : source));
+  }, []);
 
-  const addSourceToTimeline = React.useCallback((source, requestedIndex) => {
+  const acceptUpload = React.useCallback((id, asset) => {
+    setSources(items => items.map(source => source.id === id ? {
+      ...source, assetId: asset.assetId, serverUrl: asset.url, url: source.url || asset.url, hasAudio: asset.hasAudio,
+      duration: Number(asset.duration) || source.duration, offline: false, uploadPhase: 'done', uploadProgress: 100, pendingUploadSession: null,
+    } : source));
+  }, []);
+
+  const checkUpload = async source => {
+    const signal = workSignal();
+    patchSource(source.id, { uploadPhase: 'checking' });
+    try {
+      const { asset } = await confirmVideoAsset(source.pendingUploadSession, scopeHeaders);
+      if (!signal.aborted) acceptUpload(source.id, asset);
+    } catch (error) {
+      if (signal.aborted) return;
+      const expired = error.status === 404 && error.directUploadCompletionRejected;
+      patchSource(source.id, { uploadPhase: expired ? 'failed' : 'unconfirmed',
+        pendingUploadSession: expired ? null : source.pendingUploadSession });
+      Toast.warning(expired ? '上传回执已过期，可重新选择原文件' : error.userMessage || error.message);
+    }
+  };
+
+  const importFiles = React.useCallback(async files => {
+    const list = Array.from(files || []).filter(file => getMediaKind({ type: file.type, url: file.name }) === 'video');
+    if (!list.length) return Toast.warning('请选择视频文件');
+    const signal = workSignal();
+    const loaded = [];
+    try {
+      await mapConcurrent(list, 4, async (file, index) => {
+        try { loaded[index] = { file, source: await readVideoFile(file, signal) }; }
+        catch (error) { if (!signal.aborted) Toast.warning(error.message); }
+      }, signal);
+    } catch (error) { if (!signal.aborted) throw error; }
+    if (signal.aborted) {
+      loaded.forEach(({ source }) => URL.revokeObjectURL(source.url));
+      return;
+    }
+    const usable = loaded.filter(Boolean);
+    if (!usable.length) return;
+    const offline = sourcesRef.current.filter(source => source.offline && !source.pendingUploadSession);
+    for (const { source } of usable) {
+      const matches = offline.filter(item => item.name === source.name && (!item.size || item.size === source.size));
+      if (matches.length === 1) {
+        source.id = matches[0].id;
+        offline.splice(offline.indexOf(matches[0]), 1);
+      }
+    }
+    pushHistory();
+    setSources(previous => {
+      const merged = new Map(previous.map(source => [source.id, source]));
+      for (const { source } of usable) merged.set(source.id, source);
+      return [...merged.values()];
+    });
+    setClips(previous => {
+      const next = previous.slice();
+      for (const { source } of usable) {
+        if (!next.some(clip => clip.sourceId === source.id)) next.push({ id: uid('clip'), sourceId: source.id,
+          inPoint: 0, outPoint: source.duration, speed: 1, transition: next.length ? 'cut' : 'none' });
+      }
+      return next;
+    });
+    setSelectedSourceId(usable[0].source.id);
+    setUploadingCount(count => count + usable.length);
+    Toast.success(`已导入 ${usable.length} 个视频素材，正在上传`);
+    await mapConcurrent(usable, 2, async ({ file, source }) => {
+      if (signal.aborted) return;
+      try {
+        const { asset } = await uploadVideoAsset(file, source, {
+          headers: scopeHeaders,
+          onProgress: event => {
+            if (!signal.aborted) patchSource(source.id, { uploadPhase: event.phase,
+              ...(event.total ? { uploadProgress: Math.round(event.loaded / event.total * 100) } : {}),
+              ...(event.sessionId ? { pendingUploadSession: event.sessionId } : {}) });
+          },
+        });
+        if (!signal.aborted) acceptUpload(source.id, asset);
+      } catch (error) {
+        if (signal.aborted) return;
+        patchSource(source.id, error.directUploadCompletionUnknown ? { uploadPhase: 'unconfirmed' } : { uploadPhase: 'failed', pendingUploadSession: null });
+        Toast.warning(`${source.name} · ${error.userMessage || error.message || '上传失败'}`);
+      } finally { if (!signal.aborted) setUploadingCount(count => Math.max(0, count - 1)); }
+    });
+  }, [workSignal, scopeHeaders, pushHistory, patchSource, acceptUpload]);
+
+  const addSourceToTimeline = React.useCallback((source, requestedIndex, cue) => {
     if (!source || !source.duration) return;
     pushHistory();
-    const clip = { id: uid('clip'), sourceId: source.id, assetId: source.assetId, inPoint: 0, outPoint: source.duration, speed: 1, volume: 1, transition: 'cut' };
+    const clip = { id: uid('clip'), sourceId: source.id, assetId: source.assetId, inPoint: cue ? Number(cue.start) : 0, outPoint: cue ? Number(cue.end) : source.duration, speed: 1, volume: 1, transition: 'cut',
+      ...(cue ? { reason: '转写原文：' + cue.text } : {}) };
     setClips((previous) => {
       const index = Number.isInteger(requestedIndex) ? clamp(requestedIndex, 0, previous.length) : previous.length;
       const next = previous.slice();
@@ -604,6 +635,25 @@ function VideoEditor() {
     }]);
     Toast.success('已把素材音频加入 A1 音轨');
   }, [sources, selectedSourceId, pushHistory]);
+
+  const openTrackEditor = (event, kind, clip) => {
+    event.stopPropagation();
+    setIsPlaying(false);
+    seekTo(kind === 'caption' ? captionRange(clip, duration).start : clip.timelineStart || 0);
+    setTrackEdit({ kind, clip });
+  };
+
+  const changeTrackItem = next => {
+    const { kind, clip } = trackEdit;
+    const items = kind === 'caption' ? captions : audioClips;
+    if (items.includes(clip)) {
+      pushHistory();
+      const changed = next ? items.map(item => item === clip ? next : item) : items.filter(item => item !== clip);
+      if (kind === 'caption') setCaptions(changed);
+      else setAudioClips(changed);
+    }
+    setTrackEdit(null);
+  };
 
   const addCaptionAtPlayhead = React.useCallback(() => {
     const text = captionDraft.trim();
@@ -708,7 +758,7 @@ function VideoEditor() {
     setSelectedClipId((current) => current === clipId
       ? (next[Math.min(index, next.length - 1)] ? next[Math.min(index, next.length - 1)].id : null)
       : current);
-    setPlayhead((value) => clamp(value, 0, projectDuration(next)));
+    setPlayhead((value) => clamp(value, 0, timelineDuration(next)));
   }, [clips, pushHistory]);
 
   const deleteSelectedClip = React.useCallback(() => {
@@ -798,7 +848,7 @@ function VideoEditor() {
     const handleDeleteKey = (event) => {
       if (!selectedClipId || !['Delete', 'Backspace'].includes(event.key)) return;
       const target = event.target;
-      if (target && (target.closest('input, textarea, select, [contenteditable="true"]'))) return;
+      if (target && (target.closest('input, textarea, select, [contenteditable="true"], [role="dialog"]'))) return;
       event.preventDefault();
       deleteClip(selectedClipId);
     };
@@ -806,127 +856,137 @@ function VideoEditor() {
     return () => window.removeEventListener('keydown', handleDeleteKey);
   }, [deleteClip, selectedClipId]);
 
-  const saveProject = React.useCallback(async (options = {}) => {
-    const silent = Boolean(options && options.silent);
-    const project = serializableProject({
-      name: projectName,
-      aspectRatio,
-      sources,
-      clips,
-      audioClips,
-      captions,
-      productionProjects: sourceProjects,
-      ai: { brief, targetDuration, style: editStyle },
-      projectId: projectIdRef.current,
-    });
-    const fingerprint = projectFingerprint(project);
-    localStorage.setItem(PROJECT_KEY, JSON.stringify(project));
-    setSavedAt(project.updatedAt);
+  const draft = React.useMemo(() => serializableProject({
+    name: projectName, aspectRatio, sources, clips, audioClips, captions, productionProjects: sourceProjects,
+    ai: { brief, targetDuration, style: editStyle },
+  }), [projectName, aspectRatio, sources, clips, audioClips, captions, sourceProjects, brief, targetDuration, editStyle]);
+  const latestDraft = React.useRef(draft);
+  latestDraft.current = draft;
 
-    if (savePromiseRef.current) {
-      try { await savePromiseRef.current; } catch (_) { /* retry with the latest snapshot */ }
-    }
-    if (fingerprint === lastServerFingerprintRef.current && projectIdRef.current) {
-      setAutoSaveStatus('saved');
-      if (!silent) Toast.info('工程已经是最新状态');
-      return projectIdRef.current;
-    }
-
-    setAutoSaveStatus('saving');
-    if (!silent) setCloudBusy(true);
-    const task = (async () => {
-      const currentProjectId = projectIdRef.current;
-      const payload = { name: projectName, aspectRatio, project };
-      const response = currentProjectId
-        ? await updateVideoProject(currentProjectId, payload)
-        : await createVideoProject(payload);
-      const savedProjectId = response.project.id;
-      projectIdRef.current = savedProjectId;
-      setProjectId(savedProjectId);
-      project.serverProjectId = savedProjectId;
-      project.updatedAt = response.project.updatedAt || project.updatedAt;
-      localStorage.setItem(PROJECT_KEY, JSON.stringify(project));
-      lastServerFingerprintRef.current = fingerprint;
-      setSavedAt(project.updatedAt);
-      setAutoSaveStatus('saved');
-      if (!currentProjectId || !silent) {
-        const listing = await listVideoProjects();
-        setProjects(listing.projects || []);
-      }
-      if (!silent) Toast.success('剪辑工程已保存到服务端');
-      return savedProjectId;
-    })();
-    savePromiseRef.current = task;
+  const persistDraft = React.useCallback((project, id, synced, conflict = '') => {
     try {
-      return await task;
-    } catch (error) {
-      setAutoSaveStatus('error');
-      if (!silent) Toast.warning(`服务端保存失败，进度已保存在本机：${error.message || ''}`);
-      return null;
-    } finally {
-      if (savePromiseRef.current === task) savePromiseRef.current = null;
-      if (!silent) setCloudBusy(false);
+      localStorage.setItem(draftKey, JSON.stringify({ ...project, serverProjectId: id, cloudSynced: synced, cloudVersion: cloudVersion.current, conflict, ...(id ? {} : { creationKey: creationKey.current }) }));
+      return true;
+    } catch { return false; }
+  }, [draftKey]);
+
+  const saveProject = React.useCallback(({ silent = false, asCopy = false } = {}) => {
+    if (conflict && !asCopy) return Promise.resolve(null);
+    if (asCopy) {
+      generation.current++; savePromiseRef.current = null;
+      creationKey.current = null; cloudVersion.current = null; projectIdRef.current = null; lastServerFingerprintRef.current = '';
+      setProjectId(null); setConflict('');
+      persistDraft(latestDraft.current, null, false);
     }
-  }, [projectName, aspectRatio, sources, clips, audioClips, captions, sourceProjects, brief, targetDuration, editStyle]);
+    const epoch = generation.current, project = latestDraft.current;
+    const current = () => generation.current === epoch;
+    const fingerprint = projectFingerprint(project);
+    const save = async () => {
+      if (!current()) return null;
+      let id = projectIdRef.current;
+      if (id && fingerprint === lastServerFingerprintRef.current) {
+        if (!silent) Toast.info('工程已经是最新状态');
+        return { id, version: cloudVersion.current };
+      }
+      setAutoSaveStatus('saving');
+      try {
+        const payload = { name: project.name, aspectRatio: project.aspectRatio, project: { ...project, serverProjectId: id } };
+        let response;
+        if (!id) {
+          creationKey.current ||= createClientRequestId();
+          persistDraft(latestDraft.current, null, false);
+          try { response = await createVideoProject({ ...payload, clientRequestId: creationKey.current }, scopeHeaders); }
+          catch (error) {
+            if (!current()) return null;
+            const original = changedCreationReceipt(error);
+            if (!original || !Number.isSafeInteger(original.version) || original.version < 1) throw error;
+            id = String(original.id);
+            creationKey.current = null;
+            cloudVersion.current = original.version;
+            projectIdRef.current = id; setProjectId(id);
+            persistDraft(latestDraft.current, id, false);
+          }
+        }
+        if (id) response = await updateVideoProject(id, { ...payload,
+          project: { ...payload.project, serverProjectId: id }, expectedVersion: cloudVersion.current }, scopeHeaders);
+        if (!current()) return null;
+        const receipt = response?.project;
+        if (!/^[1-9]\d*$/.test(String(receipt?.id || '')) || id && String(receipt.id) !== String(id)) throw Error('尚未收到工程保存确认');
+        const savedId = String(receipt.id);
+        creationKey.current = null;
+        cloudVersion.current = Number(receipt.version) || (id ? cloudVersion.current + 1 : 1);
+        projectIdRef.current = savedId; setProjectId(savedId);
+        lastServerFingerprintRef.current = fingerprint;
+        const synced = latestDraft.current === project;
+        persistDraft(latestDraft.current, savedId, synced);
+        setSavedAt(receipt.updatedAt || project.updatedAt);
+        setAutoSaveStatus(synced ? 'saved' : 'pending');
+        if (!id || !silent) listVideoProjects(scopeHeaders).then(list => {
+          if (current()) setProjects(list.projects || []);
+        }).catch(() => {});
+        if (!silent) Toast.success('剪辑工程已保存到服务端');
+        return { id: savedId, version: cloudVersion.current };
+      } catch (error) {
+        if (!current()) return null;
+        const reason = !id && error.status === 410 ? 'missing' : id && (error.status === 409 && error.message === 'VIDEO_PROJECT_CHANGED' ? 'changed'
+          : error.status === 404 && error.message === 'VIDEO_PROJECT_NOT_FOUND' ? 'missing' : '');
+        const local = persistDraft(latestDraft.current, projectIdRef.current, false, reason || '');
+        if (reason) {
+          generation.current++; setCloudBusy(false); setConflict(reason);
+          setAutoSaveStatus(local ? 'local' : 'unsaved');
+          return null;
+        }
+        setAutoSaveStatus(local ? 'error' : 'unsaved');
+        if (!silent) Toast.warning(local ? '服务端保存失败，进度已保存在本机' : '工程尚未保存，请保留此页并重试');
+        return null;
+      }
+    };
+    if (!silent) setCloudBusy(true);
+    const task = (savePromiseRef.current || Promise.resolve()).then(save);
+    savePromiseRef.current = task;
+    return task.finally(() => {
+      if (savePromiseRef.current === task) savePromiseRef.current = null;
+      if (current() && !silent) setCloudBusy(false);
+    });
+  }, [persistDraft, scopeHeaders, conflict]);
 
   React.useEffect(() => {
-    const project = serializableProject({
-      name: projectName,
-      aspectRatio,
-      sources,
-      clips,
-      audioClips,
-      captions,
-      productionProjects: sourceProjects,
-      ai: { brief, targetDuration, style: editStyle },
-      projectId: projectIdRef.current,
-    });
-    localStorage.setItem(PROJECT_KEY, JSON.stringify(project));
-
-    if (!autoSaveMountedRef.current) {
-      autoSaveMountedRef.current = true;
-      return undefined;
-    }
-    if (skipAutoSaveRef.current) {
-      skipAutoSaveRef.current = false;
-      lastServerFingerprintRef.current = projectIdRef.current ? projectFingerprint(project) : '';
-      setAutoSaveStatus(projectIdRef.current ? 'saved' : 'idle');
-      return undefined;
-    }
-
-    const fingerprint = projectFingerprint(project);
-    if (fingerprint === lastServerFingerprintRef.current && projectIdRef.current) {
-      setAutoSaveStatus('saved');
-      return undefined;
+    if (!autoSaveMountedRef.current) { autoSaveMountedRef.current = true; return; }
+    const restored = skipAutoSaveRef.current;
+    skipAutoSaveRef.current = false;
+    const fingerprint = projectFingerprint(draft);
+    if (restored) lastServerFingerprintRef.current = restored === 'saved' ? fingerprint : '';
+    const synced = Boolean(projectIdRef.current && fingerprint === lastServerFingerprintRef.current);
+    const local = restored === 'idle' || persistDraft(draft, projectIdRef.current, synced, conflict);
+    if (conflict) { setAutoSaveStatus(local ? 'local' : 'unsaved'); return; }
+    if (synced || restored) {
+      setAutoSaveStatus(synced ? 'saved' : restored === 'local' ? (local ? 'local' : 'unsaved') : 'idle');
+      return;
     }
     setAutoSaveStatus('pending');
-    if (uploadingCount > 0) return undefined;
+    if (uploadingCount) return;
     const timer = setTimeout(() => saveProject({ silent: true }), 1800);
     return () => clearTimeout(timer);
-  }, [projectName, aspectRatio, sources, clips, audioClips, captions, sourceProjects, brief, targetDuration, editStyle, uploadingCount, saveProject]);
+  }, [draft, uploadingCount, persistDraft, saveProject, conflict]);
 
   const newProject = React.useCallback(() => {
-    sources.forEach((source) => { if (source.url && source.url.startsWith('blob:')) URL.revokeObjectURL(source.url); });
-    skipAutoSaveRef.current = true;
-    projectIdRef.current = null;
+    restoreProject({ clips: [] }, [], false);
+    skipAutoSaveRef.current = 'idle';
     lastServerFingerprintRef.current = '';
-    setProjectId(null); setProjectName('未命名视频工程'); setAspectRatio('16:9');
-    setSources([]); setClips([]); setAudioClips([]); setCaptions([]);
-    setBrief(DEFAULT_BRIEF); setTargetDuration(45); setEditStyle('balanced');
-    setSourceProjects([]); setSelectedProductionProjectIds([]);
-    setSelectedSourceId(null); setSelectedClipId(null); setPlayhead(0); setSavedAt(''); setAutoSaveStatus('idle');
-    setRenderJob(null); setHistory([]); setFuture([]); setAiResult(null);
-    localStorage.removeItem(PROJECT_KEY);
+    try { localStorage.removeItem(draftKey); } catch { /* Browser storage is optional. */ }
     Toast.success('已新建空白视频工程');
-  }, [sources]);
+  }, [restoreProject, draftKey]);
 
   const loadProject = React.useCallback(async (id) => {
     if (!id) return;
+    const epoch = generation.current, request = ++loadRequest.current;
+    const isCurrent = () => generation.current === epoch && loadRequest.current === request;
     setCloudBusy(true);
     try {
-      const response = await getVideoProject(id);
+      const response = await getVideoProject(id, scopeHeaders);
       const saved = response.project.project || {};
-      const assetResponse = await listVideoAssets().catch(() => ({ assets: [] }));
+      if (!isCurrent()) return;
+      const assetResponse = await listVideoAssets(scopeHeaders).catch(() => ({ assets: [] }));
       const assetsById = new Map((assetResponse.assets || []).map((asset) => [String(asset.assetId || asset.id), asset]));
       let restoredSources = (saved.sources || []).map((source) => {
         const freshAsset = assetsById.get(String(source.assetId || '')) || {};
@@ -944,142 +1004,139 @@ function VideoEditor() {
       });
       const restoredProductionProjects = Array.isArray(saved.productionProjects) ? saved.productionProjects : [];
       if (restoredProductionProjects.length && restoredSources.some((source) => source.productionPhotoId)) {
-        const refreshed = await Promise.allSettled(restoredProductionProjects.map(async (project) => ({
-          project,
-          media: await listProductionProjectMedia(projectIdentity(project)),
-        })));
-        const mediaById = new Map();
-        refreshed.forEach((entry) => {
-          if (entry.status !== 'fulfilled') return;
-          entry.value.media.filter(isProductionVideo).forEach((item) => mediaById.set(String(item.id ?? item.photoId), { item, project: entry.value.project }));
-        });
-        restoredSources = restoredSources.map((source) => {
-          const fresh = mediaById.get(String(source.productionPhotoId || ''));
-          if (!fresh) return source;
-          const normalized = normalizeProductionVideo(fresh.item, fresh.project);
-          return { ...source, ...normalized, id: source.id, duration: source.duration || normalized.duration };
+        if (!isCurrent()) return;
+        const refreshed = await readVideoAlbums(restoredProductionProjects, scopeHeaders, workSignal());
+        const mediaById = new Map(refreshed.flatMap(album => (album.videos || []).map(video => [video.productionPhotoId, video])));
+        restoredSources = restoredSources.map(source => {
+          const fresh = mediaById.get(String(source.productionPhotoId));
+          return fresh ? { ...source, ...fresh, id: source.id, duration: fresh.duration || source.duration } : source;
         });
       }
-      skipAutoSaveRef.current = true;
-      projectIdRef.current = response.project.id;
-      setProjectId(response.project.id);
-      setProjectName(response.project.name || saved.name || '未命名视频工程');
-      setAspectRatio(response.project.aspectRatio || saved.aspectRatio || '16:9');
-      setSources(restoredSources);
-      setClips(saved.clips || (((saved.tracks || []).find((track) => track.id === 'V1') || {}).clips || []));
-      setAudioClips(saved.audioClips || (((saved.tracks || []).find((track) => track.id === 'A1') || {}).clips || []));
-      setCaptions(saved.captions || []);
-      setBrief((saved.ai && saved.ai.brief) || DEFAULT_BRIEF);
-      setTargetDuration(Number(saved.ai && saved.ai.targetDuration) || 45);
-      setEditStyle((saved.ai && saved.ai.style) || 'balanced');
-      setSourceProjects(restoredProductionProjects);
-      setSelectedProductionProjectIds(restoredProductionProjects.map(projectIdentity).filter(Boolean));
-      setSelectedClipId((saved.clips || [])[0] ? saved.clips[0].id : null);
-      setHistory([]); setFuture([]); setPlayhead(0);
-      setSavedAt(response.project.updatedAt || '');
-      setAutoSaveStatus('saved');
+      if (!isCurrent()) return;
+      restoreProject({ ...saved, serverProjectId: response.project.id, cloudVersion: response.project.version, conflict: '', name: response.project.name || saved.name,
+        aspectRatio: response.project.aspectRatio || saved.aspectRatio, updatedAt: response.project.updatedAt }, restoredSources, true);
       Toast.success('已载入云端剪辑工程');
     } catch (error) {
-      Toast.error(error.message || '载入工程失败');
-    } finally { setCloudBusy(false); }
-  }, []);
+      if (isCurrent()) Toast.error(error.message || '载入工程失败');
+    } finally { if (isCurrent()) setCloudBusy(false); }
+  }, [restoreProject, scopeHeaders, workSignal]);
+
+  const importLegacy = () => Modal.confirm({
+    title: '导入本机旧工程？', content: '旧版工程保存在这台电脑上。请确认这是你的工作，再将副本导入当前工作空间。',
+    okText: '确认导入', onOk: async () => {
+      const { draft } = readDraftSnapshot(LEGACY_PROJECT_KEY);
+      if (!Array.isArray(draft?.clips)) return Toast.info('没有可导入的旧工程');
+      const epoch = generation.current;
+      try {
+        if (draft.serverProjectId) await getVideoProject(draft.serverProjectId, scopeHeaders);
+        if (generation.current !== epoch) return;
+        restoreProject({ ...draft, serverProjectId: null, creationKey: null, conflict: '' }, null, false);
+        setLegacyAvailable(false);
+      } catch { if (generation.current === epoch) Toast.error('当前账号和工作空间无法确认旧工程的归属'); }
+    },
+  });
 
   const startRender = React.useCallback(async () => {
     if (!clips.length) return Toast.warning('时间线为空，无法导出');
     if (uploadingCount) return Toast.warning('素材仍在上传，请稍候');
-    const missing = sources.some((source) => clips.some((clip) => clip.sourceId === source.id) && !(source.assetId || source.productionPhotoId));
-    if (missing) return Toast.warning('时间线上有素材尚未上传，无法用 FFmpeg 导出');
+    if (hasUnrenderableClips) return Toast.warning('时间线上有素材尚未上传，无法用 FFmpeg 导出');
+    if (renderLimit) return Toast.warning(renderLimit);
+    const signal = workSignal();
     setCloudBusy(true);
     try {
-      let id = projectId;
-      if (!id) id = await saveProject();
-      else await saveProject();
-      if (!id) return;
-      const response = await startVideoRender(id, { aspectRatio, preset: 'veryfast', crf: 23 });
+      const receipt = await saveProject();
+      if (!receipt || signal.aborted) return;
+      const response = await startVideoRender(receipt.id, { expectedVersion: receipt.version, aspectRatio, preset: 'veryfast', crf: 23 }, scopeHeaders);
+      if (signal.aborted) return;
       setRenderJob(response.job);
       Toast.success('FFmpeg 导出任务已提交');
-    } catch (error) { Toast.error(error.message || '提交导出失败'); }
-    finally { setCloudBusy(false); }
-  }, [clips, sources, uploadingCount, projectId, saveProject, aspectRatio]);
+    } catch (error) {
+      if (signal.aborted) return;
+      if (error.status === 409 && error.message === 'VIDEO_PROJECT_CHANGED') setConflict('changed');
+      else Toast.error(error.message || '提交导出失败');
+    }
+    finally { if (!signal.aborted) setCloudBusy(false); }
+  }, [clips, hasUnrenderableClips, renderLimit, uploadingCount, saveProject, aspectRatio, scopeHeaders, workSignal]);
 
-  const analyzeAllSources = React.useCallback(async () => {
-    const candidates = sources.filter((source) => source.assetId && (!source.analysis || Number(source.analysis.version) < 2));
-    if (!candidates.length) return Toast.info('可分析的素材已经完成全程语义理解');
-    setAiBusy(true);
-    let completed = 0;
-    let failed = 0;
+  const cancelRender = async () => {
+    const signal = workSignal();
     try {
-      for (const source of candidates) {
-        setSources((items) => items.map((item) => item.id === source.id ? { ...item, analysisState: 'running', analysisError: '' } : item));
+      const response = await cancelVideoRender(renderJob.id, scopeHeaders);
+      const job = response.job || (await getVideoRender(renderJob.id, scopeHeaders)).job;
+      if (!signal.aborted) setRenderJob(current => current?.id === job.id ? job : current);
+    } catch (error) { if (!signal.aborted) Toast.error(error.message || '取消导出失败'); }
+  };
+
+  const analysisCandidates = React.useMemo(() => sources.filter(source =>
+    source.assetId && visualAnalysisStatus(source.analysis) !== 'done'), [sources]);
+  const analyzeAllSources = React.useCallback(async () => {
+    if (!analysisCandidates.length) return;
+    const signal = workSignal();
+    setAiBusy('analysis');
+    const counts = { done: 0, partial: 0, technical: 0, failed: 0 };
+    try {
+      for (const source of analysisCandidates) {
+        patchSource(source.id, { analysisState: 'running', analysisError: '' });
         try {
-          const response = await analyzeVideoAsset(source.assetId);
-          setSources((items) => items.map((item) => item.id === source.id ? { ...item, analysis: response.analysis, analysisState: 'done', analysisError: '' } : item));
-          completed += 1;
+          const { analysis } = await analyzeVideoAsset(source.assetId, { headers: scopeHeaders, signal });
+          if (signal.aborted) return;
+          const status = visualAnalysisStatus(analysis);
+          if (status === 'unknown') throw new Error('未收到画面识别结果');
+          counts[status]++;
+          patchSource(source.id, { analysis, analysisState: '', analysisError: '' });
         } catch (error) {
-          failed += 1;
-          setSources((items) => items.map((item) => item.id === source.id ? { ...item, analysisState: 'failed', analysisError: error.message || '全程分析失败' } : item));
+          if (signal.aborted) return;
+          counts.failed++;
+          patchSource(source.id, { analysisState: 'failed', analysisError: error.message || '素材分析失败' });
         }
       }
-      if (completed) Toast.success(`已完成 ${completed} 个素材的全程语义理解${failed ? `，${failed} 个待重试` : ''}`);
-      else Toast.error('素材全程语义理解失败，请稍后重试');
-    } catch (error) { Toast.error(error.message || '素材分析失败'); }
-    finally { setAiBusy(false); }
-  }, [sources]);
+      const labels = { done: '画面识别完成', partial: '部分识别', technical: '仅技术分段', failed: '分析失败' };
+      const message = Object.entries(counts).filter(([, count]) => count).map(([status, count]) => labels[status] + ' ' + count + ' 个').join('，');
+      if (counts.done === analysisCandidates.length) Toast.success(message);
+      else Toast.warning(message);
+    } finally { if (!signal.aborted) setAiBusy(false); }
+  }, [analysisCandidates, scopeHeaders, workSignal, patchSource]);
 
   const exportEditDecisionList = React.useCallback(() => {
-    const payload = serializableProject({
-      name: projectName,
-      aspectRatio,
-      sources,
-      clips,
-      audioClips,
-      captions,
-      productionProjects: sourceProjects,
-      ai: { brief, targetDuration, style: editStyle },
-    });
-    payload.duration = projectDuration(clips);
-    payload.clips = buildOffsets(clips).map((item, order) => ({ ...item.clip, order, timelineStart: item.start, timelineEnd: item.end }));
+    const payload = { ...draft };
+    payload.duration = duration;
+    payload.clips = offsets.map((item, order) => ({ ...item.clip, order, timelineStart: item.start, timelineEnd: item.end }));
     const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
-    const url = URL.createObjectURL(blob);
-    const anchor = document.createElement('a');
-    anchor.href = url;
-    anchor.download = `${projectName || 'video-project'}-edit-list.json`;
-    anchor.click();
-    setTimeout(() => URL.revokeObjectURL(url), 1000);
-  }, [projectName, aspectRatio, sources, clips, audioClips, captions, sourceProjects, brief, targetDuration, editStyle]);
+    downloadBlob(blob, `${projectName || 'video-project'}-edit-list.json`);
+  }, [draft, duration, offsets, projectName]);
+
+  const applyCut = React.useCallback(result => {
+    pushHistory();
+    setClips(result.clips);
+    setCaptions(Array.isArray(result.plan.captions) ? result.plan.captions : []);
+    setSelectedClipId(result.clips[0].id);
+    setPlayhead(0); setIsPlaying(false);
+    setAiResult({ ...result, pending: false });
+    Toast.success(result.provider === 'model' ? '大模型粗剪已应用到时间线' : '本地智能粗剪已应用到时间线');
+  }, [pushHistory]);
 
   const applyAiRoughCut = React.useCallback(async (available, projectContexts = []) => {
     if (!available.length) return Toast.warning('所选素材没有可读取时长的视频');
-    setAiBusy(true);
+    const signal = workSignal();
+    const original = latestDraft.current;
+    setAiBusy('rough-cut');
     try {
+      const prepared = prepareRoughCutSources(available, brief);
       const response = await requestRoughCut({
         projects: projectContexts.map((project) => ({
           id: projectIdentity(project),
           name: projectLabel(project),
           description: project.description || '',
           eventDate: project.eventDate || project.createdAt || '',
-          tags: normalizeTags(project.tags),
+          tags: readPhotoTags(project.tags),
         })),
-        sources: available.map((source) => ({
-          id: source.id,
-          name: source.name,
-          duration: source.duration,
-          tags: source.tags || [],
-          description: source.description || '',
-          analysis: source.analysis || null,
-          projectId: source.productionProjectId || '',
-          projectName: source.productionProjectName || '',
-          timelineSectionName: source.timelineSectionName || '',
-          photographerName: source.photographerName || '',
-          createdAt: source.createdAt || '',
-          aiScore: source.aiScore,
-          aiQuality: source.aiQuality,
-        })),
+        sources: prepared.sources,
         brief,
         targetDuration: Number(targetDuration) || 45,
         style: editStyle,
         aspectRatio,
-      });
+      }, { headers: scopeHeaders, signal });
+      if (signal.aborted) return false;
       const plan = response && response.plan;
       if (!plan || !Array.isArray(plan.clips)) throw new Error('粗剪方案格式不正确');
       const nextClips = plan.clips.map((item, index) => ({
@@ -1093,79 +1150,69 @@ function VideoEditor() {
         reason: item.reason || '',
       })).filter((clip) => clip.outPoint > clip.inPoint && available.some((source) => source.id === clip.sourceId));
       if (!nextClips.length) throw new Error('模型没有生成可用片段');
-      pushHistory();
-      setClips(nextClips);
-      setCaptions(Array.isArray(plan.captions) ? plan.captions : []);
-      setSelectedClipId(nextClips[0].id);
-      setPlayhead(0);
-      setAiResult({ ...response, plan });
-      Toast.success(response.provider === 'model' ? '大模型粗剪已应用到时间线' : '本地智能粗剪已应用到时间线');
+      const result = { ...response, plan, clips: nextClips, considered: prepared.sources.length, available: prepared.eligibleCount };
+      const latest = latestDraft.current;
+      if (latest.clips !== original.clips || latest.captions !== original.captions || latest.audioClips !== original.audioClips) {
+        setAiResult({ ...result, pending: true });
+        Toast.info('粗剪方案已生成，时间线上有随后编辑的内容');
+      } else applyCut(result);
       return true;
     } catch (error) {
-      Toast.error(error.message || '生成粗剪失败');
+      if (!signal.aborted) Toast.error(error.message || '生成粗剪失败');
       return false;
     } finally {
-      setAiBusy(false);
+      if (!signal.aborted) setAiBusy(false);
     }
-  }, [brief, targetDuration, editStyle, aspectRatio, pushHistory]);
+  }, [scopeHeaders, workSignal, brief, targetDuration, editStyle, aspectRatio, applyCut]);
 
   const runAiRoughCut = React.useCallback(async () => {
     const available = sources.filter((source) => source.duration > 0);
-    if (!available.length) return Toast.warning('请先导入视频素材或选择生产项目');
+    if (!available.length) return Toast.warning('请先导入视频素材或选择相册');
     return applyAiRoughCut(available, sourceProjects);
   }, [sources, sourceProjects, applyAiRoughCut]);
 
   const importSelectedProductionProjects = React.useCallback(async (arrangeWithAi = true) => {
-    const selectedProjects = productionProjects.filter((project) => selectedProductionProjectIds.includes(projectIdentity(project)));
-    if (!selectedProjects.length) return Toast.warning('请至少选择一个生产项目');
+    if (!selectedProjects.length) return Toast.warning('请至少选择一个相册');
+    const signal = workSignal();
     setProjectImportBusy(true);
     try {
-      const results = await Promise.allSettled(selectedProjects.map(async (project) => ({
-        project,
-        media: await listProductionProjectMedia(projectIdentity(project)),
-      })));
-      const successful = results.filter((entry) => entry.status === 'fulfilled').map((entry) => entry.value);
-      if (!successful.length) throw new Error('无法读取所选项目素材');
-      const projectsWithVideos = successful.map(({ project, media }) => ({
-        project,
-        videos: media.filter(isProductionVideo),
-      })).filter((entry) => entry.videos.length);
-      const normalized = projectsWithVideos.flatMap(({ project, videos }) => (
-        videos.map((item) => normalizeProductionVideo(item, project)).filter((source) => source.url)
-      ));
-      if (!normalized.length) throw new Error('所选项目中没有可播放的视频');
-      const hydrated = await Promise.all(normalized.map(hydrateRemoteVideoMetadata));
-      const combinedSources = sources.slice();
-      hydrated.forEach((source) => {
-        const existingIndex = combinedSources.findIndex((item) => item.id === source.id);
-        if (existingIndex >= 0) combinedSources[existingIndex] = { ...combinedSources[existingIndex], ...source };
-        else combinedSources.push(source);
-      });
-      const videoProjects = projectsWithVideos.map((entry) => entry.project);
+      const results = await readVideoAlbums(selectedProjects, scopeHeaders, signal);
+      if (signal.aborted) return;
+      const failures = results.filter(entry => entry.error);
+      const albums = results.filter(entry => entry.videos?.some(video => video.url));
+      const normalized = albums.flatMap(({ videos }) => videos.filter(video => video.url));
+      if (!normalized.length) throw new Error(failures[0]?.error.message || '所选相册中没有可播放的视频');
+      const hydrated = await mapConcurrent(normalized, 4, source => hydrateRemoteVideoMetadata(source, signal), signal);
+      if (signal.aborted) return;
+      const merged = new Map(sourcesRef.current.map(source => [source.id, source]));
+      for (const source of hydrated) merged.set(source.id, { ...merged.get(source.id), ...source });
+      const combinedSources = [...merged.values()];
+      const videoProjects = albums.map(entry => entry.project);
       const nextSourceProjects = Array.from(new Map([...sourceProjects, ...videoProjects].map((project) => [projectIdentity(project), project])).values());
       setSources(combinedSources);
       setSourceProjects(nextSourceProjects);
       setSelectedSourceId(hydrated[0].id);
       setProjectPickerOpen(false);
-      if (projectName === '未命名视频工程') setProjectName(`${videoProjects.map(projectLabel).join(' + ')} · AI 粗剪`);
+      if (projectName === '未命名视频工程') setProjectName(current => current === '未命名视频工程' ? videoProjects.map(projectLabel).join(' + ') : current);
       const readable = hydrated.filter((source) => source.duration > 0);
-      const failedCount = results.length - successful.length;
-      Toast.success(`已从 ${videoProjects.length} 个项目载入 ${hydrated.length} 个视频${failedCount ? `，${failedCount} 个项目读取失败` : ''}`);
+      const failedCount = failures.length;
+      Toast.success(`已从 ${videoProjects.length} 个相册载入 ${hydrated.length} 个视频${failedCount ? `，${failedCount} 个相册读取失败` : ''}`);
       if (arrangeWithAi) {
         const localSources = combinedSources.filter((source) => source.origin !== 'production' && source.duration > 0);
         await applyAiRoughCut([...localSources, ...readable], videoProjects);
       }
     } catch (error) {
-      Toast.error(error.message || '项目视频载入失败');
+      if (!signal.aborted) Toast.error(error.message || '相册视频载入失败');
     } finally {
-      setProjectImportBusy(false);
+      if (!signal.aborted) setProjectImportBusy(false);
     }
-  }, [productionProjects, selectedProductionProjectIds, sources, sourceProjects, projectName, applyAiRoughCut]);
+  }, [selectedProjects, workSignal, sourceProjects, projectName, applyAiRoughCut, scopeHeaders]);
 
   const timelineWidth = Math.max(900, (duration * zoom) + 90);
   const playheadLeft = duration > 0 ? playhead * zoom : 0;
   const aspectStyle = aspectRatio === '9:16' ? '9 / 16' : aspectRatio === '1:1' ? '1 / 1' : aspectRatio === '4:3' ? '4 / 3' : '16 / 9';
-  const saveStatusText = uploadingCount > 0
+  const saveStatusText = autoSaveStatus === 'unsaved' ? '工程尚未保存，请保留此页并重试'
+    : autoSaveStatus === 'local' ? '本机草稿，可保存到服务端' : uploadingCount > 0
     ? `素材上传中，完成后自动保存（${uploadingCount}）`
     : autoSaveStatus === 'pending'
       ? '有修改，等待自动保存…'
@@ -1188,6 +1235,8 @@ function VideoEditor() {
           </div>
         </div>
         <div className="ve-top-actions">
+          {legacyAvailable && !projectId && !clips.length && !sources.length && !captions.length && !audioClips.length && projectName === '未命名视频工程'
+            && <button type="button" onClick={importLegacy}>导入本机旧工程</button>}
           <button type="button" onClick={newProject}>新建工程</button>
           <select className="ve-project-select" value={projectId || ''} onChange={(event) => loadProject(event.target.value)} aria-label="载入云端工程">
             <option value="">当前工程</option>
@@ -1195,21 +1244,37 @@ function VideoEditor() {
           </select>
           <button type="button" onClick={undo} disabled={!history.length} title="撤销">↶</button>
           <button type="button" onClick={redo} disabled={!future.length} title="重做">↷</button>
-          <button type="button" onClick={() => saveProject()} disabled={cloudBusy}>{cloudBusy ? '处理中…' : '立即保存'}</button>
+          <button type="button" onClick={() => saveProject({ asCopy: Boolean(conflict) })} disabled={cloudBusy}>{cloudBusy ? '处理中…' : conflict ? '另存为新工程' : '立即保存'}</button>
           <button type="button" onClick={exportEditDecisionList}>导出剪辑单</button>
-          <button type="button" className="is-export" onClick={startRender} disabled={cloudBusy || !clips.length || uploadingCount > 0 || hasUnrenderableClips} title={hasUnrenderableClips ? '时间线上仍有未同步素材' : '使用本地 FFmpeg 渲染 MP4'}>FFmpeg 导出</button>
-          <button type="button" className="is-primary" onClick={runAiRoughCut} disabled={aiBusy || !sources.length}>
-            {aiBusy ? 'AI 正在编排…' : 'AI 自动粗剪'}
+          <button type="button" className="is-export" onClick={startRender} disabled={cloudBusy || Boolean(conflict) || !clips.length || uploadingCount > 0 || hasUnrenderableClips || Boolean(renderLimit)} title={renderLimit || (hasUnrenderableClips ? '时间线上仍有未同步素材' : '使用本地 FFmpeg 渲染 MP4')}>FFmpeg 导出</button>
+          <button type="button" className="is-primary" onClick={runAiRoughCut} disabled={aiBusy || projectImportBusy || !sources.length}>
+            {aiBusy === 'rough-cut' ? 'AI 正在编排…' : 'AI 自动粗剪'}
           </button>
         </div>
       </header>
 
+      {transcriptSource && <VideoTranscriptCut source={transcriptSource} onClose={() => setTranscriptId(null)}
+        onInsert={cue => {
+          addSourceToTimeline(transcriptSource, undefined, cue);
+          setTranscriptId(null); setPlayhead(duration); setIsPlaying(false);
+          Toast.success('已将选中的原话加入时间线');
+        }} />}
+      {trackEdit && <VideoTrackEditor {...trackEdit} duration={duration} onClose={() => setTrackEdit(null)}
+        onApply={changeTrackItem} onRemove={() => changeTrackItem(null)} />}
+      {renderLimit && <p role="status" className="ve-limit-notice">{renderLimit}</p>}
+      {conflict && <div className="ve-save-conflict" role="alert">
+        <span>{conflict === 'missing' ? '云端工程已删除或不可用。' : '另一位编辑已保存了新版本。'}当前剪辑可以另存为新工程。</span>
+        {conflict === 'changed' && <button type="button" disabled={cloudBusy} onClick={() => Modal.confirm({
+          title: '重新载入云端版本？', content: '当前剪辑会被云端版本替换。如需保留两份，可先另存为新工程。',
+          okText: '重新载入', onOk: () => loadProject(projectIdRef.current),
+        })}>查看云端版本</button>}
+      </div>}
       <div className="ve-body">
         <aside className="ve-media-panel">
           <div className="ve-panel-head">
             <div><strong>媒体</strong><span>{sources.length} 个素材{uploadingCount ? ` · 上传中 ${uploadingCount}` : ''}</span></div>
             <span className="ve-panel-actions">
-              <button type="button" className={projectPickerOpen ? 'is-active' : ''} onClick={() => setProjectPickerOpen((open) => !open)}>＋ 项目</button>
+              <button type="button" className={projectPickerOpen ? 'is-active' : ''} onClick={() => setProjectPickerOpen((open) => !open)}>＋ 相册</button>
               <button type="button" onClick={() => fileInputRef.current && fileInputRef.current.click()}>＋ 本地</button>
             </span>
             <input ref={fileInputRef} type="file" accept="video/*,.mp4,.mov,.m4v,.webm" multiple hidden onChange={(event) => { importFiles(event.target.files); event.target.value = ''; }} />
@@ -1217,29 +1282,35 @@ function VideoEditor() {
           {projectPickerOpen ? (
             <section className="ve-project-picker">
               <div className="ve-project-picker-title">
-                <div><strong>选择生产项目</strong><small>只读取项目中的视频，不修改生产数据</small></div>
-                <button type="button" onClick={loadProductionProjectOptions} disabled={productionProjectsBusy}>↻</button>
+                <div><strong>选择相册</strong><small>可从多个相册选取视频</small></div>
+                <button type="button" aria-label="刷新相册" onClick={albumPages.refresh} disabled={albumPages.busy}>↻</button>
               </div>
-              <input className="ve-project-search" value={projectSearch} onChange={(event) => setProjectSearch(event.target.value)} placeholder="搜索项目名称或标签" />
+              <input className="ve-project-search" value={projectSearch} onChange={(event) => setProjectSearch(event.target.value)} placeholder="搜索相册名称或标签" />
               <div className="ve-project-options">
-                {productionProjectsBusy ? <p>正在读取生产项目…</p> : null}
-                {productionProjectsError ? <p className="is-error">{productionProjectsError}</p> : null}
-                {!productionProjectsBusy && !productionProjectsError && !visibleProductionProjects.length ? <p>没有匹配的项目</p> : null}
-                {visibleProductionProjects.map((project) => {
+                {albumPages.busy ? <p>正在读取相册…</p> : null}
+                {albumPages.error && <p className="is-error">{albumPages.error} <button type="button" onClick={albumPages.loadNext}>重试</button></p>}
+                {!albumPages.busy && !albumPages.error && !albumPages.items.length ? <p>没有匹配的相册</p> : null}
+                {albumPages.items.map((project) => {
                   const id = projectIdentity(project);
-                  const checked = selectedProductionProjectIds.includes(id);
+                  const checked = selectedProjects.some(item => projectIdentity(item) === id);
                   return (
                     <label key={id} className={checked ? 'is-selected' : ''}>
-                      <input type="checkbox" checked={checked} onChange={() => setSelectedProductionProjectIds((ids) => checked ? ids.filter((item) => item !== id) : [...ids, id])} />
-                      <span><strong>{projectLabel(project)}</strong><small>{project.eventDate || project.createdAt || '生产项目'}{project.photoCount != null ? ` · ${project.photoCount} 个媒体` : ''}</small></span>
+                      <input type="checkbox" checked={checked} onChange={() => checked ? removeSelectedAlbum(id) : setSelectedProjects(items => [...items, project])} />
+                      <span><strong>{projectLabel(project)}</strong><small>{project.eventDate || project.createdAt || '相册'}{project.photoCount != null ? ` · ${project.photoCount} 项素材` : ''}</small></span>
                     </label>
                   );
                 })}
+                {albumPages.hasMore && !albumPages.error && <button type="button" disabled={albumPages.busy} onClick={albumPages.loadNext}>加载更多相册</button>}
               </div>
+              {selectedProjects.length > 0 && <div className="ve-selected-albums" role="group" aria-label="已选相册">
+                {selectedProjects.map(project => <button type="button" key={projectIdentity(project)}
+                  aria-label={'移除 ' + projectLabel(project)} title={'移除 ' + projectLabel(project)}
+                  onClick={() => removeSelectedAlbum(projectIdentity(project))}><span>{projectLabel(project)}</span><b aria-hidden="true">×</b></button>)}
+              </div>}
               <div className="ve-project-picker-actions">
-                <span>已选 {selectedProductionProjectIds.length} 个项目</span>
-                <button type="button" onClick={() => importSelectedProductionProjects(false)} disabled={projectImportBusy || !selectedProductionProjectIds.length}>仅载入</button>
-                <button type="button" className="is-primary" onClick={() => importSelectedProductionProjects(true)} disabled={projectImportBusy || !selectedProductionProjectIds.length}>{projectImportBusy ? '载入中…' : '载入并 AI 编排'}</button>
+                <span>已选 {selectedProjects.length} 个相册</span>
+                <button type="button" onClick={() => importSelectedProductionProjects(false)} disabled={projectImportBusy || aiBusy || !selectedProjects.length}>仅载入</button>
+                <button type="button" className="is-primary" onClick={() => importSelectedProductionProjects(true)} disabled={projectImportBusy || aiBusy || !selectedProjects.length}>{projectImportBusy ? '载入中…' : '载入并 AI 编排'}</button>
               </div>
             </section>
           ) : null}
@@ -1247,12 +1318,12 @@ function VideoEditor() {
             {!sources.length ? (
               <button className="ve-empty-import" type="button" onClick={() => setProjectPickerOpen(true)}>
                 <span className="ve-empty-icon">＋</span>
-                <strong>选择项目或导入本地视频</strong>
-                <small>可多选生产项目交给 AI 编排；本地仍支持 MP4、MOV、WebM</small>
+                <strong>选择相册或导入本地视频</strong>
+                <small>支持 MP4、MOV 和 WebM</small>
               </button>
             ) : sources.map((source) => (
+              <React.Fragment key={source.id}>
               <button
-                key={source.id}
                 data-source-id={source.id}
                 className={`ve-media-card${source.offline ? ' is-offline' : ''}${selectedSourceId === source.id ? ' is-selected' : ''}${draggedSourceId === source.id ? ' is-dragging' : ''}`}
                 type="button"
@@ -1271,15 +1342,22 @@ function VideoEditor() {
                 title={source.offline || !source.duration ? '素材当前不可用' : '单击选择，双击或拖到 V1 加入时间线'}
               >
                 <span className="ve-media-thumb">
-                  {source.url ? <video src={source.url} muted preload="metadata" /> : <span>VIDEO</span>}
+                  {source.thumbUrl ? <img src={source.thumbUrl} alt="" loading="lazy" /> : source.url ? <video src={source.url} muted preload={source.origin === 'production' ? 'none' : 'metadata'} /> : <span>VIDEO</span>}
                   <i>{formatTime(source.duration)}</i>
                 </span>
                 <span className="ve-media-meta">
                   <strong>{source.name}</strong>
-                  {source.origin === 'production' ? <em>生产项目 · {source.productionProjectName}</em> : <em>本地上传</em>}
-                  <small>{source.offline ? '素材离线' : source.analysisState === 'running' ? '正在理解全片时间线…' : source.analysisState === 'failed' ? (source.analysisError || '全程分析失败') : source.analysis ? `${source.width || '-'}×${source.height || '-'} · ${source.analysis.coverage ? `全片 ${source.analysis.coverage.segmentCount || 0} 段 · ` : ''}${source.analysis.summary}` : '双击添加'}</small>
+                  {source.origin === 'production' ? <em>相册 · {source.productionProjectName}</em> : <em>本地上传</em>}
+                  <small>{source.offline ? '素材离线' : aiBusy === 'analysis' && source.analysisState === 'running' ? '正在理解全片时间线…' : source.analysisState === 'failed' ? (source.analysisError || '全程分析失败') : source.analysis ? videoAnalysisLabel(source.analysis) : '双击添加'}</small>
                 </span>
               </button>
+              {getVideoTranscript(source.analysis)?.segments?.length > 0 && <button type="button" className="ve-transcript-open"
+                aria-label={'从「' + source.name + '」按原话选段'} onClick={() => { setTranscriptId(source.id); setIsPlaying(false); }}>按原话选段</button>}
+              {['unconfirmed', 'checking'].includes(source.uploadPhase) && source.pendingUploadSession &&
+                <button type="button" className="ve-check-upload" aria-label={'核对上传 ' + source.name}
+                  disabled={source.uploadPhase === 'checking'} onClick={() => checkUpload(source)}>
+                  {source.uploadPhase === 'checking' ? '正在核对上传…' : '核对上传'}</button>}
+              </React.Fragment>
             ))}
           </div>
         </aside>
@@ -1306,12 +1384,21 @@ function VideoEditor() {
                   <small>{activeSource && activeSource.offline ? '重新导入同名文件即可恢复' : '导入素材并添加到时间线后开始剪辑'}</small>
                 </div>
               )}
+              {isPlaying && audioClips.map((clip, index) => {
+                const start = Number(clip.timelineStart) || 0;
+                if (playhead < start || playhead >= start + Number(clip.outPoint) - Number(clip.inPoint)) return null;
+                const source = sources.find(item => item.id === clip.sourceId);
+                return source?.url ? <BackgroundAudio key={clip.id || index} clip={clip} source={source} playhead={playhead} /> : null;
+              })}
               {currentCaption ? <div className="ve-preview-caption">{currentCaption.text}</div> : null}
               {!activeIsBlank ? <div className="ve-preview-safe" /> : null}
             </div>
             <div className="ve-transport">
               <button type="button" onClick={() => seekTo(0)} aria-label="回到开头">|◀</button>
-              <button type="button" className="is-play" onClick={() => setIsPlaying((value) => !value)} disabled={!clips.length}>{isPlaying ? '❚❚' : '▶'}</button>
+              <button type="button" className="is-play" aria-label={isPlaying ? '暂停' : '播放'} onClick={() => {
+                if (!isPlaying && playhead >= duration) seekTo(0);
+                setIsPlaying(value => !value);
+              }} disabled={!clips.length}>{isPlaying ? '❚❚' : '▶'}</button>
               <button type="button" onClick={() => seekTo(duration)} aria-label="到结尾">▶|</button>
               <span className="ve-timecode">{formatTime(playhead, true)} <i>/</i> {formatTime(duration, true)}</span>
               <div className="ve-aspect-switch">
@@ -1425,17 +1512,18 @@ function VideoEditor() {
                 </div>
                 <div className="ve-track-label is-audio">A1 <small>背景音频</small></div>
                 <div className="ve-audio-track">
-                  {audioClips.map((audio) => {
+                  {audioClips.map((audio, index) => {
                     const source = sources.find((entry) => entry.id === audio.sourceId);
                     const audioDuration = Math.max(0.1, Number(audio.outPoint) - Number(audio.inPoint));
-                    return <button key={audio.id} type="button" style={{ left: Number(audio.timelineStart || 0) * zoom, width: Math.max(80, audioDuration * zoom) }} onClick={() => { pushHistory(); setAudioClips((items) => items.filter((item) => item.id !== audio.id)); }} title="点击删除音频片段">♫ {source ? source.name : '音频'} · {Math.round((audio.volume || 0.35) * 100)}%</button>;
+                    return <button key={audio.id || index} type="button" style={{ left: Number(audio.timelineStart || 0) * zoom, width: Math.max(1, audioDuration * zoom) }} onClick={event => openTrackEditor(event, 'audio', audio)} title={'编辑背景音频「' + (source?.name || '音频') + '」'}>♫ {source ? source.name : '音频'} · {Math.round((audio.volume ?? 0.35) * 100)}%</button>;
                   })}
                 </div>
                 <div className="ve-track-label is-caption">T1 <small>字幕</small></div>
                 <div className="ve-caption-track">
-                  {captions.map((caption, index) => (
-                    <button type="button" key={caption.id || `${caption.at}-${index}`} style={{ left: Number(caption.at || 0) * zoom, width: Math.max(72, String(caption.text || '').length * 10) }} onClick={() => { pushHistory(); setCaptions((items) => items.filter((_, itemIndex) => itemIndex !== index)); }} title="点击删除字幕">{caption.text}</button>
-                  ))}
+                  {captions.map((caption, index) => {
+                    const { start, end } = captionRange(caption, duration);
+                    return <button type="button" key={caption.id || index} style={{ left: start * zoom, width: Math.max(1, (end - start) * zoom) }} onClick={event => openTrackEditor(event, 'caption', caption)} title={'编辑字幕「' + caption.text + '」'}>{caption.text}</button>;
+                  })}
                 </div>
                 <div className="ve-playhead" style={{ left: playheadLeft }}><i /></div>
               </div>
@@ -1446,8 +1534,8 @@ function VideoEditor() {
         <aside className="ve-inspector">
           <section className="ve-ai-card">
             <div className="ve-ai-title"><span>✦</span><div><strong>AI 导演</strong><small>自动编排与粗剪</small></div></div>
-            {sourceProjects.length ? <div className="ve-ai-project-context"><span>项目上下文</span><strong>{sourceProjects.map(projectLabel).join('、')}</strong><small>AI 会结合项目名称、时间、标签和视频元数据进行跨项目编排</small></div> : null}
-            <button type="button" className="ve-analysis-run" onClick={analyzeAllSources} disabled={aiBusy || !sources.some((source) => source.assetId)}>{aiBusy ? '正在理解全片…' : '全程语义理解'}</button>
+            {sourceProjects.length ? <div className="ve-ai-project-context"><span>素材相册</span><strong>{sourceProjects.map(projectLabel).join('、')}</strong><small>AI 编排会使用相册名称、时间和标签</small></div> : null}
+            <button type="button" className="ve-analysis-run" onClick={analyzeAllSources} disabled={aiBusy || projectImportBusy || !analysisCandidates.length}>{aiBusy === 'analysis' ? '正在分析素材…' : analysisCandidates.length ? `分析 ${analysisCandidates.length} 个素材` : '分析视频素材'}</button>
             <div className="ve-caption-entry"><input value={captionDraft} onChange={(event) => setCaptionDraft(event.target.value)} placeholder={`在 ${formatTime(playhead)} 添加字幕`} /><button type="button" onClick={addCaptionAtPlayhead}>＋ 字幕</button></div>
             <label>剪辑目标<textarea rows="5" value={brief} onChange={(event) => setBrief(event.target.value)} /></label>
             <div className="ve-field-row">
@@ -1456,11 +1544,17 @@ function VideoEditor() {
             <div className="ve-style-grid">
               {STYLE_OPTIONS.map((option) => <button key={option.key} type="button" className={editStyle === option.key ? 'is-active' : ''} onClick={() => setEditStyle(option.key)}>{option.label}</button>)}
             </div>
-            <button type="button" className="ve-ai-run" onClick={runAiRoughCut} disabled={aiBusy || !sources.length}>{aiBusy ? '正在分析素材与编排…' : '生成并应用粗剪'}</button>
+            <button type="button" className="ve-ai-run" onClick={runAiRoughCut} disabled={aiBusy || projectImportBusy || !sources.length}>{aiBusy === 'rough-cut' ? '正在编排…' : '生成并应用粗剪'}</button>
             {aiResult ? (
               <div className="ve-ai-result">
                 <strong>{aiResult.plan.title}</strong>
-                <p>{aiResult.plan.summary || '粗剪方案已写入时间线。'}</p>
+                <p>参与编排的素材 {aiResult.considered}/{aiResult.available} 段，采用了 {new Set(aiResult.clips.map(clip => clip.sourceId)).size} 段。</p>
+                {aiResult.plan.summary && <p>{aiResult.plan.summary}</p>}
+                {aiResult.pending && <>
+                  <p>应用后将替换当前视频片段和字幕，可撤销。</p>
+                  <div className="ve-proposal-actions"><button type="button" onClick={() => applyCut(aiResult)}>应用这份粗剪</button>
+                    <button type="button" onClick={() => setAiResult(null)}>保留当前剪辑</button></div>
+                </>}
                 <span>{aiResult.provider === 'model' ? `模型：${aiResult.model}` : '本地智能兜底'} · {aiResult.plan.clips.length} 个片段</span>
               </div>
             ) : null}
@@ -1495,7 +1589,7 @@ function VideoEditor() {
             <progress max="100" value={renderJob.progress || 0} />
             <small>{renderJob.progress || 0}% · {renderJob.status}</small>
             {renderJob.outputUrl ? <a href={renderJob.outputUrl} download>下载 MP4</a> : null}
-            {['queued', 'running'].includes(renderJob.status) ? <button type="button" onClick={async () => { await cancelVideoRender(renderJob.id); setRenderJob({ ...renderJob, status: 'canceled', stage: '已取消' }); }}>取消导出</button> : null}
+            {['queued', 'running'].includes(renderJob.status) ? <button type="button" onClick={cancelRender}>取消导出</button> : null}
             {renderJob.error ? <p>{renderJob.error}</p> : null}
           </section> : null}
         </aside>

@@ -21,7 +21,9 @@ const { pool: applicationPool } = require('../db');
 const { readConfig, consumerAllowed, selectRequest, automaticTags, deliveryTags, DELIVERY_PATH,
   PUBLIC_IMAGE_PATH, ORIGINAL_MODE } = require('../lib/college_window_policy');
 
-const photoPath = id => 'uploads/college-window-test/' + id + '.png';
+const photoStem = id => 'abcddcba-0000-4000-8000-' + String(id).padStart(12, '0');
+const photoPath = id => 'uploads/college-window-test/' + photoStem(id) + (id === 1 ? '.PNG' : '.png');
+const thumbPath = id => 'uploads/college-window-test/thumbs/thumb_' + photoStem(id) + '.jpg';
 const legacyId = 'aabaa099-0000-0000-0000-000000000000';
 const legacyKey = 'integrations/college-window/' + legacyId + '.jpg';
 const folderState = { groups: [
@@ -114,6 +116,9 @@ async function verify(db, legacyBytes) {
   const input = await sharp({ create: { width: 180, height: 120, channels: 3, background: '#317d6b' } })
     .withMetadata({ exif: { IFD0: { Artist: 'Private test metadata' } } }).png().toBuffer();
   const objects = new Map(fixture.map(([id]) => [photoPath(id), input]));
+  const small = await sharp(input).resize(36).jpeg().toBuffer();
+  objects.set(thumbPath(1), small);
+  await db.query('UPDATE photos SET thumb_url = ? WHERE id = 1', [thumbPath(1)]);
   let dispatchAllowed = true;
   let renderedReads = 0, signedReads = 0;
   const store = {
@@ -129,7 +134,7 @@ async function verify(db, legacyBytes) {
     signedGetUrl: async (key, options) => {
       assert.ok(objects.has(key), 'Only existing fixture originals may be signed');
       assert.equal(options.expires, 60);
-      assert.equal(options.contentType, 'image/png');
+      assert.equal(options.contentType, key === thumbPath(1) ? 'image/jpeg' : 'image/png');
       assert.equal(options.cacheControl, 'private, no-store');
       signedReads++;
       const query = new URLSearchParams({ key, ...(options.downloadName ? { filename: options.downloadName } : {}) });
@@ -142,7 +147,7 @@ async function verify(db, legacyBytes) {
     const bytes = objects.get(req.query.key);
     if (!bytes) return res.sendStatus(404);
     if (req.query.filename) res.attachment(req.query.filename);
-    res.type('png').send(bytes);
+    res.type(req.query.key === thumbPath(1) ? 'jpeg' : 'png').send(bytes);
   });
   const runner = createCoordinator({ db, intervalMs: 100, maxActive: 1, canDispatch: () => dispatchAllowed,
     onLost: error => { throw error; } });
@@ -252,7 +257,12 @@ async function verify(db, legacyBytes) {
 
     await call('/manage/candidates/1/preview', 404, { user: 8 });
     const one = await preview(1);
+    await db.query("UPDATE photos SET description = '', detailed_description = '历史机器长描述' WHERE id = 9");
+    assert.equal((await preview(9)).description, '历史机器长描述');
+    await db.query("UPDATE photos SET description_source = 'editor' WHERE id = 9");
     const cropped = await preview(9);
+    assert.equal(cropped.description, null, 'An editor-cleared caption stays empty in publication review');
+    assert.equal((await station(7, [9])).photos[0].description, null);
     assert.deepEqual(one.peopleNames, ['已确认姓名']);
     assert.match(cropped.imageUrl, /[?&]original=1/);
     assert.ok(!cropped.jpeg);
@@ -264,6 +274,8 @@ async function verify(db, legacyBytes) {
     await publish([one], 409);
     const reviewed = await preview(1);
     const releases = (await publish([reviewed, cropped])).photos;
+    const publishedCropped = releases.find(photo => photo.photoId === 9);
+    assert.equal((await list()).photos.find(photo => photo.id === publishedCropped.id).description, null);
     const first = releases.find(photo => photo.photoId === 1);
     assert.equal(renderedReads, 1);
     assert.equal(signedReads, 0, 'Do not contact the storage signer while publishing');
@@ -288,6 +300,16 @@ async function verify(db, legacyBytes) {
     assert.ok((await sharp(originalBytes).metadata()).exif);
     const { photos } = await list();
     const firstPhoto = photos.find(photo => photo.id === first.id);
+    assert.equal(firstPhoto.thumbnailPath, first.publicImagePath + '?size=thumbnail');
+    const thumb = await call(firstPhoto.thumbnailPath, 302);
+    const smallFile = await fetch(thumb.headers.get('location'));
+    assert.equal(smallFile.headers.get('content-type'), 'image/jpeg');
+    assert.deepEqual(Buffer.from(await smallFile.arrayBuffer()), small);
+    const download = await call(firstPhoto.thumbnailPath + '&download=1', 302);
+    assert.deepEqual(Buffer.from(await (await fetch(download.headers.get('location'))).arrayBuffer()), input);
+    await db.query('UPDATE photos SET thumb_url = ? WHERE id = 1', [thumbPath(7)]);
+    await call(firstPhoto.thumbnailPath, 404);
+    await db.query('UPDATE photos SET thumb_url = ? WHERE id = 1', [thumbPath(1)]);
     assert.equal(firstPhoto.description, '更新后的校园活动');
     assert.equal(firstPhoto.albumName, '校园影像 / 2026 / 迎新 / 报到 / 上午 / 校园活动');
     assert.deepEqual(firstPhoto.tags, ['全景', '校园建筑']);
@@ -311,6 +333,7 @@ async function verify(db, legacyBytes) {
     await db.query('UPDATE photos SET tags = NULL WHERE id = 1');
     await call(imagePath, 404, { token });
     await call(first.publicImagePath, 404);
+    await call(firstPhoto.thumbnailPath, 404);
     assert.equal((await list()).photos.length, 1);
     const second = (await publish([await preview(1)])).photos[0];
     assert.notEqual(second.id, first.id);
@@ -477,6 +500,8 @@ async function main() {
         for (const stmt of splitStatements(migration)) await connection.query(stmt);
       }
     }
+    const editorialMigration = fs.readFileSync(path.join(__dirname, 'migrations/20261202_001_photo_metadata_sources.sql'), 'utf8');
+    for (const stmt of splitStatements(editorialMigration)) await connection.query(stmt);
     const legacyBytes = await sharp({ create: { width: 180, height: 120, channels: 3, background: '#a6c0c3' } }).jpeg().toBuffer();
     await connection.query(`INSERT INTO college_window_photos
       (id, organization_id, unit_id, photo_id, object_key, metadata, width, height, sha256, published_by)

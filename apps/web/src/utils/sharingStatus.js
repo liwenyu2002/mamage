@@ -2,6 +2,13 @@ function copyStatusLabel(status) {
   return status === 'failed' ? '复制失败' : status === 'ready' ? '副本已就绪' : '正在复制';
 }
 
+export function shareStatusLabel(share) {
+  if (share.revokedAt) return '已撤销';
+  if (share.expiresAt && new Date(share.expiresAt).getTime() <= Date.now()) return '已过期';
+  if (share.mode === 'copy') return copyStatusLabel(share.copyStatus);
+  return share.mode === 'collaborate' ? '共同编辑' : '只读';
+}
+
 export function receivedFolderSharing({ originLabel, mode, copyStatus }) {
   return { direction: 'received', originLabel, mode, copyStatus };
 }

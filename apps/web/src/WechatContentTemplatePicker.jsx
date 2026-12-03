@@ -1,3 +1,4 @@
+import { workspaceHeaders } from './utils/workspaceHeaders.mjs';
 import React from 'react';
 import { Button, GlassSelect, Input, Modal, TextArea, Toast } from './ui';
 import { IconPlus, IconEditStroked, IconTrash } from './ui/icons';
@@ -17,7 +18,7 @@ export default function WechatContentTemplatePicker({ form, onChange, workspaceI
   const [name, setName] = React.useState('');
   const [shared, setShared] = React.useState(false);
   const [saving, setSaving] = React.useState(false);
-  const scopeHeaders = React.useMemo(() => ({ 'X-Mamage-Unit-Id': workspaceId ? String(workspaceId) : 'legacy' }), [workspaceId]);
+  const scopeHeaders = React.useMemo(() => workspaceHeaders(workspaceId), [workspaceId]);
   const load = React.useCallback(async signal => {
     try {
       const result = await request(BASE, { headers: scopeHeaders, signal });

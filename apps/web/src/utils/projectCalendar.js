@@ -2,6 +2,13 @@ export function calendarDateKey(date = new Date()) {
   return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`;
 }
 
+export function eventDateKey(value) {
+  if (!value) return '';
+  if (typeof value === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(value)) return value;
+  const date = new Date(value);
+  return Number.isFinite(date.getTime()) ? calendarDateKey(date) : '';
+}
+
 function localDate(key) {
   const [year, month, day] = key.split('-').map(Number);
   return new Date(year, month - 1, day || 1, 12);

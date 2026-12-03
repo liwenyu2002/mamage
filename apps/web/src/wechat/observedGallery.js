@@ -1,6 +1,7 @@
 import { MAX_WECHAT_GROUP_PHOTOS } from '../utils/newsImageGroups';
 
-const escape = value => String(value || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+import { escapeHtml as escape } from '../utils/escapeHtml';
+import { describePhotoTag } from './imageDescription';
 
 export function isObservedGallery(style) {
   return style?.type === 'imageGroup' && style.source === 'observed' && typeof style.htmlTemplate === 'string'
@@ -63,5 +64,14 @@ export function observedGalleryHtml(images, style, { compatible = false } = {}) 
     const captions = batch.map((photo, i) => photo.caption ? `${start + i + 1}. ${escape(photo.caption)}` : '').filter(Boolean);
     if (captions.length) frames.push(`<p style="font-size:13px;color:#777;line-height:1.6;margin:8px 0">${captions.join('<br>')}</p>`);
   }
-  return frames.join('\n');
+  const html = frames.join('\n');
+  if (!images.some(photo => typeof photo.altText === 'string')) return html;
+  const announced = new Set();
+  return html.replace(/<[\w:-]+\b[^>]*\sdata-gallery-slot="(\d+)"[^>]*>/gi, (tag, index) => {
+    const text = images[index]?.altText;
+    if (typeof text !== 'string') return tag;
+    if (announced.has(index)) return tag.replace(/^<[\w:-]+/, start => start + ' aria-hidden="true"');
+    announced.add(index);
+    return describePhotoTag(tag, text);
+  });
 }

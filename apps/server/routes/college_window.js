@@ -291,11 +291,14 @@ function createCollegeWindow({
       const row = await repo.getPublished(config, ws, id, db);
       if (!row) throw notFound();
       if (row.originalUrl) {
-        const original = requireOriginal(row.originalUrl);
-        const signed = await store.signedGetUrl(original.key, { expires: 60, contentType: original.contentType,
+        const thumbnail = originalOnly && req.query.size === 'thumbnail' && req.query.download !== '1';
+        const file = thumbnail ? images.publishedThumbnail(row, config.unitId, store) : requireOriginal(row.originalUrl);
+        if (!file) throw notFound();
+        const signed = await store.signedGetUrl(file.key, { expires: 60, contentType: file.contentType,
           cacheControl: 'private, no-store',
-          ...(req.query.download === '1' ? { downloadName: id + original.extension } : {}) });
-        if (!await repo.getPublished(config, ws, id, db)) throw notFound();
+          ...(req.query.download === '1' ? { downloadName: id + file.extension } : {}) });
+        const current = await repo.getPublished(config, ws, id, db);
+        if (!current || (thumbnail && images.publishedThumbnail(current, config.unitId, store)?.key !== file.key)) throw notFound();
         return res.redirect(302, signed.signedUrl);
       }
       if (originalOnly) throw notFound();

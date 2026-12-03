@@ -8,7 +8,13 @@ const picture = '<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="10
 const avatar = `data:image/svg+xml,${encodeURIComponent(picture)}`;
 const photos = [1000, 1001, 1002].map(id => ({ id: String(id), photoId: String(id), projectId: 9,
   url: 'https://profiles.test/photo.svg', thumbUrl: 'https://profiles.test/photo.svg', width: 1600, height: 1000 }));
+const originalFace = { faceId: 101, photoId: 1000, personId: 1, personName: 'Person A', faceNo: 1,
+  left: .2, top: .25, width: .12, height: .25, unit: 'ratio', imageWidth: 1600, imageHeight: 1000 };
+photos[0].faces = [originalFace]; // Album navigation can carry a previously loaded face list.
 const faces = [101, 102, 103].map((id, index) => ({ faceId: String(id), photoId: String(1000 + index), avatarDataUrl: avatar }));
+faces[1] = {...faces[1], avatarDataUrl:null, thumbUrl:photos[1].thumbUrl,
+  thumbnailRegion:{left:.4,top:.1,width:.15,height:.24}};
+faces[2] = {...faces[2], avatarDataUrl:null, thumbUrl:photos[2].thumbUrl};
 const server = http.createServer((req, res) => {
   const file = path.join(root, new URL(req.url, 'http://localhost').pathname);
   const target = fs.existsSync(file) && fs.statSync(file).isFile() ? file : path.join(root, 'index.html');
@@ -25,7 +31,10 @@ async function main() {
       const page = await browser.newPage({ viewport: { width, height: 900 } });
       page.setDefaultTimeout(8000);
       const errors = [], writes = [], nativeDialogs = [];
-      let rejectSplit = true, releaseSplit;
+      let rejectSplit = true, releaseSplit, previewStarted, releasePreview;
+      let failGrid = true, delayPreview = true, committed = false, profileFailure = true, faceReads = 0;
+      const observedPreview = new Promise(resolve => { previewStarted = resolve; });
+      const previewGate = new Promise(resolve => { releasePreview = resolve; });
       const splitGate = new Promise(resolve => { releaseSplit = resolve; });
       page.on('pageerror', error => errors.push(error.message));
       // Embedded browsers may suppress native confirm; it must not silently block this workflow.
@@ -42,17 +51,27 @@ async function main() {
         else if (endpoint === '/api/workspaces') body = { enabled: false, units: [] };
         else if (endpoint === '/api/projects/9') body = { id: 9, projectName: 'Split test', images: [photos[0]], photos: [photos[0]], photoCount: 1, timelineSections: [] };
         else if (endpoint === '/api/photos/1000') body = photos[0];
-        else if (endpoint === '/api/photos/1000/faces') body = { faces: [{ faceId: 101, id: 101, photoId: 1000, personId: 1, personName: 'Person A', faceNo: 1,
-          left: .2, top: .25, width: .12, height: .25, unit: 'ratio', imageWidth: 1600, imageHeight: 1000 }] };
+        else if (endpoint === '/api/photos/1000/faces') {
+          faceReads++;
+          body = { faces: [committed ? {...originalFace, personId:4, personName:'Person B'} : originalFace] };
+        }
+        else if (endpoint === '/api/persons/1' && committed && profileFailure) {
+          profileFailure = false; status = 503; body = { error: 'unavailable' };
+        }
         else if (endpoint === '/api/faces/101/person' || endpoint === '/api/persons/1') body = {
           person: { personId: '1', name: 'Person A' }, avatarFaceId: '101', relatedPhotos: photos, total: 3, page: 1, hasMore: false };
         else if (endpoint === '/api/faces/101/avatar') body = { avatarDataUrl: avatar };
-        else if (endpoint === '/api/persons/1/faces') body = { faces, total: 3, hasMore: false };
-        else if (endpoint === '/api/persons/1/split-preview') body = { stats: width === 320 ? {} : { totalFaces: 3 }, moveFaces: [faces[0]], keepFaces: faces.slice(1), undecidedFaces: [] };
+        else if (endpoint === '/api/persons/1/faces') {
+          if (failGrid) { failGrid = false; status = 503; body={error:'unavailable'}; }
+          else body = { faces, total: 3, hasMore: false };
+        }
+        else if (endpoint === '/api/persons/1/split-preview') {
+          if (delayPreview) { delayPreview = false; previewStarted(); await previewGate; }
+          body = { stats: width === 320 ? {} : { totalFaces: 3 }, moveFaces: [faces[0]], keepFaces: faces.slice(1), undecidedFaces: [] }; }
         else if (endpoint === '/api/persons/1/split') {
           writes.push(request.postDataJSON());
           if (rejectSplit) { status = 409; body = { error: 'person name already exists', message: '该姓名已被其他有效人物使用，请核对后重试。' }; }
-          else { await splitGate; body = { ok: true, movedFaces: 1, newPersonId: '4' }; }
+          else { await splitGate; committed = true; body = { ok: true, movedFaces: 1, newPersonId: '4', originalPersonId:'1' }; }
         } else if (endpoint === '/api/projects/import-status') body = { statuses: {} };
         else if (endpoint.startsWith('/api/photos/random')) body = { list: [] };
         else if (request.method() !== 'GET') throw new Error(`Unexpected write: ${request.method()} ${endpoint}`);
@@ -64,7 +83,22 @@ async function main() {
         await page.locator('.viewer-face-box').filter({ hasText: 'Person A' }).click();
         const panel = page.locator('.person-sheet-modal');
         await panel.getByRole('button', { name: '拆分人物', exact: true }).click();
-        await panel.locator('.person-split-chip').first().click();
+        await panel.getByRole('button', {name:'重新读取人脸'}).click();
+        const chips = panel.locator('.person-split-chip');
+        assert.equal(await chips.nth(1).locator('img').evaluate(img => img.style.position), 'absolute');
+        await chips.nth(2).getByText('整图').waitFor();
+        await chips.first().click();
+        assert.equal(await chips.first().getAttribute('aria-pressed'), 'true');
+        await panel.getByRole('button', { name: '智能拆分预览', exact: true }).click();
+        await observedPreview;
+        assert(await chips.first().isDisabled());
+        await panel.getByRole('button', {name:'取消',exact:true}).click();
+        releasePreview();
+        await panel.getByRole('button', {name:'拆分人物',exact:true}).click();
+        await chips.first().waitFor();
+        assert.equal(await chips.first().getAttribute('aria-pressed'), 'false');
+        assert.equal(await panel.getByText('拆分预览', {exact:true}).count(), 0);
+        await chips.first().click();
         await panel.getByRole('button', { name: '智能拆分预览', exact: true }).click();
         await panel.getByTitle('照片 1001', { exact: true }).click();
         await panel.getByTitle('照片 1002', { exact: true }).click();
@@ -94,14 +128,21 @@ async function main() {
         assert.equal(writes.length, 2);
         assert.deepEqual(writes[1].moveFaceIds, [101]);
         assert.deepEqual(writes[1].seedFaceIds, ['101']);
+        assert.deepEqual(writes[1].keepFaceIds, ['102', '103']);
         assert(await confirmation.getByRole('button', { name: '返回检查', exact: true }).isDisabled());
         assert(await panel.evaluate(node => node.scrollWidth <= node.clientWidth + 1), 'Split panel must not overflow');
+        assert.equal(faceReads, 0, 'The initial overlay can use an embedded face list');
         releaseSplit();
+        await panel.getByRole('button', {name:'重新读取',exact:true}).click();
         await panel.getByRole('button', { name: '拆分人物', exact: true }).waitFor();
         assert.equal(writes.length, 2, 'One accepted request per confirmation');
+        await panel.getByRole('button', { name:'关闭', exact:true }).click();
+        await page.locator('.viewer-face-box').filter({hasText:'Person B'}).waitFor();
+        assert.equal(await page.locator('.viewer-face-box').filter({hasText:'Person A'}).count(), 0);
+        assert.equal(faceReads, 1, 'Reload corrected geometry once after the committed split');
         assert.deepEqual(errors, []);
         console.log(JSON.stringify({ width, splitSucceeded: true, cancelSafe: true, structuredError: true, nativeDialogs: 0, fixtureOnly: true }));
-      } finally { releaseSplit(); await page.close(); }
+      } finally { releasePreview(); releaseSplit(); await page.close(); }
     }
   } finally { await browser.close(); await new Promise(resolve => server.close(resolve)); }
 }

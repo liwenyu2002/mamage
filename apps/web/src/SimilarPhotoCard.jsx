@@ -1,0 +1,41 @@
+import React from 'react';
+import { IconTrash } from './ui/icons';
+import { getPhotoAiScore, getPhotoAiLabel, getPhotoAiQuality, getAISelectionLabel, getAISelectionColor, formatAiQualityTooltip } from './utils/photoQuality';
+
+export default function SimilarPhotoCard({ id, photo, albumUrl, best, tied, selectable, selecting, selected, deleting, onToggle, onDelete, onOpen }) {
+  const name = photo?.title || photo?.originalFilename || photo?.name || `#${id}`;
+  const thumb = photo?.thumbUrl || photo?.thumbSrc || photo?.url || photo?.originalSrc;
+  const score = getPhotoAiScore(photo);
+  const tier = getPhotoAiLabel(photo);
+  const quality = getPhotoAiQuality(photo);
+  const reasons = formatAiQualityTooltip(quality, null);
+  const label = best ? (tied ? '并列最高' : '组内最高') : getAISelectionLabel(tier).replace(/^AI/, '');
+  const scoreLabel = `${label} ${score}`;
+  const badgeClass = `similarity-thumb-ai${best ? ' is-best' : ''}`;
+  const badgeStyle = best ? undefined : {color:getAISelectionColor(tier)};
+  const image = thumb ? <img src={thumb} alt="" loading="lazy" className="similarity-thumb-img" /> : <div className="similarity-thumb-empty" />;
+  const toggle = () => onToggle(String(id));
+
+  return <div className={`similarity-thumb${selected ? ' is-selected' : ''}`}>
+    {selecting && selectable
+      ? <button type="button" className="similarity-photo-open" aria-label={`选择照片 ${name}`} aria-pressed={selected} onClick={toggle}>{image}</button>
+      : photo && albumUrl
+        ? <a href={albumUrl} target="_blank" rel="noopener noreferrer" className="similarity-photo-open" aria-label={`打开照片 ${name}`}
+          onClick={event => onOpen(event, thumb)}>{image}</a>
+        : image}
+    {selectable && selecting && <label className="similarity-select-mark">
+      <input type="checkbox" className="mamage-photo-check-input" checked={selected} onChange={toggle}
+        aria-label={`${selected ? '取消选择' : '选择'}${name}`} />
+      <span className="mamage-photo-checkmark" aria-hidden="true" />
+    </label>}
+    <div className="similarity-thumb-foot">
+      <div className="similarity-thumb-title">{name}</div>
+      {selectable && !selecting && <button type="button" className="similarity-thumb-delete" aria-label={`删除 ${name}`}
+        disabled={deleting} onClick={() => onDelete(id, name)}><IconTrash /></button>}
+    </div>
+    {score !== null && (reasons ? <details className="similarity-quality">
+      <summary className={badgeClass} style={badgeStyle} aria-label={`选片依据 · ${name} · ${scoreLabel}`}>{scoreLabel}</summary>
+      <p>{reasons}</p>
+    </details> : <div className={badgeClass} style={badgeStyle}>{scoreLabel}</div>)}
+  </div>;
+}

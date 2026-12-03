@@ -47,12 +47,13 @@ async function processJob(job) {
   if (stopping || (job.profile ? !require('./photo_person_observations').enabled() : process.env.SEARCH_VISUAL_ENABLED !== '1')) return;
   running++;
   let faces = [];
+  let cached = new Map();
   try {
     if (job.profile) return await processProfile(job);
     const current = await loadFaces([job.photoId],job.personId);
-    faces = current.filter(face => job.keys?.includes(evidenceKey(face))).slice(0,4);
-    const cached = await readEvidence(faces);
-    faces = faces.filter(face => !cached.get(evidenceKey(face)) || cached.get(evidenceKey(face)).state === 'failed'
+    const candidates = current.filter(face => job.keys?.includes(evidenceKey(face))).slice(0,4);
+    cached = await readEvidence(candidates);
+    faces = candidates.filter(face => !cached.get(evidenceKey(face)) || cached.get(evidenceKey(face)).state === 'failed'
       || (job.assertions||[]).some(item=>!cached.get(evidenceKey(face)).assertions?.[item.key]));
     if (!faces.length) return;
     const signal = AbortSignal.any([shutdown.signal,AbortSignal.timeout(60000)]);
@@ -68,8 +69,11 @@ async function processJob(job) {
       }
     }
   } catch (error) {
-    for (const face of faces) await writeEvidence(face,{ ...normalizeEvidence(null), state: 'failed',
-      observation: '视觉核验暂不可用', model: modelVersion() }).catch(() => {});
+    for (const face of faces) {
+      if (cached.get(evidenceKey(face))?.state === 'done') continue;
+      await writeEvidence(face,{ ...normalizeEvidence(null), state: 'failed',
+        observation: '视觉核验暂不可用', model: modelVersion() }).catch(() => {});
+    }
     const reason = String(error.code || error.message || '');
     const safeReason = /^(?:HUB_|VISUAL_)[A-Z0-9_]{1,64}$/.test(reason) ? reason
       : ['AbortError','TimeoutError'].includes(error.name) ? 'VISUAL_ABORTED' : 'VISUAL_PROCESSING_FAILED';
@@ -99,7 +103,8 @@ async function enqueue(faces, assertions = [], { profile = false } = {}) {
     if (Number(count.total) >= 128) return false;
     return coordinator.enqueue('person-visual',key,job,{ priority: 50 });
   }
-  if (queue.length+running >= 128 || pending.has(key)) return false;
+  if (pending.has(key)) return !profile;
+  if (queue.length+running >= 128) return false;
   pending.add(key); queue.push({ key,job }); setImmediate(drain); return true;
 }
 

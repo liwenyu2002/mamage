@@ -1,3 +1,4 @@
+import { indexArticleDescriptions } from './newsPhotoSelection';
 import { markdownToDoc, sanitizeParaHtml } from '../wechat/docModel';
 import { articleBodyMarkdown, hasReviewCredits, normalizeReviewCredits } from './newsArticle';
 import { BUILTIN_BLOCKS_BY_ID, THEME_PRESETS } from '../wechat/themes';
@@ -11,14 +12,19 @@ export function contentSignature(article) {
   // 归一化换行/尾随空白，避免编辑器 blur 或草稿回写产生的等义差异把内容稿判成“已修改”。
   const title = String(article?.title || '').trim();
   const markdown = String(article?.markdown || '').replace(/\r\n/g, '\n').replace(/\u00a0/g, ' ').replace(/[ \t]+$/gm, '').replace(/\s+$/, '');
-  return JSON.stringify([title, markdown]);
+  const descriptions = (article?.photos || []).filter(photo => typeof photo.altText === 'string').map(photo => [String(photo.id), photo.altText])
+    .sort(([a], [b]) => a.localeCompare(b));
+  return JSON.stringify(descriptions.length ? [title, markdown, descriptions] : [title, markdown]);
 }
 export function freezeContent(article) {
   if (!article?.markdown?.trim()) throw Error('请先完成内容稿');
+  const altFor = indexArticleDescriptions(article.photos || []);
   const doc = withDraftImageGroups(markdownToDoc(articleBodyMarkdown(normalizeReviewCredits(article.markdown), article.title)).map(block => {
     if (block.kind === 'para') return { uid: block.uid, kind: 'para', type: 'body',
       html: sanitizeParaHtml(block.html).replace(/<\/?(?:span|u)\b[^>]*>/gi, '') };
+    const altText = block.type === 'imageCard' ? altFor(block.src) : undefined;
     return { uid: block.uid, kind: 'styled', type: block.type, content: block.content || '',
+      ...(altText !== undefined ? { altText } : {}),
       ...(block.headingLevel ? { headingLevel: block.headingLevel } : {}),
       ...(block.type === 'imageCard' ? { src: block.src, caption: block.caption || '', ...imageGroupMetadata(block) } : {}) };
   }), block => block.type === 'imageCard');
@@ -191,7 +197,8 @@ export function mergeContentIntoLayout(snapshot, layout, useIncoming = false) {
       updates.set(existing.uid, { ...existing,
         ...(recaptioned ? { caption: block.caption } : {}),
         ...(regrouped ? { galleryId: block.galleryId, galleryColumns: block.galleryColumns } : {}),
-        ...(replaced ? { src: block.src, originalImageSrc: undefined } : {}) });
+        ...(replaced ? { src: block.src, originalImageSrc: undefined, altText: block.altText }
+          : block.altText !== prior.altText && existing.altText === prior.altText ? { altText: block.altText } : {}) });
     } else if ((prior.html ?? prior.content) !== (block.html ?? block.content)) {
       updates.set(existing.uid, { ...existing, ...(existing.kind === 'para' ? { html: block.html }
         : { content: block.content ?? blockText(block) }) });
@@ -233,7 +240,7 @@ export function captureStyleSource(doc, title, forAi = false) {
       ? { html: sanitizeParaHtml(block.html ?? String(block.content || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')) }
       : { content: block.content || '' }),
     ...(block.headingLevel ? { headingLevel: block.headingLevel } : {}),
-    ...(isPhoto(block) ? { src: photoSource(block), caption: block.caption || '', ...imageGroupMetadata(block) } : {}) }];
+    ...(isPhoto(block) ? { ...(block.altText !== undefined ? { altText: block.altText } : {}), src: photoSource(block), caption: block.caption || '', ...imageGroupMetadata(block) } : {}) }];
   }) };
 }
 

@@ -118,6 +118,8 @@ export default function ViewerToneImage({
   const adjustmentKey = React.useMemo(() => getToneAdjustmentKey(normalized), [normalized]);
   const shouldRenderCanvas = Boolean(src && (interactive || (exact && !normalized.baked && !isDefaultPhotoAdjustments(normalized))));
   const [canvasReady, setCanvasReady] = React.useState(false);
+  const [previewFailed, setPreviewFailed] = React.useState(false);
+  const [previewAttempt, retryPreview] = React.useReducer(attempt => attempt + 1, 0);
   const [renderedSrc, setRenderedSrc] = React.useState('');
   const normalizedRef = React.useRef(normalized);
   const paintRef = React.useRef(onPaintCanvas);
@@ -156,9 +158,9 @@ export default function ViewerToneImage({
 
   React.useLayoutEffect(() => { if (interactive) paintComparison(); }, [interactive, comparison, cropMode, adjustmentKey, splitPosition, paintComparison, onPaintCanvas]);
 
-  const useSrcFallback = !photoId;
+  const sourceUrl = photoId ? `${BASE_URL || ''}/api/photos/${encodeURIComponent(String(photoId))}/pixel-source?variant=working&full=1` : src;
   React.useEffect(() => {
-    if (!interactive || !src) return undefined;
+    if (!interactive || !sourceUrl) return undefined;
     let disposed = false;
     let worker;
     let original;
@@ -166,10 +168,14 @@ export default function ViewerToneImage({
     setSplitPosition(50);
     setCanvasReady(false);
     setRenderedSrc('');
-    const sourceUrl = photoId
-      ? `${BASE_URL || ''}/api/photos/${encodeURIComponent(String(photoId))}/pixel-source?variant=working&full=1`
-      : src;
-    loadTonePixels(sourceUrl, { fullResolution: true, authenticated: Boolean(photoId), token: getToken() })
+    setPreviewFailed(false);
+    const controller = new AbortController();
+    const fail = message => {
+      if (disposed) return;
+      setPreviewFailed(true);
+      callbacksRef.current.onToneError?.(message || '无法加载调色预览');
+    };
+    loadTonePixels(sourceUrl, { fullResolution: true, authenticated: Boolean(photoId), token: getToken(), signal: controller.signal })
       .then(source => {
         if (disposed) return;
         original = canvasFromPixels(source.data, source.width, source.height);
@@ -188,13 +194,14 @@ export default function ViewerToneImage({
         worker.onmessage = ({ data: result }) => {
           busy = false;
           if (disposed) return;
-          if (result.error) { callbacksRef.current.onToneError?.(result.error); return; }
+          if (result.error) { fail(result.error); return; }
           const canvas = canvasRef.current;
           if (!canvas) return;
           if (frameRef.current?.adjusted) frameRef.current.adjusted.width = frameRef.current.adjusted.height = 0;
           frameRef.current = { original, adjusted: canvasFromPixels(result.pixels, source.width, source.height), adjustments: requested };
           paintComparison();
           canvas.dataset.toneDuration = String(result.duration);
+          setPreviewFailed(false);
           setCanvasReady(true);
           if (lastKey === colorKey() && lastMeteringKey === meteringRef.current.key) {
             callbacksRef.current.onAnalysis?.(result.analysis);
@@ -202,20 +209,18 @@ export default function ViewerToneImage({
           onLoadRef.current?.({ target: { naturalWidth: source.naturalWidth, naturalHeight: source.naturalHeight } });
           pump();
         };
-        worker.onerror = () => { if (!disposed) callbacksRef.current.onToneError?.('本机调色预览失败，请重新打开调色'); };
+        worker.onerror = () => fail('本机调色预览失败，可重新读取原图');
         worker.postMessage({ type: 'source', source }, [source.data.buffer]);
         localRef.current = pump;
         pump();
-      }).catch(error => { if (!disposed) callbacksRef.current.onToneError?.(error.message); });
+      }).catch(error => fail(error.message));
     return () => {
-      disposed = true; localRef.current = null;
+      disposed = true; controller.abort(); localRef.current = null;
       if (original) original.width = original.height = 0;
       if (frameRef.current?.adjusted) frameRef.current.adjusted.width = frameRef.current.adjusted.height = 0;
       frameRef.current = null; worker?.terminate();
     };
-    // 编辑源始终是原图，src 刷新不应重载；用派生布尔量表达
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [interactive, photoId, useSrcFallback, paintComparison]);
+  }, [interactive, photoId, sourceUrl, previewAttempt, paintComparison]);
 
   React.useEffect(() => { localRef.current?.(); }, [adjustmentKey, meteringKey]);
 
@@ -322,7 +327,9 @@ export default function ViewerToneImage({
           </div>
         </div>
       ) : canvasElement)}
-      {interactive && !canvasReady && <div className="tone-source-loading" role="status">正在读取原画质图片</div>}
+      {interactive && previewFailed
+        ? <button type="button" className="tone-retry-preview" onClick={retryPreview}>重试预览</button>
+        : interactive && !canvasReady && <div className="tone-source-loading" role="status">正在读取原画质图片</div>}
       <img
         src={src}
         alt={alt}

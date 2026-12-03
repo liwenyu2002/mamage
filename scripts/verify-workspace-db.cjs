@@ -11,7 +11,7 @@ const mysql = load('mysql2/promise');
 const serverRoot = path.join(root, 'apps/server');
 const suites = ['test_workspace_access', 'test_workspace_share', 'test_workspace_copy',
   'test_workspace_internal_share_route', 'test_workspace_video_assets', 'test_workspace_desktop',
-  'test_photo_album_transfer', 'test_distributed_runtime'];
+  'test_photo_album_transfer', 'test_face_profile_maintenance', 'test_face_feedback_mysql', 'test_distributed_runtime', 'test_wechat_archive_mysql'];
 
 async function unusedPort() {
   const server = net.createServer();
@@ -106,7 +106,7 @@ async function main() {
       } finally { clearTimeout(timer); }
     }
     await run(['scripts/run_migrations.js']);
-    for (const test of tests) await run([`scripts/${test}.js`]);
+    for (const test of tests) await run([`scripts/${test}.js`, ...(test === 'test_face_feedback_mysql' ? ['--temporary-db'] : [])]);
     console.log(`Isolated workspace/distributed integration: all ${tests.length} suites passed; no production database used.`);
     passed = true;
   } finally {

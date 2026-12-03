@@ -16,7 +16,6 @@ function fixture({role='editor',collegeAdmin=false,shared=false,readShare=false,
       {id:'other',name:'Other',kind:'manual',createdBy:8,projectIds:[],parentId:null},
       {id:'legacy',name:'Legacy',kind:'manual',projectIds:[],parentId:null}],revision:1,preferences:{pins:[],recentItems:[],colors:{},dismissed:[]},writes:[],rollbacks:0};
   const query=async(sql,params=[])=>{
-    if(sql.includes('FROM folder_shares'))return [[]];
     if(sql.startsWith('SELECT role FROM users'))return [[{role:'admin'}]];
     if(sql.includes('FROM role_permissions'))return [[{permission:params[1]}]];
     if(sql.includes('FROM photos ph LEFT JOIN projects'))return [state.photos.filter(p=>(Array.isArray(params[0])?params[0]:[params[0]]).includes(p.id)).map(p=>({...p}))];
@@ -24,7 +23,7 @@ function fixture({role='editor',collegeAdmin=false,shared=false,readShare=false,
     if(sql.includes('SELECT DISTINCT ph.id')&&sql.includes('JOIN internal_shares'))return [shared?params.at(-1).map(id=>({id})):[]];
     if(sql.includes('FROM projects WHERE id = ?')||sql.includes('FROM projects p')&&sql.includes('p.id = ?'))return [state.projects.filter(p=>p.id===params[0]).map(p=>({...p}))];
     if(sql.startsWith('SELECT p.id')&&sql.includes('FROM projects'))return [state.projects.filter(p=>p.unit_id===1).map(p=>({...p,createdAt:'2026-10-16'}))];
-    if(sql.startsWith('SELECT id, url, adjustments FROM photos WHERE id =')){
+    if(sql.startsWith('SELECT id, url, adjustments, tags FROM photos WHERE id =')){
       if(race&&sql.endsWith('FOR UPDATE'))state.photos.find(p=>p.id===11).photographer_id=8;
       return [state.photos.filter(p=>p.id===params[0]).map(p=>({...p}))];
     }
@@ -42,6 +41,7 @@ function fixture({role='editor',collegeAdmin=false,shared=false,readShare=false,
     if(sql.startsWith('UPDATE album_desktop_workspaces')){state.groups=JSON.parse(params[0]).groups;state.revision++;state.writes.push(sql);return [{affectedRows:1}];}
     if(sql.startsWith('UPDATE album_desktop_users')){state.preferences=JSON.parse(params[0]);state.writes.push(sql);return [{affectedRows:1}];}
     if(sql.startsWith('INSERT IGNORE')||sql.startsWith('SET TRANSACTION'))return [{}];
+    if(sql.includes('FROM folder_shares'))return [[]];
     throw Error('Unexpected SQL '+sql);
   };
   let snapshot;const conn={query,async beginTransaction(){snapshot=structuredClone({photos:state.photos,projects:state.projects,groups:state.groups,revision:state.revision,preferences:state.preferences});},
@@ -62,7 +62,8 @@ function fixture({role='editor',collegeAdmin=false,shared=false,readShare=false,
   const albums=express.Router(),albumSource=fs.readFileSync(require.resolve('../routes/projects'),'utf8');
   const albumGlobals={...globals,router:albums,parseMeta:value=>value||{},parseTags:value=>value||[],normalizeTagsInput:value=>value,
     photoOwnerFilter:require('../lib/access_policy').photoOwnerFilter,
-    getTimelineConfigFromBody:()=>null,attachTimelineToProject:async()=>{},chooseCoverFromPhotos:()=>({}),mediaUrl:(_req,value)=>value};
+    getTimelineConfigFromBody:()=>null,attachTimelineToProject:async project=>project,chooseCoverFromPhotos:()=>({}),mediaUrl:(_req,value)=>value};
+  vm.runInNewContext(albumSource.slice(albumSource.indexOf('async function readProjectWriteReceipt('),albumSource.indexOf('async function replaceTimelineSections(')),albumGlobals);
   vm.runInNewContext(albumSource.slice(albumSource.indexOf("router.param('id'"),albumSource.indexOf('// 小工具：安全解析 meta JSON')),albumGlobals);
   vm.runInNewContext(albumSource.slice(albumSource.indexOf("router.post('/:id/update'"),albumSource.indexOf('// 时间线环节单条 CRUD')),albumGlobals);
   app.use('/projects',albums);
@@ -80,6 +81,18 @@ function fixture({role='editor',collegeAdmin=false,shared=false,readShare=false,
 async function serve(f,fn){const server=f.app.listen(0,'127.0.0.1');await new Promise(r=>server.once('listening',r));
   try{await fn(async(path,method='GET',body)=>{const r=await fetch(`http://127.0.0.1:${server.address().port}`+path,{method,headers:{'Content-Type':'application/json'},...(body?{body:JSON.stringify(body)}:{})});return {status:r.status,body:await r.json()};});}
   finally{await new Promise(r=>server.close(r));}}
+
+test('editing a caption returns its existing photo tags with native MySQL JSON or a legacy JSON string',async()=>{
+  const f=fixture();
+  await serve(f,async call=>{
+    for(const stored of [['校运会','接力赛'],'["校运会","接力赛"]',[],null]){
+      f.state.photos[0].tags=stored;
+      const res=await call('/photos/11','PATCH',{description:'接力赛交接棒'});
+      assert.equal(res.status,200);
+      assert.deepEqual(res.body.tags,typeof stored==='string'?JSON.parse(stored):stored);
+    }
+  });
+});
 
 test('ordinary students can edit only their uploads, including metadata and tone adjustments',async()=>{
   for(const role of ['editor','member'])for(const payload of [{description:'Changed'},{tags:['Changed']},{adjustments:{brightness:10}}]){

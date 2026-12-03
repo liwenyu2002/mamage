@@ -34,7 +34,7 @@ async function check(browser, width, jpeg) {
   await page.addInitScript(photos => {
     localStorage.setItem('mamage_jwt_token', 'test-operator');
     localStorage.setItem('mamage-viewer-appearance', JSON.stringify({ dark: photos.length > 0 }));
-    if (photos.length) localStorage.setItem('photo-transfer-selection', JSON.stringify(photos));
+    if (photos.length) localStorage.setItem('photo-transfer-selection:7', JSON.stringify(photos));
   }, width > 1024 ? [] : galleryPhotos);
   await page.route('**/*', route => new URL(route.request().url()).origin === base.origin ? route.continue() : route.abort());
   await page.route('**/api/**', async route => {
@@ -132,7 +132,7 @@ async function check(browser, width, jpeg) {
       const station = page.locator('[data-transfer-station-root="1"]').first();
       for (const id of [74, 75, 76]) {
         await page.locator(`[data-photo-id="${id}"] .detail-photo-img`).dragTo(station.getByTitle('中转站', { exact: true }));
-        await page.waitForFunction(photoId => JSON.parse(localStorage.getItem('photo-transfer-selection') || '[]')
+        await page.waitForFunction(photoId => JSON.parse(localStorage.getItem('photo-transfer-selection:7') || '[]')
           .some(photo => Number(photo.id) === photoId), id);
       }
       await visit('/college-window');
@@ -280,7 +280,10 @@ async function checkFeed(browser, width, jpeg) {
   const history = { id: 'aabaa101-0000-0000-0000-000000000000', albumName: albumPath, peopleNames: ['已确认的人物'],
     description: '当年已经发布的 JPEG', tags: ['室内', '全景', '学术交流', '会议室', '白天'],
     imagePath: prefix + '/photos/aabaa101-0000-0000-0000-000000000000/image' };
-  const original = { id: sample.id, albumName: '校园原图', publicImagePath: sample.publicImagePath };
+  const original = { id: sample.id, albumName: '校园原图', publicImagePath: sample.publicImagePath, thumbnailPath: sample.publicImagePath + '?size=thumbnail' };
+  const thumbnailBytes = await sharp(jpeg).resize(80).jpeg().toBuffer();
+  let thumbRequests = 0, previewUnavailable = false;
+  let renderError = false;
   const errors = [];
   let correct = 0, raw = 0, rejected = 0;
   page.on('pageerror', error => errors.push(error.message));
@@ -293,7 +296,12 @@ async function checkFeed(browser, width, jpeg) {
     assert.ok(!req.url().includes(key));
     if (url.pathname === original.publicImagePath) {
       assert.equal(auth, undefined, 'Never send the feed key with an original link');
+      if (url.searchParams.get('size') === 'thumbnail') {
+        thumbRequests++;
+        return route.fulfill({ body: thumbnailBytes, contentType: 'image/jpeg' });
+      }
       raw++;
+      if (previewUnavailable) return route.fulfill({ status: 503, body: '' });
       return route.fulfill({ body: jpeg, contentType: 'image/jpeg' });
     }
     assert.ok(url.pathname.startsWith(prefix + '/'), 'Viewer does not use IAM or personal MaMage routes');
@@ -302,7 +310,9 @@ async function checkFeed(browser, width, jpeg) {
       return route.fulfill({ status: 401, body: 'Unauthorized' });
     }
     correct++;
-    if (url.pathname === history.imagePath) return route.fulfill({ body: jpeg, contentType: 'image/jpeg' });
+    if (url.pathname === history.imagePath) return route.fulfill(renderError
+      ? { body: '<html>暂时不可用</html>', contentType: 'text/html' }
+      : { body: jpeg, contentType: 'image/jpeg' });
     assert.equal(url.pathname, prefix + '/photos');
     assert.equal(url.searchParams.get('limit'), '24');
     return route.fulfill({ json: url.searchParams.get('after') === history.id
@@ -330,8 +340,12 @@ async function checkFeed(browser, width, jpeg) {
     await modal.getByText(history.description).waitFor();
     await modal.getByRole('img').waitFor();
     assert.deepEqual(await modal.getByRole('list', { name: '照片标签' }).getByRole('listitem').allTextContents(), history.tags);
-    const download = page.waitForEvent('download');
+    renderError = true;
     await modal.getByRole('button', { name: '下载照片' }).click();
+    await modal.getByRole('alert').filter({ hasText: '下载失败' }).waitFor();
+    renderError = false;
+    const download = page.waitForEvent('download');
+    await modal.getByRole('button', { name: '下载失败，重试' }).click();
     assert.equal((await download).suggestedFilename(), history.id + '.jpg');
     const close = modal.getByRole('button', { name: '关闭' });
     const titleBox = await modal.getByText(albumPath, { exact: true }).boundingBox();
@@ -345,7 +359,20 @@ async function checkFeed(browser, width, jpeg) {
     await rawPreview.getByRole('img').waitFor();
     assert.equal(await chips.count(), 1, 'Photos without tags do not show an empty tag group');
     await page.waitForFunction(() => Array.from(document.images).some(img => img.alt === '校园原图' && img.naturalWidth > 0));
+    assert.ok(thumbRequests > 0);
+    assert.equal(raw, 0, 'Scrolling the grid must not fetch the original when a thumbnail is available');
+    assert.equal(await rawPreview.locator('img').evaluate(image => image.naturalWidth), 80);
+    await rawPreview.click();
+    const photoModal = page.getByRole('dialog', { name: '校园原图' });
+    await page.waitForFunction(() => document.querySelector('[role="dialog"] img')?.naturalWidth === 360);
+    await photoModal.getByRole('button', { name: '关闭' }).click();
     assert.ok(raw > 0);
+    previewUnavailable = true;
+    await rawPreview.click();
+    await photoModal.getByRole('status').filter({ hasText: '缩略图' }).waitFor();
+    await page.waitForFunction(() => document.querySelector('[role="dialog"] img')?.naturalWidth === 80);
+    assert.equal(await photoModal.getByRole('link', { name: '下载原图' }).getAttribute('href'), original.publicImagePath + '?download=1');
+    await photoModal.getByRole('button', { name: '关闭' }).click();
     assert.ok(await page.evaluate(value => !JSON.stringify([localStorage, sessionStorage]).includes(value), key));
     assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1));
     await page.screenshot({ path: path.join(output, 'feed-' + width + '.png'), fullPage: false });

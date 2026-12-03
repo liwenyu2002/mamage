@@ -3,6 +3,7 @@ const path = require('node:path');
 const os = require('node:os');
 const assert = require('node:assert/strict');
 const cp = require('node:child_process');
+const { listMigrationFiles } = require('../apps/server/lib/migration_files');
 const { quote } = require('./deploy-kubernetes.cjs');
 
 function merge(base, override) {
@@ -13,6 +14,14 @@ function merge(base, override) {
   }
   return result;
 }
+function assertReleaseMigrations(applied, directory) {
+  const expected = listMigrationFiles(directory);
+  assert.ok(expected.length, 'No migration files found in candidate release');
+  const recorded = new Set(applied);
+  const missing = expected.filter(file => !recorded.has(file));
+  if (missing.length) throw Error('Apply and separately verify candidate database migrations before releasing: ' + missing.join(', '));
+}
+
 async function main() {
   const sha = process.argv[2], options = JSON.parse(process.argv[3]);
   if (!/^[a-f0-9]{40}$/.test(sha) || ![options.namespace, options.release].every(s => /^[a-z][a-z0-9-]{0,45}$/.test(s))) throw Error('Invalid release');
@@ -58,11 +67,11 @@ async function main() {
     save('runtime-secret-before.private.json', secret);
     const db = Buffer.from(secret.data.DB_NAME, 'base64').toString();
     if (!/^[a-zA-Z0-9_]+$/.test(db)) throw Error('Invalid database name');
-    const missing = JSON.parse(node(`const fs=require('fs'),{pool}=require('./db');(async()=>{
-      const [rows]=await pool.query('SELECT filename FROM schema_migrations');const applied=new Set(rows.map(r=>r.filename));
-      console.log(JSON.stringify(fs.readdirSync('scripts/migrations').filter(f=>f.endsWith('.sql')&&!applied.has(f))));await pool.end();
+    const applied = JSON.parse(node(`const {pool}=require('./db');(async()=>{
+      const [rows]=await pool.query('SELECT filename FROM schema_migrations');
+      console.log(JSON.stringify(rows.map(row=>row.filename)));await pool.end();
     })().catch(e=>{console.error(e.code);process.exitCode=1})`));
-    assert.deepEqual(missing, [], 'Apply and separately verify reviewed database migrations before releasing');
+    assertReleaseMigrations(applied);
     const before = snapshot(); save('protected-before.json', before);
     const databasePod = json('get', 'pods').items.find(p => p.spec.containers.some(c => /mamage-mysql/.test(c.image)) && p.status.phase === 'Running');
     if (!databasePod) throw Error('Database pod not found');
@@ -165,4 +174,4 @@ async function main() {
   } finally { fs.closeSync(lockFd); fs.unlinkSync(lock); }
 }
 if (require.main === module) main().catch(error => { console.error(error.message); process.exitCode = 1; });
-module.exports = { merge };
+module.exports = { merge, assertReleaseMigrations };

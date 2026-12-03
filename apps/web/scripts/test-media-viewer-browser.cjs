@@ -1,3 +1,4 @@
+const serveMedia = require('./fixtures/media-response.cjs');
 const fs = require('node:fs'), path = require('node:path'), http = require('node:http'), cp = require('node:child_process');
 const assert = require('node:assert/strict'), os = require('node:os');
 const { createRequire } = require('node:module');
@@ -53,22 +54,30 @@ const overlap = (a, b) => Math.max(0, Math.min(a.x + a.w, b.x + b.w) - Math.max(
       try {
         await context.addInitScript(zoom => { localStorage.setItem('mamage_jwt_token', 'isolated-viewer-fixture'); localStorage.setItem('mamage-ui-zoom', String(zoom)); }, zoom);
         if (scenario.theme) await context.addInitScript(theme => localStorage.setItem('mamage-viewer-appearance', JSON.stringify({ dark: theme === 'dark', blur: 20 })), scenario.theme);
+        const ocrOf = photo => photo.type === 'video' ? null : '横幅文字：第六届校园接力赛\nAI+ 创意社，检录区 ' + photo.id;
         const description = '活动现场，两名工作人员正在整理物资，桌面摆有证件和资料。';
         const photos = ['landscape', 'video', 'portrait'].map((kind, index) => ({ id: index + 11, projectId: 9001, title: kind === 'video' ? '活动现场 · 竖屏视频' : '校园活动纪实照片',
           originalFilename: '相机原片文件名_'.repeat(8) + kind + (kind === 'video' ? '.MOV' : '.JPG'),
           type: kind === 'video' ? 'video' : 'normal', url: `/api/image/${kind === 'video' ? 'video.mp4' : kind + '.jpg'}`, thumbUrl: `/api/image/${kind === 'portrait' ? 'portrait' : 'landscape'}.jpg`, unitId: 1,
           videoPlaybackUrl: '/api/image/video.mp4', photographerName: '摄影老师', photographerId: scenario.editable === false ? 8 : 7,
-          description, tags: ['校园活动', '纪实', '多人', '物资整理'], aiStatus: 'done', detailedDescription: description.repeat(8),
+          editRevision: 'viewer-fixture-r1', description, descriptionSource: 'ai', tagsSource: 'ai', tags: ['校园活动', '纪实', '多人', '物资整理', 'AI recommended'], aiStatus: 'done', detailedDescription: description.repeat(8),
           personObservationsEnabled: true,
           aiScore: 80, aiQuality: { reason: '主体清楚，画面完整。', flags: [] },
           videoAnalysis: kind === 'video' ? { global: { description: description.repeat(3), totalSemantic: description.repeat(10), tags: ['室内', '整理物资'] },
-            coverage: { duration: 4 }, segments: [{ start: 0, end: 2, description }, { start: 2, end: 4, description }], transcript: { status: 'disabled' } } : null,
+            coverage: { duration: 4 }, segments: [{ start: 0, end: 2, description }, { start: 2, end: 4, description }], transcript: { status: 'done', segments: Array.from({ length: 61 }, (_, n) => ({
+              start: n / 20, end: (n + 1) / 20, text: n === 57 ? '测量装置需要提前校准' : `校园访谈第 ${n + 1} 段`,
+            })) } } : null,
         }));
-        const album = { id: 9001, name: '媒体查看器验收', images: photos, count: 3, adminId: 7, unitId: 1 };
+        const largeAlbum = !detailsOnly && width === 1440 && zoom === 1 && kind === 'video';
+        if (largeAlbum) {
+          for (let i = 0; i < 120; i++) photos.push({ ...photos[i % 3], id: 100 + i, title: `活动资料 ${i + 1}` });
+        }
+        photos.forEach(photo => { photo.ocrText = ocrOf(photo); });
+        const album = { id: 9001, name: '媒体查看器验收', images: photos, count: photos.length, adminId: 7, unitId: 1 };
         const actor = { id: 7, name: '查看器测试', role: 'admin', activeUnitId: 1, canFaceSearch: true, metadataEditScope: 'own',
           permissions: ['projects.view', 'photos.view', 'photos.edit', 'photos.zip', 'upload.photo', 'tags.edit'] };
         const errors = [], edits = [];
-        let rejectEdit = false;
+        let rejectEdit = false, pendingAnalysis, rejectPixels = false;
         await context.route('**/api/**', async route => {
           const req = route.request(), p = new URL(req.url()).pathname;
           if (req.method() === 'PATCH' && /^\/api\/photos\/\d+$/.test(p)) {
@@ -76,20 +85,29 @@ const overlap = (a, b) => Math.max(0, Math.min(a.x + a.w, b.x + b.w) - Math.max(
             const photo = photos.find(photo => String(photo.id) === p.split('/').pop());
             const payload = req.postDataJSON();
             edits.push({ id: photo.id, ...payload });
-            Object.assign(photo, payload);
+            if (payload.recommend) {
+              photo.tags = [...new Set([...photo.tags, '推荐'])];
+              photo.tagsSource = 'editor';
+            } else Object.assign(photo, payload);
+            if (Object.hasOwn(payload, 'description')) photo.descriptionSource = 'editor';
+            if (Object.hasOwn(payload, 'tags')) photo.tagsSource = 'editor';
             return route.fulfill({ contentType: 'application/json', body: JSON.stringify(photo) });
           }
-          if (p === '/api/image/video.mp4') {
-            const range = /^bytes=(\d+)-(\d*)$/.exec(req.headers().range || '');
-            if (range) {
-              const start = Number(range[1]), end = Math.min(video.length - 1, range[2] ? Number(range[2]) : video.length - 1);
-              return route.fulfill({ status: 206, contentType: 'video/mp4', headers: { 'Accept-Ranges': 'bytes', 'Content-Range': `bytes ${start}-${end}/${video.length}` }, body: video.subarray(start, end + 1) });
-            }
-            return route.fulfill({ contentType: 'video/mp4', headers: { 'Accept-Ranges': 'bytes' }, body: video });
+          if (/^\/api\/photos\/\d+\/pixel-source$/.test(p)) {
+            if (rejectPixels) return route.fulfill({ status: 503, body: '' });
+            const imageKind = Number(p.split('/')[3]) === 13 ? 'portrait' : 'landscape';
+            return route.fulfill({ contentType: 'image/jpeg', headers: { 'X-MaMage-Tone-Engine': 'mamage-tone-v3-srgb' }, body: images[imageKind] });
           }
+          if (p === '/api/image/video.mp4') return serveMedia(route, video, 'video/mp4');
           if (p.startsWith('/api/image/')) return route.fulfill({ contentType: 'image/jpeg', body: images[p.includes('portrait') ? 'portrait' : 'landscape'] });
           if (p === '/api/photos/search') {
-            const list = photos.filter(photo => photo.type !== 'video').slice(kind === 'portrait' ? 1 : 0, kind === 'portrait' ? 2 : 1);
+            const item = photos.find(photo => photo.id === (kind === 'portrait' ? 13 : kind === 'video' ? 12 : 11));
+            const list = [{ ...item, url: kind === 'video' ? '/api/image/camera-original.mov' : '/api/image/full-' + kind + '.jpg',
+              thumbUrl: kind === 'video' && width < 500 ? null : item.thumbUrl,
+              matchEvidence: kind === 'video'
+                ? { source: 'transcript', text: '校园活动', excerpt: '明天是校园活动开放日', startSeconds: 2.85, endSeconds: 3.1 }
+                : { source: 'ocr', text: 'ai+', excerpt: item.ocrText.split('\n')[1] },
+              playbackUrl: kind === 'video' ? '/api/image/video.mp4?search-player' : null }];
             const search = { aiUsed: false, chips: [] };
             return route.fulfill({ contentType: 'application/x-ndjson', body: [
               { type: 'results', data: { list, search, total: 1 } }, { type: 'complete', data: { total: 1, hasMore: false, search } },
@@ -98,11 +116,16 @@ const overlap = (a, b) => Math.max(0, Math.min(a.x + a.w, b.x + b.w) - Math.max(
           let data = {};
           if (p === '/api/users/me') data = actor;
           else if (p === '/api/workspaces') data = { enabled: true, activeUnitId: 1, units: [{ id: 1, name: '测试小组', role: 'manager' }] };
-          else if (p === '/api/projects/9001') data = album;
+          else if (p === '/api/projects/9001') data = { ...album, images: photos.map(({ ocrText, ...photo }) => photo) };
           else if (p === '/api/photos') data = { list: photos, total: 3, hasMore: false };
+          else if (p === '/api/photos/11' && pendingAnalysis) {
+            await pendingAnalysis;
+            data = photos[0];
+          }
           else if (/^\/api\/photos\/\d+$/.test(p)) data = photos.find(photo => String(photo.id) === p.split('/').pop());
           else if (p.endsWith('/faces/observations')) data = { enabled: true, status: 'done', people: Array.from({ length: 6 }, (_, index) => ({
             faceId: index + 1, faceNo: index + 1, personName: `测试人物 ${index + 1}`, identityStatus: 'confirmed', status: 'ready',
+            identityLabel: ['人工点选归属', '系统自动关联', '沿用原照人工归属', '人工分组归属'][index],
             position: '前排右侧', clothing: { upper: '深色外套，蓝色衬衫', lower: '黑色长裤' }, actions: ['端坐', '双手交握'], heldObjects: [],
             description: '位于前排右侧，身穿深色外套和蓝色衬衫，端坐并双手交握。'.repeat(3),
           })) };
@@ -113,18 +136,21 @@ const overlap = (a, b) => Math.max(0, Math.min(a.x + a.w, b.x + b.w) - Math.max(
         await page.goto(base + `/?projectId=9001&photoId=${kind === 'video' ? 12 : kind === 'portrait' ? 13 : 11}`);
         await page.locator('.viewer-overlay.is-open').waitFor();
         await page.waitForTimeout(500);
-        const media = page.locator('.viewer-slide.is-active .viewer-carousel-img');
+        const media = page.locator('.viewer-slide.is-active :is(img,video).viewer-carousel-img');
         if (kind === 'video') await media.evaluate(video => new Promise(resolve => { if (video.readyState >= 1) return resolve(); video.addEventListener('loadedmetadata', resolve, { once: true }); }));
         else await media.evaluate(image => image.decode());
+        if (largeAlbum) {
+          assert.equal(await page.locator('.viewer-carousel :is(img,video)').count(), 1, 'Opening a large album mounts only the selected media');
+        }
         const toggle = page.getByRole('button', { name: '显示信息', exact: true });
         if (await toggle.count()) await toggle.click();
         assert.equal(await page.locator('.viewer-sidebar-head strong').innerText(), photos.find(photo => photo.id === (kind === 'video' ? 12 : kind === 'portrait' ? 13 : 11)).originalFilename);
         assert.ok(await page.locator('.viewer-sidebar-head strong').evaluate(el => el.scrollWidth <= el.clientWidth + 1 && el.scrollHeight <= el.clientHeight + 1), 'Long original filenames wrap instead of being hidden or overflowing');
         assert.equal(await page.locator('.viewer-file-info').count(), 0, 'Do not duplicate the filename below the information heading');
-        const measure = async () => {
+        const measure = async (displayedMedia = media) => {
           // Read all rectangles in the same frame: separate awaits can compare
           // a photo from one animation frame with a panel from the next.
-          const measured = await media.evaluate(media => {
+          const measured = await displayedMedia.evaluate(media => {
             const rect = element => { const r = element.getBoundingClientRect(); return { x: r.x, y: r.y, w: r.width, h: r.height }; };
             const controls = [...document.querySelectorAll('.viewer-panel-slot, .viewer-topbar, .viewer-dock-actions, .viewer-nav, .ui-zoom-control')]
               .filter(el => !el.closest('[inert]') && getComputedStyle(el).visibility !== 'hidden' && el.getClientRects().length);
@@ -138,8 +164,50 @@ const overlap = (a, b) => Math.max(0, Math.min(a.x + a.w, b.x + b.w) - Math.max(
         };
         if (artifactDir) await page.screenshot({ path: path.join(artifactDir, `${kind}-${width}-${height}-${zoom}-before.png`), animations: 'disabled' });
         await measure();
+        if (kind === 'video' && zoom === 1 && (width === 1440 || width === 390)) {
+          const expand = page.locator('.viewer-video-semantic-toggle');
+          await expand.click();
+          const transcript = page.getByRole('region', { name: '声音转文字', exact: true });
+          const lines = transcript.locator('.viewer-video-transcript-list button');
+          assert.equal(await lines.count(), 8);
+          await transcript.getByRole('button', { name: '再看 40 段', exact: true }).click();
+          assert.equal(await lines.count(), 48);
+          const search = transcript.getByRole('searchbox', { name: '查找转写内容' });
+          await search.fill('校准');
+          await transcript.getByText('找到 1 段', { exact: true }).waitFor();
+          assert.equal(await lines.first().locator('time').innerText(), '00:02.850 – 00:02.900');
+          await lines.first().click();
+          await page.waitForFunction(() => document.querySelector('.viewer-slide.is-active video')?.currentTime >= 2.8);
+          await media.evaluate(video => video.pause());
+          if (artifactDir) await transcript.screenshot({ path: path.join(artifactDir, `transcript-match-${width}.png`) });
+          await search.fill('没有这句话');
+          await transcript.getByText('已转写内容中没有匹配片段', { exact: true }).waitFor();
+          await search.fill('');
+          assert.equal(await lines.count(), 8);
+          await expand.click();
+        }
         if (kind !== 'video') {
           const detail = page.locator('.viewer-photo-details').filter({ has: page.getByText('详细描述', { exact: true }) });
+          const ocr = page.locator('details').filter({ has: page.getByText('图中文字 · AI 识别', { exact: true }) });
+          await ocr.locator('summary').click();
+          const expectedText = ocrOf(photos[kind === 'portrait' ? 2 : 0]);
+          assert.equal(await ocr.locator('p').innerText(), expectedText);
+          if (artifactDir && zoom === 1 && [390, 1440].includes(width)) {
+            await page.screenshot({ path: path.join(artifactDir, `ocr-${kind}-${width}.png`), animations: 'disabled' });
+          }
+          await page.evaluate(() => Object.defineProperty(navigator, 'clipboard', { configurable: true,
+            value: { writeText: async text => { window.fixtureOcrClipboard = text; } } }));
+          const copy = ocr.getByRole('button', { name: '复制图中文字' });
+          await copy.click();
+          assert.equal(await page.evaluate(() => window.fixtureOcrClipboard), expectedText);
+          await page.evaluate(() => {
+            Object.defineProperty(navigator, 'clipboard', { configurable: true, value: undefined });
+            document.execCommand = () => false;
+          });
+          await copy.click();
+          assert.equal(await page.evaluate(() => window.getSelection().toString()), expectedText, 'Clipboard denial leaves the complete OCR text selected');
+          await page.evaluate(() => { delete document.execCommand; delete navigator.clipboard; window.getSelection().removeAllRanges(); });
+          await ocr.locator('summary').click();
           const people = page.locator('.viewer-person-observations');
           const assertReachable = async (target, label) => {
             await target.evaluate(el => el.scrollIntoView({ block: 'end', behavior: 'instant' }));
@@ -174,6 +242,9 @@ const overlap = (a, b) => Math.max(0, Math.min(a.x + a.w, b.x + b.w) - Math.max(
           await detail.locator('summary').click();
           await people.locator('summary').click();
           await people.locator('.viewer-person-observation').nth(5).waitFor();
+          for (const label of ['人工点选归属', '系统自动关联', '沿用原照人工归属', '人工分组归属', '归属来源未记录']) {
+            await people.getByText(label, { exact: true }).first().waitFor();
+          }
           await assertPanelFilled();
           await assertReachable(people.locator('.viewer-person-observation-description').last(), 'Last person observation');
           await detail.locator('summary').click();
@@ -193,15 +264,21 @@ const overlap = (a, b) => Math.max(0, Math.min(a.x + a.w, b.x + b.w) - Math.max(
             continue;
           }
         }
-        const editor = page.getByRole('textbox', { name: '描述', exact: true });
+        const editor = page.getByRole('textbox', { name: /^描述(?: · (AI 生成|人工编辑))?$/ });
         assert.equal(await editor.count(), 1, 'Description is editable directly inside details');
+        assert.match(await page.locator('label[for="viewer-description"]').innerText(), /AI 生成/);
         await editor.fill(description + '补充现场信息');
-        await page.getByRole('textbox', { name: '标签', exact: true }).fill('现场记录');
+        await page.getByRole('textbox', { name: /^标签(?: · (AI 生成|人工编辑))?$/ }).fill('现场记录，采访；现场记录');
         await page.getByRole('button', { name: '保存', exact: true }).click();
         await page.getByRole('button', { name: '保存', exact: true }).waitFor({ state: 'detached' });
         assert.equal(edits.length, 1);
         assert.equal(edits[0].description, description + '补充现场信息');
         assert.ok(edits[0].tags.includes('现场记录'), 'Saving includes uncommitted tag input');
+        assert.equal(edits[0].tags.filter(tag => tag === '现场记录').length, 1);
+        assert.ok(edits[0].tags.includes('采访'));
+        assert.match(await page.locator('label[for="viewer-description"]').innerText(), /人工编辑/);
+        assert.ok(edits[0].tags.includes('AI recommended'), 'An editorial tag update preserves hidden quality metadata');
+        assert.equal(await page.getByRole('button', { name: '移除标签 AI recommended', exact: true }).count(), 0);
         await editor.fill('不保存的修改');
         await page.getByRole('button', { name: '撤销', exact: true }).click();
         assert.equal(await editor.inputValue(), description + '补充现场信息');
@@ -212,7 +289,15 @@ const overlap = (a, b) => Math.max(0, Math.min(a.x + a.w, b.x + b.w) - Math.max(
           await page.getByRole('alert').filter({ hasText: '没有修改' }).waitFor();
           assert.equal(await editor.inputValue(), '权限被撤回后的草稿', 'Failed saves preserve the draft');
           rejectEdit = false;
-          await page.getByRole('button', { name: '撤销', exact: true }).click();
+          await page.getByRole('button', { name: '保存', exact: true }).click();
+          await page.getByRole('button', { name: '保存', exact: true }).waitFor({ state: 'detached' });
+          assert.deepEqual(edits.at(-1), { id: 11, description: '权限被撤回后的草稿' });
+          const recommend = page.getByRole('button', { name: '推荐', exact: true });
+          await recommend.click();
+          await recommend.waitFor({ state: 'detached' });
+          assert.deepEqual(edits.at(-1), { id: 11, recommend: true });
+          assert.ok(photos[0].tags.includes('AI recommended') && photos[0].tags.includes('推荐'));
+
         }
         if (kind === 'video') {
           await page.getByRole('button', { name: '展开', exact: true }).click(); await measure();
@@ -232,22 +317,58 @@ const overlap = (a, b) => Math.max(0, Math.min(a.x + a.w, b.x + b.w) - Math.max(
         await page.getByRole('button', { name: '隐藏信息', exact: true }).click();
         await page.getByRole('button', { name: '显示信息', exact: true }).click(); await measure();
         if (kind !== 'video') {
-          await page.getByTitle('调色', { exact: true }).click(); await page.locator('.viewer-tone-panel').waitFor(); await measure();
+          const checkRetry = width === 1440 && zoom === 1;
+          rejectPixels = checkRetry;
+          await page.getByTitle('调色', { exact: true }).click(); await page.locator('.viewer-tone-panel').waitFor();
+          if (checkRetry) {
+            await page.getByRole('alert').filter({ hasText: '无法读取照片像素' }).waitFor();
+            assert.equal(await page.getByText('正在读取原画质图片').count(), 0);
+            rejectPixels = false;
+            await page.getByRole('button', { name: '重试预览' }).click();
+          }
+          const canvas = page.locator('.viewer-slide.is-active canvas.viewer-adjusted-canvas');
+          await canvas.waitFor({ state: 'visible' }); await measure(canvas);
           const titleBefore = await page.locator('.viewer-topbar-title').innerText();
-          await page.locator('.viewer-tone-slider input').first().focus(); await page.keyboard.press('ArrowRight');
+          await page.getByRole('slider', { name: /曝光/ }).focus(); await page.keyboard.press('ArrowRight');
           assert.equal(await page.locator('.viewer-topbar-title').innerText(), titleBefore, 'Slider keys must not change the selected photo');
-          await page.locator('.viewer-tone-close').click(); await measure();
+          await page.locator('.viewer-tone-panel').getByRole('button', { name: '关闭调色' }).click(); await measure();
         } else {
           await media.focus(); await page.keyboard.press('ArrowRight');
           assert.match(await page.locator('.viewer-topbar-title').innerText(), /视频/, 'Native video keys must not advance the album');
           const center = await media.boundingBox(); await page.mouse.move(center.x + center.width * 0.2, center.y + center.height - 20); await page.mouse.down();
           await page.mouse.move(center.x + center.width * 0.8, center.y + center.height - 20); await page.mouse.up();
           assert.match(await page.locator('.viewer-topbar-title').innerText(), /视频/, 'Scrubbing must not trigger album swipes');
+          if (largeAlbum) {
+            const player = await media.elementHandle();
+            await player.evaluate(video => { video.muted = true; return video.play(); });
+            await page.getByRole('button', { name: '下一张', exact: true }).click();
+            await page.waitForFunction(() => new URL(location.href).searchParams.get('photoId') === '13');
+            await page.locator('.viewer-slide.is-active img').evaluate(image => image.decode());
+            assert.equal(await player.evaluate(video => video.paused && !video.isConnected), true, 'Leaving the clip stops offscreen playback');
+            assert.equal(await page.locator('.viewer-carousel video').count(), 0);
+            await page.getByRole('button', { name: '上一张', exact: true }).click();
+            await page.waitForFunction(() => new URL(location.href).searchParams.get('photoId') === '12');
+            await player.dispose();
+          }
         }
         await page.locator('.viewer-topbar-close').focus(); await page.keyboard.press('Shift+Tab');
         assert.ok(await page.evaluate(() => document.querySelector('.viewer-overlay').contains(document.activeElement)), 'Keyboard focus stays in the viewer');
         await page.keyboard.press('Escape'); await page.locator('.viewer-overlay').waitFor({ state: 'detached' });
         if (width === 1440 && zoom === 1 && kind === 'landscape') {
+          let releaseAnalysis;
+          pendingAnalysis = new Promise(resolve => { releaseAnalysis = resolve; });
+          Object.assign(photos[0], { description: '', tags: [], aiStatus: 'pending', tagsSource: null, descriptionSource: null });
+          await page.goto(base + '/?projectId=9001&photoId=11');
+          await editor.fill('编辑正在核对的图注');
+          Object.assign(photos[0], { description: '稍后返回的 AI 图注', tags: ['新分析标签'], aiStatus: 'done', tagsSource: 'ai', descriptionSource: 'ai' });
+          releaseAnalysis();
+          await page.getByRole('button', { name: '移除标签 新分析标签' }).waitFor();
+          assert.equal(await editor.inputValue(), '编辑正在核对的图注', 'Analysis only refreshes fields the editor has not changed');
+          await page.getByRole('button', { name: '保存', exact: true }).click();
+          await page.getByRole('button', { name: '保存', exact: true }).waitFor({ state: 'detached' });
+          assert.deepEqual(edits.at(-1), { id: 11, description: '编辑正在核对的图注' });
+          assert.match(await page.locator('label[for="viewer-tag-input"]').innerText(), /AI 生成/);
+          pendingAnalysis = null;
           photos[0].photographerId = 8;
           const savedFilename = photos[0].originalFilename, savedTitle = photos[0].title;
           photos[0].originalFilename = null;
@@ -263,18 +384,98 @@ const overlap = (a, b) => Math.max(0, Math.min(a.x + a.w, b.x + b.w) - Math.max(
           photos[0].photographerId = 7;
           photos[0].originalFilename = savedFilename; photos[0].title = savedTitle;
         }
-        if (kind !== 'video' && zoom === 1 && width >= 390) {
+        if (zoom === 1 && width >= 390) {
+          const mediaReads = [];
+          page.on('request', req => mediaReads.push(new URL(req.url()).pathname));
           await page.goto(base);
           await page.locator('.album-desktop').waitFor();
           const search = page.getByRole('textbox', { name: '用自然语言搜索项目、照片、人物或场景', exact: true });
-          await search.fill('校园活动'); await page.keyboard.press('Enter');
-          await page.getByTitle('点击预览大图', { exact: true }).click();
-          await page.getByRole('dialog', { name: '照片预览', exact: true }).waitFor();
-          const info = page.getByRole('button', { name: '显示信息', exact: true }); if (await info.count()) await info.click();
-          assert.equal(await page.locator('.viewer-sidebar-head strong').innerText(), photos.find(photo => photo.id === (kind === 'portrait' ? 13 : 11)).originalFilename);
-          await page.locator('.viewer-slide.is-active img').evaluate(image => image.decode()); await measure();
-          if (artifactDir) await page.screenshot({ path: path.join(artifactDir, `global-${kind}-${width}.png`), animations: 'disabled' });
+          await search.fill(kind === 'video' ? '校园活动' : 'ai+'); await page.keyboard.press('Enter');
+          if (kind === 'video') {
+            const openVideo = page.getByTitle('点击预览视频', { exact: true });
+            await openVideo.waitFor({ timeout: 3000 });
+            assert.ok(!mediaReads.includes('/api/image/camera-original.mov'), 'A video result must not load the original file as a poster');
+            await page.getByText('视频原话 · 00:02 · 明天是校园活动开放日', { exact: true }).first().waitFor();
+            await openVideo.click();
+            const player = page.getByRole('dialog', { name: '视频预览', exact: true }).locator('video[controls]');
+            await page.waitForFunction(() => {
+              const player = document.querySelector('[role="dialog"] video[controls]');
+              return player && player.paused && Math.abs(player.currentTime - 2.85) < 0.02;
+            });
+            await player.evaluate(async video => { video.muted = true; await video.play(); window.searchPreviewPlayer = video; });
+            assert.match(await player.evaluate(video => video.currentSrc), /video\.mp4\?search-player$/);
+            if (artifactDir) await page.screenshot({ path: path.join(artifactDir, `global-video-${width}.png`), animations: 'disabled' });
+          } else {
+            await page.getByTitle('点击预览大图', { exact: true }).click();
+            await page.getByRole('dialog', { name: '照片预览', exact: true }).waitFor();
+            const info = page.getByRole('button', { name: '显示信息', exact: true }); if (await info.count()) await info.click();
+            assert.equal(await page.locator('.viewer-sidebar-head strong').innerText(), photos.find(photo => photo.id === (kind === 'portrait' ? 13 : 11)).originalFilename);
+            const searchPhoto = photos.find(photo => photo.id === (kind === 'portrait' ? 13 : 11));
+            const sourceText = { ai: 'AI 生成', editor: '人工编辑' };
+            const expectedSources = [[searchPhoto.description, '图注', searchPhoto.descriptionSource], [searchPhoto.tags.length, '标签', searchPhoto.tagsSource]]
+              .filter(([present, , source]) => present && sourceText[source]).map(([, field, source]) => field + ' · ' + sourceText[source]);
+            assert.deepEqual(await page.locator('.viewer-metadata-source').allInnerTexts(), expectedSources);
+            const previewImage = page.locator('.viewer-slide.is-active img');
+            await previewImage.evaluate(image => image.decode()); await measure();
+            const ocr = page.locator('details').filter({ has: page.getByText('图中文字 · AI 识别', { exact: true }) });
+            assert.equal(await ocr.getAttribute('open'), '', 'Matching OCR text opens in the search preview');
+            assert.deepEqual(await ocr.locator('mark').allTextContents(), ['AI+']);
+            assert.equal(await ocr.locator('p').innerText(), ocrOf(photos[kind === 'portrait' ? 2 : 0]));
+            assert.ok(!mediaReads.includes('/api/image/full-' + kind + '.jpg'), 'Keep full resolution on demand');
+            const originalButton = page.getByRole('button', { name: '原图', exact: true });
+            if (width === 1440 && kind === 'landscape') {
+              await page.route('**/api/image/full-landscape.jpg', route => route.fulfill({
+                status: 503, headers: { 'Cache-Control': 'no-store' }, body: '',
+              }), { times: 1 });
+              await originalButton.click();
+              await page.getByRole('status').filter({ hasText: '已切回缩略图' }).waitFor();
+              await previewImage.evaluate(image => image.decode());
+              assert.doesNotMatch(await previewImage.getAttribute('src'), /full-/);
+              assert.equal(mediaReads.filter(path => path === '/api/image/full-landscape.jpg').length, 1);
+            }
+            await originalButton.click();
+            await previewImage.evaluate(image => image.decode());
+            assert.match(await previewImage.getAttribute('src'), /full-/);
+            await page.getByRole('button', { name: '缩略图', exact: true }).click();
+            await previewImage.evaluate(image => image.decode());
+            assert.doesNotMatch(await previewImage.getAttribute('src'), /full-/);
+            if (artifactDir) await page.screenshot({ path: path.join(artifactDir, `global-${kind}-${width}.png`), animations: 'disabled' });
+          }
           await page.keyboard.press('Escape'); await page.locator('.viewer-overlay').waitFor({ state: 'detached' });
+          if (kind === 'video') assert.equal(await page.evaluate(() => window.searchPreviewPlayer.paused && !window.searchPreviewPlayer.isConnected), true);
+        }
+        if (largeAlbum) {
+          const pending = Array.from({ length: 12 }, (_, i) => ({
+            ...photos[0], id: 9100 + i, description: '', tags: [], aiStatus: 'pending',
+          }));
+          photos.push(...pending);
+          await page.addInitScript(records => {
+            const original = window.fetch;
+            window.pendingPhotoReads = [];
+            window.fetch = (url, options) => {
+              const id = Number(new URL(url, location.href).pathname.match(/^\/api\/photos\/(\d+)$/)?.[1]);
+              const record = records.find(photo => photo.id === id);
+              if (!record) return original(url, options);
+              return new Promise(resolve => window.pendingPhotoReads.push({
+                signal: options.signal, release: () => resolve(Response.json(record)),
+              }));
+            };
+          }, pending);
+          await page.goto(base + '/?projectId=9001');
+          await page.waitForFunction(() => window.pendingPhotoReads.length > 0);
+          await page.waitForTimeout(200);
+          const active = await page.evaluate(() => window.pendingPhotoReads.length);
+          await page.getByRole('button', { name: '返回上一页', exact: true }).first().click();
+          await page.locator('.album-desktop').waitFor();
+          const cancelled = await page.evaluate(() => {
+            const reads = window.pendingPhotoReads;
+            reads.forEach(read => read.release());
+            return reads.every(read => read.signal?.aborted);
+          });
+          assert.ok(cancelled, `Leaving the album did not abort all ${active} active reads`);
+          assert.ok(active <= 4, `12 unfinished photos triggered ${active} simultaneous reads`);
+          await page.waitForTimeout(2100);
+          assert.equal(await page.evaluate(() => window.pendingPhotoReads.length), active, 'Late results cannot restart polling after leaving');
         }
         assert.deepEqual(errors, []);
         results.push({ ...scenario, effectiveZoom: await page.evaluate(() => Number(getComputedStyle(document.documentElement).zoom)), noObstruction: true });

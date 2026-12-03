@@ -1,3 +1,4 @@
+import { workspaceHeaders } from './utils/workspaceHeaders.mjs';
 import React from 'react';
 import { Button } from './ui';
 import { IconSearch, IconPlus, IconChevronLeft, IconChevronRight, IconDownload, IconClose } from './ui/icons';
@@ -12,7 +13,7 @@ const kinds = { discover: '发现文章', fetch: '逆向采集', analyze: '文�
 const time = value => value ? new Date(Number(value)).toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai', hour12: false }) : '尚无记录';
 // 目录检查的来源只显示主机名+路径，避免把完整 URL 铺到界面上。
 const sourceLabel = value => { try { const url = new URL(value); return (url.hostname.replace(/^www\./, '') + url.pathname).replace(/\/$/, '').slice(0, 80); } catch { return '来源'; } };
-function errorMessage(error) { try { return JSON.parse(error.body).message || error.message; } catch { return error.message || '读取失败'; } }
+function errorMessage(error) { return error?.message || '读取失败'; }
 function Evidence({ values = [] }) { return <div className="wxm-evidence">{values.map((value, index) => <blockquote key={index}>{value}</blockquote>)}</div>; }
 function Learning({ analysis, dimensions = {} }) {
   if (!analysis) return <p className="wxm-empty">尚未完成文风分析</p>;
@@ -55,7 +56,7 @@ function ArticleDetail({ article, dimensions, onBack, onArticle }) {
 }
 export default function WechatMonitor({ workspaceId }) {
   const api = React.useCallback((path, options = {}) => request('/api/wechat-monitor' + path, { ...options,
-    headers: { 'X-Mamage-Unit-Id': workspaceId ? String(workspaceId) : 'legacy', ...options.headers } }), [workspaceId]);
+    headers: { ...options.headers, ...workspaceHeaders(workspaceId) } }), [workspaceId]);
   const [overview, setOverview] = React.useState(null), [tab, setTab] = React.useState('articles');
   const [accountId, setAccountId] = React.useState(''), [scene, setScene] = React.useState(''), [query, setQuery] = React.useState('');
   const [search, setSearch] = React.useState(''), [page, setPage] = React.useState(1), [refresh, setRefresh] = React.useState(0);

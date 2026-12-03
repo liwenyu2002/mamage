@@ -1,3 +1,4 @@
+import { movePopupFocus } from './PopupMenu';
 import React from 'react';
 import { createRoot } from 'react-dom/client';
 import { createPortal } from 'react-dom';
@@ -430,17 +431,6 @@ function GlassSelect({ label, value, options = [], onChange, placeholder = 'è¯·é
 
   React.useEffect(() => () => clearTimeout(closeTimer.current), []);
 
-  const onMenuKeyDown = (event) => {
-    if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) return;
-    event.preventDefault();
-    const items = [...menuRef.current.querySelectorAll('[role="option"]:not(:disabled)')];
-    if (!items.length) return;
-    const current = items.indexOf(document.activeElement);
-    const next = event.key === 'Home' ? 0 : event.key === 'End' ? items.length - 1
-      : (current + (event.key === 'ArrowDown' ? 1 : -1) + items.length) % items.length;
-    items[next]?.focus();
-  };
-
   return <div className={cx('mamage-glass-select', className)}>
     {label ? <span className="mamage-field-label">{label}</span> : null}
     <button ref={triggerRef} type="button" className="mamage-glass-select-trigger mamage-select-selection"
@@ -458,7 +448,7 @@ function GlassSelect({ label, value, options = [], onChange, placeholder = 'è¯·é
     </button>
     {menuMounted && position && createPortal(<div ref={menuRef} id={menuId} role="listbox"
       aria-label={label || placeholder} className={cx('mamage-glass-select-menu', 'mamage-popover-content', expanded ? 'is-open' : 'is-closing')}
-      style={position} onKeyDown={onMenuKeyDown}>
+      style={position} onKeyDown={movePopupFocus}>
       {options.map((item) => <button type="button" role="option" key={String(item.value)}
         disabled={item.disabled} aria-selected={String(item.value) === String(value)}
         onClick={() => { onChange?.(item.value, item); closeMenu(); triggerRef.current?.focus(); }}>

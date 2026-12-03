@@ -125,7 +125,8 @@ const { createTonePreview } = require('./serve-photo-tone.cjs');
           await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
           await assertSplit(30); await cdp.detach();
         }
-        assert.equal(await page.locator('.viewer-slide.is-active img[alt="viewer-0"]').count(), 1, 'Divider drag must not swipe to another photo');
+        assert.equal(new URL(page.url()).searchParams.get('photoId'), '11', 'Divider drag must not swipe to another photo');
+        assert.equal(await page.locator('.viewer-slide.is-active img').getAttribute('alt'), fixture.photos[0].description || fixture.photos[0].title);
         await page.screenshot({ path: path.join(output, `compare-${width}.png`), animations: 'disabled' });
         await hold.focus(); await page.keyboard.down(' '); await waitView('original');
         await page.keyboard.up(' '); await waitView('split');

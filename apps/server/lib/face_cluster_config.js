@@ -1,15 +1,9 @@
+const { envNum } = require('./face_settings');
 const { pool } = require('../db');
 
 const DEFAULT_MATCH_THRESHOLD = 0.36;
 const MIN_THRESHOLD = 0.2;
 const MAX_THRESHOLD = 0.95;
-
-function envNum(name, fallback) {
-  const raw = process.env[name];
-  if (raw === undefined || raw === null || String(raw).trim() === '') return fallback;
-  const n = Number(raw);
-  return Number.isFinite(n) ? n : fallback;
-}
 
 function clampThreshold(v) {
   if (v === null || v === undefined || String(v).trim() === '') return null;

@@ -67,6 +67,7 @@
 .tone-crop .ReactCrop__crop-selection { border-radius: 0; }
 .tone-crop .ReactCrop__drag-handle { background: white; border: 1px solid #313638; }
 .tone-crop .ReactCrop__drag-handle::after { position: absolute; inset: -9px; content: ''; }
+.tone-retry-preview { border: 1px solid currentColor; border-radius: 6px; padding: 7px 12px; background: transparent; color: inherit; cursor: pointer; }
 .tone-source-loading { padding: 20px; font-size: 13px; color: var(--viewer-muted); }
 .viewer-overlay--workspace .has-tone-side-compare .viewer-face-image-surface { width: 100%; }
 @media (pointer: coarse) {

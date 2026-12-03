@@ -1,3 +1,6 @@
+import { describePhotoTag } from './imageDescription';
+import { escapeHtml } from '../utils/escapeHtml.js';
+export { escapeHtml };
 // 公众号排版渲染引擎（样式块自选模型）。
 // 约束来源：公众号编辑器粘贴后只有"内联 style 属性"能存活，class/position/flex/grid/transform/id/<style>/<script>
 // 一律被吞掉——所有视觉效果都靠多层 <section> 嵌套 + 内联 background/border/border-radius/display 手搓，
@@ -9,6 +12,7 @@
 //   2. 旧路径：themeKey（5 选 1 的旧主题名），内部通过 THEME_PRESETS 映射成等价的 blockConfig 后走同一套渲染，
 //      不再维护第二套独立的渲染逻辑。
 import { marked } from 'marked';
+import { parseNewsMarkdown } from '../utils/newsMarkdown.js';
 import DOMPurify from 'dompurify';
 import { BUILTIN_BLOCKS } from './builtinBlocks.js';
 import { derivePalette } from './themeColor.js';
@@ -18,18 +22,7 @@ const FALLBACK_IMG = 'data:image/svg+xml;utf8,' + encodeURIComponent(
   '<svg xmlns="http://www.w3.org/2000/svg" width="120" height="80"><rect width="120" height="80" fill="#eee"/><text x="60" y="44" font-size="12" fill="#999" text-anchor="middle">图片缺失</text></svg>',
 );
 
-const FONT_STACK = "-apple-system,BlinkMacSystemFont,'Helvetica Neue','PingFang SC','Microsoft YaHei',sans-serif";
-
-// title/digest/alt/href 来自外部输入（markdown 原文或调用方 props），是未经 marked 处理的原始字符串，
-// 拼进模板字符串前必须手动转义
-function escapeHtml(str) {
-  return String(str == null ? '' : str)
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-    .replace(/'/g, '&#39;');
-}
+export const FONT_STACK = "-apple-system,BlinkMacSystemFont,'Helvetica Neue','PingFang SC','Microsoft YaHei',sans-serif";
 
 // accent 只允许 #RRGGBB 六位十六进制——一是防止把非法值拼进 style 属性造成属性逃逸，
 // 二是保证"accent + 两位十六进制透明度后缀"这种渐变技巧（见 PRESET_BLOCK_IDS.md）拼出来的颜色始终合法。
@@ -110,6 +103,12 @@ export function applyBlock(block, slots) {
     out = out.split('{{accent2}}').join(pal.accent);
   }
 
+  if (src && typeof s.altText === 'string') {
+    out = out.replace(/<img\b[^>]*>/gi, tag => {
+      const match = /\ssrc\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/i.exec(tag);
+      return (match?.[1] ?? match?.[2] ?? match?.[3]) === src ? describePhotoTag(tag, s.altText) : tag;
+    });
+  }
   return out;
 }
 
@@ -135,7 +134,7 @@ function indexBlocksById(blocks) {
 export const BUILTIN_BLOCKS_BY_ID = indexBlocksById(BUILTIN_BLOCKS);
 
 // 缺块兜底映射（minimal 系列必须始终存在于 builtinBlocks 中）
-const FALLBACK_BLOCK_IDS = {
+export const DEFAULT_BLOCK_IDS = {
   h2: 'builtin-h2-minimal',
   h3: 'builtin-h3-minimal',
   quote: 'builtin-quote-minimal',
@@ -144,14 +143,14 @@ const FALLBACK_BLOCK_IDS = {
   signoff: 'builtin-signoff-end-badge',
 };
 
-function lookupBlock(blocksById, type, id) {
+export function lookupBlock(blocksById, type, id) {
   const block = blocksById[id];
   if (!block) {
     // 缺块（提取块被删除/草稿引用了失效 id）回退到 minimal 预设的同类型块，绝不让整页预览挂掉
-    const fallbackId = FALLBACK_BLOCK_IDS[type];
+    const fallbackId = DEFAULT_BLOCK_IDS[type];
     const fallback = fallbackId ? BUILTIN_BLOCKS_BY_ID[fallbackId] : null;
     if (fallback) {
-      console.warn(`[themes] 样式块缺失 type=${type} id=${id}，已回退 ${fallbackId}`);
+      if (id) console.warn(`[themes] 样式块缺失 type=${type} id=${id}，已回退 ${fallbackId}`);
       return fallback;
     }
     throw new Error(`未找到样式块：type=${type} id=${id}，请检查 blockConfig 与 blocksById 是否匹配`);
@@ -287,22 +286,31 @@ function normalizeBlockConfig(blockConfigInput, themeKey) {
 
 // 正文 p/ul/ol/li/strong/a（以及少见的 markdown 内嵌 h1）的基础内联样式，由 blockConfig.body + accent 生成，
 // 不属于"块"——contracts.md 明确正文段落样式走 body 配置而非块引用
-function computeBodyStyles(blockConfig) {
-  const body = blockConfig.body || DEFAULT_BODY;
+export function paragraphTypography(body = {}) {
+  body = body || {};
   const fontSize = Number(body.fontSize) || DEFAULT_BODY.fontSize;
-  const lineHeight = body.lineHeight || DEFAULT_BODY.lineHeight;
-  const justify = body.justify !== false;
-  const textIndent = Boolean(body.textIndent);
+  const letterSpacing = Number(body.letterSpacing), paraSpacing = Number(body.paraSpacing);
+  return {
+    fontSize: `${fontSize}px`, lineHeight: String(body.lineHeight || DEFAULT_BODY.lineHeight),
+    color: HEX_COLOR_RE.test(String(body.color || '')) ? body.color : '#333333',
+    letterSpacing: body.letterSpacing != null && Number.isFinite(letterSpacing) ? `${letterSpacing}px` : '0.03em',
+    textAlign: body.justify !== false ? 'justify' : 'left', textIndent: body.textIndent ? '2em' : undefined,
+    marginTop: 0, marginRight: 0, marginLeft: 0,
+    marginBottom: body.paraSpacing != null && Number.isFinite(paraSpacing) ? `${paraSpacing}px` : '20px',
+  };
+}
+
+export function computeBodyStyles(blockConfig) {
+  const style = paragraphTypography(blockConfig.body);
   const accent = sanitizeAccent(blockConfig.accent) || '#1a1a1a';
-  const align = justify ? 'justify' : 'left';
-  const indent = textIndent ? 'text-indent:2em;' : '';
+  const indent = style.textIndent ? `text-indent:${style.textIndent};` : '';
   return {
     h1: `font-size:22px;font-weight:700;color:${accent};line-height:1.5;text-align:center;margin:0 0 20px;`,
-    p: `font-size:${fontSize}px;line-height:${lineHeight};color:#333333;letter-spacing:0.03em;text-align:${align};${indent}margin:0 0 20px;`,
+    p: `font-size:${style.fontSize};line-height:${style.lineHeight};color:${style.color};letter-spacing:${style.letterSpacing};text-align:${style.textAlign};${indent}margin:0 0 ${style.marginBottom};`,
     strong: `font-weight:700;color:${accent};`,
     em: 'color:#666666;font-style:italic;',
-    ul: `margin:0 0 20px;padding-left:24px;font-size:${fontSize}px;line-height:${lineHeight};color:#333333;`,
-    ol: `margin:0 0 20px;padding-left:24px;font-size:${fontSize}px;line-height:${lineHeight};color:#333333;`,
+    ul: `margin:0 0 20px;padding-left:24px;font-size:${style.fontSize};line-height:${style.lineHeight};color:${style.color};`,
+    ol: `margin:0 0 20px;padding-left:24px;font-size:${style.fontSize};line-height:${style.lineHeight};color:${style.color};`,
     li: 'margin-bottom:8px;',
     a: `color:${accent};text-decoration:underline;`,
   };
@@ -396,8 +404,7 @@ function buildWechatHtml(markdown, options) {
     counter,
   });
 
-  marked.setOptions({ mangle: false, headerIds: false, gfm: true });
-  const bodyHtml = marked.parse(String(markdown || ''), { renderer });
+  const bodyHtml = parseNewsMarkdown(markdown, { renderer });
 
   const titleEscaped = opts.title ? escapeHtml(opts.title) : '';
   const digestEscaped = opts.digest ? escapeHtml(opts.digest) : '';

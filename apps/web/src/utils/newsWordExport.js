@@ -1,3 +1,6 @@
+import { getToken, assertCurrentSession } from '../services/sessionToken.js';
+import { downloadBlob } from './downloadBlob.js';
+import { readImageFile } from './imageFile.js';
 // src/utils/newsWordExport.js
 // 「AI 创作矩阵」把渠道生成结果（title/subtitle/markdown）导出为 Word (.docx) 的独立工具模块。
 //
@@ -7,9 +10,7 @@
 // - 纯解析逻辑 parseMarkdownBlocks 与浏览器专属逻辑（抓图/量尺寸/触发下载）拆开：前者不碰
 //   document/Image/fetch，可以在 Node 里直接 import 验证；后者依赖 DOM，只能在浏览器里跑，
 //   由 newsWordExport.selfcheck.js 明确跳过。
-// - 图片抓取失败或格式不受支持（docx 只认 jpg/png/gif/bmp）会被 catch 并降级为
-//   “【图：alt】”文字占位，不让单张图拖垮整篇导出；降级前用 console.warn 把原因打出来，
-//   不是静默吞掉——静默失败只允许发生在“找不到该图=可预期场景”，其余异常必须可追查。
+// - WebP 和 AVIF 等可解码素材转为 PNG。取图失败时保留图题，并向调用方报告缺图数量。
 
 import {
   Document,
@@ -100,51 +101,76 @@ function parseMarkdownBlocks(markdown) {
   return blocks;
 }
 
+// Read the prepared article in publication order, including inline images and imported figures.
+function articleWordBlocks(html) {
+  const root = new DOMParser().parseFromString(html, 'text/html').body;
+  const blocks = [];
+  let pending = '';
+  const flush = style => {
+    const text = pending.trim();
+    if (text) blocks.push({ ...style, text });
+    pending = '';
+  };
+  function visit(node, style) {
+    if (node.nodeType === 3) { pending += node.textContent; return; }
+    if (node.nodeType !== 1) return;
+    const tag = node.tagName;
+    if (tag === 'IMG') {
+      flush(style);
+      const figure = node.closest('figure');
+      const caption = figure?.querySelectorAll('img').length === 1 && figure.querySelector(':scope > figcaption');
+      blocks.push({ type: 'image', alt: node.getAttribute('alt') || '', caption: caption?.textContent || '',
+        url: node.getAttribute('src') || null });
+      return;
+    }
+    if (tag === 'FIGCAPTION' && node.parentElement?.querySelectorAll('img').length === 1) return;
+    if (tag === 'BR') { flush(style); return; }
+    if (tag === 'PRE') {
+      flush(style);
+      for (const text of node.textContent.trimEnd().split('\n')) blocks.push({ type: 'paragraph', text });
+      return;
+    }
+    const isBlock = /^(?:H[1-6]|P|DIV|SECTION|BLOCKQUOTE|UL|OL|LI|FIGURE|FIGCAPTION|TR)$/.test(tag);
+    if (isBlock) flush(style);
+    const blockStyle = /^H[1-6]$/.test(tag) ? { type: 'heading', level: Number(tag[1]) }
+      : tag === 'LI' ? { type: 'listItem' } : style;
+    for (const child of node.childNodes) visit(child, blockStyle);
+    if (isBlock) flush(blockStyle);
+    else if (tag === 'TD' || tag === 'TH') pending += '\t';
+  }
+  const paragraph = { type: 'paragraph' };
+  visit(root, paragraph);
+  flush(paragraph);
+  return blocks;
+}
+
 // ============================================================
 // 2. 浏览器专属：图片抓取 / 尺寸测量 / 触发下载（依赖 fetch/Image/document）
 // ============================================================
 
-function mapMimeToDocxType(contentType, url) {
-  const ct = String(contentType || '').toLowerCase();
-  if (ct.includes('jpeg') || ct.includes('jpg')) return 'jpg';
-  if (ct.includes('png')) return 'png';
-  if (ct.includes('gif')) return 'gif';
-  if (ct.includes('bmp')) return 'bmp';
-  // Content-Type 缺失（部分对象存储/代理会丢头）时按 URL 后缀兜底猜测；
-  // docx 的 ImageRun 只认 jpg/png/gif/bmp 四种，猜不出来就放弃，交给上层降级。
-  const ext = String(url).split('?')[0].split('.').pop().toLowerCase();
-  if (ext === 'jpg' || ext === 'jpeg') return 'jpg';
-  if (ext === 'png' || ext === 'gif' || ext === 'bmp') return ext;
-  return null;
-}
-
-function loadImagePixelSize(objectUrl) {
-  return new Promise((resolve, reject) => {
-    const img = new Image();
-    img.onload = () => resolve({ width: img.naturalWidth || img.width, height: img.naturalHeight || img.height });
-    img.onerror = () => reject(new Error('图片解码失败'));
-    img.src = objectUrl;
-  });
-}
-
-/**
- * 抓取图片并返回 docx ImageRun 所需数据；任何一步失败都 throw，交调用方决定是否降级。
- */
 async function fetchDocxImage(url) {
-  const resp = await fetch(url);
-  if (!resp.ok) throw new Error(`图片请求失败 HTTP ${resp.status}`);
-  const contentType = resp.headers.get('content-type') || '';
-  const type = mapMimeToDocxType(contentType, url);
-  if (!type) throw new Error(`不支持的图片格式：${contentType || url}`);
-  const buffer = await resp.arrayBuffer();
-  const blob = new Blob([buffer], { type: contentType || `image/${type}` });
+  const { blob, format } = await readImageFile(url);
   const objectUrl = URL.createObjectURL(blob);
   try {
-    const { width, height } = await loadImagePixelSize(objectUrl);
-    return { type, data: buffer, width, height };
-  } finally {
-    URL.revokeObjectURL(objectUrl);
-  }
+    const image = new Image();
+    image.src = objectUrl;
+    await image.decode();
+    const width = image.naturalWidth, height = image.naturalHeight;
+    if (['jpg', 'png', 'gif', 'bmp'].includes(format)) {
+      return { type: format, data: await blob.arrayBuffer(), width, height };
+    }
+    // Preserve transparency in formats that Word cannot embed directly.
+    const scale = Math.min(1, 2048 / Math.max(width, height));
+    const canvas = document.createElement('canvas');
+    try {
+      canvas.width = Math.max(1, Math.round(width * scale));
+      canvas.height = Math.max(1, Math.round(height * scale));
+      canvas.getContext('2d').drawImage(image, 0, 0, canvas.width, canvas.height);
+      const png = await new Promise(resolve => canvas.toBlob(resolve, 'image/png'));
+      if (!png) throw new Error('无法转换配图');
+      return { type: 'png', data: await png.arrayBuffer(), width: canvas.width, height: canvas.height };
+    } finally { canvas.width = canvas.height = 0; }
+  } finally { URL.revokeObjectURL(objectUrl); }
 }
 
 function scaleToMaxWidth(width, height) {
@@ -162,20 +188,6 @@ function resolveImageSource(block, photosMap) {
   return null;
 }
 
-function triggerDocxDownload(blob, filename) {
-  if (typeof document === 'undefined') {
-    throw new Error('exportNewsDocx 只能在浏览器环境中触发下载');
-  }
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = filename;
-  document.body.appendChild(a);
-  a.click();
-  document.body.removeChild(a);
-  // 部分浏览器下载是异步发起的，稍作延迟再吊销 objectURL，避免下载被打断
-  setTimeout(() => URL.revokeObjectURL(url), 1000);
-}
 
 function sanitizeFileName(name) {
   const cleaned = String(name || '未命名文档')
@@ -224,30 +236,26 @@ function captionParagraph(text) {
   });
 }
 
-async function buildImageParagraphs(block, photosMap, captions) {
+async function buildImageParagraphs(block, photosMap, captions, onImageUnavailable) {
   const src = resolveImageSource(block, photosMap);
-  const captionText = (block.photoId != null && captions && captions[block.photoId]) || block.alt || '';
-
-  if (!src) {
-    console.warn('[newsWordExport] 图片占位符找不到对应 URL，降级为文字占位', block);
-    return [bodyParagraph(`【图：${block.alt || block.photoId || '未命名'}】`)];
-  }
+  const captionText = (block.photoId != null && captions && captions[block.photoId]) || (block.caption ?? block.alt ?? '');
 
   try {
+    if (!src) throw new Error('找不到对应配图');
     const img = await fetchDocxImage(src);
     const { width, height } = scaleToMaxWidth(img.width, img.height);
     const imageParagraph = new Paragraph({
       alignment: AlignmentType.CENTER,
       spacing: { before: 120, after: 60 },
-      children: [new ImageRun({ type: img.type, data: img.data, transformation: { width, height } })],
+      children: [new ImageRun({ type: img.type, data: img.data, transformation: { width, height },
+        ...(block.alt ? { altText: { name: '配图', description: block.alt } } : {}) })],
     });
     const paragraphs = [imageParagraph];
     if (captionText) paragraphs.push(captionParagraph(captionText));
     return paragraphs;
-  } catch (e) {
-    // 降级是产品要求的正常路径（不能让一张图拖垮整篇导出），但原因必须打出来，不能静默吞掉
-    console.warn('[newsWordExport] 图片抓取失败，降级为文字占位:', src, e && e.message);
-    return [bodyParagraph(`【图：${captionText || '图片加载失败'}】`)];
+  } catch {
+    onImageUnavailable?.();
+    return [bodyParagraph('【配图待补：' + (captionText || block.photoId || '未命名') + '】')];
   }
 }
 
@@ -260,18 +268,21 @@ async function buildImageParagraphs(block, photosMap, captions) {
  * @param {object} params
  * @param {string} params.title 标题（黑体加粗二号居中）
  * @param {string} [params.subtitle] 副标题（居中灰）
- * @param {string} params.markdown 正文 markdown
+ * @param {string} [params.html] 与页面预览一致的已清洗正文
+ * @param {string} [params.markdown] 旧版调用方提交的正文 Markdown
  * @param {Record<string,string>} [params.photosMap] 图片 id → 可访问 URL，用于解析未被前端预先注入的 PHOTO:id 占位符
  * @param {Record<string,string>} [params.captions] 图片 id → 图说文案，缺省则用 markdown 里的 alt
  * @param {string} [params.photographerLine] 文末摄影师署名整行文案（右对齐）
- * @returns {Promise<Blob>} 生成的 docx Blob（下载已同步触发，返回值便于调用方做进一步处理或测试桩替换 triggerDocxDownload）
+ * @param {Function} [params.onImageUnavailable] 某张配图只能保留文字占位时调用
+ * @returns {Promise<Blob>} 已交给浏览器下载的 Word 文档
  */
-async function exportNewsDocx({ title, subtitle, markdown, photosMap = {}, captions = {}, photographerLine } = {}) {
-  if (typeof markdown !== 'string') {
-    throw new Error('exportNewsDocx 需要 markdown 字符串');
+async function exportNewsDocx({ title, subtitle, html, markdown, photosMap = {}, captions = {}, photographerLine, onImageUnavailable } = {}) {
+  if (typeof html !== 'string' && typeof markdown !== 'string') {
+    throw new Error('缺少可导出的正文');
   }
 
-  const blocks = parseMarkdownBlocks(markdown);
+  const session = getToken();
+  const blocks = typeof html === 'string' ? articleWordBlocks(html) : parseMarkdownBlocks(markdown);
   const children = [
     new Paragraph({
       alignment: AlignmentType.CENTER,
@@ -294,8 +305,8 @@ async function exportNewsDocx({ title, subtitle, markdown, photosMap = {}, capti
     if (block.type === 'heading') {
       children.push(headingParagraph(block));
     } else if (block.type === 'image') {
-       
-      children.push(...(await buildImageParagraphs(block, photosMap, captions)));
+      assertCurrentSession(session);
+      children.push(...(await buildImageParagraphs(block, photosMap, captions, onImageUnavailable)));
     } else if (block.type === 'listItem') {
       children.push(listItemParagraph(block.text));
     } else {
@@ -315,7 +326,8 @@ async function exportNewsDocx({ title, subtitle, markdown, photosMap = {}, capti
 
   const doc = new Document({ sections: [{ children }] });
   const blob = await Packer.toBlob(doc);
-  triggerDocxDownload(blob, `${sanitizeFileName(title)}.docx`);
+  assertCurrentSession(session);
+  downloadBlob(blob, `${sanitizeFileName(title)}.docx`);
   return blob;
 }
 

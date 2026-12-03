@@ -1,22 +1,38 @@
 const path = require('node:path');
+const crypto = require('node:crypto');
+const { parseRecordId } = require('./record_id');
 const { finished } = require('node:stream/promises');
-const { Readable } = require('node:stream');
+const { boundedMediaStream, isMediaErrorDocument } = require('./media_read_stream');
 const { ZipFile } = require('yazl');
 const { buildAttachmentDisposition } = require('./cos_storage');
-const { displayPhotoRow } = require('./photo_tone/artifacts.cjs');
+const { displayPhotoRow, editRevision } = require('./photo_tone/artifacts.cjs');
 
 function safeName(value, maxBytes = 180) {
-  const chars = Array.from(String(value || '').replace(/[\u0000-\u001f\u007f\\/:*?"<>|]/g, '_').replace(/^[. ]+|[. ]+$/g, ''));
-  while (Buffer.byteLength(chars.join('')) > maxBytes) chars.pop();
-  return chars.join('');
+  const cleaned = String(value || '').replace(/[\u0000-\u001f\u007f\\/:*?"<>|]/g, '_').replace(/^[. ]+|[. ]+$/g, '');
+  let name = '', length = 0;
+  for (const character of cleaned) {
+    length += Buffer.byteLength(character);
+    if (length > maxBytes) break;
+    name += character;
+  }
+  return name;
+}
+
+function parseZipIds(value, max = 1000) {
+  if (!Array.isArray(value) || !value.length) throw Object.assign(new Error('photoIds must be a non-empty array'), { status: 400 });
+  const ids = [...new Set(value.map(parseRecordId))];
+  if (ids.includes(null)) throw Object.assign(new Error('INVALID_PHOTO_IDS'), { status: 400 });
+  if (ids.length > max) throw Object.assign(new Error('TOO_MANY_PHOTOS'), { status: 413 });
+  return ids;
 }
 
 function parseVideoIds(value, max = 1000) {
-  if (!Array.isArray(value) || !value.length || value.length > max
-    || value.some(id => !/^[1-9]\d*$/.test(String(id)) || !Number.isSafeInteger(Number(id)))) {
-    const error = new Error('INVALID_VIDEO_IDS'); error.status = 400; throw error;
+  try {
+    if (value?.length > max) throw new Error();
+    return parseZipIds(value, max);
+  } catch {
+    throw Object.assign(new Error('INVALID_VIDEO_IDS'), { status: 400 });
   }
-  return [...new Set(value.map(Number))];
 }
 
 function mediaFilename(row) {
@@ -30,10 +46,17 @@ function mediaFilename(row) {
 
 function videoFilename(row) { return mediaFilename({ ...row, type: 'video' }); }
 
-function archiveName(rows) {
+function archiveName(rows, requestedName) {
+  const custom = safeName(String(requestedName || '').trim().replace(/\s+/g, '_'), 160);
+  if (custom) return /\.zip$/i.test(custom) ? custom : custom + '.zip';
   const names = [...new Set(rows.map(row => row.projectName).filter(Boolean))];
   const day = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Shanghai' }).format(new Date());
   return `${safeName(names.length === 1 ? names[0] : 'MaMage-transfer', 140)}_${day}.zip`;
+}
+
+function archiveRevision(rows, name) {
+  const entries = rows.map(row => [row.id, row.name, row.type, row.url, editRevision(row)]);
+  return crypto.createHash('sha256').update(JSON.stringify([name, entries])).digest('hex');
 }
 
 function createVideoDownloads({ pool, storage, requirePhotosAccess, buildMediaUrl, maxIds = 1000,
@@ -48,15 +71,15 @@ function createVideoDownloads({ pool, storage, requirePhotosAccess, buildMediaUr
     return () => { if (!released) { released = true; active--; } };
   }
   async function rowsFor(req, input, videosOnly = true) {
-    const ids = parseVideoIds(input, maxIds);
+    const ids = videosOnly ? parseVideoIds(input, maxIds) : parseZipIds(input, maxIds);
     await requirePhotosAccess(req, ids, 'read');
-    const [rows] = await pool.query(`SELECT p.id, p.url, p.title, p.type, p.adjustments, pr.name AS projectName, ts.name AS sectionName
+    const [rows] = await pool.query(`SELECT p.id, p.url, p.title, p.type, p.adjustments, p.project_id AS projectId, pr.name AS projectName, ts.name AS sectionName
       FROM photos p LEFT JOIN projects pr ON pr.id=p.project_id
-      LEFT JOIN project_timeline_sections ts ON ts.id=p.timeline_section_id WHERE p.id IN (?)`, [ids]);
+      LEFT JOIN project_timeline_sections ts ON ts.id=p.timeline_section_id WHERE p.id IN (?) AND p.organization_id <=> ?`, [ids, req.user?.organization_id ?? null]);
     const byId = new Map(rows.map(row => [Number(row.id), row]));
     return ids.map(id => {
       const row = displayPhotoRow(byId.get(id));
-      if (!row) { const e = new Error('VIDEO_NOT_FOUND'); e.status = 404; throw e; }
+      if (!row) { const e = new Error(videosOnly ? 'VIDEO_NOT_FOUND' : 'PHOTO_NOT_FOUND'); e.status = 404; throw e; }
       if (videosOnly && row.type !== 'video') { const e = new Error('VIDEOS_ONLY'); e.status = 422; throw e; }
       const key = storage.keyFromUrlOrPath(row.url);
       if ((!key || !storage.isSafeKey(key) || !key.startsWith('uploads/')) && videosOnly) {
@@ -105,10 +128,7 @@ function createVideoDownloads({ pool, storage, requirePhotosAccess, buildMediaUr
       zipName: archiveName(rows), maxConcurrent: 2 };
   }
   async function estimateRows(input, signal) {
-    const rows = input.map(displayPhotoRow).map(row => {
-      const key = storage.keyFromUrlOrPath(row.url);
-      return { ...row, key: key && storage.isSafeKey(key) && key.startsWith('uploads/') ? key : null };
-    });
+    const rows = input.map(row => ({ ...row }));
     await measure(rows, signal);
     return summaryData(rows);
   }
@@ -145,7 +165,9 @@ function createVideoDownloads({ pool, storage, requirePhotosAccess, buildMediaUr
     return res.json({ id: row.id, name: row.name, url, fallbackUrl });
   }
   async function stream(req, res, ids, { videosOnly = true } = {}) {
-    const rows = await rowsFor(req, ids, videosOnly);
+    return streamRows(req, res, await rowsFor(req, ids, videosOnly));
+  }
+  async function streamRows(req, res, rows) {
     if (rows.some(row => !row.key)) { const e = new Error('MEDIA_SOURCE_UNAVAILABLE'); e.status = 409; throw e; }
     if (res.destroyed) return;
     const release = reserve();
@@ -162,6 +184,10 @@ function createVideoDownloads({ pool, storage, requirePhotosAccess, buildMediaUr
         const object = await storage.getObject(row.key, { signal: controller.signal });
         body = object.Body;
         if (closed || controller.signal.aborted || res.destroyed) { body?.destroy(); throw new Error('DOWNLOAD_CANCELLED'); }
+        if (object.ContentRange || isMediaErrorDocument(object.ContentType)) {
+          body?.destroy();
+          throw Object.assign(new Error('VIDEO_SOURCE_INVALID'), { status: 502 });
+        }
         if (!body?.pipe || Number(object.ContentLength) > maxFileBytes) { body?.destroy(); const e = new Error('VIDEO_SOURCE_INVALID'); e.status = 413; throw e; }
         return object;
       } finally { clearTimeout(timer); }
@@ -177,7 +203,7 @@ function createVideoDownloads({ pool, storage, requirePhotosAccess, buildMediaUr
       archive = new ZipFile();
       archive.on('error', () => { stop(); if (!res.destroyed) res.destroy(); });
       archive.outputStream.on('error', () => { stop(); if (!res.destroyed) res.destroy(); });
-      const name = archiveName(rows);
+      const name = archiveName(rows, req.body?.zipName);
       res.setHeader('Content-Type', 'application/zip');
       res.setHeader('Content-Disposition', buildAttachmentDisposition(name));
       res.setHeader('Cache-Control', 'private, no-store');
@@ -190,29 +216,9 @@ function createVideoDownloads({ pool, storage, requirePhotosAccess, buildMediaUr
           if (closed) throw Error('DOWNLOAD_CANCELLED');
           if (i) object = await open(row);
           const current = body;
-          let received = 0;
           const expected = object.ContentLength == null ? null : Number(object.ContentLength);
           if (row.size !== null && row.size !== expected) throw Error('VIDEO_SIZE_CHANGED');
-          entry = Readable.from((async function* chunks() {
-            const iterator = current[Symbol.asyncIterator]();
-            try {
-              for (;;) {
-                let wait, next;
-                try {
-                  // Wait for upstream only, never while the client applies backpressure.
-                  next = await Promise.race([iterator.next(), new Promise((_, reject) => {
-                    wait = setTimeout(() => { current.destroy(); reject(new Error('VIDEO_READ_TIMEOUT')); }, idleTimeoutMs);
-                    wait.unref?.();
-                  })]);
-                } finally { clearTimeout(wait); }
-                if (next.done) break;
-                received += next.value.length;
-                if (received > maxFileBytes) throw new Error('VIDEO_TOO_LARGE');
-                yield next.value;
-              }
-              if (expected !== null && received !== expected) throw new Error('VIDEO_STREAM_INCOMPLETE');
-            } finally { current.destroy(); }
-          })(), { objectMode: false });
+          entry = boundedMediaStream(current, { length: expected, maxBytes: maxFileBytes, idleTimeoutMs, signal: controller.signal });
           entry.on('error', () => { stop(); if (!res.destroyed) res.destroy(); });
           callback(null, entry);
         })().catch(error => { callback(error); });
@@ -234,7 +240,7 @@ function createVideoDownloads({ pool, storage, requirePhotosAccess, buildMediaUr
       stop(); res.off('close', stop); release();
     }
   }
-  return { manifest, summary, source, stream, estimateRows, filename, reserve };
+  return { manifest, summary, source, stream, streamRows, rowsFor, estimateRows, filename, reserve };
 }
 
-module.exports = { createVideoDownloads, parseVideoIds, videoFilename, mediaFilename };
+module.exports = { createVideoDownloads, parseVideoIds, parseZipIds, videoFilename, mediaFilename, archiveName, archiveRevision };

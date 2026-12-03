@@ -89,7 +89,7 @@ npm run start
 | 变量名 | 作用 | 示例值 | 常见坑 |
 |---|---|---:|---|
 | `window.__MAMAGE_API_BASE__` | 覆盖 API 基址（影响 `src/services/request.js` 和部分 service） | `https://api.example.com` | 设置后需要刷新页面；本地开发推荐留空，走相对路径配合代理 |
-| `window.__MAMAGE_LOG_REQUESTS` | 开启请求日志（写到 `window.__MAMAGE_POST_LOGS`） | `true` | 可能包含敏感信息摘要（不要在生产环境长期开） |
+| `window.__MAMAGE_LOG_REQUESTS` | 记录最近 200 条写请求的时间、方法、接口类别、状态与耗时（`window.__MAMAGE_POST_LOGS`） | `true` | 诊断时开启，退出账号后清空 |
 
 ### 环境变量（后端示例 backend/）
 
@@ -200,8 +200,8 @@ npm run start
 
 ### 5）中转站（Transfer Station）约定
 
-- 全局存储：`src/services/transferStore.js`，使用 `localStorage['photo-transfer-selection']` 持久化（最多 30 张）。
-- 页面需要把“当前选中的照片”暴露为 `window.__MAMAGE_GET_CURRENT_PROJECT_SELECTION`，中转站按钮才知道从哪里取数据。
+- 全局存储：`src/services/transferStore.js`，使用 `localStorage['photo-transfer-selection:<用户 ID>']` 持久化（最多 1000 项，退出账号时清空）。
+- 相册和中转站通过当前会话的 `stationSelectionRef` 读取勾选项。批量拖入和点击“存入”共用素材格式，一批只写入一次浏览器存储。
 
 ---
 

@@ -1,9 +1,12 @@
+import FolderSearchForm from './FolderSearchForm';
 // Shared column navigation; all writes stay in the permission-aware workspace controller.
+import PopupMenu from '../ui/PopupMenu';
 import React from 'react';
+import { childFolders, directFolderAlbums } from './folderTree';
 import CardSharingStatus from '../CardSharingStatus';
 import { createPortal } from 'react-dom';
 import { IconChevronLeft, IconChevronRight, IconPlus, IconMoreStroked, IconStar,
-  IconSimilarStack, IconListView, IconSliders, IconGridView, IconSearch, IconClose, IconShare, IconTrash } from '../ui/icons';
+  IconSimilarStack, IconListView, IconSliders, IconGridView, IconShare, IconTrash } from '../ui/icons';
 import SharedAlbums from '../SharedAlbums';
 import { SharedFolders } from '../SharedFolderView';
 import { goBack } from '../utils/navigation';
@@ -20,8 +23,8 @@ export default function FolderColumns({ groups, albums, sharedAlbums = [], share
   onOpenSharedFolder, savedSharedIds, onAddSharedAlbum, path, onSelect, onOpen, onCreate,
   onShareAlbum, onShareFolder,
   onPin, pins, onAppearance, onMove, onOrganize, onOrder, colors, getFolderDragProps, getAlbumDragProps,
-  getGroupDropProps, dropTargetId, maxDepth, query, draftQuery, onSearch, onDraftQuery,
-  searchGroups, searchAlbums, view, onView, onManagePins, workspaceName = '小组空间', canOrganize = false, onEditFolder, onCreateAlbum, onEditAlbum, footer,
+  getGroupDropProps, dropTargetId, maxDepth, query, hideSearchForm, draftQuery, onSearch, onDraftQuery,
+  searchAlbums, view, onView, onManagePins, workspaceName = '小组空间', canOrganize = false, onEditFolder, onCreateAlbum, onEditAlbum, footer,
   canEditFolder = () => false, canEditAlbum = () => false, canReorderFolders = false, canDeleteAlbum = () => false, onDeleteAlbum, searchResults,
   creationInDock = false, selecting = false, selectedAlbumIds = [], selectedFolderIds = [], selectableAlbumIds = [], selectableFolderIds = [], onToggleAlbum, onToggleFolder }) {
   const railRef = React.useRef(null);
@@ -195,26 +198,20 @@ export default function FolderColumns({ groups, albums, sharedAlbums = [], share
     <div className="acp-column-toolbar">
       <button className="acp-icon" type="button" aria-label="返回上一页" title="返回上一页" disabled={!path.length && !chosenAlbum && !virtualGroup} onClick={back}><IconChevronLeft /></button>
       <div className="acp-column-title"><IconListView /><h1>小组空间</h1><span>{workspaceName}</span></div>
-      <form className="acp-column-search" role="search" onSubmit={event => { event.preventDefault(); setAlbumChoice(null); onSearch(draftQuery); }}>
-        <input aria-label={parent ? '文件夹内智能检索' : '小组空间智能检索'} placeholder={parent ? `在「${parent.name}」内搜索` : '搜索照片、人物、场景'} value={draftQuery} onChange={event => { onDraftQuery(event.target.value); if (!event.target.value) onSearch(''); }} />
-        {draftQuery && <button className="acp-icon" type="button" aria-label="清空搜索" title="清空搜索" onClick={() => onSearch('')}><IconClose /></button>}
-        <button className="acp-icon" type="submit" aria-label="搜索" title="搜索"><IconSearch /></button>
-      </form>
-      {canReorderFolders && <button className="acp-icon" type="button" aria-label="调整本层文件夹顺序" title="调整本层文件夹顺序" onClick={onOrder} disabled={groups.filter(group => (group.parentId || null) === parentId).length < 2}><IconSliders /></button>}
+      {!hideSearchForm && <FolderSearchForm columns folder={parent} draft={draftQuery} onDraft={onDraftQuery}
+        onSearch={text => { setAlbumChoice(null); onSearch(text); }} />}
+      {canReorderFolders && <button className="acp-icon" type="button" aria-label="调整本层文件夹顺序" title="调整本层文件夹顺序" onClick={onOrder} disabled={childFolders(parentId, groups).length < 2}><IconSliders /></button>}
       {!creationInDock && canOrganize && <button className="acp-icon" type="button" aria-label={`在${parent?.name || '小组空间'}新建文件夹`} title={path.length >= maxDepth ? `最多支持 ${maxDepth} 级文件夹` : '新建文件夹'} onClick={() => onCreate(parentId)}><IconPlus /></button>}
-      {!creationInDock && onCreateAlbum && (!parent || canEditFolder(parent)) && <button className="acp-icon" type="button" title="新建相册" aria-label="新建相册" onClick={() => onCreateAlbum(parent)}><IconSimilarStack /></button>}
+      {!creationInDock && onCreateAlbum && (!parent || parent.kind !== 'smart' && canEditFolder(parent)) && <button className="acp-icon" type="button" title="新建相册" aria-label="新建相册" onClick={() => onCreateAlbum(parent)}><IconSimilarStack /></button>}
     </div>
     {searchResults ? <div className="acp-column-search-results">{searchResults}</div> : <div className="acp-column-rail" ref={railRef}>
       {columns.map((group, columnIndex) => {
         const placedFolders = selecting || group?.virtual ? [] : group
           ? sharedFolders.filter(folder => sharedFolderLocations[folder.id] === group.id) : rootPlacedFolders;
-        const entries = group?.virtual ? [
-          ...(query ? searchGroups.map(item => ({ kind: 'folder', item })) : []),
-          ...searchAlbums.map(item => ({ kind: 'album', item })),
-        ] : [
-          ...groups.filter(item => (item.parentId || null) === (group?.id || null)).map(item => ({ kind: 'folder', item })),
+        const entries = group?.virtual ? searchAlbums.map(item => ({ kind: 'album', item })) : [
+          ...childFolders(group?.id, groups).map(item => ({ kind: 'folder', item })),
           ...placedFolders.map(folder => ({ kind: 'shared-folder', item: { ...folder, name: folder.albumName, sharing: receivedFolderSharing(folder) } })),
-          ...(group ? albums.filter(album => album.groups.includes(group.id)).map(item => ({ kind: 'album', item })) : []),
+          ...(group ? directFolderAlbums(group, albums).map(item => ({ kind: 'album', item })) : []),
         ];
         return <section key={group?.id || 'root'} className={`acp-folder-column${dropTargetId === (group?.id || 'folder-root') ? ' is-drop-target' : ''}`}
           ref={element => { panelRefs.current[columnIndex] = element; }} aria-label={`${group?.name || '小组空间'}内容`} {...(group?.virtual ? {} : getGroupDropProps(group))}>
@@ -248,7 +245,7 @@ export default function FolderColumns({ groups, albums, sharedAlbums = [], share
               const folder = localFolder || sharedFolder;
               const selected = !sharedFolder && (selecting ? checked(entry) : localFolder ? path[columnIndex]?.id === item.id : chosenAlbum?.id === item.id && albumChoice?.scope === group?.id);
               const pinned = pins.includes(`${sharedFolder ? 'shared-folder' : localFolder ? 'group' : 'album'}:${item.id}`);
-              const count = sharedFolder ? item.albumCount : localFolder ? groups.filter(child => child.parentId === item.id).length + albums.filter(album => album.groups.includes(item.id)).length : item.count;
+              const count = sharedFolder ? item.albumCount : localFolder ? childFolders(item.id, groups).length + directFolderAlbums(item, albums).length : item.count;
               const shareDescription = sharedFolder ? sharingStatusText(item.sharing) : '';
               return <div key={`${kind}:${item.id}`} className={`acp-column-row${selected ? ' is-selected' : ''}${localFolder && (path[columnIndex + 1] || chosenAlbum) ? ' is-ancestor' : ''}${!sharedFolder && dropTargetId === item.id ? ' is-drop-target' : ''}`}
                 {...(localFolder ? getGroupDropProps(item) : {})} onContextMenu={event => showMenu(event, entry)}>
@@ -287,16 +284,9 @@ export default function FolderColumns({ groups, albums, sharedAlbums = [], share
       {chosenAlbum && <><IconChevronRight /><span>{chosenAlbum.name}</span></>}
     </nav>
     {footer}
-    {menuEntry && createPortal(<div ref={menuRef} className="acp-column-context-menu" role="menu" aria-label={`${menuEntry.item.name}操作`} style={{ left: menu.left, top: menu.top }}
-      onKeyDown={event => {
-        if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) return;
-        event.preventDefault(); event.stopPropagation();
-        const buttons = [...event.currentTarget.querySelectorAll('button')];
-        const index = buttons.indexOf(document.activeElement);
-        buttons[event.key === 'Home' ? 0 : event.key === 'End' ? buttons.length - 1 : (index + (event.key === 'ArrowDown' ? 1 : -1) + buttons.length) % buttons.length]?.focus();
-      }}>
+    {menuEntry && createPortal(<PopupMenu ref={menuRef} className="acp-column-context-menu" aria-label={`${menuEntry.item.name}操作`} style={{ left: menu.left, top: menu.top }}>
       <button role="menuitem" onClick={() => run(() => menuSharedFolder ? openSharedFolder(menuEntry.item.id) : menuLocalFolder ? openFolder(menuEntry.item.id) : onOpen(menuEntry.item))}><IconChevronRight /><span>打开{menuFolder ? '文件夹' : '相册'}</span></button>
-      {!menuSharedFolder && (menuLocalFolder ? onShareFolder : onShareAlbum && !menuEntry.item.isShared) && <button role="menuitem" onClick={() => run(() => menuFolder ? onShareFolder(menuEntry.item) : onShareAlbum(menuEntry.item))}><IconShare /><span>共享{menuFolder ? '文件夹' : '相册'}</span></button>}
+      {!menuSharedFolder && (menuLocalFolder ? onShareFolder && menuEntry.item.kind !== 'smart' : onShareAlbum && !menuEntry.item.isShared) && <button role="menuitem" onClick={() => run(() => menuFolder ? onShareFolder(menuEntry.item) : onShareAlbum(menuEntry.item))}><IconShare /><span>共享{menuFolder ? '文件夹' : '相册'}</span></button>}
       <button role="menuitemcheckbox" aria-checked={pins.includes(pinKey)} onClick={() => run(() => onPin(pinKey))}><IconStar /><span>{pins.includes(pinKey) ? '取消置顶' : '加入我的置顶'}</span></button>
       {menuSharedFolder ? onPlaceSharedFolder && <button role="menuitem" onClick={() => run(() => onPlaceSharedFolder(menuEntry.item))}><IconListView /><span>移动到…</span></button> : menuLocalFolder ? <>
         {canOrganize && <button role="menuitem" onClick={() => run(() => onCreate(menuEntry.item.id))}><IconPlus /><span>新建子文件夹</span></button>}
@@ -308,7 +298,7 @@ export default function FolderColumns({ groups, albums, sharedAlbums = [], share
         {onEditAlbum && canEditAlbum(menuEntry.item) && <button role="menuitem" onClick={() => run(() => onEditAlbum(menuEntry.item))}><IconSliders /><span>编辑相册</span></button>}
         {onDeleteAlbum && canDeleteAlbum(menuEntry.item) && <button className="album-menu-delete" role="menuitem" onClick={() => run(() => onDeleteAlbum(menuEntry.item))}><IconTrash /><span>删除相册</span></button>}
       </>}
-    </div>, document.body)}
+    </PopupMenu>, document.body)}
   </section>;
 }
 

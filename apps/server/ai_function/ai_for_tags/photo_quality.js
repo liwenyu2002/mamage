@@ -160,9 +160,9 @@ function composeQuality(tech, modelQuality) {
   if (fatal.length) score100 = Math.min(score100, FATAL_SCORE_CAP);
   score100 = Math.max(0, Math.min(100, score100));
 
-  let label = 'AI medium';
-  if (fatal.length || score100 <= REJECT_MAX) label = 'AI rejected';
-  else if (score100 >= RECOMMEND_MIN) label = 'AI recommended';
+  let tier = 'medium';
+  if (fatal.length || score100 <= REJECT_MAX) tier = 'rejected';
+  else if (score100 >= RECOMMEND_MIN) tier = 'recommended';
 
   let reason = String((modelQuality && modelQuality.reason) || '').replace(/\s+/g, ' ').trim().slice(0, 60) || null;
   if (!reason && flags.length) reason = `存在问题：${flags.join('、')}`;
@@ -170,8 +170,8 @@ function composeQuality(tech, modelQuality) {
 
   return {
     score: score100,
-    label,
-    quality: { dims, flags, reason, tech: { laplacianVar: tech.laplacianVar, meanLuma: tech.meanLuma, underRatio: tech.underRatio, overRatio: tech.overRatio } },
+    label: `AI ${tier}`,
+    quality: { tier, dims, flags, reason, tech: { laplacianVar: tech.laplacianVar, meanLuma: tech.meanLuma, underRatio: tech.underRatio, overRatio: tech.overRatio } },
   };
 }
 

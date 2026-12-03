@@ -2,7 +2,7 @@
 // AI 创作矩阵服务层：渠道元数据常量 + 批次生成/轮询/重试。
 // 全部走 services/request（自带 token 头 + JSON 序列化），与后端 /api/ai/news/* 契约对齐。
 import { request } from './request';
-import { getToken } from './authService';
+import { getToken, sessionHeaders } from './sessionToken';
 
 // 与后端 channel_templates.channel_key 一一对应，顺序即前端多选 tile 的展示顺序。
 // 新增渠道时先由后端 seed 好 channel_templates 行，这里再补一条元数据，两边 key 必须一致。
@@ -21,40 +21,39 @@ const DEFAULT_CHANNEL_KEYS = CHANNELS
 
 // 提交一次矩阵生成：一次表单+照片，并行拆成多个渠道 job。
 // resp: { batchId, jobs: [{ jobId, channelKey }] }
-async function startBatch(payload) {
-  return request('/api/ai/news/generate/batch', { method: 'POST', data: payload });
+async function startBatch(payload, headers) {
+  return request('/api/ai/news/generate/batch', { method: 'POST', data: payload, headers });
 }
 
 // 查询批次状态（含每个渠道 job 的状态与已完成的结果），用于 2.5s 轮询。
 // resp: { batchId, status, jobs: [{ jobId, channelKey, status, error, result }] }
 async function getBatch(batchId, options = {}) {
   return request(`/api/ai/news/batches/${encodeURIComponent(batchId)}`, {
-    method: 'GET', signal: options.signal, ...(options.recover ? { data: { recover: 1 } } : {}),
+    method: 'GET', headers: options.headers, signal: options.signal, ...(options.recover ? { data: { recover: 1 } } : {}),
   });
 }
 
-export function listRecoverableWechatDrafts(signal) {
-  return request('/api/ai/news/recoverable-drafts', { method: 'GET', signal });
+export function listRecoverableWechatDrafts(signal, headers) {
+  return request('/api/ai/news/recoverable-drafts', { method: 'GET', signal, headers });
 }
 
-export function discardRecoverableWechatDraft(batchId) {
-  return request(`/api/ai/news/recoverable-drafts/${encodeURIComponent(batchId)}`, { method: 'DELETE' });
+export function discardRecoverableWechatDraft(batchId, headers) {
+  return request(`/api/ai/news/recoverable-drafts/${encodeURIComponent(batchId)}`, { method: 'DELETE', headers });
 }
 
 // 单个失败渠道重试：复用原 prompt 重新入队，返回 { jobId, status: 'pending' }。
-async function retryJob(jobId) {
-  return request(`/api/ai/news/jobs/${encodeURIComponent(jobId)}/retry`, { method: 'POST' });
+async function retryJob(jobId, headers) {
+  return request(`/api/ai/news/jobs/${encodeURIComponent(jobId)}/retry`, { method: 'POST', headers });
 }
 
 export { CHANNELS, DEFAULT_CHANNEL_KEYS, startBatch, getBatch, retryJob };
 
 // 服务端渲染公众号预览图（html → png）。返回原始 Response：调用方需要读 headers/blob。
-export async function renderNewsPreview(payload) {
-  const token = typeof getToken === 'function' ? getToken() : null;
+export async function renderNewsPreview(payload, headers) {
   return fetch('/api/ai/news/render-preview', {
     method: 'POST',
     credentials: 'same-origin',
-    headers: { 'Content-Type': 'application/json', ...(token ? { Authorization: `Bearer ${token}` } : null) },
+    headers: sessionHeaders(getToken(), { ...headers, 'Content-Type': 'application/json' }),
     body: JSON.stringify(payload),
   });
 }

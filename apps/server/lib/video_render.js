@@ -1,3 +1,4 @@
+const { clamp, trackClips, buildOffsets, clipDuration, normalizeTransition, captionRange, renderLimitMessage } = require('./editor_shared/videoTimeline.mjs');
 const fs = require('fs');
 const path = require('path');
 const { spawn, execFile } = require('child_process');
@@ -6,12 +7,6 @@ const { promisify } = require('util');
 const execFileAsync = promisify(execFile);
 const FFMPEG_PATH = process.env.FFMPEG_PATH || (fs.existsSync('/opt/homebrew/bin/ffmpeg') ? '/opt/homebrew/bin/ffmpeg' : 'ffmpeg');
 const FFPROBE_PATH = process.env.FFPROBE_PATH || (fs.existsSync('/opt/homebrew/bin/ffprobe') ? '/opt/homebrew/bin/ffprobe' : 'ffprobe');
-
-function clamp(value, min, max) {
-  const number = Number(value);
-  if (!Number.isFinite(number)) return min;
-  return Math.max(min, Math.min(max, number));
-}
 
 async function probeVideo(filePath) {
   const { stdout } = await execFileAsync(FFPROBE_PATH, [
@@ -40,24 +35,7 @@ function atempoChain(speed) {
   return filters.join(',');
 }
 
-function normalizeProjectClips(project) {
-  if (Array.isArray(project.clips)) return project.clips;
-  const tracks = Array.isArray(project.tracks) ? project.tracks : [];
-  const primary = tracks.find((track) => track.type === 'video' && (track.primary || track.id === 'V1'))
-    || tracks.find((track) => track.type === 'video');
-  return primary && Array.isArray(primary.clips) ? primary.clips : [];
-}
-
-function normalizeTransition(value) {
-  const transition = String(value || '').trim().toLowerCase();
-  return ['dissolve', 'fade', 'flash'].includes(transition) ? transition : 'cut';
-}
-
-function transitionDuration(previousDuration, nextDuration, transition) {
-  if (normalizeTransition(transition) === 'cut') return 0;
-  const duration = Math.min(0.35, previousDuration / 2, nextDuration / 2);
-  return duration >= 0.08 ? Number(duration.toFixed(3)) : 0;
-}
+const normalizeProjectClips = project => trackClips(project, 'video');
 
 function xfadeTransition(transition) {
   if (transition === 'dissolve') return 'dissolve';
@@ -84,20 +62,19 @@ function parseCanvas(project, options = {}) {
 }
 
 async function buildRenderSpec(project, assetRows, options = {}) {
+  const limit = renderLimitMessage(project);
+  if (limit) throw new Error(limit);
   const assets = new Map(assetRows.map((row) => [String(row.id), row]));
   const sourceAliases = new Map();
   (Array.isArray(project.sources) ? project.sources : []).forEach((source) => {
     const assetId = source.assetId || source.asset_id || source.serverId || source.id;
     if (assetId !== undefined && assetId !== null) sourceAliases.set(String(source.id), String(assetId));
   });
-  const rawClips = normalizeProjectClips(project).slice(0, 120);
+  const rawClips = normalizeProjectClips(project);
   const clips = [];
   for (const clip of rawClips) {
     if (clip && clip.kind === 'blank') {
-      const requestedBlankDuration = Number(
-        clip.duration !== undefined ? clip.duration : (Number(clip.outPoint) - Number(clip.inPoint))
-      );
-      const blankDuration = Number.isFinite(requestedBlankDuration) ? Math.max(0.08, requestedBlankDuration) : 0.08;
+      const blankDuration = clipDuration(clip);
       clips.push({
         kind: 'blank', inPoint: 0, outPoint: blankDuration, speed: 1, volume: 0,
         transition: normalizeTransition(clip.transition),
@@ -106,11 +83,11 @@ async function buildRenderSpec(project, assetRows, options = {}) {
     }
     const requestedId = String(clip.assetId || clip.asset_id || sourceAliases.get(String(clip.sourceId)) || clip.sourceId || '');
     const asset = assets.get(requestedId);
-    if (!asset || !asset.storage_path || !fs.existsSync(asset.storage_path)) continue;
+    if (!asset?.storage_path || !fs.existsSync(asset.storage_path)) throw new Error('视频片段的素材不可用');
     const duration = Number(asset.duration_seconds) || 0;
     const inPoint = clamp(clip.inPoint !== undefined ? clip.inPoint : clip.start, 0, duration);
     const outPoint = clamp(clip.outPoint !== undefined ? clip.outPoint : clip.end, inPoint, duration);
-    if (outPoint - inPoint < 0.08) continue;
+    if (outPoint - inPoint < 0.08) throw new Error('视频片段在原片中的有效时长不足 0.08 秒');
     clips.push({
       asset,
       inPoint,
@@ -125,19 +102,17 @@ async function buildRenderSpec(project, assetRows, options = {}) {
     error.code = 'NO_RENDERABLE_CLIPS';
     throw error;
   }
-  const audioTrack = Array.isArray(project.audioClips)
-    ? project.audioClips
-    : (((Array.isArray(project.tracks) ? project.tracks : []).find((track) => track.type === 'audio' || track.id === 'A1') || {}).clips || []);
-  const audioClips = audioTrack.slice(0, 24).map((clip) => {
+  const audioClips = trackClips(project, 'audio').map(clip => {
     const requestedId = String(clip.assetId || clip.asset_id || sourceAliases.get(String(clip.sourceId)) || clip.sourceId || '');
     const asset = assets.get(requestedId);
-    if (!asset || !asset.storage_path || !fs.existsSync(asset.storage_path) || !Number(asset.has_audio)) return null;
+    if (!asset?.storage_path || !fs.existsSync(asset.storage_path)) throw new Error('音频片段的素材不可用');
+    if (!Number(asset.has_audio)) throw new Error('选取的素材没有音轨');
     const duration = Number(asset.duration_seconds) || 0;
     const inPoint = clamp(clip.inPoint !== undefined ? clip.inPoint : clip.start, 0, duration);
     const outPoint = clamp(clip.outPoint !== undefined ? clip.outPoint : clip.end, inPoint, duration);
-    if (outPoint - inPoint < 0.08) return null;
+    if (outPoint - inPoint < 0.08) throw new Error('音频片段的有效时长不足 0.08 秒');
     return { asset, inPoint, outPoint, timelineStart: Math.max(0, Number(clip.timelineStart) || 0), volume: clamp(clip.volume === undefined ? 0.35 : clip.volume, 0, 4) };
-  }).filter(Boolean);
+  });
   return { clips, audioClips, canvas: parseCanvas(project, options) };
 }
 
@@ -151,9 +126,9 @@ function srtTime(seconds) {
 }
 
 function writeCaptionFile(project, outputPath, expectedDuration) {
-  const captions = (Array.isArray(project.captions) ? project.captions : []).slice(0, 500).map((caption, index) => {
-    const start = clamp(caption.at !== undefined ? caption.at : caption.start, 0, expectedDuration);
-    const end = clamp(caption.end !== undefined ? caption.end : start + (Number(caption.duration) || 3.5), start + 0.15, expectedDuration);
+  const captions = trackClips(project, 'caption').map((caption, index) => {
+    const { start, end } = captionRange(caption, expectedDuration);
+    if (start >= end) return '';
     const text = String(caption.text || '').replace(/\r?\n/g, '\n').trim();
     return text ? `${index + 1}\n${srtTime(start)} --> ${srtTime(end)}\n${text}\n` : '';
   }).filter(Boolean);
@@ -178,10 +153,9 @@ async function renderProject({ project, assetRows, outputPath, options = {}, onP
   audioClips.forEach((clip) => { args.push('-i', clip.asset.storage_path); });
 
   const filters = [];
-  const renderedDurations = [];
+  const offsets = buildOffsets(clips);
   clips.forEach((clip, index) => {
-    const renderedDuration = (clip.outPoint - clip.inPoint) / clip.speed;
-    renderedDurations.push(renderedDuration);
+    const renderedDuration = offsets[index].duration;
     if (clip.kind === 'blank') {
       filters.push(`[${index}:v]trim=duration=${renderedDuration.toFixed(3)},setpts=PTS-STARTPTS,setsar=1,fps=${canvas.fps},format=yuv420p,settb=AVTB[v${index}]`);
     } else {
@@ -204,24 +178,21 @@ async function renderProject({ project, assetRows, outputPath, options = {}, onP
 
   let videoLabel = 'v0';
   let audioLabel = 'a0';
-  let expectedDuration = renderedDurations[0] || 0;
+  const expectedDuration = offsets.at(-1).end;
   for (let index = 1; index < clips.length; index += 1) {
-    const duration = renderedDurations[index] || 0;
+    const { start, overlap } = offsets[index];
     const transition = normalizeTransition(clips[index].transition);
-    const overlap = transitionDuration(expectedDuration, duration, transition);
     const nextVideoLabel = `vjoin${index}`;
     const nextAudioLabel = `ajoin${index}`;
     if (overlap > 0) {
       filters.push(
         `[${videoLabel}][v${index}]xfade=transition=${xfadeTransition(transition)}:` +
-        `duration=${overlap.toFixed(3)}:offset=${Math.max(0, expectedDuration - overlap).toFixed(3)}[${nextVideoLabel}]`
+        `duration=${overlap.toFixed(3)}:offset=${start.toFixed(3)}[${nextVideoLabel}]`
       );
       filters.push(`[${audioLabel}][a${index}]acrossfade=d=${overlap.toFixed(3)}:c1=tri:c2=tri[${nextAudioLabel}]`);
-      expectedDuration += duration - overlap;
     } else {
       filters.push(`[${videoLabel}][v${index}]concat=n=2:v=1:a=0[${nextVideoLabel}]`);
       filters.push(`[${audioLabel}][a${index}]concat=n=2:v=0:a=1[${nextAudioLabel}]`);
-      expectedDuration += duration;
     }
     videoLabel = nextVideoLabel;
     audioLabel = nextAudioLabel;

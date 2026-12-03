@@ -24,7 +24,8 @@ function reset(plan, { degraded = false, counts = [0] } = {}) {
     fallbackReason: degraded ? 'timeout' : null };
 }
 mock('../db', { pool: { query: async (sql, params = []) => {
-  assert.equal((sql.match(/\?/g) || []).length, params.length, 'every SQL value is bound');
+  const unquoted = sql.replace(/'(?:''|[^'])*'/g, '');
+  assert.equal((unquoted.match(/\?/g) || []).length, params.length, 'every SQL value is bound');
   queries.push({ sql, params });
   if (sql.includes('FROM face_persons fp\n')) return [people.filter(person => params.at(-1).includes(person.name.toLowerCase()))];
   if (sql.includes('AS visualCandidateId')) return [sql.includes('p.id > ?')
@@ -34,6 +35,7 @@ mock('../db', { pool: { query: async (sql, params = []) => {
   if (sql.includes('AS relevanceScore')) return [streamPhotos
     ? streamPhotos.slice(params.at(-1), params.at(-1) + params.at(-2))
     : [{ id: 101, type: 'image', description: '红色外套', tags: '[]' }]];
+  if (sql.includes('JOIN LATERAL')) return [[{ photoId: 103, startSeconds: 189.25, endSeconds: 194, spoken: '今天给大家介绍校准流程' }]];
   if (sql.includes('SELECT DISTINCT pf.photo_id AS photoId')) return [[{ photoId: 101, personId: 11, name: '甲老师' }]];
   throw Error('Unexpected SQL');
 } } });
@@ -84,6 +86,72 @@ test('ordinary content search includes detailed descriptions without altering an
   assert.match(count.sql, /restricted_to_user_id/);
 });
 
+test('analysis coverage is requested only on the first empty album content search', async () => {
+  let reads = 0;
+  const progress = {visiblePhotos:4, pendingPhotos:2};
+  const album = {...options, projectId:17, q:'学术报告横幅', readAlbumAnalysisProgress:async () => { reads++; return progress; }};
+  for (const [extra, plan, count] of [
+    [{page:2}, {mustTerms:['横幅']}, 0],
+    [{projectId:null}, {mustTerms:['横幅']}, 0],
+    [{q:'DSC9999.jpg'}, {}, 0],
+    [{q:'甲老师'}, {people:['甲老师']}, 0],
+    [{q:'视频'}, {mediaType:'video'}, 0],
+    [{q:'画面中只有一人拿着横幅'}, {personCount:1, mustTerms:['横幅']}, 0],
+    [{q:'独自举着横幅'}, {peopleOnly:true, mustTerms:['横幅']}, 0],
+    [{q:'上月的横幅'}, {dateFrom:'2026-11-01', dateTo:'2026-11-30', mustTerms:['横幅']}, 0],
+    [{q:'报到环节的横幅'}, {timelineSections:['报到'], mustTerms:['横幅']}, 0],
+    [{q:'编辑推荐的照片'}, {}, 0],
+    [{}, {mustTerms:['横幅']}, 1],
+  ]) {
+    reset(plan, {counts:[count]});
+    const result = await searchPhotos({...album, ...extra});
+    assert.equal(result.search.analysisProgress, undefined, extra.q || album.q);
+  }
+  assert.equal(reads, 0);
+  reset({mustTerms:['横幅']});
+  assert.deepEqual((await searchPhotos(album)).search.analysisProgress, progress);
+  assert.equal(reads, 1);
+});
+
+test('search cards cite the matching field on each photo and omit unverified sources', async () => {
+  reset({ mustTerms: ['接力赛'] }, { counts: [6] });
+  streamPhotos = [
+    { id: 101, tags: ['接力赛'] }, { id: 102, ocrText: '第六届接力赛' },
+    { id: 103, description: '接力赛交接棒' }, { id: 104, projectName: '学院接力赛' },
+    { id: 105, tags: ['观众'] },
+    { id: 106, evidenceDescription: '🏅'.repeat(30) + '甲组接力赛交棒' + '🏃'.repeat(30) },
+  ];
+  const result = await searchPhotos({ ...options, q: '接力赛' });
+  assert.deepEqual(result.list.map(row => row.matchEvidence?.source), ['tag','ocr','description','album',undefined,'description']);
+  assert.ok(result.list.slice(0,4).every(row => row.matchEvidence.text === '接力赛'));
+  assert.match(queries.find(q => q.sql.includes('AS relevanceScore')).sql, /p.detailed_description AS evidenceDescription/);
+  assert.equal(result.list[1].matchEvidence.excerpt, '第六届接力赛');
+  const excerpt = result.list[5].matchEvidence.excerpt;
+  assert.ok(excerpt.startsWith('…') && excerpt.endsWith('…') && excerpt.isWellFormed());
+  assert.match(excerpt, /甲组接力赛交棒/);
+  assert.equal(result.list[5].evidenceDescription, undefined);
+  assert.equal(result.list[5].detailedDescription, undefined);
+  reset({ mustTerms: ['接力赛'] }, { counts: [1] });
+  await searchPhotos({ ...options, userId: null, q: '接力赛' });
+  assert.doesNotMatch(queries.find(q => q.sql.includes('AS relevanceScore')).sql, /AS evidenceDescription/);
+
+});
+
+test('only visible video hits missing a stronger explanation read a timed transcript excerpt', async () => {
+  const run = async overrides => {
+    reset({ mustTerms: ['校准'] }, { counts: [3] });
+    streamPhotos = [{ id: 101, type: 'image' }, { id: 102, type: 'video', tags: ['校准'] }, { id: 103, type: 'video' }];
+    return searchPhotos({ ...options, q: '校准', faceSearchAllowed: false, ...overrides });
+  };
+  const result = await run({});
+  assert.deepEqual(result.list[2].matchEvidence, { source: 'transcript', text: '校准', excerpt: '今天给大家介绍校准流程', startSeconds: 189.25, endSeconds: 194 });
+  assert.deepEqual(queries.find(query => query.sql.includes('JOIN LATERAL')).params.at(-1), [103]);
+  await run({ userId: null });
+  assert.ok(!queries.some(query => query.sql.includes('JOIN LATERAL')));
+  await run({ collegeWindow: { scope: { orgId: 2, unitId: 7 }, workspace: { userId: 47 }, excluded: [] } });
+  assert.ok(!queries.some(query => query.sql.includes('JOIN LATERAL')));
+});
+
 test('own-only search filters real photo rows and totals even with requested people access or shared albums', async () => {
   reset({ mustTerms: ['活动'] }, { counts: [1] });
   await searchPhotos({ ...options, ownPhotosOnly: true, q: '活动', includeSharedAlbums: true, scope: { type: 'workspace' } });
@@ -114,7 +182,7 @@ test('generic single-person photos use an exact usable-face count, never literal
     assert.match(count.sql, /\) = \?/);
     assert.ok(count.params.includes(1));
     assert.ok(!count.params.some(value => typeof value === 'string' && /单人|独照|一个人/.test(value)));
-    assert.match(count.sql, /COALESCE\(p\.type, ''\).*<> 'video'/);
+    assert.ok(count.sql.includes('NOT ' + require('../lib/queries/photos').VIDEO_MEDIA_SQL));
     assert.deepEqual(count.params.slice(0, 3), [2, 7, 47]);
   }
 });
@@ -147,9 +215,12 @@ test('workspace search matches unfiled live shares without matching expired, pri
   const db = new DatabaseSync(':memory:');
   try {
     db.function('NOW', () => 100);
+    db.function('SUBSTRING_INDEX', (value, delimiter, count) => value == null ? null : value.split(delimiter).slice(0, count).join(delimiter));
+    db.function('REGEXP', (pattern, value) => value == null ? null : Number(new RegExp(pattern).test(value)));
     db.function('JSON_UNQUOTE', value => value);
+    db.function('JSON_SEARCH', { varargs: true }, () => { throw Error('This scope fixture contains no video transcripts'); });
     db.exec(`CREATE TABLE photos(id, photographer_id, project_id, unit_id, organization_id, timeline_section_id,
-      title, original_filename, description, detailed_description, ocr_text, tags, type);
+      title, original_filename, description, detailed_description, ocr_text, tags, type, url, playback_url);
       CREATE TABLE users(id, name, nickname, student_no);
       CREATE TABLE projects(id, name, unit_id, organization_id, restricted_to_user_id);
       CREATE TABLE project_timeline_sections(id, name);
@@ -174,7 +245,7 @@ test('workspace search matches unfiled live shares without matching expired, pri
         (14,2,2,8,7,47,'album','read',NULL,NULL,NULL),
         (15,15,2,8,7,NULL,'album','read',NULL,NULL,NULL);`);
     const insertProject = db.prepare('INSERT INTO projects VALUES (?,NULL,?,?,?)');
-    const insertPhoto = db.prepare('INSERT INTO photos VALUES (?,?,?,?,?,NULL,NULL,?,NULL,NULL,NULL,NULL,?)');
+    const insertPhoto = db.prepare('INSERT INTO photos VALUES (?,?,?,?,?,NULL,NULL,?,NULL,NULL,NULL,NULL,?,NULL,NULL)');
     for (let id = 1; id <= 15; id++) {
       if (id !== 1) insertProject.run(id, 8, id === 10 ? 3 : 2, id === 11 ? 48 : null);
       insertPhoto.run(id, id === 1 || id === 3 ? 47 : 48, id === 1 ? null : id,
@@ -394,6 +465,7 @@ test('a named held-object relation survives AI keyword splitting and never uses 
     visualReview = async request => { reviewed = request; return { matchedIds: [101], unknownIds: [],
       candidateCount: 1, checked: 1, pending: 0, uncertain: 0, unavailable: false }; };
     const result = await searchPhotos({ ...options, q: '举着话筒的甲老师', projectIds: [84] });
+    assert.deepEqual(result.list[0].matchEvidence,{source:'visual',person:'甲老师',text:'举着话筒'});
     assert.ok(reviewed, 'the actual search path must verify the subject/action relationship');
     assert.equal(reviewed.request.personId, 11);
     assert.equal(reviewed.request.positive[0].value, '举着话筒');

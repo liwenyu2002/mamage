@@ -1,3 +1,5 @@
+import { createClientRequestId } from './clientRequestId';
+
 export function wechatDraftKey(userId, workspaceId) {
   return userId ? `wechat-composer-draft.v2:${userId}:${workspaceId || 'legacy'}` : null;
 }
@@ -15,9 +17,9 @@ export function hasWechatDraft(draft) {
   return Boolean(draft && (String(draft.title || '').trim() || draft.doc?.length || draft.markdown));
 }
 
-export function newArticleId() {
-  return globalThis.crypto?.randomUUID?.() || Date.now().toString(36) + '-' + Math.random().toString(36).slice(2);
-}
+export { readDraftSnapshot, removeDraftSnapshot } from './localDraftSnapshot';
+
+export { createClientRequestId as newArticleId };
 
 export function articleKey(base, id) {
   return base && id ? base + ':article:' + id : base;
@@ -29,14 +31,18 @@ export function localArticleIds(base, storage) {
     .filter(id => /^[a-z0-9-]+$/.test(id));
 }
 
-// 备份与推文文件共用 wechat_compositions 表：备份由 saveBackup 自动命名，形如
-// “<标题> · 内容稿 · <时间>” / “<标题> · 排版稿 · <时间>”。按这个命名把两类分开，
-// 避免文件列表把排版备份当普通文件打开覆盖、备份弹窗把普通文件列成备份。
-const BACKUP_NAME_PATTERN = /·\s*(内容稿|排版稿)\s*·/;
-export function isBackupName(name) {
-  return BACKUP_NAME_PATTERN.test(String(name || ''));
+export const ARCHIVE_NAME_LIMIT = 120;
+
+export function compositionName(title, suffix = '') {
+  const prefix = String(title || '').trim().slice(0, ARCHIVE_NAME_LIMIT - suffix.length).replace(/[\uD800-\uDBFF]$/, '');
+  return prefix + suffix;
 }
-export function backupKindFromName(name) {
-  const match = BACKUP_NAME_PATTERN.exec(String(name || ''));
+
+export function compositionBackupKind({ name, draftKind, isBackup }) {
+  if (isBackup === false) return null;
+  if (draftKind === 'content') return 'content';
+  if (isBackup === true) return 'layout';
+  // Previous versions used the localized creation date as part of the filename.
+  const match = /·\s*(内容稿|排版稿)\s*·\s*\d{4}[/.-]\d{1,2}[/.-]\d{1,2}(?:\s+.*)?$/.exec(String(name || ''));
   return match ? (match[1] === '内容稿' ? 'content' : 'layout') : null;
 }

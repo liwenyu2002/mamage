@@ -5,8 +5,8 @@ const { prepareMaterialReview, reviewNewsMaterial, hasWritingPhotoEvidence, hasH
 const { registerNewsMaterialReview } = require('../routes/news_material_review');
 
 const context = { photos: [
-  { projectId: 5, timelineSectionId: 3, captureTime: '2026-11-25T07:58:00.000Z', description: '讲者在投影前讲解方案。', ocrText: '低碳校园研究交流会', tags: ['课题交流'] },
-  { projectId: 5, timelineSectionId: 3, tags: ['课题交流'] },
+  { id: 42, projectId: 5, timelineSectionId: 3, captureTime: '2026-11-25T07:58:00.000Z', description: '讲者在投影前讲解方案。', ocrText: '低碳校园研究交流会', tags: ['课题交流'] },
+  { id: 18, projectId: 5, timelineSectionId: 3, tags: ['课题交流'] },
 ], albums: [{ id: 5, title: '摄影归档：校园学术活动', eventDate: '2026-11-23', tags: ['校园活动', '学术交流'], timeline: [
   { id: 3, name: '课题展示', time: '下午' }, { id: 4, name: '另一张未选照片的活动环节' },
 ] }] };
@@ -25,7 +25,7 @@ test('review groups only excerpts tied to their origin; deduplicates provenance 
     return { tokens: 197, raw: { items: [
       { sourceId: 0, group: 'location', text: '第一报告厅' },
       { sourceId: 0, group: 'details', text: '同学展示了节能方案。' },
-      { sourceId: text('识别文字'), group: 'activity', text: '低碳校园研究交流会' },
+      { sourceId: text('识别文字'), photoIds: [999], group: 'activity', text: '低碳校园研究交流会' },
       { sourceId: text('画面描述'), group: 'visuals', text: '讲者在投影前讲解方案。' },
       { sourceId: 0, group: 'people', text: '不存在的校长出席' },
       { sourceId: -1, group: 'time', text: '2027-12-12' },
@@ -37,9 +37,44 @@ test('review groups only excerpts tied to their origin; deduplicates provenance 
   assert.deepEqual(result.groups.find(group => group.key === 'location').items,
     [{ text: '第一报告厅', origin: 'manual', labels: ['补充信息'] }]);
   const all = result.groups.flatMap(group => group.items);
-  assert.deepEqual(all.find(item => item.text === '低碳校园研究交流会'), { text: '低碳校园研究交流会', origin: 'photo', labels: ['照片 1 · 识别文字'] });
+  assert.deepEqual(all.find(item => item.text === '低碳校园研究交流会'), { text: '低碳校园研究交流会', origin: 'photo', labels: ['照片 1 · 识别文字'], photoIds: [42] });
   assert.deepEqual(all.find(item => item.text === '课题交流').labels, ['照片 1 · 标签', '照片 2 · 标签']);
+  assert.deepEqual(all.find(item => item.text === '课题交流').photoIds, [42, 18]);
   assert(!JSON.stringify(all).match(/不存在|2027-12|未选照片|课题展示|2026-11-23/));
+});
+
+test('groups keep caption and tag authorship distinct from a face identity status', async () => {
+  const prepared = prepareMaterialReview({}, '', { photos: [{ id: 41, tags: ['礼堂'], tagsSource: 'ai',
+    description: '同学展示项目', descriptionSource: 'editor', people: [
+      { personName: '甲', identityStatus: 'confirmed', identitySource: 'explicit' }, { personName: '乙', identityStatus: 'auto' },
+      { personName: '丙', identityStatus: 'confirmed', identitySource: 'automatic' },
+      { personName: '丁', identityStatus: 'confirmed', identitySource: 'inherited' },
+      { personName: '戊', identityStatus: 'confirmed' }, { personName: '己', identityStatus: 'confirmed', identitySource: 'group' },
+    ] }] });
+  const { groups } = await reviewNewsMaterial(prepared, { request: async ({ prompt }) => {
+    const [caption] = JSON.parse(prompt).materials;
+    assert.equal(caption.label, '照片 1 · 人工编辑的画面描述');
+    return { tokens: 10, raw: { items: [{ sourceId: caption.id, text: caption.text, group: 'visuals' }] } };
+  } });
+  const items = groups.flatMap(group => group.items);
+  for (const [text, label] of [['礼堂', 'AI 生成的标签'], ['甲', '人工点选归属'], ['乙', '候选人物待核对'],
+    ['丙', '系统自动关联'], ['丁', '沿用原照人工归属'], ['戊', '归属来源未记录'], ['己', '人工分组归属']]) {
+    const row = items.find(item => item.text === text);
+    assert.deepEqual(row.labels, ['照片 1 · ' + label]);
+    assert.deepEqual(row.photoIds, [41]);
+  }
+});
+
+test('same-name candidates, confirmed links and distinct profiles remain attached to their own photos', async () => {
+  const photos = [
+    [1, 7, 'confirmed', 'editor'], [2, 7, 'suspected', 'ai'],
+    [3, 7, 'confirmed', 'editor'], [4, 8, 'confirmed', 'ai'],
+  ].map(([id, personId, identityStatus, tagsSource]) => ({ id, tags: ['礼堂'], tagsSource,
+    people: [{ personId, personName: '陈老师', identityStatus }] }));
+  const { groups } = await reviewNewsMaterial(prepareMaterialReview({}, '', { photos }));
+  const links = key => groups.find(group => group.key === key).items.map(row => row.photoIds);
+  assert.deepEqual(links('people'), [[1, 3], [2], [4]]);
+  assert.deepEqual(links('visuals'), [[1, 3], [2, 4]]);
 });
 
 test('authorized album fields are visible separately and inform AI even without an album description', async () => {

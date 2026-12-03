@@ -1,8 +1,7 @@
 import React from 'react';
-import { IconShare } from './ui/icons';
+import SharingStatusLine from './SharingStatusLine';
 import { request } from './services/request';
 import { sharingStatusText } from './utils/sharingStatus';
-import './albumSharingStatus.css';
 
 export default function AlbumSharingStatus({ projectId, folderId, unitId, suspended = false }) {
   const [result, setResult] = React.useState(null);
@@ -32,9 +31,5 @@ export default function AlbumSharingStatus({ projectId, folderId, unitId, suspen
 
   const sharing = result?.resourceKey === resourceKey ? result.sharing : null;
   const text = sharingStatusText(sharing);
-  if (!text) return null;
-  return <div className="album-sharing-status" role="status" aria-label={`${folderId ? '文件夹' : '相册'}共享状态`}>
-    <IconShare aria-hidden="true" />
-    <span>{text}</span>
-  </div>;
+  return <SharingStatusLine label={`${folderId ? '文件夹' : '相册'}共享状态`}>{text}</SharingStatusLine>;
 }

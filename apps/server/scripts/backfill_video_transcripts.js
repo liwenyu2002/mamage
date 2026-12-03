@@ -93,7 +93,7 @@ async function main() {
       const metadata = await probeVideo(input);
       const transcript = metadata.hasAudio
         ? await transcribeVideoAudio(input, metadata.duration)
-        : { status: 'unavailable', segments: [], text: '', error: 'source has no audio stream' };
+        : { status: 'unavailable', segments: [], text: '', reason: 'no-audio', error: 'source has no audio stream' };
       await persistTranscript(row, analysis, transcript);
       completed += 1;
       console.log(`[video-transcript-backfill] ${row.id}: ${transcript.status} (${(transcript.segments || []).length} segment(s))`);

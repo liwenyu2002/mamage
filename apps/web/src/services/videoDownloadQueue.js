@@ -1,3 +1,5 @@
+import { isMediaResponse } from './downloadResponse.js';
+
 export function canSaveVideoDirectory(scope = globalThis) {
   return scope.isSecureContext === true && typeof scope.showDirectoryPicker === 'function';
 }
@@ -25,6 +27,28 @@ export function createVideoDownloadQueue({ pickDirectory, supportsDirectory, man
       })]);
     } finally { clearTimeout(timeout); }
   }
+  async function fetchVideo({ url, fallbackUrl }, local) {
+    async function read(url, credentials) {
+      const response = await timed(fetchFile(url, { signal: local.signal, credentials }), local);
+      if (isMediaResponse(response)) return response;
+      await response.body?.cancel().catch(() => {});
+      throw Object.assign(new Error('VIDEO_SOURCE_UNAVAILABLE'), { status: response.ok ? 502 : response.status });
+    }
+    if (url === fallbackUrl) return read(url, 'same-origin');
+    try { return await read(url, 'omit'); }
+    catch (error) {
+      if (local.signal.aborted || !fallbackUrl) throw error;
+      return read(fallbackUrl, 'same-origin');
+    }
+  }
+  async function newFileHandle(name) {
+    try { await directory.getFileHandle(name); }
+    catch (error) {
+      if (error.name === 'NotFoundError') return directory.getFileHandle(name, { create: true });
+      throw error;
+    }
+    throw Object.assign(new Error('同名文件已存在'), { name: 'FileExistsError' });
+  }
   async function download(item) {
     for (let attempt = 0; attempt < 2; attempt++) {
       let writable, reader, created = false;
@@ -36,23 +60,13 @@ export function createVideoDownloadQueue({ pickDirectory, supportsDirectory, man
         if (cancelled()) throw abortError();
         const info = await timed(source(item.id, local.signal), local);
         if (cancelled()) throw abortError();
-        let response;
-        const preferred = info.url;
-        try { response = await timed(fetchFile(preferred, { signal: local.signal, credentials: 'omit' }), local); }
-        catch (error) {
-          if (cancelled() || local.signal.aborted || info.url === info.fallbackUrl) throw error;
-          response = await timed(fetchFile(info.fallbackUrl, { signal: local.signal, credentials: 'same-origin' }), local);
-        }
-        if (!response.ok && preferred !== info.fallbackUrl) {
-          try { await response.body?.cancel(); } catch (_) { /* No body. */ }
-          response = await timed(fetchFile(info.fallbackUrl, { signal: local.signal, credentials: 'same-origin' }), local);
-        }
-        if (!response.ok) { const error = new Error(`HTTP_${response.status}`); error.status = response.status; throw error; }
+        const response = await fetchVideo(info, local);
         if (!response.body?.getReader) throw new Error('STREAMING_UNAVAILABLE');
         reader = response.body.getReader();
         const length = response.headers.get('content-length');
-        item.total = length !== null && Number(length) > 0 ? Number(length) : null;
-        const handle = await directory.getFileHandle(item.name, { create: true }); created = true;
+        const declared = length === null || response.headers.get('content-encoding') ? null : Number(length);
+        item.total = Number.isSafeInteger(declared) && declared >= 0 ? declared : item.manifestSize;
+        const handle = await newFileHandle(item.name); created = true;
         writable = await handle.createWritable();
         for (;;) {
           if (cancelled()) throw abortError();
@@ -61,7 +75,7 @@ export function createVideoDownloadQueue({ pickDirectory, supportsDirectory, man
           await writable.write(value);
           item.loaded += value.byteLength; emit();
         }
-        if (item.total !== null && item.loaded !== item.total) throw new Error('VIDEO_SIZE_MISMATCH');
+        if (!item.loaded || (item.total !== null && item.loaded !== item.total)) throw new Error('VIDEO_SIZE_MISMATCH');
         if (cancelled()) throw abortError();
         await writable.close(); writable = null;
         item.status = 'saved'; emit(true); return;
@@ -73,8 +87,11 @@ export function createVideoDownloadQueue({ pickDirectory, supportsDirectory, man
         item.loaded = 0;
         if (cancelled()) { item.status = 'cancelled'; emit(true); return; }
         if (attempt === 1 || [401, 403, 404, 422].includes(error.status)
-          || ['NotAllowedError', 'QuotaExceededError', 'NotFoundError'].includes(error.name)) {
-          item.status = 'failed'; item.error = error.name === 'QuotaExceededError' ? '磁盘空间不足' : '未保存成功'; emit(true); return;
+          || ['NotAllowedError', 'QuotaExceededError', 'NotFoundError', 'FileExistsError'].includes(error.name)) {
+          item.status = 'failed';
+          item.error = error.name === 'QuotaExceededError' ? '磁盘空间不足' : error.name === 'FileExistsError' ? '同名文件已存在' : '未保存成功';
+          emit(true);
+          return;
         }
       } finally {
         controller.signal.removeEventListener('abort', cancel);
@@ -105,7 +122,7 @@ export function createVideoDownloadQueue({ pickDirectory, supportsDirectory, man
     job.unknownSizeCount = Number.isInteger(data.unknownSizeCount) ? data.unknownSizeCount : job.ids.length;
     job.mediaCounts = data.mediaCounts || { videos: job.ids.length, photos: 0 };
     job.zipName = data.zipName;
-    job.items = data.items.map(item => ({ id: item.id, name: item.name, total: item.size ?? null, loaded: 0, status: 'waiting' }));
+    job.items = data.items.map(item => ({ id: item.id, name: item.name, manifestSize: item.size ?? null, total: item.size ?? null, loaded: 0, status: 'waiting' }));
   }
   return {
     subscribe(listener) { listeners.add(listener); return () => listeners.delete(listener); },

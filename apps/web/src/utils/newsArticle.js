@@ -1,33 +1,46 @@
 import { marked } from 'marked';
+import { markdownLines, reviewRole, parseNewsMarkdown } from './newsMarkdown';
+import { indexArticlePhotoReferences, newsPhotoId, newsPhotoUrls } from './newsPhotoSelection';
 import { parseImageGroupMarker, imageGroupMarker, withDraftImageGroups } from './newsImageGroups';
 
-const reviewRole = line => /^\s*(?:\*{1,2}|_{1,2})?(初审|终审)(?:\*{1,2}|_{1,2})?\s*[：:|｜]/.exec(line)?.[1];
+export function articleTitle(markdown) {
+  const source = String(markdown || '');
+  if (!/^[ \t]*(?:#(?:[ \t]|$)|=+[ \t]*$)/m.test(source)) return undefined;
+  return marked.lexer(source).find(token => token.type === 'heading' && token.depth === 1)?.text.trim();
+}
 
 export function hasReviewCredits(text) {
-  const roles = String(text || '').split('\n').map(reviewRole);
+  const roles = markdownLines(text).map(reviewRole);
   return roles.includes('初审') && roles.includes('终审');
 }
 
 export function normalizeReviewCredits(markdown) {
-  const lines = String(markdown || '').split(/\r?\n/), next = [];
+  const source = String(markdown || '');
+  if (!source.includes('初审') || !source.includes('终审')) return source;
+  const lines = markdownLines(source), next = [];
   for (let i = 0; i < lines.length; i++) {
+    const { line } = lines[i];
     if (reviewRole(lines[i]) === '初审') {
       let last = i + 1;
-      while (last < lines.length && !lines[last].trim()) last++;
+      while (last < lines.length && !lines[last].line.trim()) last++;
       if (last < lines.length && reviewRole(lines[last]) === '终审') {
-        next.push(lines[i].trimEnd() + '  ', lines[last]);
+        next.push(line.trimEnd() + (line.endsWith('\r') ? '  \r' : '  '), lines[last].line);
         i = last;
         continue;
       }
     }
-    next.push(lines[i]);
+    next.push(line);
   }
   return next.join('\n');
 }
 
 export function withoutImageGroupMarkers(markdown) {
-  return articleBlocks(markdown).map(block => block.type === 'image' && block.galleryId
-    ? changeArticleBlock({ ...block, galleryId: null }, block.text).raw : block.raw).join('');
+  const source = String(markdown || '');
+  if (!source.includes('<!--')) return source;
+  return editArticleSource(source, block => {
+    if (block.type !== 'image' || !block.galleryId) return null;
+    return { offset: 0, length: block.raw.indexOf(block.imageRaw) };
+  });
 }
 
 function imageWithoutCaption(raw, href) {
@@ -50,7 +63,7 @@ function imageWithoutCaption(raw, href) {
   return changeArticleBlock({ type: 'image', href }, '').raw;
 }
 
-export function withoutImageCaptions(markdown) {
+function editArticleSource(markdown, edit) {
   const original = String(markdown || '');
   const source = original.replace(/\r\n?/g, '\n');
   const crlf = Array.from(original.matchAll(/\r\n/g), (match, i) => match.index - i);
@@ -66,27 +79,39 @@ export function withoutImageCaptions(markdown) {
     const start = source.indexOf(block.raw, cursor);
     if (start < 0) return original;
     cursor = start + block.raw.length;
-    if (block.type !== 'image' || !block.text.trim()) continue;
-    const image = block.raw.indexOf(block.imageRaw);
-    if (image < 0) return original;
-    const from = originalOffset(start + image);
-    const to = originalOffset(start + image + block.imageRaw.length);
-    sections.push(original.slice(copied, from), imageWithoutCaption(original.slice(from, to), block.href));
+    const change = edit(block);
+    if (!change) continue;
+    if (change.offset < 0 || change.length < 0) return original;
+    const from = originalOffset(start + change.offset);
+    const to = originalOffset(start + change.offset + change.length);
+    const replacement = change.replace ? change.replace(original.slice(from, to)) : '';
+    sections.push(original.slice(copied, from), replacement);
     copied = to;
   }
   return sections.length ? sections.concat(original.slice(copied)).join('') : original;
 }
 
+export function withoutImageCaptions(markdown) {
+  const source = String(markdown || '');
+  if (!source.includes('![')) return source;
+  return editArticleSource(source, block => {
+    if (block.type !== 'image' || !block.text.trim()) return null;
+    return { offset: block.raw.indexOf(block.imageRaw), length: block.imageRaw.length,
+      replace: raw => imageWithoutCaption(raw, block.href) };
+  });
+}
+
 export function renderDraftArticle(markdown) {
   const draft = normalizeReviewCredits(markdown);
-  const html = marked.parse(draft, { gfm: true });
-  if (typeof DOMParser === 'undefined') return html;
-  const document = new DOMParser().parseFromString(html, 'text/html');
+  return parseNewsMarkdown(draft);
+}
+
+export function groupDraftImages(document, draft) {
   const blocks = withDraftImageGroups(articleBlocks(draft).filter(block => block.type !== 'space'));
   const candidates = [...document.body.children].filter(node => node.tagName === 'P' && node.children.length === 1 && node.firstElementChild.tagName === 'IMG' && !node.textContent.trim());
   const images = blocks.filter(block => block.type === 'image');
   // Leave unusual/raw HTML alone instead of guessing which image belongs to which block.
-  if (candidates.length !== images.length || images.some((block, i) => candidates[i].firstElementChild.getAttribute('src') !== block.href)) return html;
+  if (candidates.length !== images.length || images.some((block, i) => candidates[i].firstElementChild.getAttribute('src') !== block.href)) return;
   const elements = new Map(images.map((block, i) => [block, candidates[i]]));
   for (let start = 0; start < blocks.length; start++) {
     const first = blocks[start];
@@ -96,23 +121,85 @@ export function renderDraftArticle(markdown) {
     if (end - start < 2) continue;
     const group = document.createElement('section'); group.className = 'news-draft-image-group';
     const columns = Math.min(first.galleryColumns, end - start);
-    group.style.cssText = `display:grid;grid-template-columns:repeat(${columns},minmax(0,1fr));gap:8px;margin:24px 0;`;
     group.setAttribute('data-gallery-columns', String(columns));
     elements.get(first).before(group);
     for (let i = start; i < end; i++) {
       const element = elements.get(blocks[i]), cell = document.createElement('section');
-      cell.style.minWidth = '0'; cell.append(element.firstElementChild); group.append(cell); element.remove();
+      cell.append(element.firstElementChild); group.append(cell); element.remove();
     }
     start = end - 1;
   }
-  return document.body.innerHTML;
+}
+
+export function articleImageSources(markdown) {
+  const sources = [];
+  marked.walkTokens(marked.lexer(String(markdown || '')), token => {
+    if (token.type === 'image') sources.push(token.href);
+    if (token.type === 'html' && /<img\b/i.test(token.raw) && typeof DOMParser !== 'undefined') {
+      const doc = new DOMParser().parseFromString(token.raw, 'text/html');
+      doc.querySelectorAll('img').forEach(image => sources.push(image.getAttribute('src')));
+    }
+  });
+  return sources;
+}
+
+// Marked identifies images inside lists, quotes and tables but does not expose source offsets.
+// Mark candidate destinations in a throwaway copy, then splice only real images into the original.
+export function resolveNewsPhotos(markdown, photos) {
+  const source = String(markdown || '');
+  if (!source.includes('PHOTO:')) return source;
+  const urls = newsPhotoUrls(photos);
+  if (!urls.size) return source;
+  let prefix = 'photo-position:';
+  while (source.includes(prefix)) prefix += '-';
+  const candidates = new Map();
+  const markedSource = source.replace(/(\]\(\s*<?)(PHOTO:([\w-]+))(?=>?[\s)])/g, (raw, open, href, id, offset) => {
+    if (!urls.has(id)) return raw;
+    const marker = prefix + offset;
+    candidates.set(marker, { start: offset + open.length, href, url: urls.get(id) });
+    return open + marker;
+  });
+  if (!candidates.size) return source;
+  const used = new Set(articleImageSources(markedSource));
+  const parts = [];
+  let cursor = 0;
+  for (const [marker, { start, href, url }] of candidates) {
+    if (!used.has(marker)) continue;
+    parts.push(source.slice(cursor, start), url.replace(/\(/g, '%28').replace(/\)/g, '%29'));
+    cursor = start + href.length;
+  }
+  return parts.length ? parts.join('') + source.slice(cursor) : source;
+}
+
+export function newsPhotoSupplyLine(markdown, photos) {
+  const byline = /^\s*(?:[*_]{1,2})?(?:摄影|供图|图片来源)(?:[*_]{1,2})?\s*[：:｜|]/m;
+  if (marked.lexer(String(markdown || '')).some(token => token.type === 'paragraph' && byline.test(token.raw))) return '';
+  const resolveId = indexArticlePhotoReferences(photos);
+  const suppliers = new Map();
+  for (const photo of photos) {
+    const id = newsPhotoId(photo?.id);
+    const name = String(photo?.photographerName || photo?.photographer_name || '').trim();
+    if (id && name) suppliers.set(id, name);
+  }
+  const names = new Set();
+  const add = href => {
+    const name = suppliers.get(resolveId(href));
+    if (name) names.add(name);
+  };
+  for (const href of articleImageSources(markdown)) add(href);
+  return names.size ? `供图：${[...names].join('、')}` : '';
 }
 
 export function articleBodyMarkdown(markdown, title) {
-  const tokens = marked.lexer(String(markdown || ''), { gfm: true });
-  const heading = tokens.find(token => token.type !== 'space');
-  if (heading?.type !== 'heading' || heading.depth !== 1 || heading.text.trim() !== String(title || '').trim()) return String(markdown || '');
-  return tokens.filter(token => token !== heading).map(token => token.raw).join('').replace(/^\n+/, '');
+  const source = String(markdown || '');
+  let first = true;
+  const body = editArticleSource(source, block => {
+    if (!first || block.type === 'space') return null;
+    first = false;
+    return block.type === 'heading' && block.depth === 1 && block.text.trim() === String(title || '').trim()
+      ? { offset: 0, length: block.raw.length } : null;
+  });
+  return body === source ? source : body.replace(/^(?:\r?\n)+/, '');
 }
 
 export function articleBlocks(markdown) {

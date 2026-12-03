@@ -7,6 +7,7 @@ const vm = require('node:vm');
 function fixture({ fail = false, removed = false } = {}) {
   const handlers = new Map(), queries = [];
   const dependencies = {
+    './photo_editorial_metadata': require('../lib/photo_editorial_metadata'),
     '../db': { buildInternalMediaUrl: value => `http://internal.invalid${value}`, pool: { query: async (sql, params) => {
       queries.push({ sql, params });
       if (sql.startsWith('SELECT id,url')) return [removed ? [] : [{ id: 77, url: '/original.jpg', thumb_url: '/thumb.jpg' }]];
@@ -35,7 +36,7 @@ function fixture({ fail = false, removed = false } = {}) {
 test('historical refresh changes only two caption fields and rejects a changed photo source', async () => {
   const f = fixture(); await f.run();
   const write = f.queries.find(query => query.sql.startsWith('UPDATE'));
-  assert.match(write.sql,/SET description=\?,detailed_description=\?/);
+  assert.match(write.sql,/description = IF\(description_source = 'ai', \?, description\),detailed_description=\?/);
   assert.match(write.sql,/url <=> \? AND thumb_url <=> \?/);
   assert.deepEqual(Array.from(write.params),['新的短摘要','新的详细白描',77,'/original.jpg','/thumb.jpg']);
   assert.doesNotMatch(write.sql,/\b(?:tags|ocr_text|ai_score|ai_quality|person_id|ai_status)\s*=/i);

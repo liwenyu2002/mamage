@@ -1,106 +1,71 @@
-import { BASE_URL, request } from './request';
+import { request } from './request';
 import { getToken } from './authService';
 import { createMediaDownloader } from './mediaDownload';
-
-const directUrlCache = new Map();
-const directUrlRequests = new Map();
-let directStatusPromise = null;
-let directStatusCache = null;
-let cacheToken;
-let cacheVersion = 0;
-
-function syncCacheScope() {
-  const token = getToken();
-  if (token !== cacheToken) {
-    clearDirectMediaUrlCache();
-    cacheToken = token;
-  }
-  return cacheVersion;
-}
-
-function apiUrl(path) {
-  return `${BASE_URL || ''}${path}`;
-}
+import { getDirectMediaCache } from './directMediaCache';
+export { clearDirectMediaUrlCache } from './directMediaCache';
 
 function canAttemptDirectStorage() {
   return typeof window !== 'undefined' && window.location && window.location.protocol === 'http:';
 }
 
 async function requestJson(path, options = {}) {
-  const token = getToken();
-  if (!token) return null;
-  const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 15000);
+  if (!getToken()) return null;
   try {
-    const response = await fetch(apiUrl(path), {
-      method: options.method || 'GET',
-      headers: {
-        Authorization: `Bearer ${token}`,
-        ...(options.body ? { 'Content-Type': 'application/json' } : {}),
-      },
-      credentials: 'same-origin',
-      cache: 'no-store',
-      signal: controller.signal,
-      body: options.body ? JSON.stringify(options.body) : undefined,
+    return await request(path, {
+      method: options.method, data: options.body, timeoutMs: 15000, cache: 'no-store',
+      readResponse: response => response.json(),
     });
-    if (response.status === 401 || response.status === 403 || response.status === 409) return null;
-    if (!response.ok) {
-      let detail = '';
-      try {
-        const data = await response.json();
-        detail = data && (data.error || data.message) ? `: ${data.error || data.message}` : '';
-      } catch (e) { /* ignore */ }
-      throw new Error(`direct storage request failed ${response.status}${detail}`);
-    }
-    return await response.json();
-  } finally { clearTimeout(timeout); }
+  } catch (error) {
+    if ([401, 403, 409].includes(error.status) || error.code === 'AUTH_SESSION_CHANGED') return null;
+    throw error;
+  }
 }
 
 export async function getDirectStorageStatus() {
   if (!canAttemptDirectStorage()) return { eligible: false };
-  const version = syncCacheScope();
-  if (directStatusCache?.expiresAt > Date.now()) return directStatusCache.value;
-  if (!directStatusPromise) {
+  const cache = getDirectMediaCache();
+  if (cache.status?.expiresAt > Date.now()) return cache.status.value;
+  if (!cache.statusRequest) {
     const pending = requestJson('/api/photos/direct-status')
       .then((result) => {
-        if (version !== syncCacheScope()) return { eligible: false };
-        if (result) directStatusCache = { value: result, expiresAt: Date.now() + (result.eligible ? 30000 : 2000) };
+        if (cache !== getDirectMediaCache()) return { eligible: false };
+        if (result) cache.status = { value: result, expiresAt: Date.now() + (result.eligible ? 30000 : 2000) };
         return result || { eligible: false };
       })
       .catch(() => ({ eligible: false }))
-      .finally(() => { if (directStatusPromise === pending) directStatusPromise = null; });
-    directStatusPromise = pending;
+      .finally(() => { if (cache.statusRequest === pending) cache.statusRequest = null; });
+    cache.statusRequest = pending;
   }
-  return directStatusPromise;
+  return cache.statusRequest;
 }
 
 export async function getDirectMediaUrl(photoId, variant = 'original', options = {}) {
   if (!photoId || !canAttemptDirectStorage()) return null;
-  const version = syncCacheScope();
+  const cache = getDirectMediaCache();
   const status = await getDirectStorageStatus();
-  if (version !== syncCacheScope() || !status || !status.eligible) return null;
+  if (cache !== getDirectMediaCache() || !status || !status.eligible) return null;
 
   const download = options.download ? '1' : '0';
   const original = options.original ? '1' : '0';
   const key = `${photoId}:${variant}:${download}:${original}`;
-  const cached = directUrlCache.get(key);
+  const cached = cache.urls.get(key);
   if (!options.forceRefresh && cached && cached.expiresAt > Date.now() + 30000) return cached.url;
-  const existing = directUrlRequests.get(key);
+  const existing = cache.requests.get(key);
   if (existing && (!options.forceRefresh || existing.refresh)) return existing.promise;
-  if (options.forceRefresh) directUrlCache.delete(key);
+  if (options.forceRefresh) cache.urls.delete(key);
   // Network/signing latency consumes the lifetime; a short capability must not be extended by the client.
   const startedAt = Date.now(), entry = { refresh: !!options.forceRefresh };
   entry.promise = requestJson(`/api/photos/${encodeURIComponent(String(photoId))}/direct-url?variant=${encodeURIComponent(variant)}&download=${download}&original=${original}`)
     .then((result) => {
-      if (version !== syncCacheScope() || !result?.url) return null;
+      if (cache !== getDirectMediaCache() || !result?.url) return null;
       const seconds = result.expiresIn == null ? 900 : Number(result.expiresIn);
-      if (Number.isFinite(seconds) && seconds > 0 && directUrlRequests.get(key) === entry) {
-        directUrlCache.set(key, { url: result.url, expiresAt: startedAt + seconds * 1000 });
+      if (Number.isFinite(seconds) && seconds > 0 && cache.requests.get(key) === entry) {
+        cache.urls.set(key, { url: result.url, expiresAt: startedAt + seconds * 1000 });
       }
       return result.url;
     })
-    .finally(() => { if (directUrlRequests.get(key) === entry) directUrlRequests.delete(key); });
-  directUrlRequests.set(key, entry);
+    .finally(() => { if (cache.requests.get(key) === entry) cache.requests.delete(key); });
+  cache.requests.set(key, entry);
   return entry.promise;
 }
 
@@ -151,12 +116,3 @@ export const downloadOriginalMedia = createMediaDownloader({
     return source(fresh?.url);
   },
 });
-
-export function clearDirectMediaUrlCache() {
-  cacheVersion++;
-  cacheToken = undefined;
-  directUrlCache.clear();
-  directUrlRequests.clear();
-  directStatusPromise = null;
-  directStatusCache = null;
-}

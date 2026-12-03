@@ -5,7 +5,8 @@
 // 不改动 WechatComposer.jsx / themes.js / builtinBlocks*.js / wechatExport.js，样式渲染只经 applyBlock。
 import React from 'react';
 import DOMPurify from 'dompurify';
-import { applyBlock, BUILTIN_BLOCKS_BY_ID, WECHAT_THEMES, sectionParts } from './themes.js';
+import { Modal } from '../ui';
+import { applyBlock, escapeHtml, BUILTIN_BLOCKS_BY_ID, DEFAULT_BLOCK_IDS, paragraphTypography, WECHAT_THEMES, sectionParts } from './themes.js';
 import {
   makeUid, sanitizeParaHtml, sanitizeRawHtml,
   splitRawHtml, applyRawImgStyle, isRawPhotoEl, listRawPhotos, splitPastedToParagraphs,
@@ -79,17 +80,6 @@ function visibleDropElements(canvas) {
   });
 }
 
-// 与 themes.js 内部 FALLBACK_BLOCK_IDS 保持同一组 id（themes.js 未导出该表，这里按其公开的 minimal
-// 预设块 id 重复声明，仅用于"blocksById 缺项"时画布本身也能有兜底展示，不影响 themes.js 的渲染逻辑）。
-const FALLBACK_BLOCK_ID_BY_TYPE = {
-  h2: 'builtin-h2-minimal',
-  h3: 'builtin-h3-minimal',
-  quote: 'builtin-quote-minimal',
-  divider: 'builtin-divider-double-line',
-  imageCard: 'builtin-imageCard-minimal-underline',
-  signoff: 'builtin-signoff-end-badge'
-};
-
 // 换色面板固定 8 色：5 个内置主题色（保持与 WECHAT_THEMES 同源，主题色改了这里自动跟着变）+
 // 3 个额外点缀色，凑够契约要求的"8 色小面板"。
 const EXTRA_ACCENTS = ['#6c3fc5', '#0f766e', '#c2185b'];
@@ -109,17 +99,6 @@ const PARA_PLACEHOLDER = '点击输入正文…';
 const EMPTY_IMAGE_PLACEHOLDER = 'data:image/svg+xml;utf8,' + encodeURIComponent(
   '<svg xmlns="http://www.w3.org/2000/svg" width="640" height="360"><rect width="640" height="360" fill="#f2f2f2"/><text x="320" y="188" font-size="20" fill="#999" text-anchor="middle">点击选择图片</text></svg>'
 );
-
-// title/caption/content 在拼进 innerHTML 前必须转义——themes.js 的 escapeHtml 未导出，
-// 规则须与其保持一致（& < > " '），因此在此按同一转义表复制一份，不做其它变体。
-function escapeHtml(str) {
-  return String(str == null ? '' : str).
-  replace(/&/g, '&amp;').
-  replace(/</g, '&lt;').
-  replace(/>/g, '&gt;').
-  replace(/"/g, '&quot;').
-  replace(/'/g, '&#39;');
-}
 
 // 复制块=深拷贝换新 uid：JSON 往返而非浅 spread，防止将来 DocBlock 出现嵌套字段时被两个块共享引用。
 function cloneBlockWithNewUid(block) {
@@ -178,35 +157,6 @@ function execTextCommand(hostEl, cmd, value) {
     document.execCommand(cmd, false, null);
   }
   return true;
-}
-
-// 正文段落内联样式：数值口径与 themes.js computeBodyStyles 的 p 规格一致（15px/1.75/两端对齐/
-// 首行缩进开关），是刻意重复而非复用——两处输出目标不同（一个是 React style 对象，一个是内联 style 字符串）。
-const HEX6_RE = /^#[0-9a-fA-F]{6}$/;
-function computeParaStyle(bodyConfig, accent) {
-  const cfg = bodyConfig || {};
-  const fontSize = Number(cfg.fontSize) || 15;
-  const lineHeight = cfg.lineHeight || 1.75;
-  const justify = cfg.justify !== false;
-  const textIndent = Boolean(cfg.textIndent);
-  // 全局属性：字间距 / 正文色 / 段间距（未设置沿用默认，与 docModel.computeParaBodyStyles 口径一致）
-  const letterSpacing = cfg.letterSpacing != null ? `${Number(cfg.letterSpacing)}px` : '0.03em';
-  const color = HEX6_RE.test(String(cfg.color || '')) ? cfg.color : '#333333';
-  const paraSpacing = cfg.paraSpacing != null ? Number(cfg.paraSpacing) : 20;
-  return {
-    fontSize: `${fontSize}px`,
-    lineHeight: String(lineHeight),
-    color,
-    letterSpacing,
-    textAlign: justify ? 'justify' : 'left',
-    textIndent: textIndent ? '2em' : undefined,
-    // 用长写而非 margin 简写：块级间距按 marginTop/Bottom 覆盖时不与简写混用（React 会警告并抖动）
-    marginTop: 0,
-    marginRight: 0,
-    marginBottom: `${paraSpacing}px`,
-    marginLeft: 0,
-    '--cve-accent': accent || '#1a1a1a'
-  };
 }
 
 // 块类型 → 布局模式/编辑辅助里显示的中文角标
@@ -271,7 +221,7 @@ function withElementAlignmentMode(el, patch) {
 
 function resolveStyleBlock(blocksById, block) {
   const map = blocksById || {};
-  return map[block.blockId] || BUILTIN_BLOCKS_BY_ID[FALLBACK_BLOCK_ID_BY_TYPE[block.type]] || null;
+  return map[block.blockId] || BUILTIN_BLOCKS_BY_ID[DEFAULT_BLOCK_IDS[block.type]] || null;
 }
 
 // ---------------------------------------------------------------------------
@@ -344,8 +294,8 @@ function ImageCardView({ block, styleBlock, accent, onImageClick, onCommitCaptio
   const src = block.src && String(block.src).trim() ? block.src : EMPTY_IMAGE_PLACEHOLDER;
 
   const templateHtml = React.useMemo(
-    () => applyBlock(styleBlock, { src: escapeHtml(src), caption: SLOT_TOKEN, accent }),
-    [styleBlock, accent, src]
+    () => applyBlock(styleBlock, { src: escapeHtml(src), altText: block.altText, caption: SLOT_TOKEN, accent }),
+    [styleBlock, accent, src, block.altText]
   );
 
   React.useLayoutEffect(() => {
@@ -561,9 +511,10 @@ function toolbarRowGuard(e) {
 function BlockToolbar({
   block, index, total, styleBlock, flip, anchorTop, getHostEl, activeRawImgIndex, activeRawImgKind,
   onMoveUp, onMoveDown, onDuplicate, onDelete, onChangeStyle, onChangeAccent, onInsertParaAfter,
-  onSplitRaw, onImgStyle, onRawImgStyle, onImgReplace, onImgEdit, onManageImages, onSpacing, onImageColumns,
+  onSplitRaw, onImgStyle, onDescription, onRawImgStyle, onImgReplace, onImgEdit, onManageImages, onSpacing, onImageColumns,
   onSplitGallery
 }) {
+  const [description, setDescription] = React.useState(null);
   const [swatchOpen, setSwatchOpen] = React.useState(false);
   const [textSwatchOpen, setTextSwatchOpen] = React.useState(false);
   const [hlSwatchOpen, setHlSwatchOpen] = React.useState(false); // 文字底色面板
@@ -614,6 +565,12 @@ function BlockToolbar({
       style={{ ...(anchored ? { top: `${anchorTop}px` } : {}), ...groupAnchor }}
       onClick={(e) => e.stopPropagation()}>
       
+          {description !== null && <Modal visible title="图片替代文本" width={440}
+            onCancel={() => setDescription(null)} okText="保存" onOk={() => { onDescription(description.trim()); setDescription(null); }}>
+            <label className="cve-description-field">供屏幕阅读器朗读的画面说明
+              <textarea rows={3} value={description} onChange={event => setDescription(event.target.value)} autoFocus />
+            </label>
+          </Modal>}
       <div className="cve-toolbar-row">
         <button type="button" className="cve-toolbar-btn" disabled={index === 0} onClick={onMoveUp} title="上移" aria-label="上移">↑</button>
         <button type="button" className="cve-toolbar-btn" disabled={index === total - 1} onClick={onMoveDown} title="下移" aria-label="下移">↓</button>
@@ -762,6 +719,8 @@ function BlockToolbar({
         <button key={String(a.v)} type="button" className={`cve-toolbar-btn${(imgStyle.aspect || null) === a.v ? ' is-on' : ''}`} onClick={() => onImgStyle({ ...imgStyle, aspect: a.v })}>{a.label}</button>
         )}
           <span className="cve-toolbar-sep" />
+          <button type="button" className="cve-toolbar-btn" onClick={() => setDescription(block.altText || '')}>替代文本</button>
+
           <button type="button" className="cve-toolbar-btn" onClick={() => onImgEdit(null)} title="裁切/旋转/滤镜">编辑</button>
           <button type="button" className="cve-toolbar-btn" onClick={() => onImgReplace(null)} title="从中转站/相册换图">换图</button>
         </div>
@@ -796,7 +755,7 @@ function BlockWrapper({
   onChangeStyle, onChangeAccent, onInsertParaAfter, onImageClick,
   onCommitContent, onCommitCaption, onParaTransient, onParaCommit, onPasteParagraphs,
   onRawTransient, onRawCommit, onSelectRawImg,
-  onSplitRaw, onImgStyle, onRawImgStyle, onImgReplace, onImgEdit, onManageImages, onSpacing, toolbarAnchor, onImageColumns,
+  onSplitRaw, onImgStyle, onDescription, onRawImgStyle, onImgReplace, onImgEdit, onManageImages, onSpacing, toolbarAnchor, onImageColumns,
   onSplitGallery
 }) {
   // 浮动锚点存在时垂直跟随光标（flip 由锚点视口位置定）；否则回退默认：首块钉块下方防裁,其余块上方
@@ -891,6 +850,7 @@ function BlockWrapper({
         onInsertParaAfter={onInsertParaAfter}
         onSplitRaw={onSplitRaw}
         onImgStyle={onImgStyle}
+        onDescription={onDescription}
         onImageColumns={onImageColumns}
         onSplitGallery={onSplitGallery}
         onRawImgStyle={onRawImgStyle}
@@ -985,6 +945,8 @@ function CanvasEditor({
   const canvasRef = React.useRef(null);
   const list = React.useMemo(() => (Array.isArray(doc) ? doc : []), [doc]);
   const numbered = React.useMemo(() => sectionParts(list, blocksById), [list, blocksById]);
+  const bodyStyle = React.useMemo(() => ({ ...paragraphTypography(bodyConfig), '--cve-accent': globalAccent || '#1a1a1a' }),
+    [bodyConfig, globalAccent]);
   // 主题色调色板：以 globalAccent 为主色派生，刷到 raw 块内 data-mm-theme 标注元素（秀米式联动）
   const themePalette = React.useMemo(() => derivePalette(globalAccent || '#1a1a1a'), [globalAccent]);
 
@@ -1563,7 +1525,7 @@ function CanvasEditor({
                 styleBlock={styleBlock}
                 part={numbered.get(block.uid)}
                 accent={accent}
-                bodyStyle={computeParaStyle(bodyConfig, globalAccent)}
+                bodyStyle={bodyStyle}
                 activeRawImgIndex={activeRawImg && activeRawImg.uid === block.uid ? activeRawImg.imgIndex : null}
                 activeRawImgKind={activeRawImg && activeRawImg.uid === block.uid ? activeRawImg.kind : null}
                 themePalette={themePalette}
@@ -1586,6 +1548,7 @@ function CanvasEditor({
                 onRawCommit={(html) => updateBlock(block.uid, { html: sanitizeRawHtml(html) })}
                 onSelectRawImg={(imgIndex, kind) => setActiveRawImg(imgIndex == null ? null : { uid: block.uid, imgIndex, kind: kind === 'img' ? 'img' : kind === 'image' ? 'image' : 'bg' })}
                 onSplitRaw={() => splitRaw(block.uid)}
+                onDescription={altText => updateBlock(block.uid, { altText })}
                 onImgStyle={(imgStyle) => setImgStyle(block.uid, imgStyle)}
                 onImageColumns={(columns) => {
                   if (block.galleryStyle && block.galleryTemplate && (block.galleryColumns || 1) !== columns) {

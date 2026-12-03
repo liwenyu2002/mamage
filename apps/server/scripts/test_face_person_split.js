@@ -61,7 +61,10 @@ function rowsFor(sql, params) {
   if (sql.startsWith('INSERT INTO face_feedback_events')) { feedback.events.push(params); return [{ insertId: 8 }]; }
   if (sql.trim().startsWith('INSERT INTO face_identity_feedback')) { feedback.samples.push(...params[0]); return [{ affectedRows: params[0].length }]; }
   if (sql.trim().startsWith('INSERT INTO face_person_separations')) { feedback.pairs.push(params); return [{ affectedRows: 1 }]; }
-  if (sql.startsWith('SELECT * FROM photo_faces WHERE person_id')) return [personFaces];
+  if (sql.includes('AND pf.id IN (?) ORDER BY pf.id FOR UPDATE')) {
+    return [personFaces.filter(face => params.at(-1).includes(face.id))];
+  }
+  if (/SELECT id, role, organization_id FROM users/i.test(sql)) return [[{ id: Number(params[0]), organization_id: 1, role: params && params[0] === 42 ? 'photographer' : 'admin' }], null];
   if (/SELECT role FROM users/i.test(sql)) return [[{ role: params && params[0] === 42 ? 'photographer' : 'admin' }], null];
   if (/SELECT organization_id FROM users/i.test(sql)) return [[{ organization_id: 1 }], null];
   if (/role_permissions/i.test(sql)) {
@@ -71,7 +74,11 @@ function rowsFor(sql, params) {
     return [[{ 1: 1 }], null];
   }
   if (/SELECT COUNT\(\*\) AS total FROM photo_faces/i.test(sql)) return [[{ total: personFaces.length }], null];
-  if (/FROM photo_faces pf\s+JOIN photos p ON p\.id = pf\.photo_id/i.test(sql)) return [personFaces, null];
+  if (sql.includes('ORDER BY pf.id IN (?) DESC')) return [personFaces];
+  if (sql.includes('ORDER BY pf.created_at DESC, pf.id DESC LIMIT ? OFFSET ?')) {
+    assert(!sql.includes('embedding')); assert(!sql.includes('pf.*'));
+    return [personFaces.slice(params.at(-1), params.at(-1) + params.at(-2))];
+  }
   if (/SELECT id, person_no, name, note, cover_face_id FROM face_persons/i.test(sql)) {
     const pid = Number(params && params[0]);
     return [[pid === 77 ? personRow : null].filter(Boolean), null];
@@ -259,6 +266,10 @@ async function main() {
       token: admin, body: { seedFaceIds: [] },
     });
     assert.strictEqual(empty.status, 400, '空种子应 400');
+    for (const bad of [201.6, true, [201], '2.01e2']) {
+      const rejected = await call(server, 'POST', '/api/persons/77/split-preview', {token:admin, body:{seedFaceIds:[201,bad]}});
+      assert.strictEqual(rejected.status, 400);
+    }
     server.close();
   }
 
@@ -270,14 +281,15 @@ async function main() {
     const server = await listen(makeApp());
     const ok = await call(server, 'POST', '/api/persons/77/split', {
       token: admin,
-      body: { moveFaceIds: [201, 202, 203], seedFaceIds: [201], newPersonName: '李四' },
+      body: { moveFaceIds: [201, 202, 203], seedFaceIds: [201], keepFaceIds: [101,102,103,104], newPersonName: '李四' },
     });
     assert.strictEqual(ok.status, 200, `expected 200 got ${ok.status}: ${ok.text}`);
     assert.strictEqual(ok.json.newPersonId, '999');
     assert.strictEqual(ok.json.movedFaces, 3);
     assert.strictEqual(ok.json.originalPersonId, '77');
     assert.strictEqual(feedback.events[0][2], 'split');
-    assert.strictEqual(feedback.samples.length, personFaces.length);
+    assert.strictEqual(feedback.samples.length, 7);
+    assert(!feedback.samples.some(row => row[2] === 205), 'An undecided face must not become a human reference by default');
     assert.strictEqual(feedback.samples.find((r) => r[2] === 201)[4], 'explicit');
     assert.strictEqual(feedback.samples.find((r) => r[2] === 202)[4], 'group');
     assert.strictEqual(feedback.samples.find((r) => r[2] === 101)[1], 77);

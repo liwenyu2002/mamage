@@ -1,3 +1,4 @@
+const serveMedia = require('./fixtures/media-response.cjs');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
@@ -10,6 +11,12 @@ const sharp = runtime('sharp');
 const { loadObservedStyleLibrary } = require('../../server/lib/wechat_observed_styles');
 const { templateFromSource } = require('../../server/lib/wechat_observed_gallery_templates');
 const dist = process.env.NAV_DIST ? path.resolve(process.env.NAV_DIST) : path.resolve(__dirname, '../dist');
+
+async function activeWriterKey(page) {
+  const article = await page.evaluate(() => JSON.parse(localStorage.getItem('mamage.wechat.workflow.v1:7:1:active-article')));
+  assert.ok(article, 'A draft is open');
+  return 'mamage.aiNewsWriter.draft.v2:7:1:article:' + article;
+}
 
 async function main() {
   const image = await sharp({ create: { width: 640, height: 480, channels: 3, background: '#859da9' } }).jpeg().toBuffer();
@@ -33,7 +40,8 @@ async function main() {
     .map(g => ({ ...g, kind: 'manual', createdBy: 7, canEdit: true }));
   const server = http.createServer((req, res) => {
     const file = path.join(dist, new URL(req.url, 'http://fixture').pathname);
-    const target = file.startsWith(dist + '/') && fs.existsSync(file) && fs.statSync(file).isFile() ? file : path.join(dist, 'index.html');
+    const entry = /^\/share(?:\/|$)/.test(new URL(req.url, 'http://fixture').pathname) && fs.existsSync(path.join(dist, 'public-share.html')) ? 'public-share.html' : 'index.html';
+    const target = file.startsWith(dist + '/') && fs.existsSync(file) && fs.statSync(file).isFile() ? file : path.join(dist, entry);
     res.setHeader('Content-Type', target.endsWith('.js') ? 'application/javascript' : target.endsWith('.css') ? 'text/css' : 'text/html');
     fs.createReadStream(target).pipe(res);
   });
@@ -48,7 +56,230 @@ async function main() {
     await page.getByRole('button', { name: 'AI 工作流', exact: true }).click();
     await page.getByRole('heading', { name: '公众号内容稿', exact: true }).waitFor();
   };
+  async function checkStationTabs(page, origin) {
+    const other = await page.context().newPage();
+    const tabs = [page, other];
+    // Background tabs may receive their storage event after the next local action.
+    await Promise.all(tabs.map(async tab => {
+      await tab.addInitScript(() => window.addEventListener('storage', event => {
+        if (window.deferStationEvents && event.key === 'photo-transfer-selection:7') event.stopImmediatePropagation();
+      }, true));
+      await tab.goto(origin);
+      await tab.getByTitle('中转站', {exact:true}).waitFor();
+      await tab.evaluate(() => { window.deferStationEvents = true; });
+    }));
+    if (origin !== base) {
+      assert.deepEqual(await page.evaluate(() => [window.isSecureContext, Boolean(navigator.locks), Boolean(window.indexedDB)]), [false,false,true]);
+    }
+    const drop = (tab, ids) => tab.locator('[data-transfer-station-root]').evaluate((element, batch) => {
+      const transfer = new DataTransfer();
+      transfer.setData('application/x-mamage-photo', JSON.stringify(batch.map(id=>({id,url:'/api/image/test.jpg'}))));
+      element.dispatchEvent(new DragEvent('drop', {dataTransfer:transfer, bubbles:true, cancelable:true}));
+    }, ids);
+    const stored = tab => tab.evaluate(() => JSON.parse(localStorage.getItem('photo-transfer-selection:7') || '[]').map(item=>Number(item.id)));
+    await drop(page, [1]);
+    await page.getByText('已存入 1 项',{exact:true}).waitFor();
+    await drop(other,[2]);
+    await other.getByText('已存入 1 项',{exact:true}).waitFor();
+    assert.deepEqual(await stored(page), [1,2], 'An unprocessed storage event must not erase a different tab’s addition');
+    await Promise.all([drop(page, [3,4]), drop(other, [4,5])]);
+    await page.waitForFunction(() => JSON.parse(localStorage.getItem('photo-transfer-selection:7')).length === 5);
+    assert.deepEqual((await stored(page)).sort((a,b)=>a-b),[1,2,3,4,5]);
+    await page.reload();
+    await page.getByTitle('中转站', {exact:true}).click();
+    await page.getByTitle('展开中转预览').click();
+    const rows = page.locator('.transfer-preview-panel .transfer-media-item');
+    assert.equal(await rows.count(),5);
+    await page.evaluate(() => {window.deferStationEvents = true;});
+    await drop(other,[6]);
+    await other.waitForFunction(() => JSON.parse(localStorage.getItem('photo-transfer-selection:7')).some(item=>Number(item.id)===6));
+    await rows.first().getByRole('button',{name:'移出中转站'}).click();
+    await page.waitForFunction(() => !JSON.parse(localStorage.getItem('photo-transfer-selection:7')).some(item=>Number(item.id)===1));
+    assert.deepEqual((await stored(page)).sort((a,b)=>a-b),[2,3,4,5,6]);
+    await page.locator('.transfer-preview-panel').getByRole('button',{name:'返回',exact:true}).click();
+    await page.getByTitle('清空中转站').click();
+    await page.getByRole('dialog').getByText('清空中转站？').waitFor();
+    await drop(other,[7]);
+    await other.waitForFunction(() => JSON.parse(localStorage.getItem('photo-transfer-selection:7')).some(item=>Number(item.id)===7));
+    await page.getByRole('dialog').getByRole('button',{name:'清空',exact:true}).click();
+    await page.waitForFunction(() => JSON.parse(localStorage.getItem('photo-transfer-selection:7')).length === 1);
+    assert.deepEqual(await stored(page), [7], 'Confirmation only removes the items the user saw');
+    await drop(other,Array.from({length:998},(_,i)=>100+i));
+    await other.waitForFunction(() => JSON.parse(localStorage.getItem('photo-transfer-selection:7')).length === 999);
+    await Promise.all([drop(page,[2001]),drop(other,[2002])]);
+    await Promise.any(tabs.map(tab=>tab.getByText('空间已满，1 项未存入',{exact:true}).waitFor()));
+    const full = await stored(page);
+    assert.equal(new Set(full).size,1000);
+    assert.equal(full.filter(id=>id===2001 || id===2002).length,1);
+    await other.close();
+  }
+
   const checks = {
+    async albumMetadataEdit(page) {
+      await page.goto(base + '/?projectId=1');
+      await page.getByRole('button', {name: '打开功能', exact: true}).click();
+      await page.getByRole('button', {name: '修改相册信息'}).click();
+      const dialog = page.getByRole('dialog', {name: '编辑相册'});
+      await dialog.waitFor();
+      assert.equal(await dialog.locator('.mamage-dtp-value').innerText(), '2026-01-01', 'Existing calendar day survives a western time zone');
+      await dialog.getByLabel('相册名称', {exact: false}).fill('重命名的跨年活动');
+      const saved = page.waitForRequest(req => req.url().endsWith('/api/projects/1/update') && req.method() === 'POST');
+      await dialog.getByRole('button', {name: '保存', exact: true}).click();
+      assert.deepEqual((await saved).postDataJSON(), {projectName: '重命名的跨年活动'});
+      await dialog.waitFor({state: 'detached'});
+    },
+    async smartFolderLayouts(page) {
+      await page.goto(base);
+      const name = '今年重点活动';
+      const card = page.locator('article.acp-collection').filter({has:page.getByRole('button',{name:'打开文件夹 '+name,exact:true})});
+      await card.waitFor();
+      const covers = card.locator('.acp-fan-cover');
+      assert.equal(await covers.count(), 2);
+      const emptyCover = covers.last();
+      await emptyCover.locator('.acp-fan-cover-placeholder').waitFor();
+      assert.ok((await emptyCover.boundingBox()).width >= 44, 'Albums without images keep a usable cover target');
+      await covers.first().focus();
+      const stage = card.locator('.acp-fan-stage');
+      await stage.scrollIntoViewIfNeeded();
+      const box = await stage.boundingBox();
+      await page.mouse.move(box.x + box.width * .2, box.y + 25);
+      await page.mouse.move(box.x + box.width * .8, box.y + 25);
+      await page.waitForFunction(() => document.activeElement?.closest('.acp-collection')?.querySelector('.acp-fan-cover:last-child')?.classList.contains('is-active'));
+      await page.keyboard.press('ArrowRight');
+      assert.ok(await covers.last().evaluate(node => node === document.activeElement), 'Arrow keys should move from the focused cover after a mouse preview');
+      await page.keyboard.press('Home');
+      assert.ok(await covers.first().evaluate(node => node === document.activeElement));
+      await page.keyboard.press('Escape');
+      assert.ok(await card.locator('.acp-collection-label').evaluate(node => node === document.activeElement));
+      assert.equal(await page.locator('.acp-sidebar .acp-folder-link').filter({hasText:name}).locator('small').innerText(), '2');
+      assert.match(await page.locator('.acp-pins-grid [data-collection-id="term"]').innerText(), /2 册/);
+      const more = card.getByRole('button',{name:'更多操作 '+name});
+      await more.focus();
+      await more.press('ArrowDown');
+      const menu = page.getByRole('menu',{name:'文件夹操作 '+name});
+      await menu.waitFor();
+      assert.equal(await menu.getByRole('menuitem',{name:'共享文件夹'}).count(),0);
+      const actions = menu.locator('button');
+      await page.keyboard.press('End');
+      assert.ok(await actions.last().evaluate(node=>node===document.activeElement));
+      await page.keyboard.press('ArrowDown');
+      assert.ok(await actions.first().evaluate(node=>node===document.activeElement));
+      await page.keyboard.press('ArrowUp');
+      assert.ok(await actions.last().evaluate(node=>node===document.activeElement));
+      await page.keyboard.press('Escape');
+      assert.ok(await more.evaluate(node=>node===document.activeElement));
+      assert.equal(await page.locator('.acp-sidebar .acp-folder-link').filter({hasText:'Campus Folder'}).locator('small').innerText(), '1');
+      const side = page.locator('.acp-sidebar');
+      await page.emulateMedia({reducedMotion:'no-preference'});
+      await side.getByRole('button',{name:'小组空间',exact:true}).click();
+      await page.waitForFunction(() => document.querySelector('main[data-desktop-section="desktop"] > .acp-section-spotlight')?.getAnimations().length > 0);
+      await page.emulateMedia({reducedMotion:'reduce'});
+      await side.getByRole('button',{name:'我的置顶',exact:true}).click();
+      await side.getByRole('button',{name:'小组空间',exact:true}).click();
+      await page.locator('main[data-desktop-section="desktop"] > .acp-section-spotlight.is-located').waitFor({state:'attached'});
+      assert.equal(await page.locator('[data-desktop-section="pins"] .is-located').count(), 0);
+      await card.locator('.acp-collection-label').click();
+      assert.deepEqual((await page.locator('.desktop-album[data-album-id]').evaluateAll(rows=>rows.map(row=>Number(row.dataset.albumId)))).sort(), [1,2]);
+      const albumMore = page.locator('.desktop-album[data-album-id="1"] .desktop-album-menu-trigger');
+      const albumMenu = page.getByRole('menu', {name:'相册操作 开学活动'});
+      await albumMore.focus();
+      await albumMore.press('ArrowUp');
+      await albumMenu.waitFor();
+      assert.ok(await albumMenu.locator('button').last().evaluate(node=>node===document.activeElement));
+      await page.keyboard.press('Escape');
+      assert.ok(await albumMore.evaluate(node=>node===document.activeElement));
+      await albumMore.press('ArrowDown');
+      await albumMenu.waitFor();
+      assert.ok(await albumMenu.locator('button').first().evaluate(node=>node===document.activeElement));
+      await page.keyboard.press('Tab');
+      await albumMenu.waitFor({state:'detached'});
+      await page.evaluate(()=>{ document.body.style.minHeight='300vh'; });
+      await albumMore.click();
+      await albumMenu.waitFor();
+      await page.evaluate(()=>window.scrollBy({top:60,behavior:'instant'}));
+      await albumMenu.waitFor({state:'detached'});
+      await page.evaluate(()=>{ document.body.style.removeProperty('min-height'); window.scrollTo({top:0,behavior:'instant'}); });
+      await page.evaluate(() => localStorage.setItem('mamage-folder-style:v1:7','classic'));
+      await page.reload();
+      const column = page.getByRole('region',{name:name+'内容'});
+      await column.locator('.acp-column-row-main').first().waitFor();
+      assert.deepEqual((await column.locator('.acp-column-row-main').evaluateAll(rows=>rows.map(row=>Number(row.dataset.entryId)))).sort(), [1,2]);
+    },
+    async rootAlbumSelection(page) {
+      const imports = [], shareRequests = [];
+      page.on('request', request => {
+        const url = new URL(request.url());
+        if (url.pathname === '/api/projects/import-status') imports.push(url.searchParams.get('ids'));
+        if (url.pathname.endsWith('-shares/sent')) shareRequests.push(url.pathname);
+      });
+      await page.goto(base);
+      const root = page.locator('#desktop-root-albums');
+      const dock = page.getByRole('navigation',{name:'小组空间底部操作'});
+      await root.locator('.desktop-album').first().waitFor();
+      await dock.getByRole('button',{name:'选择',exact:true}).click();
+      await root.getByRole('checkbox',{name:'选择相册 顶层活动 12',exact:true}).check();
+      await dock.getByRole('button',{name:'完成选择，已选 1 项'}).waitFor();
+      await page.getByRole('toolbar',{name:'所选内容操作'}).getByRole('button',{name:'全选',exact:true}).click();
+      await dock.getByRole('button',{name:'完成选择，已选 25 项'}).waitFor(); // 24 distinct visible albums and one root folder.
+      assert.deepEqual(shareRequests, [], 'The workspace home does not fetch outgoing share history');
+      assert.deepEqual(imports, [Array.from({length:24},(_,i)=>i+2).join(',')]);
+      await dock.getByRole('button',{name:/完成选择/}).click();
+      await root.getByRole('button',{name:'加载更多'}).click();
+      await root.getByRole('button',{name:'更多操作 顶层活动 27'}).waitFor();
+      await dock.getByRole('button',{name:'选择',exact:true}).click();
+      await page.getByRole('toolbar',{name:'所选内容操作'}).getByRole('button',{name:'全选',exact:true}).click();
+      await dock.getByRole('button',{name:'完成选择，已选 27 项'}).waitFor();
+      assert.equal(imports.at(-1), Array.from({length:26},(_,i)=>i+2).join(','));
+      await dock.getByRole('button',{name:/完成选择/}).click();
+      await page.locator('.acp-sidebar').getByRole('button',{name:/未归类/}).click();
+      await page.locator('.desktop-album[data-album-id="2"]').waitFor();
+    },
+    async sentFolderSummary(page) {
+      await page.goto(base + '/?view=shared');
+      await page.getByRole('tab', {name:/我分享的/}).click();
+      const card = page.locator('.shared-sent-block .acp-collection').first();
+      await card.waitFor();
+      assert.match(await card.innerText(), /37 册/);
+      assert.match(await card.innerText(), /987 张照片/);
+      assert.equal(await card.locator('.acp-fan-cover').count(), 2, 'Only real covers can be previewed');
+      const failure = page.getByRole('alert').filter({hasText:'相册分享记录加载失败'});
+      await failure.waitFor();
+      assert.equal(await page.getByText('你还没有把文件分享给其他小组').count(), 0);
+      await failure.getByRole('button', {name:'重试'}).click();
+      await failure.waitFor({state:'detached'});
+      await page.locator('.shared-sent-block .acp-share-meta').getByText(/副本已就绪/).waitFor();
+      assert.match(await page.getByRole('tab',{name:/我分享的/}).innerText(), /2/);
+      await card.locator('.acp-fan-cover').first().click();
+      await page.waitForURL(url=>url.searchParams.get('folder')==='campus');
+      await page.goto(base);
+      const pin = page.locator('#desktop-pins button[data-collection-id="shared-folder:7"]');
+      await pin.waitFor();
+      assert.match(await pin.innerText(), /37 册/);
+      assert.equal(await pin.locator('img[src]').count(), 2);
+    },
+    async desktopAlbumEdit(page) {
+      await page.goto(base + '/?folder=events');
+      await page.getByRole('button', {name: '预览相册 Campus Album', exact: true}).click({button: 'right'});
+      await page.getByRole('menuitem', {name: '编辑相册'}).click();
+      const dialog = page.getByRole('dialog', {name: '编辑相册'});
+      assert.equal(await dialog.locator('.mamage-dtp-value').innerText(), '2026-01-01');
+      await dialog.getByRole('textbox', {name: /^相册名称/}).fill('主办方重命名');
+      const updated = page.waitForRequest(req => req.url().endsWith('/api/projects/1/update') && req.method() === 'POST');
+      await dialog.getByRole('button', {name: '保存相册'}).click();
+      assert.deepEqual((await updated).postDataJSON(), {projectName: '主办方重命名'});
+      await page.getByRole('button', {name: '预览相册 主办方重命名', exact: true}).waitFor();
+    },
+    async pinnedSort(page) {
+      await page.goto(base);
+      const grid = page.locator('.acp-pins-grid');
+      const album = grid.locator('[data-sort-id="album:1"]');
+      const folder = grid.locator('[data-sort-id="group:campus"]');
+      await folder.getByRole('button').press('Alt+ArrowLeft');
+      const order = () => grid.locator('[data-sort-id]').evaluateAll(cards => cards.map(card => card.dataset.sortId));
+      assert.deepEqual(await order(), ['group:campus', 'album:1'], 'Keyboard movement skips unavailable pins');
+      await folder.getByRole('button').dragTo(album, { targetPosition: { x: (await album.boundingBox()).width - 3, y: 15 } });
+      assert.deepEqual(await order(), ['album:1', 'group:campus']);
+    },
     async folders(page) {
       await page.goto(base);
       await page.getByRole('button', { name: '打开文件夹 Campus Folder', exact: true }).click();
@@ -82,11 +313,18 @@ async function main() {
       await input.fill('拿话筒'); await input.press('Enter');
       await page.locator('.app-photo-search-card').first().waitFor();
       await page.locator('.app-photo-search-card').first().getByText('Campus Album', { exact: true }).click();
-      await page.locator('.detail-gallery').waitFor();
+      await page.locator('[data-photo-id="101"].is-photo-focused').waitFor();
       await page.goBack();
       await page.getByText('“拿话筒”的搜索结果', { exact: true }).waitFor();
       await page.locator('.app-photo-search-card').first().waitFor();
       assert.equal(await input.inputValue(), '拿话筒');
+      await page.locator('.mamage-search-clear').click();
+      assert.ok(!new URL(page.url()).searchParams.has('q'));
+      await page.locator('.app-photo-search-card').first().waitFor({ state: 'hidden' });
+      await page.reload();
+      assert.equal(await input.inputValue(), '');
+      await input.fill('拿话筒'); await input.press('Enter');
+      await page.locator('.app-photo-search-card').first().waitFor();
     },
     async albumBack(page) {
       await page.goto(base + '/?folder=events');
@@ -124,8 +362,13 @@ async function main() {
       await page.goto(base + '/?folder=events');
       const input = page.locator('.mamage-nav-search-input');
       await input.fill('speaker'); await input.press('Enter');
-      await page.locator('.scoped-search-photo').first().click();
+      const videoResult = page.getByRole('button', { name: '打开视频 Photo 2', exact: true });
+      await videoResult.waitFor();
+      assert.equal(await videoResult.locator('img').count(), 0, 'A video without a poster should not fetch a movie as an image');
+      await videoResult.getByText('视频', { exact: false }).first().waitFor();
+      await videoResult.click();
       await page.locator('.viewer-overlay.is-open').waitFor();
+      assert.equal(new URL(page.url()).searchParams.get('photoId'), '102');
       await page.goBack();
       await page.locator('.viewer-overlay').waitFor({ state: 'detached' });
       await page.getByRole('button', { name: '返回上一页', exact: true }).click();
@@ -152,12 +395,130 @@ async function main() {
       assert.equal(await input.inputValue(), '');
       await page.locator('.detail-gallery').waitFor();
     },
+    async searchWorkspaceBootstrap(page) {
+      for (const mode of ['known', 'legacy', 'workspace-unavailable']) {
+        let releaseLookup, sawLookup;
+        const lookup = new Promise(resolve => { sawLookup = resolve; });
+        const gate = new Promise(resolve => { releaseLookup = resolve; });
+        const paths = [];
+        const capture = request => {
+          const url = new URL(request.url());
+          if (url.pathname === '/api/photos/search' || url.pathname === '/api/projects/list') {
+            paths.push(url.pathname);
+            assert.equal(request.headers()['x-mamage-unit-id'], mode === 'workspace-unavailable' ? 'legacy' : '1');
+          }
+        };
+        page.on('request', capture);
+        await page.route('**/api/users/me', route => route.fulfill({json:{
+          id:7, role:'admin', name:'测试账号', permissions:['projects.view','photos.view'],
+          ...(mode === 'known' ? {activeUnitId:1} : {}),
+        }}));
+        await page.route('**/api/workspaces',async route => {
+          sawLookup(); await gate;
+          return mode === 'workspace-unavailable' ? route.fulfill({status:503,json:{error:'unavailable'}})
+            : route.fulfill({json:{enabled:true,activeUnitId:1,units:[{id:1,name:'测试小组'}]}});
+        });
+        try {
+          await page.goto(base + '/?q=speaker', {waitUntil:'domcontentloaded'});
+          await lookup;
+          if (mode === 'known') await page.locator('.app-photo-search-card').first().waitFor();
+          else assert.deepEqual(paths, [], 'Older sessions resolve the workspace before searching');
+          releaseLookup();
+          await page.locator('.app-photo-search-card').first().waitFor();
+          await page.waitForLoadState('networkidle');
+          assert.equal(paths.filter(p=>p==='/api/photos/search').length,1,mode+' photo searches');
+          assert.equal(paths.filter(p=>p==='/api/projects/list').length,1,mode+' album searches');
+        } finally {
+          releaseLookup(); page.off('request',capture);
+          await page.unroute('**/api/users/me');
+          await page.unroute('**/api/workspaces');
+        }
+      }
+    },
+    async searchPageRecovery(page) {
+      await page.goto(base + '/?q=speaker');
+      const cards = page.locator('.app-photo-search-card');
+      const more = page.getByRole('button', {name:'加载更多',exact:true}).first();
+      const failure = page.locator('.photo-search-error');
+      await cards.first().waitFor();
+      await more.click();
+      await failure.waitFor();
+      assert.equal(await cards.count(), 2, 'A late search error preserves the useful partial page');
+      await failure.getByRole('button',{name:'重试'}).click();
+      await failure.waitFor({state:'detached'});
+      await page.getByRole('button',{name:/点击预览大图 · Photo 3/}).waitFor();
+      assert.equal(await cards.count(), 2, 'A page retry replaces the previous partial snapshot');
+      assert.equal(await page.getByRole('button',{name:/点击预览大图 · Photo 2/}).count(),0);
+      await more.click();
+      await failure.getByText(/无权访问/).waitFor();
+      assert.equal(await cards.count(),0);
+      assert.equal(await page.getByText('找到 4 张照片',{exact:true}).count(),0);
+      await failure.getByRole('button',{name:'重试'}).click();
+      await page.getByRole('button',{name:/点击预览大图 · Photo 4/}).waitFor();
+      assert.equal(await cards.count(), 1, 'A changed scope restarts on page one');
+    },
+    async strictSearchQuery(page) {
+      const queries = [];
+      page.on('request', request => {
+        const url = new URL(request.url());
+        if (url.pathname === '/api/photos/search') queries.push(url.searchParams.get('q'));
+      });
+      await page.goto(base + '/?q=speaker');
+      await page.getByRole('button',{name:'查看人物相关照片'}).click();
+      const first = page.locator('.app-photo-search-card').first();
+      await first.waitFor();
+      await page.locator('.mamage-nav-search-input').fill('unsent keywords');
+      await page.getByRole('button',{name:'返回严格匹配'}).click();
+      await page.getByRole('button',{name:'查看人物相关照片'}).waitFor();
+      assert.equal(await first.count(),0);
+      assert.deepEqual(queries, ['speaker','speaker','speaker'], 'One initial search and one per explicit mode change');
+      assert.equal(new URL(page.url()).searchParams.get('q'),'speaker');
+    },
+    async globalSearchFailure(page) {
+      await page.goto(base);
+      const input = page.locator('.mamage-nav-search-input');
+      await input.fill('speaker'); await input.press('Enter');
+      const failure = page.getByRole('alert').filter({hasText:'检索暂时中断'});
+      await failure.waitFor();
+      assert.doesNotMatch(await page.locator('body').innerText(), /fixture-proxy/);
+      await input.fill('unsubmitted draft');
+      await failure.getByRole('button',{name:'重试'}).click();
+      await page.locator('.app-photo-search-card').first().waitFor();
+      assert.equal(new URL(page.url()).searchParams.get('q'), 'speaker');
+    },
+    async albumSearchLoadRace(page) {
+      let releaseDetail;
+      const gate = new Promise(resolve => { releaseDetail = resolve; });
+      await page.route('**/api/projects/1?**', async route => {
+        await gate;
+        return route.fulfill({json:album});
+      });
+      await page.route('**/api/photos/search?**', route => route.fulfill({json:{
+        list:[photos[2]], total:1, hasMore:false, search:{scope:{type:'album',id:'1'}},
+      }}));
+      await page.goto(base + '/?projectId=1&q=speaker');
+      try {
+        await page.getByText('检索完成 · 已显示 1 张', {exact:true}).waitFor();
+      } finally { releaseDetail(); }
+      await page.locator('.detail-gallery .detail-photo-item').first().waitFor();
+      await page.waitForFunction(() => !document.querySelector('.detail-loading-state'));
+      assert.deepEqual(await page.locator('.detail-gallery .detail-photo-item').evaluateAll(items => items.map(item => item.dataset.photoId)), ['103'],
+        'A late album response must preserve the active search results');
+      await page.locator('.mamage-search-clear').click();
+      await page.locator('.detail-photo-item[data-photo-id="101"]').waitFor();
+    },
     async albumSearchFailure(page) {
       await page.goto(base + '/?projectId=1');
       await page.locator('.detail-gallery').waitFor();
       const input = page.locator('.mamage-nav-search-input');
       await input.fill('speaker'); await input.press('Enter');
-      await page.locator('.detail-search-error').waitFor();
+      const failure = page.getByRole('alert').filter({hasText:'检索暂时中断'});
+      await failure.waitFor();
+      assert.equal(await page.getByText('没有匹配的照片',{exact:true}).count(), 0, 'An interrupted search must not be called empty');
+      assert.doesNotMatch(await page.locator('body').innerText(), /fixture-proxy/);
+      await failure.getByRole('button',{name:'重试'}).click();
+      await page.locator('[data-photo-id="101"]').first().waitFor();
+      await failure.waitFor({state:'detached'});
       await page.goBack();
       await page.waitForFunction(() => !new URL(location.href).searchParams.has('q'));
       await page.locator('.detail-gallery').waitFor();
@@ -285,6 +646,63 @@ async function main() {
       await page.locator('.sv-viewer').waitFor({ state: 'detached' });
       assert.equal(new URL(page.url()).pathname, '/share/album-test');
     },
+    async publicAlbumTimeline(page) {
+      await page.route('**/api/share/legacy-timeline?**', route => route.fulfill({ json: {
+        title: '开学典礼', timeline_sections: JSON.stringify([{ sectionId: 71, title: '嘉宾入场', sort_order: 2 }, '活动开场']),
+        photos: [{ id: 11, section_id: 71, url: '/api/image/test.jpg' }, { id: 12, sectionName: '活动开场', url: '/api/image/test.jpg' }],
+      } }));
+      await page.goto(base + '/share/legacy-timeline');
+      await page.getByRole('heading', { name: '开学典礼' }).waitFor();
+      const sections = page.locator('.share-sections section');
+      await sections.filter({ hasText: '嘉宾入场' }).waitFor({ timeout: 2500 });
+      assert.deepEqual(await sections.locator('h2').allTextContents(), ['活动开场', '嘉宾入场']);
+      assert.equal(await sections.first().locator('.share-photo').count(), 1);
+      assert.equal(await sections.last().locator('.share-photo').count(), 1);
+    },
+    async publicFolderRefresh(page) {
+      const folder = { public: true, share: { folderId: 'campus', originLabel: '校园编辑部', mode: 'read' },
+        groups: [{ id: 'campus', name: '活动资料', parentId: null, projectIds: [11] }],
+        albums: [{ id: 11, name: '运动会', count: 1, groups: ['campus'] }] };
+      let releaseAlbum, allowRoot = true, revoked = false;
+      await page.route('**/api/share/refresh?**', async route => {
+        if (new URL(route.request().url()).searchParams.has('projectId')) {
+          await new Promise(resolve => { releaseAlbum = resolve; });
+          return route.fulfill({ json: { projectId: 11, title: '运动会相册', photos: [] } });
+        }
+        if (revoked) return route.fulfill({ status: 410, json: { error: 'REVOKED' } });
+        if (!allowRoot) return route.fulfill({ status: 503, json: { error: 'INTERNAL_ERROR' } });
+        return route.fulfill({ json: { folder } });
+      });
+      await page.goto(base + '/share/refresh');
+      const root = page.getByRole('heading', { name: '活动资料' });
+      await root.waitFor();
+      assert.ok(await page.locator('.album-sharing-status > svg').evaluate(icon => icon.getBoundingClientRect().width <= 20));
+      const childStarted = page.waitForRequest(req => req.url().includes('projectId=11'));
+      await page.locator('.shared-folder-view .project-card').click();
+      await childStarted;
+      await page.getByRole('status').filter({ hasText: '正在加载' }).first().waitFor();
+      await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
+      releaseAlbum();
+      await page.getByRole('heading', { name: '运动会相册' }).waitFor({ timeout: 3500 });
+      await page.getByRole('button', { name: '返回文件夹' }).click();
+      await root.waitFor();
+      const refresh = async () => {
+        const done = page.waitForResponse(res => new URL(res.url()).pathname === '/api/share/refresh');
+        await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
+        await done;
+      };
+      allowRoot = false;
+      await refresh();
+      await page.getByText('暂时无法刷新，正在显示上次加载的文件夹。').waitFor();
+      assert.ok(await root.isVisible());
+      allowRoot = true;
+      await page.getByRole('button', { name: '重新加载' }).click();
+      await page.getByText('暂时无法刷新，正在显示上次加载的文件夹。').waitFor({ state: 'detached' });
+      revoked = true;
+      await refresh();
+      await page.getByRole('alert').getByText('分享已失效，或文件夹已移除').waitFor();
+      assert.equal(await page.locator('.shared-folder-view .project-card').count(), 0);
+    },
     async publicFolder(page) {
       await page.goto(base + '/share/folder-test');
       await page.getByRole('button', { name: '打开文件夹 Events Folder', exact: true }).click();
@@ -315,6 +733,388 @@ async function main() {
       await page.getByRole('heading', { name: /Events Folder/, level: 1 }).waitFor();
       await page.screenshot({ path: path.join(screenshotDir, 'mobile-returned-folder.png') });
       assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false);
+    },
+    async videoProjectVersions(page) {
+      const ctx = page.context();
+      const draftKey = 'mamage_video_editor_project_v2:7:1';
+      await ctx.addInitScript(key => {
+        if (!localStorage.getItem(key)) localStorage.setItem(key, JSON.stringify({
+          name: '采访剪辑', serverProjectId: '18', cloudVersion: 1, cloudSynced: true,
+          clips: [], audioClips: [], sources: [], captions: [],
+        }));
+      }, draftKey);
+      let version = 1, original = '采访剪辑', copy = null, deleted = false;
+      await ctx.route('**/api/video-projects', route => {
+        if (route.request().method() !== 'POST') return route.fulfill({ json: { projects: [] } });
+        copy = route.request().postDataJSON().name;
+        return route.fulfill({ status: 201, json: { project: { id: '19', version: 1 } } });
+      });
+      await ctx.route('**/api/video-projects/18', route => {
+        assert.equal(route.request().headers()['x-mamage-unit-id'], '1');
+        if (deleted) return route.fulfill({ status: 404, json: { error: 'VIDEO_PROJECT_NOT_FOUND' } });
+        const body = route.request().postDataJSON();
+        if (body.expectedVersion !== version) return route.fulfill({ status: 409, json: { error: 'VIDEO_PROJECT_CHANGED' } });
+        original = body.name;
+        return route.fulfill({ json: { project: { id: '18', version: ++version } } });
+      });
+      await page.goto(base + '/function/video');
+      const peer = await ctx.newPage();
+      try {
+        await peer.goto(base + '/function/video');
+        const name = tab => tab.getByRole('textbox', { name: '工程名称' });
+        const edit = async (tab, title) => {
+          await name(tab).fill(title);
+          await tab.getByRole('button', { name: '立即保存' }).click();
+        };
+        await edit(page, '校对完成');
+        await page.getByText('剪辑工程已保存到服务端', { exact: true }).waitFor();
+        await edit(peer, '镜头重排');
+        const notice = peer.getByRole('alert').filter({ hasText: '另一位编辑已保存了新版本' });
+        await notice.waitFor();
+        assert.equal(original, '校对完成');
+        await peer.reload(); await notice.waitFor();
+        assert.equal(await name(peer).inputValue(), '镜头重排');
+        await peer.getByRole('button', { name: '另存为新工程' }).click();
+        await peer.getByText('剪辑工程已保存到服务端', { exact: true }).waitFor();
+        assert.equal(copy, '镜头重排');
+        assert.equal(original, '校对完成');
+        deleted = true;
+        await edit(page, '本地继续编辑');
+        await page.getByRole('alert').filter({ hasText: '云端工程已删除或不可用' }).waitFor();
+        assert.equal(await page.getByRole('button', { name: '查看云端版本' }).count(), 0);
+      } finally { await peer.close(); }
+    },
+    async videoDraftIsolation(page) {
+      const legacy = { name: '没有账号信息的旧工程', clips: [], sources: [], captions: [] };
+      const oldKey = 'mamage_video_editor_project_v1';
+      const key = (account, unit) => `mamage_video_editor_project_v2:${account}:${unit}`;
+      const first = key(7, 1), second = key(7, 2), other = key(8, 1);
+      await page.addInitScript(({ oldKey, legacy, first, second, other }) => {
+        if (localStorage.getItem(oldKey)) return;
+        localStorage.setItem(oldKey, JSON.stringify(legacy));
+        for (const [key, name] of [[first, '采访初剪'], [second, '院庆剪辑'], [other, '同事的工程']])
+          localStorage.setItem(key, JSON.stringify({ name, clips: [], captions: [], sources: [] }));
+      }, { oldKey, legacy, first, second, other });
+      let unit = 1, account = 7;
+      const writes = [];
+      await page.route('**/api/users/me', route => route.fulfill({ json: { id: account, name: '测试编辑', role: 'superadmin', activeUnitId: unit, permissions: ['ai.generate','photos.view'] } }));
+      await page.route('**/api/workspaces', route => route.fulfill({ json: { enabled: true, activeUnitId: unit, units: [{id:unit,name:'活动组'}] } }));
+      await page.route('**/api/video-projects', route => {
+        if (route.request().method() === 'GET') return route.fulfill({ json: { projects: [] } });
+        writes.push(route.request().postDataJSON());
+        return route.fulfill({ status: 201, json: { project: { id: '14' } } });
+      });
+      await page.goto(base + '/function/video');
+      const name = page.getByRole('textbox', { name: '工程名称' });
+      const expectName = expected => page.waitForFunction(expected => document.querySelector('input[aria-label="工程名称"]')?.value === expected, expected);
+      await expectName('采访初剪');
+      await name.fill('采访复剪');
+      await page.waitForFunction(key => JSON.parse(localStorage.getItem(key))?.name === '采访复剪', first);
+      unit = 2; await page.reload(); await expectName('院庆剪辑');
+      account = 8; unit = 1; await page.reload(); await expectName('同事的工程');
+      account = 9; await page.reload(); await expectName('未命名视频工程');
+      await page.getByRole('button', { name: '导入本机旧工程' }).click();
+      await page.getByRole('dialog').getByRole('button', { name: '确认导入' }).click();
+      await expectName(legacy.name);
+      assert.equal(await page.evaluate(k => JSON.parse(localStorage.getItem(k)).name, oldKey), legacy.name);
+      assert.equal(writes.length, 0, 'opening a local draft does not create a cloud project');
+    },
+    async videoTranscriptEdit(page) {
+      const key = 'mamage_video_editor_project_v2:7:1';
+      const transcript = { status: 'done', coverage: { end: 9.475, complete: true }, segments: [
+        { start: 0, end: 2.332, text: '这里是今天的校园广播。' },
+        { start: 2.332, end: 5.937, text: '那天，我们录下了第一段校史口述。' },
+        { start: 5.937, end: 9.475, text: '后来，档案馆也收藏了这段录音。' },
+      ] };
+      const draft = { name: '口述史选段', clips: [{ id: 'intro', kind: 'blank', inPoint: 0, outPoint: 0.5 }],
+        sources: [{ id: 'speaker', name: '校史口述 · 校园广播站', duration: 9.5, assetId: '31', url: '/qa-interview.webm',
+          analysis: { audio: { transcript } } }] };
+      await page.addInitScript(({ key, draft }) => localStorage.setItem(key, JSON.stringify(draft)), { key, draft });
+      const media = fs.readFileSync(path.join(__dirname, 'fixtures/interview-example.webm'));
+      await page.route('**/qa-interview.webm', route => serveMedia(route, media, 'video/webm'));
+      await page.route('**/api/video-projects', route => route.fulfill({ json: route.request().method() === 'GET'
+        ? { projects: [] } : { project: { id: '91', version: 1 } } }));
+      await page.route('**/api/video-projects/91', route => route.fulfill({ json: { project: { id: '91', version: 2 } } }));
+      await page.goto(base + '/function/video');
+      const show = page.getByRole('button', { name: /校园广播站.*按原话选段/ });
+      for (const width of [1280,390]) {
+        await page.setViewportSize({ width, height: 844 });
+        await show.click();
+        const dialog = page.getByRole('dialog', { name: draft.sources[0].name });
+        const insert = dialog.getByRole('button', { name: '加入时间线末尾' });
+        assert.equal(await insert.isDisabled(), true);
+        await dialog.getByRole('searchbox').fill('校史口述');
+        const cue = dialog.getByRole('button', { name: /录下了第一段/ });
+        await cue.focus(); await page.keyboard.press('Enter');
+        assert.equal(await cue.getAttribute('aria-pressed'), 'true');
+        await page.waitForFunction(() => { const video = document.querySelector('.ve-transcript-cut video'); return video?.paused && video.currentTime >= 5.90 && video.currentTime < 6.15; }).catch(async () => {
+          const state = await dialog.locator('video').evaluate(v => [v.currentTime, v.paused, v.duration, v.readyState, v.error?.code]);
+          throw Error('试听结束状态 ' + JSON.stringify(state));
+        });
+        const box = await dialog.boundingBox();
+        assert.ok(box.x >= 0 && box.x + box.width <= width + 1);
+        await dialog.screenshot({ path: path.join(screenshotDir, 'interview-quote-' + width + '.png') });
+        await insert.click();
+        await page.waitForFunction(key => {
+          const saved = JSON.parse(localStorage.getItem(key));
+          return saved.clips.length === 2 && saved.clips[1].sourceId === 'speaker'
+            && saved.clips[1].inPoint === 2.332 && saved.clips[1].outPoint === 5.937;
+        }, key);
+        await page.getByTitle('撤销', { exact: true }).click();
+        await page.waitForFunction(key => JSON.parse(localStorage.getItem(key)).clips.length === 1, key);
+      }
+      // Some intranet media origins return the whole stream and cannot seek in this browser.
+      await page.route('**/qa-interview.webm', route => route.fulfill({ contentType: 'video/webm', body: media }));
+      await page.reload();
+      await show.click();
+      const dialog = page.getByRole('dialog', { name: draft.sources[0].name });
+      await dialog.getByRole('button', { name: /录下了第一段/ }).click();
+      await dialog.getByText('原片暂时无法跳播到这句，已保留选段。').waitFor();
+      assert.ok(await dialog.locator('video').evaluate(video => video.paused && video.currentTime < 2.332));
+      assert.equal(await dialog.getByRole('button', {name: '加入时间线末尾'}).isEnabled(), true);
+    },
+    async videoRoughCutDuringEdit(page) {
+      const key = 'mamage_video_editor_project_v2:7:1';
+      await page.addInitScript(key => localStorage.setItem(key, JSON.stringify({ name: '采访剪辑测试', clips: [],
+        sources: [{ id: 'shot', name: '校史采访', assetId: 8, duration: 100, url: '/qa-source.webm',
+          analysis: { transcript: { status: 'partial', coverage: { end: 99, complete: false }, text: '完整转写索引',
+            segments: Array.from({ length: 99 }, (_, i) => ({ start: i, end: i + 1, text: i === 93 ? '回到校园' : '采访 ' + i })) } } }] })), key);
+      let release;
+      const gate = new Promise(resolve => { release = resolve; });
+      await page.route('**/api/ai/video/rough-cut', async route => {
+        await gate;
+        await route.fulfill({ json: { provider: 'model', model: 'test', plan: { title: '校史初稿', clips: [
+          { sourceId: 'shot', start: 1, end: 2 }], captions: [{ at: 0, text: '校史' }] } } });
+      });
+      await page.goto(base + '/function/video');
+      await page.getByLabel('剪辑目标').fill('保留原话“回到校园”');
+      const arrived = page.waitForRequest(req => new URL(req.url()).pathname === '/api/ai/video/rough-cut');
+      await page.getByRole('button', { name: 'AI 自动粗剪' }).click();
+      const source = (await arrived).postDataJSON().sources[0];
+      assert.equal(source.url, undefined);
+      assert.equal(source.analysis.transcript.text, undefined);
+      assert.equal(source.analysis.transcript.segments.length, 8);
+      assert.ok(source.analysis.transcript.segments.some(cue => cue.start === 93 && cue.text === '回到校园'));
+      await page.getByRole('button', { name: '＋ 留白' }).click();
+      release();
+      const proposed = page.getByRole('button', { name: '应用这份粗剪' });
+      await proposed.waitFor();
+      await page.getByText('参与编排的素材 1/1 段，采用了 1 段。').waitFor();
+      assert.equal(await page.locator('.ve-clip.is-blank').count(), 1);
+      await proposed.click();
+      assert.equal(await page.locator('.ve-clip.is-blank').count(), 0);
+      await page.getByTitle('撤销', { exact: true }).click();
+      await page.locator('.ve-clip.is-blank').waitFor();
+      assert.equal(await page.locator('.ve-caption-track button').count(), 0);
+    },
+    async videoTimelineControls(page) {
+      const key = 'mamage_video_editor_project_v2:7:1';
+      await page.route('**/api/video-projects', route => route.fulfill({ json: route.request().method() === 'GET'
+        ? { projects: [] } : { project: { id: '91', version: 1 } } }));
+      await page.route('**/api/video-projects/91', route => route.fulfill({ json: { project: { id: '91', version: 2 } } }));
+      const draft = { name: '活动字幕', tracks: [
+        { type: 'video', id: 'V1', clips: [{ id: 'first', kind: 'blank', inPoint: 0, outPoint: 1 },
+          { id: 'second', kind: 'blank', inPoint: 0, outPoint: 1, transition: 'fade' }] },
+        { type: 'caption', id: 'T1', clips: [{ start: 0, end: 0.24, text: '开场' }] },
+        { type: 'audio', id: 'A1', clips: [{ id: 'track-a', sourceId: '采访源', inPoint: 0, outPoint: 1, timelineStart: 0.1, volume: 0 }] },
+      ], sources: [{ id: '采访源', name: '原声', duration: 1, assetId: '21', url: '/qa-clip.webm' }] };
+      await page.addInitScript(({ key, draft }) => localStorage.setItem(key, JSON.stringify(draft)), { key, draft });
+      await page.route('**/qa-clip.webm', route => route.fulfill({ contentType: 'video/webm', path: path.join(__dirname, 'fixtures/video-1s.webm') }));
+      await page.goto(base + '/function/video');
+      const caption = page.locator('.ve-caption-track button');
+      await caption.getByText('开场').waitFor();
+      await caption.click();
+      const dialog = page.getByRole('dialog', { name: '编辑字幕' });
+      await dialog.getByLabel('字幕内容').fill('学院开场');
+      await dialog.getByLabel('结束时间（秒）').fill('0.3');
+      await dialog.getByRole('button', { name: '应用', exact: true }).click();
+      await page.locator('.ve-preview-caption').getByText('学院开场').waitFor();
+      const audio = page.locator('.ve-audio-track button');
+      assert.match(await audio.innerText(), /0%$/);
+      await audio.click();
+      const audioEditor = page.getByRole('dialog', { name: '编辑背景音频' });
+      await audioEditor.getByLabel('音量（%）').fill('50');
+      await audioEditor.getByRole('button', { name: '应用', exact: true }).click();
+      await audio.getByText(/50%/).waitFor();
+      await page.getByRole('button', { name: '回到开头' }).click();
+      await page.getByRole('button', { name: '播放', exact: true }).click();
+      await page.locator('audio[data-preview-audio]').waitFor({ state: 'attached' });
+      await page.waitForFunction(() => !document.querySelector('.ve-preview-caption'));
+      await page.locator('[data-clip-id="second"].is-active').waitFor();
+      await page.getByRole('button', { name: '播放', exact: true }).waitFor();
+      await caption.click();
+      await dialog.getByRole('button', { name: '删除字幕', exact: true }).click();
+      assert.equal(await caption.count(), 0);
+      await page.getByTitle('撤销', { exact: true }).click();
+      await caption.getByText('学院开场').waitFor();
+    },
+    async videoCreateReceipt(page) {
+      const posts = [], updates = [];
+      await page.route('**/api/video-projects', route => {
+        if (route.request().method() === 'GET') return route.fulfill({ json: { projects: [] } });
+        const body = route.request().postDataJSON();
+        posts.push([body.name, body.clientRequestId]);
+        return posts.length === 1 ? route.abort('connectionreset') : route.fulfill({ status: 409,
+          json: { error: 'CREATE_REQUEST_CHANGED', receipt: { id: '51', name: posts[0][0], version: 1 } } });
+      });
+      await page.route('**/api/video-projects/51', route => {
+        const body = route.request().postDataJSON();
+        updates.push([body.name, body.expectedVersion, body.project.serverProjectId]);
+        return route.fulfill({ json: { project: { id: '51', name: body.name, version: 2 } } });
+      });
+      await page.goto(base + '/function/video');
+      const name = page.getByRole('textbox', { name: '工程名称' });
+      const save = page.getByRole('button', { name: '立即保存' });
+      await name.fill('春季运动会');
+      await save.click();
+      await page.locator('.ve-save-status').filter({hasText:'服务端保存失败，进度已保存在本机'}).waitFor();
+      await page.reload();
+      await page.waitForFunction(() => document.querySelector('input[aria-label="工程名称"]')?.value === '春季运动会');
+      await name.fill('春季运动会 · 复剪');
+      await save.click();
+      await page.getByText('剪辑工程已保存到服务端', { exact: true }).waitFor();
+      assert.match(posts[0][1], /^[A-Za-z0-9_-]{1,64}$/);
+      assert.equal(posts[0][1], posts[1][1]);
+      assert.deepEqual(updates, [['春季运动会 · 复剪', 1, '51']]);
+    },
+    async videoSaveDuringEdit(page) {
+      let release, accept;
+      const pending = new Promise(resolve => { release = resolve; });
+      const received = new Promise(resolve => { accept = resolve; });
+      const writes = [];
+      await page.route('**/api/video-projects', async route => {
+        if (route.request().method() === 'GET') return route.fulfill({ json: { projects: [] } });
+        const name = route.request().postDataJSON().name;
+        writes.push(name);
+        if (writes.length === 1) { accept(); await pending; }
+        return route.fulfill({ status: 201, json: { project: { id: String(writes.length), name } } });
+      });
+      await page.goto(base + '/function/video');
+      const name = page.getByRole('textbox', { name: '工程名称' });
+      await name.fill('第一份采访');
+      await page.getByRole('button', { name: '立即保存' }).click();
+      await received;
+      await page.getByRole('button', { name: '新建工程' }).click();
+      await name.fill('第二份采访');
+      const ack = page.waitForResponse(response => response.url().endsWith('/api/video-projects') && response.request().method() === 'POST');
+      release(); await ack;
+      await page.getByRole('button', { name: '立即保存' }).click();
+      await page.getByText('剪辑工程已保存到服务端', { exact: true }).waitFor();
+      assert.deepEqual(writes, ['第一份采访','第二份采访']);
+      await page.reload();
+      await page.waitForFunction(() => document.querySelector('input[aria-label="工程名称"]')?.value === '第二份采访');
+    },
+    async videoUploadReceipt(page) {
+      const key = 'mamage_video_editor_project_v2:7:1';
+      const old = { id: 'legacy-shot', name: '采访.webm', offline: true, duration: 1, origin: 'local' };
+      await page.addInitScript(({ key, old }) => {
+        if (!localStorage.getItem(key)) localStorage.setItem(key, JSON.stringify({ name: '采访初剪',
+          sources: [old], clips: [{ id: 'clip-1', sourceId: old.id, inPoint: 0, outPoint: 1, speed: 1 }] }));
+      }, { key, old });
+      const calls = [];
+      await page.route('**/api/video-projects/assets**', route => {
+        const request = route.request();
+        calls.push(new URL(request.url()).pathname.split('/').at(-1));
+        if (calls.at(-1) === 'init') return route.fulfill({ json: { sessionId: 'receipt-1', upload: { uploadUrl: base + '/qa-signed', formFields: {} } } });
+        if (calls.at(-1) === 'complete') {
+          assert.equal(request.postDataJSON().sessionId, 'receipt-1');
+          if (calls.filter(call => call === 'complete').length <= 2) return route.abort('connectionreset');
+          assert.equal(request.headers()['x-mamage-unit-id'], '1');
+          return route.fulfill({ json: { asset: { assetId: '17', id: '17', url: '/api/media/private-17', hasAudio: false } } });
+        }
+        return route.fulfill({ status: 500, json: {} });
+      });
+      await page.route('**/qa-signed', route => { calls.push('bytes'); return route.fulfill({ status: 204 }); });
+      await page.goto(base + '/function/video');
+      await page.locator('[data-source-id="legacy-shot"]').waitFor();
+      await page.locator('input[type=file][accept^="video"]').setInputFiles({ name: old.name, mimeType: 'video/webm',
+        buffer: fs.readFileSync(path.join(__dirname, 'fixtures/video-1s.webm')) });
+      const retry = page.getByRole('button', { name: '核对上传 采访.webm' });
+      await retry.waitFor();
+      await page.reload();
+      await retry.click();
+      await page.waitForFunction(key => JSON.parse(localStorage.getItem(key))?.sources?.[0]?.assetId === '17', key);
+      const draft = await page.evaluate(key => JSON.parse(localStorage.getItem(key)), key);
+      assert.equal(draft.sources.length, 1);
+      assert.equal(draft.sources[0].id, old.id);
+      assert.equal(draft.clips[0].sourceId, old.id);
+      assert.equal(draft.sources[0].url, '/api/media/private-17');
+      assert.deepEqual(calls, ['init','bytes','complete','complete','complete']);
+    },
+    async videoAnalysisCoverage(page) {
+      const key = 'mamage_video_editor_project_v2:7:1';
+      const analysis = (status, recognized) => ({ version: 5, semanticStatus: status, coverage: { segmentCount: 4, visualSegments: recognized }, summary: '活动视频' });
+      const sources = ['technical', 'partial', 'done'].map((status, index) => ({ id: 'local-' + index, assetId: index + 1,
+        duration: 8, name: '采访素材 ' + (index + 1), analysis: analysis(status, index * 2) }));
+      await page.addInitScript(({ key, sources }) => localStorage.setItem(key, JSON.stringify({ name: '分析覆盖', sources, clips: [] })), { key, sources });
+      const requested = [];
+      await page.route('**/api/video-projects/assets/*/analyze', route => {
+        const id = Number(new URL(route.request().url()).pathname.split('/').at(-2));
+        requested.push(id);
+        return route.fulfill({ json: { analysis: id === 1 ? analysis('technical', 0) : analysis('done', 4) } });
+      });
+      await page.goto(base + '/function/video');
+      await page.locator('[data-source-id="local-1"]').getByText(/画面识别 2\/4 段/).waitFor();
+      await page.getByRole('button', { name: '分析 2 个素材' }).click();
+      await page.getByText('画面识别完成 1 个，仅技术分段 1 个', { exact: true }).waitFor();
+      assert.deepEqual(requested, [1, 2]);
+      await page.getByRole('button', { name: '分析 1 个素材' }).waitFor();
+      await page.locator('[data-source-id="local-0"]').getByText(/仅完成技术分段/).waitFor();
+    },
+    async videoAlbumPages(page) {
+      const requests = [];
+      let failPage = true;
+      const readAlbums = [];
+      await page.route('**/api/projects/list?**', route => {
+        const params = new URL(route.request().url()).searchParams;
+        const keyword = params.get('keyword') || '', page = Number(params.get('page')), size = Number(params.get('pageSize'));
+        assert.equal(route.request().headers()['x-mamage-unit-id'], '1');
+        requests.push({ keyword, page, size });
+        if (page === 2 && failPage) { failPage = false; return route.fulfill({ status: 503, json: { error: 'temporarily unavailable' } }); }
+        const id = keyword ? 790 : page;
+        return route.fulfill({ json: { list: [{ id, projectName: keyword ? '校史采访' : '活动相册 ' + id }], hasMore: !keyword && page < 2, page } });
+      });
+      await page.route('**/api/photos?**', route => {
+        const params = new URL(route.request().url()).searchParams;
+        const albumId = params.get('projectId'), cursor = params.get('cursor');
+        readAlbums.push([albumId, cursor, params.get('mediaType'), route.request().headers()['x-mamage-unit-id']]);
+        const id = albumId === '790' ? 21 : cursor ? 9 : 15;
+        const row = { id, type: 'normal', mediaType: 'video', originalFilename: '校史原片-' + id + '.MOV',
+          url: '/api/media/' + id, thumbUrl: '/api/image/test.jpg', videoAnalysis: { version: 5, semanticStatus: 'technical', coverage: { complete: true, duration: 12 } } };
+        return route.fulfill({ json: { list: [row], hasMore: id === 15, nextCursor: id === 15 ? '15' : null } });
+      });
+      await page.goto(base + '/function/video');
+      const open = page.getByRole('button', { name: '＋ 相册', exact: true });
+      await open.waitFor();
+      await open.click();
+      const picker = page.locator('.ve-project-picker');
+      const first = picker.getByRole('checkbox', { name: /活动相册 1/ });
+      await first.check();
+      assert.ok(requests.every(req => req.size <= 50), 'each request fits the album API page limit');
+      await picker.getByRole('button', { name: '加载更多相册' }).click();
+      await picker.getByRole('button', { name: '重试' }).click();
+      await picker.getByRole('checkbox', { name: /活动相册 2/ }).waitFor();
+      assert.equal(await first.isChecked(), true);
+      await picker.getByPlaceholder('搜索相册名称或标签').fill('校史');
+      await picker.getByRole('checkbox', { name: /校史采访/ }).check();
+      await picker.getByText('已选 2 个相册').waitFor();
+      const removeFirst = picker.getByRole('button', { name: '移除 活动相册 1' });
+      await removeFirst.click();
+      await picker.getByText('已选 1 个相册').waitFor();
+      await picker.getByPlaceholder('搜索相册名称或标签').fill('');
+      await first.check();
+      await picker.getByPlaceholder('搜索相册名称或标签').fill('校史');
+      await picker.getByRole('checkbox', { name: /校史采访/ }).waitFor();
+      await picker.screenshot({ path: path.join(screenshotDir, 'video-album-search.png') });
+      await picker.getByRole('button', { name: '仅载入' }).click();
+      for (const id of [9, 15, 21]) {
+        const card = page.getByRole('button', { name: new RegExp('校史原片-' + id + '[.]MOV') });
+        await card.waitFor();
+        assert.equal(await card.getAttribute('draggable'), 'true', 'full analysis supplies the original duration');
+        assert.equal(await card.locator('video').count(), 0, 'album thumbnail avoids opening each original video');
+      }
+      assert.deepEqual(readAlbums.sort(), [['1','','video','1'], ['1','15','video','1'], ['790','','video','1']]);
+      assert.equal(requests.filter(req => req.page === 2).length, 2);
     },
     async mediaStudio(page) {
       const routes = [
@@ -355,6 +1155,62 @@ async function main() {
         }
       }
     },
+    async stationBatch(page) {
+      await page.goto(base);
+      await page.getByTitle('中转站', { exact: true }).click();
+      await page.evaluate(() => {
+        Object.defineProperty(navigator, 'clipboard', { configurable: true, value: undefined });
+        document.addEventListener('copy', event => { window.stationCopyEvent = {
+          html: event.clipboardData.getData('text/html'), plain: event.clipboardData.getData('text/plain'),
+        }; });
+      });
+      const richCopy = page.getByTitle('复制为富文本 (HTML)');
+      await richCopy.click();
+      await page.waitForFunction(() => !!window.stationCopyEvent);
+      const copied = await page.evaluate(() => {
+        const dom = new DOMParser().parseFromString(window.stationCopyEvent.html, 'text/html');
+        return { images: dom.images.length, links: window.stationCopyEvent.plain.split('\n'), videos: dom.links.length };
+      });
+      assert.equal(copied.images, 101);
+      assert.equal(copied.videos, 1, 'Videos paste as links, never as broken pictures');
+      assert.ok(copied.links.every(url => url.startsWith(base)), 'Copied links must work outside the gallery');
+      const originalCopy = await page.evaluateHandle(() => document.execCommand);
+      await page.evaluate(() => { document.execCommand = () => false; });
+      await page.getByTitle('分享中转站').click();
+      await page.getByRole('button', { name: '1年', exact: true }).click();
+      const link = page.getByRole('textbox', { name: '分享链接', exact: true });
+      await link.waitFor();
+      assert.equal(await link.inputValue(), base + '/share/station-fixture');
+      await link.focus();
+      assert.equal(await link.evaluate(input => input.value.slice(input.selectionStart, input.selectionEnd)), await link.inputValue());
+      await page.getByRole('button', { name: '完成', exact: true }).click();
+      await page.evaluate(original => { document.execCommand = original; }, originalCopy);
+      await originalCopy.dispose();
+      await page.getByTitle('中转站', { exact: true }).click();
+      await page.getByTitle('展开中转预览').click();
+      const panel = page.locator('.transfer-preview-panel');
+      assert.equal(await panel.getByRole('checkbox', { checked: true }).count(), 100);
+      await panel.getByLabel('选择复制批次').selectOption('100');
+      assert.equal(await panel.getByRole('checkbox', { checked: true }).count(), 1);
+      const targets = page.waitForRequest(req => new URL(req.url()).pathname === '/api/photos/album-transfer-targets');
+      await panel.getByRole('button', { name: '复制到相册', exact: true }).click();
+      assert.equal(new URL((await targets).url()).searchParams.get('photoIds'), '201');
+      await page.getByRole('button', { name: '取消', exact: true }).click();
+      const sibling = await page.context().newPage();
+      await sibling.goto(base + '/?projectId=1&photoId=101');
+      await sibling.locator('.viewer-overlay.is-open').waitFor();
+      await sibling.evaluate(() => { window.originalAlbumTab = true; });
+      await page.getByRole('button', { name: /账户菜单/ }).click();
+      await page.getByRole('button', { name: '退出账号', exact: true }).click();
+      await page.waitForURL('**/login?signed_out=1');
+      await sibling.locator('.viewer-overlay').waitFor({ state: 'detached', timeout: 3000 });
+      await sibling.locator('.auth-page-root').waitFor();
+      assert.equal(await sibling.evaluate(() => window.originalAlbumTab), true, 'A credential change resets the session in place');
+      assert.equal(await sibling.locator('.detail-page').count(), 0);
+      assert.equal(await sibling.evaluate(() => window.__MAMAGE_LAST_PROJECT), undefined);
+      await sibling.close();
+      assert.deepEqual(await page.evaluate(() => ['photo-transfer-selection:7','photo-transfer-selection'].map(key => localStorage.getItem(key))), [null, null]);
+    },
     async stationPhotoDrop(page) {
       await openWechatDraft(page);
       const trigger = page.locator('[data-transfer-station-root] [title="中转站"]');
@@ -372,17 +1228,105 @@ async function main() {
       await trigger.dragTo(articleType);
       assert.equal(await count.innerText(), '30 张');
       assert.equal(await sourcePane.getAttribute('data-photo-drag-over'), null);
-      await page.waitForFunction(() => JSON.parse(localStorage.getItem('mamage.aiNewsWriter.draft.v2:7:1') || '{}').selectedPhotos?.length === 30);
-      const persisted = await page.evaluate(() => ({
-        attached: JSON.parse(localStorage.getItem('mamage.aiNewsWriter.draft.v2:7:1')).selectedPhotos,
-        station: JSON.parse(localStorage.getItem('photo-transfer-selection')).length,
-      }));
+      const key = await activeWriterKey(page);
+      await page.waitForFunction(key => JSON.parse(localStorage.getItem(key) || '{}').selectedPhotos?.length === 30, key);
+      const persisted = await page.evaluate(key => ({
+        attached: JSON.parse(localStorage.getItem(key)).selectedPhotos,
+        station: JSON.parse(localStorage.getItem('photo-transfer-selection:7')).length,
+      }), key);
       assert.deepEqual(persisted.attached.map(photo => photo.id), Array.from({ length: 30 }, (_, i) => i + 101));
       assert.equal(persisted.attached[0].projectTitle, 'Campus Album');
       assert.deepEqual(persisted.attached[0].tags, ['exchange']);
       assert.equal(persisted.station, 33);
       await page.reload();
       await count.getByText('30 张', { exact: true }).waitFor();
+    },
+    async stationMenuMobile(page) {
+      await page.setViewportSize({ width: 390, height: 844 });
+      await page.goto(base);
+      const trigger = page.getByRole('button', { name: '中转站菜单' });
+      await trigger.click();
+      await page.getByRole('button', { name: '分享', exact: true }).click();
+      const options = page.locator('.transfer-expiry-option');
+      await options.last().waitFor();
+      await options.last().evaluate(node => Promise.all(node.getAnimations().map(animation => animation.finished)));
+      const boxes = await options.evaluateAll(nodes => nodes.map(node => node.getBoundingClientRect().toJSON()));
+      assert.equal(boxes.length, 8);
+      await page.getByRole('button', { name: '1年', exact: true }).waitFor();
+      assert.equal(await page.getByRole('button', { name: '永久', exact: true }).count(), 0);
+      if (process.env.NAV_STATION_SCREENSHOT) await page.screenshot({ path: process.env.NAV_STATION_SCREENSHOT, animations: 'disabled' });
+      for (const [i, box] of boxes.entries()) {
+        assert.ok(box.width >= 44 && box.height >= 44 && box.left >= 0 && box.right <= 390 && box.top >= 0 && box.bottom <= 844);
+        for (const other of boxes.slice(i + 1)) {
+          const overlap = Math.max(0, Math.min(box.right, other.right) - Math.max(box.left, other.left))
+            * Math.max(0, Math.min(box.bottom, other.bottom) - Math.max(box.top, other.top));
+          assert.equal(Math.round(overlap), 0, 'Share durations must have separate touch targets');
+        }
+      }
+      await page.keyboard.press('Escape');
+      await page.getByRole('button', { name: '分享', exact: true }).waitFor();
+      await page.keyboard.press('Escape');
+      assert.equal(await trigger.getAttribute('aria-expanded'), 'false');
+      assert.equal(await trigger.evaluate(button => button === document.activeElement), true);
+      assert.equal(await page.getByRole('button', { name: '1天', exact: true }).count(), 0);
+    },
+    async stationMenuLegacy(page) {
+      await page.setViewportSize({ width: 740, height: 360 });
+      await page.goto(base);
+      await page.getByRole('button', { name: '中转站菜单' }).click();
+      await page.getByRole('button', { name: '分享', exact: true }).click();
+      const permanent = page.getByRole('button', { name: '永久', exact: true });
+      await permanent.waitFor();
+      assert.equal(await page.getByRole('button', { name: '1年', exact: true }).count(), 0);
+      const result = page.waitForResponse(res => res.url() === base + '/api/share' && res.request().method() === 'POST');
+      await permanent.click();
+      assert.equal((await result).status(), 200);
+    },
+    async stationUnregisteredMedia(page) {
+      await page.goto(base);
+      const launcher = page.getByTitle('中转站', { exact: true });
+      await launcher.click();
+      await page.getByTitle('分享中转站').click();
+      await page.getByRole('button', { name: '1天', exact: true }).click();
+      await page.getByText('中转站有 1 项缺少图库编号，请移出这些素材或从相册重新存入', { exact: true }).first().waitFor();
+      if (await launcher.getAttribute('aria-expanded') === 'false') await launcher.click();
+      if (await page.getByTitle('展开中转预览').count() === 0) await page.getByRole('button', { name: '返回', exact: true }).click();
+      await page.getByTitle('展开中转预览').click();
+      const row = page.locator('.transfer-media-item').filter({ hasText: '缺少图库编号' });
+      assert.equal(await row.count(), 1);
+      await row.getByRole('button', { name: '移出中转站' }).click();
+      await page.locator('.transfer-preview-panel').getByRole('button', { name: '返回', exact: true }).click();
+      await page.getByTitle('分享中转站').click();
+      const response = page.waitForResponse(res => res.url() === base + '/api/share' && res.request().method() === 'POST');
+      await page.getByRole('button', { name: '1天', exact: true }).click();
+      assert.equal((await response).status(), 200);
+    },
+    stationTabEdits: page => checkStationTabs(page, base),
+    stationLanTabs: page => checkStationTabs(page, 'http://mamage-intranet.test'),
+    async stationUnavailableStorage(page) {
+      await page.goto(base);
+      const launcher = page.getByTitle('中转站', { exact: true });
+      await launcher.click();
+      await page.getByTitle('展开中转预览').click();
+      const rows = page.locator('.transfer-preview-panel .transfer-media-item');
+      assert.equal(await rows.count(), 2);
+      await page.evaluate(() => {
+        for (const method of ['setItem', 'removeItem']) {
+          const original = Storage.prototype[method];
+          Storage.prototype[method] = function (key, ...args) {
+            if (key === 'photo-transfer-selection:7') throw new DOMException('Fixture storage denial', 'SecurityError');
+            return original.call(this, key, ...args);
+          };
+        }
+      });
+      await rows.first().getByRole('button', { name: '移出中转站' }).click();
+      await page.getByText('已在本页移出，浏览器未能保存，刷新后素材可能再次出现', { exact: true }).waitFor();
+      assert.equal(await rows.count(), 1);
+      await page.locator('.transfer-preview-panel').getByRole('button', { name: '返回', exact: true }).click();
+      await page.getByTitle('清空中转站').click();
+      await page.getByRole('button', { name: '清空', exact: true }).last().click();
+      await page.getByText('已在本页清空，浏览器未能保存，刷新后素材可能再次出现', { exact: true }).waitFor();
+      assert.equal(await page.evaluate(() => JSON.parse(localStorage.getItem('photo-transfer-selection:7')).length), 2);
     },
     async stationPhotoMobile(page) {
       await page.setViewportSize({ width: 390, height: 860 });
@@ -398,6 +1342,480 @@ async function main() {
       await picker.getByRole('button', { name: '选择照片 101', exact: true }).click();
       await picker.getByRole('button', { name: '使用所选照片', exact: true }).click();
       await page.locator('.news-attachment-count').getByText('1 张', { exact: true }).waitFor();
+    },
+    async articlePhotoDescriptions(page) {
+      const title = '入学报道', caption = '新生报到现场', alt = '志愿者指向展板上的二维码';
+      const url = '/api/image/test.jpg';
+      const text = '# ' + title + '\n\n![' + caption + '](' + url + ')\n\n正文继续。';
+      await page.addInitScript(({title, text, caption, alt, url}) => {
+        const photo = {id:101, url, thumbUrl:url};
+        localStorage.setItem('mamage.aiNewsWriter.draft.v2:7:1', JSON.stringify({selectedChannels:['press_release'],
+          activeChannelKey:'press_release', selectedPhotos:[photo], channelContent:{press_release:{
+            title, markdownText:text, photos:[{...photo, alt, caption}],
+          }}}));
+      }, {title, text, caption, alt, url});
+      await page.goto(base + '/function/news');
+      const image = page.locator('.news-edit-photo img');
+      await image.waitFor();
+      assert.equal(await image.getAttribute('alt'), alt);
+      await page.getByRole('tab', {name:'预览',exact:true}).click();
+      const preview = page.locator('.news-article-preview');
+      const figure = preview.locator('figure').filter({has:page.locator('figcaption', {hasText:caption})});
+      await figure.waitFor();
+      assert.equal(await figure.locator('img').getAttribute('alt'), alt);
+      const download = page.waitForEvent('download');
+      await page.getByRole('button', {name:'导出 Word 文档'}).click();
+      const file = await download;
+      const xml = require('node:child_process').execFileSync('unzip', ['-p', await file.path(), 'word/document.xml'], {encoding:'utf8'});
+      assert.ok(xml.includes('descr="' + alt + '"'));
+      assert.ok(xml.includes('>' + caption + '<') && xml.includes('正文继续。'));
+      await page.getByRole('tab', {name:'编辑',exact:true}).click();
+      await page.getByRole('button', {name:'清空图题'}).click();
+      await page.getByRole('tab', {name:'预览',exact:true}).click();
+      assert.equal(await preview.locator('figure figcaption').count(), 0);
+      await preview.locator('figure img').waitFor();
+      assert.equal(await preview.locator('figure img').getAttribute('alt'), alt);
+    },
+    async compositionPictureSuggestions(page) {
+      const cropped = 'data:image/jpeg;base64,' + image.toString('base64');
+      const file = { id: 82, name: '采访配图', draftKind: 'layout', title: '采访', revision: 1,
+        doc: [cropped, '', '', ''].map((src, i) => ({ uid: 'slot-' + i, src, kind: 'styled', type: 'imageCard',
+          blockId: 'builtin-imageCard-minimal-underline', caption: ['编辑裁切图','占位图：现场','占位图：现场','占位图：采访'][i] })) };
+      let saved, fail = true;
+      const requests = [];
+      await page.route('**/api/wechat-compositions', route => route.fulfill({ json: { items: [file] } }));
+      await page.route('**/api/wechat-compositions/82', route => {
+        if (route.request().method() === 'PUT') saved = route.request().postDataJSON();
+        return route.fulfill({ json: { ...file, ...saved, revision: saved ? 2 : 1 } });
+      });
+      await page.route('**/api/photos/search?**', route => {
+        const req = route.request(), q = new URL(req.url()).searchParams.get('q');
+        requests.push([q, req.headers()['x-mamage-unit-id']]);
+        if (q === '采访 推荐' && fail) { fail = false; return route.fulfill({ status: 503, json: { error: '稍后再试' } }); }
+        const ids = q === '采访 推荐' ? [2,3] : [1,2];
+        return route.fulfill({ json: { list: [{ id: 89, url: '/clip.mov', thumbUrl:'/clip.jpg' },
+          ...ids.map(id => ({ id, url: '/qa-' + id + '.jpg', title: '活动照片 ' + id }))] } });
+      });
+      await page.goto(base + '/function/wechat-composer');
+      await page.getByTitle('打开「采访配图」').click();
+      await page.getByRole('tab', { name: '模板', exact: true }).click();
+      const suggest = page.getByRole('button', { name: '为 3 张占位图配图' });
+      await suggest.click();
+      const dialog = page.getByRole('dialog', { name: 'AI 配图' });
+      const slots = dialog.locator('.aif-slot');
+      await dialog.getByRole('button', { name: '重试 1 个图位' }).waitFor();
+      assert.equal(await slots.count(), 3);
+      assert.equal(await slots.nth(0).getByRole('button', { name: '活动照片 1' }).getAttribute('aria-pressed'), 'true');
+      assert.equal(await slots.nth(1).getByRole('button', { name: '活动照片 2' }).getAttribute('aria-pressed'), 'true');
+      await slots.nth(1).getByRole('button', { name: '跳过此图' }).click();
+      await dialog.getByRole('button', { name: '重试 1 个图位' }).click();
+      await slots.nth(2).getByRole('button', { name: '活动照片 2' }).waitFor();
+      assert.equal(await slots.nth(1).getByRole('button', { name: '已跳过' }).getAttribute('aria-pressed'), 'true');
+      assert.ok(requests.every(([, unit]) => unit === '1'));
+      assert.deepEqual(requests.map(([q]) => q).sort(), ['现场 推荐','采访 推荐','采访 推荐'].sort());
+      await dialog.getByRole('button', { name: '替换 2 张占位图' }).click();
+      await page.getByRole('button', { name: '为 1 张占位图配图' }).waitFor();
+      await page.locator('.wxc-editor-bar').getByRole('button', { name: '保存', exact: true }).click();
+      await page.getByText('已保存', { exact: true }).first().waitFor();
+      assert.deepEqual(saved.doc.map(({src}) => src), [cropped,'/qa-1.jpg','','/qa-2.jpg']);
+      assert.deepEqual(saved.doc.map(({caption}) => caption), ['编辑裁切图','活动照片 1','占位图：现场','活动照片 2']);
+      // Edit the screen-reader description independently of the printed caption.
+      const kept = page.locator('[data-cve-uid="slot-0"].cve-block');
+      await kept.locator('[data-cve-slot="caption"]').click();
+      await page.getByRole('button', {name:'替代文本',exact:true}).click();
+      const description = page.getByRole('dialog', {name:'图片替代文本'});
+      await description.getByRole('textbox').fill('海报上的“校庆”二字');
+      await description.getByRole('button', {name:'保存',exact:true}).click();
+      assert.equal(await kept.locator('img').getAttribute('alt'), '海报上的“校庆”二字');
+      assert.equal(await kept.locator('[data-cve-slot="caption"]').innerText(), '编辑裁切图');
+
+    },
+    async favoriteKeyboardActions(page) {
+      const file = {id:83, name:'收藏选材', revision:1, draftKind:'layout', doc:[{uid:'start',kind:'para',html:'编辑原稿'}]};
+      const rows = [1, 2].map(id => ({id, kind:'photo', refKey:String(id), payload:{id, url:'/api/image/' + id + '.jpg', description:'收藏照片' + id}}));
+      await page.route('**/api/wechat-compositions', r => r.fulfill({json:{items:[file]}}));
+      await page.route('**/api/wechat-compositions/83', r => r.fulfill({json:file}));
+      await page.route('**/api/favorites', r => r.fulfill({json:{favorites:rows}}));
+      await page.route('**/api/favorites/1', r => r.fulfill({json:{ok:true}}));
+      await page.goto(base + '/function/wechat-composer');
+      await page.getByTitle('打开「收藏选材」').click();
+      await page.getByRole('tab', {name:'收藏',exact:true}).click();
+      const cards = page.locator('.wxc-fav-photo-card'), blocks = page.locator('.cve-block');
+      await cards.first().waitFor();
+      const before = await blocks.count();
+      await cards.first().getByTitle('取消收藏', {exact:true}).press('Enter');
+      await page.waitForFunction(() => document.querySelectorAll('.wxc-fav-photo-card').length === 1);
+      assert.equal(await blocks.count(), before, 'removing a favorite must leave the manuscript untouched');
+      await cards.first().getByRole('button', {name:'插入收藏照片2',exact:true}).press('Space');
+      await page.waitForFunction(count => document.querySelectorAll('.cve-block').length === count + 1, before);
+      assert.match(await blocks.last().locator('img').getAttribute('src'), /2[.]jpg/);
+    },
+    async compositionTabWorkspace(page) {
+      const ctx = page.context(), calls = [];
+      let active = '1';
+      const files = new Map([[71, { id: 71, unit: '1', name: '甲组采访', doc: [], draftKind: 'layout' }],
+        [72, { id: 72, unit: '2', name: '乙组摄影', doc: [], draftKind: 'layout' }]]);
+      await ctx.route('**/api/users/me', r => r.fulfill({ json: { id: 7, name: '双组编辑', role: 'admin', activeUnitId: Number(active),
+        permissions: ['ai.generate', 'photos.view'] } }));
+      await ctx.route('**/api/workspaces', r => r.fulfill({ json: { enabled: true, activeUnitId: Number(active),
+        units: [1, 2].map(id => ({ id, name: '编辑组 ' + id, role: 'manager' })) } }));
+      for (const endpoint of ['favorites', 'ai/news/recoverable-drafts', 'wechat-compositions**']) {
+        await ctx.route('**/api/' + endpoint, async route => {
+          const req = route.request(), path = new URL(req.url()).pathname, method = req.method();
+          const header = req.headers()['x-mamage-unit-id'], unit = header || active;
+          calls.push({ unit: header, method, endpoint });
+          const ok = json => route.fulfill({ json });
+          if (!path.startsWith('/api/wechat-compositions')) return ok({ items: [] });
+          if (path.endsWith('/wechat-compositions')) {
+            if (method === 'GET') return ok({ items: [...files.values()].filter(file => file.unit === unit) });
+            const copy = { ...req.postDataJSON(), id: 73, unit };
+            files.set(73, copy); return ok(copy);
+          }
+          const id = Number(path.split('/').pop()), file = files.get(id);
+          if (file?.unit !== unit) return route.fulfill({ status: 404, json: { error: 'NOT_FOUND' } });
+          if (method === 'PUT') Object.assign(file, req.postDataJSON());
+          if (method === 'DELETE') files.delete(id);
+          return ok(file);
+        });
+      }
+      const manager = page.locator('.wxc-manager');
+      const card = name => manager.locator('.wxc-manager-card').filter({ has: page.getByTitle('打开「' + name + '」', { exact: true }) });
+      await page.goto(base + '/function/wechat-composer');
+      await card('甲组采访').waitFor();
+      active = '2';
+      const peer = await ctx.newPage();
+      try {
+        await peer.goto(base + '/function/wechat-composer');
+        await peer.getByTitle('打开「乙组摄影」').waitFor();
+        assert.equal(await peer.getByTitle('打开「甲组采访」').count(), 0);
+        await card('甲组采访').getByRole('button', { name: '复制', exact: true }).click();
+        await card('甲组采访 副本').waitFor();
+        await card('甲组采访 副本').getByRole('button', { name: '重命名', exact: true }).click();
+        const rename = page.getByRole('dialog', { name: '重命名推文' });
+        await rename.getByLabel('推文名称').fill('甲组剪报');
+        await rename.getByRole('button', { name: '重命名', exact: true }).click();
+        await card('甲组剪报').waitFor();
+        await card('甲组剪报').getByRole('button', { name: '删除', exact: true }).click();
+        await page.getByRole('dialog', { name: '删除推文文件' }).getByRole('button', { name: '删除', exact: true }).click();
+        await card('甲组剪报').waitFor({ state: 'detached' });
+        // Album sidebar and in-album search stay on the older tab's workspace.
+        const mediaCalls = [];
+        let failPage = true;
+        const albumPhoto = (id, title) => ({ id, title, url: '/qa-' + id + '.jpg', projectId: 11 });
+        for (const pattern of ['**/api/projects/list?**', '**/api/projects/11?**', '**/api/photos?**', '**/api/photos/search?**']) {
+          await page.route(pattern, route => {
+            const req = route.request(), url = new URL(req.url());
+            const unit = req.headers()['x-mamage-unit-id'];
+            mediaCalls.push([url.pathname, unit]);
+            const ok = json => route.fulfill({json});
+            if (url.pathname.endsWith('/list')) return ok({list:[{id:11,projectName:'甲组活动'}]});
+            assert.equal(url.searchParams.get('projectId'), '11');
+            if (url.pathname.endsWith('/search')) return ok({list:[albumPhoto(100, '检索命中')]});
+            assert.equal(url.searchParams.get('mediaType'), 'image');
+            assert.equal(url.searchParams.get('limit'), '60');
+            if (url.searchParams.get('cursor') === '') return ok({list:[albumPhoto(111,'甲组现场')], hasMore:true, nextCursor:'111'});
+            assert.equal(url.searchParams.get('cursor'), '111');
+            if (failPage) { failPage = false; return route.fulfill({status:503,json:{error:'素材读取暂不可用'}}); }
+            return ok({list:[albumPhoto(100,'甲组后台')],hasMore:false});
+          });
+        }
+        await page.getByTitle('打开「甲组采访」').click();
+        await page.getByRole('tab', {name:'相册',exact:true}).click();
+        const sidebar = page.locator('.wxc-side-lib');
+        await sidebar.getByRole('button', {name:'甲组活动'}).click();
+        await sidebar.getByRole('button', {name:'甲组现场'}).waitFor();
+        await sidebar.getByRole('button', {name:'加载更多'}).click();
+        await sidebar.getByRole('alert').waitFor();
+        await sidebar.getByRole('button', {name:'甲组现场'}).waitFor();
+        await sidebar.getByRole('button', {name:'重试'}).click();
+        await sidebar.getByRole('button', {name:'甲组后台'}).waitFor();
+        const search = page.waitForResponse(response => response.url().includes('/api/photos/search?'));
+        await sidebar.getByPlaceholder('相册内搜索…').fill('现场');
+        await search;
+        await sidebar.getByRole('button', {name:'检索命中'}).waitFor();
+        assert.equal(await sidebar.getByRole('button', {name:'甲组现场'}).count(), 0);
+        assert.deepEqual(mediaCalls, ['/api/projects/list','/api/photos','/api/photos','/api/photos','/api/photos/search'].map(path => [path,'1']));
+        assert.deepEqual([...files.keys()], [71,72]);
+        assert.ok(calls.length && calls.every(call => call.unit === '1' || call.unit === '2'));
+        for (const method of ['POST','PUT','DELETE']) assert.ok(calls.some(call => call.method === method && call.unit === '1'));
+        for (const endpoint of ['favorites','ai/news/recoverable-drafts']) assert.ok(calls.some(call => call.endpoint === endpoint && call.unit === '1'));
+      } finally { await peer.close(); }
+    },
+    async compositionSaveRace(page) {
+      let file = { id: 88, name: '迎新推文', title: '原始标题', digest: '', doc: [], draftKind: 'layout' };
+      let release;
+      const writes = [];
+      await page.route('**/api/wechat-compositions', route => route.fulfill({ json: { items: [file] } }));
+      await page.route('**/api/wechat-compositions/88', async route => {
+        if (route.request().method() !== 'PUT') return route.fulfill({ json: file });
+        const patch = route.request().postDataJSON();
+        writes.push(patch);
+        await new Promise(resolve => { release = resolve; });
+        file = { ...file, ...patch };
+        await route.fulfill({ json: { id: 88, name: file.name } });
+      });
+      const manager = page.locator('.wxc-manager');
+      const editor = page.locator('.wxc-editor-bar');
+      const title = page.locator('#wxc-title-input');
+      const save = editor.getByRole('button', { name: '保存', exact: true });
+      const beginSave = async button => {
+        release = null;
+        const started = page.waitForRequest(req => req.method() === 'PUT' && req.url().endsWith('/wechat-compositions/88'));
+        await button.click();
+        await started;
+      };
+      const reply = async () => {
+        const replied = page.waitForResponse(res => res.request().method() === 'PUT' && res.url().endsWith('/wechat-compositions/88'));
+        assert.equal(typeof release, 'function');
+        release();
+        await replied;
+        await page.waitForFunction(() => !document.querySelector('.wxc-editor-bar [aria-busy=true]'));
+      };
+      await page.goto(base + '/function/wechat-composer');
+      await manager.getByRole('button', { name: /迎新推文/ }).click();
+      await title.fill('交给服务器的第一版');
+      await beginSave(save);
+      await title.fill('请求途中补写的标题');
+      await reply();
+      assert.equal(writes[0].title, '交给服务器的第一版');
+      assert.equal(await title.inputValue(), '请求途中补写的标题');
+      assert.equal(await editor.locator('.wxc-dirty-dot').count(), 1, 'Later typing must still need saving');
+
+      const go = editor.getByRole('button', { name: /文件管理/ });
+      await go.click();
+      const leave = page.getByRole('dialog', { name: '有未保存的更改' });
+      await beginSave(leave.getByRole('button', { name: '保存并离开' }));
+      await title.fill('离开前最后一次补写');
+      await reply();
+      assert.equal(await title.inputValue(), '离开前最后一次补写');
+
+      await page.reload();
+      if (await manager.count() || !await title.count()) {
+        await Promise.race([manager.waitFor(), title.waitFor()]);
+        if (await manager.isVisible()) await manager.getByRole('button', { name: '继续手动草稿' }).click();
+      }
+      await title.waitFor();
+      assert.equal(await title.inputValue(), '离开前最后一次补写');
+      await beginSave(save);
+      await reply();
+      await go.click();
+      await manager.waitFor();
+      assert.equal(file.title, '离开前最后一次补写');
+      assert.deepEqual(writes.map(patch => patch.title), ['交给服务器的第一版', '请求途中补写的标题', '离开前最后一次补写']);
+    },
+    async publicShareExpiry(page) {
+      await page.clock.install({ time: new Date('2026-12-03T03:00:00Z') });
+      let payload = { title: '限时相册', remainingSeconds: 5, photos: [{ id: 71, url: '/api/image/test.jpg' }] };
+      await page.route('**/api/share/expiry?**', route => route.fulfill({ json: payload }));
+      const open = () => page.goto(base + '/share/expiry');
+      await open();
+      await page.getByRole('heading', { name: '限时相册' }).waitFor();
+      assert.equal(await page.getByText('长期有效', { exact: true }).count(), 0);
+      await page.locator('.share-photo').click();
+      await page.getByRole('dialog', { name: '照片查看器' }).waitFor();
+      await page.clock.fastForward(5500);
+      await page.getByRole('heading', { name: '分享链接已失效' }).waitFor({ timeout: 2500 });
+      assert.equal(await page.getByRole('dialog', { name: '照片查看器' }).count(), 0);
+
+      payload = { title: '校方时间', expiresAt: '2025-12-03T03:00:00Z', remainingSeconds: 3605, photos: [] };
+      await open();
+      await page.getByRole('heading', { name: '校方时间' }).waitFor();
+      await page.getByText('剩余 2 小时', { exact: true }).waitFor();
+      payload = { folder: { public: true, share: { folderId: 'root', mode: 'read' }, albums: [],
+        groups: [{ id: 'root', name: '短时目录', projectIds: [] }] }, remainingSeconds: 3 };
+      await open();
+      await page.getByRole('heading', { name: '短时目录' }).waitFor();
+      await page.clock.fastForward(3500);
+      await page.getByRole('heading', { name: '分享链接已失效' }).waitFor({ timeout: 2500 });
+      payload = { title: '长期分享', expiresAt: null, remainingSeconds: null, photos: [] };
+      await open();
+      await page.getByText('长期有效', { exact: true }).waitFor();
+      await page.clock.fastForward(7 * 86400 * 1000);
+      await page.getByRole('heading', { name: '长期分享' }).waitFor();
+    },
+    async shareOpeningErrors(page) {
+      await page.clock.install();
+      let waitForNetwork = true;
+      await page.route('**/api/share/network-stall?**', route => {
+        if (waitForNetwork) return;
+        return route.fulfill({ json: { title: '校内相册', photos: [] } });
+      });
+      const started = page.waitForRequest(req => req.url().includes('/api/share/network-stall?'));
+      await page.goto(base + '/share/network-stall');
+      await started;
+      await page.clock.fastForward(21000);
+      await page.getByText('读取分享超时，请检查网络后重试。').waitFor({ timeout: 2500 });
+      waitForNetwork = false;
+      await page.getByRole('button', { name: '重新加载' }).click();
+      await page.getByRole('heading', { name: '校内相册' }).waitFor();
+      let attempts = 0;
+      await page.route('**/api/share/intermittent?**', route => {
+        if (++attempts === 1) return route.fulfill({ status: 503, json: { error: 'INTERNAL_ERROR' } });
+        return route.fulfill({ json: { title: '毕业活动', photos: [] } });
+      });
+      await page.goto(base + '/share/intermittent');
+      await page.getByRole('heading', { name: '暂时无法打开分享' }).waitFor({ timeout: 4500 });
+      await page.evaluate(() => { window.shareRetryDocument = true; });
+      await page.getByRole('button', { name: '重新加载' }).click();
+      await page.getByRole('heading', { name: '毕业活动' }).waitFor();
+      assert.equal(await page.evaluate(() => window.shareRetryDocument), true);
+      const from = async (status, json, title) => {
+        await page.route('**/api/share/example?**', route => route.fulfill({ status, json }));
+        await page.goto(base + '/share/example');
+        await page.getByRole('heading', { name: title }).waitFor({ timeout: 4500 });
+        await page.unroute('**/api/share/example?**');
+      };
+      await from(404, {}, '分享链接不存在');
+      await from(410, { error: 'REVOKED', message: '链接已撤销' }, '分享链接已失效');
+      await from(200, {}, '暂时无法打开分享');
+      await page.goto(base + '/share/');
+      await page.getByRole('heading', { name: '分享链接不存在' }).waitFor({ timeout: 4500 });
+    },
+    async compositionCreateReceipt(page) {
+      const posts = [], updates = [];
+      const receipt = { id: 701, name: '新生报道', revision: 1 };
+      await page.route('**/api/wechat-compositions', route => {
+        if (route.request().method() === 'GET') return route.fulfill({ json: { items: [] } });
+        const body = route.request().postDataJSON();
+        posts.push({ key: body.clientRequestId, title: body.title });
+        if (posts.length === 1) return route.abort('connectionreset');
+        return route.fulfill({ status: 409, json: { error: 'CREATE_REQUEST_CHANGED', receipt } });
+      });
+      await page.route('**/api/wechat-compositions/701', route => {
+        const body = route.request().postDataJSON();
+        updates.push([body.title, body.expectedRevision]);
+        return route.fulfill({ json: { ...receipt, revision: 2 } });
+      });
+      await page.goto(base + '/function/wechat-composer');
+      await page.getByRole('button', { name: '新建推文', exact: true }).click();
+      await page.getByRole('button', { name: '自定义编辑台', exact: true }).click();
+      const title = page.locator('#wxc-title-input');
+      const save = page.getByRole('button', { name: '保存到文件', exact: true });
+      await title.fill(receipt.name);
+      await save.click();
+      await page.getByRole('dialog', { name: '保存推文文件' }).getByRole('button', { name: '保存', exact: true }).click();
+      await page.getByText('尚未收到保存回执，可继续编辑并重试', { exact: true }).waitFor();
+      await page.reload();
+      await page.getByRole('button', { name: '继续手动草稿' }).click();
+      await title.fill('新生报道 · 已校对');
+      await save.click();
+      await page.getByText('已保存', { exact: true }).first().waitFor();
+      assert.deepEqual(posts.map(p => p.title), ['新生报道','新生报道 · 已校对']);
+      assert.match(posts[0].key, /^[A-Za-z0-9_-]{1,64}$/);
+      assert.equal(posts[0].key, posts[1].key, 'the recovery draft retains the original creation key');
+      assert.deepEqual(updates, [['新生报道 · 已校对', 1]]);
+      assert.equal(await page.locator('.wxc-dirty-dot').count(), 0);
+    },
+    async compositionBackupTypes(page) {
+      const items = [
+        { name: '编辑部 · 排版稿 · 2026/12/3', title: '新建的普通文件', draftKind: 'layout', isBackup: false },
+        { name: '长'.repeat(120), title: '长标题内容备份', draftKind: 'content' },
+        { name: '归档文件', title: '排版备份', draftKind: 'layout', isBackup: true },
+        { name: '文艺汇演 · 排版稿 · 2026/9/12 14:08:22', title: '旧版自动备份', draftKind: 'layout' },
+        { name: '招新 · 排版稿 · 会审意见', title: '旧版普通文件', draftKind: 'layout' },
+      ].map((item, i) => ({ id: 210 + i, updatedAt: '2026-12-03T03:05:00Z', blockCount: 3, ...item }));
+      await page.route('**/api/wechat-compositions', route => route.fulfill({ json: { items } }));
+      await page.goto(base + '/function/wechat-composer');
+      const cards = page.locator('.wxc-manager-card-name');
+      await cards.filter({ hasText: items[0].name }).waitFor();
+      assert.deepEqual((await cards.allTextContents()).sort(), [items[0].name, items[4].name].sort());
+      await page.getByRole('button', { name: '新建推文', exact: true }).click();
+      await page.getByRole('button', { name: 'AI 工作流', exact: true }).click();
+      await page.getByRole('button', { name: '稿件备份', exact: true }).click();
+      const modal = page.getByRole('dialog', { name: '稿件备份' });
+      const rows = modal.locator('.wechat-backup-row strong');
+      await rows.filter({ hasText: '长标题内容备份' }).waitFor();
+      assert.deepEqual(await rows.allTextContents(), ['长标题内容备份']);
+      await modal.getByRole('button', { name: '排版稿', exact: true }).click();
+      await rows.filter({ hasText: '排版备份' }).waitFor();
+      assert.deepEqual((await rows.allTextContents()).sort(), ['排版备份', '旧版自动备份'].sort());
+    },
+    async compositionLocalCopies(page) {
+      const ctx = page.context();
+      const peer = await ctx.newPage();
+      const file = { id: 101, name: '迎新手册', title: '手册初版', doc: [], revision: 1 };
+      await ctx.route('**/api/wechat-compositions', route => route.fulfill({ json: { items: [file] } }));
+      await ctx.route('**/api/wechat-compositions/101', route => {
+        assert.equal(route.request().method(), 'GET');
+        return route.fulfill({ json: file });
+      });
+      const open = async tab => {
+        await tab.goto(base + '/function/wechat-composer');
+        await tab.locator('.wxc-manager-card-open').filter({ hasText: file.name }).click();
+        return tab.locator('#wxc-title-input');
+      };
+      const a = await open(page), b = await open(peer);
+      await a.fill('一号标签页的手稿');
+      await b.fill('二号标签页的手稿');
+      await peer.close();
+      await page.goto(base + '/about');
+      const fresh = await ctx.newPage();
+      try {
+        await fresh.goto(base + '/function/wechat-composer');
+        const card = title => fresh.locator('.wxc-manager-card').filter({ has: fresh.getByText(title, { exact: true }) });
+        await card('一号标签页的手稿').waitFor();
+        await card('二号标签页的手稿').waitFor();
+        await card('一号标签页的手稿').getByRole('button', { name: '删除草稿' }).click();
+        await fresh.getByRole('dialog').getByRole('button', { name: '删除', exact: true }).click();
+        await card('一号标签页的手稿').waitFor({ state: 'detached' });
+        await card('二号标签页的手稿').locator('.wxc-manager-card-open').click();
+        assert.equal(await fresh.locator('#wxc-title-input').inputValue(), '二号标签页的手稿');
+        assert.equal(file.title, '手册初版');
+      } finally { await fresh.close(); }
+    },
+    async compositionParallelEditors(page) {
+      const context = page.context();
+      const peer = await context.newPage();
+      const original = { id: 99, name: '社团招新', title: '招新稿', revision: 4,
+        doc: [], draftKind: 'layout', meta: { author: '校园编辑部', wxName: '学生活动' } };
+      const files = [original];
+      const updates = [];
+      await context.route('**/api/wechat-compositions', async route => {
+        if (route.request().method() !== 'POST') return route.fulfill({ json: { items: files } });
+        const body = route.request().postDataJSON();
+        const copy = { ...body, id: 100, revision: 1 };
+        files.push(copy);
+        return route.fulfill({ status: 201, json: copy });
+      });
+      await context.route('**/api/wechat-compositions/99', async route => {
+        if (route.request().method() !== 'PUT') return route.fulfill({ json: original });
+        const body = route.request().postDataJSON();
+        updates.push(body);
+        if (body.expectedRevision !== original.revision) return route.fulfill({ status: 409, json: { error: 'ARCHIVE_CHANGED' } });
+        Object.assign(original, body, { revision: original.revision + 1 });
+        return route.fulfill({ json: original });
+      });
+      try {
+        for (const tab of [page, peer]) {
+          await tab.goto(base + '/function/wechat-composer');
+          await tab.locator('.wxc-manager').getByRole('button', { name: /社团招新/ }).click();
+          await tab.locator('#wxc-title-input').waitFor();
+        }
+        const save = tab => tab.locator('.wxc-editor-bar').getByRole('button', { name: '保存', exact: true });
+        await page.locator('#wxc-title-input').fill('甲编辑的招新稿');
+        await save(page).click();
+        await page.waitForFunction(() => !document.querySelector('.wxc-dirty-dot'));
+        await peer.locator('#wxc-title-input').fill('乙编辑的招新稿');
+        await save(peer).click();
+        const copy = peer.getByRole('dialog', { name: '另存推文副本' });
+        await copy.getByText('原稿已有新版本，可将本页修改另存为副本。').waitFor();
+        await peer.setViewportSize({ width: 390, height: 844 });
+        await peer.screenshot({ path: path.join(screenshotDir, 'composition-conflict-390.png'), animations: 'disabled' });
+        await copy.getByRole('textbox', { name: '推文名称' }).fill('第二版');
+        await copy.getByRole('button', { name: '保存', exact: true }).click();
+        await copy.waitFor({ state: 'detached' });
+        assert.deepEqual(updates.map(patch => patch.expectedRevision), [4, 4]);
+        assert.deepEqual(files.map(file => file.title), ['甲编辑的招新稿', '乙编辑的招新稿']);
+        assert.equal(files[1].meta.author, '校园编辑部');
+        assert.equal(files[1].name, '第二版');
+        assert.equal(original.name, '社团招新');
+        await peer.route('**/api/wechat-compositions/100', route => route.fulfill({ status: 404, json: { error: 'NOT_FOUND' } }));
+        await peer.locator('#wxc-title-input').fill('副本最后的补充');
+        await save(peer).click();
+        await copy.getByText('当前工作区已找不到原文件，可将本页修改另存为一篇推文。').waitFor();
+        await copy.getByRole('button', { name: '取消' }).click();
+        assert.equal(await peer.locator('#wxc-title-input').inputValue(), '副本最后的补充');
+      } finally { await peer.close(); }
     },
     async draftRecovery(page) {
       await page.goto(base + '/function/wechat-composer');
@@ -440,7 +1858,7 @@ async function main() {
       await title.waitFor();
       assert.equal((await title.innerText()).trim(), '从线上找回的稿件');
       assert.equal(await page.locator('.news-edit-photo img').count(), 1);
-      await page.waitForFunction(() => JSON.parse(localStorage.getItem('mamage.aiNewsWriter.draft.v2:7:1') || '{}').batchStatus === 'succeeded');
+      await page.waitForFunction(key => JSON.parse(localStorage.getItem(key) || '{}').batchStatus === 'succeeded', await activeWriterKey(page));
       await page.reload();
       await title.waitFor();
       assert.equal((await title.innerText()).trim(), '从线上找回的稿件');
@@ -802,9 +2220,15 @@ async function main() {
       await page.keyboard.press('Enter');
       await page.waitForFunction(() => window.fixtureMarkdown?.includes('秋日的香山'));
       await more.click();
-      const download = page.waitForEvent('download');
+      const files = [], sources = [];
+      page.on('download', file => files.push(file));
+      page.on('request', request => {
+        if (request.resourceType() === 'fetch' && request.url().includes('/api/image/test.jpg')) sources.push(new URL(request.url()).search);
+      });
       await menu.getByRole('menuitem', { name: '下载图片包', exact: true }).click();
-      assert.match((await download).suggestedFilename(), /图1\.jpg$/);
+      await page.getByText('已将 3 张图片交给浏览器下载', { exact: true }).waitFor();
+      assert.deepEqual(sources, ['?header', '?imported', '?background']);
+      assert.deepEqual(files.map(file => file.suggestedFilename().match(/图\d+\.jpg$/)?.[0]), ['图1.jpg', '图2.jpg', '图3.jpg']);
 
       await publishing.getByRole('button', { name: '手机预览', exact: true }).click();
       const qrDialog = page.getByRole('dialog', { name: '手机预览', exact: true });
@@ -886,6 +2310,25 @@ async function main() {
       await cover.click();
       const picker = page.getByRole('dialog', { name: '选择照片（替换当前图片）', exact: true });
       await picker.waitFor();
+      await page.route('**/api/projects/list?**', route => {
+        const params = new URL(route.request().url()).searchParams;
+        return route.fulfill({ json: { page: Number(params.get('page')), hasMore: false,
+          list: params.get('keyword') === '展览' ? [{ id: 765, projectName: '校园设计展览' }] : [] } });
+      });
+      await page.route('**/api/photos?**', route => route.fulfill({ json: { hasMore:false, list: [
+        { id: 1, mediaType: 'video', url: '/video.mp4', thumbUrl: '/api/image/clip.jpg', description: '活动视频' },
+        { id: 2, url: '/api/image/exhibition-original.jpg', thumbUrl: '/api/image/exhibition-thumb.jpg', description: '校园设计展合影' },
+      ] } }));
+      await picker.getByRole('tab', { name: '相册', exact: true }).click();
+      await picker.getByPlaceholder('搜索相册名…').fill('展览');
+      await picker.getByRole('button', { name: /校园设计展览/ }).press('Enter');
+      const photo = picker.getByRole('button', { name: '校园设计展合影' });
+      await photo.waitFor();
+      assert.equal(await picker.getByRole('button', { name: '活动视频' }).count(), 0);
+      await picker.screenshot({ path: path.join(screenshotDir, 'wechat-cover-album-picker.png') });
+      await photo.press('Enter');
+      assert.match(await bigCard.locator('img').getAttribute('src'), /exhibition-original/);
+      await cover.click();
       await page.keyboard.press('Escape');
       await picker.waitFor({ state: 'hidden' });
       assert.equal(await toggle.getAttribute('aria-expanded'), 'true', 'Escape only dismisses the frontmost photo picker');
@@ -936,6 +2379,17 @@ async function main() {
       await page.keyboard.press('Escape');
       await dialog.waitFor({ state: 'hidden' });
     },
+    async largeFolderRender(page) {
+      await page.goto(base + '/?folder=events');
+      const input = page.getByRole('textbox', { name: '文件夹内智能检索', exact: true });
+      await input.waitFor();
+      await page.evaluate(() => { window.fixtureFolderScans = 0; });
+      await input.fill('晚会');
+      await page.waitForFunction(() => document.querySelector('input[aria-label="文件夹内智能检索"]')?.value === '晚会');
+      const scans = await page.evaluate(() => window.fixtureFolderScans);
+      console.log('full folder array lookups per draft change:', scans);
+      assert.ok(scans < 30, 'Typing in one folder scanned the entire directory ' + scans + ' times');
+    },
     async about(page) {
       await page.goto(base);
       await page.locator('.mamage-nav-link').filter({ hasText: '关于' }).click();
@@ -951,25 +2405,72 @@ async function main() {
   try {
     for (const [name, check] of Object.entries(checks)) {
       if (process.env.NAV_CASE && process.env.NAV_CASE !== name) continue;
+      const editingMetadata = name === 'albumMetadataEdit' || name === 'desktopAlbumEdit';
       const context = await browser.newContext({ viewport: { width: 1440, height: 900 }, reducedMotion: 'reduce',
+        timezoneId: editingMetadata ? 'America/Los_Angeles' : undefined,
         serviceWorkers: 'block', hasTouch: name === 'stationPhotoMobile' });
       const errors = [], writes = [];
       const discardedDrafts = new Set();
       let recoveryPolls = 0;
-      let previewRequests = 0;
+      let previewRequests = 0, stationShares = 0;
       const testPhotos = name === 'galleryPaginationRestore'
-        ? [...photos, ...photos.map(photo => ({ ...photo, id: photo.id + 80 }))] : photos;
+        ? [...photos, ...photos.map(photo => ({ ...photo, id: photo.id + 80 }))] : name === 'folderSearch' ? photos.map(photo => photo.id === 102
+          ? { ...photo, type: 'video', url: '/api/image/folder-video.mov', thumbUrl: null } : photo) : photos;
       const testAlbum = { ...album, images: testPhotos, count: testPhotos.length };
+      if (name === 'desktopAlbumEdit') await context.addInitScript(() => localStorage.setItem('mamage-folder-style:v1:7', 'classic'));
+      if (editingMetadata) Object.assign(testAlbum, {
+        projectName: album.name, eventDate: '2026-01-01', tags: ['跨年'], description: '保留活动说明',
+      });
       const testAlbums = name === 'paginationRestore'
         ? Array.from({ length: 26 }, (_, i) => ({ ...album, id: i + 1, name: `Album ${i + 1}`, eventDate: `2026-10-${String(i + 1).padStart(2, '0')}` }))
         : [testAlbum];
       const testGroups = groups.map(group => group.id === 'events' ? { ...group, projectIds: testAlbums.map(item => item.id) } : group);
+      let sentAlbumAttempts = 0, searchAttempts = 0, nextPageAttempts = 0, scopeRevoked = false;
+      const sharedSummary = {id:7, folderId:'campus', albumName:'活动系列', albumCount:37, photoCount:987,
+        coverUrls:['/api/image/first.jpg','/api/image/second.jpg'], mode:'read', originLabel:'来源部门'};
+      if (name === 'largeFolderRender') {
+        testGroups.push(...Array.from({ length: 400 }, (_, index) => ({
+          id: 'bench-f-' + index, name: '目录 ' + index, parentId: null, projectIds: [], kind: 'manual',
+        })));
+        await context.addInitScript(() => {
+          window.fixtureFolderScans = 0;
+          const find = Array.prototype.find;
+          Array.prototype.find = function (...args) {
+            if (this.length >= 400 && this[0]?.kind === 'manual') window.fixtureFolderScans++;
+            return find.apply(this, args);
+          };
+        });
+      }
+      if (name === 'rootAlbumSelection') {
+        for (let id = 2; id <= 27; id++) testAlbums.push({...testAlbum,id,name:'顶层活动 '+id,groups:[],isShared:id===2});
+      }
+      if (name === 'smartFolderLayouts') {
+        Object.assign(testAlbum, {year:'2026',name:'开学活动'});
+        testAlbums.push({...testAlbum, id:2, name:'毕业活动'}, {...testAlbum, id:3, name:'往届活动', year:'2025'});
+        testGroups.find(group => group.id === 'events').projectIds = ['1', 1, '01'];
+        testGroups.push({id:'term', name:'今年重点活动', kind:'smart', rule:{year:'2026',text:'活动'}, projectIds:[]});
+      }
       await context.addInitScript(() => { try { localStorage.setItem('mamage_jwt_token', 'isolated-navigation-fixture'); } catch {} });
+      if (name === 'stationBatch' || name === 'stationMenuLegacy') {
+        await context.addInitScript(() => {
+          if (sessionStorage.getItem('station-initialized')) return;
+          sessionStorage.setItem('station-initialized','1');
+          const items = Array.from({ length: 101 }, (_, i) => ({ id: 101 + i, url: '/api/image/test.jpg' }));
+          items.push({id: 800, mediaType: 'video', url: '/api/image/video.mp4?clip=1&v=2'});
+          localStorage.setItem('photo-transfer-selection:7', JSON.stringify(items));
+          localStorage.setItem('photo-transfer-selection', JSON.stringify([{ id: 9000 }]));
+        });
+      }
       if (name === 'stationPhotoDrop' || name === 'stationPhotoMobile') {
         const station = photos.slice(0, 32).map(photo => ({ ...photo, projectTitle: album.title, tags: ['exchange'] }));
         station.splice(1, 0, { id: 800, mediaType: 'video', url: '/api/image/video.mp4' });
-        await context.addInitScript(items => localStorage.setItem('photo-transfer-selection', JSON.stringify(items)), station);
+        await context.addInitScript(items => localStorage.setItem('photo-transfer-selection:7', JSON.stringify(items)), station);
       }
+      if (['stationUnregisteredMedia', 'stationUnavailableStorage'].includes(name)) await context.addInitScript(() => {
+        localStorage.setItem('photo-transfer-selection:7', JSON.stringify([
+          { photo_id: '101', url: '/api/image/test.jpg' }, { url: '/api/image/link-only.jpg' },
+        ]));
+      });
       if (name === 'draftRecovery') await context.addInitScript(() => {
         const key = 'mamage.wechat.workflow.v1:7:1';
         if (!localStorage.getItem(key)) localStorage.setItem(key, JSON.stringify({ mode: 'ai', stage: 'content' }));
@@ -1006,18 +2507,22 @@ async function main() {
         localStorage.setItem('mamage.aiNewsWriter.draft.v2:7:1', JSON.stringify({ activeChannelKey: 'wechat_article',
           selectedChannels: ['wechat_article'], channelContent: { wechat_article: { title: '访谈样稿', markdownText } } }));
       });
-      if (['articlePreviewDisclosure', 'composerToolRail'].includes(name)) await context.addInitScript(() => {
+      if (['articlePreviewDisclosure', 'composerToolRail'].includes(name)) await context.addInitScript(testCase => {
         const styled = { title: '香山研学：在红叶与古建间上一堂行走的课', themeKey: 'minimal',
           meta: { wxName: '学院公众号', author: '通讯员', publishTime: '', coverBig: '/api/image/test.jpg?wide' },
           doc: [{ uid: 'header-image', kind: 'styled', type: 'imageCard', src: '/api/image/test.jpg?header', caption: '' },
             ...Array.from({ length: 12 }, (_, index) => ({ uid: `p${index}`, kind: 'para',
               html: '秋日的香山，红叶漫山，古建静立。一群年轻人走进这座承载历史与自然双重记忆的公园，在行走中展开研学。' }))],
         };
+        if (testCase === 'composerToolRail') styled.doc.push({
+          uid: 'imported-photos', kind: 'raw',
+          html: '<section><img src="/api/image/test.jpg?imported"><span style="background-image:url(/api/image/test.jpg?background)">画册</span></section>',
+        });
         localStorage.setItem('mamage.wechat.workflow.v1:7:1', JSON.stringify({ mode: 'ai', stage: 'styled', styled }));
-        localStorage.setItem('photo-transfer-selection', JSON.stringify([
+        localStorage.setItem('photo-transfer-selection:7', JSON.stringify([
           { id: 801, url: '/api/image/test.jpg?replacement', description: '中转站封面' },
         ]));
-      });
+      }, name);
       await context.route('**/*', route => {
         const req = route.request(), url = new URL(req.url()), p = url.pathname;
         if (p.startsWith('/api/image/')) return route.fulfill({ contentType: 'image/jpeg', body: image });
@@ -1025,6 +2530,27 @@ async function main() {
           return route.fulfill({ contentType: 'image/jpeg', body: image });
         }
         if (p.startsWith('/api/')) {
+          if (editingMetadata && p === '/api/projects/1/update' && req.method() === 'POST') {
+            Object.assign(testAlbum, req.postDataJSON());
+            return route.fulfill({json: testAlbum});
+          }
+          if (name === 'pinnedSort' && p === '/api/album-desktop/state' && req.method() === 'PUT') {
+            const { preferences, userRevision } = req.postDataJSON();
+            assert.equal(preferences.pins[1], 'album:9999', 'Reordering visible pins preserves the unavailable entry');
+            return route.fulfill({ json: { userRevision: userRevision + 1, workspaceRevision: 1 } });
+          }
+          if (name === 'stationUnregisteredMedia' && p === '/api/share' && req.method() === 'POST') {
+            stationShares++;
+            const valid = JSON.stringify(req.postDataJSON().photoIds) === '[101]';
+            return route.fulfill({ status: valid ? 200 : 400, json: { code: 'registered-only' } });
+          }
+          if (['stationBatch', 'stationMenuLegacy'].includes(name) && p === '/api/share' && req.method() === 'POST') {
+            const payload = req.postDataJSON();
+            const expected = name === 'stationMenuLegacy' ? null : 365 * 86400;
+            if (payload.shareType !== 'collection' || payload.photoIds.length !== 102 || payload.expiresInSeconds !== expected) return route.fulfill({ status: 400 });
+            stationShares++;
+            return route.fulfill({ json: { code: 'station-fixture' } });
+          }
           if (name === 'composerToolRail' && p === '/api/wechat-preview' && req.method() === 'POST') {
             previewRequests++;
             const data = req.postDataJSON();
@@ -1036,13 +2562,30 @@ async function main() {
             return route.fulfill({ status: 204 });
           }
           if (req.method() !== 'GET') { writes.push(p); return route.abort(); }
-          if (p === '/api/photos/search' && name === 'albumSearchFailure') {
-            return route.fulfill({ status: 503, contentType: 'text/plain', body: 'Fixture search unavailable' });
+          if (p === '/api/photos/search' && name === 'strictSearchQuery') {
+            const related = url.searchParams.get('related') === '1';
+            return route.fulfill({json:{list:related ? testPhotos.slice(0,1) : [], total: related ? 1 : 0,
+              hasMore:false, search:{matchType:related ? 'related' : 'strict', relatedAvailable:!related}}});
+          }
+          if (p === '/api/photos/search' && name === 'searchPageRecovery') {
+            const pageNo = Number(url.searchParams.get('page'));
+            if (pageNo === 3) { scopeRevoked = true; return route.fulfill({status:403,json:{error:'scope changed'}}); }
+            if (pageNo === 2 && !nextPageAttempts++) {
+              const frames = [{type:'results',data:{list:[testPhotos[1]],total:4,hasMore:true}},{type:'error'}];
+              return route.fulfill({contentType:'application/x-ndjson',body:frames.map(frame => JSON.stringify(frame)).join('\n')+'\n'});
+            }
+            const item = testPhotos[pageNo === 2 ? 2 : scopeRevoked ? 3 : 0];
+            return route.fulfill({json:{list:[item],total:scopeRevoked ? 1 : 4,hasMore:!scopeRevoked,search:{}}});
+          }
+          if (p === '/api/photos/search' && ['albumSearchFailure','globalSearchFailure'].includes(name)) {
+            assert.equal(url.searchParams.get('q'), 'speaker');
+            if (!searchAttempts++) return route.fulfill({status:503, contentType:'text/html', body:'<h1>fixture-proxy unavailable</h1>'});
           }
           let data = {};
           if (p === '/api/users/me') data = { id: 7, name: 'Test User', role: 'admin', activeUnitId: 1, metadataEditScope: 'own',
-            permissions: ['projects.view', 'projects.create', 'photos.view', 'photos.edit', 'ai.generate'] };
-          else if (p === '/api/workspaces') data = { enabled: true, activeUnitId: 1, units: [{ id: 1, name: 'Test Workspace', role: 'manager' }] };
+            permissions: ['projects.view', 'projects.create', 'photos.view', 'photos.edit', 'ai.generate', ...(editingMetadata ? ['projects.update'] : []), ...(name === 'stationBatch' ? ['upload.photo'] : [])] };
+          else if (p === '/api/workspaces') data = name === 'stationMenuLegacy' ? { enabled: false }
+            : { enabled: true, activeUnitId: 1, units: [{ id: 1, name: 'Test Workspace', role: 'manager' }] };
           else if (['independentBrandLayout', 'templateCarousel'].includes(name)
             && ['/api/wechat-style/monitor-templates', '/api/wechat-style/blocks'].includes(p)) data = layoutLibrary;
           else if (name === 'draftRecovery' && p === '/api/wechat-compositions') data = { items: [
@@ -1063,19 +2606,28 @@ async function main() {
               result: ready ? { title: '从线上找回的稿件', photos: [{ id: 101, url: null }], markdown: '# 从线上找回的稿件\n\n正文。\n\n![活动](PHOTO:101)' } : null }],
               ...(recovering ? { recovery: { form: { sourceMaterial: '原始活动材料' }, selectedPhotoIds: ready ? [101] : [] } } : {}) };
           }
-          else if (p === '/api/album-desktop') data = { albums: testAlbums, groups: testGroups, sharedAlbums: [], sharedFolders: [],
-            preferences: { pins: [], recentItems: [], colors: {} }, scope: { userId: 7, unitId: 1 },
+          else if (name === 'sentFolderSummary' && p === '/api/internal-shares/sent') {
+            if (!sentAlbumAttempts++) return route.fulfill({status:500,json:{message:'Fixture unavailable'}});
+            data = [{id:12,projectId:1,albumName:'源相册',mode:'copy',copyStatus:'ready',targetUnitName:'接收小组'}];
+          }
+          else if (p === '/api/folder-shares/sent') data = name === 'sentFolderSummary' ? [sharedSummary] : [];
+          else if (p === '/api/internal-shares/sent') data = [];
+          else if (p === '/api/album-desktop') data = { albums: testAlbums, groups: testGroups, sharedAlbums: [], sharedFolders: name === 'sentFolderSummary' ? [sharedSummary] : [],
+            preferences: { pins: name === 'pinnedSort' ? ['album:1', 'album:9999', 'group:campus'] : name === 'smartFolderLayouts' ? ['group:term'] : name === 'sentFolderSummary' ? ['shared-folder:7'] : name === 'rootAlbumSelection' ? ['album:2'] : [], sharedRootAlbums:name === 'rootAlbumSelection' ? [2] : [], recentItems: [], colors: {} }, scope: { userId: 7, unitId: 1 },
             workspaceRevision: 1, userRevision: 1, canOrganize: true, canDeleteFolders: true };
           else if (p === '/api/projects/list') data = { list: [album], total: 1, hasMore: false };
           else if (p === '/api/projects/1') data = testAlbum;
           else if (p === '/api/folder-shares/5') data = { share: { id: 5, folderId: 'campus', originLabel: 'Another Workspace', mode: 'readonly' }, groups, albums: [album] };
           else if (p.startsWith('/api/share/')) data = p.endsWith('/folder-test') && !url.searchParams.has('projectId')
-            ? { title: 'Campus Folder', folder: { share: { folderId: 'campus', originLabel: 'Test Workspace', mode: 'readonly' }, groups, albums: [album] } }
+            ? { title: 'Campus Folder', folder: { public: true, share: { folderId: 'campus', originLabel: 'Test Workspace', mode: 'readonly' }, groups, albums: [album] } }
             : { projectId: 1, title: 'Campus Album', photos, total: photos.length, hasMore: false };
           else if (p === '/api/photos/search' || p === '/api/photos') data = { list: testPhotos, total: testPhotos.length, hasMore: false,
             search: { scope: { type: url.searchParams.has('folderId') ? 'folder' : 'project', id: url.searchParams.get('folderId') || '1' } } };
           else if (p === '/api/photos/101') data = photos[0];
           return route.fulfill({ json: data });
+        }
+        if (name === 'stationLanTabs' && url.origin === 'http://mamage-intranet.test') {
+          return route.fetch({url:base + p + url.search}).then(response=>route.fulfill({response}));
         }
         return url.origin === base ? route.continue() : route.abort();
       });
@@ -1085,6 +2637,7 @@ async function main() {
         await check(page);
         assert.deepEqual(errors, []);
         assert.deepEqual(writes, []);
+        if (['stationBatch', 'stationMenuLegacy', 'stationUnregisteredMedia'].includes(name)) assert.equal(stationShares, 1);
         if (name === 'composerToolRail') assert.equal(previewRequests, 1);
         if (name === 'draftRecovery') assert.deepEqual([...discardedDrafts], [503, 502, 501]);
         results.push({ name, passed: true });

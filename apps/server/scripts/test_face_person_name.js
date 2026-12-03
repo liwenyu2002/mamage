@@ -31,10 +31,15 @@ async function query(sql, params = []) {
   if (statement.includes('FROM face_search_grants')) return [[{college_wide:1,can_manage:1}]];
   if (statement.startsWith('INSERT INTO organization_access_audit')) return [{}];
   if (statement.startsWith('SELECT id FROM organization_units')) return [[]];
+  if (statement.includes('SELECT id, role, organization_id FROM users')) return [[{ id: Number(params[0]), organization_id: 1, role: 'admin' }]];
   if (statement.includes('SELECT role FROM users')) return [[{ role: 'admin' }]];
   if (statement.includes('SELECT organization_id FROM users')) return [[{ organization_id: 1 }]];
   if (statement.startsWith('SELECT active_unit_id, view_organization_photos FROM users')) return [[{ active_unit_id: null, view_organization_photos: 1 }]];
   if (statement.includes('role_permissions')) return [[{ 1: 1 }]];
+  if (statement.includes('FROM face_persons p WHERE p.name = ?')) {
+    return [people.filter(row => row.name === params[0] && row.organization_id === params[1])
+      .map(row => ({...row, employeeNo:row.employee_no, hasFaces:activeCount(row.id) > 0}))];
+  }
   if (/^SELECT id(?:, employee_no AS employeeNo, department)? FROM face_persons WHERE name = \?/.test(statement)) {
     const duplicate = statement.includes('id <> ?');
     const org = params[duplicate ? 2 : 1];
@@ -61,10 +66,10 @@ async function query(sql, params = []) {
   }
   if (statement.includes('FROM face_persons WHERE id = ?')) {
     return [people.filter((person) => person.id === params[0] && person.organization_id === params[1])
-      .map((person) => ({ ...person, organizationId: person.organization_id, personNo: person.id }))];
+      .map((person) => ({ ...person, employeeNo: person.employee_no, organizationId: person.organization_id, personNo: person.id }))];
   }
-  if (statement.startsWith('SELECT * FROM photo_faces WHERE person_id = ?')) {
-    return [faces.filter((face) => face.person_id === params[0] && face.organization_id === params[1] && isUsableFaceResult(face))];
+  if (statement.includes('WHERE pf.person_id = ?') && statement.includes('FOR UPDATE')) {
+    return [faces.filter((face) => face.person_id === params[0] && face.organization_id === params[1] && params.at(-1).includes(face.id) && isUsableFaceResult(face))];
   }
   if (statement.startsWith('SELECT * FROM photo_faces WHERE id = ?')) {
     return [faces.filter((face) => face.id === params[0] && face.organization_id === params[1] && isUsableFaceResult(face)).map((face) => ({ ...face }))];
@@ -122,6 +127,14 @@ async function main() {
     const conflict = await call('PATCH', '/persons/10', { personName: '已有有效人物', employeeNo: 'sample-40' });
     assert.equal(conflict.status, 409);
     assert.match(conflict.body.message, /姓名|人物/);
+    const badAlias = await call('PATCH', '/persons/10', {alias: '长'.repeat(256)});
+    assert.equal(badAlias.status, 400);
+    assert.match(badAlias.body.error, /255/);
+    assert.equal((await call('PATCH', '/persons/10', {profile: '{bad json'})).status, 400);
+    Object.assign(people.find(p => p.id === 10), {name:'已有有效人物', employee_no:'sample-10', department:'院办'});
+    assert.equal((await call('PATCH', '/persons/10', {employeeNo:'sample-40'})).status, 409);
+    assert.equal(people.find(p => p.id === 10).employee_no, 'sample-10');
+    Object.assign(people.find(p => p.id === 10), {name:'空档案姓名'});
     const search = await call('GET', `/persons?q=${encodeURIComponent('已有有效人物')}`);
     assert.deepEqual(search.body.list.map((person) => person.personId), ['40']);
     assert.equal(String(conflict.body.existingPersonId), '40');
@@ -144,6 +157,20 @@ async function main() {
     assert.equal(people.find((person) => person.id === 20).name, '空档案姓名', 'retain old profile and audit history');
     assert.equal(faces.find((face) => face.id === 301).status, 'legacy_blocked');
     assert.equal(feedback.length, 1);
+    const second = { id: 70, organization_id: 1, name: '空档案姓名', employee_no:'sample-70', department:'体育部' };
+    people.push(second);
+    faces.push({id:701,person_id:70,organization_id:1,photo_id:7,status:'confirmed'});
+    const before = JSON.stringify(faces);
+    const ambiguous = await call('POST', '/faces/label', {faceId:101, personName:'空档案姓名'});
+    assert.equal(ambiguous.status, 409);
+    assert.equal(ambiguous.body.error, 'AMBIGUOUS_PERSON_NAME');
+    assert.deepEqual(ambiguous.body.candidates.map(person => person.personId).sort(), ['10','70']);
+    assert.equal(JSON.stringify(faces), before);
+    assert.equal(feedback.length, 1);
+    const resolved = await call('POST', '/faces/label', {faceId:101, personId:70});
+    assert.equal(resolved.status, 200);
+    assert.equal(faces.find(f => f.id === 101).person_id, 70);
+    assert.equal(feedback.length, 2);
     console.log('face person names: empty/inactive reuse, active conflict/search, scope, split guard and label lookup passed');
   } finally {
     await new Promise((resolve) => server.close(resolve));

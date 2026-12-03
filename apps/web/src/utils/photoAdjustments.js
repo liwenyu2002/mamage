@@ -22,14 +22,15 @@ export function loadTonePixels(src, options = {}) {
   const maxSize = Math.max(320, Math.min(4096, Number(options.maxSize || 1280)));
   const fullResolution = options.fullResolution === true;
   const key = JSON.stringify([src, maxSize, fullResolution, options.token || '']);
-  if (sources.has(key)) return sources.get(key);
+  const cacheable = !fullResolution && !options.signal;
+  if (cacheable && sources.has(key)) return sources.get(key);
   const promise = (async () => {
     let objectUrl = '';
     try {
       let imageSrc = src;
       let sourceWidth = 0, sourceHeight = 0;
       if (options.authenticated) {
-        const response = await fetch(src, { headers: options.token ? { Authorization: `Bearer ${options.token}` } : {}, credentials: 'same-origin' });
+        const response = await fetch(src, { headers: options.token ? { Authorization: `Bearer ${options.token}` } : {}, credentials: 'same-origin', signal: options.signal });
         if (!response.ok) throw new Error(response.status === 401 || response.status === 403 ? '无权读取照片像素' : '无法读取照片像素');
         if (src.includes('variant=working') && response.headers.get('X-MaMage-Tone-Engine') !== 'mamage-tone-v3-srgb') throw new Error('当前服务器尚不支持新版调色');
         sourceWidth = Number(response.headers.get('X-MaMage-Source-Width'));
@@ -40,6 +41,7 @@ export function loadTonePixels(src, options = {}) {
       if (!/^(blob:|data:)/.test(imageSrc)) img.crossOrigin = 'anonymous';
       img.src = imageSrc;
       await img.decode();
+      options.signal?.throwIfAborted?.();
       const naturalWidth = sourceWidth || img.naturalWidth, naturalHeight = sourceHeight || img.naturalHeight;
       if (fullResolution && (img.naturalWidth !== naturalWidth || img.naturalHeight !== naturalHeight)) {
         throw new Error('未取得完整分辨率原图，请重新打开编辑');
@@ -57,7 +59,7 @@ export function loadTonePixels(src, options = {}) {
     } finally { if (objectUrl) URL.revokeObjectURL(objectUrl); }
   })().catch(error => { if (sources.get(key) === promise) sources.delete(key); throw error; });
   // The editor transfers full-resolution pixels to its worker, detaching them.
-  if (!fullResolution) {
+  if (cacheable) {
     if (sources.size >= 4) sources.delete(sources.keys().next().value);
     sources.set(key, promise);
   }

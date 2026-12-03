@@ -7,10 +7,13 @@ function qualityFilterSql(label, alias = 'p') {
   if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(alias)) throw new Error('INVALID_SQL_ALIAS');
   const tags = `COALESCE(CAST(${alias}.tags AS CHAR), '[]')`;
   const has = (values) => '(' + values.map(value => `${tags} LIKE '%"${value}"%'`).join(' OR ') + ')';
-  // Stored labels include fatal defects that cannot be inferred from the score.
+  // Current runs carry a tier next to the score. Older runs may only have a defect
+  // tag. The unprefixed “推荐” is also the editor's pick and cannot identify an AI tier.
+  const tier = `${alias}.ai_quality ->> '$.tier'`;
   return `(CASE
+    WHEN ${tier} IN ('recommended', 'medium', 'rejected') THEN ${tier}
     WHEN ${has(['AI rejected', '不推荐'])} THEN 'rejected'
-    WHEN ${has(['AI recommended', '推荐'])} THEN 'recommended'
+    WHEN ${has(['AI recommended'])} THEN 'recommended'
     WHEN ${has(['AI medium', '中等'])} THEN 'medium'
     WHEN ${alias}.ai_score IS NULL THEN NULL
     WHEN ${alias}.ai_score <= ${REJECT_MAX} THEN 'rejected'

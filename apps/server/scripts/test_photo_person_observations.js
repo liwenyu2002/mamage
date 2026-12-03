@@ -104,6 +104,10 @@ test('storage writes only observations; presentation resolves the current person
     assert.equal(result.personId, 88);
     assert.equal(result.personName, '修正后的姓名');
     assert.equal(result.clothing.upper, '绿色衬衫');
+    const waiting = {...face, personId:null, personName:null, status:'suspect', clusterDecision:'manual_separation_conflict'};
+    assert.equal(profiles.presentPeople([waiting], new Map())[0].reviewReason, '得分接近的候选人物曾被人工分开');
+    assert.equal(profiles.presentPeople([{...waiting, clusterDecision:'old_unknown_code'}], new Map())[0].reviewReason, null);
+    assert.equal(profiles.presentPeople([{...waiting, personId:88}], new Map())[0].reviewReason, null);
     assert.equal((await profiles.readObservations([{ ...face, x: 0.3 }], db)).size, 0);
     await profiles.saveObservation(face, { ...observation, binding: 'uncertain' }, db);
     const uncertain = profiles.presentPeople([face], await profiles.readObservations([face], db))[0];

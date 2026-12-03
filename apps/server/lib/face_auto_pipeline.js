@@ -1,9 +1,11 @@
+const { envNum, envBool } = require('./face_settings');
 const { pool } = require('../db');
+const { lockPhotoLocation, countUsablePhotoFaces } = require('./queries/faces');
 const { detectFacesForPhoto } = require('./face_detector');
 const { getOrgFaceClusterConfig, clampThreshold, DEFAULT_MATCH_THRESHOLD } = require('./face_cluster_config');
 const { CURRENT_FACE_REVISION, usableFaceSql, isUsableFaceResult } = require('./face_result_policy');
 const {
-  hasProtectedFaces, loadFeedbackMemory, attachFeedbackReferences, normalize: normalizeVector, cosine,
+  hasProtectedFaces, loadFeedbackMemory, attachFeedbackReferences, parseStoredJson, normalize: normalizeVector, cosine,
 } = require('./face_feedback');
 const { buildIdentityProfiles, scoreIdentityProfile: profileMatchEvidence, classifyIdentityMatch,
   matchMargin: configuredMatchMargin, sameEmbeddingSpace } = require('./face_matching');
@@ -46,12 +48,12 @@ async function loadBurstSiblingFaces(conn, photoId, projectId, space) {
       [proj]
     );
     const self = (embRows || []).find((r) => Number(r.photoId) === Number(photoId));
-    const selfVec = self ? normalizeVector(parseJsonMaybe(self.embedding)) : null;
+    const selfVec = self ? normalizeVector(parseStoredJson(self.embedding)) : null;
     if (!selfVec) return [];
     const sibCos = new Map();
     for (const r of embRows) {
       if (Number(r.photoId) === Number(photoId)) continue;
-      const v = normalizeVector(parseJsonMaybe(r.embedding));
+      const v = normalizeVector(parseStoredJson(r.embedding));
       if (!v || v.length !== selfVec.length) continue;
       const c = cosine(selfVec, v);
       if (Number.isFinite(c) && c >= BURST_IMG_COS) sibCos.set(Number(r.photoId), c);
@@ -69,7 +71,7 @@ async function loadBurstSiblingFaces(conn, photoId, projectId, space) {
     for (const r of faceRows || []) {
       if (!isUsableFaceResult(r)) continue;
       if (!sameEmbeddingSpace(r, space)) continue;
-      const vec = normalizeVector(parseJsonMaybe(r.ne) || parseJsonMaybe(r.e));
+      const vec = normalizeVector(parseStoredJson(r.ne)) || normalizeVector(parseStoredJson(r.e));
       const c = bboxCenterRatio(r.bbox_x, r.bbox_y, r.bbox_w, r.bbox_h, r.image_width, r.image_height);
       if (!vec || !c) continue;
       out.push({ personId: Number(r.personId), vec, cx: c.cx, cy: c.cy, imgCos: sibCos.get(Number(r.photoId)) || 0 });
@@ -97,51 +99,10 @@ function findBurstPriorMatch(faceVec, faceCenter, siblings, excluded) {
   return best;
 }
 
-function envBool(name, fallback) {
-  const raw = process.env[name];
-  if (raw === undefined || raw === null || String(raw).trim() === '') return fallback;
-  const s = String(raw).trim().toLowerCase();
-  return s === '1' || s === 'true' || s === 'yes' || s === 'y';
-}
-
-function envNum(name, fallback) {
-  const raw = process.env[name];
-  if (raw === undefined || raw === null || String(raw).trim() === '') return fallback;
-  const n = Number(raw);
-  return Number.isFinite(n) ? n : fallback;
-}
-
-function envInt(name, fallback) {
-  const raw = process.env[name];
-  if (raw === undefined || raw === null || String(raw).trim() === '') return fallback;
-  const n = Number(raw);
-  return Number.isFinite(n) ? Math.floor(n) : fallback;
-}
-
 function toNum(v) {
   if (v == null || v === '') return null;
   const n = Number(v);
   return Number.isFinite(n) ? n : null;
-}
-
-function parseJsonMaybe(v) {
-  if (v === null || v === undefined) return null;
-  if (Array.isArray(v)) return v;
-  if (Buffer.isBuffer(v)) {
-    try {
-      return JSON.parse(v.toString('utf8'));
-    } catch (e) {
-      return null;
-    }
-  }
-  if (typeof v === 'string') {
-    try {
-      return JSON.parse(v);
-    } catch (e) {
-      return null;
-    }
-  }
-  return null;
 }
 
 async function getPhotoById(photoId) {
@@ -176,7 +137,8 @@ function normalizeDetectedFaces(detected) {
     const normalizedEmbedding = Array.isArray(face.normalizedEmbedding)
       ? face.normalizedEmbedding
       : (Array.isArray(face.normalized_embedding) ? face.normalized_embedding : null);
-    const vec = normalizeVector(normalizedEmbedding) || normalizeVector(embedding);
+    const rawVector = normalizeVector(embedding);
+    const vec = normalizeVector(normalizedEmbedding) || rawVector;
 
     out.push({
       faceNo: faceNoRaw && faceNoRaw > 0 ? Math.floor(faceNoRaw) : seq,
@@ -189,7 +151,7 @@ function normalizeDetectedFaces(detected) {
       imageHeight: toNum(face.imageHeight ?? face.image_height ?? null),
       detectionScore: toNum(face.score ?? face.confidence ?? null),
       qualityScore: toNum(face.qualityScore ?? face.quality_score ?? null),
-      embedding: normalizeVector(embedding) ? embedding : null,
+      embedding: rawVector ? embedding : null,
       normalizedEmbedding: vec,
       normalizedVector: vec,
       modelName: face.modelName || face.model || ((detected && detected.meta && detected.meta.modelName) || 'face-detector'),
@@ -211,7 +173,7 @@ async function createAutoPerson(conn, organizationId, createdBy) {
   const nextNo = ((seqRows && seqRows[0] && Number(seqRows[0].maxNo)) || 0) + 1;
   const note = 'auto-cluster';
   const [ins] = await conn.query(
-    'INSERT INTO face_persons (organization_id, person_no, name, note, created_by) VALUES (?, ?, ?, ?, ?)',
+    "INSERT INTO face_persons (organization_id, person_no, name, note, created_by, source) VALUES (?, ?, ?, ?, ?, 'auto')",
     [organizationId, nextNo, null, note, createdBy || null]
   );
   return {
@@ -349,6 +311,7 @@ async function detectAndClusterPhoto({
   force = true,
   organizationIdOverride = null,
   matchThresholdOverride = null,
+  expectedProjectId = null,
 } = {}) {
   const pid = Number(photoId);
   if (!Number.isFinite(pid) || pid <= 0) {
@@ -373,8 +336,7 @@ async function detectAndClusterPhoto({
   }
 
   if (!force) {
-    const [existRows] = await pool.query(`SELECT COUNT(*) AS c FROM photo_faces WHERE photo_id = ? AND ${usableFaceSql()} LIMIT 1`, [pid]);
-    const c = existRows && existRows[0] ? Number(existRows[0].c) || 0 : 0;
+    const c = await countUsablePhotoFaces(pool, pid);
     if (c > 0) {
       return { ok: true, skipped: true, reason: 'already_has_faces', photoId: pid, existingFaces: c };
     }
@@ -395,8 +357,8 @@ async function detectAndClusterPhoto({
     thresholdSource = 'default';
   }
   const autoCreatePerson = envBool('FACE_CLUSTER_AUTO_CREATE_PERSON', DEFAULT_AUTO_CREATE_PERSON);
-  const profileVecsPerPerson = envInt('FACE_CLUSTER_PROFILE_VECS_PER_PERSON', DEFAULT_PROFILE_VECS_PER_PERSON);
-  const candidateTopK = Math.max(1, Math.min(20, envInt('FACE_CLUSTER_TOPK', DEFAULT_CANDIDATE_TOPK)));
+  const profileVecsPerPerson = Math.floor(envNum('FACE_CLUSTER_PROFILE_VECS_PER_PERSON', DEFAULT_PROFILE_VECS_PER_PERSON));
+  const candidateTopK = Math.max(1, Math.min(20, Math.floor(envNum('FACE_CLUSTER_TOPK', DEFAULT_CANDIDATE_TOPK))));
   const enforceUniquePersonPerPhoto = envBool(
     'FACE_CLUSTER_UNIQUE_PERSON_PER_PHOTO',
     DEFAULT_ENFORCE_UNIQUE_PERSON_PER_PHOTO
@@ -415,6 +377,20 @@ async function detectAndClusterPhoto({
   try {
     await conn.beginTransaction();
 
+    const current = await lockPhotoLocation(conn, pid);
+    if (!current || Number(current.organizationId) !== Number(photo.organizationId)
+      || (current.organizationId != null && Number(current.organizationId) !== organizationId)
+      || (expectedProjectId != null && Number(current.projectId) !== Number(expectedProjectId))) {
+      await conn.rollback();
+      return { ok: false, skipped: true, reason: current ? 'photo_scope_changed' : 'photo_not_found', photoId: pid };
+    }
+    if (!force) {
+      const existingFaces = await countUsablePhotoFaces(conn, pid, { lock: true });
+      if (existingFaces) {
+        await conn.rollback();
+        return { ok: true, skipped: true, reason: 'already_has_faces', photoId: pid, existingFaces };
+      }
+    }
     await conn.query('DELETE FROM photo_faces WHERE photo_id = ?', [pid]);
     // Recheck after DELETE obtains row locks: a correction may have committed during detection.
     if (await hasProtectedFaces(conn, pid, organizationId)) {
@@ -431,7 +407,7 @@ async function detectAndClusterPhoto({
         exceptPhotoId: pid, modelName: face.modelName, modelVersion: face.modelVersion ?? null,
       });
       const profileMap = attachFeedbackReferences(profiles, memory.references);
-      const burstSiblings = await loadBurstSiblingFaces(conn, pid, photo.projectId, face);
+      const burstSiblings = await loadBurstSiblingFaces(conn, pid, current.projectId, face);
       contexts.set(key, { profiles, profileMap, separations: memory.separations, burstSiblings });
     }
     const faceNoSet = new Set();
@@ -565,7 +541,7 @@ async function detectAndClusterPhoto({
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         [
           pid,
-          photo.projectId || null,
+          current.projectId || null,
           organizationId,
           personId,
           faceNo,

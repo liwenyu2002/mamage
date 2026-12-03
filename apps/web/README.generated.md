@@ -104,7 +104,6 @@ node server.js
 
 **调试提示**
 - 前端请求基址可通过在页面控制台设置 `window.__MAMAGE_API_BASE__ = 'http://localhost:3000'` 来覆盖（对部署环境或调试代理很有用）。
-- 为了检查项目详情页拿到的原始数据，`ProjectDetail.jsx` 暂时会把最后加载的项目数据暴露为 `window.__MAMAGE_LAST_PROJECT`（在浏览器控制台输入该变量可查看 `resolvedProject` 与解析后 `tags`）。
 - `localStorage` 中 JWT 使用键：`mamage_jwt_token`。
 
 **示例：创建项目（curl）**

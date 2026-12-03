@@ -64,10 +64,15 @@ async function main() {
         await page.getByLabel('相册名称', { exact: false }).fill('劳动实践与美育活动');
         await page.getByRole('button', { name: '补充信息', exact: true }).click();
         await page.getByLabel('相册描述', { exact: false }).fill('本地交互测试，不上传文件或创建线上相册。');
-        await page.getByLabel('相册标签', { exact: false }).fill('校园活动');
-        await page.getByLabel('相册标签', { exact: false }).press('Enter');
-        assert.equal(await page.locator('.album-tag').count(), 1);
+        const tagInput = page.getByLabel('相册标签', { exact: false });
+        await tagInput.fill('huo dong');
+        await tagInput.dispatchEvent('keydown', {key: 'Enter', isComposing: true, keyCode: 229});
+        assert.equal(await page.locator('.album-tag').count(), 0, 'IME candidate selection keeps the draft');
+        await tagInput.fill('校园活动，劳动；校园活动');
+        await tagInput.press('Enter');
+        assert.equal(await page.locator('.album-tag').count(), 2);
         await page.getByRole('button', { name: '删除标签 校园活动' }).click();
+        await page.getByRole('button', { name: '删除标签 劳动' }).click();
         assert.equal(await page.locator('.album-tag').count(), 0);
         await page.getByRole('button', { name: '选择活动日期' }).click();
         const calendar = page.locator('.album-form-calendar');
@@ -125,6 +130,7 @@ async function main() {
         assert(expanded.body.scrollTop > 0, 'Expanded form scrolls independently');
         await page.screenshot({ path: path.join(output, `expanded-${label}.png`) });
         assert.equal(await page.evaluate(() => window.scrollY), 0, 'Background page stays still');
+        await tagInput.fill('实践，校友');
         await page.getByRole('button', { name: '创建', exact: true }).click();
         assert.equal(await page.locator('#root').evaluate(el => !!el.inert), true, 'Page remains inert during exit');
         await page.locator('#root').evaluate(el => { window.backgroundClicks = 0; el.addEventListener('click', () => { window.backgroundClicks += 1; }); });
@@ -141,6 +147,8 @@ async function main() {
         await page.waitForTimeout(700);
         await checkLayout(page, size);
         assert.equal(await page.getByLabel('相册名称', { exact: false }).inputValue(), '劳动实践与美育活动', 'Edit receives latest created album');
+        assert.equal(await page.getByRole('button', {name: '删除标签 实践'}).count(), 1, 'Creating directly saves pending tags');
+        assert.equal(await page.getByRole('button', {name: '删除标签 校友'}).count(), 1);
         await page.screenshot({ path: path.join(output, `edit-${label}.png`) });
         await page.getByLabel('相册名称', { exact: false }).fill('本地编辑草稿');
         await page.getByRole('button', { name: '保存相册', exact: true }).click();

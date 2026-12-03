@@ -3,12 +3,12 @@ function positiveId(value) {
   return /^[1-9]\d*$/.test(text) && Number.isSafeInteger(Number(text)) ? text : null;
 }
 
-export function buildPhotoFocusUrl(projectId, photoId) {
+export function buildPhotoFocusUrl(projectId, photoId, { demo = false } = {}) {
   const project = positiveId(projectId), photo = positiveId(photoId);
   if (!project) return null;
   const query = new URLSearchParams({ projectId: project });
   if (photo) query.set('focusPhotoId', photo);
-  return '/?' + query.toString();
+  return (demo ? '/demo?' : '/?') + query.toString();
 }
 
 export function readPhotoFocusIntent(href) {

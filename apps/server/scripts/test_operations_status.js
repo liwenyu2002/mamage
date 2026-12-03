@@ -27,6 +27,19 @@ test('status reports bounded aggregates, caches concurrent reads and never retur
   now += 11000; await status.collect(); assert.equal(calls, 12);
 });
 
+test('the dashboard uses the same transcription configuration as the worker without revealing service credentials', async () => {
+  const pool = { query: async () => [[]] };
+  const service = { VIDEO_TRANSCRIPT_SERVICE_URL: 'http://asr.invalid', VIDEO_TRANSCRIPT_SERVICE_TOKEN: 'test'.repeat(12) };
+  for (const [environment, expected] of [[service, 'configured'], [{ ...service, VIDEO_TRANSCRIPT_ENABLED: '0' }, 'disabled'],
+    [{ ...service, VIDEO_TRANSCRIPT_SERVICE_TOKEN: '' }, 'unavailable'],
+    [{ VIDEO_TRANSCRIPT_ENABLED: '1', VIDEO_TRANSCRIPT_WHISPER_CLI: '/missing-transcript-test' }, 'unavailable']]) {
+    const status = await createOperationsStatus({ pool, system: async () => ({ disk: null }), environment }).collect();
+    assert.equal(status.integrations.transcriptionStatus, expected);
+    assert.equal(status.integrations.transcription, expected === 'configured');
+    assert.ok(!JSON.stringify(status).includes(service.VIDEO_TRANSCRIPT_SERVICE_TOKEN));
+  }
+});
+
 test('overdue backups alert without treating empty-result queries as search failures', () => {
   const status = { system: { disk: null }, analysis: { failed: 0 }, tasks: [], backup: null };
   assert.deepEqual(alertsFor(status).map(alert => alert.code), ['DISK_UNAVAILABLE', 'BACKUP_OVERDUE']);

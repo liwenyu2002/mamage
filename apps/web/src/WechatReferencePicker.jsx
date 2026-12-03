@@ -1,3 +1,4 @@
+import { workspaceHeaders } from './utils/workspaceHeaders.mjs';
 import React from 'react';
 import { Button, Input, Modal } from './ui';
 import { request } from './services/request';
@@ -9,7 +10,7 @@ export default function WechatReferencePicker({ workspaceId, selected, onChange 
   const [page, setPage] = React.useState(1), [items, setItems] = React.useState([]), [hasMore, setHasMore] = React.useState(false);
   const [checked, setChecked] = React.useState([]), [busy, setBusy] = React.useState(false), [error, setError] = React.useState('');
   const [loading, setLoading] = React.useState(false);
-  const headers = React.useMemo(() => ({ 'X-Mamage-Unit-Id': workspaceId ? String(workspaceId) : 'legacy' }), [workspaceId]);
+  const headers = React.useMemo(() => workspaceHeaders(workspaceId), [workspaceId]);
   React.useEffect(() => {
     if (!open) return undefined;
     const controller = new AbortController(); setError(''); setItems([]); setLoading(true);

@@ -4,7 +4,8 @@
 // - Otherwise fall back to the local mock implementation.
 
 const { OpenAI } = require('openai');
-const { completeSelectedPhotos } = require('../../lib/news_photo_coverage');
+const { markdownLines } = require('../../lib/editor_shared/markdownLines.mjs');
+const { completeSelectedPhotos, transformArticleImages, imageMarkup } = require('../../lib/news_photo_coverage');
 
 function mockGenerate(prompt) {
   const title = (prompt.split('\n')[0] || '新闻标题').slice(0, 80);
@@ -43,73 +44,50 @@ function tryParseJsonFromString(input) {
   return null;
 }
 
-function fixNestedMarkdown(md) {
-  if (!md) return md;
-  return md.replace(/!\[([^\]]*?)\]\(\s*([^\)]*?)\s*\)/g, (full, outerAlt, inner) => {
-    try {
-      const dec = decodeURIComponent(inner);
-      const candidate = dec.indexOf('![') >= 0 ? dec : inner;
-      const nested = candidate.match(/!\[([^\]]*?)\]\(\s*(https?:\/\/[^\s)]+)\s*\)/);
-      if (!nested) return full;
-      const url = nested[2];
-      const alt = outerAlt && outerAlt.trim() ? outerAlt.trim() : (nested[1] || '');
-      return `![${alt}](${url})`;
-    } catch (e) {
-      return full;
+function legacyPhotoDraft(content, hasSelection) {
+  const lines = markdownLines(content);
+  const metadata = lines.findIndex(({ literal, line }) => !literal && /^ImageCaptions:\s*$/i.test(line));
+  const body = (metadata < 0 ? lines : lines.slice(0, metadata)).map(entry => entry.line).join('\n');
+  const photoText = new Map(), photos = [], urls = [], seen = new Set();
+  const markdown = transformArticleImages(body, ({ url, alt, raw, start, end, topLevel }) => {
+    const id = /^PHOTO:(.+)$/.exec(url)?.[1];
+    if (id) {
+      const duplicate = seen.has(id);
+      seen.add(id);
+      const following = topLevel && start.column === 1 &&
+        /^[ \t]*\r?\n {0,3}图题[：:][ \t]*([^\s\r\n][^\r\n]*)/.exec(body.slice(end.offset));
+      const caption = following ? following[1].trim() : '';
+      if (!duplicate && caption) photoText.set(id, { alt, caption });
+      if (!hasSelection && !duplicate) photos.push({ id, alt, url: null, photographerId: null });
+      const value = duplicate && !hasSelection ? '' : raw;
+      return following ? { value, endOffset: end.offset + following[0].length } : value;
     }
+    if (hasSelection) return;
+    let nested;
+    if (/^(?:!?\[|(?:!|%21)?%5b)/i.test(url)) {
+      try { nested = /^!?\[([^\]]*)\]\((https?:\/\/.+)\)$/.exec(decodeURIComponent(url)); } catch { /* Original URL is preserved. */ }
+    }
+    if (nested) { url = nested[2]; alt = alt || nested[1]; }
+    if (/^https?:\/\//i.test(url)) urls.push({ alt, url, photographerId: null });
+    if (nested) return imageMarkup(alt, url.replace(/\(/g, '%28').replace(/\)/g, '%29'));
   });
-}
-
-function extractPhotosFromMarkdown(md) {
-  const photos = [];
-  const re = /!\[([^\]]*?)\]\(\s*(https?:\/\/[^\s)]+)\s*\)/g;
-  let m;
-  let id = 1;
-  while ((m = re.exec(md)) !== null) {
-    photos.push({ id: String(id++), url: m[2], alt: m[1] || '' });
+  let nextId = 1;
+  for (const photo of urls) {
+    while (seen.has(String(nextId))) nextId++;
+    photos.push({ ...photo, id: String(nextId++) });
   }
-  return photos;
+  return { markdown, photos, photoText };
 }
 
-function extractPlaceholdersFromMarkdown(md) {
-  const placeholders = [];
-  const re = /!\[(.*?)\]\(PHOTO:([^)]+)\)/g;
-  let m;
-  while ((m = re.exec(md)) !== null) {
-    placeholders.push({ id: String(m[2]), alt: (m[1] || '').trim() });
-  }
-  return placeholders;
-}
-
-function dedupePhotoPlaceholders(markdown) {
-  const lines = String(markdown || '').split(/\r?\n/);
-  const seen = new Set();
-  const out = [];
-
-  for (let i = 0; i < lines.length; i += 1) {
-    const line = lines[i];
-    const m = line.match(/!\[(.*?)\]\(PHOTO:([^)]+)\)/);
-    if (!m) {
-      out.push(line);
-      continue;
-    }
-
-    const id = String(m[2]);
-    const next = lines[i + 1] || '';
-    const captionLineMatch = next.match(/^\s*图题[:：]\s*(.+)$/);
-
-    if (seen.has(id)) {
-      if (captionLineMatch) i += 1;
-      continue;
-    }
-
-    seen.add(id);
-    out.push(line);
-    if (captionLineMatch) i += 1;
-  }
-
-  return out.join('\n').trim();
-}
+const PHOTO_WRITING_RULES = [
+  'Markdown 图片标签和 photos[].caption 填同一条可见图题，限20字。photos[].alt 供读屏使用；有材料支持的画面细节才填写。',
+  '人脸识别结果仅供编辑核对。仅在编辑明确核实了该照片中的人物时才可在图题或替代文本中署名，否则只描述画面。',
+];
+// Existing built-in news templates can still contain these retired instructions in stored jobs.
+const OBSOLETE_PHOTO_RULES = new Set([
+  '图题（alt）不超过 20 字，只描述画面，不包含具体事实信息。',
+  '已选图片信息中给出人物姓名（people/faceNames/personNames）时，图题必须优先包含对应人物姓名；没有人名时再写中性图题。',
+]);
 
 // Layer0 安全壳：代码常量，任何渠道模板/组织预设都不可覆盖（详见 matrix-contracts.md 第 3 节）。
 // 这三条是所有渠道共用的底线协议，channel_templates.prompt_fragments.systemRules 只在此基础上叠加渠道写法要求。
@@ -124,21 +102,17 @@ const LAYER0_SAFETY_LINES = [
   '7) 以具体事件和行动为主，导语突出新闻点；不写流水账，不强制拔高结尾。渠道模板要求的量化成效、计划等，仅在本次素材明确提供时使用。',
 ];
 
-// 现状（重构前）systemPrompt 的逐字冻结副本：generateFromPrompt 不传 options.channelTemplate 时
-// 必须完全走这条路径，保证旧调用方（POST /generate 默认路径）行为零变化。
-// 逐字节回归由 scripts/test_prompt_golden.js 锁定，改动这里必须先跑一遍 golden test。
+// 不指定渠道模板时使用这组规则。默认输出契约由 test_prompt_golden.js 校验。
 const LEGACY_SYSTEM_PROMPT = [
   '你是一个新闻稿生成助手。',
   '输出要求：',
   '1) 仅输出一个 JSON 对象，字段为 title、subtitle、markdown、photos。',
   '2) markdown 必须是完整新闻稿（标题+导语+正文），并且图片占位必须使用 ![图题](PHOTO:<id>)。',
   '3) 不允许在 markdown 中输出真实图片 URL（http/https）。',
-  '4) 图题（即 alt）不超过20字。',
-  '5) 如果图片信息里给出了人物名（people/faceNames/personNames），图题必须优先包含对应人物姓名。',
-  '6) 没有人名时再写中性图题。',
-  '7) photos 数组每项为 {id,url,alt,caption}，url 可为空。',
-  '8) 参考资料只可借鉴文风，不可直接引用其事实。',
-  '9) 不要输出解释、注释或代码块。',
+  ...PHOTO_WRITING_RULES,
+  '6) photos 数组每项为 {id,url,alt,caption}，url 可为空。',
+  '7) 参考资料只可借鉴文风，不可直接引用其事实。',
+  '8) 不要输出解释、注释或代码块。',
 ].join('\n');
 
 // 纯函数：不发起网络请求，供 generateFromPrompt 使用，也单独导出给 golden test 直接调用校验。
@@ -148,7 +122,7 @@ function buildSystemPrompt(options) {
 
   const fragments = channelTemplate.prompt_fragments;
   const systemRules = Array.isArray(fragments && fragments.systemRules) ? fragments.systemRules : [];
-  return [...LAYER0_SAFETY_LINES, ...systemRules].join('\n');
+  return [...LAYER0_SAFETY_LINES, ...systemRules.filter(rule => !OBSOLETE_PHOTO_RULES.has(rule)), ...PHOTO_WRITING_RULES].join('\n');
 }
 
 async function generateFromPrompt({ prompt, options }) {
@@ -227,18 +201,14 @@ async function generateFromPrompt({ prompt, options }) {
       throw new Error(`模型调用失败（${lastErr && lastErr.message ? lastErr.message : '重试次数耗尽'}），请稍后重试`);
     }
 
-    const selectedMap = (options && Array.isArray(options.selectedPhotos))
-      ? options.selectedPhotos.reduce((acc, p) => {
-        acc[String(p.id)] = p;
-        return acc;
-      }, {})
-      : {};
+    const hasSelection = Array.isArray(options?.selectedPhotos);
 
     let markdown = '';
     let parsedTitle = '';
     let parsedSubtitle = '';
     let extra = null;
     const placeholders = [];
+    let photoText = new Map();
 
     if (parsed && typeof parsed === 'object' && parsed.markdown && Array.isArray(parsed.photos)) {
       markdown = String(parsed.markdown || '');
@@ -249,59 +219,44 @@ async function generateFromPrompt({ prompt, options }) {
       if (parsed.extra && typeof parsed.extra === 'object' && !Array.isArray(parsed.extra)) {
         extra = parsed.extra;
       }
-      (parsed.photos || []).forEach((p) => {
-        const id = String(p.id || p.ID || '');
-        if (!id) return;
-        const selected = selectedMap[id] || {};
-        placeholders.push({
-          id,
-          url: p.url || selected.thumbUrl || null,
-          alt: p.alt || p.caption || '',
-          photographerId: p.photographerId || selected.photographerId || null
-        });
-      });
+      for (const photo of parsed.photos) {
+        const id = String(photo?.id ?? photo?.ID ?? '');
+        if (!id) continue;
+        const caption = typeof photo.caption === 'string' ? photo.caption.trim() : '';
+        const alt = typeof photo.alt === 'string' ? photo.alt.trim() : '';
+        if ((caption || alt) && !photoText.has(id)) photoText.set(id, { alt, caption });
+        if (!hasSelection) placeholders.push({ id, url: photo.url || null, alt: alt || caption, photographerId: photo.photographerId || null });
+      }
     } else {
-      let str = typeof content === 'string' ? content : String(content || '');
+      const str = typeof content === 'string' ? content : String(content || '');
       // 模型试图输出 JSON 但格式损坏（常见于超长截断）：报错而不是把生 JSON 当正文给用户
       if (str.trim().startsWith('{')) {
         throw new Error('模型输出格式异常（可能被截断），请重试或降低目标字数');
       }
-      str = str.replace(/\n?ImageCaptions:\n([\s\S]*?)$/i, '');
-      str = fixNestedMarkdown(str);
-      markdown = dedupePhotoPlaceholders(str);
-
-      const phs = extractPlaceholdersFromMarkdown(markdown);
-      phs.forEach((p) => {
-        const id = String(p.id);
-        const selected = selectedMap[id] || {};
-        placeholders.push({
-          id,
-          url: selected.thumbUrl || null,
-          alt: p.alt || '',
-          photographerId: selected.photographerId || null
-        });
-      });
-
-      const imgs = extractPhotosFromMarkdown(markdown);
-      imgs.forEach((img) => {
-        placeholders.push({
-          id: img.id,
-          url: img.url,
-          alt: img.alt,
-          photographerId: null
-        });
-      });
+      const draft = legacyPhotoDraft(str, hasSelection);
+      markdown = draft.markdown;
+      placeholders.push(...draft.photos);
+      photoText = draft.photoText;
     }
 
     if (!String(markdown || '').trim()) {
       throw new Error('模型未返回有效内容，请重试');
     }
 
-    if (Array.isArray(options?.selectedPhotos)) {
-      const completed = completeSelectedPhotos(markdown, options.selectedPhotos);
+    if (hasSelection) {
+      const completed = completeSelectedPhotos(markdown, options.selectedPhotos, photoText);
       markdown = completed.markdown;
       placeholders.splice(0, placeholders.length, ...completed.placeholders);
       extra = { ...extra, photoCoverage: completed.coverage };
+    } else if (photoText.size) {
+      markdown = transformArticleImages(markdown, ({ url, alt }) => {
+        const caption = photoText.get(/^PHOTO:(.+)$/.exec(url)?.[1])?.caption;
+        if (caption && caption !== alt) return imageMarkup(caption, url);
+      });
+      for (const photo of placeholders) {
+        const caption = photoText.get(photo.id)?.caption;
+        if (caption) photo.caption = caption;
+      }
     }
 
     // 优先采用模型认真生成的标题/副标题，缺失时才从正文首行硬算

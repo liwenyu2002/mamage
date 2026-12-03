@@ -1,15 +1,11 @@
+const { VIDEO_MEDIA_SQL } = require('./photos');
+
 // 视频工程（video_projects）与渲染任务（video_render_jobs）的 dao 层。
 // 只放 SQL；所有者/单位范围片段（scope.sql）由调用方传入，权限判定留在路由。
 async function listProjects(db, { userId, scope, limit = 100 }) {
   const [rows] = await db.query(
-    `SELECT * FROM video_projects WHERE user_id = ?${scope.sql} ORDER BY updated_at DESC LIMIT ?`,
+    `SELECT id, name, aspect_ratio, duration_seconds, version, created_at, updated_at FROM video_projects WHERE user_id = ?${scope.sql} ORDER BY updated_at DESC LIMIT ?`,
     [userId, ...scope.params, limit]);
-  return rows || [];
-}
-
-/** 渲染前的用户读取（权限判定仍在路由） */
-async function findRenderUser(db, userId) {
-  const [rows] = await db.query('SELECT id, role, organization_id FROM users WHERE id = ? LIMIT 1', [userId]);
   return rows || [];
 }
 
@@ -31,11 +27,12 @@ async function findOwnedProject(db, { id, userId, scope }) {
   return rows && rows.length ? rows[0] : null;
 }
 
-async function updateProject(db, { id, userId, scope, name, aspectRatio, project, durationSeconds }) {
+async function updateProject(db, { id, userId, scope, name, aspectRatio, project, durationSeconds, expectedVersion }) {
   const [result] = await db.query(
     `UPDATE video_projects SET name = ?, aspect_ratio = ?, project_json = ?, duration_seconds = ?, version = version + 1
-      WHERE id = ? AND user_id = ?${scope.sql}`,
-    [name, aspectRatio, JSON.stringify(project), durationSeconds, id, userId, ...scope.params]);
+      WHERE id = ? AND user_id = ?${scope.sql}${expectedVersion === undefined ? '' : ' AND version = ?'}`,
+    [name, aspectRatio, JSON.stringify(project), durationSeconds, id, userId, ...scope.params,
+      ...(expectedVersion === undefined ? [] : [expectedVersion])]);
   return Number(result && result.affectedRows) || 0;
 }
 
@@ -57,39 +54,62 @@ async function findRenderJob(db, id) {
   return rows && rows.length ? rows[0] : null;
 }
 
-async function findOwnedRenderJob(db, { id, userId }) {
-  const [rows] = await db.query('SELECT * FROM video_render_jobs WHERE id = ? AND user_id = ? LIMIT 1', [id, userId]);
-  return rows && rows.length ? rows[0] : null;
+const RENDER_PROJECT_JOIN = 'JOIN video_projects p ON p.id = j.project_id AND p.user_id = j.user_id';
+
+async function findOwnedRenderJob(db, { id, userId, scope }) {
+  const [rows] = await db.query(
+    `SELECT j.* FROM video_render_jobs j ${RENDER_PROJECT_JOIN} WHERE j.id = ? AND j.user_id = ?${scope.sql} LIMIT 1`,
+    [id, userId, ...scope.params]);
+  return rows[0] || null;
 }
 
-async function cancelRenderJob(db, { id, userId }) {
+async function cancelRenderJob(db, { id, userId, scope }) {
   const [result] = await db.query(
-    "UPDATE video_render_jobs SET status = 'canceled', stage = '已取消', finished_at = NOW() WHERE id = ? AND user_id = ? AND status IN ('queued','running')",
-    [id, userId]);
-  return Number(result && result.affectedRows) || 0;
+    `UPDATE video_render_jobs j ${RENDER_PROJECT_JOIN} SET j.status = 'canceled', j.stage = '已取消', j.finished_at = NOW()
+      WHERE j.id = ? AND j.user_id = ?${scope.sql} AND j.status IN ('queued','running')`,
+    [id, userId, ...scope.params]);
+  return Number(result.affectedRows);
 }
 
 /** 服务重启后把 running 任务打回 queued */
-async function requeueInterruptedRenders(db) {
+async function requeueInterruptedRenders(db, { cluster, lastId, active }) {
+  if (cluster) {
+    // A previous worker could acknowledge its task while leaving the render unfinished.
+    // Retain its original project snapshot and retry only when the render is still pending.
+    await db.query(`UPDATE runtime_tasks t JOIN video_render_jobs j
+      ON t.kind = 'video-render' AND t.dedupe_key = CAST(j.id AS BINARY)
+      SET t.status = 'queued', t.owner = NULL, t.available_at = 0, t.last_error = NULL
+      WHERE t.status = 'done' AND j.id <= ? AND j.status IN ('queued', 'running')`, [lastId]);
+    await db.query(`UPDATE video_render_jobs j JOIN runtime_tasks t
+      ON t.kind = 'video-render' AND t.dedupe_key = CAST(j.id AS BINARY)
+      SET j.status = 'failed', j.stage = '导出失败', j.error_text = '后台任务已结束，请重新导出', j.finished_at = NOW()
+      WHERE t.status = 'failed' AND j.id <= ? AND j.status IN ('queued', 'running')`, [lastId]);
+  }
   await db.query(
-    "UPDATE video_render_jobs SET status = 'queued', progress = 0, stage = '服务重启后重新排队', started_at = NULL WHERE status = 'running'");
+    `UPDATE video_render_jobs SET status = 'queued', progress = 0, stage = '服务重启后重新排队', started_at = NULL
+      WHERE status = 'running' AND id <= ?${active.length ? ' AND id NOT IN (?)' : ''}`,
+    active.length ? [lastId, active] : [lastId]);
 }
 
-async function listQueuedRenderJobs(db, limit = 100) {
+async function lastRenderJobId(db) {
+  const [rows] = await db.query('SELECT MAX(id) AS last_id FROM video_render_jobs');
+  return rows[0].last_id || 0;
+}
+
+async function listQueuedRenderJobs(db, { afterId, lastId, cluster, limit }) {
   const [rows] = await db.query(
-    `SELECT j.id AS job_id, j.user_id AS job_user_id, j.render_options, p.*
+    `SELECT j.id AS job_id, j.project_id, j.user_id AS job_user_id, j.render_options
        FROM video_render_jobs j
-       INNER JOIN video_projects p ON p.id = j.project_id AND p.user_id = j.user_id
-      WHERE j.status = 'queued'
-      ORDER BY j.created_at ASC
-      LIMIT ?`, [limit]);
-  return rows || [];
+      WHERE j.status = 'queued' AND j.id > ? AND j.id <= ?
+        ${cluster ? "AND NOT EXISTS (SELECT 1 FROM runtime_tasks t WHERE t.kind = 'video-render' AND t.dedupe_key = CAST(j.id AS BINARY))" : ''}
+      ORDER BY j.id LIMIT ?`, [afterId, lastId, limit]);
+  return rows;
 }
 
 module.exports = {
   listProjects, insertProject, findProjectById, findOwnedProject, updateProject, deleteProject,
   insertRenderJob, findRenderJob, findOwnedRenderJob, cancelRenderJob,
-  requeueInterruptedRenders, listQueuedRenderJobs,
+  requeueInterruptedRenders, lastRenderJobId, listQueuedRenderJobs,
 };
 
 // ---- 素材（video_editor_assets）----
@@ -155,11 +175,12 @@ async function claimRenderJob(db, jobId) {
 }
 
 async function updateRenderProgress(db, { jobId, progress, stage }) {
-  await db.query('UPDATE video_render_jobs SET progress = ?, stage = ? WHERE id = ?', [progress, stage, jobId]);
+  await db.query("UPDATE video_render_jobs SET progress = ?, stage = ? WHERE id = ? AND status = 'running'", [progress, stage, jobId]);
 }
 
 async function finishRenderUpload(db, jobId) {
-  await db.query("UPDATE video_render_jobs SET progress = 99, stage = '上传导出文件' WHERE id = ? AND status = 'running'", [jobId]);
+  const [result] = await db.query("UPDATE video_render_jobs SET progress = 99, stage = '上传导出文件' WHERE id = ? AND status = 'running'", [jobId]);
+  return Number(result.affectedRows);
 }
 
 async function completeRenderJob(db, { jobId, status, stage, errorText, outputPath = null }) {
@@ -200,7 +221,7 @@ async function findProductionVideoSources(db, { photoIds, orgClause, params }) {
        FROM photos p
       WHERE p.id IN (${photoIds.map(() => '?').join(',')})
         AND ${orgClause}
-        AND (p.type = 'video' OR (p.playback_url IS NOT NULL AND p.playback_url <> ''))`, params);
+        AND ${VIDEO_MEDIA_SQL}`, params);
   return rows || [];
 }
 
@@ -213,7 +234,6 @@ async function findAssetsByIdsScoped(db, { userId, ids, scope }) {
 
 module.exports.findProductionVideoSources = findProductionVideoSources;
 module.exports.findAssetsByIdsScoped = findAssetsByIdsScoped;
-module.exports.findRenderUser = findRenderUser;
 
 /** 素材落库（直传完成）并回读 */
 async function insertAssetAndRead(db, { userId, orgId, unitId, metadata, key }) {

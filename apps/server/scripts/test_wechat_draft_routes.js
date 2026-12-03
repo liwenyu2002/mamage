@@ -5,27 +5,33 @@ const rows = [];
 const mock = (name, exports) => {
   const id = require.resolve(name); require.cache[id] = { id, filename: id, loaded: true, exports };
 };
-mock('../db', { pool: { query: async (sql, params) => {
+const fixtureDb = { beginTransaction: async () => {}, commit: async () => {}, rollback: async () => {}, release() {}, query: async (sql, params) => {
+  if (sql.includes('FROM users') && sql.includes('FOR UPDATE')) return [[{ id: params[0] }]];
   const owned = () => rows.filter(row => row.id === params[0] && row.user_id === params[1] && row.unit_id === params[2]);
   if (sql.includes('SELECT COUNT(*)')) return [[{ cnt: rows.filter(row => row.user_id === params[0] && row.unit_id === params[1]).length }]];
   if (sql.includes('INSERT INTO wechat_compositions')) {
-    const [user_id, org_id, unit_id, name, title, digest, doc, block_config, theme_key, block_count, image_count, draft_kind, source_document] = params;
-    rows.push({ id: rows.length + 1, user_id, org_id, unit_id, name, title, digest, doc, block_config, theme_key, block_count, image_count, draft_kind, source_document,
+    const [user_id, org_id, unit_id, name, title, digest, doc, block_config, theme_key, block_count, image_count, draft_kind, source_document, preview_meta, is_backup] = params;
+    rows.push({ id: rows.length + 1, user_id, org_id, unit_id, name, title, digest, doc, block_config, theme_key, block_count, image_count, draft_kind, source_document, preview_meta, is_backup, edit_revision: 1,
       created_at: new Date().toISOString(), updated_at: new Date().toISOString() }); return [{ insertId: rows.length }];
   }
   if (sql.includes('SELECT id, name, title, draft_kind')) return [rows.filter(row => row.user_id === params[0] && row.unit_id === params[1])];
   if (sql.includes('SELECT *') || sql.includes('SELECT id, draft_kind') || sql.startsWith('SELECT id FROM')) return [owned()];
   if (sql.startsWith('SELECT id, name,')) return [rows.filter(row => row.id === params[0])];
   if (sql.startsWith('UPDATE wechat_compositions SET')) {
-    const id = params.at(-2), user = params.at(-1), row = rows.find(item => item.id === id && item.user_id === user);
-    const fields = sql.slice(sql.indexOf(' SET ') + 5, sql.indexOf(' WHERE ')).split(', ').filter(field => field.endsWith('= ?')).map(field => field.split(' = ')[0]);
-    fields.forEach((field, index) => { row[field] = params[index]; }); return [{ affectedRows: row ? 1 : 0 }];
+    const fields = sql.slice(sql.indexOf(' SET ') + 5, sql.indexOf('WHERE ')).split(', ').filter(field => field.endsWith('= ?')).map(field => field.split(' = ')[0]);
+    const [id, user, unit, expected] = params.slice(fields.length);
+    const row = rows.find(item => item.id === id && item.user_id === user && item.unit_id === unit);
+    if (!row || (expected !== undefined && expected !== row.edit_revision)) return [{ affectedRows: 0 }];
+    fields.forEach((field, index) => { row[field] = params[index]; });
+    row.edit_revision++;
+    return [{ affectedRows: 1 }];
   }
   if (sql.startsWith('DELETE FROM')) { const index = rows.findIndex(row => row.id === params[0] && row.user_id === params[1]); rows.splice(index, 1); return [{ affectedRows: 1 }]; }
   throw Error(`Unexpected query: ${sql}`);
-} } });
+} };
+mock('../db', { pool: { ...fixtureDb, getConnection: async () => fixtureDb } });
 mock('../lib/permissions', { requirePermission: () => (req, res, next) => req.get('x-role') === 'viewer' ? res.sendStatus(403) : next() });
-mock('../lib/workspace_access', { resolveWorkspace: async req => ({ enabled: true, unitId: Number(req.get('x-space') || 1) }), sendWorkspaceError: () => false });
+mock('../lib/workspace_access', { ...require('../lib/workspace_access'), resolveWorkspace: async req => ({ enabled: true, unitId: Number(req.get('x-space') || 1) }), sendWorkspaceError: () => false });
 mock('../lib/cos_storage', { isConfigured: () => false });
 mock('../lib/ai_job_worker', { enqueueJob: async () => {} });
 mock('../lib/ai_quota', { checkAndReserveQuota: async () => {} });
@@ -51,6 +57,15 @@ test('content and styled backups retain independent snapshots, preserve old layo
     assert.equal(layout.status, 201); const layoutId = (await layout.json()).id;
     const list = await (await call('GET', '')).json();
     assert.deepEqual(list.items.map(item => item.draftKind), ['content', 'layout']);
+    assert.deepEqual(list.items.map(item => item.isBackup), [true, null]);
+    for (const isBackup of [true, false]) {
+      const response = await call('POST', '', { doc, name: '同名 · 排版稿 · 2026/12/3', isBackup });
+      assert.equal(response.status, 201);
+      const { id } = await response.json();
+      assert.equal((await (await call('GET', '/' + id)).json()).isBackup, isBackup);
+    }
+    assert.equal((await call('POST', '', { doc, isBackup: 'false' })).status, 400);
+    assert.equal((await call('POST', '', { doc, draftKind: 'content', sourceDocument: source, isBackup: false })).status, 400);
     assert.equal(list.items.some(item => 'sourceDocument' in item || 'doc' in item), false, 'list remains lightweight');
     assert.deepEqual((await (await call('GET', '/' + contentId)).json()).sourceDocument, source);
     assert.deepEqual((await (await call('GET', '/' + layoutId)).json()).doc, styledDoc);
@@ -58,6 +73,17 @@ test('content and styled backups retain independent snapshots, preserve old layo
     assert.equal((await call('PUT', '/' + contentId, { sourceDocument: null })).status, 400);
     assert.equal((await call('PUT', '/' + layoutId, { sourceDocument: source })).status, 200);
     assert.equal((await (await call('GET', '/' + contentId)).json()).title, source.title, 'styled changes do not affect content');
+    const before = await (await call('GET', '/' + layoutId)).json();
+    const meta = { wxName: '校园融媒体', author: '编辑组', coverBig: '/api/image/cover.jpg' };
+    const published = await call('PUT', '/' + layoutId, { expectedRevision: before.revision, meta });
+    assert.equal(published.status, 200);
+    assert.equal((await published.json()).revision, before.revision + 1);
+    const stale = await call('PUT', '/' + layoutId, { expectedRevision: before.revision, title: '旧标签页的内容' });
+    assert.equal(stale.status, 409);
+    assert.equal((await stale.json()).error, 'ARCHIVE_CHANGED');
+    assert.deepEqual((await (await call('GET', '/' + layoutId)).json()).meta, meta);
+    assert.equal((await call('PUT', '/' + layoutId, { expectedRevision: '1' })).status, 400);
+    assert.equal((await call('PUT', '/' + layoutId, { meta: { author: [] } })).status, 400);
     for (const headers of [{ 'x-user': '8' }, { 'x-space': '3' }]) {
       for (const [method, body] of [['GET', undefined], ['PUT', { name: 'hijack' }], ['DELETE', undefined]]) {
         assert.equal((await call(method, '/' + contentId, body, headers)).status, 404);

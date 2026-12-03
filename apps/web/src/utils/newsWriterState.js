@@ -1,3 +1,4 @@
+import { eventDateKey as formatNewsDate } from './projectCalendar';
 export function newsDraftKey(userId, workspaceId) {
   return userId ? `mamage.aiNewsWriter.draft.v2:${userId}:${workspaceId || 'legacy'}` : null;
 }
@@ -22,13 +23,7 @@ export function importLegacyNewsDraft(draft) {
     interviewText: draft.interviewText, participantChips: [], advancedPrompt: '' };
 }
 
-export function formatNewsDate(value) {
-  if (!value) return '';
-  if (typeof value === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(value)) return value;
-  const date = new Date(value);
-  if (Number.isNaN(date.getTime())) return '';
-  return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`;
-}
+export { formatNewsDate };
 
 export function newsMaterialFromForm(form = {}) {
   return [['活动', form.eventName], ['日期', formatNewsDate(form.eventDate)], ['地点', form.location],
@@ -101,16 +96,4 @@ export function stepNewsEdit(content, direction, now = Date.now()) {
 
 export function isNewsBatchDone(status) {
   return ['succeeded', 'failed', 'partial', 'cancelled'].includes(status);
-}
-
-// Keep valid same-origin image URLs and alt text; never nest image Markdown inside its URL.
-export function resolveNewsPhotos(markdown, photos) {
-  const byId = new Map((photos || []).map(photo => [String(photo.id), photo]));
-  return String(markdown || '').replace(/!\[([^\]]*)\]\(PHOTO:([\w-]+)\)/g, (original, alt, id) => {
-    const photo = byId.get(id);
-    const url = photo?.url || photo?.thumbUrl || photo?.thumbSrc || photo?.thumb;
-    if (!url || !/^(https?:\/\/|\/[^/])/.test(url)) return original;
-    const safeUrl = String(url).replace(/\(/g, '%28').replace(/\)/g, '%29');
-    return `![${alt}](${safeUrl})`;
-  });
 }

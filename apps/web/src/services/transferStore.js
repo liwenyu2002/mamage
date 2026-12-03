@@ -1,91 +1,114 @@
+import { getToken } from './sessionToken';
+import { getMediaKind, getPhotoId } from '../utils/photoMedia';
+import { readPhotoTags } from '../utils/photoTags';
+import { extractFaceNames } from '../utils/photoPeople';
 // src/services/transferStore.js
 // 全局“中转站”选择仓库：最多 1000 张，跨页面、跨会话（localStorage）
 // 上限须与服务端 PHOTO_ZIP_MAX_IDS 保持一致，否则存得下却打不了包（zip 接口返 413）
 
-const STORAGE_KEY = 'photo-transfer-selection';
+const LEGACY_KEY = 'photo-transfer-selection';
+let storageKey = null;
 const MAX_COUNT = 1000;
-export const PHOTO_DRAG_TYPE = 'application/x-mamage-photo';
-export const STATION_PHOTO_DRAG_TYPE = 'application/x-mamage-station-photos';
-
 export function canDragStationPhotos() {
   return typeof window !== 'undefined' && window.innerWidth > 900 && !window.matchMedia?.('(pointer: coarse)')?.matches;
 }
 
 let selection = [];
 
-function getMediaKind(item) {
-  if (!item || typeof item !== 'object') return 'image';
-  const explicit = String(item.mediaType || item.media_type || item.kind || item.fileType || '').trim().toLowerCase();
-  const type = String(item.type || '').trim().toLowerCase();
-  const mime = String(item.mimeType || item.mime_type || item.contentType || item.content_type || '').trim().toLowerCase();
-  if (explicit === 'video' || explicit.startsWith('video/') || type === 'video' || type.startsWith('video/') || mime.startsWith('video/')) {
-    return 'video';
-  }
-  const source = String(
-    item.url || item.originalSrc || item.originalUrl || item.fullUrl || item.cosUrl || item.src || item.playbackUrl || item.playbackSrc || ''
-  ).split('?')[0].toLowerCase();
-  return /\.(mp4|m4v|mov|webm|ogv|ogg)$/i.test(source) ? 'video' : 'image';
-}
-
-function toNameList(input) {
-  if (!input) return [];
-  const arr = Array.isArray(input) ? input : String(input).split(/[;,，、|]/);
-  const out = [];
-  arr.forEach((v) => {
-    const s = String(v || '').trim();
-    if (!s) return;
-    if (out.includes(s)) return;
-    out.push(s);
-  });
-  return out;
-}
-
-function extractFaceNames(photo) {
-  const fromDirect = toNameList(
-    photo.faceNames
-    || photo.personNames
-    || photo.personNameList
-    || photo.face_name_list
-    || photo.person_name_list
-    || photo.people
-  );
-  if (fromDirect.length) return fromDirect;
-
-  const faces = Array.isArray(photo.faces) ? photo.faces : [];
-  const names = [];
-  faces.forEach((f) => {
-    const n = String(
-      (f && (f.personName || f.person_name || f.name || f.label)) || ''
-    ).trim();
-    if (!n) return;
-    if (/^人脸#?\d+$/i.test(n)) return;
-    if (/^face#?\d+$/i.test(n)) return;
-    if (!names.includes(n)) names.push(n);
-  });
-  return names;
-}
+let lastStored = null;
+let scopeVersion = 0;
+const unsaved = new Map();
+const itemKey = item => String(item.id || item.url);
 
 function load() {
+  if (!storageKey) return false;
   try {
-    const raw = localStorage.getItem(STORAGE_KEY);
-    if (raw) {
-      const parsed = JSON.parse(raw);
-      if (Array.isArray(parsed)) {
-        selection = parsed;
-        console.log('[transferStore] loaded from storage:', selection.length);
-      }
+    const raw = localStorage.getItem(storageKey) ?? null;
+    if (raw === lastStored) return false;
+    const parsed = raw ? JSON.parse(raw) : [];
+    if (!Array.isArray(parsed)) return false;
+    const current = new Map();
+    for (const item of parsed) {
+      const id = item && (getPhotoId(item) || item.id || item.url);
+      if (id) current.set(String(id), { ...item, id });
     }
-  } catch (e) {
-    console.warn('[transferStore] load failed', e);
+    for (const [key, item] of unsaved) {
+      if (item === null) current.delete(key);
+    }
+    for (const [key, item] of unsaved) {
+      if (item && (current.has(key) || current.size < MAX_COUNT)) current.set(key, item);
+    }
+    selection = [...current.values()];
+    lastStored = raw;
+    return true;
+  } catch {
+    return false;
   }
 }
 
 function persist() {
+  if (!storageKey) return false;
   try {
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(selection));
-  } catch (e) {
-    console.warn('[transferStore] save failed', e);
+    const raw = selection.length ? JSON.stringify(selection) : null;
+    if (raw) localStorage.setItem(storageKey, raw);
+    else localStorage.removeItem(storageKey);
+    lastStored = raw;
+    unsaved.clear();
+    return true;
+  } catch {
+    return false;
   }
+}
+
+// An exclusive IndexedDB transaction also works on plain HTTP intranet origins.
+// It coordinates the existing localStorage key without storing a second copy of the photos.
+async function withStationWriteLock(key, apply) {
+  if (!key || typeof window === 'undefined') return Promise.resolve(apply());
+  let entered = false;
+  try {
+    if (window.navigator?.locks) return await window.navigator.locks.request(key, () => {
+      entered = true;
+      return apply();
+    });
+  } catch (error) {
+    if (entered) throw error;
+  }
+  return new Promise((resolve, reject) => {
+    let started = false;
+    const run = () => {
+      if (started) return;
+      started = true;
+      try { resolve(apply()); } catch (error) { reject(error); }
+    };
+    try {
+      if (!window.indexedDB) { run(); return; }
+      const opening = window.indexedDB.open('mamage-station-locks', 1);
+      opening.onupgradeneeded = () => opening.result.createObjectStore('writers');
+      opening.onerror = opening.onblocked = run;
+      opening.onsuccess = () => {
+        const db = opening.result;
+        try {
+          const tx = db.transaction('writers', 'readwrite');
+          tx.onabort = run;
+          tx.objectStore('writers').get(key).onsuccess = run;
+        } catch { run(); }
+        finally { db.close(); }
+      };
+    } catch { run(); }
+  });
+}
+
+function changeSelection(change) {
+  const version = scopeVersion, token = getToken();
+  return withStationWriteLock(storageKey, () => {
+    if (version !== scopeVersion || token !== getToken()) return null;
+    const refreshed = load();
+    const result = change();
+    const changed = unsaved.size > 0;
+    const saved = !changed || persist();
+    if (changed || refreshed) notify();
+    return { result, saved };
+  });
 }
 
 const listeners = [];
@@ -120,49 +143,89 @@ function getCount() {
   return selection.length;
 }
 
-function add(photo) {
-  if (!photo) return false;
-  if (selection.length >= MAX_COUNT) return false;
-  // normalize stored shape to ensure downstream consumers always have these fields
+function normalizeItem(photo) {
+  if (!photo || typeof photo !== 'object') return null;
+  const url = photo.url || photo.originalSrc || photo.fullUrl || photo.cosUrl || photo.src || photo.original || null;
+  const id = getPhotoId(photo) || photo.id || url;
+  if (!id) return null;
   const faceNames = extractFaceNames(photo);
-  const normalized = {
-    id: photo.id || photo.url || null,
-    url: photo.url || photo.fullUrl || photo.cosUrl || photo.src || photo.original || null,
-    thumbSrc: photo.thumbSrc || photo.thumb || photo.thumbUrl || photo.url || null,
-    description: photo.description || photo.caption || photo.alt || photo.title || '',
-    tags: Array.isArray(photo.tags) ? photo.tags : (photo.tagList || []),
+  return {
+    id, url, thumbSrc: photo.thumbSrc || photo.thumb || photo.thumbUrl || url,
+    description: photo.description ?? photo.caption ?? photo.alt ?? photo.title ?? '',
+    tags: readPhotoTags(photo.tags ?? photo.tagList),
+    projectId: photo.projectId || photo.project_id || null,
     projectTitle: photo.projectTitle || photo.source || '',
+    eventDate: photo.eventDate || null,
     photographerId: photo.photographerId || photo.photographer_id || null,
     photographerName: photo.photographerName || photo.photographer_name || '',
-    faceNames,
-    personNames: faceNames,
+    faceNames, personNames: faceNames,
     mediaType: getMediaKind(photo),
     mimeType: photo.mimeType || photo.mime_type || photo.contentType || photo.content_type || '',
   };
-  const key = normalized.id || normalized.url;
-  if (!key) return false;
-  if (selection.some(p => (p.id || p.url) === key)) return true;
-  selection.push(normalized);
-  persist();
-  notify();
-  return true;
+}
+
+export async function addMany(photos) {
+  const changes = await changeSelection(() => {
+    const counts = { added: 0, duplicates: 0, full: 0, invalid: 0 };
+    const keys = new Set(selection.map(itemKey));
+    for (const photo of photos) {
+      const item = normalizeItem(photo);
+      if (!item) { counts.invalid++; continue; }
+      const key = itemKey(item);
+      if (keys.has(key)) { counts.duplicates++; continue; }
+      if (selection.length >= MAX_COUNT) { counts.full++; continue; }
+      keys.add(key);
+      selection.push(item);
+      unsaved.set(key, item);
+      counts.added++;
+    }
+    return counts;
+  });
+  if (!changes) return null;
+  return changes.saved ? changes.result : { ...changes.result, memoryOnly: true };
+}
+
+async function clear(ids = getAll().map(itemKey)) {
+  const keys = new Set(ids.map(String));
+  const changes = await changeSelection(() => {
+    selection = selection.filter(item => {
+      const key = itemKey(item);
+      if (!keys.has(key)) return true;
+      unsaved.set(key, null);
+      return false;
+    });
+  });
+  return changes?.saved ?? null;
 }
 
 function removeById(idOrUrl) {
-  const oldLen = selection.length;
-  selection = selection.filter(p => (p.id || p.url) !== idOrUrl);
-  if (selection.length !== oldLen) {
-    persist();
-    notify();
-  }
+  return clear([idOrUrl]);
 }
 
-function clear() {
+// Entries from the old shared key have no verified owner.
+try { localStorage.removeItem(LEGACY_KEY); } catch { /* Storage can be disabled. */ }
+
+export function setStationUser(userId) {
+  const key = Number.isSafeInteger(Number(userId)) && Number(userId) > 0 ? LEGACY_KEY + ':' + userId : null;
+  if (storageKey === key) return;
+  scopeVersion++;
+  storageKey = key;
+  lastStored = null;
+  unsaved.clear();
   selection = [];
-  persist();
+  load();
   notify();
 }
 
-load();
+export function signOutStation() {
+  try { if (storageKey) localStorage.removeItem(storageKey); } catch { /* Clear memory as well. */ }
+  setStationUser(null);
+}
 
-export { getAll, getCount, add, clear, getMediaKind, removeById, subscribe, MAX_COUNT };
+if (typeof window !== 'undefined') window.addEventListener('storage', event => {
+  if (storageKey && (event.key === storageKey || event.key === null)) {
+    if (load()) notify();
+  }
+});
+
+export { getAll, getCount, clear, getMediaKind, removeById, subscribe, MAX_COUNT };

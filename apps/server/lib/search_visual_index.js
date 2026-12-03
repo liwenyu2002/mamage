@@ -41,10 +41,19 @@ async function writeEvidence(face, evidence, { db = require('../db').pool, durab
   const key = evidenceKey(face);
   const ttl = evidence.state === 'failed' ? 900000 : (evidence.binding === 'clear' ? 90 : 7)*86400000;
   const value = { ...evidence, version: VERSION, expiresAt: Date.now() + ttl };
-  if (durable) await db.query(`INSERT INTO runtime_state (namespace,state_key,payload,expires_at) VALUES (?,?,?,?)
-    ON DUPLICATE KEY UPDATE payload=VALUES(payload),expires_at=VALUES(expires_at)`,
-  [NAMESPACE,key,JSON.stringify(value),value.expiresAt]);
+  const failed = evidence.state === 'failed';
+  const now = Date.now();
+  if (durable) {
+    // Another job may have saved a valid answer while this question was running.
+    const update = failed
+      ? 'payload=IF(expires_at>?,payload,VALUES(payload)),expires_at=IF(expires_at>?,expires_at,VALUES(expires_at))'
+      : 'payload=VALUES(payload),expires_at=VALUES(expires_at)';
+    await db.query(`INSERT INTO runtime_state (namespace,state_key,payload,expires_at) VALUES (?,?,?,?)
+      ON DUPLICATE KEY UPDATE ${update}`,
+    [NAMESPACE,key,JSON.stringify(value),value.expiresAt,...(failed ? [now,now] : [])]);
+  }
   else {
+    if (failed && memory.get(key)?.expiresAt > now) return;
     memory.delete(key); memory.set(key,value);
     while (memory.size > 2000) memory.delete(memory.keys().next().value);
   }
@@ -112,7 +121,6 @@ async function reviewCandidates({ candidates, request, signal, enqueue = process
   signal?.throwIfAborted();
   const unresolved = new Set(unknownIds);
   const pendingFaces = missing.filter(face=>unresolved.has(Number(face.photoId)));
-  const pendingCount = new Set(pendingFaces.map(face=>Number(face.photoId))).size;
   let queued = 0; let unavailable = false;
   if (enqueue && pendingFaces.length) {
     const groups = new Map();
@@ -126,8 +134,8 @@ async function reviewCandidates({ candidates, request, signal, enqueue = process
     }
   }
   return { matchedIds, unknownIds, candidateCount: candidates.length, rejected,
-    checked: candidates.length-unknownIds.length, pending: pendingCount,
-    uncertain: unknownIds.length-pendingCount, queued, unavailable };
+    checked: candidates.length-unknownIds.length, pending: queued,
+    uncertain: unknownIds.length-queued, queued, unavailable: unavailable && queued === 0 };
 }
 
 module.exports = { visualSearchEnabled, reviewCandidates, loadFaces, readEvidence, writeEvidence, NAMESPACE };

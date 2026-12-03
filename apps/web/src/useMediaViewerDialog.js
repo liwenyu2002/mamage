@@ -1,25 +1,46 @@
 import React from 'react';
 
-export default function useMediaViewerDialog(open, onClose) {
-  const close = React.useRef(onClose);
-  close.current = onClose;
-  React.useEffect(() => {
+export default function useMediaViewerDialog(open, onClose, onMove) {
+  const dialogRef = React.useRef(null);
+  const closeButtonRef = React.useRef(null);
+  const actions = React.useRef(null);
+  actions.current = { onClose, onMove };
+  React.useLayoutEffect(() => {
     if (!open) return undefined;
-    const dialog = document.querySelector('.viewer-overlay--workspace');
+    const dialog = dialogRef.current;
     if (!dialog) return undefined;
     const previous = document.activeElement;
-    dialog.querySelector('.viewer-topbar-close')?.focus({ preventScroll: true });
+    (closeButtonRef.current || dialog).focus({ preventScroll: true });
     const onKey = event => {
-      if (event.key === 'Escape') { event.stopPropagation(); event.preventDefault(); close.current?.(); return; }
+      if (event.defaultPrevented || (!dialog.contains(event.target) && document.activeElement !== document.body)) return;
+      if (event.key === 'Escape') {
+        event.stopPropagation();
+        event.preventDefault();
+        actions.current.onClose?.();
+        return;
+      }
+      if ((event.key === 'ArrowLeft' || event.key === 'ArrowRight') && actions.current.onMove
+        && !event.target.closest?.('input, textarea, select, [contenteditable="true"], video')) {
+        event.preventDefault();
+        actions.current.onMove(event.key === 'ArrowLeft' ? -1 : 1);
+        return;
+      }
       if (event.key !== 'Tab') return;
-      const controls = [...dialog.querySelectorAll('button, a[href], input, textarea, select, video[controls], summary, [tabindex="0"]')]
-        .filter(element => !element.disabled && !element.closest('[inert], [aria-hidden="true"]')
+      const controls = [...dialog.querySelectorAll('button, a[href], input, textarea, select, video[controls], summary, [tabindex]')]
+        .filter(element => !element.matches(':disabled, [tabindex="-1"]') && !element.closest('[inert], [aria-hidden="true"]')
           && element.getClientRects().length && getComputedStyle(element).visibility !== 'hidden');
       const first = controls[0], last = controls[controls.length - 1];
-      if (event.shiftKey && document.activeElement === first) { event.preventDefault(); last?.focus(); }
-      else if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first?.focus(); }
+      const active = document.activeElement;
+      if (!controls.includes(active) || active === (event.shiftKey ? first : last)) {
+        event.preventDefault();
+        ((event.shiftKey ? last : first) || dialog).focus({ preventScroll: true });
+      }
     };
-    dialog.addEventListener('keydown', onKey);
-    return () => { dialog.removeEventListener('keydown', onKey); if (previous?.isConnected) previous.focus({ preventScroll: true }); };
+    document.addEventListener('keydown', onKey);
+    return () => {
+      document.removeEventListener('keydown', onKey);
+      if (previous?.isConnected) previous.focus({ preventScroll: true });
+    };
   }, [open]);
+  return { dialogRef, closeButtonRef };
 }

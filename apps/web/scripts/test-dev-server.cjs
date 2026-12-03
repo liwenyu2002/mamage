@@ -50,7 +50,10 @@ test('Vite proxies reads, blocks production writes, renders the shared template 
     assert.match(html, /@vite\/client/);
     assert.doesNotMatch(html, /<%=|<script>bad/);
     assert.match(html, /\\u003c\/script>/);
-    assert.match(await (await fetch(base + '/src/index.jsx')).text(), /createRoot/);
+    const entry = await (await fetch(base + '/src/index.jsx')).text();
+    const bootstrap = entry.match(/from ["']([^"']*\/createAppRoot\.js[^"']*)["']/);
+    assert.ok(bootstrap, 'Vite resolves the shared React bootstrap from the entry');
+    assert.match(await (await fetch(new URL(bootstrap[1], base))).text(), /createRoot/);
     assert.equal((await fetch(base + '/favicon.svg')).status, 200);
     assert.equal((await fetch(base + '/.env')).status, 403);
     const { chromium } = serverRequire('playwright');
@@ -63,6 +66,11 @@ test('Vite proxies reads, blocks production writes, renders the shared template 
     try { await page.waitForFunction(() => document.querySelector('#root')?.childElementCount > 0, null, { timeout: 15000 }); }
     catch (error) { throw Error(`${error.message}\n${pageErrors.join('\n')}`); }
     assert.deepEqual(pageErrors, [], 'the real React app must start, not only its entry module');
+    const qr = await page.evaluate(async () => {
+      const { makeQrSvg } = await import('/src/wechat/qr.js');
+      return makeQrSvg(location.origin + '/wechat-preview/test');
+    });
+    assert.match(qr, /<svg\b[^>]*>[\s\S]*<path\b/);
     await page.goto(base + '/__hmr-test.js');
     await page.waitForFunction(() => document.body.textContent === 'before');
     await fs.writeFile(fixture, `document.body.textContent = 'after'; if (import.meta.hot) import.meta.hot.accept();`);

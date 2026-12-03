@@ -1,6 +1,7 @@
 const { pool } = require('../db');
-const { json } = require('./album_desktop');
-const { WorkspaceAccessError, projectListScope } = require('./workspace_access');
+const { albumActivityYear, canReadFolder, validProjectIds, json } = require('./album_desktop');
+const { WorkspaceAccessError, projectListScope, requireProjectAccess, resolveWorkspace } = require('./workspace_access');
+const { photoOwnerFilter } = require('./access_policy');
 const { listSharedAlbums } = require('./shared_albums');
 
 function folderProjectIds(groups, folderId) {
@@ -15,9 +16,7 @@ function folderProjectIds(groups, folderId) {
       if (group.kind !== 'smart' && selected.has(group.parentId)) selected.add(group.id);
     }
   }
-  return [...new Set(groups.filter(group => selected.has(group.id))
-    .flatMap(group => Array.isArray(group.projectIds) ? group.projectIds : [])
-    .map(Number).filter(id => Number.isSafeInteger(id) && id > 0))];
+  return validProjectIds(groups.filter(group => selected.has(group.id)).flatMap(group => group.projectIds || []));
 }
 
 function resolveWorkspaceSearchScope(workspace) {
@@ -35,23 +34,44 @@ async function resolveFolderSearchScope(workspace, folderId, db = pool) {
     [workspace.orgId, workspace.unitId || 0]
   );
   const storedGroups = json(rows[0]?.state, {}).groups;
-  const groups = (Array.isArray(storedGroups) ? storedGroups : []).filter(group => group && (!group.restrictedToUserId
-    || Number(group.restrictedToUserId) === workspace.userId || workspace.collegeAdmin));
-  const ids = folderProjectIds(groups, folderId);
-  let projectIds = [];
-  let sharedProjectIds = [];
-  if (ids.length) {
-    const scope = projectListScope(workspace, 'pr');
-    const [projects] = await db.query(`SELECT pr.id FROM projects pr
-      WHERE pr.organization_id = ? AND pr.id IN (?)${scope.sql ? ` AND ${scope.sql}` : ''}`,
-    [workspace.orgId, ids, ...scope.params]);
-    projectIds = projects.map(project => Number(project.id));
-    const shared = await listSharedAlbums(workspace, db);
-    sharedProjectIds = shared.map(project => project.id).filter(id => ids.includes(id));
-    projectIds = [...new Set([...projectIds, ...sharedProjectIds])];
-  }
-  return { projectIds, ...(sharedProjectIds.length ? { sharedProjectIds } : {}), scope: { type: 'folder', id: folderId,
-    name: groups.find(group => group.id === folderId).name, includeDescendants: true } };
+  const groups = (Array.isArray(storedGroups) ? storedGroups : []).filter(group => canReadFolder(group, workspace));
+  const folder = groups.find(group => group.id === folderId);
+  if (!folder) throw new WorkspaceAccessError('FOLDER_NOT_FOUND', 404);
+  const smart = folder.kind === 'smart';
+  const rule = smart ? folder.rule || {} : null;
+  const source = rule?.group ? groups.find(group => group.kind !== 'smart' && group.id === rule.group) : null;
+  const ids = smart ? (rule.group ? validProjectIds(source?.projectIds) : null) : folderProjectIds(groups, folderId);
+  const scope = { type: 'folder', id: folderId, name: folder.name, includeDescendants: !smart };
+  if (ids && !ids.length) return { projectIds: [], scope };
+
+  const access = projectListScope(workspace, 'pr');
+  const [owned] = await db.query(`SELECT pr.id${smart ? ', pr.name, CAST(pr.event_date AS CHAR) AS eventDate, pr.created_at AS createdAt' : ''} FROM projects pr
+    WHERE pr.organization_id = ?${ids ? ' AND pr.id IN (?)' : ''}${access.sql ? ` AND ${access.sql}` : ''}`,
+    [workspace.orgId, ...(ids ? [ids] : []), ...access.params]);
+  const matches = album => !smart || ((!rule.year || (album.year || albumActivityYear(album)) === rule.year)
+    && (!rule.text || album.name.includes(rule.text)));
+  const projectIds = owned.filter(matches).map(row => Number(row.id));
+
+  // Received albums contribute only through a visible placement and a current grant.
+  const placements = new Set((ids || groups.filter(group => group.kind !== 'smart').flatMap(group => group.projectIds || [])).map(Number));
+  const shared = placements.size ? await listSharedAlbums(workspace, db, { referencesOnly: true }) : [];
+  const sharedProjectIds = shared.filter(album => placements.has(album.id) && matches(album)).map(album => album.id);
+  return { projectIds: [...new Set([...projectIds, ...sharedProjectIds])], ...(sharedProjectIds.length ? { sharedProjectIds } : {}), scope };
 }
 
-module.exports = { folderProjectIds, resolveFolderSearchScope, resolveWorkspaceSearchScope };
+async function readAlbumAnalysisProgress(req, projectId, db = pool) {
+  // A long-running search may finish after the active workspace or share changes.
+  const fresh = { user: req.user, get: name => req.get(name) };
+  const workspace = await resolveWorkspace(fresh, db);
+  if (workspace.unitId !== req.workspace.unitId) throw new WorkspaceAccessError('SEARCH_SCOPE_CHANGED', 403);
+  await requireProjectAccess(fresh, projectId, 'read', db);
+  const owner = photoOwnerFilter(workspace, 'p');
+  const [[row]] = await db.query(`SELECT COUNT(*) AS visiblePhotos,
+      COUNT(CASE WHEN p.ai_status IN ('running', 'pending') THEN 1 END) AS pendingPhotos
+    FROM photos p WHERE p.project_id = ? AND p.organization_id = ?
+      AND LOWER(COALESCE(p.type, '')) <> 'video'${owner.sql}`,
+    [projectId, workspace.orgId, ...owner.params]);
+  return Number(row.pendingPhotos) ? { visiblePhotos: Number(row.visiblePhotos), pendingPhotos: Number(row.pendingPhotos) } : null;
+}
+
+module.exports = { readAlbumAnalysisProgress, folderProjectIds, resolveFolderSearchScope, resolveWorkspaceSearchScope };

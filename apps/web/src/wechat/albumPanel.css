@@ -45,6 +45,11 @@
 }
 
 .wxc-alb-item {
+  border: 0;
+  background: transparent;
+  color: inherit;
+  text-align: left;
+  font: inherit;
   flex: 0 0 auto;
   display: flex;
   align-items: center;
@@ -198,6 +203,7 @@
   padding-right: 2px;
 }
 
+.wxc-alb-grid .wxc-alb-loadmore,
 .wxc-alb-grid .wxc-alb-state {
   grid-column: 1 / -1;
 }
@@ -211,6 +217,20 @@
   aspect-ratio: 1 / 1;
   user-select: none;
 }
+
+.wxc-alb-pick {
+  display: block;
+  width: 100%;
+  height: 100%;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  cursor: pointer;
+}
+
+.wxc-alb-pick:focus-visible { outline-offset: -3px; }
+.ppk-album-panel { height: min(52vh, 440px); }
+.ppk-album-panel .wxc-alb-grid { grid-template-columns: repeat(auto-fill, minmax(84px, 1fr)); }
 
 .wxc-alb-photo-img {
   width: 100%;

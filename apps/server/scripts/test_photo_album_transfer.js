@@ -15,7 +15,15 @@ const { pool } = require('../db');
 const storage = require('../lib/cos_storage');
 const { buildMediaUrl, authorizeMediaKey } = require('../lib/media_access');
 const { getBakedEdit } = require('../lib/photo_tone/artifacts.cjs');
-const { loadPhotoFaces, readObservations, saveObservation } = require('../lib/photo_person_observations');
+const { loadPhotoFaces, readObservations, saveObservation, presentPeople } = require('../lib/photo_person_observations');
+let duringDetection;
+require('../lib/face_detector').detectFacesForPhoto = async () => {
+  const afterRead = duringDetection;
+  duringDetection = null;
+  if (afterRead) await afterRead();
+  return { faces: [{ bbox: { left: .1, top: .1, width: .2, height: .2 }, embedding: [1, 0], modelName: 'fixture-embedding' }] };
+};
+const { detectAndClusterPhoto } = require('../lib/face_auto_pipeline');
 const photosRouter = require('../routes/photos');
 const facesRouter = require('../routes/faces');
 
@@ -58,7 +66,7 @@ async function main() {
   const viewer = await makeUser('viewer', 'viewer');
   const limited = await makeUser('limited', 'member', true);
   const [fixturePermission] = await pool.query("INSERT IGNORE INTO role_permissions (role, permission) VALUES ('photographer', 'photos.view')");
-  await pool.query('INSERT INTO face_search_grants (organization_id, user_id, college_wide, granted_by) VALUES (?, ?, 1, ?)',
+  await pool.query('INSERT INTO face_search_grants (organization_id, user_id, college_wide, can_manage, granted_by) VALUES (?, ?, 1, 1, ?)',
     [org, actor, actor]);
   const makeAlbum = (name, unit = sourceUnit, orgId = org, restricted = null) => create(
     'INSERT INTO projects (uuid, name, organization_id, unit_id, restricted_to_user_id) VALUES (UUID(), ?, ?, ?, ?)',
@@ -163,12 +171,14 @@ async function main() {
   });
   app.use('/api', facesRouter);
   app.use('/api/photos', photosRouter);
+  app.use('/api/projects', require('../routes/projects'));
   const server = await new Promise(resolve => {
     const listener = app.listen(0, '127.0.0.1', () => resolve(listener));
   });
-  const request = async (path, { user = actor, data, status = 200 } = {}) => {
-    const res = await fetch(`http://127.0.0.1:${server.address().port}/api/photos${path}`, {
-      method: data ? 'POST' : 'GET', headers: { 'Content-Type': 'application/json', 'x-test-user': String(user) },
+  const request = async (path, { user = actor, data, status = 200, method = data ? 'POST' : 'GET' } = {}) => {
+    const apiPath = path.startsWith('/api/') ? path : '/api/photos' + path;
+    const res = await fetch(`http://127.0.0.1:${server.address().port}${apiPath}`, {
+      method, headers: { 'Content-Type': 'application/json', 'x-test-user': String(user) },
       body: data ? JSON.stringify(data) : undefined,
     });
     const result = await res.json();
@@ -177,7 +187,47 @@ async function main() {
   };
   const transfer = (photoIds, targetProjectId, mode, status = 200, user) =>
     request('/album-transfer', { data: { photoIds, targetProjectId, mode }, status, user });
+  const writeAi = async (id, description) => {
+    const { automaticDescriptionUpdate, automaticTagUpdate } = require('../lib/photo_editorial_metadata');
+    const summary = automaticDescriptionUpdate(description);
+    const labels = automaticTagUpdate(JSON.stringify([description]));
+    await pool.query(`UPDATE photos SET ${summary.sql}, ${labels.sql} WHERE id=?`,
+      [...summary.params,...labels.params,id]);
+  };
   try {
+    await writeAi(first,'重新识图');
+    const legacy = await readPhoto(first);
+    assert.deepEqual([legacy.description,legacy.tags,legacy.description_source,legacy.tags_source],
+      ['description',['fixture'],null,null]);
+    await pool.query('UPDATE photos SET tags=NULL, description=NULL WHERE id=?',[first]);
+    await writeAi(first,'首轮识图');
+    await writeAi(first,'复核结果');
+    const edited = await request('/'+first,{method:'PATCH',data:{description:'人工图注'}});
+    assert.deepEqual([edited.descriptionSource,edited.tagsSource,edited.tags],['editor','ai',['复核结果']]);
+    await writeAi(first,'补充标签');
+    assert.equal((await readPhoto(first)).description,'人工图注');
+    const recommend = () => request('/'+first,{method:'PATCH',data:{recommend:true}});
+    const recommended = await Promise.all([recommend(), recommend()]);
+    for (const result of recommended) {
+      assert.deepEqual(result.tags, ['补充标签','推荐']);
+      assert.equal(result.tagsSource, 'editor');
+    }
+    const { searchPhotos } = require('../lib/photo_search');
+    const scopedSearch = (q, extra) => searchPhotos({ q, orgId: org, projectId: original, enableAi: false,
+      faceSearchAllowed: false, ...extra });
+    await pool.query("UPDATE photos SET ai_quality=JSON_SET(ai_quality, '$.tier', 'medium') WHERE id=?", [first]);
+    const picks = await scopedSearch('人工推荐的照片');
+    assert.deepEqual(picks.list.map(photo => Number(photo.id)), [first]);
+    assert.ok(picks.search.chips.includes('人工推荐'));
+    assert.deepEqual(picks.tokens, []);
+    assert.ok(!(await scopedSearch('排除人工推荐')).list.some(photo => Number(photo.id) === first));
+    assert.ok(!(await scopedSearch('AI 推荐')).list.some(photo => Number(photo.id) === first));
+    assert.ok((await scopedSearch('AI 中等')).list.some(photo => Number(photo.id) === first));
+    const onlyMine = await scopedSearch('人工推荐', { ownPhotosOnly: true, userId: limited });
+    assert.deepEqual(onlyMine.list, []);
+    await request('/'+first,{method:'PATCH',data:{tags:[],recommend:true},status:400});
+    await request('/'+first,{method:'PATCH',data:{tags:[]}});
+    await writeAi(first,'再分析');
     const { albums, maxPhotos } = await request(`/album-transfer-targets?photoIds=${first},${secondPhoto}`);
     assert.equal(maxPhotos, 100);
     assert.deepEqual(albums.map(album => [album.id, album.shared]), [[shared, true], [stale, true], [local, false]]);
@@ -213,7 +263,17 @@ async function main() {
     assert.equal((await transfer([first], stale, 'copy', 404)).error, 'ALBUM_TRANSFER_TARGET_UNAVAILABLE');
     assert.equal(objects.size, before, 'a revoked grant must not leave written files');
 
+    const importedSource = { type: 'external_import', provider: 'photoplus', sourcePhotoId: 'vendor-photo-42',
+      sourceAlbumTitle: '原始活动相册', importJobId: 42 };
+    await pool.query('UPDATE photos SET source_attribution = ? WHERE id = ?', [JSON.stringify(importedSource), secondPhoto]);
     const copied = await transfer([first, secondPhoto, first], shared, 'copy');
+    const importedCopy = (await readPhoto(copied.photoIds[1])).source_attribution;
+    assert.equal(importedCopy.sourcePhotoId, 'vendor-photo-42');
+    assert.equal(importedCopy.sourceAlbumTitle, importedSource.sourceAlbumTitle);
+    assert.equal(importedCopy.sourceUnitId, sourceUnit);
+    assert.equal(importedCopy.localSourcePhotoId, secondPhoto);
+    assert.ok(importedCopy.copiedAt);
+    assert.deepEqual((await readPhoto(secondPhoto)).source_attribution, importedSource);
     assert.equal(copied.photoIds.length, 2);
     const copy = await readPhoto(copied.photoIds[0]);
     const copyEdit = getBakedEdit(copy);
@@ -223,13 +283,22 @@ async function main() {
     assert.equal(copy.unit_id, targetUnit);
     assert.equal(copy.photographer_id, actor);
     assert.equal(copy.title, 'first');
-    assert.deepEqual(copy.tags, ['fixture']);
+    assert.deepEqual(copy.tags, []);
+    assert.equal(copy.tags_source,'editor');
+    assert.equal(copy.description_source,'editor');
+    await writeAi(copy.id,'副本重分析');
+    const reanalyzed = await readPhoto(copy.id);
+    assert.deepEqual([reanalyzed.description,reanalyzed.tags],['人工图注',[]]);
     assert.equal(copy.original_filename, 'first');
-    assert.equal(copy.description, 'description');
+    assert.equal(copy.description, '人工图注');
     assert.equal(copy.detailed_description, 'fixture detail');
     assert.equal(copy.ocr_text, 'fixture OCR');
+    assert.equal((await request('/' + copy.id)).ocrText, 'fixture OCR');
+    const hidden = await request('/' + first, { user: limited, status: 404 });
+    assert.equal(hidden.ocrText, undefined);
+
     assert.equal(copy.ai_score, 92);
-    assert.deepEqual(copy.ai_quality, { fixture: 1 });
+    assert.deepEqual(copy.ai_quality, { fixture: 1, tier: 'medium' });
     assert.deepEqual(copy.capture_time, (await readPhoto(first)).capture_time);
     assert.equal(copy.source_attribution.sourcePhotoId, first);
     const [copiedFaces] = await pool.query(
@@ -257,7 +326,20 @@ async function main() {
     assert.equal(objects.get(storage.keyFromUrlOrPath(copy.url)), 'first');
     assert.equal(objects.get(copyEdit.url), 'adjusted photo');
 
+    await pool.query("UPDATE photos SET ai_status='running' WHERE id=?", [pending]);
+    for (const [kind, lane] of [['semantic','vision'], ['image-similarity','similarity']]) {
+      await pool.query("INSERT INTO runtime_tasks (kind,dedupe_key,lane,status,payload,available_at) VALUES (?,?,?,'queued',JSON_OBJECT('id',?),0)",
+        [kind, String(pending), lane, pending]);
+    }
     const pendingCopy = await transfer([pending, rejected], local, 'copy');
+    const newPendingId = pendingCopy.photoIds[0];
+    const newPending = await readPhoto(newPendingId);
+    const [analysis] = await pool.query("SELECT kind, payload FROM runtime_tasks WHERE dedupe_key=? AND kind IN ('semantic','image-similarity') ORDER BY kind", [String(newPendingId)]);
+    assert.equal(newPending.ai_status, 'pending');
+    assert.deepEqual(analysis, [
+      { kind: 'image-similarity', payload: { insertedId: newPendingId, thumbRel: newPending.thumb_url } },
+      { kind: 'semantic', payload: { id: newPendingId, relPath: newPending.thumb_url } },
+    ]);
     faceTaskKeys.push(...pendingCopy.photoIds.map(String));
     const [copyFaceTasks] = await pool.query("SELECT payload, status FROM runtime_tasks WHERE kind = 'face' AND dedupe_key IN (?)",
       [pendingCopy.photoIds.map(String)]);
@@ -285,6 +367,10 @@ async function main() {
     assert.deepEqual(movedResult.photoIds, [moved]);
     const result = await readPhoto(moved);
     assert.equal(result.uuid, old.uuid);
+    assert.equal(result.source_attribution.sourceUnitId, sourceUnit);
+    assert.equal(result.source_attribution.sourceProjectId, original);
+    assert.ok(result.source_attribution.movedAt);
+    assert.equal(result.source_attribution.copiedAt, undefined);
     assert.equal(result.unit_id, targetUnit);
     assert.equal(result.project_id, shared);
     assert.equal(result.timeline_section_id, null);
@@ -299,6 +385,182 @@ async function main() {
     const [movedFace] = await loadPhotoFaces([moved], pool);
     assert.equal(movedFace.id, sourceFaces.find(face => face.photoId === moved).id);
     assert.deepEqual((await readObservations([movedFace], pool)).get(movedFace.id).colors, ['blue']);
+    const retrySource = await photo('retryable-copy');
+    const copyRequest = { photoIds: [retrySource], targetProjectId: local, mode: 'copy', clientRequestId: 'retry-same-selection' };
+    const previousIds = await albumRows(local);
+    const previousObjects = objects.size;
+    const [a, b] = await Promise.all([request('/album-transfer', { data: copyRequest }), request('/album-transfer', { data: copyRequest })]);
+    assert.deepEqual(b, a, 'Concurrent submissions of the same action return the same copy');
+    assert.deepEqual(await albumRows(local), [...previousIds, ...a.photoIds]);
+    assert.equal(objects.size, previousObjects + 2, 'Only one original and thumbnail remain after concurrent copies');
+    const storedAfterCopy = [...objects.keys()].sort();
+    assert.deepEqual(await request('/album-transfer', { data: copyRequest }), a);
+    assert.deepEqual([...objects.keys()].sort(), storedAfterCopy, 'Replaying a receipt creates no more stored files');
+    const conflict = await request('/album-transfer', { data: { ...copyRequest, targetProjectId: shared }, status: 409 });
+    assert.equal(conflict.error, 'ALBUM_TRANSFER_REQUEST_CONFLICT');
+    const independent = { ...copyRequest, clientRequestId: 'intentional-second-copy' };
+    failCopy = () => true;
+    await request('/album-transfer', { data: independent, status: 502 });
+    failCopy = () => false;
+    const secondReceipt = await request('/album-transfer', { data: independent });
+    assert.notDeepEqual(secondReceipt.photoIds, a.photoIds, 'A failed attempt can retry and an intentional second copy is independent');
+    const moveRequest = { ...copyRequest, mode: 'move', clientRequestId: 'retry-after-move' };
+    const moveReceipt = await request('/album-transfer', { data: moveRequest });
+    assert.deepEqual(await request('/album-transfer', { data: moveRequest }), moveReceipt);
+    assert.deepEqual(moveReceipt.photoIds, [retrySource]);
+    const upload = require('../routes/upload');
+    await upload.appendPhotoIdToProjectBestEffort(original, retrySource);
+    assert.ok(!(await albumRows(original)).includes(retrySource), 'Late upload completion must not put a moved photo back in its old ordering');
+    await upload.appendPhotoIdToProjectBestEffort(local, retrySource);
+    assert.equal((await albumRows(local)).filter(id => id === retrySource).length, 1);
+    const detectingPhoto = await photo('moved-during-recognition');
+    duringDetection = () => transfer([detectingPhoto], local, 'move');
+    const completed = await detectAndClusterPhoto({ photoId: detectingPhoto, force: false });
+    assert.equal(completed.insertedRows, 1);
+    const faceLocation = () => pool.query('SELECT id, project_id FROM photo_faces WHERE photo_id = ?', [detectingPhoto])
+      .then(([rows]) => rows);
+    const [detectedFace] = await faceLocation();
+    const identityOf = async photoId => presentPeople(await loadPhotoFaces([photoId], pool, org), new Map())[0];
+    assert.equal((await identityOf(detectingPhoto)).identitySource, 'automatic');
+    assert.equal(detectedFace.project_id, local, 'A background result belongs to the album that owns the photo when detection finishes');
+    duringDetection = () => transfer([detectingPhoto], original, 'move');
+    await request('/' + detectingPhoto + '/faces/detect', { data: { force: true }, status: 409 });
+    assert.deepEqual(await faceLocation(), [{ id: detectedFace.id, project_id: original }], 'An interactive refresh started in the old album must preserve the moved face');
+    const parallelPhoto = await photo('concurrent-recognition');
+    let earlierResult;
+    duringDetection = async () => { earlierResult = await detectAndClusterPhoto({ photoId: parallelPhoto, force: false }); };
+    const late = await detectAndClusterPhoto({ photoId: parallelPhoto, force: false });
+    assert.equal(earlierResult.insertedRows, 1);
+    assert.equal(late.reason, 'already_has_faces', 'Non-forced workers retain a result completed during detection');
+    const labelFace = (faceId, personId) => request('/api/faces/label', { data: { faceId, personId } });
+    duringDetection = () => labelFace(detectedFace.id, person);
+    await request('/' + detectingPhoto + '/faces/detect', { data: { force: true }, status: 409 });
+    const feedbackOf = async photoId => (await pool.query(
+      'SELECT event_id, face_id, person_id, sample_kind, normalized_embedding FROM face_identity_feedback WHERE photo_id = ?',
+      [photoId]))[0];
+    const [review] = await feedbackOf(detectingPhoto);
+    assert.equal(review.face_id, detectedFace.id);
+    assert.equal(review.sample_kind, 'explicit');
+    assert.equal((await identityOf(detectingPhoto)).identitySource, 'explicit');
+    assert.deepEqual(review.normalized_embedding, [1, 0]);
+    const copyReviewed = async (id, target) => (await transfer([id], target, 'copy')).photoIds[0];
+    const firstCopy = await copyReviewed(detectingPhoto, local);
+    const secondCopy = await copyReviewed(firstCopy, original);
+    await pool.query('DELETE FROM photos WHERE id = ?', [detectingPhoto]);
+    for (const id of [firstCopy, secondCopy]) {
+      const result = await detectAndClusterPhoto({ photoId: id, force: true });
+      assert.equal(result.reason, 'manual_faces_protected', 'Copies retain review protection when the original is gone');
+      const [inherited] = await feedbackOf(id);
+      assert.equal(inherited.event_id, review.event_id);
+      assert.equal(inherited.person_id, person);
+      assert.equal(inherited.sample_kind, 'inherited');
+      assert.equal((await identityOf(id)).identitySource, 'inherited');
+      assert.equal(inherited.normalized_embedding, null, 'Copying must not manufacture additional human training samples');
+    }
+    await labelFace((await feedbackOf(firstCopy))[0].face_id, null);
+    const [unassigned] = await feedbackOf(firstCopy);
+    assert.equal(unassigned.sample_kind, 'explicit');
+    assert.equal(unassigned.person_id, null);
+    const unlabeledCopy = await copyReviewed(firstCopy, original);
+    const [inheritedRemoval] = await feedbackOf(unlabeledCopy);
+    assert.equal(inheritedRemoval.person_id, null, 'Human removal of an identity also survives copying');
+    assert.equal(inheritedRemoval.event_id, unassigned.event_id);
+    const tagAlbum = await makeAlbum('Legacy tag gallery');
+    const cover = await photo('editor-cover', tagAlbum);
+    const oldTags = ['合影', '推荐', '毕业季'];
+    await pool.query('UPDATE photos SET tags=JSON_QUOTE(?) WHERE id=?', ['合影， 推荐；毕业季', cover]);
+    await pool.query('UPDATE projects SET tags=JSON_QUOTE(?) WHERE id=?', ['校园; 活动', tagAlbum]);
+    for (let i = 0; i < 6; i++) await photo('recent-frame-' + i, tagAlbum);
+    const newer = await photo('not-the-cover', tagAlbum);
+    await pool.query('UPDATE photos SET tags=JSON_ARRAY(?, ?) WHERE id=?', ['合影花絮','不推荐', newer]);
+    assert.deepEqual((await request('/' + cover)).tags, oldTags);
+    const listed = await request('/?projectId=' + tagAlbum + '&limit=50');
+    assert.deepEqual(listed.find(p => p.id === cover).tags, oldTags);
+    await pool.query("UPDATE projects SET type='scenery' WHERE id=?", [tagAlbum]);
+    const scenery = await request('/scenery/random?random=0&limit=100');
+    assert.deepEqual(scenery.find(p => p.id === cover).tags, oldTags);
+    const page = await request('/api/projects/list?keyword=Legacy%20tag%20gallery');
+    assert.deepEqual(page.list[0].tags, ['校园', '活动']);
+    assert.match(page.list[0].coverUrl, /editor-cover[.]jpg/);
+    assert.equal(page.list[0].previewImages.length, 6);
+    assert.ok(!page.list[0].previewImages.some(p => p.id === cover));
+    const videosAlbum = await makeAlbum('Campus video material');
+    const fileOnly = await photo('archived-movie', videosAlbum);
+    await pool.query("UPDATE photos SET url='/uploads/old-interview.MOV?quality=full' WHERE id=?", [fileOnly]);
+    const withPlayback = await photo('old-playback', videosAlbum);
+    await pool.query("UPDATE photos SET playback_url='/uploads/proxy.mp4' WHERE id=?", [withPlayback]);
+    const recentClip = await photo('current-clip', videosAlbum, actor, sourceUnit, 'video');
+    const stills = [];
+    for (let i = 0; i < 12; i++) stills.push(await photo('newer-still-' + i, videosAlbum));
+    await pool.query("UPDATE photos SET playback_url='/uploads/old-preview.JPG?size=small' WHERE id=?", [stills[0]]);
+    await pool.query("UPDATE photos SET created_at='2024-01-01' WHERE id IN (?)", [[fileOnly, withPlayback, recentClip]]);
+    const legacyMediaPage = await request('/?projectId=' + videosAlbum + '&limit=500&includeVideoAnalysis=1');
+    assert.equal(legacyMediaPage.length, 10);
+    assert(legacyMediaPage.every(row => row.type !== 'video'));
+    const videoUrl = '/?projectId=' + videosAlbum + '&limit=2&mediaType=video&cursor=';
+    const videosPage = await request(videoUrl);
+    assert.deepEqual(videosPage.list.map(row => row.id), [recentClip, withPlayback]);
+    assert.equal(videosPage.hasMore, true);
+    await photo('newly-imported-video', videosAlbum, actor, sourceUnit, 'video');
+    const lastVideos = await request(videoUrl + videosPage.nextCursor);
+    assert.deepEqual(lastVideos.list.map(row => row.id), [fileOnly]);
+    assert.equal(lastVideos.list[0].mediaType, 'video');
+    assert.equal(lastVideos.hasMore, false);
+    assert.equal(lastVideos.nextCursor, null);
+    assert.equal((await transfer([fileOnly], local, 'copy', 400)).error, 'ALBUM_TRANSFER_PHOTOS_ONLY');
+    assert.equal((await transfer([withPlayback], local, 'move', 400)).error, 'ALBUM_TRANSFER_PHOTOS_ONLY');
+    const imagesUrl = '/?projectId=' + videosAlbum + '&mediaType=image&limit=7&cursor=';
+    const firstImages = await request(imagesUrl);
+    assert.deepEqual(firstImages.list.map(row => row.id), stills.toReversed().slice(0, 7));
+    await photo('newer-than-cursor', videosAlbum);
+    const lastImages = await request(imagesUrl + firstImages.nextCursor);
+    assert.deepEqual(lastImages.list.map(row => row.id), stills.toReversed().slice(7));
+    assert.equal(lastImages.hasMore, false);
+    const dated = [await makeAlbum('Calendar A'), await makeAlbum('Calendar B')];
+    await pool.query("UPDATE projects SET event_date='2024-02-29', created_at='2024-01-01' WHERE id IN (?)", [dated]);
+    for (const [index, expected] of dated.toReversed().entries()) {
+      const page = await request('/api/projects/list?keyword=2024-02-29&dateFrom=2024-02-29&dateTo=2024-02-29&pageSize=1&page=' + (index + 1));
+      assert.equal(page.total, 2);
+      assert.equal(page.list[0].id, expected);
+      assert.equal(page.hasMore, index === 0);
+    }
+    const excluded = await request('/api/projects/list?keyword=Calendar&dateFrom=2024-03-01');
+    assert.equal(excluded.total, 0);
+    const latest = await request('/api/projects/?limit=50');
+    assert.match(latest.find(p => p.id === tagAlbum).coverUrl, /editor-cover[.]jpg/);
+    const details = await request('/api/projects/' + tagAlbum + '?includeFaces=0');
+    assert.match(details.coverFullUrl, /editor-cover[.]jpg/);
+    assert.deepEqual(details.photos.find(p => p.id === cover).tags, oldTags);
+    const context = await require('../lib/news_photo_context').hydrateNewsPhotoContext(
+      {user: {id: actor, organization_id: org, role: 'photographer'}, get: () => undefined}, {selectedPhotos: [{id: cover}]});
+    assert.deepEqual(context.selectedPhotos[0].tags, oldTags);
+    assert.deepEqual(context.photoContext.albums[0].tags, ['校园', '活动']);
+    const legacyPicks = await require('../lib/photo_search').searchPhotos({
+      orgId: org, unitId: sourceUnit, userId: actor, projectId: tagAlbum,
+      q: '人工推荐', enableAi: false, faceSearchAllowed: false,
+    });
+    assert.deepEqual(legacyPicks.list.map(p => [p.id, p.tags]), [[cover, oldTags]]);
+    const repaired = await request('/' + cover, {method: 'PATCH', data: {recommend: true}});
+    assert.deepEqual(repaired.tags, oldTags);
+    assert.deepEqual((await readPhoto(cover)).tags, oldTags);
+    await pool.query(`UPDATE projects SET admin_id=?, description='活动纪实', event_date='2026-11-23',
+      meta=JSON_OBJECT('eventDate', '2026-11-23', 'origin', 'archive') WHERE id=?`, [actor, tagAlbum]);
+    const updateAlbum = data => request('/api/projects/' + tagAlbum + '/update', {data});
+    const renamed = await updateAlbum({projectName: '重命名的活动'});
+    assert.deepEqual(renamed.tags, ['校园', '活动'], 'Renaming from the desktop must preserve album tags');
+    assert.equal(renamed.description, '活动纪实');
+    assert.equal(renamed.eventDate, '2026-11-23');
+    const calendarEntry = await request('/api/projects/' + tagAlbum + '?includeFaces=0');
+    assert.equal(calendarEntry.eventDate, '2026-11-23');
+    assert.equal(renamed.meta.eventDate, '2026-11-23');
+    assert.equal(renamed.meta.origin, 'archive');
+    const [albumDate] = await pool.query("SELECT DATE_FORMAT(event_date, '%Y-%m-%d') AS iso FROM projects WHERE id=?", [tagAlbum]);
+    assert.equal(albumDate[0].iso, '2026-11-23');
+    const cleared = await updateAlbum({projectName: '重命名的活动', description: '', eventDate: null, tags: []});
+    assert.deepEqual(cleared.tags, []);
+    assert.equal(cleared.description, '');
+    assert.equal(cleared.eventDate, null);
+    assert.deepEqual(cleared.meta, {origin: 'archive'});
     console.log('album photo transfer: permissions, independent media, face and similarity data, and rollback passed');
   } finally {
     await new Promise(resolve => server.close(resolve));

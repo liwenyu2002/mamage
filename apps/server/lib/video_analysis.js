@@ -273,8 +273,8 @@ async function analyzeVideo(input, duration = 0, options = {}) {
   let globalEvidence = null;
   let globalEvidenceFrameCount = 0;
   let transcript = sourceHasAudio
-    ? { status: options.includeTranscript === false ? 'disabled' : 'pending', segments: [], text: '' }
-    : { status: 'unavailable', segments: [], text: '', error: 'source has no audio stream' };
+    ? { status: options.includeTranscript === false || options.includeAudio === false ? 'disabled' : 'pending', segments: [], text: '' }
+    : { status: 'unavailable', segments: [], text: '', reason: 'no-audio', error: 'source has no audio stream' };
   try {
     if (semanticEnabled) await fs.promises.mkdir(frameDir, { recursive: true });
     for (const scene of scenes) {

@@ -166,10 +166,3 @@ export async function exportPersonalZip(items, options = {}, onProgress) {
   check(options.signal);
   return { blob, results };
 }
-
-export function downloadPersonalBlob(blob, name) {
-  const url = URL.createObjectURL(blob), anchor = document.createElement('a');
-  anchor.href = url; anchor.download = name; anchor.rel = 'noopener'; document.body.appendChild(anchor);
-  anchor.click(); anchor.remove();
-  setTimeout(() => URL.revokeObjectURL(url), 60000);
-}

@@ -1,7 +1,8 @@
 const crypto = require('node:crypto');
+const { resolveReferenceRows } = require('./face_review_history');
 const { modelVersion, normalizeEvidence, ratioBox } = require('./person_visual_evidence');
 const { normalizeProfile } = require('./person_visual_inference');
-const { usableFaceSql } = require('./face_result_policy');
+const { usableFaceSql, identitySourceFor, identityLabel, faceReviewReason } = require('./face_result_policy');
 const VERSION = 'face-bound-profile-20261016-v1';
 const enabled = () => process.env.PHOTO_PERSON_OBSERVATIONS_ENABLED === '1';
 
@@ -11,16 +12,21 @@ function sourceKey(face) {
     ratioBox(face), face.photoUrl || null, face.thumbUrl || null])).digest('hex');
 }
 
-async function loadPhotoFaces(photoIds, db = require('../db').pool) {
+async function loadPhotoFaces(photoIds, db = require('../db').pool, reviewOrganization) {
   if (!photoIds.length) return [];
   const [faces] = await db.query(`SELECT pf.id,pf.photo_id AS photoId,pf.person_id AS personId,fp.name AS personName,
     pf.face_no AS faceNo,pf.status,pf.bbox_x AS x,pf.bbox_y AS y,pf.bbox_w AS w,pf.bbox_h AS h,pf.bbox_unit AS unit,
-    pf.image_width AS imageWidth,pf.image_height AS imageHeight,p.url AS photoUrl,p.thumb_url AS thumbUrl
+    pf.image_width AS imageWidth,pf.image_height AS imageHeight,p.url AS photoUrl,p.thumb_url AS thumbUrl,
+    reviewed.sample_kind,reviewed.event_id,JSON_UNQUOTE(JSON_EXTRACT(pf.extra,'$.clusterDecision')) AS clusterDecision
     FROM photo_faces pf JOIN photos p ON p.id=pf.photo_id
     LEFT JOIN face_persons fp ON fp.id=pf.person_id AND fp.organization_id=pf.organization_id
+    LEFT JOIN face_identity_feedback reviewed ON reviewed.face_id=pf.id AND reviewed.photo_id=pf.photo_id
+      AND reviewed.organization_id=pf.organization_id AND reviewed.person_id <=> pf.person_id
     WHERE pf.photo_id IN (?) AND pf.organization_id=p.organization_id AND COALESCE(p.type,'')<>'video'
       AND ${usableFaceSql('pf')} ORDER BY pf.photo_id,pf.face_no,pf.id`, [photoIds]);
-  return faces;
+  if (!reviewOrganization) return faces;
+  const rows = faces.map(face => ({...face, face_id:face.id, person_id:face.personId}));
+  return resolveReferenceRows(db, reviewOrganization, rows);
 }
 
 async function currentObservationRows(faces, db) {
@@ -97,8 +103,11 @@ async function saveObservation(face, raw, db = require('../db').pool) {
 function presentPeople(faces, observations) {
   return faces.map(face => {
     const value = observations.get(Number(face.id));
+    const identitySource = identitySourceFor(face);
     return { faceId: Number(face.id), faceNo: Number(face.faceNo), personId: face.personId ? Number(face.personId) : null,
-      personName: face.personName || null, identityStatus: face.status, bbox: ratioBox(face),
+      personName: face.personName || null, identityStatus: face.status, identitySource,
+      identityLabel: identityLabel(face.status, identitySource), bbox: ratioBox(face),
+      reviewReason: faceReviewReason(face.status, face.personId, face.clusterDecision),
       status: value ? (value.binding === 'clear' ? 'ready' : 'uncertain') : 'not-analyzed',
       ...(value ? { binding: value.binding, visibility: value.visibility, colors: value.colors,
         ...value.profile, analyzedAt: value.analyzedAt } : {}) };

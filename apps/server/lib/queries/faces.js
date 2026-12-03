@@ -1,6 +1,20 @@
 // 人脸（photo_faces）与人物（face_persons）的 dao 层。
 // 只放 SQL 与行整形；权限判定、审计事件、错误码仍留在 routes/faces.js。
-const { usableFaceSql } = require('../face_result_policy');
+const { usableFaceSql, PROTECTED_FEEDBACK_KINDS_SQL } = require('../face_result_policy');
+
+async function lockPhotoLocation(conn, photoId) {
+  const [rows] = await conn.query(
+    'SELECT project_id AS projectId, organization_id AS organizationId, unit_id AS unitId FROM photos WHERE id = ? FOR UPDATE',
+    [photoId]);
+  return rows[0] || null;
+}
+
+async function countUsablePhotoFaces(db, photoId, { lock = false } = {}) {
+  const [rows] = await db.query(
+    `SELECT COUNT(*) AS c FROM photo_faces WHERE photo_id = ? AND ${usableFaceSql()}${lock ? ' FOR UPDATE' : ''}`,
+    [photoId]);
+  return Number(rows[0]?.c) || 0;
+}
 
 /** 人脸检索审计写入（每次访问记一条） */
 async function insertAccessAudit(db, { orgId, unitId, userId, photoId = null }) {
@@ -9,14 +23,6 @@ async function insertAccessAudit(db, { orgId, unitId, userId, photoId = null }) 
        (organization_id, unit_id, user_id, action, resource_type, resource_id)
      VALUES (?, ?, ?, 'face.search', 'photo', ?)`,
     [orgId, unitId, userId, Number.isSafeInteger(photoId) ? photoId : null]);
-}
-
-/** 锁住某人物名下所有可用人脸 */
-async function lockUsableFacesOfPerson(conn, personId, orgId) {
-  const [rows] = await conn.query(
-    `SELECT * FROM photo_faces WHERE person_id = ? AND organization_id = ? AND ${usableFaceSql()} FOR UPDATE`,
-    [personId, orgId]);
-  return rows || [];
 }
 
 /** 取下一个人物编号（组织内自增，行锁保护） */
@@ -31,13 +37,6 @@ async function insertFacePerson(conn, { orgId, personNo, name, note, createdBy }
     'INSERT INTO face_persons (organization_id, person_no, name, note, created_by) VALUES (?, ?, ?, ?, ?)',
     [orgId, personNo, name || null, note || null, createdBy ?? null]);
   return result;
-}
-
-/** 批量取人脸的 extra（合并/拆分时逐脸合并元数据） */
-async function listFaceExtras(conn, faceIds) {
-  if (!Array.isArray(faceIds) || !faceIds.length) return [];
-  const [rows] = await conn.query('SELECT id, extra FROM photo_faces WHERE id IN (?)', [faceIds]);
-  return rows || [];
 }
 
 /** 把一张脸改挂到目标人物（带原人物与组织约束，防越权） */
@@ -70,10 +69,8 @@ async function setFacePerson(db, { faceId, personId }) {
 
 module.exports = {
   insertAccessAudit,
-  lockUsableFacesOfPerson,
   nextPersonNo,
   insertFacePerson,
-  listFaceExtras,
   reassignFace,
   pickBestFaceId,
   setPersonCover,
@@ -142,14 +139,14 @@ async function findPersonIdForLabel(conn, { personId, orgId, appendOrgScope }) {
   return rows && rows.length ? rows[0] : null;
 }
 
-async function findPersonIdByName(conn, { name, orgId, appendOrgScope }) {
-  const params = [name];
-  let sql = appendOrgScope('SELECT id FROM face_persons WHERE name = ?', 'face_persons', orgId, params);
-  sql += ` ORDER BY EXISTS (SELECT 1 FROM photo_faces named
-    WHERE named.person_id = face_persons.id AND ${usableFaceSql('named')}) DESC,
-    updated_at DESC, id DESC LIMIT 1`;
-  const [rows] = await conn.query(sql, params);
-  return rows && rows.length ? Number(rows[0].id) : null;
+async function findLabelCandidates(conn, { name, orgId }) {
+  const [profiles] = await conn.query(`SELECT p.id, p.name, p.employee_no AS employeeNo, p.department, p.title,
+    EXISTS (SELECT 1 FROM photo_faces f WHERE f.person_id = p.id AND ${usableFaceSql('f')}) AS hasFaces
+    FROM face_persons p WHERE p.name = ? AND p.organization_id <=> ?
+      AND p.status = 'active' ORDER BY hasFaces DESC, p.updated_at DESC, p.id DESC FOR UPDATE`, [name, orgId]);
+  const active = profiles.filter(person => Number(person.hasFaces) > 0);
+  return (active.length ? active : profiles).map(({id, name, employeeNo, department, title}) =>
+    ({personId: String(id), name, employeeNo, department, title}));
 }
 
 async function nextPersonNoScoped(conn, { orgId, appendOrgScope }) {
@@ -181,12 +178,44 @@ async function deleteFacesOfPhoto(conn, { photoId, orgId }) {
 }
 
 module.exports.lockFaceById = lockFaceById;
+module.exports.lockPhotoLocation = lockPhotoLocation;
+module.exports.countUsablePhotoFaces = countUsablePhotoFaces;
 module.exports.findPersonIdForLabel = findPersonIdForLabel;
-module.exports.findPersonIdByName = findPersonIdByName;
+module.exports.findLabelCandidates = findLabelCandidates;
 module.exports.nextPersonNoScoped = nextPersonNoScoped;
 module.exports.insertFacePersonSimple = insertFacePersonSimple;
 module.exports.setFacePersonStatus = setFacePersonStatus;
 module.exports.deleteFacesOfPhoto = deleteFacesOfPhoto;
+
+const gridFaceColumns = `pf.id, pf.face_no, pf.photo_id, pf.project_id, pf.status, pf.created_at,
+  pf.bbox_x, pf.bbox_y, pf.bbox_w, pf.bbox_h, pf.bbox_unit, pf.image_width, pf.image_height`;
+const gridPhotoColumns = `p.title AS photo_title, p.description AS photo_description,
+  p.project_id AS photo_project_id, pr.name AS project_name, p.url AS photo_url, p.thumb_url AS photo_thumb_url`;
+const recentFaceOrder = 'pf.created_at DESC, pf.id DESC';
+
+async function countPersonFaces(db, scope) {
+  const [rows] = await db.query(`SELECT COUNT(*) AS total ${scope.sql}`, scope.params);
+  return Number(rows[0]?.total) || 0;
+}
+
+async function listPersonFacePage(db, scope, limit, offset, order) {
+  const albumRank = order === 'albums' ? `ROW_NUMBER() OVER (PARTITION BY p.project_id ORDER BY ${recentFaceOrder}), ` : '';
+  return queryRows(db, { sql: `SELECT ${gridFaceColumns}, ${gridPhotoColumns} ${scope.sql}
+    ORDER BY ${albumRank}${recentFaceOrder} LIMIT ? OFFSET ?`, params: [...scope.params, limit, offset] });
+}
+
+async function listSplitPreviewFaces(db, scope, seeds, limit) {
+  return queryRows(db, { sql: `SELECT ${gridFaceColumns}, ${gridPhotoColumns},
+    pf.model_name, pf.model_version, pf.normalized_embedding, pf.embedding ${scope.sql}
+    ORDER BY pf.id IN (?) DESC, ${recentFaceOrder} LIMIT ?`, params: [...scope.params, seeds, limit] });
+}
+
+async function lockSplitAssignments(db, scope, ids) {
+  return queryRows(db, { sql: `SELECT pf.* ${scope.sql} AND pf.id IN (?) ORDER BY pf.id FOR UPDATE`,
+    params: [...scope.params, ids] });
+}
+
+Object.assign(module.exports, { countPersonFaces, listPersonFacePage, listSplitPreviewFaces, lockSplitAssignments });
 
 /** 人物关联照片总数（scope 由 routes 的关系范围片段提供） */
 async function countRelatedPhotos(db, scope) {
@@ -226,6 +255,22 @@ async function copyUsablePhotoFaces(conn, { sourcePhotoId, photoId, projectId, o
      WHERE f.photo_id = ? AND f.organization_id = ? AND ${usableFaceSql('f')}`,
     [photoId, projectId, sourcePhotoId, orgId]
   );
+  if (result.affectedRows) {
+    await conn.query(
+      `INSERT INTO face_identity_feedback
+         (organization_id, person_id, face_id, photo_id, sample_kind, normalized_embedding,
+          bbox, model_name, model_version, event_id)
+       SELECT target.organization_id, target.person_id, target.id, target.photo_id, 'inherited', NULL,
+              reviewed.bbox, reviewed.model_name, reviewed.model_version, reviewed.event_id
+       FROM photo_faces target
+       JOIN photo_faces source ON source.photo_id = ? AND source.face_no = target.face_no
+           AND source.organization_id = target.organization_id
+       JOIN face_identity_feedback reviewed ON reviewed.face_id = source.id
+           AND reviewed.photo_id = source.photo_id AND reviewed.organization_id = source.organization_id
+           AND reviewed.person_id <=> target.person_id AND reviewed.sample_kind IN ${PROTECTED_FEEDBACK_KINDS_SQL}
+       WHERE target.photo_id = ? AND target.organization_id = ?`,
+      [sourcePhotoId, photoId, orgId]);
+  }
   return result.affectedRows;
 }
 
@@ -250,9 +295,36 @@ async function insertDetectedFace(conn, face) {
 }
 
 /** 人物资料更新（动态 sets 由路由拼接） */
-async function updatePersonDynamic(db, { sql, params }) {
-  const [result] = await db.query(sql, params);
-  return Number(result && result.affectedRows) || 0;
+async function updatePersonProfile(db, { personId, orgId, userId, fields }) {
+  const conn = await db.getConnection();
+  try {
+    await conn.beginTransaction();
+    const [[person]] = await conn.query(`SELECT id, name, employee_no AS employeeNo, department FROM face_persons
+      WHERE id = ? AND organization_id <=> ? FOR UPDATE`, [personId, orgId]);
+    if (!person) { await conn.rollback(); return { missing: true }; }
+    const name = fields.name ?? person.name;
+    const number = fields.employee_no ?? person.employeeNo ?? '';
+    const department = fields.department ?? person.department ?? '';
+    if (name && (name !== person.name || number !== (person.employeeNo || '') || department !== (person.department || ''))) {
+      const [peers] = await conn.query(`SELECT id, employee_no AS employeeNo, department FROM face_persons WHERE name = ?
+        AND id <> ? AND organization_id <=> ? AND EXISTS (SELECT 1 FROM photo_faces active
+          WHERE active.person_id = face_persons.id AND ${usableFaceSql('active')}) FOR UPDATE`, [name, personId, orgId]);
+      const conflict = peers.find(peer => {
+        if (number || peer.employeeNo) return number === peer.employeeNo;
+        return !department || !peer.department || department === peer.department;
+      });
+      if (conflict) { await conn.rollback(); return { conflictId: conflict.id }; }
+    }
+    const entries = Object.entries(fields).filter(([, value]) => value !== undefined);
+    await conn.query(`UPDATE face_persons SET ${entries.map(([column]) => column + ' = ?').join(', ')},
+      updated_by = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ? AND organization_id <=> ?`,
+      [...entries.map(([, value]) => value), userId, personId, orgId]);
+    await conn.commit();
+    return { updated: true };
+  } catch (error) {
+    await conn.rollback();
+    throw error;
+  } finally { conn.release(); }
 }
 
 /** 按 code 取分享链接（人脸"找自己"入口用） */
@@ -263,13 +335,7 @@ async function findShareLinkByCode(db, code) {
   return rows && rows.length ? rows[0] : null;
 }
 
-async function listPhotoIdsByScope(db, { sql, params }) {
-  const [rows] = await db.query(sql, params);
-  return (rows || []).map((row) => Number(row.photo_id ?? row.id)).filter(Boolean);
-}
-
 module.exports.insertDetectedFace = insertDetectedFace;
 module.exports.copyUsablePhotoFaces = copyUsablePhotoFaces;
-module.exports.updatePersonDynamic = updatePersonDynamic;
+module.exports.updatePersonProfile = updatePersonProfile;
 module.exports.findShareLinkByCode = findShareLinkByCode;
-module.exports.listPhotoIdsByScope = listPhotoIdsByScope;

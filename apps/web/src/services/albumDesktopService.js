@@ -1,3 +1,5 @@
+import { workspaceHeaders } from '../utils/workspaceHeaders.mjs';
+import { parseRecordId } from '../utils/recordId';
 import { request } from './request';
 
 const desktopPreferences = ({ pins, recentItems, colors, sharedFolderLocations = {}, sharedRootAlbums = [], sharedRootFolders = [] } = {}) => ({
@@ -6,11 +8,14 @@ const desktopPreferences = ({ pins, recentItems, colors, sharedFolderLocations =
 
 export const loadAlbumDesktop = async () => {
   const data = await request('/api/album-desktop', { timeoutMs: 20000 });
-  return { ...data, preferences: desktopPreferences(data.preferences) };
+  const groups = data.groups.map(group => ({ ...group,
+    projectIds: [...new Set((Array.isArray(group.projectIds) ? group.projectIds : []).map(parseRecordId).filter(Boolean))],
+  }));
+  return { ...data, groups, preferences: desktopPreferences(data.preferences) };
 };
 export const saveAlbumDesktop = (data, scope) => request('/api/album-desktop/state', { method: 'PUT', data: { ...data,
   ...(data.preferences ? { preferences: desktopPreferences(data.preferences) } : {}), scope, sharedReferencesVersion: 1 },
-  headers: scope ? { 'x-mamage-unit-id': scope.unitId ? String(scope.unitId) : 'legacy' } : undefined, timeoutMs: 20000 });
+  headers: scope ? workspaceHeaders(scope.unitId) : undefined, timeoutMs: 20000 });
 
 // Coalesce fast interactions, serialize writes, and never overwrite another tab's revision.
 export function createDesktopSaver(initial, onError, onStatus) {

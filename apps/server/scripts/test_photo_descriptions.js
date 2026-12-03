@@ -45,6 +45,15 @@ test('details normalize whitespace and are bounded without splitting surrogate p
   assert.equal(parsed('景'.repeat(700) + '。' + '物'.repeat(200)), '景'.repeat(700) + '。');
 });
 
+test('OCR separates an explicit empty transcription from an unavailable one and keeps complete Unicode characters', () => {
+  const read = ocrText => tags.parseVisionResponse(JSON.stringify({ ocrText })).ocrText;
+  assert.equal(read('  学院\n  开放日  '), '学院 开放日');
+  assert.equal(read('  '), '');
+  for (const value of [undefined, null, 0, false, {}, []]) assert.equal(read(value), undefined);
+  assert.equal(tags.parseVisionResponse('description=老格式').ocrText, undefined);
+  assert.equal(read('字'.repeat(499) + '𠮷后'), '字'.repeat(499) + '𠮷');
+});
+
 test('scored Hub generation and a bounded visual review preserve quality and grounding rules', async () => {
   const image = await sharp({ create: { width: 80, height: 80, channels: 3, background: '#888' } }).jpeg().toBuffer();
   const server = http.createServer((_req, res) => { res.writeHead(200, { 'Content-Type': 'image/jpeg' }); res.end(image); });
@@ -80,10 +89,12 @@ test('scored Hub generation and a bounded visual review preserve quality and gro
     const result = await tags.analyzePhoto(`http://127.0.0.1:${server.address().port}/photo?private-signature`);
     assert.equal(calls, 2);
     assert.equal(result.descriptionReviewStatus, 'reviewed');
+    assert.equal(result.ocrText, '');
     assert.equal(result.description, '空椅子摆放在室内。');
     assert.equal(result.detailedDescription, '几排空椅子朝向前方。');
     assert.ok(Number.isFinite(result.score));
     assert.ok(result.quality.tech);
+    assert.equal('AI ' + result.quality.tier, result.tags[0]);
     assert.ok(result.tags.includes('无人'));
   } finally {
     hub.vision = previousVision;

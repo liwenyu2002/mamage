@@ -16,47 +16,39 @@ const { pool } = require('../db');
 const { detectFacesForPhoto } = require('../lib/face_detector');
 const { detectAndClusterPhoto } = require('../lib/face_auto_pipeline');
 const { hasProtectedFaces } = require('../lib/face_feedback');
+const { lockPhotoLocation } = require('../lib/queries/faces');
 
-function parseArgs(argv) {
-  const out = {};
-  for (const raw of argv) {
-    if (!raw || !raw.startsWith('--')) continue;
-    const body = raw.slice(2);
-    if (!body) continue;
-    const eq = body.indexOf('=');
-    if (eq === -1) {
-      out[body] = true;
-      continue;
+const { parseArgs } = require('node:util');
+const { parseRecordId } = require('../lib/record_id');
+const { MIN_THRESHOLD, MAX_THRESHOLD } = require('../lib/face_cluster_config');
+
+function readBackfillOptions(raw) {
+  const flags = { force: false, dryRun: false, withCluster: true, resetOrg: false, help: false };
+  const numbers = { photoId: null, projectId: null, orgId: null, defaultOrgId: null, limit: 100, offset: 0 };
+  const options = Object.fromEntries([...Object.keys(flags), ...Object.keys(numbers), 'threshold'].map(key => [key, { type: 'string' }]));
+  const args = raw.map((arg, i) => arg.startsWith('--') && Object.hasOwn(flags, arg.slice(2))
+    && (!raw[i + 1] || raw[i + 1].startsWith('--')) ? arg + '=true' : arg);
+  const { values } = parseArgs({ args, options });
+  const result = { ...flags, ...numbers, threshold: null };
+  for (const [key, value] of Object.entries(values)) {
+    if (Object.hasOwn(flags, key)) {
+      if (/^(1|true|yes|y)$/i.test(value)) result[key] = true;
+      else if (/^(0|false|no|n)$/i.test(value)) result[key] = false;
+      else throw Error(`--${key} expects a boolean`);
+    } else if (key === 'threshold') {
+      const n = Number(value);
+      if (!Number.isFinite(n) || n < MIN_THRESHOLD || n > MAX_THRESHOLD) {
+        throw Error(`--threshold must be between ${MIN_THRESHOLD} and ${MAX_THRESHOLD}`);
+      }
+      result.threshold = n;
+    } else {
+      const id = key === 'offset' && value === '0' ? 0 : parseRecordId(value);
+      if (id == null) throw Error(`Invalid --${key}: expected ${key === 'offset' ? 'a nonnegative' : 'a positive'} integer`);
+      result[key] = id;
     }
-    const k = body.slice(0, eq).trim();
-    const v = body.slice(eq + 1).trim();
-    if (k) out[k] = v;
   }
-  return out;
-}
-
-function toPositiveInt(v, fallback = null) {
-  if (v === undefined || v === null || v === '') return fallback;
-  const n = Number(v);
-  if (!Number.isFinite(n)) return fallback;
-  const i = Math.floor(n);
-  return i > 0 ? i : fallback;
-}
-
-function toNonNegativeInt(v, fallback = 0) {
-  if (v === undefined || v === null || v === '') return fallback;
-  const n = Number(v);
-  if (!Number.isFinite(n)) return fallback;
-  const i = Math.floor(n);
-  return i >= 0 ? i : fallback;
-}
-
-function boolFlag(v, fallback = false) {
-  if (v === undefined || v === null) return fallback;
-  if (v === true) return true;
-  const s = String(v).trim().toLowerCase();
-  if (!s) return fallback;
-  return s === '1' || s === 'true' || s === 'yes' || s === 'y';
+  if (result.resetOrg && !result.orgId) throw Error('--resetOrg requires --orgId=<id>');
+  return result;
 }
 
 function printUsage() {
@@ -160,20 +152,30 @@ async function loadPhotos({ photoId, projectId, orgId, limit, offset }) {
   return rows || [];
 }
 
-async function getExistingFaceCount(photoId) {
-  const [rows] = await pool.query('SELECT COUNT(*) AS c FROM photo_faces WHERE photo_id = ?', [photoId]);
+async function getExistingFaceCount(photoId, conn = pool, lock = false) {
+  const [rows] = await conn.query(`SELECT COUNT(*) AS c FROM photo_faces WHERE photo_id = ?${lock ? ' FOR UPDATE' : ''}`, [photoId]);
   return rows && rows[0] ? Number(rows[0].c) || 0 : 0;
 }
 
-async function writeFaces({ photo, orgIdForInsert, normalizedFaces }) {
-  if (await hasProtectedFaces(pool, photo.id, orgIdForInsert)) return;
+async function writeFaces({ photo, orgIdForInsert, normalizedFaces, force }) {
+  if (await hasProtectedFaces(pool, photo.id, orgIdForInsert)) return 'manual_faces_protected';
   const conn = await pool.getConnection();
   try {
     await conn.beginTransaction();
+    const current = await lockPhotoLocation(conn, photo.id);
+    if (!current || Number(current.organizationId) !== Number(photo.organizationId)
+      || Number(current.projectId) !== Number(photo.projectId)) {
+      await conn.rollback();
+      return current ? 'photo_scope_changed' : 'photo_not_found';
+    }
+    if (!force && await getExistingFaceCount(photo.id, conn, true)) {
+      await conn.rollback();
+      return 'already_has_faces';
+    }
     await conn.query('DELETE FROM photo_faces WHERE photo_id = ?', [photo.id]);
     if (await hasProtectedFaces(conn, photo.id, orgIdForInsert)) {
       await conn.rollback();
-      return;
+      return 'manual_faces_protected';
     }
 
     if (normalizedFaces.length > 0) {
@@ -234,24 +236,39 @@ async function writeFaces({ photo, orgIdForInsert, normalizedFaces }) {
   }
 }
 
-async function main() {
-  const argv = parseArgs(process.argv.slice(2));
-  if (argv.help) {
-    printUsage();
-    return;
-  }
+async function resetOrganizationFaces(db, orgId) {
+  const conn = await db.getConnection();
+  try {
+    await conn.beginTransaction();
+    // A label or a profile edit already in progress must finish before the protection check.
+    await conn.query('SELECT COUNT(*) FROM face_persons WHERE organization_id = ? FOR UPDATE', [orgId]);
+    await conn.query('SELECT COUNT(*) FROM photo_faces WHERE organization_id = ? FOR UPDATE', [orgId]);
+    const [feedback] = await conn.query('SELECT id FROM face_identity_feedback WHERE organization_id = ? LIMIT 1 FOR UPDATE', [orgId]);
+    const [separations] = await conn.query('SELECT person_low_id FROM face_person_separations WHERE organization_id = ? LIMIT 1 FOR UPDATE', [orgId]);
+    const [profiles] = await conn.query(`SELECT id FROM face_persons WHERE organization_id = ? AND (
+      updated_by IS NOT NULL OR NULLIF(name, '') IS NOT NULL OR
+      (NULLIF(note, '') IS NOT NULL AND note <> 'auto-cluster') OR source IN ('import', 'merge') OR
+      status <> 'active' OR importance <> 0 OR merged_into IS NOT NULL OR
+      COALESCE(NULLIF(alias,''),NULLIF(employee_no,''),NULLIF(department,''),NULLIF(title,''),
+        NULLIF(email,''),NULLIF(phone,''),NULLIF(summary,'')) IS NOT NULL OR
+      JSON_LENGTH(tags) > 0 OR JSON_LENGTH(profile) > 0) LIMIT 1 FOR UPDATE`, [orgId]);
+    if (feedback.length || separations.length || profiles.length) {
+      throw new Error('Organization has face corrections or curated person profiles; reset is blocked to preserve them');
+    }
+    const [faces] = await conn.query('DELETE FROM photo_faces WHERE organization_id = ?', [orgId]);
+    const [people] = await conn.query('DELETE FROM face_persons WHERE organization_id = ?', [orgId]);
+    await conn.commit();
+    return { faces: faces.affectedRows, people: people.affectedRows };
+  } catch (err) {
+    await conn.rollback();
+    throw err;
+  } finally { conn.release(); }
+}
 
-  const photoId = toPositiveInt(argv.photoId, null);
-  const projectId = toPositiveInt(argv.projectId, null);
-  const orgId = toPositiveInt(argv.orgId, null);
-  const defaultOrgId = toPositiveInt(argv.defaultOrgId, null);
-  const limit = toPositiveInt(argv.limit, 100);
-  const offset = toNonNegativeInt(argv.offset, 0);
-  const force = boolFlag(argv.force, false);
-  const dryRun = boolFlag(argv.dryRun, false);
-  const withCluster = boolFlag(argv.withCluster, true);
-  const threshold = argv.threshold !== undefined ? Number(argv.threshold) : null;
-  const resetOrg = boolFlag(argv.resetOrg, false);
+async function main() {
+  const { help, photoId, projectId, orgId, defaultOrgId, limit, offset, force, dryRun, withCluster, threshold, resetOrg }
+    = readBackfillOptions(process.argv.slice(2));
+  if (help) return printUsage();
 
   const startedAt = Date.now();
   const photos = await loadPhotos({ photoId, projectId, orgId, limit, offset });
@@ -273,15 +290,9 @@ async function main() {
   if (resetOrg) {
     if (dryRun) {
       console.log('[backfill_faces] resetOrg requested but dryRun=true, skip reset');
-    } else if (!orgId) {
-      throw new Error('--resetOrg requires --orgId=<id>');
     } else {
-      const [corrections] = await pool.query('SELECT id FROM face_identity_feedback WHERE organization_id = ? LIMIT 1', [orgId]);
-      if (corrections.length) throw new Error('Organization has manual face corrections; reset is blocked to preserve feedback');
-      console.log('[backfill_faces] resetting existing faces/persons for orgId=', orgId);
-      await pool.query('DELETE FROM photo_faces WHERE organization_id = ?', [orgId]);
-      await pool.query('DELETE FROM face_persons WHERE organization_id = ?', [orgId]);
-      console.log('[backfill_faces] reset done');
+      const removed = await resetOrganizationFaces(pool, orgId);
+      console.log('[backfill_faces] reset done', removed);
     }
   }
 
@@ -290,6 +301,7 @@ async function main() {
     processed: 0,
     skippedHasFaces: 0,
     skippedNoOrg: 0,
+    skippedDuringWrite: {},
     detectedFaces: 0,
     wrotePhotos: 0,
     wroteRows: 0,
@@ -310,7 +322,7 @@ async function main() {
         continue;
       }
 
-      const orgIdForInsert = toPositiveInt(p.organizationId, null) || defaultOrgId;
+      const orgIdForInsert = parseRecordId(p.organizationId) || defaultOrgId;
       if (!orgIdForInsert) {
         stats.skippedNoOrg += 1;
         console.log(`${label} skip (organization_id is null, provide --defaultOrgId)`);
@@ -321,12 +333,13 @@ async function main() {
         const r = await detectAndClusterPhoto({
           photoId: p.id,
           uploaderId: null,
-          force: true,
+          force,
+          expectedProjectId: projectId,
           organizationIdOverride: orgIdForInsert,
           matchThresholdOverride: Number.isFinite(threshold) ? threshold : null,
         });
         if (r && r.skipped) {
-          stats.skippedNoOrg += 1;
+          stats.skippedDuringWrite[r.reason] = (stats.skippedDuringWrite[r.reason] || 0) + 1;
           console.log(`${label} skip (${r.reason || 'skipped'})`);
           continue;
         }
@@ -347,7 +360,12 @@ async function main() {
       stats.detectedFaces += normalizedFaces.length;
 
       if (!dryRun) {
-        await writeFaces({ photo: p, orgIdForInsert, normalizedFaces });
+        const skipped = await writeFaces({ photo: p, orgIdForInsert, normalizedFaces, force });
+        if (skipped) {
+          stats.skippedDuringWrite[skipped] = (stats.skippedDuringWrite[skipped] || 0) + 1;
+          console.log(`${label} skip (${skipped})`);
+          continue;
+        }
         stats.wrotePhotos += 1;
         stats.wroteRows += normalizedFaces.length;
       }
@@ -372,7 +390,7 @@ async function main() {
   });
 }
 
-main()
+if (require.main === module) main()
   .catch((err) => {
     console.error('[backfill_faces] fatal:', err && err.stack ? err.stack : err);
     process.exitCode = 1;
@@ -382,3 +400,5 @@ main()
       await pool.end();
     } catch (e) {}
   });
+
+module.exports = { readBackfillOptions, resetOrganizationFaces };

@@ -1,4 +1,5 @@
 import React from 'react';
+import { createClientRequestId } from './utils/clientRequestId';
 import DOMPurify from 'dompurify';
 import { Button, Modal, TextArea, SegmentedControl } from './ui';
 import { IconSparkleAI, IconChevronLeft } from './ui/icons';
@@ -8,7 +9,7 @@ import { normalizeLayoutLibrary, templateLayout, captureStyleSource, buildStyleT
 import { docToHtml } from './wechat/docModel';
 import { imageRuns } from './wechat/imageGroups';
 
-export default function WechatLayoutPanel({ confirmed, current, existing, active = true, storageKey, onBack, onApply, onSaveContent }) {
+export default function WechatLayoutPanel({ headers, confirmed, current, existing, active = true, storageKey, onBack, onApply, onSaveContent }) {
   const jobKey = storageKey ? `${storageKey}:layout-job` : null;
   const finishedKey = jobKey ? `${jobKey}:finished` : null;
   const readFinished = () => {
@@ -69,7 +70,7 @@ export default function WechatLayoutPanel({ confirmed, current, existing, active
   }).html, [preview]);
   React.useEffect(() => {
     const controller = new AbortController();
-    request('/api/wechat-style/monitor-templates', { signal: controller.signal }).then(data => {
+    request('/api/wechat-style/monitor-templates', { signal: controller.signal, headers }).then(data => {
       if (controller.signal.aborted) return;
       const templates = Array.isArray(data.templates) ? data.templates : [];
       const brandImageSets = Array.isArray(data.brandImageSets) ? data.brandImageSets : [];
@@ -77,7 +78,7 @@ export default function WechatLayoutPanel({ confirmed, current, existing, active
       setTemplate(previous => templates.some(item => item.id === previous) ? previous : templates[0]?.id || '');
     }).catch(() => { if (!controller.signal.aborted) setObserved(previous => ({ ...previous, loading: false, error: '推文观察库样式暂时无法读取' })); });
     return () => controller.abort();
-  }, []);
+  }, [headers]);
   const clearFinished = () => {
     try { if (finishedKey) localStorage.removeItem(finishedKey); } catch (e) { /* ignore */ }
     setFinished(null);
@@ -116,10 +117,10 @@ export default function WechatLayoutPanel({ confirmed, current, existing, active
     let timer, misses = 0;
     const poll = async () => {
       try {
-        const response = await request(`/api/wechat-compositions/layout/${pending.clientRequestId}`, { signal: controller.signal });
+        const response = await request(`/api/wechat-compositions/layout/${pending.clientRequestId}`, { signal: controller.signal, headers });
         if (controller.signal.aborted) return;
         if (response.status === 'succeeded' && response.result?.plan) {
-          const library = await request('/api/wechat-style/blocks', { signal: controller.signal });
+          const library = await request('/api/wechat-style/blocks', { signal: controller.signal, headers });
           if (controller.signal.aborted) return;
           const plan = { ...response.result.plan, imageLayout: pending.imageLayout || 'auto' };
           const normalized = normalizeLayoutLibrary(library.blocks || []);
@@ -147,13 +148,13 @@ export default function WechatLayoutPanel({ confirmed, current, existing, active
     return () => { controller.abort(); clearTimeout(timer); };
     // pending is an immutable request snapshot, so a changed brief never changes an in-flight job.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [pending, epoch, jobKey, submitting]);
+  }, [pending, epoch, jobKey, submitting, headers]);
   const submit = async snapshot => {
     if (busyRef.current) return;
     busyRef.current = true; setSubmitting(true); setError('');
     try {
       remember(snapshot);
-      await request('/api/wechat-compositions/layout', { method: 'POST', data: {
+      await request('/api/wechat-compositions/layout', { headers, method: 'POST', data: {
         source: snapshot.confirmed.source, brief: snapshot.brief, clientRequestId: snapshot.clientRequestId,
       } });
       setEpoch(value => value + 1);
@@ -167,8 +168,7 @@ export default function WechatLayoutPanel({ confirmed, current, existing, active
     if (!current || !brief.trim() || pending) return;
     clearFinished();
     submit({ confirmed: { ...confirmed, source }, brief: brief.trim(), brandSetId, assetSelections, assets: selectedAssets,
-      startedAt: Date.now(), clientRequestId: typeof crypto.randomUUID === 'function' ? crypto.randomUUID()
-      : `layout-${Date.now()}-${Math.random().toString(36).slice(2)}` });
+      startedAt: Date.now(), clientRequestId: createClientRequestId() });
   };
   const selectedTemplate = observed.templates.find(item => item.id === template);
   const brandAssets = observed.brandImageSets.find(set => set.id === brandSetId)?.assets || [];

@@ -1,15 +1,17 @@
+const { resolveReferenceRows } = require('./face_review_history');
 const REFERENCE_LIMIT = 16;
 const SEPARATION_MARGIN = 0.06;
-const { isReviewedFeedback, isUsableFaceResult } = require('./face_result_policy');
+const { isReviewedFeedback, isUsableFaceResult, PROTECTED_FEEDBACK_KINDS_SQL } = require('./face_result_policy');
 
-function parseJson(value) {
+function parseStoredJson(value) {
+  if (Array.isArray(value)) return value;
   if (Buffer.isBuffer(value)) value = value.toString('utf8');
-  if (typeof value !== 'string') return value;
+  if (typeof value !== 'string') return null;
   try { return JSON.parse(value); } catch { return null; }
 }
 
 function normalize(value) {
-  const vector = parseJson(value);
+  const vector = parseStoredJson(value);
   if (!Array.isArray(vector) || !vector.length || !vector.every(Number.isFinite)) return null;
   const norm = Math.hypot(...vector.map(Number));
   return Number.isFinite(norm) && norm > 0 ? vector.map((v) => Number(v) / norm) : null;
@@ -30,15 +32,17 @@ function selectReferences(rows, limit = REFERENCE_LIMIT) {
     ...row, vec: normalize(row.normalized_embedding),
   })).filter((row) => row.vec);
   const selected = [];
+  const maxSimilarities = new Map();
   const priority = (row) => row.sample_kind === 'explicit' ? 2 : row.sample_kind === 'group' ? 1 : 0;
   while (remaining.length && selected.length < limit) {
-    let bestIndex = 0;
-    let bestPriority = -1;
-    let bestDistance = -1;
-    for (let index = 0; index < remaining.length; index++) {
-      const row = remaining[index];
+    const last = selected.at(-1);
+    let bestIndex = 0, bestPriority = -1, bestDistance = -Infinity;
+    for (const [index, row] of remaining.entries()) {
       const rank = priority(row);
-      const distance = selected.length ? 1 - Math.max(...selected.map((old) => cosine(old.vec, row.vec))) : 1;
+      // Prior selections stay fixed. Only the newest exemplar can raise the nearest similarity.
+      const nearest = last ? Math.max(maxSimilarities.get(row) ?? -Infinity, cosine(last.vec, row.vec)) : 0;
+      if (last) maxSimilarities.set(row, nearest);
+      const distance = 1 - nearest;
       if (rank > bestPriority || (rank === bestPriority && distance > bestDistance)) {
         bestIndex = index;
         bestPriority = rank;
@@ -50,23 +54,39 @@ function selectReferences(rows, limit = REFERENCE_LIMIT) {
   return selected;
 }
 
-function referenceScore(vector, references) {
-  const compatible = (references || []).filter((row) => row.vec.length === vector.length);
-  if (!compatible.length) return -1;
-  const score = (rows) => {
-    if (!rows.length) return -1;
-    const sum = new Array(vector.length).fill(0);
-    let best = -1;
-    for (const row of rows) {
+function prepareReferenceScores(references) {
+  const groups = new Map();
+  for (const row of references || []) {
+    const dimension = row.vec?.length;
+    if (!dimension) continue;
+    if (!groups.has(dimension)) groups.set(dimension, []);
+    groups.get(dimension).push(row);
+  }
+  const prepared = new Map();
+  for (const [dimension, rows] of groups) {
+    // An explicit correction has priority over all group suggestions in the same embedding space.
+    const explicit = rows.filter(row => row.sample_kind === 'explicit');
+    const selected = explicit.length ? explicit : rows;
+    const sum = new Array(dimension).fill(0);
+    for (const row of selected) {
       const weight = row.sample_kind === 'explicit' ? 3 : row.sample_kind === 'legacy' ? 0.5 : 1;
       row.vec.forEach((value, index) => { sum[index] += value * weight; });
-      best = Math.max(best, cosine(vector, row.vec));
     }
-    return 0.7 * cosine(vector, normalize(sum)) + 0.3 * best;
-  };
-  // Suggestions cannot override either a positive or a negative reviewed reference.
-  const explicit = compatible.filter((row) => row.sample_kind === 'explicit');
-  return score(explicit.length ? explicit : compatible);
+    prepared.set(dimension, { centroid: normalize(sum), vectors: selected.map(row => row.vec) });
+  }
+  return prepared;
+}
+
+function scorePreparedReferences(vector, prepared) {
+  const group = prepared.get(vector.length);
+  if (!group) return null;
+  let best = -1;
+  for (const reference of group.vectors) best = Math.max(best, cosine(vector, reference));
+  return 0.7 * cosine(vector, group.centroid) + 0.3 * best;
+}
+
+function referenceScore(vector, references) {
+  return scorePreparedReferences(vector, prepareReferenceScores(references)) ?? -1;
 }
 
 function isSeparatedAmbiguity(ranked, separations, threshold, margin = SEPARATION_MARGIN) {
@@ -81,7 +101,7 @@ function isSeparatedAmbiguity(ranked, separations, threshold, margin = SEPARATIO
 
 async function hasProtectedFaces(conn, photoId, orgId) {
   const [rows] = await conn.query(
-    "SELECT id FROM face_identity_feedback WHERE photo_id = ? AND organization_id <=> ? AND sample_kind IN ('explicit', 'group') LIMIT 1",
+    `SELECT id FROM face_identity_feedback WHERE photo_id = ? AND organization_id <=> ? AND sample_kind IN ${PROTECTED_FEEDBACK_KINDS_SQL} LIMIT 1`,
     [photoId, orgId]
   );
   return rows.length > 0;
@@ -161,10 +181,21 @@ async function remapMergedFeedback(conn, orgId, targetId, sourceIds) {
   }
 }
 
+function buildFeedbackReferences(rows) {
+  const grouped = new Map();
+  for (const row of rows) {
+    if (!isReviewedFeedback(row)) continue;
+    const id = Number(row.person_id);
+    if (!grouped.has(id)) grouped.set(id, []);
+    grouped.get(id).push(row);
+  }
+  return new Map([...grouped].map(([id, samples]) => [id, selectReferences(samples)]));
+}
+
 async function loadFeedbackMemory(conn, orgId, { exceptPhotoId = 0, modelName, modelVersion, photoIds } = {}) {
   if (!orgId || (photoIds && !photoIds.length)) return { references: new Map(), separations: new Set() };
   const params = [orgId, exceptPhotoId];
-  let sql = `SELECT person_id, face_id, photo_id, sample_kind, normalized_embedding
+  let sql = `SELECT person_id, face_id, photo_id, sample_kind, normalized_embedding, event_id
              FROM face_identity_feedback WHERE organization_id = ? AND photo_id <> ?
              AND person_id IS NOT NULL AND normalized_embedding IS NOT NULL
              AND sample_kind IN ('explicit', 'group')`;
@@ -173,14 +204,7 @@ async function loadFeedbackMemory(conn, orgId, { exceptPhotoId = 0, modelName, m
   if (photoIds) { sql += ' AND photo_id IN (?)'; params.push(photoIds); }
   sql += ' ORDER BY id';
   const [rows] = await conn.query(sql, params);
-  const grouped = new Map();
-  for (const row of rows) {
-    if (!isReviewedFeedback(row)) continue;
-    const id = Number(row.person_id);
-    if (!grouped.has(id)) grouped.set(id, []);
-    grouped.get(id).push(row);
-  }
-  const references = new Map([...grouped].map(([id, samples]) => [id, selectReferences(samples)]));
+  const references = buildFeedbackReferences(await resolveReferenceRows(conn, orgId, rows));
   const [pairs] = await conn.query(
     'SELECT person_low_id, person_high_id FROM face_person_separations WHERE organization_id = ?', [orgId]
   );
@@ -197,12 +221,13 @@ function attachFeedbackReferences(profiles, references) {
       byId.set(personId, profile);
     }
     byId.get(personId).feedbackReferences = samples;
+    byId.get(personId).feedbackReferenceScores = prepareReferenceScores(samples);
   }
   return byId;
 }
 
-module.exports = {
-  normalize, cosine, pairKey, selectReferences, referenceScore, isSeparatedAmbiguity,
+module.exports = { buildFeedbackReferences, parseStoredJson,
+  normalize, cosine, pairKey, selectReferences, prepareReferenceScores, scorePreparedReferences, referenceScore, isSeparatedAmbiguity,
   hasProtectedFaces, recordIdentityFeedback, recordSeparation, remapMergedFeedback,
   loadFeedbackMemory, attachFeedbackReferences,
 };

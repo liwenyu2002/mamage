@@ -9,11 +9,15 @@ process.env.ORGANIZATION_UNITS_ACTIVE = '1';
 const { pool } = require('../db');
 const storage = require('../lib/cos_storage');
 const worker = require('../lib/organization_copy_worker');
+const aiWorker = require('../lib/ai_tags_worker');
 
 async function main() {
   const suffix = crypto.randomBytes(10).toString('hex');
   const ids = {};
   const copiedKeys = [];
+  const semanticJobs = [];
+  const enqueue = aiWorker.enqueue;
+  aiWorker.enqueue = item => semanticJobs.push(item);
   let copyAttempts = 0;
   storage.headObject = async () => ({ ContentLength: 100 });
   storage.copyObject = async (source, destination) => {
@@ -62,6 +66,13 @@ async function main() {
         `/uploads/units/${ids.sourceUnit}/public.jpg`, 'Test photo',
         '2026-09-22 10:30:18', '2026-09-22 10:30:41', '2026-09-21']);
     ids.sourcePhoto = photo.insertId;
+    const { getBakedEdit } = require('../lib/photo_tone/artifacts.cjs');
+    const revision = crypto.randomUUID();
+    const prefix = `uploads/photo-edits/${ids.sourcePhoto}/${revision}/`;
+    const baked = { photoId: ids.sourcePhoto, revision, width: 300, height: 200,
+      url: prefix + 'image.jpg', thumbUrl: prefix + 'thumb.webp' };
+    await pool.query("UPDATE photos SET adjustments=?,description_source='editor',tags_source='ai' WHERE id=?", [JSON.stringify({ exposure: 12, baked }), ids.sourcePhoto]);
+    await pool.query("INSERT INTO ai_image_embeddings(photo_id,model_name,embedding) VALUES(?, 'resnet50',JSON_ARRAY(1,2))", [ids.sourcePhoto]);
     const [[sourcePhoto]] = await pool.query(
       'SELECT ph.*, p.name AS source_album_name FROM photos ph JOIN projects p ON p.id = ph.project_id WHERE ph.id = ?',
       [ids.sourcePhoto]
@@ -80,6 +91,12 @@ async function main() {
     ids.share = share.insertId;
     await pool.query('INSERT INTO internal_share_items (share_id, photo_id, snapshot_json) VALUES (?, ?, ?)',
       [ids.share, ids.sourcePhoto, JSON.stringify(sourcePhoto)]);
+    const [video] = await pool.query(`INSERT INTO photos
+      (uuid, project_id, organization_id, unit_id, url, type, ai_status, ai_started_at)
+      VALUES (UUID(), ?, ?, ?, ?, 'video', 'running', NOW())`,
+      [ids.sourceProject, ids.org, ids.sourceUnit, `/uploads/units/${ids.sourceUnit}/film.mp4`]);
+    ids.sourceVideo = video.insertId;
+    await pool.query('INSERT INTO internal_share_items (share_id, photo_id) VALUES (?, ?)', [ids.share, ids.sourceVideo]);
     await pool.query('UPDATE photos SET title = ? WHERE id = ?', ['Changed later', ids.sourcePhoto]);
     await pool.query('UPDATE projects SET name = ? WHERE id = ?', ['Changed album', ids.sourceProject]);
     const [job] = await pool.query(
@@ -99,7 +116,33 @@ async function main() {
     assert.equal(row.status, 'ready', row.error_code || 'copy job timed out');
     const result = typeof row.result_json === 'string' ? JSON.parse(row.result_json) : row.result_json;
     ids.copiedProject = result.projectId;
-    assert.equal(result.photoIds.length, 1);
+    assert.equal(result.photoIds.length, 2);
+    const [[copiedVideo]] = await pool.query('SELECT id, type, ai_status, ai_started_at, url FROM photos WHERE id=?', [result.photoIds[1]]);
+    assert.equal(copiedVideo.type, 'video');
+    assert.equal(copiedVideo.ai_status, 'pending');
+    assert.equal(copiedVideo.ai_started_at, null);
+    assert.deepEqual(semanticJobs, [{ id: copiedVideo.id, isVideo: true, priority: 'low' }]);
+    assert.ok(copiedKeys.some(item => '/' + item.destination === copiedVideo.url));
+    // The cluster queue must register the destination in the same transaction as its media.
+    aiWorker.enqueue = enqueue;
+    const runtime = process.env.MAMAGE_DISTRIBUTED_RUNTIME;
+    const conn = await pool.getConnection();
+    try {
+      process.env.MAMAGE_DISTRIBUTED_RUNTIME = '1';
+      await conn.beginTransaction();
+      await require('../lib/photo_copy_metadata').copyPhotoAnalysis(conn, [{
+        source: { id: ids.sourceVideo, type: 'video', ai_status: 'running' }, photoId: copiedVideo.id, media: copiedVideo,
+      }], ids.copiedProject, ids.org);
+      const [tasks] = await conn.query('SELECT kind, priority, payload FROM runtime_tasks WHERE dedupe_key=?', [String(copiedVideo.id)]);
+      assert.deepEqual(tasks, [{ kind: 'semantic', priority: 100, payload: semanticJobs[0] }]);
+    } finally {
+      await conn.rollback();
+      conn.release();
+      if (runtime === undefined) delete process.env.MAMAGE_DISTRIBUTED_RUNTIME;
+      else process.env.MAMAGE_DISTRIBUTED_RUNTIME = runtime;
+    }
+    const [remaining] = await pool.query('SELECT id FROM runtime_tasks WHERE dedupe_key=?', [String(copiedVideo.id)]);
+    assert.deepEqual(remaining, [], 'Rolling back the copy also rolls back its work');
     const [photos] = await pool.query(
       `SELECT *, DATE_FORMAT(ai_started_at, '%Y-%m-%d %H:%i:%s') AS started,
               DATE_FORMAT(ai_finished_at, '%Y-%m-%d %H:%i:%s') AS finished,
@@ -107,6 +150,7 @@ async function main() {
        FROM photos WHERE id = ?`, [result.photoIds[0]]);
     assert.equal(Number(photos[0].unit_id), ids.targetUnit);
     assert.equal(photos[0].title, 'Test photo');
+    assert.deepEqual([photos[0].description_source, photos[0].tags_source], ['editor','ai']);
     assert.equal(photos[0].started, '2026-09-22 10:30:18');
     assert.equal(photos[0].finished, '2026-09-22 10:30:41');
     assert.equal(photos[0].captured, '2026-09-21');
@@ -129,11 +173,19 @@ async function main() {
     assert.equal(meta.shareLineage[1].albumName, 'Original album');
     assert.equal(meta.shareLineage[1].shareId, ids.share);
     assert.notEqual(photos[0].url, `/uploads/units/${ids.sourceUnit}/original.jpg`);
-    assert.equal(copiedKeys.length, 3);
-    assert.equal(copyAttempts, 4);
-    assert(copiedKeys.every((entry) => entry.destination.startsWith(`uploads/units/${ids.targetUnit}/copies/`)));
+    assert.equal(copiedKeys.length, 6);
+    assert.equal(copyAttempts, 7);
+    const render = getBakedEdit(photos[0]);
+    assert.ok(render);
+    assert.equal(photos[0].adjustments.exposure, 12);
+    assert.ok(copiedKeys.some(item => item.source === baked.url && item.destination === render.url));
+    assert.ok(copiedKeys.some(item => item.source === baked.thumbUrl && item.destination === render.thumbUrl));
+    const [embeddings] = await pool.query('SELECT embedding FROM ai_image_embeddings WHERE photo_id=?', [photos[0].id]);
+    assert.deepEqual(embeddings, [{ embedding: [1, 2] }]);
+    assert(copiedKeys.slice(0, 3).every((entry) => entry.destination.startsWith(`uploads/units/${ids.targetUnit}/copies/`)));
     console.log('workspace copy integration: passed');
   } finally {
+    aiWorker.enqueue = enqueue;
     if (ids.copiedProject) {
       await pool.query('DELETE FROM photos WHERE project_id = ?', [ids.copiedProject]);
       await pool.query('DELETE FROM projects WHERE id = ?', [ids.copiedProject]);
@@ -142,6 +194,7 @@ async function main() {
     if (ids.share) await pool.query('DELETE FROM internal_share_items WHERE share_id = ?', [ids.share]);
     if (ids.share) await pool.query('DELETE FROM internal_shares WHERE id = ?', [ids.share]);
     if (ids.sourcePhoto) await pool.query('DELETE FROM photos WHERE id = ?', [ids.sourcePhoto]);
+    if (ids.sourceVideo) await pool.query('DELETE FROM photos WHERE id = ?', [ids.sourceVideo]);
     if (ids.sourceProject) await pool.query('DELETE FROM projects WHERE id = ?', [ids.sourceProject]);
     if (ids.targetUnit) await pool.query('DELETE FROM organization_unit_memberships WHERE unit_id = ?', [ids.targetUnit]);
     if (ids.sourceUnit) await pool.query('DELETE FROM organization_units WHERE id = ?', [ids.sourceUnit]);

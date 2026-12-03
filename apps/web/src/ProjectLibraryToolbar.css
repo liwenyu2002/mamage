@@ -1,3 +1,66 @@
+/* 相册列表工具条：排序/时间筛选（液态玻璃弹层，视觉对齐用户菜单） */
+.project-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 16px;
+  flex-wrap: wrap;
+}
+
+.lg-popover-trigger {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  height: 36px;
+  padding: 0 12px;
+  border: var(--liquid-glass-stroke-width, 0.5px) solid var(--liquid-glass-border, rgba(255, 255, 255, 0.46));
+  border-radius: 12px;
+  background: rgba(255, 255, 255, 0.66);
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.07);
+  backdrop-filter: blur(12px) saturate(1.15);
+  -webkit-backdrop-filter: blur(12px) saturate(1.15);
+  color: var(--lg-text, #1f2937);
+  font: inherit;
+  font-size: 13px;
+  cursor: pointer;
+  transition: background 0.16s ease, box-shadow 0.16s ease, transform 0.12s ease;
+}
+
+.lg-popover-trigger:hover {
+  background: rgba(255, 255, 255, 0.82);
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.1);
+}
+
+.lg-popover-trigger:active {
+  transform: translateY(1px);
+}
+
+.lg-popover-trigger.is-open {
+  background: rgba(255, 255, 255, 0.88);
+}
+
+.lg-popover-trigger.is-active {
+  border-color: rgba(31, 111, 235, 0.4);
+}
+
+.lg-popover-clear {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  border-radius: 9px;
+  font-size: 13px;
+  line-height: 1;
+  color: var(--lg-text-tertiary, rgba(31, 41, 55, 0.55));
+  cursor: pointer;
+}
+
+.lg-popover-clear:hover {
+  background: rgba(0, 0, 0, 0.07);
+  color: var(--lg-text, #1f2937);
+}
+
 .project-toolbar.album-library-controls { position: relative; isolation: isolate; z-index: 90; display: block; width: max-content; max-width: 100%; margin: 0; color: #000; }
 .album-library-control-strip { display: flex; align-items: center; min-height: 40px; padding: 3px; border: var(--liquid-glass-stroke-width, .5px) solid var(--liquid-glass-border); border-radius: var(--lg-radius-sm, 14px); background: var(--liquid-glass-material-readable, #ffffffa8); box-shadow: var(--liquid-glass-edge), 0 3px 12px #00000005; backdrop-filter: var(--liquid-glass-backdrop); -webkit-backdrop-filter: var(--liquid-glass-backdrop); }
 .album-library-controls .album-library-trigger { display: flex; align-items: center; justify-content: center; gap: 8px; min-width: 128px; height: 34px; padding: 0 10px; border: 0; border-radius: 10px; background: transparent; box-shadow: none; backdrop-filter: none; -webkit-backdrop-filter: none; color: #000; font-size: 12px; font-weight: 600; white-space: nowrap; transition: background .16s ease, transform .16s ease; }

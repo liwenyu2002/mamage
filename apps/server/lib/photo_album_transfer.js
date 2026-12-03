@@ -1,15 +1,16 @@
-const { randomUUID } = require('node:crypto');
+const { getMediaKind } = require('./editor_shared/mediaKind.mjs');
+const { createHash, randomUUID } = require('node:crypto');
 const { pool } = require('../db');
 const storage = require('./cos_storage');
 const { unitIdFromKey } = require('./media_access');
-const { getBakedEdit, rawAdjustments } = require('./photo_tone/artifacts.cjs');
+const { getBakedEdit } = require('./photo_tone/artifacts.cjs');
 const { workspacePolicy } = require('./access_policy');
 const { json } = require('./album_desktop');
-const { updateProjectPhotoIds } = require('./queries/photos');
-const { copyUsablePhotoFaces } = require('./queries/faces');
+const { parseProjectPhotoIds, updateProjectPhotoIds } = require('./queries/photos');
+const { copiedAdjustments, planCopiedRender, copyPhotoAnalysis, startLegacyAnalysis } = require('./photo_copy_metadata');
 const { captureTransferObservations, restoreTransferObservations } = require('./photo_person_observations');
-const { coordinator, distributed } = require('./distributed_runtime');
 const dao = require('./queries/photo_album_transfer');
+const { parseRecordId } = require('./record_id');
 const { WorkspaceAccessError, resolveWorkspace, projectListScope, requirePhotosAccess,
   assertPhotoDeleteOwnership, assertNoActiveCopySource } = require('./workspace_access');
 
@@ -18,24 +19,19 @@ const MEDIA_FIELDS = ['url', 'thumb_url', 'public_download_url', 'playback_url']
 const PHOTO_TYPES = new Set(['normal', 'cover', 'photo', 'image']);
 const denied = (code, status) => new WorkspaceAccessError(code, status);
 
-function id(value) {
-  if (!['number', 'string'].includes(typeof value) || !/^\d+$/.test(String(value))) return null;
-  const number = Number(value);
-  return Number.isSafeInteger(number) && number > 0 ? number : null;
-}
-
 function normalizeTransfer(body) {
   const { photoIds, targetProjectId, mode } = body || {};
-  if (!id(targetProjectId) || !['copy', 'move'].includes(mode)) {
+  const targetId = parseRecordId(targetProjectId);
+  if (!targetId || !['copy', 'move'].includes(mode)) {
     throw denied('INVALID_ALBUM_TRANSFER', 400);
   }
-  return { ids: normalizeIds(photoIds), targetId: id(targetProjectId), mode };
+  return { ids: normalizeIds(photoIds), targetId, mode };
 }
 
 function normalizeIds(values) {
   if (!Array.isArray(values) || !values.length) throw denied('INVALID_PHOTO_IDS', 400);
   if (values.length > MAX_PHOTOS) throw denied('ALBUM_TRANSFER_LIMIT', 413);
-  const ids = values.map(id);
+  const ids = values.map(parseRecordId);
   if (ids.some(value => !value)) throw denied('INVALID_PHOTO_IDS', 400);
   return [...new Set(ids)];
 }
@@ -111,6 +107,24 @@ function planMedia(rows, target, mode) {
   return { mediaById, copies };
 }
 
+function transferAttribution(photo, target, mode) {
+  if (photo.unit_id === target.unitId) return null;
+  const original = json(photo.source_attribution, null);
+  const prior = original && typeof original === 'object' && !Array.isArray(original)
+    ? original : original == null ? {} : { previousAttribution: original };
+  const imported = prior.type === 'external_import';
+  const at = new Date().toISOString();
+  return JSON.stringify({ ...prior,
+    // External providers use sourcePhotoId for their own ID. Keep gallery IDs distinct.
+    ...(imported ? { localSourcePhotoId: prior.localSourcePhotoId ?? photo.id } : { sourcePhotoId: prior.sourcePhotoId ?? photo.id }),
+    sourceOrganizationId: prior.sourceOrganizationId ?? photo.organization_id,
+    sourceUnitId: Object.hasOwn(prior, 'sourceUnitId') ? prior.sourceUnitId : photo.unit_id,
+    sourceProjectId: Object.hasOwn(prior, 'sourceUnitId') ? prior.sourceProjectId ?? null : photo.project_id,
+    sourcePhotoUuid: prior.sourcePhotoUuid ?? photo.uuid,
+    ...(mode === 'copy' ? { copiedAt: prior.copiedAt || at } : { movedAt: at }),
+  });
+}
+
 function snapshotStillCurrent(before, after) {
   return before.id === after.id && before.project_id === after.project_id && before.unit_id === after.unit_id
     && before.type === after.type && MEDIA_FIELDS.every(field => before[field] === after[field])
@@ -127,22 +141,44 @@ async function cleanup(keys) {
   }
 }
 
-function readAlbumIds(value) {
-  if (Array.isArray(value)) return value.map(id).filter(Boolean);
-  if (typeof value !== 'string') return [];
-  const parsed = json(value, null);
-  return (Array.isArray(parsed) ? parsed : value.split(',')).map(part => id(String(part).trim())).filter(Boolean);
+async function transferPhotos(req) {
+  const input = normalizeTransfer(req.body);
+  const destination = await getTarget(req, pool, input.targetId);
+  const requestId = req.body.clientRequestId;
+  if (requestId == null) return performTransfer(req, input, destination);
+  if (typeof requestId !== 'string' || !/^[a-zA-Z0-9_-]{1,64}$/.test(requestId)) {
+    throw denied('INVALID_ALBUM_TRANSFER', 400);
+  }
+  const { orgId, unitId } = destination.workspace;
+  const hash = createHash('sha256').update(JSON.stringify([orgId, unitId, input.targetId, input.mode, input.ids])).digest('hex');
+  const receipt = { userId: req.user.id, requestId, hash };
+  const readCompleted = async () => {
+    const row = await dao.findReceipt(pool, receipt.userId, requestId);
+    if (!row) return null;
+    if (row.request_hash !== hash) throw denied('ALBUM_TRANSFER_REQUEST_CONFLICT', 409);
+    const photoIds = json(row.result_photo_ids, []);
+    await requirePhotosAccess(req, photoIds, 'read');
+    return { mode: input.mode, photoIds, targetProjectId: input.targetId };
+  };
+  const previous = await readCompleted();
+  if (previous) return previous;
+  try {
+    return await performTransfer(req, input, destination, receipt);
+  } catch (error) {
+    // Another request may have committed while this one was staging files or waiting on the source row.
+    const completed = await readCompleted();
+    if (completed) return completed;
+    throw error;
+  }
 }
 
-async function transferPhotos(req) {
-  const { ids, targetId, mode } = normalizeTransfer(req.body);
-  const { target, workspace } = await getTarget(req, pool, targetId);
+async function performTransfer(req, { ids, targetId, mode }, { target, workspace }, receipt) {
   await checkSources(req, pool, ids, workspace, target, mode);
   const before = await dao.loadPhotos(pool, ids);
   if (before.length !== ids.length || before.some(photo => Number(photo.organization_id) !== workspace.orgId)) {
     throw denied('PHOTO_NOT_FOUND', 404);
   }
-  if (before.some(photo => !PHOTO_TYPES.has(photo.type))) throw denied('ALBUM_TRANSFER_PHOTOS_ONLY', 400);
+  if (before.some(photo => !PHOTO_TYPES.has(photo.type) || getMediaKind(photo) === 'video')) throw denied('ALBUM_TRANSFER_PHOTOS_ONLY', 400);
   const { mediaById, copies } = planMedia(before, target, mode);
   const created = new Set();
   let commitAttempted = false;
@@ -163,30 +199,23 @@ async function transferPhotos(req) {
       if (current.target.unitId !== target.unitId) throw denied('ALBUM_TRANSFER_TARGET_UNAVAILABLE', 404);
       await checkSources(currentReq, conn, ids, current.workspace, current.target, mode);
 
-      const pendingFaces = mode === 'copy' && distributed() ? await dao.findPendingFacePhotoIds(conn, ids) : new Set();
-      const observations = await captureTransferObservations(conn, ids);
+      const observations = mode === 'move' ? await captureTransferObservations(conn, ids) : [];
+      let legacyJobs = [];
       const transferred = new Map();
       const bakedCopies = [];
       for (const photo of rows) {
         const media = mediaById.get(photo.id);
+        const attribution = transferAttribution(photo, target, mode);
         if (mode === 'move') {
-          await dao.movePhoto(conn, photo.id, target, media);
+          await dao.movePhoto(conn, photo.id, target, media, attribution);
           transferred.set(photo.id, photo.id);
         } else {
           const baked = getBakedEdit(photo);
-          const raw = rawAdjustments(photo.adjustments);
-          const { baked: _discarded, ...adjustments } = raw || {};
-          const attribution = photo.unit_id && photo.unit_id !== target.unitId ? JSON.stringify({
-            sourcePhotoUuid: photo.uuid, sourcePhotoId: photo.id, sourceUnitId: photo.unit_id,
-            sourceOrganizationId: photo.organization_id, copiedAt: new Date().toISOString(),
-          }) : null;
-          const newId = await dao.copyPhoto(conn, photo, target, media, raw ? JSON.stringify(adjustments) : null, attribution);
+          const adjustments = copiedAdjustments(photo);
+          const newId = await dao.copyPhoto(conn, photo, target, media, adjustments ? JSON.stringify(adjustments) : null, attribution);
           transferred.set(photo.id, newId);
           if (baked) {
-            const revision = randomUUID();
-            const prefix = `uploads/photo-edits/${newId}/${revision}/`;
-            const edit = { photoId: newId, revision, url: prefix + 'image.jpg', thumbUrl: prefix + 'thumb.webp',
-              width: baked.width, height: baked.height, bytes: baked.bytes };
+            const edit = planCopiedRender(photo, newId);
             bakedCopies.push({ source: baked.url, key: edit.url }, { source: baked.thumbUrl, key: edit.thumbUrl });
             await dao.saveCopiedEdits(conn, newId, JSON.stringify({ ...adjustments, baked: edit }));
           }
@@ -201,28 +230,23 @@ async function transferPhotos(req) {
       const photoIds = ids.map(photoId => transferred.get(photoId));
       if (mode === 'move') {
         await dao.movePhotoFaces(conn, ids, targetId);
+        await restoreTransferObservations(conn, observations, transferred);
       } else {
-        for (const source of rows) {
-          const photoId = transferred.get(source.id);
-          const copied = await copyUsablePhotoFaces(conn, { sourcePhotoId: source.id, photoId, projectId: targetId, orgId: workspace.orgId });
-          await dao.copyImageEmbeddings(conn, source.id, photoId);
-          if (!copied && pendingFaces.has(source.id)) {
-            require('./face_auto_worker');
-            await coordinator.enqueue('face', photoId, { photoId, uploaderId: source.photographer_id },
-              { connection: conn, priority: 10 });
-          }
-        }
+        legacyJobs = await copyPhotoAnalysis(conn, rows.map(source => ({
+          source, photoId: transferred.get(source.id), media: mediaById.get(source.id),
+        })), targetId, workspace.orgId);
       }
-      await restoreTransferObservations(conn, observations, transferred);
       for (const album of albums) {
-        const previous = readAlbumIds(album.photo_ids);
+        const previous = parseProjectPhotoIds(album.photo_ids);
         const next = album.id === targetId ? [...new Set([...previous, ...photoIds])]
           : previous.filter(photoId => !transferred.has(photoId));
         await updateProjectPhotoIds(conn, album.id, next);
       }
+      if (receipt) await dao.saveReceipt(conn, receipt, photoIds);
       // After a commit starts, an ambiguous connection failure must not delete referenced copies.
       commitAttempted = true;
       await conn.commit();
+      startLegacyAnalysis(legacyJobs);
       return { mode, photoIds, targetProjectId: targetId };
     } catch (error) {
       await conn.rollback().catch(() => {});

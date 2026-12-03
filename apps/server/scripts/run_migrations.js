@@ -19,7 +19,7 @@ const fs = require('fs');
 const path = require('path');
 const { pool } = require('../db');
 
-const MIGRATIONS_DIR = path.join(__dirname, 'migrations');
+const { MIGRATIONS_DIR, listMigrationFiles } = require('../lib/migration_files');
 
 function splitStatements(sqlText) {
   // Remove block comments first.
@@ -52,14 +52,6 @@ async function ensureMigrationsTable() {
 async function listApplied() {
   const [rows] = await pool.query('SELECT filename FROM schema_migrations');
   return new Set((rows || []).map((r) => r.filename));
-}
-
-function listMigrationFiles(directory = MIGRATIONS_DIR) {
-  if (!fs.existsSync(directory)) return [];
-  return fs
-    .readdirSync(directory)
-    .filter((f) => !f.startsWith('.') && f.toLowerCase().endsWith('.sql'))
-    .sort((a, b) => a.localeCompare(b));
 }
 
 async function applyOne(filename) {

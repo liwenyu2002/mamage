@@ -18,14 +18,6 @@ function toPositiveNumber(value, fallback = 0) {
   return Number.isFinite(n) && n > 0 ? n : fallback;
 }
 
-export function formatUploadBytes(value) {
-  const bytes = Math.max(0, Number(value) || 0);
-  if (bytes >= 1024 * 1024 * 1024) return `${(bytes / 1024 / 1024 / 1024).toFixed(1)} GB`;
-  if (bytes >= 1024 * 1024) return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
-  if (bytes >= 1024) return `${(bytes / 1024).toFixed(0)} KB`;
-  return `${Math.round(bytes)} B`;
-}
-
 export function formatUploadRemainingTime(seconds) {
   const value = Number(seconds);
   if (!Number.isFinite(value) || value < 0) return '估算中';
@@ -40,6 +32,7 @@ export function formatUploadRemainingTime(seconds) {
 }
 
 export function getUploadPhaseLabel(phase, status) {
+  if (phase === 'unconfirmed') return '待核对';
   if (status === 'rejected' || phase === 'failed') return '失败';
   if (status === 'fulfilled' || phase === 'done') return '完成';
   if (phase === 'preparing') return '准备中';
@@ -55,6 +48,7 @@ export function getUploadPhaseLabel(phase, status) {
 export function getUploadProgressTitle(progress) {
   if (!progress) return '正在上传';
   if (progress.failedFiles) return '上传有失败';
+  if (progress.reviewFiles) return '上传结果待核对';
   if (progress.activePhase === 'video-processing') return '处理视频';
   if (progress.activePhase === 'processing' || progress.activePhase === 'completing') return '服务器处理中';
   if (progress.activePhase === 'thumbnail') return '生成缩略图';
@@ -87,19 +81,21 @@ function aggregateProgress(progress) {
     return sum + Math.max(0, Math.min(total || loaded, loaded));
   }, 0);
   const completedFiles = list.filter((item) => item.status === 'fulfilled' || item.phase === 'done').length;
-  const failedFiles = list.filter((item) => item.status === 'rejected' || item.phase === 'failed').length;
+  const reviewFiles = list.filter(item => item.phase === 'unconfirmed').length;
+  const failedFiles = list.filter(item => item.phase !== 'unconfirmed' && (item.status === 'rejected' || item.phase === 'failed')).length;
   const activeItem = list.find((item) => !['fulfilled', 'rejected'].includes(item.status) && !['done', 'failed'].includes(item.phase))
     || list.find((item) => item.status === 'rejected' || item.phase === 'failed')
     || null;
   const percent = totalBytes > 0
     ? clampPercent((loadedBytes / totalBytes) * 100)
-    : clampPercent(((completedFiles + failedFiles) / Math.max(1, list.length)) * 100);
+    : clampPercent(((completedFiles + failedFiles + reviewFiles) / Math.max(1, list.length)) * 100);
 
   return {
     ...progress,
     totalFiles: list.length,
     completedFiles,
     failedFiles,
+    reviewFiles,
     loadedBytes,
     totalBytes,
     percent,

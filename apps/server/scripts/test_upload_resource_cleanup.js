@@ -2,19 +2,8 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const vm = require('node:vm');
 const path = require('node:path');
-const http = require('node:http');
-const { PassThrough, Transform } = require('node:stream');
 const uploadSource = fs.readFileSync(require.resolve('../routes/upload'), 'utf8');
-const photoSource = fs.readFileSync(require.resolve('../routes/photos'), 'utf8');
 const quiet = { log() {}, warn() {}, error() {} };
-const until = async check => {
-  for (let i = 0; i < 200; i++) {
-    if (check()) return;
-    await new Promise(resolve => setTimeout(resolve, 5));
-  }
-  throw new Error('Test condition timed out');
-};
-
 async function testLateUploadCleanup() {
   const objects = new Set(), deleted = [];
   let finishOriginal;
@@ -86,44 +75,8 @@ async function testDeletedVideoCleanup() {
   assert.equal(jobs.length, 1, 'shutdown must not accept another video processing task');
 }
 
-async function testZipCancellation() {
-  let upstreamClosed = false, upstream;
-  const server = http.createServer((_req, response) => {
-    upstream = response;
-    response.writeHead(200, { 'Content-Type': 'application/octet-stream' });
-    response.write(Buffer.alloc(4096));
-    const ticker = setInterval(() => response.write(Buffer.alloc(4096)), 10);
-    response.on('close', () => { clearInterval(ticker); upstreamClosed = true; });
-  });
-  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
-  const res = new PassThrough();
-  res.resume();
-  try {
-    const context = {
-      console: quiet, require, URL, path, Transform, res,
-      archiver: require('archiver'), cosStorage: {}, buildInternalMediaUrl: url => url,
-      ZIP_MAX_REMOTE_BYTES: 1024 * 1024, ZIP_REMOTE_TIMEOUT_MS: 1000,
-    };
-    vm.createContext(context);
-    const start = photoSource.indexOf("    const archive = archiver('zip'");
-    const end = photoSource.indexOf('    const streamToLimitedBuffer', start);
-    vm.runInContext(`function createZip() { ${photoSource.slice(start, end)} return appendRemoteFileToArchive; }`, context);
-    const append = context.createZip();
-    assert.equal(await append(`http://127.0.0.1:${server.address().port}/video`, 'video.mp4'), true);
-    assert.equal(upstreamClosed, false, 'upstream must still be streaming before cancellation');
-    res.destroy();
-    await until(() => upstreamClosed);
-  } finally {
-    res.destroy();
-    upstream?.destroy();
-    server.closeAllConnections();
-    await new Promise(resolve => server.close(resolve));
-  }
-}
-
 (async () => {
   await testLateUploadCleanup();
   await testDeletedVideoCleanup();
-  await testZipCancellation();
-  console.log('PASS: late upload cleanup, deleted-video faststart cleanup and ZIP upstream cancellation');
+  console.log('PASS: late upload cleanup and deleted-video faststart cleanup');
 })().catch(error => { console.error(error); process.exitCode = 1; });

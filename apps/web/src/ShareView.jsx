@@ -1,5 +1,6 @@
+import { normalizeTimelineSections, getPhotoTimelineSectionId, getPhotoTimelineSectionLabel } from './utils/albumTimeline';
+import { getMediaKind, isImageUrl, mediaFileExtension, mergePhotoPage, parsePhotoId } from './utils/photoMedia';
 import React from 'react';
-import FindMeModal from './FindMeModal';
 import { resolveAssetUrl, rewriteMediaUrlsDeep } from './services/request';
 import { fetchPublicShare } from './services/shareService';
 import {
@@ -7,57 +8,18 @@ import {
   IconFaceScan, IconGridView, IconMasonryView,
 } from './ui/icons';
 import './ShareView.css';
-import { FolderShareBrowser } from './SharedFolderView';
+import { loadPublicShare, usePublicShare } from './usePublicShare';
 import useNavigation from './useNavigation';
+import useMediaViewerDialog from './useMediaViewerDialog';
 import { navigate, goBack, withoutParams, openMediaRoute, closeMediaRoute } from './utils/navigation';
+
+const FindMeModal = React.lazy(() => import('./FindMeModal'));
+const FolderShareBrowser = React.lazy(() => import('./SharedFolderView').then(module => ({ default: module.FolderShareBrowser })));
 
 function formatDate(v) {
   const date = new Date(v);
   if (Number.isNaN(date.getTime())) return String(v || '');
   return new Intl.DateTimeFormat('zh-CN', { year: 'numeric', month: 'long', day: 'numeric' }).format(date);
-}
-
-function normalizeShareTimelineSections(input) {
-  if (!Array.isArray(input)) return [];
-  return input
-    .map((section, idx) => {
-      const rawId = section?.id ?? section?.sectionId ?? section?.timelineSectionId ?? '';
-      const id = rawId === null || rawId === undefined ? '' : String(rawId).trim();
-      const name = String(section?.name || section?.title || section?.label || '').trim();
-      const sectionTime = String(section?.sectionTime || section?.section_time || section?.time || '').trim();
-      const sortOrder = Number.isFinite(Number(section?.sortOrder ?? section?.sort_order))
-        ? Number(section?.sortOrder ?? section?.sort_order)
-        : idx;
-      return { id, key: id || `${name}:${idx}`, name, sectionTime, sortOrder };
-    })
-    .filter((section) => section.name)
-    .sort((a, b) => (a.sortOrder - b.sortOrder) || String(a.name).localeCompare(String(b.name), 'zh-Hans-CN'));
-}
-
-function getSharePhotoSectionId(photo) {
-  const raw = photo?.timelineSectionId ?? photo?.timeline_section_id ?? photo?.sectionId ?? '';
-  if (raw === null || raw === undefined) return '';
-  return String(raw).trim();
-}
-
-// 从 URL 推断查看器单张下载的文件扩展名。
-function inferExt(rawUrl) {
-  try {
-    const u = new URL(String(rawUrl || ''), window.location.origin);
-    const m = String(u.pathname || '').match(/\.([a-zA-Z0-9]{2,6})$/);
-    return m && m[1] ? `.${String(m[1]).toLowerCase()}` : '.jpg';
-  } catch (e) {
-    return '.jpg';
-  }
-}
-
-function getSharePhotoSectionLabel(photo, sections) {
-  const direct = String(photo?.timelineSectionName || photo?.timeline_section_name || photo?.sectionName || '').trim();
-  if (direct) return direct;
-  const sectionId = getSharePhotoSectionId(photo);
-  if (!sectionId) return '';
-  const found = (sections || []).find((section) => String(section.id || '') === sectionId);
-  return found ? found.name : '';
 }
 
 export default function ShareView(props) {
@@ -67,58 +29,78 @@ export default function ShareView(props) {
 function PublicFolderView({ share, onBack }) {
   const route = useNavigation();
   const projectId = new URL(route.url, window.location.origin).searchParams.get('projectId');
-  const [data, setData] = React.useState(share), [album, setAlbum] = React.useState(null);
-  const [loading, setLoading] = React.useState(false), [error, setError] = React.useState('');
-  const sequence = React.useRef(0);
   const code = share.shareCode || share.code;
-  React.useEffect(() => () => { sequence.current += 1; }, []);
+  const [folder, setFolder] = React.useState(share.folder);
+  const [refreshFailed, setRefreshFailed] = React.useState(false);
+  const [attempt, retry] = React.useReducer(value => value + 1, 0);
   React.useEffect(() => {
-    if (album) return undefined;
-    let active = true;
+    if (projectId) return undefined;
+    let controller;
     const refresh = async () => {
       if (document.hidden) return;
-      const current = ++sequence.current;
+      controller?.abort();
+      const current = new AbortController();
+      controller = current;
       try {
-        const response = await fetchPublicShare(code, { limit: 100 });
-        const next = rewriteMediaUrlsDeep(response.data);
-        if (!active || current !== sequence.current) return;
-        if (!response.ok || !next.folder) { setError('分享已失效，或文件夹已移除'); return; }
-        setData(next);
-      } catch { /* Keep the last successful view during a transient network outage. */ }
+        const next = await loadPublicShare(code, null, current.signal);
+        if (current.signal.aborted) return;
+        if (next.folder) { setFolder(next.folder); setRefreshFailed(false); }
+        else if (next.error === 'LOAD_FAILED' || !next.error) setRefreshFailed(true);
+        else { setFolder(null); setRefreshFailed(false); }
+      } catch { if (!current.signal.aborted) setRefreshFailed(true); }
     };
+    if (attempt) void refresh();
     const timer = setInterval(refresh, 30000);
     document.addEventListener('visibilitychange', refresh);
-    return () => { active = false; clearInterval(timer); document.removeEventListener('visibilitychange', refresh); };
-  }, [album, code]);
-  const load = React.useCallback(async projectId => {
-    const current = ++sequence.current;
-    setLoading(true); setError('');
-    try {
-      const response = await fetchPublicShare(code, { limit: 100, projectId });
-      const next = rewriteMediaUrlsDeep(response.data);
-      if (current !== sequence.current) return;
-      if (!response.ok) throw new Error(response.status === 410 || response.status === 404 ? '分享已失效，或相册已移出文件夹' : '暂时无法加载，请重试');
-      if (projectId) setAlbum({ ...next, shareCode: code });
-      else { setData(next); setAlbum(null); }
-    } catch (err) { if (current === sequence.current) { setAlbum(null); setError(err.message); } }
-    finally { if (current === sequence.current) setLoading(false); }
-  }, [code]);
-  React.useEffect(() => {
-    if (projectId) void load(projectId);
-    else { sequence.current++; setAlbum(null); setError(''); setLoading(false); }
-  }, [projectId, load]);
-  const returnToFolder = () => goBack(withoutParams(window.location.href, ['projectId', 'previewId']));
-  if (loading) return <main className="share-page"><div className="desktop-load-state" role="status">正在加载…</div></main>;
-  if (error) return <main className="share-page"><div className="desktop-load-state" role="alert"><p>{error}</p><button onClick={returnToFolder}>返回文件夹</button></div></main>;
-  if (album && projectId) return <AlbumShareView key={projectId} share={album} onBack={returnToFolder} />;
+    return () => { controller?.abort(); clearInterval(timer); document.removeEventListener('visibilitychange', refresh); };
+  }, [code, projectId, attempt]);
+  if (projectId) return <PublicFolderAlbum key={projectId} code={code} projectId={projectId} />;
+  if (!folder) return <main className="share-page"><div className="desktop-load-state" role="alert">
+    <p>分享已失效，或文件夹已移除</p><button onClick={onBack}>返回图库</button>
+  </div></main>;
   return <main className="share-page"><div className="share-page-inner"><nav className="share-nav"><span className="share-brand">MaMage <span>公开分享</span></span></nav>
-    <FolderShareBrowser data={data.folder} onOpen={item => {
+    {refreshFailed && <p className="share-refresh-status" role="status"><span>暂时无法刷新，正在显示上次加载的文件夹。</span>
+      <button type="button" onClick={retry}>重新加载</button></p>}
+    <React.Suspense fallback={<p role="status">正在打开共享文件夹…</p>}><FolderShareBrowser data={folder} onOpen={item => {
       const url = new URL(window.location.href); url.searchParams.set('projectId', String(item.id)); navigate(url);
-    }} onBack={onBack || (() => { window.location.href = '/'; })} />
+    }} onBack={onBack || (() => { window.location.href = '/'; })} /></React.Suspense>
   </div></main>;
 }
 
-function AlbumShareView({ share = {}, onBack }) {
+function PublicFolderAlbum({ code, projectId }) {
+  const { result, reload } = usePublicShare(code, projectId);
+  const back = () => goBack(withoutParams(window.location.href, ['projectId', 'previewId']));
+  if (!result) return <main className="share-page"><p className="share-page-loading" role="status">正在加载相册…</p></main>;
+  return <AlbumShareView share={result} onRetry={reload} onBack={back} backLabel="返回文件夹" />;
+}
+
+const photoKey = (photo, index) => String(photo?.id || photo?.photoId || photo?.photo_id || `index-${index}`);
+
+function useSharedPhotoDetail(code, projectId, photoId, onUnavailable) {
+  const [detail, setDetail] = React.useState(null);
+  const [attempt, retry] = React.useReducer(value => value + 1, 0);
+  React.useEffect(() => {
+    setDetail(null);
+    if (!code || !parsePhotoId(photoId)) return undefined;
+    const controller = new AbortController();
+    (async () => {
+      try {
+        const response = await fetchPublicShare(code, { projectId, photoId, limit: 1, signal: controller.signal });
+        if (controller.signal.aborted) return;
+        if ([404, 410].includes(response.status)) { onUnavailable(true); return; }
+        if (!response.ok) throw new Error();
+        const photo = response.data?.photos?.find(item => photoKey(item) === photoId);
+        setDetail({ id: photoId, photo: photo && rewriteMediaUrlsDeep(photo) });
+      } catch {
+        if (!controller.signal.aborted) setDetail({ id: photoId, failed: true });
+      }
+    })();
+    return () => controller.abort();
+  }, [code, projectId, photoId, attempt, onUnavailable]);
+  return { detail: detail?.id === photoId ? detail : null, retry };
+}
+
+function AlbumShareView({ share = {}, onBack, onRetry, backLabel = '返回图库' }) {
   const route = useNavigation();
   const [viewMode, setViewMode] = React.useState('grid');
   const shareCode = share.shareCode || share.code || '';
@@ -126,7 +108,8 @@ function AlbumShareView({ share = {}, onBack }) {
     Array.isArray(share.photos) ? share.photos : (Array.isArray(share.images) ? share.images : [])
   ));
   const pageSize = Number(share.limit) || 100;
-  const [hasMore, setHasMore] = React.useState(() => Boolean(shareCode && photos.length >= pageSize));
+  const [hasMore, setHasMore] = React.useState(() => Boolean(shareCode && (share.hasMore ?? photos.length >= pageSize)));
+  const pageLocation = React.useRef({ cursor: share.nextCursor, offset: photos.length });
   const [moreLoading, setMoreLoading] = React.useState(false);
   const [moreError, setMoreError] = React.useState('');
 
@@ -137,24 +120,15 @@ function AlbumShareView({ share = {}, onBack }) {
     || share.shareBy
     || (share.photos && share.photos[0] && share.photos[0].photographerName)
     || '分享者';
-  const expiresAtField = typeof share.expiresAt !== 'undefined' ? share.expiresAt : null;
-  const remainingSecondsField = typeof share.remainingSeconds === 'number' ? share.remainingSeconds : null;
-  const fallbackExpiry = React.useRef(remainingSecondsField === null ? null : Date.now() + remainingSecondsField * 1000);
-  const [nowMs, setNowMs] = React.useState(Date.now);
-  React.useEffect(() => {
-    const timer = window.setInterval(() => setNowMs(Date.now()), 60000);
-    return () => window.clearInterval(timer);
-  }, []);
-  const expirationTime = expiresAtField ? new Date(expiresAtField).getTime() : fallbackExpiry.current;
-  const remainingSec = Number.isFinite(expirationTime)
-    ? Math.max(0, Math.floor((expirationTime - nowMs) / 1000)) : null;
-  const isUnavailable = !!(share && (
+  const expiresAtField = share.expiresAt;
+  const remainingSec = share.remainingSeconds;
+  const [linkUnavailable, setLinkUnavailable] = React.useState(false);
+  const isUnavailable = linkUnavailable || !!(share && (
     share.error
     || (typeof share.message === 'string' && /过期/.test(share.message))
-    || remainingSec === 0
   ));
   const unavailableTitle = share.error === 'LOAD_FAILED' ? '暂时无法打开分享'
-    : share.error === 'NOT_FOUND' ? '分享链接不存在' : '分享链接已失效';
+    : share.error === 'NOT_FOUND' ? '分享链接不存在' : share.error === 'FORBIDDEN' ? '分享链接不可访问' : '分享链接已失效';
   const title = share.title || share.projectName
     || (share.project && (share.project.title || share.project.name)) || '照片分享';
 
@@ -163,12 +137,14 @@ function AlbumShareView({ share = {}, onBack }) {
     setMoreLoading(true);
     setMoreError('');
     try {
-      const response = await fetchPublicShare(shareCode, { limit: pageSize, offset: photos.length, projectId: share.projectId });
+      const response = await fetchPublicShare(shareCode, { limit: pageSize, ...pageLocation.current, projectId: share.projectId });
+      if ([404, 410].includes(response.status)) { setLinkUnavailable(true); return; }
       if (!response.ok) throw new Error('加载失败，请重试');
       const data = rewriteMediaUrlsDeep(response.data);
       const next = Array.isArray(data.photos) ? data.photos : [];
-      setPhotos((current) => current.concat(next));
-      setHasMore(next.length >= pageSize);
+      pageLocation.current = { cursor: data.nextCursor, offset: pageLocation.current.offset + next.length };
+      setPhotos(current => mergePhotoPage(current, next, photoKey));
+      setHasMore(data.hasMore ?? next.length >= pageSize);
     } catch (err) {
       setMoreError(err?.message || '加载失败，请重试');
     } finally {
@@ -176,9 +152,9 @@ function AlbumShareView({ share = {}, onBack }) {
     }
   };
 
-  const timelineSections = React.useMemo(() => normalizeShareTimelineSections(share.timelineSections || share.timeline_sections), [share]);
+  const timelineSections = React.useMemo(() => normalizeTimelineSections(share.timelineSections || share.timeline_sections), [share]);
   const timelineGroups = React.useMemo(() => {
-    const hasPhotoSection = photos.some((photo) => getSharePhotoSectionId(photo) || getSharePhotoSectionLabel(photo, timelineSections));
+    const hasPhotoSection = photos.some((photo) => getPhotoTimelineSectionId(photo) || getPhotoTimelineSectionLabel(photo, timelineSections));
     if (!timelineSections.length && !hasPhotoSection) return [];
     const groups = timelineSections.map((section) => ({ ...section, items: [] }));
     const byId = new Map(groups.filter((section) => section.id).map((section) => [String(section.id), section]));
@@ -186,8 +162,8 @@ function AlbumShareView({ share = {}, onBack }) {
     const dynamicGroups = [];
     const ungrouped = { id: '', key: '__uncategorized__', name: '未归类', sectionTime: '', sortOrder: 999999, items: [] };
     photos.forEach((photo, idx) => {
-      const sectionId = getSharePhotoSectionId(photo);
-      const label = getSharePhotoSectionLabel(photo, timelineSections);
+      const sectionId = getPhotoTimelineSectionId(photo);
+      const label = getPhotoTimelineSectionLabel(photo, timelineSections);
       let group = sectionId ? byId.get(sectionId) : null;
       if (!group && label) group = byName.get(label);
       if (!group && label) {
@@ -222,41 +198,39 @@ function AlbumShareView({ share = {}, onBack }) {
     return resolveAssetUrl(p.publicDownloadUrl || p.public_download_url || p.webDownloadUrl || '');
   };
 
-  const isVideoPhoto = (p) => {
-    if (!p || typeof p === 'string') return false;
-    const t = String(p.type || p.mediaType || p.media_type || '').toLowerCase();
-    if (t === 'video') return true;
-    return /\.(mp4|m4v|mov|webm|ogv)(\?|$)/i.test(String(p.url || ''));
+  const posterFor = photo => {
+    const poster = photo?.thumbUrl || photo?.thumb || photo?.thumbnail;
+    return poster && getMediaKind(poster) !== 'video' ? resolveAssetUrl(poster) : null;
   };
-
-  // 视频缩略图只认后端的 JPEG poster（thumb_url），没有就不给 <img> 塞 mp4
-  const posterFor = (p) => {
-    if (!p || typeof p === 'string') return null;
-    const raw = p.thumbUrl || p.thumb || p.thumbnail || '';
-    return raw ? resolveAssetUrl(raw) : null;
-  };
-
-  // 播放优先转码产物，老数据回退原始文件
-  const playbackFor = (p) => {
-    if (!p || typeof p === 'string') return null;
-    return resolveAssetUrl(p.playbackUrl || p.playback_url || p.url || '') || null;
+  const playbackFor = photo => {
+    const source = photo?.playbackUrl || photo?.playback_url || originalFor(photo);
+    if (!source || isImageUrl(source) || resolveAssetUrl(source) === posterFor(photo)) return null;
+    return resolveAssetUrl(source);
   };
 
   const previewId = new URL(route.url, window.location.origin).searchParams.get('previewId');
-  const photoKey = React.useCallback((photo, index) => String(photo?.id || photo?.photoId || photo?.photo_id || `index-${index}`), []);
-  const viewerIndex = photos.findIndex((photo, index) => photoKey(photo, index) === previewId);
-  const viewerVisible = viewerIndex >= 0;
+  const galleryIds = React.useMemo(() => photos.map(photoKey), [photos]);
+  const galleryIndex = galleryIds.indexOf(previewId);
+  const viewerVisible = Boolean(previewId) && !isUnavailable;
+  const { detail, retry } = useSharedPhotoDetail(shareCode, share.projectId,
+    viewerVisible && galleryIndex < 0 ? previewId : null, setLinkUnavailable);
+  const viewerPhoto = galleryIndex >= 0 ? photos[galleryIndex] : detail?.photo;
+  const [matchIds, setMatchIds] = React.useState(null);
+  const fromMatches = Boolean(matchIds?.includes(previewId));
+  const sequence = fromMatches ? matchIds : galleryIndex >= 0 ? galleryIds : [previewId];
+  const navPos = sequence.indexOf(previewId);
+  const navTotal = sequence.length;
   React.useEffect(() => {
-    if (previewId && viewerVisible) openMediaRoute(previewId, 'previewId');
+    if (viewerVisible) openMediaRoute(previewId, 'previewId');
+    else setMatchIds(null);
   }, [previewId, viewerVisible]);
   const [viewerShowOriginalMap, setViewerShowOriginalMap] = React.useState({});
   const [videoErrorMap, setVideoErrorMap] = React.useState({});
 
-  // 限定翻页序列（photos 索引数组）：拍照找我等场景只在命中集合内切换；null=整册顺序。普通打开自动清空。
-  const [viewerSeq, setViewerSeq] = React.useState(null);
   const openViewer = (idx) => {
     if (!photos[idx]) return;
-    openMediaRoute(photoKey(photos[idx], idx), 'previewId'); setViewerSeq(null); setSvChrome(true);
+    setMatchIds(null); setSvChrome(true);
+    openMediaRoute(galleryIds[idx], 'previewId');
   };
 
   // 沉浸式查看器的手机交互：滑动翻页 + 轻点切换顶/底栏
@@ -280,14 +254,14 @@ function AlbumShareView({ share = {}, onBack }) {
       if (dx < 0) viewerNext(); else viewerPrev();
     }
   };
-  const downloadCurrentViewerPhoto = () => {
-    const p = photos[viewerIndex];
-    if (!p) return;
-    const url = originalFor(p) || (isVideoPhoto(p) ? null : publicDownloadFor(p)) || thumbFor(p);
+  const downloadViewerMedia = (photo, url, video) => {
     if (!url) return;
     const a = document.createElement('a');
     a.href = url;
-    a.download = `photo_${viewerIndex}${inferExt(url)}`;
+    const extension = mediaFileExtension(url, video ? '' : '.jpg');
+    const base = String(photo.title || '').replace(/\.[a-z0-9]{2,6}$/i, '').replace(/[\\/:*?"<>|]/g, '_').trim()
+      || `${video ? 'video' : 'photo'}_${previewId}`;
+    a.download = base + extension;
     document.body.appendChild(a);
     a.click();
     a.remove();
@@ -295,40 +269,21 @@ function AlbumShareView({ share = {}, onBack }) {
 
   // 拍照找我（公开分享页,分享码鉴权）：命中照片 → 打开查看器,且翻页限定在命中集合内(按相似度顺序)
   const [findMeOpen, setFindMeOpen] = React.useState(false);
-  const photoIndexById = (pid) => photos.findIndex((p) => {
-    const raw = p && (p.id || p.photoId || p.photo_id);
-    return raw != null && String(raw) === String(pid);
-  });
-  const handleFindMePick = (m, allMatches) => {
-    const idx = photoIndexById(m && m.photoId);
-    if (idx < 0) return;
-    const seq = (Array.isArray(allMatches) ? allMatches : [])
-      .map((x) => photoIndexById(x.photoId))
-      .filter((i) => i >= 0);
-    setFindMeOpen(false);
-    openViewer(idx); // 内部会清 seq
-    if (seq.length > 1) setViewerSeq(seq); // 同一批 setState,序列最终生效
+  const handleFindMePick = (match, allMatches) => {
+    if (!match?.photoId) return;
+    setMatchIds(allMatches.map(item => String(item.photoId)));
+    setFindMeOpen(false); setSvChrome(true);
+    openMediaRoute(match.photoId, 'previewId');
   };
   const closeViewer = React.useCallback(() => closeMediaRoute('previewId'), []);
-  const moveViewer = React.useCallback(step => {
-    const pos = viewerSeq?.indexOf(viewerIndex);
-    const index = viewerSeq ? viewerSeq[pos + step] : viewerIndex + step;
-    if (index != null && photos[index]) openMediaRoute(photoKey(photos[index], index), 'previewId');
-  }, [photos, viewerIndex, viewerSeq, photoKey]);
+  const moveViewer = step => {
+    const id = sequence[navPos + step];
+    if (id != null) openMediaRoute(id, 'previewId');
+  };
   const viewerPrev = () => moveViewer(-1);
   const viewerNext = () => moveViewer(1);
 
-  // 查看器键盘操作：Esc 关闭、左右方向键翻页（lightbox 标准交互）
-  React.useEffect(() => {
-    if (!viewerVisible) return undefined;
-    const onKey = (e) => {
-      if (e.key === 'Escape') closeViewer();
-      else if (e.key === 'ArrowLeft') moveViewer(-1);
-      else if (e.key === 'ArrowRight') moveViewer(1);
-    };
-    document.addEventListener('keydown', onKey);
-    return () => document.removeEventListener('keydown', onKey);
-  }, [viewerVisible, closeViewer, moveViewer]);
+  const { dialogRef, closeButtonRef } = useMediaViewerDialog(viewerVisible, closeViewer, moveViewer);
 
   React.useEffect(() => {
     if (!viewerVisible) return undefined;
@@ -337,15 +292,15 @@ function AlbumShareView({ share = {}, onBack }) {
     return () => { document.body.style.overflow = previous; };
   }, [viewerVisible]);
 
-  const expiryHint = remainingSec !== null && remainingSec <= 7 * 86400
+  const expiryHint = Number.isFinite(remainingSec) && remainingSec <= 7 * 86400
     ? remainingSec >= 86400 ? `剩余 ${Math.ceil(remainingSec / 86400)} 天`
       : remainingSec >= 3600 ? `剩余 ${Math.ceil(remainingSec / 3600)} 小时`
         : '即将过期'
     : '';
 
   const renderPhotoCard = (p, idx, masonry = false, grouped = false) => {
-    const sectionLabel = grouped ? '' : getSharePhotoSectionLabel(p, timelineSections);
-    const isVideo = isVideoPhoto(p);
+    const sectionLabel = grouped ? '' : getPhotoTimelineSectionLabel(p, timelineSections);
+    const isVideo = getMediaKind(p) === 'video';
     const poster = isVideo ? posterFor(p) : null;
     const image = isVideo ? poster : thumbFor(p);
     return (
@@ -376,8 +331,8 @@ function AlbumShareView({ share = {}, onBack }) {
       <div className="share-page-inner">
         <nav className="share-nav" aria-label="公开分享导航">
           {typeof onBack === 'function' ? (
-            <button type="button" className="share-back" onClick={onBack} aria-label="返回图库">
-              <IconChevronLeft aria-hidden="true" /><span>返回图库</span>
+            <button type="button" className="share-back" onClick={onBack} aria-label={backLabel}>
+              <IconChevronLeft aria-hidden="true" /><span>{backLabel}</span>
             </button>
           ) : <span className="share-nav-spacer" />}
           <span className="share-brand">MaMage <span>公开分享</span></span>
@@ -397,14 +352,16 @@ function AlbumShareView({ share = {}, onBack }) {
                 <span>{creatorName} 分享</span>
                 {share.organizationName ? <span>{share.organizationName}</span> : null}
                 {share.createdAt ? <span>{formatDate(share.createdAt)} 创建</span> : null}
-                <span>{expiresAtField ? `有效至 ${formatDate(expiresAtField)}` : '长期有效'}</span>
-                {expiryHint ? <span className="share-expiry-hint">{expiryHint}</span> : null}
+                {expiresAtField ? <span>有效至 {formatDate(expiresAtField)}</span>
+                  : !Number.isFinite(remainingSec) ? <span>长期有效</span>
+                    : !expiryHint && <span>剩余 {Math.ceil(remainingSec / 86400)} 天</span>}
+                {expiryHint && <span className="share-expiry-hint">{expiryHint}</span>}
               </div>
             ) : (
               <div className="share-unavailable">
                 <p className="share-unavailable-copy">{share.message || '此链接已过期或被撤销。'}</p>
                 {share.error === 'LOAD_FAILED' ? (
-                  <button type="button" onClick={() => window.location.reload()}>重新加载</button>
+                  <button type="button" onClick={onRetry || (() => window.location.reload())}>重新加载</button>
                 ) : null}
               </div>
             )}
@@ -456,15 +413,12 @@ function AlbumShareView({ share = {}, onBack }) {
         ) : null}
 
         {viewerVisible ? (() => {
-          const p = photos[viewerIndex] || {};
-          const isVid = isVideoPhoto(p);
-          // 限定序列(找我结果)时,计数与首末判断都按序列内位置
-          const seqPos = (viewerSeq && viewerSeq.length) ? viewerSeq.indexOf(viewerIndex) : -1;
-          const navTotal = seqPos >= 0 ? viewerSeq.length : photos.length;
-          const navPos = seqPos >= 0 ? seqPos : viewerIndex;
+          const p = viewerPhoto;
+          const isVid = p && getMediaKind(p) === 'video';
+          const downloadUrl = isVid ? playbackFor(p) : originalFor(p) || publicDownloadFor(p) || thumbFor(p);
           return (
             /* 沉浸式查看器（手机优先）：纯黑全屏图区 + 可隐藏的顶/底栏；左右滑动翻页,轻点切换栏 */
-            <div className="sv-viewer" role="dialog" aria-label="照片查看器">
+            <div ref={dialogRef} tabIndex={-1} className="sv-viewer" role="dialog" aria-modal="true" aria-label="照片查看器">
               <div
                 className="sv-stage"
                 onTouchStart={svTouchStart}
@@ -479,24 +433,29 @@ function AlbumShareView({ share = {}, onBack }) {
                   setSvChrome((v) => !v);
                 }}
               >
-                {isVid ? (
-                  videoErrorMap[viewerIndex] ? (
+                {!p ? (
+                  <div className="sv-video-error" role="status">
+                    {detail?.failed ? <>照片加载失败 <button type="button" className="sv-btn sv-btn-text" onClick={retry}>重试</button></>
+                      : detail || !parsePhotoId(previewId) || !shareCode ? '这张照片已移出分享或已删除' : '正在加载照片…'}
+                  </div>
+                ) : isVid ? (
+                  !downloadUrl ? <div className="sv-video-error" role="status">暂无可播放的视频</div> : videoErrorMap[previewId] ? (
                     <div className="sv-video-error">该视频暂时无法在线播放（可能仍在转码或格式不受浏览器支持），可下载后观看。</div>
                   ) : (
                     <video
                       className="sv-media"
-                      src={playbackFor(p)}
+                      src={downloadUrl}
                       poster={posterFor(p) || undefined}
                       controls
                       playsInline
                       preload="metadata"
-                      onError={() => setVideoErrorMap((m) => ({ ...m, [viewerIndex]: true }))}
+                      onError={() => setVideoErrorMap((m) => ({ ...m, [previewId]: true }))}
                     />
                   )
                 ) : (
                   <img
                     className="sv-media"
-                    src={viewerShowOriginalMap[viewerIndex] ? originalFor(p) : thumbFor(p)}
+                    src={viewerShowOriginalMap[previewId] ? originalFor(p) : thumbFor(p)}
                     alt={p.title || '照片'}
                     draggable={false}
                   />
@@ -504,25 +463,25 @@ function AlbumShareView({ share = {}, onBack }) {
               </div>
 
               <div className={`sv-bar sv-bar-top${svChrome ? '' : ' sv-bar-hidden'}`}>
-                <button type="button" className="sv-btn" onClick={closeViewer} aria-label="关闭"><IconClose aria-hidden="true" /></button>
-                <span className="sv-counter">{navPos + 1} / {navTotal}{seqPos >= 0 ? ' · 找我结果' : ''}</span>
-                {!isVid ? (
+                <button ref={closeButtonRef} type="button" className="sv-btn" onClick={closeViewer} aria-label="关闭"><IconClose aria-hidden="true" /></button>
+                <span className="sv-counter">{navPos + 1} / {navTotal}{fromMatches ? ' · 找我结果' : ''}</span>
+                {p && !isVid ? (
                   <button
                     type="button"
                     className="sv-btn sv-btn-text"
-                    onClick={() => setViewerShowOriginalMap((m) => ({ ...m, [viewerIndex]: !m[viewerIndex] }))}
+                    onClick={() => setViewerShowOriginalMap((m) => ({ ...m, [previewId]: !m[previewId] }))}
                   >
-                    {viewerShowOriginalMap[viewerIndex] ? '缩略图' : '原图'}
+                    {viewerShowOriginalMap[previewId] ? '缩略图' : '原图'}
                   </button>
                 ) : <span className="sv-btn sv-btn-ghost" aria-hidden="true" />}
               </div>
 
               <div className={`sv-bar sv-bar-bottom${svChrome ? '' : ' sv-bar-hidden'}`}>
                 <div className="sv-meta">
-                  {p.title ? <div className="sv-title">{p.title}</div> : null}
-                  {p.description ? <div className="sv-desc">{p.description}</div> : null}
+                  {p?.title ? <div className="sv-title">{p.title}</div> : null}
+                  {p?.description ? <div className="sv-desc">{p.description}</div> : null}
                 </div>
-                <button type="button" className="sv-btn sv-btn-text" onClick={downloadCurrentViewerPhoto}>
+                <button type="button" className="sv-btn sv-btn-text" disabled={!downloadUrl} onClick={() => downloadViewerMedia(p, downloadUrl, isVid)}>
                   <IconDownload aria-hidden="true" />下载
                 </button>
               </div>
@@ -533,13 +492,14 @@ function AlbumShareView({ share = {}, onBack }) {
           );
         })() : null}
 
-        <FindMeModal
-          visible={findMeOpen}
+        {findMeOpen && !isUnavailable && <React.Suspense fallback={<p role="status">正在打开拍照找我…</p>}><FindMeModal
+          visible
           mode="share"
           shareCode={shareCode}
+          projectId={share.projectId}
           onClose={() => setFindMeOpen(false)}
           onPickPhoto={handleFindMePick}
-        />
+        /></React.Suspense>}
       </div>
     </main>
   );

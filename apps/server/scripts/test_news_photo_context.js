@@ -19,7 +19,7 @@ function fixture({ faceGrant = true, albumDenied = false, org = 1, unit = 2, sha
       unit_id: legacy ? null : (shared ? 3 : 2), restricted_to_user_id: albumDenied ? 99 : null }]];
     if (sql.includes('FROM internal_shares s')) return [[]];
     if (sql.includes('SELECT p.id,p.project_id')) return [[{ id: 1, project_id: moved ? 11 : 10, timeline_section_id: 8,
-      title: '当前照片', original_filename: 'IMG_0001.JPG', description: '图库短摘要', detailed_description: state.longDescription, ocr_text: '已存的投影文字',
+      title: '当前照片', original_filename: 'IMG_0001.JPG', description: '图库短摘要', description_source: 'editor', tags_source: 'ai', detailed_description: state.longDescription, ocr_text: '已存的投影文字',
       tags: '["会议"]', photographer_id: 5, photographer_name: '摄影者', capture_time: '2026-11-03' }]];
     if (sql.includes('SELECT id,name,description,tags')) return [[{ id: 10, name: '当前相册', event_date: '2026-11-01', description: '相册背景',
       tags: '["科研交流","研究生"]' }]];
@@ -37,7 +37,7 @@ function fixture({ faceGrant = true, albumDenied = false, org = 1, unit = 2, sha
     },
     readObservations: async () => { events.push('read-observations'); return new Map(); },
     presentPeople: faces => faces.map(face => ({ faceId: face.id, faceNo: 1, personId: face.personId, personName: face.personName,
-      identityStatus: 'auto', status: state.uncertain ? 'uncertain' : 'ready', binding: state.uncertain ? 'uncertain' : 'clear', visibility: 'partial',
+      identityStatus: 'confirmed', identitySource: 'automatic', status: state.uncertain ? 'uncertain' : 'ready', binding: state.uncertain ? 'uncertain' : 'clear', visibility: 'partial',
       clothing: { upper: '蓝衣', lower: '' }, actions: ['站立'], heldObjects: ['话筒'], position: '左侧', description: '左侧人物拿话筒',
       colors: ['blue'], analyzedAt: '2026-11-03', embedding: [123], signedUrl: 'https://secret.invalid/?token=secret', bbox: [0,0,1,1] })),
   };
@@ -47,9 +47,11 @@ function fixture({ faceGrant = true, albumDenied = false, org = 1, unit = 2, sha
 test('hydrates IDs, current album metadata, ordered timeline and face-bound observations; ignores client snapshots', async () => {
   const f = fixture();
   const result = await f.load({ selectedPhotos: [{ id: 1, projectId: 999, projectTitle: '假相册', faceNames: ['假姓名'],
-    description: '伪造说明', personObservations: [{ personId: 999 }] }], photoContext: { secret: '伪造上下文' } });
+    description: '伪造说明', descriptionSource: 'ai', tagsSource: 'editor', personObservations: [{ personId: 999 }] }], photoContext: { secret: '伪造上下文' } });
   assert.equal(result.selectedPhotos[0].projectId, 10);
   assert.equal(result.selectedPhotos[0].description, '图库短摘要');
+  assert.equal(result.selectedPhotos[0].descriptionSource, 'editor');
+  assert.equal(result.selectedPhotos[0].tagsSource, 'ai');
   assert.equal(result.selectedPhotos[0].ocrText, '已存的投影文字');
   assert.equal(result.selectedPhotos[0].originalFilename, 'IMG_0001.JPG');
   assert.deepEqual(result.selectedPhotos[0].tags, ['会议']);
@@ -59,6 +61,8 @@ test('hydrates IDs, current album metadata, ordered timeline and face-bound obse
   assert.match(photoContextPrompt(result.photoContext), /"tags":\["科研交流","研究生"\]/);
   const person = result.selectedPhotos[0].people[0];
   assert.equal(person.personId, 7); assert.equal(person.faceId, 22);
+  assert.equal(person.identitySource, 'automatic');
+  assert.match(photoContextPrompt(result.photoContext), /confirmed 也可能只是系统匹配/);
   assert.equal(person.personName, '当前姓名'); assert.equal(person.heldObjects[0], '话筒');
   assert(!JSON.stringify(result).match(/假姓名|假相册|伪造|embedding|signedUrl|bbox|secret/));
   assert(f.events.findIndex(sql => sql.includes('SELECT ph.id,')) < f.events.findIndex(sql => sql.includes('SELECT p.id,p.project_id')));

@@ -61,12 +61,39 @@ async function main() {
     await pool.query('INSERT INTO share_link_items (share_id, photo_id, sort_order) VALUES (?, ?, 0)',
       [ids.share, ids.approved]);
 
+    for (const photoId of [ids.approved, ids.pending]) {
+      await pool.query(`INSERT INTO photo_faces (photo_id,project_id,organization_id,face_no,bbox_x,bbox_y,bbox_w,bbox_h,
+        bbox_unit,model_name,status,normalized_embedding) VALUES(?,?,?,1,0,0,1,1,'ratio','buffalo_l','detected',?)`,
+        [photoId, ids.project, ids.org, JSON.stringify([1, 0])]);
+    }
     const app = express();
     app.use(express.json());
     app.use('/api/share', shareRouter);
     server = await new Promise((resolve) => {
       const listener = app.listen(0, '127.0.0.1', () => resolve(listener));
     });
+    const origin = 'http://127.0.0.1:' + server.address().port;
+    process.env.FACE_INFERENCE_PROVIDER = 'local';
+    process.env.FACE_DETECTOR_SERVICE_URL = origin;
+    const vector = [1, 0];
+    let onDetect;
+    app.post('/detect', async (_req, res) => {
+      if (onDetect) await onDetect();
+      return res.json({modelName: 'buffalo_l', faces: [{normalizedEmbedding: vector}]});
+    });
+    app.use('/api', require('../routes/faces'));
+    const image = await require('sharp')({create: {width: 10, height: 10, channels: 3, background: 'white'}}).jpeg().toBuffer();
+    const findMatches = async (projectId = ids.project) => {
+      const form = new FormData();
+      form.append('photo', new Blob([image], {type: 'image/jpeg'}), 'fixture.jpg');
+      form.append('shareCode', 'share-' + suffix);
+      form.append('projectId', String(projectId));
+      const response = await fetch(origin + '/api/faces/find-me/share', {method: 'POST', body: form});
+      assert.equal(response.status, 200);
+      return (await response.json()).matches.map(photo => photo.photoId);
+    };
+    assert.deepEqual(await findMatches(), [ids.approved]);
+    assert.deepEqual(await findMatches(ids.project + 1), []);
     const response = await fetch(`http://127.0.0.1:${server.address().port}/api/share/share-${suffix}`);
     assert.equal(response.status, 200);
     const body = await response.json();
@@ -89,6 +116,14 @@ async function main() {
     const updated = await fetch(`${base}/share-${suffix}`);
     assert.deepEqual((await updated.json()).photos.map((photo) => photo.id).sort((a, b) => a - b),
       [ids.approved, ids.pending]);
+    assert.deepEqual((await findMatches()).sort((a, b) => a - b), [ids.approved, ids.pending]);
+    const firstPage = await (await fetch(base + '/share-' + suffix + '?limit=1')).json();
+    assert.equal(firstPage.hasMore, true);
+    const lastPage = await (await fetch(base + '/share-' + suffix + '?limit=1&cursor=' + firstPage.nextCursor)).json();
+    assert.equal(lastPage.hasMore, false);
+    assert.deepEqual([firstPage.photos[0].id, lastPage.photos[0].id], [ids.pending, ids.approved]);
+    const targeted = await fetch(base + '/share-' + suffix + '?photoId=' + ids.pending);
+    assert.deepEqual((await targeted.json()).photos.map(photo => photo.id), [ids.pending]);
     const created = await fetch(base, { method: 'POST', headers,
       body: JSON.stringify({ shareType: 'project', projectId: ids.project }) });
     assert.equal(created.status, 200);
@@ -96,6 +131,16 @@ async function main() {
     ids.secondCode = createdBody.code;
     assert.equal(createdBody.syncMode, 'approval');
     assert(new Date(createdBody.expiresAt).getTime() > Date.now() + 29 * 86400000);
+    const mixed = await fetch(base, { method: 'POST', headers,
+      body: JSON.stringify({ shareType: 'collection', photoIds: [ids.approved, '/uploads/old-photo.jpg'] }) });
+    assert.equal(mixed.status, 400);
+    assert.equal((await mixed.json()).error, 'INVALID_PARAM');
+    const [partial] = await pool.query("SELECT id FROM share_links WHERE organization_id = ? AND share_type = 'collection'", [ids.org]);
+    assert.equal(partial.length, 0, 'A collection with a missing photo ID must not publish a partial selection');
+    onDetect = () => pool.query('UPDATE share_links SET revoked_at=NOW() WHERE id=?', [ids.share]);
+    assert.deepEqual(await findMatches(), [], 'revocation while inference is in flight stops candidate lookup');
+    onDetect = null;
+    await pool.query('UPDATE share_links SET revoked_at=NULL WHERE id=?', [ids.share]);
     const revokedResponse = await fetch(`${base}/share-${suffix}/revoke`, { method: 'POST', headers });
     assert.equal(revokedResponse.status, 200);
     const revoked = await fetch(`http://127.0.0.1:${server.address().port}/api/share/share-${suffix}`);
@@ -112,6 +157,7 @@ async function main() {
     }
     if (ids.share) await pool.query('DELETE FROM share_link_items WHERE share_id = ?', [ids.share]);
     if (ids.share) await pool.query('DELETE FROM share_links WHERE id = ?', [ids.share]);
+    if (ids.project) await pool.query('DELETE FROM photo_faces WHERE project_id = ?', [ids.project]);
     if (ids.project) await pool.query('DELETE FROM photos WHERE project_id = ?', [ids.project]);
     if (ids.project) await pool.query('DELETE FROM projects WHERE id = ?', [ids.project]);
     if (ids.unit) await pool.query('DELETE FROM organization_unit_memberships WHERE unit_id = ?', [ids.unit]);

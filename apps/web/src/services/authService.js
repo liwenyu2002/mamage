@@ -1,52 +1,28 @@
+import { assertCurrentSession, getToken, setToken, sessionHeaders } from './sessionToken';
+import { signOutStation } from './transferStore';
 // src/services/authService.js
 import { setPermissions, clearPermissions } from '../permissions/permissionStore';
 import { markExplicitLogout, clearExplicitLogout } from './logoutHold';
 
 const API_PREFIX = '/api/users';
-const TOKEN_KEY = 'mamage_jwt_token';
-const DEBUG = false;
-
-function setToken(token) {
-  if (token) localStorage.setItem(TOKEN_KEY, token);
-  else localStorage.removeItem(TOKEN_KEY);
-}
-export function getToken() { return localStorage.getItem(TOKEN_KEY); }
+export { TOKEN_KEY, getToken } from './sessionToken';
 
 async function requestJson(url, opts = {}) {
-  const headers = Object.assign({}, opts.headers || {});
-  if (!headers['Authorization']) {
-    const t = getToken();
-    if (t) headers['Authorization'] = `Bearer ${t}`;
-  }
+  const token = getToken();
+  const headers = sessionHeaders(token, opts.headers, url === API_PREFIX + '/me');
   if (!headers['Content-Type'] && !(opts.body instanceof FormData)) {
     headers['Content-Type'] = 'application/json';
   }
-  if (DEBUG) {
-    try {
-      console.debug('[authService] request:', opts.method || 'GET', url, opts.body ? (typeof opts.body === 'string' ? opts.body : JSON.stringify(opts.body)) : undefined);
-    } catch (e) {}
-  }
-  const res = await fetch(url, Object.assign({}, opts, { headers }));
+  const res = await fetch(url, { ...opts, headers });
   const text = await res.text();
-  try {
-    const data = text ? JSON.parse(text) : null;
-    if (res.status === 401) {
-      // clear token on unauthorized to avoid repeated 401s
-      console.warn('Received 401 from', url, 'clearing stored token');
-      setToken(null);
-      clearPermissions();
-    }
-    if (DEBUG) console.debug('[authService] response:', res.status, data);
-    return { ok: res.ok, data, status: res.status };
-  } catch (e) {
-    if (res.status === 401) {
-      console.warn('Received 401 from', url, 'clearing stored token');
-      setToken(null);
-      clearPermissions();
-    }
-    if (DEBUG) console.debug('[authService] response-text:', res.status, text);
-    return { ok: res.ok, data: text, status: res.status };
+  assertCurrentSession(token);
+  let data;
+  try { data = text ? JSON.parse(text) : null; } catch { data = text; }
+  if (res.status === 401 && token) {
+    setToken(null);
+    clearPermissions();
   }
+  return { ok: res.ok, data, status: res.status };
 }
 
 export async function me() {
@@ -111,6 +87,8 @@ export async function updateMe(payload) {
 }
 
 export async function logout() {
+  signOutStation();
+  if (typeof window !== 'undefined') delete window.__MAMAGE_POST_LOGS;
   markExplicitLogout();
   try { window.sessionStorage.removeItem('mamage_iam_qr_pending'); } catch { /* Storage may be unavailable. */ }
   setToken(null);

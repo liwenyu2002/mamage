@@ -1,13 +1,10 @@
 // 上传落库相关 dao（photos 插入后的读取/回写、相册 photo_ids 追加、语义分析开关）。
 // 权限与文件系统操作留在 routes/upload.js。
-async function findProjectPhotoIdsForUpdate(conn, projectId) {
-  const [rows] = await conn.query('SELECT photo_ids FROM projects WHERE id = ? FOR UPDATE', [projectId]);
+async function findProjectPhotoIdsForUpdate(conn, projectId, photoId) {
+  const [rows] = await conn.query(
+    'SELECT p.photo_ids FROM photos ph JOIN projects p ON p.id = ph.project_id WHERE ph.id = ? AND p.id = ? FOR UPDATE',
+    [photoId, projectId]);
   return rows && rows.length ? rows[0] : null;
-}
-
-async function writeProjectPhotoIds(conn, projectId, photoIds) {
-  await conn.query('UPDATE projects SET photo_ids = ? WHERE id = ?',
-    [photoIds.length ? JSON.stringify(photoIds) : null, projectId]);
 }
 
 async function findProjectUnitId(conn, projectId) {
@@ -44,7 +41,7 @@ async function markVideoSemanticPending(db, photoId) {
 }
 
 module.exports = {
-  findProjectPhotoIdsForUpdate, writeProjectPhotoIds, findProjectUnitId,
+  findProjectPhotoIdsForUpdate, findProjectUnitId,
   findCommittedByUrl, findPhotographerName, findVideoAiStatus, findSemanticTaskStatus, markVideoSemanticPending,
 };
 

@@ -90,7 +90,15 @@ async function main() {
         assert.equal(await highlight.count(), 0);
 
         await select(page, 0, 2);
+        await page.evaluate(() => {
+          const write = Storage.prototype.setItem;
+          Storage.prototype.setItem = function(key, value) {
+            if (String(key).endsWith(':chat')) throw new DOMException('fixture storage full', 'QuotaExceededError');
+            return write.call(this, key, value);
+          };
+        });
         await page.getByRole('button', { name: '润色', exact: true }).click();
+        await page.getByText('浏览器未能保存这次改稿，离开页面前请先采用或复制建议。', { exact: true }).waitFor();
         await page.getByRole('button', { name: '采用修改', exact: true }).waitFor();
         await page.getByRole('button', { name: '采用修改', exact: true }).click();
         assert.equal(await highlight.count(), 0);

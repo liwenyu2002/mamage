@@ -7,7 +7,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const os = require('node:os');
 const vm = require('node:vm');
-const { createVideoDownloads, parseVideoIds, videoFilename, mediaFilename } = require('../lib/video_download');
+const { createVideoDownloads, parseVideoIds, parseZipIds, archiveName, videoFilename, mediaFilename } = require('../lib/video_download');
 
 async function fixture(options = {}) {
   const rows = options.rows || [1, 2, 3].map(id => ({ id, type: 'video', title: 'same-name', url: `uploads/units/1/videos/${id}.mp4` }));
@@ -174,35 +174,84 @@ test('the mixed download route uses one directory for originals and adjusted pho
   const toneHelpers = source.slice(source.indexOf('function normalizePhotoAdjustments('), source.indexOf('async function getScopedPhotoSourceRow('));
   const handlerSource = source.slice(source.indexOf('async function handleZipRequest('), source.indexOf('// POST /api/photos/:id/rendered'));
   const { ZipFile } = require(path.join(path.dirname(require.resolve('playwright-core')), 'lib/server/utils/zipFile'));
-  for (const adjustments of [null, { version: 1, brightness: 50 }, { version: 2, shadows: 50 }, { version: 3, exposure: 1 }]) {
+  for (const scenario of [null, { version: 1, brightness: 50 }, { version: 2, shadows: 50 }, { version: 3, exposure: 1 }, 'local', 'proxy', 'render-proxy', 'cancel-proxy', 'missing-local', 'render-failure', 'short-stream']) {
+    const missing = scenario === 'missing-local', renderFailure = scenario === 'render-failure', short = scenario === 'short-stream';
+    const local = scenario === 'local' || missing;
+    const proxy = typeof scenario === 'string' && scenario.endsWith('proxy');
+    const adjustments = local || (proxy && scenario !== 'render-proxy') ? null : renderFailure || short || proxy ? {version:3, exposure:1} : scenario;
     const adjusted = adjustments?.version === 3;
     const rows = [
-      { id: 1, type: 'normal', title: 'Same', projectId: 9, projectName: 'Campus', url: 'http://storage.test/uploads/1.jpg', adjustments },
-      { id: 2, type: 'video', title: 'Same', projectId: 9, projectName: 'Campus', url: 'http://storage.test/uploads/2.mp4' },
+      { id: 1, type: 'normal', title: 'Same', projectId: 9, projectName: 'Campus', url: local ? 'uploads/1.jpg' : 'http://storage.test/uploads/1.jpg', adjustments },
+      { id: 2, type: 'video', title: 'Same', projectId: 9, projectName: 'Campus', url: local ? '/uploads/2.mp4' : 'http://storage.test/uploads/2.mp4' },
     ];
     const calls = { renders: 0, reads: 0, auth: 0 };
     const pool = { query: async sql => [sql.includes('FROM projects') ? [{ id: 9, name: 'Campus' }] : rows] };
     const requirePhotosAccess = async () => { calls.auth++; };
     const storage = {
-      isConfigured: () => true, keyFromUrlOrPath: url => new URL(url).pathname.slice(1), isSafeKey: () => true,
+      isConfigured: () => !local && !proxy, keyFromUrlOrPath: url => new URL(url, 'http://storage.test').pathname.slice(1), isSafeKey: () => true,
       headObject: async key => ({ ContentLength: Buffer.byteLength(key) }),
-      getObject: async key => { calls.reads++; return { Body: Readable.from([Buffer.from(key)]), ContentLength: Buffer.byteLength(key) }; },
+      getObject: async key => { calls.reads++; return { Body: Readable.from([Buffer.from(key)]), ContentLength: Buffer.byteLength(key) + (short && key.endsWith('.mp4') ? 1 : 0) }; },
     };
     const videoDownloads = createVideoDownloads({ pool, storage, requirePhotosAccess, buildMediaUrl: url => url });
-    const globals = { require, console, Buffer, URL, AbortController, fs, path, Transform: require('node:stream').Transform,
+    const globals = { require, console, Buffer, URL, AbortController, archiveName,
+      readZipIds: req => parseZipIds(req.body.photoIds),
+      bufferStream: require('node:stream/consumers').buffer, finishedStream: require('node:stream/promises').finished,
+      openZipMedia: require('../lib/zip_media_source').createZipMediaReader({
+        storage, localPath: source => require('../lib/photo_files').localUploadPath(source, dir),
+        internalUrl: source => /^https?:/.test(source) ? source : null, timeoutMs: 2000,
+      }),
       pool, cosStorage: storage, videoDownloads, mediaFilename, requirePhotosAccess, sendWorkspaceError: () => false,
       MAX_ZIP_PHOTOS: 1000, ZIP_MAX_REMOTE_BYTES: 5 * 1024 ** 3, ZIP_MAX_RENDER_SOURCE_BYTES: 128 * 1024 ** 2,
-      ZIP_REMOTE_TIMEOUT_MS: 20000, uploadRoot: os.tmpdir(),
+      ZIP_REMOTE_TIMEOUT_MS: 20000, localUploadPath: value => require('../lib/photo_files').localUploadPath(value, dir),
       photoTone, getBakedEdit, publicAdjustments, photosDao: require('../lib/queries/photos'),
-      renderAdjustedPhotoBuffer: async buffer => { calls.renders++; return Buffer.concat([Buffer.from('adjusted:'), buffer]); },
+      buildUploadUrl: () => null,
+      renderAdjustedPhotoBuffer: async buffer => { calls.renders++; if (renderFailure) throw Error('fixture render failure'); return Buffer.concat([Buffer.from('adjusted:'), buffer]); },
     };
     vm.runInNewContext(toneHelpers + handlerSource + '\nthis.handle = handleZipRequest;', globals);
     const app = express(); app.use(express.json());
     app.use((req, _res, next) => { req.user = { id: 47, organization_id: 2 }; next(); });
+    let sourceRequests = 0, upstreamClosed = false;
+    app.get('/uploads/:file', (req, res) => {
+      sourceRequests++;
+      if (scenario === 'cancel-proxy') {
+        res.write(Buffer.alloc(4096));
+        const ticker = setInterval(() => res.write(Buffer.alloc(4096)), 10);
+        res.on('close', () => { clearInterval(ticker); upstreamClosed = true; });
+        return;
+      }
+      res.write('uploads/');
+      res.end(req.params.file);
+    });
     app.post('/zip', globals.handle);
     const server = app.listen(0, '127.0.0.1'); await new Promise(resolve => server.once('listening', resolve));
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mamage-mixed-'));
     try {
+      if (proxy) for (const row of rows) row.url = 'http://127.0.0.1:' + server.address().port + new URL(row.url).pathname;
+      if (local) for (const name of missing ? ['1.jpg'] : ['1.jpg', '2.mp4']) fs.writeFileSync(path.join(dir, name), 'uploads/' + name);
+      if (scenario === 'cancel-proxy') {
+        const controller = new AbortController();
+        const response = await post('http://127.0.0.1:' + server.address().port, '/zip', { photoIds:[1,2] }, { signal:controller.signal });
+        assert.equal(response.status, 200);
+        const reader = response.body.getReader();
+        await reader.read();
+        assert.equal(upstreamClosed, false);
+        controller.abort();
+        for (let tick = 0; !upstreamClosed && tick < 100; tick++) await new Promise(resolve => setTimeout(resolve, 10));
+        assert.equal(upstreamClosed, true, 'cancelling a live ZIP closes its HTTP media source');
+        assert.equal(sourceRequests, 1, 'the next source must not open while the first is still streaming');
+        reader.releaseLock();
+        continue;
+      }
+      if (missing || renderFailure || short) {
+        let completed = false;
+        try {
+          const response = await post(`http://127.0.0.1:${server.address().port}`, '/zip', {photoIds:[1,2]});
+          await response.arrayBuffer();
+          completed = response.ok;
+        } catch (error) { assert.match(error.message, /fetch failed|terminated|network|socket/i); }
+        assert.equal(completed, false, 'A successful download must contain every requested file and edit: ' + scenario);
+        continue;
+      }
       const response = await post(`http://127.0.0.1:${server.address().port}`, '/zip', { photoIds: [1, 2], zipName: 'Campus.zip' });
       assert.equal(response.status, 200);
       const file = path.join(dir, 'download.zip'); fs.writeFileSync(file, Buffer.from(await response.arrayBuffer()));
@@ -210,6 +259,7 @@ test('the mixed download route uses one directory for originals and adjusted pho
       try {
         const entries = await archive.entries();
         assert.equal(entries.length, 2);
+        assert.ok(entries.every(entry => entry.startsWith('Campus/')), 'all storage paths honor the requested archive name');
         assert.equal(new Set(entries.map(entry => entry.split('/')[0])).size, 1);
         assert.ok(entries.every(entry => entry.split('/').length === 2));
         const photo = entries.find(entry => entry.endsWith('_1.jpg'));
@@ -217,10 +267,53 @@ test('the mixed download route uses one directory for originals and adjusted pho
         assert.ok(photo && video);
         assert.equal((await archive.read(photo)).toString(), (adjusted ? 'adjusted:' : '') + 'uploads/1.jpg');
         assert.equal((await archive.read(video)).toString(), 'uploads/2.mp4');
-        assert.equal(calls.renders, adjusted ? 1 : 0); assert.equal(calls.reads, 2); assert.ok(calls.auth > 0);
+        assert.equal(calls.renders, adjusted ? 1 : 0); assert.equal(calls.reads, local || proxy ? 0 : 2); assert.ok(calls.auth > 0);
       } finally { archive.close(); }
     } finally { server.closeAllConnections(); await new Promise(resolve => server.close(resolve)); fs.rmSync(dir, { recursive: true }); }
   }
+});
+
+test('the mixed archive reader bounds chunked files, rejects redirects and releases cancelled sources', async () => {
+  const { createZipMediaReader } = require('../lib/zip_media_source');
+  const { buffer } = require('node:stream/consumers');
+  const server = http.createServer((req, res) => {
+    if (req.url === '/redirect') { res.writeHead(302, { Location: '/file' }); res.end(); return; }
+    if (req.url === '/page') { res.writeHead(200, {'Content-Type':'text/html'}); res.end('<html>Wait</html>'); return; }
+    if (req.url === '/range') { res.writeHead(206, {'Content-Range':'bytes 0-3/8'}); res.end('1234'); return; }
+    if (req.url === '/slow') return;
+    if (req.url === '/stalled') { res.write('x'); return; }
+    if (req.url === '/short') { res.setHeader('Content-Length', 11); res.write('short'); setImmediate(() => res.destroy()); return; }
+    res.write('1234');
+    res.end('5678');
+  });
+  server.listen(0, '127.0.0.1');
+  await new Promise(resolve => server.once('listening', resolve));
+  const signal = new AbortController().signal;
+  const open = createZipMediaReader({ localPath: () => null, storage: { isConfigured: () => false },
+    internalUrl: source => 'http://127.0.0.1:' + server.address().port + source, timeoutMs: 150, idleTimeoutMs: 35 });
+  try {
+    assert.equal((await buffer(await open('/file', { maxBytes: 8, signal }))).toString(), '12345678');
+    await assert.rejects(async () => buffer(await open('/file', { maxBytes: 5, signal })), /TOO_LARGE/);
+    await assert.rejects(async () => buffer(await open('/short', { maxBytes: 12, signal })));
+    for (const path of ['/redirect', '/page', '/range']) {
+      await assert.rejects(open(path, { maxBytes: 12, signal }), /UNAVAILABLE/);
+    }
+    await assert.rejects(open('/slow', { maxBytes: 12, signal }), /TIMEOUT/);
+    const deadline = new AbortController();
+    const fallback = setTimeout(() => deadline.abort(), 300);
+    try {
+      const input = await open('/stalled', { maxBytes: 12, signal: deadline.signal });
+      await assert.rejects(buffer(input), /READ_TIMEOUT/);
+    } finally { clearTimeout(fallback); }
+  } finally { server.closeAllConnections(); await new Promise(resolve => server.close(resolve)); }
+  const controller = new AbortController();
+  const body = new PassThrough();
+  const lateOpen = createZipMediaReader({ localPath: () => null, storage: {
+    isConfigured: () => true, keyFromUrlOrPath: source => source,
+    getObject: async () => { controller.abort(); return { Body: body }; },
+  } });
+  await assert.rejects(lateOpen('uploads/late.jpg', { maxBytes: 12, signal: controller.signal }), { name: 'AbortError' });
+  assert.ok(body.destroyed);
 });
 
 test('metadata timeout is abortable; partial estimates do not claim a complete total', async () => {
@@ -234,6 +327,19 @@ test('metadata timeout is abortable; partial estimates do not claim a complete t
     assert.equal(data.totalBytes, 2048); assert.equal(data.unknownSizeCount, 2);
     assert.ok(aborted >= 2); assert.equal(f.calls.reads.length, 0);
   } finally { await f.close(); }
+});
+
+test('a storage error document or partial object cannot become a successful ZIP', async () => {
+  for (const invalid of [{ContentType:'application/problem+json'}, {ContentRange:'bytes 0-3/8'}]) {
+    const body = Readable.from([Buffer.from('data')]);
+    const f = await fixture({read:async () => ({Body:body, ContentLength:4, ...invalid})});
+    try {
+      const response = await post(f.base, '/zip', {photoIds:[1]});
+      assert.equal(response.status, 502);
+      assert.equal(body.destroyed, true);
+      assert.equal((await response.json()).error, 'VIDEO_DOWNLOAD_FAILED');
+    } finally { await f.close(); }
+  }
 });
 
 test('unknown sizes still stream a complete ZIP without an invented Content-Length', async () => {

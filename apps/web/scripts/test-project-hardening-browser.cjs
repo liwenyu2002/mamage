@@ -25,18 +25,22 @@ async function main() {
   try {
     for (const width of [1440, 390]) {
       const context = await browser.newContext({ viewport: { width, height: 1000 } });
-      const errors = [], writes = []; let complete = false, rejectStatus = true;
+      const errors = [], writes = []; let complete = false, rejectStatus = true, denyStatus = false, releaseSnapshot;
       const rewrite = '20名同学在报告厅展示摄影作品并交流。';
       const job = { status: 'running' };
       await context.route('**/api/**', async route => {
         const req = route.request(), url = new URL(req.url()), body = req.postDataJSON();
         if (url.pathname === '/api/operations/status') {
+          if (denyStatus) return route.fulfill({status:403, json:{message:'没有操作权限'}});
+          if (releaseSnapshot === null) await new Promise(resolve => { releaseSnapshot = resolve; });
           if (rejectStatus) { rejectStatus = false; return route.fulfill({ status: 500, json: { message: '运行状态暂时不可用' } }); }
           return route.fulfill({ json: { checkedAt: new Date().toISOString(), alerts: [], analysis: { pending: 0, running: 0, failed: 0 },
             system: { disk: { availableBytes: 46 * 1024 ** 3 }, rssBytes: 256 * 1024 ** 2 }, tasks: [], failures: [],
             search: { count: 140, p95Ms: 140, errors: 0, empty: 35 }, backup: { createdAt: new Date().toISOString(), verified: true, bytes: 236000000 },
+            evaluation: { summary: { aggregation: 'per-query', expectedQueries: 3, measuredPrecisionQueries: 2, precisionAt10: .05, recallAt50: .5 } },
             regression: { passed: 17, cases: 17, createdAt: new Date().toISOString() }, integrations: { https: false, dingtalk: false, transcription: false } } });
         }
+        if (url.pathname === '/api/operations/evaluations') return route.fulfill({json:{summary:{aggregation:'per-query', expectedQueries:9, measuredPrecisionQueries:8, precisionAt10:.8}}});
         if (url.pathname.endsWith('/sources')) return route.fulfill({ json: compareParagraphSources(body.markdown, body) });
         if (url.pathname.endsWith('/rewrite')) { writes.push(body); return route.fulfill({ status: 202, json: { jobId: 9001 } }); }
         if (url.pathname.endsWith('/jobs/9001') || url.pathname.includes('/rewrites/')) return route.fulfill({ json: complete ? { status: 'succeeded', result: { markdown: rewrite } } : job });
@@ -48,6 +52,22 @@ async function main() {
         await page.getByRole('alert').filter({ hasText: '运行状态暂时不可用' }).waitFor();
         await page.getByRole('button', { name: '刷新', exact: true }).click();
         await page.getByText('运行正常', { exact: true }).waitFor();
+        await page.getByText('共 3 个查询，其中 2 个可计算查准率。', { exact: true }).waitFor();
+        assert.equal(await page.getByText('前十条查准率', { exact: true }).locator('..').locator('dd').innerText(), '5.0%');
+        const panel = page.getByRole('region', {name:'运行状态'});
+        releaseSnapshot = null;
+        await panel.getByRole('button', {name:'刷新',exact:true}).click();
+        await panel.locator('input[type=file]').setInputFiles({name:'fixture.json',mimeType:'application/json',buffer:Buffer.from('{}')});
+        const latest = panel.getByText('共 9 个查询，其中 8 个可计算查准率。', {exact:true});
+        await latest.waitFor();
+        assert.equal(typeof releaseSnapshot, 'function');
+        releaseSnapshot();
+        await page.waitForFunction(() => !document.querySelector('.operations-header button:disabled'));
+        assert.ok(await latest.isVisible(), 'An older in-flight status snapshot must preserve the just-imported evaluation');
+        denyStatus = true;
+        await panel.getByRole('button', {name:'刷新',exact:true}).click();
+        await panel.getByRole('alert').waitFor();
+        assert.equal(await panel.locator('.operations-metrics').count(), 0, 'A refused read clears the previous privileged metrics');
         await page.locator('.news-paragraph-tools summary').click();
         await page.getByRole('button', { name: '润色', exact: true }).waitFor();
         await page.getByText('相近材料片段', { exact: true }).waitFor();

@@ -1,14 +1,13 @@
 // 画布编辑器文档模型：DocBlock[] 与 markdown/HTML/纯文本之间的互转 + 历史栈 + para 内容清洗。
-// 契约：/private/tmp/claude-501/-Users-liwenyu/f413e1a5-8f0f-436d-b775-8c9faffa99f1/scratchpad/canvas-editor-contracts.md 第 1 节。
-// 约束：只 import themes.js 的公开导出（applyBlock/BUILTIN_BLOCKS_BY_ID），不碰其私有函数；
-// para 正文样式在本文件内按 body 配置独立构造，刻意与 themes.js computeBodyStyles 的 p/strong/em/a 输出格式保持一致。
-import { applyBlock, BUILTIN_BLOCKS_BY_ID, sectionParts } from './themes.js';
+import { applyBlock, escapeHtml, BUILTIN_BLOCKS_BY_ID, DEFAULT_BLOCK_IDS, FONT_STACK, computeBodyStyles, lookupBlock, sectionParts } from './themes.js';
+import { isPlaceholderImage } from './imagePlaceholders';
 import { derivePalette, applyThemeMasksToHtml } from './themeColor.js';
 import DOMPurify from 'dompurify';
 import { imageRuns, imageGroupHtml } from './imageGroups';
 import { galleryStyleHtml } from './galleryStyles';
 import { observedGalleryHtml } from './observedGallery';
 import { marked } from 'marked';
+import { markdownLines } from '../utils/newsMarkdown';
 import { parseImageGroupMarker, imageGroupMetadata } from '../utils/newsImageGroups';
 
 // 全局纵深防御：整文复现允许保留 style 里的 background-image url()（否则背景丢失），
@@ -107,17 +106,6 @@ if (DOMPurify && typeof DOMPurify.addHook === 'function' && !DOMPurify.__mamageS
 // ---------------------------------------------------------------------------
 // 基础工具
 // ---------------------------------------------------------------------------
-
-// title/caption/content 等来自用户输入或 markdown 原文，拼进 HTML 前必须转义；docModel 不从 themes.js
-// 借用同名私有函数（那是私有实现），在这里独立维护一份等价逻辑
-function escapeHtml(str) {
-  return String(str == null ? '' : str)
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-    .replace(/'/g, '&#39;');
-}
 
 // content 字段（h2/h3/quote/signoff）是纯文本，但允许内嵌字面量 "<br>" 表示换行（多行引用/标题续行）。
 // 渲染时需要把 <br> 当真实换行标签保留，同时把其余任意字符（包括用户手误打出的尖括号）安全转义，
@@ -226,17 +214,6 @@ function mergeImgTagStyle(tag, updates) {
 // markdownToDoc：矩阵来稿 / 旧草稿 markdown → DocBlock[]
 // ---------------------------------------------------------------------------
 
-// 块类型缺省 blockId：blockConfig 未提供对应类型时的兜底，取值与 themes.js 的 FALLBACK_BLOCK_IDS 完全一致
-// （minimal 系列必须始终存在），但不 import 该私有映射，独立维护同值常量
-const DEFAULT_BLOCK_IDS = {
-  h2: 'builtin-h2-minimal',
-  h3: 'builtin-h3-minimal',
-  quote: 'builtin-quote-minimal',
-  divider: 'builtin-divider-double-line',
-  imageCard: 'builtin-imageCard-minimal-underline',
-  signoff: 'builtin-signoff-end-badge',
-};
-
 function resolveBlockId(blockConfig, type) {
   return (blockConfig && blockConfig[type]) || DEFAULT_BLOCK_IDS[type];
 }
@@ -306,7 +283,7 @@ export function markdownToDoc(markdown, options) {
   const opts = options || {};
   const photosMap = opts.photosMap || {};
   const blockConfig = opts.blockConfig || {};
-  const lines = String(markdown == null ? '' : markdown).replace(/\r\n?/g, '\n').split('\n');
+  const lines = markdownLines(String(markdown || '').replace(/\r\n?/g, '\n'));
 
   const blocks = [];
   let paraBuf = [];
@@ -324,7 +301,19 @@ export function markdownToDoc(markdown, options) {
     quoteBuf = [];
   }
 
-  lines.forEach((rawLine) => {
+  let literalLines = [];
+  function flushLiteral() {
+    if (!literalLines.length) return;
+    blocks.push(makeParaBlock(literalLines.map(escapeHtml).join('<br>')));
+    literalLines = [];
+  }
+  lines.forEach(({ line: rawLine, literal }) => {
+    if (literal) {
+      flushPara(); flushQuote(); pendingGroup = null;
+      literalLines.push(rawLine);
+      return;
+    }
+    flushLiteral();
     const trimmed = rawLine.trim();
 
     if (trimmed === '') {
@@ -388,6 +377,7 @@ export function markdownToDoc(markdown, options) {
 
   flushPara();
   flushQuote();
+  flushLiteral();
 
   return blocks;
 }
@@ -396,37 +386,13 @@ export function markdownToDoc(markdown, options) {
 // docToHtml：DocBlock[] → 全内联 HTML（复制导出用，与画布渲染同源）
 // ---------------------------------------------------------------------------
 
-const DEFAULT_BODY = { fontSize: 15, lineHeight: 1.75, textIndent: false, justify: true };
 const HEX_COLOR_RE = /^#[0-9a-fA-F]{6}$/;
-const FONT_STACK = "-apple-system,BlinkMacSystemFont,'Helvetica Neue','PingFang SC','Microsoft YaHei',sans-serif";
 
 // accent 只放行 #RRGGBB，非法值一律视为"未设置"而不是 throw——docToHtml 面向整篇文档批量渲染，
 // 单个块的脏 accent 不应该打断整篇导出（styled 块自身的 accent 校验交给 applyBlock 内部的 sanitizeAccent）
 function normalizeAccent(accent) {
   const s = accent == null ? '' : String(accent);
   return HEX_COLOR_RE.test(s) ? s : '';
-}
-
-// 与 themes.js computeBodyStyles 的 p/strong/em/a 输出格式保持一致（15px/1.75/两端对齐/首行缩进按
-// body.textIndent），但不 import 该私有函数，在本文件内独立构造
-function computeParaBodyStyles(bodyConfig, accent) {
-  const body = { ...DEFAULT_BODY, ...(bodyConfig || {}) };
-  const fontSize = Number(body.fontSize) || DEFAULT_BODY.fontSize;
-  const lineHeight = body.lineHeight || DEFAULT_BODY.lineHeight;
-  const justify = body.justify !== false;
-  const textIndent = Boolean(body.textIndent);
-  const align = justify ? 'justify' : 'left';
-  const indent = textIndent ? 'text-indent:2em;' : '';
-  // 全局属性可自定义：字间距 / 正文色 / 段间距（未设置时沿用原默认值，保持向后兼容）
-  const letterSpacing = body.letterSpacing != null ? `${Number(body.letterSpacing)}px` : '0.03em';
-  const color = HEX_COLOR_RE.test(String(body.color || '')) ? body.color : '#333333';
-  const paraSpacing = body.paraSpacing != null ? Number(body.paraSpacing) : 20;
-  return {
-    p: `font-size:${fontSize}px;line-height:${lineHeight};color:${color};letter-spacing:${letterSpacing};text-align:${align};${indent}margin:0 0 ${paraSpacing}px;`,
-    strong: `font-weight:700;color:${accent};`,
-    em: 'color:#666666;font-style:italic;',
-    a: `color:${accent};text-decoration:underline;`,
-  };
 }
 
 // 页面级样式（背景色 / 左右留白）→ 外层 section 内联样式片段。默认无（不改变既有观感）。
@@ -439,6 +405,15 @@ export function computePageStyleString(page) {
   return css;
 }
 
+function countBlockPhotos(block) {
+  if (block.kind === 'styled' && block.type === 'imageCard') return Number(!isPlaceholderImage(block.src));
+  if (block.kind !== 'raw') return 0;
+  return (String(block.html || '').match(IMG_TAG_RE) || []).filter(tag => {
+    const value = IMG_SRC_ATTR_RE.exec(tag)?.[1];
+    return value && !isPlaceholderImage(value.replace(/^["']|["']$/g, ''));
+  }).length;
+}
+
 // 全文统计：字数（中文按字、英文按词）、字符、块/段、图片、预计阅读分钟。纯函数，UI 直接用。
 export function computeDocStats(doc) {
   const text = docToPlainText(doc) || '';
@@ -447,11 +422,7 @@ export function computeDocStats(doc) {
   const chars = text.replace(/\s/g, '').length; // 不含空白的字符数
   const blocks = Array.isArray(doc) ? doc.filter(Boolean) : [];
   const textBlocks = blocks.filter((b) => b.kind === 'para' || b.kind === 'raw' || (b.kind === 'styled' && (b.type === 'h2' || b.type === 'h3' || b.type === 'quote' || b.type === 'signoff')));
-  let images = 0;
-  blocks.forEach((b) => {
-    if (b.kind === 'styled' && b.type === 'imageCard' && !String(b.src || '').startsWith('data:')) images += 1; // 占位图(data URI)不计入
-    else if (b.kind === 'raw') images += (String(b.html || '').replace(/<img\b[^>]*src=["']data:[^"']*["'][^>]*>/gi, '').match(/<img\b/gi) || []).length;
-  });
+  const images = blocks.reduce((total, block) => total + countBlockPhotos(block), 0);
   const wordCount = cjk + words; // 中文字 + 英文词
   const readMinutes = Math.max(1, Math.round(wordCount / 350)); // 约 350 字/分钟
   return { wordCount, cjk, words, chars, blocks: blocks.length, paragraphs: textBlocks.length, images, readMinutes };
@@ -541,25 +512,6 @@ function applyImageCardImgStyle(blockHtml, imgStyle) {
   return blockHtml.replace(originalImgTag, () => replacement);
 }
 
-// styled 块引用的 blockId 在 blocksById 里找不到（提取块被删/草稿引用失效 id）时，回退同类型 minimal
-// 内置块，绝不让整篇导出因单个块失效而报错——与 themes.js lookupBlock 的兜底哲学一致，独立实现一份
-function lookupStyleBlock(blocksById, type, blockId) {
-  const block = blocksById[blockId];
-  if (block) {
-    if (block.type && block.type !== type) {
-      throw new Error(`docToHtml: 样式块类型不匹配，期望 type=${type}，实际 type=${block.type}（id=${blockId}）`);
-    }
-    return block;
-  }
-  const fallbackId = DEFAULT_BLOCK_IDS[type];
-  const fallback = fallbackId ? BUILTIN_BLOCKS_BY_ID[fallbackId] : null;
-  if (fallback) {
-    console.warn(`[docModel] 样式块缺失 type=${type} id=${blockId}，已回退 ${fallbackId}`);
-    return fallback;
-  }
-  throw new Error(`docToHtml: 未找到样式块 type=${type} id=${blockId}`);
-}
-
 /**
  * 未清洗版本，仅供 Node 自测脚本使用（DOMPurify.sanitize 需要浏览器 window，纯 Node 环境无法调用）；
  * 正式对外路径请用 docToHtml。
@@ -571,7 +523,7 @@ export function docToHtmlRaw(doc, options) {
   const opts = options || {};
   const blocksById = { ...BUILTIN_BLOCKS_BY_ID, ...(opts.blocksById || {}) };
   const globalAccent = normalizeAccent(opts.globalAccent) || '#1a1a1a';
-  const bodyStyles = computeParaBodyStyles(opts.body, globalAccent);
+  const bodyStyles = computeBodyStyles({ body: opts.body, accent: globalAccent });
   const themePalette = derivePalette(globalAccent); // 主题色联动：raw 块内 data-mm-theme 标注元素按此刷色
   const numbered = sectionParts(doc, blocksById);
   let imageCount = 0;
@@ -580,7 +532,7 @@ export function docToHtmlRaw(doc, options) {
     if (!block) return '';
     if (block.kind === 'para') {
       if (block.blockId) {
-        const style = lookupStyleBlock(blocksById, 'body', block.blockId);
+        const style = lookupBlock(blocksById, 'body', block.blockId);
         const inline = styleParaInlineHtml(block.html, bodyStyles);
         return applyBlock(style, { content: style.inheritBody ? inline : `<span style="display:block;${bodyStyles.p.replace(/margin:[^;]*;/, '')}">${inline}</span>`,
           accent: normalizeAccent(block.accent) || globalAccent });
@@ -592,19 +544,19 @@ export function docToHtmlRaw(doc, options) {
       // 整文导入块：html 在导入与每次失焦提交时都已过 sanitizeRawHtml，这里原样拼接保排版，
       // 不套 para 正文样式（原文自带全套内联样式）；最终导出还会过 docToHtml 的 DOMPurify 兜底。
       // 主题色联动：把带 data-mm-theme 标注的元素按当前调色板刷色，让导出/复制/预览与画布一致。
-      imageCount += (String(block.html || '').match(/<img\b/gi) || []).length;
+      imageCount += countBlockPhotos(block);
       const rawOut = applyThemeMasksToHtml(block.html, themePalette);
       const spacingCss = spacingToStyleString(block.spacing);
       // 有块级间距时套一层 section 承载（margin 调块间距、line-height 级联子元素）；无则原样拼接
       return spacingCss ? `<section style="${spacingCss}">${rawOut}</section>` : rawOut;
     }
     const type = block.type;
-    const styleBlock = lookupStyleBlock(blocksById, type, block.blockId);
+    const styleBlock = lookupBlock(blocksById, type, block.blockId);
     const accent = normalizeAccent(block.accent) || globalAccent;
     if (type === 'imageCard') {
-      imageCount += 1;
+      imageCount += countBlockPhotos(block);
       const rendered = applyBlock(styleBlock, {
-        src: escapeHtml(block.src || ''),
+        src: escapeHtml(block.src || ''), altText: block.altText,
         caption: escapeHtml(block.caption || ''),
         accent,
       });

@@ -1,4 +1,5 @@
 import React from 'react';
+import { createClientRequestId } from './utils/clientRequestId';
 import { Copy, FolderInput, Search, Scissors } from 'lucide-react';
 import { Button, Input, Modal, SegmentedControl, Spin, Toast } from './ui';
 import { albumPhotoTransferError, listAlbumPhotoTransferTargets, submitAlbumPhotoTransfer } from './services/photoAlbumTransferService';
@@ -21,6 +22,7 @@ export default function AlbumPhotoTransferDialog({
   const [retry, setRetry] = React.useState(0);
   const [busy, setBusy] = React.useState(false);
   const submitLock = React.useRef(false);
+  const requests = React.useRef(new Map());
   const searchId = React.useId();
   const radioGroup = React.useId();
   const count = photoIds.length;
@@ -53,7 +55,9 @@ export default function AlbumPhotoTransferDialog({
     setSubmitError('');
     let result;
     try {
-      result = await submitAlbumPhotoTransfer({ photoIds, unitId, mode, targetProjectId: target.id });
+      const key = JSON.stringify([unitId, mode, target.id, photoIds]);
+      if (!requests.current.has(key)) requests.current.set(key, createClientRequestId());
+      result = await submitAlbumPhotoTransfer({ photoIds, unitId, mode, targetProjectId: target.id, clientRequestId: requests.current.get(key) });
     } catch (error) {
       setSubmitError(albumPhotoTransferError(error));
       if (error?.message === 'ALBUM_TRANSFER_TARGET_UNAVAILABLE') setRetry(n => n + 1);

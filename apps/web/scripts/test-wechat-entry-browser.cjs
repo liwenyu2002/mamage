@@ -17,7 +17,7 @@ async function main() {
     output: { ...config.output, path: path.join(output, 'dist') }, optimization: { splitChunks: false } }, (error, stats) =>
     error || stats.hasErrors() ? reject(error || Error(stats.toString({ all: false, errors: true }))) : resolve()));
   const browser = await chromium.launch(process.env.PLAYWRIGHT_CHANNEL ? { channel: process.env.PLAYWRIGHT_CHANNEL } : {});
-  const server = createServer({ distDirectory: path.join(output, 'dist') });
+  const server = createServer({ syntheticImages: true, distDirectory: path.join(output, 'dist') });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   const base = `http://127.0.0.1:${server.address().port}`;
   try {
@@ -66,6 +66,40 @@ async function main() {
         const evidence = await page.getByRole('region', { name: '有效信息', exact: true }).innerText();
         assert.match(evidence, /相册日期 2026-10-24/);
         if (width === 1440) assert.match(evidence, /人工补充/);
+        const source = page.getByRole('button', { name: '查看照片 2', exact: true });
+        await source.scrollIntoViewIfNeeded();
+        await page.screenshot({ path: path.join(output, `material-sources-${width}.png`) });
+        await source.focus();
+        await source.press('Enter');
+        const preview = page.getByRole('dialog', { name: '照片预览' });
+        await preview.waitFor();
+        assert.match(await preview.locator('img').getAttribute('src'), /1682\.jpg\?original=1&fresh=1$/);
+        await preview.locator('img').evaluate(image => image.decode());
+        assert.equal(await preview.locator('img').getAttribute('alt'), '编辑刚核实的活动现场画面');
+        const info = preview.getByRole('button', { name: '显示信息', exact: true });
+        if (await info.count()) await info.click();
+        assert.deepEqual(await preview.locator('.viewer-metadata-source').allInnerTexts(), ['图注 · 人工编辑', '标签 · AI 生成']);
+        await page.screenshot({ path: path.join(output, `material-photo-${width}.png`) });
+        await page.keyboard.press('Escape');
+        await preview.waitFor({ state: 'hidden' });
+        assert.ok(await source.evaluate(button => document.activeElement === button));
+        await page.evaluate(() => { window.__denyMaterialSource = true; });
+        await source.press('Enter');
+        await preview.getByText('这张照片已移除或当前没有查看权限', { exact: true }).waitFor({timeout: 3000});
+        assert.equal(await preview.locator('img').count(), 0);
+        await page.keyboard.press('Escape');
+        await preview.waitFor({ state: 'hidden' });
+        await page.evaluate(() => { window.__denyMaterialSource = false; });
+        await page.evaluate(() => { window.__reviewedPerson = '编辑重新确认的人物'; });
+        await page.getByRole('button', { name: '收起有效信息' }).click();
+        await page.getByRole('button', { name: '查看有效信息' }).click();
+        assert.equal(await page.evaluate(() => window.__materialReviewCalls), 1);
+        await page.getByRole('button', { name: '重新核对资料', exact: true }).click();
+        const report = page.getByRole('region', { name: '有效信息', exact: true });
+        await report.getByText('编辑重新确认的人物', { exact: true }).waitFor();
+        assert.equal(await report.getByText('待复核的候选人物', { exact: true }).count(), 0);
+        assert.equal(await page.evaluate(() => window.__materialReviewCalls), 2);
+        if (width === 1440) assert.match(await page.getByRole('textbox', { name: '详细信息补充' }).inputValue(), /老师现场点评/);
         await page.getByRole('button', { name: '生成初稿', exact: true }).click();
         await page.getByRole('textbox', { name: '稿件标题', exact: true }).waitFor();
         if (width === 1440) {

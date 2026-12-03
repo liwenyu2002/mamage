@@ -433,6 +433,7 @@
 }
 
 .wxc-lib-block {
+  position: relative;
   border: 2px solid rgba(0, 0, 0, 0.08);
   border-radius: 12px;
   background: #fff;
@@ -1351,39 +1352,6 @@
   line-height: 1.7;
 }
 
-.ppk-album-list {
-  display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
-  gap: 8px;
-  max-height: 320px;
-  overflow-y: auto;
-}
-
-.ppk-album-item {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  border: 1px solid #e2e8f0;
-  background: #fff;
-  border-radius: 10px;
-  padding: 6px;
-  cursor: pointer;
-  text-align: left;
-}
-
-.ppk-album-item:hover { border-color: #9fb4d4; }
-.ppk-album-item img { width: 40px; height: 40px; border-radius: 6px; object-fit: cover; flex: 0 0 auto; }
-.ppk-album-name { font-size: 12px; color: #334155; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-
-.ppk-back {
-  border: none;
-  background: transparent;
-  color: #1f6feb;
-  font-size: 12.5px;
-  cursor: pointer;
-  padding: 0 0 10px;
-}
-
 .ppk-search-row { display: flex; gap: 8px; margin-bottom: 10px; }
 .ppk-search-input {
   flex: 1;
@@ -1495,3 +1463,7 @@
   .wechat-split-stage.is-split { display: block; }
   .wechat-split-reference { display: none; }
 }
+
+.wxc-card-action { position: absolute; inset: 0; z-index: 1; border: 0; border-radius: inherit; background: transparent; cursor: pointer; }
+.wxc-card-action:focus-visible { outline: 2px solid currentColor; outline-offset: -3px; }
+.wxc-lib-block-star, .wxc-lib-block-del { position: relative; z-index: 2; }

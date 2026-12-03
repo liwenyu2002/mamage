@@ -1,12 +1,18 @@
-﻿import React from 'react';
-import { DateTimePicker, Input, SegmentedControl, Toast } from './ui';
+import { readErrorBody, serverMessage } from './services/httpError.mjs';
+import { parseRecordId } from './utils/recordId';
+import { createClientRequestId } from './utils/clientRequestId';
+import TimelineSectionRow from './TimelineSectionRow';
+import StagedMediaPreview from './StagedMediaPreview';
+import useUploadStaging, { acceptedUploadFiles, groupStagedFiles, stagedFilesBySection, uploadFileGroups, MOBILE_MEDIA_ACCEPT, DESKTOP_MEDIA_ACCEPT } from './useUploadStaging';
+import React from 'react';
+import useMaxWidth from './useMaxWidth';
+import { Button, DateTimePicker, Input, SegmentedControl, Toast } from './ui';
 import { IconClose, IconPlus, IconTimelineFlow, IconDownload, IconSimilarStack } from './ui/icons';
 import AlbumDetailsFields from './AlbumDetailsFields';
 import AlbumFormModal from './AlbumFormModal';
-import UploadProgressSummary from './UploadProgressSummary';
+import UploadProgressSummary, { UploadReviewNotice } from './UploadProgressSummary';
 import { sectionTimeToInputValue, inputValueToSectionTime } from './utils/sectionTime';
 import './CreateAlbumModal.css';
-import { getUploadFileLimitError, FRONTEND_MAX_VIDEO_UPLOAD_TEXT, uploadPhotoFiles, isBrowserUndisplayableImage, isNeverBrowserPreviewable, undisplayableFormatLabel } from './services/photoService';
 import { getProjectById } from './services/projectService';
 import { getPermissions } from './permissions/permissionStore';
 import {
@@ -14,15 +20,19 @@ import {
   reduceUploadProgress,
 } from './utils/uploadProgress';
 
-// 手机端仅声明媒体 MIME，避免 RAW/TIFF 扩展名让浏览器跳转到通用文件管理器。
-const MOBILE_MEDIA_ACCEPT = 'image/*,video/*';
-const DESKTOP_MEDIA_ACCEPT = 'image/*,video/*,.avif,.heic,.heif,.tif,.tiff,.dng,.cr2,.cr3,.crw,.nef,.nrw,.arw,.sr2,.srf,.raf,.orf,.rw2,.raw,.pef,.srw,.x3f,.rwl,.3fr,.fff,.iiq,.mrw,.dcr,.kdc,.mos,.erf';
 
-function isVideoFile(file) {
-  const mime = String(file && file.type || '').toLowerCase();
-  if (mime.startsWith('video/')) return true;
-  const name = String(file && file.name || '').toLowerCase();
-  return /\.(mp4|m4v|mov|webm|ogv|ogg)$/i.test(name);
+// Validate all destinations before uploading any files from the draft.
+function resolveUploadGroups(groups, localSections, serverSections) {
+  const resolved = new Map(), missing = [];
+  for (const [key, files] of groups) {
+    if (!key) { resolved.set('', files); continue; }
+    const local = localSections.find(section => String(section.sourceKey) === key);
+    const matches = (Array.isArray(serverSections) ? serverSections : []).filter(section => section?.name === local?.name);
+    const id = matches.length === 1 && parseRecordId(matches[0].id);
+    if (id && !resolved.has(id)) resolved.set(id, files);
+    else missing.push({key, name:local?.name || '未命名环节', count:files.length});
+  }
+  return {resolved, missing};
 }
 
 export default function CreateAlbumModal({ visible, onClose, onCreated, createProject, presentation, originRef,
@@ -41,16 +51,11 @@ export default function CreateAlbumModal({ visible, onClose, onCreated, createPr
   const [timelineSections, setTimelineSections] = React.useState(() => [{ key: 1, name: '', sectionTime: '' }]);
   const [submitting, setSubmitting] = React.useState(false);
   const [userPermissions, setUserPermissions] = React.useState(() => getPermissions());
-  const [stagingFiles, setStagingFiles] = React.useState([]);
-  // 预览解码失败的 objectURL 集合（如 heic 在非 Safari 浏览器）→ 退占位图
-  const [failedPreviews, setFailedPreviews] = React.useState(() => new Set());
-  const markPreviewFailed = React.useCallback((url) => {
-    if (!url) return;
-    setFailedPreviews((prev) => { const n = new Set(prev); n.add(url); return n; });
-  }, []);
-  const [stagingPreviews, setStagingPreviews] = React.useState([]);
-  // 与 stagingFiles 平行：每个文件归属的环节本地 key（'' = 未归类）
-  const [stagingSectionKeys, setStagingSectionKeys] = React.useState([]);
+  const inFlight = React.useRef(false);
+  const createRequest = React.useRef(null);
+  const [unconfirmedSections, setUnconfirmedSections] = React.useState([]);
+  const [createdAlbum, setCreatedAlbum] = React.useState(null);
+  const { rows: staged, files: stagingFiles, review, add, remove, clear, assign, previewFailed, unassignSection, applyResults } = useUploadStaging();
   const filePickerRef = React.useRef(null);
   const pendingSectionKeyRef = React.useRef('');
   const [uploadProgress, setUploadProgress] = React.useState(null);
@@ -73,19 +78,18 @@ export default function CreateAlbumModal({ visible, onClose, onCreated, createPr
       setTimelineSections([{ key: 1, name: '', sectionTime: '' }]);
       sectionKeyRef.current = 2;
       setSubmitting(false);
-      stagingPreviews.forEach((u) => { try { URL.revokeObjectURL(u); } catch (e) {} });
-      setStagingFiles([]);
-      setStagingPreviews([]);
-      setStagingSectionKeys([]);
+      setCreatedAlbum(null);
+      setUnconfirmedSections([]);
+      clear();
       setUploadProgress(null);
       setDraggingOverGroup(null);
     }, reducedMotion ? 0 : 220);
     return () => window.clearTimeout(timer);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [visible]);
+  }, [visible, clear]);
 
   React.useEffect(() => {
     if (!visible) return;
+    createRequest.current = null;
     setUserPermissions(getPermissions());
     setCreationType(initialType);
   }, [visible, initialType]);
@@ -94,46 +98,19 @@ export default function CreateAlbumModal({ visible, onClose, onCreated, createPr
     .map((section, idx) => ({
       sourceKey: section.key,
       name: String(section.name || '').trim(),
-      sectionTime: String(section.sectionTime || '').trim(),
+      sectionTime: String(section.sectionTime || '').trim() || null,
       sortOrder: idx,
-    }))
-    .filter((section) => section.name)
-    .map((section) => ({
-      ...section,
-      sectionTime: section.sectionTime || null,
-    })), [timelineSections]);
+    })).filter(section => section.name), [timelineSections]);
 
-  // 环节被删除后，归属它的暂存文件回落"未归类"
-  React.useEffect(() => {
-    const valid = new Set(normalizedTimelineSections.map((s) => String(s.sourceKey)));
-    setStagingSectionKeys((prev) => prev.map((k) => (k && !valid.has(String(k)) ? '' : k)));
-  }, [normalizedTimelineSections]);
-
-  // 分环节的暂存容器（与相册内上传弹窗一致）；未启用时间轴则单容器
   const stagedUploadGroups = React.useMemo(() => {
-    const items = stagingFiles.map((file, index) => ({
-      file,
-      index,
-      preview: stagingPreviews[index],
-      key: String(stagingSectionKeys[index] || ''),
-    }));
-    if (!timelineEnabled || !normalizedTimelineSections.length) {
-      return [{ key: '', name: '待上传媒体', sectionTime: '', items }];
-    }
-    const groups = normalizedTimelineSections.map((section) => ({
-      key: String(section.sourceKey),
-      name: section.name,
-      sectionTime: section.sectionTime || '',
-      items: [],
-    }));
-    const byKey = new Map(groups.map((group) => [group.key, group]));
-    const unassigned = { key: '', name: '未归类', sectionTime: '', items: [] };
-    items.forEach((item) => {
-      (byKey.get(item.key) || unassigned).items.push(item);
-    });
-    return unassigned.items.length ? [...groups, unassigned] : groups;
-  }, [stagingFiles, stagingPreviews, stagingSectionKeys, timelineEnabled, normalizedTimelineSections]);
+    const groups = timelineEnabled ? normalizedTimelineSections.map(section => ({
+      key: String(section.sourceKey), sectionId: String(section.sourceKey),
+      name: section.name, sectionTime: section.sectionTime, items: [],
+    })) : [];
+    return groupStagedFiles(staged, groups, {key:'', name:groups.length ? '未归类' : '待上传媒体', sectionTime:'', items:[]});
+  }, [staged, timelineEnabled, normalizedTimelineSections]);
 
+  const stagedSectionOptions = React.useMemo(() => stagedUploadGroups.filter(group => group.sectionId), [stagedUploadGroups]);
   const addTimelineSection = React.useCallback(() => {
     const key = sectionKeyRef.current;
     sectionKeyRef.current += 1;
@@ -147,304 +124,168 @@ export default function CreateAlbumModal({ visible, onClose, onCreated, createPr
   }, []);
 
   const removeTimelineSection = React.useCallback((key) => {
+    unassignSection(key);
     setTimelineSections((prev) => {
       if (prev.length <= 1) return [{ ...prev[0], name: '', sectionTime: '' }];
       return prev.filter((section) => section.key !== key);
     });
-  }, []);
+  }, [unassignSection]);
 
-  // 环节排序：桌面拖拽 ⠿，移动端 ↑↓
-  const [dragSectionIdx, setDragSectionIdx] = React.useState(null);
-  const [dragOverSectionIdx, setDragOverSectionIdx] = React.useState(null);
-  const [isMobileLayout, setIsMobileLayout] = React.useState(() => {
-    try { return typeof window !== 'undefined' && window.matchMedia('(max-width: 768px)').matches; } catch (e) { return false; }
-  });
-  React.useEffect(() => {
-    if (typeof window === 'undefined' || !window.matchMedia) return undefined;
-    const mq = window.matchMedia('(max-width: 768px)');
-    const onChange = (e) => setIsMobileLayout(e.matches);
-    try { mq.addEventListener('change', onChange); } catch (err) { mq.addListener(onChange); }
-    setIsMobileLayout(mq.matches);
-    return () => {
-      try { mq.removeEventListener('change', onChange); } catch (err) { mq.removeListener(onChange); }
-    };
-  }, []);
+  const isMobileLayout = useMaxWidth(768);
 
   React.useEffect(() => { if (isMobileLayout) setDraggingOverGroup(null); }, [isMobileLayout]);
 
-  const moveTimelineSection = React.useCallback((idx, direction) => {
-    setTimelineSections((prev) => {
-      const target = idx + direction;
-      if (idx < 0 || idx >= prev.length || target < 0 || target >= prev.length) return prev;
-      const next = prev.slice();
-      [next[idx], next[target]] = [next[target], next[idx]];
-      return next;
-    });
-  }, []);
-
-  const commitSectionDrag = React.useCallback((targetIdx) => {
-    const from = dragSectionIdx;
-    setDragSectionIdx(null);
-    setDragOverSectionIdx(null);
-    if (from === null || targetIdx === null || from === targetIdx) return;
-    setTimelineSections((prev) => {
-      if (from < 0 || from >= prev.length || targetIdx < 0 || targetIdx >= prev.length) return prev;
-      const next = prev.slice();
-      const [moved] = next.splice(from, 1);
-      next.splice(targetIdx, 0, moved);
-      return next;
-    });
-  }, [dragSectionIdx]);
-
   const handleFilesSelected = React.useCallback((files, sectionKey = '') => {
     if (submitting) return;
-    const incoming = Array.from(files || []);
-    if (!incoming.length) return;
-    const acceptedIncoming = [];
-    let oversizedCount = 0;
-    incoming.forEach((file) => {
-      if (getUploadFileLimitError(file)) {
-        oversizedCount += 1;
-        return;
-      }
-      acceptedIncoming.push(file);
-    });
-    if (oversizedCount > 0) {
-      try { Toast.warning(`已跳过 ${oversizedCount} 个超过 ${FRONTEND_MAX_VIDEO_UPLOAD_TEXT} 的视频`); } catch (e) {}
-    }
-    if (!acceptedIncoming.length) return;
-
-    setStagingFiles((prevFiles) => {
-      const prevSigs = new Set(prevFiles.map((f) => `${f.name}::${f.size}::${f.lastModified}`));
-      const toAdd = [];
-      let dupCount = 0;
-      for (const f of acceptedIncoming) {
-        const sig = `${f.name}::${f.size}::${f.lastModified}`;
-        if (prevSigs.has(sig)) {
-          dupCount += 1;
-          continue;
-        }
-        prevSigs.add(sig);
-        toAdd.push(f);
-      }
-
-      if (dupCount > 0) {
-        try { Toast.warning(`已跳过 ${dupCount} 个重复文件`); } catch (e) {}
-      }
-
-      const combined = [...prevFiles, ...toAdd];
-
-      setStagingPreviews((prevPreviews) => {
-        // TIFF/RAW 任何浏览器都显示不了：不建 objectURL、直接占位。HEIC 仍建 objectURL——Safari 能真预览，
-        // 其它浏览器解码失败会走 <img onError> 兜底成占位（见下方渲染）。
-        const newPreviews = toAdd.map((f) => (isVideoFile(f) || isNeverBrowserPreviewable(f) ? '' : URL.createObjectURL(f)));
-        return [...prevPreviews, ...newPreviews];
-      });
-      setStagingSectionKeys((prevKeys) => [...prevKeys, ...toAdd.map(() => String(sectionKey || ''))]);
-
-      return combined;
-    });
+    const accepted = acceptedUploadFiles(files);
+    if (!accepted.length) return;
+    add(accepted, sectionKey);
     setUploadProgress(null);
-  }, [submitting]);
-
-  const removeStagingFile = React.useCallback((index) => {
-    setStagingFiles((prev) => {
-      const next = [...prev];
-      next.splice(index, 1);
-      return next;
-    });
-    setStagingPreviews((prev) => {
-      const next = [...prev];
-      const removed = next.splice(index, 1);
-      if (removed && removed[0]) {
-        try { URL.revokeObjectURL(removed[0]); } catch (e) {}
-      }
-      return next;
-    });
-    setStagingSectionKeys((prev) => {
-      const next = [...prev];
-      next.splice(index, 1);
-      return next;
-    });
-    setUploadProgress(null);
-  }, []);
-
-  const assignStagingFileSection = React.useCallback((index, sectionKey) => {
-    setStagingSectionKeys((prev) => {
-      const next = [...prev];
-      next[index] = String(sectionKey || '');
-      return next;
-    });
-  }, []);
+  }, [submitting, add]);
 
   const openFilePicker = React.useCallback((sectionKey = '') => {
     pendingSectionKeyRef.current = String(sectionKey || '');
     filePickerRef.current?.click();
   }, []);
 
-  const handleSubmit = React.useCallback(async () => {
-    if (submitting) return;
-    if (isFolder) {
-      if (!folderName.trim()) return Toast.warning('请填写文件夹名称');
-      setSubmitting(true);
-      try { await createFolder({ name: folderName.trim() }); Toast.success('已创建文件夹'); onClose?.(); }
-      catch (error) { Toast.error(error?.message || '文件夹创建失败，请重试'); }
-      finally { setSubmitting(false); }
-      return;
+  async function finishAlbum(album) {
+    let project = album.result;
+    if (album.projectId != null && album.hasUploads && onCreated) {
+      try { project = await getProjectById(album.projectId, {includeFaces:false, timeoutMs:10000}); } catch { /* The create receipt also identifies the album. */ }
     }
+    try { if (createProject) await onCreated?.(project, {openAlbum:album.openAlbum}); }
+    finally { onClose?.(); }
+  }
+
+  async function submitFiles(album) {
+    setUnconfirmedSections([]);
+    const groups = stagedFilesBySection(staged, timelineEnabled);
+    let destinations = resolveUploadGroups(groups, normalizedTimelineSections, album.result?.timelineSections);
+    if (destinations.missing.length) {
+      let fresh;
+      try { fresh = await getProjectById(album.projectId, {includeFaces:false, timeoutMs:10000}); }
+      catch { /* Retain all files while the album is unavailable. */ }
+      if (String(fresh?.id) === String(album.projectId) && Array.isArray(fresh?.timelineSections)) {
+        album = {...album, result:fresh};
+        destinations = resolveUploadGroups(groups, normalizedTimelineSections, fresh.timelineSections);
+      }
+      if (destinations.missing.length) {
+        setCreatedAlbum(album);
+        setUnconfirmedSections(destinations.missing);
+        return;
+      }
+    }
+    setUploadProgress(createInitialUploadProgress(stagingFiles));
+    const results = await uploadFileGroups(destinations.resolved, {
+      projectId:album.projectId,
+      onProgress:event => setUploadProgress(prev => reduceUploadProgress(prev, event)),
+    });
+    const remaining = applyResults(results);
+    if (remaining) { setCreatedAlbum(album); return; }
+    Toast.success('已上传所选媒体');
+    await finishAlbum(album);
+  }
+
+  async function handleSubmit() {
+    if (inFlight.current) return;
+    if (isFolder && !folderName.trim()) return Toast.warning('请填写文件夹名称');
     const importUrl = externalImportUrl.trim();
-    if (!name.trim() && !importUrl) return Toast.warning('相册名称为必填项');
-    if (timelineEnabled && normalizedTimelineSections.length === 0) {
-      return Toast.warning('开启时间轴后至少需要填写一个环节名称');
-    }
-    if (importUrl) {
-      try {
-        if (new URL(importUrl).protocol !== 'https:') throw new Error('HTTPS required');
-      } catch (_) {
-        return Toast.warning('请填写公开的 HTTPS 相册链接');
+    if (!isFolder && !createdAlbum) {
+      if (!name.trim() && !importUrl) return Toast.warning('相册名称为必填项');
+      if (timelineEnabled && !normalizedTimelineSections.length) return Toast.warning('开启时间轴后至少需要填写一个环节名称');
+      if (timelineEnabled) {
+        const named = new Set(normalizedTimelineSections.map(section => String(section.sourceKey)));
+        if (staged.some(row => row.sectionId && !named.has(row.sectionId))) return Toast.warning('请先为已分配媒体的环节填写名称');
+        const names = normalizedTimelineSections.map(section => section.name);
+        if (new Set(names).size !== names.length) return Toast.warning('环节名称重复，请改名后再创建');
+      }
+      if (importUrl) {
+        try { if (new URL(importUrl).protocol !== 'https:') throw new Error(); }
+        catch { return Toast.warning('请填写公开的 HTTPS 相册链接'); }
       }
     }
+    inFlight.current = true;
     setSubmitting(true);
+    let album = createdAlbum;
     try {
-      const payloadSections = normalizedTimelineSections.map(({ name: sectionName, sectionTime, sortOrder }) => ({
-        name: sectionName,
-        sectionTime,
-        sortOrder,
-      }));
-      const payload = {
-        title: name.trim(),
-        description: description.trim() || undefined,
-        ...(userPermissions.includes('projects.create') && tags && tags.length ? { tags } : {}),
-        timelineEnabled,
-        timelineSections: timelineEnabled ? payloadSections : [],
-        ...(importUrl ? { externalImportUrl: importUrl } : {}),
-        eventDate: startDate
-          ? (startDate instanceof Date
-            ? `${startDate.getFullYear()}-${String(startDate.getMonth() + 1).padStart(2, '0')}-${String(startDate.getDate()).padStart(2, '0')}`
-            : String(startDate).slice(0, 10))
-          : undefined,
-      };
-
-      let result;
-      if (typeof createProject === 'function') {
-        result = await createProject(payload);
-      } else if (typeof onCreated === 'function') {
-        result = await onCreated(payload);
+      if (isFolder) {
+        await createFolder({name:folderName.trim()});
+        Toast.success('已创建文件夹');
+        onClose?.();
+        return;
       }
-
-      Toast.success(importUrl ? '相册已创建，正在后台转存' : '已创建相册');
-
-      try {
-        const filesToUpload = (stagingFiles && stagingFiles.length) ? stagingFiles : [];
-        console.debug('[CreateAlbumModal] filesToUpload count', filesToUpload.length, 'stagingFiles count', (stagingFiles && stagingFiles.length) || 0);
-        const projectId = result && (result.id || result._id || result.projectId || (result.id === 0 ? result.id : null)) || null;
-
-        if (filesToUpload.length === 0) {
-          if (typeof onCreated === 'function') {
-            try { await onCreated(result, { openAlbum: Boolean(importUrl) }); } catch (e) { /* ignore */ }
-          }
-        }
-
-        if (filesToUpload.length > 0) {
-          if (!projectId) {
-            Toast.warning('已创建相册，但未获取到相册 ID，媒体未自动上传');
-          } else {
-            try {
-              const token = (typeof window !== 'undefined') ? (localStorage.getItem('mamage_jwt_token') || '') : '';
-              console.debug('[CreateAlbumModal] starting uploads', { projectId, tokenPresent: !!token, files: filesToUpload.length });
-              if (!token) {
-                Toast.warning('未检测到登录 token，上传可能会失败');
-              }
-            } catch (e) {}
-
-            try {
-              setUploadProgress(createInitialUploadProgress(filesToUpload));
-              const handleProgress = (event) => {
-                setUploadProgress((prev) => reduceUploadProgress(prev, event));
-              };
-              // 本地环节 key → 创建后的真实 section id（按 name+sortOrder 匹配）
-              const createdSections = Array.isArray(result && result.timelineSections) ? result.timelineSections : [];
-              const createdIdForKey = (sourceKey) => {
-                if (!timelineEnabled || !sourceKey) return undefined;
-                const local = normalizedTimelineSections.find((section) => String(section.sourceKey) === String(sourceKey));
-                if (!local) return undefined;
-                const matched = createdSections.find((section) => String(section.name || '') === local.name && Number(section.sortOrder || 0) === Number(local.sortOrder || 0))
-                  || createdSections.find((section) => String(section.name || '') === local.name);
-                return matched && matched.id ? matched.id : undefined;
-              };
-              // 按归属环节分组上传（文件在各自环节容器里选择/拖入）
-              const groupsByKey = new Map();
-              filesToUpload.forEach((file, index) => {
-                const key = String(stagingSectionKeys[index] || '');
-                if (!groupsByKey.has(key)) groupsByKey.set(key, []);
-                groupsByKey.get(key).push(file);
-              });
-              const results = [];
-              for (const [sourceKey, groupFiles] of groupsByKey) {
-                const groupResults = await uploadPhotoFiles(groupFiles, {
-                  projectId,
-                  timelineSectionId: createdIdForKey(sourceKey),
-                  onProgress: handleProgress,
-                });
-                results.push(...groupResults);
-              }
-              const rejected = results.filter((r) => r.status === 'rejected');
-              if (rejected.length > 0) {
-                console.error('[CreateAlbumModal] some uploads failed', rejected);
-                const firstUserMessage = rejected.map((item) => item && item.error && item.error.userMessage).find(Boolean);
-                try { Toast.error(firstUserMessage || `部分媒体上传失败：${rejected.length} 个`); } catch (e) {}
-              } else {
-                try { Toast.success('已上传所选媒体'); } catch (e) {}
-              }
-            } catch (e) {
-              console.error('parallel uploads failed unexpectedly', e);
-              try { Toast.error((e && e.userMessage) || '媒体上传失败'); } catch (ee) {}
-            }
-
-            try {
-              const full = await getProjectById(projectId);
-              if (typeof onCreated === 'function') {
-                try { await onCreated(full, { openAlbum: Boolean(importUrl) }); } catch (e) { /* ignore caller errors */ }
-              }
-            } catch (e) {
-              console.warn('Failed to reload project after uploads', e);
-              if (typeof onCreated === 'function') {
-                try { await onCreated(result, { openAlbum: Boolean(importUrl) }); } catch (err) { /* ignore */ }
-              }
-            }
-          }
-        }
-      } catch (e) {
-        console.error('post-create upload failed', e);
+      if (!album) {
+        const payload = {
+          title:name.trim(), description:description.trim() || undefined, eventDate:startDate || undefined,
+          ...(userPermissions.includes('projects.create') && tags.length ? {tags} : {}),
+          ...(importUrl ? {externalImportUrl:importUrl} : {}),
+          timelineEnabled,
+          timelineSections:timelineEnabled ? normalizedTimelineSections.map(({name, sectionTime, sortOrder}) => ({name, sectionTime, sortOrder})) : [],
+        };
+        createRequest.current ||= createClientRequestId();
+        const result = await (createProject || onCreated)({...payload, clientRequestId:createRequest.current});
+        album = {result, projectId:result?.id ?? result?._id ?? result?.projectId, hasUploads:Boolean(staged.length), openAlbum:Boolean(importUrl)};
+        Toast.success(importUrl ? '相册已创建，正在后台转存' : '已创建相册');
       }
-
-      if (onClose) onClose();
-    } catch (e) {
-      console.error('create project failed', e);
-      let message = '创建失败';
-      try { message = JSON.parse(e?.body || '{}').message || message; } catch (_) { /* ignore */ }
-      Toast.error(message);
+      if (album.projectId != null && staged.length) {
+        await submitFiles(album);
+      } else {
+        if (staged.length) Toast.warning('已创建相册，但未获取到相册 ID，媒体未自动上传');
+        await finishAlbum(album);
+      }
+    } catch (error) {
+      if (album) setCreatedAlbum(album);
+      let message = album ? '媒体上传未完成' : isFolder ? '文件夹创建失败，请重试' : '相册创建失败，请重试';
+      if (!album && !isFolder && (!error?.status || error.status >= 500)) message = '尚未收到建册确认，可以重试本次创建';
+      const detail = readErrorBody(error);
+      if (detail?.error === 'CREATE_REQUEST_CHANGED') message = '上次提交已经创建了相册，请关闭窗口后在小组空间查看';
+      else if (typeof detail?.message === 'string') message = serverMessage(detail) || message;
+      Toast.error(error?.userMessage || message);
     } finally {
+      inFlight.current = false;
       setSubmitting(false);
     }
-  }, [submitting, isFolder, folderName, createFolder, name, description, tags, startDate, externalImportUrl, timelineEnabled, normalizedTimelineSections, stagingSectionKeys, createProject, onCreated, onClose, stagingFiles, userPermissions]);
+  }
+
+  async function dismiss() {
+    if (inFlight.current) return Toast.warning('正在创建或上传，请等待完成');
+    if (!createdAlbum) return onClose?.();
+    inFlight.current = true;
+    setSubmitting(true);
+    try { await finishAlbum(createdAlbum); }
+    finally { inFlight.current = false; setSubmitting(false); }
+  }
 
   return (
     <AlbumFormModal
       presentation={presentation}
       originRef={originRef}
-      title={createFolder ? '新建' : '新建相册'}
+      title={createdAlbum ? '相册已创建' : createFolder ? '新建' : '新建相册'}
       className={`cam-modal${compact ? ' cam-modal--compact' : ''}`}
       width={compact ? 520 : 680}
       visible={visible}
-      onCancel={submitting ? () => Toast.warning('正在创建或上传，请等待完成') : onClose}
+      onCancel={dismiss}
       onOk={handleSubmit}
-      okButtonProps={{ loading: submitting, disabled: isFolder ? !folderName.trim() : (!name.trim() && !externalImportUrl.trim()) }}
-      cancelText="取消"
-      okText={isFolder ? '创建文件夹' : externalImportUrl.trim() ? '创建并转存' : '创建'}
+      okButtonProps={{ loading: submitting, disabled: createdAlbum ? !staged.length : isFolder ? !folderName.trim() : (!name.trim() && !externalImportUrl.trim()) }}
+      footer={createdAlbum && !staged.length ? <Button type="primary" loading={submitting} onClick={dismiss}>完成</Button> : undefined}
+      cancelText={createdAlbum ? '完成' : '取消'}
+      okText={createdAlbum ? `重试 ${staged.length} 个文件` : isFolder ? '创建文件夹' : externalImportUrl.trim() ? '创建并转存' : '创建'}
       closable={!submitting}
     >
-      <fieldset className="cam-form" disabled={submitting}>
+      {createdAlbum ? <div className="cam-form">
+        {unconfirmedSections.length > 0 && <section className="upload-summary">
+          <p role="alert">尚未确认媒体对应的环节。可以重新读取相册，也可以调整下列文件的去向。</p>
+          {unconfirmedSections.map(section => <Button key={section.key} size="small" disabled={submitting}
+            onClick={() => {
+              unassignSection(section.key);
+              setUnconfirmedSections(current => current.filter(item => item.key !== section.key));
+            }}>将「{section.name}」的 {section.count} 个文件放入未归类</Button>)}
+        </section>}
+        {!unconfirmedSections.length && !uploadProgress && staged.length > 0 &&
+          <p role="status">已保留 {staged.length} 个待上传文件，重试后按所选环节上传。</p>}
+        <UploadProgressSummary progress={uploadProgress} />
+        <UploadReviewNotice files={review} projectId={createdAlbum.projectId} />
+      </div> : <fieldset className="cam-form" disabled={submitting}>
         {parentName && <p className="cam-create-location">创建到 <strong>{parentName}</strong></p>}
         {createFolder && allowAlbum && <SegmentedControl className="cam-type-switch" compact label="新建类型"
           options={[{ value: 'album', label: '相册' }, { value: 'folder', label: '文件夹' }]}
@@ -490,34 +331,13 @@ export default function CreateAlbumModal({ visible, onClose, onCreated, createPr
           {timelineEnabled ? (
             <div className="cam-timeline-sections">
               {timelineSections.map((section, idx) => (
-                <div
-                  className={`cam-timeline-row${dragOverSectionIdx === idx && dragSectionIdx !== null && dragSectionIdx !== idx ? ' is-drag-over' : ''}${dragSectionIdx === idx ? ' is-dragging' : ''}`}
-                  key={section.key}
-                  onDragOver={(e) => { if (dragSectionIdx !== null) { e.preventDefault(); setDragOverSectionIdx(idx); } }}
-                  onDrop={(e) => { e.preventDefault(); commitSectionDrag(idx); }}
-                >
-                  {!isMobileLayout ? (
-                    <span
-                      className="cam-timeline-drag"
-                      draggable
-                      onDragStart={(e) => {
-                        setDragSectionIdx(idx);
-                        try { e.dataTransfer.effectAllowed = 'move'; e.dataTransfer.setData('text/plain', String(section.key)); } catch (err) { }
-                      }}
-                      onDragEnd={() => { setDragSectionIdx(null); setDragOverSectionIdx(null); }}
-                      title="拖拽调整顺序"
-                      aria-label={`拖拽移动环节 ${section.name || idx + 1}`}
-                    >⠿</span>
-                  ) : (
-                    <span className="cam-timeline-move">
-                      <button type="button" className="cam-icon-button" disabled={idx === 0} onClick={() => moveTimelineSection(idx, -1)} aria-label="上移环节" title="上移环节">↑</button>
-                      <button type="button" className="cam-icon-button" disabled={idx === timelineSections.length - 1} onClick={() => moveTimelineSection(idx, 1)} aria-label="下移环节" title="下移环节">↓</button>
-                    </span>
-                  )}
+                <TimelineSectionRow key={section.key} className="cam-timeline-row" sections={timelineSections}
+                  index={idx} onOrder={setTimelineSections} disabled={submitting || Boolean(createdAlbum)}>
                   <input
                     className="cam-timeline-name"
                     value={section.name}
                     onChange={(e) => updateTimelineSection(section.key, { name: e.target.value })}
+                    maxLength={100}
                     placeholder={`环节 ${idx + 1}`}
                   />
                   <DateTimePicker
@@ -533,9 +353,11 @@ export default function CreateAlbumModal({ visible, onClose, onCreated, createPr
                   <button type="button" className="cam-icon-button" onClick={() => removeTimelineSection(section.key)} aria-label="删除环节" title="删除环节">
                     <IconClose />
                   </button>
-                </div>
+                </TimelineSectionRow>
               ))}
-              <button type="button" className="cam-add-section" onClick={addTimelineSection}><IconPlus /> 添加环节</button>
+              <button type="button" className="cam-add-section" onClick={addTimelineSection} disabled={timelineSections.length >= 50}>
+                <IconPlus />{timelineSections.length >= 50 ? '一次建册最多添加 50 个环节' : '添加环节'}
+              </button>
             </div>
           ) : null}
         </section>
@@ -608,64 +430,9 @@ export default function CreateAlbumModal({ visible, onClose, onCreated, createPr
                 </div>}
                 {group.items.length ? (
                   <div className="cam-preview-row">
-                    {group.items.map((item) => {
-                      const isVideo = isVideoFile(item.file);
-                      // 显示占位：视频 / 铁定显示不了(tiff/raw) / heic 试了真预览但解码失败(非 Safari)
-                      const showPlaceholder = !isVideo && (
-                        isNeverBrowserPreviewable(item.file) || !item.preview || failedPreviews.has(item.preview)
-                      );
-                      const undisplayable = !isVideo && isBrowserUndisplayableImage(item.file);
-                      return (
-                        <div key={item.index} className="cam-preview-item">
-                          {isVideo ? (
-                            <>
-                              <span className="cam-preview-video-placeholder">
-                                <span>VIDEO</span>
-                              </span>
-                              <span className="cam-preview-video-badge">视频</span>
-                            </>
-                          ) : showPlaceholder ? (
-                            <>
-                              <span className="cam-preview-video-placeholder">
-                                <span>{undisplayableFormatLabel(item.file)}</span>
-                              </span>
-                              <span className="cam-preview-video-badge">{undisplayable ? '转JPEG' : '预览失败'}</span>
-                            </>
-                          ) : (
-                            <img
-                              src={item.preview}
-                              alt={`preview-${item.index}`}
-                              className="cam-preview-media"
-                              onError={() => markPreviewFailed(item.preview)}
-                            />
-                          )}
-                          <button
-                            type="button"
-                            className="cam-preview-remove"
-                            onClick={(e) => { e.stopPropagation(); removeStagingFile(item.index); }}
-                            disabled={submitting}
-                            aria-label="移除媒体"
-                            title="移除"
-                          >
-                            ×
-                          </button>
-                          {timelineEnabled && normalizedTimelineSections.length ? (
-                            <select
-                              className="cam-preview-section"
-                              value={item.key}
-                              onChange={(e) => assignStagingFileSection(item.index, e.target.value)}
-                              disabled={submitting}
-                              aria-label="调整媒体环节"
-                            >
-                              <option value="">未归类</option>
-                              {normalizedTimelineSections.map((section) => (
-                                <option key={section.sourceKey} value={String(section.sourceKey)}>{section.name}</option>
-                              ))}
-                            </select>
-                          ) : null}
-                        </div>
-                      );
-                    })}
+                    {group.items.map(item => <StagedMediaPreview key={item.key} item={item} prefix="cam-preview"
+                      sections={stagedSectionOptions} unassignedLabel="未归类" disabled={submitting}
+                      onRemove={key => { remove(key); setUploadProgress(null); }} onAssign={assign} onPreviewError={previewFailed} />)}
                   </div>
                 ) : (
                   compact || isMobileLayout ? <button type="button" className="cam-media-add" disabled={submitting} onClick={() => openFilePicker(group.key)}><IconSimilarStack /><span>添加照片或视频</span><IconPlus /></button> : <div className="cam-upload-group-empty">未选择照片或视频</div>
@@ -675,7 +442,7 @@ export default function CreateAlbumModal({ visible, onClose, onCreated, createPr
           </div>
         </section>
         </div>
-      </fieldset>
+      </fieldset>}
     </AlbumFormModal>
   );
 }

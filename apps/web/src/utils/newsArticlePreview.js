@@ -1,0 +1,110 @@
+import { marked } from 'marked';
+import { markdownLines, sanitizeArticleHtml } from './newsMarkdown';
+import { groupDraftImages, renderDraftArticle, withoutImageGroupMarkers } from './newsArticle';
+import { newsPhotoUrls, withArticleDescriptions, indexArticleDescriptions } from './newsPhotoSelection';
+
+export function countVisibleChars(md) {
+  try {
+    if (!md) return 0;
+    let s = withoutImageGroupMarkers(md);
+    // Replace markdown image syntax ![alt](url) with the alt text only
+    s = s.replace(/!\[([^\]]*?)\]\([^\)]*?\)/g, (m, alt) => alt || '');
+    // Replace HTML <img ... alt="..." ...> with its alt text when available
+    s = s.replace(/<img\b[^>]*alt=(?:"([^"]*)"|'([^']*)'|([^\s>]+))[^>]*>/gi, (m, a, b, c) => a || b || c || '');
+    // Remove any remaining http(s) URLs
+    s = s.replace(/https?:\/\/[^\s)"']+/g, '');
+    // Collapse whitespace and return length
+    return s.replace(/\r\n/g, '\n').length;
+  } catch (e) {
+    return String(md || '').length;
+  }
+}
+
+// Older drafts sometimes embedded an entire Markdown image in another image's destination.
+function legacyImage(source) {
+  if (!/^(?:!?\[|(?:!|%21)?%5b)/i.test(source)) return null;
+  let raw = source;
+  if (!raw.includes('](')) {
+    try {
+      // Marked can encode only the brackets and alt. In that case the URL is already usable.
+      const partial = /^!?%5b(.*?)%5d\((.*)\)$/i.exec(raw);
+      raw = partial && /^(?:https?:\/\/|\/)/i.test(partial[2])
+        ? `![${decodeURIComponent(partial[1])}](${partial[2]})` : decodeURIComponent(raw);
+    } catch { return null; }
+  }
+  const match = /^!?\[([^\]]*)\]\(\s*(https?:\/\/[^\s]+|\/(?!\/)[^\s]+)\s*\)$/i.exec(raw);
+  return match ? { alt: match[1], url: match[2] } : null;
+}
+
+function repairNestedImages(line) {
+  if (!/\]\(\s*(?:!?\[|(?:!|%21)?%5b)/i.test(line)) return line;
+  return marked.Lexer.lexInline(line).map(token => {
+    const nested = token.type === 'image' && legacyImage(token.href);
+    if (!nested) return token.raw;
+    const label = token.text ? token.raw.slice(0, token.raw.indexOf('](') + 1)
+      : `![${nested.alt.replace(/([\\\[\]])/g, '\\$1')}]`;
+    return `${label}(${nested.url.replace(/\(/g, '%28').replace(/\)/g, '%29')})`;
+  }).join('');
+}
+
+export function normalizeDraftMarkdown(markdown) {
+  return markdownLines(markdown).map(({ line, literal }) => {
+    if (literal) return line;
+    const cleaned = line.replace(/^[\uFEFF\u200B-\u200F]+/u, '')
+      .replace(/^( {0,3})([#＃]{1,6})(?![#＃])([\u3000\u00a0]*)(?=\S)/u,
+        (_, indent, hashes) => indent + '#'.repeat(hashes.length) + ' ')
+      .replace(/^( {0,3})([＃#]{1,6})(?=[ \t]|$)/u, (_, indent, hashes) => indent + '#'.repeat(hashes.length));
+    return repairNestedImages(cleaned);
+  }).join('\n');
+}
+
+function addFigure(image) {
+  const nested = legacyImage(image.getAttribute('src') || '');
+  if (nested) {
+    image.setAttribute('src', nested.url);
+    if (!image.alt) image.alt = nested.alt;
+  }
+  if (image.closest('figure')) return;
+  const doc = image.ownerDocument;
+  const figure = doc.createElement('figure');
+  image.replaceWith(figure);
+  figure.append(image);
+  let next = figure.nextSibling;
+  while (next?.nodeType === 3 && !next.textContent.trim()) next = next.nextSibling;
+  const labelText = (image.dataset.caption || image.alt || '').trim();
+  const neighbour = next?.nodeType === 1 ? next : null;
+  const neighbourText = neighbour?.textContent.trim();
+  const markedCaption = neighbour?.matches('.caption, .image-caption, [data-caption]');
+  // Earlier exports put the picture and one italic caption alone in a container.
+  const parent = figure.parentElement;
+  const styled = neighbour?.matches('em, small');
+  const legacyCaption = styled && parent.matches('p, div, section') && parent.childElementCount === 2
+    && !Array.from(parent.childNodes).some(node => node.nodeType === 3 && node.textContent.trim());
+  const caption = (image.dataset.caption || ((markedCaption || legacyCaption) && neighbourText) || labelText).trim();
+  if (neighbourText && neighbourText === caption && (markedCaption || styled)) neighbour.remove();
+  if (caption) {
+    const label = doc.createElement('figcaption');
+    label.textContent = caption;
+    figure.append(label);
+  }
+}
+
+export function renderNewsPreviewHtml(markdown, fallbackHtml, selectedPhotos, articlePhotos) {
+  const draft = markdown && normalizeDraftMarkdown(markdown);
+  const html = draft ? renderDraftArticle(draft) : fallbackHtml;
+  if (!html || !/<img\b/i.test(html)) return sanitizeArticleHtml(html);
+  const doc = new DOMParser().parseFromString(html, 'text/html');
+  if (draft) groupDraftImages(doc, draft);
+  const all = [...(selectedPhotos || []), ...(articlePhotos || [])];
+  const byId = newsPhotoUrls(all);
+  const altFor = indexArticleDescriptions(withArticleDescriptions(all, articlePhotos));
+  doc.querySelectorAll('img').forEach(image => {
+    const href = image.getAttribute('src') || '';
+    const id = /^PHOTO:([\w-]+)$/.exec(href)?.[1];
+    if (id && byId.has(id)) image.setAttribute('src', byId.get(id));
+    addFigure(image);
+    const description = altFor(href);
+    if (description !== undefined) image.alt = description;
+  });
+  return sanitizeArticleHtml(doc.body.innerHTML);
+}

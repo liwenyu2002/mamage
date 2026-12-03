@@ -117,7 +117,7 @@ export default function ComposerToolRail({
         {openTool === 'more' ? <div className="ctr-panel ctr-menu" ref={menuRef} id={menuId}
           role="menu" aria-label="更多发布操作" onKeyDown={onMenuKey}>
           {MORE_ACTIONS.map(({ key, label, icon: Icon, disabled }) => (
-            <button type="button" className="ctr-menu-item" role="menuitem" tabIndex={-1} key={key} disabled={disabled}
+            <button type="button" className="ctr-menu-item" role="menuitem" tabIndex={-1} key={key} disabled={disabled || (key === 'download' && publish.downloadPending)}
               onClick={() => runPublish(publish[key], true)}>
               <Icon size={16} aria-hidden="true" /><span>{label}</span>
             </button>

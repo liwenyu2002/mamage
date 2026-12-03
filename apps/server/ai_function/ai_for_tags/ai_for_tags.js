@@ -557,12 +557,15 @@ function normalizePersonCountTags(tags) {
   return Array.from(new Set(next)).slice(0, 10);
 }
 
-function parseVisionResponse(raw) {
-  const parsed = tryParseJsonObject(raw);
+function parseVisionResponse(raw, parsed = tryParseJsonObject(raw)) {
   if (parsed) {
     const description = cleanDescription(parsed.description || parsed.caption || parsed.summary || '');
     const tags = buildTagsFromStructured(parsed);
-    return { description, detailedDescription: cleanDetailedDescription(parsed.detailedDescription), tags };
+    const result = { description, detailedDescription: cleanDetailedDescription(parsed.detailedDescription), tags };
+    if (typeof parsed.ocrText === 'string') {
+      result.ocrText = Array.from(parsed.ocrText.replace(/\s+/g, ' ').trim()).slice(0, 500).join('');
+    }
+    return result;
   }
 
   const legacy = parseLegacyLines(raw);
@@ -674,12 +677,6 @@ async function analyzeWithOllama(imageUrl) {
   return { raw, ...parsed, provider: 'ollama', model: getOllamaModel() };
 }
 
-function extractModelQuality(raw) {
-  const parsed = tryParseJsonObject(raw);
-  if (!parsed || typeof parsed.quality !== 'object' || !parsed.quality) return null;
-  return parsed.quality;
-}
-
 // AI 选片 2.0 入口：原图 → 技术实测（sharp）→ 模型主观四维 → 综合分/三档。
 // 与旧 analyze() 的差异：分析用图是原图 resize 1280（而非缩略图），
 // 三档标签由 composeQuality 计算并注入 tags 首位，另返回 score/quality 供持久化。
@@ -700,28 +697,21 @@ async function analyzePhoto(imageUrl) {
     ? (await require('../../lib/hub_inference').vision({ prompt: buildScoredVisionPrompt(tech), schema: SCORED_VISION_SCHEMA,
       images: [`data:image/jpeg;base64,${modelJpeg.toString('base64')}`], maxTokens: 2048 })).content
     : await callOllamaGenerate(buildScoredVisionPrompt(tech), modelJpeg.toString('base64'));
-  let parsed = parseVisionResponse(raw);
+  const structured = tryParseJsonObject(raw);
+  let parsed = parseVisionResponse(raw, structured);
   if (provider === 'zgcai') parsed = await reviewDescriptions(`data:image/jpeg;base64,${modelJpeg.toString('base64')}`, parsed);
-  const modelQuality = extractModelQuality(raw);
+  const modelQuality = structured?.quality && typeof structured.quality === 'object' ? structured.quality : null;
   const { score, label, quality } = composeQuality(tech, modelQuality);
-  const parsedObj = tryParseJsonObject(raw);
-  const ocrText = parsedObj && typeof parsedObj.ocrText === 'string'
-    ? parsedObj.ocrText.replace(/\s+/g, ' ').trim().slice(0, 500) || null
-    : null;
-
   // 三档标签由服务端算出，替换/前插进 tags（旧数据里的质量标签词表兼容不变）
   const tags = [label, ...(parsed.tags || []).filter((t) => !QUALITY_TAGS.has(t))].slice(0, 10);
 
   return {
     raw,
-    description: parsed.description,
-    detailedDescription: parsed.detailedDescription,
+    ...parsed,
     descriptionReviewStatus: parsed.descriptionReviewStatus || 'not-reviewed',
-    ...(parsed.descriptionReviewError ? { descriptionReviewError: parsed.descriptionReviewError } : {}),
     tags,
     score,
     quality,
-    ocrText,
     provider,
     model: provider === 'zgcai' ? (process.env.ZGCAI_VISION_MODEL || 'qwen') : getOllamaModel(),
   };
@@ -781,6 +771,7 @@ async function analyze(imageUrl) {
 }
 
 module.exports = {
+  getVisionProvider,
   analyze,
   analyzePhoto,
   analyzeDescriptions,

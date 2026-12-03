@@ -633,10 +633,15 @@ async function deleteObjects(keysToDelete, { signal } = {}) {
           Quiet: false,
         },
       }), signal ? { abortSignal: signal } : undefined);
-      const deleted = (result.Deleted || []).map((item) => item && item.Key).filter(Boolean);
       const errors = (result.Errors || result.Error || []).filter(Boolean);
-      acc.deleted.push(...(deleted.length ? deleted : chunk));
       acc.errors.push(...errors);
+      const failed = new Set(errors.map(item => item.Key));
+      const confirmed = new Set((result.Deleted || []).map(item => item.Key));
+      for (const key of chunk) {
+        if (failed.has(key)) continue;
+        if (confirmed.has(key)) acc.deleted.push(key);
+        else acc.errors.push({ Key: key, Code: 'MissingDeleteResult' });
+      }
     } catch (err) {
       acc.errors.push({ keys: chunk, message: err && err.message ? err.message : String(err) });
     }
@@ -659,6 +664,11 @@ function deleteObjectsForPhotoRows(rows) {
     keysToDelete.push(...bakedEditCleanupKeys(row));
   }
   return deleteObjects(keysToDelete);
+}
+
+function imageThumbnailKey(originalKey) {
+  const { dir, name } = path.posix.parse(originalKey);
+  return `${dir}/thumbs/thumb_${name}.jpg`;
 }
 
 function extFromFilenameOrMime(filename, mimeType, fallback = '.jpg') {
@@ -684,6 +694,7 @@ module.exports = {
   deleteObjectsForPhotoRows,
   ensureClient,
   extFromFilenameOrMime,
+  imageThumbnailKey,
   getBaseUrl,
   getBucket,
   getEndpointUrl,

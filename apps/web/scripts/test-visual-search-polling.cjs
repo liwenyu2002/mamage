@@ -49,3 +49,21 @@ test('temporary refresh failures retry, but revoked authorization stops immediat
   },{onProgress:()=>{},wait:async()=>{}}),{status:403});
   assert.equal(calls,2);
 });
+
+test('a folder disappearing during verification stops polling on the first 404',async()=>{
+  let calls=0;
+  await assert.rejects(watchVisualSearch(async()=>{
+    if (++calls===1) return snapshot([8],1);
+    throw Object.assign(Error('folder removed'), {status:404});
+  }, {onProgress:()=>{},wait:async()=>{}}), {status:404});
+  assert.equal(calls,2);
+});
+
+test('verification stops on a changed album scope before republishing prior rows', async () => {
+  let calls = 0;
+  await assert.rejects(watchVisualSearch(async () => {
+    if (++calls === 1) return snapshot([1], 1);
+    throw Object.assign(new Error('changed scope'), {code:'SEARCH_SCOPE_CHANGED'});
+  }, {page:1, onProgress() {}, wait:async () => {}, visible:() => true}), {code:'SEARCH_SCOPE_CHANGED'});
+  assert.equal(calls, 2);
+});

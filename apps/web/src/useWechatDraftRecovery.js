@@ -1,65 +1,53 @@
+import { readErrorBody } from './services/httpError.mjs';
+import { mapConcurrent } from '../../server/lib/editor_shared/mapConcurrent.mjs';
 import React from 'react';
 import { Modal, Toast } from './ui';
 import { request } from './services/request';
 import { discardRecoverableWechatDraft, getBatch, listRecoverableWechatDrafts } from './services/newsMatrixService';
 import { normalizeNewsPhoto, NEWS_PHOTO_LIMIT } from './utils/newsPhotoSelection';
 import { hasNewsDraft } from './utils/newsWriterState';
-import { articleKey, localArticleIds } from './utils/wechatDraftState';
+import { readDraftSnapshot, removeDraftSnapshot } from './utils/wechatDraftState';
+
+import { readWechatDraftSnapshots, useWechatDraftSnapshots } from './useWechatDraftSnapshots';
 
 const WECHAT = 'wechat_article';
 const statusLabels = { pending: '等待生成', running: '生成中', failed: '生成失败' };
 
-function readSnapshot(key) {
-  try {
-    const raw = localStorage.getItem(key);
-    return { key, raw, draft: JSON.parse(raw || 'null') };
-  } catch (_) { return { key, raw: null, draft: null }; }
-}
-
-function wechatSnapshots(key, previousKey) {
-  if (!key) return [];
-  return [readSnapshot(key), ...localArticleIds(key, localStorage).map(id => ({ ...readSnapshot(articleKey(key, id)), id })),
-    readSnapshot(previousKey)].filter(({ draft }) => {
-    if (!hasNewsDraft(draft)) return false;
-    // The writer also stores other platforms in this key. Don't offer to delete a different platform's draft.
-    const channel = draft.selectedChannels?.[0] || draft.activeChannelKey;
-    return channel ? channel === WECHAT : !Object.keys(draft.channelContent || {}).length || !!draft.channelContent?.[WECHAT];
-  });
+function isWechatContentDraft({ draft }) {
+  if (!hasNewsDraft(draft)) return false;
+  // Keep other channels out of the WeChat library and its delete actions.
+  const channel = draft.selectedChannels?.[0] || draft.activeChannelKey;
+  return channel ? channel === WECHAT : !Object.keys(draft.channelContent || {}).length || !!draft.channelContent?.[WECHAT];
 }
 
 const sameBatch = (a, b) => Boolean(a && b) && String(a) === String(b);
 
-async function loadRecoveryPhotos(ids = [], signal) {
-  const selection = ids.slice(0, NEWS_PHOTO_LIMIT);
-  const photos = [];
-  // Bound concurrency and keep the original order. A removed photo must not block access to the text.
-  for (let i = 0; i < selection.length; i += 5) {
-    if (signal.aborted) break;
-    const results = await Promise.allSettled(selection.slice(i, i + 5).map(id =>
-      request(`/api/photos/${encodeURIComponent(id)}`, { method: 'GET', signal })));
-    for (const result of results) {
-      if (result.status !== 'fulfilled') continue;
-      const photo = normalizeNewsPhoto(result.value);
-      if (photo) {
-        const { id, url, thumbUrl, description, tags, projectId, projectTitle, photographerId, photographerName } = photo;
-        photos.push({ id, url, thumbUrl, description, tags, projectId, projectTitle, photographerId, photographerName });
-      }
+async function loadRecoveryPhotos(ids = [], signal, headers) {
+  const results = await mapConcurrent(ids.slice(0, NEWS_PHOTO_LIMIT), 5, async photoId => {
+    try {
+      const row = await request('/api/photos/' + encodeURIComponent(photoId), { signal, headers });
+      const photo = normalizeNewsPhoto(row);
+      if (!photo) return null;
+      const { id, url, thumbUrl, description, tags, projectId, projectTitle, photographerId, photographerName } = photo;
+      return { id, url, thumbUrl, description, tags, projectId, projectTitle, photographerId, photographerName };
+    } catch (error) {
+      if (signal.aborted) throw error;
+      return null;
     }
-  }
-  return photos;
+  }, signal);
+  return results.filter(Boolean);
 }
 
-export default function useWechatDraftRecovery(draftKey, onOpen, onRemove) {
+export default function useWechatDraftRecovery(draftKey, onOpen, onRemove, headers) {
   const [items, setItems] = React.useState([]);
   const [attempt, reload] = React.useReducer(value => value + 1, 0);
-  const [revision, refreshLocal] = React.useReducer(value => value + 1, 0);
   const [loading, setLoading] = React.useState(Boolean(draftKey));
   const [failed, setFailed] = React.useState(false);
   const [busy, setBusy] = React.useState(null);
   const operationRef = React.useRef(null);
   const listRef = React.useRef(null);
   const previousKey = draftKey && draftKey + ':before-recovery';
-  const local = React.useMemo(() => wechatSnapshots(draftKey, previousKey), [draftKey, previousKey, revision]);
+  const { snapshots: local, refresh: refreshLocal } = useWechatDraftSnapshots(draftKey, previousKey);
 
   React.useEffect(() => {
     if (!draftKey) return undefined;
@@ -67,26 +55,18 @@ export default function useWechatDraftRecovery(draftKey, onOpen, onRemove) {
     listRef.current = controller;
     setLoading(true);
     setFailed(false);
-    listRecoverableWechatDrafts(controller.signal).then(data => {
+    listRecoverableWechatDrafts(controller.signal, headers).then(data => {
       if (!controller.signal.aborted) setItems(Array.isArray(data.items) ? data.items : []);
     }).catch(() => { if (!controller.signal.aborted) setFailed(true); })
       .finally(() => { if (!controller.signal.aborted) setLoading(false); });
     return () => controller.abort();
-  }, [draftKey, attempt]);
-  React.useEffect(() => {
-    if (!draftKey) return undefined;
-    const refresh = event => { if (!event.key || event.key === draftKey || event.key === previousKey || event.key.startsWith(draftKey + ':article:')) refreshLocal(); };
-    window.addEventListener('storage', refresh);
-    return () => {
-      operationRef.current?.controller?.abort();
-      window.removeEventListener('storage', refresh);
-    };
-  }, [draftKey, previousKey]);
+  }, [draftKey, attempt, headers]);
+  React.useEffect(() => () => operationRef.current?.controller?.abort(), [draftKey]);
 
   const open = async item => {
     if (operationRef.current) return;
     if (item.local) {
-      if (readSnapshot(item.local.key).raw !== item.local.raw) {
+      if (readDraftSnapshot(item.local.key).raw !== item.local.raw) {
         refreshLocal();
         Toast.info('草稿已更新，请重新打开');
         return;
@@ -100,10 +80,10 @@ export default function useWechatDraftRecovery(draftKey, onOpen, onRemove) {
     operationRef.current = operation;
     setBusy(operation);
     try {
-      const batch = await getBatch(item.batchId, { recover: true, signal: controller.signal });
+      const batch = await getBatch(item.batchId, { recover: true, signal: controller.signal, headers });
       const recovery = batch.recovery;
       if (!recovery || !batch.jobs?.some(job => job.channelKey === WECHAT)) throw Error('未找到可恢复的稿件');
-      const photos = await loadRecoveryPhotos(recovery.selectedPhotoIds, controller.signal);
+      const photos = await loadRecoveryPhotos(recovery.selectedPhotoIds, controller.signal, headers);
       if (controller.signal.aborted) return;
       onOpen({
         formValues: recovery.form, selectedPhotos: photos, interviewText: recovery.interviewText,
@@ -129,7 +109,7 @@ export default function useWechatDraftRecovery(draftKey, onOpen, onRemove) {
     cancelText: '取消',
     onOk: async () => {
       if (operationRef.current) return;
-      const snapshots = wechatSnapshots(draftKey, previousKey);
+      const snapshots = readWechatDraftSnapshots(draftKey, previousKey).filter(isWechatContentDraft);
       if (item.local && !snapshots.some(snapshot => snapshot.key === item.local.key && snapshot.raw === item.local.raw)) {
         refreshLocal();
         Toast.info('草稿已更新，未删除');
@@ -141,19 +121,17 @@ export default function useWechatDraftRecovery(draftKey, onOpen, onRemove) {
       setBusy(operation);
       try {
         if (item.batchId && !snapshots.some(snapshot => snapshot.key !== item.local?.key && sameBatch(snapshot.draft.batchId, item.batchId))) {
-          try { await discardRecoverableWechatDraft(item.batchId); }
+          try { await discardRecoverableWechatDraft(item.batchId, headers); }
           catch (error) {
             // A local copy may outlive its batch; it can still be discarded.
-            if (!item.local || error.status !== 404 || JSON.parse(error.body || '{}').code !== 4041) throw error;
+            if (!item.local || error.status !== 404 || readErrorBody(error)?.code !== 4041) throw error;
           }
           listRef.current?.abort();
           setItems(previous => previous.filter(row => !sameBatch(row.batchId, item.batchId)));
           reload();
         }
         for (const snapshot of targets) {
-          if (localStorage.getItem(snapshot.key) === snapshot.raw) {
-            localStorage.removeItem(snapshot.key); if (snapshot.id) onRemove?.(snapshot.id);
-          }
+          if (removeDraftSnapshot(snapshot) && snapshot.id) onRemove?.(snapshot.id);
         }
         Toast.success('草稿已删除');
       } catch (_) {
@@ -168,7 +146,7 @@ export default function useWechatDraftRecovery(draftKey, onOpen, onRemove) {
 
   const drafts = [];
   if (draftKey) {
-    for (const snapshot of local) {
+    for (const snapshot of local.filter(isWechatContentDraft)) {
       const { draft } = snapshot;
       if (!snapshot.id && drafts.some(item => item.local.raw === snapshot.raw)) continue;
       const online = items.find(item => sameBatch(item.batchId, draft.batchId));

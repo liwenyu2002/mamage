@@ -55,8 +55,23 @@ class CopyPublicAssetsPlugin {
   }
 }
 
+function pageTemplate(options) {
+  return new HtmlWebpackPlugin({
+    ...options,
+    template: './public/index.html',
+    // Inject runtime config values into generated HTML.
+    templateParameters: {
+      MAMAGE_COS_BASE: process.env.MAMAGE_COS_BASE || '',
+      MAMAGE_API_BASE: process.env.MAMAGE_API_BASE || '',
+      MAMAGE_UPLOAD_API_BASE: process.env.MAMAGE_UPLOAD_API_BASE || '',
+      MAMAGE_UPLOAD_LAN_BASES: process.env.MAMAGE_UPLOAD_LAN_BASES || '',
+      MAMAGE_DISABLE_DIRECT_UPLOAD: process.env.MAMAGE_DISABLE_DIRECT_UPLOAD || '',
+    }
+  });
+}
+
 module.exports = (_env, argv) => ({
-  entry: './src/index.jsx',
+  entry: { main: './src/index.jsx', ...(argv.mode === 'production' ? { 'college-feed-page': './src/collegeFeedEntry.jsx', 'public-share-page': './src/publicShareEntry.jsx' } : {}) },
   output: {
     path: path.resolve(__dirname, 'dist'),
     filename: 'bundle.[contenthash].js',
@@ -79,9 +94,12 @@ module.exports = (_env, argv) => ({
       maxAsyncRequests: 12,
       minSize: 20000,
       cacheGroups: {
-        react: {
-          test: nodeModulePackageTest(['react', 'react-dom', 'scheduler']),
-          name: 'vendor-react',
+        // Keep a cold dashboard visit independent of the API-key-only feed entry.
+        default: { chunks: 'async', minChunks: 2, priority: -20, reuseExistingChunk: true },
+        // Every page uses React and the same transpilation helpers. Cache them in one request.
+        uiRuntime: {
+          test: nodeModulePackageTest(['react', 'react-dom', 'scheduler', '@babel/runtime']),
+          name: 'vendor-ui-runtime',
           priority: 40,
           enforce: true,
           reuseExistingChunk: true,
@@ -116,6 +134,7 @@ module.exports = (_env, argv) => ({
         use: {
           loader: 'babel-loader',
           options: {
+            plugins: [['@babel/plugin-transform-runtime', { version: require('@babel/runtime/package.json').version }]],
             presets: [
               '@babel/preset-env',
               '@babel/preset-react',
@@ -136,17 +155,11 @@ module.exports = (_env, argv) => ({
       filename: 'bundle.[contenthash].css',
       chunkFilename: 'bundle.[name].[contenthash].css',
     })] : []),
-    new HtmlWebpackPlugin({
-      template: './public/index.html',
-      // Inject runtime config values into generated HTML.
-      templateParameters: {
-        MAMAGE_COS_BASE: process.env.MAMAGE_COS_BASE || '',
-        MAMAGE_API_BASE: process.env.MAMAGE_API_BASE || '',
-        MAMAGE_UPLOAD_API_BASE: process.env.MAMAGE_UPLOAD_API_BASE || '',
-        MAMAGE_UPLOAD_LAN_BASES: process.env.MAMAGE_UPLOAD_LAN_BASES || '',
-        MAMAGE_DISABLE_DIRECT_UPLOAD: process.env.MAMAGE_DISABLE_DIRECT_UPLOAD || '',
-      }
-    }),
+    pageTemplate({ chunks: ['main'] }),
+    ...(argv.mode === 'production' ? [
+      pageTemplate({ chunks: ['college-feed-page'], filename: 'college-window-feed.html' }),
+      pageTemplate({ chunks: ['public-share-page'], filename: 'public-share.html' }),
+    ] : []),
     new CopyPublicAssetsPlugin(),
   ],
 });

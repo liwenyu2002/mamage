@@ -1,3 +1,4 @@
+const { isDemoRequest, getScopedOrgIdFromReq } = require('../lib/gallery_scope');
 const express = require('express');
 const { attachVideoProcessingState } = require('../lib/video_processing_state');
 const router = express.Router();
@@ -5,34 +6,14 @@ const { pool, buildUploadUrl, buildInternalMediaUrl } = require('../db');
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
-const jwt = require('jsonwebtoken');
+const { populateReqUserFromAuthIfPresent } = require('../lib/request_user');
 const fetch = require('node-fetch');
 const { Transform } = require('stream');
 const keys = require('../config/keys');
 const cosStorage = require('../lib/cos_storage');
-const { buildMediaUrl } = require('../lib/media_access');
+const { buildMediaUrl, currentMediaUser } = require('../lib/media_access');
 const JWT_SECRET = keys.JWT_SECRET;
-// 与 upload.js/app.js 保持一致：优先使用 UPLOAD_ABS_DIR 环境变量（从 config/keys 读取）
-const uploadsAbsDir = keys.UPLOAD_ABS_DIR || path.join(__dirname, '..', 'uploads');
-const uploadRoot = uploadsAbsDir.replace(/\\/g, '/').toLowerCase().endsWith('/uploads')
-  ? uploadsAbsDir
-  : path.join(uploadsAbsDir, 'uploads');
-
-// 当图片迁移到远程对象存储（如腾讯云 COS）时，
-// 默认在部署到没有本地 uploads 的环境（例如 ECS）时跳过本地文件存在性检查，
-// 或者可通过环境变量 UPLOAD_SKIP_LOCAL_FILE_CHECK=1 强制跳过。
-const skipLocalFileCheck = (() => {
-  const envVal = String(process.env.UPLOAD_SKIP_LOCAL_FILE_CHECK || '').trim().toLowerCase();
-  if (envVal === '1' || envVal === 'true' || envVal === 'yes') return true;
-  // 如果配置了 UPLOAD_BASE_URL 并且是一个 http(s) 地址且不是 localhost/127.0.0.1，则默认跳过本地检查
-  try {
-    const base = (keys.UPLOAD_BASE_URL || '').trim();
-    if (base && /^https?:\/\//i.test(base) && !/localhost|127\.0\.0\.1/.test(base)) return true;
-  } catch (e) { }
-  // 如果没有配置 UPLOAD_ABS_DIR，说明没有本地 uploads 目录，跳过本地检查
-  if (!keys.UPLOAD_ABS_DIR) return true;
-  return false;
-})();
+const { skipLocalFileCheck, localUploadPath, cleanupPhotoFiles } = require('../lib/photo_files');
 
 // ========= 1) 照片列表接口：支持 projectId + random =========
 // 如果挂在 /api/photos 下：GET /api/photos?projectId=1&limit=4&random=1&type=normal(可选)
@@ -40,9 +21,10 @@ const { requirePermission, hasPermissionForUserId } = require('../lib/permission
 const { searchPhotos: runPhotoSearch } = require('../lib/photo_search');
 const { recordSearchTelemetry } = require('../lib/search_telemetry');
 const { createPhotoSearchStream } = require('../lib/photo_search_stream');
-const { resolveFolderSearchScope, resolveWorkspaceSearchScope } = require('../lib/photo_search_scope');
+const { readAlbumAnalysisProgress, resolveFolderSearchScope, resolveWorkspaceSearchScope } = require('../lib/photo_search_scope');
 const { photoOwnerFilter } = require('../lib/access_policy');
 const photosDao = require('../lib/queries/photos');
+const { parseRecordId } = require('../lib/record_id');
 const { listPhotoTransferTargets, transferPhotos } = require('../lib/photo_album_transfer');
 const {
   resolveWorkspace, requireProjectAccess, requirePhotoAccess, requirePhotosAccess, sendWorkspaceError,
@@ -70,6 +52,13 @@ const MAX_ZIP_PHOTOS = Math.max(1, Number(process.env.PHOTO_ZIP_MAX_IDS || 1000)
 const ZIP_REMOTE_TIMEOUT_MS = Math.max(1000, Number(process.env.PHOTO_ZIP_REMOTE_TIMEOUT_MS || 20000));
 const ZIP_MAX_REMOTE_BYTES = Math.max(1024 * 1024, Number(process.env.PHOTO_ZIP_MAX_REMOTE_BYTES || 5 * 1024 * 1024 * 1024));
 const ZIP_MAX_RENDER_SOURCE_BYTES = Math.max(1024 * 1024, Number(process.env.PHOTO_ZIP_RENDER_MAX_SOURCE_BYTES || 128 * 1024 * 1024));
+const { buffer: bufferStream } = require('node:stream/consumers');
+const { finished: finishedStream } = require('node:stream/promises');
+const { createZipMediaReader } = require('../lib/zip_media_source');
+const { boundedMediaStream } = require('../lib/media_read_stream');
+const openZipMedia = createZipMediaReader({
+  storage: cosStorage, localPath: localUploadPath, internalUrl: buildInternalMediaUrl, timeoutMs: ZIP_REMOTE_TIMEOUT_MS,
+});
 const RENDER_SOURCE_TIMEOUT_MS = Math.max(1000, Number(process.env.PHOTO_RENDER_SOURCE_TIMEOUT_MS || 20000));
 const RENDER_MAX_SOURCE_BYTES = Math.max(1024 * 1024, Number(process.env.PHOTO_RENDER_MAX_SOURCE_BYTES || 128 * 1024 * 1024));
 const photoTone = require('../lib/photo_tone/engine.mjs');
@@ -77,7 +66,7 @@ const { renderAdjustedPhotoBuffer, renderPhotoToneWorkingCopy } = require('../li
 const { preparePhotoEdit } = require('../lib/photo_tone/save.cjs');
 const { getBakedEdit, editRevision, editableSourceUrl, displayPhotoRow, publicAdjustments } = require('../lib/photo_tone/artifacts.cjs');
 const ZIP_TICKET_TTL_MS = Math.max(15000, Number(process.env.PHOTO_ZIP_TICKET_TTL_MS || 2 * 60 * 1000));
-const { createVideoDownloads, mediaFilename } = require('../lib/video_download');
+const { createVideoDownloads, parseZipIds, archiveName, archiveRevision } = require('../lib/video_download');
 const videoDownloads = createVideoDownloads({
   pool, storage: cosStorage, requirePhotosAccess, buildMediaUrl, maxIds: MAX_ZIP_PHOTOS,
 });
@@ -139,10 +128,15 @@ function getDirectZipObjectKey(job) {
   return `${DIRECT_ZIP_PREFIX}/${datePart}/${job.id}.zip`;
 }
 
-function sameDirectZipPhotoIds(left, right) {
-  const a = Array.from(new Set((left || []).map(Number).filter(Number.isFinite))).sort((x, y) => x - y);
-  const b = Array.from(new Set((right || []).map(Number).filter(Number.isFinite))).sort((x, y) => x - y);
-  return a.length === b.length && a.every((id, index) => id === b[index]);
+function downloadUnit(workspace) {
+  return workspace.enabled ? String(workspace.unitId || 'legacy') : null;
+}
+
+function jobInWorkspace(job, workspace) {
+  if (Number(job.userId) !== workspace.userId || (Number(job.organizationId) || null) !== workspace.orgId) return false;
+  // Older jobs with no explicit unit are still readable after checking each selected photo.
+  if (!job.selectionRevision && !job.unitId) return true;
+  return (job.unitId == null ? null : String(job.unitId)) === downloadUnit(workspace);
 }
 
 async function getDirectZipQueueAhead(job) {
@@ -154,22 +148,12 @@ async function getDirectZipQueueAhead(job) {
   return Math.max(0, activeDirectZipJobs) + (index >= 0 ? index : 0);
 }
 
-async function findReusableDirectZipJob(userId, organizationId, photoIds) {
-  const requestedOrg = organizationId === null || organizationId === undefined ? null : Number(organizationId);
-  for (const job of await directZipJobs.values()) {
-    const jobOrg = job.organizationId === null || job.organizationId === undefined ? null : Number(job.organizationId);
-    if (Number(job.userId) !== Number(userId) || jobOrg !== requestedOrg) continue;
-    if (!['queued', 'packing', 'ready'].includes(job.status)) continue;
-    if (sameDirectZipPhotoIds(job.photoIds, photoIds)) return job;
-  }
-  return null;
-}
-
 async function getDirectZipPublicState(job) {
   if (!job) return null;
   const queueAhead = await getDirectZipQueueAhead(job);
   const result = {
     id: job.id,
+    zipName: job.zipName,
     status: job.status,
     totalBytes: job.totalBytes || 0,
     processedBytes: job.processedBytes || 0,
@@ -186,8 +170,8 @@ async function getDirectZipPublicState(job) {
 
 async function getDirectZipResponse(job, req) {
   const response = await getDirectZipPublicState(job);
+  await requirePhotosAccess(req, job.photoIds, 'read');
   if (job.status !== 'ready' || !job.objectKey) return response;
-  if (req) await requirePhotosAccess(req, job.photoIds, 'read');
   const signed = await cosStorage.signedGetUrl(job.objectKey, {
     expires: Math.max(60, Number(process.env.DIRECT_ZIP_DOWNLOAD_EXPIRES_SECONDS || 900)),
     downloadName: job.zipName,
@@ -272,14 +256,12 @@ async function runDirectZipJob(job) {
         'X-MaMage-Direct-Zip-Worker': '1',
         ...(job.unitId ? { 'X-MaMage-Unit-Id': String(job.unitId) } : {}),
       },
-      body: JSON.stringify({ photoIds: job.photoIds, zipName: job.zipName }),
+      body: JSON.stringify({ photoIds: job.photoIds, zipName: job.zipName, selectionRevision: job.selectionRevision }),
       timeout: 0,
       signal: abortController.signal,
     });
-    if (!response || !response.ok || !response.body) {
-      let detail = '';
-      try { detail = response ? await response.text() : ''; } catch (e) { /* ignore */ }
-      throw new Error(`ZIP_SOURCE_${response ? response.status : 'UNAVAILABLE'}${detail ? `: ${detail.slice(0, 180)}` : ''}`);
+    if (!response.ok || !response.body || response.headers.get('content-type')?.split(';')[0].trim().toLowerCase() !== 'application/zip') {
+      throw new Error(response.status === 409 ? 'ZIP_SELECTION_CHANGED' : 'ZIP_SOURCE_UNAVAILABLE');
     }
 
     job.totalBytes = Math.max(0, Number(response.headers.get('x-zip-total-bytes') || 0));
@@ -381,95 +363,42 @@ async function allowAiSearchForUser(userId) {
   return bucket.count <= AI_SEARCH_RATE_MAX;
 }
 
-async function cleanupDeletedPhotoRows(rows, context = {}) {
-  const deletedFiles = [];
-  const notFoundFiles = [];
+const missingPhotoSvg = `<svg xmlns='http://www.w3.org/2000/svg' width='300' height='200'><rect width='100%' height='100%' fill='#f3f3f3'/><text x='50%' y='50%' dominant-baseline='middle' text-anchor='middle' font-size='20' fill='#999'>占位图</text></svg>`;
+const missingPhotoUrl = 'data:image/svg+xml;utf8,' + encodeURIComponent(missingPhotoSvg);
 
-  async function tryUnlink(absPath) {
-    try {
-      await fs.promises.unlink(absPath);
-      deletedFiles.push(absPath);
-    } catch (err) {
-      if (err && err.code === 'ENOENT') {
-        notFoundFiles.push(absPath);
-      } else {
-        console.error('[photos.delete] unlink error:', absPath, err && err.message ? err.message : err);
-      }
-    }
-  }
-
-  const storageDeleteResult = await cosStorage.deleteObjectsForPhotoRows(rows);
-  if (storageDeleteResult.errors && storageDeleteResult.errors.length) {
-    console.error('[photos.delete] COS delete errors:', storageDeleteResult.errors);
-  }
-
-  if (!skipLocalFileCheck) {
-    for (const row of rows || []) {
-      try {
-        if (row.url && !/^https?:\/\//i.test(String(row.url))) {
-          let rel = row.url.replace(/^\/uploads[\\/]/, '');
-          rel = rel.split('/').join(path.sep);
-          await tryUnlink(path.join(uploadRoot, rel));
-        }
-
-        if (row.thumbUrl && !/^https?:\/\//i.test(String(row.thumbUrl))) {
-          let relt = row.thumbUrl.replace(/^\/uploads[\\/]/, '');
-          relt = relt.split('/').join(path.sep);
-          await tryUnlink(path.join(uploadRoot, relt));
-        }
-      } catch (e) {
-        console.error('[photos.delete] check/unlink file error:', e && e.message ? e.message : e);
-      }
-    }
-  }
-
-  console.info(
-    '[photos.delete.cleanup] user=%s deletedPhotoIds=%o deletedFiles=%d notFoundFiles=%d storageDeleted=%d storageErrors=%d',
-    context.userId || null,
-    context.photoIds || [],
-    deletedFiles.length,
-    notFoundFiles.length,
-    (storageDeleteResult.deleted || []).length,
-    (storageDeleteResult.errors || []).length
-  );
+function listMediaUrl(raw, userId, photoId) {
+  if (!raw) return null;
+  if (skipLocalFileCheck || /^https?:\/\//i.test(raw)) return buildMediaUrl(raw, { userId, photoId });
+  const file = localUploadPath(raw);
+  return file && fs.existsSync(file) ? buildMediaUrl(raw, { userId, photoId }) : missingPhotoUrl;
 }
 
-async function populateReqUserFromAuthIfPresent(req) {
-  try {
-    if (req.user && req.user.id !== undefined) return;
-    const auth = req.get('authorization') || '';
-    const m = auth.match(/^Bearer\s+(.*)$/i);
-    if (!m) return;
-    const token = m[1];
-    let payload;
-    try { payload = jwt.verify(token, JWT_SECRET); } catch (e) { return; }
-    if (!payload || !payload.id) return;
-    const u = await photosDao.findAuthUser(pool, payload.id);
-    if (!u) return;
-    const org = (u.organization_id !== undefined && u.organization_id !== null) ? Number(u.organization_id) : null;
-    req.user = { id: u.id, role: u.role || null, organization_id: org };
-  } catch (e) {
-    return;
-  }
+function readAnalysisJson(value) {
+  if (typeof value !== 'string') return value || null;
+  try { return JSON.parse(value); } catch { return null; }
 }
 
-function isDemoRequest(req) {
-  const raw = req && req.query ? String(req.query.demo || '').trim().toLowerCase() : '';
-  return raw === '1' || raw === 'true' || raw === 'yes' || raw === 'y';
+function presentListPhoto(photo, userId) {
+  const resolve = raw => listMediaUrl(raw, userId, photo.id);
+  const playbackUrl = resolve(photo.playbackUrl);
+  return {
+    ...photo,
+    url: resolve(photo.url), thumbUrl: resolve(photo.thumbUrl), playbackUrl, playback_url: playbackUrl,
+    tags: photosDao.readPhotoTags(photo.tags),
+    description: photo.description || null,
+    adjustments: parsePhotoAdjustments(photo.adjustments, photo.id),
+    editRevision: editRevision(photo),
+    aiStatus: photo.aiStatus || null, aiError: photo.aiError || null,
+    aiStartedAt: photo.aiStartedAt || null, aiFinishedAt: photo.aiFinishedAt || null,
+  };
 }
 
-function getScopedOrgIdFromReq(req) {
-  const authOrgId = req && req.user && req.user.organization_id !== undefined && req.user.organization_id !== null
-    ? parseInt(req.user.organization_id, 10)
-    : null;
-  if (authOrgId !== null && Number.isFinite(authOrgId)) return authOrgId;
-  if (!isDemoRequest(req)) return null;
-  const demoOrgRaw = process.env.DEMO_ORGANIZATION_ID || process.env.PUBLIC_ORGANIZATION_ID || '';
-  const demoOrgId = parseInt(String(demoOrgRaw).trim(), 10);
-  if (!Number.isFinite(demoOrgId) || demoOrgId <= 0) return null;
-  return demoOrgId;
+async function cleanupDeletedPhotoRows(rows, context) {
+  const result = await cleanupPhotoFiles(rows);
+  console.info('[photos.delete.cleanup] user=%s deletedPhotoIds=%o deletedFiles=%d notFoundFiles=%d storageDeleted=%d storageErrors=%d',
+    context.userId, context.photoIds, result.deletedFiles.length, result.notFoundFiles.length,
+    result.storageDeleted.length, result.storageErrors.length);
 }
-
 
 function clampNumber(value, min, max, fallback = 0) {
   const n = Number(value);
@@ -509,39 +438,25 @@ function resolvePhotoSourceTargetUrl(req, row, variant = 'original') {
 
 async function fetchImageBufferFromUrl(targetUrl, options = {}) {
   const maxBytes = Math.max(1024 * 1024, Number(options.maxBytes || RENDER_MAX_SOURCE_BYTES));
-  // 服务端自取媒体走内网基址（若配置），避免经公网 cloudflared 回环超时
-  const response = await fetch(buildInternalMediaUrl(targetUrl), {
-    timeout: Math.max(1000, Number(options.timeoutMs || RENDER_SOURCE_TIMEOUT_MS)),
-    headers: { 'User-Agent': 'MaMage photo renderer' },
-  });
-
-  if (!response.ok) {
-    const err = new Error(`photo source unavailable: ${response.status}`);
-    err.status = 502;
-    throw err;
-  }
-
-  const contentType = response.headers.get('content-type') || 'image/jpeg';
-  if (!/^image\//i.test(contentType)) {
-    const err = new Error('photo source is not an image');
-    err.status = 415;
-    throw err;
-  }
-
-  const contentLength = Number(response.headers.get('content-length') || 0);
-  if (Number.isFinite(contentLength) && contentLength > maxBytes) {
-    const err = new Error('photo source too large');
-    err.status = 413;
-    throw err;
-  }
-
-  const buffer = await response.buffer();
-  if (buffer.length > maxBytes) {
-    const err = new Error('photo source too large');
-    err.status = 413;
-    throw err;
-  }
-  return { buffer, contentType };
+  const timeoutMs = Math.max(1000, Number(options.timeoutMs || RENDER_SOURCE_TIMEOUT_MS));
+  const controller = new AbortController();
+  const deadline = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const response = await fetch(buildInternalMediaUrl(targetUrl), {
+      signal: controller.signal, headers: { 'User-Agent': 'MaMage photo renderer' },
+    });
+    if (response.status !== 200) throw Object.assign(new Error('photo source unavailable'), { status: 502 });
+    const contentType = response.headers.get('content-type') || 'image/jpeg';
+    if (!contentType.toLowerCase().startsWith('image/')) throw Object.assign(new Error('photo source is not an image'), { status: 415 });
+    // node-fetch decodes HTTP content encodings before delivering the image bytes.
+    const length = response.headers.get('content-encoding') ? null : response.headers.get('content-length');
+    const stream = boundedMediaStream(response.body, { length, maxBytes, idleTimeoutMs: timeoutMs, signal: controller.signal });
+    return { buffer: await bufferStream(stream), contentType };
+  } catch (error) {
+    if (error.message === 'MEDIA_TOO_LARGE') throw Object.assign(new Error('photo source too large'), { status: 413 });
+    if (error.status) throw error;
+    throw Object.assign(new Error('photo source unavailable'), { status: 502 });
+  } finally { clearTimeout(deadline); controller.abort(); }
 }
 
 function normalizeRenderFormat(input) {
@@ -558,21 +473,6 @@ function getRenderedContentType(format) {
   return 'image/jpeg';
 }
 
-function parseProjectPhotoIds(existing) {
-  if (!existing) return [];
-  if (Array.isArray(existing)) return existing.map(Number).filter(Number.isFinite);
-  if (typeof existing === 'string') {
-    try {
-      const parsed = JSON.parse(existing);
-      if (Array.isArray(parsed)) return parsed.map(Number).filter(Number.isFinite);
-    } catch (e) {
-      // fall back below
-    }
-    return existing.split(',').map((s) => Number(String(s).trim())).filter(Number.isFinite);
-  }
-  return [];
-}
-
 // GET /api/photos - require permission and organization scope
 router.get('/', requirePermission('photos.view'), async (req, res) => {
   try {
@@ -587,6 +487,11 @@ router.get('/', requirePermission('photos.view'), async (req, res) => {
       ? parseInt(req.query.projectId, 10)
       : null;
     const random = req.query.random === '1' || req.query.random === 'true';
+    const paged = req.query.cursor !== undefined;
+    const cursor = parseRecordId(req.query.cursor);
+    if (paged && (random || !parseRecordId(req.query.projectId) || req.query.cursor !== '' && !cursor)) {
+      return res.status(400).json({ error: 'INVALID_MEDIA_PAGE' });
+    }
     const workspace = await resolveWorkspace(req);
     const scopedProject = projectId ? await requireProjectAccess(req, projectId, 'read') : null;
 
@@ -602,6 +507,8 @@ router.get('/', requirePermission('photos.view'), async (req, res) => {
         p.title,
         p.original_filename AS originalFilename,
         p.description,
+        p.description_source AS descriptionSource,
+        p.tags_source AS tagsSource,
         p.adjustments,
         p.tags,
         p.ai_status       AS aiStatus,
@@ -630,6 +537,9 @@ router.get('/', requirePermission('photos.view'), async (req, res) => {
       params.push(workspace.userId);
     }
 
+    if (req.query.mediaType === 'video') conds.push(photosDao.VIDEO_MEDIA_SQL);
+    if (req.query.mediaType === 'image') conds.push(`NOT ${photosDao.VIDEO_MEDIA_SQL}`);
+    if (paged && cursor) { conds.push('p.id < ?'); params.push(cursor); }
     if (type) {
       conds.push('p.type = ?');
       params.push(type);
@@ -674,11 +584,11 @@ router.get('/', requirePermission('photos.view'), async (req, res) => {
     if (random) {
       sql += ' ORDER BY RAND()';
     } else {
-      sql += ' ORDER BY p.created_at DESC';
+      sql += paged ? ' ORDER BY p.id DESC' : ' ORDER BY p.created_at DESC, p.id DESC';
     }
 
     sql += ' LIMIT ?';
-    params.push(limit);
+    params.push(paged ? limit + 1 : limit);
 
     // 缺列/新语义表未迁移时降级，不让普通素材读取直接变成 500。
     const degradedSql = sql
@@ -688,57 +598,16 @@ router.get('/', requirePermission('photos.view'), async (req, res) => {
       .replace('LEFT JOIN photo_video_semantics pvs ON pvs.photo_id = p.id', '');
     const rows = await photosDao.queryWithDegradedFallback(pool, { sql, degradedSql, params });
 
-    const mapped = rows.map((p) => {
-      // 如果文件不存在，返回一个内联 SVG 占位图（data URL）以避免浏览器断图
-      function resolveUrl(raw) {
-        if (!raw) return null;
-        const str = String(raw);
-
-        const finalUrl = buildMediaUrl(str, { userId: req.user && req.user.id, photoId: p.id });
-
-        if (skipLocalFileCheck || /^https?:\/\//i.test(str)) {
-          return finalUrl;
-        }
-
-        try {
-          let rel = str;
-          if (rel.startsWith('/uploads/')) {
-            rel = rel.replace(/^\/uploads[\\/]/, '');
-          } else if (rel.startsWith('uploads/')) {
-            rel = rel.replace(/^uploads[\\/]/, '');
-          }
-          rel = rel.split('/').join(path.sep);
-          const abs = path.join(uploadRoot, rel);
-          if (fs.existsSync(abs)) return finalUrl;
-        } catch (e) {
-          // 本地检查失败时忽略，后面走占位图
-        }
-
-        // simple SVG placeholder（本地文件不存在且未跳过检查时使用）
-        const svg = `<svg xmlns='http://www.w3.org/2000/svg' width='300' height='200'><rect width='100%' height='100%' fill='%23f3f3f3'/><text x='50%' y='50%' dominant-baseline='middle' text-anchor='middle' font-size='20' fill='%23999'>占位图</text></svg>`;
-        return 'data:image/svg+xml;utf8,' + encodeURIComponent(svg);
-      }
-
-      return {
-        ...p,
-        url: resolveUrl(p.url),
-        thumbUrl: resolveUrl(p.thumbUrl),
-        playbackUrl: resolveUrl(p.playbackUrl),
-        playback_url: resolveUrl(p.playbackUrl),
-        description: p.description || null,
-        adjustments: parsePhotoAdjustments(p.adjustments, p.id),
-        editRevision: editRevision(p),
-        aiStatus: p.aiStatus || null,
-        aiScore: p.aiScore !== undefined && p.aiScore !== null ? p.aiScore : null,
-        aiQuality: (() => { try { return typeof p.aiQuality === 'string' ? JSON.parse(p.aiQuality) : (p.aiQuality || null); } catch (e) { return null; } })(),
-        aiError: p.aiError || null,
-        aiStartedAt: p.aiStartedAt || null,
-        aiFinishedAt: p.aiFinishedAt || null,
-        videoAnalysis: (() => { try { return typeof p.videoAnalysis === 'string' ? JSON.parse(p.videoAnalysis) : (p.videoAnalysis || null); } catch (e) { return null; } })(),
-      };
-    });
-
-    res.json(await attachVideoProcessingState(mapped, { db: pool }));
+    const hasMore = paged && rows.length > limit;
+    const mapped = (hasMore ? rows.slice(0, limit) : rows).map(photo => ({
+      ...presentListPhoto(photo, req.user?.id),
+      ...(req.query.mediaType === 'video' ? { mediaType: 'video' } : {}),
+      aiScore: photo.aiScore ?? null,
+      aiQuality: readAnalysisJson(photo.aiQuality),
+      videoAnalysis: readAnalysisJson(photo.videoAnalysis),
+    }));
+    const list = await attachVideoProcessingState(mapped, { db: pool });
+    res.json(paged ? { list, hasMore, nextCursor: hasMore ? String(list.at(-1).id) : null } : list);
   } catch (err) {
     if (sendWorkspaceError(res, err)) return;
     console.error('GET /api/photos error:', err);
@@ -773,6 +642,8 @@ router.get('/scenery/random', requirePermission('photos.view'), async (req, res)
         p.title,
         p.original_filename AS originalFilename,
         p.description,
+        p.description_source AS descriptionSource,
+        p.tags_source AS tagsSource,
         p.adjustments,
         p.tags,
         p.ai_status       AS aiStatus,
@@ -825,48 +696,7 @@ router.get('/scenery/random', requirePermission('photos.view'), async (req, res)
 
     const rows = await photosDao.queryDynamic(pool, { sql, params });
 
-    const mapped = (rows || []).map((p) => {
-      function resolveUrl(raw) {
-        if (!raw) return null;
-        const str = String(raw);
-        const finalUrl = buildMediaUrl(str, { userId: req.user && req.user.id, photoId: p.id });
-        if (skipLocalFileCheck || /^https?:\/\//i.test(str)) return finalUrl;
-
-        try {
-          let rel = str;
-          if (rel.startsWith('/uploads/')) {
-            rel = rel.replace(/^\/uploads[\\/]/, '');
-          } else if (rel.startsWith('uploads/')) {
-            rel = rel.replace(/^uploads[\\/]/, '');
-          }
-          rel = rel.split('/').join(path.sep);
-          const abs = path.join(uploadRoot, rel);
-          if (fs.existsSync(abs)) return finalUrl;
-        } catch (e) {
-          // ignore
-        }
-
-        const svg = `<svg xmlns='http://www.w3.org/2000/svg' width='300' height='200'><rect width='100%' height='100%' fill='%23f3f3f3'/><text x='50%' y='50%' dominant-baseline='middle' text-anchor='middle' font-size='20' fill='%23999'>占位图</text></svg>`;
-        return 'data:image/svg+xml;utf8,' + encodeURIComponent(svg);
-      }
-
-      return {
-        ...p,
-        url: resolveUrl(p.url),
-        thumbUrl: resolveUrl(p.thumbUrl),
-        playbackUrl: resolveUrl(p.playbackUrl),
-        playback_url: resolveUrl(p.playbackUrl),
-        description: p.description || null,
-        adjustments: parsePhotoAdjustments(p.adjustments, p.id),
-        editRevision: editRevision(p),
-        aiStatus: p.aiStatus || null,
-        aiError: p.aiError || null,
-        aiStartedAt: p.aiStartedAt || null,
-        aiFinishedAt: p.aiFinishedAt || null
-      };
-    });
-
-    res.json(mapped);
+    res.json((rows || []).map(photo => presentListPhoto(photo, req.user?.id)));
   } catch (err) {
     console.error('GET /api/photos/scenery/random error:', err && err.stack ? err.stack : err);
     res.status(500).json({ error: 'Internal server error' });
@@ -923,6 +753,7 @@ router.get('/search', async (req, res) => {
       pageSize: req.query.pageSize,
       projectId,
       ...(searchScope || {}),
+      ...(userId && projectId ? { readAlbumAnalysisProgress: () => readAlbumAnalysisProgress(req, projectId) } : {}),
       sort: req.query.sort,
       related: req.query.related === '1',
       orgId,
@@ -950,7 +781,11 @@ router.get('/search', async (req, res) => {
       durationMs: performance.now() - startedAt });
     console.error('GET /api/photos/search error:', /^[A-Z0-9_]{1,40}$/.test(err?.code || '') ? err.code : 'SEARCH_FAILED');
     if (stream) {
-      try { await stream.send({ type: 'error', message: '检索暂时中断，请重试。' }); stream.end(); } catch { }
+      try {
+        const status = err instanceof WorkspaceAccessError ? err.status : undefined;
+        await stream.send({ type: 'error', status });
+        stream.end();
+      } catch { }
     } else res.status(500).json({ error: 'Internal server error' });
   } finally { stream?.dispose(); }
 });
@@ -1048,7 +883,7 @@ router.post('/delete', requirePermission('photos.delete'), async (req, res) => {
         const projId = Number(projIdStr);
         const projRow = await photosDao.lockProjectPhotoIds(conn, projId);
         if (!projRow) continue;
-        const arr = parseProjectPhotoIds(projRow.photo_ids).filter((id) => !removedIds.includes(id));
+        const arr = photosDao.parseProjectPhotoIds(projRow.photo_ids).filter((id) => !removedIds.includes(id));
         await photosDao.updateProjectPhotoIds(conn, projId, arr);
       }
 
@@ -1204,42 +1039,6 @@ router.get('/group-rescue/:jobId', requirePermission('photos.edit'), async (req,
   return res.json(job);
 });
 
-// POST /api/photos/zip
-// 请求 body: { photoIds: [1,2,3], zipName: 'my-photos' }
-// 分享页(公开、无登录态)也要能打包：带 shareCode 时改用"分享码鉴权"，
-// 并把可下载范围严格钉死在该分享自身的照片里（下方 resolveShareZipScope）。
-async function resolveShareZipScope(code) {
-  const s = await photosDao.findShareLinkForZip(pool, String(code || '').trim());
-  if (!s) return { error: 'NOT_FOUND', status: 404 };
-  if (s.revoked_at) return { error: 'REVOKED', status: 410 };
-  if (s.expires_at && new Date(s.expires_at).getTime() <= Date.now()) return { error: 'EXPIRED', status: 410 };
-
-  let allowed = [];
-  if (s.folder_share_id) {
-    const scope = require('../lib/folder_shares').publicFolderPhotoScope(s);
-    const items = await photosDao.listIdsByDynamicScope(pool, {
-      sql: `SELECT p.id FROM photos p WHERE ${scope.sql}${s.sync_mode === 'approval'
-        ? ' AND EXISTS (SELECT 1 FROM share_link_items approved WHERE approved.share_id = ? AND approved.photo_id = p.id)' : ''}`,
-      params: [...scope.params, ...(s.sync_mode === 'approval' ? [s.id] : [])] });
-    allowed = items.map(row => Number(row.id));
-  } else if (s.share_type === 'collection') {
-    const items = await photosDao.listIdsByDynamicScope(pool, {
-      sql: 'SELECT photo_id FROM share_link_items WHERE share_id = ?', params: [s.id] });
-    allowed = items.map((r) => Number(r.photo_id)).filter(Boolean);
-  } else if (s.share_type === 'project') {
-    const ps = await photosDao.listProjectPhotoIdsForZip(pool, { projectId: s.project_id,
-      orgId: s.organization_id === null ? null : Number(s.organization_id) });
-    allowed = ps.map((r) => Number(r.id)).filter(Boolean);
-  } else {
-    return { error: 'UNSUPPORTED_SHARE_TYPE', status: 400 };
-  }
-  return { orgId: s.organization_id === null ? null : parseInt(s.organization_id, 10), allowed: new Set(allowed) };
-}
-
-// 返回: application/zip attachment
-// 内网 HTTP 不是 secure context，浏览器没有 showSaveFilePicker。先用带 Bearer 的 POST
-// 换一个短时、一次性票据，再让浏览器原生下载管理器通过 GET 边收边落盘，避免把数 GB ZIP
-// 全部堆进页面内存。票据只保存在本进程，过期或使用一次后立即失效。
 for (const [endpoint, handler] of [['manifest', videoDownloads.manifest], ['source', videoDownloads.source], ['summary', videoDownloads.summary]]) {
   router.post(`/video-downloads/${endpoint}`, requirePermission('photos.view'), async (req, res) => {
     try { await handler(req, res); }
@@ -1250,14 +1049,18 @@ for (const [endpoint, handler] of [['manifest', videoDownloads.manifest], ['sour
   });
 }
 
-router.post('/zip-ticket', requirePermission('photos.view'), async (req, res) => {
-  const ids = Array.isArray(req.body && req.body.photoIds)
-    ? Array.from(new Set(req.body.photoIds.map((n) => parseInt(n, 10)).filter((n) => !Number.isNaN(n))))
-    : [];
-  if (!ids.length) return res.status(400).json({ error: 'photoIds must be a non-empty array' });
-  if (ids.length > MAX_ZIP_PHOTOS) {
-    return res.status(413).json({ error: 'TOO_MANY_PHOTOS', maxPhotoIds: MAX_ZIP_PHOTOS });
+function readZipIds(req, res) {
+  try {
+    return parseZipIds(req.body?.photoIds, MAX_ZIP_PHOTOS);
+  } catch (error) {
+    res.status(error.status).json({ error: error.message, ...(error.status === 413 ? { maxPhotoIds: MAX_ZIP_PHOTOS } : {}) });
+    return null;
   }
+}
+
+router.post('/zip-ticket', requirePermission('photos.view'), async (req, res) => {
+  const ids = readZipIds(req, res);
+  if (!ids) return;
   try {
     await requirePhotosAccess(req, ids, 'read');
   } catch (err) {
@@ -1271,6 +1074,7 @@ router.post('/zip-ticket', requirePermission('photos.view'), async (req, res) =>
   }
   const ticket = crypto.randomBytes(24).toString('base64url');
   await zipDownloadTickets.set(ticket, {
+    issuedAt: now,
     expiresAt: now + ZIP_TICKET_TTL_MS,
     user: {
       id: req.user.id,
@@ -1282,7 +1086,7 @@ router.post('/zip-ticket', requirePermission('photos.view'), async (req, res) =>
       zipName: req.body && req.body.zipName ? String(req.body.zipName) : undefined,
       videoOnly: req.body?.videoOnly === true,
     },
-    unitId: req.get('x-mamage-unit-id') || null,
+    unitId: downloadUnit(await resolveWorkspace(req)),
   });
   return res.json({ ticket, expiresInSeconds: Math.floor(ZIP_TICKET_TTL_MS / 1000) });
 });
@@ -1297,44 +1101,42 @@ async function createDirectZip(req, res, lockConnection) {
   if (!canUseDirectStorage(req)) {
     return res.status(409).json({ error: 'DIRECT_STORAGE_UNAVAILABLE' });
   }
-  const ids = Array.isArray(req.body && req.body.photoIds)
-    ? Array.from(new Set(req.body.photoIds.map((n) => parseInt(n, 10)).filter((n) => Number.isFinite(n) && n > 0)))
-    : [];
-  if (!ids.length) return res.status(400).json({ error: 'photoIds must be a non-empty array' });
-  if (ids.length > MAX_ZIP_PHOTOS) {
-    return res.status(413).json({ error: 'TOO_MANY_PHOTOS', maxPhotoIds: MAX_ZIP_PHOTOS });
-  }
+  const ids = readZipIds(req, res);
+  if (!ids) return;
+  let rows;
   try {
-    await requirePhotosAccess(req, ids, 'read');
+    rows = await videoDownloads.rowsFor(req, ids, false);
   } catch (err) {
     if (sendWorkspaceError(res, err)) return;
-    return res.status(500).json({ error: 'INTERNAL_ERROR' });
+    return res.status(err.status || 500).json({ error: err.status ? err.message : 'INTERNAL_ERROR' });
   }
-
   await cleanupDirectZipJobs();
-  const organizationId = req.user.organization_id === undefined || req.user.organization_id === null ? null : Number(req.user.organization_id);
-  const reusable = await findReusableDirectZipJob(req.user.id, organizationId, ids);
+  const workspace = await resolveWorkspace(req);
+  const zipName = archiveName(rows, req.body.zipName);
+  const selectionRevision = archiveRevision(rows, zipName);
+  const jobs = await directZipJobs.values();
+  const reusable = jobs.find(job => jobInWorkspace(job, workspace) && job.selectionRevision === selectionRevision
+    && ['queued', 'packing', 'ready'].includes(job.status));
   if (reusable) {
     try {
       return res.json({ ...(await getDirectZipResponse(reusable, req)), reused: true });
     } catch (err) {
+      if (sendWorkspaceError(res, err)) return;
       console.error('[photos.zip-direct] reuse response failed:', reusable.id, err && err.stack ? err.stack : err);
       return res.status(500).json({ error: 'DIRECT_ZIP_SIGN_FAILED' });
     }
   }
-  const queuedCount = distributed() ? (await directZipJobs.values()).filter(job => ['queued', 'packing'].includes(job.status)).length
+  const queuedCount = distributed() ? jobs.filter(job => ['queued', 'packing'].includes(job.status)).length
     : directZipQueue.length + activeDirectZipJobs;
   if (queuedCount >= 20) {
     return res.status(429).json({ error: 'DIRECT_ZIP_QUEUE_BUSY', retryAfterSeconds: 20 });
   }
-  const rawZipName = String((req.body && req.body.zipName) || `photos-${Date.now()}`).trim();
-  const safeZipBase = rawZipName.replace(/[\\/:*?"<>|]/g, '_').replace(/\s+/g, '_').slice(0, 96) || `photos-${Date.now()}`;
-  const zipName = safeZipBase.toLowerCase().endsWith('.zip') ? safeZipBase : `${safeZipBase}.zip`;
   const job = {
     id: getDirectZipJobKey(),
     userId: req.user.id,
-    organizationId,
-    unitId: req.get('x-mamage-unit-id') || null,
+    organizationId: workspace.orgId,
+    unitId: downloadUnit(workspace),
+    selectionRevision,
     photoIds: ids,
     zipName,
     status: 'queued',
@@ -1367,8 +1169,7 @@ router.post('/zip-direct/:jobId/cancel', requirePermission('photos.view'), async
   return directZipJobs.withLock(String(req.params.jobId || ''), async () => {
   const job = await directZipJobs.get(String(req.params.jobId || ''));
   if (!job) return res.status(404).json({ error: 'DIRECT_ZIP_JOB_NOT_FOUND' });
-  const userOrgId = req.user.organization_id === undefined || req.user.organization_id === null ? null : Number(req.user.organization_id);
-  if (Number(job.userId) !== Number(req.user.id) || Number(job.organizationId) !== Number(userOrgId)) {
+  if (!jobInWorkspace(job, await resolveWorkspace(req))) {
     return res.status(403).json({ error: 'DIRECT_ZIP_JOB_FORBIDDEN' });
   }
   const cancelled = await cancelDirectZipJob(job);
@@ -1380,20 +1181,20 @@ router.post('/zip-direct/:jobId/cancel', requirePermission('photos.view'), async
 // 刷新页面后由中转站自动接回当前用户的任务；任务仍在进程内，绝不因为页面刷新而重新排队。
 router.get('/zip-direct', requirePermission('photos.view'), async (req, res) => {
   await cleanupDirectZipJobs();
-  const userOrgId = req.user.organization_id === undefined || req.user.organization_id === null ? null : Number(req.user.organization_id);
+  const workspace = await resolveWorkspace(req);
   const jobs = (await directZipJobs.values())
-    .filter((job) => (
-      Number(job.userId) === Number(req.user.id)
-      && Number(job.organizationId) === Number(userOrgId)
-      && ['queued', 'packing', 'ready'].includes(job.status)
-    ))
+    .filter(job => jobInWorkspace(job, workspace) && ['queued', 'packing', 'ready'].includes(job.status))
     .sort((left, right) => Number(right.createdAt || 0) - Number(left.createdAt || 0));
   try {
-    const states = await Promise.all(jobs.map(async (job) => ({
-      ...(await getDirectZipResponse(job, req)),
-      fileCount: Array.isArray(job.photoIds) ? job.photoIds.length : 0,
-    })));
-    return res.json({ jobs: states });
+    const states = await Promise.all(jobs.map(async job => {
+      try {
+        return { ...(await getDirectZipResponse(job, req)), fileCount: job.photoIds.length };
+      } catch (error) {
+        if (error instanceof WorkspaceAccessError && [403, 404].includes(error.status)) return null;
+        throw error;
+      }
+    }));
+    return res.json({ jobs: states.filter(Boolean) });
   } catch (err) {
     console.error('[photos.zip-direct] active list failed:', err && err.stack ? err.stack : err);
     return res.status(500).json({ error: 'DIRECT_ZIP_LIST_FAILED' });
@@ -1404,8 +1205,7 @@ router.get('/zip-direct/:jobId', requirePermission('photos.view'), async (req, r
   await cleanupDirectZipJobs();
   const job = await directZipJobs.get(String(req.params.jobId || ''));
   if (!job) return res.status(404).json({ error: 'DIRECT_ZIP_JOB_NOT_FOUND' });
-  const userOrgId = req.user.organization_id === undefined || req.user.organization_id === null ? null : Number(req.user.organization_id);
-  if (Number(job.userId) !== Number(req.user.id) || Number(job.organizationId) !== Number(userOrgId)) {
+  if (!jobInWorkspace(job, await resolveWorkspace(req))) {
     return res.status(403).json({ error: 'DIRECT_ZIP_JOB_FORBIDDEN' });
   }
   try {
@@ -1417,124 +1217,50 @@ router.get('/zip-direct/:jobId', requirePermission('photos.view'), async (req, r
   }
 });
 
-// GET 版（仅分享码场景）：给浏览器原生下载用——手机/内网 http 没有 showSaveFilePicker(需安全上下文),
-// 前端退化为 <a href> 直接交给浏览器下载管理器,立即可见下载条。登录态使用一次性票据，
-// Bearer token 不进入 URL。
+// An authenticated client exchanges its short-lived ticket for a native download.
 router.get('/zip', async (req, res, next) => {
-  const sc = req.query && req.query.shareCode ? String(req.query.shareCode).trim() : '';
-  if (sc) {
-    req.body = {
-      shareCode: sc,
-      zipName: req.query.zipName ? String(req.query.zipName) : undefined,
-      photoIds: req.query.photoIds ? String(req.query.photoIds).split(',') : undefined,
-    };
-    return next();
-  }
-
+  if (req.query?.shareCode) return res.status(403).json({ error: 'PUBLIC_BULK_DOWNLOAD_DISABLED' });
   const ticket = req.query && req.query.ticket ? String(req.query.ticket).trim() : '';
   const entry = ticket ? await zipDownloadTickets.consume(ticket) : null;
   if (!entry) return res.status(401).json({ error: 'DOWNLOAD_TICKET_REQUIRED' });
   if (entry.expiresAt <= Date.now()) return res.status(410).json({ error: 'DOWNLOAD_TICKET_EXPIRED' });
-  req.user = entry.user;
+  const user = await currentMediaUser(entry.user.id, entry.issuedAt ?? entry.expiresAt - ZIP_TICKET_TTL_MS);
+  if (!user || Number(user.organization_id) !== Number(entry.user.organization_id)) {
+    return res.status(401).json({ error: 'DOWNLOAD_TICKET_EXPIRED' });
+  }
+  req.user = user;
   req.body = entry.body;
   if (entry.unitId) req.headers['x-mamage-unit-id'] = entry.unitId;
   return next();
-}, handleZipRequest);
+}, requirePermission('photos.view'), handleZipRequest);
 
 router.post('/zip', (req, res, next) => {
-  // 有 shareCode → 走公开分享路径（不要求登录）；否则维持原有登录鉴权
-  if (req.body && req.body.shareCode) return next();
+  if (req.body?.shareCode) return res.status(403).json({ error: 'PUBLIC_BULK_DOWNLOAD_DISABLED' });
   return requirePermission('photos.view')(req, res, next);
 }, handleZipRequest);
 
 async function handleZipRequest(req, res) {
   try {
-    const shareCode = req.body && req.body.shareCode ? String(req.body.shareCode).trim() : '';
-    if (shareCode) return res.status(403).json({ error: 'PUBLIC_BULK_DOWNLOAD_DISABLED' });
-    let shareScope = null;
-    if (shareCode) {
-      shareScope = await resolveShareZipScope(shareCode);
-      if (shareScope.error) return res.status(shareScope.status).json({ error: shareScope.error });
-      if (!shareScope.allowed.size) return res.status(404).json({ error: 'no photos found' });
+    const ids = readZipIds(req, res);
+    if (!ids) return;
+    const videosOnly = req.body.videoOnly === true;
+    const rows = await videoDownloads.rowsFor(req, ids, videosOnly);
+    const zipName = archiveName(rows, req.body.zipName);
+    if (req.body.selectionRevision && req.body.selectionRevision !== archiveRevision(rows, zipName)) {
+      return res.status(409).json({ error: 'ZIP_SELECTION_CHANGED', message: '所选素材已有更新，请重新打包' });
     }
-
-    let ids = Array.isArray(req.body.photoIds)
-      ? Array.from(new Set(req.body.photoIds.map(n => parseInt(n, 10)).filter(n => !Number.isNaN(n))))
-      : [];
-    if (shareScope) {
-      // 未指定就打包整个分享；指定了则取交集——越权 id 一律丢弃
-      ids = ids.length ? ids.filter((id) => shareScope.allowed.has(id)) : Array.from(shareScope.allowed);
-      if (!ids.length) return res.status(403).json({ error: 'PHOTOS_NOT_IN_SHARE' });
-    }
-    if (ids.length === 0) return res.status(400).json({ error: 'photoIds must be a non-empty array' });
-    if (ids.length > MAX_ZIP_PHOTOS) {
-      return res.status(413).json({ error: 'TOO_MANY_PHOTOS', maxPhotoIds: MAX_ZIP_PHOTOS });
-    }
-    if (!shareScope) await requirePhotosAccess(req, ids, 'read');
-
-    if (req.body.videoOnly === true) return await videoDownloads.stream(req, res, ids);
-    if (res.destroyed) return;
-    // 查询照片及其 project_id
-    // enforce organization scoping for zip：分享路径没有 req.user，用分享自身的组织，别让它落到 null 扫全库
-    const orgId = shareScope
-      ? shareScope.orgId
-      : (req.user && (req.user.organization_id !== undefined && req.user.organization_id !== null) ? parseInt(req.user.organization_id, 10) : null);
-    let zipSql = `SELECT id, project_id AS projectId, timeline_section_id AS sectionId, url, thumb_url AS thumbUrl, title, type, adjustments FROM photos WHERE id IN (?)`;
-    const zipParams = [ids];
-    if (orgId === null) {
-      zipSql += ' AND organization_id IS NULL';
-    } else {
-      zipSql += ' AND organization_id = ?';
-      zipParams.push(orgId);
-    }
-    const rows = await photosDao.queryDynamic(pool, { sql: zipSql, params: zipParams });
-
-    if (!rows || rows.length === 0) return res.status(404).json({ error: 'no photos found' });
-
-    // Unmodified storage originals share the lazy ZIP64 path, regardless of media type.
-    const streamOriginals = cosStorage.isConfigured() && rows.every(row => {
-      const key = cosStorage.keyFromUrlOrPath(row.url);
-      return key && cosStorage.isSafeKey(key) && key.startsWith('uploads/')
-        && (row.type === 'video' || getBakedEdit(row) || !hasMeaningfulPhotoAdjustments(parsePhotoAdjustments(row.adjustments)));
-    });
-    if (streamOriginals) return await videoDownloads.stream(req, res, ids, { videosOnly: false });
+    const streamOriginals = cosStorage.isConfigured() && rows.every(row => row.key
+      && (row.type === 'video' || getBakedEdit(row) || !hasMeaningfulPhotoAdjustments(parsePhotoAdjustments(row.adjustments))));
+    if (videosOnly || streamOriginals) return await videoDownloads.streamRows(req, res, rows);
     if (res.destroyed) return;
     const releaseZip = videoDownloads.reserve();
     if (!releaseZip) { res.setHeader('Retry-After', '10'); return res.status(429).json({ error: 'VIDEO_DOWNLOAD_BUSY' }); }
     res.once('close', releaseZip);
     const archiver = require('archiver');
 
-    // 查询相关项目名
-    const projIds = [...new Set(rows.map(r => r.projectId).filter(Boolean))];
-    let projMap = {};
-    if (projIds.length > 0) {
-      const projRows = await photosDao.findProjectNames(pool, projIds);
-      for (const p of projRows) {
-        projMap[p.id] = p.name || `project-${p.id}`;
-      }
-    }
-
-    // 环节名：带时间线环节的相册，文件名里带上环节，便于下载后直接分辨
-    const sectionIds = [...new Set(rows.map(r => r.sectionId).filter(Boolean))];
-    const sectionMap = {};
-    if (sectionIds.length > 0) {
-      try {
-        const secRows = await photosDao.findTimelineSectionNames(pool, sectionIds);
-        for (const s of secRows) {
-          const n = String(s.name || '').trim();
-          if (n) sectionMap[s.id] = n;
-        }
-      } catch (e) {
-        console.warn('[photos.zip] load timeline sections failed, fallback to plain naming:', e.message);
-      }
-    }
-
-    // prepare zip
-    const rawZipName = req.body.zipName && String(req.body.zipName).trim() ? String(req.body.zipName).trim() : `photos-${Date.now()}`;
-    const safeZipBase = rawZipName.replace(/[\\/:*?"<>|]/g, '_').replace(/\s+/g, '_').slice(0, 96) || `photos-${Date.now()}`;
-    const zipName = safeZipBase.toLowerCase().endsWith('.zip') ? safeZipBase : `${safeZipBase}.zip`;
     const zipFolder = zipName.slice(0, -4);
     res.setHeader('Content-Type', 'application/zip');
+    res.setHeader('Cache-Control', 'private, no-store');
     res.setHeader('Content-Disposition', `attachment; filename="${encodeURIComponent(zipName)}"; filename*=UTF-8''${encodeURIComponent(zipName)}`);
     res.setHeader('X-Accel-Buffering', 'no');
 
@@ -1557,318 +1283,58 @@ async function handleZipRequest(req, res) {
     if (res.destroyed) return;
 
     const archive = archiver('zip', { store: true, zlib: { level: 0 } });
-    const activeRequests = new Set();
-    const activeStreams = new Set();
+    const archiveController = new AbortController();
     let clientClosed = false;
 
-    res.on('close', () => {
-      if (res.writableEnded) return;
+    function stopArchive() {
+      if (clientClosed) return;
       clientClosed = true;
-      for (const activeReq of activeRequests) {
-        try { activeReq.destroy(new Error('CLIENT_CLOSED')); } catch (e) { }
-      }
-      for (const activeStream of activeStreams) {
-        try { activeStream.destroy(new Error('CLIENT_CLOSED')); } catch (e) { }
-      }
-      try { archive.abort(); } catch (e) { }
-    });
-
-    archive.on('error', (err) => {
-      console.error('archive error:', err.message);
-      try { res.status(500).end(); } catch (e) { }
-    });
-    archive.on('warning', (err) => {
-      console.warn('archive warning:', err && err.message ? err.message : err);
-    });
+      archive.unpipe(res);
+      archiveController.abort();
+      archive.abort();
+    }
+    function failArchive() {
+      if (clientClosed) return;
+      stopArchive();
+      if (res.destroyed) return;
+      if (res.headersSent) { res.destroy(); return; }
+      for (const header of ['Content-Disposition', 'X-Zip-Total-Bytes', 'X-Zip-Sized-Files']) res.removeHeader(header);
+      res.status(502).type('application/json').json({ error:'ZIP_INCOMPLETE', message:'有素材暂时无法打包，请重试。' });
+    }
+    res.once('close', () => { if (!res.writableFinished) stopArchive(); });
+    archive.on('error', failArchive);
+    archive.on('warning', failArchive);
 
     // pipe archive to response
     archive.pipe(res);
 
-    let addedFileCount = 0;
-
-    const appendStorageObjectToArchive = async (source, nameInZip, maxBytes = ZIP_MAX_REMOTE_BYTES) => {
-      if (clientClosed || !cosStorage.isConfigured || !cosStorage.isConfigured()) return false;
-      const objectKey = cosStorage.keyFromUrlOrPath(source);
-      if (!objectKey) return false;
-
-      let object;
-      try {
-        object = await cosStorage.getObject(objectKey);
-      } catch (e) {
-        console.warn('[photos.zip] direct storage read failed, fallback to media proxy:', objectKey, e.message);
-        return false;
-      }
-
-      const contentLength = Number(object && object.ContentLength);
-      if (Number.isFinite(contentLength) && contentLength > maxBytes) {
-        console.warn('[photos.zip] storage object too large, skip:', objectKey, contentLength);
-        if (object.Body && typeof object.Body.destroy === 'function') object.Body.destroy();
-        return false;
-      }
-      if (!object.Body || typeof object.Body.pipe !== 'function') {
-        console.warn('[photos.zip] storage object body is not streamable:', objectKey);
-        return false;
-      }
-
-      const sourceStream = object.Body;
-      let received = 0;
-      const sizeGuard = new Transform({
-        transform(chunk, encoding, callback) {
-          received += chunk.length;
-          if (received > maxBytes) {
-            callback(new Error('REMOTE_FILE_TOO_LARGE'));
-            return;
-          }
-          callback(null, chunk);
-        },
-      });
-      activeStreams.add(sourceStream);
-      activeStreams.add(sizeGuard);
-
-      return new Promise((resolve) => {
-        let settled = false;
-        const finish = (ok, err) => {
-          if (settled) return;
-          settled = true;
-          activeStreams.delete(sourceStream);
-          activeStreams.delete(sizeGuard);
-          if (err && !clientClosed) {
-            console.error('[photos.zip] direct storage stream failed:', objectKey, err.message || err);
-          }
-          resolve(ok);
-        };
-        sourceStream.once('error', (err) => sizeGuard.destroy(err));
-        sizeGuard.once('end', () => finish(true));
-        // 流已经加入 archive 后不能再用同名文件走 HTTP fallback，否则 ZIP 会出现重复项。
-        // 这里把“已经接管”返回为 true；archive 自己的 error 监听负责终止损坏响应。
-        sizeGuard.once('error', (err) => finish(true, err));
-        sourceStream.pipe(sizeGuard);
-        archive.append(sizeGuard, { name: nameInZip, store: true });
-        addedFileCount += 1;
-      });
-    };
-
-    const appendRemoteFileToArchive = async (remoteUrl, nameInZip, maxBytes = ZIP_MAX_REMOTE_BYTES) => {
-      try {
-        if (clientClosed) return false;
-        // ⚠️ 必须走内网回环：照片已迁 S3、本地磁盘无文件，调用方给的是 buildUploadUrl 的公网地址，
-        // 直接 GET 会让 Mini 经 cloudflared 绕公网一圈回来取自己的图（实测 1.3MB/s vs 内网 16-27MB/s，慢 15 倍）。
-        // buildInternalMediaUrl 只改写本站域名，外站 URL 原样返回，安全。
-        const url = buildInternalMediaUrl(remoteUrl) || remoteUrl;
-        const client = url.startsWith('https') ? require('https') : require('http');
-        const { PassThrough } = require('stream');
-        return await new Promise((resolve) => {
-          const req = client.get(url, (response) => {
-            // 响应已到达 → 撤掉空闲超时。zip 是边拉边发的流：客户端下载慢时背压会把本 socket
-            // 按住长时间静止，这是正常现象不是故障；不撤的话 20s 空闲即被 destroy，
-            // 表现为下载中途 ERR_INCOMPLETE_CHUNKED_ENCODING（用户实际踩到的 bug）。
-            // 连接/首字节阶段的 20s 超时仍然保留（下方 setTimeout 只在响应前生效）。
-            req.setTimeout(0);
-            activeRequests.delete(req);
-            activeStreams.add(response);
-            response.once('close', () => activeStreams.delete(response));
-            if (clientClosed) { response.destroy(); resolve(false); return; }
-            // ⚠️ 响应已到 → 立刻撤掉空闲超时。zip 是边拉边发的流：客户端慢(公网隧道 ~0.7MB/s)时，
-            // archiver 的背压会把源 socket 按住不动几十秒——那是正常背压，不是故障。
-            // 留着 20s 空闲超时会把正常下载腰斩，客户端看到 ERR_INCOMPLETE_CHUNKED_ENCODING。
-            // 连接/首字节阶段的超时仍由下面那次 setTimeout 负责；客户端断开由 res.on('close') 兜底。
-            try { req.setTimeout(0); if (req.socket) req.socket.setTimeout(0); } catch (e) { /* ignore */ }
-            if (response.statusCode >= 200 && response.statusCode < 300) {
-              const contentLength = Number(response.headers['content-length'] || 0);
-              if (Number.isFinite(contentLength) && contentLength > maxBytes) {
-                console.warn('[photos.zip] remote file too large, skip:', remoteUrl, contentLength);
-                response.destroy();
-                resolve(false);
-                return;
-              }
-              const passthrough = new PassThrough();
-              activeStreams.add(passthrough);
-              passthrough.once('close', () => activeStreams.delete(passthrough));
-              passthrough.once('end', () => activeStreams.delete(passthrough));
-              passthrough.on('error', (err) => {
-                if (clientClosed) return;
-                console.error('[photos.zip] archive source failed:', err.message);
-                res.destroy();
-              });
-              let received = 0;
-              response.on('data', (chunk) => {
-                received += chunk.length;
-                if (received > maxBytes) {
-                  console.warn('[photos.zip] remote stream exceeded max bytes, abort:', remoteUrl);
-                  response.destroy(new Error('REMOTE_FILE_TOO_LARGE'));
-                  passthrough.destroy(new Error('REMOTE_FILE_TOO_LARGE'));
-                }
-              });
-              response.on('error', (err) => {
-                console.error('[photos.zip] remote response error:', remoteUrl, err && err.message ? err.message : err);
-                // 不销毁的话 passthrough 永不 end，archiver 会无限等待、整个 zip 挂死
-                passthrough.destroy(err);
-              });
-              response.pipe(passthrough);
-              archive.append(passthrough, { name: nameInZip, store: true });
-              addedFileCount += 1;
-              resolve(true);
-              return;
-            }
-            console.warn('[photos.zip] remote file not available, skip:', remoteUrl, response.statusCode);
-            response.resume();
-            resolve(false);
-          });
-          activeRequests.add(req);
-          req.setTimeout(ZIP_REMOTE_TIMEOUT_MS, () => {
-            req.destroy(new Error('REMOTE_DOWNLOAD_TIMEOUT'));
-          });
-          req.on('error', (err) => {
-            activeRequests.delete(req);
-            console.error('[photos.zip] remote download error:', remoteUrl, err && err.message ? err.message : err);
-            resolve(false);
-          });
-        });
-      } catch (e) {
-        console.error('[photos.zip] append remote file failed:', e && e.message ? e.message : e);
-        return false;
-      }
-    };
-
-    const streamToLimitedBuffer = async (stream, maxBytes) => {
-      const chunks = [];
-      let received = 0;
-      for await (const chunk of stream) {
-        received += chunk.length;
-        if (received > maxBytes) {
-          if (typeof stream.destroy === 'function') stream.destroy();
-          throw new Error('REMOTE_FILE_TOO_LARGE');
-        }
-        chunks.push(Buffer.from(chunk));
-      }
-      return Buffer.concat(chunks, received);
-    };
-
-    const fetchRemoteFileBuffer = async (remoteUrl) => {
-      if (cosStorage.isConfigured && cosStorage.isConfigured()) {
-        const objectKey = cosStorage.keyFromUrlOrPath(remoteUrl);
-        if (objectKey) {
-          try {
-            const object = await cosStorage.getObject(objectKey);
-            const contentLength = Number(object && object.ContentLength);
-            if (Number.isFinite(contentLength) && contentLength > ZIP_MAX_RENDER_SOURCE_BYTES) {
-              if (object.Body && typeof object.Body.destroy === 'function') object.Body.destroy();
-              return null;
-            }
-            if (object.Body) return await streamToLimitedBuffer(object.Body, ZIP_MAX_RENDER_SOURCE_BYTES);
-          } catch (e) {
-            console.warn('[photos.zip] direct storage render read failed, fallback to media proxy:', objectKey, e.message);
-          }
-        }
-      }
-      const response = await fetch(buildInternalMediaUrl(remoteUrl), { timeout: ZIP_REMOTE_TIMEOUT_MS });
-      if (!response || !response.ok) {
-        console.warn('[photos.zip] remote file not available for render:', remoteUrl, response && response.status);
-        return null;
-      }
-      const contentLength = Number(response.headers && response.headers.get ? response.headers.get('content-length') : 0);
-      if (Number.isFinite(contentLength) && contentLength > ZIP_MAX_RENDER_SOURCE_BYTES) {
-        console.warn('[photos.zip] remote file too large for render:', remoteUrl, contentLength);
-        return null;
-      }
-      const buffer = await response.buffer();
-      if (buffer.length > ZIP_MAX_RENDER_SOURCE_BYTES) {
-        console.warn('[photos.zip] remote rendered source exceeded max bytes:', remoteUrl, buffer.length);
-        return null;
-      }
-      return buffer;
-    };
-
-    const appendAdjustedBufferToArchive = async (sourceBuffer, adjustments, nameInZip) => {
-      try {
-        if (clientClosed || !sourceBuffer || !hasMeaningfulPhotoAdjustments(adjustments)) return false;
-        const rendered = await renderAdjustedPhotoBuffer(sourceBuffer, adjustments);
-        archive.append(rendered, { name: nameInZip, store: true });
-        addedFileCount += 1;
-        return true;
-      } catch (e) {
-        console.error('[photos.zip] render adjusted photo failed:', e && e.message ? e.message : e);
-        return false;
-      }
-    };
-
-    // All selected media live together under one archive directory.
-    for (const r of rows) {
-      if (clientClosed) break;
-      try {
-        if (!r.url) continue;
-        const rawPath = String(r.url).trim();
-        if (!rawPath) continue;
-
-        const projId = r.projectId || 0;
-        const rawProjName = projMap[projId] || `project-${projId}`;
-        const rawSecName = r.sectionId ? (sectionMap[r.sectionId] || '') : '';
-        const baked = getBakedEdit(r);
-        if (baked) {
-          const name = `${zipFolder}/${mediaFilename({ ...r, url: baked.url, projectName: rawProjName, sectionName: rawSecName })}`;
-          if (!await appendStorageObjectToArchive(baked.url, name, ZIP_MAX_REMOTE_BYTES)) throw new Error('Edited photo unavailable');
-          continue;
-        }
-        const originalNameInZip = `${zipFolder}/${mediaFilename({ ...r, projectName: rawProjName, sectionName: rawSecName })}`;
-        const maxBytes = r.type === 'video' ? 100 * 1024 ** 3 : ZIP_MAX_REMOTE_BYTES;
-        const adjustments = parsePhotoAdjustments(r.adjustments);
-        const shouldRenderAdjusted = r.type !== 'video' && hasMeaningfulPhotoAdjustments(adjustments);
-        const nameInZip = shouldRenderAdjusted ? originalNameInZip.replace(/\.[^/.]+$/, '.jpg') : originalNameInZip;
-
-        // 如果是远程 URL（例如 COS 上的图片），通过 HTTP(S) 下载并把响应流追加到 zip
-        if (/^https?:\/\//i.test(rawPath)) {
-          if (shouldRenderAdjusted) {
-            const sourceBuffer = await fetchRemoteFileBuffer(rawPath);
-            if (sourceBuffer && await appendAdjustedBufferToArchive(sourceBuffer, adjustments, nameInZip)) continue;
-          }
-          if (!await appendStorageObjectToArchive(rawPath, originalNameInZip, maxBytes)) {
-            await appendRemoteFileToArchive(rawPath, originalNameInZip, maxBytes);
-          }
+    // Finish only after every selected entry is queued. A saved edit must export its rendered pixels.
+    try {
+      for (const row of rows) {
+        if (clientClosed) break;
+        const baked = getBakedEdit(row);
+        const source = String(baked?.url || row.url || '').trim();
+        if (!source) throw new Error('ZIP_ENTRY_MISSING');
+        const name = zipFolder + '/' + row.name;
+        const adjustments = parsePhotoAdjustments(row.adjustments);
+        const render = !baked && row.type !== 'video' && hasMeaningfulPhotoAdjustments(adjustments);
+        const maxBytes = render ? ZIP_MAX_RENDER_SOURCE_BYTES : row.type === 'video' ? 100 * 1024 ** 3 : ZIP_MAX_REMOTE_BYTES;
+        const input = await openZipMedia(source, { maxBytes, signal: archiveController.signal });
+        if (render) {
+          const rendered = await renderAdjustedPhotoBuffer(await bufferStream(input), adjustments);
+          if (clientClosed) break;
+          if (!rendered?.length) throw new Error('ZIP_RENDER_FAILED');
+          archive.append(rendered, { name: name.replace(/\.[^/.]+$/, '.jpg'), store: true });
         } else {
-          // 本地文件处理（保留原有行为）
-          let rel = rawPath.replace(/^\/?uploads[\\\/]/i, '');
-          rel = rel.split('/').join(path.sep);
-          const abs = path.join(uploadRoot, rel);
-          if (!fs.existsSync(abs)) {
-            // local miss -> fallback to remote original URL
-            const fallbackRemoteUrl = buildUploadUrl(rawPath);
-            if (/^https?:\/\//i.test(String(fallbackRemoteUrl || ''))) {
-              if (shouldRenderAdjusted) {
-                const sourceBuffer = await fetchRemoteFileBuffer(fallbackRemoteUrl);
-                if (sourceBuffer && await appendAdjustedBufferToArchive(sourceBuffer, adjustments, nameInZip)) continue;
-              }
-              if (!await appendStorageObjectToArchive(rawPath, originalNameInZip, maxBytes)) {
-                await appendRemoteFileToArchive(fallbackRemoteUrl, originalNameInZip, maxBytes);
-              }
-              continue;
-            }
-            console.warn('[photos.zip] file not found and no remote fallback URL:', rawPath);
-            continue;
-          }
-
-          if (shouldRenderAdjusted) {
-            const stat = await fs.promises.stat(abs).catch(() => null);
-            if (stat && stat.size <= ZIP_MAX_RENDER_SOURCE_BYTES) {
-              const sourceBuffer = await fs.promises.readFile(abs);
-              if (await appendAdjustedBufferToArchive(sourceBuffer, adjustments, nameInZip)) continue;
-            }
-          }
-          archive.file(abs, { name: originalNameInZip, store: true });
-          addedFileCount += 1;
+          archive.append(input, { name, store: true });
+          await finishedStream(input, { cleanup: true });
         }
-      } catch (e) {
-        console.error('add file to zip error:', e && e.message ? e.message : e);
       }
-    }
-
-    if (addedFileCount === 0) {
-      console.warn('[photos.zip] no files were added to archive, check photo urls and upload config');
-    }
-
-    // finalize
-    if (!clientClosed) archive.finalize();
+      if (!clientClosed) await archive.finalize();
+    } catch { failArchive(); }
   } catch (err) {
     if (sendWorkspaceError(res, err)) return;
+    if ([400, 404, 409, 413, 422].includes(err.status)) return res.status(err.status).json({ error: err.message });
     console.error('POST /api/photos/zip error:', err);
     res.status(500).json({ error: 'Internal server error' });
   }
@@ -2097,7 +1563,10 @@ router.get('/:id', requirePermission('photos.view'), async (req, res) => {
         p.title,
         p.original_filename AS originalFilename,
         p.description,
+        p.description_source AS descriptionSource,
+        p.tags_source AS tagsSource,
         p.detailed_description AS detailedDescription,
+        p.ocr_text AS ocrText,
         p.source_attribution AS sourceAttribution,
         p.adjustments,
         p.tags,
@@ -2139,15 +1608,18 @@ router.get('/:id', requirePermission('photos.view'), async (req, res) => {
       return buildMediaUrl(raw, { userId: req.user && req.user.id, photoId: p.id });
     }
 
-    let parsedTags = null;
-    try { parsedTags = p.tags ? JSON.parse(p.tags) : null; } catch (e) { parsedTags = null; }
-
     let sourceAttribution = null;
     try { sourceAttribution = typeof p.sourceAttribution === 'string' ? JSON.parse(p.sourceAttribution) : (p.sourceAttribution || null); }
     catch (_) { sourceAttribution = null; }
     if (sourceAttribution?.type === 'external_import' && sourceAttribution.sourceAlbumUrl) {
       try {
         await requireProjectAccess(req, p.projectId, 'metadata');
+        if (Object.hasOwn(sourceAttribution, 'sourceUnitId')) {
+          if (!sourceAttribution.sourceProjectId) throw new Error('SOURCE_ALBUM_UNKNOWN');
+          if (Number(sourceAttribution.sourceProjectId) !== Number(p.projectId)) {
+            await requireProjectAccess(req, sourceAttribution.sourceProjectId, 'metadata');
+          }
+        }
         if (!await hasPermissionForUserId(req.user.id, 'projects.update')) throw new Error('NOT_EDITOR');
       }
       catch (_) {
@@ -2176,19 +1648,22 @@ router.get('/:id', requirePermission('photos.view'), async (req, res) => {
       title: p.title,
       originalFilename: p.originalFilename || null,
       description: p.description || null,
+      descriptionSource: p.descriptionSource || null,
+      tagsSource: p.tagsSource || null,
       detailedDescription: p.detailedDescription || null,
+      ocrText: p.ocrText || null,
       personObservationsEnabled: process.env.PHOTO_PERSON_OBSERVATIONS_ENABLED === '1',
       sourceAttribution,
       adjustments: parsePhotoAdjustments(p.adjustments, p.id),
       editRevision: editRevision(p),
-      tags: parsedTags,
+      tags: photosDao.readPhotoTags(p.tags),
       aiStatus: p.aiStatus || null,
       aiScore: p.aiScore !== undefined && p.aiScore !== null ? p.aiScore : null,
-      aiQuality: (() => { try { return typeof p.aiQuality === 'string' ? JSON.parse(p.aiQuality) : (p.aiQuality || null); } catch (e) { return null; } })(),
+      aiQuality: readAnalysisJson(p.aiQuality),
       aiError: p.aiError || null,
       aiStartedAt: p.aiStartedAt || null,
       aiFinishedAt: p.aiFinishedAt || null,
-      videoAnalysis: (() => { try { return typeof p.videoAnalysis === 'string' ? JSON.parse(p.videoAnalysis) : (p.videoAnalysis || null); } catch (e) { return null; } })(),
+      videoAnalysis: readAnalysisJson(p.videoAnalysis),
       type: p.type,
       photographerId: p.photographerId || null,
       photographerName: p.photographerName || null,
@@ -2219,30 +1694,22 @@ router.patch('/:id', requirePermission('photos.edit'), async (req, res) => {
 
     if (typeof description !== 'undefined') {
       updates.push('description = ?');
+      updates.push("description_source = 'editor'");
       params.push(description === null ? null : String(description));
     }
 
     if (typeof tags !== 'undefined') {
-      let tagsVal = null;
-      if (tags === null) {
-        tagsVal = null;
-      } else if (Array.isArray(tags)) {
-        tagsVal = JSON.stringify(tags);
-      } else if (typeof tags === 'string') {
-        // try parse JSON string like '["a","b"]' or comma separated 'a,b'
-        try {
-          const parsed = JSON.parse(tags);
-          if (Array.isArray(parsed)) tagsVal = JSON.stringify(parsed);
-          else tagsVal = JSON.stringify([String(tags)]);
-        } catch (e) {
-          // fallback: comma separated
-          const arr = String(tags).split(',').map(s => s.trim()).filter(Boolean);
-          tagsVal = arr.length ? JSON.stringify(arr) : JSON.stringify([]);
-        }
+      if (tags !== null && !Array.isArray(tags) && typeof tags !== 'string') {
+        return res.status(400).json({ error: 'tags must be a list, string or null' });
       }
+      const values = typeof tags === 'string' ? photosDao.readPhotoTags(tags) ?? (tags.trim() ? [tags] : []) : tags;
+      updates.push('tags = ?', "tags_source = 'editor'");
+      params.push(values === null ? null : JSON.stringify(values));
+    }
 
-      updates.push('tags = ?');
-      params.push(tagsVal);
+    const recommend = req.body?.recommend;
+    if (recommend !== undefined && (recommend !== true || tags !== undefined)) {
+      return res.status(400).json({ error: 'recommend must be true and used without tags' });
     }
 
     if (typeof adjustments !== 'undefined') {
@@ -2258,11 +1725,11 @@ router.patch('/:id', requirePermission('photos.edit'), async (req, res) => {
       params.push(JSON.stringify(prepared.saved));
     }
 
-    if (updates.length === 0) return res.status(400).json({ error: 'nothing to update' });
+    if (!recommend && updates.length === 0) return res.status(400).json({ error: 'nothing to update' });
 
     // enforce organization scoping: ensure photo belongs to user's organization
     const orgId = req.user && (req.user.organization_id !== undefined && req.user.organization_id !== null) ? parseInt(req.user.organization_id, 10) : null;
-    let ownershipSql = 'SELECT id, url, adjustments FROM photos WHERE id = ?';
+    let ownershipSql = 'SELECT id, url, adjustments, tags FROM photos WHERE id = ?';
     const ownershipParams = [id];
     if (orgId === null) {
       ownershipSql += ' AND organization_id IS NULL';
@@ -2270,8 +1737,6 @@ router.patch('/:id', requirePermission('photos.edit'), async (req, res) => {
       ownershipSql += ' AND organization_id = ?';
       ownershipParams.push(orgId);
     }
-    params.push(id);
-    const sql = `UPDATE photos SET ${updates.join(', ')} WHERE id = ?`;
     const conn = await pool.getConnection();
     try {
       await conn.beginTransaction();
@@ -2281,7 +1746,15 @@ router.patch('/:id', requirePermission('photos.edit'), async (req, res) => {
       }
       await requirePhotoAccess(req, id, 'metadata', conn);
       prepared?.assertCurrent(ownRows[0]);
-      await photosDao.updateDynamic(conn, { sql, params });
+      if (recommend) {
+        const stored = ownRows[0].tags;
+        const current = photosDao.readPhotoTags(stored) ?? (stored == null ? [] : [stored]);
+        updates.push('tags = ?', "tags_source = 'editor'");
+        params.push(JSON.stringify(current.includes('推荐') ? current : [...current, '推荐']));
+      }
+      await photosDao.updateDynamic(conn, {
+        sql: `UPDATE photos SET ${updates.join(', ')} WHERE id = ?`, params: [...params, id],
+      });
       await conn.commit();
       committed = true;
     } catch (error) {
@@ -2295,10 +1768,6 @@ router.patch('/:id', requirePermission('photos.edit'), async (req, res) => {
     if (!rows || rows.length === 0) return res.status(404).json({ error: 'photo not found' });
 
     const p = rows[0];
-    // ensure tags is parsed for response
-    let parsedTags = null;
-    try { parsedTags = p.tags ? JSON.parse(p.tags) : null; } catch (e) { parsedTags = null; }
-
     res.json({
       id: p.id,
       projectId: p.projectId || null,
@@ -2313,9 +1782,11 @@ router.patch('/:id', requirePermission('photos.edit'), async (req, res) => {
       title: p.title,
       originalFilename: p.originalFilename || null,
       description: p.description,
+      descriptionSource: p.descriptionSource || null,
+      tagsSource: p.tagsSource || null,
       adjustments: parsePhotoAdjustments(p.adjustments, p.id),
       editRevision: editRevision(p),
-      tags: parsedTags,
+      tags: photosDao.readPhotoTags(p.tags),
       aiStatus: p.aiStatus || null,
       aiError: p.aiError || null,
       aiStartedAt: p.aiStartedAt || null,

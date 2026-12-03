@@ -1,6 +1,8 @@
 const assert = require('node:assert/strict');
 const { test } = require('node:test');
 const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
 const vm = require('node:vm');
 const { createRequire } = require('node:module');
 const express = require('express');
@@ -57,8 +59,8 @@ function fixture({ role = 'editor', collegeAdmin = false, authenticated = true, 
   const globals = { router, pool, requirePermission: permissions.requirePermission,
     resolveWorkspace: access.resolveWorkspace, requireProjectAccess: access.requireProjectAccess,
     sendWorkspaceError: access.sendWorkspaceError, populateReqUserFromAuthIfPresent: async () => {},
-    assertNoActiveCopySource: async () => {}, skipLocalFileCheck: true,
-    cosStorage: { async deleteObjectsForPhotoRows() { state.storageCalls++; return {}; } }, console,
+    assertNoActiveCopySource: async () => {},
+    cleanupPhotoFiles: async () => { state.storageCalls++; return {}; }, console,
     photosDao: require('../lib/queries/photos'), projectsDao: require('../lib/queries/projects') };
   vm.runInNewContext(source.slice(source.indexOf("router.param('id'"), source.indexOf('// 小工具：安全解析 meta JSON')), globals);
   vm.runInNewContext(source.slice(source.indexOf("router.delete('/:id',"), source.indexOf('module.exports = router;')), globals);
@@ -119,4 +121,60 @@ test('album scope is checked again inside the deletion transaction after locking
 test('anonymous users cannot delete albums', async () => {
   const f = fixture({ authenticated: false, role: 'manager' });
   assert.equal((await remove(f, 9)).status, 401); assert.deepEqual(f.state.deleted, []);
+});
+
+test('photo and album cleanup remove each stored local file once across historical path formats', async t => {
+  const { cleanupPhotoFiles } = require('../lib/photo_files');
+  const root = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'mamage-album-cleanup-'));
+  t.after(() => fs.promises.rm(root, { recursive: true, force: true }));
+  const files = ['event.jpg', 'thumb.jpg', 'missing.jpg'].map(name => path.join(root, name));
+  await Promise.all(files.slice(0, 2).map(file => fs.promises.writeFile(file, 'fixture')));
+  const rows = [
+    { url: '/uploads/event.jpg', thumbUrl: 'uploads/event.jpg' },
+    { url: 'event.jpg', thumb_url: 'uploads/thumb.jpg' },
+    { url: 'https://media.example.org/remote.jpg', thumbUrl: '/uploads/missing.jpg' },
+  ];
+  let storageCalls = 0;
+  const objects = { async deleteObjectsForPhotoRows(input) {
+    assert.equal(input, rows);
+    storageCalls++;
+    return { deleted: ['remote.jpg'], errors: [] };
+  } };
+  const result = await cleanupPhotoFiles(rows, { root, objects, local: true });
+  assert.equal(storageCalls, 1);
+  assert.deepEqual(result, { storageDeleted: ['remote.jpg'], storageErrors: [], deletedFiles: files.slice(0, 2), notFoundFiles: files.slice(2) });
+  assert.deepEqual(await fs.promises.readdir(root), []);
+});
+
+test('cleanup can report a storage outage after the database has committed', async () => {
+  const { cleanupPhotoFiles } = require('../lib/photo_files');
+  const objects = { async deleteObjectsForPhotoRows() { throw Object.assign(new Error('fixture'), { code: 'ServiceUnavailable' }); } };
+  const result = await cleanupPhotoFiles([], { objects, local: false });
+  assert.deepEqual(result, { storageDeleted: [], storageErrors: [{ code: 'ServiceUnavailable' }], deletedFiles: [], notFoundFiles: [] });
+});
+
+test('bulk object cleanup reports individual acknowledgements, errors and missing receipts', async () => {
+  let response;
+  class StorageClient {
+    async send(command) {
+      assert.deepEqual(command.input.Delete.Objects.map(item => item.Key).join(','), 'uploads/a,uploads/b');
+      assert.equal(command.input.Delete.Quiet, false);
+      return response;
+    }
+  }
+  const storage = load(require.resolve('../lib/cos_storage'), {
+    '../config/keys': { COS_SECRET_ID: 'fixture', COS_SECRET_KEY: 'fixture', COS_BUCKET: 'fixture', COS_REGION: 'ap-test-1' },
+    '@aws-sdk/client-s3': { ...require('@aws-sdk/client-s3'), S3Client: StorageClient },
+  });
+  const names = ['uploads/a', 'uploads/b'];
+  for (const count of [0, 1, 2]) {
+    response = { Deleted: names.slice(0, count).map(Key => ({ Key })), Errors: names.slice(count).map(Key => ({ Key, Code: 'InternalError' })) };
+    const result = await storage.deleteObjects(names);
+    assert.deepEqual(Array.from(result.deleted), names.slice(0, count));
+    assert.deepEqual(Array.from(result.errors, item => item.Key), names.slice(count));
+  }
+  response = { Deleted: [{ Key: names[0] }] };
+  const partial = await storage.deleteObjects(names);
+  assert.deepEqual(Array.from(partial.deleted), names.slice(0, 1));
+  assert.deepEqual(Array.from(partial.errors, item => [item.Key, item.Code]), [[names[1], 'MissingDeleteResult']]);
 });

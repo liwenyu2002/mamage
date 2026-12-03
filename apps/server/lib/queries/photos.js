@@ -1,12 +1,16 @@
+const { IMAGE_EXTENSION_PATTERN, VIDEO_EXTENSION_PATTERN } = require('../editor_shared/mediaKind.mjs');
+const { readPhotoTags } = require('../photo_tags');
 // 照片相关 SQL 的 dao 层。
 // 约定：只放 SQL 与返回值整形，不做权限判断、不拼业务错误码——那些留在 routes/ 里。
 // 新写的查询请优先加到这里，routes 负责编排。
+const { parseRecordId } = require('../record_id');
 
-/** 按 token 里的用户 id 取鉴权所需字段 */
-async function findAuthUser(db, userId) {
-  const [rows] = await db.query('SELECT id, organization_id, role FROM users WHERE id = ? LIMIT 1', [userId]);
-  return rows && rows.length ? rows[0] : null;
-}
+// Some older uploads have only a playback URL or the original video's extension.
+const VIDEO_MEDIA_SQL = `(p.type = 'video' OR p.type LIKE 'video/%' OR p.type LIKE 'video-%' OR (NULLIF(TRIM(p.playback_url), '') IS NOT NULL
+    AND TRIM(p.playback_url) NOT LIKE 'data:image/%'
+    AND LOWER(SUBSTRING_INDEX(SUBSTRING_INDEX(TRIM(p.playback_url), '?', 1), '#', 1)) NOT REGEXP '${IMAGE_EXTENSION_PATTERN}')
+  OR LOWER(SUBSTRING_INDEX(SUBSTRING_INDEX(p.url, '?', 1), '#', 1)) REGEXP '${VIDEO_EXTENSION_PATTERN}')`;
+
 
 /** 取照片原始文件行（同组织范围）；photoId 为空或跨组织时返回 null */
 async function findScopedPhotoSource(db, id, orgId) {
@@ -33,34 +37,28 @@ async function lockProjectPhotoIds(conn, projectId) {
   return rows && rows.length ? rows[0] : null;
 }
 
+function parseProjectPhotoIds(value) {
+  if (Buffer.isBuffer(value)) value = value.toString('utf8');
+  if (typeof value === 'string') {
+    let decoded;
+    try { decoded = JSON.parse(value); } catch { /* Older albums used comma-separated IDs. */ }
+    value = Array.isArray(decoded) ? decoded : value.split(',');
+  }
+  const entries = Array.isArray(value) ? value : [value];
+  return entries.map(id => parseRecordId(typeof id === 'string' ? id.trim() : id)).filter(Boolean);
+}
+
 /** 回写相册的 photo_ids（空数组写 NULL） */
 async function updateProjectPhotoIds(conn, projectId, photoIds) {
   const payload = Array.isArray(photoIds) && photoIds.length ? JSON.stringify(photoIds) : null;
   await conn.query('UPDATE projects SET photo_ids = ? WHERE id = ?', [payload, projectId]);
 }
 
-/** 批量取相册名（下载名拼接用） */
-async function findProjectNames(db, projectIds) {
-  if (!Array.isArray(projectIds) || !projectIds.length) return [];
-  const [rows] = await db.query('SELECT id, name FROM projects WHERE id IN (?)', [projectIds]);
-  return rows || [];
-}
-
-/** 批量取时间线环节名 */
-async function findTimelineSectionNames(db, sectionIds) {
-  if (!Array.isArray(sectionIds) || !sectionIds.length) return [];
-  const [rows] = await db.query('SELECT id, name FROM project_timeline_sections WHERE id IN (?)', [sectionIds]);
-  return rows || [];
-}
-
 module.exports = {
-  findAuthUser,
-  findScopedPhotoSource,
+  VIDEO_MEDIA_SQL, findScopedPhotoSource,
   deletePhotosByIds,
   lockProjectPhotoIds,
-  updateProjectPhotoIds,
-  findProjectNames,
-  findTimelineSectionNames,
+  parseProjectPhotoIds, updateProjectPhotoIds,
 };
 
 // ---- 动态条件查询（sql/params 由路由拼接，dao 只执行与整形）----
@@ -135,6 +133,7 @@ async function findPhotoDetail(db, photoId) {
             pts.name AS timelineSectionName, pts.section_time AS timelineSectionTime,
             p.url, p.thumb_url AS thumbUrl, p.public_download_url AS publicDownloadUrl, p.playback_url AS playbackUrl,
             p.title, p.original_filename AS originalFilename, p.description, p.adjustments, p.tags,
+            p.description_source AS descriptionSource, p.tags_source AS tagsSource,
             ai_status AS aiStatus, ai_error AS aiError, ai_started_at AS aiStartedAt, ai_finished_at AS aiFinishedAt
        FROM photos p
        LEFT JOIN project_timeline_sections pts ON p.timeline_section_id = pts.id
@@ -147,31 +146,11 @@ module.exports.findSectionWithProjectScope = findSectionWithProjectScope;
 module.exports.lockOwnershipRow = lockOwnershipRow;
 module.exports.findPhotoDetail = findPhotoDetail;
 
-/** 分享码 -> 可下载范围（公开打包用） */
-async function findShareLinkForZip(db, code) {
-  const [rows] = await db.query(
-    'SELECT id, code, share_type, project_id, organization_id, unit_id, sync_mode, folder_share_id, expires_at, revoked_at FROM share_links WHERE code = ? LIMIT 1',
-    [code]);
-  return rows && rows.length ? rows[0] : null;
-}
-
-async function listIdsByDynamicScope(db, { sql, params }) {
-  const [rows] = await db.query(sql, params);
-  return rows || [];
-}
-
-async function listProjectPhotoIdsForZip(db, { projectId, orgId }) {
-  const [rows] = await db.query(
-    `SELECT id FROM photos WHERE project_id = ?${orgId === null ? ' AND organization_id IS NULL' : ' AND organization_id = ?'}`,
-    orgId === null ? [projectId] : [projectId, orgId]);
-  return rows || [];
-}
+// The photo detail API historically returns null for missing tag metadata.
+module.exports.readPhotoTags = value => readPhotoTags(value, null);
 
 async function updateDynamic(conn, { sql, params }) {
   await conn.query(sql, params);
 }
 
-module.exports.findShareLinkForZip = findShareLinkForZip;
-module.exports.listIdsByDynamicScope = listIdsByDynamicScope;
-module.exports.listProjectPhotoIdsForZip = listProjectPhotoIdsForZip;
 module.exports.updateDynamic = updateDynamic;

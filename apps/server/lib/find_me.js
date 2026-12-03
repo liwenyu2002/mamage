@@ -4,6 +4,7 @@ const axios = require('axios');
 const sharp = require('sharp');
 const { pool } = require('../db');
 const { buildMediaUrl } = require('./media_access');
+const { publicPhotoSelection } = require('./queries/share_links');
 const { loadFeedbackMemory, normalize, cosine, attachFeedbackReferences } = require('./face_feedback');
 const { sameEmbeddingSpace, matchMargin, buildIdentityProfiles, scoreIdentityProfile,
   classifyIdentityMatch } = require('./face_matching');
@@ -81,7 +82,7 @@ async function detectSelfieFaces(buffer) {
 /**
  * 核心：单人照校验 + 范围内匹配。
  * @param {Buffer} fileBuffer 上传原图
- * @param {{photoIds?: number[]|Set<number>, projectId?: number, orgId?: number|null}} scope 二选一
+ * @param {object} scope 已授权的相册、照片编号集合或公开分享，可进一步限定部门与上传人。
  * @returns {{matches: [{photoId,url,thumbUrl,title,sim}], scannedFaces, threshold}}
  */
 async function findMe(fileBuffer, scope) {
@@ -96,39 +97,35 @@ async function findMe(fileBuffer, scope) {
   if (!query) throw new FindMeError(422, 'NO_EMBEDDING');
   const space = { modelName: detected.modelName, modelVersion: detected.modelVersion };
 
-  // 取范围内候选脸（带 person_id：两段式识别要用）
-  let rows;
-  if (scope && scope.projectId) {
-    const params = [Number(scope.projectId)];
-    let sql = `SELECT f.photo_id AS photoId, f.person_id AS personId, f.normalized_embedding AS ne, f.embedding AS e,
-                      f.model_name AS modelName, f.model_version AS modelVersion, f.status,
-                      p.url, p.thumb_url AS thumbUrl, p.public_download_url AS publicDownloadUrl,
-                      p.playback_url AS playbackUrl, p.type, p.title
-               FROM photo_faces f JOIN photos p ON p.id = f.photo_id
-               WHERE p.project_id = ?`;
-    if (scope.orgId !== undefined && scope.orgId !== null) { sql += ' AND f.organization_id = ?'; params.push(Number(scope.orgId)); }
-    if (scope.unitId !== undefined && scope.unitId !== null) { sql += ' AND p.unit_id = ?'; params.push(Number(scope.unitId)); }
-    if (scope.photographerId != null) { sql += ' AND p.photographer_id = ?'; params.push(scope.photographerId); }
-    sql += ` AND f.model_name = ? AND f.model_version <=> ? AND ${usableFaceSql('f')}`;
-    params.push(space.modelName, space.modelVersion);
-    sql += ' ORDER BY f.updated_at DESC, f.id DESC';
-    [rows] = await pool.query(sql, params);
-  } else if (scope && scope.photoIds) {
+  let from = 'photos p', where, params;
+  if (scope?.share) {
+    const selected = publicPhotoSelection(scope.share, { projectId: scope.projectId });
+    from = selected.from;
+    where = selected.where + ` AND EXISTS (SELECT 1 FROM share_links live WHERE live.id = ?
+      AND live.revoked_at IS NULL AND (live.expires_at IS NULL OR live.expires_at > NOW())
+      AND live.sync_mode <=> ?)`;
+    params = [...selected.params, scope.share.id, scope.share.sync_mode];
+  } else if (scope?.projectId) {
+    where = 'p.project_id = ?';
+    params = [Number(scope.projectId)];
+    if (scope.unitId != null) { where += ' AND p.unit_id = ?'; params.push(scope.unitId); }
+    if (scope.photographerId != null) { where += ' AND p.photographer_id = ?'; params.push(scope.photographerId); }
+  } else if (scope?.photoIds) {
     const ids = Array.from(scope.photoIds).map(Number).filter(Boolean);
     if (!ids.length) throw new FindMeError(404, 'EMPTY_SCOPE');
-    [rows] = await pool.query(
-      `SELECT f.photo_id AS photoId, f.person_id AS personId, f.normalized_embedding AS ne, f.embedding AS e,
-              f.model_name AS modelName, f.model_version AS modelVersion, f.status,
-              p.url, p.thumb_url AS thumbUrl, p.public_download_url AS publicDownloadUrl,
-              p.playback_url AS playbackUrl, p.type, p.title
-       FROM photo_faces f JOIN photos p ON p.id = f.photo_id
-       WHERE f.photo_id IN (?) AND f.model_name = ? AND f.model_version <=> ?
-         AND ${usableFaceSql('f')}
-       ORDER BY f.updated_at DESC, f.id DESC`, [ids, space.modelName, space.modelVersion]
-    );
+    where = 'p.id IN (?)';
+    params = [ids];
   } else {
     throw new FindMeError(400, 'SCOPE_REQUIRED');
   }
+  if (scope.orgId != null) { where += ' AND f.organization_id = ?'; params.push(scope.orgId); }
+  const [rows] = await pool.query(`SELECT f.photo_id AS photoId, f.person_id AS personId, f.normalized_embedding AS ne,
+    f.embedding AS e, f.model_name AS modelName, f.model_version AS modelVersion, f.status,
+    p.url, p.thumb_url AS thumbUrl, p.public_download_url AS publicDownloadUrl,
+    p.playback_url AS playbackUrl, p.type, p.title
+    FROM ${from} JOIN photo_faces f ON f.photo_id = p.id
+    WHERE ${where} AND f.model_name = ? AND f.model_version <=> ? AND ${usableFaceSql('f')}
+    ORDER BY f.updated_at DESC, f.id DESC`, [...params, space.modelName, space.modelVersion]);
 
   // Identity evidence and photo retrieval are separate: a cluster match cannot bypass per-face checks.
   const scored = [];
@@ -183,7 +180,9 @@ async function findMe(fileBuffer, scope) {
   });
 
   let person = null;
-  if (topPerson) {
+  if (topPerson && scope.includePersonName === false) {
+    person = { matched: true, bestSim: Number(topPerson.best.toFixed(4)) };
+  } else if (topPerson) {
     const [[p]] = await pool.query('SELECT id, name FROM face_persons WHERE id = ? LIMIT 1', [topPerson.pid]).catch(() => [[null]]);
     person = { personId: topPerson.pid, bestSim: Number(topPerson.best.toFixed(4)), name: (p && p.name) || null };
   }

@@ -44,7 +44,6 @@ async function runStartupValidations() {
 }
 
 const express = require('express');
-const path = require('path');
 const projectsRouter = require('./routes/projects');
 const photosRouter = require('./routes/photos');
 const uploadRouter = require('./routes/upload');
@@ -160,11 +159,7 @@ app.use((req, res, next) => {
 
 // ============ /uploads 闈欐€佹枃浠讹紙浣犲師鏉ョ殑閫昏緫锛?============
 const keys = require('./config/keys');
-const uploadsAbsDir = keys.UPLOAD_ABS_DIR || path.join(__dirname, 'uploads');
-
-const staticUploadsDir = uploadsAbsDir.replace(/\\/g, '/').toLowerCase().endsWith('/uploads')
-  ? uploadsAbsDir
-  : path.join(uploadsAbsDir, 'uploads');
+const { uploadRoot: staticUploadsDir } = require('./lib/photo_files');
 
 app.use('/api/image', imageProxyRouter);
 app.use('/api/wx-img', wxImageProxyRouter);

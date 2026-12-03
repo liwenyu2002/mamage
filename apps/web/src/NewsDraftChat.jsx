@@ -1,11 +1,12 @@
 import React from 'react';
+import { createClientRequestId } from './utils/clientRequestId';
 import { Button, TextArea } from './ui';
 import { IconSparkleAI, IconClose } from './ui/icons';
 import { request } from './services/request';
 import { revisionSource, revisionPhotoReferences, applyRevision, revisionTarget, contextualRevisionTarget, requiresExactSelection, revisionContinuation, REVISION_ACTIONS } from './utils/newsRevision';
 import { contentSignature } from './utils/wechatWorkflow';
 import { floatingPosition } from './utils/newsEditorSelection';
-import { marked } from 'marked';
+import { parseNewsMarkdown } from './utils/newsMarkdown';
 import DOMPurify from 'dompurify';
 
 export const NewsRevisionEnvironment = React.createContext('api');
@@ -32,6 +33,7 @@ export default function NewsDraftChat({ article, storageKey, disabled, onApply, 
   const [position, setPosition] = React.useState({ left: 12, top: 100, width: 420 });
   const panel = React.useRef(null);
   const [error, setError] = React.useState('');
+  const [storageFailed, setStorageFailed] = React.useState(false);
   const [submitting, setSubmitting] = React.useState(false);
   const [epoch, setEpoch] = React.useState(0);
   const busy = React.useRef(false);
@@ -82,10 +84,17 @@ export default function NewsDraftChat({ article, storageKey, disabled, onApply, 
     };
   }, [open, anchor]);
   React.useEffect(() => { alive.current = true; return () => { alive.current = false; }; }, []);
-  const remember = React.useCallback(value => { if (storageKey) localStorage.setItem(storageKey, JSON.stringify({ ...value, execution })); }, [storageKey, execution]);
+  const remember = React.useCallback(value => {
+    if (!storageKey) return;
+    try {
+      localStorage.setItem(storageKey, JSON.stringify({ version: 2, execution, ...value }));
+      setStorageFailed(false);
+    } catch {
+      setStorageFailed(true);
+    }
+  }, [storageKey, execution]);
   React.useEffect(() => {
-    try { remember({ version: 2, pending, proposal, context, question }); }
-    catch { setError('本机草稿空间不足，请先备份稿件'); }
+    if (!pending) remember({ proposal, context, question });
   }, [pending, proposal, context, question, remember]);
   React.useEffect(() => {
     if (!pending || submitting) return undefined;
@@ -131,7 +140,7 @@ export default function NewsDraftChat({ article, storageKey, disabled, onApply, 
     busy.current = true; setSubmitting(true); setError('');
     try {
       // Persist before sending so a reload can recover the same idempotent request.
-      remember({ version: 2, pending: snapshot, proposal: null, context: snapshot, question: '' });
+      remember({ pending: snapshot });
       setPending(snapshot); setProposal(null); setContext(snapshot); setQuestion('');
       await request('/api/wechat-compositions/revision', { method: 'POST', data: {
         source: snapshot.source, instruction: snapshot.instruction, clientRequestId: snapshot.clientRequestId,
@@ -170,11 +179,11 @@ export default function NewsDraftChat({ article, storageKey, disabled, onApply, 
         ...(context?.instruction ? [{ role: 'user', text: context.instruction }] : []),
         ...(question ? [{ role: 'assistant', text: question }] : []),
       ].slice(-4) : [];
-      const snapshot = { base: article, working: sourceArticle, source: fullSource, instruction: instruction.trim() || (followUp ? actionLabel : ''), mode: requestMode, target, originalSelection,
+      const snapshot = { base: article, working: sourceArticle === article ? undefined : sourceArticle, source: fullSource, instruction: instruction.trim() || (followUp ? actionLabel : ''), mode: requestMode, target, originalSelection,
         highlight: followUp ? proposal.highlight : answering ? context.highlight : selection,
         anchor, label: followUp ? proposal.label : answering ? context.label : selection?.text ? `已选 ${selection.ranges?.length || 1} 段 · ${selection.text.length} 字` : '当前段落',
         conversation,
-        clientRequestId: typeof crypto.randomUUID === 'function' ? crypto.randomUUID() : `revision-${Date.now()}-${Math.random().toString(36).slice(2)}` };
+        clientRequestId: createClientRequestId() };
       setInstruction('');
       submit(snapshot);
     } catch (failure) { setError(failure.message); }
@@ -198,18 +207,19 @@ export default function NewsDraftChat({ article, storageKey, disabled, onApply, 
     {pending ? <p className="news-chat-pending" role="status"><span className="news-status-dot" />后台改稿中</p> : null}
     {question ? <p className="news-chat-question" role="status">{question}</p> : null}
     {error ? <p className="news-input-error" role="alert">{error}</p> : null}
+    {storageFailed && <p className="news-input-error" role="status">浏览器未能保存这次改稿，离开页面前请先采用或复制建议。</p>}
     {pending && error ? <Button size="small" disabled={submitting || disabled} onClick={() => submit(pending)}>重试改稿任务</Button> : null}
     {proposal && scope === 'proposal' ? <div className="news-chat-proposal">
       <div className="news-chat-proposal-preview" aria-label="修改建议">
         {(proposal.changes || [{ text: proposal.markdown }]).map((change, index) => <div key={index} className="news-chat-comparison">
           {change.original ? <div><span className="news-chat-comparison-label">原文</span><div
-            dangerouslySetInnerHTML={{ __html: DOMPurify.sanitize(marked.parse(change.original), { FORBID_TAGS: ['img'] }) }} /></div> : null}
+            dangerouslySetInnerHTML={{ __html: DOMPurify.sanitize(parseNewsMarkdown(change.original), { FORBID_TAGS: ['img'] }) }} /></div> : null}
           <div><span className="news-chat-comparison-label">建议</span><div
-            dangerouslySetInnerHTML={{ __html: DOMPurify.sanitize(marked.parse(change.text), { FORBID_TAGS: ['img'] }) }} /></div>
+            dangerouslySetInnerHTML={{ __html: DOMPurify.sanitize(parseNewsMarkdown(change.text), { FORBID_TAGS: ['img'] }) }} /></div>
         </div>)}
       </div>
       {!current ? <p role="status">正文已修改，这份建议不能覆盖当前稿件。</p> : null}
-      <div className="news-paragraph-actions"><Button size="small" type="primary" disabled={!current || disabled} onClick={() => {
+      <div className="news-chat-actions"><Button size="small" type="primary" disabled={!current || disabled} onClick={() => {
         if (!current) return;
         onApply(proposal); setProposal(null); setContext(null); setQuestion(''); setInstruction(''); setOpen(false);
       }}>采用修改</Button><Button size="small" theme="borderless" onClick={() => {

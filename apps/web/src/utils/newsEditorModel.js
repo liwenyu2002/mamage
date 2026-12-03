@@ -11,14 +11,14 @@ export const newsEditorSchema = new Schema({ nodes: {
   heading: { content: 'text*', group: 'block', defining: true, attrs: { ...attrs, depth: { default: 1 } },
     toDOM: node => [`h${node.attrs.depth}`, { class: node.attrs.depth === 1 ? 'news-edit-title' : 'news-edit-subtitle' }, 0],
     parseDOM: [1, 2, 3, 4, 5, 6].map(depth => ({ tag: `h${depth}`, attrs: { depth } })) },
-  photo: { content: 'text*', group: 'block', defining: true, isolating: true, attrs: { ...attrs, href: {}, galleryId: { default: null }, galleryColumns: { default: 1 } },
+  photo: { content: 'text*', group: 'block', defining: true, isolating: true, attrs: { ...attrs, href: {}, altText: { default: null }, galleryId: { default: null }, galleryColumns: { default: 1 } },
     toDOM: node => ['figure', { class: 'news-edit-block news-edit-photo' },
-      ['img', { src: node.attrs.href, alt: node.textContent, contenteditable: 'false', draggable: 'false', loading: 'lazy' }],
+      ['img', { src: node.attrs.href, alt: node.attrs.altText ?? node.textContent, contenteditable: 'false', draggable: 'false', loading: 'lazy' }],
       ['figcaption', { class: 'news-edit-caption', role: 'textbox', 'aria-label': '图片说明', 'aria-multiline': 'true' }, 0]] },
   text: { group: 'inline' },
 } });
 
-export function editorDocument(markdown) {
+export function editorDocument(markdown, altFor) {
   const nodes = []; let gap = '', hasBlock = false;
   const empty = count => { for (let i = 0; i < count; i++) nodes.push(newsEditorSchema.nodes.paragraph.create()); };
   for (const block of articleBlocks(normalizeReviewCredits(markdown))) {
@@ -26,7 +26,7 @@ export function editorDocument(markdown) {
     // Two newlines separate blocks; each additional pair represents an empty paragraph.
     empty(Math.max(0, Math.floor((gap.match(/\n/g) || []).length / 2) - (hasBlock ? 1 : 0)));
     const type = block.type === 'image' && /^(https?:\/\/|\/[^/])/.test(block.href) ? 'photo' : block.type === 'heading' ? 'heading' : 'paragraph';
-    nodes.push(newsEditorSchema.nodes[type].create({ original: block, depth: block.depth, href: block.href,
+    nodes.push(newsEditorSchema.nodes[type].create({ original: block, depth: block.depth, href: block.href, altText: altFor?.(block.href) ?? null,
       galleryId: block.galleryId || null, galleryColumns: block.galleryColumns || 1 }, block.text ? newsEditorSchema.text(block.text) : null));
     gap = block.tail; hasBlock = true;
   }

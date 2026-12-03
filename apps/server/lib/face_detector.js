@@ -1,3 +1,4 @@
+const { envBool, envNum } = require('./face_settings');
 const fs = require('fs');
 const path = require('path');
 const os = require('os');
@@ -5,7 +6,7 @@ const crypto = require('crypto');
 const axios = require('axios');
 const { spawn } = require('child_process');
 const { buildUploadUrl, buildInternalMediaUrl } = require('../db');
-const keys = require('../config/keys');
+const { localUploadPath } = require('./photo_files');
 const fsp = fs.promises;
 
 const DEFAULT_MAX_IMAGE_BYTES = 15 * 1024 * 1024;
@@ -15,43 +16,9 @@ const DEFAULT_SERVICE_TIMEOUT_MS = 20000;
 const MAX_PY_STDOUT = 8 * 1024 * 1024;
 const MAX_PY_STDERR = 8 * 1024 * 1024;
 
-function envBool(name, fallback) {
-  const raw = process.env[name];
-  if (raw === undefined || raw === null || String(raw).trim() === '') return fallback;
-  const v = String(raw).trim().toLowerCase();
-  return v === '1' || v === 'true' || v === 'yes' || v === 'y';
-}
-
 function envInt(name, fallback) {
-  const raw = process.env[name];
-  if (raw === undefined || raw === null || String(raw).trim() === '') return fallback;
-  const n = Number(raw);
-  return Number.isFinite(n) && n > 0 ? Math.floor(n) : fallback;
-}
-
-function buildUploadRoot() {
-  const uploadsAbsDir = keys.UPLOAD_ABS_DIR || path.join(__dirname, '..', 'uploads');
-  return uploadsAbsDir.replace(/\\/g, '/').toLowerCase().endsWith('/uploads')
-    ? uploadsAbsDir
-    : path.join(uploadsAbsDir, 'uploads');
-}
-
-function resolveLocalPathFromDbValue(v) {
-  if (!v) return null;
-  const raw = String(v).replace(/\\/g, '/');
-  if (/^https?:\/\//i.test(raw)) return null;
-
-  let rel = raw;
-  if (rel.startsWith('/uploads/')) {
-    rel = rel.replace(/^\/uploads\//, '');
-  } else if (rel.startsWith('uploads/')) {
-    rel = rel.replace(/^uploads\//, '');
-  } else {
-    rel = rel.replace(/^\/+/, '');
-  }
-
-  if (!rel) return null;
-  return path.join(buildUploadRoot(), rel.split('/').join(path.sep));
+  const value = envNum(name, fallback);
+  return value > 0 ? Math.floor(value) : fallback;
 }
 
 function looksLikeHttpUrl(v) {
@@ -201,7 +168,7 @@ async function loadPhotoBinary(photoRow) {
   const localCandidateOrder = imageSourceCandidates(photoRow, preferThumb);
 
   for (const c of localCandidateOrder) {
-    const abs = resolveLocalPathFromDbValue(c);
+    const abs = localUploadPath(c);
     if (!abs) continue;
     try {
       if (fs.existsSync(abs)) {

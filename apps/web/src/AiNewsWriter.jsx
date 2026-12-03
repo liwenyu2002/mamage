@@ -1,21 +1,24 @@
+import { workspaceHeaders } from './utils/workspaceHeaders.mjs';
+import { hasDragType, STATION_PHOTO_DRAG_TYPE } from './utils/photoDrag';
+import { extractFaceNames, toNameList } from './utils/photoPeople';
 import React from 'react';
+import useMaxWidth from './useMaxWidth';
 import { navigate } from './utils/navigation';
 import { Layout, Input, TextArea, Modal, GlassSelect, SegmentedControl, DatePicker, Button, Tag, Toast } from './ui';
-import { request, resolveAssetUrl } from './services/request';
+import { request } from './services/request';
 import { CHANNELS, startBatch, getBatch, retryJob, renderNewsPreview } from './services/newsMatrixService';
 import { pollNewsBatch } from './services/newsBatchPolling';
-import { newsDraftKey, importLegacyNewsDraft, formatNewsDate, recordNewsEdit, stepNewsEdit, isNewsBatchDone, resolveNewsPhotos,
+import { newsDraftKey, importLegacyNewsDraft, formatNewsDate, recordNewsEdit, stepNewsEdit, isNewsBatchDone,
 restoreNewsForm, hasNewsSource, withoutAlbumDefaults, newsMaterialReviewInput } from './utils/newsWriterState';
-import { mergeNewsPhotos, newsAlbumDefaults, NEWS_PHOTO_LIMIT } from './utils/newsPhotoSelection';
-import { getAll as getTransferPhotos, getMediaKind, STATION_PHOTO_DRAG_TYPE, canDragStationPhotos } from './services/transferStore';
+import { mergeNewsPhotos, newsAlbumDefaults, NEWS_PHOTO_LIMIT, withArticleDescriptions } from './utils/newsPhotoSelection';
+import { getAll as getTransferPhotos, getMediaKind, canDragStationPhotos } from './services/transferStore';
 import { wechatImportKey } from './utils/wechatDraftState';
 import { copyText } from './utils/clipboard';
 import './newsWriter.css';
 import { IconClose, IconPlus, IconSparkleAI, IconDownload, IconTrash, IconChevronLeft, IconChevronRight, IconEditStroked } from './ui/icons';
 import { CaptionsOff } from 'lucide-react';
-import { marked } from 'marked';
-import { renderDraftArticle, withoutImageCaptions, withoutImageGroupMarkers } from './utils/newsArticle';
-import DOMPurify from 'dompurify';
+import { articleTitle, articleBodyMarkdown, articleImageSources, resolveNewsPhotos, newsPhotoSupplyLine, withoutImageCaptions, withoutImageGroupMarkers } from './utils/newsArticle';
+import { countVisibleChars, normalizeDraftMarkdown, renderNewsPreviewHtml } from './utils/newsArticlePreview';
 import { toPng } from 'html-to-image';
 import NewsPhotoPicker from './NewsPhotoPicker';
 import NewsMaterialReview from './NewsMaterialReview';
@@ -25,7 +28,8 @@ import WechatContentTemplatePicker from './WechatContentTemplatePicker';
 import WechatReferencePicker from './WechatReferencePicker';
 import { referenceFindings } from './utils/wechatReferences';
 import { NewsInsights, NewsReferencePanel } from './NewsInsights';
-import { downloadImagePack } from './wechat/wechatExport';
+import { listRawPhotos } from './wechat/docModel';
+import { useNewsImageDownload } from './wechat/useNewsImageDownload';
 
 // 渠道状态中文标签（ai_jobs.status 取值集：pending/running/succeeded/failed/cancelled）
 const CHANNEL_STATUS_LABEL = {
@@ -87,40 +91,6 @@ function hasFactIssues(content) {
 
 const { Header, Content } = Layout;
 
-function toNameList(input) {
-  if (!input) return [];
-  const arr = Array.isArray(input) ? input : String(input).split(/[;,，、|]/);
-  const out = [];
-  arr.forEach((v) => {
-    const s = String(v || '').trim();
-    if (!s) return;
-    if (out.includes(s)) return;
-    out.push(s);
-  });
-  return out;
-}
-
-function extractFaceNames(photo) {
-  const direct = toNameList(
-    photo?.faceNames ||
-    photo?.personNames ||
-    photo?.personNameList ||
-    photo?.face_name_list ||
-    photo?.person_name_list ||
-    photo?.people
-  );
-  if (direct.length) return direct;
-  const faces = Array.isArray(photo?.faces) ? photo.faces : [];
-  const names = [];
-  faces.forEach((f) => {
-    const n = String(f && (f.personName || f.person_name || f.name || f.label) || '').trim();
-    if (!n) return;
-    if (/^人脸#?\d+$/i.test(n) || /^face#?\d+$/i.test(n)) return;
-    if (!names.includes(n)) names.push(n);
-  });
-  return names;
-}
-
 function NewsGenerationStatus({ startedAt, jobs, submitting, error, onReconnect }) {
   const [now, setNow] = React.useState(Date.now);
   React.useEffect(() => {
@@ -142,6 +112,7 @@ function NewsGenerationStatus({ startedAt, jobs, submitting, error, onReconnect 
 }
 
 const AiNewsWriter = ({ initialChannelKey = null, currentUser, workspaceId, headerActions, onOpenComposer, onArticleChange, restoredArticle, initialDraft, onBusyChange, draftStorageKey, onDraftSaved, snapshotHandle }) => {
+  const scopeHeaders = React.useMemo(() => workspaceHeaders(workspaceId), [workspaceId]);
   const DRAFT_STORAGE_KEY = draftStorageKey || newsDraftKey(currentUser?.id, workspaceId);
   const preferredChannelKey = CHANNELS.some((item) => item.key === initialChannelKey) ? initialChannelKey : null;
   const preferredChannel = CHANNELS.find((item) => item.key === preferredChannelKey) || null;
@@ -199,16 +170,18 @@ const AiNewsWriter = ({ initialChannelKey = null, currentUser, workspaceId, head
   }, []);
 
   const activeContent = channelContent[activeChannelKey] || EMPTY_CHANNEL_CONTENT;
+  const manuscriptHeading = React.useMemo(() => articleTitle(activeContent.markdownText), [activeContent.markdownText]);
   const channelContentRef = React.useRef(channelContent);
   channelContentRef.current = channelContent;
   const generationBaseRef = React.useRef({});
   const [pendingResults, setPendingResults] = React.useState({});
   const hasManuscript = Boolean(activeContent.markdownText || activeContent.history?.length || activeContent.redoHistory?.length);
-  const inlineDocImages = ((activeContent.markdownText || '').match(/!\[[^\]]*\]\([^)]*\)/g) || []).length;
+  const inlineDocImages = React.useMemo(() => selectedPhotos.length ? 0 : articleImageSources(activeContent.markdownText).length,
+    [activeContent.markdownText, selectedPhotos.length]);
   const setActiveMarkdownText = React.useCallback((v, options) => {
     if (activeChannelKey) updateChannelContent(activeChannelKey, (base) => ({ ...base,
       markdownText: v, generatedHtml: '', factCheck: null,
-      title: String(v || '').match(/^#[ \t]+([^\r\n]*)$/m)?.[1]?.trim() ?? base.title }), options);
+      title: articleTitle(v) ?? base.title }), options);
   }, [activeChannelKey, updateChannelContent]);
   const stepActiveEdit = React.useCallback((direction) => {
     updateChannelContent(activeChannelKey, (base) => stepNewsEdit(base, direction), { restore: true });
@@ -221,7 +194,7 @@ const AiNewsWriter = ({ initialChannelKey = null, currentUser, workspaceId, head
   const [participantChips, setParticipantChips] = React.useState([]);
   const [participantDraft, setParticipantDraft] = React.useState('');
   const snapshotFor = React.useCallback(content => ({ title: content.title || '', markdown: content.markdownText || '',
-    photos: selectedPhotos, formValues: { ...formValues, eventDate: formatNewsDate(formValues.eventDate) || null },
+    photos: withArticleDescriptions(selectedPhotos, content.photos || []), formValues: { ...formValues, eventDate: formatNewsDate(formValues.eventDate) || null },
     interviewText, participantChips, extra: content.extra || {},
     references: Array.isArray(content.references) ? content.references : null,
     referenceStatus: content.referenceStatus || null, sourceJobId: content.sourceJobId || null }),
@@ -266,13 +239,13 @@ const AiNewsWriter = ({ initialChannelKey = null, currentUser, workspaceId, head
     if (!Number.isSafeInteger(jobId) || jobId < 1 || activeContent.references !== null && activeContent.references !== undefined) return undefined;
     const controller = new AbortController();
     request(`/api/ai/news/jobs/${jobId}/references`, { signal: controller.signal,
-      headers: { 'X-Mamage-Unit-Id': workspaceId ? String(workspaceId) : 'legacy' } }).then((result) => {
+      headers: scopeHeaders }).then((result) => {
       if (controller.signal.aborted || !Array.isArray(result.references)) return;
       updateChannelContent(channel, (base) => Number(base.sourceJobId) === jobId && base.references == null ?
       { ...base, references: result.references } : base, { record: false });
     }).catch(() => {/* Older or inaccessible jobs remain explicitly unrecorded. */});
     return () => controller.abort();
-  }, [activeChannelKey, activeContent.sourceJobId, activeContent.references, workspaceId, updateChannelContent]);
+  }, [activeChannelKey, activeContent.sourceJobId, activeContent.references, scopeHeaders, updateChannelContent]);
   React.useEffect(() => {setDocumentView('editor');setEditSelection(null);}, [activeChannelKey]);
   const restoreIdRef = React.useRef(null);
   React.useEffect(() => {
@@ -290,7 +263,7 @@ const AiNewsWriter = ({ initialChannelKey = null, currentUser, workspaceId, head
     setInterviewText(article.interviewText || '');setParticipantChips(article.participantChips || []);
     setBatchId(null);setBatchStatus('');setChannelJobs({});setPendingResults({});setDocumentView('editor');
   }, [restoredArticle, isGenerating, updateChannelContent]);
-  const [isMobile, setIsMobile] = React.useState(() => typeof window !== 'undefined' ? window.innerWidth <= 768 : false);
+  const isMobile = useMaxWidth(768);
   const previewContentRef = React.useRef(null);
   const [previewImageUrl, setPreviewImageUrl] = React.useState('');
   const [showPreviewImage, setShowPreviewImage] = React.useState(false);
@@ -523,319 +496,6 @@ const AiNewsWriter = ({ initialChannelKey = null, currentUser, workspaceId, head
 
   }, [selectedPhotos]);
 
-  React.useEffect(() => {
-    if (typeof window === 'undefined') return undefined;
-    const onResize = () => setIsMobile(window.innerWidth <= 768);
-    onResize();
-    window.addEventListener('resize', onResize);
-    window.addEventListener('orientationchange', onResize);
-    return () => {
-      window.removeEventListener('resize', onResize);
-      window.removeEventListener('orientationchange', onResize);
-    };
-  }, []);
-
-  // 统一走 DOMPurify：手写清洗器曾被 iframe srcdoc / xlink:href 等向量旁路（审查实证复现过 XSS）
-  const sanitizeHtml = (dirty) => {
-    try {
-      return DOMPurify.sanitize(String(dirty || ''), {
-        FORBID_TAGS: ['style', 'form', 'input', 'iframe', 'object', 'embed'],
-        FORBID_ATTR: ['style']
-      });
-    } catch (e) {
-      console.error('sanitizeHtml error', e);
-      return '';
-    }
-  };
-
-  // small helper to escape HTML in inserted captions
-
-
-
-
-
-  // Use marked for robust markdown -> HTML rendering
-  const renderMarkdownToHtml = (md) => {
-    if (!md) return '';
-    try {
-      // configure marked for safer output
-      marked.setOptions({
-        mangle: false,
-        headerIds: false,
-        // disable raw HTML to avoid server-provided malicious html; we will sanitize later
-        gfm: true
-      });
-      return renderDraftArticle(md);
-    } catch (e) {
-      console.error('[AiNewsWriter] renderMarkdownToHtml error', e);
-      return '';
-    }
-  };
-
-  // Count visible characters in markdown while excluding image URLs
-  // Keep image alt text (if present) but do not count the image src URLs.
-  const countVisibleChars = (md) => {
-    try {
-      if (!md) return 0;
-      let s = withoutImageGroupMarkers(md);
-      // Replace markdown image syntax ![alt](url) with the alt text only
-      s = s.replace(/!\[([^\]]*?)\]\([^\)]*?\)/g, (m, alt) => alt || '');
-      // Replace HTML <img ... alt="..." ...> with its alt text when available
-      s = s.replace(/<img\b[^>]*alt=(?:"([^"]*)"|'([^']*)'|([^\s>]+))[^>]*>/gi, (m, a, b, c) => a || b || c || '');
-      // Remove any remaining http(s) URLs
-      s = s.replace(/https?:\/\/[^\s)"']+/g, '');
-      // Collapse whitespace and return length
-      return s.replace(/\r\n/g, '\n').length;
-    } catch (e) {
-      return String(md || '').length;
-    }
-  };
-
-  // Normalize markdown for rendering: remove BOM, convert fullwidth '#' to '#',
-  // ensure headings like '#标题' become '# 标题' so the markdown parser recognizes them.
-  const normalizeMarkdownForRendering = (md) => {
-    try {
-      if (!md) return md;
-      let s = String(md || '');
-      // remove BOM and common zero-width / directionality chars at start
-      s = s.replace(/^[\uFEFF\u200B\u200C\u200D\u200E\u200F]+/, '');
-      // normalize non-breaking / fullwidth spaces
-      s = s.replace(/\u00A0/g, ' ').replace(/\u3000/g, ' ');
-      // replace fullwidth hash with ascii hash
-      s = s.replace(/＃/g, '#');
-      // remove leading invisible chars on each line (helps when copy-paste introduces ZWSP)
-      s = s.split('\n').map((line) => line.replace(/^[\uFEFF\u200B\u200C\u200D\u200E\u200F\s]+/, '')).join('\n');
-      // ensure headings have a space after the hashes (e.g. '#标题' -> '# 标题')
-      s = s.replace(/^(#{1,6})([^\s#])/gm, (m, hashes, rest) => `${hashes} ${rest}`);
-      return s;
-    } catch (e) {
-      return md;
-    }
-  };
-
-  // Remove consecutive duplicate <img> tags with the same src to avoid double-inserted images
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-  // Clean stray markdown fragments that may surround <img> tags in server HTML
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-  // Fix cases where an <img> tag's src attribute accidentally contains markdown
-  // like "![alt](https://...)" or a URL-encoded version of that. Decode and
-  // extract the real URL and alt text when found.
-  const fixImgSrcMarkdownInAttributes = (htmlStr) => {
-    try {
-      // First pass: direct string-level replacement to catch encoded markdown inside src
-      try {
-        htmlStr = htmlStr.replace(/(<img\b[^>]*\bsrc=)(["'])(.*?)\2/gi, (full, prefix, quote, val) => {
-          let decoded = val;
-          try {decoded = decodeURIComponent(val);} catch (e) {/* ignore */}
-          // if decoded contains markdown like [alt](http...)
-          const urlMatch = decoded.match(/https?:\/\/(?:[\w\-@:%._\+~#=]{1,256})(?:\/[\w\-@:%_+.~#?&//=]*)?/i);
-          if (urlMatch && urlMatch[0]) {
-            const url = urlMatch[0];
-            return `${prefix}${quote}${url}${quote}`;
-          }
-          return full;
-        });
-      } catch (e) {
-
-        // ignore string-level failures
-      }
-      // Second pass: DOM-level robust cleanup
-      const parser = new DOMParser();
-      const doc = parser.parseFromString(htmlStr || '', 'text/html');
-      const imgs = Array.from(doc.querySelectorAll('img'));
-      imgs.forEach((img) => {
-        let raw = img.getAttribute('src') || '';
-        try {
-          const dec = decodeURIComponent(raw);
-          if (dec && dec !== raw) raw = dec;
-        } catch (e) {
-
-          // ignore decode errors
-        }
-        const urlMatch = raw.match(/https?:\/\/(?:[\w\-@:%._\+~#=]{1,256})(?:\/[\w\-@:%_+.~#?&//=]*)?/i);
-        if (urlMatch && urlMatch[0]) {
-          const url = urlMatch[0];
-          let alt = img.getAttribute('alt') || '';
-          const altMatch = raw.match(/\[([^\]]+)\]\s*\(/);
-          if (altMatch && altMatch[1]) alt = altMatch[1];
-          img.setAttribute('src', url);
-          if (alt && (!img.getAttribute('alt') || img.getAttribute('alt') === '')) img.setAttribute('alt', alt);
-        }
-      });
-      return doc.body.innerHTML;
-    } catch (e) {
-      return htmlStr;
-    }
-  };
-
-  // Keep captions in the document; all preview typography is owned by newsWriter.css.
-  const normalizePreviewHtml = (htmlStr) => {
-    try {
-      const parser = new DOMParser();
-      const doc = parser.parseFromString(htmlStr || '', 'text/html');
-
-      // Wrap images in <figure> and add <figcaption> from alt or adjacent text when present
-      Array.from(doc.querySelectorAll('img')).forEach((img) => {
-        try {
-          if (img.closest('figure')) return; // already wrapped
-          const figure = doc.createElement('figure');
-
-          // move img into figure
-          const parent = img.parentNode;
-          parent.replaceChild(figure, img);
-          figure.appendChild(img);
-
-          // determine caption: prefer data-caption, then alt, then immediate following text node or small element
-          let captionText = img.getAttribute('data-caption') || img.getAttribute('alt') || '';
-          // if next sibling is a text node with short text, take it as caption and remove it
-          const next = figure.nextSibling;
-          if ((!captionText || captionText.trim() === '') && next && next.nodeType === Node.TEXT_NODE) {
-            const t = String(next.nodeValue || '').trim();
-            if (t && t.length < 200) {
-              captionText = t;
-              // remove that text node
-              next.parentNode && next.parentNode.removeChild(next);
-            }
-          }
-          // if next element sibling is <em> or <small> or has class 'caption', use it
-          const nextEl = figure.nextElementSibling;
-          if ((!captionText || captionText.trim() === '') && nextEl) {
-            const tag = (nextEl.tagName || '').toLowerCase();
-            if (tag === 'em' || tag === 'small' || nextEl.className && /caption/i.test(nextEl.className)) {
-              captionText = nextEl.textContent.trim();
-              nextEl.parentNode && nextEl.parentNode.removeChild(nextEl);
-            }
-          }
-
-          if (captionText && captionText.trim()) {
-            const figcap = doc.createElement('figcaption');
-            figcap.textContent = captionText.trim();
-            figure.appendChild(figcap);
-          }
-        } catch (e) {
-
-          // ignore per-image errors
-        }});
-
-      return doc.body.innerHTML;
-    } catch (e) {
-      return htmlStr;
-    }
-  };
-
-  // Fix nested markdown image syntax in markdown text like:
-  // ![outer alt](![inner alt](https://...jpg))
-  // We want to convert it to: ![outer alt](https://...jpg) (prefer outer alt)
-  const fixNestedMarkdownImages = (md) => {
-    try {
-      if (!md) return md;
-      return md.replace(/!\[([^\]]*?)\]\(\s*([^\)]*?)\s*\)/g, (full, outerAlt, inner) => {
-        // inner may already be a nested markdown image or an encoded version
-        let innerRaw = inner || '';
-        let innerDecoded = innerRaw;
-        try {innerDecoded = decodeURIComponent(innerRaw);} catch (e) {/* ignore decode errors */}
-
-        // prefer decoded inner if it contains nested markdown
-        const candidate = innerDecoded.includes('![') ? innerDecoded : innerRaw;
-        const nested = candidate.match(/!\[([^\]]*?)\]\(\s*(https?:\/\/[^\s)]+)\s*\)/);
-        if (nested) {
-          const innerAlt = nested[1] || '';
-          const url = nested[2] || '';
-          const alt = outerAlt && outerAlt.trim() ? outerAlt.trim() : innerAlt && innerAlt.trim() ? innerAlt.trim() : '';
-          return `![${alt}](${url})`;
-        }
-        return full;
-      });
-    } catch (e) {
-      return md;
-    }
-  };
-
-  // Injector: replace markdown placeholders of form ![alt](PHOTO:id)
-  // using the provided photos array (selectedPhotosArg). This follows the
-  // backend contract: markdown uses PHOTO:id placeholders and real URLs are
-  // provided by `photos` (or selectedPhotos). If no usable url is found,
-  // fallback to a placeholder image.
-  const injectPhotoUrls = (markdown, selectedPhotosArg) => {
-    try {
-      if (!markdown) return markdown;
-      const photos = Array.isArray(selectedPhotosArg) ? selectedPhotosArg : [];
-      const map = Object.fromEntries(photos.map((p) => [String(p.id), p]));
-      const fallbackMap = Object.fromEntries((selectedPhotos || []).map((p) => [String(p.id), p]));
-      const placeholder = typeof resolveAssetUrl === 'function' ? resolveAssetUrl('/static/img/placeholder.png') : '/static/img/placeholder.png';
-      return String(markdown).replace(/!\[([^\]]*?)\]\(PHOTO:([^\)]+)\)/g, (m, alt, id) => {
-        const pid = String(id);
-        const ph = {
-          ...(fallbackMap[pid] || {}),
-          ...(map[pid] || {})
-        };
-        const cand = ph && (ph.url || ph.thumbUrl || ph.thumbSrc || ph.thumb || ph.src);
-        let finalAlt = String(alt || '').trim();
-        // Prefer backend-provided photographerName. If missing, fall back to photographerId.
-        const name = ph && (ph.photographerName || ph.photographer_name || null);
-        const fallbackId = ph && (ph.photographerId || ph.photographer_id || ph.photographer || null);
-        const displayName = name ? name : fallbackId ? `摄影师 #${fallbackId}` : '未知摄影师';
-        const imgMd = cand && cand.length ? `![${finalAlt}](${cand})` : `![${finalAlt || '图片'}](${placeholder})`;
-        if (displayName) return `${imgMd}\n\n*摄影：${displayName}*`;
-        return imgMd;
-      });
-    } catch (e) {
-      console.error('[AiNewsWriter] injectPhotoUrls error', e);
-      return markdown;
-    }
-  };
-
-  // Note: photographer names are expected to be returned by backend in
-  // result.photos[].photographerName. Do not fetch from /api/users here; we
-  // instead prefer showing photographerName when present.
 
   // 组件卸载后停止一切轮询（否则任务不结束就永远轮询 + 卸载后 setState）
   React.useEffect(() => {
@@ -856,8 +516,8 @@ const AiNewsWriter = ({ initialChannelKey = null, currentUser, workspaceId, head
       let cleaned = '';
       if (processed.markdown) {
         const injected = resolveNewsPhotos(processed.markdown, [...selectedPhotos, ...photos]);
-        cleaned = normalizeMarkdownForRendering(fixNestedMarkdownImages(injected));
-        if (processed.title && !/^#\s+/m.test(cleaned)) cleaned = `# ${processed.title}\n\n${cleaned}`;
+        cleaned = normalizeDraftMarkdown(injected);
+        if (processed.title && !articleTitle(cleaned)) cleaned = `# ${processed.title}\n\n${cleaned}`;
       }
       if (!isCurrent()) return false;
       const base = generationBaseRef.current?.[channelKey];
@@ -941,7 +601,7 @@ const AiNewsWriter = ({ initialChannelKey = null, currentUser, workspaceId, head
   React.useEffect(() => {
     if (!batchId) return undefined;
     const controller = new AbortController();
-    pollNewsBatch({ id: batchId, getBatch, signal: controller.signal,
+    pollNewsBatch({ id: batchId, getBatch: (id, options) => getBatch(id, { ...options, headers: scopeHeaders }), signal: controller.signal,
       onResponse: (response, isCurrent) => batchResponseRef.current(response, isCurrent),
       onError: (error, fatal) => {
         setTrackingError(error ? fatal ? '任务状态无法读取，请检查账号或工作空间' : '连接暂时中断' : '');
@@ -949,7 +609,7 @@ const AiNewsWriter = ({ initialChannelKey = null, currentUser, workspaceId, head
       }
     }).catch(() => {if (!controller.signal.aborted) setTrackingError('读取结果失败，请重新连接');});
     return () => controller.abort();
-  }, [batchId, trackingEpoch]);
+  }, [batchId, trackingEpoch, scopeHeaders]);
 
   const toggleChannel = React.useCallback((key) => {
     setSelectedChannels((prev) => prev.includes(key) ? prev.filter((k) => k !== key) : [...prev, key]);
@@ -957,7 +617,7 @@ const AiNewsWriter = ({ initialChannelKey = null, currentUser, workspaceId, head
 
   const reportedForm = isWechat ? withoutAlbumDefaults(formValues, sourceAlbumDefaults) : formValues;
   const reportedParticipants = [...new Set([...toNameList(reportedForm.participants), ...participantChips])].join('、');
-  const materialInput = isWechat ? newsMaterialReviewInput({ ...reportedForm, participants: reportedParticipants }, selectedPhotos, interviewText) : null;
+  const materialInput = newsMaterialReviewInput({ ...reportedForm, participants: reportedParticipants }, selectedPhotos, interviewText);
 
   const handleGenerate = async () => {
     if (generationRunningRef.current || isGenerating) return;
@@ -996,34 +656,16 @@ const AiNewsWriter = ({ initialChannelKey = null, currentUser, workspaceId, head
         referenceArticle: combinedReference,
         interviewText: interviewText || '',
         channels: selectedChannels,
+        selectedPhotos: materialInput.selectedPhotos,
         writingRequirements: advancedPrompt
       };
-      if (isWechat) payload.selectedPhotos = materialInput.selectedPhotos;
-      else if (selectedPhotos && selectedPhotos.length) {
-        // Per backend request: only send a single thumbnail field (thumbUrl) and projectTitle
-        payload.selectedPhotos = selectedPhotos.map((p, idx) => ({
-          // core id/url
-          id: p.id || p.url || `transfer-${idx}`,
-          // use a single canonical thumbnail field
-          thumbUrl: p.thumbUrl || p.thumbSrc || p.thumb || p.url || null,
-          // metadata
-          description: p.description || '',
-          tags: Array.isArray(p.tags) ? p.tags : p.tagList || [],
-          projectTitle: p.projectTitle || '',
-          faceNames: extractFaceNames(p),
-          personNames: extractFaceNames(p),
-          // 摄影师署名：名字直接进 prompt，id 留作占位符元数据
-          photographerId: p.photographerId || p.photographer_id || null,
-          photographerName: p.photographerName || p.photographer_name || ''
-        }));
-      }
 
       const baseSnapshot = {};
       selectedChannels.forEach((channelKey) => {
         const content = channelContentRef.current?.[channelKey] || {};
         baseSnapshot[channelKey] = { markdown: String(content.markdownText || ''), title: String(content.title || '') };
       });
-      const resp = await startBatch(payload);
+      const resp = await startBatch(payload, scopeHeaders);
       if (!resp || !resp.batchId) throw new Error('批次创建失败：响应缺少 batchId');
       generationBaseRef.current = baseSnapshot;
       setPendingResults({});
@@ -1061,7 +703,7 @@ const AiNewsWriter = ({ initialChannelKey = null, currentUser, workspaceId, head
     const job = channelJobs[channelKey];
     if (!job || !job.jobId || !batchId) return;
     try {
-      const resp = await retryJob(job.jobId);
+      const resp = await retryJob(job.jobId, scopeHeaders);
       setChannelJobs((prev) => ({ ...prev, [channelKey]: { ...prev[channelKey], status: resp.status || 'pending', error: null } }));
       Toast.info('已重新提交，正在处理中');
       setBatchStatus('pending');
@@ -1073,7 +715,7 @@ const AiNewsWriter = ({ initialChannelKey = null, currentUser, workspaceId, head
       const reason = e && (e.message || e.data && e.data.message) ? String(e.message || e.data.message).slice(0, 140) : '';
       Toast.error(reason ? `重试失败：${reason}` : '重试失败');
     }
-  }, [channelJobs, batchId]);
+  }, [scopeHeaders, channelJobs, batchId]);
 
   // 以下导出/预览函数均只作用于当前激活的渠道 Tab（activeContent），下一位 agent 会在此基础上做渠道特定导出
   const copyMarkdown = async () => {
@@ -1085,51 +727,22 @@ const AiNewsWriter = ({ initialChannelKey = null, currentUser, workspaceId, head
     }
   };
 
+  const { markdownText, generatedHtml, photos: articlePhotos } = activeContent;
+  const editorPhotos = React.useMemo(() => withArticleDescriptions(selectedPhotos, articlePhotos || []), [selectedPhotos, articlePhotos]);
+  const renderCurrentArticle = React.useCallback(() =>
+    renderNewsPreviewHtml(markdownText, generatedHtml, selectedPhotos, articlePhotos),
+  [markdownText, generatedHtml, selectedPhotos, articlePhotos]);
+  const finalPreviewHtml = React.useMemo(() => documentView === 'preview' ? renderCurrentArticle() : '',
+    [documentView, renderCurrentArticle]);
+
   const copyHtml = async () => {
     try {
-      // prefer server-provided html when available
-      const { markdownText, generatedHtml } = activeContent;
-      const htmlToCopy = sanitizeHtml(markdownText ? renderMarkdownToHtml(markdownText) : generatedHtml);
-      await copyText(htmlToCopy);
+      await copyText(finalPreviewHtml || renderCurrentArticle());
       Toast.success('已复制为 HTML');
-    } catch (e) {
+    } catch {
       Toast.error('复制失败');
     }
   };
-
-  // ---- 渠道导出接线：以下均只作用于当前激活渠道（activeContent），公用工具函数放这里 ----
-
-  // 摄影师署名整行：selectedPhotos 里 photographerName 去重拼接，press_release/report_brief 的 Word 导出用
-  const photographerLine = React.useMemo(() => {
-    const names = [];
-    (selectedPhotos || []).forEach((p) => {
-      const n = String(p.photographerName || p.photographer_name || '').trim();
-      if (n && !names.includes(n)) names.push(n);
-    });
-    return names.length ? `摄影：${names.join('、')}` : '';
-  }, [selectedPhotos]);
-
-  // 图片 id -> 可访问 URL 映射：优先用 activeContent.photos（后端结果自带），
-  // 兜底用 selectedPhotos 的缩略图（覆盖 markdown 里已被 injectPhotoUrls 替换、不再含 PHOTO:id 的常见情况）
-  const buildPhotosMapForContent = React.useCallback((content) => {
-    const map = {};
-    (selectedPhotos || []).forEach((p) => {
-      const cand = p.thumbUrl || p.thumbSrc || p.thumb || p.url;
-      if (p.id != null && cand) map[String(p.id)] = cand;
-    });
-    (content?.photos || []).forEach((p) => {
-      if (p && p.id != null && p.url) map[String(p.id)] = p.url;
-    });
-    return map;
-  }, [selectedPhotos]);
-
-  // 导出用图片列表 [{id,url}]：优先用后端结果里的 photos，没有则退回已选照片
-  const getPhotosForExport = React.useCallback((content) => {
-    const list = content?.photos && content.photos.length ? content.photos : selectedPhotos || [];
-    return list.
-    map((p) => ({ id: p.id, url: p.url || p.thumbUrl || p.thumbSrc || p.thumb })).
-    filter((p) => p.url);
-  }, [selectedPhotos]);
 
   // markdown 纯文本化：去图片行/标题符号/加粗星号/列表短横，供小红书、微博的「复制正文」使用
   const markdownToPlainText = (md) => withoutImageGroupMarkers(md).
@@ -1152,7 +765,7 @@ const AiNewsWriter = ({ initialChannelKey = null, currentUser, workspaceId, head
     const markdown = activeContent.markdownText;
     setIsCheckingFacts(true);
     try {
-      const factCheck = await request('/api/ai/news/check', { method: 'POST', timeoutMs: 15000, data: {
+      const factCheck = await request('/api/ai/news/check', { headers: scopeHeaders, method: 'POST', timeoutMs: 15000, data: {
           markdown, form: { ...formValues, eventDate: formatNewsDate(formValues.eventDate), interviewText },
           personNames: participantChips
         } });
@@ -1165,40 +778,29 @@ const AiNewsWriter = ({ initialChannelKey = null, currentUser, workspaceId, head
     }
   };
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-  const handleDownloadWechatImages = async () => {
-    try {
-      const n = await downloadImagePack({ photos: getPhotosForExport(activeContent), baseName: activeContent.title || '公众号图片' });
-      Toast.success(`已下载 ${n} 张图片`);
-    } catch (e) {
-      Toast.error(e && e.message ? e.message : '下载失败');
-    }
+  const [downloadingImages, downloadImages] = useNewsImageDownload();
+  const handleSaveActiveImages = () => {
+    const photos = activeChannelKey === 'wechat_article'
+      ? listRawPhotos(finalPreviewHtml || renderCurrentArticle())
+      : (articlePhotos?.length ? articlePhotos : selectedPhotos);
+    return downloadImages(photos, activeContent.title || '图片');
   };
 
   const handleExportWord = async () => {
     try {
       const { exportNewsDocx } = await import(/* webpackChunkName: "news-word-export" */'./utils/newsWordExport');
+      const photos = [...selectedPhotos, ...(activeContent.photos || [])];
+      const body = withoutImageGroupMarkers(articleBodyMarkdown(activeContent.markdownText, activeContent.title));
+      let missing = 0;
       await exportNewsDocx({
+        onImageUnavailable: () => { missing++; },
         title: activeContent.title,
         subtitle: activeContent.subtitle,
-        markdown: activeContent.markdownText,
-        photosMap: buildPhotosMapForContent(activeContent),
-        captions: {},
-        photographerLine
+        html: renderNewsPreviewHtml(body, activeContent.generatedHtml, selectedPhotos, activeContent.photos),
+        photographerLine: newsPhotoSupplyLine(body, photos)
       });
-      Toast.success('已导出 Word 文档');
+      if (missing) Toast.warning(`已导出 Word，${missing} 张配图待补`);
+      else Toast.success('已导出 Word 文档');
     } catch (e) {
       Toast.error(e && e.message ? e.message : '导出 Word 失败');
     }
@@ -1222,35 +824,6 @@ const AiNewsWriter = ({ initialChannelKey = null, currentUser, workspaceId, head
     } catch (e) {
       Toast.error('复制失败');
     }
-  };
-
-  const handleSaveActiveImages = async () => {
-    try {
-      const n = await downloadImagePack({ photos: getPhotosForExport(activeContent), baseName: activeContent.title || '图片' });
-      Toast.success(`已保存 ${n} 张图片`);
-    } catch (e) {
-      Toast.error(e && e.message ? e.message : '保存失败');
-    }
-  };
-
-  const getFinalPreviewHtml = () => {
-    const { markdownText, generatedHtml } = activeContent;
-    if (markdownText) {
-      return sanitizeHtml(
-        normalizePreviewHtml(
-          fixImgSrcMarkdownInAttributes(
-            renderMarkdownToHtml(
-              injectPhotoUrls(
-                fixNestedMarkdownImages(normalizeMarkdownForRendering(markdownText)),
-                selectedPhotos
-              )
-            )
-          )
-        )
-      );
-    }
-    if (generatedHtml) return sanitizeHtml(normalizePreviewHtml(fixImgSrcMarkdownInAttributes(generatedHtml)));
-    return '';
   };
 
   const escapeSvgText = (input) => String(input || '').
@@ -1376,7 +949,7 @@ const AiNewsWriter = ({ initialChannelKey = null, currentUser, workspaceId, head
       height,
       baseHref: typeof window !== 'undefined' && window.location && window.location.origin
         ? `${window.location.origin}/` : '',
-    });
+    }, scopeHeaders);
 
     if (!resp.ok) {
       const contentType = String(resp.headers.get('content-type') || '');
@@ -1504,7 +1077,7 @@ const AiNewsWriter = ({ initialChannelKey = null, currentUser, workspaceId, head
     link.click();
   };
 
-  const finalPreviewHtml = getFinalPreviewHtml();
+  const visibleChars = React.useMemo(() => countVisibleChars(markdownText), [markdownText]);
   const reviewNotes = Array.isArray(activeContent.extra?.reviewNotes) ?
   activeContent.extra.reviewNotes.filter((note) => typeof note === 'string' && note.trim()) : [];
 
@@ -1527,7 +1100,7 @@ const AiNewsWriter = ({ initialChannelKey = null, currentUser, workspaceId, head
   };
 
   const acceptsStationDrag = (event) => !isGenerating && !photoPickerOpen && canDragStationPhotos()
-    && Array.from(event.dataTransfer.types || []).includes(STATION_PHOTO_DRAG_TYPE);
+    && hasDragType(event.dataTransfer, STATION_PHOTO_DRAG_TYPE);
   const handleStationDragOver = (event) => {
     if (!acceptsStationDrag(event)) return;
     event.preventDefault();
@@ -1626,7 +1199,7 @@ const AiNewsWriter = ({ initialChannelKey = null, currentUser, workspaceId, head
 
       <Content>
         <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-          {photoPickerOpen ? <NewsPhotoPicker photos={selectedPhotos} onConfirm={acceptPhotos} onClose={() => setPhotoPickerOpen(false)} /> : null}
+          {photoPickerOpen ? <NewsPhotoPicker workspaceId={workspaceId} photos={selectedPhotos} onConfirm={acceptPhotos} onClose={() => setPhotoPickerOpen(false)} /> : null}
           <div className="news-workspace" data-source-open={!hasManuscript || sourceOpen}>
             <div className="news-source-pane" data-photo-drag-over={photoDragOver || undefined}
               onDragOver={handleStationDragOver}
@@ -1635,7 +1208,7 @@ const AiNewsWriter = ({ initialChannelKey = null, currentUser, workspaceId, head
               }}
               onDrop={handleStationDrop}>
               {hasManuscript ? <div className="news-source-summary">
-                <div><strong>写作材料</strong><span>{selectedPhotos.length} 张配图{inlineDocImages && !selectedPhotos.length ? ` · 稿件内 ${inlineDocImages} 张图` : ''}{formValues.eventName ? ` · ${formValues.eventName}` : ''}</span></div>
+                <div><strong>写作材料</strong><span>{selectedPhotos.length} 张配图{inlineDocImages ? ` · 稿件内 ${inlineDocImages} 张图` : ''}{formValues.eventName ? ` · ${formValues.eventName}` : ''}</span></div>
                 <Button theme="borderless" size="small" icon={<IconEditStroked />} aria-expanded={sourceOpen}
                 onClick={() => setSourceOpen((value) => !value)}>{sourceOpen ? '收起材料' : '补充材料 / 重新生成'}</Button>
               </div> : null}
@@ -1904,7 +1477,7 @@ const AiNewsWriter = ({ initialChannelKey = null, currentUser, workspaceId, head
                 </div> : null}
                 <div className="news-result-heading">
                   <div className="news-result-title"><h3>稿件</h3>
-                    <span>{hasManuscript ? `${countVisibleChars(activeContent.markdownText)} 字 · ${activeChannelKey === 'wechat_article' ? '内容草稿' : 'AI 初稿'}` : '等待生成'}</span>
+                    <span>{hasManuscript ? `${visibleChars} 字 · ${activeChannelKey === 'wechat_article' ? '内容草稿' : 'AI 初稿'}` : '等待生成'}</span>
                   </div>
                   {hasManuscript ? <div className="news-document-controls">
                     <div className="news-edit-history" aria-label="编辑撤销">
@@ -2012,7 +1585,7 @@ const AiNewsWriter = ({ initialChannelKey = null, currentUser, workspaceId, head
 
                       <>
                       {documentView === 'editor' ? <div className="news-markdown-editor" role="tabpanel" aria-label="编辑稿件">
-                          <NewsArticleEditor markdown={activeContent.markdownText} onChange={setActiveMarkdownText}
+                          <NewsArticleEditor markdown={activeContent.markdownText} onChange={setActiveMarkdownText} photos={editorPhotos} workspaceId={workspaceId}
                           onUndo={() => {if (!isGenerating) stepActiveEdit('undo');}} onRedo={() => {if (!isGenerating) stepActiveEdit('redo');}}
                           onSelectionChange={setEditSelection} highlight={editHighlight}
                           onPhotosAdded={(photos) => setSelectedPhotos((previous) => {
@@ -2032,7 +1605,7 @@ const AiNewsWriter = ({ initialChannelKey = null, currentUser, workspaceId, head
                                 <>
                                   <Button onClick={handleCopyXhsTitle}>复制标题</Button>
                                   <Button onClick={handleCopyBodyWithHashtags}>复制正文+话题</Button>
-                                  <Button onClick={handleSaveActiveImages}>保存图片</Button>
+                                  <Button loading={downloadingImages} onClick={handleSaveActiveImages}>保存图片</Button>
                                 </> :
                                 null}
                               {activeChannelKey === 'weibo' ?
@@ -2082,15 +1655,15 @@ const AiNewsWriter = ({ initialChannelKey = null, currentUser, workspaceId, head
                           null}
                         </div> : <div className="news-paper-stage" role="tabpanel" aria-label="稿件预览">
                           <article className="news-article-preview" ref={previewContentRef}>
-                            {activeContent.title && !/^#[ \t]+\S/m.test(activeContent.markdownText) ? <h1>{activeContent.title}</h1> : null}
+                            {activeContent.title && !manuscriptHeading ? <h1>{activeContent.title}</h1> : null}
                             {finalPreviewHtml ?
                             <div dangerouslySetInnerHTML={{ __html: finalPreviewHtml }} /> :
 
                             <div style={{ color: '#999' }}>暂无内容</div>
                             }
                           </article>
-                          <div className="news-paper-footer"><span>{countVisibleChars(activeContent.markdownText)} 字</span>
-                            {activeChannelKey === 'wechat_article' ? <Button size="small" theme="borderless" icon={<IconDownload />} onClick={handleDownloadWechatImages}>图片包</Button> : null}
+                          <div className="news-paper-footer"><span>{visibleChars} 字</span>
+                            {activeChannelKey === 'wechat_article' ? <Button size="small" theme="borderless" icon={<IconDownload />} loading={downloadingImages} onClick={handleSaveActiveImages}>图片包</Button> : null}
                             <Button size="small" theme="borderless" icon={<IconDownload />} onClick={generatePreviewImage}
                             loading={isGeneratingPreviewImage} disabled={!finalPreviewHtml}>导出长图</Button>
                           </div>

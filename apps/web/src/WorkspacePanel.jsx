@@ -1,3 +1,4 @@
+import { shareStatusLabel } from './utils/sharingStatus';
 import React from 'react';
 import { Copy, Link2, X } from 'lucide-react';
 import { Button, GlassSelect, Input, Modal, MotionModal, SegmentedControl, Toast } from './ui';
@@ -13,6 +14,7 @@ import {
   listReceivedFolderShares, listSentFolderShares, createFolderShare, revokeFolderShare, retryFolderCopy,
 } from './services/workspaceService';
 import { publicEntryUrl } from './services/networkService';
+import useShareLink from './useShareLink';
 import { copyText } from './utils/clipboard';
 import { buildAlbumUploadUrl } from './utils/albumUploadLink';
 import { memberRoleLabel } from './utils/accessRoles';
@@ -42,17 +44,6 @@ function parseCopyResult(value) {
   try { return JSON.parse(value); } catch (_) { return null; }
 }
 
-function statusLabel(share) {
-  if (share.revokedAt) return '已撤销';
-  if (share.expiresAt && new Date(share.expiresAt).getTime() <= Date.now()) return '已过期';
-  if (share.mode === 'copy') {
-    if (share.copyStatus === 'ready') return '副本已就绪';
-    if (share.copyStatus === 'failed') return '复制失败';
-    return '正在复制';
-  }
-  return share.mode === 'collaborate' ? '共同编辑' : '只读';
-}
-
 function shortDate(value) {
   if (!value) return '永久有效';
   const date = new Date(value);
@@ -78,6 +69,7 @@ export default function WorkspacePanel({ visible, onClose, workspaceInfo, initia
   const [received, setReceived] = React.useState([]);
   const [sent, setSent] = React.useState([]);
   const [publicShares, setPublicShares] = React.useState([]);
+  const { copyShareLink, shareLinkDialog } = useShareLink();
   const [projects, setProjects] = React.useState([]);
   const [members, setMembers] = React.useState([]);
   const [faceGrants, setFaceGrants] = React.useState([]);
@@ -209,6 +201,10 @@ export default function WorkspacePanel({ visible, onClose, workspaceInfo, initia
     finally { setBusy(false); }
   };
 
+  const refreshAfterShareChange = () => refreshLists().catch(() => {
+    Toast.warning('分享已保存，记录列表未能刷新');
+  });
+
   const submitShare = async () => {
     const selectedProjectId = albumShareProjectId || Number(projectId);
     if (!targetUnitId) return Toast.warning('请选择接收部门');
@@ -224,7 +220,7 @@ export default function WorkspacePanel({ visible, onClose, workspaceInfo, initia
       };
       if (folderShareFolderId) await createFolderShare({ ...body, shareType: 'folder', folderId: folderShareFolderId });
       else await createInternalShare(body);
-      await refreshLists();
+      await refreshAfterShareChange();
       setTab('sent');
       Toast.success(mode === 'copy' ? '已开始生成独立副本' : '分享已创建');
     } catch (err) { Toast.error(err.message || '创建分享失败'); }
@@ -241,7 +237,7 @@ export default function WorkspacePanel({ visible, onClose, workspaceInfo, initia
       try {
         if (isPublic) await (share.folderShareId ? revokeFolderShare(share.folderShareId) : revokePublicShare(share.code));
         else await (share.shareType === 'folder' ? revokeFolderShare(share.id) : revokeInternalShare(share.id));
-        await refreshLists();
+        await refreshAfterShareChange();
         Toast.success(isPublic ? '链接已撤销' : '分享已撤销');
       } catch (err) { Toast.error(err.message || '撤销失败'); }
       finally { setBusy(false); }
@@ -253,7 +249,7 @@ export default function WorkspacePanel({ visible, onClose, workspaceInfo, initia
     try {
       if (share.shareType === 'folder') await retryFolderCopy(share.id);
       else await retryInternalCopy(share.id);
-      await refreshLists();
+      await refreshAfterShareChange();
       Toast.success('已重新开始复制');
     } catch (err) { Toast.error(err.message || '重试失败'); }
     finally { setBusy(false); }
@@ -294,11 +290,8 @@ export default function WorkspacePanel({ visible, onClose, workspaceInfo, initia
       };
       const created = folderShareFolderId ? await createFolderShare({ folderId: folderShareFolderId,
         mode: 'public', syncMode: options.syncMode, expiresInDays: Number(publicExpiry) }) : await createPublicShare(options);
-      await refreshLists();
-      const link = `${publicEntryUrl()}/share/${created.code}`;
-      // 内网是 http，navigator.clipboard 不可用；copyText 内部会退回到 execCommand 复制。
-      try { await copyText(link); Toast.success('公开链接已创建并复制'); }
-      catch { Toast.info('链接已创建，请手动复制：' + link); }
+      await copyShareLink(created, '公开链接已创建并复制');
+      await refreshAfterShareChange();
     } catch (err) { Toast.error(err.message || '创建公开链接失败'); }
     finally { setBusy(false); }
   };
@@ -319,7 +312,7 @@ export default function WorkspacePanel({ visible, onClose, workspaceInfo, initia
     setBusy(true);
     try {
       await approvePublicPhotos(pendingCode, pendingIds);
-      await refreshLists();
+      await refreshAfterShareChange();
       await openPending(pendingCode);
       Toast.success('已同步到公开链接');
     } catch (err) { Toast.error(err.message || '确认失败'); }
@@ -346,15 +339,12 @@ export default function WorkspacePanel({ visible, onClose, workspaceInfo, initia
 
   const copyUploadLink = async () => {
     try {
-      try {
-        if (!navigator.clipboard?.writeText) throw Error('clipboard-unavailable');
-        await navigator.clipboard.writeText(uploadLink);
-      } catch {
-        uploadLinkInput.current?.focus(); uploadLinkInput.current?.select();
-        if (!document.execCommand('copy')) throw Error('clipboard-unavailable');
-      }
+      await copyText(uploadLink);
       Toast.success('上传链接已复制');
-    } catch { Toast.warning('请长按或选中上方链接复制'); }
+    } catch {
+      uploadLinkInput.current?.focus(); uploadLinkInput.current?.select();
+      Toast.warning('请长按或选中上方链接复制');
+    }
   };
 
   const Dialog = itemShare ? MotionModal : Modal;
@@ -377,6 +367,7 @@ export default function WorkspacePanel({ visible, onClose, workspaceInfo, initia
   ];
 
   return (
+    <>
     <Dialog visible={visible && !closing} onCancel={handleCancel} title={folderShareFolderId ? '分享文件夹' : albumShareProjectId ? '分享相册' : (activeUnit?.name || '工作空间')}
       className={`workspace-dialog${itemShare ? ' is-album-share' : ''}`}
       width={itemShare ? 560 : 920}
@@ -412,7 +403,7 @@ export default function WorkspacePanel({ visible, onClose, workspaceInfo, initia
                 {origin ? <span className="workspace-share-origin">来自 {origin}</span> : null}
                 <span className="workspace-row-meta">
                   {share.sharedByName ? <span>{share.sharedByName} 分享</span> : null}
-                  <span className={`workspace-status${share.copyStatus === 'failed' ? ' is-error' : ''}`}>{statusLabel(share)}</span>
+                  <span className={`workspace-status${share.copyStatus === 'failed' ? ' is-error' : ''}`}>{shareStatusLabel(share)}</span>
                   <span>{expiryLabel(share.expiresAt)}</span>
                 </span>
               </div>
@@ -458,7 +449,7 @@ export default function WorkspacePanel({ visible, onClose, workspaceInfo, initia
                 <strong>{share.albumName || '照片集合'}</strong>
                 <span className="workspace-row-meta">
                   <span>发给 {share.targetUserName || share.targetUnitName}</span>
-                  <span className={`workspace-status${share.copyStatus === 'failed' ? ' is-error' : ''}`}>{statusLabel(share)}</span>
+                  <span className={`workspace-status${share.copyStatus === 'failed' ? ' is-error' : ''}`}>{shareStatusLabel(share)}</span>
                   <span>{expiryLabel(share.expiresAt)}</span>
                 </span>
               </div>
@@ -567,11 +558,7 @@ export default function WorkspacePanel({ visible, onClose, workspaceInfo, initia
               <span>{share.syncMode === 'automatic' ? '自动同步' : '人工确认'} · {expiryLabel(share.expiresAt)}
                 {Number(share.pendingCount) > 0 ? ` · ${share.pendingCount} 张待确认` : ''}</span>
             </div>
-            <Button size="small" icon={<Copy />} onClick={async () => {
-              const link = `${publicEntryUrl()}/share/${share.code}`;
-              try { await copyText(link); Toast.success('链接已复制'); }
-              catch { Toast.info('请手动复制：' + link); }
-            }}>复制链接</Button>
+            <Button size="small" icon={<Copy />} onClick={() => copyShareLink(share, '链接已复制')}>复制链接</Button>
             {canManage && Number(share.pendingCount) > 0 && <Button size="small" disabled={busy}
               onClick={() => openPending(share.code)}>确认照片</Button>}
             <Button size="small" disabled={busy} onClick={() => revokeShare(share, true)}>撤销</Button>
@@ -656,5 +643,7 @@ export default function WorkspacePanel({ visible, onClose, workspaceInfo, initia
         </div>}
       </>}
     </Dialog>
+    {visible && shareLinkDialog}
+    </>
   );
 }

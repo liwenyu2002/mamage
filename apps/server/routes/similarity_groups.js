@@ -1,10 +1,9 @@
+const { isDemoRequest, getScopedOrgIdFromReq } = require('../lib/gallery_scope');
 const express = require('express');
 const router = express.Router();
 const simDao = require('../lib/queries/similarity_groups');
 const { pool } = require('../db');
-const jwt = require('jsonwebtoken');
-const keys = require('../config/keys');
-const JWT_SECRET = keys.JWT_SECRET;
+const { populateReqUserFromAuthIfPresent } = require('../lib/request_user');
 const { requirePermission, hasPermissionForUserId } = require('../lib/permissions');
 const { resolveWorkspace, requireProjectAccess, sendWorkspaceError } = require('../lib/workspace_access');
 const { photoOwnerFilter } = require('../lib/access_policy');
@@ -47,43 +46,6 @@ function tryParseEmbedding(raw) {
     const nums = parts.map(p => { const n = Number(p); return Number.isNaN(n) ? null : n; }).filter(x => x !== null);
     if (nums.length > 0) return nums;
     return null;
-}
-
-async function populateReqUserFromAuthIfPresent(req) {
-    try {
-        if (req.user && req.user.id !== undefined) return;
-        const auth = req.get('authorization') || '';
-        const m = auth.match(/^Bearer\s+(.*)$/i);
-        if (!m) return;
-        const token = m[1];
-        let payload;
-        try { payload = jwt.verify(token, JWT_SECRET); } catch (e) { return; }
-        if (!payload || !payload.id) return;
-        const u = await simDao.findAuthUser(pool, payload.id);
-        if (!u) return;
-        const org = (u.organization_id !== undefined && u.organization_id !== null) ? Number(u.organization_id) : null;
-        req.user = { id: u.id, role: u.role || null, organization_id: org };
-    } catch (e) {
-        return;
-    }
-}
-
-function isDemoRequest(req) {
-    const raw = req && req.query ? String(req.query.demo || '').trim().toLowerCase() : '';
-    return raw === '1' || raw === 'true' || raw === 'yes' || raw === 'y';
-}
-
-function getScopedOrgIdFromReq(req) {
-    const authOrgId = req && req.user && req.user.organization_id !== undefined && req.user.organization_id !== null
-        ? parseInt(req.user.organization_id, 10)
-        : null;
-    if (authOrgId !== null && Number.isFinite(authOrgId)) return authOrgId;
-
-    if (!isDemoRequest(req)) return null;
-    const demoOrgRaw = process.env.DEMO_ORGANIZATION_ID || process.env.PUBLIC_ORGANIZATION_ID || '';
-    const demoOrgId = parseInt(String(demoOrgRaw).trim(), 10);
-    if (!Number.isFinite(demoOrgId) || demoOrgId <= 0) return null;
-    return demoOrgId;
 }
 
 // GET /api/similarity/groups?projectId=12&threshold=0.8&minSize=2&mode=connected|clique&modelName=resnet50

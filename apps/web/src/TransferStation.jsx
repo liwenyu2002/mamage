@@ -1,43 +1,39 @@
+import { hasDragType, PHOTO_DRAG_TYPE, readDraggedPhotos, STATION_PHOTO_DRAG_TYPE, writeDraggedPhotos } from './utils/photoDrag';
 import React from 'react';
+import useMaxWidth from './useMaxWidth';
 import ReactDOM from 'react-dom';
-import { FolderInput } from 'lucide-react';
+import { Archive, ArrowDownToLine, ClipboardCopy, FolderInput, List, Share2, Trash2, X } from 'lucide-react';
+import { getMediaThumbnail, getPhotoId } from './utils/photoMedia';
+import './TransferStation.css';
 import { Button, Toast, Tooltip, Modal } from './ui';
-import { getAll, getCount, add, clear, getMediaKind, subscribe, removeById, PHOTO_DRAG_TYPE, STATION_PHOTO_DRAG_TYPE, canDragStationPhotos } from './services/transferStore';
+import { getAll, addMany, clear, getMediaKind, subscribe, removeById, canDragStationPhotos } from './services/transferStore';
 import { normalizeNewsPhoto } from './utils/newsPhotoSelection';
 import { resolveAssetUrl } from './services/request';
-import { formatBytes, formatDuration } from './services/zipDownload';
+import { copyContent, copyText } from './utils/clipboard';
+import { escapeHtml } from './utils/escapeHtml';
+import { formatBytes } from './utils/formatBytes';
 import { cancelDirectZipJob, getDirectZipJob, listActiveDirectZipJobs, triggerDirectDownload } from './services/directStorage';
-import { batchVideoDownload } from './services/batchVideoDownload';
+import { getBatchVideoDownload } from './services/batchVideoDownload';
 import { getToken } from './services/authService';
+import useShareLink from './useShareLink';
 import { createPublicShare } from './services/workspaceService';
 import { prepareAlbumPhotoSelection } from './services/photoAlbumTransferService';
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+async function storeItems(items) {
+  const result = await addMany(items);
+  if (!result) return;
+  const { added, duplicates, full, invalid, memoryOnly } = result;
+  const parts = [];
+  if (added) parts.push(`已存入 ${added} 项`);
+  if (duplicates) parts.push(`${duplicates} 项已在中转站`);
+  if (full) parts.push(`空间已满，${full} 项未存入`);
+  if (invalid) parts.push(`${invalid} 项缺少素材信息`);
+  if (memoryOnly) parts.push('浏览器未能保存，刷新后会丢失此次新增素材');
+  const message = parts.join('，');
+  if (full || invalid || memoryOnly) Toast.warning(message);
+  else if (added) Toast.success(message);
+  else if (duplicates) Toast.info(message);
+}
 
 function countMediaItems(items) {
   return (items || []).reduce((summary, item) => {
@@ -58,39 +54,55 @@ function getMediaLabel(item) {
   return getMediaKind(item) === 'video' ? '视频' : '照片';
 }
 
-export default function TransferStation({ onInternalShare, onCopyAlbumPhotos, hideLauncher = false, enableDraftPhotoDrag = false }) {
-  const detectMobile = React.useCallback(() => {
-    if (typeof window === 'undefined') return false;
-    const width = window.innerWidth || 0;
-    return width <= 900;
-  }, []);
+function readStationMedia() {
+  const items = getAll();
+  if (!items.length) {
+    Toast.warning('中转站为空');
+    return null;
+  }
+  const ids = items.map(getPhotoId);
+  const missing = ids.filter(id => !id).length;
+  if (missing) {
+    Toast.warning(`中转站有 ${missing} 项缺少图库编号，请移出这些素材或从相册重新存入`);
+    return null;
+  }
+  return { items, ids: [...new Set(ids)] };
+}
 
-  const [count, setCount] = React.useState(getCount());
-  const [items, setItems] = React.useState(getAll());
+export default function TransferStation({ stationSelectionRef, onInternalShare, onCopyAlbumPhotos, hideLauncher = false, enableDraftPhotoDrag = false, allowPermanentPublicShare = false }) {
+  const [items, setItems] = React.useState(getAll);
+  const count = items.length;
+  const [batchSelection, setBatchSelection] = React.useState(null);
+  const eligible = React.useMemo(() => prepareAlbumPhotoSelection(items), [items]);
+  const batchIds = React.useMemo(() => {
+    if (!batchSelection) return eligible.photoIds.slice(0, 100);
+    return eligible.photoIds.filter(id => batchSelection.has(id));
+  }, [eligible, batchSelection]);
+  const chosenIds = React.useMemo(() => new Set(batchIds), [batchIds]);
+  const eligibleIds = React.useMemo(() => new Set(eligible.photoIds), [eligible]);
+  const toggleCopyItem = id => {
+    const next = new Set(batchIds);
+    if (next.has(id)) next.delete(id);
+    else if (next.size < 100) next.add(id);
+    setBatchSelection(next);
+  };
   const [open, setOpen] = React.useState(false);
-  const [expanded, setExpanded] = React.useState(false);
-  const [shareOptionsOpen, setShareOptionsOpen] = React.useState(false);
+  const [view, setView] = React.useState('actions');
+  const triggerRef = React.useRef(null);
+  const panelRef = React.useRef(null);
+  const panelId = React.useId();
   // 防重复触发：正在执行的动作 key（'pack'/'copy'/'share'）
   const [busyKey, setBusyKey] = React.useState('');
   const busyKeyRef = React.useRef('');
   const setBusy = (k) => {busyKeyRef.current = k;setBusyKey(k);};
-  // 打包下载进度：{loaded, total, files}。服务端是流式打包(archiver 边拉边发)，没有 Content-Length，
-  // 所以 total 通常为 0 → 显示"已下载 X MB"+不定长动画条；万一有 CL 就显示真百分比。
-  const [packProgress, setPackProgress] = React.useState(null);
-  const directZipJobRef = React.useRef('');
+  const { copyShareLink, shareLinkDialog } = useShareLink();
   const [resumedDirectZipJobs, setResumedDirectZipJobs] = React.useState([]);
-  const [hoverKey, setHoverKey] = React.useState(null);
-  const [pressedKey, setPressedKey] = React.useState(null);
   const [dragOver, setDragOver] = React.useState(false);
   const [isDraggingPhoto, setIsDraggingPhoto] = React.useState(false);
-  const [panelMounted, setPanelMounted] = React.useState(false);
-  const [panelVisible, setPanelVisible] = React.useState(false);
-  const [isMobile, setIsMobile] = React.useState(() => detectMobile());
+  const isMobile = useMaxWidth(900);
   const supportsDraftDrag = enableDraftPhotoDrag && !isMobile && canDragStationPhotos();
   const canDragDraftPhotos = supportsDraftDrag && items.some(photo => getMediaKind(photo) === 'image' && normalizeNewsPhoto(photo));
   const [vvInset, setVvInset] = React.useState({ right: 0, bottom: 0 });
-  const closeTimerRef = React.useRef(null);
-  const stationRef = React.useRef(null);
   const shareExpiryOptions = React.useMemo(() => [
   { label: '1分钟', s: 60 },
   { label: '1小时', s: 3600 },
@@ -99,37 +111,11 @@ export default function TransferStation({ onInternalShare, onCopyAlbumPhotos, hi
   { label: '1天', s: 86400 },
   { label: '7天', s: 86400 * 7 },
   { label: '1个月', s: 86400 * 30 },
-  { label: '永久', s: null }],
-  []);
+  allowPermanentPublicShare ? { label: '永久', s: null } : { label: '1年', s: 86400 * 365 }],
+  [allowPermanentPublicShare]);
 
-  React.useEffect(() => {
-    const unsub = subscribe((list) => {
-      setCount((list || []).length);
-      setItems(list || []);
-    });
-    return unsub;
-  }, []);
+  React.useEffect(() => subscribe(setItems), []);
 
-  React.useEffect(() => {
-    if (typeof window === 'undefined') return undefined;
-    let frame = 0;
-    const apply = () => {
-      frame = 0;
-      setIsMobile(detectMobile());
-    };
-    const schedule = () => {
-      if (frame) return;
-      frame = window.requestAnimationFrame(apply);
-    };
-    apply();
-    window.addEventListener('resize', schedule);
-    window.addEventListener('orientationchange', schedule);
-    return () => {
-      if (frame) window.cancelAnimationFrame(frame);
-      window.removeEventListener('resize', schedule);
-      window.removeEventListener('orientationchange', schedule);
-    };
-  }, [detectMobile]);
 
   React.useEffect(() => {
     if (typeof window === 'undefined') return undefined;
@@ -172,68 +158,28 @@ export default function TransferStation({ onInternalShare, onCopyAlbumPhotos, hi
     };
   }, []);
 
-  React.useEffect(() => {
-    if (open) {
-      setPanelMounted(true);
-      const t = setTimeout(() => setPanelVisible(true), 16);
-      return () => clearTimeout(t);
-    }
-    setPanelVisible(false);
-    const t = setTimeout(() => setPanelMounted(false), 320);
-    return () => clearTimeout(t);
-  }, [open]);
-
-  React.useEffect(() => {
-    if (!panelMounted) {
-      setPanelVisible(false);
-      return;
-    }
-  }, [panelMounted]);
-
-  const handleStore = React.useCallback(() => {
-    const getter = window.__MAMAGE_GET_CURRENT_PROJECT_SELECTION;
-    if (typeof getter !== 'function') {
-      Toast.warning('当前页面没有可读取的选择，先在相册里勾选媒体后再点“存入”。');
-      return;
-    }
-    try {
-      const list = getter() || [];
-      if (!list.length) {
-        Toast.info('当前没有选中任何媒体');
-        return;
-      }
-      let added = 0;
-      let skipped = 0;
-      for (const it of list) {
-        const mapped = {
-          id: it.id || it.url || null,
-          url: it.url || it.fullUrl || it.cosUrl || it.src || it.original || null,
-          thumbSrc: it.thumbSrc || it.thumb || it.thumbUrl || it.url || null,
-          description: it.description || it.caption || it.alt || it.title || '',
-          tags: Array.isArray(it.tags) ? it.tags : it.tagList || [],
-          projectTitle: it.projectTitle || it.source || '',
-          photographerId: it.photographerId || it.photographer_id || null,
-          photographerName: it.photographerName || it.photographer_name || '',
-          faceNames: Array.isArray(it.faceNames) ? it.faceNames : Array.isArray(it.personNames) ? it.personNames : [],
-          personNames: Array.isArray(it.personNames) ? it.personNames : Array.isArray(it.faceNames) ? it.faceNames : [],
-          faces: Array.isArray(it.faces) ? it.faces : [],
-          mediaType: it.mediaType || it.media_type || it.kind || it.fileType || it.type || '',
-          mimeType: it.mimeType || it.mime_type || it.contentType || it.content_type || '',
-          playbackUrl: it.playbackUrl || it.playback_url || it.playbackSrc || ''
-        };
-        const ok = add(mapped);
-        if (ok) added += 1;else
-        skipped += 1;
-      }
-      Toast.success(`已存入 ${added} 项，重复或超限 ${skipped} 项`);
-    } catch (e) {
-      console.error('transfer store add failed', e);
-      Toast.error('存入失败');
-    }
+  const hideMenu = React.useCallback(() => {
+    setOpen(false);
+    setView('actions');
   }, []);
 
+  const changeView = next => {
+    setView(next);
+    // The old button leaves the DOM when switching panels. Keep keyboard navigation inside the new one.
+    requestAnimationFrame(() => panelRef.current?.focus({ preventScroll: true }));
+  };
+
+  const handleStore = React.useCallback(() => {
+    const readSelection = stationSelectionRef?.current;
+    if (!readSelection) return Toast.warning('先到相册里勾选要存入的照片或视频');
+    const list = readSelection();
+    if (!list.length) return Toast.info('当前没有选中任何媒体');
+    storeItems(list);
+  }, [stationSelectionRef]);
+
   const handleClear = React.useCallback(() => {
-    const count = getCount();
+    const ids = getAll().map(item => item.id || item.url);
+    const count = ids.length;
     if (!count) {
       Toast.info('中转站已是空的');
       return;
@@ -243,52 +189,13 @@ export default function TransferStation({ onInternalShare, onCopyAlbumPhotos, hi
       content: `将移除暂存的 ${count} 项媒体（不会删除相册里的原文件）。`,
       okText: '清空',
       cancelText: '取消',
-      onOk: () => {
-        clear();
-        Toast.info('已清空中转站');
+      onOk: async () => {
+        const saved = await clear(ids);
+        if (saved === null) return;
+        if (saved) Toast.info(getAll().length ? '已移除确认时的素材，保留了新加入的素材' : '已清空中转站');
+        else Toast.warning('已在本页清空，浏览器未能保存，刷新后素材可能再次出现');
       }
     });
-  }, []);
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-  const handleCancelDirectPack = React.useCallback(async (event) => {
-    if (event) event.stopPropagation();
-    const jobId = directZipJobRef.current;
-    if (!jobId) return;
-    setPackProgress((previous) => previous ? { ...previous, status: 'cancelling' } : previous);
-    try {
-      const result = await cancelDirectZipJob(jobId);
-      if (!result || !result.cancelled) throw new Error('DIRECT_ZIP_CANCEL_FAILED');
-      Toast.info('已中断压缩任务并清理临时文件');
-    } catch (err) {
-      console.error('cancel direct ZIP failed', err);
-      Toast.error('中断任务失败，请稍后重试');
-    }
   }, []);
 
   const refreshResumedDirectZipJobs = React.useCallback(async () => {
@@ -347,35 +254,18 @@ export default function TransferStation({ onInternalShare, onCopyAlbumPhotos, hi
 
   const handlePackDownload = React.useCallback(() => {
     if (busyKeyRef.current) return;
-    const list = getAll();
-    if (!list || list.length === 0) {
-      Toast.warning('中转站为空');
-      return;
-    }
-    const ids = list.map((p) => p.id).filter(Boolean);
-    if (!ids.length) {
-      Toast.warning('中转站内没有可下载的媒体 ID');
-      return;
-    }
-
-    if (ids.length !== list.length) return Toast.error('有媒体信息缺失，请重新加入中转站');
+    const selection = readStationMedia();
+    if (!selection) return;
+    const batchVideoDownload = getBatchVideoDownload();
     if (batchVideoDownload.isRunning()) return Toast.info('已有下载任务，请先查看下载进度');
-    const videosOnly = list.every((item) => getMediaKind(item) === 'video');
-    void batchVideoDownload.start(ids, { mediaKind: videosOnly ? 'video' : 'mixed', forceZip: !videosOnly });
+    const videosOnly = selection.items.every((item) => getMediaKind(item) === 'video');
+    void batchVideoDownload.start(selection.ids, { mediaKind: videosOnly ? 'video' : 'mixed', forceZip: !videosOnly });
   }, []);
 
   const createShareWithExpiry = React.useCallback(async (expiresInSeconds) => {
     if (busyKeyRef.current) return;
-    const list = getAll();
-    if (!list || list.length === 0) {
-      Toast.warning('中转站为空');
-      return;
-    }
-    const ids = list.map((p) => p.id).filter(Boolean);
-    if (!ids.length) {
-      Toast.warning('中转站内没有可分享的照片 ID');
-      return;
-    }
+    const selection = readStationMedia();
+    if (!selection) return;
 
     setBusy('share');
     try {
@@ -386,229 +276,84 @@ export default function TransferStation({ onInternalShare, onCopyAlbumPhotos, hi
 
       const body = {
         shareType: 'collection',
-        photoIds: ids,
+        photoIds: selection.ids,
         expiresInSeconds: typeof expiresInSeconds === 'number' ? expiresInSeconds : null
       };
-      const data = (await createPublicShare(body)) || {};
-      let code = data.code || data.shareCode || data.data && (data.data.code || data.data.shareCode) || null;
-      const rawUrl = data.url || data.shareUrl || data.data?.url || data.data?.shareUrl || null;
-      if (!code && rawUrl) {
-        try {
-          const m = String(rawUrl).match(/(?:\/api\/share|\/share)\/([A-Za-z0-9-_]+)/i);
-          if (m && m[1]) code = m[1];
-        } catch (e) {
-
-          // ignore
-        }}
-
-      let shareLink = null;
-      const frontendOrigin = typeof window !== 'undefined' ? String(window.location.origin).replace(/\/+$/, '') : '';
-      if (code) {
-        shareLink = `${frontendOrigin}/share/${code}`;
-      } else if (rawUrl) {
-        if (/^https?:\/\//i.test(rawUrl)) {
-          const m = String(rawUrl).match(/(?:\/api\/share|\/share)\/([A-Za-z0-9-_]+)/i);
-          if (m && m[1]) shareLink = `${frontendOrigin}/share/${m[1]}`;else
-          shareLink = rawUrl;
-        } else {
-          const m2 = String(rawUrl).match(/(?:\/api\/share|\/share)\/([A-Za-z0-9-_]+)/i);
-          if (m2 && m2[1]) shareLink = `${frontendOrigin}/share/${m2[1]}`;else
-          shareLink = `${frontendOrigin}${rawUrl.startsWith('/') ? rawUrl : '/' + rawUrl}`;
-        }
-      }
-
-      if (!shareLink) {
-        Toast.success('已创建分享（未返回可用链接）');
-        return;
-      }
-
-      try {
-        if (navigator.clipboard && navigator.clipboard.writeText) {
-          await navigator.clipboard.writeText(shareLink);
-          Toast.success('分享链接已复制到剪贴板');
-        } else {
-          const ta = document.createElement('textarea');
-          ta.value = shareLink;
-          document.body.appendChild(ta);
-          ta.select();
-          document.execCommand('copy');
-          ta.remove();
-          Toast.success('分享链接已复制到剪贴板');
-        }
-      } catch (e) {
-        Toast.info(`已创建分享：${shareLink}`);
-      }
+      const share = await createPublicShare(body);
+      await copyShareLink(share, '分享链接已复制到剪贴板');
     } catch (e) {
       console.error('create share failed', e);
       Toast.error(`创建分享失败: ${e?.message || '请求错误'}`);
     } finally {
       setBusy('');
     }
-  }, []);
+  }, [copyShareLink]);
 
   const startInternalShare = () => {
-    const ids = getAll().map((item) => Number(item.id)).filter((id) => Number.isSafeInteger(id) && id > 0);
-    if (!ids.length) return Toast.warning('中转站内没有可分享的照片');
     if (typeof onInternalShare !== 'function') return;
-    setExpanded(false);
-    setShareOptionsOpen(false);
-    setOpen(false);
-    onInternalShare(ids);
+    const selection = readStationMedia();
+    if (!selection) return;
+    hideMenu();
+    onInternalShare(selection.ids);
   };
 
   const startAlbumCopy = () => {
-    const selection = prepareAlbumPhotoSelection(getAll());
+    const selection = { photoIds: batchIds, ignoredCount: eligible.ignoredCount };
     if (!selection.photoIds.length) return Toast.warning('中转站内没有已入库的照片');
-    setExpanded(false);
-    setShareOptionsOpen(false);
-    setOpen(false);
+    hideMenu();
     onCopyAlbumPhotos(selection);
   };
-
-  const getPhotoUrl = React.useCallback((p) => {
-    const raw = p?.url || p?.original || p?.fullUrl || p?.src || p?.thumbSrc || '';
-    return raw ? resolveAssetUrl(raw) : '';
-  }, []);
 
   const handleCopyRichHtml = React.useCallback(async () => {
     if (busyKeyRef.current) return;
     const list = getAll();
-    if (!list || list.length === 0) {
-      Toast.warning('中转站为空');
-      return;
+    if (!list.length) return Toast.warning('中转站为空');
+    const rich = [], links = [];
+    for (const item of list) {
+      const src = resolveAssetUrl(item.url || item.original || item.fullUrl || item.src || item.thumbSrc);
+      if (!src) continue;
+      let url;
+      try { url = new URL(src, window.location.href); } catch { continue; }
+      if (!['https:', 'http:'].includes(url.protocol)) continue;
+      const href = escapeHtml(url.href);
+      rich.push(getMediaKind(item) === 'video'
+        ? `<a href="${href}">${escapeHtml(item.description || item.title || '视频')}</a>`
+        : `<img src="${href}" alt="${escapeHtml(item.description || '')}" />`);
+      links.push(url.href);
     }
-    const urls = list.map((p) => getPhotoUrl(p)).filter(Boolean);
-    if (!urls.length) {
-      Toast.warning('中转站内没有可用链接');
-      return;
-    }
-
-    const html = urls.map((u) => `<img src="${u}" />`).join('\n');
-    const plain = urls.join('\n');
-    const legacyCopyHtml = () => {
-      const box = document.createElement('div');
-      box.setAttribute('contenteditable', 'true');
-      box.style.position = 'fixed';
-      box.style.left = '-99999px';
-      box.style.top = '0';
-      box.style.opacity = '0';
-      box.innerHTML = html;
-      document.body.appendChild(box);
-      const selection = window.getSelection();
-      const range = document.createRange();
-      range.selectNodeContents(box);
-      selection.removeAllRanges();
-      selection.addRange(range);
-      const ok = document.execCommand('copy');
-      selection.removeAllRanges();
-      box.remove();
-      return ok;
-    };
-
+    if (!links.length) return Toast.warning('中转站内没有可用链接');
     setBusy('copy');
+    const plainText = links.join('\n');
     try {
-      if (navigator.clipboard && navigator.clipboard.write && typeof ClipboardItem !== 'undefined') {
-        try {
-          const blobHtml = new Blob([html], { type: 'text/html' });
-          const blobPlain = new Blob([plain], { type: 'text/plain' });
-          const item = new ClipboardItem({ 'text/html': blobHtml, 'text/plain': blobPlain });
-          await navigator.clipboard.write([item]);
-          Toast.success('已复制图片（富文本+链接）');
-          return;
-        } catch (e) {
-
-          // Continue to plain-text fallback for clients like WeChat input boxes.
-        }}
-
-      if (navigator.clipboard && navigator.clipboard.writeText) {
-        try {
-          const ok = legacyCopyHtml();
-          if (ok) {
-            Toast.success('已复制图片（富文本）');
-            return;
-          }
-        } catch (e) {
-
-          // fallback to plain text below
-        }await navigator.clipboard.writeText(plain);
-        Toast.success('已复制图片链接');
-        return;
-      }
-
+      await copyContent({ html: rich.join('\n'), plainText });
+      Toast.success(`已复制 ${links.length} 项素材`);
+    } catch {
       try {
-        const ok = legacyCopyHtml();
-        if (ok) {
-          Toast.success('已复制图片（富文本）');
-          return;
-        }
-      } catch (e) {
-
-        // continue to plain fallback
-      }const ta = document.createElement('textarea');
-      ta.value = plain;
-      document.body.appendChild(ta);
-      ta.select();
-      document.execCommand('copy');
-      ta.remove();
-      Toast.success('已复制图片链接');
-    } catch (e) {
-      console.error('copy rich html failed', e);
-      Toast.error('复制失败，请在 HTTPS 页面或系统浏览器重试');
-    } finally {
-      setBusy('');
-    }
-  }, [getPhotoUrl]);
-
-  const handleToggleExpand = React.useCallback(() => {
-    setExpanded((v) => !v);
+        await copyText(plainText);
+        Toast.success('已复制素材链接');
+      } catch { Toast.error('复制失败，请检查浏览器的剪贴板权限后重试'); }
+    } finally { setBusy(''); }
   }, []);
 
-  const handleToggleOpen = React.useCallback(() => {
-    setOpen((v) => {
-      const next = !v;
-      if (!next) {
-        setExpanded(false);
-        setShareOptionsOpen(false);
-      }
-      return next;
-    });
+  const handleRemove = React.useCallback(async (photo) => {
+    const key = photo.id || photo.url;
+    if (!key) return;
+    const saved = await removeById(key);
+    if (saved === null) return;
+    if (saved) Toast.success('已移出中转站');
+    else Toast.warning('已在本页移出，浏览器未能保存，刷新后素材可能再次出现');
   }, []);
 
-  const handleMouseEnter = React.useCallback(() => {
-    if (closeTimerRef.current) {
-      clearTimeout(closeTimerRef.current);
-      closeTimerRef.current = null;
-    }
-  }, []);
-
-  const handleMouseLeave = React.useCallback(() => {
-
-    // Use click-outside to close; avoid hover-leave closing which breaks precise operations.
-  }, []);
-  const handleRemove = React.useCallback((photo) => {
-    try {
-      const key = photo.id || photo.url;
-      if (!key) return;
-      removeById(key);
-      Toast.success('已从中转站删除');
-    } catch (e) {
-      console.error('remove from transfer failed', e);
-      Toast.error('删除失败');
-    }
-  }, []);
-
+  const internalDragRef = React.useRef(false);
   const handleDragOver = React.useCallback((e) => {
-    if (Array.from(e.dataTransfer.types || []).includes(STATION_PHOTO_DRAG_TYPE)) return;
-    try {
-      e.preventDefault();
-      e.dataTransfer.dropEffect = 'copy';
-      setDragOver(true);
-      setIsDraggingPhoto(true);
-      setOpen(true);
-    } catch (e2) {
-
-      // ignore
-    }}, []);
+    if (hasDragType(e.dataTransfer, STATION_PHOTO_DRAG_TYPE) || internalDragRef.current) return;
+    if (!hasDragType(e.dataTransfer, PHOTO_DRAG_TYPE) && !hasDragType(e.dataTransfer, 'application/json')) return;
+    e.preventDefault();
+    e.dataTransfer.dropEffect = 'copy';
+    setDragOver(true);
+    setIsDraggingPhoto(true);
+    setOpen(true);
+  }, []);
 
   const handleDragLeave = React.useCallback((e) => {
     try {
@@ -623,22 +368,15 @@ export default function TransferStation({ onInternalShare, onCopyAlbumPhotos, hi
 
   // 条目拖出（如拖到"合影救场"候选区）：payload 与相册拖入一致；
   // 拖出过程中自己也是 drop 目标，标记内部拖动避免"拖回自己"触发重复入站提示
-  const internalDragRef = React.useRef(false);
   const handleStationDragStart = (e) => {
     e.dataTransfer.effectAllowed = 'copy';
     e.dataTransfer.setData(STATION_PHOTO_DRAG_TYPE, 'all');
-    setPressedKey(null);
-    setOpen(false);
-    setExpanded(false);
-    setShareOptionsOpen(false);
+    hideMenu();
   };
   const handleItemDragStart = React.useCallback((e, p) => {
     internalDragRef.current = true;
     try {
-      e.dataTransfer.effectAllowed = 'copy';
-      e.dataTransfer.setData(PHOTO_DRAG_TYPE, JSON.stringify(p));
-      e.dataTransfer.setData('application/json', JSON.stringify(p));
-      e.dataTransfer.setData('text/plain', p.url || '');
+      writeDraggedPhotos(e.dataTransfer, [p]);
       if (supportsDraftDrag && getMediaKind(p) === 'image' && normalizeNewsPhoto(p)) {
         e.dataTransfer.setData(STATION_PHOTO_DRAG_TYPE, String(p.id));
       }
@@ -647,37 +385,19 @@ export default function TransferStation({ onInternalShare, onCopyAlbumPhotos, hi
   const handleItemDragEnd = React.useCallback(() => {internalDragRef.current = false;}, []);
 
   const handleDrop = React.useCallback((e) => {
-    if (Array.from(e.dataTransfer.types || []).includes(STATION_PHOTO_DRAG_TYPE)) return;
+    if (hasDragType(e.dataTransfer, STATION_PHOTO_DRAG_TYPE)) return;
     e.preventDefault();
     setDragOver(false);
     setIsDraggingPhoto(false);
     if (internalDragRef.current) {internalDragRef.current = false;return;}
 
-    let payload = null;
-    try {
-      const raw = e.dataTransfer.getData(PHOTO_DRAG_TYPE) || e.dataTransfer.getData('application/json') || '';
-      if (raw) payload = JSON.parse(raw);
-    } catch (err) {
-      payload = null;
-    }
-
-    if (!payload) {
+    const items = readDraggedPhotos(e.dataTransfer);
+    if (!items.length) {
       Toast.warning('未识别到可存入中转站的照片');
       return;
     }
 
-    const list = Array.isArray(payload) ? payload : [payload];
-    let added = 0;
-    let skipped = 0;
-    list.forEach((item) => {
-      const ok = add(item);
-      if (ok) added += 1;else
-      skipped += 1;
-    });
-
-    if (added > 0 && skipped > 0) Toast.success(`已拖入 ${added} 张，重复或超限 ${skipped} 张`);else
-    if (added > 0) Toast.success(added > 1 ? `已拖入 ${added} 张` : '已拖入中转站');else
-    Toast.warning('中转站已满或该照片已存在');
+    storeItems(items);
   }, []);
 
   React.useEffect(() => {
@@ -705,267 +425,36 @@ export default function TransferStation({ onInternalShare, onCopyAlbumPhotos, hi
 
   React.useEffect(() => {
     if (!open) return undefined;
-    const onDocClick = (e) => {
-      try {
-        const inside = e.target && typeof e.target.closest === 'function' ?
-        e.target.closest('[data-transfer-station-root=\"1\"]') :
-        null;
-        if (inside) return;
-        setOpen(false);
-        setExpanded(false);
-        setShareOptionsOpen(false);
-      } catch (err) {
-
-        // ignore
-      }};
+    const onDocClick = event => {
+      if (!event.composedPath().some(node => node.dataset?.transferStationRoot)) hideMenu();
+    };
+    const onKeyDown = event => {
+      if (event.key !== 'Escape' || event.isComposing || event.defaultPrevented || !event.composedPath().some(node => node.dataset?.transferStationRoot)) return;
+      event.preventDefault();
+      if (view !== 'actions') changeView('actions');
+      else {
+        hideMenu();
+        triggerRef.current?.focus({ preventScroll: true });
+      }
+    };
     document.addEventListener('click', onDocClick);
-    return () => document.removeEventListener('click', onDocClick);
-  }, [open]);
-
-  const getInteractiveTransform = React.useCallback((key) => {
-    const isPressed = pressedKey === key;
-    const isHovered = hoverKey === key;
-    return isPressed ? 'scale(0.98)' : isHovered ? 'translateY(-1px)' : 'none';
-  }, [hoverKey, pressedKey]);
-
-  const bindCircleEvents = React.useCallback((key) => ({
-    onMouseEnter: () => setHoverKey(key),
-    onMouseLeave: () => {
-      setHoverKey((v) => v === key ? null : v);
-      setPressedKey((v) => v === key ? null : v);
-    },
-    onPointerDown: () => setPressedKey(key),
-    onPointerUp: () => setPressedKey((v) => v === key ? null : v),
-    onPointerCancel: () => setPressedKey((v) => v === key ? null : v)
-  }), []);
-
-  const containerStyle = isMobile ? {
-    position: 'fixed',
-    right: 12,
-    bottom: 'max(12px, env(safe-area-inset-bottom))',
-    zIndex: 2100,
-    display: 'flex',
-    flexDirection: 'column',
-    alignItems: 'flex-end',
-    padding: 0,
-    borderRadius: 18,
-    transition: 'transform 180ms ease, background 180ms ease, box-shadow 180ms ease',
-    transform: `scale(${dragOver ? 1.08 : isDraggingPhoto ? 1.04 : 1})`,
-    background: 'transparent',
-    boxShadow: 'none'
-  } : {
-    position: 'fixed',
-    right: 16,
-    top: '50%',
-    zIndex: 2000,
-    display: 'flex',
-    flexDirection: 'column',
-    alignItems: 'center',
-    padding: isDraggingPhoto ? 10 : 0,
-    borderRadius: 18,
-    transition: 'transform 180ms ease, background 180ms ease, box-shadow 180ms ease, padding 180ms ease',
-    transform: `translateY(-50%) scale(${dragOver ? 1.12 : isDraggingPhoto ? 1.07 : 1})`,
-    background: isDraggingPhoto ? 'var(--app-hover, rgba(0, 0, 0, 0.09))' : 'transparent',
-    boxShadow: isDraggingPhoto ? '0 10px 26px rgba(0,0,0,0.2)' : 'none'
-  };
-
-  const triggerStyle = isMobile ? {
-    width: 58,
-    height: 58,
-    borderRadius: 999,
-    border: dragOver ? '1px solid var(--app-muted, rgba(17,17,17,0.55))' : 'var(--liquid-glass-stroke-width) solid var(--liquid-glass-border)',
-    background: dragOver ?
-    'var(--liquid-glass-material-readable)' :
-    'var(--liquid-glass-material)',
-    display: 'flex',
-    alignItems: 'center',
-    justifyContent: 'center',
-    gap: 0,
-    cursor: 'pointer',
-    userSelect: 'none',
-    transition: 'transform 140ms ease, box-shadow 140ms ease, background 140ms ease',
-    willChange: 'transform',
-    transform: getInteractiveTransform('trigger'),
-    boxShadow: open ? '0 14px 30px rgba(0,0,0,0.192), var(--liquid-glass-edge)' : 'var(--liquid-glass-shadow-tight), var(--liquid-glass-edge)',
-    backdropFilter: 'var(--liquid-glass-backdrop)',
-    WebkitBackdropFilter: 'var(--liquid-glass-backdrop)',
-    position: 'relative'
-  } : {
-    width: isDraggingPhoto ? 132 : 116,
-    height: isDraggingPhoto ? 64 : 56,
-    borderRadius: 14,
-    border: dragOver ? '1px solid var(--app-muted, rgba(17,17,17,0.55))' : 'var(--liquid-glass-stroke-width) solid var(--liquid-glass-border)',
-    background: dragOver ?
-    'var(--liquid-glass-material-readable)' :
-    'var(--liquid-glass-material)',
-    display: 'flex',
-    alignItems: 'center',
-    justifyContent: 'center',
-    gap: 8,
-    padding: '0 10px',
-    cursor: canDragDraftPhotos ? (pressedKey === 'trigger' ? 'grabbing' : 'grab') : 'pointer',
-    userSelect: 'none',
-    transition: 'transform 140ms ease, box-shadow 140ms ease, background 140ms ease',
-    willChange: 'transform',
-    transform: getInteractiveTransform('trigger'),
-    boxShadow: dragOver ? '0 14px 30px rgba(0,0,0,0.208), var(--liquid-glass-edge)' : 'var(--liquid-glass-shadow-tight), var(--liquid-glass-edge)',
-    backdropFilter: 'var(--liquid-glass-backdrop)',
-    WebkitBackdropFilter: 'var(--liquid-glass-backdrop)'
-  };
-
-  const actionButtonStyle = (key, extra = {}) => ({
-    width: '100%',
-    height: isMobile ? 40 : 36,
-    borderRadius: 999,
-    display: 'flex',
-    alignItems: 'center',
-    justifyContent: 'center',
-    boxShadow: 'var(--liquid-glass-edge), 0 8px 18px rgba(0,0,0,0.08)',
-    background: hoverKey === key ? 'var(--liquid-glass-material-readable)' : 'var(--liquid-glass-material)',
-    color: 'var(--lg-text, #000)',
-    fontSize: isMobile ? 12 : 13,
-    fontWeight: 700,
-    opacity: busyKey && busyKey === key ? 0.55 : 1,
-    pointerEvents: busyKey && busyKey === key ? 'none' : 'auto',
-    userSelect: 'none',
-    cursor: 'pointer',
-    transition: 'transform 120ms ease, box-shadow 120ms ease, background 120ms ease',
-    transform: getInteractiveTransform(key),
-    whiteSpace: 'nowrap',
-    ...extra
-  });
-
-  const actionPanelStyle = isMobile ? {
-    position: 'fixed',
-    left: 12,
-    right: 12,
-    bottom: 'calc(max(12px, env(safe-area-inset-bottom)) + 142px)',
-    display: 'flex',
-    flexDirection: 'column',
-    gap: 10,
-    alignItems: 'stretch',
-    padding: 12,
-    borderRadius: 20,
-    background: 'var(--liquid-glass-material-readable)',
-    border: 'var(--liquid-glass-stroke-width) solid var(--liquid-glass-border)',
-    boxShadow: 'var(--liquid-glass-shadow), var(--liquid-glass-edge)',
-    backdropFilter: 'var(--liquid-glass-backdrop)',
-    WebkitBackdropFilter: 'var(--liquid-glass-backdrop)',
-    overflow: 'visible',
-    opacity: panelVisible ? 1 : 0,
-    pointerEvents: panelVisible ? 'auto' : 'none',
-    transformOrigin: 'bottom center',
-    transform: panelVisible ? 'translateY(0) scale(1)' : 'translateY(18px) scale(0.98)',
-    transition: 'opacity 220ms ease, transform 300ms cubic-bezier(0.2, 0.9, 0.2, 1)',
-    zIndex: 2200,
-    maxHeight: 'min(74vh, 620px)'
-  } : {
-    position: 'absolute',
-    right: 0,
-    top: isDraggingPhoto ? 124 : 110,
-    display: 'flex',
-    flexDirection: 'column',
-    gap: 8,
-    alignItems: 'stretch',
-    width: 120,
-    padding: 10,
-    borderRadius: 14,
-    background: 'var(--liquid-glass-material-readable)',
-    border: 'var(--liquid-glass-stroke-width) solid var(--liquid-glass-border)',
-    boxShadow: 'var(--liquid-glass-shadow-tight), var(--liquid-glass-edge)',
-    backdropFilter: 'var(--liquid-glass-backdrop)',
-    WebkitBackdropFilter: 'var(--liquid-glass-backdrop)',
-    overflow: 'visible',
-    opacity: panelVisible ? 1 : 0,
-    pointerEvents: panelVisible ? 'auto' : 'none',
-    transformOrigin: 'top center',
-    transform: panelVisible ? 'translateY(0) scaleY(1)' : 'translateY(-6px) scaleY(0.72)',
-    transition: 'opacity 240ms ease, transform 300ms cubic-bezier(0.22, 1, 0.36, 1)'
-  };
+    document.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('click', onDocClick);
+      document.removeEventListener('keydown', onKeyDown);
+    };
+  }, [open, view, hideMenu]);
 
   const stationMediaSummary = formatMediaSummary(countMediaItems(items));
 
-  // 打包进度卡（桌面/手机共用）：fixed 贴视口——桌面在中转站左侧，手机浮在 FAB 上方
-  const packProgressNode = packProgress ?
-  <div
-    className="transfer-pack-progress"
-    style={{
-      position: 'fixed', zIndex: 2700,
-      ...(isMobile ?
-      { right: 12, bottom: 170 + vvInset.bottom, left: 12, width: 'auto' }
-      // 中转站浮窗占右缘 16~132px，进度卡放它左边不遮挡
-      : { right: 144, top: '50%', transform: 'translateY(-50%)', width: 212 }),
-      padding: '10px 12px', borderRadius: 12,
-      background: 'var(--app-surface, rgba(255,255,255,0.97))', border: '1px solid var(--app-line, rgba(15,23,42,0.08))',
-      boxShadow: '0 10px 26px rgba(0,0,0,0.18)', pointerEvents: 'auto'
-    }}>
-    
-      <style>{'@keyframes mm-pack-indet{0%{left:-40%}100%{left:100%}}'}</style>
-      <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 6 }}>
-        <div style={{ flex: 1, minWidth: 0, fontSize: 12, fontWeight: 700, color: 'var(--app-text, #0f172a)' }}>
-          {packProgress.phase === 'preparing' && packProgress.status === 'cancelling' ?
-        '正在中断压缩任务…' :
-        packProgress.phase === 'preparing' && packProgress.queueAhead > 0 ?
-        `正在排队准备压缩包（${packProgress.mediaSummary || `${packProgress.files} 项媒体`}）…` :
-        packProgress.phase === 'preparing' ?
-        `正在准备高速压缩包（${packProgress.mediaSummary || `${packProgress.files} 项媒体`}）…` :
-        `正在打包 ${packProgress.mediaSummary || `${packProgress.files} 项媒体`}…`}
-        </div>
-        {packProgress.phase === 'preparing' && packProgress.jobId ?
-      <button
-        className="transfer-action--danger"
-        type="button"
-        onClick={handleCancelDirectPack}
-        disabled={packProgress.status === 'cancelling'}
-        style={{ flex: '0 0 auto', border: '1px solid var(--app-line, rgba(185,28,28,0.24))', borderRadius: 7, padding: '3px 6px', background: 'var(--app-danger-fill, #fff5f5)', color: 'var(--app-danger, #b91c1c)', fontSize: 11, fontWeight: 700, cursor: packProgress.status === 'cancelling' ? 'wait' : 'pointer', opacity: packProgress.status === 'cancelling' ? 0.6 : 1 }}>
-        
-            中断
-          </button> :
-      null}
-      </div>
-      <div className="transfer-progress-track" style={{ position: 'relative', height: 6, borderRadius: 999, background: 'var(--app-hover, #e5e7eb)', overflow: 'hidden' }}>
-        {packProgress.total > 0 ?
-      <div className="transfer-progress-fill" style={{
-        position: 'absolute', left: 0, top: 0, bottom: 0,
-        width: `${Math.min(100, packProgress.loaded / packProgress.total * 100)}%`,
-        background: 'var(--app-text, linear-gradient(90deg,#2f2f2f,#101010))', borderRadius: 999, transition: 'width .12s linear'
-      }} /> :
-
-      // 服务端流式打包无总长度 → 不定长动画条，只表达"在动"
-      <div className="transfer-progress-fill" style={{
-        position: 'absolute', top: 0, bottom: 0, width: '40%', borderRadius: 999,
-        background: 'var(--app-text, linear-gradient(90deg,#2f2f2f,#101010))',
-        animation: 'mm-pack-indet 1.1s ease-in-out infinite'
-      }} />
-      }
-      </div>
-      <div style={{ fontSize: 11, color: 'var(--app-muted, #64748b)', marginTop: 6, fontVariantNumeric: 'tabular-nums' }}>
-        {packProgress.queueAhead > 0 ?
-      `前方还有 ${packProgress.queueAhead} 个任务` :
-      <>{packProgress.phase === 'preparing' ? '已处理 ' : '已下载 '}{formatBytes(packProgress.loaded)}
-            {packProgress.total > 0 ? ` / ${formatBytes(packProgress.total)}` : ''}
-            {packProgress.speedBps > 1024 ? ` · ${formatBytes(packProgress.speedBps)}/s` : ''}</>}
-      </div>
-      {packProgress.queueAhead === 0 && Number.isFinite(packProgress.etaSeconds) && packProgress.etaSeconds > 0.5 ?
-    <div style={{ fontSize: 11, color: 'var(--app-text, #0f172a)', fontWeight: 600, marginTop: 2, fontVariantNumeric: 'tabular-nums' }}>
-          剩余约 {formatDuration(packProgress.etaSeconds)}
-        </div> :
-    packProgress.queueAhead === 0 && packProgress.phase === 'preparing' && packProgress.total > 0 ?
-    <div style={{ fontSize: 11, color: 'var(--app-muted, #64748b)', marginTop: 2 }}>
-          正在测算完成时间…
-        </div> :
-    null}
-    </div> :
-  null;
-
-  const resumedTaskJobs = (resumedDirectZipJobs || []).filter((job) => job && job.id !== packProgress?.jobId);
+  const resumedTaskJobs = resumedDirectZipJobs;
   const resumedTaskTray = resumedTaskJobs.length ?
   <div
     className="transfer-task-tray"
     style={{
       position: 'fixed', zIndex: 2690,
       ...(isMobile ?
-      { left: 12, right: 12, bottom: (packProgress ? 290 : 174) + vvInset.bottom } :
+      { left: 12, right: 12, bottom: 174 + vvInset.bottom } :
       { right: 144, bottom: 18, width: 258 }),
       display: 'flex', flexDirection: 'column', gap: 8,
       padding: 10, borderRadius: 12,
@@ -1015,77 +504,7 @@ export default function TransferStation({ onInternalShare, onCopyAlbumPhotos, hi
     </div> :
   null;
 
-  const triggerNode =
-  <div
-    style={triggerStyle}
-    onClick={handleToggleOpen}
-    draggable={canDragDraftPhotos}
-    onDragStart={canDragDraftPhotos ? handleStationDragStart : undefined}
-    {...bindCircleEvents('trigger')}
-    title="中转站"
-    aria-expanded={open}
-    role="button"
-    tabIndex={0}
-    onKeyDown={(e) => {
-      if (e.key === 'Enter' || e.key === ' ') {
-        e.preventDefault();
-        handleToggleOpen();
-      }
-    }}>
-    
-      {!isMobile && <span style={{ fontSize: 13, fontWeight: 700, color: 'var(--app-text, #0f172a)', whiteSpace: 'nowrap', marginLeft: 6 }}>中转站</span>}
-      <span
-      style={isMobile ?
-      { position: 'absolute', right: -3, top: -3, minWidth: 22, height: 22, borderRadius: 11, background: 'linear-gradient(135deg, #2f2f2f, #101010)', color: '#fff', fontSize: 11, fontWeight: 700, display: 'inline-flex', alignItems: 'center', justifyContent: 'center', padding: '0 6px', border: '2px solid var(--app-line, #fff)' } :
-      { marginLeft: 'auto', minWidth: 24, height: 24, borderRadius: 12, background: 'linear-gradient(135deg, #2f2f2f, #101010)', color: '#fff', fontSize: 12, fontWeight: 700, display: 'inline-flex', alignItems: 'center', justifyContent: 'center', padding: '0 6px' }}>
-      
-        {count}
-      </span>
-    </div>;
-
-
-  const previewPanelNode =
-  <div
-    className="transfer-preview-panel"
-    style={{
-      ...(isMobile ?
-      {
-        width: '100%',
-        maxHeight: 250,
-        height: 250,
-        overflowY: 'auto',
-        overflowX: 'hidden',
-        padding: 8,
-        borderRadius: 16,
-        border: '1px solid var(--app-line, rgba(255,255,255,0.62))',
-        background: 'var(--liquid-glass-material-readable, rgba(255,255,255,0.82))',
-        boxShadow: 'var(--liquid-glass-shadow-tight, 0 10px 26px rgba(0,0,0,0.096))',
-        backdropFilter: 'blur(16px) saturate(1.35)',
-        WebkitBackdropFilter: 'blur(16px) saturate(1.35)'
-      } :
-      {
-        position: 'absolute',
-        right: 132,
-        top: 0,
-        width: 300,
-        maxHeight: 360,
-        background: 'var(--liquid-glass-material-readable, rgba(255,255,255,0.86))',
-        boxShadow: 'var(--liquid-glass-shadow, 0 18px 44px rgba(0,0,0,0.144))',
-        borderRadius: 16,
-        border: '1px solid var(--app-line, rgba(255,255,255,0.62))',
-        backdropFilter: 'blur(18px) saturate(1.4)',
-        WebkitBackdropFilter: 'blur(18px) saturate(1.4)',
-        padding: 10,
-        overflowY: 'auto',
-        overflowX: 'hidden',
-        zIndex: 2500
-      }),
-      display: 'flex',
-      flexDirection: 'column',
-      gap: 10
-    }}
-    onMouseEnter={handleMouseEnter}>
-    
+  const previewPanelNode = open && view === 'preview' && <div className="transfer-preview-panel">
       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', padding: '0 6px' }}>
         <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
           <div style={{ fontSize: 13, color: 'var(--app-text, #0f172a)', fontWeight: 700 }}>已存入 ({count})</div>
@@ -1097,16 +516,34 @@ export default function TransferStation({ onInternalShare, onCopyAlbumPhotos, hi
             内部分享
           </button>}
           <button type="button" style={{ border: 0, background: 'transparent', color: 'var(--app-text, #26333b)', fontSize: 12, cursor: 'pointer' }}
-        onClick={() => setExpanded(false)}>关闭</button>
+        onClick={() => changeView('actions')}>返回</button>
         </div>
       </div>
 
-      {onCopyAlbumPhotos && count > 0 && <Button type="tertiary" size="small" onClick={startAlbumCopy}
-        icon={<FolderInput size={15} />}>复制到相册</Button>}
+      {onCopyAlbumPhotos && eligible.photoIds.length > 0 && <>
+        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+          <span>本次已选 {batchIds.length} 张</span>
+          {eligible.photoIds.length > 100 && <select aria-label="选择复制批次" value="" onChange={event => {
+            const start = Number(event.target.value);
+            setBatchSelection(new Set(eligible.photoIds.slice(start, start + 100)));
+          }}>
+            <option value="" disabled>按批选择</option>
+            {eligible.photoIds.filter((_, i) => i % 100 === 0).map((id, i) =>
+              <option key={id} value={i * 100}>第 {i * 100 + 1}–{Math.min(eligible.photoIds.length, (i + 1) * 100)} 张</option>)}
+          </select>}
+          <button type="button" onClick={() => setBatchSelection(batchIds.length ? new Set() : null)}>
+            {batchIds.length ? '清空选择' : '选择前 ' + Math.min(100, eligible.photoIds.length) + ' 张'}
+          </button>
+        </div>
+        <Button type="tertiary" size="small" disabled={!batchIds.length} onClick={startAlbumCopy}
+          icon={<FolderInput size={15} />}>复制到相册</Button>
+      </>}
       <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-        {items && items.length ? items.map((p, idx) =>
-      <div
-        key={idx}
+        {items && items.length ? items.map((p, idx) => {
+          const thumbnail = getMediaThumbnail(p);
+          const photoId = getPhotoId(p);
+          return <div
+        key={p.id || p.url}
         className="transfer-media-item"
         draggable
         onDragStart={(e) => handleItemDragStart(e, p)}
@@ -1114,8 +551,12 @@ export default function TransferStation({ onInternalShare, onCopyAlbumPhotos, hi
         title="拖出这项素材"
         style={{ display: 'flex', alignItems: 'center', gap: 10, padding: '6px 8px', borderRadius: 12, background: 'var(--app-surface, rgba(255,255,255,0.55))', border: '1px solid var(--app-line, rgba(255,255,255,0.66))', cursor: 'grab' }}>
         
+            {onCopyAlbumPhotos && eligibleIds.has(photoId) && <input type="checkbox"
+              aria-label={`选择第 ${idx + 1} 项用于复制`} checked={chosenIds.has(photoId)}
+              disabled={!chosenIds.has(photoId) && batchIds.length >= 100}
+              onChange={() => toggleCopyItem(photoId)} />}
             <div className="transfer-thumb" style={{ width: 72, height: 72, overflow: 'hidden', borderRadius: 8, flex: '0 0 72px', background: 'var(--app-raised, #f1f5f9)', position: 'relative' }}>
-              <img src={p.thumbSrc || p.url} alt={`thumb-${idx}`} style={{ width: '100%', height: '100%', objectFit: 'cover', display: 'block' }} />
+              {thumbnail && <img src={thumbnail} alt="" loading="lazy" decoding="async" style={{ width: '100%', height: '100%', objectFit: 'cover', display: 'block' }} />}
               <span style={{ position: 'absolute', right: 4, bottom: 4, padding: '2px 5px', borderRadius: 6, background: 'rgba(15,23,42,0.78)', color: '#fff', fontSize: 10, fontWeight: 700 }}>
                 {getMediaLabel(p)}
               </span>
@@ -1132,12 +573,13 @@ export default function TransferStation({ onInternalShare, onCopyAlbumPhotos, hi
                   </> :
             p.id || p.url || '未命名'}
               </div>
+              {!photoId && <small>缺少图库编号</small>}
               <div style={{ display: 'flex', gap: 8 }}>
-                <div className="transfer-item-remove" style={{ fontSize: 12, color: 'var(--app-text, #111)', cursor: 'pointer', fontWeight: 600 }} onClick={() => handleRemove(p)}>删除</div>
+                <button type="button" className="transfer-item-remove" onClick={() => handleRemove(p)}>移出中转站</button>
               </div>
             </div>
-          </div>
-      ) :
+          </div>;
+      }) :
       <div className="transfer-empty" style={{ padding: '22px 12px', color: 'var(--app-muted, rgba(20,32,50,0.5))', textAlign: 'center', fontSize: 12.5, display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 8 }}>
             <svg width="30" height="30" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
               <path d="M4 8h16M6 8l1.2 11a2 2 0 0 0 2 1.8h5.6a2 2 0 0 0 2-1.8L18 8M9 8V6a3 3 0 0 1 6 0v2" />
@@ -1151,301 +593,54 @@ export default function TransferStation({ onInternalShare, onCopyAlbumPhotos, hi
 
 
   // Keep download state mounted while removing the media launcher from account administration.
-  if (hideLauncher) return <>{packProgressNode}{resumedTaskTray}</>;
+  if (hideLauncher) return <>{shareLinkDialog}{resumedTaskTray}</>;
 
-  if (isMobile) {
-    const mobileRight = 12 + vvInset.right;
-    const mobileBottom = 94 + vvInset.bottom;
-    const mobilePanelBottom = mobileBottom + 76;
-    const mobileActions = [
-    { key: 'store', label: '存入', onClick: () => {handleStore();setOpen(false);} },
-    { key: 'preview', label: expanded ? '收起' : '预览', onClick: () => {setExpanded((v) => !v);setShareOptionsOpen(false);} },
-    { key: 'pack', label: '打包', onClick: () => {handlePackDownload();setOpen(false);} },
-    { key: 'share', label: '分享', onClick: () => {setShareOptionsOpen((v) => !v);setExpanded(false);} },
-    { key: 'copy', label: '复制', onClick: () => {handleCopyRichHtml();setOpen(false);} },
-    { key: 'clear', label: '清空', onClick: () => {handleClear();setOpen(false);} }];
+  const runAction = action => {
+    if (isMobile) hideMenu();
+    action();
+  };
+  const actions = [
+    { label: '存入', title: '存入当前选择', Icon: FolderInput, run: () => runAction(handleStore) },
+    { label: '预览', title: '展开中转预览', Icon: List, run: () => changeView('preview') },
+    { label: '打包', title: '打包下载', Icon: ArrowDownToLine, run: () => runAction(handlePackDownload) },
+    { label: '分享', title: '分享中转站', Icon: Share2, run: () => changeView('expiry'), busy: busyKey === 'share' },
+    { label: '复制', title: '复制为富文本 (HTML)', Icon: ClipboardCopy, run: () => runAction(handleCopyRichHtml), busy: busyKey === 'copy' },
+    { label: '清空', title: '清空中转站', Icon: Trash2, run: () => runAction(handleClear), danger: true },
+  ];
 
-    const fanAngles = [-178, -160, -142, -124, -106, -88];
-    const fanRadius = 104;
-    const shareFanAngles = [-178, -166, -154, -142, -130, -118, -106, -94];
-    const shareFanRadius = 156;
-    const fabSize = 60;
+  const trigger = <button type="button" ref={triggerRef} className="station-trigger" title="中转站"
+    aria-label={isMobile ? '中转站菜单' : '中转站'} aria-controls={open ? panelId : undefined} aria-expanded={open}
+    onClick={() => open ? hideMenu() : setOpen(true)}
+    draggable={canDragDraftPhotos} onDragStart={canDragDraftPhotos ? handleStationDragStart : undefined}>
+    {open && isMobile ? <X aria-hidden="true" /> : <Archive aria-hidden="true" />}
+    {!isMobile && <span>中转站</span>}
+    <span className="station-count">{count}</span>
+  </button>;
 
-    const mobileNode =
-    <>
-        {packProgressNode}
-        {resumedTaskTray}
-        {open &&
-      <div
-        style={{
-          position: 'fixed',
-          inset: 0,
-          background: 'rgba(2,6,23,0.16)',
-          backdropFilter: 'blur(1px)',
-          zIndex: 2080
-        }}
-        onClick={() => {
-          setOpen(false);
-          setExpanded(false);
-          setShareOptionsOpen(false);
-        }} />
-
-      }
-
-        {expanded &&
-      <div
-        className="transfer-preview-shell"
-        data-transfer-station-root="1"
-        style={{
-          position: 'fixed',
-          right: mobileRight,
-          bottom: mobilePanelBottom,
-          width: 'min(92vw, 360px)',
-          maxHeight: '58vh',
-          overflowY: 'auto',
-          zIndex: 2110,
-          borderRadius: 14,
-          border: '1px solid var(--app-line, rgba(15,23,42,0.1))',
-          background: 'var(--app-surface, rgba(255,255,255,0.98))',
-          boxShadow: '0 18px 32px rgba(0,0,0,0.24)',
-          padding: 10
-        }}>
-        
-            {previewPanelNode}
+  const station = <>
+    {resumedTaskTray}{shareLinkDialog}
+    {open && isMobile && <div className="station-shade" onClick={hideMenu} />}
+    <div className={`station-launcher ${isMobile ? 'is-mobile' : 'is-desktop'}${dragOver ? ' is-drag-over' : ''}${isDraggingPhoto ? ' is-dragging' : ''}`}
+      data-transfer-station-root="1" style={isMobile ? { '--station-bottom': (94 + vvInset.bottom) + 'px', right: 12 + vvInset.right } : undefined}
+      onDragOver={handleDragOver} onDragLeave={handleDragLeave} onDrop={handleDrop}>
+      {!isMobile && <a className="station-feedback" href="https://aqzp8yijm6s.feishu.cn/share/base/form/shrcnwu5HlSiXlpt6JiqumTVKec"
+        target="_blank" rel="noopener noreferrer">反馈问题</a>}
+      {isMobile ? trigger : <Tooltip content="选中素材后存入，或直接拖到中转站" position="left">{trigger}</Tooltip>}
+      {open && <section ref={panelRef} id={panelId} className="station-panel" tabIndex={-1} aria-label="中转站操作">
+        {view === 'preview' ? previewPanelNode : <>
+          <div className="station-panel-heading"><strong>{view === 'expiry' ? '分享有效期' : '中转站'}</strong>
+            {view === 'expiry' ? <button type="button" onClick={() => changeView('actions')}>返回</button> : <span>{stationMediaSummary}</span>}
           </div>
-      }
-
-        <div
-        ref={stationRef}
-        data-transfer-station-root="1"
-        style={{
-          position: 'fixed',
-          right: mobileRight,
-          bottom: mobileBottom,
-          zIndex: 2140,
-          width: fabSize,
-          height: fabSize,
-          transform: 'translate3d(0,0,0)'
-        }}
-        onDragOver={handleDragOver}
-        onDragLeave={handleDragLeave}
-        onDrop={handleDrop}>
-        
-          <div style={{ position: 'relative', width: '100%', height: '100%' }}>
-            {mobileActions.map((a, idx) => {
-            const rad = fanAngles[idx] * Math.PI / 180;
-            const dx = Math.cos(rad) * fanRadius;
-            const dy = Math.sin(rad) * fanRadius;
-            const shown = open;
-            return (
-              <button
-                key={a.key}
-                className={a.key === 'clear' ? 'transfer-action transfer-action--danger' : 'transfer-action'}
-                title={a.key === 'preview' ? '预览列表' : a.key === 'share' ? '分享' : undefined}
-                onClick={a.onClick}
-                style={{
-                  position: 'absolute',
-                  right: 6,
-                  bottom: 6,
-                  width: 42,
-                  height: 42,
-                  border: 'var(--liquid-glass-stroke-width) solid var(--liquid-glass-border-soft)',
-                  borderRadius: 999,
-                  background: a.key === 'clear' ? 'var(--app-danger-fill, rgba(255,241,242,0.78))' : 'var(--liquid-glass-material-readable)',
-                  color: a.key === 'clear' ? 'var(--app-danger, #b91c1c)' : 'var(--app-text, #0f172a)',
-                  boxShadow: 'var(--liquid-glass-shadow-tight), var(--liquid-glass-edge)',
-                  backdropFilter: 'var(--liquid-glass-backdrop)',
-                  WebkitBackdropFilter: 'var(--liquid-glass-backdrop)',
-                  display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'center',
-                  flexDirection: 'column',
-                  fontSize: 10,
-                  fontWeight: 700,
-                  cursor: 'pointer',
-                  transform: shown ? `translate(${dx}px, ${dy}px) scale(1)` : 'translate(0,0) scale(0.7)',
-                  opacity: shown ? 1 : 0,
-                  pointerEvents: shown ? 'auto' : 'none',
-                  transition: `transform 280ms cubic-bezier(0.2, 1, 0.2, 1), opacity 180ms ease`,
-                  transitionDelay: shown ? `${idx * 18}ms` : '0ms'
-                }}>
-                
-                  <span style={{ lineHeight: 1 }}>{a.label}</span>
-                </button>);
-
-          })}
-
-            {shareExpiryOptions.map((opt, idx) => {
-            const rad = shareFanAngles[idx] * Math.PI / 180;
-            const dx = Math.cos(rad) * shareFanRadius;
-            const dy = Math.sin(rad) * shareFanRadius;
-            const shown = open && shareOptionsOpen;
-            return (
-              <button
-                key={`share-${opt.label}`}
-                className="transfer-expiry-option"
-                title={`分享有效期：${opt.label}`}
-                onClick={() => {setShareOptionsOpen(false);setOpen(false);createShareWithExpiry(opt.s);}}
-                style={{
-                  position: 'absolute',
-                  right: 6,
-                  bottom: 6,
-                  width: 46,
-                  height: 46,
-                  border: 'var(--liquid-glass-stroke-width) solid var(--app-line, rgba(0,0,0,0.12))',
-                  borderRadius: 999,
-                  background: 'var(--liquid-glass-material-readable)',
-                  color: 'var(--app-text, #111)',
-                  boxShadow: 'var(--liquid-glass-shadow-tight), var(--liquid-glass-edge)',
-                  backdropFilter: 'var(--liquid-glass-backdrop)',
-                  WebkitBackdropFilter: 'var(--liquid-glass-backdrop)',
-                  display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'center',
-                  fontSize: 11,
-                  fontWeight: 700,
-                  cursor: 'pointer',
-                  transform: shown ? `translate(${dx}px, ${dy}px) scale(1)` : 'translate(0,0) scale(0.72)',
-                  opacity: shown ? 1 : 0,
-                  pointerEvents: shown ? 'auto' : 'none',
-                  transition: 'transform 260ms cubic-bezier(0.2, 1, 0.2, 1), opacity 180ms ease',
-                  transitionDelay: shown ? `${idx * 16}ms` : '0ms'
-                }}>
-                
-                  {opt.label}
-                </button>);
-
-          })}
-
-            <button
-            onClick={handleToggleOpen}
-            style={{
-              position: 'absolute',
-              right: 0,
-              bottom: 0,
-              width: fabSize,
-              height: fabSize,
-              borderRadius: 999,
-              border: dragOver ? '1px solid var(--app-muted, #111)' : 'var(--liquid-glass-stroke-width) solid var(--liquid-glass-border)',
-              background: 'var(--liquid-glass-material-readable)',
-              boxShadow: open ? '0 12px 24px rgba(0,0,0,0.24), var(--liquid-glass-edge)' : 'var(--liquid-glass-shadow-tight), var(--liquid-glass-edge)',
-              backdropFilter: 'var(--liquid-glass-backdrop)',
-              WebkitBackdropFilter: 'var(--liquid-glass-backdrop)',
-              display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'center',
-              fontSize: 22,
-              cursor: 'pointer',
-              transform: open ? 'rotate(45deg)' : 'rotate(0deg)',
-              transition: 'transform 220ms ease, box-shadow 220ms ease'
-            }}
-            aria-expanded={open}
-            aria-label="中转站菜单">
-            
-              {open ? '+' : '📁'}
-            </button>
-
-            <span
-            style={{
-              position: 'absolute',
-              right: -2,
-              top: -2,
-              minWidth: 22,
-              height: 22,
-              borderRadius: 11,
-              background: 'linear-gradient(135deg, #2f2f2f, #101010)',
-              color: '#fff',
-              fontSize: 11,
-              fontWeight: 700,
-              display: 'inline-flex',
-              alignItems: 'center',
-              justifyContent: 'center',
-              padding: '0 6px',
-              border: '2px solid var(--app-line, #fff)'
-            }}>
-            
-              {count}
-            </span>
-          </div>
-        </div>
-      </>;
-
-    if (typeof document !== 'undefined' && document.body) {
-      return ReactDOM.createPortal(mobileNode, document.body);
-    }
-    return mobileNode;
-  }
-
-  return (
-    <div
-      ref={stationRef}
-      data-transfer-station-root="1"
-      style={containerStyle}
-      aria-label="transfer-station"
-      onMouseEnter={handleMouseEnter}
-      onMouseLeave={handleMouseLeave}
-      onDragOver={handleDragOver}
-      onDragLeave={handleDragLeave}
-      onDrop={handleDrop}>
-      
-      <a
-        href="https://aqzp8yijm6s.feishu.cn/share/base/form/shrcnwu5HlSiXlpt6JiqumTVKec"
-        target="_blank"
-        rel="noopener noreferrer"
-        style={{ textDecoration: 'none', marginBottom: 8 }}>
-        
-        <div style={{ padding: '7px 12px', borderRadius: 999, background: 'var(--liquid-glass-material-readable, rgba(255,255,255,0.72))', color: 'var(--lg-blue, #111)', fontSize: 12, fontWeight: 700, cursor: 'pointer', border: '1px solid var(--app-line, rgba(255,255,255,0.62))', boxShadow: 'var(--liquid-glass-shadow-tight, 0 8px 18px rgba(0,0,0,0.096))', backdropFilter: 'blur(12px) saturate(1.3)', WebkitBackdropFilter: 'blur(12px) saturate(1.3)' }}>反馈问题</div>
-      </a>
-
-      {packProgressNode}
-      {resumedTaskTray}
-
-      <Tooltip
-        content={'中转站：支持“存入选中”或“直接拖拽媒体”。可打包下载、复制富文本、分享外链。'}
-        position="left">
-        
-        {triggerNode}
-      </Tooltip>
-
-      {panelMounted &&
-      <div style={actionPanelStyle} onMouseEnter={handleMouseEnter}>
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-            <div style={actionButtonStyle('store')} title="存入当前选择" onClick={handleStore} {...bindCircleEvents('store')}>存入</div>
-            <div style={actionButtonStyle('expand')} title="展开中转预览" onClick={handleToggleExpand} {...bindCircleEvents('expand')}>
-              {expanded ? '收起' : '预览'}
-            </div>
-            <div style={actionButtonStyle('pack')} title="打包下载" onClick={handlePackDownload} {...bindCircleEvents('pack')}>打包</div>
-            <div style={actionButtonStyle('share')} title="分享中转站" onClick={() => setShareOptionsOpen((v) => !v)} {...bindCircleEvents('share')}>分享</div>
-            <div style={actionButtonStyle('copy')} title="复制为富文本 (HTML)" onClick={handleCopyRichHtml} {...bindCircleEvents('copy')}>复制</div>
-            <div className="transfer-action--danger" style={actionButtonStyle('clear', { background: 'var(--app-danger-fill, #fff1f2)', color: 'var(--app-danger, #b91c1c)' })} title="清空中转站" onClick={handleClear} {...bindCircleEvents('clear')}>清空</div>
-          </div>
-
-          {shareOptionsOpen &&
-        <div
-          className="transfer-expiry-menu"
-          style={{ position: 'absolute', top: 0, left: -242, width: 210, background: 'var(--app-surface, #fff)', boxShadow: '0 8px 20px rgba(0,0,0,0.14)', borderRadius: 10, padding: 8, zIndex: 2600, border: '1px solid var(--app-line, rgba(15,23,42,0.08))' }}
-          onMouseEnter={() => setShareOptionsOpen(true)}
-          onMouseLeave={() => setShareOptionsOpen(false)}>
-          
-              <div style={{ fontSize: 13, marginBottom: 8, color: 'var(--app-text, #334155)', fontWeight: 700 }}>分享过期时间</div>
-              <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-                {shareExpiryOptions.map((opt) =>
-            <button
-              key={opt.label}
-              className="transfer-expiry-option"
-              onClick={() => {setShareOptionsOpen(false);createShareWithExpiry(opt.s);}}
-              style={{ textAlign: 'left', padding: '8px 10px', borderRadius: 8, border: '1px solid var(--app-line, #e2e8f0)', background: 'var(--app-raised, #f8fafc)', cursor: 'pointer', color: 'var(--app-text, #334155)', fontWeight: 600 }}>
-              
-                    {opt.label}
-                  </button>
-            )}
-              </div>
-            </div>
-        }
-
-          {expanded && previewPanelNode}
-        </div>
-      }
-    </div>);
-
+          {view === 'expiry' ? <div className="station-expiry-grid">{shareExpiryOptions.map(option =>
+            <button type="button" key={option.label} title={'分享有效期：' + option.label} className="transfer-expiry-option"
+              onClick={() => { hideMenu(); void createShareWithExpiry(option.s); }}>{option.label}</button>)}</div>
+            : <div className="station-action-grid">{actions.map(({ label, title, Icon, run, busy, danger }) =>
+              <button type="button" title={title} key={label} disabled={busy} className={danger ? 'is-danger' : undefined} onClick={run}>
+                <Icon aria-hidden="true" />{label}
+              </button>)}</div>}
+        </>}
+      </section>}
+    </div>
+  </>;
+  return isMobile ? ReactDOM.createPortal(station, document.body) : station;
 }

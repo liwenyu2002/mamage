@@ -183,6 +183,7 @@ function heuristicPhotoSearchPlan(query) {
     return _;
   });
   const cleaned = single.remaining
+    .replace(/\bAI\s*(?=不推荐|推荐|中等)/gi, ' ')
     .replace(/(?:帮我|请|麻烦)?(?:找|搜索|检索|查找|看看|看一下|给我)/g, ' ')
     .replace(/(?:(?:画面|照片|图片|相片)(?:里|中)?)?(?:只有|仅有|只出现|单独|独自)/g, ' ')
     .replace(/(?:不要|没有)其他人|单人(?:照|照片)?/g, ' ')
@@ -353,6 +354,7 @@ function describePhotoSearchPlan(plan, matchedPeople = []) {
   if (plan.photographers.length) chips.push(`摄影师：${plan.photographers.join('、')}`);
   if (plan.mediaType === 'image') chips.push('只看照片');
   if (plan.mediaType === 'video') chips.push('只看视频');
+  if (plan.editorPick) chips.unshift(plan.editorPick === 'include' ? '人工推荐' : '排除人工推荐');
   if (plan.quality === 'recommended') chips.push('AI 推荐');
   if (plan.quality === 'medium') chips.push('中等');
   if (plan.quality === 'rejected') chips.push('不推荐');

@@ -55,6 +55,9 @@ async function main() {
         assert.equal(await preview.locator('img').count(), 30);
         assert.equal(await preview.locator('.news-draft-image-group').first().getAttribute('data-gallery-columns'), '3');
         assert.equal(await preview.locator('.news-draft-image-group').nth(1).getAttribute('data-gallery-columns'), '3');
+        const row = preview.locator('.news-draft-image-group').first().locator('figure');
+        const [first, second, third] = await Promise.all([0, 1, 2].map(i => row.nth(i).boundingBox()));
+        assert(Math.abs(first.y - third.y) < 2 && first.x < second.x && second.x < third.x, 'three preview images share a row');
         assert.equal((await preview.innerText()).includes('mamage-image-group'), false);
         await page.getByRole('tab', { name: '编辑', exact: true }).click();
         await photos.first().scrollIntoViewIfNeeded();

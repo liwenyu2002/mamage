@@ -24,6 +24,7 @@ process.env.DIRECT_VIDEO_PROXY_PART_SIZE_MB = String(8);
 const fakePool = {
   query: async (sql, params) => {
     if (/^INSERT INTO photos/i.test(String(sql).trim())) return [{ insertId: 4321 }, null];
+    if (/SELECT id, role, organization_id FROM users/i.test(sql)) return [[{ id: Number(params[0]), organization_id: 1, role: 'admin' }], null];
     if (/SELECT role FROM users/i.test(sql)) return [[{ role: 'admin' }], null];
     if (/SELECT organization_id FROM users/i.test(sql)) return [[{ organization_id: 1 }], null];
     if (/SELECT active_unit_id, view_organization_photos FROM users/i.test(sql)) return [[{ active_unit_id: null, view_organization_photos: 1 }], null];

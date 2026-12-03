@@ -2,8 +2,10 @@ const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const { execFileSync } = require('node:child_process');
 const fs = require('node:fs');
+const path = require('node:path');
+const os = require('node:os');
 const { quote, targetOptions } = require('./deploy-kubernetes.cjs');
-const { merge } = require('./deploy-kubernetes-remote.cjs');
+const { merge, assertReleaseMigrations } = require('./deploy-kubernetes-remote.cjs');
 test('deployment uses the school cluster, validates targets and only accepts immutable native bases', () => {
   assert.equal(targetOptions({}).host, 'ubuntu@10.1.131.37');
   for (const env of [{ MAMAGE_DEPLOY_HOST: 'host;exit' }, { MAMAGE_NAMESPACE: '../db' }, { MAMAGE_COMPAT_BASE_IMAGE: 'api:latest' }]) {
@@ -22,4 +24,18 @@ test('shell quoting preserves literal arguments without expansion and release va
 test('release captures effective Helm defaults, not just explicitly overridden values', () => {
   const source = fs.readFileSync(require.resolve('./deploy-kubernetes-remote.cjs'), 'utf8');
   assert.match(source, /helm\('get', 'values', options.release, '-n', options.namespace, '--all', '-o', 'json'\)/);
+});
+
+test('preflight checks the candidate migration list against the live database ledger', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mamage-release-schema-'));
+  try {
+    const write = name => fs.writeFileSync(path.join(dir, name), '');
+    assert.throws(() => assertReleaseMigrations([], dir), /No migration files/);
+    write('old.sql');
+    write('.hidden.sql');
+    assert.doesNotThrow(() => assertReleaseMigrations(['old.sql'], dir));
+    write('new.SQL');
+    assert.throws(() => assertReleaseMigrations(['old.sql'], dir), /new\.SQL/);
+    assert.doesNotThrow(() => assertReleaseMigrations(['old.sql', 'new.SQL', 'later.sql'], dir));
+  } finally { fs.rmSync(dir, {recursive:true, force:true}); }
 });

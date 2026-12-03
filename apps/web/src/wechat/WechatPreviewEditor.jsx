@@ -1,6 +1,5 @@
 import React from 'react';
-import { marked } from 'marked';
-import DOMPurify from 'dompurify';
+import { parseNewsMarkdown, sanitizeArticleHtml } from '../utils/newsMarkdown';
 import { Button } from '../ui';
 import './wechat.css';
 
@@ -19,31 +18,6 @@ function resolvePhotoPlaceholders(markdown, photosMap) {
     const url = map[String(id)];
     return `(${url || FALLBACK_IMG})`;
   });
-}
-
-// 复用站内一致的 marked 配置：关闭 headerIds/mangle 避免生成多余属性，渲染后统一走 DOMPurify
-function renderMarkdownToHtml(markdown) {
-  if (!markdown) return '';
-  try {
-    marked.setOptions({ mangle: false, headerIds: false, gfm: true });
-    return marked.parse(String(markdown));
-  } catch (e) {
-    console.error('[WechatPreviewEditor] renderMarkdownToHtml error', e);
-    return '';
-  }
-}
-
-// AI 产出的 markdown 本身不应含危险标签，但仍统一走 DOMPurify 兜底——历史上手写清洗器被绕过过
-function sanitizeHtml(dirty) {
-  try {
-    return DOMPurify.sanitize(String(dirty || ''), {
-      FORBID_TAGS: ['style', 'form', 'input', 'iframe', 'object', 'embed', 'script'],
-      FORBID_ATTR: ['style'],
-    });
-  } catch (e) {
-    console.error('[WechatPreviewEditor] sanitizeHtml error', e);
-    return '';
-  }
 }
 
 /**
@@ -68,9 +42,10 @@ export default function WechatPreviewEditor({
   const titleOver = titleLen > TITLE_LIMIT;
 
   const previewHtml = React.useMemo(() => {
-    const withRealImages = resolvePhotoPlaceholders(markdown, photosMap);
-    return sanitizeHtml(renderMarkdownToHtml(withRealImages));
-  }, [markdown, photosMap]);
+    if (mode !== 'preview') return '';
+    try { return sanitizeArticleHtml(parseNewsMarkdown(resolvePhotoPlaceholders(markdown, photosMap))); }
+    catch (error) { console.error('[WechatPreviewEditor] 预览生成失败', error); return ''; }
+  }, [mode, markdown, photosMap]);
 
   return (
     <div className="wechat-editor">

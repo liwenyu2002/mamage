@@ -33,17 +33,18 @@ async function main() {
         permissions: ['photos.view', 'projects.view', 'upload.photo'] };
       const photos = [11, 12, 13, 14].map((id, index) => ({ id, projectId: index === 1 ? 9002 : index === 2 ? 9003 : 9001,
         projectName: index === 1 ? '开幕相册' : index === 2 ? '其他相册' : '活动相册', title: `照片${id}`, type: 'normal',
-        url: '/api/image/fixture.jpg', thumbUrl: '/api/image/fixture.jpg', tags: [], aiStatus: 'done', photographerId: 7 }));
+        url: `${id === 14 ? base : ''}/api/image/${id}/DSC001.jpg`, tags: [], aiStatus: 'done', photographerId: 7 }));
       const albums = [9001, 9002, 9003].map(id => ({ id, name: photos.find(photo => photo.projectId === id).projectName,
         images: photos.filter(photo => photo.projectId === id), unitId: 1, adminId: 7, count: 2, createdAt: '2026-10-16T00:00:00Z' }));
       const groups = [{ id: 'events', name: '活动', kind: 'manual', parentId: null, projectIds: [9001] },
         { id: 'opening', name: '开幕', kind: 'manual', parentId: 'events', projectIds: [9002] },
         { id: 'outside', name: '其他', kind: 'manual', parentId: null, projectIds: [9003] },
+        { id: 'smart', name: '年度活动', kind: 'smart', rule: { text:'活动' }, projectIds:[] },
         { id: 'empty', name: '空文件夹', kind: 'manual', parentId: null, projectIds: [] }];
       const desktop = { albums, groups, scope: { userId: 7, organizationId: 2, unitId: 1 }, preferences: { pins: [], recentItems: [], colors: {}, dismissed: [] },
         canOrganize: false, canDeleteFolders: false, workspaceRevision: 1, userRevision: 1 };
       const requests = [], errors = [];
-      let writes = 0, releaseSlow;
+      let writes = 0, releaseSlow, interruptNextPage = true, pendingAnalysis = true;
       await context.route('**/api/**', async route => {
         const req = route.request(), url = new URL(req.url()), p = url.pathname;
         if (p.startsWith('/api/image/')) return route.fulfill({ contentType: 'image/jpeg', body: image });
@@ -53,12 +54,23 @@ async function main() {
           const params = Object.fromEntries(url.searchParams);
           requests.push({ ...params, unitHeader: req.headers()['x-mamage-unit-id'] });
           if (params.q === '慢查询') await new Promise(resolve => { releaseSlow = resolve; });
-          const selected = params.projectId ? photos.filter(photo => photo.projectId === Number(params.projectId))
-            : params.folderId === 'empty' ? [] : params.folderId === 'opening' ? [photos[1]]
+          const progressQuery = params.q === '待分析横幅' && Boolean(params.projectId);
+          const selected = progressQuery && pendingAnalysis ? [] : params.projectId ? photos.filter(photo => photo.projectId === Number(params.projectId))
+            : params.folderId === 'smart' ? [photos[0]] : params.folderId === 'empty' ? [] : params.folderId === 'opening' ? [photos[1]]
               : params.folderId === 'events' ? [photos[0], photos[1], photos[3]] : photos;
           const page = Number(params.page || 1), batchSize = params.projectId ? 1 : 2;
-          const list = page === 1 ? selected.slice(0, batchSize) : selected.slice(batchSize);
+          if (params.folderId === 'events' && page === 2 && interruptNextPage) {
+            interruptNextPage = false;
+            return route.fulfill({contentType:'application/x-ndjson',body:'{"type":"error"}\n'});
+          }
+          const list = (page === 1 ? selected.slice(0, batchSize) : selected.slice(batchSize))
+            .map((photo, index) => ({ ...photo, matchEvidence: index === 1
+              ? { source: 'ocr', text: '发言', excerpt: '青年代表发言交流会' }
+              : { source: 'visual', person: '甲老师', text: '发言' } }));
           const search = { aiUsed: true, chips: ['人物：甲老师', '内容：发言'], scope: { type: params.folderId ? 'folder' : params.projectId ? 'album' : 'workspace', id: params.folderId || params.projectId } };
+          if (progressQuery) { search.chips = ['内容：横幅']; search.aiUsed = false; }
+          if (progressQuery && pendingAnalysis) search.analysisProgress = {visiblePhotos:4, pendingPhotos:2};
+          if (params.q === '等待核验') search.visual = {pending:1, uncertain:0, retryAfterMs:1000};
           if (params.q === '范围异常') search.scope = { type: 'workspace' };
           const metadata = { page, total: selected.length, hasMore: page === 1 && selected.length > batchSize, search };
           return route.fulfill({ contentType: 'application/x-ndjson', body: [
@@ -72,6 +84,7 @@ async function main() {
         else if (p === '/api/projects/list') data = { list: albums, total: 3, hasMore: false };
         else if (p === '/api/projects') data = albums;
         else if (p === '/api/projects/import-status') data = { statuses: {} };
+        else if (p === '/api/projects/9001') data = { ...albums[0], images:[null,photos[0].url,photos[3].url], photo_ids:[999,11,14], photos:[photos[3],photos[0]] };
         else if (/^\/api\/projects\/\d+$/.test(p)) data = albums.find(album => album.id === Number(p.split('/').at(-1))) || {};
         else if (/^\/api\/photos\/\d+$/.test(p)) data = photos.find(photo => photo.id === Number(p.split('/').at(-1))) || {};
         return route.fulfill({ contentType: 'application/json', body: JSON.stringify(data) });
@@ -99,37 +112,82 @@ async function main() {
       const first = await waitRequest(0, request => request.folderId === 'events');
       assert.equal(first.smart, '1'); assert.equal(first.stream, '1'); assert.equal(first.projectId, undefined); assert.equal(first.unitHeader, '1');
       await page.locator('.scoped-search-photo').nth(1).waitFor();
+      assert.equal(await page.locator('.scoped-search-photo').first().getAttribute('aria-describedby') !== null, true);
+      assert.equal(await page.locator('.scoped-search-photo .search-match-evidence').first().innerText(),'画面核验 · 甲老师 · 发言');
+      const ocrEvidence = page.locator('.scoped-search-photo .search-match-evidence').nth(1);
+      assert.equal(await ocrEvidence.innerText(), '图中文字 · 青年代表发言交流会');
+      assert.equal(await ocrEvidence.locator('mark').allTextContents().then(values => values.join('')), '发言');
       await page.getByRole('button', { name: '加载更多', exact: true }).click();
+      await page.locator('.scoped-search').getByRole('alert').waitFor();
+      assert.equal(await page.locator('.scoped-search-photo').count(),2);
+      await page.getByRole('button',{name:'重试',exact:true}).click();
       await page.locator('.scoped-search-photo').nth(2).waitFor();
+      assert.deepEqual(requests.filter(r=>r.folderId==='events').map(r=>r.page), ['1','2','2']);
       assert.ok(requests.some(request => request.folderId === 'events' && request.page === '2'));
       assert.equal(await page.locator('.scoped-search-photo').count(), 3);
       assert.ok(await page.locator('.scoped-search').innerText().then(text => text.includes('本文件夹及子文件夹')));
       assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1));
-      await page.waitForTimeout(300);
-      if (artifactDir) await page.screenshot({ path: path.join(artifactDir, `folder-${style}-${width}.png`) });
+      await page.locator('.scoped-search[aria-busy="false"]').waitFor();
+      assert.equal(await page.getByText('检索完成 · 已显示 3 张', {exact:true}).count(), 0);
+      if (width <= 768) assert.equal(await page.getByRole('textbox', {name:'文件夹内智能检索', exact:true}).count(), 0);
+      if (artifactDir) await page.screenshot({ animations:'disabled', path: path.join(artifactDir, `folder-${style}-${width}.png`) });
 
       await page.getByRole('button', { name: '打开照片 照片11', exact: true }).click();
       await page.locator('.viewer-topbar-close').waitFor();
       assert.equal(new URL(page.url()).searchParams.get('projectId'), '9001');
       await page.locator('.viewer-topbar-close').click();
+      for (const id of [11,14]) {
+        const thumb = page.locator(`.detail-photo-item[data-photo-id="${id}"] img.detail-photo-img`).first();
+        await thumb.waitFor();
+        assert.equal(new URL(await thumb.getAttribute('src'),base).pathname,`/api/image/${id}/DSC001.jpg`);
+      }
       const beforeAlbum = requests.length;
       const albumInput = page.getByRole('textbox', { name: '当前相册内智能检索', exact: true });
       await albumInput.fill('甲老师发言'); await albumInput.press('Enter');
       const albumRequest = await waitRequest(beforeAlbum, request => request.projectId === '9001');
       assert.equal(albumRequest.smart, '1'); assert.equal(albumRequest.folderId, undefined);
       await page.getByText('当前相册内检索', { exact: true }).waitFor();
+      if (width <= 768) assert.equal(await page.locator('.detail-search-row input:visible').count(), 0);
+      assert.equal(await page.locator('.detail-photo-item .search-match-evidence').first().textContent(),'画面核验 · 甲老师 · 发言');
+      assert.ok(await page.locator('.detail-photo-item .search-match-evidence').first().isVisible(), 'The reason for a match is visible on the photo');
+      const albumPhoto = page.locator('.detail-photo-item').first().getByRole('button', {name:/打开照片/});
+      const describedBy = await albumPhoto.getAttribute('aria-describedby');
+      assert.ok(describedBy && await page.evaluate(id => document.getElementById(id)?.textContent.includes('发言'), describedBy));
       await page.getByRole('button', { name: '加载更多检索结果', exact: true }).click();
       await waitRequest(beforeAlbum, request => request.projectId === '9001' && request.page === '2');
       await page.waitForFunction(() => document.querySelectorAll('.detail-photo-item').length === 2);
       assert.equal(new URL(page.url()).searchParams.get('projectId'), '9001');
-      if (artifactDir) await page.screenshot({ path: path.join(artifactDir, `album-${style}-${width}.png`) });
+      if (artifactDir) await page.screenshot({ animations:'disabled', path: path.join(artifactDir, `album-${style}-${width}.png`) });
+      await albumPhoto.focus();
+      await albumPhoto.press('Enter');
+      await page.waitForURL(url => url.searchParams.get('photoId') === '11');
+      await page.goBack();
+      await page.waitForURL(url => !url.searchParams.has('photoId') && url.searchParams.has('q'));
+      await albumInput.fill('待分析横幅'); await albumInput.press('Enter');
+      await page.getByText('本相册可见的 4 张照片中，有 2 张正在等待或进行画面分析。', {exact:true}).waitFor();
+      assert.equal(await page.locator('.detail-photo-item').count(), 0);
+      if (artifactDir) await page.screenshot({animations:'disabled', path:path.join(artifactDir, `analysis-${style}-${width}.png`)});
+      await page.locator('.scoped-search-heading').getByText('待分析横幅', {exact:true}).waitFor();
+      pendingAnalysis = false;
+      await page.getByRole('button', {name:'重新检索',exact:true}).click();
+      await page.locator('.detail-photo-item').first().waitFor();
+      assert.equal(await page.getByText(/正在等待或进行画面分析/).count(), 0);
+      await albumInput.fill('等待核验'); await albumInput.press('Enter');
+      await page.getByText(/正在核验目标人物/).waitFor();
+      await page.evaluate(() => localStorage.setItem('mamage_jwt_token', 'next-fixture-session'));
+      await page.getByRole('alert').filter({hasText:'登录账号已切换'}).waitFor({timeout:5000});
+      assert.equal(await page.locator('.detail-photo-item').count(), 0);
+      assert.equal(requests.filter(request => request.q === '等待核验').length, 1);
+      await albumInput.fill('范围异常'); await albumInput.press('Enter');
+      await page.locator('.detail-header--search-only').getByRole('alert').waitFor();
+      assert.equal(await page.locator('.detail-photo-item').count(),0, 'A response explicitly scoped to the workspace cannot populate an album search');
       await page.locator('.mamage-search-clear').click();
       await page.waitForTimeout(500);
       assert.equal(await page.locator('.detail-header--search-only').count(), 0);
 
       await page.goto(base, { waitUntil: 'domcontentloaded' }); await page.locator('.album-desktop').waitFor();
       await openFolder('活动');
-      const local = page.getByRole('textbox', { name: '文件夹内智能检索', exact: true });
+      const local = page.getByRole('textbox', { name: width <= 768 ? '当前文件夹内智能检索' : '文件夹内智能检索', exact: true });
       const slowStart = requests.length;
       await local.fill('慢查询'); await local.press('Enter');
       await waitRequest(slowStart, request => request.q === '慢查询');
@@ -138,16 +196,39 @@ async function main() {
       await openFolder('空文件夹');
       releaseSlow?.();
       const emptyStart = requests.length;
-      const emptyInput = page.getByRole('textbox', { name: '文件夹内智能检索', exact: true });
+      const emptyInput = page.getByRole('textbox', { name: width <= 768 ? '当前文件夹内智能检索' : '文件夹内智能检索', exact: true });
       await emptyInput.fill('甲老师发言'); await emptyInput.press('Enter');
       await waitRequest(emptyStart, request => request.folderId === 'empty');
       await page.getByText('此范围内没有匹配的照片', { exact: true }).waitFor();
       assert.equal(await page.locator('.scoped-search-photo').count(), 0);
       await emptyInput.fill('范围异常'); await emptyInput.press('Enter');
-      await page.locator('.scoped-search-error').waitFor();
+      await page.locator('.scoped-search').getByRole('alert').waitFor();
       assert.equal(await page.locator('.scoped-search-photo').count(), 0, 'an older server ignoring folderId must not display global results');
+      await page.goto(base + '/?folder=smart&q=论坛');
+      await page.getByText('符合智能文件夹规则的相册', {exact:true}).waitFor();
+      await page.locator('.scoped-search-photo').first().waitFor();
+      assert.equal(await page.locator('.scoped-search-photo').count(), 1);
+      assert.equal(await page.getByText('本文件夹及子文件夹', {exact:true}).count(), 0);
+      const missingStart = requests.length;
+      await page.goto(base + '/?folder=removed&q=旧文件夹');
+      await page.getByRole('alert').filter({hasText:'文件夹已移除或无权访问'}).waitFor();
+      assert.equal(requests.length, missingStart, 'An unavailable folder must never be searched as the whole workspace');
+      await page.getByRole('button', {name:'返回小组空间'}).click();
+      const workspaceInput = page.getByRole('textbox', {name:'小组空间智能检索', exact:true});
+      await workspaceInput.fill('开幕'); await workspaceInput.press('Enter');
+      await page.getByRole('region', {name:'小组空间智能检索结果'}).waitFor();
+      assert.ok(await page.locator('.scoped-search-resources').getByRole('button', {name:'开幕',exact:true}).isVisible(), 'Local workspace search includes folder names');
+      assert.equal(new URL(page.url()).searchParams.get('folder'), 'all');
+      await page.reload();
+      await page.getByRole('region', {name:'小组空间智能检索结果'}).waitFor();
+      const workspaceHeader = page.getByRole('textbox', {name:'当前小组内智能检索',exact:true});
+      await workspaceHeader.fill('活动'); await workspaceHeader.press('Enter');
+      await page.waitForURL(url => url.searchParams.get('q') === '活动');
+      await page.locator('.mamage-search-clear').click();
+      await page.waitForURL(url => !url.searchParams.has('q') && !url.searchParams.has('folder'));
       assert.deepEqual(errors, []); assert.equal(writes, 0);
-      results.push({ style, width, folderScope: true, albumScope: true, pagination: true, openTargetPhoto: true, emptyFolder: true, noWrites: true, noErrors: true });
+      results.push({ style, width, folderScope: true, albumScope: true, paginationRetry: true, matchEvidence: true,
+        openTargetPhoto: true, mixedAlbumUrls: true, emptyFolder: true, missingFolderNoSearch: true, workspaceScopeRestore: true, smartFolderScope: true, albumAnalysisProgress: true, noWrites: true, noErrors: true });
       await context.close();
     }
     console.log(JSON.stringify({ status: 'passed', cases: results }));

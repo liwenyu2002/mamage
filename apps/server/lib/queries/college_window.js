@@ -1,4 +1,5 @@
 const { pool } = require('../../db');
+const { publishedThumbnail } = require('../college_window_media');
 const { buildMediaUrl } = require('../media_access');
 const { displayPhotoRow } = require('../photo_tone/artifacts.cjs');
 const { safeText, publicationText, deliveryTags, DELIVERY_PATH, PUBLIC_IMAGE_PATH, RESTRICTED_TAGS, ANONYMIZED_TAGS } = require('../college_window_policy');
@@ -58,7 +59,8 @@ function candidateWhere(scope, workspace, excluded = [], contentFilter) {
 
 const SOURCE_COLUMNS = `p.id, p.project_id AS projectId, p.url AS sourceKey, p.url, p.thumb_url AS thumbUrl,
   p.adjustments, p.tags, p.type, pr.name AS albumName,
-  CASE WHEN p.ai_status = 'done' THEN COALESCE(NULLIF(p.description, ''), p.detailed_description) END AS aiDescription`;
+  CASE WHEN p.ai_status = 'done' THEN IF(p.description_source = 'editor', p.description,
+    COALESCE(NULLIF(p.description, ''), p.detailed_description)) END AS aiDescription`;
 
 async function lockSourceUnit(scope, conn) {
   const [[unit]] = await conn.query('SELECT id FROM organization_units WHERE id = ? AND organization_id = ? AND archived_at IS NULL FOR UPDATE',
@@ -155,9 +157,9 @@ async function publishedFolderPaths(scope, photos, db) {
 }
 
 const PUBLICATION_COLUMNS = `w.id, w.photo_id AS photoId, w.width, w.height, w.sha256, w.metadata, w.published_at AS publishedAt,
-  w.original_url IS NOT NULL AS original, p.thumb_url AS thumbUrl, p.tags, p.project_id AS projectId, pr.name AS albumTitle`;
+  w.original_url AS originalUrl, p.thumb_url AS thumbUrl, p.tags, p.project_id AS projectId, pr.name AS albumTitle`;
 
-function publicShape(row, folders = []) {
+function publicShape(row, unitId, folders = []) {
   const metadata = typeof row.metadata === 'string' ? JSON.parse(row.metadata) : row.metadata;
   const title = safeText(row.albumTitle, 160);
   return { id: row.id, width: row.width, height: row.height, sha256: row.sha256, publishedAt: row.publishedAt,
@@ -165,7 +167,8 @@ function publicShape(row, folders = []) {
     peopleNames: metadata?.peopleNames ?? [], description: metadata?.description ?? null,
     tags: deliveryTags(row.tags),
     imagePath: `${DELIVERY_PATH}/photos/${row.id}/image`,
-    ...(row.original ? { publicImagePath: `${PUBLIC_IMAGE_PATH}/${row.id}` } : {}) };
+    ...(row.originalUrl ? { publicImagePath: `${PUBLIC_IMAGE_PATH}/${row.id}` } : {}),
+    ...(publishedThumbnail(row, unitId) ? { thumbnailPath: `${PUBLIC_IMAGE_PATH}/${row.id}?size=thumbnail` } : {}) };
 }
 
 async function listPublished(scope, workspace, { after, limit }, db = pool) {
@@ -179,9 +182,9 @@ async function listPublished(scope, workspace, { after, limit }, db = pool) {
   const folders = await publishedFolderPaths(scope, page, db);
   return {
     photos: page.map(row => {
-      const photo = publicShape(row, folders.get(Number(row.projectId)));
+      const photo = publicShape(row, scope.unitId, folders.get(Number(row.projectId)));
       return workspace ? { ...photo, photoId: row.photoId,
-        ...(row.original && row.thumbUrl ? { thumbUrl: buildMediaUrl(row.thumbUrl,
+        ...(row.originalUrl && row.thumbUrl ? { thumbUrl: buildMediaUrl(row.thumbUrl,
           { userId: workspace.userId, photoId: row.photoId }) } : {}) } : photo;
     }),
     nextCursor: rows.length > limit ? rows[limit - 1].id : null,
@@ -190,7 +193,7 @@ async function listPublished(scope, workspace, { after, limit }, db = pool) {
 
 async function getPublished(scope, workspace, id, db = pool) {
   const eligible = sourceWhere(scope, workspace);
-  const [rows] = await db.query(`SELECT w.object_key AS objectKey, w.original_url AS originalUrl, w.sha256 FROM college_window_photos w
+  const [rows] = await db.query(`SELECT w.object_key AS objectKey, w.original_url AS originalUrl, p.thumb_url AS thumbUrl, w.sha256 FROM college_window_photos w
     JOIN photos p ON p.id = w.photo_id ${SOURCE_JOIN}
     WHERE w.id = ? AND w.organization_id = ? AND w.unit_id = ? AND w.revoked_at IS NULL
       AND ${eligible.sql} AND ${CURRENT_PUBLICATION}`,

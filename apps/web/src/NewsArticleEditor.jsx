@@ -13,6 +13,8 @@ import { MAX_WECHAT_GROUP_PHOTOS, draftGalleryColumns } from './utils/newsImageG
 import { beginDrag, registerDropZone } from './wechat/pointerDrag';
 import NewsPhotoPicker from './NewsPhotoPicker';
 import NewsBlockControls from './NewsBlockControls';
+import NewsSourcePhoto from './NewsSourcePhoto';
+import { indexArticleDescriptions, indexArticlePhotoReferences } from './utils/newsPhotoSelection';
 
 const plugins = callbacks => [keymap({
   'Mod-z': () => { callbacks.current.onUndo?.(); return true; },
@@ -33,7 +35,8 @@ const plugins = callbacks => [keymap({
     return true;
   },
 }), keymap(baseKeymap)];
-export default function NewsArticleEditor({ markdown, onChange, title, onChangeTitle, onPhotosAdded, onSelectionChange, highlight, onUndo, onRedo }) {
+export default function NewsArticleEditor({ markdown, photos, workspaceId, onChange, title, onChangeTitle, onPhotosAdded, onSelectionChange, highlight, onUndo, onRedo }) {
+  const altFor = React.useMemo(() => indexArticleDescriptions(photos), [photos]);
   const host = React.useRef(null), view = React.useRef(null), emitted = React.useRef(markdown);
   const callbacks = React.useRef(null); callbacks.current = { onChange, onSelectionChange, onUndo, onRedo };
   const editSession = React.useRef(`manual-${Date.now()}-${Math.random().toString(36).slice(2)}`);
@@ -41,6 +44,8 @@ export default function NewsArticleEditor({ markdown, onChange, title, onChangeT
   const captureRef = React.useRef(null), pointerDown = React.useRef(false);
   const highlighted = React.useRef(highlight); highlighted.current = highlight;
   const captionEditing = React.useRef(null);
+  const resolvePhotoId = React.useMemo(() => indexArticlePhotoReferences(photos), [photos]);
+  const [sourcePhoto, setSourcePhoto] = React.useState(null);
   const [editorDoc, setEditorDoc] = React.useState(null);
   const [picking, setPicking] = React.useState(null), [insertError, setInsertError] = React.useState('');
   const [missingTitle, setMissingTitle] = React.useState(false);
@@ -62,7 +67,7 @@ export default function NewsArticleEditor({ markdown, onChange, title, onChangeT
   };
   React.useLayoutEffect(() => {
     const editor = new EditorView(host.current, {
-      state: EditorState.create({ schema, doc: editorDocument(markdown), plugins: plugins(callbacks) }),
+      state: EditorState.create({ schema, doc: editorDocument(markdown, altFor), plugins: plugins(callbacks) }),
       attributes: { class: 'news-edit-document', 'aria-label': '内容稿正文', spellcheck: 'false' },
       decorations: state => {
         const decorations = []; let paragraph = 0, index = 0, titleFound = false;
@@ -236,11 +241,25 @@ export default function NewsArticleEditor({ markdown, onChange, title, onChangeT
     if (markdown === emitted.current || !view.current) return;
     emitted.current = markdown;
     captionEditing.current = null;
-    const doc = editorDocument(markdown), position = Math.min(view.current.state.selection.from, doc.content.size);
+    const doc = editorDocument(markdown, altFor), position = Math.min(view.current.state.selection.from, doc.content.size);
     view.current.updateState(EditorState.create({ schema, doc, selection: TextSelection.near(doc.resolve(position)), plugins: plugins(callbacks) }));
     setEditorDoc(doc);
     updateMeta(view.current.state.doc);
-  }, [markdown]);
+  }, [markdown, altFor]);
+  React.useLayoutEffect(() => {
+    const editor = view.current;
+    if (!editor) return;
+    const transaction = editor.state.tr;
+    editor.state.doc.forEach((node, pos) => {
+      if (node.type.name !== 'photo') return;
+      const altText = altFor(node.attrs.href) ?? null;
+      if (altText !== node.attrs.altText) transaction.setNodeMarkup(pos, null, { ...node.attrs, altText });
+    });
+    if (transaction.docChanged) {
+      editor.updateState(editor.state.apply(transaction.setMeta('addToHistory', false)));
+      setEditorDoc(editor.state.doc);
+    }
+  }, [altFor]);
   React.useLayoutEffect(() => { view.current?.setProps({}); }, [highlight]);
   const insert = (pos, content = schema.nodes.paragraph.create()) => {
     const editor = view.current, transaction = editor.state.tr.insert(pos, content);
@@ -254,6 +273,12 @@ export default function NewsArticleEditor({ markdown, onChange, title, onChangeT
     if (action === 'menu') return;
     if (action === 'insert') { insert(target.pos); return; }
     const node = editor.state.doc.nodeAt(target.pos); if (!node?.isBlock) return;
+    if (action === 'source') {
+      const id = node.type.name === 'photo' && resolvePhotoId(node.attrs.href);
+      if (id) setSourcePhoto({ id, href: node.attrs.href, caption: node.textContent, workspaceId, doc: editor.state.doc,
+        trigger: host.current?.closest('.news-article-editor')?.querySelector(`[data-news-block-handle="${target.index}"]`) });
+      return;
+    }
     if (action === 'insertBefore' || action === 'insertAfter') { insert(target.pos + (action === 'insertAfter' ? node.nodeSize : 0)); return; }
     if (action === 'photo') { setPicking({ pos: target.pos + node.nodeSize, doc: editor.state.doc }); return; }
     if (['splitBefore', 'splitAfter', 'mergeNext'].includes(action)) {
@@ -294,9 +319,14 @@ export default function NewsArticleEditor({ markdown, onChange, title, onChangeT
   };
   return <div className="news-article-editor" aria-label="编辑稿件">
     {missingTitle ? <TextArea className="news-edit-title" aria-label="稿件标题" value={title || ''} rows={2} onChange={onChangeTitle} /> : null}
-    <NewsBlockControls editorRef={view} revision={editorDoc} onAction={blockAction}><div ref={host} /></NewsBlockControls>
+    <NewsBlockControls editorRef={view} revision={editorDoc} resolvePhotoId={resolvePhotoId} onAction={blockAction}><div ref={host} /></NewsBlockControls>
     {insertError ? <p role="alert" className="news-input-error">{insertError}</p> : null}
-    {picking ? <NewsPhotoPicker photos={[]} onClose={() => setPicking(null)} onConfirm={photos => {
+    {sourcePhoto && sourcePhoto.doc === editorDoc && sourcePhoto.workspaceId === workspaceId && resolvePhotoId(sourcePhoto.href) === sourcePhoto.id &&
+      <NewsSourcePhoto id={sourcePhoto.id} workspaceId={workspaceId} label="核对配图原图" caption={sourcePhoto.caption} onClose={() => {
+        setSourcePhoto(null);
+        if (sourcePhoto.trigger?.isConnected) sourcePhoto.trigger.focus({preventScroll:true});
+      }} />}
+    {picking ? <NewsPhotoPicker workspaceId={workspaceId} photos={[]} onClose={() => setPicking(null)} onConfirm={photos => {
       const editor = view.current;
       if (picking.doc !== editor.state.doc) { setInsertError('正文已变化，请重新选择插入位置'); setPicking(null); return; }
       const existing = new Set(); editor.state.doc.forEach(node => { if (node.type.name === 'photo') existing.add(node.attrs.href); });
@@ -306,7 +336,7 @@ export default function NewsArticleEditor({ markdown, onChange, title, onChangeT
       for (let i = 0; i < added.length; i += MAX_WECHAT_GROUP_PHOTOS) {
         const group = added.slice(i, i + MAX_WECHAT_GROUP_PHOTOS);
         const galleryId = newEditorGalleryId();
-        nodes.push(...group.map(photo => schema.nodes.photo.create({ href: photo.url || photo.thumbUrl,
+        nodes.push(...group.map(photo => schema.nodes.photo.create({ href: photo.url || photo.thumbUrl, altText: photo.altText ?? null,
           galleryId, galleryColumns: draftGalleryColumns(group.length) })));
       }
       if (nodes.length) { insert(picking.pos, nodes); onPhotosAdded?.(added); } setPicking(null);

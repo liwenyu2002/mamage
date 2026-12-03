@@ -1,7 +1,9 @@
 const path = require('path');
 const { pool } = require('../db');
 const cosStorage = require('./cos_storage');
-const { copyUsablePhotoFaces } = require('./queries/faces');
+const { getBakedEdit } = require('./photo_tone/artifacts.cjs');
+const { copiedAdjustments, planCopiedRender, copiedAiStatus, copyPhotoAnalysis, startLegacyAnalysis } = require('./photo_copy_metadata');
+const { saveCopiedEdits, useCurrentPermissionReads } = require('./queries/photo_album_transfer');
 
 const MEDIA_FIELDS = ['url', 'thumb_url', 'public_download_url', 'playback_url'];
 let pumping = false;
@@ -57,9 +59,12 @@ async function prepareManifest(job, share, photos) {
   const copies = [];
   let estimatedBytes = 0;
   for (const photo of photos) {
-    for (const field of MEDIA_FIELDS) {
-      if (!photo[field]) continue;
-      const sourceKey = cosStorage.keyFromUrlOrPath(photo[field]);
+    const baked = getBakedEdit(photo);
+    const assets = MEDIA_FIELDS.map(field => [field, photo[field]]);
+    if (baked) assets.push(['bakedUrl', baked.url], ['bakedThumb', baked.thumbUrl]);
+    for (const [field, path] of assets) {
+      if (!path) continue;
+      const sourceKey = cosStorage.keyFromUrlOrPath(path);
       if (!sourceKey || !sourceKey.startsWith('uploads/') || !cosStorage.isSafeKey(sourceKey)) {
         throw new Error('COPY_SOURCE_OUTSIDE_STORAGE');
       }
@@ -68,7 +73,7 @@ async function prepareManifest(job, share, photos) {
       if (!Number.isSafeInteger(bytes) || bytes < 0) throw new Error('COPY_SOURCE_SIZE_INVALID');
       estimatedBytes += bytes;
       copies.push({ photoId: photo.id, field, sourceKey,
-        destinationKey: destinationKey(job, photo.id, field, sourceKey), bytes });
+        destinationKey: MEDIA_FIELDS.includes(field) ? destinationKey(job, photo.id, field, sourceKey) : null, bytes });
     }
   }
   const limit = Number(process.env.ORGANIZATION_COPY_MAX_BYTES_PER_JOB || 0);
@@ -169,9 +174,10 @@ async function insertCopiedAlbum(conn, job, share) {
   return { projectId: newProjectId, sectionMap };
 }
 
-async function commitCopy(job, share, photos, manifest) {
+async function commitCopy(job, share, photos, manifest, createdEdits, commitState) {
   const conn = await pool.getConnection();
   try {
+    await useCurrentPermissionReads(conn);
     await conn.beginTransaction();
     await verifyShareAndRecipient(job, conn);
     let projectId = job.target_project_id;
@@ -189,10 +195,12 @@ async function commitCopy(job, share, photos, manifest) {
     }
     const destinationsByPhoto = new Map();
     for (const item of manifest.copies) {
+      if (!item.destinationKey) continue;
       if (!destinationsByPhoto.has(Number(item.photoId))) destinationsByPhoto.set(Number(item.photoId), {});
       destinationsByPhoto.get(Number(item.photoId))[item.field] = `/${item.destinationKey}`;
     }
     const newPhotoIds = [];
+    const entries = [];
     for (const photo of photos) {
       const media = destinationsByPhoto.get(Number(photo.id)) || {};
       const sectionId = share.share_type === 'album'
@@ -202,23 +210,27 @@ async function commitCopy(job, share, photos, manifest) {
         sourceUnitName: share.source_unit_name, sourceOrganizationId: share.organization_id,
         sourceOrganizationName: share.source_organization_name, shareId: share.id,
         copiedAt: new Date().toISOString() };
+      const aiStatus = copiedAiStatus(photo.ai_status);
       const [inserted] = await conn.query(
         `INSERT INTO photos
            (uuid, project_id, timeline_section_id, url, thumb_url, public_download_url,
             playback_url, title, tags, ai_status, ai_error, ai_score, ai_quality,
             ai_started_at, ai_finished_at, type, capture_time, photographer_id,
-            description, detailed_description, ocr_text, adjustments, organization_id, unit_id, source_attribution, original_filename)
-         VALUES (UUID(), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            description, detailed_description, ocr_text, adjustments, organization_id, unit_id, source_attribution, original_filename,
+            description_source, tags_source)
+         VALUES (UUID(), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         [projectId, sectionId, media.url, media.thumb_url || null,
           media.public_download_url || null, media.playback_url || null,
           photo.title, photo.tags ? JSON.stringify(parseJson(photo.tags)) : null,
-          photo.ai_status, photo.ai_error, photo.ai_score,
+          aiStatus, aiStatus === 'pending' ? null : photo.ai_error, photo.ai_score,
           photo.ai_quality ? JSON.stringify(parseJson(photo.ai_quality)) : null,
-          restoreSnapshotDate(photo.ai_started_at), restoreSnapshotDate(photo.ai_finished_at),
+          aiStatus === 'pending' ? null : restoreSnapshotDate(photo.ai_started_at),
+          aiStatus === 'pending' ? null : restoreSnapshotDate(photo.ai_finished_at),
           photo.type, restoreSnapshotDate(photo.capture_time),
           photo.photographer_id, photo.description, photo.detailed_description || null, photo.ocr_text,
-          photo.adjustments ? JSON.stringify(parseJson(photo.adjustments)) : null,
-          job.organization_id, job.target_unit_id, JSON.stringify(attribution), photo.original_filename || null]
+          photo.adjustments ? JSON.stringify(copiedAdjustments(photo)) : null,
+          job.organization_id, job.target_unit_id, JSON.stringify(attribution), photo.original_filename || null,
+          photo.description_source || null, photo.tags_source || null]
       );
       newPhotoIds.push(inserted.insertId);
       await conn.query(
@@ -226,9 +238,20 @@ async function commitCopy(job, share, photos, manifest) {
          SELECT ?, analysis_json FROM photo_video_semantics WHERE photo_id = ?`,
         [inserted.insertId, photo.id]
       );
-      await copyUsablePhotoFaces(conn, { sourcePhotoId: photo.id, photoId: inserted.insertId,
-        projectId, orgId: job.organization_id });
+      const photoId = inserted.insertId;
+      entries.push({ source: photo, photoId, media });
+      const edit = planCopiedRender(photo, photoId);
+      if (edit) {
+        const source = getBakedEdit(photo);
+        for (const field of ['url', 'thumbUrl']) {
+          createdEdits.push(edit[field]);
+          await retryStorage(() => cosStorage.copyObject(source[field], edit[field]));
+        }
+        await saveCopiedEdits(conn, photoId, JSON.stringify({ ...copiedAdjustments(photo), baked: edit }));
+      }
     }
+    const legacyJobs = await copyPhotoAnalysis(conn, entries, projectId, job.organization_id);
+    await verifyShareAndRecipient(job, conn);
     const [projectRows] = await conn.query('SELECT photo_ids FROM projects WHERE id = ? FOR UPDATE', [projectId]);
     const existing = parseJson(projectRows[0]?.photo_ids);
     const ids = Array.isArray(existing) ? existing.concat(newPhotoIds) : newPhotoIds;
@@ -241,10 +264,12 @@ async function commitCopy(job, share, photos, manifest) {
       result.folderId = await require('./folder_share_copy').attachFolderCopy(conn, parents[0], share.project_id, projectId);
     }
     await conn.query(
-      "UPDATE organization_copy_jobs SET status = 'ready', result_json = ?, error_code = NULL WHERE id = ?",
+      "UPDATE organization_copy_jobs SET status = 'ready', copied_bytes=estimated_bytes, result_json = ?, error_code = NULL WHERE id = ?",
       [JSON.stringify(result), job.id]
     );
+    commitState.started = true;
     await conn.commit();
+    startLegacyAnalysis(legacyJobs);
     return result;
   } catch (err) {
     await conn.rollback();
@@ -254,6 +279,8 @@ async function commitCopy(job, share, photos, manifest) {
 
 async function runJob(job) {
   let manifest = parseJson(job.manifest_json);
+  const createdEdits = [];
+  const commitState = { started: false };
   try {
     const share = await verifyShareAndRecipient(job);
     const photos = await loadPhotoSnapshot(share);
@@ -261,9 +288,13 @@ async function runJob(job) {
       'SELECT COUNT(*) AS count FROM internal_share_items WHERE share_id = ?', [share.id]
     );
     if (photos.length !== Number(itemCount[0].count)) throw new Error('COPY_SNAPSHOT_INCOMPLETE');
-    if (!manifest) manifest = await prepareManifest(job, share, photos);
+    const renders = new Set(manifest?.copies.filter(item => item.field === 'bakedUrl').map(item => item.photoId));
+    if (!manifest || photos.some(photo => getBakedEdit(photo) && !renders.has(photo.id))) {
+      manifest = await prepareManifest(job, share, photos);
+    }
     let copiedBytes = 0;
     for (const item of manifest.copies) {
+      if (!item.destinationKey) continue; // Saved renders get keys after the new photo ID exists.
       await retryStorage(() => cosStorage.copyObject(item.sourceKey, item.destinationKey, {
         onProgress: (done) => {
           pool.query('UPDATE organization_copy_jobs SET copied_bytes = ? WHERE id = ?',
@@ -273,12 +304,16 @@ async function runJob(job) {
       copiedBytes += item.bytes;
       await pool.query('UPDATE organization_copy_jobs SET copied_bytes = ? WHERE id = ?', [copiedBytes, job.id]);
     }
-    await commitCopy(job, share, photos, manifest);
+    await commitCopy(job, share, photos, manifest, createdEdits, commitState);
   } catch (err) {
     console.error('[organization-copy] job failed:', job.id, err && err.stack ? err.stack : err);
-    if (manifest?.copies?.length) {
-      await cosStorage.deleteObjects(manifest.copies.map((item) => item.destinationKey)).catch(() => {});
+    if (commitState.started) {
+      // A lost commit acknowledgement may already have made these files visible.
+      const [[state]] = await pool.query('SELECT status FROM organization_copy_jobs WHERE id = ?', [job.id]);
+      if (state?.status === 'ready') return;
     }
+    const keys = [...(manifest?.copies || []).map(item => item.destinationKey).filter(Boolean), ...createdEdits];
+    if (keys.length) await cosStorage.deleteObjects(keys).catch(() => {});
     await pool.query(
       "UPDATE organization_copy_jobs SET status = 'failed', error_code = ? WHERE id = ?",
       [String(err.message || 'COPY_FAILED').slice(0, 80), job.id]

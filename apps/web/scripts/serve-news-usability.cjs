@@ -5,10 +5,11 @@ const root = path.resolve(__dirname, '..');
 const output = path.resolve(root, '../../.local/news-usability-qa');
 const images = process.env.MAMAGE_NEWS_QA_IMAGES || path.join(process.env.HOME, 'Downloads/MaMage-search-test-20261013/images');
 
-function createServer({ liveRevision = false, runRevision, backendURL = null, session = null, distDirectory = path.join(output, 'dist') } = {}) {
+function createServer({ syntheticImages = false, liveRevision = false, runRevision, backendURL = null, session = null, distDirectory = path.join(output, 'dist') } = {}) {
   if (backendURL && (!/^http:\/\/(?:127\.0\.0\.1|localhost):\d+$/.test(backendURL) || !session?.token)) throw Error('A local sandbox API and session are required');
   const dist = path.resolve(distDirectory);
   const jobs = new Map();
+  const testImages = new Map();
   let running = 0;
   const json = (res, status, value) => {
     res.writeHead(status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
@@ -79,6 +80,16 @@ function createServer({ liveRevision = false, runRevision, backendURL = null, se
       }
     }
     const image = pathname.match(/^\/__news-qa\/images\/(\d+\.jpg)$/);
+    if (image && syntheticImages) {
+      const id = Number.parseInt(image[1], 10);
+      if (!testImages.has(id)) {
+        const sharp = require('node:module').createRequire(path.resolve(root, '../server/package.json'))('sharp');
+        testImages.set(id, sharp({ create: { width: 800, height: 600, channels: 3,
+          background: { r: 70 + id % 100, g: 110 + id % 60, b: 130 } } }).jpeg().toBuffer());
+      }
+      res.writeHead(200, { 'Content-Type': 'image/jpeg', 'Cache-Control': 'no-store' });
+      return res.end(await testImages.get(id));
+    }
     const requested = image ? path.join(images, image[1]) : path.join(dist, pathname);
     const file = (image || requested.startsWith(dist + '/')) && fs.existsSync(requested) && fs.statSync(requested).isFile()
       ? requested : path.join(dist, 'index.html');

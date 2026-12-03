@@ -97,10 +97,66 @@ async function listTimelineSections(db, projectId) {
   return rows || [];
 }
 
-/** 公开页照片分页（两种 SQL 由路由拼好后传入，避免重复模板） */
-async function queryRows(db, { sql, params }) {
-  const [rows] = await db.query(sql, params);
-  return rows || [];
+// Membership is shared by listing, single-photo previews and selfie results.
+// Every caller uses p for photos. Collections preserve the editor's selection order.
+function publicPhotoSelection(share, { projectId, photoId } = {}) {
+  const folder = Boolean(share.folder_share_id);
+  const collection = !folder && share.share_type === 'collection';
+  const approved = (folder || share.unit_id) && share.sync_mode === 'approval';
+  const restrictToItems = collection || approved;
+  const from = 'photos p' + (restrictToItems
+    ? ' JOIN share_link_items selected ON selected.photo_id = p.id AND selected.share_id = ?' : '');
+  const scope = folder ? require('../folder_shares').publicFolderPhotoScope(share)
+    : { sql: 'p.organization_id = ? AND p.unit_id <=> ?', params: [share.organization_id, share.unit_id ?? null] };
+  const conditions = [scope.sql];
+  if (!folder && !collection && share.share_type !== 'project') conditions.push('1 = 0');
+  const params = [...(restrictToItems ? [share.id] : []), ...scope.params];
+  if (!folder && !collection) {
+    conditions.push('p.project_id = ?');
+    params.push(share.project_id);
+  }
+  if (projectId != null) { conditions.push('p.project_id = ?'); params.push(projectId); }
+  if (photoId != null) { conditions.push('p.id = ?'); params.push(photoId); }
+  return { from, where: conditions.join(' AND '), params, collection, folder };
+}
+
+function readPageCursor(value, scope, collection) {
+  try {
+    if (typeof value !== 'string' || value.length > 200 || !/^[A-Za-z0-9_-]+$/.test(value)) throw Error();
+    const [key, sort, id] = JSON.parse(Buffer.from(value, 'base64url').toString('utf8'));
+    const validSort = collection ? Number.isSafeInteger(sort) && sort >= 0
+      : typeof sort === 'string' && /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(\.\d{1,6})?$/.test(sort);
+    if (key !== scope || !validSort || !Number.isSafeInteger(id) || id < 1) throw Error();
+    return [sort, id];
+  } catch {
+    throw Object.assign(new Error('Invalid share cursor'), { code: 'INVALID_CURSOR' });
+  }
+}
+
+async function listPublicPhotos(db, share, { projectId, photoId, limit, offset, cursor }) {
+  const q = publicPhotoSelection(share, { projectId, photoId });
+  const sort = q.collection ? 'selected.sort_order' : 'p.created_at';
+  const tie = q.collection ? 'selected.id' : 'p.id';
+  const asc = q.folder || q.collection;
+  const scope = [share.id, share.share_type, share.folder_share_id || 0, projectId || 0].join('/');
+  const after = cursor == null ? null : readPageCursor(cursor, scope, q.collection);
+  const direction = asc ? 'ASC' : 'DESC';
+  const [rows] = await db.query(`SELECT p.id, p.title, p.description, p.tags, p.type, p.url, p.thumb_url AS thumbUrl,
+    p.public_download_url AS publicDownloadUrl, p.playback_url AS playbackUrl, p.created_at AS createdAt,
+    p.timeline_section_id AS timelineSectionId, section.name AS timelineSectionName,
+    ${q.collection ? sort : 'CAST(p.created_at AS CHAR)'} AS pageSort, ${tie} AS pageId
+    ${q.folder ? '' : `, p.uuid, p.project_id AS projectId, p.updated_at AS updatedAt, p.photographer_id AS photographerId,
+      u.name AS photographerName, section.section_time AS timelineSectionTime`}
+    ${q.collection ? ', selected.sort_order AS sortOrder' : ''}
+    FROM ${q.from} LEFT JOIN project_timeline_sections section ON p.timeline_section_id = section.id
+    ${q.folder ? '' : 'LEFT JOIN users u ON u.id = p.photographer_id'}
+    WHERE ${q.where} ${after ? `AND (${sort}, ${tie}) ${asc ? '>' : '<'} (?, ?)` : ''}
+    ORDER BY ${sort} ${direction}, ${tie} ${direction} LIMIT ? OFFSET ?`,
+    [...q.params, ...(after || []), photoId ? 1 : limit + 1, after ? 0 : offset]);
+  const hasMore = rows.length > limit;
+  const last = rows[limit - 1];
+  const nextCursor = hasMore ? Buffer.from(JSON.stringify([scope, last.pageSort, last.pageId])).toString('base64url') : null;
+  return { photos: rows.slice(0, limit).map(({ pageSort, pageId, ...photo }) => photo), hasMore, nextCursor };
 }
 
 /** 我创建的分享列表（SQL 由路由拼装） */
@@ -111,5 +167,6 @@ async function queryMineShares(db, { sql, params }) {
 
 module.exports.findPublicShare = findPublicShare;
 module.exports.listTimelineSections = listTimelineSections;
-module.exports.queryRows = queryRows;
+module.exports.publicPhotoSelection = publicPhotoSelection;
+module.exports.listPublicPhotos = listPublicPhotos;
 module.exports.queryMineShares = queryMineShares;

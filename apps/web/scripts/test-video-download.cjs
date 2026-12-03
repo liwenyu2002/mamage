@@ -1,14 +1,13 @@
-const fs = require('node:fs');
-const path = require('node:path');
 const assert = require('node:assert/strict');
 const { test } = require('node:test');
-const modulePromise = import('data:text/javascript;base64,' + fs.readFileSync(path.join(__dirname, '../src/services/videoDownloadQueue.js')).toString('base64'));
+const downloaded = require('../src/services/videoDownloadQueue.js');
 
 async function fixture(options = {}) {
-  const { createVideoDownloadQueue } = await modulePromise;
+  const { createVideoDownloadQueue } = downloaded;
   const writes = new Map(), calls = { zip: 0, sources: [], removed: [], picker: 0, active: 0, max: 0, summaries: [], zipOptions: [] };
   const directory = {
-    async getFileHandle(name) {
+    async getFileHandle(name, fileOptions) {
+      if (!fileOptions?.create && !writes.has(name)) throw Object.assign(Error('missing'), {name:'NotFoundError'});
       return { async createWritable() {
         calls.active++; calls.max = Math.max(calls.max, calls.active); const chunks = [];
         return { async write(value) { if (options.write) await options.write(value); chunks.push(Buffer.from(value)); },
@@ -32,7 +31,7 @@ async function fixture(options = {}) {
 }
 
 test('HTTP or unsupported browsers use one native ZIP, never a directory picker or per-file download burst', async () => {
-  const { canSaveVideoDirectory } = await modulePromise;
+  const { canSaveVideoDirectory } = downloaded;
   assert.equal(canSaveVideoDirectory({ isSecureContext: false, showDirectoryPicker() {} }), false);
   assert.equal(canSaveVideoDirectory({ isSecureContext: true, showDirectoryPicker() {} }), true);
   const f = await fixture({ supported: false }); await f.queue.start(Array.from({ length: 57 }, (_, i) => i + 1));
@@ -64,7 +63,7 @@ test('picker cancellation does not silently start a ZIP download', async () => {
 
 test('CORS or direct storage errors fall back to the scoped proxy', async () => {
   const urls = [];
-  const f = await fixture({ fetchFile: async url => { urls.push(url); if (url.startsWith('https:')) throw TypeError('CORS'); return new Response('video'); } });
+  const f = await fixture({ fetchFile: async url => { urls.push(url); if (url.startsWith('https:')) throw TypeError('CORS'); return new Response('clip'); } });
   await f.queue.start([1]); assert.deepEqual(urls, ['https://storage/1', '/proxy/1']); assert.equal(f.writes.size, 1);
 });
 
@@ -74,9 +73,32 @@ test('short bodies are never reported saved; failed retries clean only this task
   assert.equal(f.queue.getSnapshot().status, 'partial'); assert.equal(f.queue.getSnapshot().items[0].loaded, 0);
 });
 
+test('a successful HTTP page cannot be saved as a video', async () => {
+  const urls = [];
+  const f = await fixture({ fetchFile: async url => {
+    urls.push(url);
+    return url.startsWith('https:') ? new Response('<html>Loading</html>', {headers:{'Content-Type':'text/html'}})
+      : new Response(new Uint8Array([1,2,3,4]), {headers:{'Content-Type':'video/mp4'}});
+  } });
+  await f.queue.start([1]);
+  assert.deepEqual(urls, ['https://storage/1', '/proxy/1']);
+  assert.deepEqual([...f.writes.get('video-1.mp4')], [1,2,3,4]);
+  const failed = await fixture({ fetchFile: async () => new Response('{}', {headers:{'Content-Type':'application/json'}}) });
+  await failed.queue.start([1]);
+  assert.equal(failed.queue.getSnapshot().status, 'partial');
+  assert.equal(failed.writes.size, 0);
+});
+
+test('a chunked video must match the known size from the manifest', async () => {
+  const f = await fixture({ fetchFile: async () => new Response(new Uint8Array([1,2])) });
+  await f.queue.start([1]);
+  assert.equal(f.queue.getSnapshot().status, 'partial');
+  assert.equal(f.writes.size, 0);
+});
+
 test('retry only failed items and resolve fresh signed URLs for every attempt', async () => {
   let failing = true;
-  const f = await fixture({ fetchFile: async url => { if (failing && url.endsWith('/2')) throw Error('network'); return new Response('ok'); } });
+  const f = await fixture({ fetchFile: async url => { if (failing && url.endsWith('/2')) throw Error('network'); return new Response('okay'); } });
   await f.queue.start([1, 2]); assert.equal(f.writes.size, 1); const savedAttempts = f.calls.sources.filter(id => id === 1).length;
   failing = false; await f.queue.retry(); assert.equal(f.writes.size, 2); assert.equal(f.queue.getSnapshot().status, 'done');
   assert.equal(f.calls.sources.filter(id => id === 1).length, savedAttempts); assert.equal(f.calls.sources.filter(id => id === 2).length, 3);
@@ -91,6 +113,19 @@ test('cancel aborts pending reads, removes incomplete output and does not start 
   const running = f.queue.start([1, 2, 3, 4]); await entered; await new Promise(resolve => setTimeout(resolve, 5)); f.queue.cancel(); await running;
   assert.equal(f.queue.getSnapshot().status, 'cancelled'); assert.equal(f.writes.size, 0); assert.ok(f.calls.sources.length <= 2);
   assert.ok(f.queue.getSnapshot().items.every(item => item.status === 'cancelled'));
+});
+
+test('retry preserves a file the editor placed in the download folder after a failure', async () => {
+  let missing = true;
+  const f = await fixture({ fetchFile: async () => missing ? new Response(null, {status:404}) : new Response('clip') });
+  await f.queue.start([1]);
+  assert.equal(f.queue.getSnapshot().status, 'partial');
+  f.writes.set('video-1.mp4', Buffer.from('editor copy'));
+  missing = false;
+  await f.queue.retry();
+  assert.equal(f.writes.get('video-1.mp4').toString(), 'editor copy');
+  assert.equal(f.queue.getSnapshot().items[0].error, '同名文件已存在');
+  assert.equal(f.calls.removed.length, 0);
 });
 
 test('disk quota failures are not retried and preserve a truthful failure state', async () => {

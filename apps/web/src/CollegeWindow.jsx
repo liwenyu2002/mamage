@@ -1,8 +1,10 @@
+import { workspaceHeaders } from './utils/workspaceHeaders.mjs';
+import { hasDragType, STATION_PHOTO_DRAG_TYPE } from './utils/photoDrag';
 import React from 'react';
 import { Button, Modal, SegmentedControl, TextArea, Toast } from './ui';
 import { IconChevronRight, IconPlus, IconSparkleAI, IconClose, IconShare } from './ui/icons';
 import { request, resolveAssetUrl } from './services/request';
-import { getAll as getStationItems, getMediaKind, subscribe as subscribeStation, STATION_PHOTO_DRAG_TYPE } from './services/transferStore';
+import { getAll as getStationItems, getMediaKind, subscribe as subscribeStation } from './services/transferStore';
 import { copyText } from './utils/clipboard';
 import './CollegeWindow.css';
 
@@ -38,7 +40,7 @@ function stationPhotoIds(items) {
 }
 
 function isStationDrag(event) {
-  return Array.from(event.dataTransfer?.types || []).includes(STATION_PHOTO_DRAG_TYPE);
+  return hasDragType(event.dataTransfer, STATION_PHOTO_DRAG_TYPE);
 }
 
 async function copyPublicImage(path) {
@@ -201,7 +203,7 @@ function BatchStatus({ job, stopping, onStop }) {
 
 export default function CollegeWindow({ unitId, draft }) {
   const send = React.useCallback((path, options) => request(ROOT + path,
-    { ...options, headers: { 'X-Mamage-Unit-Id': String(unitId) } }), [unitId]);
+    { ...options, headers: workspaceHeaders(unitId) }), [unitId]);
   const [view, setView] = React.useState('review');
   const [query, setQuery] = React.useState(() => draft?.current?.query ?? '');
   const [candidates, setCandidates] = React.useState(() => draft?.current?.candidates ?? []);

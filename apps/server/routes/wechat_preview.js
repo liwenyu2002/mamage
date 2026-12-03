@@ -1,3 +1,4 @@
+const { sanitizeHtmlTemplate } = require('../lib/wechat_html_template');
 // routes/wechat_preview.js
 // 公众号排版手机预览：把画布渲染好的整篇文章 HTML 存库，换一个公开可访问的短 token，
 // 手机扫码/点链接直接看排版效果（不需要登录，因为手机上没有本站 JWT）。
@@ -17,31 +18,6 @@ const MAX_DIGEST_LEN = 512;
 const MAX_PREVIEWS_PER_USER = 30;
 const EXPIRES_IN_MS = 20 * 60 * 1000; // 20 分钟（按用户要求短时效，过期行由 cleanup 顺手清理）
 
-// 服务端再洗一遍 html（防止绕过前端）。
-// ⚠️ 与 routes/wechat_style.js / routes/user_favorites.js 的同名函数同源同步维护；
-// 正则清洗是纵深防御的第二道，真正防线是画布渲染前的客户端 DOMPurify。
-// on* 事件属性前缀用 [\s/] 同时覆盖空白分隔与斜杠分隔两种写法（如 <svg/onload=> 的
-// 经典标签分隔符绕过）；href/src 里的 javascript:/vbscript: 伪协议一并剥离。
-// 注意：不剥离 style="" 属性与元素内联样式——公众号排版本身就靠内联样式，
-// 只清洗 <style> 整块标签（可能装脚本触发的 CSS 表达式/行为等旧式攻击面）与脚本类标签。
-function sanitizeHtmlTemplate(html) {
-  let out = String(html || '');
-  out = out.replace(/<(script|style|iframe|object|embed)\b[^>]*>[\s\S]*?<\/\1\s*>/gi, '');
-  out = out.replace(/<(iframe|object|embed)\b[^>]*>/gi, ''); // 无闭合标签的残体
-  out = out.replace(/[\s/]on[a-z]+\s*=\s*"[^"]*"/gi, ' ');
-  out = out.replace(/[\s/]on[a-z]+\s*=\s*'[^']*'/gi, ' ');
-  out = out.replace(/[\s/]on[a-z]+\s*=\s*[^\s>]+/gi, ' ');
-  out = out.replace(/(href|src)\s*=\s*(["']?)\s*(?:javascript|vbscript)\s*:[^"'>\s]*/gi, '$1=$2#');
-  // SMIL <animate>/<set> 能在运行时把祖先 <a> 的 href 改写成 javascript: 伪协议（DOMPurify 默认因此整标签
-  // 剥除；本站放行 SMIL 以保留可点击 SVG 交互，公开预览是服务端直出、不过客户端 DOMPurify，故这里补齐同等
-  // 防线）：剥掉 attributeName 指向 href/xlink:href、或 to/from/by/values 携带伪协议的危险动画元素，保留安全动画。
-  out = out.replace(/<(animate|animatetransform|animatemotion|animatecolor|set)\b[^>]*>(?:[\s\S]*?<\/\1\s*>)?/gi, (m) => {
-    if (/attributeName\s*=\s*["']?\s*(?:xlink:)?href\b/i.test(m)) return '';
-    if (/\b(?:to|from|by|values)\s*=\s*["'][^"']*(?:javascript|vbscript)\s*:/i.test(m)) return '';
-    return m;
-  });
-  return out;
-}
 
 function escapeHtml(str) {
   return String(str == null ? '' : str)

@@ -3,27 +3,18 @@
 // 缓存粒度是"全部活跃模板列表"一次性加载，getTemplateByKey 只是对同一份内存数据过滤，
 // 保证 getActiveTemplates() 与 getTemplateByKey() 在同一缓存周期内看到的是同一个快照。
 
+const { readJsonColumn } = require('./json_column');
 const { pool } = require('../db');
 
 const CACHE_TTL_MS = 60 * 1000;
 let cache = { data: null, expiresAt: 0 };
 
-function parseMaybeJson(value, fallback) {
-  // mysql2 通常已把 JSON 列解析为对象；个别驱动/连接参数下会退化成字符串，这里兜底防止上游按对象取字段时炸掉
-  if (value == null) return fallback;
-  if (typeof value === 'object') return value;
-  try {
-    return JSON.parse(value);
-  } catch (e) {
-    return fallback;
-  }
-}
 
 function normalizeTemplateRow(row) {
   return {
     ...row,
-    output_schema: parseMaybeJson(row.output_schema, {}),
-    prompt_fragments: parseMaybeJson(row.prompt_fragments, {}),
+    output_schema: readJsonColumn(row.output_schema, {}),
+    prompt_fragments: readJsonColumn(row.prompt_fragments, {}),
   };
 }
 

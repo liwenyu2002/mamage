@@ -56,8 +56,8 @@ test('batch evidence stays bound to current source and unknown candidates never 
   const result = await reviewCandidates({candidates:[{id:101},{id:102}],request,enqueue:false,db});
   assert.deepEqual(result.matchedIds,[101]);
   assert.deepEqual(result.unknownIds,[102]);
-  assert.equal(result.pending,1);
-  assert.equal(result.uncertain,0);
+  assert.equal(result.pending,0, 'read-only searches have no queued verification to poll');
+  assert.equal(result.uncertain,1);
   const changed = await readEvidence([{...face,x:0.3}],{durable:false,db});
   assert.equal(changed.has(evidenceKey({...face,x:0.3})),false);
 });
@@ -68,6 +68,31 @@ test('matching one valid face avoids redundant inference and cannot produce nega
   const result = await reviewCandidates({candidates:[{id:101}],request,enqueue:false,db});
   assert.equal(result.pending,0);
   assert.equal(result.uncertain,0);
+});
+
+test('only active verification jobs count as pending, including during a partial queue outage', async (t) => {
+  const photos = [351,352,353];
+  const db = {query: async () => [photos.map(id => ({...face,id,photoId:id}))]};
+  const worker = require('../lib/search_visual_worker');
+  t.mock.method(worker,'enqueue',async ([f]) => {
+    if (f.photoId === 353) throw Error('temporarily unavailable');
+    return f.photoId === 351;
+  });
+  const request = compileVisualConditions({mustTerms:['绿衣服'],people:['甲老师']},[{id:343,name:'甲老师'}]);
+  const result = await reviewCandidates({candidates:photos.map(id=>({id})),request,db,enqueue:true});
+  assert.deepEqual(result.unknownIds,photos);
+  assert.equal(result.pending,1);
+  assert.equal(result.uncertain,2);
+  assert.equal(result.unavailable,false);
+});
+
+test('a failed response arriving after a valid observation cannot replace it', async () => {
+  const row = {...face,id:354};
+  await writeEvidence(row,evidence,{durable:false});
+  await writeEvidence(row,{state:'failed'},{durable:false});
+  const cached = (await readEvidence([row],{durable:false})).get(evidenceKey(row));
+  assert.equal(cached.state,'done');
+  assert.deepEqual(cached.colors,['green']);
 });
 
 test('durable cache loads are indexed and require namespace, current fingerprint and unexpired version',async()=>{
@@ -112,7 +137,8 @@ test('target-held objects are read from current profiles, never a neighbour, cap
     const result = await reviewCandidates({ candidates: targetFaces.map(f => ({ id: f.photoId })), request, enqueue: false, db });
     assert.deepEqual(result.matchedIds, [201]);
     assert.deepEqual(result.unknownIds, [202, 203, 204]);
-    assert.equal(result.pending, 3, 'a known profile match must not need another vision call');
+    assert.equal(result.pending, 0);
+    assert.equal(result.uncertain, 3, 'unchecked candidates stay unknown when inference is disabled');
     assert.equal(result.queued, 0);
   } finally { delete process.env.PHOTO_PERSON_OBSERVATIONS_ENABLED; }
 });

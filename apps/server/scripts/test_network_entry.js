@@ -11,7 +11,8 @@ const originalNetworkInterfaces = os.networkInterfaces;
 let server;
 
 async function main() {
-  pool.query = async (sql) => {
+  pool.query = async (sql, params) => {
+    if (sql.startsWith('SELECT id, role, organization_id FROM users')) return [[{ id: Number(params[0]), organization_id: 1, role: 'photographer' }]];
     if (sql.startsWith('SELECT role FROM users')) return [[{ role: 'photographer' }]];
     if (sql.startsWith('SELECT organization_id FROM users')) return [[{ organization_id: 1 }]];
     if (sql.startsWith('SELECT 1 FROM role_permissions')) return [[{ allowed: 1 }]];

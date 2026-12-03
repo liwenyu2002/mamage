@@ -93,6 +93,14 @@ export function withoutParams(location, keys) {
   return url.pathname + url.search + url.hash;
 }
 
+export function navigatePhotoSearch(query, { location = window.location.href, replace = !query } = {}) {
+  const url = new URL(location, window.location.href);
+  if ((url.searchParams.get('q') || '') !== query || !query) url.searchParams.delete('previewId');
+  if (query) url.searchParams.set('q', query);
+  else url.searchParams.delete('q');
+  return navigate(url, { replace });
+}
+
 export function openMediaRoute(photoId, parameter = 'photoId') {
   const current = getNavigation().getSnapshot();
   const url = new URL(window.location.href);

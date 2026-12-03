@@ -2,6 +2,16 @@
 // 权限（requireSourceEditor / requireTarget）与错误码留在 routes/internal_shares.js。
 const { photoOwnerFilter } = require('../access_policy');
 
+// Used by authenticated recipient queries. The internal_shares row is aliased as s.
+const LIVE_RECIPIENT_GRANT = `s.revoked_at IS NULL AND (s.expires_at IS NULL OR s.expires_at > NOW())
+  AND (s.folder_share_id IS NULL OR EXISTS (
+    SELECT 1 FROM folder_shares fs WHERE fs.id = s.folder_share_id
+      AND fs.organization_id = s.organization_id AND fs.source_unit_id = s.source_unit_id
+      AND fs.target_unit_id = s.target_unit_id AND (fs.target_user_id IS NULL OR fs.target_user_id = s.target_user_id)
+      AND fs.mode IN ('read', 'collaborate') AND (s.mode <> 'collaborate' OR fs.mode = 'collaborate')
+      AND fs.revoked_at IS NULL AND (fs.expires_at IS NULL OR fs.expires_at > NOW())
+  ))`;
+
 const SHARE_SUMMARY = `id, share_type AS shareType, mode, project_id AS projectId, expires_at AS expiresAt,
   created_at AS createdAt, target_unit_id AS targetUnitId, target_user_id AS targetUserId,
   (SELECT COUNT(*) FROM internal_share_items si WHERE si.share_id = s.id) AS snapshotCount`;
@@ -269,6 +279,7 @@ async function loadCopySnapshot(conn, { shareType, projectId, photoIds, orgId, u
 }
 
 module.exports = {
+  LIVE_RECIPIENT_GRANT,
   findReusableAlbumShare, insertShare, insertShareItems, insertSystemCopyJob, insertAccessAudit,
   findShareForRevoke, revokeShare, loadCopySnapshot, listReceivedShares, listSentShares, findCopyShare,
   findAutomaticCopyJob, requeueCopyJob, findTargetProject, findActiveCopyJob, findLatestCopyJob,

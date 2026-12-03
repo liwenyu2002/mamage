@@ -1,6 +1,9 @@
 import React from 'react';
 import { Button, Modal } from './ui';
 import { IconChevronRight, IconDownload } from './ui/icons';
+import { imageFileFromResponse } from './utils/imageFile';
+import { downloadBlob } from './utils/downloadBlob';
+import { mergePhotoPage } from './utils/photoMedia';
 import './CollegeWindowFeed.css';
 
 const ROOT = '/api/integrations/college-window/v1';
@@ -48,8 +51,9 @@ function FeedImage({ photo, readImage, eager = false }) {
   const box = React.useRef(null);
   const [nearby, setNearby] = React.useState(eager);
   const [image, setImage] = React.useState(null);
-  const [broken, setBroken] = React.useState(false);
+  const [failed, setFailed] = React.useState([]);
   const original = originalPath(photo);
+  const thumbnail = original && photo.thumbnailPath === original + '?size=thumbnail' ? photo.thumbnailPath : null;
 
   React.useEffect(() => {
     if (eager || original) return undefined;
@@ -65,18 +69,21 @@ function FeedImage({ photo, readImage, eager = false }) {
     if (!nearby || original) return undefined;
     const controller = new AbortController();
     let url;
-    readImage(photo, controller.signal).then(blob => {
+    readImage(photo, controller.signal).then(({ blob }) => {
       if (controller.signal.aborted) return;
       url = URL.createObjectURL(blob);
       setImage(url);
-    }).catch(() => { if (!controller.signal.aborted) setBroken(true); });
+    }).catch(() => { if (!controller.signal.aborted) setImage(''); });
     return () => { controller.abort(); if (url) URL.revokeObjectURL(url); };
   }, [nearby, original, photo, readImage]);
 
-  const src = original || image;
+  const candidates = original ? (eager ? [original, thumbnail] : [thumbnail, original]) : [image];
+  const src = candidates.find(url => url && !failed.includes(url));
+  const unavailable = !src && (original || image !== null);
   return <span ref={box} className={'college-feed-image' + (eager ? ' is-preview' : '')}>
-    {broken ? <span>图片不可用</span> : src ? <img src={src} alt={photo.albumName || '学院窗照片'}
-      loading={eager ? 'eager' : 'lazy'} decoding="async" referrerPolicy="no-referrer" onError={() => setBroken(true)} /> : null}
+    {unavailable ? <span>图片不可用</span> : src ? <img src={src} alt={photo.albumName || '学院窗照片'}
+      loading={eager ? 'eager' : 'lazy'} decoding="async" referrerPolicy="no-referrer" onError={() => setFailed(urls => [...urls, src])} /> : null}
+    {eager && src && src === thumbnail && <span role="status">原图暂时无法预览，当前显示缩略图</span>}
   </span>;
 }
 
@@ -94,16 +101,8 @@ function FeedDownload({ photo, readImage }) {
     setBusy(true);
     setError(false);
     try {
-      const blob = await readImage(photo, controller.signal);
-      if (controller.signal.aborted) return;
-      const url = URL.createObjectURL(blob);
-      const link = document.createElement('a');
-      link.href = url;
-      link.download = photo.id + '.jpg';
-      document.body.appendChild(link);
-      link.click();
-      link.remove();
-      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      const { blob, format } = await readImage(photo, controller.signal);
+      if (!controller.signal.aborted) downloadBlob(blob, `${photo.id}.${format}`);
     } catch {
       if (!controller.signal.aborted) setError(true);
     } finally {
@@ -146,7 +145,8 @@ export default function CollegeWindowFeed() {
 
   const readImage = React.useCallback(async (photo, signal) => {
     try {
-      return await (await feedRequest(key, '/photos/' + photo.id + '/image', signal)).blob();
+      const response = await feedRequest(key, '/photos/' + photo.id + '/image', signal);
+      return await imageFileFromResponse(response);
     } catch (err) {
       if (!signal.aborted && err.status === 401) lock(label(err));
       throw err;
@@ -162,7 +162,7 @@ export default function CollegeWindowFeed() {
     try {
       const page = await listPage(credential, cursor, controller.signal);
       if (controller.signal.aborted) return;
-      setPhotos(items => cursor ? [...new Map([...items, ...page.photos].map(photo => [photo.id, photo])).values()] : page.photos);
+      setPhotos(items => mergePhotoPage(cursor ? items : [], page.photos));
       setNext(page.nextCursor);
       setTyped('');
       setKey(credential);
@@ -188,11 +188,7 @@ export default function CollegeWindowFeed() {
       <input id="college-feed-key" type="password" value={typed} maxLength={128} autoComplete="off"
         spellCheck={false} autoCapitalize="none" onChange={event => setTyped(event.target.value)} />
       {error && <p className="college-feed-error" role="alert">{error}</p>}
-      <button type="submit" data-glass-button="" className="mamage-button mamage-button-primary"
-        aria-busy={busy || undefined} disabled={busy || !typed.trim()}>
-        {busy && <span className="mamage-button-spinner" aria-hidden="true" />}
-        <span className="mamage-button-content">进入浏览</span>
-      </button>
+      <Button htmlType="submit" type="primary" loading={busy} disabled={!typed.trim()}>进入浏览</Button>
     </form> : <>
       <div className="college-feed-section"><h2>已发布照片</h2><span>已显示 {photos.length} 张</span></div>
       {error && <p className="college-feed-error" role="alert">{error}</p>}

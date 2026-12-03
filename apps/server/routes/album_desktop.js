@@ -8,7 +8,7 @@ const { photoOwnerFilter } = require('../lib/access_policy');
 const { listSharedAlbums } = require('../lib/shared_albums');
 const { syncFolderShares, listFolderShares } = require('../lib/folder_shares');
 const { desktopSharingStatuses } = require('../lib/card_sharing_status');
-const { invalid, json, validateGroups, validatePreferences, authorizeFolderChanges } = require('../lib/album_desktop');
+const { albumActivityYear, canReadFolder, validProjectIds, invalid, json, validateGroups, validatePreferences, authorizeFolderChanges } = require('../lib/album_desktop');
 const router = express.Router();
 
 router.use(requirePermission('photos.view'));
@@ -35,7 +35,7 @@ async function catalog(workspace, db = pool, full = true) {
   const owner = photoOwnerFilter(workspace);
   const rows = await desktopDao.queryCatalogRows(db, { sql:
     `SELECT p.id, p.name, p.description, p.meta, p.admin_id AS adminId,
-    p.created_at AS createdAt, p.updated_at AS updatedAt, p.event_date AS eventDate,
+    p.created_at AS createdAt, p.updated_at AS updatedAt, CAST(p.event_date AS CHAR) AS eventDate,
     COALESCE(cn.count, 0) AS count,
     ph.id AS photoId, ph.thumb_url AS coverThumb, ph.url AS coverUrl
     FROM projects p
@@ -56,7 +56,7 @@ async function catalog(workspace, db = pool, full = true) {
     description: row.description || '', count: Number(row.count) || 0,
     originLabel: (() => { const lineage = json(row.meta, {}).shareLineage; const last = Array.isArray(lineage) ? lineage[lineage.length-1] : null; return [last?.organizationName,last?.unitName].filter(Boolean).join(' / '); })(),
     createdAt: row.createdAt, updatedAt: row.updatedAt, eventDate: row.eventDate,
-    year: String(new Date(row.eventDate || row.createdAt).getFullYear()),
+    year: albumActivityYear(row),
     image: row.coverThumb || row.coverUrl ? buildMediaUrl(row.coverThumb || row.coverUrl, { userId: workspace.userId, photoId: row.photoId }) : null }));
 }
 
@@ -79,20 +79,19 @@ router.get('/', async (req, res) => {
     const sharedFolderRows = await listFolderShares(workspace, conn);
     const sharedFolders = sharedFolderRows.map(folder => ({ ...folder,
       coverUrls: (folder.covers || []).map(cover => buildMediaUrl(cover.path, { userId: workspace.userId, photoId: cover.id })) }));
-    const snapshot = await desktopDao.readOnlySnapshot(conn, { orgId: workspace.orgId, unitKey: workspace.unitKey, userId: workspace.userId });
-    const shared = snapshot.shared ? [snapshot.shared] : [];
-    const personal = snapshot.personal ? [snapshot.personal] : [];
-    const storedGroups = json(shared[0]?.state, {}).groups || [];
-    const referencedIds = new Set(storedGroups.flatMap(g => g.kind === 'smart' ? [] : g.projectIds || []).map(Number));
+    const { shared, personal } = await desktopDao.readOnlySnapshot(conn, { orgId: workspace.orgId, unitKey: workspace.unitKey, userId: workspace.userId });
+    const storedGroups = json(shared?.state, {}).groups || [];
+    const visibleGroups = storedGroups.filter(group => canReadFolder(group, workspace));
+    const referencedIds = new Set(visibleGroups.flatMap(group => group.kind === 'smart' ? [] : validProjectIds(group.projectIds)));
     const ownedIds = new Set(ownedAlbums.map(a => a.id));
-    const storedPreferences = json(personal[0]?.state, {});
+    const storedPreferences = json(personal?.state, {});
     const sharedRootAlbumIds = new Set((Array.isArray(storedPreferences.sharedRootAlbums) ? storedPreferences.sharedRootAlbums : []).map(Number));
     const albums = [...ownedAlbums, ...sharedAlbums.filter(a => (referencedIds.has(a.id) || sharedRootAlbumIds.has(Number(a.id)))
       && !ownedIds.has(a.id))];
     const ids = new Set(albums.map(a => a.id));
-    const groups = storedGroups.filter(g => !g.restrictedToUserId || Number(g.restrictedToUserId) === workspace.userId || workspace.collegeAdmin)
+    const groups = visibleGroups
       .map(g => ({ ...g, canEdit: workspace.canOrganize && (workspace.canDeleteFolders || Number(g.createdBy) === workspace.userId),
-      projectIds: (g.projectIds || []).filter(id => ids.has(Number(id))) }));
+      projectIds: validProjectIds(g.projectIds).filter(id => ids.has(id)) }));
     const sharingStatuses = await desktopSharingStatuses(workspace, ownedAlbums, sharedAlbums, groups, conn);
     const pinnableAlbums = new Set([...ids, ...sharedAlbums.filter(album => !album.viaFolderOnly).map(album => Number(album.id))]);
     await conn.commit();
@@ -100,7 +99,7 @@ router.get('/', async (req, res) => {
       storedPreferences, groups, pinnableAlbums, new Set(sharedFolders.map(folder => Number(folder.id))),
       new Set(sharedAlbums.map(album => Number(album.id)))),
       scope: { userId: workspace.userId, organizationId: workspace.orgId, unitId: workspace.unitId },
-      workspaceRevision: Number(shared[0]?.revision || 0), userRevision: Number(personal[0]?.revision || 0),
+      workspaceRevision: Number(shared?.revision || 0), userRevision: Number(personal?.revision || 0),
       canOrganize: workspace.canOrganize, canDeleteFolders: workspace.canDeleteFolders });
   } catch (error) {
     if (conn) await conn.rollback().catch(() => null);
@@ -123,18 +122,15 @@ router.put('/state', async (req, res) => {
     conn = await pool.getConnection();
     await conn.beginTransaction();
     await desktopDao.ensureRows(conn, { orgId: workspace.orgId, unitKey: workspace.unitKey, userId: workspace.userId });
-    const locked = await desktopDao.lockSnapshot(conn, { orgId: workspace.orgId, unitKey: workspace.unitKey, userId: workspace.userId });
-    const shared = [locked.shared];
-    const personal = [locked.personal];
-    if ((changesGroups && Number(body.workspaceRevision) !== Number(shared[0].revision))
-      || (body.preferences && Number(body.userRevision) !== Number(personal[0].revision))) throw invalid('桌面已在其他页面更新，请重新加载后再操作', 409);
+    const { shared, personal } = await desktopDao.lockSnapshot(conn, { orgId: workspace.orgId, unitKey: workspace.unitKey, userId: workspace.userId });
+    if ((changesGroups && Number(body.workspaceRevision) !== Number(shared.revision))
+      || (body.preferences && Number(body.userRevision) !== Number(personal.revision))) throw invalid('桌面已在其他页面更新，请重新加载后再操作', 409);
     const albums = await catalog(workspace, conn, false);
-    const sharedAlbums = await listSharedAlbums(workspace, conn);
+    const sharedAlbums = await listSharedAlbums(workspace, conn, { referencesOnly: true });
     const sharedIds = new Set(sharedAlbums.map(a => Number(a.id)));
     const ids = new Set([...albums.map(a => Number(a.id)), ...sharedIds]);
-    const storedGroups = json(shared[0].state, {}).groups || [];
-    const hiddenGroups = storedGroups.filter(group => group.restrictedToUserId
-      && Number(group.restrictedToUserId) !== workspace.userId && !workspace.collegeAdmin);
+    const storedGroups = json(shared.state, {}).groups || [];
+    const hiddenGroups = storedGroups.filter(group => !canReadFolder(group, workspace));
     const hiddenIds = new Set(hiddenGroups.map(group => group.id));
     if (changesGroups && Array.isArray(body.groups) && body.groups.some(group => hiddenIds.has(group?.id))) throw invalid('没有修改这个文件夹的权限', 403);
     // Older clients do not know parentId; never flatten a hierarchy on their saves.
@@ -142,7 +138,7 @@ router.put('/state', async (req, res) => {
       ? { ...group, parentId: storedGroups.find(old => old.id === group.id)?.parentId || null } : group) : body.groups;
     const validatedGroups = changesGroups ? validateGroups(submittedGroups, ids).map(group => ({...group,
       projectIds: group.kind === 'smart' ? [] : [...new Set([...group.projectIds,
-        ...(storedGroups.find(old=>old.id===group.id)?.projectIds || []).filter(id=>!ids.has(Number(id))
+        ...validProjectIds(storedGroups.find(old=>old.id===group.id)?.projectIds).filter(id=>!ids.has(id)
           || (body.sharedReferencesVersion !== 1 && sharedIds.has(Number(id))))])] })) : storedGroups;
     let groups = changesGroups ? authorizeFolderChanges(storedGroups.filter(group => !hiddenIds.has(group.id)), validatedGroups, {
       userId: workspace.userId, canManage: workspace.canDeleteFolders, canDelete: workspace.canDeleteFolders,
@@ -155,7 +151,7 @@ router.put('/state', async (req, res) => {
     if (changesGroups) await desktopDao.writeWorkspaceState(conn, { orgId: workspace.orgId, unitKey: workspace.unitKey, groups });
     if (changesGroups) await syncFolderShares(conn, workspace.orgId, workspace.unitKey, groups);
     if (body.preferences) {
-      const previous = json(personal[0].state, {});
+      const previous = json(personal.state, {});
       const input = body.preferences;
       if (!input || typeof input !== 'object' || Array.isArray(input)) throw invalid('个人桌面设置不正确');
       // Older clients omit placement keys; an explicit empty map or list clears them.
@@ -165,17 +161,14 @@ router.put('/state', async (req, res) => {
         || Object.keys(submitted.sharedFolderLocations || {}).length > 0
         || (Array.isArray(submitted.sharedRootFolders) && submitted.sharedRootFolders.length > 0);
       const folderIds = new Set(needsFolderShares ? (await listFolderShares(workspace, conn)).map(folder => Number(folder.id)) : []);
-      const needsSharedAlbums = Array.isArray(submitted.sharedRootAlbums) && submitted.sharedRootAlbums.length > 0;
-      const sharedAlbumIds = new Set(needsSharedAlbums
-        ? (await listSharedAlbums(workspace, conn)).map(album => Number(album.id)) : []);
-      const visibleGroups = groups.filter(group => !group.restrictedToUserId || Number(group.restrictedToUserId) === workspace.userId || workspace.collegeAdmin);
-      const preferences = validatePreferences(submitted, visibleGroups, ids, folderIds, sharedAlbumIds);
+      const visibleGroups = groups.filter(group => canReadFolder(group, workspace));
+      const preferences = validatePreferences(submitted, visibleGroups, ids, folderIds, sharedIds);
       await desktopDao.writeUserState(conn, { userId: workspace.userId, orgId: workspace.orgId,
         unitKey: workspace.unitKey, preferences });
     }
     await conn.commit();
-    res.json({ workspaceRevision: Number(shared[0].revision) + (changesGroups ? 1 : 0),
-      userRevision: Number(personal[0].revision) + (body.preferences ? 1 : 0) });
+    res.json({ workspaceRevision: Number(shared.revision) + (changesGroups ? 1 : 0),
+      userRevision: Number(personal.revision) + (body.preferences ? 1 : 0) });
   } catch (error) {
     if (conn) await conn.rollback();
     fail(res, error);

@@ -1,3 +1,5 @@
+import { isSearchScopeFailure } from './searchFailure';
+
 function aborted(signal) {
   if (signal?.aborted) throw signal.reason || new DOMException('Aborted', 'AbortError');
 }
@@ -31,7 +33,7 @@ export async function watchVisualSearch(execute, { signal, onProgress, page = 1,
     try { next = await execute(undefined); failures = 0; }
     catch (error) {
       aborted(signal);
-      if ([401,403].includes(Number(error?.status))) throw error;
+      if (isSearchScopeFailure(error)) throw error;
       if (++failures<3) continue;
       result = {...result,search:{...result.search,visual:{...result.search.visual,refreshFailed:true}}};
       break;

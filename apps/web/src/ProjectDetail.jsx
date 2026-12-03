@@ -1,17 +1,39 @@
+import { readErrorBody, serverMessage } from './services/httpError.mjs';
+import { getVideoTranscript } from '../../server/lib/editor_shared/videoEvidence.mjs';
+import { workspaceHeaders } from './utils/workspaceHeaders.mjs';
+import { normalizeTimelineSections, getPhotoTimelineSectionId, getPhotoTimelineSectionLabel } from './utils/albumTimeline';
+import VideoTranscript from './VideoTranscript';
+import VideoTimeline from './VideoTimeline';
+import { formatVideoSemanticTime, seekMediaTime, seekToTranscriptEvidence } from './utils/videoTime';
+import { downloadBlob } from './utils/downloadBlob.js';
+import AlbumTimelineEditor from './AlbumTimelineEditor';
+import SimilarPhotoCard from './SimilarPhotoCard';
+import StagedMediaPreview from './StagedMediaPreview';
+import useUploadStaging, { acceptedUploadFiles, groupStagedFiles, stagedFilesBySection, uploadFileGroups, MOBILE_MEDIA_ACCEPT, DESKTOP_MEDIA_ACCEPT } from './useUploadStaging';
+import { getMediaKind as getMediaTypeFromItem, isImageUrl, mediaFileExtension } from './utils/photoMedia';
+import { ViewerInfoButton, ViewerOriginalButton } from './ui/ViewerControls';
+import { createPhotoFaceRead } from './services/photoFaceRead';
+import useAlbumSelection from './useAlbumSelection';
+import { AI_QUALITY_TAGS, getAISelectionLabel, getAISelectionColor, formatAiQualityTooltip, getPhotoAiLabel, getPhotoAiQuality, getPhotoAiScore, rankSimilarPhotos } from './utils/photoQuality';
+import { appendTagDraft, readAlbumTags, readPhotoTags } from './utils/photoTags';
+import TagEditor from './TagEditor';
+import { albumEditPayload } from './utils/albumMetadata';
+import { eventDateKey } from './utils/projectCalendar';
+import { extractFaceNames } from './utils/photoPeople';
 // src/ProjectDetail.jsx
 import { getUser } from './services/accountService';
-import { updatePhotoMeta } from './services/faceSearchService';
 import React from 'react';
+import useMaxWidth from './useMaxWidth';
 import { createPortal } from 'react-dom';
 import { FolderInput } from 'lucide-react';
-import { Button, Tag, Spin, Empty, Modal, Input, DateTimePicker, Toast, HexLoader, Typography } from './ui';
+import { Button, Tag, Spin, Empty, Modal, Input, Toast, HexLoader, Typography } from './ui';
 import AlbumDetailsFields from './AlbumDetailsFields';
 import AlbumFormModal from './AlbumFormModal';
 import AlbumActionBar from './AlbumActionBar';
 import AlbumPhotoTransferDialog from './AlbumPhotoTransferDialog';
 import { prepareAlbumPhotoSelection } from './services/photoAlbumTransferService';
-import PhotoDescription from './PhotoDescription';
-import SearchFeedback, { SearchSkeleton } from './SearchFeedback';
+import PhotoDescription, { PhotoFieldLabel } from './PhotoDescription';
+import SearchFeedback, { SearchScopeHeading, SearchCriteria, SearchEmpty, SearchFailure, describeSearchFailure, SearchMatchEvidence, SearchSkeleton } from './SearchFeedback';
 import {
 
   IconClose,
@@ -22,7 +44,6 @@ import {
   IconSparkleAI,
   IconTimelineFlow,
   IconGridView,
-  IconListView,
 
   IconPlus,
   IconSearch,
@@ -41,21 +62,24 @@ import './mediaViewer.css';
 import { GlassReveal, ViewerDisplaySettings, useViewerAppearance } from './ui/Glass';
 import useMediaViewerDialog from './useMediaViewerDialog';
 import useNavigation, { useNavigationState } from './useNavigation';
-import { navigate, getNavigation, openMediaRoute, closeMediaRoute } from './utils/navigation';
-import { getProjectById, updateProject, deleteProject, createTimelineSection, updateTimelineSection, deleteTimelineSection, reorderTimelineSections } from './services/projectService';
+import { navigate, getNavigation, navigatePhotoSearch, openMediaRoute, closeMediaRoute } from './utils/navigation';
+import { getProjectById, updateProject, deleteProject } from './services/projectService';
 import { canEditMetadata } from './utils/metadataEditPermissions';
 import { getToken } from './services/authService';
-import { fetchRandomByProject, searchPhotos, getPhotoById, getPhotoPersonObservations, updatePhoto, assignPhotosTimelineSection, getFacePersonInfo, getFaceAvatar, getFacePersonPhotos, labelFacePerson, renameFacePerson, uploadPhotoFiles, warmUploadApiProbe, deletePhotos, getPhotoFaces, getUploadFileLimitError, FRONTEND_MAX_VIDEO_UPLOAD_TEXT, runGroupRescueJob, isBrowserUndisplayableImage, isNeverBrowserPreviewable, undisplayableFormatLabel, getPersonFaces, previewPersonSplit, splitPerson } from './services/photoService';
+import { createPhotoStatusPolling } from './services/photoStatusPolling';
+import { mergePhotoSearchPage } from './services/photoQueryService';
+import { fetchRandomByProject, searchPhotos, getPhotoById, getPhotoPersonObservations, updatePhoto, assignPhotosTimelineSection, getFacePersonInfo, getFaceAvatar, getFacePersonPhotos, labelFacePerson, renameFacePerson, warmUploadApiProbe, deletePhotos, getPhotoFaces, runGroupRescueJob, getPersonFaces, previewPersonSplit, splitPerson } from './services/photoService';
 import { resolveAssetUrl, BASE_URL, request } from './services/request';
 import { hydrateSimilarityPhotos } from './services/similarityPhotos';
 import { findProjectPreviewIndex } from './utils/projectPreviewPhotos';
 import { buildPhotoFocusUrl, readPhotoFocusIntent, consumePhotoFocusIntent, focusPhotoCard } from './utils/photoFocus';
 import { getDirectMediaUrl, downloadOriginalMedia, clearDirectMediaUrlCache } from './services/directStorage';
-import { batchVideoDownload } from './services/batchVideoDownload';
-import { PHOTO_DRAG_TYPE, STATION_PHOTO_DRAG_TYPE } from './services/transferStore';
+import { getBatchVideoDownload } from './services/batchVideoDownload';
+import { PHOTO_DRAG_TYPE, hasDragType, isExternalFileDrag, readDraggedPhotos, writeDraggedPhotos } from './utils/photoDrag';
 import FindMeModal from './FindMeModal';
-import FacePersonMerge from './FacePersonMerge';
-import UploadProgressSummary from './UploadProgressSummary';
+import { SplitFaceButton } from './FaceThumbnail';
+import FacePersonMerge, { FaceLabelChoice } from './FacePersonMerge';
+import UploadProgressSummary, { UploadReviewNotice } from './UploadProgressSummary';
 import ExternalImportModal from './ExternalImportModal';
 import ExternalImportStatus from './ExternalImportStatus';
 import IfCan from './permissions/IfCan';
@@ -70,7 +94,6 @@ import {
   normalizePhotoAdjustments,
   renderPhotoAdjustmentsToCanvas } from
 './utils/photoAdjustments';
-import { sectionTimeToInputValue, inputValueToSectionTime } from './utils/sectionTime';
 import { getFaceBoxStyle } from './utils/faceGeometry';
 import { canDeletePhoto, getPhotoDeleteErrorMessage, isPhotoUploadedBy } from './utils/photoDeletePermissions';
 import ViewerToneImage, { requestRenderedToneBlob } from './ProjectTonePreview';
@@ -79,139 +102,22 @@ import PhotoToneControls from './PhotoToneControls';
 import {
   createInitialUploadProgress,
   getUploadFileKey,
-  getUploadPhaseLabel,
   reduceUploadProgress } from
 './utils/uploadProgress';
 
 
 const { Text } = Typography;
-const ANALYSIS_POLL_INITIAL_DELAY_MS = 900;
-const ANALYSIS_POLL_INTERVAL_MS = 1800;
-const ANALYSIS_POLL_MAX_ATTEMPTS = 45;
-const VIDEO_PLAYBACK_POLL_INITIAL_DELAY_MS = 2500;
-const VIDEO_PLAYBACK_POLL_INTERVAL_MS = 4000;
-// 转码队列并发=1，多个视频排队时单个可能等很久：给足 ~30 分钟
-const VIDEO_PLAYBACK_POLL_MAX_ATTEMPTS = 450;
-const VIDEO_SEMANTIC_POLL_INITIAL_DELAY_MS = 350;
-const VIDEO_SEMANTIC_POLL_INTERVAL_MS = 5000;
-const VIDEO_SEMANTIC_POLL_MAX_ATTEMPTS = 360;
-const AI_QUALITY_TAGS = ['AI recommended', 'AI medium', 'AI rejected'];
 const ACTIVE_ANALYSIS_STATUSES = new Set(['pending', 'queued', 'running', 'processing']);
 const GALLERY_INITIAL_RENDER_LIMIT = 96;
 const GALLERY_RENDER_BATCH_SIZE = 96;
 const PROJECT_DETAIL_TIMEOUT_MS = 12000;
 const GROUP_RESCUE_VISIBLE = false;
-// 移动端带 RAW/TIFF 等扩展名会被系统降级到通用文件选择器；只声明媒体 MIME 才能优先进入照片库。
-const MOBILE_MEDIA_ACCEPT = 'image/*,video/*';
-const DESKTOP_MEDIA_ACCEPT = 'image/*,video/*,.avif,.heic,.heif,.tif,.tiff,.dng,.cr2,.cr3,.crw,.nef,.nrw,.arw,.sr2,.srf,.raf,.orf,.rw2,.raw,.pef,.srw,.x3f,.rwl,.3fr,.fff,.iiq,.mrw,.dcr,.kdc,.mos,.erf';
-
-function isExternalFileDrag(dataTransfer) {
-  const types = Array.from(dataTransfer?.types || []);
-  // Browsers can include native image files alongside an in-app photo payload.
-  return !types.includes(PHOTO_DRAG_TYPE) && !types.includes(STATION_PHOTO_DRAG_TYPE) &&
-    (types.includes('Files') || Boolean(dataTransfer?.files?.length));
-}
-
-function getAISelectionLabel(label) {
-  if (label === 'recommended') return 'AI推荐';
-  if (label === 'medium') return 'AI中等';
-  if (label === 'rejected') return 'AI不推荐';
-  return '';
-}
-
-function getAISelectionColor(label) {
-  if (label === 'recommended') return '#16a34a';
-  if (label === 'medium') return '#f59e0b';
-  if (label === 'rejected') return '#dc2626';
-  return '#64748b';
-}
-
-// AI 选片 2.0：0-100 综合分与质量详情（dims/flags/reason）随照片元数据下发
-function getPhotoAiScore(meta) {
-  const v = meta && (meta.aiScore !== undefined && meta.aiScore !== null ? meta.aiScore : meta.ai_score);
-  // NULL/undefined/'' 必须返回 null——Number(null)=0 会把未评分照片伪装成 0 分
-  if (v === undefined || v === null || v === '') return null;
-  const n = Number(v);
-  return Number.isFinite(n) ? n : null;
-}
-
-function getPhotoAiQuality(meta) {
-  const raw = meta && (meta.aiQuality || meta.ai_quality);
-  if (!raw) return null;
-  if (typeof raw === 'object') return raw;
-  try {return JSON.parse(raw);} catch (e) {return null;}
-}
-
-function formatAiQualityTooltip(quality, score) {
-  if (!quality) return '';
-  const parts = [];
-  if (score !== null) parts.push(`综合 ${score} 分`);
-  const d = quality.dims || {};
-  const dimText = [
-  d.sharpness !== undefined ? `锐度${d.sharpness}` : null,
-  d.exposure !== undefined ? `曝光${d.exposure}` : null,
-  d.composition !== undefined ? `构图${d.composition}` : null,
-  d.subject !== undefined ? `主体${d.subject}` : null,
-  d.moment !== undefined ? `瞬间${d.moment}` : null,
-  d.aesthetics !== undefined ? `美感${d.aesthetics}` : null].
-  filter(Boolean).join(' · ');
-  if (dimText) parts.push(dimText);
-  if (Array.isArray(quality.flags) && quality.flags.length) parts.push(`缺陷：${quality.flags.join('、')}`);
-  if (quality.reason) parts.push(quality.reason);
-  return parts.join('\n');
-}
 
 function getAISelectionChipClass(label) {
   if (label === 'recommended') return 'viewer-chip--good';
   if (label === 'medium') return 'viewer-chip--medium';
   if (label === 'rejected') return 'viewer-chip--bad';
   return '';
-}
-
-function safeParseTags(tags) {
-  try {
-    if (Array.isArray(tags)) return tags;
-    if (typeof tags === 'string') return JSON.parse(tags || '[]');
-    return [];
-  } catch (e) {
-    console.warn('Failed to parse tags:', tags, e);
-    return [];
-  }
-}
-
-function isVideoUrl(url) {
-  try {
-    const pathname = new URL(String(url || ''), window.location.origin).pathname;
-    return /\.(mp4|m4v|mov|webm|ogv|ogg)$/i.test(pathname);
-  } catch (e) {
-    return /\.(mp4|m4v|mov|webm|ogv|ogg)(?:[?#].*)?$/i.test(String(url || ''));
-  }
-}
-
-function isImageUrl(url) {
-  const raw = String(url || '').trim();
-  if (!raw) return false;
-  if (/^data:image\//i.test(raw)) return true;
-  try {
-    const pathname = new URL(raw, window.location.origin).pathname;
-    return /\.(jpe?g|png|webp|gif|avif|heic|heif)$/i.test(pathname);
-  } catch (e) {
-    return /\.(jpe?g|png|webp|gif|avif|heic|heif)(?:[?#].*)?$/i.test(raw);
-  }
-}
-
-function getMediaTypeFromItem(item) {
-  if (!item) return 'image';
-  if (typeof item === 'string') return isVideoUrl(item) ? 'video' : 'image';
-  const raw = String(item.mediaType || item.media_type || item.kind || item.fileType || '').toLowerCase();
-  if (raw.startsWith('video')) return 'video';
-  const type = String(item.type || '').toLowerCase();
-  if (type.startsWith('video/')) return 'video';
-  if (type === 'video') return 'video';
-  const mime = String(item.mimeType || item.mime_type || item.contentType || item.content_type || '').toLowerCase();
-  if (mime.startsWith('video/')) return 'video';
-  const url = item.url || item.originalSrc || item.originalUrl || item.src || item.fileUrl || item.thumbUrl || item.thumbSrc || '';
-  return isVideoUrl(url) ? 'video' : 'image';
 }
 
 function isVideoMeta(meta) {
@@ -235,14 +141,14 @@ function isVideoUploadPlaceholder(meta) {
 function getPhotoThumbCandidate(item) {
   if (!item) return '';
   if (typeof item === 'string') return item;
-  if (getMediaTypeFromItem(item) === 'video') return item.thumbSrc || item.thumbUrl || item.posterUrl || item.poster || item.thumbnail || item.url || item.originalSrc || item.originalUrl || item.src || item.fileUrl || '';
-  return item.thumbSrc || item.thumbUrl || item.thumbnail || item.thumb || item.url || item.imageUrl || item.src || item.fileUrl || item.originalSrc || item.originalUrl || item.original || item.full || item.large || '';
+  if (getMediaTypeFromItem(item) === 'video') return item.thumbSrc || item.thumbUrl || item.posterUrl || item.poster || item.thumbnail || item.url || item.originalSrc || item.originalUrl || item.fullUrl || item.src || item.fileUrl || '';
+  return item.thumbSrc || item.thumbUrl || item.thumbnail || item.thumb || item.url || item.imageUrl || item.src || item.fileUrl || item.originalSrc || item.originalUrl || item.original || item.fullUrl || item.full || item.large || '';
 }
 
 function getPhotoOriginalCandidate(item) {
   if (!item) return '';
   if (typeof item === 'string') return item;
-  return item.originalSrc || item.originalUrl || item.original || item.full || item.large || item.url || item.imageUrl || item.src || item.fileUrl || item.thumbSrc || item.thumbUrl || item.thumbnail || item.thumb || '';
+  return item.originalSrc || item.originalUrl || item.original || item.fullUrl || item.full || item.large || item.url || item.imageUrl || item.src || item.fileUrl || item.thumbSrc || item.thumbUrl || item.thumbnail || item.thumb || '';
 }
 
 function getVideoPlaybackCandidate(item) {
@@ -257,64 +163,6 @@ function getPhotoRecordId(item) {
   if (raw === null || raw === undefined) return null;
   const sid = String(raw).trim();
   return sid || null;
-}
-
-function normalizeTimelineSectionsForClient(input) {
-  if (!input) return [];
-  let list = input;
-  if (typeof input === 'string') {
-    try {
-      list = JSON.parse(input);
-    } catch (e) {
-      list = input.split(/\r?\n/).map((name) => ({ name }));
-    }
-  }
-  if (!Array.isArray(list)) return [];
-  return list.
-  map((section, idx) => {
-    if (typeof section === 'string') {
-      return {
-        id: '',
-        key: `name:${section}`,
-        name: section.trim(),
-        sectionTime: '',
-        sortOrder: idx
-      };
-    }
-    const rawId = section?.id ?? section?.sectionId ?? section?.timelineSectionId ?? '';
-    const id = rawId === null || rawId === undefined ? '' : String(rawId).trim();
-    const name = String(section?.name || section?.title || section?.label || '').trim();
-    const sectionTime = String(section?.sectionTime || section?.section_time || section?.time || '').trim();
-    const sortOrder = Number.isFinite(Number(section?.sortOrder ?? section?.sort_order)) ?
-    Number(section?.sortOrder ?? section?.sort_order) :
-    idx;
-    return {
-      id,
-      key: id || `name:${name}:${idx}`,
-      name,
-      sectionTime,
-      sortOrder
-    };
-  }).
-  filter((section) => section.name).
-  sort((a, b) => a.sortOrder - b.sortOrder || String(a.name).localeCompare(String(b.name), 'zh-Hans-CN'));
-}
-
-function getPhotoTimelineSectionId(meta) {
-  if (!meta || typeof meta !== 'object') return '';
-  const raw = meta.timelineSectionId ?? meta.timeline_section_id ?? meta.sectionId ?? meta.section_id ?? '';
-  if (raw === null || raw === undefined) return '';
-  return String(raw).trim();
-}
-
-function getPhotoTimelineSectionLabel(meta, sections) {
-  if (!meta || typeof meta !== 'object') return '';
-  const direct = String(meta.timelineSectionName || meta.timeline_section_name || meta.sectionName || '').trim();
-  if (direct) return direct;
-  const sectionId = getPhotoTimelineSectionId(meta);
-  if (!sectionId) return '';
-  const found = (Array.isArray(sections) ? sections : []).find((section) => String(section.id || '') === sectionId);
-  return found ? found.name : '';
 }
 
 function HistogramView({ histogram }) {
@@ -339,11 +187,8 @@ function HistogramView({ histogram }) {
 
 
 function extractPhotoSemantic(photo) {
-  const allTags = safeParseTags(photo && photo.tags);
-  let aiLabel = null;
-  if (allTags.includes('AI recommended')) aiLabel = 'recommended';else
-  if (allTags.includes('AI medium')) aiLabel = 'medium';else
-  if (allTags.includes('AI rejected')) aiLabel = 'rejected';
+  const allTags = readPhotoTags(photo && photo.tags);
+  const aiLabel = getPhotoAiLabel(photo, allTags);
   const tags = allTags.filter((tag) => !AI_QUALITY_TAGS.includes(tag));
   const description = String(photo && (photo.description || photo.desc) || '').trim();
   const aiStatus = normalizePhotoAiStatus(photo && (
@@ -394,23 +239,6 @@ function getVideoSemanticGlobal(analysis) {
   return analysis && analysis.global && typeof analysis.global === 'object' ? analysis.global : {};
 }
 
-function getVideoTranscript(analysis) {
-  if (!analysis || typeof analysis !== 'object') return null;
-  const raw = analysis.transcript || analysis.audio && analysis.audio.transcript;
-  return raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : null;
-}
-
-function getVideoTranscriptSegments(transcript, limit = 4000) {
-  return (Array.isArray(transcript && transcript.segments) ? transcript.segments : []).
-  filter((item) => item && typeof item === 'object' && String(item.text || '').trim()).
-  map((item) => ({
-    start: Math.max(0, Number(item.start) || 0),
-    end: Math.max(0, Number(item.end) || Number(item.start) || 0),
-    text: String(item.text || '').trim()
-  })).
-  slice(0, limit);
-}
-
 function isVideoTranscriptFinal(analysis) {
   const status = String(getVideoTranscript(analysis)?.status || '').trim().toLowerCase();
   return ['done', 'partial', 'no-speech', 'unavailable', 'disabled', 'failed'].includes(status);
@@ -426,87 +254,31 @@ function toVideoSemanticList(value, limit = 16) {
   }).slice(0, limit);
 }
 
-function formatVideoSemanticTime(value) {
-  const seconds = Math.max(0, Number(value) || 0);
-  const whole = Math.floor(seconds);
-  const hours = Math.floor(whole / 3600);
-  const minutes = Math.floor(whole % 3600 / 60);
-  const rest = whole % 60;
-  if (hours) return `${String(hours).padStart(2, '0')}:${String(minutes).padStart(2, '0')}:${String(rest).padStart(2, '0')}`;
-  return `${String(minutes).padStart(2, '0')}:${String(rest).padStart(2, '0')}`;
-}
 
 function normalizePhotoForGallery(photo) {
   if (!photo || typeof photo !== 'object') return null;
   const id = getPhotoRecordId(photo);
-  const thumbSrc = resolveAssetUrl(getPhotoThumbCandidate(photo));
-  const originalSrc = resolveAssetUrl(getPhotoOriginalCandidate(photo));
-  const playbackSrc = resolveAssetUrl(getVideoPlaybackCandidate(photo));
-  const src = thumbSrc || originalSrc;
+  const meta = normalizeProjectImageMeta(photo);
+  const src = meta.thumbSrc || meta.originalSrc;
   if (!id || !src) return null;
-  return {
-    src,
-    meta: {
-      ...photo,
-      id,
-      photoId: id,
-      thumbSrc,
-      originalSrc,
-      playbackSrc: playbackSrc || undefined
-    }
-  };
+  return { src, meta: { ...meta, id, photoId: id } };
 }
 
+
 function normalizeProjectImageMeta(item) {
-  if (typeof item === 'string') return { url: item };
+  const meta = typeof item === 'string' ? { url: item } : item;
   return {
-    ...item,
-    thumbSrc: resolveAssetUrl(getPhotoThumbCandidate(item)),
-    originalSrc: resolveAssetUrl(getPhotoOriginalCandidate(item)),
-    playbackSrc: resolveAssetUrl(getVideoPlaybackCandidate(item)) || undefined
+    ...meta,
+    mediaType: getMediaTypeFromItem(meta),
+    thumbSrc: meta?.thumbSrc || resolveAssetUrl(getPhotoThumbCandidate(meta)),
+    originalSrc: meta?.originalSrc || resolveAssetUrl(getPhotoOriginalCandidate(meta)),
+    playbackSrc: meta?.playbackSrc || resolveAssetUrl(getVideoPlaybackCandidate(meta)) || undefined
   };
 }
 
 function toFiniteNumber(v) {
   const n = Number(v);
   return Number.isFinite(n) ? n : null;
-}
-
-function toNameList(input) {
-  if (!input) return [];
-  const arr = Array.isArray(input) ? input : String(input).split(/[;,，、|]/);
-  const out = [];
-  arr.forEach((v) => {
-    const s = String(v || '').trim();
-    if (!s) return;
-    if (out.includes(s)) return;
-    out.push(s);
-  });
-  return out;
-}
-
-function extractFaceNamesFromMeta(meta, viewerFaces) {
-  const direct = toNameList(
-    meta && (
-    meta.faceNames ||
-    meta.personNames ||
-    meta.personNameList ||
-    meta.face_name_list ||
-    meta.person_name_list ||
-    meta.people) ||
-    []
-  );
-  if (direct.length) return direct;
-
-  const names = [];
-  const faces = Array.isArray(viewerFaces) ? viewerFaces : Array.isArray(meta?.faces) ? meta.faces : [];
-  faces.forEach((f) => {
-    const n = String(f && (f.personName || f.person_name || f.name || f.label) || '').trim();
-    if (!n) return;
-    if (/^人脸#?\d+$/i.test(n) || /^face#?\d+$/i.test(n)) return;
-    if (!names.includes(n)) names.push(n);
-  });
-  return names;
 }
 
 function normalizeRelatedFacePhotos(input) {
@@ -531,6 +303,12 @@ function normalizeRelatedFacePhotos(input) {
       description: item.description || ''
     };
   }).filter(Boolean);
+}
+
+function faceReadMessage(error) {
+  if (error?.status === 403) return '暂无权限查看这张照片的人脸';
+  if (error?.status === 404) return '照片或人脸记录已不可用';
+  return '人脸信息读取失败，请重试';
 }
 
 function normalizeFaceDetections(payload) {
@@ -584,7 +362,7 @@ function normalizeFaceDetections(payload) {
     const photoId = rawPhotoId ? String(rawPhotoId) : '';
     const personIdRaw = face.personId || face.person_id || face.identityId || face.identity_id || face.clusterId || face.cluster_id || null;
     const personId = personIdRaw !== null && personIdRaw !== undefined && String(personIdRaw).trim() !== '' ? String(personIdRaw) : '';
-    const personNameRaw = face.personName || face.person_name || face.name || face.label || '';
+    const personNameRaw = face.personName || face.person_name || face.name || (personId && face.label) || '';
     const personName = String(personNameRaw || '').trim();
 
     return {
@@ -593,7 +371,7 @@ function normalizeFaceDetections(payload) {
       faceNo,
       personId,
       personName,
-      label: personName || (personId ? `人物#${personId}` : `人脸#${faceNo}`),
+      label: personName || face.label || (personId ? `人物#${personId}` : `人脸#${faceNo}`),
       left,
       top,
       width,
@@ -611,19 +389,19 @@ function normalizeFaceDetections(payload) {
 function normalizeFacePerson(payload, sourceFace) {
   const root = payload && typeof payload === 'object' ? payload : {};
   const data = root.data && typeof root.data === 'object' ? root.data : root;
-  const person = data.person && typeof data.person === 'object' ?
-  data.person :
-  data.profile && typeof data.profile === 'object' ?
-  data.profile :
-  data.face && typeof data.face === 'object' ?
-  data.face :
-  data;
-
-  const rawPersonId = person.personId || person.person_id || person.id || sourceFace?.personId || '';
-  const personId = rawPersonId ? String(rawPersonId) : '';
-  const faceId = sourceFace?.faceId ? String(sourceFace.faceId) : '';
-  const personNameRaw = person.name || person.personName || person.person_name || person.label || sourceFace?.personName || '';
-  const personName = String(personNameRaw || '').trim();
+  const profile = [data.person, data.profile].find(value => value && typeof value === 'object');
+  const face = data.face && typeof data.face === 'object' ? data.face : (!profile && ('faceId' in data || 'face_id' in data || 'faceNo' in data || 'bbox' in data) ? data : null);
+  const person = profile || face || data;
+  const explicitId = 'personId' in person || 'person_id' in person;
+  const hasIdentity = explicitId || 'id' in person || Boolean(face);
+  let identity = sourceFace?.personId;
+  if (explicitId) identity = person.personId ?? person.person_id;
+  else if (hasIdentity) identity = person === face ? null : person.id;
+  const personId = String(identity ?? '');
+  const faceId = String(face?.faceId ?? face?.face_id ?? face?.id ?? sourceFace?.faceId ?? '');
+  const personName = String(hasIdentity
+    ? person.name || person.personName || person.person_name || (personId && person.label) || ''
+    : sourceFace?.personName || '').trim();
   const allRelatedPhotos = normalizeRelatedFacePhotos(
     data.relatedPhotos || data.photos || person.relatedPhotos || person.photos || sourceFace?.relatedPhotos || []
   );
@@ -633,7 +411,10 @@ function normalizeFacePerson(payload, sourceFace) {
     personId,
     faceId,
     personName,
+    employeeNo: person.employeeNo || '', department: person.department || '', title: person.title || '',
+    alias: person.alias || '', importance: Number(person.importance) || 0, note: person.note || '',
     displayName: personName || (personId ? `人物#${personId}` : sourceFace?.faceNo ? `人脸#${sourceFace.faceNo}` : '未标注人物'),
+    reviewReason: !personId && (face ? face.reviewReason : sourceFace?.raw?.reviewReason) || '',
     description: String(person.description || person.bio || person.summary || '').trim(),
     // 服务端按人脸裁好的头像（data URI）。有它就直接当主图，不再下原图 + CSS 缩放
     avatarDataUrl: typeof data.avatarDataUrl === 'string' && data.avatarDataUrl ? data.avatarDataUrl : '',
@@ -662,10 +443,11 @@ function ProjectDetailInner({
   galleryMode: controlledGalleryMode,
   onGalleryModeChange,
   onProjectHeaderChange,
+  onFocusHeaderSearch,
   onShareAlbum,
   shareUnitId,
   albumCopyReceipt,
-  searchRequest
+  stationSelectionRef
 }) {
   const route = useNavigation();
   const routeParams = new URL(route.url, window.location.origin).searchParams;
@@ -673,9 +455,12 @@ function ProjectDetailInner({
   const DISABLE_UPLOAD_FEATURE = !!readOnly;
   const DISABLE_DELETE_FEATURE = !!readOnly;
 
+  const searchKeyword = routeParams.get('q') || '';
+  const activeAlbumSearch = React.useRef(Boolean(searchKeyword.trim()));
+  React.useLayoutEffect(() => { activeAlbumSearch.current = Boolean(searchKeyword.trim()); }, [searchKeyword]);
   const [project, setProject] = React.useState(initialProject || null);
-  const [images, setImages] = React.useState(() => initialProject?.images ? initialProject.images.map((it) => resolveAssetUrl(getPhotoThumbCandidate(it))) : []);
-  const [photoMetas, setPhotoMetas] = React.useState(() => initialProject?.images ? initialProject.images.map(normalizeProjectImageMeta) : []);
+  const [images, setImages] = React.useState(() => !searchKeyword.trim() && initialProject?.images ? initialProject.images.map((it) => resolveAssetUrl(getPhotoThumbCandidate(it))) : []);
+  const [photoMetas, setPhotoMetas] = React.useState(() => !searchKeyword.trim() && initialProject?.images ? initialProject.images.map(normalizeProjectImageMeta) : []);
   const [loading, setLoading] = React.useState(() => !!projectId);
   const [error, setError] = React.useState(null);
   const [focusPhotoId, setFocusPhotoId] = React.useState(null);
@@ -698,18 +483,10 @@ function ProjectDetailInner({
   // upload / staging
   const [uploadMode, setUploadMode] = React.useState(false);
   const uploadLinkHandled = React.useRef(false);
-  const [stagingFiles, setStagingFiles] = React.useState([]); // File objects
-  const [stagingPreviews, setStagingPreviews] = React.useState([]); // object URLs
-  const stagingPreviewsRef = React.useRef(stagingPreviews);
-  const [stagingSectionIds, setStagingSectionIds] = React.useState([]);
-  // 预览解码失败的 objectURL（heic 在非 Safari 浏览器）→ 退占位图
-  const [failedPreviews, setFailedPreviews] = React.useState(() => new Set());
-  const markPreviewFailed = React.useCallback((url) => {
-    if (!url) return;
-    setFailedPreviews((prev) => {const n = new Set(prev);n.add(url);return n;});
-  }, []);
+  const { rows: staged, files: stagingFiles, review, add, remove, clear, assign, previewFailed, applyResults } = useUploadStaging();
   const [selectedUploadSectionId, setSelectedUploadSectionId] = React.useState('');
   const [uploading, setUploading] = React.useState(false);
+  const uploadInFlight = React.useRef(false);
   const [uploadProgress, setUploadProgress] = React.useState(null);
   const [externalImportVisible, setExternalImportVisible] = React.useState(false);
   const [externalImportRefreshKey, setExternalImportRefreshKey] = React.useState(0);
@@ -718,7 +495,8 @@ function ProjectDetailInner({
   const [editVisible, setEditVisible] = React.useState(false);
   const [editTitle, setEditTitle] = React.useState('');
   const [editDescription, setEditDescription] = React.useState('');
-  const [editEventDate, setEditEventDate] = React.useState(null); // Date object or null
+  const [editEventDate, setEditEventDate] = React.useState('');
+  const editOriginal = React.useRef(null);
   const [editTags, setEditTags] = React.useState([]);
   const [editSaving, setEditSaving] = React.useState(false);
   const [userPermissions, setUserPermissions] = React.useState(() => getPermissions());
@@ -726,14 +504,9 @@ function ProjectDetailInner({
 
   // timeline sections editor
   const [timelineEditVisible, setTimelineEditVisible] = React.useState(false);
-  const [timelineBusy, setTimelineBusy] = React.useState(false);
-  const [sectionRowEdits, setSectionRowEdits] = React.useState({}); // { [sectionId]: { name, sectionTime } }
-  const [timelineDraftName, setTimelineDraftName] = React.useState('');
-  const [timelineDraftTime, setTimelineDraftTime] = React.useState('');
   const [moveSectionVisible, setMoveSectionVisible] = React.useState(false);
   const [assigningSection, setAssigningSection] = React.useState(false);
-  const [dragSectionIdx, setDragSectionIdx] = React.useState(null);
-  const [dragOverSectionIdx, setDragOverSectionIdx] = React.useState(null);
+
   // 照片拖拽中：左侧环节导航进入"可移入"状态
   const [photoDragActive, setPhotoDragActive] = React.useState(false);
   const [railDropKey, setRailDropKey] = React.useState(null);
@@ -752,9 +525,12 @@ function ProjectDetailInner({
 
   // selection / delete
   const [deleteMode, setDeleteMode] = React.useState(false);
-  const [selectedMap, setSelectedMap] = React.useState({});
-  const [selectedCount, setSelectedCount] = React.useState(0);
-  const [allSelected, setAllSelected] = React.useState(false);
+  const { selectedMap, selectedIndexes, clearSelection, replaceSelection, toggleSelection } = useAlbumSelection(photoMetas, getPhotoRecordId);
+  const selectedCount = selectedIndexes.length;
+  React.useEffect(() => {
+    clearSelection();
+    setDeleteMode(false);
+  }, [projectId, currentUser?.id, shareUnitId, readOnly, clearSelection]);
   const [deletingPhotos, setDeletingPhotos] = React.useState(false);
   const [albumTransfer, setAlbumTransfer] = React.useState(null);
   const ownPhotosOnly = currentUser?.photoDeleteScope === 'own';
@@ -815,7 +591,21 @@ function ProjectDetailInner({
   const [viewerFaceErrorMap, setViewerFaceErrorMap] = React.useState({});
   const [directMediaUrlMap, setDirectMediaUrlMap] = React.useState({});
   const directMediaRequestRef = React.useRef({});
-  const viewerFaceFetchPromiseRef = React.useRef({});
+  const faceRead = React.useMemo(() => createPhotoFaceRead((id, signal) =>
+    getPhotoFaces(id, {projectId, signal}).then(normalizeFaceDetections)), [projectId]);
+  React.useEffect(() => () => faceRead.invalidate(), [faceRead]);
+  const invalidateViewerFaces = React.useCallback(ids => {
+    faceRead.invalidate(ids);
+    function withoutChanged(previous) {
+      if (!ids) return {};
+      const next = { ...previous };
+      for (const id of ids) delete next[id];
+      return next;
+    }
+    setViewerFaceMap(withoutChanged);
+    setViewerFaceErrorMap(withoutChanged);
+  }, [faceRead]);
+  const activeFaceRead = React.useRef(null);
   const [viewerImageNaturalMap, setViewerImageNaturalMap] = React.useState({});
   const [facePersonVisible, setFacePersonVisible] = React.useState(false);
   const [facePersonLoading, setFacePersonLoading] = React.useState(false);
@@ -828,8 +618,13 @@ function ProjectDetailInner({
   const [facePersonPhotosLoading, setFacePersonPhotosLoading] = React.useState(false);
   const [facePersonPhotosError, setFacePersonPhotosError] = React.useState('');
   const facePersonRequestRef = React.useRef(null);
+  const faceSplitRequestRef = React.useRef(null);
   const facePersonPageRequestRef = React.useRef(null);
-  React.useEffect(() => () => {facePersonRequestRef.current?.abort();facePersonRequestRef.current = null;}, [projectId]);
+  React.useEffect(() => () => {
+    facePersonRequestRef.current?.abort();
+    facePersonRequestRef.current = null;
+    faceSplitRequestRef.current?.abort();
+  }, [projectId]);
   const [faceMergeVisible, setFaceMergeVisible] = React.useState(false);
   // 系统认错人了？——人物拆分（select=勾种子脸，preview=预览两组归属）
   const [faceSplitMode, setFaceSplitMode] = React.useState(null);
@@ -859,14 +654,13 @@ function ProjectDetailInner({
   const [photoTagsMap, setPhotoTagsMap] = React.useState({});
   const [photoDescMap, setPhotoDescMap] = React.useState({});
   const [photoAnalysisPendingMap, setPhotoAnalysisPendingMap] = React.useState({});
-  const analysisPollTimersRef = React.useRef({});
-  const videoPlaybackPollTimersRef = React.useRef({});
-  const videoSemanticPollTimersRef = React.useRef({});
-  const viewerVideoRefs = React.useRef({});
+  const photoPolling = React.useMemo(() => createPhotoStatusPolling(getPhotoById),
+    [projectId, readOnly, currentUser?.id, shareUnitId]);
+  const viewerVideoRef = React.useRef(null);
+  const pendingVideoSeek = React.useRef(null);
   const [viewerVideoAnalysisMap, setViewerVideoAnalysisMap] = React.useState({});
   const [viewerVideoAnalysisLoadingMap, setViewerVideoAnalysisLoadingMap] = React.useState({});
   const [viewerVideoAnalysisExpanded, setViewerVideoAnalysisExpanded] = React.useState(false);
-  const [viewerVideoTranscriptExpanded, setViewerVideoTranscriptExpanded] = React.useState(false);
   // AI selection mode toggle
   const [showAILabels, setShowAILabels] = React.useState(false);
   // AI quality labels (recommended/medium/rejected) indexed by photo ID
@@ -874,10 +668,10 @@ function ProjectDetailInner({
   // viewer-based photo edit (tags & description)
   const [viewerEditSaving, setViewerEditSaving] = React.useState(false);
   const [viewerEditError, setViewerEditError] = React.useState('');
-  const viewerEditPhotoRef = React.useRef(null);
-  const [viewerEditTags, setViewerEditTags] = React.useState([]);
+  const viewerEditRequest = React.useRef(null);
+  const [draftTags, setDraftTags] = React.useState(null);
   const [viewerEditTagInput, setViewerEditTagInput] = React.useState('');
-  const [viewerEditDescription, setViewerEditDescription] = React.useState('');
+  const [draftDescription, setDraftDescription] = React.useState(null);
   const [photoAdjustmentsMap, setPhotoAdjustmentsMap] = React.useState({});
   const [viewerToneVisible, setViewerToneVisible] = React.useState(false);
   const [viewerToneLoading, setViewerToneLoading] = React.useState(false);
@@ -912,25 +706,19 @@ function ProjectDetailInner({
   const [simError, setSimError] = React.useState(null);
   const [simDeleteMode, setSimDeleteMode] = React.useState(false);
   const [simSelectedMap, setSimSelectedMap] = React.useState({}); // id -> true
-  const [simSelectedCount, setSimSelectedCount] = React.useState(0);
+  const simSelectedIds = React.useMemo(() => Object.keys(simSelectedMap), [simSelectedMap]);
   const [simDeleting, setSimDeleting] = React.useState(false);
   const simRequestRef = React.useRef(null);
   React.useEffect(() => {
     setSimGroups(null);setSimPhotos({});setSimError(null);setSimLoading(false);
-    setSimSelectedMap({});setSimSelectedCount(0);setSimModalVisible(false);
+    setSimSelectedMap({});setSimModalVisible(false);
     return () => {simRequestRef.current?.controller.abort();simRequestRef.current = null;};
   }, [projectId, readOnly, currentUser?.id, shareUnitId]);
   // 合影救场（查看器入口）状态机：null | { phase: 'loading'|'pick'|'running'|'done'|'noop'|'failed'|'nogroup', ... }
   const [viewerRescue, setViewerRescue] = React.useState(null);
-  const [isMobile, setIsMobile] = React.useState(() => typeof window !== 'undefined' ? window.innerWidth <= 768 : false);
+  const isMobile = useMaxWidth(768);
   const viewerPointerRef = React.useRef({ active: false, pointerId: null, startX: 0, startY: 0 });
-  const searchKeyword = routeParams.get('q') || '';
-  const setSearchKeyword = (value) => {
-    const url = new URL(window.location.href);
-    const replacing = url.searchParams.has('q');
-    if (value) url.searchParams.set('q', value);else url.searchParams.delete('q');
-    navigate(url, { replace: replacing });
-  };
+  const setSearchKeyword = value => navigatePhotoSearch(value, { replace: routeParams.has('q') });
   const [searching, setSearching] = React.useState(false);
   const [searchError, setSearchError] = React.useState('');
   const [searchMeta, setSearchMeta] = React.useState(null);
@@ -942,6 +730,7 @@ function ProjectDetailInner({
   const [searchHasMore, setSearchHasMore] = React.useState(false);
   const [searchTotal, setSearchTotal] = React.useState(null);
   const searchResultsRef = React.useRef([]);
+  const searchPageStart = React.useRef(null);
   const [actionSheetOpen, setActionSheetOpen] = React.useState(false);
   const [mediaFilter, setMediaFilter] = useNavigationState('albumMediaFilter', 'all');
   const [onlyOwnUploads, setOnlyOwnUploads] = useNavigationState('albumOwnUploads', false);
@@ -973,42 +762,18 @@ function ProjectDetailInner({
     return () => document.body.classList.remove('mamage-detail-actions-open');
   }, [actionSheetOpen]);
 
-  React.useEffect(() => {
-    if (typeof window === 'undefined') return undefined;
-    const onResize = () => setIsMobile(window.innerWidth <= 768);
-    onResize();
-    window.addEventListener('resize', onResize);
-    window.addEventListener('orientationchange', onResize);
-    return () => {
-      window.removeEventListener('resize', onResize);
-      window.removeEventListener('orientationchange', onResize);
-    };
-  }, []);
 
-  React.useEffect(() => () => {
-    Object.values(analysisPollTimersRef.current || {}).forEach((timer) => {
-      try {clearTimeout(timer);} catch (e) {}
-    });
-    analysisPollTimersRef.current = {};
-    Object.values(videoPlaybackPollTimersRef.current || {}).forEach((timer) => {
-      try {clearTimeout(timer);} catch (e) {}
-    });
-    videoPlaybackPollTimersRef.current = {};
-    Object.values(videoSemanticPollTimersRef.current || {}).forEach((timer) => {
-      try {clearTimeout(timer);} catch (e) {}
-    });
-    videoSemanticPollTimersRef.current = {};
-  }, []);
+  React.useEffect(() => photoPolling.attach(), [photoPolling]);
 
   React.useEffect(() => {
     photoMetasRef.current = Array.isArray(photoMetas) ? photoMetas : [];
   }, [photoMetas]);
 
   const applyGalleryMetas = React.useCallback((nextMetas) => {
-    const normalized = Array.isArray(nextMetas) ? nextMetas.filter(Boolean) : [];
+    const normalized = Array.isArray(nextMetas) ? nextMetas.filter(meta => meta && getPhotoThumbCandidate(meta)) : [];
     photoMetasRef.current = normalized;
     setPhotoMetas(normalized);
-    setImages(normalized.map((meta) => meta.thumbSrc || resolveAssetUrl(getPhotoThumbCandidate(meta))).filter(Boolean));
+    setImages(normalized.map(meta => meta.thumbSrc || resolveAssetUrl(getPhotoThumbCandidate(meta))));
   }, []);
 
   const applyImportedSourceTitle = React.useCallback((sourceTitle) => {
@@ -1030,7 +795,7 @@ function ProjectDetailInner({
         }
         return prev;
       });
-      if (initialProject.images && initialProject.images.length) {
+      if (!activeAlbumSearch.current && initialProject.images && initialProject.images.length) {
         setImages((prev) => prev.length ? prev : initialProject.images.map((it) => resolveAssetUrl(getPhotoThumbCandidate(it))));
         setPhotoMetas((prev) => prev.length ? prev : initialProject.images.map((it) => typeof it === 'string' ? { url: it } : { ...it, thumbSrc: resolveAssetUrl(getPhotoThumbCandidate(it)), originalSrc: resolveAssetUrl(getPhotoOriginalCandidate(it)), playbackSrc: resolveAssetUrl(getVideoPlaybackCandidate(it)) }));
       }
@@ -1039,7 +804,7 @@ function ProjectDetailInner({
 
   const uploadTimelineSections = React.useMemo(() => {
     const sourceProject = project || initialProject || null;
-    return normalizeTimelineSectionsForClient(sourceProject?.timelineSections || sourceProject?.timeline_sections || []);
+    return normalizeTimelineSections(sourceProject?.timelineSections || sourceProject?.timeline_sections || []);
   }, [project, initialProject]);
 
   const uploadTimelineEnabled = React.useMemo(() => {
@@ -1067,87 +832,29 @@ function ProjectDetailInner({
 
   const stagingCountBySectionId = React.useMemo(() => {
     const counts = new Map();
-    (stagingSectionIds || []).forEach((sectionId) => {
-      const key = String(sectionId || '');
-      counts.set(key, (counts.get(key) || 0) + 1);
-    });
+    staged.forEach(({sectionId}) => counts.set(sectionId, (counts.get(sectionId) || 0) + 1));
     return counts;
-  }, [stagingSectionIds]);
-
-  const hasUnassignedStagedFiles = React.useMemo(() =>
-  uploadTimelineEnabled &&
-  uploadTimelineSections.length > 0 &&
-  stagingFiles.some((_, index) => !stagingSectionIds[index]),
-  [uploadTimelineEnabled, uploadTimelineSections, stagingFiles, stagingSectionIds]);
-
+  }, [staged]);
+  const hasUnassignedStagedFiles = Boolean(stagingCountBySectionId.get(''));
   const stagedUploadGroups = React.useMemo(() => {
-    const makeItem = (file, index) => ({
-      file,
-      index,
-      preview: stagingPreviews[index],
-      sectionId: stagingSectionIds[index] || ''
-    });
+    const groups = uploadTimelineEnabled ? uploadTimelineSections.map(section => ({
+      key: String(section.id || section.key), sectionId: String(section.id || ''),
+      name: section.name || '未命名环节', sectionTime: section.sectionTime || '',
+      active: String(section.id || '') === String(selectedUploadSectionId || ''), items: [],
+    })) : [];
+    return groupStagedFiles(staged, groups, {key:groups.length ? 'unassigned' : 'all', sectionId:'',
+      name:groups.length ? '未选择环节' : '待上传照片', sectionTime:'', active:!groups.length, items:[]});
+  }, [staged, uploadTimelineEnabled, uploadTimelineSections, selectedUploadSectionId]);
 
-    if (!uploadTimelineEnabled || !uploadTimelineSections.length) {
-      return [{
-        key: 'all',
-        sectionId: '',
-        name: '待上传照片',
-        sectionTime: '',
-        active: true,
-        items: stagingFiles.map((file, index) => makeItem(file, index))
-      }];
-    }
-
-    const groups = uploadTimelineSections.map((section) => ({
-      key: String(section.id || section.key),
-      sectionId: String(section.id || ''),
-      name: section.name || '未命名环节',
-      sectionTime: section.sectionTime || '',
-      active: String(section.id || '') === String(selectedUploadSectionId || ''),
-      items: []
-    }));
-    const bySectionId = new Map(groups.map((group) => [String(group.sectionId), group]));
-    const unassigned = {
-      key: 'unassigned',
-      sectionId: '',
-      name: '未选择环节',
-      sectionTime: '',
-      active: false,
-      items: []
-    };
-
-    stagingFiles.forEach((file, index) => {
-      const item = makeItem(file, index);
-      const target = bySectionId.get(String(item.sectionId || '')) || unassigned;
-      target.items.push(item);
-    });
-
-    return unassigned.items.length ? [...groups, unassigned] : groups;
-  }, [
-  uploadTimelineEnabled,
-  uploadTimelineSections,
-  stagingFiles,
-  stagingPreviews,
-  stagingSectionIds,
-  selectedUploadSectionId]
-  );
-
-  const findStagedUploadIndex = React.useCallback((file) => {
-    const key = getUploadFileKey(file);
-    if (!key) return -1;
-    return (stagingFiles || []).findIndex((item) => getUploadFileKey(item) === key);
-  }, [stagingFiles]);
-
+  const stagedSectionOptions = React.useMemo(() => stagedUploadGroups.filter(group => group.sectionId), [stagedUploadGroups]);
   const upsertVideoUploadPlaceholder = React.useCallback((event, state = 'processing') => {
     const file = event && event.file;
     if (!file || !isVideoMeta(file)) return;
     const fileKey = getUploadFileKey(file);
     if (!fileKey) return;
-    const stagedIndex = findStagedUploadIndex(file);
-    const previewSrc = stagedIndex >= 0 ? stagingPreviews[stagedIndex] : '';
-    const placeholderSrc = previewSrc || `pending-video://${fileKey}`;
-    const sectionId = stagedIndex >= 0 ? String(stagingSectionIds[stagedIndex] || '') : '';
+    const row = staged.find(item => item.key === fileKey);
+    const placeholderSrc = row?.preview || `pending-video://${fileKey}`;
+    const sectionId = row?.sectionId || '';
     const placeholderId = `pending-video-${fileKey}`;
     const placeholderMeta = {
       id: placeholderId,
@@ -1176,7 +883,7 @@ function ProjectDetailInner({
     current.map((meta, index) => index === existingIndex ? { ...(meta || {}), ...placeholderMeta } : meta) :
     [placeholderMeta, ...current];
     applyGalleryMetas(next);
-  }, [applyGalleryMetas, findStagedUploadIndex, stagingPreviews, stagingSectionIds]);
+  }, [applyGalleryMetas, staged]);
 
   const removeVideoUploadPlaceholder = React.useCallback((file) => {
     const fileKey = getUploadFileKey(file);
@@ -1189,147 +896,41 @@ function ProjectDetailInner({
   // helper: construct aligned images (src strings) and metas (original objects) from project detail
   const buildImagesAndMetas = React.useCallback((detail) => {
     if (!detail) return { images: [], metas: [] };
-    const items = (detail.images || detail.photos || detail.gallery || []).filter(Boolean);
+    const items = [detail.images, detail.photos, detail.gallery].find(rows => Array.isArray(rows) && rows.length) || [];
     const photoIds = Array.isArray(detail.photo_ids) ? detail.photo_ids : Array.isArray(detail.photoIds) ? detail.photoIds : null;
+    const records = new Map();
+    if (items !== detail.photos && Array.isArray(detail.photos)) {
+      for (const photo of detail.photos) {
+        const id = getPhotoRecordId(photo);
+        if (id) records.set(id, photo);
+      }
+    }
     const tagsMap = {};
     const descMap = {};
     const aiLabelMap = {};
     const adjustmentsMap = {};
-    const normalized = items.map((item, idx) => {
-      if (typeof item === 'string') {
-        const meta = { url: item };
-        if (photoIds && photoIds[idx] !== undefined) meta.id = photoIds[idx];
-        const mediaType = getMediaTypeFromItem(item);
-        meta.mediaType = mediaType;
-        // determine thumbnail and original candidates
-        let thumbCandidate = meta.thumbUrl || meta.thumbnail || meta.thumb || item;
-        const origCandidate = meta.originalUrl || meta.original || meta.full || meta.large || item;
-        // If thumb candidate equals original, try to infer a thumbnail path in the same directory
-        // common pattern: /uploads/2025/12/01/<filename>.jpg -> /uploads/2025/12/01/thumbs/thumb_<filename>.jpg
-        try {
-          if (mediaType !== 'video' && thumbCandidate === origCandidate) {
-            const m = String(origCandidate).match(/^(.*\/)([^\/]+)$/);
-            if (m) {
-              const dir = m[1];
-              const file = m[2];
-              thumbCandidate = `${dir}thumbs/thumb_${file}`;
-            } else {
-              // fallback: append a query param to distinguish cache key
-              thumbCandidate = `${thumbCandidate}${thumbCandidate.includes('?') ? '&' : '?'}thumb=1`;
-            }
-          }
-        } catch (e) {}
-
-        const playbackCandidate = getVideoPlaybackCandidate(meta);
-        const metaFinal = Object.assign({}, meta, {
-          mediaType,
-          thumbSrc: resolveAssetUrl(thumbCandidate),
-          originalSrc: resolveAssetUrl(origCandidate),
-          playbackSrc: playbackCandidate ? resolveAssetUrl(playbackCandidate) : undefined
-        });
-        if (metaFinal.id) {
-          const semantic = extractPhotoSemantic(item);
-          if (semantic.hasAnalysis) {
-            tagsMap[metaFinal.id] = semantic.tags;
-            descMap[metaFinal.id] = semantic.description;
-          }
-          if (semantic.aiLabel) aiLabelMap[metaFinal.id] = semantic.aiLabel;
-          if (metaFinal.adjustments) adjustmentsMap[metaFinal.id] = normalizePhotoAdjustments(metaFinal.adjustments);
-        }
-        // If this resolved src is still relative but there are absolute urls
-        // available elsewhere in the provided items, try to prefer an absolute one.
-        let resolvedSrc = resolveAssetUrl(thumbCandidate);
-        try {
-          const isRelativeResolved = resolvedSrc && /^\//.test(resolvedSrc);
-          if (isRelativeResolved) {
-            const allSrcs = items.map((it) => typeof it === 'string' ? it : it && (it.url || it.imageUrl || it.src || it.fileUrl)).filter(Boolean);
-            const absCandidates = allSrcs.filter((s) => /^https?:\/\//i.test(s));
-            if (absCandidates.length) {
-              const getFilename = (s) => {try {const m = String(s).match(/([^\/:?#]+)(?:[?#].*)?$/);return m ? m[1] : null;} catch (e) {return null;}};
-              const targetName = getFilename(item);
-              let pick = null;
-              if (targetName) pick = absCandidates.find((a) => getFilename(a) === targetName) || null;
-              if (!pick) pick = absCandidates[0];
-              if (pick) {
-                resolvedSrc = pick;
-                metaFinal.thumbSrc = pick;
-                // if original was relative, also try to set originalSrc to absolute equivalent
-                metaFinal.originalSrc = pick;
-              }
-            }
-          }
-        } catch (e) {}
-
-        return {
-          src: resolvedSrc,
-          meta: metaFinal
-        };
+    const metas = [];
+    items.forEach((item, index) => {
+      if (!item) return;
+      const id = getPhotoRecordId(item) || photoIds?.[index];
+      const record = records.get(String(id));
+      const source = record ? { ...(typeof item === 'string' ? { url: item } : item), ...record } : item;
+      const meta = normalizeProjectImageMeta(source);
+      if (!meta.thumbSrc) return;
+      meta.id = meta.id || id;
+      metas.push(meta);
+      if (!meta.id) return;
+      const semantic = extractPhotoSemantic(meta);
+      if (Object.hasOwn(meta, 'tags')) {
+        tagsMap[meta.id] = semantic.tags;
       }
-      const src = item.url || item.imageUrl || item.src || item.fileUrl || null;
-      const meta = Object.assign({}, item);
-      if (!meta.id && photoIds && photoIds[idx] !== undefined) meta.id = photoIds[idx];
-      if (!src) return null;
-      const mediaType = getMediaTypeFromItem(item);
-      meta.mediaType = mediaType;
-      let thumbCandidate = meta.thumbUrl || meta.thumbnail || meta.thumb || src;
-      const origCandidate = meta.originalUrl || meta.original || meta.full || meta.large || src;
-      try {
-        if (mediaType !== 'video' && thumbCandidate === origCandidate) {
-          const m = String(origCandidate).match(/^(.*\/)([^\/]+)$/);
-          if (m) {
-            const dir = m[1];
-            const file = m[2];
-            thumbCandidate = `${dir}thumbs/thumb_${file}`;
-          } else {
-            thumbCandidate = `${thumbCandidate}${thumbCandidate.includes('?') ? '&' : '?'}thumb=1`;
-          }
-        }
-      } catch (e) {}
-      const playbackCandidate = getVideoPlaybackCandidate(meta);
-      const metaFinal = Object.assign({}, meta, {
-        mediaType,
-        thumbSrc: resolveAssetUrl(thumbCandidate),
-        originalSrc: resolveAssetUrl(origCandidate),
-        playbackSrc: playbackCandidate ? resolveAssetUrl(playbackCandidate) : undefined
-      });
-      if (metaFinal.id) {
-        const semantic = extractPhotoSemantic(item);
-        if (semantic.hasAnalysis) {
-          tagsMap[metaFinal.id] = semantic.tags;
-          descMap[metaFinal.id] = semantic.description;
-        }
-        if (semantic.aiLabel) aiLabelMap[metaFinal.id] = semantic.aiLabel;
-        if (metaFinal.adjustments) adjustmentsMap[metaFinal.id] = normalizePhotoAdjustments(metaFinal.adjustments);
+      if (Object.hasOwn(meta, 'tags') || getPhotoAiScore(meta) !== null) aiLabelMap[meta.id] = semantic.aiLabel;
+      if (Object.hasOwn(meta, 'description') || Object.hasOwn(meta, 'desc')) {
+        descMap[meta.id] = Object.hasOwn(meta, 'description') ? meta.description ?? '' : meta.desc ?? '';
       }
-      // Prefer absolute candidate when available (similar to ProjectCard behavior)
-      let resolvedSrc = resolveAssetUrl(thumbCandidate);
-      try {
-        const isRelativeResolved = resolvedSrc && /^\//.test(resolvedSrc);
-        if (isRelativeResolved) {
-          const allSrcs = items.map((it) => typeof it === 'string' ? it : it && (it.url || it.imageUrl || it.src || it.fileUrl)).filter(Boolean);
-          const absCandidates = allSrcs.filter((s) => /^https?:\/\//i.test(s));
-          if (absCandidates.length) {
-            const getFilename = (s) => {try {const m = String(s).match(/([^\/:?#]+)(?:[?#].*)?$/);return m ? m[1] : null;} catch (e) {return null;}};
-            const targetName = getFilename(src || meta.url);
-            let pick = null;
-            if (targetName) pick = absCandidates.find((a) => getFilename(a) === targetName) || null;
-            if (!pick) pick = absCandidates[0];
-            if (pick) {
-              resolvedSrc = pick;
-              metaFinal.thumbSrc = pick;
-              metaFinal.originalSrc = pick;
-            }
-          }
-        }
-      } catch (e) {}
-
-      return {
-        src: resolvedSrc,
-        meta: metaFinal
-      };
-    }).filter(Boolean);
-    // Only update global maps if we actually found any tags/descriptions
-    // to avoid clearing previously-loaded tags (for example from /api/photos)
+      if (Object.hasOwn(meta, 'adjustments')) adjustmentsMap[meta.id] = normalizePhotoAdjustments(meta.adjustments);
+    });
+    // Omitted fields retain the prior value. Explicit empty fields clear it.
     if (Object.keys(tagsMap).length) {
       setPhotoTagsMap((prev) => ({ ...(prev || {}), ...tagsMap }));
     }
@@ -1342,47 +943,12 @@ function ProjectDetailInner({
     if (Object.keys(adjustmentsMap).length) {
       setPhotoAdjustmentsMap((prev) => ({ ...(prev || {}), ...adjustmentsMap }));
     }
-    return { images: normalized.map((n) => n.src), metas: normalized.map((n) => n.meta) };
-  }, []);
-
-  React.useEffect(() => {stagingPreviewsRef.current = stagingPreviews;}, [stagingPreviews]);
-  React.useEffect(() => {
-    // Only unmount releases retained previews; remove/cancel release their own URLs.
-    return () => {
-      stagingPreviewsRef.current.forEach((u) => {
-        try {URL.revokeObjectURL(u);} catch (e) {}
-      });
-    };
+    return { images: metas.map(meta => meta.thumbSrc), metas };
   }, []);
 
   React.useEffect(() => {
     if (!projectId) return undefined;
     let canceled = false;
-
-    const extractImageUrls = (list) => {
-      if (!Array.isArray(list)) return [];
-      return list.
-      map((item) => {
-        if (!item) return null;
-        if (typeof item === 'string') return item;
-        return item.url || item.imageUrl || item.src || item.fileUrl || null;
-      }).
-      filter(Boolean);
-    };
-
-    const mergeUnique = (primary, fallback) => {
-      const seen = new Set();
-      const result = [];
-      [
-      ...(Array.isArray(primary) ? primary : []),
-      ...(Array.isArray(fallback) ? fallback : [])].
-      forEach((src) => {
-        if (!src || seen.has(src)) return;
-        seen.add(src);
-        result.push(src);
-      });
-      return result;
-    };
 
     const load = async () => {
       setLoading(true);
@@ -1396,148 +962,48 @@ function ProjectDetailInner({
         if (canceled) return;
 
         setProject(detail);
+        if (activeAlbumSearch.current) return;
 
-        const detailItems = Array.isArray(detail?.images) ? detail.images : Array.isArray(detail?.photos) ? detail.photos : Array.isArray(detail?.gallery) ? detail.gallery : [];
         const previewItems = Array.isArray(detail?.previewImages) ? detail.previewImages : [];
-        let built = buildImagesAndMetas({ images: detailItems.length ? detailItems : previewItems, photo_ids: detail?.photo_ids, photoIds: detail?.photoIds });
-
+        let built = buildImagesAndMetas(detail);
+        if (!built.images.length) built = buildImagesAndMetas({ images: previewItems });
         if (!built.images.length) {
-          let gallery = mergeUnique(
-            extractImageUrls(detail?.images ?? detail?.photos ?? detail?.gallery),
-            extractImageUrls(detail?.previewImages)
-          );
           const random = await fetchRandomByProject(projectId, 30);
-          if (canceled) return;
+          if (canceled || activeAlbumSearch.current) return;
           const randomList = Array.isArray(random?.list) ? random.list : Array.isArray(random) ? random : [];
-          gallery = mergeUnique(gallery, extractImageUrls(randomList).map(resolveAssetUrl));
-          if (!gallery.length && initialProject?.images?.length) {
-            gallery = mergeUnique(gallery, initialProject.images.map((it) => resolveAssetUrl(getPhotoThumbCandidate(it))));
-          }
-          built = buildImagesAndMetas({ images: gallery, photo_ids: detail?.photo_ids, photoIds: detail?.photoIds });
+          built = buildImagesAndMetas({ images: randomList });
+          if (!built.images.length) built = buildImagesAndMetas({ images: initialProject?.images || [] });
         }
-        let nextImages = built.images;
-        let nextMetas = built.metas;
+        setPhotoMetas(built.metas);
+        setImages(built.images);
+        setLoading(false);
 
-        // Use photos embedded in project detail (preferred) instead of calling /api/photos
-        try {
-          const photoIds = nextMetas.map((m) => m.id).filter(Boolean);
-          if (photoIds.length > 0) {
-            const photosArray = Array.isArray(detail.photos) ? detail.photos : Array.isArray(detail.images) ? detail.images : [];
-            const photoMap = {};
-
-            if (photosArray.length) {
-              photosArray.forEach((p) => {
-                const id = p && (p.id || p.photoId || p.photo_id);
-                if (!id) return;
-                const semantic = extractPhotoSemantic(p);
-                photoMap[id] = {
-                  tags: semantic.tags,
-                  description: semantic.description,
-                  aiLabel: semantic.aiLabel,
-                  hasAnalysis: semantic.hasAnalysis,
-                  raw: p
-                };
-              });
-            }
-
-            // merge/extend existing maps instead of replacing to avoid wiping data
-            const tagsMapOnly = {};
-            const descMapOnly = {};
-            const aiLabelMapOnly = {};
-            Object.keys(photoMap).forEach((id) => {
-              if (photoMap[id].aiLabel) aiLabelMapOnly[id] = photoMap[id].aiLabel;
-              if (!photoMap[id].hasAnalysis) return;
-              tagsMapOnly[id] = photoMap[id].tags;
-              descMapOnly[id] = photoMap[id].description;
-            });
-
-            setPhotoTagsMap((prev) => ({ ...(prev || {}), ...tagsMapOnly }));
-            setPhotoDescMap((prev) => ({ ...(prev || {}), ...descMapOnly }));
-            setPhotoAILabelMap((prev) => ({ ...(prev || {}), ...aiLabelMapOnly }));
-
-            // 如果 detail 涓繑鍥炰簡鏇村畬鏁寸殑 photo 对象，合并这些字段回 photoMetas
+        // Older album responses may omit photographer names. A late lookup should
+        // only fill missing names on the current rows, preserving edits and selection.
+        const ownerId = meta => String(meta.photographerId || meta.userId || meta.ownerId || '');
+        const missing = [...new Set(built.metas.filter(meta => !meta.photographerName).map(ownerId).filter(Boolean))];
+        for (let start = 0; start < missing.length && !canceled; start += 4) {
+          const names = new Map();
+          await Promise.all(missing.slice(start, start + 4).map(async id => {
             try {
-              const photoById = {};
-              photosArray.forEach((p) => {const id = p && (p.id || p.photoId || p.photo_id);if (id) photoById[id] = p;});
-              if (Object.keys(photoById).length) {
-                const merged = (nextMetas || []).map((m) => {
-                  if (!m) return m;
-                  const p = photoById[m.id];
-                  if (!p) return m;
-                  const mergedMeta = Object.assign({}, m, p);
-                  const thumbCandidate = p.thumbUrl || p.thumb || p.thumbnail || mergedMeta.thumbSrc || mergedMeta.thumb || mergedMeta.src || p.url;
-                  const origCandidate = p.url || p.originalUrl || p.original || p.full || mergedMeta.originalSrc || mergedMeta.url || mergedMeta.src;
-                  mergedMeta.thumbSrc = resolveAssetUrl(thumbCandidate);
-                  mergedMeta.originalSrc = resolveAssetUrl(origCandidate);
-                  return mergedMeta;
-                });
-                nextMetas = merged;
-                nextImages = merged.map((m) => m.thumbSrc || m.src || resolveAssetUrl(m.url || m.fileUrl || m.imageUrl || ''));
-              }
-            } catch (e) {
-              console.warn('merge photo urls failed', e);
-            }
-
-            if (!canceled && nextImages.length) {
-              setPhotoMetas(nextMetas);
-              setImages(nextImages);
-              setLoading(false);
-            }
-
-            // 濡傛灉閮ㄥ垎 photo meta 缺少 photographerName，但包含 photographerId锛?
-            // 前端仍可回退去请求用户信息并补全 name（可保留以提升体验）。
-            try {
-              const mergedList = (nextMetas || []).map((m) => ({ ...(m || {}) }));
-              const idsToFetch = Array.from(new Set((mergedList || []).
-              filter((p) => p && !p.photographerName && (p.photographerId || p.userId || p.ownerId)).
-              map((p) => p.photographerId || p.userId || p.ownerId).
-              filter(Boolean)));
-              if (idsToFetch.length) {
-                const fetchUser = async (id) => {
-                  try {
-                    const resp = await getUser(id);
-                    if (!resp.ok) return null;
-                    const data = resp.data || null;
-                    return data && (data.name || data.username || data.displayName || data.nickname || data.nick || data.realName);
-                  } catch (e) {
-                    return null;
-                  }
-                };
-
-                const userNamePromises = idsToFetch.map((id) => fetchUser(id));
-                const names = await Promise.all(userNamePromises);
-                const idToName = {};
-                idsToFetch.forEach((id, i) => {if (names[i]) idToName[id] = names[i];});
-                if (Object.keys(idToName).length) {
-                  const updated = (mergedList || []).map((m) => {
-                    if (!m) return m;
-                    const pid = m.photographerId || m.userId || m.ownerId;
-                    if (pid && !m.photographerName && idToName[pid]) {
-                      return Object.assign({}, m, { photographerName: idToName[pid] });
-                    }
-                    return m;
-                  });
-                  nextMetas = updated;
-                  if (!canceled) setPhotoMetas(updated);
-                }
-              }
-            } catch (e) {
-
-
-              // 忽略网络错误，不影响主流程
-            }}} catch (e) {
-          console.warn('Failed to process photos from project detail:', e);
-        }
-        if (!canceled) {
-          setPhotoMetas(nextMetas);
-          setImages(nextImages);
+              const result = await getUser(id);
+              const user = result.ok && result.data;
+              const name = user && (user.name || user.username || user.displayName || user.display_name || user.realName);
+              if (name) names.set(id, name);
+            } catch { /* The photo remains usable without the directory entry. */ }
+          }));
+          if (!canceled && names.size) setPhotoMetas(current => current.map(meta => {
+            const name = names.get(ownerId(meta));
+            return name && !meta.photographerName ? { ...meta, photographerName: name } : meta;
+          }));
         }
       } catch (err) {
         if (canceled) return;
         setError(err?.message || '获取项目详情失败');
-        if (initialProject?.images?.length) {
-          setImages(initialProject.images.map((it) => resolveAssetUrl(getPhotoThumbCandidate(it))));
-          setPhotoMetas(initialProject.images.map((it) => typeof it === 'string' ? { url: it } : { ...it, thumbSrc: resolveAssetUrl(getPhotoThumbCandidate(it)), originalSrc: resolveAssetUrl(getPhotoOriginalCandidate(it)), playbackSrc: resolveAssetUrl(getVideoPlaybackCandidate(it)) }));
+        if (!activeAlbumSearch.current && initialProject?.images?.length) {
+          const fallback = buildImagesAndMetas(initialProject);
+          setImages(fallback.images);
+          setPhotoMetas(fallback.metas);
         }
       } finally {
         if (!canceled) setLoading(false);
@@ -1552,12 +1018,12 @@ function ProjectDetailInner({
   }, [projectId, initialProject, readOnly, buildImagesAndMetas]);
 
   React.useEffect(() => {
-    if (!projectId || !loading || images.length > 0) return undefined;
+    if (!projectId || !loading || images.length > 0 || activeAlbumSearch.current) return undefined;
     let canceled = false;
     const timer = setTimeout(async () => {
       try {
         const random = await fetchRandomByProject(projectId, 30);
-        if (canceled) return;
+        if (canceled || activeAlbumSearch.current) return;
         const randomList = Array.isArray(random?.list) ? random.list : Array.isArray(random) ? random : [];
         if (!randomList.length) return;
         const built = buildImagesAndMetas({ images: randomList });
@@ -1576,19 +1042,44 @@ function ProjectDetailInner({
     };
   }, [projectId, loading, images.length, buildImagesAndMetas]);
 
-  const reloadGalleryFromServer = React.useCallback(async ({ isCurrent } = {}) => {
+  const galleryReadSequence = React.useRef(0);
+  const reloadGalleryFromServer = React.useCallback(async ({ isCurrent, signal } = {}) => {
     if (!projectId) return;
+    const sequence = ++galleryReadSequence.current;
     const detail = await getProjectById(projectId, {
       demo: readOnly,
       includeFaces: false,
-      timeoutMs: PROJECT_DETAIL_TIMEOUT_MS
+      timeoutMs: PROJECT_DETAIL_TIMEOUT_MS, signal
     });
-    if (isCurrent && !isCurrent()) return;
+    if (sequence !== galleryReadSequence.current || (isCurrent && !isCurrent())) return;
     setProject(detail);
+    if (activeAlbumSearch.current) return;
     const built = buildImagesAndMetas(detail);
-    setImages(built.images);
-    setPhotoMetas(built.metas);
-  }, [projectId, buildImagesAndMetas, readOnly]);
+    const previousById = new Map(photoMetasRef.current.map(meta => [getPhotoRecordId(meta), meta]));
+    const metas = built.metas.map(meta => {
+      if (!isVideoMeta(meta) || getVideoPlaybackCandidate(meta)) return meta;
+      if (meta.processingStatus !== undefined || meta.processing_status !== undefined) return meta;
+      const previous = previousById.get(getPhotoRecordId(meta));
+      if (!getVideoUploadState(previous)) return meta;
+      return { ...meta, processingStatus:previous.processingStatus || previous.processing_status || null,
+        uploadState:previous.uploadState || previous.upload_state || null };
+    });
+    applyGalleryMetas(metas);
+  }, [projectId, buildImagesAndMetas, readOnly, applyGalleryMetas]);
+
+  const refreshAfterAlbumEdit = React.useCallback(async ({ quiet = false } = {}) => {
+    if (activeAlbumSearch.current) {
+      setSearchPage(1);
+      setSearchRefresh(value => value + 1);
+    }
+    try {
+      await reloadGalleryFromServer();
+      return true;
+    } catch {
+      if (!quiet) Toast.warning('修改已保存，相册信息暂未刷新');
+      return false;
+    }
+  }, [reloadGalleryFromServer]);
 
   const lastAlbumCopyReceipt = React.useRef(albumCopyReceipt);
   React.useEffect(() => {
@@ -1611,7 +1102,7 @@ function ProjectDetailInner({
   }, 0), [photoMetas]);
 
   const appendImportedPhotos = React.useCallback((photos) => {
-    if (hasSearchedRef.current) return;
+    if (activeAlbumSearch.current) return;
     if (!photos?.length) return;
     const current = photoMetasRef.current || [];
     const ids = new Set(current.map((photo) => String(photo?.id)));
@@ -1638,36 +1129,6 @@ function ProjectDetailInner({
       return { ...prev, timelineSections: sections, timelineEnabled: true,
         meta: { ...(prev.meta || {}), timelineEnabled: true } };
     });
-  }, []);
-
-  const clearAnalysisPollTimer = React.useCallback((photoId) => {
-    const key = String(photoId || '').trim();
-    if (!key) return;
-    const timer = analysisPollTimersRef.current[key];
-    if (timer) {
-      try {clearTimeout(timer);} catch (e) {}
-    }
-    delete analysisPollTimersRef.current[key];
-  }, []);
-
-  const clearVideoPlaybackPollTimer = React.useCallback((photoId) => {
-    const key = String(photoId || '').trim();
-    if (!key) return;
-    const timer = videoPlaybackPollTimersRef.current[key];
-    if (timer) {
-      try {clearTimeout(timer);} catch (e) {}
-    }
-    delete videoPlaybackPollTimersRef.current[key];
-  }, []);
-
-  const clearVideoSemanticPollTimer = React.useCallback((photoId) => {
-    const key = String(photoId || '').trim();
-    if (!key) return;
-    const timer = videoSemanticPollTimersRef.current[key];
-    if (timer) {
-      try {clearTimeout(timer);} catch (e) {}
-    }
-    delete videoSemanticPollTimersRef.current[key];
   }, []);
 
   const mergePhotoAnalysisResult = React.useCallback((photo) => {
@@ -1744,35 +1205,11 @@ function ProjectDetailInner({
     return normalized.map(({ meta }) => getPhotoRecordId(meta)).filter(Boolean);
   }, [applyGalleryMetas]);
 
-  const scheduleAnalysisPolling = React.useCallback((photoId) => {
-    const key = String(photoId || '').trim();
-    if (!key) return;
-    if (analysisPollTimersRef.current[key]) return;
-    setPhotoAnalysisPendingMap((prev) => ({ ...(prev || {}), [key]: true }));
-
-    let attempts = 0;
-    const poll = async () => {
-      attempts += 1;
-      try {
-        const photo = await getPhotoById(key);
-        const ready = mergePhotoAnalysisResult(photo);
-        if (ready) {
-          clearAnalysisPollTimer(key);
-          return;
-        }
-      } catch (err) {
-        console.warn('[ProjectDetail] photo analysis polling failed:', key, err);
-      }
-
-      if (attempts >= ANALYSIS_POLL_MAX_ATTEMPTS) {
-        clearAnalysisPollTimer(key);
-        return;
-      }
-      analysisPollTimersRef.current[key] = setTimeout(poll, ANALYSIS_POLL_INTERVAL_MS);
-    };
-
-    analysisPollTimersRef.current[key] = setTimeout(poll, ANALYSIS_POLL_INITIAL_DELAY_MS);
-  }, [clearAnalysisPollTimer, mergePhotoAnalysisResult]);
+  const scheduleAnalysisPolling = React.useCallback((id) => {
+    if (photoPolling.start('analysis', id, mergePhotoAnalysisResult)) {
+      setPhotoAnalysisPendingMap((prev) => prev[id] ? prev : { ...prev, [id]: true });
+    }
+  }, [photoPolling, mergePhotoAnalysisResult]);
 
   const mergeVideoSemanticResult = React.useCallback((photo) => {
     const photoId = getPhotoRecordId(photo);
@@ -1787,37 +1224,13 @@ function ProjectDetailInner({
   }, [mergePhotoAnalysisResult]);
 
   // 视频的总语义比缩略图标签晚得多；查看器独立轮询它，不能被已有标签提前判定为“已完成”。
-  const scheduleVideoSemanticPolling = React.useCallback((photoId) => {
-    const key = String(photoId || '').trim();
-    if (!key || videoSemanticPollTimersRef.current[key]) return;
-    setViewerVideoAnalysisLoadingMap((prev) => ({ ...(prev || {}), [key]: true }));
-
-    let attempts = 0;
-    const poll = async () => {
-      attempts += 1;
-      try {
-        const photo = await getPhotoById(key);
-        const result = mergeVideoSemanticResult(photo);
-        const transcriptReady = result.analysis && isVideoTranscriptFinal(result.analysis);
-        if (!result.analysis && !result.pending || transcriptReady) {
-          setViewerVideoAnalysisLoadingMap((prev) => ({ ...(prev || {}), [key]: false }));
-          clearVideoSemanticPollTimer(key);
-          return;
-        }
-      } catch (err) {
-        console.warn('[ProjectDetail] video semantic polling failed:', key, err);
-      }
-
-      if (attempts >= VIDEO_SEMANTIC_POLL_MAX_ATTEMPTS) {
-        setViewerVideoAnalysisLoadingMap((prev) => ({ ...(prev || {}), [key]: false }));
-        clearVideoSemanticPollTimer(key);
-        return;
-      }
-      videoSemanticPollTimersRef.current[key] = setTimeout(poll, VIDEO_SEMANTIC_POLL_INTERVAL_MS);
-    };
-
-    videoSemanticPollTimersRef.current[key] = setTimeout(poll, VIDEO_SEMANTIC_POLL_INITIAL_DELAY_MS);
-  }, [clearVideoSemanticPollTimer, mergeVideoSemanticResult]);
+  const scheduleVideoSemanticPolling = React.useCallback((id) => {
+    const started = photoPolling.start('transcript', id, (photo) => {
+      const { analysis, pending } = mergeVideoSemanticResult(photo);
+      return analysis ? isVideoTranscriptFinal(analysis) : !pending;
+    }, () => setViewerVideoAnalysisLoadingMap((prev) => ({ ...prev, [id]: false })));
+    if (started) setViewerVideoAnalysisLoadingMap((prev) => ({ ...prev, [id]: true }));
+  }, [photoPolling, mergeVideoSemanticResult]);
 
   const mergeVideoPlaybackResult = React.useCallback((photo) => {
     const photoId = getPhotoRecordId(photo);
@@ -1850,45 +1263,13 @@ function ProjectDetailInner({
     return Boolean(playbackSrc);
   }, [applyGalleryMetas]);
 
-  const scheduleVideoPlaybackPolling = React.useCallback((photoId) => {
-    const key = String(photoId || '').trim();
-    if (!key) return;
-    if (videoPlaybackPollTimersRef.current[key]) return;
-
-    let attempts = 0;
-    const poll = async () => {
-      attempts += 1;
-      try {
-        const photo = await getPhotoById(key);
-        const ready = mergeVideoPlaybackResult(photo);
-        if (ready || getVideoUploadState(photo) === 'failed') {
-          clearVideoPlaybackPollTimer(key);
-          return;
-        }
-      } catch (err) {
-        // 照片已被删除（404）：立即停止轮询
-        const status = err && (err.status || err.statusCode);
-        if (status === 404 || /404|not found/i.test(String(err && err.message || ''))) {
-          clearVideoPlaybackPollTimer(key);
-          return;
-        }
-        console.warn('[ProjectDetail] video playback polling failed:', key, err);
-      }
-
-      // 卸载/手动清理后 in-flight 的 await 恢复时不得复活定时器链
-      if (!(key in videoPlaybackPollTimersRef.current)) return;
-
-      if (attempts >= VIDEO_PLAYBACK_POLL_MAX_ATTEMPTS) {
-        clearVideoPlaybackPollTimer(key);
-        return;
-      }
-      videoPlaybackPollTimersRef.current[key] = setTimeout(poll, VIDEO_PLAYBACK_POLL_INTERVAL_MS);
-    };
-
-    videoPlaybackPollTimersRef.current[key] = setTimeout(poll, VIDEO_PLAYBACK_POLL_INITIAL_DELAY_MS);
-  }, [clearVideoPlaybackPollTimer, mergeVideoPlaybackResult]);
+  const scheduleVideoPlaybackPolling = React.useCallback((id) => {
+    photoPolling.start('playback', id, (photo) =>
+      mergeVideoPlaybackResult(photo) || getVideoUploadState(photo) === 'failed');
+  }, [photoPolling, mergeVideoPlaybackResult]);
 
   React.useEffect(() => {
+    if (readOnly) return;
     const metas = Array.isArray(photoMetas) ? photoMetas : [];
     metas.forEach((meta) => {
       const photoId = getPhotoRecordId(meta);
@@ -1901,7 +1282,7 @@ function ProjectDetailInner({
         scheduleVideoPlaybackPolling(photoId);
       }
     });
-  }, [photoMetas, scheduleAnalysisPolling, scheduleVideoPlaybackPolling]);
+  }, [readOnly, photoMetas, scheduleAnalysisPolling, scheduleVideoPlaybackPolling]);
 
   const getPhotoSemanticState = React.useCallback((meta) => {
     const photoId = getPhotoRecordId(meta);
@@ -1926,7 +1307,6 @@ function ProjectDetailInner({
   }, [photoTagsMap, photoDescMap, photoAnalysisPendingMap]);
 
   React.useEffect(() => {
-    setSearchKeyword('');
     setSearchError('');
     setSearchMeta(null);
     setSearchRelated(false);
@@ -1938,26 +1318,26 @@ function ProjectDetailInner({
   }, [projectId]);
 
   React.useEffect(() => {
-    if (!searchRequest || String(searchRequest.projectId) !== String(projectId)) return;
     setSearchRelated(false);
     setSearchPage(1);
-    setSearchKeyword(searchRequest.q);
-    setSearchOpen(Boolean(searchRequest.q));
-    setSearchRefresh((value) => value + 1);
-  }, [searchRequest, projectId]);
+  }, [projectId, searchKeyword]);
 
   React.useEffect(() => {
     const controller = new AbortController();
     const seq = searchReqSeqRef.current + 1;
     searchReqSeqRef.current = seq;
-    const base = searchPage > 1 ? searchResultsRef.current : [];
+    const last = searchPageStart.current;
+    const samePage = last && last.page === searchPage && last.projectId === projectId
+      && last.query === searchKeyword && last.related === searchRelated;
+    const base = searchPage === 1 ? [] : samePage ? last.base : searchResultsRef.current;
+    searchPageStart.current = { page:searchPage, projectId, query:searchKeyword, related:searchRelated, base };
     if (String(searchKeyword || '').trim() && projectId) {
       setSearching(true);setSearchPhase('starting');setSearchError('');setSearchMeta(null);
       if (searchPage === 1) {
         setImages([]);setPhotoMetas([]);searchResultsRef.current = [];setSearchTotal(null);setSearchHasMore(false);
+        setDeleteMode(false);clearSelection();
       }
       hasSearchedRef.current = true;
-      setDeleteMode(false);setSelectedMap({});setSelectedCount(0);setAllSelected(false);
     }
     const timer = setTimeout(async () => {
       const q = String(searchKeyword || '').trim();
@@ -1970,13 +1350,13 @@ function ProjectDetailInner({
         if (!hasSearchedRef.current) {setSearching(false);return;}
         setSearching(true);
         try {
-          await reloadGalleryFromServer({ isCurrent: () => !controller.signal.aborted && searchReqSeqRef.current === seq });
+          await reloadGalleryFromServer({ signal:controller.signal, isCurrent: () => searchReqSeqRef.current === seq });
           if (searchReqSeqRef.current === seq) {
             hasSearchedRef.current = false;
           }
         } catch (err) {
           if (searchReqSeqRef.current !== seq) return;
-          setSearchError('恢复全部照片失败，请重试');
+          setSearchError({message:'恢复全部照片失败，请重试'});
         } finally {
           if (searchReqSeqRef.current === seq) setSearching(false);
         }
@@ -1990,40 +1370,14 @@ function ProjectDetailInner({
       let received = false;
       const applyResponse = (resp) => {
         if (controller.signal.aborted || searchReqSeqRef.current !== seq) return;
-        const list = [...new Map([...base, ...(Array.isArray(resp?.list) ? resp.list : [])].map((photo) => [String(photo.id), photo])).values()];
+        const list = mergePhotoSearchPage(base, resp?.list);
         searchResultsRef.current = list;
         setSearchHasMore(Boolean(resp?.hasMore));setSearchTotal(resp?.total ?? null);
         received = received || list.length > 0;
         setSearchMeta(resp?.search || null);
-        const nextMetas = list.map((it) => {
-          const thumbSrc = resolveAssetUrl(getPhotoThumbCandidate(it));
-          const originalSrc = resolveAssetUrl(getPhotoOriginalCandidate(it));
-          const playbackSrc = resolveAssetUrl(getVideoPlaybackCandidate(it));
-          return { ...it, thumbSrc, originalSrc, playbackSrc: playbackSrc || undefined };
-        });
-        const nextImages = nextMetas.map((m) => m.thumbSrc || resolveAssetUrl(getPhotoThumbCandidate(m))).filter(Boolean);
-
-        const tagsPatch = {};
-        const descPatch = {};
-        const adjustmentsPatch = {};
-        nextMetas.forEach((m) => {
-          if (!m || !m.id) return;
-          tagsPatch[m.id] = safeParseTags(m.tags);
-          descPatch[m.id] = m.description || '';
-          if (m.adjustments) adjustmentsPatch[m.id] = normalizePhotoAdjustments(m.adjustments);
-        });
-        if (Object.keys(tagsPatch).length) {
-          setPhotoTagsMap((prev) => ({ ...(prev || {}), ...tagsPatch }));
-        }
-        if (Object.keys(descPatch).length) {
-          setPhotoDescMap((prev) => ({ ...(prev || {}), ...descPatch }));
-        }
-        if (Object.keys(adjustmentsPatch).length) {
-          setPhotoAdjustmentsMap((prev) => ({ ...(prev || {}), ...adjustmentsPatch }));
-        }
-
-        setImages(nextImages);
-        setPhotoMetas(nextMetas);
+        const gallery = buildImagesAndMetas({ photos: list });
+        setImages(gallery.images);
+        setPhotoMetas(gallery.metas);
         hasSearchedRef.current = true;
       };
       try {
@@ -2040,20 +1394,21 @@ function ProjectDetailInner({
       } catch (err) {
         if (controller.signal.aborted) return;
         if (searchReqSeqRef.current !== seq) return;
-        if (!received || [401, 403, 404].includes(Number(err?.status))) {
+        const failure = describeSearchFailure(err);
+        if (!received || failure.scopeChanged) {
           setSearchMeta(null);
-          if ([401, 403, 404].includes(Number(err?.status))) {setImages([]);setPhotoMetas([]);searchResultsRef.current = [];}
+          if (failure.scopeChanged) {setImages([]);setPhotoMetas([]);searchResultsRef.current = [];setSearchTotal(null);}
         }
         setSearchPhase('error');
         setSearchHasMore(false);
-        setSearchError(err?.body || err?.message || '搜索失败');
+        setSearchError(failure);
       } finally {
         if (!controller.signal.aborted && searchReqSeqRef.current === seq) setSearching(false);
       }
     }, 360);
 
     return () => {clearTimeout(timer);controller.abort();};
-  }, [searchKeyword, searchRelated, searchRefresh, searchPage, projectId, reloadGalleryFromServer, readOnly]);
+  }, [searchKeyword, searchRelated, searchRefresh, searchPage, projectId, reloadGalleryFromServer, readOnly, buildImagesAndMetas]);
 
   React.useEffect(() => {
     setUserPermissions(getPermissions());
@@ -2077,20 +1432,7 @@ function ProjectDetailInner({
       Toast.warning('正在上传，请等待完成');
       return;
     }
-    const list = Array.from(files || []);
-    if (!list.length) return;
-    const acceptedList = [];
-    let oversizedCount = 0;
-    list.forEach((file) => {
-      if (getUploadFileLimitError(file)) {
-        oversizedCount += 1;
-        return;
-      }
-      acceptedList.push(file);
-    });
-    if (oversizedCount) {
-      Toast.warning(`已跳过 ${oversizedCount} 个超过 ${FRONTEND_MAX_VIDEO_UPLOAD_TEXT} 的视频`);
-    }
+    const acceptedList = acceptedUploadFiles(files);
     if (!acceptedList.length) return;
     const fallbackSection = uploadTimelineSections.find((section) => section && section.id);
     const nextSectionId = String(forcedSectionId || selectedUploadSectionId || fallbackSection && fallbackSection.id || '');
@@ -2102,75 +1444,17 @@ function ProjectDetailInner({
     if (uploadTimelineEnabled && nextSectionId && String(nextSectionId) !== String(selectedUploadSectionId || '')) {
       setSelectedUploadSectionId(nextSectionId);
     }
-    setStagingFiles((prevFiles) => {
-      const existing = new Set((prevFiles || []).map((file) => `${file.name}::${file.size}::${file.lastModified}`));
-      const fresh = [];
-      let skipped = 0;
-      acceptedList.forEach((file) => {
-        const key = `${file.name}::${file.size}::${file.lastModified}`;
-        if (existing.has(key)) {
-          skipped += 1;
-          return;
-        }
-        existing.add(key);
-        fresh.push(file);
-      });
-      if (skipped) Toast.warning(`已跳过 ${skipped} 个重复文件`);
-      if (fresh.length) {
-        setStagingPreviews((prev) => [
-        ...(prev || []),
-        ...fresh.map((file) => isVideoMeta(file) || isNeverBrowserPreviewable(file) ? '' : URL.createObjectURL(file))]
-        );
-        setStagingSectionIds((prev) => [
-        ...(prev || []),
-        ...fresh.map(() => uploadTimelineEnabled && uploadTimelineSections.length ? nextSectionId : '')]
-        );
-      }
-      return [...(prevFiles || []), ...fresh];
-    });
+    add(acceptedList, uploadTimelineEnabled && uploadTimelineSections.length ? nextSectionId : '');
     setUploadMode(true);
     setUploadProgress(null);
-  }, [DISABLE_UPLOAD_FEATURE, selectedUploadSectionId, uploadTimelineEnabled, uploadTimelineSections, uploading]);
-
-  const removeStagingFile = React.useCallback((index) => {
-    setStagingFiles((prev) => {
-      const next = [...(prev || [])];
-      next.splice(index, 1);
-      return next;
-    });
-    setStagingPreviews((prev) => {
-      const next = [...(prev || [])];
-      const removed = next.splice(index, 1);
-      if (removed && removed[0]) {
-        try {URL.revokeObjectURL(removed[0]);} catch (e) {}
-      }
-      return next;
-    });
-    setStagingSectionIds((prev) => {
-      const next = [...(prev || [])];
-      next.splice(index, 1);
-      return next;
-    });
-    setUploadProgress(null);
-  }, []);
-
-  const assignStagingFileSection = React.useCallback((index, sectionId) => {
-    setStagingSectionIds((prev) => {
-      const next = [...(prev || [])];
-      next[index] = String(sectionId || '');
-      return next;
-    });
-  }, []);
+  }, [DISABLE_UPLOAD_FEATURE, selectedUploadSectionId, uploadTimelineEnabled, uploadTimelineSections, uploading, add]);
 
   const cancelUpload = React.useCallback(() => {
-    stagingPreviews.forEach((u) => {try {URL.revokeObjectURL(u);} catch (e) {}});
-    setStagingFiles([]);
-    setStagingPreviews([]);
-    setStagingSectionIds([]);
+    clear();
     setUploadMode(false);
     setUploading(false);
     setUploadProgress(null);
-  }, [stagingPreviews]);
+  }, [clear]);
 
   // 上传执行核心：staging 确认与"直接拖文件上传"共用
   React.useEffect(() => {
@@ -2180,14 +1464,14 @@ function ProjectDetailInner({
     return () => window.removeEventListener('beforeunload', warnBeforeLeaving);
   }, [uploading]);
 
-  const performUploadGroups = React.useCallback(async (groupedFiles, filesForProgress) => {
-    if (!projectId) return;
+  const performUploadGroups = React.useCallback(async (groupedFiles, filesForProgress, fromStaging = false) => {
+    if (!projectId || uploadInFlight.current) return;
+    uploadInFlight.current = true;
     setUploading(true);
     setUploadProgress(createInitialUploadProgress(filesForProgress));
     let autoCollapsedUpload = false;
     const shouldAutoCollapseForVideoProcessing = filesForProgress.length > 0 && filesForProgress.every((file) => isVideoMeta(file));
     try {
-      const results = [];
       const handleProgress = (event) => {
         if (event && event.phase === 'video-processing') {
           upsertVideoUploadPlaceholder(event, 'processing');
@@ -2195,29 +1479,25 @@ function ProjectDetailInner({
             autoCollapsedUpload = true;
             setUploadMode(false);
           }
-        } else if (event && (event.phase === 'failed' || event.status === 'rejected')) {
+        } else if (event?.phase === 'failed') {
           upsertVideoUploadPlaceholder(event, 'failed');
         }
         setUploadProgress((prev) => reduceUploadProgress(prev, event));
       };
-      for (const [sectionId, files] of groupedFiles.entries()) {
-        const groupResults = await uploadPhotoFiles(files, {
-          projectId,
-          timelineSectionId: uploadTimelineEnabled && uploadTimelineSections.length ? sectionId : undefined,
-          onProgress: handleProgress
-        });
-        results.push(...groupResults);
+      const results = await uploadFileGroups(groupedFiles, {projectId, onProgress:handleProgress});
+      const succeeded = results.filter(row => row.status === 'fulfilled');
+      const failed = results.filter(row => row.status === 'rejected');
+      if (!fromStaging && failed.length) {
+        const failedFiles = new Set(failed.map(row => row.file));
+        for (const [sectionId, files] of groupedFiles) add(files.filter(file => failedFiles.has(file)), sectionId, false);
       }
-
-      const failed = results.filter((r) => r && r.status === 'rejected');
-      const succeeded = results.filter((r) => r && r.status === 'fulfilled');
-
-      if (succeeded.length > 0 && failed.length === 0) {
-        Toast.success('上传成功');
-      } else if (succeeded.length > 0 && failed.length > 0) {
-        Toast.warning(`上传完成：成功 ${succeeded.length} 张，失败 ${failed.length} 张`);
-      } else {
-        throw failed[0] && failed[0].error || new Error('上传失败');
+      const remaining = applyResults(results);
+      if (remaining) setUploadMode(true);
+      else cancelUpload();
+      if (!failed.length) Toast.success('上传成功');
+      else if (!failed.some(row => row.error?.uploadCompletionUnknown)) {
+        if (!succeeded.length) Toast.error(failed[0].error?.userMessage || '上传失败，可重试');
+        else Toast.warning(`成功 ${succeeded.length} 个，${failed.length} 个可重试`);
       }
 
       if (succeeded.length > 0) {
@@ -2227,54 +1507,31 @@ function ProjectDetailInner({
         const uploadedPhotos = succeeded.
         map((r) => r && (r.response || r.photo) || null).
         filter((photo) => !!getPhotoRecordId(photo));
-        const uploadedIds = prependUploadedPhotos(uploadedPhotos);
-        uploadedIds.forEach((photoId) => scheduleAnalysisPolling(photoId));
-        cancelUpload();
-        // Refresh in background; don't block upload completion feedback.
-        getProjectById(projectId, { demo: readOnly, includeFaces: false, timeoutMs: PROJECT_DETAIL_TIMEOUT_MS }).
-        then((detail) => {
-          setProject(detail);
-          const built = buildImagesAndMetas(detail);
-          // Only legacy APIs omit task state; never override a fresh authoritative state.
-          const prevById = new Map(
-            (Array.isArray(photoMetasRef.current) ? photoMetasRef.current : []).
-            map((m) => [String(getPhotoRecordId(m) || ''), m]).
-            filter(([k]) => k)
-          );
-          const mergedMetas = built.metas.map((meta) => {
-            if (!isVideoMeta(meta) || getVideoPlaybackCandidate(meta)) return meta;
-            if (meta.processingStatus !== undefined || meta.processing_status !== undefined) return meta;
-            const prev = prevById.get(String(getPhotoRecordId(meta) || ''));
-            if (!prev || !getVideoUploadState(prev)) return meta;
-            return {
-              ...meta,
-              processingStatus: prev.processingStatus || prev.processing_status || null,
-              uploadState: prev.uploadState || prev.upload_state || null
-            };
-          });
-          setImages(built.images);
-          setPhotoMetas(mergedMetas);
-        }).
-        catch(() => {/* ignore */});
+        if (activeAlbumSearch.current) {
+          setSearchPage(1);
+          setSearchRefresh(value => value + 1);
+        } else {
+          const uploadedIds = prependUploadedPhotos(uploadedPhotos);
+          uploadedIds.forEach(photoId => scheduleAnalysisPolling(photoId));
+        }
+        void reloadGalleryFromServer().catch(() => {});
       }
     } catch (err) {
       console.error('upload error', err);
       if (autoCollapsedUpload) setUploadMode(true);
       Toast.error(err && err.userMessage || '上传失败');
     } finally {
+      uploadInFlight.current = false;
       setUploading(false);
     }
   }, [
-  projectId,
+  add, applyResults, projectId,
   cancelUpload,
   prependUploadedPhotos,
   upsertVideoUploadPlaceholder,
   removeVideoUploadPlaceholder,
   scheduleAnalysisPolling,
-  readOnly,
-  buildImagesAndMetas,
-  uploadTimelineEnabled,
-  uploadTimelineSections]
+  reloadGalleryFromServer]
   );
 
   const confirmUpload = React.useCallback(async () => {
@@ -2287,16 +1544,11 @@ function ProjectDetailInner({
       Toast.warning('还有照片未选择所属环节');
       return;
     }
-    const groupedFiles = new Map();
-    stagingFiles.forEach((file, index) => {
-      const sectionId = uploadTimelineEnabled && uploadTimelineSections.length ? String(stagingSectionIds[index] || '') : '';
-      if (!groupedFiles.has(sectionId)) groupedFiles.set(sectionId, []);
-      groupedFiles.get(sectionId).push(file);
-    });
-    await performUploadGroups(groupedFiles, stagingFiles);
+    const groupedFiles = stagedFilesBySection(staged, uploadTimelineEnabled && uploadTimelineSections.length);
+    await performUploadGroups(groupedFiles, stagingFiles, true);
   }, [
   stagingFiles,
-  stagingSectionIds,
+  staged,
   projectId,
   DISABLE_UPLOAD_FEATURE,
   uploadTimelineEnabled,
@@ -2318,17 +1570,14 @@ function ProjectDetailInner({
 
   const openEdit = React.useCallback(() => {
     if (!canEditAlbumInfo) return;
-    const p = project || {};
-    setEditTitle(p.title || p.projectName || '');
+    const p = project || initialProject || {};
+    editOriginal.current = p;
+    setEditTitle(p.title || p.projectName || p.name || '');
     setEditDescription(p.description || '');
-    const date = p.eventDate || p.date;
-    setEditEventDate(date ? date instanceof Date ? date : new Date(date) : null);
-    // populate tags for admin
-    const incomingTags = p.tags || p.labels || p.tagList || p.projectTags || [];
-    const normalized = Array.isArray(incomingTags) ? incomingTags.map((t) => typeof t === 'string' ? t : String(t)).filter(Boolean) : typeof incomingTags === 'string' ? incomingTags.split(/[;,\n]/).map((s) => s.trim()).filter(Boolean) : [];
-    setEditTags(normalized);
+    setEditEventDate(eventDateKey(p.eventDate || p.date));
+    setEditTags(readAlbumTags(p));
     setEditVisible(true);
-  }, [project, canEditAlbumInfo]);
+  }, [project, initialProject, canEditAlbumInfo]);
 
   const saveEdit = React.useCallback(async () => {
     if (!canEditAlbumInfo) return Toast.warning('只能修改自己创建或获共同编辑授权的相册');
@@ -2336,37 +1585,16 @@ function ProjectDetailInner({
     if (!editTitle.trim()) return Toast.warning('相册名称为必填项');
     setEditSaving(true);
     try {
-      // normalize eventDate to YYYY-MM-DD string or null
-      let eventDatePayload = null;
-      if (editEventDate) {
-        if (editEventDate instanceof Date) {
-          const y = editEventDate.getFullYear();
-          const m = String(editEventDate.getMonth() + 1).padStart(2, '0');
-          const d = String(editEventDate.getDate()).padStart(2, '0');
-          eventDatePayload = `${y}-${m}-${d}`;
-        } else {
-          eventDatePayload = String(editEventDate).slice(0, 10);
-        }
-      }
-
-      const payload = { projectName: editTitle.trim(), description: editDescription.trim(), eventDate: eventDatePayload || null };
-      // only include tags when current user has permission
-      if (canUpdateProject || canEditTags) {
-        payload.tags = editTags && editTags.length ? editTags : [];
-      }
-      await updateProject(projectId, payload);
+      const payload = albumEditPayload(editOriginal.current, {
+        title: editTitle, description: editDescription, eventDate: editEventDate,
+        tags: canUpdateProject || canEditTags ? editTags : undefined,
+      });
+      const receipt = await updateProject(projectId, payload);
+      setProject(previous => ({ ...previous, ...payload, ...(receipt?.id ? receipt : {}),
+        title:receipt?.projectName || payload.projectName, name:receipt?.projectName || payload.projectName }));
       Toast.success('已保存');
       setEditVisible(false);
-      // reload
-      const detail = await getProjectById(projectId, {
-        demo: readOnly,
-        includeFaces: false,
-        timeoutMs: PROJECT_DETAIL_TIMEOUT_MS
-      });
-      setProject(detail);
-      const built = buildImagesAndMetas(detail);
-      setImages(built.images);
-      setPhotoMetas(built.metas);
+      void refreshAfterAlbumEdit();
     } catch (err) {
       console.error('saveEdit error', err);
       const status = err && err.status ? err.status : err && err.cause && err.cause.status ? err.cause.status : null;
@@ -2387,148 +1615,56 @@ function ProjectDetailInner({
     } finally {
       setEditSaving(false);
     }
-  }, [projectId, editTitle, editDescription, editEventDate, editTags, readOnly, canEditAlbumInfo,
-    buildImagesAndMetas, canEditTags, canUpdateProject, onBack]);
+  }, [projectId, editTitle, editDescription, editEventDate, editTags, canEditAlbumInfo,
+    refreshAfterAlbumEdit, canEditTags, canUpdateProject, onBack]);
 
-  // ===== 时间线环节编辑 =====
-  const refreshProjectDetail = React.useCallback(async () => {
-    const detail = await getProjectById(projectId, {
-      demo: readOnly,
-      includeFaces: false,
-      timeoutMs: PROJECT_DETAIL_TIMEOUT_MS
+  const updateTimelineRows = React.useCallback(update => {
+    setProject(previous => {
+      const album = previous || initialProject;
+      if (!album) return previous;
+      const rows = normalizeTimelineSections(album.timelineSections || album.timeline_sections || []);
+      return {...album, timelineSections:update(rows)};
     });
-    setProject(detail);
-    const built = buildImagesAndMetas(detail);
-    setImages(built.images);
-    setPhotoMetas(built.metas);
-    return detail;
-  }, [projectId, readOnly, buildImagesAndMetas]);
+  }, [initialProject]);
 
-  const openTimelineEdit = React.useCallback(() => {
-    if (!canEditAlbumInfo) return;
-    const edits = {};
-    (uploadTimelineSections || []).forEach((s) => {
-      if (s && s.id) edits[String(s.id)] = { name: s.name || '', sectionTime: s.sectionTime || '' };
-    });
-    setSectionRowEdits(edits);
-    setTimelineDraftName('');
-    setTimelineDraftTime('');
-    setTimelineEditVisible(true);
-  }, [uploadTimelineSections, canEditAlbumInfo]);
-
-  const runTimelineAction = React.useCallback(async (fn, successText) => {
-    if (timelineBusy || !canEditAlbumInfo) return;
-    setTimelineBusy(true);
-    try {
-      await fn();
-      await refreshProjectDetail();
-      if (successText) Toast.success(successText);
-    } catch (err) {
-      console.error('timeline action error', err);
-      const body = err && err.body ? String(err.body) : '';
-      if (err && err.status === 409) Toast.warning('同名环节已存在');else
-      if (err && err.status === 403) Toast.error('没有权限');else
-      Toast.error(`操作失败${body ? `：${body.slice(0, 80)}` : ''}`);
-    } finally {
-      setTimelineBusy(false);
+  const assignSection = React.useCallback(async (items, sectionId) => {
+    if (assigningSection) return false;
+    if (items.some(item => !canEditItem(item))) {
+      Toast.warning('所选内容包含无权修改的照片或视频');
+      return false;
     }
-  }, [timelineBusy, refreshProjectDetail, canEditAlbumInfo]);
-
-  const handleAddSection = React.useCallback(() => {
-    const name = String(timelineDraftName || '').trim();
-    if (!name) {Toast.warning('请输入环节名称');return;}
-    runTimelineAction(async () => {
-      const created = await createTimelineSection(projectId, { name, sectionTime: String(timelineDraftTime || '').trim() || undefined });
-      setTimelineDraftName('');
-      setTimelineDraftTime('');
-      if (created && created.id) {
-        setSectionRowEdits((prev) => ({ ...prev, [String(created.id)]: { name: created.name || name, sectionTime: created.sectionTime || '' } }));
-      }
-    }, '环节已添加');
-  }, [projectId, timelineDraftName, timelineDraftTime, runTimelineAction]);
-
-  const handleSaveSectionRow = React.useCallback((sectionId) => {
-    const edit = sectionRowEdits[String(sectionId)];
-    if (!edit) return;
-    const name = String(edit.name || '').trim();
-    if (!name) {Toast.warning('环节名称不能为空');return;}
-    runTimelineAction(
-      () => updateTimelineSection(projectId, sectionId, { name, sectionTime: String(edit.sectionTime || '').trim() || null }),
-      '已保存'
-    );
-  }, [projectId, sectionRowEdits, runTimelineAction]);
-
-  const handleDeleteSection = React.useCallback((section) => {
-    if (!section || !section.id) return;
-    Modal.confirm({
-      title: `删除环节「${section.name}」？`,
-      content: '该环节下的照片不会被删除，会回落到"未归类"。',
-      okText: '删除',
-      cancelText: '取消',
-      okButtonProps: { type: 'danger' },
-      onOk: () => runTimelineAction(
-        () => deleteTimelineSection(projectId, section.id),
-        '环节已删除'
-      )
-    });
-  }, [projectId, runTimelineAction]);
-
-  const handleMoveSectionOrder = React.useCallback((sectionId, direction) => {
-    const list = (uploadTimelineSections || []).filter((s) => s && s.id);
-    const idx = list.findIndex((s) => String(s.id) === String(sectionId));
-    const target = idx + direction;
-    if (idx < 0 || target < 0 || target >= list.length) return;
-    const ids = list.map((s) => s.id);
-    [ids[idx], ids[target]] = [ids[target], ids[idx]];
-    runTimelineAction(() => reorderTimelineSections(projectId, ids), null);
-  }, [projectId, uploadTimelineSections, runTimelineAction]);
-
-  // 拖拽排序：把第 from 行移动到第 target 行的位置
-  const commitSectionDrag = React.useCallback((targetIdx) => {
-    const from = dragSectionIdx;
-    setDragSectionIdx(null);
-    setDragOverSectionIdx(null);
-    if (from === null || targetIdx === null || from === targetIdx) return;
-    const list = (uploadTimelineSections || []).filter((s) => s && s.id);
-    if (from < 0 || from >= list.length || targetIdx < 0 || targetIdx >= list.length) return;
-    const ids = list.map((s) => s.id);
-    const [moved] = ids.splice(from, 1);
-    ids.splice(targetIdx, 0, moved);
-    runTimelineAction(() => reorderTimelineSections(projectId, ids), null);
-  }, [dragSectionIdx, projectId, uploadTimelineSections, runTimelineAction]);
-
-  const handleAssignSelectedToSection = React.useCallback(async (sectionId) => {
-    if (assigningSection) return;
-    const idxs = Object.keys(selectedMap || {}).map((k) => Number(k)).sort((a, b) => a - b);
-    if (idxs.some((index) => !canEditItem(photoMetas?.[index]))) return Toast.warning('所选内容包含无权修改的照片或视频');
-    const photoIds = idxs.
-    map((idx) => getPhotoRecordId(photoMetas?.[idx])).
-    map((v) => Number(v)).
-    filter((n) => Number.isFinite(n) && n > 0);
-    if (!photoIds.length) {Toast.warning('先选择照片');return;}
+    const photoIds = [...new Set(items.map(getPhotoRecordId).map(Number).filter(id => Number.isSafeInteger(id) && id > 0))];
+    if (!photoIds.length) return false;
+    if (photoIds.length > 500) { Toast.warning('每次最多可移动 500 张照片或视频'); return false; }
     setAssigningSection(true);
     try {
-      const result = await assignPhotosTimelineSection(photoIds, sectionId);
-      await refreshProjectDetail();
-      setMoveSectionVisible(false);
-      setDeleteMode(false);
-      setSelectedMap({});
-      setSelectedCount(0);
-      setAllSelected(false);
-      Toast.success(sectionId === null ? `已移出环节（${result.updated} 张）` : `已移入环节（${result.updated} 张）`);
+      const receipt = await assignPhotosTimelineSection(photoIds, sectionId);
+      const missing = new Set((receipt.notFoundIds || []).map(Number));
+      const moved = new Set(photoIds.filter(id => !missing.has(id)));
+      const sectionName = uploadTimelineSections.find(section => String(section.id) === String(sectionId))?.name || '';
+      applyGalleryMetas(photoMetasRef.current.map(meta => moved.has(Number(getPhotoRecordId(meta)))
+        ? { ...meta, timelineSectionId:sectionId ?? '', timelineSectionName:sectionName } : meta));
+      const action = sectionId == null ? '已移出环节' : sectionName ? '已移入「' + sectionName + '」' : '已移入环节';
+      Toast.success(action + '（' + receipt.updated + ' 张）');
+      void refreshAfterAlbumEdit();
+      return true;
     } catch (err) {
-      console.error('assign section error', err);
-      if (err && err.status === 400 && String(err.body || '').includes('PHOTO_PROJECT_MISMATCH')) {
-        Toast.error('所选照片与环节不属于同一相册');
-      } else if (err && err.status === 403) {
-        Toast.error('没有权限');
-      } else {
-        Toast.error('移动失败，请稍后重试');
-      }
+      if (err?.status === 400 && String(err.body || '').includes('PHOTO_PROJECT_MISMATCH')) Toast.error('所选照片与环节不属于同一相册');
+      else if (err?.status === 403) Toast.error('没有权限');
+      else Toast.error(err.userMessage || '移动失败，请稍后重试');
+      return false;
     } finally {
       setAssigningSection(false);
     }
-  }, [assigningSection, selectedMap, photoMetas, refreshProjectDetail, canEditItem]);
+  }, [assigningSection, canEditItem, uploadTimelineSections, applyGalleryMetas, refreshAfterAlbumEdit]);
+
+  const handleAssignSelectedToSection = async sectionId => {
+    if (await assignSection(selectedIndexes.map(index => photoMetas[index]), sectionId)) {
+      setMoveSectionVisible(false);
+      setDeleteMode(false);
+      clearSelection();
+    }
+  };
 
   // 系统文件直接拖入：免打开上传弹窗，落点决定所属环节
   const handleDirectFileDrop = React.useCallback((e, sectionId) => {
@@ -2544,13 +1680,7 @@ function ProjectDetailInner({
     setTimeout(() => {dropGestureGuardRef.current = false;}, 600);
     if (!canUploadPhotos) {Toast.warning('当前账号没有上传权限');return;}
     if (uploading) {Toast.warning('正在上传中，请稍候再拖入');return;}
-    const dropped = Array.from(e.dataTransfer && e.dataTransfer.files || []);
-    const mediaFiles = dropped.filter((f) => /^(image|video)\//.test(f.type) || /\.(jpe?g|png|webp|gif|heic|heif|mp4|mov|m4v|webm|ogg)$/i.test(f.name || ''));
-    if (!mediaFiles.length) {if (dropped.length) Toast.warning('仅支持图片或视频文件');return;}
-    const accepted = [];
-    let oversized = 0;
-    mediaFiles.forEach((f) => {if (getUploadFileLimitError(f)) oversized += 1;else accepted.push(f);});
-    if (oversized) Toast.warning(`已跳过 ${oversized} 个超限文件`);
+    const accepted = acceptedUploadFiles(e.dataTransfer?.files);
     if (!accepted.length) return;
     const key = uploadTimelineEnabled && uploadTimelineSections.length ? String(sectionId || '') : '';
     // 直接拖拽（未打开上传弹窗）也自动弹开上传界面，展示完整加载/进度面板；
@@ -2573,30 +1703,10 @@ function ProjectDetailInner({
     setRailDropKey(null);
     setPhotoDragActive(false);
     if (assigningSection) return;
-    let payload = null;
-    try {
-      const raw = e.dataTransfer.getData(PHOTO_DRAG_TYPE) || e.dataTransfer.getData('application/json');
-      payload = raw ? JSON.parse(raw) : null;
-    } catch (err) {payload = null;}
-    const items = Array.isArray(payload) ? payload : payload ? [payload] : [];
-    const photoIds = items.map((it) => Number(it && (it.id || it.photoId))).filter((n) => Number.isFinite(n) && n > 0);
-    if (!photoIds.length) return;
-    if (photoIds.some((id) => !canEditItem(photoMetas?.find((meta) => Number(meta.id || meta.photoId) === id)))) {
-      return Toast.warning('拖动内容包含无权修改的照片或视频');
-    }
-    const sectionId = group && group.id ? Number(group.id) : null;
-    setAssigningSection(true);
-    try {
-      const result = await assignPhotosTimelineSection(photoIds, sectionId);
-      await refreshProjectDetail();
-      Toast.success(sectionId === null ? `已移出环节（${result.updated} 张）` : `已移入「${group.name}」（${result.updated} 张）`);
-    } catch (err) {
-      console.error('rail drop assign error', err);
-      Toast.error('移动失败，请稍后重试');
-    } finally {
-      setAssigningSection(false);
-    }
-  }, [assigningSection, refreshProjectDetail, handleDirectFileDrop, canEditItem, photoMetas]);
+    const items = readDraggedPhotos(e.dataTransfer);
+    const byId = new Map(photoMetas.map(meta => [getPhotoRecordId(meta), meta]));
+    await assignSection(items.map(item => byId.get(getPhotoRecordId(item))), group?.id || null);
+  }, [assigningSection, assignSection, handleDirectFileDrop, photoMetas]);
 
   // 窗口级文件拖入侦测：进入相册页任意位置即提示可上传；
   // 无环节相册整页即落点，带环节相册在窗口级 drop 仅收尾（各环节区/导航各自处理）
@@ -2657,7 +1767,7 @@ function ProjectDetailInner({
         setDeletingProject(true);
         try {
           await deleteProject(projectId, {
-            headers: shareUnitId ? { 'X-Mamage-Unit-Id': String(shareUnitId) } : undefined });
+            headers: shareUnitId ? workspaceHeaders(shareUnitId) : undefined });
           Toast.success('相册已删除');
           if (typeof onBack === 'function') {
             onBack(true);
@@ -2691,7 +1801,7 @@ function ProjectDetailInner({
     });
   }, [projectId, onBack, canDeleteProject, deletingProject, shareUnitId]);
 
-  const getMediaFilteredIndexes = React.useCallback(() => {
+  const mediaFilteredIndexes = React.useMemo(() => {
     const total = Array.isArray(images) ? images.length : 0;
     const indexes = [];
     for (let i = 0; i < total; i += 1) {
@@ -2705,100 +1815,34 @@ function ProjectDetailInner({
     return indexes;
   }, [images, photoMetas, mediaFilter, onlyOwnUploads, currentUser?.id]);
 
+  const allSelected = mediaFilteredIndexes.length > 0 && mediaFilteredIndexes.every(index => selectedMap[index]);
+
   const toggleOwnUploadFilter = React.useCallback(() => {
     const next = !onlyOwnUploads;
     setOnlyOwnUploads(next);
-    if (next) {
-      const selected = Object.fromEntries(Object.entries(selectedMap).filter(([index]) => isPhotoUploadedBy(photoMetas?.[Number(index)], currentUser?.id)));
-      setSelectedMap(selected);setSelectedCount(Object.keys(selected).length);setAllSelected(false);
-    }
+    if (next) replaceSelection(selectedIndexes.filter(index => isPhotoUploadedBy(photoMetas[index], currentUser?.id)));
     setActionSheetOpen(false);
-  }, [onlyOwnUploads, selectedMap, photoMetas, currentUser?.id, setOnlyOwnUploads]);
+  }, [onlyOwnUploads, selectedIndexes, replaceSelection, photoMetas, currentUser?.id, setOnlyOwnUploads]);
 
   const toggleDeleteMode = React.useCallback(() => {
-    const turningOff = !!deleteMode;
     setDeleteMode(!deleteMode);
-    if (turningOff) {
-      setSelectedMap({});
-      setSelectedCount(0);
-      setAllSelected(false);
-    }
-  }, [deleteMode]);
+    if (deleteMode) clearSelection();
+  }, [deleteMode, clearSelection]);
 
-  const toggleSelect = React.useCallback((index) => {
-    const key = String(index);
-    const map = Object.assign({}, selectedMap || {});
-    if (map[key]) delete map[key];else map[key] = true;
-    const count = Object.keys(map).length;
-    const filteredKeys = new Set(getMediaFilteredIndexes().map((i) => String(i)));
-    const visibleSelectedCount = Object.keys(map).filter((k) => filteredKeys.has(k)).length;
-    setSelectedMap(map);
-    setSelectedCount(count);
-    setAllSelected(filteredKeys.size > 0 && visibleSelectedCount === filteredKeys.size);
-  }, [selectedMap, getMediaFilteredIndexes]);
+  const toggleSelect = React.useCallback(index => toggleSelection([index]), [toggleSelection]);
+  const toggleSelectAll = () => toggleSelection(mediaFilteredIndexes);
+  const selectOwnUploads = () => replaceSelection(mediaFilteredIndexes.filter(index => canDeleteItem(photoMetas[index])));
 
-  const toggleSelectAll = React.useCallback(() => {
-    const indexes = getMediaFilteredIndexes();
-    if (!indexes.length) return;
-    const map = Object.assign({}, selectedMap || {});
-    const everyVisibleSelected = indexes.every((i) => !!map[String(i)]);
-    if (everyVisibleSelected) {
-      indexes.forEach((i) => {delete map[String(i)];});
-    } else {
-      indexes.forEach((i) => {map[String(i)] = true;});
-    }
-    setSelectedMap(map);
-    setSelectedCount(Object.keys(map).length);
-    setAllSelected(!everyVisibleSelected);
-  }, [getMediaFilteredIndexes, selectedMap]);
-
-  const selectOwnUploads = React.useCallback(() => {
-    const indexes = getMediaFilteredIndexes().filter((index) => canDeleteItem(photoMetas?.[index]));
-    setSelectedMap(Object.fromEntries(indexes.map((index) => [String(index), true])));
-    setSelectedCount(indexes.length);
-    setAllSelected(indexes.length > 0 && indexes.length === getMediaFilteredIndexes().length);
-  }, [getMediaFilteredIndexes, canDeleteItem, photoMetas]);
-
-  const getTimelineSectionSelectionIndexes = React.useCallback((sectionId) => {
-    const normalizedSectionId = sectionId === null || sectionId === undefined ? '' : String(sectionId);
-    return getMediaFilteredIndexes().filter((index) =>
-    getPhotoTimelineSectionId(photoMetas?.[index]) === normalizedSectionId
-    );
-  }, [getMediaFilteredIndexes, photoMetas]);
-
-  const toggleSelectTimelineSection = React.useCallback((sectionId) => {
-    const indexes = getTimelineSectionSelectionIndexes(sectionId);
-    if (!indexes.length) return;
-    const map = Object.assign({}, selectedMap || {});
-    const everySectionPhotoSelected = indexes.every((index) => !!map[String(index)]);
-    if (everySectionPhotoSelected) {
-      indexes.forEach((index) => {delete map[String(index)];});
-    } else {
-      indexes.forEach((index) => {map[String(index)] = true;});
-    }
-    const filteredIndexes = getMediaFilteredIndexes();
-    setSelectedMap(map);
-    setSelectedCount(Object.keys(map).length);
-    setAllSelected(filteredIndexes.length > 0 && filteredIndexes.every((index) => !!map[String(index)]));
-  }, [getMediaFilteredIndexes, getTimelineSectionSelectionIndexes, selectedMap]);
-
-  React.useEffect(() => {
-    if (!deleteMode) return;
-    const indexes = getMediaFilteredIndexes();
-    if (!indexes.length) {
-      setAllSelected(false);
-      return;
-    }
-    const selectedVisibleCount = indexes.filter((i) => !!selectedMap[String(i)]).length;
-    setAllSelected(selectedVisibleCount === indexes.length);
-  }, [deleteMode, getMediaFilteredIndexes, selectedMap]);
+  const getTimelineSectionSelectionIndexes = (sectionId) =>
+    mediaFilteredIndexes.filter(index => getPhotoTimelineSectionId(photoMetas[index]) === String(sectionId ?? ''));
+  const toggleSelectTimelineSection = sectionId => toggleSelection(getTimelineSectionSelectionIndexes(sectionId));
 
   const confirmDelete = React.useCallback(() => {
     if (DISABLE_DELETE_FEATURE) {
       Toast.warning('删除功能已禁用');
       return;
     }
-    const indexes = Object.keys(selectedMap || {}).map((k) => Number(k));
+    const indexes = selectedIndexes;
     if (!indexes.length) return Toast.warning('请先选择照片或视频');
     if (indexes.some((index) => !canDeleteItem(photoMetas?.[index]))) {
       return Toast.warning('只能删除自己上传的照片和视频，请取消其他人的选择');
@@ -2833,21 +1877,11 @@ function ProjectDetailInner({
           // 主画廊删过照片后相似分组缓存作废，下次打开重新拉取
           setSimGroups(null);
           setSimPhotos({});
-          // reload project detail
-          try {
-            const detail = await getProjectById(projectId, {
-              demo: readOnly,
-              includeFaces: false,
-              timeoutMs: PROJECT_DETAIL_TIMEOUT_MS
-            });
-            setProject(detail);
-            const built = buildImagesAndMetas(detail);
-            setImages(built.images);
-            setPhotoMetas(built.metas);
-          } catch (e) {
-            console.error('reload after delete failed', e);
-          }
-          setDeleteMode(false);setSelectedMap({});setSelectedCount(0);setAllSelected(false);
+          const removed = new Set([deleted, notFound].filter(Array.isArray).flat().map(String));
+          if (removed.size) applyGalleryMetas(photoMetasRef.current.filter(meta => !removed.has(getPhotoRecordId(meta))));
+          if (activeAlbumSearch.current) { setSearchPage(1); setSearchRefresh(value => value + 1); }
+          void reloadGalleryFromServer().catch(() => {});
+          setDeleteMode(false);clearSelection();
         } catch (err) {
           console.error('delete error', err);
           // handle different status codes if available
@@ -2868,13 +1902,12 @@ function ProjectDetailInner({
         }
       }
     });
-  }, [selectedMap, photoMetas, canDeleteItem, projectId, readOnly, DISABLE_DELETE_FEATURE, buildImagesAndMetas]);
+  }, [selectedIndexes, photoMetas, canDeleteItem, DISABLE_DELETE_FEATURE, applyGalleryMetas, reloadGalleryFromServer, clearSelection]);
 
   // ========== Download helpers ==========
-  const getSelectedIndexes = React.useCallback(() => Object.keys(selectedMap || {}).map((k) => Number(k)).sort((a, b) => a - b), [selectedMap]);
 
   const openAlbumTransfer = () => {
-    const selection = getSelectedIndexes().map(index => photoMetas[index]);
+    const selection = selectedIndexes.map(index => photoMetas[index]);
     const prepared = prepareAlbumPhotoSelection(selection.map(meta => meta && ({
       id: getPhotoRecordId(meta), mediaType: isVideoMeta(meta) ? 'video' : 'image'
     })));
@@ -2887,7 +1920,7 @@ function ProjectDetailInner({
   };
 
   const handleAlbumTransferComplete = ({ mode, photoIds }) => {
-    setDeleteMode(false);setSelectedMap({});setSelectedCount(0);setAllSelected(false);
+    setDeleteMode(false);clearSelection();
     if (mode !== 'move') return;
     const moved = new Set(photoIds.map(String));
     const remaining = meta => !moved.has(String(getPhotoRecordId(meta)));
@@ -2908,16 +1941,6 @@ function ProjectDetailInner({
     return normalizePhotoAdjustments(photoId && photoAdjustmentsMap[photoId] || meta?.adjustments || DEFAULT_PHOTO_ADJUSTMENTS);
   }, [photoAdjustmentsMap]);
 
-  const inferDownloadExt = React.useCallback((rawUrl) => {
-    try {
-      const u = new URL(String(rawUrl || ''), window.location.origin);
-      const m = String(u.pathname || '').match(/\.([a-zA-Z0-9]{2,6})$/);
-      return m && m[1] ? `.${String(m[1]).toLowerCase()}` : '.jpg';
-    } catch (e) {
-      return '.jpg';
-    }
-  }, []);
-
   const buildDownloadBaseName = React.useCallback((meta, index) => {
     if (isVideoMeta(meta)) {
       const parts = [...new Set([project?.name || project?.title || initialProject?.name || initialProject?.title,
@@ -2931,20 +1954,6 @@ function ProjectDetailInner({
     replace(/[\\/:*?"<>|]/g, '_').
     slice(0, 64) || `photo-${index + 1}`;
   }, [project, initialProject]);
-
-  const triggerBlobDownload = React.useCallback((blob, filename) => {
-    const objectUrl = URL.createObjectURL(blob);
-    try {
-      const a = document.createElement('a');
-      a.href = objectUrl;
-      a.download = filename;
-      document.body.appendChild(a);
-      a.click();
-      a.remove();
-    } finally {
-      window.setTimeout(() => URL.revokeObjectURL(objectUrl), 1500);
-    }
-  }, []);
 
   const canvasToBlob = React.useCallback((canvas, type = 'image/jpeg', quality = 0.94) => new Promise((resolve, reject) => {
     canvas.toBlob((blob) => {
@@ -2984,7 +1993,7 @@ function ProjectDetailInner({
 
     if (isVideoMeta(meta) || options.forceOriginal || isDefaultPhotoAdjustments(adjustments)) {
       const photoId = getPhotoRecordId(meta);
-      await downloadOriginalMedia({ photoId, url, filename: `${baseName}${inferDownloadExt(url)}`, forceOriginal: options.forceOriginal });
+      await downloadOriginalMedia({ photoId, url, filename: `${baseName}${mediaFileExtension(url, isVideoMeta(meta) ? '' : '.jpg')}`, forceOriginal: options.forceOriginal });
       return { rendered: false };
     }
 
@@ -2998,7 +2007,7 @@ function ProjectDetailInner({
         quality: 96
       });
       if (renderedBlob) {
-        triggerBlobDownload(renderedBlob, `${baseName}.jpg`);
+        downloadBlob(renderedBlob, `${baseName}.jpg`);
         return { rendered: true };
       }
 
@@ -3008,7 +2017,7 @@ function ProjectDetailInner({
       const canvas = document.createElement('canvas');
       await renderPhotoAdjustmentsToCanvas(canvas, renderSrc, adjustments, { maxSize: 4096 });
       const blob = await canvasToBlob(canvas, 'image/jpeg', 0.94);
-      triggerBlobDownload(blob, `${baseName}.jpg`);
+      downloadBlob(blob, `${baseName}.jpg`);
       return { rendered: true };
     } finally {
       if (objectUrl) URL.revokeObjectURL(objectUrl);
@@ -3019,9 +2028,7 @@ function ProjectDetailInner({
   fetchDownloadPixelSource,
   fetchRenderedPhotoBlob,
   getDownloadAdjustmentForMeta,
-  images,
-  inferDownloadExt,
-  triggerBlobDownload]
+  images]
   );
 
   const downloadCurrentPhoto = React.useCallback(async () => {
@@ -3042,49 +2049,8 @@ function ProjectDetailInner({
   }, [viewerIndex, photoMetas, images, downloadRenderedPhoto, currentViewerIsVideo,
     viewerToneVisible, viewerToneDraft, viewerToneComparing, viewerToneHoldingOriginal, viewerShowOriginal]);
 
-  // Expose a global getter so the floating TransferStation can read current selection
-  React.useEffect(() => {
-    // return array of simple metas: { id, url, thumbSrc, originalSrc, projectTitle }
-    window.__MAMAGE_GET_CURRENT_PROJECT_SELECTION = () => {
-      try {
-        const idxs = getSelectedIndexes();
-        // try to infer project title from available state
-        const srcProjectName = project && (project.title || project.projectName || project.name) ||
-        initialProject && (initialProject.title || initialProject.projectName || initialProject.name) ||
-        '项目';
-        return idxs.map((i) => {
-          const meta = photoMetas && photoMetas[i] || {};
-          const pid = meta.id || meta.photoId || meta.photo_id || null;
-          const cachedFaces = pid ? viewerFaceMap && viewerFaceMap[String(pid)] : null;
-          const faceNames = extractFaceNamesFromMeta(meta, cachedFaces);
-          return {
-            id: pid,
-            mediaType: isVideoMeta(meta) ? 'video' : 'image',
-            url: meta.originalSrc || meta.url || meta.thumbSrc || images[i] || null,
-            thumbSrc: meta.thumbSrc || images[i] || null,
-            originalSrc: meta.originalSrc || images[i] || null,
-            description: pid && photoDescMap && photoDescMap[pid] ? photoDescMap[pid] : meta.description || '',
-            tags: pid && photoTagsMap && photoTagsMap[pid] ? photoTagsMap[pid] : safeParseTags(meta.tags) || [],
-            adjustments: getDownloadAdjustmentForMeta(meta),
-            projectTitle: srcProjectName,
-            photographerId: meta.photographerId || meta.photographer_id || null,
-            photographerName: meta.photographerName || meta.photographer_name || '',
-            faceNames,
-            personNames: faceNames,
-            faces: Array.isArray(cachedFaces) ? cachedFaces : Array.isArray(meta.faces) ? meta.faces : []
-          };
-        }).filter(Boolean);
-      } catch (e) {
-        return [];
-      }
-    };
-    return () => {
-      try {delete window.__MAMAGE_GET_CURRENT_PROJECT_SELECTION;} catch (e) {window.__MAMAGE_GET_CURRENT_PROJECT_SELECTION = undefined;}
-    };
-  }, [getSelectedIndexes, photoMetas, images, project, initialProject, photoDescMap, photoTagsMap, viewerFaceMap, getDownloadAdjustmentForMeta]);
-
   const downloadSelectedIndividually = React.useCallback(async () => {
-    const idxs = getSelectedIndexes();
+    const idxs = selectedIndexes;
     if (!idxs.length) return Toast.warning('未选择照片');
     let prepared = 0;
     let rendered = 0;
@@ -3120,16 +2086,16 @@ function ProjectDetailInner({
     } else {
       Toast.error('下载失败');
     }
-  }, [getSelectedIndexes, photoMetas, images, downloadRenderedPhoto]);
+  }, [selectedIndexes, photoMetas, images, downloadRenderedPhoto]);
 
 
 
 
   const packDownloadSelected = React.useCallback(() => {
-    const selectedIndexes = getSelectedIndexes();
     const count = selectedIndexes.length;
     if (!count) return Toast.warning('未选择照片或视频');
     if (count > 1) {
+      const batchVideoDownload = getBatchVideoDownload();
       if (batchVideoDownload.isRunning()) return Toast.info('已有下载任务，请先查看下载进度');
       const ids = selectedIndexes.map((i) => getPhotoRecordId(photoMetas[i]));
       if (ids.some((id) => !id)) return Toast.error('无法获取媒体信息，请刷新相册后重试');
@@ -3146,7 +2112,7 @@ function ProjectDetailInner({
         downloadSelectedIndividually();
       }
     });
-  }, [getSelectedIndexes, downloadSelectedIndividually, photoMetas]);
+  }, [selectedIndexes, downloadSelectedIndividually, photoMetas]);
 
   const resolvedProject = project || initialProject;
 
@@ -3156,37 +2122,7 @@ function ProjectDetailInner({
   const shareLineage = Array.isArray(resolvedProject?.meta?.shareLineage) ? resolvedProject.meta.shareLineage : [];
   const latestShare = shareLineage[shareLineage.length - 1];
   const originLabel = [latestShare?.organizationName, latestShare?.unitName].filter(Boolean).join(' / ');
-  // tags: try multiple common field names and normalize to array of strings
-  const rawTags = resolvedProject?.tags || resolvedProject?.labels || resolvedProject?.projectTags || resolvedProject?.tagList || null;
-  const tags = React.useMemo(() => {
-    if (!rawTags) return [];
-    if (Array.isArray(rawTags)) return rawTags.filter(Boolean).map((t) => typeof t === 'string' ? t : String(t));
-    if (typeof rawTags === 'string') {
-      const s = rawTags.trim();
-      // try parse JSON array/string
-      if (s.startsWith('[') && s.endsWith(']') || s.startsWith('{') && s.endsWith('}')) {
-        try {
-          const parsed = JSON.parse(s);
-          if (Array.isArray(parsed)) return parsed.filter(Boolean).map((t) => typeof t === 'string' ? t : String(t));
-          // if parsed is object, try to extract values
-          return Object.values(parsed).map((v) => v && v.name ? v.name : String(v)).filter(Boolean);
-        } catch (e) {
-
-
-          // fallthrough to splitting
-        }}return s.split(/[;,\n]+/).map((ss) => ss.trim()).filter(Boolean);
-    }
-    // object or other shape: try to extract name properties or values
-    try {
-      const vals = Object.values(rawTags || {});
-      if (vals.length && (typeof vals[0] === 'string' || typeof vals[0] === 'number')) {
-        return vals.map((v) => String(v)).filter(Boolean);
-      }
-      return vals.map((v) => v && v.name ? v.name : String(v)).filter(Boolean);
-    } catch (e) {
-      return [];
-    }
-  }, [rawTags]);
+  const tags = React.useMemo(() => readAlbumTags(resolvedProject), [resolvedProject]);
 
   const aiSelectionStats = React.useMemo(() => {
     const stats = { recommended: 0, medium: 0, rejected: 0, total: 0 };
@@ -3194,18 +2130,11 @@ function ProjectDetailInner({
       const photoId = getPhotoRecordId(meta);
       if (!photoId) return;
       const label = photoAILabelMap[photoId];
-      const currentTags = Array.isArray(photoTagsMap[photoId]) ? photoTagsMap[photoId] : safeParseTags(meta.tags);
-      if (label === 'recommended' || currentTags.includes('推荐')) {
-        stats.recommended += 1;
-      } else if (label === 'medium') {
-        stats.medium += 1;
-      } else if (label === 'rejected') {
-        stats.rejected += 1;
-      }
+      if (!isVideoMeta(meta) && label) stats[label]++;
     });
     stats.total = stats.recommended + stats.medium + stats.rejected;
     return stats;
-  }, [photoMetas, photoAILabelMap, photoTagsMap]);
+  }, [photoMetas, photoAILabelMap]);
 
   const toggleAILabels = React.useCallback(() => {
     const nextVisible = !showAILabels;
@@ -3218,16 +2147,6 @@ function ProjectDetailInner({
     Toast.info(`AI 选片：推荐 ${aiSelectionStats.recommended} 张，中等 ${aiSelectionStats.medium} 张，不推荐 ${aiSelectionStats.rejected} 张`);
   }, [showAILabels, aiSelectionStats]);
 
-  // expose resolved project and tags for easy debugging in browser console
-  React.useEffect(() => {
-    try {
-
-      console.debug('[ProjectDetail] resolvedProject:', resolvedProject);
-
-      console.debug('[ProjectDetail] parsed tags:', tags);
-      try {window.__MAMAGE_LAST_PROJECT = { resolvedProject: resolvedProject || null, tags: tags || [] };} catch (e) {}
-    } catch (e) {}
-  }, [resolvedProject, tags]);
   // compute display dates: start (event) and created
   const startRaw = resolvedProject?.eventDate ?? resolvedProject?.startDate ?? resolvedProject?.date ?? resolvedProject?.shootDate ?? null;
   const createdRaw = resolvedProject?.createdAt ?? resolvedProject?.created_at ?? null;
@@ -3250,7 +2169,7 @@ function ProjectDetailInner({
     }
   };
 
-  const startText = formatToMinute(startRaw);
+  const startText = eventDateKey(startRaw);
   const createdText = formatToMinute(createdRaw);
   const updatedText = formatToMinute(updatedRaw);
   const count = resolvedProject?.photoCount ?? resolvedProject?.count ?? images.length;
@@ -3298,7 +2217,6 @@ function ProjectDetailInner({
     galleryFilterRef.current = { entryKey: route.entry.key, filter: galleryFilterKey };
   }, [route.entry.key, galleryFilterKey, setGalleryRenderLimit]);
 
-  const mediaFilteredIndexes = React.useMemo(() => getMediaFilteredIndexes(), [getMediaFilteredIndexes]);
   const visiblePhotoCount = Math.min(mediaFilteredIndexes.length, Math.max(GALLERY_INITIAL_RENDER_LIMIT, galleryRenderLimit));
   const visiblePhotoItems = React.useMemo(
     () => mediaFilteredIndexes.
@@ -3597,28 +2515,15 @@ function ProjectDetailInner({
 
   // While dragging project photos, keep copy cursor globally and avoid forbidden icon.
   React.useEffect(() => {
-    const onDragOver = (e) => {
-      try {
-        const types = Array.from(e.dataTransfer?.types || []);
-        if (types.includes(PHOTO_DRAG_TYPE)) {
-          e.preventDefault();
-          e.dataTransfer.dropEffect = 'copy';
-        }
-      } catch (err) {
-
-
-        // ignore
-      }};const onDrop = (e) => {
-      try {
-        const types = Array.from(e.dataTransfer?.types || []);
-        if (types.includes(PHOTO_DRAG_TYPE)) {
-          e.preventDefault();
-        }
-      } catch (err) {
-
-
-        // ignore
-      }};window.addEventListener('dragover', onDragOver);
+    const onDrop = event => {
+      if (hasDragType(event.dataTransfer, PHOTO_DRAG_TYPE)) event.preventDefault();
+    };
+    const onDragOver = event => {
+      if (!hasDragType(event.dataTransfer, PHOTO_DRAG_TYPE)) return;
+      event.preventDefault();
+      event.dataTransfer.dropEffect = 'copy';
+    };
+    window.addEventListener('dragover', onDragOver);
     window.addEventListener('drop', onDrop);
     return () => {
       window.removeEventListener('dragover', onDragOver);
@@ -3658,16 +2563,14 @@ function ProjectDetailInner({
     return meta.thumbSrc || images[index] || meta.originalSrc || meta.url || '';
   }, [photoMetas, images, directMediaUrlMap]);
 
-  const getMetaPhotoId = React.useCallback((meta) => {
-    if (!meta) return null;
-    const raw = meta.id || meta.photoId || meta.photo_id || null;
-    if (raw === null || raw === undefined) return null;
-    const sid = String(raw).trim();
-    return sid || null;
-  }, []);
-
   const currentViewerMeta = React.useMemo(() => photoMetas?.[viewerIndex] || null, [photoMetas, viewerIndex]);
-  const currentViewerPhotoId = React.useMemo(() => getMetaPhotoId(currentViewerMeta), [currentViewerMeta, getMetaPhotoId]);
+  const currentViewerPhotoId = React.useMemo(() => getPhotoRecordId(currentViewerMeta), [currentViewerMeta]);
+  React.useLayoutEffect(() => {
+    if (!viewerVisible || !currentViewerPhotoId) return;
+    const controller = new AbortController();
+    activeFaceRead.current = controller;
+    return () => { controller.abort(); activeFaceRead.current = null; };
+  }, [viewerVisible, currentViewerPhotoId, projectId]);
   const currentViewerVideoAnalysis = React.useMemo(() => {
     if (!currentViewerIsVideo || !currentViewerPhotoId) return null;
     return viewerVideoAnalysisMap[currentViewerPhotoId] || getVideoSemanticAnalysis(currentViewerMeta);
@@ -3678,28 +2581,23 @@ function ProjectDetailInner({
 
   React.useEffect(() => {
     setViewerVideoAnalysisExpanded(false);
-    setViewerVideoTranscriptExpanded(false);
   }, [currentViewerPhotoId, viewerVisible]);
 
+  const videoNeedsTranscript = !currentViewerVideoAnalysis || !isVideoTranscriptFinal(currentViewerVideoAnalysis);
   React.useEffect(() => {
-    if (!viewerVisible || !currentViewerIsVideo || !currentViewerPhotoId) return;
-    if (currentViewerVideoAnalysis && isVideoTranscriptFinal(currentViewerVideoAnalysis)) return;
+    if (readOnly || !viewerVisible || !currentViewerIsVideo || !currentViewerPhotoId || !videoNeedsTranscript) return;
     scheduleVideoSemanticPolling(currentViewerPhotoId);
-  }, [currentViewerIsVideo, currentViewerPhotoId, currentViewerVideoAnalysis, scheduleVideoSemanticPolling, viewerVisible]);
+    return () => photoPolling.cancel('transcript', currentViewerPhotoId);
+  }, [readOnly, viewerVisible, currentViewerIsVideo, currentViewerPhotoId, videoNeedsTranscript, photoPolling, scheduleVideoSemanticPolling]);
 
-  const seekViewerVideo = React.useCallback((seconds) => {
-    const video = currentViewerPhotoId ? viewerVideoRefs.current[currentViewerPhotoId] : null;
+  const seekViewerVideo = React.useCallback(seconds => {
+    const video = viewerVideoRef.current;
     if (!video) return;
     const target = Math.max(0, Number(seconds) || 0);
-    try {
-      video.currentTime = target;
-      const playback = video.play();
-      if (playback && typeof playback.catch === 'function') playback.catch(() => null);
-    } catch (e) {
-
-
-      // 某些浏览器在元数据尚未就绪时会拒绝 seek；用户可直接拖动进度条。
-    }}, [currentViewerPhotoId]);
+    pendingVideoSeek.current = { video, photoId: currentViewerPhotoId, target };
+    if (seekMediaTime(video, target)) pendingVideoSeek.current = null;
+    video.play()?.catch(() => {});
+  }, [currentViewerPhotoId]);
   // 校园网 HTTP 入口拿到的是对象存储的短时签名 URL：视频播放和查看原图不再绕行 Mac mini。
   // 公网 HTTPS / 非白名单入口会无感回退到原有的受鉴权媒体代理。
   React.useEffect(() => {
@@ -3744,10 +2642,15 @@ function ProjectDetailInner({
   }, [photoAdjustmentsMap]);
   const currentViewerAdjustment = React.useMemo(() => getAdjustmentForPhoto(photoMetas?.[viewerIndex]), [getAdjustmentForPhoto, photoMetas, viewerIndex]);
 
-  const handleViewerImageLoad = React.useCallback((photoId, e) => {
+  const handleViewerImageLoad = React.useCallback((photoId, e, evidence) => {
     if (!photoId || !e?.target) return;
-    const width = toFiniteNumber(e.target.naturalWidth);
-    const height = toFiniteNumber(e.target.naturalHeight);
+    const seek = pendingVideoSeek.current;
+    if (seek && seek.video === e.target && seek.photoId === photoId) {
+      pendingVideoSeek.current = null;
+      seekMediaTime(e.target, seek.target);
+    } else if (evidence) seekToTranscriptEvidence(e.target, evidence);
+    const width = toFiniteNumber(e.target.videoWidth || e.target.naturalWidth);
+    const height = toFiniteNumber(e.target.videoHeight || e.target.naturalHeight);
     if (!width || !height) return;
     setViewerImageNaturalMap((prev) => {
       const old = prev[photoId];
@@ -3976,21 +2879,9 @@ function ProjectDetailInner({
     };
   }, []);
 
-  const closeFacePersonModal = React.useCallback(() => {
-    if (faceSplitSubmittingRef.current) return;
-    facePersonRequestRef.current?.abort();
-    facePersonRequestRef.current = null;
-    facePersonPageRequestRef.current = null;
-    setFacePersonPhotosLoading(false);
-    setFacePersonPhotosError('');
-    setFacePersonNameConflict(null);
-    setFacePersonVisible(false);
-    setFacePersonLoading(false);
-    setFacePersonSaving(false);
-    setFacePersonError('');
-    setFacePersonEditName('');
-    setFacePersonHeroPhoto(null);
-    setFaceMergeVisible(false);
+  const resetFaceSplitState = React.useCallback(() => {
+    faceSplitRequestRef.current?.abort();
+    faceSplitRequestRef.current = null;
     setFaceSplitMode(null);
     setFaceSplitFaces([]);
     setFaceSplitTotal(0);
@@ -4008,6 +2899,24 @@ function ProjectDetailInner({
     setFaceSplitError('');
   }, []);
 
+  const closeFacePersonModal = React.useCallback(() => {
+    if (faceSplitSubmittingRef.current) return;
+    facePersonRequestRef.current?.abort();
+    facePersonRequestRef.current = null;
+    facePersonPageRequestRef.current = null;
+    setFacePersonPhotosLoading(false);
+    setFacePersonPhotosError('');
+    setFacePersonNameConflict(null);
+    setFacePersonVisible(false);
+    setFacePersonLoading(false);
+    setFacePersonSaving(false);
+    setFacePersonError('');
+    setFacePersonEditName('');
+    setFacePersonHeroPhoto(null);
+    setFaceMergeVisible(false);
+    resetFaceSplitState();
+  }, [resetFaceSplitState]);
+
   const loadFacePersonAvatar = React.useCallback((data, controller) => {
     if (!data.avatarFaceId || data.avatarDataUrl || !controller) return;
     getFaceAvatar(data.avatarFaceId, { signal: controller.signal }).then((avatar) => {
@@ -4016,14 +2925,14 @@ function ProjectDetailInner({
     }).catch(() => {});
   }, []);
 
-  const openFacePersonModal = React.useCallback(async (face) => {
+  const openFacePersonModal = React.useCallback(async (face, savedProfile) => {
     if (!face) return;
     facePersonRequestRef.current?.abort();
     const controller = new AbortController();
     facePersonRequestRef.current = controller;
     facePersonPageRequestRef.current = null;
     const seedData = normalizeFacePerson({}, face);
-    const sourcePhoto = photoMetas.find((meta) => String(getMetaPhotoId(meta)) === String(face.photoId));
+    const sourcePhoto = photoMetas.find((meta) => String(getPhotoRecordId(meta)) === String(face.photoId));
     const seedHero = sourcePhoto ? normalizeRelatedFacePhotos([sourcePhoto])[0] : pickFacePersonHeroPhoto(seedData);
     setFacePersonError('');
     setFacePersonPhotosError('');
@@ -4040,7 +2949,7 @@ function ProjectDetailInner({
 
     setFacePersonLoading(true);
     try {
-      const data = await getFacePersonInfo({
+      const data = savedProfile || await getFacePersonInfo({
         faceId: face.faceId || undefined,
         personId: face.personId || undefined,
         projectId: projectId || undefined,
@@ -4055,11 +2964,12 @@ function ProjectDetailInner({
     } catch (err) {
       if (facePersonRequestRef.current !== controller || controller.signal.aborted) return;
       console.error('getFacePersonInfo failed', err);
-      setFacePersonError(err?.message || '获取人物信息失败');
+      setFacePersonData({ ...seedData, readFailed: true });
+      setFacePersonError(err?.status === 403 ? '暂无权限查看此人物' : '人物资料读取失败，请重试');
     } finally {
       if (facePersonRequestRef.current === controller) setFacePersonLoading(false);
     }
-  }, [pickFacePersonHeroPhoto, projectId, photoMetas, getMetaPhotoId, loadFacePersonAvatar]);
+  }, [pickFacePersonHeroPhoto, projectId, photoMetas, loadFacePersonAvatar]);
 
   const loadMoreFacePersonPhotos = React.useCallback(async () => {
     const controller = facePersonRequestRef.current;
@@ -4086,66 +2996,42 @@ function ProjectDetailInner({
   }, [facePersonData]);
 
   // ---- 系统认错人了？拆分流程 ----
-  const resetFaceSplitState = React.useCallback(() => {
-    setFaceSplitSeedIds(new Set());
-    setFaceSplitPreview(null);
-    setFaceSplitMoveIds(new Set());
-    setFaceSplitNewName('');
+  const readSplitPage = React.useCallback(async (page, controller) => {
+    const loading = page === 1 ? setFaceSplitLoading : setFaceSplitLoadingMore;
+    loading(true);
     setFaceSplitError('');
-    setFaceSplitPreviewing(false);
-    setFaceSplitSubmitting(false);
-    setFaceSplitConfirming(false);
-  }, []);
-
-  const exitFaceSplit = React.useCallback(() => {
-    setFaceSplitMode(null);
-    resetFaceSplitState();
-  }, [resetFaceSplitState]);
-
-  const startFaceSplit = React.useCallback(async () => {
-    if (!facePersonData?.personId) {
-      Toast.warning('该人脸尚未归入人物，无需拆分');
-      return;
-    }
-    setFaceSplitMode('select');
-    resetFaceSplitState();
-    setFaceSplitFaces([]);
-    setFaceSplitHasMore(false);
-    setFaceSplitNextPage(2);
-    setFaceSplitLoading(true);
     try {
-      const data = await getPersonFaces({ personId: facePersonData.personId, page: 1, pageSize: 48 });
-      const list = Array.isArray(data?.faces) ? data.faces : [];
-      setFaceSplitFaces(list);
-      setFaceSplitTotal(Number(data?.total) || list.length);
-      setFaceSplitHasMore(Boolean(data?.hasMore));
-    } catch (err) {
-      console.error('getPersonFaces failed', err);
-      setFaceSplitError(err?.message || '拉取人物人脸失败');
-    } finally {
-      setFaceSplitLoading(false);
-    }
-  }, [facePersonData, resetFaceSplitState]);
-
-  const loadMoreFaceSplitFaces = React.useCallback(async () => {
-    if (!facePersonData?.personId || faceSplitLoadingMore) return;
-    setFaceSplitLoadingMore(true);
-    try {
-      const data = await getPersonFaces({ personId: facePersonData.personId, page: faceSplitNextPage, pageSize: 48 });
-      const list = Array.isArray(data?.faces) ? data.faces : [];
-      setFaceSplitFaces((prev) => {
-        const seen = new Set(prev.map((x) => String(x?.faceId || '')));
-        return prev.concat(list.filter((x) => x && x.faceId && !seen.has(String(x.faceId))));
+      const data = await getPersonFaces({ personId: facePersonData.personId, page, pageSize: 48, signal:controller.signal });
+      if (controller.signal.aborted) return;
+      const rows = Array.isArray(data?.faces) ? data.faces : [];
+      setFaceSplitFaces(previous => {
+        if (page === 1) return rows;
+        const seen = new Set(previous.map(face => String(face.faceId)));
+        return previous.concat(rows.filter(face => !seen.has(String(face.faceId))));
       });
-      setFaceSplitTotal(Number(data?.total) || 0);
+      setFaceSplitTotal(Number(data?.total) || rows.length);
       setFaceSplitHasMore(Boolean(data?.hasMore));
-      setFaceSplitNextPage((p) => p + 1);
+      setFaceSplitNextPage(page + 1);
     } catch (err) {
-      setFaceSplitError(err?.message || '加载更多失败');
+      if (!controller.signal.aborted) setFaceSplitError(err?.userMessage || '人脸读取失败，请重试');
     } finally {
-      setFaceSplitLoadingMore(false);
+      if (!controller.signal.aborted) loading(false);
     }
-  }, [facePersonData, faceSplitLoadingMore, faceSplitNextPage]);
+  }, [facePersonData?.personId]);
+
+  const startFaceSplit = React.useCallback(() => {
+    if (!facePersonData?.personId) return;
+    resetFaceSplitState();
+    const controller = new AbortController();
+    faceSplitRequestRef.current = controller;
+    setFaceSplitMode('select');
+    void readSplitPage(1, controller);
+  }, [facePersonData?.personId, readSplitPage, resetFaceSplitState]);
+
+  const loadMoreFaceSplitFaces = () => {
+    if (faceSplitLoadingMore || faceSplitPreviewing || !faceSplitRequestRef.current) return;
+    void readSplitPage(faceSplitNextPage, faceSplitRequestRef.current);
+  };
 
   const toggleFaceSplitSeed = React.useCallback((faceId) => {
     const sid = String(faceId || '');
@@ -4163,13 +3049,16 @@ function ProjectDetailInner({
       Toast.warning('先勾选至少一张认错的脸');
       return;
     }
+    const controller = faceSplitRequestRef.current;
+    if (!controller || faceSplitLoadingMore || faceSplitPreviewing) return;
     setFaceSplitPreviewing(true);
     setFaceSplitError('');
     try {
       const data = await previewPersonSplit({
         personId: facePersonData.personId,
-        seedFaceIds: Array.from(faceSplitSeedIds)
+        seedFaceIds: Array.from(faceSplitSeedIds), signal:controller.signal
       });
+      if (controller.signal.aborted) return;
       const preview = {
         stats: data?.stats || {},
         moveFaces: Array.isArray(data?.moveFaces) ? data.moveFaces : [],
@@ -4180,12 +3069,11 @@ function ProjectDetailInner({
       setFaceSplitMoveIds(new Set(preview.moveFaces.map((x) => String(x?.faceId || '')).filter(Boolean)));
       setFaceSplitMode('preview');
     } catch (err) {
-      console.error('previewPersonSplit failed', err);
-      setFaceSplitError(err?.message || '生成拆分预览失败');
+      if (!controller.signal.aborted) setFaceSplitError(err?.userMessage || err?.message || '生成拆分预览失败');
     } finally {
-      setFaceSplitPreviewing(false);
+      if (!controller.signal.aborted) setFaceSplitPreviewing(false);
     }
-  }, [facePersonData, faceSplitSeedIds]);
+  }, [facePersonData, faceSplitSeedIds, faceSplitLoadingMore, faceSplitPreviewing]);
 
   const toggleFaceSplitMove = React.useCallback((faceId) => {
     const fid = String(faceId || '');
@@ -4200,11 +3088,10 @@ function ProjectDetailInner({
 
   const confirmFaceSplit = React.useCallback(async () => {
     if (faceSplitSubmittingRef.current || !facePersonData?.personId || !faceSplitMoveIds.size || !faceSplitPreview) return;
-    const stats = faceSplitPreview.stats || {};
-    const totalFaces = Number(stats.totalFaces) || new Set([
-    ...(faceSplitPreview.moveFaces || []), ...(faceSplitPreview.keepFaces || []),
-    ...(faceSplitPreview.undecidedFaces || [])].
-    map((face) => String(face.faceId))).size;
+    const reviewedFaces = [...faceSplitPreview.moveFaces, ...faceSplitPreview.keepFaces];
+    const allPreviewFaces = [...reviewedFaces, ...faceSplitPreview.undecidedFaces];
+    const totalFaces = Number(faceSplitPreview.stats?.visibleTotal || faceSplitPreview.stats?.totalFaces)
+      || new Set(allPreviewFaces.map(face => String(face.faceId))).size;
     if (faceSplitMoveIds.size >= totalFaces) {
       setFaceSplitError('至少保留一张脸给原人物');
       return;
@@ -4215,6 +3102,7 @@ function ProjectDetailInner({
       return;
     }
 
+    const profileRequest = facePersonRequestRef.current;
     faceSplitSubmittingRef.current = true;
     setFaceSplitSubmitting(true);
     setFaceSplitError('');
@@ -4222,51 +3110,23 @@ function ProjectDetailInner({
       const res = await splitPerson({
         personId: facePersonData.personId,
         moveFaceIds: Array.from(faceSplitMoveIds),
+        keepFaceIds: reviewedFaces.map(face => String(face.faceId)).filter(id => !faceSplitMoveIds.has(id)),
         seedFaceIds: Array.from(faceSplitSeedIds).filter((id) => faceSplitMoveIds.has(String(id))),
         newPersonName: String(faceSplitNewName || '').trim()
       });
       Toast.success(`已拆出 ${res?.movedFaces ?? faceSplitMoveIds.size} 张脸到新人物 #${res?.newPersonId || ''}`);
 
       // 受影响照片的人脸缓存作废，查看器里的人脸框标签会重新拉取
-      const allPreviewFaces = [
-      ...(faceSplitPreview.moveFaces || []),
-      ...(faceSplitPreview.keepFaces || []),
-      ...(faceSplitPreview.undecidedFaces || [])];
-
       const movedPhotoIds = new Set(
         allPreviewFaces.
         filter((x) => x && faceSplitMoveIds.has(String(x.faceId))).
         map((x) => String(x.photoId || '')).
         filter(Boolean)
       );
-      if (movedPhotoIds.size) {
-        setViewerFaceMap((prev) => {
-          const next = { ...(prev || {}) };
-          movedPhotoIds.forEach((id) => {delete next[id];});
-          return next;
-        });
-      }
-
-      setFaceSplitMode(null);
+      invalidateViewerFaces(movedPhotoIds);
       resetFaceSplitState();
-
-      // 刷新人物面板为原人物拆分后的最新数据
-      try {
-        const controller = facePersonRequestRef.current;
-        if (!controller) return;
-        const data = await getFacePersonInfo({
-          personId: facePersonData.personId,
-          projectId: projectId || undefined,
-          signal: controller.signal
-        });
-        if (facePersonRequestRef.current !== controller || controller.signal.aborted) return;
-        const normalized = normalizeFacePerson(data, facePersonData.sourceFace || null);
-        setFacePersonData(normalized);
-        setFacePersonEditName(normalized.personName || '');
-        setFacePersonHeroPhoto(pickFacePersonHeroPhoto(normalized));
-        loadFacePersonAvatar(data, controller);
-      } catch (e) {
-        console.warn('refresh face person after split failed', e);
+      if (profileRequest && facePersonRequestRef.current === profileRequest) {
+        void openFacePersonModal({ personId: facePersonData.personId }, res?.original);
       }
     } catch (err) {
       console.error('splitPerson failed', err);
@@ -4276,48 +3136,44 @@ function ProjectDetailInner({
       setFaceSplitSubmitting(false);
       setFaceSplitConfirming(false);
     }
-  }, [facePersonData, faceSplitMoveIds, faceSplitSeedIds, faceSplitPreview, faceSplitNewName, faceSplitConfirming, resetFaceSplitState, projectId, pickFacePersonHeroPhoto, loadFacePersonAvatar]);
-  // ---- 拆分流程结束 ----
+  }, [facePersonData, faceSplitMoveIds, faceSplitSeedIds, faceSplitPreview, faceSplitNewName, faceSplitConfirming, resetFaceSplitState, invalidateViewerFaces, openFacePersonModal]);
 
-  const handleFacePersonsMerged = React.useCallback((result) => {
-    facePersonRequestRef.current?.abort();
-    const controller = new AbortController();
-    facePersonRequestRef.current = controller;
-    facePersonPageRequestRef.current = null;
-    setFacePersonPhotosLoading(false);setFacePersonPhotosError('');
-    setFaceMergeVisible(false);
-    setFacePersonError('');
-    setFacePersonNameConflict(null);
+  const handleFacePersonsMerged = React.useCallback((result, profileRequest) => {
+    invalidateViewerFaces();
+    if (!profileRequest || facePersonRequestRef.current !== profileRequest) return;
+    const personId = result?.targetPersonId || result?.profile?.person?.personId;
+    if (personId) void openFacePersonModal({ personId }, result.profile);
+  }, [invalidateViewerFaces, openFacePersonModal]);
 
-    if (result?.profile) {
-      const normalized = normalizeFacePerson(result.profile, null);
-      setFacePersonData(normalized);
-      setFacePersonEditName(normalized.personName || '');
-      setFacePersonHeroPhoto(pickFacePersonHeroPhoto(normalized));
-      loadFacePersonAvatar(result.profile, controller);
-    } else if (result?.targetPersonId) {
-      getFacePersonInfo({ personId: result.targetPersonId, projectId: projectId || undefined, signal: controller.signal }).
-      then((data) => {
-        if (facePersonRequestRef.current !== controller || controller.signal.aborted) return;
-        const normalized = normalizeFacePerson(data, null);
-        setFacePersonData(normalized);
-        setFacePersonEditName(normalized.personName || '');
-        setFacePersonHeroPhoto(pickFacePersonHeroPhoto(normalized));
-        loadFacePersonAvatar(data, controller);
-      }).
-      catch((error) => console.warn('refresh merged person failed', error));
-    }
-    refreshProjectDetail().
-    catch((error) => console.warn('refresh album after person merge failed', error)).
-    finally(() => {
-      setViewerFaceMap({});
-      setViewerFaceErrorMap({});
-      viewerFaceFetchPromiseRef.current = {};
+  const updateViewerFaceName = React.useCallback((personId, faceId, name) => {
+    faceRead.invalidate();
+    setViewerFaceMap(previous => Object.fromEntries(Object.entries(previous || {}).map(([key, list]) => [key,
+      Array.isArray(list) ? list.map(face => {
+        if (!face || typeof face !== 'object') return face;
+        const sameFace = faceId && String(face.faceId || face.face_id) === String(faceId);
+        const samePerson = personId && String(face.personId || face.person_id) === String(personId);
+        return sameFace || samePerson ? { ...face, personId: personId || face.personId, personName: name, label: name } : face;
+      }) : list,
+    ])));
+  }, [faceRead]);
+
+  const profileRequest = facePersonRequestRef.current;
+  const handlePersonProfileSaved = (id, person, fields) => {
+    const name = person?.name ?? fields.personName;
+    if (name && fields.personName !== undefined) updateViewerFaceName(id, null, name);
+    setFacePersonData(previous => {
+      if (!previous || previous.personId !== id) return previous;
+      const updated = { ...previous, ...fields };
+      if (name) { updated.personName = name; updated.displayName = name; }
+      return updated;
     });
-  }, [pickFacePersonHeroPhoto, projectId, refreshProjectDetail, loadFacePersonAvatar]);
+    if (facePersonRequestRef.current === profileRequest && facePersonData?.personId === id && fields.personName !== undefined) {
+      setFacePersonEditName(name || '');
+    }
+  };
 
-  const saveFacePersonName = React.useCallback(async () => {
-    if (!facePersonData) return;
+  const saveFacePersonName = React.useCallback(async (selectedPersonId) => {
+    if (!facePersonData || facePersonData.readFailed) return;
     const controller = facePersonRequestRef.current;
     const nextName = String(facePersonEditName || '').trim();
     if (!nextName) {
@@ -4332,7 +3188,7 @@ function ProjectDetailInner({
 
     setFacePersonSaving(true);
     setFacePersonError('');
-    setFacePersonNameConflict(null);
+    if (!selectedPersonId) setFacePersonNameConflict(null);
     try {
       let data;
       if (facePersonData.personId) {
@@ -4343,7 +3199,7 @@ function ProjectDetailInner({
       } else {
         data = await labelFacePerson({
           faceId: facePersonData.faceId,
-          personName: nextName
+          ...(selectedPersonId ? {personId: selectedPersonId} : {personName: nextName})
         });
       }
       if (facePersonRequestRef.current !== controller) return;
@@ -4353,66 +3209,30 @@ function ProjectDetailInner({
         personId: facePersonData.personId || '',
         personName: nextName
       });
-      const patched = {
-        ...facePersonData,
-        ...normalized,
-        personName: nextName,
-        displayName: nextName
-      };
-      setFacePersonData(patched);
-      setFacePersonEditName(nextName);
-
-      setViewerFaceMap((prev) => {
-        const targetFaceId = patched.faceId ? String(patched.faceId) : '';
-        const targetPersonId = patched.personId ? String(patched.personId) : '';
-        let changed = false;
-        const nextMap = {};
-        Object.keys(prev || {}).forEach((photoIdKey) => {
-          const list = prev[photoIdKey];
-          if (!Array.isArray(list)) {
-            nextMap[photoIdKey] = list;
-            return;
-          }
-          let listChanged = false;
-          const nextList = list.map((face) => {
-            const row = face && typeof face === 'object' ? face : {};
-            const rowFaceId = row.faceId || row.face_id ? String(row.faceId || row.face_id) : '';
-            const rowPersonId = row.personId || row.person_id ? String(row.personId || row.person_id) : '';
-            const matchedByFace = targetFaceId && rowFaceId && rowFaceId === targetFaceId;
-            const matchedByPerson = !matchedByFace && targetPersonId && rowPersonId && rowPersonId === targetPersonId;
-            if (!matchedByFace && !matchedByPerson) return row;
-            listChanged = true;
-            changed = true;
-            const nextPersonId = targetPersonId || rowPersonId || '';
-            return {
-              ...row,
-              personId: nextPersonId,
-              personName: nextName,
-              label: nextName || (nextPersonId ? `人物#${nextPersonId}` : row.label)
-            };
-          });
-          nextMap[photoIdKey] = listChanged ? nextList : list;
-        });
-        return changed ? nextMap : prev;
+      const name = normalized.personName || nextName;
+      setFacePersonData(previous => {
+        if (previous?.personId && previous.personId === normalized.personId) return { ...previous, personName: name, displayName: name };
+        return { ...normalized, personName: name, displayName: name };
       });
+      setFacePersonEditName(name);
+      setFacePersonNameConflict(null);
+      updateViewerFaceName(normalized.personId, normalized.faceId, name);
 
       Toast.success('人物姓名已更新');
+      if (data?.profilePending) void openFacePersonModal({
+        faceId: normalized.faceId, personId: normalized.personId, personName: name,
+      });
     } catch (err) {
       if (facePersonRequestRef.current !== controller) return;
       console.error('saveFacePersonName failed', err);
-      let msg = err?.message || '更新人物姓名失败';
-      let parsed = null;
-      if (err?.body) {
-        try {
-          parsed = typeof err.body === 'string' ? JSON.parse(err.body) : err.body;
-          msg = parsed?.message || parsed?.error || msg;
-        } catch (e) {
-          msg = typeof err.body === 'string' ? err.body : msg;
-        }
-      }
+      const parsed = readErrorBody(err);
+      let msg = serverMessage(parsed) || err?.message || '更新人物姓名失败';
       const isNameConflict = err?.status === 409 && (parsed?.error === 'person name already exists' || parsed?.existingPersonId || /person name already exists|同名|姓名/.test(msg));
-      if (isNameConflict) {
-        msg = '已有同名人物档案，请先核对是否为同一个人。不同人物请使用可区分的姓名。';
+      if (parsed?.error === 'AMBIGUOUS_PERSON_NAME' && parsed.candidates?.length) {
+        setFacePersonNameConflict({ name: nextName, candidates: parsed.candidates });
+        msg = '';
+      } else if (isNameConflict) {
+        msg = '已有同名人物档案，请先核对是否为同一个人。如为不同人物，可在人物资料中补充学工号或部门后保存。';
         setFacePersonNameConflict({ name: nextName });
       }
       setFacePersonError(msg);
@@ -4420,7 +3240,7 @@ function ProjectDetailInner({
     } finally {
       if (facePersonRequestRef.current === controller) setFacePersonSaving(false);
     }
-  }, [facePersonData, facePersonEditName]);
+  }, [facePersonData, facePersonEditName, updateViewerFaceName, openFacePersonModal]);
 
   const openRelatedFacePhoto = React.useCallback((photo) => {
     if (!photo) return;
@@ -4428,7 +3248,7 @@ function ProjectDetailInner({
     const targetId = targetIdRaw ? String(targetIdRaw) : '';
     const targetProjectIdRaw = photo.projectId || photo.project_id || '';
     const targetProjectId = targetProjectIdRaw ? String(targetProjectIdRaw).trim() : '';
-    const hitIdx = targetId ? (photoMetas || []).findIndex((m) => String(getMetaPhotoId(m) || '') === targetId) : -1;
+    const hitIdx = targetId ? (photoMetas || []).findIndex((m) => String(getPhotoRecordId(m) || '') === targetId) : -1;
     if (hitIdx >= 0) {
       if (!openMediaRoute(targetId)) return;
       closeFacePersonModal();
@@ -4459,12 +3279,12 @@ function ProjectDetailInner({
         // fallback below
       }}const url = photo.url || photo.thumbUrl || '';
     if (url) window.open(url, '_blank', 'noopener,noreferrer');
-  }, [photoMetas, getMetaPhotoId, closeFacePersonModal]);
+  }, [photoMetas, closeFacePersonModal]);
 
   const getStoredFacesByPhotoId = React.useCallback((photoId) => {
     if (!photoId) return null;
     const sid = String(photoId);
-    const meta = (photoMetas || []).find((m) => String(getMetaPhotoId(m) || '') === sid);
+    const meta = (photoMetas || []).find((m) => String(getPhotoRecordId(m) || '') === sid);
     if (!meta) return null;
 
     const faces = normalizeFaceDetections(meta);
@@ -4475,83 +3295,38 @@ function ProjectDetailInner({
     if (Number.isFinite(zeroCount) && zeroCount <= 0) return [];
 
     return null;
-  }, [photoMetas, getMetaPhotoId]);
+  }, [photoMetas]);
 
-  const ensureViewerFacesCached = React.useCallback(async (photoId, opts = {}) => {
-    if (!photoId) return { loaded: false, faces: [] };
+  const ensureViewerFacesCached = React.useCallback(async (photoId, signal) => {
     const sid = String(photoId);
-    const silent = Boolean(opts && opts.silent);
-
-    if (Object.prototype.hasOwnProperty.call(viewerFaceMap || {}, sid)) {
-      const cached = Array.isArray(viewerFaceMap[sid]) ? viewerFaceMap[sid] : [];
-      return { loaded: true, faces: cached };
-    }
-
-    const stored = getStoredFacesByPhotoId(sid);
-    if (stored) {
-      setViewerFaceMap((prev) => ({ ...(prev || {}), [sid]: stored }));
-      setViewerFaceErrorMap((prev) => ({ ...(prev || {}), [sid]: '' }));
-      return { loaded: true, faces: stored };
-    }
-
-    if (viewerFaceFetchPromiseRef.current[sid]) {
-      return viewerFaceFetchPromiseRef.current[sid];
-    }
-
-    const task = (async () => {
-      try {
-        const payload = await getPhotoFaces(sid, { projectId: projectId || undefined });
-        const fetched = normalizeFaceDetections(payload);
-        setViewerFaceMap((prev) => ({ ...(prev || {}), [sid]: fetched }));
-        setViewerFaceErrorMap((prev) => ({ ...(prev || {}), [sid]: '' }));
-        return { loaded: true, faces: fetched };
-      } catch (e) {
-        if (!silent) {
-          setViewerFaceErrorMap((prev) => ({ ...(prev || {}), [sid]: '人脸未识别完成，请稍后重试' }));
-        }
-        return { loaded: false, faces: [] };
-      } finally {
-        if (viewerFaceFetchPromiseRef.current[sid]) {
-          delete viewerFaceFetchPromiseRef.current[sid];
-        }
-      }
-    })();
-
-    viewerFaceFetchPromiseRef.current[sid] = task;
-    return task;
-  }, [viewerFaceMap, getStoredFacesByPhotoId, projectId]);
+    if (Array.isArray(viewerFaceMap[sid])) return viewerFaceMap[sid];
+    const faces = await faceRead.read(sid, signal, getStoredFacesByPhotoId);
+    if (signal?.aborted) throw signal.reason;
+    setViewerFaceMap(previous => previous[sid] === faces ? previous : {...previous, [sid]:faces});
+    setViewerFaceErrorMap(previous => previous[sid] ? {...previous, [sid]:''} : previous);
+    return faces;
+  }, [viewerFaceMap, getStoredFacesByPhotoId, faceRead]);
 
   React.useEffect(() => {
-    if (!viewerToneVisible || !currentViewerPhotoId) return undefined;
-    const sid = String(currentViewerPhotoId);
-    if (Array.isArray(viewerFaceMap[sid])) {setViewerToneFacesLoading(false);return undefined;}
-    const stored = getStoredFacesByPhotoId(sid);
-    if (stored) {
-      setViewerFaceMap((previous) => ({ ...previous, [sid]: stored }));
+    if (!viewerToneVisible || !currentViewerPhotoId || Array.isArray(viewerFaceMap[currentViewerPhotoId])) {
       setViewerToneFacesLoading(false);
-      return undefined;
+      return;
     }
-    let active = true;
     const controller = new AbortController();
-    const timer = window.setTimeout(() => controller.abort(), 2000);
+    const timer = window.setTimeout(() => { controller.abort(); setViewerToneFacesLoading(false); }, 2000);
     setViewerToneFacesLoading(true);
-    // Read existing detections only. Missing/unavailable faces fall back to global
-    // metering; opening the tone editor must never start an inference job.
-    getPhotoFaces(sid, { projectId, signal: controller.signal }).then((payload) => {
-      if (!active) return;
-      const faces = normalizeFaceDetections(payload);
-      if (faces.length) setViewerToneAnalyzing(true);
-      setViewerFaceMap((previous) => ({ ...previous, [sid]: faces }));
+    ensureViewerFacesCached(currentViewerPhotoId, controller.signal).then(faces => {
+      if (!controller.signal.aborted && faces.length) setViewerToneAnalyzing(true);
     }).catch(() => {}).finally(() => {
       window.clearTimeout(timer);
-      if (active) setViewerToneFacesLoading(false);
+      if (!controller.signal.aborted) setViewerToneFacesLoading(false);
     });
-    return () => {active = false;window.clearTimeout(timer);controller.abort();};
-  }, [viewerToneVisible, currentViewerPhotoId, projectId, getStoredFacesByPhotoId, viewerFaceMap]);
+    return () => { window.clearTimeout(timer); controller.abort(); };
+  }, [viewerToneVisible, currentViewerPhotoId, viewerFaceMap, ensureViewerFacesCached]);
 
   const handleDetectViewerFaces = React.useCallback(async () => {
     const meta = photoMetas?.[viewerIndex] || null;
-    const photoId = getMetaPhotoId(meta);
+    const photoId = getPhotoRecordId(meta);
     if (!photoId) {
       Toast.warning('当前照片缺少ID，无法显示人脸框');
       return;
@@ -4566,30 +3341,32 @@ function ProjectDetailInner({
       return;
     }
 
-    const { loaded, faces } = await ensureViewerFacesCached(photoId);
-    if (!loaded) {
-      Toast.warning('人脸未识别完成，请稍后重试');
+    const signal = activeFaceRead.current?.signal;
+    if (!signal) return;
+    let faces;
+    try {
+      faces = await ensureViewerFacesCached(photoId, signal);
+    } catch (error) {
+      if (!signal.aborted && error?.name !== 'AbortError') Toast.warning(faceReadMessage(error));
       return;
     }
+    if (signal.aborted) return;
     if (!faces.length) {
       Toast.info('未检测到人脸');
       return;
     }
     setViewerFaceOverlayVisible(true);
-  }, [photoMetas, viewerIndex, getMetaPhotoId, viewerFaceMap, ensureViewerFacesCached]);
+  }, [photoMetas, viewerIndex, viewerFaceMap, ensureViewerFacesCached]);
 
   React.useEffect(() => {
     if (!viewerVisible || !viewerFaceOverlayVisible) return;
     if (!currentViewerPhotoId) return;
     if (Array.isArray(viewerFaceMap[currentViewerPhotoId])) return;
-    let active = true;
-    (async () => {
-      const { loaded } = await ensureViewerFacesCached(currentViewerPhotoId, { silent: true });
-      if (!loaded && active) {
-        setViewerFaceErrorMap((prev) => ({ ...(prev || {}), [currentViewerPhotoId]: '人脸未识别完成，请稍后重试' }));
-      }
-    })();
-    return () => {active = false;};
+    const controller = new AbortController();
+    ensureViewerFacesCached(currentViewerPhotoId, controller.signal).catch(error => {
+      if (!controller.signal.aborted && error?.name !== 'AbortError') setViewerFaceErrorMap(previous => ({...previous, [currentViewerPhotoId]:faceReadMessage(error)}));
+    });
+    return () => controller.abort();
   }, [viewerVisible, viewerFaceOverlayVisible, currentViewerPhotoId, viewerFaceMap, ensureViewerFacesCached]);
 
   React.useEffect(() => {
@@ -4604,77 +3381,56 @@ function ProjectDetailInner({
 
   const viewerCount = images.length || 0;
   const activeViewerSeq = viewerSeq || (onlyOwnUploads ? mediaFilteredIndexes : null);
-  const normalizeViewerIndex = React.useCallback((idx) => {
-    if (!viewerCount) return 0;
-    return (idx + viewerCount) % viewerCount;
-  }, [viewerCount]);
-  const prevViewerIndex = normalizeViewerIndex(viewerIndex - 1);
-  const nextViewerIndex = normalizeViewerIndex(viewerIndex + 1);
-  const viewerTrackStyle = React.useMemo(() => {
-    if (!viewerCount) return { width: '100%', transform: 'translate3d(0, 0, 0)' };
-    return {
-      width: `${viewerCount * 100}%`,
-      transform: `translate3d(-${viewerIndex * 100 / viewerCount}%, 0, 0)`
-    };
-  }, [viewerCount, viewerIndex]);
-  const viewerSlideStyle = React.useMemo(() =>
-  viewerCount ? { width: `${100 / viewerCount}%` } : { width: '100%' },
-  [viewerCount]);
+  const sequenceLength = activeViewerSeq ? activeViewerSeq.length : viewerCount;
+  const sequencePosition = activeViewerSeq ? activeViewerSeq.indexOf(viewerIndex) : viewerIndex;
+  const neighborIndex = direction => {
+    if (sequencePosition < 0 || sequenceLength <= 1) return viewerIndex;
+    const position = (sequencePosition + direction + sequenceLength) % sequenceLength;
+    return activeViewerSeq ? activeViewerSeq[position] : position;
+  };
+  const prevViewerIndex = neighborIndex(-1);
+  const nextViewerIndex = neighborIndex(1);
+  const viewerMediaSrc = viewerVisible ? getViewerTargetSrc(viewerIndex, viewerShowOriginal) : '';
+  const viewerAdjustments = viewerToneVisible ? viewerToneDraft : currentViewerAdjustment;
 
   React.useEffect(() => {
-    if (!viewerVisible || !viewerCount || viewerIndex < 0) return undefined;
-    // 视频 slide 的目标是视频文件，new Image() 预加载只会白拉字节，跳过
-    const srcForPreload = (idx, showOriginal) =>
-    isVideoMeta(photoMetas?.[idx]) ? '' : getViewerTargetSrc(idx, showOriginal);
+    if (!viewerVisible) return;
+    // The current media is already mounted. Warm only the photos reachable by the next or previous action.
+    const urls = new Set();
+    for (const idx of [prevViewerIndex, nextViewerIndex]) {
+      if (idx !== viewerIndex && !isVideoMeta(photoMetas?.[idx])) urls.add(getViewerTargetSrc(idx, false));
+    }
+    for (const src of urls) {
+      if (!src || src === viewerMediaSrc) continue;
+      const image = new Image();
+      image.src = src;
+      image.decode?.().catch(() => {});
+    }
+  }, [viewerVisible, viewerIndex, viewerMediaSrc, prevViewerIndex, nextViewerIndex, getViewerTargetSrc, photoMetas]);
 
-    const currentThumb = srcForPreload(viewerIndex, false);
-    const prevThumb = srcForPreload(prevViewerIndex, false);
-    const nextThumb = srcForPreload(nextViewerIndex, false);
-    const currentOriginal = viewerShowOriginal ? srcForPreload(viewerIndex, true) : '';
-    const candidates = [currentThumb, prevThumb, nextThumb, currentOriginal].filter(Boolean);
-    const preloads = [];
-    candidates.forEach((src) => {
-      const img = new Image();
-      img.src = src;
-      if (!img.complete) {
-        if (typeof img.decode === 'function') {
-          img.decode().catch(() => {/* ignore */});
-        }
-      }
-      preloads.push(img);
-    });
+  React.useLayoutEffect(() => {
+    const video = viewerVideoRef.current;
     return () => {
-      preloads.forEach((img) => {
-        img.onload = null;
-        img.onerror = null;
-      });
+      video?.pause();
+      if (pendingVideoSeek.current?.video === video) pendingVideoSeek.current = null;
     };
-  }, [viewerVisible, viewerCount, viewerIndex, prevViewerIndex, nextViewerIndex, getViewerTargetSrc, viewerShowOriginal, photoMetas]);
+  }, [viewerVisible, viewerIndex, viewerMediaSrc]);
 
   const navigateViewer = React.useCallback((step) => {
-    if (!viewerVisible || viewerCount <= 1) return;
+    if (!viewerVisible || sequenceLength <= 1) return;
     setViewerEnableOpenZoom(false);
     const direction = step > 0 ? 1 : -1;
-    // 限定序列(拍照找我结果)时只在序列内环绕切换；否则整册顺序
-    let nextIndex;
-    if (activeViewerSeq) {
-      if (activeViewerSeq.length <= 1) return;
-      const pos = activeViewerSeq.indexOf(viewerIndex);
-      if (pos < 0) return;
-      nextIndex = activeViewerSeq[(pos + direction + activeViewerSeq.length) % activeViewerSeq.length];
-    } else {
-      nextIndex = normalizeViewerIndex(viewerIndex + direction);
-    }
+    const nextIndex = direction > 0 ? nextViewerIndex : prevViewerIndex;
     if (nextIndex === viewerIndex) return;
-    const photoId = getMetaPhotoId(photoMetas[nextIndex]);
+    const photoId = getPhotoRecordId(photoMetas[nextIndex]);
     if (photoId && !openMediaRoute(photoId)) return;
     setViewerDirection(direction);
     setViewerIndex(nextIndex);
-  }, [viewerVisible, viewerCount, normalizeViewerIndex, viewerIndex, activeViewerSeq, photoMetas, getMetaPhotoId]);
+  }, [viewerVisible, sequenceLength, viewerIndex, prevViewerIndex, nextViewerIndex, photoMetas]);
 
   const openViewerAt = React.useCallback((index, immediateSrc = '') => {
     if (index < 0) return;
-    const photoId = getMetaPhotoId(photoMetas[index]);
+    const photoId = getPhotoRecordId(photoMetas[index]);
     if (photoId && !openMediaRoute(photoId)) return;
     const warmSrc = immediateSrc || getViewerTargetSrc(index, false);
     setViewerEnableOpenZoom(true);
@@ -4686,23 +3442,17 @@ function ProjectDetailInner({
     setViewerShowOriginal(false);
     setViewerVisible(true);
     setViewerSeq(null); // 普通打开走整册顺序；找我等场景在调用后另行设序列
-  }, [getViewerTargetSrc, getMetaPhotoId, photoMetas]);
+  }, [getViewerTargetSrc, photoMetas]);
 
   // 拍照找我：命中照片 → 打开查看器,且翻页限定在命中集合内(按相似度顺序)
   const [findMeOpen, setFindMeOpen] = React.useState(false);
   const handleFindMePick = React.useCallback((m, allMatches) => {
-    const indexById = (pid) => (photoMetas || []).findIndex((meta) => {
-      const raw = meta && (meta.id || meta.photoId || meta.photo_id);
-      return raw != null && String(raw) === String(pid);
-    });
-    const idx = indexById(m && m.photoId);
-    if (idx < 0) {Toast.info('这张照片当前不在画廊列表里（可能被筛选条件过滤）');return;}
-    const seq = (Array.isArray(allMatches) ? allMatches : []).
-    map((x) => indexById(x.photoId)).
-    filter((i) => i >= 0);
+    const indexes = new Map(photoMetas.map((photo, index) => [getPhotoRecordId(photo), index]));
+    const idx = indexes.get(String(m.photoId));
+    if (idx == null) { Toast.info('这张照片当前不在画廊列表里（可能被筛选条件过滤）'); return; }
     setFindMeOpen(false);
-    openViewerAt(idx); // 内部清序列
-    if (seq.length > 1) setViewerSeq(seq); // 同一批 setState,序列最终生效
+    openViewerAt(idx);
+    setViewerSeq(allMatches.map(match => indexes.get(String(match.photoId))).filter(index => index != null));
   }, [photoMetas, openViewerAt]);
 
   const lastAutoOpenedPhotoKeyRef = React.useRef('');
@@ -4721,13 +3471,13 @@ function ProjectDetailInner({
     if (lastAutoOpenedPhotoKeyRef.current === key) return;
     const idx = findProjectPreviewIndex(photoMetas, { photoId: routePhotoId, src: initialOpenPhotoSrc }, resolveAssetUrl);
     if (idx < 0) return;
-    const targetPhotoId = getMetaPhotoId(photoMetas[idx]);
+    const targetPhotoId = getPhotoRecordId(photoMetas[idx]);
     lastAutoOpenedPhotoKeyRef.current = key;
     if (!viewerVisible || viewerIndex !== idx) openViewerAt(idx, getViewerTargetSrc(idx, false));
     if (typeof onInitialOpenPhotoHandled === 'function') {
       onInitialOpenPhotoHandled(targetPhotoId);
     }
-  }, [routePhotoId, initialOpenPhotoSrc, loading, photoMetas, projectId, getMetaPhotoId, openViewerAt, getViewerTargetSrc, onInitialOpenPhotoHandled, viewerVisible, viewerIndex]);
+  }, [routePhotoId, initialOpenPhotoSrc, loading, photoMetas, projectId, openViewerAt, getViewerTargetSrc, onInitialOpenPhotoHandled, viewerVisible, viewerIndex]);
 
   const closeViewer = React.useCallback(() => {
     if (new URLSearchParams(window.location.search).has('photoId')) {
@@ -4738,24 +3488,7 @@ function ProjectDetailInner({
     setViewerEnableOpenZoom(false);
     setViewerShowOriginal(false);
   }, []);
-  useMediaViewerDialog(viewerVisible, closeViewer);
-
-  // viewer keyboard navigation
-  React.useEffect(() => {
-    if (!viewerVisible) return undefined;
-    const onKey = (e) => {
-      if (e.target instanceof Element && e.target.closest('input, textarea, select, [contenteditable="true"], video')) return;
-      if (e.key === 'ArrowRight') {
-        navigateViewer(1);
-      } else if (e.key === 'ArrowLeft') {
-        navigateViewer(-1);
-      } else if (e.key === 'Escape') {
-        closeViewer();
-      }
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [viewerVisible, closeViewer, navigateViewer]);
+  const { dialogRef, closeButtonRef } = useMediaViewerDialog(viewerVisible, closeViewer, navigateViewer);
 
   const handleViewerPointerDown = React.useCallback((e) => {
     if (viewerToneVisible) return;
@@ -4798,19 +3531,27 @@ function ProjectDetailInner({
 
   // ========== Photo Editing Handlers ==========
   const viewerSavedDescription = photoDescMap[currentViewerPhotoId] ?? currentViewerMeta?.description ?? '';
-  const viewerSavedTagsKey = JSON.stringify(photoTagsMap[currentViewerPhotoId] ?? safeParseTags(currentViewerMeta?.tags) ?? []);
+  const viewerSavedTags = photoTagsMap[currentViewerPhotoId] ?? extractPhotoSemantic(currentViewerMeta).tags;
+  const viewerEditDescription = draftDescription ?? viewerSavedDescription;
+  const viewerEditTags = draftTags ?? viewerSavedTags;
+  const viewerDraftTags = appendTagDraft(viewerEditTags, viewerEditTagInput);
+  const descriptionChanged = viewerEditDescription !== viewerSavedDescription;
+  const tagsChanged = JSON.stringify(viewerDraftTags) !== JSON.stringify(viewerSavedTags);
+  const viewerEditDirty = descriptionChanged || tagsChanged;
   const resetViewerPhotoEdit = React.useCallback(() => {
-    setViewerEditTags(JSON.parse(viewerSavedTagsKey));
-    setViewerEditDescription(viewerSavedDescription);
+    setDraftDescription(null);
+    setDraftTags(null);
     setViewerEditTagInput('');
     setViewerEditError('');
-  }, [viewerSavedDescription, viewerSavedTagsKey]);
-  React.useEffect(() => {
-    viewerEditPhotoRef.current = viewerVisible ? currentViewerPhotoId : null;
+  }, []);
+  React.useLayoutEffect(() => {
     resetViewerPhotoEdit();
+    setViewerEditSaving(false);
+    return () => {
+      viewerEditRequest.current?.abort();
+      viewerEditRequest.current = null;
+    };
   }, [viewerVisible, currentViewerPhotoId, resetViewerPhotoEdit]);
-  const viewerDraftTags = Array.from(new Set([...viewerEditTags, viewerEditTagInput.trim()].filter(Boolean)));
-  const viewerEditDirty = viewerEditDescription !== viewerSavedDescription || JSON.stringify(viewerDraftTags) !== viewerSavedTagsKey;
   React.useEffect(() => {
     if (!viewerVisible || !(viewerEditDirty || viewerToneVisible && toneDirty || viewerToneSaving || viewerEditSaving)) return undefined;
     const unblock = getNavigation().block((next) => {
@@ -4825,42 +3566,48 @@ function ProjectDetailInner({
   }, [viewerVisible, viewerEditDirty, viewerToneVisible, toneDirty, viewerToneSaving, viewerEditSaving, route.url]);
 
 
-  const saveViewerPhotoEdit = React.useCallback(async () => {
-    if (viewerEditSaving) return;
-    const idx = viewerIndex;
-    const meta = photoMetas && photoMetas[idx] || {};
-    if (!canEditItem(meta)) return Toast.warning('没有修改这张照片或视频的权限');
-    const photoId = meta.id;
-    if (!photoId) return Toast.warning('无法获取照片 ID');
-    const timeout = setTimeout(() => { viewerEditPhotoRef.current = null; }, 20000);
+  const applyPhotoMetadata = React.useCallback((photoId, data) => {
+    const tags = readPhotoTags(data.tags);
+    const description = data.description ?? '';
+    setPhotoTagsMap(previous => ({ ...previous, [photoId]: tags.filter(tag => !AI_QUALITY_TAGS.includes(tag)) }));
+    setPhotoDescMap(previous => ({ ...previous, [photoId]: description }));
+    setPhotoMetas(previous => previous.map(item => getPhotoRecordId(item) === photoId
+      ? { ...item, tags, description, descriptionSource: data.descriptionSource, tagsSource: data.tagsSource } : item));
+  }, []);
+  const saveViewerPhotoEdit = async () => {
+    if (viewerEditRequest.current || !viewerEditDirty) return;
+    if (!canEditItem(currentViewerMeta)) return Toast.warning('没有修改这张照片或视频的权限');
+    if (!currentViewerPhotoId) return Toast.warning('无法获取照片 ID');
+    const payload = {};
+    if (descriptionChanged) payload.description = viewerEditDescription;
+    if (tagsChanged) {
+      const qualityTags = readPhotoTags(currentViewerMeta?.tags).filter(tag => AI_QUALITY_TAGS.includes(tag));
+      payload.tags = [...new Set([...viewerDraftTags, ...qualityTags])];
+    }
+    const controller = new AbortController();
+    viewerEditRequest.current = controller;
+    const timeout = setTimeout(() => controller.abort(), 20000);
     setViewerEditSaving(true);
     setViewerEditError('');
     try {
-      const token = getToken();
-      if (!token) {
-        throw new Error('登录已失效，请重新登录后保存');
-      }
-      const payload = { tags: Array.from(new Set([...viewerEditTags, viewerEditTagInput.trim()].filter(Boolean))), description: viewerEditDescription || '' };
-      const res = await updatePhotoMeta(photoId, payload);
-      if (res.status === 401 || res.status === 403) {
-        throw new Error(res.status === 401 ? '登录已失效，请重新登录后保存' : '没有修改这张照片或视频的权限');
-      }
-      if (!res.ok) {
-        throw new Error('保存失败，请稍后重试');
-      }
-      const data = res.data || {};
-      const updatedTags = safeParseTags(data.tags);
-      setPhotoTagsMap((prev) => ({ ...prev, [photoId]: updatedTags }));
-      setPhotoDescMap((prev) => ({ ...prev, [photoId]: data.description || '' }));
-      setPhotoMetas((prev) => prev.map((item) => String(item.id) === String(photoId) ? { ...item, tags: updatedTags, description: data.description || '' } : item));
+      const data = await updatePhoto(currentViewerPhotoId, payload, { signal: controller.signal });
+      if (viewerEditRequest.current !== controller) return;
+      applyPhotoMetadata(currentViewerPhotoId, data);
+      resetViewerPhotoEdit();
       Toast.success('已保存信息');
-    } catch (err) {
-      if (viewerEditPhotoRef.current === String(photoId)) setViewerEditError(err.name === 'AbortError' ? '保存超时，请重试' : err.message || '保存失败，请重试');
+    } catch (error) {
+      if (viewerEditRequest.current !== controller) return;
+      const message = controller.signal.aborted ? '保存超时，请重试'
+        : error.status === 403 ? '没有修改这张照片或视频的权限' : error.message || '保存失败，请重试';
+      setViewerEditError(message);
     } finally {
       clearTimeout(timeout);
-      setViewerEditSaving(false);
+      if (viewerEditRequest.current === controller) {
+        viewerEditRequest.current = null;
+        setViewerEditSaving(false);
+      }
     }
-  }, [viewerIndex, viewerEditTags, viewerEditTagInput, viewerEditDescription, viewerEditSaving, photoMetas, canEditItem]);
+  };
 
   // Revalidate membership on reopen; the server reuses grouping by data revision.
   const loadSimGroups = React.useCallback(async () => {
@@ -4908,7 +3655,6 @@ function ProjectDetailInner({
     setSimModalVisible(false);
     setSimDeleteMode(false);
     setSimSelectedMap({});
-    setSimSelectedCount(0);
   }, []);
 
   const toggleSimSelect = React.useCallback((id) => {
@@ -4916,8 +3662,6 @@ function ProjectDetailInner({
     setSimSelectedMap((prev) => {
       const next = Object.assign({}, prev || {});
       if (next[id]) delete next[id];else next[id] = true;
-      const count = Object.keys(next).length;
-      setSimSelectedCount(count);
       return next;
     });
   }, [canDeleteItem, simPhotos]);
@@ -4947,7 +3691,6 @@ function ProjectDetailInner({
       setSimSelectedMap((prev) => {
         const next = Object.assign({}, prev || {});
         removed.forEach((id) => delete next[id]);
-        setSimSelectedCount(Object.keys(next).length);
         return next;
       });
       return true;
@@ -4965,7 +3708,7 @@ function ProjectDetailInner({
       Toast.warning('删除功能已禁用');
       return;
     }
-    const ids = Object.keys(simSelectedMap || {}).filter(Boolean);
+    const ids = simSelectedIds;
     if (!ids.length) return Toast.warning('请先选择要删除的照片');
     Modal.confirm({
       title: '确认删除所选照片',
@@ -4977,7 +3720,7 @@ function ProjectDetailInner({
         if (ok) setSimDeleteMode(false);
       }
     });
-  }, [simSelectedMap, performSimDelete, DISABLE_DELETE_FEATURE]);
+  }, [simSelectedIds, performSimDelete, DISABLE_DELETE_FEATURE]);
 
   // 单张直删（缩略图角标垃圾桶）
   const confirmSimDeleteOne = React.useCallback((id, titleText) => {
@@ -4994,32 +3737,13 @@ function ProjectDetailInner({
     });
   }, [performSimDelete, DISABLE_DELETE_FEATURE]);
 
-  // 相似组辅助选择：AI 三档标签（tags 优先，缺失时按分数阈值回退，与服务端映射一致）
-  const getSimAiLabel = React.useCallback((p) => {
-    if (!p) return null;
-    let tags = p.tags;
-    if (typeof tags === 'string') {try {tags = JSON.parse(tags);} catch (e) {tags = [];}}
-    if (Array.isArray(tags)) {
-      if (tags.includes('AI rejected')) return 'rejected';
-      if (tags.includes('AI recommended')) return 'recommended';
-      if (tags.includes('AI medium')) return 'medium';
-    }
-    const s = getPhotoAiScore(p);
-    if (s === null) return null;
-    if (s >= 75) return 'recommended';
-    if (s <= 40) return 'rejected';
-    return 'medium';
-  }, []);
-
-  // 仅留最佳：选中组内除最高分外的全部照片
-  const selectSimGroupExceptBest = React.useCallback((group, bestId) => {
-    setSimSelectedMap((prev) => {
-      const next = Object.assign({}, prev || {});
-      (group || []).map((id) => String(id)).forEach((id) => {
-        if (id === bestId) delete next[id];else
-        if (canDeleteItem(simPhotos[id])) next[id] = true;
-      });
-      setSimSelectedCount(Object.keys(next).length);
+  const selectLowerScoredPhotos = React.useCallback((group, lowerIds) => {
+    setSimSelectedMap((previous) => {
+      const next = { ...previous };
+      for (const id of group) {
+        if (lowerIds.has(String(id)) && canDeleteItem(simPhotos[id])) next[id] = true;
+        else delete next[id];
+      }
       return next;
     });
   }, [canDeleteItem, simPhotos]);
@@ -5028,9 +3752,7 @@ function ProjectDetailInner({
   // 打开确认层后自动定位这张照片所在的连拍相似组；关层不打断后台任务
   const isGroupPhotoMeta = React.useCallback((meta) => {
     if (!meta) return false;
-    let tags = meta.tags;
-    if (typeof tags === 'string') {try {tags = JSON.parse(tags);} catch (e) {tags = [];}}
-    if (Array.isArray(tags) && tags.some((t) => String(t).includes('合影'))) return true;
+    if (readPhotoTags(meta.tags).some(tag => tag.includes('合影'))) return true;
     return String(meta.description || meta.desc || '').includes('合影');
   }, []);
 
@@ -5115,70 +3837,22 @@ function ProjectDetailInner({
       const allSelected = ids.length > 0 && ids.every((id) => next[id]);
       if (allSelected) ids.forEach((id) => delete next[id]);else
       ids.forEach((id) => {next[id] = true;});
-      setSimSelectedCount(Object.keys(next).length);
       return next;
     });
   }, [canDeleteItem, simPhotos]);
 
-  // 鎺ㄨ崘鏍囪锛氭坊鍔?鎺ㄨ崘"鏍囩
-  const addRecommendationTag = React.useCallback(async () => {
-    if (viewerIndex < 0 || !photoMetas || !photoMetas[viewerIndex]) return;
-
-    const currentMeta = photoMetas[viewerIndex];
-    if (!canEditItem(currentMeta)) return Toast.warning('没有修改这张照片的权限');
-    const photoId = getPhotoRecordId(currentMeta);
-    if (!photoId) {
-      Toast.warning('无法获取照片 ID');
-      return;
-    }
-
-    // 检查是否已有“推荐”标签
-    const currentTags = photoTagsMap[photoId] || [];
-    if (currentTags.includes('推荐')) {
-      Toast.warning('该照片已有“推荐”标签');
-      return;
-    }
-
+  const addRecommendationTag = async () => {
+    if (!canEditItem(currentViewerMeta)) return Toast.warning('没有修改这张照片的权限');
+    if (!currentViewerPhotoId) return Toast.warning('无法获取照片 ID');
+    if (viewerSavedTags.includes('推荐')) return Toast.info('该照片已有“推荐”标签');
     try {
-      const token = getToken();
-      if (!token) {
-        Toast.error('未登录，请先登录');
-        return;
-      }
-
-      // 添加“推荐”标签到现有标签
-      const newTags = [...currentTags, '推荐'];
-
-      const url = `${BASE_URL || ''}/api/photos/${photoId}`;
-      const res = await fetch(url, {
-        method: 'PATCH',
-        headers: {
-          'Content-Type': 'application/json',
-          'Authorization': `Bearer ${token}`
-        },
-        body: JSON.stringify({ tags: newTags })
-      });
-
-      if (res.status === 401 || res.status === 403) {
-        Toast.error('权限不足，仅管理员可操作');
-        return;
-      }
-
-      if (!res.ok) {
-        const errText = await res.text();
-        Toast.error(`操作失败: ${errText}`);
-        return;
-      }
-
-      const data = await res.json();
-      const updatedTags = safeParseTags(data.tags);
-      setPhotoTagsMap((prev) => ({ ...prev, [photoId]: updatedTags }));
+      const data = await updatePhoto(currentViewerPhotoId, { recommend: true });
+      applyPhotoMetadata(currentViewerPhotoId, data);
       Toast.success('已添加推荐标签');
-    } catch (err) {
-      console.error('add recommendation failed:', err);
-      Toast.error(`操作失败: ${err.message}`);
+    } catch (error) {
+      Toast.error(error.message || '添加推荐标签失败，请重试');
     }
-  }, [viewerIndex, photoMetas, photoTagsMap, canEditItem]);
+  };
 
   const masonryBuckets = React.useMemo(() => {
     const cols = Math.max(1, masonryColumns);
@@ -5196,102 +3870,51 @@ function ProjectDetailInner({
     return buckets.map((b) => b.items);
   }, [visiblePhotoItems, imageRatios, masonryColumns]);
 
-  const getRippleStyle = React.useCallback((index) => {
-    void index;
-    return undefined;
-  }, []);
-
-  const buildTransferItem = React.useCallback((index) => {
-    const meta = photoMetas && photoMetas[index] || {};
-    const pid = meta.id || meta.photoId || meta.photo_id || null;
-    const url = meta.originalSrc || meta.url || images[index] || '';
-    const thumbSrc = meta.thumbSrc || images[index] || url;
-    const description = photoDescMap[pid] || meta.description || '';
-    const tags = Array.isArray(photoTagsMap[pid]) ? photoTagsMap[pid] : safeParseTags(meta.tags);
-    const cachedFaces = pid ? viewerFaceMap && viewerFaceMap[String(pid)] : null;
-    const faceNames = extractFaceNamesFromMeta(meta, cachedFaces);
+  const buildTransferItem = React.useCallback(index => {
+    const meta = photoMetas[index];
+    if (!meta || meta.uploadPlaceholder) return null;
+    const id = getPhotoRecordId(meta);
+    const url = meta.originalSrc || meta.url || meta.thumbSrc || images[index];
+    if (!url) return null;
+    const { description, tags } = getPhotoSemanticState(meta);
     return {
-      id: pid || url,
-      url,
-      thumbSrc,
-      description,
-      tags: Array.isArray(tags) ? tags : [],
-      projectTitle: title || '',
+      id: id || url, url, thumbSrc: meta.thumbSrc || images[index] || url,
+      description, tags, mediaType: getMediaTypeFromItem(meta),
+      projectId: meta.projectId || meta.project_id || projectId || resolvedProject?.id || null,
+      projectTitle: title, eventDate: meta.eventDate || resolvedProject?.eventDate || null,
       photographerId: meta.photographerId || meta.photographer_id || null,
       photographerName: meta.photographerName || meta.photographer_name || '',
-      faceNames,
-      personNames: faceNames,
-      faces: Array.isArray(cachedFaces) ? cachedFaces : Array.isArray(meta.faces) ? meta.faces : []
+      faceNames: extractFaceNames(meta, viewerFaceMap[id]),
     };
-  }, [photoMetas, images, photoDescMap, photoTagsMap, title, viewerFaceMap]);
+  }, [photoMetas, images, getPhotoSemanticState, projectId, resolvedProject, title, viewerFaceMap]);
 
-  const getDragSelectionIndexes = React.useCallback((index) => {
-    const key = String(index);
-    const isDraggedPhotoSelected = !!(selectedMap && selectedMap[key]);
-    if (!isDraggedPhotoSelected) return [index];
-    return Object.keys(selectedMap || {}).
-    map((k) => Number(k)).
-    filter((i) => Number.isInteger(i) && i >= 0 && i < images.length && !!selectedMap[String(i)]).
-    sort((a, b) => a - b);
-  }, [selectedMap, images.length]);
+  React.useEffect(() => {
+    if (!stationSelectionRef) return;
+    stationSelectionRef.current = () => selectedIndexes.map(buildTransferItem).filter(Boolean);
+    return () => { stationSelectionRef.current = null; };
+  }, [stationSelectionRef, selectedIndexes, buildTransferItem]);
+
+  const getDragSelectionIndexes = React.useCallback(index =>
+    selectedMap[index] ? selectedIndexes : [index], [selectedMap, selectedIndexes]);
 
   const handlePhotoDragStart = React.useCallback((e, index) => {
     setPhotoDragActive(true);
     try {
       const dragIndexes = getDragSelectionIndexes(index);
-      const items = dragIndexes.map((i) => buildTransferItem(i)).filter((it) => !!it && !!it.url);
-      const payload = items.length <= 1 ? items[0] || buildTransferItem(index) : items;
-      const lead = Array.isArray(payload) ? payload[0] : payload;
-      const count = Array.isArray(payload) ? payload.length : 1;
-
-      e.dataTransfer.effectAllowed = 'copy';
-      e.dataTransfer.setData(PHOTO_DRAG_TYPE, JSON.stringify(payload));
-      e.dataTransfer.setData('application/json', JSON.stringify(payload));
-      e.dataTransfer.setData('text/plain', Array.isArray(payload) ? payload.map((it) => it.url || '').filter(Boolean).join('\n') : payload.url || '');
-
-      // Create a "real photo card" drag preview.
+      const items = dragIndexes.map(buildTransferItem).filter(Boolean);
+      if (!items.length) { setPhotoDragActive(false); e.preventDefault(); return; }
+      writeDraggedPhotos(e.dataTransfer, items);
       const preview = document.createElement('div');
-      preview.style.width = '180px';
-      preview.style.height = '120px';
-      preview.style.borderRadius = '8px';
-      preview.style.overflow = 'hidden';
-      preview.style.boxShadow = '0 10px 24px rgba(0,0,0,0.28)';
-      preview.style.background = '#fff';
-      preview.style.position = 'fixed';
-      preview.style.left = '-9999px';
-      preview.style.top = '-9999px';
-      preview.style.pointerEvents = 'none';
-      preview.style.position = 'relative';
-
+      preview.className = 'detail-photo-drag-preview';
       const img = document.createElement('img');
-      img.src = lead.thumbSrc || lead.url || '';
-      img.style.width = '100%';
-      img.style.height = '100%';
-      img.style.objectFit = 'cover';
+      img.src = items[0].thumbSrc || items[0].url || '';
       img.draggable = false;
       preview.appendChild(img);
-
-      if (count > 1) {
-        const badge = document.createElement('div');
-        badge.textContent = `${count}`;
-        badge.style.position = 'absolute';
-        badge.style.right = '8px';
-        badge.style.bottom = '8px';
-        badge.style.minWidth = '28px';
-        badge.style.height = '28px';
-        badge.style.padding = '0 8px';
-        badge.style.borderRadius = '14px';
-        badge.style.display = 'flex';
-        badge.style.alignItems = 'center';
-        badge.style.justifyContent = 'center';
-        badge.style.background = 'rgba(15, 23, 42, 0.9)';
-        badge.style.color = '#fff';
-        badge.style.fontSize = '12px';
-        badge.style.fontWeight = '700';
-        badge.style.boxShadow = '0 4px 10px rgba(0,0,0,0.3)';
+      if (items.length > 1) {
+        const badge = document.createElement('span');
+        badge.textContent = String(items.length);
         preview.appendChild(badge);
       }
-
       document.body.appendChild(preview);
       dragPreviewRef.current = preview;
       e.dataTransfer.setDragImage(preview, 24, 20);
@@ -5323,6 +3946,7 @@ function ProjectDetailInner({
 
       // ignore
     }}, []);
+  const galleryCaptionId = React.useId();
   const renderPhotoItem = React.useCallback((src, overallIndex) => {
     const readyKey = `${overallIndex}|${src}`;
     const isReady = !!detailImageReadyMap[readyKey];
@@ -5331,6 +3955,8 @@ function ProjectDetailInner({
     const isVideo = isVideoMeta(meta);
     const videoUploadState = isVideo ? getVideoUploadState(meta) : '';
     const videoUnavailable = videoUploadState === 'processing' || videoUploadState === 'failed';
+    const captionId = `${galleryCaptionId}-${overallIndex}`;
+    const photoName = meta.title || meta.originalFilename || `第 ${overallIndex + 1} 张`;
     const mediaSrc = isVideo ? meta.thumbSrc || meta.thumbUrl || src || meta.originalSrc || meta.url : src;
     const videoPosterSrc = isVideo && isImageUrl(mediaSrc) ? mediaSrc : '';
     const semanticState = isVideo ? { tags: [], description: '', pending: false, failed: false } : getPhotoSemanticState(meta);
@@ -5338,19 +3964,16 @@ function ProjectDetailInner({
     const adjustments = getAdjustmentForPhoto(meta);
     const adjustmentStyle = getPhotoAdjustmentStyle(adjustments);
     const useExactThumbnailTone = !isDefaultPhotoAdjustments(adjustments);
-    const rippleStyle = getRippleStyle(overallIndex) || {};
-    const itemStyle = galleryMode === 'grid' || searchKeywordTrimmed ?
-    { ...rippleStyle, aspectRatio: '1 / 1' } :
-    rippleStyle;
     return (
       <div className={`detail-photo-item${searchKeywordTrimmed ? ' search-result-enter' : ''}${String(getPhotoRecordId(meta) || '') === highlightedPhotoId ? ' is-photo-focused' : ''}`} key={meta.id || overallIndex}
       data-photo-id={getPhotoRecordId(meta) || undefined} tabIndex={-1}
-      style={{ ...itemStyle, '--search-order': overallIndex % 8 }}>
+      style={{ aspectRatio: galleryMode === 'grid' || searchKeywordTrimmed ? '1 / 1' : undefined, '--search-order': overallIndex % 8 }}>
       <div className="detail-photo">
         <div style={{ position: 'relative' }}>
           {isVideo ?
             <button
               type="button"
+              aria-describedby={captionId}
               className={`detail-video-thumb${videoUnavailable ? ' is-unavailable' : ''}${videoUploadState === 'failed' ? ' is-failed' : ''}`}
               draggable={!videoUnavailable}
               onDragStart={(e) => handlePhotoDragStart(e, overallIndex)}
@@ -5403,6 +4026,12 @@ function ProjectDetailInner({
               </span>
             </button> :
 
+            <button type="button" className="detail-photo-open"
+              aria-label={`${deleteMode ? '选择照片' : '打开照片'} ${photoName}`} aria-describedby={captionId}
+              onClick={event => {
+                if (deleteMode) toggleSelect(overallIndex);
+                else openViewerAt(overallIndex, event.currentTarget.querySelector('img[data-original]')?.currentSrc || src);
+              }}>
             <ViewerToneImage
               src={src}
               photoId={getPhotoRecordId(meta)}
@@ -5411,7 +4040,7 @@ function ProjectDetailInner({
               maxSize={720}
               pixelVariant="thumb"
               hiddenImageInteractive
-              alt={`${title}-${overallIndex}`}
+              alt=""
               loading="lazy"
               decoding="async"
               className={`detail-photo-img${isReady ? ' is-ready' : ''}`}
@@ -5438,13 +4067,8 @@ function ProjectDetailInner({
               }}
               onMouseEnter={() => setHoveredPhotoIdx(overallIndex)}
               onMouseLeave={() => setHoveredPhotoIdx(-1)}
-              onClick={(e) => {
-                if (deleteMode) {
-                  toggleSelect(overallIndex);
-                } else if (overallIndex >= 0) {
-                  openViewerAt(overallIndex, e.currentTarget.currentSrc || e.currentTarget.src || images[overallIndex] || '');
-                }
-              }} />
+              />
+            </button>
 
             }
           {(() => {
@@ -5465,8 +4089,10 @@ function ProjectDetailInner({
                 }
               }
               return (
-                <div className="detail-photo-chip-row">
-                <div className="detail-photo-chip" title={photographerLabel}>{photographerLabel}</div>
+                <div id={captionId} className={searchKeywordTrimmed && meta.matchEvidence ? 'detail-photo-chip-row has-search-evidence' : 'detail-photo-chip-row'}>
+                {searchKeywordTrimmed && meta.matchEvidence
+                  ? <SearchMatchEvidence className="detail-photo-chip" evidence={meta.matchEvidence} />
+                  : <div className="detail-photo-chip" title={photographerLabel}>{photographerLabel}</div>}
                 {timelineLabel ?
                   <div className="detail-photo-chip detail-photo-chip--section" title={timelineLabel}>{timelineLabel}</div> :
                   null}
@@ -5533,7 +4159,7 @@ function ProjectDetailInner({
       </div>
     </div>);
 
-  }, [title, handlePhotoDragStart, handlePhotoDragEnd, handleImageLoad, deleteMode, photoMetas, images, hoveredPhotoIdx, photoTagsMap, showAILabels, photoAILabelMap, selectedMap, toggleSelect, project, initialProject, getRippleStyle, openViewerAt, detailImageReadyMap, imageRatios, galleryMode, searchKeywordTrimmed, highlightedPhotoId, getPhotoSemanticState, getAdjustmentForPhoto, uploadTimelineSections]);
+  }, [galleryCaptionId, title, handlePhotoDragStart, handlePhotoDragEnd, handleImageLoad, deleteMode, photoMetas, images, hoveredPhotoIdx, photoTagsMap, showAILabels, photoAILabelMap, selectedMap, toggleSelect, project, initialProject, openViewerAt, detailImageReadyMap, imageRatios, galleryMode, searchKeywordTrimmed, highlightedPhotoId, getPhotoSemanticState, getAdjustmentForPhoto, uploadTimelineSections]);
 
   return (
     <div className="detail-page">
@@ -5557,8 +4183,9 @@ function ProjectDetailInner({
       {detailSearchVisible ?
       <div className="detail-header detail-header--search-only">
           <div className="detail-header-inner">
-            <div className="scoped-search-heading"><strong>当前相册内检索</strong></div>
-            <div className="detail-search-row">
+            <SearchScopeHeading title={searchKeywordTrimmed || '当前相册内检索'}
+              description={searchKeywordTrimmed ? '当前相册内检索' : undefined} />
+            {!onFocusHeaderSearch && <div className="detail-search-row">
               <Input
               className="detail-search-input"
               value={searchKeyword}
@@ -5578,25 +4205,16 @@ function ProjectDetailInner({
               aria-label="收起搜索"
               title="收起搜索" />
             
-            </div>
-            {searchMeta && Array.isArray(searchMeta.chips) && searchMeta.chips.length ?
-          <div className="detail-search-insight" aria-label="智能搜索理解结果">
-                <span className={`detail-search-insight-mode${searchMeta.aiUsed ? ' is-ai' : ''}`}>
-                  <IconSparkleAI />
-                  {searchMeta.visual ? '视觉核验' : searchMeta.aiUsed ? 'AI 解析' : '条件匹配'}
-                </span>
-                <div className="detail-search-insight-chips">
-                  {searchMeta.chips.map((chip) => <span key={chip}>{chip}</span>)}
-                </div>
-              </div> :
-          null}
+            </div>}
+            <SearchCriteria search={searchMeta} />
             <SearchFeedback search={searchMeta} loading={searching}
           phase={searchPhase} found={images.length}
           onRefresh={() => {setSearchPage(1);setSearchRefresh((value) => value + 1);}}
           onRelated={() => {setSearchPage(1);setSearchRelated(true);}} onStrict={() => {setSearchPage(1);setSearchRelated(false);}} />
-            {searchError ?
-          <Text type="danger" className="detail-search-error">{searchError}</Text> :
-          null}
+            <SearchFailure error={searchError} onRetry={() => {
+              if (searchError.scopeChanged) setSearchPage(1);
+              setSearchRefresh(value => value + 1);
+            }} />
           </div>
         </div> :
       null}
@@ -5790,8 +4408,9 @@ function ProjectDetailInner({
             className={`detail-action-tile${detailSearchVisible ? ' is-active' : ''}`}
             theme="borderless"
             onClick={() => {
-              setSearchOpen(true);
               setActionSheetOpen(false);
+              if (onFocusHeaderSearch) onFocusHeaderSearch();
+              else setSearchOpen(true);
             }}
             aria-label="搜索照片">
             
@@ -5825,7 +4444,7 @@ function ProjectDetailInner({
               theme="borderless"
               onClick={() => {
                 setActionSheetOpen(false);
-                openTimelineEdit();
+                setTimelineEditVisible(true);
               }}
               aria-label="编辑时间线环节">
               
@@ -5881,7 +4500,7 @@ function ProjectDetailInner({
       null}
 
       <div
-        className={`detail-gallery ${galleryMode === 'masonry' && !searchKeywordTrimmed ? 'detail-gallery--masonry' : 'detail-gallery--grid'} ${useTimelineGallery ? 'detail-gallery--timeline' : ''} ${isGalleryPreparing ? 'is-preparing' : ''}`}
+        className={`detail-gallery ${searchKeywordTrimmed ? 'detail-gallery--search' : ''} ${galleryMode === 'masonry' && !searchKeywordTrimmed ? 'detail-gallery--masonry' : 'detail-gallery--grid'} ${useTimelineGallery ? 'detail-gallery--timeline' : ''} ${isGalleryPreparing ? 'is-preparing' : ''}`}
         ref={galleryRef}>
         
         {loading &&
@@ -5899,12 +4518,8 @@ function ProjectDetailInner({
         }
 
         {!loading && !error && images.length === 0 && searching ? <SearchSkeleton square /> : null}
-        {!loading && !error && !searching && images.length === 0 &&
-        <div style={{ width: '100%', display: 'flex', justifyContent: 'center', padding: '60px 0' }}>
-            <Empty description={searchKeywordTrimmed ? searchMeta?.visual && !searchMeta.visual.coverageComplete ?
-          '暂未确认符合条件的照片' : '没有匹配的照片' : '该项目暂无图片'} />
-          </div>
-        }
+        {!loading && !error && !searching && !searchError && !images.length &&
+          (searchKeywordTrimmed ? <SearchEmpty search={searchMeta} /> : <Empty description="该项目暂无图片" />)}
 
         {!loading && !error && images.length > 0 && mediaFilteredIndexes.length === 0 &&
         <div style={{ width: '100%', display: 'flex', justifyContent: 'center', padding: '60px 0' }}>
@@ -6135,10 +4750,8 @@ function ProjectDetailInner({
               onTitleChange={setEditTitle}
               description={editDescription}
               onDescriptionChange={setEditDescription}
-              eventDate={editEventDate instanceof Date && !Number.isNaN(editEventDate.getTime()) ?
-              `${editEventDate.getFullYear()}-${String(editEventDate.getMonth() + 1).padStart(2, '0')}-${String(editEventDate.getDate()).padStart(2, '0')}` :
-              ''}
-              onEventDateChange={(value) => setEditEventDate(value ? new Date(`${value}T00:00:00`) : null)}
+              eventDate={editEventDate}
+              onEventDateChange={setEditEventDate}
               tags={editTags}
               onTagsChange={setEditTags}
               showTags={canUpdateProject || canEditTags}
@@ -6152,94 +4765,9 @@ function ProjectDetailInner({
           </div>
         </AlbumFormModal>
 
-        {/* 时间线环节编辑弹窗（操作即时生效） */}
-        <Modal
-          title="编辑时间线"
-          className="detail-edit-modal"
-          visible={timelineEditVisible}
-          onCancel={() => setTimelineEditVisible(false)}
-          footer={
-          <Button type="primary" onClick={() => setTimelineEditVisible(false)}>完成</Button>
-          }
-          width={isMobile ? 'calc(100vw - 16px)' : 560}
-          bodyStyle={{ maxHeight: '62vh', overflowY: 'auto', padding: isMobile ? '12px' : undefined }}>
-          
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-            {uploadTimelineSections.length === 0 ?
-            <Text style={{ color: 'var(--mg-text-2, #888)' }}>还没有环节，先在下方添加一个。</Text> :
-            uploadTimelineSections.map((section, idx) => {
-              const key = String(section.id || '');
-              const edit = sectionRowEdits[key] || { name: section.name || '', sectionTime: section.sectionTime || '' };
-              const dirty = edit.name !== (section.name || '') || (edit.sectionTime || '') !== (section.sectionTime || '');
-              const timeInputValue = sectionTimeToInputValue(edit.sectionTime);
-              const legacyTimeText = edit.sectionTime && !timeInputValue ? edit.sectionTime : '';
-              const isDragOver = dragOverSectionIdx === idx && dragSectionIdx !== null && dragSectionIdx !== idx;
-              return (
-                <div
-                  key={key || section.key}
-                  onDragOver={(e) => {if (dragSectionIdx !== null) {e.preventDefault();setDragOverSectionIdx(idx);}}}
-                  onDrop={(e) => {e.preventDefault();commitSectionDrag(idx);}}
-                  style={{
-                    display: 'flex', gap: 6, alignItems: 'center', flexWrap: isMobile ? 'wrap' : 'nowrap',
-                    borderRadius: 8, padding: '2px 0',
-                    outline: isDragOver ? '2px solid rgba(76,141,255,0.75)' : 'none',
-                    opacity: dragSectionIdx === idx ? 0.5 : 1
-                  }}>
-                  
-                  {!isMobile ?
-                  <span
-                    draggable={!timelineBusy}
-                    onDragStart={(e) => {
-                      setDragSectionIdx(idx);
-                      try {e.dataTransfer.effectAllowed = 'move';e.dataTransfer.setData('text/plain', key);} catch (err) {}
-                    }}
-                    onDragEnd={() => {setDragSectionIdx(null);setDragOverSectionIdx(null);}}
-                    title="拖拽调整顺序"
-                    style={{ cursor: 'grab', userSelect: 'none', padding: '0 4px', color: 'var(--mg-text-2, #999)', fontSize: 16, lineHeight: 1 }}
-                    aria-label={`拖拽移动环节 ${section.name}`}>
-                    ⠿</span> :
-                  null}
-                  <Input
-                    value={edit.name}
-                    onChange={(v) => setSectionRowEdits((prev) => ({ ...prev, [key]: { ...edit, name: v } }))}
-                    placeholder="环节名称"
-                    style={{ flex: 2, minWidth: 110 }} />
-                  
-                  <DateTimePicker
-                    value={timeInputValue}
-                    onChange={(v) => setSectionRowEdits((prev) => ({ ...prev, [key]: { ...edit, sectionTime: inputValueToSectionTime(v) } }))}
-                    clearable
-                    title={legacyTimeText ? `原时间文本：${legacyTimeText}（重新选择后覆盖）` : '环节时间'}
-                    style={{ flex: 1.4, minWidth: 168 }} />
-                  
-                  {isMobile ?
-                  <>
-                      <Button theme="borderless" disabled={timelineBusy || idx === 0} onClick={() => handleMoveSectionOrder(section.id, -1)} title="上移">↑</Button>
-                      <Button theme="borderless" disabled={timelineBusy || idx === uploadTimelineSections.length - 1} onClick={() => handleMoveSectionOrder(section.id, 1)} title="下移">↓</Button>
-                    </> :
-                  null}
-                  <Button type="primary" theme="borderless" disabled={timelineBusy || !dirty} onClick={() => handleSaveSectionRow(section.id)}>保存</Button>
-                  <Button type="danger" theme="borderless" disabled={timelineBusy} onClick={() => handleDeleteSection(section)}>删除</Button>
-                  {legacyTimeText ?
-                  <span style={{ flexBasis: '100%', fontSize: 12, color: 'var(--mg-text-2, #999)' }}>原时间文本：{legacyTimeText}（重新选择后覆盖）</span> :
-                  null}
-                </div>);
-
-            })}
-            <div style={{ borderTop: '1px solid rgba(128,128,128,0.25)', paddingTop: 10, display: 'flex', gap: 6, alignItems: 'center', flexWrap: isMobile ? 'wrap' : 'nowrap' }}>
-              <Input value={timelineDraftName} onChange={(v) => setTimelineDraftName(v)} placeholder="新环节名称" style={{ flex: 2, minWidth: 110 }} />
-              <DateTimePicker
-                value={sectionTimeToInputValue(timelineDraftTime)}
-                onChange={(v) => setTimelineDraftTime(inputValueToSectionTime(v))}
-                clearable
-                title="环节时间（可选）"
-                style={{ flex: 1.4, minWidth: 168 }} />
-              
-              <Button type="primary" loading={timelineBusy} disabled={timelineBusy} onClick={handleAddSection}>添加环节</Button>
-            </div>
-            <Text style={{ fontSize: 12, color: 'var(--mg-text-2, #888)' }}>{isMobile ? '重命名/改时间后点该行"保存"；删除环节时照片会回落到"未归类"。' : '拖动 ⠿ 调整顺序；重命名/改时间后点该行"保存"；删除环节时照片会回落到"未归类"。'}</Text>
-          </div>
-        </Modal>
+        {timelineEditVisible && canUpdateProject && <AlbumTimelineEditor projectId={projectId}
+          sections={uploadTimelineSections} onChange={updateTimelineRows} onRefresh={refreshAfterAlbumEdit}
+          onClose={() => setTimelineEditVisible(false)} />}
 
         {/* 选中照片移入环节弹窗 */}
         <Modal
@@ -6291,10 +4819,10 @@ function ProjectDetailInner({
               <Button onClick={() => setSimDeleteMode(true)} type="tertiary">批量选择</Button> :
 
               <>
-                    <Button onClick={() => {setSimDeleteMode(false);setSimSelectedMap({});setSimSelectedCount(0);}} type="tertiary">取消选择</Button>
+                    <Button onClick={() => {setSimDeleteMode(false);setSimSelectedMap({});}} type="tertiary">取消选择</Button>
                     <PermButton perms={['photos.delete']} onClick={confirmSimDelete} type="danger" loading={simDeleting}
-                disabled={simDeleting || !simSelectedCount || Object.keys(simSelectedMap).some((id) => !canDeleteItem(simPhotos[id]))}>
-                      {ownPhotosOnly ? '删除我的' : '删除'} ({simSelectedCount})
+                disabled={simDeleting || !simSelectedIds.length || simSelectedIds.some((id) => !canDeleteItem(simPhotos[id]))}>
+                      {ownPhotosOnly ? '删除我的' : '删除'} ({simSelectedIds.length})
                     </PermButton>
                   </>
               }
@@ -6313,27 +4841,21 @@ function ProjectDetailInner({
             <div className="similarity-list">
                 {simGroups.map((g, gi) => {
                 const deletableGroup = g.filter((id) => canDeleteItem(simPhotos[id]));
-                // 组内 AI 最高分 = 建议保留（至少两张有分才有比较意义）
-                const scoredIds = g.
-                map((id) => ({ id: String(id), score: getPhotoAiScore(simPhotos[id]) })).
-                filter((x) => x.score !== null);
-                const bestId = scoredIds.length >= 2 ?
-                scoredIds.reduce((a, b) => b.score > a.score ? b : a).id :
-                null;
+                const { topIds, lowerIds } = rankSimilarPhotos(g, simPhotos);
                 return (
                   <div key={gi} className="similarity-group">
                     <div className="similarity-group-head">
                       <span>相似组 {gi + 1}</span>
                       <span className="similarity-group-head-side">
                         <span className="similarity-group-count">{g.length} 张照片</span>
-                        {canDeletePhotos && simDeleteMode && bestId && deletableGroup.length > 0 ?
+                        {canDeletePhotos && simDeleteMode && deletableGroup.some(id => lowerIds.has(String(id))) ?
                         <button
                           type="button"
                           className="similarity-group-selectall similarity-group-keepbest"
-                          title="选中有删除权限且非 AI 最高分的照片"
-                          onClick={() => selectSimGroupExceptBest(g, bestId)}>
+                          title="选择本组中评分较低、尚未加推荐标记且有权删除的照片"
+                          onClick={() => selectLowerScoredPhotos(g, lowerIds)}>
                           
-                            仅留最佳
+                            选择较低分
                           </button> :
                         null}
                         {canDeletePhotos && simDeleteMode && deletableGroup.length > 0 ?
@@ -6348,72 +4870,20 @@ function ProjectDetailInner({
                       </span>
                     </div>
                     <div className="similarity-group-images">
-                      {g.map((id) => {
-                        const p = simPhotos[id];
-                        const thumb = p ? p.thumbUrl || p.url || p.thumbSrc || p.originalSrc : null;
-                        const titleText = p ? p.title || p.name || `#${id}` : `#${id}`;
-                        const url = thumb || p && (p.url || p.originalSrc) || (BASE_URL ? `${BASE_URL}/photos/${id}` : `/api/photos/${id}`);
-                        const selected = !!simSelectedMap[String(id)];
-                        const aiScore = getPhotoAiScore(p);
-                        const aiLabel = getSimAiLabel(p);
-                        const aiQuality = getPhotoAiQuality(p);
-                        const isBest = bestId !== null && String(id) === bestId;
-                        return (
-                          <div key={id} className={`similarity-thumb${selected ? ' is-selected' : ''}`}>
-                            {aiScore !== null ?
-                            <div
-                              className={`similarity-thumb-ai${isBest ? ' is-best' : ''}`}
-                              style={isBest ? undefined : { color: getAISelectionColor(aiLabel) }}
-                              title={formatAiQualityTooltip(aiQuality, aiScore) || undefined}>
-                              
-                                {isBest ? `建议保留 ${aiScore}` : `${getAISelectionLabel(aiLabel).replace(/^AI/, '')} ${aiScore}`}
-                              </div> :
-                            null}
-                            {thumb ?
-                            <img src={thumb} alt={titleText} className="similarity-thumb-img" onClick={() => {
-                              if (simDeleteMode && canDeleteItem(p)) {
-                                toggleSimSelect(String(id));
-                                return;
-                              }
-                              // try to open in viewer by finding index
-                              const findIdx = (photoMetas || []).findIndex((m) => String(m.id) === String(id));
-                              if (findIdx >= 0) {
-                                closeSimilarityModal();
-                                setTimeout(() => {
-                                  openViewerAt(findIdx, thumb || url);
-                                }, 0);
-                              } else {
-                                window.open(url, '_blank');
-                              }
-                            }} /> :
-
-                            <div className="similarity-thumb-empty" />
-                            }
-                            {canDeletePhotos && canDeleteItem(p) && simDeleteMode &&
-                            <label className="similarity-select-mark" onClick={(event) => event.stopPropagation()}>
-                                <input type="checkbox" className="mamage-photo-check-input" checked={selected}
-                              onChange={() => toggleSimSelect(String(id))}
-                              aria-label={`${selected ? '取消选择' : '选择'}${titleText}`} />
-                                <span className="mamage-photo-checkmark" aria-hidden="true" />
-                              </label>
-                            }
-                            <div className="similarity-thumb-foot">
-                              <div className="similarity-thumb-title">{titleText}</div>
-                              {canDeletePhotos && canDeleteItem(p) && !simDeleteMode &&
-                              <button
-                                type="button"
-                                className="similarity-thumb-delete"
-                                aria-label={`删除 ${titleText}`}
-                                disabled={simDeleting}
-                                onClick={(e) => {e.stopPropagation();confirmSimDeleteOne(id, titleText);}}>
-                                
-                                  <IconTrash />
-                                </button>
-                              }
-                            </div>
-                          </div>);
-
-                      })}
+                      {g.map(id => <SimilarPhotoCard key={id} id={id} photo={simPhotos[id]}
+                        albumUrl={buildPhotoFocusUrl(projectId, id, {demo:readOnly})}
+                        best={topIds.has(String(id))} tied={topIds.size > 1}
+                        selectable={canDeletePhotos && canDeleteItem(simPhotos[id])} selecting={simDeleteMode}
+                        selected={Boolean(simSelectedMap[String(id)])} deleting={simDeleting}
+                        onToggle={toggleSimSelect} onDelete={confirmSimDeleteOne}
+                        onOpen={(event, thumb) => {
+                          if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+                          const index = photoMetasRef.current.findIndex(photo => getPhotoRecordId(photo) === String(id));
+                          if (index < 0) return;
+                          event.preventDefault();
+                          closeSimilarityModal();
+                          openViewerAt(index, thumb);
+                        }} />)}
                     </div>
                   </div>);
 
@@ -6445,6 +4915,7 @@ function ProjectDetailInner({
             loading: uploading,
             disabled: !stagingFiles.length || uploadTimelineEnabled && uploadTimelineSections.length && hasUnassignedStagedFiles
           }}
+          footer={review.length && !stagingFiles.length ? <Button type="primary" disabled={uploading} onClick={cancelUpload}>完成</Button> : undefined}
           okText="确认上传"
           cancelText="取消"
           closable={!uploading}
@@ -6525,6 +4996,7 @@ function ProjectDetailInner({
             </button> : null}
 
             <UploadProgressSummary progress={uploadProgress} />
+            <UploadReviewNotice files={review} projectId={projectId} />
 
             <div className="detail-upload-section-groups">
               {stagedUploadGroups.map((group) =>
@@ -6554,81 +5026,9 @@ function ProjectDetailInner({
                   </div>
                   {group.items.length ?
                 <div className="detail-upload-preview-grid">
-                      {group.items.map((item) => {
-                    const itemProgress = uploadProgress?.items?.[getUploadFileKey(item.file)] || null;
-                    const showItemStatus = itemProgress && itemProgress.phase !== 'queued';
-                    const itemFailed = itemProgress?.status === 'rejected' || itemProgress?.phase === 'failed';
-                    const itemDone = itemProgress?.status === 'fulfilled' || itemProgress?.phase === 'done';
-                    const isPreviewVideo = isVideoMeta(item.file);
-                    const isPreviewUndisplayable = !isPreviewVideo && isBrowserUndisplayableImage(item.file);
-                    // 占位：视频 / 铁定显示不了(tiff/raw) / heic 试真预览但解码失败(非 Safari)
-                    const showPreviewPlaceholder = !isPreviewVideo && (
-                    isNeverBrowserPreviewable(item.file) || !item.preview || failedPreviews.has(item.preview));
-
-                    return (
-                      <div
-                        key={`${item.index}-${item.preview || item.file.name}`}
-                        className={`detail-upload-preview-item${isPreviewVideo ? ' is-video' : ''}${uploadTimelineEnabled && uploadTimelineSections.length ? ' has-section-select' : ''}`}>
-                        
-                            {isPreviewVideo ?
-                        <>
-                                <span className="detail-upload-preview-video-placeholder">
-                                  <span>VIDEO</span>
-                                </span>
-                                {!showItemStatus && <span className="detail-upload-preview-video-badge">视频</span>}
-                              </> :
-                        showPreviewPlaceholder ?
-                        <>
-                                <span className="detail-upload-preview-video-placeholder">
-                                  <span>{undisplayableFormatLabel(item.file)}</span>
-                                </span>
-                                <span className="detail-upload-preview-video-badge">{isPreviewUndisplayable ? '转JPEG' : '预览失败'}</span>
-                              </> :
-
-                        <img
-                          src={item.preview}
-                          alt={`preview-${item.index}`}
-                          className="detail-upload-preview-media"
-                          onError={() => markPreviewFailed(item.preview)} />
-
-                        }
-                            <button
-                          type="button"
-                          className="detail-upload-preview-remove"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            removeStagingFile(item.index);
-                          }}
-                          disabled={uploading}
-                          aria-label="移除媒体"
-                          title="移除">
-                          
-                              ×
-                            </button>
-                            {showItemStatus ?
-                        <span className={`detail-upload-preview-status${itemDone ? ' is-done' : itemFailed ? ' is-failed' : ''}`}>
-                                {getUploadPhaseLabel(itemProgress.phase, itemProgress.status)}
-                              </span> :
-                        null}
-                            {uploadTimelineEnabled && uploadTimelineSections.length ?
-                        <select
-                          className="detail-upload-preview-section"
-                          value={item.sectionId}
-                          onChange={(e) => assignStagingFileSection(item.index, e.target.value)}
-                          disabled={uploading}
-                          aria-label="调整媒体环节">
-                          
-                                <option value="">未选择环节</option>
-                                {uploadTimelineSections.map((section) =>
-                          <option key={section.key || section.id} value={section.id}>
-                                    {section.name || '未命名环节'}
-                                  </option>
-                          )}
-                              </select> :
-                        null}
-                          </div>);
-
-                  })}
+                      {group.items.map(item => <StagedMediaPreview key={item.key} item={item} prefix="detail-upload-preview"
+                        sections={stagedSectionOptions} unassignedLabel="未选择环节" disabled={uploading} progress={uploadProgress?.items?.[item.key]}
+                        onRemove={key => { remove(key); setUploadProgress(null); }} onAssign={assign} onPreviewError={previewFailed} />)}
                     </div> :
 
                 <div className="detail-upload-section-empty">{isMobile ? '暂无媒体' : '暂无媒体，可直接拖入这一环节'}</div>
@@ -6657,9 +5057,14 @@ function ProjectDetailInner({
           <div className="person-sheet-progress" role="status"><span aria-hidden="true" />正在读取人物资料…</div> :
           null}
 
-          {facePersonError ?
+          {facePersonNameConflict?.candidates ?
+          <FaceLabelChoice key={facePersonNameConflict.name} name={facePersonNameConflict.name} candidates={facePersonNameConflict.candidates}
+            error={facePersonError} saving={facePersonSaving} onConfirm={saveFacePersonName} /> :
+          facePersonError ?
           <div className="person-sheet-error">
               <Text type="danger">{facePersonError}</Text>
+              {facePersonData?.readFailed && <Button size="small" theme="light"
+                onClick={() => openFacePersonModal(facePersonData.sourceFace)}>重新读取</Button>}
               {facePersonNameConflict && canSplitFacePerson && facePersonData?.personId && !faceMergeVisible ?
             <Button size="small" theme="light" onClick={() => {resetFaceSplitState();setFaceMergeVisible(true);}}>查找同名人物</Button> :
             facePersonNameConflict && !canSplitFacePerson ?
@@ -6703,11 +5108,12 @@ function ProjectDetailInner({
                       null}
                       </div>
 
+                      {facePersonData.reviewReason && <div className="person-sheet-desc">待核对 · {facePersonData.reviewReason}</div>}
                       {facePersonData.description ?
                     <div className="person-sheet-desc">{facePersonData.description}</div> :
                     null}
 
-                      <div className="person-sheet-stats">该组织下该人物照片：{facePersonLoading ? '读取中…' : facePersonError && !facePersonData.photoTotalKnown ? '暂不可用' : facePersonData.photoTotal}</div>
+                      {facePersonData.personId && <div className="person-sheet-stats">当前可见的关联照片 · {facePersonLoading ? '读取中…' : facePersonError && !facePersonData.photoTotalKnown ? '暂不可用' : facePersonData.photoTotal}</div>}
 
                       <div className="person-sheet-edit-row">
                         <Input
@@ -6717,16 +5123,17 @@ function ProjectDetailInner({
                           if (facePersonNameConflict) {setFacePersonNameConflict(null);setFacePersonError('');}
                         }}
                         placeholder={facePersonData.personId ? '输入人物姓名' : '输入姓名并绑定到该人脸'}
-                        disabled={!canEditFacePersonName || facePersonSaving || facePersonLoading}
+                        disabled={!canEditFacePersonName || facePersonSaving || facePersonLoading || facePersonData.readFailed}
                         maxLength={80}
                         style={{ flex: 1 }} />
                       
                         <Button
                         theme="solid"
                         type="primary"
-                        onClick={saveFacePersonName}
+                        onClick={() => saveFacePersonName()}
                         loading={facePersonSaving}
-                        disabled={!canEditFacePersonName || facePersonSaving || facePersonLoading}>
+                        disabled={!canEditFacePersonName || facePersonSaving || facePersonLoading || facePersonData.readFailed
+                          || !facePersonEditName.trim() || facePersonEditName.trim() === facePersonData.personName}>
                         
                           保存姓名
                         </Button>
@@ -6737,7 +5144,7 @@ function ProjectDetailInner({
                     </div>
                   </div>
 
-                  {!faceSplitMode && !faceMergeVisible && canSplitFacePerson && facePersonData.personId ?
+                  {!faceSplitMode && !faceMergeVisible && canSplitFacePerson && !facePersonLoading && !facePersonData.readFailed && facePersonData.personId ?
                 <div className="person-sheet-face-actions">
                       <Button size="small" theme="light" onClick={() => {setFacePersonNameConflict(null);setFaceMergeVisible(true);}}>合并人物</Button>
                       {facePersonData.photoTotal >= 2 ?
@@ -6747,7 +5154,7 @@ function ProjectDetailInner({
                 null}
 
                   {faceMergeVisible && facePersonData.personId ?
-                <FacePersonMerge currentPerson={facePersonData} initialQuery={facePersonNameConflict?.name || ''} onCancel={() => setFaceMergeVisible(false)} onMerged={handleFacePersonsMerged} /> :
+                <FacePersonMerge currentPerson={facePersonData} initialQuery={facePersonNameConflict?.name || ''} onCancel={() => setFaceMergeVisible(false)} onMerged={result => handleFacePersonsMerged(result, profileRequest)} onProfileSaved={handlePersonProfileSaved} /> :
                 null}
 
                   {faceSplitMode === 'select' ?
@@ -6766,27 +5173,15 @@ function ProjectDetailInner({
 
                   <>
                           <div className="person-split-grid">
-                            {faceSplitFaces.map((f) =>
-                      <button
-                        type="button"
-                        key={`split-seed-${f.faceId}`}
-                        className={`person-split-chip${faceSplitSeedIds.has(String(f.faceId)) ? ' is-selected' : ''}`}
-                        onClick={(e) => {e.stopPropagation();toggleFaceSplitSeed(f.faceId);}}
-                        title={f.photoTitle || `照片 ${f.photoId}`}>
-                        
-                                {f.avatarDataUrl || f.thumbUrl ?
-                        <img src={f.avatarDataUrl || f.thumbUrl} alt={f.photoTitle || '人脸'} loading="lazy" decoding="async" /> :
-
-                        <span className="person-split-chip-empty">无图</span>
-                        }
-                                {faceSplitSeedIds.has(String(f.faceId)) ? <span className="person-split-chip-check">✓</span> : null}
-                              </button>
-                      )}
-                            {!faceSplitFaces.length ? <Text type="tertiary">该人物暂无人脸数据</Text> : null}
+                            {faceSplitFaces.map(face => <SplitFaceButton key={face.faceId} face={face} mode="seed"
+                              selected={faceSplitSeedIds.has(String(face.faceId))} onToggle={toggleFaceSplitSeed} disabled={faceSplitPreviewing} />)}
+                            {!faceSplitFaces.length && (faceSplitError
+                              ? <Button size="small" onClick={startFaceSplit}>重新读取人脸</Button>
+                              : <Text type="tertiary">该人物暂无人脸数据</Text>)}
                           </div>
                           {faceSplitHasMore ?
                     <div className="person-split-more">
-                              <Button size="small" theme="borderless" loading={faceSplitLoadingMore} onClick={loadMoreFaceSplitFaces}>
+                              <Button size="small" theme="borderless" loading={faceSplitLoadingMore} disabled={faceSplitPreviewing} onClick={loadMoreFaceSplitFaces}>
                                 加载更多（已显示 {faceSplitFaces.length}/{faceSplitTotal}）
                               </Button>
                             </div> :
@@ -6796,12 +5191,12 @@ function ProjectDetailInner({
                       <div className="person-split-actions">
                         <Text type="tertiary" size="small">已选 {faceSplitSeedIds.size} 张</Text>
                         <div className="person-split-actions-btns">
-                          <Button size="small" theme="borderless" onClick={exitFaceSplit}>取消</Button>
+                          <Button size="small" theme="borderless" onClick={resetFaceSplitState}>取消</Button>
                           <Button
                         size="small"
                         theme="solid"
                         type="warning"
-                        disabled={!faceSplitSeedIds.size}
+                        disabled={!faceSplitSeedIds.size || faceSplitLoadingMore}
                         loading={faceSplitPreviewing}
                         onClick={runFaceSplitPreview}>
                         
@@ -6835,6 +5230,7 @@ function ProjectDetailInner({
                         <div className="person-split-head">
                           <div className="person-split-title">拆分预览</div>
                           <div className="person-split-sub">
+                            {faceSplitPreview.stats?.visibleTotal > totalFaces && <div>本次预览 {totalFaces} 张，另有 {faceSplitPreview.stats.visibleTotal - totalFaces} 张保留原归属。</div>}
                             拆出 {moveList.length} 张 · 保留 {Math.max(0, totalFaces - moveList.length)} 张 · 点头像可调整分组
                           </div>
                         </div>
@@ -6844,46 +5240,16 @@ function ProjectDetailInner({
                         <div className="person-split-group">
                           <div className="person-split-group-title">拆出成新人物（{moveList.length}）</div>
                           <div className="person-split-grid">
-                            {moveList.map((f) =>
-                          <button
-                            type="button"
-                            key={`split-move-${f.faceId}`}
-                            disabled={faceSplitConfirming || faceSplitSubmitting}
-                            className="person-split-chip is-move"
-                            onClick={(e) => {e.stopPropagation();toggleFaceSplitMove(f.faceId);}}
-                            title={`${f.photoTitle || `照片 ${f.photoId}`}${Number.isFinite(Number(f.scoreSeed)) ? ` · 与种子相似度 ${f.scoreSeed}` : ''}`}>
-                            
-                                {f.avatarDataUrl || f.thumbUrl ?
-                            <img src={f.avatarDataUrl || f.thumbUrl} alt={f.photoTitle || '人脸'} loading="lazy" decoding="async" /> :
-
-                            <span className="person-split-chip-empty">无图</span>
-                            }
-                                {seedBadgeIds.has(String(f.faceId)) ? <span className="person-split-chip-badge">种子</span> : null}
-                              </button>
-                          )}
+                            {moveList.map(face => <SplitFaceButton key={face.faceId} face={face} mode="move"
+                              selected badge={seedBadgeIds.has(String(face.faceId)) ? '种子' : null} onToggle={toggleFaceSplitMove} disabled={faceSplitConfirming || faceSplitSubmitting} />)}
                             {!moveList.length ? <Text type="tertiary">没有要拆出的脸</Text> : null}
                           </div>
                         </div>
                         <div className="person-split-group">
                           <div className="person-split-group-title">保留给「{facePersonData.displayName || `人物#${facePersonData.personId}`}」（{keepList.length}）</div>
                           <div className="person-split-grid">
-                            {keepList.map((f) =>
-                          <button
-                            type="button"
-                            key={`split-keep-${f.faceId}`}
-                            disabled={faceSplitConfirming || faceSplitSubmitting}
-                            className="person-split-chip"
-                            onClick={(e) => {e.stopPropagation();toggleFaceSplitMove(f.faceId);}}
-                            title={f.photoTitle || `照片 ${f.photoId}`}>
-                            
-                                {f.avatarDataUrl || f.thumbUrl ?
-                            <img src={f.avatarDataUrl || f.thumbUrl} alt={f.photoTitle || '人脸'} loading="lazy" decoding="async" /> :
-
-                            <span className="person-split-chip-empty">无图</span>
-                            }
-                                {undecidedIds.has(String(f.faceId)) ? <span className="person-split-chip-badge is-undecided">拿不准</span> : null}
-                              </button>
-                          )}
+                            {keepList.map(face => <SplitFaceButton key={face.faceId} face={face} mode="keep"
+                              badge={undecidedIds.has(String(face.faceId)) ? '拿不准' : null} onToggle={toggleFaceSplitMove} disabled={faceSplitConfirming || faceSplitSubmitting} />)}
                           </div>
                         </div>
                         <div className="person-split-name">
@@ -6899,7 +5265,7 @@ function ProjectDetailInner({
                       <div className="person-split-confirm" role="alertdialog" aria-label="确认拆分"
                       aria-describedby="person-split-confirm-description" tabIndex={-1} ref={faceSplitConfirmRef}>
                             <strong>确认拆分</strong>
-                            <p id="person-split-confirm-description">从「{facePersonData.displayName || `人物#${facePersonData.personId}`}」拆出 {moveList.length} 张脸到{faceSplitNewName.trim() ? `「${faceSplitNewName.trim()}」` : '新人物'}，原人物保留 {Math.max(0, totalFaces - moveList.length)} 张。不会删除照片。</p>
+                            <p id="person-split-confirm-description">从「{facePersonData.displayName || `人物#${facePersonData.personId}`}」拆出 {moveList.length} 张脸到{faceSplitNewName.trim() ? `「${faceSplitNewName.trim()}」` : '新人物'}，原人物保留 {Math.max(0, (Number(faceSplitPreview.stats?.visibleTotal) || totalFaces) - moveList.length)} 张。不会删除照片。</p>
                             <div className="person-split-actions-btns">
                               <Button size="small" theme="borderless" disabled={faceSplitSubmitting}
                           onClick={() => setFaceSplitConfirming(false)}>返回检查</Button>
@@ -6932,7 +5298,8 @@ function ProjectDetailInner({
                       {relatedPhotos.map((item, idx) => {
                     const thumb = item.thumbUrl || item.url || '';
                     const titleText = item.title || `照片 ${idx + 1}`;
-                    const albumLabel = item.projectName || (item.projectId ? `相册 #${item.projectId}` : '原图');
+                    const albumLabel = item.projectName || (item.projectId ? `相册 #${item.projectId}` : '来源相册未记录');
+                    const albumUrl = buildPhotoFocusUrl(item.projectId, item.photoId || item.id);
                     return (
                       <article className="person-sheet-card" key={`${item.id || 'face-photo'}-${idx}`}>
                             <button
@@ -6956,26 +5323,16 @@ function ProjectDetailInner({
 
                             <div className="person-sheet-card-body">
                               <div className="person-sheet-card-title" title={titleText}>{titleText}</div>
-                              <button
-                            type="button"
-                            className="person-sheet-album-link"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              if (!item.projectId || typeof window === 'undefined') return;
-                              const target = buildPhotoFocusUrl(item.projectId, item.id || item.photoId || item.photo_id);
-                              if (target) window.open(target, '_blank', 'noopener,noreferrer');
-                            }}
-                            title="跳转相册">
-                            
-                                {albumLabel}
-                              </button>
+                              {albumUrl ? <a className="person-sheet-album-link" href={albumUrl}
+                                target="_blank" rel="noopener noreferrer" title="跳转相册">{albumLabel}</a>
+                                : <span className="person-sheet-card-title">{albumLabel}</span>}
                             </div>
                           </article>);
 
                   })}
                     </div> :
                 !faceSplitMode && !faceMergeVisible ?
-                !facePersonLoading && <Empty description="暂无关联照片" /> :
+                !facePersonLoading && !facePersonData.readFailed && facePersonData.personId && <Empty description="暂无关联照片" /> :
                 null}
                   {!faceSplitMode && !faceMergeVisible && facePersonData.photoHasMore ?
                 <div className="person-sheet-more">
@@ -6991,18 +5348,18 @@ function ProjectDetailInner({
 
         {/* Image viewer overlay (no container) */}
         {viewerVisible ? createPortal(
-          <div className="viewer-overlay viewer-overlay--workspace is-open" {...viewerAppearance.surfaceProps} onClick={closeViewer} role="dialog" aria-modal="true" aria-label="媒体查看器">
+          <div ref={dialogRef} tabIndex={-1} className="viewer-overlay viewer-overlay--workspace is-open" {...viewerAppearance.surfaceProps} onClick={closeViewer} role="dialog" aria-modal="true" aria-label="媒体查看器">
             <div className="mamage-dynamic-backdrop viewer-backdrop" aria-hidden="true" />
             <div className={`viewer-wrap${viewerDetailsVisible || viewerToneVisible ? ' has-details' : ''}${viewerToneVisible ? ' has-tone-editor' : ''}`} style={{ '--viewer-direction': viewerDirection }}>
               {/* 顶部状态栏：关闭+计数+摄影师·环节 | AI 分+推荐+原图开关（只读状态集中于此） */}
               <div className="viewer-topbar" onClick={(e) => e.stopPropagation()}>
                 <div className="viewer-topbar-left">
-                  <button type="button" className="viewer-topbar-close" aria-label="关闭" onClick={() => closeViewer()}>
+                  <button ref={closeButtonRef} type="button" className="viewer-topbar-close" aria-label="关闭" onClick={() => closeViewer()}>
                     <IconClose />
                   </button>
                   <span className="viewer-topbar-counter">
-                    {activeViewerSeq && activeViewerSeq.length && activeViewerSeq.indexOf(viewerIndex) >= 0 ?
-                    `${activeViewerSeq.indexOf(viewerIndex) + 1} / ${activeViewerSeq.length} · ${viewerSeq ? '找我结果' : '我上传的'}` :
+                    {activeViewerSeq && sequencePosition >= 0 ?
+                    `${sequencePosition + 1} / ${sequenceLength} · ${viewerSeq ? '找我结果' : '我上传的'}` :
                     `${Math.min(viewerIndex + 1, images.length)} / ${images.length}`}
                   </span>
                   <strong className="viewer-topbar-title" title={photoMetas?.[viewerIndex]?.title || ''}>
@@ -7048,13 +5405,9 @@ function ProjectDetailInner({
                     return <span className="viewer-chip viewer-topbar-chip viewer-chip--recommend">推荐</span>;
                   })()}
                   {!currentViewerIsVideo && photoMetas && photoMetas[viewerIndex] ?
-                  <button
-                    type="button"
-                    className={`viewer-topbar-toggle${viewerShowOriginal ? ' is-on' : ''}`}
-                    onClick={() => {setViewerEnableOpenZoom(false);setViewerShowOriginal((v) => !v);}}>
-                    
-                      {viewerShowOriginal ? '缩略图' : '原图'}
-                    </button> :
+                  <ViewerOriginalButton original={viewerShowOriginal} onClick={() => {
+                    setViewerEnableOpenZoom(false); setViewerShowOriginal(value => !value);
+                  }} /> :
                   null}
                   <ViewerDisplaySettings appearance={viewerAppearance.appearance} onChange={viewerAppearance.update} />
                 </div>
@@ -7065,135 +5418,46 @@ function ProjectDetailInner({
                 onPointerUp={handleViewerPointerUp}
                 onPointerCancel={handleViewerPointerCancel}>
                 
-                {photoMetas && photoMetas[viewerIndex] ?
-                <>
-                    <div className="viewer-img-stage" onClick={(e) => e.stopPropagation()}>
-                      <div className="viewer-carousel" style={viewerTrackStyle}>
-                        {images.map((_, idx) => {
-                        const slideSrc = idx === viewerIndex && viewerShowOriginal ?
-                        getViewerTargetSrc(idx, true) :
-                        getViewerTargetSrc(idx, false);
-                        const slideMeta = photoMetas?.[idx] || null;
-                        const isSlideVideo = isVideoMeta(slideMeta);
-                        const slidePhotoId = getMetaPhotoId(slideMeta);
-                        const slideFaces = slidePhotoId ? viewerFaceMap[slidePhotoId] || [] : [];
-                        const showFaceBoxes = !isSlideVideo && idx === viewerIndex && viewerFaceOverlayVisible && !viewerToneVisible && slideFaces.length > 0;
-                        const slideAdjustments = idx === viewerIndex && viewerToneVisible ? viewerToneDraft : getAdjustmentForPhoto(slideMeta);
-                        const slideAdjustmentStyle = getPhotoAdjustmentStyle(slideAdjustments);
-                        const useExactTonePreview = !isSlideVideo && idx === viewerIndex && !isDefaultPhotoAdjustments(slideAdjustments);
-                        return (
-                          <div className={`viewer-slide${idx === viewerIndex ? ' is-active' : ''}`} style={viewerSlideStyle} key={`viewer-slide-${idx}`}>
-                              <div className="viewer-face-image-surface">
-                                {isSlideVideo ?
-                              slideSrc ?
-                              <video
-                                ref={(node) => {
-                                  if (!slidePhotoId) return;
-                                  if (node) viewerVideoRefs.current[slidePhotoId] = node;else
-                                  delete viewerVideoRefs.current[slidePhotoId];
-                                }}
-                                src={slideSrc}
-                                className="viewer-carousel-img viewer-carousel-video"
-                                controls
-                                playsInline
-                                preload="metadata"
-                                onLoadedMetadata={(e) => {
-                                  if (!slidePhotoId || !e?.target) return;
-                                  const width = toFiniteNumber(e.target.videoWidth);
-                                  const height = toFiniteNumber(e.target.videoHeight);
-                                  if (!width || !height) return;
-                                  setViewerImageNaturalMap((prev) => ({ ...(prev || {}), [slidePhotoId]: { width, height } }));
-                                }} /> :
-
-
-                              <div className="viewer-carousel-img viewer-video-processing">
-                                      {getVideoUploadState(slideMeta) === 'failed' ? '视频处理失败' : '视频转码中，稍后可播放'}
-                                    </div> :
-
-
-                              <ViewerToneImage
-                                src={slideSrc}
-                                photoId={slidePhotoId}
-                                adjustments={slideAdjustments}
-                                exact={useExactTonePreview}
-                                interactive={idx === viewerIndex && viewerToneVisible}
-                                comparison={viewerToneHoldingOriginal ? 'original' : viewerToneComparison}
-                                cropMode={viewerToneMode === 'crop'} cropAspect={viewerToneAspect} editingDisabled={viewerToneSaving}
-                                onCropChange={(crop) => updateToneDraft('crop', crop)} onCropStart={beginToneGesture}
-                                onCropEnd={() => {toneGestureRef.current = false;}} onSourceSize={setViewerToneSourceSize}
-                                faces={idx === viewerIndex && viewerToneVisible ? slideFaces : undefined}
-                                onAnalysis={receiveToneAnalysis}
-                                onToneError={receiveToneError}
-                                maxSize={viewerShowOriginal ? 2600 : 1600}
-                                pixelVariant={viewerShowOriginal ? 'original' : 'thumb'}
-                                alt={`viewer-${idx}`}
-                                className={`viewer-carousel-img${idx === viewerIndex && viewerEnableOpenZoom ? ' viewer-img--open-zoom' : ''}`}
-                                style={slideAdjustmentStyle}
-                                onLoad={(e) => handleViewerImageLoad(slidePhotoId, e)} />
-
-                              }
-                                {showFaceBoxes ?
-                              <div className="viewer-face-layer">
-                                    {slideFaces.map((face, fidx) =>
-                                <button
-                                  key={`${face.faceId || 'face'}-${fidx}`}
-                                  type="button"
-                                  className="viewer-face-box"
-                                  style={getViewerFaceBoxStyle(face, slidePhotoId)}
-                                  onClick={(e) => {
-                                    e.stopPropagation();
-                                    openFacePersonModal(face);
-                                  }}
-                                  title={face.label || `人脸#${face.faceNo || fidx + 1}`}>
-                                  
-                                        <span className="viewer-face-box-label">
-                                          {face.label || `人脸#${face.faceNo || fidx + 1}`}
-                                        </span>
-                                      </button>
-                                )}
-                                  </div> :
-                              null}
+                {currentViewerMeta || viewerMediaSrc ? (
+                  <div className="viewer-img-stage" onClick={event => event.stopPropagation()}>
+                    <div className="viewer-carousel">
+                      <div className="viewer-slide is-active" key={currentViewerPhotoId || viewerIndex}>
+                        <div className="viewer-face-image-surface">
+                          {currentViewerIsVideo ? (
+                            viewerMediaSrc ? <video ref={viewerVideoRef} src={viewerMediaSrc} className="viewer-carousel-img viewer-carousel-video"
+                              controls playsInline preload="metadata" onLoadedMetadata={event => handleViewerImageLoad(currentViewerPhotoId, event, searchKeywordTrimmed && currentViewerMeta?.matchEvidence)} />
+                              : <div className="viewer-carousel-img viewer-video-processing">
+                                {getVideoUploadState(currentViewerMeta) === 'failed' ? '视频处理失败' : '视频转码中，稍后可播放'}
                               </div>
-                            </div>);
-
-                      })}
+                          ) : <ViewerToneImage
+                            src={viewerMediaSrc} photoId={currentViewerPhotoId} adjustments={viewerAdjustments}
+                            exact={!isDefaultPhotoAdjustments(viewerAdjustments)} interactive={viewerToneVisible}
+                            comparison={viewerToneHoldingOriginal ? 'original' : viewerToneComparison}
+                            cropMode={viewerToneMode === 'crop'} cropAspect={viewerToneAspect} editingDisabled={viewerToneSaving}
+                            onCropChange={crop => updateToneDraft('crop', crop)} onCropStart={beginToneGesture}
+                            onCropEnd={() => { toneGestureRef.current = false; }} onSourceSize={setViewerToneSourceSize}
+                            faces={viewerToneVisible ? currentViewerFaces : undefined} onAnalysis={receiveToneAnalysis} onToneError={receiveToneError}
+                            maxSize={viewerShowOriginal ? 2600 : 1600} pixelVariant={viewerShowOriginal ? 'original' : 'thumb'}
+                            alt={currentViewerMeta?.description || currentViewerMeta?.title || `相册照片 ${viewerIndex + 1}`}
+                            className={`viewer-carousel-img${viewerEnableOpenZoom ? ' viewer-img--open-zoom' : ''}`}
+                            style={getPhotoAdjustmentStyle(viewerAdjustments)} onLoad={event => handleViewerImageLoad(currentViewerPhotoId, event)} />}
+                          {!currentViewerIsVideo && viewerFaceOverlayVisible && !viewerToneVisible && currentViewerFaces.length > 0 ? (
+                            <div className="viewer-face-layer">
+                              {currentViewerFaces.map((face, index) => {
+                                const label = face.label || `人脸#${face.faceNo || index + 1}`;
+                                return <button key={face.faceId || index} type="button" className="viewer-face-box"
+                                  style={getViewerFaceBoxStyle(face, currentViewerPhotoId)} title={label}
+                                  onClick={event => { event.stopPropagation(); openFacePersonModal(face); }}>
+                                  <span className="viewer-face-box-label">{label}</span>
+                                </button>;
+                              })}
+                            </div>
+                          ) : null}
+                        </div>
                       </div>
                     </div>
-                  </> :
-                images[viewerIndex] ?
-                <div className="viewer-img-stage" onClick={(e) => e.stopPropagation()}>
-                      <div className="viewer-carousel" style={viewerTrackStyle}>
-                        {images.map((src, idx) => {
-                      const fallbackAdjustments = idx === viewerIndex && viewerToneVisible ? viewerToneDraft : getAdjustmentForPhoto(photoMetas?.[idx]);
-                      const fallbackAdjustmentStyle = getPhotoAdjustmentStyle(fallbackAdjustments);
-                      const useExactTonePreview = idx === viewerIndex && !isDefaultPhotoAdjustments(fallbackAdjustments);
-                      return (
-                        <div className={`viewer-slide${idx === viewerIndex ? ' is-active' : ''}`} style={viewerSlideStyle} key={`viewer-fallback-slide-${idx}`}>
-                            <div className="viewer-face-image-surface">
-                              <ViewerToneImage
-                              src={src}
-                              photoId={getMetaPhotoId(photoMetas?.[idx])}
-                              adjustments={fallbackAdjustments}
-                              exact={useExactTonePreview}
-                              interactive={idx === viewerIndex && viewerToneVisible}
-                              comparison={viewerToneHoldingOriginal ? 'original' : viewerToneComparison}
-                              cropMode={viewerToneMode === 'crop'} cropAspect={viewerToneAspect} editingDisabled={viewerToneSaving}
-                              onCropChange={(crop) => updateToneDraft('crop', crop)} onCropStart={beginToneGesture}
-                              onCropEnd={() => {toneGestureRef.current = false;}} onSourceSize={setViewerToneSourceSize}
-                              faces={idx === viewerIndex && viewerToneVisible ? currentViewerFaces : undefined}
-                              onAnalysis={receiveToneAnalysis}
-                              onToneError={receiveToneError}
-                              alt={`viewer-${idx}`}
-                              className={`viewer-carousel-img${idx === viewerIndex && viewerEnableOpenZoom ? ' viewer-img--open-zoom' : ''}`}
-                              style={fallbackAdjustmentStyle} />
-                            
-                            </div>
-                          </div>);
-
-                    })}
-                      </div>
-                    </div> :
-                null}
+                  </div>
+                ) : null}
               </div>
 
               {viewerToneVisible && !currentViewerIsVideo && photoMetas && photoMetas[viewerIndex] ?
@@ -7251,25 +5515,6 @@ function ProjectDetailInner({
                       filter((item) => item && typeof item === 'object').
                       slice(0, 24);
                       const videoTranscript = getVideoTranscript(videoAnalysis);
-                      const videoTranscriptStatus = String(videoTranscript?.status || '').toLowerCase();
-                      const videoTranscriptSegments = getVideoTranscriptSegments(videoTranscript);
-                      const shownVideoTranscriptSegments = viewerVideoTranscriptExpanded ?
-                      videoTranscriptSegments :
-                      videoTranscriptSegments.slice(0, 8);
-                      const videoTranscriptCoverage = Number(videoTranscript?.coverage?.duration || videoTranscript?.coverage?.end || 0);
-                      const videoTranscriptStatusText = videoTranscriptStatus === 'done' ?
-                      '已完成转写' :
-                      videoTranscriptStatus === 'partial' ?
-                      `已转写前 ${formatVideoSemanticTime(videoTranscriptCoverage)}` :
-                      videoTranscriptStatus === 'no-speech' ?
-                      '未检测到可转写语音' :
-                      videoTranscriptStatus === 'failed' ?
-                      '转写暂未完成' :
-                      videoTranscriptStatus === 'unavailable' ?
-                      '该视频没有可用音轨' :
-                      videoTranscriptStatus === 'disabled' ?
-                      '未启用声音转写' :
-                      '声音转写准备中';
                       const videoCoverage = videoAnalysis?.coverage || {};
                       const videoDuration = Number(videoCoverage.duration || videoCoverage.end || 0);
                       const videoPending = currentViewerIsVideo && !videoAnalysis && (pending || currentViewerVideoAnalysisLoading);
@@ -7281,24 +5526,11 @@ function ProjectDetailInner({
                           
                           {editable ?
                           <fieldset className="viewer-edit-panel" disabled={viewerEditSaving}>
-                              <label className="viewer-edit-label" htmlFor="viewer-description">描述</label>
-                              <textarea id="viewer-description" className="viewer-edit-textarea" value={viewerEditDescription} onChange={(e) => setViewerEditDescription(e.target.value)} rows={4} placeholder="添加描述" />
-                              <label className="viewer-edit-label" htmlFor="viewer-tag-input">标签</label>
-                              <div className="viewer-edit-tags">
-                                {(viewerEditTags || []).map((t, i) =>
-                              <span key={t + i} className="viewer-edit-tag">{t}
-                                    <button type="button" className="viewer-edit-tag-remove" aria-label={`移除标签 ${t}`} title={`移除标签 ${t}`} onClick={() => setViewerEditTags((s) => s.filter((x) => x !== t))}><IconClose /></button>
-                                  </span>
-                              )}
-                                <input id="viewer-tag-input" className="viewer-edit-tag-input" value={viewerEditTagInput} onChange={(e) => setViewerEditTagInput(e.target.value)} onKeyDown={(e) => {
-                                if (!e.nativeEvent.isComposing && (e.key === 'Enter' || e.key === ',')) {
-                                  e.preventDefault();
-                                  const v = (viewerEditTagInput || '').trim();
-                                  if (v && !(viewerEditTags || []).includes(v)) setViewerEditTags((s) => [...(s || []), v]);
-                                  setViewerEditTagInput('');
-                                }
-                              }} placeholder="添加标签" />
-                              </div>
+                              <label className="viewer-edit-label" htmlFor="viewer-description"><PhotoFieldLabel name="描述" source={meta.descriptionSource} /></label>
+                              <textarea id="viewer-description" className="viewer-edit-textarea" value={viewerEditDescription} onChange={(e) => setDraftDescription(e.target.value)} rows={4} placeholder="添加描述" />
+                              <label className="viewer-edit-label" htmlFor="viewer-tag-input"><PhotoFieldLabel name="标签" source={meta.tagsSource} /></label>
+                              <TagEditor id="viewer-tag-input" tags={viewerEditTags} onChange={setDraftTags}
+                                draft={viewerEditTagInput} onDraftChange={setViewerEditTagInput} disabled={viewerEditSaving} />
                               {viewerEditDirty || viewerEditSaving || viewerEditError ?
                             <div className="viewer-edit-actions">
                                   <span role="status">{viewerEditSaving ? '保存中' : '未保存'}</span>
@@ -7364,60 +5596,18 @@ function ProjectDetailInner({
                                        {videoKeyMoments.length ?
                                 <section className="viewer-video-semantic-section">
                                            <h4>重点片段</h4>
-                                           <div className="viewer-video-timeline">
-                                             {videoKeyMoments.map((moment, index) =>
-                                    <button type="button" key={`${moment.start || 0}-${index}`} onClick={(e) => {e.stopPropagation();seekViewerVideo(moment.start);}}>
-                                                 <time>{formatVideoSemanticTime(moment.start)} - {formatVideoSemanticTime(moment.end)}</time>
-                                                 <span>{moment.summary || moment.reason || `第 ${index + 1} 个重点片段`}</span>
-                                               </button>
-                                    )}
-                                           </div>
+                                  <VideoTimeline items={videoKeyMoments} onSeek={seekViewerVideo}
+                                    label={(moment, index) => moment.summary || moment.reason || moment.description || `第 ${index + 1} 个重点片段`} />
                                          </section> :
                                 null}
                                        {videoSegments.length ?
                                 <section className="viewer-video-semantic-section">
                                            <h4>全程时间线</h4>
-                                           <div className="viewer-video-timeline viewer-video-timeline--full">
-                                             {videoSegments.map((segment, index) =>
-                                    <button type="button" key={`${segment.start || 0}-${segment.end || 0}-${index}`} onClick={(e) => {e.stopPropagation();seekViewerVideo(segment.start);}}>
-                                                 <time>{formatVideoSemanticTime(segment.start)} - {formatVideoSemanticTime(segment.end)}</time>
-                                                 <span>{segment.summary || segment.eventStage || `第 ${index + 1} 段`}</span>
-                                               </button>
-                                    )}
-                                           </div>
+                                  <VideoTimeline items={videoSegments} className="viewer-video-timeline--full" onSeek={seekViewerVideo}
+                                    label={(segment, index) => segment.summary || segment.eventStage || segment.description || `第 ${index + 1} 段`} />
                                          </section> :
                                 null}
-                                       {videoTranscript ?
-                                <section className="viewer-video-semantic-section viewer-video-transcript-section">
-                                           <div className="viewer-video-transcript-head">
-                                             <h4>声音转文字</h4>
-                                             <span>{videoTranscriptStatusText}</span>
-                                           </div>
-                                           {videoTranscriptSegments.length ?
-                                  <>
-                                               <div className="viewer-video-timeline viewer-video-transcript-list">
-                                                 {shownVideoTranscriptSegments.map((segment, index) =>
-                                      <button type="button" key={`${segment.start}-${segment.end}-${index}`} onClick={(e) => {e.stopPropagation();seekViewerVideo(segment.start);}}>
-                                                     <time>{formatVideoSemanticTime(segment.start)} - {formatVideoSemanticTime(segment.end)}</time>
-                                                     <span>{segment.text}</span>
-                                                   </button>
-                                      )}
-                                               </div>
-                                               {videoTranscriptSegments.length > 8 ?
-                                    <button
-                                      type="button"
-                                      className="viewer-video-transcript-toggle"
-                                      onClick={(e) => {e.stopPropagation();setViewerVideoTranscriptExpanded((value) => !value);}}>
-                                      
-                                                   {viewerVideoTranscriptExpanded ? '收起转写' : `查看完整转写（${videoTranscriptSegments.length} 段）`}
-                                                 </button> :
-                                    null}
-                                             </> :
-
-                                  <p className="viewer-video-transcript-empty">{videoTranscriptStatusText}</p>
-                                  }
-                                         </section> :
-                                null}
+                                       {videoTranscript && <VideoTranscript key={currentViewerPhotoId} transcript={videoTranscript} onSeek={seekViewerVideo} />}
                                        {videoNarrative.length ?
                                 <section className="viewer-video-semantic-section">
                                            <h4>叙事索引</h4>
@@ -7436,13 +5626,14 @@ function ProjectDetailInner({
                                  </> :
 
                             <>
-                                   {!editable && hasDesc ? <div className="viewer-description">{description}</div> : null}
-                                   {!editable && hasTags ? <div className="viewer-semantic-tags">{tags.map((tag, index) => <span key={index} className="viewer-semantic-tag">{tag}</span>)}</div> : null}
+                                   {!editable && <PhotoDescription summary={description} tags={tags}
+                                     descriptionSource={!readOnly && meta.descriptionSource} tagsSource={!readOnly && meta.tagsSource} />}
                                  </>
                             }
                              </div> :
 
                           <div className="viewer-semantic-panel">
+                               {searchKeywordTrimmed && <SearchMatchEvidence evidence={meta.matchEvidence} />}
                                {pending && !hasDesc && !hasTags &&
                             <div className="viewer-analysis-pending">
                                    <span className="detail-analysis-dot" />
@@ -7453,19 +5644,15 @@ function ProjectDetailInner({
                               key={state.photoId || viewerIndex}
                               photoId={state.photoId}
                               summary={editable ? '' : description}
+                              descriptionSource={!readOnly && meta.descriptionSource} tags={editable ? null : tags} tagsSource={!readOnly && meta.tagsSource}
                               initialDetail={meta.detailedDescription}
+                              initialOcr={readOnly ? null : meta.ocrText}
+                              matchEvidence={!readOnly && searchKeywordTrimmed && meta.matchEvidence}
                               initialPeopleEnabled={meta.personObservationsEnabled}
                               analysisStatus={state.aiStatus}
                               loadPhoto={readOnly ? undefined : getPhotoById}
                               loadPeople={readOnly ? undefined : getPhotoPersonObservations} />
                             
-                               {!editable && hasTags &&
-                            <div className="viewer-semantic-tags">
-                                   {tags.map((tag, i) =>
-                              <span key={i} className="viewer-semantic-tag">{tag}</span>
-                              )}
-                                 </div>
-                            }
                               {(() => {
                               const meta = photoMetas[viewerIndex] || {};
                               const quality = getPhotoAiQuality(meta);
@@ -7516,24 +5703,13 @@ function ProjectDetailInner({
                       <span>调色</span>
                     </button>
                   }
-                    <button
-                    type="button"
-                    className={`viewer-dock-btn viewer-dock-btn--info${viewerDetailsVisible && !viewerToneVisible ? ' is-active' : ''}`}
-                    aria-label={viewerDetailsVisible && !viewerToneVisible ? '隐藏信息' : '显示信息'}
-                    aria-expanded={viewerDetailsVisible && !viewerToneVisible}
-                    aria-controls="viewer-details-panel"
-                    title={viewerDetailsVisible && !viewerToneVisible ? '隐藏信息' : '显示信息'}
-                    onClick={() => {setViewerDetailsVisible(viewerToneVisible || !viewerDetailsVisible);setViewerToneVisible(false);}}>
-                    
-                      <IconListView />
-                      <span>信息</span>
-                    </button>
+                  <ViewerInfoButton open={viewerDetailsVisible && !viewerToneVisible} controls="viewer-details-panel"
+                    onClick={() => { setViewerDetailsVisible(viewerToneVisible || !viewerDetailsVisible); setViewerToneVisible(false); }} />
                   {(() => {
                     const meta = photoMetas?.[viewerIndex];
                     if (!meta || !meta.id) return null;
                     const hasRecommendTag = (photoTagsMap[meta.id] || []).includes('推荐');
-                    const hasAIRecommend = photoAILabelMap[meta.id] === 'recommended';
-                    if (!canEditTags || !canEditItem(meta) || hasRecommendTag || hasAIRecommend) return null;
+                    if (!canEditTags || !canEditItem(meta) || hasRecommendTag) return null;
                     return (
                       <button
                         type="button"

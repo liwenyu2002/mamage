@@ -1,3 +1,6 @@
+const { parseRecordId } = require('../lib/record_id');
+const { readPhotoTags: parseTags, exactPhotoTag } = require('../lib/photo_tags');
+const { getScopedOrgIdFromReq } = require('../lib/gallery_scope');
 // routes/projects.js
 const projectsDao = require('../lib/queries/projects');
 const express = require('express');
@@ -5,80 +8,13 @@ const { attachVideoProcessingState } = require('../lib/video_processing_state');
 const router = express.Router();
 const { pool } = require('../db');
 const { v4: uuidv4 } = require('uuid');
-const fs = require('fs');
-const path = require('path');
-const jwt = require('jsonwebtoken');
-const keys = require('../config/keys');
-const cosStorage = require('../lib/cos_storage');
+const { createHash } = require('node:crypto');
+const { populateReqUserFromAuthIfPresent } = require('../lib/request_user');
+const { cleanupPhotoFiles } = require('../lib/photo_files');
 const { buildMediaUrl } = require('../lib/media_access');
 const { usableFaceSql } = require('../lib/face_result_policy');
 const { createProjectPreviewReader } = require('../lib/project_previews');
 const readProjectPreviews = createProjectPreviewReader(pool);
-const JWT_SECRET = keys.JWT_SECRET;
-
-// 如果请求没有运行全量 authMiddleware，但前端仍然携带了 Bearer token，
-// 我们需要一个轻量的解析器来把用户 id 与 organization_id 加载进 req.user，
-// 以便公开的列表/详情路由在有 token 时能按照用户组织返回数据。
-async function populateReqUserFromAuthIfPresent(req) {
-  try {
-    if (req.user && req.user.id !== undefined) return; // already filled
-    const auth = req.get('authorization') || '';
-    const m = auth.match(/^Bearer\s+(.*)$/i);
-    if (!m) return;
-    const token = m[1];
-    let payload;
-    try { payload = jwt.verify(token, JWT_SECRET); } catch (e) { return; }
-    if (!payload || !payload.id) return;
-    try {
-      const u = await projectsDao.findAuthUser(pool, payload.id);
-      if (!u) return;
-      const org = (u.organization_id !== undefined && u.organization_id !== null) ? Number(u.organization_id) : null;
-      req.user = { id: u.id, role: u.role || null, organization_id: org };
-    } catch (e) {
-      // ignore DB errors here; leave req.user unset
-      return;
-    }
-  } catch (e) {
-    // swallow any unexpected errors; this helper must not break public routes
-    return;
-  }
-}
-
-function isDemoRequest(req) {
-  const raw = req && req.query ? String(req.query.demo || '').trim().toLowerCase() : '';
-  return raw === '1' || raw === 'true' || raw === 'yes' || raw === 'y';
-}
-
-function getScopedOrgIdFromReq(req) {
-  const authOrgId = req && req.user && req.user.organization_id !== undefined && req.user.organization_id !== null
-    ? parseInt(req.user.organization_id, 10)
-    : null;
-  if (authOrgId !== null && Number.isFinite(authOrgId)) return authOrgId;
-
-  if (!isDemoRequest(req)) return null;
-  const demoOrgRaw = process.env.DEMO_ORGANIZATION_ID || process.env.PUBLIC_ORGANIZATION_ID || '';
-  const demoOrgId = parseInt(String(demoOrgRaw).trim(), 10);
-  if (!Number.isFinite(demoOrgId) || demoOrgId <= 0) return null;
-  return demoOrgId;
-}
-
-// 上传根目录（和 upload.js/photos.js 保持一致）
-const uploadsAbsDir = keys.UPLOAD_ABS_DIR || path.join(__dirname, '..', 'uploads');
-const uploadRoot = uploadsAbsDir.replace(/\\/g, '/').toLowerCase().endsWith('/uploads')
-  ? uploadsAbsDir
-  : path.join(uploadsAbsDir, 'uploads');
-
-// 当部署到没有本地 uploads 的环境（例如 ECS）时，默认跳过本地文件删除/检查
-const skipLocalFileCheck = (() => {
-  const envVal = String(process.env.UPLOAD_SKIP_LOCAL_FILE_CHECK || '').trim().toLowerCase();
-  if (envVal === '1' || envVal === 'true' || envVal === 'yes') return true;
-  try {
-    const base = (keys.UPLOAD_BASE_URL || '').trim();
-    if (base && /^https?:\/\//i.test(base) && !/localhost|127\.0\.0\.1/.test(base)) return true;
-  } catch (e) { }
-  if (!keys.UPLOAD_ABS_DIR) return true;
-  return false;
-})();
 
 // 基于数据库的权限检查（使用 role_permissions 表）
 const { requirePermission } = require('../lib/permissions');
@@ -123,23 +59,6 @@ function parseMeta(meta) {
   return meta;
 }
 
-function parseTags(tags) {
-  if (!tags) return [];
-  if (Array.isArray(tags)) return tags;
-  if (typeof tags === 'string') {
-    const trimmed = tags.trim();
-    if (!trimmed) return [];
-    try {
-      const parsed = JSON.parse(trimmed);
-      if (Array.isArray(parsed)) return parsed;
-    } catch (e) {
-      return trimmed.split(',').map(s => s.trim()).filter(Boolean);
-    }
-    return [];
-  }
-  return [];
-}
-
 function parsePhotoAdjustments(adjustments, id) {
   if (!adjustments) return null;
   try { return require('../lib/photo_tone/artifacts.cjs').publicAdjustments(adjustments, id); }
@@ -148,26 +67,13 @@ function parsePhotoAdjustments(adjustments, id) {
 
 // 选择封面：优先选同时包含标签 '合影' 和 '推荐' 的最新照片，次优包含 '合影'，次优包含 '推荐'，否则取最新一张
 function chooseCoverFromPhotos(photoRows) {
-  if (!photoRows || photoRows.length === 0) return { id: null, url: null, thumbUrl: null };
-
-  // photoRows 假定按 created_at DESC, id DESC 排序（最新在前）
-  let preferBoth = null;
-  let preferHe = null; // 含 '合影'
-  let preferTui = null; // 含 '推荐'
-  let first = null;
-
-  for (const p of photoRows) {
+  let preferBoth, preferHe, preferTui, first;
+  for (const p of photoRows || []) {
     if (String(p.type || p.mediaType || '').toLowerCase() === 'video') continue;
     if (!first) first = p;
-    let tags = null;
-    try {
-      tags = parseTags(p.tags);
-    } catch (e) {
-      tags = [];
-    }
-    const hasHe = Array.isArray(tags) && tags.includes('合影');
-    const hasTui = Array.isArray(tags) && tags.includes('推荐');
-
+    const tags = parseTags(p.tags);
+    const hasHe = tags.includes('合影');
+    const hasTui = tags.includes('推荐');
     if (hasHe && hasTui && !preferBoth) preferBoth = p;
     if (hasHe && !preferHe) preferHe = p;
     if (hasTui && !preferTui) preferTui = p;
@@ -176,7 +82,7 @@ function chooseCoverFromPhotos(photoRows) {
   }
 
   const chosen = preferBoth || preferHe || preferTui || first;
-  return { id: chosen.id, url: chosen.url || null, thumbUrl: chosen.thumbUrl || null };
+  return { id: chosen?.id ?? null, url: chosen?.url || null, thumbUrl: chosen?.thumbUrl || null };
 }
 
 function mediaUrl(req, path, photoId) {
@@ -190,6 +96,8 @@ async function fetchProjectPreviewPhotos(projectIds, orgId, workspace, latestLim
   if (!ids.length) return [];
 
   const safeLatestLimit = Math.max(1, Math.min(12, Number(latestLimit) || 6));
+  const group = exactPhotoTag('ph', '合影');
+  const pick = exactPhotoTag('ph', '推荐');
   let sql = `
     SELECT
       ranked.id,
@@ -215,12 +123,8 @@ async function fetchProjectPreviewPhotos(projectIds, orgId, workspace, latestLim
         ROW_NUMBER() OVER (
           PARTITION BY ph.project_id
           ORDER BY
-            CASE
-              WHEN ph.tags LIKE '%合影%' AND ph.tags LIKE '%推荐%' THEN 0
-              WHEN ph.tags LIKE '%合影%' THEN 1
-              WHEN ph.tags LIKE '%推荐%' THEN 2
-              ELSE 3
-            END,
+            (${group.sql}) DESC,
+            (${pick.sql}) DESC,
             ph.created_at DESC,
             ph.id DESC
         ) AS coverRank
@@ -228,7 +132,7 @@ async function fetchProjectPreviewPhotos(projectIds, orgId, workspace, latestLim
       WHERE ph.project_id IN (?)
         AND (ph.type IS NULL OR ph.type <> 'video')
   `;
-  const params = [ids];
+  const params = [...group.params, ...pick.params, ids];
   if (orgId === null) {
     sql += ' AND ph.organization_id IS NULL';
   } else {
@@ -268,25 +172,26 @@ async function fetchProjectPreviewPhotos(projectIds, orgId, workspace, latestLim
   }
 }
 
-function normalizeTagsInput(input) {
-  if (input === undefined || input === null) return null;
-  let arr = [];
-  if (Array.isArray(input)) {
-    arr = input.map(String).map(s => s.trim()).filter(Boolean);
-  } else if (typeof input === 'string') {
-    const str = input.trim();
-    if (!str) arr = [];
-    else {
-      try {
-        const parsed = JSON.parse(str);
-        if (Array.isArray(parsed)) arr = parsed.map(String).map(s => s.trim()).filter(Boolean);
-        else arr = str.split(',').map(s => s.trim()).filter(Boolean);
-      } catch (e) {
-        arr = str.split(',').map(s => s.trim()).filter(Boolean);
-      }
+async function attachProjectCovers(list, req, orgId, workspace, includePreviews = false) {
+  const photos = await fetchProjectPreviewPhotos(list.map(project => project.id), orgId, workspace);
+  const byProject = Object.groupBy(photos, photo => photo.projectId);
+  for (const project of list) {
+    const rows = byProject[project.id] || [];
+    const cover = chooseCoverFromPhotos(rows);
+    project.coverUrl = mediaUrl(req, cover.url, cover.id);
+    project.coverThumbUrl = mediaUrl(req, cover.thumbUrl, cover.id);
+    if (includePreviews) {
+      project.previewImages = rows.slice(0, 6).map(photo => {
+        const thumbUrl = mediaUrl(req, photo.thumbUrl, photo.id);
+        return { id: photo.id, url: mediaUrl(req, photo.url, photo.id), thumbUrl, fullThumbUrl: thumbUrl, type: photo.type || null };
+      }).filter(photo => photo.url || photo.thumbUrl);
     }
   }
-  return arr.length ? arr : null;
+}
+
+function normalizeTagsInput(input) {
+  const tags = parseTags(input).map(String).map(tag => tag.trim()).filter(Boolean);
+  return tags.length ? tags : null;
 }
 
 function parseBooleanInput(value) {
@@ -326,10 +231,8 @@ function normalizeTimelineSectionsInput(input) {
     sections.push({ id, name, sectionTime, sortOrder });
   });
 
-  return sections.slice(0, 50).map((section, idx) => ({
-    ...section,
-    sortOrder: Number.isFinite(section.sortOrder) ? section.sortOrder : idx,
-  }));
+  if (sections.length > 50) throw new WorkspaceAccessError('TOO_MANY_TIMELINE_SECTIONS', 400);
+  return sections;
 }
 
 function getTimelineConfigFromBody(body) {
@@ -352,13 +255,13 @@ function serializeTimelineSection(row) {
   };
 }
 
-async function fetchTimelineSections(projectIds) {
+async function fetchTimelineSections(projectIds, db = pool) {
   const ids = (Array.isArray(projectIds) ? projectIds : [projectIds])
     .map((id) => Number(id))
     .filter((id) => Number.isFinite(id) && id > 0);
   if (!ids.length) return {};
 
-  const rows = await projectsDao.listTimelineSectionsByProjects(pool, ids);
+  const rows = await projectsDao.listTimelineSectionsByProjects(db, ids);
   const byProject = {};
   (rows || []).forEach((row) => {
     const key = String(row.projectId);
@@ -368,18 +271,27 @@ async function fetchTimelineSections(projectIds) {
   return byProject;
 }
 
-async function attachTimelineToProject(project) {
+async function attachTimelineToProject(project, db = pool, requireSections = false) {
   if (!project || !project.id) return project;
   try {
-    const byProject = await fetchTimelineSections([project.id]);
+    const byProject = await fetchTimelineSections([project.id], db);
     const sections = byProject[String(project.id)] || [];
     project.timelineSections = sections;
     project.timelineEnabled = projectTimelineEnabled(project.meta, sections);
   } catch (err) {
+    if (requireSections) throw err;
     project.timelineSections = [];
     project.timelineEnabled = Boolean(project.meta && project.meta.timelineEnabled);
   }
   return project;
+}
+
+// Fetch the response on the writing connection before commit so it describes this exact edit.
+async function readProjectWriteReceipt(conn, id) {
+  const project = await projectsDao.findProjectSummary(conn, id);
+  project.meta = parseMeta(project.meta);
+  project.tags = parseTags(project.tags);
+  return attachTimelineToProject(project, conn, Boolean(project.meta.timelineEnabled));
 }
 
 async function replaceTimelineSections(conn, projectId, sections) {
@@ -443,23 +355,7 @@ router.get('/', async (req, res) => {
 
     // 为所有项目批量查找照片并选封面（避免逐条查询）
     try {
-      const projIds = rows.map(r => r.id).filter(Boolean);
-      if (projIds.length) {
-        const photos = await fetchProjectPreviewPhotos(projIds, orgId, workspace);
-
-        const byProj = {};
-        for (const ph of photos) {
-          byProj[ph.projectId] = byProj[ph.projectId] || [];
-          byProj[ph.projectId].push(ph);
-        }
-
-        for (const item of list) {
-          const pRows = byProj[item.id] || [];
-          const cover = chooseCoverFromPhotos(pRows);
-          item.coverUrl = mediaUrl(req, cover.url, cover.id);
-          item.coverThumbUrl = mediaUrl(req, cover.thumbUrl, cover.id);
-        }
-      }
+      await attachProjectCovers(list, req, orgId, workspace);
     } catch (e) {
       console.error('[GET /api/projects] cover selection error:', e && e.message ? e.message : e);
     }
@@ -492,7 +388,7 @@ router.get('/scenery', async (req, res) => {
         p.uuid,
         p.name AS projectName,
         p.description,
-        p.event_date AS eventDate,
+        CAST(p.event_date AS CHAR) AS eventDate,
         p.meta,
         p.photo_ids AS photoIds,
         p.tags,
@@ -526,7 +422,7 @@ router.get('/scenery', async (req, res) => {
           p.uuid,
           p.name AS projectName,
           p.description,
-          p.event_date AS eventDate,
+          CAST(p.event_date AS CHAR) AS eventDate,
           p.meta,
           p.photo_ids AS photoIds,
           p.tags,
@@ -567,11 +463,7 @@ router.get('/scenery', async (req, res) => {
       photos = rows || [];
     }
 
-    const byProj = {};
-    for (const ph of photos) {
-      byProj[ph.projectId] = byProj[ph.projectId] || [];
-      byProj[ph.projectId].push(ph);
-    }
+    const byProj = Object.groupBy(photos, photo => photo.projectId);
 
     const result = projRows.map(p => ({
       ...p,
@@ -580,6 +472,7 @@ router.get('/scenery', async (req, res) => {
       tags: parseTags(p.tags),
       photos: (byProj[p.id] || []).map(ph => ({
         ...ph,
+        tags: parseTags(ph.tags, null),
         url: mediaUrl(req, ph.url, ph.id),
         thumbUrl: mediaUrl(req, ph.thumbUrl, ph.id)
       }))
@@ -606,8 +499,8 @@ router.get('/list', async (req, res) => {
     const sortKey = String(req.query.sort || 'createdAt').trim() === 'eventDate' ? 'eventDate' : 'createdAt';
     const orderDir = String(req.query.order || 'desc').trim().toLowerCase() === 'asc' ? 'ASC' : 'DESC';
     const orderBySql = sortKey === 'eventDate'
-      ? `p.event_date ${orderDir}, p.created_at DESC`
-      : `p.created_at ${orderDir}`;
+      ? `p.event_date ${orderDir}, p.created_at DESC, p.id DESC`
+      : `p.created_at ${orderDir}, p.id ${orderDir}`;
 
 
     if (!Number.isFinite(page) || page <= 0) page = 1;
@@ -621,9 +514,8 @@ router.get('/list', async (req, res) => {
     if (keyword) {
 
       const like = `%${keyword}%`;
-      // 在项目名、描述、meta、photo_ids 上做模糊匹配
-      whereClauses.push('(p.name LIKE ? OR p.description LIKE ? OR p.meta LIKE ? OR p.photo_ids LIKE ? OR p.tags LIKE ?)');
-      params.push(like, like, like, like, like);
+      whereClauses.push('(p.name LIKE ? OR p.description LIKE ? OR p.meta LIKE ? OR p.photo_ids LIKE ? OR p.tags LIKE ? OR p.event_date LIKE ?)');
+      params.push(like, like, like, like, like, like);
     }
 
     // 时间筛选（闭区间，YYYY-MM-DD）：作用在"有效时间"上——活动时间优先，没填的回退创建日期
@@ -690,30 +582,7 @@ router.get('/list', async (req, res) => {
 
     // 为分页列表中的项目批量查封面（优先 '合影' + '推荐'）
     try {
-      const projIds = rows.map(r => r.id).filter(Boolean);
-      if (projIds.length) {
-        const photos = await fetchProjectPreviewPhotos(projIds, orgId, workspace);
-
-        const byProj = {};
-        for (const ph of photos) {
-          byProj[ph.projectId] = byProj[ph.projectId] || [];
-          byProj[ph.projectId].push(ph);
-        }
-
-        for (const item of list) {
-          const pRows = byProj[item.id] || [];
-          const cover = chooseCoverFromPhotos(pRows);
-          item.coverUrl = mediaUrl(req, cover.url, cover.id);
-          item.coverThumbUrl = mediaUrl(req, cover.thumbUrl, cover.id);
-          item.previewImages = pRows.filter((ph) => String(ph.type || '').toLowerCase() !== 'video').slice(0, 6).map((ph) => ({
-            id: ph.id,
-            url: mediaUrl(req, ph.url, ph.id),
-            thumbUrl: mediaUrl(req, ph.thumbUrl, ph.id),
-            fullThumbUrl: mediaUrl(req, ph.thumbUrl, ph.id),
-            type: ph.type || null,
-          })).filter((ph) => ph && (ph.url || ph.thumbUrl));
-        }
-      }
+      await attachProjectCovers(list, req, orgId, workspace, true);
     } catch (e) {
       console.error('[GET /api/projects/list] cover selection error:', e && e.message ? e.message : e);
     }
@@ -825,7 +694,7 @@ router.get('/:id', async (req, res) => {
         p.uuid,
         p.name AS projectName,
         p.description,
-        p.event_date AS eventDate,
+        CAST(p.event_date AS CHAR) AS eventDate,
         p.meta,
         p.photo_ids AS photoIds,
         p.tags,
@@ -871,6 +740,8 @@ router.get('/:id', async (req, res) => {
         ph.title,
         ph.original_filename AS originalFilename,
         ph.description,
+        ph.description_source AS descriptionSource,
+        ph.tags_source AS tagsSource,
         ph.adjustments,
         ph.tags,
         ph.ai_status AS aiStatus,
@@ -918,6 +789,7 @@ router.get('/:id', async (req, res) => {
 
     project.photos = photoRows.map((p) => ({
       ...p,
+      tags: parseTags(p.tags, null),
       url: mediaUrl(req, p.url, p.id),
       thumbUrl: mediaUrl(req, p.thumbUrl, p.id),
       publicDownloadUrl: mediaUrl(req, p.publicDownloadUrl, p.id),
@@ -1040,7 +912,10 @@ router.post('/', requirePermission('projects.create'), (req, res, next) => {
       return res.status(400).json({ error: 'INVALID_IMPORT_URL', message: '请填写公开的 HTTPS 相册链接' });
     }
 
-    const uuid = uuidv4();
+    const requestId = body.clientRequestId;
+    if (requestId != null && (typeof requestId !== 'string' || !/^[a-zA-Z0-9_-]{1,64}$/.test(requestId))) {
+      return res.status(400).json({error:'INVALID_CREATE_REQUEST_ID'});
+    }
     const adminId = req.user && req.user.id ? req.user.id : null;
     const orgId = req.user && (req.user.organization_id !== undefined && req.user.organization_id !== null) ? parseInt(req.user.organization_id, 10) : null;
     const workspace = await resolveWorkspace(req);
@@ -1061,64 +936,52 @@ router.post('/', requirePermission('projects.create'), (req, res, next) => {
       });
     }
 
-    let result;
-    let importJobId = null;
+    const row = {uuid:uuidv4(), name:finalName, description:finalDesc, eventDate:rawEventDate,
+      metaJson:JSON.stringify(metaObj), tagsJson:tagsArr ? JSON.stringify(tagsArr) : null, adminId, orgId, unitId};
+    const hash = requestId && createHash('sha256').update(JSON.stringify([
+      orgId, unitId, finalName, finalDesc, rawEventDate, metaObj, tagsArr, timelineConfig.sections, importSource?.sourceUrl,
+    ])).digest('hex');
+    let project, newImportJobId;
     const conn = await pool.getConnection();
     try {
       await conn.beginTransaction();
-      try {
-        result = await projectsDao.insertProjectFull(conn, { uuid, name: finalName, description: finalDesc,
-          eventDate: rawEventDate, metaJson: JSON.stringify(metaObj),
-          tagsJson: tagsArr ? JSON.stringify(tagsArr) : null, adminId, orgId, unitId });
-      } catch (e) {
-        if (e && (e.code === 'ER_BAD_FIELD_ERROR' || (e.message && e.message.indexOf('Unknown column') !== -1))) {
-          // projects.organization_id column doesn't exist; retry without it for compatibility with older DB schemas
-          result = await projectsDao.insertProjectLegacy(conn, { uuid, name: finalName, description: finalDesc,
-            eventDate: rawEventDate, metaJson: JSON.stringify(metaObj),
-            tagsJson: tagsArr ? JSON.stringify(tagsArr) : null, adminId });
-        } else {
-          throw e;
+      const previous = requestId ? await projectsDao.lockCreationReceipt(conn, adminId, requestId, hash) : null;
+      if (previous && previous.request_hash !== hash) throw new WorkspaceAccessError('CREATE_REQUEST_CHANGED', 409);
+      let projectId = previous?.project_id;
+      let importJobId = previous?.import_job_id || null;
+      if (projectId) {
+        await requireProjectAccess(req, projectId, 'read', conn);
+      } else {
+        let inserted;
+        try { inserted = await projectsDao.insertProjectFull(conn, row); }
+        catch (error) {
+          if (error.code !== 'ER_BAD_FIELD_ERROR' && !String(error.message).includes('Unknown column')) throw error;
+          inserted = await projectsDao.insertProjectLegacy(conn, row);
         }
+        projectId = inserted.insertId;
+        if (timelineConfig.enabled) await replaceTimelineSections(conn, projectId, timelineConfig.sections);
+        if (importSource) {
+          importJobId = await insertJob(conn, {source:importSource, projectId, organizationId:orgId, unitId, requestedBy:adminId});
+          newImportJobId = importJobId;
+        }
+        if (requestId) await projectsDao.finishCreationReceipt(conn, adminId, requestId, projectId, importJobId);
       }
-
-      const newId = result.insertId;
-      if (timelineConfig.enabled) {
-        await replaceTimelineSections(conn, newId, timelineConfig.sections);
-      }
-      if (importSource) {
-        importJobId = await insertJob(conn, {
-          source: importSource, projectId: newId, organizationId: orgId,
-          unitId, requestedBy: adminId,
-        });
-      }
-      await conn.commit();
-      if (importJobId) externalImportWorker.wake();
-
-      const project = await projectsDao.findProjectSummary(pool, newId);
-      project.meta = parseMeta(project.meta);
-      project.tags = parseTags(project.tags);
-      await attachTimelineToProject(project);
+      project = await readProjectWriteReceipt(conn, projectId);
+      if (workspace.ownPhotosOnly) delete project.photoIds;
+      project.coverFullUrl = null;
+      project.coverFullThumbUrl = null;
       if (importJobId) project.externalImportJobId = importJobId;
-
-      // 计算封面（如果有照片）并填充为可访问的完整 URL
-      try {
-        const photos = await projectsDao.listProjectPhotosForCover(pool, newId);
-        const cover = chooseCoverFromPhotos(photos);
-        project.coverFullUrl = mediaUrl(req, cover.url, cover.id);
-        project.coverFullThumbUrl = mediaUrl(req, cover.thumbUrl, cover.id);
-      } catch (e) {
-        project.coverFullUrl = null;
-        project.coverFullThumbUrl = null;
-      }
-
-      res.json(project);
+      await conn.commit();
     } catch (e) {
       try { await conn.rollback(); } catch (_) { }
       throw e;
     } finally {
       conn.release();
     }
+    if (newImportJobId) externalImportWorker.wake();
+    return res.json(project);
   } catch (err) {
+    if (sendWorkspaceError(res, err)) return;
     console.error('[POST /api/projects] error:', err);
     res.status(500).json({ error: 'Internal server error' });
   }
@@ -1137,9 +1000,10 @@ router.post('/:id/update', requirePermission('projects.update'), async (req, res
     const body = req.body || {};
 
     const finalName = (body.projectName || body.name || body.title || '').trim();
-    const finalDesc = (body.description || body.desc || '').trim();
-    const rawEventDate = (body.eventDate || '').trim() || null;
-    const tagsArr = normalizeTagsInput(body.tags);
+    const description = body.description === undefined && body.desc === undefined
+      ? undefined : (body.description ?? body.desc ?? '').trim();
+    const eventDate = body.eventDate === undefined ? undefined : (body.eventDate || '').trim() || null;
+    const tags = normalizeTagsInput(body.tags);
     const timelineFieldsProvided = body.timelineEnabled !== undefined
       || body.timeline_enabled !== undefined
       || body.timelineSections !== undefined
@@ -1164,6 +1028,8 @@ router.post('/:id/update', requirePermission('projects.update'), async (req, res
       ownershipSql += ' AND organization_id = ?';
       ownershipParams.push(orgId);
     }
+    const workspace = await resolveWorkspace(req);
+    let project;
     const conn = await pool.getConnection();
     try {
       await conn.beginTransaction();
@@ -1174,16 +1040,20 @@ router.post('/:id/update', requirePermission('projects.update'), async (req, res
       }
       await requireProjectAccess(req, id, 'metadata', conn);
       const metaObj = parseMeta(ownRows[0].meta);
-      if (rawEventDate) metaObj.eventDate = rawEventDate;
-      else delete metaObj.eventDate;
+      if (eventDate) metaObj.eventDate = eventDate;
+      else if (eventDate === null) delete metaObj.eventDate;
       if (timelineConfig) metaObj.timelineEnabled = Boolean(timelineConfig.enabled);
-      await projectsDao.updateProjectMeta(conn, { id, name: finalName, description: finalDesc,
-        eventDate: rawEventDate, metaJson: JSON.stringify(metaObj),
-        tagsJson: tagsArr ? JSON.stringify(tagsArr) : null });
+      await projectsDao.updateProjectMeta(conn, {
+        id, name: finalName, description, eventDate,
+        metaJson: eventDate !== undefined || timelineConfig ? JSON.stringify(metaObj) : undefined,
+        tagsJson: body.tags === undefined ? undefined : tags && JSON.stringify(tags),
+      });
       if (timelineConfig) {
         await replaceTimelineSections(conn, id, timelineConfig.enabled ? timelineConfig.sections : []);
         await projectsDao.clearOrphanSectionAssignments(conn, id);
       }
+      project = await readProjectWriteReceipt(conn, id);
+      if (workspace.ownPhotosOnly) delete project.photoIds;
       await conn.commit();
     } catch (e) {
       try { await conn.rollback(); } catch (_) { }
@@ -1192,14 +1062,6 @@ router.post('/:id/update', requirePermission('projects.update'), async (req, res
       conn.release();
     }
 
-    const project = await projectsDao.findProjectSummary(pool, id);
-    project.meta = parseMeta(project.meta);
-    project.tags = parseTags(project.tags);
-    await attachTimelineToProject(project);
-
-    // 计算封面（保持与列表/详情一致的行为）
-    const workspace = await resolveWorkspace(req);
-    if (workspace.ownPhotosOnly) delete project.photoIds;
     const owner = photoOwnerFilter(workspace);
     try {
       const photos = await projectsDao.listProjectPhotosForCoverScoped(pool, { projectId: id, owner });
@@ -1223,151 +1085,95 @@ router.post('/:id/update', requirePermission('projects.update'), async (req, res
 // 时间线环节单条 CRUD（projects.update）
 // ==============================
 
-// 项目 org 归属校验，返回 {id} 或 null
-async function findScopedProject(req, projectId) {
-  await requireProjectAccess(req, projectId, 'metadata');
-  const orgId = req.user && (req.user.organization_id !== undefined && req.user.organization_id !== null) ? parseInt(req.user.organization_id, 10) : null;
-  return projectsDao.findScopedProjectId(pool, { projectId, orgId });
+// All timeline edits take the same parent lock as an album-wide update.
+function timelineEdit(status, action) {
+  return async (req, res) => {
+    const projectId = Number(req.params.id);
+    const rawSection = req.params.sectionId;
+    const sectionId = parseRecordId(rawSection);
+    if (rawSection !== undefined && !sectionId) {
+      return res.status(400).json({ error: 'Invalid id' });
+    }
+    let conn;
+    try {
+      conn = await pool.getConnection();
+      await conn.beginTransaction();
+      const locked = await projectsDao.lockScopedProject(conn, { id: projectId, orgId: req.user?.organization_id ?? null });
+      if (!locked.length) throw new WorkspaceAccessError('Project not found', 404);
+      await requireProjectAccess(req, projectId, 'metadata', conn);
+      const receipt = await action(conn, projectId, sectionId, req.body || {});
+      await conn.commit();
+      return res.status(status).json(receipt);
+    } catch (err) {
+      if (conn) await conn.rollback().catch(() => {});
+      if (err.code === 'SECTION_NAME_EXISTS') return res.status(409).json({ error: err.code, message: '同名环节已存在' });
+      if (sendWorkspaceError(res, err)) return;
+      console.error('[projects.timeline]', req.method, err);
+      return res.status(500).json({ error: 'Internal server error' });
+    } finally {
+      conn?.release();
+    }
+  };
 }
 
-// 新建环节
-router.post('/:id/timeline-sections', requirePermission('projects.update'), async (req, res) => {
-  try {
-    const projectId = parseInt(req.params.id, 10);
-    if (!Number.isFinite(projectId) || projectId <= 0) return res.status(400).json({ error: 'Invalid project id' });
-    if (!(await findScopedProject(req, projectId))) return res.status(404).json({ error: 'Project not found' });
+async function availableSectionName(conn, projectId, rawName, excludeId = null) {
+  const name = String(rawName || '').trim().slice(0, 100);
+  if (!name) throw new WorkspaceAccessError('SECTION_NAME_REQUIRED', 400);
+  const matches = await projectsDao.findTimelineSectionByName(conn, projectId, name, excludeId);
+  if (matches.length) throw new WorkspaceAccessError('SECTION_NAME_EXISTS', 409);
+  return name;
+}
 
-    const name = String((req.body && req.body.name) || '').trim().slice(0, 100);
-    if (!name) return res.status(400).json({ error: 'SECTION_NAME_REQUIRED' });
-    const sectionTime = String((req.body && (req.body.sectionTime || req.body.section_time)) || '').trim().slice(0, 64) || null;
+router.post('/:id/timeline-sections', requirePermission('projects.update'), timelineEdit(201, async (conn, projectId, _sectionId, body) => {
+  const name = await availableSectionName(conn, projectId, body.name);
+  const sectionTime = String(body.sectionTime ?? body.section_time ?? '').trim().slice(0, 64) || null;
+  const sortOrder = await projectsDao.nextTimelineSortOrder(conn, projectId);
+  const fields = { projectId, name, sectionTime, sortOrder };
+  const result = await projectsDao.insertTimelineSection(conn, fields);
+  return serializeTimelineSection({ id: result.insertId, ...fields });
+}));
 
-    const dups = await projectsDao.findTimelineSectionByName(pool, projectId, name);
-    if (dups && dups.length) return res.status(409).json({ error: 'SECTION_NAME_EXISTS', message: '同名环节已存在' });
-
-    const sortOrder = await projectsDao.nextTimelineSortOrder(pool, projectId);
-    const result = await projectsDao.insertTimelineSectionDirect(pool, { projectId, name, sectionTime, sortOrder });
-    return res.status(201).json(serializeTimelineSection({ id: result.insertId, projectId, name, sectionTime, sortOrder }));
-  } catch (err) {
-    if (sendWorkspaceError(res, err)) return;
-    console.error('[POST /api/projects/:id/timeline-sections] error:', err);
-    return res.status(500).json({ error: 'Internal server error' });
+router.patch('/:id/timeline-sections/:sectionId', requirePermission('projects.update'), timelineEdit(200, async (conn, projectId, sectionId, body) => {
+  const sets = [];
+  const params = [];
+  if (body.name !== undefined) {
+    params.push(await availableSectionName(conn, projectId, body.name, sectionId));
+    sets.push('name = ?');
   }
-});
-
-// 重命名/改时间（重命名不影响照片归属）
-router.patch('/:id/timeline-sections/:sectionId', requirePermission('projects.update'), async (req, res) => {
-  try {
-    const projectId = parseInt(req.params.id, 10);
-    const sectionId = parseInt(req.params.sectionId, 10);
-    if (!Number.isFinite(projectId) || projectId <= 0 || !Number.isFinite(sectionId) || sectionId <= 0) {
-      return res.status(400).json({ error: 'Invalid id' });
-    }
-    if (!(await findScopedProject(req, projectId))) return res.status(404).json({ error: 'Project not found' });
-
-    const rows = await projectsDao.findTimelineSectionById(pool, sectionId, projectId);
-    if (!rows || !rows.length) return res.status(404).json({ error: 'Section not found' });
-
-    const sets = [];
-    const params = [];
-    if (req.body && req.body.name !== undefined) {
-      const name = String(req.body.name || '').trim().slice(0, 100);
-      if (!name) return res.status(400).json({ error: 'SECTION_NAME_REQUIRED' });
-      const dups = await projectsDao.findTimelineSectionByName(pool, projectId, name, sectionId);
-      if (dups && dups.length) return res.status(409).json({ error: 'SECTION_NAME_EXISTS', message: '同名环节已存在' });
-      sets.push('name = ?');
-      params.push(name);
-    }
-    if (req.body && (req.body.sectionTime !== undefined || req.body.section_time !== undefined)) {
-      const sectionTime = String(req.body.sectionTime ?? req.body.section_time ?? '').trim().slice(0, 64) || null;
-      sets.push('section_time = ?');
-      params.push(sectionTime);
-    }
-    if (req.body && (req.body.sortOrder !== undefined || req.body.sort_order !== undefined)) {
-      const so = Number(req.body.sortOrder ?? req.body.sort_order);
-      if (Number.isFinite(so) && so >= 0) { sets.push('sort_order = ?'); params.push(Math.floor(so)); }
-    }
-    if (!sets.length) return res.status(400).json({ error: 'NO_FIELDS' });
-
-    await projectsDao.updateTimelineSectionFields(pool, { sets, params, sectionId, projectId });
-    const row = await projectsDao.findTimelineSectionRow(pool, sectionId);
-    return res.json(serializeTimelineSection(row));
-  } catch (err) {
-    if (sendWorkspaceError(res, err)) return;
-    console.error('[PATCH /api/projects/:id/timeline-sections/:sectionId] error:', err);
-    return res.status(500).json({ error: 'Internal server error' });
+  if (body.sectionTime !== undefined || body.section_time !== undefined) {
+    sets.push('section_time = ?');
+    params.push(String(body.sectionTime ?? body.section_time ?? '').trim().slice(0, 64) || null);
   }
-});
-
-// 删除环节：照片回落"未归类"（timeline_section_id 无外键，必须显式回落）
-router.delete('/:id/timeline-sections/:sectionId', requirePermission('projects.update'), async (req, res) => {
-  try {
-    const projectId = parseInt(req.params.id, 10);
-    const sectionId = parseInt(req.params.sectionId, 10);
-    if (!Number.isFinite(projectId) || projectId <= 0 || !Number.isFinite(sectionId) || sectionId <= 0) {
-      return res.status(400).json({ error: 'Invalid id' });
+  if (body.sortOrder !== undefined || body.sort_order !== undefined) {
+    const order = Math.floor(Number(body.sortOrder ?? body.sort_order));
+    if (Number.isSafeInteger(order) && order >= 0 && order <= 0xffffffff) {
+      sets.push('sort_order = ?');
+      params.push(order);
     }
-    if (!(await findScopedProject(req, projectId))) return res.status(404).json({ error: 'Project not found' });
-
-    const conn = await pool.getConnection();
-    try {
-      await conn.beginTransaction();
-      const removed = await projectsDao.deleteTimelineSection(conn, { sectionId, projectId });
-      if (!removed) {
-        await conn.rollback();
-        return res.status(404).json({ error: 'Section not found' });
-      }
-      const unassigned = await projectsDao.unassignPhotosFromSection(conn, { projectId, sectionId });
-      await conn.commit();
-      return res.json({ ok: true, unassignedPhotos: unassigned });
-    } catch (err) {
-      try { await conn.rollback(); } catch (e) { }
-      throw err;
-    } finally {
-      try { conn.release(); } catch (e) { }
-    }
-  } catch (err) {
-    if (sendWorkspaceError(res, err)) return;
-    console.error('[DELETE /api/projects/:id/timeline-sections/:sectionId] error:', err);
-    return res.status(500).json({ error: 'Internal server error' });
   }
-});
+  if (!sets.length) throw new WorkspaceAccessError('NO_FIELDS', 400);
+  await projectsDao.updateTimelineSectionFields(conn, { sets, params, sectionId, projectId });
+  const row = await projectsDao.findTimelineSectionRow(conn, sectionId, projectId);
+  if (!row) throw new WorkspaceAccessError('Section not found', 404);
+  return serializeTimelineSection(row);
+}));
 
-// 排序：按数组顺序写 sort_order
-router.post('/:id/timeline-sections/reorder', requirePermission('projects.update'), async (req, res) => {
-  try {
-    const projectId = parseInt(req.params.id, 10);
-    if (!Number.isFinite(projectId) || projectId <= 0) return res.status(400).json({ error: 'Invalid project id' });
-    if (!(await findScopedProject(req, projectId))) return res.status(404).json({ error: 'Project not found' });
+router.delete('/:id/timeline-sections/:sectionId', requirePermission('projects.update'), timelineEdit(200, async (conn, projectId, sectionId) => {
+  const removed = await projectsDao.deleteTimelineSection(conn, { sectionId, projectId });
+  if (!removed) throw new WorkspaceAccessError('Section not found', 404);
+  const unassignedPhotos = await projectsDao.unassignPhotosFromSection(conn, { projectId, sectionId });
+  return { ok: true, unassignedPhotos };
+}));
 
-    const ids = Array.isArray(req.body && req.body.sectionIds)
-      ? req.body.sectionIds.map((v) => parseInt(v, 10)).filter((n) => Number.isFinite(n) && n > 0)
-      : [];
-    if (!ids.length || ids.length > 50) return res.status(400).json({ error: 'INVALID_SECTION_IDS' });
-    if (new Set(ids).size !== ids.length) return res.status(400).json({ error: 'DUPLICATE_SECTION_IDS' });
-
-    const rows = await projectsDao.listSectionIdsInProject(pool, { projectId, ids });
-    if (rows.length !== ids.length) return res.status(400).json({ error: 'SECTION_NOT_IN_PROJECT' });
-
-    const conn = await pool.getConnection();
-    try {
-      await conn.beginTransaction();
-      for (let i = 0; i < ids.length; i += 1) {
-        await projectsDao.writeSectionSortOrder(conn, { projectId, sectionId: ids[i], sortOrder: i });
-      }
-      await conn.commit();
-    } catch (err) {
-      try { await conn.rollback(); } catch (e) { }
-      throw err;
-    } finally {
-      try { conn.release(); } catch (e) { }
-    }
-    return res.json({ ok: true });
-  } catch (err) {
-    if (sendWorkspaceError(res, err)) return;
-    console.error('[POST /api/projects/:id/timeline-sections/reorder] error:', err);
-    return res.status(500).json({ error: 'Internal server error' });
-  }
-});
+router.post('/:id/timeline-sections/reorder', requirePermission('projects.update'), timelineEdit(200, async (conn, projectId, _sectionId, body) => {
+  const ids = Array.isArray(body.sectionIds) ? body.sectionIds.map(parseRecordId) : [];
+  if (!ids.length || ids.includes(null)) throw new WorkspaceAccessError('INVALID_SECTION_IDS', 400);
+  if (new Set(ids).size !== ids.length) throw new WorkspaceAccessError('DUPLICATE_SECTION_IDS', 400);
+  const members = new Set((await projectsDao.lockTimelineSections(conn, projectId)).map(row => Number(row.id)));
+  if (ids.some(id => !members.has(id))) throw new WorkspaceAccessError('SECTION_NOT_IN_PROJECT', 400);
+  await projectsDao.reorderTimelineSections(conn, projectId, ids);
+  return { ok: true };
+}));
 
 // ==============================
 // 6. 删除项目：DELETE /api/projects/:id  (仅 admin)
@@ -1386,8 +1192,7 @@ router.delete('/:id', requirePermission('projects.delete'), async (req, res) => 
     try {
       await conn.beginTransaction();
 
-      let ownSql = 'SELECT id FROM projects WHERE id = ?';
-      const ownRows = await projectsDao.lockProjectsForDelete(conn, { id, orgId });
+      const ownRows = await projectsDao.lockScopedProject(conn, { id, orgId });
       if (!ownRows.length) {
         await conn.rollback();
         return res.status(404).json({ error: 'project not found' });
@@ -1420,46 +1225,12 @@ router.delete('/:id', requirePermission('projects.delete'), async (req, res) => 
       try { conn.release(); } catch (e) { }
     }
 
-    const storageDeleteResult = await cosStorage.deleteObjectsForPhotoRows(photos);
-    if (storageDeleteResult.errors && storageDeleteResult.errors.length) {
-      console.error('[projects.delete] COS delete errors:', storageDeleteResult.errors);
-    }
-
-    const deletedFiles = [];
-    const notFoundFiles = [];
-    async function tryUnlink(absPath) {
-      try {
-        await fs.promises.unlink(absPath);
-        deletedFiles.push(absPath);
-      } catch (err) {
-        if (err && err.code === 'ENOENT') notFoundFiles.push(absPath);
-        else console.error('[projects.delete] unlink error:', absPath, err && err.message ? err.message : err);
-      }
-    }
-
-    if (!skipLocalFileCheck) {
-      for (const p of photos) {
-        if (p.url && !/^https?:\/\//i.test(String(p.url))) {
-          let rel = p.url.replace(/^\/uploads[\\\/]/, '');
-          rel = rel.split('/').join(path.sep);
-          await tryUnlink(path.join(uploadRoot, rel));
-        }
-        if (p.thumbUrl && !/^https?:\/\//i.test(String(p.thumbUrl))) {
-          let rel = p.thumbUrl.replace(/^\/uploads[\\\/]/, '');
-          rel = rel.split('/').join(path.sep);
-          await tryUnlink(path.join(uploadRoot, rel));
-        }
-      }
-    }
-
+    const cleanup = await cleanupPhotoFiles(photos);
     res.json({
       success: true,
       deletedProjectId: id,
       deletedPhotoIds: photos.map(p => p.id),
-      storageDeleted: storageDeleteResult.deleted || [],
-      storageErrors: storageDeleteResult.errors || [],
-      deletedFiles,
-      notFoundFiles
+      ...cleanup
     });
   } catch (err) {
     if (sendWorkspaceError(res, err)) return;

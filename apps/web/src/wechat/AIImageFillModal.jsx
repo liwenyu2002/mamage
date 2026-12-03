@@ -1,122 +1,97 @@
 import React from 'react';
-import { Modal, Toast } from '../ui';
-import { request, resolveAssetUrl } from '../services/request';
+import { Modal } from '../ui';
+import { searchPhotos } from '../services/photoQueryService';
+import { mapConcurrent } from '../../../server/lib/editor_shared/mapConcurrent.mjs';
+import { pickerPhoto } from './pickerPhoto';
 
-// AI 自动配图：扫描画布中的占位图（imageCard 且 src 为 data: 占位 SVG），按每张占位图
-// 的语义标签（caption "占位图：特写镜头" → "特写镜头"）+ 推文标题构造搜索词，调用全库
-// AI 搜图（/api/photos/search smart=1，带"推荐"触发质量筛选），每槽位出候选供确认后
-// 一次性批量替换。AI 不直接进稿：人只做一次总确认。
-const CANDIDATES = 6;
-
-function toCandidate(p) {
-  const thumb = resolveAssetUrl(p.thumbUrl || p.url || '');
-  const full = resolveAssetUrl(p.url || thumb);
-  const id = p.id != null ? String(p.id) : '';
-  if (!id || !thumb) return null;
-  return { id, thumbUrl: thumb, fullUrl: full || thumb, description: p.description || p.title || '', projectName: p.projectName || '' };
+export default function AIImageFillModal({ visible, ...props }) {
+  return visible ? <ImageFill {...props} /> : null;
 }
 
-export default function AIImageFillModal({ visible, onClose, slots, contextText, onApply }) {
-  // slots: [{uid, semantic}]；结果状态：slotUid -> { items, hint, selectedId, skipped }
+function ImageFill({ onClose, slots, headers, onApply }) {
   const [results, setResults] = React.useState({});
-  const [loading, setLoading] = React.useState(false);
-
-  React.useEffect(() => {
-    if (!visible) { setResults({}); setLoading(false); return undefined; }
-    if (!slots.length) return undefined;
-    let canceled = false;
+  const [loading, setLoading] = React.useState(true);
+  const active = React.useRef(null);
+  const load = React.useCallback(async (pending, signal) => {
     setLoading(true);
-    Promise.all(slots.map((slot) => {
-      // 标题常含诗意词（如"以星空为幕"）与照片描述词不匹配，只带槽位语义 + 质量词；
-      // 零结果时后端会自动放宽，语义太宽也优于空手而归
-      const q = [slot.semantic, '推荐'].filter(Boolean).join(' ');
-      return request('/api/photos/search', {
-        method: 'GET',
-        data: { q, smart: 1, page: 1, pageSize: CANDIDATES, sort: 'relevance' },
-      })
-        .then((d) => ({
-          slot,
-          items: (d && d.list ? d.list : []).map(toCandidate).filter(Boolean),
-          hint: ((d && d.search) || {}).relaxedHint || '',
-        }))
-        .catch(() => ({ slot, items: [], hint: '检索失败，可稍后单独重试' }));
-    })).then((all) => {
-      if (canceled) return;
-      const next = {};
-      all.forEach(({ slot, items, hint }) => {
-        next[slot.uid] = { items, hint, selectedId: items.length ? items[0].id : null, skipped: false };
+    const queries = [...new Set(pending.map(slot => slot.semantic))];
+    try {
+      const responses = await mapConcurrent(queries, 4, async semantic => {
+        try {
+          const data = await searchPhotos({ q: semantic + ' 推荐', pageSize: 6, headers, signal });
+          return [semantic, { items: (data.list || []).map(photo => pickerPhoto(photo)).filter(Boolean), hint: data.search?.relaxedHint }];
+        } catch {
+          return [semantic, { items: [], failed: true }];
+        }
+      }, signal);
+      if (signal.aborted) return;
+      const byQuery = new Map(responses);
+      setResults(previous => {
+        const next = { ...previous };
+        const used = new Set(Object.values(previous).filter(slot => !slot.skipped).map(slot => slot.selectedId));
+        for (const slot of pending) {
+          const result = byQuery.get(slot.semantic);
+          const selectedId = result.items.find(photo => !used.has(photo.id))?.id;
+          if (selectedId) used.add(selectedId);
+          next[slot.uid] = { ...result, selectedId, skipped: false };
+        }
+        return next;
       });
-      setResults(next);
-      setLoading(false);
-    });
-    return () => { canceled = true; };
-  }, [visible, slots, contextText]);
+    } catch (error) {
+      if (!signal.aborted) throw error;
+    } finally {
+      if (!signal.aborted) setLoading(false);
+    }
+  }, [headers]);
+  React.useEffect(() => {
+    const controller = new AbortController();
+    active.current = controller;
+    setResults({});
+    load(slots, controller.signal);
+    return () => controller.abort();
+  }, [slots, load]);
 
-  const choose = (uid, id) => setResults((prev) => ({ ...prev, [uid]: { ...prev[uid], selectedId: id, skipped: false } }));
-  const toggleSkip = (uid) => setResults((prev) => ({ ...prev, [uid]: { ...prev[uid], skipped: !prev[uid].skipped } }));
+  const update = (uid, fields) => setResults(previous => ({ ...previous, [uid]: { ...previous[uid], ...fields } }));
+  const failed = slots.filter(slot => results[slot.uid]?.failed);
+  const picks = slots.flatMap(({ uid }) => {
+    const row = results[uid];
+    const item = !row?.skipped && row?.items.find(photo => photo.id === row.selectedId);
+    return item ? [{ uid, item }] : [];
+  });
 
-  const chosenCount = Object.values(results).filter((r) => r && !r.skipped && r.selectedId && r.items.some((i) => i.id === r.selectedId)).length;
-
-  const apply = () => {
-    const picks = [];
-    Object.entries(results).forEach(([uid, r]) => {
-      if (!r || r.skipped || !r.selectedId) return;
-      const item = r.items.find((i) => i.id === r.selectedId);
-      if (item) picks.push({ uid, item });
-    });
-    if (!picks.length) { Toast.info('没有选中任何照片'); return; }
-    onApply(picks);
-    onClose();
-  };
-
-  return (
-    <Modal
-      visible={visible}
-      title="AI 配图 · 确认后替换占位图"
-      onCancel={onClose}
-      footer={null}
-      width={720}
-    >
-      <div className="aif-intro">按每张占位图的语义（{slots.map((s) => s.semantic).slice(0, 3).join(' / ')}{slots.length > 3 ? '…' : ''}）从全库智能检索，默认选第 1 张，可换选或跳过。</div>
-      {loading ? <div className="ppk-empty">AI 正在为 {slots.length} 张占位图检索照片…（首次约 5~15 秒）</div> : null}
-      {!loading && slots.map((slot) => {
-        const r = results[slot.uid] || { items: [], skipped: false };
-        return (
-          <div key={slot.uid} className="aif-slot">
-            <div className="aif-slot-head">
-              <span className="aif-slot-name">{slot.semantic}</span>
-              {r.hint ? <span className="aif-slot-hint">{r.hint}</span> : null}
-              <button type="button" className={`aif-skip${r.skipped ? ' is-on' : ''}`} onClick={() => toggleSkip(slot.uid)}>
-                {r.skipped ? '已跳过（点击恢复）' : '跳过此图'}
-              </button>
-            </div>
-            {r.items.length ? (
-              <div className="aif-cands">
-                {r.items.map((it) => (
-                  <button
-                    key={it.id}
-                    type="button"
-                    className={`aif-cand${(!r.skipped && r.selectedId === it.id) ? ' is-selected' : ''}`}
-                    onClick={() => choose(slot.uid, it.id)}
-                    title={`${it.description || ''}${it.projectName ? `（${it.projectName}）` : ''}`}
-                  >
-                    <img src={it.thumbUrl} alt={it.description || `#${it.id}`} loading="lazy" />
-                  </button>
-                ))}
-              </div>
-            ) : (
-              <div className="aif-none">没有检索到匹配照片，已跳过——可稍后用「AI 搜图」手动配</div>
-            )}
-          </div>
-        );
-      })}
-      {!loading ? (
-        <div className="aif-actions">
-          <button type="button" className="tpl-btn is-primary" disabled={!chosenCount} onClick={apply}>
-            替换 {chosenCount} 张占位图
-          </button>
+  return <Modal visible title="AI 配图" onCancel={onClose} footer={null} width={720}>
+    <div className="aif-intro">按图位检索照片。可换选或跳过，确认后才会替换。</div>
+    {loading && <div className="ppk-empty" role="status">正在检索候选照片…</div>}
+    {slots.map(slot => {
+      const row = results[slot.uid];
+      if (!row) return null;
+      return <div key={slot.uid} className="aif-slot">
+        <div className="aif-slot-head">
+          <span className="aif-slot-name">{slot.semantic}</span>
+          {row.hint && <span className="aif-slot-hint">{row.hint}</span>}
+          {row.items.length > 0 && <button type="button" className={`aif-skip${row.skipped ? ' is-on' : ''}`}
+            aria-pressed={row.skipped} onClick={() => update(slot.uid, { skipped: !row.skipped })}>{row.skipped ? '已跳过' : '跳过此图'}</button>}
         </div>
-      ) : null}
-    </Modal>
-  );
+        {row.items.length > 0 ? <>
+          <div className="aif-cands">
+            {row.items.map(it => <button key={it.id} type="button"
+              className={`aif-cand${!row.skipped && row.selectedId === it.id ? ' is-selected' : ''}`}
+              aria-pressed={!row.skipped && row.selectedId === it.id}
+              onClick={() => update(slot.uid, { selectedId: it.id, skipped: false })}
+              title={[it.description, it.projectTitle].filter(Boolean).join(' · ')}>
+              <img src={it.thumbUrl} alt={it.description || `照片 ${it.id}`} loading="lazy" />
+            </button>)}
+          </div>
+          {!row.selectedId && !row.skipped && <div className="aif-none">候选照片已用于其他图位，可点选复用。</div>}
+        </> : <div className="aif-none">{row.failed ? '检索暂时失败' : '没有匹配照片，此图位保留。'}</div>}
+      </div>;
+    })}
+    <div className="aif-actions">
+      {failed.length > 0 && <button type="button" className="tpl-btn" disabled={loading}
+        onClick={() => load(failed, active.current.signal)}>
+        重试 {failed.length} 个图位</button>}
+      <button type="button" className="tpl-btn is-primary" disabled={loading || !picks.length}
+        onClick={() => { onApply(picks); onClose(); }}>替换 {picks.length} 张占位图</button>
+    </div>
+  </Modal>;
 }

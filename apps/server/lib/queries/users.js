@@ -1,6 +1,11 @@
 // 用户 / 邀请码的 dao 层。权限判定与错误码留在 routes/users.js。
 const USER_COLUMNS = 'id, student_no, name, department, role, email, avatar_url, nickname, organization_id';
 
+async function findRequestUser(db, userId) {
+  const [rows] = await db.query('SELECT id, role, organization_id FROM users WHERE id = ? LIMIT 1', [userId]);
+  return rows[0] || null;
+}
+
 async function findByEmail(db, email) {
   const [rows] = await db.query('SELECT id FROM users WHERE email = ? LIMIT 1', [email]);
   return rows || [];
@@ -60,6 +65,7 @@ async function queryRaw(db, sql, params) {
 }
 
 module.exports = {
+  findRequestUser,
   USER_COLUMNS,
   findByEmail, findByStudentNo, findPublicById, findPasswordHash, findUserWithPermission, updatePassword, updateRole,
   insertInvitation, lockInvitationByCode, incrementInvitationUses, queryRaw,

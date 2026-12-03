@@ -33,7 +33,7 @@ require.cache[dbPath] = {
           return [feedbackRows];
         }
         if (sql.includes('FROM face_person_separations')) return [separationPairs];
-        if (sql.includes('FROM photo_faces')) {
+        if (sql.includes('JOIN photo_faces f ON f.photo_id = p.id')) {
           assert(sql.includes('f.model_name = ?') && sql.includes('f.model_version <=> ?'));
           return [rows];
         }

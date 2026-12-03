@@ -81,14 +81,14 @@ function fixture() {
   const pool = { query, getConnection: async () => conn };
   const access = load(require.resolve('../lib/workspace_access'), { '../db': { pool } });
   const policy = load(require.resolve('../lib/internal_share_policy'), { '../db': { pool }, './workspace_access': access });
-  const media = { buildMediaUrl: value => value || null,
-    buildShareOriginalUrl: value => String(value || '').startsWith('/uploads/') ? value : null };
+  const media = { buildMediaUrl: value => value || null };
   const shared = load(require.resolve('../lib/shared_albums'), { '../db': { pool }, './media_access': media, './workspace_access': access });
   const folders = require('../lib/folder_shares');
   const mediaAcl = load(require.resolve('../lib/media_access'), { '../db': { pool, UPLOAD_BASE_URL: 'http://media.test/api/image',
     buildUploadUrl: value => value ? 'http://media.test/api/image/' + String(value).replace(/^\//, '') : null },
     './cos_storage': { keyFromUrlOrPath: value => String(value || '').replace(/^\//, ''), isSafeKey: key => !key.includes('..') },
     './workspace_access': access, './folder_shares': folders });
+  media.publicPhotoMedia = mediaAcl.publicPhotoMedia;
   const common = { '../db': { pool }, '../lib/workspace_access': access, '../lib/internal_share_policy': policy,
     '../lib/media_access': media, '../lib/shared_albums': shared, '../lib/organization_copy_worker': { wake() { wakes++; } },
     '../lib/permissions': { requirePermission: () => (req, res, next) => req.workspace.userId ? next() : res.status(401).json({ error: 'UNAUTHORIZED' }) } };
@@ -176,6 +176,21 @@ test('photo originals require a live, correctly scoped share, including approved
   } finally { f.db.close(); }
 });
 
+test('a legacy photo share with no end date can serve its media until revoked', async () => {
+  const f = fixture();
+  try {
+    f.db.exec(`UPDATE photos SET unit_id=NULL, url='/uploads/legacy-gallery.jpg' WHERE id=1;
+      INSERT INTO share_links(id,code,share_type,organization_id,unit_id,sync_mode,expires_at)
+      VALUES(93,'legacy-gallery','collection',2,NULL,'approval',NULL);
+      INSERT INTO share_link_items(share_id,photo_id,sort_order) VALUES(93,1,0)`);
+    const url = new URL(f.mediaAcl.buildShareOriginalUrl('/uploads/legacy-gallery.jpg', {shareId: 93, photoId: 1}));
+    const allowed = () => f.mediaAcl.authorizeMediaKey('uploads/legacy-gallery.jpg', url.searchParams.get('ma'), f.pool);
+    assert.equal(await allowed(), true);
+    f.db.exec("UPDATE share_links SET revoked_at=NOW() WHERE id=93");
+    assert.equal(await allowed(), false);
+  } finally { f.db.close(); }
+});
+
 test('saved photo artifacts inherit share authorization and stale artifact URLs are revoked', async () => {
   const f = fixture();
   try {
@@ -216,22 +231,107 @@ test('folder original access follows approval, folder membership and folder revo
   });
 });
 
+test('a legacy album with no unit can open its own originals without a selection table', async () => {
+  const f = fixture();
+  try {
+    f.db.exec(`UPDATE photos SET unit_id=NULL, url='/uploads/legacy-album.jpg' WHERE id=1;
+      INSERT INTO share_links(id,code,share_type,project_id,organization_id,unit_id,sync_mode,expires_at)
+      VALUES(93,'legacy-album','project',76,2,NULL,'approval',NULL);`);
+    const url = new URL(f.mediaAcl.buildShareOriginalUrl('/uploads/legacy-album.jpg', {shareId: 93, photoId: 1}));
+    const allowed = () => f.mediaAcl.authorizeMediaKey('uploads/legacy-album.jpg', url.searchParams.get('ma'), f.pool);
+    assert.equal(await allowed(), true);
+    f.db.exec('UPDATE photos SET project_id=77 WHERE id=1');
+    assert.equal(await allowed(), false);
+  } finally { f.db.close(); }
+});
+
+test('share pagination keeps its place through inserts and deletes and counts a full last page correctly', async () => {
+  const f = fixture(); await serve(f, async call => {
+    f.db.exec(`UPDATE photos SET created_at='2026-01-01 00:00:00';
+      INSERT INTO photos(id,organization_id,unit_id,project_id,type,created_at) VALUES
+      (11,2,1,76,'normal','2026-01-01 00:00:00'),(12,2,1,76,'normal','2026-01-02 00:00:00'),
+      (13,2,1,76,'normal','2026-01-03 00:00:00');
+      INSERT INTO share_links(id,code,share_type,project_id,organization_id,unit_id,sync_mode,expires_at)
+      VALUES(90,'paged','project',76,2,1,'automatic','2099-01-01');`);
+    const page = async path => {
+      const response = await call(path);
+      assert.equal(response.status, 200); return response.body;
+    };
+    const first = await page('/share/paged?limit=2');
+    assert.deepEqual(first.photos.map(photo => photo.id), [13, 12]);
+    assert.equal(first.hasMore, true); assert.ok(first.nextCursor);
+    f.db.exec(`DELETE FROM photos WHERE id=12; INSERT INTO photos(id,organization_id,unit_id,project_id,type,created_at)
+      VALUES(14,2,1,76,'normal','2026-01-04 00:00:00'),(15,2,1,76,'normal','2026-01-05 00:00:00');`);
+    const next = await page('/share/paged?limit=2&cursor=' + first.nextCursor);
+    assert.deepEqual(next.photos.map(photo => photo.id), [11, 1]);
+    assert.equal(next.hasMore, false); assert.equal(next.nextCursor, null);
+    assert.equal((await call('/share/paged?cursor=oops')).status, 400);
+    f.db.exec(`UPDATE share_links SET share_type='collection', project_id=NULL WHERE id=90;
+      INSERT INTO share_link_items(share_id,photo_id,sort_order) VALUES(90,13,0),(90,1,0),(90,11,0),(90,15,8);`);
+    const collection = await page('/share/paged?limit=2');
+    assert.deepEqual(collection.photos.map(photo => photo.id), [13, 1]);
+    f.db.exec('DELETE FROM share_link_items WHERE share_id=90 AND photo_id=1');
+    const rest = await page('/share/paged?limit=2&cursor=' + collection.nextCursor);
+    assert.deepEqual(rest.photos.map(photo => photo.id), [11, 15]);
+    assert.equal(rest.hasMore, false);
+    const created = await create(call, {mode:'public'});
+    const folder = '/share/' + created.body.code;
+    const child = await page(folder + '?projectId=76&limit=2');
+    assert.deepEqual(child.photos.map(photo => photo.id), [1, 11]);
+    assert.equal((await call(folder + '?projectId=77&cursor=' + child.nextCursor)).status, 400);
+    assert.deepEqual((await page(folder + '?projectId=76&limit=2&cursor=' + child.nextCursor)).photos.map(photo => photo.id), [13, 14]);
+  });
+});
+
+test('public previews keep the album, approval, collection and selected folder album scopes', async () => {
+  const f = fixture(); await serve(f, async call => {
+    f.db.exec(`INSERT INTO share_links(id,code,share_type,project_id,organization_id,unit_id,sync_mode,expires_at)
+      VALUES(90,'preview','project',76,2,1,'approval','2099-01-01');
+      INSERT INTO photos(id,organization_id,unit_id,project_id,type,title) VALUES(12,2,1,76,'normal','New photo');
+      INSERT INTO share_link_items(share_id,photo_id,sort_order) VALUES(90,1,0),(90,2,1);`);
+    const ids = async path => {
+      const response = await call(path);
+      assert.equal(response.status, 200);
+      return response.body.photos.map(p => p.id);
+    };
+    assert.deepEqual(await ids('/share/preview?photoId=12'), []);
+    assert.deepEqual(await ids('/share/preview?photoId=2'), []);
+    assert.deepEqual(await ids('/share/preview?photoId=1&offset=100'), [1]);
+    assert.equal((await call('/share/preview?photoId=no')).status, 400);
+    f.db.exec("UPDATE share_links SET share_type='collection',project_id=NULL WHERE id=90");
+    assert.deepEqual(await ids('/share/preview?photoId=2'), [2]);
+    assert.deepEqual(await ids('/share/preview?photoId=3'), []);
+    const created = await create(call, {mode:'public'});
+    const path = '/share/' + created.body.code;
+    assert.deepEqual(await ids(path + '?projectId=76&photoId=12'), [12]);
+    assert.deepEqual(await ids(path + '?projectId=77&photoId=12'), []);
+    assert.equal((await call(path + '?projectId=78&photoId=3')).status, 404);
+    f.db.exec("UPDATE share_links SET revoked_at=NOW() WHERE id=90");
+    assert.equal((await call('/share/preview?photoId=1')).status, 410);
+  });
+});
+
 test('album and selected-photo share responses use originals even without a public rendition', async () => {
   const f = fixture(); await serve(f, async call => {
     f.db.exec(`INSERT INTO share_links(id,code,share_type,project_id,organization_id,unit_id,sync_mode,expires_at)
       VALUES(90,'original-test','project',76,2,1,'automatic','2099-01-01');
       UPDATE photos SET public_download_url=NULL WHERE id=1;`);
     let response = await call('/share/original-test'); assert.equal(response.status,200);
-    assert.equal(response.body.photos[0].url, '/uploads/units/1/one.jpg');
-    assert.equal(response.body.photos[0].thumbUrl, '/uploads/units/1/thumb.jpg');
+    assert.equal(new URL(response.body.photos[0].url).pathname, '/api/image/uploads/units/1/one.jpg');
+    assert.equal(new URL(response.body.photos[0].thumbUrl).pathname, '/api/image/uploads/units/1/thumb.jpg');
     f.db.exec("UPDATE share_links SET share_type='collection',project_id=NULL,sync_mode='approval' WHERE id=90; INSERT INTO share_link_items(share_id,photo_id,sort_order) VALUES(90,1,0)");
     response = await call('/share/original-test'); assert.equal(response.status,200);
-    assert.equal(response.body.photos[0].url, '/uploads/units/1/one.jpg');
+    assert.equal(new URL(response.body.photos[0].url).pathname, '/api/image/uploads/units/1/one.jpg');
     f.db.exec("UPDATE photos SET url='https://example.test/private.jpg' WHERE id=1");
-    response = await call('/share/original-test'); assert.equal(response.body.photos[0].url,'/uploads/units/1/thumb.jpg');
+    response = await call('/share/original-test'); assert.equal(new URL(response.body.photos[0].url).pathname, '/api/image/uploads/units/1/thumb.jpg');
     f.db.exec("UPDATE photos SET url='/uploads/units/1/one.jpg' WHERE id=1");
     f.db.exec("UPDATE photos SET type='video',playback_url='/uploads/units/1/playback.mp4' WHERE id=1");
-    response = await call('/share/original-test'); assert.equal(response.body.photos[0].url,'/uploads/units/1/playback.mp4');
+    response = await call('/share/original-test'); assert.equal(new URL(response.body.photos[0].url).pathname, '/api/image/uploads/units/1/playback.mp4');
+    f.db.exec('UPDATE photos SET playback_url=NULL WHERE id=1');
+    response = await call('/share/original-test');
+    assert.equal(response.body.photos[0].url, null);
+    assert.equal(response.body.photos[0].playbackUrl, null);
+    assert.equal(new URL(response.body.photos[0].thumbUrl).pathname, '/api/image/uploads/units/1/thumb.jpg');
   });
 });
 
@@ -280,7 +380,7 @@ test('public folder links preserve approval, bounded browsing, safe metadata and
     const root=await call('/share/'+code); assert.equal(root.status,200); assert.equal(root.body.shareType,'folder');
     assert.equal(root.body.folder.groups.length,2); assert.equal(root.body.folder.albums.length,2);
     const album=await call('/share/'+code+'?projectId=76'); assert.equal(album.status,200); assert.equal(album.body.photos.length,1);
-    assert.equal(album.body.photos[0].url, '/uploads/units/1/one.jpg', 'folder photo original is not its compressed download variant');
+    assert.equal(new URL(album.body.photos[0].url).pathname, '/api/image/uploads/units/1/one.jpg', 'folder photo original is not its compressed download variant');
     assert.ok(!JSON.stringify(root.body).includes('createdBy')); assert.ok(!JSON.stringify(root.body).includes('Private'));
     assert.equal((await call('/share/'+code+'?projectId=78')).status,404);
     f.db.exec("INSERT INTO photos(id,organization_id,unit_id,project_id,type,title,thumb_url) VALUES(4,2,1,76,'normal','New','new-thumb.jpg')");

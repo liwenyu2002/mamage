@@ -1,3 +1,6 @@
+const { validCreationKey } = require('../lib/queries/editor_creation');
+const { readJsonColumn } = require('../lib/json_column');
+const { sanitizeHtmlTemplate } = require('../lib/wechat_html_template');
 // routes/wechat_compositions.js
 // 公众号排版器"存档"：把画布编辑中的整篇 DocBlock[] 文档快照落库，供用户随时另存/续写/覆盖。
 // 与 wechat_preview（渲染好的只读 HTML、公开短时效链接）解耦——这里存的是可再编辑的结构化
@@ -8,7 +11,7 @@ const router = express.Router();
 const compDao = require('../lib/queries/wechat_compositions');
 const { pool } = require('../db');
 const { requirePermission } = require('../lib/permissions');
-const { resolveWorkspace, sendWorkspaceError } = require('../lib/workspace_access');
+const { workspaceUnitScope, resolveWorkspace, sendWorkspaceError } = require('../lib/workspace_access');
 const cosStorage = require('../lib/cos_storage');
 const { rehostDocImages } = require('../lib/wechat_image_rehost');
 require('./wechat_content_templates').registerContentTemplateRoutes(router, { pool, requirePermission, resolveWorkspace, sendWorkspaceError });
@@ -24,13 +27,13 @@ function scheduleRehost(id, userId) {
     try {
       const row = await compDao.findDoc(pool, { id, userId });
       if (!row) return;
-      const doc = parseMaybeJson(row.doc, null);
+      const doc = readJsonColumn(row.doc, null);
       if (!Array.isArray(doc)) return;
       const { doc: newDoc, rehosted, total } = await rehostDocImages(doc, { logger: console });
       if (rehosted > 0) {
         // updated_at = updated_at 保持用户保存时间不被后台改写打扰
-        await compDao.saveDoc(pool, { id, userId, docJson: JSON.stringify(newDoc) });
-        console.log(`[wx_rehost] composition ${id}: rehosted ${rehosted}/${total} images`);
+        const saved = await compDao.saveDoc(pool, { id, userId, expectedDoc: row.doc, docJson: JSON.stringify(newDoc) });
+        if (saved) console.log(`[wx_rehost] composition ${id}: rehosted ${rehosted}/${total} images`);
       }
     } catch (e) {
       console.error('[wx_rehost] background failed for', id, e && e.message ? e.message : e);
@@ -46,41 +49,6 @@ const MAX_DOC_BYTES = 8 * 1024 * 1024; // 8MB：raw 块可能含图片编辑器�
 const MAX_BLOCK_CONFIG_BYTES = 60 * 1000; // block_config 列是 TEXT（上限 65535 字节），留安全余量
 const MAX_ARCHIVES_PER_USER = 50;
 const DEFAULT_NAME = '未命名存档';
-
-// 服务端再洗一遍 raw 块的 html（防止绕过前端 DOMPurify）。
-// ⚠️ 与 routes/user_favorites.js / routes/wechat_style.js / routes/wechat_preview.js 的
-// 同名函数同源同步维护；正则清洗是纵深防御的第二道，真正防线是画布渲染前的客户端 DOMPurify。
-// on* 事件属性前缀用 [\s/] 同时覆盖空白分隔与斜杠分隔两种写法（如 <svg/onload=> 的经典标签
-// 分隔符绕过）；href/src 里的 javascript:/vbscript: 伪协议一并剥离。
-function sanitizeHtmlTemplate(html) {
-  let out = String(html || '');
-  out = out.replace(/<(script|style|iframe|object|embed)\b[^>]*>[\s\S]*?<\/\1\s*>/gi, '');
-  out = out.replace(/<(iframe|object|embed)\b[^>]*>/gi, ''); // 无闭合标签的残体
-  out = out.replace(/[\s/]on[a-z]+\s*=\s*"[^"]*"/gi, ' ');
-  out = out.replace(/[\s/]on[a-z]+\s*=\s*'[^']*'/gi, ' ');
-  out = out.replace(/[\s/]on[a-z]+\s*=\s*[^\s>]+/gi, ' ');
-  out = out.replace(/(href|src)\s*=\s*(["']?)\s*(?:javascript|vbscript)\s*:[^"'>\s]*/gi, '$1=$2#');
-  // SMIL <animate>/<set> 能在运行时把祖先 <a> 的 href 改写成 javascript: 伪协议（DOMPurify 默认因此整标签
-  // 剥除；本站放行 SMIL 以保留可点击 SVG 交互，公开预览是服务端直出、不过客户端 DOMPurify，故这里补齐同等
-  // 防线）：剥掉 attributeName 指向 href/xlink:href、或 to/from/by/values 携带伪协议的危险动画元素，保留安全动画。
-  out = out.replace(/<(animate|animatetransform|animatemotion|animatecolor|set)\b[^>]*>(?:[\s\S]*?<\/\1\s*>)?/gi, (m) => {
-    if (/attributeName\s*=\s*["']?\s*(?:xlink:)?href\b/i.test(m)) return '';
-    if (/\b(?:to|from|by|values)\s*=\s*["'][^"']*(?:javascript|vbscript)\s*:/i.test(m)) return '';
-    return m;
-  });
-  return out;
-}
-
-// mysql2 通常已把 JSON/TEXT 列解析/原样吐出；这里统一兜底把字符串解析回对象，解析失败给 fallback。
-function parseMaybeJson(value, fallback) {
-  if (value == null) return fallback;
-  if (typeof value === 'object') return value;
-  try {
-    return JSON.parse(value);
-  } catch (e) {
-    return fallback;
-  }
-}
 
 // 遍历 doc 数组，对 kind==='raw' 或 kind==='para' 的 block.html 清洗。
 // para 块在前端受限于 sanitizeParaHtml 的四标签白名单，但那只是 contenteditable 失焦提交时的
@@ -119,6 +87,7 @@ function rowToSummary(row) {
     name: row.name,
     title: row.title,
     draftKind: row.draft_kind === 'content' ? 'content' : 'layout',
+    isBackup: row.is_backup == null ? null : Boolean(row.is_backup),
     blockCount: row.block_count,
     imageCount: row.image_count,
     createdAt: row.created_at,
@@ -128,27 +97,15 @@ function rowToSummary(row) {
 
 function rowToDetail(row) {
   return {
-    id: row.id,
-    name: row.name,
-    title: row.title,
-    draftKind: row.draft_kind === 'content' ? 'content' : 'layout',
-    sourceDocument: parseMaybeJson(row.source_document, null),
+    ...rowToSummary(row),
+    revision: row.edit_revision,
+    meta: readJsonColumn(row.preview_meta, null),
+    sourceDocument: readJsonColumn(row.source_document, null),
     digest: row.digest,
-    doc: parseMaybeJson(row.doc, []),
-    blockConfig: parseMaybeJson(row.block_config, null),
+    doc: readJsonColumn(row.doc, []),
+    blockConfig: readJsonColumn(row.block_config, null),
     themeKey: row.theme_key,
-    blockCount: row.block_count,
-    imageCount: row.image_count,
-    createdAt: row.created_at,
-    updatedAt: row.updated_at,
   };
-}
-
-function compositionScope(workspace) {
-  if (!workspace.enabled) return { sql: '', params: [] };
-  return workspace.unitId
-    ? { sql: ' AND unit_id = ?', params: [workspace.unitId] }
-    : { sql: ' AND unit_id IS NULL', params: [] };
 }
 
 // 校验/序列化 doc；成功返回 { docJson, blockCount, imageCount }，失败返回 { error }（400 文案）。
@@ -190,6 +147,21 @@ function validateAndSerializeBlockConfig(rawBlockConfig) {
   return { blockConfigJson };
 }
 
+function serializePreviewMeta(meta) {
+  if (meta == null) return null;
+  const invalid = () => Object.assign(new Error('推文预览信息格式不正确或过大'), { status: 400 });
+  if (typeof meta !== 'object' || Array.isArray(meta)) throw invalid();
+  const result = {};
+  for (const [name, limit] of Object.entries({ wxName: 255, author: 255, publishTime: 100, coverBig: 4_000_000, coverSmall: 4_000_000 })) {
+    if (meta[name] == null || meta[name] === '') continue;
+    const value = meta[name];
+    if (typeof value !== 'string' || value.length > limit) throw invalid();
+    if (name.startsWith('cover') && !/^(?:https?:\/\/|\/(?!\/)|data:image\/(?:jpeg|png|webp|gif);base64,)/i.test(value)) throw invalid();
+    result[name] = value;
+  }
+  return JSON.stringify(result);
+}
+
 function serializeSourceDocument(source, kind) {
   if (source == null && kind !== 'content') return null;
   if (!source || typeof source !== 'object' || Array.isArray(source) || typeof source.markdown !== 'string'
@@ -205,7 +177,7 @@ function serializeSourceDocument(source, kind) {
 router.get('/', requirePermission('ai.generate'), async (req, res) => {
   try {
     const userId = req.user.id;
-    const scope = compositionScope(await resolveWorkspace(req));
+    const scope = workspaceUnitScope(await resolveWorkspace(req));
     const rows = await compDao.listForUser(pool, { userId, scope });
     res.json({ items: (rows || []).map(rowToSummary) });
   } catch (e) {
@@ -261,9 +233,12 @@ router.post('/', requirePermission('ai.generate'), async (req, res) => {
     const body = req.body || {};
     const userId = req.user.id;
     const workspace = await resolveWorkspace(req);
-    const scope = compositionScope(workspace);
+    const scope = workspaceUnitScope(workspace);
     const draftKind = body.draftKind || 'layout';
     if (!['content', 'layout'].includes(draftKind)) return res.status(400).json({ error: 'INVALID_DRAFT_KIND' });
+    if (body.isBackup !== undefined && (typeof body.isBackup !== 'boolean' || (draftKind === 'content' && !body.isBackup))) {
+      return res.status(400).json({ error: 'INVALID_BACKUP_FLAG' });
+    }
     const sourceDocument = serializeSourceDocument(body.sourceDocument, draftKind);
 
     const name = normalizeName(body.name);
@@ -285,22 +260,25 @@ router.post('/', requirePermission('ai.generate'), async (req, res) => {
       ? Number(req.user.organization_id)
       : null;
 
-    const cnt = await compDao.countForUser(pool, { userId, scope });
-    if (cnt >= MAX_ARCHIVES_PER_USER) {
-      return res.status(409).json({ error: 'ARCHIVE_LIMIT', limit: MAX_ARCHIVES_PER_USER });
-    }
-
-    const result = await compDao.insertComposition(pool, {
+    const previewMeta = serializePreviewMeta(body.meta);
+    if (!validCreationKey(body.clientRequestId)) return res.status(400).json({ error: 'INVALID_CREATE_REQUEST_ID' });
+    const saved = await compDao.createWithinLimit(pool, {
       userId, orgId: Number.isNaN(orgId) ? null : orgId, unitId: workspace.enabled ? workspace.unitId : null,
       name, title, digest, docJson: docResult.docJson, blockConfigJson: blockConfigResult.blockConfigJson,
-      themeKey, blockCount: docResult.blockCount, imageCount: docResult.imageCount, draftKind, sourceDocument });
-
-    const saved = await compDao.findSummary(pool, result.insertId);
-    scheduleRehost(saved.id, userId); // 后台固化微信图片（对象存储未配置时 no-op）
-    res.status(201).json({ id: saved.id, name: saved.name, createdAt: saved.created_at, updatedAt: saved.updated_at });
+      themeKey, blockCount: docResult.blockCount, imageCount: docResult.imageCount, draftKind, sourceDocument, previewMeta,
+      isBackup: draftKind === 'content' ? true : body.isBackup,
+    }, scope, MAX_ARCHIVES_PER_USER, body.clientRequestId);
+    if (!saved) return res.status(409).json({ error: 'ARCHIVE_LIMIT', limit: MAX_ARCHIVES_PER_USER });
+    if (saved.creationStatus === 'unavailable') return res.status(404).json({ error: 'NOT_FOUND' });
+    if (saved.creationStatus === 'deleted') return res.status(410).json({ error: 'CREATED_DOCUMENT_DELETED' });
+    const receipt = { id: saved.id, name: saved.name, revision: saved.edit_revision, createdAt: saved.created_at, updatedAt: saved.updated_at };
+    if (saved.creationStatus === 'changed') return res.status(409).json({ error: 'CREATE_REQUEST_CHANGED', receipt });
+    if (saved.creationStatus === 'created') scheduleRehost(saved.id, userId);
+    res.status(201).json(receipt);
   } catch (e) {
     if (sendWorkspaceError(res, e)) return;
     if (e.status === 400) return res.status(400).json({ error: 'INVALID_CONTENT_DRAFT', message: e.message });
+    if (e.status === 404) return res.status(404).json({ error: 'NOT_FOUND' });
     console.error('[POST /api/wechat-compositions] error', e && e.stack ? e.stack : e);
     res.status(500).json({ error: 'INTERNAL_ERROR' });
   }
@@ -313,7 +291,7 @@ router.get('/:id', requirePermission('ai.generate'), async (req, res) => {
     if (!id) return res.status(400).json({ error: 'INVALID_ID' });
 
     const userId = req.user.id;
-    const scope = compositionScope(await resolveWorkspace(req));
+    const scope = workspaceUnitScope(await resolveWorkspace(req));
     const row = await compDao.findDetailScoped(pool, { id, userId, scope });
     if (!row) return res.status(404).json({ error: 'NOT_FOUND' });
 
@@ -332,13 +310,21 @@ router.put('/:id', requirePermission('ai.generate'), async (req, res) => {
     if (!id) return res.status(400).json({ error: 'INVALID_ID' });
 
     const userId = req.user.id;
-    const scope = compositionScope(await resolveWorkspace(req));
+    const scope = workspaceUnitScope(await resolveWorkspace(req));
     const existing = await compDao.findKindsScoped(pool, { id, userId, scope });
     if (!existing) return res.status(404).json({ error: 'NOT_FOUND' });
 
     const body = req.body || {};
     const sets = [];
     const params = [];
+    const expectedRevision = body.expectedRevision;
+    if (expectedRevision !== undefined && (!Number.isSafeInteger(expectedRevision) || expectedRevision < 1)) {
+      return res.status(400).json({ error: 'INVALID_REVISION' });
+    }
+    if (body.meta !== undefined) {
+      sets.push('preview_meta = ?');
+      params.push(serializePreviewMeta(body.meta));
+    }
     if (body.draftKind !== undefined && body.draftKind !== (existing.draft_kind || 'layout')) {
       return res.status(400).json({ error: 'DRAFT_KIND_IMMUTABLE' });
     }
@@ -388,14 +374,21 @@ router.put('/:id', requirePermission('ai.generate'), async (req, res) => {
       params.push(docResult.docJson, docResult.blockCount, docResult.imageCount);
     }
 
-    sets.push('updated_at = NOW()');
-    params.push(id, userId);
-
-    await compDao.updateFields(pool, { sets, params });
-
-    const saved = await compDao.findSavedBrief(pool, id);
+    const saved = await compDao.writeArchive(pool, async conn => {
+      const updated = await compDao.updateFields(conn, { id, userId, scope, sets, params, expectedRevision });
+      if (!updated) return null;
+      const receipt = await compDao.findSavedBrief(conn, id);
+      if (!receipt) throw new Error('Missing receipt for the saved composition');
+      return receipt;
+    });
+    if (!saved) {
+      if (expectedRevision !== undefined && await compDao.findIdScoped(pool, { id, userId, scope })) {
+        return res.status(409).json({ error: 'ARCHIVE_CHANGED' });
+      }
+      return res.status(404).json({ error: 'NOT_FOUND' });
+    }
     if (body.doc !== undefined) scheduleRehost(id, userId); // doc 有更新才后台固化图片
-    res.json({ id: saved.id, name: saved.name, updatedAt: saved.updated_at });
+    res.json({ id: saved.id, name: saved.name, revision: saved.edit_revision, updatedAt: saved.updated_at });
   } catch (e) {
     if (sendWorkspaceError(res, e)) return;
     if (e.status === 400) return res.status(400).json({ error: 'INVALID_CONTENT_DRAFT', message: e.message });
@@ -411,7 +404,7 @@ router.delete('/:id', requirePermission('ai.generate'), async (req, res) => {
     if (!id) return res.status(400).json({ error: 'INVALID_ID' });
 
     const userId = req.user.id;
-    const scope = compositionScope(await resolveWorkspace(req));
+    const scope = workspaceUnitScope(await resolveWorkspace(req));
     const row = await compDao.findIdScoped(pool, { id, userId, scope });
     if (!row) return res.status(404).json({ error: 'NOT_FOUND' });
 

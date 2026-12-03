@@ -1,8 +1,9 @@
 const { requestStructuredPlan } = require('./wechat_layout');
+const { identityLabel } = require('./face_result_policy');
 
 const GROUPS = {
   activity: '活动主题', time: '时间', location: '地点', people: '主办与参与人员',
-  details: '经过与重点', visuals: '画面与照片文字', credits: '摄影署名',
+  details: '经过与重点', visuals: '画面与照片文字', credits: '供图与署名',
 };
 const FIELD_GROUPS = {
   eventName: ['activity', '活动名称'], eventDate: ['time', '活动日期'], location: ['location', '活动地点'],
@@ -38,20 +39,30 @@ function selectedAlbumInfo(context) {
 
 function photoSources(context, albumInfo = selectedAlbumInfo(context)) {
   const output = [];
-  function add(group, origin, label, value, analyze = false, reportable = false) {
+  function add(group, origin, label, value, analyze = false, reportable = false, details) {
     const clean = cleanText(value);
-    if (clean) output.push({ group, value: clean, analyze, reportable, origin, label });
+    if (clean) output.push({ group, value: clean, analyze, reportable, origin, label, ...details });
   }
   for (const [index, photo] of (context?.photos || []).entries()) {
     const label = `照片 ${index + 1}`;
-    if (photo.title !== photo.originalFilename) add('visuals', 'photo', `${label} · 标题`, photo.title, false, true);
-    add('time', 'photo', `${label} · 拍摄时间`, photo.captureTime);
-    add('credits', 'photo', `${label} · 摄影`, photo.photographerName);
-    add('visuals', 'photo', `${label} · 画面描述`, photo.description, true, true);
-    add('visuals', 'photo', `${label} · 详细描述`, photo.detailedDescription, true, true);
-    add('visuals', 'photo', `${label} · 识别文字`, photo.ocrText, true, true);
-    for (const tag of photo.tags || []) add('visuals', 'photo', `${label} · 标签`, tag, false, true);
-    for (const name of photo.faceNames || []) add('people', 'photo', `${label} · 人物识别`, name);
+    const addPhoto = (group, field, value, analyze, reportable, identity) =>
+      add(group, 'photo', `${label} · ${field}`, value, analyze, reportable, { photoId: photo.id, field, identity });
+    if (photo.title !== photo.originalFilename) addPhoto('visuals', '标题', photo.title, false, true);
+    addPhoto('time', '拍摄时间', photo.captureTime);
+    addPhoto('credits', '供图账号', photo.photographerName);
+    const labelFor = (name, source) => source === 'editor' ? `人工编辑的${name}` : source === 'ai' ? `AI 生成的${name}` : name;
+    addPhoto('visuals', labelFor('画面描述', photo.descriptionSource), photo.description, true, true);
+    addPhoto('visuals', '详细描述', photo.detailedDescription, true, true);
+    addPhoto('visuals', '识别文字', photo.ocrText, true, true);
+    for (const tag of photo.tags || []) addPhoto('visuals', labelFor('标签', photo.tagsSource), tag, false, true);
+    if (Array.isArray(photo.people)) {
+      for (const [index, person] of photo.people.entries()) {
+        const identity = person.personId || `photo:${photo.id}:face:${person.faceId ?? index}`;
+        addPhoto('people', identityLabel(person.identityStatus, person.identitySource), person.personName, false, false, identity);
+      }
+    } else {
+      for (const name of photo.faceNames || []) addPhoto('people', '人物识别', name, false, false, 'photo:' + photo.id);
+    }
   }
   for (const [index, album] of albumInfo.entries()) {
     const label = albumInfo.length > 1 ? `相册 ${index + 1}` : '相册';
@@ -104,12 +115,16 @@ function groupMaterial(entries) {
   const groups = new Map(Object.keys(GROUPS).map(key => [key, new Map()]));
   for (const { source, group, text } of entries) {
     const rows = groups.get(group);
-    const key = `${source.origin}:${text}`;
-    if (rows.has(key)) rows.get(key).labels.add(source.label);
-    else rows.set(key, { text, origin: source.origin, labels: new Set([source.label]) });
+    const key = JSON.stringify([source.origin, source.field, source.identity, text]);
+    if (!rows.has(key)) rows.set(key, { text, origin: source.origin, labels: new Set(), photoIds: new Set() });
+    const row = rows.get(key);
+    row.labels.add(source.label);
+    if (source.photoId) row.photoIds.add(source.photoId);
   }
   return [...groups].filter(([, rows]) => rows.size > 0).map(([key, rows]) => ({ key, title: GROUPS[key],
-    items: [...rows.values()].map(row => ({ ...row, labels: [...row.labels] })) }));
+    items: [...rows.values()].map(({ text, origin, labels, photoIds }) => ({
+      text, origin, labels: [...labels], ...(photoIds.size ? { photoIds: [...photoIds] } : {}),
+    })) }));
 }
 
 async function reviewNewsMaterial({ entries, longSources, prompt }, { request = requestStructuredPlan } = {}) {

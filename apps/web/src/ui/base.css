@@ -1,0 +1,133 @@
+:root {
+    /* 玻璃材质类令牌（--lg-surface*、--lg-shadow*、--lg-blur*、--mamage-glass-*）的
+       权威定义在 liquidGlass.css 的 :root（alias 到 --liquid-glass-*）。
+       此处只保留未被接管的基础令牌，避免同名双写靠 import 顺序博弈。 */
+    --lg-stroke-dark: rgba(53, 79, 113, 0.14);
+    --lg-text: #000;
+    --lg-muted: #050505;
+    --lg-blue: #111;
+    --lg-teal: #4a4a4a;
+    --lg-warm: #ffb84d;
+    --lg-radius: 22px;        /* 玻璃面板 */
+    --lg-radius-sm: 14px;     /* 输入框/小卡片档（与 .mamage-input-wrapper 一致） */
+    --lg-radius-pill: 999px;  /* 按钮/标签胶囊档 */
+    /* ui 组件库控件的玻璃参数（此前只活在 fallback 里，现在是真实旋钮） */
+    --glass-blur: 18px;
+    --glass-saturation: 1.2;
+    --mamage-glass-shine:
+        linear-gradient(135deg, rgba(255, 255, 255, 0.72), transparent 33%),
+        linear-gradient(315deg, rgba(255, 255, 255, 0.28), transparent 44%),
+        radial-gradient(circle at 18% 0%, rgba(255, 255, 255, 0.52), transparent 28%);
+}
+
+/* Global responsive base styles */
+html,
+body,
+#root {
+    height: 100%;
+    margin: 0;
+    padding: 0;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+}
+
+body {
+    min-height: 100%;
+    overflow-x: hidden;
+    color: var(--lg-text);
+    background-color: #f7f7f7;
+    background-image: none;
+    background-attachment: fixed;
+    background-size: 100% 100%;
+}
+
+#root {
+    position: relative;
+    z-index: 1;
+}
+
+.mamage-liquid-glass-defs {
+    position: fixed;
+    width: 0;
+    height: 0;
+    overflow: hidden;
+    pointer-events: none;
+}
+
+body::before {
+    content: '';
+    position: fixed;
+    inset: -24vh -18vw;
+    z-index: 0;
+    pointer-events: none;
+    display: none;
+    background: none;
+    opacity: 0;
+    transform: translate3d(-4vw, -2vh, 0) scale(1.05);
+    animation: none;
+    will-change: transform;
+}
+
+body::after {
+    content: '';
+    position: fixed;
+    inset: 0;
+    z-index: 0;
+    pointer-events: none;
+    display: none;
+    background: none;
+    mix-blend-mode: normal;
+    opacity: 0;
+}
+
+@keyframes mamagePastelFlow {
+    0% {
+        transform: translate3d(-4vw, -2.5vh, 0) scale(1.05);
+    }
+
+    50% {
+        transform: translate3d(3vw, 2vh, 0) scale(1.075);
+    }
+
+    100% {
+        transform: translate3d(4.5vw, -1vh, 0) scale(1.055);
+    }
+}
+
+*,
+*::before,
+*::after {
+    box-sizing: border-box;
+}
+
+img,
+video {
+    max-width: 100%;
+    height: auto;
+    display: block;
+}
+
+/* Provide a common responsive container utility */
+.container {
+    width: 100%;
+    max-width: 1200px;
+    margin: 0 auto;
+    padding: 0 16px;
+}
+
+/* Improve touch targets on mobile */
+button,
+a,
+input,
+textarea {
+    -webkit-tap-highlight-color: rgba(0, 0, 0, 0);
+}
+
+/* Prevent long words/URLs from overflowing on small screens */
+* {
+    word-wrap: break-word;
+}
+
+@media (prefers-reduced-motion: reduce) {
+    body::before { animation: none; }
+}

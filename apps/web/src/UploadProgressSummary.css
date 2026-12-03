@@ -8,6 +8,9 @@
   color: #000;
 }
 
+.upload-review p { margin: 6px 0; }
+.upload-review ul { margin: 4px 0 8px; padding-inline-start: 1.3em; max-height: 9em; overflow: auto; overflow-wrap: anywhere; }
+.upload-review a { color: var(--color-primary, #2563eb); }
 .upload-summary-head,
 .upload-summary-activity {
   display: flex;

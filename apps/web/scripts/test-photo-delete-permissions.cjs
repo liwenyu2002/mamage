@@ -1,7 +1,7 @@
 const assert=require('node:assert/strict');
 const {test}=require('node:test');
 const fs=require('node:fs');
-const vm=require('node:vm');
+const loadPhotoService = require('./fixtures/photo-service.cjs');
 const Module=require('node:module');
 const babel=require('@babel/core');
 const filename=require('node:path').join(__dirname,'../src/utils/photoDeletePermissions.js');
@@ -39,12 +39,10 @@ test('administrators retain only their declared scope and ungrouped authors rema
 });
 
 test('deletion denial is sent once and preserves the server status instead of trying legacy write endpoints',async()=>{
-  const source=fs.readFileSync(require('node:path').join(__dirname,'../src/services/photoService.js'),'utf8');
   let calls=0;
   const denied=Object.assign(Error('PHOTO_DELETE_FORBIDDEN'),{status:403,body:'{"error":"PHOTO_DELETE_FORBIDDEN"}'});
   const context={request:async(path,options)=>{calls++;assert.equal(path,'/api/photos/delete');assert.equal(options.method,'POST');throw denied;}};
-  vm.createContext(context);
-  vm.runInContext(source.slice(source.indexOf('async function deletePhotos('),source.indexOf('// 合影救场：')),context);
+  loadPhotoService(context, ['deletePhotos']);
   await assert.rejects(context.deletePhotos([11,12]),error=>error===denied);
   assert.equal(calls,1);assert.ok(getPhotoDeleteErrorMessage(denied).includes('自己上传'));
 });

@@ -49,6 +49,17 @@ async function main() {
   try {
     await new Promise(resolve => storage.listen(0, '127.0.0.1', resolve));
     fixture = `http://127.0.0.1:${storage.address().port}`;
+    const {readEvidence,writeEvidence} = require('../lib/search_visual_index');
+    const {evidenceKey} = require('../lib/person_visual_evidence');
+    const face = {id:123, photoId:456, personId:7, x:0.1, y:0.1, w:0.2, h:0.2};
+    const cache = {db:pool,durable:true};
+    await writeEvidence(face,{state:'done',binding:'clear',colors:['green']},cache);
+    const stored = (await readEvidence([face],cache)).get(evidenceKey(face));
+    await writeEvidence(face,{state:'failed'},cache);
+    assert.deepEqual((await readEvidence([face],cache)).get(evidenceKey(face)),stored);
+    await pool.query("UPDATE runtime_state SET expires_at=0 WHERE namespace='person-visual-evidence' AND state_key=?",[evidenceKey(face)]);
+    await writeEvidence(face,{state:'failed'},cache);
+    assert.equal((await readEvidence([face],cache)).get(evidenceKey(face)).state,'failed');
     const [org] = await pool.query('INSERT INTO organizations (name, slug, code) VALUES (?, ?, ?)', ['Distributed test', `dist-${suffix}`, `DIST-${suffix}`]);
     const [unit] = await pool.query('INSERT INTO organization_units (organization_id, name, slug) VALUES (?, ?, ?)', [org.insertId, 'Test', `dist-${suffix}`]);
     const [user] = await pool.query('INSERT INTO users (student_no, name, role, organization_id, active_unit_id) VALUES (?, ?, ?, ?, ?)', [`dist-${suffix}`, 'Test', 'photographer', org.insertId, unit.insertId]);
@@ -129,8 +140,31 @@ async function main() {
     const downloads = await Promise.all([a, b].map(api => fetch(api.base + '/api/photos/zip?ticket=' + ticket.json.ticket)));
     assert.equal(downloads.filter(response => response.status === 401).length, 1, 'ticket is consumed atomically across replicas');
     await Promise.all(downloads.map(response => response.arrayBuffer()));
+    const pendingTicket = await call(b, 'POST', '/api/photos/zip-ticket', { photoIds:[completed[0].json.id] });
+    await pool.query("DELETE FROM role_permissions WHERE role='photographer' AND permission='photos.view'");
+    const noView = await fetch(a.base + '/api/photos/zip?ticket=' + pendingTicket.json.ticket);
+    assert.equal(noView.status, 403, 'the native handoff honors current download permission');
+    await noView.arrayBuffer();
+    await pool.query("INSERT INTO role_permissions(role,permission) VALUES('photographer','photos.view')");
     const zip = await call(a, 'POST', '/api/photos/zip-direct', { photoIds: [completed[0].json.id] });
     assert.equal(zip.status, 202, JSON.stringify(zip));
+    const selection = { photoIds: [completed[0].json.id] };
+    const repeated = await call(b, 'POST', '/api/photos/zip-direct', selection);
+    assert.equal(repeated.json.id, zip.json.id, 'unchanged selections can reuse the same package');
+    await pool.query('UPDATE photos SET title=? WHERE id=?', ['Edited event caption', selection.photoIds[0]]);
+    const renamed = await call(a, 'POST', '/api/photos/zip-direct', selection);
+    assert.equal(renamed.status, 202, 'a renamed entry needs its current filename in a new package');
+    assert.notEqual(renamed.json.id, zip.json.id);
+    await pool.query('UPDATE photos SET adjustments=? WHERE id=?', [JSON.stringify({version:3, exposure:.5}), selection.photoIds[0]]);
+    const recolored = await call(a, 'POST', '/api/photos/zip-direct', selection);
+    assert.notEqual(recolored.json.id, renamed.json.id, 'new source revision needs a new package');
+    const custom = await call(b, 'POST', '/api/photos/zip-direct', {...selection, zipName:'Editorial handoff.zip'});
+    assert.notEqual(custom.json.id, recolored.json.id, 'a requested archive name belongs to its own job');
+    const isolated = await call(b, 'GET', '/api/photos/zip-direct', undefined, {'X-MaMage-Unit-Id':'legacy'});
+    assert.deepEqual(isolated.json.jobs, [], 'switching workspace removes the old queue from the station');
+    for (const endpoint of ['zip-ticket', 'zip-direct', 'zip']) {
+      assert.equal((await call(b, 'POST', '/api/photos/' + endpoint, {photoIds:[selection.photoIds[0], true]})).status, 400);
+    }
     const list = await call(b, 'GET', '/api/photos/zip-direct');
     assert.ok(list.json.jobs.some(job => job.id === zip.json.id));
     assert.equal((await call(b, 'POST', `/api/photos/zip-direct/${zip.json.id}/cancel`, {})).json.cancelled, true);

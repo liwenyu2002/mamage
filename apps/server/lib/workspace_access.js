@@ -1,3 +1,4 @@
+const { LIVE_RECIPIENT_GRANT } = require('./queries/internal_shares');
 const { pool } = require('../db');
 const { unitRoleAllows, workspacePolicy } = require('./access_policy');
 
@@ -113,8 +114,7 @@ async function hasInternalShare(workspace, resource, action = 'read', db = pool)
   const [rows] = await db.query(
     `SELECT 1 FROM internal_shares s
      LEFT JOIN internal_share_items si ON si.share_id = s.id AND si.photo_id = ?
-     WHERE s.organization_id = ? AND s.revoked_at IS NULL
-       AND (s.expires_at IS NULL OR s.expires_at > NOW())
+     WHERE s.organization_id = ? AND ${LIVE_RECIPIENT_GRANT}
        AND s.mode IN (?)
        AND s.target_unit_id = ? AND (s.target_user_id IS NULL OR s.target_user_id = ?)
        AND ((s.share_type = 'album' AND s.project_id = ?)
@@ -245,7 +245,7 @@ async function requirePhotosAccess(req, photoIds, action = 'read', db = pool) {
     `SELECT DISTINCT ph.id
      FROM photos ph
      JOIN internal_shares s ON s.organization_id = ph.organization_id
-       AND s.revoked_at IS NULL AND (s.expires_at IS NULL OR s.expires_at > NOW())
+       AND ${LIVE_RECIPIENT_GRANT}
        AND s.mode IN (?) AND s.target_unit_id = ?
        AND (s.target_user_id IS NULL OR s.target_user_id = ?)
        AND ((s.share_type = 'album' AND s.project_id = ph.project_id)
@@ -272,6 +272,13 @@ async function assertNoActiveCopySource(db, photoIds) {
   if (rows.length) throw new WorkspaceAccessError('COPY_IN_PROGRESS', 409);
 }
 
+function workspaceUnitScope(workspace) {
+  if (!workspace.enabled) return { sql: '', params: [] };
+  return workspace.unitId
+    ? { sql: ' AND unit_id = ?', params: [workspace.unitId] }
+    : { sql: ' AND unit_id IS NULL', params: [] };
+}
+
 function sendWorkspaceError(res, err) {
   if (!(err instanceof WorkspaceAccessError)) return false;
   res.status(err.status).json({ error: err.code });
@@ -279,6 +286,7 @@ function sendWorkspaceError(res, err) {
 }
 
 module.exports = {
+  workspaceUnitScope,
   WorkspaceAccessError,
   positiveId,
   unitRoleAllows,

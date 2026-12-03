@@ -68,7 +68,8 @@ async function main() {
     assert(result.paints <= 32, `Cover scrubbing triggered ${result.paints} paints; cached covers and captions should switch in the compositor`);
     assert.deepEqual(errors, []);
     const selectedName = (await card.locator('.acp-fan-cover.is-active').getAttribute('aria-label')).replace(/^\S+\s/, '');
-    await card.locator('.acp-collection-label').click();
+    // Keyboard activation targets the currently selected cover, including when covers overlap.
+    await card.locator('.acp-fan-cover.is-active').press('Enter');
     await page.getByRole('dialog').waitFor();
     assert((await page.getByRole('dialog').innerText()).includes(selectedName));
   } finally {

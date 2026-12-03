@@ -43,14 +43,11 @@ test('the actual upload record transaction persists the original name separately
 });
 
 test('filename text matching escapes SQL wildcards and does not depend on descriptions or AI', () => {
-  const source = fs.readFileSync(path.join(__dirname, '../lib/photo_search.js'), 'utf8');
-  const context = { escapeLikeToken: value => value.replace(/[#%_]/g, '#$&'), usableFaceSql: () => '1=1' };
-  vm.createContext(context);
-  vm.runInContext(source.slice(source.indexOf('function textMatch('), source.indexOf('\nfunction ', source.indexOf('function textMatch(') + 10)), context);
+  const { textMatch } = require('../lib/photo_search');
   for (const includeFaces of [true, false]) {
-    const result = context.textMatch('IMG_100%.JPG', includeFaces);
+    const result = textMatch('IMG_100%.JPG', includeFaces);
     assert.match(result.sql, /p\.original_filename/);
-    assert.equal((result.sql.match(/\?/g) || []).length, result.params.length);
+    assert.equal((result.sql.replace(/'(?:''|[^'])*'/g, '').match(/\?/g) || []).length, result.params.length);
     assert.ok(result.params.every(value => value === '%img#_100#%.jpg%'));
   }
 });

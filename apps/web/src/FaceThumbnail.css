@@ -1,0 +1,21 @@
+.face-thumbnail {
+  position: relative;
+  display: grid;
+  place-items: center;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  color: inherit;
+  font-size: 11px;
+}
+.face-thumbnail img { display: block; width: 100%; height: 100%; object-fit: cover; }
+.face-thumbnail small {
+  position: absolute;
+  right: 2px;
+  bottom: 2px;
+  border-radius: 3px;
+  padding: 0 3px;
+  color: white;
+  background: rgba(0, 0, 0, .7);
+  font-size: 9px;
+}

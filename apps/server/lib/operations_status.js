@@ -2,6 +2,7 @@ const os = require('node:os');
 const fs = require('node:fs');
 const fsp = require('node:fs/promises');
 const { schoolIntegrationReadiness } = require('./school_integrations');
+const { transcriptConfig, isTranscriptAvailable } = require('./video_transcription');
 const { lastStall } = require('./event_loop_monitor');
 
 function alertsFor(status, now = Date.now()) {
@@ -69,6 +70,9 @@ function createOperationsStatus({ pool, now = Date.now, system = systemStatus, e
       for (const row of analysisRows) if (Object.hasOwn(analysis, row.status)) analysis[row.status] = Number(row.count);
       const durations = searchRows.map(row => Number(row.durationMs)).sort((a, b) => a - b);
       const percentile = q => durations.length ? durations[Math.max(0, Math.ceil(durations.length * q) - 1)] : null;
+      const school = schoolIntegrationReadiness(environment);
+      const transcript = transcriptConfig(environment);
+      const transcription = isTranscriptAvailable(transcript);
       const value = { checkedAt: new Date(now()).toISOString(), system: sys, analysis, tasks,
         failures: failures.map(row => ({ id: row.id, projectId: row.projectId, type: row.type,
           filename: row.filename, errorCode: /model.*not found/i.test(row.ai_error || '') ? 'LEGACY_MODEL_NOT_FOUND' : 'ANALYSIS_FAILED' })),
@@ -76,9 +80,9 @@ function createOperationsStatus({ pool, now = Date.now, system = systemStatus, e
         regression: stored['regression:latest'] || null,
         search: { count: searchRows.length, p50Ms: percentile(0.5), p95Ms: percentile(0.95),
           empty: searchRows.filter(row => row.resultCount === 0).length, errors: searchRows.filter(row => row.errorCode).length },
-        integrations: { https: schoolIntegrationReadiness(environment).https.configured,
-          dingtalk: schoolIntegrationReadiness(environment).dingtalk.configured,
-          transcription: environment.VIDEO_TRANSCRIPT_ENABLED === '1' },
+        integrations: { https: school.https.configured,
+          dingtalk: school.dingtalk.configured,
+          transcription, transcriptionStatus: !transcript.enabled ? 'disabled' : transcription ? 'configured' : 'unavailable' },
       };
       value.alerts = alertsFor(value, now());
       cached = { at: now(), value };

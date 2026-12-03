@@ -47,7 +47,7 @@ function fixture({ role='editor', accountRole='admin', collegeAdmin=false, enabl
     if(sql.startsWith('DELETE FROM photos')){
       state.deleted.push(...params[0]);state.photos=state.photos.filter(photo=>!params[0].includes(photo.id));return [{affectedRows:params[0].length}];
     }
-    if(sql.startsWith('SELECT id, url, adjustments FROM photos WHERE id ='))return [state.photos.filter(photo=>photo.id===params[0]&&photo.organization_id===params[1])];
+    if(sql.startsWith('SELECT id, url, adjustments, tags FROM photos WHERE id ='))return [state.photos.filter(photo=>photo.id===params[0]&&photo.organization_id===params[1])];
     if(sql.startsWith('UPDATE photos SET')){
       assert.ok(!sql.includes('photographer_id'),'uploader identity must not be editable');
       state.photos.find(photo=>photo.id===params.at(-1)).description=params[0];return [{affectedRows:1}];
@@ -72,7 +72,7 @@ function fixture({ role='editor', accountRole='admin', collegeAdmin=false, enabl
     router,pool,requirePermission:permissions.requirePermission,requirePhotosAccess:access.requirePhotosAccess,
     assertNoActiveCopySource:access.assertNoActiveCopySource,sendWorkspaceError:access.sendWorkspaceError,
     MAX_DELETE_PHOTOS:200,console:{log(){},info(){},error(){}},setImmediate:()=>{state.cleanup++;},
-    parseProjectPhotoIds:value=>JSON.parse(value),cleanupDeletedPhotoRows:async()=>{},
+    cleanupDeletedPhotoRows:async()=>{},
     photosDao: require('../lib/queries/photos'),
   });
   vm.runInNewContext(source.slice(source.indexOf("router.patch('/:id'"),source.indexOf('module.exports = router;')),{
@@ -236,4 +236,13 @@ test('ordinary users cannot delete via the album endpoint or steal uploader iden
       assert.equal((await remove([12])).status,403);assert.deepEqual(f.state.deleted,[]);
     });
   }
+});
+
+test('album ordering preserves historical IDs and omits empty legacy entries', () => {
+  const { parseProjectPhotoIds } = require('../lib/queries/photos');
+  for (const input of [[12, ' 9 ', ''], '[12,"9",null]', '12, 9,', Buffer.from('[12,9]')]) {
+    assert.deepEqual(parseProjectPhotoIds(input), [12, 9]);
+  }
+  assert.deepEqual(parseProjectPhotoIds(12), [12]);
+  assert.deepEqual(parseProjectPhotoIds(null), []);
 });

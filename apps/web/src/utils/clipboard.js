@@ -7,7 +7,7 @@ function copyThroughSelection({ html, plainText }) {
   const field = document.createElement('textarea');
   field.value = String(plainText || '');
   field.style.cssText = 'position:fixed;left:-10000px;top:0;width:1px;height:1px;opacity:0;';
-  field.setAttribute('aria-label', '复制稿件');
+  field.setAttribute('aria-label', '复制文本');
   field.tabIndex = -1;
   field.setAttribute('readonly', '');
   let handled = false;
@@ -21,7 +21,7 @@ function copyThroughSelection({ html, plainText }) {
     document.body.appendChild(field);
     document.addEventListener('copy', onCopy, true);
     field.focus({ preventScroll: true }); field.select();
-    if (!document.execCommand('copy') || !handled) throw new Error('浏览器未允许复制，请选中稿件手动复制');
+    if (!document.execCommand('copy') || !handled) throw new Error('浏览器未允许复制，请选中文字手动复制');
   } finally {
     document.removeEventListener('copy', onCopy, true);
     field.remove();

@@ -1,3 +1,4 @@
+const { sanitizeHtmlTemplate } = require('../lib/wechat_html_template');
 // routes/wechat_style.js
 // 公众号样式块库：POST /extract 从公众号文章链接启发式提取样式块（不落库，预览态）；
 // POST /import-article 把整篇文章内容+排版原样解析成内容块序列（不落库，供画布导入）；
@@ -20,28 +21,6 @@ const MAX_SAVE_BLOCKS = 30; // 与单次提取上限(MAX_BLOCKS=30)对齐，否�
 const MAX_TEMPLATE_BYTES = 50 * 1024; // 50KB
 const ALLOWED_TYPES = new Set(['h2', 'h3', 'quote', 'divider', 'imageCard', 'signoff']);
 
-// 服务端再洗一遍（防止 POST /blocks 直接绕过 /extract 塞入恶意模板）。
-// ⚠️ 与 routes/user_favorites.js 的同名函数同步维护；正则清洗是纵深防御第二道，
-// 真正防线是前端 CanvasEditor 渲染前的 DOMPurify。on* 前缀用 [\s/] 同时覆盖空白与
-// 斜杠分隔（<svg/onload=> 绕过），并剥 iframe/object/embed 与 javascript: 伪协议。
-function sanitizeHtmlTemplate(html) {
-  let out = String(html || '');
-  out = out.replace(/<(script|style|iframe|object|embed)\b[^>]*>[\s\S]*?<\/\1\s*>/gi, '');
-  out = out.replace(/<(iframe|object|embed)\b[^>]*>/gi, '');
-  out = out.replace(/[\s/]on[a-z]+\s*=\s*"[^"]*"/gi, ' ');
-  out = out.replace(/[\s/]on[a-z]+\s*=\s*'[^']*'/gi, ' ');
-  out = out.replace(/[\s/]on[a-z]+\s*=\s*[^\s>]+/gi, ' ');
-  out = out.replace(/(href|src)\s*=\s*(["']?)\s*(?:javascript|vbscript)\s*:[^"'>\s]*/gi, '$1=$2#');
-  // SMIL <animate>/<set> 能在运行时把祖先 <a> 的 href 改写成 javascript: 伪协议（DOMPurify 默认因此整标签
-  // 剥除；本站放行 SMIL 以保留可点击 SVG 交互，公开预览是服务端直出、不过客户端 DOMPurify，故这里补齐同等
-  // 防线）：剥掉 attributeName 指向 href/xlink:href、或 to/from/by/values 携带伪协议的危险动画元素，保留安全动画。
-  out = out.replace(/<(animate|animatetransform|animatemotion|animatecolor|set)\b[^>]*>(?:[\s\S]*?<\/\1\s*>)?/gi, (m) => {
-    if (/attributeName\s*=\s*["']?\s*(?:xlink:)?href\b/i.test(m)) return '';
-    if (/\b(?:to|from|by|values)\s*=\s*["'][^"']*(?:javascript|vbscript)\s*:/i.test(m)) return '';
-    return m;
-  });
-  return out;
-}
 
 function rowToBlock(row) {
   return {

@@ -1,3 +1,4 @@
+import PopupMenu from './ui/PopupMenu';
 import React from 'react';
 import { createPortal } from 'react-dom';
 import { Check, ChevronDown, Clapperboard, FileText } from 'lucide-react';
@@ -74,20 +75,6 @@ export default function MediaStudioNav({ platforms, active, onSelect, onPreload 
 
   React.useEffect(() => { close(); }, [active.key, close]);
 
-  const navigateMenu = (event) => {
-    if (event.key === 'Escape' || event.key === 'Tab') {
-      if (event.key === 'Escape') event.preventDefault();
-      close(true);
-      return;
-    }
-    const items = options();
-    const current = items.indexOf(document.activeElement);
-    const next = { ArrowDown: (current + 1) % items.length,
-      ArrowUp: (current - 1 + items.length) % items.length, Home: 0, End: items.length - 1 }[event.key];
-    if (next === undefined) return;
-    event.preventDefault();
-    items[next]?.focus();
-  };
   const option = (platform) => {
     const Icon = platform.editor === 'video' ? Clapperboard : FileText;
     return <button type="button" role="menuitemradio" key={platform.key} tabIndex={-1}
@@ -114,8 +101,8 @@ export default function MediaStudioNav({ platforms, active, onSelect, onPreload 
       <span>{active.label}</span>
       <ChevronDown className="media-studio-trigger-caret" aria-hidden="true" />
     </button>
-    {open && createPortal(<div ref={menu} id={menuId} className="media-studio-menu"
-      role="menu" aria-label="切换编辑类型" style={position} onKeyDown={navigateMenu}>
+    {open && createPortal(<PopupMenu ref={menu} id={menuId} className="media-studio-menu"
+      aria-label="切换编辑类型" style={position} onEscape={() => close(true)} onTab={() => close(true)}>
       <div role="group" aria-labelledby={labelId}>
         <div id={labelId} className="media-studio-menu-label">文本内容</div>
         {platforms.filter(item => item.editor !== 'video').map(option)}
@@ -123,6 +110,6 @@ export default function MediaStudioNav({ platforms, active, onSelect, onPreload 
       <div className="media-studio-menu-video" role="group" aria-label="视频">
         {platforms.filter(item => item.editor === 'video').map(option)}
       </div>
-    </div>, document.body)}
+    </PopupMenu>, document.body)}
   </nav>;
 }

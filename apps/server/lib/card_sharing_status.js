@@ -1,3 +1,4 @@
+const { LIVE_RECIPIENT_GRANT } = require('./queries/internal_shares');
 const { folderBranch } = require('./folder_shares');
 
 const activeWorkspace = workspace => workspace.enabled && workspace.orgId && workspace.unitId && workspace.userId;
@@ -42,8 +43,7 @@ async function desktopSharingStatuses(workspace, ownedAlbums, receivedAlbums, gr
       `SELECT s.project_id AS projectId, target.name AS targetUnitName
        FROM internal_shares s JOIN organization_units target ON target.id = s.target_unit_id
        WHERE s.organization_id = ? AND s.source_unit_id = ? AND s.share_type = 'album'
-         AND s.mode IN ('read', 'collaborate') AND s.revoked_at IS NULL
-         AND (s.expires_at IS NULL OR s.expires_at > NOW()) ORDER BY s.id`,
+         AND s.mode IN ('read', 'collaborate') AND ${LIVE_RECIPIENT_GRANT} ORDER BY s.id`,
       [workspace.orgId, workspace.unitId]
     );
     for (const share of shares) if (ownedIds.has(Number(share.projectId))) {

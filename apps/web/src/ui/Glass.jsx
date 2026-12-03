@@ -9,19 +9,41 @@ export function GlassReveal({ open, children, className = '' }) {
   </div>;
 }
 
-export function GlassAccountMenu({ label, triggerContent, compactContent, open: controlledOpen, onOpenChange, children }) {
+function useGlassDisclosure(controlledOpen, onOpenChange, compact) {
   const [localOpen, setLocalOpen] = React.useState(false);
   const open = controlledOpen ?? localOpen;
   const setOpen = React.useCallback(value => {
     const next = typeof value === 'function' ? value(open) : value;
     setLocalOpen(next); onOpenChange?.(next);
   }, [open, onOpenChange]);
-  const compact = compactContent != null;
   React.useEffect(() => setLocalOpen(false), [compact]);
-  const [headHeight, setHeadHeight] = React.useState(46);
   const root = React.useRef(null);
   const trigger = React.useRef(null);
   const id = React.useId();
+  React.useEffect(() => {
+    if (!open) return undefined;
+    const outside = event => { if (!root.current?.contains(event.target)) setOpen(false); };
+    const escape = event => {
+      if (event.key !== 'Escape') return;
+      event.preventDefault(); event.stopPropagation();
+      setOpen(false); trigger.current?.focus({ preventScroll: true });
+    };
+    document.addEventListener('pointerdown', outside);
+    document.addEventListener('focusin', outside);
+    document.addEventListener('keydown', escape, true);
+    return () => {
+      document.removeEventListener('pointerdown', outside);
+      document.removeEventListener('focusin', outside);
+      document.removeEventListener('keydown', escape, true);
+    };
+  }, [open, setOpen]);
+  return { root, trigger, open, setOpen, id };
+}
+
+export function GlassAccountMenu({ label, triggerContent, compactContent, open: controlledOpen, onOpenChange, children }) {
+  const compact = compactContent != null;
+  const { root, trigger, open, setOpen, id } = useGlassDisclosure(controlledOpen, onOpenChange, compact);
+  const [headHeight, setHeadHeight] = React.useState(46);
   React.useLayoutEffect(() => {
     // Reserve only the trigger's height; unfolding must not push the page down.
     const measure = () => setHeadHeight(trigger.current?.offsetHeight || 46);
@@ -30,18 +52,6 @@ export function GlassAccountMenu({ label, triggerContent, compactContent, open: 
     measure();
     return () => observer.disconnect();
   }, []);
-  React.useEffect(() => {
-    if (!open) return undefined;
-    const outside = event => { if (!root.current?.contains(event.target)) setOpen(false); };
-    const escape = event => {
-      if (event.key !== 'Escape') return;
-      event.preventDefault(); event.stopPropagation();
-      setOpen(false); trigger.current?.focus();
-    };
-    document.addEventListener('pointerdown', outside);
-    document.addEventListener('keydown', escape, true);
-    return () => { document.removeEventListener('pointerdown', outside); document.removeEventListener('keydown', escape, true); };
-  }, [open, setOpen]);
   const panel = <div className="glass-unfold-body" id={id} aria-hidden={!open} inert={!open ? '' : undefined}>
     <div><div className="mamage-user-menu-panel" data-glass={compact ? 'readable' : undefined} onClick={event => {
       if (event.target.closest('button')) setOpen(false);
@@ -80,28 +90,7 @@ export function useViewerAppearance() {
 }
 
 export function ViewerDisplaySettings({ appearance, onChange, darkLabel = '深色外观', compact = false, open: controlledOpen, onOpenChange }) {
-  const [localOpen, setLocalOpen] = React.useState(false);
-  React.useEffect(() => setLocalOpen(false), [compact]);
-  const open = controlledOpen ?? localOpen;
-  const setOpen = React.useCallback(value => {
-    const next = typeof value === 'function' ? value(open) : value;
-    setLocalOpen(next); onOpenChange?.(next);
-  }, [open, onOpenChange]);
-  const root = React.useRef(null);
-  const trigger = React.useRef(null);
-  const id = React.useId();
-  React.useEffect(() => {
-    if (!open) return undefined;
-    const outside = event => { if (!root.current?.contains(event.target)) setOpen(false); };
-    const escape = event => {
-      if (event.key !== 'Escape') return;
-      event.preventDefault(); event.stopPropagation();
-      setOpen(false); trigger.current?.focus();
-    };
-    document.addEventListener('pointerdown', outside);
-    document.addEventListener('keydown', escape, true);
-    return () => { document.removeEventListener('pointerdown', outside); document.removeEventListener('keydown', escape, true); };
-  }, [open, setOpen]);
+  const { root, trigger, open, setOpen, id } = useGlassDisclosure(controlledOpen, onOpenChange, compact);
   const button = <button type="button" ref={trigger} className="glass-settings-trigger" data-glass={compact ? 'clear' : undefined}
     aria-label="显示设置" title="显示设置" aria-expanded={open} aria-controls={id} onClick={() => setOpen(value => !value)}><IconSliders /></button>;
   return <div className={`glass-settings-slot${open ? ' is-open' : ''}${compact ? ' is-compact' : ''}`} ref={root}>

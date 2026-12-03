@@ -4,7 +4,7 @@ const http = require('node:http');
 const fs = require('node:fs/promises');
 const path = require('node:path');
 const os = require('node:os');
-const { requestRemoteTranscript } = require('../lib/video_transcription');
+const { requestRemoteTranscript, whisperResult } = require('../lib/video_transcription');
 
 test('remote transcription streams private audio, bounds responses and cleans up on failures', async () => {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'mamage-asr-test-'));
@@ -45,4 +45,22 @@ test('remote transcription streams private audio, bounds responses and cleans up
     await new Promise(resolve => server.close(resolve));
     await fs.rm(dir, { recursive: true, force: true });
   }
+});
+
+test('timed speech preserves real repetitions, timestamp fallbacks and partial coverage', () => {
+  const first = { text: '好', offsets: { from: null, to: '' }, timestamps: { from: '00:00:00,120', to: '00:00:00,260' } };
+  const second = { text: '好', offsets: { from: 330, to: 420 } };
+  const result = whisperResult({ transcription: [first, second, first, { text: '越界', offsets: { from: 2001 } }] }, 2, 2);
+  assert.equal(result.status, 'done');
+  assert.deepEqual(result.segments, [{ start: 0.12, end: 0.26, text: '好' }, { start: 0.33, end: 0.42, text: '好' }]);
+  assert.equal(whisperResult({ transcription: [] }, 2, 4).status, 'partial');
+  assert.equal(whisperResult({ transcription: [{ text: '[BLANK_AUDIO]' }] }, 2, 2).status, 'no-speech');
+  const dense = Array.from({ length: 4001 }, (_, i) => ({ text: '原声'.repeat(40) + i, offsets: { from: i * 100, to: i * 100 + 10 } }));
+  const capped = whisperResult({ transcription: dense }, 500, 500);
+  assert.equal(capped.coverage.complete, false);
+  assert.equal(capped.coverage.truncated, true);
+  assert.equal(capped.segments.length, 4000);
+  assert.equal(capped.indexTruncated, true);
+  assert.ok(capped.segments.at(-1).text.includes('3999'));
+  assert.ok(capped.text.length <= 300000);
 });

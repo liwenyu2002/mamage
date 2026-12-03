@@ -48,7 +48,7 @@ async function main() {
         await page.waitForFunction(({ uid, id }) => JSON.parse(localStorage.getItem(Object.keys(localStorage)
           .find(key => key.startsWith('wechat-composer-draft.v2:') && key.endsWith(':ai')))).doc.find(b => b.uid === uid).blockId === id,
         { uid: target.uid, id: styleId });
-        assert.deepEqual(await readDoc(page), original.map(item => item.uid === target.uid ? { ...item, blockId: styleId } : item));
+        assert.deepEqual(await readDoc(page), original.map(item => item.uid === target.uid ? { ...item, blockId: styleId, manualStyle: true } : item));
         await page.locator('.wxc-undo-group').getByRole('button', { name: '撤销', exact: true }).click();
         assert.deepEqual(await readDoc(page), original);
 
@@ -103,7 +103,7 @@ async function main() {
           await page.screenshot({ path: path.join(output, 'style-replacement-shots/1440-photo-preview.png') });
           await confirm.getByRole('button', { name: '应用样式', exact: true }).click();
           const updated = (await readDoc(page)).find(item => item.uid === photo.uid);
-          assert.deepEqual({ ...updated, blockId: photo.blockId }, photo, 'image, caption and grouping preserved');
+          assert.deepEqual(updated, { ...photo, blockId: await imageStyle.getAttribute('data-style-id'), manualStyle: true }, 'image, caption and grouping preserved');
         }
         assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1), true);
         assert.deepEqual(errors, []);

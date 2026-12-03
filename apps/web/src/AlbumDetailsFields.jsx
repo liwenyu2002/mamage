@@ -1,6 +1,7 @@
 import React from 'react';
-import { DateTimePicker, Input, TextArea, Toast } from './ui';
-import { IconClose, IconPlus, IconInfoEdit } from './ui/icons';
+import { DateTimePicker, Input, TextArea } from './ui';
+import { IconInfoEdit } from './ui/icons';
+import TagEditor from './TagEditor';
 import './AlbumDetailsFields.css';
 
 export default function AlbumDetailsFields({
@@ -25,21 +26,6 @@ export default function AlbumDetailsFields({
   const descriptionId = React.useId();
   const tagInputId = React.useId();
 
-  const addTag = React.useCallback(() => {
-    const next = tagInput.trim();
-    if (!next) return;
-    if (tags.includes(next)) {
-      setTagInput('');
-      return;
-    }
-    if (tags.length >= 20) {
-      Toast.warning('最多添加 20 个标签');
-      return;
-    }
-    onTagsChange?.([...tags, next]);
-    setTagInput('');
-  }, [tagInput, tags, onTagsChange]);
-
   const metadata = <>
       <div className="album-field">
         <label className="album-field-label" htmlFor={descriptionId}>相册描述 <span className="album-field-optional">可选</span></label>
@@ -52,34 +38,8 @@ export default function AlbumDetailsFields({
       {showTags ? (
         <div className="album-field">
           <label className="album-field-label" htmlFor={tagInputId}>相册标签 <span className="album-field-optional">{tags.length}/20</span></label>
-          <div className="album-tag-editor">
-            {tags.map((tag) => (
-              <span className="album-tag" key={tag}>
-                <span>{tag}</span>
-                <button type="button" disabled={disabled} onClick={() => onTagsChange?.(tags.filter((item) => item !== tag))} aria-label={`删除标签 ${tag}`} title="删除标签">
-                  <IconClose />
-                </button>
-              </span>
-            ))}
-            <input
-              id={tagInputId}
-              value={tagInput}
-              disabled={disabled || tags.length >= 20}
-              onChange={(event) => setTagInput(event.target.value)}
-              onKeyDown={(event) => {
-                if (event.key === 'Enter' || event.key === ',') {
-                  event.preventDefault();
-                  addTag();
-                }
-              }}
-              placeholder={tags.length ? '继续添加标签' : '输入标签后按回车'}
-            />
-            {tagInput.trim() ? (
-              <button type="button" className="album-tag-add" onClick={addTag} disabled={disabled} aria-label="添加标签" title="添加标签">
-                <IconPlus />
-              </button>
-            ) : null}
-          </div>
+          <TagEditor album id={tagInputId} tags={tags} onChange={onTagsChange}
+            draft={tagInput} onDraftChange={setTagInput} disabled={disabled} />
         </div>
       ) : null}
     </>;

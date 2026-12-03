@@ -1,0 +1,64 @@
+.station-launcher {
+  position: fixed;
+  display: grid;
+  justify-items: end;
+  gap: 8px;
+  color: var(--app-text, #17202b);
+}
+.station-launcher.is-desktop { top: 50%; right: 16px; transform: translateY(-50%); z-index: 2000; }
+.station-launcher.is-mobile { bottom: var(--station-bottom); z-index: 2140; }
+.station-trigger, .station-feedback, .station-panel {
+  border: var(--liquid-glass-stroke-width, 1px) solid var(--liquid-glass-border, #ddd);
+  background: var(--liquid-glass-material-readable, #fff);
+  box-shadow: var(--liquid-glass-shadow-tight, 0 6px 20px #1621361c), var(--liquid-glass-edge, inset 0 1px #fff5);
+  backdrop-filter: var(--liquid-glass-backdrop);
+}
+.station-trigger, .station-feedback {
+  display: inline-flex; align-items: center; justify-content: center;
+  color: inherit; padding: 8px 12px; border-radius: 14px; font: inherit; font-size: 13px; font-weight: 650;
+  cursor: pointer; user-select: none;
+}
+.station-feedback { border-radius: 999px; text-decoration: none; font-size: 12px; justify-self: center; }
+.station-trigger { gap: 6px; min-height: 50px; position: relative; }
+.station-trigger svg, .station-action-grid svg { width: 18px; height: 18px; flex: none; }
+.station-trigger[draggable=true] { cursor: grab; }
+.station-trigger[draggable=true]:active { cursor: grabbing; }
+.station-launcher.is-drag-over .station-trigger { outline: 2px solid currentColor; }
+.station-launcher.is-dragging .station-trigger { transform: scale(1.06); }
+.station-count {
+  display: inline-grid; place-items: center; min-width: 21px; height: 21px; padding: 0 5px;
+  border-radius: 999px; background: var(--app-text, #17202b); color: var(--app-surface, white);
+  font-size: 11px; font-variant-numeric: tabular-nums;
+}
+.is-mobile .station-trigger { width: 56px; height: 56px; border-radius: 50%; }
+.is-mobile .station-trigger svg { width: 22px; height: 22px; }
+.is-mobile .station-count { position: absolute; right: -2px; top: -4px; }
+.station-shade { position: fixed; inset: 0; z-index: 2080; background: #10182838; }
+.station-panel {
+  position: absolute; width: min(340px, calc(100vw - 24px)); box-sizing: border-box;
+  padding: 14px; border-radius: 16px; overflow-y: auto; overscroll-behavior: contain;
+}
+.is-desktop .station-panel { right: calc(100% + 10px); top: 50%; transform: translateY(-50%); max-height: min(70vh, 480px); }
+.is-mobile .station-panel {
+  right: 0; bottom: calc(100% + 10px); max-height: calc(100vh - var(--station-bottom) - 78px);
+}
+.station-panel:focus { outline: none; }
+.station-panel-heading { display: flex; align-items: center; justify-content: space-between; min-height: 26px; gap: 8px; margin-bottom: 10px; font-size: 14px; }
+.station-panel-heading span { color: var(--app-muted, #516071); font-size: 12px; }
+.station-panel-heading button, .transfer-item-remove { border: none; background: transparent; color: inherit; font: inherit; font-size: 12px; cursor: pointer; }
+.station-panel-heading button { min-height: 32px; padding: 4px 8px; }
+.station-action-grid, .station-expiry-grid { display: grid; gap: 6px; grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.station-expiry-grid { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+.station-action-grid button, .station-expiry-grid button {
+  display: flex; align-items: center; justify-content: center; gap: 7px;
+  border: 1px solid var(--app-line, #d9dde2); border-radius: 9px; min-height: 44px; min-width: 0;
+  background: var(--app-surface, #fff); color: inherit; font: inherit; font-size: 13px; cursor: pointer;
+}
+.station-action-grid button.is-danger { color: var(--app-danger, #a62828); }
+.station-action-grid button:disabled { opacity: .5; cursor: wait; }
+@media (hover: hover) {
+  .station-action-grid button:hover, .station-expiry-grid button:hover, .station-trigger:hover { background: var(--app-raised, #f2f4f6); }
+}
+.station-launcher button:focus-visible { outline: 2px solid currentColor; outline-offset: 2px; }
+.transfer-preview-panel { display: grid; gap: 10px; }
+.transfer-item-remove { padding: 3px 0; font-weight: 600; }

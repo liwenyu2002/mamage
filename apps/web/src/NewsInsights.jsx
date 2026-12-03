@@ -1,3 +1,4 @@
+import { workspaceHeaders } from './utils/workspaceHeaders.mjs';
 import React from 'react';
 import { Button } from './ui';
 import { IconClose, IconSparkleAI } from './ui/icons';
@@ -28,7 +29,7 @@ export function NewsReferencePanel({ reference, workspaceId, onClose }) {
   React.useEffect(() => {
     const controller = new AbortController(); setState({ loading: true, article: null, error: '' });
     request(`/api/wechat-monitor/articles/${reference.id}/revisions/${reference.revisionId}`, {
-      headers: { 'X-Mamage-Unit-Id': workspaceId ? String(workspaceId) : 'legacy' }, signal: controller.signal,
+      headers: workspaceHeaders(workspaceId), signal: controller.signal,
     }).then(article => { if (!controller.signal.aborted) setState({ loading: false, article, error: '' }); })
       .catch(error => { if (!controller.signal.aborted) setState({ loading: false, article: null,
         error: [401, 403, 404].includes(error.status) ? '这篇参考文章的原版本不可访问或已删除' : '参考文章暂时无法读取，请稍后重试' }); });

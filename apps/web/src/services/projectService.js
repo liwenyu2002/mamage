@@ -1,5 +1,5 @@
 // src/services/projectService.js
-import { request, BASE_URL as REQ_BASE } from './request';
+import { request } from './request';
 
 async function fetchLatestProjects(limit = 4) {
   return request('/api/projects', {
@@ -8,9 +8,9 @@ async function fetchLatestProjects(limit = 4) {
   });
 }
 
-async function fetchProjectList({ page = 1, pageSize = 24, keyword = '', demo = false, sort, order } = {}) {
+async function fetchProjectList({ page = 1, pageSize = 24, keyword = '', demo = false, sort, order, dateFrom, dateTo, signal, headers } = {}) {
   const res = await request('/api/projects/list', {
-    method: 'GET',
+    method: 'GET', signal, headers,
     data: {
       page,
       pageSize,
@@ -18,6 +18,8 @@ async function fetchProjectList({ page = 1, pageSize = 24, keyword = '', demo = 
       demo: demo ? 1 : undefined,
       sort: sort || undefined,
       order: order || undefined,
+      dateFrom: dateFrom || undefined,
+      dateTo: dateTo || undefined,
     },
   });
 
@@ -32,45 +34,34 @@ async function fetchProjectList({ page = 1, pageSize = 24, keyword = '', demo = 
   };
 }
 
-async function fetchProjectImportStatuses(ids, { demo = false } = {}) {
+async function fetchProjectImportStatuses(ids, { demo = false, signal, headers } = {}) {
   return request('/api/projects/import-status', {
     method: 'GET',
-    data: { ids: ids.join(','), demo: demo ? 1 : undefined },
+    data: { ids: ids.join(','), demo: demo ? 1 : undefined }, signal, headers,
     timeoutMs: 10000,
   });
 }
 
-async function getProjectById(id, { demo = false, includeFaces = true, timeoutMs } = {}) {
+async function getProjectById(id, { demo = false, includeFaces = true, timeoutMs, signal, headers } = {}) {
   return request(`/api/projects/${id}`, {
     method: 'GET',
     data: { includeFaces: includeFaces ? 1 : 0, demo: demo ? 1 : undefined },
-    timeoutMs,
+    timeoutMs, signal, headers,
   });
 }
 
 async function updateProject(id, data, options = {}) {
   if (!id) throw new Error('missing project id');
-  // determine API base: prefer window.__MAMAGE_API_BASE__, then REQ_BASE, then use relative paths for proxy
-  const apiBase = (typeof window !== 'undefined' && window.__MAMAGE_API_BASE__) ? window.__MAMAGE_API_BASE__ : (REQ_BASE || '');
-  const url = `${String(apiBase).replace(/\/+$/,'')}/api/projects/${id}/update`;
-  const token = (typeof window !== 'undefined') ? (localStorage.getItem('mamage_jwt_token') || '') : '';
-  const headers = Object.assign({ 'Content-Type': 'application/json' }, token ? { Authorization: `Bearer ${token}` } : {}, options.headers || {});
-  const resp = await fetch(url, { method: 'POST', headers, body: JSON.stringify(data) });
-  if (!resp.ok) {
-    const text = await resp.text();
-    const err = new Error(`updateProject failed ${resp.status}`);
-    err.status = resp.status; err.body = text;
-    throw err;
-  }
-  const ct = resp.headers.get('content-type') || '';
-  if (ct.includes('application/json')) return resp.json();
-  return resp.text();
+  return request('/api/projects/' + encodeURIComponent(id) + '/update', {
+    method:'POST', data, headers:options.headers,
+  });
 }
 
 async function createProject(data, options = {}) {
   const payload = {
     projectName: data?.projectName || data?.name || data?.title || '',
   };
+  if (data?.clientRequestId) payload.clientRequestId = data.clientRequestId;
   if (data?.description || data?.desc) payload.description = data.description || data.desc;
   if (data?.eventDate) payload.eventDate = data.eventDate;
   if (data?.tags !== undefined) payload.tags = data.tags;
@@ -80,21 +71,13 @@ async function createProject(data, options = {}) {
   // forward other meta if provided
   if (data?.meta) payload.meta = data.meta;
 
-  // send to backend directly to avoid dev-server 404 when proxy is not configured
-  const apiBase = (typeof window !== 'undefined' && window.__MAMAGE_API_BASE__) ? window.__MAMAGE_API_BASE__ : (REQ_BASE || '');
-  const url = `${String(apiBase).replace(/\/+$/,'')}/api/projects`;
-  const token = (typeof window !== 'undefined') ? (localStorage.getItem('mamage_jwt_token') || '') : '';
-  const headers = Object.assign({ 'Content-Type': 'application/json' }, token ? { Authorization: `Bearer ${token}` } : {}, options.headers || {});
-  const resp = await fetch(url, { method: 'POST', headers, body: JSON.stringify(payload) });
-  if (!resp.ok) {
-    const text = await resp.text();
-    const err = new Error(`createProject failed ${resp.status}`);
-    err.status = resp.status; err.body = text;
-    throw err;
+  const receipt = await request('/api/projects', {method:'POST', data:payload, headers:options.headers});
+  const id = Number(receipt?.id ?? receipt?._id ?? receipt?.projectId);
+  if (!Number.isSafeInteger(id) || id <= 0) {
+    const message = '尚未收到建册确认，可以重试本次创建';
+    throw Object.assign(new Error(message), {code:'CREATE_RECEIPT_MISSING', userMessage:message});
   }
-  const ct = resp.headers.get('content-type') || '';
-  if (ct.includes('application/json')) return resp.json();
-  return resp.text();
+  return receipt;
 }
 
 async function deleteProject(id, { headers } = {}) {

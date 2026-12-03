@@ -3,6 +3,7 @@
 // mode='album' 需 projectId(带登录态)；mode='share' 需 shareCode(公开,无需登录)。
 // MaMage 不保存自拍；统一模型平台的调用日志留存见隐私说明。
 import React from 'react';
+import './FindMeModal.css';
 import { Camera, Images } from 'lucide-react';
 import { Modal, Button } from './ui';
 import { IconFaceScan } from './ui/icons';
@@ -109,6 +110,7 @@ async function compressFindMeImage(file) {
 
 export default function FindMeModal({ visible, mode, projectId, shareCode, onClose, onPickPhoto }) {
   const [file, setFile] = React.useState(null);
+  const [previewFile, setPreviewFile] = React.useState(null);
   const [preview, setPreview] = React.useState('');
   const [busy, setBusy] = React.useState(false);
   const [compressing, setCompressing] = React.useState(false);
@@ -124,6 +126,17 @@ export default function FindMeModal({ visible, mode, projectId, shareCode, onClo
   const streamRef = React.useRef(null);
   const cameraRequestRef = React.useRef(0);
   const compressionSeqRef = React.useRef(0);
+  const searchRef = React.useRef(null);
+  const cancelSearch = React.useCallback(() => {
+    searchRef.current?.abort();
+    searchRef.current = null;
+  }, []);
+
+  React.useEffect(() => {
+    const url = previewFile ? URL.createObjectURL(previewFile) : '';
+    setPreview(url);
+    return () => { if (url) URL.revokeObjectURL(url); };
+  }, [previewFile]);
 
   const releaseCamera = React.useCallback(() => {
     cameraRequestRef.current += 1;
@@ -144,17 +157,16 @@ export default function FindMeModal({ visible, mode, projectId, shareCode, onClo
     setCameraReady(false);
   }, [releaseCamera]);
 
-  const reset = React.useCallback(() => {
-    closeCamera();
-    compressionSeqRef.current += 1;
-    setFile(null); setResult(null); setErrText(''); setBusy(false); setCompressing(false); setCompressionNotice('');
-    setPreview((old) => { if (old) URL.revokeObjectURL(old); return ''; });
-  }, [closeCamera]);
-
   React.useEffect(() => {
-    if (!visible) reset();
-    return releaseCamera;
-  }, [visible, reset, releaseCamera]);
+    setCameraOpen(false); setCameraStarting(false); setCameraReady(false);
+    setFile(null); setPreviewFile(null); setResult(null); setErrText('');
+    setBusy(false); setCompressing(false); setCompressionNotice('');
+    return () => {
+      releaseCamera();
+      cancelSearch();
+      compressionSeqRef.current += 1;
+    };
+  }, [visible, mode, projectId, shareCode, releaseCamera, cancelSearch]);
 
   React.useEffect(() => {
     if (!cameraOpen || !videoRef.current || !streamRef.current) return undefined;
@@ -236,24 +248,20 @@ export default function FindMeModal({ visible, mode, projectId, shareCode, onClo
   const onFile = async (f) => {
     if (!f) return;
     closeCamera();
+    cancelSearch(); setBusy(false);
     const sequence = compressionSeqRef.current + 1;
     compressionSeqRef.current = sequence;
     setResult(null); setErrText('');
     setFile(null);
     setCompressing(true);
     setCompressionNotice('正在压缩照片…');
-    setPreview((old) => { if (old) URL.revokeObjectURL(old); return URL.createObjectURL(f); });
+    setPreviewFile(f);
     try {
       const uploadFile = await compressFindMeImage(f);
       if (compressionSeqRef.current !== sequence) return;
       setFile(uploadFile);
       setCompressionNotice(uploadFile === f ? '' : `已压缩至 ${(uploadFile.size / 1024 / 1024).toFixed(1)}MB`);
-      if (uploadFile !== f) {
-        setPreview((old) => {
-          if (old) URL.revokeObjectURL(old);
-          return URL.createObjectURL(uploadFile);
-        });
-      }
+      if (uploadFile !== f) setPreviewFile(uploadFile);
     } catch (e) {
       if (compressionSeqRef.current !== sequence) return;
       // HEIC and a few browser-specific formats may not be canvas-decodable;
@@ -266,13 +274,14 @@ export default function FindMeModal({ visible, mode, projectId, shareCode, onClo
   };
 
   const submit = async () => {
-    if (!file || busy || compressing) return;
+    if (!file || searchRef.current || compressing) return;
+    const controller = new AbortController();
+    searchRef.current = controller;
     setBusy(true); setErrText(''); setResult(null);
     try {
       // 多部分上传收口到 services（request() 只处理 JSON）；内网媒体地址仍需本地改写
-      const resp = mode === 'share'
-        ? await searchByFace(file, { shareCode })
-        : await searchByFace(file, { projectId });
+      const resp = await searchByFace(file, { projectId, shareCode: mode === 'share' ? shareCode : undefined, signal: controller.signal });
+      if (controller.signal.aborted) return;
       const data = rewriteMediaUrlsDeep(resp.data || {});
       if (!resp.ok) {
         if (data.error === 'MULTIPLE_FACES') setErrText(`检测到 ${data.count || '多'} 张人脸，请上传或拍摄单人照`);
@@ -282,9 +291,12 @@ export default function FindMeModal({ visible, mode, projectId, shareCode, onClo
       setResult(data);
       if (!data.matches || !data.matches.length) setErrText('');
     } catch (e) {
-      setErrText('网络错误，请重试');
+      if (!controller.signal.aborted) setErrText('网络错误，请重试');
     } finally {
-      setBusy(false);
+      if (searchRef.current === controller) {
+        searchRef.current = null;
+        setBusy(false);
+      }
     }
   };
 

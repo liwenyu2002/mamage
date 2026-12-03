@@ -18,7 +18,7 @@ const crypto = require('crypto');
 const fetch = require('node-fetch');
 const { pool, buildInternalMediaUrl } = require('../db');
 const cosStorage = require('./cos_storage');
-const keys = require('../config/keys');
+const { localUploadPath } = require('./photo_files');
 const { usableFaceSql } = require('./face_result_policy');
 const { callOllamaGenerate } = require('../ai_function/ai_for_tags/ai_for_tags');
 
@@ -303,27 +303,20 @@ async function storeResult(baseRow, buffer, thumbBuffer) {
   const prefix = `uploads/${now.getFullYear()}/${String(now.getMonth() + 1).padStart(2, '0')}/${String(now.getDate()).padStart(2, '0')}`;
   const uuid = crypto.randomUUID();
   const originalKey = `${prefix}/${uuid}.jpg`;
-  const thumbKey = `${prefix}/thumbs/thumb_${uuid}.jpg`;
+  const thumbKey = cosStorage.imageThumbnailKey(originalKey);
 
-  let stored = false;
   try {
     await cosStorage.uploadBuffer(originalKey, buffer, { contentType: 'image/jpeg' });
     await cosStorage.uploadBuffer(thumbKey, thumbBuffer, { contentType: 'image/jpeg' });
-    stored = true;
   } catch (e) {
     // 本地开发无 S3：落盘到 uploads 目录（与静态服务一致）
-    const baseDir = keys.UPLOAD_ABS_DIR || path.join(__dirname, '..', 'uploads');
-    const rootDir = baseDir.replace(/\\/g, '/').toLowerCase().endsWith('/uploads') ? path.dirname(baseDir) : baseDir;
-    const origAbs = path.join(rootDir, originalKey);
-    const thumbAbs = path.join(rootDir, thumbKey);
-    fs.mkdirSync(path.dirname(origAbs), { recursive: true });
-    fs.mkdirSync(path.dirname(thumbAbs), { recursive: true });
-    fs.writeFileSync(origAbs, buffer);
-    fs.writeFileSync(thumbAbs, thumbBuffer);
-    stored = true;
+    const origAbs = localUploadPath(originalKey);
+    const thumbAbs = localUploadPath(thumbKey);
+    await fs.promises.mkdir(path.dirname(thumbAbs), { recursive: true });
+    await fs.promises.writeFile(origAbs, buffer);
+    await fs.promises.writeFile(thumbAbs, thumbBuffer);
     console.warn('[group_rescue] S3 unavailable, stored to local disk:', e && e.message ? e.message : e);
   }
-  if (!stored) throw new Error('store result failed');
 
   // 复用上传链路的事务插入（项目归属校验、缺列降级）+ photo_ids 同步
   const { createPhotoRecordWithRetry, appendPhotoIdToProjectBestEffort } = require('../routes/upload');
