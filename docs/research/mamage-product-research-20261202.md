@@ -238,3 +238,9 @@ Lightroom Classic 有在标记选片后前进到下一张的组合键。W3C 的�
 ### 编辑撤销选片后的结果
 
 Lightroom Classic 允许在照片上切换选片标记，再按标记筛选。Apple 照片的智能相簿会随匹配条件变化自动更新。MaMage 可用同一编辑场景检验这两项交互：搜索本活动的人工推荐，打开其中一张，取消推荐后继续核对原图，关闭预览时看到最新名单。编辑留在预览期间可以改回主意，过程中无需重跑搜索。[Adobe 选片标记](https://helpx.adobe.com/lightroom-classic/desktop/organize-photos-in-lightroom-classic/flag-label-rate-photos.html) · [Apple 智能相簿](https://support.apple.com/en-ie/guide/photos/pht6d60ca71/mac)
+
+### 人工分脸能为同一活动后续照片提供多少帮助
+
+NIST 的静态人脸评测把每个身份可登记的图像数量作为独立条件，允许系统按自身方法结合多张照片。对校园编辑更接近日常工作的测量是：在一次新活动里先标几张脸，随后逐张核对其余照片，记录省下多少次手动查找，同时记录新增错认。参考照和它的副本需要排除在后续验收之外。[NIST 多生物特征静态人脸评测方案](https://www.nist.gov/system/files/documents/2021/08/26/mbe_still_plan_api_093.pdf)
+
+在 MaMage 的历史样本里，每册先标一张脸的回放，让 142 张独立测试脸中的 4 张从待核对变为认对，都来自一个活动。现有的 20 次错认仍需编辑纠正。可以优先在新活动确实缺少本人参考照的场景试用，并记录哪次操作产生了参考、哪些后续确认得以减少。[MaMage 回放口径及逐组计数](../audits/20261202-product-and-ai.md#新活动先人工确认参考照)

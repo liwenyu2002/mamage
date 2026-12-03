@@ -95,6 +95,24 @@ async function test() {
   const closeScores = [album(1, 1, 1, [1, 0]), album(1, 2, 2, [.9, Math.sqrt(1-.9**2)], { sample_kind:'group' }),
     album(2, 3, 2, [.88, Math.sqrt(1-.88**2)], { sample_kind:'group' })];
   const settings = {holdout:'album', threshold:.36, margin:.06, separations:new Set()};
+  const replayRows = [
+    album(1, 11, 1, [.99,.14], {event_id:3}),
+    album(1, 13, 1, [1,0], {event_id:1}),
+    album(2, 14, 1, [.04,.99], {event_id:2, source_photo_id:13}),
+    album(3, 15, 2, [-1,0], {sample_kind:'group'}),
+    album(2, 16, 1, [.01,.99], {event_id:4}),
+  ];
+  const seeded = evaluateGroup(replayRows, {...settings, albumSeeds:1});
+  assert.deepEqual(seeded.albumSeeding, {maxSeedsPerAlbum:1, albumsCompared:1, albumsWithoutTest:0,
+    seedFacesUsed:1, excludedQueries:2, evaluated:2, albumsWithNewWrong:0, albumsWithNewCorrect:1, largestGainInOneAlbum:1, transitions:{'openSet.abstained.correct':1,'openSet.abstained.abstained':1}});
+  assert.deepEqual(seeded.openSet, {evaluated:4, wrong:0, abstained:4}, 'Adding the paired experiment leaves the full baseline intact');
+  const allReserved = evaluateGroup(replayRows, {...settings, albumSeeds:3}).albumSeeding;
+  assert.deepEqual([allReserved.albumsWithoutTest, allReserved.evaluated, allReserved.seedFacesUsed, allReserved.excludedQueries], [1,0,0,4]);
+  const harmed = evaluateGroup([
+    album(1, 20, 1, [1,0], {event_id:1}), album(2, 21, 1, [.99,.1], {event_id:2}),
+  ], {...settings, albumSeeds:1}).albumSeeding;
+  assert.deepEqual(harmed.transitions, {'openSet.abstained.wrong':1});
+  assert.equal(harmed.albumsWithNewWrong, 1);
   const tied = evaluateGroup(closeScores, settings);
   assert.equal(tied.abstentionReasons.known.nearTie, 1);
   assert.deepEqual(evaluateGroup(closeScores, { ...settings, compareMargin:.01 }).comparison,

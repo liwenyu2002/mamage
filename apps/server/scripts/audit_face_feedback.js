@@ -71,7 +71,48 @@ function decisionSpread() {
   };
 }
 
-function evaluateSamples(samples, { holdout, threshold, separations, margin = matchMargin(), compareThreshold, compareMargin }, familyOf) {
+function prepareProfiles(references) {
+  return [...references].map(([personId, refs]) => {
+    const explicit = refs.filter(ref => ref.sample_kind === 'explicit');
+    const effective = explicit.length ? explicit : refs;
+    return {
+      personId, scores: prepareReferenceScores(refs), evidence: explicit.length ? 'explicit' : 'groupOnly',
+      families: new Set(effective.map(ref => ref.family)).size,
+      albums: effective.every(ref => ref.project_id != null) ? new Set(effective.map(ref => ref.project_id)).size : null,
+    };
+  });
+}
+
+function rankProfiles(sample, profiles) {
+  return profiles.map(profile => ({ ...profile, score: scorePreparedReferences(sample.vec, profile.scores) ?? -1 }))
+    .sort((a, b) => b.score - a.score);
+}
+
+function seedAlbum(queries, outside, report) {
+  const selected = new Map();
+  const eventOrder = row => Number(row.event_id) || Infinity;
+  const ordered = [...queries].sort((a, b) => eventOrder(a) - eventOrder(b) || a.photo_id - b.photo_id || a.face_id - b.face_id);
+  for (const row of ordered) {
+    if (!selected.has(row.family)) selected.set(row.family, row);
+    if (selected.size === report.maxSeedsPerAlbum) break;
+  }
+  const excluded = queries.filter(row => selected.has(row.family)).length;
+  report.excludedQueries += excluded;
+  if (excluded === queries.length) {
+    report.albumsWithoutTest++;
+    return null;
+  }
+  report.albumsCompared++;
+  report.seedFacesUsed += selected.size;
+  return { selected, profiles:prepareProfiles(buildFeedbackReferences([...outside, ...selected.values()])) };
+}
+
+function countTransition(transitions, cohort, current, proposed) {
+  const key = [cohort, current, proposed].join('.');
+  transitions[key] = (transitions[key] || 0) + 1;
+}
+
+function evaluateSamples(samples, { holdout, threshold, separations, margin = matchMargin(), compareThreshold, compareMargin, albumSeeds = 0 }, familyOf) {
   const usable = samples.filter(sample => sample.vec && (holdout !== 'album' || sample.project_id != null));
   const metrics = { references: usable.length, explicit: samples.filter(s => s.sample_kind === 'explicit').length,
     evaluated: 0, correct: 0, wrong: 0, abstained: 0, insufficientOtherPhotos: 0, skipped: 0,
@@ -79,6 +120,8 @@ function evaluateSamples(samples, { holdout, threshold, separations, margin = ma
     abstentionReasons: { known: abstentionCounts(), openSet: abstentionCounts() },
     openSet: { evaluated: 0, wrong: 0, abstained: 0 },
     assignedByReference: { explicit: { correct: 0, wrong: 0 }, groupOnly: { correct: 0, wrong: 0 } } };
+  if (albumSeeds) metrics.albumSeeding = { maxSeedsPerAlbum:albumSeeds, albumsCompared:0, albumsWithoutTest:0,
+    seedFacesUsed:0, excludedQueries:0, evaluated:0, albumsWithNewWrong:0, albumsWithNewCorrect:0, largestGainInOneAlbum:0, transitions:{} };
   if (compareThreshold != null || compareMargin != null) metrics.comparison = { threshold: compareThreshold ?? threshold,
     margin: compareMargin ?? margin, transitions: {} };
   for (const sample of samples) {
@@ -101,19 +144,13 @@ function evaluateSamples(samples, { holdout, threshold, separations, margin = ma
     const queries = held.filter(row => row.sample_kind === 'explicit');
     if (!queries.length) continue;
     const blocked = new Set(held.map(row => row.family));
-    const references = buildFeedbackReferences(usable.filter(row => !blocked.has(row.family)));
-    const prepared = [...references].map(([personId, refs]) => {
-      const explicit = refs.filter(ref => ref.sample_kind === 'explicit');
-      const effective = explicit.length ? explicit : refs;
-      return {
-        personId, scores: prepareReferenceScores(refs), evidence: explicit.length ? 'explicit' : 'groupOnly',
-        families: new Set(effective.map(ref => ref.family)).size,
-        albums: effective.every(ref => ref.project_id != null) ? new Set(effective.map(ref => ref.project_id)).size : null,
-      };
-    });
+    const outside = usable.filter(row => !blocked.has(row.family));
+    const references = buildFeedbackReferences(outside);
+    const prepared = prepareProfiles(references);
+    const seeded = albumSeeds ? seedAlbum(queries, outside, metrics.albumSeeding) : null;
+    let newWrong = false, newlyCorrect = 0;
     for (const sample of queries) {
-      const ranked = prepared.map(profile => ({ ...profile, score: scorePreparedReferences(sample.vec, profile.scores) ?? -1 }))
-        .sort((a, b) => b.score - a.score);
+      const ranked = rankProfiles(sample, prepared);
       const { best, feedbackConflict, ambiguous } = classifyIdentityMatch(ranked, { threshold, margin, separations });
       const personId = Number(sample.person_id);
       const known = references.has(personId);
@@ -121,6 +158,14 @@ function evaluateSamples(samples, { holdout, threshold, separations, margin = ma
       const tally = known ? metrics : metrics.openSet;
       const classify = match => !match ? 'abstained' : match.personId === personId ? 'correct' : 'wrong';
       const outcome = classify(best);
+      if (seeded && !seeded.selected.has(sample.family)) {
+        const alternative = classifyIdentityMatch(rankProfiles(sample, seeded.profiles), {threshold, margin, separations});
+        const after = classify(alternative.best);
+        countTransition(metrics.albumSeeding.transitions, cohort, outcome, after);
+        metrics.albumSeeding.evaluated++;
+        if (after === 'wrong' && outcome !== 'wrong') newWrong = true;
+        if (after === 'correct' && outcome !== 'correct') newlyCorrect++;
+      }
       tally.evaluated++;
       if (known) {
         const rank = ranked.findIndex(candidate => candidate.personId === personId);
@@ -134,9 +179,7 @@ function evaluateSamples(samples, { holdout, threshold, separations, margin = ma
       spread[cohort].add(sample, outcome, best?.personId);
       if (metrics.comparison) {
         const alternative = classifyIdentityMatch(ranked, { threshold:metrics.comparison.threshold, margin:metrics.comparison.margin, separations }).best;
-        const transition = [cohort, outcome, classify(alternative)].join('.');
-        const transitions = metrics.comparison.transitions;
-        transitions[transition] = (transitions[transition] || 0) + 1;
+        countTransition(metrics.comparison.transitions, cohort, outcome, classify(alternative));
       }
       if (best) {
         tally[outcome]++;
@@ -150,6 +193,11 @@ function evaluateSamples(samples, { holdout, threshold, separations, margin = ma
         else reasons.belowThreshold++;
       }
     }
+    if (newWrong) metrics.albumSeeding.albumsWithNewWrong++;
+    if (newlyCorrect) {
+      metrics.albumSeeding.albumsWithNewCorrect++;
+      metrics.albumSeeding.largestGainInOneAlbum = Math.max(metrics.albumSeeding.largestGainInOneAlbum, newlyCorrect);
+    }
   }
   metrics.decisionSpread = { known: spread.known.summary(), openSet: spread.openSet.summary() };
   metrics.insufficientOtherPhotos = metrics.openSet.evaluated;
@@ -162,8 +210,14 @@ function evaluateGroup(rows, options) {
   return evaluateSamples(samples, options, photoFamilies(samples));
 }
 
-async function main({ organization, holdout = 'photo', evidence = 'verified', compareThreshold, compareMargin } = {}) {
+async function main({ organization, holdout = 'photo', evidence = 'verified', compareThreshold, compareMargin, albumSeeds } = {}) {
   try {
+    if (albumSeeds !== undefined) {
+      albumSeeds = Number(albumSeeds);
+      if (holdout !== 'album' || !Number.isInteger(albumSeeds) || albumSeeds < 1 || albumSeeds > 3) {
+        throw Error('Use --album-seeds=1, 2 or 3 with --holdout=album');
+      }
+    }
     if (compareThreshold !== undefined) {
       compareThreshold = Number(compareThreshold);
       if (!Number.isFinite(compareThreshold) || compareThreshold < MIN_THRESHOLD || compareThreshold > MAX_THRESHOLD) {
@@ -213,7 +267,7 @@ async function main({ organization, holdout = 'photo', evidence = 'verified', co
         groups.get(group).push(sample);
       }
       for (const [group, members] of groups) {
-        report.push({ group, threshold, margin, ...evaluateSamples(members, { holdout, threshold, margin, separations, compareThreshold, compareMargin }, familyOf) });
+        report.push({ group, threshold, margin, ...evaluateSamples(members, { holdout, threshold, margin, separations, compareThreshold, compareMargin, albumSeeds }, familyOf) });
       }
     }
     console.log(JSON.stringify({ holdout, evidence, verifiedSources:verified?.evidence, events, separationPairs: pairs.length, groups: report,
@@ -222,8 +276,8 @@ async function main({ organization, holdout = 'photo', evidence = 'verified', co
 }
 
 if (require.main === module) {
-  const { values } = parseArgs({ options: { organization: { type: 'string' }, holdout: { type: 'string' }, evidence: { type: 'string' }, 'compare-threshold': {type:'string'}, 'compare-margin': {type:'string'} } });
-  main({...values, compareThreshold:values['compare-threshold'], compareMargin:values['compare-margin']}).catch(error => { console.error(error.message); process.exitCode = 1; });
+  const { values } = parseArgs({ options: { organization: { type: 'string' }, holdout: { type: 'string' }, evidence: { type: 'string' }, 'compare-threshold': {type:'string'}, 'compare-margin': {type:'string'}, 'album-seeds': {type:'string'} } });
+  main({...values, albumSeeds:values['album-seeds'], compareThreshold:values['compare-threshold'], compareMargin:values['compare-margin']}).catch(error => { console.error(error.message); process.exitCode = 1; });
 }
 
 module.exports = { main, evaluateGroup };
