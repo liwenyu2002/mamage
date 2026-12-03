@@ -1,5 +1,6 @@
 import React from 'react';
 import { Button } from './ui';
+import { pollWhileVisible } from './services/visiblePolling';
 import ProgressTrack from './ui/ProgressTrack';
 import {
   cancelExternalImport,
@@ -41,9 +42,10 @@ function ExternalImportStatus({ projectId, loading, initialPhotoCursor, refreshK
   const [showIssues, setShowIssues] = React.useState(false);
   const [issuesPage, setIssuesPage] = React.useState(null);
   const [dismissed, setDismissed] = React.useState(false);
-  const photoCursor = React.useRef(null);
   const latestCursor = React.useRef(initialPhotoCursor);
-  const updatesBusy = React.useRef(false);
+  const actionScope = React.useRef(null);
+  const issueRequest = React.useRef(null);
+  const [issueBusy, setIssueBusy] = React.useState(false);
 
   React.useEffect(() => { latestCursor.current = initialPhotoCursor; }, [initialPhotoCursor]);
 
@@ -56,112 +58,119 @@ function ExternalImportStatus({ projectId, loading, initialPhotoCursor, refreshK
     setListError('');
     setJobError('');
     setActionError('');
-    photoCursor.current = null;
   }, [projectId]);
 
   React.useEffect(() => {
     if (!projectId || loading) return undefined;
-    let alive = true;
-    const refresh = async () => {
-      try {
-        const data = await listExternalImports(projectId);
-        if (!alive) return;
-        setSources(data.sources || []);
-        const latest = data.jobs?.find((entry) => ACTIVE.has(entry.status)) || data.jobs?.[0];
-        setJobId(latest?.id || null);
-        if (!latest) { setJob(null); setJobError(''); }
-        setListError('');
-      } catch (err) { if (alive) setListError(pollingError(err)); }
-    };
-    refresh();
-    const timer = window.setInterval(refresh, 15000);
-    return () => { alive = false; window.clearInterval(timer); };
+    return pollWhileVisible(async signal => {
+      const data = await listExternalImports(projectId, signal);
+      if (signal.aborted) return null;
+      setSources(data.sources || []);
+      const latest = data.jobs?.find(entry => ACTIVE.has(entry.status)) || data.jobs?.[0];
+      setJobId(latest?.id || null);
+      if (!latest) { setJob(null); setJobError(''); }
+      setListError('');
+      return 15000;
+    }, 15000, err => setListError(pollingError(err)));
   }, [projectId, loading, refreshKey]);
 
-  React.useEffect(() => {
-    if (!jobId || loading) return undefined;
-    let alive = true;
-    let timer;
+  React.useLayoutEffect(() => {
+    const scope = new AbortController();
+    actionScope.current = scope;
+    setBusy(false);
+    setIssueBusy(false);
     setShowIssues(false);
     setIssuesPage(null);
     setJobError('');
-    photoCursor.current = latestCursor.current || 0;
-    setDismissed(window.localStorage.getItem(`mamage-import-dismissed-${jobId}`) === '1');
-    const poll = async () => {
-      try {
-        const next = await getExternalImport(jobId);
-        if (!alive || Number(next.projectId) !== Number(projectId)) return;
-        setJob(next);
-        if (next.sourceTitle && (Number(next.reportedTotal) > 0 || next.scanStatus === 'completed')) {
-          onSourceTitle?.(next.sourceTitle);
-        }
-        if (!updatesBusy.current) {
-          updatesBusy.current = true;
-          try {
-            for (let page = 0; page < 3; page += 1) {
-              const updates = await getExternalImportUpdates(jobId, photoCursor.current || 0);
-              if (!alive) return;
-              if (updates.photos?.length) {
-                onPhotos(updates.photos);
-                photoCursor.current = Math.max(photoCursor.current || 0, ...updates.photos.map((photo) => Number(photo.id)));
-              }
-              if (updates.sections?.length) onSections(updates.sections);
-              if (!updates.hasMore) break;
-            }
-          } finally { updatesBusy.current = false; }
-        }
-        if (!alive) return;
-        setJobError('');
-        timer = window.setTimeout(poll, ACTIVE.has(next.status) ? 2500 : 10000);
-      } catch (err) {
-        if (alive) {
-          setJobError(pollingError(err));
-          timer = window.setTimeout(poll, 6000);
-        }
-      }
+    setActionError('');
+    return () => {
+      scope.abort();
+      issueRequest.current?.abort();
+      issueRequest.current = null;
     };
-    poll();
-    return () => { alive = false; window.clearTimeout(timer); };
+  }, [projectId, jobId]);
+
+  React.useEffect(() => {
+    if (!jobId || loading) return undefined;
+    let cursor = latestCursor.current || 0;
+    setDismissed(window.localStorage.getItem(`mamage-import-dismissed-${jobId}`) === '1');
+    return pollWhileVisible(async signal => {
+      const next = await getExternalImport(jobId, signal);
+      if (signal.aborted || Number(next.projectId) !== Number(projectId)) return null;
+      setJob(next);
+      if (next.sourceTitle && (Number(next.reportedTotal) > 0 || next.scanStatus === 'completed')) {
+        onSourceTitle?.(next.sourceTitle);
+      }
+      let more = false;
+      for (let page = 0; page < 3; page++) {
+        const updates = await getExternalImportUpdates(jobId, cursor, signal);
+        if (signal.aborted) return null;
+        if (updates.photos?.length) {
+          onPhotos(updates.photos);
+          cursor = Math.max(cursor, ...updates.photos.map(photo => Number(photo.id)));
+        }
+        if (updates.sections?.length) onSections(updates.sections);
+        more = updates.hasMore;
+        if (!more) break;
+      }
+      setJobError('');
+      if (more || ACTIVE.has(next.status)) return 2500;
+      return next.status === 'completed' ? null : 10000;
+    }, 6000, err => setJobError(pollingError(err)));
   }, [jobId, projectId, loading, onPhotos, onSections, onSourceTitle]);
 
   const handleAction = async (action) => {
     if (!job || busy) return;
+    const { signal } = actionScope.current;
     setBusy(true);
     setActionError('');
     try {
       if (action === 'stop') await cancelExternalImport(job.id);
       else await resumeExternalImport(job.id);
-      setJob(await getExternalImport(job.id));
-    } catch (err) { setActionError(err?.message || '操作失败'); }
-    finally { setBusy(false); }
+      if (signal.aborted) return;
+      const next = await getExternalImport(job.id, signal);
+      if (!signal.aborted) setJob(next);
+    } catch (err) { if (!signal.aborted) setActionError(err?.message || '操作失败'); }
+    finally { if (!signal.aborted) setBusy(false); }
   };
 
-  const handleHideSource = async (id) => {
+  const handleHideSource = async id => {
+    const { signal } = actionScope.current;
     setActionError('');
     try {
       await hideExternalImportSource(id);
-      const latest = await listExternalImports(projectId);
-      setSources(latest.sources || []);
-    } catch (err) { setActionError(err?.message || '隐藏来源失败'); }
+      if (signal.aborted) return;
+      const latest = await listExternalImports(projectId, signal);
+      if (!signal.aborted) setSources(latest.sources || []);
+    } catch (err) { if (!signal.aborted) setActionError(err?.message || '隐藏来源失败'); }
   };
 
-  const toggleIssues = async () => {
-    if (!showIssues && job) {
-      setActionError('');
-      try { setIssuesPage(await getExternalImportIssues(job.id)); }
-      catch (err) { setActionError(err?.message || '读取失败详情失败'); }
-    }
-    setShowIssues((value) => !value);
-  };
-
-  const loadMoreIssues = async () => {
-    const previous = issuesPage?.issues || [];
-    if (!job || !previous.length) return;
+  const readIssues = async (after = 0) => {
+    if (!job || issueRequest.current) return;
+    const controller = new AbortController();
+    issueRequest.current = controller;
+    setIssueBusy(true);
     setActionError('');
     try {
-      const next = await getExternalImportIssues(job.id, previous[previous.length - 1].id);
-      setIssuesPage({ issues: [...previous, ...next.issues], hasMore: next.hasMore });
-    } catch (err) { setActionError(err?.message || '读取失败详情失败'); }
+      const next = await getExternalImportIssues(job.id, after, controller.signal);
+      if (!controller.signal.aborted) setIssuesPage(old => after
+        ? { issues: [...(old?.issues || []), ...next.issues], hasMore: next.hasMore } : next);
+    } catch (err) {
+      if (!controller.signal.aborted) setActionError(err?.message || '读取转存详情失败');
+    } finally {
+      if (issueRequest.current === controller) { issueRequest.current = null; setIssueBusy(false); }
+    }
+  };
+
+  const toggleIssues = () => {
+    if (!showIssues) readIssues();
+    setShowIssues(!showIssues);
+  };
+  const dismissJob = value => {
+    const key = `mamage-import-dismissed-${job.id}`;
+    if (value) window.localStorage.setItem(key, '1');
+    else window.localStorage.removeItem(key);
+    setDismissed(value);
   };
 
   const done = Number(job?.counts?.done || 0);
@@ -178,9 +187,10 @@ function ExternalImportStatus({ projectId, loading, initialPhotoCursor, refreshK
         : job?.status === 'cancelled' ? '已停止'
           : job?.status === 'completed_with_errors' ? '部分照片未转存'
             : otherSkipped && hasIssues ? '部分素材已跳过' : '转存完成';
-  const showJob = job && Number(job.projectId) === Number(projectId) && !(job.status === 'completed' && dismissed);
+  const currentJob = job && job.id === jobId && Number(job.projectId) === Number(projectId);
+  const showJob = currentJob && !(job.status === 'completed' && dismissed);
 
-  if (!showJob && !sources.length && !error) return null;
+  if (!currentJob && !sources.length && !error) return null;
   return (
     <section className="external-import-status" aria-label="链接转存状态">
       {showJob ? (
@@ -201,13 +211,10 @@ function ExternalImportStatus({ projectId, loading, initialPhotoCursor, refreshK
                 <Button type="tertiary" size="small" loading={busy} onClick={() => handleAction('resume')}>继续转存</Button>
               ) : null}
               {job.status === 'completed' ? (
-                <Button type="tertiary" size="small" onClick={() => {
-                  window.localStorage.setItem(`mamage-import-dismissed-${job.id}`, '1');
-                  setDismissed(true);
-                }}>收起</Button>
+                <Button type="tertiary" size="small" onClick={() => dismissJob(true)}>收起状态</Button>
               ) : null}
               {hasIssues ? (
-                <Button type="tertiary" size="small" onClick={toggleIssues}>
+                <Button type="tertiary" size="small" aria-expanded={showIssues} onClick={toggleIssues}>
                   {showIssues ? '收起详情' : '查看详情'}
                 </Button>
               ) : null}
@@ -224,11 +231,12 @@ function ExternalImportStatus({ projectId, loading, initialPhotoCursor, refreshK
               {job.scanErrorCode ? <div>解析：{ISSUE_LABELS[job.scanErrorCode] || job.scanErrorCode}</div> : null}
               {(issuesPage?.issues || job.issues || []).map((issue) =>
                 <div key={issue.id}>{issue.filename} · {ISSUE_LABELS[issue.errorCode] || '转存失败'}</div>)}
-              {issuesPage?.hasMore ? <Button type="tertiary" size="small" onClick={loadMoreIssues}>加载更多</Button> : null}
+              {issuesPage?.hasMore ? <Button type="tertiary" size="small" loading={issueBusy} onClick={() => readIssues(issuesPage.issues.at(-1)?.id)}>加载更多</Button> : null}
             </div>
           ) : null}
         </div>
       ) : null}
+      {currentJob && !showJob ? <div><Button type="tertiary" size="small" onClick={() => dismissJob(false)}>查看上次转存</Button></div> : null}
       {sources.length ? (
         <div className="external-import-sources">
           {sources.map((source) => <div className="external-import-source" key={source.id}>

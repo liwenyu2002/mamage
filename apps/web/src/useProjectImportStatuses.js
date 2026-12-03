@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react';
+import { pollWhileVisible } from './services/visiblePolling';
 import { fetchProjectImportStatuses } from './services/projectService';
 
 import { workspaceHeaders } from './utils/workspaceHeaders.mjs';
@@ -12,37 +13,16 @@ export default function useProjectImportStatuses(albums, { userId, unitId, demo 
 
   useEffect(() => {
     if (!ids) return;
-    const controller = new AbortController();
     const projects = ids.split(',');
-    let timer;
-    let busy = false;
-
-    async function refresh() {
-      clearTimeout(timer);
-      if (busy || document.hidden || controller.signal.aborted) return;
-      busy = true;
-      try {
-        const statuses = {};
-        for (let i = 0; i < projects.length && !controller.signal.aborted; i += 50) {
-          const batch = await fetchProjectImportStatuses(projects.slice(i, i + 50), { demo, signal: controller.signal, headers: demo ? undefined : workspaceHeaders(unitId) });
-          Object.assign(statuses, batch.statuses);
-        }
-        if (!controller.signal.aborted) setResult({ scope, statuses });
-      } catch {
-        // Album cards remain usable while their optional import status is unavailable.
-      } finally {
-        busy = false;
-        if (!controller.signal.aborted && !document.hidden) timer = setTimeout(refresh, 15000);
+    return pollWhileVisible(async signal => {
+      const statuses = {};
+      for (let i = 0; i < projects.length && !signal.aborted; i += 50) {
+        const batch = await fetchProjectImportStatuses(projects.slice(i, i + 50), { demo, signal, headers: demo ? undefined : workspaceHeaders(unitId) });
+        Object.assign(statuses, batch.statuses);
       }
-    }
-
-    refresh();
-    document.addEventListener('visibilitychange', refresh);
-    return () => {
-      controller.abort();
-      clearTimeout(timer);
-      document.removeEventListener('visibilitychange', refresh);
-    };
+      if (!signal.aborted) setResult({ scope, statuses });
+      return 15000;
+    }, 15000);
   }, [ids, scope, demo, unitId]);
 
   return result?.scope === scope && ids ? result.statuses : empty;

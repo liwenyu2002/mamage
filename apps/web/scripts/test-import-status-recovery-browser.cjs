@@ -20,14 +20,13 @@ const html = '<html><head><title>502 Bad Gateway</title></head><body>nginx/1.28.
   try {
     for (const width of [1440, 390, 320]) {
       const context = await browser.newContext({ viewport: { width, height: 900 } });
-      const state = { list: 'failure', active: false, jobFailure: false, updatesFailure: false, listReads: 0, jobReads: 0, writes: [] };
+      const state = { list: 'failure', active: false, jobFailure: false, updatesFailure: false, listReads: 0, jobReads: 0, terminalReads: 0, delivered: 0, writes: [] };
       const errors = [];
       try {
         await context.addInitScript(() => {
           localStorage.setItem('mamage_jwt_token', 'isolated-import-recovery-fixture');
-          const interval = window.setInterval.bind(window), timeout = window.setTimeout.bind(window);
-          window.setInterval = (fn, ms, ...args) => interval(fn, ms === 15000 ? 150 : ms, ...args);
-          window.setTimeout = (fn, ms, ...args) => timeout(fn, [2500, 6000, 10000].includes(ms) ? 150 : ms, ...args);
+          const timeout = window.setTimeout.bind(window);
+          window.setTimeout = (fn, ms, ...args) => timeout(fn, [2500, 6000, 10000, 15000].includes(ms) ? 150 : ms, ...args);
         });
         await context.route('**/api/**', async route => {
           const req = route.request(), p = new URL(req.url()).pathname;
@@ -50,11 +49,16 @@ const html = '<html><head><title>502 Bad Gateway</title></head><body>nginx/1.28.
             if (state.list === 'failure') return route.fulfill({ status: 502, contentType: 'text/html', body: html });
             data = { sources: [], jobs: state.raw ? [{ id: 101, status:'completed' }] : state.active ? [{ id: 100, status: 'completed_with_errors' }] : [] };
           } else if (p === '/api/external-imports/jobs/101') {
+            state.terminalReads++;
             data = { id:101, projectId:76, status:'completed', scanStatus:'completed', sourceTitle:'运动会闭幕式',
               discoveredCount:5, counts:{ done:2, skipped:3 }, ...(state.legacy ? {} : {existingPhotoCount:1}),
               issues:[{ id:3, filename:'闭幕式合影.CR3', errorCode:'UNSUPPORTED_RAW' }] };
           } else if (p === '/api/external-imports/jobs/101/updates') {
-            data = {photos:[],sections:[],hasMore:false};
+            const after = Number(new URL(req.url()).searchParams.get('afterPhotoId')) || 1001;
+            const count = Math.max(0, Math.min(100, 1303 - after));
+            const photos = Array.from({ length:count }, (_, i) => ({ ...photo, id:after+i+1, title:'转存照片 ' + (after+i+1) }));
+            data = {photos,sections:[],hasMore:after+count<1303};
+            state.delivered = Math.max(state.delivered,after+count);
           } else if (p === '/api/external-imports/jobs/101/issues') {
             data = { issues:[{ id:3, filename:'闭幕式合影.CR3', errorCode:'UNSUPPORTED_RAW' },
               { id:4, filename:'颁奖典礼.NEF', errorCode:'UNSUPPORTED_RAW' }], hasMore:false };
@@ -106,10 +110,41 @@ const html = '<html><head><title>502 Bad Gateway</title></head><body>nginx/1.28.
         await banner.getByText('颁奖典礼.NEF · RAW 暂不支持，已跳过',{exact:true}).waitFor();
         assert.equal(await banner.getByRole('button',{name:'继续转存'}).count(),0);
         if (artifacts) await banner.screenshot({path:path.join(artifacts,`skipped-${width}.png`)});
+        const remaining = page.getByRole('button',{name:/加载更多照片.*303/});
+        await remaining.waitFor();
+        assert.match(await remaining.innerText(), /303/,'the album includes all imported pages');
+        assert.equal(state.delivered,1303,'terminal progress drains every page including the fourth');
+        const terminalReads = state.terminalReads;
+        const listReads = state.listReads;
+        await page.waitForTimeout(550);
+        assert.ok(state.listReads > listReads);
+        assert.equal(state.terminalReads,terminalReads,'settled jobs do not repeat detail or update reads');
+        await page.evaluate(() => {
+          Object.defineProperty(document,'hidden',{value:true,configurable:true});
+          document.dispatchEvent(new Event('visibilitychange'));
+        });
+        await page.waitForTimeout(200);
+        const hiddenReads = state.listReads;
+        await page.waitForTimeout(350);
+        assert.equal(state.listReads,hiddenReads,'hidden album tabs pause import discovery');
+        await page.evaluate(() => {
+          delete document.hidden;
+          document.dispatchEvent(new Event('visibilitychange'));
+        });
+        await page.waitForTimeout(350);
+        assert.ok(state.listReads > hiddenReads);
+        await banner.getByRole('button',{name:'收起状态'}).click();
+        const restore = page.getByRole('button',{name:'查看上次转存'});
+        await restore.waitFor();
+        await page.reload();
+        await restore.waitFor();
+        await restore.click();
+        await banner.getByRole('button',{name:'查看详情'}).waitFor();
         state.legacy = true;
+        await page.reload();
         await page.waitForFunction(() => /跳过 3/.test(document.querySelector('.external-import-banner-counts')?.textContent));
         assert.doesNotMatch(await counts.innerText(), /已有/);
-        cases.push({ width, noHtml: true, listRecovery: true, jobRecovery: true, updatesRecovery: true, actionErrorRetained: true, photosRetained: true });
+        cases.push({ width, noHtml: true, listRecovery: true, jobRecovery: true, updatesRecovery: true, actionErrorRetained: true, photosRetained: true, terminalPagesDrained: true, restoredSummary: true });
       } finally { await context.close(); }
     }
     if (artifacts) fs.writeFileSync(path.join(artifacts, 'results.json'), JSON.stringify({ passed: true, cases }, null, 2));
