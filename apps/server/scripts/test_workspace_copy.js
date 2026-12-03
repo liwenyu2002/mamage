@@ -31,8 +31,10 @@ async function main() {
   const enqueue = aiWorker.enqueue;
   aiWorker.enqueue = item => semanticJobs.push(item);
   let copyAttempts = 0;
-  storage.headObject = async () => ({ ContentLength: 100 });
-  storage.copyObject = async (source, destination) => {
+  storage.copySourceInfo = async sourceKey => ({ sourceKey, bytes: 100, eTag: '"fixture-version"', contentType: 'image/jpeg' });
+  storage.copyObject = async (source, destination, options) => {
+    assert.equal(options.sourceInfo.sourceKey, source, 'The job uses the version of the exact object in its plan, including rendered edits');
+    assert.equal(options.sourceInfo.eTag, '"fixture-version"');
     copyAttempts += 1;
     if (copyAttempts === 1) throw new Error('transient storage error');
     copiedKeys.push({ source, destination });

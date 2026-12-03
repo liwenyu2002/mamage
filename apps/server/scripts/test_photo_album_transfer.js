@@ -400,6 +400,13 @@ async function main() {
     const conflict = await request('/album-transfer', { data: { ...copyRequest, targetProjectId: shared }, status: 409 });
     assert.equal(conflict.error, 'ALBUM_TRANSFER_REQUEST_CONFLICT');
     const independent = { ...copyRequest, clientRequestId: 'intentional-second-copy' };
+    failCopy = key => {
+      if (key.endsWith('-thumb.webp')) throw Object.assign(new Error('changed preview'), { $metadata: { httpStatusCode: 412 } });
+      return false;
+    };
+    const replaced = await request('/album-transfer', { data: independent, status: 409 });
+    assert.equal(replaced.error, 'ALBUM_TRANSFER_SOURCE_CHANGED');
+    assert.deepEqual([...objects.keys()].sort(), storedAfterCopy, 'A changed thumbnail also cleans up its staged original');
     failCopy = () => true;
     await request('/album-transfer', { data: independent, status: 502 });
     failCopy = () => false;

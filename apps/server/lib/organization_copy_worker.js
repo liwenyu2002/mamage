@@ -16,6 +16,7 @@ async function retryStorage(operation) {
   for (let attempt = 0; attempt < 3; attempt += 1) {
     try { return await operation(); }
     catch (error) {
+      if (cosStorage.copySourceChanged(error)) throw new Error('COPY_SOURCE_CHANGED', { cause: error });
       lastError = error;
       if (attempt < 2) await new Promise((resolve) => setTimeout(resolve, 250 * 3 ** attempt));
     }
@@ -73,12 +74,10 @@ async function prepareManifest(job, share, photos, previous) {
       if (!sourceKey || !sourceKey.startsWith('uploads/') || !cosStorage.isSafeKey(sourceKey)) {
         throw new Error('COPY_SOURCE_OUTSIDE_STORAGE');
       }
-      const head = await retryStorage(() => cosStorage.headObject(sourceKey));
-      const bytes = Number(head.ContentLength);
-      if (!Number.isSafeInteger(bytes) || bytes < 0) throw new Error('COPY_SOURCE_SIZE_INVALID');
-      estimatedBytes += bytes;
-      copies.push({ photoId: photo.id, field, sourceKey,
-        destinationKey: MEDIA_FIELDS.includes(field) ? destinationKey(job, photo.id, field, sourceKey) : null, bytes });
+      const source = await retryStorage(() => cosStorage.copySourceInfo(sourceKey));
+      estimatedBytes += source.bytes;
+      copies.push({ photoId: photo.id, field, ...source,
+        destinationKey: MEDIA_FIELDS.includes(field) ? destinationKey(job, photo.id, field, sourceKey) : null });
     }
   }
   const limit = Number(process.env.ORGANIZATION_COPY_MAX_BYTES_PER_JOB || 0);
@@ -211,6 +210,7 @@ async function commitCopy(job, share, photos, manifest, createdEdits, commitStat
       if (!destinationsByPhoto.has(Number(item.photoId))) destinationsByPhoto.set(Number(item.photoId), {});
       destinationsByPhoto.get(Number(item.photoId))[item.field] = `/${item.destinationKey}`;
     }
+    const renderSources = new Map(manifest.copies.filter(item => !item.destinationKey).map(item => [item.sourceKey, item]));
     const newPhotoIds = [];
     const entries = [];
     for (const photo of photos) {
@@ -252,7 +252,7 @@ async function commitCopy(job, share, photos, manifest, createdEdits, commitStat
         const source = getBakedEdit(photo);
         for (const field of ['url', 'thumbUrl']) {
           createdEdits.push(edit[field]);
-          await retryStorage(() => cosStorage.copyObject(source[field], edit[field]));
+          await retryStorage(() => cosStorage.copyObject(source[field], edit[field], { sourceInfo: renderSources.get(source[field]) }));
         }
         await saveCopiedEdits(conn, photoId, JSON.stringify({ ...copiedAdjustments(photo), baked: edit }));
       }
@@ -300,6 +300,7 @@ async function runJob(job) {
     for (const item of manifest.copies) {
       if (!item.destinationKey) continue; // Saved renders get keys after the new photo ID exists.
       await retryStorage(() => cosStorage.copyObject(item.sourceKey, item.destinationKey, {
+        sourceInfo: item,
         onProgress: (done) => {
           pool.query('UPDATE organization_copy_jobs SET copied_bytes = ? WHERE id = ?',
             [copiedBytes + done, job.id]).catch(() => {});

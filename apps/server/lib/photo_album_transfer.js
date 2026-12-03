@@ -74,7 +74,9 @@ async function copyMedia(copies, created) {
       created.add(key);
       await storage.copyObject(source, key);
     }));
-    if (results.some(result => result.status === 'rejected')) throw denied('ALBUM_TRANSFER_STORAGE_ERROR', 502);
+    const failures = results.filter(result => result.status === 'rejected');
+    if (failures.some(result => storage.copySourceChanged(result.reason))) throw denied('ALBUM_TRANSFER_SOURCE_CHANGED', 409);
+    if (failures.length) throw denied('ALBUM_TRANSFER_STORAGE_ERROR', 502);
   }
 }
 

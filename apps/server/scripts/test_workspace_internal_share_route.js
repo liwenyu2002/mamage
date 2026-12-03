@@ -151,7 +151,7 @@ async function main() {
   const suffix = crypto.randomBytes(10).toString('hex');
   const ids = {};
   let server;
-  storage.headObject = async () => ({ ContentLength: 100 });
+  storage.copySourceInfo = async sourceKey => ({ sourceKey, bytes: 100, eTag: '"fixture-version"', contentType: 'image/jpeg' });
   storage.copyObject = async (_source, destination) => ({ key: destination, size: 100 });
   storage.deleteObjects = async () => ({ deleted: [] });
   storage.isConfigured = () => true;

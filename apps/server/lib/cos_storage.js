@@ -282,6 +282,17 @@ async function uploadBuffer(key, buffer, options = {}) {
   return { key: normalized, url: objectUrlForKey(normalized), data: result };
 }
 
+async function copySourceInfo(sourceKey) {
+  const head = await headObject(sourceKey);
+  const bytes = head.ContentLength == null ? NaN : Number(head.ContentLength);
+  if (!Number.isSafeInteger(bytes) || bytes < 0) throw new Error('COPY_SOURCE_SIZE_INVALID');
+  return { sourceKey, bytes, eTag: head.ETag, contentType: head.ContentType };
+}
+
+function copySourceChanged(error) {
+  return error?.$metadata?.httpStatusCode === 412 || error?.code === 'COPY_SOURCE_CHANGED';
+}
+
 async function copyObject(source, destination, options = {}) {
   const s3 = ensureClient();
   if (!s3) throw new Error('S3 client not configured');
@@ -290,16 +301,20 @@ async function copyObject(source, destination, options = {}) {
   if (!isSafeKey(sourceKey) || !isSafeKey(destinationKey) || sourceKey === destinationKey) {
     throw new Error('Invalid copy keys');
   }
-  const head = await headObject(sourceKey);
-  const size = Number(head.ContentLength);
-  if (!Number.isSafeInteger(size) || size < 0) throw new Error('Invalid source size');
-  const copySource = `${encodeURIComponent(getBucket())}/${sourceKey.split('/').map(encodeURIComponent).join('/')}`;
-  const contentType = head.ContentType || options.contentType || 'application/octet-stream';
+  // A planned ETag is enforced by storage on every part, so its original size and type are still usable.
+  const planned = options.sourceInfo?.sourceKey === sourceKey ? options.sourceInfo : null;
+  const sourceInfo = planned?.eTag ? planned : await copySourceInfo(sourceKey);
+  const size = sourceInfo.bytes;
+  if (planned && size !== planned.bytes) throw Object.assign(new Error('Copy source size changed'), { code: 'COPY_SOURCE_CHANGED' });
+  const copyInput = { Bucket: getBucket(), Key: destinationKey,
+    CopySource: `${encodeURIComponent(getBucket())}/${sourceKey.split('/').map(encodeURIComponent).join('/')}`,
+    CopySourceIfMatch: sourceInfo.eTag || undefined };
+  const contentType = sourceInfo.contentType || options.contentType || 'application/octet-stream';
   const cacheControl = options.cacheControl || 'private, max-age=0, no-store';
 
   if (size <= 4 * 1024 * 1024 * 1024) {
     await s3.send(new CopyObjectCommand({
-      Bucket: getBucket(), Key: destinationKey, CopySource: copySource,
+      ...copyInput,
       MetadataDirective: 'REPLACE', ContentType: contentType, CacheControl: cacheControl,
     }));
     return { key: destinationKey, size };
@@ -316,8 +331,7 @@ async function copyObject(source, destination, options = {}) {
     for (let start = 0, partNumber = 1; start < size; start += partSize, partNumber += 1) {
       const end = Math.min(size - 1, start + partSize - 1);
       const copied = await s3.send(new UploadPartCopyCommand({
-        Bucket: getBucket(), Key: destinationKey, UploadId: uploadId,
-        PartNumber: partNumber, CopySource: copySource,
+        ...copyInput, UploadId: uploadId, PartNumber: partNumber,
         CopySourceRange: `bytes=${start}-${end}`,
       }));
       const eTag = copied.CopyPartResult?.ETag;
@@ -718,6 +732,6 @@ module.exports = {
   completeMultipartUpload,
   abortMultipartUpload,
   uploadBuffer,
-  copyObject,
+  copyObject, copySourceInfo, copySourceChanged,
   uploadStream,
 };
