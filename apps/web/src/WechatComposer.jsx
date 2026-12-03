@@ -3,7 +3,7 @@ import { workspaceHeaders } from './utils/workspaceHeaders.mjs';
 import { changedCreationReceipt, createClientRequestId } from './utils/clientRequestId';
 import { parseRecordId } from './utils/recordId';
 import { PREVIEW_IMG, isPlaceholderImage } from './wechat/imagePlaceholders';
-import { pickerPhoto, photoCardContent } from './wechat/pickerPhoto';
+import { pickerPhoto, photoCardContent, photoCardSource } from './wechat/pickerPhoto';
 import React from 'react';
 import useMaxWidth from './useMaxWidth';
 import { copyText } from './utils/clipboard';
@@ -29,7 +29,7 @@ import ImageEditorModal from './wechat/ImageEditorModal';
 import ArticlePreviewModal from './wechat/ArticlePreviewModal';
 import RawImagesModal from './wechat/RawImagesModal';
 import useComposerFavorites from './wechat/useComposerFavorites';
-import { makeUid, markdownToDoc, docToHtml, docToPlainText, createHistory, sanitizeRawHtml, sanitizeParaHtml, replaceRawPhotoSrc, listRawPhotos, listRawPhotoGroups, unproxyWeChatImages, dequoteWeChatCssUrls } from './wechat/docModel';
+import { makeUid, markdownToDoc, docToHtml, docToPlainText, createHistory, sanitizeRawHtml, sanitizeParaHtml, replaceRawPhotoSrc, listRawPhotos, listLayoutPhotos, listRawPhotoGroups, unproxyWeChatImages, dequoteWeChatCssUrls } from './wechat/docModel';
 import { ARTICLE_TEMPLATES, extractPlaceholders } from './wechat/articleTemplates';
 import TemplatePanel from './wechat/TemplatePanel';
 import PhotoPickerModal from './wechat/PhotoPickerModal';
@@ -251,7 +251,7 @@ function WechatComposer({ currentUser, workspaceId, initialArticle = null, activ
       const item = byUid.get(b.uid);
       if (!item || b.type !== 'imageCard' || !isPlaceholderImage(b.src)) return b;
       replaced++;
-      return { ...b, altText: undefined, originalImageSrc: undefined, ...photoCardContent(item) };
+      return { ...b, ...photoCardContent(item) };
     });
     if (!replaced) return;
     applyDocChange(next);
@@ -641,7 +641,9 @@ function WechatComposer({ currentUser, workspaceId, initialArticle = null, activ
       applyDocChange(next);
       Toast.success('已替换图片');
     } else if (pickerTarget) {
-      const next = doc.map((b) => (b.uid === pickerTarget && b.src !== url ? { ...b, src: url, altText: item.altText, originalImageSrc: undefined } : b));
+      const source = photoCardSource(item);
+      const next = doc.map(b => b.uid === pickerTarget && (b.src !== url || (source.photoId && source.photoId !== b.photoId))
+        ? { ...b, ...source } : b);
       applyDocChange(next);
       Toast.success('已替换图片');
     } else {
@@ -1070,13 +1072,7 @@ function WechatComposer({ currentUser, workspaceId, initialArticle = null, activ
   }, [previewInfo]);
 
   const [downloadingImages, downloadImages] = useNewsImageDownload();
-  const handleDownloadPack = () => {
-    const photos = doc.flatMap(block => {
-      if (block.type === 'imageCard') return [{ url: isPlaceholderImage(block.src) ? '' : block.src }];
-      return block.html ? listRawPhotos(block.html).filter(photo => !isPlaceholderImage(photo.url)) : [];
-    });
-    return downloadImages(photos, title || 'wechat');
-  };
+  const handleDownloadPack = () => downloadImages(listLayoutPhotos(doc), title || 'wechat');
 
   const handleCopyMarkdown = React.useCallback(async () => {
     if (!docHasContent) { Toast.warning('画布还是空的，先从样式库插入内容'); return; }
@@ -1795,6 +1791,7 @@ function WechatComposer({ currentUser, workspaceId, initialArticle = null, activ
         visible={aiImageOpen}
         onClose={() => setAiImageOpen(false)}
         slots={placeholderImageSlots}
+        doc={doc}
         headers={scopeHeaders}
         onApply={handleApplyImagePicks}
       />

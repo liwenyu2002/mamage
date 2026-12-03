@@ -8,6 +8,7 @@ import { galleryStyleHtml } from './galleryStyles';
 import { observedGalleryHtml } from './observedGallery';
 import { marked } from 'marked';
 import { markdownLines } from '../utils/newsMarkdown';
+import { parseRecordId } from '../utils/recordId';
 import { parseImageGroupMarker, imageGroupMetadata } from '../utils/newsImageGroups';
 
 // 全局纵深防御：整文复现允许保留 style 里的 background-image url()（否则背景丢失），
@@ -228,6 +229,7 @@ function makeStyledBlock(type, blockConfig, fields) {
     content: f.content != null ? f.content : '',
     ...(f.headingLevel ? { headingLevel: f.headingLevel } : {}),
     ...(type === 'imageCard' ? imageGroupMetadata(f) : {}),
+    ...(f.photoId ? { photoId: f.photoId } : {}),
     src: f.src != null ? f.src : '',
     caption: f.caption != null ? f.caption : '',
     accent: null,
@@ -344,9 +346,10 @@ export function markdownToDoc(markdown, options) {
       const hrefRaw = image.href.trim();
       const photoMatch = PHOTO_ID_RE.exec(hrefRaw);
       if (photoMatch) {
-        const url = photosMap[photoMatch[1]];
-        if (url) {
-          blocks.push(makeStyledBlock('imageCard', blockConfig, { src: url, caption: alt, ...metadata }));
+        const url = Object.hasOwn(photosMap, photoMatch[1]) && photosMap[photoMatch[1]];
+        if (typeof url === 'string' && url) {
+          blocks.push(makeStyledBlock('imageCard', blockConfig, { src: url, caption: alt,
+            photoId: parseRecordId(photoMatch[1]), ...metadata }));
         } else {
           // 查不到对应图片：保留占位符原文，降级为普通段落，不静默丢内容
           blocks.push(makeParaBlock(escapeHtml(trimmed)));
@@ -988,6 +991,15 @@ export function listRawPhotos(html) {
   const doc = new DOMParser().parseFromString(String(html == null ? '' : html), 'text/html');
   return collectRawPhotoEls(doc.body).map((el) => ({ kind: rawPhotoKind(el), url: rawPhotoUrlOf(el) }));
 }
+// Keep document order and missing image cards, so an exported pack keeps its numbering.
+export function listLayoutPhotos(doc) {
+  return doc.flatMap(block => {
+    if (block.type === 'imageCard') return [{ url: isPlaceholderImage(block.src) ? '' : block.src,
+      originalUrl: block.originalImageSrc, photoId: block.photoId }];
+    return block.html ? listRawPhotos(block.html).filter(photo => !isPlaceholderImage(photo.url)) : [];
+  });
+}
+
 /** 把第 index 个（文档序，0 基）照片元素的图源换成 newUrl（img→src / image→href / bg→background-image url）。 */
 export function replaceRawPhotoSrc(html, index, newUrl) {
   const input = String(html == null ? '' : html);

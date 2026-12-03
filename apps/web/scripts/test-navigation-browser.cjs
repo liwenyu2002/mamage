@@ -1381,6 +1381,15 @@ async function main() {
       const file = { id: 82, name: '采访配图', draftKind: 'layout', title: '采访', revision: 1,
         doc: [cropped, '', '', ''].map((src, i) => ({ uid: 'slot-' + i, src, kind: 'styled', type: 'imageCard',
           blockId: 'builtin-imageCard-minimal-underline', caption: ['编辑裁切图','占位图：现场','占位图：现场','占位图：采访'][i] })) };
+      const sampleIds = {1:1681, 41:1681, 2:1687, 3:1688, 5:1691, 45:1691, 6:1683};
+      await page.route(/\/(?:qa-\d+\.jpg|api\/image\/uploads\/campus\.jpg)(?:\?|$)/, route => {
+        const id = Number(/qa-(\d+)/.exec(route.request().url())?.[1] || 5);
+        const directory = process.env.MAMAGE_NEWS_QA_IMAGES;
+        const file = directory && path.join(directory, sampleIds[id] + '.jpg');
+        return route.fulfill(file && fs.existsSync(file) ? {contentType:'image/jpeg',path:file} : {contentType:'image/jpeg',body:image});
+      });
+      file.doc[0].originalImageSrc = '/api/image/uploads/campus.jpg?ma=old';
+      file.doc.push({ uid: 'html-photo', kind: 'raw', html: '<figure><img src="/qa-6.jpg"></figure>' });
       let saved, fail = true;
       const requests = [];
       await page.route('**/api/wechat-compositions', route => route.fulfill({ json: { items: [file] } }));
@@ -1393,9 +1402,10 @@ async function main() {
         assert.equal(new URL(req.url()).searchParams.get('mediaType'), 'image');
         requests.push([q, req.headers()['x-mamage-unit-id']]);
         if (q === '采访 推荐' && fail) { fail = false; return route.fulfill({ status: 503, json: { error: '稍后再试' } }); }
-        const ids = q === '采访 推荐' ? [2,3] : [1,41,2];
+        const ids = q === '采访 推荐' ? [45,2,3] : [5,45,6,1,41,2];
         return route.fulfill({ json: { list: [{ id: 89, url: '/clip.mov', thumbUrl:'/clip.jpg' },
-          ...ids.map(id => ({ id, selectionKey: 'source-' + (id === 41 ? 1 : id), url: '/qa-' + id + '.jpg', title: '活动照片 ' + id }))] } });
+          ...ids.map(id => ({ id, selectionKey: 'source-' + ({41:1,45:5}[id] || id),
+            url: id === 5 ? '/api/image/uploads/campus.jpg?ma=refreshed' : '/qa-' + id + '.jpg', title: '活动照片 ' + id }))] } });
       });
       await page.goto(base + '/function/wechat-composer');
       await page.getByTitle('打开「采访配图」').click();
@@ -1406,21 +1416,41 @@ async function main() {
       const slots = dialog.locator('.aif-slot');
       await dialog.getByRole('button', { name: '重试 1 个图位' }).waitFor();
       assert.equal(await slots.count(), 3);
+      const firstSlot = slots.first();
+      assert.equal(await firstSlot.locator('.wxc-photopick-thumb').count(), 4, 'One visible candidate per source');
+      await firstSlot.getByRole('button', {name:'查看 2 张同源副本'}).click();
+      for (const id of [5,45,6]) {
+        const used = slots.first().getByRole('button', {name: '活动照片 ' + id + ' 稿中已用', exact:true});
+        assert.equal(await used.getAttribute('aria-pressed'), 'false');
+      }
+      const repeated = slots.first().getByRole('button', {name:'活动照片 45 稿中已用',exact:true});
+      await repeated.click();
+      assert.equal(await repeated.getAttribute('aria-pressed'), 'true');
+      await firstSlot.getByRole('button', {name:'收起同源副本'}).click();
+      assert.equal(await repeated.getAttribute('aria-pressed'), 'true', 'A manually chosen copy remains visible when collapsed');
+      await firstSlot.getByRole('button', {name:'活动照片 1',exact:true}).click();
       assert.equal(await slots.nth(0).getByRole('button', { name: '活动照片 1' }).getAttribute('aria-pressed'), 'true');
       assert.equal(await slots.nth(1).getByRole('button', { name: '活动照片 2' }).getAttribute('aria-pressed'), 'true');
-      assert.equal(await slots.nth(1).getByRole('button', { name: '活动照片 41' }).getAttribute('aria-pressed'), 'false');
+      assert.equal(await slots.nth(1).getByRole('button', { name: '活动照片 41', exact:true }).count(), 0);
       await slots.nth(1).getByRole('button', { name: '跳过此图' }).click();
       await dialog.getByRole('button', { name: '重试 1 个图位' }).click();
       await slots.nth(2).getByRole('button', { name: '活动照片 2' }).waitFor();
       assert.equal(await slots.nth(1).getByRole('button', { name: '已跳过' }).getAttribute('aria-pressed'), 'true');
       assert.ok(requests.every(([, unit]) => unit === '1'));
       assert.deepEqual(requests.map(([q]) => q).sort(), ['现场 推荐','采访 推荐','采访 推荐'].sort());
+      if (process.env.MAMAGE_NEWS_QA_IMAGES) {
+        await slots.first().locator('.aif-cands').evaluate(el => { el.scrollLeft = 0; });
+        await page.waitForFunction(() => [...document.querySelectorAll('.aif-cands img')].every(img => img.complete && img.naturalWidth));
+        await dialog.screenshot({path:path.join(screenshotDir,'wechat-used-photos.png'),animations:'disabled'});
+      }
       await dialog.getByRole('button', { name: '替换 2 张占位图' }).click();
       await page.getByRole('button', { name: '为 1 张占位图配图' }).waitFor();
       await page.locator('.wxc-editor-bar').getByRole('button', { name: '保存', exact: true }).click();
       await page.getByText('已保存', { exact: true }).first().waitFor();
-      assert.deepEqual(saved.doc.map(({src}) => src), [cropped,'/qa-1.jpg','','/qa-2.jpg']);
-      assert.deepEqual(saved.doc.map(({caption}) => caption), ['编辑裁切图','活动照片 1','占位图：现场','活动照片 2']);
+      assert.deepEqual(saved.doc.filter(block => block.type === 'imageCard').map(({src}) => src), [cropped,'/qa-1.jpg','','/qa-2.jpg']);
+      assert.deepEqual(saved.doc.filter(block => block.type === 'imageCard').map(({caption}) => caption), ['编辑裁切图','活动照片 1','占位图：现场','活动照片 2']);
+      assert.deepEqual(saved.doc.filter(block => block.photoId).map(block => block.photoId), [1,2]);
+      assert.equal(JSON.stringify(saved.doc).includes('selectionKey'), false);
       // Edit the screen-reader description independently of the printed caption.
       const kept = page.locator('[data-cve-uid="slot-0"].cve-block');
       await kept.locator('[data-cve-slot="caption"]').click();

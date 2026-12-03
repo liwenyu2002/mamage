@@ -1,4 +1,4 @@
-import { indexArticleDescriptions } from './newsPhotoSelection';
+import { indexArticleDescriptions, indexArticlePhotoReferences, newsPhotoUrls } from './newsPhotoSelection';
 import { markdownToDoc, sanitizeParaHtml } from '../wechat/docModel';
 import { articleBodyMarkdown, hasReviewCredits, normalizeReviewCredits } from './newsArticle';
 import { BUILTIN_BLOCKS_BY_ID, THEME_PRESETS } from '../wechat/themes';
@@ -18,12 +18,18 @@ export function contentSignature(article) {
 }
 export function freezeContent(article) {
   if (!article?.markdown?.trim()) throw Error('请先完成内容稿');
-  const altFor = indexArticleDescriptions(article.photos || []);
-  const doc = withDraftImageGroups(markdownToDoc(articleBodyMarkdown(normalizeReviewCredits(article.markdown), article.title)).map(block => {
+  const photos = article.photos || [];
+  const idFor = indexArticlePhotoReferences(photos);
+  const altFor = indexArticleDescriptions(photos, idFor);
+  const markdown = articleBodyMarkdown(normalizeReviewCredits(article.markdown), article.title);
+  const blocks = markdownToDoc(markdown, { photosMap: Object.fromEntries(newsPhotoUrls(photos)) });
+  const doc = withDraftImageGroups(blocks.map(block => {
     if (block.kind === 'para') return { uid: block.uid, kind: 'para', type: 'body',
       html: sanitizeParaHtml(block.html).replace(/<\/?(?:span|u)\b[^>]*>/gi, '') };
-    const altText = block.type === 'imageCard' ? altFor(block.src) : undefined;
+    const photoId = block.type === 'imageCard' && (block.photoId || idFor(block.src));
+    const altText = photoId ? altFor('PHOTO:' + photoId) : undefined;
     return { uid: block.uid, kind: 'styled', type: block.type, content: block.content || '',
+      ...(photoId ? { photoId } : {}),
       ...(altText !== undefined ? { altText } : {}),
       ...(block.headingLevel ? { headingLevel: block.headingLevel } : {}),
       ...(block.type === 'imageCard' ? { src: block.src, caption: block.caption || '', ...imageGroupMetadata(block) } : {}) };
@@ -115,6 +121,7 @@ export function layoutToMarkdown(doc) {
 const blockType = block => block?.kind === 'para' ? 'body' : block?.type;
 const isPhoto = block => blockType(block) === 'imageCard';
 const photoSource = block => block.originalImageSrc || block.src || '';
+const samePhoto = (a, b) => photoSource(a) === photoSource(b) && !(a.photoId && b.photoId && a.photoId !== b.photoId);
 const blockText = block => layoutHtmlToText(block.html ?? block.content);
 const sharedTypes = new Set(['body', 'h2', 'h3', 'quote', 'imageCard', 'divider']);
 const sharedBlock = block => block?.kind !== 'raw' && !brandAssetId(block) && sharedTypes.has(blockType(block));
@@ -187,9 +194,9 @@ export function mergeContentIntoLayout(snapshot, layout, useIncoming = false) {
     const prior = previous.doc[matches[index]], existing = byUid.get(ids[index]);
     if (!existing) return;
     if (isPhoto(block)) {
-      const replaced = photoSource(prior) !== photoSource(block);
+      const replaced = !samePhoto(prior, block);
       const recaptioned = prior.caption !== block.caption;
-      if (!useIncoming && ((replaced && photoSource(existing) !== photoSource(prior) && photoSource(existing) !== photoSource(block))
+      if (!useIncoming && ((replaced && !samePhoto(existing, prior) && !samePhoto(existing, block))
         || (recaptioned && existing.caption !== prior.caption && existing.caption !== block.caption))) {
         throw Object.assign(Error('内容稿和排版稿都修改了同一张图片或图题'), { code: 'PHOTO_EDIT_CONFLICT' });
       }
@@ -197,7 +204,7 @@ export function mergeContentIntoLayout(snapshot, layout, useIncoming = false) {
       updates.set(existing.uid, { ...existing,
         ...(recaptioned ? { caption: block.caption } : {}),
         ...(regrouped ? { galleryId: block.galleryId, galleryColumns: block.galleryColumns } : {}),
-        ...(replaced ? { src: block.src, originalImageSrc: undefined, altText: block.altText }
+        ...(replaced ? { src: block.src, photoId: block.photoId, originalImageSrc: undefined, altText: block.altText }
           : block.altText !== prior.altText && existing.altText === prior.altText ? { altText: block.altText } : {}) });
     } else if ((prior.html ?? prior.content) !== (block.html ?? block.content)) {
       updates.set(existing.uid, { ...existing, ...(existing.kind === 'para' ? { html: block.html }

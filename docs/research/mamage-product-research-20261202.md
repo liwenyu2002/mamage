@@ -174,3 +174,9 @@ Adobe Experience Manager Assets 的示例为替代文本、活动类型等字段
 Lightroom Classic 支持按拍摄时间或画面相似度把照片归成一组，浏览时可以展开。Apple 照片允许摄影者在连拍中逐张选择，并保留其余照片。这两种流程都给编辑留出了重看相邻画面的机会。[Adobe 组照说明](https://helpx.adobe.com/ca/lightroom-classic/desktop/organize-photos-in-lightroom-classic/auto-stack.html) · [Apple 连拍选片说明](https://support.apple.com/guide/photos/view-photo-bursts-pht8745d2677/mac)
 
 在 MaMage，一张图经过跨册复制会有新的照片编号。编辑同时为“致辞”和“活动现场”配图时，候选可能包含原片及其副本。候选版用已知复制来源安排默认选项，编辑仍可主动复用。两张连拍即使构图接近，也可能分别记录握手前后两个时刻。这一版保留它们各自的候选资格。若进一步引入相似画面分组，可让两名校园编辑标注“同一时刻可互换”和“必须分别保留”的样例，再比较漏选关键动作的比例和每组挑片耗时。
+
+### 编辑已经选好一张图之后
+
+Bynder 将完全相同的文件和视觉上相似的图片分别列出，并按使用者的可见权限展示。Lightroom Classic 允许摄影师查看某次推荐的依据，也可以独立更改取舍。对校园推文，这对应一个具体操作：前文已经用了某张合影，后面还有几个空图位。即使稿件里用了裁切版，编辑仍想先看到新的候选，必要时也能主动重复用图。[Bynder 重复素材审核](https://support.bynder.com/hc/en-us/articles/23257091619090-How-To-Use-Bynder-s-AI-Powered-Duplicate-Manager) · [Lightroom Classic 辅助选片](https://helpx.adobe.com/lightroom-classic/desktop/organize-photos-in-lightroom-classic/assisted-culling.html)
+
+MaMage 可以从当前稿件的图库照片编号、裁切前的原图和已有图片地址建立对照，再结合此次可见候选的复制来源，为编辑标出“稿中已用”。这种判断能解释为什么建议换一张。只有裁切后的独立图片且没有原图线索，或只有未能与稿内图片建立联系的历史副本时，仍可能重复推荐。编辑实际节省多少换图操作，需用他们的完整推文记录。

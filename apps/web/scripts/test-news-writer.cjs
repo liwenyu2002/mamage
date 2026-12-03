@@ -1141,4 +1141,32 @@ test('picture suggestions fill the most slots with distinct sources and preserve
   assert.deepEqual([...selectSlotPhotos(slots, queries, previous)], [['stage', 'first']]);
   previous.manual.skipped = true;
   assert.equal(selectSlotPhotos(slots, queries, previous).size, 2);
+  assert.deepEqual([...selectSlotPhotos(slots, queries, previous, new Set(['a']))], [['stage','second']]);
+});
+
+test('layout image matches keep external URL parameters and recognize refreshed local image signatures', async () => {
+  const { indexLayoutPhotos } = await import('../src/wechat/selectSlotPhotos.mjs');
+  const matches = indexLayoutPhotos([
+    { url: 'data:image/jpeg;base64,abc', originalUrl: '/api/image/uploads/campus.jpg?ma=before', photoId: 12 },
+    { url: 'https://example.test/api/image/uploads/banner.jpg?ma=first' },
+    { url: '/render?slide=1' }, { url: '', photoId: 90 },
+  ], 'https://mamage.test');
+  assert.ok(matches({id: 12, url:'/different-edition'}));
+  assert.ok(matches({id: 22, url:'/api/image/uploads/campus.jpg?ma=after'}));
+  assert.ok(matches({id: 23, thumbUrl:'https://example.test/api/image/uploads/banner.jpg?ma=first'}));
+  assert.ok(!matches({id: 24, url:'https://example.test/api/image/uploads/banner.jpg?ma=other'}));
+  assert.ok(!matches({id: 25, url:'/render?slide=2'}));
+  assert.ok(!matches({id: 90, url:'/another.jpg'}));
+});
+
+test('confirmed photo references retain their selected record when two photos share the same URL', () => {
+  const photos = [
+    {id: 31, url:'/shared.jpg', altText:'第一张说明'}, {id: 32, url:'/shared.jpg', altText:'第二张说明'},
+  ];
+  const article = {title:'活动', photos, markdown:'![图题](PHOTO:32)\n\n![来源未指定](/shared.jpg)'};
+  const source = freezeContent(article);
+  assert.deepEqual(source.source.doc.map(block => [block.photoId, block.altText]), [[32,'第二张说明'],[undefined,undefined]]);
+  const layout = materializeLayout(source, templateLayout(source.source, THEME_PRESETS.minimal));
+  const changed = mergeContentIntoLayout(freezeContent({...article, markdown:article.markdown.replace('PHOTO:32','PHOTO:31')}), layout);
+  assert.deepEqual([changed.doc[0].src, changed.doc[0].photoId, changed.doc[0].altText], ['/shared.jpg',31,'第一张说明']);
 });

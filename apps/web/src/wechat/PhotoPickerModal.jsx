@@ -2,6 +2,7 @@ import { isComposingKey } from '../utils/keyboard';
 import React from 'react';
 import { Button, Modal } from '../ui';
 import AlbumPanel from './AlbumPanel';
+import PhotoChoice from './PhotoChoice';
 import { pickerPhoto } from './pickerPhoto';
 import usePhotoSearchResults from '../usePhotoSearchResults';
 import SearchFeedback, { SearchEmpty, SearchFailure } from '../SearchFeedback';
@@ -17,17 +18,7 @@ function PhotoGrid({ items, onPick, emptyText }) {
   }
   return (
     <div className="wxc-photopick-grid">
-      {items.map(item => {
-        const label = item.description || item.title || `照片 #${item.id}`;
-        const album = item.projectTitle && item.projectTitle !== label ? item.projectTitle : '';
-        return <button key={item.id} type="button" className="wxc-photopick-thumb" onClick={() => onPick(item)}
-          title={[label, album].filter(Boolean).join(' · ')}>
-          {item.thumbUrl ? <img src={item.thumbUrl} alt="" loading="lazy" /> :
-            <span className="wxc-photopick-fallback" aria-hidden="true">#{item.id}</span>}
-          <span className="wxc-photopick-label">{label}</span>
-          {album && <span className="wxc-photopick-album">{album}</span>}
-        </button>;
-      })}
+      {items.map(item => <PhotoChoice key={item.id} item={item} onPick={onPick} />)}
     </div>
   );
 }

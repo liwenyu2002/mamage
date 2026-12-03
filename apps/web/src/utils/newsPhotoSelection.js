@@ -49,8 +49,7 @@ export function withArticleDescriptions(selected = [], generated = []) {
   });
 }
 
-export function indexArticleDescriptions(photos = []) {
-  const idFor = indexArticlePhotoReferences(photos);
+export function indexArticleDescriptions(photos = [], idFor = indexArticlePhotoReferences(photos)) {
   const text = new Map();
   for (const photo of photos || []) {
     const id = getPhotoId(photo);

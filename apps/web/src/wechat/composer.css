@@ -239,6 +239,7 @@
 }
 
 .wxc-photopick-thumb {
+  position: relative;
   appearance: none;
   display: flex;
   flex-direction: column;
@@ -1425,23 +1426,25 @@
 
 .aif-skip.is-on { border-color: #d97706; color: #b45309; background: rgba(217, 119, 6, 0.07); }
 
-.aif-cands { display: flex; gap: 8px; overflow-x: auto; padding-bottom: 4px; }
-
-.aif-cand {
-  flex: 0 0 auto;
-  width: 108px;
-  height: 72px;
-  border: 2px solid #e2e8f0;
-  border-radius: 9px;
-  overflow: hidden;
-  padding: 0;
-  background: #e5e7eb;
-  cursor: pointer;
+.aif-cands { display: flex; gap: 8px; overflow-x: auto; padding: 3px 3px 6px; }
+.aif-cands .wxc-photopick-thumb { flex: 0 0 130px; }
+.wxc-photopick-thumb[aria-pressed="true"] { border-color: #2460a3; box-shadow: 0 0 0 2px #2460a3; }
+.wxc-photopick-used, .wxc-photopick-check {
+  position: absolute;
+  top: 4px;
+  color: #fff;
 }
+.wxc-photopick-used {
+  left: 4px;
+  border-radius: 4px;
+  padding: 1px 5px;
+  background: #18212be8;
+  font-size: 11px;
+}
+.wxc-photopick-check { right: 4px; display: grid; place-items: center; width: 21px; height: 21px; border-radius: 50%; background: #2460a3; }
 
-.aif-cand img { width: 100%; height: 100%; object-fit: cover; display: block; }
-
-.aif-cand.is-selected { border-color: #1f6feb; box-shadow: 0 0 0 3px rgba(31, 111, 235, 0.18); }
+.aif-copies { min-height: 30px; border: 0; padding: 2px 4px; background: transparent; color: #255a94; font: inherit; font-size: 12px; cursor: pointer; }
+.aif-copies:hover { text-decoration: underline; }
 
 .aif-none { font-size: 12px; color: #94a3b8; padding: 4px 0; }
 

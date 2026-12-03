@@ -1,5 +1,5 @@
 import { resolveAssetUrl } from '../services/request';
-import { getMediaKind } from '../utils/photoMedia';
+import { getMediaKind, getPhotoId } from '../utils/photoMedia';
 
 export function pickerPhoto(raw, album) {
   if (!raw || getMediaKind(raw) === 'video') return null;
@@ -15,7 +15,11 @@ export function pickerPhoto(raw, album) {
     projectId: String(raw.projectId ?? album?.id ?? ''), projectTitle: raw.projectName || raw.projectTitle || album?.name || '' };
 }
 
+export function photoCardSource(item) {
+  return { src: item.fullUrl || item.url || item.thumbUrl, photoId: getPhotoId(item) || undefined,
+    altText: typeof item.altText === 'string' ? item.altText : undefined, originalImageSrc: undefined };
+}
+
 export function photoCardContent(item) {
-  return { src: item.fullUrl || item.url || item.thumbUrl, caption: String(item.description || '').slice(0, 40),
-    ...(typeof item.altText === 'string' ? { altText: item.altText } : {}) };
+  return { ...photoCardSource(item), caption: String(item.description || '').slice(0, 40) };
 }
