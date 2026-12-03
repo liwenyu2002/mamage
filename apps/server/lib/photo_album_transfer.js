@@ -1,4 +1,4 @@
-const { getMediaKind } = require('./editor_shared/mediaKind.mjs');
+const { getMediaKind, mediaPath } = require('./editor_shared/mediaKind.mjs');
 const { createHash, randomUUID } = require('node:crypto');
 const { pool } = require('../db');
 const storage = require('./cos_storage');
@@ -90,7 +90,8 @@ function planMedia(rows, target, mode) {
     for (const field of MEDIA_FIELDS) {
       media[field] = photo[field] || null;
       if (!photo[field]) continue;
-      const source = storage.keyFromUrlOrPath(photo[field]);
+      const sourcePath = mediaPath(photo[field]);
+      const source = storage.keyFromUrlOrPath(sourcePath);
       const sourceUnit = unitIdFromKey(source || '');
       if (mode === 'move' && (!sourceUnit || sourceUnit === target.unitId)) continue;
       if (!source?.startsWith('uploads/') || !storage.isSafeKey(source)
@@ -99,7 +100,7 @@ function planMedia(rows, target, mode) {
       if (!key) {
         key = `${prefix}/${photo.id}/${field}${storage.extFromFilenameOrMime(source, null, '.bin')}`;
         copied.set(source, key);
-        copies.push({ source: photo[field], key });
+        copies.push({ source: sourcePath, key });
       }
       media[field] = `/${key}`;
     }

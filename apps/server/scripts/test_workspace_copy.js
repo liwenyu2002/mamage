@@ -184,7 +184,7 @@ async function main() {
           title, ai_started_at, ai_finished_at, capture_time)
        VALUES (UUID(), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [ids.sourceProject, ids.org, ids.sourceUnit,
-        `/uploads/units/${ids.sourceUnit}/original.jpg`,
+        `/uploads/units/${ids.sourceUnit}/original.jpg?quality=full#view`,
         `/uploads/units/${ids.sourceUnit}/thumb.jpg`,
         `/uploads/units/${ids.sourceUnit}/public.jpg`, 'Test photo',
         '2026-09-22 10:30:18', '2026-09-22 10:30:41', '2026-09-21']);
@@ -194,7 +194,7 @@ async function main() {
     const prefix = `uploads/photo-edits/${ids.sourcePhoto}/${revision}/`;
     const baked = { photoId: ids.sourcePhoto, revision, width: 300, height: 200,
       url: prefix + 'image.jpg', thumbUrl: prefix + 'thumb.webp' };
-    await pool.query("UPDATE photos SET adjustments=?,description_source='editor',tags_source='ai' WHERE id=?", [JSON.stringify({ exposure: 12, baked }), ids.sourcePhoto]);
+    await pool.query("UPDATE photos SET adjustments=?,description_source='editor',tags_source='ai',tags=JSON_QUOTE('合影，推荐') WHERE id=?", [JSON.stringify({ exposure: 12, baked }), ids.sourcePhoto]);
     await pool.query("INSERT INTO ai_image_embeddings(photo_id,model_name,embedding) VALUES(?, 'resnet50',JSON_ARRAY(1,2))", [ids.sourcePhoto]);
     const [[sourcePhoto]] = await pool.query(
       'SELECT ph.*, p.name AS source_album_name FROM photos ph JOIN projects p ON p.id = ph.project_id WHERE ph.id = ?',
@@ -339,6 +339,9 @@ async function main() {
        FROM photos WHERE id = ?`, [result.photoIds[0]]);
     assert.equal(Number(photos[0].unit_id), ids.targetUnit);
     assert.equal(photos[0].title, 'Test photo');
+    assert.deepEqual(require('../lib/photo_tags').readPhotoTags(photos[0].tags), ['合影', '推荐']);
+    assert.ok(copiedKeys.some(item => item.source === `uploads/units/${ids.sourceUnit}/original.jpg`));
+    assert.ok(copiedKeys.every(item => !/[?#]/.test(item.source + item.destination)));
     assert.deepEqual([photos[0].description_source, photos[0].tags_source], ['editor','ai']);
     assert.equal(photos[0].started, '2026-09-22 10:30:18');
     assert.equal(photos[0].finished, '2026-09-22 10:30:41');

@@ -1,3 +1,4 @@
+const { mediaPath } = require('./editor_shared/mediaKind.mjs');
 const { photoCopyOrigin } = require('./photo_copy_origin');
 const path = require('path');
 const { randomUUID } = require('node:crypto');
@@ -73,7 +74,7 @@ async function prepareManifest(conn, job, share, photos, previous, attempt) {
     if (baked) assets.push(['bakedUrl', baked.url], ['bakedThumb', baked.thumbUrl]);
     for (const [field, path] of assets) {
       if (!path) continue;
-      const sourceKey = cosStorage.keyFromUrlOrPath(path);
+      const sourceKey = cosStorage.keyFromUrlOrPath(mediaPath(path));
       if (!sourceKey || !sourceKey.startsWith('uploads/') || !cosStorage.isSafeKey(sourceKey)) {
         throw new Error('COPY_SOURCE_OUTSIDE_STORAGE');
       }
@@ -234,7 +235,7 @@ async function commitCopy(conn, job, share, photos, manifest, createdEdits, comm
          VALUES (UUID(), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         [projectId, sectionId, media.url, media.thumb_url || null,
           media.public_download_url || null, media.playback_url || null,
-          photo.title, photo.tags ? JSON.stringify(parseJson(photo.tags)) : null,
+          photo.title, photo.tags == null ? null : JSON.stringify(photo.tags),
           aiStatus, aiStatus === 'pending' ? null : photo.ai_error, photo.ai_score,
           photo.ai_quality ? JSON.stringify(parseJson(photo.ai_quality)) : null,
           aiStatus === 'pending' ? null : restoreSnapshotDate(photo.ai_started_at),

@@ -112,6 +112,7 @@ async function main() {
   const moved = await photo('moved');
   const otherUploader = await photo('colleague-only', original, colleague);
   const secondPhoto = await photo('second', second);
+  await pool.query("UPDATE photos SET thumb_url=CONCAT(thumb_url,'?size=preview#image') WHERE id=?", [secondPhoto]);
   const video = await photo('video', second, actor, sourceUnit, 'video');
   const pending = await photo('pending-face', second);
   const rejected = await photo('rejected-face', second);
