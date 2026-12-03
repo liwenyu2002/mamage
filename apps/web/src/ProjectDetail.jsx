@@ -3689,11 +3689,27 @@ function ProjectDetailInner({
     const videoUploadState = isVideo ? getVideoUploadState(meta) : '';
     const videoUnavailable = videoUploadState === 'processing' || videoUploadState === 'failed';
     const captionId = `${galleryCaptionId}-${overallIndex}`;
-    const photoName = meta.title || meta.originalFilename || `第 ${overallIndex + 1} 张`;
+    const mediaName = meta.title || meta.originalFilename || `第 ${overallIndex + 1} ${isVideo ? '个' : '张'}`;
     const mediaSrc = isVideo ? meta.thumbSrc || meta.thumbUrl || src || meta.originalSrc || meta.url : src;
     const videoPosterSrc = isVideo && isImageUrl(mediaSrc) ? mediaSrc : '';
     const tagPreview = !isVideo && !deleteMode ? getPhotoSemanticState(meta) : null;
     const tagDescriptionId = captionId + '-tags';
+    const kind = isVideo ? '视频' : '照片';
+    const action = deleteMode ? `选择${kind}` : videoUploadState === 'failed' ? '视频处理失败'
+      : videoUploadState === 'processing' ? '视频转码中' : `打开${kind}`;
+    const tileProps = {
+      type: 'button',
+      'aria-label': `${action} ${mediaName}`,
+      'aria-pressed': deleteMode ? Boolean(selectedMap[overallIndex]) : undefined,
+      'aria-describedby': tagPreview ? `${captionId} ${tagDescriptionId}` : captionId,
+      onClick: event => {
+        if (deleteMode) return toggleSelect(overallIndex);
+        if (videoUploadState === 'processing') return Toast.info('视频已上传，正在转码，完成后可观看');
+        if (videoUploadState === 'failed') return Toast.warning('视频处理失败，请重新上传');
+        openViewerAt(overallIndex, isVideo ? mediaSrc || images[overallIndex] || ''
+          : event.currentTarget.querySelector('img[data-original]')?.currentSrc || src);
+      },
+    };
     const photographerLabel = photographerCredit(meta) || '未知摄影师';
     const timelineLabel = getPhotoTimelineSectionLabel(meta, uploadTimelineSections);
     const adjustments = getAdjustmentForPhoto(meta);
@@ -3706,32 +3722,13 @@ function ProjectDetailInner({
       <div className="detail-photo">
         <PhotoTagPreview analysis={tagPreview} descriptionId={tagDescriptionId}>
           {isVideo ?
-            <button
-              type="button"
-              aria-describedby={captionId}
+            <button {...tileProps}
               className={`detail-video-thumb${videoUnavailable ? ' is-unavailable' : ''}${videoUploadState === 'failed' ? ' is-failed' : ''}`}
               draggable={!videoUnavailable}
               onDragStart={(e) => handlePhotoDragStart(e, overallIndex)}
               onDragEnd={handlePhotoDragEnd}
-              onClick={(e) => {
-                if (videoUploadState === 'processing') {
-                  Toast.info('视频已上传，正在转码，完成后可观看');
-                  return;
-                }
-                if (videoUploadState === 'failed') {
-                  Toast.warning('视频处理失败，请重新上传');
-                  return;
-                }
-                if (deleteMode) {
-                  toggleSelect(overallIndex);
-                } else if (overallIndex >= 0) {
-                  openViewerAt(overallIndex, mediaSrc || images[overallIndex] || '');
-                }
-              }}
-              style={{ cursor: videoUnavailable ? 'not-allowed' : deleteMode ? 'pointer' : 'zoom-in', aspectRatio: galleryMode === 'masonry' ? `${ratio}` : undefined }}
-              aria-label={videoUnavailable ? '视频转码中' : '打开视频'}
-              aria-disabled={videoUnavailable ? 'true' : undefined}>
-              
+              style={{ cursor: deleteMode ? 'pointer' : videoUnavailable ? 'not-allowed' : 'zoom-in', aspectRatio: galleryMode === 'masonry' ? `${ratio}` : undefined }}
+              aria-disabled={!deleteMode && videoUnavailable || undefined}>
               {videoPosterSrc ?
               <img
                 src={videoPosterSrc}
@@ -3756,12 +3753,7 @@ function ProjectDetailInner({
               </span>
             </button> :
 
-            <button type="button" className="detail-photo-open"
-              aria-label={`${deleteMode ? '选择照片' : '打开照片'} ${photoName}`} aria-describedby={tagPreview ? `${captionId} ${tagDescriptionId}` : captionId}
-              onClick={event => {
-                if (deleteMode) toggleSelect(overallIndex);
-                else openViewerAt(overallIndex, event.currentTarget.querySelector('img[data-original]')?.currentSrc || src);
-              }}>
+            <button {...tileProps} className="detail-photo-open">
             <ViewerToneImage
               src={src}
               photoId={getPhotoRecordId(meta)}

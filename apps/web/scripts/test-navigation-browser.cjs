@@ -783,6 +783,16 @@ async function main() {
       await page.waitForFunction(() => !document.querySelector('.detail-loading-state'));
       assert.deepEqual(await page.locator('.detail-gallery .detail-photo-item').evaluateAll(items => items.map(item => item.dataset.photoId)), ['103'],
         'A late album response must preserve the active search results');
+      await page.route('**/api/photos/album-transfer-targets?**', route => route.fulfill({json:{albums:[]}}));
+      await page.getByRole('button', {name:'选择', exact:true}).click();
+      await page.getByRole('button', {name:'全选', exact:true}).click();
+      const [targetRead] = await Promise.all([
+        page.waitForRequest(request => new URL(request.url()).pathname === '/api/photos/album-transfer-targets'),
+        page.getByRole('button', {name:'转到相册',exact:true}).click(),
+      ]);
+      assert.equal(new URL(targetRead.url()).searchParams.get('photoIds'), '103', 'Only the matched photo may enter the transfer');
+      await page.getByRole('dialog').getByRole('button', {name:'取消',exact:true}).click();
+
       await page.locator('.mamage-search-clear').click();
       await page.locator('.detail-photo-item[data-photo-id="101"]').waitFor();
     },
@@ -3061,7 +3071,7 @@ async function main() {
           }
           let data = {};
           if (p === '/api/users/me') data = { id: 7, name: 'Test User', role: 'admin', activeUnitId: 1, metadataEditScope: 'own',
-            permissions: ['projects.view', 'projects.create', 'photos.view', 'photos.edit', 'ai.generate', ...(editingMetadata ? ['projects.update'] : []), ...(name === 'stationBatch' ? ['upload.photo'] : [])] };
+            permissions: ['projects.view', 'projects.create', 'photos.view', 'photos.edit', 'ai.generate', ...(editingMetadata ? ['projects.update'] : []), ...(['stationBatch', 'albumSearchLoadRace'].includes(name) ? ['upload.photo'] : [])] };
           else if (p === '/api/workspaces') data = name === 'stationMenuLegacy' ? { enabled: false }
             : { enabled: true, activeUnitId: 1, units: [{ id: 1, name: 'Test Workspace', role: 'manager' }] };
           else if (['independentBrandLayout', 'templateCarousel'].includes(name)
