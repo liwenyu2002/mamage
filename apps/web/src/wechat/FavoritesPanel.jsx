@@ -1,15 +1,17 @@
 import React from 'react';
+import PageControls from './PageControls';
 import ComposerCardAction from './ComposerCardAction';
 import './favoritesPanel.css';
 
-function RemoveFavorite({ name, onClick }) {
-  return <button type="button" className="wxc-fav-remove" title="取消收藏" aria-label={`取消收藏：${name}`} onClick={onClick}>×</button>;
+function RemoveFavorite({ name, disabled, onClick }) {
+  return <button type="button" className="wxc-fav-remove" title="取消收藏" disabled={disabled} aria-label={`取消收藏：${name}`} onClick={onClick}>×</button>;
 }
 
 function FavoritesPanel({
   styleFavs = [],
   photoFavs = [],
-  snippetFavs = [],
+  snippets,
+  isPending,
   renderBlockHtml,
   renderSnippetHtml,
   onInsertBlock,
@@ -17,6 +19,7 @@ function FavoritesPanel({
   onInsertSnippet,
   onRemoveFav,
 }) {
+  const snippetFavs = snippets.items;
   const layoutFavs = React.useMemo(() => [
     ...styleFavs.map(fav => {
       const block = { id: fav.refKey, ...fav.payload };
@@ -30,7 +33,7 @@ function FavoritesPanel({
     <div className="wxc-fav-panel">
       <section className="wxc-fav-section">
         <div className="wxc-fav-section-title">排版收藏</div>
-        {layoutFavs.length === 0 ? (
+        {layoutFavs.length === 0 && !snippets.busy && !snippets.error ? (
           <div className="wxc-fav-empty">在样式库或画布中点 ★ 收藏</div>
         ) : (
           <div className="wxc-fav-layout-grid">
@@ -46,11 +49,12 @@ function FavoritesPanel({
                   <span className={block ? 'wxc-fav-block-name' : 'wxc-fav-snippet-name'}>{name}</span>
                   {!block && <span className="wxc-fav-snippet-count">{fav.payload?.blocks?.length || 0} 块</span>}
                 </div>
-                <RemoveFavorite name={name} onClick={() => onRemoveFav(fav.id)} />
+                <RemoveFavorite name={name} disabled={isPending(fav.kind, fav.refKey)} onClick={() => onRemoveFav(fav)} />
               </div>;
             })}
           </div>
         )}
+        <PageControls pages={snippets} loadingText="正在读取排版收藏…" moreText="加载更多排版收藏" />
       </section>
 
       <section className="wxc-fav-section">
@@ -66,7 +70,7 @@ function FavoritesPanel({
                 <ComposerCardAction label={`插入${name}`} onClick={() => onInsertPhoto(photo)}
                   drag={{ kind: 'photo-item', data: photo, ghostLabel: name }} />
                 <img src={photo.thumbUrl || photo.url} alt="" loading="lazy" draggable={false} />
-                <RemoveFavorite name={name} onClick={() => onRemoveFav(fav.id)} />
+                <RemoveFavorite name={name} disabled={isPending(fav.kind, fav.refKey)} onClick={() => onRemoveFav(fav)} />
               </div>;
             })}
           </div>

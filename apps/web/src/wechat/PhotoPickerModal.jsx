@@ -1,3 +1,4 @@
+import { isComposingKey } from '../utils/keyboard';
 import React from 'react';
 import { Button, Modal } from '../ui';
 import AlbumPanel from './AlbumPanel';
@@ -16,21 +17,17 @@ function PhotoGrid({ items, onPick, emptyText }) {
   }
   return (
     <div className="wxc-photopick-grid">
-      {items.map((it) => (
-        <button
-          key={it.id}
-          type="button"
-          className="wxc-photopick-thumb"
-          onClick={() => onPick(it)}
-          title={it.description || `照片 #${it.id}`}
-        >
-          {it.thumbUrl ? (
-            <img src={it.thumbUrl} alt={it.description || `#${it.id}`} loading="lazy" />
-          ) : (
-            <span className="wxc-photopick-fallback">#{it.id}</span>
-          )}
-        </button>
-      ))}
+      {items.map(item => {
+        const label = item.description || item.title || `照片 #${item.id}`;
+        const album = item.projectTitle && item.projectTitle !== label ? item.projectTitle : '';
+        return <button key={item.id} type="button" className="wxc-photopick-thumb" onClick={() => onPick(item)}
+          title={[label, album].filter(Boolean).join(' · ')}>
+          {item.thumbUrl ? <img src={item.thumbUrl} alt="" loading="lazy" /> :
+            <span className="wxc-photopick-fallback" aria-hidden="true">#{item.id}</span>}
+          <span className="wxc-photopick-label">{label}</span>
+          {album && <span className="wxc-photopick-album">{album}</span>}
+        </button>;
+      })}
     </div>
   );
 }
@@ -60,7 +57,7 @@ function AiSearchTab({ onPick, headers }) {
             setQ(value);
             if (submitted && value.trim() !== submitted) setSubmitted('');
           }}
-          onKeyDown={event => { if (event.key === 'Enter' && event.nativeEvent.isComposing) event.preventDefault(); }}
+          onKeyDown={event => { if (event.key === 'Enter' && isComposingKey(event)) event.preventDefault(); }}
           aria-label="描述要查找的照片"
           placeholder="如「颁奖合影」或「讲台上的演讲特写」"
         />

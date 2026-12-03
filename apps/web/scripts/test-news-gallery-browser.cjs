@@ -102,6 +102,26 @@ async function main() {
         await cells.nth(1).scrollIntoViewIfNeeded();
         await page.screenshot({ path: path.join(output, `gallery-shots/${width}-observed.png`) });
         await cells.nth(1).scrollIntoViewIfNeeded();
+        await cells.nth(1).locator('img').click();
+        const picker = page.getByRole('dialog', {name:'选择照片（替换当前图片）'});
+        await picker.getByRole('tab', {name:'AI 搜图'}).click();
+        const query = picker.getByRole('textbox');
+        await query.fill('活动');
+        for (const composition of [{isComposing: true}, {keyCode: 229}]) {
+          const cancelled = await query.evaluate((input, flags) => !input.dispatchEvent(new KeyboardEvent('keydown', {
+            bubbles: true, cancelable: true, key: 'Enter', ...flags
+          })), composition);
+          assert(cancelled, 'confirming an IME candidate must suppress implicit form submission');
+        }
+        await query.press('Enter');
+        await picker.locator('.wxc-photopick-thumb').first().waitFor();
+        assert.equal(await picker.locator('.wxc-photopick-thumb').count(), 24);
+        await picker.getByRole('button', {name:'加载更多照片'}).click();
+        await page.waitForFunction(() => document.querySelectorAll('.wxc-photopick-thumb').length === 42);
+        assert.equal(await picker.locator('.wxc-photopick-album').first().innerText(), '学生实践交流');
+        await page.waitForFunction(() => [...document.querySelectorAll('.wxc-photopick-thumb img')].slice(0,4).every(img => img.naturalWidth));
+        await picker.screenshot({path:path.join(output, `gallery-shots/${width}-search-picker.png`), animations:'disabled'});
+        await picker.getByRole('button', {name:'关闭',exact:true}).click();
         await cells.nth(1).locator('[data-cve-slot="caption"]').click();
         const toolbar = canvas.locator('.cve-toolbar');
         await toolbar.waitFor();

@@ -94,21 +94,18 @@ const transcriptMatchSql = `EXISTS (
   ), FALSE)
 )`;
 
-function textMatch(term, includeFaces = true) {
+// Ranking uses prefix matches for names and filenames, and substring matches for descriptive fields.
+const prefixScores = [['p.title', 30], ['p.original_filename', 36], ['pr.name', 24], ['pts.name', 22]];
+const substringScores = [['p.description', 16], ['p.detailed_description', 8], ['CAST(p.tags AS CHAR)', 15], ['p.ocr_text', 13]];
+const contains = column => `LOWER(COALESCE(${column}, '')) LIKE ? ESCAPE '#'`;
+const textColumns = [...prefixScores, ...substringScores].map(([column]) => column).concat('u.name', 'u.nickname', 'u.student_no');
+const textFieldsSql = textColumns.map(contains).join(' OR ');
+
+function textMatch(term, includeFaces = true, includeTranscript = true) {
   const like = `%${escapeLikeToken(String(term || '').toLowerCase())}%`;
   return {
     sql: `(
-      LOWER(COALESCE(p.title, '')) LIKE ? ESCAPE '#'
-      OR LOWER(COALESCE(p.original_filename, '')) LIKE ? ESCAPE '#'
-      OR LOWER(COALESCE(p.description, '')) LIKE ? ESCAPE '#'
-      OR LOWER(COALESCE(p.detailed_description, '')) LIKE ? ESCAPE '#'
-      OR LOWER(COALESCE(p.ocr_text, '')) LIKE ? ESCAPE '#'
-      OR LOWER(COALESCE(CAST(p.tags AS CHAR), '')) LIKE ? ESCAPE '#'
-      OR LOWER(COALESCE(pr.name, '')) LIKE ? ESCAPE '#'
-      OR LOWER(COALESCE(pts.name, '')) LIKE ? ESCAPE '#'
-      OR LOWER(COALESCE(u.name, '')) LIKE ? ESCAPE '#'
-      OR LOWER(COALESCE(u.nickname, '')) LIKE ? ESCAPE '#'
-      OR LOWER(COALESCE(u.student_no, '')) LIKE ? ESCAPE '#'
+      ${textFieldsSql}
       ${includeFaces ? `OR EXISTS (
         SELECT 1
         FROM photo_faces pf_text
@@ -118,11 +115,9 @@ function textMatch(term, includeFaces = true) {
           AND fp_text.organization_id = p.organization_id
           AND LOWER(COALESCE(fp_text.name, '')) LIKE ? ESCAPE '#'
       )` : ''}
-      OR (${transcriptMatchSql})
+      ${includeTranscript ? `OR (${transcriptMatchSql})` : ''}
     )`,
-    params: includeFaces
-      ? Array(14).fill(like)
-      : Array(13).fill(like),
+    params: Array(textColumns.length + Number(includeFaces) + (includeTranscript ? 2 : 0)).fill(like),
   };
 }
 
@@ -212,7 +207,7 @@ function stripMatchedPersonNames(term, people) {
   return result.replace(/^\s*的|的\s*$/g, ' ').replace(/\s+/g, ' ').trim();
 }
 
-function buildScoreParts(terms, matchedPeople, includeFaces = true) {
+function buildScoreParts(terms, matchedPeople, includeTranscript) {
   const sql = [];
   const params = [];
   uniqueStrings(terms, 16).forEach((term, index) => {
@@ -220,38 +215,18 @@ function buildScoreParts(terms, matchedPeople, includeFaces = true) {
     const prefix = `${escaped}%`;
     const contain = `%${escaped}%`;
     const weight = index < 8 ? 1 : 0.65;
-    sql.push(`CASE WHEN LOWER(COALESCE(p.title, '')) LIKE ? ESCAPE '#' THEN ${Math.round(30 * weight)} ELSE 0 END`);
-    params.push(prefix);
-    sql.push(`CASE WHEN LOWER(COALESCE(p.original_filename, '')) LIKE ? ESCAPE '#' THEN ${Math.round(36 * weight)} ELSE 0 END`);
-    params.push(prefix);
-    sql.push(`CASE WHEN LOWER(COALESCE(pr.name, '')) LIKE ? ESCAPE '#' THEN ${Math.round(24 * weight)} ELSE 0 END`);
-    params.push(prefix);
-    sql.push(`CASE WHEN LOWER(COALESCE(pts.name, '')) LIKE ? ESCAPE '#' THEN ${Math.round(22 * weight)} ELSE 0 END`);
-    params.push(prefix);
-    sql.push(`CASE WHEN LOWER(COALESCE(p.description, '')) LIKE ? ESCAPE '#' THEN ${Math.round(16 * weight)} ELSE 0 END`);
-    params.push(contain);
-    sql.push(`CASE WHEN LOWER(COALESCE(p.detailed_description, '')) LIKE ? ESCAPE '#' THEN ${Math.round(8 * weight)} ELSE 0 END`);
-    params.push(contain);
-    sql.push(`CASE WHEN LOWER(COALESCE(CAST(p.tags AS CHAR), '')) LIKE ? ESCAPE '#' THEN ${Math.round(15 * weight)} ELSE 0 END`);
-    params.push(contain);
-    sql.push(`CASE WHEN LOWER(COALESCE(p.ocr_text, '')) LIKE ? ESCAPE '#' THEN ${Math.round(13 * weight)} ELSE 0 END`);
-    params.push(contain);
-    sql.push(`CASE WHEN ${transcriptMatchSql} THEN ${Math.round(14 * weight)} ELSE 0 END`);
-    params.push(contain, contain);
+    for (const [fields, pattern] of [[prefixScores, prefix], [substringScores, contain]]) {
+      for (const [column, points] of fields) {
+        sql.push(`CASE WHEN ${contains(column)} THEN ${Math.round(points * weight)} ELSE 0 END`);
+        params.push(pattern);
+      }
+    }
+    if (includeTranscript) {
+      sql.push(`CASE WHEN ${transcriptMatchSql} THEN ${Math.round(14 * weight)} ELSE 0 END`);
+      params.push(contain, contain);
+    }
     sql.push(`CASE WHEN LOWER(CONCAT_WS(' ', u.name, u.nickname, u.student_no)) LIKE ? ESCAPE '#' THEN ${Math.round(12 * weight)} ELSE 0 END`);
     params.push(contain);
-    if (includeFaces) {
-      sql.push(`CASE WHEN EXISTS (
-        SELECT 1
-        FROM photo_faces pf_term
-        INNER JOIN face_persons fp_term ON fp_term.id = pf_term.person_id
-        WHERE pf_term.photo_id = p.id
-          AND ${usableFaceSql('pf_term')}
-          AND fp_term.organization_id = p.organization_id
-          AND LOWER(COALESCE(fp_term.name, '')) LIKE ? ESCAPE '#'
-      ) THEN ${Math.round(34 * weight)} ELSE 0 END`);
-      params.push(contain);
-    }
   });
   if (matchedPeople.length) {
     const ids = matchedPeople.map((row) => Number(row.id)).filter(Boolean);
@@ -446,21 +421,23 @@ async function searchPhotos(options = {}) {
   const photographerMatch = fieldGroupMatch(plan.photographers, "CONCAT_WS(' ', u.name, u.nickname, u.student_no)");
   if (photographerMatch) { where.push(photographerMatch.sql); whereParams.push(...photographerMatch.params); }
 
+  const includeTranscript = options.mediaType !== 'image' && plan.mediaType !== 'image';
+  const matchText = value => textMatch(value, false, includeTranscript);
   const textGroups = (showingRelated ? [] : visualRequest ? visualRequest.remainingMustTerms : mustTerms)
     .map(term => plan.termGroups.find(values => values[0] === term) || equivalents(term));
   textGroups.forEach((group) => {
-    const matches = group.map(value => textMatch(value, false));
+    const matches = group.map(matchText);
     where.push(`(${matches.map(match => match.sql).join(' OR ')})`);
     matches.forEach(match => whereParams.push(...match.params));
   });
   if (!visualRequest && !mustTerms.length && shouldTerms.length && !explicitPersonTerms.length && !projectMatch && !timelineMatch && !photographerMatch) {
-    const matches = shouldTerms.map((term) => textMatch(term, false));
+    const matches = shouldTerms.map(matchText);
     where.push(`(${matches.map((match) => match.sql).join(' OR ')})`);
     matches.forEach((match) => whereParams.push(...match.params));
   }
   plan.excludeTerms.forEach((term) => {
     if (visualRequest && !visualRequest.remainingExcludeTerms.includes(term)) return;
-    const matches = equivalents(term).map(value => textMatch(value, false));
+    const matches = equivalents(term).map(matchText);
     where.push(`NOT (${matches.map(match => match.sql).join(' OR ')})`);
     matches.forEach(match => whereParams.push(...match.params));
   });
@@ -567,11 +544,14 @@ async function searchPhotos(options = {}) {
   }
   const whereSql = `WHERE ${where.join(' AND ')}`;
   let analysisProgress = null;
-  const countTotal = async () => {
+  const countTotal = async knownTotal => {
     checkActive();
-    const [countRows] = await pool.query(`SELECT COUNT(*) AS total ${baseFrom} ${whereSql}`, whereParams);
-    checkActive();
-    const total = Number(countRows?.[0]?.total) || 0;
+    let total = knownTotal;
+    if (total === undefined) {
+      const [countRows] = await pool.query(`SELECT COUNT(*) AS total ${baseFrom} ${whereSql}`, whereParams);
+      checkActive();
+      total = Number(countRows?.[0]?.total) || 0;
+    }
     if (!total && options.readAlbumAnalysisProgress && projectId && options.userId && page === 1
       && rawQuery && !filenameQuery && !editorPick && !visualRequest && !options.collegeWindow
       && !hasMetadataFilter && !plan.personCount && !plan.peopleOnly
@@ -585,7 +565,7 @@ async function searchPhotos(options = {}) {
   };
 
   const scoreTerms = uniqueStrings([...mustTerms, ...shouldTerms, ...plan.termGroups.flat(), ...plan.projects, ...plan.timelineSections, ...plan.photographers], 18);
-  const score = buildScoreParts(scoreTerms, matchedPeople, false);
+  const score = buildScoreParts(scoreTerms, matchedPeople, includeTranscript);
   const requestedSort = String(options.sort || '').toLowerCase();
   const sort = plan.sort !== 'relevance' ? plan.sort : (requestedSort === 'newest' ? 'newest' : 'relevance');
   const orderBy = sort === 'newest'
@@ -759,10 +739,13 @@ async function searchPhotos(options = {}) {
   await notify({ type: 'status', phase: 'searching', search: makeResult([], null).search });
   const list = [];
   const seen = new Set();
+  let knownTotal;
   // The first eight results bypass COUNT; later batches append without reranking visible cards.
   for (let taken = 0; taken < pageSize;) {
     const limit = Math.min(taken ? 64 : 8, pageSize - taken);
     const batch = await readBatch(limit, offset + taken);
+    // A short first read gives the exact end. An empty later page only gives an upper bound.
+    if (taken === 0 && batch.length < limit && (offset === 0 || batch.length > 0)) knownTotal = offset + batch.length;
     const fresh = batch.filter(photo => !seen.has(String(photo.id)));
     fresh.forEach(photo => seen.add(String(photo.id)));
     list.push(...fresh);
@@ -770,8 +753,8 @@ async function searchPhotos(options = {}) {
     taken += batch.length;
     if (batch.length < limit) break;
   }
-  await notify({ type: 'status', phase: 'counting' });
-  return makeResult(list, await countTotal());
+  if (knownTotal === undefined) await notify({ type: 'status', phase: 'counting' });
+  return makeResult(list, await countTotal(knownTotal));
 }
 
 module.exports = {

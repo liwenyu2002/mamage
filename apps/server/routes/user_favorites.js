@@ -1,3 +1,5 @@
+const { parseRecordId } = require('../lib/record_id');
+const { withTransaction } = require('../lib/db_transaction');
 const { readJsonColumn } = require('../lib/json_column');
 const { sanitizeHtmlTemplate } = require('../lib/wechat_html_template');
 // routes/user_favorites.js
@@ -31,26 +33,25 @@ function rowToFavorite(row) {
   };
 }
 
-// GET /api/favorites?kind=styleBlock|photo  kind 缺省返回全量
+// A comma-separated kind filter can combine lightweight types. Paged readers continue with nextCursor.
 router.get('/', requirePermission('ai.generate'), async (req, res) => {
   try {
     const kind = req.query.kind;
-    if (kind !== undefined && !ALLOWED_KINDS.has(kind)) {
+    const kinds = typeof kind === 'string' ? [...new Set(kind.split(','))] : [];
+    if (kind !== undefined && (!kinds.length || kinds.some(value => !ALLOWED_KINDS.has(value)))) {
       return res.status(400).json({ code: 4001, message: 'kind invalid' });
     }
-
-    const userId = req.user.id;
-    const scope = workspaceUnitScope(await resolveWorkspace(req));
-    const params = [userId, ...scope.params];
-    let sql = `SELECT * FROM user_favorites WHERE user_id = ?${scope.sql}`;
-    if (kind) {
-      sql += ' AND kind = ?';
-      params.push(kind);
+    const paged = req.query.limit !== undefined || req.query.cursor !== undefined;
+    const limit = paged ? parseRecordId(req.query.limit ?? 20) : MAX_FAVORITES_PER_KIND * (kinds.length || ALLOWED_KINDS.size);
+    const cursor = parseRecordId(req.query.cursor);
+    if (!limit || (paged && limit > 100) || (req.query.cursor && !cursor)) {
+      return res.status(400).json({ code: 4001, message: 'invalid favorites page' });
     }
-    sql += ' ORDER BY created_at DESC LIMIT 500';
-
-    const rows = await favDao.listForUser(pool, { sql, params });
-    res.json({ favorites: rows.map(rowToFavorite) });
+    const scope = workspaceUnitScope(await resolveWorkspace(req));
+    const rows = await favDao.listForUser(pool, { userId: req.user.id, scope, kinds, cursor, paged, limit: limit + (paged ? 1 : 0) });
+    const hasMore = rows.length > limit;
+    const favorites = rows.slice(0, limit).map(rowToFavorite);
+    res.json({ favorites, ...(paged ? { hasMore, nextCursor: hasMore ? favorites.at(-1).id : null } : {}) });
   } catch (e) {
     if (sendWorkspaceError(res, e)) return;
     console.error('GET /api/favorites error', e);
@@ -108,32 +109,11 @@ router.post('/', requirePermission('ai.generate'), async (req, res) => {
     const workspace = await resolveWorkspace(req);
     const scope = workspaceUnitScope(workspace);
 
-    const existingRow = await favDao.findByRef(pool, { userId, scope, kind, refKey });
-    if (existingRow) {
-      return res.status(200).json({ favorite: rowToFavorite(existingRow) });
-    }
-
-    const cnt = await favDao.countByKind(pool, { userId, scope, kind });
-    if (cnt >= MAX_FAVORITES_PER_KIND) {
-      return res.status(413).json({ code: 4134, message: `favorites of kind ${kind} exceed max ${MAX_FAVORITES_PER_KIND}` });
-    }
-
-    let insertId;
-    try {
-      const result = await favDao.insertFavorite(pool, { userId, unitId: workspace.enabled ? workspace.unitId : null,
-        kind, refKey, payloadJson });
-      insertId = result.insertId;
-    } catch (e) {
-      // 并发下两个请求都通过了上面的"不存在"检查，唯一键在 DB 层拦下重复写入，退化为幂等读取
-      if (e && e.code === 'ER_DUP_ENTRY') {
-        const dupRow = await favDao.findByRef(pool, { userId, scope, kind, refKey });
-        if (dupRow) return res.status(200).json({ favorite: rowToFavorite(dupRow) });
-      }
-      throw e;
-    }
-
-    const saved = await favDao.findById(pool, insertId);
-    res.status(201).json({ favorite: rowToFavorite(saved) });
+    const saved = await withTransaction(pool, conn => favDao.saveWithinLimit(conn, {
+      userId, scope, unitId: workspace.enabled ? workspace.unitId : null, kind, refKey, payloadJson,
+    }, MAX_FAVORITES_PER_KIND));
+    if (!saved) return res.status(413).json({ code: 4134, message: `此类收藏已达到 ${MAX_FAVORITES_PER_KIND} 项上限` });
+    res.status(saved.created ? 201 : 200).json({ favorite: rowToFavorite(saved.row) });
   } catch (e) {
     if (sendWorkspaceError(res, e)) return;
     console.error('POST /api/favorites error', e);
@@ -144,7 +124,7 @@ router.post('/', requirePermission('ai.generate'), async (req, res) => {
 // DELETE /api/favorites/:id  仅本人行可删，他人/不存在一律 404（不暴露"存在但无权"）
 router.delete('/:id', requirePermission('ai.generate'), async (req, res) => {
   try {
-    const id = parseInt(req.params.id, 10);
+    const id = parseRecordId(req.params.id);
     if (!id) return res.status(400).json({ code: 4001, message: 'invalid id' });
 
     const userId = req.user.id;

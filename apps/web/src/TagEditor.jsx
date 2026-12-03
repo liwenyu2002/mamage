@@ -1,3 +1,4 @@
+import { isComposingKey } from './utils/keyboard';
 import React from 'react';
 import { Toast } from './ui';
 import { IconClose, IconPlus } from './ui/icons';
@@ -30,7 +31,7 @@ export default function TagEditor({ id, tags, onChange, draft, onDraftChange, di
     <input id={id} className={album ? undefined : 'viewer-edit-tag-input'} value={draft}
       disabled={disabled || tags.length >= limit} onChange={event => onDraftChange(event.target.value)}
       onKeyDown={event => {
-        if (event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return;
+        if (isComposingKey(event)) return;
         if (['Enter', ',', '，', ';', '；'].includes(event.key)) {
           event.preventDefault();
           commit();

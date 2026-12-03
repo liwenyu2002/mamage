@@ -3,8 +3,10 @@
 // 本文件不做任何本地缓存/去重——列表真源永远是后端。
 import { request } from './request';
 
-function listFavorites(kind, headers) {
-  return request('/api/favorites', { headers, data: kind ? { kind } : undefined });
+async function listFavorites(kind, headers, { signal, limit, cursor } = {}) {
+  const page = await request('/api/favorites', { headers, signal, data: { kind, limit, cursor } });
+  if (!Array.isArray(page?.favorites)) throw Error('收藏列表未完整返回，请重试');
+  return { ...page, list: page.favorites };
 }
 
 function addFavorite({ kind, refKey, payload }, headers) {

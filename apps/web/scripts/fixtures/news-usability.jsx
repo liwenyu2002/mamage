@@ -103,7 +103,9 @@ window.fetch = async (url, options = {}) => {
     if (target.searchParams.get('mediaType') !== 'image') return json({}, 400);
     const page = Number(target.searchParams.get('page')), size = Number(target.searchParams.get('pageSize'));
     const images = photos.filter(photo => photo.type !== 'video');
-    return json({ list: images.slice((page - 1) * size, page * size), total: images.length, hasMore: page * size < images.length });
+    const list = images.slice((page - 1) * size, page * size).map(photo => ({ ...photo,
+      description: '活动记录 ' + (photo.id - 9200), projectName: album.projectName }));
+    return json({ list, total: images.length, hasMore: page * size < images.length });
   }
   if (pathname === '/api/photos') {
     const cursor = target.searchParams.get('cursor'), limit = Number(target.searchParams.get('limit'));
@@ -224,7 +226,7 @@ window.fetch = async (url, options = {}) => {
     }
     return json(row);
   }
-  if (pathname === '/api/favorites') return json({ items: [] });
+  if (pathname === '/api/favorites') return json({ favorites: [] });
   const observedBlock = { id: 'monitor-771-1-1', type: 'h2', name: '论坛推文 · 标题',
     htmlTemplate: '<p style="text-align:center"><strong>{{content}}</strong></p>', source: 'observed' };
   if (window.__newsObservedLibrary && ['/api/wechat-style/blocks', '/api/wechat-style/monitor-templates'].includes(pathname)) return json(window.__newsObservedLibrary);

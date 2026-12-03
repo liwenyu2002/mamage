@@ -1,3 +1,4 @@
+import { isComposingKey } from './utils/keyboard';
 import { bindTabWorkspace } from './services/sessionToken';
 import { workspaceHeaders } from './utils/workspaceHeaders.mjs';
 import useProjectImportStatuses from './useProjectImportStatuses';
@@ -1016,7 +1017,7 @@ function AppSession() {
                   onChange={(event) => setKeyword(event.target.value)}
                   onKeyDown={(event) => {
                     if (event.key === 'Escape' && isMobileHeader) {setMobileHeaderPanel(null);event.currentTarget.blur();}
-                    if (event.key === 'Enter' && !event.nativeEvent.isComposing && event.keyCode !== 229) handleSearchSubmit();
+                    if (event.key === 'Enter' && !isComposingKey(event)) handleSearchSubmit();
                   }} />
                 
               {keyword ?

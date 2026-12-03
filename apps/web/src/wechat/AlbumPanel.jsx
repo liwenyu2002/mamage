@@ -1,6 +1,7 @@
 import React from 'react';
 import useAlbumPages from '../useAlbumPages';
 import { pickerPhoto } from './pickerPhoto';
+import PageControls from './PageControls';
 import usePagedItems from '../usePagedItems';
 import { fetchAlbumMediaPage } from '../services/albumMediaPage';
 import { searchPhotos } from '../services/photoQueryService';
@@ -32,16 +33,7 @@ function formatEventDate(d) {
   return s.length >= 10 ? s.slice(0, 10) : s;
 }
 
-function PageControls({ pages, emptyText }) {
-  if (pages.busy) return <div className="wxc-alb-state" role="status">加载中…</div>;
-  if (pages.error) return <div className="wxc-alb-state wxc-alb-state--error" role="alert">
-    {pages.error}<button type="button" className="wxc-alb-retry-btn" onClick={pages.loadNext}>重试</button>
-  </div>;
-  if (pages.hasMore) return <button type="button" className="wxc-alb-loadmore" onClick={pages.loadNext}>加载更多</button>;
-  return pages.items.length ? null : <div className="wxc-alb-state">{emptyText}</div>;
-}
-
-export default function AlbumPanel({ headers, onInsertPhoto, onToggleFavorite, favoritePhotoKeys }) {
+export default function AlbumPanel({ headers, onInsertPhoto, onToggleFavorite, favoritePhotoKeys, starDisabled }) {
   const [keyword, setKeyword] = React.useState('');
   const albumPages = useAlbumPages(keyword, { pageSize: ALBUM_PAGE_SIZE, headers });
   const albums = React.useMemo(() => albumPages.items.map(normalizeAlbum).filter(Boolean), [albumPages.items]);
@@ -134,6 +126,7 @@ export default function AlbumPanel({ headers, onInsertPhoto, onToggleFavorite, f
                     type="button"
                     className={`wxc-alb-star${fav ? ' is-active' : ''}`}
                     onPointerDown={(e) => e.stopPropagation()}
+                    disabled={starDisabled?.(photo.id)}
                     onClick={(e) => handleStarClick(e, photo)}
                     aria-label={fav ? '取消收藏' : '收藏'}
                     title={fav ? '取消收藏' : '收藏'}

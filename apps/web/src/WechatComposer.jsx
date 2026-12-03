@@ -28,7 +28,7 @@ import ImportPreviewModal from './wechat/ImportPreviewModal';
 import ImageEditorModal from './wechat/ImageEditorModal';
 import ArticlePreviewModal from './wechat/ArticlePreviewModal';
 import RawImagesModal from './wechat/RawImagesModal';
-import { listFavorites, addFavorite, removeFavorite } from './services/favoritesService';
+import useComposerFavorites from './wechat/useComposerFavorites';
 import { makeUid, markdownToDoc, docToHtml, docToPlainText, createHistory, sanitizeRawHtml, sanitizeParaHtml, replaceRawPhotoSrc, listRawPhotos, listRawPhotoGroups, unproxyWeChatImages, dequoteWeChatCssUrls } from './wechat/docModel';
 import { ARTICLE_TEMPLATES, extractPlaceholders } from './wechat/articleTemplates';
 import TemplatePanel from './wechat/TemplatePanel';
@@ -417,31 +417,8 @@ function WechatComposer({ currentUser, workspaceId, initialArticle = null, activ
     setVisitedTabs((prev) => (prev[key] ? prev : { ...prev, [key]: true }));
   }, []);
 
-  // ── 用户收藏（一用户一收藏，样式块+照片两类）────────────────
-  const [styleFavs, setStyleFavs] = React.useState([]);
-  const [photoFavs, setPhotoFavs] = React.useState([]);
-  // 加载失败必须显式标记，否则空态与"加载失败"无法区分——用户会误以为收藏丢了
-  const [favError, setFavError] = React.useState(false);
-
-  const [snippetFavs, setSnippetFavs] = React.useState([]); // 框选收藏的元素片段
-
-  const loadFavorites = React.useCallback(async () => {
-    try {
-      const resp = await listFavorites(undefined, scopeHeaders);
-      const rows = Array.isArray(resp && resp.favorites) ? resp.favorites : [];
-      setStyleFavs(rows.filter((r) => r.kind === 'styleBlock'));
-      setPhotoFavs(rows.filter((r) => r.kind === 'photo'));
-      setSnippetFavs(rows.filter((r) => r.kind === 'snippet'));
-      setFavError(false);
-    } catch (e) {
-      console.error('[WechatComposer] load favorites failed', e);
-      setFavError(true);
-    }
-  }, [scopeHeaders]);
-
-  // 进页即拉：草稿可能引用"仅存在于收藏快照"的样式块（原 db 块已删），blocksById 需要快照兜底
-  React.useEffect(() => { loadFavorites(); }, [loadFavorites]);
-
+  const favorites = useComposerFavorites(scopeHeaders, Boolean(visitedTabs.fav));
+  const { styleBlock: styleFavs, photo: photoFavs } = favorites.byKind;
   const favoriteBlockKeys = React.useMemo(() => new Set(styleFavs.map((f) => f.refKey)), [styleFavs]);
   const favoritePhotoKeys = React.useMemo(() => new Set(photoFavs.map((f) => String(f.refKey))), [photoFavs]);
   const [myBlocks, setMyBlocks] = React.useState([]); // 后端保存的"我的样式库"
@@ -870,60 +847,21 @@ function WechatComposer({ currentUser, workspaceId, initialArticle = null, activ
     }
   }, [scopeHeaders, themeKey]);
 
-  // ── 收藏交互：样式块/照片星标切换（乐观更新，失败回拉全量对账）────
-  const toggleStyleFav = React.useCallback(async (block) => {
-    const existing = styleFavs.find((f) => f.refKey === block.id);
-    try {
-      if (existing) {
-        setStyleFavs((prev) => prev.filter((f) => f.id !== existing.id));
-        await removeFavorite(existing.id, scopeHeaders);
-      } else {
-        const payload = {
-          type: block.type, name: block.name, htmlTemplate: block.htmlTemplate,
-          accentEditable: !!block.accentEditable, source: block.source || 'builtin',
-        };
-        const resp = await addFavorite({ kind: 'styleBlock', refKey: block.id, payload }, scopeHeaders);
-        if (resp && resp.favorite) setStyleFavs((prev) => [resp.favorite, ...prev.filter((f) => f.refKey !== block.id)]);
-        Toast.success('已收藏');
-      }
-    } catch (e) {
-      console.error('[WechatComposer] toggle style fav failed', e);
-      Toast.error('收藏操作失败');
-      loadFavorites();
-    }
-  }, [scopeHeaders, styleFavs, loadFavorites]);
-
-  const togglePhotoFav = React.useCallback(async (photo, next) => {
-    const key = String(photo.id);
-    const existing = photoFavs.find((f) => String(f.refKey) === key);
-    try {
-      if (!next && existing) {
-        setPhotoFavs((prev) => prev.filter((f) => f.id !== existing.id));
-        await removeFavorite(existing.id, scopeHeaders);
-      } else if (next && !existing) {
-        const resp = await addFavorite({ kind: 'photo', refKey: key, payload: photo }, scopeHeaders);
-        if (resp && resp.favorite) setPhotoFavs((prev) => [resp.favorite, ...prev.filter((f) => String(f.refKey) !== key)]);
-        Toast.success('已收藏照片');
-      }
-    } catch (e) {
-      console.error('[WechatComposer] toggle photo fav failed', e);
-      Toast.error('收藏操作失败');
-      loadFavorites();
-    }
-  }, [scopeHeaders, photoFavs, loadFavorites]);
-
-  const handleRemoveFav = React.useCallback(async (favId) => {
-    setStyleFavs((prev) => prev.filter((f) => f.id !== favId));
-    setPhotoFavs((prev) => prev.filter((f) => f.id !== favId));
-    setSnippetFavs((prev) => prev.filter((f) => f.id !== favId));
-    try {
-      await removeFavorite(favId, scopeHeaders);
-    } catch (e) {
-      console.error('[WechatComposer] remove fav failed', e);
-      Toast.error('取消收藏失败，请重试');
-      loadFavorites();
-    }
-  }, [scopeHeaders, loadFavorites]);
+  const { change: changeFavorite } = favorites;
+  const toggleStyleFav = block => {
+    const existing = styleFavs.find(row => row.refKey === block.id);
+    if (existing) return changeFavorite(existing);
+    return changeFavorite({ kind: 'styleBlock', refKey: block.id, payload: {
+      type: block.type, name: block.name, htmlTemplate: block.htmlTemplate,
+      accentEditable: Boolean(block.accentEditable), source: block.source || 'builtin',
+    } }, '已收藏');
+  };
+  const togglePhotoFav = (photo, next) => {
+    const refKey = String(photo.id);
+    const existing = photoFavs.find(row => String(row.refKey) === refKey);
+    if (existing && !next) return changeFavorite(existing);
+    if (!existing && next) return changeFavorite({ kind: 'photo', refKey, payload: photo }, '已收藏照片');
+  };
 
   // 框选后"收藏选中"：把选中的 DocBlock 数组存为 snippet 收藏（去掉 uid,插入时重新生成）
   const favoriteSelection = React.useCallback(async (blocks) => {
@@ -934,15 +872,8 @@ function WechatComposer({ currentUser, workspaceId, initialArticle = null, activ
     const nameText = (first.content || first.html || first.caption || '')
       .replace(/<[^>]+>/g, '').replace(/\s+/g, ' ').trim().slice(0, 16) || `收藏内容 ${blocks.length} 块`;
     const refKey = `snip-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
-    try {
-      const resp = await addFavorite({ kind: 'snippet', refKey, payload: { name: nameText, blocks: cleanBlocks } }, scopeHeaders);
-      if (resp && resp.favorite) setSnippetFavs((prev) => [resp.favorite, ...prev]);
-      Toast.success(`已收藏 ${blocks.length} 个元素`);
-    } catch (e) {
-      console.error('[WechatComposer] favorite snippet failed', e);
-      Toast.error(e && e.message && /413/.test(String(e.message)) ? '选中内容过大，无法收藏' : '收藏失败');
-    }
-  }, [scopeHeaders]);
+    await changeFavorite({ kind: 'snippet', refKey, payload: { name: nameText, blocks: cleanBlocks } }, `已收藏 ${blocks.length} 个元素`);
+  }, [changeFavorite]);
 
   // 片段收藏点插：把片段里的所有块（重新生成 uid）追加到画布。
   // raw/para 块的 html 必须再过一遍客户端 sanitize——RawView/ParaView 无条件 innerHTML 写入,
@@ -1639,6 +1570,7 @@ function WechatComposer({ currentUser, workspaceId, initialArticle = null, activ
                 <AlbumPanel headers={scopeHeaders}
                   onInsertPhoto={insertPanelPhoto}
                   onToggleFavorite={togglePhotoFav}
+                  starDisabled={id => favorites.library.busy || Boolean(favorites.library.error) || favorites.isPending('photo', id)}
                   favoritePhotoKeys={favoritePhotoKeys}
                 />
               </div>
@@ -1661,22 +1593,23 @@ function WechatComposer({ currentUser, workspaceId, initialArticle = null, activ
             )}
             {visitedTabs.fav && (
               <div className="wxc-tabpane" style={sideTab === 'fav' ? undefined : { display: 'none' }}>
-                {favError ? (
+                {favorites.library.error ? (
                   <div className="wxc-fav-loaderr">
                     <p>收藏加载失败，可能是网络问题。</p>
-                    <Button size="small" onClick={loadFavorites}>重试</Button>
+                    <Button size="small" onClick={favorites.library.refresh}>重试</Button>
                   </div>
-                ) : (
+                ) : favorites.library.busy ? <p role="status">正在读取收藏…</p> : (
                   <FavoritesPanel
                     styleFavs={styleFavs}
                     photoFavs={photoFavs}
-                    snippetFavs={snippetFavs}
+                    snippets={favorites.snippets}
+                    isPending={favorites.isPending}
                     renderBlockHtml={renderBlockPreview}
                     renderSnippetHtml={renderSnippetPreview}
                     onInsertBlock={handleFavInsertBlock}
                     onInsertPhoto={insertPanelPhoto}
                     onInsertSnippet={insertSnippet}
-                    onRemoveFav={handleRemoveFav}
+                    onRemoveFav={changeFavorite}
                   />
                 )}
               </div>
@@ -1771,6 +1704,7 @@ function WechatComposer({ currentUser, workspaceId, initialArticle = null, activ
                       className={`wxc-lib-block-star${favoriteBlockKeys.has(b.id) ? ' is-on' : ''}`}
                       title={favoriteBlockKeys.has(b.id) ? '取消收藏' : '收藏'}
                       aria-label={favoriteBlockKeys.has(b.id) ? '取消收藏' : '收藏'}
+                      disabled={favorites.library.busy || Boolean(favorites.library.error) || favorites.isPending('styleBlock', b.id)}
                       onClick={() => toggleStyleFav(b)}
                     >
                       {favoriteBlockKeys.has(b.id) ? '★' : '☆'}

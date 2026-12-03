@@ -461,6 +461,30 @@ async function main() {
     await pool.query('UPDATE users SET active_unit_id = ? WHERE id = ?', [ids.sourceUnit, ids.owner]);
     const sourceFavorites = await fetch(favoriteUrl, { headers: favoriteHeaders });
     assert.equal((await sourceFavorites.json()).favorites.length, 1);
+    const seeds = [];
+    for (const [kind, count] of [['photo',199], ['styleBlock',200], ['snippet',102]]) {
+      for (let i = 0; i < count; i++) seeds.push([ids.owner, ids.sourceUnit, kind, kind + '-' + i, '{}']);
+    }
+    await pool.query('INSERT INTO user_favorites (user_id, unit_id, kind, ref_key, payload) VALUES ?', [seeds]);
+    const add = (kind, refKey) => fetch(favoriteUrl, { method: 'POST', headers: favoriteHeaders,
+      body: JSON.stringify({ kind, refKey, payload: {} }) });
+    const responses = await Promise.all([1,2,3,4].map(n => add('photo', 'last-photo-' + n)));
+    assert.deepEqual(responses.map(response => response.status).sort(), [201,413,413,413]);
+    const lastPhoto = (await responses.find(response => response.status === 201).json()).favorite;
+    assert.equal((await add('photo', lastPhoto.refKey)).status, 200);
+    const readFavorites = async suffix => (await (await fetch(favoriteUrl + suffix, {headers:favoriteHeaders})).json());
+    assert.equal((await readFavorites('')).favorites.length, 503);
+    const light = await readFavorites('?kind=styleBlock,photo');
+    assert.equal(light.favorites.length, 400);
+    assert(light.favorites.every(row => row.kind !== 'snippet'));
+    const firstSnippets = await readFavorites('?kind=snippet&limit=8');
+    assert.equal(firstSnippets.favorites.length, 8);
+    assert.equal((await add('snippet', 'added-during-browse')).status, 201);
+    const rest = await readFavorites('?kind=snippet&limit=100&cursor=' + firstSnippets.nextCursor);
+    assert.equal(rest.hasMore, false);
+    const snapshotIds = [...firstSnippets.favorites, ...rest.favorites].map(row => row.id);
+    assert.equal(new Set(snapshotIds).size, 103);
+    assert.deepEqual(snapshotIds, [...snapshotIds].sort((a,b) => b-a));
     const originalWake = copyWorker.wake;
     copyWorker.wake = () => {};
     try {

@@ -1472,7 +1472,7 @@ async function main() {
       assert.equal(await dialog.locator('.wxc-photopick-thumb').count(), 3);
       await dialog.getByRole('button', { name: '重试' }).click();
       await dialog.getByRole('button', { name: '现场 3' }).waitFor();
-      assert.deepEqual(await dialog.locator('.wxc-photopick-thumb img').evaluateAll(images => images.map(img => img.alt)), ['现场 1','现场 2','现场 3']);
+      assert.deepEqual(await dialog.locator('.wxc-photopick-label').allTextContents(), ['现场 1','现场 2','现场 3']);
       assert.deepEqual(queries, [['采访', 1], ['活动', 1], ['活动', 2], ['活动', 2]]);
       await dialog.screenshot({ path: path.join(screenshotDir, 'wechat-picker-search-page-two.png'), animations: 'disabled' });
       await dialog.getByRole('button', { name: '现场 3' }).click();
@@ -1485,20 +1485,79 @@ async function main() {
       const rows = [1, 2].map(id => ({id, kind:'photo', refKey:String(id), payload:{id, url:'/api/image/' + id + '.jpg', description:'收藏照片' + id}}));
       await page.route('**/api/wechat-compositions', r => r.fulfill({json:{items:[file]}}));
       await page.route('**/api/wechat-compositions/83', r => r.fulfill({json:file}));
-      await page.route('**/api/favorites', r => r.fulfill({json:{favorites:rows}}));
-      await page.route('**/api/favorites/1', r => r.fulfill({json:{ok:true}}));
+      const reads = [];
+      let deleted = false;
+      await page.route('**/api/favorites?**', route => {
+        const kind = new URL(route.request().url()).searchParams.get('kind');
+        reads.push(kind);
+        return route.fulfill({ json: { favorites: kind === 'snippet' ? [] : rows } });
+      });
+      await page.route('**/api/favorites/1', r => {
+        if (!deleted) { deleted = true; return r.fulfill({status:503, json:{message:'稍后再试'}}); }
+        return r.fulfill({status:404,json:{code:4041,message:'favorite not found'}});
+      });
       await page.goto(base + '/function/wechat-composer');
       await page.getByTitle('打开「收藏选材」').click();
       await page.getByRole('tab', {name:'收藏',exact:true}).click();
       const cards = page.locator('.wxc-fav-photo-card'), blocks = page.locator('.cve-block');
       await cards.first().waitFor();
       const before = await blocks.count();
+      assert.deepEqual(reads, ['styleBlock,photo', 'snippet']);
+      await cards.first().getByTitle('取消收藏', {exact:true}).press('Enter');
+      await page.getByText('取消收藏失败，请重试', {exact:true}).waitFor();
+      assert.equal(await cards.count(), 2);
+      assert.equal(reads.length, 2);
       await cards.first().getByTitle('取消收藏', {exact:true}).press('Enter');
       await page.waitForFunction(() => document.querySelectorAll('.wxc-fav-photo-card').length === 1);
       assert.equal(await blocks.count(), before, 'removing a favorite must leave the manuscript untouched');
       await cards.first().getByRole('button', {name:'插入收藏照片2',exact:true}).press('Space');
       await page.waitForFunction(count => document.querySelectorAll('.cve-block').length === count + 1, before);
       assert.match(await blocks.last().locator('img').getAttribute('src'), /2[.]jpg/);
+    },
+    async pagedLayoutFavorites(page) {
+      const file = { id: 86, revision: 1, name: '排版取材', draftKind: 'layout', doc: [] };
+      const snippet = id => ({ id, kind: 'snippet', refKey: 'snippet-' + id, payload: {
+        name: '样稿片段' + id, blocks: [{ kind: 'para', html: '样稿' + id }] } });
+      const reads = [];
+      let finishFirst, finishSecond;
+      await page.route('**/api/wechat-compositions', route => route.fulfill({json:{items:[file]}}));
+      await page.route('**/api/wechat-compositions/86', route => route.fulfill({json:file}));
+      await page.route('**/api/favorites?**', async route => {
+        const params = new URL(route.request().url()).searchParams, kind = params.get('kind');
+        reads.push(kind);
+        if (kind !== 'snippet') return route.fulfill({json:{favorites:[]}});
+        assert.equal(params.get('limit'), '8');
+        const cursor = params.get('cursor');
+        if (!cursor) {
+          await new Promise(resolve => { finishFirst = resolve; });
+          return route.fulfill({json:{favorites:[10,9,8,7,6,5,4,3].map(snippet), nextCursor:3, hasMore:true}});
+        }
+        assert.equal(cursor, '3');
+        await new Promise(resolve => { finishSecond = resolve; });
+        return route.fulfill({json:{favorites:[2,1].map(snippet), nextCursor:null, hasMore:false}});
+      });
+      await page.route('**/api/favorites/10', route => route.fulfill({json:{deleted:true,id:10}}));
+      await page.goto(base + '/function/wechat-composer');
+      await page.getByTitle('打开「排版取材」').click();
+      assert.deepEqual(reads, ['styleBlock,photo'], 'opening a draft does not load saved rich-text snippets');
+      const first = page.waitForRequest(req => new URL(req.url()).searchParams.get('kind') === 'snippet');
+      await page.getByRole('tab', {name:'收藏',exact:true}).click();
+      await first;
+      await page.getByText('正在读取排版收藏…', {exact:true}).waitFor();
+      assert.equal(await page.getByText('在样式库或画布中点 ★ 收藏').count(), 0);
+      finishFirst();
+      const more = page.getByRole('button', {name:'加载更多排版收藏'});
+      const second = page.waitForRequest(req => new URL(req.url()).searchParams.get('cursor') === '3');
+      await more.click();
+      await second;
+      const remove = page.getByRole('button', {name:'取消收藏：样稿片段10',exact:true});
+      await remove.click();
+      await remove.waitFor({state:'detached'});
+      finishSecond();
+      await page.getByRole('button', { name:'插入样稿片段1',exact:true }).waitFor();
+      assert.equal(await page.locator('.wxc-fav-snippet').count(), 9);
+      assert.equal(await remove.count(), 0);
+      assert.equal(await more.count(), 0);
     },
     async compositionTabWorkspace(page) {
       const ctx = page.context(), calls = [];
@@ -1510,11 +1569,12 @@ async function main() {
       await ctx.route('**/api/workspaces', r => r.fulfill({ json: { enabled: true, activeUnitId: Number(active),
         units: [1, 2].map(id => ({ id, name: '编辑组 ' + id, role: 'manager' })) } }));
       for (const endpoint of ['favorites', 'ai/news/recoverable-drafts', 'wechat-compositions**']) {
-        await ctx.route('**/api/' + endpoint, async route => {
+        await ctx.route('**/api/' + endpoint + (endpoint === 'favorites' ? '**' : ''), async route => {
           const req = route.request(), path = new URL(req.url()).pathname, method = req.method();
           const header = req.headers()['x-mamage-unit-id'], unit = header || active;
           calls.push({ unit: header, method, endpoint });
           const ok = json => route.fulfill({ json });
+          if (path === '/api/favorites') return ok({ favorites: [] });
           if (!path.startsWith('/api/wechat-compositions')) return ok({ items: [] });
           if (path.endsWith('/wechat-compositions')) {
             if (method === 'GET') return ok({ items: [...files.values()].filter(file => file.unit === unit) });
@@ -2638,6 +2698,7 @@ async function main() {
             : { enabled: true, activeUnitId: 1, units: [{ id: 1, name: 'Test Workspace', role: 'manager' }] };
           else if (['independentBrandLayout', 'templateCarousel'].includes(name)
             && ['/api/wechat-style/monitor-templates', '/api/wechat-style/blocks'].includes(p)) data = layoutLibrary;
+          else if (p === '/api/favorites') data = { favorites: [] };
           else if (name === 'draftRecovery' && p === '/api/wechat-compositions') data = { items: [
             { id: 401, name: '已保存的推文', draftKind: 'layout', updatedAt: '2026-11-24T11:01:00Z' },
           ] };

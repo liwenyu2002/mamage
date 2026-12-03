@@ -623,6 +623,14 @@ test('streaming exposes authorized photos before the total-count query starts', 
   assert.deepEqual(select.params.slice(-6, -2), [2, 7, 47, [11]], 'streaming retains organization, unit, ACL and identity');
 });
 
+test('an empty out-of-range page still reports the actual total; photos-only queries omit transcript reads', async () => {
+  reset({ mustTerms: ['校园展台'] }, { counts: [9] });
+  streamPhotos = [];
+  const result = await searchPhotos({ ...options, q: '校园展台', mediaType: 'image', page: 4, pageSize: 12, onProgress() {} });
+  assert.equal(result.total, 9);
+  assert.equal(result.hasMore, false);
+  assert.ok(queries.every(query => !query.sql.includes('FROM photo_video_semantics')));
+});
 test('cancelling after the first batch skips counting and further database work', async () => {
   reset({ people: ['甲老师'] }, { counts: [1] });
   const controller = new AbortController();

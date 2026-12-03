@@ -15,11 +15,11 @@ export default function usePhotoSearchResults(options) {
     const controller = new AbortController();
     active.current = controller;
     const initial = { ...idle, owner: options, list: previousPages, previousPages, related, page };
-    setResult({ ...initial, loading: true, phase: 'starting' });
+    setResult({ ...initial, hasMore: page > 1, loading: true, phase: 'starting' });
     const accept = (response, complete) => {
       if (controller.signal.aborted) return;
       const list = mergePhotoSearchPage(previousPages, response.list.map(normalizeSearchPhoto));
-      setResult({ ...initial, list, total: response.total ?? null, hasMore: Boolean(response.hasMore),
+      setResult({ ...initial, list, total: response.total ?? null, hasMore: complete ? Boolean(response.hasMore) : page > 1,
         search: response.search || null, phase: complete ? 'complete' : 'receiving', loading: !complete });
     };
     try {
