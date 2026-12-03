@@ -75,8 +75,57 @@ async function testDeletedVideoCleanup() {
   assert.equal(jobs.length, 1, 'shutdown must not accept another video processing task');
 }
 
+async function testExpiredVideoCleanup() {
+  const { createSharedStore } = require('../lib/shared_runtime_state');
+  const sessions = createSharedStore('video-upload-test', { enabled: false });
+  const registered = new Set(['/saved', '/saved-parts']), objects = new Set();
+  const multipart = new Set(['saved-parts', 'abandoned-parts']), queried = [];
+  let failDelete = true, failLookup = true;
+  for (const [key, props] of [
+    ['saved', {}], ['saved-parts', { storageUploadId: 'saved-id' }],
+    ['pending-db', {}], ['retry-storage', {}], ['abandoned', {}],
+    ['abandoned-parts', { storageUploadId: 'unused-id' }],
+    ['finished-parts', { storageUploadId: 'finished-id' }],
+    ['done', { status: 'done' }], ['active', { expiresAt: Date.now() + 60000 }],
+  ]) {
+    if (key !== 'abandoned-parts') objects.add(key);
+    await sessions.set(key, { id: key, status: 'uploading', originalKey: key, relPath: '/' + key, expiresAt: 1, ...props });
+  }
+  const context = {
+    sessions,
+    db: { async query(sql, [url]) {
+      assert.equal(sql, 'SELECT id FROM photos WHERE url = ? LIMIT 1');
+      queried.push(url);
+      if (url === '/pending-db' && failLookup) throw Error('database temporarily unavailable');
+      return [registered.has(url) ? [{ id: 42 }] : []];
+    } },
+    storage: {
+      async deleteObjects([key]) {
+        if (key === 'retry-storage' && failDelete) return { deleted: [], errors: [{ Key: key }], skipped: [] };
+        objects.delete(key); return { deleted: [key], errors: [], skipped: [] };
+      },
+      async abortMultipartUpload(key) {
+        if (!multipart.delete(key)) throw Object.assign(Error('upload already completed'), { name: 'NoSuchUpload' });
+        return {};
+      },
+    },
+  };
+  const { cleanupExpiredVideoUploads } = require('../lib/direct_video_cleanup');
+  await assert.rejects(cleanupExpiredVideoUploads(context), /2 个过期视频任务/);
+  assert.ok(objects.has('saved'), 'loss of a completion receipt cannot delete a registered video');
+  assert.deepEqual([...objects].sort(), ['active','done','pending-db','retry-storage','saved','saved-parts']);
+  assert.deepEqual([...multipart], ['saved-parts']);
+  assert.deepEqual((await sessions.entries()).map(([id]) => id).sort(), ['active','pending-db','retry-storage']);
+  assert.ok(!queried.includes('/done') && !queried.includes('/active'));
+  failDelete = failLookup = false;
+  await cleanupExpiredVideoUploads(context);
+  assert.deepEqual((await sessions.entries()).map(([id]) => id), ['active']);
+  assert.deepEqual([...objects].sort(), ['active','done','saved','saved-parts']);
+}
+
 (async () => {
   await testLateUploadCleanup();
   await testDeletedVideoCleanup();
-  console.log('PASS: late upload cleanup and deleted-video faststart cleanup');
+  await testExpiredVideoCleanup();
+  console.log('PASS: late upload, faststart and expired direct video cleanup');
 })().catch(error => { console.error(error); process.exitCode = 1; });

@@ -2,6 +2,7 @@
 const express = require('express');
 const { photoMediaFields } = require('../lib/photo_response_fields');
 const uploadDao = require('../lib/queries/upload');
+const { cleanupExpiredVideoUploads, discardVideoObject } = require('../lib/direct_video_cleanup');
 const { parseProjectPhotoIds, updateProjectPhotoIds } = require('../lib/queries/photos');
 const { normalizeOriginalFilename } = require('../lib/original_filename');
 const router = express.Router();
@@ -197,24 +198,6 @@ function resolveDirectVideoTransport(req) {
   return 'direct';
 }
 
-async function cleanupDirectVideoUploads() {
-  const now = Date.now();
-  for (const [id, session] of await directVideoUploads.entries()) {
-    if (!session || session.expiresAt > now) continue;
-    await directVideoUploads.withLock(id, async () => {
-      const current = await directVideoUploads.get(id);
-      if (!current || current.expiresAt > now) return;
-      // Completed sessions retain the response for idempotent retries, not cleanup rights.
-      const committed = await uploadDao.findCommittedPhotoByUrl(pool, current.relPath);
-      if (current.status !== 'done' && !committed.length) {
-        if (current.storageUploadId) await cosStorage.abortMultipartUpload(current.originalKey, current.storageUploadId).catch(() => null);
-        else await cosStorage.deleteObjects([current.originalKey]).catch(() => null);
-      }
-      await directVideoUploads.delete(id);
-    });
-  }
-}
-
 function getDirectVideoSessionTtlMs(fileSize) {
   const estimatedSeconds = Math.ceil(Number(fileSize || 0) / DIRECT_VIDEO_ESTIMATED_BYTES_PER_SECOND)
     + DIRECT_VIDEO_FINISHING_BUFFER_SECONDS;
@@ -236,7 +219,7 @@ function scheduleDirectVideoCleanup() {
   if (directVideoCleanupTimer) return;
   directVideoCleanupTimer = setTimeout(async () => {
     directVideoCleanupTimer = null;
-    try { await cleanupDirectVideoUploads(); } catch (error) { console.warn('[upload-cleanup]', error.message); }
+    try { await cleanupExpiredVideoUploads({ sessions: directVideoUploads, storage: cosStorage, db: pool }); } catch (error) { console.warn('[upload-cleanup]', error.message); }
     if (!backgroundStopping) scheduleDirectVideoCleanup();
   }, Math.min(5 * 60 * 1000, DIRECT_VIDEO_SESSION_TTL_MS));
   if (directVideoCleanupTimer && typeof directVideoCleanupTimer.unref === 'function') directVideoCleanupTimer.unref();
@@ -1959,16 +1942,22 @@ async function completeDirectVideo(req, res, connection) {
 }
 
 router.post('/video/direct/abort', requirePermission('upload.photo'), async (req, res) => {
-  return directVideoUploads.withLock(String(req.body?.sessionId || ''), async () => {
-  const session = await getDirectVideoSession(req, req.body && req.body.sessionId);
-  if (!session) return res.json({ ok: true });
-  if (session.status === 'done') return res.json({ ok: true, committed: true, photoId: session.response.id });
-  const committed = await uploadDao.findCommittedPhotoScoped(pool, { url: session.relPath, orgId: session.orgId });
-  if (committed) return res.json({ ok: true, committed: true, photoId: committed.id });
-  await directVideoUploads.delete(session.id);
-  if (session.storageUploadId) await cosStorage.abortMultipartUpload(session.originalKey, session.storageUploadId).catch(() => null);
-  else await cosStorage.deleteObjects([session.originalKey]).catch(() => null);
-  return res.json({ ok: true });
+  return directVideoUploads.withLock(String(req.body?.sessionId || ''), async connection => {
+    const session = await getDirectVideoSession(req, req.body?.sessionId);
+    if (!session || session.status === 'cancelled') return res.json({ ok: true });
+    if (session.status === 'done') return res.json({ ok: true, committed: true, photoId: session.response.id });
+    const committed = await uploadDao.findCommittedPhotoScoped(connection || pool, { url: session.relPath, orgId: session.orgId });
+    if (committed) return res.json({ ok: true, committed: true, photoId: committed.id });
+    session.status = 'cancelled';
+    await directVideoUploads.set(session.id, session);
+    if (!Object.values(session.partLeases || {}).some(expiry => expiry > Date.now())) {
+      try {
+        await discardVideoObject(cosStorage, session);
+        // A signed single-object POST can still finish after the browser cancels.
+        if (session.storageUploadId) await directVideoUploads.delete(session.id);
+      } catch (error) { console.warn('[upload-abort] cleanup deferred', error.name); }
+    }
+    return res.json({ ok: true });
   });
 });
 

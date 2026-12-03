@@ -12,11 +12,6 @@ async function findProjectUnitId(conn, projectId) {
   return rows && rows.length ? rows[0].unit_id : null;
 }
 
-async function findCommittedByUrl(db, { url, orgId = null }) {
-  const [rows] = await db.query('SELECT id FROM photos WHERE url = ? AND organization_id <=> ? LIMIT 1', [url, orgId]);
-  return rows && rows.length ? rows[0] : null;
-}
-
 async function findPhotographerName(db, userId) {
   const [rows] = await db.query('SELECT name FROM users WHERE id = ? LIMIT 1', [userId]);
   return rows && rows.length ? rows[0].name || null : null;
@@ -42,7 +37,7 @@ async function markVideoSemanticPending(db, photoId) {
 
 module.exports = {
   findProjectPhotoIdsForUpdate, findProjectUnitId,
-  findCommittedByUrl, findPhotographerName, findVideoAiStatus, findSemanticTaskStatus, markVideoSemanticPending,
+  findPhotographerName, findVideoAiStatus, findSemanticTaskStatus, markVideoSemanticPending,
 };
 
 // ---- 上传后处理（公共下载副本 / 视频封面与转码地址）----

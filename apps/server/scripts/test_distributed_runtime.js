@@ -128,6 +128,35 @@ async function main() {
     } finally { await pool.query('RENAME TABLE runtime_tasks_unavailable TO runtime_tasks'); }
     assert.equal((await call(b, 'POST', '/api/upload/video/direct/complete', { sessionId: pending.json.sessionId })).status, 200);
 
+    const { createSharedStore } = require('../lib/shared_runtime_state');
+    const sessions = createSharedStore('video-upload', { db: pool, enabled: true });
+    const saved = await sessions.get(pending.json.sessionId);
+    await sessions.set(saved.id, { ...saved, expiresAt: 1, status: 'uploading', response: null });
+    const cancel = await call(a, 'POST', '/api/upload/video/direct/init', {
+      projectId: project.insertId, fileName: 'late.mp4', fileSize: 10, mimeType: 'video/mp4', clientProtocol: 'http:',
+    });
+    assert.equal(cancel.status, 200);
+    const cancelledId = cancel.json.sessionId, lateKey = cancel.json.upload.formFields.key;
+    objects.set(lateKey, 10);
+    assert.equal((await call(b, 'POST', '/api/upload/video/direct/abort', { sessionId: cancelledId })).json.ok, true);
+    assert.ok(!objects.has(lateKey));
+    const cancelled = await sessions.get(cancelledId);
+    assert.equal(cancelled.status, 'cancelled');
+    objects.set(lateKey, 10); // Single-object request reached storage after the browser cancelled.
+    assert.equal((await call(a, 'POST', '/api/upload/video/direct/complete', { sessionId: cancelledId })).status, 404);
+    await sessions.set(cancelledId, { ...cancelled, expiresAt: 1 });
+    const { cleanupExpiredVideoUploads } = require('../lib/direct_video_cleanup');
+    await cleanupExpiredVideoUploads({ sessions, db: pool, storage: {
+      async deleteObjects(keys) {
+        for (const key of keys) objects.delete(key);
+        return { deleted: keys };
+      },
+    } });
+    assert.ok(objects.has(sourceKey), 'receipt loss after a real photo commit must preserve its video');
+    assert.ok(!objects.has(lateKey), 'late delivery after cancellation is cleaned on expiry');
+    assert.equal(await sessions.get(cancelledId), undefined);
+    assert.equal(await sessions.get(saved.id), undefined);
+
     const assetInit = await call(a, 'POST', '/api/video-projects/assets/direct/init', { fileName: 'editor.mp4', fileSize: 100, mimeType: 'video/mp4' });
     assert.equal(assetInit.status, 200, JSON.stringify(assetInit));
     await fetch(fixture, { method: 'POST', body: JSON.stringify({ op: 'put', key: assetInit.json.upload.formFields.key, bytes: 100 }) });
