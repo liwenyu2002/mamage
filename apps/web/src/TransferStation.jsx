@@ -408,10 +408,11 @@ export default function TransferStation({ stationSelectionRef, onInternalShare, 
         triggerRef.current?.focus({ preventScroll: true });
       }
     };
-    document.addEventListener('click', onDocClick);
+    // A nested dialog can close and reattach this listener during its own click.
+    document.addEventListener('click', onDocClick, true);
     document.addEventListener('keydown', onKeyDown);
     return () => {
-      document.removeEventListener('click', onDocClick);
+      document.removeEventListener('click', onDocClick, true);
       document.removeEventListener('keydown', onKeyDown);
     };
   }, [open, view, hideMenu, albumCopyPending]);

@@ -196,6 +196,7 @@ async function compare(browser, base, viewport) {
     await collect(page, base);
     assert.deepEqual(await storedIds(page), all.map(photo => photo.id));
     // Open the preview on a different page from the collection.
+    const readsBeforePreview = [...state.sourceReads];
     await page.goto(base);
     await openPreview(page);
     await rows(page).nth(191).waitFor({ state: 'attached' });
@@ -205,7 +206,10 @@ async function compare(browser, base, viewport) {
     const slot = await row.evaluate(node => Array.from(node.parentElement.children).indexOf(node) + 1);
     assert.equal(slot, 184);
     assert.ok(initial.targetBelowVisibleAreaPx > 10000);
-    if (!before) await row.getByText(targetFilename, { exact: true }).waitFor({ state: 'attached' });
+    if (!before) {
+      await row.getByText(targetFilename, { exact: true }).waitFor({ state: 'attached' });
+      assert.deepEqual(state.sourceReads, readsBeforePreview, 'New station entries carry their filename without reloading the source albums');
+    }
     await screenshot(page, 'start', viewport.width);
     if (before) {
       const firstSource = await rows(page).first().locator('span').last().innerText();
@@ -262,6 +266,14 @@ async function verifyFind(page, state, viewport, row, initial, slot, base) {
   assert.equal(located.horizontalOverflowPx, 0);
   await page.waitForFunction(id => document.querySelector(`.transfer-media-item img[src$="/${id}.jpg"]`)?.naturalWidth > 0, target.id);
   await screenshot(page, 'target', viewport.width);
+  await button(panel(page), '复制这张照片到相册').click();
+  const exactDialog = page.getByRole('dialog', { name: '复制到相册', exact: true });
+  await exactDialog.getByRole('radio', { name: /^终稿备选/ }).waitFor();
+  assert.deepEqual(state.attempts, [[target.id]], 'Only the single search result is offered to the transfer dialog');
+  await button(exactDialog, '取消').click();
+  assert.ok(await search.isVisible(), 'Cancelling the destination dialog keeps the station search open');
+  await scope(page, 0, 100);
+  assert.equal(await search.inputValue(), '  DSC_验证_0184.jpg  ');
 
   await button(panel(page), '清空全部勾选').click();
   await scope(page, 0, 0);
@@ -271,6 +283,7 @@ async function verifyFind(page, state, viewport, row, initial, slot, base) {
   await panel(page).getByText('找到 1 / 192 项', { exact: true }).waitFor();
   await rows(page).getByText('视频', { exact: true }).waitFor();
   assert.equal(await rows(page).getByRole('checkbox').count(), 0);
+  assert.equal(await button(panel(page), '复制这张照片到相册').count(), 0);
   await scope(page, 0, 1);
   await search.fill('没有这份文件');
   await panel(page).getByText('找到 0 / 192 项', { exact: true }).waitFor();
@@ -342,7 +355,7 @@ async function verifyFind(page, state, viewport, row, initial, slot, base) {
   assert.equal(await button(dialog, '移动').count(), 0);
   await button(dialog, '复制 1 张照片').click();
   await dialog.waitFor({ state: 'hidden' });
-  assert.deepEqual(state.attempts, [[target.id]]);
+  assert.deepEqual(state.attempts, [[target.id], [target.id]]);
   assert.deepEqual(state.writes, [{ mode: 'copy', photoIds: [target.id], targetProjectId: destination.id }]);
   assert.deepEqual(await storedIds(page), expectedBeforeCopy);
 

@@ -1,3 +1,5 @@
+.album-photo-transfer-receipt-idle { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+
 .album-photo-transfer-receipt {
   min-width: 0;
   padding: 10px 12px;

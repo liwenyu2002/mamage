@@ -4,17 +4,16 @@ import { ALBUM_TRANSFER_LIMIT } from '../../server/lib/editor_shared/albumTransf
 import PhotoTransferBatchSelect from './PhotoTransferBatchSelect';
 import { getToken } from './services/authService';
 import { getProjectById } from './services/projectService';
-import { getMediaKind, getMediaThumbnail, getPhotoId, parsePhotoId } from './utils/photoMedia';
+import { getMediaKind, getMediaThumbnail, getOriginalFilename, getPhotoId, parsePhotoId } from './utils/photoMedia';
 import { Button } from './ui';
 
 const mediaLabel = item => getMediaKind(item) === 'video' ? '视频' : '照片';
-const originalName = item => item.originalFilename || item.fileName;
-const storedName = item => originalName(item) || item.title || item.name || '';
+const storedName = item => getOriginalFilename(item) || item.title || item.name || '';
 const searchable = value => String(value ?? '').normalize('NFKC').toLowerCase();
 
-function useSourceFilenames(items) {
-  const projectKey = getToken() ? [...new Set(items
-    .filter(item => getPhotoId(item) && !originalName(item))
+function useSourceFilenames(items, filtering) {
+  const projectKey = filtering && getToken() ? [...new Set(items
+    .filter(item => getPhotoId(item) && !getOriginalFilename(item))
     .map(item => parsePhotoId(item.projectId || item.project_id))
     .filter(Boolean))].join(',') : '';
   const completed = React.useRef(new Map());
@@ -55,13 +54,13 @@ export default function TransferStationPreview({
   const [query, setQuery] = React.useState('');
   const searchRef = React.useRef(null);
   const listRef = React.useRef(null);
-  const { sources, pending } = useSourceFilenames(items);
   const terms = searchable(query).trim().split(/\s+/).filter(Boolean);
   const filtering = terms.length > 0;
+  const { sources, pending } = useSourceFilenames(items, filtering);
   const entries = items.map((item, index) => {
     const id = getPhotoId(item);
     const projectId = parsePhotoId(item.projectId || item.project_id);
-    const filename = originalName(item) || sources.get(projectId)?.get(id) || storedName(item);
+    const filename = getOriginalFilename(item) || sources.get(projectId)?.get(id) || storedName(item);
     return { item, index, id, filename, source: item.projectTitle || item.source || '' };
   });
   const results = filtering ? entries.filter(({ source, filename }) => {
@@ -72,6 +71,7 @@ export default function TransferStationPreview({
   const batchIds = copy?.batchIds ?? [];
   const resultIds = filtering ? new Set(results.map(result => result.id)) : null;
   const copyIds = resultIds ? batchIds.filter(id => resultIds.has(id)) : batchIds;
+  const singleResult = filtering && !copyIds.length && results.length === 1 && copy?.eligibleIds.has(results[0].id);
   const changeQuery = value => {
     setQuery(value);
     if (listRef.current) listRef.current.scrollTop = 0;
@@ -116,9 +116,9 @@ export default function TransferStationPreview({
           {batchIds.length ? '清空全部勾选' : `选择前 ${Math.min(ALBUM_TRANSFER_LIMIT, copy.eligibleIds.size)} 张`}
         </button>}
       </div>
-      <Button id={copy.buttonId} type="tertiary" size="small" disabled={!copyIds.length}
-        onClick={() => copy.onCopy(copyIds, filtering)} icon={<FolderInput size={15} />}>
-        {filtering ? `复制结果中勾选的 ${copyIds.length} 张到相册` : '复制到相册'}
+      <Button id={copy.buttonId} type="tertiary" size="small" disabled={!singleResult && !copyIds.length}
+        onClick={() => copy.onCopy(singleResult ? [results[0].id] : copyIds, filtering)} icon={<FolderInput size={15} />}>
+        {singleResult ? '复制这张照片到相册' : filtering ? `复制结果中勾选的 ${copyIds.length} 张到相册` : '复制到相册'}
       </Button>
     </div>}
 

@@ -59,7 +59,7 @@ export default function AlbumPhotoTransferReceipt({ receipt, placement, onDismis
     }
   }
 
-  return <section className={receipt ? `album-photo-transfer-receipt is-${placement}` : undefined}
+  return <section className={receipt ? `album-photo-transfer-receipt is-${placement}` : 'album-photo-transfer-receipt-idle'}
     aria-label={receipt ? '照片转存回执' : undefined} ref={regionRef} tabIndex={receipt ? -1 : undefined}
     data-glass={receipt ? 'readable' : undefined}>
     <div role="status" className={receipt ? 'album-photo-transfer-receipt__summary' : undefined}>

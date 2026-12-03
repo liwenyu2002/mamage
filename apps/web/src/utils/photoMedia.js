@@ -3,6 +3,11 @@ export { getMediaKind, isImageUrl, countMediaItems, mediaFileExtension, mediaDow
 import { parseRecordId as parsePhotoId } from './recordId';
 export { parsePhotoId };
 
+export function getOriginalFilename(item) {
+  const value = item?.originalFilename || item?.original_filename || item?.fileName;
+  return typeof value === 'string' ? value.trim() : '';
+}
+
 export function getMediaThumbnail(item, kind = getMediaKind(item)) {
   const candidate = item?.thumbUrl || item?.thumbSrc || '';
   if (kind === 'video') return candidate && candidate !== item.url && getMediaKind(candidate) !== 'video' ? candidate : null;

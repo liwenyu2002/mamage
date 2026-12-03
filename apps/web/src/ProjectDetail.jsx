@@ -14,7 +14,7 @@ import PhotoTagPreview from './PhotoTagPreview';
 import StagedMediaPreview from './StagedMediaPreview';
 import useUploadStaging, { acceptedUploadFiles, groupStagedFiles, stagedFilesBySection, uploadFileGroups, MOBILE_MEDIA_ACCEPT, DESKTOP_MEDIA_ACCEPT } from './useUploadStaging';
 import { mergeAlbumPhotoMetadata } from './utils/albumPhotoMetadata';
-import { getPhotoRecordId, getMediaKind as getMediaTypeFromItem, isImageUrl, mediaDownloadName, videoFileSource } from './utils/photoMedia';
+import { getPhotoRecordId, getOriginalFilename, getMediaKind as getMediaTypeFromItem, isImageUrl, mediaDownloadName, videoFileSource } from './utils/photoMedia';
 import { ViewerInfoButton, ViewerInfoHeading, ViewerOriginalButton } from './ui/ViewerControls';
 import { createPhotoFaceRead } from './services/photoFaceRead';
 import useAlbumSelection from './useAlbumSelection';
@@ -3540,6 +3540,7 @@ function ProjectDetailInner({
     const { description, tags } = getPhotoSemanticState(meta);
     return {
       id: id || url, url, thumbSrc: meta.thumbSrc || images[index] || url,
+      originalFilename: getOriginalFilename(meta), title: meta.title || '',
       description, tags, mediaType: getMediaTypeFromItem(meta),
       projectId: meta.projectId || meta.project_id || projectId || resolvedProject?.id || null,
       projectTitle: title, eventDate: meta.eventDate || resolvedProject?.eventDate || null,

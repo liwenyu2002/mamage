@@ -1,5 +1,5 @@
 import { getToken } from './sessionToken';
-import { getMediaKind, getPhotoId } from '../utils/photoMedia';
+import { getMediaKind, getOriginalFilename, getPhotoId } from '../utils/photoMedia';
 import { readPhotoTags } from '../utils/photoTags';
 import { extractFaceNames } from '../utils/photoPeople';
 // src/services/transferStore.js
@@ -151,6 +151,7 @@ function normalizeItem(photo) {
   const faceNames = extractFaceNames(photo);
   return {
     id, url, thumbSrc: photo.thumbSrc || photo.thumb || photo.thumbUrl || url,
+    originalFilename: getOriginalFilename(photo),
     description: photo.description ?? photo.caption ?? '', title: photo.title || '',
     altText: photo.altText ?? photo.alt,
     tags: readPhotoTags(photo.tags ?? photo.tagList),
