@@ -989,7 +989,11 @@ function collectRawPhotoEls(root) {
 export function listRawPhotos(html) {
   if (typeof DOMParser === 'undefined') return [];
   const doc = new DOMParser().parseFromString(String(html == null ? '' : html), 'text/html');
-  return collectRawPhotoEls(doc.body).map((el) => ({ kind: rawPhotoKind(el), url: rawPhotoUrlOf(el) }));
+  return collectRawPhotoEls(doc.body).map(el => {
+    const kind = rawPhotoKind(el);
+    const description = el.getAttribute('aria-label') ?? (kind === 'img' ? el.getAttribute('alt') : null);
+    return { kind, url: rawPhotoUrlOf(el), ...(description == null ? {} : { altText: description }) };
+  });
 }
 // Keep document order and missing image cards, so an exported pack keeps its numbering.
 export function listLayoutPhotos(doc) {
@@ -1000,15 +1004,44 @@ export function listLayoutPhotos(doc) {
   });
 }
 
-/** 把第 index 个（文档序，0 基）照片元素的图源换成 newUrl（img→src / image→href / bg→background-image url）。 */
-export function replaceRawPhotoSrc(html, index, newUrl) {
-  const input = String(html == null ? '' : html);
-  if (typeof DOMParser === 'undefined' || !Number.isInteger(index) || index < 0 || !newUrl) return input;
+// Keep the index aligned with the photo clicked in the imported document.
+function editRawPhoto(html, index, edit) {
+  const input = String(html ?? '');
+  if (typeof DOMParser === 'undefined' || !Number.isInteger(index) || index < 0) return input;
   const doc = new DOMParser().parseFromString(input, 'text/html');
-  const photos = collectRawPhotoEls(doc.body);
-  if (!photos[index]) return input;
-  setRawPhotoUrl(photos[index], String(newUrl));
+  const target = collectRawPhotoEls(doc.body)[index];
+  if (!target || edit(target) === false) return input;
   return doc.body.innerHTML;
+}
+
+function setRawPhotoDescription(el, text) {
+  const kind = rawPhotoKind(el);
+  if (kind === 'bg') return false;
+  if (kind === 'img') {
+    el.setAttribute('alt', text);
+    el.removeAttribute('aria-label');
+  } else {
+    if (text) el.setAttribute('aria-label', text);
+    else el.removeAttribute('aria-label');
+    if (!text) el.setAttribute('aria-hidden', 'true');
+  }
+  el.removeAttribute('aria-labelledby');
+  if (text) {
+    if (el.getAttribute('aria-hidden') === 'true') el.removeAttribute('aria-hidden');
+    if (['presentation','none'].includes(el.getAttribute('role'))) el.removeAttribute('role');
+  }
+}
+
+export function describeRawPhoto(html, index, text) {
+  return editRawPhoto(html, index, el => setRawPhotoDescription(el, text));
+}
+
+export function replaceRawPhotoSrc(html, index, newUrl, replacement) {
+  if (!newUrl) return String(html ?? '');
+  return editRawPhoto(html, index, el => {
+    if (replacement && rawPhotoUrlOf(el) !== newUrl) setRawPhotoDescription(el, replacement.altText || '');
+    setRawPhotoUrl(el, String(newUrl));
+  });
 }
 
 // 把从 Word/富文本编辑器粘贴的剪贴板内容切成「段落」数组（每段=转义后的纯文本）。解决用户诉求：

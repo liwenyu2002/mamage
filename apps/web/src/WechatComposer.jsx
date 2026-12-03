@@ -628,7 +628,7 @@ function WechatComposer({ currentUser, workspaceId, initialArticle = null, activ
       Toast.success('已设置封面');
     } else if (pickerTarget && typeof pickerTarget === 'object') {
       const { uid, imgIndex } = pickerTarget;
-      const next = doc.map((b) => (b.uid === uid ? { ...b, html: replaceRawPhotoSrc(b.html || '', imgIndex, url) } : b));
+      const next = doc.map((b) => (b.uid === uid ? { ...b, html: replaceRawPhotoSrc(b.html || '', imgIndex, url, source) } : b));
       applyDocChange(next);
       Toast.success('已替换图片');
     } else if (pickerTarget) {

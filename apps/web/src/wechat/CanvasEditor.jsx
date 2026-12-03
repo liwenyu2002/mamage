@@ -10,7 +10,7 @@ import { Modal } from '../ui';
 import { applyBlock, escapeHtml, BUILTIN_BLOCKS_BY_ID, DEFAULT_BLOCK_IDS, paragraphTypography, WECHAT_THEMES, sectionParts } from './themes.js';
 import {
   makeUid, sanitizeParaHtml, sanitizeRawHtml,
-  splitRawHtml, applyRawImgStyle, isRawPhotoEl, listRawPhotos, splitPastedToParagraphs,
+  splitRawHtml, applyRawImgStyle, describeRawPhoto, isRawPhotoEl, listRawPhotos, splitPastedToParagraphs,
   spacingToStyleObject, setElBoxStyle, readElBoxFromEl, applyElBoxToEl } from
 './docModel.js';
 import NumInput from './NumInput.jsx';
@@ -527,7 +527,11 @@ function BlockToolbar({
   const isImageCard = block.kind === 'styled' && block.type === 'imageCard';
   const showRawImg = block.kind === 'raw' && activeRawImgIndex != null;
   const imgStyle = block.imgStyle || {};
-  const rawPhotoCount = React.useMemo(() => block.kind === 'raw' ? listRawPhotos(block.html || '').length : 0, [block.kind, block.html]);
+  const rawPhotos = React.useMemo(() => block.kind === 'raw' ? listRawPhotos(block.html || '') : [], [block.kind, block.html]);
+  const htmlImgIndex = showRawImg ? rawPhotos.slice(0, activeRawImgIndex).filter(photo => photo.kind === 'img').length : null;
+  const editDescription = <button type="button" className="cve-toolbar-btn" onClick={() => setDescription({
+    index: showRawImg ? activeRawImgIndex : null, text: (showRawImg ? rawPhotos[activeRawImgIndex]?.altText : block.altText) || '',
+  })}>替代文本</button>;
   // anchorTop 非 null=跟随光标/选区/图片的浮动模式（top 由内联样式给,transform 决定锚点上/下方）；
   // null=默认钉块顶
   const anchored = anchorTop != null;
@@ -567,9 +571,9 @@ function BlockToolbar({
       onClick={(e) => e.stopPropagation()}>
       
           {description !== null && <Modal visible title="图片替代文本" width={440}
-            onCancel={() => setDescription(null)} okText="保存" onOk={() => { onDescription(description.trim()); setDescription(null); }}>
+            onCancel={() => setDescription(null)} okText="保存" onOk={() => { onDescription(description.text.trim(), description.index); setDescription(null); }}>
             <label className="cve-description-field">供屏幕阅读器朗读的画面说明
-              <textarea rows={3} value={description} onChange={event => setDescription(event.target.value)} autoFocus />
+              <textarea rows={3} value={description.text} onChange={event => setDescription({...description, text:event.target.value})} autoFocus />
             </label>
           </Modal>}
       <div className="cve-toolbar-row">
@@ -583,8 +587,8 @@ function BlockToolbar({
         {block.kind === 'raw' &&
         <button type="button" className="cve-toolbar-btn" onClick={onSplitRaw} title="把容器拆成独立元素" aria-label="拆分容器">拆分</button>
         }
-        {block.kind === 'raw' && rawPhotoCount > 0 &&
-        <button type="button" className="cve-toolbar-btn" onClick={onManageImages} title="按 SVG 列出块内所有图，逐张替换/编辑（叠层图点不准时用）" aria-label="图片列表">🖼 图片{rawPhotoCount}</button>
+        {block.kind === 'raw' && rawPhotos.length > 0 &&
+        <button type="button" className="cve-toolbar-btn" onClick={onManageImages} title="按 SVG 列出块内所有图，逐张替换/编辑（叠层图点不准时用）" aria-label="图片列表">🖼 图片{rawPhotos.length}</button>
         }
         {canChangeAccent &&
         <div className="cve-toolbar-swatch-wrap">
@@ -720,7 +724,7 @@ function BlockToolbar({
         <button key={String(a.v)} type="button" className={`cve-toolbar-btn${(imgStyle.aspect || null) === a.v ? ' is-on' : ''}`} onClick={() => onImgStyle({ ...imgStyle, aspect: a.v })}>{a.label}</button>
         )}
           <span className="cve-toolbar-sep" />
-          <button type="button" className="cve-toolbar-btn" onClick={() => setDescription(block.altText || '')}>替代文本</button>
+          {editDescription}
 
           <button type="button" className="cve-toolbar-btn" onClick={() => onImgEdit(null)} title="裁切/旋转/滤镜">编辑</button>
           <button type="button" className="cve-toolbar-btn" onClick={() => onImgReplace(null)} title="从中转站/相册换图">换图</button>
@@ -728,18 +732,19 @@ function BlockToolbar({
       }
 
       {showRawImg &&
-      <div className="cve-toolbar-row cve-toolbar-row--ctx" onPointerDown={toolbarRowGuard}>
+      <div className="cve-toolbar-row cve-toolbar-row--ctx" onPointerDown={event => event.stopPropagation()}>
           <span className="cve-toolbar-label">{activeRawImgKind === 'bg' ? '背景图' : activeRawImgKind === 'image' ? '矢量图' : '图片'}</span>
           {/* 宽度/圆角只对 <img> 生效（改标签内联 style）；svg <image>/背景图只给换图+编辑 */}
           {activeRawImgKind === 'img' && IMG_WIDTH_CHOICES.map((w) =>
-        <button key={w} type="button" className="cve-toolbar-btn" onClick={() => onRawImgStyle({ widthPct: w })}>{w}%</button>
+        <button key={w} type="button" className="cve-toolbar-btn" onClick={() => onRawImgStyle(htmlImgIndex, { widthPct: w })}>{w}%</button>
         )}
           {activeRawImgKind === 'img' && <span className="cve-toolbar-sep" />}
           {activeRawImgKind === 'img' && IMG_RADIUS_CHOICES.map((r) =>
-        <button key={r.v} type="button" className="cve-toolbar-btn" onClick={() => onRawImgStyle({ radius: r.v })}>{r.label}</button>
+        <button key={r.v} type="button" className="cve-toolbar-btn" onClick={() => onRawImgStyle(htmlImgIndex, { radius: r.v })}>{r.label}</button>
         )}
           {activeRawImgKind === 'img' && <span className="cve-toolbar-sep" />}
           <button type="button" className="cve-toolbar-btn" onClick={() => onImgEdit(activeRawImgIndex)} title="裁切/旋转/滤镜">编辑</button>
+          {activeRawImgKind !== 'bg' && editDescription}
           <button type="button" className="cve-toolbar-btn" onClick={() => onImgReplace(activeRawImgIndex)} title="替换这张图（从中转站/相册）">换图</button>
         </div>
       }
@@ -1549,7 +1554,8 @@ function CanvasEditor({
                 onRawCommit={(html) => updateBlock(block.uid, { html: sanitizeRawHtml(html) })}
                 onSelectRawImg={(imgIndex, kind) => setActiveRawImg(imgIndex == null ? null : { uid: block.uid, imgIndex, kind: kind === 'img' ? 'img' : kind === 'image' ? 'image' : 'bg' })}
                 onSplitRaw={() => splitRaw(block.uid)}
-                onDescription={altText => updateBlock(block.uid, { altText })}
+                onDescription={(altText, rawIndex) => updateBlock(block.uid, rawIndex == null ? { altText }
+                  : { html: describeRawPhoto(block.html, rawIndex, altText) })}
                 onImgStyle={(imgStyle) => setImgStyle(block.uid, imgStyle)}
                 onImageColumns={(columns) => {
                   if (block.galleryStyle && block.galleryTemplate && (block.galleryColumns || 1) !== columns) {
@@ -1561,7 +1567,7 @@ function CanvasEditor({
                   const next = splitGallery(list, block.uid);
                   if (next !== list) {onChange(next);onNotify?.('success', '已拆分为独立图片');}
                 }}
-                onRawImgStyle={(styleObj) => setRawImgStyle(block.uid, activeRawImg ? activeRawImg.imgIndex : 0, styleObj)}
+                onRawImgStyle={(imgIndex, styleObj) => setRawImgStyle(block.uid, imgIndex, styleObj)}
                 onImgReplace={(imgIndex) => onRequestImagePick(block.uid, imgIndex == null ? undefined : imgIndex)}
                 onImgEdit={(imgIndex) => onRequestImageEdit(block.uid, imgIndex == null ? undefined : imgIndex)}
                 onManageImages={() => onManageImages(block.uid)}

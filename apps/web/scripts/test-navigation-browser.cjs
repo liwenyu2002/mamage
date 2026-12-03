@@ -2905,6 +2905,58 @@ async function main() {
       assert.equal(copy.svg, 0);
       assert.equal(copy.credits, true);
     },
+    async importedPictureEditing(page) {
+      await page.addInitScript(() => {
+        const styled = { title:'接力赛图集',themeKey:'minimal',meta:{},doc:[{uid:'mixed-pictures',kind:'raw',
+          html:'<section><span style="background-image:url(/api/image/test.jpg?bg)">接力赛</span><svg width="40" height="40"><image href="/api/image/test.jpg?svg" width="40" height="40"></image></svg><img src="/api/image/test.jpg?baton" alt="交接棒" style="width:55%"><img src="/api/image/test.jpg?finish" alt="终点线" style="width:45%"><p>比赛当天下午。</p></section>'}] };
+        localStorage.setItem('mamage.wechat.workflow.v1:7:1',JSON.stringify({mode:'ai',stage:'styled',styled}));
+        localStorage.setItem('photo-transfer-selection:7',JSON.stringify([
+          { id:801, url:'/api/image/test.jpg?podium', description:'颁奖台' },
+        ]));
+      });
+      await page.goto(base + '/function/wechat-composer');
+      const raw = page.locator('[data-cve-uid="mixed-pictures"] .cve-raw-host');
+      const baton = raw.locator('img').first();
+      const svgPhoto = raw.locator('svg image');
+      await svgPhoto.click();
+      await page.getByRole('button',{name:'替代文本',exact:true}).click();
+      const description = page.getByRole('dialog',{name:'图片替代文本'});
+      await description.getByRole('textbox').fill('跑道示意图');
+      await description.getByRole('button',{name:'保存',exact:true}).click();
+      assert.equal(await svgPhoto.getAttribute('aria-label'),'跑道示意图');
+      await baton.click();
+      await page.getByRole('button',{name:'75%',exact:true}).click();
+      assert.equal(await baton.evaluate(el => el.style.width),'75%', 'width applies to the selected photo after a background and SVG');
+      assert.equal(await raw.locator('img').last().evaluate(el => el.style.width),'45%');
+      await baton.click();
+      await page.getByRole('button',{name:'替代文本',exact:true}).click();
+      const dialog = page.getByRole('dialog',{name:'图片替代文本'});
+      const field = dialog.getByRole('textbox');
+      assert.equal(await field.inputValue(),'交接棒');
+      await field.fill('红衣选手将接力棒递给队友');
+      await dialog.getByRole('button',{name:'保存',exact:true}).click();
+      assert.equal(await baton.getAttribute('alt'),'红衣选手将接力棒递给队友');
+      await page.evaluate(() => {
+        navigator.clipboard.write = async items => { window.fixtureArticle = await (await items[0].getType('text/html')).text(); };
+      });
+      await page.getByRole('button',{name:'复制到公众号',exact:true}).click();
+      await page.waitForFunction(() => window.fixtureArticle);
+      const published = await page.evaluate(() => {
+        const doc=new DOMParser().parseFromString(window.fixtureArticle,'text/html');
+        return { labels:[...doc.querySelectorAll('img')].map(img=>img.getAttribute('alt')),text:doc.body.textContent };
+      });
+      assert.ok(published.labels.includes('红衣选手将接力棒递给队友'));
+      assert.ok(published.labels.includes('终点线'));
+      assert.ok(published.text.includes('比赛当天下午。'));
+      await raw.locator('img').last().click();
+      await page.getByRole('button',{name:'换图',exact:true}).click();
+      const picker = page.getByRole('dialog',{name:'选择照片（替换当前图片）'});
+      await picker.getByRole('tab',{name:'中转站'}).click();
+      await picker.getByRole('button',{name:'颁奖台',exact:true}).click();
+      assert.match(await raw.locator('img').last().getAttribute('src'),/podium/);
+      assert.equal(await raw.locator('img').last().getAttribute('alt'),'');
+      assert.equal(await baton.getAttribute('alt'),'红衣选手将接力棒递给队友');
+    },
     async composerToolRail(page) {
       await page.goto(base + '/function/wechat-composer');
       const rail = page.getByRole('complementary', { name: '排版工具栏', exact: true });
