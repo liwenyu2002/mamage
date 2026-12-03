@@ -1637,6 +1637,7 @@ router.get('/:id', requirePermission('photos.view'), async (req, res) => {
     try { await requirePhotoAccess(req, id, 'metadata'); canEdit = true; }
     catch (error) { if (!(error instanceof WorkspaceAccessError)) throw error; }
 
+    const playbackUrl = resolveUrl(p.playbackUrl);
     const response = {
       id: p.id,
       canEdit,
@@ -1648,8 +1649,8 @@ router.get('/:id', requirePermission('photos.view'), async (req, res) => {
       url: resolveUrl(p.url),
       thumbUrl: resolveUrl(p.thumbUrl),
       publicDownloadUrl: resolveUrl(p.publicDownloadUrl),
-      playbackUrl: resolveUrl(p.playbackUrl),
-      playback_url: resolveUrl(p.playbackUrl),
+      playbackUrl,
+      playback_url: playbackUrl,
       title: p.title,
       originalFilename: p.originalFilename || null,
       description: p.description || null,

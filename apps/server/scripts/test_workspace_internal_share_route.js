@@ -87,6 +87,34 @@ async function checkAlbumWriteReceipts(origin, token, orgId) {
     assert.deepEqual(edited.timelineSections, album.timelineSections);
     assert.deepEqual(edited.tags, album.tags);
 
+    // Gallery order is chronological. Cover ranking uses the newest eligible photograph.
+    for (const [file, playback, date] of [
+      ['first.jpg', null, '2020-01-01'], ['second.jpg', null, '2020-01-02'],
+      ['recording.MOV', null, '2020-01-03'], ['video-poster.jpg', '/uploads/proxy.mp4', '2020-01-04'],
+    ]) {
+      await pool.query(`INSERT INTO photos (uuid, project_id, organization_id, unit_id, photographer_id, url, thumb_url, tags, playback_url, created_at)
+        SELECT UUID(),id,organization_id,unit_id,admin_id,?,?,JSON_ARRAY('合影','推荐'),?,? FROM projects WHERE id=?`,
+        ['/uploads/' + file, '/uploads/thumb-' + file + '.webp', playback, date, album.id]);
+    }
+    const get = async suffix => {
+      const response = await fetch(origin + '/api/projects' + suffix, {headers});
+      assert.equal(response.status, 200);
+      return response.json();
+    };
+    const detail = await get('/' + album.id);
+    const list = await get('/list?keyword=' + encodeURIComponent(rename));
+    const preview = list.list.find(row => row.id === album.id);
+    const receipt = await (await post('/' + album.id + '/update', {projectName:rename})).json();
+    for (const [entry, cover] of [['detail', detail.coverFullUrl], ['list', preview.coverUrl], ['edit', receipt.coverFullUrl]]) {
+      assert.equal(new URL(cover).pathname, '/api/image/uploads/second.jpg', entry + ' must choose the latest recommended group photograph');
+    }
+    assert.deepEqual(detail.photos.map(row => new URL(row.url).pathname.split('/').at(-1)), ['first.jpg','second.jpg','recording.MOV','video-poster.jpg']);
+    assert.equal(detail.coverFullUrl, detail.photos[1].url);
+    for (const row of detail.photos) {
+      assert.equal(row.url, row.fullUrl);
+      assert.equal(row.thumbUrl, row.fullThumbUrl);
+      assert.equal(row.playbackUrl, row.playback_url);
+    }
     const tooMany = Array.from({length:51}, (_, i) => ({name:'环节 ' + (i + 1)}));
     assert.equal((await post('', {...payload, timelineSections:tooMany})).status, 400);
     assert.equal((await post('/' + album.id + '/update', {projectName:rename, timelineSections:tooMany})).status, 400);
@@ -143,6 +171,7 @@ async function checkAlbumWriteReceipts(origin, token, orgId) {
     dao.findProjectSummary = readSummary;
     const names = [albumName, rename, albumName + ' concurrent'];
     await pool.query('DELETE FROM external_import_jobs WHERE project_id IN (SELECT id FROM projects WHERE organization_id = ? AND name IN (?))', [orgId, names]);
+    await pool.query('DELETE FROM photos WHERE project_id IN (SELECT id FROM projects WHERE organization_id = ? AND name IN (?))', [orgId, names]);
     await pool.query('DELETE FROM projects WHERE organization_id = ? AND name IN (?)', [orgId, names]);
   }
 }

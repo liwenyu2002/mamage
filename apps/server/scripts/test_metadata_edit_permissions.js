@@ -62,7 +62,7 @@ function fixture({role='editor',collegeAdmin=false,shared=false,readShare=false,
   const albums=express.Router(),albumSource=fs.readFileSync(require.resolve('../routes/projects'),'utf8');
   const albumGlobals={...globals,router:albums,parseMeta:value=>value||{},parseTags:value=>value||[],normalizeTagsInput:value=>value,
     photoOwnerFilter:require('../lib/access_policy').photoOwnerFilter,
-    getTimelineConfigFromBody:()=>null,attachTimelineToProject:async project=>project,chooseCoverFromPhotos:()=>({}),mediaUrl:(_req,value)=>value};
+    getTimelineConfigFromBody:()=>null,attachTimelineToProject:async project=>project,fetchProjectPreviewPhotos:async()=>[],chooseCoverFromPhotos:()=>null,mediaUrl:(_req,value)=>value};
   vm.runInNewContext(albumSource.slice(albumSource.indexOf('async function readProjectWriteReceipt('),albumSource.indexOf('async function replaceTimelineSections(')),albumGlobals);
   vm.runInNewContext(albumSource.slice(albumSource.indexOf("router.param('id'"),albumSource.indexOf('// 小工具：安全解析 meta JSON')),albumGlobals);
   vm.runInNewContext(albumSource.slice(albumSource.indexOf("router.post('/:id/update'"),albumSource.indexOf('// 时间线环节单条 CRUD')),albumGlobals);

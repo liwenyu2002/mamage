@@ -190,15 +190,6 @@ async function findProjectSummary(db, projectId) {
 
 module.exports.findProjectSummary = findProjectSummary;
 
-/** 相册内照片（带 owner 过滤，封面计算用） */
-async function listProjectPhotosForCoverScoped(db, { projectId, owner }) {
-  const [photos] = await db.query(
-    `SELECT id, project_id AS projectId, url, thumb_url AS thumbUrl, tags, type, created_at
-       FROM photos WHERE project_id = ?${owner.sql} ORDER BY created_at DESC, id DESC`,
-    [projectId, ...owner.params]);
-  return photos || [];
-}
-
 /** 清理指向已删环节的照片归属 */
 async function clearOrphanSectionAssignments(conn, projectId) {
   await conn.query(
@@ -210,7 +201,6 @@ async function clearOrphanSectionAssignments(conn, projectId) {
     [projectId, projectId]);
 }
 
-module.exports.listProjectPhotosForCoverScoped = listProjectPhotosForCoverScoped;
 module.exports.clearOrphanSectionAssignments = clearOrphanSectionAssignments;
 
 /** 通用执行：动态 SQL 由路由拼接，dao 只负责执行 */

@@ -6,10 +6,10 @@ const { readPhotoTags } = require('../photo_tags');
 const { parseRecordId } = require('../record_id');
 
 // Some older uploads have only a playback URL or the original video's extension.
-const VIDEO_MEDIA_SQL = `(p.type = 'video' OR p.type LIKE 'video/%' OR p.type LIKE 'video-%' OR (NULLIF(TRIM(p.playback_url), '') IS NOT NULL
+const VIDEO_MEDIA_SQL = `(COALESCE(p.type, '') = 'video' OR COALESCE(p.type, '') LIKE 'video/%' OR COALESCE(p.type, '') LIKE 'video-%' OR (NULLIF(TRIM(p.playback_url), '') IS NOT NULL
     AND TRIM(p.playback_url) NOT LIKE 'data:image/%'
     AND LOWER(SUBSTRING_INDEX(SUBSTRING_INDEX(TRIM(p.playback_url), '?', 1), '#', 1)) NOT REGEXP '${IMAGE_EXTENSION_PATTERN}')
-  OR LOWER(SUBSTRING_INDEX(SUBSTRING_INDEX(p.url, '?', 1), '#', 1)) REGEXP '${VIDEO_EXTENSION_PATTERN}')`;
+  OR LOWER(SUBSTRING_INDEX(SUBSTRING_INDEX(COALESCE(p.url, ''), '?', 1), '#', 1)) REGEXP '${VIDEO_EXTENSION_PATTERN}')`;
 
 
 function mediaTypeWhere(mediaType) {

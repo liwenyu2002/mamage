@@ -3,6 +3,8 @@ const { readPhotoTags: parseTags, exactPhotoTag } = require('../lib/photo_tags')
 const { getScopedOrgIdFromReq } = require('../lib/gallery_scope');
 // routes/projects.js
 const projectsDao = require('../lib/queries/projects');
+const { mediaTypeWhere } = require('../lib/queries/photos');
+const { getMediaKind } = require('../lib/editor_shared/mediaKind.mjs');
 const express = require('express');
 const { attachVideoProcessingState } = require('../lib/video_processing_state');
 const router = express.Router();
@@ -66,23 +68,20 @@ function parsePhotoAdjustments(adjustments, id) {
 }
 
 // 选择封面：优先选同时包含标签 '合影' 和 '推荐' 的最新照片，次优包含 '合影'，次优包含 '推荐'，否则取最新一张
-function chooseCoverFromPhotos(photoRows) {
-  let preferBoth, preferHe, preferTui, first;
-  for (const p of photoRows || []) {
-    if (String(p.type || p.mediaType || '').toLowerCase() === 'video') continue;
-    if (!first) first = p;
-    const tags = parseTags(p.tags);
-    const hasHe = tags.includes('合影');
-    const hasTui = tags.includes('推荐');
-    if (hasHe && hasTui && !preferBoth) preferBoth = p;
-    if (hasHe && !preferHe) preferHe = p;
-    if (hasTui && !preferTui) preferTui = p;
-    // 一旦同时命中则可以停止（因为按时间降序遍历，首个满足即为最新）
-    if (preferBoth) break;
+function chooseCoverFromPhotos(rows, oldestFirst = false) {
+  let chosen = null, best = -1;
+  for (let i = 0; i < rows.length; i++) {
+    const photo = rows[oldestFirst ? rows.length - 1 - i : i];
+    if (getMediaKind(photo) === 'video') continue;
+    const tags = parseTags(photo.tags);
+    const rank = (tags.includes('合影') ? 2 : 0) + (tags.includes('推荐') ? 1 : 0);
+    if (rank > best) {
+      chosen = photo;
+      best = rank;
+      if (rank === 3) break;
+    }
   }
-
-  const chosen = preferBoth || preferHe || preferTui || first;
-  return { id: chosen?.id ?? null, url: chosen?.url || null, thumbUrl: chosen?.thumbUrl || null };
+  return chosen;
 }
 
 function mediaUrl(req, path, photoId) {
@@ -96,8 +95,8 @@ async function fetchProjectPreviewPhotos(projectIds, orgId, workspace, latestLim
   if (!ids.length) return [];
 
   const safeLatestLimit = Math.max(1, Math.min(12, Number(latestLimit) || 6));
-  const group = exactPhotoTag('ph', '合影');
-  const pick = exactPhotoTag('ph', '推荐');
+  const group = exactPhotoTag('p', '合影');
+  const pick = exactPhotoTag('p', '推荐');
   let sql = `
     SELECT
       ranked.id,
@@ -109,37 +108,37 @@ async function fetchProjectPreviewPhotos(projectIds, orgId, workspace, latestLim
       ranked.created_at AS created_at
     FROM (
       SELECT
-        ph.id,
-        ph.project_id AS projectId,
-        ph.url,
-        ph.thumb_url AS thumbUrl,
-        ph.tags,
-        ph.type,
-        ph.created_at,
+        p.id,
+        p.project_id AS projectId,
+        p.url,
+        p.thumb_url AS thumbUrl,
+        p.tags,
+        p.type,
+        p.created_at,
         ROW_NUMBER() OVER (
-          PARTITION BY ph.project_id
-          ORDER BY ph.created_at DESC, ph.id DESC
+          PARTITION BY p.project_id
+          ORDER BY p.created_at DESC, p.id DESC
         ) AS latestRank,
         ROW_NUMBER() OVER (
-          PARTITION BY ph.project_id
+          PARTITION BY p.project_id
           ORDER BY
             (${group.sql}) DESC,
             (${pick.sql}) DESC,
-            ph.created_at DESC,
-            ph.id DESC
+            p.created_at DESC,
+            p.id DESC
         ) AS coverRank
-      FROM photos ph
-      WHERE ph.project_id IN (?)
-        AND (ph.type IS NULL OR ph.type <> 'video')
+      FROM photos p
+      WHERE p.project_id IN (?)
+        AND ${mediaTypeWhere('image')}
   `;
   const params = [...group.params, ...pick.params, ids];
   if (orgId === null) {
-    sql += ' AND ph.organization_id IS NULL';
+    sql += ' AND p.organization_id IS NULL';
   } else {
-    sql += ' AND ph.organization_id = ?';
+    sql += ' AND p.organization_id = ?';
     params.push(orgId);
   }
-  const owner = photoOwnerFilter(workspace, 'ph');
+  const owner = photoOwnerFilter(workspace, 'p');
   sql += owner.sql;
   params.push(...owner.params);
   sql += `
@@ -156,7 +155,7 @@ async function fetchProjectPreviewPhotos(projectIds, orgId, workspace, latestLim
     // Older MySQL variants may not support window functions. Keep a safe fallback
     // so deployments do not break, while MySQL 8+ gets bounded per-project reads.
     console.warn('[projects] preview window query fallback:', err && err.message ? err.message : err);
-    let fallbackSql = `SELECT id, project_id AS projectId, url, thumb_url AS thumbUrl, tags, type, created_at FROM photos WHERE project_id IN (?) AND (type IS NULL OR type <> 'video')`;
+    let fallbackSql = `SELECT id, project_id AS projectId, url, thumb_url AS thumbUrl, tags, type, created_at FROM photos p WHERE project_id IN (?) AND ${mediaTypeWhere('image')}`;
     const fallbackParams = [ids];
     if (orgId === null) {
       fallbackSql += ' AND organization_id IS NULL';
@@ -178,8 +177,8 @@ async function attachProjectCovers(list, req, orgId, workspace, includePreviews 
   for (const project of list) {
     const rows = byProject[project.id] || [];
     const cover = chooseCoverFromPhotos(rows);
-    project.coverUrl = mediaUrl(req, cover.url, cover.id);
-    project.coverThumbUrl = mediaUrl(req, cover.thumbUrl, cover.id);
+    project.coverUrl = mediaUrl(req, cover?.url, cover?.id);
+    project.coverThumbUrl = mediaUrl(req, cover?.thumbUrl, cover?.id);
     if (includePreviews) {
       project.previewImages = rows.slice(0, 6).map(photo => {
         const thumbUrl = mediaUrl(req, photo.thumbUrl, photo.id);
@@ -787,20 +786,17 @@ router.get('/:id', async (req, res) => {
       }
     }
 
-    project.photos = photoRows.map((p) => ({
-      ...p,
-      tags: parseTags(p.tags, null),
-      url: mediaUrl(req, p.url, p.id),
-      thumbUrl: mediaUrl(req, p.thumbUrl, p.id),
-      publicDownloadUrl: mediaUrl(req, p.publicDownloadUrl, p.id),
-      playbackUrl: mediaUrl(req, p.playbackUrl, p.id),
-      playback_url: mediaUrl(req, p.playbackUrl, p.id),
-      fullUrl: mediaUrl(req, p.url, p.id),
-      fullThumbUrl: mediaUrl(req, p.thumbUrl, p.id),
-      description: p.description || null,
-      adjustments: parsePhotoAdjustments(p.adjustments, p.id),
-      editRevision: require('../lib/photo_tone/artifacts.cjs').editRevision(p)
-    }));
+    project.photos = photoRows.map(p => {
+      const url = mediaUrl(req, p.url, p.id);
+      const thumbUrl = mediaUrl(req, p.thumbUrl, p.id);
+      const playbackUrl = mediaUrl(req, p.playbackUrl, p.id);
+      return { ...p,
+        tags: parseTags(p.tags, null), url, fullUrl:url, thumbUrl, fullThumbUrl:thumbUrl,
+        publicDownloadUrl: mediaUrl(req, p.publicDownloadUrl, p.id), playbackUrl, playback_url:playbackUrl,
+        description: p.description || null, adjustments: parsePhotoAdjustments(p.adjustments, p.id),
+        editRevision: require('../lib/photo_tone/artifacts.cjs').editRevision(p),
+      };
+    });
 
     project.photos = await attachVideoProcessingState(project.photos, { db: pool });
     const accessProject = workspace.userId && workspace.orgId === orgId
@@ -865,15 +861,9 @@ router.get('/:id', async (req, res) => {
       }
     }
 
-    // 根据照片列表选封面：优先 '合影' 且 被 AI 推荐('推荐') 的最新照片
-    try {
-      const cover = chooseCoverFromPhotos(photoRows);
-      project.coverFullUrl = mediaUrl(req, cover.url, cover.id);
-      project.coverFullThumbUrl = mediaUrl(req, cover.thumbUrl, cover.id);
-    } catch (e) {
-      project.coverFullUrl = null;
-      project.coverFullThumbUrl = null;
-    }
+    const cover = chooseCoverFromPhotos(project.photos, true);
+    project.coverFullUrl = cover?.url || null;
+    project.coverFullThumbUrl = cover?.thumbUrl || null;
 
     res.json(project);
   } catch (err) {
@@ -1062,12 +1052,11 @@ router.post('/:id/update', requirePermission('projects.update'), async (req, res
       conn.release();
     }
 
-    const owner = photoOwnerFilter(workspace);
     try {
-      const photos = await projectsDao.listProjectPhotosForCoverScoped(pool, { projectId: id, owner });
+      const photos = await fetchProjectPreviewPhotos([id], orgId, workspace, 1);
       const cover = chooseCoverFromPhotos(photos);
-      project.coverFullUrl = mediaUrl(req, cover.url, cover.id);
-      project.coverFullThumbUrl = mediaUrl(req, cover.thumbUrl, cover.id);
+      project.coverFullUrl = mediaUrl(req, cover?.url, cover?.id);
+      project.coverFullThumbUrl = mediaUrl(req, cover?.thumbUrl, cover?.id);
     } catch (e) {
       project.coverFullUrl = null;
       project.coverFullThumbUrl = null;
