@@ -11,7 +11,7 @@ const { MEDIA_FIELDS, sameMediaFiles, copiedAdjustments, planCopiedRender, copyP
 const { captureTransferObservations, restoreTransferObservations } = require('./photo_person_observations');
 const dao = require('./queries/photo_album_transfer');
 const { parseRecordId } = require('./record_id');
-const { WorkspaceAccessError, resolveWorkspace, projectListScope, requirePhotosAccess,
+const { WorkspaceAccessError, resolveWorkspace, projectListScope, requirePhotosAccess, listCopyablePhotos,
   assertPhotoDeleteOwnership, assertNoActiveCopySource } = require('./workspace_access');
 
 const { ALBUM_TRANSFER_LIMIT } = require('./editor_shared/albumTransferBatch.mjs');
@@ -264,11 +264,16 @@ async function listPhotoTransferTargets(req) {
   const { albums, workspace } = await writableAlbums(req);
   const rawIds = req.query.photoIds;
   if (rawIds != null && typeof rawIds !== 'string') throw denied('INVALID_PHOTO_IDS', 400);
-  const sources = rawIds ? await requirePhotosAccess(req, normalizeIds(rawIds.split(',')), 'read') : [];
+  const ids = rawIds ? normalizeIds(rawIds.split(',')) : [];
+  const preview = req.query.sourceAvailability === '1';
+  const listSources = preview ? listCopyablePhotos : requirePhotosAccess;
+  const sources = ids.length ? await listSources(req, ids) : [];
   const sourceAlbumIds = new Set(sources.map(photo => Number(photo.project_id)));
+  const available = new Set(sources.map(photo => Number(photo.id)));
   return {
     maxPhotos: ALBUM_TRANSFER_LIMIT,
-    albums: albums.filter(album => !sourceAlbumIds.has(album.id))
+    ...(preview && { availablePhotoIds: ids.filter(id => available.has(id)) }),
+    albums: (ids.length && !sources.length ? [] : albums).filter(album => !sourceAlbumIds.has(album.id))
       .map(album => ({ ...album, shared: Boolean(album.unitId && album.unitId !== workspace.unitId) })),
   };
 }

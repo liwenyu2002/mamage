@@ -1797,7 +1797,7 @@ function ProjectDetailInner({
   const openAlbumTransfer = () => {
     const selection = selectedIndexes.map(index => photoMetas[index]);
     const prepared = prepareAlbumPhotoSelection(selection.map(meta => meta && ({
-      id: getPhotoRecordId(meta), mediaType: isVideoMeta(meta) ? 'video' : 'image'
+      id: getPhotoRecordId(meta), title: meta.title || meta.originalFilename || meta.name, mediaType: isVideoMeta(meta) ? 'video' : 'image'
     })));
     if (!prepared.photoIds.length) return Toast.warning('请选择已入库的照片，此操作不支持视频');
     const ids = new Set(prepared.photoIds);

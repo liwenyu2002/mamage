@@ -288,6 +288,15 @@ async function main() {
     await request('/'+first,{method:'PATCH',data:{tags:[],recommend:true},status:400});
     await request('/'+first,{method:'PATCH',data:{tags:[]}});
     await writeAi(first,'再分析');
+    const sharedPreview = await photo('collaborative-source', stale, colleague, targetUnit);
+    const previewIds = [sharedPreview, readSharedPhoto, first, privatePhoto, 999999];
+    const previewTransferSources = (ids, user = actor) => request('/album-transfer-targets?sourceAvailability=1&photoIds=' + ids.join(','), {user});
+    const mixed = await previewTransferSources(previewIds);
+    assert.deepEqual(mixed.availablePhotoIds, [sharedPreview, first], 'Only locally copyable and collaborative sources appear, in submitted order');
+    assert.ok(mixed.albums.some(album => album.id === local));
+    assert.ok(mixed.albums.every(album => ![original, stale].includes(album.id)));
+    assert.deepEqual(await previewTransferSources(previewIds, limited), { maxPhotos:100, availablePhotoIds:[], albums:[] });
+    await request('/album-transfer-targets?photoIds=' + previewIds.join(','), {status:404});
     const { albums, maxPhotos } = await request(`/album-transfer-targets?photoIds=${first},${secondPhoto}`);
     assert.equal(maxPhotos, 100);
     const tooMany = Array.from({length:maxPhotos + 1}, (_, i) => i + 1);
@@ -325,6 +334,10 @@ async function main() {
     };
     assert.equal((await transfer([first], stale, 'copy', 404)).error, 'ALBUM_TRANSFER_TARGET_UNAVAILABLE');
     assert.equal(objects.size, before, 'a revoked grant must not leave written files');
+    assert.deepEqual((await previewTransferSources([first, sharedPreview])).availablePhotoIds, [first]);
+    await transfer([first, sharedPreview], local, 'copy', 404);
+    assert.equal(objects.size, before, 'Submitting a batch with a revoked source makes no copies');
+
 
     const importedSource = { type: 'external_import', provider: 'photoplus', sourcePhotoId: 'vendor-photo-42',
       sourceAlbumTitle: '原始活动相册', importJobId: 42 };

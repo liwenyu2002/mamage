@@ -156,61 +156,41 @@ async function requireProjectAccess(req, projectId, action = 'read', db = pool) 
 }
 
 async function requirePhotoAccess(req, photoId, action = 'read', db = pool) {
-  if (action === 'delete' || action === 'metadata') {
-    const [photo] = await requirePhotosAccess(req, [photoId], action, db);
-    return { ...photo, photo_id: photo.id };
-  }
-  const workspace = await resolveWorkspace(req, db);
-  const [rows] = await db.query(
-    `SELECT ph.id AS photo_id, ph.project_id, ph.organization_id, ph.photographer_id,
-            COALESCE(p.unit_id, ph.unit_id) AS unit_id,
-            p.restricted_to_user_id
-     FROM photos ph LEFT JOIN projects p ON p.id = ph.project_id
-     WHERE ph.id = ? LIMIT 1`, [photoId]
-  );
-  if (!rows.length || positiveId(rows[0].organization_id) !== workspace.orgId) {
-    throw new WorkspaceAccessError('PHOTO_NOT_FOUND', 404);
-  }
-  const photo = rows[0];
-  if (workspace.ownPhotosOnly && positiveId(photo.photographer_id) !== workspace.userId) {
-    throw new WorkspaceAccessError('PHOTO_NOT_FOUND', 404);
-  }
-  if (!workspace.enabled) {
-    if (positiveId(photo.unit_id)) throw new WorkspaceAccessError('PHOTO_NOT_FOUND', 404);
-    return photo;
-  }
-  if (positiveId(photo.restricted_to_user_id) && !workspace.collegeAdmin
-    && positiveId(photo.restricted_to_user_id) !== workspace.userId) {
-    throw new WorkspaceAccessError('PHOTO_NOT_FOUND', 404);
-  }
-  const unitId = positiveId(photo.unit_id);
-  if (!unitId && (action === 'read' || workspace.collegeAdmin)) return photo;
-  if (workspace.collegeAdmin) return photo;
-  if (unitId === workspace.unitId && unitRoleAllows(workspace.role, action)) return photo;
-  if (await hasInternalShare(workspace, { id: photo.project_id, photo_id: photo.photo_id }, action, db)) return photo;
-  throw new WorkspaceAccessError('PHOTO_NOT_FOUND', 404);
+  if (!positiveId(photoId) && action !== 'metadata' && action !== 'delete') throw new WorkspaceAccessError('PHOTO_NOT_FOUND', 404);
+  const [photo] = await requirePhotosAccess(req, [photoId], action, db);
+  return { ...photo, photo_id: photo.id };
 }
 
-async function requirePhotosAccess(req, photoIds, action = 'read', db = pool) {
+function requirePhotosAccess(req, photoIds, action = 'read', db = pool) {
+  return photoAccessRows(req, photoIds, action, db, true);
+}
+
+// Destination pickers may preview only the copyable subset. All write paths
+// require every submitted ID, including when rechecking inside a transaction.
+function listCopyablePhotos(req, photoIds, db = pool) {
+  return photoAccessRows(req, photoIds, 'upload', db, false);
+}
+
+async function photoAccessRows(req, photoIds, action, db, requireAll) {
   const ids = Array.from(new Set((photoIds || []).map(positiveId).filter(Boolean)));
   if (!ids.length || ids.length > 2000) throw new WorkspaceAccessError('INVALID_PHOTO_IDS', 400);
   const workspace = await resolveWorkspace(req, db);
-  const [rows] = await db.query(
+  let [rows] = await db.query(
     `SELECT ph.id, ph.project_id, ph.organization_id, ph.photographer_id,
             COALESCE(p.unit_id, ph.unit_id) AS unit_id,
             p.restricted_to_user_id
      FROM photos ph LEFT JOIN projects p ON p.id = ph.project_id
      WHERE ph.id IN (?)`, [ids]
   );
-  if (rows.length !== ids.length || rows.some((row) => positiveId(row.organization_id) !== workspace.orgId)) {
-    throw new WorkspaceAccessError('PHOTO_NOT_FOUND', 404);
-  }
-  if (workspace.ownPhotosOnly && rows.some(row => positiveId(row.photographer_id) !== workspace.userId)) {
-    throw new WorkspaceAccessError('PHOTO_NOT_FOUND', 404);
-  }
+  const retain = predicate => {
+    rows = rows.filter(predicate);
+    if (requireAll && rows.length !== ids.length) throw new WorkspaceAccessError('PHOTO_NOT_FOUND', 404);
+  };
+  retain(row => positiveId(row.organization_id) === workspace.orgId &&
+    (!workspace.ownPhotosOnly || positiveId(row.photographer_id) === workspace.userId));
   if (action === 'metadata' && metadataEditScope(workspace) === 'none') throw new WorkspaceAccessError('PHOTO_EDIT_FORBIDDEN');
   if (!workspace.enabled) {
-    if (rows.some(row => positiveId(row.unit_id))) throw new WorkspaceAccessError('PHOTO_NOT_FOUND', 404);
+    retain(row => !positiveId(row.unit_id));
     if (action === 'delete') assertPhotoDeleteOwnership(workspace, rows);
     if (action === 'metadata') {
       const scope = metadataEditScope(workspace);
@@ -221,10 +201,7 @@ async function requirePhotosAccess(req, photoIds, action = 'read', db = pool) {
     return rows;
   }
   if (workspace.collegeAdmin) return rows;
-  if (rows.some((row) => positiveId(row.restricted_to_user_id)
-    && positiveId(row.restricted_to_user_id) !== workspace.userId)) {
-    throw new WorkspaceAccessError('PHOTO_NOT_FOUND', 404);
-  }
+  retain(row => !positiveId(row.restricted_to_user_id) || positiveId(row.restricted_to_user_id) === workspace.userId);
   const unowned = rows.filter((row) => {
     const unitId = positiveId(row.unit_id);
     if (!unitId) return action !== 'read';
@@ -240,7 +217,11 @@ async function requirePhotosAccess(req, photoIds, action = 'read', db = pool) {
   }
   const allowedModes = action === 'read' ? ['read', 'collaborate']
     : ['edit', 'upload', 'metadata'].includes(action) ? ['collaborate'] : [];
-  if (!allowedModes.length || !workspace.unitId) throw new WorkspaceAccessError('PHOTO_NOT_FOUND', 404);
+  const outside = new Set(unowned.map(row => row.id));
+  if (!allowedModes.length || !workspace.unitId) {
+    retain(row => !outside.has(row.id));
+    return rows;
+  }
   const [shares] = await db.query(
     `SELECT DISTINCT ph.id
      FROM photos ph
@@ -255,9 +236,7 @@ async function requirePhotosAccess(req, photoIds, action = 'read', db = pool) {
     [allowedModes, workspace.unitId, workspace.userId, unowned.map((row) => row.id)]
   );
   const sharedIds = new Set(shares.map((row) => Number(row.id)));
-  if (unowned.some((row) => !sharedIds.has(Number(row.id)))) {
-    throw new WorkspaceAccessError('PHOTO_NOT_FOUND', 404);
-  }
+  retain(row => !outside.has(row.id) || sharedIds.has(Number(row.id)));
   return rows;
 }
 
@@ -300,6 +279,7 @@ module.exports = {
   requireProjectAccess,
   requirePhotoAccess,
   requirePhotosAccess,
+  listCopyablePhotos,
   assertNoActiveCopySource,
   sendWorkspaceError,
 };

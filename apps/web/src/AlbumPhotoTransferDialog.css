@@ -70,3 +70,7 @@
   margin-bottom: 14px;
   font-size: 13px;
 }
+
+.album-photo-transfer__skipped { margin-bottom: 12px; font-size: 13px; color: var(--glass-control-muted); }
+.album-photo-transfer__skipped summary { cursor: pointer; }
+.album-photo-transfer__skipped ul { max-height: 8em; overflow: auto; overflow-wrap: anywhere; margin-block: 6px; }

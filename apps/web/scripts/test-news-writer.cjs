@@ -723,11 +723,11 @@ test('album, copy and news workers agree on historical video fields and opaque p
     { id: 2, url: '/asset/movie.OGV#t=20' },
     { id: 3, url: '/asset/archive.mkv?key=signed' },
     { id: 4, url: '/asset/poster.jpg', media_type: 'video' },
-    { id: 5, url: '/asset/photo.jpg?ref=movie.mp4', playbackUrl: '/same/picture.jpg' },
+    { id: 5, title:'开幕现场', url: '/asset/photo.jpg?ref=movie.mp4', playbackUrl: '/same/picture.jpg' },
   ];
   assert.equal(getMediaKind({url:'/photo-posters/preview.jpg', playbackUrl:'/proxy/opaque'}), 'video');
   assert.deepEqual(examples.map(getMediaKind), ['video', 'video', 'video', 'video', 'image']);
-  assert.deepEqual(prepareAlbumPhotoSelection(examples), { photoIds: [5], ignoredCount: 4 });
+  assert.deepEqual(prepareAlbumPhotoSelection(examples), { photoIds: [5], photoLabels:{5:'开幕现场'}, ignoredCount: 4 });
   assert.deepEqual(examples.map(photo => normalizeNewsPhoto(photo)?.id ?? null), [null, null, null, null, 5]);
   for (const id of [true, [1], '1e2', '1.0', 0, -1, 'not-an-id']) {
     assert.equal(normalizeNewsPhoto({id, url: '/real.jpg'}), null);

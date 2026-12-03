@@ -1676,10 +1676,34 @@ async function main() {
       assert.equal(await panel.getByRole('checkbox', { checked: true }).count(), 100);
       await panel.getByLabel('选择复制批次').selectOption('100');
       assert.equal(await panel.getByRole('checkbox', { checked: true }).count(), 1);
-      const targets = page.waitForRequest(req => new URL(req.url()).pathname === '/api/photos/album-transfer-targets');
+      await panel.getByLabel('选择第 1 项用于复制').check();
+      let checks = 0;
+      await page.route('**/api/photos/album-transfer-targets?**', route => {
+        const params = new URL(route.request().url()).searchParams;
+        assert.equal(params.get('photoIds'),'101,201');
+        assert.equal(params.get('sourceAvailability'),'1');
+        checks++;
+        return route.fulfill({json:{albums:checks === 1 ? [] : [{id:9,name:'活动归档',shared:true}],
+          availablePhotoIds:checks === 1 ? [] : [201]}});
+      });
+      let submitted;
+      await page.route('**/api/photos/album-transfer', route => {
+        submitted = route.request().postDataJSON();
+        return route.fulfill({json:{mode:'copy',photoIds:[901],targetProjectId:9}});
+      });
       await panel.getByRole('button', { name: '复制到相册', exact: true }).click();
-      assert.equal(new URL((await targets).url()).searchParams.get('photoIds'), '201');
-      await page.getByRole('button', { name: '取消', exact: true }).click();
+      const copy = page.getByRole('dialog', {name:'复制到相册'});
+      await copy.getByText('本批暂无可转移的照片').waitFor();
+      assert.equal(await copy.getByRole('button', {name:'复制 0 张照片'}).isEnabled(), false);
+      await copy.getByRole('button', {name:'重新检查'}).click();
+      await copy.getByText('1 张已移除或无复制权限，本次跳过').click();
+      await copy.getByText('签到合影.jpg · #101', {exact:true}).waitFor();
+      await copy.getByRole('radio', {name:/活动归档/}).check();
+      await copy.screenshot({path:path.join(screenshotDir,'station-unavailable-sources.png'),animations:'disabled'});
+      await copy.getByRole('button', {name:'复制 1 张照片'}).click();
+      await copy.waitFor({state:'detached'});
+      assert.deepEqual(submitted.photoIds,[201]);
+      assert.equal(submitted.mode,'copy');
       const sibling = await page.context().newPage();
       await sibling.goto(base + '/?projectId=1&photoId=101');
       await sibling.locator('.viewer-overlay.is-open').waitFor();
@@ -3275,7 +3299,7 @@ async function main() {
         await context.addInitScript(() => {
           if (sessionStorage.getItem('station-initialized')) return;
           sessionStorage.setItem('station-initialized','1');
-          const items = Array.from({ length: 101 }, (_, i) => ({ id: 101 + i, url: '/api/image/test.jpg' }));
+          const items = Array.from({ length: 101 }, (_, i) => ({ id: 101 + i, title: i === 0 ? '签到合影.jpg' : '活动照片 ' + (i + 1), url: '/api/image/test.jpg' }));
           items.push({id: 800, mediaType: 'video', url: '/api/image/video.mp4?clip=1&v=2'});
           localStorage.setItem('photo-transfer-selection:7', JSON.stringify(items));
           localStorage.setItem('photo-transfer-selection', JSON.stringify([{ id: 9000 }]));

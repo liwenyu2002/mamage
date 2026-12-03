@@ -285,7 +285,7 @@ export default function TransferStation({ stationSelectionRef, onInternalShare, 
   };
 
   const startAlbumCopy = () => {
-    const selection = { photoIds: batchIds, ignoredCount: eligible.ignoredCount };
+    const selection = { ...eligible, photoIds: batchIds };
     if (!selection.photoIds.length) return Toast.warning('中转站内没有已入库的照片');
     hideMenu();
     onCopyAlbumPhotos(selection);

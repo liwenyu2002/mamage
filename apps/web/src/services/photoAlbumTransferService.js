@@ -4,19 +4,19 @@ import { request } from './request';
 import { getMediaKind, getPhotoId } from '../utils/photoMedia';
 
 export function prepareAlbumPhotoSelection(items) {
-  const ids = new Set();
+  const labels = new Map();
   let ignoredCount = 0;
   for (const item of items) {
     const photoId = getPhotoId(item);
-    if (photoId && getMediaKind(item) === 'image') ids.add(photoId);
+    if (photoId && getMediaKind(item) === 'image') labels.set(photoId, item.title || item.originalFilename || item.name || '');
     else ignoredCount += 1;
   }
-  return { photoIds: [...ids], ignoredCount };
+  return { photoIds: [...labels.keys()], photoLabels: Object.fromEntries(labels), ignoredCount };
 }
 
 export const listAlbumPhotoTransferTargets = ({ photoIds, unitId, signal }) =>
   request('/api/photos/album-transfer-targets', {
-    data: { photoIds: photoIds.join(',') }, headers: workspaceHeaders(unitId), signal, retryGateway: true
+    data: { photoIds: photoIds.join(','), sourceAvailability: 1 }, headers: workspaceHeaders(unitId), signal, retryGateway: true
   });
 
 export const submitAlbumPhotoTransfer = ({ photoIds, unitId, mode, targetProjectId, clientRequestId }) =>
