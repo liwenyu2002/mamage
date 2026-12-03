@@ -55,7 +55,12 @@ async function loadPhotoSnapshot(share, conn = pool) {
     .filter((photo) => photo && Number(photo.organization_id) === Number(share.organization_id));
 }
 
-async function prepareManifest(job, share, photos) {
+function stagedKeys(job, manifest) {
+  const prefix = `uploads/units/${job.target_unit_id}/copies/${job.id}/`;
+  return (manifest?.copies || []).map(item => item.destinationKey).filter(key => key?.startsWith(prefix) && cosStorage.isSafeKey(key));
+}
+
+async function prepareManifest(job, share, photos, previous) {
   const copies = [];
   let estimatedBytes = 0;
   for (const photo of photos) {
@@ -79,6 +84,13 @@ async function prepareManifest(job, share, photos) {
   const limit = Number(process.env.ORGANIZATION_COPY_MAX_BYTES_PER_JOB || 0);
   if (Number.isFinite(limit) && limit > 0 && estimatedBytes > limit) throw new Error('COPY_JOB_TOO_LARGE');
   const manifest = { sourceShareId: share.id, copies };
+  // Recovery copies the files again. A legacy item can have changed since the interrupted attempt.
+  const currentKeys = new Set(stagedKeys(job, manifest));
+  const obsolete = stagedKeys(job, previous).filter(key => !currentKeys.has(key));
+  if (obsolete.length) await retryStorage(async () => {
+    const removed = await cosStorage.deleteObjects(obsolete);
+    if (removed.errors?.length || removed.skipped?.length) throw new Error('COPY_STAGING_CLEANUP_FAILED');
+  });
   await pool.query(
     'UPDATE organization_copy_jobs SET manifest_json = ?, estimated_bytes = ? WHERE id = ?',
     [JSON.stringify(manifest), estimatedBytes, job.id]
@@ -283,10 +295,7 @@ async function runJob(job) {
       'SELECT COUNT(*) AS count FROM internal_share_items WHERE share_id = ?', [share.id]
     );
     if (photos.length !== Number(itemCount[0].count)) throw new Error('COPY_SNAPSHOT_INCOMPLETE');
-    const renders = new Set(manifest?.copies.filter(item => item.field === 'bakedUrl').map(item => item.photoId));
-    if (!manifest || photos.some(photo => getBakedEdit(photo) && !renders.has(photo.id))) {
-      manifest = await prepareManifest(job, share, photos);
-    }
+    manifest = await prepareManifest(job, share, photos, manifest);
     let copiedBytes = 0;
     for (const item of manifest.copies) {
       if (!item.destinationKey) continue; // Saved renders get keys after the new photo ID exists.
@@ -307,7 +316,7 @@ async function runJob(job) {
       const [[state]] = await pool.query('SELECT status FROM organization_copy_jobs WHERE id = ?', [job.id]);
       if (state?.status === 'ready') return;
     }
-    const keys = [...(manifest?.copies || []).map(item => item.destinationKey).filter(Boolean), ...createdEdits];
+    const keys = [...stagedKeys(job, manifest), ...createdEdits];
     if (keys.length) await cosStorage.deleteObjects(keys).catch(() => {});
     await pool.query(
       "UPDATE organization_copy_jobs SET status = 'failed', error_code = ? WHERE id = ?",

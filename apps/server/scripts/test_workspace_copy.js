@@ -14,6 +14,15 @@ const faceJobs = mock.method(require('../lib/face_auto_worker'), 'enqueueFaceAut
 const worker = require('../lib/organization_copy_worker');
 const aiWorker = require('../lib/ai_tags_worker');
 
+async function waitForCopy(jobId) {
+  for (let attempt = 0; attempt < 160; attempt += 1) {
+    const [[row]] = await pool.query('SELECT * FROM organization_copy_jobs WHERE id=?', [jobId]);
+    if (row.status === 'ready' || row.status === 'failed') return row;
+    await new Promise(resolve => setTimeout(resolve, 30));
+  }
+  throw Error('Copy job timed out');
+}
+
 async function main() {
   const suffix = crypto.randomBytes(10).toString('hex');
   const ids = {};
@@ -29,7 +38,8 @@ async function main() {
     copiedKeys.push({ source, destination });
     return { key: destination, size: 100 };
   };
-  storage.deleteObjects = async () => ({ deleted: [] });
+  const removedKeys = [];
+  storage.deleteObjects = async keys => { removedKeys.push(...keys); return { deleted: keys }; };
   try {
     const [org] = await pool.query('INSERT INTO organizations (name, slug, code) VALUES (?, ?, ?)',
       ['Copy test', `copy-test-${suffix}`, `TEST-${suffix}`]);
@@ -149,13 +159,7 @@ async function main() {
     ids.job = job.insertId;
 
     worker.wake();
-    let row;
-    for (let attempt = 0; attempt < 100; attempt += 1) {
-      const [rows] = await pool.query('SELECT * FROM organization_copy_jobs WHERE id = ?', [ids.job]);
-      row = rows[0];
-      if (row.status === 'ready' || row.status === 'failed') break;
-      await new Promise((resolve) => setTimeout(resolve, 30));
-    }
+    const row = await waitForCopy(ids.job);
     assert.equal(row.status, 'ready', row.error_code || 'copy job timed out');
     const result = typeof row.result_json === 'string' ? JSON.parse(row.result_json) : row.result_json;
     ids.copiedProject = result.projectId;
@@ -259,6 +263,32 @@ async function main() {
     const [embeddings] = await pool.query('SELECT embedding FROM ai_image_embeddings WHERE photo_id=?', [photos[0].id]);
     assert.deepEqual(embeddings, [{ embedding: [1, 2] }]);
     assert(copiedKeys.slice(0, 3).every((entry) => entry.destination.startsWith(`uploads/units/${ids.targetUnit}/copies/`)));
+    // Simulate recovery of an earlier release's persisted manifest for a share without file snapshots.
+    const [legacyShare] = await pool.query(`INSERT INTO internal_shares
+      (organization_id,source_unit_id,target_unit_id,share_type,mode,created_by)
+      VALUES (?,?,?,'collection','copy',?)`, [ids.org, ids.sourceUnit, ids.targetUnit, ids.owner]);
+    ids.restartShare = legacyShare.insertId;
+    await pool.query('INSERT INTO internal_share_items(share_id,photo_id) VALUES (?,?)', [ids.restartShare, portrait.id]);
+    const [resume] = await pool.query(`INSERT INTO organization_copy_jobs
+      (share_id,organization_id,target_unit_id,requested_by,target_project_id,system_initiated)
+      VALUES (?,?,?,?,?,1)`, [ids.restartShare, ids.org, ids.targetUnit, ids.owner, ids.copiedProject]);
+    ids.restartJob = resume.insertId;
+    const outdatedSource = 'uploads/previous-portrait.png';
+    const obsoleteKey = worker.destinationKey({id: ids.restartJob, target_unit_id: ids.targetUnit}, portrait.id, 'url', outdatedSource);
+    await pool.query('UPDATE organization_copy_jobs SET manifest_json=? WHERE id=?', [JSON.stringify({
+      sourceShareId: ids.restartShare, copies: [{ photoId: portrait.id, field: 'url', sourceKey: outdatedSource,
+        destinationKey: obsoleteKey, bytes: 100 }],
+    }), ids.restartJob]);
+    worker.wake();
+    const resumed = await waitForCopy(ids.restartJob);
+    assert.equal(resumed.status, 'ready', resumed.error_code);
+    const [recoveredId] = resumed.result_json.photoIds;
+    const [[recovered]] = await pool.query('SELECT url FROM photos WHERE id=?', [recoveredId]);
+    assert.ok(copiedKeys.some(item => item.source === 'uploads/portrait.jpg' && '/' + item.destination === recovered.url),
+      'The resumed copy must use the file that belongs to the legacy item metadata');
+    assert.deepEqual(removedKeys, [obsoleteKey], 'Only the superseded staging object is discarded');
+    const [[reviewed]] = await pool.query('SELECT person_id,sample_kind FROM face_identity_feedback WHERE photo_id=?', [recoveredId]);
+    assert.deepEqual(reviewed, { person_id: ids.person, sample_kind: 'inherited' });
     console.log('workspace copy integration: passed');
   } finally {
     aiWorker.enqueue = enqueue;
@@ -266,6 +296,9 @@ async function main() {
       await pool.query('DELETE FROM photos WHERE project_id = ?', [ids.copiedProject]);
       await pool.query('DELETE FROM projects WHERE id = ?', [ids.copiedProject]);
     }
+    if (ids.restartJob) await pool.query('DELETE FROM organization_copy_jobs WHERE id=?', [ids.restartJob]);
+    if (ids.restartShare) await pool.query('DELETE FROM internal_share_items WHERE share_id=?', [ids.restartShare]);
+    if (ids.restartShare) await pool.query('DELETE FROM internal_shares WHERE id=?', [ids.restartShare]);
     if (ids.job) await pool.query('DELETE FROM organization_copy_jobs WHERE id = ?', [ids.job]);
     if (ids.share) await pool.query('DELETE FROM internal_share_items WHERE share_id = ?', [ids.share]);
     if (ids.share) await pool.query('DELETE FROM internal_shares WHERE id = ?', [ids.share]);
