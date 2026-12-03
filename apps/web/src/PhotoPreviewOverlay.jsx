@@ -13,9 +13,9 @@ import './mediaViewer.css';
 
 const loadErrors = { original: '原图暂时无法显示，已切回缩略图', image: '照片加载失败', video: '视频加载失败' };
 
-function PhotoPreviewOverlay({ visible, src, originalSrc, videoSrc, mediaType, title, metadata, tagLimit, showEvidence = true, statusContent, initialOriginal = false, onClose, children }) {
+function PhotoPreviewOverlay({ visible, src, originalSrc, videoSrc, mediaType, title, metadata, descriptionLabel, tagLimit, showEvidence = true, statusContent, initialOriginal = false, initialDetails, onClose, children }) {
   const { originalFilename, description, descriptionSource, tags, tagsSource, detailedDescription, ocrText } = metadata || {};
-  const [detailsVisible, setDetailsVisible] = React.useState(() => typeof window !== 'undefined' && window.innerWidth > 900);
+  const [detailsVisible, setDetailsVisible] = React.useState(() => initialDetails ?? (typeof window !== 'undefined' && window.innerWidth > 900));
   const [original, setOriginal] = React.useState(initialOriginal);
   const [error, setError] = React.useState('');
   const [attempt, setAttempt] = React.useState(0);
@@ -23,7 +23,9 @@ function PhotoPreviewOverlay({ visible, src, originalSrc, videoSrc, mediaType, t
   const video = mediaType === 'video';
   const mediaLabel = video ? '视频' : '照片';
   const imageSrc = original && originalSrc ? originalSrc : src || originalSrc;
-  const open = visible && Boolean(statusContent || src || originalSrc || videoSrc);
+  const hasMedia = Boolean(src || originalSrc || videoSrc);
+  const showDetails = hasMedia && detailsVisible;
+  const open = visible && Boolean(statusContent || hasMedia);
   const appearance = useViewerAppearance();
   const { dialogRef, closeButtonRef } = useMediaViewerDialog(open, onClose);
   React.useEffect(() => {
@@ -42,7 +44,7 @@ function PhotoPreviewOverlay({ visible, src, originalSrc, videoSrc, mediaType, t
   return createPortal(
     <div ref={dialogRef} tabIndex={-1} className="viewer-overlay viewer-overlay--workspace is-open" {...appearance.surfaceProps} role="dialog" aria-modal="true" aria-label={mediaLabel + '预览'} onClick={onClose}>
       <div className="mamage-dynamic-backdrop viewer-backdrop" aria-hidden="true" />
-      <div className={`viewer-wrap${detailsVisible ? ' has-details' : ''}`}>
+      <div className={`viewer-wrap${showDetails ? ' has-details' : ''}`}>
         <div className="viewer-topbar" onClick={event => event.stopPropagation()}>
           <div className="viewer-topbar-left">
             <button ref={closeButtonRef} type="button" className="viewer-topbar-close" aria-label="关闭预览" onClick={onClose}><IconClose /></button>
@@ -71,22 +73,22 @@ function PhotoPreviewOverlay({ visible, src, originalSrc, videoSrc, mediaType, t
           </div>
         </div>
         <div className="viewer-dock" onClick={event => event.stopPropagation()}>
-          <GlassReveal open={detailsVisible} className="viewer-panel-slot">
+          <GlassReveal open={showDetails} className="viewer-panel-slot">
           <aside className="viewer-details-panel glass-reveal-surface" id="photo-preview-details" aria-label="媒体信息">
-            <ViewerInfoHeading key={metadata?.id || src || title} mediaLabel={mediaLabel} filename={originalFilename || title}
-              open={detailsVisible} onClose={() => setDetailsVisible(false)} />
-            {children}
+            <ViewerInfoHeading key={metadata?.id || src || title} mediaLabel={mediaLabel} filename={originalFilename || metadata?.title}
+              open={showDetails} onClose={() => setDetailsVisible(false)} />
             <div className="viewer-info-card">
+              {children}
               {showEvidence && <SearchMatchEvidence evidence={metadata?.matchEvidence} />}
-              <PhotoDescription matchEvidence={showEvidence && metadata?.matchEvidence} summary={description || '暂无描述'} descriptionSource={showEvidence && description && descriptionSource}
+              <PhotoDescription matchEvidence={showEvidence && metadata?.matchEvidence} summary={description || '暂无描述'} summaryLabel={descriptionLabel} descriptionSource={showEvidence && description && descriptionSource}
                 tags={safeTags} tagsSource={showEvidence && tagsSource} initialDetail={showEvidence ? detailedDescription : null}
                 initialOcr={showEvidence ? ocrText : null} />
             </div>
           </aside>
           </GlassReveal>
-          <div className="viewer-dock-actions" role="toolbar" aria-label="媒体操作">
-            <ViewerInfoButton open={detailsVisible} controls="photo-preview-details" onClick={() => setDetailsVisible(value => !value)} />
-          </div>
+          {hasMedia && <div className="viewer-dock-actions" role="toolbar" aria-label="媒体操作">
+            <ViewerInfoButton open={showDetails} controls="photo-preview-details" onClick={() => setDetailsVisible(value => !value)} />
+          </div>}
         </div>
       </div>
     </div>, document.body,

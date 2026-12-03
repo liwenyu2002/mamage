@@ -7,6 +7,6 @@ export function PhotoFieldLabel({ name, source }) {
   return <>{name}{label && <small> · {label}</small>}</>;
 }
 
-export function SourceCaption({ name, source }) {
-  return sourceLabels.has(source) ? <div className="viewer-metadata-source"><PhotoFieldLabel name={name} source={source} /></div> : null;
+export function SourceCaption({ name, source, always = false }) {
+  return always || sourceLabels.has(source) ? <div className="viewer-metadata-source"><PhotoFieldLabel name={name} source={source} /></div> : null;
 }

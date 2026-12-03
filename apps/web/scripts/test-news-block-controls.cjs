@@ -14,8 +14,8 @@ async function main() {
   const server = createServer(); await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   const browser = await chromium.launch();
   try {
-    for (const width of [1440, 390]) {
-      const context = await browser.newContext({ viewport: { width, height: 1000 }, isMobile: width === 390, hasTouch: width === 390 });
+    for (const [width, height] of [[1440, 1000], [390, 844], [320, 640]]) {
+      const context = await browser.newContext({ viewport: { width, height }, isMobile: width < 500, hasTouch: width < 500 });
       const page = await context.newPage(), errors = [];
       page.setDefaultTimeout(7000);
       page.on('pageerror', error => errors.push(error.message));
@@ -119,24 +119,41 @@ async function main() {
           const viewer = page.getByRole('dialog',{name:'照片预览'});
           await viewer.waitFor();
           const captionCard = viewer.getByRole('region',{name:'稿件图题'});
-          if (!(await captionCard.isVisible())) {
-            const info = viewer.locator('[aria-controls="photo-preview-details"]');
-            if (await info.getAttribute('aria-expanded') !== 'true') await info.click();
-          }
+          await viewer.locator('.viewer-carousel-img[src*="fresh=1"]').waitFor();
+          assert.equal(await viewer.getByRole('button',{name:'隐藏信息',exact:true}).getAttribute('aria-expanded'),'true',
+            'Opening a photo for caption review exposes the draft and source together');
           await captionCard.getByText('活动现场',{exact:true}).waitFor();
-          await viewer.getByText('编辑刚核实的活动现场画面',{exact:true}).waitFor();
+          const libraryCaption = viewer.getByText('编辑刚核实的活动现场画面',{exact:true});
+          await libraryCaption.waitFor();
+          await viewer.getByText(/图库图注/).waitFor();
           assert.match(await viewer.locator('.viewer-carousel-img').getAttribute('src'), /fresh=1/);
           await viewer.locator('.viewer-details-panel').screenshot({path:path.join(output, 'caption-evidence-'+width+'.png')});
+          await viewer.screenshot({path:path.join(output, 'caption-review-'+width+'.png'),animations:'disabled'});
+          const area = await viewer.locator('.viewer-info-card').boundingBox();
+          const summary = await libraryCaption.boundingBox();
+          assert.ok(summary.y >= area.y && summary.y + summary.height <= area.y + area.height + 1,
+            'A short source description and draft caption fit together before scrolling');
           await viewer.getByRole('button',{name:'关闭预览'}).click();
           assert.equal(await photoHandle.evaluate(node=>node===document.activeElement), true);
         };
         await checkSource();
+        await photoHandle.click();
+        await menu.getByRole('button',{name:'核对图库原图'}).click();
+        await page.getByRole('button',{name:'编辑稿件图题',exact:true}).click();
+        assert.equal(await caption.evaluate(el => el.contains(getSelection().anchorNode)),true, 'Editing resumes in the exact caption');
+        await page.keyboard.type('核对');
+        assert.equal(await caption.innerText(),'核对活动现场');
+        await page.getByRole('button',{name:'撤销编辑',exact:true}).click();
+        assert.equal(await caption.innerText(),'活动现场');
+        assert.equal(await photo.locator('img').getAttribute('src'),originalURL);
         await page.evaluate(() => {window.__denyMaterialSource = true;});
         await photoHandle.click();
         await menu.getByRole('button',{name:'核对图库原图'}).click();
         const deniedViewer = page.getByRole('dialog',{name:'照片预览'});
         await deniedViewer.getByText('这张照片已移除或当前没有查看权限').waitFor();
         assert.equal(await deniedViewer.locator('.viewer-carousel-img').count(),0);
+        assert.equal(await deniedViewer.getByRole('button',{name:'显示信息',exact:true}).count(),0);
+        assert.equal(await deniedViewer.getByRole('button',{name:'编辑稿件图题',exact:true}).count(),0);
         await deniedViewer.getByRole('button',{name:'关闭预览'}).click();
         await page.evaluate(() => {window.__denyMaterialSource = false;});
         await photoHandle.click();
@@ -158,7 +175,9 @@ async function main() {
         assert.equal(await caption.evaluate(element => element.closest('.news-edit-photo').getAttribute('data-caption-editing')), 'true');
         await editor.locator('[data-news-index="1"]').click();
         await caption.waitFor({ state: 'hidden' });
-        await photoHandle.hover(); await photoHandle.click(); await menu.getByRole('button', { name: '添加图题', exact: true }).click();
+        await photoHandle.hover(); await photoHandle.click(); await menu.getByRole('button', { name: '核对图库原图', exact: true }).click();
+        await page.getByText('尚未填写图题', { exact:true }).waitFor();
+        await page.getByRole('button', { name: '编辑稿件图题', exact: true }).click();
         assert.equal(await caption.isVisible(), true);
         await page.keyboard.type('新的现场图题');
         assert.equal(await caption.innerText(), '新的现场图题');

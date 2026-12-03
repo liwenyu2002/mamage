@@ -86,7 +86,7 @@ function PhotoTextDetails({ label, text, copyLabel, matchTerm }) {
   </details>;
 }
 
-export default function PhotoDescription({ photoId, matchEvidence, summary, descriptionSource, tags, tagsSource, initialDetail, initialOcr, initialPeopleEnabled, analysisStatus, loadPhoto, loadPeople }) {
+export default function PhotoDescription({ photoId, matchEvidence, summary, summaryLabel, descriptionSource, tags, tagsSource, initialDetail, initialOcr, initialPeopleEnabled, analysisStatus, loadPhoto, loadPeople }) {
   const [loaded, setLoaded] = React.useState(null);
   const needsDetail = initialDetail === undefined || initialOcr === undefined || initialPeopleEnabled === undefined;
   React.useEffect(() => {
@@ -104,7 +104,7 @@ export default function PhotoDescription({ photoId, matchEvidence, summary, desc
   const peopleEnabled = initialPeopleEnabled ?? photo?.personObservationsEnabled;
   return (
     <>
-      {summary && <><SourceCaption name="图注" source={descriptionSource} /><div className="viewer-description">{summary}</div></>}
+      {summary && <><SourceCaption name={summaryLabel || '图注'} source={descriptionSource} always={Boolean(summaryLabel)} /><div className="viewer-description">{summary}</div></>}
       <PhotoTextDetails label="详细描述" text={detail} />
       <PhotoTextDetails label="图中文字 · AI 识别" text={ocr} copyLabel="复制图中文字"
         matchTerm={matchEvidence?.source === 'ocr' ? matchEvidence.text : undefined} />

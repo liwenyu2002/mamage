@@ -4,7 +4,7 @@ import PhotoPreviewOverlay from './PhotoPreviewOverlay';
 import { getPhotoById } from './services/photoQueryService';
 import { resolveAssetUrl } from './services/request';
 
-export default function NewsSourcePhoto({ id, label, workspaceId, caption, onClose }) {
+export default function NewsSourcePhoto({ id, label, workspaceId, caption, onEditCaption, onClose }) {
   const [state, setState] = React.useState(null);
   const [attempt, retry] = React.useReducer(value => value + 1, 0);
   React.useEffect(() => {
@@ -27,11 +27,13 @@ export default function NewsSourcePhoto({ id, label, workspaceId, caption, onClo
   const photo = state?.photo;
   const status = !state ? '正在读取原图' : state.message && <>{state.message}
     {state.retryable && <button type="button" onClick={retry}>重试</button>}</>;
-  return <PhotoPreviewOverlay visible initialOriginal title={label} statusContent={status}
+  return <PhotoPreviewOverlay visible initialOriginal initialDetails={onEditCaption ? true : undefined} title={label} statusContent={status}
     src={resolveAssetUrl(photo?.thumbUrl)} originalSrc={resolveAssetUrl(photo?.url)}
-    metadata={photo} onClose={onClose}>
-    {photo && caption && <section className="viewer-info-card" aria-label="稿件图题">
-      <strong>稿件图题</strong><p>{caption}</p>
+    metadata={photo} descriptionLabel={onEditCaption ? '图库图注' : undefined} onClose={onClose}>
+    {photo && (onEditCaption || caption) && <section className="viewer-source-caption" aria-label="稿件图题">
+      <div><strong>稿件图题</strong>{onEditCaption &&
+        <button className="viewer-copy-text" type="button" onClick={onEditCaption}>编辑稿件图题</button>}</div>
+      <p>{caption || '尚未填写图题'}</p>
     </section>}
   </PhotoPreviewOverlay>;
 }

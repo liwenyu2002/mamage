@@ -287,6 +287,9 @@
 .viewer-overlay--workspace .viewer-semantic-tags { margin-top: 16px; gap: 6px; }
 .viewer-metadata-source { font-size: 12px; font-weight: 600; line-height: 1.5; color: var(--viewer-ink); margin: 10px 0 3px; }
 .viewer-metadata-source small { font-size: inherit; font-weight: 400; }
+.viewer-source-caption { border-bottom: 1px solid var(--glass-line); margin-bottom: 8px; padding-bottom: 8px; }
+.viewer-source-caption > div { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; font-size: 13px; }
+.viewer-source-caption p { margin: 0; font-size: 14px; line-height: 1.6; white-space: pre-wrap; overflow-wrap: anywhere; }
 .viewer-overlay--workspace .viewer-metadata-source + .viewer-semantic-tags { margin-top: 4px; }
 .viewer-overlay--workspace .viewer-info-card .viewer-semantic-tag { max-width: 100%; white-space: normal; overflow-wrap: anywhere; padding: 4px 9px; border: 1px solid #ffffff80; border-radius: 8px; background: #ffffff46; color: #515861; font-size: 11px; line-height: 1.6; }
 .viewer-overlay--workspace .viewer-person-observation-list,

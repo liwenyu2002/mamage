@@ -46,6 +46,7 @@ export default function NewsArticleEditor({ markdown, photos, workspaceId, onCha
   const captionEditing = React.useRef(null);
   const resolvePhotoId = React.useMemo(() => indexArticlePhotoReferences(photos), [photos]);
   const [sourcePhoto, setSourcePhoto] = React.useState(null);
+  const captionToResume = React.useRef(null);
   const [editorDoc, setEditorDoc] = React.useState(null);
   const [picking, setPicking] = React.useState(null), [insertError, setInsertError] = React.useState('');
   const [missingTitle, setMissingTitle] = React.useState(false);
@@ -261,6 +262,19 @@ export default function NewsArticleEditor({ markdown, photos, workspaceId, onCha
     }
   }, [altFor]);
   React.useLayoutEffect(() => { view.current?.setProps({}); }, [highlight]);
+  const focusCaption = React.useCallback(target => {
+    const editor = view.current;
+    if (!editor || target.doc !== editor.state.doc || editor.state.doc.nodeAt(target.pos)?.type !== schema.nodes.photo) return;
+    captionEditing.current = target.pos;
+    editor.dispatch(editor.state.tr.setSelection(TextSelection.create(editor.state.doc, target.pos + 1)).scrollIntoView());
+    editor.focus();
+  }, []);
+  React.useLayoutEffect(() => {
+    const target = captionToResume.current;
+    if (sourcePhoto || !target) return;
+    captionToResume.current = null;
+    if (target.workspaceId === workspaceId && resolvePhotoId(target.href) === target.id) focusCaption(target);
+  }, [sourcePhoto, workspaceId, resolvePhotoId, focusCaption]);
   const insert = (pos, content = schema.nodes.paragraph.create()) => {
     const editor = view.current, transaction = editor.state.tr.insert(pos, content);
     editor.dispatch(transaction.setSelection(TextSelection.create(transaction.doc, pos + 1)).setMeta('newsEditBoundary', true).scrollIntoView());
@@ -275,7 +289,7 @@ export default function NewsArticleEditor({ markdown, photos, workspaceId, onCha
     const node = editor.state.doc.nodeAt(target.pos); if (!node?.isBlock) return;
     if (action === 'source') {
       const id = node.type.name === 'photo' && resolvePhotoId(node.attrs.href);
-      if (id) setSourcePhoto({ id, href: node.attrs.href, caption: node.textContent, workspaceId, doc: editor.state.doc,
+      if (id) setSourcePhoto({ id, href: node.attrs.href, caption: node.textContent, pos: target.pos, workspaceId, doc: editor.state.doc,
         trigger: host.current?.closest('.news-article-editor')?.querySelector(`[data-news-block-handle="${target.index}"]`) });
       return;
     }
@@ -285,10 +299,7 @@ export default function NewsArticleEditor({ markdown, photos, workspaceId, onCha
       const transaction = changeEditorImageGroup(editor.state, target.pos, action);
       if (transaction) editor.dispatch(transaction); return;
     }
-    if (action === 'addCaption' && node.type.name === 'photo') {
-      captionEditing.current = target.pos;
-      editor.dispatch(editor.state.tr.setSelection(TextSelection.create(editor.state.doc, target.pos + 1)).scrollIntoView()); editor.focus(); return;
-    }
+    if (action === 'addCaption') { focusCaption(target); return; }
     if (action === 'removeCaption' && node.type.name === 'photo') {
       captionEditing.current = null;
       editor.dispatch(editor.state.tr.delete(target.pos + 1, target.pos + node.nodeSize - 1).setMeta('newsEditBoundary', true)); return;
@@ -322,7 +333,10 @@ export default function NewsArticleEditor({ markdown, photos, workspaceId, onCha
     <NewsBlockControls editorRef={view} revision={editorDoc} resolvePhotoId={resolvePhotoId} onAction={blockAction}><div ref={host} /></NewsBlockControls>
     {insertError ? <p role="alert" className="news-input-error">{insertError}</p> : null}
     {sourcePhoto && sourcePhoto.doc === editorDoc && sourcePhoto.workspaceId === workspaceId && resolvePhotoId(sourcePhoto.href) === sourcePhoto.id &&
-      <NewsSourcePhoto id={sourcePhoto.id} workspaceId={workspaceId} label="核对配图原图" caption={sourcePhoto.caption} onClose={() => {
+      <NewsSourcePhoto id={sourcePhoto.id} workspaceId={workspaceId} label="核对配图原图" caption={sourcePhoto.caption} onEditCaption={() => {
+        captionToResume.current = sourcePhoto;
+        setSourcePhoto(null);
+      }} onClose={() => {
         setSourcePhoto(null);
         if (sourcePhoto.trigger?.isConnected) sourcePhoto.trigger.focus({preventScroll:true});
       }} />}
