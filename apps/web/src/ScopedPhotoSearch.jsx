@@ -1,15 +1,15 @@
 import { workspaceHeaders } from './utils/workspaceHeaders.mjs';
 import React from 'react';
 import { Button } from './ui';
-import SearchFeedback, { SearchScopeHeading, SearchCriteria, SearchEmpty, SearchFailure, SearchResultCaption, SearchResultThumbnail, SearchSkeleton } from './SearchFeedback';
+import SearchFeedback, { SearchScopeHeading, SearchCriteria, SearchEmpty, SearchFailure, PhotoSearchResult, SearchSkeleton } from './SearchFeedback';
 import usePhotoSearchResults from './usePhotoSearchResults';
+import { navigate } from './utils/navigation';
 import './scopedPhotoSearch.css';
 
 export default function ScopedPhotoSearch({ query, folder, scopeName, unitId, onOpen, children }) {
   const folderId = folder?.id;
   const options = React.useMemo(() => ({ q: query, folderId, headers: workspaceHeaders(unitId) }), [query, folderId, unitId]);
   const state = usePhotoSearchResults(options);
-  const evidenceId = React.useId();
 
   return <section className="scoped-search" aria-label={folderId ? '文件夹智能检索结果' : '小组空间智能检索结果'} aria-busy={state.loading}>
     <SearchScopeHeading title={folder?.name || scopeName || '小组空间'} total={state.total}
@@ -21,16 +21,10 @@ export default function ScopedPhotoSearch({ query, folder, scopeName, unitId, on
     <SearchFailure error={state.error} onRetry={state.retry} />
     {state.loading && !state.list.length && <SearchSkeleton />}
     {!state.loading && !state.error && !state.list.length && <SearchEmpty search={state.search} scoped />}
-    <div className="scoped-search-grid">{state.list.map((photo, index) => <button type="button" key={photo.id}
-      className="scoped-search-photo search-result-enter" style={{ '--search-order': index % 8 }}
-      onClick={() => onOpen({ id: photo.projectId }, { photoId: photo.id, src: photo.thumbUrl })}
-      aria-describedby={photo.matchEvidence ? `${evidenceId}-${photo.id}` : undefined}
-      aria-label={`打开${photo.mediaType === 'video' ? '视频' : '照片'} ${photo.title || photo.id}`}>
-      <div className="scoped-search-image"><SearchResultThumbnail photo={photo} /></div>
-      <span className="scoped-search-photo-meta"><strong>{photo.projectName || '相册'}</strong>
-        <SearchResultCaption id={`${evidenceId}-${photo.id}`} photo={photo}
-          fallback={photo.timelineSectionName || photo.photographerName || (photo.mediaType === 'video' ? '视频' : '照片')} /></span>
-    </button>)}</div>
+    <div className="scoped-search-grid">{state.list.map((photo, index) =>
+      <PhotoSearchResult key={photo.id} photo={photo} index={index} previewInAlbum onAlbum={navigate}
+        onPreview={item => onOpen({ id:item.projectId }, { photoId:item.id, src:item.thumbUrl })} />
+    )}</div>
     {state.hasMore && <div className="scoped-search-more"><Button disabled={state.loading} loading={state.loading}
       onClick={state.loadMore}>加载更多</Button></div>}
   </section>;

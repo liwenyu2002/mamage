@@ -66,48 +66,36 @@ export function SearchMatchEvidence({ evidence, className = '', id }) {
   </span>;
 }
 
-export function SearchResultCaption({ photo, fallback, id }) {
-  return evidenceSource(photo.matchEvidence)
-    ? <SearchMatchEvidence id={id} evidence={photo.matchEvidence} />
-    : fallback ? <span id={id} className="search-result-caption">{fallback}</span> : null;
-}
-
-export function LibrarySearchResult({ photo, index, demo, onPreview, onAlbum }) {
+export function PhotoSearchResult({ photo, index, demo, previewInAlbum = false, onPreview, onAlbum }) {
   const evidenceId = React.useId();
+  const video = photo.mediaType === 'video';
   const album = photo.projectName || (photo.projectId ? `相册 #${photo.projectId}` : '来源相册未记录');
-  const people = Array.isArray(photo.faceNames) ? photo.faceNames : [];
-  const photographer = photo.photographerName ? '摄影师：' + photo.photographerName : '';
-  const hasCaption = Boolean(photographer || evidenceSource(photo.matchEvidence));
+  const people = !previewInAlbum && Array.isArray(photo.faceNames) ? photo.faceNames : [];
+  const caption = previewInAlbum ? photo.timelineSectionName || photo.photographerName || (video ? '视频' : '照片')
+    : photo.photographerName && `摄影师：${photo.photographerName}`;
+  const matched = evidenceSource(photo.matchEvidence);
+  const descriptionId = matched || caption ? evidenceId : undefined;
+  const canPreview = previewInAlbum ? photo.projectId : photo.thumbUrl || photo.url || photo.playbackUrl;
+  const title = video ? '点击预览视频' : '点击预览大图';
+  const previewLabel = previewInAlbum ? `打开${video ? '视频' : '照片'} ${photo.title || photo.id}`
+    : `${title} · ${photo.title || photo.projectName || photo.id}`;
   return <article className="app-photo-search-card search-result-enter" style={{ '--search-order': index % 8 }}>
-    <SearchPreviewButton photo={photo} onClick={() => onPreview(photo.id)} />
+    <button type="button" className="search-preview-button" disabled={!canPreview} onClick={() => onPreview(photo)}
+      title={canPreview ? title : undefined} aria-label={previewLabel} aria-describedby={descriptionId}>
+      {photo.thumbUrl ? <img src={photo.thumbUrl} alt="" loading="lazy" decoding="async" /> : !video && <IconSimilarStack />}
+      {video && <span className="search-media-badge" aria-hidden="true">▶ 视频</span>}
+    </button>
     <PhotoAlbumLink projectId={photo.projectId} photoId={photo.id} demo={demo} onNavigate={onAlbum}
       className="app-photo-search-card__meta" aria-label={`在${album}中定位${photo.title || '照片 ' + photo.id}`}
-      aria-describedby={hasCaption ? evidenceId : undefined}>
+      aria-describedby={descriptionId}>
       <strong className="app-photo-search-card__album">{album}{Boolean(photo.projectId) && <IconChevronRight aria-hidden="true" />}</strong>
-      <SearchResultCaption photo={photo} fallback={photographer} id={evidenceId} />
+      {matched ? <SearchMatchEvidence evidence={photo.matchEvidence} id={evidenceId} />
+        : caption && <span id={evidenceId} className="search-result-caption">{caption}</span>}
       {people.length > 0 && <span className="app-photo-search-card__people" title={people.join('、')}>
         <IconFaceScan />{people.slice(0, 3).join('、')}{people.length > 3 && ` 等 ${people.length} 人`}
       </span>}
     </PhotoAlbumLink>
   </article>;
-}
-
-export function SearchResultThumbnail({ photo }) {
-  const video = photo.mediaType === 'video';
-  return <>
-    {photo.thumbUrl ? <img src={photo.thumbUrl} alt="" loading="lazy" decoding="async" /> : !video && <IconSimilarStack />}
-    {video && <span className="search-media-badge" aria-hidden="true">▶ 视频</span>}
-  </>;
-}
-
-function SearchPreviewButton({ photo, onClick }) {
-  const video = photo.mediaType === 'video';
-  const enabled = Boolean(photo.thumbUrl || photo.url || photo.playbackUrl);
-  const title = video ? '点击预览视频' : '点击预览大图';
-  return <button type="button" className="search-preview-button" disabled={!enabled}
-    onClick={onClick} title={enabled ? title : undefined} aria-label={`${title} · ${photo.title || photo.projectName || photo.id}`}>
-    <SearchResultThumbnail photo={photo} />
-  </button>;
 }
 
 export function SearchSkeleton({ count = 8, square = false }) {

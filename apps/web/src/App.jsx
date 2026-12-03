@@ -11,7 +11,7 @@ import { Typography, Button, Empty, Card, Toast } from './ui';
 import ProjectCard from './ProjectCard';
 import { pickProjectPreviewSrc } from './utils/projectPreviewPhotos';
 import AlbumSharingStatus from './AlbumSharingStatus';
-import SearchFeedback, { SearchCriteria, SearchEmpty, SearchFailure, LibrarySearchResult, SearchSkeleton } from './SearchFeedback';
+import SearchFeedback, { SearchCriteria, SearchEmpty, SearchFailure, PhotoSearchResult, SearchSkeleton } from './SearchFeedback';
 import FolderStyleMenu, { useFolderStyle } from './folders/FolderStyleMenu';
 import ProjectLibraryToolbar from './ProjectLibraryToolbar';
 import * as authService from './services/authService';
@@ -1195,8 +1195,8 @@ function AppSession() {
                     {!photoSearchLoading && !photoSearchError && !photoSearchResults.length && <SearchEmpty search={photoSearchMeta} />}
 
                     {photoSearchResults.length > 0 && <div className="app-photo-search-grid">
-                      {photoSearchResults.map((photo, index) => <LibrarySearchResult key={photo.id ?? index}
-                        photo={photo} index={index} demo={isDemoPath} onPreview={id => openMediaRoute(id, 'previewId')}
+                      {photoSearchResults.map((photo, index) => <PhotoSearchResult key={photo.id ?? index}
+                        photo={photo} index={index} demo={isDemoPath} onPreview={photo => openMediaRoute(photo.id, 'previewId')}
                         onAlbum={url => { handleInitialUploadHandled(); navigate(url); }} />)}
                     </div>}
 
