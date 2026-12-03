@@ -661,6 +661,37 @@ async function main() {
       await page.locator('.app-photo-search-card').first().waitFor();
       assert.equal(new URL(page.url()).searchParams.get('q'), 'speaker');
     },
+    async galleryImageRatios(page) {
+      const portraitBytes = await sharp({ create:{width:200,height:400,channels:3,background:'#364961'} }).jpeg().toBuffer();
+      const items = photos.slice(0, 12).map((photo, i) => ({...photo,
+        width:1200, height:600, url:`/api/image/ratio-${i}.jpg`, thumbUrl:`/api/image/ratio-${i}.jpg`}));
+      let timeline = false;
+      await page.route('**/api/projects/1?**', route => route.fulfill({json:{...album, images:items, count:items.length,
+        timelineEnabled:timeline, timelineSections:timeline ? [{id:1,name:'开幕'}] : []}}));
+      await page.route('**/api/image/ratio-*.jpg', route => route.fulfill({
+        contentType:'image/jpeg', body:route.request().url().endsWith('ratio-0.jpg') ? portraitBytes : image,
+      }));
+      for (timeline of [false, true]) {
+        await page.goto(base + '/?projectId=1');
+        const gallery = page.locator('.detail-gallery');
+        if (timeline) {
+          await gallery.locator('.detail-timeline-layout').waitFor();
+          await page.getByRole('button', {name:'打开功能',exact:true}).click();
+          await page.getByRole('button', {name:'切换照片布局'}).click();
+        }
+        const card = gallery.locator('.detail-masonry-column [data-photo-id="101"]');
+        const photo = card.locator('img.detail-photo-img');
+        await photo.waitFor();
+        await photo.evaluate(img => img.decode());
+        await page.waitForFunction(() => {
+          const photo = document.querySelector('.detail-masonry-column [data-photo-id="101"] img.is-ready');
+          if (!photo) return false;
+          const bounds = photo.getBoundingClientRect();
+          return Math.abs(bounds.width / bounds.height - .5) < .025;
+        }, null, {timeout:1800});
+        assert.equal(await gallery.locator('.detail-masonry-column .detail-photo-item').count(), items.length);
+      }
+    },
     async albumPhotoTagFocus(page) {
       const items = [
         {...photos[0], tags:['采访','校园','开幕','志愿者','横幅','会场']},

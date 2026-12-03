@@ -7,6 +7,7 @@ import VideoTimeline from './VideoTimeline';
 import { formatVideoSemanticTime, seekMediaTime, seekToTranscriptEvidence } from './utils/videoTime';
 import { downloadBlob } from './utils/downloadBlob.js';
 import AlbumTimelineEditor from './AlbumTimelineEditor';
+import AlbumMasonry, { metadataAspectRatio } from './AlbumMasonry';
 import SimilarPhotoCard from './SimilarPhotoCard';
 import PhotoSelectionBadges from './PhotoSelectionBadges';
 import PhotoTagPreview from './PhotoTagPreview';
@@ -575,12 +576,9 @@ function ProjectDetailInner({
 
   const galleryRef = React.useRef(null);
   const [galleryWidth, setGalleryWidth] = React.useState(0);
-  const [imageRatios, setImageRatios] = React.useState({});
-  const ratioCacheRef = React.useRef({});
-  const [galleryPrepared, setGalleryPrepared] = React.useState(false);
   const [galleryRenderLimit, setGalleryRenderLimit] = useNavigationState('galleryLimit', GALLERY_INITIAL_RENDER_LIMIT);
   const galleryMoreRef = React.useRef(null);
-  const [detailImageReadyMap, setDetailImageReadyMap] = React.useState({});
+  const [loadedRatios, setLoadedRatios] = React.useState({});
   const timelineDefaultModeProjectRef = React.useRef(null);
   // image viewer
   const [viewerVisible, setViewerVisible] = React.useState(false);
@@ -2127,11 +2125,11 @@ function ProjectDetailInner({
       setGalleryRenderLimit((previous) => Math.max(previous, position + 1));
       return undefined;
     }
-    if (!galleryPrepared || !galleryRef.current) return undefined;
+    if (!galleryRef.current) return undefined;
     photoFocusControllerRef.current = { cleanup: focusPhotoCard(galleryRef.current, focusPhotoId, finish, setHighlightedPhotoId) };
     return undefined;
   }, [focusPhotoId, loading, error, project, projectId, viewerVisible, initialOpenPhotoId, mediaFilter, onlyOwnUploads,
-  searchKeywordTrimmed, mediaFilteredIndexes, visiblePhotoCount, galleryPrepared, photoMetas,
+  searchKeywordTrimmed, mediaFilteredIndexes, visiblePhotoCount, photoMetas,
   setGalleryRenderLimit, setMediaFilter, setOnlyOwnUploads]);
   const useTimelineGallery = Boolean(uploadTimelineEnabled && uploadTimelineSections.length && !searchKeywordTrimmed);
   const timelineGalleryGroups = React.useMemo(() => {
@@ -2174,7 +2172,7 @@ function ProjectDetailInner({
     const measure = () => {
       const el = railRef.current;
       if (!el) {
-        // nav 可能晚于分组数据挂载（等 galleryPrepared），rAF 重试直到出现
+        // nav 可能晚于分组数据挂载，rAF 重试直到出现
         if (attempts < 30) {attempts += 1;raf = requestAnimationFrame(measure);}
         return;
       }
@@ -2243,112 +2241,20 @@ function ProjectDetailInner({
     ));
   }, [mediaFilteredIndexes.length, setGalleryRenderLimit]);
 
-  const isGalleryPreparing = !loading && !error && visiblePhotoItems.length > 0 && !galleryPrepared;
-
-  const renderTimelineGroupItems = (group) => {
-    const items = Array.isArray(group?.items) ? group.items : [];
-    if (galleryMode === 'masonry') {
-      const cols = Math.max(1, masonryColumns);
-      const buckets = Array.from({ length: cols }, () => ({ h: 0, items: [] }));
-      items.forEach((item) => {
-        const ratio = imageRatios[item.src] || 1.5;
-        const estHeight = 1 / Math.max(0.2, ratio);
-        let minCol = 0;
-        for (let i = 1; i < buckets.length; i += 1) {
-          if (buckets[i].h < buckets[minCol].h) minCol = i;
-        }
-        buckets[minCol].items.push(item);
-        buckets[minCol].h += estHeight;
-      });
-      return (
-        <div className="detail-masonry-columns detail-timeline-masonry" style={{ '--masonry-cols': buckets.length }}>
-          {buckets.map((bucket, colIdx) =>
-          <div className="detail-masonry-column" key={`${group.key}-col-${colIdx}`}>
-              {bucket.items.map(({ src, idx }) => renderPhotoItem(src, idx))}
-            </div>
-          )}
-        </div>);
-
-    }
-    return (
-      <div className="detail-timeline-grid">
-        {items.map(({ src, idx }) => renderPhotoItem(src, idx))}
-      </div>);
-
-  };
-
-  const handleImageLoad = React.useCallback((src, event) => {
+  const ratioFor = React.useCallback((src, index) => loadedRatios[`${index}|${src}`] || metadataAspectRatio(photoMetas[index]),
+    [loadedRatios, photoMetas]);
+  const handleGalleryImageLoad = React.useCallback((key, event) => {
     const { naturalWidth, naturalHeight } = event.target;
-    if (!naturalWidth || !naturalHeight) return;
-    setImageRatios((prev) => {
-      if (prev[src]) return prev;
-      const nextRatio = naturalWidth / naturalHeight;
-      ratioCacheRef.current[src] = nextRatio;
-      return { ...prev, [src]: nextRatio };
-    });
+    const ratio = naturalWidth && naturalHeight ? naturalWidth / naturalHeight : 0;
+    setLoadedRatios(previous => previous[key] === ratio ? previous : { ...previous, [key]:ratio });
   }, []);
 
-  React.useEffect(() => {
-    const list = Array.isArray(visiblePhotoItems) ? visiblePhotoItems.filter((item) => item && item.src) : [];
-    if (!list.length) {
-      setGalleryPrepared(true);
-      return undefined;
-    }
-
-    const readMetaRatio = (meta) => {
-      if (!meta || typeof meta !== 'object') return null;
-      const width = Number(
-        meta.width ??
-        meta.w ??
-        meta.imageWidth ??
-        meta.naturalWidth ??
-        meta.pixelWidth
-      );
-      const height = Number(
-        meta.height ??
-        meta.h ??
-        meta.imageHeight ??
-        meta.naturalHeight ??
-        meta.pixelHeight
-      );
-      if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) {
-        return null;
-      }
-      return width / height;
-    };
-
-    const nextRatios = {};
-
-    list.forEach(({ src, idx }) => {
-      const cachedRatio = imageRatios[src] || ratioCacheRef.current[src] || readMetaRatio(photoMetas?.[idx]);
-      if (cachedRatio && Number.isFinite(cachedRatio) && cachedRatio > 0) {
-        nextRatios[src] = cachedRatio;
-        ratioCacheRef.current[src] = cachedRatio;
-      }
-    });
-
-    if (Object.keys(nextRatios).length) {
-      setImageRatios((prev) => {
-        let changed = false;
-        const merged = { ...prev };
-        Object.keys(nextRatios).forEach((src) => {
-          const ratio = nextRatios[src];
-          if (!ratio || !Number.isFinite(ratio) || ratio <= 0) return;
-          if (merged[src] !== ratio) {
-            merged[src] = ratio;
-            changed = true;
-          }
-        });
-        return changed ? merged : prev;
-      });
-    }
-
-    setGalleryPrepared(true);
-    return undefined;
-  }, [visiblePhotoItems, photoMetas, imageRatios]);
+  const renderTimelineGroupItems = group => galleryMode === 'masonry'
+    ? <AlbumMasonry items={group.items} columns={masonryColumns} ratioFor={ratioFor} renderItem={renderPhotoItem} timeline />
+    : <div className="detail-timeline-grid">{group.items.map(({src, idx}) => renderPhotoItem(src, idx))}</div>;
 
   React.useEffect(() => {
-    if (!galleryPrepared || !hasMoreGalleryPhotos) return undefined;
+    if (loading || error || !hasMoreGalleryPhotos) return undefined;
     const target = galleryMoreRef.current;
     if (!target || typeof IntersectionObserver === 'undefined') return undefined;
     const observer = new IntersectionObserver((entries) => {
@@ -2358,16 +2264,16 @@ function ProjectDetailInner({
     }, { rootMargin: '700px 0px 900px 0px' });
     observer.observe(target);
     return () => observer.disconnect();
-  }, [galleryPrepared, hasMoreGalleryPhotos, loadMoreGalleryPhotos]);
+  }, [loading, error, hasMoreGalleryPhotos, loadMoreGalleryPhotos]);
 
   React.useEffect(() => {
-    setDetailImageReadyMap((prev) => {
+    setLoadedRatios((prev) => {
       const next = {};
       (images || []).forEach((src, idx) => {
         const key = `${idx}|${src}`;
-        if (prev[key]) next[key] = true;
+        if (Object.hasOwn(prev, key)) next[key] = prev[key];
       });
-      return next;
+      return Object.keys(next).length === Object.keys(prev).length ? prev : next;
     });
   }, [images]);
 
@@ -3737,22 +3643,6 @@ function ProjectDetailInner({
     }
   };
 
-  const masonryBuckets = React.useMemo(() => {
-    const cols = Math.max(1, masonryColumns);
-    const buckets = Array.from({ length: cols }, () => ({ h: 0, items: [] }));
-    visiblePhotoItems.forEach(({ src, idx }) => {
-      const ratio = imageRatios[src] || 1.5;
-      const estHeight = 1 / Math.max(0.2, ratio);
-      let minCol = 0;
-      for (let i = 1; i < buckets.length; i += 1) {
-        if (buckets[i].h < buckets[minCol].h) minCol = i;
-      }
-      buckets[minCol].items.push({ src, idx });
-      buckets[minCol].h += estHeight;
-    });
-    return buckets.map((b) => b.items);
-  }, [visiblePhotoItems, imageRatios, masonryColumns]);
-
   const buildTransferItem = React.useCallback(index => {
     const meta = photoMetas[index];
     if (!meta || meta.uploadPlaceholder) return null;
@@ -3835,8 +3725,8 @@ function ProjectDetailInner({
   const galleryCaptionId = React.useId();
   const renderPhotoItem = React.useCallback((src, overallIndex) => {
     const readyKey = `${overallIndex}|${src}`;
-    const isReady = !!detailImageReadyMap[readyKey];
-    const ratio = imageRatios[src] || 1.5;
+    const isReady = Object.hasOwn(loadedRatios, readyKey);
+    const ratio = ratioFor(src, overallIndex);
     const meta = photoMetas?.[overallIndex] || {};
     const isVideo = isVideoMeta(meta);
     const videoUploadState = isVideo ? getVideoUploadState(meta) : '';
@@ -3892,10 +3782,7 @@ function ProjectDetailInner({
                 alt={`${title}-${overallIndex}`}
                 loading="lazy"
                 decoding="async"
-                onLoad={(event) => {
-                  handleImageLoad(src, event);
-                  setDetailImageReadyMap((prev) => prev[readyKey] ? prev : { ...prev, [readyKey]: true });
-                }} /> :
+                onLoad={event => handleGalleryImageLoad(readyKey, event)} /> :
 
 
               <span className="detail-video-thumb-placeholder" aria-hidden="true">
@@ -3933,10 +3820,7 @@ function ProjectDetailInner({
               draggable
               onDragStart={(e) => handlePhotoDragStart(e, overallIndex)}
               onDragEnd={handlePhotoDragEnd}
-              onLoad={(event) => {
-                handleImageLoad(src, event);
-                setDetailImageReadyMap((prev) => prev[readyKey] ? prev : { ...prev, [readyKey]: true });
-              }}
+              onLoad={event => handleGalleryImageLoad(readyKey, event)}
               style={{ display: 'block', cursor: deleteMode ? 'pointer' : 'zoom-in', aspectRatio: galleryMode === 'masonry' ? `${ratio}` : undefined, ...(adjustmentStyle || {}) }}
               data-original={photoMetas && photoMetas[overallIndex] ? photoMetas[overallIndex].originalSrc || images[overallIndex] : images[overallIndex]}
               data-tried="0"
@@ -3976,7 +3860,7 @@ function ProjectDetailInner({
       </div>
     </div>);
 
-  }, [galleryCaptionId, title, handlePhotoDragStart, handlePhotoDragEnd, handleImageLoad, deleteMode, photoMetas, images, photoTagsMap, showAILabels, photoAILabelMap, selectedMap, toggleSelect, photographerCredit, openViewerAt, detailImageReadyMap, imageRatios, galleryMode, searchKeywordTrimmed, highlightedPhotoId, getPhotoSemanticState, getAdjustmentForPhoto, uploadTimelineSections]);
+  }, [galleryCaptionId, title, handlePhotoDragStart, handlePhotoDragEnd, handleGalleryImageLoad, deleteMode, photoMetas, images, photoTagsMap, showAILabels, photoAILabelMap, selectedMap, toggleSelect, photographerCredit, openViewerAt, loadedRatios, ratioFor, galleryMode, searchKeywordTrimmed, highlightedPhotoId, getPhotoSemanticState, getAdjustmentForPhoto, uploadTimelineSections]);
 
   return (
     <div className="detail-page">
@@ -4313,7 +4197,7 @@ function ProjectDetailInner({
       null}
 
       <div
-        className={`detail-gallery ${searchKeywordTrimmed ? 'detail-gallery--search' : ''} ${galleryMode === 'masonry' && !searchKeywordTrimmed ? 'detail-gallery--masonry' : 'detail-gallery--grid'} ${useTimelineGallery ? 'detail-gallery--timeline' : ''} ${isGalleryPreparing ? 'is-preparing' : ''}`}
+        className={`detail-gallery ${searchKeywordTrimmed ? 'detail-gallery--search' : ''} ${galleryMode === 'masonry' && !searchKeywordTrimmed ? 'detail-gallery--masonry' : 'detail-gallery--grid'} ${useTimelineGallery ? 'detail-gallery--timeline' : ''}`}
         ref={galleryRef}>
         
         {loading &&
@@ -4341,29 +4225,7 @@ function ProjectDetailInner({
           </div>
         }
 
-        {isGalleryPreparing && (
-        galleryMode === 'masonry' ?
-        <div className="detail-masonry-columns detail-masonry-columns--placeholder" style={{ '--masonry-cols': masonryColumns }}>
-              {masonryBuckets.map((bucket, colIdx) =>
-          <div className="detail-masonry-column" key={`masonry-placeholder-col-${colIdx}`}>
-                  {bucket.map(({ src, idx }) =>
-            <div className="detail-photo-item detail-photo-item--skeleton" key={`masonry-placeholder-${idx}`}>
-                      <div className="detail-photo detail-photo--skeleton" style={{ aspectRatio: `${imageRatios[src] || 1.5}` }} />
-                    </div>
-            )}
-                </div>
-          )}
-            </div> :
-
-        visiblePhotoItems.map(({ src, idx }) =>
-        <div className="detail-photo-item detail-photo-item--skeleton" key={`grid-placeholder-${idx}`}>
-                <div className="detail-photo detail-photo--skeleton" />
-              </div>
-        ))
-
-        }
-
-        {!loading && !error && galleryPrepared && (
+        {!loading && !error && (
         useTimelineGallery ?
         <div className={`detail-timeline-layout${railWide ? ' is-rail-wide' : ''}`}>
               <nav ref={railRef} className={`detail-timeline-rail${photoDragActive || fileDragActive ? ' is-drop-mode' : ''}${railExpanded ? ' is-expanded-full' : ''}`} data-file-drop-zone="1" aria-label="时间轴快速导航">
@@ -4483,18 +4345,11 @@ function ProjectDetailInner({
               </div>
             </div> :
         galleryMode === 'masonry' && !searchKeywordTrimmed ?
-        <div className="detail-masonry-columns" style={{ '--masonry-cols': masonryColumns }}>
-              {masonryBuckets.map((bucket, colIdx) =>
-          <div className="detail-masonry-column" key={`masonry-col-${colIdx}`}>
-                  {bucket.map(({ src, idx }) => renderPhotoItem(src, idx))}
-                </div>
-          )}
-            </div> :
-
+        <AlbumMasonry items={visiblePhotoItems} columns={masonryColumns} ratioFor={ratioFor} renderItem={renderPhotoItem} /> :
         visiblePhotoItems.map(({ src, idx }) => renderPhotoItem(src, idx)))
 
         }
-        {!loading && !error && galleryPrepared && hasMoreGalleryPhotos ?
+        {!loading && !error && hasMoreGalleryPhotos ?
         <div className="detail-gallery-more" ref={galleryMoreRef}>
             <Button type="tertiary" onClick={loadMoreGalleryPhotos}>
               加载更多{mediaFilter === 'video' ? '视频' : '照片'}（已显示 {visiblePhotoCount} / {mediaFilteredIndexes.length}）
