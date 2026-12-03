@@ -275,6 +275,43 @@ async function main() {
       assert.deepEqual((await updated).postDataJSON(), {projectName: '主办方重命名'});
       await page.getByRole('button', {name: '预览相册 主办方重命名', exact: true}).waitFor();
     },
+    async pinCatalog(page) {
+      await page.goto(base);
+      const manage = page.locator('#desktop-pins').getByRole('button', {name:'管理'});
+      await manage.click();
+      const dialog = page.getByRole('dialog', {name:'我的置顶'});
+      const choices = dialog.getByRole('checkbox');
+      await choices.first().waitFor();
+      const initialCount = await choices.count();
+      await choices.first().press('Space');
+      const focused = await page.evaluate(() => document.activeElement.tagName);
+      console.log('Pin library initial options and focus after checking:', initialCount, focused);
+      assert.equal(focused, 'INPUT', 'Adding a pin should keep keyboard focus in available choices');
+      assert.equal(await choices.first().evaluate(node => node === document.activeElement), true);
+      assert.equal(initialCount, 40, 'Bound the initial candidate list');
+      await dialog.getByRole('button', {name:/显示更多/}).click();
+      assert.equal(await choices.count(), 80);
+      const search = dialog.getByRole('searchbox', {name:'搜索可置顶项目'});
+      await search.fill('校庆 访谈');
+      assert.equal(await choices.count(), 2);
+      await choices.first().press('Space');
+      assert.equal(await choices.first().evaluate(node => node === document.activeElement), true);
+      await choices.first().press('Space');
+      assert.equal(await search.evaluate(node => node === document.activeElement), true);
+      await dialog.getByText('没有匹配的可置顶项目').waitFor();
+      await dialog.getByRole('button', {name:'取消置顶 校庆校友访谈'}).press('Enter');
+      assert.equal(await choices.count(), 1);
+      await search.fill('无此项目');
+      await dialog.getByText('没有匹配的可置顶项目').waitFor();
+      await search.fill('校庆');
+      await page.setViewportSize({width:390,height:844});
+      await dialog.screenshot({path:path.join(screenshotDir,'pin-catalog-390.png')});
+      assert.ok(await dialog.evaluate(node => node.scrollWidth <= node.clientWidth + 1));
+      await dialog.getByRole('button', {name:'关闭',exact:true}).click();
+      await manage.click();
+      assert.equal(await search.inputValue(), '');
+      assert.equal(await choices.count(), 40);
+    },
     async pinnedSort(page) {
       await page.goto(base);
       const grid = page.locator('.acp-pins-grid');
@@ -3152,6 +3189,12 @@ async function main() {
       let searchAttempts = 0, nextPageAttempts = 0, scopeRevoked = false;
       const sharedSummary = {id:7, folderId:'campus', albumName:'活动系列', albumCount:37, photoCount:987,
         coverUrls:['/api/image/first.jpg','/api/image/second.jpg'], mode:'read', originLabel:'来源部门'};
+      if (name === 'pinCatalog') {
+        for (let id = 2; id <= 126; id++) {
+          const title = id === 125 ? '校庆校友访谈' : id === 126 ? '校庆人物访谈' : '校园活动 ' + id;
+          testAlbums.push({...testAlbum, id, name:title, title, images:[]});
+        }
+      }
       if (name === 'largeFolderRender') {
         testGroups.push(...Array.from({ length: 400 }, (_, index) => ({
           id: 'bench-f-' + index, name: '目录 ' + index, parentId: null, projectIds: [], kind: 'manual',
@@ -3262,6 +3305,10 @@ async function main() {
             Object.assign(testAlbum, req.postDataJSON());
             return route.fulfill({json: testAlbum});
           }
+          if (name === 'pinCatalog' && p === '/api/album-desktop/state' && req.method() === 'PUT') {
+            const {userRevision} = req.postDataJSON();
+            return route.fulfill({json:{userRevision:userRevision + 1,workspaceRevision:1}});
+          }
           if (name === 'pinnedSort' && p === '/api/album-desktop/state' && req.method() === 'PUT') {
             const { preferences, userRevision } = req.postDataJSON();
             assert.equal(preferences.pins[1], 'album:9999', 'Reordering visible pins preserves the unavailable entry');
@@ -3341,7 +3388,7 @@ async function main() {
           else if (p === '/api/folder-shares/sent') data = name === 'sentFolderSummary' ? [sharedSummary] : [];
           else if (p === '/api/internal-shares/sent') data = [];
           else if (p === '/api/album-desktop') data = { albums: testAlbums, groups: testGroups, sharedAlbums: [], sharedFolders: name === 'sentFolderSummary' ? [sharedSummary] : [],
-            preferences: { pins: name === 'pinnedSort' ? ['album:1', 'album:9999', 'group:campus'] : name === 'smartFolderLayouts' ? ['group:term'] : name === 'sentFolderSummary' ? ['shared-folder:7'] : name === 'rootAlbumSelection' ? ['album:2'] : [], sharedRootAlbums:name === 'rootAlbumSelection' ? [2] : [], recentItems: [], colors: {} }, scope: { userId: 7, unitId: 1 },
+            preferences: { pins: name === 'pinCatalog' ? ['album:1'] : name === 'pinnedSort' ? ['album:1', 'album:9999', 'group:campus'] : name === 'smartFolderLayouts' ? ['group:term'] : name === 'sentFolderSummary' ? ['shared-folder:7'] : name === 'rootAlbumSelection' ? ['album:2'] : [], sharedRootAlbums:name === 'rootAlbumSelection' ? [2] : [], recentItems: [], colors: {} }, scope: { userId: 7, unitId: 1 },
             workspaceRevision: 1, userRevision: 1, canOrganize: true, canDeleteFolders: true };
           else if (p === '/api/projects/list') data = { list: [album], total: 1, hasMore: false };
           else if (p === '/api/projects/1') data = testAlbum;

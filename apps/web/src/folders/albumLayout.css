@@ -19,7 +19,7 @@
 .acp-icon { display: inline-grid; place-items: center; flex: 0 0 30px; width: 30px; height: 30px; padding: 0; color: #111; border: 0; border-radius: 8px; background: none; }
 .acp-icon:hover { background: #ffffffa6; }
 .acp-icon svg { width: 15px; height: 15px; }
-.acp-icon:disabled { opacity: .25; cursor: default; }
+.acp-icon:disabled, .acp-icon[aria-disabled="true"] { opacity: .25; cursor: default; }
 .acp-sidebar { position: sticky; top: 90px; display: flex; flex-direction: column; align-self: flex-start; gap: 12px; width: 220px; flex: 0 0 220px; max-height: calc(100dvh - 112px); }
 .acp-sidebar-directory { background: var(--liquid-glass-material-readable); border: 1px solid var(--liquid-glass-border); border-radius: var(--lg-radius); box-shadow: var(--liquid-glass-edge), 0 5px 20px #00000004; backdrop-filter: var(--liquid-glass-backdrop); }
 .acp-sidebar-directory { min-height: 0; padding: 12px; overflow-y: auto; overscroll-behavior: contain; scrollbar-width: thin; }
@@ -248,6 +248,10 @@
 .acp-opened img { width: 100%; max-height: 60vh; object-fit: contain; border-radius: 12px; display: block; }
 .acp-opened > div { display: flex; align-items: center; justify-content: space-between; padding-top: 18px; font-size: 13px; }
 .acp-personal-pins { display: grid; gap: 20px; }
+.acp-personal-pins .acp-pins-order { max-height: 32dvh; overflow-y: auto; }
+.acp-pin-candidates { display: grid; gap: 8px; min-width: 0; }
+.acp-pin-candidates label span { min-width: 0; overflow-wrap: anywhere; }
+.acp-pin-candidates .acp-text-button { justify-self: start; min-height: 44px; }
 .acp-personal-pins .acp-checks { max-height: 32vh; overflow-y: auto; gap: 2px; }
 .acp-personal-pins .acp-checks small { margin-left: auto; font-size: 10px; white-space: nowrap; color: #444; }
 .acp-pins-order { display: grid; gap: 5px; }
