@@ -69,6 +69,8 @@ import './ProjectDetail.css';
 import './mediaViewer.css';
 import { GlassReveal, ViewerDisplaySettings, useViewerAppearance } from './ui/Glass';
 import useMediaViewerDialog from './useMediaViewerDialog';
+import { cycleDialogTab } from './ui/dialogFocus';
+import { isComposingKey } from './utils/keyboard';
 import useNavigation, { useNavigationState } from './useNavigation';
 import { navigate, getNavigation, navigatePhotoSearch, openMediaRoute, closeMediaRoute } from './utils/navigation';
 import { getProjectById, updateProject, deleteProject } from './services/projectService';
@@ -778,17 +780,11 @@ function ProjectDetailInner({
   };
 
   const handleActionSheetKey = event => {
+    if (event.defaultPrevented || isComposingKey(event)) return;
     if (event.key === 'Escape') {
       event.preventDefault();
       closeActionSheet();
-    }
-    if (event.key !== 'Tab') return;
-    const controls = actionSheetRef.current?.querySelectorAll('button:not(:disabled), input:not(:disabled)');
-    const first = controls?.[0], last = controls?.[controls.length - 1];
-    if (event.shiftKey && document.activeElement === first || !event.shiftKey && document.activeElement === last) {
-      event.preventDefault();
-      (event.shiftKey ? last : first)?.focus();
-    }
+    } else if (event.key === 'Tab') cycleDialogTab(event, event.currentTarget);
   };
 
   React.useEffect(() => {
