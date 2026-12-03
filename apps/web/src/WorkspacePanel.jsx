@@ -5,16 +5,19 @@ import { Button, GlassSelect, Input, Modal, MotionModal, SegmentedControl, Toast
 import { IconChevronRight, IconShare } from './ui/icons';
 import {
   listWorkspaceAlbums,
-  listReceivedShares, listSentShares, getInternalShare, createInternalShare,
+  getInternalShare, createInternalShare,
   retryInternalCopy,
   revokeInternalShare, listUnitMembers, searchUnitCandidates, listRecipients,
   setUnitMember, removeUnitMember, listFaceGrants, grantFaceSearch, revokeFaceSearch,
-  listPublicShares, createPublicShare, revokePublicShare, listPendingPublicPhotos, approvePublicPhotos,
+  createPublicShare, revokePublicShare, listPendingPublicPhotos, approvePublicPhotos,
   getAiWorkspaceStats,
-  listReceivedFolderShares, listSentFolderShares, createFolderShare, revokeFolderShare, retryFolderCopy,
+  createFolderShare, revokeFolderShare, retryFolderCopy,
 } from './services/workspaceService';
 import { publicEntryUrl } from './services/networkService';
 import useShareLink from './useShareLink';
+import {
+  publicRecords, receivedRecords, sentAlbumRecords, sentFolderRecords, sentRecords, ShareRecordStatus, useShareRecords,
+} from './ShareRecords';
 import { copyText } from './utils/clipboard';
 import { buildAlbumUploadUrl } from './utils/albumUploadLink';
 import { memberRoleLabel } from './utils/accessRoles';
@@ -65,10 +68,13 @@ export default function WorkspacePanel({ visible, onClose, workspaceInfo, initia
   const canManage = workspaceInfo?.access?.canManageMembers ?? Boolean(workspaceInfo?.collegeAdmin || activeUnit?.role === 'manager');
   const canManageAccounts = workspaceInfo?.access?.canManageAccounts === true;
   const canShare = workspaceInfo?.access?.canShare ?? Boolean(workspaceInfo?.collegeAdmin || ['editor', 'manager'].includes(activeUnit?.role));
-  const [tab, setTab] = React.useState('received');
-  const [received, setReceived] = React.useState([]);
-  const [sent, setSent] = React.useState([]);
-  const [publicShares, setPublicShares] = React.useState([]);
+  const openingTab = itemShare ? (canShare ? 'create' : 'sent')
+    : initialTab === 'members' && canManage ? 'members'
+      : initialPhotoIds.length || initialProjectId ? 'create' : 'received';
+  const [tab, setTab] = React.useState(openingTab);
+  const sentSource = folderShareFolderId ? sentFolderRecords : albumShareProjectId ? sentAlbumRecords : sentRecords;
+  const sources = { received: receivedRecords, sent: sentSource, public: publicRecords };
+  const [records, refreshLists] = useShareRecords(visible && activeUnitId ? sources[tab] : null, activeUnitId);
   const { copyShareLink, shareLinkDialog } = useShareLink();
   const [projects, setProjects] = React.useState([]);
   const [members, setMembers] = React.useState([]);
@@ -111,39 +117,29 @@ export default function WorkspacePanel({ visible, onClose, workspaceInfo, initia
     closeTimer.current = window.setTimeout(onClose, 220);
   };
 
-  const refreshLists = React.useCallback(async () => {
-    const [inbox, outbox, publicLinks] = await Promise.all([
-      itemShare ? [] : Promise.all([listReceivedShares(), listReceivedFolderShares()]).then(rows => rows.flat()),
-      folderShareFolderId ? listSentFolderShares() : itemShare ? listSentShares()
-        : Promise.all([listSentShares(), listSentFolderShares()]).then(rows => rows.flat()),
-      listPublicShares(),
-    ]);
-    setReceived(Array.isArray(inbox) ? inbox : []);
-    setSent(Array.isArray(outbox) ? outbox : []);
-    setPublicShares(Array.isArray(publicLinks) ? publicLinks : []);
-  }, [folderShareFolderId, itemShare]);
-
   React.useEffect(() => {
-    if (!visible || !activeUnitId) return undefined;
-    let live = true;
-    setTab(itemShare ? (canShare ? 'create' : 'sent')
-      : initialTab === 'members' && canManage ? 'members'
-        : (initialPhotoIds.length || initialProjectId ? 'create' : 'received'));
-    setProjectId(albumShareProjectId ? String(albumShareProjectId) : (initialProjectId ? String(initialProjectId) : ''));
+    setTab(openingTab);
+    setProjectId(String(albumShareProjectId || initialProjectId || ''));
     setDetail(null);
-    Promise.all([
-      refreshLists(),
-      itemShare ? null : listWorkspaceAlbums().then((rows) => {
-        if (live) setProjects(rows || []);
-      }),
-      !itemShare && canManage ? listUnitMembers(activeUnitId).then((rows) => { if (live) setMembers(rows || []); }) : null,
-      !itemShare && canManage ? getAiWorkspaceStats().then((data) => { if (live) setAiStats(data.rows || []); }) : null,
-      !itemShare && workspaceInfo?.collegeAdmin ? listFaceGrants().then((rows) => { if (live) setFaceGrants(rows || []); }) : null,
-    ]).catch((err) => { if (live) Toast.error(err.message || '工作空间加载失败'); });
-    return () => { live = false; };
-  }, [visible, activeUnitId, initialProjectId, initialTab, initialPhotoIds.length, albumShareProjectId, folderShareFolderId, itemShare, canManage, canShare,
-    workspaceInfo?.collegeAdmin, refreshLists]);
+  }, [activeUnitId, albumShareProjectId, folderShareFolderId, initialProjectId, openingTab]);
 
+  const needsProjects = !itemShare && (tab === 'public' || (tab === 'create' && !initialPhotoIds.length));
+  const needsMembers = !itemShare && canManage && tab === 'members';
+  React.useEffect(() => {
+    if (!visible || !activeUnitId || (!needsProjects && !needsMembers)) return;
+    let live = true;
+    Promise.all([
+      needsProjects && listWorkspaceAlbums().then(rows => { if (live) setProjects(rows || []); }),
+      needsMembers && listUnitMembers(activeUnitId).then(rows => { if (live) setMembers(rows || []); }),
+      needsMembers && getAiWorkspaceStats().then(data => { if (live) setAiStats(data.rows || []); }),
+      needsMembers && workspaceInfo?.collegeAdmin && listFaceGrants().then(rows => { if (live) setFaceGrants(rows || []); }),
+    ]).catch(err => { if (live) Toast.error(err.message || '工作空间加载失败'); });
+    return () => { live = false; };
+  }, [visible, activeUnitId, needsProjects, needsMembers, workspaceInfo?.collegeAdmin]);
+
+  const received = React.useMemo(() => tab === 'received' && records ? [...records.albums, ...records.folders] : [], [records, tab]);
+  const sent = tab === 'sent' && records ? [...records.albums, ...records.folders] : [];
+  const publicShares = records?.links || [];
   const visibleSent = folderShareFolderId ? sent.filter(share => share.folderId === folderShareFolderId && share.mode !== 'public') : albumShareProjectId
     ? sent.filter((share) => share.shareType === 'album' && Number(share.projectId) === albumShareProjectId)
     : sent.filter(share => share.mode !== 'public');
@@ -177,8 +173,8 @@ export default function WorkspacePanel({ visible, onClose, workspaceInfo, initia
     if (!visible || !received.some((share) => share.mode === 'copy' && !['ready', 'failed'].includes(share.copyStatus))) {
       return undefined;
     }
-    const timer = setInterval(() => { refreshLists().catch(() => {}); }, 3000);
-    return () => clearInterval(timer);
+    const timer = setTimeout(refreshLists, 3000);
+    return () => clearTimeout(timer);
   }, [visible, received, refreshLists]);
 
   const openDetail = async (share) => {
@@ -201,9 +197,9 @@ export default function WorkspacePanel({ visible, onClose, workspaceInfo, initia
     finally { setBusy(false); }
   };
 
-  const refreshAfterShareChange = () => refreshLists().catch(() => {
-    Toast.warning('分享已保存，记录列表未能刷新');
-  });
+  const refreshAfterShareChange = async () => {
+    if (!await refreshLists()) Toast.warning('分享已保存，记录列表未能刷新');
+  };
 
   const submitShare = async () => {
     const selectedProjectId = albumShareProjectId || Number(projectId);
@@ -220,7 +216,6 @@ export default function WorkspacePanel({ visible, onClose, workspaceInfo, initia
       };
       if (folderShareFolderId) await createFolderShare({ ...body, shareType: 'folder', folderId: folderShareFolderId });
       else await createInternalShare(body);
-      await refreshAfterShareChange();
       setTab('sent');
       Toast.success(mode === 'copy' ? '已开始生成独立副本' : '分享已创建');
     } catch (err) { Toast.error(err.message || '创建分享失败'); }
@@ -394,7 +389,8 @@ export default function WorkspacePanel({ visible, onClose, workspaceInfo, initia
         </div> : null}
 
         {tab === 'received' && <div className="workspace-section">
-          {!received.length ? <div className="workspace-empty">暂无收到的分享</div> : received.map((share) => {
+          <ShareRecordStatus records={records} onRetry={refreshLists} emptyText={!received.length && '暂无收到的分享'} />
+          {received.map((share) => {
             const copy = parseCopyResult(share.copyResult);
             const origin = [share.sourceOrganizationName, share.sourceUnitName].filter(Boolean).join(' / ');
             return <div className="workspace-row" key={`${share.shareType}-${share.id}`}>
@@ -443,7 +439,8 @@ export default function WorkspacePanel({ visible, onClose, workspaceInfo, initia
         </div>}
 
         {tab === 'sent' && <div className="workspace-section">
-          {!visibleSent.length ? <div className="workspace-empty">还没有发出的部门分享</div> : visibleSent.map((share) =>
+          <ShareRecordStatus records={records} onRetry={refreshLists} emptyText={!visibleSent.length && '还没有发出的部门分享'} />
+          {visibleSent.map((share) =>
             <div className="workspace-row" key={`${share.shareType}-${share.id}`}>
               <div className="workspace-row-main">
                 <strong>{share.albumName || '照片集合'}</strong>
@@ -552,6 +549,7 @@ export default function WorkspacePanel({ visible, onClose, workspaceInfo, initia
             </WorkspaceSelect></label>
             {publicAction}
           </div>}
+          <ShareRecordStatus records={records} onRetry={refreshLists} />
           {visiblePublicShares.map((share) => <div className="workspace-row" key={share.code}>
             <div className="workspace-row-main">
               <strong>{share.albumName || share.title || '照片集合'}</strong>

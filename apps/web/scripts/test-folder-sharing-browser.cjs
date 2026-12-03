@@ -44,7 +44,7 @@ const artifacts = process.env.MAMAGE_FOLDER_SHARE_QA_DIR;
           count: 1, unitId: 1, createdAt: '2026-10-01', updatedAt: '2026-10-22', image: '/api/image/fixture.jpg', canEdit: true }));
         const originalGroups = [{ id:'root', name:'测试共享文件夹', kind:'manual', parentId:null, projectIds:[76,78], createdBy:7, canEdit:true, color:'#516575', tint:'#e3ecef' },
           { id:'child', name:'子文件夹', kind:'manual', parentId:'root', projectIds:[77], createdBy:7, canEdit:true }];
-        const received = { id:6, folderId:'root', albumName:'收到的文件夹', mode:'read', albumCount:2, photoCount:28,
+        const received = { id:6, shareType:'folder', folderId:'root', albumName:'收到的文件夹', mode:'read', albumCount:2, photoCount:28,
           coverUrls:['/api/image/fixture.jpg'], originLabel:'学院 / 来源部门' };
         const direct = { ...albums[0], id: 79, name: '收到的相册', title: '收到的相册', isShared: true, canEdit: false,
           originLabel: received.originLabel, shareMode: 'read' };
@@ -125,6 +125,30 @@ const artifacts = process.env.MAMAGE_FOLDER_SHARE_QA_DIR;
           ? page.locator('.acp-collection[aria-label="测试共享文件夹"] .acp-collection-caption.is-visible .card-sharing-status')
           : page.getByRole('button',{name:'浏览文件夹 测试共享文件夹',exact:true}).locator('.card-sharing-status');
         await folderBadge().waitFor();assert.match(await folderBadge().getAttribute('title'),/已共享至 接收部门、另一个名称比较长的部门.*实时共享.*公开分享已开启/);
+        if (exerciseCopyFallback) {
+          const receivedAlbums = '**/api/internal-shares/received';
+          const unrelatedRequests = [];
+          const recordListRead = request => {
+            if (/\/api\/(?:share\/mine|(?:internal|folder)-shares\/sent|workspaces\/(?:albums|\d+\/members|stats\/ai|face-search\/grants))$/.test(new URL(request.url()).pathname)) unrelatedRequests.push(request.url());
+          };
+          page.on('request', recordListRead);
+          await page.route(receivedAlbums, route => route.fulfill({status: 500, json: {message: '读取失败'}}));
+          await page.getByRole('button', {name: /账户菜单/}).click();
+          await page.getByRole('button', {name: '工作空间管理', exact:true}).click();
+          const workspace = page.getByRole('dialog', {name:'测试部门'});
+          await workspace.getByText('收到的文件夹', {exact:true}).waitFor({timeout:3500});
+          const failed = workspace.getByRole('alert').filter({hasText:'相册分享记录加载失败'});
+          await failed.waitFor();
+          assert.equal(await workspace.getByText('暂无收到的分享').count(), 0);
+          assert.equal(unrelatedRequests.length, 0, 'Opening the inbox must only load received shares');
+          await page.unroute(receivedAlbums);
+          await failed.getByRole('button', {name:'重试'}).click();
+          await failed.waitFor({state:'detached'});
+          await workspace.getByText('收到的文件夹', {exact:true}).waitFor();
+          await page.keyboard.press('Escape');
+          await workspace.waitFor({state:'detached'});
+          page.off('request', recordListRead);
+        }
         if (style === 'glass') {
           if (width < 800) await page.getByRole('button', { name: '打开相册目录' }).click();
           const directory = page.getByRole('navigation', { name: '相册目录' });
@@ -394,6 +418,9 @@ const artifacts = process.env.MAMAGE_FOLDER_SHARE_QA_DIR;
           assert.equal(await link.inputValue(), base + '/share/folder-public');
           await page.getByRole('button', { name: '完成', exact: true }).click();
           await page.getByText('分享已保存，记录列表未能刷新', { exact: true }).waitFor();
+          const failedPublic = dialog.getByRole('alert').filter({hasText:'公开链接记录加载失败'});
+          await failedPublic.getByRole('button', {name:'重试'}).click();
+          await failedPublic.waitFor({state:'detached'});
           assert.equal(posts.filter(post => post.p === '/api/folder-shares' && post.body.mode === 'public').length, 1);
         }
         await page.waitForFunction(()=>document.querySelector('.workspace-dialog .mamage-modal-footer .mamage-button-primary')?.disabled === false);

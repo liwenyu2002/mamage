@@ -23,7 +23,7 @@ import { CollectionCard, AlbumShortcut, AlbumDirectory } from './folders/GlassFo
 import FolderColumns from './folders/FolderColumns';
 import useNavigation, { useNavigationState } from './useNavigation';
 import NewShares from './NewShares';
-import { listSentShares, listSentFolderShares } from './services/workspaceService';
+import { sentRecords, ShareRecordStatus, useShareRecords } from './ShareRecords';
 import { navigate, goBack, withoutParams } from './utils/navigation';
 import ScopedPhotoSearch from './ScopedPhotoSearch';
 
@@ -978,25 +978,8 @@ function DesktopContent({ initial, userId, workspaceName, organizationName, onOp
     </div>}
   </ScopedPhotoSearch> : null;
   const [shareTab, setShareTab] = React.useState('received');
-  const [sentShares, setSentShares] = React.useState(null);
-  const [sentRetry, setSentRetry] = React.useState(0);
-  React.useEffect(() => {
-    setSentShares(null);
-    if (!sharedView || sharingOpen) return;
-    const controller = new AbortController();
-    const options = { signal: controller.signal };
-    Promise.allSettled([listSentShares(options), listSentFolderShares(options)]).then(([albums, folders]) => {
-      if (controller.signal.aborted) return;
-      const failed = [];
-      const rows = (result, label) => {
-        if (result.status === 'fulfilled' && Array.isArray(result.value)) return result.value;
-        failed.push(label);
-        return [];
-      };
-      setSentShares({ albums: rows(albums, '相册'), folders: rows(folders, '文件夹'), failed });
-    });
-    return () => controller.abort();
-  }, [sharedView, sharingOpen, sentRetry]);
+  const [sentShares, refreshSent] = useShareRecords(sharedView && !sharingOpen ? sentRecords : null,
+    `${userId}/${initial.scope?.organizationId}/${initial.scope?.unitId}`);
   const sentCount = sentShares && !sentShares.failed.length ? sentShares.albums.length + sentShares.folders.length : null;
   const shareCount = shareTab === 'sent' ? sentCount : receivedCount;
   const dockInactive = Boolean(creatingInGroup || addingAlbums || editingAlbum || deletingGroup || deletingSelection ||
@@ -1089,11 +1072,8 @@ function DesktopContent({ initial, userId, workspaceName, organizationName, onOp
                     canOrganize={Boolean(owned && canOrganize && groups.some(canEditFolder))} />;
                   })}
               </div></div> : null}
-              {!sentShares && <p className="acp-empty" role="status">正在读取分享记录…</p>}
-              {sentShares?.failed.length > 0 && <div className="desktop-save-error" role="alert">
-                <span>{sentShares.failed.join('和')}分享记录加载失败</span><Button onClick={() => setSentRetry(value => value + 1)}>重试</Button>
-              </div>}
-              {sentCount === 0 ? <p className="acp-empty">你还没有把文件分享给其他小组</p> : null}
+              <ShareRecordStatus records={sentShares} onRetry={refreshSent} desktop
+                emptyText={sentCount === 0 && '你还没有把文件分享给其他小组'} />
             </div>}
           </> : home ? <>
             {visiblePins.length > 0 && <section className="acp-pins-section" id="desktop-pins" data-desktop-section="pins"><span className="acp-section-spotlight" aria-hidden="true" /><div className="acp-section-heading"><div className="acp-section-name"><h2>我的置顶</h2><span className="acp-personal-label">仅自己可见</span></div><button className="acp-text-button" onClick={() => setPinsModal(true)}>管理 <IconSliders /></button></div>

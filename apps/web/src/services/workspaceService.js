@@ -10,14 +10,14 @@ export const setActiveWorkspace = async (unitId) => {
   return result;
 };
 
-export const listReceivedShares = () => request('/api/internal-shares/received');
+export const listReceivedShares = options => request('/api/internal-shares/received', options);
 export const listSentShares = options => request('/api/internal-shares/sent', options);
 export const getInternalShare = (id, offset = 0) => request(`/api/internal-shares/${id}`, {
   data: { offset },
 });
 export const createInternalShare = (data) => request('/api/internal-shares', { method: 'POST', data });
 export const revokeInternalShare = (id) => request(`/api/internal-shares/${id}/revoke`, { method: 'POST' });
-export const listReceivedFolderShares = () => request('/api/folder-shares/received');
+export const listReceivedFolderShares = options => request('/api/folder-shares/received', options);
 export const listSentFolderShares = options => request('/api/folder-shares/sent', options);
 export const getFolderShare = (id) => request(`/api/folder-shares/${id}`, { timeoutMs: 20000 });
 export const createFolderShare = (data) => request('/api/folder-shares', { method: 'POST', data });
@@ -41,7 +41,7 @@ export const grantFaceSearch = (userId, canManage = false) => request(`/api/work
 export const revokeFaceSearch = (userId) => request(`/api/workspaces/face-search/${userId}`, {
   method: 'DELETE',
 });
-export const listPublicShares = () => request('/api/share/mine');
+export const listPublicShares = options => request('/api/share/mine', options);
 export const createPublicShare = (data) => request('/api/share', { method: 'POST', data });
 export const revokePublicShare = (code) => request(`/api/share/${code}/revoke`, { method: 'POST' });
 export const listPendingPublicPhotos = (code) => request(`/api/share/${code}/pending`);
