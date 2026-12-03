@@ -18,7 +18,7 @@ import { AI_QUALITY_TAGS, getAISelectionLabel, getAISelectionColor, formatAiQual
 import { appendTagDraft, readAlbumTags, readPhotoTags } from './utils/photoTags';
 import TagEditor from './TagEditor';
 import { albumEditPayload } from './utils/albumMetadata';
-import { eventDateKey } from './utils/projectCalendar';
+import { eventDateKey, localMinute } from './utils/projectCalendar';
 import { extractFaceNames } from './utils/photoPeople';
 // src/ProjectDetail.jsx
 import { getUser } from './services/accountService';
@@ -2036,25 +2036,9 @@ function ProjectDetailInner({
   const updatedRaw = resolvedProject?.updatedAt ?? resolvedProject?.updated_at ?? resolvedProject?.modifiedAt ?? resolvedProject?.modified_at ?? null;
   const date = resolvedProject?.date ?? resolvedProject?.shootDate ?? resolvedProject?.updatedAt ?? resolvedProject?.createdAt ?? '';
 
-  const formatToMinute = (val) => {
-    if (!val && val !== 0) return null;
-    try {
-      const dt = typeof val === 'string' || typeof val === 'number' ? new Date(val) : val instanceof Date ? val : new Date(String(val));
-      if (isNaN(dt.getTime())) return null;
-      const y = dt.getFullYear();
-      const m = String(dt.getMonth() + 1).padStart(2, '0');
-      const d = String(dt.getDate()).padStart(2, '0');
-      const hh = String(dt.getHours()).padStart(2, '0');
-      const mm = String(dt.getMinutes()).padStart(2, '0');
-      return `${y}-${m}-${d} ${hh}:${mm}`;
-    } catch (e) {
-      return null;
-    }
-  };
-
   const startText = eventDateKey(startRaw);
-  const createdText = formatToMinute(createdRaw);
-  const updatedText = formatToMinute(updatedRaw);
+  const createdText = localMinute(createdRaw);
+  const updatedText = localMinute(updatedRaw);
   const count = resolvedProject?.photoCount ?? resolvedProject?.count ?? images.length;
   const coverSrc = resolvedProject?.coverSrc ||
   resolvedProject?.coverThumbUrl ||

@@ -216,6 +216,9 @@ async function main() {
       const root = page.locator('#desktop-root-albums');
       const dock = page.getByRole('navigation',{name:'小组空间底部操作'});
       await root.locator('.desktop-album').first().waitFor();
+      const cardDate = id => root.locator('.desktop-album').filter({has:page.getByRole('button',{name:'更多操作 顶层活动 ' + id,exact:true})}).locator('.project-card__date');
+      assert.equal(await cardDate(3).getAttribute('title'), '开展于 2026-01-01');
+      assert.equal(await cardDate(4).getAttribute('title'), '创建于 2026-01-08');
       await dock.getByRole('button',{name:'选择',exact:true}).click();
       await root.getByRole('checkbox',{name:'选择相册 顶层活动 12',exact:true}).check();
       await dock.getByRole('button',{name:'完成选择，已选 1 项'}).waitFor();
@@ -2602,7 +2605,7 @@ async function main() {
       if (process.env.NAV_CASE && process.env.NAV_CASE !== name) continue;
       const editingMetadata = name === 'albumMetadataEdit' || name === 'desktopAlbumEdit';
       const context = await browser.newContext({ viewport: { width: 1440, height: 900 }, reducedMotion: 'reduce',
-        timezoneId: editingMetadata ? 'America/Los_Angeles' : undefined,
+        timezoneId: editingMetadata || name === 'rootAlbumSelection' ? 'America/Los_Angeles' : undefined,
         serviceWorkers: 'block', hasTouch: name === 'stationPhotoMobile' });
       const errors = [], writes = [];
       const discardedDrafts = new Set();
@@ -2614,7 +2617,7 @@ async function main() {
       const testAlbum = { ...album, images: testPhotos, count: testPhotos.length };
       if (name === 'desktopAlbumEdit') await context.addInitScript(() => localStorage.setItem('mamage-folder-style:v1:7', 'classic'));
       if (editingMetadata) Object.assign(testAlbum, {
-        projectName: album.name, eventDate: '2026-01-01', tags: ['跨年'], description: '保留活动说明',
+        projectName: album.name, eventDate: '2026-01-01', createdAt: '2026-01-09T02:30:00Z', tags: ['跨年'], description: '保留活动说明',
       });
       const testAlbums = name === 'paginationRestore'
         ? Array.from({ length: 26 }, (_, i) => ({ ...album, id: i + 1, name: `Album ${i + 1}`, eventDate: `2026-10-${String(i + 1).padStart(2, '0')}` }))
@@ -2638,6 +2641,10 @@ async function main() {
       }
       if (name === 'rootAlbumSelection') {
         for (let id = 2; id <= 27; id++) testAlbums.push({...testAlbum,id,name:'顶层活动 '+id,groups:[],isShared:id===2});
+      }
+      if (name === 'rootAlbumSelection') {
+        Object.assign(testAlbums.find(item => item.id === 3), { eventDate: '2026-01-01', createdAt: '2026-01-09T02:30:00Z' });
+        Object.assign(testAlbums.find(item => item.id === 4), { createdAt: '2026-01-09T02:30:00Z' });
       }
       if (name === 'smartFolderLayouts') {
         Object.assign(testAlbum, {year:'2026',name:'开学活动'});

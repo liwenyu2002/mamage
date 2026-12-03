@@ -1,3 +1,4 @@
+import { CALENDAR_DATE, localMinute } from './utils/projectCalendar';
 import { isComposingKey } from './utils/keyboard';
 import { bindTabWorkspace } from './services/sessionToken';
 import { workspaceHeaders } from './utils/workspaceHeaders.mjs';
@@ -61,7 +62,6 @@ const CollegeWindow = lazyWithPreload(() => import(/* webpackChunkName: "college
 const PROJECT_PAGE_SIZE = 24;
 const SEARCH_SUGGESTIONS = ['拿话筒的人', '迎新活动', '举奖杯的人', '颁奖合影', '穿白衣服的人', '多人合影'];
 const SEARCH_SUGGESTION_KEY = 'mamage-search-suggestion:v1';
-const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 
 const MEDIA_STUDIO_PLATFORMS = [
 { key: 'wechat_article', label: '推文', path: '/function/wechat-composer', editor: 'wechat' },
@@ -83,22 +83,6 @@ function mediaPlatformFromPath(pathname) {
   if (path === '/function/ai-writer') return MEDIA_STUDIO_PLATFORMS.find((item) => item.key === 'press_release');
   if (path === '/function' || path === '/function/group-rescue' || path.startsWith('/function/')) return DEFAULT_MEDIA_PLATFORM;
   return null;
-}
-
-function formatHeaderDate(val) {
-  if (!val && val !== 0) return '';
-  try {
-    const dt = typeof val === 'string' || typeof val === 'number' ? new Date(val) : val instanceof Date ? val : new Date(String(val));
-    if (Number.isNaN(dt.getTime())) return '';
-    const y = dt.getFullYear();
-    const m = String(dt.getMonth() + 1).padStart(2, '0');
-    const d = String(dt.getDate()).padStart(2, '0');
-    const hh = String(dt.getHours()).padStart(2, '0');
-    const mm = String(dt.getMinutes()).padStart(2, '0');
-    return `${y}-${m}-${d} ${hh}:${mm}`;
-  } catch (e) {
-    return '';
-  }
 }
 
 function LazyPanel({ children, title = '正在加载功能' }) {
@@ -323,8 +307,8 @@ function AppSession() {
       const saved = JSON.parse(String(localStorage.getItem('mamage_project_date_filter') || ''));
       if (saved && typeof saved === 'object') {
         return {
-          from: DATE_RE.test(saved.from) ? saved.from : '',
-          to: DATE_RE.test(saved.to) ? saved.to : ''
+          from: CALENDAR_DATE.test(saved.from) ? saved.from : '',
+          to: CALENDAR_DATE.test(saved.to) ? saved.to : ''
         };
       }
     } catch (e) {/* ignore */}
@@ -353,8 +337,8 @@ function AppSession() {
         demo: isDemoPath,
         sort: projectSort.key,
         order: projectSort.order,
-        dateFrom: DATE_RE.test(projectDateFilter.from) ? projectDateFilter.from : undefined,
-        dateTo: DATE_RE.test(projectDateFilter.to) ? projectDateFilter.to : undefined
+        dateFrom: CALENDAR_DATE.test(projectDateFilter.from) ? projectDateFilter.from : undefined,
+        dateTo: CALENDAR_DATE.test(projectDateFilter.to) ? projectDateFilter.to : undefined
       });
       if (latestRequestRef.current !== currentToken) return;
 
@@ -720,8 +704,8 @@ function AppSession() {
       description: currentProject.description,
       originLabel: currentProject.originLabel,
       count: currentProject.count,
-      createdText: formatHeaderDate(currentProject.createdAt),
-      updatedText: formatHeaderDate(currentProject.updatedAt),
+      createdText: localMinute(currentProject.createdAt),
+      updatedText: localMinute(currentProject.updatedAt),
       coverSrc: currentProject.coverSrc || currentProject.cover || currentProject.thumbnails?.[0] || currentProject.images?.[0] || ''
     } : {};
     return {

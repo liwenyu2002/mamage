@@ -1,3 +1,4 @@
+import { localMinute } from './utils/projectCalendar';
 import { hasOpenModal, isComposingKey } from './utils/keyboard';
 import ComposerCardAction from './wechat/ComposerCardAction';
 import { workspaceHeaders } from './utils/workspaceHeaders.mjs';
@@ -98,11 +99,7 @@ function normalizeDbBlock(row) {
 
 // 存档记录里的 updatedAt（ISO 字符串）→ 列表展示用的本地时间短格式；解析失败原样兜底
 function formatArchiveTime(iso) {
-  if (!iso) return '';
-  const d = new Date(iso);
-  if (Number.isNaN(d.getTime())) return String(iso).slice(0, 16).replace('T', ' ');
-  const pad = (n) => String(n).padStart(2, '0');
-  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  return localMinute(iso) || String(iso ?? '').slice(0, 16).replace('T', ' ');
 }
 
 // 新建/首次保存未命名推文时的默认文件名（带创建时刻，便于在文件管理器里区分）

@@ -1,12 +1,23 @@
+export const CALENDAR_DATE = /^\d{4}-\d{2}-\d{2}$/;
+
 export function calendarDateKey(date = new Date()) {
   return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`;
 }
 
 export function eventDateKey(value) {
-  if (!value) return '';
-  if (typeof value === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(value)) return value;
+  if (!value && value !== 0) return '';
+  if (typeof value === 'string' && CALENDAR_DATE.test(value)) return value;
   const date = new Date(value);
   return Number.isFinite(date.getTime()) ? calendarDateKey(date) : '';
+}
+
+// Calendar days carry no timezone. Timestamps are displayed in the viewer's local time.
+export function localMinute(value) {
+  if (!value && value !== 0) return '';
+  if (typeof value === 'string' && CALENDAR_DATE.test(value)) return value;
+  const date = new Date(value);
+  if (!Number.isFinite(date.getTime())) return '';
+  return `${calendarDateKey(date)} ${String(date.getHours()).padStart(2, '0')}:${String(date.getMinutes()).padStart(2, '0')}`;
 }
 
 function localDate(key) {

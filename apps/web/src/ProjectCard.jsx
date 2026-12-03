@@ -6,6 +6,7 @@ import { warmProjectPreviewImages } from './services/projectPreviewWarmup';
 import { resolveAssetUrl } from './services/request';
 import { pickProjectPreviewSrc as pickThumbSrc, projectPreviewSourceKey, findProjectPreviewPhotoId } from './utils/projectPreviewPhotos';
 import { IconGridView, IconListView, IconSimilarStack, IconStar } from './ui/icons';
+import { eventDateKey } from './utils/projectCalendar';
 import CardSharingStatus from './CardSharingStatus';
 import { cardSharingStatus, sharingStatusText } from './utils/sharingStatus';
 import './ProjectCard.css';
@@ -87,6 +88,7 @@ function ProjectCard({
   title,
   subtitle,
   date,
+  eventDate,
   startDate,
   createdAt,
   updatedAt,
@@ -335,34 +337,10 @@ function ProjectCard({
     return () => controller.abort();
   }, [warmupKey, isVisible, previewExpanded, selectionMode]);
 
-  const formatDay = (d) => {
-    if (!d) return null;
-    try {
-      const dt = typeof d === 'string' ? new Date(d) : (d instanceof Date ? d : new Date(String(d)));
-      if (Number.isNaN(dt.getTime())) {
-        const s = String(d || '');
-        return s.length >= 10 ? s.slice(0, 10) : s;
-      }
-      const y = dt.getFullYear();
-      const m = String(dt.getMonth() + 1).padStart(2, '0');
-      const day = String(dt.getDate()).padStart(2, '0');
-      return `${y}-${m}-${day}`;
-    } catch (e) {
-      return String(d || '').slice(0, 10);
-    }
-  };
-
-  let dateLabel = '';
-  let dateText = null;
-  if (startDate) {
-    dateLabel = '开展于';
-    dateText = formatDay(startDate);
-  } else if (createdAt) {
-    dateLabel = '创建于';
-    dateText = formatDay(createdAt);
-  } else if (date) {
-    dateText = formatDay(date);
-  }
+  const activityDate = eventDate || startDate;
+  const cardDate = activityDate || createdAt || date;
+  const dateLabel = activityDate ? '开展于' : createdAt ? '创建于' : '';
+  const dateText = eventDateKey(cardDate) || String(cardDate ?? '').slice(0, 10);
 
   const descText = (description && String(description).trim())
     ? truncateText(description, 40)
