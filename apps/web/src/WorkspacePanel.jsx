@@ -106,6 +106,12 @@ export default function WorkspacePanel({ visible, onClose, workspaceInfo, initia
   const uploadLinkInput = React.useRef(null);
   const uploadLink = albumShareProjectId ? buildAlbumUploadUrl(albumShareProjectId, activeUnitId, publicEntryUrl()) : '';
   const expiryOptions = mode === 'collaborate' ? TIMED_EXPIRY_OPTIONS : INTERNAL_EXPIRY_OPTIONS;
+  const shareTargets = (workspaceInfo?.shareTargets || [])
+    .filter((unit) => Number(unit.id) !== Number(activeUnitId));
+  const targetNameCounts = new Map();
+  if (albumShareProjectId) {
+    for (const { name } of shareTargets) targetNameCounts.set(name, (targetNameCounts.get(name) || 0) + 1);
+  }
 
   const changeMode = (next) => {
     setMode(next);
@@ -470,9 +476,11 @@ export default function WorkspacePanel({ visible, onClose, workspaceInfo, initia
         {tab === 'create' && canShare && (itemShare ? <div className="workspace-album-form">
           <div className="workspace-album-fields">
             <GlassSelect label="接收部门" value={targetUnitId} placeholder="选择部门"
-              options={(workspaceInfo?.shareTargets || [])
-                .filter((unit) => Number(unit.id) !== Number(activeUnitId))
-                .map((unit) => ({ value: String(unit.id), label: unit.name }))}
+              className={albumShareProjectId ? 'workspace-album-department' : undefined}
+              options={shareTargets.map(({ id, name }) => ({
+                value: String(id),
+                label: targetNameCounts.get(name) > 1 ? `${name} · 部门编号 ${id}` : name,
+              }))}
               onChange={(next) => { setTargetUnitId(String(next)); setTargetUserId(''); }} />
             <GlassSelect label="接收人" value={targetUserId} disabled={!targetUnitId}
               options={targetUnitId ? [
@@ -502,8 +510,7 @@ export default function WorkspacePanel({ visible, onClose, workspaceInfo, initia
           <label className="workspace-field"><span className="workspace-field-label">接收部门</span>
             <WorkspaceSelect value={targetUnitId} onChange={(event) => { setTargetUnitId(event.target.value); setTargetUserId(''); }}>
               <option value="">选择部门</option>
-              {(workspaceInfo?.shareTargets || []).filter((unit) => Number(unit.id) !== Number(activeUnitId))
-                .map((unit) => <option key={unit.id} value={unit.id}>{unit.name}</option>)}
+              {shareTargets.map((unit) => <option key={unit.id} value={unit.id}>{unit.name}</option>)}
             </WorkspaceSelect>
           </label>
           <label className="workspace-field"><span className="workspace-field-label">接收人</span>

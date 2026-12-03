@@ -52,6 +52,11 @@
   gap: 16px;
 }
 
+.workspace-album-department .mamage-glass-select-trigger span {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
 .workspace-mode-list label:focus-within { outline: 2px solid var(--glass-focus); outline-offset: -2px; }
 
 .workspace-section {
