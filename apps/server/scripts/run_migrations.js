@@ -18,6 +18,7 @@ try {
 const fs = require('fs');
 const path = require('path');
 const { pool } = require('../db');
+const { acquireJobLock } = require('../lib/job_lock');
 
 const { MIGRATIONS_DIR, listMigrationFiles } = require('../lib/migration_files');
 
@@ -37,8 +38,8 @@ function splitStatements(sqlText) {
     .filter(Boolean);
 }
 
-async function ensureMigrationsTable() {
-  await pool.query(`
+async function ensureMigrationsTable(conn) {
+  await conn.query(`
     CREATE TABLE IF NOT EXISTS schema_migrations (
       id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
       filename VARCHAR(255) NOT NULL,
@@ -49,22 +50,15 @@ async function ensureMigrationsTable() {
   `);
 }
 
-async function listApplied() {
-  const [rows] = await pool.query('SELECT filename FROM schema_migrations');
+async function listApplied(conn) {
+  const [rows] = await conn.query('SELECT filename FROM schema_migrations');
   return new Set((rows || []).map((r) => r.filename));
 }
 
-async function applyOne(filename) {
+async function applyOne(conn, filename) {
   const fullPath = path.join(MIGRATIONS_DIR, filename);
   const sql = fs.readFileSync(fullPath, 'utf8');
   const statements = splitStatements(sql);
-  if (statements.length === 0) {
-    console.log(`[migrate] skip empty migration: ${filename}`);
-    await pool.query('INSERT INTO schema_migrations (filename) VALUES (?)', [filename]);
-    return;
-  }
-
-  const conn = await pool.getConnection();
   try {
     await conn.beginTransaction();
     for (const stmt of statements) {
@@ -76,16 +70,19 @@ async function applyOne(filename) {
   } catch (err) {
     await conn.rollback();
     throw new Error(`migration failed (${filename}): ${err && err.message ? err.message : err}`);
-  } finally {
-    conn.release();
   }
 }
 
 async function main() {
+  let lock;
   try {
-    await ensureMigrationsTable();
+    const [[{ database }]] = await pool.query('SELECT DATABASE() AS `database`');
+    lock = await acquireJobLock(pool, 'schema-migrations:' + database, 30);
+    if (!lock) throw Error('Another migration runner still holds the database lock');
+    const conn = lock.connection;
+    await ensureMigrationsTable(conn);
     const files = listMigrationFiles();
-    const applied = await listApplied();
+    const applied = await listApplied(conn);
 
     if (files.length === 0) {
       console.log('[migrate] no migration files found');
@@ -98,15 +95,17 @@ async function main() {
         console.log(`[migrate] already applied: ${file}`);
         continue;
       }
-      await applyOne(file);
+      await applyOne(conn, file);
       appliedCount += 1;
     }
 
     console.log(`[migrate] done. newly applied: ${appliedCount}, total files: ${files.length}`);
   } finally {
     try {
+      await lock?.release();
+    } finally {
       await pool.end();
-    } catch (e) {}
+    }
   }
 }
 

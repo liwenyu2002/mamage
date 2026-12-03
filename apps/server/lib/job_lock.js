@@ -1,10 +1,10 @@
 const crypto = require('node:crypto');
 
-async function acquireJobLock(pool, resource) {
+async function acquireJobLock(pool, resource, waitSeconds = 0) {
   const connection = await pool.getConnection();
   const name = crypto.createHash('sha256').update(resource).digest('hex');
   try {
-    const [[row]] = await connection.query('SELECT GET_LOCK(?, 0) AS acquired', [name]);
+    const [[row]] = await connection.query('SELECT GET_LOCK(?, ?) AS acquired', [name, waitSeconds]);
     if (Number(row?.acquired) !== 1) { connection.release(); return null; }
   } catch (error) { connection.release(); throw error; }
   return {
