@@ -11,6 +11,14 @@ const storage = require('../lib/cos_storage');
 const { mock } = require('node:test');
 const similarity = mock.method(require('../lib/image_similarity_jobs'), 'enqueueLocalSimilarity', () => {});
 const faceJobs = mock.method(require('../lib/face_auto_worker'), 'enqueueFaceAutoJob', () => {});
+const locks = require('../lib/job_lock');
+const acquire = locks.acquireJobLock;
+let captureLock;
+mock.method(locks, 'acquireJobLock', async (db, resource) => {
+  const lock = await acquire(db, resource);
+  if (lock) captureLock?.(resource, lock);
+  return lock;
+});
 const worker = require('../lib/organization_copy_worker');
 const aiWorker = require('../lib/ai_tags_worker');
 
@@ -23,10 +31,105 @@ async function waitForCopy(jobId) {
   throw Error('Copy job timed out');
 }
 
+async function verifyWorkerHandover(ids, storedKeys) {
+  const jobs = [];
+  const enqueue = async () => {
+    const [job] = await pool.query(`INSERT INTO organization_copy_jobs
+      (share_id,organization_id,target_unit_id,requested_by,target_project_id,system_initiated)
+      VALUES (?,?,?,?,?,1)`, [ids.restartShare, ids.org, ids.targetUnit, ids.owner, ids.copiedProject]);
+    jobs.push(job.insertId);
+    return job.insertId;
+  };
+  const countCopies = async () => {
+    const [[row]] = await pool.query(`SELECT COUNT(*) AS n FROM photos WHERE project_id=?
+      AND JSON_UNQUOTE(JSON_EXTRACT(source_attribution,'$.shareId'))=?`, [ids.copiedProject, String(ids.restartShare)]);
+    return row.n;
+  };
+  const copy = storage.copyObject;
+  const staged = Promise.withResolvers(), resume = Promise.withResolvers();
+  const delayed = Promise.withResolvers(), finishLate = Promise.withResolvers();
+  let held = false;
+  const freshWorker = () => {
+    delete require.cache[require.resolve('../lib/organization_copy_worker')];
+    return require('../lib/organization_copy_worker');
+  };
+  await worker.stop();
+  let primary = freshWorker(), replacement = freshWorker();
+  try {
+    const before = await countCopies();
+    const first = await enqueue();
+    storage.copyObject = async (source, destination, options) => {
+      if (!held && destination.includes('/copies/' + first + '/')) {
+        held = true;
+        staged.resolve();
+        await resume.promise;
+      }
+      return copy(source, destination, options);
+    };
+    primary.wake();
+    await Promise.race([staged.promise, waitForCopy(first).then(() => { throw Error('First copy finished before staging'); })]);
+    await pool.query('UPDATE organization_copy_jobs SET updated_at=DATE_SUB(NOW(), INTERVAL 3 HOUR) WHERE id=?', [first]);
+    const second = await enqueue();
+    replacement.start();
+    assert.equal((await waitForCopy(second)).status, 'ready', 'Another worker can run independent jobs');
+    const [[inProgress]] = await pool.query('SELECT status FROM organization_copy_jobs WHERE id=?', [first]);
+    assert.equal(inProgress.status, 'copying', 'Restarting a worker must not reclaim a long-running copy that another worker still owns');
+    resume.resolve();
+    assert.equal((await waitForCopy(first)).status, 'ready');
+    assert.equal(await countCopies(), before + 2, 'Each requested copy publishes exactly one photo');
+
+    await Promise.all([primary.stop(), replacement.stop()]);
+    primary = freshWorker();
+    replacement = freshWorker();
+    const interrupted = await enqueue();
+    let session;
+    captureLock = (resource, lock) => {
+      if (resource === 'organization-copy:' + interrupted && !session) session = lock.connection;
+    };
+    let oldKey;
+    storage.copyObject = async (source, destination, options) => {
+      if (!oldKey && destination.includes('/copies/' + interrupted + '/')) {
+        oldKey = destination;
+        delayed.resolve();
+        await finishLate.promise;
+      }
+      return copy(source, destination, options);
+    };
+    primary.wake();
+    await Promise.race([delayed.promise, waitForCopy(interrupted).then(() => { throw Error('Expected an in-flight copy'); })]);
+    session.destroy(); // Drop only this disposable fixture connection while its object-store request remains in flight.
+    const released = await pool.getConnection();
+    try {
+      const name = crypto.createHash('sha256').update('organization-copy:' + interrupted).digest('hex');
+      const [[row]] = await released.query('SELECT GET_LOCK(?, 3) AS acquired', [name]);
+      assert.equal(row.acquired, 1, 'MySQL released the disconnected session lock');
+      await released.query('SELECT RELEASE_LOCK(?)', [name]);
+    } finally { released.release(); }
+    replacement.wake();
+    const recovered = await waitForCopy(interrupted);
+    assert.equal(recovered.status, 'ready', recovered.error_code);
+    const [[published]] = await pool.query('SELECT url FROM photos WHERE id=?', [recovered.result_json.photoIds[0]]);
+    finishLate.resolve();
+    await primary.stop();
+    assert.notEqual(published.url, '/' + oldKey);
+    assert.ok(storedKeys.has(published.url.slice(1)), 'The late worker cannot remove the delivered file');
+    assert.ok(!storedKeys.has(oldKey), 'The late write removes its own abandoned object');
+    assert.equal(await countCopies(), before + 3);
+  } finally {
+    captureLock = null;
+    resume.resolve();
+    finishLate.resolve();
+    await Promise.all([primary.stop(), replacement.stop()]);
+    storage.copyObject = copy;
+    if (jobs.length) await pool.query('DELETE FROM organization_copy_jobs WHERE id IN (?)', [jobs]);
+  }
+}
+
 async function main() {
   const suffix = crypto.randomBytes(10).toString('hex');
   const ids = {};
   const copiedKeys = [];
+  const storedKeys = new Set();
   const semanticJobs = [];
   const enqueue = aiWorker.enqueue;
   aiWorker.enqueue = item => semanticJobs.push(item);
@@ -38,10 +141,15 @@ async function main() {
     copyAttempts += 1;
     if (copyAttempts === 1) throw new Error('transient storage error');
     copiedKeys.push({ source, destination });
+    storedKeys.add(destination);
     return { key: destination, size: 100 };
   };
   const removedKeys = [];
-  storage.deleteObjects = async keys => { removedKeys.push(...keys); return { deleted: keys }; };
+  storage.deleteObjects = async keys => {
+    removedKeys.push(...keys);
+    keys.forEach(key => storedKeys.delete(key));
+    return { deleted: keys };
+  };
   try {
     const [org] = await pool.query('INSERT INTO organizations (name, slug, code) VALUES (?, ?, ?)',
       ['Copy test', `copy-test-${suffix}`, `TEST-${suffix}`]);
@@ -276,7 +384,7 @@ async function main() {
       VALUES (?,?,?,?,?,1)`, [ids.restartShare, ids.org, ids.targetUnit, ids.owner, ids.copiedProject]);
     ids.restartJob = resume.insertId;
     const outdatedSource = 'uploads/previous-portrait.png';
-    const obsoleteKey = worker.destinationKey({id: ids.restartJob, target_unit_id: ids.targetUnit}, portrait.id, 'url', outdatedSource);
+    const obsoleteKey = `uploads/units/${ids.targetUnit}/copies/${ids.restartJob}/${portrait.id}/url.png`;
     await pool.query('UPDATE organization_copy_jobs SET manifest_json=? WHERE id=?', [JSON.stringify({
       sourceShareId: ids.restartShare, copies: [{ photoId: portrait.id, field: 'url', sourceKey: outdatedSource,
         destinationKey: obsoleteKey, bytes: 100 }],
@@ -291,6 +399,7 @@ async function main() {
     assert.deepEqual(removedKeys, [obsoleteKey], 'Only the superseded staging object is discarded');
     const [[reviewed]] = await pool.query('SELECT person_id,sample_kind FROM face_identity_feedback WHERE photo_id=?', [recoveredId]);
     assert.deepEqual(reviewed, { person_id: ids.person, sample_kind: 'inherited' });
+    await verifyWorkerHandover(ids, storedKeys);
     console.log('workspace copy integration: passed');
   } finally {
     aiWorker.enqueue = enqueue;

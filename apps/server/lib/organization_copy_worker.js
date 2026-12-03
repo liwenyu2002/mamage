@@ -1,5 +1,8 @@
 const { photoCopyOrigin } = require('./photo_copy_origin');
 const path = require('path');
+const { randomUUID } = require('node:crypto');
+const { acquireJobLock } = require('./job_lock');
+const { coordinator, distributed } = require('./distributed_runtime');
 const { pool } = require('../db');
 const cosStorage = require('./cos_storage');
 const { getBakedEdit } = require('./photo_tone/artifacts.cjs');
@@ -38,9 +41,9 @@ function restoreSnapshotDate(value) {
   return Number.isNaN(date.getTime()) ? value : date;
 }
 
-function destinationKey(job, photoId, field, sourceKey) {
+function destinationKey(job, photoId, field, sourceKey, attempt) {
   const ext = path.extname(sourceKey).slice(0, 12) || '.bin';
-  return `uploads/units/${job.target_unit_id}/copies/${job.id}/${photoId}/${field}${ext}`;
+  return `uploads/units/${job.target_unit_id}/copies/${job.id}/${attempt}/${photoId}/${field}${ext}`;
 }
 
 async function loadPhotoSnapshot(share, conn = pool) {
@@ -61,7 +64,7 @@ function stagedKeys(job, manifest) {
   return (manifest?.copies || []).map(item => item.destinationKey).filter(key => key?.startsWith(prefix) && cosStorage.isSafeKey(key));
 }
 
-async function prepareManifest(job, share, photos, previous) {
+async function prepareManifest(conn, job, share, photos, previous, attempt) {
   const copies = [];
   let estimatedBytes = 0;
   for (const photo of photos) {
@@ -77,21 +80,20 @@ async function prepareManifest(job, share, photos, previous) {
       const source = await retryStorage(() => cosStorage.copySourceInfo(sourceKey));
       estimatedBytes += source.bytes;
       copies.push({ photoId: photo.id, field, ...source,
-        destinationKey: MEDIA_FIELDS.includes(field) ? destinationKey(job, photo.id, field, sourceKey) : null });
+        destinationKey: MEDIA_FIELDS.includes(field) ? destinationKey(job, photo.id, field, sourceKey, attempt) : null });
     }
   }
   const limit = Number(process.env.ORGANIZATION_COPY_MAX_BYTES_PER_JOB || 0);
   if (Number.isFinite(limit) && limit > 0 && estimatedBytes > limit) throw new Error('COPY_JOB_TOO_LARGE');
-  const manifest = { sourceShareId: share.id, copies };
-  // Recovery copies the files again. A legacy item can have changed since the interrupted attempt.
-  const currentKeys = new Set(stagedKeys(job, manifest));
-  const obsolete = stagedKeys(job, previous).filter(key => !currentKeys.has(key));
+  const manifest = { attempt, sourceShareId: share.id, copies };
+  // A disconnected worker may finish an in-flight object copy. Each attempt stages in its own directory.
+  const obsolete = stagedKeys(job, previous);
   if (obsolete.length) await retryStorage(async () => {
     const removed = await cosStorage.deleteObjects(obsolete);
     if (removed.errors?.length || removed.skipped?.length) throw new Error('COPY_STAGING_CLEANUP_FAILED');
   });
-  await pool.query(
-    'UPDATE organization_copy_jobs SET manifest_json = ?, estimated_bytes = ? WHERE id = ?',
+  await conn.query(
+    'UPDATE organization_copy_jobs SET manifest_json = ?, estimated_bytes = ?, copied_bytes = 0 WHERE id = ?',
     [JSON.stringify(manifest), estimatedBytes, job.id]
   );
   return manifest;
@@ -185,8 +187,7 @@ async function insertCopiedAlbum(conn, job, share) {
   return { projectId: newProjectId, sectionMap };
 }
 
-async function commitCopy(job, share, photos, manifest, createdEdits, commitState) {
-  const conn = await pool.getConnection();
+async function commitCopy(conn, job, share, photos, manifest, createdEdits, commitState) {
   try {
     await useCurrentPermissionReads(conn);
     await conn.beginTransaction();
@@ -281,67 +282,92 @@ async function commitCopy(job, share, photos, manifest, createdEdits, commitStat
   } catch (err) {
     await conn.rollback();
     throw err;
-  } finally { conn.release(); }
+  }
 }
 
-async function runJob(job) {
+async function runJob(job, lock, attempt) {
+  const conn = lock.connection;
   let manifest = parseJson(job.manifest_json);
   const createdEdits = [];
   const commitState = { started: false };
   try {
-    const share = await verifyShareAndRecipient(job);
-    const photos = await loadPhotoSnapshot(share);
-    const [itemCount] = await pool.query(
+    const share = await verifyShareAndRecipient(job, conn);
+    const photos = await loadPhotoSnapshot(share, conn);
+    const [itemCount] = await conn.query(
       'SELECT COUNT(*) AS count FROM internal_share_items WHERE share_id = ?', [share.id]
     );
     if (photos.length !== Number(itemCount[0].count)) throw new Error('COPY_SNAPSHOT_INCOMPLETE');
-    manifest = await prepareManifest(job, share, photos, manifest);
+    manifest = await prepareManifest(conn, job, share, photos, manifest, attempt);
     let copiedBytes = 0;
+    const progress = bytes => conn.query(`UPDATE organization_copy_jobs SET copied_bytes = GREATEST(copied_bytes, ?)
+      WHERE id = ? AND status='copying' AND JSON_UNQUOTE(JSON_EXTRACT(manifest_json,'$.attempt')) = ?`, [bytes, job.id, attempt]);
     for (const item of manifest.copies) {
       if (!item.destinationKey) continue; // Saved renders get keys after the new photo ID exists.
       await retryStorage(() => cosStorage.copyObject(item.sourceKey, item.destinationKey, {
         sourceInfo: item,
-        onProgress: (done) => {
-          pool.query('UPDATE organization_copy_jobs SET copied_bytes = ? WHERE id = ?',
-            [copiedBytes + done, job.id]).catch(() => {});
-        },
+        onProgress: done => { progress(copiedBytes + done).catch(() => {}); },
       }));
       copiedBytes += item.bytes;
-      await pool.query('UPDATE organization_copy_jobs SET copied_bytes = ? WHERE id = ?', [copiedBytes, job.id]);
+      await progress(copiedBytes);
     }
-    await commitCopy(job, share, photos, manifest, createdEdits, commitState);
+    await lock.assertOwned();
+    await commitCopy(conn, job, share, photos, manifest, createdEdits, commitState);
   } catch (err) {
     console.error('[organization-copy] job failed:', job.id, err && err.stack ? err.stack : err);
+    try { await lock.assertOwned(); }
+    catch {
+      // Files from this uncommitted attempt cannot be referenced by a successor.
+      if (!commitState.started && manifest?.attempt === attempt) {
+        await cosStorage.deleteObjects([...stagedKeys(job, manifest), ...createdEdits]).catch(() => {});
+      }
+      return;
+    }
     if (commitState.started) {
       // A lost commit acknowledgement may already have made these files visible.
-      const [[state]] = await pool.query('SELECT status FROM organization_copy_jobs WHERE id = ?', [job.id]);
+      const [[state]] = await conn.query('SELECT status FROM organization_copy_jobs WHERE id = ?', [job.id]);
       if (state?.status === 'ready') return;
     }
     const keys = [...stagedKeys(job, manifest), ...createdEdits];
     if (keys.length) await cosStorage.deleteObjects(keys).catch(() => {});
-    await pool.query(
+    await conn.query(
       "UPDATE organization_copy_jobs SET status = 'failed', error_code = ? WHERE id = ?",
       [String(err.message || 'COPY_FAILED').slice(0, 80), job.id]
     ).catch(() => {});
   }
 }
 
+// Older releases did not hold a session lock. Keep their existing two-hour grace period during rollout.
+const AVAILABLE = `(status = 'queued' OR (status = 'copying' AND
+  (JSON_EXTRACT(manifest_json,'$.attempt') IS NOT NULL OR updated_at < DATE_SUB(NOW(), INTERVAL 2 HOUR))))`;
+
+async function copyAvailableJob(id) {
+  const lock = await acquireJobLock(pool, `organization-copy:${id}`);
+  if (!lock) return;
+  const conn = lock.connection;
+  try {
+    const [[job]] = await conn.query(`SELECT * FROM organization_copy_jobs WHERE id = ? AND ${AVAILABLE}`, [id]);
+    if (!job) return;
+    const attempt = randomUUID();
+    const [claimed] = await conn.query(`UPDATE organization_copy_jobs SET status='copying',
+      manifest_json=JSON_SET(COALESCE(manifest_json,JSON_OBJECT()),'$.attempt',?) WHERE id=? AND status=?`,
+    [attempt, id, job.status]);
+    if (claimed.affectedRows) await runJob(job, lock, attempt);
+  } finally { await lock.release(); }
+}
+
 async function pump() {
   if (pumping || stopping || process.env.ORGANIZATION_UNITS_ACTIVE !== '1') return;
   pumping = true;
+  let afterId = 0;
   try {
-    for (; !stopping;) {
-      const [queued] = await pool.query(
-        "SELECT * FROM organization_copy_jobs WHERE status = 'queued' ORDER BY id LIMIT 1"
-      );
-      if (!queued.length) break;
-      const job = queued[0];
-      const [claimed] = await pool.query(
-        "UPDATE organization_copy_jobs SET status = 'copying' WHERE id = ? AND status = 'queued'",
-        [job.id]
-      );
-      if (!claimed.affectedRows) continue;
-      await runJob(job);
+    while (!stopping) {
+      const [jobs] = await pool.query(`SELECT id FROM organization_copy_jobs WHERE id > ? AND ${AVAILABLE} ORDER BY id LIMIT 32`, [afterId]);
+      if (!jobs.length) break;
+      for (const job of jobs) {
+        if (stopping) break;
+        afterId = job.id;
+        await copyAvailableJob(job.id);
+      }
     }
   } catch (err) {
     console.error('[organization-copy] worker error:', err && err.stack ? err.stack : err);
@@ -349,18 +375,15 @@ async function pump() {
 }
 
 function wake() {
-  if (require('./distributed_runtime').distributed() && !require('./distributed_runtime').coordinator.isLeader()) return;
+  if (distributed() && !coordinator.isLeader()) return;
   setImmediate(() => { pump().catch(() => {}); });
 }
 
 function start() {
-  if (require('./distributed_runtime').distributed() && !require('./distributed_runtime').coordinator.isLeader()) return;
+  if (distributed() && !coordinator.isLeader()) return;
   if (started || stopping || process.env.ORGANIZATION_UNITS_ACTIVE !== '1') return;
   started = true;
-  pool.query(
-    "UPDATE organization_copy_jobs SET status = 'queued' WHERE status = 'copying'"
-      + (require('./distributed_runtime').distributed() ? '' : ' AND updated_at < DATE_SUB(NOW(), INTERVAL 2 HOUR)')
-  ).then(wake).catch((err) => console.error('[organization-copy] recovery failed:', err));
+  wake();
   ticker = setInterval(wake, 60 * 1000);
   ticker.unref?.();
 }
@@ -371,4 +394,4 @@ async function stop() {
   await require('./runtime_lifecycle').waitForIdle(() => !pumping);
 }
 
-module.exports = { wake, start, stop, destinationKey };
+module.exports = { wake, start, stop };
