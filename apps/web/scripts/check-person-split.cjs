@@ -101,6 +101,15 @@ async function main() {
         assert.equal(await panel.getByText('拆分预览', {exact:true}).count(), 0);
         await chips.first().click();
         await panel.getByRole('button', { name: '智能拆分预览', exact: true }).click();
+        await panel.getByText('拆分预览', {exact:true}).waitFor();
+        const keyboardFace = panel.getByTitle('照片 1001', {exact:true});
+        await keyboardFace.press('Space');
+        assert.equal(await keyboardFace.getAttribute('aria-pressed'), 'true');
+        assert.equal(await keyboardFace.evaluate(node => node === document.activeElement), true,
+          'Keyboard focus should follow the same face into the other group');
+        await page.keyboard.press('Space');
+        assert.equal(await keyboardFace.getAttribute('aria-pressed'), 'false');
+        assert.equal(await keyboardFace.evaluate(node => node === document.activeElement), true);
         if (width === 390 && process.env.MAMAGE_PERSON_SPLIT_QA_DIR) {
           const uncertain = panel.getByTitle('照片 1002', {exact:true});
           await uncertain.click();

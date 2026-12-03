@@ -1,4 +1,5 @@
 import PopupMenu from './ui/PopupMenu';
+import useFocusAfterRender from './ui/useFocusAfterRender';
 import React from 'react';
 import { IconChevronLeft, IconChevronRight, IconClose, IconSliders, IconTimelineFlow } from './ui/icons';
 import { calendarDateKey, calendarMonthDays, selectCalendarRange, shiftCalendarDay, shiftCalendarMonth } from './utils/projectCalendar';
@@ -32,7 +33,7 @@ export default function ProjectLibraryToolbar({ sort = {}, dateFilter = {}, onSo
   const dateRef = React.useRef(null);
   const panelRef = React.useRef(null);
   const calendarRef = React.useRef(null);
-  const pendingFocus = React.useRef(null);
+  const focusAfterRender = useFocusAfterRender();
   const id = React.useId();
   const current = SORT_OPTIONS.find(option => option.key === sort.key && option.order === sort.order) || SORT_OPTIONS[0];
   const hasDate = Boolean(dateFilter.from || dateFilter.to);
@@ -63,12 +64,6 @@ export default function ProjectLibraryToolbar({ sort = {}, dateFilter = {}, onSo
       document.removeEventListener('keydown', escape);
     };
   }, [open]);
-
-  React.useEffect(() => {
-    if (open !== 'date' || !pendingFocus.current) return;
-    calendarRef.current?.querySelector(`[data-date="${pendingFocus.current}"]`)?.focus({ preventScroll: true });
-    pendingFocus.current = null;
-  }, [month, open]);
 
   const openDate = () => {
     if (open === 'date') { setOpen(null); return; }
@@ -133,8 +128,11 @@ export default function ProjectLibraryToolbar({ sort = {}, dateFilter = {}, onSo
               if (offset === undefined && !['PageUp', 'PageDown'].includes(event.key)) return;
               event.preventDefault();
               const target = offset === undefined ? `${shiftCalendarMonth(month, event.key === 'PageUp' ? -1 : 1)}-01` : shiftCalendarDay(value, offset);
-              if (target.slice(0, 7) !== month) { pendingFocus.current = target; setMonth(target.slice(0, 7)); }
-              else calendarRef.current?.querySelector(`[data-date="${target}"]`)?.focus({ preventScroll: true });
+              const dayButton = () => calendarRef.current?.querySelector(`[data-date="${target}"]`);
+              if (target.slice(0, 7) !== month) {
+                focusAfterRender(dayButton, {preventScroll:true});
+                setMonth(target.slice(0, 7));
+              } else dayButton()?.focus({preventScroll:true});
             }}>{Number(value.slice(-2))}</button>;
         })}</div>
       </div>

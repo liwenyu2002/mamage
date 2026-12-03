@@ -1,4 +1,5 @@
 import React from 'react';
+import useFocusAfterRender from '../ui/useFocusAfterRender';
 import { Input, MotionModal } from '../ui';
 import { IconChevronLeft, IconChevronRight, IconClose, IconSearch, IconStar } from '../ui/icons';
 
@@ -31,7 +32,7 @@ function PinChoices({ options, pins, onMove, onToggle }) {
   const [query, setQuery] = React.useState('');
   const [limit, setLimit] = React.useState(CHOICE_PAGE);
   const root = React.useRef(null);
-  const pendingFocus = React.useRef(null);
+  const focusAfterRender = useFocusAfterRender();
   const selected = new Set(pins);
   const words = query.toLocaleLowerCase().trim().split(/\s+/).filter(Boolean);
   const candidates = [...options.values()].filter(item => {
@@ -40,24 +41,21 @@ function PinChoices({ options, pins, onMove, onToggle }) {
     return words.every(word => text.includes(word));
   });
 
-  React.useLayoutEffect(() => {
-    const intent = pendingFocus.current;
-    if (!intent) return;
-    pendingFocus.current = null;
-    const controls = root.current.querySelectorAll(intent.selector);
-    const next = controls[Math.min(intent.index, controls.length - 1)]
-      || root.current.querySelector('input[type="search"]')
-      || root.current.querySelector(PIN_CHECKBOX + ', ' + REMOVE_PIN);
-    next?.focus();
-  });
+  function focusAt(selector, index) {
+    focusAfterRender(() => {
+      const controls = root.current.querySelectorAll(selector);
+      return controls[Math.min(index, controls.length - 1)] || root.current.querySelector('input[type="search"]')
+        || root.current.querySelector(PIN_CHECKBOX + ', ' + REMOVE_PIN);
+    });
+  }
 
   function toggle(id, index, selector) {
-    pendingFocus.current = { selector, index };
+    focusAt(selector, index);
     onToggle(id);
   }
 
   function showMore() {
-    pendingFocus.current = { selector: PIN_CHECKBOX, index: limit };
+    focusAt(PIN_CHECKBOX, limit);
     setLimit(limit + CHOICE_PAGE);
   }
 

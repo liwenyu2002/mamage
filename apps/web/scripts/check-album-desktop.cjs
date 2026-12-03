@@ -78,6 +78,12 @@ async function main(){
   const dateFilter = toolbar.getByRole('button', { name: /^时间：/ });
   await dateFilter.click();
   const range = page.getByRole('dialog').locator('[data-date]');
+  const month = (await range.nth(13).getAttribute('data-date')).slice(0,7);
+  await range.nth(13).press('PageDown');
+  let focusedDate = await page.evaluate(() => document.activeElement.dataset.date);
+  assert.ok(focusedDate && !focusedDate.startsWith(month) && focusedDate.endsWith('-01'));
+  await page.keyboard.press('PageUp');
+  assert.equal(await page.evaluate(() => document.activeElement.dataset.date), month + '-01');
   const from = await range.nth(13).getAttribute('data-date');
   const to = await range.nth(17).getAttribute('data-date');
   await range.nth(13).click();
@@ -137,7 +143,7 @@ async function main(){
   await checkPersonalSections(true);
   await page.locator('[data-desktop-section="pins"]').getByRole('button',{name:'管理',exact:true}).click();
   const pinDialog=page.getByRole('dialog');
-  await pinDialog.getByRole('button',{name:'取消置顶项目 1',exact:true}).click();
+  await pinDialog.getByRole('button',{name:'取消置顶 校园活动 10',exact:true}).click();
   await checkPersonalSections(false);
   await pinDialog.getByRole('button',{name:'关闭',exact:true}).click();
   await page.locator('.desktop-album[data-album-id="10"] .project-card__open').click();

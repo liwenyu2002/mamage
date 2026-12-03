@@ -2169,6 +2169,8 @@
   text-align: center;
 }
 
+.person-split-groups { display: grid; gap: 12px; }
+
 .person-split-grid {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(72px, 1fr));

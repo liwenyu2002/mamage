@@ -85,7 +85,7 @@ import { getBatchVideoDownload } from './services/batchVideoDownload';
 import { PHOTO_DRAG_TYPE, hasDragType, isExternalFileDrag, readDraggedPhotos, writeDraggedPhotos } from './utils/photoDrag';
 import FindMeModal from './FindMeModal';
 import { faceSplitSelection } from './utils/faceSplitSelection';
-import FaceThumbnail, { SplitFaceButton } from './FaceThumbnail';
+import FaceThumbnail, { FaceSplitGroups, SplitFaceButton } from './FaceThumbnail';
 import { thumbnailRegion } from '../../server/lib/editor_shared/faceAvatarRegion.mjs';
 import FacePersonMerge, { FaceLabelChoice } from './FacePersonMerge';
 import UploadProgressSummary, { UploadReviewNotice } from './UploadProgressSummary';
@@ -4797,7 +4797,7 @@ function ProjectDetailInner({
                 null}
 
                   {faceSplitMode === 'preview' && splitSelection ? (() => {
-                  const {moveList, keepList, adjusted, undecided, totalFaces, visibleTotal} = splitSelection;
+                  const {moveList, totalFaces, visibleTotal} = splitSelection;
                   return (
                     <div className="person-split">
                         <div className="person-split-head">
@@ -4810,21 +4810,9 @@ function ProjectDetailInner({
                         {faceSplitError ?
                       <div className="person-split-error"><Text type="danger">{faceSplitError}</Text></div> :
                       null}
-                        <div className="person-split-group">
-                          <div className="person-split-group-title">拆出成新人物（{moveList.length}）</div>
-                          <div className="person-split-grid">
-                            {moveList.map(face => <SplitFaceButton key={face.faceId} face={face} mode="move"
-                              selected badge={faceSplitSeedIds.has(String(face.faceId)) ? '手选参考' : adjusted.has(String(face.faceId)) ? '手动移入' : null} onToggle={toggleFaceSplitMove} disabled={faceSplitConfirming || faceSplitSubmitting} />)}
-                            {!moveList.length ? <Text type="tertiary">没有要拆出的脸</Text> : null}
-                          </div>
-                        </div>
-                        <div className="person-split-group">
-                          <div className="person-split-group-title">保留给「{facePersonData.displayName || `人物#${facePersonData.personId}`}」（{keepList.length}）</div>
-                          <div className="person-split-grid">
-                            {keepList.map(face => <SplitFaceButton key={face.faceId} face={face} mode="keep"
-                              badge={adjusted.has(String(face.faceId)) ? '手动保留' : undecided.has(String(face.faceId)) ? '拿不准' : null} onToggle={toggleFaceSplitMove} disabled={faceSplitConfirming || faceSplitSubmitting} />)}
-                          </div>
-                        </div>
+                        <FaceSplitGroups selection={splitSelection} seeds={faceSplitSeedIds}
+                          personName={facePersonData.displayName || `人物#${facePersonData.personId}`}
+                          disabled={faceSplitConfirming || faceSplitSubmitting} onToggle={toggleFaceSplitMove} />
                         <div className="person-split-name">
                           <Input
                           value={faceSplitNewName}
