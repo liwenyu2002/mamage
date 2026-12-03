@@ -27,8 +27,8 @@ export default function AlbumSelectionBar({
       {onMoveSection && <button type="button" disabled={!count || assigningSection} onClick={onMoveSection}>
         <ListTree aria-hidden="true" />移入环节
       </button>}
-      <button type="button" className="album-batch-delete" disabled={!count || deleteDisabled || !onDelete}
-        aria-label="删除所选内容" onClick={onDelete}><Trash2 aria-hidden="true" />删除</button>
+      {onDelete && <button type="button" className="album-batch-delete" disabled={!count || deleteDisabled}
+        aria-label="删除所选内容" onClick={onDelete}><Trash2 aria-hidden="true" />删除</button>}
     </div>
   </nav>;
 }

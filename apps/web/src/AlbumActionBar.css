@@ -351,3 +351,32 @@
 @media (prefers-reduced-motion: reduce) {
   :root .detail-bottom-nav--adaptive, :root .detail-bottom-nav--adaptive * { transition: none !important; animation: none !important; }
 }
+
+
+.album-reader-bar {
+  position: fixed;
+  z-index: 1450;
+  bottom: max(12px, env(safe-area-inset-bottom));
+  inset-inline: 0;
+  width: max-content;
+  max-width: calc(100% - 16px);
+  margin-inline: auto;
+  display: flex;
+  gap: 2px;
+  padding: 3px;
+  border-radius: 16px;
+  color: var(--glass-ink);
+}
+.album-reader-bar > button {
+  flex-direction: row;
+  gap: 6px;
+  min-height: 44px;
+  height: auto;
+  padding-inline: 14px;
+  border-radius: 12px;
+  font-size: 14px;
+  font-weight: 550;
+  color: inherit;
+}
+.album-reader-bar > button:focus-visible { outline: 2px solid currentColor; outline-offset: -3px; }
+body.mamage-viewer-open .album-reader-bar { visibility: hidden; }

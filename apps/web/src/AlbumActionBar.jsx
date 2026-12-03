@@ -19,8 +19,9 @@ export default function AlbumActionBar({
   variant = 'joined', inactive = false, onDelete, deleteDisabled = false, selectionContent,
 }) {
   const clipId = `album-dock-${React.useId().replace(/:/g, '')}`;
-  const albumDock = variant === 'adaptive-album';
-  const adaptive = variant === 'adaptive' || albumDock;
+  const reader = variant === 'reader-album';
+  const albumDock = reader || variant === 'adaptive-album';
+  const adaptive = variant === 'adaptive' || variant === 'adaptive-album';
   const expanded = adaptive && (selecting || albumDock);
   const previousSelection = React.useRef(selecting);
   const selectButton = React.useRef(null);
@@ -42,7 +43,7 @@ export default function AlbumActionBar({
   }, [variant, selecting]);
   if (selecting && selectionContent) return inactive ? null : selectionContent;
   const outline = adaptiveOutline(expanded);
-  return createPortal(<nav className={`detail-bottom-nav${variant === 'notched' ? ' detail-bottom-nav--notched' : ''}${adaptive ? ' detail-bottom-nav--adaptive' : ''}${expanded ? ' is-expanded' : ''}${morphing ? ' is-morphing' : ''}${adaptive && selecting ? ' is-selecting' : ''}${dragActive ? ' is-drag-active' : ''}`}
+  return createPortal(<nav data-glass={reader ? 'readable' : undefined} className={reader ? 'album-reader-bar' : `detail-bottom-nav${variant === 'notched' ? ' detail-bottom-nav--notched' : ''}${adaptive ? ' detail-bottom-nav--adaptive' : ''}${expanded ? ' is-expanded' : ''}${morphing ? ' is-morphing' : ''}${adaptive && selecting ? ' is-selecting' : ''}${dragActive ? ' is-drag-active' : ''}`}
     aria-label={label} inert={inactive ? '' : undefined} aria-hidden={inactive || undefined}
     style={{ visibility: inactive ? 'hidden' : undefined, '--album-dock-mask': variant === 'notched' ? notchMask : undefined,
       '--album-dock-clip': adaptive ? `url(#${clipId})` : undefined, '--album-dock-outline': adaptive ? `path('${outline}')` : undefined }}>
@@ -62,12 +63,12 @@ export default function AlbumActionBar({
       <span>{selecting ? (adaptive ? '完成' : (selectedCount ? `已选 ${selectedCount}` : '完成')) : '选择'}</span>
       {adaptive && selecting && selectedCount > 0 && <span className="album-dock-count">{selectedCount}</span>}
     </button>
-    <button {...primaryProps} type="button" disabled={primaryDisabled} aria-label={primaryLabel}
+    {!reader && <button {...primaryProps} type="button" disabled={primaryDisabled} aria-label={primaryLabel}
       data-glass={adaptive ? 'floating' : undefined}
       title={primaryProps.title || primaryLabel}
       className={`detail-bottom-upload${primaryDisabled ? ' is-disabled' : ''}${dragActive ? ' is-drag-active' : ''}${hovered ? ' is-hovered' : ''}`}>
       <IconPlus /><span className="detail-bottom-upload-hint">{primaryHint}</span>
-    </button>
+    </button>}
     {adaptive ? <button type="button" className="detail-bottom-nav-item detail-bottom-nav-item--delete"
       onClick={onDelete} disabled={!selecting || !selectedCount || deleteDisabled || !onDelete}
       tabIndex={selecting ? undefined : -1} aria-hidden={!selecting || undefined} aria-label="删除所选内容"
@@ -77,7 +78,7 @@ export default function AlbumActionBar({
       onClick={onFunctions} aria-expanded={Boolean(functionsOpen)} aria-label="打开功能">
       <span className="detail-bottom-nav-icon" aria-hidden="true"><IconMoreStroked /></span><span>功能</span>
     </button>}
-    {albumDock && <button type="button" className={`detail-bottom-nav-item detail-bottom-nav-item--functions${functionsOpen ? ' is-active' : ''}`}
+    {albumDock && adaptive && <button type="button" className={`detail-bottom-nav-item detail-bottom-nav-item--functions${functionsOpen ? ' is-active' : ''}`}
       onClick={onFunctions} aria-expanded={Boolean(functionsOpen)} aria-label="打开功能"
       tabIndex={selecting ? -1 : undefined} aria-hidden={selecting || undefined} disabled={selecting}>
       <span className="detail-bottom-nav-icon" aria-hidden="true"><IconMoreStroked /></span><span>功能</span>

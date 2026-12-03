@@ -3788,7 +3788,7 @@ function ProjectDetailInner({
         </section> :
       null}
 
-      <AlbumActionBar variant="adaptive-album" selecting={deleteMode} selectedCount={selectedCount} onSelect={toggleDeleteMode}
+      <AlbumActionBar variant={canUploadPhotos ? 'adaptive-album' : 'reader-album'} selecting={deleteMode} selectedCount={selectedCount} onSelect={toggleDeleteMode}
       inactive={uploadMode || editVisible}
       selectionContent={<AlbumSelectionBar count={selectedCount} allSelected={allSelected} onToggleAll={toggleSelectAll}
         onStore={stationSelectionRef ? () => storeTransferItems(selectedTransferItems()) : null}

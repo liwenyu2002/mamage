@@ -321,7 +321,7 @@ async function main() {
           await page.waitForURL(url => !url.searchParams.has('photoId'));
           assert.deepEqual(writes, []);
         }
-        assert.ok((await dock.getAttribute('class')).includes('detail-bottom-nav--adaptive'));
+        assert.ok((await dock.getAttribute('class')).includes(scope === 'none' ? 'album-reader-bar' : 'detail-bottom-nav--adaptive'));
         await assertLayout(page, dock);
         const rendered = await sharp(await dock.screenshot({ animations: 'disabled' })).stats();
         assert.ok(rendered.channels.some(channel => channel.stdev > 5), 'Dock screenshot must have visible controls');
@@ -343,15 +343,17 @@ async function main() {
         const remove = dock.getByRole('button', { name: '删除所选内容', exact: true });
         await select().click();
         if (scope === 'none') assert.equal(await page.getByRole('button', { name: '转到相册', exact: true }).count(), 0);
-        assert.equal(await remove.isDisabled(), true);
+        if (scope === 'none') assert.equal(await remove.count(), 0);
+        else assert.equal(await remove.isDisabled(), true);
+        const deletionAvailable = async () => await remove.count() > 0 && await remove.isEnabled();
         await check(12).check();
-        assert.equal(await remove.isEnabled(), ['unit', 'organization'].includes(scope), 'Peer photo deletion follows scope');
+        assert.equal(await deletionAvailable(), ['unit', 'organization'].includes(scope), 'Peer photo deletion follows scope');
         await check(11).check();
-        assert.equal(await remove.isEnabled(), ['unit', 'organization'].includes(scope), 'Mixed selection cannot expand own-only access');
+        assert.equal(await deletionAvailable(), ['unit', 'organization'].includes(scope), 'Mixed selection cannot expand own-only access');
         await check(12).uncheck();
-        assert.equal(await remove.isEnabled(), scope !== 'none');
+        assert.equal(await deletionAvailable(), scope !== 'none');
         await check(13).check();
-        assert.equal(await remove.isEnabled(), scope !== 'none', 'Own video has the same permission as own photo');
+        assert.equal(await deletionAvailable(), scope !== 'none', 'Own video has the same permission as own photo');
         if (width > 1024 && scope === 'own') {
           const drag = await page.evaluateHandle(() => new DataTransfer());
           const source = page.locator('[data-photo-id="11"] .detail-photo-img').first();
@@ -369,10 +371,10 @@ async function main() {
           }
         }
         await check(14).check();
-        assert.equal(await remove.isEnabled(), ['unit', 'organization'].includes(scope), 'Peer video cannot bypass ownership');
+        assert.equal(await deletionAvailable(), ['unit', 'organization'].includes(scope), 'Peer video cannot bypass ownership');
         await check(14).uncheck();
         await check(15).check();
-        assert.equal(await remove.isEnabled(), ['unit', 'organization'].includes(scope), 'Missing uploader fails closed for ordinary users');
+        assert.equal(await deletionAvailable(), ['unit', 'organization'].includes(scope), 'Missing uploader fails closed for ordinary users');
         await check(15).uncheck();
         if (['unit', 'organization'].includes(scope)) { await check(12).check(); await check(14).check(); }
         await page.screenshot({ path: path.join(output, `${scope}-${width}-selection.png`), animations: 'disabled' });
@@ -399,7 +401,7 @@ async function main() {
 
         const upload = dock.locator('.detail-bottom-upload');
         if (scope === 'none') {
-          assert.equal(await upload.isDisabled(), true);
+          assert.equal(await upload.count(), 0);
           await dock.getByRole('button', { name: '打开功能', exact: true }).click();
           assert.equal(await page.getByRole('button', { name: '修改相册信息', exact: true }).count(), 0);
           assert.deepEqual(writes, []);
