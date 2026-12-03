@@ -2,7 +2,8 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const http = require('node:http');
-const { chromium } = require(process.env.PLAYWRIGHT_MODULE || 'playwright');
+const loadServer = require('node:module').createRequire(path.resolve(__dirname, '../../server/package.json'));
+const { chromium } = process.env.PLAYWRIGHT_MODULE ? require(process.env.PLAYWRIGHT_MODULE) : loadServer('playwright');
 const root = process.env.MAMAGE_TEST_DIST || path.resolve(__dirname, '../dist');
 const photos = Array.from({ length: 246 }, (_, i) => ({ id: String(1000 - i), photoId: String(1000 - i), projectId: 9, projectName: 'Test album', canEdit:true, editRevision:'fixture-revision',
   url: `https://profiles.test/${i}.svg`, thumbUrl: `https://profiles.test/${i}.svg`, title: `Photo ${i}`, width: 1600, height: 1000 }));
@@ -37,9 +38,18 @@ async function main() {
       if (endpoint === '/api/users/me') body = { id: 999, name: 'UI test', role: 'superadmin', metadataEditScope:'organization', permissions: ['photos.view', 'photos.edit', 'photos.update', 'faces.label', 'faces.merge', 'projects.update'] };
       else if (endpoint === '/api/workspaces') body = { enabled: false, units: [] };
       else if (endpoint === '/api/faces/103/person') body = {face:{id:103, faceNo:3, personId:null, label:'人脸#3', reviewReason:'前两位候选得分接近'}, relatedPhotos:[]};
+      else if (endpoint === '/api/faces/104/person') {
+        assert.equal(url.searchParams.get('reviewCandidates'), '1');
+        const changed = bindings.some(item => item.reviewCandidate);
+        const candidates = [{personId:'3', name:'林乔', department:'宣传部'}, {personId:'4', name:'刘恒', department:'体育部'}];
+        body = {face:{id:104, faceNo:4, personId:null, reviewReason:'前两位候选得分接近'},
+          relatedPhotos:[], reviewCandidates: changed ? candidates.slice(1) : candidates};
+      }
       else if (endpoint === '/api/faces/label') {
         const change = request.postDataJSON(); bindings.push(change);
-        if (!change.personId) { status=409; body = {error:'AMBIGUOUS_PERSON_NAME', message:'找到多份同名人物档案，请先核对要关联的人物。',
+        if (change.reviewCandidate && change.personId === '3') {
+          status = 409; body = { error:'FACE_REVIEW_CHANGED', message:'候选人物已变更' };
+        } else if (!change.personId) { status=409; body = {error:'AMBIGUOUS_PERSON_NAME', message:'找到多份同名人物档案，请先核对要关联的人物。',
           candidates:[{personId:'3', name:'刘恒', employeeNo:'E3', department:'宣传部'},{personId:'4', name:'刘恒', employeeNo:'E4', department:'体育部'}]}; }
         else body = {person:{personId:'4', name:'刘恒'}, relatedPhotos:[]};
       }
@@ -72,7 +82,7 @@ async function main() {
       else if (endpoint === '/api/photos/1000/faces') {
         faceReads.push(request.url()); facesStarted(); await facesGate;
         assert.equal(url.searchParams.get('compact'), '1');
-        body = { faces: [101, 102, 103].map((id, i) => ({ id, faceId: id, personId: i === 2 ? 33 : i + 1, personName: ['Person A', 'Person B', '过期的缓存姓名'][i], photoId: 1000, faceNo: i + 1, left: .2 + i * .3, top: .25, width: .12, height: .25, unit: 'ratio', imageWidth: 1600, imageHeight: 1000 })) }; }
+        body = { faces: [101, 102, 103, 104].map((id, i) => ({ id, faceId: id, personId: i === 3 ? null : i === 2 ? 33 : i + 1, personName: ['Person A', 'Person B', '过期的缓存姓名'][i], photoId: 1000, faceNo: i + 1, left: .15 + i * .22, top: .25, width: .12, height: .25, unit: 'ratio', imageWidth: 1600, imageHeight: 1000 })) }; }
       else if (/\/faces\/(101|102)\/person$/.test(endpoint)) {
         profileRequests.push(request.url());
         const second = endpoint.includes('/102/');
@@ -237,6 +247,28 @@ async function main() {
     await panel.getByRole('button', {name:'关闭', exact:true}).click();
     assert.deepEqual(bindings.at(-1), {faceId:'103',personId:'4'});
     assert.match(await page.locator('.viewer-face-box').nth(2).innerText(), /刘恒/);
+    await page.locator('.viewer-face-box').nth(3).click();
+    const suggested = panel.getByRole('region', {name:'核对候选人物'});
+    const accept = suggested.getByRole('button', {name:'关联到所选人物'});
+    await suggested.waitFor();
+    assert.equal(await accept.isEnabled(), false, 'Nothing is selected until the editor chooses a person');
+    await suggested.getByRole('button', {name:/林乔.*宣传部/}).click();
+    await suggested.locator('.person-merge-faces img').first().waitFor();
+    assert.equal(bindings.length, 2, 'Inspecting a candidate does not write a label');
+    await suggested.screenshot({path:path.join(artifactDir, 'ai-candidate-comparison-mobile.png'), animations:'disabled'});
+    await accept.click();
+    await suggested.getByRole('button', {name:/林乔.*宣传部/}).waitFor({state:'detached'});
+    await suggested.getByRole('button', {name:/刘恒.*体育部/}).click();
+    await suggested.locator('.person-merge-faces img').first().waitFor();
+    assert.ok((await suggested.boundingBox()).width >= 255);
+    assert.ok(await panel.evaluate(node => node.scrollWidth <= node.clientWidth + 1));
+    await accept.click();
+    await suggested.waitFor({state:'detached'});
+    assert.deepEqual(bindings.slice(2), [
+      {faceId:'104', personId:'3', reviewCandidate:true}, {faceId:'104', personId:'4', reviewCandidate:true},
+    ]);
+    await panel.getByRole('button', {name:'关闭',exact:true}).click();
+    assert.match(await page.locator('.viewer-face-box').nth(3).innerText(), /刘恒/);
     deny = true;
     const count = profileRequests.length; await faceA.click(); await panel.locator('.person-sheet-error').waitFor(); await page.waitForTimeout(100);
     assert.equal(profileRequests.length, count + 1, 'Permission errors must not retry every legacy route');
@@ -249,7 +281,7 @@ async function main() {
     await panel.getByPlaceholder('输入人物姓名').fill('Person A 已核对');
     assert(await panel.getByRole('button', {name:'保存姓名'}).isEnabled());
     assert.deepEqual(errors, []);
-    console.log(JSON.stringify({ productionApp: true, fixtureOnly: true, firstPage: 24, total: 246, independentAvatar: true, paginationRetry: true, staleAvatarIgnored: true, staleProfileIgnored: true, nameConflict: true, isolatedProfileDrafts: true, disambiguatedLabel: true, noAutomaticMerge: true, faceGeometryUnchanged: true, mobile: true, errors }));
+    console.log(JSON.stringify({ productionApp: true, fixtureOnly: true, firstPage: 24, total: 246, independentAvatar: true, paginationRetry: true, staleAvatarIgnored: true, staleProfileIgnored: true, nameConflict: true, isolatedProfileDrafts: true, disambiguatedLabel: true, manualCandidateReview: true, staleCandidateReload: true, noAutomaticMerge: true, faceGeometryUnchanged: true, mobile: true, errors }));
   } finally { releaseFaces(); releaseAvatar(); releaseProfile?.(); await browser.close(); await new Promise(resolve => server.close(resolve)); }
 }
 main().catch(error => { console.error(error); server.close(); process.exitCode = 1; });

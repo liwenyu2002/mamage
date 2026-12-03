@@ -414,6 +414,7 @@ function normalizeFacePerson(payload, sourceFace) {
     employeeNo: person.employeeNo || '', department: person.department || '', title: person.title || '',
     alias: person.alias || '', importance: Number(person.importance) || 0, note: person.note || '',
     displayName: personName || (personId ? `人物#${personId}` : sourceFace?.faceNo ? `人脸#${sourceFace.faceNo}` : '未标注人物'),
+    reviewCandidates: !personId && Array.isArray(data.reviewCandidates) ? data.reviewCandidates : [],
     reviewReason: !personId && (face ? face.reviewReason : sourceFace?.raw?.reviewReason) || '',
     description: String(person.description || person.bio || person.summary || '').trim(),
     // 服务端按人脸裁好的头像（data URI）。有它就直接当主图，不再下原图 + CSS 缩放
@@ -2818,6 +2819,7 @@ function ProjectDetailInner({
       const data = savedProfile || await getFacePersonInfo({
         faceId: face.faceId || undefined,
         personId: face.personId || undefined,
+        reviewCandidates: canEditFacePersonName,
         projectId: projectId || undefined,
         signal: controller.signal
       });
@@ -2835,7 +2837,7 @@ function ProjectDetailInner({
     } finally {
       if (facePersonRequestRef.current === controller) setFacePersonLoading(false);
     }
-  }, [pickFacePersonHeroPhoto, projectId, photoMetas, loadFacePersonAvatar]);
+  }, [pickFacePersonHeroPhoto, projectId, photoMetas, loadFacePersonAvatar, canEditFacePersonName]);
 
   const loadMoreFacePersonPhotos = React.useCallback(async () => {
     const controller = facePersonRequestRef.current;
@@ -3023,6 +3025,8 @@ function ProjectDetailInner({
     ])));
   }, [faceRead]);
 
+  const faceLabelChoices = canEditFacePersonName && !facePersonLoading && !facePersonData?.readFailed
+    && (facePersonNameConflict?.candidates || facePersonData?.reviewCandidates);
   const profileRequest = facePersonRequestRef.current;
   const handlePersonProfileSaved = (id, person, fields) => {
     const name = person?.name ?? fields.personName;
@@ -3038,11 +3042,11 @@ function ProjectDetailInner({
     }
   };
 
-  const saveFacePersonName = React.useCallback(async (selectedPersonId) => {
+  const saveFacePersonName = React.useCallback(async (selectedPersonId, reviewCandidate = false) => {
     if (!facePersonData || facePersonData.readFailed) return;
     const controller = facePersonRequestRef.current;
     const nextName = String(facePersonEditName || '').trim();
-    if (!nextName) {
+    if (!nextName && !selectedPersonId) {
       Toast.warning('请输入人物姓名');
       return;
     }
@@ -3064,7 +3068,7 @@ function ProjectDetailInner({
         });
       } else {
         data = await labelFacePerson({
-          faceId: facePersonData.faceId,
+          faceId: facePersonData.faceId, reviewCandidate,
           ...(selectedPersonId ? {personId: selectedPersonId} : {personName: nextName})
         });
       }
@@ -3075,16 +3079,16 @@ function ProjectDetailInner({
         personId: facePersonData.personId || '',
         personName: nextName
       });
-      const name = normalized.personName || nextName;
+      const name = normalized.personName || (selectedPersonId ? '' : nextName);
       setFacePersonData(previous => {
         if (previous?.personId && previous.personId === normalized.personId) return { ...previous, personName: name, displayName: name };
-        return { ...normalized, personName: name, displayName: name };
+        return { ...normalized, personName: name, displayName: name || normalized.displayName };
       });
       setFacePersonEditName(name);
       setFacePersonNameConflict(null);
       updateViewerFaceName(normalized.personId, normalized.faceId, name);
 
-      Toast.success('人物姓名已更新');
+      Toast.success(selectedPersonId ? '已确认人物归属' : '人物姓名已更新');
       if (data?.profilePending) void openFacePersonModal({
         faceId: normalized.faceId, personId: normalized.personId, personName: name,
       });
@@ -3092,6 +3096,12 @@ function ProjectDetailInner({
       if (facePersonRequestRef.current !== controller) return;
       console.error('saveFacePersonName failed', err);
       const parsed = readErrorBody(err);
+      if (parsed?.error === 'FACE_REVIEW_CHANGED') {
+        Toast.warning('人物归属或候选档案已变更，正在重新读取');
+        setFacePersonSaving(false);
+        await openFacePersonModal(facePersonData.sourceFace);
+        return;
+      }
       let msg = serverMessage(parsed) || err?.message || '更新人物姓名失败';
       const isNameConflict = err?.status === 409 && (parsed?.error === 'person name already exists' || parsed?.existingPersonId || /person name already exists|同名|姓名/.test(msg));
       if (parsed?.error === 'AMBIGUOUS_PERSON_NAME' && parsed.candidates?.length) {
@@ -4919,10 +4929,7 @@ function ProjectDetailInner({
           <div className="person-sheet-progress" role="status"><span aria-hidden="true" />正在读取人物资料…</div> :
           null}
 
-          {facePersonNameConflict?.candidates ?
-          <FaceLabelChoice key={facePersonNameConflict.name} name={facePersonNameConflict.name} candidates={facePersonNameConflict.candidates}
-            error={facePersonError} saving={facePersonSaving} onConfirm={saveFacePersonName} /> :
-          facePersonError ?
+          {facePersonError && !facePersonNameConflict?.candidates ?
           <div className="person-sheet-error">
               <Text type="danger">{facePersonError}</Text>
               {facePersonData?.readFailed && <Button size="small" theme="light"
@@ -5005,6 +5012,12 @@ function ProjectDetailInner({
                     null}
                     </div>
                   </div>
+
+                  {faceLabelChoices?.length > 0 && <FaceLabelChoice
+                    key={`${facePersonData.faceId}-${facePersonNameConflict?.name || ''}`}
+                    name={facePersonNameConflict?.name} candidates={faceLabelChoices} saving={facePersonSaving}
+                    error={facePersonNameConflict?.candidates ? facePersonError : ''}
+                    onConfirm={id => saveFacePersonName(id, !facePersonNameConflict?.candidates)} />}
 
                   {!faceSplitMode && !faceMergeVisible && canSplitFacePerson && !facePersonLoading && !facePersonData.readFailed && facePersonData.personId ?
                 <div className="person-sheet-face-actions">

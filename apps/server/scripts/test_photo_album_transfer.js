@@ -486,6 +486,41 @@ async function main() {
     const [inheritedRemoval] = await feedbackOf(unlabeledCopy);
     assert.equal(inheritedRemoval.person_id, null, 'Human removal of an identity also survives copying');
     assert.equal(inheritedRemoval.event_id, unassigned.event_id);
+    const candidatePhoto = await photo('candidate-review', local);
+    const newPerson = await create("INSERT INTO face_persons(organization_id,person_no,name) VALUES (?,100000,'候选乙')", [org]);
+    const privatePerson = await create("INSERT INTO face_persons(organization_id,person_no,name) VALUES (?,100001,'私有素材人物')", [org]);
+    const addFace = (photoId, projectId, personId, status) => create(`INSERT INTO photo_faces
+      (photo_id,project_id,organization_id,person_id,face_no,bbox_x,bbox_y,bbox_w,bbox_h,model_name,status)
+      VALUES (?,?,?,?,91,.1,.1,.2,.2,'fixture',?)`, [photoId, projectId, org, personId, status]);
+    await addFace(otherUploader, original, newPerson, 'confirmed');
+    await addFace(privatePhoto, restricted, privatePerson, 'confirmed');
+    const uncertain = await addFace(candidatePhoto, local, null, 'suspect');
+    const reviewPath = '/api/faces/' + uncertain + '/person?compact=1&includeAvatar=0';
+    const rankings = async ids => pool.query('UPDATE photo_faces SET extra=? WHERE id=?',
+      [JSON.stringify({clusterDecision:'ambiguous_match', clusterCandidates:ids.map(personId => ({personId}))}), uncertain]);
+    await rankings([newPerson, privatePerson, person]);
+    assert.equal((await request(reviewPath)).reviewCandidates, undefined);
+    await pool.query('INSERT INTO face_search_grants(organization_id,user_id,college_wide,can_manage,granted_by) VALUES (?,?,1,0,?)',
+      [org, viewer, actor]);
+    assert.equal((await request(reviewPath + '&reviewCandidates=1', {user: viewer})).reviewCandidates, undefined);
+    const reviewChoices = async () => (await request(reviewPath + '&reviewCandidates=1')).reviewCandidates;
+    assert.deepEqual((await reviewChoices()).map(item => item.personId), [String(newPerson)],
+      'Only visible people from the original first two ranks are presented');
+    await rankings([newPerson, person]);
+    assert.deepEqual((await reviewChoices()).map(item => item.personId), [String(newPerson), String(person)]);
+    assert.deepEqual(await feedbackOf(candidatePhoto), [], 'Opening and comparing candidates is read-only');
+    const candidateLabel = (id, status) => request('/api/faces/label',
+      { data: {faceId: uncertain, personId: id, reviewCandidate: true}, status });
+    await pool.query('UPDATE face_persons SET merged_into=? WHERE id=?', [person, newPerson]);
+    assert.equal((await candidateLabel(newPerson, 409)).error, 'FACE_REVIEW_CHANGED');
+    assert.deepEqual((await reviewChoices()).map(item => item.personId), [String(person)]);
+    assert.deepEqual(await feedbackOf(candidatePhoto), []);
+    await candidateLabel(person, 200);
+    const [chosen] = await feedbackOf(candidatePhoto);
+    assert.deepEqual([chosen.sample_kind, chosen.person_id], ['explicit', person]);
+    assert.equal((await candidateLabel(newPerson, 409)).error, 'FACE_REVIEW_CHANGED');
+    assert.deepEqual(await feedbackOf(candidatePhoto), [chosen], 'A stale review cannot overwrite a previous confirmation');
+
     const tagAlbum = await makeAlbum('Legacy tag gallery');
     const cover = await photo('editor-cover', tagAlbum);
     const oldTags = ['合影', '推荐', '毕业季'];

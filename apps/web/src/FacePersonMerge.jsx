@@ -127,13 +127,14 @@ function PersonOption({ person, selected, disabled, onPick }) {
 }
 
 export function FaceLabelChoice({ name, candidates, onConfirm, saving, error }) {
-  const [selected, setSelected] = React.useState(null);
+  const [selectedId, setSelectedId] = React.useState(null);
+  const selected = candidates.find(person => person.personId === selectedId);
   const sample = useFaceSample(selected?.personId || '');
-  return <section className="person-merge person-label-choice" aria-label="选择同名人物">
-    <strong>选择「{name}」对应的人物</strong>
+  return <section className="person-merge person-label-choice" aria-label={name ? '选择同名人物' : '核对候选人物'}>
+    <strong>{name ? `选择「${name}」对应的人物` : '上次识别的候选人物'}</strong>
     <div className="person-merge-results">
       {candidates.map(person => <PersonOption key={person.personId} person={person}
-        selected={selected?.personId === person.personId} disabled={saving} onPick={setSelected} />)}
+        selected={selected?.personId === person.personId} disabled={saving} onPick={person => setSelectedId(person.personId)} />)}
     </div>
     {error && <span className="person-merge-submit-error" role="alert">{error}</span>}
     {selected && <FaceSample person={selected} sample={sample} />}

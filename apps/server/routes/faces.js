@@ -233,11 +233,12 @@ async function listFacesByPhotoId(photoId, orgId, db = pool, compact = false) {
   return (rows || []).map(row => mapFaceRow(row, compact));
 }
 
-async function getFaceWithPerson(faceId, orgId, workspace = null, compact = false) {
+async function getFaceWithPerson(faceId, orgId, workspace = null, compact = false, reviewCandidates = false) {
   const params = [faceId];
   let sql = `
     SELECT
       ${faceColumns(compact)},
+      ${reviewCandidates && compact ? "CASE WHEN pf.status='suspect' AND pf.person_id IS NULL THEN JSON_EXTRACT(pf.extra,'$.clusterCandidates') END AS review_candidates," : ''}
       fp.name AS person_name,
       fp.note AS person_note,
       fp.person_no AS person_no,
@@ -263,10 +264,18 @@ function personFaceScope(personId, orgId, workspace) {
   let sql = `FROM photo_faces pf
     JOIN photos p ON pf.photo_id = p.id
     LEFT JOIN projects pr ON p.project_id = pr.id
-    WHERE pf.person_id = ? AND ${usableFaceSql('pf')}`;
+    WHERE pf.person_id ${Array.isArray(personId) ? 'IN (?)' : '= ?'} AND ${usableFaceSql('pf')}`;
   sql = appendOrgScope(sql, 'pf', orgId, params);
   sql = appendVisiblePhotoScope(sql, workspace, params);
   return { sql, params };
+}
+
+async function visibleReviewCandidates(db, face, orgId, workspace) {
+  if (face?.status !== 'suspect' || face.person_id != null) return [];
+  const ranked = safeJsonArray(face.review_candidates ?? safeJsonObject(face.extra)?.clusterCandidates);
+  const ids = [...new Set(ranked.slice(0, 2).map(candidate => parseRecordId(candidate?.personId)).filter(Boolean))];
+  if (!ids.length) return [];
+  return facesDao.listReviewCandidates(db, ids, orgId, personFaceScope(ids, orgId, workspace));
 }
 
 async function listRelatedPhotosByPersonId(personId, orgId, limit = null, userId = null, workspace = null, offset = null) {
@@ -485,12 +494,12 @@ async function readCommittedProfile(req, orgId, identity) {
   }
 }
 
-async function buildFaceProfile({ faceId, personId, orgId, userId = null, workspace = null, compact = false, includeAvatar = true, page = 1, pageSize = 24 }) {
+async function buildFaceProfile({ faceId, personId, orgId, userId = null, workspace = null, compact = false, reviewCandidates = false, includeAvatar = true, page = 1, pageSize = 24 }) {
   let faceRow = null;
   let targetPersonId = Number.isFinite(Number(personId)) && Number(personId) > 0 ? Number(personId) : null;
 
   if (parseRecordId(faceId)) {
-    faceRow = await getFaceWithPerson(Number(faceId), orgId, workspace, compact);
+    faceRow = await getFaceWithPerson(Number(faceId), orgId, workspace, compact, reviewCandidates);
     if (!faceRow) return null;
     targetPersonId = faceRow.person_id ? Number(faceRow.person_id) : null;
   }
@@ -616,6 +625,7 @@ async function buildFaceProfile({ faceId, personId, orgId, userId = null, worksp
 
   return {
     face,
+    ...(reviewCandidates ? { reviewCandidates: await visibleReviewCandidates(pool, faceRow, orgId, workspace) } : {}),
     person: {
       ...(person || {}),
       displayName,
@@ -716,7 +726,7 @@ router.post('/faces/label', requirePermission('photos.view'), async (req, res) =
 
     if (!Number.isFinite(faceId) || faceId <= 0) return res.status(400).json({ error: 'faceId is required' });
 
-    const faceRow = await getFaceWithPerson(faceId, orgId, req.workspace);
+    const faceRow = await getFaceWithPerson(faceId, orgId, req.workspace, true);
     if (!faceRow) return res.status(404).json({ error: 'face not found' });
 
     let targetPersonId = null;
@@ -726,11 +736,19 @@ router.post('/faces/label', requirePermission('photos.view'), async (req, res) =
 
       const lockedFaces = await facesDao.lockFaceById(conn, { faceId, orgId });
       if (!lockedFaces.length) throw new Error('face not found');
+      const reviewing = req.body?.reviewCandidate === true;
+      if (reviewing) {
+        const candidates = await visibleReviewCandidates(conn, lockedFaces[0], orgId, req.workspace);
+        if (!candidates.some(person => person.personId === String(personIdRaw))) {
+          await conn.rollback();
+          return res.status(409).json({ error: 'FACE_REVIEW_CHANGED', message: '人物归属或候选档案已变更，请重新核对。' });
+        }
+      }
       if (personIdRaw !== undefined && personIdRaw !== null && String(personIdRaw).trim() !== '') {
         const pid = Number(personIdRaw);
         if (!parseRecordId(personIdRaw)) { await conn.rollback(); return res.status(400).json({error: 'invalid personId'}); }
 
-        const personRow = await facesDao.findPersonIdForLabel(conn, { personId: pid, orgId, appendOrgScope });
+        const personRow = await facesDao.findPersonIdForLabel(conn, { personId: pid, orgId, appendOrgScope, activeOnly: reviewing });
         if (!personRow) { await conn.rollback(); return res.status(404).json({error: 'person not found'}); }
         targetPersonId = pid;
       } else if (personName) {
@@ -820,7 +838,8 @@ async function readFaceProfile(req, res) {
     if (rawFaceId != null && !faceId) return res.status(400).json({error:'invalid faceId'});
     const personId = faceId ? null : parseRecordId(req.query.personId);
     if (!faceId && !personId) return res.status(400).json({error:'faceId or personId is required'});
-    const profile = await buildFaceProfile({ faceId, personId, orgId:getOrgIdFromReq(req),
+    const reviewCandidates = Boolean(faceId && req.facePermissions?.manage && req.query.reviewCandidates === '1');
+    const profile = await buildFaceProfile({ faceId, personId, orgId:getOrgIdFromReq(req), reviewCandidates,
       userId:req.user.id, workspace:req.workspace, ...profileReadOptions(req) });
     if (!profile) return res.status(404).json({error: faceId ? 'face not found' : 'person not found'});
     return res.json(profile);

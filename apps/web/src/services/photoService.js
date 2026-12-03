@@ -389,7 +389,7 @@ async function getPhotoFaces(photoId, { projectId, signal } = {}) {
   throw lastErr || new Error('getPhotoFaces failed');
 }
 
-async function getFacePersonInfo({ faceId, personId, projectId, compact = true, pageSize = 24, signal } = {}) {
+async function getFacePersonInfo({ faceId, personId, projectId, reviewCandidates = false, compact = true, pageSize = 24, signal } = {}) {
   const sid = faceId !== undefined && faceId !== null ? String(faceId).trim() : '';
   const pid = personId !== undefined && personId !== null ? String(personId).trim() : '';
   if (!sid && !pid) {
@@ -398,6 +398,7 @@ async function getFacePersonInfo({ faceId, personId, projectId, compact = true, 
 
   const q = {};
   if (compact) {q.compact = '1';q.pageSize = pageSize;q.includeAvatar = '0';}
+  if (sid && reviewCandidates) q.reviewCandidates = '1';
   if (sid) q.faceId = sid;
   else q.personId = pid;
   if (projectId != null && String(projectId).trim()) q.projectId = String(projectId).trim();
@@ -427,7 +428,7 @@ function getFacePersonPhotos({ personId, page = 1, pageSize = 24, signal } = {})
   return request(`/api/persons/${encodeURIComponent(String(personId))}/photos`, { data: { page, pageSize }, signal });
 }
 
-async function labelFacePerson({ faceId, personId, personName } = {}) {
+async function labelFacePerson({ faceId, personId, personName, reviewCandidate = false } = {}) {
   const sid = faceId !== undefined && faceId !== null ? String(faceId).trim() : '';
   const pid = personId !== undefined && personId !== null ? String(personId).trim() : '';
   const pname = personName !== undefined && personName !== null ? String(personName).trim() : '';
@@ -437,6 +438,7 @@ async function labelFacePerson({ faceId, personId, personName } = {}) {
     method: 'POST',
     data: {
       faceId: sid,
+      ...(reviewCandidate ? { reviewCandidate: true } : {}),
       personId: pid || undefined,
       personName: pname || undefined
     }

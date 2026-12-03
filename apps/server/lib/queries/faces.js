@@ -140,10 +140,17 @@ async function lockFaceById(conn, { faceId, orgId }) {
   return rows || [];
 }
 
-async function findPersonIdForLabel(conn, { personId, orgId, appendOrgScope }) {
+async function listReviewCandidates(db, ids, orgId, scope) {
+  const [rows] = await db.query(`SELECT fp.id AS personId, fp.name, fp.department, fp.title FROM face_persons fp
+    WHERE fp.id IN (SELECT pf.person_id ${scope.sql}) AND fp.organization_id = ?
+      AND fp.status = 'active' AND fp.merged_into IS NULL ORDER BY FIELD(fp.id, ?)`, [...scope.params, orgId, ids]);
+  return rows.map(row => ({ ...row, personId: String(row.personId) }));
+}
+
+async function findPersonIdForLabel(conn, { personId, orgId, appendOrgScope, activeOnly = false }) {
   const params = [personId];
   let sql = appendOrgScope('SELECT id FROM face_persons WHERE id = ?', 'face_persons', orgId, params);
-  sql += ' LIMIT 1';
+  sql += activeOnly ? " AND status = 'active' AND merged_into IS NULL LIMIT 1 FOR UPDATE" : ' LIMIT 1';
   const [rows] = await conn.query(sql, params);
   return rows && rows.length ? rows[0] : null;
 }
@@ -191,6 +198,7 @@ module.exports.FACE_PHOTO_COLUMNS = FACE_PHOTO_COLUMNS;
 module.exports.readFacePhoto = readFacePhoto;
 module.exports.sameFaceMedia = sameFaceMedia;
 module.exports.countUsablePhotoFaces = countUsablePhotoFaces;
+module.exports.listReviewCandidates = listReviewCandidates;
 module.exports.findPersonIdForLabel = findPersonIdForLabel;
 module.exports.findLabelCandidates = findLabelCandidates;
 module.exports.nextPersonNoScoped = nextPersonNoScoped;
