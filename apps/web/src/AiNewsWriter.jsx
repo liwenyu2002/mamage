@@ -9,7 +9,8 @@ import { request } from './services/request';
 import { CHANNELS, startBatch, getBatch, retryJob, renderNewsPreview } from './services/newsMatrixService';
 import { pollNewsBatch } from './services/newsBatchPolling';
 import { newsDraftKey, importLegacyNewsDraft, formatNewsDate, recordNewsEdit, stepNewsEdit, isNewsBatchDone,
-restoreNewsForm, hasNewsSource, withoutAlbumDefaults, newsMaterialReviewInput } from './utils/newsWriterState';
+restoreNewsForm, hasNewsSource, withoutAlbumDefaults, newsMaterialReviewInput, splitNewsDraft,
+newsGenerationBase, newsGenerationConflicts } from './utils/newsWriterState';
 import { mergeNewsPhotos, newsAlbumDefaults, NEWS_PHOTO_LIMIT, withArticleDescriptions } from './utils/newsPhotoSelection';
 import { getAll as getTransferPhotos, getMediaKind, canDragStationPhotos } from './services/transferStore';
 import { wechatImportKey } from './utils/wechatDraftState';
@@ -79,6 +80,16 @@ function emptyChannelContent() {
   return { title: '', subtitle: '', markdownText: '', generatedHtml: '', extra: {}, photos: [], factCheck: null, references: null };
 }
 const EMPTY_CHANNEL_CONTENT = emptyChannelContent();
+const pendingDispatches = new Map();
+
+function resultContent({ result, cleaned, jobId, title }) {
+  return {
+    ...emptyChannelContent(), title, subtitle: result.subtitle || '', markdownText: cleaned || '',
+    extra: result.extra || {}, photos: result.photos || [], factCheck: result.factCheck || null,
+    references: Array.isArray(result.references) ? result.references : null,
+    referenceStatus: result.referenceStatus || null, sourceJobId: jobId,
+  };
+}
 
 // 该渠道结果是否存在需要人工核对的事实/禁用词命中
 function hasFactIssues(content) {
@@ -111,9 +122,18 @@ function NewsGenerationStatus({ startedAt, jobs, submitting, error, onReconnect 
   </div>;
 }
 
-const AiNewsWriter = ({ initialChannelKey = null, currentUser, workspaceId, headerActions, onOpenComposer, onArticleChange, restoredArticle, initialDraft, onBusyChange, draftStorageKey, onDraftSaved, snapshotHandle }) => {
+function AiNewsWriter(props) {
+  const { initialChannelKey, currentUser, workspaceId, draftStorageKey } = props;
+  const legacyKey = newsDraftKey(currentUser?.id, workspaceId);
+  const standalone = !draftStorageKey && initialChannelKey !== 'wechat_article'
+    && CHANNELS.some(channel => channel.key === initialChannelKey);
+  const storageKey = draftStorageKey || (standalone ? newsDraftKey(currentUser?.id, workspaceId, initialChannelKey) : legacyKey);
+  return <NewsWriter key={storageKey || (standalone ? initialChannelKey : undefined)} {...props}
+    draftStorageKey={storageKey} legacyStorageKey={standalone ? legacyKey : null} />;
+}
+
+const NewsWriter = ({ initialChannelKey = null, currentUser, workspaceId, headerActions, onOpenComposer, onArticleChange, restoredArticle, initialDraft, onBusyChange, draftStorageKey: DRAFT_STORAGE_KEY, legacyStorageKey, onDraftSaved, snapshotHandle }) => {
   const scopeHeaders = React.useMemo(() => workspaceHeaders(workspaceId), [workspaceId]);
-  const DRAFT_STORAGE_KEY = draftStorageKey || newsDraftKey(currentUser?.id, workspaceId);
   const preferredChannelKey = CHANNELS.some((item) => item.key === initialChannelKey) ? initialChannelKey : null;
   const preferredChannel = CHANNELS.find((item) => item.key === preferredChannelKey) || null;
   const isWechat = preferredChannelKey === 'wechat_article';
@@ -123,13 +143,21 @@ const AiNewsWriter = ({ initialChannelKey = null, currentUser, workspaceId, head
   const storedDraftRef = React.useRef(null);
   const storeDraft = React.useCallback((draft) => {
     if (!DRAFT_STORAGE_KEY) return;
-    const serialized = JSON.stringify(draft);
-    try { localStorage.setItem(DRAFT_STORAGE_KEY, serialized); }
-    catch (error) { onDraftSaved?.(false); throw error; }
-    storedDraftRef.current = serialized;
-    onDraftSaved?.(true);
+    try {
+      // A different tab or a manual import may have saved a newer draft.
+      if (localStorage.getItem(DRAFT_STORAGE_KEY) !== storedDraftRef.current) {
+        onDraftSaved?.(false);
+        return false;
+      }
+      const serialized = JSON.stringify(draft);
+      if (serialized !== storedDraftRef.current) localStorage.setItem(DRAFT_STORAGE_KEY, serialized);
+      storedDraftRef.current = serialized;
+      onDraftSaved?.(true);
+      return true;
+    } catch (error) { onDraftSaved?.(false); throw error; }
   }, [DRAFT_STORAGE_KEY, onDraftSaved]);
   const [hasLegacyDraft, setHasLegacyDraft] = React.useState(false);
+  const [draftReady, setDraftReady] = React.useState(false);
 
   // state
   // 不要默认预填已选照片，用户从中转站或手动选择后再加入
@@ -155,26 +183,24 @@ const AiNewsWriter = ({ initialChannelKey = null, currentUser, workspaceId, head
   const [batchId, setBatchId] = React.useState(null);
   const [batchStatus, setBatchStatus] = React.useState('');
   const [channelJobs, setChannelJobs] = React.useState({}); // channelKey -> { jobId, status, error }
-  const [channelContent, setChannelContent] = React.useState({}); // channelKey -> emptyChannelContent() 形状
+  const [results, setResults] = React.useState({ channelContent: {}, pendingResults: {}, processedJobIds: [] });
+  const { channelContent, pendingResults, processedJobIds } = results;
   const [activeChannelKey, setActiveChannelKey] = React.useState(preferredChannelKey);
-  // 轮询期间避免同一 job 的成功结果被重复处理（占位符替换是异步的，重复跑会闪烁/重复请求）
-  const processedJobIdsRef = React.useRef(new Set());
 
   const updateChannelContent = React.useCallback((channelKey, patch, options) => {
     if (!channelKey) return;
-    setChannelContent((prev) => {
-      const base = prev[channelKey] || emptyChannelContent();
+    setResults((prev) => {
+      const base = prev.channelContent[channelKey] || EMPTY_CHANNEL_CONTENT;
       const next = typeof patch === 'function' ? patch(base) : { ...base, ...patch };
-      return { ...prev, [channelKey]: options?.restore ? next : recordNewsEdit(base, next, options) };
+      if (next === base) return prev;
+      return { ...prev, channelContent: { ...prev.channelContent,
+        [channelKey]: options?.restore ? next : recordNewsEdit(base, next, options) } };
     });
   }, []);
 
   const activeContent = channelContent[activeChannelKey] || EMPTY_CHANNEL_CONTENT;
   const manuscriptHeading = React.useMemo(() => articleTitle(activeContent.markdownText), [activeContent.markdownText]);
-  const channelContentRef = React.useRef(channelContent);
-  channelContentRef.current = channelContent;
   const generationBaseRef = React.useRef({});
-  const [pendingResults, setPendingResults] = React.useState({});
   const hasManuscript = Boolean(activeContent.markdownText || activeContent.history?.length || activeContent.redoHistory?.length);
   const inlineDocImages = React.useMemo(() => selectedPhotos.length ? 0 : articleImageSources(activeContent.markdownText).length,
     [activeContent.markdownText, selectedPhotos.length]);
@@ -209,13 +235,21 @@ const AiNewsWriter = ({ initialChannelKey = null, currentUser, workspaceId, head
   // 校验标红：某渠道被用户点「忽略」后折叠警示条，channelKey -> true
   const [collapsedWarnings, setCollapsedWarnings] = React.useState({});
 
-  const [isSubmitting, setIsSubmitting] = React.useState(false);
+  const localDispatchKey = React.useRef({});
+  const dispatchKey = DRAFT_STORAGE_KEY || localDispatchKey.current;
+  const [isSubmitting, setIsSubmitting] = React.useState(() => pendingDispatches.has(dispatchKey));
   const [generationStartedAt, setGenerationStartedAt] = React.useState(null);
   const [trackingError, setTrackingError] = React.useState('');
   const [trackingEpoch, setTrackingEpoch] = React.useState(0);
   const isGenerating = isSubmitting || ['pending', 'running'].includes(batchStatus);
+  const restoreBatchTracking = React.useCallback(draft => {
+    generationBaseRef.current = draft.generationBase || {};
+    setBatchId(draft.batchId || null);
+    setBatchStatus(draft.batchStatus || (draft.batchId ? 'pending' : ''));
+    setChannelJobs(draft.channelJobs || {});
+    setGenerationStartedAt(draft.generationStartedAt || (draft.batchId ? Date.now() : null));
+  }, []);
   React.useEffect(() => {onBusyChange?.(isGenerating);}, [isGenerating, onBusyChange]);
-  const generationRunningRef = React.useRef(false);
   const mountedRef = React.useRef(true);
   const REFERENCE_MAX = 20000;
   const [showAdvancedEditor, setShowAdvancedEditor] = React.useState(false);
@@ -261,8 +295,11 @@ const AiNewsWriter = ({ initialChannelKey = null, currentUser, workspaceId, head
     setSelectedPhotos(article.photos || []);
     if (article.formValues) setFormValues((previous) => ({ ...previous, ...restoreNewsForm(article.formValues) }));
     setInterviewText(article.interviewText || '');setParticipantChips(article.participantChips || []);
-    setBatchId(null);setBatchStatus('');setChannelJobs({});setPendingResults({});setDocumentView('editor');
-  }, [restoredArticle, isGenerating, updateChannelContent]);
+    restoreBatchTracking({});
+    setTrackingError('');
+    setDocumentView('editor');
+    setResults(previous => ({ ...previous, pendingResults: {}, processedJobIds: [] }));
+  }, [restoredArticle, isGenerating, restoreBatchTracking, updateChannelContent]);
   const isMobile = useMaxWidth(768);
   const previewContentRef = React.useRef(null);
   const [previewImageUrl, setPreviewImageUrl] = React.useState('');
@@ -289,8 +326,11 @@ const AiNewsWriter = ({ initialChannelKey = null, currentUser, workspaceId, head
     try {
       skipNextAutoSaveRef.current = true;
       draftSnapshotRef.current = null;
-      window.localStorage.removeItem(DRAFT_STORAGE_KEY);
-      storedDraftRef.current = null;
+      if (legacyStorageKey) storeDraft(null); // Keep a cleared channel from importing the old shared draft again.
+      else {
+        localStorage.removeItem(DRAFT_STORAGE_KEY);
+        storedDraftRef.current = null;
+      }
     } catch (e) {
 
       // ignore
@@ -301,16 +341,11 @@ const AiNewsWriter = ({ initialChannelKey = null, currentUser, workspaceId, head
     setReferenceArticle('');
     setInterviewText('');
     setSelectedChannels([preferredChannelKey || 'press_release']);
-    setBatchId(null);
-    setBatchStatus('');
-    setPendingResults({});
+    restoreBatchTracking({});
     setTrackingError('');
-    setGenerationStartedAt(null);
     setHasLegacyDraft(false);
-    setChannelJobs({});
-    setChannelContent({});
+    setResults({ channelContent: {}, pendingResults: {}, processedJobIds: [] });
     setActiveChannelKey(preferredChannelKey);
-    processedJobIdsRef.current = new Set();
     setAdvancedPrompt('');
     setShowAdvancedEditor(false);
     setParticipantChips([]);
@@ -319,23 +354,32 @@ const AiNewsWriter = ({ initialChannelKey = null, currentUser, workspaceId, head
     setInputError('');
     setSourceOpen(false);
     Toast.success('已清空本页缓存');
-  }, [DRAFT_STORAGE_KEY, preferredChannelKey, isGenerating]);
+  }, [DRAFT_STORAGE_KEY, legacyStorageKey, storeDraft, preferredChannelKey, isGenerating, restoreBatchTracking]);
 
   const removePhoto = React.useCallback((photoId) => {
     setSelectedPhotos((prev) => (prev || []).filter((p) => String(p.id) !== String(photoId)));
   }, []);
 
   // Restore draft on mount so page switching won't reset inputs.
-  React.useEffect(() => {
+  React.useLayoutEffect(() => {
     try {
       if (!DRAFT_STORAGE_KEY) return;
+      const raw = localStorage.getItem(DRAFT_STORAGE_KEY);
+      storedDraftRef.current = raw;
       let draft = initialDraft;
       if (draft) {
         try { storeDraft(draft); } catch (_) { /* The server task stays recoverable. */ }
       } else {
-        const raw = window.localStorage.getItem(DRAFT_STORAGE_KEY);
-        storedDraftRef.current = raw;
-        draft = raw && JSON.parse(raw);
+        draft = JSON.parse(raw);
+        if (raw === null && legacyStorageKey) {
+          const legacy = JSON.parse(localStorage.getItem(legacyStorageKey));
+          if (legacy && typeof legacy === 'object') draft = splitNewsDraft(legacy, preferredChannelKey);
+          const legacyChat = localStorage.getItem(`${legacyStorageKey}:${preferredChannelKey}:chat`);
+          const chatKey = `${DRAFT_STORAGE_KEY}:${preferredChannelKey}:chat`;
+          if (legacyChat && localStorage.getItem(chatKey) === null) {
+            try { localStorage.setItem(chatKey, legacyChat); } catch { /* The legacy chat is still stored at its old key. */ }
+          }
+        }
       }
       if (!draft) {
         setHasLegacyDraft(Boolean(localStorage.getItem('mamage.aiNewsWriter.draft.v1')));
@@ -358,11 +402,11 @@ const AiNewsWriter = ({ initialChannelKey = null, currentUser, workspaceId, head
       if (Array.isArray(draft.selectedChannels) && draft.selectedChannels.length) {
         setSelectedChannels(draft.selectedChannels);
       }
-      if (draft.channelContent && typeof draft.channelContent === 'object') {
-        setChannelContent(draft.channelContent);
-        const keys = Object.keys(draft.channelContent);
-        if (keys.length) setActiveChannelKey(draft.activeChannelKey && keys.includes(draft.activeChannelKey) ? draft.activeChannelKey : keys[0]);
-      }
+      const content = draft.channelContent && typeof draft.channelContent === 'object' ? draft.channelContent : {};
+      setResults({ channelContent: content, pendingResults: draft.pendingResults || {},
+        processedJobIds: Array.isArray(draft.processedJobIds) ? draft.processedJobIds : [] });
+      const keys = Object.keys(content);
+      if (keys.length) setActiveChannelKey(draft.activeChannelKey && keys.includes(draft.activeChannelKey) ? draft.activeChannelKey : preferredChannelKey || keys[0]);
 
       if (Array.isArray(draft.selectedPhotos)) {
         setSelectedPhotos(draft.selectedPhotos);
@@ -371,36 +415,33 @@ const AiNewsWriter = ({ initialChannelKey = null, currentUser, workspaceId, head
       if (Array.isArray(draft.participantChips)) {
         setParticipantChips(draft.participantChips);
       }
-      if (draft.batchId) {
-        processedJobIdsRef.current = new Set(draft.processedJobIds || []);
-        generationBaseRef.current = draft.generationBase || {};
-        setPendingResults(draft.pendingResults || {});
-        setChannelJobs(draft.channelJobs || {});
-        setBatchStatus(draft.batchStatus || 'pending');
-        setGenerationStartedAt(draft.generationStartedAt || Date.now());
-        setBatchId(draft.batchId);
-      }
+      restoreBatchTracking(draft);
     } catch (e) {
 
       // ignore storage/parse errors
-    } // eslint-disable-next-line react-hooks/exhaustive-deps
+    } finally {
+      setDraftReady(true);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   // 从全媒体编辑台切换平台时，默认只生成当前平台；用户仍可在页面里继续勾选其他渠道。
   React.useEffect(() => {
     if (!preferredChannelKey) return;
-    setSelectedChannels([preferredChannelKey]);
-    setActiveChannelKey(preferredChannelKey);
+    if (!legacyStorageKey) {
+      setSelectedChannels([preferredChannelKey]);
+      setActiveChannelKey(preferredChannelKey);
+    }
     const usage = CHANNEL_USAGE[preferredChannelKey];
     if (usage) setFormValues((prev) => prev.usage === usage ? prev : { ...prev, usage });
-  }, [preferredChannelKey]);
+  }, [preferredChannelKey, legacyStorageKey]);
 
-  // Auto-save draft (debounced) whenever key fields change.
-  React.useEffect(() => {
+  // Publish the latest committed edit before another editor can mount.
+  React.useLayoutEffect(() => {
+    if (!draftReady) return undefined;
     if (skipNextAutoSaveRef.current) {
       skipNextAutoSaveRef.current = false;
-      try {window.localStorage.removeItem(DRAFT_STORAGE_KEY);} catch (e) {}
-      return;
+      return undefined;
     }
     const payload = {
       formValues: {
@@ -417,18 +458,13 @@ const AiNewsWriter = ({ initialChannelKey = null, currentUser, workspaceId, head
       advancedPrompt,
       participantChips,
       batchId, batchStatus, channelJobs, generationStartedAt,
-      processedJobIds: [...processedJobIdsRef.current], generationBase: generationBaseRef.current, pendingResults,
+      processedJobIds, generationBase: generationBaseRef.current, pendingResults,
       savedAt: Date.now()
     };
     draftSnapshotRef.current = payload;
     const t = setTimeout(() => {
-      try {
-        if (!DRAFT_STORAGE_KEY) return;
-        storeDraft(draftSnapshotRef.current);
-      } catch (e) {
-
-        onDraftSaved?.(false);
-      }}, 350);
+      try { storeDraft(draftSnapshotRef.current); } catch { /* Storage failure is reported by storeDraft. */ }
+    }, 350);
     return () => clearTimeout(t);
   }, [
   formValues,
@@ -441,14 +477,12 @@ const AiNewsWriter = ({ initialChannelKey = null, currentUser, workspaceId, head
   activeChannelKey,
   advancedPrompt,
   participantChips,
-  batchId, batchStatus, channelJobs, generationStartedAt, pendingResults, DRAFT_STORAGE_KEY, storeDraft, onDraftSaved]
+  batchId, batchStatus, channelJobs, generationStartedAt, pendingResults, processedJobIds, draftReady, storeDraft]
   );
-  React.useEffect(() => {
+  React.useLayoutEffect(() => {
     const flush = () => {
       if (!DRAFT_STORAGE_KEY || !draftSnapshotRef.current) return;
       try {
-        // Do not overwrite a manual legacy import or a newer draft from another tab on exit.
-        if (localStorage.getItem(DRAFT_STORAGE_KEY) !== storedDraftRef.current) return;
         storeDraft(draftSnapshotRef.current);
       } catch (error) {/* ignore */}
     };
@@ -503,80 +537,37 @@ const AiNewsWriter = ({ initialChannelKey = null, currentUser, workspaceId, head
     return () => {mountedRef.current = false;};
   }, []);
 
-  // 把单个渠道的生成结果（PHOTO:id 占位符）处理成可编辑 markdown，写入该渠道的 keyed state。
-  // Results use the existing photo map; no serial per-photo network requests.
-  const applyChannelResult = React.useCallback(async (channelKey, result, jobId, isCurrent) => {
-    try {
-      const photos = (result.photos || []).map((photo) => {
-        const source = selectedPhotos.find((item) => String(item.id) === String(photo.id)) || {};
-        return { ...source, ...photo,
-          url: photo.url || source.url || source.thumbUrl || source.thumbSrc || source.thumb };
-      });
-      const processed = { ...result, photos };
-      let cleaned = '';
-      if (processed.markdown) {
-        const injected = resolveNewsPhotos(processed.markdown, [...selectedPhotos, ...photos]);
-        cleaned = normalizeDraftMarkdown(injected);
-        if (processed.title && !articleTitle(cleaned)) cleaned = `# ${processed.title}\n\n${cleaned}`;
-      }
-      if (!isCurrent()) return false;
-      const base = generationBaseRef.current?.[channelKey];
-      const current = channelContentRef.current?.[channelKey] || {};
-      if (base ? String(current.markdownText || '') !== base.markdown || String(current.title || '') !== base.title
-        : current.markdownText && current.sourceJobId !== jobId) {
-        // 生成期间用户改过草稿：不静默覆盖，结果先留存，由用户选择采用或保留修改。
-        setPendingResults((previous) => ({ ...previous, [channelKey]: {
-            result: processed, cleaned, jobId, title: processed.title || formValues.eventName || ''
-          } }));
-        if (mountedRef.current) Toast.info('生成完成，但你在生成期间修改过草稿；结果已保留，可在稿件上方选择采用');
-        return true;
-      }
-      updateChannelContent(channelKey, (base) => ({
-        title: processed.title || formValues.eventName || '',
-        subtitle: processed.subtitle || '',
-        markdownText: cleaned,
-        generatedHtml: '',
-        extra: processed.extra || {},
-        photos: processed.photos || [],
-        factCheck: processed.factCheck || null,
-        references: Array.isArray(processed.references) ? processed.references : null,
-        referenceStatus: processed.referenceStatus || null,
-        sourceJobId: jobId
-      }));
-      setActiveChannelKey((prev) => prev || channelKey);
+  const decidePendingResult = React.useCallback((channelKey, adopt) => {
+    setResults(previous => {
+      const pending = previous.pendingResults[channelKey];
+      if (!pending) return previous;
+      const remaining = { ...previous.pendingResults };
+      delete remaining[channelKey];
+      const base = previous.channelContent[channelKey] || EMPTY_CHANNEL_CONTENT;
+      return { ...previous, pendingResults: remaining, channelContent: adopt
+        ? { ...previous.channelContent, [channelKey]: recordNewsEdit(base, resultContent(pending)) }
+        : previous.channelContent };
+    });
+    if (adopt) {
       setSourceOpen(false);
-      // 新结果落地：展开该渠道的校验警示条（若旧一轮曾被用户「忽略」过）
-      setCollapsedWarnings((prev) => prev[channelKey] ? { ...prev, [channelKey]: false } : prev);
-      return true;
-    } catch (e) {
-      console.error('[AiNewsWriter] apply channel result failed', channelKey, e);
-      throw e;
-    }
-
-  }, [selectedPhotos, formValues.eventName, updateChannelContent]);
-
-  const adoptPendingResult = React.useCallback((channelKey) => {
-    const pending = pendingResults[channelKey];
-    if (!pending) return;
-    updateChannelContent(channelKey, () => ({ ...emptyChannelContent(),
-      title: pending.title, subtitle: pending.result.subtitle || '', markdownText: pending.cleaned || '',
-      generatedHtml: '', extra: pending.result.extra || {}, photos: pending.result.photos || [],
-      factCheck: pending.result.factCheck || null, references: Array.isArray(pending.result.references) ? pending.result.references : null,
-      referenceStatus: pending.result.referenceStatus || null, sourceJobId: pending.jobId }));
-    setPendingResults((previous) => {const next = { ...previous };delete next[channelKey];return next;});
-    setActiveChannelKey((previous) => previous || channelKey);
-    setSourceOpen(false);
-    Toast.success('已采用生成结果');
-  }, [pendingResults, updateChannelContent]);
-  const discardPendingResult = React.useCallback((channelKey) => {
-    setPendingResults((previous) => {const next = { ...previous };delete next[channelKey];return next;});
-    Toast.info('已保留你的修改，生成结果已丢弃');
+      Toast.success('已采用生成结果');
+    } else Toast.info('已保留你的修改，生成结果已丢弃');
   }, []);
 
-  // 汇总一次 batch 轮询响应：更新每渠道 job 状态，并对新完成的渠道跑一遍占位符处理。
-  const applyBatchResponse = React.useCallback(async (resp, isCurrent) => {
+  const applyBatchResponse = React.useCallback((resp, isCurrent) => {
     if (!resp || !isCurrent()) return;
     const jobs = Array.isArray(resp.jobs) ? resp.jobs : [];
+    const generationBase = generationBaseRef.current;
+    const completed = jobs.filter(job => job.status === 'succeeded' && job.result && !processedJobIds.includes(job.jobId))
+      .map(({ channelKey, result, jobId }) => {
+        const photos = (result.photos || []).map(photo => {
+          const source = selectedPhotos.find(item => String(item.id) === String(photo.id)) || {};
+          return { ...source, ...photo, url: photo.url || source.url || source.thumbUrl || source.thumbSrc || source.thumb };
+        });
+        let cleaned = result.markdown ? normalizeDraftMarkdown(resolveNewsPhotos(result.markdown, [...selectedPhotos, ...photos])) : '';
+        if (result.markdown && result.title && !articleTitle(cleaned)) cleaned = `# ${result.title}\n\n${cleaned}`;
+        return { channelKey, result: { ...result, photos }, jobId, cleaned, title: result.title || formValues.eventName || '' };
+      });
     setChannelJobs((prev) => {
       const next = { ...prev };
       jobs.forEach((job) => {
@@ -585,21 +576,42 @@ const AiNewsWriter = ({ initialChannelKey = null, currentUser, workspaceId, head
       });
       return next;
     });
-    for (const job of jobs) {
-      if (job.status === 'succeeded' && job.result && !processedJobIdsRef.current.has(job.jobId)) {
-
-        if (await applyChannelResult(job.channelKey, job.result, job.jobId, isCurrent)) {
-          processedJobIdsRef.current.add(job.jobId);
+    if (completed.length) {
+      setResults(previous => {
+        const channelContent = { ...previous.channelContent };
+        const pendingResults = { ...previous.pendingResults };
+        const processed = new Set(previous.processedJobIds);
+        for (const { channelKey, ...pending } of completed) {
+          if (processed.has(pending.jobId)) continue;
+          const base = channelContent[channelKey] || EMPTY_CHANNEL_CONTENT;
+          if (newsGenerationConflicts(base, generationBase[channelKey], pending.jobId)) pendingResults[channelKey] = pending;
+          else channelContent[channelKey] = recordNewsEdit(base, resultContent(pending));
+          processed.add(pending.jobId);
         }
-      }
+        return { channelContent, pendingResults, processedJobIds: [...processed] };
+      });
+      setActiveChannelKey(previous => previous || completed[0].channelKey);
+      setCollapsedWarnings(previous => {
+        const next = { ...previous };
+        completed.forEach(({ channelKey }) => { delete next[channelKey]; });
+        return next;
+      });
     }
-    if (isCurrent()) setBatchStatus(resp.status || '');
-  }, [applyChannelResult]);
+    setBatchStatus(resp.status || '');
+  }, [formValues.eventName, processedJobIds, selectedPhotos]);
 
   const batchResponseRef = React.useRef(applyBatchResponse);
   batchResponseRef.current = applyBatchResponse;
+  const previousProcessedJobs = React.useRef(processedJobIds);
   React.useEffect(() => {
-    if (!batchId) return undefined;
+    const previous = previousProcessedJobs.current;
+    previousProcessedJobs.current = processedJobIds;
+    if (processedJobIds.includes(activeContent.sourceJobId) && !previous.includes(activeContent.sourceJobId)) setSourceOpen(false);
+  }, [activeContent.sourceJobId, processedJobIds]);
+  const shouldPoll = Boolean(batchId) && (!isNewsBatchDone(batchStatus)
+    || Object.values(channelJobs).some(job => job.status === 'succeeded' && !processedJobIds.includes(job.jobId)));
+  React.useEffect(() => {
+    if (!shouldPoll) return undefined;
     const controller = new AbortController();
     pollNewsBatch({ id: batchId, getBatch: (id, options) => getBatch(id, { ...options, headers: scopeHeaders }), signal: controller.signal,
       onResponse: (response, isCurrent) => batchResponseRef.current(response, isCurrent),
@@ -609,7 +621,7 @@ const AiNewsWriter = ({ initialChannelKey = null, currentUser, workspaceId, head
       }
     }).catch(() => {if (!controller.signal.aborted) setTrackingError('读取结果失败，请重新连接');});
     return () => controller.abort();
-  }, [batchId, trackingEpoch, scopeHeaders]);
+  }, [batchId, shouldPoll, trackingEpoch, scopeHeaders]);
 
   const toggleChannel = React.useCallback((key) => {
     setSelectedChannels((prev) => prev.includes(key) ? prev.filter((k) => k !== key) : [...prev, key]);
@@ -619,8 +631,67 @@ const AiNewsWriter = ({ initialChannelKey = null, currentUser, workspaceId, head
   const reportedParticipants = [...new Set([...toNameList(reportedForm.participants), ...participantChips])].join('、');
   const materialInput = newsMaterialReviewInput({ ...reportedForm, participants: reportedParticipants }, selectedPhotos, interviewText);
 
-  const handleGenerate = async () => {
-    if (generationRunningRef.current || isGenerating) return;
+  const receiveDispatch = React.useCallback(({ update, error, retry }) => {
+    setIsSubmitting(false);
+    if (error) {
+      const reason = String(error.message || error.data?.message || '').slice(0, 140);
+      const message = retry ? '重试失败' : '生成请求失败';
+      if (!retry) setInputError(reason ? `${message}：${reason}` : message);
+      Toast.error(reason ? `${message}：${reason}` : message);
+      return;
+    }
+    const draft = update(draftSnapshotRef.current || {});
+    restoreBatchTracking(draft);
+    if (!retry) setResults(previous => ({ ...previous, pendingResults: {}, processedJobIds: [] }));
+    setTrackingError('');
+    setTrackingEpoch(value => value + 1);
+    draftSnapshotRef.current = draft;
+    try {
+      if (storeDraft(draft) === false) Toast.warning('任务已提交，但本地草稿已在其他页面更新；请保留页面');
+    }
+    catch { Toast.warning('任务已提交，但本地存储不可用；请保留页面'); }
+    Toast.info(retry ? '已重新提交，正在处理中' : '生成已提交，正在处理中');
+  }, [restoreBatchTracking, storeDraft]);
+
+  React.useLayoutEffect(() => {
+    const pending = pendingDispatches.get(dispatchKey);
+    if (pending) pending.receive = receiveDispatch;
+    return () => {
+      const pending = pendingDispatches.get(dispatchKey);
+      if (pending?.receive === receiveDispatch) pending.receive = null;
+    };
+  }, [dispatchKey, receiveDispatch]);
+
+  // Keep the dispatch claim until its POST settles, even when the editor is closed and reopened.
+  const dispatch = async (send, retry = false) => {
+    if (pendingDispatches.has(dispatchKey) || isGenerating) return;
+    const pending = { receive: receiveDispatch };
+    pendingDispatches.set(dispatchKey, pending);
+    const startedAt = Date.now();
+    const previousBatchId = batchId;
+    setIsSubmitting(true);
+    setGenerationStartedAt(startedAt);
+    setTrackingError('');
+    try {
+      const update = await send(startedAt);
+      if (pending.receive) pending.receive({ update, retry });
+      else if (DRAFT_STORAGE_KEY) {
+        try {
+          const latest = JSON.parse(localStorage.getItem(DRAFT_STORAGE_KEY));
+          if (latest && (latest.batchId || null) === previousBatchId) {
+            localStorage.setItem(DRAFT_STORAGE_KEY, JSON.stringify(update(latest)));
+          }
+        } catch { /* The local draft could not be updated after leaving the editor. */ }
+      }
+    } catch (error) {
+      pending.receive?.({ error, retry });
+    } finally {
+      pendingDispatches.delete(dispatchKey);
+    }
+  };
+
+  const handleGenerate = () => {
+    if (pendingDispatches.has(dispatchKey) || isGenerating) return;
     if (!selectedChannels.length) {
       Toast.warning('请至少选择一个生成渠道');
       return;
@@ -644,78 +715,38 @@ const AiNewsWriter = ({ initialChannelKey = null, currentUser, workspaceId, head
       Toast.warning('最多使用 30 张照片、每份 20000 字材料与 4000 字写作要求，请精简后提交');
       return;
     }
-    generationRunningRef.current = true;
     setInputError('');
-    setIsSubmitting(true);
-    setGenerationStartedAt(Date.now());
-    setTrackingError('');
-    try {
-      const payload = {
-        form: { ...reportedForm, eventDate: formatNewsDate(reportedForm.eventDate), participants: reportedParticipants,
-          confirmedParticipantNames: participantChips },
-        referenceArticle: combinedReference,
-        interviewText: interviewText || '',
-        channels: selectedChannels,
-        selectedPhotos: materialInput.selectedPhotos,
-        writingRequirements: advancedPrompt
-      };
-
-      const baseSnapshot = {};
-      selectedChannels.forEach((channelKey) => {
-        const content = channelContentRef.current?.[channelKey] || {};
-        baseSnapshot[channelKey] = { markdown: String(content.markdownText || ''), title: String(content.title || '') };
-      });
+    const payload = {
+      form: { ...reportedForm, eventDate: formatNewsDate(reportedForm.eventDate), participants: reportedParticipants,
+        confirmedParticipantNames: participantChips },
+      referenceArticle: combinedReference,
+      interviewText: interviewText || '',
+      channels: selectedChannels,
+      selectedPhotos: materialInput.selectedPhotos,
+      writingRequirements: advancedPrompt
+    };
+    const generationBase = Object.fromEntries(selectedChannels.map(channelKey =>
+      [channelKey, newsGenerationBase(channelContent[channelKey])]));
+    dispatch(async startedAt => {
       const resp = await startBatch(payload, scopeHeaders);
       if (!resp || !resp.batchId) throw new Error('批次创建失败：响应缺少 batchId');
-      generationBaseRef.current = baseSnapshot;
-      setPendingResults({});
-      const initialJobs = {};
-      (resp.jobs || []).forEach((j) => {initialJobs[j.channelKey] = { jobId: j.jobId, status: 'pending', error: null };});
-      try {
-        if (DRAFT_STORAGE_KEY) {
-          const draft = { ...draftSnapshotRef.current, channelContent: channelContentRef.current,
-            batchId: resp.batchId, batchStatus: 'pending', channelJobs: initialJobs,
-            processedJobIds: [], generationBase: baseSnapshot, pendingResults: {}, generationStartedAt: Date.now() };
-          draftSnapshotRef.current = draft;
-          storeDraft(draft);
-        }
-      } catch (e) {if (mountedRef.current) Toast.warning('任务已提交，但本地存储不可用；请保留页面');}
-      if (!mountedRef.current) return;
-      // Keep the previous draft editable until a new result has actually arrived.
-      processedJobIdsRef.current = new Set();
-      setBatchId(resp.batchId);
-      setChannelJobs(initialJobs);
-      setBatchStatus('pending');
-      Toast.info('生成已提交，正在处理中');
-    } catch (e) {
-      console.error('[AiNewsWriter] generate failed', e);
-      const reason = e && (e.message || e.data && e.data.message) ? String(e.message || e.data.message).slice(0, 140) : '';
-      setInputError(reason ? `生成请求失败：${reason}` : '生成请求失败，请稍后重试');
-      Toast.error(reason ? `生成请求失败：${reason}` : '生成请求失败');
-    } finally {
-      if (mountedRef.current) setIsSubmitting(false);
-      generationRunningRef.current = false;
-    }
+      const channelJobs = Object.fromEntries((resp.jobs || []).map(({ channelKey, jobId }) =>
+        [channelKey, { jobId, status: 'pending', error: null }]));
+      return draft => ({ ...draft, batchId: resp.batchId, batchStatus: 'pending', channelJobs,
+        processedJobIds: [], generationBase, pendingResults: {}, generationStartedAt: startedAt });
+    });
   };
 
   // 单渠道失败重试：复用原 prompt 重新入队，然后恢复轮询直到该 batch 再次落定终态。
-  const handleRetryChannel = React.useCallback(async (channelKey) => {
+  const handleRetryChannel = (channelKey) => {
     const job = channelJobs[channelKey];
-    if (!job || !job.jobId || !batchId) return;
-    try {
+    if (job?.status !== 'failed' || !job.jobId || !batchId) return;
+    dispatch(async startedAt => {
       const resp = await retryJob(job.jobId, scopeHeaders);
-      setChannelJobs((prev) => ({ ...prev, [channelKey]: { ...prev[channelKey], status: resp.status || 'pending', error: null } }));
-      Toast.info('已重新提交，正在处理中');
-      setBatchStatus('pending');
-      setTrackingError('');
-      setGenerationStartedAt(Date.now());
-      setTrackingEpoch((value) => value + 1);
-    } catch (e) {
-      console.error('[AiNewsWriter] retry job failed', channelKey, e);
-      const reason = e && (e.message || e.data && e.data.message) ? String(e.message || e.data.message).slice(0, 140) : '';
-      Toast.error(reason ? `重试失败：${reason}` : '重试失败');
-    }
-  }, [scopeHeaders, channelJobs, batchId]);
+      return draft => ({ ...draft, batchStatus: 'pending', generationStartedAt: startedAt,
+        channelJobs: { ...draft.channelJobs, [channelKey]: { ...job, status: resp.status || 'pending', error: null } } });
+    }, true);
+  };
 
   // 以下导出/预览函数均只作用于当前激活的渠道 Tab（activeContent），下一位 agent 会在此基础上做渠道特定导出
   const copyMarkdown = async () => {
@@ -1472,8 +1503,8 @@ const AiNewsWriter = ({ initialChannelKey = null, currentUser, workspaceId, head
               <section className="news-result-surface" aria-label="稿件">
                 {pendingResults[activeChannelKey] ? <div className="news-pending-result" role="status">
                   <span>AI 生成结果待采用：你在生成期间修改过草稿，结果未自动覆盖。</span>
-                  <Button size="small" type="primary" onClick={() => adoptPendingResult(activeChannelKey)}>采用生成结果</Button>
-                  <Button size="small" theme="borderless" onClick={() => discardPendingResult(activeChannelKey)}>保留我的修改</Button>
+                  <Button size="small" type="primary" onClick={() => decidePendingResult(activeChannelKey, true)}>采用生成结果</Button>
+                  <Button size="small" theme="borderless" onClick={() => decidePendingResult(activeChannelKey, false)}>保留我的修改</Button>
                 </div> : null}
                 <div className="news-result-heading">
                   <div className="news-result-title"><h3>稿件</h3>

@@ -1,6 +1,32 @@
 import { eventDateKey as formatNewsDate } from './projectCalendar';
-export function newsDraftKey(userId, workspaceId) {
-  return userId ? `mamage.aiNewsWriter.draft.v2:${userId}:${workspaceId || 'legacy'}` : null;
+export function newsDraftKey(userId, workspaceId, channelKey) {
+  return userId ? `mamage.aiNewsWriter.draft.v2:${userId}:${workspaceId || 'legacy'}${channelKey ? `:${channelKey}` : ''}` : null;
+}
+
+export function splitNewsDraft(draft, channelKey) {
+  const { batchId, batchStatus, generationStartedAt, channelJobs, generationBase, processedJobIds,
+    pendingResults, channelContent, activeChannelKey, selectedChannels, ...material } = draft;
+  const batchChannels = Object.keys(generationBase || {});
+  const jobChannels = Object.keys(channelJobs || {});
+  const batchOwner = batchChannels[0] || jobChannels[0] || activeChannelKey || selectedChannels?.[0];
+  const ownsBatch = batchId && batchOwner === channelKey;
+  return {
+    ...material, activeChannelKey: channelKey,
+    selectedChannels: ownsBatch ? [...new Set([channelKey, ...batchChannels, ...jobChannels])] : [channelKey],
+    channelContent: ownsBatch ? channelContent : channelContent?.[channelKey] ? { [channelKey]: channelContent[channelKey] } : {},
+    pendingResults: ownsBatch ? pendingResults : pendingResults?.[channelKey] ? { [channelKey]: pendingResults[channelKey] } : {},
+    ...(ownsBatch ? { batchId, batchStatus, generationStartedAt, channelJobs, generationBase, processedJobIds } : {}),
+  };
+}
+
+export function newsGenerationBase(content) {
+  return { title: String(content?.title || ''), markdown: String(content?.markdownText || '') };
+}
+
+export function newsGenerationConflicts(content, base, jobId) {
+  const current = newsGenerationBase(content);
+  return base ? current.title !== base.title || current.markdown !== base.markdown
+    : Boolean((current.title || current.markdown) && content.sourceJobId !== jobId);
 }
 
 export function hasNewsDraft(draft) {

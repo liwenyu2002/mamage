@@ -20,7 +20,8 @@ function load(relativePath) {
   return instance.exports;
 }
 const { newsDraftKey, importLegacyNewsDraft, formatNewsDate, archiveNewsContent,
-  hasNewsSource, newsMaterialFromForm, restoreNewsForm, recordNewsEdit, stepNewsEdit, NEWS_EDIT_LIMIT } = load('src/utils/newsWriterState.js');
+  hasNewsSource, newsMaterialFromForm, restoreNewsForm, recordNewsEdit, stepNewsEdit, NEWS_EDIT_LIMIT,
+  splitNewsDraft } = load('src/utils/newsWriterState.js');
 const { pollNewsBatch } = load('src/services/newsBatchPolling.js');
 const { normalizeNewsPhoto, mergeNewsPhotos, newsAlbumDefaults } = load('src/utils/newsPhotoSelection.js');
 const { wechatDraftKey, wechatAiDraftKey, wechatImportKey, hasWechatDraft } = load('src/utils/wechatDraftState.js');
@@ -824,6 +825,28 @@ test('drafts are scoped by user and workspace; anonymous users do not restore a 
   assert.notEqual(newsDraftKey(1, 2), newsDraftKey(1, 3));
   assert.equal(newsDraftKey(null, 2), null);
 });
+
+test('the legacy matrix batch follows its submission channel even if another channel was active at exit', () => {
+  const press = 'press_release', brief = 'report_brief';
+  const draft = {
+    activeChannelKey: brief, selectedChannels: [brief], batchId: 42, batchStatus: 'running',
+    generationBase: { [press]: { title: '新闻原稿' }, [brief]: { title: '简报原稿' } },
+    channelJobs: { [press]: { jobId: 51 }, [brief]: { jobId: 52 } },
+    processedJobIds: [52], pendingResults: { [brief]: { jobId: 52 } },
+    channelContent: { [press]: { title: '新闻原稿' }, [brief]: { title: '简报原稿' } },
+  };
+  const owner = splitNewsDraft(draft, press);
+  assert.equal(owner.batchId, 42);
+  assert.deepEqual(owner.selectedChannels, [press, brief]);
+  assert.deepEqual(owner.processedJobIds, [52]);
+  assert.deepEqual(owner.pendingResults, draft.pendingResults);
+  const other = splitNewsDraft(draft, brief);
+  assert.equal(other.batchId, undefined);
+  assert.deepEqual(other.selectedChannels, [brief]);
+  assert.deepEqual(other.channelContent, { [brief]: draft.channelContent[brief] });
+  assert.deepEqual(other.pendingResults, draft.pendingResults);
+});
+
 test('pasted material is sufficient without repeating date, title or people in form fields', () => {
   assert.equal(hasNewsSource({ sourceMaterial: '10月12日，学生介绍实践作品，教师点评。' }), true);
   assert.equal(hasNewsSource({ highlights: '旧表单里的现场情况' }), true);

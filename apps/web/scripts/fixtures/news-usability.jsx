@@ -8,6 +8,7 @@ import AiNewsWriter from '../../src/AiNewsWriter';
 import WechatWorkspace from '../../src/WechatWorkspace';
 import { NewsRevisionEnvironment } from '../../src/NewsDraftChat';
 import { Button, SegmentedControl } from '../../src/ui';
+import { newsDraftKey } from '../../src/utils/newsWriterState';
 import { THEME_PRESETS } from '../../src/wechat/themes';
 import GalleryStylePreview from './news-gallery-styles';
 
@@ -253,7 +254,8 @@ function Fixture() {
       : liveRevision ? '示例初稿 · 真实 AI 改稿 · 不写入生产数据' : '本地交互预览 · 模拟 AI 回复，仅用于界面测试'}</span></div>
     {channel === 'wechat' ? <WechatWorkspace currentUser={{ id: userId }} workspaceId={workspaceId}
       initialMode={params.get('entry') === 'library' ? 'library' : 'ai'} />
-      : <AiNewsWriter currentUser={{ id: userId }} workspaceId={workspaceId} initialChannelKey="press_release" />}
+      : <AiNewsWriter currentUser={{ id: userId }} workspaceId={workspaceId} initialChannelKey="press_release"
+        draftStorageKey={newsDraftKey(userId, workspaceId)} />}
   </NewsRevisionEnvironment.Provider>;
 }
 ready.then(() => createRoot(document.getElementById('root')).render(params.get('view') === 'gallery-styles' ? <GalleryStylePreview /> : <Fixture />)).catch(() => {
