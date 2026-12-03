@@ -69,6 +69,11 @@ const artifactDir = process.env.MAMAGE_SHARE_FOLDER_QA_DIR;
         });
         const page = await context.newPage(); page.on('pageerror', e => errors.push(e.message));
         const home = async () => { await page.goto(base, { waitUntil: 'domcontentloaded' }); await page.locator('.album-desktop').waitFor(); };
+        const shared = async () => {
+          await home();
+          await page.getByRole('button', { name: '查看共享', exact: true }).click();
+          await page.getByRole('tab', { name: /分享给我的/ }).waitFor();
+        };
         const picker = () => page.getByRole('dialog').last();
         const save = async () => { await picker().getByRole('button', { name: '保存', exact: true }).click(); await picker().waitFor({ state: 'hidden' }); };
         const openFolder = async name => {
@@ -79,14 +84,14 @@ const artifactDir = process.env.MAMAGE_SHARE_FOLDER_QA_DIR;
             await directory.locator('.acp-folder-link').filter({ hasText: name }).click();
           }
         };
-        await home();
+        await shared();
         await page.getByRole('button', { name: '添加到本组织文件夹 共享原相册', exact: true }).click();
         assert.equal(await picker().getByRole('checkbox', { name: '其他人文件夹' }).isDisabled(), true);
         await picker().getByRole('checkbox', { name: '本组活动', exact: true }).check();
         assert.ok((await picker().innerText()).includes('访问权限不变'));
         await save(); assert.deepEqual(state.groups[0].projectIds, [81, 76]);
         assert.equal(state.groups.flatMap(g => g.projectIds).filter(id => id === 76).length, 1);
-        await openFolder('本组活动');
+        await home(); await openFolder('本组活动');
         const sourceEntry = style === 'classic' ? page.getByRole('button', { name: '预览相册 共享原相册', exact: true })
           : page.getByRole('button', { name: '进入相册 共享原相册', exact: true });
         await sourceEntry.waitFor();
@@ -101,7 +106,7 @@ const artifactDir = process.env.MAMAGE_SHARE_FOLDER_QA_DIR;
           : page.getByRole('button', { name: '进入相册 原册新标题', exact: true })).waitFor();
         assert.equal(copy.count, 1);
         if (artifactDir) await page.screenshot({ path: path.join(artifactDir, `saved-${style}-${width}.png`), animations: 'disabled' });
-        await home(); await page.getByRole('button', { name: '整理共享相册 原册新标题', exact: true }).click();
+        await shared(); await page.getByRole('button', { name: '整理共享相册 原册新标题', exact: true }).click();
         await picker().getByRole('checkbox', { name: '本组活动', exact: true }).uncheck(); await save();
         assert.deepEqual(state.groups[0].projectIds, [81]);
         await page.getByRole('button', { name: '添加到本组织文件夹 原册新标题', exact: true }).click();
@@ -122,7 +127,7 @@ const artifactDir = process.env.MAMAGE_SHARE_FOLDER_QA_DIR;
           : page.getByRole('button', { name: '进入相册 原册新标题', exact: true })).waitFor();
         assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1));
         if (style === 'glass' && width === 1440) {
-          await home(); await page.getByRole('button', { name: '整理共享相册 原册新标题', exact: true }).click();
+          await shared(); await page.getByRole('button', { name: '整理共享相册 原册新标题', exact: true }).click();
           await picker().getByRole('checkbox', { name: '共享资料', exact: true }).uncheck(); state.conflict = true;
           await picker().getByRole('button', { name: '保存', exact: true }).click();
           await picker().getByRole('alert').waitFor();
