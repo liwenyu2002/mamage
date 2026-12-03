@@ -217,28 +217,6 @@ function mapRelatedPhoto(row, userId = null) {
   };
 }
 
-async function getPhotoBasic(photoId, orgId) {
-  const params = [photoId];
-  let sql = `
-    SELECT
-      id,
-      project_id AS projectId,
-      organization_id AS organizationId,
-      unit_id AS unitId,
-      url,
-      thumb_url AS thumbUrl,
-      public_download_url AS publicDownloadUrl,
-      title,
-      description
-    FROM photos
-    WHERE id = ?
-  `;
-  sql = appendOrgScope(sql, 'photos', orgId, params);
-  sql += ' LIMIT 1';
-  const rows = await facesDao.queryRows(pool, { sql, params });
-  return rows && rows.length ? rows[0] : null;
-}
-
 async function listFacesByPhotoId(photoId, orgId, db = pool, compact = false) {
   const params = [photoId];
   let sql = `
@@ -396,7 +374,7 @@ function normalizeIncomingFace(face, idx) {
 }
 
 async function upsertFacesForPhoto({ photoId, orgId, incomingFaces, force }) {
-  const photo = await getPhotoBasic(photoId, orgId);
+  const photo = await facesDao.readFacePhoto(pool, photoId, { orgId });
   if (!photo) return { notFound: true };
   if (await hasProtectedFaces(pool, photoId, orgId)) {
     return { notFound: false, photo, faces: await listFacesByPhotoId(photoId, orgId),
@@ -433,11 +411,14 @@ async function upsertFacesForPhoto({ photoId, orgId, incomingFaces, force }) {
     try {
       await conn.beginTransaction();
 
-      const current = await facesDao.lockPhotoLocation(conn, photoId);
+      const current = await facesDao.readFacePhoto(conn, photoId, { lock: true });
       if (!current) { await conn.rollback(); return { notFound: true }; }
       if (Number(current.projectId) !== Number(photo.projectId) || Number(current.unitId) !== Number(photo.unitId)
         || Number(current.organizationId) !== Number(photo.organizationId)) {
         throw Object.assign(new Error('识别期间照片的位置已变更，请重新打开照片'), { status: 409 });
+      }
+      if (!facesDao.sameFaceMedia(photo, current)) {
+        throw Object.assign(new Error('识别期间照片文件已变更，请刷新后重试'), { status: 409 });
       }
       if (!incomingProvided && !force && await facesDao.countUsablePhotoFaces(conn, photoId, { lock: true })) {
         const faces = await listFacesByPhotoId(photoId, orgId, conn);
@@ -650,7 +631,7 @@ async function buildFaceProfile({ faceId, personId, orgId, userId = null, worksp
 }
 
 async function sendPhotoFaces(req, res, photoId, orgId) {
-  const photo = await getPhotoBasic(photoId, orgId);
+  const photo = await facesDao.readFacePhoto(pool, photoId, { orgId });
   if (!photo) return res.status(404).json({ error: 'photo not found' });
   const compact = req.query.compact === '1';
   const faces = await listFacesByPhotoId(photoId, orgId, pool, compact);

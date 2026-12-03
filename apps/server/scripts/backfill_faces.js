@@ -16,7 +16,7 @@ const { pool } = require('../db');
 const { detectFacesForPhoto } = require('../lib/face_detector');
 const { detectAndClusterPhoto } = require('../lib/face_auto_pipeline');
 const { hasProtectedFaces } = require('../lib/face_feedback');
-const { lockPhotoLocation } = require('../lib/queries/faces');
+const { FACE_PHOTO_COLUMNS, readFacePhoto, sameFaceMedia } = require('../lib/queries/faces');
 
 const { parseArgs } = require('node:util');
 const { parseRecordId } = require('../lib/record_id');
@@ -134,16 +134,7 @@ async function loadPhotos({ photoId, projectId, orgId, limit, offset }) {
     params.push(orgId);
   }
 
-  let sql = `
-    SELECT
-      p.id,
-      p.project_id AS projectId,
-      p.organization_id AS organizationId,
-      p.url,
-      p.thumb_url AS thumbUrl,
-      p.public_download_url AS publicDownloadUrl
-    FROM photos p
-  `;
+  let sql = `SELECT ${FACE_PHOTO_COLUMNS} FROM photos p`;
   if (where.length) sql += ` WHERE ${where.join(' AND ')}`;
   sql += ' ORDER BY p.id ASC LIMIT ? OFFSET ?';
   params.push(limit, offset);
@@ -162,11 +153,15 @@ async function writeFaces({ photo, orgIdForInsert, normalizedFaces, force }) {
   const conn = await pool.getConnection();
   try {
     await conn.beginTransaction();
-    const current = await lockPhotoLocation(conn, photo.id);
+    const current = await readFacePhoto(conn, photo.id, { lock: true });
     if (!current || Number(current.organizationId) !== Number(photo.organizationId)
       || Number(current.projectId) !== Number(photo.projectId)) {
       await conn.rollback();
       return current ? 'photo_scope_changed' : 'photo_not_found';
+    }
+    if (!sameFaceMedia(photo, current)) {
+      await conn.rollback();
+      return 'photo_media_changed';
     }
     if (!force && await getExistingFaceCount(photo.id, conn, true)) {
       await conn.rollback();

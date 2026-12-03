@@ -1,6 +1,6 @@
 const { envNum, envBool } = require('./face_settings');
 const { pool } = require('../db');
-const { lockPhotoLocation, countUsablePhotoFaces } = require('./queries/faces');
+const { readFacePhoto, sameFaceMedia, countUsablePhotoFaces } = require('./queries/faces');
 const { detectFacesForPhoto } = require('./face_detector');
 const { getOrgFaceClusterConfig, clampThreshold, DEFAULT_MATCH_THRESHOLD } = require('./face_cluster_config');
 const { CURRENT_FACE_REVISION, usableFaceSql, isUsableFaceResult } = require('./face_result_policy');
@@ -103,16 +103,6 @@ function toNum(v) {
   if (v == null || v === '') return null;
   const n = Number(v);
   return Number.isFinite(n) ? n : null;
-}
-
-async function getPhotoById(photoId) {
-  const [rows] = await pool.query(
-    `SELECT id, project_id AS projectId, organization_id AS organizationId,
-            url, thumb_url AS thumbUrl, public_download_url AS publicDownloadUrl
-     FROM photos WHERE id = ? LIMIT 1`,
-    [photoId]
-  );
-  return rows && rows.length ? rows[0] : null;
 }
 
 function normalizeDetectedFaces(detected) {
@@ -318,7 +308,7 @@ async function detectAndClusterPhoto({
     throw new Error('detectAndClusterPhoto: invalid photoId');
   }
 
-  const photo = await getPhotoById(pid);
+  const photo = await readFacePhoto(pool, pid);
   if (!photo) {
     return { ok: false, skipped: true, reason: 'photo_not_found', photoId: pid };
   }
@@ -377,12 +367,16 @@ async function detectAndClusterPhoto({
   try {
     await conn.beginTransaction();
 
-    const current = await lockPhotoLocation(conn, pid);
+    const current = await readFacePhoto(conn, pid, { lock: true });
     if (!current || Number(current.organizationId) !== Number(photo.organizationId)
       || (current.organizationId != null && Number(current.organizationId) !== organizationId)
       || (expectedProjectId != null && Number(current.projectId) !== Number(expectedProjectId))) {
       await conn.rollback();
       return { ok: false, skipped: true, reason: current ? 'photo_scope_changed' : 'photo_not_found', photoId: pid };
+    }
+    if (!sameFaceMedia(photo, current)) {
+      await conn.rollback();
+      return { ok: false, skipped: true, reason: 'photo_media_changed', photoId: pid };
     }
     if (!force) {
       const existingFaces = await countUsablePhotoFaces(conn, pid, { lock: true });

@@ -2,11 +2,20 @@
 // 只放 SQL 与行整形；权限判定、审计事件、错误码仍留在 routes/faces.js。
 const { usableFaceSql, PROTECTED_FEEDBACK_KINDS_SQL } = require('../face_result_policy');
 
-async function lockPhotoLocation(conn, photoId) {
-  const [rows] = await conn.query(
-    'SELECT project_id AS projectId, organization_id AS organizationId, unit_id AS unitId FROM photos WHERE id = ? FOR UPDATE',
-    [photoId]);
+const { getMediaKind } = require('../editor_shared/mediaKind.mjs');
+const FACE_PHOTO_COLUMNS = `id, uuid, project_id AS projectId, organization_id AS organizationId, unit_id AS unitId,
+  type, url, thumb_url AS thumbUrl, public_download_url AS publicDownloadUrl, playback_url AS playbackUrl`;
+
+async function readFacePhoto(db, photoId, { orgId, lock = false } = {}) {
+  const scoped = orgId !== undefined;
+  const [rows] = await db.query(`SELECT ${FACE_PHOTO_COLUMNS} FROM photos WHERE id = ?
+    ${scoped ? 'AND organization_id <=> ?' : ''}${lock ? ' FOR UPDATE' : ''}`, scoped ? [photoId, orgId] : [photoId]);
   return rows[0] || null;
+}
+
+function sameFaceMedia(before, after) {
+  return before.uuid === after.uuid && getMediaKind(before) === getMediaKind(after)
+    && before.url === after.url && before.thumbUrl === after.thumbUrl && before.publicDownloadUrl === after.publicDownloadUrl;
 }
 
 async function countUsablePhotoFaces(db, photoId, { lock = false } = {}) {
@@ -178,7 +187,9 @@ async function deleteFacesOfPhoto(conn, { photoId, orgId }) {
 }
 
 module.exports.lockFaceById = lockFaceById;
-module.exports.lockPhotoLocation = lockPhotoLocation;
+module.exports.FACE_PHOTO_COLUMNS = FACE_PHOTO_COLUMNS;
+module.exports.readFacePhoto = readFacePhoto;
+module.exports.sameFaceMedia = sameFaceMedia;
 module.exports.countUsablePhotoFaces = countUsablePhotoFaces;
 module.exports.findPersonIdForLabel = findPersonIdForLabel;
 module.exports.findLabelCandidates = findLabelCandidates;

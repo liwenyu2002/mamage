@@ -2,8 +2,12 @@ const { envBool } = require('./face_settings');
 const { detectAndClusterPhoto } = require('./face_auto_pipeline');
 const { coordinator, distributed } = require('./distributed_runtime');
 async function runFaceJob(options) {
-  const result = await detectAndClusterPhoto(options);
-  if (process.env.PHOTO_PERSON_OBSERVATIONS_ENABLED === '1') {
+  let result = await detectAndClusterPhoto(options);
+  if (result?.reason === 'photo_media_changed') {
+    result = await detectAndClusterPhoto(options);
+    if (result?.reason === 'photo_media_changed') throw new Error('Face detection source changed again during retry');
+  }
+  if (result?.ok && process.env.PHOTO_PERSON_OBSERVATIONS_ENABLED === '1') {
     await require('./search_visual_worker').enqueuePhoto(options.photoId);
   }
   return result;

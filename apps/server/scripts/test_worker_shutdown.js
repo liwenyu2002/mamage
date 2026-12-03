@@ -114,6 +114,23 @@ test('durable face retries preserve results and draining consumers still persist
   assert.deepEqual(persisted, [['face', 10]]);
 });
 
+test('a replaced photo is redetected once before its visual observations run', async () => {
+  let handler;
+  const changed = { ok: false, skipped: true, reason: 'photo_media_changed' };
+  const results = [changed, { ok: true }, changed, changed, { ok: false, skipped: true, reason: 'photo_not_found' }];
+  const observations = [];
+  loadWorker('face_auto_worker.js', {
+    './distributed_runtime': { coordinator: { register: (_kind, _lane, fn) => { handler = fn; } } },
+    './face_auto_pipeline': { detectAndClusterPhoto: async () => results.shift() },
+    './search_visual_worker': { enqueuePhoto: async id => observations.push(id) },
+  }, { PHOTO_PERSON_OBSERVATIONS_ENABLED: '1' });
+  assert.equal((await handler({ photoId: 1 })).ok, true);
+  await assert.rejects(handler({ photoId: 2 }), /changed again/);
+  assert.equal((await handler({ photoId: 3 })).reason, 'photo_not_found');
+  assert.deepEqual(observations, [1]);
+  assert.equal(results.length, 0);
+});
+
 test('durable semantic retries skip completed photos and persist intents while draining', async () => {
   const handlers = new Map(), queries = [], persisted = [];
   const worker = loadWorker('ai_tags_worker.js', {
