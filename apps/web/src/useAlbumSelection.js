@@ -1,10 +1,12 @@
 import React from 'react';
 
-export default function useAlbumSelection(photos, recordId) {
+export default function useAlbumSelection(photos, recordId, eligibleIndexes) {
   const [selected, setSelected] = React.useState(() => new Set());
   const keys = React.useMemo(() => {
     const fallbackCounts = new Map();
-    const ids = photos.map(photo => {
+    const eligible = eligibleIndexes && new Set(eligibleIndexes);
+    const ids = photos.map((photo, index) => {
+      if (eligible && !eligible.has(index)) return null;
       const id = recordId(photo);
       if (id) return 'id:' + id;
       const src = photo?.originalSrc || photo?.url || photo?.thumbSrc;
@@ -15,7 +17,16 @@ export default function useAlbumSelection(photos, recordId) {
     });
     // An unnumbered legacy row sharing its URL cannot be identified across a reload.
     return ids.map((id, index) => fallbackCounts.get(id) > 1 ? photos[index] : id);
-  }, [photos, recordId]);
+  }, [photos, recordId, eligibleIndexes]);
+
+  React.useEffect(() => {
+    if (!eligibleIndexes) return;
+    const eligibleKeys = new Set(keys);
+    setSelected(previous => {
+      const next = new Set([...previous].filter(key => eligibleKeys.has(key)));
+      return next.size === previous.size ? previous : next;
+    });
+  }, [eligibleIndexes, keys]);
 
   const { selectedMap, selectedIndexes } = React.useMemo(() => {
     const selectedMap = {}, selectedIndexes = [], seen = new Set();

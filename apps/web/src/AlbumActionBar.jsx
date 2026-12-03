@@ -14,7 +14,7 @@ function adaptiveOutline(expanded) {
 }
 
 export default function AlbumActionBar({
-  label = '相册底部操作', selecting, selectedCount = 0, onSelect, onFunctions, functionsOpen,
+  label = '相册底部操作', selecting, selectedCount = 0, onSelect, onFunctions, functionsOpen, functionsRef,
   primaryLabel, primaryHint, primaryDisabled = false, primaryProps = {}, dragActive = false, hovered = false,
   variant = 'joined', inactive = false, onDelete, deleteDisabled = false, selectionContent,
 }) {
@@ -75,11 +75,11 @@ export default function AlbumActionBar({
       title={selectedCount ? '删除所选内容' : '请先选择内容'}>
       <span className="detail-bottom-nav-icon" aria-hidden="true"><IconTrash /></span><span>删除</span>
     </button> : <button type="button" className={`detail-bottom-nav-item detail-bottom-nav-item--actions${functionsOpen ? ' is-active' : ''}`}
-      onClick={onFunctions} aria-expanded={Boolean(functionsOpen)} aria-label="打开功能">
+      ref={functionsRef} onClick={onFunctions} aria-expanded={Boolean(functionsOpen)} aria-label="打开功能">
       <span className="detail-bottom-nav-icon" aria-hidden="true"><IconMoreStroked /></span><span>功能</span>
     </button>}
     {albumDock && adaptive && <button type="button" className={`detail-bottom-nav-item detail-bottom-nav-item--functions${functionsOpen ? ' is-active' : ''}`}
-      onClick={onFunctions} aria-expanded={Boolean(functionsOpen)} aria-label="打开功能"
+      ref={functionsRef} onClick={onFunctions} aria-expanded={Boolean(functionsOpen)} aria-label="打开功能"
       tabIndex={selecting ? -1 : undefined} aria-hidden={selecting || undefined} disabled={selecting}>
       <span className="detail-bottom-nav-icon" aria-hidden="true"><IconMoreStroked /></span><span>功能</span>
     </button>}

@@ -814,7 +814,7 @@ async function main() {
       const first = page.locator('.detail-photo-item[data-photo-id="101"]');
       await first.waitFor();
       await tools.click();
-      await page.getByRole('button', {name:'AI 选片', exact:true}).click();
+      await page.getByRole('checkbox', {name:'显示 AI 选片标记', exact:true}).click();
       await first.getByText('AI不推荐 82', {exact:true}).waitFor();
       await tools.click();
       await page.getByRole('button', {name:'搜索照片', exact:true}).click();

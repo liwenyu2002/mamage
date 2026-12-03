@@ -1,21 +1,25 @@
 import React from 'react';
-import { Archive, Check, Download, FolderInput, ListTree, Trash2 } from 'lucide-react';
+import { Archive, ArrowLeft, Check, Download, FolderInput, ListTree, MoreHorizontal, Trash2 } from 'lucide-react';
 import './AlbumSelectionBar.css';
 
 export default function AlbumSelectionBar({
   count, allSelected, onToggleAll, onDone, onTransfer, onDownload, onSelectOwn,
-  onMoveSection, assigningSection, onDelete, deleteDisabled, onStore,
+  onMoveSection, assigningSection, onDelete, deleteDisabled, onStore, onFunctions, functionsRef,
+  doneLabel, toggleAllDisabled = false,
 }) {
   const done = React.useRef(null);
-  React.useLayoutEffect(() => { done.current?.focus({ preventScroll: true }); }, []);
+  React.useLayoutEffect(() => { if (!doneLabel) done.current?.focus({ preventScroll: true }); }, [doneLabel]);
   const dense = Boolean(onTransfer && onStore && onDownload && onMoveSection);
 
   return <nav className="album-batch-bar" aria-label="相册底部操作" data-glass="readable">
     <div className="album-batch-summary">
       <span className="album-batch-count" role="status" aria-atomic="true">已选 <strong>{count}</strong> 项</span>
-      <button type="button" aria-label={allSelected ? '取消全选' : undefined} onClick={onToggleAll}>{allSelected ? '清除' : '全选'}</button>
+      <button type="button" aria-label={allSelected ? '取消全选' : undefined} disabled={toggleAllDisabled} onClick={onToggleAll}>{allSelected ? '清除' : '全选'}</button>
       {onSelectOwn && <button type="button" aria-label="仅选我上传的" onClick={onSelectOwn}>选我的</button>}
-      <button type="button" ref={done} onClick={onDone} aria-label="完成选择"><Check aria-hidden="true" />完成</button>
+      <button type="button" ref={done} onClick={onDone} aria-label={doneLabel || '完成选择'}>{doneLabel ? <ArrowLeft aria-hidden="true" /> : <Check aria-hidden="true" />}{doneLabel || '完成'}</button>
+      {onFunctions && <button type="button" ref={functionsRef} onClick={onFunctions} aria-label="打开功能" aria-haspopup="dialog">
+        <MoreHorizontal aria-hidden="true" />
+      </button>}
     </div>
     <div className="album-batch-actions" data-dense={dense}>
       {onTransfer && <button type="button" className="album-batch-primary" disabled={!count} onClick={onTransfer}>

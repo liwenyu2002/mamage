@@ -34,6 +34,8 @@ import AlbumDetailsFields from './AlbumDetailsFields';
 import AlbumFormModal from './AlbumFormModal';
 import AlbumActionBar from './AlbumActionBar';
 import AlbumSelectionBar from './AlbumSelectionBar';
+import AlbumRecommendationReview from './AlbumRecommendationReview';
+import { albumRecommendationScope, isAlbumReviewImage } from './utils/albumRecommendationReview';
 import storeTransferItems from './storeTransferItems';
 import AlbumPhotoTransferDialog from './AlbumPhotoTransferDialog';
 import AlbumPhotoTransferReceipt from './AlbumPhotoTransferReceipt';
@@ -123,6 +125,7 @@ const GALLERY_INITIAL_RENDER_LIMIT = 96;
 const GALLERY_RENDER_BATCH_SIZE = 96;
 const PROJECT_DETAIL_TIMEOUT_MS = 12000;
 const GROUP_RESCUE_VISIBLE = false;
+const EMPTY_REVIEW_PHOTOS = [];
 
 
 
@@ -265,6 +268,7 @@ function normalizeProjectImageMeta(item) {
   return {
     ...meta,
     mediaType: getMediaTypeFromItem(meta),
+    albumReviewImage: isAlbumReviewImage(meta),
     thumbSrc: meta?.thumbSrc || resolveAssetUrl(getPhotoThumbCandidate(meta)),
     originalSrc: meta?.originalSrc || resolveAssetUrl(getPhotoOriginalCandidate(meta)),
     playbackSrc: meta?.playbackSrc || resolveAssetUrl(getVideoPlaybackCandidate(meta)) || undefined
@@ -534,12 +538,15 @@ function ProjectDetailInner({
 
   // selection / delete
   const [deleteMode, setDeleteMode] = React.useState(false);
+  const [recommendationReview, setRecommendationReview] = React.useState(false);
+  const [reviewRenderLimit, setReviewRenderLimit] = React.useState(GALLERY_INITIAL_RENDER_LIMIT);
   const { selectedMap, selectedIndexes, clearSelection, replaceSelection, toggleSelection } = useAlbumSelection(photoMetas, getPhotoRecordId);
   const selectedCount = selectedIndexes.length;
   const relatedSearch = Boolean(albumSearch.related);
   React.useEffect(() => {
     clearSelection();
     setDeleteMode(false);
+    setRecommendationReview(false);
   }, [projectId, currentUser?.id, shareUnitId, readOnly, albumSearchOptions, relatedSearch, clearSelection]);
   const [deletingPhotos, setDeletingPhotos] = React.useState(false);
   const [albumTransfer, setAlbumTransfer] = React.useState(null);
@@ -745,6 +752,9 @@ function ProjectDetailInner({
   const searchError = albumSearchOptions ? albumSearch.error : galleryRestore?.error;
   const searchMeta = albumSearch.search;
   const [actionSheetOpen, setActionSheetOpen] = React.useState(false);
+  const albumFunctionsRef = React.useRef(null);
+  const focusAfterReview = useFocusAfterRender();
+  const actionSheetRef = React.useRef(null);
   const [mediaFilter, setMediaFilter] = useNavigationState('albumMediaFilter', 'all');
   const [onlyOwnUploads, setOnlyOwnUploads] = useNavigationState('albumOwnUploads', false);
   const filterUserRef = React.useRef(currentUser?.id);
@@ -758,14 +768,28 @@ function ProjectDetailInner({
     setSearchOpen(false);
   }, [projectId]);
 
-  React.useEffect(() => {
-    if (!actionSheetOpen) return undefined;
-    const onKey = (event) => {
-      if (event.key === 'Escape') setActionSheetOpen(false);
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
+  React.useLayoutEffect(() => {
+    if (actionSheetOpen) actionSheetRef.current?.querySelector('.detail-sheet-close')?.focus();
   }, [actionSheetOpen]);
+
+  const closeActionSheet = () => {
+    setActionSheetOpen(false);
+    albumFunctionsRef.current?.focus({ preventScroll: true });
+  };
+
+  const handleActionSheetKey = event => {
+    if (event.key === 'Escape') {
+      event.preventDefault();
+      closeActionSheet();
+    }
+    if (event.key !== 'Tab') return;
+    const controls = actionSheetRef.current?.querySelectorAll('button:not(:disabled), input:not(:disabled)');
+    const first = controls?.[0], last = controls?.[controls.length - 1];
+    if (event.shiftKey && document.activeElement === first || !event.shiftKey && document.activeElement === last) {
+      event.preventDefault();
+      (event.shiftKey ? last : first)?.focus();
+    }
+  };
 
   React.useEffect(() => {
     if (typeof document === 'undefined') return undefined;
@@ -1711,6 +1735,34 @@ function ProjectDetailInner({
     return indexes;
   }, [images, photoMetas, mediaFilter, onlyOwnUploads, currentUser?.id]);
 
+  const recommendationScope = React.useMemo(() => albumRecommendationScope(mediaFilteredIndexes, photoMetas, photoInfo,
+    meta => photoAnalysisPendingMap[getPhotoRecordId(meta)] || extractPhotoSemantic(meta).analysisPending
+  ), [mediaFilteredIndexes, photoMetas, photoInfo, photoAnalysisPendingMap]);
+  const recommendationIndexes = recommendationScope.indexes;
+  const canSelectRecommendations = recommendationReview && !readOnly && canUploadPhotos;
+  const reviewSelection = useAlbumSelection(canSelectRecommendations ? photoMetas : EMPTY_REVIEW_PHOTOS,
+    getPhotoRecordId, canSelectRecommendations ? recommendationIndexes : undefined);
+  const { selectedMap: reviewSelectedMap, toggleSelection: toggleReviewSelection } = reviewSelection;
+  const reviewScopeLabel = [
+    searchKeywordTrimmed ? '已加载的检索结果' : onlyOwnUploads ? null : '本活动',
+    onlyOwnUploads ? '我上传的' : null,
+    mediaFilter === 'video' ? '仅视频' : mediaFilter === 'image' ? '仅照片' : null,
+  ].filter(Boolean).join(' · ');
+  const reviewLoading = loading || searching && !images.length;
+  const startRecommendationReview = () => {
+    reviewSelection.clearSelection();
+    setReviewRenderLimit(GALLERY_INITIAL_RENDER_LIMIT);
+    setActionSheetOpen(false);
+    setRecommendationReview(true);
+  };
+  const exitRecommendationReview = () => {
+    reviewSelection.clearSelection();
+    setRecommendationReview(false);
+    focusAfterReview(() => albumFunctionsRef.current, { preventScroll: true });
+  };
+  const galleryIndexes = recommendationReview ? recommendationIndexes : mediaFilteredIndexes;
+  const showGalleryAiLabels = showAILabels || recommendationReview;
+
   const allSelected = mediaFilteredIndexes.length > 0 && mediaFilteredIndexes.every(index => selectedMap[index]);
 
   const toggleOwnUploadFilter = React.useCallback(() => {
@@ -1802,8 +1854,10 @@ function ProjectDetailInner({
 
   // ========== Download helpers ==========
 
-  const openAlbumTransfer = () => {
-    const selection = selectedIndexes.map(index => photoMetas[index]);
+  const openAlbumTransfer = (review = false) => {
+    if (review && !canSelectRecommendations) return;
+    const indexes = review ? reviewSelection.selectedIndexes : selectedIndexes;
+    const selection = indexes.map(index => photoMetas[index]);
     const prepared = prepareAlbumPhotoSelection(selection.map(meta => meta && ({
       id: getPhotoRecordId(meta), title: meta.title || meta.originalFilename || meta.name, mediaType: isVideoMeta(meta) ? 'video' : 'image'
     })));
@@ -1812,7 +1866,7 @@ function ProjectDetailInner({
     const unitId = shareUnitId || currentUser?.activeUnitId || null;
     const allowMove = canDeletePhotos && Number(project?.unitId || 0) === Number(unitId || 0) &&
       selection.filter(meta => !isVideoMeta(meta) && ids.has(Number(getPhotoRecordId(meta)))).every(canDeleteItem);
-    setAlbumTransfer({ ...prepared, unitId, allowMove });
+    setAlbumTransfer({ ...prepared, unitId, allowMove, review });
   };
 
   const handleAlbumTransferComplete = receipt => {
@@ -1821,7 +1875,11 @@ function ProjectDetailInner({
     const hasRemainingBatch = sourcePhotoIds.length < albumTransfer.photoIds.length;
     if (hasRemainingBatch) {
       const completed = new Set(sourcePhotoIds);
-      replaceSelection(selectedIndexes.filter(index => !completed.has(Number(getPhotoRecordId(photoMetas[index])))));
+      const indexes = albumTransfer.review ? reviewSelection.selectedIndexes : selectedIndexes;
+      const replace = albumTransfer.review ? reviewSelection.replaceSelection : replaceSelection;
+      replace(indexes.filter(index => !completed.has(Number(getPhotoRecordId(photoMetas[index])))));
+    } else if (albumTransfer.review) {
+      reviewSelection.clearSelection();
     } else {
       setDeleteMode(false);
       clearSelection();
@@ -2000,29 +2058,6 @@ function ProjectDetailInner({
   const originLabel = [latestShare?.organizationName, latestShare?.unitName].filter(Boolean).join(' / ');
   const tags = React.useMemo(() => readAlbumTags(resolvedProject), [resolvedProject]);
 
-  const aiSelectionStats = React.useMemo(() => {
-    const stats = { recommended: 0, medium: 0, rejected: 0, total: 0 };
-    (photoMetas || []).forEach((meta) => {
-      const photoId = getPhotoRecordId(meta);
-      if (!photoId) return;
-      const label = photoInfo.get(photoId)?.aiLabel;
-      if (!isVideoMeta(meta) && label) stats[label]++;
-    });
-    stats.total = stats.recommended + stats.medium + stats.rejected;
-    return stats;
-  }, [photoMetas, photoInfo]);
-
-  const toggleAILabels = React.useCallback(() => {
-    const nextVisible = !showAILabels;
-    setShowAILabels(nextVisible);
-    if (!nextVisible) return;
-    if (!aiSelectionStats.total) {
-      Toast.info('当前相册暂无 AI 选片结果，照片分析完成后会显示推荐/不推荐标记');
-      return;
-    }
-    Toast.info(`AI 选片：推荐 ${aiSelectionStats.recommended} 张，中等 ${aiSelectionStats.medium} 张，不推荐 ${aiSelectionStats.rejected} 张`);
-  }, [showAILabels, aiSelectionStats]);
-
   // compute display dates: start (event) and created
   const startRaw = resolvedProject?.eventDate ?? resolvedProject?.startDate ?? resolvedProject?.date ?? resolvedProject?.shootDate ?? null;
   const createdRaw = resolvedProject?.createdAt ?? resolvedProject?.created_at ?? null;
@@ -2077,15 +2112,15 @@ function ProjectDetailInner({
     galleryFilterRef.current = { entryKey: route.entry.key, filter: galleryFilterKey };
   }, [route.entry.key, galleryFilterKey, setGalleryRenderLimit]);
 
-  const visiblePhotoCount = Math.min(mediaFilteredIndexes.length, Math.max(GALLERY_INITIAL_RENDER_LIMIT, galleryRenderLimit));
+  const visiblePhotoCount = Math.min(galleryIndexes.length, Math.max(GALLERY_INITIAL_RENDER_LIMIT, recommendationReview ? reviewRenderLimit : galleryRenderLimit));
   const visiblePhotoItems = React.useMemo(
-    () => mediaFilteredIndexes.
+    () => galleryIndexes.
     slice(0, visiblePhotoCount).
     map((idx) => ({ src: images[idx], idx })).
     filter((item) => !!item.src),
-    [mediaFilteredIndexes, visiblePhotoCount, images]
+    [galleryIndexes, visiblePhotoCount, images]
   );
-  const hasMoreGalleryPhotos = visiblePhotoCount < mediaFilteredIndexes.length;
+  const hasMoreGalleryPhotos = visiblePhotoCount < galleryIndexes.length;
   React.useEffect(() => {
     if (!focusPhotoId || loading || error || String(project?.id || '') !== String(projectId)) return undefined;
     if (viewerVisible || initialOpenPhotoId) {
@@ -2118,7 +2153,7 @@ function ProjectDetailInner({
   }, [focusPhotoId, loading, error, project, projectId, viewerVisible, initialOpenPhotoId, mediaFilter, onlyOwnUploads,
   searchKeywordTrimmed, mediaFilteredIndexes, visiblePhotoCount, photoMetas,
   setGalleryRenderLimit, setMediaFilter, setOnlyOwnUploads]);
-  const useTimelineGallery = Boolean(uploadTimelineEnabled && uploadTimelineSections.length && !searchKeywordTrimmed);
+  const useTimelineGallery = Boolean(uploadTimelineEnabled && uploadTimelineSections.length && !searchKeywordTrimmed && !recommendationReview);
   const timelineGalleryGroups = React.useMemo(() => {
     if (!useTimelineGallery) return [];
     const normalizeDomIdPart = (value) => String(value || '').
@@ -2222,11 +2257,12 @@ function ProjectDetailInner({
     if (typeof onProjectHeaderChange === 'function') onProjectHeaderChange(null);
   }, [onProjectHeaderChange]);
   const loadMoreGalleryPhotos = React.useCallback(() => {
-    setGalleryRenderLimit((prev) => Math.min(
-      mediaFilteredIndexes.length,
+    const setLimit = recommendationReview ? setReviewRenderLimit : setGalleryRenderLimit;
+    setLimit((prev) => Math.min(
+      galleryIndexes.length,
       Math.max(GALLERY_INITIAL_RENDER_LIMIT, prev + GALLERY_RENDER_BATCH_SIZE)
     ));
-  }, [mediaFilteredIndexes.length, setGalleryRenderLimit]);
+  }, [galleryIndexes.length, recommendationReview, setGalleryRenderLimit]);
 
   const ratioFor = React.useCallback((src, index) => loadedRatios[`${index}|${src}`] || metadataAspectRatio(photoMetas[index]),
     [loadedRatios, photoMetas]);
@@ -3131,7 +3167,7 @@ function ProjectDetailInner({
   }, [viewerIndex, closeFacePersonModal]);
 
   const viewerCount = images.length || 0;
-  const activeViewerSeq = viewerSeq || (onlyOwnUploads ? mediaFilteredIndexes : null);
+  const activeViewerSeq = viewerSeq || (recommendationReview ? recommendationIndexes : onlyOwnUploads ? mediaFilteredIndexes : null);
   const sequenceLength = activeViewerSeq ? activeViewerSeq.length : viewerCount;
   const sequencePosition = activeViewerSeq ? activeViewerSeq.indexOf(viewerIndex) : viewerIndex;
   const neighborIndex = direction => {
@@ -3559,11 +3595,15 @@ function ProjectDetailInner({
 
   const selectedTransferItems = React.useCallback(() => selectedIndexes.map(buildTransferItem).filter(Boolean),
     [selectedIndexes, buildTransferItem]);
+  const reviewTransferItems = React.useCallback(() => reviewSelection.selectedIndexes.map(buildTransferItem).filter(Boolean),
+    [reviewSelection.selectedIndexes, buildTransferItem]);
   React.useEffect(() => {
     if (!stationSelectionRef) return;
-    stationSelectionRef.current = selectedTransferItems;
+    stationSelectionRef.current = recommendationReview
+      ? canSelectRecommendations ? reviewTransferItems : null
+      : selectedTransferItems;
     return () => { stationSelectionRef.current = null; };
-  }, [stationSelectionRef, selectedTransferItems]);
+  }, [stationSelectionRef, selectedTransferItems, recommendationReview, canSelectRecommendations, reviewTransferItems]);
 
   const getDragSelectionIndexes = React.useCallback(index =>
     selectedMap[index] ? selectedIndexes : [index], [selectedMap, selectedIndexes]);
@@ -3620,6 +3660,7 @@ function ProjectDetailInner({
   const viewerCredit = [photographerCredit(currentViewerMeta), getPhotoTimelineSectionLabel(currentViewerMeta, uploadTimelineSections)]
     .filter(Boolean).join(' · ');
   const galleryCaptionId = React.useId();
+  const selectingGallery = deleteMode && !recommendationReview;
   const renderPhotoItem = React.useCallback((src, overallIndex) => {
     const readyKey = `${overallIndex}|${src}`;
     const isReady = Object.hasOwn(loadedRatios, readyKey);
@@ -3633,25 +3674,25 @@ function ProjectDetailInner({
     const mediaName = meta.title || meta.originalFilename || `第 ${overallIndex + 1} ${isVideo ? '个' : '张'}`;
     const mediaSrc = isVideo ? meta.thumbSrc || meta.thumbUrl || src || meta.originalSrc || meta.url : src;
     const videoPosterSrc = isVideo && isImageUrl(mediaSrc) ? mediaSrc : '';
-    const tagPreview = !isVideo && !deleteMode ? getPhotoSemanticState(meta) : null;
+    const tagPreview = !isVideo && !selectingGallery ? getPhotoSemanticState(meta) : null;
     const tagDescriptionId = captionId + '-tags';
     const kind = isVideo ? '视频' : '照片';
-    const action = deleteMode ? `选择${kind}` : videoUploadState === 'failed' ? '视频处理失败'
+    const action = selectingGallery ? `选择${kind}` : videoUploadState === 'failed' ? '视频处理失败'
       : videoUploadState === 'processing' ? '视频转码中' : `打开${kind}`;
     const tileProps = {
       type: 'button',
       'aria-label': `${action} ${mediaName}`,
-      'aria-pressed': deleteMode ? Boolean(selectedMap[overallIndex]) : undefined,
+      'aria-pressed': selectingGallery ? Boolean(selectedMap[overallIndex]) : undefined,
       'aria-describedby': tagPreview ? `${captionId} ${tagDescriptionId}` : captionId,
       onClick: event => {
-        if (deleteMode) return toggleSelect(overallIndex);
+        if (selectingGallery) return toggleSelect(overallIndex);
         if (videoUploadState === 'processing') return Toast.info('视频已上传，正在转码，完成后可观看');
         if (videoUploadState === 'failed') return Toast.warning('视频处理失败，请重新上传');
         openViewerAt(overallIndex, isVideo ? mediaSrc || images[overallIndex] || ''
           : event.currentTarget.querySelector('img[data-original]')?.currentSrc || src);
       },
     };
-    const selectionMark = deleteMode && <span className="detail-photo-select" aria-hidden="true">
+    const selectionMark = selectingGallery && <span className="detail-photo-select" aria-hidden="true">
       <span className={`mamage-photo-checkmark${selectedMap[overallIndex] ? ' is-on' : ''}`} />
     </span>;
     const photographerLabel = photographerCredit(meta) || '未知摄影师';
@@ -3671,8 +3712,8 @@ function ProjectDetailInner({
               draggable={!videoUnavailable}
               onDragStart={(e) => handlePhotoDragStart(e, overallIndex)}
               onDragEnd={handlePhotoDragEnd}
-              style={{ cursor: deleteMode ? 'pointer' : videoUnavailable ? 'not-allowed' : 'zoom-in', aspectRatio: galleryMode === 'masonry' ? `${ratio}` : undefined }}
-              aria-disabled={!deleteMode && videoUnavailable || undefined}>
+              style={{ cursor: selectingGallery ? 'pointer' : videoUnavailable ? 'not-allowed' : 'zoom-in', aspectRatio: galleryMode === 'masonry' ? `${ratio}` : undefined }}
+              aria-disabled={!selectingGallery && videoUnavailable || undefined}>
               {videoPosterSrc ?
               <img
                 src={videoPosterSrc}
@@ -3711,11 +3752,11 @@ function ProjectDetailInner({
               loading="lazy"
               decoding="async"
               className={`detail-photo-img${isReady ? ' is-ready' : ''}`}
-              draggable
+              draggable={!recommendationReview}
               onDragStart={(e) => handlePhotoDragStart(e, overallIndex)}
               onDragEnd={handlePhotoDragEnd}
               onLoad={event => handleGalleryImageLoad(readyKey, event)}
-              style={{ display: 'block', cursor: deleteMode ? 'pointer' : 'zoom-in', aspectRatio: galleryMode === 'masonry' ? `${ratio}` : undefined, ...(adjustmentStyle || {}) }}
+              style={{ display: 'block', cursor: selectingGallery ? 'pointer' : 'zoom-in', aspectRatio: galleryMode === 'masonry' ? `${ratio}` : undefined, ...(adjustmentStyle || {}) }}
               data-original={photoMetas && photoMetas[overallIndex] ? photoMetas[overallIndex].originalSrc || images[overallIndex] : images[overallIndex]}
               data-tried="0"
               onError={(e) => {
@@ -3740,13 +3781,18 @@ function ProjectDetailInner({
               : <div className="detail-photo-chip" title={photographerLabel}>{photographerLabel}</div>}
             {timelineLabel && <div className="detail-photo-chip detail-photo-chip--section" title={timelineLabel}>{timelineLabel}</div>}
           </div>
-          <PhotoSelectionBadges photo={known ?? meta} aiLabel={!isVideo && showAILabels && known?.aiLabel}
+          <PhotoSelectionBadges photo={known ?? meta} aiLabel={!isVideo && showGalleryAiLabels && known?.aiLabel}
             recommended={(known?.visibleTags ?? readPhotoTags(meta.tags)).includes('推荐')} />
         </PhotoTagPreview>
+        {canSelectRecommendations && <button type="button" className="detail-photo-select album-recommendation-mark"
+          aria-label={`选择候选照片 ${mediaName}`} aria-pressed={Boolean(reviewSelectedMap[overallIndex])}
+          onClick={() => toggleReviewSelection([overallIndex])}>
+          <span className={`mamage-photo-checkmark${reviewSelectedMap[overallIndex] ? ' is-on' : ''}`} aria-hidden="true" />
+        </button>}
       </div>
     </div>);
 
-  }, [galleryCaptionId, title, handlePhotoDragStart, handlePhotoDragEnd, handleGalleryImageLoad, deleteMode, photoMetas, images, photoInfo, showAILabels, selectedMap, toggleSelect, photographerCredit, openViewerAt, loadedRatios, ratioFor, galleryMode, searchKeywordTrimmed, highlightedPhotoId, getPhotoSemanticState, getAdjustmentForPhoto, uploadTimelineSections]);
+  }, [galleryCaptionId, title, handlePhotoDragStart, handlePhotoDragEnd, handleGalleryImageLoad, selectingGallery, photoMetas, images, photoInfo, showGalleryAiLabels, selectedMap, toggleSelect, photographerCredit, openViewerAt, loadedRatios, ratioFor, galleryMode, searchKeywordTrimmed, highlightedPhotoId, getPhotoSemanticState, getAdjustmentForPhoto, uploadTimelineSections, recommendationReview, canSelectRecommendations, reviewSelectedMap, toggleReviewSelection]);
 
   return (
     <div className="detail-page">
@@ -3802,16 +3848,24 @@ function ProjectDetailInner({
         </section> :
       null}
 
-      <AlbumActionBar variant={canUploadPhotos ? 'adaptive-album' : 'reader-album'} selecting={deleteMode} selectedCount={selectedCount} onSelect={toggleDeleteMode}
-      inactive={uploadMode || editVisible}
-      selectionContent={<AlbumSelectionBar count={selectedCount} allSelected={allSelected} onToggleAll={toggleSelectAll}
+      <AlbumActionBar variant={canUploadPhotos ? 'adaptive-album' : 'reader-album'}
+      selecting={selectingGallery || canSelectRecommendations} selectedCount={selectedCount} onSelect={toggleDeleteMode}
+      inactive={uploadMode || editVisible || recommendationReview && !canSelectRecommendations}
+      selectionContent={canSelectRecommendations ?
+        <AlbumSelectionBar count={reviewSelection.selectedIndexes.length}
+          allSelected={recommendationIndexes.length > 0 && reviewSelection.selectedIndexes.length === recommendationIndexes.length}
+          toggleAllDisabled={!recommendationIndexes.length} onToggleAll={() => reviewSelection.toggleSelection(recommendationIndexes)}
+          onStore={stationSelectionRef ? () => storeTransferItems(reviewTransferItems()) : null}
+          onTransfer={() => openAlbumTransfer(true)} onDone={exitRecommendationReview} doneLabel="返回相册" /> :
+        <AlbumSelectionBar count={selectedCount} allSelected={allSelected} onToggleAll={toggleSelectAll}
         onStore={stationSelectionRef ? () => storeTransferItems(selectedTransferItems()) : null}
-        onDone={toggleDeleteMode} onTransfer={canUploadPhotos ? openAlbumTransfer : null}
+        onDone={toggleDeleteMode} onTransfer={canUploadPhotos ? () => openAlbumTransfer() : null}
         onDownload={canPackDownload ? packDownloadSelected : null} onSelectOwn={canDeletePhotos && ownPhotosOnly ? selectOwnUploads : null}
         onMoveSection={uploadTimelineSections.length && canEditPhotos ? () => setMoveSectionVisible(true) : null}
         assigningSection={assigningSection} onDelete={canDeletePhotos ? confirmDelete : null}
-        deleteDisabled={deletingPhotos || !canDeleteSelection} />}
-      onFunctions={() => setActionSheetOpen(true)} functionsOpen={actionSheetOpen}
+        deleteDisabled={deletingPhotos || !canDeleteSelection} functionsRef={albumFunctionsRef}
+        onFunctions={() => setActionSheetOpen(true)} />}
+      onFunctions={() => setActionSheetOpen(true)} functionsOpen={actionSheetOpen} functionsRef={albumFunctionsRef}
       dragActive={!isMobile && dragActive} hovered={uploadHover} primaryDisabled={!canUploadPhotos}
       primaryLabel={!canUploadPhotos ? '上传不可用' : stagingFiles?.length ? `${stagingFiles.length} 个待上传` : '上传照片或视频'}
       primaryHint={!isMobile && dragActive ? '松开上传' : '上传'} primaryProps={canUploadPhotos ? {
@@ -3853,12 +3907,15 @@ function ProjectDetailInner({
       <button
         type="button"
         className="detail-actions-backdrop"
-        onClick={() => setActionSheetOpen(false)}
+        onClick={closeActionSheet}
+        tabIndex={-1}
         aria-label="关闭相册操作" /> :
 
       null}
 
-      <div className={`detail-actions-sheet${actionSheetOpen ? ' is-open' : ''}`} role="dialog" aria-modal="true" aria-hidden={!actionSheetOpen}>
+      <div ref={actionSheetRef} className={`detail-actions-sheet${actionSheetOpen ? ' is-open' : ''}`}
+        role="dialog" aria-label="相册操作" aria-modal="true" aria-hidden={!actionSheetOpen} inert={!actionSheetOpen ? '' : undefined}
+        onKeyDown={handleActionSheetKey}>
         <div className="detail-actions-grip" />
         <div className="detail-actions-head">
           <div>
@@ -3869,7 +3926,7 @@ function ProjectDetailInner({
             className="detail-sheet-close"
             icon={<IconClose />}
             theme="borderless"
-            onClick={() => setActionSheetOpen(false)}
+            onClick={closeActionSheet}
             aria-label="关闭" />
           
         </div>
@@ -3951,19 +4008,11 @@ function ProjectDetailInner({
             </span>
           </Button>
 
-          <Button
-            className={`detail-action-tile${showAILabels ? ' is-active' : ''}`}
-            theme="borderless"
-            onClick={() => {
-              toggleAILabels();
-              setActionSheetOpen(false);
-            }}
-            aria-label="AI 选片">
-            
+          <Button className="detail-action-tile" theme="borderless" onClick={startRecommendationReview} aria-label="查看 AI 推荐照片">
             <span className="detail-action-icon is-accent-violet" aria-hidden="true"><IconSparkleAI /></span>
             <span className="detail-action-copy">
-              <span className="detail-action-title">AI 选片</span>
-              <span className="detail-action-desc">{aiSelectionStats.total ? `推荐 ${aiSelectionStats.recommended} / 中等 ${aiSelectionStats.medium} / 不推荐 ${aiSelectionStats.rejected}` : '等待分析结果'}</span>
+              <span className="detail-action-title">AI 推荐照片</span>
+              <span className="detail-action-desc">{reviewLoading ? '正在加载' : `当前范围 ${recommendationIndexes.length} 张`}</span>
             </span>
           </Button>
 
@@ -4052,6 +4101,14 @@ function ProjectDetailInner({
           </IfCan>}
         </div>
 
+        <label className="album-ai-markings">
+          <input type="checkbox" checked={showAILabels} onChange={event => {
+            setShowAILabels(event.target.checked);
+            closeActionSheet();
+          }} />
+          显示 AI 选片标记
+        </label>
+
         {description || tags && tags.length > 0 || startText || createdText || date ?
         <div className="detail-actions-info">
             {startText || createdText || date ?
@@ -4094,8 +4151,12 @@ function ProjectDetailInner({
 
       null}
 
+      {recommendationReview && <AlbumRecommendationReview scope={reviewScopeLabel} count={recommendationIndexes.length}
+        pending={recommendationScope.pending} loading={reviewLoading} videoOnly={mediaFilter === 'video'}
+        canSelect={canSelectRecommendations} onExit={exitRecommendationReview} />}
+
       <div
-        className={`detail-gallery ${searchKeywordTrimmed ? 'detail-gallery--search' : ''} ${galleryMode === 'masonry' && !searchKeywordTrimmed ? 'detail-gallery--masonry' : 'detail-gallery--grid'} ${useTimelineGallery ? 'detail-gallery--timeline' : ''}`}
+        className={`detail-gallery ${searchKeywordTrimmed ? 'detail-gallery--search' : ''} ${galleryMode === 'masonry' && !searchKeywordTrimmed ? 'detail-gallery--masonry' : 'detail-gallery--grid'} ${useTimelineGallery ? 'detail-gallery--timeline' : ''}${recommendationReview ? ' detail-gallery--recommendations' : ''}`}
         ref={galleryRef}>
         
         {loading &&
@@ -4114,10 +4175,10 @@ function ProjectDetailInner({
         }
 
         {!loading && !error && images.length === 0 && searching ? <SearchSkeleton square /> : null}
-        {!loading && !error && !searching && !searchError && !images.length &&
+        {!recommendationReview && !loading && !error && !searching && !searchError && !images.length &&
           (searchKeywordTrimmed ? <SearchEmpty search={searchMeta} /> : <Empty description="该项目暂无图片" />)}
 
-        {!loading && !error && images.length > 0 && mediaFilteredIndexes.length === 0 &&
+        {!recommendationReview && !loading && !error && images.length > 0 && mediaFilteredIndexes.length === 0 &&
         <div style={{ width: '100%', display: 'flex', justifyContent: 'center', padding: '60px 0' }}>
             <Empty description={onlyOwnUploads ? mediaFilter === 'all' ? '你还没有在这个相册上传照片或视频' : `没有你上传的${mediaFilterLabel}` :
           mediaFilter === 'video' ? '当前相册暂无视频' : '当前相册暂无照片'} />
@@ -4251,7 +4312,7 @@ function ProjectDetailInner({
         {!loading && !error && hasMoreGalleryPhotos ?
         <div className="detail-gallery-more" ref={galleryMoreRef}>
             <Button type="tertiary" onClick={loadMoreGalleryPhotos}>
-              加载更多{mediaFilter === 'video' ? '视频' : '照片'}（已显示 {visiblePhotoCount} / {mediaFilteredIndexes.length}）
+              加载更多{!recommendationReview && mediaFilter === 'video' ? '视频' : '照片'}（已显示 {visiblePhotoCount} / {galleryIndexes.length}）
             </Button>
           </div> :
         null}
@@ -4871,7 +4932,7 @@ function ProjectDetailInner({
                   </button>
                   <span className="viewer-topbar-counter">
                     {activeViewerSeq && sequencePosition >= 0 ?
-                    `${sequencePosition + 1} / ${sequenceLength} · ${viewerSeq ? '找我结果' : '我上传的'}` :
+                    `${sequencePosition + 1} / ${sequenceLength} · ${viewerSeq ? '找我结果' : recommendationReview ? 'AI 推荐照片' : '我上传的'}` :
                     `${Math.min(viewerIndex + 1, images.length)} / ${images.length}`}
                   </span>
                   <strong className="viewer-topbar-title" title={currentViewerMeta?.title || ''}>
@@ -4880,7 +4941,7 @@ function ProjectDetailInner({
                   {viewerCredit && <span className="viewer-topbar-meta" title={viewerCredit}>{viewerCredit}</span>}
                 </div>
                 <div className="viewer-topbar-right">
-                  <PhotoSelectionBadges viewer photo={currentViewerMeta} aiLabel={!currentViewerIsVideo && showAILabels && viewerInfo?.aiLabel}
+                  <PhotoSelectionBadges viewer photo={currentViewerMeta} aiLabel={!currentViewerIsVideo && showGalleryAiLabels && viewerInfo?.aiLabel}
                     recommended={viewerRecommended} />
                   {!currentViewerIsVideo && photoMetas && photoMetas[viewerIndex] ?
                   <ViewerOriginalButton original={viewerShowOriginal} onClick={() => {

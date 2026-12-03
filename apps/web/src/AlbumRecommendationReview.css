@@ -1,0 +1,65 @@
+.album-recommendation-review {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-block: 0 12px;
+  padding: 12px 14px;
+  border-radius: 14px;
+  color: var(--glass-ink);
+}
+
+.album-recommendation-review h2 {
+  margin: 0;
+  font-size: 17px;
+  scroll-margin-block-start: calc(var(--mamage-nav-height, 64px) + 12px);
+}
+
+.album-recommendation-review h2:focus-visible { outline-offset: 3px; }
+.album-recommendation-review p { margin: 4px 0 0; font-size: 13px; overflow-wrap: anywhere; }
+
+.album-recommendation-review button,
+.album-ai-markings {
+  min-height: 44px;
+  color: inherit;
+}
+.album-recommendation-review button {
+  flex: none;
+  padding-inline: 9px;
+  border: 1px solid var(--glass-line);
+  border-radius: 10px;
+  background: var(--glass-hover);
+  font: inherit;
+  font-size: 13px;
+  cursor: pointer;
+}
+
+.album-ai-markings {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  margin-block-start: 4px;
+  padding-inline: 8px;
+  font-size: 13px;
+  cursor: pointer;
+}
+
+.detail-photo .album-recommendation-mark {
+  inset: auto 4px 4px auto;
+  width: 44px;
+  height: 44px;
+  padding: 0;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  pointer-events: auto;
+  cursor: pointer;
+}
+.detail-photo button.album-recommendation-mark::before { content: none; }
+.detail-photo .album-recommendation-mark:focus-visible { outline: 2px solid white; outline-offset: -4px; }
+@media (max-width: 480px) {
+  .detail-gallery.detail-gallery--grid.detail-gallery--recommendations {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .detail-gallery--recommendations .detail-photo-chip-row.has-search-evidence { padding-inline-end: 48px; }
+}
