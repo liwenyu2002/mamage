@@ -1,12 +1,10 @@
-import { decodePhotoTags, splitTagText } from '../../../server/lib/editor_shared/photoTags.mjs';
+import { decodePhotoTags, photoTagStrings, splitTagText } from '../../../server/lib/editor_shared/photoTags.mjs';
 
 export function readPhotoTags(input, { namedEntries = false } = {}) {
   let value = decodePhotoTags(input);
   if (namedEntries && value && typeof value === 'object' && !Array.isArray(value)) value = Object.values(value);
-  if (!Array.isArray(value)) return [];
-  return value.map(item => namedEntries ? item?.name ?? item : item)
-    .filter(item => typeof item === 'string' || typeof item === 'number')
-    .map(item => String(item).trim()).filter(Boolean);
+  if (namedEntries && Array.isArray(value)) value = value.map(item => item?.name ?? item);
+  return photoTagStrings(value);
 }
 
 export function readAlbumTags(album) {

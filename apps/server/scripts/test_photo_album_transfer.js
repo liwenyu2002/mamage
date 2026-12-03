@@ -72,6 +72,29 @@ async function verifyEditCommitRecovery(editId, request, objects) {
   }
 }
 
+async function verifyConcurrentMetadata(photoId, request) {
+  const patch = (data, status=200) => request('/'+photoId, { method:'PATCH', data, status });
+  await patch({description:'开幕记录', tags:['校园活动']});
+  await patch({description:'编辑甲补充了开幕时间', expectedMetadata:{description:'开幕记录'}});
+  await patch({tags:['校园活动','合影'], expectedMetadata:{tags:['校园活动']}});
+  const stale = {description:'编辑乙补充了最后的合影', tags:['毕业季'],
+    expectedMetadata:{description:'开幕记录', tags:['校园活动','合影']}};
+  const conflict = await patch(stale, 409);
+  assert.equal(conflict.error, 'PHOTO_METADATA_CHANGED');
+  assert.deepEqual(conflict.fields, ['description']);
+  assert.equal(conflict.current.description, '编辑甲补充了开幕时间');
+  assert.deepEqual((await readPhoto(photoId)).tags, ['校园活动','合影'], 'Neither field is written on a conflict');
+  await patch({...stale, expectedMetadata:{...stale.expectedMetadata,description:conflict.current.description}});
+  await patch(stale); // A second delivery of an already accepted edit is harmless.
+  const tagConflict = await patch({tags:['合影'],expectedMetadata:{tags:['校园活动']}}, 409);
+  assert.deepEqual(tagConflict.fields, ['tags']);
+  assert.deepEqual(tagConflict.current.tags, ['毕业季']);
+  await pool.query("UPDATE photos SET description='稍后生成的 AI 描述',description_source='ai' WHERE id=?", [photoId]);
+  await patch({description:'编辑核实的活动描述',expectedMetadata:{description:''}});
+  const saved = await readPhoto(photoId);
+  assert.deepEqual([saved.description,saved.description_source,saved.tags],['编辑核实的活动描述','editor',['毕业季']]);
+}
+
 async function main() {
   await require('./test_photo_quality_policy').verifyPhotoQualitySql(pool);
   const objects = new Map();
@@ -743,6 +766,7 @@ async function main() {
     assert.equal(cleared.description, '');
     assert.equal(cleared.eventDate, null);
     assert.deepEqual(cleared.meta, {origin: 'archive'});
+    await verifyConcurrentMetadata(await photo('concurrent-photo-edits'), request);
     await verifyEditCommitRecovery(await photo('edit-during-database-reconnect'), request, objects);
     const worker = require('../lib/face_auto_worker');
     const queued = await photo('recognition-in-progress');

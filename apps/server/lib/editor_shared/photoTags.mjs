@@ -12,6 +12,12 @@ export function decodePhotoTags(input) {
   return typeof value === 'number' ? [input.trim()] : value;
 }
 
+export function photoTagStrings(value) {
+  if (!Array.isArray(value)) return [];
+  return value.filter(item => typeof item === 'string' || typeof item === 'number')
+    .map(item => String(item).trim()).filter(Boolean);
+}
+
 export function withEditorPick(tags, picked) {
   const isPick = tag => typeof tag === 'string' && tag.trim() === '推荐';
   if (tags.some(isPick) === picked) return tags;

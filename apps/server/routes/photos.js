@@ -1670,8 +1670,13 @@ router.patch('/:id', requirePermission('photos.edit'), async (req, res) => {
     const id = Number(req.params.id);
     if (!/^\d+$/.test(String(req.params.id)) || !Number.isSafeInteger(id) || id <= 0) return res.status(400).json({ error: 'invalid id' });
 
-    const { description, tags, adjustments } = req.body || {};
+    const { description, tags, adjustments, expectedMetadata } = req.body || {};
 
+    if (expectedMetadata !== undefined && (!expectedMetadata || typeof expectedMetadata !== 'object' || Array.isArray(expectedMetadata)
+      || (Object.hasOwn(expectedMetadata, 'description') && typeof expectedMetadata.description !== 'string')
+      || (Object.hasOwn(expectedMetadata, 'tags') && !(Array.isArray(expectedMetadata.tags) && expectedMetadata.tags.every(tag => typeof tag === 'string'))))) {
+      return res.status(400).json({ error: 'invalid metadata precondition' });
+    }
     if (tags !== undefined && tags !== null && !Array.isArray(tags) && typeof tags !== 'string') {
       return res.status(400).json({ error: 'tags must be a list, string or null' });
     }
@@ -1702,7 +1707,8 @@ router.patch('/:id', requirePermission('photos.edit'), async (req, res) => {
       if (!row) throw Object.assign(new Error('photo not found'), { status: 404 });
       await requirePhotoAccess(req, id, 'metadata', conn);
       prepared?.assertCurrent(row);
-      await photosDao.saveEditedMetadata(conn, row, { description, tags, recommend, adjustments: prepared?.saved });
+      const conflict = await photosDao.saveEditedMetadata(conn, row, { description, tags, recommend, adjustments: prepared?.saved, expectedMetadata });
+      if (conflict) throw Object.assign(new Error('PHOTO_METADATA_CHANGED'), { metadataConflict: conflict });
       // The server may commit even if the acknowledgement never reaches this connection.
       commitStarted = true;
       await conn.commit();
@@ -1732,6 +1738,7 @@ router.patch('/:id', requirePermission('photos.edit'), async (req, res) => {
     });
   } catch (err) {
     if (prepared && !commitStarted) await prepared.abort().catch(error => console.warn('[photo-edit] aborted artifact cleanup failed', req.params.id, error.name));
+    if (err.metadataConflict) return res.status(409).json({ error: 'PHOTO_METADATA_CHANGED', ...err.metadataConflict });
     if (sendWorkspaceError(res, err)) return;
     if (err.status >= 400 && err.status < 600) return res.status(err.status).json({ error: err.message });
     console.error('PATCH /api/photos/:id error:', err && err.stack ? err.stack : err);

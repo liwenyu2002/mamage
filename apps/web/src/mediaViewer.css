@@ -405,3 +405,7 @@ body:has(.viewer-overlay--workspace.is-open) .video-download { visibility: hidde
 
 .viewer-transcript-search { box-sizing: border-box; width: 100%; min-height: 36px; margin: 8px 0; padding: 6px 10px; border: 1px solid var(--viewer-line, #868b91); border-radius: 8px; font: inherit; color: var(--viewer-ink); background: transparent; }
 .viewer-transcript-search:focus-visible { outline: 2px solid var(--viewer-ink); outline-offset: 2px; }
+
+.viewer-metadata-conflict { margin-block: 12px; padding-inline-start: 10px; border-inline-start: 2px solid var(--glass-focus); font-size: 13px; overflow-wrap: anywhere; }
+.viewer-metadata-conflict p { margin-block: 5px; white-space: pre-wrap; }
+.viewer-edit-panel:has(.viewer-metadata-conflict) .viewer-edit-actions { flex-wrap: wrap; }

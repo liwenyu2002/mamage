@@ -254,3 +254,7 @@ MaMage 在固定册外参考库的回放中有 20 次错认，其中 19 次来�
 ### 零结果与尚在核验的候选
 
 Algolia 在解释零结果报表时提醒运维核对当时的筛选条件和索引版本。Elastic 的搜索分析也把请求、零结果和点击分别统计。MaMage 还有异步画面核验，例如同一次检索已经返回几张有把握的照片，还有一些在队列中。评估校园检索时应分别看空结果、已有部分结果和实际选用，历史日志缺少范围时保留“未知”。[Algolia 零结果报表说明](https://support.algolia.com/hc/en-us/articles/49926439511569-Why-does-a-query-appear-in-Searches-Without-Results-even-though-it-returns-results-when-I-test-it) · [Elastic 搜索分析说明](https://www.elastic.co/guide/en/enterprise-search/current/website-search-start.html)
+
+### 两位编辑核对同一张照片
+
+Lightroom Classic 会标出目录和文件中的元数据冲突，让编辑选用要保留的版本。校园图库有一个更细的情形：一位同事核对图注，另一位同事补上活动标签。这两次修改可以同时保留，只有两个人改动同一项时才需要选择。HTTP 的条件请求也以防止覆盖他人更新为设计目标。MaMage 网页在保存时带上开始编辑时的字段值，由服务端在照片行锁内核对，冲突时返回 409 和最新内容。[Adobe 对元数据冲突的说明](https://helpx.adobe.com/lightroom-classic/desktop/organize-photos-in-lightroom-classic/advanced-metadata-actions.html) [RFC 9110 的写入前置条件](https://www.rfc-editor.org/rfc/rfc9110.html#section-13.1.1)

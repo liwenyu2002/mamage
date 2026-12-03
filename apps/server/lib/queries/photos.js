@@ -1,6 +1,6 @@
 const { IMAGE_EXTENSION_PATTERN, VIDEO_EXTENSION_PATTERN } = require('../editor_shared/mediaKind.mjs');
 const { readPhotoTags } = require('../photo_tags');
-const { withEditorPick } = require('../editor_shared/photoTags.mjs');
+const { withEditorPick, photoTagStrings } = require('../editor_shared/photoTags.mjs');
 // 照片相关 SQL 的 dao 层。
 // 约定：只放 SQL 与返回值整形，不做权限判断、不拼业务错误码——那些留在 routes/ 里。
 // 新写的查询请优先加到这里，routes 负责编排。
@@ -130,7 +130,7 @@ async function findSectionWithProjectScope(conn, { sectionId, orgId }) {
 /** 编辑保存前的归属行（加锁） */
 async function lockPhotoForEditing(conn, photoId, orgId) {
   const [rows] = await conn.query(
-    'SELECT id, url, adjustments, tags FROM photos WHERE id = ? AND organization_id <=> ? FOR UPDATE', [photoId, orgId]);
+    'SELECT id, url, adjustments, description, description_source, tags, tags_source FROM photos WHERE id = ? AND organization_id <=> ? FOR UPDATE', [photoId, orgId]);
   return rows[0];
 }
 
@@ -154,7 +154,7 @@ module.exports.findSectionWithProjectScope = findSectionWithProjectScope;
 module.exports.lockPhotoForEditing = lockPhotoForEditing;
 module.exports.findPhotoDetail = findPhotoDetail;
 
-async function saveEditedMetadata(conn, photo, { description, tags, recommend, adjustments }) {
+async function saveEditedMetadata(conn, photo, { description, tags, recommend, adjustments, expectedMetadata }) {
   const fields = {};
   if (description !== undefined) {
     fields.description = description === null ? null : String(description);
@@ -170,6 +170,18 @@ async function saveEditedMetadata(conn, photo, { description, tags, recommend, a
     // Canonicalizing a legacy string without changing a pick preserves its attribution.
     if (next !== current || typeof photo.tags === 'string') fields.tags = JSON.stringify(next);
     if (next !== current) fields.tags_source = 'editor';
+  }
+  if (expectedMetadata) {
+    const current = { description: photo.description ?? '', descriptionSource: photo.description_source,
+      tags: photoTagStrings(readPhotoTags(photo.tags)), tagsSource: photo.tags_source };
+    const conflicts = [];
+    if (description !== undefined && Object.hasOwn(expectedMetadata, 'description') && current.descriptionSource !== 'ai'
+      && current.description !== expectedMetadata.description && current.description !== (fields.description ?? '')) conflicts.push('description');
+    if (tags !== undefined && Object.hasOwn(expectedMetadata, 'tags') && current.tagsSource !== 'ai') {
+      const stored = JSON.stringify(current.tags);
+      if (stored !== JSON.stringify(expectedMetadata.tags) && stored !== JSON.stringify(photoTagStrings(readPhotoTags(tags)))) conflicts.push('tags');
+    }
+    if (conflicts.length) return { fields: conflicts, current };
   }
   if (adjustments !== undefined) fields.adjustments = JSON.stringify(adjustments);
   if (Object.keys(fields).length) await conn.query('UPDATE photos SET ? WHERE id = ?', [fields, photo.id]);

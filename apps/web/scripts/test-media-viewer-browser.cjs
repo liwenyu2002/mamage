@@ -85,12 +85,19 @@ const overlap = (a, b) => Math.max(0, Math.min(a.x + a.w, b.x + b.w) - Math.max(
             if (rejectEdit) return route.fulfill({ status: 403, contentType: 'application/json', body: JSON.stringify({ error: 'forbidden' }) });
             const photo = photos.find(photo => String(photo.id) === p.split('/').pop());
             const payload = req.postDataJSON();
+            const expected = payload.expectedMetadata;
+            if (expected) {
+              const fields = Object.keys(expected).filter(key => photo[key+'Source'] !== 'ai' &&
+                JSON.stringify(photo[key]) !== JSON.stringify(expected[key]) && JSON.stringify(photo[key]) !== JSON.stringify(payload[key]));
+              if (fields.length) return route.fulfill({status:409,json:{error:'PHOTO_METADATA_CHANGED',fields,current:{
+                description:photo.description,descriptionSource:photo.descriptionSource,tags:photo.tags,tagsSource:photo.tagsSource}}});
+            }
             edits.push({ id: photo.id, ...payload });
             if (typeof payload.recommend === 'boolean') {
               photo.tags = photo.tags.filter(tag => tag !== '推荐');
               if (payload.recommend) photo.tags.push('推荐');
               photo.tagsSource = 'editor';
-            } else Object.assign(photo, payload);
+            } else { const { expectedMetadata, ...changes } = payload; Object.assign(photo, changes); }
             if (Object.hasOwn(payload, 'description')) photo.descriptionSource = 'editor';
             if (Object.hasOwn(payload, 'tags')) photo.tagsSource = 'editor';
             return route.fulfill({ contentType: 'application/json', body: JSON.stringify(photo) });
@@ -299,7 +306,7 @@ const overlap = (a, b) => Math.max(0, Math.min(a.x + a.w, b.x + b.w) - Math.max(
           rejectEdit = false;
           await page.getByRole('button', { name: '保存', exact: true }).click();
           await page.getByRole('button', { name: '保存', exact: true }).waitFor({ state: 'detached' });
-          assert.deepEqual(edits.at(-1), { id: 11, description: '权限被撤回后的草稿' });
+          assert.deepEqual(edits.at(-1), { id: 11, description: '权限被撤回后的草稿', expectedMetadata:{description:description+'补充现场信息'} });
           const recommend = page.getByRole('button', { name: '人工推荐', exact: true });
           await recommend.click();
           await page.getByRole('button', { name: '人工推荐', pressed: true }).waitFor();
@@ -334,6 +341,54 @@ const overlap = (a, b) => Math.max(0, Math.min(a.x + a.w, b.x + b.w) - Math.max(
           assert.ok(photos[0].tags.includes('待保存的新标签') && photos[0].tags.includes('AI recommended'));
           assert.ok(!photos[0].tags.includes('推荐'));
 
+        }
+        if (kind === 'landscape' && zoom === 1 && [320,1440].includes(width)) {
+          const peer = await context.newPage();
+          try {
+            await peer.goto(base + '/?projectId=9001&photoId=11');
+            await peer.locator('.viewer-overlay.is-open').waitFor();
+            const peerInfo = peer.getByRole('button',{name:'显示信息',exact:true});
+            if (await peerInfo.count()) await peerInfo.click();
+            const peerCaption = peer.locator('#viewer-description');
+            const savePeer = async text => {
+              await peerCaption.fill(text);
+              const save = peer.getByRole('button',{name:'保存',exact:true});
+              await save.click(); await save.waitFor({state:'detached'});
+            };
+            const save = page.getByRole('button',{name:'保存',exact:true});
+            const conflict = page.getByRole('alert').filter({hasText:'这张照片的资料已有更新'});
+            await editor.fill('我记录的合影时刻');
+            await tagInput.fill('晚场活动');
+            await savePeer('同事核对了开幕时间');
+            await save.click();
+            await conflict.getByText(/同事核对了开幕时间/).waitFor();
+            assert.equal(await editor.inputValue(),'我记录的合影时刻');
+            const keepMine = page.getByRole('button',{name:'保存我的修改'});
+            await keepMine.evaluate(el => el.scrollIntoView({block:'end',behavior:'instant'}));
+            assert.ok(await keepMine.evaluate(el => {
+              const rect = el.getBoundingClientRect();
+              return el.contains(document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2));
+            }), 'Conflict choice must be reachable in the scrollable panel');
+            if (artifactDir) {
+              await page.getByText('已保存信息',{exact:true}).waitFor({state:'hidden'});
+              const capture = width === 320 ? page : page.locator('.viewer-edit-panel');
+              await capture.screenshot({path:path.join(artifactDir,'caption-conflict-'+width+'.png'),animations:'disabled'});
+            }
+            await page.getByRole('button',{name:'采用已保存内容'}).click();
+            assert.equal(await editor.inputValue(),'同事核对了开幕时间');
+            assert.equal(await tagInput.inputValue(),'晚场活动');
+            await save.click(); await save.waitFor({state:'detached'});
+            assert.ok(photos[0].tags.includes('晚场活动'));
+            await editor.fill('合影摄于闭幕之后');
+            await savePeer('校对组补充了闭幕时间');
+            await save.click(); await conflict.getByText(/校对组补充了闭幕时间/).waitFor();
+            await savePeer('校对组再次更新');
+            const keep = page.getByRole('button',{name:'保存我的修改'});
+            await keep.click(); await conflict.getByText(/校对组再次更新/).waitFor();
+            await keep.click(); await conflict.waitFor({state:'detached'});
+            assert.equal(photos[0].description,'合影摄于闭幕之后');
+            assert.equal(edits.at(-1).expectedMetadata.description,'校对组再次更新');
+          } finally { await peer.close(); }
         }
         if (kind === 'video') {
           const recommend = page.getByRole('button', { name: '人工推荐', exact: true });
@@ -408,7 +463,7 @@ const overlap = (a, b) => Math.max(0, Math.min(a.x + a.w, b.x + b.w) - Math.max(
           assert.equal(await editor.inputValue(), '编辑正在核对的图注', 'Analysis only refreshes fields the editor has not changed');
           await page.getByRole('button', { name: '保存', exact: true }).click();
           await page.getByRole('button', { name: '保存', exact: true }).waitFor({ state: 'detached' });
-          assert.deepEqual(edits.at(-1), { id: 11, description: '编辑正在核对的图注' });
+          assert.deepEqual(edits.at(-1), { id: 11, description: '编辑正在核对的图注', expectedMetadata:{description:''} });
           assert.match(await page.locator('label[for="viewer-tag-input"]').innerText(), /AI 生成/);
           pendingAnalysis = null;
           photos[0].photographerId = 8;

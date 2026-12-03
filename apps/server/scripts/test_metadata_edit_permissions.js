@@ -23,9 +23,10 @@ function fixture({role='editor',collegeAdmin=false,shared=false,readShare=false,
     if(sql.includes('SELECT DISTINCT ph.id')&&sql.includes('JOIN internal_shares'))return [shared?params.at(-1).map(id=>({id})):[]];
     if(sql.includes('FROM projects WHERE id = ?')||sql.includes('FROM projects p')&&sql.includes('p.id = ?'))return [state.projects.filter(p=>p.id===params[0]).map(p=>({...p}))];
     if(sql.startsWith('SELECT p.id')&&sql.includes('FROM projects'))return [state.projects.filter(p=>p.unit_id===1).map(p=>({...p,createdAt:'2026-10-16'}))];
-    if(sql.startsWith('SELECT id, url, adjustments, tags FROM photos WHERE id =')){
-      if(race&&sql.endsWith('FOR UPDATE'))state.photos.find(p=>p.id===11).photographer_id=8;
-      return [state.photos.filter(p=>p.id===params[0]).map(p=>({...p}))];
+    if(sql.startsWith('SELECT id, url, adjustments,')&&sql.includes('FROM photos WHERE id =')){
+      assert.ok(sql.endsWith('AND organization_id <=> ? FOR UPDATE'));
+      if(race)state.photos.find(p=>p.id===11).photographer_id=8;
+      return [state.photos.filter(p=>p.id===params[0]&&p.organization_id===params[1]).map(p=>({...p}))];
     }
     if(sql.startsWith('SELECT id, project_id AS projectId FROM photos WHERE id IN'))return [state.photos.filter(p=>params[0].includes(p.id)).map(p=>({...p}))];
     if(sql.includes('FROM photos p')&&sql.includes('WHERE p.id ='))return [state.photos.filter(p=>p.id===params[0]).map(p=>({...p}))];
@@ -33,7 +34,12 @@ function fixture({role='editor',collegeAdmin=false,shared=false,readShare=false,
     if(sql.startsWith('UPDATE photos SET')){
       assert.ok(!sql.includes('photographer_id'));const p=state.photos.find(p=>p.id===params.at(-1));
       if(sql.includes('timeline_section_id')){state.writes.push(sql);return [{affectedRows:params[1].length}];}
-      const fields=[...sql.matchAll(/(description|tags|adjustments) = \?/g)].map(m=>m[1]);fields.forEach((field,i)=>p[field]=params[i]);state.writes.push(sql);return [{affectedRows:1}];
+      assert.equal(sql,'UPDATE photos SET ? WHERE id = ?');
+      for(const [field,value] of Object.entries(params[0])){
+        assert.ok(['description','description_source','tags','tags_source','adjustments'].includes(field));
+        p[field]=['tags','adjustments'].includes(field)&&value!=null?JSON.parse(value):value;
+      }
+      state.writes.push(sql);return [{affectedRows:1}];
     }
     if(/UPDATE projects\s+SET/.test(sql)){state.writes.push(sql);state.projects.find(p=>p.id===params.at(-1)).name=params[0];return [{affectedRows:1}];}
     if(sql.includes('SELECT state, revision FROM album_desktop_workspaces'))return [[{state:{groups:state.groups},revision:state.revision}]];

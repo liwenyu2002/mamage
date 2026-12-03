@@ -18,10 +18,9 @@ import { getPhotoRecordId, getMediaKind as getMediaTypeFromItem, isImageUrl, med
 import { ViewerInfoButton, ViewerOriginalButton } from './ui/ViewerControls';
 import { createPhotoFaceRead } from './services/photoFaceRead';
 import useAlbumSelection from './useAlbumSelection';
-import { withEditorPick } from '../../server/lib/editor_shared/photoTags.mjs';
+import PhotoMetadataEditor, { usePhotoMetadataEditor } from './PhotoMetadataEditor';
 import { AI_QUALITY_TAGS, formatAiQualityTooltip, getPhotoAiQuality, getPhotoAiScore, rankSimilarPhotos } from './utils/photoQuality';
-import { appendTagDraft, readAlbumTags, readPhotoTags } from './utils/photoTags';
-import TagEditor from './TagEditor';
+import { readAlbumTags, readPhotoTags } from './utils/photoTags';
 import { albumEditPayload } from './utils/albumMetadata';
 import { eventDateKey, localMinute } from './utils/projectCalendar';
 import { extractFaceNames } from './utils/photoPeople';
@@ -38,7 +37,6 @@ import AlbumActionBar from './AlbumActionBar';
 import AlbumPhotoTransferDialog from './AlbumPhotoTransferDialog';
 import { prepareAlbumPhotoSelection } from './services/photoAlbumTransferService';
 import PhotoDescription from './PhotoDescription';
-import { PhotoFieldLabel } from './PhotoFieldLabel';
 import SearchFeedback, { SearchScopeHeading, SearchCriteria, SearchEmpty, SearchFailure, SearchMatchEvidence, SearchSkeleton } from './SearchFeedback';
 import {
 
@@ -682,14 +680,6 @@ function ProjectDetailInner({
   const [viewerVideoAnalysisExpanded, setViewerVideoAnalysisExpanded] = React.useState(false);
   // AI selection mode toggle
   const [showAILabels, setShowAILabels] = React.useState(false);
-  // AI quality labels (recommended/medium/rejected) indexed by photo ID
-  // viewer-based photo edit (tags & description)
-  const [viewerEditSaving, setViewerEditSaving] = React.useState(false);
-  const [viewerEditError, setViewerEditError] = React.useState('');
-  const viewerEditRequest = React.useRef(null);
-  const [draftTags, setDraftTags] = React.useState(null);
-  const [viewerEditTagInput, setViewerEditTagInput] = React.useState('');
-  const [draftDescription, setDraftDescription] = React.useState(null);
   const [photoAdjustmentsMap, setPhotoAdjustmentsMap] = React.useState({});
   const [viewerToneVisible, setViewerToneVisible] = React.useState(false);
   const [viewerToneLoading, setViewerToneLoading] = React.useState(false);
@@ -3241,28 +3231,17 @@ function ProjectDetailInner({
   }, [canUploadPhotos]);
 
   // ========== Photo Editing Handlers ==========
-  const viewerSavedDescription = currentViewerMeta?.description ?? currentViewerMeta?.desc ?? '';
-  const viewerSavedTags = viewerInfo?.visibleTags ?? extractPhotoSemantic(currentViewerMeta).tags;
-  const viewerEditDescription = draftDescription ?? viewerSavedDescription;
-  const viewerEditTags = draftTags ?? viewerSavedTags;
-  const viewerDraftTags = appendTagDraft(viewerEditTags, viewerEditTagInput);
-  const descriptionChanged = viewerEditDescription !== viewerSavedDescription;
-  const tagsChanged = JSON.stringify(viewerDraftTags) !== JSON.stringify(viewerSavedTags);
-  const viewerEditDirty = descriptionChanged || tagsChanged;
-  const resetViewerPhotoEdit = React.useCallback(() => {
-    setDraftDescription(null);
-    setDraftTags(null);
-    setViewerEditTagInput('');
-    setViewerEditError('');
-  }, []);
-  React.useLayoutEffect(() => {
-    resetViewerPhotoEdit();
-    setViewerEditSaving(false);
-    return () => {
-      viewerEditRequest.current?.abort();
-      viewerEditRequest.current = null;
-    };
-  }, [viewerVisible, currentViewerPhotoId, resetViewerPhotoEdit]);
+  const applyPhotoMetadata = React.useCallback((photoId, data) => {
+    const tags = readPhotoTags(data.tags);
+    const description = data.description ?? '';
+    rememberPhotoMetadata([{ ...data, id: photoId }]);
+    setPhotoMetas(previous => previous.map(item => getPhotoRecordId(item) === photoId
+      ? { ...item, tags, description, descriptionSource: data.descriptionSource, tagsSource: data.tagsSource } : item));
+    editedSearch.current = albumSearchOptions;
+  }, [rememberPhotoMetadata, albumSearchOptions]);
+  const photoEditor = usePhotoMetadataEditor({ visible: viewerVisible, photoId: currentViewerPhotoId,
+    photo: currentViewerMeta, canEdit: canEditItem(currentViewerMeta), onMetadata: applyPhotoMetadata });
+  const { dirty: viewerEditDirty, saving: viewerEditSaving, recommended: viewerRecommended } = photoEditor;
   React.useEffect(() => {
     if (!viewerVisible || !(viewerEditDirty || viewerToneVisible && toneDirty || viewerToneSaving || viewerEditSaving)) return undefined;
     const unblock = getNavigation().block((next) => {
@@ -3276,61 +3255,6 @@ function ProjectDetailInner({
     return () => {unblock();window.removeEventListener('beforeunload', beforeUnload);};
   }, [viewerVisible, viewerEditDirty, viewerToneVisible, toneDirty, viewerToneSaving, viewerEditSaving, route.url]);
 
-
-  const applyPhotoMetadata = React.useCallback((photoId, data) => {
-    const tags = readPhotoTags(data.tags);
-    const description = data.description ?? '';
-    rememberPhotoMetadata([{ ...data, id: photoId }]);
-    setPhotoMetas(previous => previous.map(item => getPhotoRecordId(item) === photoId
-      ? { ...item, tags, description, descriptionSource: data.descriptionSource, tagsSource: data.tagsSource } : item));
-  }, [rememberPhotoMetadata]);
-  const persistViewerMetadata = async payload => {
-    if (viewerEditRequest.current) return;
-    if (!canEditItem(currentViewerMeta)) return Toast.warning('没有修改这张照片或视频的权限');
-    if (!currentViewerPhotoId) return Toast.warning('无法获取照片 ID');
-    const picking = typeof payload.recommend === 'boolean';
-    const controller = new AbortController();
-    viewerEditRequest.current = controller;
-    const timeout = setTimeout(() => controller.abort(), 20000);
-    setViewerEditSaving(true);
-    setViewerEditError('');
-    try {
-      const data = await updatePhoto(currentViewerPhotoId, payload, { signal: controller.signal });
-      if (viewerEditRequest.current !== controller) return;
-      applyPhotoMetadata(currentViewerPhotoId, data);
-      editedSearch.current = albumSearchOptions;
-      if (picking) {
-        setDraftTags(current => current && withEditorPick(current, payload.recommend));
-        Toast.success(payload.recommend ? '已标为人工推荐' : '已取消人工推荐');
-      } else {
-        resetViewerPhotoEdit();
-        Toast.success('已保存信息');
-      }
-    } catch (error) {
-      if (viewerEditRequest.current !== controller) return;
-      const message = controller.signal.aborted ? '保存超时，请重试'
-        : error.status === 403 ? '没有修改这张照片或视频的权限' : error.message || '保存失败，请重试';
-      if (picking) Toast.error(message);
-      else setViewerEditError(message);
-    } finally {
-      clearTimeout(timeout);
-      if (viewerEditRequest.current === controller) {
-        viewerEditRequest.current = null;
-        setViewerEditSaving(false);
-      }
-    }
-  };
-
-  const saveViewerPhotoEdit = () => {
-    if (!viewerEditDirty) return;
-    const payload = {};
-    if (descriptionChanged) payload.description = viewerEditDescription;
-    if (tagsChanged) {
-      const qualityTags = readPhotoTags(currentViewerMeta?.tags).filter(tag => AI_QUALITY_TAGS.includes(tag));
-      payload.tags = [...new Set([...viewerDraftTags, ...qualityTags])];
-    }
-    return persistViewerMetadata(payload);
-  };
 
   // Revalidate membership on reopen; the server reuses grouping by data revision.
   const loadSimGroups = React.useCallback(async () => {
@@ -3642,7 +3566,6 @@ function ProjectDetailInner({
     }}, []);
   const viewerCredit = [photographerCredit(currentViewerMeta), getPhotoTimelineSectionLabel(currentViewerMeta, uploadTimelineSections)]
     .filter(Boolean).join(' · ');
-  const viewerRecommended = viewerSavedTags.includes('推荐');
   const galleryCaptionId = React.useId();
   const renderPhotoItem = React.useCallback((src, overallIndex) => {
     const readyKey = `${overallIndex}|${src}`;
@@ -5046,21 +4969,7 @@ function ProjectDetailInner({
                           onClick={(e) => e.stopPropagation()}>
                           
                           {editable ?
-                          <fieldset className="viewer-edit-panel" disabled={viewerEditSaving}>
-                              <label className="viewer-edit-label" htmlFor="viewer-description"><PhotoFieldLabel name="描述" source={meta.descriptionSource} /></label>
-                              <textarea id="viewer-description" className="viewer-edit-textarea" value={viewerEditDescription} onChange={(e) => setDraftDescription(e.target.value)} rows={4} placeholder="添加描述" />
-                              <label className="viewer-edit-label" htmlFor="viewer-tag-input"><PhotoFieldLabel name="标签" source={meta.tagsSource} /></label>
-                              <TagEditor id="viewer-tag-input" tags={viewerEditTags} onChange={setDraftTags}
-                                draft={viewerEditTagInput} onDraftChange={setViewerEditTagInput} disabled={viewerEditSaving} />
-                              {viewerEditDirty || viewerEditSaving || viewerEditError ?
-                            <div className="viewer-edit-actions">
-                                  <span role="status">{viewerEditSaving ? '保存中' : '未保存'}</span>
-                                  <Button size="small" onClick={resetViewerPhotoEdit} disabled={viewerEditSaving}>撤销</Button>
-                                  <Button size="small" theme="solid" type="primary" onClick={saveViewerPhotoEdit} loading={viewerEditSaving}>保存</Button>
-                                </div> :
-                            null}
-                              {viewerEditError ? <p className="viewer-edit-error" role="alert">{viewerEditError}</p> : null}
-                            </fieldset> :
+                          <PhotoMetadataEditor editor={photoEditor} photo={meta} /> :
                           null}
                           {currentViewerIsVideo ?
                           <div className="viewer-video-semantic">
@@ -5230,7 +5139,7 @@ function ProjectDetailInner({
                     <button type="button" className={`viewer-dock-btn${viewerRecommended ? ' is-active' : ''}`}
                       aria-label="人工推荐" aria-pressed={viewerRecommended} title={viewerRecommended ? '取消人工推荐' : '添加人工推荐'}
                       disabled={viewerEditSaving}
-                      onClick={event => { event.stopPropagation(); persistViewerMetadata({ recommend: !viewerRecommended }); }}>
+                      onClick={event => { event.stopPropagation(); photoEditor.setRecommended(!viewerRecommended); }}>
                       <IconStar filled={viewerRecommended} /><span>推荐</span>
                     </button>}
                   {GROUP_RESCUE_VISIBLE && !readOnly && !currentViewerIsVideo && canEditPhotos && isGroupPhotoMeta(photoMetas?.[viewerIndex]) ?
