@@ -1414,6 +1414,12 @@
   margin-bottom: 10px;
 }
 
+.aif-source { font-size: 13px; color: var(--glass-ink); line-height: 1.5; }
+.aif-source summary { width: fit-content; padding: 6px 3px; cursor: pointer; }
+.aif-source summary small { color: var(--glass-control-muted); }
+.aif-source p { margin: 0 0 6px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.aif-source a { display: inline-block; padding: 3px 0; color: inherit; text-decoration: underline; }
+
 .aif-slot { margin-bottom: 14px; }
 
 .aif-slot-head {

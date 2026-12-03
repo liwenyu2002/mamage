@@ -11,6 +11,7 @@ export function pickerPhoto(raw, album) {
   return { id: String(id), url, fullUrl: url, thumbUrl: thumbUrl || url, aiScore: raw.aiScore ?? null,
     ...(raw.selectionKey ? { selectionKey: raw.selectionKey } : {}),
     ...(typeof raw.altText === 'string' ? { altText: raw.altText } : {}),
+    descriptionSource: raw.descriptionSource || null,
     description: raw.description ?? raw.caption ?? '', title: raw.title || '',
     projectId: String(raw.projectId ?? album?.id ?? ''), projectTitle: raw.projectName || raw.projectTitle || album?.name || '' };
 }

@@ -4,6 +4,8 @@ import { searchPhotos } from '../services/photoQueryService';
 import { mapConcurrent } from '../../../server/lib/editor_shared/mapConcurrent.mjs';
 import { pickerPhoto } from './pickerPhoto';
 import PhotoChoice from './PhotoChoice';
+import PhotoAlbumLink from '../PhotoAlbumLink';
+import { PhotoFieldLabel } from '../PhotoFieldLabel';
 import { listLayoutPhotos } from './docModel';
 import { indexLayoutPhotos, selectSlotPhotos, slotPhotoSource } from './selectSlotPhotos.mjs';
 
@@ -67,11 +69,7 @@ function ImageFill({ onClose, slots, headers, doc, onApply }) {
     ...previous, rows: { ...previous.rows, [uid]: { ...previous.rows[uid], ...fields } },
   }));
   const failed = slots.filter(slot => results[slot.uid]?.failed);
-  const picks = slots.flatMap(({ uid }) => {
-    const row = results[uid];
-    const item = !row?.skipped && row?.items.find(photo => photo.id === row.selectedId);
-    return item ? [{ uid, item }] : [];
-  });
+  const picks = slots.map(({ uid }) => ({ uid, item: selectedPhoto(results[uid]) })).filter(pick => pick.item);
 
   return <Modal visible title="AI 配图" onCancel={onClose} footer={null} width={720}>
     <div className="aif-intro">默认避开稿中已用的照片，为各图位选择不同来源的候选。可手动复用或跳过。</div>
@@ -88,6 +86,10 @@ function ImageFill({ onClose, slots, headers, doc, onApply }) {
   </Modal>;
 }
 
+function selectedPhoto(row) {
+  return row && !row.skipped ? row.items.find(photo => photo.id === row.selectedId) : null;
+}
+
 function ImageSlot({ slot, row, usedSources, onChange }) {
   const [expanded, setExpanded] = React.useState(false);
   const representatives = new Map();
@@ -96,6 +98,7 @@ function ImageSlot({ slot, row, usedSources, onChange }) {
     if (!representatives.has(key) || photo.id === row.selectedId) representatives.set(key, photo);
   }
   const copies = row.items.length - representatives.size;
+  const selected = selectedPhoto(row);
   const items = expanded ? row.items : [...representatives.values()];
   return <div className="aif-slot">
     <div className="aif-slot-head">
@@ -110,6 +113,12 @@ function ImageSlot({ slot, row, usedSources, onChange }) {
           selected={!row.skipped && row.selectedId === photo.id} used={usedSources.has(slotPhotoSource(photo))}
           onPick={item => onChange(slot.uid, { selectedId: item.id, skipped: false })} />)}
       </div>
+      {selected && (selected.description || selected.projectId) && <details className="aif-source" key={selected.id}>
+        <summary><PhotoFieldLabel name={selected.description ? '核对图注' : '查看来源'} source={selected.description && selected.descriptionSource} /></summary>
+        {selected.description && <p>{selected.description}</p>}
+        {selected.projectId && <PhotoAlbumLink projectId={selected.projectId} photoId={selected.id} target="_blank"
+          rel="noopener noreferrer" title="在新标签页中打开来源相册">在相册中定位照片</PhotoAlbumLink>}
+      </details>}
       {copies > 0 && <button type="button" className="aif-copies" aria-expanded={expanded}
         onClick={() => setExpanded(!expanded)}>{expanded ? '收起同源副本' : `查看 ${copies} 张同源副本`}</button>}
       {!row.selectedId && !row.skipped && <div className="aif-none">这些照片或其副本已在稿中或其他图位使用，可点选复用。</div>}

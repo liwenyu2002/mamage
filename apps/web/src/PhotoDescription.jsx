@@ -1,4 +1,5 @@
 import React from 'react';
+import { SourceCaption } from './PhotoFieldLabel';
 import SearchMatchText from './SearchMatchText';
 import { IconChevronRight } from './ui/icons';
 import { Toast } from './ui';
@@ -58,17 +59,6 @@ function PersonObservations({ photoId, loadPeople }) {
       </div> : null}
     </details>
   );
-}
-
-const sourceLabels = new Map([['editor', '人工编辑'], ['ai', 'AI 生成']]);
-
-export function PhotoFieldLabel({ name, source }) {
-  const label = sourceLabels.get(source);
-  return <>{name}{label && <small> · {label}</small>}</>;
-}
-
-function SourceCaption({ name, source }) {
-  return sourceLabels.has(source) ? <div className="viewer-metadata-source"><PhotoFieldLabel name={name} source={source} /></div> : null;
 }
 
 function PhotoTextDetails({ label, text, copyLabel, matchTerm }) {

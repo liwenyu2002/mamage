@@ -35,7 +35,8 @@ import AlbumFormModal from './AlbumFormModal';
 import AlbumActionBar from './AlbumActionBar';
 import AlbumPhotoTransferDialog from './AlbumPhotoTransferDialog';
 import { prepareAlbumPhotoSelection } from './services/photoAlbumTransferService';
-import PhotoDescription, { PhotoFieldLabel } from './PhotoDescription';
+import PhotoDescription from './PhotoDescription';
+import { PhotoFieldLabel } from './PhotoFieldLabel';
 import SearchFeedback, { SearchScopeHeading, SearchCriteria, SearchEmpty, SearchFailure, SearchMatchEvidence, SearchSkeleton } from './SearchFeedback';
 import {
 

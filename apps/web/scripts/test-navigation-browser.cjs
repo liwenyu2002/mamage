@@ -1747,7 +1747,7 @@ async function main() {
         const ids = q === '采访 推荐' ? [45,2,3] : [5,45,6,1,41,2];
         return route.fulfill({ json: { list: [{ id: 89, url: '/clip.mov', thumbUrl:'/clip.jpg' },
           ...ids.map(id => ({ id, selectionKey: 'source-' + ({41:1,45:5}[id] || id),
-            url: id === 5 ? '/api/image/uploads/campus.jpg?ma=refreshed' : '/qa-' + id + '.jpg', title: '活动照片 ' + id, ...(id === 2 ? {description:longCaption} : {}) }))] } });
+            url: id === 5 ? '/api/image/uploads/campus.jpg?ma=refreshed' : '/qa-' + id + '.jpg', title: '活动照片 ' + id, projectId:1, ...(id === 2 ? {description:longCaption, descriptionSource:'editor'} : {}) }))] } });
       });
       await page.goto(base + '/function/wechat-composer');
       await page.getByTitle('打开「采访配图」').click();
@@ -1774,7 +1774,21 @@ async function main() {
       assert.equal(await slots.nth(0).getByRole('button', { name: '活动照片 1' }).getAttribute('aria-pressed'), 'true');
       assert.equal(await slots.nth(1).getByRole('button', { name: /^活动照片 2/ }).getAttribute('aria-pressed'), 'true');
       assert.equal(await slots.nth(1).getByRole('button', { name: '活动照片 41', exact:true }).count(), 0);
-      await slots.nth(1).getByRole('button', { name: '跳过此图' }).click();
+      const secondSlot = slots.nth(1);
+      await secondSlot.getByText('核对图注', {exact:false}).first().click();
+      await secondSlot.getByText(longCaption, {exact:true}).last().waitFor();
+      assert.match(await secondSlot.locator('summary').innerText(), /人工编辑/);
+      await secondSlot.locator('.aif-source').screenshot({path:path.join(screenshotDir,'wechat-caption-source.png'),animations:'disabled'});
+      const locate = secondSlot.getByRole('link',{name:'在相册中定位照片'});
+      assert.equal(await locate.getAttribute('href'), '/?projectId=1&focusPhotoId=2');
+      const sample = {...photos[0], id:2, description:longCaption};
+      await page.context().route('**/api/projects/1?**', route => route.fulfill({json:{...album,images:[sample]}}));
+      const [source] = await Promise.all([page.context().waitForEvent('page'), locate.click()]);
+      try {
+        await source.locator('.detail-photo-item[data-photo-id="2"].is-photo-focused').waitFor();
+      } finally { await source.close(); }
+      assert.equal(await secondSlot.getByRole('button', {name:/^活动照片 2/}).getAttribute('aria-pressed'),'true');
+      await secondSlot.getByRole('button', { name: '跳过此图' }).click();
       await dialog.getByRole('button', { name: '重试 1 个图位' }).click();
       await slots.nth(2).getByRole('button', { name: /^活动照片 2/ }).waitFor();
       assert.equal(await slots.nth(1).getByRole('button', { name: '已跳过' }).getAttribute('aria-pressed'), 'true');
