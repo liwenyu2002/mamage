@@ -32,13 +32,11 @@ async function saveUpdatedTimeline(db, row, next) {
   return saved.affectedRows > 0;
 }
 
-async function copyVideoTimeline(conn, source, photoId) {
+async function copyVideoTimeline(conn, sourceId, photoId) {
   const [copied] = await conn.query(
     `INSERT INTO photo_video_semantics (photo_id, analysis_json)
-     SELECT ?, v.analysis_json FROM photo_video_semantics v JOIN photos p ON p.id = v.photo_id
-     WHERE v.photo_id = ? AND ${SAME_MEDIA_SQL}
-       AND ${VALID_TIMELINE_SQL}`,
-    [photoId, source.id, source.url, source.playback_url ?? null]
+     SELECT ?, v.analysis_json FROM photo_video_semantics v WHERE v.photo_id = ? AND ${VALID_TIMELINE_SQL}`,
+    [photoId, sourceId]
   );
   return copied.affectedRows > 0;
 }

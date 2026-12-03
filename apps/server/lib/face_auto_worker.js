@@ -102,11 +102,11 @@ function processNext() {
   }
 }
 
-function enqueueFaceAutoJob(job) {
+function enqueueFaceAutoJob(job, { connection } = {}) {
   const photoId = Number(job && job.photoId);
   if (!Number.isFinite(photoId) || photoId <= 0) return false;
   if (distributed()) return coordinator.enqueue('face', photoId, { photoId, uploaderId: job.uploaderId || null },
-    { priority: job.priority === 'low' ? 10 : 0 });
+    { connection, priority: job.priority === 'low' ? 10 : 0 });
   if (stopping) return false;
 
   if (initBullQueue() && bullQueue) {

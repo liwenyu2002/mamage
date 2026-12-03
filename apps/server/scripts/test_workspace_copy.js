@@ -8,6 +8,9 @@ process.env.ORGANIZATION_UNITS_ACTIVE = '1';
 
 const { pool } = require('../db');
 const storage = require('../lib/cos_storage');
+const { mock } = require('node:test');
+const similarity = mock.method(require('../lib/image_similarity_jobs'), 'enqueueLocalSimilarity', () => {});
+const faceJobs = mock.method(require('../lib/face_auto_worker'), 'enqueueFaceAutoJob', () => {});
 const worker = require('../lib/organization_copy_worker');
 const aiWorker = require('../lib/ai_tags_worker');
 
@@ -117,6 +120,26 @@ async function main() {
         await pool.query('UPDATE photos SET url = ? WHERE id = ?', ['/uploads/later-recording.MOV', entry.insertId]);
       }
     }
+    // Object storage is case-sensitive. The share points at the original, while the gallery now has another picture.
+    const [changed] = await pool.query(`INSERT INTO photos
+      (uuid, project_id, organization_id, unit_id, url, ai_status, photographer_id)
+      VALUES (UUID(), ?, ?, ?, ?, 'done', ?)`, [ids.sourceProject, ids.org, ids.sourceUnit, '/uploads/Portrait.jpg', ids.owner]);
+    const [[portrait]] = await pool.query('SELECT * FROM photos WHERE id=?', [changed.insertId]);
+    await pool.query('INSERT INTO internal_share_items (share_id, photo_id, snapshot_json) VALUES (?, ?, ?)',
+      [ids.share, portrait.id, JSON.stringify(portrait)]);
+    await pool.query("UPDATE photos SET url='/uploads/portrait.jpg' WHERE id=?", [portrait.id]);
+    await pool.query("INSERT INTO ai_image_embeddings(photo_id,model_name,embedding) VALUES(?, 'resnet50', JSON_ARRAY(9, 2))", [portrait.id]);
+    const [person] = await pool.query("INSERT INTO face_persons (organization_id,person_no,name) VALUES (?,1,'测试人物')", [ids.org]);
+    ids.person = person.insertId;
+    const [event] = await pool.query("INSERT INTO face_feedback_events (organization_id,action,details) VALUES (?, 'confirm', JSON_OBJECT())", [ids.org]);
+    ids.event = event.insertId;
+    for (const photoId of [ids.sourcePhoto, portrait.id]) {
+      const [face] = await pool.query(`INSERT INTO photo_faces (photo_id,project_id,organization_id,person_id,face_no,
+        bbox_x,bbox_y,bbox_w,bbox_h,bbox_unit,model_name,status) VALUES (?,?,?,?,1,.1,.1,.2,.2,'ratio','fixture','confirmed')`,
+        [photoId, ids.sourceProject, ids.org, ids.person]);
+      await pool.query(`INSERT INTO face_identity_feedback (organization_id,person_id,face_id,photo_id,sample_kind,bbox,model_name,event_id)
+        VALUES (?,?,?,?,'explicit',JSON_OBJECT(),'fixture',?)`, [ids.org, ids.person, face.insertId, photoId, ids.event]);
+    }
     await pool.query('UPDATE photos SET title = ? WHERE id = ?', ['Changed later', ids.sourcePhoto]);
     await pool.query('UPDATE projects SET name = ? WHERE id = ?', ['Changed album', ids.sourceProject]);
     const [job] = await pool.query(
@@ -136,14 +159,14 @@ async function main() {
     assert.equal(row.status, 'ready', row.error_code || 'copy job timed out');
     const result = typeof row.result_json === 'string' ? JSON.parse(row.result_json) : row.result_json;
     ids.copiedProject = result.projectId;
-    assert.equal(result.photoIds.length, 2 + variants.length);
+    assert.equal(result.photoIds.length, 3 + variants.length);
     const [[copiedVideo]] = await pool.query('SELECT id, type, ai_status, ai_started_at, url FROM photos WHERE id=?', [result.photoIds[1]]);
     assert.equal(copiedVideo.type, 'video');
     assert.equal(copiedVideo.ai_status, 'pending');
     assert.equal(copiedVideo.ai_started_at, null);
     const [videoCopies] = await pool.query(`SELECT p.id, p.ai_status, p.ai_finished_at, p.description, p.description_source, v.analysis_json
       FROM photos p LEFT JOIN photo_video_semantics v ON v.photo_id = p.id WHERE p.id IN (?) ORDER BY p.id`,
-      [result.photoIds.slice(2)]);
+      [result.photoIds.slice(2, -1)]);
     assert.equal(videoCopies[0].ai_status, 'done');
     assert.deepEqual(JSON.parse(videoCopies[0].analysis_json), timeline);
     assert.ok(videoCopies[0].ai_finished_at);
@@ -154,8 +177,21 @@ async function main() {
     const pendingIds = [copiedVideo.id, ...videoCopies.slice(1).map(copy => copy.id)];
     assert.deepEqual(semanticJobs, pendingIds.map(id => ({ id, isVideo: true, priority: 'low' })));
     assert.ok(copiedKeys.some(item => '/' + item.destination === copiedVideo.url));
+    const changedCopy = result.photoIds.at(-1);
+    const [[copiedPortrait]] = await pool.query('SELECT id, url, ai_status FROM photos WHERE id=?', [changedCopy]);
+    assert.ok(copiedKeys.some(item => item.source === 'uploads/Portrait.jpg' && '/' + item.destination === copiedPortrait.url));
+    const [identities] = await pool.query(`SELECT f.photo_id,f.person_id,r.sample_kind FROM photo_faces f
+      LEFT JOIN face_identity_feedback r ON r.face_id=f.id WHERE f.photo_id IN (?) ORDER BY f.photo_id`, [[result.photoIds[0], changedCopy]]);
+    assert.deepEqual(identities, [{ photo_id: result.photoIds[0], person_id: ids.person, sample_kind: 'inherited' }],
+      'Only the unchanged picture can inherit a reviewed face');
+    const [wrongEmbeddings] = await pool.query('SELECT id FROM ai_image_embeddings WHERE photo_id=?', [changedCopy]);
+    assert.deepEqual(wrongEmbeddings, []);
+    assert.equal(copiedPortrait.ai_status, 'done');
+    assert.deepEqual(similarity.mock.calls.map(call => call.arguments[0]), [{ insertedId: changedCopy, thumbRel: copiedPortrait.url }]);
+    assert.deepEqual(faceJobs.mock.calls.map(call => call.arguments[0]), [{ photoId: changedCopy, uploaderId: ids.owner, priority: 'low' }]);
     // The cluster queue must register the destination in the same transaction as its media.
     aiWorker.enqueue = enqueue;
+    faceJobs.mock.restore();
     const runtime = process.env.MAMAGE_DISTRIBUTED_RUNTIME;
     const conn = await pool.getConnection();
     try {
@@ -164,6 +200,14 @@ async function main() {
       await require('../lib/photo_copy_metadata').copyPhotoAnalysis(conn, [{
         source: { id: ids.sourceVideo, type: 'normal', url: '/uploads/archive.MOV', ai_status: 'running' }, photoId: copiedVideo.id, media: copiedVideo,
       }], ids.copiedProject, ids.org);
+      await require('../lib/photo_copy_metadata').copyPhotoAnalysis(conn, [{
+        source: portrait, photoId: changedCopy, media: copiedPortrait,
+      }], ids.copiedProject, ids.org);
+      const [portraitTasks] = await conn.query('SELECT kind, priority, payload FROM runtime_tasks WHERE dedupe_key=? ORDER BY kind', [String(changedCopy)]);
+      assert.deepEqual(portraitTasks, [
+        { kind: 'face', priority: 10, payload: { photoId: changedCopy, uploaderId: ids.owner } },
+        { kind: 'image-similarity', priority: 0, payload: { insertedId: changedCopy, thumbRel: copiedPortrait.url } },
+      ]);
       const [tasks] = await conn.query('SELECT kind, priority, payload FROM runtime_tasks WHERE dedupe_key=?', [String(copiedVideo.id)]);
       assert.deepEqual(tasks, [{ kind: 'semantic', priority: 100, payload: semanticJobs[0] }]);
     } finally {
@@ -172,7 +216,7 @@ async function main() {
       if (runtime === undefined) delete process.env.MAMAGE_DISTRIBUTED_RUNTIME;
       else process.env.MAMAGE_DISTRIBUTED_RUNTIME = runtime;
     }
-    const [remaining] = await pool.query('SELECT id FROM runtime_tasks WHERE dedupe_key=?', [String(copiedVideo.id)]);
+    const [remaining] = await pool.query('SELECT id FROM runtime_tasks WHERE dedupe_key IN (?)', [[String(changedCopy), String(copiedVideo.id)]]);
     assert.deepEqual(remaining, [], 'Rolling back the copy also rolls back its work');
     const [photos] = await pool.query(
       `SELECT *, DATE_FORMAT(ai_started_at, '%Y-%m-%d %H:%i:%s') AS started,
@@ -205,8 +249,8 @@ async function main() {
     assert.equal(meta.shareLineage[1].albumName, 'Original album');
     assert.equal(meta.shareLineage[1].shareId, ids.share);
     assert.notEqual(photos[0].url, `/uploads/units/${ids.sourceUnit}/original.jpg`);
-    assert.equal(copiedKeys.length, 6 + variants.length);
-    assert.equal(copyAttempts, 7 + variants.length);
+    assert.equal(copiedKeys.length, 7 + variants.length);
+    assert.equal(copyAttempts, 8 + variants.length);
     const render = getBakedEdit(photos[0]);
     assert.ok(render);
     assert.equal(photos[0].adjustments.exposure, 12);
@@ -232,6 +276,8 @@ async function main() {
     if (ids.targetUnit) await pool.query('DELETE FROM organization_units WHERE id = ?', [ids.targetUnit]);
     if (ids.owner) await pool.query('DELETE FROM users WHERE id = ?', [ids.owner]);
     if (ids.recipient) await pool.query('DELETE FROM users WHERE id = ?', [ids.recipient]);
+    if (ids.event) await pool.query('DELETE FROM face_feedback_events WHERE id=?', [ids.event]);
+    if (ids.person) await pool.query('DELETE FROM face_persons WHERE id=?', [ids.person]);
     if (ids.org) await pool.query('DELETE FROM organizations WHERE id = ?', [ids.org]);
     await pool.end();
   }

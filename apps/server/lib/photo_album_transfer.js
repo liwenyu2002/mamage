@@ -7,7 +7,7 @@ const { getBakedEdit } = require('./photo_tone/artifacts.cjs');
 const { workspacePolicy } = require('./access_policy');
 const { json } = require('./album_desktop');
 const { parseProjectPhotoIds, updateProjectPhotoIds } = require('./queries/photos');
-const { copiedAdjustments, planCopiedRender, copyPhotoAnalysis, startLegacyAnalysis } = require('./photo_copy_metadata');
+const { MEDIA_FIELDS, sameMediaFiles, copiedAdjustments, planCopiedRender, copyPhotoAnalysis, startLegacyAnalysis } = require('./photo_copy_metadata');
 const { captureTransferObservations, restoreTransferObservations } = require('./photo_person_observations');
 const dao = require('./queries/photo_album_transfer');
 const { parseRecordId } = require('./record_id');
@@ -15,7 +15,6 @@ const { WorkspaceAccessError, resolveWorkspace, projectListScope, requirePhotosA
   assertPhotoDeleteOwnership, assertNoActiveCopySource } = require('./workspace_access');
 
 const MAX_PHOTOS = 100;
-const MEDIA_FIELDS = ['url', 'thumb_url', 'public_download_url', 'playback_url'];
 const PHOTO_TYPES = new Set(['normal', 'cover', 'photo', 'image']);
 const denied = (code, status) => new WorkspaceAccessError(code, status);
 
@@ -127,7 +126,7 @@ function transferAttribution(photo, target, mode) {
 
 function snapshotStillCurrent(before, after) {
   return before.id === after.id && before.project_id === after.project_id && before.unit_id === after.unit_id
-    && before.type === after.type && MEDIA_FIELDS.every(field => before[field] === after[field])
+    && before.type === after.type && sameMediaFiles(before, after)
     && JSON.stringify(before.adjustments ?? null) === JSON.stringify(after.adjustments ?? null);
 }
 
@@ -234,7 +233,7 @@ async function performTransfer(req, { ids, targetId, mode }, { target, workspace
       } else {
         legacyJobs = await copyPhotoAnalysis(conn, rows.map(source => ({
           source, photoId: transferred.get(source.id), media: mediaById.get(source.id),
-        })), targetId, workspace.orgId);
+        })), targetId, workspace.orgId, rows);
       }
       for (const album of albums) {
         const previous = parseProjectPhotoIds(album.photo_ids);

@@ -3,10 +3,9 @@ const path = require('path');
 const { pool } = require('../db');
 const cosStorage = require('./cos_storage');
 const { getBakedEdit } = require('./photo_tone/artifacts.cjs');
-const { copiedAdjustments, planCopiedRender, copiedAiStatus, copyPhotoAnalysis, startLegacyAnalysis } = require('./photo_copy_metadata');
+const { MEDIA_FIELDS, copiedAdjustments, planCopiedRender, copiedAiStatus, copyPhotoAnalysis, startLegacyAnalysis } = require('./photo_copy_metadata');
 const { saveCopiedEdits, useCurrentPermissionReads } = require('./queries/photo_album_transfer');
 
-const MEDIA_FIELDS = ['url', 'thumb_url', 'public_download_url', 'playback_url'];
 let pumping = false;
 let stopping = false;
 let started = false;
