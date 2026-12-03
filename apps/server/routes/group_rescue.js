@@ -1,5 +1,6 @@
 const router = require('express').Router();
 const { pool } = require('../db');
+const { readPhotoMediaInOrganization } = require('../lib/queries/photos');
 const { requirePermission } = require('../lib/permissions');
 const { parseRecordId } = require('../lib/record_id');
 const { resolveWorkspace, requirePhotoAccess, requirePhotosAccess, WorkspaceAccessError, sendWorkspaceError } = require('../lib/workspace_access');
@@ -52,13 +53,6 @@ router.post('/', requirePermission('photos.edit'), requirePermission('photos.vie
   return res.json({ ok: true, jobId });
 }));
 
-async function readPhoto(id, orgId) {
-  const [[photo]] = await pool.query(
-    'SELECT id, title, url, thumb_url FROM photos WHERE id = ? AND organization_id <=> ? LIMIT 1', [id, orgId]
-  );
-  return photo;
-}
-
 function photoPreview(photo, userId, url = photo.url || photo.thumb_url) {
   return {
     photoId: photo.id,
@@ -73,7 +67,7 @@ async function sourcePreview(req, source, workspace, mediaIdentity) {
     if (error instanceof WorkspaceAccessError && [403, 404].includes(error.status)) return null;
     throw error;
   }
-  const photo = await readPhoto(source.photoId, workspace.orgId);
+  const photo = await readPhotoMediaInOrganization(pool, source.photoId, workspace.orgId);
   if (!photo) return null;
   const url = [photo.url, photo.thumb_url].find(path => path && mediaIdentity(path) === source.mediaKey);
   return url ? { ...photoPreview(photo, workspace.userId, url), thumbnailOnly: url !== photo.url } : null;
@@ -85,7 +79,7 @@ router.get('/results/:resultPhotoId', requirePermission('photos.edit'), requireP
   const workspace = await resolveWorkspace(req);
   // The result inherits the base photographer, so its creator may have read access only.
   await requirePhotoAccess(req, resultPhotoId, 'read');
-  const photo = await readPhoto(resultPhotoId, workspace.orgId);
+  const photo = await readPhotoMediaInOrganization(pool, resultPhotoId, workspace.orgId);
   const { getResultReceipt, mediaIdentity } = require('../lib/group_rescue');
   const receipt = photo && await getResultReceipt(photo);
   if (!receipt) return res.status(404).json({ error: 'GROUP_RESCUE_RESULT_NOT_FOUND' });

@@ -3,7 +3,7 @@
 > 根据 app.js 的挂载及其引用的路由注册函数生成；不猜测文件名对应的路径。
 > 仅列出显式 HTTP 方法注册和可静态识别的鉴权。未标出守卫不代表匿名可访问；路由内部、动态中间件及对象权限靠行为测试验证。
 
-共 245 条显式路由。
+共 246 条显式路由。
 
 | 方法 | 路径 | 可识别的守卫 | 源文件 |
 | --- | --- | --- | --- |
@@ -111,8 +111,9 @@
 | POST | `/api/photos/assign-section` | 权限 photos.edit | `apps/server/routes/photos.js` |
 | POST | `/api/photos/delete` | 权限 photos.delete | `apps/server/routes/photos.js` |
 | GET | `/api/photos/direct-status` | 权限 photos.view | `apps/server/routes/photos.js` |
-| POST | `/api/photos/group-rescue` | 权限 photos.edit | `apps/server/routes/photos.js` |
-| GET | `/api/photos/group-rescue/:jobId` | 权限 photos.edit | `apps/server/routes/photos.js` |
+| POST | `/api/photos/group-rescue` | 权限 photos.edit、权限 photos.view | `apps/server/routes/group_rescue.js` |
+| GET | `/api/photos/group-rescue/:jobId` | 权限 photos.edit、权限 photos.view | `apps/server/routes/group_rescue.js` |
+| GET | `/api/photos/group-rescue/results/:resultPhotoId` | 权限 photos.edit、权限 photos.view | `apps/server/routes/group_rescue.js` |
 | GET | `/api/photos/scenery/random` | 权限 photos.view | `apps/server/routes/photos.js` |
 | GET | `/api/photos/search` | 未由静态检查确认 | `apps/server/routes/photos.js` |
 | POST | `/api/photos/video-downloads/manifest` | 权限 photos.view | `apps/server/routes/photos.js` |

@@ -61,7 +61,15 @@ async function updateProjectPhotoIds(conn, projectId, photoIds) {
   await conn.query('UPDATE projects SET photo_ids = ? WHERE id = ?', [payload, projectId]);
 }
 
+async function readPhotoMediaInOrganization(db, id, orgId) {
+  const [[photo]] = await db.query(
+    'SELECT id, title, url, thumb_url FROM photos WHERE id = ? AND organization_id <=> ? LIMIT 1', [id, orgId]
+  );
+  return photo;
+}
+
 module.exports = {
+  readPhotoMediaInOrganization,
   VIDEO_MEDIA_SQL, mediaTypeWhere, findScopedPhotoSource,
   deletePhotosByIds,
   lockProjectPhotoIds,
