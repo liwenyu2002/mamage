@@ -66,6 +66,7 @@
     max-width: none;
     bottom: max(6px, env(safe-area-inset-bottom));
     display: grid;
+    grid-template-columns: minmax(0, 1fr);
     justify-content: stretch;
     padding: 2px 6px 5px;
   }
@@ -85,6 +86,8 @@
 }
 
 @media (max-width: 420px) {
+  .album-batch-summary { padding-inline: 0; }
+  .album-batch-summary button { padding-inline: 4px; }
   .album-batch-actions[data-dense='true'] > button {
     flex-direction: column;
     gap: 2px;

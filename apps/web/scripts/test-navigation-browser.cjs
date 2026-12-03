@@ -1003,10 +1003,12 @@ async function main() {
       await page.keyboard.press('Escape');
       await move.waitFor({state:'hidden'});
       await page.screenshot({path:path.join(output,'selection-timeline-320.png'),animations:'disabled'});
-      assert.ok(await selection.locator('button').evaluateAll(buttons => buttons.every(el => {
+      const outside = await selection.locator('button').evaluateAll(buttons => buttons.flatMap(el => {
         const r = el.getBoundingClientRect();
-        return r.width >= 44 && r.height >= 44 && r.x >= 0 && r.right <= innerWidth;
-      })));
+        return r.width >= 44 && r.height >= 44 && r.x >= 0 && r.right <= innerWidth ? []
+          : [{ label: el.getAttribute('aria-label') || el.textContent, x: r.x, right: r.right, w: r.width, h: r.height }];
+      }));
+      assert.deepEqual(outside, [], 'The 320px selection bar keeps every action in reach');
       await page.setViewportSize({width:1100,height:800});
       await page.evaluate(() => localStorage.setItem('mamage-ui-zoom','2'));
       await page.reload();
