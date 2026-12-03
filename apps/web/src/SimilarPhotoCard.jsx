@@ -1,10 +1,14 @@
 import React from 'react';
+import { buildPhotoFocusUrl } from './utils/photoFocus';
 import { IconTrash } from './ui/icons';
 import { getPhotoAiScore, getPhotoAiLabel, getPhotoAiQuality, getAISelectionLabel, getAISelectionColor, formatAiQualityTooltip } from './utils/photoQuality';
+import './SimilarPhotoCard.css';
 
-export default function SimilarPhotoCard({ id, photo, albumUrl, best, tied, selectable, selecting, selected, deleting, onToggle, onDelete, onOpen }) {
+export default function SimilarPhotoCard({ id, photo, projectId, demo, best, tied, selectable, selecting, selected, deleting, onToggle, onDelete, onOpen }) {
   const name = photo?.title || photo?.originalFilename || photo?.name || `#${id}`;
   const thumb = photo?.thumbUrl || photo?.thumbSrc || photo?.url || photo?.originalSrc;
+  const sourceAlbum = photo?.projectId ?? photo?.project_id ?? projectId;
+  const href = photo && buildPhotoFocusUrl(sourceAlbum, id, { demo });
   const score = getPhotoAiScore(photo);
   const tier = getPhotoAiLabel(photo);
   const quality = getPhotoAiQuality(photo);
@@ -19,9 +23,9 @@ export default function SimilarPhotoCard({ id, photo, albumUrl, best, tied, sele
   return <div className={`similarity-thumb${selected ? ' is-selected' : ''}`}>
     {selecting && selectable
       ? <button type="button" className="similarity-photo-open" aria-label={`选择照片 ${name}`} aria-pressed={selected} onClick={toggle}>{image}</button>
-      : photo && albumUrl
-        ? <a href={albumUrl} target="_blank" rel="noopener noreferrer" className="similarity-photo-open" aria-label={`打开照片 ${name}`}
-          onClick={event => onOpen(event, thumb)}>{image}</a>
+      : href
+        ? <a href={href} target="_blank" rel="noopener noreferrer" className="similarity-photo-open" aria-label={`打开照片 ${name}`}
+          onClick={String(sourceAlbum) === String(projectId) ? event => onOpen(event, thumb) : undefined}>{image}</a>
         : image}
     {selectable && selecting && <label className="similarity-select-mark">
       <input type="checkbox" className="mamage-photo-check-input" checked={selected} onChange={toggle}
@@ -29,7 +33,11 @@ export default function SimilarPhotoCard({ id, photo, albumUrl, best, tied, sele
       <span className="mamage-photo-checkmark" aria-hidden="true" />
     </label>}
     <div className="similarity-thumb-foot">
-      <div className="similarity-thumb-title">{name}</div>
+      <div className="similarity-thumb-caption">
+        <div className="similarity-thumb-title">{name}</div>
+        {href && <a href={href} target="_blank" rel="noopener noreferrer" className="similarity-album-link"
+          aria-label={`打开原册并定位 ${name}`} title="在新标签页中打开来源相册">打开原册并定位</a>}
+      </div>
       {selectable && !selecting && <button type="button" className="similarity-thumb-delete" aria-label={`删除 ${name}`}
         disabled={deleting} onClick={() => onDelete(id, name)}><IconTrash /></button>}
     </div>

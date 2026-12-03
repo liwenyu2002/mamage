@@ -77,7 +77,7 @@ import { resolveAssetUrl, BASE_URL, request } from './services/request';
 import { hydrateSimilarityPhotos } from './services/similarityPhotos';
 import { findProjectPreviewIndex } from './utils/projectPreviewPhotos';
 import PhotoAlbumLink from './PhotoAlbumLink';
-import { buildPhotoFocusUrl, readPhotoFocusIntent, consumePhotoFocusIntent, focusPhotoCard } from './utils/photoFocus';
+import { readPhotoFocusIntent, consumePhotoFocusIntent, focusPhotoCard } from './utils/photoFocus';
 import { getDirectMediaUrl, downloadOriginalMedia, clearDirectMediaUrlCache } from './services/directStorage';
 import { getBatchVideoDownload } from './services/batchVideoDownload';
 import { PHOTO_DRAG_TYPE, hasDragType, isExternalFileDrag, readDraggedPhotos, writeDraggedPhotos } from './utils/photoDrag';
@@ -4376,7 +4376,7 @@ function ProjectDetailInner({
                     </div>
                     <div className="similarity-group-images">
                       {g.map(id => <SimilarPhotoCard key={id} id={id} photo={simPhotos[id]}
-                        albumUrl={buildPhotoFocusUrl(projectId, id, {demo:readOnly})}
+                        projectId={projectId} demo={readOnly}
                         best={topIds.has(String(id))} tied={topIds.size > 1}
                         selectable={canDeletePhotos && canDeleteItem(simPhotos[id])} selecting={simDeleteMode}
                         selected={Boolean(simSelectedMap[String(id)])} deleting={simDeleting}

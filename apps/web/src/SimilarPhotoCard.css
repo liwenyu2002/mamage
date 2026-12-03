@@ -1,0 +1,18 @@
+.similarity-thumb-caption {
+  flex: 1;
+  min-width: 0;
+}
+
+.similarity-album-link {
+  display: inline-flex;
+  align-items: center;
+  min-height: 28px;
+  color: inherit;
+  font-size: 12px;
+  text-decoration: underline;
+}
+
+.similarity-album-link:focus-visible {
+  outline: 3px solid var(--app-accent, #3871b5);
+  outline-offset: 2px;
+}
