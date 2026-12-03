@@ -303,14 +303,30 @@ const overlap = (a, b) => Math.max(0, Math.min(a.x + a.w, b.x + b.w) - Math.max(
           const recommend = page.getByRole('button', { name: '人工推荐', exact: true });
           await recommend.click();
           await page.getByRole('button', { name: '人工推荐', pressed: true }).waitFor();
+          const notices = page.locator('.mamage-toast-root');
+          const routine = notices.locator('[role="status"] .mamage-toast');
+          await routine.filter({hasText:'已标为人工推荐'}).waitFor();
+          assert.equal(await routine.count(), 1, 'Only the most recent progress or success message covers the photo');
           if (artifactDir) await page.screenshot({ path: path.join(artifactDir, 'manual-pick.png'), animations: 'disabled' });
           assert.deepEqual(edits.at(-1), { id: 11, recommend: true });
           assert.ok(photos[0].tags.includes('AI recommended') && photos[0].tags.includes('推荐'));
           await editor.fill('仍在修订的图注');
           await tagInput.fill('待保存的新标签');
           await tagInput.press('Enter');
+          rejectEdit = true;
+          const failure = notices.locator('[role="alert"] .mamage-toast');
+          for (let attempt = 0; attempt < 2; attempt++) {
+            const response = page.waitForResponse(r => r.request().method() === 'PATCH' && r.status() === 403);
+            await recommend.click();
+            await response;
+            await failure.filter({hasText:'没有修改这张照片或视频的权限'}).waitFor();
+          }
+          assert.equal(await failure.count(), 1, 'Repeated failures display the actionable message once');
+          rejectEdit = false;
           await recommend.click();
           await page.getByRole('button', { name: '人工推荐', pressed: false }).waitFor();
+          await routine.filter({hasText:'已取消人工推荐'}).waitFor();
+          assert.ok(await failure.isVisible(), 'A later status does not hide a recent error');
           assert.deepEqual(edits.at(-1), { id: 11, recommend: false });
           assert.equal(await editor.inputValue(), '仍在修订的图注');
           await page.getByRole('button', { name: '保存', exact: true }).click();

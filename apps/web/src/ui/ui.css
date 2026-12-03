@@ -480,10 +480,17 @@
   z-index: 20000;
   display: flex;
   flex-direction: column;
-  gap: 8px;
   transform: translateX(-50%);
   pointer-events: none;
 }
+
+.mamage-toast-root > div {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.mamage-toast-root > :not(:empty) + :not(:empty) { margin-top: 8px; }
 
 .mamage-toast {
   max-width: min(520px, calc(100vw - 28px));
@@ -994,6 +1001,7 @@
 @media (prefers-reduced-motion: reduce) {
   .mamage-photo-checkmark,
   .mamage-photo-checkmark::after { transition-duration: .01ms; }
+  .mamage-toast { transition: none; transform: none; }
   .mamage-button { transition-duration: .01ms; }
   .mamage-modal-mask:has(.mamage-motion-modal),
   .mamage-motion-modal .mamage-modal-content { animation-duration: .01ms; }

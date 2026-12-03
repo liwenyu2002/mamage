@@ -786,24 +786,23 @@ Modal.confirm = function confirm({ title = '确认操作', content, okText = '�
   root.render(<ConfirmModal />);
 };
 
-function ensureToastRoot() {
-  if (typeof document === 'undefined') return null;
-  let root = document.querySelector('.mamage-toast-root');
-  if (!root) {
-    root = document.createElement('div');
-    root.className = 'mamage-toast-root';
-    document.body.appendChild(root);
-  }
-  return root;
-}
-
 function showToast(type, message) {
-  const root = ensureToastRoot();
-  if (!root) return;
+  if (typeof document === 'undefined' || !message) return;
+  const urgent = type === 'error' || type === 'warning';
+  const channel = document.querySelector(`.mamage-toast-root [role="${urgent ? 'alert' : 'status'}"]`);
+  if (!channel) return;
   const item = document.createElement('div');
   item.className = `mamage-toast is-${type}`;
-  item.textContent = String(message || '');
-  root.appendChild(item);
+  item.textContent = String(message);
+  if (urgent) {
+    for (const previous of channel.children) {
+      if (previous.classList.contains(`is-${type}`) && previous.textContent === item.textContent) {
+        previous.remove();
+        break;
+      }
+    }
+    channel.append(item);
+  } else channel.replaceChildren(item);
   requestAnimationFrame(() => item.classList.add('is-visible'));
   setTimeout(() => {
     item.classList.remove('is-visible');
