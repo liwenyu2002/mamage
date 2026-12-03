@@ -144,7 +144,7 @@ test('durable semantic retries skip completed photos and persist intents while d
   });
   await handlers.get('semantic')({ id: 8 }, { attempt: 2 });
   assert.equal(queries.length, 1);
-  assert.match(queries[0], /^SELECT ai_status/);
+  assert.match(queries[0], /^SELECT .*ai_status FROM photos/);
   await worker.stop();
   assert.equal(await worker.enqueue({ id: 10 }), true);
   assert.deepEqual(persisted, [['semantic', 10]]);

@@ -11,7 +11,7 @@ async function runAnalysis(result, { missingColumn = false, media = {}, expectEm
     '../db': { buildInternalMediaUrl: value => `http://fixture.invalid${value}`, pool: { query: async (sql, params) => {
       queries.push({ sql, params });
       if (sql.startsWith('SELECT id,url')) return [[{ id:77, playback_url:null, url: '/original', thumb_url: '/thumb.jpg', type: 'normal', ...media }]];
-      if (staleMedia && sql.includes('AND BINARY url')) return [{affectedRows:0}];
+      if (staleMedia && sql.includes('AND BINARY url') && !sql.includes("SET ai_status = 'running'")) return [{affectedRows:0}];
       if (failWrite && sql.includes(failWrite)) throw Object.assign(Error('timed out saving analysis'), {code:'ER_LOCK_WAIT_TIMEOUT'});
       if (missingColumn && sql.includes('detailed_description')) {
         throw Object.assign(new Error("Unknown column 'detailed_description' in 'field list'"), { code: 'ER_BAD_FIELD_ERROR' });
@@ -90,8 +90,10 @@ test('a completed OCR pass can clear a stale transcription while an omitted or i
 
 test('missing migration reports failure instead of silently declaring a detailed caption saved', async () => {
   const queries = await runAnalysis({ description: '摘要。', detailedDescription: '详细描述。' }, {missingColumn:true});
-  assert.ok(queries.some(q => q.sql.includes('SET ai_status = ?') && q.params[0] === 'failed'));
-  assert.ok(!queries.some(q => q.sql.startsWith('UPDATE photos SET description')));
+  assert.ok(queries.some(q => q.sql.includes("SET ai_status = 'failed'")));
+  const metadataWrites = queries.filter(q => q.sql.includes('description_source'));
+  assert.equal(metadataWrites.length, 1, 'must not attempt a partial legacy write');
+  assert.match(metadataWrites[0].sql, /detailed_description = \?/);
   assert.ok(!queries.some(q => q.sql.includes("SET ai_status = 'done'")));
 });
 
@@ -107,7 +109,7 @@ test('durable semantic review failures propagate for retry instead of falsely ma
 
 test('disabled analysis skips the photo without overwriting any existing text or quality data', async () => {
   const queries = await runAnalysis({provider:'off', description:null, tags:[]});
-  assert.ok(queries.some(q => q.sql.includes('SET ai_status = ?') && q.params[0] === 'skipped'));
+  assert.ok(queries.some(q => q.sql.includes("SET ai_status = 'skipped'")));
   assert.ok(queries.every(q => !q.sql.includes('detailed_description')));
 });
 

@@ -20,7 +20,7 @@ let stopping = false;
 const retryTimers = new Set();
 
 async function readPhotoMedia(photoId) {
-  const [[row]] = await pool.query('SELECT id,url,thumb_url,type,playback_url FROM photos WHERE id=?', [photoId]);
+  const [[row]] = await pool.query('SELECT id,url,thumb_url,type,playback_url,ai_status FROM photos WHERE id=?', [photoId]);
   return row;
 }
 
@@ -31,58 +31,23 @@ function unchangedMedia(row) {
   };
 }
 
-async function updatePhotoAiStatus(photoId, status, options = {}) {
-  if (!photoId || !status) return;
-  const errorMessage = options.error ? String(options.error).slice(0, 255) : null;
+async function writeCurrentMedia(db, target, assignments, values = [], condition = '') {
+  const [updated] = await db.query(
+    `UPDATE photos SET ${assignments} WHERE ${target.sql}${condition}`, [...values, ...target.params]
+  );
+  if (!updated.affectedRows) throw taskError('AI_SOURCE_CHANGED', { stage: 'persist' });
+}
+
+async function recordAnalysisFailure(target, status, error) {
+  if (!target) return;
+  const assignments = status === 'pending'
+    ? "ai_status = 'pending', ai_error = ?, ai_started_at = NULL, ai_finished_at = NULL"
+    : "ai_status = 'failed', ai_error = ?, ai_finished_at = NOW()";
   try {
-    if (status === 'running') {
-      await pool.query(
-        `UPDATE photos
-         SET ai_status = 'running',
-             ai_error = NULL,
-             ai_started_at = COALESCE(ai_started_at, NOW()),
-             ai_finished_at = NULL
-         WHERE id = ?`,
-        [photoId]
-      );
-      return;
-    }
-    if (status === 'done') {
-      await pool.query(
-        `UPDATE photos
-         SET ai_status = 'done',
-             ai_error = NULL,
-             ai_finished_at = NOW()
-         WHERE id = ?`,
-        [photoId]
-      );
-      return;
-    }
-    if (status === 'pending') {
-      await pool.query(
-        `UPDATE photos
-         SET ai_status = 'pending',
-             ai_error = ?,
-             ai_started_at = NULL,
-             ai_finished_at = NULL
-         WHERE id = ?`,
-        [errorMessage, photoId]
-      );
-      return;
-    }
-    await pool.query(
-      `UPDATE photos
-       SET ai_status = ?,
-           ai_error = ?,
-           ai_finished_at = NOW()
-       WHERE id = ?`,
-      [status, errorMessage, photoId]
-    );
+    await pool.query(`UPDATE photos SET ${assignments} WHERE ${target.sql} AND ai_status = 'running'`,
+      [String(error?.message || error).slice(0, 255), ...target.params]);
   } catch (err) {
-    if (err && (err.code === 'ER_BAD_FIELD_ERROR' || String(err.message || '').includes('Unknown column'))) {
-      return;
-    }
-    console.warn('[ai_tags_worker] update ai status failed:', photoId, status, err && err.message ? err.message : err);
+    console.warn('[ai_tags_worker] failed to record analysis error:', err.message);
   }
 }
 
@@ -95,14 +60,13 @@ function isRetryableAiError(err) {
   return Number.isFinite(status) && status >= 500 && status < 600;
 }
 
-async function scheduleRetry(item, err) {
+async function scheduleRetry(item, target, err) {
   const currentAttempt = Math.max(0, Number(item && item.attempt) || 0);
   if (!item || !item.id || currentAttempt >= MAX_RETRIES || !(isRetryableAiError(err) || ['AI_SOURCE_CHANGED', 'ER_LOCK_WAIT_TIMEOUT', 'ER_LOCK_DEADLOCK'].includes(err?.code))) return false;
 
   const nextAttempt = currentAttempt + 1;
   const message = String((err && err.message) || err || 'temporary AI failure').slice(0, 180);
-  await updatePhotoAiStatus(item.id, 'pending', { error: `temporary failure; retry ${nextAttempt}/${MAX_RETRIES}: ${message}` });
-  if (distributed()) throw err;
+  await recordAnalysisFailure(target, 'pending', `temporary failure; retry ${nextAttempt}/${MAX_RETRIES}: ${message}`);
   const retryItem = { ...item, attempt: nextAttempt };
   if (stopping) return true;
   const timer = setTimeout(() => { retryTimers.delete(timer); enqueue(retryItem); }, RETRY_DELAY_MS);
@@ -140,7 +104,7 @@ async function persistVideoSemantic(conn, photoId, analysis) {
   }
 }
 
-async function processVideoSemantic(item, row) {
+async function processVideoSemantic(item, row, target) {
   const input = await resolveVideoAnalysisInput(row);
   const metadata = await probeVideo(input);
   if (!metadata || !metadata.duration) throw new Error('无法识别视频时长');
@@ -158,19 +122,10 @@ async function processVideoSemantic(item, row) {
   const tags = normalizeVideoSemanticTags(analysis);
   const caption = automaticDescriptionUpdate(description);
   const tagUpdate = automaticTagUpdate(tags.length ? JSON.stringify(tags) : null);
-  const target = unchangedMedia(row);
   await withTransaction(pool, async conn => {
-    const [updated] = await conn.query(
-      `UPDATE photos
-       SET ${caption.sql},
-           ${tagUpdate.sql},
-           ai_status = 'done',
-           ai_error = NULL,
-           ai_finished_at = NOW()
-       WHERE ${target.sql}`,
-      [...caption.params, ...tagUpdate.params, ...target.params]
-    );
-    if (!updated.affectedRows) throw taskError('AI_SOURCE_CHANGED', {stage:'persist'});
+    await writeCurrentMedia(conn, target,
+      `${caption.sql}, ${tagUpdate.sql}, ai_status = 'done', ai_error = NULL, ai_finished_at = NOW()`,
+      [...caption.params, ...tagUpdate.params]);
     await persistVideoSemantic(conn, item.id, analysis);
   });
   console.log('[ai_tags_worker] full-duration video semantic analysis completed', item.id, {
@@ -183,27 +138,24 @@ async function processVideoSemantic(item, row) {
 
 async function _processOne(item) {
   if (!item || !item.id) return;
-  if (distributed() && !item.force) {
-    const [rows] = await pool.query('SELECT ai_status FROM photos WHERE id = ?', [item.id]);
-    if (!rows.length || rows[0].ai_status === 'done') return;
-  }
-
+  let runningTarget;
   try {
-    await updatePhotoAiStatus(item.id, 'running');
-
-    // AI 选片 2.0：优先用原图做分析（缩略图上测锐度不可靠）。
-    // 视频单独走整段时间线语义理解，绝不能复用封面帧分析。
-    // 不依赖调用方传原图路径——自己查库，调用方只需给 id。
     const mediaRow = await readPhotoMedia(item.id);
-    if (!mediaRow) return;
+    const skipCompleted = item.attempt > 0 || (distributed() && !item.force);
+    if (!mediaRow || (skipCompleted && mediaRow.ai_status === 'done')) return;
+    const target = unchangedMedia(mediaRow);
+    await writeCurrentMedia(pool, target,
+      "ai_status = 'running', ai_error = NULL, ai_started_at = COALESCE(ai_started_at, NOW()), ai_finished_at = NULL",
+      [], skipCompleted ? " AND NOT (ai_status <=> 'done')" : '');
+    runningTarget = target;
     const queuedVideo = item.isVideo || getMediaKind(item) === 'video';
     if (getMediaKind(mediaRow) === 'video' || (queuedVideo && !isImageUrl(mediaRow.url || mediaRow.thumb_url))) {
-      await processVideoSemantic(item, mediaRow);
+      await processVideoSemantic(item, mediaRow, target);
       return;
     }
 
     if (getVisionProvider() === 'off') {
-      await updatePhotoAiStatus(item.id, 'skipped');
+      await writeCurrentMedia(pool, target, "ai_status = 'skipped', ai_error = NULL, ai_finished_at = NOW()");
       return;
     }
     const thumbRel = mediaRow.thumb_url || mediaRow.url || item.relPath;
@@ -211,12 +163,7 @@ async function _processOne(item) {
     const imageUrl = analysisRel ? buildInternalMediaUrl(analysisRel) : null;
     const thumbUrl = thumbRel ? buildInternalMediaUrl(thumbRel) : null;
 
-    if (!imageUrl) {
-      console.warn('[ai_tags_worker] no imageUrl for', item.id);
-      await updatePhotoAiStatus(item.id, 'failed', { error: 'image url missing' });
-      if (distributed()) throw taskError('IMAGE_SOURCE_MISSING', { stage: 'source' });
-      return;
-    }
+    if (!imageUrl) throw taskError('IMAGE_SOURCE_MISSING', { stage: 'source' });
 
     // 先做 HEAD 检查
     let head = null, headError;
@@ -231,7 +178,7 @@ async function _processOne(item) {
       if (distributed()) throw taskError(head?.statusCode === 200 ? 'IMAGE_SOURCE_INVALID' : 'IMAGE_SOURCE_UNAVAILABLE', {
         stage: 'source', cause: headError, ...(head ? { httpStatus: head.statusCode } : {}),
       });
-      await updatePhotoAiStatus(item.id, 'failed', { error: `image inaccessible ${head && head.statusCode ? head.statusCode : ''}`.trim() });
+      await recordAnalysisFailure(target, 'failed', `image inaccessible ${head?.statusCode || ''}`.trim());
       return;
     }
 
@@ -247,8 +194,8 @@ async function _processOne(item) {
       try {
         result = await analyze(thumbUrl || imageUrl);
       } catch (aiErr) {
-      console.error('[ai_tags_worker] analyze failed:', item.id, JSON.stringify(errorDetails(aiErr)));
-      throw aiErr;
+        console.error('[ai_tags_worker] analyze failed:', item.id, JSON.stringify(errorDetails(aiErr)));
+        throw aiErr;
       }
     }
 
@@ -266,23 +213,13 @@ async function _processOne(item) {
       throw taskError('AI_GENERATION_EMPTY', {stage:'generate', reason:'empty'});
     }
 
-    const target = unchangedMedia(mediaRow);
     try {
-      const [updated] = await pool.query(
-        `UPDATE photos
-         SET ${caption.sql},
-             detailed_description = ?,
-             ${tagUpdate.sql},
-             ai_score = COALESCE(?, ai_score),
-             ai_quality = COALESCE(?, ai_quality),
-             ${hasOcr ? 'ocr_text = ?,' : ''}
-             ai_status = 'done',
-             ai_error = NULL,
-             ai_finished_at = NOW()
-         WHERE ${target.sql}`,
-        [...caption.params, detailedDescription, ...tagUpdate.params, aiScore, aiQuality, ...(hasOcr ? [result.ocrText || null] : []), ...target.params]
-      );
-      if (!updated.affectedRows) throw taskError('AI_SOURCE_CHANGED', {stage:'persist'});
+      await writeCurrentMedia(pool, target,
+        `${caption.sql},
+         detailed_description = ?, ${tagUpdate.sql},
+         ai_score = COALESCE(?, ai_score), ai_quality = COALESCE(?, ai_quality),
+         ${hasOcr ? 'ocr_text = ?,' : ''} ai_status = 'done', ai_error = NULL, ai_finished_at = NOW()`,
+        [...caption.params, detailedDescription, ...tagUpdate.params, aiScore, aiQuality, ...(hasOcr ? [result.ocrText || null] : [])]);
       console.log('[ai_tags_worker] updated photo', item.id, aiScore !== null ? `score=${aiScore}` : '(no score)');
       if (process.env.PHOTO_PERSON_OBSERVATIONS_ENABLED === '1') {
         try { await require('./search_visual_worker').enqueuePhoto(item.id); }
@@ -294,38 +231,21 @@ async function _processOne(item) {
       // A missing new column must not silently discard the detailed result.
       if (dbErr?.code === 'ER_BAD_FIELD_ERROR' && /detailed_description|description_source|tags_source/i.test(String(dbErr.message))) throw dbErr;
       if (dbErr && (dbErr.code === 'ER_BAD_FIELD_ERROR' || String(dbErr.message || '').includes('Unknown column'))) {
-        try {
-          const [updated] = await pool.query(
-            `UPDATE photos SET ${caption.sql}, ${tagUpdate.sql}, ai_status = 'done', ai_error = NULL, ai_finished_at = NOW()
-             WHERE ${target.sql}`,
-            [...caption.params, ...tagUpdate.params, ...target.params]
-          );
-          if (!updated.affectedRows) throw taskError('AI_SOURCE_CHANGED', {stage:'persist'});
-          console.warn('[ai_tags_worker] updated photo', item.id, 'WITHOUT ai_score/ai_quality — run migration 20260711_001_ai_quality.sql');
-        } catch (fallbackErr) {
-          if (fallbackErr.code === 'AI_SOURCE_CHANGED') throw fallbackErr;
-          console.error('[ai_tags_worker] DB update failed for', item.id, fallbackErr && fallbackErr.message ? fallbackErr.message : fallbackErr);
-        }
-      } else {
-        await updatePhotoAiStatus(item.id, 'failed', { error: dbErr && dbErr.message ? dbErr.message : dbErr });
-        console.error('[ai_tags_worker] DB update failed for', item.id, dbErr && dbErr.message ? dbErr.message : dbErr);
-      }
+        await writeCurrentMedia(pool, target,
+          `${caption.sql}, ${tagUpdate.sql}, ai_status = 'done', ai_error = NULL, ai_finished_at = NOW()`,
+          [...caption.params, ...tagUpdate.params]);
+        console.warn('[ai_tags_worker] updated photo', item.id, 'WITHOUT ai_score/ai_quality — run migration 20260711_001_ai_quality.sql');
+      } else throw dbErr;
     }
   } catch (err) {
     if (distributed()) {
       const plan = planFailure(err, { kind: 'semantic', attempt: (Number(item.attempt) || 0) + 1, random: () => 0 });
-      await updatePhotoAiStatus(item.id, plan.status === 'queued' ? 'pending' : 'failed', {
-        error: `${plan.diagnostic.stage}:${plan.diagnostic.code}${plan.diagnostic.causeCode ? ':' + plan.diagnostic.causeCode : ''}`,
-      });
+      await recordAnalysisFailure(runningTarget, plan.status === 'queued' ? 'pending' : 'failed',
+        [plan.diagnostic.stage, plan.diagnostic.code, plan.diagnostic.causeCode].filter(Boolean).join(':'));
       throw err;
     }
-    try {
-      if (await scheduleRetry(item, err)) return;
-    } catch (retryErr) {
-      if (distributed()) throw retryErr;
-      console.error('[ai_tags_worker] schedule retry failed for', item.id, retryErr && retryErr.stack ? retryErr.stack : retryErr);
-    }
-    await updatePhotoAiStatus(item.id, 'failed', { error: err && err.message ? err.message : err });
+    if (await scheduleRetry(item, runningTarget, err)) return;
+    await recordAnalysisFailure(runningTarget, 'failed', err);
     console.error('[ai_tags_worker] analyze failed for', item.id, err && err.stack ? err.stack : err);
   }
 }
@@ -415,30 +335,5 @@ coordinator.register('photo-description', 'vision', async item => {
   const result = await analyzeDescriptions(buildInternalMediaUrl(source));
   const caption = automaticDescriptionUpdate(result.description);
   const target = unchangedMedia(row);
-  await pool.query(`UPDATE photos SET ${caption.sql},detailed_description=? WHERE ${target.sql}`,
-    [...caption.params, result.detailedDescription, ...target.params]);
+  await writeCurrentMedia(pool, target, `${caption.sql},detailed_description=?`, [...caption.params, result.detailedDescription]);
 });
-
-// 确保用于记录 AI 错误的表存在（若不存在则创建）
-// eslint-disable-next-line no-unused-vars -- 预留：AI 失败表初始化，供迁移脚本复用
-async function ensureAiErrorTable() {
-  // 表结构：id, photo_id, error_message, error_code, request_id, raw_response, created_at
-  const createSql = `
-    CREATE TABLE IF NOT EXISTS photo_ai_errors (
-      id BIGINT PRIMARY KEY AUTO_INCREMENT,
-      photo_id BIGINT NOT NULL,
-      error_message TEXT,
-      error_code VARCHAR(255),
-      request_id VARCHAR(255),
-      raw_response LONGTEXT,
-      created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-      INDEX (photo_id)
-    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
-  `;
-
-  try {
-    await pool.query(createSql);
-  } catch (e) {
-    console.error('[ai_tags_worker] ensureAiErrorTable failed', e && e.message ? e.message : e);
-  }
-}
