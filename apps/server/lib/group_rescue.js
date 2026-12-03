@@ -21,6 +21,7 @@ const cosStorage = require('./cos_storage');
 const { localUploadPath } = require('./photo_files');
 const { usableFaceSql } = require('./face_result_policy');
 const { callOllamaGenerate } = require('../ai_function/ai_for_tags/ai_for_tags');
+const { createSharedStore } = require('./shared_runtime_state');
 
 const MAX_REFS = 4; // 参考照片上限（加基底共 5）
 const MAX_PERSONS = 8; // 基底里最多处理的人数
@@ -36,15 +37,20 @@ const CROP_MARGIN = 0.45; // 拼板裁脸扩边
 const PASTE_MARGIN = 0.3; // 贴回扩边（羽化落在扩边内）
 const JOB_TTL_MS = 30 * 60 * 1000;
 
-const jobs = new Map(); // jobId → { status, step, error, resultPhotoId, createdAt, replacedCount }
+const jobs = new Map();
+// This receipt belongs to the generated photo, so it outlives the polling job.
+// Keep it out of photo attribution, which also controls College Window eligibility.
+const resultReceipts = createSharedStore('group-rescue-result', { enabled: true });
+
+class RescueInputError extends Error {}
 
 function newJobId() {
   return crypto.randomBytes(8).toString('hex');
 }
 
-function getJob(jobId) {
+function getJob(jobId, orgId, userId) {
   const job = jobs.get(String(jobId));
-  if (!job) return null;
+  if (!job || job.orgId !== orgId || job.userId !== userId) return null;
   return { status: job.status, step: job.step, error: job.error || null, resultPhotoId: job.resultPhotoId || null, replacedCount: job.replacedCount || 0 };
 }
 
@@ -162,7 +168,7 @@ async function pickBestCandidate(candidates) {
       if (m) parsed = { best: Number(m[1]) };
     }
     const best = Number(parsed && parsed.best);
-    if (Number.isFinite(best) && best >= 1 && best <= candidates.length) return best - 1;
+    if (Number.isInteger(best) && best >= 1 && best <= candidates.length) return best - 1;
     console.warn('[group_rescue] unparsable model verdict, keep base:', raw.slice(0, 200));
   } catch (e) {
     console.warn('[group_rescue] pickBestCandidate model call failed, keep base:', e && e.message ? e.message : e);
@@ -207,8 +213,10 @@ async function colorMatchPatch(patchBuffer, targetRegionBuffer) {
 async function loadPhotosWithFaces(ids, orgId) {
   if (!ids.length) return { photos: [], facesByPhoto: new Map() };
   const [photoRows] = await pool.query(
-    `SELECT id, project_id, timeline_section_id, url, thumb_url, title, ai_score, photographer_id, organization_id
-     FROM photos WHERE id IN (?) AND type <> 'video'` + (orgId === null ? ' AND organization_id IS NULL' : ' AND organization_id = ?'),
+    `SELECT p.id, p.project_id, p.timeline_section_id, p.url, p.thumb_url, p.ai_score, p.photographer_id, p.organization_id
+     FROM photos p LEFT JOIN projects pr ON pr.id = p.project_id
+     WHERE p.id IN (?) AND p.type <> 'video' AND COALESCE(pr.unit_id, p.unit_id) IS NULL` +
+     (orgId === null ? ' AND p.organization_id IS NULL' : ' AND p.organization_id = ?'),
     orgId === null ? [ids] : [ids, orgId]
   );
   const facesByPhoto = new Map();
@@ -264,8 +272,8 @@ async function gatherDbCandidates(baseFace, orgId, excludePhotoIds) {
       `SELECT f.photo_id, f.face_no, f.person_id, f.bbox_x, f.bbox_y, f.bbox_w, f.bbox_h,
               f.image_width, f.image_height, f.detection_score, f.quality_score,
               f.normalized_embedding, f.embedding, p.url, p.thumb_url
-       FROM photo_faces f JOIN photos p ON p.id = f.photo_id
-       WHERE f.person_id = ? AND ${usableFaceSql('f')} AND p.type <> 'video'` +
+       FROM photo_faces f JOIN photos p ON p.id = f.photo_id LEFT JOIN projects pr ON pr.id = p.project_id
+       WHERE f.person_id = ? AND ${usableFaceSql('f')} AND p.type <> 'video' AND COALESCE(pr.unit_id, p.unit_id) IS NULL` +
        (orgId === null ? ' AND p.organization_id IS NULL' : ' AND p.organization_id = ?'),
       orgId === null ? [baseFace.person_id] : [baseFace.person_id, orgId]
     );
@@ -275,8 +283,8 @@ async function gatherDbCandidates(baseFace, orgId, excludePhotoIds) {
       `SELECT f.photo_id, f.face_no, f.person_id, f.bbox_x, f.bbox_y, f.bbox_w, f.bbox_h,
               f.image_width, f.image_height, f.detection_score, f.quality_score,
               f.normalized_embedding, f.embedding, p.url, p.thumb_url
-       FROM photo_faces f JOIN photos p ON p.id = f.photo_id
-       WHERE ${usableFaceSql('f')} AND p.type <> 'video'` +
+       FROM photo_faces f JOIN photos p ON p.id = f.photo_id LEFT JOIN projects pr ON pr.id = p.project_id
+       WHERE ${usableFaceSql('f')} AND p.type <> 'video' AND COALESCE(pr.unit_id, p.unit_id) IS NULL` +
        (orgId === null ? ' AND p.organization_id IS NULL' : ' AND p.organization_id = ?'),
       orgId === null ? [] : [orgId]
     );
@@ -298,43 +306,70 @@ async function gatherDbCandidates(baseFace, orgId, excludePhotoIds) {
     .slice(0, DB_CAND_PER_PERSON);
 }
 
-async function storeResult(baseRow, buffer, thumbBuffer) {
+function mediaIdentity(url) {
+  return cosStorage.keyFromUrlOrPath(url) || url;
+}
+
+async function storeResult(baseRow, buffer, thumbBuffer, sources) {
   const now = new Date();
   const prefix = `uploads/${now.getFullYear()}/${String(now.getMonth() + 1).padStart(2, '0')}/${String(now.getDate()).padStart(2, '0')}`;
   const uuid = crypto.randomUUID();
   const originalKey = `${prefix}/${uuid}.jpg`;
   const thumbKey = cosStorage.imageThumbnailKey(originalKey);
+  const stagedKeys = [originalKey, thumbKey];
+  const localFiles = [];
 
   try {
-    await cosStorage.uploadBuffer(originalKey, buffer, { contentType: 'image/jpeg' });
-    await cosStorage.uploadBuffer(thumbKey, thumbBuffer, { contentType: 'image/jpeg' });
-  } catch (e) {
-    // 本地开发无 S3：落盘到 uploads 目录（与静态服务一致）
-    const origAbs = localUploadPath(originalKey);
-    const thumbAbs = localUploadPath(thumbKey);
-    await fs.promises.mkdir(path.dirname(thumbAbs), { recursive: true });
-    await fs.promises.writeFile(origAbs, buffer);
-    await fs.promises.writeFile(thumbAbs, thumbBuffer);
-    console.warn('[group_rescue] S3 unavailable, stored to local disk:', e && e.message ? e.message : e);
-  }
+    try {
+      await cosStorage.uploadBuffer(originalKey, buffer, { contentType: 'image/jpeg' });
+      await cosStorage.uploadBuffer(thumbKey, thumbBuffer, { contentType: 'image/jpeg' });
+    } catch (e) {
+      if (cosStorage.isConfigured()) throw e;
+      // 本地开发无 S3：落盘到 uploads 目录（与静态服务一致）
+      const origAbs = localUploadPath(originalKey);
+      const thumbAbs = localUploadPath(thumbKey);
+      localFiles.push(origAbs, thumbAbs);
+      await fs.promises.mkdir(path.dirname(thumbAbs), { recursive: true });
+      await fs.promises.writeFile(origAbs, buffer);
+      await fs.promises.writeFile(thumbAbs, thumbBuffer);
+      console.warn('[group_rescue] S3 unavailable, stored to local disk:', e.message);
+    }
 
-  // 复用上传链路的事务插入（项目归属校验、缺列降级）+ photo_ids 同步
-  const { createPhotoRecordWithRetry, appendPhotoIdToProjectBestEffort } = require('../routes/upload');
-  const insertedId = await createPhotoRecordWithRetry({
-    projectId: baseRow.project_id,
-    orgId: baseRow.organization_id,
-    timelineSectionId: baseRow.timeline_section_id,
-    relPath: `/${originalKey}`,
-    thumbRel: `/${thumbKey}`,
-    title: `合影救场·${baseRow.title || baseRow.id}`,
-    description: null,
-    tags: null,
-    aiStatus: 'pending',
-    type: 'normal',
-    photographerId: baseRow.photographer_id,
-  });
-  await appendPhotoIdToProjectBestEffort(baseRow.project_id, insertedId);
-  return insertedId;
+    const { registerStagedUpload, appendPhotoIdToProjectBestEffort } = require('../routes/upload');
+    const insertedId = await registerStagedUpload({
+      projectId: baseRow.project_id,
+      orgId: baseRow.organization_id,
+      timelineSectionId: baseRow.timeline_section_id,
+      relPath: `/${originalKey}`,
+      thumbRel: `/${thumbKey}`,
+      title: '合影救场',
+      description: null,
+      tags: null,
+      aiStatus: 'pending',
+      type: 'normal',
+      photographerId: baseRow.photographer_id,
+      beforeCommit: (connection, id) => resultReceipts.set(id, {
+        resultKey: originalKey,
+        ...sources,
+        expiresAt: Number.MAX_SAFE_INTEGER,
+      }, { connection }),
+    }, stagedKeys);
+    await appendPhotoIdToProjectBestEffort(baseRow.project_id, insertedId).catch(e => {
+      console.warn('[group_rescue] skip project photo_ids sync:', e.message);
+    });
+    return insertedId;
+  } catch (error) {
+    if (!error.photoCommitCandidateId) {
+      if (stagedKeys.length) await cosStorage.deleteObjects(stagedKeys).catch(() => {});
+      await Promise.allSettled(localFiles.map(file => fs.promises.unlink(file)));
+    }
+    throw error;
+  }
+}
+
+async function getResultReceipt(photo) {
+  const receipt = await resultReceipts.get(photo.id);
+  return receipt && receipt.resultKey === mediaIdentity(photo.url) ? receipt : null;
 }
 
 async function runJob(job, params, orgId) {
@@ -348,47 +383,43 @@ async function runJob(job, params, orgId) {
     if (!basePhotoId && Array.isArray(params.photoIds) && params.photoIds.length) {
       const legacy = await loadPhotosWithFaces(params.photoIds.map(Number), orgId);
       const withFaces = legacy.photos.filter((p) => (legacy.facesByPhoto.get(p.id) || []).length > 0);
-      if (!withFaces.length) throw new Error('这组照片还没有人脸数据（人脸分析可能未完成）');
+      if (!withFaces.length) throw new RescueInputError('这组照片还没有人脸数据（人脸分析可能未完成）');
       withFaces.sort((a, b) => (Number(b.ai_score) || -1) - (Number(a.ai_score) || -1));
       basePhotoId = withFaces[0].id;
       referencePhotoIds = legacy.photos.map((p) => p.id).filter((id) => id !== basePhotoId);
     }
-    if (!basePhotoId) throw new Error('缺少基底照片');
+    if (!basePhotoId) throw new RescueInputError('缺少基底照片');
     referencePhotoIds = referencePhotoIds.filter((id) => id !== basePhotoId).slice(0, MAX_REFS);
 
     const { photos, facesByPhoto } = await loadPhotosWithFaces([basePhotoId, ...referencePhotoIds], orgId);
     const base = photos.find((p) => p.id === basePhotoId);
-    if (!base) throw new Error('基底照片不存在或无权访问');
+    if (!base) throw new RescueInputError('基底照片不存在或无权访问');
     const baseFaces = (facesByPhoto.get(base.id) || [])
       .sort((a, b) => Number(b.bbox_w) * Number(b.bbox_h) - Number(a.bbox_w) * Number(a.bbox_h))
       .slice(0, MAX_PERSONS);
-    if (!baseFaces.length) throw new Error('基底照片还没有人脸数据（人脸分析可能未完成）');
+    if (!baseFaces.length) throw new RescueInputError('基底照片还没有人脸数据（人脸分析可能未完成）');
     const refs = photos.filter((p) => p.id !== base.id);
 
     step('判断参考照片类型');
     const burstSet = await burstRefIds(base.id, refs.map((r) => r.id));
 
     // 图片按需下载并缓存（人脸库候选可能来自很多照片）
-    const buffers = new Map();
-    const metas = new Map();
+    const images = new Map();
     const ensureImage = async (photoId, rel) => {
-      if (!buffers.has(photoId)) {
-        buffers.set(photoId, await fetchImageBuffer(rel));
-        metas.set(photoId, await sharp(buffers.get(photoId)).metadata());
+      if (!images.has(photoId)) {
+        const buf = await fetchImageBuffer(rel);
+        const meta = await sharp(buf).metadata();
+        images.set(photoId, { buf, meta, mediaKey: mediaIdentity(rel) });
       }
-      return { buf: buffers.get(photoId), meta: metas.get(photoId) };
+      return images.get(photoId);
     };
 
     step('下载基底原图');
-    await ensureImage(base.id, base.url || base.thumb_url);
-    const baseMeta = metas.get(base.id);
-    const baseW = baseMeta.width;
-    const baseH = baseMeta.height;
+    const baseImage = await ensureImage(base.id, base.url || base.thumb_url);
+    const { width: baseW, height: baseH } = baseImage.meta;
 
-    let composite = sharp(buffers.get(base.id));
     const overlays = [];
-    let replaced = 0;
-    let dbHits = 0;
+    const usedReferences = new Map();
 
     for (let i = 0; i < baseFaces.length; i += 1) {
       const bf = baseFaces[i];
@@ -421,8 +452,6 @@ async function runJob(job, params, orgId) {
         sim: f.sim,
         source: 'db',
       }));
-      if (dbCands.length) dbHits += 1;
-
       const pool_ = [...refCands.sort((a, b) => b.sim - a.sim), ...dbCands].slice(0, SHEET_CAND_CAP);
       if (!pool_.length) continue; // 没有任何替补 → 这个人保持原样
 
@@ -430,16 +459,18 @@ async function runJob(job, params, orgId) {
       const sheet = [{
         photoId: base.id,
         face: bf,
-        imageBuffer: buffers.get(base.id),
+        imageBuffer: baseImage.buf,
         cropRect: bboxToRect(bf, baseW, baseH, CROP_MARGIN),
         imgW: baseW,
         imgH: baseH,
       }];
       for (const c of pool_) {
         try {
-          const { buf, meta } = await ensureImage(c.photo.id, c.photo.url || c.photo.thumb_url);
+          const { buf, meta, mediaKey } = await ensureImage(c.photo.id, c.photo.url || c.photo.thumb_url);
           sheet.push({
             photoId: c.photo.id,
+            source: c.source,
+            mediaKey,
             face: c.face,
             imageBuffer: buf,
             cropRect: bboxToRect(c.face, meta.width, meta.height, CROP_MARGIN),
@@ -457,22 +488,32 @@ async function runJob(job, params, orgId) {
 
       step(`替换第 ${i + 1}/${baseFaces.length} 个人的人脸`);
       const chosen = sheet[bestIdx];
-      const targetRect = bboxToRect(bf, baseW, baseH, PASTE_MARGIN);
-      const sourceRect = bboxToRect(chosen.face, chosen.imgW, chosen.imgH, PASTE_MARGIN);
-      const rawPatch = await sharp(chosen.imageBuffer)
-        .extract(sourceRect)
-        .resize(targetRect.width, targetRect.height, { fit: 'fill' })
-        .toBuffer();
-      const targetRegion = await sharp(buffers.get(base.id)).extract(targetRect).toBuffer();
-      const matchedPatch = await colorMatchPatch(rawPatch, targetRegion);
-      const feathered = await sharp(matchedPatch)
-        .composite([{ input: featherMaskSvg(targetRect.width, targetRect.height), blend: 'dest-in' }])
-        .png()
-        .toBuffer();
-      overlays.push({ input: feathered, left: targetRect.left, top: targetRect.top });
-      replaced += 1;
+      try {
+        const targetRect = bboxToRect(bf, baseW, baseH, PASTE_MARGIN);
+        const sourceRect = bboxToRect(chosen.face, chosen.imgW, chosen.imgH, PASTE_MARGIN);
+        const rawPatch = await sharp(chosen.imageBuffer)
+          .extract(sourceRect)
+          .resize(targetRect.width, targetRect.height, { fit: 'fill' })
+          .toBuffer();
+        const targetRegion = await sharp(baseImage.buf).extract(targetRect).toBuffer();
+        const matchedPatch = await colorMatchPatch(rawPatch, targetRegion);
+        const feathered = await sharp(matchedPatch)
+          .composite([{ input: featherMaskSvg(targetRect.width, targetRect.height), blend: 'dest-in' }])
+          .png()
+          .toBuffer();
+        overlays.push({ input: feathered, left: targetRect.left, top: targetRect.top });
+      } catch (e) {
+        console.warn('[group_rescue] replacement failed, keep base:', e.message);
+        continue;
+      }
+      const used = usedReferences.get(chosen.photoId);
+      if (used) used.replacedCount += 1;
+      else usedReferences.set(chosen.photoId, {
+        photoId: chosen.photoId, source: chosen.source, mediaKey: chosen.mediaKey, replacedCount: 1,
+      });
     }
 
+    const replaced = overlays.length;
     if (!replaced) {
       job.status = 'done_noop';
       job.step = '基底照片里每个人已是最佳状态，或没有找到可用的替补脸';
@@ -481,11 +522,15 @@ async function runJob(job, params, orgId) {
     }
 
     step('合成输出');
-    const outBuffer = await composite.composite(overlays).jpeg({ quality: 92 }).toBuffer();
+    const outBuffer = await sharp(baseImage.buf).composite(overlays).jpeg({ quality: 92 }).toBuffer();
     const thumbBuffer = await sharp(outBuffer).resize(640).jpeg({ quality: 80 }).toBuffer();
 
     step('保存新照片');
-    const newId = await storeResult(base, outBuffer, thumbBuffer);
+    const references = [...usedReferences.values()];
+    const newId = await storeResult(base, outBuffer, thumbBuffer, {
+      base: { photoId: base.id, mediaKey: baseImage.mediaKey },
+      references,
+    });
     try {
       require('./ai_tags_worker').enqueue({ id: newId });
     } catch (e) { /* 打标失败不影响救场结果 */ }
@@ -493,22 +538,22 @@ async function runJob(job, params, orgId) {
     job.resultPhotoId = newId;
     job.replacedCount = replaced;
     job.status = 'done';
-    job.step = `完成：替换了 ${replaced} 张人脸` + (dbHits ? '（部分替补来自人脸库）' : '');
+    job.step = `完成：替换了 ${replaced} 张人脸` + (references.some(ref => ref.source === 'db') ? '（含人脸库替补）' : '');
   } catch (err) {
     job.status = 'failed';
-    job.error = err && err.message ? err.message : String(err);
-    console.error('[group_rescue] job failed:', job.error);
+    job.error = err instanceof RescueInputError ? err.message : '合影救场未完成，请稍后重试';
+    console.error('[group_rescue] job failed:', err.code || err.message);
   }
 }
 
 // params: { basePhotoId, referencePhotoIds } 或旧版 { photoIds }
-function startJob(params, orgId) {
+function startJob(params, orgId, userId) {
   gcJobs();
   const jobId = newJobId();
-  const job = { status: 'running', step: '排队中', createdAt: Date.now() };
+  const job = { status: 'running', step: '排队中', createdAt: Date.now(), orgId, userId };
   jobs.set(jobId, job);
   runJob(job, params || {}, orgId);
   return jobId;
 }
 
-module.exports = { startJob, getJob };
+module.exports = { startJob, getJob, getResultReceipt, mediaIdentity };

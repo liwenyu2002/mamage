@@ -5,8 +5,9 @@ import useMaxWidth from './useMaxWidth';
 import { createPortal } from 'react-dom';
 import { Layout, Card, Button, Toast, Spin, Typography } from './ui';
 import { getAll as getTransferAll, subscribe as subscribeTransfer } from './services/transferStore';
-import { resolveAssetUrl } from './services/request';
-import { runGroupRescueJob, getPhotoById } from './services/photoService';
+import { request, resolveAssetUrl } from './services/request';
+import { runGroupRescueJob } from './services/photoService';
+import { navigate } from './utils/navigation';
 
 const { Header, Content } = Layout;
 const { Text } = Typography;
@@ -26,19 +27,60 @@ function normalizeStationItems(items) {
   return out;
 }
 
+function SourcePhoto({ photo, label }) {
+  const url = resolveAssetUrl(photo.originalUrl);
+  const linkLabel = photo.thumbnailOnly ? '查看使用的缩略图' : '查看原图';
+  return (
+    <li>
+      {label} · {photo.title || '照片'} #{photo.photoId}
+      {url ? <> · <a href={url} target="_blank" rel="noopener noreferrer" aria-label={`${linkLabel} #${photo.photoId}`}>{linkLabel}</a></> : null}
+    </li>
+  );
+}
+
+function setResultLocation(photoId) {
+  const url = new URL(window.location.href);
+  if (photoId) url.searchParams.set('resultPhotoId', photoId);
+  else url.searchParams.delete('resultPhotoId');
+  navigate(url, { replace: true, keepScroll: true });
+}
+
 // 合影救场（手动模式）：与 AI 写稿助手并列的功能页。
 // 中转站里的照片直接铺成可勾选网格——点选或从中转站浮窗拖进来挑 2-5 张连拍发起合成。
-function GroupRescue() {
+function GroupRescue({ resultPhotoId, canRun }) {
   const [stationItems, setStationItems] = React.useState(() => normalizeStationItems(getTransferAll()));
   const [picked, setPicked] = React.useState({}); // id -> item（点选/拖入都写这里）
   const [baseId, setBaseId] = React.useState(null); // 基底照片（要修的那张；默认第一张选中的）
   const [dragHover, setDragHover] = React.useState(false);
   const [running, setRunning] = React.useState(false);
   const [step, setStep] = React.useState('');
-  const [result, setResult] = React.useState(null); // { kind: 'done'|'noop'|'failed', ... }
+  const [message, setMessage] = React.useState(null);
+  const [resultRead, setResultRead] = React.useState(null);
+  const [readAttempt, retryRead] = React.useReducer(count => count + 1, 0);
   const [previewOpen, setPreviewOpen] = React.useState(false); // 结果原图全屏预览
+  const active = React.useRef(false);
   const isMobile = useMaxWidth(768);
+  const loaded = resultRead?.photoId === resultPhotoId ? resultRead : null;
+  const receipt = loaded?.receipt;
+  const result = receipt?.result;
+  const resultThumb = resolveAssetUrl(result?.thumbUrl || result?.originalUrl);
+  const resultOriginal = resolveAssetUrl(result?.originalUrl);
 
+  React.useEffect(() => {
+    active.current = true;
+    return () => { active.current = false; };
+  }, []);
+
+  React.useEffect(() => {
+    setPreviewOpen(false);
+    setResultRead(null);
+    if (!resultPhotoId) return undefined;
+    const controller = new AbortController();
+    request(`/api/photos/group-rescue/results/${encodeURIComponent(resultPhotoId)}`, { signal: controller.signal })
+      .then(receipt => { if (!controller.signal.aborted) setResultRead({ photoId: resultPhotoId, receipt }); })
+      .catch(() => { if (!controller.signal.aborted) setResultRead({ photoId: resultPhotoId, failed: true }); });
+    return () => controller.abort();
+  }, [resultPhotoId, readAttempt]);
 
   // 实时镜像中转站：新存入的照片立即出现在网格里
   React.useEffect(() => subscribeTransfer((items) => setStationItems(normalizeStationItems(items))), []);
@@ -103,55 +145,52 @@ function GroupRescue() {
   }, []);
 
   const start = React.useCallback(async () => {
-    if (running) return;
+    if (running || !canRun) return;
     if (!baseId || !picked[baseId]) { Toast.warning('先选一张要修的基底照片'); return; }
     const refs = pickedList.map((p) => p.id).filter((id) => id !== baseId);
     if (refs.length > 4) { Toast.warning('参考照片最多 4 张，请取消多余的'); return; }
     setRunning(true);
-    setResult(null);
+    setMessage(null);
+    if (resultPhotoId) setResultLocation(null);
     setStep('排队中');
     try {
       const job = await runGroupRescueJob({ basePhotoId: Number(baseId), referencePhotoIds: refs.map(Number) }, setStep);
+      if (!active.current) return;
       if (job.status === 'done') {
-        let thumbUrl = '';
-        let fullUrl = '';
-        let title = '';
-        try {
-          const p = await getPhotoById(job.resultPhotoId);
-          thumbUrl = resolveAssetUrl((p && (p.thumbUrl || p.url)) || '') || '';
-          fullUrl = resolveAssetUrl((p && (p.url || p.thumbUrl)) || '') || '';
-          title = (p && p.title) || '';
-        } catch (e) { /* 预览取图失败不影响结果提示 */ }
-        setResult({ kind: 'done', replacedCount: job.replacedCount, photoId: job.resultPhotoId, thumbUrl, fullUrl, title });
+        setResultLocation(job.resultPhotoId);
         Toast.success(`合成完成：替换了 ${job.replacedCount} 张人脸`);
       } else if (job.status === 'done_noop') {
-        setResult({ kind: 'noop', message: job.step || '基准照片里每个人已是最佳状态，无需合成' });
+        setMessage({ kind: 'noop', text: job.step || '基底照片里每个人已是最佳状态，无需合成' });
       } else {
-        setResult({ kind: 'failed', message: job.error || '未知错误' });
+        setMessage({ kind: 'failed', text: job.error || '未知错误' });
       }
     } catch (e) {
+      if (!active.current) return;
       console.error('group rescue failed', e);
-      setResult({ kind: 'failed', message: '任务提交或进度查询失败，请稍后重试' });
+      setMessage({ kind: 'failed', text: '任务提交或进度查询失败，请稍后重试' });
     } finally {
-      setRunning(false);
-      setStep('');
+      if (active.current) {
+        setRunning(false);
+        setStep('');
+      }
     }
-  }, [baseId, picked, pickedList, running]);
+  }, [baseId, picked, pickedList, running, canRun, resultPhotoId]);
 
   return (
     <Layout style={{ padding: isMobile ? 10 : 16, overflowX: 'hidden' }}>
       <Header style={{ background: 'transparent', padding: 0, marginBottom: 12 }}>
         <h2 style={{ margin: 0 }}>合影救场</h2>
-        <div style={{ marginTop: 6 }}>
+        {canRun ? <div style={{ marginTop: 6 }}>
           <Text type="secondary">
             选一张要修的照片作为<b>基底</b>，AI 为里面闭眼或状态不佳的人换上最佳瞬间的脸。
             替补优先来自你附加的参考照片（连拍最好，跨相册也行），没有参考时自动从人脸库找同一人的其他照片。原照片不受影响。
           </Text>
-        </div>
+        </div> : null}
       </Header>
 
       <Content>
         <div style={{ display: 'flex', flexDirection: 'column', gap: 12, maxWidth: 860 }}>
+          {canRun ? <>
           <Card
             title={(
               <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap' }}>
@@ -227,46 +266,68 @@ function GroupRescue() {
             {running ? <Spin size={22} tip="" /> : null}
             {!running && pickedCount > 5 ? <Text type="warning">基底加参考最多 5 张，请取消多余照片</Text> : null}
           </div>
+          </> : !resultPhotoId ? <Text type="secondary">当前工作空间暂不支持发起合影救场。</Text> : null}
 
-          {result ? (
-            <Card bordered title={result.kind === 'done' ? '合成完成' : result.kind === 'noop' ? '无需合成' : '合成失败'}>
-              {result.kind === 'done' ? (
+          {message && !resultPhotoId ? (
+            <Card bordered title={message.kind === 'noop' ? '无需合成' : '合成失败'}>
+              <Text type={message.kind === 'failed' ? 'danger' : 'secondary'}>{message.text}</Text>
+            </Card>
+          ) : null}
+          {resultPhotoId ? (
+            <Card bordered title="合成结果">
+              {result ? (
                 <div style={{ display: 'flex', gap: 16, alignItems: 'flex-start', flexWrap: 'wrap' }}>
-                  {result.thumbUrl ? (
+                  {resultThumb && resultOriginal ? (
                     <button
                       type="button"
                       title="点击查看原图"
                       onClick={() => setPreviewOpen(true)}
                       style={{ padding: 0, border: 'none', background: 'none', cursor: 'zoom-in' }}
                     >
-                      <img src={result.thumbUrl} alt="合成结果" style={{ width: 220, maxWidth: '100%', borderRadius: 12, display: 'block' }} />
+                      <img src={resultThumb} alt="合成结果" style={{ width: 220, maxWidth: '100%', borderRadius: 12, display: 'block' }} />
                     </button>
                   ) : null}
                   <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
                     <Text>替换了 {result.replacedCount} 张人脸，新照片已加入原相册。</Text>
-                    {result.title ? <Text type="secondary">{result.title}</Text> : null}
-                    {result.fullUrl ? (
+                    {result.title ? <Text type="secondary">{result.title} #{result.photoId}</Text> : null}
+                    {resultOriginal ? (
                       <div>
                         <Button size="small" type="tertiary" onClick={() => setPreviewOpen(true)}>查看原图</Button>
                       </div>
                     ) : null}
+                    <section aria-label="生成来源">
+                      <Text strong>生成来源</Text>
+                      {receipt.base || receipt.references.length ? (
+                        <ul>
+                          {receipt.base ? <SourcePhoto label="基底" photo={receipt.base} /> : null}
+                          {receipt.references.map(photo => (
+                            <SourcePhoto key={photo.photoId} photo={photo}
+                              label={`${photo.source === 'db' ? '人脸库参考' : '已用参考'}（替换 ${photo.replacedCount} 张人脸）`} />
+                          ))}
+                        </ul>
+                      ) : null}
+                      {receipt.sourcesUnavailable ? <Text type="secondary">部分来源暂不可查看。</Text> : null}
+                    </section>
                   </div>
                 </div>
-              ) : (
-                <Text type={result.kind === 'failed' ? 'danger' : 'secondary'}>{result.message}</Text>
-              )}
+              ) : loaded?.failed ? (
+                <div>
+                  <Text type="secondary">暂时无法查看这个合成结果。</Text>
+                  <Button size="small" type="tertiary" onClick={retryRead}>重试</Button>
+                </div>
+              ) : <Spin size={22} tip="正在读取生成来源" />}
             </Card>
           ) : null}
         </div>
       </Content>
 
-      {previewOpen && result && (result.fullUrl || result.thumbUrl) ? createPortal(
+      {previewOpen && resultOriginal ? createPortal(
         <div
           style={{ position: 'fixed', inset: 0, zIndex: 4000, background: 'rgba(10, 10, 12, 0.9)', display: 'flex', alignItems: 'center', justifyContent: 'center', cursor: 'zoom-out' }}
           onClick={() => setPreviewOpen(false)}
         >
           <img
-            src={result.fullUrl || result.thumbUrl}
+            src={resultOriginal}
             alt="合成结果原图"
             style={{ maxWidth: '94vw', maxHeight: '92vh', borderRadius: 10, boxShadow: '0 24px 64px rgba(0,0,0,0.5)', display: 'block' }}
           />

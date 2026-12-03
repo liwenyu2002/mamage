@@ -979,53 +979,7 @@ router.post('/assign-section', requirePermission('photos.edit'), async (req, res
   }
 });
 
-// POST /api/photos/group-rescue
-// 合影救场：body { basePhotoId, referencePhotoIds?: [0-4张] }（参考可跨相册；无参考时自动从人脸库找替补）。
-// 兼容旧版 body { photoIds: [..] }（自动选最高分为基底）。异步任务，返回 { jobId }
-router.post('/group-rescue', requirePermission('photos.edit'), async (req, res) => {
-  try {
-    const workspace = await resolveWorkspace(req);
-    if (workspace.enabled || workspace.ownPhotosOnly) {
-      return res.status(403).json({ error: 'GROUP_RESCUE_UNAVAILABLE_IN_WORKSPACE' });
-    }
-    const body = req.body || {};
-    const basePhotoId = body.basePhotoId !== undefined ? parseInt(body.basePhotoId, 10) : null;
-    const referencePhotoIds = Array.isArray(body.referencePhotoIds)
-      ? body.referencePhotoIds.map((v) => parseInt(v, 10)).filter((n) => Number.isFinite(n) && n > 0)
-      : [];
-    const legacyIds = Array.isArray(body.photoIds)
-      ? body.photoIds.map((v) => parseInt(v, 10)).filter((n) => Number.isFinite(n) && n > 0)
-      : [];
-
-    let params = null;
-    if (Number.isFinite(basePhotoId) && basePhotoId > 0) {
-      if (referencePhotoIds.length > 4) return res.status(413).json({ error: 'TOO_MANY_REFERENCES', maxReferences: 4 });
-      params = { basePhotoId, referencePhotoIds };
-    } else if (legacyIds.length >= 2) {
-      if (legacyIds.length > 5) return res.status(413).json({ error: 'TOO_MANY_PHOTOS', maxPhotoIds: 5 });
-      params = { photoIds: legacyIds };
-    } else {
-      return res.status(400).json({ error: 'NEED_BASE_PHOTO' });
-    }
-
-    const orgId = req.user && (req.user.organization_id !== undefined && req.user.organization_id !== null) ? parseInt(req.user.organization_id, 10) : null;
-    const jobId = require('../lib/group_rescue').startJob(params, orgId);
-    return res.json({ ok: true, jobId });
-  } catch (err) {
-    console.error('POST /api/photos/group-rescue error:', err);
-    return res.status(500).json({ error: 'Internal server error' });
-  }
-});
-
-// GET /api/photos/group-rescue/:jobId — 轮询任务进度
-router.get('/group-rescue/:jobId', requirePermission('photos.edit'), async (req, res) => {
-  if ((await resolveWorkspace(req)).ownPhotosOnly) {
-    return res.status(403).json({ error: 'GROUP_RESCUE_UNAVAILABLE_IN_WORKSPACE' });
-  }
-  const job = require('../lib/group_rescue').getJob(req.params.jobId);
-  if (!job) return res.status(404).json({ error: 'JOB_NOT_FOUND' });
-  return res.json(job);
-});
+router.use('/group-rescue', require('./group_rescue'));
 
 for (const [endpoint, handler] of [['manifest', videoDownloads.manifest], ['source', videoDownloads.source], ['summary', videoDownloads.summary]]) {
   router.post(`/video-downloads/${endpoint}`, requirePermission('photos.view'), async (req, res) => {

@@ -53,6 +53,7 @@ const PhotoPreviewOverlay = lazyWithPreload(() => import(/* webpackChunkName: "p
 const Scenery = lazyWithPreload(() => import(/* webpackChunkName: "scenery" */'./Scenery'));
 const AccountPage = lazyWithPreload(() => import(/* webpackChunkName: "account-page" */'./AccountPage'));
 const AiNewsWriter = lazyWithPreload(() => import(/* webpackChunkName: "ai-news-writer" */'./AiNewsWriter.jsx'));
+const GroupRescue = React.lazy(() => import(/* webpackChunkName: "group-rescue" */'./GroupRescue.jsx'));
 const WechatComposer = lazyWithPreload(() => import(/* webpackChunkName: "wechat-workspace" */'./WechatWorkspace.jsx'));
 const VideoEditor = lazyWithPreload(() => import(/* webpackChunkName: "video-editor" */'./VideoEditor.jsx'));
 const WorkspacePanel = lazyWithPreload(() => import(/* webpackChunkName: "workspace-panel" */'./WorkspacePanel.jsx'));
@@ -81,7 +82,7 @@ function mediaPlatformFromPath(pathname) {
   const exact = MEDIA_STUDIO_PLATFORMS.find((item) => item.path === path);
   if (exact) return exact;
   if (path === '/function/ai-writer') return MEDIA_STUDIO_PLATFORMS.find((item) => item.key === 'press_release');
-  if (path === '/function' || path === '/function/group-rescue' || path.startsWith('/function/')) return DEFAULT_MEDIA_PLATFORM;
+  if (path === '/function' || path.startsWith('/function/')) return DEFAULT_MEDIA_PLATFORM;
   return null;
 }
 
@@ -557,9 +558,10 @@ function AppSession() {
     if (currentUser?.needsAssignment && !['/personal', '/account', '/privacy', '/about'].includes(url.pathname)) {
       navigate('/personal', { replace: true });return;
     }
-    const platform = mediaPlatformFromPath(url.pathname);
+    const groupRescue = /^\/function\/group-rescue\/?$/.test(url.pathname);
+    const platform = groupRescue ? null : mediaPlatformFromPath(url.pathname);
     const page = { '/about': 'about', '/account': 'account', '/privacy': 'privacy', '/scenery': 'scenery', '/personal': 'personal',
-      '/college-window': 'college-window' }[url.pathname];
+      '/college-window': 'college-window' }[url.pathname] || (groupRescue ? 'group-rescue' : null);
     setSelectedNav(page || (platform ? 'function' : 'projects'));
     if (platform) setFunctionPage(platform.key);
     const projectId = !page && !platform ? params.get('projectId') : null;
@@ -1241,6 +1243,14 @@ function AppSession() {
             <CollegeWindow key={`${currentUser.id}:${currentUser.activeUnitId}`} unitId={currentUser.activeUnitId} draft={collegeWindowDraft} />
           </LazyPanel> :
           <Empty description="当前账号或工作空间无权管理学院窗" /> :
+          selectedNav === 'group-rescue' ?
+          currentUser?.permissions?.includes('photos.edit') && currentUser.permissions.includes('photos.view') ?
+          <LazyPanel title="正在加载合影救场">
+            <GroupRescue key={`${currentUser.id}:${pageWorkspaceId || 'legacy'}`}
+              resultPhotoId={routeUrl.searchParams.get('resultPhotoId')}
+              canRun={workspaceLoaded && !workspaceInfo && currentUser.access?.photoReadScope !== 'own'} />
+          </LazyPanel> :
+          <Empty description="当前账号无权查看合影救场结果" /> :
           selectedNav === 'function' ?
           canUseMediaStudio ?
           <section className="media-studio-shell" aria-label="全媒体编辑台">

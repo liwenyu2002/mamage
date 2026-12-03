@@ -1,197 +1,265 @@
-// 合影救场端到端冒烟测试（本地，无真人脸服务）：
-//   1. 合成 3 张"连拍"：3 个卡通人物，睁眼/闭眼状态各不相同，脸颊带来源字母(A/B/C)
-//   2. 直插 photos + photo_faces（正交假 embedding、已知 ratio bbox）
-//   3. 直接调 lib/group_rescue 跑完整管线（qwen3-vl 评审 + 羽化合成 + 入库）
-//   4. 期望：基准图 A（分最高）中闭眼的 2 号被 B 的睁眼脸替换（合成图 2 号脸颊应出现 B）
-//
-// 用法：
-//   OLLAMA_BASE_URL=http://127.0.0.1:11435 AI_VISION_PROVIDER=ollama \
-//   OLLAMA_VISION_MODEL=qwen3-vl:8b node scripts/test_group_rescue.js [--cleanup]
-//
-// --cleanup：删除本脚本创建的测试数据（photos/photo_faces/文件）后退出
-
-try {
-  const path = require('path');
-  require('dotenv').config({ path: path.resolve(__dirname, '..', '.env') });
-} catch (e) {}
-
+// node --test apps/server/scripts/test_group_rescue.js
+// All media/model responses are synthetic. MySQL is disposable and socket-only.
+const assert = require('node:assert/strict');
+const fs = require('node:fs/promises');
+const path = require('node:path');
+const { spawn, execFileSync } = require('node:child_process');
+const { once } = require('node:events');
+const { setTimeout: pause } = require('node:timers/promises');
+const { test } = require('node:test');
+const express = require('express');
+const jwt = require('jsonwebtoken');
+const mysql = require('mysql2/promise');
 const sharp = require('sharp');
-const path = require('path');
-const fs = require('fs');
-const { pool } = require('../db');
 
-const PROJECT_ID = 47; // 本地"UI走查"项目
-const ORG_ID = 3;
-const TEST_TAG = 'rescue-test';
-const REL_DIR = 'uploads/2026/07/11/rescue-test';
-const ABS_DIR = path.resolve(__dirname, '..', REL_DIR);
+const schema = `
+  CREATE DATABASE group_rescue_test;
+  USE group_rescue_test;
+  CREATE TABLE users (id INT PRIMARY KEY, organization_id INT, role VARCHAR(30),
+    active_unit_id INT, view_organization_photos INT);
+  CREATE TABLE role_permissions (role VARCHAR(30), permission VARCHAR(30));
+  CREATE TABLE organization_units (id INT PRIMARY KEY, organization_id INT, archived_at DATETIME);
+  CREATE TABLE projects (id INT PRIMARY KEY, organization_id INT, unit_id INT,
+    admin_id INT, restricted_to_user_id INT, tags JSON, photo_ids JSON);
+  CREATE TABLE photos (id INT AUTO_INCREMENT PRIMARY KEY, uuid CHAR(36), organization_id INT,
+    project_id INT, unit_id INT, timeline_section_id INT, photographer_id INT,
+    type VARCHAR(30), url VARCHAR(255), thumb_url VARCHAR(255), playback_url VARCHAR(255),
+    public_download_url VARCHAR(255), adjustments JSON,
+    title VARCHAR(255), description TEXT, tags JSON, ai_status VARCHAR(30), ai_error TEXT,
+    ai_score DOUBLE, original_filename TEXT, source_attribution JSON);
+  CREATE TABLE photo_faces (photo_id INT, face_no INT, person_id INT, status VARCHAR(30),
+    bbox_x DOUBLE, bbox_y DOUBLE, bbox_w DOUBLE, bbox_h DOUBLE, image_width INT, image_height INT,
+    detection_score DOUBLE, quality_score DOUBLE, embedding JSON, normalized_embedding JSON);
+  CREATE TABLE ai_image_embeddings (photo_id INT, model_name VARCHAR(30), embedding JSON);
+  CREATE TABLE college_window_photos (active_photo_id INT);
+  INSERT INTO users VALUES (7,2,'admin',NULL,1), (8,2,'admin',NULL,1),
+    (9,3,'admin',NULL,1), (10,2,'viewer',NULL,1), (11,2,'editor',NULL,1);
+  INSERT INTO role_permissions VALUES ('admin','photos.view'), ('viewer','photos.view'), ('editor','photos.view');
+  INSERT INTO projects (id, organization_id, unit_id, admin_id) VALUES (20,2,NULL,7), (21,2,60,7);
+`;
 
-const IMG_W = 1600;
-const IMG_H = 1200;
-const FACE_R = 95;
-const PERSONS = [
-  { cx: 320, cy: 480, hair: '#3d2b1f', shirt: '#8a1f1f' },
-  { cx: 800, cy: 480, hair: '#111111', shirt: '#1f4d8a' },
-  { cx: 1280, cy: 480, hair: '#5a4632', shirt: '#2e7d32' },
-];
-// 每张照片每个人的睁眼状态：A=基准（2号闭眼）、B=2号睁眼、C=1号闭眼
-const EYE_STATES = {
-  A: [true, false, true],
-  B: [true, true, false],
-  C: [false, true, true],
-};
-const AI_SCORES = { A: 90, B: 70, C: 60 };
-
-function faceSvg(p, eyesOpen, marker) {
-  const { cx, cy, hair } = p;
-  const r = FACE_R;
-  const eyeY = cy - r * 0.18;
-  const eyeDx = r * 0.38;
-  const eyes = eyesOpen
-    ? `<ellipse cx="${cx - eyeDx}" cy="${eyeY}" rx="14" ry="18" fill="#fff" stroke="#333" stroke-width="2"/>
-       <ellipse cx="${cx + eyeDx}" cy="${eyeY}" rx="14" ry="18" fill="#fff" stroke="#333" stroke-width="2"/>
-       <circle cx="${cx - eyeDx}" cy="${eyeY + 3}" r="7" fill="#222"/>
-       <circle cx="${cx + eyeDx}" cy="${eyeY + 3}" r="7" fill="#222"/>`
-    : `<path d="M ${cx - eyeDx - 15} ${eyeY} Q ${cx - eyeDx} ${eyeY + 12} ${cx - eyeDx + 15} ${eyeY}" stroke="#333" stroke-width="4" fill="none"/>
-       <path d="M ${cx + eyeDx - 15} ${eyeY} Q ${cx + eyeDx} ${eyeY + 12} ${cx + eyeDx + 15} ${eyeY}" stroke="#333" stroke-width="4" fill="none"/>`;
-  const mouth = eyesOpen
-    ? `<path d="M ${cx - 32} ${cy + r * 0.42} Q ${cx} ${cy + r * 0.62} ${cx + 32} ${cy + r * 0.42}" stroke="#8a4a3a" stroke-width="5" fill="none"/>`
-    : `<line x1="${cx - 26}" y1="${cy + r * 0.48}" x2="${cx + 26}" y2="${cy + r * 0.48}" stroke="#8a4a3a" stroke-width="5"/>`;
-  return `
-    <path d="M ${cx - r} ${cy - r * 0.1} A ${r} ${r} 0 0 1 ${cx + r} ${cy - r * 0.1} L ${cx + r * 0.8} ${cy - r * 0.55} L ${cx - r * 0.8} ${cy - r * 0.55} Z" fill="${hair}"/>
-    <circle cx="${cx}" cy="${cy}" r="${r}" fill="#f2c9a0" stroke="#7a5b3a" stroke-width="3"/>
-    <path d="M ${cx - r} ${cy - r * 0.25} A ${r} ${r} 0 0 1 ${cx + r} ${cy - r * 0.25} L ${cx + r * 0.9} ${cy - r * 0.72} Q ${cx} ${cy - r * 1.25} ${cx - r * 0.9} ${cy - r * 0.72} Z" fill="${hair}"/>
-    ${eyes}
-    ${mouth}
-    <circle cx="${cx}" cy="${cy + r * 0.12}" r="6" fill="#e0a87e"/>
-    <text x="${cx + r * 0.52}" y="${cy + r * 0.28}" font-size="26" font-weight="bold" fill="#9a6d4f" font-family="sans-serif">${marker}</text>
-  `;
-}
-
-function personSvg(p, eyesOpen, marker) {
-  const { cx, cy, shirt } = p;
-  return `
-    <rect x="${cx - 130}" y="${cy + FACE_R - 8}" width="260" height="320" rx="60" fill="${shirt}"/>
-    ${faceSvg(p, eyesOpen, marker)}
-  `;
-}
-
-async function makeBurstImage(letter) {
-  const states = EYE_STATES[letter];
-  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${IMG_W}" height="${IMG_H}">
-    <defs><linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0" stop-color="#c8d4e0"/><stop offset="1" stop-color="#8fa3b8"/>
-    </linearGradient></defs>
-    <rect width="${IMG_W}" height="${IMG_H}" fill="url(#bg)"/>
-    <rect x="0" y="${IMG_H - 260}" width="${IMG_W}" height="260" fill="#6f8296"/>
-    ${PERSONS.map((p, i) => personSvg(p, states[i], letter)).join('')}
-    <text x="60" y="${IMG_H - 60}" font-size="40" fill="rgba(255,255,255,0.55)" font-family="sans-serif">burst frame ${letter}</text>
-  </svg>`;
-  return sharp(Buffer.from(svg)).jpeg({ quality: 92 }).toBuffer();
-}
-
-// 正交 + 微噪声的假 embedding：同人跨图余弦≈1，异人≈0
-function fakeEmbedding(personIdx, photoIdx) {
-  const v = new Array(8).fill(0);
-  v[personIdx] = 1;
-  v[(personIdx + 4) % 8] = 0.02 * (photoIdx + 1);
-  const norm = Math.sqrt(v.reduce((s, x) => s + x * x, 0));
-  return v.map((x) => Number((x / norm).toFixed(6)));
-}
-
-function bboxRatio(p) {
-  const half = FACE_R * 1.15;
-  return {
-    x: (p.cx - half) / IMG_W,
-    y: (p.cy - half) / IMG_H,
-    w: (half * 2) / IMG_W,
-    h: (half * 2) / IMG_H,
-  };
-}
-
-async function cleanup() {
-  const [rows] = await pool.query('SELECT id FROM photos WHERE project_id = ? AND (title LIKE ? OR title LIKE ?)', [PROJECT_ID, `${TEST_TAG}%`, '合影救场·rescue-test%']);
-  const ids = rows.map((r) => r.id);
-  if (ids.length) {
-    await pool.query('DELETE FROM photo_faces WHERE photo_id IN (?)', [ids]);
-    await pool.query('DELETE FROM photos WHERE id IN (?)', [ids]);
-    console.log('deleted photo rows:', ids.join(','));
-  }
-  fs.rmSync(ABS_DIR, { recursive: true, force: true });
-  console.log('cleanup done');
-}
-
-async function main() {
-  if (process.argv.includes('--cleanup')) {
-    await cleanup();
-    return;
-  }
-  await cleanup(); // 幂等：先清掉上次残留
-
-  fs.mkdirSync(path.join(ABS_DIR, 'thumbs'), { recursive: true });
-  const letters = ['A', 'B', 'C'];
-  const photoIds = {};
-
-  for (let pi = 0; pi < letters.length; pi += 1) {
-    const letter = letters[pi];
-    const buf = await makeBurstImage(letter);
-    const rel = `${REL_DIR}/${letter}.jpg`;
-    const thumbRel = `${REL_DIR}/thumbs/thumb_${letter}.jpg`;
-    fs.writeFileSync(path.resolve(__dirname, '..', rel), buf);
-    fs.writeFileSync(path.resolve(__dirname, '..', thumbRel), await sharp(buf).resize(480).jpeg({ quality: 80 }).toBuffer());
-
-    const [res] = await pool.query(
-      `INSERT INTO photos (uuid, project_id, url, thumb_url, title, type, ai_status, ai_score, organization_id)
-       VALUES (UUID(), ?, ?, ?, ?, 'normal', 'done', ?, ?)`,
-      [PROJECT_ID, `/${rel}`, `/${thumbRel}`, `${TEST_TAG}-${letter}`, AI_SCORES[letter], ORG_ID]
-    );
-    photoIds[letter] = res.insertId;
-
-    for (let k = 0; k < PERSONS.length; k += 1) {
-      const b = bboxRatio(PERSONS[k]);
-      const emb = JSON.stringify(fakeEmbedding(k, pi));
-      await pool.query(
-        `INSERT INTO photo_faces
-           (photo_id, project_id, organization_id, face_no, bbox_x, bbox_y, bbox_w, bbox_h, bbox_unit,
-            image_width, image_height, detection_score, quality_score, embedding, normalized_embedding, status)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'ratio', ?, ?, 0.99, 0.9, ?, ?, 'detected')`,
-        [res.insertId, PROJECT_ID, ORG_ID, k + 1, b.x, b.y, b.w, b.h, IMG_W, IMG_H, emb, emb]
-      );
+async function openMysql(t) {
+  const root = await fs.mkdtemp('/tmp/mamage-group-rescue-db-');
+  const datadir = path.join(root, 'data');
+  const socketPath = path.join(root, 'db.sock');
+  const binary = process.env.MAMAGE_TEST_MYSQLD || 'mysqld';
+  let server, connection, pool;
+  t.after(async () => {
+    await pool?.end();
+    await connection?.end();
+    if (server?.pid && server.exitCode === null && server.signalCode === null) {
+      const exited = once(server, 'exit');
+      server.kill('SIGTERM');
+      await exited;
     }
-    console.log(`seeded photo ${letter} -> id ${res.insertId}`);
-  }
-
-  console.log('\nstarting rescue job on', Object.values(photoIds).join(','));
-  const rescue = require('../lib/group_rescue');
-  const jobId = rescue.startJob(Object.values(photoIds), ORG_ID);
-  const t0 = Date.now();
-  let lastStep = '';
-  for (;;) {
-    const job = rescue.getJob(jobId);
-    if (!job) throw new Error('job vanished');
-    if (job.step !== lastStep) {
-      console.log(`[${Math.round((Date.now() - t0) / 1000)}s]`, job.status, '-', job.step);
-      lastStep = job.step;
-    }
-    if (job.status !== 'running') {
-      console.log('\nFINAL:', JSON.stringify(job));
-      if (job.status === 'done' && job.resultPhotoId) {
-        const [rows] = await pool.query('SELECT id, url, thumb_url, title, ai_status FROM photos WHERE id = ?', [job.resultPhotoId]);
-        console.log('result photo row:', JSON.stringify(rows[0]));
-        console.log('local file:', path.resolve(__dirname, '..', String(rows[0].url).replace(/^\//, '')));
-      }
-      break;
-    }
-    await new Promise((r) => setTimeout(r, 1500));
-  }
-}
-
-main()
-  .catch((err) => {
-    console.error('fatal:', err && err.stack ? err.stack : err);
-    process.exitCode = 1;
-  })
-  .finally(() => {
-    // 不关 pool：group_rescue 完成后可能还有异步收尾；进程由 exit 兜底
-    setTimeout(() => process.exit(process.exitCode || 0), 500).unref();
+    await fs.rm(root, { recursive: true, force: true });
   });
+  execFileSync(binary, ['--no-defaults', '--initialize-insecure', '--datadir=' + datadir], { timeout: 90000, stdio: 'ignore' });
+  server = spawn(binary, ['--no-defaults', '--datadir=' + datadir, '--socket=' + socketPath,
+    '--skip-networking', '--mysqlx=OFF', '--skip-log-bin'], { stdio: 'ignore' });
+  let error;
+  server.on('error', failure => { error = failure; });
+  for (let attempt = 0; attempt < 100; attempt += 1) {
+    if (error) throw error;
+    assert.equal(server.exitCode, null, 'Disposable MySQL stopped during startup');
+    try {
+      connection = await mysql.createConnection({ socketPath, user: 'root', multipleStatements: true });
+      break;
+    } catch (_) { await pause(100); }
+  }
+  assert.ok(connection, 'Disposable MySQL did not start');
+  await connection.query(schema);
+  await connection.query(await fs.readFile(path.join(__dirname, 'migrations/20261013_003_shared_runtime.sql'), 'utf8'));
+  pool = mysql.createPool({ socketPath, user: 'root', database: 'group_rescue_test' });
+  return pool;
+}
+
+const names = ['base', 'manual', 'library', 'patch-fails', 'unselected', 'image-missing', 'other-unit'];
+const mediaPath = name => '/uploads/fixture/' + name + '.jpg';
+async function seed(pool) {
+  const rows = names.map((name, i) => [i + 1, 2, i === 6 ? 21 : 20, i ? 8 : 7, 'normal', mediaPath(name),
+    i ? name : 'Private base title', 100 - i]);
+  await pool.query('INSERT INTO photos (id,organization_id,project_id,photographer_id,type,url,title,ai_score) VALUES ?', [rows]);
+  const peopleByPhoto = [[1, 2, 3, 4, 5], [1, 2], [1, 3], [4], [5], [5], [1, 3]];
+  const faces = peopleByPhoto.flatMap((people, i) => people.map(person => [
+    i + 1, person, person, 'detected', 0.04 + (person - 1) * 0.18, 0.35, 0.12, 0.2, 300, 180,
+    0.99, i === 6 ? 0.99 : 0.8, JSON.stringify([1, 2, 3, 4, 5].map(p => Number(p === person))),
+  ]));
+  await pool.query(`INSERT INTO photo_faces (photo_id, face_no, person_id, status, bbox_x, bbox_y, bbox_w, bbox_h,
+    image_width, image_height, detection_score, quality_score, embedding) VALUES ?`, [faces]);
+}
+
+test('records only applied patches and authorizes each source on a fresh result read', { timeout: 120000 }, async t => {
+  const pool = await openMysql(t);
+  Object.assign(process.env, { DB_HOST: '127.0.0.1', DB_NAME: 'group_rescue_test',
+    UPLOAD_BASE_URL: 'http://127.0.0.1:1/api/image', INTERNAL_UPLOAD_BASE_URL: 'http://127.0.0.1:1/api/image',
+    JWT_SECRET: 'group-rescue-test-local-only', MEDIA_URL_SECRET: 'group-rescue-test-local-only',
+    MAMAGE_DISTRIBUTED_RUNTIME: '0' });
+  const realDb = require('../db');
+  await realDb.pool.end();
+  realDb.pool = pool;
+  await seed(pool);
+
+  const storage = require('../lib/cos_storage');
+  const objects = new Map();
+  let failThumbnail = false;
+  t.mock.method(storage, 'isConfigured', () => true);
+  t.mock.method(storage, 'uploadBuffer', async (key, value) => {
+    if (failThumbnail && key.includes('/thumbs/')) throw new Error('Fixture object storage unavailable');
+    objects.set(key, value);
+  });
+  t.mock.method(storage, 'deleteObjects', async keys => { keys.forEach(key => objects.delete(key)); });
+  const images = new Map();
+  const svg = Buffer.from('<svg width="300" height="180"><rect width="300" height="180" fill="white"/><path d="M0 0h300L0 180z" fill="black"/></svg>');
+  for (const [i, name] of names.entries()) {
+    if (name !== 'image-missing') images.set(name, await sharp(svg).flop(i % 2 === 1).jpeg().toBuffer());
+  }
+  // Use a distinct candidate to force a patch-only failure after model selection.
+  images.set('patch-fails', await sharp(svg).negate().jpeg().toBuffer());
+  const originalResize = sharp.prototype.resize;
+  t.mock.method(sharp.prototype, 'resize', function (width, height, options) {
+    if (options?.fit === 'fill' && this.options.input.buffer?.equals(images.get('patch-fails'))) {
+      throw new Error('Fixture patch failure');
+    }
+    return originalResize.call(this, width, height, options);
+  });
+  const fetched = new Set();
+  const fetchModule = require.resolve('node-fetch');
+  require('node-fetch');
+  require.cache[fetchModule].exports = async value => {
+    const url = new URL(value);
+    assert.equal(url.origin, 'http://127.0.0.1:1');
+    const name = path.basename(url.pathname, '.jpg');
+    fetched.add(name);
+    const bytes = images.get(name);
+    return { ok: Boolean(bytes), status: bytes ? 200 : 404, arrayBuffer: async () => bytes };
+  };
+  let verdicts = [];
+  let decisions = 0;
+  const model = require('../ai_function/ai_for_tags/ai_for_tags');
+  t.mock.method(model, 'callOllamaGenerate', async () => {
+    decisions += 1;
+    return JSON.stringify({ best: verdicts.shift() ?? 1 });
+  });
+  require.cache[require.resolve('../lib/ai_tags_worker')] = { exports: { enqueue() {} } };
+
+  const app = express();
+  app.use(express.json());
+  app.use('/api/photos', require('../routes/photos'));
+  const http = app.listen(0, '127.0.0.1');
+  t.after(() => new Promise(resolve => http.close(resolve)));
+  await once(http, 'listening');
+  const api = `http://127.0.0.1:${http.address().port}/api/photos/group-rescue`;
+  async function call(endpoint = '', userId = 7, body) {
+    const headers = { 'Content-Type': 'application/json' };
+    if (userId) headers.Authorization = 'Bearer ' + jwt.sign({ id: userId }, process.env.JWT_SECRET);
+    const response = await fetch(api + endpoint, { headers, ...(body ? { method: 'POST', body: JSON.stringify(body) } : {}) });
+    return { status: response.status, headers: response.headers, data: await response.json() };
+  }
+  const defaultParams = { basePhotoId: 1, referencePhotoIds: [2, 4, 5, 6] };
+  async function run(choices, params = defaultParams) {
+    verdicts = [...choices];
+    const start = await call('', 7, params);
+    assert.equal(start.status, 200, JSON.stringify(start.data));
+    for (let i = 0; i < 150; i += 1) {
+      const current = await call('/' + start.data.jobId);
+      assert.equal(current.status, 200);
+      if (current.data.status !== 'running') return { ...current.data, jobId: start.data.jobId };
+      await pause(25);
+    }
+    assert.fail('Synthetic rescue did not finish');
+  }
+
+  assert.equal((await call('', 7, { basePhotoId: 1, referencePhotoIds: [7] })).status, 404);
+  const first = await run([2, 2, 2, 2, 1]);
+  assert.equal(decisions, 5);
+  assert.equal(first.status, 'done');
+  assert.equal(first.replacedCount, 3);
+  assert.match(first.step, /含人脸库替补/);
+  assert.ok(fetched.has('image-missing'));
+  assert.ok(!fetched.has('other-unit'));
+  assert.equal((await call('/' + first.jobId, 8)).status, 404);
+  assert.equal((await call('/' + first.jobId, 9)).status, 404);
+
+  const [resultRows] = await pool.query('SELECT id, url, title, source_attribution FROM photos WHERE id = ?', [first.resultPhotoId]);
+  const [photo] = resultRows;
+  assert.equal(photo.title, '合影救场');
+  assert.equal(photo.source_attribution, null);
+  assert.ok(objects.has(photo.url.slice(1)));
+  // College Window reads the unmodified attribution rule on the same photo.
+  await pool.query('UPDATE projects SET unit_id = 60 WHERE id = 20');
+  await pool.query('INSERT INTO organization_units (id, organization_id) VALUES (60,2)');
+  const collegeWindow = require('../lib/queries/college_window');
+  assert.deepEqual(await collegeWindow.eligibleIds({ orgId: 2, unitId: 60 }, null, [photo.id], pool), [photo.id]);
+  await pool.query('DELETE FROM organization_units WHERE id = 60');
+  await pool.query('UPDATE projects SET unit_id = NULL WHERE id = 20');
+
+  // Simulate a fresh worker, with no in-memory job or cached result.
+  delete require.cache[require.resolve('../lib/group_rescue')];
+  assert.equal((await call('/' + first.jobId)).status, 404);
+  const resultEndpoint = '/results/' + photo.id;
+  const receipt = await call(resultEndpoint);
+  assert.equal(receipt.status, 200);
+  assert.match(receipt.headers.get('cache-control'), /private, no-store/);
+  assert.equal(receipt.data.base.photoId, 1);
+  assert.deepEqual(receipt.data.references.map(({ photoId, source, replacedCount }) => [photoId, source, replacedCount]),
+    [[2, 'ref', 2], [3, 'db', 1]]);
+  const { verifyPayload, publicPhotoMedia, authorizeMediaKey } = require('../lib/media_access');
+  for (const source of [receipt.data.base, ...receipt.data.references]) {
+    const link = new URL(source.originalUrl);
+    const token = verifyPayload(link.searchParams.get('ma'));
+    assert.deepEqual([token.t, token.u, token.p], ['user', 7, source.photoId]);
+    assert.equal(link.searchParams.get('original'), '1');
+  }
+  const publicMedia = publicPhotoMedia({ id: photo.id, url: photo.url }, 88);
+  assert.deepEqual(Object.keys(publicMedia).sort(), ['playbackUrl', 'playback_url', 'publicDownloadUrl', 'thumbUrl', 'url']);
+  assert.ok(!JSON.stringify(publicMedia).includes('Private base title'));
+  assert.equal((await call(resultEndpoint, null)).status, 401);
+  assert.equal((await call(resultEndpoint, 9)).status, 404);
+  assert.equal((await call(resultEndpoint, 10)).status, 403);
+  assert.equal((await call(resultEndpoint, 11)).status, 200);
+  assert.equal((await call('/results/1')).status, 404);
+
+  await pool.query('UPDATE users SET view_organization_photos = 0 WHERE id = 7');
+  const restricted = await call(resultEndpoint);
+  assert.equal(restricted.status, 200);
+  assert.deepEqual(restricted.data.references, []);
+  assert.equal(restricted.data.sourcesUnavailable, true);
+  assert.ok(!JSON.stringify(restricted.data).includes('/manual.jpg'));
+  const priorToken = new URL(receipt.data.references[0].originalUrl).searchParams.get('ma');
+  assert.equal(await authorizeMediaKey(mediaPath('manual').slice(1), priorToken, pool), false);
+  await pool.query('UPDATE users SET view_organization_photos = 1 WHERE id = 7');
+  assert.equal(await authorizeMediaKey(mediaPath('manual').slice(1), priorToken, pool), true);
+
+  await pool.query('UPDATE photos SET url = ? WHERE id = 3', [mediaPath('new-file')]);
+  const changed = await call(resultEndpoint);
+  assert.deepEqual(changed.data.references.map(ref => ref.photoId), [2]);
+  assert.equal(changed.data.sourcesUnavailable, true);
+  await pool.query('UPDATE photos SET url = ? WHERE id = 3', [mediaPath('library')]);
+
+  await pool.query('UPDATE photos SET thumb_url = url, url = NULL WHERE id = 2');
+  const manual = await run([2, 2, 1, 1, 1], { photoIds: [2, 1] });
+  assert.equal(manual.status, 'done');
+  assert.doesNotMatch(manual.step, /人脸库/);
+  const manualReceipt = (await call('/results/' + manual.resultPhotoId)).data;
+  assert.equal(manualReceipt.base.photoId, 1);
+  assert.equal(manualReceipt.references[0].thumbnailOnly, true);
+  const noop = await run([1, 1, 1, 2, 1]);
+  assert.deepEqual([noop.status, noop.resultPhotoId, noop.replacedCount], ['done_noop', null, 0]);
+
+  const beforeFailure = [...objects.keys()];
+  failThumbnail = true;
+  const storageFailure = await run([2, 2, 2, 2, 1]);
+  assert.deepEqual([storageFailure.status, storageFailure.resultPhotoId], ['failed', null]);
+  assert.deepEqual([...objects.keys()], beforeFailure, 'Failed thumbnail writes leave no partial result');
+  failThumbnail = false;
+  await pool.query(`CREATE TRIGGER fixture_fail_receipt BEFORE INSERT ON runtime_state FOR EACH ROW
+    SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Fixture receipt failure'`);
+  const failed = await run([2, 2, 2, 2, 1]);
+  assert.deepEqual([failed.status, failed.resultPhotoId, failed.replacedCount], ['failed', null, 0]);
+  assert.doesNotMatch(failed.error, /Fixture/);
+  assert.deepEqual([...objects.keys()], beforeFailure);
+  const [[{ photos }]] = await pool.query("SELECT COUNT(*) AS photos FROM photos WHERE title='合影救场'");
+  const [[{ receipts }]] = await pool.query("SELECT COUNT(*) AS receipts FROM runtime_state WHERE namespace='group-rescue-result'");
+  assert.deepEqual([photos, receipts], [2, 2]);
+});
