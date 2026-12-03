@@ -4,7 +4,7 @@ import GroupSymbol from './GroupSymbol';
 import CardActionMenu from './CardActionMenu';
 import React from 'react';
 import { IconPlus, IconChevronRight, IconGridView, IconListView, IconStar, IconSimilarStack, IconSliders, IconGroupRescue, IconShare } from '../ui/icons';
-import { childFolders, directFolderAlbums, folderPath, groupAlbums, folderPreviewItems, ROOT_DROP_ID } from './folderTree';
+import { childFolders, directFolderAlbums, folderById, folderPath, groupAlbums, folderPreviewItems, ROOT_DROP_ID } from './folderTree';
 import CardSharingStatus from '../CardSharingStatus';
 import { sharingStatusText } from '../utils/sharingStatus';
 const EMPTY = Object.freeze([]);
@@ -144,7 +144,7 @@ export function AlbumShortcut({ album, group, groups = EMPTY, albums = EMPTY, su
 
 export function AlbumDirectory({ groups, albums, showPins, selected, view, isDesktop, activeSection, onView, onJump, onSelect, onCreate, getGroupDropProps, getFolderDragProps, dropTargetId, expandedFolders, onToggleFolder, desktopExpanded, onToggleDesktop, workspaceName, organizationName, canOrganize, onOpenShares, sharesCount }) {
   const treeId = React.useId();
-  const selectedPath = folderPath(groups.find((group) => group.id === selected), groups);
+  const selectedPath = folderPath(folderById(selected, groups), groups);
   const renderFolder = (group, level = 0) => {
     const children = childFolders(group.id, groups);
     const expanded = expandedFolders.includes(group.id);
@@ -159,7 +159,7 @@ export function AlbumDirectory({ groups, albums, showPins, selected, view, isDes
           <span className="acp-directory-symbol is-collection"><GroupSymbol group={group} /></span><span>{group.name}</span><small>{groupAlbums(group, albums, groups).length}</small>
         </button>
       </div>
-      {children.length > 0 && <ul id={`${treeId}-${group.id}`} className="acp-folder-children" hidden={!expanded}>{children.map((child) => renderFolder(child, level + 1))}</ul>}
+      {children.length > 0 && <ul id={`${treeId}-${group.id}`} className="acp-folder-children" hidden={!expanded}>{expanded && children.map((child) => renderFolder(child, level + 1))}</ul>}
     </li>;
   };
   return <nav className="acp-directory" aria-label="相册目录">
@@ -177,7 +177,7 @@ export function AlbumDirectory({ groups, albums, showPins, selected, view, isDes
       {showPins && <button className={isDesktop && activeSection === 'pins' ? 'is-selected' : ''}
         aria-current={isDesktop && activeSection === 'pins' ? 'location' : undefined} aria-controls="desktop-pins" onClick={() => onJump('pins')}>
         <span className="acp-directory-symbol"><IconStar /></span><span>我的置顶</span></button>}
-      <ul className="acp-folder-tree" aria-label="多级文件夹">{childFolders(null, groups).map((group) => renderFolder(group))}</ul>
+      <ul className="acp-folder-tree" aria-label="多级文件夹">{desktopExpanded && childFolders(null, groups).map((group) => renderFolder(group))}</ul>
     </div>
     <div className="acp-directory-links acp-directory-utility">
       {onOpenShares ? <button type="button" className={view === 'shared' ? 'is-selected' : ''}

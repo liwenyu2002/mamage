@@ -3144,6 +3144,20 @@ async function main() {
       await page.goto(base + '/?folder=events');
       const input = page.getByRole('textbox', { name: '文件夹内智能检索', exact: true });
       await input.waitFor();
+      const directory = page.locator('.acp-sidebar').getByRole('navigation', {name:'相册目录'});
+      await directory.getByRole('button', {name:/Events Folder/}).waitFor();
+      const rows = directory.locator('.acp-folder-node');
+      console.log('Mounted rows in a collapsed 402-folder hierarchy:', await rows.count());
+      assert.equal(await rows.count(), 22, 'Only expanded branches should build their rows');
+      const branch = directory.getByRole('button', {name:'展开 目录 0',exact:true});
+      await branch.click();
+      assert.equal(await rows.count(), 41);
+      await directory.getByRole('button', {name:'收起小组空间',exact:true}).click();
+      assert.equal(await rows.count(), 0);
+      await directory.getByRole('button', {name:'展开小组空间',exact:true}).click();
+      assert.equal(await rows.count(), 41, 'Reopening the space restores expanded branches');
+      await directory.getByRole('button', {name:'收起 目录 0',exact:true}).click();
+      assert.equal(await rows.count(), 22);
       await page.evaluate(() => { window.fixtureFolderScans = 0; });
       await input.fill('晚会');
       await page.waitForFunction(() => document.querySelector('input[aria-label="文件夹内智能检索"]')?.value === '晚会');
@@ -3197,7 +3211,8 @@ async function main() {
       }
       if (name === 'largeFolderRender') {
         testGroups.push(...Array.from({ length: 400 }, (_, index) => ({
-          id: 'bench-f-' + index, name: '目录 ' + index, parentId: null, projectIds: [], kind: 'manual',
+          id: 'bench-f-' + index, name: '目录 ' + index,
+          parentId: index % 20 === 0 ? null : 'bench-f-' + (index - index % 20), projectIds: [], kind: 'manual',
         })));
         await context.addInitScript(() => {
           window.fixtureFolderScans = 0;
