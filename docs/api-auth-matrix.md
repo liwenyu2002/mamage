@@ -3,7 +3,7 @@
 > 根据 app.js 的挂载及其引用的路由注册函数生成；不猜测文件名对应的路径。
 > 仅列出显式 HTTP 方法注册和可静态识别的鉴权。未标出守卫不代表匿名可访问；路由内部、动态中间件及对象权限靠行为测试验证。
 
-共 246 条显式路由。
+共 247 条显式路由。
 
 | 方法 | 路径 | 可识别的守卫 | 源文件 |
 | --- | --- | --- | --- |
@@ -25,6 +25,7 @@
 | POST | `/api/ai/news/sources` | 权限 ai.generate | `apps/server/routes/news_paragraphs.js` |
 | POST | `/api/ai/video/rough-cut` | 权限 ai.generate | `apps/server/routes/ai_video.js` |
 | GET | `/api/album-desktop` | 权限 photos.view | `apps/server/routes/album_desktop.js` |
+| GET | `/api/album-desktop/location/:projectId` | 权限 photos.view | `apps/server/routes/album_desktop.js` |
 | PUT | `/api/album-desktop/state` | 权限 photos.view | `apps/server/routes/album_desktop.js` |
 | GET | `/api/auth/dingtalk/callback` | 未由静态检查确认 | `apps/server/routes/auth_dingtalk.js` |
 | GET | `/api/auth/dingtalk/login` | 未由静态检查确认 | `apps/server/routes/auth_dingtalk.js` |
