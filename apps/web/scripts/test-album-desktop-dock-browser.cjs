@@ -154,7 +154,7 @@ async function main() {
         await modal.getByRole('textbox', { name: /文件夹名称/ }).fill('Retry Folder');
         failSaves = true;
         await modal.getByRole('button', { name: '创建文件夹', exact: true }).click();
-        await page.getByText('文件夹尚未保存，请重试保存或重新加载，勿重复新建', { exact: true }).waitFor();
+        await page.getByText(/文件夹尚未保存，名称已保留/).last().waitFor();
         assert.ok(await modal.isVisible());
         const attemptedIds = writes.flatMap(write => (write.groups || []).filter(group => group.name === 'Retry Folder').map(group => group.id));
         assert.equal(new Set(attemptedIds).size, 1);
