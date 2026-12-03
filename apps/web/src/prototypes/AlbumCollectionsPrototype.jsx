@@ -3,7 +3,8 @@ import FolderCoverImage from '../folders/FolderCoverImage';
 import useFolderCoverFan from '../folders/useFolderCoverFan';
 import GroupSymbol from '../folders/GroupSymbol';
 import { directFolderAlbums } from '../folders/folderTree';
-import useAlbumSortLayout, { orderKey, reorderItems, replaceOrderedItems } from '../folders/useAlbumSortLayout';
+import useAlbumOrderDrag from '../folders/useAlbumOrderDrag';
+import { orderKey, reorderItems, replaceOrderedItems } from '../folders/useAlbumSortLayout';
 // Selected design: sidebar directory and compact personal shortcuts.
 // All state, including per-viewer appearance preferences, stays in memory; no production API is called.
 import CardActionMenu from '../folders/CardActionMenu';
@@ -19,7 +20,6 @@ import { PROJECT_PREVIEW_LIMIT } from '../services/projectPreviewService';
 import './albumCollectionsSidebar.css';
 
 const ALBUM_DRAG_TYPE = 'application/x-mamage-album';
-const ORDER_DRAG_TYPE = 'application/x-mamage-album-order';
 const photo = (id) => `https://images.unsplash.com/${id}?auto=format&fit=crop&w=800&q=80`;
 const IMAGES = [
   'photo-1523580494863-6f3031224c94', 'photo-1562774053-701939374585',
@@ -218,20 +218,15 @@ export default function AlbumCollectionsPrototype({ userId = 'preview:liwenyu' }
   const [draggedAlbumId, setDraggedAlbumId] = React.useState(null);
   const [dropTargetId, setDropTargetId] = React.useState(null);
   const [pendingDrop, setPendingDrop] = React.useState(null);
-  const [sortSource, setSortSource] = React.useState(null);
-  const [sortTarget, setSortTarget] = React.useState(null);
   const draggedAlbumRef = React.useRef(null);
   const dropTargetRef = React.useRef(null);
-  const sortSourceRef = React.useRef(null);
-  const sortTargetRef = React.useRef(null);
-  const { startLayout, finishLayout, previewLayout, slotAt } = useAlbumSortLayout();
+  const { source: sortSource, finish: finishSort, clearTarget: clearSortTarget,
+    handleProps, rowProps, listProps } = useAlbumOrderDrag();
   const endAlbumDrag = React.useCallback(() => {
-    finishLayout();
+    finishSort();
     draggedAlbumRef.current = null; dropTargetRef.current = null;
     setDraggedAlbumId(null); setDropTargetId(null);
-    sortSourceRef.current = null; sortTargetRef.current = null;
-    setSortSource(null); setSortTarget(null);
-  }, [finishLayout]);
+  }, [finishSort]);
   React.useEffect(() => {
     if (draggedAlbumId === null && !sortSource) return undefined;
     const escape = (event) => { if (event.key === 'Escape') endAlbumDrag(); };
@@ -300,10 +295,6 @@ export default function AlbumCollectionsPrototype({ userId = 'preview:liwenyu' }
     const target = items[index + direction];
     if (index >= 0 && target) reorder(list, id, orderKey(target), direction < 0 ? 'before' : 'after');
   };
-  const previewSort = target => previewLayout(sortSourceRef.current?.id, target);
-  const clearSortTarget = () => {
-    if (sortTargetRef.current) { previewSort(null); sortTargetRef.current = null; setSortTarget(null); }
-  };
   const clearGroupTarget = () => {
     if (dropTargetRef.current !== null) { dropTargetRef.current = null; setDropTargetId(null); }
   };
@@ -347,89 +338,19 @@ export default function AlbumCollectionsPrototype({ userId = 'preview:liwenyu' }
       setDirectoryOpen(false); setPendingDrop({ albumId, groupId: group.id });
     },
   });
-  const getSortDragProps = (list, id, album) => ({
-    ...(album ? getAlbumDragProps(album) : {}),
-    draggable: true,
-    title: '拖拽调整顺序',
-    'aria-keyshortcuts': 'Alt+ArrowLeft Alt+ArrowRight Alt+ArrowUp Alt+ArrowDown',
-    onDragStart: (event) => {
-      if (album) getAlbumDragProps(album).onDragStart(event);
-      else event.stopPropagation();
-      const source = { list, id };
-      event.dataTransfer.setData(ORDER_DRAG_TYPE, JSON.stringify(source));
-      if (!album) event.dataTransfer.setData('text/plain', id);
-      event.dataTransfer.effectAllowed = album ? 'copyMove' : 'move';
-      startLayout(event, list);
-      sortSourceRef.current = source; setSortSource(source);
-    },
-    onDragEnd: endAlbumDrag,
-    onKeyDown: (event) => {
-      if (!event.altKey || !['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown'].includes(event.key)) return;
-      event.preventDefault(); event.stopPropagation();
-      moveOne(list, id, ['ArrowLeft', 'ArrowUp'].includes(event.key) ? -1 : 1);
-    },
+  const getSortDragProps = (list, id, album) =>
+    handleProps(list, id, album && getAlbumDragProps(album), endAlbumDrag, moveOne);
+  const getSortDropProps = (list, id, group) => ({
+    ...(group && getGroupDropProps(group)), ...rowProps(list, id)
   });
-  const sortPosition = (event, list) => {
-    const source = sortSourceRef.current;
-    if (!source || source.list !== list || !Array.from(event.dataTransfer.types).includes(ORDER_DRAG_TYPE)) return null;
-    const hit = slotAt(event, list);
-    if (!hit) return null;
-    const { slot, fraction } = hit;
-    const groupId = list === 'collections' ? slot.id : list === 'pins' && slot.id.startsWith('group:') ? slot.id.slice(6) : null;
-    // Use the original slots, not the animated card bounds, to prevent oscillating targets.
-    if (groupId && isAlbumDrag(event) && fraction > .22 && fraction < .78) {
-      return { list, id: slot.id, position: 'file', group: groups.find((group) => group.id === groupId) };
-    }
-    return { list, id: slot.id, position: source.id === slot.id ? 'self' : fraction < .5 ? 'before' : 'after' };
-  };
-  const hoverSortList = (event, list) => {
-    const target = sortPosition(event, list);
-    if (!target) return;
-    if (target.position === 'file') { hoverGroup(event, target.group); return; }
-    event.preventDefault(); event.stopPropagation(); clearGroupTarget();
-    event.dataTransfer.dropEffect = 'move';
-    if (target.position === 'self') {
-      if (sortTargetRef.current) { previewSort(null); sortTargetRef.current = null; setSortTarget(null); }
-      return;
-    }
-    if (sortTargetRef.current?.id !== target.id || sortTargetRef.current?.position !== target.position) {
-      previewSort(target); sortTargetRef.current = target; setSortTarget(target);
-    }
-  };
-  const getSortListProps = (list) => ({
-    onDragEnterCapture: (event) => hoverSortList(event, list),
-    onDragOverCapture: (event) => hoverSortList(event, list),
-    onDragLeave: (event) => {
-      if (event.relatedTarget instanceof Node && event.currentTarget.contains(event.relatedTarget)) return;
-      const bounds = event.currentTarget.getBoundingClientRect();
-      if (event.clientX >= bounds.left && event.clientX <= bounds.right && event.clientY >= bounds.top && event.clientY <= bounds.bottom) return;
-      if (sortSourceRef.current?.list === list) { clearSortTarget(); clearGroupTarget(); }
+  const getSortListProps = list => listProps(list, {
+    folderDrop(event, groupId) {
+      if (!isAlbumDrag(event)) return null;
+      const group = groups.find(item => item.id === groupId);
+      return group && getGroupDropProps(group);
     },
-    onDropCapture: (event) => {
-      const target = sortPosition(event, list);
-      if (!target) return;
-      if (target.position === 'file') { getGroupDropProps(target.group).onDrop(event); return; }
-      event.preventDefault(); event.stopPropagation();
-      const source = sortSourceRef.current;
-      const matchesSource = event.dataTransfer.getData(ORDER_DRAG_TYPE) === JSON.stringify(source);
-      endAlbumDrag();
-      if (matchesSource && target.position !== 'self') reorder(list, source.id, target.id, target.position);
-    },
+    clearFolder: clearGroupTarget, onEnd: endAlbumDrag, reorder
   });
-  const getSortDropProps = (list, id, group) => {
-    const groupDrop = group ? getGroupDropProps(group) : null;
-    return {
-      'data-sort-list': list,
-      'data-sort-id': id,
-      'data-sort-active': sortSource?.list === list,
-      'data-sort-dragging': sortSource?.list === list && sortSource.id === id,
-      'data-sort-position': sortTarget?.list === list && sortTarget.id === id ? sortTarget.position : undefined,
-      onDragEnter: groupDrop?.onDragEnter,
-      onDragOver: groupDrop?.onDragOver,
-      onDragLeave: groupDrop?.onDragLeave,
-      onDrop: groupDrop?.onDrop,
-    };
-  };
   const confirmDrop = () => {
     if (!dropAlbum || !dropGroup || alreadyInTarget || dropGroup.kind === 'smart') return;
     setAlbums((old) => old.map((album) => album.id === dropAlbum.id
@@ -467,7 +388,7 @@ export default function AlbumCollectionsPrototype({ userId = 'preview:liwenyu' }
     onOpen={setOpened} onOrganize={organize} pinned={pins.includes(`album:${album.id}`)} onPin={togglePin} dragProps={getAlbumDragProps(album)} />)}</div> : <p className="acp-empty">这里还没有相册</p>;
   const collection = (group) => <CollectionCard key={group.id} group={group} albums={albums} onSelect={selectGroup} onOpen={setOpened}
     pinned={pins.includes(`group:${group.id}`)} onPin={togglePin} onAppearance={editAppearance} surfaceColor={myColors[group.id] || DEFAULT_COLLECTION_COLOR}
-    getAlbumDragProps={getAlbumDragProps} dropProps={{ ...getGroupDropProps(group), ...getSortDropProps('collections', group.id, group) }}
+    getAlbumDragProps={getAlbumDragProps} dropProps={getSortDropProps('collections', group.id, group)}
     sortDragProps={!query ? getSortDragProps('collections', group.id) : {}} dropActive={dropTargetId === group.id} isAlbumDragging={draggedAlbumId !== null || Boolean(sortSource)}
     dropMessage={group.kind === 'smart' ? '智能相册集 · 按规则收录' : draggedAlbum?.groups.includes(group.id) ? '已在此相册集中' : `加入「${group.name}」`} />;
   const libraryGroups = isLibraryView && query ? groups.filter(group => group.name.includes(query) || directFolderAlbums(group, filtered).length > 0) : groups;

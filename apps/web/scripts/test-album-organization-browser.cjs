@@ -171,6 +171,16 @@ async function main() {
           await page.goto(base + '/__prototype/album-collections');
           await page.locator('.acp-main').waitFor();
           await noSuggestions(page);
+          const pinGrid = page.locator('#desktop-pins .acp-pins-grid');
+          const pinOrder = () => pinGrid.locator(':scope > [data-sort-id]').evaluateAll(cards => cards.map(card => card.dataset.sortId));
+          const before = await pinOrder();
+          await pinGrid.locator('button[draggable=true]').first().press('Alt+ArrowRight');
+          assert.deepEqual(await pinOrder(), [before[1], before[0], ...before.slice(2)]);
+          await page.locator('#desktop-pins').getByRole('button', {name:'管理'}).click();
+          const pinDialog = page.getByRole('dialog', {name:'我的置顶'});
+          await pinDialog.getByTitle('向前移动').nth(1).click();
+          await pinDialog.getByRole('button', {name:'关闭',exact:true}).click();
+          assert.deepEqual(await pinOrder(), before);
           if (width === 390) await page.getByRole('button', { name: '打开相册目录' }).click();
           const directory = width === 390 ? page.getByRole('dialog') : page.locator('.acp-sidebar');
           await directory.getByRole('button', { name: /未归类/ }).click();

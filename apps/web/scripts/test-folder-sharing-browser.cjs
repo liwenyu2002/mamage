@@ -213,6 +213,25 @@ const artifacts = process.env.MAMAGE_FOLDER_SHARE_QA_DIR;
         assert.deepEqual(preferences.pins, ['album:76','shared-folder:999','group:root']);
         assert.equal(await albumRow.getByTitle('向前移动').isDisabled(), true);
         await pinDialog.getByRole('button', {name:'关闭',exact:true}).click();
+        if (style === 'glass') {
+          const pinGrid = page.locator('#desktop-pins .acp-pins-grid');
+          const albumHandle = pinGrid.locator('[data-sort-id="album:76"] button[draggable=true]');
+          const folderHandle = pinGrid.locator('[data-sort-id="group:root"] button[draggable=true]');
+          await saveDesktop(() => albumHandle.press('Alt+ArrowRight'));
+          assert.deepEqual(preferences.pins, originalPreferences.pins);
+          const dragToFolder = async fraction => {
+            await folderHandle.scrollIntoViewIfNeeded();
+            const box = await folderHandle.boundingBox();
+            await albumHandle.dragTo(folderHandle, {targetPosition: {x: Math.round(box.width * fraction), y: Math.round(box.height / 2)}});
+          };
+          await saveDesktop(() => dragToFolder(0.1));
+          assert.deepEqual(preferences.pins, ['album:76','shared-folder:999','group:root']);
+          await dragToFolder(0.5);
+          const alreadyFiled = page.getByRole('dialog', {name:'已在此文件夹中'});
+          await alreadyFiled.getByRole('button', {name:'我知道了'}).click();
+          assert.deepEqual(preferences.pins, ['album:76','shared-folder:999','group:root']);
+          assert.deepEqual(groups, originalGroups);
+        }
         await page.goto(base+'/?view=shared');
         await action('收到的相册');
         await saveDesktop(() => page.getByRole('menuitemcheckbox', { name: '置顶相册', exact: true }).click());

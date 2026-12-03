@@ -4,7 +4,8 @@ import FolderSearchForm from './folders/FolderSearchForm';
 import useProjectImportStatuses from './useProjectImportStatuses';
 import GroupSymbol from './folders/GroupSymbol';
 import { eventDateKey } from './utils/projectCalendar';
-import useAlbumSortLayout, { orderKey, reorderItems, replaceOrderedItems } from './folders/useAlbumSortLayout';
+import useAlbumOrderDrag from './folders/useAlbumOrderDrag';
+import { orderKey, reorderItems, replaceOrderedItems } from './folders/useAlbumSortLayout';
 // Account-scoped desktop with shared workspace collections and production album data.
 import CardActionMenu from './folders/CardActionMenu';
 import React from 'react';
@@ -104,7 +105,6 @@ const EditAlbumModal = React.lazy(() => import('./EditAlbumModal'));
 
 const FOLDER_DRAG_TYPE = 'application/x-mamage-folder';
 const ALBUM_DRAG_TYPE = 'application/x-mamage-album';
-const ORDER_DRAG_TYPE = 'application/x-mamage-album-order';
 const COLORS = [{ color: '#93464e', tint: '#f0e2e3', name: '玫瑰红' }, { color: '#466c55', tint: '#e0e9de', name: '松叶绿' },
 { color: '#4a6f91', tint: '#dfe8f1', name: '雾蓝' }, { color: '#8c6a28', tint: '#eee8d7', name: '麦金' }];
 const DEFAULT_COLLECTION_COLOR = '#ffffff';
@@ -305,21 +305,16 @@ function DesktopContent({ initial, userId, workspaceName, organizationName, onOp
   const [draggedAlbumId, setDraggedAlbumId] = React.useState(null);
   const [dropTargetId, setDropTargetId] = React.useState(null);
   const [pendingDrop, setPendingDrop] = React.useState(null);
-  const [sortSource, setSortSource] = React.useState(null);
-  const [sortTarget, setSortTarget] = React.useState(null);
   const draggedAlbumRef = React.useRef(null);
   const dropTargetRef = React.useRef(null);
-  const sortSourceRef = React.useRef(null);
-  const sortTargetRef = React.useRef(null);
-  const { startLayout, finishLayout, previewLayout, slotAt } = useAlbumSortLayout();
+  const { source: sortSource, finish: finishSort, clearTarget: clearSortTarget,
+    handleProps, rowProps, listProps } = useAlbumOrderDrag();
   const endAlbumDrag = React.useCallback(() => {
-    finishLayout();
+    finishSort();
     draggedFolderRef.current = null;setDraggedFolderId(null);
     draggedAlbumRef.current = null;dropTargetRef.current = null;
     setDraggedAlbumId(null);setDropTargetId(null);
-    sortSourceRef.current = null;sortTargetRef.current = null;
-    setSortSource(null);setSortTarget(null);
-  }, [finishLayout]);
+  }, [finishSort]);
   React.useEffect(() => {
     if (draggedAlbumId === null && draggedFolderId === null && !sortSource) return undefined;
     const escape = (event) => {if (event.key === 'Escape') endAlbumDrag();};
@@ -616,10 +611,6 @@ function DesktopContent({ initial, userId, workspaceName, organizationName, onOp
     const target = items[index + direction];
     if (index >= 0 && target) reorder(list, id, orderKey(target), direction < 0 ? 'before' : 'after');
   };
-  const previewSort = target => previewLayout(sortSourceRef.current?.id, target);
-  const clearSortTarget = () => {
-    if (sortTargetRef.current) {previewSort(null);sortTargetRef.current = null;setSortTarget(null);}
-  };
   const clearGroupTarget = () => {
     if (dropTargetRef.current !== null) {dropTargetRef.current = null;setDropTargetId(null);}
   };
@@ -688,89 +679,19 @@ function DesktopContent({ initial, userId, workspaceName, organizationName, onOp
       setDirectoryOpen(false);setPendingDrop({ albumId, groupId: group.id });
     }
   };
-  const getSortDragProps = (list, id, album) => ({
-    ...(album ? getAlbumDragProps(album) : {}),
-    draggable: true,
-    title: '拖拽调整顺序',
-    'aria-keyshortcuts': 'Alt+ArrowLeft Alt+ArrowRight Alt+ArrowUp Alt+ArrowDown',
-    onDragStart: (event) => {
-      if (album) getAlbumDragProps(album).onDragStart(event);else
-      event.stopPropagation();
-      const source = { list, id };
-      event.dataTransfer.setData(ORDER_DRAG_TYPE, JSON.stringify(source));
-      if (!album) event.dataTransfer.setData('text/plain', id);
-      event.dataTransfer.effectAllowed = album ? 'copyMove' : 'move';
-      startLayout(event, list);
-      sortSourceRef.current = source;setSortSource(source);
-    },
-    onDragEnd: endAlbumDrag,
-    onKeyDown: (event) => {
-      if (!event.altKey || !['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown'].includes(event.key)) return;
-      event.preventDefault();event.stopPropagation();
-      moveOne(list, id, ['ArrowLeft', 'ArrowUp'].includes(event.key) ? -1 : 1);
-    }
+  const getSortDragProps = (list, id, album) =>
+    handleProps(list, id, album && getAlbumDragProps(album), endAlbumDrag, moveOne);
+  const getSortDropProps = (list, id, group) => ({
+    ...(group && getGroupDropProps(group)), ...rowProps(list, id)
   });
-  const sortPosition = (event, list) => {
-    const source = sortSourceRef.current;
-    if (!source || source.list !== list || !Array.from(event.dataTransfer.types).includes(ORDER_DRAG_TYPE)) return null;
-    const hit = slotAt(event, list);
-    if (!hit) return null;
-    const { slot, fraction } = hit;
-    const groupId = list === 'collections' ? slot.id : list === 'pins' && slot.id.startsWith('group:') ? slot.id.slice(6) : null;
-    // Use the original slots, not the animated card bounds, to prevent oscillating targets.
-    if (canOrganize && groupId && isAlbumDrag(event) && fraction > .22 && fraction < .78) {
-      return { list, id: slot.id, position: 'file', group: folderById(groupId, groups) };
-    }
-    return { list, id: slot.id, position: source.id === slot.id ? 'self' : fraction < .5 ? 'before' : 'after' };
-  };
-  const hoverSortList = (event, list) => {
-    const target = sortPosition(event, list);
-    if (!target) return;
-    if (target.position === 'file') {hoverGroup(event, target.group);return;}
-    event.preventDefault();event.stopPropagation();clearGroupTarget();
-    event.dataTransfer.dropEffect = 'move';
-    if (target.position === 'self') {
-      if (sortTargetRef.current) {previewSort(null);sortTargetRef.current = null;setSortTarget(null);}
-      return;
-    }
-    if (sortTargetRef.current?.id !== target.id || sortTargetRef.current?.position !== target.position) {
-      previewSort(target);sortTargetRef.current = target;setSortTarget(target);
-    }
-  };
-  const getSortListProps = (list) => ({
-    onDragEnterCapture: (event) => hoverSortList(event, list),
-    onDragOverCapture: (event) => hoverSortList(event, list),
-    onDragLeave: (event) => {
-      if (event.relatedTarget instanceof Node && event.currentTarget.contains(event.relatedTarget)) return;
-      const bounds = event.currentTarget.getBoundingClientRect();
-      if (event.clientX >= bounds.left && event.clientX <= bounds.right && event.clientY >= bounds.top && event.clientY <= bounds.bottom) return;
-      if (sortSourceRef.current?.list === list) {clearSortTarget();clearGroupTarget();}
+  const getSortListProps = list => listProps(list, {
+    folderDrop(event, groupId) {
+      if (!canOrganize || !isAlbumDrag(event)) return null;
+      const group = folderById(groupId, groups);
+      return group && getGroupDropProps(group);
     },
-    onDropCapture: (event) => {
-      const target = sortPosition(event, list);
-      if (!target) return;
-      if (target.position === 'file') {getGroupDropProps(target.group).onDrop(event);return;}
-      event.preventDefault();event.stopPropagation();
-      const source = sortSourceRef.current;
-      const matchesSource = event.dataTransfer.getData(ORDER_DRAG_TYPE) === JSON.stringify(source);
-      endAlbumDrag();
-      if (matchesSource && target.position !== 'self') reorder(list, source.id, target.id, target.position);
-    }
+    clearFolder: clearGroupTarget, onEnd: endAlbumDrag, reorder
   });
-  const getSortDropProps = (list, id, group) => {
-    const groupDrop = group ? getGroupDropProps(group) : null;
-    return {
-      'data-sort-list': list,
-      'data-sort-id': id,
-      'data-sort-active': sortSource?.list === list,
-      'data-sort-dragging': sortSource?.list === list && sortSource.id === id,
-      'data-sort-position': sortTarget?.list === list && sortTarget.id === id ? sortTarget.position : undefined,
-      onDragEnter: groupDrop?.onDragEnter,
-      onDragOver: groupDrop?.onDragOver,
-      onDragLeave: groupDrop?.onDragLeave,
-      onDrop: groupDrop?.onDrop
-    };
-  };
   const confirmDrop = () => {
     if (!canEditFolder(dropGroup) || !dropAlbum || alreadyInTarget || dropGroup.kind === 'smart') return;
     setAlbums((old) => old.map((album) => album.id === dropAlbum.id ?
@@ -944,7 +865,7 @@ function DesktopContent({ initial, userId, workspaceName, organizationName, onOp
   getFolderDragProps={getFolderDragProps} folderColors={myColors}
   onManage={canEditFolder(group) ? (group) => {setEditingGroup(group);setGroupName(group.name);setNewGroup(true);} : undefined}
   pinned={pins.includes(`group:${group.id}`)} onPin={togglePin} onAppearance={editAppearance} surfaceColor={myColors[group.id] || DEFAULT_COLLECTION_COLOR}
-  getAlbumDragProps={selectingAlbums ? undefined : getAlbumDragProps} dropProps={selectingAlbums ? {} : { ...getGroupDropProps(group), ...getSortDropProps('collections', group.id, group) }}
+  getAlbumDragProps={selectingAlbums ? undefined : getAlbumDragProps} dropProps={selectingAlbums ? {} : getSortDropProps('collections', group.id, group)}
   sortDragProps={selectingAlbums ? {} : getFolderDragProps(group)} dropActive={dropTargetId === group.id} isAlbumDragging={selectingAlbums || draggedAlbumId !== null || draggedFolderId !== null || Boolean(sortSource)}
   dropMessage={draggedFolder ? folderMoveIssue(draggedFolder.id, group.id, groups) || `松手移入「${group.name}」` : draggedAlbum?.groups.includes(group.id) ? '已在此文件夹中' : `加入「${group.name}」`} />;
   const sharedCollection = (folder) => {
