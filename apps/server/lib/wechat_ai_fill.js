@@ -59,7 +59,7 @@ async function aiFillArticleTemplate(slots, brief, opts = {}) {
     ],
     temperature: 0.6,
     max_tokens: 2200,
-  }, { timeout: REQUEST_TIMEOUT_MS, timeoutCode: 'AI_FILL_TIMEOUT' });
+  }, { timeout: REQUEST_TIMEOUT_MS, timeoutCode: 'AI_FILL_TIMEOUT', signal: opts.signal });
 
   // 数组按下标对齐（首选）；对象按键名精确/宽松匹配兜底（历史格式/模型自由发挥）
   const normKey = (k) => String(k || '').replace(/[\s：:]/g, '').toLowerCase();

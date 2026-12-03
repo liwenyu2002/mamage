@@ -7,6 +7,7 @@ const { sanitizeHtmlTemplate } = require('../lib/wechat_html_template');
 // doc JSON，全部接口按 req.user.id 隔离，一用户最多 50 条，全部要求 ai.generate 权限。
 // 挂载于 app.js: app.use('/api/wechat-compositions', require('./routes/wechat_compositions'))
 const express = require('express');
+const { responseCancellation } = require('../lib/response_cancellation');
 const router = express.Router();
 const compDao = require('../lib/queries/wechat_compositions');
 const { pool } = require('../db');
@@ -209,6 +210,7 @@ async function aiFillRateAllow(userId) {
 }
 
 router.post('/ai-fill', requirePermission('ai.generate'), async (req, res) => {
+  const request = responseCancellation(res);
   try {
     if (!await aiFillRateAllow(req.user.id)) {
       return res.status(429).json({ error: 'TOO_MANY_REQUESTS', message: 'AI 填充太频繁，请 5 分钟后再试' });
@@ -217,14 +219,15 @@ router.post('/ai-fill', requirePermission('ai.generate'), async (req, res) => {
     const result = await aiFillArticleTemplate(
       (req.body && req.body.slots) || [],
       (req.body && req.body.brief) || '',
-      { titleHint: (req.body && req.body.titleHint) || '' }
+      { titleHint: (req.body && req.body.titleHint) || '', signal: request.signal }
     );
     res.json(result);
   } catch (e) {
+    if (request.signal.aborted) return;
     const status = Number(e && e.status) || 500;
     if (status >= 500) console.error('[POST /api/wechat-compositions/ai-fill] error', e && e.stack ? e.stack : e);
     res.status(status).json({ error: e && e.message ? e.message : 'AI_FILL_FAILED' });
-  }
+  } finally { request.dispose(); }
 });
 
 // POST /api/wechat-compositions  body { name, title, digest, doc, blockConfig, themeKey }

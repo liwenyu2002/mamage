@@ -21,14 +21,16 @@ function responseObject(content) {
   return value && typeof value === 'object' && !Array.isArray(value) ? value : null;
 }
 
-async function requestTextObject(config, body, { timeout, timeoutCode, maxRetries }) {
+async function requestTextObject(config, body, { timeout, timeoutCode, maxRetries, signal }) {
   const client = new OpenAI({ apiKey: config.apiKey, baseURL: config.baseURL, maxRetries });
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeout);
+  const requestSignal = signal ? AbortSignal.any([controller.signal, signal]) : controller.signal;
   try {
-    const result = await client.chat.completions.create({ ...body, model: config.model }, { signal: controller.signal, timeout });
+    const result = await client.chat.completions.create({ ...body, model: config.model }, { signal: requestSignal, timeout });
     return responseObject(result.choices?.[0]?.message?.content);
   } catch (error) {
+    signal?.throwIfAborted();
     if (controller.signal.aborted || error?.name === 'APIConnectionTimeoutError') {
       throw Object.assign(new Error(timeoutCode), { status: 504 });
     }

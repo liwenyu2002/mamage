@@ -37,13 +37,18 @@ mock('../lib/ai_job_worker', { enqueueJob: async () => {} });
 mock('../lib/ai_quota', { checkAndReserveQuota: async () => {} });
 const router = require('../routes/wechat_compositions');
 
-test('content and styled backups retain independent snapshots, preserve old layout archives and enforce ownership', async () => {
+async function startDraftServer() {
   const app = express(); app.use(express.json({ limit: '1mb' }));
   app.use((req, _res, next) => { req.user = { id: Number(req.get('x-user') || 7), organization_id: 2 }; next(); });
   app.use('/api/wechat-compositions', router);
   const server = app.listen(0, '127.0.0.1'); await new Promise(resolve => server.once('listening', resolve));
   const base = `http://127.0.0.1:${server.address().port}/api/wechat-compositions`;
   const call = (method, path, body, headers = {}) => fetch(base + path, { method, headers: { 'content-type': 'application/json', ...headers }, body: body === undefined ? undefined : JSON.stringify(body) });
+  return { server, base, call };
+}
+
+test('content and styled backups retain independent snapshots, preserve old layout archives and enforce ownership', async () => {
+  const { server, call } = await startDraftServer();
   const doc = [{ uid: 'p1', kind: 'para', html: '内容稿原文' }];
   const source = { title: '活动原文', markdown: '内容稿原文\n\n![图注](/image.jpg)', photos: [{ id: 1 }] };
   try {
@@ -93,4 +98,34 @@ test('content and styled backups retain independent snapshots, preserve old layo
     assert.equal((await call('DELETE', '/' + contentId)).status, 200);
     assert.equal((await (await call('GET', '/' + layoutId)).json()).title, '不同的排版标题', 'deleting one backup leaves the other draft type alone');
   } finally { server.closeAllConnections(); await new Promise(resolve => server.close(resolve)); }
+});
+
+test('leaving a template fill closes the upstream model response', async () => {
+  const { once } = require('node:events');
+  const model = require('node:http').createServer();
+  model.listen(0,'127.0.0.1');
+  await once(model,'listening');
+  process.env.AI_TEXT_BASE_URL = 'http://127.0.0.1:' + model.address().port + '/v1';
+  process.env.AI_TEXT_API_KEY = 'test-only';
+  const { server, base } = await startDraftServer();
+  const controller = new AbortController();
+  let modelResponse;
+  try {
+    const started = once(model,'request',{signal:AbortSignal.timeout(4000)});
+    const pending = fetch(base + '/ai-fill', {method:'POST', headers:{'content-type':'application/json'},
+      body:JSON.stringify({slots:[{key:'活动名称'}],brief:'离开当前稿件'}), signal:controller.signal}).catch(error => error);
+    const [request, response] = await started;
+    modelResponse = response;
+    request.resume();
+    const closed = once(response,'close',{signal:AbortSignal.timeout(1200)});
+    controller.abort();
+    assert.equal((await pending).name,'AbortError');
+    await closed;
+  } finally {
+    controller.abort();
+    if (modelResponse && !modelResponse.destroyed) modelResponse.end(JSON.stringify({choices:[{message:{content:'{"values":["取消"]}'}}]}));
+    server.closeAllConnections();
+    model.closeAllConnections();
+    await Promise.all([new Promise(done => server.close(done)), new Promise(done => model.close(done))]);
+  }
 });

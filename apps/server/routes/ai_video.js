@@ -1,24 +1,23 @@
 const express = require('express');
+const { responseCancellation } = require('../lib/response_cancellation');
 const { requirePermission } = require('../lib/permissions');
 const { generateRoughCut } = require('../ai_function/ai_for_video/ai_for_video');
 
 const router = express.Router();
 
 router.post('/rough-cut', requirePermission('ai.generate'), async (req, res) => {
-  const controller = new AbortController();
-  const disconnect = () => { if (!res.writableFinished) controller.abort(); };
-  res.once('close', disconnect);
+  const request = responseCancellation(res);
   try {
-    const result = await generateRoughCut(req.body || {}, { signal: controller.signal });
+    const result = await generateRoughCut(req.body || {}, { signal: request.signal });
     res.json(result);
   } catch (error) {
-    if (controller.signal.aborted) return;
+    if (request.signal.aborted) return;
     console.error('POST /api/ai/video/rough-cut error:', error && error.stack ? error.stack : error);
     res.status(error.status || 500).json({
       error: error.status === 400 ? 'INVALID_VIDEO_SOURCES' : 'VIDEO_ROUGH_CUT_FAILED',
       message: error && error.message ? error.message : '生成粗剪方案失败',
     });
-  } finally { res.off('close', disconnect); }
+  } finally { request.dispose(); }
 });
 
 module.exports = router;
