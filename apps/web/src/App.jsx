@@ -6,6 +6,7 @@ import useProjectImportStatuses from './useProjectImportStatuses';
 import { setStationUser } from './services/transferStore';
 // src/App.jsx
 import React from 'react';
+import { flushSync } from 'react-dom';
 import useMaxWidth from './useMaxWidth';
 import { Typography, Button, Empty, Card, Toast } from './ui';
 import ProjectCard from './ProjectCard';
@@ -33,6 +34,7 @@ import { IconChevronLeft, IconChevronRight, IconPlus } from './ui/icons';
 import useNavigation, { useNavigationScroll } from './useNavigation';
 import { navigate, goBack, navigatePhotoSearch, openMediaRoute, closeMediaRoute } from './utils/navigation';
 import AppLoadingState from './ui/AppLoadingState';
+import AlbumHeaderInfo from './ui/AlbumHeaderInfo';
 import useMembershipNotifications from './useMembershipNotifications';
 import './WorkspaceJoin.css';
 
@@ -200,26 +202,48 @@ function AppSession() {
   const isMobileHeader = useMaxWidth(1024);
   const [uiZoom, setUiZoom] = useUiZoom();
   const [mobileNavVisible, setMobileNavVisible] = React.useState(false);
-  const [projectInfoOpen, setProjectInfoOpen] = React.useState(false);
-  const [mobileHeaderPanel, setMobileHeaderPanel] = React.useState(null);
-  const headerBrandRef = React.useRef(null);
+  const [headerPanel, setHeaderPanel] = React.useState(null);
+  const projectInfoOpen = headerPanel === 'title';
+  const headerInfoRef = React.useRef(null);
+  const headerTitleRef = React.useRef(null);
   const headerAlbumContentRef = React.useRef(null);
+  const headerSearchGroupRef = React.useRef(null);
   const headerSearchRef = React.useRef(null);
+  const headerSearchSubmitRef = React.useRef(null);
   const focusHeaderSearch = React.useCallback(() => {
     requestAnimationFrame(() => headerSearchRef.current?.focus());
   }, []);
-  React.useEffect(() => {
-    setMobileHeaderPanel(headerSearchRef.current && document.activeElement === headerSearchRef.current ? 'search' : null);
-    setProjectInfoOpen(false);
-  }, [isMobileHeader, currentProjectId]);
+  const resetHeaderPanel = React.useCallback(() => {
+    const focused = document.activeElement;
+    setHeaderPanel(current => focused === headerSearchRef.current ||
+      (current === 'search' && headerSearchGroupRef.current?.contains(focused)) ? 'search' : null);
+  }, []);
+  React.useEffect(resetHeaderPanel, [resetHeaderPanel, isMobileHeader, currentProjectId]);
   React.useEffect(() => {
     if (!projectInfoOpen) return undefined;
-    const outside = (event) => {if (!headerBrandRef.current?.contains(event.target) && !event.target.closest('.mamage-nav-search-group')) setProjectInfoOpen(false);};
-    const escape = (event) => {if (event.key === 'Escape') setProjectInfoOpen(false);};
+    const outside = event => {
+      if (!headerInfoRef.current?.contains(event.target) &&
+        (!isMobileHeader || !headerSearchGroupRef.current?.contains(event.target))) {
+        setHeaderPanel(null);
+      }
+    };
+    const escape = event => {
+      if (event.key !== 'Escape' || isComposingKey(event)) return;
+      event.preventDefault();
+      event.stopPropagation();
+      setHeaderPanel(null);
+      if (headerInfoRef.current?.contains(document.activeElement)) headerTitleRef.current?.focus({ preventScroll: true });
+    };
     document.addEventListener('pointerdown', outside);
-    document.addEventListener('keydown', escape);
-    return () => {document.removeEventListener('pointerdown', outside);document.removeEventListener('keydown', escape);};
-  }, [projectInfoOpen]);
+    document.addEventListener('focusin', outside);
+    document.addEventListener('keydown', escape, true);
+    return () => {
+      document.removeEventListener('pointerdown', outside);
+      document.removeEventListener('focusin', outside);
+      document.removeEventListener('keydown', escape, true);
+    };
+  }, [isMobileHeader, projectInfoOpen]);
+  const toggleProjectInfo = () => setHeaderPanel(current => current === 'title' ? null : 'title');
   const [folderSearchScope, setFolderSearchScope] = React.useState(null);
   const [folderSearchRequest, setFolderSearchRequest] = React.useState(null);
   const [mountTransferStation, setMountTransferStation] = React.useState(false);
@@ -357,7 +381,6 @@ function AppSession() {
 
   React.useEffect(() => {
     setActiveProjectHeader(null);
-    setProjectInfoOpen(false);
   }, [currentProjectId]);
 
 
@@ -522,6 +545,27 @@ function AppSession() {
     ['projectId', 'focusPhotoId', 'photoId', 'q', 'previewId'].forEach((key) => url.searchParams.delete(key));
     goBack(url);
   }, [isDemoPath, handleInitialUploadHandled]);
+  const headerReturnRef = React.useRef(null);
+  React.useEffect(() => {
+    if (!currentProjectId) {
+      headerReturnRef.current = null;
+      return;
+    }
+    const previous = route.entry.previous?.url;
+    if (previous && !new URL(previous, window.location.origin).searchParams.has('projectId')) {
+      headerReturnRef.current = { projectId: currentProjectId, url: previous };
+    }
+  }, [currentProjectId, route.entry.previous]);
+  const handleAlbumHeaderBack = () => {
+    handleInitialUploadHandled();
+    const url = new URL(window.location.href);
+    url.pathname = isDemoPath ? '/demo' : '/';
+    ['projectId', 'focusPhotoId', 'photoId', 'q', 'previewId'].forEach(key => url.searchParams.delete(key));
+    const parent = headerReturnRef.current;
+    goBack(parent?.projectId === currentProjectId ? parent.url : url, {
+      acceptPrevious: previous => new URL(previous, url).searchParams.get('projectId') !== currentProjectId,
+    });
+  };
   const handleGoHome = React.useCallback(() => {
     handleInitialUploadHandled();
     navigate(isDemoPath ? '/demo' : '/');
@@ -570,9 +614,8 @@ function AppSession() {
     setKeyword(params.get('q') || '');
     setFolderSearchRequest(null);
     setMobileNavVisible(false);
-    setMobileHeaderPanel(headerSearchRef.current && document.activeElement === headerSearchRef.current ? 'search' : null);
-    setProjectInfoOpen(false);
-  }, [route.url, currentUser, globalQuery]);
+    resetHeaderPanel();
+  }, [route.url, currentUser, globalQuery, resetHeaderPanel]);
   const previewId = routeUrl.searchParams.get('previewId');
   const previewPhoto = React.useMemo(() => previewId
     ? photoSearchResults.find(photo => String(photo.id) === previewId) : null, [previewId, photoSearchResults]);
@@ -653,8 +696,8 @@ function AppSession() {
     const sid = String(currentProjectId);
     return normalizedProjects.find((project) => String(project.id) === sid) || null;
   }, [normalizedProjects, currentProjectId]);
-  const activeWorkspaceRole = workspaceInfo?.units?.find((unit) =>
-  Number(unit.id) === Number(workspaceInfo.activeUnitId))?.role;
+  const activeWorkspaceUnit = workspaceInfo?.units?.find(unit => Number(unit.id) === Number(workspaceInfo.activeUnitId));
+  const activeWorkspaceRole = activeWorkspaceUnit?.role;
   const canShareWorkspace = Boolean(workspaceInfo?.activeUnitId && (
   workspaceInfo.collegeAdmin || ['editor', 'manager'].includes(activeWorkspaceRole)));
 
@@ -691,8 +734,8 @@ function AppSession() {
   React.useLayoutEffect(() => {
     const content = headerAlbumContentRef.current;
     if (!isMobileHeader || !currentProjectId || !content) return undefined;
-    // Measure the one continuous surface, including wrapped titles at each width.
-    const measure = () => content.parentElement.style.setProperty('--album-unfold-height', `${Math.max(40, content.scrollHeight + 2)}px`);
+    // Include the wrapped title and any late-arriving folder path in the unfolding surface.
+    const measure = () => content.parentElement.style.setProperty('--album-unfold-height', `${content.scrollHeight + 2}px`);
     const observer = new ResizeObserver(measure);
     observer.observe(content);
     measure();
@@ -719,6 +762,22 @@ function AppSession() {
   }, [currentProjectId, projectHeader, projectHeaderReady]);
 
   const userName = String(currentUser?.name || currentUser?.displayName || '账户').trim() || '账户';
+  const workspaceLabel = activeWorkspaceUnit?.name || (workspaceInfo ? '历史相册' : isDemoPath ? 'MaMage 图库' : '相册库');
+  const albumHeaderInfo = currentProjectId ? <AlbumHeaderInfo
+    key={`${currentUser?.id || 'demo'}:${currentProjectId}`} open={projectInfoOpen} mobile={isMobileHeader}
+    meta={projectHeaderMeta} description={projectHeaderDescriptionText} origin={projectHeaderOrigin}
+    workspace={workspaceLabel} workspaceId={isDemoPath ? undefined : pageWorkspaceId}
+    folderId={isDemoPath ? null : routeUrl.searchParams.get('folder')} shareId={isDemoPath ? null : routeUrl.searchParams.get('sharedFolder')}
+    sharedPath={routeUrl.searchParams.get('sharedPath')} /> : null;
+  const albumMobileHeader = Boolean(currentProjectId && isMobileHeader);
+  const holdAlbumSearchFocus = event => {
+    if (albumMobileHeader && document.activeElement === headerSearchRef.current) event.preventDefault();
+  };
+  const controlledHeaderMenus = Boolean(currentProjectId || isMobileHeader);
+  const changeHeaderMenu = (menu, open) => {
+    if (controlledHeaderMenus) setHeaderPanel(current => open ? menu : current === menu ? null : current);
+  };
+
   const activeMediaPlatform = MEDIA_STUDIO_PLATFORMS.find((item) => item.key === functionPage) || DEFAULT_MEDIA_PLATFORM;
 
   const closeMobileNav = React.useCallback(() => {
@@ -900,113 +959,93 @@ function AppSession() {
       <LiquidGlassDefs />
       <div className="mamage-dynamic-backdrop" aria-hidden="true" />
       <header className={`mamage-header${currentProjectId ? ' is-project-detail' : ''}${isMobileHeader ? ' is-mobile-header' : ' is-desktop-header'}`}
-      data-title-open={isMobileHeader && projectInfoOpen} data-search-open={isMobileHeader && mobileHeaderPanel === 'search'}>
+      data-title-open={isMobileHeader && projectInfoOpen} data-search-open={isMobileHeader && headerPanel === 'search'}>
         <div className={`mamage-topbar${currentProjectId ? ' is-project-detail' : ''}`} data-create-visible={showCreateAlbum}>
-          <div className="mamage-nav-brand-slot" ref={headerBrandRef}>
-          <div className="mamage-nav-brand-group" data-glass="clear" data-open={isMobileHeader && projectInfoOpen}>
-          <div className="mamage-nav-brand-content" ref={headerAlbumContentRef}>
-          <div className="mamage-brand-area">
-            {isMobileHeader ?
-                  <button
-                    type="button"
+          <div className="mamage-nav-brand-slot" ref={albumMobileHeader ? headerInfoRef : undefined}>
+            <div className="mamage-nav-brand-group" data-glass={albumMobileHeader && projectInfoOpen ? 'readable' : 'clear'}
+              data-open={albumMobileHeader && projectInfoOpen}>
+              <div className="mamage-nav-brand-content" ref={headerAlbumContentRef}>
+                <div className="mamage-brand-area">
+                  {isMobileHeader && <button type="button"
                     className={`mamage-menu-trigger${currentProjectId ? ' is-back' : mobileNavVisible ? ' is-open' : ''}`}
                     aria-controls={currentProjectId ? undefined : 'mamage-mobile-nav'}
                     aria-expanded={currentProjectId ? undefined : mobileNavVisible}
                     aria-label={currentProjectId ? '返回上一页' : '打开导航'}
-                    onClick={currentProjectId ? handleBackToList : () => setMobileNavVisible((prev) => !prev)}>
-                {currentProjectId ? <IconChevronLeft /> : <><span /><span /><span /></>}
-              </button> :
-                  null}
-
-            <button
-                    type="button"
-                    onClick={currentProjectId && isMobileHeader ? () => {setMobileHeaderPanel(null);setProjectInfoOpen((prev) => !prev);} : handleBackToList}
-                    className={`mamage-brand-button${currentProjectId && isMobileHeader ? ' is-project-title' : ''}`}
-                    title={currentProjectId && isMobileHeader ? '查看相册信息' : currentProjectId ? '返回项目列表' : '返回首页'}
-                    aria-expanded={currentProjectId && isMobileHeader ? projectInfoOpen : undefined}
-                    aria-controls={currentProjectId && isMobileHeader ? 'mamage-album-header-info' : undefined}>
-                    
-              {currentProjectId && isMobileHeader ?
-                    <span className="mamage-project-title-text">{projectHeaderTitle}</span> :
-
-                    <span className="mamage-brand-name">{isMobileHeader ? 'MaMage 图库' : 'MaMage'}</span>
-                    }
-            </button>
-
-          </div>
-            {currentProjectId && isMobileHeader ?
-                <div className="mamage-project-info-panel" id="mamage-album-header-info" aria-hidden={!projectInfoOpen} inert={!projectInfoOpen ? '' : undefined}>
-                  {projectHeaderMeta.length > 0 ?
-                  <div className="mamage-project-info-meta">
-                      {projectHeaderMeta.map((item) => <span key={item}>{item}</span>)}
-                    </div> :
-                  null}
-                  <div className="mamage-project-info-desc">描述：{projectHeaderDescriptionText}</div>
-                  {projectHeaderOrigin ? <div className="mamage-project-info-desc">来自：{projectHeaderOrigin}</div> : null}
-                </div> :
-                null}
-          </div>
-
-          {!isMobileHeader ?
-              <>
-              <nav className="mamage-nav-links" aria-label="主导航">
-                {navItems.map((item) => renderNavItem(item))}
-              </nav>
-            </> :
-              null}
-          </div>
+                    onClick={currentProjectId ? handleAlbumHeaderBack : () => setMobileNavVisible(prev => !prev)}>
+                    {currentProjectId ? <IconChevronLeft /> : <><span /><span /><span /></>}
+                  </button>}
+                  <button type="button"
+                    ref={albumMobileHeader ? headerTitleRef : undefined}
+                    onClick={albumMobileHeader ? toggleProjectInfo : handleBackToList}
+                    className={`mamage-brand-button${albumMobileHeader ? ' is-project-title' : ''}`}
+                    title={albumMobileHeader ? '查看相册信息' : currentProjectId ? '返回项目列表' : '返回首页'}
+                    aria-expanded={albumMobileHeader ? projectInfoOpen : undefined}
+                    aria-controls={albumMobileHeader ? 'mamage-album-header-info' : undefined}>
+                    {albumMobileHeader ? <>
+                      <span className="mamage-project-title-text">{projectHeaderTitle}</span>
+                      <IconChevronRight className="mamage-album-info-chevron" aria-hidden="true" />
+                    </> : <span className="mamage-brand-name">{isMobileHeader ? 'MaMage 图库' : 'MaMage'}</span>}
+                  </button>
+                </div>
+                {albumMobileHeader ? albumHeaderInfo : null}
+              </div>
+              {!isMobileHeader && <nav className="mamage-nav-links" aria-label="主导航">
+                {navItems.map(item => renderNavItem(item))}
+              </nav>}
+            </div>
           </div>
 
           <div className="mamage-nav-actions">
-            <div className="mamage-nav-search-group" data-glass="clear" data-personal={personalView}>
-            {personalView ? <span className="mamage-personal-header-label">MaMage · 个人工具</span> : null}
-            <div className="mamage-nav-search-field" data-has-keyword={Boolean(keyword)}>
-              <input
+            <div className="mamage-nav-search-group" ref={headerSearchGroupRef} data-glass="clear" data-personal={personalView}
+              onBlur={event => {
+                if (!event.currentTarget.contains(event.relatedTarget)) {
+                  setHeaderPanel(current => current === 'search' ? null : current);
+                }
+              }}
+              onKeyDown={event => {
+                if (event.key !== 'Escape' || !isMobileHeader || isComposingKey(event)) return;
+                if (albumMobileHeader && headerPanel !== 'search') return;
+                event.stopPropagation();
+                setHeaderPanel(null);
+                if (albumMobileHeader) headerSearchSubmitRef.current?.focus({ preventScroll: true });
+                else headerSearchRef.current?.blur();
+              }}>
+              {personalView ? <span className="mamage-personal-header-label">MaMage · 个人工具</span> : null}
+              <div className="mamage-nav-search-field" data-has-keyword={Boolean(keyword)}>
+                <input
                   ref={headerSearchRef}
                   className="mamage-nav-search-input"
                   aria-label={currentProjectId ? '当前相册内智能检索' : folderSearchScope?.folderId === 'all' ? '当前小组内智能检索' : folderSearchScope ? '当前文件夹内智能检索' : '用自然语言搜索项目、照片、人物或场景'}
-                  placeholder={isMobileHeader && mobileHeaderPanel !== 'search' ? '搜索' : currentProjectId ? '在当前相册内搜索' : folderSearchScope ? `在「${folderSearchScope.name}」内搜索` : `试试：${searchSuggestion}`}
+                  placeholder={isMobileHeader && headerPanel !== 'search' ? albumMobileHeader ? '找图' : '搜索' : currentProjectId ? '在当前相册内搜索' : folderSearchScope ? `在「${folderSearchScope.name}」内搜索` : `试试：${searchSuggestion}`}
                   value={keyword}
-                  onFocus={() => {if (isMobileHeader) {setProjectInfoOpen(false);setMobileHeaderPanel('search');}}}
-                  onBlur={(event) => {
-                    if (!event.currentTarget.closest('.mamage-nav-search-group')?.contains(event.relatedTarget)) {
-                      setMobileHeaderPanel((current) => current === 'search' ? null : current);
-                    }
-                  }}
-                  onChange={(event) => setKeyword(event.target.value)}
-                  onKeyDown={(event) => {
-                    if (event.key === 'Escape' && isMobileHeader) {setMobileHeaderPanel(null);event.currentTarget.blur();}
+                  onFocus={() => { if (isMobileHeader) setHeaderPanel('search'); }}
+                  onChange={event => setKeyword(event.target.value)}
+                  onKeyDown={event => {
                     if (event.key === 'Enter' && !isComposingKey(event)) handleSearchSubmit();
                   }} />
-                
-              {keyword ?
-                <button
-                  type="button"
-                  className="mamage-search-clear"
-                  aria-label="清空搜索"
-                  onClick={handleSearchClear}>
-                  
-                  ×
-                </button> :
-                null}
-              <button
-                  type="button"
-                  className="mamage-search-submit"
-                  aria-label="搜索"
+
+                {keyword ? <button type="button" className="mamage-search-clear" aria-label="清空搜索"
+                  onPointerDown={holdAlbumSearchFocus}
                   onClick={() => {
-                    if (isMobileHeader && projectInfoOpen) {
-                      setProjectInfoOpen(false);setMobileHeaderPanel('search');
-                      requestAnimationFrame(() => headerSearchRef.current?.focus());
+                    if (currentProjectId) headerSearchRef.current?.focus({ preventScroll: true });
+                    handleSearchClear();
+                  }}>×</button> : null}
+                {(!currentProjectId || isMobileHeader) && <button type="button" className="mamage-search-submit"
+                  ref={headerSearchSubmitRef} aria-label="搜索" onPointerDown={holdAlbumSearchFocus}
+                  onClick={() => {
+                    if (albumMobileHeader && headerPanel !== 'search') {
+                      // Focus during the tap so mobile browsers can open the on-screen keyboard.
+                      flushSync(() => setHeaderPanel('search'));
+                      headerSearchRef.current?.focus({ preventScroll: true });
                     } else handleSearchSubmit();
                   }}>
-                  
-                <span className="mamage-search-symbol" aria-hidden="true" />
-              </button>
-            </div>
+                  <span className="mamage-search-symbol" aria-hidden="true" />
+                </button>}
+              </div>
 
-            <button type="button" className="mamage-action-button is-primary mamage-desktop-search-button" onClick={handleSearchSubmit}>
-              搜索
-            </button>
+              <button type="button" className="mamage-action-button is-primary mamage-desktop-search-button" onClick={handleSearchSubmit}>
+                搜索
+              </button>
             </div>
 
             {showCreateAlbum ?
@@ -1027,16 +1066,18 @@ function AppSession() {
 
             <div className={`mamage-account-group${membershipSummary?.total > 0 ? ' has-membership-notification' : ''}`}>
             <ViewerDisplaySettings appearance={displaySettings.appearance} onChange={displaySettings.update}
-              compact={isMobileHeader} open={isMobileHeader ? mobileHeaderPanel === 'settings' : undefined}
-              onOpenChange={(open) => {if (isMobileHeader) {setMobileHeaderPanel((current) => open ? 'settings' : current === 'settings' ? null : current);if (open) setProjectInfoOpen(false);}}} />
+              compact={controlledHeaderMenus} open={controlledHeaderMenus ? headerPanel === 'settings' : undefined}
+              onOpenChange={open => changeHeaderMenu('settings', open)} />
             {currentUser ?
-              <GlassAccountMenu label={`${userName}，账户菜单${membershipSummary?.total ? `，${membershipSummary.total} 条组织通知` : ''}`} compactContent={isMobileHeader ? Array.from(userName)[0] : undefined}
-              open={isMobileHeader ? mobileHeaderPanel === 'account' : undefined}
-              onOpenChange={(open) => {if (isMobileHeader) {setMobileHeaderPanel((current) => open ? 'account' : current === 'account' ? null : current);if (open) setProjectInfoOpen(false);}}}
+              <GlassAccountMenu label={`${userName}，账户菜单${membershipSummary?.total ? `，${membershipSummary.total} 条组织通知` : ''}`} compactContent={albumMobileHeader ?
+                <span className="mamage-album-avatar" aria-hidden="true">{Array.from(userName)[0]}</span> :
+                isMobileHeader ? Array.from(userName)[0] : undefined}
+              open={controlledHeaderMenus ? headerPanel === 'account' : undefined}
+              onOpenChange={open => changeHeaderMenu('account', open)}
               triggerContent={<>
                   <span className="mamage-user-name">{userName}</span>
                   {workspaceInfo ? <span className="mamage-user-email">
-                    {personalView || personalOnly ? '个人工具' : workspaceInfo.units.find((unit) => Number(unit.id) === Number(workspaceInfo.activeUnitId))?.name || '历史相册'}
+                    {personalView || personalOnly ? '个人工具' : workspaceLabel}
                   </span> : null}
                   <IconChevronRight className="mamage-user-chevron" />
                 </>}>
@@ -1080,7 +1121,8 @@ function AppSession() {
 
               <button
                 type="button"
-                className="mamage-action-button is-secondary"
+                className="mamage-action-button is-secondary mamage-header-login"
+                aria-label="管理员登录"
                 onClick={() => {
                   try {
                     navigate('/login');
@@ -1090,7 +1132,7 @@ function AppSession() {
                   }
                 }}>
                 
-                管理员登录
+                {albumMobileHeader ? '登录' : '管理员登录'}
               </button>
               }
             </div>
@@ -1098,18 +1140,19 @@ function AppSession() {
         </div>
 
         {currentProjectId && !isMobileHeader ?
-        <div className="mamage-desktop-project-notch" data-glass="clear" aria-label="相册信息">
-            <button type="button" className="mamage-desktop-project-title" aria-label="返回上一页" title="返回上一页" onClick={handleBackToList}>
-              <IconChevronLeft />{projectHeaderTitle}
+          <div className="mamage-desktop-project-notch" data-glass="clear" ref={headerInfoRef}>
+            <button type="button" className="mamage-menu-trigger is-back" aria-label="返回上一页"
+              title="返回上一页" onClick={handleAlbumHeaderBack}><IconChevronLeft /></button>
+            <button type="button" className="mamage-desktop-project-title" ref={headerTitleRef}
+              title="查看相册信息" aria-controls="mamage-album-header-info" aria-expanded={projectInfoOpen}
+              onClick={toggleProjectInfo}>
+              <span className="mamage-project-title-text">{projectHeaderTitle}</span>
+              <IconChevronRight className="mamage-album-info-chevron" aria-hidden="true" />
             </button>
-            {projectHeaderMeta.length > 0 ?
-          <span className="mamage-notch-meta">
-                {projectHeaderMeta.map((item) => <span key={item}>{item}</span>)}
-              </span> :
-          null}
-            <span className="mamage-notch-description">描述：{projectHeaderDescriptionText}</span>
+            {projectHeaderMeta.length > 0 ? <span className="mamage-notch-meta">{projectHeaderMeta[0]}</span> : null}
+            {albumHeaderInfo}
           </div> :
-        null}
+          null}
 
         {isMobileHeader && mobileNavVisible ?
         <>

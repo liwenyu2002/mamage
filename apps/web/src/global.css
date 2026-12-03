@@ -1241,6 +1241,324 @@
     }
 }
 
+/* Album header context and its controls. Other pages retain their shared navigation layout. */
+:root .mamage-header.is-project-detail .mamage-album-info-chevron {
+    width: 14px;
+    height: 14px;
+    flex: 0 0 14px;
+    color: var(--glass-muted);
+    transform: rotate(90deg);
+}
+
+:root .mamage-header.is-project-detail [aria-expanded="true"] > .mamage-album-info-chevron {
+    transform: rotate(-90deg);
+}
+
+:root .mamage-header.is-project-detail :is(
+    .mamage-menu-trigger, .mamage-brand-button.is-project-title, .mamage-desktop-project-title,
+    .mamage-search-clear, .mamage-search-submit, .mamage-desktop-search-button,
+    .glass-settings-trigger, .mamage-user-chip, .mamage-header-login, .mamage-project-info-panel
+):focus-visible,
+:root .mamage-header.is-project-detail .mamage-nav-search-group:has(.mamage-nav-search-input:focus-visible) {
+    outline: 2px solid var(--glass-focus);
+    outline-offset: -2px;
+}
+
+:root .mamage-header.is-project-detail .mamage-project-info-location {
+    padding-block: 8px;
+    border-top: 1px solid var(--glass-line);
+    border-bottom: 1px solid var(--glass-line);
+    color: var(--glass-muted);
+    font-size: 12px;
+    line-height: 1.5;
+    overflow-wrap: anywhere;
+}
+
+:root .mamage-header.is-project-detail .mamage-project-info-location span {
+    margin-inline-start: 4px;
+    color: var(--glass-ink);
+    font-weight: 650;
+}
+
+:root .mamage-header.is-project-detail .mamage-project-info-desc {
+    display: block;
+    overflow-wrap: anywhere;
+    color: var(--glass-ink);
+    line-height: 1.5;
+}
+
+:root .mamage-header.is-desktop-header.is-project-detail .mamage-desktop-project-notch {
+    z-index: 1;
+    margin: 10px 0 0;
+    padding: 0 14px 0 2px;
+    overflow: visible;
+    justify-content: flex-start;
+    column-gap: 6px;
+    white-space: normal;
+}
+
+:root .mamage-header.is-desktop-header.is-project-detail .mamage-desktop-project-notch .mamage-menu-trigger {
+    display: grid;
+    place-items: center;
+    flex: 0 0 44px;
+    height: 44px;
+    background: transparent;
+    border: 0;
+    box-shadow: none;
+    color: var(--glass-ink);
+}
+
+:root .mamage-header.is-desktop-header.is-project-detail .mamage-desktop-project-title {
+    min-height: 44px;
+    max-width: min(75vw, 840px);
+    padding: 6px 8px;
+    border-radius: 14px;
+    color: var(--glass-ink);
+    text-align: start;
+}
+
+:root .mamage-header.is-desktop-header.is-project-detail .mamage-project-title-text {
+    white-space: normal;
+    overflow-wrap: anywhere;
+    font-size: 16px;
+    line-height: 1.4;
+}
+
+:root .mamage-header.is-desktop-header.is-project-detail .mamage-notch-meta {
+    color: var(--glass-control-muted);
+    font-size: 12px;
+}
+
+:root .mamage-header.is-desktop-header.is-project-detail .mamage-project-info-panel {
+    position: absolute;
+    inset: calc(100% + 6px) auto auto 0;
+    width: min(490px, 85vw);
+    max-height: min(360px, 55dvh);
+    padding: 12px 16px 16px;
+    overflow: auto;
+}
+
+:root .mamage-header.is-desktop-header.is-project-detail .mamage-project-info-location {
+    padding-block-start: 0;
+    border-top: 0;
+}
+
+:root .mamage-header.is-desktop-header.is-project-detail .mamage-nav-search-input {
+    padding-inline-end: 10px;
+}
+
+:root .mamage-header.is-desktop-header.is-project-detail .mamage-nav-search-field[data-has-keyword="true"] .mamage-nav-search-input {
+    padding-inline-end: 38px;
+}
+
+:root .mamage-header.is-desktop-header.is-project-detail .mamage-search-clear {
+    right: 4px;
+}
+
+:root .mamage-header.is-desktop-header.is-project-detail .mamage-account-group .mamage-user-menu {
+    width: 288px;
+}
+
+:root .mamage-header.is-desktop-header.is-project-detail .mamage-account-group .mamage-account-surface {
+    width: 100%;
+}
+
+:root .mamage-header.is-desktop-header.is-project-detail .mamage-account-group .glass-settings-slot {
+    width: 44px;
+    height: 44px;
+    flex: 0 0 44px;
+    transform: none;
+}
+
+:root .mamage-header.is-desktop-header.is-project-detail .glass-settings-slot > .glass-settings-trigger {
+    width: 44px;
+    height: 44px;
+}
+
+:root .mamage-header.is-desktop-header.is-project-detail .glass-settings {
+    top: 50px;
+    width: 240px;
+    visibility: hidden;
+}
+
+:root .mamage-header.is-desktop-header.is-project-detail .glass-settings.is-open {
+    visibility: visible;
+}
+
+@media (max-width: 1024px) {
+    :root .mamage-header.is-mobile-header.is-project-detail {
+        --album-header-control: 44px;
+    }
+
+    :root .mamage-header.is-mobile-header.is-project-detail .mamage-topbar.is-project-detail {
+        grid-template-columns: minmax(0, 1fr) clamp(84px, 23vw, 108px) repeat(2, var(--album-header-control));
+        min-height: var(--album-header-control);
+    }
+
+    :root .mamage-header.is-mobile-header.is-project-detail[data-title-open="true"] .mamage-topbar.is-project-detail {
+        grid-template-columns: minmax(0, 1fr) var(--album-header-control) repeat(2, var(--album-header-control));
+    }
+
+    :root .mamage-header.is-mobile-header.is-project-detail[data-search-open="true"] .mamage-topbar.is-project-detail {
+        grid-template-columns: var(--album-header-control) minmax(0, 1fr) repeat(2, var(--album-header-control));
+    }
+
+    :root .mamage-header.is-mobile-header.is-project-detail .mamage-nav-brand-slot,
+    :root .mamage-header.is-mobile-header.is-project-detail .mamage-nav-brand-group,
+    :root .mamage-header.is-mobile-header.is-project-detail :is(.mamage-nav-search-group, .mamage-nav-search-field) {
+        min-height: var(--album-header-control);
+        height: var(--album-header-control);
+    }
+
+    :root .mamage-header.is-mobile-header.is-project-detail .mamage-nav-brand-group {
+        padding-inline: 0 6px;
+    }
+
+    :root .mamage-header.is-mobile-header.is-project-detail[data-title-open="true"] .mamage-nav-brand-group {
+        height: var(--album-unfold-height, var(--album-header-control));
+        max-height: calc(100vh - 24px);
+        max-height: calc(100dvh - 24px);
+        overflow-y: auto;
+        overscroll-behavior: contain;
+    }
+
+    :root .mamage-header.is-mobile-header.is-project-detail[data-search-open="true"] .mamage-nav-brand-group {
+        padding-inline: 0;
+    }
+
+    :root .mamage-header.is-mobile-header.is-project-detail .mamage-brand-area {
+        gap: 0;
+        min-height: var(--album-header-control);
+    }
+
+    :root .mamage-header.is-mobile-header.is-project-detail :is(.mamage-menu-trigger, .mamage-search-submit) {
+        width: var(--album-header-control);
+        height: var(--album-header-control);
+        flex: 0 0 var(--album-header-control);
+        right: 0;
+        color: var(--glass-ink);
+    }
+
+    :root .mamage-header.is-mobile-header.is-project-detail:not([data-search-open="true"]) .mamage-brand-button.is-project-title {
+        display: flex;
+        align-items: center;
+        gap: 2px;
+        min-height: var(--album-header-control);
+        border-radius: 12px;
+    }
+
+    :root .mamage-header.is-mobile-header.is-project-detail .mamage-project-title-text {
+        display: -webkit-box;
+        -webkit-box-orient: vertical;
+        -webkit-line-clamp: 2;
+        white-space: normal;
+        overflow-wrap: anywhere;
+        font-size: 14px;
+        line-height: 1.3;
+        color: var(--glass-ink);
+    }
+
+    :root .mamage-header.is-mobile-header.is-project-detail[data-title-open="true"] .mamage-project-title-text {
+        display: block;
+        font-size: 15px;
+    }
+
+    :root .mamage-header.is-mobile-header.is-project-detail .mamage-project-info-panel {
+        max-height: none;
+        padding-inline: 12px 6px;
+    }
+
+    :root .mamage-header.is-mobile-header.is-project-detail .mamage-project-info-meta {
+        border-top: 0;
+        padding-top: 6px;
+    }
+
+    :root .mamage-header.is-mobile-header.is-project-detail .mamage-nav-search-group {
+        max-width: none;
+    }
+
+    :root .mamage-header.is-mobile-header.is-project-detail .mamage-nav-search-input {
+        height: var(--album-header-control);
+        padding-inline: 9px var(--album-header-control);
+    }
+
+    :root .mamage-header.is-mobile-header.is-project-detail:not([data-search-open="true"]) .mamage-nav-search-input {
+        font-size: 14px;
+    }
+
+    :root .mamage-header.is-mobile-header.is-project-detail:not([data-search-open="true"]) .mamage-search-clear {
+        visibility: hidden;
+    }
+
+    :root .mamage-header.is-mobile-header.is-project-detail:not([data-search-open="true"]) .mamage-nav-search-field[data-has-keyword="true"] .mamage-nav-search-input {
+        padding-inline-end: var(--album-header-control);
+    }
+
+    :root .mamage-header.is-mobile-header.is-project-detail .mamage-search-clear {
+        right: var(--album-header-control);
+        width: 36px;
+        height: var(--album-header-control);
+    }
+
+    :root .mamage-header.is-mobile-header.is-project-detail .mamage-nav-search-field[data-has-keyword="true"] .mamage-nav-search-input {
+        padding-inline-end: calc(var(--album-header-control) + 36px);
+    }
+
+    :root .mamage-header.is-mobile-header.is-project-detail :is(.mamage-user-menu, .glass-settings-slot),
+    :root .mamage-header.is-mobile-header.is-project-detail .glass-settings-slot.is-open {
+        width: var(--album-header-control);
+        max-width: var(--album-header-control);
+        height: var(--album-header-control);
+        flex-basis: var(--album-header-control);
+    }
+
+    :root .mamage-header.is-mobile-header.is-project-detail :is(.mamage-account-surface, .mamage-user-chip, .glass-settings-slot > .glass-settings-trigger) {
+        width: var(--album-header-control);
+    }
+
+    :root .mamage-header.is-mobile-header.is-project-detail :is(.mamage-user-chip, .glass-settings-slot > .glass-settings-trigger) {
+        height: var(--album-header-control);
+    }
+
+    :root .mamage-header.is-mobile-header.is-project-detail .mamage-user-menu > .glass-unfold-body {
+        width: min(320px, calc(100vw - max(8px, env(safe-area-inset-left)) - max(8px, env(safe-area-inset-right))));
+        top: calc(var(--album-header-control) + 6px);
+    }
+
+    :root .mamage-header.is-mobile-header.is-project-detail .glass-settings {
+        top: calc(var(--album-header-control) + 6px);
+        right: calc(-1 * (var(--album-header-control) + 6px));
+    }
+
+    :root .mamage-header.is-mobile-header.is-project-detail .mamage-header-login {
+        min-height: var(--album-header-control);
+        padding-inline: 0;
+    }
+
+    :root .mamage-header.is-mobile-header.is-project-detail .mamage-album-avatar {
+        display: grid;
+        place-items: center;
+        width: 28px;
+        height: 28px;
+        border-radius: 50%;
+        background: var(--glass-active);
+        box-shadow: inset 0 0 0 1px var(--glass-line);
+    }
+
+    :root .mamage-header.is-mobile-header.is-project-detail .mamage-account-summary {
+        display: grid;
+    }
+
+    :root .mamage-header.is-mobile-header.is-project-detail .mamage-account-summary :is(.mamage-user-name, .mamage-user-email) {
+        display: block;
+        min-height: 0;
+        max-width: 100%;
+        text-align: start;
+        white-space: normal;
+        overflow-wrap: anywhere;
+    }
+}
+
 @media (prefers-reduced-motion: reduce) {
     .mamage-shell::before,
     .mamage-shell::after,
