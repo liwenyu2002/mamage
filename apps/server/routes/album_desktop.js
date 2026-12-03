@@ -2,20 +2,21 @@ const express = require('express');
 const desktopDao = require('../lib/queries/album_desktop');
 const { pool } = require('../db');
 const { requirePermission } = require('../lib/permissions');
-const { resolveWorkspace, projectListScope, unitRoleAllows, metadataEditScope, sendWorkspaceError } = require('../lib/workspace_access');
+const { resolveWorkspace, projectListScope, positiveId, unitRoleAllows, metadataEditScope, sendWorkspaceError } = require('../lib/workspace_access');
 const { buildMediaUrl } = require('../lib/media_access');
 const { photoOwnerFilter } = require('../lib/access_policy');
 const { listSharedAlbums } = require('../lib/shared_albums');
 const { syncFolderShares, listFolderShares } = require('../lib/folder_shares');
 const { desktopSharingStatuses } = require('../lib/card_sharing_status');
 const { albumActivityYear, canReadFolder, validProjectIds, invalid, json, validateGroups, validatePreferences, authorizeFolderChanges } = require('../lib/album_desktop');
+const { readAlbumHeaderLocation } = require('../lib/album_header_location');
 const router = express.Router();
 
 router.use(requirePermission('photos.view'));
 router.use((req, res, next) => { res.set('Cache-Control', 'no-store'); next(); });
 
-async function context(req) {
-  const workspace = await resolveWorkspace(req);
+async function context(req, db) {
+  const workspace = await resolveWorkspace(req, db);
   if (!workspace.userId || !workspace.orgId) throw invalid('请登录后使用桌面', 401);
   return { ...workspace, unitKey: workspace.unitId || 0,
     canOrganize: workspace.enabled ? workspace.collegeAdmin || unitRoleAllows(workspace.role, 'edit')
@@ -101,6 +102,24 @@ router.get('/', async (req, res) => {
       scope: { userId: workspace.userId, organizationId: workspace.orgId, unitId: workspace.unitId },
       workspaceRevision: Number(shared?.revision || 0), userRevision: Number(personal?.revision || 0),
       canOrganize: workspace.canOrganize, canDeleteFolders: workspace.canDeleteFolders });
+  } catch (error) {
+    if (conn) await conn.rollback().catch(() => null);
+    fail(res, error);
+  } finally { conn?.release(); }
+});
+
+router.get('/location/:projectId', async (req, res) => {
+  let conn;
+  try {
+    const projectId = positiveId(req.params.projectId), shareId = positiveId(req.query.shareId);
+    if (!projectId || (req.query.shareId != null && !shareId)) throw invalid('相册或共享标识无效');
+    conn = await pool.getConnection();
+    await desktopDao.setRepeatableRead(conn);
+    await conn.beginTransaction();
+    const workspace = await context(req, conn);
+    const location = await readAlbumHeaderLocation(req, conn, workspace, projectId, shareId);
+    await conn.commit();
+    res.json(location);
   } catch (error) {
     if (conn) await conn.rollback().catch(() => null);
     fail(res, error);

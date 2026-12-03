@@ -1,0 +1,58 @@
+.mamage-project-info-location {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+}
+
+.mamage-project-info-location .mamage-project-location-label {
+  flex: 0 0 auto;
+}
+
+.mamage-project-location-paths {
+  min-width: 0;
+  color: var(--glass-ink);
+  font-weight: 650;
+}
+
+.mamage-project-location-paths > div + div {
+  margin-top: 4px;
+}
+
+.mamage-project-location-segment {
+  display: inline-block;
+  max-width: 100%;
+  vertical-align: bottom;
+  white-space: pre-wrap;
+}
+
+.mamage-project-location-link,
+.mamage-project-location-status button {
+  color: inherit;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+.mamage-project-location-link:hover,
+.mamage-project-location-status button:hover {
+  color: var(--glass-focus);
+}
+
+.mamage-project-location-link:focus-visible,
+.mamage-project-location-status button:focus-visible {
+  outline: 2px solid var(--glass-focus);
+  outline-offset: 2px;
+  border-radius: 2px;
+}
+
+.mamage-project-location-status {
+  color: var(--glass-muted);
+  font-weight: normal;
+}
+
+.mamage-project-location-status button {
+  background: none;
+  border: 0;
+  font: inherit;
+  padding: 2px 4px;
+  cursor: pointer;
+}

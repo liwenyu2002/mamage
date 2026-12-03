@@ -35,6 +35,7 @@ import useNavigation, { useNavigationScroll } from './useNavigation';
 import { navigate, goBack, navigatePhotoSearch, openMediaRoute, closeMediaRoute } from './utils/navigation';
 import AppLoadingState from './ui/AppLoadingState';
 import AlbumHeaderInfo from './ui/AlbumHeaderInfo';
+import { albumHeaderLocationKey, storeHeaderLocation } from './ui/albumHeaderLocation';
 import useMembershipNotifications from './useMembershipNotifications';
 import './WorkspaceJoin.css';
 
@@ -138,7 +139,7 @@ function AppSession() {
   const routeQuery = routeUrl.searchParams.get('q') || '';
   const isDemoPath = /^\/demo\/?$/i.test(routeUrl.pathname);
   const libraryRoute = routeUrl.pathname === '/' || isDemoPath;
-  const listRoute = libraryRoute && !routeUrl.searchParams.get('projectId');
+  const listRoute = libraryRoute && !routeUrl.searchParams.get('projectId') && !routeUrl.searchParams.has('sharedFolder');
   const globalQuery = libraryRoute && !routeUrl.searchParams.has('projectId') &&
   !routeUrl.searchParams.has('folder') && !routeUrl.searchParams.has('sharedFolder') ? routeQuery : '';
   const photoSearchMode = Boolean(globalQuery);
@@ -206,6 +207,7 @@ function AppSession() {
   const [headerPanel, setHeaderPanel] = React.useState(null);
   const projectInfoOpen = headerPanel === 'title';
   const headerInfoRef = React.useRef(null);
+  const [albumLocationCache] = React.useState(() => new Map());
   const headerTitleRef = React.useRef(null);
   const headerAlbumContentRef = React.useRef(null);
   const headerSearchGroupRef = React.useRef(null);
@@ -522,7 +524,7 @@ function AppSession() {
 
   const closePhotoPreview = React.useCallback(() => closeMediaRoute('previewId'), []);
 
-  const handleSelectProject = React.useCallback((projectId, photo = {}) => {
+  const handleSelectProject = React.useCallback((projectId, photo = {}, location) => {
     handleInitialUploadHandled();
     const photoId = photo?.photoId == null ? null : String(photo.photoId).trim() || null;
     try {
@@ -533,12 +535,19 @@ function AppSession() {
       url.searchParams.delete('focusPhotoId');
       if (photoId) url.searchParams.set('photoId', photoId);else
       url.searchParams.delete('photoId');
-      if (navigate(url)) setPendingOpenPhotoSrc(photo?.src || null);
+      const desktopSort = location?.desktopSort;
+      if (navigate(url, { initialViews: desktopSort ? { desktopSort } : {} })) {
+        if (location && location.unitId !== undefined && pageWorkspaceId !== undefined &&
+          Number(location.unitId || 0) === Number(pageWorkspaceId || 0)) {
+          storeHeaderLocation(albumLocationCache, albumHeaderLocationKey(url, currentUser?.id, pageWorkspaceId), location, url);
+        }
+        setPendingOpenPhotoSrc(photo?.src || null);
+      }
     } catch (e) {
 
 
       // ignore
-    }}, [handleInitialUploadHandled, isDemoPath]);
+    }}, [handleInitialUploadHandled, isDemoPath, currentUser?.id, pageWorkspaceId, albumLocationCache]);
   const handleBackToList = React.useCallback(() => {
     handleInitialUploadHandled();
     const url = new URL(window.location.href);
@@ -764,12 +773,12 @@ function AppSession() {
 
   const userName = String(currentUser?.name || currentUser?.displayName || '账户').trim() || '账户';
   const workspaceLabel = activeWorkspaceUnit?.name || (workspaceInfo ? '历史相册' : isDemoPath ? 'MaMage 图库' : '相册库');
+  const headerLocationKey = albumHeaderLocationKey(routeUrl, currentUser?.id, pageWorkspaceId);
   const albumHeaderInfo = currentProjectId ? <AlbumHeaderInfo
-    key={`${currentUser?.id || 'demo'}:${currentProjectId}`} open={projectInfoOpen} mobile={isMobileHeader}
+    key={headerLocationKey} open={projectInfoOpen && routeUrl.searchParams.get('projectId') === currentProjectId} mobile={isMobileHeader}
     meta={projectHeaderMeta} description={projectHeaderDescriptionText} origin={projectHeaderOrigin}
-    workspace={workspaceLabel} workspaceId={isDemoPath ? undefined : pageWorkspaceId}
-    folderId={isDemoPath ? null : routeUrl.searchParams.get('folder')} shareId={isDemoPath ? null : routeUrl.searchParams.get('sharedFolder')}
-    sharedPath={routeUrl.searchParams.get('sharedPath')} /> : null;
+    workspace={workspaceLabel} workspaceId={currentUser ? pageWorkspaceId : undefined}
+    locationKey={headerLocationKey} locationCache={albumLocationCache} url={routeUrl} demo={isDemoPath} desktopSort={route.entry.views.desktopSort} /> : null;
   const albumMobileHeader = Boolean(currentProjectId && isMobileHeader);
   const holdAlbumSearchFocus = event => {
     if (albumMobileHeader && document.activeElement === headerSearchRef.current) event.preventDefault();

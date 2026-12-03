@@ -1274,12 +1274,6 @@
     overflow-wrap: anywhere;
 }
 
-:root .mamage-header.is-project-detail .mamage-project-info-location span {
-    margin-inline-start: 4px;
-    color: var(--glass-ink);
-    font-weight: 650;
-}
-
 :root .mamage-header.is-project-detail .mamage-project-info-desc {
     display: block;
     overflow-wrap: anywhere;

@@ -59,7 +59,9 @@ function fixture() {
     { id: 'outside', name: 'Outside', kind: 'manual', parentId: null, projectIds: [78], createdBy: 7 }];
   db.prepare('INSERT INTO album_desktop_workspaces(organization_id,unit_key,state) VALUES (2,1,?)').run(JSON.stringify({ groups }));
   let wakes = 0, failure = null;
+  const queries = [];
   const query = async (raw, params = []) => {
+    queries.push(raw);
     if (/^SET TRANSACTION/.test(raw)) return [[]];
     if (failure && raw.includes(failure)) throw Error('injected failure');
     let sql = raw.replace(/\s+FOR (?:UPDATE|SHARE)\b/g, '').replace(/INSERT IGNORE/g, 'INSERT OR IGNORE').replace(/<=>/g, 'IS')
@@ -102,7 +104,7 @@ function fixture() {
       ownPhotosOnly: req.get('x-own-only') === '1' };
     req.user = { id: userId, organization_id: req.workspace.orgId }; next(); });
   app.use('/folder-shares', folderRouter); app.use('/desktop', desktopRouter); app.use('/share', shareRouter);
-  return { db, conn, pool, access, folders, shared, groups, app, mediaAcl, get wakes() { return wakes; }, inject: value => { failure = value; } };
+  return { db, conn, pool, access, folders, shared, groups, app, mediaAcl, queries, get wakes() { return wakes; }, inject: value => { failure = value; } };
 }
 async function serve(f, run) {
   const server = f.app.listen(0, '127.0.0.1'); await new Promise(resolve => server.once('listening', resolve));
@@ -553,5 +555,90 @@ test('overlapping folder grants never revoke an independent album share', async(
     assert.equal(active.length,1);assert.equal(active[0].folder_share_id,null);
     assert.equal(await f.access.canAccessProject(scope(2),{id:77,organization_id:2,unit_id:1},'read',f.pool),true);
     assert.equal(await f.access.canAccessProject(scope(2),{id:77,organization_id:2,unit_id:1},'metadata',f.pool),false);
+  });
+});
+
+test('album header location reads the current workspace paths without a catalog or private parents', async t => {
+  const f = fixture();
+  const photos = f.db.prepare('INSERT INTO photos(id,organization_id,unit_id,project_id,photographer_id,type,title) VALUES(?,2,1,?,7,?,?)');
+  const insert = f.db.prepare('INSERT INTO projects(id,organization_id,unit_id,admin_id,name,description) VALUES(?,2,1,7,?,?)');
+  for (let i = 100; i < 220; i++) {
+    insert.run(i, `校园影像档案第 ${i - 99} 辑`, '用于校园活动报道的合成样例资料。'.repeat(6));
+    photos.run(i, i, 'normal', '校园影像');
+  }
+  f.db.prepare('UPDATE album_desktop_workspaces SET state=? WHERE unit_key=1').run(JSON.stringify({ groups: [
+    ...f.groups,
+    { id: 'private', name: '个人归档', parentId: null, restrictedToUserId: 68, projectIds: [77] },
+    { id: 'visible', name: '可见分册', parentId: 'private', projectIds: [77] },
+    { id: 'smart', name: '相关影像', kind: 'smart', parentId: null, projectIds: [77] },
+  ] }));
+  await serve(f, async call => {
+    const desktop = await call('/desktop');
+    assert.equal(desktop.status, 200);
+    assert.equal(desktop.body.albums.length, 124);
+    f.queries.length = 0;
+    const position = await call('/desktop/location/77', { role: 'viewer' });
+    assert.equal(position.status, 200);
+    assert.equal(position.headers.get('cache-control'), 'no-store');
+    const byId = Object.fromEntries(position.body.groups.map(group => [group.id, group]));
+    assert.deepEqual(byId, {
+      child: { id: 'child', name: 'Child', parentId: 'root', projectIds: [77] },
+      root: { id: 'root', name: 'Root', parentId: null, projectIds: [] },
+      visible: { id: 'visible', name: '可见分册', parentId: null, projectIds: [77] },
+    });
+    assert.equal(position.body.rootView, 'all');
+    assert.ok(f.queries.every(sql => !/\bphotos\b|SELECT p\.id|\b(?:INSERT|UPDATE|DELETE)\b/i.test(sql)));
+    const fullBytes = Number(desktop.headers.get('content-length'));
+    const positionBytes = Number(position.headers.get('content-length'));
+    assert.ok(fullBytes > positionBytes * 50);
+    t.diagnostic(`Synthetic workspace HTTP JSON bytes: catalog ${fullBytes}, album location ${positionBytes}`);
+    assert.deepEqual((await call('/desktop/location/100')).body, { groups: [], rootView: 'all' });
+    assert.equal((await call('/desktop/location/77', { user: 67 })).status, 404);
+    assert.equal((await call('/desktop/location/99', { user: 68, unit: 1 })).status, 404);
+    assert.equal((await call('/desktop/location/77', { user: 90 })).status, 404);
+  });
+});
+
+test('album header location requires the exact live folder grant and stops at the shared root', async t => {
+  const f = fixture();
+  f.db.prepare('UPDATE album_desktop_workspaces SET state=? WHERE unit_key=1').run(JSON.stringify({ groups: [
+    ...f.groups.map(group => group.id === 'root' ? { ...group, parentId: 'outer' } : group),
+    { id: 'outer', name: '外层归档', parentId: null, projectIds: [77] },
+    { id: 'private', name: '私人归档', parentId: 'root', restrictedToUserId: 7, projectIds: [77] },
+  ] }));
+  await serve(f, async call => {
+    const share = await create(call, { targetUserId: 67 });
+    assert.equal(share.status, 201);
+    const id = share.body.id;
+    const branch = await call('/folder-shares/' + id, { user: 67 });
+    assert.equal(branch.status, 200);
+    f.queries.length = 0;
+    const request = '/desktop/location/77?shareId=' + id;
+    const position = await call(request, { user: 67, role: 'viewer' });
+    assert.equal(position.status, 200);
+    assert.deepEqual(position.body, {
+      groups: [
+        { id: 'child', name: 'Child', parentId: 'root', projectIds: [77] },
+        { id: 'root', name: 'Root', parentId: null, projectIds: [] },
+      ],
+      share: { id, folderId: 'root', originLabel: 'College / Source' },
+    });
+    assert.ok(f.queries.every(sql => !/\bphotos\b|\b(?:INSERT|UPDATE|DELETE)\b/i.test(sql)));
+    t.diagnostic(`Synthetic share HTTP JSON bytes: branch ${branch.headers.get('content-length')}, album location ${position.headers.get('content-length')}`);
+    assert.deepEqual((await call('/desktop/location/77', { user: 67 })).body,
+      { groups: [], rootView: null, sharedLocations: [position.body] });
+
+    // A stand-alone grant permits album access but does not authorize the named folder.
+    f.db.exec(`INSERT INTO internal_shares(organization_id,source_unit_id,target_unit_id,share_type,mode,project_id)
+      VALUES (2,1,2,'album','read',77)`);
+    assert.deepEqual((await call('/desktop/location/77', { user: 68 })).body, { groups: [], rootView: 'shared' });
+    assert.equal((await call(request, { user: 68 })).status, 404);
+    assert.equal((await call(request, { user: 67, unit: 3 })).status, 404);
+    assert.equal((await call('/desktop/location/78?shareId=' + id, { user: 67 })).status, 404);
+    f.db.prepare("UPDATE folder_shares SET expires_at='2026-10-21' WHERE id=?").run(id);
+    assert.equal((await call(request, { user: 67 })).status, 404);
+    f.db.prepare("UPDATE folder_shares SET expires_at=NULL, revoked_at='2026-10-21' WHERE id=?").run(id);
+    assert.equal((await call(request, { user: 67 })).status, 404);
+    assert.equal((await call('/desktop/location/77?shareId=invalid', { user: 67 })).status, 400);
   });
 });

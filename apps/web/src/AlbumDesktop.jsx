@@ -28,6 +28,7 @@ import useNavigation, { useNavigationState } from './useNavigation';
 import NewShares from './NewShares';
 import { sentRecords, ShareRecordStatus, useShareRecords } from './ShareRecords';
 import { navigate, goBack, withoutParams } from './utils/navigation';
+import { albumLibraryLocation } from './utils/albumLibraryLocation';
 import ScopedPhotoSearch from './ScopedPhotoSearch';
 
 import AlbumSharingStatus from './AlbumSharingStatus';
@@ -326,7 +327,10 @@ function DesktopContent({ initial, userId, workspaceName, organizationName, onOp
   }, []);
   const setOpened = (album, photo) => {
     if (!album) return;
-    onOpen(album.id, photo);
+    const inDesktop = albums.some(item => item.id === Number(album.id));
+    const inReceived = initial.sharedAlbums?.some(item => item.id === Number(album.id) && !item.viaFolderOnly);
+    const rootView = inDesktop ? 'all' : inReceived ? 'shared' : null;
+    onOpen(album.id, photo, rootView ? { groups: savedGroups, rootView, unitId: initial.scope.unitId, desktopSort: timeSort } : null);
   };
   const [directoryOpen, setDirectoryOpen] = React.useState(false);
   const [draggedAlbumId, setDraggedAlbumId] = React.useState(null);
@@ -498,11 +502,8 @@ function DesktopContent({ initial, userId, workspaceName, organizationName, onOp
   const availableToAdd = manualCollection ? enrichedAlbums.filter((album) => !album.groups.includes(currentGroup.id) && (
   !addQuery.trim() || album.name.toLowerCase().includes(addQuery.trim().toLowerCase()))) : [];
   const selectLocation = (folder, viewName = 'all') => {
-    const url = new URL(window.location.href);
-    ['folder', 'view', 'q', 'sharedFolder', 'sharedPath', 'photoId', 'focusPhotoId'].forEach((key) => url.searchParams.delete(key));
-    if (folder && folder !== 'all') url.searchParams.set('folder', folder);
-    if (DESKTOP_VIEWS.has(viewName)) url.searchParams.set('view', viewName);
-    navigateDesktop(url);
+    navigateDesktop(albumLibraryLocation(window.location.href, { folderId: folder,
+      view: DESKTOP_VIEWS.has(viewName) ? viewName : undefined }));
     setDraftQuery('');setDirectoryOpen(false);setJumpRequest(null);setActiveSection('desktop');
   };
   const selectGroup = (id) => selectLocation(id);
@@ -1291,20 +1292,19 @@ export default function AlbumDesktop({ currentUser, workspaceInfo, onOpen, onSha
   const [reload, setReload] = React.useState(0);
   const previousSharingOpen = React.useRef(sharingOpen);
   const sharedFolderId = new URL(route.url, window.location.origin).searchParams.get('sharedFolder');
-  const openSharedFolder = (id) => {
-    const url = new URL(window.location.href);url.searchParams.set('sharedFolder', String(id));url.searchParams.delete('folder');
-    ['q', 'view', 'sharedPath'].forEach((key) => url.searchParams.delete(key));
-    navigate(url);
-  };
+  const showingSharedFolder = Boolean(sharedFolderId);
+  const openSharedFolder = (id) => navigate(albumLibraryLocation(window.location.href, { shareId: id }));
   const closeSharedFolder = () => {
     goBack(withoutParams(window.location.href, ['sharedFolder', 'sharedPath']));
   };
   React.useEffect(() => {
+    if (showingSharedFolder) return undefined;
     let active = true;setInitial(null);setError('');
     loadAlbumDesktop().then((data) => {if (active) setInitial(data);}).catch((err) => {if (active) setError(err?.message || '桌面加载失败');});
     return () => {active = false;};
-  }, [currentUser?.id, workspaceInfo?.activeUnitId, reload]);
+  }, [currentUser?.id, workspaceInfo?.activeUnitId, reload, showingSharedFolder]);
   React.useEffect(() => {
+    if (showingSharedFolder) return undefined;
     let active = true,sequence = 0;
     const refresh = async () => {
       if (sharingOpen || document.hidden) return;
@@ -1320,10 +1320,10 @@ export default function AlbumDesktop({ currentUser, workspaceInfo, onOpen, onSha
     previousSharingOpen.current = sharingOpen;
     document.addEventListener('visibilitychange', refresh);
     return () => {active = false;document.removeEventListener('visibilitychange', refresh);};
-  }, [currentUser?.id, workspaceInfo?.activeUnitId, sharingOpen]);
+  }, [currentUser?.id, workspaceInfo?.activeUnitId, sharingOpen, showingSharedFolder]);
+  if (sharedFolderId) return <SharedFolderView shareId={sharedFolderId} onOpen={onOpen} onBack={closeSharedFolder} folderStyle={folderStyle} />;
   if (error) return <div className="desktop-load-state" role="alert"><p>{error}</p><Button onClick={() => setReload((n) => n + 1)}>重新加载</Button></div>;
   if (!initial) return <DesktopSkeleton />;
-  if (sharedFolderId) return <SharedFolderView shareId={sharedFolderId} onOpen={onOpen} onBack={closeSharedFolder} folderStyle={folderStyle} />;
   const workspaceName = workspaceInfo?.units?.find((unit) => Number(unit.id) === Number(workspaceInfo.activeUnitId))?.name || '历史相册';
   return <DesktopContent footer={footer} key={`${currentUser.id}-${workspaceInfo?.activeUnitId || 'legacy'}-${reload}`} initial={initial} userId={String(currentUser.id)} workspaceName={workspaceName}
   organizationName={currentUser.organizationName || currentUser.organization_name || '当前组织'} onOpen={onOpen} onShare={onShare} sharingOpen={sharingOpen} onOpenSharedFolder={openSharedFolder}

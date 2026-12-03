@@ -49,6 +49,12 @@ export function folderPath(group, groups) {
   return path;
 }
 
+export function sharedFolderPath(group, groups, rootId) {
+  const path = folderPath(group, groups);
+  const rootIndex = path.findIndex(item => item.id === rootId);
+  return rootIndex >= 0 ? path.slice(rootIndex) : [];
+}
+
 export function folderBranchHeight(sourceId, groups) {
   return folderTree(groups).height.get(sourceId) || 1;
 }

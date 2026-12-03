@@ -4,12 +4,13 @@ import { IconChevronLeft, IconChevronRight, IconShare, IconGridView, IconListVie
 import { getFolderShare } from './services/workspaceService';
 import { resolveAssetUrl } from './services/request';
 import { CollectionCard } from './folders/GlassFolders';
-import { folderPath } from './folders/folderTree';
+import { folderById, sharedFolderPath } from './folders/folderTree';
 import ProjectCard from './ProjectCard';
 import CardSharingStatus from './CardSharingStatus';
 import SharingStatusLine from './SharingStatusLine';
 import useNavigation from './useNavigation';
 import { navigate, goBack } from './utils/navigation';
+import { sharedFolderLocation } from './utils/albumLibraryLocation';
 import './sharedAlbums.css';
 import './sharedFolderView.css';
 import './AlbumDesktop.css';
@@ -36,7 +37,7 @@ export function SharedFolders({ folders = [], onOpen, onPlace, onPin, pins = [],
   </section>;
 }
 
-export function FolderShareBrowser({ data, onOpen, onBack, folderStyle = 'glass', initialFolderId }) {
+export function FolderShareBrowser({ data, onOpen, onBack, folderStyle = 'glass', initialFolderId, shareId }) {
   const route = useNavigation();
   const { share } = data;
   const albums = React.useMemo(() => data.albums.map(album => ({ ...album, image: resolveAssetUrl(album.image) })), [data.albums]);
@@ -44,23 +45,19 @@ export function FolderShareBrowser({ data, onOpen, onBack, folderStyle = 'glass'
     direction: 'received', originLabel: share.originLabel, mode: share.mode,
   } })), [data.groups, share.originLabel, share.mode]);
   const selected = new URL(route.url, window.location.origin).searchParams.get('sharedPath') || initialFolderId || share.folderId;
-  const setSelected = id => {
-    const url = new URL(window.location.href);
-    if (id === share.folderId) url.searchParams.delete('sharedPath'); else url.searchParams.set('sharedPath', id);
-    url.searchParams.delete('q');
-    navigate(url);
-  };
-  const root = groups.find(group => group.id === share.folderId);
-  const current = groups.find(group => group.id === selected) || root;
-  if (!current) return <div className="desktop-load-state" role="alert">文件夹已不存在<Button onClick={onBack}>返回</Button></div>;
-  const path = folderPath(current, groups), children = groups.filter(group => group.parentId === current.id);
+  const location = id => sharedFolderLocation(window.location.href, shareId, id, share.folderId);
+  const setSelected = id => navigate(location(id));
+  const root = folderById(share.folderId, groups);
+  if (!root) return <div className="desktop-load-state" role="alert">文件夹已不存在<Button onClick={onBack}>返回</Button></div>;
+  const selectedPath = sharedFolderPath(folderById(selected, groups), groups, root.id);
+  const path = selectedPath.length ? selectedPath : [root];
+  const current = path.at(-1);
+  const children = groups.filter(group => group.parentId === current.id);
   const items = albums.filter(album => current.projectIds.includes(album.id));
   const back = () => {
     if (current.id === root.id) { onBack?.(); return; }
-    const url = new URL(window.location.href);
-    if (current.parentId && current.parentId !== root.id) url.searchParams.set('sharedPath', current.parentId);
-    else url.searchParams.delete('sharedPath');
-    goBack(url);
+    const parent = location(path.at(-2).id);
+    goBack(parent, { acceptPrevious: previous => previous === parent });
   };
   return <section className={`shared-folder-view${folderStyle === 'classic' ? ' is-classic' : ''}`} aria-label="共享文件夹内容">
     <nav className="acp-folder-breadcrumb" aria-label="共享文件夹位置"><button onClick={back}><IconChevronLeft />返回</button>
@@ -101,5 +98,7 @@ export default function SharedFolderView({ shareId, onOpen, onBack, folderStyle 
   if (!result || result.id !== shareId) return <div className="desktop-load-state" role="status">正在加载共享文件夹…</div>;
   if (result.data.copyFolderId) return <div className="desktop-load-state" role="status"><p>{result.data.share.copyStatus === 'failed' ? '部分相册复制失败，可在分享记录中重试' : result.data.share.copyStatus === 'ready' ? '独立副本已就绪' : '正在后台复制相册，已完成的部分可先查看'}</p>
     <Button onClick={() => navigate(`/?folder=${encodeURIComponent(result.data.copyFolderId)}`)}>打开副本文件夹</Button><Button onClick={onBack}>返回</Button></div>;
-  return <FolderShareBrowser key={shareId} data={result.data} onOpen={(album, photo) => onOpen(album.id, photo)} onBack={onBack} folderStyle={folderStyle} />;
+  return <FolderShareBrowser key={shareId} shareId={shareId} data={result.data}
+    onOpen={(album, photo) => onOpen(album.id, photo, { groups: result.data.groups, share: result.data.share,
+      unitId: result.data.share.targetUnitId })} onBack={onBack} folderStyle={folderStyle} />;
 }

@@ -7,15 +7,24 @@ const { createRequire } = require('node:module');
 const runtime = createRequire(path.resolve(__dirname, '../../server/package.json'));
 const { chromium } = runtime('playwright');
 const sharp = runtime('sharp');
-const artifacts = path.resolve(__dirname, '../../../.local/pro-ux');
+const artifacts = path.resolve(process.env.ALBUM_HEADER_ARTIFACTS || path.join(__dirname, '../../../.local/pro-ux'));
+const pathBefore = process.argv.includes('--path-before');
+const pathCheck = pathBefore || process.argv.includes('--path');
 const before = process.argv.includes('--before');
-const stage = before ? 'before' : 'after';
+const stage = before || pathBefore ? 'before' : 'after';
 const dist = path.resolve(process.env.ALBUM_HEADER_DIST || path.join(artifacts, `header-dist-${stage}`));
 const albumName = '秋季校园运动会纪实 · 开幕式、田径决赛与志愿服务影像归档';
 const userName = '编辑组值班摄影师';
 const workspaceName = '校园融媒体中心';
 const parentName = '秋季学期影像档案';
-const folderName = '校园体育活动';
+const folderName = '田径赛场';
+const middleName = '校园运动会';
+const otherAlbumName = '秋季校园运动会 · 志愿服务组';
+const rootAlbumName = '校园晨间记录';
+const outerName = '分享方内部归档';
+const sharedOnlyName = '学生摄影工作室 · 赛后记录';
+const folderOnlyName = '摄影协会 · 终点线记录';
+const publicPath = '/share/header-path-campus';
 const sourceName = '校园摄影协会 / 影像档案组';
 const colors = ['#819aa8', '#84978c', '#a39482', '#7c91a4', '#8f889e', '#a38b7d'];
 const photos = Array.from({ length: 24 }, (_, index) => ({
@@ -29,10 +38,27 @@ const album = {
   createdAt: '2026-11-24T09:00:00+08:00', updatedAt: '2026-11-25T17:15:00+08:00',
   coverThumbUrl: photos[0].thumbUrl, count: photos.length,
 };
+const sibling = { ...album, id: 2, name: otherAlbumName, groups: ['meet'], image: photos[3].thumbUrl };
+const rootAlbum = { ...album, id: 3, name: rootAlbumName, groups: [], image: photos[4].thumbUrl };
+const sharedAlbum = { ...album, id: 4, name: sharedOnlyName, unitId: 2, groups: [], isShared: true };
+const folderAlbum = { ...sharedAlbum, id: 5, name: folderOnlyName, groups: ['sports'], viaFolderOnly: true };
 const groups = [
   { id: 'term', name: parentName, parentId: null, projectIds: [] },
-  { id: 'sports', name: folderName, parentId: 'term', projectIds: [1] },
+  { id: 'meet', name: middleName, parentId: 'term', projectIds: [2] },
+  { id: 'sports', name: folderName, parentId: 'meet', projectIds: [1] },
+  { id: 'news', name: '校报专题', parentId: null, projectIds: [1] },
 ].map(group => ({ ...group, kind: 'manual', createdBy: 7, canEdit: true }));
+const catalog = [album, sibling, rootAlbum, ...Array.from({ length: 120 }, (_, index) => ({
+  ...rootAlbum, id: 1000 + index, name: `校园影像档案 · 第 ${index + 1} 辑`, description: rootAlbum.description.repeat(2),
+}))];
+const branch = groups.filter(group => group.id !== 'news' && group.id !== 'term')
+  .map(group => ({ ...group, parentId: group.id === 'meet' ? null : group.parentId, canEdit: false,
+    projectIds: group.id === 'sports' ? [1, 5] : group.projectIds }));
+const share = { id: 5, folderId: 'meet', targetUnitId: 1, originLabel: sourceName, mode: 'read' };
+const sharePayload = { share, groups: branch, albums: [album, sibling, folderAlbum].map(item => ({ ...item, canEdit: false })) };
+const locationEndpoint = '/api/album-desktop/location/';
+const positionRequest = endpoint => endpoint === '/api/album-desktop' || endpoint === '/api/folder-shares/5' ||
+  endpoint.startsWith(locationEndpoint);
 const sizes = [{ width: 420, height: 844 }, { width: 390, height: 844 },
   { width: 320, height: 640 }, { width: 1440, height: 900 }];
 
@@ -41,7 +67,7 @@ async function assetServer() {
   const types = { '.html': 'text/html', '.js': 'application/javascript', '.css': 'text/css', '.svg': 'image/svg+xml' };
   const server = http.createServer(async (request, response) => {
     const pathname = new URL(request.url, 'http://fixture.test').pathname;
-    const file = path.resolve(dist, pathname === '/' ? 'index.html' : pathname.slice(1));
+    const file = path.resolve(dist, ['/', '/demo', publicPath].includes(pathname) ? 'index.html' : pathname.slice(1));
     try {
       if (!file.startsWith(dist + path.sep)) throw new Error('Outside fixture directory');
       const body = await fs.readFile(file);
@@ -61,7 +87,8 @@ async function fixture(browser, base, viewport, images) {
     timezoneId: 'Asia/Shanghai', reducedMotion: 'reduce', serviceWorkers: 'block',
   });
   await context.addInitScript(() => localStorage.setItem('mamage_jwt_token', 'synthetic-album-header-session'));
-  const state = { activeUnitId: 1, errors: [], requests: [], writes: [] };
+  const state = { activeUnitId: 1, errors: [], requests: [], writes: [], failLocation: 0,
+    locationDelay: 0, denyShare: false, injectOutsideBranch: false };
   await context.route('**/*', route => {
     const request = route.request();
     const url = new URL(request.url());
@@ -71,7 +98,8 @@ async function fixture(browser, base, viewport, images) {
     if (endpoint.startsWith('/api/image/')) {
       return route.fulfill({ contentType: 'image/jpeg', body: images[Number(path.basename(endpoint, '.jpg'))] });
     }
-    state.requests.push({ endpoint, params: Object.fromEntries(url.searchParams) });
+    const record = { endpoint, params: Object.fromEntries(url.searchParams), scope: request.headers()['x-mamage-unit-id'] };
+    state.requests.push(record);
     if (request.method() !== 'GET') {
       if (endpoint === '/api/workspaces/active' && request.method() === 'POST') {
         const payload = request.postDataJSON();
@@ -87,17 +115,61 @@ async function fixture(browser, base, viewport, images) {
       permissions: ['projects.view', 'photos.view'] };
     else if (endpoint === '/api/workspaces') data = { enabled: true, activeUnitId: state.activeUnitId,
       units: [{ id: 1, name: workspaceName, role: 'manager' }, { id: 2, name: '学生摄影工作室', role: 'editor' }] };
-    else if (endpoint === '/api/projects/1') data = { ...album, images: photos };
-    else if (endpoint === '/api/projects/list') data = { list: [album], total: 1, hasMore: false };
-    else if (endpoint === '/api/album-desktop') data = { albums: [album], groups, sharedAlbums: [], sharedFolders: [],
+    else if (endpoint === '/api' + publicPath) {
+      assert.equal(request.headers().authorization, undefined);
+      const shareCode = 'header-path-campus';
+      data = url.searchParams.has('projectId') ?
+        { code: shareCode, shareCode, shareType: 'project', projectId: 1, title: albumName, photos: photos.slice(0, 1) } :
+        { code: shareCode, shareCode, shareType: 'folder', title: middleName, photos: [], folder: { ...sharePayload, public: true } };
+    } else if (/^\/api\/projects\/[1-5]$/.test(endpoint)) {
+      const project = [album, sibling, rootAlbum, sharedAlbum, folderAlbum][Number(endpoint.at(-1)) - 1];
+      data = { ...project, photos: photos.map(photo => ({ ...photo, projectId: project.id })) };
+    } else if (endpoint === '/api/projects/list') data = { list: [album, sibling, rootAlbum], total: 3, hasMore: false };
+    else if (endpoint === '/api/album-desktop') data = { albums: catalog, groups, sharedAlbums: [sharedAlbum], sharedFolders: [],
       preferences: { pins: [], recentItems: [], colors: {} }, scope: { userId: 7, unitId: state.activeUnitId },
       workspaceRevision: 1, userRevision: 1 };
-    else if (endpoint === '/api/folder-shares/5') data = { share: { folderId: 'term', originLabel: sourceName }, groups, albums: [album] };
-    else if (endpoint === '/api/photos' || endpoint === '/api/photos/search') {
+    else if (endpoint === '/api/folder-shares/5') {
+      data = state.injectOutsideBranch ? { ...sharePayload, groups: [
+        { id: 'outer', name: outerName, parentId: null, projectIds: [1] },
+        ...branch.map(group => group.id === 'meet' ? { ...group, parentId: 'outer' } : group),
+      ] } : sharePayload;
+    } else if (endpoint.startsWith(locationEndpoint)) {
+      const projectId = Number(endpoint.split('/').at(-1));
+      const shared = url.searchParams.has('shareId');
+      if (shared && (state.denyShare || ![1, 2, 5].includes(projectId))) {
+        record.status = 404;
+        return route.fulfill({ status: 404, json: { message: 'SHARE_NOT_FOUND' } });
+      }
+      const available = shared ? branch : groups;
+      const relevant = available.filter(group => [1, 5].includes(projectId) ? group.id !== (shared ? 'term' : '') :
+        projectId === 2 ? ['term', 'meet'].includes(group.id) : false);
+      if (shared && state.injectOutsideBranch) {
+        relevant.push({ id: 'outer', name: outerName, parentId: null, projectIds: [projectId] });
+        relevant[0] = { ...relevant[0], parentId: 'outer' };
+      }
+      const metadata = groups => groups.map(({ id, name, parentId, projectIds }) => ({
+        id, name, parentId, projectIds: projectIds.includes(projectId) ? [projectId] : [],
+      }));
+      const shareLocation = { id: share.id, folderId: share.folderId, originLabel: sourceName };
+      data = projectId === 5 && !shared ?
+        { groups: [], rootView: null, sharedLocations: [{ groups: metadata(branch), share: shareLocation }] } :
+        { groups: metadata(relevant), ...(shared ? { share: shareLocation }
+          : { rootView: projectId === 4 ? 'shared' : 'all' }) };
+    } else if (endpoint === '/api/photos' || endpoint === '/api/photos/search') {
       const list = endpoint.endsWith('/search') ? photos.slice(0, 1) : photos;
       data = { list, total: list.length, hasMore: false, search: { scope: 'album', projectId: 1 } };
     } else if (endpoint === '/api/projects/import-status') data = { statuses: {} };
     else if (endpoint === '/api/favorites') data = { favorites: [] };
+    if ((endpoint.startsWith(locationEndpoint) || (pathBefore && positionRequest(endpoint))) && state.failLocation > 0) {
+      state.failLocation--;
+      record.status = 500;
+      return route.fulfill({ status: 500, json: { message: '合成测试：读取失败' } });
+    }
+    record.status = 200;
+    record.bytes = Buffer.byteLength(JSON.stringify(data));
+    if (endpoint.startsWith(locationEndpoint) && state.locationDelay) {
+      return new Promise(resolve => setTimeout(resolve, state.locationDelay)).then(() => route.fulfill({ json: data }));
+    }
     return route.fulfill({ json: data });
   });
   const page = await context.newPage();
@@ -199,7 +271,9 @@ async function checkViewport(browser, base, viewport, images) {
       assert.equal(await title.evaluate(el => getComputedStyle(el).outlineStyle), 'solid');
       await page.keyboard.press('Enter');
       const details = header.getByRole('region', { name: '相册信息', exact: true });
-      await details.getByText(`${workspaceName} / ${parentName} / ${folderName}`, { exact: true }).waitFor();
+      await details.getByRole('link', { name: folderName, exact: true }).waitFor();
+      assert.equal((await details.locator('.mamage-project-location-paths').textContent()).trim(),
+        `${workspaceName} / ${parentName} / ${middleName} / ${folderName}`);
       await assertExpanded(title, true);
       assert.ok(await details.evaluate(node => {
         const bounds = node.getBoundingClientRect();
@@ -307,14 +381,16 @@ async function checkDirectEntries(browser, base, images) {
     await title.waitFor();
     assert.ok(!state.requests.some(request => request.endpoint === '/api/folder-shares/5'));
     await title.tap();
-    await details.getByText(`共享文件夹 / ${parentName} / ${folderName}`, { exact: true }).waitFor();
+    await details.getByRole('link', { name: folderName, exact: true }).waitFor();
+    assert.equal((await details.locator('.mamage-project-location-paths').textContent()).trim(),
+      `共享文件夹 / ${middleName} / ${folderName}`);
     await details.getByText(`来自：${sourceName}`, { exact: true }).waitFor();
     await button(header, '返回上一页').tap();
     await page.waitForURL(url => url.searchParams.get('sharedPath') === 'sports' && !url.searchParams.has('projectId'));
     await page.getByRole('heading', { name: folderName, exact: true }).waitFor();
 
-    await page.goto(base + '/?projectId=1');
-    await title.tap();
+    await page.goto(base + '/?projectId=3');
+    await button(header, rootAlbumName).tap();
     await details.getByText(workspaceName, { exact: true }).waitFor();
     const account = button(header, `${userName}，账户菜单`);
     await account.tap();
@@ -329,6 +405,248 @@ async function checkDirectEntries(browser, base, images) {
   }
 }
 
+const header = page => page.locator('.mamage-header.is-project-detail');
+const detailTitle = (page, name = albumName) => button(header(page), name);
+const panel = page => header(page).getByRole('region', { name: '相册信息' });
+const locationLink = (page, name) => panel(page).getByRole('link', { name, exact: true });
+const positionsSince = (state, index = 0) => state.requests.slice(index).filter(record => positionRequest(record.endpoint));
+
+async function pathCapture(page, label) {
+  await page.evaluate(() => document.fonts.ready);
+  await page.screenshot({ path: path.join(artifacts, `header-path-${stage}-${label}.png`), animations: 'disabled' });
+}
+
+async function checkAncestorJourney(browser, base, viewport, images) {
+  const { context, page, state } = await fixture(browser, base, viewport, images);
+  try {
+    await page.goto(base + '/?folder=sports');
+    await button(page, `打开相册 ${albumName}`).click();
+    const albumUrl = page.url();
+    const title = detailTitle(page);
+    await title.waitFor();
+    const photo = page.locator('.detail-photo-item img').first();
+    await photo.evaluate(img => img.decode());
+    const start = state.requests.length;
+    let clickCount = 0;
+    const click = async locator => { await locator.click(); clickCount++; };
+
+    await click(title);
+    if (pathBefore) {
+      await panel(page).getByText(`${workspaceName} / ${parentName} / ${middleName} / ${folderName}`, { exact: true }).waitFor();
+      assert.equal(await panel(page).getByRole('link').count(), 0);
+    } else {
+      const expected = [
+        [workspaceName, '/'], [parentName, '/?folder=term'],
+        [middleName, '/?folder=meet'], [folderName, '/?folder=sports'],
+      ];
+      await locationLink(page, folderName).waitFor();
+      assert.deepEqual(await panel(page).getByRole('link').evaluateAll(links =>
+        links.map(link => [link.textContent, link.getAttribute('href')])), expected);
+      assert.equal(await panel(page).getByText(albumName, { exact: true }).count(), 0);
+      assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+    }
+    const expand = positionsSince(state, start);
+    assert.equal(expand.length, pathBefore ? 1 : 0);
+    await pathCapture(page, `${viewport.width}-position`);
+    if (pathBefore) {
+      await click(button(header(page), '返回上一页'));
+      await page.waitForURL(base + '/?folder=sports');
+      await click(button(page.getByRole('navigation', { name: '当前位置', exact: true }), middleName));
+    } else {
+      await click(locationLink(page, middleName));
+    }
+    await page.waitForURL(base + '/?folder=meet');
+    await page.getByRole('heading', { name: new RegExp(middleName), level: 1 }).waitFor();
+    const toAncestor = clickCount;
+    const siblingButton = button(page, `打开相册 ${otherAlbumName}`);
+    await siblingButton.waitFor();
+    await pathCapture(page, `${viewport.width}-ancestor`);
+    await click(siblingButton);
+    await page.waitForURL(url => url.searchParams.get('projectId') === '2');
+    await detailTitle(page, otherAlbumName).waitFor();
+    const journey = positionsSince(state, start);
+
+    if (!pathBefore) {
+      await page.goBack();
+      await page.waitForURL(base + '/?folder=meet');
+      await page.goBack();
+      await page.waitForURL(albumUrl);
+      await title.waitFor();
+      await assertExpanded(title, false);
+      const again = state.requests.length;
+      await title.click();
+      await locationLink(page, middleName).waitFor();
+      assert.deepEqual(positionsSince(state, again), []);
+    }
+    assert.deepEqual(state.errors, []);
+    return { width: viewport.width, toAncestor, toSiblingAlbum: clickCount, expand, journey };
+  } finally {
+    await context.close();
+  }
+}
+
+async function checkLocationRecovery(browser, base, images) {
+  const { context, page, state } = await fixture(browser, base, sizes[3], images);
+  try {
+    await page.goto(base + '/?folder=sports&projectId=1');
+    const title = detailTitle(page);
+    await title.waitFor();
+    assert.deepEqual(positionsSince(state), []);
+    state.failLocation = 1;
+    await title.click();
+    if (pathBefore) {
+      await panel(page).getByText(/文件夹名称暂不可用/).waitFor();
+      await title.click();
+      await title.click();
+      await panel(page).getByText(/文件夹名称暂不可用/).waitFor();
+      assert.equal(positionsSince(state).length, 1);
+      await pathCapture(page, '1440-location-failure');
+      return { requests: positionsSince(state), linksAfterReopening: await panel(page).getByRole('link').count() };
+    }
+    const retry = button(panel(page), '重试');
+    await retry.waitFor();
+    await pathCapture(page, '1440-location-failure');
+    await retry.press('Enter');
+    await locationLink(page, folderName).waitFor();
+    await assertFocused(panel(page));
+    assert.deepEqual(positionsSince(state).map(record => record.status), [500, 200]);
+    assert.ok(positionsSince(state).every(record => record.scope === '1'));
+    await title.click();
+    await title.click();
+    await locationLink(page, folderName).waitFor();
+    assert.equal(positionsSince(state).length, 2);
+
+    await page.reload();
+    await title.waitFor();
+    const start = state.requests.length;
+    state.locationDelay = 900;
+    await title.click();
+    await panel(page).getByRole('status').waitFor();
+    await title.click();
+    await title.click();
+    await locationLink(page, folderName).waitFor();
+    assert.equal(positionsSince(state, start).length, 1);
+
+    await page.reload();
+    await title.waitFor();
+    state.failLocation = 1;
+    const reopen = state.requests.length;
+    await title.click();
+    await retry.waitFor();
+    await title.click();
+    await title.click();
+    await locationLink(page, folderName).waitFor();
+    assert.deepEqual(positionsSince(state, reopen).map(record => record.status), [500, 200]);
+    assert.deepEqual(state.errors, []);
+    return { explicitRetry: positionsSince(state).slice(0, 2), rapidReopen: positionsSince(state, start).slice(0, 1),
+      retryOnReopen: positionsSince(state, reopen) };
+  } finally {
+    await context.close();
+  }
+}
+
+async function checkLocationEntries(browser, base, images) {
+  const { context, page, state } = await fixture(browser, base, sizes[1], images);
+  try {
+    await page.goto(base + '/?q=田径决赛');
+    await page.getByRole('link', { name: /定位田径决赛.jpg/ }).click();
+    await page.waitForURL(url => url.searchParams.get('projectId') === '1');
+    const fromSearch = page.url();
+    const title = detailTitle(page);
+    await title.click();
+    await locationLink(page, folderName).waitFor();
+    await locationLink(page, '校报专题').waitFor();
+    assert.equal(await locationLink(page, middleName).getAttribute('href'), '/?folder=meet');
+    await pathCapture(page, '390-search-entry');
+    await locationLink(page, middleName).click();
+    await page.waitForURL(base + '/?folder=meet');
+    await page.goBack();
+    await page.waitForURL(fromSearch);
+    await title.waitFor();
+    await page.goBack();
+    await page.waitForURL(url => url.searchParams.get('q') === '田径决赛');
+
+    await page.goto(base + '/?projectId=1&folder=unknown&q=田径决赛&focusPhotoId=101');
+    await title.click();
+    await locationLink(page, folderName).waitFor();
+    assert.equal(await locationLink(page, folderName).getAttribute('href'), '/?folder=sports');
+    assert.equal(await panel(page).getByText('unknown').count(), 0);
+    const directPayload = positionsSince(state).filter(record => record.endpoint === locationEndpoint + '1').at(-1);
+    assert.ok(directPayload.bytes < 1024);
+
+    await page.goto(base + '/?projectId=3');
+    await detailTitle(page, rootAlbumName).click();
+    assert.equal(await locationLink(page, workspaceName).getAttribute('href'), '/');
+    assert.equal(await panel(page).getByRole('link').count(), 1);
+    await locationLink(page, workspaceName).click();
+    await page.waitForURL(base + '/');
+
+    await page.goto(base + '/?projectId=4');
+    await detailTitle(page, sharedOnlyName).click();
+    assert.equal(await locationLink(page, '与我共享').getAttribute('href'), '/?view=shared');
+
+    await page.goto(base + '/?projectId=5');
+    await detailTitle(page, folderOnlyName).click();
+    assert.equal(await locationLink(page, middleName).getAttribute('href'), '/?sharedFolder=5');
+    assert.equal(await locationLink(page, folderName).getAttribute('href'), '/?sharedFolder=5&sharedPath=sports');
+
+    state.injectOutsideBranch = true;
+    await page.goto(base + '/?sharedFolder=5&sharedPath=outer&projectId=1');
+    await title.click();
+    await locationLink(page, folderName).waitFor();
+    const sharedRead = positionsSince(state).at(-1);
+    assert.deepEqual(sharedRead.params, { shareId: '5' });
+    assert.equal(await locationLink(page, middleName).getAttribute('href'), '/?sharedFolder=5');
+    assert.equal(await locationLink(page, folderName).getAttribute('href'), '/?sharedFolder=5&sharedPath=sports');
+    assert.ok(!(await panel(page).innerText()).includes(outerName));
+    assert.equal(await panel(page).getByRole('link').count(), 2);
+    await pathCapture(page, '390-shared-scope');
+    const start = state.requests.length;
+    await locationLink(page, middleName).click();
+    await page.waitForURL(base + '/?sharedFolder=5');
+    await page.getByRole('heading', { name: middleName, exact: true }).waitFor();
+    assert.equal(await page.getByText(outerName, { exact: true }).count(), 0);
+    assert.ok(!state.requests.slice(start).some(({ endpoint }) =>
+      endpoint === '/api/album-desktop' || endpoint === '/api/projects/list'));
+    const sharedDestination = positionsSince(state, start);
+    await button(page, `打开相册 ${otherAlbumName}`).click();
+    await detailTitle(page, otherAlbumName).click();
+    await locationLink(page, middleName).waitFor();
+    assert.equal(await panel(page).getByRole('link').count(), 1);
+    assert.deepEqual(positionsSince(state, start), sharedDestination);
+    await page.goBack();
+    await page.waitForURL(base + '/?sharedFolder=5');
+    await page.goBack();
+    await page.waitForURL(base + '/?sharedFolder=5&sharedPath=outer&projectId=1');
+
+    state.denyShare = true;
+    await page.goto(base + '/?sharedFolder=5&sharedPath=outer&projectId=1');
+    await title.click();
+    await button(panel(page), '重试').waitFor();
+    assert.equal(await panel(page).getByRole('link').count(), 0);
+    assert.ok(!(await panel(page).innerText()).includes(outerName));
+
+    const readOnly = state.requests.length;
+    await page.goto(base + '/demo?projectId=3');
+    await detailTitle(page, rootAlbumName).click();
+    assert.equal(await locationLink(page, 'MaMage 图库').getAttribute('href'), '/demo');
+    await page.goto(base + publicPath);
+    await page.getByRole('heading', { name: middleName, exact: true }).waitFor();
+    await button(page, `打开文件夹 ${folderName}`).click();
+    await page.waitForURL(base + publicPath + '?sharedPath=sports');
+    await button(page, `打开相册 ${albumName}`).click();
+    await page.getByRole('heading', { name: albumName, exact: true }).waitFor();
+    await button(page, '返回文件夹').click();
+    await page.waitForURL(base + publicPath + '?sharedPath=sports');
+    assert.deepEqual(positionsSince(state, readOnly), []);
+    assert.deepEqual(state.errors, []);
+    return { directPayload, sharedRead, sharedDestination, searchBack: true, multiplePaths: true,
+      sharedRoot: true, inferredShare: true, deniedShare: true, demoAndPublicFolder: true };
+  } finally {
+    await context.close();
+  }
+}
+
 async function main() {
   await fs.mkdir(artifacts, { recursive: true });
   const server = await assetServer();
@@ -336,12 +654,21 @@ async function main() {
   try {
     browser = await chromium.launch({ executablePath: process.env.CHROMIUM_PATH || undefined });
     const base = `http://127.0.0.1:${server.address().port}`;
-    const images = await Promise.all(colors.map(background =>
+    const sheet = process.env.ALBUM_HEADER_PHOTO_SHEET;
+    const images = await Promise.all(colors.map((background, index) => sheet ?
+      sharp(sheet).extract({ width: 512, height: 512, left: (index % 3) * 512, top: Math.floor(index / 3) * 512 })
+        .jpeg({ quality: 90 }).toBuffer() :
       sharp({ create: { width: 640, height: 480, channels: 3, background } }).jpeg().toBuffer()));
     const viewports = [];
-    for (const viewport of sizes) viewports.push(await checkViewport(browser, base, viewport, images));
-    const results = { stage, viewports, ...(before ? {} : { directEntries: await checkDirectEntries(browser, base, images) }) };
-    await fs.writeFile(path.join(artifacts, `header-${stage}-metrics.json`), JSON.stringify(results, null, 2) + '\n');
+    const chosen = pathCheck ? [sizes[1], sizes[3]] : sizes;
+    for (const viewport of chosen) viewports.push(await (pathCheck ? checkAncestorJourney : checkViewport)(browser, base, viewport, images));
+    const results = { stage, viewports };
+    if (pathCheck) {
+      results.recovery = await checkLocationRecovery(browser, base, images);
+      if (!pathBefore) results.entries = await checkLocationEntries(browser, base, images);
+    } else if (!before) results.directEntries = await checkDirectEntries(browser, base, images);
+    await fs.writeFile(path.join(artifacts, `${pathCheck ? 'header-path' : 'header'}-${stage}-metrics.json`),
+      JSON.stringify(results, null, 2) + '\n');
     console.log(JSON.stringify(results));
   } finally {
     await browser?.close();
