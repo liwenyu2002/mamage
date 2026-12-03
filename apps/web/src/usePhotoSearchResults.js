@@ -21,8 +21,10 @@ export default function usePhotoSearchResults(options, { delay = 0 } = {}) {
     const accept = (response, complete) => {
       if (controller.signal.aborted) return;
       const list = mergePhotoSearchPage(previousPages, response.list.map(normalizeSearchPhoto));
-      setResult({ ...initial, list, total: response.total ?? null, hasMore: complete ? Boolean(response.hasMore) : page > 1,
-        search: response.search || null, phase: complete ? 'complete' : 'receiving', loading: !complete });
+      const next = { ...initial, list, total: response.total ?? null, hasMore: complete ? Boolean(response.hasMore) : page > 1,
+        search: response.search || null, phase: complete ? 'complete' : 'receiving', loading: !complete };
+      setResult(next);
+      return next;
     };
     try {
       const response = await searchPhotos({ pageSize: 24, ...options, page, related, signal: controller.signal,
@@ -31,7 +33,7 @@ export default function usePhotoSearchResults(options, { delay = 0 } = {}) {
           if (event.type === 'results') accept(event.data, false);
           else if (event.type === 'status') setResult(old => ({ ...old, phase: event.phase, search: event.search || old.search }));
         } });
-      accept(response, true);
+      return accept(response, true);
     } catch (cause) {
       if (controller.signal.aborted) return;
       const error = describeSearchFailure(cause);
@@ -48,7 +50,12 @@ export default function usePhotoSearchResults(options, { delay = 0 } = {}) {
   }, [options, delay, load]);
 
   const state = options && result.owner === options ? result : idle;
-  const refresh = React.useCallback(() => load(state.related), [load, state.related]);
+  const refresh = React.useCallback(async ({ keepLoadedPages = false } = {}) => {
+    let result = await load(state.related);
+    for (let page = 2; keepLoadedPages && page <= state.page && result?.hasMore; page++) {
+      result = await load(state.related, page, result.list);
+    }
+  }, [load, state.related, state.page]);
   return { ...state, loading: Boolean(options) && (state === idle || state.loading),
     refresh, setRelated: value => load(value),
     retry: () => load(state.related, state.page, state.previousPages),

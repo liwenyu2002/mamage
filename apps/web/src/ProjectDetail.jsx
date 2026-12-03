@@ -533,10 +533,11 @@ function ProjectDetailInner({
   const [deleteMode, setDeleteMode] = React.useState(false);
   const { selectedMap, selectedIndexes, clearSelection, replaceSelection, toggleSelection } = useAlbumSelection(photoMetas, getPhotoRecordId);
   const selectedCount = selectedIndexes.length;
+  const relatedSearch = Boolean(albumSearch.related);
   React.useEffect(() => {
     clearSelection();
     setDeleteMode(false);
-  }, [projectId, currentUser?.id, shareUnitId, readOnly, clearSelection]);
+  }, [projectId, currentUser?.id, shareUnitId, readOnly, albumSearchOptions, relatedSearch, clearSelection]);
   const [deletingPhotos, setDeletingPhotos] = React.useState(false);
   const [albumTransfer, setAlbumTransfer] = React.useState(null);
   const ownPhotosOnly = currentUser?.photoDeleteScope === 'own';
@@ -1280,13 +1281,6 @@ function ProjectDetailInner({
   }, [albumSearchOptions, albumSearch.list, buildImagesAndMetas, projectId]);
 
   React.useEffect(() => {
-    if (albumSearchOptions && albumSearch.page === 1 && albumSearch.loading && !albumSearch.list.length) {
-      setDeleteMode(false);
-      clearSelection();
-    }
-  }, [albumSearchOptions, albumSearch.page, albumSearch.loading, albumSearch.list.length, clearSelection]);
-
-  React.useEffect(() => {
     if (albumSearchOptions || !projectId || searchedProject.current !== projectId) {
       setGalleryRestore(null);
       return;
@@ -1814,7 +1808,8 @@ function ProjectDetailInner({
   };
 
   const handleAlbumTransferComplete = ({ mode, photoIds, sourcePhotoIds }) => {
-    if (sourcePhotoIds.length < albumTransfer.photoIds.length) {
+    const hasRemainingBatch = sourcePhotoIds.length < albumTransfer.photoIds.length;
+    if (hasRemainingBatch) {
       const completed = new Set(sourcePhotoIds);
       replaceSelection(selectedIndexes.filter(index => !completed.has(Number(getPhotoRecordId(photoMetas[index])))));
     } else {
@@ -1829,7 +1824,7 @@ function ProjectDetailInner({
     setSimPhotos({});
     clearDirectMediaUrlCache();
     if (activeAlbumSearch.current) {
-      activeAlbumSearch.current();
+      activeAlbumSearch.current({ keepLoadedPages: hasRemainingBatch });
     } else {
       reloadGalleryFromServer().catch(() => {});
     }

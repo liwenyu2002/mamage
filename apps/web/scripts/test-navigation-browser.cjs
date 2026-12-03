@@ -952,6 +952,40 @@ async function main() {
       assert.deepEqual(writes.flatMap(entry=>entry.photoIds).sort((a,b)=>a-b),Array.from({length:201},(_,i)=>501+i),
         'Every selected source was submitted exactly once and the video was skipped');
       assert.ok(reads.every(ids=>ids.length<=100 && !ids.includes(video.id)));
+
+      items = Array.from({length:301}, (_, i) => ({...photos[0], id:1001+i}));
+      const searchReads = [];
+      await page.route('**/api/photos/search?**', route => {
+        const params = new URL(route.request().url()).searchParams;
+        const pageNo = Number(params.get('page')), size = Number(params.get('pageSize'));
+        searchReads.push(pageNo);
+        return route.fulfill({json:{list:items.slice((pageNo-1)*size,pageNo*size), total:items.length,
+          hasMore:pageNo*size < items.length, search:{scope:{type:'album',id:'1'}}}});
+      });
+      await page.goto(base + '/?projectId=1&q=活动现场');
+      const more = page.getByRole('button',{name:'加载更多检索结果',exact:true});
+      await page.locator('.detail-photo-item[data-photo-id="1001"]').waitFor();
+      const galleryMore = page.getByRole('button',{name:/^加载更多照片/});
+      for (let i = 0; i < 10 && !await more.count(); i++) {
+        if (await galleryMore.count()) await galleryMore.evaluate(button => button.click());
+      }
+      await more.click();
+      await page.getByText(/已显示 301 张/).waitFor();
+      await page.getByRole('button',{name:'选择',exact:true}).click();
+      await page.getByRole('button',{name:'全选',exact:true}).click();
+      await open.click();
+      await destination.check();
+      await dialog.getByRole('button',{name:'移动',exact:true}).click();
+      await dialog.getByRole('button',{name:'移动 100 张照片',exact:true}).click();
+      await dialog.waitFor({state:'detached'});
+      await page.getByText(/已显示 201 张/).waitFor({timeout:5000});
+      assert.deepEqual(searchReads,[1,2,1,2], 'The existing two result pages were revalidated');
+      await open.click();
+      await batch.selectOption('200');
+      await destination.check();
+      assert.deepEqual(reads.at(-1), [1301], 'The last photo on the second search page stays selected');
+      await dialog.getByRole('button',{name:'取消',exact:true}).click();
+
     },
     async albumSearchFailure(page) {
       await page.goto(base + '/?projectId=1');
