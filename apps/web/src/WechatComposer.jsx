@@ -617,20 +617,28 @@ function WechatComposer({ currentUser, workspaceId, initialArticle = null, activ
   }, [onSnapshotChange, title, digest, doc, previewMeta, effectiveConfig, themeKey, sourceDocument]);
 
   // 在画布中插入一个新块：有选中块插其后，否则追加末尾；返回新块 uid
-  const insertDocBlock = React.useCallback((block) => {
+  const insertDocBlock = React.useCallback((block, position) => {
     const withUid = { ...block, uid: makeUid() };
     const next = [...doc];
     const idx = selectedUid ? next.findIndex((b) => b.uid === selectedUid) : -1;
-    if (idx >= 0) next.splice(idx + 1, 0, withUid); else next.push(withUid);
+    next.splice(position ?? (idx >= 0 ? idx + 1 : next.length), 0, withUid);
     applyDocChange(next);
     setSelectedUid(withUid.uid);
     return withUid.uid;
   }, [doc, selectedUid, applyDocChange]);
 
+  const insertPanelPhoto = React.useCallback((photo, position) => {
+    const content = photoCardContent(photo);
+    if (!content.src) { Toast.warning('该照片缺少可用地址'); return; }
+    insertDocBlock({ kind: 'styled', type: 'imageCard', blockId: effectiveConfig.imageCard, ...content, accent: null }, position);
+    Toast.success('已插入图片卡');
+  }, [effectiveConfig.imageCard, insertDocBlock]);
+
   // 中转站选图确认：pickerTarget 按形态分发——对象={uid,imgIndex} 替换 raw 内第 N 图，
   // 字符串=imageCard 换图，null=插入新图片卡块
   const insertPhoto = React.useCallback((item) => {
-    const url = item.fullUrl || item.thumbUrl;
+    const source = photoCardSource(item);
+    const url = source.src;
     if (!url) { Toast.warning('该照片缺少可用地址'); return; }
     if (pickerTarget && typeof pickerTarget === 'object' && pickerTarget.cover) {
       setMetaField(pickerTarget.cover === 'small' ? 'coverSmall' : 'coverBig', url);
@@ -641,19 +649,16 @@ function WechatComposer({ currentUser, workspaceId, initialArticle = null, activ
       applyDocChange(next);
       Toast.success('已替换图片');
     } else if (pickerTarget) {
-      const source = photoCardSource(item);
       const next = doc.map(b => b.uid === pickerTarget && (b.src !== url || (source.photoId && source.photoId !== b.photoId))
         ? { ...b, ...source } : b);
       applyDocChange(next);
       Toast.success('已替换图片');
     } else {
-      const imageBlockId = (blockConfig || THEME_PRESETS[themeKey] || THEME_PRESETS[DEFAULT_THEME_KEY]).imageCard;
-      insertDocBlock({ kind: 'styled', type: 'imageCard', blockId: imageBlockId, ...photoCardContent(item), accent: null });
-      Toast.success('已插入图片卡');
+      insertPanelPhoto(item);
     }
     setPickerTarget(null);
     setPickerOpen(false);
-  }, [pickerTarget, doc, applyDocChange, blockConfig, themeKey, insertDocBlock, setMetaField]);
+  }, [pickerTarget, doc, applyDocChange, insertPanelPhoto, setMetaField]);
 
   const titleLen = React.useMemo(() => Array.from(String(title || '')).length, [title]);
   const digestLen = React.useMemo(() => Array.from(String(digest || '')).length, [digest]);
@@ -941,18 +946,6 @@ function WechatComposer({ currentUser, workspaceId, initialArticle = null, activ
     Toast.success('已应用图片编辑');
   }, [imgEditTarget, doc, applyDocChange, setMetaField]);
 
-  // 相册/收藏面板照片 → 画布 imageCard 块（不经中转站）
-  const insertPanelPhoto = React.useCallback((photo) => {
-    const url = (photo && (photo.url || photo.thumbUrl)) || '';
-    if (!url) { Toast.warning('该照片缺少可用地址'); return; }
-    const imageBlockId = effectiveConfig.imageCard;
-    insertDocBlock({
-      kind: 'styled', type: 'imageCard', blockId: imageBlockId,
-      ...photoCardContent(photo), accent: null,
-    });
-    Toast.success('已插入图片卡');
-  }, [effectiveConfig, insertDocBlock]);
-
   // 收藏样式点插：走 applyBlockPick（换样式模式/imageCard 先选图等语义天然复用）
   const handleFavInsertBlock = React.useCallback((blockLike) => {
     if (!blockLike || !blockLike.type) return;
@@ -966,20 +959,9 @@ function WechatComposer({ currentUser, workspaceId, initialArticle = null, activ
       requestStyleReplacement(targetUid, payload.data.blockId);
       return;
     }
-    const next = [...doc];
-    const idx = Math.max(0, Math.min(Number(insertIndex) || 0, next.length));
-
+    const idx = Math.max(0, Math.min(Number(insertIndex) || 0, doc.length));
     if (payload.kind === 'photo-item') {
-      const photo = payload.data;
-      const url = photo.url || photo.thumbUrl || '';
-      if (!url) return;
-      const block = {
-        kind: 'styled', type: 'imageCard', blockId: effectiveConfig.imageCard,
-        ...photoCardContent(photo), accent: null, uid: makeUid(),
-      };
-      next.splice(idx, 0, block);
-      applyDocChange(next);
-      setSelectedUid(block.uid);
+      insertPanelPhoto(payload.data, idx);
       return;
     }
 
@@ -987,17 +969,15 @@ function WechatComposer({ currentUser, workspaceId, initialArticle = null, activ
     if (data.type === 'imageGroup') { Toast.info('请把组图样式拖到一组图片上'); return; }
     if (!data.type || !data.blockId) return;
     const base = {
-      kind: 'styled', type: data.type, blockId: data.blockId, accent: null, uid: makeUid(),
+      kind: 'styled', type: data.type, blockId: data.blockId, accent: null,
     };
     const block = data.type === 'imageCard'
       ? { ...base, src: PREVIEW_IMG, caption: '点击图片从中转站选图' }
       : data.type === 'divider'
         ? base
         : { ...base, content: DEFAULT_CONTENT[data.type] || '' };
-    next.splice(idx, 0, block);
-    applyDocChange(next);
-    setSelectedUid(block.uid);
-  }, [doc, applyDocChange, DEFAULT_CONTENT, effectiveConfig, requestStyleReplacement]);
+    insertDocBlock(block, idx);
+  }, [doc.length, insertDocBlock, insertPanelPhoto, DEFAULT_CONTENT, requestStyleReplacement]);
 
   const handleCopyRich = React.useCallback(async () => {
     if (!docHasContent) { Toast.warning('画布还是空的，先从样式库插入内容'); return; }

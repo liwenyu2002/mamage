@@ -151,7 +151,8 @@ function normalizeItem(photo) {
   const faceNames = extractFaceNames(photo);
   return {
     id, url, thumbSrc: photo.thumbSrc || photo.thumb || photo.thumbUrl || url,
-    description: photo.description ?? photo.caption ?? photo.alt ?? photo.title ?? '',
+    description: photo.description ?? photo.caption ?? '', title: photo.title || '',
+    altText: photo.altText ?? photo.alt,
     tags: readPhotoTags(photo.tags ?? photo.tagList),
     projectId: photo.projectId || photo.project_id || null,
     projectTitle: photo.projectTitle || photo.source || '',

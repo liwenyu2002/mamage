@@ -1722,6 +1722,7 @@ async function main() {
       const file = { id: 82, name: '采访配图', draftKind: 'layout', title: '采访', revision: 1,
         doc: [cropped, '', '', ''].map((src, i) => ({ uid: 'slot-' + i, src, kind: 'styled', type: 'imageCard',
           blockId: 'builtin-imageCard-minimal-underline', caption: ['编辑裁切图','占位图：现场','占位图：现场','占位图：采访'][i] })) };
+      const longCaption = '活动照片 2。编辑核实了展板型号、展品来源和这一张照片的拍摄时段。说明末尾另附供图单位与摄影署名。📷';
       const sampleIds = {1:1681, 41:1681, 2:1687, 3:1688, 5:1691, 45:1691, 6:1683};
       await page.route(/\/(?:qa-\d+\.jpg|api\/image\/uploads\/campus\.jpg)(?:\?|$)/, route => {
         const id = Number(/qa-(\d+)/.exec(route.request().url())?.[1] || 5);
@@ -1746,7 +1747,7 @@ async function main() {
         const ids = q === '采访 推荐' ? [45,2,3] : [5,45,6,1,41,2];
         return route.fulfill({ json: { list: [{ id: 89, url: '/clip.mov', thumbUrl:'/clip.jpg' },
           ...ids.map(id => ({ id, selectionKey: 'source-' + ({41:1,45:5}[id] || id),
-            url: id === 5 ? '/api/image/uploads/campus.jpg?ma=refreshed' : '/qa-' + id + '.jpg', title: '活动照片 ' + id }))] } });
+            url: id === 5 ? '/api/image/uploads/campus.jpg?ma=refreshed' : '/qa-' + id + '.jpg', title: '活动照片 ' + id, ...(id === 2 ? {description:longCaption} : {}) }))] } });
       });
       await page.goto(base + '/function/wechat-composer');
       await page.getByTitle('打开「采访配图」').click();
@@ -1771,11 +1772,11 @@ async function main() {
       assert.equal(await repeated.getAttribute('aria-pressed'), 'true', 'A manually chosen copy remains visible when collapsed');
       await firstSlot.getByRole('button', {name:'活动照片 1',exact:true}).click();
       assert.equal(await slots.nth(0).getByRole('button', { name: '活动照片 1' }).getAttribute('aria-pressed'), 'true');
-      assert.equal(await slots.nth(1).getByRole('button', { name: '活动照片 2' }).getAttribute('aria-pressed'), 'true');
+      assert.equal(await slots.nth(1).getByRole('button', { name: /^活动照片 2/ }).getAttribute('aria-pressed'), 'true');
       assert.equal(await slots.nth(1).getByRole('button', { name: '活动照片 41', exact:true }).count(), 0);
       await slots.nth(1).getByRole('button', { name: '跳过此图' }).click();
       await dialog.getByRole('button', { name: '重试 1 个图位' }).click();
-      await slots.nth(2).getByRole('button', { name: '活动照片 2' }).waitFor();
+      await slots.nth(2).getByRole('button', { name: /^活动照片 2/ }).waitFor();
       assert.equal(await slots.nth(1).getByRole('button', { name: '已跳过' }).getAttribute('aria-pressed'), 'true');
       assert.ok(requests.every(([, unit]) => unit === '1'));
       assert.deepEqual(requests.map(([q]) => q).sort(), ['现场 推荐','采访 推荐','采访 推荐'].sort());
@@ -1789,7 +1790,7 @@ async function main() {
       await page.locator('.wxc-editor-bar').getByRole('button', { name: '保存', exact: true }).click();
       await page.getByText('已保存', { exact: true }).first().waitFor();
       assert.deepEqual(saved.doc.filter(block => block.type === 'imageCard').map(({src}) => src), [cropped,'/qa-1.jpg','','/qa-2.jpg']);
-      assert.deepEqual(saved.doc.filter(block => block.type === 'imageCard').map(({caption}) => caption), ['编辑裁切图','活动照片 1','占位图：现场','活动照片 2']);
+      assert.deepEqual(saved.doc.filter(block => block.type === 'imageCard').map(({caption}) => caption), ['编辑裁切图','','占位图：现场',longCaption]);
       assert.deepEqual(saved.doc.filter(block => block.photoId).map(block => block.photoId), [1,2]);
       assert.equal(JSON.stringify(saved.doc).includes('selectionKey'), false);
       // Edit the screen-reader description independently of the printed caption.
@@ -1801,6 +1802,18 @@ async function main() {
       await description.getByRole('button', {name:'保存',exact:true}).click();
       assert.equal(await kept.locator('img').getAttribute('alt'), '海报上的“校庆”二字');
       assert.equal(await kept.locator('[data-cve-slot="caption"]').innerText(), '编辑裁切图');
+      await page.evaluate(() => {
+        navigator.clipboard.write = async items => { window.fixtureArticle = await (await items[0].getType('text/html')).text(); };
+      });
+      await page.getByRole('button', {name:'复制到公众号',exact:true}).click();
+      // This fixture deliberately keeps one empty image slot to exercise manual skipping.
+      const confirm = page.getByRole('button', {name:'仍然复制',exact:true});
+      await page.waitForFunction(() => window.fixtureArticle || [...document.querySelectorAll('button')].some(button => button.textContent === '仍然复制'));
+      if (await confirm.isVisible()) await confirm.click();
+      await page.waitForFunction(() => window.fixtureArticle);
+      const published = await page.evaluate(() => new DOMParser().parseFromString(window.fixtureArticle, 'text/html').body.textContent);
+      assert.ok(published.includes(longCaption), 'The actual clipboard HTML includes the full caption and its credit');
+      assert.ok(!published.includes('活动照片 1'), 'A selection label cannot silently become published copy');
 
     },
     async pickerSearchPages(page) {

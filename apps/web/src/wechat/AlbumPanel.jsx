@@ -1,6 +1,7 @@
 import React from 'react';
 import useAlbumPages from '../useAlbumPages';
 import { pickerPhoto } from './pickerPhoto';
+import { eventDateKey } from '../utils/projectCalendar';
 import PageControls from './PageControls';
 import usePagedItems from '../usePagedItems';
 import { fetchAlbumMediaPage } from '../services/albumMediaPage';
@@ -25,12 +26,6 @@ function normalizeAlbum(raw) {
     eventDate: raw.eventDate || '',
     coverThumbUrl: cover ? resolveAssetUrl(cover) : '',
   };
-}
-
-function formatEventDate(d) {
-  if (!d) return '';
-  const s = String(d);
-  return s.length >= 10 ? s.slice(0, 10) : s;
 }
 
 export default function AlbumPanel({ headers, onInsertPhoto, onToggleFavorite, favoritePhotoKeys, starDisabled }) {
@@ -89,7 +84,7 @@ export default function AlbumPanel({ headers, onInsertPhoto, onToggleFavorite, f
                 </div>
                 <div className="wxc-alb-item-meta">
                   <div className="wxc-alb-item-name">{album.name}</div>
-                  <div className="wxc-alb-item-date">{formatEventDate(album.eventDate)}</div>
+                  <div className="wxc-alb-item-date">{eventDateKey(album.eventDate)}</div>
                 </div>
               </button>
             ))}
@@ -113,11 +108,12 @@ export default function AlbumPanel({ headers, onInsertPhoto, onToggleFavorite, f
           <div className="wxc-alb-grid">
             {photoPages.items.map((photo) => {
               const fav = isFavPhoto(photo.id);
+              const label = photo.description || photo.title || `选择照片 ${photo.id}`;
               return (
                 <div key={photo.id} className="wxc-alb-photo">
-                  <button type="button" className="wxc-alb-pick" aria-label={photo.description || `选择照片 ${photo.id}`}
+                  <button type="button" className="wxc-alb-pick" aria-label={label}
                     onClick={() => onInsertPhoto(photo)}
-                    onPointerDown={onToggleFavorite && (event => beginDrag(event, { kind: 'photo-item', data: photo, ghostLabel: photo.description || '照片' }))}
+                    onPointerDown={onToggleFavorite && (event => beginDrag(event, { kind: 'photo-item', data: photo, ghostLabel: label }))}
                     onDragStart={event => event.preventDefault()}>
                     <img className="wxc-alb-photo-img" src={photo.thumbUrl || photo.url}
                       alt="" loading="lazy" draggable={false} />

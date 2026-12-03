@@ -305,7 +305,7 @@ export default function TransferStation({ stationSelectionRef, onInternalShare, 
       const href = escapeHtml(url.href);
       rich.push(getMediaKind(item) === 'video'
         ? `<a href="${href}">${escapeHtml(item.description || item.title || '视频')}</a>`
-        : `<img src="${href}" alt="${escapeHtml(item.description || '')}" />`);
+        : `<img src="${href}" alt="${escapeHtml(item.altText ?? item.description ?? '')}" />`);
       links.push(url.href);
     }
     if (!links.length) return Toast.warning('中转站内没有可用链接');

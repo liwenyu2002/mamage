@@ -11,7 +11,7 @@ export function pickerPhoto(raw, album) {
   return { id: String(id), url, fullUrl: url, thumbUrl: thumbUrl || url, aiScore: raw.aiScore ?? null,
     ...(raw.selectionKey ? { selectionKey: raw.selectionKey } : {}),
     ...(typeof raw.altText === 'string' ? { altText: raw.altText } : {}),
-    description: raw.description || raw.title || raw.projectTitle || '',
+    description: raw.description ?? raw.caption ?? '', title: raw.title || '',
     projectId: String(raw.projectId ?? album?.id ?? ''), projectTitle: raw.projectName || raw.projectTitle || album?.name || '' };
 }
 
@@ -21,5 +21,5 @@ export function photoCardSource(item) {
 }
 
 export function photoCardContent(item) {
-  return { ...photoCardSource(item), caption: String(item.description || '').slice(0, 40) };
+  return { ...photoCardSource(item), caption: item.description ?? item.caption ?? '' };
 }

@@ -65,7 +65,7 @@ function FavoritesPanel({
           <div className="wxc-fav-photo-grid">
             {photoFavs.map((fav) => {
               const photo = fav.payload || {};
-              const name = photo.description || `照片 ${fav.refKey}`;
+              const name = photo.description || photo.title || `照片 ${fav.refKey}`;
               return <div key={fav.id} className="wxc-fav-photo-card">
                 <ComposerCardAction label={`插入${name}`} onClick={() => onInsertPhoto(photo)}
                   drag={{ kind: 'photo-item', data: photo, ghostLabel: name }} />
