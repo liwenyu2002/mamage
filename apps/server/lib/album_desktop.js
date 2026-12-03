@@ -7,6 +7,10 @@ function invalid(message, status = 400) {
 }
 
 
+function validFolderId(value) {
+  return typeof value === 'string' && /^[a-zA-Z0-9_-]{1,80}$/.test(value);
+}
+
 function validProjectIds(values) {
   return [...new Set((Array.isArray(values) ? values : []).map(parseRecordId).filter(Boolean))];
 }
@@ -26,7 +30,7 @@ function validateGroups(value, albumIds) {
     if (!group || typeof group !== 'object') throw invalid('相册集数据不正确');
     const id = String(group.id || randomUUID());
     const name = String(group.name || '').trim();
-    if (!/^[a-zA-Z0-9_-]{1,80}$/.test(id) || seen.has(id) || !name || name.length > 80) throw invalid('相册集名称或标识不正确');
+    if (!validFolderId(id) || seen.has(id) || !name || name.length > 80) throw invalid('相册集名称或标识不正确');
     seen.add(id);
     const kind = group.kind === 'smart' ? 'smart' : 'manual';
     const projectIds = [...new Set(Array.isArray(group.projectIds) ? group.projectIds.map(Number) : [])];
@@ -132,4 +136,4 @@ function authorizeFolderChanges(stored, submitted, { userId, canManage, canDelet
   return authorized;
 }
 
-module.exports = { albumActivityYear, canReadFolder, validProjectIds, invalid, json: readJsonColumn, validateGroups, validatePreferences, authorizeFolderChanges };
+module.exports = { validFolderId, albumActivityYear, canReadFolder, validProjectIds, invalid, json: readJsonColumn, validateGroups, validatePreferences, authorizeFolderChanges };

@@ -1,4 +1,5 @@
 const { json } = require('./album_desktop');
+const { copiedFolderId } = require('./folder_share_copy');
 const { photoOwnerFilter } = require('./access_policy');
 
 function folderBranch(groups, folderId) {
@@ -64,7 +65,7 @@ async function syncFolderShares(db, orgId, unitId, groups) {
   }
 }
 
-async function listFolderShares(workspace, db, direction = 'received') {
+async function listFolderShares(workspace, db, direction = 'received', shareId = null) {
   if (!workspace.enabled || !workspace.unitId || !workspace.orgId || !workspace.userId) return [];
   const received = direction === 'received';
   const countOwner = photoOwnerFilter(workspace, 'ph');
@@ -110,12 +111,14 @@ async function listFolderShares(workspace, db, direction = 'received') {
      LEFT JOIN organization_units target ON target.id = fs.target_unit_id
      LEFT JOIN users recipient ON recipient.id = fs.target_user_id
      WHERE fs.organization_id = ? AND fs.${received ? 'target' : 'source'}_unit_id = ?
+       ${shareId ? 'AND fs.id = ?' : ''}
        ${received ? `AND (fs.target_user_id IS NULL OR fs.target_user_id = ?)
        AND fs.revoked_at IS NULL AND (fs.expires_at IS NULL OR fs.expires_at > NOW())` : ''}
      ORDER BY fs.created_at DESC, fs.id DESC`,
-    [...countOwner.params, ...coverOwner.params, workspace.orgId, workspace.unitId, ...(received ? [workspace.userId] : [])]
+    [...countOwner.params, ...coverOwner.params, workspace.orgId, workspace.unitId, ...(shareId ? [shareId] : []), ...(received ? [workspace.userId] : [])]
   );
   return rows.map(row => ({ ...row, shareType: 'folder', id: Number(row.id), albumCount: Number(row.albumCount),
+    ...(received && row.mode === 'copy' ? { copyFolderId: copiedFolderId(row.id, row.folderId) } : {}),
     photoCount: Number(row.photoCount) || 0,
     covers: (() => {
       if (Array.isArray(row.coverItems)) return row.coverItems;

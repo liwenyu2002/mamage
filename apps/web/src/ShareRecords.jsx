@@ -12,7 +12,7 @@ export const publicRecords = { links: listPublicShares };
 
 const labels = { albums: '相册', folders: '文件夹', links: '公开链接' };
 
-export function useShareRecords(sources, scope) {
+export function useShareRecords(sources, scope, filter = null) {
   const [snapshot, setSnapshot] = React.useState(null);
   const currentRead = React.useRef(null);
   React.useEffect(() => {
@@ -24,7 +24,7 @@ export function useShareRecords(sources, scope) {
       controller = new AbortController();
       const { signal } = controller;
       const entries = Object.entries(sources);
-      const results = await Promise.allSettled(entries.map(([, list]) => list({ signal })));
+      const results = await Promise.allSettled(entries.map(([, list]) => list({ signal, data: filter })));
       if (signal.aborted) return true;
       const records = { albums: [], folders: [], links: [], failed: [] };
       results.forEach((result, i) => {
@@ -32,7 +32,7 @@ export function useShareRecords(sources, scope) {
         if (result.status === 'fulfilled' && Array.isArray(result.value)) records[key] = result.value;
         else records.failed.push(labels[key]);
       });
-      setSnapshot({ sources, scope, records });
+      setSnapshot({ sources, scope, filter, records });
       return records.failed.length === 0;
     };
     currentRead.current = read;
@@ -41,10 +41,10 @@ export function useShareRecords(sources, scope) {
       controller.abort();
       currentRead.current = null;
     };
-  }, [sources, scope]);
+  }, [sources, scope, filter]);
 
   const refresh = React.useCallback(() => currentRead.current?.() ?? Promise.resolve(true), []);
-  return [sources && snapshot?.sources === sources && snapshot.scope === scope ? snapshot.records : null, refresh];
+  return [sources && snapshot?.sources === sources && snapshot.scope === scope && snapshot.filter === filter ? snapshot.records : null, refresh];
 }
 
 export function ShareRecordStatus({ records, onRetry, emptyText, desktop = false }) {

@@ -1,6 +1,11 @@
 const crypto = require('crypto');
 const { json, validateGroups } = require('./album_desktop');
 
+function copiedFolderId(shareId, sourceFolderId) {
+  const hash = crypto.createHash('sha256').update(String(sourceFolderId)).digest('hex').slice(0, 20);
+  return `copyfolder-${shareId}-${hash}`;
+}
+
 async function createAlbumCopy(db, parent, projectId) {
   const [projects] = await db.query(
     `SELECT name, description, event_date, meta, tags, type FROM projects
@@ -37,7 +42,7 @@ async function attachFolderCopy(db, parent, sourceProjectId = null, copiedProjec
   const [rows] = await db.query('SELECT state FROM album_desktop_workspaces WHERE organization_id = ? AND unit_key = ? FOR UPDATE',
     [parent.organization_id, parent.target_unit_id]);
   const state = json(rows[0]?.state, {}), groups = Array.isArray(state.groups) ? state.groups : [];
-  const copiedId = id => `copyfolder-${parent.id}-${crypto.createHash('sha256').update(String(id)).digest('hex').slice(0, 20)}`;
+  const copiedId = id => copiedFolderId(parent.id, id);
   const next = groups.map(group => ({ ...group, projectIds: [...(group.projectIds || [])] }));
   if (copiedProjectId && !next.some(group => group.id === copiedId(parent.source_folder_id))) throw Error('FOLDER_COPY_TARGET_MISSING');
   for (const source of sourceGroups) {
@@ -61,4 +66,4 @@ async function attachFolderCopy(db, parent, sourceProjectId = null, copiedProjec
   return copiedId(parent.source_folder_id);
 }
 
-module.exports = { createAlbumCopy, attachFolderCopy };
+module.exports = { copiedFolderId, createAlbumCopy, attachFolderCopy };

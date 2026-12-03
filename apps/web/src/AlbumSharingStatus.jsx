@@ -3,12 +3,13 @@ import SharingStatusLine from './SharingStatusLine';
 import { request } from './services/request';
 import { sharingStatusText } from './utils/sharingStatus';
 
-export default function AlbumSharingStatus({ projectId, folderId, unitId, suspended = false }) {
+export default function AlbumSharingStatus({ projectId, folderId, unitId, knownSharing, suspended = false }) {
   const [result, setResult] = React.useState(null);
   const resourceId = folderId || projectId;
   const resourceKey = `${folderId ? 'folder' : 'album'}:${resourceId}:${unitId}`;
+  const needsLookup = knownSharing === undefined;
   React.useEffect(() => {
-    if (!resourceId || !unitId || suspended) return undefined;
+    if (!needsLookup || !resourceId || !unitId || suspended) return undefined;
     const controller = new AbortController();
     let canceled = false;
     let requestId = 0;
@@ -27,9 +28,9 @@ export default function AlbumSharingStatus({ projectId, folderId, unitId, suspen
       controller.abort();
       document.removeEventListener('visibilitychange', onVisibility);
     };
-  }, [projectId, folderId, unitId, resourceId, resourceKey, suspended]);
+  }, [projectId, folderId, unitId, resourceId, resourceKey, suspended, needsLookup]);
 
-  const sharing = result?.resourceKey === resourceKey ? result.sharing : null;
+  const sharing = needsLookup ? (result?.resourceKey === resourceKey ? result.sharing : null) : knownSharing;
   const text = sharingStatusText(sharing);
   return <SharingStatusLine label={`${folderId ? '文件夹' : '相册'}共享状态`}>{text}</SharingStatusLine>;
 }

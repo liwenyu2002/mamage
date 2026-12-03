@@ -1357,7 +1357,6 @@ function AppSession() {
         folderShareFolder={albumShareProject?.kind === 'folder' ? albumShareProject : null}
         initialPhotoIds={workspacePanelPhotoIds}
         onOpenProject={handleSelectProject}
-        onOpenFolder={(id) => {window.location.href = `/?sharedFolder=${encodeURIComponent(id)}`;}}
         onClose={() => {setWorkspacePanelOpen(false);setWorkspacePanelTab(null);setAlbumShareProject(null);}} />
         </LazySilent> :
       null}

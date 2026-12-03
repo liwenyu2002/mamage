@@ -53,11 +53,13 @@ const artifacts = process.env.MAMAGE_FOLDER_SHARE_QA_DIR;
         let groups = originalGroups, preferences = originalPreferences, workspaceRevision = 1, userRevision = 1, sharedActive = true;
         let created = false, sharingVisible = true, desktopReads = 0, statusReads = 0;
         let failShareListRefresh = false;
+        const publicListScopes = [];
         const exerciseCopyFallback = style === 'glass' && width === 1440;
         const sentStatus = {direction:'sent',targetUnitNames:['接收部门','另一个名称比较长的部门'],public:true};
         await context.route('**/api/**', async route => {
           const req = route.request(), url = new URL(req.url()), p = url.pathname;
           if (/\/sharing-status$|\/folder-shares\/status\//.test(p)) statusReads++;
+          if (p === '/api/share/mine') publicListScopes.push(url.searchParams.get('folderId'));
           if (p.startsWith('/api/image/')) return route.fulfill({ contentType:'image/jpeg', body:image });
           if (p === '/api/album-desktop/state' && req.method() === 'PUT') {
             const body = req.postDataJSON();
@@ -132,6 +134,11 @@ const artifacts = process.env.MAMAGE_FOLDER_SHARE_QA_DIR;
             if (/\/api\/(?:share\/mine|(?:internal|folder)-shares\/sent|workspaces\/(?:albums|\d+\/members|stats\/ai|face-search\/grants))$/.test(new URL(request.url()).pathname)) unrelatedRequests.push(request.url());
           };
           page.on('request', recordListRead);
+          const receivedFolders = '**/api/folder-shares/received';
+          await page.route(receivedFolders, route => route.fulfill({json: [received, {
+            ...received, id:66, folderId:'external-original', copyFolderId:'root',
+            albumName:'外采活动（副本）', mode:'copy', copyStatus:'ready',
+          }]}));
           await page.route(receivedAlbums, route => route.fulfill({status: 500, json: {message: '读取失败'}}));
           await page.getByRole('button', {name: /账户菜单/}).click();
           await page.getByRole('button', {name: '工作空间管理', exact:true}).click();
@@ -145,8 +152,16 @@ const artifacts = process.env.MAMAGE_FOLDER_SHARE_QA_DIR;
           await failed.getByRole('button', {name:'重试'}).click();
           await failed.waitFor({state:'detached'});
           await workspace.getByText('收到的文件夹', {exact:true}).waitFor();
-          await page.keyboard.press('Escape');
+          const copyRow = workspace.locator('.workspace-row').filter({hasText:'外采活动（副本）'});
+          await page.evaluate(() => { window.testCopyNavigation = true; });
+          await copyRow.getByRole('button', {name:'打开副本文件夹', exact:true}).click({timeout:3500});
           await workspace.waitFor({state:'detached'});
+          await page.waitForURL(url => url.searchParams.get('folder') === 'root');
+          await page.getByRole('status', {name:'文件夹共享状态'}).getByText(/已共享至 接收部门/).waitFor();
+          assert.equal(await page.evaluate(() => window.testCopyNavigation), true, 'Opening a copy preserves the current app session');
+          await page.goBack();
+          await folderBadge().waitFor();
+          await page.unroute(receivedFolders);
           page.off('request', recordListRead);
         }
         if (style === 'glass') {
@@ -421,6 +436,7 @@ const artifacts = process.env.MAMAGE_FOLDER_SHARE_QA_DIR;
           const failedPublic = dialog.getByRole('alert').filter({hasText:'公开链接记录加载失败'});
           await failedPublic.getByRole('button', {name:'重试'}).click();
           await failedPublic.waitFor({state:'detached'});
+          assert.ok(publicListScopes.length >= 2 && publicListScopes.every(id => id === 'root'));
           assert.equal(posts.filter(post => post.p === '/api/folder-shares' && post.body.mode === 'public').length, 1);
         }
         await page.waitForFunction(()=>document.querySelector('.workspace-dialog .mamage-modal-footer .mamage-button-primary')?.disabled === false);

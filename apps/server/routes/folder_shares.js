@@ -4,6 +4,7 @@ const { pool } = require('../db');
 const { requirePermission } = require('../lib/permissions');
 const { resolveWorkspace, positiveId, WorkspaceAccessError, sendWorkspaceError } = require('../lib/workspace_access');
 const { expirationFor, requireSourceEditor, requireTarget } = require('../lib/internal_share_policy');
+const { validFolderId } = require('../lib/album_desktop');
 const { folderBranch, sourceGroups, syncFolderShares, listFolderShares } = require('../lib/folder_shares');
 const { folderSharingStatuses } = require('../lib/card_sharing_status');
 const { buildMediaUrl } = require('../lib/media_access');
@@ -20,7 +21,6 @@ function fail(res, error) {
   console.error('[folder-shares]', error);
   res.status(500).json({ error: 'INTERNAL_ERROR' });
 }
-const validFolderId = value => typeof value === 'string' && /^[a-zA-Z0-9_-]{1,80}$/.test(value);
 
 router.get('/received', async (req, res) => {
   try {
@@ -129,11 +129,10 @@ router.get('/:id', async (req, res) => {
     if (!id) throw new WorkspaceAccessError('INVALID_SHARE', 400);
     await folderSharesDao.setRepeatableRead(conn);
     await conn.beginTransaction();
-    const share = (await listFolderShares(workspace, conn)).find(row => row.id === id);
+    const [share] = await listFolderShares(workspace, conn, 'received', id);
     if (!share) throw new WorkspaceAccessError('SHARE_NOT_FOUND', 404);
     if (share.mode === 'copy') {
-      const copyFolderId = `copyfolder-${share.id}-${crypto.createHash('sha256').update(share.folderId).digest('hex').slice(0, 20)}`;
-      await conn.commit(); return res.json({ share, copyFolderId });
+      await conn.commit(); return res.json({ share, copyFolderId: share.copyFolderId });
     }
     const branch = folderBranch(await sourceGroups(conn, workspace.orgId, share.sourceUnitId), share.folderId);
     if (!branch.length) throw new WorkspaceAccessError('SHARE_NOT_FOUND', 404);

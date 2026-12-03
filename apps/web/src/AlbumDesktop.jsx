@@ -1003,7 +1003,8 @@ function DesktopContent({ initial, userId, workspaceName, organizationName, onOp
                   (shareCount == null ? '' : shareCount + ' 项') :
                   currentGroup ? `${directFolderAlbums(currentGroup, albums).length} 个相册` : `${albums.length} 个相册`}</span></h1></div>
           <div className="acp-heading-actions">{!sharedView && <GlassSelect className="acp-time-sort" placeholder="按活动日期排序" value={timeSort} options={TIME_SORT_OPTIONS} onChange={setTimeSort} />}{currentGroup && <button className="acp-icon is-needed" title="文件夹功能" aria-label="文件夹功能" onClick={() => setCollectionToolsOpen(true)}><IconMoreStroked /></button>}<button className="acp-icon desktop-directory-trigger" title="相册目录" aria-label="打开相册目录" onClick={() => setDirectoryOpen(true)}><IconListView /></button></div></div>
-        {currentGroup && <AlbumSharingStatus folderId={currentGroup.id} unitId={initial.scope.unitId} suspended={sharingOpen} />}
+        {currentGroup && <AlbumSharingStatus folderId={currentGroup.id} unitId={initial.scope.unitId} suspended={sharingOpen}
+          knownSharing={initial.sharingStatuses ? initial.sharingStatuses.folders?.[currentGroup.id] || null : undefined} />}
         {(!sharedView || query) && !(mobileHeaderSearch && (currentGroup || workspaceSearch)) && <div className="acp-toolbar"><div className="acp-filters">
           <FolderSearchForm folder={currentGroup} draft={draftQuery} onDraft={setDraftQuery} onSearch={search} />
         </div></div>}</>}

@@ -20,6 +20,7 @@ import {
 } from './ShareRecords';
 import { copyText } from './utils/clipboard';
 import { buildAlbumUploadUrl } from './utils/albumUploadLink';
+import { navigate } from './utils/navigation';
 import { memberRoleLabel } from './utils/accessRoles';
 import './WorkspacePanel.css';
 import MembershipRequestsPanel from './MembershipRequestsPanel';
@@ -58,7 +59,7 @@ function expiryLabel(value) {
 }
 
 export default function WorkspacePanel({ visible, onClose, workspaceInfo, initialProjectId, initialTab,
-  initialPhotoIds = [], albumShareProject = null, folderShareFolder = null, onOpenProject, onOpenFolder }) {
+  initialPhotoIds = [], albumShareProject = null, folderShareFolder = null, onOpenProject }) {
   const activeUnitId = workspaceInfo?.activeUnitId;
   const activeUnit = workspaceInfo?.units?.find((unit) => Number(unit.id) === Number(activeUnitId));
   const albumShareProjectId = Number(albumShareProject?.id) || null;
@@ -74,7 +75,10 @@ export default function WorkspacePanel({ visible, onClose, workspaceInfo, initia
   const [tab, setTab] = React.useState(openingTab);
   const sentSource = folderShareFolderId ? sentFolderRecords : albumShareProjectId ? sentAlbumRecords : sentRecords;
   const sources = { received: receivedRecords, sent: sentSource, public: publicRecords };
-  const [records, refreshLists] = useShareRecords(visible && activeUnitId ? sources[tab] : null, activeUnitId);
+  const publicFilter = React.useMemo(() => folderShareFolderId ? { folderId: folderShareFolderId }
+    : albumShareProjectId ? { projectId: albumShareProjectId } : null, [folderShareFolderId, albumShareProjectId]);
+  const [records, refreshLists] = useShareRecords(visible && activeUnitId ? sources[tab] : null, activeUnitId,
+    tab === 'public' ? publicFilter : null);
   const { copyShareLink, shareLinkDialog } = useShareLink();
   const [projects, setProjects] = React.useState([]);
   const [members, setMembers] = React.useState([]);
@@ -176,6 +180,12 @@ export default function WorkspacePanel({ visible, onClose, workspaceInfo, initia
     const timer = setTimeout(refreshLists, 3000);
     return () => clearTimeout(timer);
   }, [visible, received, refreshLists]);
+
+  const openReceivedFolder = share => {
+    const target = share.copyFolderId ? { folder: share.copyFolderId } : { sharedFolder: share.id };
+    navigate('/?' + new URLSearchParams(target));
+    onClose();
+  };
 
   const openDetail = async (share) => {
     setBusy(true);
@@ -403,11 +413,13 @@ export default function WorkspacePanel({ visible, onClose, workspaceInfo, initia
                   <span>{expiryLabel(share.expiresAt)}</span>
                 </span>
               </div>
+              {share.shareType === 'folder' && share.mode === 'copy' &&
+                <Button size="small" onClick={() => openReceivedFolder(share)}>打开副本文件夹</Button>}
               {copy?.projectId ? <Button size="small" onClick={() => { onOpenProject(copy.projectId); onClose(); }}>打开副本</Button>
                 : share.mode === 'copy' && share.copyStatus === 'failed'
                   ? <Button size="small" disabled={busy} onClick={() => retryCopy(share)}>重试</Button>
                   : share.mode !== 'copy' ? <Button size="small" disabled={busy} onClick={() => {
-                    if (share.shareType === 'folder') { onOpenFolder?.(share.id); onClose(); }
+                    if (share.shareType === 'folder') openReceivedFolder(share);
                     else if (share.shareType === 'album' && share.projectId) { onOpenProject(share.projectId); onClose(); }
                     else openDetail(share);
                   }}>查看</Button> : null}

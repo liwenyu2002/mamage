@@ -402,6 +402,30 @@ test('public folder links preserve approval, bounded browsing, safe metadata and
   });
 });
 
+test('an older album or folder link remains visible among newer links from the unit', async () => {
+  const f = fixture();
+  await serve(f, async call => {
+    const folder = await create(call, {mode:'public'});
+    assert.equal(folder.status, 201);
+    const add = f.db.prepare(`INSERT INTO share_links
+      (code, share_type, project_id, organization_id, unit_id, sync_mode, created_at)
+      VALUES (?, 'project', ?, 2, 1, 'automatic', ?)`);
+    add.run('old-album-link', 76, '2025-01-01');
+    for (let i = 0; i < 105; i++) add.run('recent-' + i, 77, '2026-10-23');
+    const codes = async path => {
+      const result = await call(path);
+      assert.equal(result.status, 200);
+      return result.body.map(link => link.code);
+    };
+    assert.equal((await codes('/share/mine')).length, 100);
+    assert.deepEqual(await codes('/share/mine?projectId=76'), ['old-album-link']);
+    assert.deepEqual(await codes('/share/mine?folderId=root'), [folder.body.code]);
+    assert.deepEqual((await call('/share/mine?projectId=76', {user:67})).body, []);
+    assert.equal((await call('/share/mine?projectId=76&folderId=root')).status, 400);
+    assert.equal((await call('/share/mine?projectId=old')).status, 400);
+  });
+});
+
 test('folder copies snapshot the tree and original media, reuse durable jobs, and do not follow later edits', async () => {
   const f=fixture(); await serve(f,async call=>{
     const created=await create(call,{mode:'copy'});assert.equal(created.status,201);assert.equal(f.wakes,1);
@@ -417,6 +441,8 @@ test('folder copies snapshot the tree and original media, reuse durable jobs, an
     await require('../lib/folder_share_copy').attachFolderCopy(f.conn,parent,76,200);
     const ready=JSON.parse(f.db.prepare('SELECT state FROM album_desktop_workspaces WHERE unit_key=2').get().state).groups;
     assert.deepEqual(ready[0].projectIds,[200]);
+    const inbox = await call('/folder-shares/received', {user:67});
+    assert.equal(inbox.body[0].copyFolderId, copied[0].id, 'recipient can open the snapshot directly from its receipt');
     assert.equal((await call('/folder-shares/1',{user:67})).body.copyFolderId,copied[0].id);
     assert.equal(await f.access.canAccessProject(scope(2),{id:76,organization_id:2,unit_id:1},'read',f.pool),false);
   });

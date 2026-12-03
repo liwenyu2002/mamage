@@ -2,6 +2,7 @@ const express = require('express');
 const router = express.Router();
 const crypto = require('crypto');
 const { parseRecordId } = require('../lib/record_id');
+const { validFolderId } = require('../lib/album_desktop');
 
 const shareDao = require('../lib/queries/share_links');
 const { pool } = require('../db');
@@ -220,6 +221,13 @@ router.get('/mine', requirePermission('photos.view'), async (req, res) => {
     try {
         const workspace = await resolveWorkspace(req);
         if (!workspace.enabled || !workspace.unitId) return res.json([]);
+        const projectId = parseRecordId(req.query.projectId);
+        const { folderId } = req.query;
+        if ((req.query.projectId !== undefined && !projectId) ||
+            (folderId !== undefined && !validFolderId(folderId)) ||
+            (projectId && folderId !== undefined)) {
+            return res.status(400).json({ error: 'INVALID_SHARE_SCOPE' });
+        }
         const rows = await shareDao.queryMineShares(pool, { sql:
             `SELECT s.code, s.share_type AS shareType, COALESCE(folder.folder_name, s.title) AS title, s.project_id AS projectId, s.folder_share_id AS folderShareId,
                     folder.source_folder_id AS folderId,
@@ -241,12 +249,13 @@ router.get('/mine', requirePermission('photos.view'), async (req, res) => {
              FROM share_links s LEFT JOIN projects p ON p.id = s.project_id
              LEFT JOIN folder_shares folder ON folder.id = s.folder_share_id
              WHERE s.organization_id = ? AND s.unit_id = ? AND s.revoked_at IS NULL
+               ${projectId ? 'AND s.project_id = ?' : folderId ? 'AND folder.source_folder_id = ?' : ''}
                ${workspace.ownPhotosOnly ? `AND s.share_type = 'collection' AND s.folder_share_id IS NULL AND s.created_by = ?
                  AND NOT EXISTS (SELECT 1 FROM share_link_items si JOIN photos ph ON ph.id = si.photo_id
                    WHERE si.share_id = s.id AND NOT (ph.photographer_id <=> ?))` : ''}
                AND (s.expires_at IS NULL OR s.expires_at > NOW())
-             ORDER BY s.created_at DESC LIMIT 100`,
-            params: [workspace.orgId, workspace.unitId, ...(workspace.ownPhotosOnly ? [workspace.userId, workspace.userId] : [])] });
+             ORDER BY s.created_at DESC, s.id DESC LIMIT 100`,
+            params: [workspace.orgId, workspace.unitId, ...(projectId || folderId ? [projectId || folderId] : []), ...(workspace.ownPhotosOnly ? [workspace.userId, workspace.userId] : [])] });
         res.json(rows);
     } catch (err) {
         if (!sendWorkspaceError(res, err)) res.status(500).json({ error: 'INTERNAL_ERROR' });
