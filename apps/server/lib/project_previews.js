@@ -1,3 +1,4 @@
+const { mediaTypeWhere } = require('./queries/photos');
 const CANDIDATE_LIMIT = 160;
 const CACHE_TTL_MS = 30000;
 const CACHE_LIMIT = 128;
@@ -62,9 +63,9 @@ function createProjectPreviewReader(db, now = Date.now) {
           SELECT id, url, thumb_url AS thumbUrl,
             ROW_NUMBER() OVER (ORDER BY created_at DESC, id DESC) AS position,
             COUNT(*) OVER () AS total
-          FROM photos WHERE project_id = ? AND organization_id <=> ?
+          FROM photos p WHERE p.project_id = ? AND p.organization_id <=> ?
             ${photographerId == null ? '' : 'AND photographer_id = ?'}
-            AND (type IS NULL OR type <> 'video')
+            AND ${mediaTypeWhere('image')}
         ) sampled
         WHERE position <= 24 OR MOD(position - 1, GREATEST(1, CEIL(total / 120))) = 0
         ORDER BY position LIMIT ?`, [projectId, organizationId, ...(photographerId == null ? [] : [photographerId]), CANDIDATE_LIMIT]);

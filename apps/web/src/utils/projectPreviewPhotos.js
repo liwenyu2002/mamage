@@ -1,7 +1,13 @@
+import { getMediaKind, isImageUrl } from '../../../server/lib/editor_shared/mediaKind.mjs';
+
 export function pickProjectPreviewSrc(item) {
   if (!item) return null;
-  if (typeof item === 'string') return item;
-  return item.thumbSrc || item.thumbUrl || item.fullThumbUrl || item.thumbnail || item.thumb || item.coverUrl || item.url || item.fileUrl || item.imageUrl || null;
+  if (typeof item === 'string') return getMediaKind(item) === 'video' ? null : item;
+  const thumbnail = item.thumbSrc || item.thumbUrl || item.fullThumbUrl || item.thumbnail || item.thumb || item.coverThumbUrl;
+  const original = item.url || item.fileUrl || item.imageUrl || item.fullUrl;
+  const video = getMediaKind(item) === 'video';
+  return [thumbnail, item.coverUrl, original].find(src => typeof src === 'string' && src && getMediaKind(src) !== 'video'
+    && (!video || src !== original || isImageUrl(src))) || null;
 }
 
 export function projectPreviewSourceKey(src) {

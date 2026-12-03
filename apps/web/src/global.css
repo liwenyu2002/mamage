@@ -1376,6 +1376,8 @@
     font-size: 12px;
 }
 
+.app-project-pager { display: flex; align-items: center; justify-content: center; gap: 10px; margin-top: 12px; }
+.app-search-project-results > .project-grid { margin-top: 10px; }
 .app-search-project-results {
     margin: 20px 0 12px;
     padding-top: 14px;

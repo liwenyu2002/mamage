@@ -194,3 +194,7 @@ Adobe Experience Manager Content Hub 让管理员分别配置原始素材与派�
 ### 待核对人物的选择
 
 Lightroom Classic 的人物视图可以核对相似照片中建议的姓名。digiKam 会把建议放入待确认区，用户可以确认姓名，也可以保留未知状态。MaMage 可利用已有的前两名候选和跨相册样本，帮助编辑判断是否有合适的人物。人工评测应分别记录前两名是否含正确人物、最终选择是否正确、查看样本所用时间，以及候选全错时编辑能否保留未标注状态。[Lightroom Classic 人物识别](https://helpx.adobe.com/lightroom-classic/help/face-recognition.html) · [digiKam 人物管理](https://docs.digikam.org/en/left_sidebar/people_view.html)
+
+### 相册卡片显示几张代表图
+
+Lightroom Classic 可按画面相似程度或时间组织组照，并用一张照片代表折叠后的组。对活动图库，连拍占大多数时，卡片只有一张代表图也有信息量。MaMage 在有相似度结果时采用服务端选出的图片，保留相册封面。用户进入相册仍可逐张查看。验证重点是缩略图能否打开点中的原照片，以及后台已经去重的照片是否又被预览界面补回。[Lightroom Classic 自动分组](https://helpx.adobe.com/lightroom-classic/desktop/organize-photos-in-lightroom-classic/auto-stack.html) · [组照的折叠、展开与首图](https://helpx.adobe.com/lightroom-classic/desktop/organize-photos-in-lightroom-classic/grouping-photos-stacks.html)

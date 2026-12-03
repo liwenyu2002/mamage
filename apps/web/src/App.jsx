@@ -8,8 +8,9 @@ import { setStationUser } from './services/transferStore';
 // src/App.jsx
 import React from 'react';
 import useMaxWidth from './useMaxWidth';
-import { Typography as UiTypography, Button as UiButton, Empty as UiEmpty, Card as UiCard, Toast } from './ui';
+import { Typography, Button, Empty, Card, Toast } from './ui';
 import ProjectCard from './ProjectCard';
+import { pickProjectPreviewSrc } from './utils/projectPreviewPhotos';
 import AlbumSharingStatus from './AlbumSharingStatus';
 import SearchFeedback, { SearchCriteria, SearchEmpty, SearchFailure, SearchMatchEvidence, SearchPreviewButton, SearchSkeleton } from './SearchFeedback';
 import FolderStyleMenu, { useFolderStyle } from './folders/FolderStyleMenu';
@@ -107,26 +108,7 @@ function LazySilent({ children }) {
 
 }
 
-// 以下四个组件委托给 src/ui 组件库渲染，保证首页/搜索页与全站视觉一致
-function Text({ children, type = '', strong = false, size = '', style }) {
-  return <UiTypography.Text type={type} strong={strong} size={size} style={style}>{children}</UiTypography.Text>;
-}
-
-function Button({ children, className = '', disabled = false, loading = false, onClick, size = '', style }) {
-  return (
-    <UiButton className={className} disabled={disabled} loading={loading} onClick={onClick} size={size} style={style}>
-      {children}
-    </UiButton>);
-
-}
-
-function Empty({ description = '暂无内容' }) {
-  return <UiEmpty description={description} />;
-}
-
-function Card({ title, children }) {
-  return <UiCard title={title}>{children}</UiCard>;
-}
+const { Text } = Typography;
 
 // IAM 若按站点根回调，先把 ?code&state 转交后端回调路由。
 forwardIamRootCallback(window.location);
@@ -351,7 +333,7 @@ function AppSession() {
       if (latestRequestRef.current !== currentToken) return;
       const message = err?.message || '获取项目列表失败';
       console.error('loadProjects error:', err);
-      setError(message);
+      setError({ message, page: normalizedPage });
       setProjects([]);
       setProjectHasMore(false);
       setProjectTotal(0);
@@ -621,7 +603,7 @@ function AppSession() {
       const id = project?.id ?? project?.projectId ?? project?._id;
       const title = project?.title ?? project?.projectName ?? project?.name ?? 'Untitled Project';
       const subtitle = project?.subtitle ?? project?.tagline ?? project?.category ?? '';
-      const description = project?.description ?? project?.intro ?? project?.description ?? '';
+      const description = project?.description ?? project?.intro ?? '';
       const date = project?.date ?? project?.shootDate ?? project?.updatedAt ?? project?.createdAt ?? '';
       const startDate = project?.eventDate ?? project?.startDate ?? project?.date ?? project?.shootDate ?? null;
       const createdAt = project?.createdAt ?? project?.created_at ?? project?.updatedAt ?? null;
@@ -631,27 +613,10 @@ function AppSession() {
       Array.isArray(project?.images) ?
       project.images :
       [];
-      const toSrc = (it) => {
-        if (!it) return null;
-        if (typeof it === 'string') return it;
-        return it.thumbUrl || it.fullThumbUrl || it.thumbnail || it.thumb || it.coverThumbUrl || it.url || it.fullUrl || it.coverUrl || null;
-      };
-
-      const baseList = baseImages.map(toSrc).filter(Boolean);
-      const cover = (project?.coverThumbUrl ?? project?.coverUrl ?? project?.cover) || baseList[0] || null;
-      // start thumbnails from any explicit coverThumbUrl (common in this backend)
-      const thumbsFromCoverThumb = project?.coverThumbUrl ? [project.coverThumbUrl] : [];
-      // other thumbnails from baseList excluding the cover
-      const otherThumbs = baseList.filter((src) => src && src !== cover);
-      const thumbnails = Array.from(new Set([...thumbsFromCoverThumb, ...otherThumbs]));
-      const normalizedImages = baseList.map(resolveAssetUrl);
-
-      // Resolve cover and thumbnails to absolute URLs and ensure thumbnails do not equal cover
-      const resolvedCover = cover ? resolveAssetUrl(cover) : resolveAssetUrl('uploads/assets/daishangchuan.png');
-      const resolvedThumbnails = thumbnails.
-      map((s) => resolveAssetUrl(s)).
-      filter((s) => s && s !== resolvedCover).
-      slice(0, 6);
+      const normalizedImages = baseImages.map(pickProjectPreviewSrc).filter(Boolean).map(resolveAssetUrl);
+      const resolvedCover = [project?.coverThumbUrl, project?.coverUrl, project?.cover]
+        .map(pickProjectPreviewSrc).map(resolveAssetUrl).find(Boolean) || normalizedImages[0] || null;
+      const resolvedThumbnails = [...new Set(normalizedImages)].filter(src => src !== resolvedCover).slice(0, 6);
       const count = project?.photoCount ?? (Array.isArray(project?.photoIds) ? project.photoIds.length : undefined) ?? project?.count ?? normalizedImages.length;
       const shareLineage = Array.isArray(project?.meta?.shareLineage) ? project.meta.shareLineage : [];
       const lastShare = shareLineage[shareLineage.length - 1];
@@ -857,10 +822,25 @@ function AppSession() {
     });
   }, [persistProjectDateFilter]);
 
-  const showProjectPager = projectPage > 1 || projectHasMore;
-  const projectPageText = projectTotal > 0 ?
-  `第 ${projectPage} 页 / 共 ${Math.max(1, Math.ceil(projectTotal / PROJECT_PAGE_SIZE))} 页（共 ${projectTotal} 个相册）` :
-  `第 ${projectPage} 页`;
+  const previewScope = React.useMemo(() => !isDemoPath && currentUser?.id && pageWorkspaceId !== undefined
+    ? { userId: currentUser.id, organizationId: currentUser.organization_id, unitId: pageWorkspaceId } : undefined,
+  [currentUser?.id, currentUser?.organization_id, pageWorkspaceId, isDemoPath]);
+  const projectGrid = showLibraryCards && <>
+    <div className="project-grid">
+      {loading ? <div className="mamage-grid-state"><AppLoadingState title="正在加载相册" compact /></div>
+        : error ? <div className="mamage-grid-state"><SearchFailure error={error}
+          onRetry={() => loadProjects(projectQuery, error.page)} /></div>
+        : normalizedProjects.length ? normalizedProjects.map(project => <ProjectCard key={project.id} {...project}
+          previewScope={previewScope} importStatus={projectImportStatuses[project.id]} onHoverIntent={preloadProjectDetail}
+          onClick={() => handleSelectProject(project.id)} onPreviewOpen={photo => handleSelectProject(project.id, photo)} />)
+        : <div className="mamage-grid-state"><Empty description="暂无相册" /></div>}
+    </div>
+    {!loading && !error && (projectPage > 1 || projectHasMore) && <nav className="app-project-pager" aria-label="相册分页">
+      <Button size="small" disabled={projectPage <= 1} onClick={handleProjectPrevPage}>上一页</Button>
+      <Text type="tertiary">第 {projectPage} 页{projectTotal > 0 && ` / 共 ${Math.ceil(projectTotal / PROJECT_PAGE_SIZE)} 页（共 ${projectTotal} 个相册）`}</Text>
+      <Button size="small" disabled={!projectHasMore} onClick={handleProjectNextPage}>下一页</Button>
+    </nav>}
+  </>;
 
   const handleInitialPhotoOpened = React.useCallback((photoId) => {
     setPendingOpenPhotoSrc(null);
@@ -1297,26 +1277,10 @@ function AppSession() {
                 }
                     </div>
                   </div>
-                  {!loading && !error && normalizedProjects.length > 0 ?
-            <div className="app-search-project-results">
-                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 10 }}>
-                        <Text strong>相册结果</Text>
-                      </div>
-                      <div className="project-grid">
-                        {normalizedProjects.map((project) =>
-                <ProjectCard key={project.id} {...project} importStatus={projectImportStatuses[project.id]}
-                onClick={() => handleSelectProject(project.id)} />
-                )}
-                      </div>
-                      {showProjectPager ?
-              <div style={{ width: '100%', display: 'flex', justifyContent: 'center', alignItems: 'center', gap: 10, marginTop: 12 }}>
-                          <Button size="small" disabled={projectPage <= 1 || loading} onClick={handleProjectPrevPage}>上一页</Button>
-                          <Text type="tertiary">{projectPageText}</Text>
-                          <Button size="small" disabled={!projectHasMore || loading} onClick={handleProjectNextPage}>下一页</Button>
-                        </div> :
-              null}
-                    </div> :
-            null}
+                  {(loading || error || normalizedProjects.length > 0) && <section className="app-search-project-results" aria-label="相册结果">
+                    <Text strong>相册结果</Text>
+                    {projectGrid}
+                  </section>}
                 </div> :
           currentUser && !isDemoPath ?
           <LazyPanel title="正在加载我的桌面"><AlbumDesktop folderStyle={folderStyle} footer={appFooter} currentUser={currentUser} workspaceInfo={workspaceInfo}
@@ -1326,44 +1290,7 @@ function AppSession() {
 
           <>
                   {projectToolbar}
-                  <div className="project-grid">
-                    {loading &&
-              <div className="mamage-grid-state">
-                        <AppLoadingState title="正在加载相册" subtitle="照片马上出现" compact />
-                      </div>
-              }
-
-                    {!loading && error &&
-              <div className="mamage-grid-state">
-                        <Text type="danger">{error}</Text>
-                      </div>
-              }
-
-                    {!loading && !error && normalizedProjects.length === 0 &&
-              <div className="mamage-grid-state">
-                        <Empty description="暂无项目" />
-                      </div>
-              }
-
-                    {!loading && !error &&
-              normalizedProjects.map((project) =>
-              <ProjectCard
-                key={project.id}
-                {...project}
-                importStatus={projectImportStatuses[project.id]}
-                onHoverIntent={preloadProjectDetail}
-                onClick={() => handleSelectProject(project.id)}
-                onPreviewOpen={(photo) => handleSelectProject(project.id, photo)} />
-
-              )}
-                  </div>
-                  {!loading && !error && showProjectPager &&
-            <div style={{ width: '100%', display: 'flex', justifyContent: 'center', alignItems: 'center', gap: 10, marginTop: 12 }}>
-                      <Button size="small" disabled={projectPage <= 1 || loading} onClick={handleProjectPrevPage}>上一页</Button>
-                      <Text type="tertiary">{projectPageText}</Text>
-                      <Button size="small" disabled={!projectHasMore || loading} onClick={handleProjectNextPage}>下一页</Button>
-                    </div>
-            }
+                  {projectGrid}
                 </> :
 
           selectedNav === 'scenery' ?
@@ -1382,7 +1309,7 @@ function AppSession() {
           <LazyPanel title="正在加载学院窗">
             <CollegeWindow key={`${currentUser.id}:${currentUser.activeUnitId}`} unitId={currentUser.activeUnitId} draft={collegeWindowDraft} />
           </LazyPanel> :
-          <UiEmpty description="当前账号或工作空间无权管理学院窗" /> :
+          <Empty description="当前账号或工作空间无权管理学院窗" /> :
           selectedNav === 'function' ?
           canUseMediaStudio ?
           <section className="media-studio-shell" aria-label="全媒体编辑台">
@@ -1413,7 +1340,7 @@ function AppSession() {
                     <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
                       <Text>全媒体编辑台仅对管理员开放。</Text>
                       <div>
-                        <UiButton
+                        <Button
                     theme="solid"
                     type="primary"
                     onClick={() => {
@@ -1423,7 +1350,7 @@ function AppSession() {
                     }}>
                     
                           回到相册
-                        </UiButton>
+                        </Button>
                       </div>
                     </div>
                   </Card>

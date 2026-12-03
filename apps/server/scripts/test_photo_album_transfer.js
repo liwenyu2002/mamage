@@ -569,6 +569,9 @@ async function main() {
     for (let i = 0; i < 12; i++) stills.push(await photo('newer-still-' + i, videosAlbum));
     await pool.query("UPDATE photos SET playback_url='/uploads/old-preview.JPG?size=small' WHERE id=?", [stills[0]]);
     await pool.query("UPDATE photos SET created_at='2024-01-01' WHERE id IN (?)", [[fileOnly, withPlayback, recentClip]]);
+    const previews = await require('../lib/project_previews').createProjectPreviewReader(pool)(videosAlbum, org);
+    assert.deepEqual(previews.photos.map(item => item.id).sort((a,b) => a-b), stills,
+      'Album representatives exclude original and proxy-only videos and keep photos with JPEG previews');
     const legacyMediaPage = await request('/?projectId=' + videosAlbum + '&limit=500&includeVideoAnalysis=1');
     assert.equal(legacyMediaPage.length, 10);
     assert(legacyMediaPage.every(row => row.type !== 'video'));

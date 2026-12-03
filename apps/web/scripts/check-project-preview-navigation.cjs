@@ -5,10 +5,14 @@ const code = babel.transformFileSync(path.join(__dirname, '../src/utils/projectP
   presets: [require.resolve('@babel/preset-env')],
 }).code;
 const mod = { exports: {} };
-new Function('module', 'exports', code)(mod, mod.exports);
+new Function('module', 'exports', 'require', code)(mod, mod.exports, require('node:module').createRequire(path.resolve(__dirname, '../src/utils/projectPreviewPhotos.js')));
 const { pickProjectPreviewSrc, projectPreviewSourceKey, findProjectPreviewPhotoId, findProjectPreviewIndex } = mod.exports;
 const photos = Array.from({ length: 21 }, (_, index) => ({ id: 900 + index, thumbUrl: `/photo.jpg?index=${index}` }));
 assert.equal(pickProjectPreviewSrc({ fullThumbUrl: '/full.jpg' }), '/full.jpg');
+assert.equal(pickProjectPreviewSrc('/api/image/interview.MOV?token=fresh'), null);
+assert.equal(pickProjectPreviewSrc({ type: 'video', url: '/media/file', thumbUrl: '/media/poster' }), '/media/poster');
+assert.equal(pickProjectPreviewSrc({ type: 'video', url: '/media/file', thumbUrl: '/media/file' }), null);
+assert.equal(pickProjectPreviewSrc({ playbackUrl: '/film.mp4', url: '/poster.jpg' }), '/poster.jpg');
 assert.equal(findProjectPreviewPhotoId('/photo.jpg?index=20', photos), '920');
 assert.equal(findProjectPreviewIndex([...photos].reverse(), { photoId: '920' }), 0, 'Match IDs, not the thumbnail position');
 assert.equal(findProjectPreviewIndex(photos, { photoId: 'missing', src: photos[0].thumbUrl }), -1, 'Never open a different photo when the requested ID is missing');

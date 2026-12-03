@@ -1,6 +1,5 @@
 // src/ProjectCard.jsx
 import React from 'react';
-import { fetchRandomByProject } from './services/photoQueryService';
 import { fetchProjectPreviews, PROJECT_PREVIEW_LIMIT } from './services/projectPreviewService';
 import { warmProjectPreviewImages } from './services/projectPreviewWarmup';
 import { resolveAssetUrl } from './services/request';
@@ -11,47 +10,10 @@ import CardSharingStatus from './CardSharingStatus';
 import { cardSharingStatus, sharingStatusText } from './utils/sharingStatus';
 import './ProjectCard.css';
 
-const FALLBACK_THUMB_CACHE = new Map();
-const FALLBACK_THUMB_IN_FLIGHT = new Map();
-const FALLBACK_THUMB_MAX_CONCURRENT = 3;
-let fallbackThumbActiveCount = 0;
-const fallbackThumbQueue = [];
-
-function runFallbackThumbQueue() {
-  if (fallbackThumbActiveCount >= FALLBACK_THUMB_MAX_CONCURRENT) return;
-  const next = fallbackThumbQueue.shift();
-  if (!next) return;
-  fallbackThumbActiveCount += 1;
-  Promise.resolve()
-    .then(next.task)
-    .then(next.resolve, next.reject)
-    .finally(() => {
-      fallbackThumbActiveCount = Math.max(0, fallbackThumbActiveCount - 1);
-      runFallbackThumbQueue();
-    });
-}
-
-function scheduleFallbackThumbFetch(task) {
-  return new Promise((resolve, reject) => {
-    fallbackThumbQueue.push({ task, resolve, reject });
-    runFallbackThumbQueue();
-  });
-}
-
 const truncateText = (text, maxLength = 30) => {
   const safe = String(text || '');
   if (safe.length <= maxLength) return safe;
   return safe.substring(0, maxLength) + '...';
-};
-
-const sameStringList = (a, b) => {
-  if (a === b) return true;
-  if (!Array.isArray(a) || !Array.isArray(b)) return false;
-  if (a.length !== b.length) return false;
-  for (let i = 0; i < a.length; i += 1) {
-    if (a[i] !== b[i]) return false;
-  }
-  return true;
 };
 
 function ImportStatusBadge({ summary }) {
@@ -112,22 +74,19 @@ function ProjectCard({
   onHoverIntent,
 }) {
   const main = cover || images[0];
-  const resolvedMain = main ? resolveAssetUrl(pickThumbSrc(main) || main) : null;
+  const resolvedMain = main ? resolveAssetUrl(pickThumbSrc(main)) : null;
 
   const normalizedImages = React.useMemo(() => (
     (Array.isArray(images) ? images : [])
-      .map((it) => resolveAssetUrl(pickThumbSrc(it) || it))
+      .map((it) => resolveAssetUrl(pickThumbSrc(it)))
       .filter(Boolean)
   ), [images]);
   const normalizedThumbnails = React.useMemo(() => (
     (Array.isArray(thumbnails) ? thumbnails : [])
-      .map((it) => resolveAssetUrl(pickThumbSrc(it) || it))
+      .map((it) => resolveAssetUrl(pickThumbSrc(it)))
       .filter(Boolean)
   ), [thumbnails]);
 
-  const [fallbackThumbs, setFallbackThumbs] = React.useState([]);
-  const [fallbackPhotos, setFallbackPhotos] = React.useState([]);
-  const [coverOverride, setCoverOverride] = React.useState(null);
   const [loadedMap, setLoadedMap] = React.useState({});
   const [failedMap, setFailedMap] = React.useState({});
   const [hoverPreview, setHoverPreview] = React.useState(null);
@@ -144,28 +103,25 @@ function ProjectCard({
   };
   const [isVisible, setIsVisible] = React.useState(false);
   const cardRef = React.useRef(null);
+  const emptyAlbum = count != null && Number(count) === 0;
   const previewRevision = `${updatedAt || ''}:${count ?? ''}`;
 
   React.useEffect(() => {
     setDiverseThumbs(null);
     setPreviewExpanded(false);
     setHoverPreview(null);
-    setFallbackPhotos([]);
-    setFallbackThumbs([]);
-    setCoverOverride(null);
     setFailedMap({});
     previewPointerInside.current = false;
   }, [id, previewRevision, previewScope?.userId, previewScope?.unitId, previewScope?.organizationId]);
 
   React.useEffect(() => {
-    if (!previewsEnabled || (!isVisible && !previewExpanded) || selectionMode || !id || Number(count) === 0 || diverseThumbs !== null) return undefined;
+    if (!previewsEnabled || (!isVisible && !previewExpanded) || !id || emptyAlbum || diverseThumbs !== null
+      || (selectionMode && resolvedMain)) return undefined;
     let cancelled = false;
     const timer = setTimeout(() => {
       setPreviewLoading(true);
       fetchProjectPreviews(id, { scope: previewScope, revision: previewRevision }).then(list => {
         if (cancelled) return;
-        const sources = list.map(item => resolveAssetUrl(pickThumbSrc(item))).filter(Boolean);
-        if (!sources.length) return;
         const buttons = [...(thumbGridRef.current?.querySelectorAll('button') || [])];
         const focusedIndex = buttons.indexOf(document.activeElement);
         if (focusedIndex >= 0 && document.activeElement.matches(':focus-visible')) restorePreviewFocus.current = focusedIndex;
@@ -173,7 +129,7 @@ function ProjectCard({
       }).catch(() => {}).finally(() => { if (!cancelled) setPreviewLoading(false); });
     }, previewExpanded ? 0 : 240);
     return () => { cancelled = true; clearTimeout(timer); setPreviewLoading(false); };
-  }, [id, isVisible, selectionMode, count, previewExpanded, diverseThumbs, previewRevision, previewScope, previewsEnabled]);
+  }, [id, isVisible, emptyAlbum, selectionMode, resolvedMain, previewExpanded, diverseThumbs, previewRevision, previewScope, previewsEnabled]);
 
   React.useLayoutEffect(() => {
     if (restorePreviewFocus.current === null) return;
@@ -193,64 +149,6 @@ function ProjectCard({
       node.removeEventListener('focusin', run);
     };
   }, [onHoverIntent]);
-
-  React.useEffect(() => {
-    let canceled = false;
-    const availablePreviewCount = new Set([...normalizedThumbnails, ...normalizedImages, resolvedMain].filter(Boolean)).size;
-    const expectedPreviewCount = Number(count) > 0 ? Math.min(4, Number(count)) : 4;
-    if (!previewsEnabled || !id || !isVisible || (count != null && Number(count) === 0) || availablePreviewCount >= expectedPreviewCount) {
-      return undefined;
-    }
-
-    const applyFallbacks = (list) => {
-      if (canceled) return;
-      const srcs = list.map(item => resolveAssetUrl(pickThumbSrc(item))).filter(Boolean);
-      setFallbackPhotos(list);
-      const existing = new Set([...normalizedThumbnails, ...normalizedImages]);
-      const filtered = srcs.filter((s) => s && s !== resolvedMain && !existing.has(s));
-      const nextFallbacks = filtered.slice(0, 3);
-      setFallbackThumbs((prev) => (sameStringList(prev, nextFallbacks) ? prev : nextFallbacks));
-      const firstAbs = srcs.find((s) => /^https?:\/\//i.test(s));
-      const isRelativeMain = !!(resolvedMain && resolvedMain.startsWith('/'));
-      if (isRelativeMain && firstAbs) {
-        setCoverOverride((prev) => (prev === firstAbs ? prev : firstAbs));
-      }
-    };
-
-    const cacheKey = String(id);
-    const cached = FALLBACK_THUMB_CACHE.get(cacheKey);
-    if (cached) {
-      applyFallbacks(cached);
-      return () => {
-        canceled = true;
-      };
-    }
-
-    let promise = FALLBACK_THUMB_IN_FLIGHT.get(cacheKey);
-    if (!promise) {
-      promise = scheduleFallbackThumbFetch(() => fetchRandomByProject(id, 6))
-        .then((res) => {
-          const list = Array.isArray(res?.list) ? res.list : (Array.isArray(res) ? res : []);
-          FALLBACK_THUMB_CACHE.set(cacheKey, list);
-          FALLBACK_THUMB_IN_FLIGHT.delete(cacheKey);
-          return list;
-        })
-        .catch((err) => {
-          FALLBACK_THUMB_IN_FLIGHT.delete(cacheKey);
-          throw err;
-        });
-      FALLBACK_THUMB_IN_FLIGHT.set(cacheKey, promise);
-    }
-
-    promise.then(applyFallbacks).catch(() => {});
-    return () => {
-      canceled = true;
-    };
-  }, [id, isVisible, count, normalizedThumbnails, normalizedImages, resolvedMain, previewsEnabled]);
-
-  React.useEffect(() => {
-    setHoverPreview(null);
-  }, [id]);
 
   React.useEffect(() => {
     const node = cardRef.current;
@@ -284,36 +182,22 @@ function ProjectCard({
     return candidates[0].src || null;
   };
 
-  const byIdCover = pickByMaxId();
-  const coverDisplayed = coverOverride
-    || resolvedMain
-    || byIdCover
-    || normalizedThumbnails[0]
-    || fallbackThumbs[0]
-    || normalizedImages[0];
-
-  const combined = [];
-  const pushIfUnique = (s) => {
-    if (!s || s === coverDisplayed || combined.includes(s)) return;
-    combined.push(s);
-  };
-  normalizedThumbnails.forEach(pushIfUnique);
-  fallbackThumbs.forEach(pushIfUnique);
-  normalizedImages.forEach(pushIfUnique);
-  pushIfUnique(resolvedMain);
-  const uniqueSources = (sources) => {
+  const uniqueSources = sources => {
     const seen = new Set();
     return sources.filter(src => {
       if (!src || failedMap[src]) return false;
-      // Media signatures can change between the initial list and hover request.
+      // A newly signed URL can still point to the same gallery photo.
       const key = projectPreviewSourceKey(src);
       if (seen.has(key)) return false;
-      seen.add(key); return true;
+      seen.add(key);
+      return true;
     });
   };
-  const baseSources = uniqueSources([coverDisplayed || resolvedMain, ...combined]).slice(0, PROJECT_PREVIEW_LIMIT + 1);
-  const diverseSources = diverseThumbs ? uniqueSources([coverDisplayed || resolvedMain, ...diverseThumbs.map(item => resolveAssetUrl(pickThumbSrc(item)))]).slice(0, PROJECT_PREVIEW_LIMIT + 1) : [];
-  const previewSources = count != null && Number(count) === 0 ? [] : diverseSources.length > 1 ? diverseSources : baseSources;
+  const representatives = uniqueSources((diverseThumbs || []).map(item => resolveAssetUrl(pickThumbSrc(item))));
+  const coverSrc = resolvedMain || pickByMaxId() || normalizedThumbnails[0];
+  const previewSources = emptyAlbum ? [] : uniqueSources([coverSrc,
+    ...(representatives.length ? representatives : [...normalizedThumbnails, ...normalizedImages]),
+  ]).slice(0, PROJECT_PREVIEW_LIMIT + 1);
   const others = previewSources.slice(1, PROJECT_PREVIEW_LIMIT + 1);
   const visiblePreviewCount = previewExpanded ? others.length : Math.min(3, others.length);
   const previewColumns = Math.min(10, Math.max(1, visiblePreviewCount));
@@ -385,7 +269,7 @@ function ProjectCard({
           onFocus={(event) => { if (!selectionMode && event.currentTarget.matches(':focus-visible')) setHoverPreview(src); }}
           onClick={(event) => {
             event.stopPropagation();
-            const photoId = findProjectPreviewPhotoId(src, [...(diverseThumbs || []), ...previewPhotos, ...thumbnails, ...fallbackPhotos, ...images, cover], resolveAssetUrl);
+            const photoId = findProjectPreviewPhotoId(src, [...(diverseThumbs || []), ...previewPhotos, ...thumbnails, ...images, cover], resolveAssetUrl);
             if (onPreviewOpen) onPreviewOpen({ photoId, src });
             else onClick?.();
           }}>

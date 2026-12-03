@@ -5,7 +5,7 @@ const path = require('node:path');
 const http = require('node:http');
 const { createRequire } = require('node:module');
 const runtime = createRequire(path.resolve(__dirname, '../../server/package.json'));
-const { chromium } = runtime('playwright');
+const { chromium } = process.env.PLAYWRIGHT_MODULE ? require(process.env.PLAYWRIGHT_MODULE) : runtime('playwright');
 const { PNG } = runtime('pngjs');
 const sharp = runtime('sharp');
 const { loadObservedStyleLibrary } = require('../../server/lib/wechat_observed_styles');
@@ -46,7 +46,7 @@ async function main() {
     fs.createReadStream(target).pipe(res);
   });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
-  const base = `http://127.0.0.1:${server.address().port}`, browser = await chromium.launch();
+  const base = `http://127.0.0.1:${server.address().port}`, browser = await chromium.launch({ executablePath: process.env.CHROMIUM_PATH || undefined });
   const results = [];
   const screenshotDir = path.resolve(__dirname, '../../../.local/navigation-qa');
   fs.mkdirSync(screenshotDir, { recursive: true });
@@ -328,6 +328,136 @@ async function main() {
       assert.equal(await input.inputValue(), '');
       await input.fill('拿话筒'); await input.press('Enter');
       await page.locator('.app-photo-search-card').first().waitFor();
+    },
+    async searchAlbumThumbnail(page) {
+      const previews = photos.slice(0, 3).map(photo => {
+        const path = '/api/image/preview-' + photo.id + '.jpg';
+        return { ...photo, url: path, thumbUrl: path };
+      });
+      const result = { ...album, images: previews, coverThumbUrl: previews[0].thumbUrl };
+      await page.route('**/api/projects/list?**', route => route.fulfill({ json: { list: [result], total: 1 } }));
+      await page.route('**/api/projects/1/previews*', route => route.fulfill({ json: { list: previews } }));
+      await page.goto(base + '/?q=Campus');
+      const card = page.locator('.app-search-project-results');
+      await card.getByRole('button', { name: '打开 Campus Album 第 2 张照片', exact: true }).click();
+      await page.waitForURL('**projectId=1*');
+      assert.equal(new URL(page.url()).searchParams.get('photoId'), '102', 'An album thumbnail in search opens its own photo');
+      await page.locator('.viewer-overlay.is-open').waitFor();
+      await page.goBack();
+      await page.locator('.viewer-overlay').waitFor({ state: 'detached' });
+      await page.goBack();
+      await card.waitFor();
+      assert.equal(new URL(page.url()).searchParams.get('q'), 'Campus');
+      await card.locator('.project-card__cover-image').click();
+      await page.waitForURL('**projectId=1*');
+      await page.locator('.detail-gallery').waitFor();
+      assert.equal(new URL(page.url()).searchParams.get('photoId'), null, 'The album cover still opens the gallery');
+    },
+    async searchAlbumPageRetry(page) {
+      const pages = [];
+      let photoSearches = 0;
+      page.on('request', req => { if (new URL(req.url()).pathname === '/api/photos/search') photoSearches++; });
+      await page.route('**/api/projects/list?**', route => {
+        const query = new URL(route.request().url()).searchParams;
+        const n = Number(query.get('page'));
+        pages.push(n);
+        if (n === 2 && pages.filter(page => page === 2).length === 1) {
+          return route.fulfill({ status: 503, json: { error: '相册列表暂时不可用' } });
+        }
+        return route.fulfill({ json: { list: [{ ...album, title: '相册结果 ' + n }], page: n, total: 25, hasMore: n === 1 } });
+      });
+      await page.goto(base + '/?q=Campus');
+      const albums = page.getByRole('region', { name: '相册结果' });
+      await albums.getByRole('button', { name: '下一页' }).click();
+      await albums.getByRole('alert').waitFor();
+      assert.ok(await page.locator('.app-photo-search-card').first().isVisible());
+      await albums.getByRole('button', { name: '重试' }).click();
+      await albums.getByText('相册结果 2', { exact: true }).waitFor();
+      assert.deepEqual(pages, [1, 2, 2]);
+      assert.equal(photoSearches, 1);
+    },
+    async sparseAlbumPreviews(page) {
+      const representative = { id: 102, thumbUrl: '/api/image/single-photo.jpg' };
+      const albums = [
+        { id: 1, title: '单张照片', count: 1 },
+        { id: 2, title: '活动连拍', count: 8, images: [representative, { id: 103, thumbUrl: '/api/image/near-duplicate.jpg' }] },
+        { id: 3, title: '旧版活动', count: 2 },
+        { id: 4, title: '空相册', count: 0 },
+      ];
+      const requests = [];
+      await page.route('**/api/projects/list?**', route => route.fulfill({ json: { list: albums, total: 4 } }));
+      await page.route('**/api/projects/*/previews*', route => {
+        const id = new URL(route.request().url()).pathname.split('/')[3];
+        requests.push('预览' + id);
+        assert.equal(route.request().headers()['x-mamage-unit-id'], '1');
+        return id === '3' ? route.fulfill({ status: 404, json: {} }) : route.fulfill({ json: { list: [representative] } });
+      });
+      await page.route('**/api/photos?**', route => {
+        const query = new URL(route.request().url()).searchParams;
+        requests.push('随机' + query.get('projectId'));
+        assert.equal(query.get('mediaType'), 'image');
+        assert.equal(route.request().headers()['x-mamage-unit-id'], '1');
+        return route.fulfill({ json: [{ id: 301, url: '/api/image/old-video.MOV' }, { id: 302, url: '/api/image/old-backend.jpg' }] });
+      });
+      await page.goto(base + '/?q=Campus');
+      const grid = page.locator('.app-search-project-results');
+      await grid.scrollIntoViewIfNeeded();
+      const card = title => grid.getByRole('article', { name: title, exact: true });
+      await card('单张照片').locator('.project-card__cover-image img[src*="single-photo.jpg"]').waitFor();
+      await card('旧版活动').locator('.project-card__cover-image img[src*="old-backend.jpg"]').waitFor();
+      await card('活动连拍').locator('.project-card__thumb').waitFor({ state: 'detached' });
+      assert.deepEqual(requests.sort(), ['预览1', '预览2', '预览3', '随机3'].sort());
+      assert.equal(await grid.locator('img[src*="old-video.MOV"]').count(), 0);
+    },
+    async albumCardControls(page) {
+      const images = photos.slice(0, 4).map(p => ({ id: p.id, thumbUrl: '/api/image/frame-' + p.id + '.jpg' }));
+      const albums = ['running', 'paused', 'completed_with_errors', 'cancelled', 'completed'].map((status, i) => ({
+        id: i + 1, title: '开学典礼 ' + (i + 1), count: 4, images,
+        coverThumbUrl: i === 0 ? '/api/image/broken-cover.jpg' : images[0].thumbUrl,
+        meta: { shareLineage: [{ organizationName: '学院', unitName: '摄影组' }] },
+        status,
+      }));
+      const statuses = Object.fromEntries(albums.map(a => [a.id, { status: a.status, scanStatus: 'completed', doneCount: 50, selectedCount: 100 }]));
+      await page.route('**/api/photos/search?**', route => route.fulfill({ json: { list: [], total: 0 } }));
+      await page.route('**/api/projects/list?**', route => route.fulfill({ json: { list: albums, total: albums.length } }));
+      await page.route('**/api/projects/*/previews*', route => route.fulfill({ json: { list: images } }));
+      await page.route('**/api/projects/import-status?**', route => route.fulfill({ json: { statuses } }));
+      await page.route('**/api/image/broken-cover.jpg', route => route.fulfill({ status: 404 }));
+      await page.goto(base + '/?q=开学');
+      const cards = page.locator('.app-search-project-results .project-card');
+      const card = cards.first(), cover = card.locator('.project-card__cover-image'), thumbs = card.locator('.project-card__thumb');
+      await cover.locator('img.is-ready.is-active[src*="frame-101"]').waitFor();
+      assert.equal(await cover.locator('[src*="broken-cover"]').count(), 0);
+      for (const a of albums.slice(0, -1)) await cards.nth(a.id-1).locator('.project-card__import.is-' + a.status).waitFor();
+      assert.equal(await cards.last().locator('.project-card__import').count(), 0);
+      assert.match(await card.locator('.project-card__import').innerText(), /50\/100/);
+      assert.equal(await card.locator('.project-card__origin').innerText(), '来自 学院 / 摄影组');
+      for (const width of [1440, 1280, 1024, 820, 600, 390, 320]) {
+        await page.setViewportSize({ width, height: 900 });
+        const layout = await card.evaluate(el => ({
+          bounds: el.getBoundingClientRect().right <= innerWidth + 1,
+          below: el.querySelector('.project-card__thumb-grid').getBoundingClientRect().top >= el.querySelector('.project-card__cover-image').getBoundingClientRect().bottom,
+          nested: !!el.querySelector('button button'),
+          targets: [...el.querySelectorAll('.project-card__thumb:not([hidden])')].map(button => button.getBoundingClientRect().height),
+        }));
+        assert.ok(layout.bounds && layout.below && !layout.nested && layout.targets.every(size => size >= 44), JSON.stringify({width,layout}));
+      }
+      await page.setViewportSize({ width: 1440, height: 900 });
+      const height = (await card.boundingBox()).height;
+      await thumbs.nth(1).hover();
+      assert.equal(await cover.getAttribute('data-active-preview'), '2');
+      await page.mouse.move(0, 0);
+      await card.getByRole('button', { name: '打开相册 开学典礼 1', exact: true }).focus();
+      await page.keyboard.press('Tab');
+      await page.keyboard.press('ArrowRight');
+      assert.ok(await thumbs.nth(1).evaluate(el => document.activeElement === el));
+      await page.keyboard.press('Escape');
+      assert.equal(await cover.getAttribute('data-active-preview'), '0');
+      assert.equal((await card.boundingBox()).height, height);
+      await page.setViewportSize({ width: 390, height: 844 });
+      await thumbs.nth(1).tap();
+      await page.locator('.viewer-overlay.is-open').waitFor();
+      assert.equal(new URL(page.url()).searchParams.get('photoId'), '103');
     },
     async albumBack(page) {
       await page.goto(base + '/?folder=events');
@@ -2606,7 +2736,7 @@ async function main() {
       const editingMetadata = name === 'albumMetadataEdit' || name === 'desktopAlbumEdit';
       const context = await browser.newContext({ viewport: { width: 1440, height: 900 }, reducedMotion: 'reduce',
         timezoneId: editingMetadata || name === 'rootAlbumSelection' ? 'America/Los_Angeles' : undefined,
-        serviceWorkers: 'block', hasTouch: name === 'stationPhotoMobile' });
+        serviceWorkers: 'block', hasTouch: ['stationPhotoMobile', 'albumCardControls'].includes(name) });
       const errors = [], writes = [];
       const discardedDrafts = new Set();
       let recoveryPolls = 0;

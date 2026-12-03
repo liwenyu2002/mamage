@@ -36,14 +36,14 @@ export function fetchProjectPreviews(id, { scope, revision = '' } = {}) {
         checkSession();
         if (error.status !== 404) throw error;
         // Keep local frontends usable against a backend not yet upgraded.
-        return request('/api/photos', { data: { projectId: id, limit: PROJECT_PREVIEW_LIMIT + 1, random: 1 }, timeoutMs: 8000,
+        return request('/api/photos', { data: { projectId: id, limit: PROJECT_PREVIEW_LIMIT + 1, random: 1, mediaType: 'image' }, timeoutMs: 8000,
           headers: scope ? workspaceHeaders(unit) : undefined });
       });
     } });
     drain();
   }).then(result => {
     checkSession();
-    const list = Array.isArray(result?.list) ? result.list : [];
+    const list = Array.isArray(result?.list) ? result.list : Array.isArray(result) ? result : [];
     cache.delete(key);
     cache.set(key, { list, expires: Date.now() + 30000 });
     while (cache.size > 120) cache.delete(cache.keys().next().value);
