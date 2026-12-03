@@ -20,7 +20,7 @@ const { canManage, consumerAllowed, readConfig, publicationText, reviewDigest, s
 const MAX_STATION_PHOTOS = 1000;
 const SEARCH_TTL = 60 * 60_000;
 const notFound = () => new WindowError(404, 'COLLEGE_WINDOW_NOT_FOUND');
-const changed = () => new WindowError(409, 'COLLEGE_WINDOW_REVIEW_CHANGED');
+const changed = changedPhotoIds => Object.assign(new WindowError(409, 'COLLEGE_WINDOW_REVIEW_CHANGED'), { changedPhotoIds });
 const searchExpired = () => new WindowError(409, 'COLLEGE_WINDOW_SEARCH_EXPIRED');
 const batchAccessChanged = () => new WindowError(403, 'COLLEGE_WINDOW_BATCH_ACCESS_CHANGED');
 
@@ -28,7 +28,7 @@ function wrap(fn) {
   return async (req, res) => {
     try { await fn(req, res); }
     catch (error) {
-      if (error instanceof WindowError) return res.status(error.status).json({ error: error.code });
+      if (error instanceof WindowError) return res.status(error.status).json({ error: error.code, changedPhotoIds: error.changedPhotoIds });
       if (error.code === 'ER_DUP_ENTRY') return res.status(409).json({ error: changed().code });
       console.error('[college-window]', error.code || error.name);
       return res.status(503).json({ error: 'COLLEGE_WINDOW_UNAVAILABLE' });
@@ -114,15 +114,18 @@ function createCollegeWindow({
     const current = await workspaceAtCommit(conn);
     if (!canManage(config, current)) throw changed();
     const fresh = await repo.readSources(config, current, ids, conn, { lock: true, contentFilter });
-    if (fresh.length !== ids.length) throw changed();
-    const names = (await facesFor(current, conn)).search ? await repo.confirmedNames(config, ids, conn, { lock: true }) : new Map();
+    if (!fresh.length) throw changed(ids);
+    const unconfirmed = new Set(ids);
+    const names = (await facesFor(current, conn)).search
+      ? await repo.confirmedNames(config, fresh.map(row => row.id), conn, { lock: true }) : new Map();
     const releases = fresh.map(row => {
       const photoId = Number(row.id);
       requireOriginal(row.sourceKey);
       const metadata = publicationText(row, names.get(photoId));
-      if (reviews && reviewDigest(row, current, metadata) !== reviews.get(photoId)) throw changed();
+      if (!reviews || reviewDigest(row, current, metadata) === reviews.get(photoId)) unconfirmed.delete(photoId);
       return { id: randomUUID(), photoId, originalUrl: row.sourceKey, metadata };
     });
+    if (unconfirmed.size) throw changed([...unconfirmed]);
     await repo.insertPublished(config, current, releases, conn);
     return releases;
   }

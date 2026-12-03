@@ -6,6 +6,7 @@ import { IconChevronRight, IconPlus, IconSparkleAI, IconClose, IconShare } from 
 import { request, resolveAssetUrl } from './services/request';
 import { getAll as getStationItems, getMediaKind, subscribe as subscribeStation } from './services/transferStore';
 import { copyText } from './utils/clipboard';
+import CollegeWindowTags from './CollegeWindowTags';
 import './CollegeWindow.css';
 
 const ROOT = '/api/college-window';
@@ -121,6 +122,7 @@ function Preview({ send, preview, close, onConfirm, hasNext }) {
     {!preview.item.id && <p className="college-window-batch-note">{originalNotice}</p>}
     {data && <dl className="college-window-metadata">
       <dt>相册</dt><dd>{data.albumName || '不提供'}</dd>
+      {data.tags?.length > 0 && <><dt>标签</dt><dd><CollegeWindowTags tags={data.tags} /></dd></>}
       <dt>人物</dt><dd>{data.peopleNames?.join('、') || '无确认标注'}</dd>
       <dt>描述</dt><dd>{data.description || '不提供'}</dd>
     </dl>}
@@ -286,7 +288,6 @@ export default function CollegeWindow({ unitId, draft }) {
     setMessage('');
     try { await work(); }
     catch (err) {
-      if (err.status === 409 && action === 'publish') setReviewed({});
       setError(problem(err));
     } finally { submitLock.current = false; setPending(''); }
   }
@@ -367,16 +368,28 @@ export default function CollegeWindow({ unitId, draft }) {
   }
   function confirm(data) {
     const next = nextCandidate(preview.item);
+    setCandidates(items => items.map(item => item.photoId === data.photoId
+      ? { ...item, albumName: data.albumName, tags: data.tags } : item));
     setReviewed(prev => ({ ...prev, [data.photoId]: data.review }));
     setPreview(next ? { item: next } : null);
   }
   function publish() {
     return run('publish', async () => {
       const photos = ready.slice(0, LIMIT).map(item => ({ photoId: item.photoId, review: reviewed[item.photoId] }));
-      await send('/publish', { method: 'POST', data: { photos, publicationMode: ORIGINAL_MODE } });
       const ids = new Set(photos.map(item => item.photoId));
+      const clearReviews = affected => setReviewed(prev => Object.fromEntries(Object.entries(prev)
+        .filter(([key]) => !affected.has(Number(key)))));
+      try {
+        await send('/publish', { method: 'POST', data: { photos, publicationMode: ORIGINAL_MODE } });
+      } catch (error) {
+        if (error.status === 409) {
+          const changed = error.details?.changedPhotoIds;
+          clearReviews(Array.isArray(changed) && changed.length ? new Set(changed.filter(id => ids.has(id))) : ids);
+        }
+        throw error;
+      }
       setCandidates(items => items.filter(item => !ids.has(item.photoId)));
-      setReviewed(prev => Object.fromEntries(Object.entries(prev).filter(([key]) => !ids.has(Number(key)))));
+      clearReviews(ids);
       // Publishing removes rows from the searchable pool; the current offsets no longer apply.
       setCandidateSearch(null);
       setMessage(`已发布 ${photos.length} 张照片。`);
@@ -474,6 +487,7 @@ export default function CollegeWindow({ unitId, draft }) {
           <button type="button" className="college-window-icon" title="排除候选" aria-label="排除候选"
             disabled={busy} onClick={() => dismiss(item.photoId)}><IconClose /></button>
         </div>
+        <CollegeWindowTags tags={item.tags} limit={3} />
       </article>)}
     </div> : <p className="college-window-empty" role="status">{pending ? '正在找图…' : '暂无候选照片'}</p>) :
       (published.photos.length ? <div className="college-window-grid">
@@ -492,6 +506,7 @@ export default function CollegeWindow({ unitId, draft }) {
               <button type="button" className="college-window-text-button" disabled={Boolean(pending)} onClick={() => setRetract(item)}>撤回</button>
             </div>
           </div>
+          <CollegeWindowTags tags={item.tags} limit={3} />
         </article>)}
       </div> : <p className="college-window-empty" role="status">{pending ? '正在读取…' : '暂无已发布照片'}</p>)}
     {view === 'review' && candidateSearch?.nextPage && <div className="college-window-footer">

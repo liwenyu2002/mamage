@@ -220,7 +220,9 @@ async function verify(db, legacyBytes) {
     await call('/manage/published/' + legacyId, 204, { user: 7, method: 'DELETE' });
     assert.equal(renderedReads, 1);
     assert.deepEqual((await list()).photos, []);
-    assert.deepEqual((await select(7, [10])).photos.map(item => item.photoId), [1, 7, 9]);
+    const candidates = (await select(7, [10])).photos;
+    assert.deepEqual(candidates.map(item => item.photoId), [1, 7, 9]);
+    assert.equal(candidates[0].albumName, legacy.albumName, 'Shortlists and the published feed show the same full path');
     assert.deepEqual((await select(8)).photos.map(item => item.photoId), [7]);
     await station(99, [1], 403);
     await station(7, ['not-a-photo-id'], 400);
@@ -244,7 +246,10 @@ async function verify(db, legacyBytes) {
     const stationBatch = await station(7, [7, 2, 3, 4, 5, 6, 8, 11, 1, 7]);
     assert.deepEqual(stationBatch.photos.map(item => item.photoId), [7, 1],
       'Only eligible scoped photos can be imported, in station order, without duplicates');
+    assert.deepEqual(stationBatch.photos[0].tags, ['室内', '全景', '教学楼']);
+    assert.deepEqual((await preview(7)).tags, stationBatch.photos[0].tags);
     assert.equal(stationBatch.skipped, 7);
+    assert.equal(stationBatch.photos.find(item => item.photoId === 1).albumName, legacy.albumName);
     assert.deepEqual((await station(8, [1, 7])).photos.map(item => item.photoId), [7]);
     assert.deepEqual((await station(7, [12, 10, 13])).photos.map(item => item.photoId), [10],
       'A direct album import is eligible, but share copies and unknown origins are not');
@@ -273,6 +278,13 @@ async function verify(db, legacyBytes) {
     await db.query("UPDATE photos SET tags = NULL, ai_status = 'done' WHERE id IN (1,7,9,10)");
 
     await call('/manage/candidates/1/preview', 404, { user: 8 });
+    const beforeFolderRename = await preview(1);
+    assert.equal(beforeFolderRename.albumName, legacy.albumName);
+    const movedForReview = { groups: folderState.groups.map(group => group.id === 'morning' ? { ...group, parentId: 'year' } : group) };
+    await db.query('UPDATE album_desktop_workspaces SET state=? WHERE organization_id=2 AND unit_key=1', [JSON.stringify(movedForReview)]);
+    await publish([beforeFolderRename], 409);
+    assert.equal((await preview(1)).albumName, '校园影像 / 2026 / 上午 / 校园活动');
+    await db.query('UPDATE album_desktop_workspaces SET state=? WHERE organization_id=2 AND unit_key=1', [JSON.stringify(folderState)]);
     const one = await preview(1);
     await db.query("UPDATE photos SET description = '', detailed_description = '历史机器长描述' WHERE id = 9");
     assert.equal((await preview(9)).description, '历史机器长描述');
@@ -289,6 +301,12 @@ async function verify(db, legacyBytes) {
     await publish([one], 409, 8);
     await db.query("UPDATE photos SET description = '更新后的校园活动', tags = JSON_ARRAY('全景','校园建筑','AI medium') WHERE id = 1");
     await publish([one], 409);
+    const beforeTagChange = await preview(1);
+    await db.query("UPDATE photos SET tags = JSON_ARRAY('室内') WHERE id=1");
+    const conflict = await publish([beforeTagChange, cropped], 409);
+    assert.deepEqual(conflict.changedPhotoIds, [1], 'Only the changed photo needs another review');
+    assert.equal((await list()).photos.length, 0, 'A conflicted submission publishes none of its photos');
+    await db.query("UPDATE photos SET tags = JSON_ARRAY('全景','校园建筑','AI medium') WHERE id=1");
     const reviewed = await preview(1);
     const releases = (await publish([reviewed, cropped])).photos;
     const publishedCropped = releases.find(photo => photo.photoId === 9);

@@ -10,8 +10,8 @@ const { randomBytes } = require('node:crypto');
 const output = path.resolve(__dirname, '../../../.local/college-window-qa');
 const base = new URL(process.env.MAMAGE_LOCAL_WEB || 'http://127.0.0.1:5300');
 assert.ok(['127.0.0.1', 'localhost'].includes(base.hostname), 'Run against the local UI only');
-const sample = { photoId: 71, id: '71aabbcc-0000-0000-0000-000000000000', albumName: '校园活动',
-  peopleNames: ['已确认人物'], description: '校园活动现场', publishedAt: '2026-11-26T00:00:00Z',
+const sample = { photoId: 71, id: '71aabbcc-0000-0000-0000-000000000000', albumName: '校园影像 / 2026 / 迎新 / 报到 / 上午 / 校园活动',
+  tags: ['室内', '全景', '教学楼', '白天'], peopleNames: ['已确认人物'], description: '校园活动现场', publishedAt: '2026-11-26T00:00:00Z',
   publicImagePath: '/api/college-window-share/71aabbcc-0000-0000-0000-000000000000', thumbUrl: '/api/test-image' };
 
 async function check(browser, width, jpeg) {
@@ -22,9 +22,9 @@ async function check(browser, width, jpeg) {
   let queries = 0;
   let stationAdds = 0;
   let released = false;
-  let originalViews = 0;
+  let originalViews = 0, publicationAttempts = 0;
   const candidates = [71, 72, 73, 74, 75].map((photoId, index) => ({
-    photoId, albumName: ['校园活动', '不选这张', '第二页照片', '中转站单张', '中转站整批'][index],
+    photoId, tags: sample.tags, albumName: [sample.albumName, '不选这张', '第二页照片', '中转站单张', '中转站整批'][index],
     thumbUrl: '/api/test-image' }));
   const galleryPhotos = [74, 75, 76].map(id => ({
     id, projectId: 9001, unitId: 1, url: '/api/test-image?id=' + id, thumbUrl: '/api/test-image?id=' + id,
@@ -77,10 +77,17 @@ async function check(browser, width, jpeg) {
       return json({ photos, skipped: photoIds.length - photos.length });
     }
     const preview = p.match(/\/candidates\/(\d+)\/preview$/);
-    if (preview) return json({ ...sample, id: undefined, photoId: Number(preview[1]), imageUrl: '/api/test-image?original=1', review: 'a'.repeat(64) });
+    if (preview) {
+      const photoId = Number(preview[1]);
+      const updated = photoId === 73 && publicationAttempts > 0;
+      return json({ ...sample, ...candidates.find(item => item.photoId === photoId), id: undefined, photoId,
+        ...(updated ? { albumName: '新位置 / 第二页照片' } : {}),
+        imageUrl: '/api/test-image?original=1', review: (updated ? 'b' : 'a').repeat(64) });
+    }
     if (p.endsWith('/college-window/publish')) {
       assert.deepEqual(request.postDataJSON(), { publicationMode: 'original-link',
-        photos: [71, 73, 74, 75].map(photoId => ({ photoId, review: 'a'.repeat(64) })) });
+        photos: [71, 73, 74, 75].map(photoId => ({ photoId, review: (photoId === 73 && publicationAttempts ? 'b' : 'a').repeat(64) })) });
+      if (++publicationAttempts === 1) return route.fulfill({ status: 409, json: { error: 'COLLEGE_WINDOW_REVIEW_CHANGED', changedPhotoIds: [73] } });
       released = true;
       return json({ photos: [sample] });
     }
@@ -157,13 +164,24 @@ async function check(browser, width, jpeg) {
     assert.equal(stationAdds, width > 1024 ? 3 : 2);
     assert.equal(await page.getByText('不选这张').count(), 0);
     await page.screenshot({ path: path.join(output, 'candidates-' + width + '.png'), fullPage: true });
-    await page.getByRole('button', { name: '预览 校园活动', exact: true }).click();
+    await page.getByRole('button', { name: '预览 ' + sample.albumName, exact: true }).click();
     const modal = page.getByRole('dialog', { name: '确认供图' });
+    await modal.getByText(sample.albumName, { exact: true }).waitFor();
+    const tags = modal.getByRole('list', { name: '照片标签' });
+    assert.deepEqual(await tags.getByRole('listitem').allTextContents(), sample.tags);
+    await page.screenshot({ path: path.join(output, 'review-' + width + '.png') });
     await modal.getByText('校园活动现场', { exact: true }).waitFor();
     await modal.getByRole('button', { name: '确认并看下一张' }).click();
     await modal.getByRole('button', { name: '确认并看下一张' }).click();
     await modal.getByRole('button', { name: '确认并看下一张' }).click();
     await modal.getByRole('button', { name: '确认这张', exact: true }).click();
+    await page.getByRole('button', { name: '发布 4 张', exact: true }).click();
+    await page.getByRole('alert').filter({ hasText: '变更' }).waitFor();
+    await page.getByRole('button', { name: '发布 3 张', exact: true }).waitFor({ timeout: 3500 });
+    await page.getByRole('button', { name: '预览 第二页照片', exact: true }).click();
+    await modal.getByText('新位置 / 第二页照片', { exact: true }).waitFor();
+    await modal.getByRole('button', { name: '确认这张', exact: true }).click();
+    await page.getByRole('button', { name: '预览 新位置 / 第二页照片', exact: true }).waitFor();
     await page.getByRole('button', { name: '发布 4 张', exact: true }).click();
     await page.getByText('已发布 4 张照片。').waitFor();
     await page.getByRole('button', { name: '已发布', exact: true }).click();
@@ -171,7 +189,7 @@ async function check(browser, width, jpeg) {
     assert.equal(originalViews, 0, 'Publishing and showing thumbnails do not load the original');
     await page.getByText('已复制原图链接', { exact: true }).waitFor();
     assert.equal(await page.evaluate(() => navigator.clipboard.readText()), new URL(sample.publicImagePath, base).href);
-    await page.getByRole('button', { name: '预览已发布照片 校园活动' }).click();
+    await page.getByRole('button', { name: '预览已发布照片 ' + sample.albumName }).click();
     await page.getByRole('dialog', { name: '已发布照片' }).getByRole('img').waitFor();
     await page.waitForFunction(() => document.querySelector('.college-window-preview-photo')?.naturalWidth > 0);
     assert.equal(originalViews, 1);

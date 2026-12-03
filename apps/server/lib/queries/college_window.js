@@ -3,7 +3,7 @@ const { mediaTypeWhere } = require('./photos');
 const { publishedThumbnail } = require('../college_window_media');
 const { buildMediaUrl } = require('../media_access');
 const { displayPhotoRow } = require('../photo_tone/artifacts.cjs');
-const { safeText, publicationText, deliveryTags, DELIVERY_PATH, PUBLIC_IMAGE_PATH, RESTRICTED_TAGS, ANONYMIZED_TAGS } = require('../college_window_policy');
+const { safeText, publicationAlbumName, publicationText, deliveryTags, DELIVERY_PATH, PUBLIC_IMAGE_PATH, RESTRICTED_TAGS, ANONYMIZED_TAGS } = require('../college_window_policy');
 const { json } = require('../album_desktop');
 
 // p/pr are the source rows, never an album or folder shortcut granted to this unit.
@@ -74,7 +74,8 @@ async function readSources(scope, workspace, ids, db = pool, { lock = false, con
   const eligible = candidateWhere(scope, workspace, [], contentFilter);
   const [rows] = await db.query(`SELECT ${SOURCE_COLUMNS} FROM photos p ${SOURCE_JOIN}
     WHERE p.id IN (?) AND ${eligible.sql} ORDER BY p.id${lock ? ' FOR UPDATE' : ''}`, [ids, ...eligible.params]);
-  return rows;
+  const folders = await albumFolderPaths(scope, rows, db, lock);
+  return rows.map(row => ({ ...row, folders: folders.get(Number(row.projectId)) }));
 }
 
 async function eligibleIds(scope, workspace, ids, db = pool, contentFilter) {
@@ -134,12 +135,12 @@ function deliveryFolderPath(group, byId) {
   return null;
 }
 
-async function publishedFolderPaths(scope, photos, db) {
+async function albumFolderPaths(scope, photos, db, lock = false) {
   const paths = new Map();
   const projectIds = new Set(photos.map(row => Number(row.projectId)).filter(Boolean));
   if (!projectIds.size) return paths;
-  // Only the source workspace's shared folder tree is relevant to the feed.
-  const [[row]] = await db.query('SELECT state FROM album_desktop_workspaces WHERE organization_id = ? AND unit_key = ?',
+  // Use the source workspace tree for both review and delivery.
+  const [[row]] = await db.query(`SELECT state FROM album_desktop_workspaces WHERE organization_id = ? AND unit_key = ?${lock ? ' FOR SHARE' : ''}`,
     [scope.orgId, scope.unitId]);
   const groups = json(row?.state, {})?.groups;
   if (!Array.isArray(groups)) return paths;
@@ -162,9 +163,8 @@ const PUBLICATION_COLUMNS = `w.id, w.photo_id AS photoId, w.width, w.height, w.s
 
 function publicShape(row, unitId, folders = []) {
   const metadata = typeof row.metadata === 'string' ? JSON.parse(row.metadata) : row.metadata;
-  const title = safeText(row.albumTitle, 160);
   return { id: row.id, width: row.width, height: row.height, sha256: row.sha256, publishedAt: row.publishedAt,
-    albumName: title ? [...folders, title].join(' / ') : null,
+    albumName: publicationAlbumName(row.albumTitle, folders),
     peopleNames: metadata?.peopleNames ?? [], description: metadata?.description ?? null,
     tags: deliveryTags(row.tags),
     imagePath: `${DELIVERY_PATH}/photos/${row.id}/image`,
@@ -180,7 +180,7 @@ async function listPublished(scope, workspace, { after, limit }, db = pool) {
       AND ${eligible.sql} AND ${CURRENT_PUBLICATION}${after ? ' AND w.id > ?' : ''} ORDER BY w.id LIMIT ?`,
   [scope.orgId, scope.unitId, ...eligible.params, ...(after ? [after] : []), limit + 1]);
   const page = rows.slice(0, limit);
-  const folders = await publishedFolderPaths(scope, page, db);
+  const folders = await albumFolderPaths(scope, page, db);
   return {
     photos: page.map(row => {
       const photo = publicShape(row, scope.unitId, folders.get(Number(row.projectId)));

@@ -83,10 +83,16 @@ function safeText(value, length) {
   return !text || PRIVATE_TEXT.test(text) ? null : Array.from(text).slice(0, length).join('');
 }
 
+function publicationAlbumName(title, folders = []) {
+  const leaf = safeText(title, 160);
+  return leaf ? [...folders, leaf].join(' / ') : null;
+}
+
 function publicationText(source, names = [], hidePeople = false) {
   const description = hidePeople ? null : safeText(source.aiDescription, 500);
   return {
-    albumName: safeText(source.albumName, 160),
+    albumName: publicationAlbumName(source.albumName, source.folders),
+    tags: deliveryTags(source.tags),
     peopleNames: hidePeople ? [] : [...new Set(names.map(name => safeText(name, 80)).filter(Boolean))].slice(0, 40),
     description,
   };
@@ -153,6 +159,6 @@ function automaticTags(generated) {
   return { sql: guards.length ? `JSON_MERGE_PRESERVE(CAST(? AS JSON), ${guards.join(', ')})` : '?', params: [generated] };
 }
 
-module.exports = { readConfig, canManage, consumerAllowed, safeText, publicationText, deliveryTags, reviewDigest, selectRequest,
+module.exports = { readConfig, canManage, consumerAllowed, safeText, publicationAlbumName, publicationText, deliveryTags, reviewDigest, selectRequest,
   id, UUID, DIGEST, WindowError, MAX_CANDIDATES, MAX_PUBLISH, MAX_BATCH, DELIVERY_PATH, PUBLIC_IMAGE_PATH, ORIGINAL_MODE,
   RESTRICTED_TAGS, ANONYMIZED_TAGS, automaticTags };

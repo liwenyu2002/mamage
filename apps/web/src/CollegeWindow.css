@@ -128,6 +128,8 @@
   border-top: 1px solid var(--glass-line);
   font-size: 14px;
 }
+.college-window-tile > .college-window-tags { margin: 0 11px 10px; }
+.college-window-metadata .college-window-tags { margin: 0; }
 .college-window-metadata dt { font-weight: 650; }
 .college-window-metadata dd { margin: 0; overflow-wrap: anywhere; }
 @media (min-width: 1025px) {
