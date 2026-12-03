@@ -25,12 +25,52 @@ require('../lib/face_detector').detectFacesForPhoto = async () => {
   return { faces: [{ bbox: { left: .1, top: .1, width: .2, height: .2 }, embedding: [1, 0], modelName: 'fixture-embedding' }] };
 };
 const { detectAndClusterPhoto } = require('../lib/face_auto_pipeline');
+const { mock } = require('node:test');
+const photoEdit = require('../lib/photo_tone/save.cjs');
+const prepareEdit = photoEdit.preparePhotoEdit;
+let fixturePixels;
+const mediaFixture = mock.method(photoEdit, 'preparePhotoEdit', input => prepareEdit(
+  fixturePixels ? { ...input, loadOriginal: async () => fixturePixels } : input));
 const photosRouter = require('../routes/photos');
+mediaFixture.mock.restore();
 const facesRouter = require('../routes/faces');
 
 const create = async (sql, params) => (await pool.query(sql, params))[0].insertId;
 const readPhoto = async id => (await pool.query('SELECT * FROM photos WHERE id = ?', [id]))[0][0];
 const albumRows = async id => (await pool.query('SELECT photo_ids FROM projects WHERE id = ?', [id]))[0][0].photo_ids;
+
+async function verifyEditCommitRecovery(editId, request, objects) {
+  fixturePixels = await require('sharp')({create:{width:40,height:32,channels:3,background:'#768fa1'}}).jpeg().toBuffer();
+  const configured = mock.method(storage, 'isConfigured', () => true);
+  const writeObject = mock.method(storage, 'uploadBuffer', async (key, bytes) => objects.set(key, bytes));
+  const getConnection = pool.getConnection.bind(pool);
+  const lostAck = mock.method(pool, 'getConnection', async () => {
+    const connection = await getConnection();
+    const commit = connection.commit.bind(connection);
+    connection.commit = async () => { await commit(); throw Error('Fixture lost commit acknowledgement'); };
+    return connection;
+  });
+  try {
+    await request('/'+editId, { method:'PATCH', data:{description:'编辑保存', adjustments:{exposure:.5}}, status:500 });
+    const saved = await readPhoto(editId);
+    assert.equal(saved.description, '编辑保存');
+    const edit = getBakedEdit(saved);
+    assert.ok(edit && objects.has(edit.url) && objects.has(edit.thumbUrl), 'Committed media survives a lost acknowledgement');
+    lostAck.mock.restore();
+    const beforeFailure = [...objects.keys()].sort();
+    const failedWrite = mock.method(require('../lib/queries/photos'), 'saveEditedMetadata', async () => { throw Error('Fixture failed before commit'); });
+    try {
+      await request('/'+editId, {method:'PATCH', data:{adjustments:{exposure:.7}}, status:500});
+    } finally { failedWrite.mock.restore(); }
+    assert.deepEqual([...objects.keys()].sort(), beforeFailure, 'A confirmed uncommitted edit cleans only its own renders');
+    assert.equal(getBakedEdit(await readPhoto(editId)).url, edit.url);
+  } finally {
+    lostAck.mock.restore();
+    writeObject.mock.restore();
+    configured.mock.restore();
+    fixturePixels = null;
+  }
+}
 
 async function main() {
   await require('./test_photo_quality_policy').verifyPhotoQualitySql(pool);
@@ -690,6 +730,7 @@ async function main() {
     assert.equal(cleared.description, '');
     assert.equal(cleared.eventDate, null);
     assert.deepEqual(cleared.meta, {origin: 'archive'});
+    await verifyEditCommitRecovery(await photo('edit-during-database-reconnect'), request, objects);
     const worker = require('../lib/face_auto_worker');
     const queued = await photo('recognition-in-progress');
     const declined = await photo('previously-rejected');

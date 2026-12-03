@@ -1,4 +1,3 @@
-const { withEditorPick } = require('../lib/editor_shared/photoTags.mjs');
 const { photoMediaFields, photoMetadata } = require('../lib/photo_response_fields');
 const { isDemoRequest, getScopedOrgIdFromReq } = require('../lib/gallery_scope');
 const express = require('express');
@@ -1666,31 +1665,16 @@ router.get('/:id', requirePermission('photos.view'), async (req, res) => {
 // 更新单张照片的 description 与 tags
 // PATCH /api/photos/:id
 router.patch('/:id', requirePermission('photos.edit'), async (req, res) => {
-  let prepared, committed = false;
+  let prepared, commitStarted = false;
   try {
     const id = Number(req.params.id);
     if (!/^\d+$/.test(String(req.params.id)) || !Number.isSafeInteger(id) || id <= 0) return res.status(400).json({ error: 'invalid id' });
 
     const { description, tags, adjustments } = req.body || {};
 
-    const updates = [];
-    const params = [];
-
-    if (typeof description !== 'undefined') {
-      updates.push('description = ?');
-      updates.push("description_source = 'editor'");
-      params.push(description === null ? null : String(description));
+    if (tags !== undefined && tags !== null && !Array.isArray(tags) && typeof tags !== 'string') {
+      return res.status(400).json({ error: 'tags must be a list, string or null' });
     }
-
-    if (typeof tags !== 'undefined') {
-      if (tags !== null && !Array.isArray(tags) && typeof tags !== 'string') {
-        return res.status(400).json({ error: 'tags must be a list, string or null' });
-      }
-      const values = typeof tags === 'string' ? photosDao.readPhotoTags(tags) ?? (tags.trim() ? [tags] : []) : tags;
-      updates.push('tags = ?', "tags_source = 'editor'");
-      params.push(values === null ? null : JSON.stringify(values));
-    }
-
     const recommend = req.body?.recommend;
     if (recommend !== undefined && (typeof recommend !== 'boolean' || tags !== undefined)) {
       return res.status(400).json({ error: 'recommend must be boolean and used without tags' });
@@ -1705,47 +1689,23 @@ router.patch('/:id', requirePermission('photos.edit'), async (req, res) => {
       if (!row) return res.status(404).json({ error: 'photo not found' });
       prepared = await preparePhotoEdit({ row, adjustments: normalizedAdjustments || {}, baseRevision: req.body.baseEditRevision,
         storage: cosStorage, loadOriginal: async source => (await fetchImageBufferFromUrl(resolvePhotoSourceTargetUrl(req, source))).buffer });
-      updates.push('adjustments = ?');
-      params.push(JSON.stringify(prepared.saved));
     }
 
-    if (recommend === undefined && updates.length === 0) return res.status(400).json({ error: 'nothing to update' });
-
-    // enforce organization scoping: ensure photo belongs to user's organization
-    const orgId = req.user && (req.user.organization_id !== undefined && req.user.organization_id !== null) ? parseInt(req.user.organization_id, 10) : null;
-    let ownershipSql = 'SELECT id, url, adjustments, tags FROM photos WHERE id = ?';
-    const ownershipParams = [id];
-    if (orgId === null) {
-      ownershipSql += ' AND organization_id IS NULL';
-    } else {
-      ownershipSql += ' AND organization_id = ?';
-      ownershipParams.push(orgId);
+    if ([description, tags, adjustments, recommend].every(value => value === undefined)) {
+      return res.status(400).json({ error: 'nothing to update' });
     }
+    const orgId = req.user?.organization_id ?? null;
     const conn = await pool.getConnection();
     try {
       await conn.beginTransaction();
-      const ownRows = await photosDao.lockOwnershipRow(conn, { sql: ownershipSql, params: ownershipParams });
-      if (!ownRows || ownRows.length === 0) {
-        throw Object.assign(new Error('photo not found'), { status: 404 });
-      }
+      const row = await photosDao.lockPhotoForEditing(conn, id, orgId);
+      if (!row) throw Object.assign(new Error('photo not found'), { status: 404 });
       await requirePhotoAccess(req, id, 'metadata', conn);
-      prepared?.assertCurrent(ownRows[0]);
-      if (recommend !== undefined) {
-        const stored = ownRows[0].tags;
-        const current = photosDao.readPhotoTags(stored) ?? (stored == null ? [] : [stored]);
-        const next = withEditorPick(current, recommend);
-        // Older imports can store a delimited string inside the JSON column.
-        if (next !== current || typeof stored === 'string') {
-          updates.push('tags = ?');
-          params.push(JSON.stringify(next));
-          if (next !== current) updates.push("tags_source = 'editor'");
-        }
-      }
-      if (updates.length) await photosDao.updateDynamic(conn, {
-        sql: `UPDATE photos SET ${updates.join(', ')} WHERE id = ?`, params: [...params, id],
-      });
+      prepared?.assertCurrent(row);
+      await photosDao.saveEditedMetadata(conn, row, { description, tags, recommend, adjustments: prepared?.saved });
+      // The server may commit even if the acknowledgement never reaches this connection.
+      commitStarted = true;
       await conn.commit();
-      committed = true;
     } catch (error) {
       await conn.rollback().catch(() => null);
       throw error;
@@ -1771,7 +1731,7 @@ router.patch('/:id', requirePermission('photos.edit'), async (req, res) => {
       ...photoMetadata(p),
     });
   } catch (err) {
-    if (prepared && !committed) await prepared.abort().catch(error => console.warn('[photo-edit] aborted artifact cleanup failed', req.params.id, error.name));
+    if (prepared && !commitStarted) await prepared.abort().catch(error => console.warn('[photo-edit] aborted artifact cleanup failed', req.params.id, error.name));
     if (sendWorkspaceError(res, err)) return;
     if (err.status >= 400 && err.status < 600) return res.status(err.status).json({ error: err.message });
     console.error('PATCH /api/photos/:id error:', err && err.stack ? err.stack : err);
