@@ -46,6 +46,19 @@ test('in-app Back on a deep link replaces a known fallback, never a previous ext
   assert.equal(win.history.length, 2);
 });
 
+test('new folders inherit the chosen activity sort while paging and browser history stay local to each folder', async () => {
+  const { nav, win } = setup('/?folder=first');
+  nav.setView('desktopPage', 4);
+  nav.setView('desktopSort', 'desc');
+  nav.navigate('/?folder=second', {initialViews:{desktopSort:'desc'}});
+  assert.deepEqual(nav.getSnapshot().entry.views, {desktopSort:'desc'});
+  nav.setView('desktopSort', 'asc');
+  win.history.back(); await tick();
+  assert.deepEqual(nav.getSnapshot().entry.views, {desktopPage:4, desktopSort:'desc'});
+  win.history.forward(); await tick();
+  assert.deepEqual(nav.getSnapshot().entry.views, {desktopSort:'asc'});
+});
+
 test('duplicates do not add history, and route cleanup preserves foreign state', () => {
   const { nav, win } = setup('/?folder=one&variant=glass');
   nav.navigate('/?folder=one', { replace: true });

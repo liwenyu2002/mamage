@@ -47,7 +47,7 @@ export function createNavigation(win) {
   win.addEventListener('scroll', captureScroll, { passive: true });
   win.addEventListener('pagehide', persistScroll);
 
-  const navigate = (target, { replace = false, keepScroll = false, skipBlockers = false } = {}) => {
+  const navigate = (target, { replace = false, keepScroll = false, skipBlockers = false, initialViews = {} } = {}) => {
     const url = new URL(target, win.location.href);
     if (url.origin !== win.location.origin) throw new Error('Navigation must stay on this site');
     const next = url.pathname + url.search + url.hash;
@@ -56,7 +56,7 @@ export function createNavigation(win) {
     persistScroll();
     const current = ensureMeta();
     const entry = replace ? current : { key: id(), position: current.position + 1,
-      previous: { key: current.key, url: href() }, views: keepScroll ? current.views : {}, scroll: keepScroll ? current.scroll : { x: 0, y: 0 } };
+      previous: { key: current.key, url: href() }, views: { ...(keepScroll ? current.views : {}), ...initialViews }, scroll: keepScroll ? current.scroll : { x: 0, y: 0 } };
     win.history[replace ? 'replaceState' : 'pushState']({ ...(replace ? win.history.state : {}), [STATE_KEY]: entry }, '', next);
     publish(replace ? 'replace' : 'push');
     return true;

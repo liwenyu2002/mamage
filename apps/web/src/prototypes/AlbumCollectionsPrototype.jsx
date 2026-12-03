@@ -1,3 +1,4 @@
+import { FolderOrderModal, PinsModal } from '../folders/AlbumOrderDialogs';
 import FolderCoverImage from '../folders/FolderCoverImage';
 import useFolderCoverFan from '../folders/useFolderCoverFan';
 import GroupSymbol from '../folders/GroupSymbol';
@@ -282,8 +283,8 @@ export default function AlbumCollectionsPrototype({ userId = 'preview:liwenyu' }
   const otherDropGroups = dropAlbum ? groups.filter((group) => group.id !== dropGroup?.id && dropAlbum.groups.includes(group.id)) : [];
   const pinOptions = [...groups.map((group) => ({ key: `group:${group.id}`, name: group.name, type: group.kind === 'smart' ? '智能相册集' : '相册集' })),
     ...albums.map((album) => ({ key: `album:${album.id}`, name: album.name, type: '相册' }))];
-  const availablePins = new Set(pinOptions.map(item => item.key));
-  const visiblePins = pins.filter(key => availablePins.has(key));
+  const pinOptionsByKey = new Map(pinOptions.map(item => [item.key, item]));
+  const visiblePins = pins.filter(key => pinOptionsByKey.has(key));
   const orderLists = { pins: visiblePins, collections: groups };
   const orderSetters = { pins: next => setPins(old => replaceOrderedItems(old, next)),
     collections: setGroups };
@@ -557,20 +558,10 @@ export default function AlbumCollectionsPrototype({ userId = 'preview:liwenyu' }
     <MotionModal title={opened?.name || ''} visible={Boolean(opened)} onCancel={() => setOpened(null)} width={820} footer={null}>
       {opened && <div className="acp-opened"><img src={opened.previewSrc || opened.image} alt={opened.previewSrc ? `${opened.name} 选中照片` : opened.name} /><div><span>{opened.count} 张照片</span><Button onClick={() => { organize(opened); setOpened(null); }}>整理到相册集</Button></div></div>}
     </MotionModal>
-    <MotionModal title="我的置顶" visible={pinsModal} onCancel={() => setPinsModal(false)} width={580} footer={null}>
-      <div className="acp-personal-pins"><div className="acp-pins-order">{pins.map((key, index) => <div key={key}><IconStar /><strong>{pinOptions.find((item) => item.key === key)?.name}</strong>
-        <button className="acp-icon" title="向前移动" aria-label={`向前移动 ${index + 1}`} disabled={index === 0} onClick={() => setPins((old) => { const next = [...old]; [next[index - 1], next[index]] = [next[index], next[index - 1]]; return next; })}><IconChevronLeft /></button>
-        <button className="acp-icon" title="向后移动" aria-label={`向后移动 ${index + 1}`} disabled={index === pins.length - 1} onClick={() => setPins((old) => { const next = [...old]; [next[index + 1], next[index]] = [next[index], next[index + 1]]; return next; })}><IconChevronRight /></button><button className="acp-icon" title="取消置顶" aria-label={`取消置顶项目 ${index + 1}`} onClick={() => togglePin(key)}><IconClose /></button></div>)}</div>
-        <div className="acp-checks">{pinOptions.filter((item) => !pins.includes(item.key)).map((item) => <label key={item.key}><input type="checkbox" checked={false} onChange={() => togglePin(item.key)} /><span>{item.name}</span><small>{item.type}</small></label>)}</div></div>
-    </MotionModal>
-    <MotionModal title={`调整${orderNames[orderModal] || ''}顺序`} visible={Boolean(orderModal)} onCancel={() => setOrderModal(null)} width={480} className="acp-order-modal" footer={null}>
-      {orderModal && <div className="acp-pins-order">{orderLists[orderModal].map((item, index, items) => {
-        const name = orderModal === 'collections' ? item.name : albums.find((album) => album.id === item.id)?.name;
-        return <div key={item.id}><strong>{name}</strong>
-          <button className="acp-icon" title="向前移动" aria-label={`向前移动 ${name}`} disabled={index === 0} onClick={() => moveOne(orderModal, String(item.id), -1)}><IconChevronLeft /></button>
-          <button className="acp-icon" title="向后移动" aria-label={`向后移动 ${name}`} disabled={index === items.length - 1} onClick={() => moveOne(orderModal, String(item.id), 1)}><IconChevronRight /></button></div>;
-      })}</div>}
-    </MotionModal>
+    <PinsModal visible={pinsModal} onClose={() => setPinsModal(false)} options={pinOptionsByKey} pins={visiblePins}
+      onToggle={togglePin} onMove={(key, step) => moveOne('pins', key, step)} />
+    <FolderOrderModal title="调整相册集顺序" visible={Boolean(orderModal)} onClose={() => setOrderModal(null)}
+      items={orderLists.collections} onMove={(id, step) => moveOne('collections', id, step)} />
     <MotionModal title="我的相册集外观" visible={Boolean(appearanceGroup)} onCancel={() => setAppearance(null)} width={540} footer={null}>
       {appearanceGroup && <div className="acp-appearance-form"><div className="acp-appearance-heading"><strong>{appearanceGroup.name}</strong><span>仅自己可见</span></div>
         <div className="acp-appearance-colors"><div className="acp-color-options" role="radiogroup" aria-label="容器底色">{COLLECTION_COLORS.map((color) => <button key={color.color} role="radio" aria-checked={appearance.color === color.color} aria-label={color.name} title={color.name} style={{ background: color.color }} onClick={() => setAppearance((old) => ({ ...old, color: color.color }))} />)}</div>
