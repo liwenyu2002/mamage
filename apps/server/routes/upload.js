@@ -866,28 +866,16 @@ async function createPhotoRecord(payload) {
     await ensureTimelineSectionInProject(conn, payload.projectId, payload.orgId, payload.timelineSectionId);
     const unitId = payload.projectId ? (await uploadDao.findProjectUnitId(conn, payload.projectId)) || null : null;
 
+    const row = { ...payload, unitId, originalFilename: normalizeOriginalFilename(payload.originalFilename) };
     let result;
     try {
-      result = await uploadDao.insertPhotoFull(conn, { projectId: payload.projectId, timelineSectionId: payload.timelineSectionId,
-        relPath: payload.relPath, thumbRel: payload.thumbRel, playbackRel: payload.playbackRel, title: payload.title,
-        description: payload.description, tags: payload.tags, aiStatus: payload.aiStatus, type: payload.type,
-        photographerId: payload.photographerId, orgId: payload.orgId, unitId,
-        originalFilename: normalizeOriginalFilename(payload.originalFilename) });
+      result = await uploadDao.insertPhotoFull(conn, row);
     } catch (err) {
       if (err && (err.code === 'ER_BAD_FIELD_ERROR' || String(err.message || '').includes('Unknown column'))) {
         if (String(err.message || '').includes('original_filename')) throw err;
-        if (String(err.message || '').includes('playback_url')) {
-          result = await uploadDao.insertPhotoWithoutPlayback(conn, { projectId: payload.projectId,
-            timelineSectionId: payload.timelineSectionId, relPath: payload.relPath, thumbRel: payload.thumbRel,
-            title: payload.title, description: payload.description, tags: payload.tags, aiStatus: payload.aiStatus,
-            type: payload.type, photographerId: payload.photographerId, orgId: payload.orgId, unitId,
-            originalFilename: normalizeOriginalFilename(payload.originalFilename) });
-        } else {
-          result = await uploadDao.insertPhotoLegacy(conn, { projectId: payload.projectId, relPath: payload.relPath,
-            thumbRel: payload.thumbRel, title: payload.title, description: payload.description, tags: payload.tags,
-            type: payload.type, photographerId: payload.photographerId,
-            originalFilename: normalizeOriginalFilename(payload.originalFilename) });
-        }
+        result = String(err.message || '').includes('playback_url')
+          ? await uploadDao.insertPhotoWithoutPlayback(conn, row)
+          : await uploadDao.insertPhotoLegacy(conn, row);
       } else if (err && (err.code === 'ER_NO_DEFAULT_FOR_FIELD' || String(err.message || '').includes("doesn't have a default value"))) {
         err.status = 400;
         err.publicMessage = 'Database requires photos.organization_id. Assign organization to the uploading user.';
@@ -898,8 +886,14 @@ async function createPhotoRecord(payload) {
     }
 
     const insertedId = result.insertId;
+    if (payload.beforeCommit) await payload.beforeCommit(conn, insertedId);
     if (distributed()) await persistPhotoTasks(conn, { ...payload, insertedId });
-    await conn.commit();
+    try {
+      await conn.commit();
+    } catch (error) {
+      error.photoCommitCandidateId = insertedId;
+      throw error;
+    }
     return insertedId;
   } catch (err) {
     try { await conn.rollback(); } catch (e) { }
@@ -961,12 +955,30 @@ async function createPhotoRecordWithRetry(payload) {
     try {
       return await createPhotoRecord(payload);
     } catch (err) {
+      if (err.photoCommitCandidateId) {
+        const registered = await uploadDao.findLivePhoto(payload.connection || pool, {
+          photoId: err.photoCommitCandidateId, url: payload.relPath,
+        }).catch(() => null);
+        if (registered) return registered.id;
+        throw err;
+      }
       lastErr = err;
       if (!isRetryableDbWriteError(err) || attempt >= maxAttempts) break;
       await sleep(40 * attempt + Math.floor(Math.random() * 40));
     }
   }
   throw lastErr;
+}
+
+// After registration the database owns the objects, including when the commit outcome is unknown.
+async function registerStagedUpload(payload, stagedKeys) {
+  const keys = stagedKeys.splice(0);
+  try {
+    return await createPhotoRecordWithRetry(payload);
+  } catch (error) {
+    if (!error.photoCommitCandidateId) await cosStorage.deleteObjects(keys).catch(() => null);
+    throw error;
+  }
 }
 
 async function appendPhotoIdToProjectBestEffort(projectId, insertedId) {
@@ -1313,20 +1325,19 @@ async function processUpload(req, res) {
     let insertedId;
     try {
       const dbStartMs = nowMs();
-      insertedId = await createPhotoRecordWithRetry({
+      insertedId = await registerStagedUpload({
         ...metadata,
         relPath,
         thumbRel,
         photographerId,
         orgId,
         req,
-      });
+      }, uploadedKeys);
       timings.dbMs = nowMs() - dbStartMs;
     } catch (err) {
-      await cosStorage.deleteObjects([originalKey, thumbKey]).catch(() => null);
       const status = err.status || 500;
       const message = err.publicMessage || err.message || 'DB_INSERT_FAILED';
-      console.error('[upload] DB insert failed, cleaned COS objects:', message);
+      console.error('[upload] photo registration failed:', message);
       return res.status(status).json({ error: status === 404 ? 'PROJECT_NOT_FOUND' : 'DB_INSERT_FAILED', message });
     }
 
@@ -1442,7 +1453,7 @@ async function processVideoUpload(req, res) {
 
     let insertedId;
     try {
-      insertedId = await createPhotoRecordWithRetry({
+      insertedId = await registerStagedUpload({
         ...metadata,
         relPath,
         thumbRel: playbackThumbRel,
@@ -1451,12 +1462,11 @@ async function processVideoUpload(req, res) {
         photographerId,
         orgId,
         req,
-      });
+      }, uploadedKeys);
     } catch (err) {
-      await cosStorage.deleteObjects(uploadedKeys).catch(() => null);
       const status = err.status || 500;
       const message = err.publicMessage || err.message || 'DB_INSERT_FAILED';
-      console.error('[upload.video] DB insert failed, cleaned COS object:', message);
+      console.error('[upload.video] video registration failed:', message);
       return res.status(status).json({ error: status === 404 ? 'PROJECT_NOT_FOUND' : 'DB_INSERT_FAILED', message });
     }
 
@@ -1968,8 +1978,10 @@ router.upload = upload;
 router.processUpload = processUpload;
 router.processVideoUpload = processVideoUpload;
 router.createPhotoRecordWithRetry = createPhotoRecordWithRetry;
+router.registerStagedUpload = registerStagedUpload;
 router.appendPhotoIdToProjectBestEffort = appendPhotoIdToProjectBestEffort;
 router.buildObjectKeys = buildObjectKeys;
+router.buildPublicDownloadKeyFromOriginalKey = buildPublicDownloadKeyFromOriginalKey;
 router.enqueuePostUploadJobs = enqueuePostUploadJobs;
 router.enqueuePublicDownloadDerivative = enqueuePublicDownloadDerivative;
 

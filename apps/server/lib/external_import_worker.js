@@ -8,6 +8,9 @@ const { parseAlltuuUrl, normalizeAlltuuAsset, scanAlltuu } = require('./external
 const { scanFromTemplate } = require('./external_gallery_templates');
 const { updateImportMetadata, ingestBatch } = require('./external_import_jobs');
 const { parsePublicHttpsUrl, openPublicHttps } = require('./public_remote_fetch');
+const { withTransaction } = require('./db_transaction');
+const { finishImportedPhoto, prepareImportAttempt, recordImportFailure } = require('./queries/external_imports');
+const { coordinator, distributed } = require('./distributed_runtime');
 const { acquireJobLock } = require('./job_lock');
 
 const MAX_SOURCE_BYTES = 500 * 1024 * 1024;
@@ -137,81 +140,39 @@ async function importItem(job, item) {
     && !normalizeAlltuuAsset(item.asset_url, 'uio.alltuu.com')) {
     throw Object.assign(new Error('Invalid Alltuu original asset'), { code: 'INVALID_SOURCE_URL' });
   }
-  const [oldCopies] = await pool.query(
-    `SELECT i.photo_id AS photoId FROM external_import_items i
-     JOIN external_import_jobs j ON j.id = i.job_id
-     JOIN photos ph ON ph.id = i.photo_id
-     WHERE j.project_id = ? AND j.provider = ? AND i.provider_photo_id = ? AND i.status = 'done'
-       AND i.photo_id IS NOT NULL AND i.id <> ? LIMIT 1`,
-    [job.project_id, job.provider, item.provider_photo_id, item.id]
-  );
-  if (oldCopies.length) {
-    await pool.query("UPDATE external_import_items SET status = 'skipped', photo_id = ?, error_code = NULL WHERE id = ?", [oldCopies[0].photoId, item.id]);
-    return;
-  }
-
-  if (item.object_key) {
-    const [existing] = await pool.query('SELECT id FROM photos WHERE url = ? LIMIT 1', [`/${item.object_key}`]);
-    if (existing.length) {
-      await pool.query(
-        'UPDATE photos SET source_attribution = COALESCE(source_attribution, ?), capture_time = COALESCE(capture_time, DATE(?)) WHERE id = ?',
-        [sourceAttribution(job, item), item.source_capture_time || null, existing[0].id]
-      );
-      await pool.query("UPDATE external_import_items SET status = 'done', photo_id = ?, error_code = NULL WHERE id = ?", [existing[0].id, item.id]);
-      try {
-        await upload.enqueuePostUploadJobs({ insertedId: existing[0].id, thumbRel: `/${item.thumb_key}`, thumbBuffer: null, photographerId: job.requested_by, priority: 'low' });
-      } catch (err) { console.warn('[external-import] post-upload retry failed:', err?.message); }
-      return;
-    }
-  }
-
-  const keys = item.object_key
-    ? {
-      originalKey: item.object_key,
-      thumbKey: item.thumb_key,
-      publicDownloadKey: storage.normalizeKey(item.object_key).replace(/\/([^/]+)\.([^/.]+)$/, '/public/public_$1.jpg'),
-      publicDownloadRel: `/${storage.normalizeKey(item.object_key).replace(/\/([^/]+)\.([^/.]+)$/, '/public/public_$1.jpg')}`,
-    }
-    : upload.buildObjectKeys(job.project_id, item.filename, '', 'image', job.unit_id);
-  if (!item.object_key) {
-    await pool.query('UPDATE external_import_items SET object_key = ?, thumb_key = ? WHERE id = ?', [keys.originalKey, keys.thumbKey, item.id]);
-  }
-  let insertedId = null;
+  const attribution = sourceAttribution(job, item);
+  const nextKeys = upload.buildObjectKeys(job.project_id, item.filename, '', 'image', job.unit_id);
+  const keys = await withTransaction(pool, conn => prepareImportAttempt(conn, { job, item, keys: nextKeys, attribution }));
+  if (!keys) return;
+  if (keys.retiredKeys?.length) await storage.deleteObjects(keys.retiredKeys).catch(() => null);
+  if (keys.skipped) return;
+  item.object_key = keys.originalKey;
+  let insertedId = keys.photoId;
   let thumb = null;
-  try {
-    const transferred = await transferImage(item.asset_url, keys.originalKey);
-    thumb = await makeThumbnail(keys.originalKey, transferred.type, item.preview_url);
-    await storage.uploadBuffer(keys.thumbKey, thumb, { contentType: 'image/jpeg', cacheControl: 'public, max-age=31536000, immutable' });
-    insertedId = await upload.createPhotoRecordWithRetry({
-      projectId: job.project_id,
-      timelineSectionId: item.timeline_section_id || job.timeline_section_id,
-      title: item.filename,
-      originalFilename: item.filename || null,
-      description: null,
-      tags: [],
-      aiStatus: 'pending',
-      backgroundPriority: 'low',
-      type: 'normal',
-      photographerId: job.requested_by,
-      orgId: job.organization_id,
-      relPath: `/${keys.originalKey}`,
-      thumbRel: `/${keys.thumbKey}`,
-    });
-    await pool.query('UPDATE photos SET source_attribution = ?, capture_time = DATE(?) WHERE id = ?',
-      [sourceAttribution(job, item), item.source_capture_time || null, insertedId]);
-    await pool.query("UPDATE external_import_items SET status = 'done', photo_id = ?, error_code = NULL WHERE id = ?", [insertedId, item.id]);
-  } catch (err) {
-    if (insertedId) await pool.query('DELETE FROM photos WHERE id = ?', [insertedId]).catch(() => null);
-    await storage.deleteObjects([keys.originalKey, keys.thumbKey]).catch(() => null);
-    throw err;
+  if (!insertedId) {
+    const stagedKeys = [keys.originalKey, keys.thumbKey];
+    try {
+      const transferred = await transferImage(item.asset_url, keys.originalKey);
+      thumb = await makeThumbnail(keys.originalKey, transferred.type, item.preview_url);
+      await storage.uploadBuffer(keys.thumbKey, thumb, { contentType: 'image/jpeg', cacheControl: 'public, max-age=31536000, immutable' });
+    } catch (error) {
+      await storage.deleteObjects(stagedKeys).catch(() => null);
+      throw error;
+    }
+    insertedId = await upload.registerStagedUpload({
+      projectId: job.project_id, timelineSectionId: item.timeline_section_id || job.timeline_section_id,
+      title: item.filename, originalFilename: item.filename || null, description: null, tags: [],
+      aiStatus: 'pending', backgroundPriority: 'low', type: 'normal', photographerId: job.requested_by,
+      orgId: job.organization_id, relPath: `/${keys.originalKey}`, thumbRel: `/${keys.thumbKey}`,
+      beforeCommit: (conn, photoId) => finishImportedPhoto(conn, { photoId, item, attribution }),
+    }, stagedKeys);
   }
   try {
-    await upload.enqueuePostUploadJobs({ insertedId, thumbRel: `/${keys.thumbKey}`, thumbBuffer: thumb, photographerId: job.requested_by, priority: 'low' });
-    if (keys.publicDownloadKey) await upload.enqueuePublicDownloadDerivative({
-      insertedId, sourceKey: keys.originalKey,
-      publicDownloadKey: keys.publicDownloadKey,
-      publicDownloadRel: keys.publicDownloadRel,
-    });
+    if (!distributed()) {
+      await upload.enqueuePostUploadJobs({ insertedId, thumbRel: `/${keys.thumbKey}`, thumbBuffer: thumb, photographerId: job.requested_by, priority: 'low' });
+      const publicDownloadKey = upload.buildPublicDownloadKeyFromOriginalKey(keys.originalKey);
+      upload.enqueuePublicDownloadDerivative({ insertedId, sourceKey: keys.originalKey, publicDownloadKey, publicDownloadRel: `/${publicDownloadKey}` });
+    }
     setImmediate(() => upload.appendPhotoIdToProjectBestEffort(job.project_id, insertedId).catch(() => null));
   } catch (err) { console.warn('[external-import] post-upload dispatch failed:', err?.message); }
 }
@@ -309,24 +270,22 @@ async function runJob(job, lock = null) {
       const item = items[0];
       const [claim] = await pool.query("UPDATE external_import_items SET status = 'running', attempt_count = attempt_count + 1 WHERE id = ? AND status = 'pending'", [item.id]);
       if (!claim.affectedRows) continue;
+      item.attempt_count = Number(item.attempt_count) + 1;
       try {
         await importItem(job, item);
       } catch (err) {
         const code = failureCode(err);
+        const rateLimited = code === 'SOURCE_RATE_LIMIT';
+        const retry = item.attempt_count < 3 && RETRYABLE_ITEM_CODES.has(code);
+        const status = retry || rateLimited ? 'pending' : code === 'UNSUPPORTED_RAW' ? 'skipped' : 'failed';
+        if (!await recordImportFailure(pool, item, status, code)) continue;
         console.warn('[external-import] item failed', { jobId: job.id, itemId: item.id, code });
-        if (code === 'SOURCE_RATE_LIMIT') {
+        if (rateLimited) {
           stopScan = true;
-          await pool.query("UPDATE external_import_items SET status = 'pending', error_code = ? WHERE id = ?", [code, item.id]);
           await pool.query("UPDATE external_import_jobs SET status = 'paused', scan_error_code = 'SOURCE_RATE_LIMIT', retry_after = DATE_ADD(NOW(), INTERVAL 60 SECOND), scan_status = IF(scan_status = 'running', 'pending', scan_status) WHERE id = ?", [job.id]);
           break;
         }
-        if (code === 'UNSUPPORTED_RAW') {
-          await pool.query("UPDATE external_import_items SET status = 'skipped', error_code = ? WHERE id = ?", [code, item.id]);
-          continue;
-        }
-        const retry = Number(item.attempt_count) < 2 && RETRYABLE_ITEM_CODES.has(code);
-        await pool.query('UPDATE external_import_items SET status = ?, error_code = ? WHERE id = ?', [retry ? 'pending' : 'failed', code, item.id]);
-        if (retry) await sleep(1000 * (Number(item.attempt_count) + 1));
+        if (retry) await sleep(1000 * item.attempt_count);
       }
       await sleep(150);
     }
@@ -347,7 +306,8 @@ async function runJob(job, lock = null) {
     await pool.query("UPDATE external_import_jobs SET status = 'completed_with_errors', finished_at = NOW() WHERE id = ?", [job.id]);
     return;
   }
-  const [[counts]] = await pool.query("SELECT SUM(status = 'failed') AS failed, SUM(status = 'pending') AS pending FROM external_import_items WHERE job_id = ?", [job.id]);
+  const [[counts]] = await pool.query("SELECT SUM(status = 'failed') AS failed, SUM(status = 'pending') AS pending, SUM(status = 'running') AS running FROM external_import_items WHERE job_id = ?", [job.id]);
+  if (Number(counts.running)) throw Error('IMPORT_ITEM_STILL_RUNNING');
   if (Number(counts.pending)) {
     await pool.query("UPDATE external_import_jobs SET status = 'queued' WHERE id = ?", [job.id]);
     return;
@@ -398,7 +358,7 @@ function wake() {
 }
 
 function start() {
-  if (require('./distributed_runtime').distributed() && !require('./distributed_runtime').coordinator.isLeader()) return;
+  if (distributed() && !coordinator.isLeader()) return;
   if (started) return;
   started = true;
   ticker = setInterval(wake, 2500);

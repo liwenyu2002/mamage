@@ -11,7 +11,7 @@ const mysql = load('mysql2/promise');
 const serverRoot = path.join(root, 'apps/server');
 const suites = ['test_migration_recovery_mysql', 'test_workspace_access', 'test_workspace_share', 'test_workspace_copy',
   'test_workspace_internal_share_route', 'test_workspace_video_assets', 'test_workspace_desktop',
-  'test_photo_album_transfer', 'test_ai_media_revision', 'test_face_profile_maintenance', 'test_face_feedback_mysql', 'test_search_telemetry_mysql', 'test_distributed_runtime', 'test_wechat_archive_mysql'];
+  'test_photo_album_transfer', 'test_upload_commit_recovery_mysql', 'test_ai_media_revision', 'test_face_profile_maintenance', 'test_face_feedback_mysql', 'test_search_telemetry_mysql', 'test_distributed_runtime', 'test_wechat_archive_mysql'];
 
 async function unusedPort() {
   const server = net.createServer();

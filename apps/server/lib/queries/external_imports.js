@@ -121,3 +121,54 @@ async function hideSource(db, { projectId, sourceUrl }) {
 }
 
 module.exports.hideSource = hideSource;
+
+async function finishImportedPhoto(conn, { photoId, item, attribution }) {
+  await conn.query(
+    'UPDATE photos SET source_attribution = COALESCE(source_attribution, ?), capture_time = COALESCE(capture_time, DATE(?)) WHERE id = ?',
+    [attribution, item.source_capture_time || null, photoId]);
+  const [result] = await conn.query(
+    "UPDATE external_import_items SET status = 'done', photo_id = ?, error_code = NULL WHERE id = ? AND status = 'running' AND attempt_count = ? AND object_key = ?",
+    [photoId, item.id, item.attempt_count, item.object_key]);
+  if (result.affectedRows !== 1) throw Error('IMPORT_ITEM_NO_LONGER_RUNNING');
+}
+
+async function prepareImportAttempt(conn, { job, item, keys, attribution }) {
+  const [[claim]] = await conn.query(
+    "SELECT object_key, thumb_key FROM external_import_items WHERE id = ? AND status = 'running' AND attempt_count = ? FOR UPDATE",
+    [item.id, item.attempt_count]);
+  if (!claim) return null;
+  if (claim.object_key) {
+    const url = '/' + claim.object_key;
+    const [[candidate]] = await conn.query('SELECT id FROM photos WHERE url = ? LIMIT 1', [url]);
+    if (candidate) {
+      const [[photo]] = await conn.query('SELECT id FROM photos WHERE id = ? AND url = ? FOR UPDATE', [candidate.id, url]);
+      if (photo) {
+        await finishImportedPhoto(conn, { photoId: photo.id, item: { ...item, object_key: claim.object_key }, attribution });
+        return { photoId: photo.id, originalKey: claim.object_key, thumbKey: claim.thumb_key };
+      }
+    }
+  }
+  const [[existing]] = await conn.query(
+    `SELECT ph.id FROM external_import_items i JOIN external_import_jobs j ON j.id = i.job_id
+     JOIN photos ph ON ph.id = i.photo_id WHERE ph.project_id = ? AND j.provider = ?
+       AND i.provider_photo_id = ? AND i.status = 'done' AND i.id <> ? LIMIT 1`,
+    [job.project_id, job.provider, item.provider_photo_id, item.id]);
+  if (existing) {
+    await conn.query("UPDATE external_import_items SET status = 'skipped', photo_id = ?, error_code = NULL WHERE id = ?", [existing.id, item.id]);
+    return { skipped: true, retiredKeys: [claim.object_key, claim.thumb_key].filter(Boolean) };
+  }
+  await conn.query('UPDATE external_import_items SET object_key = ?, thumb_key = ? WHERE id = ?', [keys.originalKey, keys.thumbKey, item.id]);
+  return { ...keys, retiredKeys: [claim.object_key, claim.thumb_key].filter(Boolean) };
+}
+
+async function recordImportFailure(db, item, status, code) {
+  const [result] = await db.query(
+    `UPDATE external_import_items SET status = ?, error_code = ? WHERE id = ? AND status = 'running'
+       AND attempt_count = ? AND object_key <=> ?`,
+    [status, code, item.id, item.attempt_count, item.object_key]);
+  return result.affectedRows === 1;
+}
+
+module.exports.finishImportedPhoto = finishImportedPhoto;
+module.exports.prepareImportAttempt = prepareImportAttempt;
+module.exports.recordImportFailure = recordImportFailure;
