@@ -13,20 +13,24 @@ function verifiedReferenceRows(rows, history) {
       if (event.action === 'split' && Number(event.is_seed)) reason = 'splitSeed';
       if (event.action === 'merge' && event.reference_selection === 'manual') reason = 'mergeChoice';
     }
+    let reviewEvent = reason ? Number(event.event_id) : null;
     if (!reason && to && previous && (previous.person === to || (event.action === 'merge' && previous.person === from))) {
       reason = previous.reason;
+      reviewEvent = previous.reviewEvent;
     }
-    state.set(id, {person:to, reason});
+    state.set(id, {person:to, reason, reviewEvent});
   }
   const evidence = {label:0, splitSeed:0, mergeChoice:0, unverified:0};
+  const reviewEventByFace = new Map();
   const samples = rows.map(row => {
     if (row.sample_kind !== 'explicit') return row;
     const last = state.get(Number(row.face_id));
     const reason = last?.person === Number(row.person_id) && last.reason;
     evidence[reason || 'unverified']++;
+    if (reason) reviewEventByFace.set(Number(row.face_id), last.reviewEvent);
     return reason ? row : {...row, sample_kind:'group', unverifiedExplicit:true};
   });
-  return {samples, evidence};
+  return {samples, evidence, reviewEventByFace};
 }
 
 async function referenceHistory(db, organization, faceIds) {

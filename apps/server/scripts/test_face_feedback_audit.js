@@ -39,6 +39,7 @@ async function test() {
   const records = [1,2,3,4,5,6].map(face_id => ({face_id,person_id:8,event_id:7,sample_kind:'explicit'}));
   const verified = verifiedReferenceRows(records, changes);
   assert.deepEqual(verified.samples.map(row=>row.sample_kind), ['explicit','group','explicit','group','explicit','group']);
+  assert.deepEqual([...verified.reviewEventByFace], [[1,1],[3,4],[5,7]], 'A bulk merge preserves the event in which a face was actually reviewed');
   assert.deepEqual(verified.evidence,{label:1,splitSeed:1,mergeChoice:1,unverified:3});
   const compared = evaluateGroup([
     sample(2,1,1,[1,0]), {...sample(2,2,2,[0.4,Math.sqrt(.84)]),sample_kind:'group'}
@@ -106,6 +107,20 @@ async function test() {
   assert.deepEqual(seeded.albumSeeding, {maxSeedsPerAlbum:1, albumsCompared:1, albumsWithoutTest:0,
     seedFacesUsed:1, excludedQueries:2, evaluated:2, albumsWithNewWrong:0, albumsWithNewCorrect:1, largestGainInOneAlbum:1, transitions:{'openSet.abstained.correct':1,'openSet.abstained.abstained':1}});
   assert.deepEqual(seeded.openSet, {evaluated:4, wrong:0, abstained:4}, 'Adding the paired experiment leaves the full baseline intact');
+  const manual = (person, photo, vector, event, extra = {}) => album(person, photo, 10, vector,
+    {event_id:event, review_event_id:event, ...extra});
+  const followup = evaluateGroup([
+    manual(2, 11, [.82,.57], 1), manual(1, 12, [1,0], 2, {event_id:9}),
+    manual(1, 13, [.95,.03], 2), manual(1, 14, [.98,.04], 3, {source_photo_id:12}),
+    manual(1, 15, [.99,.02], 3), manual(2, 16, [.99,.01], 4),
+    manual(1, 17, [.98,.01], undefined), album(2, 18, 20, [.80,.60], {sample_kind:'group'}),
+  ], {...settings, afterCorrection:true}).correctionFollowup;
+  assert.deepEqual(followup, {verifiedQueries:6,missingReviewEvent:1,inheritedReviewEvent:1,
+    albumReviewBatches:4,largestReviewBatch:2,albumsWithWrong:1,wrongQueries:4,wrongAlbumReviewBatches:2,
+    wrongInFirstErrorBatch:2,albumsWithFollowup:1,laterQueries:2,transitions:{'wrong.correct':1,'correct.wrong':1}},
+    'Only later independent photos count; gains and regressions are measured on the same decisions');
+  await assert.rejects(main({holdout:'photo', afterCorrection:true}), /verified review evidence/);
+  await assert.rejects(main({holdout:'album', evidence:'recorded', afterCorrection:true}), /verified review evidence/);
   const allReserved = evaluateGroup(replayRows, {...settings, albumSeeds:3}).albumSeeding;
   assert.deepEqual([allReserved.albumsWithoutTest, allReserved.evaluated, allReserved.seedFacesUsed, allReserved.excludedQueries], [1,0,0,4]);
   const harmed = evaluateGroup([

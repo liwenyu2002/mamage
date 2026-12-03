@@ -88,10 +88,52 @@ function rankProfiles(sample, profiles) {
     .sort((a, b) => b.score - a.score);
 }
 
+function compareReviewOrder(a, b) {
+  const event = row => Number(row.review_event_id ?? row.event_id) || Infinity;
+  return event(a) - event(b) || a.photo_id - b.photo_id || a.face_id - b.face_id;
+}
+
+function matchOutcome(best, personId) {
+  if (!best) return 'abstained';
+  return best.personId === Number(personId) ? 'correct' : 'wrong';
+}
+
+function reviewFollowup(decisions, outside, settings, report) {
+  const events = new Map();
+  const errors = [];
+  for (const decision of decisions) {
+    const event = decision.sample.review_event_id;
+    if (!event) { report.missingReviewEvent++; continue; }
+    report.verifiedQueries++;
+    if (event !== Number(decision.sample.event_id)) report.inheritedReviewEvent++;
+    events.set(event, (events.get(event) || 0) + 1);
+    if (decision.outcome === 'wrong') errors.push(decision);
+  }
+  report.albumReviewBatches += events.size;
+  for (const size of events.values()) report.largestReviewBatch = Math.max(report.largestReviewBatch, size);
+  if (!errors.length) return;
+  report.albumsWithWrong++;
+  report.wrongQueries += errors.length;
+  const [first] = errors.sort((a, b) => compareReviewOrder(a.sample, b.sample));
+  const seed = first.sample;
+  const firstEvent = seed.review_event_id;
+  report.wrongAlbumReviewBatches += new Set(errors.map(entry => entry.sample.review_event_id)).size;
+  report.wrongInFirstErrorBatch += errors.filter(entry => entry.sample.review_event_id === firstEvent).length;
+  const later = decisions.filter(({sample}) => sample.review_event_id > firstEvent && sample.family !== seed.family);
+  if (!later.length) return;
+  report.albumsWithFollowup++;
+  const profiles = prepareProfiles(buildFeedbackReferences([...outside, seed]));
+  for (const {sample, outcome} of later) {
+    const {best} = classifyIdentityMatch(rankProfiles(sample, profiles), settings);
+    const transition = outcome + '.' + matchOutcome(best, sample.person_id);
+    report.transitions[transition] = (report.transitions[transition] || 0) + 1;
+    report.laterQueries++;
+  }
+}
+
 function seedAlbum(queries, outside, report) {
   const selected = new Map();
-  const eventOrder = row => Number(row.event_id) || Infinity;
-  const ordered = [...queries].sort((a, b) => eventOrder(a) - eventOrder(b) || a.photo_id - b.photo_id || a.face_id - b.face_id);
+  const ordered = [...queries].sort(compareReviewOrder);
   for (const row of ordered) {
     if (!selected.has(row.family)) selected.set(row.family, row);
     if (selected.size === report.maxSeedsPerAlbum) break;
@@ -112,7 +154,7 @@ function countTransition(transitions, cohort, current, proposed) {
   transitions[key] = (transitions[key] || 0) + 1;
 }
 
-function evaluateSamples(samples, { holdout, threshold, separations, margin = matchMargin(), compareThreshold, compareMargin, albumSeeds = 0 }, familyOf) {
+function evaluateSamples(samples, { holdout, threshold, separations, margin = matchMargin(), compareThreshold, compareMargin, albumSeeds = 0, afterCorrection = false }, familyOf) {
   const usable = samples.filter(sample => sample.vec && (holdout !== 'album' || sample.project_id != null));
   const metrics = { references: usable.length, explicit: samples.filter(s => s.sample_kind === 'explicit').length,
     evaluated: 0, correct: 0, wrong: 0, abstained: 0, insufficientOtherPhotos: 0, skipped: 0,
@@ -120,6 +162,11 @@ function evaluateSamples(samples, { holdout, threshold, separations, margin = ma
     abstentionReasons: { known: abstentionCounts(), openSet: abstentionCounts() },
     openSet: { evaluated: 0, wrong: 0, abstained: 0 },
     assignedByReference: { explicit: { correct: 0, wrong: 0 }, groupOnly: { correct: 0, wrong: 0 } } };
+  if (afterCorrection) metrics.correctionFollowup = {
+    verifiedQueries:0, missingReviewEvent:0, inheritedReviewEvent:0, albumReviewBatches:0, largestReviewBatch:0,
+    albumsWithWrong:0, wrongQueries:0, wrongAlbumReviewBatches:0, wrongInFirstErrorBatch:0,
+    albumsWithFollowup:0, laterQueries:0, transitions:{},
+  };
   if (albumSeeds) metrics.albumSeeding = { maxSeedsPerAlbum:albumSeeds, albumsCompared:0, albumsWithoutTest:0,
     seedFacesUsed:0, excludedQueries:0, evaluated:0, albumsWithNewWrong:0, albumsWithNewCorrect:0, largestGainInOneAlbum:0, transitions:{} };
   if (compareThreshold != null || compareMargin != null) metrics.comparison = { threshold: compareThreshold ?? threshold,
@@ -148,6 +195,7 @@ function evaluateSamples(samples, { holdout, threshold, separations, margin = ma
     const references = buildFeedbackReferences(outside);
     const prepared = prepareProfiles(references);
     const seeded = albumSeeds ? seedAlbum(queries, outside, metrics.albumSeeding) : null;
+    const decisions = afterCorrection ? [] : null;
     let newWrong = false, newlyCorrect = 0;
     for (const sample of queries) {
       const ranked = rankProfiles(sample, prepared);
@@ -156,11 +204,11 @@ function evaluateSamples(samples, { holdout, threshold, separations, margin = ma
       const known = references.has(personId);
       const cohort = known ? 'known' : 'openSet';
       const tally = known ? metrics : metrics.openSet;
-      const classify = match => !match ? 'abstained' : match.personId === personId ? 'correct' : 'wrong';
-      const outcome = classify(best);
+      const outcome = matchOutcome(best, personId);
+      if (decisions) decisions.push({sample, outcome});
       if (seeded && !seeded.selected.has(sample.family)) {
         const alternative = classifyIdentityMatch(rankProfiles(sample, seeded.profiles), {threshold, margin, separations});
-        const after = classify(alternative.best);
+        const after = matchOutcome(alternative.best, personId);
         countTransition(metrics.albumSeeding.transitions, cohort, outcome, after);
         metrics.albumSeeding.evaluated++;
         if (after === 'wrong' && outcome !== 'wrong') newWrong = true;
@@ -179,7 +227,7 @@ function evaluateSamples(samples, { holdout, threshold, separations, margin = ma
       spread[cohort].add(sample, outcome, best?.personId);
       if (metrics.comparison) {
         const alternative = classifyIdentityMatch(ranked, { threshold:metrics.comparison.threshold, margin:metrics.comparison.margin, separations }).best;
-        countTransition(metrics.comparison.transitions, cohort, outcome, classify(alternative));
+        countTransition(metrics.comparison.transitions, cohort, outcome, matchOutcome(alternative, personId));
       }
       if (best) {
         tally[outcome]++;
@@ -193,6 +241,7 @@ function evaluateSamples(samples, { holdout, threshold, separations, margin = ma
         else reasons.belowThreshold++;
       }
     }
+    if (decisions) reviewFollowup(decisions, outside, {threshold, margin, separations}, metrics.correctionFollowup);
     if (newWrong) metrics.albumSeeding.albumsWithNewWrong++;
     if (newlyCorrect) {
       metrics.albumSeeding.albumsWithNewCorrect++;
@@ -210,8 +259,11 @@ function evaluateGroup(rows, options) {
   return evaluateSamples(samples, options, photoFamilies(samples));
 }
 
-async function main({ organization, holdout = 'photo', evidence = 'verified', compareThreshold, compareMargin, albumSeeds } = {}) {
+async function main({ organization, holdout = 'photo', evidence = 'verified', compareThreshold, compareMargin, albumSeeds, afterCorrection = false } = {}) {
   try {
+    if (afterCorrection && (holdout !== 'album' || evidence !== 'verified')) {
+      throw Error('Use --after-correction with --holdout=album and verified review evidence');
+    }
     if (albumSeeds !== undefined) {
       albumSeeds = Number(albumSeeds);
       if (holdout !== 'album' || !Number.isInteger(albumSeeds) || albumSeeds < 1 || albumSeeds > 3) {
@@ -251,6 +303,7 @@ async function main({ organization, holdout = 'photo', evidence = 'verified', co
     const verified = evidence === 'verified' ? verifiedReferenceRows(rows, await referenceHistory(pool, params[0])) : null;
     const organizations = new Map();
     for (const sample of reviewedSamples(verified?.samples || rows)) {
+      if (verified && (afterCorrection || albumSeeds)) sample.review_event_id = verified.reviewEventByFace.get(Number(sample.face_id));
       if (!organizations.has(sample.organization_id)) organizations.set(sample.organization_id, []);
       organizations.get(sample.organization_id).push(sample);
     }
@@ -267,7 +320,7 @@ async function main({ organization, holdout = 'photo', evidence = 'verified', co
         groups.get(group).push(sample);
       }
       for (const [group, members] of groups) {
-        report.push({ group, threshold, margin, ...evaluateSamples(members, { holdout, threshold, margin, separations, compareThreshold, compareMargin, albumSeeds }, familyOf) });
+        report.push({ group, threshold, margin, ...evaluateSamples(members, { holdout, threshold, margin, separations, compareThreshold, compareMargin, albumSeeds, afterCorrection }, familyOf) });
       }
     }
     console.log(JSON.stringify({ holdout, evidence, verifiedSources:verified?.evidence, events, separationPairs: pairs.length, groups: report,
@@ -276,8 +329,8 @@ async function main({ organization, holdout = 'photo', evidence = 'verified', co
 }
 
 if (require.main === module) {
-  const { values } = parseArgs({ options: { organization: { type: 'string' }, holdout: { type: 'string' }, evidence: { type: 'string' }, 'compare-threshold': {type:'string'}, 'compare-margin': {type:'string'}, 'album-seeds': {type:'string'} } });
-  main({...values, albumSeeds:values['album-seeds'], compareThreshold:values['compare-threshold'], compareMargin:values['compare-margin']}).catch(error => { console.error(error.message); process.exitCode = 1; });
+  const { values } = parseArgs({ options: { organization: { type: 'string' }, holdout: { type: 'string' }, evidence: { type: 'string' }, 'compare-threshold': {type:'string'}, 'compare-margin': {type:'string'}, 'album-seeds': {type:'string'}, 'after-correction': {type:'boolean'} } });
+  main({...values, afterCorrection:values['after-correction'], albumSeeds:values['album-seeds'], compareThreshold:values['compare-threshold'], compareMargin:values['compare-margin']}).catch(error => { console.error(error.message); process.exitCode = 1; });
 }
 
 module.exports = { main, evaluateGroup };
