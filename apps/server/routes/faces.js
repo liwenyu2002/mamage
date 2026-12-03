@@ -1240,12 +1240,17 @@ router.post('/persons/:personId/split', requirePermission('faces.merge'), async 
     const body = req.body || {};
     const moveFaceIds = recordIds(body.moveFaceIds);
     if (!moveFaceIds.length) return res.status(400).json({ error: 'moveFaceIds is required' });
+    const movedIdSet = new Set(moveFaceIds);
     const seedFaceIds = recordIds(body.seedFaceIds || []);
-    if (seedFaceIds.some((id) => !moveFaceIds.includes(id))) {
+    if (seedFaceIds.some((id) => !movedIdSet.has(id))) {
       return res.status(400).json({ error: 'seed faces must be included in moved faces' });
     }
     const keepIds = recordIds(body.keepFaceIds || []);
-    const movedIdSet = new Set(moveFaceIds);
+    const adjustedFaceIds = recordIds(body.adjustedFaceIds || []);
+    const keepSet = new Set(keepIds);
+    if (adjustedFaceIds.some(id => !movedIdSet.has(id) && !keepSet.has(id))) {
+      return res.status(400).json({ error: '手动调整的人脸必须在此次拆分分组内' });
+    }
     if (keepIds.some(id => movedIdSet.has(id)) || moveFaceIds.length + keepIds.length > SPLIT_PREVIEW_LIMIT) {
       return res.status(400).json({ error: '拆分分组无效，请重新预览' });
     }
@@ -1308,12 +1313,12 @@ router.post('/persons/:personId/split', requirePermission('faces.merge'), async 
         movedFaces += await facesDao.reassignFace(conn, { faceId: mr.id, fromPersonId: personId,
           toPersonId: newPersonId, orgId, extra: mergedExtra });
       }
-      const seedSet = new Set(seedFaceIds);
+      const explicitMoves = new Set([...seedFaceIds, ...adjustedFaceIds.filter(id => movedIdSet.has(id))]);
       const feedbackEventId = await recordIdentityFeedback(conn, { orgId, userId: req.user.id, action: 'split',
-        details: { originalPersonId: personId, newPersonId, seedFaceIds },
+        details: { originalPersonId: personId, newPersonId, seedFaceIds, adjustedFaceIds },
         assignments: rows.map((face) => ({ face,
           personId: movedIdSet.has(Number(face.id)) ? newPersonId : personId,
-          kind: seedSet.has(Number(face.id)) ? 'explicit' : 'group' })),
+          kind: explicitMoves.has(Number(face.id)) ? 'explicit' : 'group' })),
       });
       await recordSeparation(conn, orgId, personId, newPersonId, feedbackEventId);
 

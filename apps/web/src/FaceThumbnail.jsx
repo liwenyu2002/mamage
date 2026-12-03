@@ -24,7 +24,7 @@ export function SplitFaceButton({ face, selected = false, mode, badge, disabled,
   const score = mode === 'move' && face.scoreSeed != null ? ` · 与种子相似度 ${face.scoreSeed}` : '';
   const variant = mode === 'move' ? ' is-move' : mode === 'seed' && selected ? ' is-selected' : '';
   return <button type="button" className={`person-split-chip${variant}`}
-    title={title + score} aria-label={title + score} aria-pressed={selected} disabled={disabled}
+    title={title + score} aria-label={title + score} aria-description={badge || undefined} aria-pressed={selected} disabled={disabled}
     onClick={event => { event.stopPropagation(); onToggle(face.faceId); }}>
     <FaceThumbnail face={face} />
     {mode === 'seed' && selected && <span className="person-split-chip-check" aria-hidden="true">✓</span>}

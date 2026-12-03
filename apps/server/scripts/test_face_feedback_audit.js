@@ -40,7 +40,7 @@ async function test() {
   const verified = verifiedReferenceRows(records, changes);
   assert.deepEqual(verified.samples.map(row=>row.sample_kind), ['explicit','group','explicit','group','explicit','group']);
   assert.deepEqual([...verified.reviewEventByFace], [[1,1],[3,4],[5,7]], 'A bulk merge preserves the event in which a face was actually reviewed');
-  assert.deepEqual(verified.evidence,{label:1,splitSeed:1,mergeChoice:1,unverified:3});
+  assert.deepEqual(verified.evidence,{label:1,splitSeed:1,splitChoice:0,mergeChoice:1,unverified:3});
   const compared = evaluateGroup([
     sample(2,1,1,[1,0]), {...sample(2,2,2,[0.4,Math.sqrt(.84)]),sample_kind:'group'}
   ],{holdout:'photo',threshold:.36,compareThreshold:.5,separations:new Set()});

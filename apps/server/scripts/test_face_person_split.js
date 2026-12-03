@@ -279,9 +279,12 @@ async function main() {
     calls.inserts.length = 0;
     calls.personUpdates.length = 0;
     const server = await listen(makeApp());
+    const unrelated = await call(server, 'POST', '/api/persons/77/split', {token:admin,
+      body:{moveFaceIds:[201], keepFaceIds:[101], adjustedFaceIds:[9999]}});
+    assert.equal(unrelated.status, 400, 'A preview correction must belong to the submitted groups');
     const ok = await call(server, 'POST', '/api/persons/77/split', {
       token: admin,
-      body: { moveFaceIds: [201, 202, 203], seedFaceIds: [201], keepFaceIds: [101,102,103,104], newPersonName: '李四' },
+      body: { moveFaceIds: [201, 202, 203], seedFaceIds: [201], adjustedFaceIds:[202,101], keepFaceIds: [101,102,103,104], newPersonName: '李四' },
     });
     assert.strictEqual(ok.status, 200, `expected 200 got ${ok.status}: ${ok.text}`);
     assert.strictEqual(ok.json.newPersonId, '999');
@@ -291,7 +294,10 @@ async function main() {
     assert.strictEqual(feedback.samples.length, 7);
     assert(!feedback.samples.some(row => row[2] === 205), 'An undecided face must not become a human reference by default');
     assert.strictEqual(feedback.samples.find((r) => r[2] === 201)[4], 'explicit');
-    assert.strictEqual(feedback.samples.find((r) => r[2] === 202)[4], 'group');
+    assert.strictEqual(feedback.samples.find((r) => r[2] === 202)[4], 'explicit', 'Editor moved this face into the new identity');
+    assert.strictEqual(feedback.samples.find((r) => r[2] === 203)[4], 'group', 'Accepting the proposed batch is not an individual confirmation');
+    assert.strictEqual(feedback.samples.find((r) => r[2] === 101)[4], 'group', 'Withdrawing a move alone does not identify the retained face');
+    assert.deepEqual(JSON.parse(feedback.events[0][4]).adjustedFaceIds,[202,101]);
     assert.strictEqual(feedback.samples.find((r) => r[2] === 101)[1], 77);
     assert.deepStrictEqual(feedback.pairs, [[1, 77, 999, 8]]);
 

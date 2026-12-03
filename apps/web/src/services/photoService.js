@@ -520,7 +520,7 @@ async function previewPersonSplit({ personId, seedFaceIds, signal } = {}) {
   });
 }
 
-async function splitPerson({ personId, moveFaceIds, seedFaceIds, keepFaceIds, newPersonName } = {}) {
+async function splitPerson({ personId, moveFaceIds, seedFaceIds, keepFaceIds, adjustedFaceIds, newPersonName } = {}) {
   const pid = personId !== undefined && personId !== null ? String(personId).trim() : '';
   if (!pid) throw new Error('splitPerson: personId is required');
   const moves = Array.isArray(moveFaceIds) ?
@@ -534,6 +534,7 @@ async function splitPerson({ personId, moveFaceIds, seedFaceIds, keepFaceIds, ne
       moveFaceIds: moves,
       seedFaceIds: seedFaceIds || [],
       keepFaceIds,
+      adjustedFaceIds,
       newPersonName: newPersonName || undefined
     }
   });

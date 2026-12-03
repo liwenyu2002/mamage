@@ -84,6 +84,7 @@ import { getDirectMediaUrl, downloadOriginalMedia, clearDirectMediaUrlCache } fr
 import { getBatchVideoDownload } from './services/batchVideoDownload';
 import { PHOTO_DRAG_TYPE, hasDragType, isExternalFileDrag, readDraggedPhotos, writeDraggedPhotos } from './utils/photoDrag';
 import FindMeModal from './FindMeModal';
+import { faceSplitSelection } from './utils/faceSplitSelection';
 import FaceThumbnail, { SplitFaceButton } from './FaceThumbnail';
 import { thumbnailRegion } from '../../server/lib/editor_shared/faceAvatarRegion.mjs';
 import FacePersonMerge, { FaceLabelChoice } from './FacePersonMerge';
@@ -651,6 +652,8 @@ function ProjectDetailInner({
   const [faceSplitPreviewing, setFaceSplitPreviewing] = React.useState(false);
   const [faceSplitPreview, setFaceSplitPreview] = React.useState(null);
   const [faceSplitMoveIds, setFaceSplitMoveIds] = React.useState(() => new Set());
+  const splitSelection = React.useMemo(() => faceSplitSelection(faceSplitPreview, faceSplitMoveIds, faceSplitSeedIds),
+    [faceSplitPreview, faceSplitMoveIds, faceSplitSeedIds]);
   const [faceSplitNewName, setFaceSplitNewName] = React.useState('');
   const [faceSplitSubmitting, setFaceSplitSubmitting] = React.useState(false);
   const [faceSplitConfirming, setFaceSplitConfirming] = React.useState(false);
@@ -2803,12 +2806,8 @@ function ProjectDetailInner({
   }, []);
 
   const confirmFaceSplit = React.useCallback(async () => {
-    if (faceSplitSubmittingRef.current || !facePersonData?.personId || !faceSplitMoveIds.size || !faceSplitPreview) return;
-    const reviewedFaces = [...faceSplitPreview.moveFaces, ...faceSplitPreview.keepFaces];
-    const allPreviewFaces = [...reviewedFaces, ...faceSplitPreview.undecidedFaces];
-    const totalFaces = Number(faceSplitPreview.stats?.visibleTotal || faceSplitPreview.stats?.totalFaces)
-      || new Set(allPreviewFaces.map(face => String(face.faceId))).size;
-    if (faceSplitMoveIds.size >= totalFaces) {
+    if (faceSplitSubmittingRef.current || !facePersonData?.personId || !splitSelection?.moveList.length) return;
+    if (splitSelection.moveList.length >= splitSelection.visibleTotal) {
       setFaceSplitError('至少保留一张脸给原人物');
       return;
     }
@@ -2825,20 +2824,13 @@ function ProjectDetailInner({
     try {
       const res = await splitPerson({
         personId: facePersonData.personId,
-        moveFaceIds: Array.from(faceSplitMoveIds),
-        keepFaceIds: reviewedFaces.map(face => String(face.faceId)).filter(id => !faceSplitMoveIds.has(id)),
-        seedFaceIds: Array.from(faceSplitSeedIds).filter((id) => faceSplitMoveIds.has(String(id))),
+        ...splitSelection.assignments,
         newPersonName: String(faceSplitNewName || '').trim()
       });
-      Toast.success(`已拆出 ${res?.movedFaces ?? faceSplitMoveIds.size} 张脸到新人物 #${res?.newPersonId || ''}`);
+      Toast.success(`已拆出 ${res?.movedFaces ?? splitSelection.moveList.length} 张脸到新人物 #${res?.newPersonId || ''}`);
 
       // 受影响照片的人脸缓存作废，查看器里的人脸框标签会重新拉取
-      const movedPhotoIds = new Set(
-        allPreviewFaces.
-        filter((x) => x && faceSplitMoveIds.has(String(x.faceId))).
-        map((x) => String(x.photoId || '')).
-        filter(Boolean)
-      );
+      const movedPhotoIds = new Set(splitSelection.moveList.map(face => String(face.photoId || '')).filter(Boolean));
       invalidateViewerFaces(movedPhotoIds);
       resetFaceSplitState();
       if (profileRequest && facePersonRequestRef.current === profileRequest) {
@@ -2852,7 +2844,7 @@ function ProjectDetailInner({
       setFaceSplitSubmitting(false);
       setFaceSplitConfirming(false);
     }
-  }, [facePersonData, faceSplitMoveIds, faceSplitSeedIds, faceSplitPreview, faceSplitNewName, faceSplitConfirming, resetFaceSplitState, invalidateViewerFaces, openFacePersonModal]);
+  }, [facePersonData, splitSelection, faceSplitNewName, faceSplitConfirming, resetFaceSplitState, invalidateViewerFaces, openFacePersonModal]);
 
   const handleFacePersonsMerged = React.useCallback((result, profileRequest) => {
     invalidateViewerFaces();
@@ -4804,30 +4796,14 @@ function ProjectDetailInner({
                     </div> :
                 null}
 
-                  {faceSplitMode === 'preview' && faceSplitPreview ? (() => {
-                  const allSplitFaces = [
-                  ...(faceSplitPreview.moveFaces || []),
-                  ...(faceSplitPreview.keepFaces || []),
-                  ...(faceSplitPreview.undecidedFaces || [])];
-
-                  const seenFaceIds = new Set();
-                  const uniqueSplitFaces = allSplitFaces.filter((f) => {
-                    const fid = String(f?.faceId || '');
-                    if (!fid || seenFaceIds.has(fid)) return false;
-                    seenFaceIds.add(fid);
-                    return true;
-                  });
-                  const undecidedIds = new Set((faceSplitPreview.undecidedFaces || []).map((f) => String(f?.faceId || '')));
-                  const seedBadgeIds = faceSplitSeedIds;
-                  const moveList = uniqueSplitFaces.filter((f) => faceSplitMoveIds.has(String(f.faceId)));
-                  const keepList = uniqueSplitFaces.filter((f) => !faceSplitMoveIds.has(String(f.faceId)));
-                  const totalFaces = Number(faceSplitPreview.stats?.totalFaces) || uniqueSplitFaces.length;
+                  {faceSplitMode === 'preview' && splitSelection ? (() => {
+                  const {moveList, keepList, adjusted, undecided, totalFaces, visibleTotal} = splitSelection;
                   return (
                     <div className="person-split">
                         <div className="person-split-head">
                           <div className="person-split-title">拆分预览</div>
                           <div className="person-split-sub">
-                            {faceSplitPreview.stats?.visibleTotal > totalFaces && <div>本次预览 {totalFaces} 张，另有 {faceSplitPreview.stats.visibleTotal - totalFaces} 张保留原归属。</div>}
+                            {visibleTotal > totalFaces && <div>本次预览 {totalFaces} 张，另有 {visibleTotal - totalFaces} 张保留原归属。</div>}
                             拆出 {moveList.length} 张 · 保留 {Math.max(0, totalFaces - moveList.length)} 张 · 点头像可调整分组
                           </div>
                         </div>
@@ -4838,7 +4814,7 @@ function ProjectDetailInner({
                           <div className="person-split-group-title">拆出成新人物（{moveList.length}）</div>
                           <div className="person-split-grid">
                             {moveList.map(face => <SplitFaceButton key={face.faceId} face={face} mode="move"
-                              selected badge={seedBadgeIds.has(String(face.faceId)) ? '种子' : null} onToggle={toggleFaceSplitMove} disabled={faceSplitConfirming || faceSplitSubmitting} />)}
+                              selected badge={faceSplitSeedIds.has(String(face.faceId)) ? '手选参考' : adjusted.has(String(face.faceId)) ? '手动移入' : null} onToggle={toggleFaceSplitMove} disabled={faceSplitConfirming || faceSplitSubmitting} />)}
                             {!moveList.length ? <Text type="tertiary">没有要拆出的脸</Text> : null}
                           </div>
                         </div>
@@ -4846,7 +4822,7 @@ function ProjectDetailInner({
                           <div className="person-split-group-title">保留给「{facePersonData.displayName || `人物#${facePersonData.personId}`}」（{keepList.length}）</div>
                           <div className="person-split-grid">
                             {keepList.map(face => <SplitFaceButton key={face.faceId} face={face} mode="keep"
-                              badge={undecidedIds.has(String(face.faceId)) ? '拿不准' : null} onToggle={toggleFaceSplitMove} disabled={faceSplitConfirming || faceSplitSubmitting} />)}
+                              badge={adjusted.has(String(face.faceId)) ? '手动保留' : undecided.has(String(face.faceId)) ? '拿不准' : null} onToggle={toggleFaceSplitMove} disabled={faceSplitConfirming || faceSplitSubmitting} />)}
                           </div>
                         </div>
                         <div className="person-split-name">
@@ -4862,7 +4838,7 @@ function ProjectDetailInner({
                       <div className="person-split-confirm" role="alertdialog" aria-label="确认拆分"
                       aria-describedby="person-split-confirm-description" tabIndex={-1} ref={faceSplitConfirmRef}>
                             <strong>确认拆分</strong>
-                            <p id="person-split-confirm-description">从「{facePersonData.displayName || `人物#${facePersonData.personId}`}」拆出 {moveList.length} 张脸到{faceSplitNewName.trim() ? `「${faceSplitNewName.trim()}」` : '新人物'}，原人物保留 {Math.max(0, (Number(faceSplitPreview.stats?.visibleTotal) || totalFaces) - moveList.length)} 张。不会删除照片。</p>
+                            <p id="person-split-confirm-description">从「{facePersonData.displayName || `人物#${facePersonData.personId}`}」拆出 {moveList.length} 张脸到{faceSplitNewName.trim() ? `「${faceSplitNewName.trim()}」` : '新人物'}，原人物保留 {Math.max(0, visibleTotal - moveList.length)} 张。不会删除照片。</p>
                             <div className="person-split-actions-btns">
                               <Button size="small" theme="borderless" disabled={faceSplitSubmitting}
                           onClick={() => setFaceSplitConfirming(false)}>返回检查</Button>
@@ -4871,14 +4847,14 @@ function ProjectDetailInner({
                             </div>
                           </div> :
                       <div className="person-split-actions">
-                          <Text type="tertiary" size="small">确认后保存本次分组，拿不准的人脸可继续手动调整</Text>
+                          <Text type="tertiary" size="small">手选参考和手动移入的脸会作为新人物的识别参考。</Text>
                           <div className="person-split-actions-btns">
                             <Button size="small" theme="borderless" onClick={() => setFaceSplitMode('select')}>返回重选</Button>
                             <Button
                             size="small"
                             theme="solid"
                             type="danger"
-                            disabled={!faceSplitMoveIds.size}
+                            disabled={!moveList.length}
                             loading={faceSplitSubmitting}
                             onClick={confirmFaceSplit}>
                             

@@ -67,11 +67,11 @@ async function main() {
         }
         else if (endpoint === '/api/persons/1/split-preview') {
           if (delayPreview) { delayPreview = false; previewStarted(); await previewGate; }
-          body = { stats: width === 320 ? {} : { totalFaces: 3 }, moveFaces: [faces[0]], keepFaces: faces.slice(1), undecidedFaces: [] }; }
+          body = { stats: width === 320 ? {} : { totalFaces: 3 }, moveFaces: [faces[0]], keepFaces: faces.slice(1,2), undecidedFaces: faces.slice(2) }; }
         else if (endpoint === '/api/persons/1/split') {
           writes.push(request.postDataJSON());
           if (rejectSplit) { status = 409; body = { error: 'person name already exists', message: '该姓名已被其他有效人物使用，请核对后重试。' }; }
-          else { await splitGate; committed = true; body = { ok: true, movedFaces: 1, newPersonId: '4', originalPersonId:'1' }; }
+          else { await splitGate; committed = true; body = { ok: true, movedFaces: request.postDataJSON().moveFaceIds.length, newPersonId: '4', originalPersonId:'1' }; }
         } else if (endpoint === '/api/projects/import-status') body = { statuses: {} };
         else if (endpoint.startsWith('/api/photos/random')) body = { list: [] };
         else if (request.method() !== 'GET') throw new Error(`Unexpected write: ${request.method()} ${endpoint}`);
@@ -101,6 +101,14 @@ async function main() {
         assert.equal(await panel.getByText('拆分预览', {exact:true}).count(), 0);
         await chips.first().click();
         await panel.getByRole('button', { name: '智能拆分预览', exact: true }).click();
+        if (width === 390 && process.env.MAMAGE_PERSON_SPLIT_QA_DIR) {
+          const uncertain = panel.getByTitle('照片 1002', {exact:true});
+          await uncertain.click();
+          fs.mkdirSync(process.env.MAMAGE_PERSON_SPLIT_QA_DIR, {recursive:true});
+          await panel.locator('.person-split').last().screenshot({animations:'disabled',
+            path:path.join(process.env.MAMAGE_PERSON_SPLIT_QA_DIR, 'preview-adjustment-390.png')});
+          await uncertain.click();
+        }
         await panel.getByTitle('照片 1001', { exact: true }).click();
         await panel.getByTitle('照片 1002', { exact: true }).click();
         await panel.getByRole('button', { name: '确认拆分', exact: true }).click();
@@ -122,14 +130,23 @@ async function main() {
         assert(!(await panel.locator('.person-split-error').innerText()).includes('{'), 'Render the message, not raw JSON');
         assert.deepEqual(errors, [], 'Structured API errors must not crash the person panel');
         rejectSplit = false;
+        const corrected = width === 320 ? null : width === 390 ? 103 : 102;
+        if (corrected) {
+          const chip = panel.getByTitle('照片 ' + (corrected + 899), {exact:true});
+          await chip.click();
+          assert.equal(await chip.getAttribute('aria-description'), '手动移入');
+        }
         await panel.getByRole('button', { name: '确认拆分', exact: true }).click();
         await page.screenshot({ path: `/tmp/mamage-person-split-${width}.png`, fullPage: true });
         await confirmation.getByRole('button', { name: '确认并保存', exact: true }).evaluate(button => { button.click(); button.click(); });
         await page.waitForFunction(() => document.querySelector('[role="alertdialog"] button:disabled'));
         assert.equal(writes.length, 2);
-        assert.deepEqual(writes[1].moveFaceIds, [101]);
+        assert.deepEqual(writes[1].moveFaceIds, corrected ? [101,corrected] : [101]);
         assert.deepEqual(writes[1].seedFaceIds, ['101']);
-        assert.deepEqual(writes[1].keepFaceIds, ['102', '103']);
+        assert.deepEqual(writes[1].keepFaceIds, corrected === 102 ? [] : ['102']);
+        assert.deepEqual(writes[1].adjustedFaceIds, corrected ? [String(corrected)] : []);
+        assert.deepEqual(writes[0].adjustedFaceIds, [], 'Reversing the preview changes leaves no individual correction');
+        assert.ok(!writes[0].keepFaceIds.includes('103'), 'Undecided faces remain outside the feedback batch');
         assert(await confirmation.getByRole('button', { name: '返回检查', exact: true }).isDisabled());
         assert(await panel.evaluate(node => node.scrollWidth <= node.clientWidth + 1), 'Split panel must not overflow');
         assert.equal(faceReads, 0, 'The initial overlay can use an embedded face list');

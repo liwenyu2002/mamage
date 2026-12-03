@@ -11,6 +11,7 @@ function verifiedReferenceRows(rows, history) {
     if (to && event.kind === 'explicit') {
       if (event.action === 'label') reason = 'label';
       if (event.action === 'split' && Number(event.is_seed)) reason = 'splitSeed';
+      else if (event.action === 'split' && Number(event.is_adjusted) && from !== to) reason = 'splitChoice';
       if (event.action === 'merge' && event.reference_selection === 'manual') reason = 'mergeChoice';
     }
     let reviewEvent = reason ? Number(event.event_id) : null;
@@ -20,7 +21,7 @@ function verifiedReferenceRows(rows, history) {
     }
     state.set(id, {person:to, reason, reviewEvent});
   }
-  const evidence = {label:0, splitSeed:0, mergeChoice:0, unverified:0};
+  const evidence = {label:0, splitSeed:0, splitChoice:0, mergeChoice:0, unverified:0};
   const reviewEventByFace = new Map();
   const samples = rows.map(row => {
     if (row.sample_kind !== 'explicit') return row;
@@ -40,7 +41,8 @@ async function referenceHistory(db, organization, faceIds) {
   if (faceIds) { filter += ' AND h.face_id IN (?)'; params.push(faceIds); }
   const [events] = await db.query(`SELECT e.id AS event_id, e.action, h.face_id, h.kind,
     h.from_person_id, h.to_person_id, e.details->>'$.referenceSelection' AS reference_selection,
-    JSON_CONTAINS(e.details->'$.seedFaceIds', CAST(h.face_id AS JSON)) AS is_seed
+    JSON_CONTAINS(e.details->'$.seedFaceIds', CAST(h.face_id AS JSON)) AS is_seed,
+    JSON_CONTAINS(e.details->'$.adjustedFaceIds', CAST(h.face_id AS JSON)) AS is_adjusted
     FROM face_feedback_events e
     JOIN JSON_TABLE(e.details, '$.faces[*]' COLUMNS(
       face_id BIGINT PATH '$.faceId', kind VARCHAR(16) PATH '$.kind',

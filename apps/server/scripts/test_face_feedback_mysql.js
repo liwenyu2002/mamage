@@ -49,6 +49,19 @@ async function main() {
     await confirmMerge({referenceSelection:'manual'});
     selected = await loadFeedbackMemory(isolated, 2, {photoIds:[201]});
     assert.equal(selected.references.get(10)[0].sample_kind,'explicit');
+    const corrected = {...face, id:502, photo_id:202};
+    const declined = {...face, id:503, photo_id:203};
+    const suggested = {...face, id:504, photo_id:204};
+    await recordIdentityFeedback(isolated, {orgId:2, action:'split', details:{seedFaceIds:[], adjustedFaceIds:[502,503]},
+      assignments:[{face:corrected,personId:30,kind:'explicit'}, {face:declined,personId:10,kind:'group'},
+        {face:suggested,personId:30,kind:'group'}]});
+    async function referenceKind(photoId, personId) {
+      const result = await loadFeedbackMemory(isolated, 2, {photoIds:[photoId]});
+      return result.references.get(personId)[0].sample_kind;
+    }
+    assert.equal(await referenceKind(202,30),'explicit', 'A manually moved face remains usable as a verified reference');
+    assert.equal(await referenceKind(203,10),'group');
+    assert.equal(await referenceKind(204,30),'group');
     await conn.rollback();
     const [[stats]] = await isolated.query('SELECT COUNT(*) AS count FROM face_feedback_events');
     assert.strictEqual(stats.count, 0, 'rollback must include both assignment memory and audit events');
