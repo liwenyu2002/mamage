@@ -9,18 +9,54 @@
 .album-desktop.acp-page { min-height: 0; background: transparent; padding: 0 0 32px; }
 .album-desktop .acp-workspace { margin: 0; padding: 0; max-width: 1480px; margin-inline: auto; }
 .album-desktop .acp-content { min-width: 0; }
-.desktop-album { position: relative; min-width: 0; }
+.album-desktop .acp-page-heading h1 { display: block; overflow-wrap: anywhere; }
+.album-desktop .acp-page-heading h1 > span { display: inline-block; margin-inline-start: 10px; vertical-align: middle; }
+.album-desktop .acp-albums { align-items: stretch; }
+.desktop-album { position: relative; display: flex; flex-direction: column; min-width: 0; }
 .desktop-empty-cover { display: grid; place-items: center; width: 160px; height: 108px; background: #eef1ef; color: #626e67; }
 .desktop-empty-cover svg { width: 32px; height: 32px; }
 :is(.acp-collection-popup, .acp-column-context-menu) > button.album-menu-delete:not(:hover):not(:focus-visible) { color: var(--app-danger, #b02f38); }
-.desktop-album .project-card { width: 100%; }
+.desktop-album .project-card { display: flex; flex: 1; flex-direction: column; width: 100%; }
+.desktop-album .project-card__info { display: flex; flex: 1; flex-direction: column; }
+.desktop-album .project-card__copy { display: flex; flex: 1; flex-direction: column; justify-content: space-between; }
+.desktop-album .project-card__title { display: block; min-height: 0; max-height: none; font-size: 14px; line-height: 20px; }
+.desktop-album .project-card__detail { width: 100%; }
+.album-desktop .acp-resource-results { margin-bottom: 20px; }
+.acp-resource-results > h2 { margin: 0 0 8px; font-size: 13px; font-weight: 650; }
+.album-desktop .acp-resource-results .scoped-search-resources {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 288px), 1fr));
+}
+.album-desktop .acp-resource-results button { min-height: 44px; align-items: flex-start; padding: 10px 12px; }
+.album-desktop .acp-resource-results button > svg { margin-top: 2px; }
+.album-desktop .acp-resource-results button > svg:last-child { align-self: center; margin-top: 0; }
+.album-desktop .acp-resource-results .acp-resource-copy {
+  display: grid;
+  gap: 4px;
+  white-space: normal;
+  overflow: visible;
+  overflow-wrap: anywhere;
+  line-height: 1.45;
+}
+.acp-resource-copy > strong { font-size: 14px; font-weight: 650; }
+.acp-resource-copy > small { font-size: 12px; color: var(--app-muted, #525a57); }
+:is(.album-desktop .acp-resource-results button, .acp-location-trail button):focus-visible {
+  outline: 2px solid var(--lg-text, #111);
+  outline-offset: -2px;
+}
 .desktop-load-state { min-height: 45vh; display: flex; flex-direction: column; justify-content: center; align-items: center; gap: 16px; }
 .desktop-save-error { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; padding: 12px; background: #ffe5e5; color: #8a1919; border-radius: 8px; }
 .desktop-save-status { display: block; height: 16px; text-align: right; font-size: 11px; }
+.desktop-save-status:empty { display: none; }
 .desktop-load-more { grid-column: 1 / -1; display: flex; justify-content: center; padding: 18px; }
 .desktop-directory-trigger { display: none; }
 @media (max-width: 820px) { .desktop-directory-trigger { display: grid; } .album-desktop .acp-page-heading h1 { font-size: 22px; } }
 @media (max-width: 760px) { .album-desktop .acp-heading-actions > .desktop-directory-trigger { display: grid; } }
+@media (max-width: 760px) {
+  .album-desktop .acp-page-heading > .acp-folder-heading-copy { flex-basis: 100%; }
+  .album-desktop .acp-heading-actions > .acp-icon { width: 44px; height: 44px; flex-basis: 44px; }
+  .album-desktop .acp-time-sort .mamage-glass-select-trigger { min-height: 44px; }
+  .desktop-album .project-card__title { padding-bottom: 2px; font-size: 13px; line-height: 19px; }
+}
 .album-desktop.has-collection-toolbar { padding-bottom: 170px; }
 .album-desktop.acp-page.acp-column-mode.has-collection-toolbar { padding-bottom: 90px; }
 .album-desktop.acp-page.acp-column-mode.has-collection-toolbar.is-selecting-entries { padding-bottom: 190px; }

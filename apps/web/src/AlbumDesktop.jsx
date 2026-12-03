@@ -1,6 +1,7 @@
 import { FolderOrderModal, PinsModal } from './folders/AlbumOrderDialogs';
 import { workspaceHeaders } from './utils/workspaceHeaders.mjs';
 import FolderSearchForm from './folders/FolderSearchForm';
+import FolderBreadcrumb from './folders/FolderBreadcrumb';
 import useProjectImportStatuses from './useProjectImportStatuses';
 import GroupSymbol from './folders/GroupSymbol';
 import { eventDateKey } from './utils/projectCalendar';
@@ -169,6 +170,17 @@ function AlbumCard({ album, groups, onOpen, onOrganize, onShare, onDelete, pinne
         onDelete && { Icon: IconTrash, label: '删除相册', className: 'album-menu-delete', select: () => onDelete(album) },
       ]} />}
   </div>;
+}
+
+function ResourceResult({ Icon, kind, name, location, onOpen }) {
+  const id = React.useId();
+  return <button type="button" aria-labelledby={id} aria-describedby={`${id}-location`} onClick={onOpen}><Icon aria-hidden="true" />
+    <span className="acp-resource-copy">
+      <strong id={id}>{name}</strong>
+      <small id={`${id}-location`}>{kind} · {location}</small>
+    </span>
+    <IconChevronRight aria-hidden="true" />
+  </button>;
 }
 
 function DesktopContent({ initial, userId, workspaceName, organizationName, onOpen, onShare, sharingOpen, onOpenSharedFolder, onReload, sort, projectPreviews, folderStyle, footer, onSearchScopeChange, searchRequest, mobileHeaderSearch }) {
@@ -892,12 +904,26 @@ function DesktopContent({ initial, userId, workspaceName, organizationName, onOp
   const searchFolders = query ? groups.filter((group) => group.name.toLowerCase().includes(searchText) && (
   !currentGroup || group.id !== currentGroup.id && folderPath(group, groups).some((parent) => parent.id === currentGroup.id))) : [];
   const searchAlbums = query && currentGroup ? treeAlbums(currentGroup, filtered, groups) : filtered;
+  const resourcePath = path => {
+    const scopeIndex = currentGroup ? path.findIndex(group => group.id === currentGroup.id) : -1;
+    if (scopeIndex >= 0) return path.slice(scopeIndex + 1).map(group => group.name).join(' / ') || '本层';
+    return ['小组空间', ...path.map(group => group.name)].join(' / ');
+  };
   const photoResults = query ? <ScopedPhotoSearch key={`${selected}-${query}-${searchRun}`} query={query}
   folder={currentGroup} scopeName={workspaceName} unitId={initial.scope?.unitId} onOpen={setOpened}>
-    {(searchFolders.length > 0 || searchAlbums.length > 0) && <div className="scoped-search-resources" aria-label="同名相册与文件夹">
-      {searchFolders.map((group) => <button type="button" key={group.id} onClick={() => selectGroup(group.id)}><IconGridView /><span>{group.name}</span><IconChevronRight /></button>)}
-      {searchAlbums.map((album) => <button type="button" key={album.id} onClick={() => setOpened(album)}><IconSimilarStack /><span>{album.name}</span><IconChevronRight /></button>)}
-    </div>}
+    {(searchFolders.length > 0 || searchAlbums.length > 0) && <section className="acp-resource-results" aria-label="匹配的相册与文件夹">
+      <h2>相册与文件夹</h2>
+      <div className="scoped-search-resources">
+        {searchFolders.map(group => <ResourceResult key={`folder:${group.id}`} Icon={IconGridView} kind="文件夹" name={group.name}
+          location={resourcePath(folderPath(group, groups).slice(0, -1))} onOpen={() => selectGroup(group.id)} />)}
+        {searchAlbums.map(album => {
+          const paths = album.groups.map(id => folderPath(folderById(id, groups), groups));
+          const locations = currentGroup ? paths.filter(path => path.some(group => group.id === currentGroup.id)) : paths;
+          return <ResourceResult key={`album:${album.id}`} Icon={IconSimilarStack} kind="相册" name={album.name}
+            location={locations.length ? locations.map(resourcePath).join('；') : '小组空间'} onOpen={() => setOpened(album)} />;
+        })}
+      </div>
+    </section>}
   </ScopedPhotoSearch> : null;
   const [shareTab, setShareTab] = React.useState('received');
   const [sentShares, refreshSent] = useShareRecords(sharedView && !sharingOpen ? sentRecords : null,
@@ -920,7 +946,10 @@ function DesktopContent({ initial, userId, workspaceName, organizationName, onOp
     <div className="acp-workspace">
       {!columnBrowsing && <aside className="acp-sidebar"><div className="acp-sidebar-directory">{directory}</div></aside>}
       <main className="acp-main" ref={mainRef} id="desktop" data-desktop-section="desktop">
-        {!columnBrowsing && <><div className="acp-page-heading"><div><div className="acp-breadcrumb">{workspaceName} <span>/</span> {currentGroup ? <button onClick={() => selectGroup('all')}>相册</button> : '素材库'}</div>
+        {!columnBrowsing && <>
+          {currentGroup && <FolderBreadcrumb path={currentPath} onSelect={selectGroup} getDropProps={getGroupDropProps}
+            className="acp-folder-breadcrumb acp-library-path" />}
+          <div className="acp-page-heading"><div className="acp-folder-heading-copy">{!currentGroup && <div className="acp-breadcrumb">{workspaceName} <span>/</span> 素材库</div>}
           <h1>{sharedView && !query ? '共享' : currentGroup?.name || (query ? '搜索结果' : view === 'unfiled' ? '未归类' : '小组空间')}<span>{sharedView && !query ?
                   (shareCount == null ? '' : shareCount + ' 项') :
                   currentGroup ? `${directFolderAlbums(currentGroup, albums).length} 个相册` : `${albums.length} 个相册`}</span></h1></div>
@@ -1032,7 +1061,6 @@ function DesktopContent({ initial, userId, workspaceName, organizationName, onOp
             </section>
 
           </> : currentGroup ? <>
-            <nav className="acp-folder-breadcrumb" aria-label="当前位置"><button onClick={() => selectGroup('all')} {...getGroupDropProps(null)}>小组空间</button>{currentPath.map((group) => <React.Fragment key={group.id}><IconChevronRight /><button onClick={() => selectGroup(group.id)} {...getGroupDropProps(group)}>{group.name}</button></React.Fragment>)}</nav>
             {childGroups.length + locatedSharedFolders.length > 0 && <section className="acp-collections-section acp-subfolders" aria-label="子文件夹">
               <div className="acp-section-heading"><h2>子文件夹 <small>{childGroups.length + locatedSharedFolders.length}</small></h2>
                 {canDeleteFolders && childGroups.length > 0 && <button className="acp-icon" title="调整子文件夹顺序" onClick={() => setOrderModal('collections')}><IconSliders /></button>}

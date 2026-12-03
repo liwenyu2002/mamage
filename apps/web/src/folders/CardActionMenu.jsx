@@ -3,6 +3,19 @@ import { createPortal } from 'react-dom';
 import PopupMenu from '../ui/PopupMenu';
 import { IconMoreStroked } from '../ui/icons';
 
+export function positionCardMenu(menu, anchor, point) {
+  const scale = Number.parseFloat(getComputedStyle(document.documentElement).zoom) || 1;
+  menu.style.maxHeight = '';
+  const height = menu.offsetHeight * scale;
+  const width = menu.offsetWidth * scale;
+  const below = point?.y ?? anchor.bottom + 6;
+  const above = point?.y ?? anchor.top - 6;
+  const top = Math.max(8, below + height <= innerHeight - 8 ? below : above - height);
+  const left = Math.max(8, Math.min(point?.x ?? anchor.right - width, innerWidth - 8 - width));
+  Object.assign(menu.style, { left: `${left / scale}px`, top: `${top / scale}px`,
+    maxHeight: `${(innerHeight - top - 8) / scale}px` });
+}
+
 export default function CardActionMenu({ name, subject, triggerClass, open, setOpen, beforeOpen, disabled, actions }) {
   const trigger = React.useRef(null);
   const popup = React.useRef(null);
@@ -14,15 +27,7 @@ export default function CardActionMenu({ name, subject, triggerClass, open, setO
     if (!open || !popup.current || !trigger.current) return;
     const button = trigger.current;
     const menu = popup.current;
-    const anchor = button.getBoundingClientRect();
-    const scale = Number.parseFloat(getComputedStyle(document.documentElement).zoom) || 1;
-    menu.style.maxHeight = '';
-    const height = menu.offsetHeight * scale;
-    const below = anchor.bottom + 6;
-    const top = Math.max(8, below + height <= innerHeight - 8 ? below : anchor.top - height - 6);
-    const left = Math.max(8, Math.min(anchor.right, innerWidth - 8) - menu.offsetWidth * scale);
-    Object.assign(menu.style, { left: `${left / scale}px`, top: `${top / scale}px`,
-      maxHeight: `${(innerHeight - top - 8) / scale}px` });
+    positionCardMenu(menu, button.getBoundingClientRect());
     const items = menu.querySelectorAll('button:enabled');
     items[focusLast.current ? items.length - 1 : 0]?.focus({ preventScroll: true });
     if (focusLast.current) menu.scrollTop = menu.scrollHeight;

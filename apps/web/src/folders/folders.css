@@ -37,6 +37,42 @@
 .acp-folder-breadcrumb > button:hover { text-decoration: underline; text-underline-offset: 3px; }
 .acp-folder-breadcrumb > span { font-weight: 600; }
 .acp-folder-breadcrumb > svg { width: 11px; height: 11px; opacity: .4; }
+.acp-location-trail > ol {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 1px 4px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.acp-location-trail li { display: flex; align-items: center; min-width: 0; max-width: 100%; gap: 4px; }
+.acp-location-trail li > svg { flex: 0 0 10px; width: 10px; height: 10px; opacity: .55; }
+.acp-location-trail li > :is(button, span) {
+  min-width: 0;
+  padding: 4px 5px;
+  border: 0;
+  border-radius: 5px;
+  background: none;
+  color: var(--app-muted, #454e55);
+  font-size: 12px;
+  line-height: 1.45;
+  text-align: start;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.acp-location-trail li > button { min-height: 28px; }
+.acp-location-trail li > button:hover { background: var(--app-hover, #121e2710); text-decoration: underline; text-underline-offset: 3px; }
+.acp-location-trail li > .acp-path-current { color: var(--lg-text, #111); font-weight: 650; }
+.acp-library-path.acp-folder-breadcrumb { display: block; margin-bottom: 8px; overflow: visible; }
+.album-desktop .acp-folder-albums:first-child { margin-top: 16px; }
+@media (max-width: 760px) {
+  .acp-location-trail > ol { gap: 0 2px; }
+  .acp-location-trail li { gap: 2px; }
+  .acp-location-trail li > :is(button, span) { padding-inline: 3px; }
+  .acp-location-trail li > button { min-height: 32px; }
+}
 .acp-page .acp-folder-create { display: flex; align-items: center; justify-content: center; gap: 7px; flex: 0 0 auto; align-self: flex-end; min-height: 38px; padding: 8px 12px; border: 1px solid var(--liquid-glass-border); border-radius: var(--lg-radius-sm); background: var(--liquid-glass-material-readable); box-shadow: var(--liquid-glass-edge), 0 2px 6px #00000004; color: #111; font-size: 12px; font-weight: 600; transition: transform .16s cubic-bezier(.2,.8,.2,1); }
 .acp-folder-create > svg { width: 15px; height: 15px; }
 .acp-folder-create:hover { transform: translateY(-1px); }
