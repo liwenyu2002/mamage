@@ -202,3 +202,9 @@ Lightroom Classic 可按画面相似程度或时间组织组照，并用一张�
 ### 选中的素材要在预览和列表里都能认出来
 
 Adobe Bridge 的缩略图视图能同时显示文件、评分和标签，编辑也能在全屏审阅时标记素材。digiKam 可以按评分、选片标记或颜色筛选。对校园活动报道来说，编辑选定一段采访录像后，回到相册仍应能认出这段素材。MaMage 已有“推荐”标签和独立的 AI 照片分级，本轮沿用这两个概念，让录像也能显示已有的推荐标签。[Bridge 内容面板](https://helpx.adobe.com/bridge/desktop/workspaces-and-panels/adjust-content-panel-display.html) · [Bridge 全屏审阅](https://helpx.adobe.com/bridge/desktop/organize-and-find-files/preview-images-and-edit-capture-time.html) · [digiKam 标签视图](https://docs.digikam.org/en/left_sidebar/labels_view.html)
+
+### 同一张脸得到多次确认时怎样计分
+
+Barz 和 Denzler 在 CIFAR 图像分类评测中检查了训练集与测试集中的近重复图，并在替换重复测试图后重新测量模型表现。MaMage 的相册复制会产生相似的评测问题。现有回测按来源关联、文件地址和相同人脸特征把同源照片留在同一侧。NIST 的一对多评测另外区分自动认人和人工审阅候选，后者还需要检验候选都不对时的处理。校园编辑同样需要保留待核对状态。[图像分类数据集的重复图研究](https://www.mdpi.com/2313-433X/6/6/41) · [NIST 一对多识别评测](https://pages.nist.gov/frvt/html/frvt1N.html)
+
+我们另查了参考库内部的重复权重。目标组织有 792 条可用参考记录，按人物、模型和完全相同的归一化特征去重后有 783 条。9 条重复涉及 2 人。候选版让每种特征参与一次打分，重复记录中优先使用明确的人工确认。原始编辑记录均可追溯。按整册和同源照片留出两种办法回测，162 条人工明确标注的汇总结果与原规则相同。此次能够消除重复确认造成的分数偏移，尚无识别准确率提升的实测证据。

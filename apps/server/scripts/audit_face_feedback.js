@@ -1,9 +1,8 @@
 // Read-only evaluation of the reviewed reference layer. Never export names or vectors.
 require('dotenv').config({ path: require('path').resolve(__dirname, '..', '.env') });
-const { createHash } = require('node:crypto');
 const { parseArgs } = require('node:util');
 const { pool } = require('../db');
-const { buildFeedbackReferences, prepareReferenceScores, scorePreparedReferences, normalize, pairKey } = require('../lib/face_feedback');
+const { buildFeedbackReferences, prepareReferenceScores, scorePreparedReferences, normalize, pairKey, embeddingKey } = require('../lib/face_feedback');
 const { verifiedReferenceRows, referenceHistory } = require('../lib/face_review_history');
 const { isReviewedFeedback } = require('../lib/face_result_policy');
 const { classifyIdentityMatch, matchMargin } = require('../lib/face_matching');
@@ -21,11 +20,7 @@ function photoFamilies(samples) {
   for (const sample of samples) {
     const photo = root('photo:' + sample.photo_id);
     const keys = [];
-    if (sample.vec) {
-      const bytes = Float64Array.from(sample.vec);
-      const digest = createHash('sha256').update(Buffer.from(bytes.buffer)).digest('hex');
-      keys.push(JSON.stringify([sample.model_name, sample.model_version ?? null, digest]));
-    }
+    if (sample.vec) keys.push(embeddingKey(sample, sample.vec));
     if (sample.asset_key) keys.push('asset:' + sample.asset_key);
     if (sample.source_photo_id) keys.push('photo:' + sample.source_photo_id);
     for (const key of keys) {

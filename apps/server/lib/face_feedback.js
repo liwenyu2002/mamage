@@ -1,3 +1,4 @@
+const { createHash } = require('node:crypto');
 const { resolveReferenceRows } = require('./face_review_history');
 const REFERENCE_LIMIT = 16;
 const SEPARATION_MARGIN = 0.06;
@@ -26,14 +27,26 @@ function pairKey(a, b) {
   return [Number(a), Number(b)].sort((x, y) => x - y).join(':');
 }
 
-// Keep explicit corrections first, then choose different appearances instead of recent duplicates.
+function embeddingKey(row, vector) {
+  const bytes = Float64Array.from(vector);
+  const digest = createHash('sha256').update(Buffer.from(bytes.buffer)).digest('hex');
+  return JSON.stringify([row.model_name ?? null, row.model_version ?? null, digest]);
+}
+
+// Reconfirming the same crop in another album must not reweight the person's reference profile.
 function selectReferences(rows, limit = REFERENCE_LIMIT) {
-  const remaining = (rows || []).map((row) => ({
-    ...row, vec: normalize(row.normalized_embedding),
-  })).filter((row) => row.vec);
+  const unique = new Map();
+  const priority = row => row.sample_kind === 'explicit' ? 2 : row.sample_kind === 'group' ? 1 : 0;
+  for (const row of rows || []) {
+    const vec = normalize(row.normalized_embedding);
+    if (!vec) continue;
+    const key = embeddingKey(row, vec);
+    const previous = unique.get(key);
+    if (!previous || priority(row) > priority(previous)) unique.set(key, { ...row, vec });
+  }
+  const remaining = [...unique.values()];
   const selected = [];
   const maxSimilarities = new Map();
-  const priority = (row) => row.sample_kind === 'explicit' ? 2 : row.sample_kind === 'group' ? 1 : 0;
   while (remaining.length && selected.length < limit) {
     const last = selected.at(-1);
     let bestIndex = 0, bestPriority = -1, bestDistance = -Infinity;
@@ -227,7 +240,7 @@ function attachFeedbackReferences(profiles, references) {
 }
 
 module.exports = { buildFeedbackReferences, parseStoredJson,
-  normalize, cosine, pairKey, selectReferences, prepareReferenceScores, scorePreparedReferences, referenceScore, isSeparatedAmbiguity,
+  normalize, cosine, pairKey, embeddingKey, selectReferences, prepareReferenceScores, scorePreparedReferences, referenceScore, isSeparatedAmbiguity,
   hasProtectedFaces, recordIdentityFeedback, recordSeparation, remapMergedFeedback,
   loadFeedbackMemory, attachFeedbackReferences,
 };

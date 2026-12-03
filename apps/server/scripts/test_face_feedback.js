@@ -7,7 +7,7 @@ async function main() {
   assert.strictEqual(normalize([0, 0]), null);
   const old = { face_id: 1, sample_kind: 'explicit', normalized_embedding: [1, 0] };
   const recent = Array.from({ length: 300 }, (_, index) => ({
-    face_id: index + 2, sample_kind: 'group', normalized_embedding: [0, 1],
+    face_id: index + 2, sample_kind: 'group', normalized_embedding: [index / 10000, 1],
   }));
   const references = selectReferences([...recent, old]);
   assert.strictEqual(references.length, 16);
@@ -16,6 +16,13 @@ async function main() {
   assert.strictEqual(referenceScore([1, 0], selectReferences([old])), 1);
   assert.strictEqual(referenceScore([0, 1], references), 0, 'unreviewed group suggestions must not overrule an explicit reference');
   assert.strictEqual(referenceScore([1, 0, 0], selectReferences([old])), -1, 'incompatible embeddings are ignored');
+  const sideView = { ...old, face_id: 2, normalized_embedding: [0, 1] };
+  const sameView = Array.from({length:14}, (_, i) => ({ ...old, face_id:i+3 }));
+  const scoreWithCopies = referenceScore([1, 0], selectReferences([old, sideView, ...sameView]));
+  assert.equal(scoreWithCopies, referenceScore([1, 0], selectReferences([old, sideView])),
+    'confirming exact copies must not give one view more weight than another');
+  const duplicateKinds = selectReferences([{...old, sample_kind:'group'}, {...old, face_id:7}]);
+  assert.deepEqual(duplicateKinds.map(row => row.face_id), [7], 'keep the strongest review of an identical vector');
   const profiles = [];
   attachFeedbackReferences(profiles, new Map([[7, selectReferences([old])]]));
   assert.strictEqual(profiles[0].personId, 7, 'feedback can keep an old person eligible without recent automatic references');
