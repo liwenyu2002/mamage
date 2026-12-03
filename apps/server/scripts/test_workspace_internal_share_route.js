@@ -443,6 +443,16 @@ async function main() {
     assert.deepEqual(waiting.search.analysisProgress, {visiblePhotos:2, pendingPhotos:1},
       'an authorized shared album counts its own visible images');
     assert.equal((await searchAlbum('missing-file.jpg')).search.analysisProgress, undefined);
+    const pendingImage = '/uploads/units/' + ids.sourceUnit + '/later.jpg';
+    for (const [original, playback] of [[pendingImage + '.MOV?version=1', null], [pendingImage, '/playback/legacy-clip']]) {
+      await pool.query('UPDATE photos SET url = ?, playback_url = ? WHERE id = ?', [original, playback, ids.laterPhoto]);
+      assert.equal((await searchAlbum('学术报告横幅')).search.analysisProgress, undefined,
+        'An unmarked video has its own analysis and must not keep photo indexing pending');
+    }
+    await pool.query('UPDATE photos SET url = ?, playback_url = ? WHERE id = ?', [pendingImage, '/playback/poster.JPG?version=2', ids.laterPhoto]);
+    assert.deepEqual((await searchAlbum('学术报告横幅')).search.analysisProgress, {visiblePhotos:2, pendingPhotos:1},
+      'A legacy still-image preview remains a photo');
+    await pool.query('UPDATE photos SET playback_url = NULL WHERE id = ?', [ids.laterPhoto]);
     const firstPage = await fetch(`${base}/${ids.liveShare}?limit=1`, { headers: faceHeaders });
     assert.equal(firstPage.status, 200);
     const firstPageData = await firstPage.json();

@@ -1,3 +1,4 @@
+const { mediaTypeWhere } = require('./queries/photos');
 const { pool } = require('../db');
 const { albumActivityYear, canReadFolder, validProjectIds, json } = require('./album_desktop');
 const { WorkspaceAccessError, projectListScope, requireProjectAccess, resolveWorkspace } = require('./workspace_access');
@@ -69,7 +70,7 @@ async function readAlbumAnalysisProgress(req, projectId, db = pool) {
   const [[row]] = await db.query(`SELECT COUNT(*) AS visiblePhotos,
       COUNT(CASE WHEN p.ai_status IN ('running', 'pending') THEN 1 END) AS pendingPhotos
     FROM photos p WHERE p.project_id = ? AND p.organization_id = ?
-      AND LOWER(COALESCE(p.type, '')) <> 'video'${owner.sql}`,
+      AND ${mediaTypeWhere('image')}${owner.sql}`,
     [projectId, workspace.orgId, ...owner.params]);
   return Number(row.pendingPhotos) ? { visiblePhotos: Number(row.visiblePhotos), pendingPhotos: Number(row.pendingPhotos) } : null;
 }
