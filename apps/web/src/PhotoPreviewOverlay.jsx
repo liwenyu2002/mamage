@@ -2,7 +2,7 @@ import React from 'react';
 import { seekToTranscriptEvidence } from './utils/videoTime';
 import { SearchMatchEvidence } from './SearchFeedback';
 import { createPortal } from 'react-dom';
-import { ViewerInfoButton, ViewerOriginalButton } from './ui/ViewerControls';
+import { ViewerInfoButton, ViewerInfoHeading, ViewerOriginalButton } from './ui/ViewerControls';
 import { IconClose } from './ui/icons';
 import { readPhotoTags } from './utils/photoTags';
 import PhotoDescription from './PhotoDescription';
@@ -73,9 +73,8 @@ function PhotoPreviewOverlay({ visible, src, originalSrc, videoSrc, mediaType, t
         <div className="viewer-dock" onClick={event => event.stopPropagation()}>
           <GlassReveal open={detailsVisible} className="viewer-panel-slot">
           <aside className="viewer-details-panel glass-reveal-surface" id="photo-preview-details" aria-label="媒体信息">
-            <div className="viewer-sidebar-head"><div><span>{mediaLabel}信息</span><strong>{originalFilename || title || '未命名'}</strong></div>
-              <button type="button" title="关闭信息" aria-label="关闭信息" onClick={() => setDetailsVisible(false)}><IconClose /></button>
-            </div>
+            <ViewerInfoHeading key={metadata?.id || src || title} mediaLabel={mediaLabel} filename={originalFilename || title}
+              open={detailsVisible} onClose={() => setDetailsVisible(false)} />
             {children}
             <div className="viewer-info-card">
               {showEvidence && <SearchMatchEvidence evidence={metadata?.matchEvidence} />}

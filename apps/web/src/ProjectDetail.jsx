@@ -15,7 +15,7 @@ import StagedMediaPreview from './StagedMediaPreview';
 import useUploadStaging, { acceptedUploadFiles, groupStagedFiles, stagedFilesBySection, uploadFileGroups, MOBILE_MEDIA_ACCEPT, DESKTOP_MEDIA_ACCEPT } from './useUploadStaging';
 import { mergeAlbumPhotoMetadata } from './utils/albumPhotoMetadata';
 import { getPhotoRecordId, getMediaKind as getMediaTypeFromItem, isImageUrl, mediaDownloadName, videoFileSource } from './utils/photoMedia';
-import { ViewerInfoButton, ViewerOriginalButton } from './ui/ViewerControls';
+import { ViewerInfoButton, ViewerInfoHeading, ViewerOriginalButton } from './ui/ViewerControls';
 import { createPhotoFaceRead } from './services/photoFaceRead';
 import useAlbumSelection from './useAlbumSelection';
 import PhotoMetadataEditor, { usePhotoMetadataEditor } from './PhotoMetadataEditor';
@@ -4968,10 +4968,9 @@ function ProjectDetailInner({
               <div className="viewer-dock" onClick={(e) => e.stopPropagation()}>
                 <GlassReveal open={viewerDetailsVisible && !viewerToneVisible} className="viewer-panel-slot">
                 <aside className="viewer-details-panel glass-reveal-surface" id="viewer-details-panel" aria-label="媒体信息">
-                  <div className="viewer-sidebar-head">
-                    <div><span>{currentViewerIsVideo ? '视频信息' : '照片信息'}</span><strong>{photoMetas?.[viewerIndex]?.originalFilename || photoMetas?.[viewerIndex]?.title || '未命名'}</strong></div>
-                    <button type="button" aria-label="关闭信息" title="关闭信息" onClick={() => setViewerDetailsVisible(false)}><IconClose /></button>
-                  </div>
+                  <ViewerInfoHeading key={currentViewerPhotoId || viewerIndex}
+                    mediaLabel={currentViewerIsVideo ? '视频' : '照片'} filename={currentViewerMeta?.originalFilename || currentViewerMeta?.title}
+                    open={viewerDetailsVisible && !viewerToneVisible} onClose={() => setViewerDetailsVisible(false)} />
                 {photoMetas && photoMetas[viewerIndex] ? (() => {
                       const meta = currentViewerMeta;
                       const state = getPhotoSemanticState(meta);

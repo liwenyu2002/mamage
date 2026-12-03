@@ -157,7 +157,11 @@ const overlap = (a, b) => Math.max(0, Math.min(a.x + a.w, b.x + b.w) - Math.max(
         const toggle = page.getByRole('button', { name: '显示信息', exact: true });
         if (await toggle.count()) await toggle.click();
         assert.equal(await page.locator('.viewer-sidebar-head strong').innerText(), photos.find(photo => photo.id === (kind === 'video' ? 12 : kind === 'portrait' ? 13 : 11)).originalFilename);
-        assert.ok(await page.locator('.viewer-sidebar-head strong').evaluate(el => el.scrollWidth <= el.clientWidth + 1 && el.scrollHeight <= el.clientHeight + 1), 'Long original filenames wrap instead of being hidden or overflowing');
+        const fullName = page.getByRole('button', { name: '查看全名' });
+        if (await fullName.isVisible()) await fullName.click();
+        assert.ok(await page.locator('.viewer-sidebar-head strong').evaluate(el => el.scrollWidth <= el.clientWidth + 1), 'The full filename is readable when expanded');
+        const collapseName = page.getByRole('button', { name: '收起全名' });
+        if (await collapseName.isVisible()) await collapseName.click();
         assert.equal(await page.locator('.viewer-file-info').count(), 0, 'Do not duplicate the filename below the information heading');
         const measure = async (displayedMedia = media) => {
           // Read all rectangles in the same frame: separate awaits can compare
