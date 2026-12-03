@@ -84,6 +84,7 @@ import { PHOTO_DRAG_TYPE, hasDragType, isExternalFileDrag, readDraggedPhotos, wr
 import FindMeModal from './FindMeModal';
 import { faceSplitSelection } from './utils/faceSplitSelection';
 import FaceThumbnail, { FaceSplitGroups, SplitFaceButton } from './FaceThumbnail';
+import useFocusAfterRender from './ui/useFocusAfterRender';
 import { thumbnailRegion } from '../../server/lib/editor_shared/faceAvatarRegion.mjs';
 import FacePersonMerge, { FaceLabelChoice } from './FacePersonMerge';
 import UploadProgressSummary, { UploadReviewNotice } from './UploadProgressSummary';
@@ -654,10 +655,13 @@ function ProjectDetailInner({
   const splitSelection = React.useMemo(() => faceSplitSelection(faceSplitPreview, faceSplitMoveIds, faceSplitSeedIds),
     [faceSplitPreview, faceSplitMoveIds, faceSplitSeedIds]);
   const [faceSplitNewName, setFaceSplitNewName] = React.useState('');
-  const [faceSplitSubmitting, setFaceSplitSubmitting] = React.useState(false);
+  const [faceSplitSubmitting, setFaceSplitSubmitting] = React.useState(null);
   const [faceSplitConfirming, setFaceSplitConfirming] = React.useState(false);
   const faceSplitSubmittingRef = React.useRef(false);
   const faceSplitConfirmRef = React.useRef(null);
+  const faceSplitResumeRef = React.useRef(null);
+  const faceSplitGridRef = React.useRef(null);
+  const focusAfterSplitRead = useFocusAfterRender();
   const [faceSplitError, setFaceSplitError] = React.useState('');
   React.useEffect(() => {
     if (faceSplitConfirming) {
@@ -2585,6 +2589,7 @@ function ProjectDetailInner({
   const resetFaceSplitState = React.useCallback(() => {
     faceSplitRequestRef.current?.abort();
     faceSplitRequestRef.current = null;
+    faceSplitResumeRef.current = null;
     setFaceSplitMode(null);
     setFaceSplitFaces([]);
     setFaceSplitTotal(0);
@@ -2597,7 +2602,7 @@ function ProjectDetailInner({
     setFaceSplitPreview(null);
     setFaceSplitMoveIds(new Set());
     setFaceSplitNewName('');
-    setFaceSplitSubmitting(false);
+    setFaceSplitSubmitting(null);
     setFaceSplitConfirming(false);
     setFaceSplitError('');
   }, []);
@@ -2700,14 +2705,27 @@ function ProjectDetailInner({
   }, [facePersonData]);
 
   // ---- 系统认错人了？拆分流程 ----
-  const readSplitPage = React.useCallback(async (page, controller) => {
+  const readSplitPage = React.useCallback(async (page, controller, resume) => {
     const loading = page === 1 ? setFaceSplitLoading : setFaceSplitLoadingMore;
     loading(true);
     setFaceSplitError('');
     try {
-      const data = await getPersonFaces({ personId: facePersonData.personId, page, pageSize: 48, signal:controller.signal });
-      if (controller.signal.aborted) return;
-      const rows = Array.isArray(data?.faces) ? data.faces : [];
+      let data;
+      let nextPage = page;
+      const refreshed = new Map();
+      do {
+        data = await getPersonFaces({ personId: facePersonData.personId, page: nextPage, pageSize: 48, signal: controller.signal });
+        if (controller.signal.aborted) return;
+        for (const face of Array.isArray(data?.faces) ? data.faces : []) refreshed.set(String(face.faceId), face);
+        nextPage++;
+      // 拆出后分页偏移会变化，重新读取已展开的页，必要时多读到下一张。
+      } while (data?.hasMore && resume && (nextPage <= resume.throughPage || refreshed.size <= resume.index));
+      const rows = Array.from(refreshed.values());
+      if (resume) {
+        faceSplitResumeRef.current = null;
+        const next = refreshed.get(String(resume.faceId)) || rows[Math.min(resume.index, rows.length - 1)];
+        if (next) focusAfterSplitRead(() => faceSplitGridRef.current?.querySelector(`[data-split-face="${CSS.escape(String(next.faceId))}"]`));
+      }
       setFaceSplitFaces(previous => {
         if (page === 1) return rows;
         const seen = new Set(previous.map(face => String(face.faceId)));
@@ -2715,21 +2733,25 @@ function ProjectDetailInner({
       });
       setFaceSplitTotal(Number(data?.total) || rows.length);
       setFaceSplitHasMore(Boolean(data?.hasMore));
-      setFaceSplitNextPage(page + 1);
+      setFaceSplitNextPage(nextPage);
     } catch (err) {
-      if (!controller.signal.aborted) setFaceSplitError(err?.userMessage || '人脸读取失败，请重试');
+      if (!controller.signal.aborted) {
+        if (resume) focusAfterSplitRead(() => faceSplitGridRef.current?.querySelector('button'));
+        setFaceSplitError(err?.userMessage || '人脸读取失败，请重试');
+      }
     } finally {
       if (!controller.signal.aborted) loading(false);
     }
-  }, [facePersonData?.personId]);
+  }, [facePersonData?.personId, focusAfterSplitRead]);
 
-  const startFaceSplit = React.useCallback(() => {
+  const startFaceSplit = React.useCallback((resume) => {
     if (!facePersonData?.personId) return;
     resetFaceSplitState();
     const controller = new AbortController();
     faceSplitRequestRef.current = controller;
+    faceSplitResumeRef.current = resume;
     setFaceSplitMode('select');
-    void readSplitPage(1, controller);
+    void readSplitPage(1, controller, resume);
   }, [facePersonData?.personId, readSplitPage, resetFaceSplitState]);
 
   const loadMoreFaceSplitFaces = () => {
@@ -2790,7 +2812,7 @@ function ProjectDetailInner({
     });
   }, []);
 
-  const confirmFaceSplit = React.useCallback(async () => {
+  const confirmFaceSplit = React.useCallback(async (continueReview = false) => {
     if (faceSplitSubmittingRef.current || !facePersonData?.personId || !splitSelection?.moveList.length) return;
     if (splitSelection.moveList.length >= splitSelection.visibleTotal) {
       setFaceSplitError('至少保留一张脸给原人物');
@@ -2803,8 +2825,9 @@ function ProjectDetailInner({
     }
 
     const profileRequest = facePersonRequestRef.current;
+    const splitRequest = faceSplitRequestRef.current;
     faceSplitSubmittingRef.current = true;
-    setFaceSplitSubmitting(true);
+    setFaceSplitSubmitting(continueReview ? 'continue' : 'save');
     setFaceSplitError('');
     try {
       const res = await splitPerson({
@@ -2817,19 +2840,29 @@ function ProjectDetailInner({
       // 受影响照片的人脸缓存作废，查看器里的人脸框标签会重新拉取
       const movedPhotoIds = new Set(splitSelection.moveList.map(face => String(face.photoId || '')).filter(Boolean));
       invalidateViewerFaces(movedPhotoIds);
-      resetFaceSplitState();
       if (profileRequest && facePersonRequestRef.current === profileRequest) {
-        void openFacePersonModal({ personId: facePersonData.personId }, res?.original);
+        void openFacePersonModal({ personId: facePersonData.personId, personName: facePersonData.personName }, res?.original);
+        if (continueReview) {
+          const moved = new Set(splitSelection.assignments.moveFaceIds);
+          const lastSeed = Array.from(faceSplitSeedIds).at(-1);
+          const anchor = faceSplitFaces.findIndex(face => String(face.faceId) === lastSeed) + 1;
+          const next = faceSplitFaces.slice(anchor).find(face => !moved.has(String(face.faceId)));
+          const index = faceSplitFaces.slice(0, anchor).filter(face => !moved.has(String(face.faceId))).length;
+          startFaceSplit({ faceId: next?.faceId, index, throughPage: faceSplitNextPage - 1 });
+          return;
+        }
       }
+      if (faceSplitRequestRef.current === splitRequest) resetFaceSplitState();
     } catch (err) {
       console.error('splitPerson failed', err);
       setFaceSplitError(err?.message || '拆分失败，请重试');
     } finally {
       faceSplitSubmittingRef.current = false;
-      setFaceSplitSubmitting(false);
+      setFaceSplitSubmitting(null);
       setFaceSplitConfirming(false);
     }
-  }, [facePersonData, splitSelection, faceSplitNewName, faceSplitConfirming, resetFaceSplitState, invalidateViewerFaces, openFacePersonModal]);
+  }, [facePersonData, splitSelection, faceSplitNewName, faceSplitConfirming, faceSplitSeedIds, faceSplitFaces,
+    faceSplitNextPage, resetFaceSplitState, startFaceSplit, invalidateViewerFaces, openFacePersonModal]);
 
   const handleFacePersonsMerged = React.useCallback((result, profileRequest) => {
     invalidateViewerFaces();
@@ -4655,7 +4688,7 @@ function ProjectDetailInner({
                 <div className="person-sheet-face-actions">
                       <Button size="small" theme="light" onClick={() => {setFacePersonNameConflict(null);setFaceMergeVisible(true);}}>合并人物</Button>
                       {facePersonData.photoTotal >= 2 ?
-                  <Button size="small" theme="light" onClick={startFaceSplit} loading={faceSplitLoading}>拆分人物</Button> :
+                  <Button size="small" theme="light" onClick={() => startFaceSplit()} loading={faceSplitLoading}>拆分人物</Button> :
                   null}
                     </div> :
                 null}
@@ -4679,11 +4712,11 @@ function ProjectDetailInner({
                   <div className="person-split-loading"><Text type="tertiary">正在整理该人物的人脸…</Text></div> :
 
                   <>
-                          <div className="person-split-grid">
+                          <div className="person-split-grid" ref={faceSplitGridRef}>
                             {faceSplitFaces.map(face => <SplitFaceButton key={face.faceId} face={face} mode="seed"
                               selected={faceSplitSeedIds.has(String(face.faceId))} onToggle={toggleFaceSplitSeed} disabled={faceSplitPreviewing} />)}
                             {!faceSplitFaces.length && (faceSplitError
-                              ? <Button size="small" onClick={startFaceSplit}>重新读取人脸</Button>
+                              ? <Button size="small" onClick={() => startFaceSplit(faceSplitResumeRef.current)}>重新读取人脸</Button>
                               : <Text type="tertiary">该人物暂无人脸数据</Text>)}
                           </div>
                           {faceSplitHasMore ?
@@ -4730,11 +4763,11 @@ function ProjectDetailInner({
                       null}
                         <FaceSplitGroups selection={splitSelection} seeds={faceSplitSeedIds}
                           personName={facePersonData.displayName || `人物#${facePersonData.personId}`}
-                          disabled={faceSplitConfirming || faceSplitSubmitting} onToggle={toggleFaceSplitMove} />
+                          disabled={faceSplitConfirming || Boolean(faceSplitSubmitting)} onToggle={toggleFaceSplitMove} />
                         <div className="person-split-name">
                           <Input
                           value={faceSplitNewName}
-                          disabled={faceSplitConfirming || faceSplitSubmitting}
+                          disabled={faceSplitConfirming || Boolean(faceSplitSubmitting)}
                           onChange={(v) => setFaceSplitNewName(v)}
                           placeholder="新人物姓名（可选，可稍后再改）"
                           maxLength={80} />
@@ -4746,10 +4779,13 @@ function ProjectDetailInner({
                             <strong>确认拆分</strong>
                             <p id="person-split-confirm-description">从「{facePersonData.displayName || `人物#${facePersonData.personId}`}」拆出 {moveList.length} 张脸到{faceSplitNewName.trim() ? `「${faceSplitNewName.trim()}」` : '新人物'}，原人物保留 {Math.max(0, visibleTotal - moveList.length)} 张。不会删除照片。</p>
                             <div className="person-split-actions-btns">
-                              <Button size="small" theme="borderless" disabled={faceSplitSubmitting}
+                              <Button size="small" theme="borderless" disabled={Boolean(faceSplitSubmitting)}
                           onClick={() => setFaceSplitConfirming(false)}>返回检查</Button>
-                              <Button size="small" theme="solid" type="danger" loading={faceSplitSubmitting}
-                          onClick={confirmFaceSplit}>确认并保存</Button>
+                              {visibleTotal - moveList.length > 1 && <Button size="small" theme="light" type="danger"
+                                disabled={faceSplitSubmitting === 'save'} loading={faceSplitSubmitting === 'continue'}
+                                onClick={() => confirmFaceSplit(true)}>保存并继续核对</Button>}
+                              <Button size="small" theme="solid" type="danger" disabled={faceSplitSubmitting === 'continue'}
+                                loading={faceSplitSubmitting === 'save'} onClick={() => confirmFaceSplit()}>确认并保存</Button>
                             </div>
                           </div> :
                       <div className="person-split-actions">
@@ -4761,8 +4797,7 @@ function ProjectDetailInner({
                             theme="solid"
                             type="danger"
                             disabled={!moveList.length}
-                            loading={faceSplitSubmitting}
-                            onClick={confirmFaceSplit}>
+                            onClick={() => confirmFaceSplit()}>
                             
                               确认拆分
                             </Button>
