@@ -44,7 +44,7 @@ function useGlassDisclosure(controlledOpen, onOpenChange, compact) {
     if (!open) return undefined;
     const outside = event => { if (!root.current?.contains(event.target)) setOpen(false); };
     const escape = event => {
-      if (event.key !== 'Escape') return;
+      if (event.key !== 'Escape' || root.current?.querySelector('[data-slot="select-trigger"][aria-expanded="true"]')) return;
       event.preventDefault(); event.stopPropagation();
       setOpen(false); trigger.current?.focus({ preventScroll: true });
     };
@@ -64,6 +64,7 @@ export function GlassAccountMenu({ label, triggerContent, compactContent, open: 
   const compact = compactContent != null;
   const { root, trigger, open, setOpen, id } = useGlassDisclosure(controlledOpen, onOpenChange, compact);
   const [headHeight, setHeadHeight] = React.useState(46);
+  const [portalContainer, setPortalContainer] = React.useState(null);
   React.useLayoutEffect(() => {
     // Reserve only the trigger's height; unfolding must not push the page down.
     const measure = () => setHeadHeight(trigger.current?.offsetHeight || 46);
@@ -75,11 +76,17 @@ export function GlassAccountMenu({ label, triggerContent, compactContent, open: 
   React.useLayoutEffect(() => { if (root.current) followGlass(root.current); }, [open, compact, root]);
   const panel = <div className="glass-unfold-body" id={id} aria-hidden={!open} inert={!open}>
     <div><div className={`mamage-user-menu-panel${compact ? ' mamage-header-glass' : ''}`} data-glass-host={compact && open ? '' : undefined} onClick={event => {
-      if (event.target.closest('button')) setOpen(false);
+      if (event.target.closest('[data-account-action]')) setOpen(false);
     }}>
       {compact && open ? <GlassLayer swell={false} tint={.9} /> : null}
-      {compact ? <div className="mamage-account-summary">{triggerContent}</div> : null}
-      {children}
+      {compact && <div className="mamage-account-summary">
+        <div>{triggerContent}</div>
+        <button type="button" aria-label="关闭账户面板" onClick={() => {
+          setOpen(false);
+          trigger.current?.focus({ preventScroll: true });
+        }}><X aria-hidden="true" /></button>
+      </div>}
+      {children(portalContainer)}
     </div></div>
   </div>;
   return <div className="mamage-user-menu" data-open={open} data-compact={compact} ref={root} style={{ '--account-head-height': `${headHeight}px` }}>
@@ -90,6 +97,7 @@ export function GlassAccountMenu({ label, triggerContent, compactContent, open: 
       {!compact ? panel : null}
     </div>
     {compact ? panel : null}
+    <div className="mamage-account-portal" ref={setPortalContainer} />
   </div>;
 }
 

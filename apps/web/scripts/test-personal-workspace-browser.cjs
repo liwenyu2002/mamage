@@ -9,7 +9,7 @@ const JSZip = require('jszip');
 const { createPersonalPreview } = require('./serve-personal-workspace.cjs');
 
 async function choose(page, label, option) {
-  await page.getByRole('button', { name: label, exact: true }).click();
+  await page.getByRole('combobox', { name: label, exact: true }).or(page.getByRole('button', { name: label, exact: true })).click();
   await page.getByRole('option', { name: option, exact: true }).click();
 }
 async function download(page, button, directory, name) {
@@ -23,7 +23,7 @@ async function download(page, button, directory, name) {
   const browser = await chromium.launch();
   try {
     for (const width of [1440, 390, 320]) {
-      const preview = await createPersonalPreview(), contexts = [];
+      const preview = await createPersonalPreview(process.env.MAMAGE_PERSONAL_DIST ? { dist: process.env.MAMAGE_PERSONAL_DIST } : {}), contexts = [];
       const errors = [], leaked = [];
       try {
         const pages = [];
@@ -42,14 +42,18 @@ async function download(page, button, directory, name) {
         await manager.getByText('没有待审批的申请', { exact: true }).waitFor();
         await student.bringToFront();
         await student.goto(preview.urls[0] + '/personal');
+        const personalTools = student.getByRole('region', { name: '个人图片工具', exact: true });
+        await personalTools.waitFor();
+        assert.equal(await personalTools.getByRole('button', { name: /进入组织图库|组织申请/ }).count(), 0);
         const chooser = student.getByRole('dialog', { name: '加入组织' });
-        await chooser.waitFor();
+        assert.equal(await chooser.count(), 0, 'Personal tools should open directly');
+        await student.getByRole('button', { name: /账户菜单/ }).click();
+        await student.getByRole('button', { name: '账户信息', exact: true }).click();
+        const account = student.getByRole('region', { name: '账户信息', exact: true });
+        await account.getByRole('button', { name: '组织申请', exact: true }).click();
         await chooser.getByRole('button', { name: '暂不加入，使用个人工具', exact: true }).click();
         await chooser.waitFor({ state: 'hidden' });
-        await student.reload();
-        await student.getByRole('heading', { name: '个人工具', exact: true }).waitFor();
-        assert.equal(await student.getByRole('dialog', { name: '加入组织' }).count(), 0, 'Declining persists without forcing another prompt');
-        await student.getByRole('button', { name: '组织申请', exact: true }).click();
+        await account.getByRole('button', { name: '组织申请', exact: true }).click();
         await choose(student, '申请加入', '学工与融媒体');
         await student.getByPlaceholder('所在班级、团队或参与的工作').fill('本地测试申请');
         await student.getByRole('button', { name: '提交申请', exact: true }).click();
@@ -70,9 +74,13 @@ async function download(page, button, directory, name) {
         assert.equal(preview.sql.prepare('SELECT role FROM organization_unit_memberships WHERE user_id=2').get().role, 'editor');
         await student.bringToFront();
         await student.locator('.mamage-account-group.has-membership-notification').waitFor();
-        await student.getByRole('button', { name: /组织申请/ }).first().click();
+        await account.getByRole('button', { name: /组织申请/ }).click();
         await student.getByText('已通过', { exact: true }).waitFor();
         await student.getByRole('button', { name: '完成', exact: true }).click();
+        await student.locator('.mamage-account-group:not(.has-membership-notification)').waitFor();
+        await student.locator('.mamage-user-chip').click();
+        await student.getByRole('combobox', { name: '切换工作空间', exact: true }).waitFor();
+        await student.keyboard.press('Escape');
 
         await root.goto(preview.urls[2] + '/account');
         await root.getByRole('region', { name: '用户与权限', exact: true }).waitFor();
@@ -81,6 +89,7 @@ async function download(page, button, directory, name) {
         await root.screenshot({ path: path.join(directory, `approvals-${width}.png`), fullPage: true });
 
         await student.bringToFront();
+        await student.goto(preview.urls[0] + '/personal');
         const red = await sharp({ create: { width: 1500, height: 1000, channels: 3, background: '#d93737' } }).png().toBuffer();
         const noise = Buffer.alloc(1200 * 1600 * 3); let seed = 7;
         for (let index = 0; index < noise.length; index++) { seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0; noise[index] = seed >>> 24; }

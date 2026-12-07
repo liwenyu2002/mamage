@@ -76,15 +76,14 @@
   .app-loading-subtitle, .mamage-footer,
   .mamage-input-prefix, .mamage-input-suffix, .mamage-dtp-placeholder,
   .mamage-dtp-icon, .mamage-dtp-week span) { color: var(--glass-muted); }
-:root[data-glass-theme='dark'] :is(.mamage-dtp-time select,
-  .mamage-workspace-control select) {
+:root[data-glass-theme='dark'] .mamage-dtp-time select {
   background: var(--glass-hover);
   color: var(--glass-ink);
   border-color: var(--glass-line);
   box-shadow: none;
 }
 :root[data-glass-theme='dark'] .mamage-nav-search-input::placeholder { color: var(--glass-muted); opacity: 1; }
-:root[data-glass-theme='dark'] :is(.mamage-select-selection, .mamage-workspace-control select) option {
+:root[data-glass-theme='dark'] .mamage-select-selection option {
   background: var(--app-surface); color: var(--lg-text);
 }
 :root[data-glass-theme='dark'] :is(.mamage-dtp-head button, .mamage-dtp-clear, .mamage-tabs-tab,
@@ -104,7 +103,7 @@
   .mamage-search-clear, .mamage-search-submit, .mamage-desktop-project-notch,
   .mamage-desktop-project-title:hover, .mamage-notch-description,
   .mamage-mobile-nav-head button) { color: var(--glass-ink); }
-:root[data-glass-theme='dark'] :is(.mamage-nav-link:hover, .mamage-user-menu-panel button:hover,
+:root[data-glass-theme='dark'] :is(.mamage-nav-link:hover,
   .mamage-search-clear:hover, .mamage-search-submit:hover, .mamage-mobile-nav-item) {
   background: var(--glass-hover);
 }
@@ -129,13 +128,13 @@
   .acp-folder-move-picker > button, .acp-folder-move-paths dt, .collection-tools-list > button,
   .project-card.project-card--visual, .project-card__title, .project-card__origin,
   .project-card__description, .project-card__cover-empty, .project-card__import,
-  .desktop-album-menu-trigger, .folder-style-menu label, .shared-album-link,
+  .desktop-album-menu-trigger, .shared-album-link,
   .shared-albums-heading, .scoped-search, .app-search-insight) { color: var(--lg-text); }
 :root[data-glass-theme='dark'] :is(.acp-directory-brand small, .acp-directory-heading h2,
   .acp-directory-links > button > small, .acp-directory-foot, .acp-personal-label,
   .acp-caption, .acp-pins-empty, .acp-shortcut-copy small, .acp-search-summary > div > span:last-child,
   .acp-preview-footer, .acp-personal-pins .acp-checks small, .acp-appearance-heading > span,
-  .folder-style-menu legend, .shared-album-origin, .shared-album-meta,
+  .shared-album-origin, .shared-album-meta,
   .shared-album-arrow, .shared-albums-heading > span, .shared-folder-context,
   .shared-albums-compact .shared-albums-heading h2) { color: var(--app-muted); }
 :root[data-glass-theme='dark'] :is(.acp-directory-team, .acp-search,
@@ -149,12 +148,12 @@
 :root[data-glass-theme='dark'] :is(.acp-icon:hover, .acp-directory-links > button:hover,
   .acp-directory .acp-directory-create:hover, .acp-directory .acp-folder-toggle:hover,
   .acp-folder-row:hover, .acp-shortcut:hover, .acp-collection-actions > button:hover,
-  .acp-collection-actions > button:focus-visible, .folder-style-menu label:hover,
+  .acp-collection-actions > button:focus-visible,
   .shared-album-link:hover, .shared-folder-row:hover, .collection-tools-list > button:hover:not(:disabled)) {
   background: var(--app-hover);
 }
 :root[data-glass-theme='dark'] :is(.acp-directory-links > button.is-selected,
-  .acp-folder-row.is-selected, .folder-style-menu label.is-selected) {
+  .acp-folder-row.is-selected) {
   background: var(--mamage-selected-bg); box-shadow: var(--glass-edge);
 }
 :root[data-glass-theme='dark'] :is(.acp-toast, .acp-folder-drag-feedback,

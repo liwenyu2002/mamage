@@ -8,7 +8,7 @@ import { setStationUser } from './services/transferStore';
 import React from 'react';
 import { flushSync } from 'react-dom';
 import useMaxWidth from './useMaxWidth';
-import { Typography, Button, Empty, Card, Toast } from './ui';
+import { Typography, Button, Empty, Card, Toast, GlassSelect } from './ui';
 import ProjectCard from './ProjectCard';
 import { pickProjectPreviewSrc } from './utils/projectPreviewPhotos';
 import AlbumSharingStatus from './AlbumSharingStatus';
@@ -32,6 +32,7 @@ import HeaderSearch from './HeaderSearch';
 import { GlassTabs } from './components/liquid-glass/glass-tabs';
 import { GlassLayer, followGlass } from './components/liquid-glass/glass-layer';
 import { GlassButton } from './components/liquid-glass/glass-button';
+import { Building2, LogOut, UserRound, UsersRound, Wrench } from 'lucide-react';
 import { GlassAccountMenu, HeaderDisplaySettings, HeaderNavigationMenu, useViewerAppearance } from './ui/Glass';
 import UiZoomControl, { useUiZoom, applyDocumentZoom } from './UiZoomControl';
 import { IconChevronLeft, IconChevronRight, IconPlus } from './ui/icons';
@@ -273,6 +274,16 @@ function AppSession() {
   }, [currentUser?.id, isDemoPath, pageWorkspaceId]);
 
   const membershipSummary = useMembershipNotifications(isDemoPath ? null : currentUser?.id);
+  const membershipGranted = personalOnly && membershipSummary?.hasMembership === true;
+  const accountUserId = currentUser?.id;
+  React.useEffect(() => {
+    if (!membershipGranted || !accountUserId) return undefined;
+    let cancelled = false;
+    authService.me().then(user => {
+      if (!cancelled && user?.id === accountUserId && !user.needsAssignment) setCurrentUser(user);
+    }).catch(() => {});
+    return () => { cancelled = true; };
+  }, [membershipGranted, accountUserId]);
 
   // 整体界面缩放：仅在桌面端的主应用视图生效（分享/登录/加载页强制 1，避免它们被缩放却没有控件可复位）。
   // 用 layoutEffect 在绘制前应用，避免刷新时从 100% 跳到已保存缩放的闪烁。
@@ -418,8 +429,7 @@ function AppSession() {
     return () => controller.abort();
   }, [currentUser, isDemoPath, workspaceRevision]);
 
-  const handleWorkspaceChange = React.useCallback(async (event) => {
-    const raw = event.target.value;
+  const handleWorkspaceChange = React.useCallback(async raw => {
     setWorkspaceSwitching(true);
     try {
       await setActiveWorkspace(raw === 'legacy' ? null : Number(raw));
@@ -1073,42 +1083,47 @@ function AppSession() {
                   </span> : null}
                   <IconChevronRight className="mamage-user-chevron" />
                 </>}>
-                  {workspaceInfo && !personalOnly ?
-                <label className="mamage-workspace-control">
-                      <span>当前工作空间</span>
-                      <select
-                    value={workspaceInfo.activeUnitId || 'legacy'}
-                    onChange={handleWorkspaceChange}
-                    disabled={workspaceSwitching}
-                    aria-label="切换工作空间">
-                    
-                        <option value="legacy">历史相册</option>
-                        {workspaceInfo.units.map((unit) =>
-                    <option key={unit.id} value={unit.id}>{unit.name}</option>
-                    )}
-                      </select>
-                    </label> :
-                null}
-                  {workspaceInfo?.activeUnitId ?
-                <button type="button" onClick={() => {
-                  setAlbumShareProject(null);
-                  setWorkspacePanelPhotoIds([]);
-                  setWorkspacePanelOpen(true);
-                }}>工作空间管理</button> :
-                null}
-                  <FolderStyleMenu value={folderStyle} onChange={setFolderStyle} />
-                  <button type="button" onClick={() => navigate('/personal')}>个人工具</button>
-                  <button type="button" onClick={handleNavigateAccount}>账户信息</button>
-                  {currentUser?.canManageUserAccess || membershipSummary?.canReview || workspaceInfo?.access?.canManageMembers ? <button type="button" onClick={() => {
-                  if (!currentUser?.canManageUserAccess && workspaceInfo?.activeUnitId && workspaceInfo?.access?.canManageMembers) {
-                    setAlbumShareProject(null);
-                    setWorkspacePanelPhotoIds([]);
-                    setWorkspacePanelTab('members');
-                    setWorkspacePanelOpen(true);
-                  } else navigate('/account#membership-requests');
-                }}>{currentUser?.canManageUserAccess ? '用户与权限' : '成员管理'}{membershipSummary?.pendingCount ? <span className="membership-menu-count">{membershipSummary.pendingCount}</span> : null}</button> :
-                membershipSummary?.unreadCount ? <button type="button" onClick={handleNavigateAccount}>组织申请<span className="membership-menu-count">{membershipSummary.unreadCount}</span></button> : null}
-                  <button type="button" onClick={handleLogout}>退出账号</button>
+                {portalContainer => <>
+                  {!personalOnly && <>
+                    {workspaceInfo && <GlassSelect className="mamage-workspace-control" label="当前工作空间"
+                      aria-label="切换工作空间" container={portalContainer} tinted value={workspaceInfo.activeUnitId || 'legacy'}
+                      onChange={handleWorkspaceChange} disabled={workspaceSwitching}
+                      options={[{ value: 'legacy', label: '历史相册' },
+                        ...workspaceInfo.units.map(unit => ({ value: unit.id, label: unit.name }))]} />}
+                    {workspaceInfo?.activeUnitId && <button type="button" data-account-action onClick={() => {
+                      setAlbumShareProject(null);
+                      setWorkspacePanelPhotoIds([]);
+                      setWorkspacePanelOpen(true);
+                    }}><Building2 aria-hidden="true" /><span>工作空间管理</span></button>}
+                    <FolderStyleMenu value={folderStyle} onChange={setFolderStyle} />
+                  </>}
+                  <div className="mamage-account-actions">
+                    {!personalView && <button type="button" data-account-action onClick={() => navigate('/personal')}>
+                      <Wrench aria-hidden="true" /><span>个人工具</span>
+                    </button>}
+                    <button type="button" data-account-action onClick={handleNavigateAccount}>
+                      <UserRound aria-hidden="true" /><span>账户信息</span>
+                      {membershipSummary?.unreadCount > 0 && <span className="membership-menu-count"
+                        aria-hidden="true">{membershipSummary.unreadCount}</span>}
+                    </button>
+                    {(currentUser?.canManageUserAccess || membershipSummary?.canReview || workspaceInfo?.access?.canManageMembers) &&
+                      <button type="button" data-account-action onClick={() => {
+                        if (!currentUser?.canManageUserAccess && workspaceInfo?.activeUnitId && workspaceInfo?.access?.canManageMembers) {
+                          setAlbumShareProject(null);
+                          setWorkspacePanelPhotoIds([]);
+                          setWorkspacePanelTab('members');
+                          setWorkspacePanelOpen(true);
+                        } else navigate('/account#membership-requests');
+                      }}>
+                        <UsersRound aria-hidden="true" /><span>{currentUser?.canManageUserAccess ? '用户与权限' : '成员管理'}</span>
+                        {membershipSummary?.pendingCount > 0 && <span className="membership-menu-count"
+                          aria-hidden="true">{membershipSummary.pendingCount}</span>}
+                      </button>}
+                  </div>
+                  <button type="button" data-account-action className="mamage-account-logout" onClick={handleLogout}>
+                    <LogOut aria-hidden="true" /><span>退出账号</span>
+                  </button>
+                </>}
               </GlassAccountMenu> :
 
               <button
@@ -1153,13 +1168,7 @@ function AppSession() {
         <div className="project-page">
           {currentProjectId && !isDemoPath ? <AlbumSharingStatus
             projectId={currentProjectId} unitId={workspaceInfo?.activeUnitId} suspended={workspacePanelOpen} /> : null}
-          {personalView ? <LazyPanel title="正在打开个人工具"><PersonalWorkspace currentUser={currentUser} membershipSummary={membershipSummary}
-            onEnterOrganization={async () => {
-              const user = await authService.me();
-              if (!user) return Toast.error('登录状态已失效，请重新登录');
-              if (user.needsAssignment) return Toast.warning('组织申请尚未通过');
-              setCurrentUser(user);navigate('/');
-            }} /></LazyPanel> : currentProjectId ?
+          {personalView ? <LazyPanel title="正在打开个人工具"><PersonalWorkspace /></LazyPanel> : currentProjectId ?
           <LazyPanel title="正在加载相册">
               {uploadWorkspacePending || (!isDemoPath && pageWorkspaceId === undefined) ? <AppLoadingState title="正在打开相册" /> : <ProjectDetail
               key={`project-${currentProjectId}:${isDemoPath ? 'demo' : pageWorkspaceId ?? 'legacy'}${reviewingAlbumTransfer ? `:${route.entry.key}` : ''}`}

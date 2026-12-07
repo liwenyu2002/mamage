@@ -13,7 +13,6 @@ const { Text } = Typography;
 
 export default function AccountPage({ currentUser, onUpdated, onWorkspaceChanged, membershipSummary }) {
   const [joinOpen, setJoinOpen] = React.useState(false);
-  React.useEffect(() => { if (membershipSummary?.unreadCount > 0 && !membershipSummary?.canReview) setJoinOpen(true); }, [membershipSummary?.unreadCount, membershipSummary?.canReview]);
   const [inviteCode, setInviteCode] = React.useState('');
   const [loading, setLoading] = React.useState(false);
   const [message, setMessage] = React.useState('');
@@ -216,14 +215,7 @@ export default function AccountPage({ currentUser, onUpdated, onWorkspaceChanged
 
   return (
     <div style={{ maxWidth: 920, margin: '0 auto' }}>
-      {currentUser?.canManageUserAccess ? <React.Suspense fallback={<div>加载用户管理…</div>}>
-        <UserAccessPanel currentUser={currentUser} onWorkspaceChanged={onWorkspaceChanged} />
-      </React.Suspense> : null}
-      {!currentUser?.canManageUserAccess && membershipSummary?.canReview ? <MembershipRequestsPanel /> : null}
-      <WorkspaceJoinChooser visible={joinOpen} onClose={() => setJoinOpen(false)} />
-      {currentUser?.permissions?.includes('users.view_all') ? <React.Suspense fallback={null}><OperationsPanel /></React.Suspense> : null}
-      <Card title="账户信息" style={{ marginBottom: 16 }}>
-        <Button size="small" onClick={() => setJoinOpen(true)}>组织申请{membershipSummary?.unreadCount ? ` · ${membershipSummary.unreadCount} 条新通知` : ''}</Button>
+      <Card title="账户信息" aria-label="账户信息" style={{ marginBottom: 16 }}>
         <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
           <div><Text strong>姓名：</Text> {currentUser?.name}</div>
           <div><Text strong>邮箱：</Text> {currentUser?.email || '未填写'}</div>
@@ -233,8 +225,15 @@ export default function AccountPage({ currentUser, onUpdated, onWorkspaceChanged
           <div><Text strong>人物检索：</Text> {currentUser?.facePermissions?.search ? '已授权' : '未授权'}</div>
           <div><Text strong>人物档案维护：</Text> {currentUser?.facePermissions?.manage ? '已授权' : '未授权'}</div>
         </div>
+        <Button size="small" style={{ marginTop: 16 }} onClick={() => setJoinOpen(true)}>组织申请{membershipSummary?.unreadCount ? ` · ${membershipSummary.unreadCount} 条新通知` : ''}</Button>
       </Card>
 
+      {currentUser?.canManageUserAccess ? <React.Suspense fallback={<div>加载用户管理…</div>}>
+        <UserAccessPanel currentUser={currentUser} onWorkspaceChanged={onWorkspaceChanged} />
+      </React.Suspense> : null}
+      {!currentUser?.canManageUserAccess && membershipSummary?.canReview ? <MembershipRequestsPanel /> : null}
+      <WorkspaceJoinChooser visible={joinOpen} onClose={() => setJoinOpen(false)} />
+      {currentUser?.permissions?.includes('users.view_all') ? <React.Suspense fallback={null}><OperationsPanel /></React.Suspense> : null}
       <Card title="修改密码" style={{ marginBottom: 16 }}>
         <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
           <div>

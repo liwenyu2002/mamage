@@ -73,11 +73,73 @@
 :root .mamage-user-chevron { width: 16px; height: 16px; flex: 0 0 16px; margin-left: auto; transition: transform 300ms var(--glass-spring); }
 :root .mamage-user-menu[data-open='true'] .mamage-user-chevron { transform: rotate(90deg); }
 :root .mamage-user-menu .mamage-user-menu-panel {
-  position: static; width: 100%; padding: 8px; border-radius: 0;
-  max-height: calc(100vh - var(--account-head-height) - 96px); max-height: calc(100dvh - var(--account-head-height) - 96px); overflow-y: auto;
+  position: static;
+  width: 100%;
+  padding: 6px 10px 10px;
+  gap: 3px;
+  border-radius: 0;
+  color: var(--glass-ink);
+  max-height: calc(100vh - var(--account-head-height) - 48px);
+  max-height: calc(100dvh - var(--account-head-height) - 48px);
+  overflow-x: hidden;
+  overflow-y: auto;
+  overscroll-behavior: contain;
 }
-:root .mamage-user-menu .mamage-user-menu-panel::before { content: ''; height: 1px; background: var(--glass-line); margin: 0 8px 4px; }
-:root .mamage-user-menu-panel button { font-size: 13px; }
+:root .mamage-user-menu .mamage-user-menu-panel::before {
+  content: '';
+  height: 1px;
+  background: var(--glass-line);
+  margin: 0 4px 4px;
+}
+.mamage-account-portal { pointer-events: auto; }
+.mamage-user-menu-panel .mamage-workspace-control {
+  width: 100%;
+  min-width: 0;
+  padding-inline: 4px;
+  gap: 5px;
+}
+.mamage-workspace-control [data-slot="select-label"] {
+  padding-inline: 4px;
+  color: var(--glass-muted);
+  font-size: 12px;
+}
+.mamage-user-menu-panel .mamage-workspace-control [role="combobox"] {
+  height: 36px;
+  gap: 6px;
+  padding-inline: 10px;
+  border: 0;
+  color: var(--glass-ink);
+  font: inherit;
+  font-size: 13px;
+}
+.mamage-user-menu-panel .mamage-workspace-control [role="combobox"]:not([data-glass-ready]) {
+  background: var(--app-raised, #f5f5f6);
+}
+.mamage-workspace-control [role="combobox"] > svg { width: 14px; height: 14px; }
+.mamage-account-actions { display: grid; gap: 2px; }
+.folder-style-menu + .mamage-account-actions { padding-block: 4px; border-top: 1px solid var(--glass-line); }
+.mamage-user-menu-panel [data-account-action] {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  min-height: 38px;
+  padding: 5px 9px;
+  border: 0;
+  border-radius: 11px;
+  background: transparent;
+  color: var(--glass-ink);
+  font: inherit;
+  font-size: 13px;
+  font-weight: 550;
+  text-align: start;
+  cursor: pointer;
+}
+.mamage-user-menu-panel [data-account-action]:hover { background: var(--glass-selection-rail); }
+.mamage-user-menu-panel [data-account-action]:focus-visible,
+.mamage-account-summary > button:focus-visible { outline: 2px solid var(--glass-focus); outline-offset: -2px; }
+.mamage-user-menu-panel [data-account-action] > svg { flex: none; width: 16px; height: 16px; }
+.mamage-user-menu-panel [data-account-action] > .membership-menu-count { margin-inline: auto 0; }
+.mamage-user-menu-panel .mamage-account-logout { color: var(--glass-danger-ink); }
 :root .mamage-header.is-desktop-header.is-project-detail { margin-bottom: 0; padding-bottom: 0; }
 :root .mamage-header.is-desktop-header.is-project-detail .mamage-nav-search-field { max-width: none; }
 :root .mamage-header .mamage-desktop-project-notch {
@@ -216,8 +278,33 @@
 :root .mamage-header.is-mobile-header .mamage-user-menu > .glass-unfold-body > div { border-radius: 22px; }
 :root .mamage-header.is-mobile-header .mamage-user-menu-panel { padding: 10px; max-height: calc(100vh - 80px); max-height: calc(100dvh - 80px); border-radius: 22px; }
 :root .mamage-header.is-mobile-header .mamage-user-menu-panel::before { content: none; }
-:root .mamage-account-summary { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; padding: 8px 8px 12px; border-bottom: 1px solid var(--glass-line); margin-bottom: 6px; }
-:root .mamage-account-summary .mamage-user-name { padding: 0; background: none; font-size: 15px; }
+:root .mamage-account-summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 0 4px 6px;
+  border-bottom: 1px solid var(--glass-line);
+  margin-bottom: 4px;
+}
+.mamage-account-summary > div { display: grid; gap: 2px; min-width: 0; }
+.mamage-account-summary > button {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 34px;
+  height: 34px;
+  border: 0;
+  border-radius: 50%;
+  background: var(--glass-selection-rail);
+  color: var(--glass-ink);
+  cursor: pointer;
+}
+.mamage-account-summary > button svg { width: 16px; height: 16px; }
+:root .mamage-user-menu[data-compact="true"] :is([data-account-action], .mamage-workspace-control [role="combobox"]) {
+  min-height: 44px;
+}
+:root .mamage-account-summary .mamage-user-name { justify-content: flex-start; padding: 0; background: none; font-size: 15px; }
 :root .mamage-account-summary .mamage-user-email { max-width: 100%; font-size: 12px; overflow-wrap: anywhere; }
 :root .mamage-account-summary .mamage-user-chevron { display: none; }
 :root .mamage-header.is-mobile-header .glass-settings-slot > .glass-settings-trigger { width: 40px; height: 40px; border-radius: 50%; }

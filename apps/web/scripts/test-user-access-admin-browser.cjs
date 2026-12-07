@@ -240,9 +240,11 @@ async function main() {
           await editor.getByRole('button', { name: '取消', exact: true }).click();
           await page.locator('.mamage-user-chip').click();
           const switchWorkspace = page.getByRole('combobox', { name: '切换工作空间' });
-          await switchWorkspace.getByRole('option', { name: '学生事务中心' }).waitFor({ state: 'attached' });
-          assert.equal(await switchWorkspace.inputValue(), '1', 'Renaming or adding a group does not switch workspaces');
-          await switchWorkspace.getByRole('option', { name: '校园影像社' }).waitFor({ state: 'attached' });
+          assert.match(await switchWorkspace.innerText(), /学生事务中心/, 'Renaming or adding a group does not switch workspaces');
+          await switchWorkspace.click();
+          await page.getByRole('option', { name: '校园影像社', exact: true }).waitFor();
+          await page.keyboard.press('Escape');
+          await switchWorkspace.waitFor();
           await page.keyboard.press('Escape');
           await panel.getByRole('textbox', { name: '搜索用户' }).fill('不存在的用户');
           await panel.getByText('没有符合条件的用户', { exact: true }).waitFor();

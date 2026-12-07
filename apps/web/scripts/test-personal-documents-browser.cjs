@@ -62,7 +62,7 @@ async function checkPdf(file, prefix, imageMode = false) {
   const browser = await chromium.launch();
   try {
     for (const width of [1440, 390, 320]) {
-      const preview = await createPersonalPreview(), context = await browser.newContext({ viewport: { width, height: width < 700 ? 844 : 1000 }, hasTouch: width < 700 });
+      const preview = await createPersonalPreview(process.env.MAMAGE_PERSONAL_DIST ? { dist: process.env.MAMAGE_PERSONAL_DIST } : {}), context = await browser.newContext({ viewport: { width, height: width < 700 ? 844 : 1000 }, hasTouch: width < 700 });
       const errors = [], leaked = [];
       await context.route('**/*', route => {
         const url = new URL(route.request().url());
@@ -72,7 +72,6 @@ async function checkPdf(file, prefix, imageMode = false) {
       const page = await context.newPage(); page.on('pageerror', error => errors.push(error.message));
       try {
         await page.goto(preview.urls[0] + '/personal');
-        await page.getByRole('button', { name: '暂不加入，使用个人工具', exact: true }).click();
         const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="800"><rect width="1200" height="800" fill="#f3f6fa"/><rect x="300" y="220" width="360" height="230" fill="#efc44e"/><text x="320" y="320" font-size="32">SECRET 5511</text><rect x="15" y="650" width="160" height="130" fill="#23805f"/></svg>`;
         const source = await sharp(Buffer.from(svg)).withMetadata({ exif: { IFD0: { ImageDescription: 'private-original-do-not-embed' } } }).png().toBuffer();
         const second = await sharp({ create: { width: 800, height: 1200, channels: 3, background: '#2864be' } }).png().toBuffer();

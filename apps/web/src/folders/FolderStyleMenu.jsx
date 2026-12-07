@@ -1,5 +1,5 @@
 import React from 'react';
-import { IconGridView, IconListView } from '../ui/icons';
+import { GlassTabs } from '../components/liquid-glass/glass-tabs';
 import { FOLDER_STYLE_EVENT, folderStyleKey, readFolderStyle, writeFolderStyle } from '../services/folderStyleStore';
 import './folderStyleMenu.css';
 
@@ -18,14 +18,11 @@ export function useFolderStyle(userId) {
   return [value, React.useCallback(style => writeFolderStyle(userId, style), [userId])];
 }
 
+const folderStyles = [{ value: 'glass', label: '玻璃堆叠' }, { value: 'classic', label: '经典分栏' }];
+
 export default function FolderStyleMenu({ value, onChange }) {
-  const name = React.useId();
-  return <fieldset className="folder-style-menu">
-    <legend>文件夹样式</legend>
-    {[["glass", "玻璃堆叠", IconGridView], ["classic", "经典分栏", IconListView]].map(([key, label, Icon]) =>
-      <label key={key} className={value === key ? 'is-selected' : ''}>
-        <input type="radio" name={name} checked={value === key} onChange={() => onChange(key)} aria-label={label} />
-        <Icon /><span>{label}</span>
-      </label>)}
-  </fieldset>;
+  return <div className="folder-style-menu">
+    <span aria-hidden="true">文件夹样式</span>
+    <GlassTabs aria-label="文件夹样式" size="sm" value={value} onValueChange={onChange} options={folderStyles} />
+  </div>;
 }

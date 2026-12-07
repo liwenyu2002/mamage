@@ -324,8 +324,12 @@ async function checkViewport(browser, base, viewport, images) {
       const switchWorkspace = header.getByRole('combobox', { name: '切换工作空间' });
       await switchWorkspace.waitFor();
       await page.keyboard.press('Tab');
+      if (mobile) {
+        await assertFocused(header.getByRole('button', { name: '关闭账户面板', exact: true }));
+        await page.keyboard.press('Tab');
+      }
       await assertFocused(switchWorkspace);
-      assert.equal(await switchWorkspace.inputValue(), '1');
+      assert.match(await switchWorkspace.innerText(), new RegExp(workspaceName));
       await capture(page, viewport.width, 'account');
       await page.keyboard.press('Escape');
       await assertFocused(account);
@@ -554,7 +558,8 @@ async function checkDirectEntries(browser, base, images) {
     await details.getByText(workspaceName, { exact: true }).waitFor();
     const account = button(header, `${userName}，账户菜单`);
     await account.tap();
-    await header.getByRole('combobox', { name: '切换工作空间' }).selectOption('2');
+    await header.getByRole('combobox', { name: '切换工作空间' }).click();
+    await page.getByRole('option', { name: '学生摄影工作室', exact: true }).click();
     await page.waitForURL(base + '/');
     await page.locator('.mamage-header .mamage-user-chip').waitFor();
     assert.deepEqual(state.writes, [{ unitId: 2 }]);

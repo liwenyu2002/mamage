@@ -1,16 +1,14 @@
 import { downloadBlob } from './utils/downloadBlob.js';
 import React from 'react';
-import { Images, Plus, Download, Trash2, ArrowLeft, ArrowRight, SlidersHorizontal, FileDown, PanelsTopLeft, Ruler, Users, ShieldCheck, X, FileImage, Pencil } from 'lucide-react';
+import { Images, Plus, Download, Trash2, ArrowLeft, ArrowRight, SlidersHorizontal, FileDown, PanelsTopLeft, Ruler, ShieldCheck, X, FileImage, Pencil } from 'lucide-react';
 import { Button, GlassSelect } from './ui';
 import ViewerToneImage from './ProjectTonePreview';
 import PhotoToneControls from './PhotoToneControls';
-import WorkspaceJoinChooser from './WorkspaceJoinChooser';
 import PersonalRasterPreview from './PersonalRasterPreview';
 import PersonalMarkup, { PersonalMarkupControls } from './PersonalMarkup';
 import PersonalPdfOptions from './PersonalPdfOptions';
 import PersonalFileThumbnail from './PersonalFileThumbnail';
 import { annotationEdit, paintPersonalAnnotations, assertPersonalCanvasSize } from './utils/personalAnnotations';
-import { getMyMembershipRequests } from './services/workspaceJoinService';
 import { DEFAULT_PHOTO_ADJUSTMENTS, buildPhotoAdjustments, getToneAdjustmentKey } from './utils/photoAdjustments';
 import { rotatedSize, cropPixels, fitCropAspect, straightenedCrop } from '../../server/lib/photo_tone/geometry.mjs';
 import { printDimensions } from './utils/personalImageLayout';
@@ -34,11 +32,10 @@ function Histogram({ values }) {
   return <svg className="tone-histogram-svg" viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true"><polygon points={`0,100 ${points} 100,100`} /><polyline points={points} /></svg>;
 }
 
-export default function PersonalWorkspace({ currentUser, membershipSummary, onEnterOrganization }) {
+export default function PersonalWorkspace() {
   const [items, setItems] = React.useState([]), itemsRef = React.useRef([]);
   const [selected, setSelected] = React.useState('');
   const [tool, setTool] = React.useState('edit');
-  const [joinOpen, setJoinOpen] = React.useState(false);
   const [busy, setBusy] = React.useState(false);
   const [progress, setProgress] = React.useState('');
   const [error, setError] = React.useState('');
@@ -52,7 +49,6 @@ export default function PersonalWorkspace({ currentUser, membershipSummary, onEn
   const [aspect, setAspect] = React.useState(undefined);
   const [history, setHistory] = React.useState({ past: [], future: [] });
   const gesture = React.useRef(null), controller = React.useRef(null), alive = React.useRef(true);
-  const leaving = React.useRef(false);
   const [format, setFormat] = React.useState('png');
   const [maxEdge, setMaxEdge] = React.useState(2400);
   const [targetKB, setTargetKB] = React.useState(200);
@@ -79,20 +75,13 @@ export default function PersonalWorkspace({ currentUser, membershipSummary, onEn
     return () => { alive.current = false; controller.current?.abort(); itemsRef.current.forEach(item => URL.revokeObjectURL(item.url)); };
   }, []);
   React.useEffect(() => getNavigation().block(next => {
-    if (!itemsRef.current.length || leaving.current || new URL(next, window.location.origin).pathname === '/personal') return true;
+    if (!itemsRef.current.length || new URL(next, window.location.origin).pathname === '/personal') return true;
     return window.confirm('离开将结束本次临时编辑，请先下载需要的图片。确定离开吗？');
   }), []);
   React.useEffect(() => {
     const warn = event => { if (!itemsRef.current.length) return; event.preventDefault(); event.returnValue = ''; };
     window.addEventListener('beforeunload', warn); return () => window.removeEventListener('beforeunload', warn);
   }, []);
-  React.useEffect(() => {
-    const abort = new AbortController();
-    getMyMembershipRequests(abort.signal).then(value => { if (!abort.signal.aborted && value.needsChoice && currentUser?.needsAssignment) setJoinOpen(true); }).catch(() => {});
-    return () => abort.abort();
-    // 只在用户切换时检查一次入组状态；needsAssignment 变化不需要重放。
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [currentUser?.id]);
   React.useEffect(() => {
     setAnalysis(null); setToneError(''); setToneBusy(Boolean(active)); setHistory({ past: [], future: [] });
     setToneMode('tone'); setAspect(undefined); setComparison('adjusted'); setHolding(false); gesture.current = null;
@@ -222,18 +211,8 @@ export default function PersonalWorkspace({ currentUser, membershipSummary, onEn
     } catch (e) { if (e.name !== 'AbortError' && alive.current) setError(e.message); }
     finally { if (alive.current) { setBusy(false); setProgress(''); } }
   };
-  const enterOrganization = () => {
-    if (items.length && !window.confirm('进入组织图库将结束本次临时编辑，请先下载需要的图片。确定离开吗？')) return;
-    leaving.current = true;
-    Promise.resolve(onEnterOrganization?.()).catch(e => setError(e.message)).finally(() => { leaving.current = false; });
-  };
-
   return <section className="personal-workspace" aria-label="个人图片工具">
-    <header className="personal-heading"><div><h1>个人工具</h1><span><ShieldCheck size={14} />本地会话 · {items.length} 张图片</span></div>
-      <div className="personal-membership-actions">
-        {membershipSummary?.hasMembership ? <Button size="small" onClick={enterOrganization}>进入组织图库</Button> : null}
-        <Button size="small" icon={<Users size={16} />} onClick={() => setJoinOpen(true)}>组织申请{membershipSummary?.unreadCount ? <span className="membership-menu-count">{membershipSummary.unreadCount}</span> : null}</Button>
-      </div></header>
+    <header className="personal-heading"><div><h1>个人工具</h1><span><ShieldCheck size={14} />本地会话 · {items.length} 张图片</span></div></header>
     <div className="personal-toolbar">
       <nav className="personal-tool-tabs" role="tablist" aria-label="图片工具">{tools.map(({ id, label, icon: Icon }) => <button type="button" role="tab" key={id}
         aria-selected={tool === id} disabled={busy} onClick={() => chooseTool(id)}><Icon size={17} /><span>{label}</span></button>)}</nav>
@@ -299,6 +278,5 @@ export default function PersonalWorkspace({ currentUser, membershipSummary, onEn
       </aside> : null}
     </div>
     <footer className="personal-session-status"><span><ShieldCheck size={14} />服务器存储：未上传</span><span>{progress || '临时会话'}</span></footer>
-    <WorkspaceJoinChooser visible={joinOpen} onClose={() => setJoinOpen(false)} />
   </section>;
 }

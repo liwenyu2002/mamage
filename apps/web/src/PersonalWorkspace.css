@@ -3,7 +3,7 @@
 .personal-heading > div:first-child { display: flex; align-items: baseline; flex-wrap: wrap; gap: 10px 20px; }
 .personal-heading h1 { font-size: 24px; font-weight: 600; margin: 0; }
 .personal-heading > div > span { color: var(--viewer-muted); font-size: 12px; display: inline-flex; align-items: center; gap: 6px; }
-.personal-membership-actions, .personal-file-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+.personal-file-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
 .personal-toolbar { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 12px; padding: 12px 0; border-block: 1px solid #80858e30; }
 .personal-tool-tabs { display: flex; align-items: center; gap: 5px; }
 .personal-tool-tabs button { min-height: 40px; display: flex; align-items: center; justify-content: center; gap: 7px; padding: 8px 14px; font: inherit; font-size: 13px; color: inherit; border: 0; border-radius: 6px; background: transparent; cursor: pointer; }
@@ -76,7 +76,6 @@
   .personal-heading { align-items: flex-start; gap: 12px; padding-top: 6px; }
   .personal-heading h1 { font-size: 21px; }
   .personal-heading > div:first-child { display: grid; gap: 6px; }
-  .personal-heading .mamage-button { padding: 6px 9px; font-size: 12px; }
   .personal-toolbar { flex-direction: column; align-items: stretch; gap: 10px; }
   .personal-tool-tabs { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); width: 100%; }
   .personal-tool-tabs button { flex-direction: column; min-width: 0; min-height: 54px; padding: 5px 2px; gap: 5px; font-size: 11px; }

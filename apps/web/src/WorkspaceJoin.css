@@ -36,5 +36,5 @@
 .mamage-account-group.has-membership-notification .mamage-user-chip::after { content: ''; position: absolute; top: 2px; right: 2px; width: 8px; height: 8px; border-radius: 50%; background: #e34c53; box-shadow: 0 0 0 2px var(--mamage-bg, #f7f8f8); }
 .membership-menu-count { display: inline-flex; align-items: center; justify-content: center; margin-left: 8px; min-width: 18px; height: 18px; padding: 0 4px; box-sizing: border-box; border-radius: 50%; background: #e34c53; color: #fff; font-size: 11px; }
 :root .mamage-nav-search-group[data-personal=true] > :not(.mamage-personal-header-label) { display: none; }
-.mamage-personal-header-label { padding: 0 12px; font-size: 13px; color: var(--lg-muted, #747a80); overflow-wrap: anywhere; }
+.mamage-personal-header-label { padding: 0 12px; font-size: 13px; color: var(--lg-muted, #747a80); min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 @media (max-width: 480px) { .join-review-actions { flex-basis: 100%; } .workspace-join-form .join-actions { display: grid; grid-template-columns: minmax(0, 1fr); } .join-actions button { min-height: 38px; } }
