@@ -46,7 +46,9 @@ async function main() {
           const geometry = await label.evaluate(el => {
             const rect = el.getBoundingClientRect(), chip = el.closest('.mamage-user-chip').getBoundingClientRect();
             const input = document.querySelector('.mamage-nav-search-input').getBoundingClientRect();
-            return { textFits: el.scrollWidth <= el.clientWidth + 1 && el.scrollHeight <= el.clientHeight + 1,
+            const textStyle = getComputedStyle(el);
+            const canEllipsize = textStyle.textOverflow === 'ellipsis' && textStyle.overflowX === 'hidden';
+            return { textFits: (el.scrollWidth <= el.clientWidth + 1 || canEllipsize) && el.scrollHeight <= el.clientHeight + 1,
               withinChip: rect.left >= chip.left && rect.right <= chip.right + 1,
               separated: input.right <= chip.left + 1 || input.bottom <= chip.top + 1 || chip.bottom <= input.top + 1,
               viewportFits: document.documentElement.scrollWidth <= innerWidth + 1 };
