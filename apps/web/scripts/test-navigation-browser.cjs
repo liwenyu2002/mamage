@@ -1366,6 +1366,8 @@ async function main() {
       try {
         await peer.goto(base + '/function/video');
         const name = tab => tab.getByRole('textbox', { name: '工程名称' });
+        const peerName = await name(peer).elementHandle();
+        await peer.waitForFunction(input => input.value === '采访剪辑', peerName);
         const edit = async (tab, title) => {
           await name(tab).fill(title);
           await tab.getByRole('button', { name: '立即保存' }).click();
