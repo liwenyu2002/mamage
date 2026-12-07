@@ -3,7 +3,6 @@ import { GlassLayer } from './components/liquid-glass/glass-layer';
 import { GlassLens } from './components/liquid-glass/glass-lens';
 import { FolderOrderModal, PinsModal } from './folders/AlbumOrderDialogs';
 import { workspaceHeaders } from './utils/workspaceHeaders.mjs';
-import FolderSearchForm from './folders/FolderSearchForm';
 import FolderBreadcrumb from './folders/FolderBreadcrumb';
 import useProjectImportStatuses from './useProjectImportStatuses';
 import GroupSymbol from './folders/GroupSymbol';
@@ -46,7 +45,7 @@ function DesktopSkeleton() {
   return <div className="album-desktop acp-page acp-skeleton" role="status" aria-live="polite" aria-busy="true">
     <div className="acp-workspace">
       <aside className="acp-sidebar" aria-hidden="true">
-        <div className="acp-sidebar-directory acp-skeleton-panel">
+        <div className="acp-sidebar-directory acp-skeleton-panel" data-glass="readable">
           {[0, 1, 2, 3, 4, 5].map((index) => <div className="acp-skeleton-row" key={index}>
             <span className="acp-skeleton-dot" /><span className="acp-skeleton-bar" style={{ width: `${72 - index * 7}%` }} />
           </div>)}
@@ -192,7 +191,7 @@ function ResourceResult({ Icon, kind, name, location, onOpen }) {
   </button>;
 }
 
-function DesktopContent({ initial, userId, workspaceName, organizationName, onOpen, onShare, sharingOpen, onOpenSharedFolder, onReload, sort, projectPreviews, folderStyle, footer, onSearchScopeChange, searchRequest, mobileHeaderSearch }) {
+function DesktopContent({ initial, userId, workspaceName, organizationName, onOpen, onShare, sharingOpen, onOpenSharedFolder, onReload, sort, projectPreviews, folderStyle, footer, onSearchScopeChange, searchRequest }) {
   const route = useNavigation();
   const params = new URL(route.url, window.location.origin).searchParams;
   const [albums, setAlbums] = React.useState(() => {
@@ -228,7 +227,6 @@ function DesktopContent({ initial, userId, workspaceName, organizationName, onOp
   const [timeSort, setTimeSort] = useNavigationState('desktopSort', 'default');
   const navigateDesktop = url => navigate(url, { initialViews: { desktopSort: timeSort } });
   const [activeSection, setActiveSection] = React.useState('desktop');
-  const [draftQuery, setDraftQuery] = React.useState('');
   const query = params.get('q') || '';
   const setQuery = (text) => {
     const url = new URL(window.location.href);
@@ -241,7 +239,6 @@ function DesktopContent({ initial, userId, workspaceName, organizationName, onOp
     }
     navigateDesktop(url);
   };
-  React.useEffect(() => setDraftQuery(query), [query]);
   const [searchRun, setSearchRun] = React.useState(0);
   const searchSubmissionRef = React.useRef(0);
   const locationRef = React.useRef(selected);
@@ -404,13 +401,13 @@ function DesktopContent({ initial, userId, workspaceName, organizationName, onOp
       return time === null ? latest : latest === null ? time : Math.max(latest, time);
     }, null);
   });
+  const workspaceSearchAvailable = !unavailableFolder && view !== 'shared';
   React.useEffect(() => {
-    onSearchScopeChange?.(currentGroup ? {folderId:currentGroup.id, name:currentGroup.name}
-      : workspaceSearch ? {folderId:'all', name:workspaceName} : null);
+    onSearchScopeChange?.(currentGroup ? { folderId: currentGroup.id, name: currentGroup.name }
+      : workspaceSearchAvailable ? { folderId: 'all', name: workspaceName } : null);
     return () => onSearchScopeChange?.(null);
-    // 依赖收窄到 id/name：groups 数组重建不应导致搜索作用域反复重置
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [currentGroup?.id, currentGroup?.name, workspaceSearch, workspaceName, onSearchScopeChange]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- only the current folder identity sets the scope
+  }, [currentGroup?.id, currentGroup?.name, workspaceSearchAvailable, workspaceName, onSearchScopeChange]);
   const currentPath = folderPath(currentGroup, groups);
   const childGroups = currentGroup ? sortFolders(childFolders(currentGroup.id, groups)) : [];
   const collectionAlbums = currentGroup ? directFolderAlbums(currentGroup, filtered) : [];
@@ -508,7 +505,7 @@ function DesktopContent({ initial, userId, workspaceName, organizationName, onOp
   const selectLocation = (folder, viewName = 'all') => {
     navigateDesktop(albumLibraryLocation(window.location.href, { folderId: folder,
       view: DESKTOP_VIEWS.has(viewName) ? viewName : undefined }));
-    setDraftQuery('');setDirectoryOpen(false);setJumpRequest(null);setActiveSection('desktop');
+    setDirectoryOpen(false);setJumpRequest(null);setActiveSection('desktop');
   };
   const selectGroup = (id) => selectLocation(id);
   const selectView = (id) => selectLocation('all', id);
@@ -746,7 +743,6 @@ function DesktopContent({ initial, userId, workspaceName, organizationName, onOp
   const search = async (text) => {
     const submission = ++searchSubmissionRef.current;
     const location = selected;
-    setDraftQuery(text);
     if (!text.trim()) {setQuery('');return;}
     // Folder membership may have just changed; search the saved server snapshot.
     if (currentGroup && !(await saverRef.current.save(snapshotRef.current))) return;
@@ -980,8 +976,8 @@ function DesktopContent({ initial, userId, workspaceName, organizationName, onOp
 
   return <div className={`album-desktop acp-page acp-smart-page acp-layout-sidebar acp-refined acp-folders has-collection-toolbar${columnBrowsing ? ' acp-column-mode' : ''}${selectingAlbums && !dockInactive ? ' is-selecting-entries' : ''}${draggedFolderId ? ' is-dragging-folder' : ''}${draggedAlbumId !== null ? ' is-dragging-album' : ''}${sortSource ? ' is-sorting' : ''}`}>
     <div className="acp-workspace">
-      {!columnBrowsing && <aside className="acp-sidebar"><div className="acp-directory-surface" data-glass-host=""><GlassLayer tint={0.22} swell={false} /><div className="acp-directory-scroll">{directory}</div></div></aside>}
-      <main className="acp-main" ref={mainRef} id="desktop" data-desktop-section="desktop">
+      {!columnBrowsing && <aside className="acp-sidebar"><div className="acp-sidebar-directory" data-glass="readable">{directory}</div></aside>}
+      <main className={home ? "acp-main is-workspace-home" : "acp-main"} ref={mainRef} id="desktop" data-desktop-section="desktop">
         {!columnBrowsing && <>
           {currentGroup && <FolderBreadcrumb path={currentPath} ancestorsOnly onSelect={selectGroup} getDropProps={getGroupDropProps}
             className="acp-folder-breadcrumb acp-library-path" />}
@@ -1002,9 +998,7 @@ function DesktopContent({ initial, userId, workspaceName, organizationName, onOp
             ]} />}<button className="acp-icon desktop-directory-trigger" title="相册目录" aria-label="打开相册目录" onClick={() => setDirectoryOpen(true)}><IconListView /></button></div></div>
         {currentGroup && <AlbumSharingStatus folderId={currentGroup.id} unitId={initial.scope.unitId} suspended={sharingOpen}
           knownSharing={initial.sharingStatuses ? initial.sharingStatuses.folders?.[currentGroup.id] || null : undefined} />}
-        {(!sharedView || query) && !(mobileHeaderSearch && (currentGroup || workspaceSearch)) && <div className="acp-toolbar"><div className="acp-filters">
-          <FolderSearchForm folder={currentGroup} draft={draftQuery} onDraft={setDraftQuery} onSearch={search} />
-        </div></div>}</>}
+        </>}
         {saveError && <div className="desktop-save-error" role="alert">{saveError}{saverRef.current.canRetry() && <Button onClick={() => saverRef.current.save(snapshotRef.current)}>重试保存</Button>}<Button onClick={onReload}>重新加载</Button></div>}
         <span className="desktop-save-status" role="status">{saveStatus === 'saving' ? '正在保存…' : saveStatus === 'error' ? '未保存' : ''}</span>
         <div className="acp-content" key={columnBrowsing ? 'columns' : `${selected}-${view}`}>
@@ -1020,7 +1014,7 @@ function DesktopContent({ initial, userId, workspaceName, organizationName, onOp
           onEditFolder={(group) => {if (!canEditFolder(group)) return;setEditingGroup(group);setGroupName(group.name);setNewGroup(true);}} onEditAlbum={canEditAlbum ? (album) => {if (canEditAlbumInfo(album)) setEditingAlbum(album);} : undefined}
           onOrganize={organize} onOrder={() => setOrderModal('collections')} colors={myColors} getFolderDragProps={getFolderDragProps}
           getAlbumDragProps={getAlbumDragProps} getGroupDropProps={getGroupDropProps} dropTargetId={dropTargetId} maxDepth={MAX_FOLDER_DEPTH}
-          query={query} hideSearchForm={Boolean(mobileHeaderSearch && (currentGroup || workspaceSearch))} draftQuery={draftQuery} onSearch={search} onDraftQuery={setDraftQuery} searchResults={photoResults}
+          query={query} searchResults={photoResults}
           searchAlbums={filtered} view={view} onView={selectView} onManagePins={() => setPinsModal(true)} workspaceName={workspaceName} canOrganize={canOrganize}
           canEditFolder={canEditFolder} canEditAlbum={canEditAlbumInfo} canReorderFolders={canDeleteFolders}
           canDeleteAlbum={canDeleteAlbum} onDeleteAlbum={requestAlbumDelete} /> : query ? photoResults : sharedView ? <>
@@ -1094,22 +1088,22 @@ function DesktopContent({ initial, userId, workspaceName, organizationName, onOp
                 emptyText={sentCount === 0 && '你还没有把文件分享给其他小组'} />
             </div>}
           </> : home ? <>
-            {visiblePins.length > 0 && <section className="acp-pins-section" id="desktop-pins" data-desktop-section="pins"><span className="acp-section-spotlight" aria-hidden="true" /><div className="acp-section-heading"><div className="acp-section-name"><h2>我的置顶</h2><span className="acp-personal-label">仅自己可见</span></div><button className="acp-text-button" onClick={() => setPinsModal(true)}>管理 <IconSliders /></button></div>
+            {visiblePins.length > 0 && <section className="acp-pins-section" id="desktop-pins" data-desktop-section="pins"><span className="acp-section-spotlight" aria-hidden="true" /><div className="acp-section-heading"><div className="acp-section-name"><h2>我的置顶</h2><span className="acp-personal-label">仅自己可见</span></div></div>
               <div {...selectingAlbums ? {} : getSortListProps('pins')} className="acp-shortcuts-grid acp-pins-grid">{visiblePins.map((key) => {
                   const [type, id] = key.split(':');
-                  if (type === 'group') {const group = folderById(id, displayGroups);return group ? <AlbumShortcut key={key} onUnpin={() => togglePin(key)} group={group} groups={displayGroups} albums={enrichedAlbums} onSelect={selectGroup}
+                  if (type === 'group') {const group = folderById(id, displayGroups);return group ? <AlbumShortcut key={key} onUnpin={() => togglePin(key)} onManagePins={() => setPinsModal(true)} group={group} groups={displayGroups} albums={enrichedAlbums} onSelect={selectGroup}
                     selecting={selectingAlbums} selected={selectedFolderSet.has(id)} onToggle={() => toggleFolderSelection(id)}
                     sortDragProps={selectingAlbums ? {} : getSortDragProps('pins', key)} sortDropProps={selectingAlbums ? {} : getSortDropProps('pins', key, group)} dropTargetId={dropTargetId} /> : null;}
                   if (type === 'shared-folder') {
                     const folder = receivedFolders.find((item) => String(item.id) === id);
                     if (!folder || selectingAlbums) return null;
                     const group = { id: key, name: folder.albumName, layout: 'stack', sharing: receivedFolderSharing(folder) };
-                    return <AlbumShortcut key={key} onUnpin={() => togglePin(key)} group={group} summary={sharedFolderSummary(folder)}
+                    return <AlbumShortcut key={key} onUnpin={() => togglePin(key)} onManagePins={() => setPinsModal(true)} group={group} summary={sharedFolderSummary(folder)}
                     onSelect={() => onOpenSharedFolder?.(folder.id)}
                     sortDragProps={getSortDragProps('pins', key)} sortDropProps={getSortDropProps('pins', key)} />;
                   }
                   const album = pinnableAlbums.find((item) => String(item.id) === id);
-                  return album ? <AlbumShortcut key={key} onUnpin={() => togglePin(key)} album={album} albums={enrichedAlbums} onOpen={setOpened}
+                  return album ? <AlbumShortcut key={key} onUnpin={() => togglePin(key)} onManagePins={() => setPinsModal(true)} album={album} albums={enrichedAlbums} onOpen={setOpened}
                   selecting={selectingAlbums} selected={selectedAlbumSet.has(album.id)} onToggle={() => toggleAlbumSelection(album.id)}
                   sortDragProps={selectingAlbums ? {} : getSortDragProps('pins', key, album)} sortDropProps={selectingAlbums ? {} : getSortDropProps('pins', key)} /> : null;
                 })}</div></section>}
@@ -1146,7 +1140,7 @@ function DesktopContent({ initial, userId, workspaceName, organizationName, onOp
         <span className="acp-section-spotlight" aria-hidden="true" />
       </main>
     </div>
-    {!query && !sharedView && <AlbumActionBar label={currentGroup ? '文件夹底部操作' : '小组空间底部操作'} variant="adaptive"
+    {!query && !sharedView && <AlbumActionBar label={currentGroup ? '文件夹底部操作' : '小组空间底部操作'} variant="workspace"
     selecting={selectingAlbums} selectedCount={selectedCount} inactive={dockInactive}
     onSelect={() => {setSelectingAlbums((value) => !value);setSelectedAlbumIds([]);setSelectedFolderIds([]);setCollectionToolsOpen(false);}}
     onDelete={requestSelectionDelete} deleteDisabled={!canDeleteSelection || deletingBusy}
@@ -1309,7 +1303,7 @@ function DesktopContent({ initial, userId, workspaceName, organizationName, onOp
   </div>;
 }
 
-export default function AlbumDesktop({ currentUser, workspaceInfo, onOpen, onShare, sharingOpen, sort, projectPreviews = [], folderStyle = 'glass', footer, onSearchScopeChange, searchRequest, mobileHeaderSearch }) {
+export default function AlbumDesktop({ currentUser, workspaceInfo, onOpen, onShare, sharingOpen, sort, projectPreviews = [], folderStyle = 'glass', footer, onSearchScopeChange, searchRequest }) {
   const route = useNavigation();
   const [initial, setInitial] = React.useState(null);
   const [error, setError] = React.useState('');
@@ -1352,5 +1346,5 @@ export default function AlbumDesktop({ currentUser, workspaceInfo, onOpen, onSha
   return <DesktopContent footer={footer} key={`${currentUser.id}-${workspaceInfo?.activeUnitId || 'legacy'}-${reload}`} initial={initial} userId={String(currentUser.id)} workspaceName={workspaceName}
   organizationName={currentUser.organizationName || currentUser.organization_name || '当前组织'} onOpen={onOpen} onShare={onShare} sharingOpen={sharingOpen} onOpenSharedFolder={openSharedFolder}
   onReload={() => setReload((n) => n + 1)} sort={sort} projectPreviews={projectPreviews} folderStyle={folderStyle}
-  onSearchScopeChange={onSearchScopeChange} searchRequest={searchRequest} mobileHeaderSearch={mobileHeaderSearch} />;
+  onSearchScopeChange={onSearchScopeChange} searchRequest={searchRequest} />;
 }

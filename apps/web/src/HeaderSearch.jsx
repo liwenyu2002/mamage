@@ -1,67 +1,116 @@
 import React from 'react';
-import { Globe2, Folder, Images, Search } from 'lucide-react';
+import { Check, Folder, Globe2, Images, X } from 'lucide-react';
+import { GlassButton } from './components/liquid-glass/glass-button';
 import { GlassLayer } from './components/liquid-glass/glass-layer';
-import { isComposingKey } from './utils/keyboard';
+import { IconSearch } from './ui/icons';
 
-export default function HeaderSearch({ groupRef, inputRef, submitRef, keyword, onChange, onClear, onSubmit,
-  onOpen, onClose, holdFocus, mobile, active, collapsedAlbum, personal, localLabel, location, suggestion }) {
-  const [scope, setScope] = React.useState('local');
-  const [focused, setFocused] = React.useState(false);
+export default function HeaderSearch({ groupRef, inputRef, submitRef, keyword, onChange, onClear, onSearch, scope, suggestion,
+  mobile, active, revealOnSubmit, onActiveChange, personal, location, defaultScope = 'local', keepFocusOnClear }) {
+  const [open, setOpen] = React.useState(false);
+  const [preferredScope, setPreferredScope] = React.useState(defaultScope);
+  const localScopeKey = scope?.key;
+  const selected = localScopeKey ? preferredScope : 'global';
+  const localLabel = scope?.type === 'album' ? '当前相册' : scope?.type === 'workspace' ? '当前小组' : '当前文件夹';
   const panelId = React.useId();
-  const selectGlobal = Boolean(localLabel && scope === 'global');
-  const showScopes = Boolean(localLabel && focused && (!mobile || active) && !personal);
-  const LocalIcon = collapsedAlbum ? Images : Folder;
+  const panelRef = React.useRef(null);
+  const expanded = open && Boolean(localScopeKey) && !personal;
+  const label = selected === 'local' ? `${localLabel}内智能检索` : '用自然语言搜索项目、照片、人物或场景';
+  const placeholder = mobile && !active ? '搜索' : selected === 'local' ? `在${localLabel}内搜索` : `试试：${suggestion}`;
 
-  React.useEffect(() => { setScope('local'); }, [location, localLabel]);
+  React.useEffect(() => setOpen(false), [location]);
+  React.useEffect(() => setPreferredScope(defaultScope), [localScopeKey, defaultScope]);
+  React.useEffect(() => { if (mobile && !active) setOpen(false); }, [mobile, active]);
 
-  return <form className="mamage-nav-search-group mamage-header-glass" ref={groupRef}
-    data-glass-host={personal ? undefined : ''} data-personal={personal} role={personal ? undefined : 'search'}
-    onFocus={() => setFocused(true)}
-    onBlur={event => {
-      if (!event.currentTarget.contains(event.relatedTarget)) {
-        setFocused(false);
-        onClose();
-      }
-    }}
-    onKeyDown={event => {
-      if (event.key !== 'Escape' || isComposingKey(event) || (!active && !showScopes)) return;
+  function activate() {
+    onActiveChange(true);
+    setOpen(true);
+  }
+
+  function close() {
+    setOpen(false);
+    onActiveChange(false);
+  }
+
+  function submit(target = selected) {
+    setPreferredScope(target);
+    if (!keyword.trim() || revealOnSubmit) {
+      onActiveChange(true, true);
+      setOpen(true);
+      return;
+    }
+    if (target === 'local' && keepFocusOnClear) {
+      inputRef.current?.focus({ preventScroll: true });
+      setOpen(false);
+    } else {
+      close();
+      if (mobile) inputRef.current?.blur();
+    }
+    onSearch(target);
+  }
+
+  function handleKeyDown(event) {
+    if (event.nativeEvent.isComposing || event.keyCode === 229) return;
+    if (event.key === 'Escape' && (expanded || mobile && active)) {
       event.preventDefault();
       event.stopPropagation();
-      setFocused(false);
-      onClose();
-      if (mobile && collapsedAlbum) submitRef.current?.focus({ preventScroll: true });
-      else if (mobile) inputRef.current?.blur();
-      else inputRef.current?.focus({ preventScroll: true });
-    }}
-    onSubmit={event => {
-      event.preventDefault();
-      onSubmit(selectGlobal ? 'global' : 'local');
-    }}>
-    {personal ? <span className="mamage-personal-header-label">MaMage · 个人工具</span> : <GlassLayer swell={false} />}
+      if (mobile) {
+        document.activeElement?.blur();
+        if (scope?.type === 'album') submitRef.current?.focus({ preventScroll: true });
+      } else inputRef.current?.focus();
+      close();
+    } else if (expanded && (event.key === 'ArrowDown' || event.key === 'ArrowUp')) {
+      const buttons = [...panelRef.current.querySelectorAll('button')];
+      const index = buttons.indexOf(event.target);
+      if (event.target === inputRef.current || index >= 0) {
+        event.preventDefault();
+        if (index < 0) buttons.find(button => button.getAttribute('aria-pressed') === 'true')?.focus();
+        else buttons[(index + (event.key === 'ArrowDown' ? 1 : -1) + buttons.length) % buttons.length].focus();
+      }
+    }
+  }
+
+  const choices = [{ value: 'global', label: '全局搜索', icon: Globe2 },
+    { value: 'local', label: localLabel, icon: scope?.type === 'album' ? Images : Folder }];
+
+  return <form ref={groupRef} className="mamage-nav-search-group mamage-header-glass" role={personal ? undefined : 'search'}
+    data-personal={personal} data-glass-host={personal ? undefined : ''} data-scope-open={expanded}
+    onBlur={event => { if (!event.currentTarget.contains(event.relatedTarget)) close(); }}
+    onKeyDown={handleKeyDown} onSubmit={event => { event.preventDefault(); submit(); }}>
+    {personal ? <span className="mamage-personal-header-label">MaMage · 个人工具</span> : <GlassLayer material="clear" swell={false} />}
     <div className="mamage-nav-search-field" data-has-keyword={Boolean(keyword)}>
-      <input ref={inputRef} className="mamage-nav-search-input"
-        aria-label={localLabel && !selectGlobal ? `${localLabel}内智能检索` : '用自然语言搜索项目、照片、人物或场景'}
-        aria-controls={showScopes ? panelId : undefined}
-        placeholder={mobile && !active ? collapsedAlbum ? '找图' : '搜索' : localLabel && !selectGlobal ? `在${localLabel}内搜索` : `试试：${suggestion}`}
-        value={keyword} onFocus={() => { if (mobile) onOpen(); }} onChange={event => onChange(event.target.value)}
-        onKeyDown={event => { if (event.key === 'Enter' && isComposingKey(event)) event.preventDefault(); }} />
+      <input ref={inputRef} className="mamage-nav-search-input" aria-label={label} autoComplete="off"
+        aria-controls={expanded ? panelId : undefined} placeholder={placeholder} value={keyword}
+        onFocus={activate} onClick={activate} onChange={event => { onChange(event.target.value); activate(); }}
+        onKeyDown={event => {
+          if (event.key === 'Enter' && (event.nativeEvent.isComposing || event.keyCode === 229)) event.preventDefault();
+        }} />
+      {expanded && <div className="mamage-search-scopes" id={panelId} ref={panelRef} role="group" aria-label="搜索范围">
+        {choices.map(({ value, label: title, icon: Icon }) => <button key={value} type="button"
+          aria-label={title} aria-pressed={selected === value} onPointerDown={event => {
+            if (event.button === 0) event.preventDefault();
+          }} onClick={() => submit(value)}>
+          <Icon aria-hidden="true" />
+          <span className="mamage-search-scope-copy"><strong>{title}</strong>
+            {value === 'local' && scope.name && <small title={scope.name}>{scope.name}</small>}
+          </span>
+          {selected === value && <Check className="mamage-search-scope-check" aria-hidden="true" />}
+        </button>)}
+      </div>}
       {keyword && <button type="button" className="mamage-search-clear" aria-label="清空搜索"
-        onPointerDown={holdFocus} onClick={onClear}>×</button>}
-      {(!collapsedAlbum || mobile) && <button type="submit" className="mamage-search-submit" ref={submitRef} aria-label="搜索"
-        onPointerDown={holdFocus} onClick={event => {
-          if (!collapsedAlbum || !mobile || active) return;
-          event.preventDefault();
-          onOpen(true);
-        }}><Search size={18} aria-hidden="true" /></button>}
+        onPointerDown={event => { if (keepFocusOnClear && document.activeElement === inputRef.current) event.preventDefault(); }}
+        onClick={() => {
+          if (keepFocusOnClear) {
+            inputRef.current?.focus({ preventScroll: true });
+            setOpen(false);
+          } else {
+            if (mobile) document.activeElement?.blur();
+            close();
+          }
+          onClear();
+        }}><X size={15} aria-hidden="true" /></button>}
+      <button ref={submitRef} type="submit" className="mamage-search-submit" aria-label="搜索"><IconSearch aria-hidden="true" /></button>
     </div>
-    <button type="submit" className="mamage-action-button is-primary mamage-desktop-search-button">搜索</button>
-    {showScopes && <div className="mamage-header-search-scopes" id={panelId} role="group" aria-label="搜索范围">
-      <button type="button" aria-pressed={!selectGlobal} onClick={() => { setScope('local'); inputRef.current?.focus(); }}>
-        <LocalIcon size={16} aria-hidden="true" />{localLabel}
-      </button>
-      <button type="button" aria-pressed={selectGlobal} onClick={() => { setScope('global'); inputRef.current?.focus(); }}>
-        <Globe2 size={16} aria-hidden="true" />全局搜索
-      </button>
-    </div>}
+    <GlassButton type="submit" material="tinted" size="sm" pull={false}
+      className="mamage-desktop-search-button bg-neutral-900 text-white">搜索</GlassButton>
   </form>;
 }

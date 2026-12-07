@@ -201,9 +201,11 @@ const artifacts = process.env.MAMAGE_FOLDER_SHARE_QA_DIR;
           assert.equal((await changed).status(), 200);
         };
         await page.goto(base);
-        const managePins = style === 'classic' ? page.getByRole('button', {name:'管理我的置顶'})
-          : page.locator('#desktop-pins').getByRole('button', {name:'管理'});
-        await managePins.click();
+        if (style === 'classic') await page.getByRole('button', { name: '管理我的置顶', exact: true }).click();
+        else {
+          await page.locator('#desktop-pins').getByRole('button', { name: /^更多置顶操作/ }).first().click();
+          await page.getByRole('menuitem', { name: '管理置顶', exact: true }).click();
+        }
         const pinDialog = page.getByRole('dialog', {name:'我的置顶'});
         const pinnedNames = pinDialog.locator('.acp-pins-order strong');
         assert.deepEqual(await pinnedNames.allTextContents(), ['测试共享文件夹','原相册']);

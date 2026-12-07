@@ -509,8 +509,7 @@ export default function TransferStation({ stationSelectionRef, onInternalShare, 
     onClick={() => open ? hideMenu() : setOpen(true)}
     draggable={canDragDraftPhotos} onDragStart={canDragDraftPhotos ? handleStationDragStart : undefined}
     {...(!canDragDraftPhotos ? launcherProps : {})}>
-    {open && isMobile ? <X aria-hidden="true" /> : <Archive aria-hidden="true" />}
-    {!isMobile && <span>中转站</span>}
+    {isMobile ? (open ? <X aria-hidden="true" /> : <Archive aria-hidden="true" />) : <span>中转站</span>}
     <span className="station-count">{count}</span>
   </GlassButton>;
 

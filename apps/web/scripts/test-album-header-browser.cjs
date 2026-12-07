@@ -341,6 +341,8 @@ async function checkViewport(browser, base, viewport, images) {
       if (hasWebGL) assert.equal(await settings.getAttribute('data-glass-tempo'), 'quick');
       await capture(page, viewport.width, 'settings');
       await page.keyboard.press('Tab');
+      await assertFocused(appearance.getByRole('button', { name: '关闭显示设置', exact: true }));
+      await page.keyboard.press('Tab');
       await assertFocused(dark);
       await page.keyboard.press('Space');
       assert.equal(await page.locator('html').getAttribute('data-glass-theme'), 'dark');
@@ -456,7 +458,6 @@ async function checkHeaderGlassNavigation(browser, base, images) {
     const scopes = header.getByRole('group', { name: '搜索范围' });
     assert.equal(await button(scopes, '当前相册').getAttribute('aria-pressed'), 'true');
     await button(scopes, '全局搜索').tap();
-    await header.getByRole('textbox', { name: '用自然语言搜索项目、照片、人物或场景' }).press('Enter');
     await page.waitForURL(url => url.searchParams.get('q') === '田径决赛' && !url.searchParams.has('projectId') && !url.searchParams.has('folder'));
     assert.deepEqual(state.writes, []);
     assert.deepEqual(state.errors, []);

@@ -27,8 +27,8 @@ async function main() {
     assert.doesNotMatch(await page.locator('body').innerText(), /整理建议|查看建议|确认归类/);
   };
   const chooseSort = async (page, label) => {
-    await page.getByRole('button', { name: '按活动日期排序', exact: true }).click();
-    const listbox = page.getByRole('listbox', { name: '按活动日期排序' });
+    await page.getByRole('combobox', { name: '按活动日期排序', exact: true }).click();
+    const listbox = page.getByRole('listbox');
     await listbox.waitFor();
     assert.ok(await listbox.evaluate(node => {
       const rect = node.getBoundingClientRect();
@@ -176,7 +176,8 @@ async function main() {
           const before = await pinOrder();
           await pinGrid.locator('button[draggable=true]').first().press('Alt+ArrowRight');
           assert.deepEqual(await pinOrder(), [before[1], before[0], ...before.slice(2)]);
-          await page.locator('#desktop-pins').getByRole('button', {name:'管理'}).click();
+          await page.locator('#desktop-pins').getByRole('button', { name: /^更多置顶操作/ }).first().click();
+          await page.getByRole('menuitem', { name: '管理置顶', exact: true }).click();
           const pinDialog = page.getByRole('dialog', {name:'我的置顶'});
           await pinDialog.getByTitle('向前移动').nth(1).click();
           await pinDialog.getByRole('button', {name:'关闭',exact:true}).click();

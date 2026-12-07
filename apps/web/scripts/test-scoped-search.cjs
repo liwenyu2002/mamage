@@ -137,7 +137,7 @@ async function main() {
       assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1));
       await page.locator('.scoped-search[aria-busy="false"]').waitFor();
       assert.equal(await page.getByText('检索完成 · 已显示 3 张', {exact:true}).count(), 0);
-      if (width <= 768) assert.equal(await page.getByRole('textbox', {name:'文件夹内智能检索', exact:true}).count(), 0);
+      assert.equal(await page.getByRole('textbox', { name: '当前文件夹内智能检索', exact: true }).count(), 1);
       if (artifactDir) await page.screenshot({ animations:'disabled', path: path.join(artifactDir, `folder-${style}-${width}.png`) });
 
       await page.getByRole('button', { name: '打开照片 照片11', exact: true }).click();
@@ -210,7 +210,7 @@ async function main() {
 
       await page.goto(base, { waitUntil: 'domcontentloaded' }); await page.locator('.album-desktop').waitFor();
       await openFolder('活动');
-      const local = page.getByRole('textbox', { name: width <= 768 ? '当前文件夹内智能检索' : '文件夹内智能检索', exact: true });
+      const local = page.getByRole('textbox', { name: '当前文件夹内智能检索', exact: true });
       const slowStart = requests.length;
       await local.fill('慢查询'); await local.press('Enter');
       await waitRequest(slowStart, request => request.q === '慢查询');
@@ -219,7 +219,7 @@ async function main() {
       await openFolder('空文件夹');
       releaseSlow?.();
       const emptyStart = requests.length;
-      const emptyInput = page.getByRole('textbox', { name: width <= 768 ? '当前文件夹内智能检索' : '文件夹内智能检索', exact: true });
+      const emptyInput = page.getByRole('textbox', { name: '当前文件夹内智能检索', exact: true });
       await emptyInput.fill('甲老师发言'); await emptyInput.press('Enter');
       await waitRequest(emptyStart, request => request.folderId === 'empty');
       await page.getByText('此范围内没有匹配的照片', { exact: true }).waitFor();
@@ -237,7 +237,9 @@ async function main() {
       await page.getByRole('alert').filter({hasText:'文件夹已移除或无权访问'}).waitFor();
       assert.equal(requests.length, missingStart, 'An unavailable folder must never be searched as the whole workspace');
       await page.getByRole('button', {name:'返回小组空间'}).click();
-      const workspaceInput = page.getByRole('textbox', {name:'小组空间智能检索', exact:true});
+      await page.locator('.mamage-nav-search-input').click();
+      await page.getByRole('group', { name: '搜索范围' }).getByRole('button', { name: '当前小组', exact: true }).click();
+      const workspaceInput = page.getByRole('textbox', { name: '当前小组内智能检索', exact: true });
       await workspaceInput.fill('开幕'); await workspaceInput.press('Enter');
       await page.getByRole('region', {name:'小组空间智能检索结果'}).waitFor();
       assert.ok(await page.locator('.scoped-search-resources').getByRole('button', {name:'开幕',exact:true}).isVisible(), 'Local workspace search includes folder names');

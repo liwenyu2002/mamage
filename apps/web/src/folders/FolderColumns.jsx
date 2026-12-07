@@ -1,4 +1,3 @@
-import FolderSearchForm from './FolderSearchForm';
 import FolderBreadcrumb from './FolderBreadcrumb';
 import CardActionMenu from './CardActionMenu';
 // Shared column navigation; all writes stay in the permission-aware workspace controller.
@@ -23,7 +22,7 @@ export default function FolderColumns({ groups, albums, sharedAlbums = [], share
   onOpenSharedFolder, savedSharedIds, onAddSharedAlbum, path, onSelect, onOpen, onCreate,
   onShareAlbum, onShareFolder,
   onPin, pins, onAppearance, onMove, onOrganize, onOrder, colors, getFolderDragProps, getAlbumDragProps,
-  getGroupDropProps, dropTargetId, maxDepth, query, hideSearchForm, draftQuery, onSearch, onDraftQuery,
+  getGroupDropProps, dropTargetId, maxDepth, query,
   searchAlbums, view, onView, onManagePins, workspaceName = '小组空间', canOrganize = false, onEditFolder, onCreateAlbum, onEditAlbum, footer,
   canEditFolder = () => false, canEditAlbum = () => false, canReorderFolders = false, canDeleteAlbum = () => false, onDeleteAlbum, searchResults,
   creationInDock = false, selecting = false, selectedAlbumIds = [], selectedFolderIds = [], selectableAlbumIds = [], selectableFolderIds = [], onToggleAlbum, onToggleFolder }) {
@@ -176,8 +175,6 @@ export default function FolderColumns({ groups, albums, sharedAlbums = [], share
       <div className="acp-column-title"><IconListView /><h1>小组空间</h1><span>{workspaceName}</span></div>
       {!parent && !virtualGroup && !selecting && (directSharedAlbums.length > 0 || sharedFolders.length > 0) &&
         <button className="acp-shared-entry" type="button" onClick={() => onView('shared')}>查看共享</button>}
-      {!hideSearchForm && <FolderSearchForm columns folder={parent} draft={draftQuery} onDraft={onDraftQuery}
-        onSearch={text => { setAlbumChoice(null); onSearch(text); }} />}
       {canReorderFolders && <button className="acp-icon" type="button" aria-label="调整本层文件夹顺序" title="调整本层文件夹顺序" onClick={onOrder} disabled={childFolders(parentId, groups).length < 2}><IconSliders /></button>}
       {!creationInDock && canOrganize && <button className="acp-icon" type="button" aria-label={`在${parent?.name || '小组空间'}新建文件夹`} title={path.length >= maxDepth ? `最多支持 ${maxDepth} 级文件夹` : '新建文件夹'} onClick={() => onCreate(parentId)}><IconPlus /></button>}
       {!creationInDock && onCreateAlbum && (!parent || parent.kind !== 'smart' && canEditFolder(parent)) && <button className="acp-icon" type="button" title="新建相册" aria-label="新建相册" onClick={() => onCreateAlbum(parent)}><IconSimilarStack /></button>}

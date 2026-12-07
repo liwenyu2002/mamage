@@ -400,3 +400,7 @@ body.mamage-viewer-open .album-action-bar { visibility: hidden; }
 .album-action-bar__select .detail-bottom-nav-icon { border-color: currentColor; color: inherit; }
 .album-action-bar__primary > span { pointer-events: none; }
 .album-action-bar__primary[data-drag-active] { outline: 2px solid currentColor; outline-offset: -2px; }
+
+.album-action-bar--workspace [data-slot="toolbar-group"][data-glass-host] { min-width: 0; }
+.album-action-bar--workspace .album-action-bar__select { padding-inline: 18px; }
+.album-action-bar--workspace .album-action-bar__primary { min-width: 42px; padding-inline: 11px; }

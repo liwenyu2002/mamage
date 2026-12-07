@@ -7,6 +7,7 @@ import { IconPlus, IconChevronRight, IconGridView, IconListView, IconStar, IconS
 import { childFolders, directFolderAlbums, folderById, folderPath, groupAlbums, folderPreviewItems, ROOT_DROP_ID } from './folderTree';
 import CardSharingStatus from '../CardSharingStatus';
 import { sharingStatusText } from '../utils/sharingStatus';
+import './directory.css';
 const EMPTY = Object.freeze([]);
 const DEFAULT_COLLECTION_COLOR = '#ffffff';
 const SUPPORTS_CONTAINER_UNITS = typeof CSS !== 'undefined' && CSS.supports('width', '1cqi');
@@ -121,7 +122,7 @@ export function CollectionCard({ group, groups = EMPTY, albums = EMPTY, onSelect
   </article>;
 }
 
-export function AlbumShortcut({ album, group, groups = EMPTY, albums = EMPTY, summary, onOpen, onSelect, sortDragProps, sortDropProps, dropTargetId, selecting = false, selected = false, onToggle, onUnpin }) {
+export function AlbumShortcut({ album, group, groups = EMPTY, albums = EMPTY, summary, onOpen, onSelect, sortDragProps, sortDropProps, dropTargetId, selecting = false, selected = false, onToggle, onUnpin, onManagePins }) {
   const items = group ? directFolderAlbums(group, albums) : [];
   const childCount = group ? childFolders(group.id, groups).length : 0;
   const name = group?.name || album.name;
@@ -140,13 +141,25 @@ export function AlbumShortcut({ album, group, groups = EMPTY, albums = EMPTY, su
       {(!onUnpin || selecting) && <IconChevronRight />}
     </button>
     {!selecting && onUnpin && <CardActionMenu name={name} subject="置顶" triggerLabel={`更多置顶操作 ${name}`}
-      triggerClass="acp-shortcut-menu-trigger" actions={[{ label: '取消置顶', Icon: IconStar, select: onUnpin }]} />}
+      triggerClass="acp-shortcut-menu-trigger" actions={[
+        { label: '取消置顶', Icon: IconStar, select: onUnpin },
+        onManagePins && { label: '管理置顶', Icon: IconSliders, select: onManagePins },
+      ]} />}
   </article>;
+}
+
+function DirectoryLink({ icon, children, count, folder = false, className = '', ...props }) {
+  return <button {...props} type="button" className={`acp-directory-link ${className}`}>
+    <span className={`acp-directory-symbol${folder ? ' is-collection' : ''}`} aria-hidden="true">{icon}</span>
+    <span className="acp-directory-label">{children}</span>
+    {count != null && <small className="acp-directory-count">{count}</small>}
+  </button>;
 }
 
 export function AlbumDirectory({ groups, albums, showPins, selected, view, isDesktop, activeSection, onView, onJump, onSelect, onCreate, getGroupDropProps, getFolderDragProps, dropTargetId, expandedFolders, onToggleFolder, desktopExpanded, onToggleDesktop, workspaceName, organizationName, canOrganize, onOpenShares, sharesCount }) {
   const treeId = React.useId();
   const selectedPath = folderPath(folderById(selected, groups), groups);
+  const desktopCurrent = isDesktop && activeSection === 'desktop';
   const renderFolder = (group, level = 0) => {
     const children = childFolders(group.id, groups);
     const expanded = expandedFolders.includes(group.id);
@@ -154,40 +167,44 @@ export function AlbumDirectory({ groups, albums, showPins, selected, view, isDes
     const ancestor = !active && selectedPath.some((item) => item.id === group.id);
     return <li key={group.id} className="acp-folder-node">
       <div {...getGroupDropProps(group)} className={`acp-folder-row${active ? ' is-selected' : ''}${ancestor ? ' is-ancestor' : ''}${dropTargetId === group.id ? ' is-drop-target' : ''}`}
-      style={{ '--folder-level': level, '--acp-accent': group.color, '--acp-tint': group.tint }}>
-        {children.length > 0 ? <button type="button" className="acp-folder-toggle" aria-label={`${expanded ? '收起' : '展开'} ${group.name}`} aria-expanded={expanded}
-        aria-controls={`${treeId}-${group.id}`} onClick={() => onToggleFolder(group.id)}><IconChevronRight /></button> : <span className="acp-folder-toggle-space" />}
-        <button {...getFolderDragProps(group)} type="button" className="acp-folder-link" aria-current={active ? 'page' : undefined} title={folderPath(group, groups).map((item) => item.name).join(' / ')} onClick={() => onSelect(group.id)}>
-          <span className="acp-directory-symbol is-collection"><GroupSymbol group={group} /></span><span>{group.name}</span><small>{groupAlbums(group, albums, groups).length}</small>
-        </button>
+      style={{ '--folder-level': level, '--acp-accent': group.color }}>
+        {children.length > 0 ? <button type="button" className="acp-directory-control acp-folder-toggle" aria-label={`${expanded ? '收起' : '展开'} ${group.name}`}
+          aria-expanded={expanded} aria-controls={`${treeId}-${group.id}`} onClick={() => onToggleFolder(group.id)}><IconChevronRight /></button> : <span className="acp-folder-toggle-space" />}
+        <DirectoryLink {...getFolderDragProps(group)} className="acp-folder-link" folder icon={<GroupSymbol group={group} />}
+          count={groupAlbums(group, albums, groups).length} aria-current={active ? 'page' : undefined}
+          title={folderPath(group, groups).map((item) => item.name).join(' / ')} onClick={() => onSelect(group.id)}>{group.name}</DirectoryLink>
       </div>
       {children.length > 0 && <ul id={`${treeId}-${group.id}`} className="acp-folder-children" hidden={!expanded}>{expanded && children.map((child) => renderFolder(child, level + 1))}</ul>}
     </li>;
   };
   return <nav className="acp-directory" aria-label="相册目录">
-    <div className="acp-directory-brand"><span className="acp-directory-team" aria-hidden="true"><IconGroupRescue /></span><div><strong>{workspaceName}</strong><small>{organizationName}</small></div></div>
-    <div className="acp-directory-links acp-directory-main-links">
-      <div className="acp-directory-links acp-directory-desktop-row"><button {...getGroupDropProps(null)} className={`acp-directory-desktop-link${isDesktop && activeSection === 'desktop' ? ' is-selected' : ''}${dropTargetId === ROOT_DROP_ID ? ' is-drop-target' : ''}`}
-        aria-current={isDesktop && activeSection === 'desktop' ? 'page' : undefined} aria-controls="desktop" onClick={() => onJump('desktop')}>
-        <span className="acp-directory-symbol"><IconGroupRescue /></span><span>小组空间</span></button>
-        {canOrganize && <button type="button" className="acp-directory-create" title="新建文件夹" aria-label="新建目录文件夹" onClick={onCreate}><IconPlus /></button>}
-        <button type="button" className="acp-directory-desktop-toggle" aria-label={`${desktopExpanded ? '收起' : '展开'}小组空间`} title={`${desktopExpanded ? '收起' : '展开'}小组空间`}
+    <div className="acp-directory-brand">
+      <span className="acp-directory-team" aria-hidden="true"><IconGroupRescue /></span>
+      <div><strong title={workspaceName}>{workspaceName}</strong><small>{organizationName}</small></div>
+    </div>
+    <div {...getGroupDropProps(null)} className={`acp-directory-desktop-row${desktopCurrent ? ' is-selected' : ''}${dropTargetId === ROOT_DROP_ID ? ' is-drop-target' : ''}`}>
+      <DirectoryLink icon={<IconGroupRescue />} aria-current={desktopCurrent ? 'page' : undefined}
+        aria-controls="desktop" onClick={() => onJump('desktop')}>小组空间</DirectoryLink>
+      {canOrganize && <button type="button" className="acp-directory-control acp-directory-create" title="新建文件夹" aria-label="新建目录文件夹" onClick={onCreate}><IconPlus /></button>}
+      <button type="button" className="acp-directory-control acp-directory-desktop-toggle"
+        aria-label={`${desktopExpanded ? '收起' : '展开'}小组空间`} title={`${desktopExpanded ? '收起' : '展开'}小组空间`}
         aria-expanded={desktopExpanded} aria-controls={`${treeId}-desktop-sections`} onClick={onToggleDesktop}><IconChevronRight /></button>
+    </div>
+    <div className="acp-directory-scroll">
+      <div id={`${treeId}-desktop-sections`} className="acp-directory-sections" hidden={!desktopExpanded}>
+        {showPins && <DirectoryLink icon={<IconStar />}
+          aria-current={isDesktop && activeSection === 'pins' ? 'location' : undefined}
+          aria-controls="desktop-pins" onClick={() => onJump('pins')}>我的置顶</DirectoryLink>}
+        <ul className="acp-folder-tree" aria-label="多级文件夹">
+          {desktopExpanded && childFolders(null, groups).map(group => renderFolder(group))}
+        </ul>
       </div>
     </div>
-    <div id={`${treeId}-desktop-sections`} className="acp-directory-links acp-directory-sections" aria-label="小组空间板块" hidden={!desktopExpanded}>
-      {showPins && <button className={isDesktop && activeSection === 'pins' ? 'is-selected' : ''}
-        aria-current={isDesktop && activeSection === 'pins' ? 'location' : undefined} aria-controls="desktop-pins" onClick={() => onJump('pins')}>
-        <span className="acp-directory-symbol"><IconStar /></span><span>我的置顶</span></button>}
-      <ul className="acp-folder-tree" aria-label="多级文件夹">{desktopExpanded && childFolders(null, groups).map((group) => renderFolder(group))}</ul>
+    <div className="acp-directory-utility">
+      {onOpenShares && <DirectoryLink icon={<IconShare />} count={sharesCount || undefined}
+        aria-current={view === 'shared' ? 'page' : undefined} onClick={onOpenShares}>共享</DirectoryLink>}
+      <DirectoryLink icon={<IconListView />} count={albums.filter((album) => !album.groups.length).length}
+        aria-current={selected === 'all' && view === 'unfiled' ? 'page' : undefined} onClick={() => onView('unfiled')}>未归类</DirectoryLink>
     </div>
-    <div className="acp-directory-links acp-directory-utility">
-      {onOpenShares ? <button type="button" className={view === 'shared' ? 'is-selected' : ''}
-      aria-current={view === 'shared' ? 'page' : undefined} onClick={onOpenShares}>
-        <span className="acp-directory-symbol"><IconShare /></span><span>共享</span>{sharesCount ? <small>{sharesCount}</small> : null}</button> : null}
-      <button className={selected === 'all' && view === 'unfiled' ? 'is-selected' : ''}
-      aria-current={selected === 'all' && view === 'unfiled' ? 'page' : undefined} onClick={() => onView('unfiled')}>
-      <span className="acp-directory-symbol"><IconListView /></span><span>未归类</span><small>{albums.filter((album) => !album.groups.length).length}</small></button></div>
-    <div className="acp-directory-foot"><span />当前小组织空间</div>
   </nav>;
 }

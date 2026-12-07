@@ -513,9 +513,9 @@ function AppSession() {
     const url = new URL(window.location.href);
     const projectId = url.searchParams.get('projectId');
     const folderId = url.searchParams.get('folder');
-    if (!projectId && folderId && folderSearchScope?.folderId === folderId) {
-      // Use the folder's save-before-search path for both search inputs.
-      setFolderSearchRequest({ q: query, folderId });
+    if (!projectId && folderSearchScope?.folderId === (folderId || 'all')) {
+      // Keep the folder workspace’s save-before-search behavior.
+      setFolderSearchRequest({ q: query, folderId: folderSearchScope.folderId });
       return;
     }
     if (query && !projectId && !folderId) {
@@ -799,9 +799,6 @@ function AppSession() {
     workspace={workspaceLabel} workspaceId={currentUser ? pageWorkspaceId : undefined}
     locationKey={headerLocationKey} locationCache={albumLocationCache} url={routeUrl} demo={isDemoPath} desktopSort={route.entry.views.desktopSort} /> : null;
   const albumMobileHeader = Boolean(currentProjectId && isMobileHeader);
-  const holdAlbumSearchFocus = event => {
-    if (albumMobileHeader && document.activeElement === headerSearchRef.current) event.preventDefault();
-  };
   const changeHeaderMenu = (menu, open) => {
     setHeaderPanel(current => open ? menu : current === menu ? null : current);
   };
@@ -984,10 +981,10 @@ function AppSession() {
       data-header-panel={mobileNavVisible ? 'navigation' : headerPanel || 'idle'}>
         <div className={`mamage-topbar${currentProjectId ? ' is-project-detail' : ''}`} data-create-visible={showCreateAlbum}>
           <div className="mamage-nav-brand-slot" ref={albumMobileHeader ? headerInfoRef : undefined}>
-            <div className="mamage-nav-brand-group mamage-header-glass" data-glass-host={albumMobileHeader || !isMobileHeader ? '' : undefined}
+            {isMobileHeader ? <div className="mamage-nav-brand-group mamage-header-glass" data-glass-host={albumMobileHeader ? '' : undefined}
               data-album-header-surface={albumMobileHeader ? '' : undefined}
               data-open={albumMobileHeader && projectInfoOpen}>
-              {(albumMobileHeader || !isMobileHeader) && <GlassLayer swell={false}
+              {albumMobileHeader && <GlassLayer swell={false}
                 tint={albumMobileHeader && projectInfoOpen ? .88 : .65} />}
               <div className="mamage-nav-brand-content" ref={headerAlbumContentRef}>
                 <div className="mamage-brand-area">
@@ -1013,32 +1010,36 @@ function AppSession() {
                 </div>
                 {albumMobileHeader ? albumHeaderInfo : null}
               </div>
-              {!isMobileHeader && <nav className="mamage-nav-links" aria-label="主导航">
+            </div> : <>
+              <GlassButton material="clear" pull={false} className="mamage-brand-button mamage-nav-home"
+                title="返回工作台首页" onClick={handleGoHome}>MaMage</GlassButton>
+              <nav className="mamage-nav-links" aria-label="主导航">
                 <GlassTabs aria-label="站点页面" className="mamage-nav-tabs"
                   value={navItems.some(item => item.key === selectedNav) ? selectedNav : null}
                   options={navItems.map(item => ({ value: item.key, label: item.label, 'aria-current': 'page' }))}
                   onValueChange={selectMainNav} onReselect={selectMainNav} onItemIntent={preloadNavItem} />
-              </nav>}
-            </div>
+              </nav>
+            </>}
           </div>
 
           <div className="mamage-nav-actions">
             <HeaderSearch groupRef={headerSearchGroupRef} inputRef={headerSearchRef} submitRef={headerSearchSubmitRef}
-              keyword={keyword} onChange={setKeyword} onSubmit={handleSearchSubmit} suggestion={searchSuggestion}
-              localLabel={currentProjectId ? '当前相册' : folderSearchScope?.folderId === 'all' ? '当前小组' : folderSearchScope ? '当前文件夹' : null}
-              location={route.url} mobile={isMobileHeader} active={headerPanel === 'search'} collapsedAlbum={Boolean(currentProjectId)}
-              personal={personalView} holdFocus={holdAlbumSearchFocus}
-              onOpen={focus => {
-                if (focus) {
-                  flushSync(() => setHeaderPanel('search'));
+              keyword={keyword} onChange={setKeyword} onSearch={handleSearchSubmit} suggestion={searchSuggestion}
+              scope={currentProjectId ? { type: 'album', key: currentProjectId, name: projectHeaderTitle }
+                : folderSearchScope ? { type: folderSearchScope.folderId === 'all' ? 'workspace' : 'folder',
+                  key: folderSearchScope.folderId, name: folderSearchScope.name } : null}
+              defaultScope={folderSearchScope?.folderId === 'all' && !routeUrl.searchParams.has('folder') ? 'global' : 'local'}
+              location={route.url} mobile={isMobileHeader} active={headerPanel === 'search'}
+              revealOnSubmit={Boolean(isMobileHeader && headerPanel && headerPanel !== 'search')}
+              personal={personalView} keepFocusOnClear={Boolean(currentProjectId)}
+              onActiveChange={(open, focus) => {
+                if (!open) setHeaderPanel(current => current === 'search' ? null : current);
+                else if (focus) {
+                  if (isMobileHeader) flushSync(() => setHeaderPanel('search'));
                   headerSearchRef.current?.focus({ preventScroll: true });
-                } else setHeaderPanel('search');
+                } else if (isMobileHeader) setHeaderPanel('search');
               }}
-              onClose={() => setHeaderPanel(current => current === 'search' ? null : current)}
-              onClear={() => {
-                if (currentProjectId) headerSearchRef.current?.focus({ preventScroll: true });
-                handleSearchClear();
-              }} />
+              onClear={handleSearchClear} />
 
             {showCreateAlbum ?
             <GlassButton material="clear" pull={false}
@@ -1239,7 +1240,7 @@ function AppSession() {
           <LazyPanel title="正在加载我的桌面"><AlbumDesktop folderStyle={folderStyle} footer={appFooter} currentUser={currentUser} workspaceInfo={workspaceInfo}
             onOpen={handleSelectProject} onShare={canShareWorkspace ? openAlbumShare : undefined} sharingOpen={workspacePanelOpen}
             sort={projectSort} projectPreviews={normalizedProjects}
-            onSearchScopeChange={setFolderSearchScope} searchRequest={folderSearchRequest} mobileHeaderSearch={isMobileHeader} /></LazyPanel> :
+            onSearchScopeChange={setFolderSearchScope} searchRequest={folderSearchRequest} /></LazyPanel> :
 
           <>
                   {projectToolbar}

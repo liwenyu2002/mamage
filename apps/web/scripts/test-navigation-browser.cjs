@@ -279,8 +279,11 @@ async function main() {
     },
     async pinCatalog(page) {
       await page.goto(base);
-      const manage = page.locator('#desktop-pins').getByRole('button', {name:'管理'});
-      await manage.click();
+      const manage = async () => {
+        await page.locator('#desktop-pins').getByRole('button', { name: /^更多置顶操作/ }).first().click();
+        await page.getByRole('menuitem', { name: '管理置顶', exact: true }).click();
+      };
+      await manage();
       const dialog = page.getByRole('dialog', {name:'我的置顶'});
       const choices = dialog.getByRole('checkbox');
       await choices.first().waitFor();
@@ -310,7 +313,7 @@ async function main() {
       await dialog.screenshot({path:path.join(screenshotDir,'pin-catalog-390.png')});
       assert.ok(await dialog.evaluate(node => node.scrollWidth <= node.clientWidth + 1));
       await dialog.getByRole('button', {name:'关闭',exact:true}).click();
-      await manage.click();
+      await manage();
       assert.equal(await search.inputValue(), '');
       assert.equal(await choices.count(), 40);
     },
@@ -3378,7 +3381,7 @@ async function main() {
     },
     async largeFolderRender(page) {
       await page.goto(base + '/?folder=events');
-      const input = page.getByRole('textbox', { name: '文件夹内智能检索', exact: true });
+      const input = page.getByRole('textbox', { name: '当前文件夹内智能检索', exact: true });
       await input.waitFor();
       const directory = page.locator('.acp-sidebar').getByRole('navigation', {name:'相册目录'});
       await directory.getByRole('button', {name:/Events Folder/}).waitFor();
@@ -3396,7 +3399,7 @@ async function main() {
       assert.equal(await rows.count(), 22);
       await page.evaluate(() => { window.fixtureFolderScans = 0; });
       await input.fill('晚会');
-      await page.waitForFunction(() => document.querySelector('input[aria-label="文件夹内智能检索"]')?.value === '晚会');
+      await page.waitForFunction(() => document.querySelector('input[aria-label="当前文件夹内智能检索"]')?.value === '晚会');
       const scans = await page.evaluate(() => window.fixtureFolderScans);
       console.log('full folder array lookups per draft change:', scans);
       assert.ok(scans < 30, 'Typing in one folder scanned the entire directory ' + scans + ' times');

@@ -24,7 +24,8 @@ export default function AlbumActionBar({
   const clipId = `album-dock-${React.useId().replace(/:/g, '')}`;
   const reader = variant === 'reader-album';
   const albumDock = reader || variant === 'adaptive-album';
-  const adaptive = variant === 'adaptive' || variant === 'adaptive-album';
+  const workspace = variant === 'workspace';
+  const adaptive = workspace || variant === 'adaptive' || variant === 'adaptive-album';
   const expanded = adaptive && (selecting || albumDock);
   const previousSelection = React.useRef(selecting);
   const selectButton = React.useRef(null);
@@ -45,8 +46,8 @@ export default function AlbumActionBar({
     return () => clearTimeout(timer);
   }, [variant, selecting]);
   if (selecting && selectionContent) return inactive ? null : selectionContent;
-  if (renderFunctions) return <GlassAlbumActionBar {...{
-    label, inactive, reader, onSelect, selectButton, functionsOpen, functionsRef, renderFunctions, onFunctionsOpenChange,
+  if (renderFunctions || (workspace && !selecting)) return <GlassAlbumActionBar {...{
+    label, inactive, reader, workspace, onSelect, selectButton, functionsOpen, functionsRef, renderFunctions, onFunctionsOpenChange,
     primaryProps, primaryLabel, primaryHint, primaryDisabled, dragActive,
   }} />;
   const outline = adaptiveOutline(expanded);
@@ -93,11 +94,11 @@ export default function AlbumActionBar({
   </nav>, document.body);
 }
 
-function GlassAlbumActionBar({ label, inactive, reader, onSelect, selectButton, functionsOpen, functionsRef,
+function GlassAlbumActionBar({ label, inactive, reader, workspace, onSelect, selectButton, functionsOpen, functionsRef,
   renderFunctions, onFunctionsOpenChange, primaryProps, primaryLabel, primaryHint, primaryDisabled, dragActive }) {
   const [dock, setDock] = React.useState(null);
   return createPortal(
-    <nav ref={setDock} className="album-action-bar" aria-label={label} inert={inactive} aria-hidden={inactive || undefined}>
+    <nav ref={setDock} className={workspace ? "album-action-bar album-action-bar--workspace" : "album-action-bar"} aria-label={label} inert={inactive} aria-hidden={inactive || undefined}>
       <GlassButtonGroup className="album-action-bar__toolbar" aria-label="相册底部按钮" tempo="quick">
         <GlassButtonGroup aria-label="主要操作" size="lg">
           <GlassButtonGroupItem ref={selectButton} aria-label="选择" aria-pressed={false}
@@ -107,10 +108,10 @@ function GlassAlbumActionBar({ label, inactive, reader, onSelect, selectButton, 
           </GlassButtonGroupItem>
           {!reader && <GlassButtonGroupItem {...primaryProps} aria-label={primaryLabel} disabled={primaryDisabled}
             className="album-action-bar__primary" data-drag-active={dragActive || undefined}>
-            <IconPlus aria-hidden="true" /><span>{primaryHint}</span>
+            <IconPlus aria-hidden="true" />{!workspace && <span>{primaryHint}</span>}
           </GlassButtonGroupItem>}
         </GlassButtonGroup>
-        <GlassPopover from="anchor" tempo="quick" modal="trap-focus" open={Boolean(functionsOpen && !inactive)}
+        {renderFunctions && <GlassPopover from="anchor" tempo="quick" modal="trap-focus" open={Boolean(functionsOpen && !inactive)}
           onOpenChange={onFunctionsOpenChange} softwarePanelPixelRatio={0.65}>
           <GlassButtonGroup aria-label="其他操作" size="lg" className="album-action-bar__functions">
             <GlassPopoverTrigger asChild>
@@ -120,7 +121,7 @@ function GlassAlbumActionBar({ label, inactive, reader, onSelect, selectButton, 
             </GlassPopoverTrigger>
           </GlassButtonGroup>
           {dock && renderFunctions(dock)}
-        </GlassPopover>
+        </GlassPopover>}
       </GlassButtonGroup>
     </nav>,
     document.body,

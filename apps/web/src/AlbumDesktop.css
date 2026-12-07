@@ -1,14 +1,15 @@
 @import './folders/albumLayout.css';
 
-.acp-directory-team { display: grid; place-items: center; box-sizing: border-box; width: 30px; height: 30px; flex: 0 0 30px; border: 1px solid #00000026; border-radius: 9px; color: #111; background: #ffffff80; box-shadow: inset 0 1px 0 #fff, 0 2px 6px #00000005; }
-.acp-directory-team svg { width: 21px; height: 21px; stroke-width: 1.6; }
-.acp-heading-actions .acp-time-sort { width: 174px; flex: 0 0 174px; }
-.acp-time-sort [data-slot="select-trigger"] { height: 38px; padding: 0 10px; font-size: 12px; }
+.acp-heading-actions .acp-time-sort { width: min(16rem, 46vw); flex: 0 1 16rem; }
+.acp-time-sort [data-slot="select-trigger"] { height: var(--workspace-control-height); }
 .acp-form > :is(p, ul) { margin: 0; overflow-wrap: anywhere; }
 
 .album-desktop.acp-page { min-height: 0; background: transparent; padding: 0 0 32px; }
 .album-desktop .acp-workspace { margin: 0; padding: 0; max-width: 1480px; margin-inline: auto; }
 .album-desktop .acp-content { min-width: 0; }
+@media (min-width: 821px) {
+  .album-desktop .is-workspace-home > .acp-page-heading { margin-bottom: 52px; }
+}
 .album-desktop .acp-page-heading h1 { display: block; overflow-wrap: anywhere; }
 .album-desktop .acp-page-heading h1 > span { display: inline-block; margin-inline-start: 10px; vertical-align: middle; }
 .acp-library-path.acp-folder-breadcrumb li > button {
@@ -257,8 +258,18 @@
   :is(.desktop-album-glass-trigger, .acp-collection-glass-trigger, .acp-shortcut-menu-trigger, .acp-heading-menu) {
   width: 44px; height: 44px; padding: 0;
 }
-.desktop-album .desktop-album-glass-trigger { position: absolute; inset-block-start: 6px; inset-inline-end: 6px; z-index: 2; }
+.desktop-album .desktop-album-glass-trigger { position: absolute; inset-block-start: 12px; inset-inline-end: 12px; z-index: 2; }
 .acp-collection-tools .acp-collection-glass-trigger { margin: 0; }
+.desktop-album .desktop-album-glass-trigger,
+.acp-shortcut .acp-shortcut-menu-trigger {
+  width: 28px; height: 28px; padding: 0; border-radius: 50%;
+}
+.acp-shortcut .acp-shortcut-menu-trigger { position: relative; margin-inline: 7px; }
+:is(.desktop-album-glass-trigger, .acp-shortcut-menu-trigger)::after {
+  content: '';
+  position: absolute;
+  inset: -8px;
+}
 
 @media (max-width: 370px) {
   .album-desktop .acp-heading-actions .acp-time-sort { flex: 1 1 135px; width: 135px; min-width: 0; }

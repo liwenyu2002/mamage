@@ -246,8 +246,8 @@ async function main() {
         });
         await step('workspace-dock', async () => {
           await home();
-          await inspect('workspace-dock-capsule', '.detail-bottom-nav--adaptive .album-dock-morph-surface', '::before');
-          await inspect('workspace-dock-primary', '.detail-bottom-nav--adaptive .detail-bottom-upload');
+          await inspect('workspace-dock-capsule', '.album-action-bar--workspace [data-glass-host]');
+          await workspaceDock.getByRole('button', { name: '新建相册或文件夹', exact: true }).waitFor();
           await workspaceDock.getByRole('button', { name: '选择', exact: true }).click();
           await page.getByRole('toolbar', { name: '所选内容操作' }).waitFor();
           await inspect('workspace-dock-expanded', '.detail-bottom-nav--adaptive .album-dock-morph-surface', '::before');
@@ -375,7 +375,7 @@ async function main() {
         });
         if (fallback) check(await page.evaluate(() => !document.createElement('canvas').getContext('webgl2')),
           'DingTalk fixture still exposes WebGL2');
-        check(result.surfaces.length === 22, `Expected all 22 material surfaces, got ${result.surfaces.length}`);
+        check(result.surfaces.length === 21, `Expected all 21 material surfaces, got ${result.surfaces.length}`);
         check(result.errors.length === 0, `Page errors: ${JSON.stringify(result.errors)}`);
         check(result.unexpectedRequests.length === 0, `Blocked external requests: ${JSON.stringify(result.unexpectedRequests)}`);
         check(result.writes.length === 0, `Unexpected writes blocked: ${JSON.stringify(result.writes)}`);

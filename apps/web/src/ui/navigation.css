@@ -1,4 +1,5 @@
 /* Layout only. All capsule materials are supplied by ui/glass.css. */
+:root { --workspace-control-height: 40px; }
 :root .mamage-header {
   background: transparent !important;
   border: 0 !important;
@@ -7,6 +8,7 @@
   -webkit-backdrop-filter: none !important;
   margin: 14px 24px 0;
   padding: 0;
+  font-family: system-ui, -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif;
 }
 :root .mamage-header::before, :root .mamage-header::after { content: none !important; }
 :root .mamage-header .mamage-topbar {
@@ -14,13 +16,17 @@
   flex-wrap: wrap;
   align-items: center;
   gap: 12px;
-  min-height: 48px;
+  min-height: var(--workspace-control-height);
   padding: 0;
 }
 :root .mamage-nav-brand-group { display: flex; align-items: center; gap: 10px; min-width: 0; padding: 6px 10px 6px 16px; border-radius: 28px; min-height: 48px; }
 .mamage-nav-brand-slot, .mamage-nav-brand-content { display: contents; }
-:root .mamage-nav-brand-group .mamage-brand-name { font-size: 18px; font-weight: 700; }
-:root .mamage-nav-brand-group .mamage-nav-links { border-left: 1px solid var(--glass-line); padding-left: 10px; }
+:root .mamage-nav-home {
+  max-width: none; overflow: visible; padding-inline: 16px; font: inherit; font-size: 18px; font-weight: 700;
+}
+:root .mamage-header.is-desktop-header :is(.mamage-nav-home, .mamage-nav-tabs) {
+  height: var(--workspace-control-height);
+}
 :root .mamage-nav-link { font-size: 13px; padding-inline: 10px; font-weight: 550; }
 :root .mamage-nav-link.is-active { background: var(--glass-active); color: var(--glass-ink); }
 :root .mamage-header .mamage-nav-actions { flex: 1 1 580px; display: flex; flex-wrap: wrap; gap: 10px; max-width: none; min-width: 0; width: auto; }
@@ -235,37 +241,43 @@
   outline: 1px solid var(--glass-focus);
   outline-offset: -2px;
 }
-:root .mamage-header .mamage-nav-brand-group .mamage-nav-links { border-left: 0; padding-left: 0; }
-:root .mamage-header .mamage-nav-tabs { padding: 3px; }
+:root .mamage-header .mamage-nav-tabs { padding: 4px; }
+:root .mamage-header.is-desktop-header :is(.mamage-nav-search-group, .mamage-user-menu, .mamage-user-chip, .glass-settings-trigger) {
+  min-height: var(--workspace-control-height);
+  height: var(--workspace-control-height);
+}
+:root .mamage-header.is-desktop-header .glass-settings-trigger { width: var(--workspace-control-height); }
+:root .mamage-header.is-desktop-header .mamage-user-menu { --account-head-height: var(--workspace-control-height); }
+:root .mamage-header.is-desktop-header .mamage-user-name { background: transparent; padding: 0 0 0 8px; }
+:root .mamage-header.is-desktop-header .mamage-user-email { color: var(--glass-muted); }
+:root .mamage-header.is-desktop-header .mamage-nav-search-group { border-radius: 999px; }
+:root .mamage-header.is-desktop-header .mamage-nav-search-input { font-family: inherit; }
 :root .mamage-header .mamage-create-album { display: inline-flex; align-items: center; gap: 6px; }
-.mamage-header-search-scopes {
-  position: absolute;
-  z-index: 22;
-  inset: calc(100% + 6px) 0 auto;
-  display: grid;
-  gap: 4px;
-  padding: 6px;
-  border: 1px solid var(--glass-line);
-  border-radius: 16px;
-  background: var(--glass-fallback-fill);
-  color: var(--glass-ink);
-  box-shadow: var(--glass-float-shadow);
+.mamage-nav-search-group[data-scope-open='true'] { z-index: 25; }
+.mamage-search-scopes {
+  position: absolute; top: calc(100% + 8px); left: 0; z-index: 1;
+  width: max(180px, 100%); display: grid; gap: 2px; padding: 5px;
+  border-radius: 16px; background: var(--glass-fallback-fill); color: var(--glass-ink);
+  box-shadow: var(--glass-edge), var(--glass-float-shadow);
 }
-.mamage-header-search-scopes button {
-  display: flex;
-  min-height: 40px;
-  align-items: center;
-  gap: 8px;
-  padding: 0 9px;
-  border: 0;
-  border-radius: 10px;
-  background: transparent;
-  color: inherit;
-  text-align: left;
-  font: inherit;
+.mamage-search-scopes > button {
+  display: flex; align-items: center; gap: 9px; min-width: 0; min-height: 40px; width: 100%; padding: 7px 9px;
+  text-align: left; font: inherit; font-size: 13px; color: inherit; background: transparent;
+  border: 0; border-radius: 11px; cursor: pointer;
 }
-.mamage-header-search-scopes button[aria-pressed='true'] { background: var(--glass-active); }
-.mamage-header-search-scopes button:focus-visible { outline: 1px solid var(--glass-focus); outline-offset: -2px; }
+.mamage-search-scopes > button:hover, .mamage-search-scopes > button:focus-visible { background: var(--glass-hover); }
+.mamage-search-scopes > button:focus-visible { outline: 1px solid var(--glass-focus); outline-offset: -1px; }
+.mamage-search-scopes > button > svg { width: 16px; height: 16px; flex: none; }
+.mamage-search-scopes .mamage-search-scope-check { margin-left: auto; }
+.mamage-search-scope-copy { min-width: 0; display: grid; gap: 2px; }
+.mamage-search-scope-copy > strong { font-weight: 550; }
+.mamage-search-scope-copy > small { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; color: var(--glass-muted); font-size: 11px; }
+:root .mamage-header .mamage-search-submit svg { width: 17px; height: 17px; }
+:root .mamage-header .mamage-search-submit { color: inherit; }
+:root .mamage-header.is-desktop-header .mamage-search-submit { display: none; }
+:root .mamage-header.is-desktop-header .mamage-search-clear { right: 2px; }
+:root .mamage-header.is-desktop-header .mamage-nav-search-input { padding-right: 8px; }
+:root .mamage-header.is-desktop-header .mamage-nav-search-field[data-has-keyword='true'] .mamage-nav-search-input { padding-right: 30px; }
 :root .mamage-header .mamage-mobile-nav-panel { transform-origin: top left; }
 :root .mamage-header .mamage-menu-trigger.is-back { -webkit-tap-highlight-color: transparent; }
 
