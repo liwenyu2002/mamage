@@ -79,7 +79,7 @@ async function download(page, button, directory, name) {
         await student.getByRole('button', { name: '完成', exact: true }).click();
         await student.locator('.mamage-account-group:not(.has-membership-notification)').waitFor();
         await student.locator('.mamage-user-chip').click();
-        await student.getByRole('combobox', { name: '切换工作空间', exact: true }).waitFor();
+        await student.getByRole('button', { name: '切换工作空间', exact: true }).waitFor();
         await student.keyboard.press('Escape');
 
         await root.goto(preview.urls[2] + '/account');

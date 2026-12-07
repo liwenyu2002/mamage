@@ -321,7 +321,7 @@ async function checkViewport(browser, base, viewport, images) {
       await account.focus();
       await page.keyboard.press('Enter');
       await assertExpanded(account, true);
-      const switchWorkspace = header.getByRole('combobox', { name: '切换工作空间' });
+      const switchWorkspace = header.getByRole('button', { name: '切换工作空间' });
       await switchWorkspace.waitFor();
       await page.keyboard.press('Tab');
       if (mobile) {
@@ -330,6 +330,16 @@ async function checkViewport(browser, base, viewport, images) {
       }
       await assertFocused(switchWorkspace);
       assert.match(await switchWorkspace.innerText(), new RegExp(workspaceName));
+      assert.equal(await switchWorkspace.locator('canvas, [data-glass-host]').count(), 0, 'Workspace picker shares the account surface');
+      const workspaceList = header.getByRole('list', { name: '可切换的工作空间', exact: true });
+      await switchWorkspace.press('Enter');
+      await workspaceList.waitFor();
+      assert.equal(await workspaceList.getByRole('button', { name: workspaceName, exact: true }).getAttribute('aria-current'), 'true');
+      await workspaceList.getByRole('button', { name: '学生摄影工作室', exact: true }).focus();
+      await page.keyboard.press('Escape');
+      await workspaceList.waitFor({ state: 'hidden' });
+      await assertFocused(switchWorkspace);
+      await assertExpanded(account, true);
       await capture(page, viewport.width, 'account');
       await page.keyboard.press('Escape');
       await assertFocused(account);
@@ -517,7 +527,7 @@ async function checkDesktopHeaderAlignment(browser, base, images) {
       if (width === 1156) assert.ok((await search.boundingBox()).width < searchBefore.width - 20, 'search gives up space for settings');
       await page.keyboard.press('Escape');
       await account.click();
-      await header.getByRole('combobox', { name: '切换工作空间' }).waitFor();
+      await header.getByRole('button', { name: '切换工作空间' }).waitFor();
       await aligned(width, zoom, 'account');
       await page.keyboard.press('Escape');
       await aligned(width, zoom, 'restored');
@@ -558,8 +568,8 @@ async function checkDirectEntries(browser, base, images) {
     await details.getByText(workspaceName, { exact: true }).waitFor();
     const account = button(header, `${userName}，账户菜单`);
     await account.tap();
-    await header.getByRole('combobox', { name: '切换工作空间' }).click();
-    await page.getByRole('option', { name: '学生摄影工作室', exact: true }).click();
+    await header.getByRole('button', { name: '切换工作空间' }).click();
+    await header.getByRole('list', { name: '可切换的工作空间' }).getByRole('button', { name: '学生摄影工作室', exact: true }).click();
     await page.waitForURL(base + '/');
     await page.locator('.mamage-header .mamage-user-chip').waitFor();
     assert.deepEqual(state.writes, [{ unitId: 2 }]);

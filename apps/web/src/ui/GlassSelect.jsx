@@ -4,7 +4,7 @@ import { GlassSelect as KitSelect } from '../components/liquid-glass/glass-selec
 // The kit identifies options by string. Gallery callers also use numeric IDs
 // and an empty string for choices such as “所有人”.
 export default function GlassSelect({ label, value, options = [], onChange, placeholder = '请选择',
-  disabled, upward, container, tinted, className = '', name, ref, id, required, 'aria-label': ariaLabel,
+  disabled, upward, container, className = '', name, ref, id, required, 'aria-label': ariaLabel,
   'aria-labelledby': labelledBy }) {
   const selected = options.find(option => String(option.value) === String(value));
   // The SDK names the combobox from SelectLabel. Keep the visible caption
@@ -13,7 +13,7 @@ export default function GlassSelect({ label, value, options = [], onChange, plac
     ? <><span aria-hidden="true">{label}</span><span className="sr-only">{ariaLabel}</span></>
     : label;
   return <KitSelect
-    tempo="quick" tinted={tinted}
+    tempo="quick"
     opening="anchor"
     ref={ref} container={container} className={`mamage-glass-field mamage-glass-select ${className}`} label={fieldLabel}
     triggerId={id} ariaLabel={ariaLabel || (!label && !labelledBy ? placeholder : undefined)}

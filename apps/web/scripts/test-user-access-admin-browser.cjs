@@ -239,10 +239,10 @@ async function main() {
           assert.equal(await editor.getByRole('combobox', { name: '校园影像社的角色' }).inputValue(), '', 'New groups grant no default membership');
           await editor.getByRole('button', { name: '取消', exact: true }).click();
           await page.locator('.mamage-user-chip').click();
-          const switchWorkspace = page.getByRole('combobox', { name: '切换工作空间' });
+          const switchWorkspace = page.getByRole('button', { name: '切换工作空间' });
           assert.match(await switchWorkspace.innerText(), /学生事务中心/, 'Renaming or adding a group does not switch workspaces');
           await switchWorkspace.click();
-          await page.getByRole('option', { name: '校园影像社', exact: true }).waitFor();
+          await page.getByRole('list', { name: '可切换的工作空间' }).getByRole('button', { name: '校园影像社', exact: true }).waitFor();
           await page.keyboard.press('Escape');
           await switchWorkspace.waitFor();
           await page.keyboard.press('Escape');

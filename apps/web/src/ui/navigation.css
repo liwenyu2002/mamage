@@ -91,34 +91,33 @@
   background: var(--glass-line);
   margin: 0 4px 4px;
 }
-.mamage-account-portal { pointer-events: auto; }
-.mamage-user-menu-panel .mamage-workspace-control {
-  width: 100%;
-  min-width: 0;
-  padding-inline: 4px;
-  gap: 5px;
+.mamage-workspace-control { min-width: 0; }
+.mamage-workspace-control > button { width: 100%; }
+.mamage-workspace-value { flex: 1; min-width: 0; display: grid; gap: 2px; }
+.mamage-workspace-value small { color: var(--glass-muted); font-size: 11px; font-weight: 500; }
+.mamage-workspace-value > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.mamage-workspace-control .mamage-workspace-chevron { width: 14px; height: 14px; transition: transform 150ms ease; }
+.mamage-workspace-control[data-expanded="true"] .mamage-workspace-chevron { transform: rotate(180deg); }
+.mamage-workspace-options {
+  list-style: none;
+  margin: 1px 2px 3px 26px;
+  padding: 0 2px 0 0;
+  max-height: min(168px, 30vh);
+  overflow-y: auto;
 }
-.mamage-workspace-control [data-slot="select-label"] {
-  padding-inline: 4px;
-  color: var(--glass-muted);
-  font-size: 12px;
+.mamage-workspace-options:not([hidden]) { animation: mamage-workspaces-reveal 150ms ease-out; }
+@keyframes mamage-workspaces-reveal { from { opacity: .6; } }
+.mamage-user-menu-panel .mamage-workspace-options [data-workspace-row] { width: 100%; font-weight: 500; justify-content: space-between; }
+.mamage-workspace-options > li > button > span { min-width: 0; overflow-wrap: anywhere; }
+.mamage-workspace-options > li > button[aria-current] { font-weight: 650; }
+.mamage-user-menu-panel .mamage-workspace-options [aria-current] > svg { width: 14px; height: 14px; }
+@media (prefers-reduced-motion: reduce) {
+  .mamage-workspace-options:not([hidden]) { animation: none; }
+  .mamage-workspace-control .mamage-workspace-chevron { transition: none; }
 }
-.mamage-user-menu-panel .mamage-workspace-control [role="combobox"] {
-  height: 36px;
-  gap: 6px;
-  padding-inline: 10px;
-  border: 0;
-  color: var(--glass-ink);
-  font: inherit;
-  font-size: 13px;
-}
-.mamage-user-menu-panel .mamage-workspace-control [role="combobox"]:not([data-glass-ready]) {
-  background: var(--app-raised, #f5f5f6);
-}
-.mamage-workspace-control [role="combobox"] > svg { width: 14px; height: 14px; }
 .mamage-account-actions { display: grid; gap: 2px; }
 .folder-style-menu + .mamage-account-actions { padding-block: 4px; border-top: 1px solid var(--glass-line); }
-.mamage-user-menu-panel [data-account-action] {
+.mamage-user-menu-panel :is([data-account-action], [data-workspace-row]) {
   display: flex;
   align-items: center;
   gap: 9px;
@@ -134,11 +133,12 @@
   text-align: start;
   cursor: pointer;
 }
-.mamage-user-menu-panel [data-account-action]:hover { background: var(--glass-selection-rail); }
-.mamage-user-menu-panel [data-account-action]:focus-visible,
+.mamage-user-menu-panel :is([data-account-action], [data-workspace-row]):hover:not(:disabled) { background: var(--glass-selection-rail); }
+.mamage-user-menu-panel :is([data-account-action], [data-workspace-row]):focus-visible,
 .mamage-account-summary > button:focus-visible { outline: 2px solid var(--glass-focus); outline-offset: -2px; }
-.mamage-user-menu-panel [data-account-action] > svg { flex: none; width: 16px; height: 16px; }
+.mamage-user-menu-panel :is([data-account-action], [data-workspace-row]) > svg { flex: none; width: 16px; height: 16px; }
 .mamage-user-menu-panel [data-account-action] > .membership-menu-count { margin-inline: auto 0; }
+.mamage-user-menu-panel [data-workspace-row]:disabled { cursor: wait; opacity: .6; }
 .mamage-user-menu-panel .mamage-account-logout { color: var(--glass-danger-ink); }
 :root .mamage-header.is-desktop-header.is-project-detail { margin-bottom: 0; padding-bottom: 0; }
 :root .mamage-header.is-desktop-header.is-project-detail .mamage-nav-search-field { max-width: none; }
@@ -301,7 +301,7 @@
   cursor: pointer;
 }
 .mamage-account-summary > button svg { width: 16px; height: 16px; }
-:root .mamage-user-menu[data-compact="true"] :is([data-account-action], .mamage-workspace-control [role="combobox"]) {
+:root .mamage-user-menu[data-compact="true"] :is([data-account-action], [data-workspace-row]) {
   min-height: 44px;
 }
 :root .mamage-account-summary .mamage-user-name { justify-content: flex-start; padding: 0; background: none; font-size: 15px; }

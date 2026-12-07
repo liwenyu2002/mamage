@@ -38,13 +38,11 @@ export type GlassSelectProps = {
   opening?: 'stretch' | 'anchor'
   /** `quick`: it opens in 250 ms and shuts in 200 (Emil Kowalski's timings for a list that opens), the same motion played faster. Default: the page's tempo (`setGlassTempo`), else `default`, the time it was made with. */
   tempo?: GlassTempo
-  /** Take the glass tint from the trigger background. */
-  tinted?: boolean
   className?: string
 }
 
 export function GlassSelect({ label, options, value, defaultValue, onValueChange, placeholder, disabled, name, tempo,
-  ref, container, side, ariaLabel, labelledBy, triggerId, required, tinted, opening = 'stretch', className = '' }: GlassSelectProps) {
+  ref, container, side, ariaLabel, labelledBy, triggerId, required, opening = 'stretch', className = '' }: GlassSelectProps) {
   const anchored = opening === 'anchor'
   const popup = useGlassPopup({
     matchWidth: true,
@@ -69,7 +67,6 @@ export function GlassSelect({ label, options, value, defaultValue, onValueChange
         {label != null && <SelectLabel className="text-sm font-medium text-neutral-900 dark:text-white">{label}</SelectLabel>}
         <SelectTrigger
           data-glass-host=""
-          data-glass-fill={tinted ? '' : undefined}
           id={triggerId}
           aria-label={ariaLabel}
           aria-labelledby={labelledBy}

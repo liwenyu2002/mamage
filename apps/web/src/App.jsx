@@ -8,7 +8,7 @@ import { setStationUser } from './services/transferStore';
 import React from 'react';
 import { flushSync } from 'react-dom';
 import useMaxWidth from './useMaxWidth';
-import { Typography, Button, Empty, Card, Toast, GlassSelect } from './ui';
+import { Typography, Button, Empty, Card, Toast } from './ui';
 import ProjectCard from './ProjectCard';
 import { pickProjectPreviewSrc } from './utils/projectPreviewPhotos';
 import AlbumSharingStatus from './AlbumSharingStatus';
@@ -33,7 +33,7 @@ import { GlassTabs } from './components/liquid-glass/glass-tabs';
 import { GlassLayer, followGlass } from './components/liquid-glass/glass-layer';
 import { GlassButton } from './components/liquid-glass/glass-button';
 import { Building2, LogOut, UserRound, UsersRound, Wrench } from 'lucide-react';
-import { GlassAccountMenu, HeaderDisplaySettings, HeaderNavigationMenu, useViewerAppearance } from './ui/Glass';
+import { AccountWorkspacePicker, GlassAccountMenu, HeaderDisplaySettings, HeaderNavigationMenu, useViewerAppearance } from './ui/Glass';
 import UiZoomControl, { useUiZoom, applyDocumentZoom } from './UiZoomControl';
 import { IconChevronLeft, IconChevronRight, IconPlus } from './ui/icons';
 import useNavigation, { useNavigationScroll } from './useNavigation';
@@ -1083,10 +1083,8 @@ function AppSession() {
                   </span> : null}
                   <IconChevronRight className="mamage-user-chevron" />
                 </>}>
-                {portalContainer => <>
                   {!personalOnly && <>
-                    {workspaceInfo && <GlassSelect className="mamage-workspace-control" label="当前工作空间"
-                      aria-label="切换工作空间" container={portalContainer} tinted value={workspaceInfo.activeUnitId || 'legacy'}
+                    {workspaceInfo && <AccountWorkspacePicker menuOpen={headerPanel === 'account'} value={workspaceInfo.activeUnitId || 'legacy'}
                       onChange={handleWorkspaceChange} disabled={workspaceSwitching}
                       options={[{ value: 'legacy', label: '历史相册' },
                         ...workspaceInfo.units.map(unit => ({ value: unit.id, label: unit.name }))]} />}
@@ -1123,7 +1121,6 @@ function AppSession() {
                   <button type="button" data-account-action className="mamage-account-logout" onClick={handleLogout}>
                     <LogOut aria-hidden="true" /><span>退出账号</span>
                   </button>
-                </>}
               </GlassAccountMenu> :
 
               <button

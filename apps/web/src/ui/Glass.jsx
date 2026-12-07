@@ -2,7 +2,7 @@ import React from 'react';
 import { GlassTabs } from '../components/liquid-glass/glass-tabs';
 import { GlassLayer, followGlass } from '../components/liquid-glass/glass-layer';
 import { IconSliders } from './icons';
-import { Menu, X } from 'lucide-react';
+import { Check, ChevronDown, Layers, Menu, X } from 'lucide-react';
 import { GlassPopover, GlassPopoverTrigger, GlassPopoverContent, GlassPopoverTitle, GlassPopoverClose } from '../components/liquid-glass/glass-popover';
 import { DEFAULT_GLASS_BLUR, GLASS_APPEARANCE_KEY, GLASS_APPEARANCE_EVENT, GLASS_BLUR_LEVELS, readGlassAppearance, normalizeGlassAppearance,
   applyGlassAppearance, saveGlassAppearance } from './glassAppearance';
@@ -44,7 +44,9 @@ function useGlassDisclosure(controlledOpen, onOpenChange, compact) {
     if (!open) return undefined;
     const outside = event => { if (!root.current?.contains(event.target)) setOpen(false); };
     const escape = event => {
-      if (event.key !== 'Escape' || root.current?.querySelector('[data-slot="select-trigger"][aria-expanded="true"]')) return;
+      if (event.key !== 'Escape') return;
+      const expandedSwitch = event.target instanceof Element && event.target.closest('.mamage-workspace-control[data-expanded="true"]');
+      if (expandedSwitch && root.current?.contains(expandedSwitch)) return;
       event.preventDefault(); event.stopPropagation();
       setOpen(false); trigger.current?.focus({ preventScroll: true });
     };
@@ -64,7 +66,6 @@ export function GlassAccountMenu({ label, triggerContent, compactContent, open: 
   const compact = compactContent != null;
   const { root, trigger, open, setOpen, id } = useGlassDisclosure(controlledOpen, onOpenChange, compact);
   const [headHeight, setHeadHeight] = React.useState(46);
-  const [portalContainer, setPortalContainer] = React.useState(null);
   React.useLayoutEffect(() => {
     // Reserve only the trigger's height; unfolding must not push the page down.
     const measure = () => setHeadHeight(trigger.current?.offsetHeight || 46);
@@ -86,7 +87,7 @@ export function GlassAccountMenu({ label, triggerContent, compactContent, open: 
           trigger.current?.focus({ preventScroll: true });
         }}><X aria-hidden="true" /></button>
       </div>}
-      {children(portalContainer)}
+      {children}
     </div></div>
   </div>;
   return <div className="mamage-user-menu" data-open={open} data-compact={compact} ref={root} style={{ '--account-head-height': `${headHeight}px` }}>
@@ -97,7 +98,45 @@ export function GlassAccountMenu({ label, triggerContent, compactContent, open: 
       {!compact ? panel : null}
     </div>
     {compact ? panel : null}
-    <div className="mamage-account-portal" ref={setPortalContainer} />
+  </div>;
+}
+
+export function AccountWorkspacePicker({ value, options, onChange, disabled, menuOpen }) {
+  const [expanded, setExpanded] = React.useState(false);
+  const trigger = React.useRef(null);
+  const listId = React.useId();
+  const current = options.find(option => String(option.value) === String(value));
+  React.useEffect(() => { if (!menuOpen) setExpanded(false); }, [menuOpen]);
+
+  const close = () => {
+    setExpanded(false);
+    trigger.current?.focus({ preventScroll: true });
+  };
+
+  return <div className="mamage-workspace-control" data-expanded={expanded} onKeyDown={event => {
+    if (!expanded || event.key !== 'Escape') return;
+    event.preventDefault();
+    event.stopPropagation();
+    close();
+  }}>
+    <button ref={trigger} type="button" data-workspace-row aria-label="切换工作空间" aria-describedby={`${listId}-current`}
+      aria-expanded={expanded} aria-controls={listId} disabled={disabled} onClick={() => setExpanded(open => !open)}>
+      <Layers aria-hidden="true" />
+      <span className="mamage-workspace-value">
+        <small>当前工作空间</small>
+        <span id={`${listId}-current`} title={current?.label}>{current?.label || '历史相册'}</span>
+      </span>
+      <ChevronDown className="mamage-workspace-chevron" aria-hidden="true" />
+    </button>
+    <ul className="mamage-workspace-options" id={listId} aria-label="可切换的工作空间" hidden={!expanded}>
+      {options.map(option => <li key={option.value}>
+        <button type="button" data-workspace-row aria-current={option === current || undefined} disabled={disabled}
+          onClick={() => option === current ? close() : onChange(option.value)}>
+          <span>{option.label}</span>
+          {option === current && <Check aria-hidden="true" />}
+        </button>
+      </li>)}
+    </ul>
   </div>;
 }
 
