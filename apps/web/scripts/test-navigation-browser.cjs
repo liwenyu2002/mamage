@@ -71,7 +71,7 @@ async function main() {
     if (origin !== base) {
       assert.deepEqual(await page.evaluate(() => [window.isSecureContext, Boolean(navigator.locks), Boolean(window.indexedDB)]), [false,false,true]);
     }
-    const drop = (tab, ids) => tab.locator('[data-transfer-station-root]').evaluate((element, batch) => {
+    const drop = (tab, ids) => tab.locator('.station-launcher').evaluate((element, batch) => {
       const transfer = new DataTransfer();
       transfer.setData('application/x-mamage-photo', JSON.stringify(batch.map(id=>({id,url:'/api/image/test.jpg'}))));
       element.dispatchEvent(new DragEvent('drop', {dataTransfer:transfer, bubbles:true, cancelable:true}));
