@@ -89,10 +89,6 @@
 }
 .album-desktop.has-collection-toolbar { padding-bottom: 170px; }
 .album-desktop.acp-page.acp-column-mode.has-collection-toolbar { padding-bottom: 90px; }
-.album-desktop.acp-page.acp-column-mode.has-collection-toolbar.is-selecting-entries { padding-bottom: 190px; }
-@media (max-width: 760px) {
-  .album-desktop.acp-page.acp-column-mode.has-collection-toolbar.is-selecting-entries { padding-bottom: 250px; }
-}
 .desktop-album.is-selected .project-card { outline: 2px solid #111; outline-offset: 3px; }
 .acp-collection.is-selected .acp-collection-glass, .acp-shortcut > button[aria-pressed='true'] { outline: 2px solid #111; outline-offset: 3px; }
 .acp-collection.is-selecting .acp-collection-tools { display: none; }
@@ -130,25 +126,6 @@
   transform: translateY(-2px) rotate(45deg);
 }
 .collection-album-check input:focus-visible + span { outline: 2px solid #111; outline-offset: 4px; }
-.collection-selection-toolbar {
-  position: fixed;
-  z-index: 1453;
-  left: 50%;
-  bottom: calc(max(18px, env(safe-area-inset-bottom)) + 96px);
-  transform: translateX(-50%);
-  display: flex;
-  justify-content: center;
-  flex-wrap: wrap;
-  gap: 6px;
-  width: max-content;
-  max-width: calc(100vw - 32px);
-  padding: 7px;
-  border-radius: 22px;
-  animation: collection-toolbar-enter 180ms cubic-bezier(.2,.8,.2,1);
-}
-.collection-selection-toolbar:not([data-glass-ready]) { background: var(--liquid-glass-material-readable); }
-.collection-selection-toolbar .mamage-button { min-height: 38px; font-size: 12px; padding: 8px 12px; white-space: nowrap; }
-
 .collection-add-albums { display: flex; flex-direction: column; gap: 18px; }
 .collection-album-picker { max-height: min(420px, 48svh); overflow-y: auto; overscroll-behavior: contain; }
 .collection-album-picker > label { display: flex; align-items: center; gap: 12px; padding: 10px 2px; cursor: pointer; }
@@ -158,18 +135,6 @@
 .collection-album-picker > label > span { min-width: 0; display: grid; gap: 4px; }
 .collection-album-picker strong { font-size: 14px; overflow-wrap: anywhere; }
 .collection-album-picker small { font-size: 11px; overflow-wrap: anywhere; }
-@keyframes collection-toolbar-enter {
-  from { opacity: 0; transform: translate(-50%, 10px) scale(.97); }
-  to { opacity: 1; transform: translate(-50%, 0) scale(1); }
-}
-@media (max-width: 768px) {
-  .collection-selection-toolbar { bottom: calc(max(12px, env(safe-area-inset-bottom)) + 172px); }
-  .collection-selection-toolbar .mamage-button { padding: 8px 10px; }
-}
-@media (prefers-reduced-motion: reduce) {
-  .collection-selection-toolbar { animation: none; }
-}
-
 /* ── 首屏骨架：与真实布局同尺寸，避免白屏跳到内容的生硬感 ───────────── */
 .acp-skeleton { --acp-skeleton-base: #d7e0d9; --acp-skeleton-sheen: #eef3ef; opacity: 0; animation: acp-skeleton-appear .22s ease 180ms forwards; }
 .acp-skeleton .acp-main { padding-top: 6px; }

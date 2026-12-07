@@ -1,5 +1,4 @@
 import GalleryGlassSelect from './folders/GalleryGlassSelect';
-import { GlassLayer } from './components/liquid-glass/glass-layer';
 import { GlassLens } from './components/liquid-glass/glass-lens';
 import { FolderOrderModal, PinsModal } from './folders/AlbumOrderDialogs';
 import { workspaceHeaders } from './utils/workspaceHeaders.mjs';
@@ -13,7 +12,6 @@ import { orderKey, reorderItems, replaceOrderedItems } from './folders/useAlbumS
 import CardActionMenu from './folders/CardActionMenu';
 import React from 'react';
 import useDesktopSectionJump from './folders/useDesktopSectionJump';
-import { createPortal } from 'react-dom';
 import { Button, Input, MotionModal } from './ui';
 import { IconSearch, IconChevronRight, IconGridView, IconListView,
 IconClose, IconStar, IconSimilarStack, IconSliders, IconEditStroked, IconShare, IconTrash, IconPlus } from './ui/icons';
@@ -974,7 +972,34 @@ function DesktopContent({ initial, userId, workspaceName, organizationName, onOp
     </div>
   </section>;
 
-  return <div className={`album-desktop acp-page acp-smart-page acp-layout-sidebar acp-refined acp-folders has-collection-toolbar${columnBrowsing ? ' acp-column-mode' : ''}${selectingAlbums && !dockInactive ? ' is-selecting-entries' : ''}${draggedFolderId ? ' is-dragging-folder' : ''}${draggedAlbumId !== null ? ' is-dragging-album' : ''}${sortSource ? ' is-sorting' : ''}`}>
+  const selectionActions = [];
+  if (selectingAlbums && selectableCount > 0) {
+    const allSelected = selectedCount === selectableCount;
+    selectionActions.push({ key: 'all', label: allSelected ? '取消全选' : '全选', compactLabel: allSelected ? '清除' : undefined, onClick: () => {
+      setSelectedAlbumIds(allSelected ? [] : visibleAlbumItems.map(album => album.id));
+      setSelectedFolderIds(allSelected ? [] : visibleFolderItems.map(group => group.id));
+    } });
+    if (selectedCount > 0) {
+      const keys = [...selectedAlbums.map(album => `album:${album.id}`), ...selectedFolders.map(group => `group:${group.id}`)];
+      const allPinned = keys.every(key => pins.includes(key));
+      selectionActions.push({ key: 'pin', label: allPinned ? '取消置顶' : '置顶', icon: <IconStar fill={allPinned ? 'currentColor' : 'none'} aria-hidden="true" />,
+        onClick: () => setPins(old => keys.every(key => old.includes(key)) ? old.filter(key => !keys.includes(key)) : [...new Set([...old, ...keys])]) });
+      if (canEditAlbum && selectedCount === 1 && selectedAlbums.length === 1 && canEditAlbumInfo(selectedAlbums[0])) {
+        selectionActions.push({ key: 'edit', label: '编辑', icon: <IconEditStroked aria-hidden="true" />,
+          onClick: () => setEditingAlbum(selectedAlbums[0]) });
+      }
+      if (canEditFolder(currentGroup) && manualCollection && selectedAlbums.length && !selectedFolders.length) {
+        selectionActions.push({ key: 'remove', label: '移出', ariaLabel: '移出文件夹', icon: <IconClose aria-hidden="true" />,
+          onClick: () => setRemovingAlbums(true) });
+      }
+      if (canDeleteSelection) {
+        selectionActions.push({ key: 'delete', label: '删除', ariaLabel: '删除所选内容', icon: <IconTrash aria-hidden="true" />,
+          onClick: requestSelectionDelete, disabled: deletingBusy, danger: true });
+      }
+    }
+  }
+
+  return <div className={`album-desktop acp-page acp-smart-page acp-layout-sidebar acp-refined acp-folders has-collection-toolbar${columnBrowsing ? ' acp-column-mode' : ''}${draggedFolderId ? ' is-dragging-folder' : ''}${draggedAlbumId !== null ? ' is-dragging-album' : ''}${sortSource ? ' is-sorting' : ''}`}>
     <div className="acp-workspace">
       {!columnBrowsing && <aside className="acp-sidebar"><div className="acp-sidebar-directory" data-glass="readable">{directory}</div></aside>}
       <main className={home ? "acp-main is-workspace-home" : "acp-main"} ref={mainRef} id="desktop" data-desktop-section="desktop">
@@ -1143,23 +1168,8 @@ function DesktopContent({ initial, userId, workspaceName, organizationName, onOp
     {!query && !sharedView && <AlbumActionBar label={currentGroup ? '文件夹底部操作' : '小组空间底部操作'} variant="workspace"
     selecting={selectingAlbums} selectedCount={selectedCount} inactive={dockInactive}
     onSelect={() => {setSelectingAlbums((value) => !value);setSelectedAlbumIds([]);setSelectedFolderIds([]);setCollectionToolsOpen(false);}}
-    onDelete={requestSelectionDelete} deleteDisabled={!canDeleteSelection || deletingBusy}
-    primaryLabel="新建相册或文件夹" primaryHint="新建" primaryDisabled={!canCreateHere}
+    selectionActions={selectionActions} primaryLabel="新建相册或文件夹" primaryHint="新建" primaryDisabled={!canCreateHere}
     primaryProps={{ ref: creationOriginRef, onClick: () => beginCreation(currentGroup?.id || null) }} />}
-    {!query && !sharedView && selectingAlbums && !dockInactive && createPortal(<div className="collection-selection-toolbar" role="toolbar" aria-label="所选内容操作" data-glass-host="">
-      <GlassLayer tint={0.34} swell={false} />
-      <Button disabled={!selectableCount} onClick={() => {
-        const clear = selectedCount === selectableCount;
-        setSelectedAlbumIds(clear ? [] : visibleAlbumItems.map((album) => album.id));
-        setSelectedFolderIds(clear ? [] : visibleFolderItems.map((group) => group.id));
-      }}>{selectableCount > 0 && selectedCount === selectableCount ? '取消全选' : '全选'}</Button>
-      <Button icon={<IconStar />} disabled={!selectedCount} onClick={() => {
-        const keys = [...selectedAlbums.map((album) => `album:${album.id}`), ...selectedFolders.map((group) => `group:${group.id}`)];
-        setPins((old) => keys.every((key) => old.includes(key)) ? old.filter((key) => !keys.includes(key)) : [...new Set([...old, ...keys])]);
-      }}>{selectedCount > 0 && selectedAlbums.every((album) => pins.includes(`album:${album.id}`)) && selectedFolders.every((group) => pins.includes(`group:${group.id}`)) ? '取消置顶' : '置顶'}</Button>
-      {canEditAlbum && <Button icon={<IconEditStroked />} disabled={selectedCount !== 1 || selectedAlbums.length !== 1 || !canEditAlbumInfo(selectedAlbums[0])} onClick={() => setEditingAlbum(selectedAlbums[0])}>编辑</Button>}
-      {canEditFolder(currentGroup) && manualCollection && <Button icon={<IconClose />} disabled={!selectedAlbums.length || selectedFolders.length > 0} onClick={() => setRemovingAlbums(true)}>移出</Button>}
-    </div>, document.body)}
     {creatingInGroup && <React.Suspense fallback={null}><CreateAlbumModal visible={creationOpen} onClose={() => setCreationOpen(false)} createProject={createInCollection}
       createFolder={createFolderInCollection} parentName={creatingInGroup.name} allowAlbum={creatingInGroup.allowAlbum}
       initialType={creatingInGroup.initialType} presentation="dock" originRef={creationOriginRef}

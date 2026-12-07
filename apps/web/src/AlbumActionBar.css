@@ -401,6 +401,32 @@ body.mamage-viewer-open .album-action-bar { visibility: hidden; }
 .album-action-bar__primary > span { pointer-events: none; }
 .album-action-bar__primary[data-drag-active] { outline: 2px solid currentColor; outline-offset: -2px; }
 
-.album-action-bar--workspace [data-slot="toolbar-group"][data-glass-host] { min-width: 0; }
 .album-action-bar--workspace .album-action-bar__select { padding-inline: 18px; }
 .album-action-bar--workspace .album-action-bar__primary { min-width: 42px; padding-inline: 11px; }
+
+.album-action-bar[data-contextual-selection] {
+  inset-inline: 8px;
+  container-type: inline-size;
+  font-family: system-ui, -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif;
+}
+.album-action-bar[data-contextual-selection] .album-action-bar__main { flex-wrap: nowrap; }
+.album-action-bar[data-contextual-selection] :is(.album-action-bar__select, .album-action-bar__selection-action) {
+  height: 44px; min-width: 44px; padding-inline: 12px; gap: 5px; font-size: 14px;
+}
+.album-action-bar__selection-action.is-danger { color: var(--glass-danger-ink, #a13a3a); }
+.album-action-bar__selection-count {
+  opacity: .72;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+.album-action-bar__compact-label { display: none; }
+
+@container (max-width: 520px) {
+  .album-action-bar[data-contextual-selection] :is(.album-action-bar__select, .album-action-bar__selection-action) {
+    gap: 4px; padding-inline: 6px; font-size: 13px;
+  }
+  .album-action-bar[data-contextual-selection] .album-action-bar__select svg,
+  .album-action-bar__selection-action.has-icon .album-action-bar__selection-label,
+  .album-action-bar__selection-label.has-compact-label { display: none; }
+  .album-action-bar__compact-label { display: inline; }
+}

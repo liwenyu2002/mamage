@@ -250,7 +250,7 @@ async function main() {
           await workspaceDock.getByRole('button', { name: '新建相册或文件夹', exact: true }).waitFor();
           await workspaceDock.getByRole('button', { name: '选择', exact: true }).click();
           await page.getByRole('toolbar', { name: '所选内容操作' }).waitFor();
-          await inspect('workspace-dock-expanded', '.detail-bottom-nav--adaptive .album-dock-morph-surface', '::before');
+          await inspect('workspace-dock-selection', '.album-action-bar--workspace[data-contextual-selection] [data-glass-host]');
         });
         await step('album-card-menu', async () => {
           await page.goto(`${base}/?folder=root`);

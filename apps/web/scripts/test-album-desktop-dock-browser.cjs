@@ -95,16 +95,19 @@ async function main() {
         });
         const page = await context.newPage(); page.setDefaultTimeout(12000);
         page.on('pageerror', error => errors.push(error.message));
-        const dock = () => page.locator('.detail-bottom-nav--adaptive');
+        const dock = () => page.locator('.album-action-bar--workspace');
         const go = async folder => { await page.goto(base + (folder ? `/?folder=${folder}` : '')); await dock().waitFor(); };
         const openCreate = async () => {
-          await page.waitForFunction(() => !document.querySelector('.detail-bottom-nav--adaptive')?.classList.contains('is-morphing'));
           await dock().evaluate(node => Promise.all(node.getAnimations({ subtree: true }).map(animation => animation.finished.catch(() => {}))));
           const origin = await dock().getByRole('button', { name: '新建相册或文件夹' }).boundingBox();
           await dock().getByRole('button', { name: '新建相册或文件夹' }).click();
           const modal = page.getByRole('dialog', { name: '新建', exact: true }); await modal.waitFor();
           assert.equal(await dock().getAttribute('inert'), ''); assert.equal(await dock().isVisible(), false);
-          const originWidth = await modal.evaluate(node => Number.parseFloat(node.style.getPropertyValue('--album-dock-scale-x')) * node.offsetWidth);
+          const originWidth = await modal.evaluate(node => {
+            const [, right, , left] = node.style.getPropertyValue('--album-dock-inset').trim().split(/\s+/).map(Number.parseFloat);
+            const renderedWidth = node.getBoundingClientRect().width;
+            return renderedWidth - (left + right) * renderedWidth / node.offsetWidth;
+          });
           assert.ok(Math.abs(originWidth - origin.width) < 1, `form animation uses the actual primary button ref: ${JSON.stringify({ originWidth, origin })}`);
           return modal;
         };
@@ -129,7 +132,7 @@ async function main() {
         assert.match(await modal.innerText(), /创建到.*小组空间/s);
         await closeCreate(modal);
         await dock().getByRole('button', { name: '选择', exact: true }).click();
-        assert.ok(await dock().getByRole('button', { name: '删除所选内容' }).isDisabled());
+        assert.equal(await dock().getByRole('button', { name: '删除所选内容' }).count(), 0);
         await choose('文件夹', 'Root Folder');
         await dock().getByRole('button', { name: '完成选择，已选 1 项' }).waitFor();
         await dock().getByRole('button', { name: '删除所选内容' }).click();
@@ -206,10 +209,23 @@ async function main() {
           await dock().getByRole('button', { name: '完成选择，已选 25 项' }).waitFor();
           await page.getByRole('toolbar').getByRole('button', { name: '全选', exact: true }).click();
         }
-        assert.ok(await dock().getByRole('button', { name: '删除所选内容' }).isDisabled(), 'shared albums cannot be deleted even by an administrator');
+        assert.equal(await dock().getByRole('button', { name: '删除所选内容' }).count(), 0, 'shared albums cannot be deleted even by an administrator');
         await dock().getByRole('button', { name: /完成选择/ }).click();
         await dock().getByRole('button', { name: '选择', exact: true }).click();
-        await choose('相册', 'Album 1'); await choose('相册', 'Album 2'); await choose('文件夹', 'Child Folder');
+        await choose('相册', 'Album 1');
+        const selection = dock().getByRole('toolbar', { name: '所选内容操作' });
+        assert.equal(await selection.getByRole('button').count(), 6, 'single editable album exposes every applicable action');
+        assert.equal(await dock().getByRole('button', { name: '新建相册或文件夹' }).count(), 0);
+        assert.equal(await dock().locator('[data-glass-host]').count(), 1, 'the selection controls share a single glass surface');
+        for (const layoutWidth of [...new Set([width, 320])]) {
+          await page.setViewportSize({ width: layoutWidth, height: 960 });
+          const buttons = await selection.getByRole('button').evaluateAll(items => items.map(item => item.getBoundingClientRect().toJSON()));
+          assert.ok(buttons.every(({ top, left, right, width, height }) => Math.abs(top - buttons[0].top) < 1 &&
+            left >= 0 && right <= layoutWidth + 1 && width >= 44 && height >= 44), 'every control is reachable on one row');
+          if (artifacts) await page.screenshot({ path: path.join(artifacts, `selection-${style}-${layoutWidth}.png`), animations: 'disabled' });
+        }
+        await page.setViewportSize({ width, height: 960 });
+        await choose('相册', 'Album 2'); await choose('文件夹', 'Child Folder');
         failDelete = 2;
         await dock().getByRole('button', { name: '删除所选内容' }).click();
         modal = page.getByRole('dialog', { name: '确认删除相册' });
@@ -334,7 +350,7 @@ async function main() {
         await modal.getByRole('textbox', { name: /文件夹名称/ }).waitFor(); await closeCreate(modal);
         await dock().getByRole('button', { name: '选择', exact: true }).click();
         await choose('文件夹', 'Root Folder');
-        assert.ok(await dock().getByRole('button', { name: '删除所选内容' }).isDisabled(), 'a forged projects.delete permission does not grant workspace admin rights');
+        assert.equal(await dock().getByRole('button', { name: '删除所选内容' }).count(), 0, 'a forged projects.delete permission does not grant workspace admin rights');
         state.canOrganize = false; await go();
         assert.ok(await dock().getByRole('button', { name: '新建相册或文件夹' }).isDisabled());
         assert.deepEqual(errors, []); assert.deepEqual(unexpected, []);
