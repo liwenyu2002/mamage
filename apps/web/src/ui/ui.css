@@ -100,7 +100,7 @@
   flex-wrap: wrap;
 }
 
-.mamage-input-wrapper,
+.mamage-input-wrapper:where(:not(.mamage-kit-input)),
 .mamage-select-selection,
 .mamage-textarea-wrapper,
 .mamage-input-textarea-wrapper {
@@ -118,13 +118,13 @@
   box-shadow: var(--glass-edge);
 }
 
-.mamage-input-composite {
+.mamage-input-composite:where(:not(.mamage-kit-input)) {
   display: inline-flex;
   align-items: center;
   gap: 8px;
 }
 
-.mamage-input-inner {
+.mamage-input-inner:where(:not(.mamage-kit-input > *)) {
   width: 100%;
   min-width: 0;
   border: 0;
@@ -162,8 +162,8 @@
   line-height: 1;
 }
 
-:is(.mamage-input-wrapper, .mamage-select-selection, .mamage-textarea-wrapper):focus-visible,
-.mamage-input-composite:focus-within {
+:is(.mamage-input-wrapper:where(:not(.mamage-kit-input)), .mamage-select-selection, .mamage-textarea-wrapper):focus-visible,
+.mamage-input-composite:where(:not(.mamage-kit-input)):focus-within {
   border-color: var(--glass-focus);
   outline: 2px solid var(--glass-focus);
   outline-offset: 1px;
@@ -975,13 +975,21 @@
 .mamage-segmented button[aria-selected="true"],
 .mamage-segmented button[aria-pressed="true"] {
   z-index: 2;
-  border-color: var(--mamage-selected-border);
-  background: var(--mamage-selected-bg);
   color: var(--mamage-selected-color);
   font-weight: 700;
-  box-shadow: var(--glass-edge), 0 1px 3px #00000012;
 }
-.mamage-segmented button:where(:hover:not(:disabled)) { background: var(--glass-control-hover); }
+.mamage-segment-highlight {
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  border: 1px solid var(--mamage-selected-border);
+  border-radius: inherit;
+  background: var(--mamage-selected-bg);
+  box-shadow: var(--glass-edge), 0 1px 3px #00000012;
+  pointer-events: none;
+}
+.mamage-segmented[data-glass-moving] .mamage-segment-highlight { opacity: 0; }
+.mamage-segmented button:where(:hover:not(:disabled, [aria-selected="true"], [aria-pressed="true"])) { background: var(--glass-control-hover); }
 .mamage-segmented button:focus-visible,
 .mamage-glass-select-menu button:focus-visible { outline: 2px solid var(--glass-focus); outline-offset: -2px; }
 

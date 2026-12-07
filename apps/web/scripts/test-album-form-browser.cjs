@@ -51,9 +51,12 @@ async function main() {
           if (getComputedStyle(el).animationName !== 'album-dock-expand') throw new Error('Unexpected stacked modal animation');
           const animation = el.getAnimations().find(item => item.animationName === 'album-dock-expand');
           animation.pause(); animation.currentTime = 0;
-          const rect = el.getBoundingClientRect().toJSON();
+          const rect = el.getBoundingClientRect();
+          const clip = getComputedStyle(el).clipPath.match(/^inset\((.*?) round /);
+          if (!clip) throw new Error('Expected the dock animation to clip the pane');
+          const [top, right = top, bottom = top, left = right] = clip[1].split(/\s+/).map(parseFloat);
           animation.play();
-          return rect;
+          return { x: rect.x + left, y: rect.y + top, width: rect.width - left - right, height: rect.height - top - bottom };
         });
         assert(Math.abs(origin.width - circle.width) < 2 && Math.abs(origin.height - circle.height) < 2, 'Panel begins at the primary circle size');
         assert(Math.abs(origin.x - circle.x) < 2 && Math.abs(origin.y - circle.y) < 2, 'Panel grows from primary circle position');
@@ -216,10 +219,14 @@ async function checkLayout(page, viewport) {
     };
     const body = el.querySelector('.mamage-modal-body');
     const footer = el.querySelector('.mamage-modal-footer');
+    const pane = el.querySelector('.mamage-modal-content[data-glass-host]');
+    const canvas = pane?.querySelector(':scope > canvas');
     return {
-      surface: getComputedStyle(el.querySelector('.mamage-modal-content')).backgroundColor,
-      backdrop: getComputedStyle(el.querySelector('.mamage-modal-content')).backdropFilter,
+      surface: getComputedStyle(pane).backgroundColor,
+      backdrop: getComputedStyle(pane).backdropFilter,
+      glassReady: pane.hasAttribute('data-glass-ready'),
       fallback: document.documentElement.dataset.glassFallback === 'true',
+      canvasWidth: canvas?.getBoundingClientRect().width || 0,
       outline: getComputedStyle(el).outlineStyle,
       dialog: rect(el), header: rect(el.querySelector('.mamage-modal-header')), footer: rect(footer),
       body: { ...rect(body), scrollWidth: body.scrollWidth, clientWidth: body.clientWidth, scrollTop: body.scrollTop, scrollHeight: body.scrollHeight },
@@ -232,8 +239,8 @@ async function checkLayout(page, viewport) {
   });
   const parts = metrics.surface.match(/[\d.]+/g)?.map(Number) || [];
   const alpha = parts.length === 3 ? 1 : parts[3];
-  assert(metrics.fallback ? alpha >= .9 : alpha >= .8 && alpha < .9 && metrics.backdrop?.includes('blur('),
-    'Album editor uses readable glass and only the fallback is nearly opaque');
+  assert(metrics.glassReady ? alpha === 0 && metrics.backdrop === 'none' && metrics.canvasWidth > 0 : alpha >= (metrics.fallback ? .9 : .8),
+    'The official glass paints the pane with a readable fallback and no second CSS layer');
   assert.equal(metrics.outline, 'none', 'Dialog container has no programmatic focus outline');
   assert(metrics.dialog.x >= -1 && metrics.dialog.right <= viewport.width + 1, 'Dialog fits horizontally');
   assert(metrics.dialog.y >= -1 && metrics.dialog.bottom <= viewport.height + 1, 'Dialog fits vertically');

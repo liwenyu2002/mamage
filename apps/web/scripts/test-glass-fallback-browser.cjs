@@ -56,6 +56,11 @@ async function main() {
           localStorage.setItem('mamage_jwt_token', 'isolated-glass-fallback-fixture');
           localStorage.setItem('mamage-folder-style:v1:7', 'glass');
           if (!fallback) return;
+          // Exercise CSS fallbacks even on a Chromium host with a working GPU.
+          const getContext = HTMLCanvasElement.prototype.getContext;
+          HTMLCanvasElement.prototype.getContext = function(kind, ...args) {
+            return /^webgl|^experimental-webgl/.test(kind) ? null : getContext.call(this, kind, ...args);
+          };
           // Model a WebView that reports CSS support but cannot render backdrop blur.
           // Never set the application's fallback attribute or change its fill tokens.
           const install = () => {
@@ -100,7 +105,7 @@ async function main() {
         const page = await context.newPage(); page.setDefaultTimeout(7000);
         page.on('pageerror', error => result.errors.push(error.message));
         const inspect = async (name, selector, pseudo = null) => {
-          const locator = page.locator(selector).first(); await locator.waitFor({ state: 'visible' });
+          const locator = (typeof selector === 'string' ? page.locator(selector) : selector).first(); await locator.waitFor({ state: 'visible' });
           // Some legacy opacity transitions still run under reduced motion.
           await locator.evaluate(async node => {
             await new Promise(requestAnimationFrame);
@@ -117,10 +122,21 @@ async function main() {
             const ctx = canvas.getContext('2d'); ctx.clearRect(0, 0, 1, 1);
             ctx.fillStyle = css.backgroundColor; ctx.fillRect(0, 0, 1, 1);
             const rgba = [...ctx.getImageData(0, 0, 1, 1).data];
+            const inkNode = node.querySelector('h2, strong, [role="menuitem"]:not([data-disabled]), button:not([disabled]), label') || node;
+            const inkColor = getComputedStyle(inkNode).color;
+            ctx.clearRect(0, 0, 1, 1);
+            ctx.fillStyle = inkColor; ctx.fillRect(0, 0, 1, 1);
+            const ink = [...ctx.getImageData(0, 0, 1, 1).data];
+            const layer = node.querySelector(':scope > canvas');
+            const popup = node.hasAttribute('data-glass-popup');
+            const popupFrame = popup && !node.hasAttribute('data-glass-off') && layer?.width && layer.height
+              ? [...layer.getContext('2d').getImageData(Math.floor(layer.width / 2), Math.floor(layer.height / 2), 1, 1).data] : null;
+            const renderedGlass = !pseudo && (node.hasAttribute('data-glass-ready') || Boolean(popupFrame?.[3]));
+            const tintedGroup = node.matches('.album-action-bar [data-glass-host]');
             let opacity = 1;
             for (let element = node; element; element = element.parentElement) opacity *= Number(getComputedStyle(element).opacity);
             if (pseudo) opacity *= Number(css.opacity);
-            return { backgroundColor: css.backgroundColor, backgroundImage: css.backgroundImage, rgba,
+            return { ink, inkColor, renderedGlass, popup, popupFrame, tintedGroup, backgroundColor: css.backgroundColor, backgroundImage: css.backgroundImage, rgba,
               alpha: rgba[3] / 255, effectiveAlpha: rgba[3] / 255 * opacity, opacity,
               backdropFilter: css.backdropFilter || css.webkitBackdropFilter || 'none',
               content: css.content, display: css.display, visibility: css.visibility,
@@ -129,23 +145,48 @@ async function main() {
               width: rect.width, height: rect.height,
               supportsBackdrop: CSS.supports('backdrop-filter', 'blur(1px)') || CSS.supports('-webkit-backdrop-filter', 'blur(1px)') };
           }, pseudo);
-          result.surfaces.push({ name, selector, pseudo, ...material });
+          result.surfaces.push({ name, selector: String(selector), pseudo, ...material });
           check(material.width > 0 && material.height > 0 && material.display !== 'none' && material.visibility === 'visible', `${name}: surface is not rendered`);
           if (pseudo) check(material.content !== 'none', `${name}: pseudo material is absent`);
           check(fallback ? material.rootFallback === 'true' : material.rootFallback === null,
             `${name}: root fallback should be ${fallback ? 'true' : 'absent'}, got ${material.rootFallback}`);
-          if (fallback) {
+          if (material.renderedGlass) {
+            check(!fallback, `${name}: GPU material unexpectedly active in the no-WebGL fixture`);
+            check(material.alpha === 0 && material.backdropFilter === 'none',
+              `${name}: rendered glass host should leave its CSS fill and backdrop transparent`);
+          } else if (fallback) {
             check(material.backdropFilter === 'none', `${name}: forced blur override was ineffective`);
-            check(material.effectiveAlpha >= .9, `${name}: no-blur fill alpha ${material.effectiveAlpha.toFixed(3)} < 0.9`);
+            // The kit supplies 86% fill for its card menus. Keep the stronger threshold on app panels.
+            const minAlpha = ['album-card-menu', 'site-dark-menu'].includes(name) ? .85 : .9;
+            check(material.effectiveAlpha >= minAlpha, `${name}: no-blur fill alpha ${material.effectiveAlpha.toFixed(3)} < ${minAlpha}`);
+          } else if (material.tintedGroup) {
+            check(material.alpha >= .99 && material.backdropFilter === 'none',
+              `${name}: tinted button group lost its solid CSS fallback`);
           } else {
-            check(material.alpha < .9, `${name}: normal material unexpectedly became opaque (${material.alpha.toFixed(3)})`);
-            check(material.backdropFilter !== 'none', `${name}: normal material lost its backdrop`);
-            const readableAlpha = { 'display-settings': .82, account: .82, 'album-card-menu': .82, 'album-selection-actions': .82,
-              'create-album-dialog': .82, 'share-album-dialog': .82, 'site-dark-edit-dialog': .86,
-              'viewer-dark-settings': .86, 'viewer-dark-details': .86 }[name];
+            const readableAlpha = { 'display-settings': .82, navigation: .82, account: .82,
+              'album-card-menu': .86, 'site-dark-menu': .86, 'album-actions': .97, 'site-dark-album-actions': .97,
+              'site-dark-settings': .86, 'site-dark-navigation': .86, 'site-dark-account': .86,
+              'album-selection-actions': .82, 'create-album-dialog': .82, 'share-album-dialog': .82,
+              'site-dark-edit-dialog': .86, 'viewer-dark-settings': .86, 'viewer-dark-details': .86 }[name];
+            check(material.backdropFilter !== 'none', `${name}: normal CSS material lost its backdrop`);
+            if (!readableAlpha) check(material.alpha < .9, `${name}: normal CSS material became opaque`);
             if (readableAlpha) check(Math.abs(material.alpha - readableAlpha) < .01, `${name}: expected normal readable alpha ${readableAlpha}, got ${material.alpha}`);
           }
-          if (name.startsWith('viewer-dark')) {
+          if ((fallback || material.tintedGroup) && !pseudo && material.alpha > 0) {
+            const dark = material.theme === 'dark';
+            const over = ([r, g, b], alpha, base) => [r, g, b].map((channel, i) => channel * alpha + base[i] * (1 - alpha));
+            const luminance = rgb => rgb.map(channel => channel / 255)
+              .map(channel => channel <= .04045 ? channel / 12.92 : ((channel + .055) / 1.055) ** 2.4)
+              .reduce((sum, channel, i) => sum + channel * [.2126, .7152, .0722][i], 0);
+            // Use the opposing solid backdrop to catch text washed out by content behind the panel.
+            const fill = over(material.rgba, material.effectiveAlpha, Array(3).fill(dark ? 255 : 0));
+            const ink = over(material.ink, material.ink[3] / 255 * material.opacity, fill);
+            const levels = [luminance(fill), luminance(ink)].sort((a, b) => b - a);
+            material.contrast = (levels[0] + .05) / (levels[1] + .05);
+            result.surfaces.at(-1).contrast = material.contrast;
+            check(material.contrast >= 4.5, `${name}: no-blur text contrast ${material.contrast.toFixed(2)} < 4.5`);
+          }
+          if (/^(viewer|site)-dark/.test(name)) {
             check(material.theme === 'dark', `${name}: dark theme was not activated`);
             if (fallback) check(material.rgba.slice(0, 3).every(channel => channel < 80), `${name}: dark fallback fill is not dark`);
           }
@@ -160,7 +201,8 @@ async function main() {
             await page.screenshot({ path: path.join(output, `${prefix}-${name}-interaction-failure.png`) }).catch(() => {});
           }
         };
-        const home = async () => { await page.goto(base); await page.locator('.detail-bottom-nav--adaptive').waitFor(); };
+        const workspaceDock = page.getByRole('navigation', { name: '小组空间底部操作', exact: true });
+        const home = async () => { await page.goto(base); await workspaceDock.waitFor(); };
         const checkViewerTheme = async dark => {
           await page.locator('.viewer-overlay').evaluate(async node => {
             await new Promise(requestAnimationFrame);
@@ -191,11 +233,11 @@ async function main() {
         await step('display-settings', async () => {
           await home();
           await page.locator('.mamage-header').getByRole('button', { name: '显示设置', exact: true }).click();
-          await inspect('display-settings', '.mamage-header .glass-settings.is-open');
+          await inspect('display-settings', '.mamage-header-settings-popover[data-glass-popup]');
         });
         await step('navigation', async () => {
           await home(); await page.getByRole('button', { name: '打开导航', exact: true }).click();
-          await inspect('navigation', '.mamage-mobile-nav-panel.is-open');
+          await inspect('navigation', '.mamage-header-nav-popover[data-glass-popup]');
         });
         await step('account', async () => {
           await home(); await page.locator('.mamage-user-chip').click();
@@ -206,13 +248,15 @@ async function main() {
           await home();
           await inspect('workspace-dock-capsule', '.detail-bottom-nav--adaptive .album-dock-morph-surface', '::before');
           await inspect('workspace-dock-primary', '.detail-bottom-nav--adaptive .detail-bottom-upload');
-          await page.locator('.detail-bottom-nav--adaptive').getByRole('button', { name: '选择', exact: true }).click();
+          await workspaceDock.getByRole('button', { name: '选择', exact: true }).click();
+          await page.getByRole('toolbar', { name: '所选内容操作' }).waitFor();
           await inspect('workspace-dock-expanded', '.detail-bottom-nav--adaptive .album-dock-morph-surface', '::before');
         });
         await step('album-card-menu', async () => {
           await page.goto(`${base}/?folder=root`);
           await page.getByRole('button', { name: `更多操作 ${album.name}`, exact: true }).click();
-          await inspect('album-card-menu', '.acp-collection-popup');
+          await inspect('album-card-menu', page.getByRole('menu', { name: `相册操作 ${album.name}`, exact: true })
+            .locator('xpath=ancestor-or-self::*[@data-glass-popup]'));
         });
         await step('workflow-dialogs', async () => {
           await home();
@@ -221,12 +265,16 @@ async function main() {
           await create.getByRole('textbox', { name: /相册名称/ }).fill('春季校园设计展');
           await inspect('create-album-dialog', '.cam-modal .mamage-modal-content');
           const buttons = await create.evaluate(node => {
-            const primary = getComputedStyle(node.querySelector('.mamage-modal-footer .mamage-button-primary'));
+            const primaryButton = node.querySelector('.mamage-modal-footer .mamage-button-primary');
+            const primary = getComputedStyle(primaryButton);
             const active = getComputedStyle(node.querySelector('.mamage-segmented button[aria-pressed="true"]'));
             return { radius: parseFloat(primary.borderTopLeftRadius), edge: primary.boxShadow,
+              glassReady: primaryButton.hasAttribute('data-glass-ready'),
+              hasCanvas: Boolean(primaryButton.querySelector('canvas')?.getBoundingClientRect().width),
               shade: active.backgroundColor.match(/[\d.]+/g).slice(0, 3).map(Number) };
           });
-          check(buttons.radius >= 20 && buttons.edge !== 'none', 'The main action should keep its glass capsule and highlight');
+          check(buttons.radius >= 20 && (buttons.glassReady ? buttons.hasCanvas : buttons.edge !== 'none'),
+            'The main action should keep its glass capsule and rendered rim or CSS highlight');
           check(Math.max(...buttons.shade) - Math.min(...buttons.shade) <= 8, 'Selected controls should use the neutral glass palette');
           await create.getByRole('button', { name: '取消', exact: true }).click();
           await create.waitFor({ state: 'detached' });
@@ -238,10 +286,11 @@ async function main() {
         await step('album-actions', async () => {
           await page.goto(`${base}/?projectId=9001`);
           const dock = page.getByRole('navigation', { name: '相册底部操作', exact: true }); await dock.waitFor();
-          await inspect('album-dock-capsule', '.detail-bottom-nav--adaptive .album-dock-morph-surface', '::before');
-          await inspect('album-dock-primary', '.detail-bottom-nav--adaptive .detail-bottom-upload');
+          await inspect('album-dock-capsule', '.album-action-bar__toolbar [data-glass-host]:has(> .album-action-bar__primary)');
+          await dock.locator('.album-action-bar__primary').waitFor();
+          await inspect('album-dock-primary', '.album-action-bar__functions[data-glass-host]');
           await dock.getByRole('button', { name: '打开功能', exact: true }).click();
-          await inspect('album-actions', '.detail-actions-sheet.is-open');
+          await inspect('album-actions', '.album-functions-popover[data-glass-popup]');
         });
         await step('album-selection-actions', async () => {
           await page.goto(`${base}/?projectId=9001`);
@@ -255,7 +304,12 @@ async function main() {
         await step('viewer-dark', async () => {
           await home();
           await page.locator('.mamage-header').getByRole('button', { name: '显示设置', exact: true }).click();
-          await page.getByRole('checkbox', { name: '深色外观', exact: true }).check();
+          const siteDarkToggle = page.getByRole('checkbox', { name: '深色外观', exact: true });
+          await siteDarkToggle.click();
+          assert.equal(await siteDarkToggle.isChecked(), true, 'The header close button must leave the appearance toggle clickable');
+          await siteDarkToggle.press('Space');
+          assert.equal(await siteDarkToggle.isChecked(), false, 'Site appearance toggle did not respond to Space');
+          await siteDarkToggle.press('Space');
           const siteTheme = await page.evaluate(() => {
             const rgba = color => { const canvas = document.createElement('canvas'); canvas.width = canvas.height = 1;
               const ctx = canvas.getContext('2d'); ctx.fillStyle = color; ctx.fillRect(0, 0, 1, 1);
@@ -270,10 +324,10 @@ async function main() {
           check(siteTheme.body.slice(0, 3).every(value => value < 80), 'Site background stayed light');
           check(siteTheme.title.slice(0, 3).every(value => value > 180), 'Site heading is not readable in dark mode');
           check(siteTheme.folderTitle.slice(0, 3).every(value => value > 180), 'Folder heading is not readable in dark mode');
-          await inspect('site-dark-settings', '.mamage-header .glass-settings.is-open');
+          await inspect('site-dark-settings', '.mamage-header-settings-popover[data-glass-popup]');
           await page.keyboard.press('Escape');
           await page.getByRole('button', { name: '打开导航', exact: true }).click();
-          await inspect('site-dark-navigation', '.mamage-mobile-nav-panel.is-open');
+          await inspect('site-dark-navigation', '.mamage-header-nav-popover[data-glass-popup]');
           await page.keyboard.press('Escape');
           await page.locator('.mamage-user-chip').click();
           await page.getByRole('button', { name: '退出账号', exact: true }).waitFor();
@@ -284,18 +338,13 @@ async function main() {
           check(await page.locator('html').getAttribute('data-glass-theme') === 'dark', 'Theme was lost on reload');
           await page.getByRole('button', { name: '更多操作 Fixture folder', exact: true }).click();
           await page.getByRole('menu', { name: '文件夹操作 Fixture folder', exact: true }).waitFor();
-          const portal = await page.locator('.acp-collection-popup').evaluate(node => ({
-            theme: node.closest('[data-glass-theme]')?.getAttribute('data-glass-theme'),
-            fill: getComputedStyle(node).backgroundColor,
-          }));
-          check(portal.theme === 'dark', `Portal missed site theme: ${JSON.stringify(portal)}`);
-          check(/rgba?\(26, 28, 31/.test(portal.fill), `Portal stayed light: ${portal.fill}`);
-          await page.screenshot({ path: path.join(output, `${prefix}-site-dark-menu.png`), animations: 'disabled' });
+          await inspect('site-dark-menu', page.getByRole('menu', { name: '文件夹操作 Fixture folder', exact: true })
+            .locator('xpath=ancestor-or-self::*[@data-glass-popup]'));
           await page.goto(`${base}/?projectId=9001`);
           await page.getByRole('navigation', { name: '相册底部操作', exact: true })
             .getByRole('button', { name: '打开功能', exact: true }).click();
-          await inspect('site-dark-album-actions', '.detail-actions-sheet.is-open');
-          const actionColor = await page.locator('.detail-action-tile').first().evaluate(node => getComputedStyle(node).color);
+          await inspect('site-dark-album-actions', '.album-functions-popover[data-glass-popup]');
+          const actionColor = await page.locator('.album-functions-popover .album-functions-action').first().evaluate(node => getComputedStyle(node).color);
           check(actionColor.match(/[\d.]+/g)?.slice(0, 3).every(channel => Number(channel) > 180),
             `Dark album action text is not readable: ${actionColor}`);
           await page.getByRole('button', { name: '修改相册信息', exact: true }).click();
@@ -324,7 +373,9 @@ async function main() {
           check(await page.locator('html').getAttribute('data-glass-theme') === 'light', 'Viewer switch did not restore the whole site to light');
           await page.screenshot({ path: path.join(output, `${prefix}-site-restored-light.png`), animations: 'disabled' });
         });
-        check(result.surfaces.length === 21, `Expected all 21 material surfaces, got ${result.surfaces.length}`);
+        if (fallback) check(await page.evaluate(() => !document.createElement('canvas').getContext('webgl2')),
+          'DingTalk fixture still exposes WebGL2');
+        check(result.surfaces.length === 22, `Expected all 22 material surfaces, got ${result.surfaces.length}`);
         check(result.errors.length === 0, `Page errors: ${JSON.stringify(result.errors)}`);
         check(result.unexpectedRequests.length === 0, `Blocked external requests: ${JSON.stringify(result.unexpectedRequests)}`);
         check(result.writes.length === 0, `Unexpected writes blocked: ${JSON.stringify(result.writes)}`);

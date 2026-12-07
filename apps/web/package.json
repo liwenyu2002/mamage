@@ -1,6 +1,10 @@
 {
   "dependencies": {
     "@babel/runtime": "7.29.7",
+    "@types/react": "19.3.3",
+    "@types/react-dom": "19.3.0",
+    "@ui-sdk/core": "0.1.0-beta.13",
+    "@ui-sdk/react": "0.1.0-beta.13",
     "docx": "^9.7.1",
     "dompurify": "^3.4.17",
     "html-to-image": "^1.11.13",
@@ -13,8 +17,8 @@
     "prosemirror-model": "^1.25.12",
     "prosemirror-state": "^1.4.4",
     "prosemirror-view": "^1.42.8",
-    "react": "^18.2.0",
-    "react-dom": "^18.2.0",
+    "react": "19.3.1",
+    "react-dom": "19.3.1",
     "react-image-crop": "11.1.2"
   },
   "dependenciesMeta": {},
@@ -58,11 +62,12 @@
     "lint": "eslint src --max-warnings 100000"
   },
   "devDependencies": {
-    "@babel/plugin-transform-runtime": "7.29.7",
     "@babel/core": "^7.28.5",
+    "@babel/plugin-transform-runtime": "7.29.7",
     "@babel/preset-env": "^7.28.5",
     "@babel/preset-react": "^7.28.5",
     "@babel/preset-typescript": "^7.28.5",
+    "@tailwindcss/postcss": "4.3.5",
     "@vitejs/plugin-react": "6.1.2",
     "babel-loader": "^10.0.0",
     "css-loader": "^7.1.2",
@@ -71,9 +76,12 @@
     "eslint-plugin-react-hooks": "^5.2.0",
     "html-webpack-plugin": "^5.6.5",
     "mini-css-extract-plugin": "^2.9.4",
+    "postcss": "8.5.34",
+    "postcss-loader": "8.2.2",
     "sass": "^1.94.2",
     "sass-loader": "^16.0.6",
     "style-loader": "^4.0.0",
+    "tailwindcss": "4.3.5",
     "typescript": "^7.0.2",
     "vite": "8.3.4",
     "webpack": "^5.103.0",

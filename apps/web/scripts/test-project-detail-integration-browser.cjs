@@ -265,7 +265,44 @@ async function main() {
         const dock = page.getByRole('navigation', { name: '相册底部操作', exact: true });
         await dock.waitFor();
         await page.locator('[data-photo-id="11"]').waitFor();
-        await dock.getByRole('button', { name: '打开功能', exact: true }).click();
+        const functions = dock.getByRole('button', { name: '打开功能', exact: true });
+        await functions.click();
+        const actions = page.getByRole('dialog', { name: '相册操作', exact: true });
+        await actions.evaluate(node => Promise.allSettled(node.getAnimations().map(animation => animation.finished)));
+        await assertLayout(page, actions);
+        const pane = await actions.boundingBox(), dockBox = await dock.boundingBox();
+        assert.ok(Math.abs(pane.x + pane.width / 2 - (await page.evaluate(() => document.documentElement.clientWidth)) / 2) <= 1,
+          'The panel is centered on the page');
+        assert.ok(dockBox.y - pane.y - pane.height >= 8, 'The panel clears the top of the dock');
+        const media = actions.getByRole('radiogroup', { name: '媒体类型筛选' });
+        assert.equal(await media.getByRole('radio', { name: /^全部/ }).getAttribute('aria-checked'), 'true');
+        const recommendations = actions.getByRole('button', { name: '查看 AI 推荐照片' });
+        assert.ok(await recommendations.isVisible());
+        if (scope === 'none') {
+          assert.equal(await actions.getByRole('button', { name: '从外部链接转存照片' }).count(), 0);
+        }
+        const close = actions.getByRole('button', { name: '关闭', exact: true });
+        assert.ok(await close.evaluate(node => document.activeElement === node));
+        await page.keyboard.press('Shift+Tab');
+        assert.ok(await actions.evaluate(node => node.contains(document.activeElement)), 'Tab stays inside the dialog');
+        await page.keyboard.press('Escape');
+        await actions.waitFor({ state: 'hidden' });
+        assert.ok(await functions.evaluate(node => document.activeElement === node), 'Escape restores focus to the dock');
+        await functions.click();
+        await recommendations.click();
+        await page.getByRole('heading', { name: 'AI 推荐照片', exact: true }).waitFor();
+        await page.getByRole('button', { name: '返回相册', exact: true }).click();
+        await functions.waitFor();
+        await dock.getByRole('button', { name: '选择', exact: true }).click();
+        await functions.click();
+        await actions.evaluate(node => Promise.allSettled(node.getAnimations().map(animation => animation.finished)));
+        const batchPane = await actions.boundingBox(), batchDock = await dock.boundingBox();
+        assert.ok(batchDock.y - batchPane.y - batchPane.height >= 8, 'The panel also clears the batch toolbar');
+        await page.keyboard.press('Escape');
+        await actions.waitFor({ state: 'hidden' });
+        assert.ok(await functions.evaluate(node => document.activeElement === node), 'Escape returns to the batch toolbar');
+        await dock.getByRole('button', { name: '完成选择', exact: true }).click();
+        await functions.click();
         await page.getByRole('button', { name: '查看相似照片', exact: true }).click();
         const comparison = page.getByRole('dialog', { name: '相似照片分组', exact: true });
         await comparison.locator('.similarity-thumb').nth(5).waitFor();
@@ -302,7 +339,7 @@ async function main() {
         if (scope === 'unit') {
           await dock.getByRole('button', { name: '打开功能', exact: true }).click();
           const entry = page.getByRole('button', { name: '拍照找我', exact: true });
-          assert.equal(await entry.locator('.detail-action-icon svg').count(), 1);
+          await entry.locator('.album-functions-action-icon svg').waitFor();
           await entry.click();
           const findMe = page.getByRole('dialog', { name: '拍照找我', exact: true });
           findMeChrome = await modalChrome(findMe);
@@ -321,7 +358,7 @@ async function main() {
           await page.waitForURL(url => !url.searchParams.has('photoId'));
           assert.deepEqual(writes, []);
         }
-        assert.ok((await dock.getAttribute('class')).includes(scope === 'none' ? 'album-reader-bar' : 'detail-bottom-nav--adaptive'));
+        assert.ok((await dock.getAttribute('class')).includes('album-action-bar'));
         await assertLayout(page, dock);
         const rendered = await sharp(await dock.screenshot({ animations: 'disabled' })).stats();
         assert.ok(rendered.channels.some(channel => channel.stdev > 5), 'Dock screenshot must have visible controls');
@@ -399,7 +436,7 @@ async function main() {
           assert.deepEqual(writes[1].body, { photoIds: ids });
         } else await select().click();
 
-        const upload = dock.locator('.detail-bottom-upload');
+        const upload = dock.locator('.album-action-bar__primary');
         if (scope === 'none') {
           assert.equal(await upload.count(), 0);
           await dock.getByRole('button', { name: '打开功能', exact: true }).click();
@@ -457,7 +494,7 @@ async function main() {
           holdVideo = gate();
           await dialog.getByRole('button', { name: '确认上传', exact: true }).click();
           await poll(() => writes.some(write => write.kind === 'upload'));
-          await dialog.getByRole('button', { name: '取消', exact: true }).click();
+          assert.ok(await dialog.getByRole('button', { name: '取消', exact: true }).isDisabled());
           await page.keyboard.press('Escape');
           assert.equal(await dialog.isVisible(), true, 'An in-flight upload cannot be dismissed');
           holdUpload.resolve();
@@ -626,7 +663,7 @@ async function main() {
           holdEdit = gate();
           await edit.getByRole('button', { name: '保存', exact: true }).click();
           await poll(() => writes.some(write => write.kind === 'edit'));
-          await edit.getByRole('button', { name: '取消', exact: true }).click();
+          assert.ok(await edit.getByRole('button', { name: '取消', exact: true }).isDisabled());
           assert.equal(await edit.isVisible(), true, 'An in-flight edit cannot be dismissed');
           const saved = writes.find(write => write.kind === 'edit');
           assert.deepEqual(saved.body, { projectName: 'Updated album', description: 'Updated description' });

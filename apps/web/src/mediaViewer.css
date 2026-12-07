@@ -493,3 +493,55 @@ body:has(.viewer-overlay--workspace.is-open) .video-download { visibility: hidde
 .viewer-metadata-conflict strong { display: inline-block; }
 .viewer-metadata-conflict p { margin: 4px 0 0; white-space: pre-wrap; }
 .viewer-overlay--workspace .viewer-metadata-conflict .viewer-edit-actions { margin-top: 8px; }
+
+/* Single-media preview. The album viewer keeps its own tracks and controls. */
+.viewer-overlay--workspace.viewer-overlay--preview .viewer-wrap {
+  grid-template-rows: [preview-media] minmax(0, 1fr) [preview-controls] auto;
+  padding-top: max(12px, env(safe-area-inset-top));
+  padding-bottom: max(12px, env(safe-area-inset-bottom));
+}
+.viewer-overlay--workspace.viewer-overlay--preview :is(.viewer-img-wrap, .viewer-panel-slot) { grid-row: preview-media; }
+.viewer-overlay--preview .has-original-control .viewer-slide {
+  flex-direction: column;
+  gap: 8px;
+}
+.viewer-overlay--preview .has-original-control .viewer-carousel-img { max-height: calc(100% - 44px); }
+.viewer-overlay--preview .viewer-preview-original { min-height: 36px; }
+.viewer-overlay--preview .has-original-control .viewer-preview-status { top: 8px; bottom: auto; }
+@media (pointer: coarse) {
+  .viewer-overlay--preview .viewer-preview-original { min-height: 44px; }
+  .viewer-overlay--preview .has-original-control .viewer-carousel-img { max-height: calc(100% - 52px); }
+}
+.viewer-overlay--preview .viewer-preview-tools {
+  position: relative;
+  grid-column: 1 / -1;
+  grid-row: preview-controls;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+}
+:root .viewer-overlay--preview .viewer-preview-tools .glass-settings-slot.is-compact {
+  position: static;
+  width: 36px;
+  flex-basis: 36px;
+}
+.viewer-overlay--preview .viewer-preview-tools .glass-settings {
+  top: auto;
+  right: auto;
+  bottom: calc(100% + 8px);
+  left: 50%;
+  width: min(240px, calc(100vw - 24px));
+  transform: translateX(-50%);
+}
+.viewer-overlay--preview .viewer-preview-tools .glass-settings:not(.is-open) { visibility: hidden; }
+.viewer-overlay--preview .photo-preview-actions > button[aria-expanded="true"] { background: var(--glass-active); }
+@media (max-width: 900px) and (min-height: 501px) {
+  .viewer-overlay--workspace.viewer-overlay--preview .viewer-wrap {
+    grid-template-rows: [preview-media] minmax(0, 1fr) [preview-info] 0px [preview-controls] auto;
+  }
+  .viewer-overlay--workspace.viewer-overlay--preview .viewer-wrap.has-details {
+    grid-template-rows: [preview-media] minmax(0, 1fr) [preview-info] minmax(0, 34%) [preview-controls] auto;
+  }
+  .viewer-overlay--workspace.viewer-overlay--preview .viewer-panel-slot { grid-row: preview-info; }
+}

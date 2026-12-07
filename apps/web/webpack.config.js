@@ -31,6 +31,7 @@ const nodeModulePackageTest = (packages) => (module) => {
 
 const publicAssets = [
   'robots.txt',
+  'licenses/liquid-glass.txt',
   '.well-known/security.txt',
   'favicon.svg',
   'favicon.png',
@@ -138,7 +139,7 @@ module.exports = (_env, argv) => ({
             plugins: [['@babel/plugin-transform-runtime', { version: require('@babel/runtime/package.json').version }]],
             presets: [
               '@babel/preset-env',
-              '@babel/preset-react',
+              ['@babel/preset-react', { runtime: 'automatic' }],
               // 新模块用 TS；老文件保持 JS，两者同一套 loader（只剥离类型，不做类型检查）
               '@babel/preset-typescript',
             ],
@@ -147,7 +148,11 @@ module.exports = (_env, argv) => ({
       },
       {
         test: /\.css$/,
-        use: [argv.mode === 'production' ? MiniCssExtractPlugin.loader : 'style-loader', 'css-loader'],
+        use: ({ resource }) => [
+          argv.mode === 'production' ? MiniCssExtractPlugin.loader : 'style-loader',
+          'css-loader',
+          ...(resource === path.resolve(__dirname, 'src/ui/liquidGlassKit.css') ? ['postcss-loader'] : []),
+        ],
       },
     ],
   },

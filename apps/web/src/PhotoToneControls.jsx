@@ -1,4 +1,5 @@
 import React from 'react';
+import { EditorRange } from './ui/EditorControls';
 import { IconClose, IconChevronLeft, IconChevronRight } from './ui/icons';
 import { Crop, SlidersHorizontal, RotateCcw, RotateCw, Columns2 } from 'lucide-react';
 import './PhotoToneControls.css';
@@ -88,12 +89,10 @@ export default function PhotoToneControls({ draft, analysis, busy, facesLoading,
             <button type="button" className="tone-reset-crop" onClick={onResetCrop}>还原裁切</button>
           </div>
           <div className="tone-control">
-            <label htmlFor="tone-rotation">旋转角度</label>
             <input className="tone-number" aria-label="旋转角度数值" type="number" min={-180} max={180} step={0.1} value={draft.rotation || 0}
               onFocus={onGestureStart} onBlur={onGestureEnd} onChange={e => onRotate(Number(e.target.value))} />
-            <input id="tone-rotation" type="range" min={-180} max={180} step={0.1} value={draft.rotation || 0}
-              onPointerDown={onGestureStart} onPointerUp={onGestureEnd} onPointerCancel={onGestureEnd}
-              onKeyDown={onGestureStart} onKeyUp={onGestureEnd} onChange={e => onRotate(Number(e.target.value))} />
+            <EditorRange id="tone-rotation" label="旋转角度" min={-180} max={180} step={0.1} value={draft.rotation || 0}
+              disabled={saving || !sourceSize} onGestureStart={onGestureStart} onGestureEnd={onGestureEnd} onChange={onRotate} />
           </div>
         </fieldset>}
         {mode === 'tone' && groups.map(([title, controls]) => (
@@ -102,13 +101,12 @@ export default function PhotoToneControls({ draft, analysis, busy, facesLoading,
             {controls.map(([key, label, min = -100, max = 100, step = 1]) => {
               const value = Number(Number(draft[key] || 0).toFixed(2));
               return <div className={`tone-control tone-control--${key}`} key={key}>
-                <label htmlFor={`tone-${key}`} title="双击归零" onDoubleClick={() => onChange(key, 0)}>{label}{key === 'exposure' && <span> EV</span>}</label>
                 <input id={`tone-value-${key}`} className="tone-number" type="number" aria-label={`${label}数值`} min={min} max={max} step={step} value={value}
                   onFocus={onGestureStart} onBlur={onGestureEnd} onChange={e => onChange(key, e.target.value)} />
-                <input id={`tone-${key}`} type="range" min={min} max={max} step={step} value={value}
-                  onPointerDown={onGestureStart} onPointerUp={onGestureEnd} onPointerCancel={onGestureEnd}
-                  onKeyDown={onGestureStart} onKeyUp={onGestureEnd}
-                  onChange={e => onChange(key, e.target.value)} />
+                <EditorRange id={`tone-${key}`} label={key === 'exposure' ? `${label} EV` : label}
+                  min={min} max={max} step={step} value={value} disabled={saving}
+                  onLabelDoubleClick={() => onChange(key, 0)} onGestureStart={onGestureStart} onGestureEnd={onGestureEnd}
+                  onChange={next => onChange(key, next)} />
               </div>;
             })}
           </fieldset>

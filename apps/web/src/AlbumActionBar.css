@@ -380,3 +380,23 @@
 }
 .album-reader-bar > button:focus-visible { outline: 2px solid currentColor; outline-offset: -3px; }
 body.mamage-viewer-open .album-reader-bar { visibility: hidden; }
+
+.album-action-bar {
+  position: fixed;
+  inset-inline: 12px;
+  bottom: max(14px, env(safe-area-inset-bottom));
+  z-index: 1452;
+  display: flex;
+  justify-content: center;
+  pointer-events: none;
+}
+
+.album-action-bar__toolbar { pointer-events: auto; }
+.album-action-bar[aria-hidden="true"],
+body.mamage-viewer-open .album-action-bar { visibility: hidden; }
+.album-action-bar__select,
+.album-action-bar__primary,
+.album-action-bar__functions button { gap: 5px; padding-inline: 10px; }
+.album-action-bar__select .detail-bottom-nav-icon { border-color: currentColor; color: inherit; }
+.album-action-bar__primary > span { pointer-events: none; }
+.album-action-bar__primary[data-drag-active] { outline: 2px solid currentColor; outline-offset: -2px; }

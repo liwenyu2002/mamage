@@ -59,7 +59,9 @@ async function main() {
       await page.getByRole('button', { name: '选择活动日期' }).click();
       const calendar = page.locator('.album-form-calendar');
       await calendar.waitFor();
-      assert.equal(await calendar.evaluate(el => getComputedStyle(el).backgroundColor), 'rgb(26, 28, 31)');
+      const calendarFill = await calendar.evaluate(el => getComputedStyle(el).backgroundColor.match(/[\d.]+/g).map(Number));
+      assert.deepEqual(calendarFill.slice(0, 3), [26, 28, 31]);
+      assert.ok((calendarFill[3] ?? 1) >= .85, 'The dark calendar has enough fill over the form');
       assert.equal(await calendar.evaluate(el => getComputedStyle(el).color), 'rgb(243, 243, 244)');
       await page.screenshot({ path: path.join(output, `calendar-dark-390${suffix}.png`) });
       await calendar.getByRole('button', { name: '15', exact: true }).click();

@@ -3,6 +3,8 @@ import { ChartColumn, Code, Copy, Download, Ellipsis, Eye, FileUp, LayoutGrid, L
   ScanLine, SlidersHorizontal, Smartphone, Text } from 'lucide-react';
 import { computeDocStats } from './docModel.js';
 import NumInput from './NumInput.jsx';
+import { EditorToggle } from '../ui/EditorControls';
+import OverlayGlass from '../ui/OverlayGlass';
 import './composerTools.css';
 
 const ACCENTS = ['#1a1a1a', '#c0392b', '#1f4e8c', '#2f9e44', '#e8590c', '#7048e8', '#0c8599', '#d6336c'];
@@ -23,12 +25,8 @@ function RailButton({ label, shortLabel, name = label, icon: Icon, className = '
   </button>;
 }
 function Toggle({ label, on, onChange }) {
-  return (
-    <button type="button" className={`ctr-toggle${on ? ' is-on' : ''}`} onClick={() => onChange(!on)} role="switch" aria-checked={on}>
-      <span className="ctr-toggle-track"><span className="ctr-toggle-knob" /></span>
-      <span className="ctr-toggle-label">{label}</span>
-    </button>);
-
+  return <EditorToggle kind="switch" className="ctr-toggle" label={label} checked={on}
+    onChange={onChange} color="#51555c" />;
 }
 
 export default function ComposerToolRail({
@@ -98,7 +96,8 @@ export default function ComposerToolRail({
   return (
     <aside className="ctr-rail" aria-label="排版工具栏" ref={rootRef}
       onBlur={event => { if (event.relatedTarget && !event.currentTarget.contains(event.relatedTarget)) setOpenTool(null); }}>
-      <div className="ctr-dock">
+      <div className="ctr-dock mamage-overlay-glass" data-glass-host="">
+        <OverlayGlass />
         <div className="ctr-group" role="group" aria-label="编辑工具">
           <RailButton label="布局" name="布局模式" icon={LayoutGrid} aria-pressed={layoutMode}
             onClick={() => { onToggleLayout(!layoutMode); setOpenTool(null); }} />
@@ -114,8 +113,9 @@ export default function ComposerToolRail({
             aria-expanded={openTool === 'more'} onClick={() => toggleTool('more')} />
         </div>
 
-        {openTool === 'more' ? <div className="ctr-panel ctr-menu" ref={menuRef} id={menuId}
+        {openTool === 'more' ? <div className="ctr-panel ctr-menu mamage-overlay-glass" data-glass-host="" ref={menuRef} id={menuId}
           role="menu" aria-label="更多发布操作" onKeyDown={onMenuKey}>
+          <OverlayGlass />
           {MORE_ACTIONS.map(({ key, label, icon: Icon, disabled }) => (
             <button type="button" className="ctr-menu-item" role="menuitem" tabIndex={-1} key={key} disabled={disabled || (key === 'download' && publish.downloadPending)}
               onClick={() => runPublish(publish[key], true)}>
@@ -125,7 +125,8 @@ export default function ComposerToolRail({
         </div> : null}
 
       {openTool === 'props' &&
-      <div className="ctr-panel">
+      <div className="ctr-panel mamage-overlay-glass" data-glass-host="">
+          <OverlayGlass />
           <div className="ctr-panel-title">全局属性</div>
           <div className="ctr-row"><span className="ctr-row-label">正文字号</span><NumInput value={fontSize} onChange={(v) => setBody({ fontSize: v == null ? undefined : v })} min={12} max={40} step={1} suffix="px" /></div>
           <div className="ctr-row"><span className="ctr-row-label">行距</span><NumInput value={lineHeight} onChange={(v) => setBody({ lineHeight: v == null ? undefined : v })} min={1} max={3} step={0.1} /></div>
@@ -167,7 +168,8 @@ export default function ComposerToolRail({
       }
 
       {openTool === 'stats' &&
-      <div className="ctr-panel">
+      <div className="ctr-panel mamage-overlay-glass" data-glass-host="">
+          <OverlayGlass />
           <div className="ctr-panel-title">全文统计</div>
           <div className="ctr-stat"><span>字数（中文字+英文词）</span><b>{stats.wordCount}</b></div>
           <div className="ctr-stat"><span>中文字符</span><b>{stats.cjk}</b></div>
@@ -182,7 +184,8 @@ export default function ComposerToolRail({
       }
 
       {openTool === 'aids' &&
-      <div className="ctr-panel">
+      <div className="ctr-panel mamage-overlay-glass" data-glass-host="">
+          <OverlayGlass />
           <div className="ctr-panel-title">编辑辅助</div>
           <Toggle label="显示元素边框" on={!!aids.outline} onChange={(v) => onEditAids({ ...aids, outline: v })} />
           <Toggle label="显示元素序号" on={!!aids.index} onChange={(v) => onEditAids({ ...aids, index: v })} />

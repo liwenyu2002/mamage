@@ -49,7 +49,7 @@ function useSourceFilenames(items, filtering) {
 }
 
 export default function TransferStationPreview({
-  items, summary, onBack, onInternalShare, onRemove, onDragStart, onDragEnd, copy, children,
+  items, summary, onBack, onInternalShare, onRemove, onClear, onDragStart, onDragEnd, copy, children,
 }) {
   const [query, setQuery] = React.useState('');
   const searchRef = React.useRef(null);
@@ -87,6 +87,7 @@ export default function TransferStationPreview({
         {onInternalShare && <button type="button" onClick={onInternalShare}>
           {filtering ? '内部分享全部' : '内部分享'}
         </button>}
+        <button type="button" className="transfer-preview-clear" onClick={onClear} disabled={!items.length}>清空</button>
         <button type="button" onClick={onBack}>返回</button>
       </div>
     </div>

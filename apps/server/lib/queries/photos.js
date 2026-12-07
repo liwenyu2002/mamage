@@ -5,6 +5,9 @@ const { withEditorPick, photoTagStrings } = require('../editor_shared/photoTags.
 // 约定：只放 SQL 与返回值整形，不做权限判断、不拼业务错误码——那些留在 routes/ 里。
 // 新写的查询请优先加到这里，routes 负责编排。
 const { parseRecordId } = require('../record_id');
+const { photoOwnerFilter, unitRoleAllows } = require('../access_policy');
+const { LIVE_RECIPIENT_GRANT } = require('./internal_shares');
+const { photoContentWhere } = require('./photo_content');
 
 // Some older uploads have only a playback URL or the original video's extension.
 const VIDEO_MEDIA_SQL = `(COALESCE(p.type, '') = 'video' OR COALESCE(p.type, '') LIKE 'video/%' OR COALESCE(p.type, '') LIKE 'video-%' OR (NULLIF(TRIM(p.playback_url), '') IS NOT NULL
@@ -68,8 +71,44 @@ async function readPhotoMediaInOrganization(db, id, orgId) {
   return photo;
 }
 
+async function listSceneryPhotos(db, workspace, { before, limit }) {
+  const owner = photoOwnerFilter(workspace, 'p');
+  const unit = 'COALESCE(pr.unit_id, p.unit_id)';
+  const hasUnit = workspace.enabled && workspace.unitId;
+  const canReadUnit = workspace.collegeAdmin || unitRoleAllows(workspace.role, 'read');
+  const unitScope = hasUnit ? {
+    sql: `((${unit} = ? AND ? = 1) OR EXISTS (
+      SELECT 1 FROM internal_shares s
+      WHERE s.organization_id = p.organization_id AND s.source_unit_id = ${unit}
+        AND s.target_unit_id = ? AND (s.target_user_id IS NULL OR s.target_user_id = ?)
+        AND s.mode IN ('read', 'collaborate') AND ${LIVE_RECIPIENT_GRANT}
+        AND ((s.share_type = 'album' AND s.project_id = p.project_id)
+          OR (s.share_type = 'collection' AND EXISTS (
+            SELECT 1 FROM internal_share_items si WHERE si.share_id = s.id AND si.photo_id = p.id)))
+    ))`, params: [workspace.unitId, Number(canReadUnit), workspace.unitId, workspace.userId],
+  } : { sql: `${unit} IS NULL`, params: [] };
+  const restriction = workspace.collegeAdmin ? '' : 'AND (pr.restricted_to_user_id IS NULL OR pr.restricted_to_user_id = ?)';
+  const [rows] = await db.query(`
+    SELECT p.id, p.project_id AS projectId, pr.name AS projectName, p.title,
+           p.original_filename AS originalFilename, p.description, p.tags,
+           p.url, p.thumb_url AS thumbUrl, p.adjustments
+    FROM photos p
+    LEFT JOIN projects pr ON pr.id = p.project_id AND pr.organization_id <=> p.organization_id
+    WHERE p.organization_id <=> ?
+      AND (p.project_id IS NULL OR pr.id IS NOT NULL)
+      AND COALESCE(p.type, 'normal') IN ('normal', 'cover', 'photo', 'image')
+      AND ${mediaTypeWhere('image')}
+      AND ${unitScope.sql} ${restriction} ${owner.sql}
+      ${photoContentWhere('no-faces')}
+      ${before ? 'AND p.id < ?' : ''}
+    ORDER BY p.id DESC LIMIT ?
+  `, [workspace.orgId, ...unitScope.params, ...(restriction ? [workspace.userId] : []), ...owner.params,
+    ...(before ? [before] : []), limit]);
+  return rows;
+}
+
 module.exports = {
-  readPhotoMediaInOrganization,
+  readPhotoMediaInOrganization, listSceneryPhotos,
   VIDEO_MEDIA_SQL, mediaTypeWhere, findScopedPhotoSource,
   deletePhotosByIds,
   lockProjectPhotoIds,

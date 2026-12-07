@@ -1,13 +1,11 @@
 import FolderSearchForm from './FolderSearchForm';
 import FolderBreadcrumb from './FolderBreadcrumb';
-import { positionCardMenu } from './CardActionMenu';
+import CardActionMenu from './CardActionMenu';
 // Shared column navigation; all writes stay in the permission-aware workspace controller.
-import PopupMenu from '../ui/PopupMenu';
 import React from 'react';
 import { childFolders, directFolderAlbums } from './folderTree';
 import CardSharingStatus from '../CardSharingStatus';
-import { createPortal } from 'react-dom';
-import { IconChevronLeft, IconChevronRight, IconPlus, IconMoreStroked, IconStar,
+import { IconChevronLeft, IconChevronRight, IconPlus, IconStar,
   IconSimilarStack, IconListView, IconSliders, IconShare, IconTrash } from '../ui/icons';
 import SharedAlbums from '../SharedAlbums';
 import { SharedFolders } from '../SharedFolderView';
@@ -31,12 +29,8 @@ export default function FolderColumns({ groups, albums, sharedAlbums = [], share
   creationInDock = false, selecting = false, selectedAlbumIds = [], selectedFolderIds = [], selectableAlbumIds = [], selectableFolderIds = [], onToggleAlbum, onToggleFolder }) {
   const railRef = React.useRef(null);
   const panelRefs = React.useRef([]);
-  const menuRef = React.useRef(null);
-  const returnFocusRef = React.useRef(null);
-  const menuId = React.useId();
   const pendingFocus = React.useRef(null);
   const [albumChoice, setAlbumChoice] = useNavigationState('columnAlbum', null);
-  const [menu, setMenu] = React.useState(null);
   const parent = path[path.length - 1] || null;
   const parentId = parent?.id || null;
   const virtualGroup = query ? { id: `search:${query}`, name: '搜索结果', virtual: true }
@@ -55,12 +49,12 @@ export default function FolderColumns({ groups, albums, sharedAlbums = [], share
     return item ? { kind: type === 'group' ? 'folder' : 'album', item } : null;
   }).filter(Boolean);
   const unfiledCount = albums.filter(album => !album.groups.length).length;
-  const openFolder = id => { setAlbumChoice(null); setMenu(null); onSelect(id || 'all'); };
-  const openSharedFolder = id => { setAlbumChoice(null); setMenu(null); onOpenSharedFolder?.(id); };
+  const openFolder = id => { setAlbumChoice(null); onSelect(id || 'all'); };
+  const openSharedFolder = id => { setAlbumChoice(null); onOpenSharedFolder?.(id); };
   const selectable = entry => (entry.kind === 'folder' ? selectableFolderIds : selectableAlbumIds).includes(entry.item.id);
   const checked = entry => (entry.kind === 'folder' ? selectedFolderIds : selectedAlbumIds).includes(entry.item.id);
   const toggle = entry => { if (selectable(entry)) (entry.kind === 'folder' ? onToggleFolder : onToggleAlbum)?.(entry.item.id); };
-  React.useEffect(() => { if (selecting) { setMenu(null); setAlbumChoice(null); } }, [selecting, setAlbumChoice]);
+  React.useEffect(() => { if (selecting) { setAlbumChoice(null); } }, [selecting, setAlbumChoice]);
   const choose = (entry, columnIndex) => {
     if (selecting) { toggle(entry); return; }
     if (entry.kind === 'folder') openFolder(entry.item.id);
@@ -124,58 +118,6 @@ export default function FolderColumns({ groups, albums, sharedAlbums = [], share
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [pathKey, chosenAlbum?.id]);
 
-  const closeMenu = () => {
-    setMenu(null);
-    returnFocusRef.current?.focus({ preventScroll: true });
-  };
-  React.useLayoutEffect(() => {
-    if (!menu) return undefined;
-    const popup = menuRef.current;
-    positionCardMenu(popup, menu.anchor.getBoundingClientRect(), menu.point);
-    const items = popup.querySelectorAll('button');
-    items[menu.focusLast ? items.length - 1 : 0]?.focus({ preventScroll: true });
-    if (menu.focusLast) popup.scrollTop = popup.scrollHeight;
-    const outside = event => {
-      if (!menu.anchor.contains(event.target) && !popup.contains(event.target)) setMenu(null);
-    };
-    const dismiss = () => setMenu(null);
-    const onScroll = event => {
-      if (menuRef.current?.contains(event.target)) return;
-      // Scroll snap can deliver its final event after a menu has opened.
-      const rect = menu.anchor.getBoundingClientRect();
-      if (!menu.anchor.isConnected || Math.abs(rect.left - menu.anchorLeft) > 1 || Math.abs(rect.top - menu.anchorTop) > 1) dismiss();
-    };
-    document.addEventListener('pointerdown', outside);
-    window.addEventListener('resize', dismiss);
-    window.addEventListener('scroll', onScroll, true);
-    return () => {
-      document.removeEventListener('pointerdown', outside);
-      window.removeEventListener('resize', dismiss);
-      window.removeEventListener('scroll', onScroll, true);
-    };
-  }, [menu]);
-
-  const entryMenuKey = (entry, pinned) => `${pinned ? 'pin:' : ''}${entry.kind}:${entry.item.id}`;
-  const showMenu = (event, entry, pinned = false) => {
-    event.preventDefault(); event.stopPropagation();
-    if (selecting) return;
-    const anchor = event.currentTarget;
-    if (menu?.anchor === anchor && event.type === 'click') { closeMenu(); return; }
-    returnFocusRef.current = anchor.matches('button') ? anchor : anchor.querySelector('.acp-column-row-main, .acp-column-shortcut-main');
-    const rect = anchor.getBoundingClientRect();
-    const point = event.type === 'contextmenu' && (event.clientX || event.clientY) ? { x: event.clientX, y: event.clientY } : undefined;
-    setMenu({ entry, key: entryMenuKey(entry, pinned), anchor, anchorLeft: rect.left,
-      anchorTop: rect.top, point, focusLast: event.key === 'ArrowUp' });
-  };
-  const moreButtonProps = (entry, label, pinned = false) => {
-    const expanded = menu?.key === entryMenuKey(entry, pinned);
-    return { 'aria-label': label, 'aria-expanded': expanded, 'aria-controls': expanded ? menuId : undefined,
-      onClick: event => showMenu(event, entry, pinned),
-      onKeyDown: event => {
-        if (event.key === 'ArrowDown' || event.key === 'ArrowUp') showMenu(event, entry, pinned);
-      } };
-  };
-  const run = action => { closeMenu(); action(); };
   const onRowKeyDown = (event, entry, columnIndex, rowIndex, entries) => {
     if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
     const key = event.key;
@@ -199,11 +141,32 @@ export default function FolderColumns({ groups, albums, sharedAlbums = [], share
     } else if (key === 'Enter' && entry.kind === 'album') onOpen(entry.item);
     else if (key !== 'ArrowLeft') choose(entry, columnIndex);
   };
-  const menuEntry = menu?.entry;
-  const menuLocalFolder = menuEntry?.kind === 'folder';
-  const menuSharedFolder = menuEntry?.kind === 'shared-folder';
-  const menuFolder = menuLocalFolder || menuSharedFolder;
-  const pinKey = menuEntry ? `${menuSharedFolder ? 'shared-folder' : menuLocalFolder ? 'group' : 'album'}:${menuEntry.item.id}` : '';
+  const rowMenu = (entry, button, pinnedRow = false) => {
+    if (selecting) return button;
+    const { kind, item } = entry;
+    const localFolder = kind === 'folder';
+    const sharedFolder = kind === 'shared-folder';
+    const folder = localFolder || sharedFolder;
+    const pinKey = `${sharedFolder ? 'shared-folder' : localFolder ? 'group' : 'album'}:${item.id}`;
+    const pinned = pins.includes(pinKey);
+    return <CardActionMenu name={item.name} contextTrigger={button} triggerClass="acp-column-more"
+      triggerLabel={`${pinnedRow ? '置顶操作' : '文件操作'} ${item.name}`} menuLabel={`${item.name}操作`}
+      actions={[
+        { label: folder ? '打开文件夹' : '打开相册', Icon: IconChevronRight,
+          select: () => sharedFolder ? openSharedFolder(item.id) : localFolder ? openFolder(item.id) : onOpen(item) },
+        !sharedFolder && (localFolder ? onShareFolder && item.kind !== 'smart' : onShareAlbum && !item.isShared) &&
+          { label: folder ? '共享文件夹' : '共享相册', Icon: IconShare, select: () => localFolder ? onShareFolder(item) : onShareAlbum(item) },
+        { label: pinned ? '取消置顶' : '加入我的置顶', Icon: IconStar, checked: pinned, select: () => onPin(pinKey) },
+        sharedFolder && onPlaceSharedFolder && { label: '移动到…', Icon: IconListView, select: () => onPlaceSharedFolder(item) },
+        localFolder && canOrganize && { label: '新建子文件夹', Icon: IconPlus, select: () => onCreate(item.id) },
+        localFolder && canEditFolder(item) && { label: '移动到…', Icon: IconListView, select: () => onMove(item) },
+        localFolder && canEditFolder(item) && { label: '编辑文件夹', Icon: IconSliders, select: () => onEditFolder(item) },
+        localFolder && { label: '我的文件夹外观', Icon: IconSliders, select: () => onAppearance(item) },
+        !folder && canOrganize && { label: '整理到文件夹', Icon: IconListView, select: () => onOrganize(item) },
+        !folder && onEditAlbum && canEditAlbum(item) && { label: '编辑相册', Icon: IconSliders, select: () => onEditAlbum(item) },
+        !folder && onDeleteAlbum && canDeleteAlbum(item) && { label: '删除相册', Icon: IconTrash, destructive: true, select: () => onDeleteAlbum(item) },
+      ]} />;
+  };
   const placedRootIds = new Set(rootPlacedFolders.map(folder => folder.id));
 
   return <section className="acp-column-browser" id="collections" data-desktop-section="collections" aria-label="文件夹分栏浏览">
@@ -237,16 +200,14 @@ export default function FolderColumns({ groups, albums, sharedAlbums = [], share
             {!group && <>
               {pinEntries.length > 0 && <div className="acp-column-pins" aria-label="我的置顶">
                 <div className="acp-column-section-label"><span>我的置顶 <small>仅自己</small></span><button className="acp-icon" type="button" aria-label="管理我的置顶" title="管理我的置顶" onClick={onManagePins}><IconSliders /></button></div>
-                {pinEntries.map(entry => <div className="acp-column-row" key={`pin:${entry.kind}:${entry.item.id}`} onContextMenu={event => showMenu(event, entry, true)}
+                {pinEntries.map(entry => <div className="acp-column-row" key={`pin:${entry.kind}:${entry.item.id}`}
                   {...(entry.kind === 'folder' ? getGroupDropProps(entry.item) : {})}>
-                  <button type="button" className="acp-column-shortcut-main" aria-label={`${selecting ? '选择置顶' : '打开置顶'} ${entry.item.name}`} title={entry.item.name}
+                  {rowMenu(entry, <button type="button" className="acp-column-shortcut-main" aria-label={`${selecting ? '选择置顶' : '打开置顶'} ${entry.item.name}`} title={entry.item.name}
                     disabled={selecting && !selectable(entry)} aria-pressed={selecting ? checked(entry) : undefined}
                     {...(selecting ? {} : entry.kind === 'folder' ? getFolderDragProps(entry.item) : getAlbumDragProps(entry.item))} onClick={() => openPin(entry)}>
                     {entry.kind === 'folder' ? <FolderGlyph color={colors[entry.item.id]} /> : <span className="acp-column-album-thumb">{entry.item.image ? <img src={entry.item.image} alt="" draggable={false} decoding="async" /> : <IconSimilarStack />}</span>}
                     <span className="acp-column-row-copy"><span className="acp-column-row-name">{entry.item.name}</span><CardSharingStatus item={entry.item} type={entry.kind === 'folder' ? '文件夹' : '相册'} /></span><span className="acp-column-pin"><IconStar /></span>
-                  </button>
-                  {!selecting && <button className="acp-column-more" type="button" title="更多操作" aria-haspopup="menu"
-                    {...moreButtonProps(entry, `置顶操作 ${entry.item.name}`, true)}><IconMoreStroked /></button>}
+                  </button>, true)}
                 </div>)}
               </div>}
               <SharedAlbums albums={sharedAlbums} onOpen={onOpen} onAdd={onAddSharedAlbum} savedIds={savedSharedIds}
@@ -266,8 +227,8 @@ export default function FolderColumns({ groups, albums, sharedAlbums = [], share
               const count = sharedFolder ? item.albumCount : localFolder ? childFolders(item.id, groups).length + directFolderAlbums(item, albums).length : item.count;
               const shareDescription = sharedFolder ? sharingStatusText(item.sharing) : '';
               return <div key={`${kind}:${item.id}`} className={`acp-column-row${selected ? ' is-selected' : ''}${localFolder && (path[columnIndex + 1] || chosenAlbum) ? ' is-ancestor' : ''}${!sharedFolder && dropTargetId === item.id ? ' is-drop-target' : ''}`}
-                {...(localFolder ? getGroupDropProps(item) : {})} onContextMenu={event => showMenu(event, entry)}>
-                <button type="button" className="acp-column-row-main" data-entry-id={sharedFolder ? `shared-folder:${item.id}` : item.id}
+                {...(localFolder ? getGroupDropProps(item) : {})}>
+                {rowMenu(entry, <button type="button" className="acp-column-row-main" data-entry-id={sharedFolder ? `shared-folder:${item.id}` : item.id}
                   {...(selecting || sharedFolder ? {} : localFolder ? getFolderDragProps(item) : getAlbumDragProps(item))}
                   disabled={selecting && !selectable(entry)} aria-label={`${selecting ? folder ? '选择文件夹' : '选择相册' : folder ? '浏览文件夹' : '预览相册'} ${item.name}`} aria-pressed={selected}
                   aria-description={shareDescription || undefined}
@@ -277,9 +238,7 @@ export default function FolderColumns({ groups, albums, sharedAlbums = [], share
                   <span className="acp-column-row-copy"><span className="acp-column-row-name">{item.name}</span><CardSharingStatus item={item} type={folder ? '文件夹' : '相册'} /></span>
                   {pinned && <span className="acp-column-pin" aria-label="已置顶"><IconStar /></span>}
                   {folder && <IconChevronRight className="acp-column-chevron" />}
-                </button>
-                {!selecting && <button type="button" className="acp-column-more" title="更多操作" aria-haspopup="menu"
-                  {...moreButtonProps(entry, `文件操作 ${item.name}`)}><IconMoreStroked /></button>}
+                </button>)}
               </div>;
             })}
             {!group && <div className="acp-column-utility"><button type="button" className={`acp-column-unfiled${view === 'unfiled' ? ' is-selected' : ''}`} onClick={() => { setAlbumChoice(null); onView('unfiled'); }}><IconSimilarStack /><span>未归类</span><small>{unfiledCount}</small><IconChevronRight /></button></div>}
@@ -298,23 +257,6 @@ export default function FolderColumns({ groups, albums, sharedAlbums = [], share
       </aside> : <aside className="acp-column-rest" aria-label="当前目录概览"><FolderGlyph color={colors[parentId]} /><strong>{virtualGroup?.name || parent?.name || '小组空间'}</strong><span>{query ? `“${query}”` : parent ? '文件夹' : workspaceName}</span></aside>}
     </div>}
     {footer}
-    {menuEntry && createPortal(<PopupMenu ref={menuRef} id={menuId} className="acp-column-context-menu" aria-label={`${menuEntry.item.name}操作`}
-      onEscape={closeMenu} onTab={closeMenu}
-      onBlur={event => { if (!event.currentTarget.contains(event.relatedTarget) && event.relatedTarget !== returnFocusRef.current) setMenu(null); }}>
-      <button role="menuitem" onClick={() => run(() => menuSharedFolder ? openSharedFolder(menuEntry.item.id) : menuLocalFolder ? openFolder(menuEntry.item.id) : onOpen(menuEntry.item))}><IconChevronRight /><span>打开{menuFolder ? '文件夹' : '相册'}</span></button>
-      {!menuSharedFolder && (menuLocalFolder ? onShareFolder && menuEntry.item.kind !== 'smart' : onShareAlbum && !menuEntry.item.isShared) && <button role="menuitem" onClick={() => run(() => menuFolder ? onShareFolder(menuEntry.item) : onShareAlbum(menuEntry.item))}><IconShare /><span>共享{menuFolder ? '文件夹' : '相册'}</span></button>}
-      <button role="menuitemcheckbox" aria-checked={pins.includes(pinKey)} onClick={() => run(() => onPin(pinKey))}><IconStar /><span>{pins.includes(pinKey) ? '取消置顶' : '加入我的置顶'}</span></button>
-      {menuSharedFolder ? onPlaceSharedFolder && <button role="menuitem" onClick={() => run(() => onPlaceSharedFolder(menuEntry.item))}><IconListView /><span>移动到…</span></button> : menuLocalFolder ? <>
-        {canOrganize && <button role="menuitem" onClick={() => run(() => onCreate(menuEntry.item.id))}><IconPlus /><span>新建子文件夹</span></button>}
-        {canEditFolder(menuEntry.item) && <button role="menuitem" onClick={() => run(() => onMove(menuEntry.item))}><IconListView /><span>移动到…</span></button>}
-        {canEditFolder(menuEntry.item) && <button role="menuitem" onClick={() => run(() => onEditFolder(menuEntry.item))}><IconSliders /><span>编辑文件夹</span></button>}
-        <button role="menuitem" onClick={() => run(() => onAppearance(menuEntry.item))}><IconSliders /><span>我的文件夹外观</span></button>
-      </> : <>
-        {canOrganize && <button role="menuitem" onClick={() => run(() => onOrganize(menuEntry.item))}><IconListView /><span>整理到文件夹</span></button>}
-        {onEditAlbum && canEditAlbum(menuEntry.item) && <button role="menuitem" onClick={() => run(() => onEditAlbum(menuEntry.item))}><IconSliders /><span>编辑相册</span></button>}
-        {onDeleteAlbum && canDeleteAlbum(menuEntry.item) && <button className="album-menu-delete" role="menuitem" onClick={() => run(() => onDeleteAlbum(menuEntry.item))}><IconTrash /><span>删除相册</span></button>}
-      </>}
-    </PopupMenu>, document.body)}
   </section>;
 }
 

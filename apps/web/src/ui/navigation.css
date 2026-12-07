@@ -106,6 +106,29 @@
   :root .mamage-header.is-mobile-header.is-project-detail .mamage-nav-brand-group[data-open='true'] {
     height: var(--album-unfold-height, 40px); border-radius: 22px;
   }
+  :root .mamage-header.is-mobile-header.is-project-detail [data-album-header-surface] {
+    box-sizing: border-box; color: var(--glass-ink);
+    background: var(--glass-readable-material);
+    box-shadow: var(--glass-edge);
+    backdrop-filter: var(--glass-backdrop); -webkit-backdrop-filter: var(--glass-backdrop);
+  }
+  :root .mamage-header.is-mobile-header.is-project-detail [data-album-header-surface][data-open='true'] {
+    box-shadow: var(--glass-edge), var(--glass-float-shadow);
+  }
+  :root .mamage-header.is-mobile-header.is-project-detail[data-title-open='true'] [data-album-header-surface] {
+    overflow: clip;
+  }
+  :root .mamage-header.is-mobile-header.is-project-detail[data-title-open='true'] .mamage-nav-brand-content {
+    max-height: calc(100dvh - 26px);
+    overflow: hidden auto;
+    overscroll-behavior: contain;
+  }
+  :root .mamage-header.is-mobile-header.is-project-detail [data-album-header-surface] :is(
+    .mamage-menu-trigger.is-back, .mamage-brand-button.is-project-title
+  ) {
+    appearance: none; background: transparent; border: 0; border-radius: 18px;
+    box-shadow: none; color: inherit; -webkit-tap-highlight-color: transparent;
+  }
   :root .mamage-header.is-mobile-header .mamage-nav-brand-content { display: block; width: 100%; }
   :root .mamage-header.is-mobile-header:not(.is-project-detail) .mamage-nav-brand-group,
   :root .mamage-header.is-mobile-header[data-search-open='true'] .mamage-nav-brand-group { padding: 0 2px; }
@@ -123,7 +146,8 @@
   :root .mamage-header.is-mobile-header[data-search-open='true'] .mamage-brand-button { display: none; }
   :root .mamage-header.is-mobile-header .mamage-project-info-panel {
     position: static; width: 100%; max-width: none; max-height: min(360px, calc(100vh - 200px)); max-height: min(360px, calc(100dvh - 200px)); overflow: auto;
-    padding: 0 6px 14px 12px; border: 0; border-radius: 0; background: transparent; box-shadow: none;
+    box-sizing: border-box; color: var(--glass-muted);
+    padding: 0 6px 14px 12px; border: 0; border-radius: 12px; background: transparent; box-shadow: none;
     backdrop-filter: none; -webkit-backdrop-filter: none;
     visibility: hidden; opacity: 0; transition: opacity 180ms, visibility 0s 420ms;
   }
@@ -187,3 +211,131 @@
     .mamage-header.is-mobile-header .glass-unfold-body, .mamage-header.is-mobile-header.is-project-detail .mamage-nav-brand-group,
     .mamage-header.is-mobile-header .mamage-project-info-panel) { transition: none; }
 }
+
+/* Header chrome keeps a readable CSS surface until the official canvas draws. */
+:root .mamage-header .mamage-header-glass[data-glass-host] {
+  isolation: isolate;
+  color: var(--glass-ink);
+}
+:root .mamage-header .mamage-header-glass[data-glass-host]:not([data-glass-ready]) {
+  background: var(--glass-readable-material);
+  box-shadow: var(--glass-edge);
+  backdrop-filter: var(--glass-backdrop);
+  -webkit-backdrop-filter: var(--glass-backdrop);
+}
+:root .mamage-header .mamage-header-glass[data-glass-host][data-glass-ready] {
+  background: transparent !important;
+  border-color: transparent !important;
+  box-shadow: none !important;
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+}
+:root .mamage-header .mamage-nav-search-group { position: relative; overflow: visible; }
+:root .mamage-header .mamage-nav-search-group:focus-within {
+  outline: 1px solid var(--glass-focus);
+  outline-offset: -2px;
+}
+:root .mamage-header .mamage-nav-brand-group .mamage-nav-links { border-left: 0; padding-left: 0; }
+:root .mamage-header .mamage-nav-tabs { padding: 3px; }
+:root .mamage-header .mamage-create-album { display: inline-flex; align-items: center; gap: 6px; }
+.mamage-header-search-scopes {
+  position: absolute;
+  z-index: 22;
+  inset: calc(100% + 6px) 0 auto;
+  display: grid;
+  gap: 4px;
+  padding: 6px;
+  border: 1px solid var(--glass-line);
+  border-radius: 16px;
+  background: var(--glass-fallback-fill);
+  color: var(--glass-ink);
+  box-shadow: var(--glass-float-shadow);
+}
+.mamage-header-search-scopes button {
+  display: flex;
+  min-height: 40px;
+  align-items: center;
+  gap: 8px;
+  padding: 0 9px;
+  border: 0;
+  border-radius: 10px;
+  background: transparent;
+  color: inherit;
+  text-align: left;
+  font: inherit;
+}
+.mamage-header-search-scopes button[aria-pressed='true'] { background: var(--glass-active); }
+.mamage-header-search-scopes button:focus-visible { outline: 1px solid var(--glass-focus); outline-offset: -2px; }
+:root .mamage-header .mamage-mobile-nav-panel { transform-origin: top left; }
+:root .mamage-header .mamage-menu-trigger.is-back { -webkit-tap-highlight-color: transparent; }
+
+@media (max-width: 1024px) {
+  :root .mamage-header.is-mobile-header:not(.is-project-detail)[data-header-panel='navigation'] .mamage-topbar {
+    grid-template-columns: minmax(56px, 92px) minmax(0, 1fr) 40px 40px;
+  }
+  :root .mamage-header.is-mobile-header:not(.is-project-detail)[data-header-panel='settings'] .mamage-topbar {
+    grid-template-columns: 40px minmax(0, 1fr) 72px 40px;
+  }
+  :root .mamage-header.is-mobile-header:not(.is-project-detail)[data-header-panel='account'] .mamage-topbar {
+    grid-template-columns: 40px minmax(0, 1fr) 40px 72px;
+  }
+  :root .mamage-header.is-mobile-header:not(.is-project-detail)[data-header-panel='navigation'] .mamage-topbar[data-create-visible='true'] {
+    grid-template-columns: 72px minmax(0, 1fr) repeat(3, 40px);
+  }
+  :root .mamage-header.is-mobile-header:not(.is-project-detail)[data-header-panel='settings'] .mamage-topbar[data-create-visible='true'] {
+    grid-template-columns: 40px minmax(0, 1fr) 40px 72px 40px;
+  }
+  :root .mamage-header.is-mobile-header:not(.is-project-detail)[data-header-panel='account'] .mamage-topbar[data-create-visible='true'] {
+    grid-template-columns: 40px minmax(0, 1fr) 40px 40px 72px;
+  }
+  :root .mamage-header.is-mobile-header:not(.is-project-detail)[data-header-panel='settings'] .glass-settings-slot,
+  :root .mamage-header.is-mobile-header:not(.is-project-detail)[data-header-panel='settings'] .glass-settings-trigger,
+  :root .mamage-header.is-mobile-header:not(.is-project-detail)[data-header-panel='account'] .mamage-user-menu,
+  :root .mamage-header.is-mobile-header:not(.is-project-detail)[data-header-panel='account'] .mamage-account-surface,
+  :root .mamage-header.is-mobile-header:not(.is-project-detail)[data-header-panel='account'] .mamage-user-chip {
+    width: 72px;
+    max-width: 72px;
+  }
+  :root .mamage-header.is-mobile-header .mamage-create-album { display: grid; }
+}
+
+:root .mamage-header-nav-trigger {
+  width: 40px; height: 40px; padding: 0; color: var(--glass-ink);
+  transition: width 480ms var(--glass-layout-ease);
+}
+:root .mamage-header[data-header-panel='navigation'] .mamage-header-nav-trigger { width: 100%; }
+:root .mamage-header-nav-popover {
+  width: min(286px, calc(100vw - 20px));
+  color: var(--glass-ink);
+}
+:root .mamage-header-nav-popover[data-glass-off] {
+  background: var(--glass-readable-fill);
+  border-color: var(--glass-line);
+}
+.mamage-header-nav-popover-heading { display: flex; justify-content: space-between; align-items: center; }
+.mamage-header-nav-popover-heading h2 { margin: 0; font-size: 15px; }
+.mamage-header-nav-popover .mamage-mobile-nav-item {
+  width: 100%; border: 0; border-radius: 12px; background: none; color: inherit;
+}
+.mamage-header-nav-popover .mamage-mobile-nav-item.is-active { background: var(--glass-active); }
+.mamage-header-nav-popover .mamage-mobile-nav-item:focus-visible,
+.mamage-header-nav-trigger:focus-visible { outline: 2px solid var(--glass-focus); outline-offset: -2px; }
+
+.mamage-header-settings-popover {
+  width: min(264px, calc(100vw - 20px));
+  color: var(--glass-ink);
+}
+:root .mamage-header-settings-popover[data-glass-off] {
+  background: var(--glass-readable-fill);
+  border-color: var(--glass-line);
+}
+.mamage-header-settings-popover h2 { margin: 0; font-size: 15px; }
+.mamage-header-settings-popover .glass-settings-fields { padding: 0; }
+.mamage-header-settings-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+.glass-settings-blur .mamage-glass-blur-tabs { display: flex; margin-top: 6px; }
+.glass-settings-blur .mamage-glass-blur-tabs > button { flex: 1; }

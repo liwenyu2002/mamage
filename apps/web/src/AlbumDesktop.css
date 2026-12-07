@@ -3,7 +3,7 @@
 .acp-directory-team { display: grid; place-items: center; box-sizing: border-box; width: 30px; height: 30px; flex: 0 0 30px; border: 1px solid #00000026; border-radius: 9px; color: #111; background: #ffffff80; box-shadow: inset 0 1px 0 #fff, 0 2px 6px #00000005; }
 .acp-directory-team svg { width: 21px; height: 21px; stroke-width: 1.6; }
 .acp-heading-actions .acp-time-sort { width: 174px; flex: 0 0 174px; }
-.acp-time-sort .mamage-glass-select-trigger { min-height: 38px; padding: 0 10px; font-size: 12px; }
+.acp-time-sort [data-slot="select-trigger"] { height: 38px; padding: 0 10px; font-size: 12px; }
 .acp-form > :is(p, ul) { margin: 0; overflow-wrap: anywhere; }
 
 .album-desktop.acp-page { min-height: 0; background: transparent; padding: 0 0 32px; }
@@ -40,7 +40,6 @@
 .desktop-album { position: relative; display: flex; flex-direction: column; min-width: 0; }
 .desktop-empty-cover { display: grid; place-items: center; width: 160px; height: 108px; background: #eef1ef; color: #626e67; }
 .desktop-empty-cover svg { width: 32px; height: 32px; }
-:is(.acp-collection-popup, .acp-column-context-menu) > button.album-menu-delete:not(:hover):not(:focus-visible) { color: var(--app-danger, #b02f38); }
 .desktop-album .project-card { display: flex; flex: 1; flex-direction: column; width: 100%; }
 .desktop-album .project-card__info { display: flex; flex: 1; flex-direction: column; }
 .desktop-album .project-card__copy { display: flex; flex: 1; flex-direction: column; justify-content: space-between; }
@@ -84,7 +83,7 @@
   .album-desktop .acp-heading-actions:has(.acp-shared-entry) .acp-time-sort { flex: 1; width: auto; min-width: 0; }
   .album-desktop .acp-shared-entry { min-height: 44px; }
   .album-desktop .acp-heading-actions > .acp-icon { width: 44px; height: 44px; flex-basis: 44px; }
-  .album-desktop .acp-time-sort .mamage-glass-select-trigger { min-height: 44px; }
+  .album-desktop .acp-time-sort [data-slot="select-trigger"] { min-height: 44px; }
   .desktop-album .project-card__title { padding-bottom: 2px; font-size: 13px; line-height: 19px; }
 }
 .album-desktop.has-collection-toolbar { padding-bottom: 170px; }
@@ -144,38 +143,11 @@
   max-width: calc(100vw - 32px);
   padding: 7px;
   border-radius: 22px;
-  border: var(--liquid-glass-stroke-width, .5px) solid var(--liquid-glass-border);
-  background: var(--mamage-glass-bg);
-  box-shadow: var(--mamage-glass-edge-shadow), 0 12px 28px #0002;
-  backdrop-filter: blur(20px) saturate(1.35);
-  -webkit-backdrop-filter: blur(20px) saturate(1.35);
   animation: collection-toolbar-enter 180ms cubic-bezier(.2,.8,.2,1);
 }
+.collection-selection-toolbar:not([data-glass-ready]) { background: var(--liquid-glass-material-readable); }
 .collection-selection-toolbar .mamage-button { min-height: 38px; font-size: 12px; padding: 8px 12px; white-space: nowrap; }
-.collection-tools-list { display: flex; flex-direction: column; gap: 4px; }
-.collection-tools-list > button {
-  appearance: none;
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  width: 100%;
-  min-height: 48px;
-  border: 0;
-  border-radius: 12px;
-  padding: 12px;
-  text-align: left;
-  background: transparent;
-  font: inherit;
-  color: #000;
-  cursor: pointer;
-  transition: background 140ms ease, transform 140ms ease;
-}
-.collection-tools-list > button:hover:not(:disabled) { background: #fff8; }
-.collection-tools-list > button:active:not(:disabled) { transform: scale(.98); }
-.collection-tools-list > button:disabled { opacity: .4; cursor: not-allowed; }
-.collection-tools-list > button > span { flex: 1; font-weight: 650; }
-.collection-tools-list > button > svg { width: 18px; height: 18px; flex-shrink: 0; }
-.collection-tools-list small { font-size: 11px; }
+
 .collection-add-albums { display: flex; flex-direction: column; gap: 18px; }
 .collection-album-picker { max-height: min(420px, 48svh); overflow-y: auto; overscroll-behavior: contain; }
 .collection-album-picker > label { display: flex; align-items: center; gap: 12px; padding: 10px 2px; cursor: pointer; }
@@ -195,7 +167,6 @@
 }
 @media (prefers-reduced-motion: reduce) {
   .collection-selection-toolbar { animation: none; }
-  .collection-tools-list > button { transition: none; }
 }
 
 /* ── 首屏骨架：与真实布局同尺寸，避免白屏跳到内容的生硬感 ───────────── */
@@ -244,11 +215,15 @@
 .shared-folder-slot .acp-collection-meta-line { display: flex; }
 
 /* 共享视图：方向切换 */
-.shared-tabs { display: inline-flex; gap: 4px; margin: 2px 0 16px; padding: 3px; border-radius: 999px; background: rgba(20, 23, 19, .05); }
-.shared-tabs button { display: inline-flex; align-items: center; gap: 6px; padding: 7px 16px; border: 0; border-radius: 999px;
+.shared-tabs { position: relative; isolation: isolate; display: inline-flex; gap: 4px; margin: 2px 0 16px; padding: 3px; border-radius: 999px; background: rgba(20, 23, 19, .05); }
+.shared-tabs button { position: relative; display: inline-flex; align-items: center; gap: 6px; padding: 7px 16px; border: 0; border-radius: 999px;
   background: transparent; color: var(--lg-muted, #6f776e); font-size: 12.5px; font-weight: 600; cursor: pointer; }
 .shared-tabs button small { font-weight: 500; opacity: .7; }
-.shared-tabs button.is-active { background: #fff; color: #111; box-shadow: 0 1px 4px rgba(20, 23, 19, .1); }
+.shared-tabs button.is-active { color: var(--lg-text, #111); }
+.shared-tabs button > :not([data-glass-highlight]) { position: relative; }
+.shared-tabs [data-glass-highlight] { position: absolute; inset: 0; border-radius: inherit; background: var(--app-raised, #fff); box-shadow: 0 1px 4px #0000001a; pointer-events: none; }
+.shared-tabs[data-glass-moving] [data-glass-highlight] { opacity: 0; }
+.shared-tabs[data-glass-traveling] button.is-active { color: var(--lg-muted, #6f776e); }
 
 /* 共享视图：文件夹区块与上方切换、下方相册的间距 */
 #shared-incoming-albums { margin-top: 4px; }
@@ -273,3 +248,18 @@
 /* 共享相册：放到工作台第一级 */
 .shared-folder-root { display: flex; align-items: center; gap: 8px; margin: 4px 0 10px; font-size: 13px; }
 .shared-folder-root input { width: 16px; height: 16px; }
+
+.gallery-glass-select { max-width: 100%; }
+.acp-form .gallery-glass-select { width: 100%; }
+.gallery-action-menu { min-width: min(11rem, calc(100dvw - 24px)); max-width: calc(100dvw - 24px); }
+.gallery-action-menu [role^="menuitem"] > span:not([aria-hidden]) { min-width: 0; }
+:is(.desktop-album, .acp-collection-tools, .acp-shortcut, .acp-heading-actions)
+  :is(.desktop-album-glass-trigger, .acp-collection-glass-trigger, .acp-shortcut-menu-trigger, .acp-heading-menu) {
+  width: 44px; height: 44px; padding: 0;
+}
+.desktop-album .desktop-album-glass-trigger { position: absolute; inset-block-start: 6px; inset-inline-end: 6px; z-index: 2; }
+.acp-collection-tools .acp-collection-glass-trigger { margin: 0; }
+
+@media (max-width: 370px) {
+  .album-desktop .acp-heading-actions .acp-time-sort { flex: 1 1 135px; width: 135px; min-width: 0; }
+}

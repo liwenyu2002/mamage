@@ -1205,17 +1205,6 @@
         border-radius: 20px;
     }
 
-    .mamage-header.is-mobile-header.is-project-detail .mamage-project-info-panel {
-        position: fixed;
-        top: 60px;
-        right: max(10px, env(safe-area-inset-right));
-        left: max(10px, env(safe-area-inset-left));
-        z-index: 1200;
-        width: auto;
-        max-width: none;
-        transform: none;
-    }
-
     .mamage-header.is-mobile-header.is-project-detail .mamage-topbar.is-project-detail {
         grid-template-columns: minmax(0, 1fr) minmax(178px, 0.92fr);
         gap: 5px;
@@ -1438,7 +1427,6 @@
         align-items: center;
         gap: 2px;
         min-height: var(--album-header-control);
-        border-radius: 12px;
     }
 
     :root .mamage-header.is-mobile-header.is-project-detail .mamage-project-title-text {

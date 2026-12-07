@@ -15,6 +15,8 @@ export default function useMediaViewerDialog(open, onClose, onMove) {
     (closeButtonRef.current || dialog).focus({ preventScroll: true });
     const onKey = event => {
       if (event.defaultPrevented || isComposingKey(event) || (!dialog.contains(event.target) && document.activeElement !== document.body)) return;
+      const modal = document.querySelector('dialog:modal');
+      if (modal && modal !== dialog && !modal.contains(dialog)) return;
       if (event.key === 'Escape') {
         event.stopPropagation();
         event.preventDefault();
@@ -36,7 +38,9 @@ export default function useMediaViewerDialog(open, onClose, onMove) {
     document.addEventListener('keydown', onKey);
     return () => {
       document.removeEventListener('keydown', onKey);
-      if (previous?.isConnected) previous.focus({ preventScroll: true });
+      const active = document.activeElement;
+      if ((active === document.body || dialog.contains(active)) && previous?.isConnected
+        && !previous.closest('[inert]')) previous.focus({ preventScroll: true });
     };
   }, [open]);
   return { dialogRef, closeButtonRef };

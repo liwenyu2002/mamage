@@ -3,6 +3,7 @@
 // 缩放通过给 <html> 设 CSS zoom 实现（页面级缩放语义：fixed 元素随视口一起缩放，不溢出）。
 // 控件自身用反向 zoom 抵消，保持恒定大小与位置。
 import React from 'react';
+import { GlassButtonGroup, GlassButtonGroupItem } from './components/liquid-glass/glass-button-group';
 import './UiZoomControl.css';
 
 const ZOOM_KEY = 'mamage-ui-zoom';
@@ -69,13 +70,11 @@ export default function UiZoomControl({ value, onChange }) {
   // 反向 zoom：控件净缩放=1，保持恒定大小与视口定位，不受 <html> 缩放影响
   const counterZoom = value ? 1 / value : 1;
   return (
-    <div
-      className="ui-zoom-control"
+    <GlassButtonGroup orientation="vertical" size="sm" className="ui-zoom-control"
       style={{ zoom: counterZoom }}
-      role="group"
       aria-label="界面缩放"
     >
-      <button
+      <GlassButtonGroupItem
         type="button"
         className="ui-zoom-btn"
         onClick={() => onChange((v) => v + ZOOM_STEP)}
@@ -84,8 +83,8 @@ export default function UiZoomControl({ value, onChange }) {
         title="放大界面"
       >
         <IconPlus />
-      </button>
-      <button
+      </GlassButtonGroupItem>
+      <GlassButtonGroupItem
         type="button"
         className="ui-zoom-value"
         onClick={() => onChange(1)}
@@ -93,8 +92,8 @@ export default function UiZoomControl({ value, onChange }) {
         title="点击恢复 100%"
       >
         {pct}%
-      </button>
-      <button
+      </GlassButtonGroupItem>
+      <GlassButtonGroupItem
         type="button"
         className="ui-zoom-btn"
         onClick={() => onChange((v) => v - ZOOM_STEP)}
@@ -103,7 +102,7 @@ export default function UiZoomControl({ value, onChange }) {
         title="缩小界面"
       >
         <IconMinus />
-      </button>
-    </div>
+      </GlassButtonGroupItem>
+    </GlassButtonGroup>
   );
 }

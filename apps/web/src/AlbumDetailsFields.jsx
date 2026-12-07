@@ -4,6 +4,12 @@ import { IconInfoEdit } from './ui/icons';
 import TagEditor from './TagEditor';
 import './AlbumDetailsFields.css';
 
+const titleOptics = { light: .18, shadow: 0 };
+
+export function AlbumTitleInput(props) {
+  return <Input {...props} className="album-title-input" material="tinted" optics={titleOptics} />;
+}
+
 export default function AlbumDetailsFields({
   title,
   onTitleChange,
@@ -46,7 +52,7 @@ export default function AlbumDetailsFields({
   return <div className={`album-details-fields${compact ? ' album-details-fields--compact' : ''}`}>
     <div className={compact ? 'album-field album-title-field' : 'album-field'}>
       <label className="album-field-label" htmlFor={titleId}>相册名称 <span className={titleOptional ? 'album-field-optional' : 'album-field-required'}>{titleOptional ? '将从链接识别' : '*'}</span></label>
-      <Input className={compact ? 'album-title-input' : undefined} id={titleId} value={title}
+      <AlbumTitleInput id={titleId} value={title}
         onChange={onTitleChange} disabled={disabled} placeholder={titlePlaceholder} autoComplete="off" />
     </div>
     {compact ? <>

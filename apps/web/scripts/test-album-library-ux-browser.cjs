@@ -141,7 +141,7 @@ async function main() {
   assert.ok(build && artifacts && ['before', 'after'].includes(phase),
     'Usage: node scripts/test-album-library-ux-browser.cjs BUILD_DIR ARTIFACT_DIR before|after');
   const dist = path.resolve(build);
-  await fs.access(path.join(dist, 'index.html'));
+  if (!process.env.MAMAGE_ALBUM_LIBRARY_DEV_URL) await fs.access(path.join(dist, 'index.html'));
   await fs.mkdir(artifacts, { recursive: true });
   const types = { '.js': 'application/javascript', '.css': 'text/css', '.svg': 'image/svg+xml', '.html': 'text/html' };
   const server = http.createServer(async (req, res) => {
@@ -159,7 +159,7 @@ async function main() {
   });
   const browser = await chromium.launch();
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
-  const base = `http://127.0.0.1:${server.address().port}`;
+  const base = process.env.MAMAGE_ALBUM_LIBRARY_DEV_URL || `http://127.0.0.1:${server.address().port}`;
   const results = [];
   try {
     for (const style of ['glass', 'classic']) for (const width of [1440, 390, 320]) {
@@ -183,6 +183,8 @@ async function main() {
         await context.route('**/*', async route => {
           const req = route.request(), url = new URL(req.url()), p = url.pathname;
           if (url.origin !== base) return route.abort();
+          const fixtureCover = p.match(/^\/fixture-cover\/([0-5])\.svg$/);
+          if (fixtureCover) return route.fulfill({ contentType: 'image/svg+xml', body: cover(Number(fixtureCover[1])) });
           if (!p.startsWith('/api/')) return route.continue();
           if (p === '/api/album-desktop/state' && req.method() === 'PUT') {
             const body = req.postDataJSON();
@@ -354,14 +356,16 @@ async function main() {
           await more.press('ArrowDown');
           await menu.waitFor();
           assert.equal(await more.getAttribute('aria-expanded'), 'true');
-          const focus = await menu.locator('button').first().evaluate(node => ({
+          const focus = await menu.locator('[role^="menuitem"]').first().evaluate(node => ({
             first: node === document.activeElement,
             active: document.activeElement?.outerHTML.slice(0, 160),
           }));
           assert.ok(focus.first, JSON.stringify({ style, width, focus }));
           await page.keyboard.press('Escape');
           await menu.waitFor({ state: 'hidden' });
-          assert.ok(await more.evaluate(node => node === document.activeElement && getComputedStyle(node).outlineStyle !== 'none'));
+          assert.ok(await more.evaluate(node => node === document.activeElement && (
+            getComputedStyle(node).outlineStyle !== 'none' || getComputedStyle(node).boxShadow !== 'none'
+          )));
           await more.press('ArrowDown');
           await menu.waitFor();
           await page.keyboard.press('Tab');
@@ -392,12 +396,39 @@ async function main() {
         state.groups = state.groups.map(group => group.name === '媒体资料' ? { ...group, createdBy: 8, canEdit: false } : group);
         canOrganize = true;
         const home = async () => { await page.goto(base); await page.locator('.album-desktop .acp-content').waitFor(); };
+        if (phase === 'after') {
+          await home();
+          const folder = folderNames[0];
+          const trigger = page.getByRole('button', { name: `${style === 'glass' ? '更多操作' : '文件操作'} ${folder}`, exact: true });
+          if (style === 'classic' && width === 1440) {
+            const row = page.getByRole('button', { name: `浏览文件夹 ${folder}`, exact: true });
+            await row.click({ button: 'right' });
+            await page.getByRole('menu', { name: `${folder}操作`, exact: true }).waitFor();
+            await page.keyboard.press('Escape');
+            await menu.waitFor({ state: 'hidden' });
+            assert.ok(await row.evaluate(node => node === document.activeElement));
+          }
+          await activate(trigger);
+          await activate(menu.getByRole('menuitemcheckbox', { name: style === 'glass' ? `置顶 ${folder}` : '加入我的置顶', exact: true }));
+          const pinned = page.getByRole('button', { name: `${style === 'glass' ? '更多置顶操作' : '置顶操作'} ${folder}`, exact: true });
+          await activate(pinned);
+          await activate(menu.getByRole(style === 'glass' ? 'menuitem' : 'menuitemcheckbox', { name: '取消置顶', exact: true }));
+          await pinned.waitFor({ state: 'detached' });
+          summary.directUnpin = true;
+        }
         summary.writes = await checkWriting({ page, home, activate, snapshot, style, state });
         if (phase === 'after') {
           canOrganize = false;
           await home();
           await activate(page.getByRole('button', { name: '查看共享', exact: true }));
-          await page.getByRole('tab', { name: /分享给我的/ }).waitFor();
+          const receivedTab = page.getByRole('tab', { name: /分享给我的/ });
+          const sentTab = page.getByRole('tab', { name: /我分享的/ });
+          await receivedTab.waitFor();
+          await receivedTab.press('ArrowRight');
+          assert.equal(await sentTab.getAttribute('aria-selected'), 'true');
+          assert.ok(await sentTab.evaluate(node => node === document.activeElement));
+          await sentTab.press('Home');
+          assert.equal(await receivedTab.getAttribute('aria-selected'), 'true');
           assert.equal(await page.getByRole('button', { name: /添加到本组织文件夹|整理共享相册/ }).count(), 0);
           await page.getByRole('button', { name: `打开相册 ${sharedAlbum.name}`, exact: true }).waitFor();
           summary.writes.readOnlyCanOpen = true;

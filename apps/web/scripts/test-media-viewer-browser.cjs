@@ -26,8 +26,10 @@ const overlap = (a, b) => Math.max(0, Math.min(a.x + a.w, b.x + b.w) - Math.max(
     res.setHeader('Content-Type', target.endsWith('.js') ? 'application/javascript' : target.endsWith('.css') ? 'text/css' : 'text/html');
     fs.createReadStream(target).pipe(res);
   });
-  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
-  const base = `http://127.0.0.1:${server.address().port}`, browser = await chromium.launch(), results = [];
+  const devUrl = process.env.MAMAGE_VIEWER_QA_URL;
+  if (!devUrl) await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const base = devUrl ? new URL(devUrl).origin : `http://127.0.0.1:${server.address().port}`;
+  const browser = await chromium.launch({ executablePath: process.env.MAMAGE_WEBVIEW_EXECUTABLE || undefined }), results = [];
   try {
     const scenarios = detailsOnly ? [
       { width: 1440, height: 960, zoom: 1, kind: 'landscape' },
@@ -508,7 +510,10 @@ const overlap = (a, b) => Math.max(0, Math.min(a.x + a.w, b.x + b.w) - Math.max(
             if (artifactDir) await page.screenshot({ path: path.join(artifactDir, `global-video-${width}.png`), animations: 'disabled' });
           } else {
             await page.getByTitle('点击预览大图', { exact: true }).click();
-            await page.getByRole('dialog', { name: '照片预览', exact: true }).waitFor();
+            const dialog = page.getByRole('dialog', { name: '照片预览', exact: true });
+            await dialog.waitFor();
+            assert.equal(await dialog.locator('.viewer-topbar').count(), 0, 'Single-photo preview has no top toolbar');
+            assert.ok(await dialog.getByRole('toolbar', { name: '媒体操作' }).getByRole('button', { name: '关闭预览' }).isVisible());
             const info = page.getByRole('button', { name: '显示信息', exact: true }); if (await info.count()) await info.click();
             assert.equal(await page.locator('.viewer-sidebar-head strong').innerText(), photos.find(photo => photo.id === (kind === 'portrait' ? 13 : 11)).originalFilename);
             const searchPhoto = photos.find(photo => photo.id === (kind === 'portrait' ? 13 : 11));
@@ -524,6 +529,8 @@ const overlap = (a, b) => Math.max(0, Math.min(a.x + a.w, b.x + b.w) - Math.max(
             assert.equal(await ocr.locator('p').innerText(), ocrOf(photos[kind === 'portrait' ? 2 : 0]));
             assert.ok(!mediaReads.includes('/api/image/full-' + kind + '.jpg'), 'Keep full resolution on demand');
             const originalButton = page.getByRole('button', { name: '原图', exact: true });
+            const imageBox = await previewImage.boundingBox(), originalBox = await originalButton.boundingBox();
+            assert.ok(originalBox.y >= imageBox.y + imageBox.height - 1, 'The on-demand original is below the photo');
             if (width === 1440 && kind === 'landscape') {
               await page.route('**/api/image/full-landscape.jpg', route => route.fulfill({
                 status: 503, headers: { 'Cache-Control': 'no-store' }, body: '',
@@ -586,5 +593,5 @@ const overlap = (a, b) => Math.max(0, Math.min(a.x + a.w, b.x + b.w) - Math.max(
       ? { passed: true, scenarios: results, expandedDetailsReachable: true, noStorageWrites: true }
       : { passed: true, scenarios: results, globalPhotoPreviewChecked: true, editAndToneChecked: true, inlineEdits: true, permissionFailureRetainsDraft: true, otherUploadsReadOnly: true, noStorageWrites: true }, null, 2));
     console.log(JSON.stringify(results));
-  } finally { await browser.close(); server.closeAllConnections(); await new Promise(resolve => server.close(resolve)); fs.rmSync(temp, { recursive: true }); }
+  } finally { await browser.close(); if (server.listening) { server.closeAllConnections(); await new Promise(resolve => server.close(resolve)); } fs.rmSync(temp, { recursive: true }); }
 })().catch(error => { console.error(error); process.exitCode = 1; });

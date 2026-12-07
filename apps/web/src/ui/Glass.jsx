@@ -1,7 +1,27 @@
 import React from 'react';
+import { GlassTabs } from '../components/liquid-glass/glass-tabs';
+import { GlassLayer, followGlass } from '../components/liquid-glass/glass-layer';
 import { IconSliders } from './icons';
-import { GLASS_APPEARANCE_KEY, GLASS_APPEARANCE_EVENT, readGlassAppearance, normalizeGlassAppearance,
+import { Menu, X } from 'lucide-react';
+import { GlassPopover, GlassPopoverTrigger, GlassPopoverContent, GlassPopoverTitle, GlassPopoverClose } from '../components/liquid-glass/glass-popover';
+import { DEFAULT_GLASS_BLUR, GLASS_APPEARANCE_KEY, GLASS_APPEARANCE_EVENT, GLASS_BLUR_LEVELS, readGlassAppearance, normalizeGlassAppearance,
   applyGlassAppearance, saveGlassAppearance } from './glassAppearance';
+
+export function HeaderNavigationMenu({ open, onOpenChange, children }) {
+  return <GlassPopover from="anchor" open={open} onOpenChange={onOpenChange} modal={false}>
+    <GlassPopoverTrigger className="mamage-header-nav-trigger" aria-label="打开导航">
+      <Menu aria-hidden="true" />
+    </GlassPopoverTrigger>
+    <GlassPopoverContent id="mamage-mobile-nav" className="mamage-header-nav-popover"
+      align="start" over="edge" side="bottom" finalFocus="trigger">
+      <div className="mamage-header-nav-popover-heading">
+        <GlassPopoverTitle>导航</GlassPopoverTitle>
+        <GlassPopoverClose variant="icon" aria-label="关闭导航"><X aria-hidden="true" /></GlassPopoverClose>
+      </div>
+      <div className="mamage-mobile-nav-list">{children}</div>
+    </GlassPopoverContent>
+  </GlassPopover>;
+}
 
 export function GlassReveal({ open, children, className = '' }) {
   return <div className={`glass-reveal ${className}`} data-open={Boolean(open)} aria-hidden={!open} inert={!open ? '' : undefined}>
@@ -52,16 +72,19 @@ export function GlassAccountMenu({ label, triggerContent, compactContent, open: 
     measure();
     return () => observer.disconnect();
   }, []);
-  const panel = <div className="glass-unfold-body" id={id} aria-hidden={!open} inert={!open ? '' : undefined}>
-    <div><div className="mamage-user-menu-panel" data-glass={compact ? 'readable' : undefined} onClick={event => {
+  React.useLayoutEffect(() => { if (root.current) followGlass(root.current); }, [open, compact, root]);
+  const panel = <div className="glass-unfold-body" id={id} aria-hidden={!open} inert={!open}>
+    <div><div className={`mamage-user-menu-panel${compact ? ' mamage-header-glass' : ''}`} data-glass-host={compact && open ? '' : undefined} onClick={event => {
       if (event.target.closest('button')) setOpen(false);
     }}>
+      {compact && open ? <GlassLayer swell={false} tint={.9} /> : null}
       {compact ? <div className="mamage-account-summary">{triggerContent}</div> : null}
       {children}
     </div></div>
   </div>;
   return <div className="mamage-user-menu" data-open={open} data-compact={compact} ref={root} style={{ '--account-head-height': `${headHeight}px` }}>
-    <div className="mamage-account-surface" data-glass={open && !compact ? 'readable' : 'clear'}>
+    <div className="mamage-account-surface mamage-header-glass" data-glass-host="">
+      <GlassLayer swell={false} tint={open && !compact ? .9 : .6} />
       <button type="button" className="mamage-user-chip" ref={trigger} aria-label={label}
         aria-expanded={open} aria-controls={id} onClick={() => setOpen(value => !value)}>{compact ? compactContent : triggerContent}</button>
       {!compact ? panel : null}
@@ -89,6 +112,41 @@ export function useViewerAppearance() {
   return { appearance, update, surfaceProps: { 'data-glass-theme': appearance.dark ? 'dark' : 'light', style: { '--glass-blur': `${appearance.blur}px` } } };
 }
 
+const blurOptions = GLASS_BLUR_LEVELS.map(({ value, label }) => ({ value: String(value), label }));
+
+function DisplaySettingsFields({ appearance, onChange, darkLabel = '深色外观' }) {
+  return <div className="glass-settings-fields">
+    <label>{darkLabel}<input type="checkbox" checked={appearance.dark}
+      onChange={event => onChange({ dark: event.target.checked })} /></label>
+    <div className="glass-settings-blur">
+      <span>玻璃模糊</span>
+      <GlassTabs aria-label="玻璃模糊" className="mamage-glass-blur-tabs" size="sm" options={blurOptions}
+        value={String(appearance.blur)} onValueChange={blur => onChange({ blur: Number(blur) })} />
+    </div>
+  </div>;
+}
+
+export function HeaderDisplaySettings({ appearance, onChange, open, onOpenChange }) {
+  return <div className="glass-settings-slot mamage-header-settings-slot">
+    <GlassPopover from="anchor" tempo="quick" modal={false} open={open} onOpenChange={onOpenChange}
+      surfaceBlurScale={appearance.blur / DEFAULT_GLASS_BLUR}>
+      <GlassPopoverTrigger className="glass-settings-trigger" title="显示设置" aria-label="显示设置">
+        <IconSliders aria-hidden="true" />
+      </GlassPopoverTrigger>
+      <GlassPopoverContent className="mamage-header-settings-popover" over="edge" align="end"
+        initialFocus="none" finalFocus="trigger">
+        <div className="mamage-header-settings-heading">
+          <GlassPopoverTitle>显示设置</GlassPopoverTitle>
+          <GlassPopoverClose variant="icon" aria-label="关闭显示设置">
+            <X aria-hidden="true" />
+          </GlassPopoverClose>
+        </div>
+        <DisplaySettingsFields appearance={appearance} onChange={onChange} />
+      </GlassPopoverContent>
+    </GlassPopover>
+  </div>;
+}
+
 export function ViewerDisplaySettings({ appearance, onChange, darkLabel = '深色外观', compact = false, open: controlledOpen, onOpenChange }) {
   const { root, trigger, open, setOpen, id } = useGlassDisclosure(controlledOpen, onOpenChange, compact);
   const button = <button type="button" ref={trigger} className="glass-settings-trigger" data-glass={compact ? 'clear' : undefined}
@@ -100,12 +158,8 @@ export function ViewerDisplaySettings({ appearance, onChange, darkLabel = '深�
         <strong aria-hidden={!open}>{open ? '显示设置' : ''}</strong>
         {!compact ? button : null}
       </div>
-      <div className="glass-settings-body" id={id} aria-hidden={!open} inert={!open ? '' : undefined}>
-        <div><div className="glass-settings-fields">
-          <label>{darkLabel}<input type="checkbox" checked={appearance.dark} onChange={event => onChange({ dark: event.target.checked })} /></label>
-          <label htmlFor={`${id}-blur`}>玻璃模糊<output>{appearance.blur}px</output></label>
-          <input id={`${id}-blur`} type="range" min="9" max="28" value={appearance.blur} onChange={event => onChange({ blur: Number(event.target.value) })} />
-        </div></div>
+      <div className="glass-settings-body" id={id} aria-hidden={!open} inert={!open}>
+        <div><DisplaySettingsFields appearance={appearance} onChange={onChange} darkLabel={darkLabel} /></div>
       </div>
     </div>
   </div>;

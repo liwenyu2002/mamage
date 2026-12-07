@@ -1,11 +1,14 @@
 import { ALBUM_TRANSFER_LIMIT, albumTransferBatch } from '../../server/lib/editor_shared/albumTransferBatch.mjs';
 import TransferStationPreview from './TransferStationPreview';
+import MobileTransferActions from './MobileTransferActions';
+import { GlassButton } from './components/liquid-glass/glass-button';
 import { hasDragType, PHOTO_DRAG_TYPE, readDraggedPhotos, STATION_PHOTO_DRAG_TYPE, writeDraggedPhotos } from './utils/photoDrag';
 import React from 'react';
 import useMaxWidth from './useMaxWidth';
+import useTransferDockPosition from './useTransferDockPosition';
 import storeTransferItems from './storeTransferItems';
 import ReactDOM from 'react-dom';
-import { Archive, ArrowDownToLine, ClipboardCopy, FolderInput, List, Share2, Trash2, X } from 'lucide-react';
+import { Archive, ArrowDownToLine, ClipboardCopy, FolderInput, GripVertical, List, Share2, Trash2, X } from 'lucide-react';
 import { getPhotoId, countMediaItems, formatMediaSummary } from './utils/photoMedia';
 import './TransferStation.css';
 import { Toast, Tooltip, Modal } from './ui';
@@ -61,6 +64,8 @@ export default function TransferStation({ stationSelectionRef, onInternalShare, 
   const [view, setView] = React.useState('actions');
   const triggerRef = React.useRef(null);
   const panelRef = React.useRef(null);
+  const clearConfirmation = React.useRef(false);
+  const [panelHeight, setPanelHeight] = React.useState(0);
   const panelId = React.useId();
   const albumCopyId = React.useId();
   // 防重复触发：正在执行的动作 key（'pack'/'copy'/'share'）
@@ -74,7 +79,6 @@ export default function TransferStation({ stationSelectionRef, onInternalShare, 
   const isMobile = useMaxWidth(900);
   const supportsDraftDrag = enableDraftPhotoDrag && !isMobile && canDragStationPhotos();
   const canDragDraftPhotos = supportsDraftDrag && items.some(photo => getMediaKind(photo) === 'image' && normalizeNewsPhoto(photo));
-  const [vvInset, setVvInset] = React.useState({ right: 0, bottom: 0 });
   const shareExpiryOptions = React.useMemo(() => [
   { label: '1分钟', s: 60 },
   { label: '1小时', s: 3600 },
@@ -89,51 +93,22 @@ export default function TransferStation({ stationSelectionRef, onInternalShare, 
   React.useEffect(() => subscribe(setItems), []);
 
 
-  React.useEffect(() => {
-    if (typeof window === 'undefined') return undefined;
-    let frame = 0;
-    const applyInset = () => {
-      frame = 0;
-      try {
-        const vv = window.visualViewport;
-        if (!vv) {
-          setVvInset({ right: 0, bottom: 0 });
-          return;
-        }
-        const rightGap = Math.max(0, Math.round(window.innerWidth - (vv.offsetLeft + vv.width)));
-        const bottomGap = Math.max(0, Math.round(window.innerHeight - (vv.offsetTop + vv.height)));
-        setVvInset({ right: rightGap, bottom: bottomGap });
-      } catch (e) {
-        setVvInset({ right: 0, bottom: 0 });
-      }
-    };
-    const scheduleInset = () => {
-      if (frame) return;
-      frame = window.requestAnimationFrame(applyInset);
-    };
-
-    applyInset();
-    window.addEventListener('resize', scheduleInset);
-    window.addEventListener('orientationchange', scheduleInset);
-    if (window.visualViewport) {
-      window.visualViewport.addEventListener('resize', scheduleInset);
-      window.visualViewport.addEventListener('scroll', scheduleInset);
-    }
-    return () => {
-      if (frame) window.cancelAnimationFrame(frame);
-      window.removeEventListener('resize', scheduleInset);
-      window.removeEventListener('orientationchange', scheduleInset);
-      if (window.visualViewport) {
-        window.visualViewport.removeEventListener('resize', scheduleInset);
-        window.visualViewport.removeEventListener('scroll', scheduleInset);
-      }
-    };
-  }, []);
-
   const hideMenu = React.useCallback(() => {
     setOpen(false);
     setView('actions');
   }, []);
+
+  const dock = useTransferDockPosition({ isMobile, onGrab: hideMenu, hidden: hideLauncher });
+
+  React.useLayoutEffect(() => {
+    const panel = panelRef.current;
+    if (!open || !panel || isMobile) return undefined;
+    const measure = () => setPanelHeight(panel.offsetHeight);
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(panel);
+    return () => observer.disconnect();
+  }, [open, isMobile, hideLauncher]);
 
   const changeView = next => {
     setView(next);
@@ -150,22 +125,37 @@ export default function TransferStation({ stationSelectionRef, onInternalShare, 
   }, [stationSelectionRef]);
 
   const handleClear = React.useCallback(() => {
+    if (clearConfirmation.current) return;
     const ids = getAll().map(item => item.id || item.url);
     const count = ids.length;
     if (!count) {
       Toast.info('中转站已是空的');
       return;
     }
+    clearConfirmation.current = true;
+    const opener = document.activeElement;
+    const restoreFocus = () => {
+      clearConfirmation.current = false;
+      requestAnimationFrame(() => {
+        const target = opener?.isConnected && !opener.disabled ? opener : panelRef.current || triggerRef.current;
+        target?.focus({ preventScroll: true });
+      });
+    };
     Modal.confirm({
       title: '清空中转站？',
       content: `将移除暂存的 ${count} 项媒体（不会删除相册里的原文件）。`,
       okText: '清空',
       cancelText: '取消',
+      onCancel: restoreFocus,
       onOk: async () => {
-        const saved = await clear(ids);
-        if (saved === null) return;
-        if (saved) Toast.info(getAll().length ? '已移除确认时的素材，保留了新加入的素材' : '已清空中转站');
-        else Toast.warning('已在本页清空，浏览器未能保存，刷新后素材可能再次出现');
+        try {
+          const saved = await clear(ids);
+          if (saved === null) return;
+          if (saved) Toast.info(getAll().length ? '已移除确认时的素材，保留了新加入的素材' : '已清空中转站');
+          else Toast.warning('已在本页清空，浏览器未能保存，刷新后素材可能再次出现');
+        } finally {
+          restoreFocus();
+        }
       }
     });
   }, []);
@@ -397,7 +387,7 @@ export default function TransferStation({ stationSelectionRef, onInternalShare, 
   React.useEffect(() => {
     if (!open || albumCopyPending) return undefined;
     const onDocClick = event => {
-      if (!event.composedPath().some(node => node.dataset?.transferStationRoot)) hideMenu();
+      if (!clearConfirmation.current && !event.composedPath().some(node => node.dataset?.transferStationRoot)) hideMenu();
     };
     const onKeyDown = event => {
       if (event.key !== 'Escape' || event.isComposing || event.defaultPrevented || !event.composedPath().some(node => node.dataset?.transferStationRoot)) return;
@@ -426,7 +416,7 @@ export default function TransferStation({ stationSelectionRef, onInternalShare, 
     style={{
       position: 'fixed', zIndex: 2690,
       ...(isMobile ?
-      { left: 12, right: 12, bottom: 174 + vvInset.bottom } :
+      { left: 12, right: 12, bottom: 174 + dock.inset.bottom } :
       { right: 144, bottom: 18, width: 258 }),
       display: 'flex', flexDirection: 'column', gap: 8,
       padding: 10, borderRadius: 12,
@@ -492,28 +482,52 @@ export default function TransferStation({ stationSelectionRef, onInternalShare, 
     { label: '清空', title: '清空中转站', Icon: Trash2, run: () => runAction(handleClear), danger: true },
   ];
 
-  const trigger = <button type="button" ref={triggerRef} className="station-trigger" title="中转站"
+  const { viewport, side, top, size, style: dockStyle, launcherProps } = dock;
+  const { zoom } = viewport;
+  const above = top - viewport.top - 22;
+  const below = viewport.bottom - top - size - 22;
+  const panelBelow = below > above;
+  const maxPanelHeight = isMobile ? Math.max(0, panelBelow ? below : above)
+    : Math.max(0, Math.min(480 * zoom, viewport.height * 0.7, viewport.height - 24));
+  const paintHeight = Math.min(panelHeight * zoom, maxPanelHeight);
+  const panelTop = Math.min(
+    Math.max(viewport.top + 12, top + (size - paintHeight) / 2),
+    Math.max(viewport.top + 12, viewport.bottom - 12 - paintHeight),
+  );
+  const panelStyle = {
+    '--station-visible-width': `${Math.max(0, (viewport.width - 24) / zoom)}px`,
+    maxHeight: maxPanelHeight / zoom,
+    ...(isMobile
+      ? (panelBelow ? { top: 'calc(100% + 10px)' } : { bottom: 'calc(100% + 10px)' })
+      : { top: (panelTop - top) / zoom }),
+  };
+
+  const trigger = <GlassButton ref={triggerRef} className="station-trigger" title="中转站" pull={false} tempo="quick"
     aria-label={isMobile ? '中转站菜单' : '中转站'} aria-controls={open ? panelId : undefined} aria-expanded={open}
     onClick={() => open ? hideMenu() : setOpen(true)}
-    draggable={canDragDraftPhotos} onDragStart={canDragDraftPhotos ? handleStationDragStart : undefined}>
+    draggable={canDragDraftPhotos} onDragStart={canDragDraftPhotos ? handleStationDragStart : undefined}
+    {...(!canDragDraftPhotos ? launcherProps : {})}>
     {open && isMobile ? <X aria-hidden="true" /> : <Archive aria-hidden="true" />}
     {!isMobile && <span>中转站</span>}
     <span className="station-count">{count}</span>
-  </button>;
+  </GlassButton>;
 
   const station = <>
     {resumedTaskTray}{shareLinkDialog}
-    {open && isMobile && <div className="station-shade" onClick={hideMenu} />}
+    {open && isMobile && <div className="station-shade" aria-hidden="true" />}
     <div className={`station-launcher ${isMobile ? 'is-mobile' : 'is-desktop'}${dragOver ? ' is-drag-over' : ''}${isDraggingPhoto ? ' is-dragging' : ''}`}
-      data-transfer-station-root="1" style={isMobile ? { '--station-bottom': (94 + vvInset.bottom) + 'px', right: 12 + vvInset.right } : undefined}
+      data-transfer-station-root="1" data-dock-side={side} style={dockStyle}
       onDragOver={handleDragOver} onDragLeave={handleDragLeave} onDrop={handleDrop}>
-      {!isMobile && <a className="station-feedback" href="https://aqzp8yijm6s.feishu.cn/share/base/form/shrcnwu5HlSiXlpt6JiqumTVKec"
-        target="_blank" rel="noopener noreferrer">反馈问题</a>}
-      {isMobile ? trigger : <Tooltip content="选中素材后存入，或直接拖到中转站" position="left">{trigger}</Tooltip>}
-      {open && <section ref={panelRef} id={panelId} className={`station-panel${view === 'preview' ? ' is-preview' : ''}`} tabIndex={-1} aria-label="中转站操作">
+      {canDragDraftPhotos && <span className="station-dock-grip" title="拖动中转站位置" aria-hidden="true" {...launcherProps}>
+        <GripVertical size={16} />
+      </span>}
+      {isMobile ? trigger : <Tooltip content="选中素材后存入，或直接拖到中转站" position={side === 'left' ? 'right' : 'left'}>{trigger}</Tooltip>}
+      {open && isMobile && view === 'actions' && <MobileTransferActions actions={actions} dock={dock}
+        panelRef={panelRef} panelId={panelId} panelStyle={panelStyle} panelBelow={panelBelow} />}
+      {open && !(isMobile && view === 'actions') && <section ref={panelRef} id={panelId} className={`station-panel${view === 'preview' ? ' is-preview' : ''}`} tabIndex={-1} aria-label="中转站操作" style={panelStyle}>
         {view === 'preview' ?
           <TransferStationPreview items={items} summary={stationMediaSummary} onBack={() => changeView('actions')}
-            onInternalShare={onInternalShare && startInternalShare} onRemove={handleRemove}
+            onInternalShare={onInternalShare && startInternalShare} onRemove={handleRemove} onClear={handleClear}
             onDragStart={handleItemDragStart} onDragEnd={handleItemDragEnd}
             copy={onCopyAlbumPhotos && {
               buttonId: albumCopyId, batchIds, chosenIds, eligibleIds, onCopy: startAlbumCopy, toggleItem: toggleCopyItem,

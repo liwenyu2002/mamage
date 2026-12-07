@@ -1,3 +1,6 @@
+import GalleryGlassSelect from './folders/GalleryGlassSelect';
+import { GlassLayer } from './components/liquid-glass/glass-layer';
+import { GlassLens } from './components/liquid-glass/glass-lens';
 import { FolderOrderModal, PinsModal } from './folders/AlbumOrderDialogs';
 import { workspaceHeaders } from './utils/workspaceHeaders.mjs';
 import FolderSearchForm from './folders/FolderSearchForm';
@@ -12,9 +15,9 @@ import CardActionMenu from './folders/CardActionMenu';
 import React from 'react';
 import useDesktopSectionJump from './folders/useDesktopSectionJump';
 import { createPortal } from 'react-dom';
-import { Button, GlassSelect, Input, MotionModal } from './ui';
+import { Button, Input, MotionModal } from './ui';
 import { IconSearch, IconChevronRight, IconGridView, IconListView,
-IconClose, IconStar, IconSimilarStack, IconSliders, IconMoreStroked, IconEditStroked, IconShare, IconTrash, IconPlus } from './ui/icons';
+IconClose, IconStar, IconSimilarStack, IconSliders, IconEditStroked, IconShare, IconTrash, IconPlus } from './ui/icons';
 
 import ProjectCard from './ProjectCard';
 import { resolveAssetUrl } from './services/request';
@@ -168,12 +171,12 @@ function AlbumCard({ album, groups, onOpen, onOrganize, onShare, onDelete, pinne
       <span>{placement.saved ? '整理文件夹' : '添加到文件夹'}</span>
     </button>}
     {selecting && <label className="collection-album-check"><input type="checkbox" aria-label={`选择相册 ${album.name}`} checked={selected} onChange={() => onToggle(album.id)} /><span aria-hidden="true" /></label>}
-    {!selecting && <CardActionMenu name={album.name} subject="相册" triggerClass="desktop-album-menu-trigger" open={menuOpen} setOpen={setMenuOpen}
+    {!selecting && <CardActionMenu name={album.name} subject="相册" triggerClass="desktop-album-glass-trigger" open={menuOpen} setOpen={setMenuOpen}
       actions={[
         onPin && { Icon: IconStar, label: pinned ? '取消置顶' : '置顶相册', checked: Boolean(pinned), select: () => onPin('album:' + album.id) },
         onShare && !album.isShared && { Icon: IconShare, label: '共享相册', select: () => onShare(album) },
         canOrganize && onOrganize && { Icon: IconListView, label: organizeLabel, select: () => onOrganize(album) },
-        onDelete && { Icon: IconTrash, label: '删除相册', className: 'album-menu-delete', select: () => onDelete(album) },
+        onDelete && { Icon: IconTrash, label: '删除相册', destructive: true, select: () => onDelete(album) },
       ]} />}
   </div>;
 }
@@ -286,6 +289,7 @@ function DesktopContent({ initial, userId, workspaceName, organizationName, onOp
   const [deletingBusy, setDeletingBusy] = React.useState(false);
   const [deletingError, setDeletingError] = React.useState('');
   const deletingRef = React.useRef(false);
+  const sharePanelId = React.useId();
   const [collectionToolsOpen, setCollectionToolsOpen] = React.useState(false);
   const [creatingInGroup, setCreatingInGroup] = React.useState(null);
   const [creationOpen, setCreationOpen] = React.useState(false);
@@ -963,7 +967,7 @@ function DesktopContent({ initial, userId, workspaceName, organizationName, onOp
   const sentCount = sentShares && !sentShares.failed.length ? sentShares.albums.length + sentShares.folders.length : null;
   const shareCount = shareTab === 'sent' ? sentCount : receivedCount;
   const dockInactive = Boolean(creatingInGroup || addingAlbums || editingAlbum || deletingGroup || deletingSelection ||
-  newGroup || collectionToolsOpen || directoryOpen || removingAlbums || appearance || pinsModal || orderModal ||
+  newGroup || directoryOpen || removingAlbums || appearance || pinsModal || orderModal ||
   organizing || placingFolder || movePicker || pendingDrop || pendingFolderMove || folderDepthLimit || sharingOpen);
   const canCreateHere = canOrganize;
   const deletingOneAlbum = deletingSelection?.albums.length === 1 && !deletingSelection.folders.length;
@@ -976,7 +980,7 @@ function DesktopContent({ initial, userId, workspaceName, organizationName, onOp
 
   return <div className={`album-desktop acp-page acp-smart-page acp-layout-sidebar acp-refined acp-folders has-collection-toolbar${columnBrowsing ? ' acp-column-mode' : ''}${selectingAlbums && !dockInactive ? ' is-selecting-entries' : ''}${draggedFolderId ? ' is-dragging-folder' : ''}${draggedAlbumId !== null ? ' is-dragging-album' : ''}${sortSource ? ' is-sorting' : ''}`}>
     <div className="acp-workspace">
-      {!columnBrowsing && <aside className="acp-sidebar"><div className="acp-sidebar-directory">{directory}</div></aside>}
+      {!columnBrowsing && <aside className="acp-sidebar"><div className="acp-directory-surface" data-glass-host=""><GlassLayer tint={0.22} swell={false} /><div className="acp-directory-scroll">{directory}</div></div></aside>}
       <main className="acp-main" ref={mainRef} id="desktop" data-desktop-section="desktop">
         {!columnBrowsing && <>
           {currentGroup && <FolderBreadcrumb path={currentPath} ancestorsOnly onSelect={selectGroup} getDropProps={getGroupDropProps}
@@ -985,7 +989,17 @@ function DesktopContent({ initial, userId, workspaceName, organizationName, onOp
           <h1 {...(currentGroup ? { ...getGroupDropProps(currentGroup), 'aria-current': 'location' } : {})}>{sharedView && !query ? '共享' : currentGroup?.name || (query ? '搜索结果' : view === 'unfiled' ? '未归类' : '小组空间')}<span>{sharedView && !query ?
                   (shareCount == null ? '' : shareCount + ' 项') :
                   currentGroup ? `${directFolderAlbums(currentGroup, albums).length} 个相册` : `${albums.length} 个相册`}</span></h1></div>
-          <div className="acp-heading-actions">{home && receivedCount > 0 && <button type="button" className="acp-shared-entry" onClick={() => selectView('shared')}>查看共享</button>}{!sharedView && <GlassSelect className="acp-time-sort" placeholder="按活动日期排序" value={timeSort} options={TIME_SORT_OPTIONS} onChange={setTimeSort} />}{currentGroup && <button className="acp-icon is-needed" title="文件夹功能" aria-label="文件夹功能" onClick={() => setCollectionToolsOpen(true)}><IconMoreStroked /></button>}<button className="acp-icon desktop-directory-trigger" title="相册目录" aria-label="打开相册目录" onClick={() => setDirectoryOpen(true)}><IconListView /></button></div></div>
+          <div className="acp-heading-actions">{home && receivedCount > 0 && <button type="button" className="acp-shared-entry" onClick={() => selectView('shared')}>查看共享</button>}{!sharedView && <GalleryGlassSelect className="acp-time-sort" ariaLabel="按活动日期排序" placeholder="按活动日期排序" value={timeSort} options={TIME_SORT_OPTIONS} onChange={setTimeSort} />}{currentGroup && <CardActionMenu name={currentGroup.name} subject="文件夹" triggerLabel="文件夹功能"
+            triggerClass="acp-heading-menu" open={collectionToolsOpen} setOpen={setCollectionToolsOpen} actions={[
+              shareFolder && currentGroup.kind !== 'smart' && { label: '共享文件夹', Icon: IconShare, select: () => shareFolder(currentGroup) },
+              canEditFolder(currentGroup) && manualCollection && { label: '添加已有相册', Icon: IconSimilarStack, select: openAddAlbums },
+              canEditAlbum && { label: '编辑所选相册', Icon: IconEditStroked,
+                disabled: selectedAlbums.length !== 1 || !canEditAlbumInfo(selectedAlbums[0]), select: () => setEditingAlbum(selectedAlbums[0]) },
+              canEditFolder(currentGroup) && { label: '编辑文件夹', Icon: IconListView, select: editCollection },
+              { label: '我的外观', Icon: IconSliders, select: () => editAppearance(currentGroup) },
+              { label: pins.includes(`group:${currentGroup.id}`) ? '取消置顶文件夹' : '置顶文件夹', Icon: IconStar,
+                checked: pins.includes(`group:${currentGroup.id}`), select: () => togglePin(`group:${currentGroup.id}`) },
+            ]} />}<button className="acp-icon desktop-directory-trigger" title="相册目录" aria-label="打开相册目录" onClick={() => setDirectoryOpen(true)}><IconListView /></button></div></div>
         {currentGroup && <AlbumSharingStatus folderId={currentGroup.id} unitId={initial.scope.unitId} suspended={sharingOpen}
           knownSharing={initial.sharingStatuses ? initial.sharingStatuses.folders?.[currentGroup.id] || null : undefined} />}
         {(!sharedView || query) && !(mobileHeaderSearch && (currentGroup || workspaceSearch)) && <div className="acp-toolbar"><div className="acp-filters">
@@ -1010,15 +1024,35 @@ function DesktopContent({ initial, userId, workspaceName, organizationName, onOp
           searchAlbums={filtered} view={view} onView={selectView} onManagePins={() => setPinsModal(true)} workspaceName={workspaceName} canOrganize={canOrganize}
           canEditFolder={canEditFolder} canEditAlbum={canEditAlbumInfo} canReorderFolders={canDeleteFolders}
           canDeleteAlbum={canDeleteAlbum} onDeleteAlbum={requestAlbumDelete} /> : query ? photoResults : sharedView ? <>
-            <div className="shared-tabs" role="tablist" aria-label="共享方向">
+            <div className="shared-tabs" role="tablist" aria-label="共享方向" data-glass-host=""
+              onKeyDown={event => {
+                if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+                if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
+                event.preventDefault();
+                const tabs = [...event.currentTarget.querySelectorAll('[role="tab"]')];
+                const current = tabs.indexOf(event.target);
+                const step = event.key === 'ArrowRight' ? 1 : -1;
+                const next = event.key === 'Home' ? 0 : event.key === 'End' ? tabs.length - 1
+                  : (current + step + tabs.length) % tabs.length;
+                tabs[next].focus();
+                setShareTab(tabs[next].dataset.glassOption);
+              }}>
+              <GlassLens value={shareTab} />
               {[
-              { id: 'received', label: '分享给我的', count: receivedCount },
-              { id: 'sent', label: '我分享的', count: sentCount }].
-              map((tab) => <button key={tab.id} type="button" role="tab" aria-selected={shareTab === tab.id}
-              className={shareTab === tab.id ? 'is-active' : ''} onClick={() => setShareTab(tab.id)}>
-                {tab.label}{tab.count != null && <small>{tab.count}</small>}</button>)}
+                { id: 'received', label: '分享给我的', count: receivedCount },
+                { id: 'sent', label: '我分享的', count: sentCount },
+              ].map(tab => {
+                const active = shareTab === tab.id;
+                return <button key={tab.id} type="button" role="tab" id={`${sharePanelId}-${tab.id}`}
+                  aria-selected={active} aria-controls={sharePanelId} tabIndex={active ? 0 : -1}
+                  data-glass-option={tab.id} className={active ? 'is-active' : ''} onClick={() => setShareTab(tab.id)}>
+                  {active && <span aria-hidden="true" data-glass-highlight="" />}
+                  <span>{tab.label}</span>{tab.count != null && <small>{tab.count}</small>}
+                </button>;
+              })}
             </div>
-            {shareTab === 'received' ? <div className="shared-received-block">
+            {shareTab === 'received' ? <div className="shared-received-block" role="tabpanel" id={sharePanelId}
+              aria-labelledby={`${sharePanelId}-received`}>
               {receivedAlbums.length > 0 ? <section className="acp-section" id="shared-incoming-albums">
                 <div className="acp-section-heading"><h2>相册 <small>{receivedAlbums.length}</small></h2></div>
                 <div className="acp-section-content"><div className="acp-albums">
@@ -1035,7 +1069,7 @@ function DesktopContent({ initial, userId, workspaceName, organizationName, onOp
               </section> : null}
               {!receivedCount ?
               <p className="acp-empty">还没有人分享给你</p> : null}
-            </div> : <div className="shared-sent-block">
+            </div> : <div className="shared-sent-block" role="tabpanel" id={sharePanelId} aria-labelledby={`${sharePanelId}-sent`}>
               {sentShares?.folders.length ? <div className="acp-all-collections">{sentShares.folders.map((folder) => {
                   const sharedGroup = { id: `sent-folder-${folder.id}`, name: folder.albumName, parentId: null };
                   const original = folderById(String(folder.folderId), displayGroups);
@@ -1063,19 +1097,19 @@ function DesktopContent({ initial, userId, workspaceName, organizationName, onOp
             {visiblePins.length > 0 && <section className="acp-pins-section" id="desktop-pins" data-desktop-section="pins"><span className="acp-section-spotlight" aria-hidden="true" /><div className="acp-section-heading"><div className="acp-section-name"><h2>我的置顶</h2><span className="acp-personal-label">仅自己可见</span></div><button className="acp-text-button" onClick={() => setPinsModal(true)}>管理 <IconSliders /></button></div>
               <div {...selectingAlbums ? {} : getSortListProps('pins')} className="acp-shortcuts-grid acp-pins-grid">{visiblePins.map((key) => {
                   const [type, id] = key.split(':');
-                  if (type === 'group') {const group = folderById(id, displayGroups);return group ? <AlbumShortcut key={key} group={group} groups={displayGroups} albums={enrichedAlbums} onSelect={selectGroup}
+                  if (type === 'group') {const group = folderById(id, displayGroups);return group ? <AlbumShortcut key={key} onUnpin={() => togglePin(key)} group={group} groups={displayGroups} albums={enrichedAlbums} onSelect={selectGroup}
                     selecting={selectingAlbums} selected={selectedFolderSet.has(id)} onToggle={() => toggleFolderSelection(id)}
                     sortDragProps={selectingAlbums ? {} : getSortDragProps('pins', key)} sortDropProps={selectingAlbums ? {} : getSortDropProps('pins', key, group)} dropTargetId={dropTargetId} /> : null;}
                   if (type === 'shared-folder') {
                     const folder = receivedFolders.find((item) => String(item.id) === id);
                     if (!folder || selectingAlbums) return null;
                     const group = { id: key, name: folder.albumName, layout: 'stack', sharing: receivedFolderSharing(folder) };
-                    return <AlbumShortcut key={key} group={group} summary={sharedFolderSummary(folder)}
+                    return <AlbumShortcut key={key} onUnpin={() => togglePin(key)} group={group} summary={sharedFolderSummary(folder)}
                     onSelect={() => onOpenSharedFolder?.(folder.id)}
                     sortDragProps={getSortDragProps('pins', key)} sortDropProps={getSortDropProps('pins', key)} />;
                   }
                   const album = pinnableAlbums.find((item) => String(item.id) === id);
-                  return album ? <AlbumShortcut key={key} album={album} albums={enrichedAlbums} onOpen={setOpened}
+                  return album ? <AlbumShortcut key={key} onUnpin={() => togglePin(key)} album={album} albums={enrichedAlbums} onOpen={setOpened}
                   selecting={selectingAlbums} selected={selectedAlbumSet.has(album.id)} onToggle={() => toggleAlbumSelection(album.id)}
                   sortDragProps={selectingAlbums ? {} : getSortDragProps('pins', key, album)} sortDropProps={selectingAlbums ? {} : getSortDropProps('pins', key)} /> : null;
                 })}</div></section>}
@@ -1118,7 +1152,8 @@ function DesktopContent({ initial, userId, workspaceName, organizationName, onOp
     onDelete={requestSelectionDelete} deleteDisabled={!canDeleteSelection || deletingBusy}
     primaryLabel="新建相册或文件夹" primaryHint="新建" primaryDisabled={!canCreateHere}
     primaryProps={{ ref: creationOriginRef, onClick: () => beginCreation(currentGroup?.id || null) }} />}
-    {!query && !sharedView && selectingAlbums && !dockInactive && createPortal(<div className="collection-selection-toolbar" role="toolbar" aria-label="所选内容操作">
+    {!query && !sharedView && selectingAlbums && !dockInactive && createPortal(<div className="collection-selection-toolbar" role="toolbar" aria-label="所选内容操作" data-glass-host="">
+      <GlassLayer tint={0.34} swell={false} />
       <Button disabled={!selectableCount} onClick={() => {
         const clear = selectedCount === selectableCount;
         setSelectedAlbumIds(clear ? [] : visibleAlbumItems.map((album) => album.id));
@@ -1131,17 +1166,6 @@ function DesktopContent({ initial, userId, workspaceName, organizationName, onOp
       {canEditAlbum && <Button icon={<IconEditStroked />} disabled={selectedCount !== 1 || selectedAlbums.length !== 1 || !canEditAlbumInfo(selectedAlbums[0])} onClick={() => setEditingAlbum(selectedAlbums[0])}>编辑</Button>}
       {canEditFolder(currentGroup) && manualCollection && <Button icon={<IconClose />} disabled={!selectedAlbums.length || selectedFolders.length > 0} onClick={() => setRemovingAlbums(true)}>移出</Button>}
     </div>, document.body)}
-    <MotionModal title={currentGroup?.name || '文件夹功能'} visible={Boolean(currentGroup && collectionToolsOpen)} onCancel={() => setCollectionToolsOpen(false)}
-    width={430} className="collection-tools-modal" footer={null}>
-      <div className="collection-tools-list">
-        {shareFolder && currentGroup?.kind !== 'smart' && <button onClick={() => {setCollectionToolsOpen(false);void shareFolder(currentGroup);}}><IconShare /><span>共享文件夹</span><IconChevronRight /></button>}
-        {canEditFolder(currentGroup) && manualCollection && <button onClick={openAddAlbums}><IconSimilarStack /><span>添加已有相册</span><IconChevronRight /></button>}
-        {canEditAlbum && <button disabled={selectedAlbums.length !== 1 || !canEditAlbumInfo(selectedAlbums[0])} onClick={() => {setCollectionToolsOpen(false);setEditingAlbum(selectedAlbums[0]);}}><IconEditStroked /><span>编辑所选相册</span><small>{selectedAlbums.length === 1 ? '' : '选择一个相册'}</small></button>}
-        {canEditFolder(currentGroup) && <button onClick={editCollection}><IconListView /><span>编辑文件夹</span><IconChevronRight /></button>}
-        <button onClick={() => {setCollectionToolsOpen(false);editAppearance(currentGroup);}}><IconSliders /><span>我的外观</span><IconChevronRight /></button>
-        <button onClick={() => {togglePin(`group:${currentGroup.id}`);setCollectionToolsOpen(false);}}><IconStar /><span>{pins.includes(`group:${currentGroup?.id}`) ? '取消置顶文件夹' : '置顶文件夹'}</span><IconChevronRight /></button>
-      </div>
-    </MotionModal>
     {creatingInGroup && <React.Suspense fallback={null}><CreateAlbumModal visible={creationOpen} onClose={() => setCreationOpen(false)} createProject={createInCollection}
       createFolder={createFolderInCollection} parentName={creatingInGroup.name} allowAlbum={creatingInGroup.allowAlbum}
       initialType={creatingInGroup.initialType} presentation="dock" originRef={creationOriginRef}
@@ -1264,7 +1288,7 @@ function DesktopContent({ initial, userId, workspaceName, organizationName, onOp
       {placingFolder && <div className="acp-form">
         <strong>{placingFolder.folder.albumName}</strong>
         <div className="shared-folder-context">仅自己可见 · 访问权限不变</div>
-        <GlassSelect label="放入文件夹" value={placingFolder.targetId} disabled={placingBusy}
+        <GalleryGlassSelect label="放入文件夹" value={placingFolder.targetId} disabled={placingBusy}
         options={[{ value: '', label: '不放入工作台' }, { value: SHARED_FOLDER_ROOT, label: '小组空间（顶层）' }, ...groups.filter((group) => group.kind !== 'smart').map((group) => ({
           value: group.id, label: folderPath(group, groups).map((item) => item.name).join(' / ')
         }))]} onChange={(targetId) => setPlacingFolder((current) => ({ ...current, targetId }))} />

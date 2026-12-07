@@ -1,6 +1,8 @@
 import React from 'react';
 import { createPortal } from 'react-dom';
 import { IconPlus, IconMoreStroked, IconTrash } from './ui/icons';
+import { GlassButtonGroup, GlassButtonGroupItem } from './components/liquid-glass/glass-button-group';
+import { GlassPopover, GlassPopoverTrigger } from './components/liquid-glass/glass-popover';
 import './AlbumActionBar.css';
 
 const notchPath = 'M30 0H118C128 0 130 9 134 18C140 32 154 38 170 38C186 38 200 32 206 18C210 9 212 0 222 0H310A30 30 0 0 1 340 30A30 30 0 0 1 310 60H30A30 30 0 0 1 0 30A30 30 0 0 1 30 0Z';
@@ -17,6 +19,7 @@ export default function AlbumActionBar({
   label = '相册底部操作', selecting, selectedCount = 0, onSelect, onFunctions, functionsOpen, functionsRef,
   primaryLabel, primaryHint, primaryDisabled = false, primaryProps = {}, dragActive = false, hovered = false,
   variant = 'joined', inactive = false, onDelete, deleteDisabled = false, selectionContent,
+  renderFunctions, onFunctionsOpenChange,
 }) {
   const clipId = `album-dock-${React.useId().replace(/:/g, '')}`;
   const reader = variant === 'reader-album';
@@ -42,9 +45,13 @@ export default function AlbumActionBar({
     return () => clearTimeout(timer);
   }, [variant, selecting]);
   if (selecting && selectionContent) return inactive ? null : selectionContent;
+  if (renderFunctions) return <GlassAlbumActionBar {...{
+    label, inactive, reader, onSelect, selectButton, functionsOpen, functionsRef, renderFunctions, onFunctionsOpenChange,
+    primaryProps, primaryLabel, primaryHint, primaryDisabled, dragActive,
+  }} />;
   const outline = adaptiveOutline(expanded);
   return createPortal(<nav data-glass={reader ? 'readable' : undefined} className={reader ? 'album-reader-bar' : `detail-bottom-nav${variant === 'notched' ? ' detail-bottom-nav--notched' : ''}${adaptive ? ' detail-bottom-nav--adaptive' : ''}${expanded ? ' is-expanded' : ''}${morphing ? ' is-morphing' : ''}${adaptive && selecting ? ' is-selecting' : ''}${dragActive ? ' is-drag-active' : ''}`}
-    aria-label={label} inert={inactive ? '' : undefined} aria-hidden={inactive || undefined}
+    aria-label={label} inert={inactive} aria-hidden={inactive || undefined}
     style={{ visibility: inactive ? 'hidden' : undefined, '--album-dock-mask': variant === 'notched' ? notchMask : undefined,
       '--album-dock-clip': adaptive ? `url(#${clipId})` : undefined, '--album-dock-outline': adaptive ? `path('${outline}')` : undefined }}>
     {adaptive && <>
@@ -84,4 +91,38 @@ export default function AlbumActionBar({
       <span className="detail-bottom-nav-icon" aria-hidden="true"><IconMoreStroked /></span><span>功能</span>
     </button>}
   </nav>, document.body);
+}
+
+function GlassAlbumActionBar({ label, inactive, reader, onSelect, selectButton, functionsOpen, functionsRef,
+  renderFunctions, onFunctionsOpenChange, primaryProps, primaryLabel, primaryHint, primaryDisabled, dragActive }) {
+  const [dock, setDock] = React.useState(null);
+  return createPortal(
+    <nav ref={setDock} className="album-action-bar" aria-label={label} inert={inactive} aria-hidden={inactive || undefined}>
+      <GlassButtonGroup className="album-action-bar__toolbar" aria-label="相册底部按钮" tempo="quick">
+        <GlassButtonGroup aria-label="主要操作" size="lg">
+          <GlassButtonGroupItem ref={selectButton} aria-label="选择" aria-pressed={false}
+            onClick={onSelect} className="album-action-bar__select">
+            <span className="detail-bottom-nav-icon detail-bottom-nav-icon--select" aria-hidden="true" />
+            <span>选择</span>
+          </GlassButtonGroupItem>
+          {!reader && <GlassButtonGroupItem {...primaryProps} aria-label={primaryLabel} disabled={primaryDisabled}
+            className="album-action-bar__primary" data-drag-active={dragActive || undefined}>
+            <IconPlus aria-hidden="true" /><span>{primaryHint}</span>
+          </GlassButtonGroupItem>}
+        </GlassButtonGroup>
+        <GlassPopover from="anchor" tempo="quick" modal="trap-focus" open={Boolean(functionsOpen && !inactive)}
+          onOpenChange={onFunctionsOpenChange} softwarePanelPixelRatio={0.65}>
+          <GlassButtonGroup aria-label="其他操作" size="lg" className="album-action-bar__functions">
+            <GlassPopoverTrigger asChild>
+              <GlassButtonGroupItem ref={functionsRef} aria-label="打开功能" title="相册操作">
+                <IconMoreStroked aria-hidden="true" /><span>功能</span>
+              </GlassButtonGroupItem>
+            </GlassPopoverTrigger>
+          </GlassButtonGroup>
+          {dock && renderFunctions(dock)}
+        </GlassPopover>
+      </GlassButtonGroup>
+    </nav>,
+    document.body,
+  );
 }

@@ -7,6 +7,16 @@
   --album-form-required: #f3988e;
 }
 
+.album-form-modal {
+  --album-title-fill: #eef0f3;
+  --album-title-hint: #5e6570;
+}
+.album-form-modal--dock { --mamage-dialog-radius: 24px; }
+[data-glass-theme='dark'] .album-form-modal {
+  --album-title-fill: #2c2f35;
+  --album-title-hint: #b9c0cb;
+}
+
 :root .album-form-modal.mamage-modal {
   max-height: calc(var(--album-viewport-height, 100vh) - 36px);
 }
@@ -45,17 +55,27 @@
   white-space: nowrap;
 }
 
-.album-title-field > .album-title-input {
-  padding: 4px 0;
-  border: 1px solid transparent;
-  border-radius: 6px;
-  background: transparent;
+.album-form-modal .album-title-input {
+  width: 100%;
+  min-height: 44px;
+  border: 1px solid var(--glass-control-line);
+  border-radius: 13px;
+  background: var(--album-title-fill);
+  color: var(--glass-ink);
   box-shadow: none;
-  font-size: 23px;
-  font-weight: 600;
 }
 
-.album-title-field > .album-title-input:focus-visible { outline-offset: 4px; }
+.album-title-field > .album-title-input {
+  font-size: 17px;
+  font-weight: 550;
+}
+
+.album-form-modal .album-title-input input { padding: 0; border: 0; background: transparent; color: inherit; caret-color: currentColor; font: inherit; }
+.album-field > .album-title-input input::placeholder { color: var(--album-title-hint); opacity: 1; }
+.album-form-modal .album-title-input:has(input:focus-visible) {
+  outline: 2px solid var(--glass-focus);
+  outline-offset: 2px;
+}
 
 .album-field-tools { display: flex; align-items: center; flex-wrap: wrap; gap: 2px 8px; }
 .album-field-tools button {
@@ -224,10 +244,10 @@
   .album-details-fields > .album-field { grid-column: 1 / -1; }
 
   :root .album-form-modal.mamage-modal {
-    width: 100% !important;
     max-height: calc(100vh - 16px);
     max-height: calc(var(--album-viewport-height, 100dvh) - max(8px, env(safe-area-inset-top)) - max(8px, env(safe-area-inset-bottom)));
   }
+  :root .album-form-modal.mamage-modal:not(.album-form-modal--dock) { width: 100% !important; }
 
   :root .album-form-modal :is(.album-tag-editor input, .cam-timeline-name) { font-size: 16px; }
   :root .album-form-modal .album-field > .mamage-textarea-wrapper { min-height: 88px; }
@@ -237,44 +257,84 @@
 @media (prefers-reduced-motion: reduce) {
   .album-tag { animation: none; }
 }
-/* Opt-in dock presentation. Production dialogs keep their existing placement. */
+.album-media-picker {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  width: 100%;
+  min-height: 56px;
+  padding: 10px 14px;
+  border: 1px solid var(--glass-control-line);
+  border-radius: var(--mamage-control-radius);
+  background: var(--glass-control-fill);
+  color: var(--glass-ink);
+  font: inherit;
+  font-size: 14px;
+  font-weight: 550;
+  text-align: start;
+  cursor: pointer;
+  transition: background-color 140ms ease, border-color 140ms ease;
+}
+.album-media-picker > span { flex: 1; min-width: 0; }
+.album-media-picker > svg { flex: none; width: 20px; height: 20px; }
+.album-media-picker > svg:first-child { color: var(--glass-muted); }
+.album-media-picker > svg:last-child { width: 16px; height: 16px; }
+.album-media-picker:not(:disabled):is(:hover, .is-drag-active),
+.is-drag-over > .album-media-picker { background: var(--glass-control-hover); }
+.album-media-picker:is(:focus-visible, .is-drag-active),
+.is-drag-over > .album-media-picker { outline: 2px solid var(--glass-focus); outline-offset: -2px; }
+.album-media-picker:disabled { opacity: .5; cursor: default; }
+.is-mobile-upload .album-media-picker { min-height: 48px; }
+
 :root .album-form-mask.album-form-mask--dock {
   align-items: flex-end;
-  padding: max(28px, env(safe-area-inset-top)) 16px max(12px, env(safe-area-inset-bottom));
+  padding: max(28px, env(safe-area-inset-top)) max(16px, env(safe-area-inset-right))
+    max(12px, env(safe-area-inset-bottom)) max(16px, env(safe-area-inset-left));
 }
 :root .album-form-modal.album-form-modal--dock {
   max-height: calc(var(--album-viewport-height, 100vh) - max(28px, env(safe-area-inset-top)) - max(12px, env(safe-area-inset-bottom)));
 }
-:root .album-form-modal.album-form-modal--dock .mamage-modal-content {
-  transform-origin: center bottom;
+:root .album-form-modal:is(.album-form-modal--dock, .cam-modal) .mamage-modal-content {
+  scale: 1;
   overflow: hidden;
 }
-:root .album-form-modal.album-form-modal--dock:not(.is-leaving) .mamage-modal-content {
-  animation: album-dock-expand var(--glass-duration) var(--glass-spring) both;
+:root .album-form-modal:is(.album-form-modal--dock, .cam-modal):not(.is-leaving) .mamage-modal-content {
+  animation: album-dock-expand 240ms cubic-bezier(.22,.75,.28,1) backwards;
 }
-:root .album-form-modal.album-form-modal--dock.is-leaving .mamage-modal-content {
-  animation: album-dock-collapse 200ms var(--glass-layout-ease) both;
+:root .album-form-modal:is(.album-form-modal--dock, .cam-modal).is-leaving .mamage-modal-content {
+  animation: album-dock-collapse 185ms cubic-bezier(.45,0,.8,.35) both;
 }
-:root .album-form-modal--dock:not(.is-leaving) .mamage-modal-content > * {
-  animation: album-dock-content-in 240ms ease 90ms both;
+:root .album-form-modal:is(.album-form-modal--dock, .cam-modal):not(.is-leaving) :is(.mamage-modal-header, .mamage-modal-body, .mamage-modal-footer) {
+  animation: album-dock-content-in 170ms ease-out 40ms backwards;
 }
-:root .album-form-modal--dock.is-leaving .mamage-modal-content > * {
+:root .album-form-modal:is(.album-form-modal--dock, .cam-modal).is-leaving :is(.mamage-modal-header, .mamage-modal-body, .mamage-modal-footer) {
   animation: album-dock-content-out 80ms ease both;
 }
 @keyframes album-dock-expand {
-  from { transform: translate(var(--album-dock-offset-x, 0px), var(--album-dock-offset-y, 0px)) scale(var(--album-dock-scale-x, .12), var(--album-dock-scale-y, .1)); border-radius: 50%; }
-  to { transform: scale(1); border-radius: var(--mamage-dialog-radius); }
+  from {
+    clip-path: inset(var(--album-dock-inset, 4% 2% 0 2%) round var(--album-dock-start-radius, 24px));
+    transform: translate(var(--album-dock-offset-x, 0px), var(--album-dock-offset-y, 12px));
+    opacity: .7;
+  }
+  to { clip-path: inset(0 0 0 0 round var(--mamage-dialog-radius)); transform: translate(0, 0); opacity: 1; }
 }
 @keyframes album-dock-collapse {
-  from { transform: scale(1); border-radius: var(--mamage-dialog-radius); }
-  to { transform: translate(var(--album-dock-offset-x, 0px), var(--album-dock-offset-y, 0px)) scale(var(--album-dock-scale-x, .12), var(--album-dock-scale-y, .1)); border-radius: 50%; }
+  from { clip-path: inset(0 0 0 0 round var(--mamage-dialog-radius)); transform: translate(0, 0); opacity: 1; }
+  to {
+    clip-path: inset(var(--album-dock-inset, 4% 2% 0 2%) round var(--album-dock-start-radius, 24px));
+    transform: translate(var(--album-dock-offset-x, 0px), var(--album-dock-offset-y, 12px));
+    opacity: .7;
+  }
 }
 @keyframes album-dock-content-in { from { opacity: 0; } to { opacity: 1; } }
 @keyframes album-dock-content-out { to { opacity: 0; } }
 @media (max-width: 640px) {
-  :root .album-form-mask.album-form-mask--dock { padding-inline: 8px; }
+  :root .album-form-mask.album-form-mask--dock {
+    padding-left: max(12px, env(safe-area-inset-left));
+    padding-right: max(12px, env(safe-area-inset-right));
+  }
 }
 @media (prefers-reduced-motion: reduce) {
-  :root .album-form-modal.album-form-modal--dock.mamage-motion-modal .mamage-modal-content,
-  :root .album-form-modal.album-form-modal--dock.mamage-motion-modal .mamage-modal-content > * { animation: none; }
+  :root .album-form-modal:is(.album-form-modal--dock, .cam-modal).mamage-motion-modal .mamage-modal-content,
+  :root .album-form-modal:is(.album-form-modal--dock, .cam-modal).mamage-motion-modal .mamage-modal-content > * { animation: none; }
 }

@@ -1,0 +1,21 @@
+:root, [data-glass-theme='light'] { --mamage-overlay-tint: #fafbfc; }
+[data-glass-theme='dark'] { --mamage-overlay-tint: #1a1c1f; }
+
+.mamage-overlay-glass {
+  position: relative;
+  isolation: isolate;
+  --glass-tint: var(--mamage-overlay-tint);
+}
+
+:root .mamage-overlay-glass[data-overlay-glass-light] {
+  --glass-tint: #fff;
+}
+
+/* Override readable surfaces and the legacy lens only once the canvas draws. */
+:root .mamage-overlay-glass[data-glass-host][data-glass-ready] {
+  background: transparent !important;
+  border-color: transparent !important;
+  box-shadow: none !important;
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+}

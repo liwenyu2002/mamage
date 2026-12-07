@@ -159,7 +159,7 @@ async function main() {
       const menu = page.getByRole('menu',{name:'文件夹操作 '+name});
       await menu.waitFor();
       assert.equal(await menu.getByRole('menuitem',{name:'共享文件夹'}).count(),0);
-      const actions = menu.locator('button');
+      const actions = menu.getByRole('menuitem');
       await page.keyboard.press('End');
       assert.ok(await actions.last().evaluate(node=>node===document.activeElement));
       await page.keyboard.press('ArrowDown');
@@ -180,17 +180,19 @@ async function main() {
       assert.equal(await page.locator('[data-desktop-section="pins"] .is-located').count(), 0);
       await card.locator('.acp-collection-label').click();
       assert.deepEqual((await page.locator('.desktop-album[data-album-id]').evaluateAll(rows=>rows.map(row=>Number(row.dataset.albumId)))).sort(), [1,2]);
-      const albumMore = page.locator('.desktop-album[data-album-id="1"] .desktop-album-menu-trigger');
+      const albumMore = page.locator('.desktop-album[data-album-id="1"]')
+        .getByRole('button', { name: '更多操作 开学活动', exact: true });
       const albumMenu = page.getByRole('menu', {name:'相册操作 开学活动'});
       await albumMore.focus();
       await albumMore.press('ArrowUp');
       await albumMenu.waitFor();
-      assert.ok(await albumMenu.locator('button').last().evaluate(node=>node===document.activeElement));
+      assert.ok(await albumMenu.locator('[role^="menuitem"]').last().evaluate(node=>node===document.activeElement));
       await page.keyboard.press('Escape');
       assert.ok(await albumMore.evaluate(node=>node===document.activeElement));
       await albumMore.press('ArrowDown');
       await albumMenu.waitFor();
-      assert.ok(await albumMenu.locator('button').first().evaluate(node=>node===document.activeElement));
+      const firstAlbumAction = await albumMenu.locator('[role^="menuitem"]').first().elementHandle();
+      await page.waitForFunction(action => action === document.activeElement, firstAlbumAction);
       await page.keyboard.press('Tab');
       await albumMenu.waitFor({state:'detached'});
       await page.evaluate(()=>{ document.body.style.minHeight='300vh'; });
@@ -317,10 +319,11 @@ async function main() {
       const grid = page.locator('.acp-pins-grid');
       const album = grid.locator('[data-sort-id="album:1"]');
       const folder = grid.locator('[data-sort-id="group:campus"]');
-      await folder.getByRole('button').press('Alt+ArrowLeft');
+      const folderLink = folder.getByRole('button', { name: '打开文件夹 Campus Folder', exact: true });
+      await folderLink.press('Alt+ArrowLeft');
       const order = () => grid.locator('[data-sort-id]').evaluateAll(cards => cards.map(card => card.dataset.sortId));
       assert.deepEqual(await order(), ['group:campus', 'album:1'], 'Keyboard movement skips unavailable pins');
-      await folder.getByRole('button').dragTo(album, { targetPosition: { x: (await album.boundingBox()).width - 3, y: 15 } });
+      await folderLink.dragTo(album, { targetPosition: { x: (await album.boundingBox()).width - 3, y: 15 } });
       assert.deepEqual(await order(), ['album:1', 'group:campus']);
     },
     async folders(page) {
@@ -1136,7 +1139,7 @@ async function main() {
       await page.waitForFunction(y => Math.abs(scrollY - y) < 3, y).catch(async error => {
         throw new Error(`Viewer scroll restore: expected ${y}, actual ${await page.evaluate(() => JSON.stringify({ y: scrollY, state: history.state }))}; ${error.message}`);
       });
-      await page.evaluate(() => document.querySelector('.mamage-nav-link:last-child').click());
+      await page.getByRole('radio', { name: '关于', exact: true }).evaluate(item => item.click());
       await page.waitForURL('**/about');
       await page.goBack();
       await page.waitForFunction(y => Math.abs(scrollY - y) < 3, y).catch(async error => {
@@ -1160,23 +1163,23 @@ async function main() {
       await page.goto(base + '/?projectId=1');
       await page.locator('.detail-gallery').waitFor();
       await page.getByRole('button', { name: '打开功能', exact: true }).click();
-      await page.getByRole('checkbox', { name: '只看我上传的', exact: true }).check();
-      await page.locator('.mamage-nav-link').filter({ hasText: '关于' }).click();
+      await page.getByRole('checkbox', { name: '只看我上传的', exact: true }).click();
+      await page.getByRole('radio', { name: '关于', exact: true }).click();
       await page.waitForURL('**/about');
       await page.goBack();
       await page.locator('.detail-gallery').waitFor();
       await page.getByRole('button', { name: '打开功能', exact: true }).click();
       assert.equal(await page.getByRole('checkbox', { name: '只看我上传的', exact: true }).isChecked(), true);
-      await page.locator('.detail-media-filter-btn').filter({ hasText: '只看照片' }).click();
+      await page.getByRole('radio', { name: /^只看照片/ }).click();
       await page.reload();
       await page.locator('.detail-gallery').waitFor();
       await page.getByRole('button', { name: '打开功能', exact: true }).click();
       assert.equal(await page.getByRole('checkbox', { name: '只看我上传的', exact: true }).isChecked(), true);
-      assert.equal(await page.locator('.detail-media-filter-btn').filter({ hasText: '只看照片' }).getAttribute('aria-pressed'), 'true');
+      await page.getByRole('radio', { name: /^只看照片/, checked: true }).waitFor();
     },
     async paginationRestore(page) {
       await page.goto(base + '/?folder=events');
-      await page.getByRole('button', { name: '按活动日期排序', exact: true }).click();
+      await page.getByRole('combobox', { name: '按活动日期排序', exact: true }).click();
       await page.getByRole('option', { name: '活动日期 · 旧到新' }).click();
       await page.getByRole('button', { name: '加载更多', exact: true }).click();
       assert.equal(await page.locator('.acp-albums .desktop-album').count(), 26);
@@ -1185,7 +1188,7 @@ async function main() {
       await page.goBack();
       await page.getByRole('heading', { name: /Events Folder/, level: 1 }).waitFor();
       await page.waitForFunction(() => document.querySelectorAll('.acp-albums .desktop-album').length === 26);
-      assert.match(await page.getByRole('button', { name: '按活动日期排序', exact: true }).textContent(), /旧到新/);
+      assert.match(await page.getByRole('combobox', { name: '按活动日期排序', exact: true }).textContent(), /旧到新/);
     },
     async galleryPaginationRestore(page) {
       await page.goto(base + '/?projectId=1');
@@ -1845,7 +1848,7 @@ async function main() {
       const trigger = page.locator('[data-transfer-station-root] [title="中转站"]');
       const sourcePane = page.locator('.news-source-pane');
       const count = sourcePane.locator('.news-attachment-count');
-      const articleType = page.getByRole('button', { name: '文章类型' });
+      const articleType = page.getByRole('combobox', { name: '文章类型', exact: true });
       await trigger.waitFor();
       assert.equal(await trigger.getAttribute('draggable'), 'true');
       await trigger.click();
@@ -3396,16 +3399,54 @@ async function main() {
       console.log('full folder array lookups per draft change:', scans);
       assert.ok(scans < 30, 'Typing in one folder scanned the entire directory ' + scans + ' times');
     },
+    async sceneryPhotos(page) {
+      let permitted = true;
+      const cursors = [];
+      await page.setViewportSize({ width: 390, height: 844 });
+      await page.route('**/api/image/scenery-expired-*', route => route.fulfill({ status: 404 }));
+      await page.route('**/api/photos/scenery*', route => {
+        const before = new URL(route.request().url()).searchParams.get('before');
+        assert.equal(route.request().headers()['x-mamage-unit-id'], '1');
+        cursors.push(before);
+        if (!permitted) return route.fulfill({ status: 403, json: { error: 'denied' } });
+        if (before) return route.fulfill({ json: { list: [
+          { id: 90, title: '林间小径', url: '/api/image/test.jpg' },
+        ], nextCursor: null } });
+        return route.fulfill({ json: { list: [
+          { id: 102, title: '校园树影', url: '/api/image/test.jpg', thumbUrl: '/api/image/scenery-expired-thumb' },
+          { id: 101, title: '已失效照片', url: '/api/image/scenery-expired-original' },
+        ], nextCursor: 101 } });
+      });
+      await page.goto(base + '/scenery');
+      await page.getByRole('heading', { name: '风景', exact: true }).waitFor();
+      const card = page.getByRole('button', { name: '预览校园树影', exact: true });
+      await card.locator('img[src="/api/image/test.jpg"]').evaluate(image => image.decode());
+      await page.getByText('1 张照片暂时无法显示').waitFor();
+      assert.equal(await page.getByRole('button', { name: '预览已失效照片', exact: true }).count(), 0);
+      await page.getByRole('button', { name: '宫格', exact: true }).click();
+      assert.equal(await page.locator('.scenery-gallery').getAttribute('data-layout'), 'grid');
+      await card.click();
+      await page.locator('.viewer-overlay.is-open').waitFor();
+      await page.goBack();
+      await page.locator('.viewer-overlay').waitFor({ state: 'detached' });
+      await page.getByRole('button', { name: '加载更多', exact: true }).click();
+      await page.getByRole('button', { name: '预览林间小径', exact: true }).waitFor();
+      assert.deepEqual(cursors, [null, '101']);
+      permitted = false;
+      await page.reload();
+      await page.getByRole('alert').getByText('当前账号无权查看这些照片。').waitFor();
+      assert.equal(await page.locator('.scenery-photo').count(), 0);
+    },
     async about(page) {
       await page.goto(base);
-      await page.locator('.mamage-nav-link').filter({ hasText: '关于' }).click();
+      await page.getByRole('radio', { name: '关于', exact: true }).click();
       await page.waitForURL('**/about');
       await page.goBack();
       await page.locator('.album-desktop').waitFor();
       await page.goForward();
-      await page.waitForFunction(() => document.querySelector('.mamage-nav-link.is-active')?.textContent === '关于');
+      await page.getByRole('radio', { name: '关于', exact: true, checked: true }).waitFor();
       await page.reload();
-      await page.waitForFunction(() => document.querySelector('.mamage-nav-link.is-active')?.textContent === '关于');
+      await page.getByRole('radio', { name: '关于', exact: true, checked: true }).waitFor();
     },
   };
   try {

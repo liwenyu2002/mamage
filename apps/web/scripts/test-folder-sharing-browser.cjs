@@ -30,7 +30,7 @@ const artifacts = process.env.MAMAGE_FOLDER_SHARE_QA_DIR;
     fs.createReadStream(target).pipe(res);
   });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
-  const base = `http://127.0.0.1:${server.address().port}`, browser = await chromium.launch(), cases = [];
+  const base = process.env.MAMAGE_FOLDER_SHARE_QA_DEV_URL || `http://127.0.0.1:${server.address().port}`, browser = await chromium.launch(), cases = [];
   try {
     for (const style of ['glass', 'classic']) for (const width of [1440, 390]) {
       if(process.env.MAMAGE_FOLDER_SHARE_QA_CASE && process.env.MAMAGE_FOLDER_SHARE_QA_CASE!==`${style}-${width}`)continue;
@@ -253,8 +253,15 @@ const artifacts = process.env.MAMAGE_FOLDER_SHARE_QA_DIR;
         await action('收到的文件夹');
         await page.getByRole('menuitem', { name: '移动到… 收到的文件夹', exact: true }).click();
         picker = page.getByRole('dialog', { name: '移动到…', exact: true });
-        await picker.getByRole('button', { name: '放入文件夹', exact: true }).click();
-        await page.getByRole('option', { name: '测试共享文件夹', exact: true }).click();
+        const destinationSelect = picker.getByRole('combobox', { name: '放入文件夹', exact: true });
+        await destinationSelect.click();
+        const folderOption = page.getByRole('option', { name: '测试共享文件夹', exact: true });
+        await folderOption.press('Escape');
+        await folderOption.waitFor({ state: 'hidden' });
+        assert.ok(await picker.isVisible(), 'Escape closes only the folder list');
+        assert.ok(await destinationSelect.evaluate(node => node === document.activeElement));
+        await destinationSelect.click();
+        await folderOption.click();
         await saveDesktop(() => picker.getByRole('button', { name: '保存', exact: true }).click());
         await picker.waitFor({ state: 'hidden' });
         assert.deepEqual(preferences.sharedFolderLocations, { 6: 'root' });
@@ -316,7 +323,7 @@ const artifacts = process.env.MAMAGE_FOLDER_SHARE_QA_DIR;
         assert.equal(await placedMenu.getByRole('menuitem', { name: /共享文件夹|编辑文件夹|新建子文件夹/ }).count(), 0,
           'A placement cannot change the source folder');
         await placedMenu.getByRole('menuitem', { name: /^移动到…/ }).click();
-        await picker.getByRole('button', { name: '放入文件夹', exact: true }).click();
+        await picker.getByRole('combobox', { name: '放入文件夹', exact: true }).click();
         await page.getByRole('option', { name: '小组空间（顶层）', exact: true }).click();
         await saveDesktop(() => picker.getByRole('button', { name: '保存', exact: true }).click());
         assert.deepEqual(preferences.sharedFolderLocations, {});
@@ -326,8 +333,11 @@ const artifacts = process.env.MAMAGE_FOLDER_SHARE_QA_DIR;
         const rootRegion = page.getByRole('region', { name: style === 'glass' ? '文件夹' : '小组空间内容', exact: true });
         await folderItem(rootRegion, '收到的文件夹').waitFor({ timeout: 3500 });
         assert.ok(await folderItem(rootRegion, '测试共享文件夹').isVisible());
-        await (await openPlacementMenu(rootRegion)).getByRole('menuitem', { name: /^移动到…/ }).click();
-        await picker.getByRole('button', { name: '放入文件夹', exact: true }).click();
+        const moveFromRoot = (await openPlacementMenu(rootRegion)).getByRole('menuitem', { name: /^移动到…/ });
+        // Exercise the real pointer target: the fixed workbench dock used to intercept this click.
+        await moveFromRoot.click({ trial: true });
+        await moveFromRoot.click();
+        await picker.getByRole('combobox', { name: '放入文件夹', exact: true }).click();
         await page.getByRole('option', { name: '不放入工作台', exact: true }).click();
         await saveDesktop(() => picker.getByRole('button', { name: '保存', exact: true }).click());
         assert.deepEqual(preferences.sharedRootFolders, []);
@@ -335,6 +345,12 @@ const artifacts = process.env.MAMAGE_FOLDER_SHARE_QA_DIR;
         await page.reload();
         await folderButton(rootRegion, '测试共享文件夹').waitFor();
         assert.equal(await folderItem(rootRegion, '收到的文件夹').count(), 0);
+        if (process.env.MAMAGE_FOLDER_SHARE_QA_FOCUS === 'placement') {
+          assert.deepEqual(errors, []);
+          assert.deepEqual(unexpected, []);
+          cases.push({ style, width, nativeFolderPlacements: true, rootMoveClearsPlacement: true });
+          continue;
+        }
         statusReads = 0;
         groups = originalGroups; preferences = originalPreferences;
         await page.goto(base); await folderBadge().waitFor();
@@ -389,7 +405,7 @@ const artifacts = process.env.MAMAGE_FOLDER_SHARE_QA_DIR;
               for (const motion of el.getAnimations()) await motion.finished;
             });
             const stage = await card.locator('.acp-fan-stage').boundingBox();
-            const more = await card.locator('.acp-collection-more').boundingBox();
+            const more = await card.getByRole('button', { name: '更多操作 测试共享文件夹', exact: true }).boundingBox();
             await page.mouse.move(stage.x + stage.width * .875, stage.y + 25);
             await page.mouse.move(more.x + more.width / 2, more.y + more.height / 2, { steps: 20 });
             assert.ok(await card.evaluate(el => el.classList.contains('is-expanded')), 'Preview stays open on the way to More');
@@ -406,10 +422,19 @@ const artifacts = process.env.MAMAGE_FOLDER_SHARE_QA_DIR;
             await page.getByRole('button',{name:'更多操作 测试共享文件夹',exact:true}).click();
             await page.getByRole('menuitem',{name:'共享文件夹',exact:true}).waitFor();
             const menu=page.getByRole('menu',{name:'文件夹操作 测试共享文件夹',exact:true});
-            const metrics=await menu.evaluate(element=>({width:element.getBoundingClientRect().width,rows:[...element.querySelectorAll('button')].map(button=>({height:button.getBoundingClientRect().height,iconWidth:button.querySelector('svg').getBoundingClientRect().width,iconHeight:button.querySelector('svg').getBoundingClientRect().height,labelHeight:button.querySelector('span').getBoundingClientRect().height}))}));
+            const metrics = await menu.evaluate(element => ({
+              width: element.getBoundingClientRect().width,
+              rows: [...element.querySelectorAll('[role^="menuitem"]')].map(item => {
+                const icon = item.querySelector('svg').getBoundingClientRect();
+                const label = document.createRange();
+                label.selectNodeContents(item.querySelector('span:not([aria-hidden])'));
+                return { height: item.getBoundingClientRect().height, iconWidth: icon.width,
+                  iconHeight: icon.height, lines: label.getClientRects().length };
+              }),
+            }));
             if(artifacts && attempt===0){await page.screenshot({path:path.join(artifacts,`folder-menu-${style}-${width}.png`),animations:'disabled'});fs.writeFileSync(path.join(artifacts,`folder-menu-${style}-${width}.json`),JSON.stringify(metrics,null,2));}
             assert.ok(metrics.width<=200*zoom,JSON.stringify(metrics));
-            assert.ok(metrics.rows.every(row=>row.height<=46*zoom&&row.iconWidth<=20*zoom&&row.iconHeight<=20*zoom&&row.labelHeight<=20*zoom),'Folder menu must have compact single-line items: '+JSON.stringify(metrics));
+            assert.ok(metrics.rows.every(row=>row.height<=46*zoom&&row.iconWidth<=20*zoom&&row.iconHeight<=20*zoom&&row.lines===1),'Folder menu must have compact single-line items: '+JSON.stringify(metrics));
             await page.keyboard.press('Escape');
           }
           await page.evaluate(()=>document.documentElement.style.zoom='1');
@@ -419,8 +444,8 @@ const artifacts = process.env.MAMAGE_FOLDER_SHARE_QA_DIR;
         const dialog=page.getByRole('dialog');await dialog.waitFor();assert.ok((await dialog.innerText()).includes('分享文件夹'));
         assert.equal(new URL(page.url()).searchParams.has('folder'),false,'Sharing is available from the parent card');
         for(const name of ['只读','可复制','共同编辑']) assert.equal(await dialog.getByRole('button',{name,exact:true}).count(),1);
-        await dialog.getByRole('button',{name:'接收部门',exact:true}).click();await page.getByRole('option',{name:'接收部门',exact:true}).click();
-        const expiry = dialog.getByRole('button', {name:'有效期', exact:true});
+        await dialog.getByRole('combobox',{name:'接收部门',exact:true}).click();await page.getByRole('option',{name:'接收部门',exact:true}).click();
+        const expiry = dialog.getByRole('combobox', {name:'有效期', exact:true});
         const expiryList = page.getByRole('listbox', {name:'有效期', exact:true});
         const options = expiryList.getByRole('option');
         await expiry.click();
@@ -429,7 +454,7 @@ const artifacts = process.env.MAMAGE_FOLDER_SHARE_QA_DIR;
         assert.equal((await expiry.innerText()).trim(),'30 天');
         await expiry.click();
         await options.last().waitFor();
-        assert.deepEqual(await options.locator('span:first-child').allTextContents(), ['7 天','30 天','90 天']);
+        assert.deepEqual(await options.allTextContents(), ['7 天','30 天','90 天']);
         await options.last().click();
         assert.equal((await expiry.innerText()).trim(),'90 天');
         await dialog.locator('.mamage-modal-footer').getByRole('button',{name:'分享给部门',exact:true}).click();
@@ -454,15 +479,24 @@ const artifacts = process.env.MAMAGE_FOLDER_SHARE_QA_DIR;
         assert.equal(submittedRevokes(),1);
         await dialog.getByRole('tab',{name:'公开分享',exact:true}).click();
         await expiry.click();
-        await expiryList.getByRole('option',{name:'90 天',exact:true}).waitFor();
+        const expiryOption = expiryList.getByRole('option', { name: '90 天', exact: true });
+        await expiryOption.waitFor();
         assert.equal(await expiryList.getByRole('option',{name:'永久',exact:true}).count(),0);
-        await page.keyboard.press('Escape');
+        await expiryOption.press('Escape');
+        await expiryList.waitFor({ state: 'hidden' });
+        assert.ok(await dialog.isVisible(), 'Escape closes only the expiry list');
         const publicAction = dialog.locator('.mamage-modal-footer').getByRole('button',{name:'创建外链',exact:true});
         if (exerciseCopyFallback) await page.evaluate(() => {
           Object.defineProperty(navigator, 'clipboard', { configurable: true, value: undefined });
           document.execCommand = () => false;
         });
+        const publicResponse = page.waitForResponse(response => {
+          const request = response.request();
+          return new URL(request.url()).pathname === '/api/folder-shares' && request.method() === 'POST'
+            && request.postDataJSON().mode === 'public';
+        });
         await publicAction.click();
+        assert.ok((await publicResponse).ok(), 'Creating a public folder link must succeed');
         if (exerciseCopyFallback) {
           const link = page.getByRole('textbox', { name: '分享链接', exact: true });
           await link.waitFor({ timeout: 3500 });

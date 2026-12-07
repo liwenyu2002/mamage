@@ -1,0 +1,59 @@
+/* Generate the kit's utilities without applying Tailwind's reset to the gallery. */
+@layer theme, base, utilities;
+@import "tailwindcss/theme.css" layer(theme);
+@import "tailwindcss/utilities.css" layer(utilities) source(none);
+@source "../components/liquid-glass";
+@theme inline {
+  --color-glass-focus: var(--glass-focus, currentColor);
+}
+@custom-variant dark (&:where([data-glass-theme="dark"], [data-glass-theme="dark"] *));
+
+/* Glass hosts discard box shadows after painting, including Tailwind focus rings. */
+button[data-glass-host][data-glass-ready]:focus-visible {
+  outline: 2px solid var(--glass-focus, currentColor);
+  outline-offset: 2px;
+}
+
+/* Resolve the material at its nearest theme, including nested preview and viewer surfaces. */
+[data-glass-theme="light"] {
+  --glass-group-fill: #fff;
+  --glass-group-ink: #171717;
+}
+[data-glass-theme="dark"] {
+  --glass-group-fill: #222225;
+  --glass-group-ink: #f5f5f7;
+}
+
+/* Match the form-control defaults upstream gets from Preflight. */
+@layer base {
+  :where(button[data-glass-host]:is(.inline-flex.shrink-0, [data-slot="select-trigger"]),
+    [data-glass-host] > button[data-slot="toolbar-button"],
+    [data-slot="segmented-control"] button[data-slot="segmented-control-item"],
+    [data-glass-host][data-slot="input-group"] > :is(input[data-slot="input"], button[data-glass-drop])) {
+    margin: 0;
+    padding: 0;
+    border: 0 solid;
+    font: inherit;
+    letter-spacing: inherit;
+    color: inherit;
+    background-color: transparent;
+  }
+
+  /* Native popovers have a UA border. The kit supplies its own only in fallback. */
+  :where([popover][data-glass-popup],
+    [data-slot="select-content"][data-glass-popup] > [data-slot="select-list"]) {
+    margin: 0;
+    padding: 0;
+    border: 0 solid;
+  }
+}
+
+/* UI SDK registers its measured space as non-inheriting. Pass it to the scrollable list. */
+.mamage-scrollable-glass-menu > [data-glass-list] {
+  --available-height: inherit;
+  max-height: calc(var(--available-height, 100dvh) - 14px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+.mamage-scrollable-glass-menu [role^="menuitem"] { flex-shrink: 0; }

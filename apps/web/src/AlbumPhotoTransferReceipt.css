@@ -24,6 +24,18 @@
   backdrop-filter: var(--liquid-glass-backdrop);
 }
 
+@media (max-width: 900px) {
+  .album-photo-transfer-receipt.is-album {
+    position: relative;
+    top: auto;
+    left: auto;
+    z-index: auto;
+    width: min(460px, 100%);
+    margin: 0 auto 12px;
+    transform: none;
+  }
+}
+
 body.mamage-viewer-open .album-photo-transfer-receipt.is-album {
   visibility: hidden;
 }

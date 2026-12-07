@@ -255,6 +255,11 @@ async function checkViewport(browser, base, viewport, images) {
       result.headerBackLeftAlbumAfterSearch = !new URL(page.url()).searchParams.has('projectId');
     } else {
       assert.equal(result.overflow, 0);
+      if (!mobile) {
+        const tabs = header.getByRole('navigation', { name: '主导航' }).locator('.mamage-nav-tabs');
+        assert.equal(await tabs.getAttribute('data-glass-host'), '');
+        assert.equal(await tabs.locator('[aria-current="page"]').textContent(), '项目');
+      }
       if (mobile) {
         assert.equal(result.topbar.height, 44);
         assert.ok(result.title.height >= 35, 'The closed title can show two lines');
@@ -329,14 +334,23 @@ async function checkViewport(browser, base, viewport, images) {
       await settings.click();
       await assertExpanded(account, false);
       await assertExpanded(settings, true);
-      const dark = header.getByRole('checkbox', { name: '深色外观' });
+      const appearance = page.getByRole('dialog', { name: '显示设置', exact: true });
+      const dark = appearance.getByRole('checkbox', { name: '深色外观' });
       await dark.waitFor();
+      const hasWebGL = await page.evaluate(() => Boolean(document.createElement('canvas').getContext('webgl2')));
+      if (hasWebGL) assert.equal(await settings.getAttribute('data-glass-tempo'), 'quick');
       await capture(page, viewport.width, 'settings');
       await page.keyboard.press('Tab');
       await assertFocused(dark);
       await page.keyboard.press('Space');
       assert.equal(await page.locator('html').getAttribute('data-glass-theme'), 'dark');
       await page.keyboard.press('Space');
+      const blur = appearance.locator('.mamage-glass-blur-tabs');
+      for (const [level, value] of [['低', 9], ['高', 28], ['中', 20]]) {
+        await blur.getByText(level, { exact: true }).click();
+        assert.equal(await page.evaluate(() => JSON.parse(localStorage.getItem('mamage-viewer-appearance')).blur), value);
+        assert.equal(await page.locator('html').evaluate(node => node.style.getPropertyValue('--glass-blur')), `${value}px`);
+      }
       await page.keyboard.press('Escape');
       await assertFocused(settings);
       await assertExpanded(settings, false);
@@ -366,6 +380,87 @@ async function checkViewport(browser, base, viewport, images) {
     }
     assert.deepEqual(state.errors, []);
     return result;
+  } finally {
+    await context.close();
+  }
+}
+
+async function checkDarkMobileDetails(browser, base, images) {
+  const viewport = sizes[2];
+  const { context, page, state } = await fixture(browser, base, viewport, images);
+  try {
+    await context.addInitScript(() => localStorage.setItem('mamage-viewer-appearance', '{"dark":true}'));
+    await page.goto(base + '/?folder=sports&projectId=1');
+    const header = page.locator('.mamage-header.is-mobile-header.is-project-detail');
+    await button(header, albumName).tap();
+    const details = header.getByRole('region', { name: '相册信息', exact: true });
+    await details.getByRole('link', { name: folderName, exact: true }).waitFor();
+    await capture(page, viewport.width, 'dark-details');
+    const material = await details.evaluate(panel => {
+      const surface = panel.closest('.mamage-nav-brand-group');
+      const css = getComputedStyle(surface);
+      const bounds = surface.getBoundingClientRect();
+      const canvas = document.createElement('canvas');
+      canvas.width = canvas.height = 1;
+      const context = canvas.getContext('2d');
+      context.fillStyle = css.backgroundColor;
+      context.fillRect(0, 0, 1, 1);
+      const painted = surface.hasAttribute('data-glass-ready');
+      const layer = surface.querySelector(':scope > canvas');
+      const contents = surface.querySelector('.mamage-nav-brand-content');
+      return {
+        fill: [...context.getImageData(0, 0, 1, 1).data],
+        painted,
+        panePixel: painted && layer ? [...layer.getContext('2d').getImageData(
+          Math.floor(layer.width / 2), Math.floor(layer.height / 2), 1, 1).data] : null,
+        radius: parseFloat(css.borderTopLeftRadius),
+        withinViewport: bounds.left >= 0 && bounds.right <= innerWidth && bounds.bottom <= innerHeight,
+        fits: contents.scrollWidth <= contents.clientWidth + 1 && contents.scrollHeight <= contents.clientHeight + 1,
+        childFills: [surface.querySelector('.is-back'), surface.querySelector('.is-project-title'), panel].map(node => {
+          const style = getComputedStyle(node);
+          return [style.backgroundColor, style.backgroundImage, style.boxShadow];
+        }),
+      };
+    });
+    const paneFill = material.painted ? material.panePixel : material.fill;
+    if (material.painted) assert.equal(material.fill[3], 0);
+    assert.ok(paneFill?.slice(0, 3).every(channel => channel < 95) && paneFill[3] >= 200, JSON.stringify(material));
+    assert.ok(material.radius >= 20 && material.withinViewport && material.fits, JSON.stringify(material));
+    for (const fill of material.childFills) assert.deepEqual(fill, ['rgba(0, 0, 0, 0)', 'none', 'none']);
+    assert.deepEqual(state.errors, []);
+    return material;
+  } finally {
+    await context.close();
+  }
+}
+
+async function checkHeaderGlassNavigation(browser, base, images) {
+  const { context, page, state } = await fixture(browser, base, sizes[1], images);
+  try {
+    await page.goto(base);
+    const navigation = button(page, '打开导航');
+    const searchBar = page.locator('.mamage-header .mamage-nav-search-group');
+    const closedX = (await searchBar.boundingBox()).x;
+    await navigation.tap();
+    const menu = page.getByRole('dialog', { name: '导航', exact: true });
+    await menu.waitFor();
+    assert.equal(await menu.getAttribute('data-glass-popup'), '');
+    await page.waitForFunction(x => document.querySelector('.mamage-header .mamage-nav-search-group').getBoundingClientRect().x > x + 12, closedX);
+    await button(menu, '关闭导航').tap();
+    await menu.waitFor({ state: 'hidden' });
+    await page.goto(base + '/?folder=sports&projectId=1');
+    const header = page.locator('.mamage-header.is-project-detail');
+    await button(header, '搜索').tap();
+    const search = header.getByRole('textbox', { name: '当前相册内智能检索', exact: true });
+    await search.fill('田径决赛');
+    const scopes = header.getByRole('group', { name: '搜索范围' });
+    assert.equal(await button(scopes, '当前相册').getAttribute('aria-pressed'), 'true');
+    await button(scopes, '全局搜索').tap();
+    await header.getByRole('textbox', { name: '用自然语言搜索项目、照片、人物或场景' }).press('Enter');
+    await page.waitForURL(url => url.searchParams.get('q') === '田径决赛' && !url.searchParams.has('projectId') && !url.searchParams.has('folder'));
+    assert.deepEqual(state.writes, []);
+    assert.deepEqual(state.errors, []);
+    return { anchoredNavigation: true, explicitGlobalScope: true };
   } finally {
     await context.close();
   }
@@ -666,7 +761,11 @@ async function main() {
     if (pathCheck) {
       results.recovery = await checkLocationRecovery(browser, base, images);
       if (!pathBefore) results.entries = await checkLocationEntries(browser, base, images);
-    } else if (!before) results.directEntries = await checkDirectEntries(browser, base, images);
+    } else if (!before) {
+      results.directEntries = await checkDirectEntries(browser, base, images);
+      results.darkMobileDetails = await checkDarkMobileDetails(browser, base, images);
+      results.glassNavigation = await checkHeaderGlassNavigation(browser, base, images);
+    }
     await fs.writeFile(path.join(artifacts, `${pathCheck ? 'header-path' : 'header'}-${stage}-metrics.json`),
       JSON.stringify(results, null, 2) + '\n');
     console.log(JSON.stringify(results));

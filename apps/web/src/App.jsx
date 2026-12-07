@@ -28,7 +28,11 @@ import { fetchWorkspaces, setActiveWorkspace } from './services/workspaceService
 import { resolveAssetUrl } from './services/request';
 import { canAll, clearPermissions } from './permissions/permissionStore';
 import { LiquidGlassDefs } from './liquidGlass';
-import { GlassAccountMenu, ViewerDisplaySettings, useViewerAppearance } from './ui/Glass';
+import HeaderSearch from './HeaderSearch';
+import { GlassTabs } from './components/liquid-glass/glass-tabs';
+import { GlassLayer, followGlass } from './components/liquid-glass/glass-layer';
+import { GlassButton } from './components/liquid-glass/glass-button';
+import { GlassAccountMenu, HeaderDisplaySettings, HeaderNavigationMenu, useViewerAppearance } from './ui/Glass';
 import UiZoomControl, { useUiZoom, applyDocumentZoom } from './UiZoomControl';
 import { IconChevronLeft, IconChevronRight, IconPlus } from './ui/icons';
 import useNavigation, { useNavigationScroll } from './useNavigation';
@@ -188,6 +192,8 @@ function AppSession() {
   // /users/me already includes the active unit on current servers. Older responses need the workspace lookup.
   const pageWorkspaceId = workspaceData ? workspaceInfo?.activeUnitId ?? null
     : workspaceLoaded ? currentUser?.activeUnitId ?? null : currentUser?.activeUnitId;
+  const canViewScenery = Boolean(!personalOnly && currentUser?.permissions?.includes('photos.view'));
+  const [sceneryPreview, setSceneryPreview] = React.useState(null);
   const [workspaceRevision, setWorkspaceRevision] = React.useState(0);
   const [workspaceSwitching, setWorkspaceSwitching] = React.useState(false);
   const [workspacePanelOpen, setWorkspacePanelOpen] = React.useState(false);
@@ -225,6 +231,11 @@ function AppSession() {
   React.useEffect(() => {
     if (!projectInfoOpen) return undefined;
     const outside = event => {
+      if (event.type === 'focusin' && event.target instanceof HTMLElement) {
+        // A search-result photo can finish locating after the user opens the title.
+        const pendingPhoto = new URLSearchParams(window.location.search).get('focusPhotoId');
+        if (pendingPhoto && event.target.dataset.photoId === pendingPhoto) return;
+      }
       if (!headerInfoRef.current?.contains(event.target) &&
         (!isMobileHeader || !headerSearchGroupRef.current?.contains(event.target))) {
         setHeaderPanel(null);
@@ -493,7 +504,11 @@ function AppSession() {
     return () => {canceled = true;};
   }, []);
 
-  const updateHeaderSearch = React.useCallback(query => {
+  const updateHeaderSearch = React.useCallback((query, scope = 'local') => {
+    if (scope === 'global') {
+      navigatePhotoSearch(query, { location: isDemoPath ? '/demo' : '/' });
+      return;
+    }
     const url = new URL(window.location.href);
     const projectId = url.searchParams.get('projectId');
     const folderId = url.searchParams.get('folder');
@@ -512,13 +527,13 @@ function AppSession() {
     setKeyword('');
     updateHeaderSearch('');
   }, [updateHeaderSearch]);
-  const handleSearchSubmit = React.useCallback(() => {
+  const handleSearchSubmit = React.useCallback((scope = 'local') => {
     const trimmed = keyword.trim();
-    if (!trimmed && (currentProjectId || folderSearchScope)) handleSearchClear();
+    if (!trimmed && scope !== 'global' && (currentProjectId || folderSearchScope)) handleSearchClear();
     else {
       const submitted = trimmed || searchSuggestion;
       setKeyword(submitted);
-      updateHeaderSearch(submitted);
+      updateHeaderSearch(submitted, scope);
     }
   }, [keyword, currentProjectId, folderSearchScope, handleSearchClear, searchSuggestion, updateHeaderSearch]);
 
@@ -627,8 +642,10 @@ function AppSession() {
     resetHeaderPanel();
   }, [route.url, currentUser, globalQuery, resetHeaderPanel]);
   const previewId = routeUrl.searchParams.get('previewId');
-  const previewPhoto = React.useMemo(() => previewId
-    ? photoSearchResults.find(photo => String(photo.id) === previewId) : null, [previewId, photoSearchResults]);
+  const previewPhoto = previewId && (routeUrl.pathname === '/scenery'
+    ? canViewScenery && sceneryPreview?.user === currentUser?.id && sceneryPreview?.unit === pageWorkspaceId
+      && String(sceneryPreview.photo.id) === previewId ? sceneryPreview.photo : null
+    : photoSearchResults.find(photo => String(photo.id) === previewId));
   React.useEffect(() => {
     if (previewPhoto) openMediaRoute(previewPhoto.id, 'previewId');
   }, [previewPhoto]);
@@ -748,6 +765,7 @@ function AppSession() {
     const measure = () => content.parentElement.style.setProperty('--album-unfold-height', `${content.scrollHeight + 2}px`);
     const observer = new ResizeObserver(measure);
     observer.observe(content);
+    followGlass(content.parentElement);
     measure();
     return () => observer.disconnect();
   }, [isMobileHeader, currentProjectId, projectInfoOpen, projectHeaderTitle]);
@@ -783,9 +801,8 @@ function AppSession() {
   const holdAlbumSearchFocus = event => {
     if (albumMobileHeader && document.activeElement === headerSearchRef.current) event.preventDefault();
   };
-  const controlledHeaderMenus = Boolean(currentProjectId || isMobileHeader);
   const changeHeaderMenu = (menu, open) => {
-    if (controlledHeaderMenus) setHeaderPanel(current => open ? menu : current === menu ? null : current);
+    setHeaderPanel(current => open ? menu : current === menu ? null : current);
   };
 
   const activeMediaPlatform = MEDIA_STUDIO_PLATFORMS.find((item) => item.key === functionPage) || DEFAULT_MEDIA_PLATFORM;
@@ -799,15 +816,6 @@ function AppSession() {
       setMobileNavVisible(false);
     }
   }, [isMobileHeader, mobileNavVisible]);
-
-  React.useEffect(() => {
-    if (!mobileNavVisible) return undefined;
-    const onKeyDown = (event) => {
-      if (event.key === 'Escape') closeMobileNav();
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [closeMobileNav, mobileNavVisible]);
 
   const handleNavigateScenery = React.useCallback(() => {
     navigate('/scenery');
@@ -848,13 +856,15 @@ function AppSession() {
   }, []);
 
   const navItems = React.useMemo(() => [
-  ...(!personalOnly ? [{ key: 'projects', label: '项目', onClick: handleGoHome },
-  { key: 'scenery', label: '风景', onClick: handleNavigateScenery }] : []),
+  ...(!personalOnly ? [{ key: 'projects', label: '项目', onClick: handleGoHome }] : []),
+  ...(canViewScenery ? [{ key: 'scenery', label: '风景', onClick: handleNavigateScenery }] : []),
   { key: 'personal', label: '个人工具', onClick: () => navigate('/personal') },
   ...(canUseMediaStudio ? [{ key: 'function', label: '全媒体编辑台', onClick: handleNavigateFunction }] : []),
   ...(currentUser?.canManageCollegeWindow ? [{ key: 'college-window', label: '学院窗', onClick: () => navigate('/college-window') }] : []),
   { key: 'about', label: '关于', onClick: handleNavigateAbout }],
-  [personalOnly, canUseMediaStudio, currentUser?.canManageCollegeWindow, handleGoHome, handleNavigateAbout, handleNavigateFunction, handleNavigateScenery]);
+  [personalOnly, canViewScenery, canUseMediaStudio, currentUser?.canManageCollegeWindow, handleGoHome, handleNavigateAbout, handleNavigateFunction, handleNavigateScenery]);
+
+  const selectMainNav = value => navItems.find(item => item.key === value)?.onClick();
 
   const renderNavItem = React.useCallback((item, mobile = false) =>
   <button
@@ -969,21 +979,24 @@ function AppSession() {
       <LiquidGlassDefs />
       <div className="mamage-dynamic-backdrop" aria-hidden="true" />
       <header className={`mamage-header${currentProjectId ? ' is-project-detail' : ''}${isMobileHeader ? ' is-mobile-header' : ' is-desktop-header'}`}
-      data-title-open={isMobileHeader && projectInfoOpen} data-search-open={isMobileHeader && headerPanel === 'search'}>
+      data-title-open={isMobileHeader && projectInfoOpen} data-search-open={isMobileHeader && headerPanel === 'search'}
+      data-header-panel={mobileNavVisible ? 'navigation' : headerPanel || 'idle'}>
         <div className={`mamage-topbar${currentProjectId ? ' is-project-detail' : ''}`} data-create-visible={showCreateAlbum}>
           <div className="mamage-nav-brand-slot" ref={albumMobileHeader ? headerInfoRef : undefined}>
-            <div className="mamage-nav-brand-group" data-glass={albumMobileHeader && projectInfoOpen ? 'readable' : 'clear'}
+            <div className="mamage-nav-brand-group mamage-header-glass" data-glass-host={albumMobileHeader || !isMobileHeader ? '' : undefined}
+              data-album-header-surface={albumMobileHeader ? '' : undefined}
               data-open={albumMobileHeader && projectInfoOpen}>
+              {(albumMobileHeader || !isMobileHeader) && <GlassLayer swell={false}
+                tint={albumMobileHeader && projectInfoOpen ? .88 : .65} />}
               <div className="mamage-nav-brand-content" ref={headerAlbumContentRef}>
                 <div className="mamage-brand-area">
-                  {isMobileHeader && <button type="button"
-                    className={`mamage-menu-trigger${currentProjectId ? ' is-back' : mobileNavVisible ? ' is-open' : ''}`}
-                    aria-controls={currentProjectId ? undefined : 'mamage-mobile-nav'}
-                    aria-expanded={currentProjectId ? undefined : mobileNavVisible}
-                    aria-label={currentProjectId ? '返回上一页' : '打开导航'}
-                    onClick={currentProjectId ? handleAlbumHeaderBack : () => setMobileNavVisible(prev => !prev)}>
-                    {currentProjectId ? <IconChevronLeft /> : <><span /><span /><span /></>}
-                  </button>}
+                  {isMobileHeader && (currentProjectId ? <button type="button"
+                    className="mamage-menu-trigger is-back" aria-label="返回上一页" onClick={handleAlbumHeaderBack}>
+                    <IconChevronLeft />
+                  </button> : <HeaderNavigationMenu open={mobileNavVisible} onOpenChange={open => {
+                    setMobileNavVisible(open);
+                    if (open) setHeaderPanel(null);
+                  }}>{navItems.map(item => renderNavItem(item, true))}</HeaderNavigationMenu>)}
                   <button type="button"
                     ref={albumMobileHeader ? headerTitleRef : undefined}
                     onClick={albumMobileHeader ? toggleProjectInfo : handleBackToList}
@@ -1000,70 +1013,36 @@ function AppSession() {
                 {albumMobileHeader ? albumHeaderInfo : null}
               </div>
               {!isMobileHeader && <nav className="mamage-nav-links" aria-label="主导航">
-                {navItems.map(item => renderNavItem(item))}
+                <GlassTabs aria-label="站点页面" className="mamage-nav-tabs"
+                  value={navItems.some(item => item.key === selectedNav) ? selectedNav : null}
+                  options={navItems.map(item => ({ value: item.key, label: item.label, 'aria-current': 'page' }))}
+                  onValueChange={selectMainNav} onReselect={selectMainNav} onItemIntent={preloadNavItem} />
               </nav>}
             </div>
           </div>
 
           <div className="mamage-nav-actions">
-            <div className="mamage-nav-search-group" ref={headerSearchGroupRef} data-glass="clear" data-personal={personalView}
-              onBlur={event => {
-                if (!event.currentTarget.contains(event.relatedTarget)) {
-                  setHeaderPanel(current => current === 'search' ? null : current);
-                }
+            <HeaderSearch groupRef={headerSearchGroupRef} inputRef={headerSearchRef} submitRef={headerSearchSubmitRef}
+              keyword={keyword} onChange={setKeyword} onSubmit={handleSearchSubmit} suggestion={searchSuggestion}
+              localLabel={currentProjectId ? '当前相册' : folderSearchScope?.folderId === 'all' ? '当前小组' : folderSearchScope ? '当前文件夹' : null}
+              location={route.url} mobile={isMobileHeader} active={headerPanel === 'search'} collapsedAlbum={Boolean(currentProjectId)}
+              personal={personalView} holdFocus={holdAlbumSearchFocus}
+              onOpen={focus => {
+                if (focus) {
+                  flushSync(() => setHeaderPanel('search'));
+                  headerSearchRef.current?.focus({ preventScroll: true });
+                } else setHeaderPanel('search');
               }}
-              onKeyDown={event => {
-                if (event.key !== 'Escape' || !isMobileHeader || isComposingKey(event)) return;
-                if (albumMobileHeader && headerPanel !== 'search') return;
-                event.stopPropagation();
-                setHeaderPanel(null);
-                if (albumMobileHeader) headerSearchSubmitRef.current?.focus({ preventScroll: true });
-                else headerSearchRef.current?.blur();
-              }}>
-              {personalView ? <span className="mamage-personal-header-label">MaMage · 个人工具</span> : null}
-              <div className="mamage-nav-search-field" data-has-keyword={Boolean(keyword)}>
-                <input
-                  ref={headerSearchRef}
-                  className="mamage-nav-search-input"
-                  aria-label={currentProjectId ? '当前相册内智能检索' : folderSearchScope?.folderId === 'all' ? '当前小组内智能检索' : folderSearchScope ? '当前文件夹内智能检索' : '用自然语言搜索项目、照片、人物或场景'}
-                  placeholder={isMobileHeader && headerPanel !== 'search' ? albumMobileHeader ? '找图' : '搜索' : currentProjectId ? '在当前相册内搜索' : folderSearchScope ? `在「${folderSearchScope.name}」内搜索` : `试试：${searchSuggestion}`}
-                  value={keyword}
-                  onFocus={() => { if (isMobileHeader) setHeaderPanel('search'); }}
-                  onChange={event => setKeyword(event.target.value)}
-                  onKeyDown={event => {
-                    if (event.key === 'Enter' && !isComposingKey(event)) handleSearchSubmit();
-                  }} />
-
-                {keyword ? <button type="button" className="mamage-search-clear" aria-label="清空搜索"
-                  onPointerDown={holdAlbumSearchFocus}
-                  onClick={() => {
-                    if (currentProjectId) headerSearchRef.current?.focus({ preventScroll: true });
-                    handleSearchClear();
-                  }}>×</button> : null}
-                {(!currentProjectId || isMobileHeader) && <button type="button" className="mamage-search-submit"
-                  ref={headerSearchSubmitRef} aria-label="搜索" onPointerDown={holdAlbumSearchFocus}
-                  onClick={() => {
-                    if (albumMobileHeader && headerPanel !== 'search') {
-                      // Focus during the tap so mobile browsers can open the on-screen keyboard.
-                      flushSync(() => setHeaderPanel('search'));
-                      headerSearchRef.current?.focus({ preventScroll: true });
-                    } else handleSearchSubmit();
-                  }}>
-                  <span className="mamage-search-symbol" aria-hidden="true" />
-                </button>}
-              </div>
-
-              <button type="button" className="mamage-action-button is-primary mamage-desktop-search-button" onClick={handleSearchSubmit}>
-                搜索
-              </button>
-            </div>
+              onClose={() => setHeaderPanel(current => current === 'search' ? null : current)}
+              onClear={() => {
+                if (currentProjectId) headerSearchRef.current?.focus({ preventScroll: true });
+                handleSearchClear();
+              }} />
 
             {showCreateAlbum ?
-            <button
-              type="button"
-              className="mamage-action-button is-secondary mamage-create-album"
+            <GlassButton material="clear" pull={false}
+              className="mamage-create-album"
               aria-label="新建相册" title="新建相册"
-              data-glass="clear"
               onPointerEnter={preloadCreateAlbum}
               onFocus={preloadCreateAlbum}
               onClick={() => setShowCreateModal(true)}>
@@ -1071,18 +1050,18 @@ function AppSession() {
                   <span className="mamage-label-full">新建相册</span>
                   <span className="mamage-label-short">新建</span>
                   <IconPlus className="mamage-create-album-icon" />
-                </button> :
+                </GlassButton> :
             null}
 
             <div className={`mamage-account-group${membershipSummary?.total > 0 ? ' has-membership-notification' : ''}`}>
-            <ViewerDisplaySettings appearance={displaySettings.appearance} onChange={displaySettings.update}
-              compact={controlledHeaderMenus} open={controlledHeaderMenus ? headerPanel === 'settings' : undefined}
+            <HeaderDisplaySettings appearance={displaySettings.appearance} onChange={displaySettings.update}
+              open={headerPanel === 'settings'}
               onOpenChange={open => changeHeaderMenu('settings', open)} />
             {currentUser ?
               <GlassAccountMenu label={`${userName}，账户菜单${membershipSummary?.total ? `，${membershipSummary.total} 条组织通知` : ''}`} compactContent={albumMobileHeader ?
                 <span className="mamage-album-avatar" aria-hidden="true">{Array.from(userName)[0]}</span> :
                 isMobileHeader ? Array.from(userName)[0] : undefined}
-              open={controlledHeaderMenus ? headerPanel === 'account' : undefined}
+              open={headerPanel === 'account'}
               onOpenChange={open => changeHeaderMenu('account', open)}
               triggerContent={<>
                   <span className="mamage-user-name">{userName}</span>
@@ -1150,7 +1129,8 @@ function AppSession() {
         </div>
 
         {currentProjectId && !isMobileHeader ?
-          <div className="mamage-desktop-project-notch" data-glass="clear" ref={headerInfoRef}>
+          <div className="mamage-desktop-project-notch mamage-header-glass" data-glass-host="" ref={headerInfoRef}>
+            <GlassLayer swell={false} />
             <button type="button" className="mamage-menu-trigger is-back" aria-label="返回上一页"
               title="返回上一页" onClick={handleAlbumHeaderBack}><IconChevronLeft /></button>
             <button type="button" className="mamage-desktop-project-title" ref={headerTitleRef}
@@ -1164,20 +1144,6 @@ function AppSession() {
           </div> :
           null}
 
-        {isMobileHeader && mobileNavVisible ?
-        <>
-            <button type="button" className="mamage-mobile-nav-backdrop" aria-label="关闭导航遮罩" onClick={closeMobileNav} />
-            <aside id="mamage-mobile-nav" className="mamage-mobile-nav-panel is-open" role="dialog" aria-modal="true" aria-hidden={false}>
-              <div className="mamage-mobile-nav-head">
-                <span>导航</span>
-                <button type="button" aria-label="关闭导航" onClick={closeMobileNav}>×</button>
-              </div>
-              <div className="mamage-mobile-nav-list">
-                {navItems.map((item) => renderNavItem(item, true))}
-              </div>
-            </aside>
-          </> :
-        null}
       </header>
 
       <main className="mamage-content" style={{ padding: 'clamp(10px, 2.5vw, 24px)' }}>
@@ -1280,9 +1246,13 @@ function AppSession() {
                 </> :
 
           selectedNav === 'scenery' ?
-          <LazyPanel title="正在加载风景页">
-                <Scenery currentUser={currentUser} />
-              </LazyPanel> :
+          canViewScenery ? <LazyPanel title="正在加载风景页">
+            <Scenery key={`${currentUser.id}:${pageWorkspaceId || 'legacy'}`} unitId={pageWorkspaceId}
+              onPreview={photo => {
+                setSceneryPreview({ photo, user: currentUser.id, unit: pageWorkspaceId });
+                openMediaRoute(photo.id, 'previewId');
+              }} />
+          </LazyPanel> : <Empty description="当前账号无权查看风景照片" /> :
           selectedNav === 'account' ?
           <LazyPanel title="正在加载账户页">
                 <AccountPage currentUser={currentUser} membershipSummary={membershipSummary} onUpdated={setCurrentUser}

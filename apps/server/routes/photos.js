@@ -598,6 +598,33 @@ router.get('/', requirePermission('photos.view'), async (req, res) => {
   }
 });
 
+// Browse the current workspace's photos with positive evidence of no faces.
+router.get('/scenery', requirePermission('photos.view'), async (req, res) => {
+  const rawBefore = req.query.before;
+  const before = rawBefore === undefined ? null : Number(rawBefore);
+  if (rawBefore !== undefined && (typeof rawBefore !== 'string' || !/^\d+$/.test(rawBefore)
+    || !Number.isSafeInteger(before) || before <= 0)) {
+    return res.status(400).json({ error: 'INVALID_CURSOR' });
+  }
+  res.set('Cache-Control', 'private, no-store');
+  try {
+    const workspace = await resolveWorkspace(req);
+    if (!workspace.userId || !workspace.orgId) return res.status(403).json({ error: 'SCENERY_ACCESS_DENIED' });
+    const pageSize = 36;
+    const rows = await photosDao.listSceneryPhotos(pool, workspace, { before, limit: pageSize + 1 });
+    const list = rows.slice(0, pageSize).map(row => {
+      const { adjustments, ...photo } = displayPhotoRow(row);
+      const media = { userId: workspace.userId, photoId: photo.id };
+      return { ...photo, url: buildMediaUrl(photo.url, media), thumbUrl: buildMediaUrl(photo.thumbUrl, media) };
+    });
+    return res.json({ list, nextCursor: rows.length > pageSize ? list.at(-1).id : null });
+  } catch (err) {
+    if (sendWorkspaceError(res, err)) return;
+    console.error('GET /api/photos/scenery error:', err);
+    return res.status(500).json({ error: 'Internal server error' });
+  }
+});
+
 // 获取随机风景（scenery 项目）照片
 // GET /api/photos/scenery/random?limit=4&random=1
 // 说明：风景由 projects.type = 'scenery' 决定

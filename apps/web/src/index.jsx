@@ -1,5 +1,6 @@
 // src/index.jsx
 import React from 'react';
+import './ui/liquidGlassKit.css';
 import './global.css';
 import { createAppRoot } from './createAppRoot';
 import './ui/navigation.css';

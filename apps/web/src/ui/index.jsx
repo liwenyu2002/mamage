@@ -4,8 +4,14 @@ import { isComposingKey } from '../utils/keyboard';
 import React from 'react';
 import { createRoot } from 'react-dom/client';
 import { createPortal } from 'react-dom';
-import { IconChevronRight, IconClose } from './icons';
+import { IconClose } from './icons';
+import { GlassInput } from '../components/liquid-glass/glass-input';
+import { GlassLens } from '../components/liquid-glass/glass-lens';
+import GlassSelect from './GlassSelect';
+import OverlayGlass from './OverlayGlass';
+import { FixedGlassButton } from './controlGlass';
 import './ui.css';
+import './controlGlass.css';
 
 function cx(...parts) {
   return parts.flat().filter(Boolean).join(' ');
@@ -36,9 +42,10 @@ function Button({
   ...rest
 }) {
   return (
-    <button
+    <FixedGlassButton
       {...rest}
       type={htmlType}
+      glassEnabled={theme !== 'borderless' || type === 'primary' || type === 'danger'}
       data-glass-button=""
       className={cx(
         'mamage-button',
@@ -55,7 +62,7 @@ function Button({
       {loading ? <span className="mamage-button-spinner" aria-hidden="true" /> : null}
       {icon && !loading ? <span className="mamage-button-icon" aria-hidden="true">{icon}</span> : null}
       <span className="mamage-button-content">{children}</span>
-    </button>
+    </FixedGlassButton>
   );
 }
 
@@ -68,63 +75,69 @@ function Input({
   onChange,
   mode,
   type = 'text',
-  value = '',
+  value,
+  defaultValue,
   prefix,
   suffix,
   showClear,
   onClear,
   onEnterPress,
+  onKeyDown,
+  size,
+  style,
   ...rest
 }) {
-  const inputType = mode === 'password' ? 'password' : type;
-  const inputNode = (
-    <input
+  const layoutStyle = {};
+  const inputStyle = {};
+  for (const [property, propertyValue] of Object.entries(style ?? {})) {
+    if (/^(?:width|minWidth|maxWidth|flex(?:Grow|Shrink|Basis)?|alignSelf|order|margin.*)$/.test(property)) {
+      layoutStyle[property] = propertyValue;
+    } else {
+      inputStyle[property] = propertyValue;
+    }
+  }
+  const field = (
+    <GlassInput
       {...rest}
-      type={inputType}
-      value={value ?? ''}
-      className={cx((prefix || suffix || showClear) ? 'mamage-input-inner' : 'mamage-input-wrapper', className && !(prefix || suffix || showClear) ? className : '')}
-      onChange={(e) => onChange?.(e.target.value, e)}
-      onKeyDown={(e) => {
-        rest.onKeyDown?.(e);
-        if (e.key === 'Enter') onEnterPress?.(e);
+      type={mode === 'password' ? 'password' : type}
+      size={size === 'small' ? 'sm' : ['sm', 'md', 'lg'].includes(size) ? size : 'md'}
+      render={typeof size === 'number' ? <input size={size} /> : undefined}
+      value={value === undefined ? undefined : value ?? ''}
+      defaultValue={value === undefined ? defaultValue : undefined}
+      className={cx('w-full mamage-input-wrapper mamage-kit-input', (prefix || suffix || showClear) && 'mamage-input-composite', className)}
+      inputClassName="mamage-input-inner"
+      style={inputStyle}
+      start={prefix && <span aria-hidden="true">{prefix}</span>}
+      end={suffix && <span aria-hidden="true">{suffix}</span>}
+      clearable={Boolean(showClear)}
+      clearLabel="清空"
+      onValueChange={(next, details) => {
+        if (details.reason === 'input-change' || details.reason === 'clear-press') onChange?.(next, details.event);
+        if (details.reason === 'clear-press') {
+          onClear?.(details.event);
+        }
+      }}
+      onKeyDown={(event) => {
+        onKeyDown?.(event);
+        if (event.key === 'Enter' && !event.defaultPrevented && !event.nativeEvent.isComposing && event.nativeEvent.keyCode !== 229) {
+          onEnterPress?.(event);
+        }
       }}
     />
   );
-
-  if (prefix || suffix || showClear) {
-    return (
-      <span className={cx('mamage-input-wrapper mamage-input-composite', className)}>
-        {prefix ? <span className="mamage-input-prefix" aria-hidden="true">{prefix}</span> : null}
-        {inputNode}
-        {showClear && value ? (
-          <button
-            type="button"
-            className="mamage-input-clear"
-            aria-label="清空"
-            onClick={(e) => {
-              onChange?.('', e);
-              onClear?.(e);
-            }}
-          >
-            ×
-          </button>
-        ) : null}
-        {suffix ? <span className="mamage-input-suffix" aria-hidden="true">{suffix}</span> : null}
-      </span>
-    );
-  }
-
-  return (
-    inputNode
-  );
+  // Inline width and flex belong to the form's layout item.
+  return Object.keys(layoutStyle).length
+    ? <div className="mamage-kit-input-layout" style={layoutStyle}>{field}</div>
+    : field;
 }
 
-function TextArea({ className = '', onChange, value = '', rows = 3, ...rest }) {
+function TextArea({ className = '', onChange, value, defaultValue, rows = 3, ...rest }) {
   return (
     <textarea
       {...rest}
       rows={rows}
-      value={value ?? ''}
+      value={value === undefined ? undefined : value ?? ''}
+      defaultValue={value === undefined ? defaultValue : undefined}
       className={cx('mamage-input-textarea-wrapper mamage-textarea-wrapper', className)}
       onChange={(e) => onChange?.(e.target.value, e)}
     />
@@ -364,116 +377,6 @@ Select.Option = function Option({ children, value, ...rest }) {
   return <option {...rest} value={value}>{children}</option>;
 };
 
-function GlassSelect({ label, value, options = [], onChange, placeholder = '请选择', disabled = false,
-  upward = false, className = '' }) {
-  const [expanded, setExpanded] = React.useState(false);
-  const [menuMounted, setMenuMounted] = React.useState(false);
-  const [position, setPosition] = React.useState(null);
-  const triggerRef = React.useRef(null);
-  const menuRef = React.useRef(null);
-  const closeTimer = React.useRef(null);
-  const menuId = React.useId();
-  const selected = options.find((item) => String(item.value) === String(value));
-
-  const closeMenu = React.useCallback(() => {
-    setExpanded(false);
-    clearTimeout(closeTimer.current);
-    closeTimer.current = window.setTimeout(() => setMenuMounted(false), 160);
-  }, []);
-
-  const updatePosition = React.useCallback(() => {
-    if (!triggerRef.current) return false;
-    const rect = triggerRef.current.getBoundingClientRect();
-    if (rect.bottom < 0 || rect.top > window.innerHeight) return false;
-    const desiredHeight = Math.min(240, options.length * 39 + 16);
-    const below = window.innerHeight - rect.bottom - 12;
-    const above = rect.top - 12;
-    const placeAbove = upward ? above >= Math.min(desiredHeight, below) : below < desiredHeight && above > below;
-    const space = placeAbove ? above : below;
-    const width = Math.min(rect.width, window.innerWidth - 16);
-    const left = Math.max(8, Math.min(rect.left, window.innerWidth - width - 8));
-    const layer = triggerRef.current.closest('.mamage-modal-mask, .mamage-sidesheet-mask');
-    const layerZ = layer ? Number.parseInt(getComputedStyle(layer).zIndex, 10) : 1000;
-    setPosition({
-      left, width,
-      top: placeAbove ? undefined : rect.bottom + 6,
-      bottom: placeAbove ? window.innerHeight - rect.top + 6 : undefined,
-      maxHeight: Math.max(72, Math.min(240, space - 4)),
-      zIndex: (Number.isFinite(layerZ) ? layerZ : 1000) + 2,
-      '--mamage-menu-offset': placeAbove ? '6px' : '-6px',
-    });
-    return true;
-  }, [options.length, upward]);
-
-  const openMenu = () => {
-    if (disabled || !triggerRef.current) return;
-    clearTimeout(closeTimer.current);
-    if (!updatePosition()) return;
-    setMenuMounted(true);
-    setExpanded(true);
-  };
-
-  React.useEffect(() => {
-    if (!expanded) return undefined;
-    const onPointerDown = (event) => {
-      if (triggerRef.current?.contains(event.target) || menuRef.current?.contains(event.target)) return;
-      closeMenu();
-    };
-    const onKeyDown = (event) => {
-      if (event.key !== 'Escape') return;
-      event.preventDefault();
-      event.stopPropagation();
-      closeMenu();
-      triggerRef.current?.focus();
-    };
-    let frame = 0;
-    // Mobile focus can scroll the trigger immediately after it opens.
-    const onScroll = (event) => {
-      if (menuRef.current?.contains(event.target) || frame) return;
-      frame = requestAnimationFrame(() => { frame = 0; if (!updatePosition()) closeMenu(); });
-    };
-    document.addEventListener('pointerdown', onPointerDown);
-    document.addEventListener('keydown', onKeyDown, true);
-    window.addEventListener('scroll', onScroll, true);
-    window.addEventListener('resize', closeMenu);
-    return () => {
-      document.removeEventListener('pointerdown', onPointerDown);
-      document.removeEventListener('keydown', onKeyDown, true);
-      window.removeEventListener('scroll', onScroll, true);
-      window.removeEventListener('resize', closeMenu);
-      cancelAnimationFrame(frame);
-    };
-  }, [expanded, closeMenu, updatePosition]);
-
-  React.useEffect(() => () => clearTimeout(closeTimer.current), []);
-
-  return <div className={cx('mamage-glass-select', className)}>
-    {label ? <span className="mamage-field-label">{label}</span> : null}
-    <button ref={triggerRef} type="button" className="mamage-glass-select-trigger mamage-select-selection"
-      disabled={disabled} aria-label={label || placeholder} aria-haspopup="listbox" aria-controls={menuId}
-      aria-expanded={expanded} onClick={() => (expanded ? closeMenu() : openMenu())}
-      onKeyDown={(event) => {
-        if (['ArrowDown', 'ArrowUp'].includes(event.key)) {
-          event.preventDefault();
-          if (!expanded) openMenu();
-          requestAnimationFrame(() => menuRef.current?.querySelector('[role="option"]:not(:disabled)')?.focus());
-        }
-      }}>
-      <span title={selected?.label || placeholder}>{selected?.label || placeholder}</span>
-      <IconChevronRight />
-    </button>
-    {menuMounted && position && createPortal(<div ref={menuRef} id={menuId} role="listbox"
-      aria-label={label || placeholder} className={cx('mamage-glass-select-menu', 'mamage-popover-content', expanded ? 'is-open' : 'is-closing')}
-      style={position} onKeyDown={movePopupFocus}>
-      {options.map((item) => <button type="button" role="option" key={String(item.value)}
-        disabled={item.disabled} aria-selected={String(item.value) === String(value)}
-        onClick={() => { onChange?.(item.value, item); closeMenu(); triggerRef.current?.focus(); }}>
-        <span>{item.label}</span><span aria-hidden="true">{String(item.value) === String(value) ? '✓' : ''}</span>
-      </button>)}
-    </div>, document.body)}
-  </div>;
-}
-
 function SegmentedControl({ options = [], value, onChange, label, kind = 'choice', compact = false, disabled = false, className = '' }) {
   const selectedIndex = Math.max(0, options.findIndex((item) => item.value === value));
   const isTabs = kind === 'tabs';
@@ -491,13 +394,18 @@ function SegmentedControl({ options = [], value, onChange, label, kind = 'choice
     role={isTabs ? 'tablist' : 'group'} aria-label={label}
     style={{ '--mamage-segment-count': Math.max(1, options.length) }}
     onKeyDown={onKeyDown}>
+    <GlassLens disabled={disabled} value={value ?? null} />
     {options.map((item) => <button type="button" key={String(item.value)}
+      data-glass-segment=""
       role={isTabs ? 'tab' : undefined}
       disabled={disabled}
       aria-selected={isTabs ? item.value === value : undefined}
       aria-pressed={isTabs ? undefined : item.value === value}
       tabIndex={isTabs && item.value !== value ? -1 : 0}
-      onClick={() => onChange?.(item.value)}>{item.icon}{item.label}</button>)}
+      onClick={() => onChange?.(item.value)}>
+      {item.value === value && <span className="mamage-segment-highlight" aria-hidden="true" data-glass-highlight="" />}
+      {item.icon}{item.label}
+    </button>)}
   </div>;
 }
 
@@ -693,7 +601,8 @@ function Modal({
         aria-modal="true"
         aria-labelledby={title ? titleId : undefined}
       >
-        <div className="mamage-modal-content" data-glass="readable">
+        <div className="mamage-modal-content mamage-overlay-glass" data-glass="readable" data-glass-host="">
+          <OverlayGlass />
           <div className="mamage-modal-header">
             <div id={titleId} className="mamage-modal-title">{title}</div>
             {headerActions}

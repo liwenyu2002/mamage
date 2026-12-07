@@ -1,0 +1,56 @@
+.editor-range {
+  min-inline-size: 0;
+  margin: 0;
+  border: 0;
+  padding: 0;
+}
+.editor-range:disabled { opacity: .4; }
+.editor-range > [data-slot='field'] { max-width: none; gap: 3px; }
+.editor-range label, .editor-toggle label span { color: inherit; font: inherit; }
+.editor-range[data-hide-label] label {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+.editor-range[data-hide-label] > [data-slot='field'] > :first-child { height: 0; padding: 0; }
+.editor-range input.editor-range-native {
+  width: 100%;
+  height: 25px;
+  margin: 0;
+  padding: 0;
+  accent-color: currentColor;
+}
+.editor-toggle [role='switch']:not(input),
+.editor-toggle [role='checkbox']:not(input) {
+  padding: 0;
+  border: 0;
+  background: transparent;
+  box-shadow: none;
+}
+.editor-toggle-native { display: inline-flex; align-items: center; gap: 9px; }
+.editor-toggle-native[data-label-side='left'] { flex-direction: row-reverse; }
+.editor-toggle-native input { margin: 0; accent-color: currentColor; }
+@media (pointer: coarse) {
+  .editor-range [data-slot='slider-track'], .editor-range input.editor-range-native { min-height: 30px; }
+}
+.editor-toggle-native input[role='switch'] {
+  appearance: none;
+  position: relative;
+  flex: 0 0 42px;
+  height: 22px;
+  border-radius: 999px;
+  background: #86898e66;
+}
+.editor-toggle-native input[role='switch']::after {
+  content: '';
+  position: absolute;
+  inset: 3px auto 3px 3px;
+  width: 16px;
+  border-radius: 50%;
+  background: white;
+}
+.editor-toggle-native input[role='switch']:checked { background: #51555c; }
+.editor-toggle-native input[role='switch']:checked::after { transform: translateX(20px); }

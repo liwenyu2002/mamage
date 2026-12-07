@@ -47,12 +47,13 @@ export function developmentPolicy(env) {
   };
 }
 
-export default defineConfig(({ mode }) => {
+export default defineConfig(({ mode, isPreview }) => {
   const env = { ...loadEnv(mode, root, 'MAMAGE_'), ...process.env };
   const target = env.MAMAGE_BACKEND_URL || 'http://localhost:8001';
   return {
     root,
-    appType: 'custom',
+    appType: isPreview ? 'spa' : 'custom',
+    optimizeDeps: { entries: ['src/index.jsx'] },
     plugins: [developmentPolicy(env), react()],
     server: {
       host: env.WEBPACK_DEV_SERVER_HOST || '127.0.0.1',

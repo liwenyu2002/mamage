@@ -7,9 +7,9 @@ import useUploadStaging, { acceptedUploadFiles, groupStagedFiles, stagedFilesByS
 import React from 'react';
 import useMaxWidth from './useMaxWidth';
 import { Button, DateTimePicker, Input, SegmentedControl, Toast } from './ui';
-import { IconClose, IconPlus, IconTimelineFlow, IconDownload, IconSimilarStack } from './ui/icons';
-import AlbumDetailsFields from './AlbumDetailsFields';
-import AlbumFormModal from './AlbumFormModal';
+import { IconClose, IconPlus, IconTimelineFlow, IconDownload } from './ui/icons';
+import AlbumDetailsFields, { AlbumTitleInput } from './AlbumDetailsFields';
+import AlbumFormModal, { AlbumMediaPicker } from './AlbumFormModal';
 import UploadProgressSummary, { UploadReviewNotice } from './UploadProgressSummary';
 import { sectionTimeToInputValue, inputValueToSectionTime } from './utils/sectionTime';
 import './CreateAlbumModal.css';
@@ -292,7 +292,7 @@ export default function CreateAlbumModal({ visible, onClose, onCreated, createPr
           value={isFolder ? 'folder' : 'album'} onChange={setCreationType} disabled={submitting} />}
         <div className={compact ? 'cam-folder-fields album-title-field' : 'cam-folder-fields'} hidden={!isFolder}>
           <label className="album-field-label" htmlFor="cam-folder-name">文件夹名称 <span className="album-field-required">*</span></label>
-          <Input className={compact ? 'album-title-input' : undefined} id="cam-folder-name" value={folderName}
+          <AlbumTitleInput id="cam-folder-name" value={folderName}
             onChange={setFolderName} placeholder="文件夹名称" maxLength={80} autoComplete="off" />
         </div>
         <div className="cam-album-fields" hidden={isFolder}>
@@ -435,7 +435,7 @@ export default function CreateAlbumModal({ visible, onClose, onCreated, createPr
                       onRemove={key => { remove(key); setUploadProgress(null); }} onAssign={assign} onPreviewError={previewFailed} />)}
                   </div>
                 ) : (
-                  compact || isMobileLayout ? <button type="button" className="cam-media-add" disabled={submitting} onClick={() => openFilePicker(group.key)}><IconSimilarStack /><span>添加照片或视频</span><IconPlus /></button> : <div className="cam-upload-group-empty">未选择照片或视频</div>
+                  compact || isMobileLayout ? <AlbumMediaPicker className="cam-media-add" disabled={submitting} onClick={() => openFilePicker(group.key)}>添加照片或视频</AlbumMediaPicker> : <div className="cam-upload-group-empty">未选择照片或视频</div>
                 )}
               </section>
             ))}

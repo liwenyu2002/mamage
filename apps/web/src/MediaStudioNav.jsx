@@ -1,115 +1,63 @@
-import PopupMenu from './ui/PopupMenu';
 import React from 'react';
-import { createPortal } from 'react-dom';
-import { Check, ChevronDown, Clapperboard, FileText } from 'lucide-react';
+import { ChevronDown, Clapperboard, FileText } from 'lucide-react';
+import { GlassDropdownMenu, GlassDropdownMenuContent, GlassDropdownMenuTrigger } from './components/liquid-glass/glass-dropdown-menu';
+import {
+  GlassMenuGroup,
+  GlassMenuLabel,
+  GlassMenuRadioGroup,
+  GlassMenuRadioItem,
+  GlassMenuSeparator,
+} from './components/liquid-glass/glass-menu';
 import './MediaStudioNav.css';
 
-function menuPosition(trigger) {
-  const rect = trigger?.getBoundingClientRect();
-  if (!rect || rect.bottom < 0 || rect.top > window.innerHeight) return null;
-  const width = Math.min(222, window.innerWidth - 16);
-  const below = window.innerHeight - rect.bottom - 14;
-  const above = rect.top - 14;
-  const flip = below < 285 && above > below;
-  return {
-    width,
-    left: Math.max(8, Math.min(rect.left, window.innerWidth - width - 8)),
-    top: flip ? undefined : rect.bottom + 6,
-    bottom: flip ? window.innerHeight - rect.top + 6 : undefined,
-    maxHeight: Math.max(0, flip ? above : below),
-  };
-}
-
 export default function MediaStudioNav({ platforms, active, onSelect, onPreload }) {
-  const [position, setPosition] = React.useState(null);
-  const button = React.useRef(null);
-  const menu = React.useRef(null);
-  const initialFocus = React.useRef('current');
-  const menuId = React.useId();
-  const labelId = React.useId();
-  const open = Boolean(position);
-  const options = () => [...(menu.current?.querySelectorAll('[role="menuitemradio"]') || [])];
-
-  const close = React.useCallback((restoreFocus = false) => {
-    setPosition(null);
-    if (restoreFocus) button.current?.focus({ preventScroll: true });
-  }, []);
-
-  const show = (focus = 'current') => {
-    initialFocus.current = focus;
-    setPosition(menuPosition(button.current));
-  };
-
-  React.useLayoutEffect(() => {
-    if (!open) return;
-    const items = options();
-    const selected = items.find(item => item.getAttribute('aria-checked') === 'true');
-    const target = initialFocus.current === 'first' ? items[0]
-      : initialFocus.current === 'last' ? items.at(-1) : selected || items[0];
-    target?.focus({ preventScroll: true });
-  }, [open]);
-
-  React.useEffect(() => {
-    if (!open) return undefined;
-    const outside = (event) => {
-      if (!button.current?.contains(event.target) && !menu.current?.contains(event.target)) close();
-    };
-    let frame = 0;
-    const reposition = (event) => {
-      if (frame || (event.target instanceof Node && menu.current?.contains(event.target))) return;
-      frame = requestAnimationFrame(() => {
-        frame = 0;
-        setPosition(menuPosition(button.current));
-      });
-    };
-    document.addEventListener('pointerdown', outside);
-    window.addEventListener('scroll', reposition, true);
-    window.addEventListener('resize', reposition);
-    return () => {
-      document.removeEventListener('pointerdown', outside);
-      window.removeEventListener('scroll', reposition, true);
-      window.removeEventListener('resize', reposition);
-      cancelAnimationFrame(frame);
-    };
-  }, [open, close]);
-
-  React.useEffect(() => { close(); }, [active.key, close]);
+  const menuLabelId = React.useId();
+  const ActiveIcon = active.editor === 'video' ? Clapperboard : FileText;
 
   const option = (platform) => {
     const Icon = platform.editor === 'video' ? Clapperboard : FileText;
-    return <button type="button" role="menuitemradio" key={platform.key} tabIndex={-1}
-      aria-checked={platform.key === active.key} className="media-studio-option"
-      onPointerEnter={() => onPreload?.(platform)} onFocus={() => onPreload?.(platform)}
-      onClick={() => { close(true); onSelect(platform); }}>
-      <Icon aria-hidden="true" />
-      <span>{platform.label}</span>
-      <Check className="media-studio-option-check" aria-hidden="true" />
-    </button>;
+    return (
+      <GlassMenuRadioItem key={platform.key} label={platform.label} value={platform.key} closeOnSelect
+        onPointerEnter={() => onPreload?.(platform)} onFocus={() => onPreload?.(platform)}
+        render={({ onClick, ...props }) => (
+          <a {...props} href={platform.path} aria-current={platform.key === active.key ? 'page' : undefined}
+            onClick={event => {
+              if (event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+              onClick?.(event);
+              event.preventDefault();
+              onSelect(platform);
+            }} />
+        )}>
+        <Icon aria-hidden="true" />
+        {platform.label}
+      </GlassMenuRadioItem>
+    );
   };
-  const Icon = active.editor === 'video' ? Clapperboard : FileText;
-  return <nav className="media-studio-nav" aria-label="媒体平台">
-    <div className="media-studio-nav-title">全媒体编辑台</div>
-    <button ref={button} type="button" className="media-studio-trigger"
-      aria-label={`切换编辑类型，当前${active.label}`} aria-haspopup="menu" aria-controls={menuId} aria-expanded={open}
-      onClick={() => { if (open) close(true); else show(); }}
-      onKeyDown={(event) => {
-        if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp') return;
-        event.preventDefault();
-        show(event.key === 'ArrowDown' ? 'first' : 'last');
-      }}>
-      <Icon aria-hidden="true" />
-      <span>{active.label}</span>
-      <ChevronDown className="media-studio-trigger-caret" aria-hidden="true" />
-    </button>
-    {open && createPortal(<PopupMenu ref={menu} id={menuId} className="media-studio-menu"
-      aria-label="切换编辑类型" style={position} onEscape={() => close(true)} onTab={() => close(true)}>
-      <div role="group" aria-labelledby={labelId}>
-        <div id={labelId} className="media-studio-menu-label">文本内容</div>
-        {platforms.filter(item => item.editor !== 'video').map(option)}
-      </div>
-      <div className="media-studio-menu-video" role="group" aria-label="视频">
-        {platforms.filter(item => item.editor === 'video').map(option)}
-      </div>
-    </PopupMenu>, document.body)}
-  </nav>;
+
+  return (
+    <nav className="media-studio-nav" aria-label="媒体平台" data-glass-theme="dark">
+      <div className="media-studio-nav-title">全媒体编辑台</div>
+      <GlassDropdownMenu over="edge" from="anchor" tempo="quick">
+        <GlassDropdownMenuTrigger className="media-studio-trigger" data-glass-fill=""
+          aria-label={`切换编辑类型，当前${active.label}`}>
+          <ActiveIcon aria-hidden="true" />
+          {active.label}
+          <ChevronDown aria-hidden="true" />
+        </GlassDropdownMenuTrigger>
+        <GlassDropdownMenuContent align="start" className="media-studio-menu mamage-scrollable-glass-menu" aria-labelledby={menuLabelId}>
+          <span id={menuLabelId} hidden>切换编辑类型</span>
+          <GlassMenuRadioGroup name="media-platform" value={active.key}>
+            <GlassMenuGroup>
+              <GlassMenuLabel>文本内容</GlassMenuLabel>
+              {platforms.filter(platform => platform.editor !== 'video').map(option)}
+            </GlassMenuGroup>
+            <GlassMenuSeparator />
+            <GlassMenuGroup aria-label="视频">
+              {platforms.filter(platform => platform.editor === 'video').map(option)}
+            </GlassMenuGroup>
+          </GlassMenuRadioGroup>
+        </GlassDropdownMenuContent>
+      </GlassDropdownMenu>
+    </nav>
+  );
 }

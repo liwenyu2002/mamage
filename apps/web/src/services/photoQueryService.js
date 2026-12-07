@@ -23,6 +23,15 @@ export function normalizeSearchPhoto(photo) {
 
 export { mergePhotoPage as mergePhotoSearchPage } from '../utils/photoMedia';
 
+export async function fetchSceneryPhotos({ before, unitId, signal }) {
+  const result = await request('/api/photos/scenery', {
+    method: 'GET', data: before ? { before } : undefined,
+    headers: { 'x-mamage-unit-id': unitId ? String(unitId) : 'legacy' },
+    signal,
+  });
+  return { list: (result.list || []).map(normalizeSearchPhoto), nextCursor: result.nextCursor ?? null };
+}
+
 function fetchLatestByType(type, limit = 10) {
   const data = { limit };
   if (type) data.type = type;

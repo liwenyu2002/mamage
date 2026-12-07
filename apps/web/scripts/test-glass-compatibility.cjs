@@ -22,10 +22,12 @@ test('site appearance migrates the existing preference and applies before mount'
   applyGlassAppearance(readGlassAppearance(target), target);
   assert.equal(target.document.documentElement.dataset.glassTheme, 'dark');
   assert.equal(target.document.documentElement.dataset.glassFallback, 'true');
-  assert.equal(styles['--glass-blur'], '25px');
+  assert.equal(styles['--glass-blur'], '28px');
   applyGlassAppearance({ dark: false }, target);
   assert.equal(target.document.documentElement.dataset.glassTheme, 'light');
   assert.deepEqual(normalizeGlassAppearance({ dark: 'true', blur: 500 }), { dark: false, blur: 28 });
+  assert.deepEqual([9, 14, 15, 20, 24, 25, 28].map(blur => normalizeGlassAppearance({ blur }).blur),
+    [9, 9, 20, 20, 20, 28, 28]);
 });
 
 test('appearance switches and notifies even when local storage is unavailable', () => {
@@ -33,11 +35,11 @@ test('appearance switches and notifies even when local storage is unavailable', 
   const target = { document: { documentElement: { dataset: {}, style: { setProperty() {} } } },
     get localStorage() { throw new Error('Storage unavailable'); }, dispatchEvent: value => { event = value; } };
   assert.deepEqual(readGlassAppearance(target), { dark: false, blur: 20 });
-  assert.deepEqual(saveGlassAppearance({ dark: true, blur: 15 }, target), { dark: true, blur: 15 });
+  assert.deepEqual(saveGlassAppearance({ dark: true, blur: 9 }, target), { dark: true, blur: 9 });
   assert.equal(target.document.documentElement.dataset.glassTheme, 'dark');
-  assert.deepEqual(event.detail, { dark: true, blur: 15 });
+  assert.deepEqual(event.detail, { dark: true, blur: 9 });
   // A newly mounted viewer must keep the in-memory theme when storage is blocked.
-  assert.deepEqual(readGlassAppearance(target), { dark: true, blur: 15 });
+  assert.deepEqual(readGlassAppearance(target), { dark: true, blur: 9 });
 });
 
 test('mobile DingTalk uses a readable material even when blur syntax is supported', () => {

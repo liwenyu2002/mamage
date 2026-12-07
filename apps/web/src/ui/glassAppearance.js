@@ -1,11 +1,20 @@
 // Keep the existing preference key so previously chosen appearances migrate.
 export const GLASS_APPEARANCE_KEY = 'mamage-viewer-appearance';
 export const GLASS_APPEARANCE_EVENT = 'mamage-appearance-change';
+export const GLASS_BLUR_LEVELS = [
+  { value: 9, label: '低' },
+  { value: 20, label: '中' },
+  { value: 28, label: '高' },
+];
+const [lowBlur, mediumBlur, highBlur] = GLASS_BLUR_LEVELS.map(level => level.value);
+export const DEFAULT_GLASS_BLUR = mediumBlur;
 const appliedAppearances = new WeakMap();
 
 export function normalizeGlassAppearance(value) {
-  return { dark: value?.dark === true,
-    blur: Number.isFinite(value?.blur) ? Math.max(9, Math.min(28, value.blur)) : 20 };
+  const previousBlur = Number.isFinite(value?.blur) ? value.blur : DEFAULT_GLASS_BLUR;
+  const blur = previousBlur < (lowBlur + mediumBlur) / 2 ? lowBlur
+    : previousBlur > (mediumBlur + highBlur) / 2 ? highBlur : mediumBlur;
+  return { dark: value?.dark === true, blur };
 }
 
 export function readGlassAppearance(target = window) {
@@ -15,7 +24,9 @@ export function readGlassAppearance(target = window) {
 
 export function applyGlassAppearance(appearance, target = window) {
   const next = normalizeGlassAppearance(appearance);
-  target.document.documentElement.dataset.glassTheme = next.dark ? 'dark' : 'light';
+  const theme = next.dark ? 'dark' : 'light';
+  target.document.documentElement.dataset.glassTheme = theme;
+  target.document.documentElement.dataset.theme = theme;
   target.document.documentElement.style.setProperty('--glass-blur', `${next.blur}px`);
   appliedAppearances.set(target, next);
   return next;

@@ -1,0 +1,23 @@
+[data-mamage-kit-button]:is(.mamage-button-primary, .mamage-button-danger, .mamage-button-borderless) {
+  background-color: var(--button-fill);
+  color: var(--button-ink, inherit);
+}
+
+[data-mamage-kit-button]:is(.mamage-button-primary, .mamage-button-danger, .mamage-button-borderless):where(:hover:not(:disabled):not([aria-disabled="true"])) {
+  background-color: var(--button-hover, var(--glass-control-hover));
+}
+
+.mamage-kit-input-layout {
+  display: inline-flex;
+  width: 100%;
+  min-width: 0;
+}
+
+.mamage-kit-input:has(> input:focus-visible) {
+  outline: 2px solid var(--glass-focus, currentColor);
+  outline-offset: 2px;
+}
+
+.mamage-kit-input.album-title-input {
+  padding-inline: 0 !important;
+}

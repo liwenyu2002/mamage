@@ -36,12 +36,14 @@
 .tone-comparison-handle:focus-visible { outline: 2px solid #fff; outline-offset: 3px; }
 .tone-group { margin: 0; padding: 12px 0 16px; border: none; border-top: 1px solid #80808026; min-width: 0; }
 .tone-group legend { padding: 0 7px 0 0; font-size: 12px; font-weight: 600; }
-.tone-control { display: grid; grid-template-columns: minmax(0, 1fr) 62px; row-gap: 2px; margin-bottom: 9px; align-items: center; }
+.tone-control { position: relative; display: grid; grid-template-columns: minmax(0, 1fr) 62px; grid-template-rows: 26px auto; row-gap: 2px; margin-bottom: 9px; align-items: center; }
 .tone-control:last-child { margin-bottom: 0; }
-.tone-control label { font-size: 12px; }
-.tone-control .tone-number { width: 62px; height: 26px; padding: 1px 3px; text-align: right; font: inherit; font-variant-numeric: tabular-nums; background: transparent; color: inherit; border: 1px solid transparent; border-radius: 4px; box-shadow: none; }
+.tone-control .editor-range { grid-area: 2 / 1 / auto / -1; }
+.tone-control label { position: absolute; top: 0; left: 0; display: flex; align-items: center; height: 26px; font-size: 12px; }
+.tone-control .editor-range > [data-slot='field'] > :first-child { height: 0; padding: 0; }
+.tone-control .editor-range > [data-slot='field'] { gap: 0; }
+.tone-control .tone-number { grid-area: 1 / 2; width: 62px; height: 26px; padding: 1px 3px; text-align: right; font: inherit; font-variant-numeric: tabular-nums; background: transparent; color: inherit; border: 1px solid transparent; border-radius: 4px; box-shadow: none; }
 .tone-number:hover, .tone-number:focus { border-color: #80808050; }
-.tone-control input[type='range'] { grid-column: 1 / -1; width: 100%; min-width: 0; height: 22px; margin: 0; padding: 0; background: transparent; accent-color: var(--viewer-ink); cursor: ew-resize; box-shadow: none; }
 .tone-editor-footer { flex: 0 0 auto; display: flex; gap: 8px; padding: 12px 18px; border-top: 1px solid #80808026; }
 .tone-editor-footer button { min-height: 34px; padding: 6px 10px; background: transparent; border: 1px solid #80808030; border-radius: 6px; font-size: 12px; white-space: nowrap; }
 .tone-editor-footer .tone-save { margin-left: auto; background: var(--viewer-ink); color: var(--viewer-bg, #fff); min-width: 64px; }
@@ -71,7 +73,6 @@
 .tone-source-loading { padding: 20px; font-size: 13px; color: var(--viewer-muted); }
 .viewer-overlay--workspace .has-tone-side-compare .viewer-face-image-surface { width: 100%; }
 @media (pointer: coarse) {
-  .tone-control input[type='range'] { height: 30px; }
   .tone-editor .tone-icon { width: 36px; height: 36px; flex-basis: 36px; }
 }
 @media (max-width: 900px) {
@@ -91,5 +92,7 @@
   .tone-editor-footer { padding: 6px 12px; }
 }
 @media (max-width: 900px) and (min-height: 501px) {
-  .viewer-overlay--workspace .viewer-wrap.has-details.has-tone-editor { grid-template-rows: auto minmax(0, 1fr) max(344px, 40%) auto auto; }
+  .viewer-overlay--workspace .viewer-wrap.has-details.has-tone-editor {
+    grid-template-rows: auto minmax(0, 1fr) minmax(0, max(344px, 40%)) auto auto;
+  }
 }

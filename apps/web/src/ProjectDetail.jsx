@@ -33,6 +33,7 @@ import { Button, Tag, Spin, Empty, Modal, Input, Toast, HexLoader, Typography } 
 import AlbumDetailsFields from './AlbumDetailsFields';
 import AlbumFormModal from './AlbumFormModal';
 import AlbumActionBar from './AlbumActionBar';
+import AlbumFunctionsPopover from './AlbumFunctionsPopover';
 import AlbumSelectionBar from './AlbumSelectionBar';
 import AlbumRecommendationReview from './AlbumRecommendationReview';
 import { albumRecommendationScope, isAlbumReviewImage } from './utils/albumRecommendationReview';
@@ -97,9 +98,8 @@ import FacePersonMerge, { FaceLabelChoice } from './FacePersonMerge';
 import UploadProgressSummary, { UploadReviewNotice } from './UploadProgressSummary';
 import ExternalImportModal from './ExternalImportModal';
 import ExternalImportStatus from './ExternalImportStatus';
-import IfCan from './permissions/IfCan';
 import PermButton from './permissions/PermButton';
-import { canAny, getPermissions } from './permissions/permissionStore';
+import { canAll, canAny, getPermissions } from './permissions/permissionStore';
 import {
   DEFAULT_PHOTO_ADJUSTMENTS,
   buildPhotoAdjustments,
@@ -541,6 +541,7 @@ function ProjectDetailInner({
   // selection / delete
   const [deleteMode, setDeleteMode] = React.useState(false);
   const [recommendationReview, setRecommendationReview] = React.useState(false);
+  const selectingGallery = deleteMode && !recommendationReview;
   const [reviewRenderLimit, setReviewRenderLimit] = React.useState(GALLERY_INITIAL_RENDER_LIMIT);
   const { selectedMap, selectedIndexes, clearSelection, replaceSelection, toggleSelection } = useAlbumSelection(photoMetas, getPhotoRecordId);
   const selectedCount = selectedIndexes.length;
@@ -757,6 +758,7 @@ function ProjectDetailInner({
   const albumFunctionsRef = React.useRef(null);
   const focusAfterReview = useFocusAfterRender();
   const actionSheetRef = React.useRef(null);
+  const actionSheetLayerRef = React.useRef(null);
   const [mediaFilter, setMediaFilter] = useNavigationState('albumMediaFilter', 'all');
   const [onlyOwnUploads, setOnlyOwnUploads] = useNavigationState('albumOwnUploads', false);
   const filterUserRef = React.useRef(currentUser?.id);
@@ -771,8 +773,24 @@ function ProjectDetailInner({
   }, [projectId]);
 
   React.useLayoutEffect(() => {
-    if (actionSheetOpen) actionSheetRef.current?.querySelector('.detail-sheet-close')?.focus();
-  }, [actionSheetOpen]);
+    if (!actionSheetOpen || !selectingGallery) return undefined;
+    const layer = actionSheetLayerRef.current;
+    const dock = albumFunctionsRef.current?.closest('nav');
+    const updateDockInset = () => {
+      if (dock) layer?.style.setProperty('--detail-actions-dock-inset',
+        `${Math.max(0, window.innerHeight - dock.getBoundingClientRect().top)}px`);
+    };
+    updateDockInset();
+    actionSheetRef.current?.querySelector('.detail-sheet-close')?.focus({ preventScroll: true });
+    const observer = dock && typeof ResizeObserver !== 'undefined' ? new ResizeObserver(updateDockInset) : null;
+    observer?.observe(dock);
+    window.addEventListener('resize', updateDockInset);
+    return () => {
+      observer?.disconnect();
+      window.removeEventListener('resize', updateDockInset);
+      layer?.style.removeProperty('--detail-actions-dock-inset');
+    };
+  }, [actionSheetOpen, selectingGallery]);
 
   const closeActionSheet = () => {
     setActionSheetOpen(false);
@@ -1769,6 +1787,7 @@ function ProjectDetailInner({
   }, [onlyOwnUploads, selectedIndexes, replaceSelection, photoMetas, currentUser?.id, setOnlyOwnUploads]);
 
   const toggleDeleteMode = React.useCallback(() => {
+    setActionSheetOpen(false);
     setDeleteMode(!deleteMode);
     if (deleteMode) clearSelection();
   }, [deleteMode, clearSelection]);
@@ -3656,7 +3675,6 @@ function ProjectDetailInner({
   const viewerCredit = [photographerCredit(currentViewerMeta), getPhotoTimelineSectionLabel(currentViewerMeta, uploadTimelineSections)]
     .filter(Boolean).join(' · ');
   const galleryCaptionId = React.useId();
-  const selectingGallery = deleteMode && !recommendationReview;
   const renderPhotoItem = React.useCallback((src, overallIndex) => {
     const readyKey = `${overallIndex}|${src}`;
     const isReady = Object.hasOwn(loadedRatios, readyKey);
@@ -3790,6 +3808,52 @@ function ProjectDetailInner({
 
   }, [galleryCaptionId, title, handlePhotoDragStart, handlePhotoDragEnd, handleGalleryImageLoad, selectingGallery, photoMetas, images, photoInfo, showGalleryAiLabels, selectedMap, toggleSelect, photographerCredit, openViewerAt, loadedRatios, ratioFor, galleryMode, searchKeywordTrimmed, highlightedPhotoId, getPhotoSemanticState, getAdjustmentForPhoto, uploadTimelineSections, recommendationReview, canSelectRecommendations, reviewSelectedMap, toggleReviewSelection]);
 
+  const canManageAlbumActions = canUpdateProject && canAll('projects.update');
+  const closeAndRunAlbumAction = action => () => {
+    setActionSheetOpen(false);
+    action();
+  };
+  const albumActions = [
+    onShareAlbum && shareUnitId && Number(resolvedProject?.unitId) === Number(shareUnitId) && {
+      key: 'share', label: '分享相册', ariaLabel: '分享当前相册', icon: <IconShare />, note: '部门或公开链接',
+      onClick: closeAndRunAlbumAction(() => onShareAlbum({ id: Number(projectId), title, unitId: Number(shareUnitId) })),
+    },
+    canUploadPhotos && {
+      key: 'import', label: '链接转存', ariaLabel: '从外部链接转存照片', icon: <IconDownload />, note: '从外部相册导入',
+      onClick: closeAndRunAlbumAction(() => setExternalImportVisible(true)),
+    },
+    { key: 'layout', label: galleryMode === 'grid' ? '瀑布流' : '网格', ariaLabel: '切换照片布局',
+      icon: galleryMode === 'grid' ? <IconMasonryView /> : <IconGridView />, note: '切换排列',
+      onClick: closeAndRunAlbumAction(() => handleGalleryModeChange(galleryMode === 'grid' ? 'masonry' : 'grid')) },
+    { key: 'recommendations', label: 'AI 推荐照片', ariaLabel: '查看 AI 推荐照片', icon: <IconSparkleAI />,
+      note: reviewLoading ? '正在加载' : `当前范围 ${recommendationIndexes.length} 张`, onClick: startRecommendationReview },
+    { key: 'similar', label: '相似照片', ariaLabel: '查看相似照片', icon: <IconSimilarStack />, note: '成组查看',
+      onClick: closeAndRunAlbumAction(openSimilarityModal) },
+    { key: 'find-me', label: '拍照找我', icon: <IconFaceScan />, note: '自拍一张，找出有你的照片',
+      onClick: closeAndRunAlbumAction(() => setFindMeOpen(true)) },
+    { key: 'search', label: '搜索', ariaLabel: '搜索照片', icon: <IconSearch />, pressed: detailSearchVisible,
+      note: searchKeywordTrimmed ? `${images.length} 张结果` : '照片/标签/人',
+      onClick: closeAndRunAlbumAction(() => onFocusHeaderSearch ? onFocusHeaderSearch() : setSearchOpen(true)) },
+    canManageAlbumActions && {
+      key: 'edit', label: '修改信息', ariaLabel: '修改相册信息', icon: <IconInfoEdit />, note: '标题/日期/标签',
+      onClick: closeAndRunAlbumAction(openEdit),
+    },
+    canManageAlbumActions && {
+      key: 'timeline', label: '编辑时间线', ariaLabel: '编辑时间线环节', icon: <IconTimelineFlow />, note: '环节增删/排序/命名',
+      onClick: closeAndRunAlbumAction(() => setTimelineEditVisible(true)),
+    },
+  ].filter(Boolean);
+  const renderAlbumFunctions = anchor => <AlbumFunctionsPopover anchor={anchor} count={compactCountText}
+    mediaFilter={mediaFilter} mediaOptions={mediaFilterOptions}
+    onMediaChange={key => { setMediaFilter(key); closeActionSheet(); }}
+    ownerFilter={currentUser?.id && !readOnly ? {
+      checked: onlyOwnUploads, count: ownUploadCount,
+      onChange: () => { toggleOwnUploadFilter(); closeActionSheet(); },
+    } : null}
+    aiMarkings={{ checked: showAILabels, onChange: event => { setShowAILabels(event.target.checked); closeActionSheet(); } }}
+    actions={albumActions} description={description} tags={tags} onClose={closeActionSheet}
+    dates={[startText && `开始 ${startText}`, createdText && `创建 ${createdText}`, !startText && !createdText && date].filter(Boolean)} />;
+
   return (
     <div className="detail-page">
       {canUploadPhotos ?
@@ -3861,7 +3925,11 @@ function ProjectDetailInner({
         assigningSection={assigningSection} onDelete={canDeletePhotos ? confirmDelete : null}
         deleteDisabled={deletingPhotos || !canDeleteSelection} functionsRef={albumFunctionsRef}
         onFunctions={() => setActionSheetOpen(true)} />}
-      onFunctions={() => setActionSheetOpen(true)} functionsOpen={actionSheetOpen} functionsRef={albumFunctionsRef}
+      functionsOpen={actionSheetOpen} functionsRef={albumFunctionsRef} renderFunctions={renderAlbumFunctions}
+      onFunctionsOpenChange={(open, details) => {
+        if (!open && details.event && isComposingKey(details.event)) details.cancel();
+        else setActionSheetOpen(open);
+      }}
       dragActive={!isMobile && dragActive} hovered={uploadHover} primaryDisabled={!canUploadPhotos}
       primaryLabel={!canUploadPhotos ? '上传不可用' : stagingFiles?.length ? `${stagingFiles.length} 个待上传` : '上传照片或视频'}
       primaryHint={!isMobile && dragActive ? '松开上传' : '上传'} primaryProps={canUploadPhotos ? {
@@ -3894,239 +3962,20 @@ function ProjectDetailInner({
 
       <AlbumPhotoTransferReceipt receipt={albumTransferReceipt} placement="album" onDismiss={event => {
         if (event.detail === 0) {
-          document.querySelector('.album-batch-primary:enabled, .detail-bottom-nav-item--select')?.focus({ preventScroll: true });
+          document.querySelector('.album-batch-primary:enabled, .album-action-bar__select')?.focus({ preventScroll: true });
         }
         setAlbumTransferReceipt(null);
       }} />
 
-      {actionSheetOpen ?
-      <button
-        type="button"
-        className="detail-actions-backdrop"
-        onClick={closeActionSheet}
-        tabIndex={-1}
-        aria-label="关闭相册操作" /> :
-
-      null}
-
-      <div ref={actionSheetRef} className={`detail-actions-sheet${actionSheetOpen ? ' is-open' : ''}`}
-        role="dialog" aria-label="相册操作" aria-modal="true" aria-hidden={!actionSheetOpen} inert={!actionSheetOpen ? '' : undefined}
-        onKeyDown={handleActionSheetKey}>
-        <div className="detail-actions-grip" />
-        <div className="detail-actions-head">
-          <div>
-            <div className="detail-actions-title">相册操作</div>
-            <div className="detail-actions-subtitle">{compactCountText}</div>
-          </div>
-          <Button
-            className="detail-sheet-close"
-            icon={<IconClose />}
-            theme="borderless"
-            onClick={closeActionSheet}
-            aria-label="关闭" />
-          
+      {selectingGallery && createPortal(<div ref={actionSheetLayerRef}>
+        {actionSheetOpen && <button type="button" className="detail-actions-backdrop" onClick={closeActionSheet}
+          tabIndex={-1} aria-label="关闭相册操作" />}
+        <div ref={actionSheetRef} className={`detail-actions-sheet${actionSheetOpen ? ' is-open' : ''}`}
+          role="dialog" aria-label="相册操作" aria-modal="true" aria-hidden={!actionSheetOpen} inert={!actionSheetOpen}
+          onKeyDown={handleActionSheetKey}>
+          {renderAlbumFunctions()}
         </div>
-
-        <div className={`detail-media-filter${currentUser?.id && !readOnly ? ' has-owner-filter' : ''}`} role="group" aria-label="媒体类型筛选">
-          {mediaFilterOptions.map((option) =>
-          <button
-            key={option.key}
-            type="button"
-            className={`detail-media-filter-btn${mediaFilter === option.key ? ' is-active' : ''}`}
-            onClick={() => {
-              setMediaFilter(option.key);
-              setActionSheetOpen(false);
-            }}
-            aria-pressed={mediaFilter === option.key}>
-            
-              <span>{option.label}</span>
-              <strong>{option.count}</strong>
-            </button>
-          )}
-          {currentUser?.id && !readOnly ?
-          <label className="detail-media-owner-filter">
-              <span>只看我上传的</span>
-              <strong>{ownUploadCount}</strong>
-              <input type="checkbox" checked={onlyOwnUploads} onChange={toggleOwnUploadFilter} aria-label="只看我上传的" />
-              <span className="detail-media-owner-switch" aria-hidden="true" />
-            </label> :
-          null}
-        </div>
-
-        <div className="detail-actions-grid">
-          {onShareAlbum && shareUnitId && Number(resolvedProject?.unitId) === Number(shareUnitId) ?
-          <Button
-            className="detail-action-tile"
-            theme="borderless"
-            onClick={() => {
-              setActionSheetOpen(false);
-              onShareAlbum({ id: Number(projectId), title, unitId: Number(shareUnitId) });
-            }}
-            aria-label="分享当前相册">
-            
-              <span className="detail-action-icon is-accent-teal" aria-hidden="true"><IconShare /></span>
-              <span className="detail-action-copy">
-                <span className="detail-action-title">分享相册</span>
-                <span className="detail-action-desc">部门或公开链接</span>
-              </span>
-            </Button> :
-          null}
-          {canUploadPhotos ?
-          <Button
-            className="detail-action-tile"
-            theme="borderless"
-            onClick={() => {
-              setActionSheetOpen(false);
-              setExternalImportVisible(true);
-            }}
-            aria-label="从外部链接转存照片">
-            
-              <span className="detail-action-icon is-accent-teal" aria-hidden="true"><IconDownload /></span>
-              <span className="detail-action-copy">
-                <span className="detail-action-title">链接转存</span>
-                <span className="detail-action-desc">从外部相册导入</span>
-              </span>
-            </Button> :
-          null}
-          <Button
-            className="detail-action-tile"
-            theme="borderless"
-            onClick={() => {
-              handleGalleryModeChange(galleryMode === 'grid' ? 'masonry' : 'grid');
-              setActionSheetOpen(false);
-            }}
-            aria-label="切换照片布局">
-            
-            <span className="detail-action-icon is-accent-slate" aria-hidden="true">{galleryMode === 'grid' ? <IconMasonryView /> : <IconGridView />}</span>
-            <span className="detail-action-copy">
-              <span className="detail-action-title">{galleryMode === 'grid' ? '瀑布流' : '网格'}</span>
-              <span className="detail-action-desc">切换排列</span>
-            </span>
-          </Button>
-
-          <Button className="detail-action-tile" theme="borderless" onClick={startRecommendationReview} aria-label="查看 AI 推荐照片">
-            <span className="detail-action-icon is-accent-violet" aria-hidden="true"><IconSparkleAI /></span>
-            <span className="detail-action-copy">
-              <span className="detail-action-title">AI 推荐照片</span>
-              <span className="detail-action-desc">{reviewLoading ? '正在加载' : `当前范围 ${recommendationIndexes.length} 张`}</span>
-            </span>
-          </Button>
-
-          <Button
-            className="detail-action-tile"
-            theme="borderless"
-            onClick={() => {
-              setActionSheetOpen(false);
-              openSimilarityModal();
-            }}
-            aria-label="查看相似照片">
-            
-            <span className="detail-action-icon is-accent-teal" aria-hidden="true"><IconSimilarStack /></span>
-            <span className="detail-action-copy">
-              <span className="detail-action-title">相似照片</span>
-              <span className="detail-action-desc">成组查看</span>
-            </span>
-          </Button>
-
-          <Button
-            className="detail-action-tile"
-            theme="borderless"
-            onClick={() => {
-              setActionSheetOpen(false);
-              setFindMeOpen(true);
-            }}
-            aria-label="拍照找我">
-            
-            <span className="detail-action-icon is-accent-violet" aria-hidden="true"><IconFaceScan /></span>
-            <span className="detail-action-copy">
-              <span className="detail-action-title">拍照找我</span>
-              <span className="detail-action-desc">自拍一张，找出有你的照片</span>
-            </span>
-          </Button>
-
-          <Button
-            className={`detail-action-tile${detailSearchVisible ? ' is-active' : ''}`}
-            theme="borderless"
-            onClick={() => {
-              setActionSheetOpen(false);
-              if (onFocusHeaderSearch) onFocusHeaderSearch();
-              else setSearchOpen(true);
-            }}
-            aria-label="搜索照片">
-            
-            <span className="detail-action-icon is-accent-blue" aria-hidden="true"><IconSearch /></span>
-            <span className="detail-action-copy">
-              <span className="detail-action-title">搜索</span>
-              <span className="detail-action-desc">{searchKeywordTrimmed ? `${images.length} 张结果` : '照片/标签/人'}</span>
-            </span>
-          </Button>
-
-          {canUpdateProject && <IfCan perms={['projects.update']}>
-            <Button
-              className="detail-action-tile"
-              theme="borderless"
-              onClick={() => {
-                setActionSheetOpen(false);
-                openEdit();
-              }}
-              aria-label="修改相册信息">
-              
-              <span className="detail-action-icon is-accent-amber" aria-hidden="true"><IconInfoEdit /></span>
-              <span className="detail-action-copy">
-                <span className="detail-action-title">修改信息</span>
-                <span className="detail-action-desc">标题/日期/标签</span>
-              </span>
-            </Button>
-          </IfCan>}
-          {canUpdateProject && <IfCan perms={['projects.update']}>
-            <Button
-              className="detail-action-tile"
-              theme="borderless"
-              onClick={() => {
-                setActionSheetOpen(false);
-                setTimelineEditVisible(true);
-              }}
-              aria-label="编辑时间线环节">
-              
-              <span className="detail-action-icon is-accent-green" aria-hidden="true"><IconTimelineFlow /></span>
-              <span className="detail-action-copy">
-                <span className="detail-action-title">编辑时间线</span>
-                <span className="detail-action-desc">环节增删/排序/命名</span>
-              </span>
-            </Button>
-          </IfCan>}
-        </div>
-
-        <label className="album-ai-markings">
-          <input type="checkbox" checked={showAILabels} onChange={event => {
-            setShowAILabels(event.target.checked);
-            closeActionSheet();
-          }} />
-          显示 AI 选片标记
-        </label>
-
-        {description || tags && tags.length > 0 || startText || createdText || date ?
-        <div className="detail-actions-info">
-            {startText || createdText || date ?
-          <div className="detail-actions-info-row">
-                {startText ? <span>开始 {startText}</span> : null}
-                {createdText ? <span>创建 {createdText}</span> : null}
-                {!startText && !createdText && date ? <span>{date}</span> : null}
-              </div> :
-          null}
-            {description ? <p>{description}</p> : null}
-            {tags && tags.length > 0 ?
-          <div className="detail-actions-tags">
-                {tags.map((t, idx) =>
-            <Tag key={idx} size="small" type="light" color="grey">
-                    {t}
-                  </Tag>
-            )}
-              </div> :
-          null}
-          </div> :
-        null}
-      </div>
+      </div>, document.body)}
 
       {originLabel ?
       <div className="detail-copy-origin" aria-label="相册来源">
