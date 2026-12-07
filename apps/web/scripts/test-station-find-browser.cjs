@@ -141,13 +141,13 @@ async function fixture(browser, base, viewport, canCopy = true) {
   return { context, page, state };
 }
 
-const launcher = page => page.locator('[data-transfer-station-root="1"]');
+const launcher = page => page.locator('.station-launcher');
 const panel = page => launcher(page).locator('.station-panel');
 const rows = page => panel(page).locator('.transfer-media-item');
 
 async function openPreview(page) {
   await launcher(page).getByTitle('中转站', { exact: true }).click();
-  await launcher(page).getByTitle('展开中转预览').click();
+  await page.getByTitle('展开中转预览').click();
   await panel(page).locator('.transfer-preview-panel').waitFor();
 }
 
@@ -163,7 +163,7 @@ async function collect(page, base, selectedAlbums = albums) {
     await button(page, '选择').click();
     await button(page, '全选').click();
     await launcher(page).getByTitle('中转站', { exact: true }).click();
-    await launcher(page).getByTitle('存入当前选择').click();
+    await page.getByTitle('存入当前选择').click();
     await page.waitForFunction(expected => JSON.parse(localStorage.getItem('photo-transfer-selection:7') || '[]').length === expected,
       count + sources.get(album.id).length);
   }
@@ -314,10 +314,11 @@ async function verifyFind(page, state, viewport, row, initial, slot, base) {
     await search.dispatchEvent('keydown', { key: 'Escape', isComposing: true });
     assert.equal(await search.isVisible(), true);
     await search.press('Escape');
-    await launcher(page).getByTitle('展开中转预览').waitFor();
-    await page.waitForFunction(() => document.activeElement?.matches('.station-panel'));
+    await page.getByTitle('展开中转预览').waitFor();
+    const menu = page.getByRole('menu', { name: '中转站操作', exact: true });
+    await page.waitForFunction(() => document.activeElement?.closest('.transfer-station-menu'));
     await page.keyboard.press('Escape');
-    await panel(page).waitFor({ state: 'hidden' });
+    await menu.waitFor({ state: 'hidden' });
     assert.equal(await launcher(page).getByTitle('中转站', { exact: true }).evaluate(node => node === document.activeElement), true);
     await openPreview(page);
     assert.equal(await search.inputValue(), '');
@@ -365,7 +366,7 @@ async function verifyFind(page, state, viewport, row, initial, slot, base) {
     await scope(page, 1, 89);
     await button(panel(page), '返回').click();
     const download = page.waitForEvent('download');
-    await launcher(page).getByTitle('打包下载').click();
+    await page.getByTitle('打包下载').click();
     const zip = await download;
     assert.equal(await zip.failure(), null);
     assert.deepEqual(await fs.readFile(await zip.path()), Buffer.from('PK-synthetic-station-download'));

@@ -2,6 +2,9 @@ import { ALBUM_TRANSFER_LIMIT, albumTransferBatch } from '../../server/lib/edito
 import TransferStationPreview from './TransferStationPreview';
 import MobileTransferActions from './MobileTransferActions';
 import { GlassButton } from './components/liquid-glass/glass-button';
+import {
+  GlassDropdownMenu, GlassDropdownMenuContent, GlassDropdownMenuItem, GlassDropdownMenuSeparator, GlassDropdownMenuTrigger,
+} from './components/liquid-glass/glass-dropdown-menu';
 import { hasDragType, PHOTO_DRAG_TYPE, readDraggedPhotos, STATION_PHOTO_DRAG_TYPE, writeDraggedPhotos } from './utils/photoDrag';
 import React from 'react';
 import useMaxWidth from './useMaxWidth';
@@ -9,10 +12,10 @@ import useTransferDockPosition from './useTransferDockPosition';
 import useFocusAfterRender from './ui/useFocusAfterRender';
 import storeTransferItems from './storeTransferItems';
 import ReactDOM from 'react-dom';
-import { Archive, ArrowDownToLine, ClipboardCopy, FolderInput, GripVertical, List, Share2, Trash2, X } from 'lucide-react';
+import { Archive, ArrowDownToLine, ArrowLeft, ClipboardCopy, Copy, Eye, FolderInput, GripVertical, List, Share2, Trash2, X } from 'lucide-react';
 import { getPhotoId, countMediaItems, formatMediaSummary } from './utils/photoMedia';
 import './TransferStation.css';
-import { Toast, Tooltip, Modal } from './ui';
+import { Toast, Modal } from './ui';
 import { getAll, clear, getMediaKind, subscribe, removeById, canDragStationPhotos } from './services/transferStore';
 import { normalizeNewsPhoto } from './utils/newsPhotoSelection';
 import { resolveAssetUrl } from './services/request';
@@ -65,10 +68,13 @@ export default function TransferStation({ stationSelectionRef, onInternalShare, 
   const [view, setView] = React.useState('actions');
   const triggerRef = React.useRef(null);
   const panelRef = React.useRef(null);
+  const menuRef = React.useRef(null);
+  const draftDragPointer = React.useRef(false);
   const focusAfterRender = useFocusAfterRender();
   const clearConfirmation = React.useRef(false);
   const [panelHeight, setPanelHeight] = React.useState(0);
   const panelId = React.useId();
+  const menuLabelId = React.useId();
   const albumCopyId = React.useId();
   // 防重复触发：正在执行的动作 key（'pack'/'copy'/'share'）
   const [busyKey, setBusyKey] = React.useState('');
@@ -110,11 +116,12 @@ export default function TransferStation({ stationSelectionRef, onInternalShare, 
     const observer = new ResizeObserver(measure);
     observer.observe(panel);
     return () => observer.disconnect();
-  }, [open, isMobile, hideLauncher]);
+  }, [open, view, isMobile, hideLauncher]);
 
   const changeView = next => {
     // Hand over focus as the new panel mounts so consecutive Escape presses reach it.
-    focusAfterRender(() => panelRef.current, { preventScroll: true });
+    focusAfterRender(() => isMobile || next === 'preview' ? panelRef.current
+      : menuRef.current?.querySelector('[role="menuitem"]:not([data-disabled])'), { preventScroll: true });
     setView(next);
   };
 
@@ -387,12 +394,14 @@ export default function TransferStation({ stationSelectionRef, onInternalShare, 
   }, []);
 
   React.useEffect(() => {
-    if (!open || albumCopyPending) return undefined;
+    // Desktop menus handle dismissal themselves, including when the morph covers the trigger.
+    if (!open || albumCopyPending || (!isMobile && view !== 'preview')) return undefined;
     const onDocClick = event => {
       if (!clearConfirmation.current && !event.composedPath().some(node => node.dataset?.transferStationRoot)) hideMenu();
     };
     const onKeyDown = event => {
-      if (event.key !== 'Escape' || event.isComposing || event.defaultPrevented || !event.composedPath().some(node => node.dataset?.transferStationRoot)) return;
+      if (event.key !== 'Escape' || event.isComposing || event.defaultPrevented
+        || !event.composedPath().some(node => node.dataset?.transferStationRoot)) return;
       event.preventDefault();
       if (view !== 'actions') changeView('actions');
       else {
@@ -407,7 +416,7 @@ export default function TransferStation({ stationSelectionRef, onInternalShare, 
       document.removeEventListener('click', onDocClick, true);
       document.removeEventListener('keydown', onKeyDown);
     };
-  }, [open, view, hideMenu, albumCopyPending]);
+  }, [open, view, hideMenu, albumCopyPending, isMobile]);
 
   const stationMediaSummary = formatMediaSummary(countMediaItems(items));
 
@@ -476,11 +485,11 @@ export default function TransferStation({ stationSelectionRef, onInternalShare, 
     action();
   };
   const actions = [
-    { label: '存入', title: '存入当前选择', Icon: FolderInput, run: () => runAction(handleStore) },
-    { label: '预览', title: '展开中转预览', Icon: List, run: () => changeView('preview') },
+    { label: '存入', title: '存入当前选择', Icon: isMobile ? FolderInput : Archive, run: () => runAction(handleStore) },
+    { label: '预览', title: '展开中转预览', Icon: isMobile ? List : Eye, run: () => changeView('preview') },
     { label: '打包', title: '打包下载', Icon: ArrowDownToLine, run: () => runAction(handlePackDownload) },
     { label: '分享', title: '分享中转站', Icon: Share2, run: () => changeView('expiry'), busy: busyKey === 'share' },
-    { label: '复制', title: '复制为富文本 (HTML)', Icon: ClipboardCopy, run: () => runAction(handleCopyRichHtml), busy: busyKey === 'copy' },
+    { label: '复制', title: '复制为富文本 (HTML)', Icon: isMobile ? ClipboardCopy : Copy, run: () => runAction(handleCopyRichHtml), busy: busyKey === 'copy' },
     { label: '清空', title: '清空中转站', Icon: Trash2, run: () => runAction(handleClear), danger: true },
   ];
 
@@ -504,28 +513,39 @@ export default function TransferStation({ stationSelectionRef, onInternalShare, 
       : { top: (panelTop - top) / zoom }),
   };
 
-  const trigger = <GlassButton ref={triggerRef} className="station-trigger" title="中转站" pull={false} tempo="quick"
-    aria-label={isMobile ? '中转站菜单' : '中转站'} aria-controls={open ? panelId : undefined} aria-expanded={open}
-    onClick={() => open ? hideMenu() : setOpen(true)}
-    draggable={canDragDraftPhotos} onDragStart={canDragDraftPhotos ? handleStationDragStart : undefined}
-    {...(!canDragDraftPhotos ? launcherProps : {})}>
-    {isMobile ? (open ? <X aria-hidden="true" /> : <Archive aria-hidden="true" />) : <span>中转站</span>}
-    <span className="station-count">{count}</span>
-  </GlassButton>;
-
-  const station = <>
-    {resumedTaskTray}{shareLinkDialog}
-    {open && isMobile && <div className="station-shade" aria-hidden="true" />}
-    <div className={`station-launcher ${isMobile ? 'is-mobile' : 'is-desktop'}${dragOver ? ' is-drag-over' : ''}${isDraggingPhoto ? ' is-dragging' : ''}`}
-      data-transfer-station-root="1" data-dock-side={side} style={dockStyle}
-      onDragOver={handleDragOver} onDragLeave={handleDragLeave} onDrop={handleDrop}>
-      {canDragDraftPhotos && <span className="station-dock-grip" title="拖动中转站位置" aria-hidden="true" {...launcherProps}>
-        <GripVertical size={16} />
-      </span>}
-      {isMobile ? trigger : <Tooltip content="选中素材后存入，或直接拖到中转站" position={side === 'left' ? 'right' : 'left'}>{trigger}</Tooltip>}
-      {open && isMobile && view === 'actions' && <MobileTransferActions actions={actions} dock={dock}
-        panelRef={panelRef} panelId={panelId} panelStyle={panelStyle} panelBelow={panelBelow} />}
-      {open && !(isMobile && view === 'actions') && <section ref={panelRef} id={panelId} className={`station-panel${view === 'preview' ? ' is-preview' : ''}`} tabIndex={-1} aria-label="中转站操作" style={panelStyle}>
+  const dropProps = { onDragOver: handleDragOver, onDragLeave: handleDragLeave, onDrop: handleDrop };
+  const launcher = <div className={`station-launcher ${isMobile ? 'is-mobile' : 'is-desktop'}${dragOver ? ' is-drag-over' : ''}${isDraggingPhoto ? ' is-dragging' : ''}`}
+    data-transfer-station-root="1" data-dock-side={side} style={dockStyle} {...dropProps}>
+    {canDragDraftPhotos && <span className="station-dock-grip" title="拖动中转站位置" aria-hidden="true" {...launcherProps}>
+      <GripVertical size={16} />
+    </span>}
+    {isMobile ? <GlassButton ref={triggerRef} className="station-trigger" title="中转站" pull={false} tempo="quick"
+      aria-label="中转站菜单" aria-controls={open ? panelId : undefined} aria-expanded={open}
+      onClick={() => open ? hideMenu() : setOpen(true)} draggable={false} {...launcherProps}>
+      {open ? <X aria-hidden="true" /> : <Archive aria-hidden="true" />}
+      <span className="station-count">{count}</span>
+    </GlassButton> : <GlassDropdownMenuTrigger ref={triggerRef} className="station-trigger" title="中转站"
+      aria-label="中转站" aria-description={stationMediaSummary} draggable={canDragDraftPhotos}
+      onDragStart={canDragDraftPhotos ? handleStationDragStart : undefined}
+      {...(canDragDraftPhotos ? {
+        onPointerDownCapture: event => {
+          // Let a mouse drag export the drafts before opening the menu.
+          draftDragPointer.current = event.button === 0 && event.pointerType !== 'touch';
+          if (draftDragPointer.current) event.stopPropagation();
+        },
+        onClick: event => {
+          if (!event.detail || !draftDragPointer.current) return;
+          draftDragPointer.current = false;
+          if (open) hideMenu();
+          else setOpen(true);
+        },
+      } : launcherProps)}>
+      中转站 <span>{count}</span>
+    </GlassDropdownMenuTrigger>}
+    {open && isMobile && view === 'actions' && <MobileTransferActions actions={actions} dock={dock}
+      panelRef={panelRef} panelId={panelId} panelStyle={panelStyle} panelBelow={panelBelow} />}
+    {open && (view === 'preview' || isMobile && view === 'expiry') && <section ref={panelRef} id={panelId}
+      className={`station-panel${view === 'preview' ? ' is-preview' : ''}`} tabIndex={-1} aria-label="中转站操作" style={panelStyle}>
         {view === 'preview' ?
           <TransferStationPreview items={items} summary={stationMediaSummary} onBack={() => changeView('actions')}
             onInternalShare={onInternalShare && startInternalShare} onRemove={handleRemove} onClear={handleClear}
@@ -544,19 +564,56 @@ export default function TransferStation({ stationSelectionRef, onInternalShare, 
                 onDismissAlbumCopyReceipt?.();
               }} />
           </TransferStationPreview> : <>
-          <div className="station-panel-heading"><strong>{view === 'expiry' ? '分享有效期' : '中转站'}</strong>
-            {view === 'expiry' ? <button type="button" onClick={() => changeView('actions')}>返回</button> : <span>{stationMediaSummary}</span>}
+          <div className="station-panel-heading"><strong>分享有效期</strong>
+            <button type="button" onClick={() => changeView('actions')}>返回</button>
           </div>
-          {view === 'expiry' ? <div className="station-expiry-grid">{shareExpiryOptions.map(option =>
+          <div className="station-expiry-grid">{shareExpiryOptions.map(option =>
             <button type="button" key={option.label} title={'分享有效期：' + option.label} className="transfer-expiry-option"
               onClick={() => { hideMenu(); void createShareWithExpiry(option.s); }}>{option.label}</button>)}</div>
-            : <div className="station-action-grid">{actions.map(({ label, title, Icon, run, busy, danger }) =>
-              <button type="button" title={title} key={label} disabled={busy} className={danger ? 'is-danger' : undefined} onClick={run}>
-                <Icon aria-hidden="true" />{label}
-              </button>)}</div>}
         </>}
-      </section>}
-    </div>
+    </section>}
+  </div>;
+
+  if (isMobile) return ReactDOM.createPortal(<>
+    {resumedTaskTray}{shareLinkDialog}
+    {open && <div className="station-shade" aria-hidden="true" />}
+    {launcher}
+  </>, document.body);
+
+  return <>
+    {resumedTaskTray}{shareLinkDialog}
+    <GlassDropdownMenu over="edge" from="anchor" tempo="quick" open={open && view !== 'preview'} modal={false}
+      onOpenChange={next => {
+        if (next && view !== 'preview') setOpen(true);
+        else if (!clearConfirmation.current && !albumCopyPending) hideMenu();
+      }}>
+      {launcher}
+      <GlassDropdownMenuContent ref={menuRef} className="mamage-scrollable-glass-menu transfer-station-menu"
+        aria-labelledby={menuLabelId}
+        finalFocus={view === 'preview' ? 'none' : 'trigger'}
+        side={side === 'left' ? 'right' : 'left'} align="start" collisionPadding={8}
+        data-transfer-station-root="1" {...dropProps}
+        onKeyDownCapture={event => {
+          if (view !== 'expiry' || event.key !== 'Escape' || event.isComposing) return;
+          event.preventDefault();
+          event.stopPropagation();
+          changeView('actions');
+        }}>
+        <span id={menuLabelId} hidden>{view === 'expiry' ? '分享有效期' : '中转站操作'}</span>
+        {view === 'expiry' ? [
+          <GlassDropdownMenuItem key="back" label="返回" closeOnSelect={false} onSelect={() => changeView('actions')}>
+            <ArrowLeft aria-hidden="true" />返回
+          </GlassDropdownMenuItem>,
+          ...shareExpiryOptions.map(({ label, s }) => <GlassDropdownMenuItem key={label} label={label}
+            title={'分享有效期：' + label} onSelect={() => { void createShareWithExpiry(s); }}>{label}</GlassDropdownMenuItem>),
+        ] : actions.flatMap(({ label, title, Icon, run, busy, danger }) => [
+          ...(danger ? [<GlassDropdownMenuSeparator key="before-clear" />] : []),
+          <GlassDropdownMenuItem key={label} label={label} title={title} disabled={busy}
+            destructive={danger} closeOnSelect={false} onSelect={run}>
+            <Icon aria-hidden="true" />{label}
+          </GlassDropdownMenuItem>
+        ])}
+      </GlassDropdownMenuContent>
+    </GlassDropdownMenu>
   </>;
-  return isMobile ? ReactDOM.createPortal(station, document.body) : station;
 }

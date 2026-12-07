@@ -181,8 +181,16 @@ async function desktop(browser) {
     assert.equal(await target.getAttribute('data-payload'), 'all');
     assert.equal(await trigger.getAttribute('aria-expanded'), 'false');
     await trigger.click();
-    await assertPanelFits(page);
-    await page.getByRole('button', { name: '预览', exact: true }).click();
+    const menu = page.getByRole('menu', { name: '中转站操作', exact: true });
+    await assertPanelFits(page, menu);
+    const actions = menu.getByRole('menuitem');
+    assert.deepEqual(await actions.allTextContents(), ['存入', '预览', '打包', '分享', '复制', '清空']);
+    const rows = await actions.evaluateAll(nodes => nodes.map(node => node.getBoundingClientRect()));
+    assert.ok(rows.every((row, index) => index === 0 || row.y >= rows[index - 1].bottom),
+      'Desktop transfer actions are a single vertically stacked menu');
+    await menu.getByRole('menuitem', { name: '分享', exact: true }).click();
+    await page.getByRole('menu', { name: '分享有效期', exact: true }).getByRole('menuitem', { name: '返回' }).click();
+    await menu.getByRole('menuitem', { name: '预览', exact: true }).click();
     await assertPanelFits(page);
     await page.locator('.transfer-media-item').first().dragTo(target);
     assert.equal(await target.getAttribute('data-payload'), '23');

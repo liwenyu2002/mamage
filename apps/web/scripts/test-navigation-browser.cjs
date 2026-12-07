@@ -1790,7 +1790,7 @@ async function main() {
       const originalCopy = await page.evaluateHandle(() => document.execCommand);
       await page.evaluate(() => { document.execCommand = () => false; });
       await page.getByTitle('分享中转站').click();
-      await page.getByRole('button', { name: '1年', exact: true }).click();
+      await page.getByRole('menu', { name: '分享有效期', exact: true }).getByRole('menuitem', { name: '1年', exact: true }).click();
       const link = page.getByRole('textbox', { name: '分享链接', exact: true });
       await link.waitFor();
       assert.equal(await link.inputValue(), base + '/share/station-fixture');
@@ -1924,10 +1924,10 @@ async function main() {
       const launcher = page.getByTitle('中转站', { exact: true });
       await launcher.click();
       await page.getByTitle('分享中转站').click();
-      await page.getByRole('button', { name: '1天', exact: true }).click();
+      await page.getByRole('menuitem', { name: '1天', exact: true }).click();
       await page.getByText('中转站有 1 项缺少图库编号，请移出这些素材或从相册重新存入', { exact: true }).first().waitFor();
-      if (await launcher.getAttribute('aria-expanded') === 'false') await launcher.click();
-      if (await page.getByTitle('展开中转预览').count() === 0) await page.getByRole('button', { name: '返回', exact: true }).click();
+      await page.getByRole('menu', { name: '分享有效期', exact: true }).waitFor({ state: 'hidden' });
+      await launcher.click();
       await page.getByTitle('展开中转预览').click();
       const row = page.locator('.transfer-media-item').filter({ hasText: '缺少图库编号' });
       assert.equal(await row.count(), 1);
@@ -1935,7 +1935,7 @@ async function main() {
       await page.locator('.transfer-preview-panel').getByRole('button', { name: '返回', exact: true }).click();
       await page.getByTitle('分享中转站').click();
       const response = page.waitForResponse(res => res.url() === base + '/api/share' && res.request().method() === 'POST');
-      await page.getByRole('button', { name: '1天', exact: true }).click();
+      await page.getByRole('menuitem', { name: '1天', exact: true }).click();
       assert.equal((await response).status(), 200);
     },
     stationTabEdits: page => checkStationTabs(page, base),

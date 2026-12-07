@@ -1,3 +1,6 @@
+.station-launcher, .transfer-station-menu {
+  font-family: system-ui, -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif;
+}
 .station-launcher {
   position: fixed;
   display: flex;
@@ -23,7 +26,7 @@
 .station-launcher[data-position-moving="true"] :is(.station-dock-grip, .station-trigger) { cursor: grabbing; }
 .station-trigger[draggable="false"], .station-dock-grip { touch-action: none; user-select: none; -webkit-touch-callout: none; }
 .station-trigger { gap: 6px; height: 50px; padding-inline: 12px; }
-.station-trigger svg, .station-action-grid svg { width: 18px; height: 18px; flex: none; }
+.station-trigger svg { width: 18px; height: 18px; flex: none; }
 .station-trigger[draggable=true] { cursor: grab; }
 .station-trigger[draggable=true]:active { cursor: grabbing; }
 .station-launcher.is-drag-over .station-trigger { outline: 2px solid currentColor; }
@@ -34,7 +37,6 @@
   font-size: 11px; font-variant-numeric: tabular-nums;
 }
 .is-desktop .station-trigger { gap: 8px; height: 48px; padding-inline: 20px; }
-.is-desktop .station-count { min-width: 0; height: auto; padding: 0; color: inherit; background: transparent; }
 .is-mobile .station-trigger { width: 56px; height: 56px; padding: 0; }
 .is-mobile .station-trigger svg { width: 22px; height: 22px; }
 .is-mobile .station-count { position: absolute; right: -2px; top: -4px; }
@@ -49,20 +51,16 @@
 .is-mobile[data-dock-side="left"] .station-panel { right: auto; left: 0; }
 .station-panel:focus { outline: none; }
 .station-panel-heading { display: flex; align-items: center; justify-content: space-between; min-height: 26px; gap: 8px; margin-bottom: 10px; font-size: 14px; }
-.station-panel-heading span { color: var(--app-muted, #516071); font-size: 12px; }
 .station-panel-heading button, .transfer-item-remove { border: none; background: transparent; color: inherit; font: inherit; font-size: 12px; cursor: pointer; }
 .station-panel-heading button { min-height: 32px; padding: 4px 8px; }
-.station-action-grid, .station-expiry-grid { display: grid; gap: 6px; grid-template-columns: repeat(3, minmax(0, 1fr)); }
-.station-expiry-grid { grid-template-columns: repeat(4, minmax(0, 1fr)); }
-.station-action-grid button, .station-expiry-grid button {
+.station-expiry-grid { display: grid; gap: 6px; grid-template-columns: repeat(4, minmax(0, 1fr)); }
+.station-expiry-grid button {
   display: flex; align-items: center; justify-content: center; gap: 7px;
   border: 1px solid var(--app-line, #d9dde2); border-radius: 9px; min-height: 44px; min-width: 0;
   background: var(--app-surface, #fff); color: inherit; font: inherit; font-size: 13px; cursor: pointer;
 }
-.station-action-grid button.is-danger { color: var(--app-danger, #a62828); }
-.station-action-grid button:disabled { opacity: .5; cursor: wait; }
 @media (hover: hover) {
-  .station-action-grid button:hover, .station-expiry-grid button:hover { background: var(--app-raised, #f2f4f6); }
+  .station-expiry-grid button:hover { background: var(--app-raised, #f2f4f6); }
 }
 .station-launcher button:focus-visible { outline: 2px solid currentColor; outline-offset: 2px; }
 .station-panel.is-preview {
