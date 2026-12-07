@@ -242,7 +242,7 @@ async function main() {
         await step('account', async () => {
           await home(); await page.locator('.mamage-user-chip').click();
           await page.getByRole('button', { name: '退出账号', exact: true }).waitFor();
-          await inspect('account', '.mamage-user-menu[data-compact="true"] .mamage-user-menu-panel, .mamage-user-menu[data-compact="false"] .mamage-account-surface');
+          await inspect('account', '.mamage-account-popover[data-glass-popup]');
         });
         await step('workspace-dock', async () => {
           await home();
@@ -331,7 +331,7 @@ async function main() {
           await page.keyboard.press('Escape');
           await page.locator('.mamage-user-chip').click();
           await page.getByRole('button', { name: '退出账号', exact: true }).waitFor();
-          await inspect('site-dark-account', '.mamage-user-menu[data-compact="true"] .mamage-user-menu-panel, .mamage-user-menu[data-compact="false"] .mamage-account-surface');
+          await inspect('site-dark-account', '.mamage-account-popover[data-glass-popup]');
           await page.keyboard.press('Escape');
           await page.screenshot({ path: path.join(output, `${prefix}-site-dark.png`), animations: 'disabled' });
           await page.reload();

@@ -110,7 +110,7 @@ async function main() {
             }
             await page.locator('.mamage-user-chip').click(); await page.waitForTimeout(650);
             assert.ok((await topbar.boundingBox()).height <= 48);
-            const account = page.locator('.mamage-user-menu-panel');
+            const account = page.locator('.mamage-account-popover[data-glass-popup]');
             await account.getByText('学工与融媒体中心', { exact: true }).first().waitFor();
             const ar = await account.boundingBox(); assert.ok(ar.x >= 0 && ar.x + ar.width <= width + 1);
             assert.ok(await account.getByRole('button', { name: '账户信息', exact: true }).evaluate(el => {

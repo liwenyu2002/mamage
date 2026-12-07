@@ -1,8 +1,7 @@
 import React from 'react';
 import { GlassTabs } from '../components/liquid-glass/glass-tabs';
-import { GlassLayer, followGlass } from '../components/liquid-glass/glass-layer';
 import { IconSliders } from './icons';
-import { Check, ChevronDown, Layers, Menu, X } from 'lucide-react';
+import { Check, ChevronLeft, ChevronRight, Layers, Menu, X } from 'lucide-react';
 import { GlassPopover, GlassPopoverTrigger, GlassPopoverContent, GlassPopoverTitle, GlassPopoverClose } from '../components/liquid-glass/glass-popover';
 import { DEFAULT_GLASS_BLUR, GLASS_APPEARANCE_KEY, GLASS_APPEARANCE_EVENT, GLASS_BLUR_LEVELS, readGlassAppearance, normalizeGlassAppearance,
   applyGlassAppearance, saveGlassAppearance } from './glassAppearance';
@@ -12,7 +11,7 @@ export function HeaderNavigationMenu({ open, onOpenChange, children }) {
     <GlassPopoverTrigger className="mamage-header-nav-trigger" aria-label="打开导航">
       <Menu aria-hidden="true" />
     </GlassPopoverTrigger>
-    <GlassPopoverContent id="mamage-mobile-nav" className="mamage-header-nav-popover"
+    <GlassPopoverContent id="mamage-mobile-nav" className="mamage-header-nav-popover mamage-scrollable-glass-menu"
       align="start" over="edge" side="bottom" finalFocus="trigger">
       <div className="mamage-header-nav-popover-heading">
         <GlassPopoverTitle>导航</GlassPopoverTitle>
@@ -45,8 +44,6 @@ function useGlassDisclosure(controlledOpen, onOpenChange, compact) {
     const outside = event => { if (!root.current?.contains(event.target)) setOpen(false); };
     const escape = event => {
       if (event.key !== 'Escape') return;
-      const expandedSwitch = event.target instanceof Element && event.target.closest('.mamage-workspace-control[data-expanded="true"]');
-      if (expandedSwitch && root.current?.contains(expandedSwitch)) return;
       event.preventDefault(); event.stopPropagation();
       setOpen(false); trigger.current?.focus({ preventScroll: true });
     };
@@ -62,81 +59,64 @@ function useGlassDisclosure(controlledOpen, onOpenChange, compact) {
   return { root, trigger, open, setOpen, id };
 }
 
-export function GlassAccountMenu({ label, triggerContent, compactContent, open: controlledOpen, onOpenChange, children }) {
+export function GlassAccountMenu({ label, triggerContent, compactContent, open, onOpenChange, workspace, children }) {
   const compact = compactContent != null;
-  const { root, trigger, open, setOpen, id } = useGlassDisclosure(controlledOpen, onOpenChange, compact);
-  const [headHeight, setHeadHeight] = React.useState(46);
-  React.useLayoutEffect(() => {
-    // Reserve only the trigger's height; unfolding must not push the page down.
-    const measure = () => setHeadHeight(trigger.current?.offsetHeight || 46);
-    const observer = new ResizeObserver(measure);
-    observer.observe(trigger.current);
-    measure();
-    return () => observer.disconnect();
-  }, []);
-  React.useLayoutEffect(() => { if (root.current) followGlass(root.current); }, [open, compact, root]);
-  const panel = <div className="glass-unfold-body" id={id} aria-hidden={!open} inert={!open}>
-    <div><div className={`mamage-user-menu-panel${compact ? ' mamage-header-glass' : ''}`} data-glass-host={compact && open ? '' : undefined} onClick={event => {
-      if (event.target.closest('[data-account-action]')) setOpen(false);
-    }}>
-      {compact && open ? <GlassLayer swell={false} tint={.9} /> : null}
-      {compact && <div className="mamage-account-summary">
-        <div>{triggerContent}</div>
-        <button type="button" aria-label="关闭账户面板" onClick={() => {
-          setOpen(false);
-          trigger.current?.focus({ preventScroll: true });
-        }}><X aria-hidden="true" /></button>
-      </div>}
-      {children}
-    </div></div>
-  </div>;
-  return <div className="mamage-user-menu" data-open={open} data-compact={compact} ref={root} style={{ '--account-head-height': `${headHeight}px` }}>
-    <div className="mamage-account-surface mamage-header-glass" data-glass-host="">
-      <GlassLayer swell={false} tint={open && !compact ? .9 : .6} />
-      <button type="button" className="mamage-user-chip" ref={trigger} aria-label={label}
-        aria-expanded={open} aria-controls={id} onClick={() => setOpen(value => !value)}>{compact ? compactContent : triggerContent}</button>
-      {!compact ? panel : null}
-    </div>
-    {compact ? panel : null}
-  </div>;
-}
-
-export function AccountWorkspacePicker({ value, options, onChange, disabled, menuOpen }) {
-  const [expanded, setExpanded] = React.useState(false);
-  const trigger = React.useRef(null);
-  const listId = React.useId();
-  const current = options.find(option => String(option.value) === String(value));
-  React.useEffect(() => { if (!menuOpen) setExpanded(false); }, [menuOpen]);
-
-  const close = () => {
-    setExpanded(false);
-    trigger.current?.focus({ preventScroll: true });
+  const [showWorkspaces, setShowWorkspaces] = React.useState(false);
+  const switcher = React.useRef(null);
+  const back = React.useRef(null);
+  const current = workspace?.options.find(option => String(option.value) === String(workspace.value));
+  const showWorkspaceList = showWorkspaces && workspace;
+  const changeView = next => {
+    setShowWorkspaces(next);
+    requestAnimationFrame(() => (next ? back : switcher).current?.focus({ preventScroll: true }));
   };
 
-  return <div className="mamage-workspace-control" data-expanded={expanded} onKeyDown={event => {
-    if (!expanded || event.key !== 'Escape') return;
-    event.preventDefault();
-    event.stopPropagation();
-    close();
-  }}>
-    <button ref={trigger} type="button" data-workspace-row aria-label="切换工作空间" aria-describedby={`${listId}-current`}
-      aria-expanded={expanded} aria-controls={listId} disabled={disabled} onClick={() => setExpanded(open => !open)}>
-      <Layers aria-hidden="true" />
-      <span className="mamage-workspace-value">
-        <small>当前工作空间</small>
-        <span id={`${listId}-current`} title={current?.label}>{current?.label || '历史相册'}</span>
-      </span>
-      <ChevronDown className="mamage-workspace-chevron" aria-hidden="true" />
-    </button>
-    <ul className="mamage-workspace-options" id={listId} aria-label="可切换的工作空间" hidden={!expanded}>
-      {options.map(option => <li key={option.value}>
-        <button type="button" data-workspace-row aria-current={option === current || undefined} disabled={disabled}
-          onClick={() => option === current ? close() : onChange(option.value)}>
-          <span>{option.label}</span>
-          {option === current && <Check aria-hidden="true" />}
-        </button>
-      </li>)}
-    </ul>
+  return <div className="mamage-user-menu" data-open={open} data-compact={compact}>
+    <GlassPopover from="anchor" modal={false} open={open} onOpenChange={next => {
+      if (next) setShowWorkspaces(false);
+      onOpenChange?.(next);
+    }}>
+      <GlassPopoverTrigger className="mamage-user-chip" aria-label={label}>
+        {compact ? <span>{compactContent}</span> : triggerContent}
+      </GlassPopoverTrigger>
+      <GlassPopoverContent className="mamage-header-nav-popover mamage-account-popover mamage-scrollable-glass-menu"
+        align="end" over="edge" side="bottom" sideOffset={6} initialFocus="none" finalFocus="trigger">
+        <div className="mamage-header-nav-popover-heading">
+          <div className="mamage-account-heading-main">
+            {showWorkspaceList && <button ref={back} type="button" className="mamage-account-back"
+              aria-label="返回账户菜单" onClick={() => changeView(false)}><ChevronLeft aria-hidden="true" /></button>}
+            <GlassPopoverTitle className={showWorkspaceList ? '' : 'mamage-account-summary'}>
+              {showWorkspaceList ? '切换工作空间' : triggerContent}
+            </GlassPopoverTitle>
+          </div>
+          <GlassPopoverClose variant="icon" aria-label="关闭账户面板"><X aria-hidden="true" /></GlassPopoverClose>
+        </div>
+        {showWorkspaceList ? <ul className="mamage-mobile-nav-list mamage-workspace-options" aria-label="可切换的工作空间">
+          {workspace.options.map(option => <li key={option.value}>
+            <button type="button" className={`mamage-mobile-nav-item${option === current ? ' is-active' : ''}`}
+              aria-current={option === current || undefined} disabled={workspace.disabled} data-glass-pick=""
+              onClick={() => option === current ? changeView(false) : workspace.onChange(option.value)}>
+              <span>{option.label}</span>
+              {option === current && <Check aria-hidden="true" />}
+            </button>
+          </li>)}
+        </ul> : <div className="mamage-user-menu-panel" onClick={event => {
+          if (event.target.closest('[data-account-action]')) onOpenChange?.(false);
+        }}>
+          {workspace && <button ref={switcher} type="button" data-workspace-row className="mamage-workspace-control"
+            aria-label="切换工作空间" aria-describedby="mamage-account-current-workspace"
+            disabled={workspace.disabled} onClick={() => changeView(true)}>
+            <Layers aria-hidden="true" />
+            <span className="mamage-workspace-value">
+              <small>当前工作空间</small>
+              <span id="mamage-account-current-workspace" title={current?.label}>{current?.label || '历史相册'}</span>
+            </span>
+            <ChevronRight aria-hidden="true" />
+          </button>}
+          {children}
+        </div>}
+      </GlassPopoverContent>
+    </GlassPopover>
   </div>;
 }
 

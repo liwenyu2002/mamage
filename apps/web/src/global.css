@@ -731,23 +731,6 @@
     line-height: 1.2;
 }
 
-.mamage-user-menu-panel {
-    position: absolute;
-    right: 0;
-    top: calc(100% + 8px);
-    z-index: 20;
-    display: grid;
-    gap: 4px;
-    width: 142px;
-    padding: 7px;
-    border: var(--liquid-glass-stroke-width, 0.5px) solid var(--liquid-glass-border, rgba(255, 255, 255, 0.46));
-    border-radius: 14px;
-    background: rgba(255, 255, 255, 0.76);
-    box-shadow: 0 12px 28px rgba(0, 0, 0, 0.11);
-    backdrop-filter: blur(12px) saturate(1.15);
-    -webkit-backdrop-filter: blur(12px) saturate(1.15);
-}
-
 .mamage-menu-trigger {
     appearance: none;
     -webkit-appearance: none;
@@ -1423,17 +1406,12 @@
         flex-basis: var(--album-header-control);
     }
 
-    :root .mamage-header.is-mobile-header.is-project-detail :is(.mamage-account-surface, .mamage-user-chip, .glass-settings-slot > .glass-settings-trigger) {
+    :root .mamage-header.is-mobile-header.is-project-detail :is(.mamage-user-chip, .glass-settings-slot > .glass-settings-trigger) {
         width: var(--album-header-control);
     }
 
     :root .mamage-header.is-mobile-header.is-project-detail :is(.mamage-user-chip, .glass-settings-slot > .glass-settings-trigger) {
         height: var(--album-header-control);
-    }
-
-    :root .mamage-header.is-mobile-header.is-project-detail .mamage-user-menu > .glass-unfold-body {
-        width: min(320px, calc(100vw - max(8px, env(safe-area-inset-left)) - max(8px, env(safe-area-inset-right))));
-        top: calc(var(--album-header-control) + 6px);
     }
 
     :root .mamage-header.is-mobile-header.is-project-detail .glass-settings {

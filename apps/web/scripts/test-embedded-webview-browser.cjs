@@ -111,7 +111,7 @@ async function main() {
           await page.locator('.mamage-brand-button.is-project-title').click(); await page.waitForTimeout(500);
         }
         await page.locator('.mamage-user-chip').click(); await page.waitForTimeout(600);
-        const account = page.locator('.mamage-user-menu-panel'), ar = await account.boundingBox();
+        const account = page.locator('.mamage-account-popover[data-glass-popup]'), ar = await account.boundingBox();
         check(ar.x >= 0 && ar.x + ar.width <= width + 1 && ar.y + ar.height <= 844, 'Account panel fits the viewport');
         check(await account.getByRole('button', { name: '账户信息', exact: true }).evaluate(el => {
           const r = el.getBoundingClientRect(); return el.contains(document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2));

@@ -33,7 +33,7 @@ import { GlassTabs } from './components/liquid-glass/glass-tabs';
 import { GlassLayer, followGlass } from './components/liquid-glass/glass-layer';
 import { GlassButton } from './components/liquid-glass/glass-button';
 import { Building2, LogOut, UserRound, UsersRound, Wrench } from 'lucide-react';
-import { AccountWorkspacePicker, GlassAccountMenu, HeaderDisplaySettings, HeaderNavigationMenu, useViewerAppearance } from './ui/Glass';
+import { GlassAccountMenu, HeaderDisplaySettings, HeaderNavigationMenu, useViewerAppearance } from './ui/Glass';
 import UiZoomControl, { useUiZoom, applyDocumentZoom } from './UiZoomControl';
 import { IconChevronLeft, IconChevronRight, IconPlus } from './ui/icons';
 import useNavigation, { useNavigationScroll } from './useNavigation';
@@ -1076,6 +1076,13 @@ function AppSession() {
                 isMobileHeader ? Array.from(userName)[0] : undefined}
               open={headerPanel === 'account'}
               onOpenChange={open => changeHeaderMenu('account', open)}
+              workspace={workspaceInfo && !personalOnly ? {
+                value: workspaceInfo.activeUnitId || 'legacy',
+                onChange: handleWorkspaceChange,
+                disabled: workspaceSwitching,
+                options: [{ value: 'legacy', label: '历史相册' },
+                  ...workspaceInfo.units.map(unit => ({ value: unit.id, label: unit.name }))],
+              } : null}
               triggerContent={<>
                   <span className="mamage-user-name">{userName}</span>
                   {workspaceInfo ? <span className="mamage-user-email">
@@ -1084,10 +1091,6 @@ function AppSession() {
                   <IconChevronRight className="mamage-user-chevron" />
                 </>}>
                   {!personalOnly && <>
-                    {workspaceInfo && <AccountWorkspacePicker menuOpen={headerPanel === 'account'} value={workspaceInfo.activeUnitId || 'legacy'}
-                      onChange={handleWorkspaceChange} disabled={workspaceSwitching}
-                      options={[{ value: 'legacy', label: '历史相册' },
-                        ...workspaceInfo.units.map(unit => ({ value: unit.id, label: unit.name }))]} />}
                     {workspaceInfo?.activeUnitId && <button type="button" data-account-action onClick={() => {
                       setAlbumShareProject(null);
                       setWorkspacePanelPhotoIds([]);

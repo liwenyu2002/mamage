@@ -243,7 +243,7 @@ async function main() {
           assert.match(await switchWorkspace.innerText(), /学生事务中心/, 'Renaming or adding a group does not switch workspaces');
           await switchWorkspace.click();
           await page.getByRole('list', { name: '可切换的工作空间' }).getByRole('button', { name: '校园影像社', exact: true }).waitFor();
-          await page.keyboard.press('Escape');
+          await page.getByRole('button', { name: '返回账户菜单', exact: true }).click();
           await switchWorkspace.waitFor();
           await page.keyboard.press('Escape');
           await panel.getByRole('textbox', { name: '搜索用户' }).fill('不存在的用户');
