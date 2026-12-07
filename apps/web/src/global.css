@@ -534,12 +534,6 @@
     gap: 8px;
 }
 
-.mamage-header.is-desktop-header.is-project-detail .mamage-nav-actions {
-    flex: 0 1 auto;
-    justify-self: end;
-    max-width: min(38vw, 560px);
-}
-
 .mamage-header.is-desktop-header.is-project-detail .mamage-nav-search-field {
     max-width: 220px;
 }
@@ -1134,10 +1128,6 @@
         max-width: 32%;
     }
 
-    .mamage-header.is-mobile-header .mamage-desktop-search-button {
-        display: none;
-    }
-
     .mamage-header.is-mobile-header.is-project-detail {
         margin-bottom: 0;
     }
@@ -1336,26 +1326,6 @@
 
 :root .mamage-header.is-desktop-header.is-project-detail .mamage-search-clear {
     right: 4px;
-}
-
-:root .mamage-header.is-desktop-header.is-project-detail .mamage-account-group .mamage-user-menu {
-    width: 288px;
-}
-
-:root .mamage-header.is-desktop-header.is-project-detail .mamage-account-group .mamage-account-surface {
-    width: 100%;
-}
-
-:root .mamage-header.is-desktop-header.is-project-detail .mamage-account-group .glass-settings-slot {
-    width: 44px;
-    height: 44px;
-    flex: 0 0 44px;
-    transform: none;
-}
-
-:root .mamage-header.is-desktop-header.is-project-detail .glass-settings-slot > .glass-settings-trigger {
-    width: 44px;
-    height: 44px;
 }
 
 :root .mamage-header.is-desktop-header.is-project-detail .glass-settings {

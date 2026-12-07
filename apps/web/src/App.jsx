@@ -208,8 +208,11 @@ function AppSession() {
       return false;
     }
   });
-  const isMobileHeader = useMaxWidth(1024);
+  const isNarrowViewport = useMaxWidth(1024);
   const [uiZoom, setUiZoom] = useUiZoom();
+  const inMainAppView = !authLoading && (currentUser || isDemoPath);
+  const effectiveZoom = inMainAppView && !isNarrowViewport && !personalView ? uiZoom : 1;
+  const isMobileHeader = useMaxWidth(Math.max(1024, Math.round(1024 * effectiveZoom)));
   const [mobileNavVisible, setMobileNavVisible] = React.useState(false);
   const [headerPanel, setHeaderPanel] = React.useState(null);
   const projectInfoOpen = headerPanel === 'title';
@@ -273,8 +276,6 @@ function AppSession() {
 
   // 整体界面缩放：仅在桌面端的主应用视图生效（分享/登录/加载页强制 1，避免它们被缩放却没有控件可复位）。
   // 用 layoutEffect 在绘制前应用，避免刷新时从 100% 跳到已保存缩放的闪烁。
-  const inMainAppView = !authLoading && (currentUser || isDemoPath);
-  const effectiveZoom = inMainAppView && !isMobileHeader && !personalView ? uiZoom : 1;
   React.useLayoutEffect(() => {
     applyDocumentZoom(effectiveZoom);
     return () => applyDocumentZoom(1);
@@ -1368,7 +1369,7 @@ function AppSession() {
       null}
       {mountTransferStation ?
       <LazySilent>
-          <TransferStation key={currentUser?.id || 'anonymous'} allowPermanentPublicShare={workspaceData?.enabled === false} stationSelectionRef={stationSelectionRef} hideLauncher={selectedNav === 'account' || personalView || (selectedNav === 'college-window' && (!collegeWindowActive || isMobileHeader))}
+          <TransferStation key={currentUser?.id || 'anonymous'} allowPermanentPublicShare={workspaceData?.enabled === false} stationSelectionRef={stationSelectionRef} hideLauncher={selectedNav === 'account' || personalView || (selectedNav === 'college-window' && (!collegeWindowActive || isNarrowViewport))}
           enableDraftPhotoDrag={collegeWindowActive || (selectedNav === 'function' && canUseMediaStudio && activeMediaPlatform.editor !== 'video')}
           albumCopyPending={Boolean(stationAlbumCopy)}
           albumCopyReceipt={albumCopyReceipt && albumCopyReceipt.userId === currentUser?.id &&
@@ -1414,7 +1415,7 @@ function AppSession() {
         
         </LazySilent> :
       null}
-      {!isMobileHeader && !personalView ?
+      {!isNarrowViewport && !personalView ?
       <UiZoomControl value={uiZoom} onChange={setUiZoom} /> :
       null}
     </div>);

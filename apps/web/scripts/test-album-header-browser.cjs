@@ -467,6 +467,70 @@ async function checkHeaderGlassNavigation(browser, base, images) {
   }
 }
 
+async function checkDesktopHeaderAlignment(browser, base, images) {
+  const { context, page, state } = await fixture(browser, base, sizes[3], images);
+  const selectors = [
+    '.mamage-nav-home, .mamage-header-nav-trigger, .mamage-nav-brand-group',
+    '.mamage-nav-tabs', '.mamage-nav-search-group', '.glass-settings-trigger', '.mamage-user-chip',
+  ];
+  try {
+    const header = page.locator('.mamage-header');
+    const settings = button(header, '显示设置');
+    const account = button(header, `${userName}，账户菜单`);
+    const search = header.locator('.mamage-nav-search-group');
+    const measurements = [];
+    const aligned = async (width, zoom, panel) => {
+      const row = await header.locator('.mamage-topbar').evaluate((bar, controls) => ({
+        height: bar.getBoundingClientRect().height,
+        controls: controls.map(selector => bar.querySelector(selector)?.getBoundingClientRect().toJSON()).filter(Boolean),
+      }), selectors);
+      const [first] = row.controls;
+      assert.ok(Math.abs(row.height - 40 * zoom) < 1, `one header row at ${width}px / ${zoom} (${panel})`);
+      for (const [index, control] of row.controls.entries()) {
+        assert.ok(Math.abs(control.y - first.y) < 1 && Math.abs(control.height - first.height) < 1,
+          `vertical alignment at ${width}px / ${zoom} (${panel})`);
+        assert.ok(control.x >= 0 && control.right <= width + 1, 'header controls fit within the viewport');
+        if (index) assert.ok(control.x >= row.controls[index - 1].right - 1, 'header controls have separate hit areas');
+      }
+      measurements.push({ width, zoom, panel, height: row.height });
+    };
+    for (const [width, zoom] of [[1156, 1], [1100, 1], [1025, 1], [1440, 1.2], [1440, 1.5], [1080, 2]]) {
+      await page.setViewportSize({ width, height: 900 });
+      if (measurements.length === 0) await page.goto(base);
+      await page.evaluate(zoom => localStorage.setItem('mamage-ui-zoom', String(zoom)), zoom);
+      await page.goto(base + '/?folder=sports');
+      await page.getByRole('heading', { name: new RegExp(`^${folderName}`) }).waitFor();
+      await account.waitFor();
+      const compact = width <= 1024 * zoom;
+      await page.locator(compact ? '.mamage-header.is-mobile-header' : '.mamage-header.is-desktop-header').waitFor();
+      await aligned(width, zoom, 'closed');
+      if (!compact) assert.equal(await header.locator('.mamage-user-chip .mamage-user-name').evaluate(
+        name => getComputedStyle(name).whiteSpace), 'nowrap');
+      const searchBefore = await search.boundingBox();
+      await settings.click();
+      await page.getByRole('dialog', { name: '显示设置', exact: true }).waitFor();
+      await aligned(width, zoom, 'settings');
+      if (width === 1156) assert.ok((await search.boundingBox()).width < searchBefore.width - 20, 'search gives up space for settings');
+      await page.keyboard.press('Escape');
+      await account.click();
+      await header.getByRole('combobox', { name: '切换工作空间' }).waitFor();
+      await aligned(width, zoom, 'account');
+      await page.keyboard.press('Escape');
+      await aligned(width, zoom, 'restored');
+      if (zoom === 2) {
+        await page.getByRole('button', { name: /当前界面缩放 200%/ }).click();
+        await page.locator('.mamage-header.is-desktop-header').waitFor();
+        await aligned(width, 1, 'reset');
+      }
+    }
+    assert.deepEqual(state.errors, []);
+    assert.deepEqual(state.writes, []);
+    return measurements;
+  } finally {
+    await context.close();
+  }
+}
+
 async function checkDirectEntries(browser, base, images) {
   const { context, page, state } = await fixture(browser, base, sizes[1], images);
   try {
@@ -766,6 +830,7 @@ async function main() {
       results.directEntries = await checkDirectEntries(browser, base, images);
       results.darkMobileDetails = await checkDarkMobileDetails(browser, base, images);
       results.glassNavigation = await checkHeaderGlassNavigation(browser, base, images);
+      results.desktopAlignment = await checkDesktopHeaderAlignment(browser, base, images);
     }
     await fs.writeFile(path.join(artifacts, `${pathCheck ? 'header-path' : 'header'}-${stage}-metrics.json`),
       JSON.stringify(results, null, 2) + '\n');
