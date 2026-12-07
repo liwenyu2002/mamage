@@ -6,6 +6,7 @@ import { hasDragType, PHOTO_DRAG_TYPE, readDraggedPhotos, STATION_PHOTO_DRAG_TYP
 import React from 'react';
 import useMaxWidth from './useMaxWidth';
 import useTransferDockPosition from './useTransferDockPosition';
+import useFocusAfterRender from './ui/useFocusAfterRender';
 import storeTransferItems from './storeTransferItems';
 import ReactDOM from 'react-dom';
 import { Archive, ArrowDownToLine, ClipboardCopy, FolderInput, GripVertical, List, Share2, Trash2, X } from 'lucide-react';
@@ -64,6 +65,7 @@ export default function TransferStation({ stationSelectionRef, onInternalShare, 
   const [view, setView] = React.useState('actions');
   const triggerRef = React.useRef(null);
   const panelRef = React.useRef(null);
+  const focusAfterRender = useFocusAfterRender();
   const clearConfirmation = React.useRef(false);
   const [panelHeight, setPanelHeight] = React.useState(0);
   const panelId = React.useId();
@@ -111,9 +113,9 @@ export default function TransferStation({ stationSelectionRef, onInternalShare, 
   }, [open, isMobile, hideLauncher]);
 
   const changeView = next => {
+    // Hand over focus as the new panel mounts so consecutive Escape presses reach it.
+    focusAfterRender(() => panelRef.current, { preventScroll: true });
     setView(next);
-    // The old button leaves the DOM when switching panels. Keep keyboard navigation inside the new one.
-    requestAnimationFrame(() => panelRef.current?.focus({ preventScroll: true }));
   };
 
   const handleStore = React.useCallback(() => {
