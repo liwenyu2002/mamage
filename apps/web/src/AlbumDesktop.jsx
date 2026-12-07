@@ -1,5 +1,6 @@
 import GalleryGlassSelect from './folders/GalleryGlassSelect';
 import { GlassLens } from './components/liquid-glass/glass-lens';
+import { Checkbox } from './components/liquid-glass/controls/Checkbox';
 import { FolderOrderModal, PinsModal } from './folders/AlbumOrderDialogs';
 import { workspaceHeaders } from './utils/workspaceHeaders.mjs';
 import FolderBreadcrumb from './folders/FolderBreadcrumb';
@@ -167,7 +168,8 @@ function AlbumCard({ album, groups, onOpen, onOrganize, onShare, onDelete, pinne
       {placement.saved ? <IconListView aria-hidden="true" /> : <IconPlus aria-hidden="true" />}
       <span>{placement.saved ? '整理文件夹' : '添加到文件夹'}</span>
     </button>}
-    {selecting && <label className="collection-album-check"><input type="checkbox" aria-label={`选择相册 ${album.name}`} checked={selected} onChange={() => onToggle(album.id)} /><span aria-hidden="true" /></label>}
+    {selecting && <Checkbox className="collection-album-check" ariaLabel={`选择相册 ${album.name}`} size="lg"
+      shape="circle" color="#435162" checked={selected} onChange={() => onToggle(album.id)} />}
     {!selecting && <CardActionMenu name={album.name} subject="相册" triggerClass="desktop-album-glass-trigger" open={menuOpen} setOpen={setMenuOpen}
       actions={[
         onPin && { Icon: IconStar, label: pinned ? '取消置顶' : '置顶相册', checked: Boolean(pinned), select: () => onPin('album:' + album.id) },

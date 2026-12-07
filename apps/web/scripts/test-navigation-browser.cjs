@@ -225,7 +225,22 @@ async function main() {
       await root.getByRole('checkbox',{name:'选择相册 顶层活动 12',exact:true}).check();
       await dock.getByRole('button',{name:'完成选择，已选 1 项'}).waitFor();
       await page.getByRole('toolbar',{name:'所选内容操作'}).getByRole('button',{name:'全选',exact:true}).click();
-      await dock.getByRole('button',{name:'完成选择，已选 25 项'}).waitFor(); // 24 distinct visible albums and one root folder.
+      const selection = dock.getByRole('toolbar', { name: '所选内容操作' });
+      const done = selection.getByRole('button', { name: '完成选择，已选 25 项' });
+      const clear = selection.getByRole('button', { name: '取消全选', exact: true });
+      await done.waitFor(); // 24 distinct visible albums and one root folder.
+      const activeButtons = await selection.getByRole('button').evaluateAll(buttons => buttons.map(button => ({
+        name: button.getAttribute('aria-label'),
+        animatingText: Boolean(button.querySelector('[data-glass-in], [data-glass-letter]')),
+        visibleText: [...button.querySelectorAll('span')].some(text => text.textContent.trim() && text.getBoundingClientRect().width),
+      })));
+      assert.ok(activeButtons.every(button => button.visibleText && !button.animatingText), JSON.stringify(activeButtons));
+      const firstCheck = root.getByRole('checkbox', { name: '选择相册 顶层活动 12', exact: true });
+      await firstCheck.locator('canvas').waitFor();
+      assert.ok(await firstCheck.isChecked());
+      assert.equal(await root.locator('.desktop-album.is-selected .project-card').first().evaluate(card => getComputedStyle(card).outlineOffset), '-1px');
+      await clear.press('Enter');
+      assert.equal(await firstCheck.isChecked(), false);
       assert.deepEqual(shareRequests, [], 'The workspace home does not fetch outgoing share history');
       assert.deepEqual(imports, [Array.from({length:24},(_,i)=>i+2).join(',')]);
       await dock.getByRole('button',{name:/完成选择/}).click();

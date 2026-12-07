@@ -101,27 +101,30 @@ function GlassAlbumActionBar({ label, inactive, reader, workspace, onSelect, sel
   const [dock, setDock] = React.useState(null);
   const main = <GlassButtonGroup aria-label={selecting ? '所选内容操作' : '主要操作'} size="lg"
     className={workspace ? "album-action-bar__toolbar album-action-bar__main" : "album-action-bar__main"} tempo="quick">
-    <GlassButtonGroupItem ref={selectButton}
-      aria-label={selecting ? `完成选择${selectedCount ? `，已选 ${selectedCount} 项` : ''}` : '选择'}
-      aria-pressed={Boolean(selecting)} onClick={onSelect} className="album-action-bar__select">
-      {selecting ? <Check aria-hidden="true" /> : workspace ? <Scan aria-hidden="true" />
-        : <span className="detail-bottom-nav-icon detail-bottom-nav-icon--select" aria-hidden="true" />}
-      <span>{selecting ? '完成' : '选择'}</span>
-      {selecting && selectedCount > 0 && <span className="album-action-bar__selection-count" aria-hidden="true">
-        {selectedCount > 99 ? '99+' : selectedCount}
-      </span>}
+    <GlassButtonGroupItem asChild ref={selectButton} className="album-action-bar__select">
+      <button type="button" aria-label={selecting ? `完成选择${selectedCount ? `，已选 ${selectedCount} 项` : ''}` : '选择'}
+        aria-pressed={Boolean(selecting)} onClick={onSelect}>
+        {selecting ? <Check aria-hidden="true" /> : workspace ? <Scan aria-hidden="true" />
+          : <span className="detail-bottom-nav-icon detail-bottom-nav-icon--select" aria-hidden="true" />}
+        <span>{selecting ? '完成' : '选择'}</span>
+        {selecting && selectedCount > 0 && <span className="album-action-bar__selection-count" aria-hidden="true">
+          {selectedCount > 99 ? '99+' : selectedCount}
+        </span>}
+      </button>
     </GlassButtonGroupItem>
     {!reader && !selecting && <GlassButtonGroupItem {...primaryProps} aria-label={primaryLabel} disabled={primaryDisabled}
       className="album-action-bar__primary" data-drag-active={dragActive || undefined}>
       <IconPlus aria-hidden="true" />{!workspace && <span>{primaryHint}</span>}
     </GlassButtonGroupItem>}
     {selecting && selectionActions.map(({ key, label: actionLabel, compactLabel, ariaLabel, icon, onClick, disabled, danger }) => (
-      <GlassButtonGroupItem key={key} aria-label={ariaLabel || actionLabel} title={ariaLabel || actionLabel}
-        className={`album-action-bar__selection-action${icon ? ' has-icon' : ''}${danger ? ' is-danger' : ''}`}
-        onClick={onClick} disabled={disabled}>
-        {icon}
-        <span className={compactLabel ? 'album-action-bar__selection-label has-compact-label' : 'album-action-bar__selection-label'}>{actionLabel}</span>
-        {compactLabel && <span className="album-action-bar__compact-label" aria-hidden="true">{compactLabel}</span>}
+      <GlassButtonGroupItem key={key} asChild
+        className={`album-action-bar__selection-action${icon ? ' has-icon' : ''}${danger ? ' is-danger' : ''}`}>
+        <button type="button" aria-label={ariaLabel || actionLabel} title={ariaLabel || actionLabel}
+          onClick={onClick} disabled={disabled}>
+          {icon}
+          <span className={compactLabel ? 'album-action-bar__selection-label has-compact-label' : 'album-action-bar__selection-label'}>{actionLabel}</span>
+          {compactLabel && <span className="album-action-bar__compact-label" aria-hidden="true">{compactLabel}</span>}
+        </button>
       </GlassButtonGroupItem>
     ))}
   </GlassButtonGroup>;

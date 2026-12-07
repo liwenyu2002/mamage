@@ -2,6 +2,7 @@ import FolderCoverImage from './FolderCoverImage';
 import useFolderCoverFan from './useFolderCoverFan';
 import GroupSymbol from './GroupSymbol';
 import CardActionMenu from './CardActionMenu';
+import { Checkbox } from '../components/liquid-glass/controls/Checkbox';
 import React from 'react';
 import { IconPlus, IconChevronRight, IconGridView, IconListView, IconStar, IconSimilarStack, IconSliders, IconGroupRescue, IconShare } from '../ui/icons';
 import { childFolders, directFolderAlbums, folderById, folderPath, groupAlbums, folderPreviewItems, ROOT_DROP_ID } from './folderTree';
@@ -105,7 +106,8 @@ export function CollectionCard({ group, groups = EMPTY, albums = EMPTY, onSelect
         coverCount={covers.length} visible={expanded && index === activeIndex} />)}
       </button>
     </div>
-    {selecting && <label className="collection-album-check"><input type="checkbox" aria-label={`选择文件夹 ${group.name}`} checked={selected} onChange={() => onToggle?.(group.id)} /><span aria-hidden="true" /></label>}
+    {selecting && <Checkbox className="collection-album-check" ariaLabel={`选择文件夹 ${group.name}`} size="lg"
+      shape="circle" color="#435162" checked={selected} onChange={() => onToggle?.(group.id)} />}
     <div className="acp-collection-tools" hidden={selecting}>
       <CardActionMenu name={group.name} subject="文件夹" triggerClass="acp-collection-glass-trigger" disabled={preview}
         open={menuOpen} setOpen={setMenuOpen} beforeOpen={fan.targetFolder}
@@ -130,16 +132,18 @@ export function AlbumShortcut({ album, group, groups = EMPTY, albums = EMPTY, su
   const images = summary ? summary.covers.slice(0, coverLimit)
     : (group ? items.slice(0, coverLimit) : [album]).map(item => item.image).filter(Boolean);
   const description = summary ? `共享文件夹 · ${summary.albumCount} 册` : undefined;
-  return <article {...sortDropProps} className={`acp-shortcut acp-shortcut-${group?.layout || 'album'}${group && dropTargetId === group.id ? ' is-drop-target' : ''}`} style={{ '--acp-accent': group?.color || '#515c67', '--acp-tint': group?.tint || '#e6e9ec' }}>
+  return <article {...sortDropProps} className={`acp-shortcut acp-shortcut-${group?.layout || 'album'}${selecting ? ' is-selecting' : ''}${group && dropTargetId === group.id ? ' is-drop-target' : ''}`} style={{ '--acp-accent': group?.color || '#515c67', '--acp-tint': group?.tint || '#e6e9ec' }}>
     <button type="button" className="acp-shortcut-open" {...sortDragProps} data-collection-id={group?.id} title={selecting ? name : `${name}${description ? `\n${description}` : ''}\n拖拽调整顺序`}
-    aria-pressed={selecting ? selected : undefined} aria-label={selecting ? `选择置顶 ${name}` : group ? `打开文件夹 ${name}` : `打开 ${name}`}
+    tabIndex={selecting ? -1 : undefined} aria-pressed={selecting ? selected : undefined} aria-label={selecting ? `选择置顶 ${name}` : group ? `打开文件夹 ${name}` : `打开 ${name}`}
     onClick={() => selecting ? onToggle?.() : group ? onSelect(group.id) : onOpen(album)}>
       <span className="acp-shortcut-media">{childCount ? <GroupSymbol group={group} /> : <span className="acp-shortcut-thumbs">{images.map((src, index) => <img src={src} alt="" key={index} draggable={false} />)}</span>}
         {group && <span className="acp-shortcut-symbol"><GroupSymbol group={group} /></span>}</span>
       <span className="acp-shortcut-copy"><strong>{name}</strong><span className="acp-shortcut-meta"><small>{description ?? (group ? childCount ? `${childCount} 个子文件夹 · ${items.length} 册` : `文件夹 · ${items.length} 册` : `相册 · ${album.count} 张`)}</small>
         <CardSharingStatus item={group || album} type={group ? '文件夹' : '相册'} /></span></span>
-      {(!onUnpin || selecting) && <IconChevronRight />}
+      {!onUnpin && !selecting && <IconChevronRight />}
     </button>
+    {selecting && <Checkbox className="collection-album-check" ariaLabel={`选择置顶 ${name}`} size="lg"
+      shape="circle" color="#435162" checked={selected} onChange={() => onToggle?.()} />}
     {!selecting && onUnpin && <CardActionMenu name={name} subject="置顶" triggerLabel={`更多置顶操作 ${name}`}
       triggerClass="acp-shortcut-menu-trigger" actions={[
         { label: '取消置顶', Icon: IconStar, select: onUnpin },

@@ -409,24 +409,55 @@ body.mamage-viewer-open .album-action-bar { visibility: hidden; }
   container-type: inline-size;
   font-family: system-ui, -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif;
 }
-.album-action-bar[data-contextual-selection] .album-action-bar__main { flex-wrap: nowrap; }
-.album-action-bar[data-contextual-selection] :is(.album-action-bar__select, .album-action-bar__selection-action) {
-  height: 44px; min-width: 44px; padding-inline: 12px; gap: 5px; font-size: 14px;
+/* Keep the live controls above the glass canvas throughout selection changes. */
+.album-action-bar[data-contextual-selection] .album-action-bar__main {
+  isolation: isolate;
+  max-inline-size: 100%;
+  flex-wrap: wrap;
+  justify-content: center;
 }
-.album-action-bar__selection-action.is-danger { color: var(--glass-danger-ink, #a13a3a); }
+.album-action-bar[data-contextual-selection] :is(.album-action-bar__select, .album-action-bar__selection-action) {
+  position: relative;
+  z-index: 0;
+  height: 44px;
+  min-width: 44px;
+  padding-inline: 5px;
+  gap: 3px;
+  color: var(--glass-ink);
+  font-size: 13px;
+}
+.album-action-bar[data-contextual-selection] .album-action-bar__select {
+  background: var(--glass-selection-rail);
+}
+.album-action-bar[data-contextual-selection] .album-action-bar__selection-action.is-danger {
+  color: var(--glass-danger-ink);
+}
 .album-action-bar__selection-count {
-  opacity: .72;
+  opacity: .8;
   font-size: 12px;
   font-variant-numeric: tabular-nums;
 }
-.album-action-bar__compact-label { display: none; }
+.album-action-bar__compact-label { display: inline; }
+.album-action-bar[data-contextual-selection] .album-action-bar__select svg,
+.album-action-bar__selection-label.has-compact-label { display: none; }
+.album-action-bar[data-contextual-selection] .album-action-bar__selection-action.has-icon {
+  flex-direction: column;
+  gap: 2px;
+  padding-inline: 3px;
+  font-size: 10px;
+  line-height: 1.2;
+}
+.album-action-bar__selection-action.has-icon > svg { width: 16px; height: 16px; }
 
-@container (max-width: 520px) {
-  .album-action-bar[data-contextual-selection] :is(.album-action-bar__select, .album-action-bar__selection-action) {
-    gap: 4px; padding-inline: 6px; font-size: 13px;
+@container (min-width: 521px) {
+  .album-action-bar[data-contextual-selection] :is(.album-action-bar__select, .album-action-bar__selection-action),
+  .album-action-bar[data-contextual-selection] .album-action-bar__selection-action.has-icon {
+    flex-direction: row;
+    gap: 5px;
+    padding-inline: 12px;
+    font-size: 14px;
   }
   .album-action-bar[data-contextual-selection] .album-action-bar__select svg,
-  .album-action-bar__selection-action.has-icon .album-action-bar__selection-label,
-  .album-action-bar__selection-label.has-compact-label { display: none; }
-  .album-action-bar__compact-label { display: inline; }
+  .album-action-bar__selection-label.has-compact-label { display: inline; }
+  .album-action-bar__compact-label { display: none; }
 }

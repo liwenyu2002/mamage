@@ -89,11 +89,21 @@
 }
 .album-desktop.has-collection-toolbar { padding-bottom: 170px; }
 .album-desktop.acp-page.acp-column-mode.has-collection-toolbar { padding-bottom: 90px; }
-.desktop-album.is-selected .project-card { outline: 2px solid #111; outline-offset: 3px; }
-.acp-collection.is-selected .acp-collection-glass, .acp-shortcut > button[aria-pressed='true'] { outline: 2px solid #111; outline-offset: 3px; }
+.album-desktop { --collection-selection-ring: #647383; }
+:root[data-glass-theme='dark'] .album-desktop { --collection-selection-ring: #a7b4c2; }
+:is(.desktop-album.is-selected .project-card, .acp-collection.is-selected .acp-collection-glass,
+  .acp-shortcut-open[aria-pressed='true']) {
+  outline: 1px solid var(--collection-selection-ring);
+  outline-offset: -1px;
+}
 .acp-collection.is-selecting .acp-collection-tools { display: none; }
 .acp-collection.is-selecting .acp-fan-viewport { pointer-events: none; }
 .acp-collection.is-selecting > .collection-album-check { top: auto; bottom: 6px; z-index: 40; }
+.acp-shortcut.is-selecting > .acp-shortcut-open { padding-inline-end: 48px; }
+.acp-shortcut.is-selecting > .collection-album-check {
+  top: calc(50% - 22px);
+  right: 5px;
+}
 .collection-album-check {
   position: absolute;
   z-index: 3;
@@ -103,29 +113,18 @@
   height: 44px;
   display: grid;
   place-items: center;
-  cursor: pointer;
-}
-.collection-album-check input { position: absolute; width: 100%; height: 100%; margin: 0; opacity: 0; cursor: pointer; }
-.collection-album-check > span {
-  width: 26px;
-  height: 26px;
-  border-radius: 7px;
-  background: #e8e8e8;
-  box-shadow: 3px 3px 5px #0003, -2px -2px 5px #fffd;
-  display: grid;
-  place-items: center;
   pointer-events: none;
 }
-.collection-album-check input:checked + span { box-shadow: inset 3px 3px 5px #c5c5c5, inset -3px -3px 5px #fff; }
-.collection-album-check input:checked + span::after {
+.collection-album-check [role='checkbox'] { pointer-events: auto; }
+.collection-album-check [role='checkbox']::after {
   content: '';
-  width: 6px;
-  height: 11px;
-  border: solid #111;
-  border-width: 0 2px 2px 0;
-  transform: translateY(-2px) rotate(45deg);
+  position: absolute;
+  inset: -8px;
 }
-.collection-album-check input:focus-visible + span { outline: 2px solid #111; outline-offset: 4px; }
+.collection-album-check [role='checkbox']:focus-visible {
+  outline: 2px solid var(--glass-focus);
+  outline-offset: 2px;
+}
 .collection-add-albums { display: flex; flex-direction: column; gap: 18px; }
 .collection-album-picker { max-height: min(420px, 48svh); overflow-y: auto; overscroll-behavior: contain; }
 .collection-album-picker > label { display: flex; align-items: center; gap: 12px; padding: 10px 2px; cursor: pointer; }
