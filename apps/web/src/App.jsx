@@ -137,7 +137,8 @@ try {
 function AppSession() {
   const stationSelectionRef = React.useRef(null);
   const route = useNavigation();
-  useNavigationScroll();
+  const contentRef = React.useRef(null);
+  useNavigationScroll(contentRef);
   const routeUrl = new URL(route.url, window.location.origin);
   const reviewingAlbumTransfer = Boolean(route.entry.views?.albumTransferReview);
   const routeQuery = routeUrl.searchParams.get('q') || '';
@@ -1146,7 +1147,7 @@ function AppSession() {
 
       </header>
 
-      <main className="mamage-content" style={{ padding: 'clamp(10px, 2.5vw, 24px)' }}>
+      <main ref={contentRef} className="mamage-content" style={{ padding: 'clamp(10px, 2.5vw, 24px)' }}>
         <div className="project-page">
           {currentProjectId && !isDemoPath ? <AlbumSharingStatus
             projectId={currentProjectId} unitId={workspaceInfo?.activeUnitId} suspended={workspacePanelOpen} /> : null}

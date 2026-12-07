@@ -18,7 +18,7 @@ export function useNavigationState(name, initialValue) {
   return [value, set];
 }
 
-export function useNavigationScroll() {
+export function useNavigationScroll(contentRef) {
   const route = useNavigation();
   React.useEffect(() => {
     if (route.kind === 'initial' && !route.entry.scroll) return undefined;
@@ -27,18 +27,30 @@ export function useNavigationScroll() {
     const stop = () => { stopped = true; cancelAnimationFrame(frame); observer?.disconnect(); };
     const restore = () => {
       if (stopped) return;
-      window.scrollTo({ left: x, top: y, behavior: 'instant' });
-      if (Math.abs(window.scrollY - y) < 2) stop();
+      const moved = Math.abs(window.scrollX - x) >= 2 || Math.abs(window.scrollY - y) >= 2;
+      if (moved) window.scrollTo({ left: x, top: y, behavior: 'instant' });
+      if (!x && !y) stop();
     };
-    // Lazy routes and paginated galleries may not have their final height on the first frame.
+    // The previous route can still provide enough height on the first frame. Keep watching
+    // until loading placeholders and paginated content have replaced it or the user takes over.
     observer = new ResizeObserver(() => { cancelAnimationFrame(frame); frame = requestAnimationFrame(restore); });
     observer.observe(document.body);
+    // A viewport-sized body can keep its box size while route content grows past it.
+    if (contentRef.current) observer.observe(contentRef.current);
     frame = requestAnimationFrame(restore);
     const timer = setTimeout(stop, 5000);
     window.addEventListener('wheel', stop, { passive: true });
     window.addEventListener('touchstart', stop, { passive: true });
     window.addEventListener('pointerdown', stop);
-    return () => { stop(); clearTimeout(timer); window.removeEventListener('wheel', stop); window.removeEventListener('touchstart', stop); window.removeEventListener('pointerdown', stop); };
+    window.addEventListener('keydown', stop);
+    return () => {
+      stop();
+      clearTimeout(timer);
+      window.removeEventListener('wheel', stop);
+      window.removeEventListener('touchstart', stop);
+      window.removeEventListener('pointerdown', stop);
+      window.removeEventListener('keydown', stop);
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps -- 只在历史条目切换时恢复滚动
   }, [route.entry.key]);
 }
