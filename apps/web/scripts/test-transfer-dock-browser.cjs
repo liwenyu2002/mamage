@@ -71,6 +71,36 @@ async function assertPanelFits(page, panel = page.locator('.station-panel')) {
     'Station panel stays within the viewport');
 }
 
+async function incoming(browser, viewport) {
+  const page = await openFixture(browser, { viewport }, false);
+  try {
+    const trigger = page.locator('.station-trigger');
+    const launcher = page.locator(root);
+    await page.evaluate(() => window.dispatchEvent(new CustomEvent('mamage-photo-drag-start')));
+    await page.locator(`${root}.is-dragging`).waitFor();
+    assert.equal(await trigger.getAttribute('aria-expanded'), 'false', 'Starting a photo drag keeps the station closed');
+
+    const transfer = await page.evaluateHandle(() => {
+      const payload = new DataTransfer();
+      payload.setData('application/x-mamage-photo', JSON.stringify({ id: 25, url: '/icons/icon-192.png' }));
+      return payload;
+    });
+    await launcher.dispatchEvent('dragover', { dataTransfer: transfer });
+    await page.locator(`${root}.is-drag-over`).waitFor();
+    assert.equal(await trigger.getAttribute('aria-expanded'), 'false', 'Hovering with a photo keeps the station closed');
+
+    await launcher.dispatchEvent('drop', { dataTransfer: transfer });
+    await page.waitForFunction(() => window.getStationTestIds().includes(25));
+    assert.equal(await trigger.getAttribute('aria-expanded'), 'false', 'Dropping a photo keeps the station closed');
+    assert.equal(await page.locator(`${root}:is(.is-dragging,.is-drag-over)`).count(), 0);
+    await trigger.click();
+    await page.getByRole(viewport.width <= 900 ? 'button' : 'menuitem', { name: '预览', exact: true }).click();
+    await page.locator('.transfer-media-item').nth(1).waitFor();
+  } finally {
+    await page.close();
+  }
+}
+
 async function mobile(browser) {
   const page = await openFixture(browser, { viewport: { width: 320, height: 360 }, hasTouch: true, isMobile: true }, false);
   try {
@@ -218,9 +248,11 @@ async function desktop(browser) {
     args: ['--use-angle=swiftshader', '--enable-unsafe-swiftshader'],
   } : {});
   try {
+    await incoming(browser, { width: 1150, height: 540 });
+    await incoming(browser, { width: 390, height: 720 });
     await mobile(browser);
     await desktop(browser);
-    console.log('Transfer dock touch, fan bounds, clear confirmation, editor drag and zoom passed.');
+    console.log('Incoming drop, transfer dock touch, fan bounds, clear confirmation, editor drag and zoom passed.');
   } finally {
     await browser.close();
   }

@@ -322,7 +322,6 @@ export default function TransferStation({ stationSelectionRef, onInternalShare, 
     e.dataTransfer.dropEffect = 'copy';
     setDragOver(true);
     setIsDraggingPhoto(true);
-    setOpen(true);
   }, []);
 
   const handleDragLeave = React.useCallback((e) => {
@@ -373,7 +372,6 @@ export default function TransferStation({ stationSelectionRef, onInternalShare, 
   React.useEffect(() => {
     const onDragStartEvt = () => {
       setIsDraggingPhoto(true);
-      setOpen(true);
     };
     const onDragEndEvt = () => {
       setIsDraggingPhoto(false);
