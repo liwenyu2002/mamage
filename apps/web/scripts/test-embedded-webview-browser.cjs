@@ -111,13 +111,13 @@ async function main() {
           await page.locator('.mamage-brand-button.is-project-title').click(); await page.waitForTimeout(500);
         }
         await page.locator('.mamage-user-chip').click(); await page.waitForTimeout(600);
-        const account = page.locator('.mamage-account-popover[data-glass-popup]'), ar = await account.boundingBox();
+        const account = page.locator('.mamage-account-popover[data-glass-css]'), ar = await account.boundingBox();
         check(ar.x >= 0 && ar.x + ar.width <= width + 1 && ar.y + ar.height <= 844, 'Account panel fits the viewport');
         check(await account.getByRole('button', { name: '账户信息', exact: true }).evaluate(el => {
           const r = el.getBoundingClientRect(); return el.contains(document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2));
         }), 'Account menu can be clicked');
         await page.locator('.mamage-header').getByRole('button', { name: '显示设置', exact: true }).click(); await page.waitForTimeout(600);
-        const settings = await page.locator('.mamage-header .glass-settings').boundingBox();
+        const settings = await page.locator('.mamage-header-settings-popover').boundingBox();
         check(settings.x >= 0 && settings.x + settings.width <= width + 1 && settings.y + settings.height <= 844, 'Settings panel fits the viewport');
         check((await page.locator('.mamage-topbar').boundingBox()).height <= 48, 'Opening menus does not wrap the header');
         await page.keyboard.press('Escape');

@@ -62,11 +62,11 @@ async function main() {
           const closed = await chip.boundingBox();
           const pageTop = await page.locator('.mamage-content').evaluate(el => el.getBoundingClientRect().top);
           await chip.press('Enter');
-          const popup = page.locator('.mamage-account-popover[data-glass-popup]');
+          const popup = page.locator('.mamage-account-popover[data-glass-css]');
           await popup.getByRole('button', { name: '账户信息', exact: true }).waitFor();
           assert.equal(await popup.locator('.mamage-account-summary .mamage-user-name').innerText(), name);
           const opened = await popup.boundingBox();
-          assert.ok(opened.height > closed.height + 100, 'The glass expands from the account button into its menu');
+          assert.ok(opened.height > closed.height + 100, 'The account panel has room for the menu rows');
           assert.ok(opened.x >= 0 && opened.x + opened.width <= width + 1, 'The menu fits the viewport');
           const openedPageTop = await page.locator('.mamage-content').evaluate(el => el.getBoundingClientRect().top);
           assert.ok(Math.abs(openedPageTop - pageTop) < 1, 'Opening the menu does not push content down');

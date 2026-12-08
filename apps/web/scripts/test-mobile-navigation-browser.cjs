@@ -110,7 +110,7 @@ async function main() {
             }
             await page.locator('.mamage-user-chip').click(); await page.waitForTimeout(650);
             assert.ok((await topbar.boundingBox()).height <= 48);
-            const account = page.locator('.mamage-account-popover[data-glass-popup]');
+            const account = page.locator('.mamage-account-popover[data-glass-css]');
             await account.getByText('学工与融媒体中心', { exact: true }).first().waitFor();
             const ar = await account.boundingBox(); assert.ok(ar.x >= 0 && ar.x + ar.width <= width + 1);
             assert.ok(await account.getByRole('button', { name: '账户信息', exact: true }).evaluate(el => {
@@ -119,7 +119,7 @@ async function main() {
             if (artifacts) await page.screenshot({ path: path.join(artifacts, `account-open-${albumView ? 'album' : 'home'}-${width}.png`) });
             await header.getByRole('button', { name: '显示设置', exact: true }).click(); await page.waitForTimeout(650);
             assert.equal(await page.locator('.mamage-user-chip').getAttribute('aria-expanded'), 'false');
-            const settings = await header.locator('.glass-settings').boundingBox();
+            const settings = await header.locator('.mamage-header-settings-popover').boundingBox();
             assert.ok(settings.x >= 0 && settings.x + settings.width <= width + 1);
             assert.ok((await topbar.boundingBox()).height <= 48);
             if (artifacts) await page.screenshot({ path: path.join(artifacts, `settings-open-${albumView ? 'album' : 'home'}-${width}.png`) });

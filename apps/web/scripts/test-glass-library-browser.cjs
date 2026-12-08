@@ -72,7 +72,7 @@ async function main() {
           assert.equal(await page.locator('.mamage-header').evaluate(el => getComputedStyle(el, '::before').content), 'none');
           await page.locator('.mamage-header').getByRole('button', { name: '显示设置', exact: true }).click();
           await page.waitForTimeout(700);
-          assert.ok(await page.locator('.mamage-header .glass-settings').evaluate(el => {
+          assert.ok(await page.locator('.mamage-header-settings-popover').evaluate(el => {
             const r = el.getBoundingClientRect(); return r.left >= 0 && r.right <= innerWidth;
           }), 'Header display settings must remain in the viewport');
           await page.keyboard.press('Escape');
@@ -83,7 +83,7 @@ async function main() {
             await oldPage.close();
           }
           await page.locator('.mamage-user-chip').click();
-          await page.locator('.mamage-account-popover[data-glass-popup]').waitFor();
+          await page.locator('.mamage-account-popover[data-glass-css]').waitFor();
           assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1));
           if (artifacts) await page.screenshot({ path: path.join(artifacts, `home-${style}-${width}.png`), animations: 'disabled' });
           await page.goto(server.url + '/?projectId=9001&photoId=11');
