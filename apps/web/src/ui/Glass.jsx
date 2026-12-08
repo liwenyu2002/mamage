@@ -3,11 +3,11 @@ import { GlassTabs } from '../components/liquid-glass/glass-tabs';
 import { IconSliders } from './icons';
 import { Check, ChevronLeft, ChevronRight, Layers, Menu, X } from 'lucide-react';
 import { GlassPopover, GlassPopoverTrigger, GlassPopoverContent, GlassPopoverTitle, GlassPopoverClose } from '../components/liquid-glass/glass-popover';
-import { DEFAULT_GLASS_BLUR, GLASS_APPEARANCE_KEY, GLASS_APPEARANCE_EVENT, GLASS_BLUR_LEVELS, readGlassAppearance, normalizeGlassAppearance,
+import { GLASS_APPEARANCE_KEY, GLASS_APPEARANCE_EVENT, GLASS_BLUR_LEVELS, readGlassAppearance, normalizeGlassAppearance,
   applyGlassAppearance, saveGlassAppearance } from './glassAppearance';
 
 export function HeaderNavigationMenu({ open, onOpenChange, children }) {
-  return <GlassPopover from="anchor" open={open} onOpenChange={onOpenChange} modal={false}>
+  return <GlassPopover rendering="css" open={open} onOpenChange={onOpenChange} modal={false}>
     <GlassPopoverTrigger className="mamage-header-nav-trigger" aria-label="打开导航">
       <Menu aria-hidden="true" />
     </GlassPopoverTrigger>
@@ -72,7 +72,7 @@ export function GlassAccountMenu({ label, triggerContent, compactContent, open, 
   };
 
   return <div className="mamage-user-menu" data-open={open} data-compact={compact}>
-    <GlassPopover from="anchor" modal={false} open={open} onOpenChange={next => {
+    <GlassPopover rendering="css" modal={false} open={open} onOpenChange={next => {
       if (next) setShowWorkspaces(false);
       onOpenChange?.(next);
     }}>
@@ -155,8 +155,7 @@ function DisplaySettingsFields({ appearance, onChange, darkLabel = '深色外观
 
 export function HeaderDisplaySettings({ appearance, onChange, open, onOpenChange }) {
   return <div className="glass-settings-slot mamage-header-settings-slot">
-    <GlassPopover from="anchor" tempo="quick" modal={false} open={open} onOpenChange={onOpenChange}
-      surfaceBlurScale={appearance.blur / DEFAULT_GLASS_BLUR}>
+    <GlassPopover rendering="css" modal={false} open={open} onOpenChange={onOpenChange}>
       <GlassPopoverTrigger className="glass-settings-trigger" title="显示设置" aria-label="显示设置">
         <IconSliders aria-hidden="true" />
       </GlassPopoverTrigger>

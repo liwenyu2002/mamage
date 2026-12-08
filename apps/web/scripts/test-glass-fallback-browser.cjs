@@ -136,7 +136,7 @@ async function main() {
             let opacity = 1;
             for (let element = node; element; element = element.parentElement) opacity *= Number(getComputedStyle(element).opacity);
             if (pseudo) opacity *= Number(css.opacity);
-            return { ink, inkColor, renderedGlass, popup, popupFrame, tintedGroup, backgroundColor: css.backgroundColor, backgroundImage: css.backgroundImage, rgba,
+            return { ink, inkColor, renderedGlass, cssGlass: node.hasAttribute('data-glass-css'), popup, popupFrame, tintedGroup, backgroundColor: css.backgroundColor, backgroundImage: css.backgroundImage, rgba,
               alpha: rgba[3] / 255, effectiveAlpha: rgba[3] / 255 * opacity, opacity,
               backdropFilter: css.backdropFilter || css.webkitBackdropFilter || 'none',
               content: css.content, display: css.display, visibility: css.visibility,
@@ -150,7 +150,10 @@ async function main() {
           if (pseudo) check(material.content !== 'none', `${name}: pseudo material is absent`);
           check(fallback ? material.rootFallback === 'true' : material.rootFallback === null,
             `${name}: root fallback should be ${fallback ? 'true' : 'absent'}, got ${material.rootFallback}`);
-          if (material.renderedGlass) {
+          if (material.cssGlass) {
+            check(material.backdropFilter === 'none' && material.effectiveAlpha >= .95,
+              `${name}: lightweight glass should stay readable without a live backdrop`);
+          } else if (material.renderedGlass) {
             check(!fallback, `${name}: GPU material unexpectedly active in the no-WebGL fixture`);
             check(material.alpha === 0 && material.backdropFilter === 'none',
               `${name}: rendered glass host should leave its CSS fill and backdrop transparent`);
@@ -163,16 +166,14 @@ async function main() {
             check(material.alpha >= .99 && material.backdropFilter === 'none',
               `${name}: tinted button group lost its solid CSS fallback`);
           } else {
-            const readableAlpha = { 'display-settings': .82, navigation: .82, account: .82,
-              'album-card-menu': .86, 'site-dark-menu': .86, 'album-actions': .97, 'site-dark-album-actions': .97,
-              'site-dark-settings': .86, 'site-dark-navigation': .86, 'site-dark-account': .86,
+            const readableAlpha = { 'album-card-menu': .86, 'site-dark-menu': .86, 'album-actions': .97, 'site-dark-album-actions': .97,
               'album-selection-actions': .82, 'create-album-dialog': .82, 'share-album-dialog': .82,
               'site-dark-edit-dialog': .86, 'viewer-dark-settings': .86, 'viewer-dark-details': .86 }[name];
             check(material.backdropFilter !== 'none', `${name}: normal CSS material lost its backdrop`);
             if (!readableAlpha) check(material.alpha < .9, `${name}: normal CSS material became opaque`);
             if (readableAlpha) check(Math.abs(material.alpha - readableAlpha) < .01, `${name}: expected normal readable alpha ${readableAlpha}, got ${material.alpha}`);
           }
-          if ((fallback || material.tintedGroup) && !pseudo && material.alpha > 0) {
+          if ((fallback || material.cssGlass || material.tintedGroup) && !pseudo && material.alpha > 0) {
             const dark = material.theme === 'dark';
             const over = ([r, g, b], alpha, base) => [r, g, b].map((channel, i) => channel * alpha + base[i] * (1 - alpha));
             const luminance = rgb => rgb.map(channel => channel / 255)
@@ -233,16 +234,16 @@ async function main() {
         await step('display-settings', async () => {
           await home();
           await page.locator('.mamage-header').getByRole('button', { name: '显示设置', exact: true }).click();
-          await inspect('display-settings', '.mamage-header-settings-popover[data-glass-popup]');
+          await inspect('display-settings', '.mamage-header-settings-popover[data-glass-css]');
         });
         await step('navigation', async () => {
           await home(); await page.getByRole('button', { name: '打开导航', exact: true }).click();
-          await inspect('navigation', '.mamage-header-nav-popover[data-glass-popup]');
+          await inspect('navigation', '.mamage-header-nav-popover[data-glass-css]');
         });
         await step('account', async () => {
           await home(); await page.locator('.mamage-user-chip').click();
           await page.getByRole('button', { name: '退出账号', exact: true }).waitFor();
-          await inspect('account', '.mamage-account-popover[data-glass-popup]');
+          await inspect('account', '.mamage-account-popover[data-glass-css]');
         });
         await step('workspace-dock', async () => {
           await home();
@@ -324,14 +325,14 @@ async function main() {
           check(siteTheme.body.slice(0, 3).every(value => value < 80), 'Site background stayed light');
           check(siteTheme.title.slice(0, 3).every(value => value > 180), 'Site heading is not readable in dark mode');
           check(siteTheme.folderTitle.slice(0, 3).every(value => value > 180), 'Folder heading is not readable in dark mode');
-          await inspect('site-dark-settings', '.mamage-header-settings-popover[data-glass-popup]');
+          await inspect('site-dark-settings', '.mamage-header-settings-popover[data-glass-css]');
           await page.keyboard.press('Escape');
           await page.getByRole('button', { name: '打开导航', exact: true }).click();
-          await inspect('site-dark-navigation', '.mamage-header-nav-popover[data-glass-popup]');
+          await inspect('site-dark-navigation', '.mamage-header-nav-popover[data-glass-css]');
           await page.keyboard.press('Escape');
           await page.locator('.mamage-user-chip').click();
           await page.getByRole('button', { name: '退出账号', exact: true }).waitFor();
-          await inspect('site-dark-account', '.mamage-account-popover[data-glass-popup]');
+          await inspect('site-dark-account', '.mamage-account-popover[data-glass-css]');
           await page.keyboard.press('Escape');
           await page.screenshot({ path: path.join(output, `${prefix}-site-dark.png`), animations: 'disabled' });
           await page.reload();

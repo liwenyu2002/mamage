@@ -23,12 +23,14 @@
 // Without WebGL2 it is a plain frosted panel.
 
 import { Popover, PopoverClose, PopoverContent, PopoverDescription, PopoverTitle, PopoverTrigger, type PopoverProps } from '@ui-sdk/react/popover'
-import { Children, useContext, type ComponentProps, type ReactElement, type ReactNode } from 'react'
+import { Children, createContext, useContext, type ComponentProps, type ReactElement, type ReactNode } from 'react'
 
 import type { GlassTempo } from './engine'
 import { GlassPopupAnchor, GlassPopupContext, GlassPopupSurface, OVER_CENTER, OVER_EDGE, spellLabel, useGlassPopup, type GlassPopupFrom } from './glass-popup'
 
 export type GlassPopoverProps = PopoverProps & {
+  /** Use a frosted CSS surface with a short transition and no live backdrop sampling. */
+  rendering?: 'canvas' | 'css'
   /**
    * Which way the popover comes into place. `bottom` (default): the button is thrown up and the
    * popover comes up from below. `top`: it comes down from above. `anchor`: both axes grow
@@ -76,11 +78,56 @@ const OVER = {
   edge: OVER_EDGE,
 }
 
-export function GlassPopover({ children, from = 'bottom', tempo, onRevealProgress, softwarePanelPixelRatio, surfaceBlurScale, ...options }: GlassPopoverProps) {
+const CssPopoverContext = createContext(false)
+
+const CSS_SURFACE = `
+[data-glass-css] {
+  margin: 0;
+  background: var(--glass-fallback-fill, rgb(248 249 250 / .97));
+  border: 1px solid var(--glass-line, rgb(0 0 0 / .1));
+  box-shadow: var(--glass-floating-edge, inset 0 1px 0 rgb(255 255 255 / .55)), 0 12px 28px rgb(0 0 0 / .15);
+  color: var(--glass-ink, #171717);
+  transition: opacity 100ms ease-out, translate 120ms ease-out;
+}
+[data-glass-css]:is([data-starting-style], [data-ending-style]) {
+  opacity: 0;
+  translate: 0 -4px;
+}
+[data-glass-css][data-ending-style] { transition-duration: 100ms; }
+[data-glass-css-trigger] {
+  background: var(--glass-floating-material, rgb(255 255 255 / .6));
+  border-color: var(--glass-control-line, rgb(0 0 0 / .1));
+  box-shadow: var(--glass-floating-edge, inset 0 1px 0 rgb(255 255 255 / .55)), 0 2px 6px rgb(0 0 0 / .08);
+  color: var(--glass-ink, #171717);
+}
+[data-glass-css-trigger]:is(:hover, [aria-expanded='true']) {
+  background: var(--glass-control-hover, rgb(255 255 255 / .8));
+}
+@media (prefers-reduced-motion: reduce) {
+  [data-glass-css] { transition: none; }
+}
+`
+
+export function GlassPopover({ rendering = 'canvas', ...props }: GlassPopoverProps) {
+  if (rendering === 'canvas') return <CanvasPopover {...props} />
+  const { children, from, tempo, onRevealProgress, softwarePanelPixelRatio, surfaceBlurScale, ...options } = props
+  return (
+    <Popover {...options}>
+      <style href="liquid-glass-popover-css" precedence="default">{CSS_SURFACE}</style>
+      <GlassPopupContext.Provider value={null}>
+        <CssPopoverContext.Provider value={true}>{children}</CssPopoverContext.Provider>
+      </GlassPopupContext.Provider>
+    </Popover>
+  )
+}
+
+function CanvasPopover({ children, from = 'bottom', tempo, onRevealProgress, softwarePanelPixelRatio, surfaceBlurScale, ...options }: Omit<GlassPopoverProps, 'rendering'>) {
   const popup = useGlassPopup({ opening: 'morph', from, tempo, onRevealProgress, softwarePanelPixelRatio, surfaceBlurScale })
   return (
     <Popover {...options}>
-      <GlassPopupContext.Provider value={popup}>{children}</GlassPopupContext.Provider>
+      <GlassPopupContext.Provider value={popup}>
+        <CssPopoverContext.Provider value={false}>{children}</CssPopoverContext.Provider>
+      </GlassPopupContext.Provider>
     </Popover>
   )
 }
@@ -88,16 +135,18 @@ export function GlassPopover({ children, from = 'bottom', tempo, onRevealProgres
 /** The button that unfolds into the popover: Select's button, in Button's glass with its light and shadow. */
 export function GlassPopoverTrigger({ children, className = '', asChild = false, ...rest }: GlassPopoverTriggerProps) {
   const popup = useContext(GlassPopupContext)
+  const css = useContext(CssPopoverContext)
   if (asChild) return <PopoverTrigger render={Children.only(children) as ReactElement} {...rest} />
   return (
     <PopoverTrigger
-      data-glass-host=""
+      data-glass-host={css ? undefined : ''}
+      data-glass-css-trigger={css ? '' : undefined}
       className={`inline-flex h-12 shrink-0 cursor-pointer items-center justify-center gap-2 rounded-full border border-black/10 bg-white/60 px-5 text-[15px] font-medium whitespace-nowrap text-neutral-900 outline-none select-none focus-visible:ring-2 focus-visible:ring-glass-focus focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-40 dark:border-white/15 dark:bg-white/10 dark:text-white data-[glass-tone=dark]:text-white data-[glass-tone=light]:text-neutral-900 [&_svg]:size-4 [&_svg]:shrink-0 ${className}`}
       {...rest}
     >
       {popup && <GlassPopupAnchor popup={popup} />}
       {/* One element: the label goes as the glass leaves, and its text comes back letter by letter. */}
-      <span className="inline-flex items-center gap-[inherit]">{spellLabel(children)}</span>
+      <span className="inline-flex items-center gap-[inherit]">{css ? children : spellLabel(children)}</span>
     </PopoverTrigger>
   )
 }
@@ -105,9 +154,11 @@ export function GlassPopoverTrigger({ children, className = '', asChild = false,
 /** The popover, around its button (`over="edge"`: from its edge) and centred on it unless `align` says otherwise. Its children are yours. Pass `sideOffset` to place it yourself. */
 export function GlassPopoverContent({ children, className = '', over = 'center', side = 'bottom', align = 'center', sideOffset, ...rest }: GlassPopoverContentProps) {
   const popup = useContext(GlassPopupContext)
+  const css = useContext(CssPopoverContext)
   return (
     <PopoverContent
-      data-glass-popup=""
+      data-glass-popup={css ? undefined : ''}
+      data-glass-css={css ? '' : undefined}
       data-glass-skip=""
       side={over === 'center' ? 'bottom' : side}
       align={align}

@@ -323,8 +323,10 @@ async function checkViewport(browser, base, viewport, images) {
       await assertExpanded(account, true);
       const switchWorkspace = page.getByRole('button', { name: '切换工作空间' });
       await switchWorkspace.waitFor();
-      const accountPopup = page.locator('.mamage-account-popover[data-glass-popup]');
+      const accountPopup = page.locator('.mamage-account-popover[data-glass-css]');
       await accountPopup.waitFor();
+      assert.equal(await accountPopup.locator(':scope > canvas').count(), 0);
+      assert.equal(await account.locator(':scope > canvas').count(), 0);
       await switchWorkspace.focus();
       assert.match(await switchWorkspace.innerText(), new RegExp(workspaceName));
       assert.equal(await switchWorkspace.locator('canvas, [data-glass-host]').count(), 0, 'Workspace picker shares the account surface');
@@ -347,8 +349,9 @@ async function checkViewport(browser, base, viewport, images) {
       const appearance = page.getByRole('dialog', { name: '显示设置', exact: true });
       const dark = appearance.getByRole('checkbox', { name: '深色外观' });
       await dark.waitFor();
-      const hasWebGL = await page.evaluate(() => Boolean(document.createElement('canvas').getContext('webgl2')));
-      if (hasWebGL) assert.equal(await settings.getAttribute('data-glass-tempo'), 'quick');
+      assert.equal(await appearance.getAttribute('data-glass-css'), '');
+      assert.equal(await appearance.locator(':scope > canvas').count(), 0);
+      assert.equal(await settings.locator(':scope > canvas').count(), 0);
       await capture(page, viewport.width, 'settings');
       await page.keyboard.press('Tab');
       await assertFocused(appearance.getByRole('button', { name: '关闭显示设置', exact: true }));
@@ -456,7 +459,9 @@ async function checkHeaderGlassNavigation(browser, base, images) {
     await navigation.tap();
     const menu = page.getByRole('dialog', { name: '导航', exact: true });
     await menu.waitFor();
-    assert.equal(await menu.getAttribute('data-glass-popup'), '');
+    assert.equal(await menu.getAttribute('data-glass-css'), '');
+    assert.equal(await menu.locator(':scope > canvas').count(), 0);
+    assert.equal(await navigation.locator(':scope > canvas').count(), 0);
     await page.waitForFunction(x => document.querySelector('.mamage-header .mamage-nav-search-group').getBoundingClientRect().x > x + 12, closedX);
     await button(menu, '关闭导航').tap();
     await menu.waitFor({ state: 'hidden' });
