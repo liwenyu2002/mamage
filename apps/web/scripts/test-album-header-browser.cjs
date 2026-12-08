@@ -326,7 +326,8 @@ async function checkViewport(browser, base, viewport, images) {
       const accountPopup = page.locator('.mamage-account-popover[data-glass-css]');
       await accountPopup.waitFor();
       assert.equal(await accountPopup.locator(':scope > canvas').count(), 0);
-      assert.equal(await account.locator(':scope > canvas').count(), 0);
+      assert.equal(await account.getAttribute('data-glass-host'), '');
+      assert.equal(await account.locator(':scope > canvas').count(), 1);
       await switchWorkspace.focus();
       assert.match(await switchWorkspace.innerText(), new RegExp(workspaceName));
       assert.equal(await switchWorkspace.locator('canvas, [data-glass-host]').count(), 0, 'Workspace picker shares the account surface');
@@ -351,7 +352,8 @@ async function checkViewport(browser, base, viewport, images) {
       await dark.waitFor();
       assert.equal(await appearance.getAttribute('data-glass-css'), '');
       assert.equal(await appearance.locator(':scope > canvas').count(), 0);
-      assert.equal(await settings.locator(':scope > canvas').count(), 0);
+      assert.equal(await settings.getAttribute('data-glass-host'), '');
+      assert.equal(await settings.locator(':scope > canvas').count(), 1);
       await capture(page, viewport.width, 'settings');
       await page.keyboard.press('Tab');
       await assertFocused(appearance.getByRole('button', { name: '关闭显示设置', exact: true }));

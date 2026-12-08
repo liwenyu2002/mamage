@@ -73,7 +73,7 @@
 :root .mamage-user-menu[data-open='true'] .mamage-user-chevron { transform: rotate(90deg); }
 .mamage-user-menu-panel { display: grid; gap: 3px; min-width: 0; }
 :root .mamage-user-menu > :is(.mamage-user-chip, .mamage-account-popover) { pointer-events: auto; }
-:root .mamage-user-chip > span { width: 100%; min-width: 0; justify-content: inherit; gap: inherit; }
+:root .mamage-user-chip > span { display: inline-flex; align-items: center; width: 100%; min-width: 0; justify-content: inherit; gap: inherit; }
 .mamage-account-heading-main { display: flex; align-items: center; min-width: 0; }
 .mamage-account-back { display: grid; place-items: center; width: 36px; height: 40px; flex: none; color: inherit; border: 0; border-radius: 10px; background: none; cursor: pointer; }
 .mamage-account-back svg { width: 18px; height: 18px; }
