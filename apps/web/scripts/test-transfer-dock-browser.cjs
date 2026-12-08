@@ -76,6 +76,14 @@ async function incoming(browser, viewport) {
   try {
     const trigger = page.locator('.station-trigger');
     const launcher = page.locator(root);
+    const nativeImage = await page.evaluateHandle(() => {
+      const payload = new DataTransfer();
+      payload.setData('text/uri-list', location.origin + '/icons/icon-192.png');
+      return payload;
+    });
+    await launcher.dispatchEvent('drop', { dataTransfer: nativeImage });
+    assert.deepEqual(await page.evaluate(() => window.getStationTestIds()), [23]);
+    assert.equal(await page.getByText('未识别到可存入中转站的照片', { exact: true }).count(), 0);
     await page.evaluate(() => window.dispatchEvent(new CustomEvent('mamage-photo-drag-start')));
     await page.locator(`${root}.is-dragging`).waitFor();
     assert.equal(await trigger.getAttribute('aria-expanded'), 'false', 'Starting a photo drag keeps the station closed');

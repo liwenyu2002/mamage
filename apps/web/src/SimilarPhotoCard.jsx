@@ -1,14 +1,18 @@
 import React from 'react';
 import { buildPhotoFocusUrl } from './utils/photoFocus';
+import { photoThumbnailDragProps } from './utils/photoDrag';
 import { IconTrash } from './ui/icons';
 import { getPhotoAiScore, getPhotoAiLabel, getPhotoAiQuality, getAISelectionLabel, getAISelectionColor, formatAiQualityTooltip } from './utils/photoQuality';
 import './SimilarPhotoCard.css';
 
-export default function SimilarPhotoCard({ id, photo, projectId, demo, best, tied, selectable, selecting, selected, deleting, onToggle, onDelete, onOpen }) {
+export default function SimilarPhotoCard({ id, photo, projectId, projectTitle, demo, best, tied, selectable, selecting, selected, deleting, onToggle, onDelete, onOpen }) {
   const name = photo?.title || photo?.originalFilename || photo?.name || `#${id}`;
   const thumb = photo?.thumbUrl || photo?.thumbSrc || photo?.url || photo?.originalSrc;
   const sourceAlbum = photo?.projectId ?? photo?.project_id ?? projectId;
   const href = photo && buildPhotoFocusUrl(sourceAlbum, id, { demo });
+  const dragProps = photoThumbnailDragProps(demo ? null : photo, {
+    projectId: sourceAlbum, projectTitle: String(sourceAlbum) === String(projectId) ? projectTitle : undefined,
+  });
   const score = getPhotoAiScore(photo);
   const tier = getPhotoAiLabel(photo);
   const quality = getPhotoAiQuality(photo);
@@ -17,14 +21,14 @@ export default function SimilarPhotoCard({ id, photo, projectId, demo, best, tie
   const scoreLabel = `${label} ${score}`;
   const badgeClass = `similarity-thumb-ai${best ? ' is-best' : ''}`;
   const badgeStyle = best ? undefined : {color:getAISelectionColor(tier)};
-  const image = thumb ? <img src={thumb} alt="" loading="lazy" className="similarity-thumb-img" /> : <div className="similarity-thumb-empty" />;
+  const image = thumb ? <img src={thumb} alt="" loading="lazy" draggable={false} className="similarity-thumb-img" /> : <div className="similarity-thumb-empty" />;
   const toggle = () => onToggle(String(id));
 
   return <div className={`similarity-thumb${selected ? ' is-selected' : ''}`}>
     {selecting && selectable
-      ? <button type="button" className="similarity-photo-open" aria-label={`选择照片 ${name}`} aria-pressed={selected} onClick={toggle}>{image}</button>
+      ? <button type="button" className="similarity-photo-open" aria-label={`选择照片 ${name}`} aria-pressed={selected} onClick={toggle} {...dragProps}>{image}</button>
       : href
-        ? <a href={href} target="_blank" rel="noopener noreferrer" className="similarity-photo-open" aria-label={`打开照片 ${name}`}
+        ? <a href={href} target="_blank" rel="noopener noreferrer" className="similarity-photo-open" aria-label={`打开照片 ${name}`} {...dragProps}
           onClick={String(sourceAlbum) === String(projectId) ? event => onOpen(event, thumb) : undefined}>{image}</a>
         : image}
     {selectable && selecting && <label className="similarity-select-mark">

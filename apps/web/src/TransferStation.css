@@ -10,6 +10,7 @@
 }
 .station-launcher.is-desktop { z-index: 2000; }
 .station-launcher.is-mobile { z-index: 2140; }
+body:has(.detail-sim-modal) .station-launcher.is-dragging { z-index: 10001; }
 .station-panel {
   border: var(--liquid-glass-stroke-width, 1px) solid var(--liquid-glass-border, #ddd);
   background: var(--liquid-glass-material-readable, #fff);

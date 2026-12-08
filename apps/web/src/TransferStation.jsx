@@ -355,6 +355,8 @@ export default function TransferStation({ stationSelectionRef, onInternalShare, 
 
   const handleDrop = React.useCallback((e) => {
     if (hasDragType(e.dataTransfer, STATION_PHOTO_DRAG_TYPE)) return;
+    const isPhotoDrag = hasDragType(e.dataTransfer, PHOTO_DRAG_TYPE);
+    if (!isPhotoDrag && !hasDragType(e.dataTransfer, 'application/json')) return;
     e.preventDefault();
     setDragOver(false);
     setIsDraggingPhoto(false);
@@ -362,7 +364,7 @@ export default function TransferStation({ stationSelectionRef, onInternalShare, 
 
     const items = readDraggedPhotos(e.dataTransfer);
     if (!items.length) {
-      Toast.warning('未识别到可存入中转站的照片');
+      if (isPhotoDrag) Toast.warning('未识别到可存入中转站的照片');
       return;
     }
 
@@ -578,7 +580,7 @@ export default function TransferStation({ stationSelectionRef, onInternalShare, 
     {launcher}
   </>, document.body);
 
-  return <>
+  return ReactDOM.createPortal(<>
     {resumedTaskTray}{shareLinkDialog}
     <GlassDropdownMenu over="edge" from="anchor" tempo="quick" open={open && view !== 'preview'} modal={false}
       onOpenChange={next => {
@@ -613,5 +615,5 @@ export default function TransferStation({ stationSelectionRef, onInternalShare, 
         ])}
       </GlassDropdownMenuContent>
     </GlassDropdownMenu>
-  </>;
+  </>, document.body);
 }

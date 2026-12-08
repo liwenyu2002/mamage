@@ -306,6 +306,7 @@ export default function ViewerToneImage({
         <img
           src={renderedSrc}
           alt=""
+          draggable={imgProps.draggable}
           className={`${className || ''} viewer-adjusted-render`}
           style={canvasStyle}
           aria-hidden="true"

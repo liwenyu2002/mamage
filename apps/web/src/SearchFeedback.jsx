@@ -2,6 +2,7 @@ import React from 'react';
 import SearchMatchText from './SearchMatchText';
 import PhotoAlbumLink from './PhotoAlbumLink';
 import { formatVideoSemanticTime } from './utils/videoTime';
+import { photoThumbnailDragProps } from './utils/photoDrag';
 import { Button, Empty } from './ui';
 import { IconChevronRight, IconFaceScan, IconSimilarStack, IconSparkleAI } from './ui/icons';
 import './searchFeedback.css';
@@ -81,8 +82,9 @@ export function PhotoSearchResult({ photo, index, demo, previewInAlbum = false, 
     : `${title} · ${photo.title || photo.projectName || photo.id}`;
   return <article className="app-photo-search-card search-result-enter" style={{ '--search-order': index % 8 }}>
     <button type="button" className="search-preview-button" disabled={!canPreview} onClick={() => onPreview(photo)}
+      {...photoThumbnailDragProps(demo ? null : photo)}
       title={canPreview ? title : undefined} aria-label={previewLabel} aria-describedby={descriptionId}>
-      {photo.thumbUrl ? <img src={photo.thumbUrl} alt="" loading="lazy" decoding="async" /> : !video && <IconSimilarStack />}
+      {photo.thumbUrl ? <img src={photo.thumbUrl} alt="" loading="lazy" decoding="async" draggable={false} /> : !video && <IconSimilarStack />}
       {video && <span className="search-media-badge" aria-hidden="true">▶ 视频</span>}
     </button>
     <PhotoAlbumLink projectId={photo.projectId} photoId={photo.id} demo={demo} onNavigate={onAlbum}

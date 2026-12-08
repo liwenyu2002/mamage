@@ -22,6 +22,9 @@ const makeAlbum = (projectId, firstId, name) => {
 const source = makeAlbum(sourceId, 1000, '当前相册');
 const cross = makeAlbum(crossId, 2000, '另一相册');
 const [matching] = source.images;
+const adjusted = { ...source.images[1], adjustments: { version: 3, exposure: 0.7 } };
+const scopedMatch = source.images[2];
+const globalMatch = { ...source.images[3], projectName: source.name };
 const late = source.images[120], other = cross.images[120];
 const members = [matching, late, other];
 const missingId = 9999;
@@ -61,6 +64,9 @@ async function withSimilarity(run) {
     await context.route('**/*', route => {
       const req = route.request(), url = new URL(req.url()), endpoint = url.pathname;
       if (url.origin !== base) return route.abort();
+      if (endpoint === `/api/photos/${adjusted.id}/rendered` && req.method() === 'POST') {
+        return route.fulfill({ contentType: 'image/jpeg', headers: { 'X-MaMage-Tone-Engine': 'mamage-tone-v3-srgb' }, body: picture });
+      }
       if (!['GET', 'HEAD', 'OPTIONS'].includes(req.method())) { writes.push(endpoint); return route.abort(); }
       if (!endpoint.startsWith('/api/')) return route.continue();
       const send = json => route.fulfill({ json });
@@ -70,9 +76,20 @@ async function withSimilarity(run) {
       if (endpoint === '/api/workspaces') return send({ enabled: true, activeUnitId: 1, units: [{ id: 1, name: '测试', role: 'manager' }] });
       if (endpoint === `/api/projects/${sourceId}`) return send(source);
       if (endpoint === `/api/projects/${crossId}`) return send(cross);
+      if (endpoint === '/api/album-desktop') return send({
+        albums: [source], groups: [{ id: 'events', name: '测试文件夹', projectIds: [sourceId] }],
+        scope: { userId: 7, unitId: 1 }, preferences: { pins: [], colors: {} },
+      });
       if (endpoint === '/api/photos/search') {
-        const { projectId, ...legacyMeta } = matching;
-        return send({ list: [legacyMeta], total: 1, hasMore: false, search: { scope: { type: 'album', id: String(projectId) } } });
+        const folderId = url.searchParams.get('folderId');
+        const projectId = url.searchParams.get('projectId');
+        if (folderId) return send({ list: [scopedMatch], total: 1, search: { scope: { type: 'folder', id: folderId } } });
+        if (!projectId) return send({ list: [globalMatch], total: 1 });
+        if (url.searchParams.get('q') === '调色') return send({
+          list: [adjusted], total: 1, search: { scope: { type: 'album', id: projectId } },
+        });
+        const { projectId: ignoredProjectId, ...legacyMeta } = matching;
+        return send({ list: [legacyMeta], total: 1, hasMore: false, search: { scope: { type: 'album', id: String(sourceId) } } });
       }
       if (endpoint === '/api/similarity/groups/simple') return send({ groups: [[...members.map(photo => photo.id), missingId]] });
       if (endpoint === `/api/photos/${late.id}`) return send(late);
@@ -168,5 +185,49 @@ test('explicit locate links work by click, Tab and Enter and preserve batch sele
     await checkbox.press('Space');
     assert.equal(await thumb.getAttribute('aria-pressed'), 'false');
     assert.equal(context.pages().length, 1);
+  });
+});
+
+test('similarity and search thumbnails drop into the closed transfer station', async () => {
+  await withSimilarity(async ({ page, previewLink, assertSource }) => {
+    const trigger = page.locator('.station-trigger');
+    const dropPhoto = async (source, photo) => {
+      await trigger.waitFor();
+      await source.scrollIntoViewIfNeeded();
+      const from = await source.boundingBox();
+      const x = from.x + from.width / 2, y = from.y + from.height / 2;
+      await page.mouse.move(x, y);
+      await page.mouse.down();
+      await page.mouse.move(x + 14, y, { steps: 3 });
+      try {
+        await page.locator('.station-launcher.is-dragging').waitFor();
+        assert.equal(await trigger.getAttribute('aria-expanded'), 'false');
+        const to = await trigger.boundingBox();
+        const tx = to.x + to.width / 2, ty = to.y + to.height / 2;
+        assert.ok(await trigger.evaluate((button, { tx, ty }) =>
+          button.contains(document.elementFromPoint(tx, ty)), { tx, ty }), 'The transfer target receives the drag above the dialog');
+        await page.mouse.move(tx, ty, { steps: 4 });
+        await page.mouse.move(tx, ty);
+      } finally {
+        await page.mouse.up();
+      }
+      await page.waitForFunction(id => JSON.parse(localStorage.getItem('photo-transfer-selection:7') || '[]')
+        .some(item => item.id === id), photo.id);
+      const stored = await page.evaluate(id => JSON.parse(localStorage.getItem('photo-transfer-selection:7'))
+        .find(item => item.id === id), photo.id);
+      assert.equal(String(stored.projectId), String(photo.projectId));
+      assert.equal(new URL(stored.url, base).pathname, photo.url);
+      assert.equal(await trigger.getAttribute('aria-expanded'), 'false');
+    };
+
+    await dropPhoto(previewLink(other).locator('img'), other);
+    await assertSource();
+    await page.goto(base + '/?q=全局检索');
+    await dropPhoto(page.locator('.search-preview-button img').first(), globalMatch);
+    await page.goto(base + '/?folder=events&q=文件夹检索');
+    await dropPhoto(page.getByRole('region', { name: '文件夹智能检索结果' }).locator('.search-preview-button img').first(), scopedMatch);
+    await page.goto(base + '/?projectId=' + sourceId + '&q=调色');
+    await dropPhoto(page.locator(`[data-photo-id="${adjusted.id}"] .viewer-adjusted-render`), adjusted);
+    assert.ok(!await page.getByText('未识别到可存入中转站的照片', { exact: true }).isVisible());
   });
 });

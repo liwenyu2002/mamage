@@ -3731,6 +3731,7 @@ function ProjectDetailInner({
               {videoPosterSrc ?
               <img
                 src={videoPosterSrc}
+                draggable={false}
                 className={`detail-photo-img detail-video-thumb-media${isReady ? ' is-ready' : ''}`}
                 alt={`${title}-${overallIndex}`}
                 loading="lazy"
@@ -3753,7 +3754,8 @@ function ProjectDetailInner({
               {selectionMark}
             </button> :
 
-            <button {...tileProps} className="detail-photo-open">
+            <button {...tileProps} className="detail-photo-open" draggable={!recommendationReview && !meta.uploadPlaceholder}
+              onDragStart={(e) => handlePhotoDragStart(e, overallIndex)} onDragEnd={handlePhotoDragEnd}>
             <ViewerToneImage
               src={src}
               photoId={getPhotoRecordId(meta)}
@@ -3766,9 +3768,7 @@ function ProjectDetailInner({
               loading="lazy"
               decoding="async"
               className={`detail-photo-img${isReady ? ' is-ready' : ''}`}
-              draggable={!recommendationReview}
-              onDragStart={(e) => handlePhotoDragStart(e, overallIndex)}
-              onDragEnd={handlePhotoDragEnd}
+              draggable={false}
               onLoad={event => handleGalleryImageLoad(readyKey, event)}
               style={{ display: 'block', cursor: selectingGallery ? 'pointer' : 'zoom-in', aspectRatio: galleryMode === 'masonry' ? `${ratio}` : undefined, ...(adjustmentStyle || {}) }}
               data-original={photoMetas && photoMetas[overallIndex] ? photoMetas[overallIndex].originalSrc || images[overallIndex] : images[overallIndex]}
@@ -4317,7 +4317,7 @@ function ProjectDetailInner({
                     </div>
                     <div className="similarity-group-images">
                       {g.map(id => <SimilarPhotoCard key={id} id={id} photo={simPhotos[id]}
-                        projectId={projectId} demo={readOnly}
+                        projectId={projectId} projectTitle={title} demo={readOnly}
                         best={topIds.has(String(id))} tied={topIds.size > 1}
                         selectable={canDeletePhotos && canDeleteItem(simPhotos[id])} selecting={simDeleteMode}
                         selected={Boolean(simSelectedMap[String(id)])} deleting={simDeleting}
