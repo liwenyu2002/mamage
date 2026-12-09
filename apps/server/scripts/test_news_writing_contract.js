@@ -112,6 +112,15 @@ test('all channel templates are subordinate to factual boundaries', () => {
   assert.match(system, /人工确认/);
 });
 
+test('channel articles focus on the event and use visual details only when relevant', () => {
+  const system = buildSystemPrompt({ channelTemplate: { prompt_fragments: { systemRules: ['配图穿插在正文'] } } });
+  assert.match(system, /标题、导语和正文围绕活动本身/);
+  assert.match(system, /穿着、外貌、姿势、器材和布景只有与活动主题直接相关时才写入正文/);
+  assert.match(system, /避免逐张解说配图/);
+  assert.match(system, /这是一组照片.*现场切片/);
+  assert.match(system, /photos\[\]\.alt 供读屏使用/);
+});
+
 test('default and stored channel prompts keep visual descriptions separate from editorial names', () => {
   const old = '已选图片信息中给出人物姓名（people/faceNames/personNames）时，图题必须优先包含对应人物姓名；没有人名时再写中性图题。';
   for (const options of [{}, { channelTemplate: { prompt_fragments: { systemRules: [old, '文末保留编辑署名'] } } }]) {

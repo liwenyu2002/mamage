@@ -71,6 +71,18 @@ test('preview, generate and batch send authorized authoritative context even for
   assert.deepEqual(JSON.parse(batches.at(-1)[4]), [1]);
 });
 
+test('a photo-only WeChat draft prompts for event coverage and keeps photo evidence available', async () => {
+  const response = await submit(news, '/generate/batch', { ...material, form: {} });
+  assert.equal(response.statusCode, 202);
+  const prompt = jobs.at(-1)[5];
+  assert.match(prompt, /简短的活动图文稿/);
+  assert.match(prompt, /有画面或可读文字支持的活动环节和行动/);
+  assert.match(prompt, /同一环节的图片可以成组/);
+  assert.match(prompt, /extra\.reviewNotes/);
+  assert.doesNotMatch(prompt, /起草简短的照片记录/);
+  containsContext(prompt);
+});
+
 test('both revision routes hydrate selected photos without turning AI context into confirmed facts', async () => {
   assert.equal((await submit(wechat, '/revision', revision)).statusCode, 202);
   containsContext(jobs.at(-1)[2]);

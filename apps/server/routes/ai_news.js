@@ -164,7 +164,10 @@ function assemblePrompt(form, selectedPhotos, referenceArticle, interviewText, o
   }
 
   if (useChannelFormat) {
-    if (opts.photoOnly) lines.push('本次只有照片与图库记录，没有人工提供的活动材料。依据画面和可见文字起草简短的照片记录，目标字数可不满足。不要把归档标题或拍摄时间当作正式活动名称或日期，也不要猜测人名、职务、人数、地点、发言或成果。把关键缺项列在 extra.reviewNotes，正文只写材料支持的观察。');
+    if (opts.photoOnly) lines.push(
+      '本次只有照片与图库记录。起草简短的活动图文稿，从有画面或可读文字支持的活动环节和行动写起。同一环节的图片可以成组，材料少就缩短正文。',
+      '归档标题和拍摄时间仅可帮助理解背景。无法确认的正式名称、日期、人名、职务、人数、地点、发言内容和成果应省略，需要补充的关键信息写入 extra.reviewNotes。',
+    );
     const contentTemplate = opts.contentTemplate;
     if (contentTemplate) {
       lines.push('\n内容结构要求：', contentTemplate.instruction);
