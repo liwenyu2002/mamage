@@ -1193,59 +1193,41 @@ function AppSession() {
 
           selectedNav === 'projects' ?
           photoSearchMode ?
-          <div>
-                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap', marginBottom: 12 }}>
-                    <Text>{`“${globalQuery}”的搜索结果`}</Text>
-                    <Button
-                size="small"
-                onClick={handleSearchClear}>
-                
-                      清空搜索
-                    </Button>
-                  </div>
+          <section className="app-search-page" aria-labelledby="global-search-title">
+            <header className="app-search-page__header">
+              <h1 id="global-search-title">{`“${globalQuery}”的搜索结果`}</h1>
+              <Button size="small" onClick={handleSearchClear}>清空搜索</Button>
+            </header>
 
-                  <SearchCriteria search={photoSearchMeta} />
-                  <SearchFeedback search={photoSearchMeta} loading={photoSearchLoading}
-            phase={photoSearchPhase} found={photoSearchResults.length}
-            onRefresh={photoSearch.refresh}
-            onRelated={() => photoSearch.setRelated(true)}
-            onStrict={() => photoSearch.setRelated(false)} />
+            {!photoSearchLoading && <SearchCriteria search={photoSearchMeta} />}
+            <SearchFeedback search={photoSearchMeta} loading={photoSearchLoading}
+              phase={photoSearchPhase} found={photoSearchResults.length} displayedTotal={photoSearchResults.length}
+              onRefresh={photoSearch.refresh}
+              onRelated={() => photoSearch.setRelated(true)}
+              onStrict={() => photoSearch.setRelated(false)} />
+            <SearchFailure error={photoSearchError} onRetry={photoSearch.retry} />
 
-                  <div>
-                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 10 }}>
-                      <Text strong>{Number(photoSearchTotal) > 0 ? `找到 ${photoSearchTotal} 张照片` : '照片结果'}</Text>
-                    </div>
+            {photoSearchLoading && !photoSearchResults.length && <SearchSkeleton count={4} />}
+            {!photoSearchLoading && !photoSearchError && !photoSearchResults.length && <SearchEmpty search={photoSearchMeta} />}
 
-                    {photoSearchLoading && photoSearchResults.length === 0 &&
-              <div style={{ width: '100%', display: 'flex', justifyContent: 'center', padding: '48px 0' }}>
-                        <SearchSkeleton />
-                      </div>
-              }
+            {photoSearchResults.length > 0 && <section aria-labelledby="search-photos-title">
+              <h2 id="search-photos-title">找到 {photoSearchTotal || photoSearchResults.length} 张照片</h2>
+              <div className="app-photo-search-grid">
+                {photoSearchResults.map((photo, index) => <PhotoSearchResult key={photo.id ?? index}
+                  photo={photo} index={index} demo={isDemoPath} onPreview={photo => openMediaRoute(photo.id, 'previewId')}
+                  onAlbum={url => { handleInitialUploadHandled(); navigate(url); }} />)}
+              </div>
+              {photoSearchHasMore && <div className="app-search-page__more">
+                <Button loading={photoSearchLoading} onClick={photoSearch.loadMore}>加载更多</Button>
+              </div>}
+            </section>}
 
-                    {!photoSearchLoading && photoSearchError && <SearchFailure error={photoSearchError}
-                      onRetry={photoSearch.retry} />}
-
-                    {!photoSearchLoading && !photoSearchError && !photoSearchResults.length && <SearchEmpty search={photoSearchMeta} />}
-
-                    {photoSearchResults.length > 0 && <div className="app-photo-search-grid">
-                      {photoSearchResults.map((photo, index) => <PhotoSearchResult key={photo.id ?? index}
-                        photo={photo} index={index} demo={isDemoPath} onPreview={photo => openMediaRoute(photo.id, 'previewId')}
-                        onAlbum={url => { handleInitialUploadHandled(); navigate(url); }} />)}
-                    </div>}
-
-                    <div style={{ width: '100%', display: 'flex', justifyContent: 'center', padding: '16px 0 8px' }}>
-                      {photoSearchHasMore ?
-                <Button loading={photoSearchLoading} onClick={photoSearch.loadMore}>加载更多</Button> :
-
-                !photoSearchLoading && !photoSearchError && photoSearchResults.length > 0 ? <Text type="tertiary">已显示全部结果</Text> : null
-                }
-                    </div>
-                  </div>
-                  {(loading || error || normalizedProjects.length > 0) && <section className="app-search-project-results" aria-label="相册结果">
-                    <Text strong>相册结果</Text>
-                    {projectGrid}
-                  </section>}
-                </div> :
+            {(error || normalizedProjects.length > 0 || (loading && !photoSearchLoading)) && <section
+              className="app-search-project-results" aria-labelledby="search-albums-title">
+              <h2 id="search-albums-title">相册结果</h2>
+              {loading ? <SearchSkeleton count={4} /> : projectGrid}
+            </section>}
+          </section> :
           currentUser && !isDemoPath ?
           <LazyPanel title="正在加载我的桌面"><AlbumDesktop folderStyle={folderStyle} footer={appFooter} currentUser={currentUser} workspaceInfo={workspaceInfo}
             onOpen={handleSelectProject} onShare={canShareWorkspace ? openAlbumShare : undefined} sharingOpen={workspacePanelOpen}

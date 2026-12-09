@@ -4,7 +4,7 @@ import PhotoAlbumLink from './PhotoAlbumLink';
 import { formatVideoSemanticTime } from './utils/videoTime';
 import { photoThumbnailDragProps } from './utils/photoDrag';
 import { Button, Empty } from './ui';
-import { IconChevronRight, IconFaceScan, IconSimilarStack, IconSparkleAI } from './ui/icons';
+import { IconChevronRight, IconFaceScan, IconSearch, IconSimilarStack, IconSparkleAI } from './ui/icons';
 import './searchFeedback.css';
 
 const evidenceLabels = {
@@ -46,10 +46,11 @@ function albumAnalysisMessage(search) {
 }
 
 export function SearchEmpty({ search, scoped = false }) {
-  if (search?.relatedAvailable || albumAnalysisMessage(search)) return null;
-  const description = search?.visual && !search.visual.coverageComplete ? '暂未确认符合条件的照片'
-    : scoped ? '此范围内没有匹配的照片' : '没有匹配的照片';
-  return <Empty className="photo-search-empty" description={description} />;
+  if (search?.relatedAvailable || albumAnalysisMessage(search) || (search?.visual && !search.visual.coverageComplete)) return null;
+  return <Empty className="photo-search-empty" description={<>
+    <IconSearch aria-hidden="true" />
+    <strong>{scoped ? '此范围内没有匹配的照片' : '没有匹配的照片'}</strong>
+  </>} />;
 }
 
 function evidenceSource(evidence) {
@@ -107,39 +108,46 @@ export function SearchSkeleton({ count = 8, square = false }) {
 }
 
 export default function SearchFeedback({ search = {}, loading, phase = 'idle', found = 0, displayedTotal, onRelated, onStrict, onRefresh }) {
+  if (phase === 'error') return null;
   search = search || {};
   const related = search.matchType === 'related';
   const message = related ? search.relaxedHint : search.notice;
-  const offer = !loading && search.relatedAvailable && onRelated;
-  const analysisMessage = !loading && phase === 'complete' && found === 0 && albumAnalysisMessage(search);
-  const showCompletedCount = phase === 'complete' && found !== displayedTotal;
   const visual = search.visual;
   const pending = Number(visual?.pending) > 0;
-  const status = pending ? `${visual.watchPaused ? '后台继续核验' : '正在核验目标人物'} · 已确认 ${found} 张`
-    : visual?.unavailable ? '视觉核验暂不可用'
-    : visual && !visual.coverageComplete ? `已确认 ${found} 张 · 部分照片暂不能判断`
-    : loading ? (phase === 'understanding' ? '正在理解检索条件'
-    : phase === 'verifying' ? '正在核验衣着与动作'
-    : phase === 'counting' ? (found ? `已显示 ${found} 张，正在核对总数` : '正在核对检索结果')
-      : found ? `已找到 ${found} 张，继续检索` : phase === 'starting' ? '正在准备检索' : '正在匹配照片')
+  if (loading || (pending && !visual.watchPaused && !visual.refreshFailed)) {
+    return <div className="search-feedback is-searching" role="status" aria-label="检索状态">
+      <span className="mamage-spin-dot" aria-hidden="true" />正在搜索…
+    </div>;
+  }
+
+  const offer = Boolean(search.relatedAvailable && onRelated);
+  const empty = found === 0;
+  const analysisMessage = phase === 'complete' && empty && albumAnalysisMessage(search);
+  const showCompletedCount = phase === 'complete' && !empty && found !== displayedTotal;
+  const incompleteCoverage = visual && !visual.coverageComplete;
+  const emptyPanel = offer || analysisMessage || (empty && incompleteCoverage);
+  const status = offer ? '没有完全匹配的照片'
     : analysisMessage ? '暂时没有匹配的照片'
+    : pending ? '后台继续核验'
+    : visual?.unavailable ? '视觉核验暂不可用'
+    : incompleteCoverage ? (empty ? '暂未确认符合条件的照片' : '部分照片暂不能判断')
+    : related ? '相关候选'
     : showCompletedCount ? `检索完成 · 已显示 ${found} 张` : null;
-  if (!status && !message && !offer && !search.degraded && !related && !visual?.refreshFailed) return null;
+  if (!status && !message && !search.degraded && !visual?.refreshFailed) return null;
   return (
-    <div className={`search-feedback${related ? ' is-related' : ''}${loading ? ' is-searching' : ''}${phase === 'complete' && !pending ? ' is-complete' : ''}`} aria-label="检索状态" aria-busy={loading || undefined}>
-      {status ? <span className="search-feedback__activity" aria-hidden="true" /> : null}
+    <div className={`search-feedback${emptyPanel ? ' photo-search-empty' : ''}`} aria-label="检索状态">
+      {emptyPanel && <IconSearch aria-hidden="true" />}
       <div className="search-feedback__copy" role="status">
-        {status ? <strong key={loading ? phase : 'complete'} className="search-feedback__phase">{status}</strong> : null}
-        {offer ? <strong>没有完全匹配的照片</strong> : related ? <strong>相关候选</strong> : null}
+        {status && <strong>{status}</strong>}
         {message ? <span>{message}</span> : null}
         {analysisMessage && <span>{analysisMessage}</span>}
         {visual?.refreshFailed ? <span>结果刷新暂时中断，后台核验仍会继续。</span> : null}
         {search.degraded ? <span>AI 解析暂不可用，已保留可识别的条件继续检索。</span> : null}
       </div>
-      {offer ? <Button size="small" disabled={loading} onClick={onRelated}>查看人物相关照片</Button> : null}
+      {offer ? <Button type="primary" size="small" onClick={onRelated}>查看人物相关照片</Button> : null}
       {analysisMessage && onRefresh && <Button size="small" onClick={onRefresh}>重新检索</Button>}
-      {visual?.watchPaused && onRefresh ? <Button size="small" disabled={loading} onClick={onRefresh}>刷新结果</Button> : null}
-      {related && onStrict ? <Button size="small" disabled={loading} onClick={onStrict}>返回严格匹配</Button> : null}
+      {visual?.watchPaused && onRefresh ? <Button size="small" onClick={onRefresh}>刷新结果</Button> : null}
+      {related && onStrict ? <Button size="small" onClick={onStrict}>返回严格匹配</Button> : null}
     </div>
   );
 }

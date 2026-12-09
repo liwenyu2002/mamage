@@ -15,7 +15,7 @@ export default function ScopedPhotoSearch({ query, folder, scopeName, unitId, on
     <SearchScopeHeading title={folder?.name || scopeName || '小组空间'} total={state.total}
       description={folder?.kind === 'smart' ? '符合智能文件夹规则的相册' : folderId ? '本文件夹及子文件夹' : '当前小组'} />
     {children}
-    <SearchCriteria search={state.search} />
+    {!state.loading && <SearchCriteria search={state.search} />}
     <SearchFeedback search={state.search} loading={state.loading} phase={state.phase} found={state.list.length} displayedTotal={state.total}
       onRefresh={state.refresh} onRelated={() => state.setRelated(true)} onStrict={() => state.setRelated(false)} />
     <SearchFailure error={state.error} onRetry={state.retry} />

@@ -188,8 +188,10 @@ async function main() {
       await page.getByRole('button', {name:'重新检索',exact:true}).click();
       await page.locator('.detail-photo-item').first().waitFor();
       assert.equal(await page.getByText(/正在等待或进行画面分析/).count(), 0);
+      const inProgress = page.waitForResponse(response => new URL(response.url()).searchParams.get('q') === '等待核验');
       await albumInput.fill('等待核验'); await albumInput.press('Enter');
-      await page.getByText(/正在核验目标人物/).waitFor();
+      await inProgress;
+      await page.getByText('正在搜索…', { exact: true }).waitFor();
       await page.evaluate(() => localStorage.setItem('mamage_jwt_token', 'next-fixture-session'));
       await page.getByRole('alert').filter({hasText:'登录账号已切换'}).waitFor({timeout:5000});
       assert.equal(await page.locator('.detail-photo-item').count(), 0);

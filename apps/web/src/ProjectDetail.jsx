@@ -3899,7 +3899,7 @@ function ProjectDetailInner({
               title="收起搜索" />
             
             </div>}
-            <SearchCriteria search={searchMeta} />
+            {!searching && <SearchCriteria search={searchMeta} />}
             <SearchFeedback search={searchMeta} loading={searching}
           phase={albumSearch.phase} found={images.length}
           onRefresh={albumSearch.refresh} onRelated={() => albumSearch.setRelated(true)} onStrict={() => albumSearch.setRelated(false)} />

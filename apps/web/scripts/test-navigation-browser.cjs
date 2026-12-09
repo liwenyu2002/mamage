@@ -390,6 +390,48 @@ async function main() {
       await input.fill('拿话筒'); await input.press('Enter');
       await page.locator('.app-photo-search-card').first().waitFor();
     },
+    async searchPresentation(page) {
+      const photosSearch = '**/api/photos/search?**';
+      await page.route('**/api/projects/list?**', route => route.fulfill({ json: { list: [], total: 0, hasMore: false } }));
+      await page.addInitScript(() => localStorage.setItem('mamage-viewer-appearance', JSON.stringify({ dark: innerWidth <= 390, blur: 20 })));
+      for (const width of [1440, 390]) {
+        await page.setViewportSize({ width, height: 900 });
+        let finishSearch;
+        const gate = new Promise(resolve => { finishSearch = resolve; });
+        await page.route(photosSearch, async route => {
+          const related = new URL(route.request().url()).searchParams.has('related');
+          if (!related) await gate;
+          return route.fulfill({ json: {
+            list: related ? photos.slice(0, 2) : [], total: related ? 2 : 0,
+            search: { aiUsed: true, chips: ['人物：验收同学', '内容：社团活动'],
+              matchType: related ? 'related' : 'strict', relatedAvailable: !related },
+          } });
+        });
+        await page.goto(base + '/?q=' + encodeURIComponent('社团活动 验收同学'), { waitUntil: 'domcontentloaded' });
+        const search = page.locator('.app-search-page');
+        await search.getByRole('heading', { name: '“社团活动 验收同学”的搜索结果', exact: true }).waitFor();
+        try {
+          assert.equal(await search.getByRole('status', { name: '检索状态' }).innerText(), '正在搜索…');
+          assert.equal(await search.locator('.app-search-insight').count(), 0);
+          await search.locator('.search-skeleton').waitFor();
+          await page.screenshot({ path: path.join(screenshotDir, `search-loading-${width}.png`), animations: 'disabled' });
+        } finally { finishSearch(); }
+        const empty = search.locator('.photo-search-empty');
+        await empty.getByText('没有完全匹配的照片', { exact: true }).waitFor();
+        assert.equal(await search.getByText(/检索完成|已显示 0 张|照片结果/).count(), 0);
+        assert.equal(await search.locator('.search-skeleton').count(), 0);
+        assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1));
+        await page.screenshot({ path: path.join(screenshotDir, `search-empty-${width}.png`), animations: 'disabled' });
+        await empty.getByRole('button', { name: '查看人物相关照片', exact: true }).click();
+        await search.getByRole('heading', { name: '找到 2 张照片', exact: true }).waitFor();
+        assert.equal(await search.locator('.app-photo-search-card').count(), 2);
+        await search.getByRole('button', { name: '返回严格匹配', exact: true }).waitFor();
+        await page.screenshot({ path: path.join(screenshotDir, `search-results-${width}.png`), animations: 'disabled' });
+        await search.getByRole('button', { name: '返回严格匹配', exact: true }).click();
+        await empty.waitFor();
+        await page.unroute(photosSearch);
+      }
+    },
     async searchAlbumLinks(page) {
       const found = [
         { ...photos[0], title: '接力交棒', projectName: '秋季运动会', matchEvidence: { source: 'ocr', text: '接力', excerpt: '院系接力赛决赛' }, faceNames: ['张同学'] },

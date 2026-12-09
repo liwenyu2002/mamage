@@ -1549,12 +1549,10 @@
 .app-photo-search-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 260px), 1fr)); gap: 14px; }
 .app-photo-search-card {
     overflow: hidden;
-    border: 1px solid rgba(255, 255, 255, 0.6);
+    border: 1px solid var(--glass-line);
     border-radius: 16px;
-    background: var(--liquid-glass-material-readable, rgba(255, 255, 255, 0.72));
-    box-shadow: var(--liquid-glass-shadow-tight, 0 10px 26px rgba(0, 0, 0, 0.08));
-    backdrop-filter: blur(14px) saturate(1.3);
-    -webkit-backdrop-filter: blur(14px) saturate(1.3);
+    background: var(--glass-readable-material);
+    box-shadow: var(--glass-edge);
     text-align: left;
 }
 
@@ -1562,7 +1560,7 @@
     display: grid;
     gap: 4px;
     padding: 10px 12px;
-    border-top: 1px solid rgba(255, 255, 255, 0.55);
+    border-top: 1px solid var(--glass-line);
     color: var(--lg-text, #000);
     text-decoration: none;
     font-size: 12px;
@@ -1575,11 +1573,12 @@ a.app-photo-search-card__meta:is(:hover, :focus-visible) .app-photo-search-card_
 
 .app-search-insight {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
-    gap: 8px;
+    gap: 6px;
     min-width: 0;
-    margin: -2px 0 14px;
-    color: #000;
+    margin: 0 0 12px;
+    color: var(--glass-ink);
     font-size: 12px;
 }
 
@@ -1598,11 +1597,8 @@ a.app-photo-search-card__meta:is(:hover, :focus-visible) .app-photo-search-card_
     align-items: center;
     gap: 5px;
     min-width: 0;
-    border: var(--liquid-glass-stroke-width, 0.5px) solid var(--liquid-glass-border-soft, rgba(255, 255, 255, 0.3));
-    background: rgba(255, 255, 255, 0.38);
-    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.58);
-    backdrop-filter: blur(12px) saturate(1.2);
-    -webkit-backdrop-filter: blur(12px) saturate(1.2);
+    background: var(--glass-control-fill);
+    box-shadow: var(--glass-edge);
 }
 
 .app-search-insight__mode {
@@ -1620,27 +1616,21 @@ a.app-photo-search-card__meta:is(:hover, :focus-visible) .app-photo-search-card_
 }
 
 .app-search-insight__mode.is-ai {
-    background: rgba(219, 236, 255, 0.62);
+    background: var(--glass-active);
 }
 
 .app-search-insight__chips {
     display: flex;
+    flex-wrap: wrap;
     gap: 6px;
     min-width: 0;
-    overflow-x: auto;
-    scrollbar-width: none;
-}
-
-.app-search-insight__chips::-webkit-scrollbar {
-    display: none;
 }
 
 .app-search-insight__chips span {
-    flex: 0 0 auto;
-    height: 26px;
-    padding: 0 9px;
+    min-height: 28px;
+    padding: 3px 10px;
     border-radius: 999px;
-    white-space: nowrap;
+    overflow-wrap: anywhere;
 }
 
 .app-photo-search-card__people {
@@ -1654,17 +1644,6 @@ a.app-photo-search-card__meta:is(:hover, :focus-visible) .app-photo-search-card_
     font-weight: 650;
     text-overflow: ellipsis;
     white-space: nowrap;
-}
-
-@media (max-width: 768px) {
-    .app-search-insight {
-        align-items: flex-start;
-        flex-direction: column;
-    }
-
-    .app-search-insight__chips {
-        width: 100%;
-    }
 }
 
 .media-studio-shell, .media-studio-workspace { min-width: 0; }
