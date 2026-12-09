@@ -1203,15 +1203,18 @@ function AppSession() {
             <SearchFeedback search={photoSearchMeta} loading={photoSearchLoading}
               phase={photoSearchPhase} found={photoSearchResults.length} displayedTotal={photoSearchResults.length}
               onRefresh={photoSearch.refresh}
+              unconfirmed={photoSearch.unconfirmed} onUnconfirmed={() => photoSearch.setUnconfirmed(true)}
               onRelated={() => photoSearch.setRelated(true)}
               onStrict={() => photoSearch.setRelated(false)} />
             <SearchFailure error={photoSearchError} onRetry={photoSearch.retry} />
 
             {photoSearchLoading && !photoSearchResults.length && <SearchSkeleton count={4} />}
-            {!photoSearchLoading && !photoSearchError && !photoSearchResults.length && <SearchEmpty search={photoSearchMeta} />}
+            {!photoSearchLoading && !photoSearchError && !photoSearchResults.length &&
+              <SearchEmpty search={photoSearchMeta} unconfirmed={photoSearch.unconfirmed} />}
 
-            {photoSearchResults.length > 0 && <section aria-labelledby="search-photos-title">
-              <h2 id="search-photos-title">找到 {photoSearchTotal || photoSearchResults.length} 张照片</h2>
+            {photoSearchResults.length > 0 && <section aria-labelledby={photoSearch.unconfirmed ? undefined : 'search-photos-title'}
+              aria-label={photoSearch.unconfirmed ? '未确认照片列表' : undefined}>
+              {!photoSearch.unconfirmed && <h2 id="search-photos-title">找到 {photoSearchTotal || photoSearchResults.length} 张照片</h2>}
               <div className="app-photo-search-grid">
                 {photoSearchResults.map((photo, index) => <PhotoSearchResult key={photo.id ?? index}
                   photo={photo} index={index} demo={isDemoPath} onPreview={photo => openMediaRoute(photo.id, 'previewId')}
@@ -1222,7 +1225,7 @@ function AppSession() {
               </div>}
             </section>}
 
-            {(error || normalizedProjects.length > 0 || (loading && !photoSearchLoading)) && <section
+            {!photoSearch.unconfirmed && (error || normalizedProjects.length > 0 || (loading && !photoSearchLoading)) && <section
               className="app-search-project-results" aria-labelledby="search-albums-title">
               <h2 id="search-albums-title">相册结果</h2>
               {loading ? <SearchSkeleton count={4} /> : projectGrid}

@@ -771,6 +771,7 @@ router.get('/search', async (req, res) => {
       ...(userId && projectId ? { readAlbumAnalysisProgress: () => readAlbumAnalysisProgress(req, projectId) } : {}),
       sort: req.query.sort,
       related: req.query.related === '1',
+      unconfirmed: req.query.unconfirmed === '1',
       orgId,
       userId,
       ownPhotosOnly: workspace.ownPhotosOnly,

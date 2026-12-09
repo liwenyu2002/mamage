@@ -10,13 +10,13 @@ export default function usePhotoSearchResults(options, { delay = 0 } = {}) {
   const active = React.useRef(null);
   const timer = React.useRef();
 
-  const load = React.useCallback(async (related = false, page = 1, previousPages = []) => {
+  const load = React.useCallback(async (mode = 'strict', page = 1, previousPages = []) => {
     if (!options) return;
     clearTimeout(timer.current);
     active.current?.abort();
     const controller = new AbortController();
     active.current = controller;
-    const initial = { ...idle, owner: options, list: previousPages, previousPages, related, page };
+    const initial = { ...idle, owner: options, list: previousPages, previousPages, mode, page };
     setResult({ ...initial, hasMore: page > 1, loading: true, phase: 'starting' });
     const accept = (response, complete) => {
       if (controller.signal.aborted) return;
@@ -27,7 +27,8 @@ export default function usePhotoSearchResults(options, { delay = 0 } = {}) {
       return next;
     };
     try {
-      const response = await searchPhotos({ pageSize: 24, ...options, page, related, signal: controller.signal,
+      const response = await searchPhotos({ pageSize: 24, ...options, page, related: mode === 'related',
+        unconfirmed: mode === 'unconfirmed', signal: controller.signal,
         onProgress: event => {
           if (controller.signal.aborted) return;
           if (event.type === 'results') accept(event.data, false);
@@ -51,13 +52,15 @@ export default function usePhotoSearchResults(options, { delay = 0 } = {}) {
 
   const state = options && result.owner === options ? result : idle;
   const refresh = React.useCallback(async ({ keepLoadedPages = false } = {}) => {
-    let result = await load(state.related);
+    let result = await load(state.mode);
     for (let page = 2; keepLoadedPages && page <= state.page && result?.hasMore; page++) {
-      result = await load(state.related, page, result.list);
+      result = await load(state.mode, page, result.list);
     }
-  }, [load, state.related, state.page]);
+  }, [load, state.mode, state.page]);
   return { ...state, loading: Boolean(options) && (state === idle || state.loading),
-    refresh, setRelated: value => load(value),
-    retry: () => load(state.related, state.page, state.previousPages),
-    loadMore: () => { if (!state.loading && state.hasMore) void load(state.related, state.page + 1, state.list); } };
+    refresh, unconfirmed: state.mode === 'unconfirmed',
+    setRelated: value => load(value ? 'related' : 'strict'),
+    setUnconfirmed: value => load(value ? 'unconfirmed' : 'strict'),
+    retry: () => load(state.mode, state.page, state.previousPages),
+    loadMore: () => { if (!state.loading && state.hasMore) void load(state.mode, state.page + 1, state.list); } };
 }

@@ -64,7 +64,7 @@ function checkSearchScope(result, { folderId, projectId }) {
   throw Object.assign(new Error('检索服务返回的范围与请求不一致'), {code:'SEARCH_SCOPE_CHANGED'});
 }
 
-async function searchPhotos({ q = '', projectId, folderId, mediaType, headers, page = 1, pageSize = 20, sort = 'relevance', smart = true, demo = false, related = false, signal, onProgress } = {}) {
+async function searchPhotos({ q = '', projectId, folderId, mediaType, headers, page = 1, pageSize = 20, sort = 'relevance', smart = true, demo = false, related = false, unconfirmed = false, signal, onProgress } = {}) {
   const session = getToken();
   const publish = onProgress && (event => { assertCurrentSession(session); onProgress(event); });
   const data = { q, page, pageSize, sort };
@@ -76,6 +76,7 @@ async function searchPhotos({ q = '', projectId, folderId, mediaType, headers, p
   if (demo) data.demo = 1;
   if (smart && !demo) data.smart = 1;
   if (related) data.related = 1;
+  if (unconfirmed) data.unconfirmed = 1;
   const streaming = typeof onProgress === 'function' && typeof ReadableStream !== 'undefined' && typeof TextDecoder !== 'undefined';
   if (streaming) data.stream = 1;
   const execute = async progress => {

@@ -45,8 +45,9 @@ function albumAnalysisMessage(search) {
   return `本相册可见的 ${visiblePhotos} 张照片中，有 ${pendingPhotos} 张正在等待或进行画面分析。`;
 }
 
-export function SearchEmpty({ search, scoped = false }) {
-  if (search?.relatedAvailable || albumAnalysisMessage(search) || (search?.visual && !search.visual.coverageComplete)) return null;
+export function SearchEmpty({ search, scoped = false, unconfirmed = false }) {
+  if (unconfirmed || search?.relatedAvailable || albumAnalysisMessage(search)
+    || (search?.visual && !search.visual.coverageComplete)) return null;
   return <Empty className="photo-search-empty" description={<>
     <IconSearch aria-hidden="true" />
     <strong>{scoped ? '此范围内没有匹配的照片' : '没有匹配的照片'}</strong>
@@ -107,8 +108,9 @@ export function SearchSkeleton({ count = 8, square = false }) {
   </div>;
 }
 
-export default function SearchFeedback({ search = {}, loading, phase = 'idle', found = 0, displayedTotal, onRelated, onStrict, onRefresh }) {
-  if (phase === 'error') return null;
+export default function SearchFeedback({ search = {}, loading, phase = 'idle', found = 0, displayedTotal, onRelated, onStrict, onRefresh,
+  unconfirmed = false, onUnconfirmed }) {
+  if (phase === 'error' && !unconfirmed) return null;
   search = search || {};
   const related = search.matchType === 'related';
   const message = related ? search.relaxedHint : search.notice;
@@ -120,7 +122,19 @@ export default function SearchFeedback({ search = {}, loading, phase = 'idle', f
     </div>;
   }
 
+  if (unconfirmed) {
+    return <div className="search-feedback" aria-label="检索状态">
+      <div className="search-feedback__copy" role="status">
+        <strong>{!found && phase === 'complete' && !visual?.unavailable ? '当前没有未确认照片' : '未确认照片'}</strong>
+        {visual?.unavailable && <span>暂时无法读取核验结果</span>}
+      </div>
+      <Button size="small" onClick={onStrict}>返回已确认结果</Button>
+    </div>;
+  }
+
   const offer = Boolean(search.relatedAvailable && onRelated);
+  const unconfirmedCount = Number(visual?.unconfirmedCount) || 0;
+  const canViewUnconfirmed = unconfirmedCount > 0 && Boolean(onUnconfirmed);
   const empty = found === 0;
   const analysisMessage = phase === 'complete' && empty && albumAnalysisMessage(search);
   const showCompletedCount = phase === 'complete' && !empty && found !== displayedTotal;
@@ -129,22 +143,24 @@ export default function SearchFeedback({ search = {}, loading, phase = 'idle', f
   const status = offer ? '没有完全匹配的照片'
     : analysisMessage ? '暂时没有匹配的照片'
     : pending ? '后台继续核验'
-    : visual?.unavailable ? '视觉核验暂不可用'
-    : incompleteCoverage ? (empty ? '暂未确认符合条件的照片' : '部分照片暂不能判断')
+    : visual?.unavailable && !canViewUnconfirmed ? '视觉核验暂不可用'
+    : empty && incompleteCoverage ? '没有已确认的照片'
     : related ? '相关候选'
-    : showCompletedCount ? `检索完成 · 已显示 ${found} 张` : null;
-  if (!status && !message && !search.degraded && !visual?.refreshFailed) return null;
+    : showCompletedCount && !canViewUnconfirmed ? `检索完成 · 已显示 ${found} 张` : null;
+  const detail = visual ? (visual.truncated ? '仅核验了部分照片' : null) : message;
+  if (!status && !detail && !canViewUnconfirmed && !search.degraded && !visual?.refreshFailed) return null;
   return (
     <div className={`search-feedback${emptyPanel ? ' photo-search-empty' : ''}`} aria-label="检索状态">
       {emptyPanel && <IconSearch aria-hidden="true" />}
       <div className="search-feedback__copy" role="status">
         {status && <strong>{status}</strong>}
-        {message ? <span>{message}</span> : null}
+        {detail ? <span>{detail}</span> : null}
         {analysisMessage && <span>{analysisMessage}</span>}
         {visual?.refreshFailed ? <span>结果刷新暂时中断，后台核验仍会继续。</span> : null}
         {search.degraded ? <span>AI 解析暂不可用，已保留可识别的条件继续检索。</span> : null}
       </div>
       {offer ? <Button type="primary" size="small" onClick={onRelated}>查看人物相关照片</Button> : null}
+      {canViewUnconfirmed && <Button size="small" onClick={onUnconfirmed}>查看 {unconfirmedCount} 张未确认照片</Button>}
       {analysisMessage && onRefresh && <Button size="small" onClick={onRefresh}>重新检索</Button>}
       {visual?.watchPaused && onRefresh ? <Button size="small" onClick={onRefresh}>刷新结果</Button> : null}
       {related && onStrict ? <Button size="small" onClick={onStrict}>返回严格匹配</Button> : null}

@@ -54,6 +54,7 @@
 }
 .search-feedback.is-searching .mamage-spin-dot { width: 14px; height: 14px; flex: none; }
 .search-feedback__copy { display: grid; gap: 4px; min-width: 0; flex: 1 1 220px; overflow-wrap: anywhere; }
+.search-feedback__copy:empty { display: none; }
 .search-feedback__copy > span { color: var(--glass-muted); }
 .search-feedback > button { flex: 0 0 auto; max-width: 100%; }
 .search-skeleton { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 220px), 1fr)); gap: 14px; width: 100%; grid-column: 1 / -1; }

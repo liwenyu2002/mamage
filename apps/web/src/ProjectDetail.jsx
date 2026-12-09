@@ -545,12 +545,11 @@ function ProjectDetailInner({
   const [reviewRenderLimit, setReviewRenderLimit] = React.useState(GALLERY_INITIAL_RENDER_LIMIT);
   const { selectedMap, selectedIndexes, clearSelection, replaceSelection, toggleSelection } = useAlbumSelection(photoMetas, getPhotoRecordId);
   const selectedCount = selectedIndexes.length;
-  const relatedSearch = Boolean(albumSearch.related);
   React.useEffect(() => {
     clearSelection();
     setDeleteMode(false);
     setRecommendationReview(false);
-  }, [projectId, currentUser?.id, shareUnitId, readOnly, albumSearchOptions, relatedSearch, clearSelection]);
+  }, [projectId, currentUser?.id, shareUnitId, readOnly, albumSearchOptions, albumSearch.mode, clearSelection]);
   const [deletingPhotos, setDeletingPhotos] = React.useState(false);
   const [albumTransfer, setAlbumTransfer] = React.useState(null);
   const [albumTransferReceipt, setAlbumTransferReceipt] = React.useState(null);
@@ -3901,8 +3900,9 @@ function ProjectDetailInner({
             </div>}
             {!searching && <SearchCriteria search={searchMeta} />}
             <SearchFeedback search={searchMeta} loading={searching}
-          phase={albumSearch.phase} found={images.length}
-          onRefresh={albumSearch.refresh} onRelated={() => albumSearch.setRelated(true)} onStrict={() => albumSearch.setRelated(false)} />
+              phase={albumSearch.phase} found={images.length}
+              unconfirmed={albumSearch.unconfirmed} onUnconfirmed={() => albumSearch.setUnconfirmed(true)}
+              onRefresh={albumSearch.refresh} onRelated={() => albumSearch.setRelated(true)} onStrict={() => albumSearch.setRelated(false)} />
             <SearchFailure error={searchError} onRetry={albumSearchOptions ? albumSearch.retry : retryGalleryRestore} />
           </div>
         </section> :
@@ -4021,7 +4021,7 @@ function ProjectDetailInner({
 
         {!loading && !error && images.length === 0 && searching ? <SearchSkeleton square /> : null}
         {!recommendationReview && !loading && !error && !searching && !searchError && !images.length &&
-          (searchKeywordTrimmed ? <SearchEmpty search={searchMeta} /> : <Empty description="该项目暂无图片" />)}
+          (searchKeywordTrimmed ? <SearchEmpty search={searchMeta} unconfirmed={albumSearch.unconfirmed} /> : <Empty description="该项目暂无图片" />)}
 
         {!recommendationReview && !loading && !error && images.length > 0 && mediaFilteredIndexes.length === 0 &&
         <div style={{ width: '100%', display: 'flex', justifyContent: 'center', padding: '60px 0' }}>

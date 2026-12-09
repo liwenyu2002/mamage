@@ -59,9 +59,10 @@ function AiSearchTab({ onPick, headers }) {
       {submitted && <>
         <SearchFeedback search={search.search} loading={search.loading} phase={search.phase} found={items.length}
           displayedTotal={search.total} onRefresh={search.refresh}
+          unconfirmed={search.unconfirmed} onUnconfirmed={() => search.setUnconfirmed(true)}
           onRelated={() => search.setRelated(true)} onStrict={() => search.setRelated(false)} />
         <SearchFailure error={search.error} onRetry={search.retry} />
-        {!search.loading && !search.error && !items.length && <SearchEmpty search={search.search} />}
+        {!search.loading && !search.error && !items.length && <SearchEmpty search={search.search} unconfirmed={search.unconfirmed} />}
         {items.length > 0 && <PhotoGrid items={items} onPick={onPick} />}
         {search.hasMore && <Button disabled={search.loading} onClick={search.loadMore}>加载更多照片</Button>}
       </>}

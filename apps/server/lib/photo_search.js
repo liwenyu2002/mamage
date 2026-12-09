@@ -333,7 +333,8 @@ async function searchPhotos(options = {}) {
   }
   const relatedEligible = faceSearchAllowed && matchedPeople.length > 0 && !plan.unknownPeople.length
     && !plan.identityUncertain && mustTerms.length > 0;
-  const showingRelated = options.related === true && relatedEligible;
+  const showingUnconfirmed = options.unconfirmed === true;
+  const showingRelated = !showingUnconfirmed && options.related === true && relatedEligible;
   const visualRequest = !options.collegeWindow && !filenameQuery && visualSearchEnabled(options) && !videoOnly && !plan.faceSearchUnavailable && !plan.identityUncertain
     && !plan.unknownPeople.length ? compileVisualConditions({ ...plan, mustTerms: showingRelated ? [] : mustTerms }, matchedPeople,
       { semantic: process.env.SEARCH_VISUAL_SEMANTIC_ENABLED === '1', anonymous: process.env.PHOTO_PERSON_OBSERVATIONS_ENABLED === '1' }) : null;
@@ -533,20 +534,22 @@ async function searchPhotos(options = {}) {
           if (batch.length < 256) break;
         }
       } else reviewed = await reviewCandidates({ candidates: candidates.slice(0,limit).map(row=>({ id: row.visualCandidateId })),
-        request: visualRequest, signal: options.signal });
+        request: visualRequest, signal: options.signal, enqueue: showingUnconfirmed ? false : undefined });
       const { matchedIds, unknownIds, ...status } = reviewed;
       const truncated = !visualRequest.anonymous && candidates.length>limit;
-      visual = { ...status, truncated, coverageComplete: !unknownIds.length && !truncated,
+      visual = { ...status, truncated, unconfirmedCount: unknownIds.length, coverageComplete: !unknownIds.length && !truncated,
         retryAfterMs: reviewed.pending>0 && !reviewed.unavailable ? 4000 : null,
         source: visualRequest.anonymous ? 'photo-person-observations' : 'local-person-vision' };
-      where.push(matchedIds.length ? 'p.id IN (?)' : '1 = 0');
-      if (matchedIds.length) whereParams.push(matchedIds);
+      const resultIds = showingUnconfirmed ? unknownIds : matchedIds;
+      where.push(resultIds.length ? 'p.id IN (?)' : '1 = 0');
+      if (resultIds.length) whereParams.push(resultIds);
     } catch (error) {
       checkActive();
       visual = { unavailable: true, pending: 0, uncertain: candidates.length, coverageComplete: false };
       where.push('1 = 0');
     }
   }
+  if (showingUnconfirmed && !visualRequest) where.push('1 = 0');
   const whereSql = `WHERE ${where.join(' AND ')}`;
   let analysisProgress = null;
   const countTotal = async knownTotal => {
@@ -557,7 +560,7 @@ async function searchPhotos(options = {}) {
       checkActive();
       total = Number(countRows?.[0]?.total) || 0;
     }
-    if (!total && options.readAlbumAnalysisProgress && projectId && options.userId && page === 1
+    if (!showingUnconfirmed && !total && options.readAlbumAnalysisProgress && projectId && options.userId && page === 1
       && rawQuery && !filenameQuery && !editorPick && !visualRequest && !options.collegeWindow
       && !hasMetadataFilter && !plan.personCount && !plan.peopleOnly
       && !videoOnly && !plan.faceSearchUnavailable && !plan.identityUncertain
@@ -618,7 +621,7 @@ async function searchPhotos(options = {}) {
       const faceNames = people.map(person => person.name);
       const person = people.find(item => matchedPeople.some(match => Number(match.id) === Number(item.id)));
       // Only positive, applied conditions can be cited as the reason for a particular result.
-      const matchEvidence = !showingRelated && visualTerm
+      const matchEvidence = !showingRelated && !showingUnconfirmed && visualTerm
         ? { source: 'visual', text: visualTerm, ...(person && !visualRequest.anonymous ? { person: person.name } : {}) }
         : findTextEvidence(row, tags, evidencePatterns, includeEvidenceExcerpt) || (person ? { source: 'person', text: person.name } : null);
       return {
@@ -705,10 +708,10 @@ async function searchPhotos(options = {}) {
         id: String(row.id), name: row.name, photoCount: row.photoCount,
       })),
       unknownPeople: faceSearchAllowed ? plan.unknownPeople : [],
-      relatedAvailable: total === 0 && !conflictingMedia && relatedEligible && !showingRelated && !visualRequest,
+      relatedAvailable: total === 0 && !conflictingMedia && relatedEligible && !showingRelated && !showingUnconfirmed && !visualRequest,
       ...(visual ? { visual } : {}),
       ...(analysisProgress ? { analysisProgress } : {}),
-      matchType: showingRelated ? 'related' : 'strict',
+      matchType: showingUnconfirmed ? 'unconfirmed' : showingRelated ? 'related' : 'strict',
       relaxed: showingRelated,
       relaxedHint: showingRelated ? `以下仅匹配人物与其他筛选条件，尚未确认「${mustTerms.join('、')}」` : null,
       notice: plan.faceSearchUnavailable ? '当前账号未获授权使用人脸检索。'

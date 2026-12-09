@@ -17,10 +17,11 @@ export default function ScopedPhotoSearch({ query, folder, scopeName, unitId, on
     {children}
     {!state.loading && <SearchCriteria search={state.search} />}
     <SearchFeedback search={state.search} loading={state.loading} phase={state.phase} found={state.list.length} displayedTotal={state.total}
+      unconfirmed={state.unconfirmed} onUnconfirmed={() => state.setUnconfirmed(true)}
       onRefresh={state.refresh} onRelated={() => state.setRelated(true)} onStrict={() => state.setRelated(false)} />
     <SearchFailure error={state.error} onRetry={state.retry} />
     {state.loading && !state.list.length && <SearchSkeleton />}
-    {!state.loading && !state.error && !state.list.length && <SearchEmpty search={state.search} scoped />}
+    {!state.loading && !state.error && !state.list.length && <SearchEmpty search={state.search} unconfirmed={state.unconfirmed} scoped />}
     <div className="scoped-search-grid">{state.list.map((photo, index) =>
       <PhotoSearchResult key={photo.id} photo={photo} index={index} previewInAlbum onAlbum={navigate}
         onPreview={item => onOpen({ id:item.projectId }, { photoId:item.id, src:item.thumbUrl })} />

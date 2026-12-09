@@ -30,7 +30,7 @@ mock('../db', { pool: { query: async (sql, params = []) => {
   if (sql.includes('FROM face_persons fp\n')) return [people.filter(person => params.at(-1).includes(person.name.toLowerCase()))];
   if (sql.includes('AS visualCandidateId')) return [sql.includes('p.id > ?')
     ? indexedCandidates.filter(id => id > params.at(-2)).slice(0, params.at(-1)).map(visualCandidateId => ({ visualCandidateId }))
-    : [{ visualCandidateId: 101 }]];
+    : indexedCandidates.map(visualCandidateId => ({ visualCandidateId }))];
   if (sql.includes('SELECT COUNT(*) AS total')) return [[{ total: totals.shift() ?? 0 }]];
   if (sql.includes('AS relevanceScore')) return [streamPhotos
     ? streamPhotos.slice(params.at(-1), params.at(-1) + params.at(-2))
@@ -483,6 +483,49 @@ test('a named held-object relation survives AI keyword splitting and never uses 
     assert.doesNotMatch(result.search.notice, /衣着/);
     assert.equal(result.search.matchType, 'strict');
   } finally { delete process.env.SEARCH_VISUAL_ENABLED; delete process.env.SEARCH_VISUAL_SEMANTIC_ENABLED; }
+});
+
+test('unconfirmed visual photos reuse search scope and paging without being marked as visual matches', async () => {
+  process.env.SEARCH_VISUAL_ENABLED = '1';
+  try {
+    const query = { ...options, q: '甲老师穿红衣服', projectIds: [83, 84], pageSize: 1 };
+    const prepare = (count) => {
+      reset({ people: ['甲老师'], mustTerms: ['红衣服'] }, { counts: [count] });
+      indexedCandidates = [101, 102, 103, 104];
+    };
+    prepare(1);
+    visualReview = async ({ candidates }) => {
+      assert.deepEqual(candidates.map(row => row.id), [101, 102, 103, 104]);
+      return { matchedIds: [101], unknownIds: [102, 103], candidateCount: 4, checked: 2, rejected: 1 };
+    };
+    const confirmed = await searchPhotos(query);
+    assert.equal(confirmed.search.visual.unconfirmedCount, 2);
+    assert.equal(confirmed.list[0].matchEvidence.source, 'visual');
+    const confirmedCount = queries.find(query => query.sql.startsWith('SELECT COUNT(*) AS total'));
+
+    prepare(2);
+    streamPhotos = [{ id: 102 }, { id: 103 }];
+    const classify = visualReview;
+    visualReview = async (request) => {
+      assert.equal(request.enqueue, false);
+      return classify(request);
+    };
+    const result = await searchPhotos({ ...query, page: 2, unconfirmed: true });
+    const unconfirmedCount = queries.find(query => query.sql.startsWith('SELECT COUNT(*) AS total'));
+    assert.equal(result.search.matchType, 'unconfirmed');
+    assert.equal(result.total, 2);
+    assert.deepEqual(result.list.map(row => row.id), [103]);
+    assert.notEqual(result.list[0].matchEvidence?.source, 'visual');
+    assert.equal(unconfirmedCount.sql, confirmedCount.sql);
+    assert.deepEqual(unconfirmedCount.params.slice(0, -1), confirmedCount.params.slice(0, -1));
+    assert.deepEqual(unconfirmedCount.params.at(-1), [102, 103]);
+
+    prepare(0);
+    const denied = await searchPhotos({ ...query, faceSearchAllowed: false, unconfirmed: true });
+    assert.equal(denied.total, 0);
+    assert.ok(queries.every(query => !query.sql.includes('AS visualCandidateId')));
+    assert.match(queries.find(query => query.sql.startsWith('SELECT COUNT(*) AS total')).sql, /1 = 0/);
+  } finally { delete process.env.SEARCH_VISUAL_ENABLED; }
 });
 
 test('bounded held-object requests resolve without the text model and preserve independent constraints', () => {

@@ -432,6 +432,38 @@ async function main() {
         await page.unroute(photosSearch);
       }
     },
+    async unconfirmedSearchPhotos(page) {
+      await page.route('**/api/projects/list?**', route => route.fulfill({ json: { list: [], total: 0 } }));
+      await page.route('**/api/photos/search?**', route => {
+        const params = new URL(route.request().url()).searchParams;
+        const unconfirmed = params.has('unconfirmed');
+        const second = params.get('page') === '2';
+        return route.fulfill({ json: {
+          list: unconfirmed ? photos.slice(second ? 2 : 1, second ? 3 : 2) : photos.slice(0, 1),
+          total: unconfirmed ? 2 : 1, hasMore: unconfirmed && !second,
+          search: { matchType: unconfirmed ? 'unconfirmed' : 'strict',
+            visual: { unconfirmedCount: 2, coverageComplete: false, pending: 0 } },
+        } });
+      });
+      for (const width of [1440, 390]) {
+        await page.setViewportSize({ width, height: 900 });
+        await page.goto(base + '/?q=' + encodeURIComponent('红衣服'), { waitUntil: 'domcontentloaded' });
+        const result = page.locator('.app-search-page');
+        await result.getByRole('heading', { name: '找到 1 张照片' }).waitFor();
+        await result.getByRole('button', { name: '查看 2 张未确认照片' }).click();
+        const list = result.getByRole('region', { name: '未确认照片列表' });
+        await list.getByRole('button', { name: '点击预览大图 · Photo 2', exact: true }).waitFor();
+        assert.equal(await result.getByRole('button', { name: '点击预览大图 · Photo 1', exact: true }).count(), 0);
+        await list.getByRole('button', { name: '加载更多' }).click();
+        await list.getByRole('button', { name: '点击预览大图 · Photo 3', exact: true }).waitFor();
+        assert.equal(await list.locator('.app-photo-search-card').count(), 2);
+        assert.equal(await list.locator('.search-preview-button[draggable="true"]').count(), 2);
+        assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1));
+        await result.getByRole('button', { name: '返回已确认结果' }).click();
+        await result.getByRole('heading', { name: '找到 1 张照片' }).waitFor();
+        assert.equal(await list.count(), 0);
+      }
+    },
     async searchAlbumLinks(page) {
       const found = [
         { ...photos[0], title: '接力交棒', projectName: '秋季运动会', matchEvidence: { source: 'ocr', text: '接力', excerpt: '院系接力赛决赛' }, faceNames: ['张同学'] },
