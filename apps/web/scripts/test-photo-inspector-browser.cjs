@@ -127,6 +127,22 @@ async function checkDisclosure(page, width) {
   assert.equal(await disclosure.getAttribute('aria-expanded'), 'false');
 }
 
+async function checkGlassPanel(viewer) {
+  const panel = viewer.getByRole('complementary', { name: '媒体信息' });
+  await panel.waitFor();
+  assert.equal(await panel.getAttribute('data-glass-css'), '');
+  assert.equal(await panel.evaluate(el => getComputedStyle(el).borderRadius), '26px');
+  const close = panel.getByRole('button', { name: '关闭信息', exact: true });
+  const hitArea = await close.boundingBox();
+  assert.ok(hitArea.width >= 44 && hitArea.height >= 44);
+  await close.click();
+  await panel.waitFor({ state: 'hidden' });
+  const toggle = viewer.getByRole('button', { name: '显示信息', exact: true });
+  assert.equal(await toggle.evaluate(el => el === document.activeElement), true);
+  await toggle.click();
+  await panel.waitFor();
+}
+
 async function checkReadOnly(browser, url, pixels) {
   const context = await browser.newContext({ viewport: { width: 320, height: 640 }, hasTouch: true,
     isMobile: true, reducedMotion: 'reduce' });
@@ -156,6 +172,7 @@ async function checkReadOnly(browser, url, pixels) {
     await page.getByTitle('点击预览大图', { exact: true }).tap();
     const preview = page.getByRole('dialog', { name: '照片预览', exact: true });
     await preview.getByRole('button', { name: '显示信息', exact: true }).tap();
+    await checkGlassPanel(preview);
     await preview.getByRole('button', { name: '查看全名' }).tap();
     assert.equal(await preview.locator('.viewer-sidebar-head strong').textContent(), filename);
     assert.equal(await preview.locator('#viewer-description').count(), 0);
@@ -218,7 +235,10 @@ async function run() {
         assert.equal(await page.locator('.viewer-sidebar-head strong').textContent(), filename);
         await capture(page, width, 'landing');
         const landing = await measure(page);
-        if (!baseline) await checkDisclosure(page, width);
+        if (!baseline) {
+          await checkGlassPanel(page);
+          await checkDisclosure(page, width);
+        }
 
         const peer = await openInspector(context, url);
         await editor.fill(caption);

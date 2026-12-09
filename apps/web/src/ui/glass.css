@@ -78,8 +78,7 @@
   .acp-album-actions, .acp-collection-popup, .detail-bottom-nav,
   .detail-bottom-upload, .detail-actions-fab,
   .mamage-sidesheet-content, .detail-actions-sheet, .acp-sidebar-directory,
-  .scenery-toolbar, .auth-card, .viewer-topbar, .viewer-dock-actions,
-  .viewer-details-panel, .viewer-tone-panel) {
+  .scenery-toolbar, .auth-card, .viewer-topbar, .viewer-dock-actions, .viewer-tone-panel) {
   border: 0 !important;
   background: var(--glass-material) !important;
   box-shadow: var(--glass-edge) !important;
@@ -88,7 +87,7 @@
 }
 
 :root :is([data-glass='readable'], .mamage-sidesheet-content, .mamage-mobile-nav-panel,
-  .detail-actions-sheet, .auth-card, .viewer-details-panel, .viewer-tone-panel,
+  .detail-actions-sheet, .auth-card, .viewer-tone-panel,
   .mamage-popover-content, .mamage-dtp-pop, .album-library-panel,
   .acp-column-context-menu, .acp-album-actions, .acp-collection-popup) {
   background: var(--glass-readable-material) !important;

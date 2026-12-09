@@ -190,6 +190,12 @@
   margin: 0;
   padding: 0;
   overflow: hidden;
+}
+.viewer-overlay--workspace .viewer-panel-slot > .viewer-details-panel {
+  height: auto;
+  max-height: 100%;
+}
+.viewer-overlay--workspace .viewer-tone-panel {
   border: 1px solid var(--liquid-glass-border, #ffffff66);
   border-radius: 24px;
   background: var(--viewer-glass);
@@ -202,7 +208,7 @@
 .viewer-overlay--workspace .viewer-sidebar-head { display: flex; align-items: flex-start; justify-content: space-between; flex: 0 0 auto; gap: 8px; padding: 12px 16px 12px 20px; border-bottom: 1px solid #262a3210; }
 .viewer-overlay--workspace .viewer-sidebar-head > div { display: grid; flex: 1; align-self: center; gap: 3px 8px; min-width: 0; }
 .viewer-overlay--workspace .viewer-sidebar-head > .viewer-file-heading { grid-template-columns: minmax(0, 1fr) auto; }
-.viewer-overlay--workspace .viewer-sidebar-head span { font-size: 14px; font-weight: 650; line-height: 1.4; }
+.viewer-overlay--workspace .viewer-sidebar-head h2 { margin: 0; font-size: 15px; font-weight: 650; line-height: 1.4; }
 .viewer-overlay--workspace .viewer-sidebar-head strong {
   display: block;
   color: var(--viewer-muted);
@@ -242,11 +248,7 @@
 }
 .viewer-overlay--workspace .viewer-filename-toggle:hover { background: var(--glass-hover); }
 .viewer-overlay--workspace .viewer-filename-toggle[data-clipped='false'] { visibility: hidden; }
-.viewer-overlay--workspace .viewer-sidebar-head > button,
 .viewer-overlay--workspace .viewer-tone-close { display: grid; place-items: center; flex: 0 0 auto; width: 28px; height: 28px; border-radius: 10px; border: 1px solid #ffffff70; background: #ffffff55; color: var(--viewer-muted); cursor: pointer; }
-.viewer-overlay--workspace .viewer-sidebar-head > button { width: 44px; height: 44px; border-color: transparent; background: transparent; }
-.viewer-overlay--workspace .viewer-sidebar-head > button:hover { background: var(--glass-hover); }
-.viewer-overlay--workspace .viewer-sidebar-head > button svg { width: 16px; height: 16px; }
 .viewer-overlay--workspace .viewer-dock .viewer-info-card,
 .viewer-overlay--workspace .viewer-dock .viewer-info-card.is-expanded,
 .viewer-overlay--workspace .viewer-dock .viewer-info-card.is-editing {
@@ -443,7 +445,6 @@ body:has(.viewer-overlay--workspace.is-open) .video-download { visibility: hidde
 @media (max-width: 900px), (max-height: 500px) {
   .viewer-overlay--workspace .viewer-wrap { padding: 7px; row-gap: 7px; }
   .viewer-overlay--workspace .viewer-topbar,
-  .viewer-overlay--workspace .viewer-details-panel,
   .viewer-overlay--workspace .viewer-tone-panel,
   .viewer-overlay--workspace .viewer-dock-actions { border-radius: 18px; }
   .viewer-overlay--workspace .viewer-topbar { min-height: 52px; padding: calc(7px + env(safe-area-inset-top, 0px)) 10px 7px; gap: 8px; }

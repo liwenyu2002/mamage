@@ -15,7 +15,7 @@ import StagedMediaPreview from './StagedMediaPreview';
 import useUploadStaging, { acceptedUploadFiles, groupStagedFiles, stagedFilesBySection, uploadFileGroups, MOBILE_MEDIA_ACCEPT, DESKTOP_MEDIA_ACCEPT } from './useUploadStaging';
 import { mergeAlbumPhotoMetadata } from './utils/albumPhotoMetadata';
 import { getPhotoRecordId, getOriginalFilename, getMediaKind as getMediaTypeFromItem, isImageUrl, mediaDownloadName, videoFileSource } from './utils/photoMedia';
-import { ViewerInfoButton, ViewerInfoHeading, ViewerOriginalButton } from './ui/ViewerControls';
+import { ViewerInfoButton, ViewerInfoPanel, ViewerOriginalButton } from './ui/ViewerControls';
 import { createPhotoFaceRead } from './services/photoFaceRead';
 import useAlbumSelection from './useAlbumSelection';
 import PhotoMetadataEditor, { usePhotoMetadataEditor } from './PhotoMetadataEditor';
@@ -605,6 +605,7 @@ function ProjectDetailInner({
     }
   }, [viewerVisible, albumSearchOptions]);
   const [viewerDetailsVisible, setViewerDetailsVisible] = React.useState(() => typeof window !== 'undefined' && window.innerWidth > 900);
+  const viewerInfoButtonRef = React.useRef(null);
   const viewerAppearance = useViewerAppearance();
   const [viewerDirection, setViewerDirection] = React.useState(1);
   const [viewerIndex, setViewerIndex] = React.useState(0);
@@ -4871,11 +4872,12 @@ function ProjectDetailInner({
 
               {/* 底部信息+操作坞：语义信息卡 + 一条图标操作栏，全部集中在此 */}
               <div className="viewer-dock" onClick={(e) => e.stopPropagation()}>
-                <GlassReveal open={viewerDetailsVisible && !viewerToneVisible} className="viewer-panel-slot">
-                <aside className="viewer-details-panel glass-reveal-surface" id="viewer-details-panel" aria-label="媒体信息">
-                  <ViewerInfoHeading key={currentViewerPhotoId || viewerIndex}
-                    mediaLabel={currentViewerIsVideo ? '视频' : '照片'} filename={currentViewerMeta?.originalFilename || currentViewerMeta?.title}
-                    open={viewerDetailsVisible && !viewerToneVisible} onClose={() => setViewerDetailsVisible(false)} />
+                <ViewerInfoPanel id="viewer-details-panel" photoKey={currentViewerPhotoId || viewerIndex}
+                  mediaLabel={currentViewerIsVideo ? '视频' : '照片'} filename={currentViewerMeta?.originalFilename || currentViewerMeta?.title}
+                  open={viewerDetailsVisible && !viewerToneVisible} onClose={() => {
+                    setViewerDetailsVisible(false);
+                    viewerInfoButtonRef.current?.focus({ preventScroll: true });
+                  }}>
                 {photoMetas && photoMetas[viewerIndex] ? (() => {
                       const meta = currentViewerMeta;
                       const state = getPhotoSemanticState(meta);
@@ -5042,8 +5044,7 @@ function ProjectDetailInner({
                         </div>);
 
                     })() : null}
-                </aside>
-                </GlassReveal>
+                </ViewerInfoPanel>
                 <div className="viewer-dock-actions" role="toolbar" aria-label="媒体操作">
                   {images.length > 1 ? <>
                     <button type="button" className="viewer-dock-btn viewer-step-btn" onClick={() => navigateViewer(-1)} aria-label="上一张" title="上一张"><IconChevronLeft /></button>
@@ -5072,7 +5073,7 @@ function ProjectDetailInner({
                       <span>调色</span>
                     </button>
                   }
-                  <ViewerInfoButton open={viewerDetailsVisible && !viewerToneVisible} controls="viewer-details-panel"
+                  <ViewerInfoButton ref={viewerInfoButtonRef} open={viewerDetailsVisible && !viewerToneVisible} controls="viewer-details-panel"
                     onClick={() => { setViewerDetailsVisible(viewerToneVisible || !viewerDetailsVisible); setViewerToneVisible(false); }} />
                   {currentViewerPhotoId && canEditTags && canEditItem(currentViewerMeta) &&
                     <button type="button" className={`viewer-dock-btn${viewerRecommended ? ' is-active' : ''}`}

@@ -1,5 +1,7 @@
 import React from 'react';
 import { IconClose, IconListView } from './icons';
+import { GlassPanelClose, GlassPopoverPanel } from '../components/liquid-glass/glass-popover';
+import { GlassReveal } from './Glass';
 
 export function ViewerOriginalButton({ original, onClick }) {
   return <button type="button" className={`viewer-topbar-toggle${original ? ' is-on' : ''}`} onClick={onClick}>
@@ -7,7 +9,7 @@ export function ViewerOriginalButton({ original, onClick }) {
   </button>;
 }
 
-export function ViewerInfoHeading({ mediaLabel, filename, open, onClose }) {
+function ViewerInfoHeading({ mediaLabel, filename, open, onClose }) {
   const name = React.useRef(null);
   const id = React.useId();
   const [expanded, setExpanded] = React.useState(false);
@@ -25,7 +27,7 @@ export function ViewerInfoHeading({ mediaLabel, filename, open, onClose }) {
 
   return <div className="viewer-sidebar-head">
     <div className="viewer-file-heading" data-expanded={expanded}>
-      <span>{mediaLabel}信息</span>
+      <h2>{mediaLabel}信息</h2>
       <strong id={id} ref={name} tabIndex={expanded ? 0 : undefined}>{filename || '未命名'}</strong>
       <button type="button" className="viewer-filename-toggle" data-clipped={clipped || expanded}
         aria-expanded={expanded} aria-controls={id}
@@ -33,13 +35,22 @@ export function ViewerInfoHeading({ mediaLabel, filename, open, onClose }) {
         {expanded ? '收起' : '全名'}
       </button>
     </div>
-    <button type="button" aria-label="关闭信息" title="关闭信息" onClick={onClose}><IconClose /></button>
+    <GlassPanelClose aria-label="关闭信息" title="关闭信息" onClick={onClose}><IconClose aria-hidden="true" /></GlassPanelClose>
   </div>;
 }
 
-export function ViewerInfoButton({ open, controls, onClick }) {
+export function ViewerInfoPanel({ id, photoKey, mediaLabel, filename, open, onClose, children }) {
+  return <GlassReveal open={open} className="viewer-panel-slot">
+    <GlassPopoverPanel className="viewer-details-panel glass-reveal-surface" id={id} aria-label="媒体信息">
+      <ViewerInfoHeading key={photoKey} mediaLabel={mediaLabel} filename={filename} open={open} onClose={onClose} />
+      {children}
+    </GlassPopoverPanel>
+  </GlassReveal>;
+}
+
+export function ViewerInfoButton({ ref, open, controls, onClick }) {
   const label = open ? '隐藏信息' : '显示信息';
-  return <button type="button" className={`viewer-dock-btn viewer-dock-btn--info${open ? ' is-active' : ''}`}
+  return <button ref={ref} type="button" className={`viewer-dock-btn viewer-dock-btn--info${open ? ' is-active' : ''}`}
     aria-label={label} title={label} aria-expanded={open} aria-controls={controls} onClick={onClick}>
     <IconListView /><span>信息</span>
   </button>;

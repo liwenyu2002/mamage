@@ -79,6 +79,7 @@ const OVER = {
 }
 
 const CssPopoverContext = createContext(false)
+const SURFACE_CORNERS = 'rounded-[26px]'
 
 const CSS_SURFACE = `
 [data-glass-css] {
@@ -108,12 +109,24 @@ const CSS_SURFACE = `
 }
 `
 
+function CssPopoverStyles() {
+  return <style href="liquid-glass-popover-css" precedence="default">{CSS_SURFACE}</style>
+}
+
+/** Use the CSS popover material for an information panel inside an existing layout. */
+export function GlassPopoverPanel({ className = '', ...props }: ComponentProps<'aside'>) {
+  return <>
+    <CssPopoverStyles />
+    <aside className={`${SURFACE_CORNERS} ${className}`} data-glass-css="" data-glass-skip="" {...props} />
+  </>
+}
+
 export function GlassPopover({ rendering = 'canvas', ...props }: GlassPopoverProps) {
   if (rendering === 'canvas') return <CanvasPopover {...props} />
   const { children, from, tempo, onRevealProgress, softwarePanelPixelRatio, surfaceBlurScale, ...options } = props
   return (
     <Popover {...options}>
-      <style href="liquid-glass-popover-css" precedence="default">{CSS_SURFACE}</style>
+      <CssPopoverStyles />
       <GlassPopupContext.Provider value={null}>
         <CssPopoverContext.Provider value={true}>{children}</CssPopoverContext.Provider>
       </GlassPopupContext.Provider>
@@ -163,7 +176,7 @@ export function GlassPopoverContent({ children, className = '', over = 'center',
       side={over === 'center' ? 'bottom' : side}
       align={align}
       sideOffset={sideOffset ?? 0}
-      className={`group/glass w-72 max-w-[calc(100vw-1rem)] rounded-[26px] p-4 text-[15px] text-neutral-900 outline-none data-[glass-tone=dark]:text-white data-[glass-tone=light]:text-neutral-900 ${sideOffset === undefined ? OVER[over] : ''} ${className}`}
+      className={`group/glass w-72 max-w-[calc(100vw-1rem)] ${SURFACE_CORNERS} p-4 text-[15px] text-neutral-900 outline-none data-[glass-tone=dark]:text-white data-[glass-tone=light]:text-neutral-900 ${sideOffset === undefined ? OVER[over] : ''} ${className}`}
       {...rest}
     >
       {popup && <GlassPopupSurface popup={popup} />}
@@ -187,18 +200,25 @@ export function GlassPopoverDescription({ className = '', ...rest }: { className
   return <PopoverDescription className={`-mt-2 px-1 text-sm leading-relaxed opacity-70 ${className}`} {...rest} />
 }
 
+const CLOSE_BUTTON = 'inline-flex shrink-0 cursor-pointer appearance-none items-center justify-center rounded-full border-0 whitespace-nowrap outline-none transition-[background-color,scale] duration-150 select-none focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-glass-focus active:scale-[0.97] motion-reduce:active:scale-100 [&_svg]:size-4 [&_svg]:shrink-0'
+const ICON_CLOSE = 'relative size-11 bg-transparent p-0 text-inherit before:absolute before:inset-2 before:rounded-full before:bg-current/5 hover:before:bg-current/10 active:before:bg-current/15 [&_svg]:relative [&_svg]:opacity-75'
+
+export function GlassPanelClose({ className = '', ...props }: ComponentProps<'button'>) {
+  return <button type="button" className={`${CLOSE_BUTTON} ${ICON_CLOSE} ${className}`} {...props} />
+}
+
 /** A button that closes the popover; `onClick` runs as it does. */
 export function GlassPopoverClose({ variant = 'quiet', className = '', ...rest }: GlassPopoverCloseProps) {
   const look = {
     quiet: 'h-10 gap-2 bg-current/10 px-5 text-sm font-semibold hover:bg-current/15',
     solid: 'h-10 gap-2 bg-neutral-900 px-5 text-sm font-semibold text-white hover:bg-neutral-800 group-data-[glass-tone=dark]/glass:bg-white group-data-[glass-tone=dark]/glass:text-neutral-900 group-data-[glass-tone=dark]/glass:hover:bg-neutral-200',
-    icon: 'relative size-11 bg-transparent p-0 text-inherit before:absolute before:inset-2 before:rounded-full before:bg-current/5 hover:before:bg-current/10 active:before:bg-current/15 [&_svg]:relative [&_svg]:opacity-75',
+    icon: ICON_CLOSE,
   }[variant]
   return (
     <PopoverClose
       // A press lights the surface where it lands, as a choice in a menu does.
       data-glass-pick=""
-      className={`inline-flex shrink-0 cursor-pointer appearance-none items-center justify-center rounded-full border-0 whitespace-nowrap outline-none transition-[background-color,scale] duration-150 select-none focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-glass-focus active:scale-[0.97] motion-reduce:active:scale-100 [&_svg]:size-4 [&_svg]:shrink-0 ${look} ${className}`}
+      className={`${CLOSE_BUTTON} ${look} ${className}`}
       {...rest}
     />
   )

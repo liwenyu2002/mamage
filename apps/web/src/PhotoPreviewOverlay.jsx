@@ -2,7 +2,7 @@ import React from 'react';
 import { seekMediaTime } from './utils/videoTime';
 import { SearchMatchEvidence } from './SearchFeedback';
 import { createPortal } from 'react-dom';
-import { ViewerInfoHeading } from './ui/ViewerControls';
+import { ViewerInfoPanel } from './ui/ViewerControls';
 import { IconClose, IconListView } from './ui/icons';
 import { readPhotoTags } from './utils/photoTags';
 import PhotoDescription from './PhotoDescription';
@@ -10,7 +10,6 @@ import useMediaViewerDialog from './useMediaViewerDialog';
 import { ViewerDisplaySettings, useViewerAppearance } from './ui/Glass';
 import { GlassButton } from './components/liquid-glass/glass-button';
 import { GlassButtonGroup, GlassButtonGroupItem } from './components/liquid-glass/glass-button-group';
-import OverlayGlass from './ui/OverlayGlass';
 import './ProjectDetail.css';
 import './mediaViewer.css';
 
@@ -99,14 +98,11 @@ function PhotoPreviewOverlay({ visible, src, originalSrc, videoSrc, mediaType, t
           </div>
         </div>
         <div className="viewer-dock" onClick={event => event.stopPropagation()}>
-          <div className="glass-reveal viewer-panel-slot" data-open={showDetails} aria-hidden={!showDetails} inert={!showDetails}>
-          <aside className="viewer-details-panel glass-reveal-surface mamage-overlay-glass" id={detailsId} aria-label="媒体信息" data-glass-host="">
-            <OverlayGlass />
-            <ViewerInfoHeading key={metadata?.id || src || title} mediaLabel={mediaLabel} filename={originalFilename || metadata?.title || title}
-              open={showDetails} onClose={() => {
-                setDetailsVisible(false);
-                detailsToggle.current?.focus({ preventScroll: true });
-              }} />
+          <ViewerInfoPanel id={detailsId} photoKey={metadata?.id || src || title} mediaLabel={mediaLabel} filename={originalFilename || metadata?.title || title}
+            open={showDetails} onClose={() => {
+              setDetailsVisible(false);
+              detailsToggle.current?.focus({ preventScroll: true });
+            }}>
             <div className="viewer-info-card">
               {children}
               {showEvidence && <SearchMatchEvidence evidence={metadata?.matchEvidence} />}
@@ -114,8 +110,7 @@ function PhotoPreviewOverlay({ visible, src, originalSrc, videoSrc, mediaType, t
                 tags={safeTags} tagsSource={showEvidence && tagsSource} initialDetail={showEvidence ? detailedDescription : null}
                 initialOcr={showEvidence ? ocrText : null} />
             </div>
-          </aside>
-          </div>
+          </ViewerInfoPanel>
           <div className="viewer-preview-tools">
             <GlassButtonGroup className="photo-preview-actions" material="clear" size="lg" aria-label="媒体操作">
               <GlassButtonGroupItem ref={closeButtonRef} reveal="关闭" aria-label="关闭预览" title="关闭预览" onClick={onClose}>
