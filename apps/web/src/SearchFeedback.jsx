@@ -9,7 +9,8 @@ import './searchFeedback.css';
 
 const evidenceLabels = {
   transcript: '视频原话', filename: '文件名', title: '标题', tag: '标签', ocr: '图中文字', description: '画面描述',
-  album: '相册', section: '活动环节', visual: '画面核验', person: '人物档案',
+  album: '相册', albumDescription: '相册描述', albumTag: '相册标签',
+  section: '活动环节', visual: '画面核验', person: '人物档案',
 };
 
 export function SearchScopeHeading({ title, description, total }) {

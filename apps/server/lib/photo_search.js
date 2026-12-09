@@ -69,13 +69,15 @@ function findTextEvidence(photo, tags, patterns, includeExcerpt) {
     ...tags.filter(tag => typeof tag === 'string').map(tag => ['tag', tag]),
     ['ocr', photo.ocrText], ['description', photo.description], ['description', photo.evidenceDescription],
     ['album', photo.projectName], ['section', photo.timelineSectionName],
+    ['albumDescription', photo.evidenceAlbumDescription],
+    ...readPhotoTags(photo.evidenceAlbumTags).map(tag => ['albumTag', tag]),
   ];
   for (const [source, value] of fields) {
     if (typeof value !== 'string' || !value) continue;
     for (const { term, pattern } of patterns) {
       const hit = pattern.exec(value);
       if (hit) {
-        const excerpt = includeExcerpt && (source === 'ocr' || source === 'description')
+        const excerpt = includeExcerpt && ['ocr', 'description', 'albumDescription', 'albumTag'].includes(source)
           ? evidenceExcerpt(value, hit.index, hit[0].length) : null;
         return { source, text: term, ...(excerpt && excerpt !== term ? { excerpt } : {}) };
       }
@@ -97,7 +99,10 @@ const transcriptMatchSql = `EXISTS (
 
 // Ranking uses prefix matches for names and filenames, and substring matches for descriptive fields.
 const prefixScores = [['p.title', 30], ['p.original_filename', 36], ['pr.name', 24], ['pts.name', 22]];
-const substringScores = [['p.description', 16], ['p.detailed_description', 8], ['CAST(p.tags AS CHAR)', 15], ['p.ocr_text', 13]];
+const substringScores = [
+  ['p.description', 16], ['p.detailed_description', 8], ['CAST(p.tags AS CHAR)', 15], ['p.ocr_text', 13],
+  ['pr.description', 8], ['CAST(pr.tags AS CHAR)', 12],
+];
 const contains = column => `LOWER(COALESCE(${column}, '')) LIKE ? ESCAPE '#'`;
 const textColumns = [...prefixScores, ...substringScores].map(([column]) => column).concat('u.name', 'u.nickname', 'u.student_no');
 const textFieldsSql = textColumns.map(contains).join(' OR ');
@@ -589,7 +594,8 @@ async function searchPhotos(options = {}) {
     ${selectingImages ? 'p.copy_origin_id, p.source_attribution, p.organization_id,' : ''}
     p.playback_url AS playbackUrl, p.title, p.original_filename AS originalFilename, p.description, p.adjustments, p.tags,
     p.description_source AS descriptionSource, p.tags_source AS tagsSource,
-    ${includeEvidenceExcerpt ? 'p.detailed_description AS evidenceDescription,' : ''}
+    ${includeEvidenceExcerpt ? `p.detailed_description AS evidenceDescription,
+      pr.description AS evidenceAlbumDescription, pr.tags AS evidenceAlbumTags,` : ''}
     p.ocr_text AS ocrText, p.ai_status AS aiStatus, p.ai_error AS aiError,
     p.ai_started_at AS aiStartedAt, p.ai_finished_at AS aiFinishedAt,
     p.ai_score AS aiScore, p.ai_quality AS aiQuality, p.type,

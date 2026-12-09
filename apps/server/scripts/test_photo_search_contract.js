@@ -116,15 +116,18 @@ test('analysis coverage is requested only on the first empty album content searc
 });
 
 test('search cards cite the matching field on each photo and omit unverified sources', async () => {
-  reset({ mustTerms: ['接力赛'] }, { counts: [6] });
+  reset({ mustTerms: ['接力赛'] }, { counts: [8] });
   streamPhotos = [
     { id: 101, tags: ['接力赛'] }, { id: 102, ocrText: '第六届接力赛' },
     { id: 103, description: '接力赛交接棒' }, { id: 104, projectName: '学院接力赛' },
     { id: 105, tags: ['观众'] },
     { id: 106, evidenceDescription: '🏅'.repeat(30) + '甲组接力赛交棒' + '🏃'.repeat(30) },
+    { id: 107, evidenceAlbumDescription: '本相册收录校园接力赛决赛' },
+    { id: 108, evidenceAlbumTags: '["校园接力赛","运动会"]' },
   ];
   const result = await searchPhotos({ ...options, q: '接力赛' });
-  assert.deepEqual(result.list.map(row => row.matchEvidence?.source), ['tag','ocr','description','album',undefined,'description']);
+  assert.deepEqual(result.list.map(row => row.matchEvidence?.source),
+    ['tag', 'ocr', 'description', 'album', undefined, 'description', 'albumDescription', 'albumTag']);
   assert.ok(result.list.slice(0,4).every(row => row.matchEvidence.text === '接力赛'));
   assert.match(queries.find(q => q.sql.includes('AS relevanceScore')).sql, /p.detailed_description AS evidenceDescription/);
   assert.equal(result.list[1].matchEvidence.excerpt, '第六届接力赛');
@@ -133,9 +136,13 @@ test('search cards cite the matching field on each photo and omit unverified sou
   assert.match(excerpt, /甲组接力赛交棒/);
   assert.equal(result.list[5].evidenceDescription, undefined);
   assert.equal(result.list[5].detailedDescription, undefined);
+  assert.deepEqual(result.list[6].matchEvidence, { source: 'albumDescription', text: '接力赛', excerpt: '本相册收录校园接力赛决赛' });
+  assert.deepEqual(result.list[7].matchEvidence, { source: 'albumTag', text: '接力赛', excerpt: '校园接力赛' });
+  assert.equal(result.list[6].evidenceAlbumDescription, undefined);
+  assert.equal(result.list[7].evidenceAlbumTags, undefined);
   reset({ mustTerms: ['接力赛'] }, { counts: [1] });
   await searchPhotos({ ...options, userId: null, q: '接力赛' });
-  assert.doesNotMatch(queries.find(q => q.sql.includes('AS relevanceScore')).sql, /AS evidenceDescription/);
+  assert.doesNotMatch(queries.find(q => q.sql.includes('AS relevanceScore')).sql, /AS evidence(?:Description|AlbumDescription|AlbumTags)/);
 
 });
 
@@ -224,7 +231,7 @@ test('workspace search matches unfiled live shares without matching expired, pri
     db.exec(`CREATE TABLE photos(id, photographer_id, project_id, unit_id, organization_id, timeline_section_id,
       title, original_filename, description, detailed_description, ocr_text, tags, type, url, playback_url);
       CREATE TABLE users(id, name, nickname, student_no);
-      CREATE TABLE projects(id, name, unit_id, organization_id, restricted_to_user_id);
+      CREATE TABLE projects(id, name, unit_id, organization_id, restricted_to_user_id, description, tags);
       CREATE TABLE project_timeline_sections(id, name);
       CREATE TABLE photo_video_semantics(photo_id, analysis_json);
       CREATE TABLE internal_shares(id, project_id, organization_id, source_unit_id, target_unit_id, target_user_id,
@@ -246,7 +253,7 @@ test('workspace search matches unfiled live shares without matching expired, pri
         (13,13,2,6,7,NULL,'album','read',NULL,NULL,NULL),
         (14,2,2,8,7,47,'album','read',NULL,NULL,NULL),
         (15,15,2,8,7,NULL,'album','read',NULL,NULL,NULL);`);
-    const insertProject = db.prepare('INSERT INTO projects VALUES (?,NULL,?,?,?)');
+    const insertProject = db.prepare('INSERT INTO projects(id,name,unit_id,organization_id,restricted_to_user_id) VALUES (?,NULL,?,?,?)');
     const insertPhoto = db.prepare('INSERT INTO photos VALUES (?,?,?,?,?,NULL,NULL,?,NULL,NULL,NULL,NULL,?,NULL,NULL)');
     for (let id = 1; id <= 15; id++) {
       if (id !== 1) insertProject.run(id, 8, id === 10 ? 3 : 2, id === 11 ? 48 : null);
@@ -255,8 +262,19 @@ test('workspace search matches unfiled live shares without matching expired, pri
     }
     const ids = db.prepare(count.replace('COUNT(*) AS total', 'p.id AS id') + ' ORDER BY p.id');
     assert.deepEqual(ids.all(...params).map(row => row.id), [1, 2, 3, 4]);
+
+    db.exec(`UPDATE projects SET description='本相册记录社团活动' WHERE id IN (2, 5, 10, 11);
+      UPDATE projects SET tags='["学生社团","活动"]' WHERE id IN (3, 9, 12)`);
+    const topic = '社团';
+    reset({ mustTerms: [topic] });
+    await searchPhotos({ ...options, q: topic, mediaType: 'image', faceSearchAllowed: false, includeSharedAlbums: true, scope });
+    const albumSearch = queries.find(query => query.sql.startsWith('SELECT COUNT(*) AS total'));
+    const albumIds = db.prepare(albumSearch.sql.replace('COUNT(*) AS total', 'p.id AS id') + ' ORDER BY p.id');
+    assert.deepEqual(albumIds.all(...albumSearch.params).map(row => row.id), [2, 3], 'Album metadata matches only visible albums');
+
     db.exec('UPDATE internal_shares SET revoked_at=100 WHERE project_id=2; UPDATE folder_shares SET revoked_at=100 WHERE id=21');
     assert.deepEqual(ids.all(...params).map(row => row.id), [1, 3], 'Revocation is evaluated in the search itself');
+    assert.deepEqual(albumIds.all(...albumSearch.params).map(row => row.id), [3], 'An expired grant cannot match album metadata');
   } finally { db.close(); }
 });
 
