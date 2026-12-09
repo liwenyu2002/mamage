@@ -1969,9 +1969,31 @@ async function main() {
     },
     async stationMenuMobile(page) {
       await page.setViewportSize({ width: 390, height: 844 });
+      await page.emulateMedia({ reducedMotion: 'no-preference' });
       await page.goto(base);
       const trigger = page.getByRole('button', { name: '中转站菜单' });
       await trigger.click();
+      const fan = page.locator('.station-fan');
+      const motion = await fan.locator('.station-fan-slot').last().evaluate(slot => {
+        const transition = slot.getAnimations().find(animation => animation.transitionProperty === 'transform');
+        if (!transition) return null;
+        const box = () => slot.getBoundingClientRect().toJSON();
+        const timing = transition.effect.getTiming();
+        transition.pause();
+        transition.currentTime = 0;
+        const start = box();
+        transition.currentTime = timing.delay + timing.duration / 2;
+        const middle = box();
+        transition.finish();
+        return { start, middle, end: box() };
+      });
+      const launcher = await trigger.boundingBox();
+      assert.ok(motion, 'The fan animates its position when opened');
+      assert.ok(Math.abs(motion.start.y + motion.start.height / 2 - launcher.y - launcher.height / 2) < 2,
+        'Actions emerge from the centre of the launcher');
+      const centerY = box => box.y + box.height / 2;
+      const progress = (centerY(motion.middle) - centerY(motion.start)) / (centerY(motion.end) - centerY(motion.start));
+      assert.ok(progress > 0 && progress < 1, 'The final action moves through intermediate positions');
       await page.getByRole('button', { name: '分享', exact: true }).click();
       const options = page.locator('.transfer-expiry-option');
       await options.last().waitFor();
@@ -1991,10 +2013,18 @@ async function main() {
       }
       await page.keyboard.press('Escape');
       await page.getByRole('button', { name: '分享', exact: true }).waitFor();
+      await fan.evaluate(node => Promise.all(node.getAnimations({ subtree: true }).map(animation => animation.finished.catch(() => {}))));
       await page.keyboard.press('Escape');
       assert.equal(await trigger.getAttribute('aria-expanded'), 'false');
       assert.equal(await trigger.evaluate(button => button === document.activeElement), true);
       assert.equal(await page.getByRole('button', { name: '1天', exact: true }).count(), 0);
+      assert.equal(await fan.getAttribute('inert'), '');
+      await fan.waitFor({ state: 'detached' });
+      await page.emulateMedia({ reducedMotion: 'reduce' });
+      await trigger.click();
+      assert.equal(await fan.evaluate(node => node.querySelector('.station-fan-slot').getAnimations().length), 0);
+      await trigger.click();
+      await fan.waitFor({ state: 'detached' });
     },
     async stationMenuLegacy(page) {
       await page.setViewportSize({ width: 740, height: 360 });

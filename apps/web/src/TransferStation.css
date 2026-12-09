@@ -41,7 +41,8 @@ body:has(.detail-sim-modal) .station-launcher.is-dragging { z-index: 10001; }
 .is-mobile .station-trigger { width: 56px; height: 56px; padding: 0; }
 .is-mobile .station-trigger svg { width: 22px; height: 22px; }
 .is-mobile .station-count { position: absolute; right: -2px; top: -4px; }
-.station-shade { position: fixed; inset: 0; z-index: 2080; background: #10182838; pointer-events: none; }
+.station-shade { position: fixed; inset: 0; z-index: 2080; background: #10182838; pointer-events: none; opacity: 0; transition: opacity 160ms ease; }
+.station-shade[data-open="true"] { opacity: 1; }
 .station-panel {
   position: absolute; width: min(340px, var(--station-visible-width)); box-sizing: border-box;
   padding: 14px; border-radius: 16px; overflow-y: auto; overscroll-behavior: contain;
@@ -199,8 +200,28 @@ body:has(.detail-sim-modal) .station-launcher.is-dragging { z-index: 10001; }
 
 .station-fan-slot {
   position: absolute;
-  transform: translate(calc(var(--fan-x) - 50%), calc(var(--fan-y) - 50%));
+  --fan-closed-transform: translate(-50%, -50%) scale(.55);
+  --fan-open-transform: translate(calc(var(--fan-x) - 50%), calc(var(--fan-y) - 50%));
+  transform: var(--fan-closed-transform);
+  opacity: 0;
+  pointer-events: none;
+  transition: transform var(--fan-close-duration) cubic-bezier(.4, 0, .7, .8),
+    opacity var(--fan-close-duration) ease-in;
+}
+
+.station-fan[data-open="true"] .station-fan-slot {
+  transform: var(--fan-open-transform);
+  opacity: 1;
   pointer-events: auto;
+  transition: transform 230ms cubic-bezier(.23, .85, .3, 1.04), opacity 145ms ease-out;
+  transition-delay: var(--fan-delay);
+}
+
+@starting-style {
+  .station-fan[data-open="true"] .station-fan-slot {
+    transform: var(--fan-closed-transform);
+    opacity: 0;
+  }
 }
 
 .station-fan .station-fan-button {
@@ -233,8 +254,17 @@ body:has(.detail-sim-modal) .station-launcher.is-dragging { z-index: 10001; }
   padding: 3px;
   overflow-y: auto;
   overscroll-behavior: contain;
-  pointer-events: auto;
 }
 
+.station-fan.is-compact[data-open="true"] { pointer-events: auto; }
 .station-launcher[data-dock-side="left"] .station-fan.is-compact { right: auto; left: 0; }
-.station-fan.is-compact .station-fan-slot { position: static; transform: none; }
+.station-fan.is-compact .station-fan-slot {
+  position: static;
+  --fan-closed-transform: translateY(6px) scale(.92);
+  --fan-open-transform: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .station-fan[data-open] .station-fan-slot,
+  .station-shade { transition: none; }
+}

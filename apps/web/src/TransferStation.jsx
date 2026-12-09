@@ -542,7 +542,7 @@ export default function TransferStation({ stationSelectionRef, onInternalShare, 
       } : launcherProps)}>
       中转站 <span>{count}</span>
     </GlassDropdownMenuTrigger>}
-    {open && isMobile && view === 'actions' && <MobileTransferActions actions={actions} dock={dock}
+    {isMobile && view === 'actions' && <MobileTransferActions open={open} actions={actions} dock={dock}
       panelRef={panelRef} panelId={panelId} panelStyle={panelStyle} panelBelow={panelBelow} />}
     {open && (view === 'preview' || isMobile && view === 'expiry') && <section ref={panelRef} id={panelId}
       className={`station-panel${view === 'preview' ? ' is-preview' : ''}`} tabIndex={-1} aria-label="中转站操作" style={panelStyle}>
@@ -576,7 +576,7 @@ export default function TransferStation({ stationSelectionRef, onInternalShare, 
 
   if (isMobile) return ReactDOM.createPortal(<>
     {resumedTaskTray}{shareLinkDialog}
-    {open && <div className="station-shade" aria-hidden="true" />}
+    <div className="station-shade" data-open={open} aria-hidden="true" />
     {launcher}
   </>, document.body);
 
