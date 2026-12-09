@@ -97,7 +97,8 @@ async function download(page, button, directory, name) {
         await student.getByLabel('选择本地图片', { exact: true }).setInputFiles([{ name: 'figure.png', mimeType: 'image/png', buffer: red }]);
         const canvas = student.locator('.personal-preview .viewer-adjusted-canvas');
         await student.waitForFunction(() => document.querySelector('.personal-preview .viewer-adjusted-canvas')?.dataset.toneKey);
-        assert.deepEqual(await canvas.evaluate(element => [element.width, element.height]), [1500, 1000]);
+        const previewPixels = await canvas.evaluate(element => [element.width, element.height]);
+        assert.deepEqual(previewPixels, [1280, 853], 'The editing preview uses a bounded canvas');
         await student.getByRole('tab', { name: '裁切与旋转', exact: true }).click();
         await student.getByRole('button', { name: '向右旋转 90 度', exact: true }).click();
         await student.getByRole('button', { name: '1:1', exact: true }).click();
@@ -129,7 +130,7 @@ async function download(page, button, directory, name) {
         const uploads = preview.stats.requests.filter(request => !['GET', 'HEAD'].includes(request.method) && !request.path.startsWith('/api/users/workspace-join/'));
         assert.deepEqual(uploads, [], 'Temporary images never upload to a backend');
         assert.deepEqual(errors, []); assert.deepEqual(leaked, []);
-        console.log(JSON.stringify({ width, organizationApproved: true, privilegeEditorIsolated: true, originalPixels: [1500, 1000], editedPixels: [1000, 1000], zipImages: 2, byteLimitVerified: true, impossibleLimitRejected: true, collage: [collageMeta.width, collageMeta.height], externalRequests: 0, imageUploads: 0 }));
+        console.log(JSON.stringify({ width, organizationApproved: true, privilegeEditorIsolated: true, previewPixels, editedPixels: [1000, 1000], zipImages: 2, byteLimitVerified: true, impossibleLimitRejected: true, collage: [collageMeta.width, collageMeta.height], externalRequests: 0, imageUploads: 0 }));
       } catch (error) {
         for (const [index, context] of contexts.entries()) {
           const page = context.pages()[0];
