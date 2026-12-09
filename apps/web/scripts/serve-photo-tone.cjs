@@ -12,7 +12,7 @@ const { publicAdjustments, editRevision, getBakedEdit } = require('../../server/
 async function createTonePreview({ sourcePath, sourceBuffer, faces = [], faceDelay = 0, distDirectory = path.resolve(__dirname, '../dist') } = {}) {
   const original = sourceBuffer || fs.readFileSync(sourcePath);
   const thumb = await sharp(original).rotate().resize({ width: 900, height: 900, fit: 'inside' }).withIccProfile('srgb').jpeg().toBuffer();
-  const working = await renderPhotoToneWorkingCopy(original, 1280, true);
+  const working = await renderPhotoToneWorkingCopy(original);
   const objects = new Map();
   const storage = { isConfigured: () => true,
     uploadBuffer: async (key, data) => objects.set(key, data),
@@ -64,9 +64,12 @@ async function createTonePreview({ sourcePath, sourceBuffer, faces = [], faceDel
         }
         if (action === 'pixel-source') {
           stats.sourceRequests++;
+          const maxSize = Math.max(320, Math.min(1600, Number(url.searchParams.get('maxSize')) || 1280));
+          const full = url.searchParams.get('full') === '1';
+          const frame = full || maxSize !== 1280 ? await renderPhotoToneWorkingCopy(original, maxSize, full) : working;
           res.writeHead(200, { 'Content-Type': 'image/png', 'X-MaMage-Tone-Engine': tone.ENGINE,
-            'X-MaMage-Source-Width': working.width, 'X-MaMage-Source-Height': working.height });
-          return res.end(working.buffer);
+            'X-MaMage-Source-Width': frame.width, 'X-MaMage-Source-Height': frame.height });
+          return res.end(frame.buffer);
         }
         if (action === 'rendered' && req.method === 'POST') {
           const options = await body(req); stats.renders++;

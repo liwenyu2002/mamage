@@ -11,16 +11,19 @@ const { createTonePreview } = require('./serve-photo-tone.cjs');
 (async () => {
   let sourceBuffer;
   if (!process.env.MAMAGE_TONE_TEST_PHOTO) {
-    const pixels = Buffer.alloc(900 * 600 * 3);
-    for (let y = 0; y < 600; y++) for (let x = 0; x < 900; x++) {
-      const i = (y * 900 + x) * 3;
-      pixels[i] = x * 255 / 899; pixels[i + 1] = y * 255 / 599; pixels[i + 2] = (x + y) * 255 / 1498;
+    const width = 2400, height = 1600;
+    const pixels = Buffer.alloc(width * height * 3);
+    for (let y = 0; y < height; y++) for (let x = 0; x < width; x++) {
+      const i = (y * width + x) * 3;
+      pixels[i] = x * 255 / (width - 1); pixels[i + 1] = y * 255 / (height - 1);
+      pixels[i + 2] = (x + y) * 255 / (width + height - 2);
     }
-    sourceBuffer = await sharp(pixels, { raw: { width: 900, height: 600, channels: 3 } }).png().toBuffer();
+    sourceBuffer = await sharp(pixels, { raw: { width, height, channels: 3 } }).png().toBuffer();
   }
   // Explicit test geometry, not a new model inference or production face record.
   const faces = [{ left: 0.43, top: 0.34, width: 0.23, height: 0.18, normalized: true, score: 0.99 }];
-  const fixture = await createTonePreview({ sourcePath: process.env.MAMAGE_TONE_TEST_PHOTO, sourceBuffer, faces, faceDelay: 100 });
+  const fixture = await createTonePreview({ sourcePath: process.env.MAMAGE_TONE_TEST_PHOTO, sourceBuffer, faces, faceDelay: 100,
+    distDirectory: process.env.MAMAGE_TONE_QA_DIST });
   await new Promise(resolve => fixture.server.listen(0, '127.0.0.1', resolve));
   const base = `http://127.0.0.1:${fixture.server.address().port}`;
   const browser = await chromium.launch();
@@ -46,6 +49,8 @@ const { createTonePreview } = require('./serve-photo-tone.cjs');
         };
         const waitView = mode => page.waitForFunction(mode => document.querySelector('.viewer-slide.is-active .viewer-adjusted-canvas')?.dataset.toneView === mode, mode);
         await waitTone({});
+        assert.ok(await canvas.evaluate(el => Math.max(el.width, el.height) <= 1280), 'Interactive preview uses a bounded canvas');
+        await panel.getByText(`原图 ${fixture.working.width} × ${fixture.working.height}`, { exact: false }).waitFor();
         await panel.getByText('人脸优先 · 1 人', { exact: true }).waitFor();
         await panel.getByRole('spinbutton', { name: '曝光数值' }).focus();
         await panel.getByRole('spinbutton', { name: '曝光数值' }).blur();

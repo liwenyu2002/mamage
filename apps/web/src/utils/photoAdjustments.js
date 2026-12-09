@@ -58,7 +58,7 @@ export function loadTonePixels(src, options = {}) {
       }
     } finally { if (objectUrl) URL.revokeObjectURL(objectUrl); }
   })().catch(error => { if (sources.get(key) === promise) sources.delete(key); throw error; });
-  // The editor transfers full-resolution pixels to its worker, detaching them.
+  // The editor's abortable loads transfer pixels to its worker, detaching them.
   if (cacheable) {
     if (sources.size >= 4) sources.delete(sources.keys().next().value);
     sources.set(key, promise);
