@@ -90,6 +90,9 @@ const CSS_SURFACE = `
   color: var(--glass-ink, #171717);
   transition: opacity 100ms ease-out, translate 120ms ease-out;
 }
+[data-glass-css='panel'] {
+  box-shadow: var(--glass-floating-edge, inset 0 1px 0 rgb(255 255 255 / .55));
+}
 [data-glass-css]:is([data-starting-style], [data-ending-style]) {
   opacity: 0;
   translate: 0 -4px;
@@ -117,7 +120,7 @@ function CssPopoverStyles() {
 export function GlassPopoverPanel({ className = '', ...props }: ComponentProps<'aside'>) {
   return <>
     <CssPopoverStyles />
-    <aside className={`${SURFACE_CORNERS} ${className}`} data-glass-css="" data-glass-skip="" {...props} />
+    <aside className={`${SURFACE_CORNERS} ${className}`} data-glass-css="panel" data-glass-skip="" {...props} />
   </>
 }
 

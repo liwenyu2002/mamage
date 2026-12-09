@@ -130,8 +130,16 @@ async function checkDisclosure(page, width) {
 async function checkGlassPanel(viewer) {
   const panel = viewer.getByRole('complementary', { name: '媒体信息' });
   await panel.waitFor();
-  assert.equal(await panel.getAttribute('data-glass-css'), '');
+  assert.equal(await panel.getAttribute('data-glass-css'), 'panel');
   assert.equal(await panel.evaluate(el => getComputedStyle(el).borderRadius), '26px');
+  const shadows = await panel.evaluate(el => {
+    const actual = getComputedStyle(el).boxShadow;
+    el.style.boxShadow = 'var(--glass-floating-edge)';
+    const glassEdge = getComputedStyle(el).boxShadow;
+    el.style.removeProperty('box-shadow');
+    return { actual, glassEdge };
+  });
+  assert.equal(shadows.actual, shadows.glassEdge, 'The inset viewer panel uses the shared glass edge');
   assert.ok(await panel.evaluate(el => Math.abs(el.getBoundingClientRect().height - el.parentElement.clientHeight) <= 1),
     'The panel fills the space allocated by the viewer');
   const close = panel.getByRole('button', { name: '关闭信息', exact: true });
