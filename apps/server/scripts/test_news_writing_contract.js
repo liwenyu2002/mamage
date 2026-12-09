@@ -110,6 +110,7 @@ test('all channel templates are subordinate to factual boundaries', () => {
   assert.match(system, /不得.*编造|禁止.*编造/);
   assert.match(system, /引语/);
   assert.match(system, /人工确认/);
+  assert.match(system, /相册描述中明确记载的本次活动经过可用于写稿/);
 });
 
 test('channel articles focus on the event and use visual details only when relevant', () => {

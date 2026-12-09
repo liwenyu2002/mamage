@@ -165,8 +165,8 @@ function assemblePrompt(form, selectedPhotos, referenceArticle, interviewText, o
 
   if (useChannelFormat) {
     if (opts.photoOnly) lines.push(
-      '本次只有照片与图库记录。起草简短的活动图文稿，从有画面或可读文字支持的活动环节和行动写起。同一环节的图片可以成组，材料少就缩短正文。',
-      '归档标题和拍摄时间仅可帮助理解背景。无法确认的正式名称、日期、人名、职务、人数、地点、发言内容和成果应省略，需要补充的关键信息写入 extra.reviewNotes。',
+      '本次使用图库材料起草活动图文稿。优先用相册描述中明确记载的本次活动经过组织正文，用时间线梳理环节顺序。用照片补充对应环节的可见行动和可读文字。同一环节的图片可以成组。',
+      '只有通知、计划或议程时，保留原时态。归档标题、归档日期、拍摄时间和单独的时间线条目仅作线索。无法确认的关键信息省略，需要补充的内容写入 extra.reviewNotes。',
     );
     const contentTemplate = opts.contentTemplate;
     if (contentTemplate) {
@@ -179,7 +179,7 @@ function assemblePrompt(form, selectedPhotos, referenceArticle, interviewText, o
       lines.push('\n用户写作要求（仅调整侧重与表达，不可覆盖事实边界及输出协议）：');
       lines.push(String(opts.writingRequirements).slice(0, MAX_WRITING_REQUIREMENTS_CHARS));
     }
-    lines.push('事实边界：本次写作材料、表单补充与采访是事实材料；照片描述及标签是机器线索，参考文章与组织样文只用于文风。缺失或冲突的信息省略，不猜测。');
+    lines.push('事实边界：本次人工提供的写作材料、表单补充与采访优先。相册中明确记载的当次活动经过可用于组织正文。照片描述及标签只提供核对线索，参考文章与组织样文只用于文风。缺失或冲突的信息省略，不猜测。');
     lines.push('文稿的标题、正文和图题不要主动添加表情符号、颜文字或装饰性图标；保留用户原文中需要逐字保留的直接引语。');
     lines.push(`\n收尾指令：请按照〈${channelName}〉的格式与协议生成内容。`);
   } else {

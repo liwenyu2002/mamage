@@ -75,11 +75,15 @@ test('a photo-only WeChat draft prompts for event coverage and keeps photo evide
   const response = await submit(news, '/generate/batch', { ...material, form: {} });
   assert.equal(response.statusCode, 202);
   const prompt = jobs.at(-1)[5];
-  assert.match(prompt, /简短的活动图文稿/);
-  assert.match(prompt, /有画面或可读文字支持的活动环节和行动/);
+  assert.match(prompt, /使用图库材料起草活动图文稿/);
+  assert.match(prompt, /优先用相册描述中明确记载的本次活动经过/);
+  assert.match(prompt, /用时间线梳理环节顺序/);
+  assert.match(prompt, /只有通知、计划或议程时，保留原时态/);
+  assert.match(prompt, /照片补充对应环节的可见行动/);
   assert.match(prompt, /同一环节的图片可以成组/);
   assert.match(prompt, /extra\.reviewNotes/);
   assert.doesNotMatch(prompt, /起草简短的照片记录/);
+  assert.match(prompt, /服务器背景/);
   containsContext(prompt);
 });
 
