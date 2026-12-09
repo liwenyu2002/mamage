@@ -132,6 +132,8 @@ async function checkGlassPanel(viewer) {
   await panel.waitFor();
   assert.equal(await panel.getAttribute('data-glass-css'), '');
   assert.equal(await panel.evaluate(el => getComputedStyle(el).borderRadius), '26px');
+  assert.ok(await panel.evaluate(el => Math.abs(el.getBoundingClientRect().height - el.parentElement.clientHeight) <= 1),
+    'The panel fills the space allocated by the viewer');
   const close = panel.getByRole('button', { name: '关闭信息', exact: true });
   const hitArea = await close.boundingBox();
   assert.ok(hitArea.width >= 44 && hitArea.height >= 44);
