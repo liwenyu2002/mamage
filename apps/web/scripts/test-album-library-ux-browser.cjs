@@ -296,7 +296,8 @@ async function main() {
         await activate(more);
         const menu = page.getByRole('menu');
         await menu.waitFor();
-        assert.equal(await menu.getByRole('menuitem', { name: '整理到文件夹' }).count(), 1);
+        assert.equal(await menu.getByRole('menuitem', { name: '移动到…', exact: true }).count(), 1);
+        assert.equal(await menu.getByRole('menuitem', { name: '整理到文件夹', exact: true }).count(), 0);
         assert.equal(await menu.getByRole('menuitem', { name: '删除相册' }).count(), 1);
         await snapshot('menu');
         summary.menu = await more.evaluate(button => {
@@ -385,7 +386,7 @@ async function main() {
           await enterDeepFolder();
           await activate(more);
           await menu.waitFor();
-          assert.equal(await menu.getByRole('menuitem', { name: /删除相册|编辑相册|整理到文件夹/ }).count(), 0);
+          assert.equal(await menu.getByRole('menuitem', { name: /删除相册|编辑相册|移动到…|整理到文件夹/ }).count(), 0);
           assert.equal(await menu.getByRole('menuitemcheckbox').count(), 1, 'Personal pin actions stay available');
           await page.keyboard.press('Escape');
           await menu.waitFor({ state: 'hidden' });

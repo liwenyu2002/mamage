@@ -113,7 +113,7 @@ async function main(){
   assert.equal(state.preferences.colors.campus,'#ddeeff');
   await page.reload({waitUntil:'networkidle'});await page.locator('.album-desktop').waitFor();assert((await page.locator('.acp-all-collections > .acp-collection').first().getAttribute('style')).includes('#ddeeff'));
   await page.locator('.desktop-album[data-album-id="12"]').dragTo(page.locator('.acp-sidebar').getByRole('button',{name:/^另一个相册集/}));
-  await page.getByRole('dialog').last().getByRole('button',{name:'确认加入',exact:true}).click();await page.waitForTimeout(500);
+  await page.getByRole('dialog').last().getByRole('button',{name:'确认移动',exact:true}).click();await page.waitForTimeout(500);
   assert(state.groups.find(g=>g.id==='other').projectIds.includes(12));
   await page.locator('.acp-sidebar').getByRole('button', { name: /^另一个相册集/ }).click();
   const historyBeforeOpen=copy(state.preferences.recentItems),savesBeforeOpen=calls.length;

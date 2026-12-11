@@ -173,8 +173,8 @@
 .acp-directory :is(.is-selected, .acp-directory-sections > [aria-current], .acp-directory-utility > [aria-current]) {
   background: var(--directory-active);
 }
-.acp-directory [aria-current] .acp-directory-label, .acp-folder-row.is-ancestor .acp-directory-label { font-weight: 650; }
-.acp-directory [aria-current] .acp-directory-count { color: color-mix(in srgb, var(--glass-ink) 24%, var(--glass-muted)); }
+.acp-directory :is([aria-current], [aria-pressed='true'], .acp-folder-row.is-ancestor) .acp-directory-label { font-weight: 650; }
+.acp-directory :is([aria-current], [aria-pressed='true']) .acp-directory-count { color: color-mix(in srgb, var(--glass-ink) 24%, var(--glass-muted)); }
 
 .acp-folders .acp-sidebar-directory [data-folder-drop], .acp-directory .is-drop-target {
   background: var(--directory-active);
@@ -195,6 +195,15 @@
   flex-direction: column;
   max-height: 72dvh;
   overflow: hidden;
+}
+
+.acp-move-directory .acp-directory-scroll {
+  max-height: min(380px, 49dvh);
+  overflow: auto;
+}
+.acp-move-directory .acp-directory-link:disabled {
+  opacity: .48;
+  cursor: not-allowed;
 }
 
 @media (max-width: 1180px) { .acp-sidebar { flex-basis: 224px; } }

@@ -131,34 +131,57 @@ async function main() {
         assert.deepEqual(await page.locator('.desktop-album').evaluateAll(nodes => nodes.map(node => Number(node.dataset.albumId))), [6]);
         await page.waitForTimeout(350);
         assert.deepEqual(writes, [], 'sorting, navigation and unfiled filtering must be display-only');
-        await page.getByRole('button', { name: '更多操作 Campus Album 6', exact: true }).click();
-        await page.getByRole('menuitem', { name: '整理到文件夹', exact: true }).click();
-        const dialog = page.getByRole('dialog');
-        await dialog.getByRole('checkbox', { name: 'Campus Folder', exact: true }).check();
-        await dialog.getByRole('button', { name: '保存', exact: true }).click();
-        await dialog.waitFor({ state: 'detached' });
-        assert.ok(state.groups.find(group => group.id === 'campus').projectIds.includes(6), 'manual filing still persists');
-        assert.ok(writes.every(write => !write.preferences || !Object.hasOwn(write.preferences, 'dismissed')));
-        assert.deepEqual(state.preferences.pins, ['album:2']);
         const openMove = async () => {
           await page.getByRole('button', { name: '更多操作 Campus Album 6', exact: true }).click();
+          assert.equal(await page.getByRole('menuitem', { name: '整理到文件夹', exact: true }).count(), 0);
           await page.getByRole('menuitem', { name: '移动到…', exact: true }).click();
           return page.getByRole('dialog', { name: '移动相册到…' });
         };
-        const confirmMove = async () => {
+        const moveTo = async (picker, name) => {
+          const target = picker.getByRole('button', { name });
+          await target.click();
+          assert.equal(await target.getAttribute('aria-pressed'), 'true');
+          const move = picker.getByRole('button', { name: '移动', exact: true });
+          await move.click();
+          await picker.waitFor({ state: 'detached' });
+        };
+        const confirmDrop = async () => {
           const confirmation = page.getByRole('dialog', { name: '确认移动相册' });
           await confirmation.getByRole('button', { name: '确认移动', exact: true }).click();
           await confirmation.waitFor({ state: 'detached' });
         };
-        await page.goto(base + '/?folder=campus');
-        await (await openMove()).getByRole('button', { name: /^Other Folder/ }).click();
-        await confirmMove();
+        const picker = await openMove();
+        const tree = picker.getByRole('navigation', { name: '选择移动位置' });
+        const root = tree.getByRole('button', { name: '小组空间（顶层）', exact: true });
+        assert.equal(await root.isDisabled(), true);
+        assert.equal(await picker.getByRole('button', { name: '移动', exact: true }).isDisabled(), true);
+        const child = tree.getByRole('button', { name: /^New Child/ });
+        assert.equal(await child.count(), 0, 'collapsed folders do not show their children');
+        await tree.getByRole('button', { name: '展开 Campus Folder', exact: true }).click();
+        await child.waitFor();
+        assert.ok(await child.evaluate(button => button.closest('ul').classList.contains('acp-folder-children')));
+        await child.click();
+        assert.equal(await child.getAttribute('aria-pressed'), 'true');
+        assert.deepEqual(writes, [], 'expanding a branch and selecting a target must not write');
+        await picker.getByRole('button', { name: '取消', exact: true }).click();
+        await picker.waitFor({ state: 'detached' });
+        assert.deepEqual(writes, [], 'cancelling a selection must not write');
+        const reopened = await openMove();
+        await reopened.getByRole('button', { name: '展开 Campus Folder', exact: true }).click();
+        await moveTo(reopened, /^New Child/);
+        assert.ok(state.groups.find(group => group.id === 'new-child').projectIds.includes(6));
+        assert.ok(writes.every(write => !write.preferences || !Object.hasOwn(write.preferences, 'dismissed')));
+        assert.deepEqual(state.preferences.pins, ['album:2']);
+        await page.goto(base + '/?folder=new-child');
+        const fromChild = await openMove();
+        assert.equal(await fromChild.getByRole('button', { name: '收起 Campus Folder', exact: true }).getAttribute('aria-expanded'), 'true');
+        assert.equal(await fromChild.getByRole('button', { name: /^New Child/ }).isDisabled(), true);
+        await moveTo(fromChild, /^Other Folder/);
         assert.deepEqual(state.groups.filter(group => group.projectIds.includes(6)).map(group => group.id), ['other']);
         assert.ok(state.groups.some(group => group.id === 'campus'));
         state.groups.find(group => group.id === 'campus').projectIds.push(6);
         await page.goto(base + '/?folder=campus');
-        await (await openMove()).getByRole('button', { name: /^Other Folder/ }).click();
-        await confirmMove();
+        await moveTo(await openMove(), /^Other Folder/);
         assert.deepEqual(state.groups.filter(group => group.projectIds.includes(6)).map(group => group.id), ['other'],
           'moving into an existing membership removes the source and does not create another entry');
         await page.goto(base + '/?folder=other');
@@ -171,10 +194,10 @@ async function main() {
           await rootDrop.dispatchEvent('dragover', { dataTransfer });
           await rootDrop.dispatchEvent('drop', { dataTransfer });
           await dataTransfer.dispose();
+          await confirmDrop();
         } else {
-          await (await openMove()).getByRole('button', { name: '小组空间（顶层）', exact: true }).click();
+          await moveTo(await openMove(), /^小组空间（顶层）$/);
         }
-        await confirmMove();
         assert.deepEqual(state.groups.filter(group => group.projectIds.includes(6)), []);
         await page.goto(base);
         await page.locator('.desktop-album[data-album-id="6"]').waitFor();
@@ -193,14 +216,14 @@ async function main() {
           await page.evaluate(() => localStorage.setItem('mamage-folder-style:v1:7', 'classic'));
           await page.goto(base + '/?folder=other');
           await page.getByRole('button', { name: '文件操作 Campus Album 8', exact: true }).click();
+          assert.equal(await page.getByRole('menuitem', { name: '整理到文件夹', exact: true }).count(), 0);
           await page.getByRole('menuitem', { name: '移动到…', exact: true }).click();
-          await page.getByRole('dialog', { name: '移动相册到…' }).getByRole('button', { name: /^Campus Folder/ }).first().click();
-          await confirmMove();
+          await moveTo(page.getByRole('dialog', { name: '移动相册到…' }), /^Campus Folder/);
           assert.deepEqual(state.groups.filter(group => group.projectIds.includes(8)).map(group => group.id), ['campus']);
         }
         assert.deepEqual(errors, []); assert.deepEqual(external, []);
         results.push({ width, suggestionsRemoved: true, rootAndFolderSort: true, emptyDatesLast: true, stableTies: true,
-          unfiledFilter: true, manualFiling: true, albumMove: true, albumMovedToRoot: true, noUnpromptedWrites: true });
+          unfiledFilter: true, destinationTree: true, albumMove: true, albumMovedToRoot: true, noUnpromptedWrites: true });
       } catch (error) {
         if (artifacts && context.pages()[0]) await context.pages()[0].screenshot({ path: path.join(artifacts, `failure-${width}.png`) });
         console.error({ width, errors, external }); throw error;

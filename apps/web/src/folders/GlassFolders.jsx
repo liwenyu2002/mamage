@@ -161,27 +161,52 @@ function DirectoryLink({ icon, children, count, folder = false, className = '', 
   </button>;
 }
 
-export function AlbumDirectory({ groups, albums, showPins, selected, view, isDesktop, activeSection, onView, onJump, onSelect, onCreate, getGroupDropProps, getFolderDragProps, dropTargetId, expandedFolders, onToggleFolder, desktopExpanded, onToggleDesktop, workspaceName, organizationName, canOrganize, onOpenShares, sharesCount }) {
+function DirectoryFolderTree({ groups, albums, selected, expandedFolders, onToggleFolder, onSelect,
+  getGroupDropProps, getFolderDragProps, dropTargetId, canSelect }) {
   const treeId = React.useId();
   const selectedPath = folderPath(folderById(selected, groups), groups);
-  const desktopCurrent = isDesktop && activeSection === 'desktop';
   const renderFolder = (group, level = 0) => {
     const children = childFolders(group.id, groups);
     const expanded = expandedFolders.includes(group.id);
     const active = selected === group.id;
     const ancestor = !active && selectedPath.some((item) => item.id === group.id);
     return <li key={group.id} className="acp-folder-node">
-      <div {...getGroupDropProps(group)} className={`acp-folder-row${active ? ' is-selected' : ''}${ancestor ? ' is-ancestor' : ''}${dropTargetId === group.id ? ' is-drop-target' : ''}`}
+      <div {...getGroupDropProps?.(group)} className={`acp-folder-row${active ? ' is-selected' : ''}${ancestor ? ' is-ancestor' : ''}${dropTargetId === group.id ? ' is-drop-target' : ''}`}
       style={{ '--folder-level': level, '--acp-accent': group.color }}>
         {children.length > 0 ? <button type="button" className="acp-directory-control acp-folder-toggle" aria-label={`${expanded ? '收起' : '展开'} ${group.name}`}
           aria-expanded={expanded} aria-controls={`${treeId}-${group.id}`} onClick={() => onToggleFolder(group.id)}><IconChevronRight /></button> : <span className="acp-folder-toggle-space" />}
-        <DirectoryLink {...getFolderDragProps(group)} className="acp-folder-link" folder icon={<GroupSymbol group={group} />}
-          count={groupAlbums(group, albums, groups).length} aria-current={active ? 'page' : undefined}
+        <DirectoryLink {...getFolderDragProps?.(group)} className="acp-folder-link" folder icon={<GroupSymbol group={group} />}
+          count={groupAlbums(group, albums, groups).length} disabled={canSelect ? !canSelect(group.id) : undefined}
+          aria-pressed={canSelect ? active : undefined} aria-current={!canSelect && active ? 'page' : undefined}
           title={folderPath(group, groups).map((item) => item.name).join(' / ')} onClick={() => onSelect(group.id)}>{group.name}</DirectoryLink>
       </div>
       {children.length > 0 && <ul id={`${treeId}-${group.id}`} className="acp-folder-children" hidden={!expanded}>{expanded && children.map((child) => renderFolder(child, level + 1))}</ul>}
     </li>;
   };
+  return <ul className="acp-folder-tree" aria-label="多级文件夹">
+    {childFolders(null, groups).map(group => renderFolder(group))}
+  </ul>;
+}
+
+export function MoveFolderDirectory({ groups, albums, originId, targetId, canSelect, onSelect }) {
+  const [expandedFolders, setExpandedFolders] = React.useState(() =>
+    folderPath(folderById(originId, groups), groups).map(group => group.id));
+  const toggleFolder = id => setExpandedFolders(old => old.includes(id) ? old.filter(value => value !== id) : [...old, id]);
+  return <nav className="acp-directory acp-move-directory" aria-label="选择移动位置">
+    <div className={`acp-directory-desktop-row${targetId === null ? ' is-selected' : ''}`}>
+      <DirectoryLink icon={<IconGroupRescue />} disabled={!canSelect(null)} aria-pressed={targetId === null}
+        onClick={() => onSelect(null)}>小组空间（顶层）</DirectoryLink>
+    </div>
+    <div className="acp-directory-scroll">
+      <DirectoryFolderTree groups={groups} albums={albums} selected={targetId} expandedFolders={expandedFolders}
+        onToggleFolder={toggleFolder} onSelect={onSelect} canSelect={canSelect} />
+    </div>
+  </nav>;
+}
+
+export function AlbumDirectory({ groups, albums, showPins, selected, view, isDesktop, activeSection, onView, onJump, onSelect, onCreate, getGroupDropProps, getFolderDragProps, dropTargetId, expandedFolders, onToggleFolder, desktopExpanded, onToggleDesktop, workspaceName, organizationName, canOrganize, onOpenShares, sharesCount }) {
+  const treeId = React.useId();
+  const desktopCurrent = isDesktop && activeSection === 'desktop';
   return <nav className="acp-directory" aria-label="相册目录">
     <div className="acp-directory-brand">
       <span className="acp-directory-team" aria-hidden="true"><IconGroupRescue /></span>
@@ -200,9 +225,9 @@ export function AlbumDirectory({ groups, albums, showPins, selected, view, isDes
         {showPins && <DirectoryLink icon={<IconStar />}
           aria-current={isDesktop && activeSection === 'pins' ? 'location' : undefined}
           aria-controls="desktop-pins" onClick={() => onJump('pins')}>我的置顶</DirectoryLink>}
-        <ul className="acp-folder-tree" aria-label="多级文件夹">
-          {desktopExpanded && childFolders(null, groups).map(group => renderFolder(group))}
-        </ul>
+        {desktopExpanded && <DirectoryFolderTree groups={groups} albums={albums} selected={selected}
+          expandedFolders={expandedFolders} onToggleFolder={onToggleFolder} onSelect={onSelect}
+          getGroupDropProps={getGroupDropProps} getFolderDragProps={getFolderDragProps} dropTargetId={dropTargetId} />}
       </div>
     </div>
     <div className="acp-directory-utility">

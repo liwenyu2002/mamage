@@ -23,14 +23,16 @@ test('retired organization suggestions have no UI, state, algorithm or styles', 
   for (const source of [desktop, prototype]) {
     assert.doesNotMatch(source, /整理建议|查看建议|确认归类|suggestCollections|DEMO_SUGGESTIONS|suggestionPanel|\b(?:suggestions|accepted|dismissed|review|setReview|setAccepted|setDismissed)\b/);
     babel.transformSync(source, { presets: [require.resolve('@babel/preset-react')] });
-    assert.match(source, /const confirmDrop/);
-    assert.match(source, /const organize/);
   }
+  assert.match(prototype, /const confirmDrop/);
+  assert.match(prototype, /const organize/);
+  assert.match(desktop, /const confirmAlbumMove/);
+  assert.doesNotMatch(desktop, /整理到文件夹/);
   const layouts = ['src/AlbumDesktop.css', 'src/prototypes/albumCollectionsSidebar.css'].map(read);
   const shared = read('src/folders/albumLayout.css');
   for (const css of [...layouts, shared]) assert.doesNotMatch(css, /acp-suggestion|acp-review-actions/);
   for (const css of layouts) assert.match(css, /@import .*folders\/albumLayout\.css/);
-  assert.match(shared, /acp-sidebar-directory/);
+  assert.match(read('src/folders/directory.css'), /acp-sidebar-directory/);
 });
 
 test('activity sorting is stable, non-mutating, and keeps absent or invalid dates last in both directions', () => {
@@ -73,8 +75,11 @@ test('legacy suggestion preferences are ignored without mount writes; normal pre
     calls.push(options.data);
     return { workspaceRevision: 2, userRevision: 2 };
   };
-  new Function('require', 'module', 'exports', source)(id => id === './request' ? { request:mockRequest }
-    : require('../src/utils/recordId.js'), mod, mod.exports);
+  new Function('require', 'module', 'exports', source)(id => {
+    if (id === './request') return { request: mockRequest };
+    if (id === '../utils/workspaceHeaders.mjs') return require('../src/utils/workspaceHeaders.mjs');
+    return require('../src/utils/recordId.js');
+  }, mod, mod.exports);
   const clean = { pins: [], recentItems: [{ id: 1, visitedAt: 1 }], colors: { folder: '#abcdef' },
     sharedFolderLocations: {}, sharedRootAlbums: [], sharedRootFolders: [] };
   const loaded = await mod.exports.loadAlbumDesktop();
