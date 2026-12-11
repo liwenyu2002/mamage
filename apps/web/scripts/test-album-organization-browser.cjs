@@ -58,7 +58,7 @@ async function main() {
         }, workspaceRevision: 1, userRevision: 1, scope: { userId: 7, organizationId: 2, unitId: 1 }, canOrganize: true, canDeleteFolders: true };
         await context.addInitScript(() => {
           localStorage.setItem('mamage_jwt_token', 'isolated-organization-fixture');
-          localStorage.setItem('mamage-folder-style:v1:7', 'glass');
+          if (!localStorage.getItem('mamage-folder-style:v1:7')) localStorage.setItem('mamage-folder-style:v1:7', 'glass');
         });
         await context.route('**/*', async route => {
           const req = route.request(), url = new URL(req.url()), p = url.pathname;
@@ -140,6 +140,45 @@ async function main() {
         assert.ok(state.groups.find(group => group.id === 'campus').projectIds.includes(6), 'manual filing still persists');
         assert.ok(writes.every(write => !write.preferences || !Object.hasOwn(write.preferences, 'dismissed')));
         assert.deepEqual(state.preferences.pins, ['album:2']);
+        const openMove = async () => {
+          await page.getByRole('button', { name: '更多操作 Campus Album 6', exact: true }).click();
+          await page.getByRole('menuitem', { name: '移动到…', exact: true }).click();
+          return page.getByRole('dialog', { name: '移动相册到…' });
+        };
+        const confirmMove = async () => {
+          const confirmation = page.getByRole('dialog', { name: '确认移动相册' });
+          await confirmation.getByRole('button', { name: '确认移动', exact: true }).click();
+          await confirmation.waitFor({ state: 'detached' });
+        };
+        await page.goto(base + '/?folder=campus');
+        await (await openMove()).getByRole('button', { name: /^Other Folder/ }).click();
+        await confirmMove();
+        assert.deepEqual(state.groups.filter(group => group.projectIds.includes(6)).map(group => group.id), ['other']);
+        assert.ok(state.groups.some(group => group.id === 'campus'));
+        state.groups.find(group => group.id === 'campus').projectIds.push(6);
+        await page.goto(base + '/?folder=campus');
+        await (await openMove()).getByRole('button', { name: /^Other Folder/ }).click();
+        await confirmMove();
+        assert.deepEqual(state.groups.filter(group => group.projectIds.includes(6)).map(group => group.id), ['other'],
+          'moving into an existing membership removes the source and does not create another entry');
+        await page.goto(base + '/?folder=other');
+        if (width === 1440) {
+          const tile = page.locator('.acp-folder-albums .desktop-album[data-album-id="6"]');
+          await tile.waitFor();
+          const dataTransfer = await page.evaluateHandle(() => new DataTransfer());
+          await tile.dispatchEvent('dragstart', { dataTransfer });
+          const rootDrop = page.locator('.acp-folder-root-drop');
+          await rootDrop.dispatchEvent('dragover', { dataTransfer });
+          await rootDrop.dispatchEvent('drop', { dataTransfer });
+          await dataTransfer.dispose();
+        } else {
+          await (await openMove()).getByRole('button', { name: '小组空间（顶层）', exact: true }).click();
+        }
+        await confirmMove();
+        assert.deepEqual(state.groups.filter(group => group.projectIds.includes(6)), []);
+        await page.goto(base);
+        await page.locator('.desktop-album[data-album-id="6"]').waitFor();
+        assert.equal(await page.locator('.desktop-album[data-album-id="6"]').count(), 1);
         await noSuggestions(page);
         const writesBeforeReload = writes.length;
         state.canOrganize = false; state.canDeleteFolders = false;
@@ -149,8 +188,19 @@ async function main() {
         assert.deepEqual(await rootFolders(), ['Other Folder', 'Campus Folder', 'Empty Folder']);
         await page.waitForTimeout(350);
         assert.equal(writes.length, writesBeforeReload, 'read-only viewers can sort without persisting');
+        if (width === 1440) {
+          state.canOrganize = true; state.canDeleteFolders = true;
+          await page.evaluate(() => localStorage.setItem('mamage-folder-style:v1:7', 'classic'));
+          await page.goto(base + '/?folder=other');
+          await page.getByRole('button', { name: '文件操作 Campus Album 8', exact: true }).click();
+          await page.getByRole('menuitem', { name: '移动到…', exact: true }).click();
+          await page.getByRole('dialog', { name: '移动相册到…' }).getByRole('button', { name: /^Campus Folder/ }).first().click();
+          await confirmMove();
+          assert.deepEqual(state.groups.filter(group => group.projectIds.includes(8)).map(group => group.id), ['campus']);
+        }
         assert.deepEqual(errors, []); assert.deepEqual(external, []);
-        results.push({ width, suggestionsRemoved: true, rootAndFolderSort: true, emptyDatesLast: true, stableTies: true, unfiledFilter: true, manualFiling: true, noUnpromptedWrites: true });
+        results.push({ width, suggestionsRemoved: true, rootAndFolderSort: true, emptyDatesLast: true, stableTies: true,
+          unfiledFilter: true, manualFiling: true, albumMove: true, albumMovedToRoot: true, noUnpromptedWrites: true });
       } catch (error) {
         if (artifacts && context.pages()[0]) await context.pages()[0].screenshot({ path: path.join(artifacts, `failure-${width}.png`) });
         console.error({ width, errors, external }); throw error;

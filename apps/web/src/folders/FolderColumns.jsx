@@ -21,7 +21,7 @@ function FolderGlyph({ color }) {
 export default function FolderColumns({ groups, albums, sharedAlbums = [], sharedFolders = [], rootPlacedFolders = [], sharedFolderLocations = {}, onPlaceSharedFolder,
   onOpenSharedFolder, savedSharedIds, onAddSharedAlbum, path, onSelect, onOpen, onCreate,
   onShareAlbum, onShareFolder,
-  onPin, pins, onAppearance, onMove, onOrganize, onOrder, colors, getFolderDragProps, getAlbumDragProps,
+  onPin, pins, onAppearance, onMove, onOrganize, onMoveAlbum, onOrder, colors, getFolderDragProps, getAlbumDragProps,
   getGroupDropProps, dropTargetId, maxDepth, query,
   searchAlbums, view, onView, onManagePins, workspaceName = '小组空间', canOrganize = false, onEditFolder, onCreateAlbum, onEditAlbum, footer,
   canEditFolder = () => false, canEditAlbum = () => false, canReorderFolders = false, canDeleteAlbum = () => false, onDeleteAlbum, searchResults,
@@ -140,7 +140,7 @@ export default function FolderColumns({ groups, albums, sharedAlbums = [], share
     } else if (key === 'Enter' && entry.kind === 'album') onOpen(entry.item);
     else if (key !== 'ArrowLeft') choose(entry, columnIndex);
   };
-  const rowMenu = (entry, button, pinnedRow = false) => {
+  const rowMenu = (entry, button, pinnedRow = false, sourceId = null) => {
     if (selecting) return button;
     const { kind, item } = entry;
     const localFolder = kind === 'folder';
@@ -161,6 +161,8 @@ export default function FolderColumns({ groups, albums, sharedAlbums = [], share
         localFolder && canEditFolder(item) && { label: '移动到…', Icon: IconListView, select: () => onMove(item) },
         localFolder && canEditFolder(item) && { label: '编辑文件夹', Icon: IconSliders, select: () => onEditFolder(item) },
         localFolder && { label: '我的文件夹外观', Icon: IconSliders, select: () => onAppearance(item) },
+        !folder && canOrganize && onMoveAlbum && albums.some(album => album.id === item.id) &&
+          { label: '移动到…', Icon: IconListView, select: () => onMoveAlbum(item, sourceId) },
         !folder && canOrganize && { label: '整理到文件夹', Icon: IconListView, select: () => onOrganize(item) },
         !folder && onEditAlbum && canEditAlbum(item) && { label: '编辑相册', Icon: IconSliders, select: () => onEditAlbum(item) },
         !folder && onDeleteAlbum && canDeleteAlbum(item) && { label: '删除相册', Icon: IconTrash, destructive: true, select: () => onDeleteAlbum(item) },
@@ -226,7 +228,7 @@ export default function FolderColumns({ groups, albums, sharedAlbums = [], share
               return <div key={`${kind}:${item.id}`} className={`acp-column-row${selected ? ' is-selected' : ''}${localFolder && (path[columnIndex + 1] || chosenAlbum) ? ' is-ancestor' : ''}${!sharedFolder && dropTargetId === item.id ? ' is-drop-target' : ''}`}
                 {...(localFolder ? getGroupDropProps(item) : {})}>
                 {rowMenu(entry, <button type="button" className="acp-column-row-main" data-entry-id={sharedFolder ? `shared-folder:${item.id}` : item.id}
-                  {...(selecting || sharedFolder ? {} : localFolder ? getFolderDragProps(item) : getAlbumDragProps(item))}
+                  {...(selecting || sharedFolder ? {} : localFolder ? getFolderDragProps(item) : getAlbumDragProps(item, group?.virtual ? null : group?.id))}
                   disabled={selecting && !selectable(entry)} aria-label={`${selecting ? folder ? '选择文件夹' : '选择相册' : folder ? '浏览文件夹' : '预览相册'} ${item.name}`} aria-pressed={selected}
                   aria-description={shareDescription || undefined}
                   title={`${item.name} · ${count} ${sharedFolder ? '个相册' : folder ? '项' : '张照片'}${shareDescription ? `\n${shareDescription}` : ''}`} onClick={() => choose(entry, columnIndex)}
@@ -235,7 +237,7 @@ export default function FolderColumns({ groups, albums, sharedAlbums = [], share
                   <span className="acp-column-row-copy"><span className="acp-column-row-name">{item.name}</span><CardSharingStatus item={item} type={folder ? '文件夹' : '相册'} /></span>
                   {pinned && <span className="acp-column-pin" aria-label="已置顶"><IconStar /></span>}
                   {folder && <IconChevronRight className="acp-column-chevron" />}
-                </button>)}
+                </button>, false, group?.virtual ? null : group?.id)}
               </div>;
             })}
             {!group && <div className="acp-column-utility"><button type="button" className={`acp-column-unfiled${view === 'unfiled' ? ' is-selected' : ''}`} onClick={() => { setAlbumChoice(null); onView('unfiled'); }}><IconSimilarStack /><span>未归类</span><small>{unfiledCount}</small><IconChevronRight /></button></div>}

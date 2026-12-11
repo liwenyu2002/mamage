@@ -124,7 +124,7 @@ export function CollectionCard({ group, groups = EMPTY, albums = EMPTY, onSelect
   </article>;
 }
 
-export function AlbumShortcut({ album, group, groups = EMPTY, albums = EMPTY, summary, onOpen, onSelect, sortDragProps, sortDropProps, dropTargetId, selecting = false, selected = false, onToggle, onUnpin, onManagePins }) {
+export function AlbumShortcut({ album, group, groups = EMPTY, albums = EMPTY, summary, onOpen, onMove, onSelect, sortDragProps, sortDropProps, dropTargetId, selecting = false, selected = false, onToggle, onUnpin, onManagePins }) {
   const items = group ? directFolderAlbums(group, albums) : [];
   const childCount = group ? childFolders(group.id, groups).length : 0;
   const name = group?.name || album.name;
@@ -147,6 +147,7 @@ export function AlbumShortcut({ album, group, groups = EMPTY, albums = EMPTY, su
     {!selecting && onUnpin && <CardActionMenu name={name} subject="置顶" triggerLabel={`更多置顶操作 ${name}`}
       triggerClass="acp-shortcut-menu-trigger" actions={[
         { label: '取消置顶', Icon: IconStar, select: onUnpin },
+        onMove && { label: '移动到…', Icon: IconListView, select: onMove },
         onManagePins && { label: '管理置顶', Icon: IconSliders, select: onManagePins },
       ]} />}
   </article>;

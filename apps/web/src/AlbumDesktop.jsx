@@ -154,7 +154,7 @@ function removeDesktopFolders(groups, ids) {
   });
 }
 
-function AlbumCard({ album, groups, onOpen, onOrganize, onShare, onDelete, pinned, onPin, dragProps, canOrganize, importStatus, selecting, selected, onToggle, previewScope, extraMeta, placement, organizeLabel = '整理到文件夹' }) {
+function AlbumCard({ album, groups, onOpen, onOrganize, onMove, onShare, onDelete, pinned, onPin, dragProps, canOrganize, importStatus, selecting, selected, onToggle, previewScope, extraMeta, placement, organizeLabel = '整理到文件夹' }) {
   const group = groups.find((g) => album.groups.includes(g.id));
   const [menuOpen, setMenuOpen] = React.useState(false);
   return <div className={`desktop-album${selecting ? ' is-selecting' : ''}${selected ? ' is-selected' : ''}`} {...dragProps}>
@@ -174,6 +174,7 @@ function AlbumCard({ album, groups, onOpen, onOrganize, onShare, onDelete, pinne
       actions={[
         onPin && { Icon: IconStar, label: pinned ? '取消置顶' : '置顶相册', checked: Boolean(pinned), select: () => onPin('album:' + album.id) },
         onShare && !album.isShared && { Icon: IconShare, label: '共享相册', select: () => onShare(album) },
+        onMove && { Icon: IconListView, label: '移动到…', select: () => onMove(album) },
         canOrganize && onOrganize && { Icon: IconListView, label: organizeLabel, select: () => onOrganize(album) },
         onDelete && { Icon: IconTrash, label: '删除相册', destructive: true, select: () => onDelete(album) },
       ]} />}
@@ -251,6 +252,7 @@ function DesktopContent({ initial, userId, workspaceName, organizationName, onOp
   const [saveError, setSaveError] = React.useState('');
   const [saveStatus, setSaveStatus] = React.useState('saved');
   const creatingFolderWriteRef = React.useRef(false);
+  const savingAlbumMoveRef = React.useRef(false);
   const saverRef = React.useRef(null);
   if (!saverRef.current) saverRef.current = createDesktopSaver(initial, (error) => {
     if (!creatingFolderWriteRef.current || !saverRef.current.canRetry()) {
@@ -271,6 +273,9 @@ function DesktopContent({ initial, userId, workspaceName, organizationName, onOp
   const [organizingRoot, setOrganizingRoot] = React.useState(false);
   const [organizingBusy, setOrganizingBusy] = React.useState(false);
   const [organizingError, setOrganizingError] = React.useState('');
+  const [albumMovePicker, setAlbumMovePicker] = React.useState(null);
+  const [albumMoveBusy, setAlbumMoveBusy] = React.useState(false);
+  const [albumMoveError, setAlbumMoveError] = React.useState('');
   const [placingFolder, setPlacingFolder] = React.useState(null);
   const [placingBusy, setPlacingBusy] = React.useState(false);
   const [placingError, setPlacingError] = React.useState('');
@@ -319,12 +324,12 @@ function DesktopContent({ initial, userId, workspaceName, organizationName, onOp
   React.useEffect(() => {
     if (deletingRef.current) return undefined;
     const timer = setTimeout(() => {
-      if (!deletingRef.current && !creatingFolderWriteRef.current) saverRef.current.save(snapshotRef.current);
+      if (!deletingRef.current && !creatingFolderWriteRef.current && !savingAlbumMoveRef.current) saverRef.current.save(snapshotRef.current);
     }, 300);
     return () => clearTimeout(timer);
   }, [groups, albums, pins, recentItems, colorsByUser, sharedFolderLocations, sharedRootAlbums, sharedRootFolders, deletingBusy]);
   React.useEffect(() => () => {
-    if (!creatingFolderWriteRef.current) saverRef.current.save(snapshotRef.current);
+    if (!creatingFolderWriteRef.current && !savingAlbumMoveRef.current) saverRef.current.save(snapshotRef.current);
   }, []);
   const setOpened = (album, photo) => {
     if (!album) return;
@@ -338,13 +343,14 @@ function DesktopContent({ initial, userId, workspaceName, organizationName, onOp
   const [dropTargetId, setDropTargetId] = React.useState(null);
   const [pendingDrop, setPendingDrop] = React.useState(null);
   const draggedAlbumRef = React.useRef(null);
+  const draggedAlbumSourceRef = React.useRef(null);
   const dropTargetRef = React.useRef(null);
   const { source: sortSource, finish: finishSort, clearTarget: clearSortTarget,
     handleProps, rowProps, listProps } = useAlbumOrderDrag();
   const endAlbumDrag = React.useCallback(() => {
     finishSort();
     draggedFolderRef.current = null;setDraggedFolderId(null);
-    draggedAlbumRef.current = null;dropTargetRef.current = null;
+    draggedAlbumRef.current = null;draggedAlbumSourceRef.current = null;dropTargetRef.current = null;
     setDraggedAlbumId(null);setDropTargetId(null);
   }, [finishSort]);
   React.useEffect(() => {
@@ -618,6 +624,8 @@ function DesktopContent({ initial, userId, workspaceName, organizationName, onOp
   };
   const dropAlbum = albums.find((album) => album.id === pendingDrop?.albumId);
   const dropGroup = folderById(pendingDrop?.groupId, groups);
+  const movingAlbum = Boolean(pendingDrop?.move);
+  const pickedAlbum = albums.find(album => album.id === albumMovePicker?.albumId);
   const alreadyInTarget = Boolean(dropAlbum && dropGroup && dropAlbum.groups.includes(dropGroup.id));
   const otherDropGroups = dropAlbum ? groups.filter((group) => group.id !== dropGroup?.id && dropAlbum.groups.includes(group.id)) : [];
   const pinOptions = [...groups.map((group) => ({ key: `group:${group.id}`, name: group.name, type: group.kind === 'smart' ? '智能文件夹' : '文件夹' })),
@@ -643,7 +651,26 @@ function DesktopContent({ initial, userId, workspaceName, organizationName, onOp
   const clearGroupTarget = () => {
     if (dropTargetRef.current !== null) {dropTargetRef.current = null;setDropTargetId(null);}
   };
-  const getAlbumDragProps = (album) => ({
+  const editableManualFolder = id => {
+    const folder = folderById(id, groups);
+    return folder?.kind !== 'smart' && canEditFolder(folder);
+  };
+  const albumMembershipAfterMove = (album, sourceId, targetId) => {
+    if (!album || !canOrganize || sourceId && !album.groups.includes(sourceId) || targetId && !editableManualFolder(targetId)) return null;
+    const leaving = sourceId && targetId ? [sourceId] : album.groups;
+    if (leaving.some(id => id !== targetId && !editableManualFolder(id))) return null;
+    const next = [...new Set([...album.groups.filter(id => !leaving.includes(id)), ...(targetId ? [targetId] : [])])];
+    return next.length === album.groups.length && next.every(id => album.groups.includes(id)) ? null : next;
+  };
+  const openAlbumMove = (album, sourceId = null) => {
+    if (canOrganize) setAlbumMovePicker({ albumId: album.id, sourceId });
+  };
+  const requestAlbumMove = (album, sourceId, groupId) => {
+    if (!albumMembershipAfterMove(album, sourceId, groupId)) return;
+    setDirectoryOpen(false);setAlbumMovePicker(null);setAlbumMoveError('');
+    setPendingDrop({ albumId: album.id, sourceId, groupId, move: true });
+  };
+  const getAlbumDragProps = (album, sourceId = null) => ({
     draggable: true,
     'data-album-id': album.id,
     'data-album-dragging': draggedAlbumId === album.id,
@@ -651,7 +678,8 @@ function DesktopContent({ initial, userId, workspaceName, organizationName, onOp
       event.stopPropagation();
       event.dataTransfer.setData(ALBUM_DRAG_TYPE, String(album.id));
       event.dataTransfer.setData('text/plain', album.name);
-      event.dataTransfer.effectAllowed = 'copy';
+      draggedAlbumSourceRef.current = sourceId && album.groups.includes(sourceId) && editableManualFolder(sourceId) ? sourceId : null;
+      event.dataTransfer.effectAllowed = draggedAlbumSourceRef.current ? 'move' : 'copy';
       draggedAlbumRef.current = album.id;setDraggedAlbumId(album.id);
     },
     onDragEnd: endAlbumDrag
@@ -673,11 +701,14 @@ function DesktopContent({ initial, userId, workspaceName, organizationName, onOp
   const hoverGroup = (event, group) => {
     const folderDrag = isFolderDrag(event);
     if (!folderDrag && group && (!canEditFolder(group) || group.kind === 'smart')) {event.dataTransfer.dropEffect = 'none';return;}
-    if (!folderDrag && (!group || !isAlbumDrag(event))) return;
+    if (!folderDrag && !isAlbumDrag(event)) return;
+    const albumSource = draggedAlbumSourceRef.current;
+    if (!folderDrag && !group && !albumSource) return;
     event.preventDefault();event.stopPropagation();
     clearSortTarget();
-    const issue = folderDrag ? folderMoveIssue(draggedFolderRef.current, group?.id || null, groups) : '';
-    event.dataTransfer.dropEffect = issue ? 'none' : folderDrag ? 'move' : 'copy';
+    const issue = folderDrag ? folderMoveIssue(draggedFolderRef.current, group?.id || null, groups) :
+      albumSource && !albumMembershipAfterMove(draggedAlbum, albumSource, group?.id || null);
+    event.dataTransfer.dropEffect = issue ? 'none' : folderDrag || albumSource ? 'move' : 'copy';
     const id = group?.id || ROOT_DROP_ID;
     if (dropTargetRef.current !== id) {dropTargetRef.current = id;setDropTargetId(id);}
   };
@@ -699,12 +730,18 @@ function DesktopContent({ initial, userId, workspaceName, organizationName, onOp
         if (matchesSource) requestFolderMove(sourceId, group?.id || null);
         return;
       }
-      if (!canEditFolder(group) || group.kind === 'smart' || !isAlbumDrag(event)) return;
+      if (!isAlbumDrag(event) || group && !editableManualFolder(group.id)) return;
+      const sourceId = draggedAlbumSourceRef.current;
+      if (!group && !sourceId) return;
       event.preventDefault();event.stopPropagation();
       const albumId = draggedAlbumRef.current;
       const matchesSource = event.dataTransfer.getData(ALBUM_DRAG_TYPE) === String(albumId);
       endAlbumDrag();
       if (!matchesSource) return;
+      if (sourceId) {
+        requestAlbumMove(albums.find(album => album.id === albumId), sourceId, group?.id || null);
+        return;
+      }
       setDirectoryOpen(false);setPendingDrop({ albumId, groupId: group.id });
     }
   };
@@ -720,7 +757,28 @@ function DesktopContent({ initial, userId, workspaceName, organizationName, onOp
     },
     clearFolder: clearGroupTarget, onEnd: endAlbumDrag, reorder
   });
-  const confirmDrop = () => {
+  const confirmDrop = async () => {
+    if (movingAlbum) {
+      if (savingAlbumMoveRef.current || !saverRef.current.canRetry()) return;
+      const nextMemberships = albumMembershipAfterMove(dropAlbum, pendingDrop.sourceId, pendingDrop.groupId);
+      if (!nextMemberships) return;
+      const nextAlbums = albums.map(album => album.id === dropAlbum.id ? { ...album, groups: nextMemberships } : album);
+      const nextSharedRoots = !dropAlbum.isShared ? sharedRootAlbums : pendingDrop.groupId
+        ? sharedRootAlbums.filter(id => Number(id) !== dropAlbum.id)
+        : [...new Set([...sharedRootAlbums, dropAlbum.id])];
+      const next = { ...snapshotRef.current, groups: groupsWithAlbumIds(groups, nextAlbums),
+        preferences: { ...snapshotRef.current.preferences, sharedRootAlbums: nextSharedRoots } };
+      savingAlbumMoveRef.current = true;setAlbumMoveBusy(true);setAlbumMoveError('');
+      const saved = await saverRef.current.save(next);
+      savingAlbumMoveRef.current = false;
+      if (!mountedRef.current) return;
+      setAlbumMoveBusy(false);
+      if (!saved) {setAlbumMoveError('移动未保存，请重试或重新加载。');return;}
+      setAlbums(old => old.map(album => album.id === dropAlbum.id ? { ...album, groups: nextMemberships } : album));
+      setSharedRootAlbums(nextSharedRoots);
+      setPendingDrop(null);setNotice(`已移到${dropGroup ? `「${dropGroup.name}」` : '小组空间顶层'}`);
+      return;
+    }
     if (!canEditFolder(dropGroup) || !dropAlbum || alreadyInTarget || dropGroup.kind === 'smart') return;
     setAlbums((old) => old.map((album) => album.id === dropAlbum.id ?
     { ...album, groups: [...new Set([...album.groups, dropGroup.id])] } : album));
@@ -896,7 +954,10 @@ function DesktopContent({ initial, userId, workspaceName, organizationName, onOp
     onShare({ id: group.id, title: group.name, kind: 'folder', unitId: initial.scope.unitId });
   } : undefined;
   const grid = () => gridAlbums.length ? <div className="acp-albums">{pageAlbums.map((album) => <AlbumCard key={album.id} album={album} groups={currentGroup ? [] : groups} onShare={shareAlbum}
-    onOpen={setOpened} onOrganize={organize} pinned={pins.includes(`album:${album.id}`)} onPin={togglePin} dragProps={selectingAlbums ? { 'data-album-id': album.id } : getAlbumDragProps(album)}
+    onOpen={setOpened} onOrganize={organize}
+    onMove={canOrganize && (!manualCollection || canEditFolder(currentGroup)) ? item => openAlbumMove(item, manualCollection ? currentGroup.id : null) : undefined}
+    pinned={pins.includes(`album:${album.id}`)} onPin={togglePin}
+    dragProps={selectingAlbums ? { 'data-album-id': album.id } : getAlbumDragProps(album, manualCollection ? currentGroup.id : null)}
     selecting={selectingAlbums} selected={selectedAlbumSet.has(album.id)} onToggle={toggleAlbumSelection}
     onDelete={canDeleteAlbum(album) ? requestAlbumDelete : undefined}
     canOrganize={canOrganize && groups.some(canEditFolder)} importStatus={liveImportStatuses[album.id]} previewScope={initial.scope} />)}{pageAlbums.length < gridAlbums.length && <div className="desktop-load-more"><Button onClick={() => setGridPage((page) => page + 1)}>加载更多</Button></div>}</div> : <p className="acp-empty">这里还没有相册</p>;
@@ -907,9 +968,11 @@ function DesktopContent({ initial, userId, workspaceName, organizationName, onOp
   getFolderDragProps={getFolderDragProps} folderColors={myColors}
   onManage={canEditFolder(group) ? (group) => {setEditingGroup(group);setGroupName(group.name);setNewGroup(true);} : undefined}
   pinned={pins.includes(`group:${group.id}`)} onPin={togglePin} onAppearance={editAppearance} surfaceColor={myColors[group.id] || DEFAULT_COLLECTION_COLOR}
-  getAlbumDragProps={selectingAlbums ? undefined : getAlbumDragProps} dropProps={selectingAlbums ? {} : getSortDropProps('collections', group.id, group)}
+  getAlbumDragProps={selectingAlbums ? undefined : album => getAlbumDragProps(album, group.id)} dropProps={selectingAlbums ? {} : getSortDropProps('collections', group.id, group)}
   sortDragProps={selectingAlbums ? {} : getFolderDragProps(group)} dropActive={dropTargetId === group.id} isAlbumDragging={selectingAlbums || draggedAlbumId !== null || draggedFolderId !== null || Boolean(sortSource)}
-  dropMessage={draggedFolder ? folderMoveIssue(draggedFolder.id, group.id, groups) || `松手移入「${group.name}」` : draggedAlbum?.groups.includes(group.id) ? '已在此文件夹中' : `加入「${group.name}」`} />;
+  dropMessage={draggedFolder ? folderMoveIssue(draggedFolder.id, group.id, groups) || `松手移入「${group.name}」`
+    : draggedAlbumSourceRef.current ? `移到「${group.name}」`
+      : draggedAlbum?.groups.includes(group.id) ? '已在此文件夹中' : `加入「${group.name}」`} />;
   const sharedCollection = (folder) => {
     const pinKey = `shared-folder:${folder.id}`;
     return <CollectionCard key={pinKey} group={{ id: pinKey, name: folder.albumName, sharing: receivedFolderSharing(folder) }}
@@ -964,7 +1027,7 @@ function DesktopContent({ initial, userId, workspaceName, organizationName, onOp
   const shareCount = shareTab === 'sent' ? sentCount : receivedCount;
   const dockInactive = Boolean(creatingInGroup || addingAlbums || editingAlbum || deletingGroup || deletingSelection ||
   newGroup || directoryOpen || removingAlbums || appearance || pinsModal || orderModal ||
-  organizing || placingFolder || movePicker || pendingDrop || pendingFolderMove || folderDepthLimit || sharingOpen);
+  organizing || albumMovePicker || placingFolder || movePicker || pendingDrop || pendingFolderMove || folderDepthLimit || sharingOpen);
   const canCreateHere = canOrganize;
   const deletingOneAlbum = deletingSelection?.albums.length === 1 && !deletingSelection.folders.length;
 
@@ -1039,7 +1102,7 @@ function DesktopContent({ initial, userId, workspaceName, organizationName, onOp
           onCreate={beginCreateGroup} onCreateAlbum={canCreateAlbum ? (parent) => beginCreation(parent?.id || null) : undefined}
           onPin={togglePin} pins={visiblePins} onAppearance={editAppearance} onMove={(group) => setMovePicker({ sourceId: group.id })}
           onEditFolder={(group) => {if (!canEditFolder(group)) return;setEditingGroup(group);setGroupName(group.name);setNewGroup(true);}} onEditAlbum={canEditAlbum ? (album) => {if (canEditAlbumInfo(album)) setEditingAlbum(album);} : undefined}
-          onOrganize={organize} onOrder={() => setOrderModal('collections')} colors={myColors} getFolderDragProps={getFolderDragProps}
+          onOrganize={organize} onMoveAlbum={openAlbumMove} onOrder={() => setOrderModal('collections')} colors={myColors} getFolderDragProps={getFolderDragProps}
           getAlbumDragProps={getAlbumDragProps} getGroupDropProps={getGroupDropProps} dropTargetId={dropTargetId} maxDepth={MAX_FOLDER_DEPTH}
           query={query} searchResults={photoResults}
           searchAlbums={filtered} view={view} onView={selectView} onManagePins={() => setPinsModal(true)} workspaceName={workspaceName} canOrganize={canOrganize}
@@ -1077,11 +1140,14 @@ function DesktopContent({ initial, userId, workspaceName, organizationName, onOp
               {receivedAlbums.length > 0 ? <section className="acp-section" id="shared-incoming-albums">
                 <div className="acp-section-heading"><h2>相册 <small>{receivedAlbums.length}</small></h2></div>
                 <div className="acp-section-content"><div className="acp-albums">
-                  {receivedAlbums.map((album) => <AlbumCard key={album.id}
-                    album={{ ...album, groups: [], isShared: true }} groups={[]} onOpen={setOpened}
+                  {receivedAlbums.map((album) => {
+                    const placed = albums.find(item => item.id === album.id);
+                    return <AlbumCard key={album.id} album={placed || { ...album, groups: [], isShared: true }} groups={[]} onOpen={setOpened}
                     onPin={togglePin} pinned={pins.includes(`album:${album.id}`)} onOrganize={organize} canOrganize={canOrganize}
-                    organizeLabel="移动到…" placement={canOrganize ? { saved: savedSharedIds.includes(album.id) } : undefined}
-                    extraMeta={[album.originLabel ? `来自 ${album.originLabel}` : '', album.sharedByName ? `分享人 ${album.sharedByName}` : ''].filter(Boolean).join(' · ')} />)}
+                    onMove={placed && canOrganize ? openAlbumMove : undefined}
+                    organizeLabel={placed ? '整理到文件夹' : '添加到文件夹'} placement={canOrganize ? { saved: savedSharedIds.includes(album.id) } : undefined}
+                    extraMeta={[album.originLabel ? `来自 ${album.originLabel}` : '', album.sharedByName ? `分享人 ${album.sharedByName}` : ''].filter(Boolean).join(' · ')} />;
+                  })}
                 </div></div>
               </section> : null}
               {receivedFolders.length > 0 ? <section className="acp-collections-section" id="shared-incoming-folders">
@@ -1107,7 +1173,8 @@ function DesktopContent({ initial, userId, workspaceName, organizationName, onOp
                     const owned = enrichedAlbums.find((album) => Number(album.id) === Number(item.album.id));
                     return <AlbumCard key={item.album.id} album={owned || item.album} groups={owned ? groups : []}
                     onOpen={setOpened} extraMeta={item.meta} onPin={owned ? togglePin : undefined}
-                    pinned={pins.includes(`album:${item.album.id}`)} onOrganize={organize} organizeLabel="移动到…"
+                    pinned={pins.includes(`album:${item.album.id}`)} onOrganize={organize}
+                    onMove={owned && canOrganize ? openAlbumMove : undefined}
                     canOrganize={Boolean(owned && canOrganize && groups.some(canEditFolder))} />;
                   })}
               </div></div> : null}
@@ -1131,6 +1198,7 @@ function DesktopContent({ initial, userId, workspaceName, organizationName, onOp
                   }
                   const album = pinnableAlbums.find((item) => String(item.id) === id);
                   return album ? <AlbumShortcut key={key} onUnpin={() => togglePin(key)} onManagePins={() => setPinsModal(true)} album={album} albums={enrichedAlbums} onOpen={setOpened}
+                  onMove={canOrganize && albums.some(item => item.id === album.id) ? () => openAlbumMove(album) : undefined}
                   selecting={selectingAlbums} selected={selectedAlbumSet.has(album.id)} onToggle={() => toggleAlbumSelection(album.id)}
                   sortDragProps={selectingAlbums ? {} : getSortDragProps('pins', key, album)} sortDropProps={selectingAlbums ? {} : getSortDropProps('pins', key)} /> : null;
                 })}</div></section>}
@@ -1208,6 +1276,10 @@ function DesktopContent({ initial, userId, workspaceName, organizationName, onOp
       <div role="status"><GroupSymbol group={draggedFolder} /><span><strong>{draggedFolder.name}</strong><small>{dropTargetId !== null ? activeMoveIssue || `松手移到${activeFolderTarget ? `「${activeFolderTarget.name}」` : '顶层'}` : '选择目标文件夹'}</small></span></div>
       <div {...getGroupDropProps(null)} className="acp-folder-root-drop"><IconGridView /><span>移到顶层</span><IconChevronRight /></div>
     </div>}
+    {draggedAlbum && draggedAlbumSourceRef.current && albumMembershipAfterMove(draggedAlbum, draggedAlbumSourceRef.current, null) &&
+      <div className="acp-folder-drag-feedback">
+        <div {...getGroupDropProps(null)} className="acp-folder-root-drop"><IconGridView /><span>移到顶层</span><IconChevronRight /></div>
+      </div>}
     <MotionModal title="已达文件夹嵌套上限" visible={Boolean(folderDepthLimit)} onCancel={() => setFolderDepthLimit(null)} width={460} footer={null}>
       {folderDepthLimit && <div className="acp-folder-limit">
         <div className="acp-folder-limit-summary"><IconSimilarStack /><div><strong>{FOLDER_DEPTH_LIMIT_MESSAGE}</strong>
@@ -1239,15 +1311,34 @@ function DesktopContent({ initial, userId, workspaceName, organizationName, onOp
     </MotionModal>
     {notice && <div className="acp-toast" role="status">{notice}</div>}
     <MotionModal title="相册目录" visible={directoryOpen} onCancel={() => setDirectoryOpen(false)} width={320} className="acp-directory-modal" footer={null}>{directory}</MotionModal>
-    <MotionModal title={alreadyInTarget ? '已在此文件夹中' : '确认加入文件夹'} visible={Boolean(dropAlbum && dropGroup)} onCancel={() => setPendingDrop(null)} width={520} className="acp-drop-modal"
-      onOk={confirmDrop} okText="确认加入" footer={alreadyInTarget ? <Button onClick={() => setPendingDrop(null)}>我知道了</Button> : undefined}>
-      {dropAlbum && dropGroup && <div className="acp-drop-confirm">
-        <div className="acp-drop-summary"><img src={dropAlbum.image} alt="" /><div><span>相册</span><strong>{dropAlbum.name}</strong><small>{dropAlbum.count} 张照片</small></div></div>
-        <div className="acp-drop-destination"><GroupSymbol group={dropGroup} /><div><span>{alreadyInTarget ? '所在文件夹' : '加入文件夹'}</span><strong>{dropGroup.name}</strong></div></div>
-        {alreadyInTarget ? <p>这个相册已经在「{dropGroup.name}」中，无需重复添加。</p> :
+    <MotionModal title="移动相册到…" visible={Boolean(pickedAlbum)} onCancel={() => setAlbumMovePicker(null)} width={520} footer={null}>
+      {pickedAlbum && <div className="acp-folder-move-picker">{[null, ...groups.filter(group => group.kind !== 'smart')].map(group => {
+        const id = group?.id || null;
+        const allowed = albumMembershipAfterMove(pickedAlbum, albumMovePicker.sourceId, id);
+        return <button type="button" key={id || ROOT_DROP_ID} disabled={!allowed}
+          onClick={() => requestAlbumMove(pickedAlbum, albumMovePicker.sourceId, id)}>
+          {group ? <GroupSymbol group={group} /> : <IconGridView />}
+          <span><strong>{group?.name || '小组空间（顶层）'}</strong>{group && <small>{movePathLabel(group)}</small>}</span><IconChevronRight />
+        </button>;
+      })}</div>}
+    </MotionModal>
+    <MotionModal title={movingAlbum ? '确认移动相册' : alreadyInTarget ? '已在此文件夹中' : '确认加入文件夹'}
+      visible={Boolean(dropAlbum && (movingAlbum || dropGroup))} onCancel={() => {if (!albumMoveBusy) setPendingDrop(null);}}
+      closable={!albumMoveBusy} width={520} className="acp-drop-modal" onOk={confirmDrop}
+      okText={movingAlbum ? '确认移动' : '确认加入'}
+      okButtonProps={movingAlbum ? { loading: albumMoveBusy, disabled: !albumMembershipAfterMove(dropAlbum, pendingDrop.sourceId, pendingDrop.groupId) || !saverRef.current.canRetry() } : undefined}
+      footer={!movingAlbum && alreadyInTarget ? <Button onClick={() => setPendingDrop(null)}>我知道了</Button> : undefined}>
+      {dropAlbum && (movingAlbum || dropGroup) && <div className="acp-drop-confirm">
+        <div className="acp-drop-summary">{dropAlbum.image ? <img src={dropAlbum.image} alt="" /> : <IconSimilarStack />}<div><span>相册</span><strong>{dropAlbum.name}</strong><small>{dropAlbum.count} 张照片</small></div></div>
+        <div className="acp-drop-destination">{dropGroup ? <GroupSymbol group={dropGroup} /> : <IconGridView />}<div>
+          <span>{movingAlbum ? '移动到' : alreadyInTarget ? '所在文件夹' : '加入文件夹'}</span><strong>{dropGroup?.name || '小组空间顶层'}</strong></div></div>
+        {movingAlbum ? <p>{!dropGroup ? '相册将从现有文件夹移出，并出现在小组空间顶层。'
+          : pendingDrop.sourceId ? `相册将从「${folderById(pendingDrop.sourceId, groups)?.name || '原文件夹'}」移出。`
+            : '相册将放入目标文件夹。'}</p> : alreadyInTarget ? <p>这个相册已经在「{dropGroup.name}」中，无需重复添加。</p> :
         otherDropGroups.length > 0 ? <div className="acp-drop-warning" role="note"><strong>已在其他文件夹中</strong><ul>{otherDropGroups.map((group) => <li key={group.id}>{group.name}</li>)}</ul>
             <p>确认后保留以上归属，同时加入「{dropGroup.name}」。不会复制或移动照片。</p></div> :
         <p>确认后将此相册加入「{dropGroup.name}」，不会复制或移动照片。</p>}
+        {albumMoveError && movingAlbum && <p role="alert">{albumMoveError}</p>}
       </div>}
     </MotionModal>
     <MotionModal title="编辑文件夹" visible={newGroup} onCancel={() => setNewGroup(false)} width={460} footer={<>
