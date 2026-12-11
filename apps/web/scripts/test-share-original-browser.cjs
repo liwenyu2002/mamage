@@ -42,9 +42,12 @@ async function main() {
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   const browser = await chromium.launch();
   try {
-    for (const width of [1440, 390]) {
+    for (const width of [1440, 390, 320]) {
       const context = await browser.newContext({ viewport: { width, height: 950 }, acceptDownloads: true });
       try {
+        await context.addInitScript(dark => {
+          localStorage.setItem('mamage-viewer-appearance', JSON.stringify({ dark }));
+        }, width !== 390);
         const requested = [], errors = [], popups = [];
         let releaseOldSearch, oldSearchStarted;
         const oldSearch = new Promise(resolve => { oldSearchStarted = resolve; });
@@ -182,9 +185,32 @@ async function main() {
         assert.deepEqual(details, ['107', '107', '107', '108'], 'each off-page lookup requests only the selected ID');
         const galleryUrl = 'http://127.0.0.1:' + server.address().port + '/share/paged';
         await page.goto(galleryUrl);
+        const layouts = page.getByRole('radiogroup', { name: '照片排列方式' });
+        const masonry = layouts.getByRole('radio', { name: '瀑布流视图' });
+        await masonry.click();
+        assert.equal(await masonry.getAttribute('aria-checked'), 'true');
+        await page.locator('.share-gallery-masonry').waitFor();
+        await layouts.getByRole('radio', { name: '宫格视图' }).click();
+        await page.locator('.share-gallery-grid').waitFor();
         await page.getByRole('button', { name: '选择', exact: true }).click();
         const first = page.getByRole('checkbox', { name: '选择第 1 张照片', exact: true });
-        const dock = page.getByRole('group', { name: '下载所选作品' });
+        const dock = page.getByRole('toolbar', { name: '下载所选作品' });
+        assert.ok(await first.evaluate(checkbox => {
+          const canvas = checkbox.querySelector('canvas');
+          const style = getComputedStyle(canvas);
+          const button = checkbox.getBoundingClientRect();
+          const paint = canvas.getBoundingClientRect();
+          const card = checkbox.closest('.share-photo').getBoundingClientRect();
+          return style.position === 'absolute' && style.pointerEvents === 'none' &&
+            paint.left < button.left && paint.top < button.top &&
+            button.right <= card.right && button.top >= card.top;
+        }), 'the standalone public entry positions the shared checkbox canvas over its button');
+        assert.ok(await dock.evaluate(toolbar => {
+          const bounds = toolbar.getBoundingClientRect();
+          const actions = [...toolbar.querySelectorAll('button')].map(button => button.getBoundingClientRect());
+          return bounds.left >= 0 && bounds.right <= innerWidth &&
+            actions.every((button, i) => button.right <= bounds.right && (!i || actions[i - 1].right <= button.left));
+        }), 'the selection toolbar fits without overlapping buttons');
         await first.click();
         assert.equal(await first.getAttribute('aria-checked'), 'true');
         assert.equal(await viewer.count(), 0);

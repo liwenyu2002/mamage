@@ -4,6 +4,10 @@ import React from 'react';
 import { resolveAssetUrl, rewriteMediaUrlsDeep } from './services/request';
 import { fetchPublicShare, preparePublicShareDownload } from './services/shareService';
 import { Checkbox } from './components/liquid-glass/controls/Checkbox';
+import { GlassButton } from './components/liquid-glass/glass-button';
+import { GlassButtonGroup, GlassButtonGroupItem, GlassButtonGroupText } from './components/liquid-glass/glass-button-group';
+import { GlassCard } from './components/liquid-glass/glass-card';
+import { GlassTabs } from './components/liquid-glass/glass-tabs';
 import {
   IconChevronLeft, IconChevronRight, IconClose, IconDownload,
   IconFaceScan, IconGridView, IconMasonryView,
@@ -16,6 +20,25 @@ import { navigate, goBack, withoutParams, openMediaRoute, closeMediaRoute } from
 
 const FindMeModal = React.lazy(() => import('./FindMeModal'));
 const FolderShareBrowser = React.lazy(() => import('./SharedFolderView').then(module => ({ default: module.FolderShareBrowser })));
+const galleryLayouts = [
+  { value: 'grid', label: '', 'aria-label': '宫格视图', icon: <IconGridView aria-hidden="true" /> },
+  { value: 'masonry', label: '', 'aria-label': '瀑布流视图', icon: <IconMasonryView aria-hidden="true" /> },
+];
+
+function ShareNavigation({ onBack, backLabel = '返回图库', onFindMe }) {
+  const brand = <span className="share-brand">MaMage <span>公开分享</span></span>;
+  return <nav className="share-nav" aria-label="公开分享导航">
+    {onBack || onFindMe ? <GlassButtonGroup className="share-nav-content" aria-label="分享操作" size="lg" material="clear">
+      {onBack ? <GlassButtonGroupItem className="share-back" onClick={onBack} aria-label={backLabel}>
+        <IconChevronLeft aria-hidden="true" /><span>{backLabel}</span>
+      </GlassButtonGroupItem> : <span />}
+      {brand}
+      {onFindMe ? <GlassButtonGroupItem className="share-findme" onClick={onFindMe}>
+        <IconFaceScan aria-hidden="true" />拍照找我
+      </GlassButtonGroupItem> : <span />}
+    </GlassButtonGroup> : <GlassCard className="share-nav-brand-only">{brand}</GlassCard>}
+  </nav>;
+}
 
 function formatDate(v) {
   const date = new Date(v);
@@ -57,11 +80,11 @@ function PublicFolderView({ share, onBack }) {
   }, [code, projectId, attempt]);
   if (projectId) return <PublicFolderAlbum key={projectId} code={code} projectId={projectId} />;
   if (!folder) return <main className="share-page"><div className="desktop-load-state" role="alert">
-    <p>分享已失效，或文件夹已移除</p><button onClick={onBack}>返回图库</button>
+    <p>分享已失效，或文件夹已移除</p><GlassButton onClick={onBack} pull={false}>返回图库</GlassButton>
   </div></main>;
-  return <main className="share-page"><div className="share-page-inner"><nav className="share-nav"><span className="share-brand">MaMage <span>公开分享</span></span></nav>
+  return <main className="share-page"><div className="share-page-inner"><ShareNavigation />
     {refreshFailed && <p className="share-refresh-status" role="status"><span>暂时无法刷新，正在显示上次加载的文件夹。</span>
-      <button type="button" onClick={retry}>重新加载</button></p>}
+      <GlassButton size="sm" pull={false} onClick={retry}>重新加载</GlassButton></p>}
     <React.Suspense fallback={<p role="status">正在打开共享文件夹…</p>}><FolderShareBrowser data={folder} onOpen={item => {
       const url = new URL(window.location.href); url.searchParams.set('projectId', String(item.id)); navigate(url);
     }} onBack={onBack || (() => { window.location.href = '/'; })} /></React.Suspense>
@@ -412,19 +435,8 @@ function AlbumShareView({ share = {}, onBack, onRetry, backLabel = '返回图库
   return (
     <main className="share-page">
       <div className="share-page-inner">
-        <nav className="share-nav" aria-label="公开分享导航">
-          {typeof onBack === 'function' ? (
-            <button type="button" className="share-back" onClick={onBack} aria-label={backLabel}>
-              <IconChevronLeft aria-hidden="true" /><span>{backLabel}</span>
-            </button>
-          ) : <span className="share-nav-spacer" />}
-          <span className="share-brand">MaMage <span>公开分享</span></span>
-          {!isUnavailable && shareCode && photos.length > 0 ? (
-            <button type="button" className="share-findme" onClick={() => setFindMeOpen(true)}>
-              <IconFaceScan aria-hidden="true" /><span>拍照找我</span>
-            </button>
-          ) : <span className="share-nav-spacer" />}
-        </nav>
+        <ShareNavigation onBack={onBack} backLabel={backLabel}
+          onFindMe={!isUnavailable && shareCode && photos.length > 0 ? () => setFindMeOpen(true) : undefined} />
 
         <header className="share-heading">
           <div className="share-heading-main">
@@ -444,7 +456,7 @@ function AlbumShareView({ share = {}, onBack, onRetry, backLabel = '返回图库
               <div className="share-unavailable">
                 <p className="share-unavailable-copy">{share.message || '此链接已过期或被撤销。'}</p>
                 {share.error === 'LOAD_FAILED' ? (
-                  <button type="button" onClick={onRetry || (() => window.location.reload())}>重新加载</button>
+                  <GlassButton pull={false} onClick={onRetry || (() => window.location.reload())}>重新加载</GlassButton>
                 ) : null}
               </div>
             )}
@@ -457,19 +469,11 @@ function AlbumShareView({ share = {}, onBack, onRetry, backLabel = '返回图库
               <strong>作品 <span>{photos.length}{hasMore ? '+' : ''}</span></strong>
               <div className="share-gallery-actions">
                 {!selecting && shareCode && selectable.length > 0 && (
-                  <button ref={selectionButton} type="button" className="share-selection-button" onClick={startSelection}>选择</button>
+                  <GlassButton ref={selectionButton} pull={false} onClick={startSelection}>选择</GlassButton>
                 )}
                 {photos.length > 1 ? (
-                  <div className="share-layout-switch" role="group" aria-label="照片排列方式">
-                    <button type="button" className={viewMode === 'grid' ? 'is-active' : ''}
-                      onClick={() => setViewMode('grid')} aria-label="宫格视图" title="宫格视图" aria-pressed={viewMode === 'grid'}>
-                      <IconGridView aria-hidden="true" />
-                    </button>
-                    <button type="button" className={viewMode === 'masonry' ? 'is-active' : ''}
-                      onClick={() => setViewMode('masonry')} aria-label="瀑布流视图" title="瀑布流视图" aria-pressed={viewMode === 'masonry'}>
-                      <IconMasonryView aria-hidden="true" />
-                    </button>
-                  </div>
+                  <GlassTabs className="share-layout-switch" aria-label="照片排列方式"
+                    options={galleryLayouts} value={viewMode} onValueChange={setViewMode} />
                 ) : null}
               </div>
             </div>
@@ -492,25 +496,25 @@ function AlbumShareView({ share = {}, onBack, onRetry, backLabel = '返回图库
             {hasMore ? (
               <div className="share-load-more">
                 {moreError ? <span role="alert">{moreError}</span> : null}
-                <button type="button" onClick={loadMore} disabled={moreLoading}>
+                <GlassButton pull={false} onClick={() => { void loadMore(); }} disabled={moreLoading}>
                   {moreLoading ? '正在加载…' : '加载更多照片'}
-                </button>
+                </GlassButton>
               </div>
             ) : null}
             {selecting && <div className="share-selection-dock">
-              {downloadError && <p className="share-download-error" role="alert">{downloadError}</p>}
-              <div className="share-selection-actions" role="group" aria-label="下载所选作品">
-                <button ref={selectAllButton} type="button" className="share-selection-button" disabled={downloadPending}
+              {downloadError && <p className="share-download-error" data-glass="readable" role="alert">{downloadError}</p>}
+              <GlassButtonGroup className="share-selection-actions" aria-label="下载所选作品" material="clear" size="lg" tempo="quick">
+                <GlassButtonGroupItem ref={selectAllButton} disabled={downloadPending}
                   onClick={() => { setDownloadError(''); setSelectedIds(allSelected ? new Set() : new Set(selectable.map(photo => photoKey(photo)))); }}>
                   {allSelected ? '清空' : hasMore ? '全选已加载' : '全选'}
-                </button>
-                <span aria-live="polite">已选 {selectedIds.size} 项</span>
-                <button type="button" className="share-selection-button share-download-button"
+                </GlassButtonGroupItem>
+                <GlassButtonGroupText aria-live="polite">已选 {selectedIds.size} 项</GlassButtonGroupText>
+                <GlassButtonGroupItem className="share-download-button"
                   disabled={!selectedIds.size || downloadPending} onClick={downloadSelection}>
                   <IconDownload aria-hidden="true" />{downloadPending ? '准备中…' : '下载'}
-                </button>
-                <button type="button" className="share-selection-button" onClick={endSelection}>完成</button>
-              </div>
+                </GlassButtonGroupItem>
+                <GlassButtonGroupItem onClick={endSelection}>完成</GlassButtonGroupItem>
+              </GlassButtonGroup>
             </div>}
           </section>
         ) : null}
@@ -521,7 +525,7 @@ function AlbumShareView({ share = {}, onBack, onRetry, backLabel = '返回图库
           const downloadUrl = p && downloadUrlFor(p);
           return (
             /* 沉浸式查看器（手机优先）：纯黑全屏图区 + 可隐藏的顶/底栏；左右滑动翻页,轻点切换栏 */
-            <div ref={dialogRef} tabIndex={-1} className="sv-viewer" role="dialog" aria-modal="true" aria-label="照片查看器">
+            <div ref={dialogRef} tabIndex={-1} className="sv-viewer" data-glass-theme="dark" role="dialog" aria-modal="true" aria-label="照片查看器">
               <div
                 className="sv-stage"
                 onTouchStart={svTouchStart}
@@ -538,7 +542,7 @@ function AlbumShareView({ share = {}, onBack, onRetry, backLabel = '返回图库
               >
                 {!p ? (
                   <div className="sv-video-error" role="status">
-                    {detail?.failed ? <>照片加载失败 <button type="button" className="sv-btn sv-btn-text" onClick={retry}>重试</button></>
+                    {detail?.failed ? <>照片加载失败 <GlassButton size="sm" pull={false} onClick={retry}>重试</GlassButton></>
                       : detail || !parsePhotoId(previewId) || !shareCode ? '这张照片已移出分享或已删除' : '正在加载照片…'}
                   </div>
                 ) : isVid ? (
@@ -566,17 +570,15 @@ function AlbumShareView({ share = {}, onBack, onRetry, backLabel = '返回图库
               </div>
 
               <div className={`sv-bar sv-bar-top${svChrome ? '' : ' sv-bar-hidden'}`}>
-                <button ref={closeButtonRef} type="button" className="sv-btn" onClick={closeViewer} aria-label="关闭"><IconClose aria-hidden="true" /></button>
+                <GlassButton ref={closeButtonRef} className="sv-icon-button" pull={false} onClick={closeViewer} aria-label="关闭"><IconClose aria-hidden="true" /></GlassButton>
                 <span className="sv-counter">{navPos + 1} / {navTotal}{fromMatches ? ' · 找我结果' : ''}</span>
                 {p && !isVid ? (
-                  <button
-                    type="button"
-                    className="sv-btn sv-btn-text"
+                  <GlassButton pull={false}
                     onClick={() => setViewerShowOriginalMap((m) => ({ ...m, [previewId]: !m[previewId] }))}
                   >
                     {viewerShowOriginalMap[previewId] ? '缩略图' : '原图'}
-                  </button>
-                ) : <span className="sv-btn sv-btn-ghost" aria-hidden="true" />}
+                  </GlassButton>
+                ) : <span className="sv-icon-button" aria-hidden="true" />}
               </div>
 
               <div className={`sv-bar sv-bar-bottom${svChrome ? '' : ' sv-bar-hidden'}`}>
@@ -584,13 +586,12 @@ function AlbumShareView({ share = {}, onBack, onRetry, backLabel = '返回图库
                   {p?.title ? <div className="sv-title">{p.title}</div> : null}
                   {p?.description ? <div className="sv-desc">{p.description}</div> : null}
                 </div>
-                <button type="button" className="sv-btn sv-btn-text" disabled={!downloadUrl} onClick={() => downloadMedia(p, downloadUrl, isVid)}>
-                  <IconDownload aria-hidden="true" />下载
-                </button>
+                <GlassButton pull={false} icon={<IconDownload aria-hidden="true" />} iconPosition="start"
+                  disabled={!downloadUrl} onClick={() => downloadMedia(p, downloadUrl, isVid)}>下载</GlassButton>
               </div>
 
-              <button type="button" className="sv-nav sv-nav-left" onClick={viewerPrev} disabled={navPos <= 0} aria-label="上一张"><IconChevronLeft aria-hidden="true" /></button>
-              <button type="button" className="sv-nav sv-nav-right" onClick={viewerNext} disabled={navPos >= navTotal - 1} aria-label="下一张"><IconChevronRight aria-hidden="true" /></button>
+              <GlassButton className="sv-nav sv-nav-left sv-icon-button" pull={false} onClick={viewerPrev} disabled={navPos <= 0} aria-label="上一张"><IconChevronLeft aria-hidden="true" /></GlassButton>
+              <GlassButton className="sv-nav sv-nav-right sv-icon-button" pull={false} onClick={viewerNext} disabled={navPos >= navTotal - 1} aria-label="下一张"><IconChevronRight aria-hidden="true" /></GlassButton>
             </div>
           );
         })() : null}
