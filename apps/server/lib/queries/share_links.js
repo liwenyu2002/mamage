@@ -159,6 +159,14 @@ async function listPublicPhotos(db, share, { projectId, photoId, limit, offset, 
   return { photos: rows.slice(0, limit).map(({ pageSort, pageId, ...photo }) => photo), hasMore, nextCursor };
 }
 
+async function findPublicDownloadPhotos(db, share, ids, projectId) {
+  const scope = publicPhotoSelection(share, { projectId });
+  const [rows] = await db.query(`SELECT p.id, p.title, p.type, p.url, p.thumb_url AS thumbUrl,
+      p.playback_url AS playbackUrl, p.public_download_url AS publicDownloadUrl, p.adjustments
+    FROM ${scope.from} WHERE ${scope.where} AND p.id IN (?)`, [...scope.params, ids]);
+  return rows;
+}
+
 /** 我创建的分享列表（SQL 由路由拼装） */
 async function queryMineShares(db, { sql, params }) {
   const [rows] = await db.query(sql, params);
@@ -169,4 +177,5 @@ module.exports.findPublicShare = findPublicShare;
 module.exports.listTimelineSections = listTimelineSections;
 module.exports.publicPhotoSelection = publicPhotoSelection;
 module.exports.listPublicPhotos = listPublicPhotos;
+module.exports.findPublicDownloadPhotos = findPublicDownloadPhotos;
 module.exports.queryMineShares = queryMineShares;

@@ -9,6 +9,7 @@ const { pool } = require('../db');
 const { buildMediaUrl, publicPhotoMedia } = require('../lib/media_access');
 const { loadPublicFolderShare } = require('../lib/public_folder_share');
 const { publicFolderPhotoScope } = require('../lib/folder_shares');
+const { registerPublicShareDownload } = require('../lib/public_share_download');
 const { requirePermission } = require('../lib/permissions');
 const {
     resolveWorkspace, requireProjectAccess, requirePhotosAccess, sendWorkspaceError,
@@ -308,6 +309,8 @@ router.post('/:code/approve', requirePermission('photos.view'), async (req, res)
         if (!sendWorkspaceError(res, err)) res.status(500).json({ error: 'INTERNAL_ERROR' });
     }
 });
+
+registerPublicShareDownload(router, pool);
 
 // 公开访问分享（无需登录）
 // GET /api/share/:code?limit=100&offset=0

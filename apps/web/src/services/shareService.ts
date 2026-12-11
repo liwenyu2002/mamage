@@ -39,3 +39,31 @@ export async function fetchPublicShare<T = unknown>(
   } catch (error) { throw deadline.error(error); }
   finally { deadline.close(); }
 }
+
+export async function preparePublicShareDownload(
+  code: string, photoIds: number[], projectId?: number | string | null, signal?: AbortSignal,
+): Promise<string> {
+  const path = `/api/share/${encodeURIComponent(code)}`;
+  const deadline = requestDeadline(signal, 20000);
+  try {
+    const response = await fetch(`${path}/download-ticket`, {
+      method: 'POST', credentials: 'same-origin', cache: 'no-store', signal: deadline.signal,
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ photoIds, projectId }),
+    });
+    const data = await response.json().catch(error => {
+      if (deadline.signal.aborted) throw error;
+      return null;
+    });
+    if (!response.ok || typeof data?.ticket !== 'string') {
+      const message = response.status === 410 ? '分享链接已失效。'
+        : data?.error === 'PHOTO_NOT_FOUND' ? '部分作品已移出分享，请重新加载后再选。'
+          : data?.error === 'SHARED_MEDIA_UNAVAILABLE' ? '部分作品暂时无法打包，请调整选择后重试。'
+            : response.status === 413 ? '一次最多下载 1000 项，请分批选择。'
+              : '暂时无法下载，请重试。';
+      throw new Error(message);
+    }
+    return `${path}/download?ticket=${encodeURIComponent(data.ticket)}`;
+  } catch (error) { throw deadline.error(error); }
+  finally { deadline.close(); }
+}

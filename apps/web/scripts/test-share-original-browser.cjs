@@ -8,6 +8,7 @@ const runtime = createRequire(path.resolve(__dirname, '../../server/package.json
 const { chromium } = runtime('playwright');
 const sharp = runtime('sharp');
 const dist = path.resolve(process.env.MAMAGE_SHARE_QA_DIST || path.join(__dirname, '../dist'));
+const JSZip = require('jszip');
 const digest = data => crypto.createHash('sha256').update(data).digest('hex');
 const focused = locator => locator.evaluate(element => element === document.activeElement);
 
@@ -20,8 +21,16 @@ async function main() {
   const video = require('node:child_process').execFileSync(process.env.FFMPEG_PATH || 'ffmpeg',
     ['-v','error','-f','lavfi','-i','color=c=blue:s=160x96:r=4','-t','1','-c:v','libx264',
       '-movflags','frag_keyframe+empty_moov','-f','mp4','pipe:1']);
+  const zipFixture = await new JSZip().file('selected.jpg', images['/api/image/original.jpg'])
+    .generateAsync({ type: 'nodebuffer' });
   const server = http.createServer((req, res) => {
-    const pathname = new URL(req.url, 'http://fixture').pathname;
+    const url = new URL(req.url, 'http://fixture');
+    const { pathname } = url;
+    if (pathname === '/api/share/paged/download' && url.searchParams.get('ticket') === 'fixture-download') {
+      res.writeHead(200, { 'Content-Type': 'application/zip', 'Content-Disposition': 'attachment; filename="selected.zip"' });
+      res.end(zipFixture);
+      return;
+    }
     if (pathname === '/api/image/stream') { res.setHeader('Content-Type', 'video/mp4'); res.end(video); return; }
     if (images[pathname]) { res.setHeader('Content-Type', 'image/jpeg'); res.end(images[pathname]); return; }
     const file = path.join(dist, pathname);
@@ -40,10 +49,19 @@ async function main() {
         let releaseOldSearch, oldSearchStarted;
         const oldSearch = new Promise(resolve => { oldSearchStarted = resolve; });
         let searchCount = 0, retryDetail = false;
-        const details = [], pageQueries = [];
+        const details = [], pageQueries = [], selections = [];
+        let failDownloadOnce = true;
         const outsidePage = { id: 107, type: 'normal', title: '后页照片.jpg', url: '/api/image/original.jpg', thumbUrl: '/api/image/thumb.jpg' };
         await context.route('**/api/**', async route => {
           const url = new URL(route.request().url()); requested.push(url.pathname);
+          if (url.pathname === '/api/share/paged/download-ticket') {
+            selections.push(route.request().postDataJSON());
+            if (failDownloadOnce) {
+              failDownloadOnce = false;
+              return route.fulfill({ status: 404, json: { error: 'PHOTO_NOT_FOUND' } });
+            }
+            return route.fulfill({ json: { ticket: 'fixture-download' } });
+          }
           if (url.pathname === '/api/share/paged') {
             const cursor = url.searchParams.get('cursor');
             pageQueries.push(cursor);
@@ -164,13 +182,39 @@ async function main() {
         assert.deepEqual(details, ['107', '107', '107', '108'], 'each off-page lookup requests only the selected ID');
         const galleryUrl = 'http://127.0.0.1:' + server.address().port + '/share/paged';
         await page.goto(galleryUrl);
+        await page.getByRole('button', { name: '选择', exact: true }).click();
+        const first = page.getByRole('checkbox', { name: '选择第 1 张照片', exact: true });
+        const dock = page.getByRole('group', { name: '下载所选作品' });
+        await first.click();
+        assert.equal(await first.getAttribute('aria-checked'), 'true');
+        assert.equal(await viewer.count(), 0);
+        await dock.getByText('已选 1 项').waitFor();
+        const singleSelectedDownload = page.waitForEvent('download');
+        await dock.getByRole('button', { name: '下载', exact: true }).click();
+        assert.equal(new URL((await singleSelectedDownload).url()).pathname, '/api/image/original.jpg');
         await page.getByRole('button', {name: '加载更多照片'}).click();
+        const fourth = page.getByRole('checkbox', { name: '选择第 4 张照片', exact: true });
+        await fourth.click();
+        await dock.getByText('已选 2 项').waitFor();
+        await dock.getByRole('button', { name: '下载', exact: true }).click();
+        await page.getByRole('alert').filter({ hasText: '部分作品已移出分享' }).waitFor();
+        const selectedZipEvent = page.waitForEvent('download');
+        await dock.getByRole('button', { name: '下载', exact: true }).click();
+        const selectedZip = await selectedZipEvent;
+        assert.equal(selectedZip.suggestedFilename(), 'selected.zip');
+        const archive = await JSZip.loadAsync(fs.readFileSync(await selectedZip.path()));
+        assert.equal(digest(await archive.file('selected.jpg').async('nodebuffer')), digest(images['/api/image/original.jpg']));
+        assert.deepEqual(selections, [{ photoIds: [1, 4] }, { photoIds: [1, 4] }]);
+        await dock.getByRole('button', { name: '全选', exact: true }).click();
+        await dock.getByText('已选 4 项').waitFor();
+        await dock.getByRole('button', { name: '完成', exact: true }).click();
         await page.getByRole('button', {name: '查看第 4 张照片'}).waitFor();
         assert.equal(await page.getByRole('button', {name: '加载更多照片'}).count(), 0);
         assert.equal(await page.locator('.share-gallery-toolbar strong').innerText(), '作品 4');
         assert.deepEqual(pageQueries, [null, 'next-page']);
         assert.deepEqual(errors,[]);
-        console.log(JSON.stringify({width,thumb:160,original:2400,originalDownload:true,videoDownload:true,pagedFaceMatches:true,fullLastPage:true,directPreviewRetry:true,newWindow:false,passed:true}));
+        console.log(JSON.stringify({width,thumb:160,original:2400,originalDownload:true,videoDownload:true,
+          selectedDownload:true,pagedFaceMatches:true,fullLastPage:true,directPreviewRetry:true,newWindow:false,passed:true}));
       } finally { await context.close(); }
     }
   } finally { await browser.close(); server.closeAllConnections(); await new Promise(resolve => server.close(resolve)); }

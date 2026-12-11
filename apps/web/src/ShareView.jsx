@@ -2,7 +2,8 @@ import { normalizeTimelineSections, getPhotoTimelineSectionId, getPhotoTimelineS
 import { getMediaKind, isImageUrl, mediaFileExtension, mergePhotoPage, parsePhotoId } from './utils/photoMedia';
 import React from 'react';
 import { resolveAssetUrl, rewriteMediaUrlsDeep } from './services/request';
-import { fetchPublicShare } from './services/shareService';
+import { fetchPublicShare, preparePublicShareDownload } from './services/shareService';
+import { Checkbox } from './components/liquid-glass/controls/Checkbox';
 import {
   IconChevronLeft, IconChevronRight, IconClose, IconDownload,
   IconFaceScan, IconGridView, IconMasonryView,
@@ -76,6 +77,20 @@ function PublicFolderAlbum({ code, projectId }) {
 
 const photoKey = (photo, index) => String(photo?.id || photo?.photoId || photo?.photo_id || `index-${index}`);
 
+const SharePhotoCheckbox = React.memo(function SharePhotoCheckbox({ id, itemName, checked, disabled, onSelect }) {
+  return <Checkbox className="share-photo-check" ariaLabel={`选择${itemName}`}
+    checked={checked} disabled={disabled} size="lg" onChange={next => onSelect(id, next)} />;
+});
+
+function downloadFile(url, filename = '') {
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = filename;
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+}
+
 function useSharedPhotoDetail(code, projectId, photoId, onUnavailable) {
   const [detail, setDetail] = React.useState(null);
   const [attempt, retry] = React.useReducer(value => value + 1, 0);
@@ -112,6 +127,14 @@ function AlbumShareView({ share = {}, onBack, onRetry, backLabel = '返回图库
   const pageLocation = React.useRef({ cursor: share.nextCursor, offset: photos.length });
   const [moreLoading, setMoreLoading] = React.useState(false);
   const [moreError, setMoreError] = React.useState('');
+  const [selectedIds, setSelectedIds] = React.useState(null);
+  const [downloadPending, setDownloadPending] = React.useState(false);
+  const [downloadError, setDownloadError] = React.useState('');
+  const selectionButton = React.useRef(null);
+  const selectAllButton = React.useRef(null);
+  const downloadRequest = React.useRef(null);
+  const selecting = selectedIds !== null;
+  React.useEffect(() => () => downloadRequest.current?.abort(), []);
 
   const creatorName = share.creatorName
     || share.sharedBy
@@ -208,6 +231,12 @@ function AlbumShareView({ share = {}, onBack, onRetry, backLabel = '返回图库
     return resolveAssetUrl(source);
   };
 
+  const downloadUrlFor = photo => getMediaKind(photo) === 'video'
+    ? playbackFor(photo) : originalFor(photo) || publicDownloadFor(photo) || thumbFor(photo);
+  const canDownload = photo => Boolean(parsePhotoId(photoKey(photo)) && downloadUrlFor(photo));
+  const selectable = photos.filter(canDownload);
+  const allSelected = selectable.length > 0 && selectable.every(photo => selectedIds?.has(photoKey(photo)));
+
   const previewId = new URL(route.url, window.location.origin).searchParams.get('previewId');
   const galleryIds = React.useMemo(() => photos.map(photoKey), [photos]);
   const galleryIndex = galleryIds.indexOf(previewId);
@@ -254,17 +283,60 @@ function AlbumShareView({ share = {}, onBack, onRetry, backLabel = '返回图库
       if (dx < 0) viewerNext(); else viewerPrev();
     }
   };
-  const downloadViewerMedia = (photo, url, video) => {
+  const downloadMedia = (photo, url, video) => {
     if (!url) return;
-    const a = document.createElement('a');
-    a.href = url;
     const extension = mediaFileExtension(url, video ? '' : '.jpg');
     const base = String(photo.title || '').replace(/\.[a-z0-9]{2,6}$/i, '').replace(/[\\/:*?"<>|]/g, '_').trim()
-      || `${video ? 'video' : 'photo'}_${previewId}`;
-    a.download = base + extension;
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
+      || `${video ? 'video' : 'photo'}_${photoKey(photo)}`;
+    downloadFile(url, base + extension);
+  };
+
+  const setPhotoSelected = React.useCallback((id, checked) => {
+    setDownloadError('');
+    setSelectedIds(current => {
+      if (!current) return current;
+      const next = new Set(current);
+      if (checked) next.add(id);
+      else next.delete(id);
+      return next;
+    });
+  }, []);
+  const startSelection = () => {
+    setDownloadPending(false);
+    setSelectedIds(new Set());
+    requestAnimationFrame(() => selectAllButton.current?.focus());
+  };
+  const endSelection = () => {
+    downloadRequest.current?.abort();
+    setSelectedIds(null);
+    setDownloadError('');
+    requestAnimationFrame(() => selectionButton.current?.focus());
+  };
+  const downloadSelection = async () => {
+    if (!selectedIds?.size || downloadRequest.current) return;
+    const items = selectable.filter(photo => selectedIds.has(photoKey(photo)));
+    if (items.length === 1) {
+      const [photo] = items;
+      downloadMedia(photo, downloadUrlFor(photo), getMediaKind(photo) === 'video');
+      return;
+    }
+    if (!items.length) return;
+    const controller = new AbortController();
+    downloadRequest.current = controller;
+    setDownloadPending(true);
+    setDownloadError('');
+    try {
+      const url = await preparePublicShareDownload(shareCode, items.map(photo => parsePhotoId(photoKey(photo))),
+        share.projectId, controller.signal);
+      if (!controller.signal.aborted) downloadFile(url);
+    } catch (error) {
+      if (!controller.signal.aborted) {
+        setDownloadError(error?.status === 408 ? '准备下载超时，请重试。' : error?.message || '暂时无法下载，请重试。');
+      }
+    } finally {
+      downloadRequest.current = null;
+      if (!controller.signal.aborted) setDownloadPending(false);
+    }
   };
 
   // 拍照找我（公开分享页,分享码鉴权）：命中照片 → 打开查看器,且翻页限定在命中集合内(按相似度顺序)
@@ -303,10 +375,19 @@ function AlbumShareView({ share = {}, onBack, onRetry, backLabel = '返回图库
     const isVideo = getMediaKind(p) === 'video';
     const poster = isVideo ? posterFor(p) : null;
     const image = isVideo ? poster : thumbFor(p);
+    const itemName = `第 ${idx + 1} 张${isVideo ? '视频' : '照片'}`;
+    const id = photoKey(p, idx);
+    const checked = selecting && selectedIds.has(id);
+    const selectableCard = selecting && canDownload(p);
+    const Tag = selecting ? 'div' : 'button';
     return (
-      <button type="button" key={p?.id || idx}
-        className={`share-photo${masonry ? ' is-masonry' : ''}${photos.length === 1 ? ' is-single' : ''}`}
-        onClick={() => openViewer(idx)} aria-label={`查看第 ${idx + 1} 张${isVideo ? '视频' : '照片'}`}>
+      <Tag key={id}
+        className={`share-photo${masonry ? ' is-masonry' : ''}${photos.length === 1 ? ' is-single' : ''}${checked ? ' is-selected' : ''}`}
+        {...(selecting ? { onClick: event => {
+          if (selectableCard && !downloadPending && !event.target.closest('[role="checkbox"]')) {
+            setPhotoSelected(id, !checked);
+          }
+        } } : { type: 'button', onClick: () => openViewer(idx), 'aria-label': `查看${itemName}` })}>
         {image ? (
             <img
               src={image}
@@ -316,7 +397,9 @@ function AlbumShareView({ share = {}, onBack, onRetry, backLabel = '返回图库
           ) : <span className="share-photo-placeholder">{isVideo ? '视频暂无封面' : '照片暂不可用'}</span>}
         {isVideo ? <span className="share-photo-play" aria-hidden="true">▶</span> : null}
         {sectionLabel ? <span className="share-photo-section">{sectionLabel}</span> : null}
-      </button>
+        {selecting && <SharePhotoCheckbox id={id} itemName={itemName} checked={checked}
+          disabled={!selectableCard || downloadPending} onSelect={setPhotoSelected} />}
+      </Tag>
     );
   };
 
@@ -369,21 +452,26 @@ function AlbumShareView({ share = {}, onBack, onRetry, backLabel = '返回图库
         </header>
 
         {!isUnavailable ? (
-          <section className="share-content" aria-label="分享的照片和视频">
+          <section className={`share-content${selecting ? ' is-selecting' : ''}`} aria-label="分享的照片和视频">
             <div className="share-gallery-toolbar">
               <strong>作品 <span>{photos.length}{hasMore ? '+' : ''}</span></strong>
-              {photos.length > 1 ? (
-                <div className="share-layout-switch" role="group" aria-label="照片排列方式">
-                  <button type="button" className={viewMode === 'grid' ? 'is-active' : ''}
-                    onClick={() => setViewMode('grid')} aria-label="宫格视图" title="宫格视图" aria-pressed={viewMode === 'grid'}>
-                    <IconGridView aria-hidden="true" />
-                  </button>
-                  <button type="button" className={viewMode === 'masonry' ? 'is-active' : ''}
-                    onClick={() => setViewMode('masonry')} aria-label="瀑布流视图" title="瀑布流视图" aria-pressed={viewMode === 'masonry'}>
-                    <IconMasonryView aria-hidden="true" />
-                  </button>
-                </div>
-              ) : null}
+              <div className="share-gallery-actions">
+                {!selecting && shareCode && selectable.length > 0 && (
+                  <button ref={selectionButton} type="button" className="share-selection-button" onClick={startSelection}>选择</button>
+                )}
+                {photos.length > 1 ? (
+                  <div className="share-layout-switch" role="group" aria-label="照片排列方式">
+                    <button type="button" className={viewMode === 'grid' ? 'is-active' : ''}
+                      onClick={() => setViewMode('grid')} aria-label="宫格视图" title="宫格视图" aria-pressed={viewMode === 'grid'}>
+                      <IconGridView aria-hidden="true" />
+                    </button>
+                    <button type="button" className={viewMode === 'masonry' ? 'is-active' : ''}
+                      onClick={() => setViewMode('masonry')} aria-label="瀑布流视图" title="瀑布流视图" aria-pressed={viewMode === 'masonry'}>
+                      <IconMasonryView aria-hidden="true" />
+                    </button>
+                  </div>
+                ) : null}
+              </div>
             </div>
             {photos.length ? (
               timelineGroups.length ? (
@@ -409,13 +497,28 @@ function AlbumShareView({ share = {}, onBack, onRetry, backLabel = '返回图库
                 </button>
               </div>
             ) : null}
+            {selecting && <div className="share-selection-dock">
+              {downloadError && <p className="share-download-error" role="alert">{downloadError}</p>}
+              <div className="share-selection-actions" role="group" aria-label="下载所选作品">
+                <button ref={selectAllButton} type="button" className="share-selection-button" disabled={downloadPending}
+                  onClick={() => { setDownloadError(''); setSelectedIds(allSelected ? new Set() : new Set(selectable.map(photo => photoKey(photo)))); }}>
+                  {allSelected ? '清空' : hasMore ? '全选已加载' : '全选'}
+                </button>
+                <span aria-live="polite">已选 {selectedIds.size} 项</span>
+                <button type="button" className="share-selection-button share-download-button"
+                  disabled={!selectedIds.size || downloadPending} onClick={downloadSelection}>
+                  <IconDownload aria-hidden="true" />{downloadPending ? '准备中…' : '下载'}
+                </button>
+                <button type="button" className="share-selection-button" onClick={endSelection}>完成</button>
+              </div>
+            </div>}
           </section>
         ) : null}
 
         {viewerVisible ? (() => {
           const p = viewerPhoto;
           const isVid = p && getMediaKind(p) === 'video';
-          const downloadUrl = isVid ? playbackFor(p) : originalFor(p) || publicDownloadFor(p) || thumbFor(p);
+          const downloadUrl = p && downloadUrlFor(p);
           return (
             /* 沉浸式查看器（手机优先）：纯黑全屏图区 + 可隐藏的顶/底栏；左右滑动翻页,轻点切换栏 */
             <div ref={dialogRef} tabIndex={-1} className="sv-viewer" role="dialog" aria-modal="true" aria-label="照片查看器">
@@ -481,7 +584,7 @@ function AlbumShareView({ share = {}, onBack, onRetry, backLabel = '返回图库
                   {p?.title ? <div className="sv-title">{p.title}</div> : null}
                   {p?.description ? <div className="sv-desc">{p.description}</div> : null}
                 </div>
-                <button type="button" className="sv-btn sv-btn-text" disabled={!downloadUrl} onClick={() => downloadViewerMedia(p, downloadUrl, isVid)}>
+                <button type="button" className="sv-btn sv-btn-text" disabled={!downloadUrl} onClick={() => downloadMedia(p, downloadUrl, isVid)}>
                   <IconDownload aria-hidden="true" />下载
                 </button>
               </div>

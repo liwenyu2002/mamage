@@ -172,7 +172,7 @@ function createVideoDownloads({ pool, storage, requirePhotosAccess, buildMediaUr
   async function stream(req, res, ids, { videosOnly = true } = {}) {
     return streamRows(req, res, await rowsFor(req, ids, videosOnly));
   }
-  async function streamRows(req, res, rows) {
+  async function streamRows(req, res, rows, { beforeOpen } = {}) {
     if (rows.some(row => !row.key)) { const e = new Error('MEDIA_SOURCE_UNAVAILABLE'); e.status = 409; throw e; }
     if (res.destroyed) return;
     const release = reserve();
@@ -184,6 +184,8 @@ function createVideoDownloads({ pool, storage, requirePhotosAccess, buildMediaUr
       body?.destroy(); entry?.destroy(); archive?.outputStream.destroy();
     };
     const open = async row => {
+      if (beforeOpen) await beforeOpen(row);
+      if (closed || res.destroyed) throw new Error('DOWNLOAD_CANCELLED');
       timer = setTimeout(() => controller.abort(), headersTimeoutMs); timer.unref?.();
       try {
         const object = await storage.getObject(row.key, { signal: controller.signal });

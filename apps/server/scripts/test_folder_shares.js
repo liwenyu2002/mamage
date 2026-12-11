@@ -2,12 +2,13 @@ const assert = require('node:assert/strict');
 const { test } = require('node:test');
 const { DatabaseSync } = require('node:sqlite');
 const fs = require('node:fs'), vm = require('node:vm'), { createRequire } = require('node:module');
+const { Readable } = require('node:stream');
 const express = require('express');
 process.env.MEDIA_URL_SECRET = 'isolated-share-original-test-secret';
 
 function load(file, deps) {
   const module = { exports: {} }, actual = createRequire(file);
-  vm.runInNewContext(fs.readFileSync(file, 'utf8'), { module, exports: module.exports, process, console, Buffer,
+  vm.runInNewContext(fs.readFileSync(file, 'utf8'), { module, exports: module.exports, process, console, Buffer, URL,
     require: key => Object.hasOwn(deps, key) ? deps[key] : actual(key) }, { filename: file });
   return module.exports;
 }
@@ -97,27 +98,73 @@ function fixture() {
   const folderRouter = load(require.resolve('../routes/folder_shares'), common);
   const desktopRouter = load(require.resolve('../routes/album_desktop'), common);
   const publicModule = load(require.resolve('../lib/public_folder_share'), { './media_access': media });
-  const shareRouter = load(require.resolve('../routes/share'), { ...common, '../lib/public_folder_share': publicModule });
+  const downloadedKeys = [];
+  const publicDownloads = load(require.resolve('../lib/public_share_download'), {
+    './media_access': mediaAcl, './cos_storage': { isSafeKey: key => !key.includes('..'),
+      getObject: async key => {
+        downloadedKeys.push(key);
+        return { Body: Readable.from([Buffer.from(key)]), ContentLength: Buffer.byteLength(key) };
+      } },
+  });
+  const shareRouter = load(require.resolve('../routes/share'), { ...common, '../lib/public_folder_share': publicModule,
+    '../lib/public_share_download': publicDownloads });
   const app = express(); app.use(express.json());
-  app.use((req, _res, next) => { const userId = Number(req.get('x-user') || 7), unitId = Number(req.get('x-unit') || (userId === 7 ? 1 : 2));
+  app.use((req, _res, next) => { if (req.get('x-anonymous')) return next();
+    const userId = Number(req.get('x-user') || 7), unitId = Number(req.get('x-unit') || (userId === 7 ? 1 : 2));
     req.workspace = { enabled: true, userId, orgId: userId === 90 ? 3 : 2, unitId, role: req.get('x-role') || 'editor', collegeAdmin: false,
       ownPhotosOnly: req.get('x-own-only') === '1' };
     req.user = { id: userId, organization_id: req.workspace.orgId }; next(); });
   app.use('/folder-shares', folderRouter); app.use('/desktop', desktopRouter); app.use('/share', shareRouter);
-  return { db, conn, pool, access, folders, shared, groups, app, mediaAcl, queries, get wakes() { return wakes; }, inject: value => { failure = value; } };
+  return { db, conn, pool, access, folders, shared, groups, app, mediaAcl, queries, downloadedKeys,
+    get wakes() { return wakes; }, inject: value => { failure = value; } };
 }
 async function serve(f, run) {
   const server = f.app.listen(0, '127.0.0.1'); await new Promise(resolve => server.once('listening', resolve));
   try { await run(async (path, { method = 'GET', body, user = 7, unit, role, ownOnly } = {}) => {
     const response = await fetch(`http://127.0.0.1:${server.address().port}${path}`, { method,
-      headers: { 'Content-Type': 'application/json', 'x-user': String(user), ...(unit ? { 'x-unit': String(unit) } : {}), ...(role ? { 'x-role': role } : {}),
+      headers: { 'Content-Type': 'application/json', ...(user === null ? { 'x-anonymous': '1' } : { 'x-user': String(user) }),
+        ...(unit ? { 'x-unit': String(unit) } : {}), ...(role ? { 'x-role': role } : {}),
         ...(ownOnly ? { 'x-own-only': '1' } : {}) },
       ...(body ? { body: JSON.stringify(body) } : {}) });
-    return { status: response.status, headers: response.headers, body: await response.json() };
+    const binary = response.headers.get('content-type') === 'application/zip';
+    return { status: response.status, headers: response.headers, body: binary ? Buffer.from(await response.arrayBuffer()) : await response.json() };
   }); } finally { await new Promise(resolve => server.close(resolve)); f.db.close(); }
 }
 const create = (call, patch = {}) => call('/folder-shares', { method: 'POST', body: { folderId: 'root', mode: 'read', targetUnitId: 2, ...patch } });
 const scope = (unitId, userId = unitId === 1 ? 7 : 67) => ({ enabled: true, orgId: 2, unitId, userId, role: 'editor', collegeAdmin: false });
+
+test('anonymous share ZIPs use shared originals and playable videos within the approved scope', async () => {
+  const f = fixture();
+  f.db.exec(`INSERT INTO share_links(id,code,share_type,project_id,organization_id,unit_id,sync_mode,expires_at)
+    VALUES(90,'download-test','project',76,2,1,'approval','2099-01-01');
+    INSERT INTO photos(id,organization_id,unit_id,project_id,photographer_id,type,title,url,thumb_url,playback_url)
+    VALUES(4,2,1,76,7,'video','One','/uploads/units/1/source.mov','/uploads/units/1/poster.jpg','/uploads/units/1/playback.mp4'),
+          (5,2,1,76,7,'video','Poster only','/uploads/units/1/hidden.mov','/uploads/units/1/poster.jpg',NULL),
+          (6,2,1,76,7,'normal','Not approved','/uploads/units/1/hidden.jpg',NULL,NULL);
+    INSERT INTO share_link_items(share_id,photo_id,sort_order) VALUES(90,1,0),(90,4,1),(90,5,2);`);
+  await serve(f, async call => {
+    const issue = photoIds => call('/share/download-test/download-ticket', { method: 'POST', body: { photoIds }, user: null });
+    const get = ticket => call('/share/download-test/download?ticket=' + ticket, { user: null });
+    assert.equal((await issue([1, 2])).status, 404);
+    assert.equal((await issue([1, 6])).status, 404);
+    assert.equal((await issue([1, 5])).status, 409);
+    assert.equal((await issue([1, '4oops'])).status, 400);
+    assert.deepEqual(f.downloadedKeys, []);
+    const prepared = await issue([4, 4, 1]);
+    assert.equal(prepared.status, 200);
+    const zip = await get(prepared.body.ticket);
+    assert.equal(zip.status, 200);
+    assert.equal(zip.body.subarray(0, 2).toString(), 'PK');
+    assert.match(zip.headers.get('content-disposition'), /^attachment/);
+    assert.deepEqual(f.downloadedKeys, ['uploads/units/1/playback.mp4', 'uploads/units/1/one.jpg']);
+    assert.ok(zip.body.includes(Buffer.from('One_4.mp4')) && zip.body.includes(Buffer.from('One_1.jpg')));
+    assert.equal((await get(prepared.body.ticket)).status, 410);
+    const revoked = await issue([1, 4]);
+    f.db.exec("UPDATE share_links SET revoked_at='2026-10-22' WHERE id=90");
+    assert.equal((await get(revoked.body.ticket)).status, 410);
+    assert.equal((await issue([1, 4])).status, 410);
+  });
+});
 
 test('own-only covers and counts stay scoped in the desktop, shared album, and received folder', async () => {
   const f = fixture();
@@ -393,6 +440,16 @@ test('public folder links preserve approval, bounded browsing, safe metadata and
     assert.equal(new URL(album.body.photos[0].url).pathname, '/api/image/uploads/units/1/one.jpg', 'folder photo original is not its compressed download variant');
     assert.ok(!JSON.stringify(root.body).includes('createdBy')); assert.ok(!JSON.stringify(root.body).includes('Private'));
     assert.equal((await call('/share/'+code+'?projectId=78')).status,404);
+    const prepareDownload = (photoIds, projectId) => call('/share/' + code + '/download-ticket', {
+      method: 'POST', user: null, body: { photoIds, projectId },
+    });
+    assert.equal((await prepareDownload([1])).status, 400);
+    assert.equal((await prepareDownload([1, 2], 76)).status, 404);
+    assert.equal((await prepareDownload([3], 78)).status, 404);
+    const download = await prepareDownload([1], 76);
+    assert.equal(download.status, 200);
+    assert.equal((await call('/share/' + code + '/download?ticket=' + download.body.ticket, { user: null })).status, 200);
+    assert.deepEqual(f.downloadedKeys, ['uploads/units/1/one.jpg']);
     f.db.exec("INSERT INTO photos(id,organization_id,unit_id,project_id,type,title,thumb_url) VALUES(4,2,1,76,'normal','New','new-thumb.jpg')");
     assert.equal((await call('/share/'+code+'?projectId=76')).body.photos.length,1,'new media is not silently public in approval mode');
     assert.equal((await call('/share/'+code+'/pending',{role:'manager'})).body.photos.length,1);
