@@ -40,7 +40,7 @@ export function getUploadPhaseLabel(phase, status) {
   if (phase === 'uploading') return '上传中';
   if (phase === 'video-processing') return '处理视频';
   if (phase === 'processing') return '服务器处理中';
-  if (phase === 'completing') return '写入记录';
+  if (phase === 'completing') return '等待服务器确认';
   if (phase === 'fallback') return '切换上传通道';
   return '等待';
 }
@@ -101,6 +101,7 @@ function aggregateProgress(progress) {
     percent,
     activeFileName: activeItem ? activeItem.name : '',
     activePhase: activeItem ? activeItem.phase : '',
+    activeUpdatedAt: activeItem?.updatedAt,
     remainingBytes: Math.max(0, totalBytes - loadedBytes),
     remainingSeconds: estimateRemainingSeconds({
       loaded: loadedBytes,

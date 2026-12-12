@@ -23,6 +23,13 @@ export function UploadReviewNotice({ files, projectId }) {
 
 export default function UploadProgressSummary({ progress }) {
   const [detailsOpen, setDetailsOpen] = React.useState(false);
+  const [now, setNow] = React.useState(Date.now);
+  const waitingSince = progress?.activePhase === 'completing' ? progress.activeUpdatedAt : null;
+  React.useEffect(() => {
+    if (!waitingSince) return undefined;
+    const timer = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(timer);
+  }, [waitingSince]);
   React.useEffect(() => {
     if (progress?.failedFiles) setDetailsOpen(true);
   }, [progress?.failedFiles]);
@@ -40,7 +47,10 @@ export default function UploadProgressSummary({ progress }) {
   const activeLabel = progress.activeFileName
     ? `${getUploadPhaseLabel(progress.activePhase)} · ${progress.activeFileName}`
     : (progress.failedFiles ? `${progress.failedFiles} 个文件上传失败` : `${finished} / ${total} 个文件已完成`);
-  const remaining = !transferringDone && progress.remainingSeconds != null
+  const waitingSeconds = waitingSince ? Math.floor((now - waitingSince) / 1000) : 0;
+  const timing = waitingSince
+    ? waitingSeconds > 0 ? `已等待 ${formatUploadRemainingTime(waitingSeconds)}` : ''
+    : !transferringDone && progress.activePhase === 'uploading' && progress.remainingSeconds != null
     ? `约剩 ${formatUploadRemainingTime(progress.remainingSeconds)}`
     : '';
 
@@ -59,7 +69,7 @@ export default function UploadProgressSummary({ progress }) {
       <ProgressTrack className="upload-summary-track" label="文件传输进度" value={percent} />
       <div className="upload-summary-activity">
         <span title={activeLabel}>{activeLabel}</span>
-        {remaining ? <span>{remaining}</span> : null}
+        {timing ? <span>{timing}</span> : null}
       </div>
       {total > 1 || progress.failedFiles ? (
         <details className="upload-summary-details" open={detailsOpen} onToggle={(event) => setDetailsOpen(event.currentTarget.open)}>

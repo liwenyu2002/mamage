@@ -73,7 +73,7 @@ test('ordinary upload distinguishes a refused file, a lost receipt and a confirm
         return {status:200, responseText:outcome === 'confirmed' ? '{"id":31}' : outcome === 'invalid json' ? 'unexpected html' : '{}'};
       },
     };
-    loadPhotoService(Object.assign(ctx, receiptHelpers), ['uploadViaApi']);
+    loadPhotoService(Object.assign(ctx, receiptHelpers), ['PHOTO_UPLOAD_CONFIRMATION_TIMEOUT_MS', 'uploadViaApi']);
     const result = ctx.uploadViaApi({}, {file:{size:6}});
     if (outcome === 'confirmed') assert.equal((await result).id,31);
     else if (outcome === 'refused') await assert.rejects(result, error => error.status === 422 && !error.uploadCompletionUnknown);

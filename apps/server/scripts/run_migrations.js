@@ -31,9 +31,14 @@ function splitStatements(sqlText) {
     .map((line) => line.replace(/^\s*--.*$/, '').replace(/^\s*#.*$/, ''))
     .join('\n');
 
-  // Split by statement terminator.
-  return s
-    .split(/;\s*(?:\r?\n|$)/)
+  // Compound MySQL statements use an explicit DELIMITER, as in the mysql CLI.
+  const sections = s.split(/^[ \t]*DELIMITER[ \t]+(\S+)[ \t]*$/gim);
+  const statements = sections[0].split(/;\s*(?:\r?\n|$)/);
+  for (let i = 1; i < sections.length; i += 2) {
+    const delimiter = sections[i];
+    statements.push(...sections[i + 1].split(delimiter === ';' ? /;\s*(?:\r?\n|$)/ : delimiter));
+  }
+  return statements
     .map((x) => x.trim())
     .filter(Boolean);
 }

@@ -222,7 +222,19 @@ async function main() {
         if (mobile) await noDropPresentation(modal);
         await page.screenshot({ path: path.join(output, `create-staged-${label}.png`) });
         const retryCreated = width === 390 && !dark;
-        if (retryCreated) rejectNextFile = 'fixture.mp4';
+        if (retryCreated) {
+          rejectNextFile = 'fixture.mp4';
+          await page.evaluate(() => {
+            // A routed request does not stream its body to the fixture server.
+            const send = XMLHttpRequest.prototype.send;
+            XMLHttpRequest.prototype.send = function (body) {
+              send.call(this, body);
+              if (body instanceof FormData && body.get('file')?.name === 'fixture.png') {
+                this.upload.dispatchEvent(new ProgressEvent('load'));
+              }
+            };
+          });
+        }
         lostReceipt = width === 320 && !dark;
         uploadGate = new Promise(resolve => { releaseUploads = resolve; });
         await modal.getByRole('button', { name: '创建', exact: true }).click();
@@ -244,6 +256,12 @@ async function main() {
         }
         for (let i = 0; i < 150 && !uploads.length; i++) await page.waitForTimeout(50);
         assert.ok(uploads.length > 0); assert.ok(await (incompleteSections ? page.getByRole('dialog', {name:'相册已创建'}).getByRole('button', {name:/重试/}) : modal.getByRole('button', { name: /创建/ }).last()).isDisabled());
+        if (retryCreated) {
+          const progress = modal.getByRole('region', {name:'上传进度'});
+          await progress.getByText(/等待服务器确认 · fixture.png/).waitFor();
+          await progress.getByText(/已等待 \d+秒/).waitFor();
+          assert.equal(await progress.getByText(/^约剩/).count(), 0);
+        }
         releaseUploads(); uploadGate = null; releaseUploads = null;
         if (retryCreated) {
           const recovery = page.getByRole('dialog', {name:'相册已创建'});
@@ -276,7 +294,7 @@ async function main() {
           const before = uploads.length;
           await page.goto(`${base}/?projectId=9001`);
           const dock = page.getByRole('navigation', { name: '相册底部操作', exact: true }); await dock.waitFor();
-          if (mobile) assert.doesNotMatch(await dock.locator('.detail-bottom-upload').getAttribute('title'), /拖|松/);
+          if (mobile) assert.doesNotMatch(await dock.getByRole('button', { name: '上传照片或视频', exact: true }).getAttribute('title') || '', /拖|松/);
           await addDragFile(); await page.locator('body').dispatchEvent('dragenter', { dataTransfer: drag });
           assert.equal(await page.locator('.detail-file-drop-overlay').count(), mobile ? 0 : 1);
           await page.locator('body').dispatchEvent('dragleave', { dataTransfer: drag });

@@ -40,8 +40,9 @@ export function stagedFilesBySection(rows, useSections) {
 
 export async function uploadFileGroups(groups, { projectId, onProgress }) {
   const results = [];
+  const batchRoute = {};
   for (const [sectionId, files] of groups) {
-    const batch = await uploadPhotoFiles(files, {projectId, timelineSectionId:sectionId || undefined, onProgress});
+    const batch = await uploadPhotoFiles(files, {projectId, timelineSectionId:sectionId || undefined, onProgress, batchRoute});
     results.push(...batch);
   }
   return results;

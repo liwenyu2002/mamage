@@ -51,5 +51,41 @@ function harness({ failAllCompletions = false, failThumbnail = false } = {}) {
   partial.finishOriginal();
   await assert.rejects(upload, /thumbnail upload failed/);
   assert.equal(partial.calls.filter(call => call.route.endsWith('/abort')).length, 1);
-  console.log('PASS: photo completion retry, ambiguous-response protection and partial-upload cleanup');
+
+  const batch = harness();
+  let proxyWrites = 0;
+  Object.assign(batch.context, {
+    DEFAULT_UPLOAD_CONCURRENCY: 1,
+    mapConcurrent: require('../../server/lib/editor_shared/mapConcurrent.mjs').mapConcurrent,
+    normalizeUploadPayload: payload => ({file:payload.file, fields:payload, formData:payload}),
+    getUploadFileLimitError: () => null, getUnsupportedReason: () => null,
+    getUploadApiBase: async () => '', isVideoFile: () => false, canTryDirectUpload: () => true,
+    readErrorBody: () => null,
+    putSignedObject: async () => { throw Object.assign(new Error('Network error during upload'), { status: 0 }); },
+    uploadViaApi: async () => ({ id: ++proxyWrites }),
+  });
+  loadPhotoService(batch.context, ['isDirectUploadUnavailable', 'uploadPhotos', 'uploadPhotoFiles']);
+  const files = [file, {...file, name: 'next.jpg'}];
+  assert.equal((await batch.context.uploadPhotoFiles(files, { projectId: 1 })).filter(item => item.status === 'fulfilled').length, 2);
+  assert.equal(batch.calls.filter(call => call.route.endsWith('/init')).length, 1, 'one unreachable direct upload switches the rest of this batch to the server');
+  await batch.context.uploadPhotoFiles([file], { projectId: 1 });
+  assert.equal(batch.calls.filter(call => call.route.endsWith('/init')).length, 2, 'a new batch can try direct upload again');
+
+  let deadline;
+  const proxy = {
+    Promise, emitUploadProgress() {},
+    setTimeout: callback => { deadline = callback; return 1; }, clearTimeout() {},
+    XMLHttpRequest: class {
+      upload = {};
+      open() {}
+      send() { this.upload.onload(); }
+      abort() { this.onabort?.(); }
+    },
+  };
+  loadPhotoService(proxy, ['requestWithUploadProgress']);
+  const waiting = proxy.requestWithUploadProgress({url:'/api/upload/photo', confirmationTimeoutMs:120000});
+  assert.equal(typeof deadline, 'function', 'start the confirmation timeout after the request body is sent');
+  deadline();
+  await assert.rejects(waiting, /上传确认超时/);
+  console.log('PASS: upload receipt recovery, batch fallback and confirmation timeout');
 })().catch(error => { console.error(error); process.exitCode = 1; });

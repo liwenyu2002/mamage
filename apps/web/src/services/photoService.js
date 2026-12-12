@@ -16,6 +16,7 @@ const DEFAULT_UPLOAD_CONCURRENCY = Math.max(1, Number(
 ));
 const FRONTEND_MAX_VIDEO_UPLOAD_BYTES = MAX_VIDEO_UPLOAD_BYTES;
 const FRONTEND_MAX_VIDEO_UPLOAD_TEXT = MAX_VIDEO_UPLOAD_TEXT;
+const PHOTO_UPLOAD_CONFIRMATION_TIMEOUT_MS = 120000;
 const DEFAULT_LAN_UPLOAD_API_BASES = [];
 const UPLOAD_PROBE_TIMEOUT_MS = Math.max(250, Number(
   typeof window !== 'undefined' && window.__MAMAGE_UPLOAD_PROBE_TIMEOUT_MS__ || 800
@@ -241,7 +242,8 @@ function readHeader(headersText, name) {
   return '';
 }
 
-async function requestWithUploadProgress({ url, method = 'POST', headers = {}, body, withCredentials = false, onProgress, onUploadComplete }) {
+async function requestWithUploadProgress({ url, method = 'POST', headers = {}, body, withCredentials = false,
+  onProgress, onUploadComplete, confirmationTimeoutMs = 0 }) {
   if (typeof XMLHttpRequest === 'undefined') {
     const resp = await fetch(url, {
       method,
@@ -261,6 +263,7 @@ async function requestWithUploadProgress({ url, method = 'POST', headers = {}, b
 
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest();
+    let confirmationTimer;
     xhr.open(method, url, true);
     xhr.withCredentials = !!withCredentials;
     Object.entries(headers || {}).forEach(([key, value]) => {
@@ -273,9 +276,16 @@ async function requestWithUploadProgress({ url, method = 'POST', headers = {}, b
       });
     };
     xhr.upload.onload = () => {
+      if (confirmationTimeoutMs > 0) {
+        confirmationTimer = setTimeout(() => {
+          reject(new Error('上传确认超时'));
+          xhr.abort();
+        }, confirmationTimeoutMs);
+      }
       if (typeof onUploadComplete === 'function') onUploadComplete();
     };
     xhr.onload = () => {
+      clearTimeout(confirmationTimer);
       resolve({
         status: xhr.status,
         statusText: xhr.statusText,
@@ -284,16 +294,22 @@ async function requestWithUploadProgress({ url, method = 'POST', headers = {}, b
       });
     };
     xhr.onerror = () => {
+      clearTimeout(confirmationTimer);
       const err = new Error('Network error during upload');
       err.status = xhr.status || 0;
       err.body = xhr.responseText || '';
       reject(err);
     };
     xhr.ontimeout = () => {
+      clearTimeout(confirmationTimer);
       const err = new Error('Upload timed out');
       err.status = xhr.status || 0;
       err.body = xhr.responseText || '';
       reject(err);
+    };
+    xhr.onabort = () => {
+      clearTimeout(confirmationTimer);
+      reject(new Error('上传请求已取消'));
     };
     xhr.send(body);
   });
@@ -841,7 +857,12 @@ async function uploadViaDirectCos(file, fields, { onProgress, uploadApiBase = ''
     })]
     );
     const failedUpload = uploads.find((result) => result.status === 'rejected');
-    if (failedUpload) throw failedUpload.reason;
+    if (failedUpload) {
+      const error = failedUpload.reason;
+      // A signed storage request may be blocked by the browser. This is before registration.
+      if (error.status === 0 || error.name === 'TypeError') error.directPhotoTransportFailed = true;
+      throw error;
+    }
 
     const total = (totalByPart.original || 0) + (totalByPart.thumb || 0);
     emitUploadProgress(onProgress, {
@@ -891,6 +912,7 @@ async function uploadViaApi(formData, { onProgress, file, uploadApiBase = '' } =
         else report('uploading', event.loaded);
       },
       onUploadComplete:finishTransfer,
+      confirmationTimeoutMs: path.endsWith('/photo') ? PHOTO_UPLOAD_CONFIRMATION_TIMEOUT_MS : 0,
     });
     if (response.status < 200 || response.status >= 300) {
       const error = new Error(`上传请求失败（${response.status}）`);
@@ -1156,7 +1178,7 @@ function isDirectUploadUnavailable(err) {
 
 // 上传图片，参数为 FormData 或者一个包含 { file, projectId, title, type, tags } 的对象
 // 如果 tags 为数组，会自动转为 JSON 字符串
-async function uploadPhotos(formDataOrObj, { onProgress } = {}) {
+async function uploadPhotos(formDataOrObj, { onProgress, batchRoute } = {}) {
   const { file, fields, formData } = normalizeUploadPayload(formDataOrObj);
   if (!file || typeof file.size !== 'number') {
     const message = '请选择要上传的照片或视频';
@@ -1166,7 +1188,7 @@ async function uploadPhotos(formDataOrObj, { onProgress } = {}) {
   if (limitError) throw limitError;
   const uploadApiBase = await getUploadApiBase();
   const video = isVideoFile(file);
-  if (video || canTryDirectUpload(file)) {
+  if (video || (!batchRoute?.photoProxy && canTryDirectUpload(file))) {
     const direct = video ? uploadViaDirectVideo : uploadViaDirectCos;
     try {
       return await direct(file, fields, {onProgress, uploadApiBase});
@@ -1180,13 +1202,14 @@ async function uploadPhotos(formDataOrObj, { onProgress } = {}) {
         }
         throw error;
       }
+      if (!video && batchRoute && error.directPhotoTransportFailed) batchRoute.photoProxy = true;
       emitUploadProgress(onProgress, {file, phase:'fallback', loaded:0, total:file.size});
     }
   }
   return uploadViaApi(formData, {onProgress, file, uploadApiBase});
 }
 
-async function uploadPhotoFiles(files, { projectId, timelineSectionId, title, type, tags, concurrency = DEFAULT_UPLOAD_CONCURRENCY, onProgress } = {}) {
+async function uploadPhotoFiles(files, { projectId, timelineSectionId, title, type, tags, concurrency = DEFAULT_UPLOAD_CONCURRENCY, onProgress, batchRoute = {} } = {}) {
   return mapConcurrent(files, Number(concurrency) || DEFAULT_UPLOAD_CONCURRENCY, async (file, index) => {
     const report = (event) => emitUploadProgress(onProgress, {
       ...(event || {}),
@@ -1208,7 +1231,7 @@ async function uploadPhotoFiles(files, { projectId, timelineSectionId, title, ty
         loaded: 0,
         total: file && file.size ? file.size : 0
       });
-      const response = await uploadPhotos({ file, projectId, timelineSectionId, title, type, tags }, { onProgress: report });
+      const response = await uploadPhotos({ file, projectId, timelineSectionId, title, type, tags }, { onProgress: report, batchRoute });
       report({
         phase: 'done',
         status: 'fulfilled'

@@ -561,8 +561,28 @@ async function main() {
     const [upgraded] = await connection.query('SELECT photo_id AS id, revoke_reason AS reason FROM college_window_photos WHERE photo_id >= 90 ORDER BY photo_id');
     assert.deepEqual(upgraded.map(row => [row.id, row.reason]), [[90, null], [91, 'source_ineligible'], [92, 'source_ineligible']]);
     await connection.query('DELETE FROM photos WHERE id IN (90,91,92)');
+    const lockMigration = fs.readFileSync(path.join(__dirname, 'migrations/20261212_001_college_window_project_trigger_lock.sql'), 'utf8');
+    for (let attempt = 0; attempt < 2; attempt++) {
+      for (const stmt of splitStatements(lockMigration)) await connection.query(stmt);
+    }
     db = mysql.createPool({ socketPath, user: 'root', database: 'mamage_college_window_test', connectionLimit: 4 });
     await verify(db, legacyBytes);
+    await db.query('ALTER TABLE projects ADD COLUMN photo_ids JSON NULL');
+    await db.query("INSERT INTO projects (id, organization_id, unit_id, name) VALUES (80,2,1,'Uploading album')");
+    await db.query("INSERT INTO photos (id, organization_id, unit_id, project_id, type) VALUES (2000,2,1,80,'normal')");
+    await db.query('ANALYZE TABLE photos, college_window_photos');
+    const photoWorker = await db.getConnection();
+    const albumUpdate = await db.getConnection();
+    try {
+      await photoWorker.beginTransaction();
+      await photoWorker.query('SELECT id FROM photos WHERE id = 2000 FOR UPDATE');
+      await albumUpdate.query('SET SESSION innodb_lock_wait_timeout = 1');
+      await albumUpdate.query('UPDATE projects SET photo_ids = JSON_ARRAY(2000) WHERE id = 80');
+    } finally {
+      await photoWorker.rollback();
+      photoWorker.release();
+      albumUpdate.destroy();
+    }
     console.log('College Window: original links without storage I/O, legacy renditions, exclusions, cancellation and revocation passed on isolated MySQL.');
   } finally {
     await db?.end();
