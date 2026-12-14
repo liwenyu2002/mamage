@@ -387,6 +387,7 @@ async function main() {
       const input = page.locator('.mamage-nav-search-input');
       await input.fill('拿话筒'); await input.press('Enter');
       await page.locator('.app-photo-search-card').first().waitFor();
+      assert.equal(new URL(page.url()).searchParams.has('folder'), false, 'Home searches default to global scope');
       await page.locator('.app-photo-search-card').first().getByText('Campus Album', { exact: true }).click();
       await page.locator('[data-photo-id="101"].is-photo-focused').waitFor();
       await page.goBack();
@@ -400,6 +401,7 @@ async function main() {
       assert.equal(await input.inputValue(), '');
       await input.fill('拿话筒'); await input.press('Enter');
       await page.locator('.app-photo-search-card').first().waitFor();
+      assert.equal(new URL(page.url()).searchParams.has('folder'), false, 'Home searches default to global scope');
     },
     async searchPresentation(page) {
       const photosSearch = '**/api/photos/search?**';

@@ -120,6 +120,7 @@ video.sv-media {
 }
 
 .share-page-inner {
+  box-sizing: border-box;
   width: min(100%, 1640px);
   margin: 0 auto;
   padding: 14px 22px 64px;
@@ -132,6 +133,8 @@ video.sv-media {
 }
 
 .share-nav-content {
+  box-sizing: border-box;
+  width: 100%;
   display: grid;
   grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
   align-items: center;

@@ -106,6 +106,13 @@ async function main() {
       ...(webBase ? ['--build-arg', 'NGINX_IMAGE=' + webBase] : []), '--label', 'org.opencontainers.image.revision=' + sha,
       '-f', 'deploy/docker/Dockerfile.web.release', '-t', 'mamage-web:' + tag, '.']);
     logRun('web-check', 'sudo', ['docker', 'run', '--rm', '--network=none', '--read-only', '--tmpfs', '/tmp', '--add-host', 'mamage-api:127.0.0.1', 'mamage-web:' + tag, 'nginx', '-t']);
+    // Compare the complete served tree, including extra files inherited from a base.
+    const listFiles = ['find', '.', '-type', 'f', '-exec', 'sha256sum', '{}', '+'];
+    const manifest = output => output.trim().split('\n').sort().join('\n');
+    const artifactFiles = manifest(run(listFiles[0], listFiles.slice(1), {cwd:path.join(root,'release-web')}));
+    const imageFiles = manifest(run('sudo', ['docker', 'run', '--rm', '--network=none', '--read-only',
+      '-w', '/usr/share/nginx/html', '--entrypoint', listFiles[0], 'mamage-web:' + tag, ...listFiles.slice(1)]));
+    assert.equal(imageFiles, artifactFiles, 'Web image file list or content differs from CI');
     const images = {};
     for (const component of ['api', 'web']) {
       console.log('Importing verified ' + component + ' image');

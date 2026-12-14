@@ -18,7 +18,9 @@ export default function HeaderSearch({ groupRef, inputRef, submitRef, keyword, o
   const placeholder = mobile && !active ? '搜索' : selected === 'local' ? `在${localLabel}内搜索` : `试试：${suggestion}`;
 
   React.useEffect(() => setOpen(false), [location]);
-  React.useEffect(() => setPreferredScope(defaultScope), [localScopeKey, defaultScope]);
+  // A lazy workspace can attach while the user is typing. Apply its default
+  // before the next key event can submit with a stale local scope.
+  React.useLayoutEffect(() => setPreferredScope(defaultScope), [localScopeKey, defaultScope]);
   React.useEffect(() => { if (mobile && !active) setOpen(false); }, [mobile, active]);
 
   function activate() {

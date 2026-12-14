@@ -593,7 +593,16 @@ const artifacts = process.env.MAMAGE_FOLDER_SHARE_QA_DIR;
         const viewer = page.getByRole('dialog', {name: '照片查看器'});
         await viewer.getByText('1 / 1 · 找我结果').waitFor();
         await viewer.getByRole('button', {name: '关闭', exact: true}).click();
-        assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1),'No mobile overflow');
+        await viewer.waitFor({state:'detached'});
+        const layout = await page.evaluate(async () => {
+          await document.fonts.ready;
+          const width = document.documentElement.scrollWidth;
+          const outside = [...document.querySelectorAll('body *')].filter(node =>
+            node.getBoundingClientRect().right > innerWidth + 1).slice(0, 10)
+            .map(node => [node.tagName, node.getAttribute('class')?.slice(0, 50), node.getBoundingClientRect().right]);
+          return { width, viewport: innerWidth, outside };
+        });
+        assert.ok(layout.width <= layout.viewport + 1, 'No mobile overflow: ' + JSON.stringify(layout));
         assert.deepEqual(errors,[]);assert.deepEqual(unexpected,[]);
         cases.push({style,width,parentCardSharing:true,folderModes:4,sharedStatus:true,unsharedHidden:true,liveFolderBrowse:true,publicFolderBrowse:true,captionClosesFan:style==='glass',cardStatus:true,pinnedCardStatus:true,batchRefresh:true,noStatusPersistence:true,nativeFolderPlacements:true});
       }catch(error){

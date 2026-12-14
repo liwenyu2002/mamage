@@ -53,3 +53,12 @@ test('publish requires a successful main push for the exact revision and both mi
   assert.throws(()=>checkTips(sha,[sha]),/mirror/);
   assert.doesNotThrow(()=>checkTips(sha,[sha,sha]));
 });
+
+test('release images only serve candidate sources and verify every static file before import', () => {
+  const web = fs.readFileSync(path.resolve(__dirname,'../deploy/docker/Dockerfile.web.release'),'utf8');
+  const api = fs.readFileSync(path.resolve(__dirname,'../deploy/docker/Dockerfile.api.refresh'),'utf8');
+  const script = fs.readFileSync(require.resolve('./deploy-kubernetes-remote.cjs'),'utf8');
+  assert.match(web, /RUN rm -rf \/usr\/share\/nginx\/html\b[^]*USER 101[^]*COPY release-web\//);
+  assert.match(api, /find \/app -mindepth 1 -maxdepth 1 ! -name node_modules [^]*COPY --chown=node:node apps\/server\//);
+  assert.match(script, /assert\.equal\(imageFiles, artifactFiles[^]*'ctr', 'images'/);
+});

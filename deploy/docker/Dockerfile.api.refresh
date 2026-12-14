@@ -6,7 +6,8 @@ WORKDIR /app
 COPY apps/server/package-lock.json /tmp/next-package-lock.json
 RUN chmod 1777 /tmp \
     && node -e 'if(require("/tmp/next-package-lock.json").packages["node_modules/sharp"].version!==require("./node_modules/sharp/package.json").version)throw Error("Rebuild native compatibility for changed Sharp")' \
-    && rm -rf /tmp/next-package-lock.json /app/lib /app/routes /app/scripts /app/ai_function /app/config
+    && rm /tmp/next-package-lock.json \
+    && find /app -mindepth 1 -maxdepth 1 ! -name node_modules -exec rm -rf -- {} +
 COPY --chown=node:node apps/server/package.json apps/server/package-lock.json /app/
 RUN npm install --omit=dev --ignore-scripts --no-audit --no-fund \
     && chown -R node:node /app \
