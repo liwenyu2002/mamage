@@ -240,6 +240,7 @@ async function main() {
       assert.ok(await firstCheck.isChecked());
       assert.equal(await root.locator('.desktop-album.is-selected .project-card').first().evaluate(card => getComputedStyle(card).outlineOffset), '-1px');
       await clear.press('Enter');
+      await selection.getByRole('button', { name: '全选', exact: true }).waitFor();
       assert.equal(await firstCheck.isChecked(), false);
       assert.deepEqual(shareRequests, [], 'The workspace home does not fetch outgoing share history');
       assert.deepEqual(imports, [Array.from({length:24},(_,i)=>i+2).join(',')]);
@@ -2037,12 +2038,22 @@ async function main() {
       await page.keyboard.press('Escape');
       await page.getByRole('button', { name: '分享', exact: true }).waitFor();
       await fan.evaluate(node => Promise.all(node.getAnimations({ subtree: true }).map(animation => animation.finished.catch(() => {}))));
+      // Observe the closing state in the browser. It only lasts 160 ms.
+      await fan.evaluate(node => {
+        const observer = new MutationObserver(() => {
+          if (node.isConnected && node.inert && node.dataset.open === 'false') {
+            window.fanClosedInert = true;
+            observer.disconnect();
+          }
+        });
+        observer.observe(node, { attributes: true });
+      });
       await page.keyboard.press('Escape');
+      await fan.waitFor({ state: 'detached' });
       assert.equal(await trigger.getAttribute('aria-expanded'), 'false');
       assert.equal(await trigger.evaluate(button => button === document.activeElement), true);
       assert.equal(await page.getByRole('button', { name: '1天', exact: true }).count(), 0);
-      assert.equal(await fan.getAttribute('inert'), '');
-      await fan.waitFor({ state: 'detached' });
+      assert.equal(await page.evaluate(() => window.fanClosedInert), true);
       await page.emulateMedia({ reducedMotion: 'reduce' });
       await trigger.click();
       assert.equal(await fan.evaluate(node => node.querySelector('.station-fan-slot').getAnimations().length), 0);
@@ -3418,7 +3429,13 @@ async function main() {
       assert.equal(await details.isVisible(), false);
       assert.equal(await dialog.getByRole('textbox').count(), 0, 'hidden fields are not in the tab order');
       const closed = await centeredPhone();
-      await dialog.screenshot({ caret: 'initial', path: path.join(screenshotDir, 'wechat-phone-preview-closed.png') });
+      const snapshot = async state => {
+        const clip = await dialog.boundingBox();
+        assert.ok(clip && clip.width && clip.height);
+        await page.screenshot({ clip, animations: 'disabled', caret: 'initial', timeout: 30000,
+          path: path.join(screenshotDir, 'wechat-phone-preview-' + state + '.png') });
+      };
+      await snapshot('closed');
       await dialog.getByRole('button', { name: '夜间', exact: true }).click();
       assert.equal(await screen.getAttribute('data-mode'), 'night');
       await screen.evaluate(node => { node.scrollTop = 160; });
@@ -3494,7 +3511,7 @@ async function main() {
       await page.getByText('已应用封面编辑', { exact: true }).waitFor({ state: 'hidden' });
       await screen.evaluate(node => { node.scrollTop = 0; });
       await details.evaluate(node => { node.scrollTop = 0; });
-      await dialog.screenshot({ caret: 'initial', path: path.join(screenshotDir, 'wechat-phone-preview-open.png') });
+      await snapshot('open');
 
       await page.setViewportSize({ width: 1024, height: 720 });
       await settle();
@@ -3502,7 +3519,7 @@ async function main() {
         const rect = panel.getBoundingClientRect();
         return rect.left >= 0 && rect.right <= innerWidth && rect.top >= 0 && rect.bottom <= innerHeight;
       }), true);
-      await dialog.screenshot({ caret: 'initial', path: path.join(screenshotDir, 'wechat-phone-preview-laptop.png') });
+      await snapshot('laptop');
       await screen.evaluate(node => { node.scrollTop = 160; });
       await toggle.click();
       await settle();

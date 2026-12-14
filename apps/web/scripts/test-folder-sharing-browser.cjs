@@ -220,6 +220,11 @@ const artifacts = process.env.MAMAGE_FOLDER_SHARE_QA_DIR;
           assert.equal((await changed).status(), 200);
         };
         await page.goto(base);
+        // Wait for both async folder sources and fonts. The SDK dismisses an
+        // open menu if the anchor scrolls during the initial layout.
+        await folderBadge().waitFor();
+        await folderButton(rootRegion, '收到的文件夹').waitFor();
+        await page.evaluate(() => document.fonts.ready.then(() => undefined));
         if (style === 'classic') await page.getByRole('button', { name: '管理我的置顶', exact: true }).click();
         else {
           await page.locator('#desktop-pins').getByRole('button', { name: /^更多置顶操作/ }).first().click();
@@ -227,10 +232,12 @@ const artifacts = process.env.MAMAGE_FOLDER_SHARE_QA_DIR;
         }
         const pinDialog = page.getByRole('dialog', {name:'我的置顶'});
         const pinnedNames = pinDialog.locator('.acp-pins-order strong');
+        await pinnedNames.nth(1).waitFor();
         assert.deepEqual(await pinnedNames.allTextContents(), ['测试共享文件夹','原相册']);
         const albumRow = pinDialog.locator('.acp-pins-order > div').filter({hasText:'原相册'});
         const moveEarlier = albumRow.getByTitle('向前移动');
         await saveDesktop(() => moveEarlier.press('Space'));
+        await pinnedNames.first().filter({hasText:'原相册'}).waitFor();
         assert.equal(await moveEarlier.evaluate(node => node === document.activeElement), true, 'At the sort boundary keyboard focus stays on the moved row');
         assert.deepEqual(await pinnedNames.allTextContents(), ['原相册','测试共享文件夹']);
         assert.deepEqual(preferences.pins, ['album:76','shared-folder:999','group:root']);
