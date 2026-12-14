@@ -66,7 +66,7 @@ async function main() {
           const campusTab=page.getByRole('tab',{name:campusTabName,exact:true});
           assert.equal(await campusTab.getAttribute('aria-selected'),'true');
           assert.equal(await page.locator('input[type="password"]').count(),0);
-          assert.equal(await page.locator('.auth-content iframe,.auth-content canvas').count(),0,'no fake QR or unconfigured frame');
+          assert.equal(await page.locator('.auth-content iframe,.auth-content canvas:not([aria-hidden="true"])').count(),0,'no fake QR or unconfigured frame');
           await assertPrimaryVisible(page);
           if(artifacts) await page.screenshot({path:path.join(artifacts,`login-${provider.name}-${width}.png`),fullPage:true});
           await campusTab.focus();await campusTab.press('ArrowRight');

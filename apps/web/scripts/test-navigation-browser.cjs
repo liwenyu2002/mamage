@@ -658,6 +658,7 @@ async function main() {
     },
     async folderSearch(page) {
       await page.goto(base + '/?folder=events');
+      await page.getByRole('heading', { name: /Events Folder/, level: 1 }).waitFor();
       const input = page.locator('.mamage-nav-search-input');
       await input.fill('speaker'); await input.press('Enter');
       const videoResult = page.getByRole('button', { name: '打开视频 Photo 2', exact: true });

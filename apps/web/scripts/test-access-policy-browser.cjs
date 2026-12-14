@@ -96,7 +96,8 @@ async function main() {
         }
         await page.locator('.mamage-user-chip').click();
         await page.getByRole('button', { name: identity === 'manager' ? '成员管理' : '工作空间管理', exact: true }).click();
-        const dialog = page.getByRole('dialog'); await dialog.waitFor();
+        const dialog = page.getByRole('dialog').filter({ has: page.getByRole('tablist', { name: '工作空间', exact: true }) });
+        await dialog.waitFor();
         assert.equal(await dialog.getByRole('tab', { name: '成员', exact: true }).count(), access.access.canManageMembers ? 1 : 0);
         if (access.access.canManageMembers) {
           if (identity !== 'manager') await dialog.getByRole('tab', { name: '成员', exact: true }).click();
