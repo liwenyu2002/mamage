@@ -35,7 +35,7 @@ import ScopedPhotoSearch from './ScopedPhotoSearch';
 import AlbumSharingStatus from './AlbumSharingStatus';
 import SharedFolderView from './SharedFolderView';
 import { receivedFolderSharing, shareStatusLabel } from './utils/sharingStatus';
-import { folderById, childFolders, folderPath, folderBranchHeight, folderMoveIssue, groupsWithAlbumIds, directFolderAlbums, groupAlbums as treeAlbums, MAX_FOLDER_DEPTH, FOLDER_DEPTH_LIMIT_MESSAGE, ROOT_DROP_ID } from './folders/folderTree';
+import { workspaceShares, folderById, childFolders, folderPath, folderBranchHeight, folderMoveIssue, groupsWithAlbumIds, directFolderAlbums, groupAlbums as treeAlbums, MAX_FOLDER_DEPTH, FOLDER_DEPTH_LIMIT_MESSAGE, ROOT_DROP_ID } from './folders/folderTree';
 import './AlbumDesktop.css';
 import './folders/folders.css';
 
@@ -96,6 +96,11 @@ function aggregateSentAlbums(shares) {
   });
 }
 
+function shareSource(item) {
+  const origin = item.originLabel || item.sourceUnitName;
+  return [origin && '来自 ' + origin, item.sharedByName].filter(Boolean).join(' · ');
+}
+
 function sharedFolderSummary(folder) {
   const covers = [...(Array.isArray(folder.coverUrls) ? folder.coverUrls : []), ...(Array.isArray(folder.covers) ? folder.covers : [])]
     .filter(cover => typeof cover === 'string' && cover).map(resolveAssetUrl).filter(Boolean);
@@ -113,7 +118,6 @@ const COLORS = [{ color: '#93464e', tint: '#f0e2e3', name: '玫瑰红' }, { colo
 const DEFAULT_COLLECTION_COLOR = '#ffffff';
 const COLLECTION_COLORS = [{ color: DEFAULT_COLLECTION_COLOR, name: '白色' }, ...COLORS.map(({ tint, name }) => ({ color: tint, name }))];
 const DESKTOP_VIEWS = new Set(['shared', 'unfiled']);
-const SHARED_FOLDER_ROOT = 'placement:root';
 function albumSearch(query) {
   const now = new Date().getFullYear();
   const year = /去年/.test(query) ? String(now - 1) : /今年/.test(query) ? String(now) : null;
@@ -154,20 +158,14 @@ function removeDesktopFolders(groups, ids) {
   });
 }
 
-function AlbumCard({ album, groups, onOpen, onAddSharedAlbum, onMove, onShare, onDelete, pinned, onPin, dragProps, importStatus, selecting, selected, onToggle, previewScope, extraMeta, placement }) {
+function AlbumCard({ album, groups, onOpen, shareMeta, onPlace, placed, onMove, onShare, onDelete, pinned, onPin, dragProps, importStatus, selecting, selected, onToggle, previewScope }) {
   const group = groups.find((g) => album.groups.includes(g.id));
   const [menuOpen, setMenuOpen] = React.useState(false);
   return <div className={`desktop-album${selecting ? ' is-selecting' : ''}${selected ? ' is-selected' : ''}`} {...dragProps}>
     <ProjectCard {...album} title={album.name} coverSrc={album.image} cover={album.image} images={album.images || []}
     thumbnails={album.thumbnails || []} subtitle={group?.name || ''} pinned={pinned} importStatus={importStatus} previewScope={previewScope} selectionMode={selecting}
-    onClick={() => selecting ? onToggle(album.id) : onOpen(album)}
+    shareMeta={shareMeta} onClick={() => selecting ? onToggle(album.id) : onOpen(album)}
     onPreviewOpen={(photo) => selecting ? onToggle(album.id) : onOpen(album, photo)} />
-    {extraMeta ? <div className="acp-share-meta">{extraMeta}</div> : null}
-    {placement && <button type="button" className="acp-shared-album-placement"
-      aria-label={`${placement.saved ? '整理共享相册' : '添加到本组织文件夹'} ${album.name}`} onClick={() => onAddSharedAlbum(album)}>
-      {placement.saved ? <IconListView aria-hidden="true" /> : <IconPlus aria-hidden="true" />}
-      <span>{placement.saved ? '整理文件夹' : '添加到文件夹'}</span>
-    </button>}
     {selecting && <Checkbox className="collection-album-check" ariaLabel={`选择相册 ${album.name}`} size="lg"
       shape="circle" color="#435162" checked={selected} onChange={() => onToggle(album.id)} />}
     {!selecting && <CardActionMenu name={album.name} subject="相册" triggerClass="desktop-album-glass-trigger" open={menuOpen} setOpen={setMenuOpen}
@@ -175,7 +173,7 @@ function AlbumCard({ album, groups, onOpen, onAddSharedAlbum, onMove, onShare, o
         onPin && { Icon: IconStar, label: pinned ? '取消置顶' : '置顶相册', checked: Boolean(pinned), select: () => onPin('album:' + album.id) },
         onShare && !album.isShared && { Icon: IconShare, label: '共享相册', select: () => onShare(album) },
         onMove && { Icon: IconListView, label: '移动到…', select: () => onMove(album) },
-        onAddSharedAlbum && !placement?.saved && { Icon: IconPlus, label: '添加到文件夹', select: () => onAddSharedAlbum(album) },
+        onPlace && { Icon: placed ? IconListView : IconPlus, label: placed ? '更改位置…' : '添加到小组空间…', select: () => onPlace(album) },
         onDelete && { Icon: IconTrash, label: '删除相册', destructive: true, select: () => onDelete(album) },
       ]} />}
   </div>;
@@ -422,11 +420,15 @@ function DesktopContent({ initial, userId, workspaceName, organizationName, onOp
   const libraryGroups = home ? sortFolders(childFolders(null, groups)) : [];
   const receivedAlbums = (initial.sharedAlbums || []).filter((album) => !album.viaFolderOnly);
   const receivedFolders = initial.sharedFolders || [];
+  const { byParent: sharesByParent, placements, copies } = React.useMemo(
+    () => workspaceShares(initial.sharedFolders || [], groups, sharedFolderLocations),
+    [initial.sharedFolders, groups, sharedFolderLocations]);
+  const sharedFolderPlacement = id => placements.get(id);
   const pinnableAlbums = [...new Map([
   ...receivedAlbums.map((album) => ({ ...album, groups: [], isShared: true, image: resolveAssetUrl(album.image) })), ...enrichedAlbums].
   map((album) => [Number(album.id), album])).values()];
   const pinnedAlbums = pinnableAlbums.filter((album) => pins.includes(`album:${album.id}`));
-  const locatedSharedFolders = currentGroup && !selectingAlbums ? receivedFolders.filter((folder) => sharedFolderLocations[folder.id] === currentGroup.id) : [];
+  const locatedSharedFolders = currentGroup && !selectingAlbums ? sharesByParent.get(currentGroup.id) || [] : [];
   const pinnedGroups = groups.filter((group) => pins.includes(`group:${group.id}`));
   const rootPlacedAlbums = sortByEventTime(enrichedAlbums.filter(album => !album.groups.length), timeSort);
   const gridAlbums = home ? rootPlacedAlbums : currentGroup ? collectionAlbums : filtered;
@@ -436,7 +438,13 @@ function DesktopContent({ initial, userId, workspaceName, organizationName, onOp
     ? [...new Map([...pinnedAlbums, ...visibleGridAlbums].map(album => [album.id, album])).values()]
     : columnBrowsing ? currentGroup ? directFolderAlbums(currentGroup, enrichedAlbums) : pageAlbums : visibleGridAlbums;
   const visibleFolderItems = home ? [...new Map([...libraryGroups, ...pinnedGroups].map((group) => [group.id, group])).values()] : currentGroup ? childGroups : [];
-  React.useEffect(() => {setExpandedFolders((old) => [...new Set([...old, ...folderPath(currentGroup, groups).slice(0, -1).map((g) => g.id)])]);}, [currentGroup, groups]);
+  const showSharedChildren = Boolean(currentGroup && sharesByParent.has(currentGroup.id));
+  React.useEffect(() => {
+    if (!currentGroup) return;
+    const path = folderPath(currentGroup, groups);
+    const expanded = showSharedChildren ? path : path.slice(0, -1);
+    setExpandedFolders(old => [...new Set([...old, ...expanded.map(group => group.id)])]);
+  }, [currentGroup, groups, showSharedChildren]);
   const selectedAlbumSet = new Set(selectedAlbumIds);
   const selectedAlbums = visibleAlbumItems.filter((album) => selectedAlbumSet.has(album.id));
   const selectedFolderSet = new Set(selectedFolderIds);
@@ -530,14 +538,12 @@ function DesktopContent({ initial, userId, workspaceName, organizationName, onOp
   };
   const saveOrganization = async () => {
     if (!organizing || !canOrganize || organizingBusy || !saverRef.current.canRetry()) return;
-    const name = organizingNewFolder.trim();
+    const name = organizingRoot ? '' : organizingNewFolder.trim();
     const id = name ? `group-${Date.now()}-${Math.random().toString(36).slice(2, 8)}` : null;
     const targets = organizingRoot ? [] : [...new Set([...checked, ...(id ? [id] : [])])];
-    const name2 = organizingRoot ? '' : name;
-    const id2 = organizingRoot ? null : id;
     const existing = albums.find((album) => album.id === organizing.id);
     if (!existing && !targets.length && !organizingRoot) return;
-    const nextGroups = id2 ? [...groups, { ...COLORS[groups.length % COLORS.length], id: id2, name: name2, parentId: null, kind: 'manual',
+    const nextGroups = id ? [...groups, { ...COLORS[groups.length % COLORS.length], id, name, parentId: null, kind: 'manual',
       createdBy: Number(userId), canEdit: true, layout: 'mosaic', symbol: 'grid', projectIds: [] }] : groups;
     const placed = { ...(existing || organizing), image: organizing.image ? resolveAssetUrl(organizing.image) : null, groups: targets };
     const nextAlbums = [...albums.filter((album) => album.id !== placed.id),
@@ -547,18 +553,18 @@ function DesktopContent({ initial, userId, workspaceName, organizationName, onOp
       sharedRootAlbums.filter((id) => Number(id) !== Number(placed.id));
     const next = { ...snapshotRef.current, groups: groupsWithAlbumIds(nextGroups, nextAlbums) };
     next.preferences = { ...next.preferences, sharedRootAlbums: nextRootAlbums };
-    setSharedRootAlbums(nextRootAlbums);
-    setOrganizingBusy(true);setOrganizingError('');setGroups(nextGroups);setAlbums(nextAlbums);
-    setChecked(targets);setOrganizingNewFolder('');snapshotRef.current = next;
+    setOrganizingBusy(true);setOrganizingError('');
+    savingAlbumMoveRef.current = true;
     const saved = await saverRef.current.save(next);
+    savingAlbumMoveRef.current = false;
     if (!mountedRef.current) return;
     setOrganizingBusy(false);
-    if (saved) {setOrganizing(null);setNotice(organizingRoot ? '已放到小组空间第一级' : '已保存共享入口');} else
-    setOrganizingError('保存未完成，请重试；如文件夹已在其他页面更新，请关闭后重新加载。');
+    if (!saved) {setOrganizingError('位置保存失败，请重试或重新加载');return;}
+    setSharedRootAlbums(nextRootAlbums);setGroups(nextGroups);setAlbums(nextAlbums);
+    setOrganizing(null);
+    setNotice(organizingRoot ? '已放到小组空间顶层' : targets.length ? '已添加到文件夹' : '已从小组空间移除，仍可在共享中打开');
   };
   const savedSharedIds = albums.filter(album => album.isShared && (album.groups.length || sharedRootAlbums.includes(album.id))).map(album => album.id);
-  const rootPlacedFolders = receivedFolders.filter((folder) => !sharedFolderLocations[folder.id] && sharedRootFolders.includes(Number(folder.id)));
-  const sharedFolderPlacement = (id) => sharedFolderLocations[id] || (sharedRootFolders.includes(Number(id)) ? SHARED_FOLDER_ROOT : '');
   const placeSharedFolder = (folder) => {
     setPlacingFolder({ folder, targetId: sharedFolderPlacement(folder.id) });
     setPlacingError('');
@@ -566,30 +572,33 @@ function DesktopContent({ initial, userId, workspaceName, organizationName, onOp
   const saveSharedFolderLocation = async () => {
     if (!placingFolder || placingBusy || !saverRef.current.canRetry()) return;
     const { folder, targetId } = placingFolder;
-    const atRoot = targetId === SHARED_FOLDER_ROOT;
-    const intoFolder = Boolean(targetId) && !atRoot;
+    const atRoot = targetId === null;
+    const intoFolder = targetId != null;
     if (!receivedFolders.some((item) => item.id === folder.id) ||
     intoFolder && !groups.some((group) => group.kind !== 'smart' && group.id === targetId)) {
       setPlacingError('共享或目标文件夹已不可用');return;
     }
     if (sharedFolderPlacement(folder.id) === targetId) return;
     const locations = { ...sharedFolderLocations };
-    if (intoFolder) locations[folder.id] = targetId;else delete locations[folder.id];
+    if (atRoot) delete locations[folder.id];
+    else locations[folder.id] = targetId ?? null;
     const nextRootFolders = atRoot ? [...new Set([...sharedRootFolders, Number(folder.id)])] :
     sharedRootFolders.filter((id) => Number(id) !== Number(folder.id));
     const next = { ...snapshotRef.current, preferences: { ...snapshotRef.current.preferences, sharedFolderLocations: locations,
         sharedRootFolders: nextRootFolders } };
     setPlacingBusy(true);setPlacingError('');
-    setSharedFolderLocations(locations);setSharedRootFolders(nextRootFolders);snapshotRef.current = next;
+    savingAlbumMoveRef.current = true;
     const saved = await saverRef.current.save(next);
+    savingAlbumMoveRef.current = false;
     if (!mountedRef.current) return;
     setPlacingBusy(false);
     if (!saved) {
-      setSharedFolderLocations(sharedFolderLocations);setSharedRootFolders(sharedRootFolders);
       setPlacingError('位置保存失败，请重试或重新加载');return;
     }
+    setSharedFolderLocations(locations);setSharedRootFolders(nextRootFolders);
+    if (intoFolder) setExpandedFolders(old => [...new Set([...old, ...folderPath(folderById(targetId, groups), groups).map(group => group.id)])]);
     setPlacingFolder(null);
-    setNotice(atRoot ? '已放到小组空间顶层' : intoFolder ? '已放入文件夹' : '已移出工作台');
+    setNotice(atRoot ? '已放到小组空间顶层' : intoFolder ? '已放入文件夹' : '已从目录移除，仍可在共享中打开');
   };
   const draggedAlbum = albums.find((album) => album.id === draggedAlbumId);
   const draggedFolder = folderById(draggedFolderId, groups);
@@ -947,7 +956,7 @@ function DesktopContent({ initial, userId, workspaceName, organizationName, onOp
     selecting={selectingAlbums} selected={selectedAlbumSet.has(album.id)} onToggle={toggleAlbumSelection}
     onDelete={canDeleteAlbum(album) ? requestAlbumDelete : undefined}
     importStatus={liveImportStatuses[album.id]} previewScope={initial.scope} />)}{pageAlbums.length < gridAlbums.length && <div className="desktop-load-more"><Button onClick={() => setGridPage((page) => page + 1)}>加载更多</Button></div>}</div> : <p className="acp-empty">这里还没有相册</p>;
-  const collection = (group) => <CollectionCard key={group.id} group={folderById(group.id, displayGroups) || group} groups={displayGroups} albums={enrichedAlbums} onSelect={selectGroup} onOpen={setOpened}
+  const collection = (group) => <CollectionCard key={group.id} sharedChildCount={sharesByParent.get(group.id)?.length} group={folderById(group.id, displayGroups) || group} groups={displayGroups} albums={enrichedAlbums} onSelect={selectGroup} onOpen={setOpened}
   selecting={selectingAlbums} selected={selectedFolderSet.has(group.id)} onToggle={toggleFolderSelection}
   onShare={group.kind === 'smart' ? undefined : shareFolder}
   onMove={canEditFolder(group) ? (group) => setMovePicker({ sourceId: group.id }) : undefined}
@@ -958,14 +967,19 @@ function DesktopContent({ initial, userId, workspaceName, organizationName, onOp
   sortDragProps={selectingAlbums ? {} : getFolderDragProps(group)} dropActive={dropTargetId === group.id} isAlbumDragging={selectingAlbums || draggedAlbumId !== null || draggedFolderId !== null || Boolean(sortSource)}
   dropMessage={draggedFolder ? folderMoveIssue(draggedFolder.id, group.id, groups) || `松手移入「${group.name}」`
     : albumMembershipAfterMove(draggedAlbum, draggedAlbumSourceRef.current, group.id) ? `移到「${group.name}」` : '无法移到此文件夹'} />;
-  const sharedCollection = (folder) => {
-    const pinKey = `shared-folder:${folder.id}`;
-    return <CollectionCard key={pinKey} group={{ id: pinKey, name: folder.albumName, sharing: receivedFolderSharing(folder) }}
+  const sharedCollection = folder => {
+    const copy = copies.get(folder.id);
+    const pinKey = copy ? 'group:' + copy.id : 'shared-folder:' + folder.id;
+    const move = copy ? () => setMovePicker({ sourceId: copy.id }) : () => placeSharedFolder(folder);
+    return <CollectionCard key={'shared-folder:' + folder.id}
+    group={{ id: pinKey, name: folder.albumName, sharing: receivedFolderSharing(folder), shareMeta: sharedView ? shareSource(folder) : '' }}
     summary={sharedFolderSummary(folder)}
-    onSelect={() => onOpenSharedFolder?.(folder.id)} pinned={pins.includes(pinKey)} onPin={() => togglePin(pinKey)}
-    onMove={() => placeSharedFolder(folder)} moveLabel="移动到…" />;
+    onSelect={() => copy ? selectGroup(copy.id) : onOpenSharedFolder?.(folder.id)}
+    pinned={pins.includes(pinKey)} onPin={() => togglePin(pinKey)}
+    onMove={!copy || canEditFolder(copy) ? move : undefined}
+    moveLabel={copy || placements.has(folder.id) ? '移动到…' : '添加到小组空间…'} />;
   };
-  const visibleRootShares = home && !selectingAlbums ? rootPlacedFolders : [];
+  const visibleRootShares = home && !selectingAlbums ? sharesByParent.get(null) || [] : [];
   const hasSubfolders = childGroups.length + locatedSharedFolders.length > 0;
   const rootFolderCount = libraryGroups.length + visibleRootShares.length;
   React.useEffect(() => {
@@ -975,6 +989,7 @@ function DesktopContent({ initial, userId, workspaceName, organizationName, onOp
   }, [activeSection, visiblePins.length, setJumpRequest]);
   const receivedCount = receivedAlbums.length + receivedFolders.length;
   const directory = <AlbumDirectory onOpenShares={() => selectView('shared')}
+  sharesByParent={sharesByParent} onOpenSharedFolder={id => {setDirectoryOpen(false);onOpenSharedFolder?.(id);}}
   sharesCount={receivedCount} groups={groups} albums={albums} showPins={visiblePins.length > 0} selected={selected} view={view} isDesktop={home} activeSection={activeSection}
   onView={selectView} onJump={jumpToSection} onSelect={selectGroup} workspaceName={workspaceName} organizationName={organizationName} canOrganize={canOrganize}
   onCreate={() => beginCreateGroup(null)} getGroupDropProps={getGroupDropProps} dropTargetId={dropTargetId}
@@ -983,6 +998,9 @@ function DesktopContent({ initial, userId, workspaceName, organizationName, onOp
   const searchText = query.toLowerCase();
   const searchFolders = query ? groups.filter((group) => group.name.toLowerCase().includes(searchText) && (
   !currentGroup || group.id !== currentGroup.id && folderPath(group, groups).some((parent) => parent.id === currentGroup.id))) : [];
+  const searchShares = query ? receivedFolders.filter(folder => placements.has(folder.id) &&
+    folder.albumName?.toLowerCase().includes(searchText) && (!currentGroup ||
+      folderPath(folderById(placements.get(folder.id), groups), groups).some(parent => parent.id === currentGroup.id))) : [];
   const searchAlbums = query && currentGroup ? treeAlbums(currentGroup, filtered, groups) : filtered;
   const resourcePath = path => {
     const scopeIndex = currentGroup ? path.findIndex(group => group.id === currentGroup.id) : -1;
@@ -991,11 +1009,14 @@ function DesktopContent({ initial, userId, workspaceName, organizationName, onOp
   };
   const photoResults = query ? <ScopedPhotoSearch key={`${selected}-${query}-${searchRun}`} query={query}
   folder={currentGroup} scopeName={workspaceName} unitId={initial.scope?.unitId} onOpen={setOpened}>
-    {(searchFolders.length > 0 || searchAlbums.length > 0) && <section className="acp-resource-results" aria-label="匹配的相册与文件夹">
+    {(searchFolders.length > 0 || searchShares.length > 0 || searchAlbums.length > 0) && <section className="acp-resource-results" aria-label="匹配的相册与文件夹">
       <h2>相册与文件夹</h2>
       <div className="scoped-search-resources">
         {searchFolders.map(group => <ResourceResult key={`folder:${group.id}`} Icon={IconGridView} kind="文件夹" name={group.name}
           location={resourcePath(folderPath(group, groups).slice(0, -1))} onOpen={() => selectGroup(group.id)} />)}
+        {searchShares.map(folder => <ResourceResult key={'shared-folder:' + folder.id} Icon={IconShare} kind="共享文件夹"
+          name={folder.albumName} location={resourcePath(folderPath(folderById(placements.get(folder.id), groups), groups))}
+          onOpen={() => onOpenSharedFolder?.(folder.id)} />)}
         {searchAlbums.map(album => {
           const paths = album.groups.map(id => folderPath(folderById(id, groups), groups));
           const locations = currentGroup ? paths.filter(path => path.some(group => group.id === currentGroup.id)) : paths;
@@ -1005,10 +1026,11 @@ function DesktopContent({ initial, userId, workspaceName, organizationName, onOp
       </div>
     </section>}
   </ScopedPhotoSearch> : null;
-  const [shareTab, setShareTab] = React.useState('received');
+  const [shareTab, setShareTab] = useNavigationState('shareTab', 'received');
   const [sentShares, refreshSent] = useShareRecords(sharedView && !sharingOpen ? sentRecords : null,
     `${userId}/${initial.scope?.organizationId}/${initial.scope?.unitId}`);
-  const sentCount = sentShares && !sentShares.failed.length ? sentShares.albums.length + sentShares.folders.length : null;
+  const sentAlbums = React.useMemo(() => aggregateSentAlbums(sentShares?.albums), [sentShares]);
+  const sentCount = sentShares && !sentShares.failed.length ? sentAlbums.length + sentShares.folders.length : null;
   const shareCount = shareTab === 'sent' ? sentCount : receivedCount;
   const dockInactive = Boolean(creatingInGroup || addingAlbums || editingAlbum || deletingGroup || deletingSelection ||
   newGroup || directoryOpen || removingAlbums || appearance || pinsModal || orderModal ||
@@ -1056,7 +1078,7 @@ function DesktopContent({ initial, userId, workspaceName, organizationName, onOp
         {!columnBrowsing && <>
           {currentGroup && <FolderBreadcrumb path={currentPath} ancestorsOnly onSelect={selectGroup} getDropProps={getGroupDropProps}
             className="acp-folder-breadcrumb acp-library-path" />}
-          <div className={`acp-page-heading${currentGroup ? ' acp-current-folder-heading' : ''}`}><div className="acp-folder-heading-copy">{!currentGroup && <div className="acp-breadcrumb">{workspaceName} <span>/</span> 素材库</div>}
+          <div className={`acp-page-heading${currentGroup ? ' acp-current-folder-heading' : sharedView ? ' acp-shared-heading' : ''}`}><div className="acp-folder-heading-copy">{!currentGroup && <div className="acp-breadcrumb">{workspaceName} <span>/</span> 素材库</div>}
           <h1 {...(currentGroup ? { ...getGroupDropProps(currentGroup), 'aria-current': 'location' } : {})}>{sharedView && !query ? '共享' : currentGroup?.name || (query ? '搜索结果' : view === 'unfiled' ? '未归类' : '小组空间')}<span>{sharedView && !query ?
                   (shareCount == null ? '' : shareCount + ' 项') :
                   currentGroup ? `${directFolderAlbums(currentGroup, albums).length} 个相册` : `${albums.length} 个相册`}</span></h1></div>
@@ -1081,7 +1103,7 @@ function DesktopContent({ initial, userId, workspaceName, organizationName, onOp
           creationInDock selecting={selectingAlbums} selectedAlbumIds={selectedAlbums.map((album) => album.id)} selectedFolderIds={selectedFolders.map((group) => group.id)}
           selectableAlbumIds={visibleAlbumItems.map((album) => album.id)} selectableFolderIds={visibleFolderItems.map((group) => group.id)}
           onToggleAlbum={toggleAlbumSelection} onToggleFolder={toggleFolderSelection}
-          sharedFolders={receivedFolders} rootPlacedFolders={rootPlacedFolders} sharedFolderLocations={sharedFolderLocations} onPlaceSharedFolder={placeSharedFolder}
+          sharedFolders={receivedFolders} sharesByParent={sharesByParent} onPlaceSharedFolder={placeSharedFolder}
           onOpenSharedFolder={onOpenSharedFolder} onShareAlbum={shareAlbum} onShareFolder={shareFolder}
           onAddSharedAlbum={canOrganize ? addSharedAlbum : undefined} path={currentPath} onSelect={selectGroup} onOpen={setOpened}
           onCreate={beginCreateGroup} onCreateAlbum={canCreateAlbum ? (parent) => beginCreation(parent?.id || null) : undefined}
@@ -1128,10 +1150,10 @@ function DesktopContent({ initial, userId, workspaceName, organizationName, onOp
                   {receivedAlbums.map((album) => {
                     const placed = albums.find(item => item.id === album.id);
                     return <AlbumCard key={album.id} album={placed || { ...album, groups: [], isShared: true }} groups={[]} onOpen={setOpened}
-                    onPin={togglePin} pinned={pins.includes(`album:${album.id}`)} onAddSharedAlbum={canOrganize ? addSharedAlbum : undefined}
-                    onMove={placed && canOrganize ? openAlbumMove : undefined}
-                    placement={canOrganize ? { saved: savedSharedIds.includes(album.id) } : undefined}
-                    extraMeta={[album.originLabel ? `来自 ${album.originLabel}` : '', album.sharedByName ? `分享人 ${album.sharedByName}` : ''].filter(Boolean).join(' · ')} />;
+                    onPin={togglePin} pinned={pins.includes('album:' + album.id)}
+                    onPlace={canOrganize && (!placed || placed.isShared) ? addSharedAlbum : undefined}
+                    placed={Boolean(placed)} onMove={placed && !placed.isShared && canOrganize ? openAlbumMove : undefined}
+                    shareMeta={shareSource(album)} />;
                   })}
                 </div></div>
               </section> : null}
@@ -1143,7 +1165,7 @@ function DesktopContent({ initial, userId, workspaceName, organizationName, onOp
               <p className="acp-empty">还没有人分享给你</p> : null}
             </div> : <div className="shared-sent-block" role="tabpanel" id={sharePanelId} aria-labelledby={`${sharePanelId}-sent`}>
               {sentShares?.folders.length ? <div className="acp-all-collections">{sentShares.folders.map((folder) => {
-                  const sharedGroup = { id: `sent-folder-${folder.id}`, name: folder.albumName, parentId: null };
+                  const sharedGroup = { shareMeta: '分享给 ' + (folder.targetUserName || folder.targetUnitName || '其他小组'), id: `sent-folder-${folder.id}`, name: folder.albumName, parentId: null };
                   const original = folderById(String(folder.folderId), displayGroups);
                   return <div className="shared-folder-slot" key={folder.id}><CollectionCard group={sharedGroup}
                     summary={sharedFolderSummary(folder)}
@@ -1154,10 +1176,10 @@ function DesktopContent({ initial, userId, workspaceName, organizationName, onOp
                     moveLabel="移动到…" /></div>;
                 })}</div> : null}
               {sentShares?.albums.length ? <div className="acp-section-content"><div className="acp-albums">
-                {aggregateSentAlbums(sentShares.albums).map((item) => {
+                {sentAlbums.map((item) => {
                     const owned = enrichedAlbums.find((album) => Number(album.id) === Number(item.album.id));
                     return <AlbumCard key={item.album.id} album={owned || item.album} groups={owned ? groups : []}
-                    onOpen={setOpened} extraMeta={item.meta} onPin={owned ? togglePin : undefined}
+                    onOpen={setOpened} shareMeta={item.meta} onPin={owned ? togglePin : undefined}
                     pinned={pins.includes(`album:${item.album.id}`)}
                     onMove={owned && canOrganize ? openAlbumMove : undefined} />;
                   })}
@@ -1169,7 +1191,7 @@ function DesktopContent({ initial, userId, workspaceName, organizationName, onOp
             {visiblePins.length > 0 && <section className="acp-pins-section" id="desktop-pins" data-desktop-section="pins"><span className="acp-section-spotlight" aria-hidden="true" /><div className="acp-section-heading"><div className="acp-section-name"><h2>我的置顶</h2><span className="acp-personal-label">仅自己可见</span></div></div>
               <div {...selectingAlbums ? {} : getSortListProps('pins')} className="acp-shortcuts-grid acp-pins-grid">{visiblePins.map((key) => {
                   const [type, id] = key.split(':');
-                  if (type === 'group') {const group = folderById(id, displayGroups);return group ? <AlbumShortcut key={key} onUnpin={() => togglePin(key)} onManagePins={() => setPinsModal(true)} group={group} groups={displayGroups} albums={enrichedAlbums} onSelect={selectGroup}
+                  if (type === 'group') {const group = folderById(id, displayGroups);return group ? <AlbumShortcut key={key} sharedChildCount={sharesByParent.get(group.id)?.length} onUnpin={() => togglePin(key)} onManagePins={() => setPinsModal(true)} group={group} groups={displayGroups} albums={enrichedAlbums} onSelect={selectGroup}
                     selecting={selectingAlbums} selected={selectedFolderSet.has(id)} onToggle={() => toggleFolderSelection(id)}
                     sortDragProps={selectingAlbums ? {} : getSortDragProps('pins', key)} sortDropProps={selectingAlbums ? {} : getSortDropProps('pins', key, group)} dropTargetId={dropTargetId} /> : null;}
                   if (type === 'shared-folder') {
@@ -1186,8 +1208,7 @@ function DesktopContent({ initial, userId, workspaceName, organizationName, onOp
                   selecting={selectingAlbums} selected={selectedAlbumSet.has(album.id)} onToggle={() => toggleAlbumSelection(album.id)}
                   sortDragProps={selectingAlbums ? {} : getSortDragProps('pins', key, album)} sortDropProps={selectingAlbums ? {} : getSortDropProps('pins', key)} /> : null;
                 })}</div></section>}
-            <NewShares albums={initial.sharedAlbums || []} folders={initial.sharedFolders || []} userId={userId}
-            onOpenAlbum={setOpened} onOpenFolder={onOpenSharedFolder} />
+            <NewShares albums={receivedAlbums.filter(album => !savedSharedIds.includes(album.id))} userId={userId} onOpenAlbum={setOpened} />
             {rootPlacedAlbums.length ? <section className="acp-section" id="desktop-root-albums">
               <div className="acp-section-heading"><h2>本层相册 <small>{rootPlacedAlbums.length}</small></h2></div>
               <div className="acp-section-content">{grid()}</div>
@@ -1348,15 +1369,23 @@ function DesktopContent({ initial, userId, workspaceName, organizationName, onOp
         {deletingError && <p role="alert">{deletingError}</p>}
       </div>}
     </MotionModal>
-    <MotionModal title="添加到本组织文件夹" visible={Boolean(organizing)} onCancel={() => {if (!organizingBusy) setOrganizing(null);}} width={460} footer={null}>
+    <MotionModal title={savedSharedIds.includes(organizing?.id) ? '更改相册位置' : '添加到小组空间'} visible={Boolean(organizing)}
+      onCancel={() => {if (!organizingBusy) setOrganizing(null);}} width={460} footer={null}>
       <div className="acp-form"><strong>{organizing?.name}</strong>
-        {organizing && <div className="shared-folder-context"><span>来自 {organizing.originLabel}</span><span>{organizing.shareMode === 'collaborate' ? '共同编辑' : '只读'} · 实时共享 · 访问权限不变</span></div>}
-        <label className="shared-folder-root"><input type="checkbox" checked={organizingRoot} disabled={organizingBusy}
-          onChange={(event) => {setOrganizingRoot(event.target.checked);if (event.target.checked) {setChecked([]);setOrganizingNewFolder('');}}} />
-          <span>直接放在小组空间第一级（不放进文件夹）</span></label>
-        <div className="acp-checks">{groups.filter((group) => group.kind !== 'smart').map((group) => <label key={group.id}><input type="checkbox" disabled={organizingBusy || organizingRoot || !canEditFolder(group)} checked={checked.includes(group.id)} onChange={(event) => setChecked((old) => event.target.checked ? [...old, group.id] : old.filter((id) => id !== group.id))} /><span>{folderPath(group, groups).map((item) => item.name).join(' / ')}</span></label>)}</div>
-        <label className="shared-folder-new">新建文件夹<Input aria-label="新建目标文件夹名称" value={organizingNewFolder} disabled={organizingBusy || organizingRoot}
-          onChange={setOrganizingNewFolder} maxLength={30} placeholder="文件夹名称（可选）" /></label>
+        <div className="shared-folder-context">可放在顶层，也可以勾选多个文件夹。原相册和访问权限不变。</div>
+        <Checkbox size="sm" label="小组空间（顶层）" checked={organizingRoot}
+          disabled={organizingBusy || groups.some(group => checked.includes(group.id) && !canEditFolder(group))}
+          onChange={value => {setOrganizingRoot(value);if (value) {setChecked([]);setOrganizingNewFolder('');}}} />
+        <div className="acp-checks shared-album-choices">{groups.filter(group => group.kind !== 'smart').map(group =>
+          <Checkbox key={group.id} size="sm" label={folderPath(group, groups).map(item => item.name).join(' / ')}
+            disabled={organizingBusy || !canEditFolder(group)} checked={checked.includes(group.id)} onChange={value => {
+              if (value) setOrganizingRoot(false);
+              setChecked(old => value ? [...old, group.id] : old.filter(id => id !== group.id));
+            }} />)}</div>
+        <label className="shared-folder-new">新建文件夹<Input aria-label="新建目标文件夹名称" value={organizingNewFolder} disabled={organizingBusy}
+          onChange={value => {setOrganizingNewFolder(value);if (value.trim()) setOrganizingRoot(false);}} maxLength={30} placeholder="文件夹名称（可选）" /></label>
+        {organizing && savedSharedIds.includes(organizing.id) && !organizingRoot && !checked.length && !organizingNewFolder.trim() &&
+          <p>保存后将从小组空间移除相册入口，仍可在共享中打开。</p>}
         {organizingError && <p className="shared-folder-error" role="alert">{organizingError}</p>}
         <Button type="primary" onClick={saveOrganization} disabled={organizingBusy || !saverRef.current.canRetry() ||
         !organizingRoot && !albums.some((album) => album.id === organizing?.id) && !checked.length && !organizingNewFolder.trim()}>{organizingBusy ? '保存中…' : '保存'}</Button></div>
@@ -1366,11 +1395,14 @@ function DesktopContent({ initial, userId, workspaceName, organizationName, onOp
     okButtonProps={{ loading: placingBusy, disabled: !placingFolder || !saverRef.current?.canRetry() || placingFolder.targetId === sharedFolderPlacement(placingFolder.folder.id) }}>
       {placingFolder && <div className="acp-form">
         <strong>{placingFolder.folder.albumName}</strong>
-        <div className="shared-folder-context">仅自己可见 · 访问权限不变</div>
-        <GalleryGlassSelect label="放入文件夹" value={placingFolder.targetId} disabled={placingBusy}
-        options={[{ value: '', label: '不放入工作台' }, { value: SHARED_FOLDER_ROOT, label: '小组空间（顶层）' }, ...groups.filter((group) => group.kind !== 'smart').map((group) => ({
-          value: group.id, label: folderPath(group, groups).map((item) => item.name).join(' / ')
-        }))]} onChange={(targetId) => setPlacingFolder((current) => ({ ...current, targetId }))} />
+        <div className="shared-folder-context">只更改你在小组空间看到的位置，不移动原文件夹。</div>
+        <MoveFolderDirectory groups={groups} albums={albums} originId={sharedFolderPlacement(placingFolder.folder.id)}
+          targetId={placingFolder.targetId} canSelect={id => !placingBusy && (!id || folderById(id, groups)?.kind !== 'smart')}
+          onSelect={targetId => setPlacingFolder(current => ({ ...current, targetId }))} />
+        <button type="button" className="shared-remove-location" disabled={placingBusy} aria-pressed={placingFolder.targetId === undefined}
+          onClick={() => setPlacingFolder(current => ({ ...current, targetId: undefined }))}>
+          从目录移除，保留在共享中
+        </button>
         {placingError && <p className="shared-folder-error" role="alert">{placingError}</p>}
       </div>}
     </MotionModal>

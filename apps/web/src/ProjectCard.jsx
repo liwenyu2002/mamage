@@ -56,6 +56,7 @@ function ProjectCard({
   updatedAt,
   description,
   originLabel,
+  shareMeta,
   sharing,
   isShared,
   shareMode,
@@ -289,7 +290,8 @@ function ProjectCard({
           </span>
         </button>
         <ImportStatusBadge summary={importStatus} />
-        {originLabel && !isShared && !sharingStatusText(cardSharingStatus({ sharing, isShared, originLabel, shareMode })) ? <span className="project-card__origin" title={`来自 ${originLabel}`}>来自 {originLabel}</span> : null}
+        {shareMeta ? <span className="project-card__origin acp-share-meta" title={shareMeta}>{shareMeta}</span> :
+          originLabel && !isShared && !sharingStatusText(cardSharingStatus({ sharing, isShared, originLabel, shareMode })) ? <span className="project-card__origin" title={`来自 ${originLabel}`}>来自 {originLabel}</span> : null}
         {descText ? <span className="project-card__description" title={String(description)}>{descText}</span> : null}
       </div>
     </article>

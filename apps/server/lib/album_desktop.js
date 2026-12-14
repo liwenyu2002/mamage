@@ -84,8 +84,9 @@ function validatePreferences(value, groups, albumIds, sharedFolderIds = new Set(
     if (groupIds.has(id) && /^#[a-fA-F0-9]{6}$/.test(color)) colors[id] = color;
   }
   const targets = new Set(groups.filter(group => group.kind !== 'smart').map(group => group.id));
+  // Missing placement means the workspace root. An explicit null hides only this user’s shortcut.
   const locations = Object.entries(value.sharedFolderLocations || {}).filter(([shareId, folderId]) =>
-    /^[1-9]\d*$/.test(shareId) && sharedFolderIds.has(Number(shareId)) && targets.has(folderId));
+    /^[1-9]\d*$/.test(shareId) && sharedFolderIds.has(Number(shareId)) && (folderId === null || targets.has(folderId)));
   // 共享内容放在「小组空间第一级」：不属于任何文件夹，单独记一份根级清单。
   const sharedRootAlbums = [...new Set((Array.isArray(value.sharedRootAlbums) ? value.sharedRootAlbums : [])
     .map(Number).filter(id => sharedAlbumIds.has(id)))];

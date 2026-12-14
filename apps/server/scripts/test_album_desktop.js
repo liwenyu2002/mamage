@@ -23,10 +23,10 @@ assert.deepEqual(preferences.colors,{campus:'#fafafa'});
 assert.equal(Object.hasOwn(preferences, 'dismissed'), false, 'retired suggestion preferences are ignored');
 const shortcuts = validatePreferences({
   pins: ['album:76', 'shared-folder:12', 'shared-folder:13'],
-  sharedFolderLocations: { 12: 'campus', 13: 'campus', 14: 'hidden', 15: 'smart' },
-}, [...groups, { id: 'smart', kind: 'smart' }], new Set([76]), new Set([12, 14, 15]));
+  sharedFolderLocations: { 12: 'campus', 13: 'campus', 14: 'hidden', 15: 'smart', 16: null, 17: null },
+}, [...groups, { id: 'smart', kind: 'smart' }], new Set([76]), new Set([12, 14, 15, 16]));
 assert.deepEqual(shortcuts.pins, ['album:76', 'shared-folder:12']);
-assert.deepEqual(shortcuts.sharedFolderLocations, { 12: 'campus' });
+assert.deepEqual(shortcuts.sharedFolderLocations, { 12: 'campus', 16: null });
 assert.deepEqual(validatePreferences(shortcuts, groups, new Set(), new Set()), { pins: [], recentItems: [], colors: {} },
   'Revoked shares cannot be read back through saved pins or folder locations');
 

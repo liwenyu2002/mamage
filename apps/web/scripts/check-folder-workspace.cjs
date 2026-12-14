@@ -25,6 +25,19 @@ assert.equal(style.readFolderStyle(1), 'glass', 'failed writes should still keep
 const tree = load('folders/folderTree.js');
 const groups = Array.from({ length: 5 }, (_, i) => ({ id: String(i), name: String(i), parentId: i ? String(i - 1) : null }));
 groups.push({ id: 'other', name: 'Other' });
+const incoming = [
+  { id: 1, folderId: 'other', mode: 'read' }, { id: 2, mode: 'collaborate' },
+  { id: 3, mode: 'read' }, { id: 4, mode: 'read' }, { id: 5, mode: 'copy', copyFolderId: 'other' },
+];
+const locations = { 2: '1', 3: null, 4: 'deleted' };
+const shares = tree.workspaceShares(incoming, groups, locations);
+assert.deepEqual(shares.byParent.get(null), [incoming[0], incoming[3]], 'New and orphaned shortcuts go to root');
+assert.deepEqual(shares.byParent.get('1'), [incoming[1]], 'Only the chosen parent lists a nested share');
+assert.equal(shares.placements.get(1), null, 'Source IDs are not local destinations');
+assert.equal(shares.placements.has(3), false, 'An explicitly removed shortcut stays off the tree');
+assert.equal(shares.copies.get(5), groups[5], 'An existing copy is represented by its own folder');
+assert.equal(shares.placements.has(5), false);
+assert.equal(tree.workspaceShares([], groups, locations).byParent.size, 0, 'Preferences cannot restore revoked shares');
 assert.equal(tree.folderPath(groups[4], groups).length, 5);
 assert.match(tree.folderMoveIssue('0', '4', groups), /子文件夹/);
 assert.match(tree.folderMoveIssue('0', '0', groups), /自身/);

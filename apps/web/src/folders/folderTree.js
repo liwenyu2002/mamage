@@ -11,6 +11,26 @@ function append(map, key, item) {
   map.get(key).push(item);
 }
 
+// Shares are entry points, never editable nodes in the local tree. Only a local copy
+// uses a group ID. A missing/deleted placement falls back to the workspace root.
+export function workspaceShares(folders, groups, locations) {
+  const byParent = new Map(), placements = new Map(), copies = new Map();
+  for (const folder of folders) {
+    const copy = folder.mode === 'copy' && folder.copyFolderId && folderById(String(folder.copyFolderId), groups);
+    if (copy) {
+      copies.set(folder.id, copy);
+      continue;
+    }
+    const target = locations[folder.id];
+    if (target === null) continue;
+    const group = folderById(target, groups);
+    const parentId = group && group.kind !== 'smart' ? group.id : null;
+    placements.set(folder.id, parentId);
+    append(byParent, parentId, folder);
+  }
+  return { byParent, placements, copies };
+}
+
 function folderTree(groups) {
   if (trees.has(groups)) return trees.get(groups);
   const byId = new Map(), children = new Map(), descendants = new Map(), height = new Map();

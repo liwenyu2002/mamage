@@ -18,7 +18,7 @@ function FolderGlyph({ color }) {
   return <span className="acp-column-folder-glyph" style={color && color !== '#ffffff' ? { '--folder-row-color': color } : undefined} aria-hidden="true" />;
 }
 
-export default function FolderColumns({ groups, albums, sharedAlbums = [], sharedFolders = [], rootPlacedFolders = [], sharedFolderLocations = {}, onPlaceSharedFolder,
+export default function FolderColumns({ groups, albums, sharedAlbums = [], sharedFolders = [], sharesByParent, onPlaceSharedFolder,
   onOpenSharedFolder, savedSharedIds, onAddSharedAlbum, path, onSelect, onOpen, onCreate,
   onShareAlbum, onShareFolder,
   onPin, pins, onAppearance, onMove, onMoveAlbum, onOrder, colors, getFolderDragProps, getAlbumDragProps,
@@ -167,14 +167,13 @@ export default function FolderColumns({ groups, albums, sharedAlbums = [], share
         !folder && onDeleteAlbum && canDeleteAlbum(item) && { label: '删除相册', Icon: IconTrash, destructive: true, select: () => onDeleteAlbum(item) },
       ]} />;
   };
-  const placedRootIds = new Set(rootPlacedFolders.map(folder => folder.id));
 
   return <section className="acp-column-browser" id="collections" data-desktop-section="collections" aria-label="文件夹分栏浏览">
     <span className="acp-section-spotlight" aria-hidden="true" />
     <div className="acp-column-toolbar">
       <button className="acp-icon" type="button" aria-label="返回上一页" title="返回上一页" disabled={!path.length && !chosenAlbum && !virtualGroup} onClick={back}><IconChevronLeft /></button>
       <div className="acp-column-title"><IconListView /><h1>小组空间</h1><span>{workspaceName}</span></div>
-      {!parent && !virtualGroup && !selecting && (directSharedAlbums.length > 0 || sharedFolders.length > 0) &&
+      {!parent && !virtualGroup && !selecting &&
         <button className="acp-shared-entry" type="button" onClick={() => onView('shared')}>查看共享</button>}
       {canReorderFolders && <button className="acp-icon" type="button" aria-label="调整本层文件夹顺序" title="调整本层文件夹顺序" onClick={onOrder} disabled={childFolders(parentId, groups).length < 2}><IconSliders /></button>}
       {!creationInDock && canOrganize && <button className="acp-icon" type="button" aria-label={`在${parent?.name || '小组空间'}新建文件夹`} title={path.length >= maxDepth ? `最多支持 ${maxDepth} 级文件夹` : '新建文件夹'} onClick={() => onCreate(parentId)}><IconPlus /></button>}
@@ -184,8 +183,7 @@ export default function FolderColumns({ groups, albums, sharedAlbums = [], share
       label="分栏当前位置" leaf={chosenAlbum ? '相册预览' : virtualGroup?.name} />
     {searchResults ? <div className="acp-column-search-results">{searchResults}</div> : <div className="acp-column-rail" ref={railRef}>
       {columns.map((group, columnIndex) => {
-        const placedFolders = selecting || group?.virtual ? [] : group
-          ? sharedFolders.filter(folder => sharedFolderLocations[folder.id] === group.id) : rootPlacedFolders;
+        const placedFolders = selecting || group?.virtual ? [] : sharesByParent?.get(group?.id ?? null) || [];
         const entries = group?.virtual ? searchAlbums.map(item => ({ kind: 'album', item })) : [
           ...childFolders(group?.id, groups).map(item => ({ kind: 'folder', item })),
           ...placedFolders.map(folder => ({ kind: 'shared-folder', item: { ...folder, name: folder.albumName, sharing: receivedFolderSharing(folder) } })),
@@ -212,7 +210,6 @@ export default function FolderColumns({ groups, albums, sharedAlbums = [], share
                 onPin={selecting ? undefined : onPin} pins={pins} compact />
               {!selecting && <SharedFolders folders={sharedFolders.filter(folder => pins.includes(`shared-folder:${folder.id}`))}
                 onOpen={onOpenSharedFolder} onPlace={onPlaceSharedFolder} onPin={onPin} pins={pins} title="置顶共享文件夹" compact />}
-              <SharedFolders folders={sharedFolders.filter(folder => !placedRootIds.has(folder.id))} onOpen={onOpenSharedFolder} onPlace={onPlaceSharedFolder} onPin={onPin} pins={pins} compact />
               <div className="acp-column-section-label"><span>小组文件夹</span></div>
             </>}
             {entries.map((entry, rowIndex) => {
@@ -222,7 +219,7 @@ export default function FolderColumns({ groups, albums, sharedAlbums = [], share
               const folder = localFolder || sharedFolder;
               const selected = !sharedFolder && (selecting ? checked(entry) : localFolder ? path[columnIndex]?.id === item.id : chosenAlbum?.id === item.id && albumChoice?.scope === group?.id);
               const pinned = pins.includes(`${sharedFolder ? 'shared-folder' : localFolder ? 'group' : 'album'}:${item.id}`);
-              const count = sharedFolder ? item.albumCount : localFolder ? childFolders(item.id, groups).length + directFolderAlbums(item, albums).length : item.count;
+              const count = sharedFolder ? item.albumCount : localFolder ? childFolders(item.id, groups).length + (sharesByParent?.get(item.id)?.length || 0) + directFolderAlbums(item, albums).length : item.count;
               const shareDescription = sharedFolder ? sharingStatusText(item.sharing) : '';
               return <div key={`${kind}:${item.id}`} className={`acp-column-row${selected ? ' is-selected' : ''}${localFolder && (path[columnIndex + 1] || chosenAlbum) ? ' is-ancestor' : ''}${!sharedFolder && dropTargetId === item.id ? ' is-drop-target' : ''}`}
                 {...(localFolder ? getGroupDropProps(item) : {})}>

@@ -17,8 +17,7 @@
   white-space: normal;
   overflow-wrap: anywhere;
 }
-.acp-shared-entry,
-.acp-shared-album-placement {
+.acp-shared-entry {
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -33,10 +32,8 @@
   font-weight: 650;
 }
 .acp-shared-entry { flex-shrink: 0; white-space: nowrap; }
-.acp-shared-album-placement { min-height: 44px; margin-top: 6px; }
-.acp-shared-album-placement svg { width: 16px; height: 16px; flex: 0 0 16px; }
-:is(.acp-shared-entry, .acp-shared-album-placement):hover { background: var(--app-hover, #eef2ef); }
-:is(.acp-shared-entry, .acp-shared-album-placement):focus-visible { outline: 2px solid currentColor; outline-offset: 2px; }
+.acp-shared-entry:hover { background: var(--app-hover, #eef2ef); }
+.acp-shared-entry:focus-visible { outline: 2px solid currentColor; outline-offset: 2px; }
 .album-desktop .acp-albums { align-items: stretch; }
 .desktop-album { position: relative; display: flex; flex-direction: column; min-width: 0; }
 .desktop-empty-cover { display: grid; place-items: center; width: 160px; height: 108px; background: #eef1ef; color: #626e67; }
@@ -79,6 +76,7 @@
 @media (max-width: 760px) {
   .album-desktop .acp-page-heading > .acp-folder-heading-copy { flex-basis: 100%; }
   .album-desktop .acp-current-folder-heading { margin-bottom: 10px; }
+  .album-desktop .acp-shared-heading > .acp-folder-heading-copy { flex: 1 1 0; min-width: 0; }
   .album-desktop .acp-content > .acp-folder-albums:first-child { margin-top: 0; }
   .album-desktop .acp-heading-actions:has(.acp-shared-entry) { width: 100%; }
   .album-desktop .acp-heading-actions:has(.acp-shared-entry) .acp-time-sort { flex: 1; width: auto; min-width: 0; }
@@ -190,29 +188,32 @@
 .shared-tabs[data-glass-moving] [data-glass-highlight] { opacity: 0; }
 .shared-tabs[data-glass-traveling] button.is-active { color: var(--lg-muted, #6f776e); }
 
-/* 共享视图：文件夹区块与上方切换、下方相册的间距 */
-#shared-incoming-albums { margin-top: 4px; }
-#shared-outgoing > .acp-section-content { margin-top: 0; }
-.shared-folder-slot { margin: 0; }
+/* Keep the library cards, but avoid stretching a single shared album across a wide pane. */
+.shared-received-block, .shared-sent-block { display: grid; grid-template-columns: minmax(0, 1fr); gap: 24px; }
+.shared-received-block > :is(.acp-section, .acp-collections-section) { margin: 0; }
+.shared-received-block .acp-section-heading h2 { font-size: 14px; }
+.shared-received-block .acp-section-heading small { color: var(--glass-muted); font-size: 12px; font-weight: 500; }
+:is(.shared-received-block, .shared-sent-block) .acp-all-collections { margin: 0; padding-bottom: 12px; }
+:is(.shared-received-block, .shared-sent-block) .desktop-album:only-child { max-width: 240px; }
+@media (max-width: 760px) {
+  .shared-received-block .acp-albums:has(> :only-child) { grid-template-columns: minmax(0, 240px); }
+  .shared-received-block .acp-all-collections > .acp-collection:only-child { justify-self: start; max-width: 240px; }
+}
 .shared-folder-slot .acp-collection { margin-top: 0; }
-
-/* 共享视图：文件夹上提、与下方相册拉开 */
-#shared-outgoing .acp-all-collections,
-#shared-incoming-folders .acp-all-collections { margin: -12px 0 0; padding-bottom: 26px; }
-
-/* 共享视图区块间距：文件夹上提，下方留白 */
-.shared-sent-block .acp-all-collections,
-.shared-received-block .acp-all-collections { margin: -12px 0 0; padding-bottom: 26px; }
-.shared-sent-block > .acp-section-content,
-.shared-received-block .acp-section-content { margin-top: 0; }
-
-/* 共享卡片上的分享说明 */
-.acp-share-meta { margin: 2px 2px 0; color: var(--lg-muted, #6f776e); font-size: 10.5px; line-height: 1.4;
-  white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-
-/* 共享相册：放到工作台第一级 */
-.shared-folder-root { display: flex; align-items: center; gap: 8px; margin: 4px 0 10px; font-size: 13px; }
-.shared-folder-root input { width: 16px; height: 16px; }
+.project-card__info .acp-share-meta { color: var(--glass-muted); font-weight: 400; }
+.shared-album-choices { max-height: 32dvh; overflow: auto; padding: 4px; gap: 12px; }
+.shared-album-choices label { padding: 0; overflow-wrap: anywhere; }
+.shared-remove-location {
+  min-height: 42px;
+  text-align: start;
+  color: var(--glass-muted);
+  padding: 8px 12px;
+  background: transparent;
+  border: none;
+  border-radius: 12px;
+}
+.shared-remove-location:is(:hover, [aria-pressed="true"]) { background: var(--glass-active); color: var(--glass-ink); }
+.shared-remove-location[aria-pressed="true"]::after { content: '✓'; float: right; }
 
 .gallery-glass-select { max-width: 100%; }
 .acp-form .gallery-glass-select { width: 100%; }
