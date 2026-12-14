@@ -339,7 +339,18 @@ const artifacts = process.env.MAMAGE_FOLDER_SHARE_QA_DIR;
         sharedActive = true;
         await page.reload();
         const openPlacementMenu = async region => {
-          await region.getByRole('button', { name: `${style === 'glass' ? '更多操作' : '文件操作'} 收到的文件夹`, exact: true }).click();
+          const button = region.getByRole('button', { name: `${style === 'glass' ? '更多操作' : '文件操作'} 收到的文件夹`, exact: true });
+          await button.waitFor();
+          if (style === 'classic') {
+            // Opening during the column rail's automatic scroll dismisses the menu.
+            await page.waitForFunction(column => {
+              const rail = column.closest('.acp-column-rail');
+              const destination = Math.min(rail.scrollWidth - rail.clientWidth,
+                Math.max(0, column.offsetLeft + column.offsetWidth - rail.clientWidth));
+              return Math.abs(rail.scrollLeft - destination) <= 1;
+            }, await region.elementHandle());
+          }
+          await button.click();
           const menu = page.getByRole('menu', { name: /收到的文件夹/ });
           await menu.waitFor();
           return menu;
@@ -600,8 +611,13 @@ const artifacts = process.env.MAMAGE_FOLDER_SHARE_QA_DIR;
           const outside = [...document.querySelectorAll('body *')].filter(node =>
             node.getBoundingClientRect().right > innerWidth + 1).slice(0, 10)
             .map(node => [node.tagName, node.getAttribute('class')?.slice(0, 50), node.getBoundingClientRect().right]);
-          return { width, viewport: innerWidth, outside };
+          const clippedButtons = [...document.querySelectorAll('.share-page button')].filter(node => {
+            const rect = node.getBoundingClientRect();
+            return rect.width && (rect.left < -1 || rect.right > innerWidth + 1);
+          }).map(node => node.getAttribute('aria-label') || node.textContent);
+          return { width, viewport: innerWidth, outside, clippedButtons };
         });
+        assert.deepEqual(layout.clippedButtons, [], 'All visible share controls fit inside the viewport');
         assert.ok(layout.width <= layout.viewport + 1, 'No mobile overflow: ' + JSON.stringify(layout));
         assert.deepEqual(errors,[]);assert.deepEqual(unexpected,[]);
         cases.push({style,width,parentCardSharing:true,folderModes:4,sharedStatus:true,unsharedHidden:true,liveFolderBrowse:true,publicFolderBrowse:true,captionClosesFan:style==='glass',cardStatus:true,pinnedCardStatus:true,batchRefresh:true,noStatusPersistence:true,nativeFolderPlacements:true});

@@ -115,6 +115,9 @@ video.sv-media {
 .share-refresh-status { display: flex; align-items: baseline; flex-wrap: wrap; gap: 8px; }
 .share-page-loading { min-height: 100vh; display: grid; place-items: center; }
 .share-page {
+  /* Glass lenses paint beyond their host. Keep the extra pixels out of the
+     horizontal scroll area without creating a scroll parent for sticky nav. */
+  overflow-x: clip;
   min-height: 100vh;
   color: var(--glass-ink);
 }

@@ -241,6 +241,8 @@ async function main() {
       assert.equal(await root.locator('.desktop-album.is-selected .project-card').first().evaluate(card => getComputedStyle(card).outlineOffset), '-1px');
       await clear.press('Enter');
       await selection.getByRole('button', { name: '全选', exact: true }).waitFor();
+      // The glass checkbox syncs its controlled value in a separate effect.
+      await root.getByRole('checkbox', { name: '选择相册 顶层活动 12', exact: true, checked: false }).waitFor();
       assert.equal(await firstCheck.isChecked(), false);
       assert.deepEqual(shareRequests, [], 'The workspace home does not fetch outgoing share history');
       assert.deepEqual(imports, [Array.from({length:24},(_,i)=>i+2).join(',')]);
