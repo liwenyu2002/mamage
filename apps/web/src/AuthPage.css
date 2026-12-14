@@ -92,7 +92,10 @@
 .auth-page-root .mamage-input-wrapper:focus { outline: none; border-color: #1677ff; box-shadow: 0 0 0 3px #1677ff14; }
 .auth-page-root .mamage-input-wrapper::placeholder { color: #9b9fa6; }
 
-.auth-page-root .auth-primary {
+.auth-page-root button.auth-primary {
+  --button-fill: #1677ff;
+  --button-hover: #0969da;
+  --button-ink: #fff;
   display: inline-flex;
   align-items: center;
   justify-content: center;

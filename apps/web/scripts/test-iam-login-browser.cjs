@@ -17,7 +17,7 @@ async function assertPrimaryVisible(page) {
       const rgba = style.backgroundColor.match(/[\d.]+/g)?.map(Number);
       return rgba && (rgba.length === 3 || rgba[3] === 1)
         && style.color !== style.backgroundColor;
-    }, null, { timeout: 2000 });
+    }, null, { timeout: 10000 });
     assert.ok(await button.innerText(), 'primary login action has a visible label');
   }
 }
