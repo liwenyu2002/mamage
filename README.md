@@ -18,6 +18,6 @@ MaMage 将照片、视频、人物档案与编辑工具连接起来，服务校�
 
 ## 校内服务接入
 
-网站的 `/api-docs` 提供校内只读 API 文档和可复制的调用示例。打开文档无需登录，不会调用图库。
+网站的 `/docs/library` 提供校内只读 API 文档和可复制的调用示例。打开文档无需登录，不会调用图库。
 
 [只读 API 使用指南](docs/integrations/library/README.md) · [OpenAPI 3.0](docs/integrations/library/openapi.yaml) · [管理员配置](docs/library-service-setup.md)

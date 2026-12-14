@@ -108,7 +108,7 @@ const errors = [
   [503, '服务暂不可用', '延长重试间隔，连续失败时联系管理员。'],
 ].map(([status, title, detail]) => `<div><dt><code>${status}</code> ${title}</dt><dd>${detail}</dd></div>`).join('');
 
-module.exports = function renderApiDocs() {
+function renderApiDocs(script) {
   const source = read('../../../docs/integrations/library/openapi.yaml');
   const spec = yaml.load(source);
   const prefix = new URL(spec.servers[0].url).pathname;
@@ -168,5 +168,15 @@ module.exports = function renderApiDocs() {
   <button class="theme" aria-label="切换深浅色">${icon('moon')}${icon('sun')}</button>
 </div></header>
 <div class="wrap layout"><nav id="menu" aria-label="文档目录">${menu}</nav><main>${articles}</main></div>
-<script>${read('page.js')}</script></body></html>`;
+${script}</body></html>`;
+}
+
+// The campus site allows same-origin scripts. Only the offline export is self-contained.
+module.exports = function apiDocAssets() {
+  const script = read('page.js');
+  const digest = require('node:crypto').createHash('sha256').update(script).digest('hex').slice(0, 20);
+  const filename = `bundle.library-docs.${digest}.js`;
+  const html = renderApiDocs(`<script src="/${filename}"></script>`);
+  return { filename, script, html };
 };
+if (require.main === module) process.stdout.write(renderApiDocs(`<script>${read('page.js')}</script>`));

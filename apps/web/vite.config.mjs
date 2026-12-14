@@ -5,7 +5,7 @@ import { defineConfig, loadEnv } from 'vite';
 import react from '@vitejs/plugin-react';
 import { createRequire } from 'node:module';
 
-const renderApiDocs = createRequire(import.meta.url)('./api-docs/render.cjs');
+const apiDocAssets = createRequire(import.meta.url)('./api-docs/render.cjs');
 
 const root = path.dirname(fileURLToPath(import.meta.url));
 const runtimeKeys = ['MAMAGE_COS_BASE', 'MAMAGE_API_BASE', 'MAMAGE_UPLOAD_API_BASE',
@@ -28,10 +28,16 @@ export function developmentPolicy(env) {
           res.end(JSON.stringify({ error: 'PRODUCTION_READONLY', message: '本地前端连接生产只读 API，已阻止写操作。' }));
           return;
         }
-        if (['GET', 'HEAD'].includes(method) && ['/api-docs', '/api-docs/', '/api-docs.html'].includes(pathname)) {
-          const html = renderApiDocs();
-          res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
-          res.end(method === 'HEAD' ? undefined : html);
+        const docPage = ['/docs/library', '/docs/library/', '/api-docs.html', '/api-docs', '/api-docs/'].includes(pathname);
+        if (['GET', 'HEAD'].includes(method) && (docPage || pathname.startsWith('/bundle.library-docs.'))) {
+          const docs = apiDocAssets();
+          if (!docPage && pathname !== '/' + docs.filename) return next();
+          res.writeHead(200, {
+            'Content-Type': (docPage ? 'text/html' : 'text/javascript') + '; charset=utf-8',
+            'Content-Security-Policy': "script-src 'self'",
+            'Cache-Control': 'no-store',
+          });
+          res.end(method === 'HEAD' ? undefined : docPage ? docs.html : docs.script);
           return;
         }
         // Use the same HTML template as production, but never serve raw EJS.
