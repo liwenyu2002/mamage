@@ -71,6 +71,28 @@ test('Vite proxies reads, blocks production writes, renders the shared template 
       return makeQrSvg(location.origin + '/wechat-preview/test');
     });
     assert.match(qr, /<svg\b[^>]*>[\s\S]*<path\b/);
+    // The self-contained reference uses local examples, with no app session or live API calls.
+    const docs = await browser.newPage({ viewport: { width: 390, height: 820 } });
+    const requests = [];
+    docs.on('request', req => requests.push(req.url()));
+    docs.on('pageerror', error => pageErrors.push(error.message));
+    await docs.goto(base + '/api-docs#searchPhotos');
+    assert.equal(await docs.locator('h1:visible').innerText(), '搜索照片');
+    assert.match(await docs.locator('article:visible pre[data-code="curl"]').textContent(), /q=社团 合影/);
+    await docs.getByRole('button', { name: 'Python' }).click();
+    assert.match(await docs.locator('article:visible pre[data-code]:visible').textContent(), /urlencode/);
+    await docs.getByRole('button', { name: '接口目录' }).click();
+    assert.equal(await docs.locator('nav .method').count(), 7);
+    await docs.locator('nav a[href="#downloadPhoto"]').click();
+    await docs.waitForURL('**/api-docs#downloadPhoto');
+    await docs.locator('article[data-id="downloadPhoto"]').waitFor({ state: 'visible' });
+    assert.ok(await docs.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+    assert.deepEqual(pageErrors, []);
+    assert.deepEqual(requests, [base + '/api-docs']);
+    const download = await docs.locator('a[download]').getAttribute('href');
+    assert.equal(Buffer.from(download.split(',')[1], 'base64').toString(),
+      await fs.readFile(path.resolve(__dirname, '../../../docs/integrations/library/openapi.yaml'), 'utf8'));
+    await docs.close();
     await page.goto(base + '/__hmr-test.js');
     await page.waitForFunction(() => document.body.textContent === 'before');
     await fs.writeFile(fixture, `document.body.textContent = 'after'; if (import.meta.hot) import.meta.hot.accept();`);

@@ -1,5 +1,6 @@
 // webpack.config.js
 const path = require('path');
+const renderApiDocs = require('./api-docs/render.cjs');
 const fs = require('fs');
 const HtmlWebpackPlugin = require('html-webpack-plugin');
 const MiniCssExtractPlugin = require('mini-css-extract-plugin');
@@ -46,6 +47,7 @@ const publicAssets = [
 class CopyPublicAssetsPlugin {
   apply(compiler) {
     compiler.hooks.afterEmit.tapPromise('CopyPublicAssetsPlugin', async () => {
+      await fs.promises.writeFile(path.join(compiler.options.output.path, 'api-docs.html'), renderApiDocs());
       await Promise.all(publicAssets.map(async (asset) => {
         const from = path.resolve(__dirname, 'public', asset);
         const to = path.resolve(compiler.options.output.path, asset);

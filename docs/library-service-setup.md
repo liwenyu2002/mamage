@@ -1,5 +1,7 @@
 # 校内图库只读 API 的开通和撤销
 
+对接时直接提供 MaMage 网站的 `/api-docs` 链接。此页仅展示静态示例，可独立于 API 网关使用。页面由 OpenAPI 定义随前端构建生成，离线时可直接打开 `apps/web/dist/api-docs.html`。真实的校内 API 根地址仍由管理员提供。
+
 [交付给调用方的文档与示例](integrations/library/README.md)和 [OpenAPI 文件](integrations/library/openapi.yaml) 位于同一目录。这里仅说明管理员操作。默认没有授权服务，普通网站代理拒绝访问这组接口。无需新增数据库表。
 
 ## 1. 确认授权

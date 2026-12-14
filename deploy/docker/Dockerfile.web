@@ -8,6 +8,7 @@ COPY apps/web/package.json apps/web/package-lock.json ./
 RUN --mount=type=cache,target=/root/.npm,sharing=locked \
     install -d -m 1777 /tmp && npm ci --prefer-offline --no-audit --no-fund
 COPY apps/web/ ./
+COPY docs/integrations/library/openapi.yaml /docs/integrations/library/openapi.yaml
 COPY apps/server/lib/photo_tone/ /server/lib/photo_tone/
 COPY apps/server/lib/editor_shared/ /server/lib/editor_shared/
 # The same-origin image is portable between environments and contains no backend secrets.

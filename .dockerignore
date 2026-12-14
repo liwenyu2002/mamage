@@ -4,6 +4,10 @@
 !apps/server/**
 !apps/web/
 !apps/web/**
+!docs/
+!docs/integrations/
+!docs/integrations/library/
+!docs/integrations/library/openapi.yaml
 !deploy/
 !deploy/docker/
 !deploy/docker/**
