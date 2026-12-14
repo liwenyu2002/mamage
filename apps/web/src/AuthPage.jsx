@@ -552,16 +552,10 @@ export default function AuthPage({ onAuthenticated }) {
             {regErrors.general && <div style={{ color: '#e53935', fontSize: 13 }}>{regErrors.general}</div>}
 
             <div style={{ marginTop: 12 }}>
-              <Button
-                className="auth-primary"
-                type="primary"
-                theme="solid"
-                disabled={loading}
-                loading={loading}
+              <button type="button" className="auth-primary" disabled={loading} aria-busy={loading || undefined}
                 onClick={handleRegisterClick}>
-                
-                注册并登录
-              </Button>
+                {loading && <span className="mamage-button-spinner" aria-hidden="true" />}注册并登录
+              </button>
             </div>
           </div>
           }
