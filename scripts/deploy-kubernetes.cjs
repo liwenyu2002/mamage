@@ -30,7 +30,7 @@ function checkTips(sha, tips) {
 }
 
 function waitForCI(sha) {
-  const deadline = Date.now()+30*60000;
+  const deadline = Date.now()+45*60000;
   console.log('Waiting for Verify on main '+sha);
   while (Date.now()<deadline) {
     const raw = execFileSync('gh',['run','list','-R',repository,'--workflow','ci.yml','--branch','main',

@@ -23,8 +23,7 @@ jobs:
         working-directory: apps/server
       - name: Provide Chinese text metrics for Chromium
         run: sudo apt-get install -y --no-install-recommends fonts-noto-cjk
-      - id: build
-        run: bash scripts/ci.sh
+      - run: bash scripts/ci.sh
       - run: npm --prefix apps/server run test:external-gallery
       - run: node scripts/test-project-hardening-browser.cjs
         working-directory: apps/web
@@ -33,23 +32,15 @@ jobs:
       - run: npm run test:iam-browser
         working-directory: apps/web
       - run: node apps/web/scripts/test-iam-qr-browser.cjs
-      - if: "!cancelled() && steps.build.outcome == 'success'"
-        run: node apps/web/scripts/test-folder-sharing-browser.cjs
-      - if: "!cancelled() && steps.build.outcome == 'success'"
-        run: node apps/web/scripts/test-navigation-browser.cjs
-      - if: "!cancelled() && steps.build.outcome == 'success'"
-        run: node apps/web/scripts/test-photo-geometry-browser.cjs
       - run: node scripts/install-helm.cjs
       - run: npm run test:k8s
         env:
           HELM_BIN: ${{ github.workspace }}/.local/tools/linux-amd64/helm
-      - name: Package the browser-tested web build
-        if: github.event_name == 'push'
+      - name: Package the web build for browser verification
         run: |
           tar -C apps/web/dist -czf web.tar.gz .
           sha256sum web.tar.gz > web.sha256
       - uses: actions/upload-artifact@v4
-        if: github.event_name == 'push'
         with:
           name: web-${{ github.sha }}
           path: |
@@ -57,6 +48,35 @@ jobs:
             web.sha256
           if-no-files-found: error
           retention-days: 14
+  browser:
+    needs: verify
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [folder-sharing, navigation, photo-geometry]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.22.3'
+          cache: npm
+          cache-dependency-path: |
+            apps/server/package-lock.json
+            apps/web/package-lock.json
+      - run: npm run setup
+      - run: npx playwright install --with-deps chromium
+        working-directory: apps/server
+      - run: sudo apt-get install -y --no-install-recommends fonts-noto-cjk
+      - uses: actions/download-artifact@v4
+        with:
+          name: web-${{ github.sha }}
+      - run: |
+          sha256sum -c web.sha256
+          mkdir -p apps/web/dist
+          tar -xzf web.tar.gz -C apps/web/dist
+          node apps/web/scripts/test-${{ matrix.suite }}-browser.cjs
   workspace-integration:
     runs-on: ubuntu-24.04
     timeout-minutes: 15

@@ -341,7 +341,17 @@ async function main() {
       await folderLink.press('Alt+ArrowLeft');
       const order = () => grid.locator('[data-sort-id]').evaluateAll(cards => cards.map(card => card.dataset.sortId));
       assert.deepEqual(await order(), ['group:campus', 'album:1'], 'Keyboard movement skips unavailable pins');
-      await folderLink.dragTo(album, { targetPosition: { x: (await album.boundingBox()).width - 3, y: 15 } });
+      // The album moves during drag-over. Drop at the original slot like a pointer,
+      // without re-targeting the animated card after it shifts to the left.
+      await folderLink.hover();
+      const target = await album.boundingBox();
+      const x = target.x + target.width * 0.87, y = target.y + target.height / 2;
+      await page.mouse.down();
+      await page.mouse.move(x, y, {steps: 8});
+      await page.mouse.move(x + 1, y);
+      await grid.locator('[data-sort-id="album:1"][data-sort-position="after"]').waitFor();
+      await page.mouse.up();
+      await page.waitForFunction(() => document.querySelector('.acp-pins-grid [data-sort-id]')?.dataset.sortId === 'album:1');
       assert.deepEqual(await order(), ['album:1', 'group:campus']);
     },
     async folders(page) {
@@ -1973,6 +1983,18 @@ async function main() {
       await page.emulateMedia({ reducedMotion: 'no-preference' });
       await page.goto(base);
       const trigger = page.getByRole('button', { name: '中转站菜单' });
+      // Hold the real transition at creation, before a slow runner can miss its
+      // 230 ms sampling window between the two Playwright commands.
+      await page.evaluate(() => {
+        function capture(event) {
+          if (event.propertyName !== 'transform' || !event.target.matches('.station-fan[data-open="true"] .station-fan-slot:last-child')) return;
+          const animation = event.target.getAnimations().find(a=>a.transitionProperty==='transform');
+          if (!animation) return;
+          animation.pause();
+          document.removeEventListener('transitionrun',capture);
+        }
+        document.addEventListener('transitionrun',capture);
+      });
       await trigger.click();
       const fan = page.locator('.station-fan');
       const motion = await fan.locator('.station-fan-slot').last().evaluate(slot => {
@@ -3818,7 +3840,7 @@ async function main() {
         }
         return url.origin === base ? route.continue() : route.abort();
       });
-      const page = await context.newPage(); page.setDefaultTimeout(5000);
+      const page = await context.newPage(); page.setDefaultTimeout(process.env.CI ? 15000 : 5000);
       page.on('pageerror', e => errors.push(e.message));
       try {
         await check(page);
