@@ -37,6 +37,20 @@ jobs:
       - run: npm run test:k8s
         env:
           HELM_BIN: ${{ github.workspace }}/.local/tools/linux-amd64/helm
+      - name: Package the browser-tested web build
+        if: github.event_name == 'push'
+        run: |
+          tar -C apps/web/dist -czf web.tar.gz .
+          sha256sum web.tar.gz > web.sha256
+      - uses: actions/upload-artifact@v4
+        if: github.event_name == 'push'
+        with:
+          name: web-${{ github.sha }}
+          path: |
+            web.tar.gz
+            web.sha256
+          if-no-files-found: error
+          retention-days: 14
   workspace-integration:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
@@ -49,4 +63,6 @@ jobs:
           cache-dependency-path: apps/server/package-lock.json
       - run: npm ci --no-audit --no-fund
         working-directory: apps/server
+      - name: Install renderer used by the video recovery test
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
       - run: npm run test:workspace:isolated -- --docker
