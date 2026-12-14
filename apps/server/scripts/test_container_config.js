@@ -39,3 +39,19 @@ test('remote transcription requires a reachable endpoint and a separate strong s
   assert.equal(checkContainerConfig({ ...env, VIDEO_TRANSCRIPT_SERVICE_TOKEN: '' }).length, 1);
   assert.equal(checkContainerConfig({ ...env, VIDEO_TRANSCRIPT_SERVICE_URL: 'http://localhost:8009' }).length, 1);
 });
+
+test('library clients are optional, explicit, and confined to the school network', () => {
+  const client = { name:'catalog', peers:'10.17.3.4,10.18.0.0/16', tokenSha256:'a'.repeat(64), workspaces:'*' };
+  const config = changes => ({...valid(), MAMAGE_LIBRARY_GATEWAY:'10.42.0.1',
+    MAMAGE_LIBRARY_SERVICES:JSON.stringify([{...client,...changes}])});
+  assert.deepEqual(checkContainerConfig(valid()), []);
+  assert.deepEqual(checkContainerConfig(config({})), []);
+  assert.deepEqual(checkContainerConfig(config({workspaces:[1,2]})), []);
+  for (const fields of [{peers:'0.0.0.0/1'}, {peers:'10.0.0.0/7'}, {workspaces:[]}, {workspaces:['*']},
+    {workspaces:[0]}, {tokenSha256:'not-a-digest'}, {token:'do-not-log'}]) {
+    const errors = checkContainerConfig(config(fields)).join('\n');
+    assert.match(errors,/MAMAGE_LIBRARY_SERVICES/);
+    assert.doesNotMatch(errors,/do-not-log|not-a-digest/);
+  }
+  assert.match(checkContainerConfig({...config({}),MAMAGE_LIBRARY_GATEWAY:''}).join(' '),/MAMAGE_LIBRARY_GATEWAY/);
+});

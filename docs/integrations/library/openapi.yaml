@@ -1,0 +1,263 @@
+openapi: 3.0.3
+info:
+  title: MaMage 校内图库只读 API
+  version: 1.0.0
+  description: |
+    校内后端按服务密钥与来源地址授权。请将服务器地址换成管理员提供的内网入口。
+    每个服务每分钟最多 120 次请求。列表按 ID 递增，nextCursor 为 null 时结束。
+    所有照片读取均排除私有相册、限制外发的内容、跨组共享副本和视频。
+servers:
+  - url: https://gallery.example.invalid/api/integrations/library/v1
+    description: 示例占位地址
+security:
+  - serviceKey: []
+paths:
+  /workspaces:
+    get:
+      summary: 列出授权且未归档的工作空间
+      operationId: listWorkspaces
+      parameters:
+        - $ref: '#/components/parameters/After'
+        - $ref: '#/components/parameters/Limit'
+      responses:
+        '200':
+          description: 工作空间列表
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [workspaces, nextCursor]
+                properties:
+                  workspaces:
+                    type: array
+                    items: { $ref: '#/components/schemas/Workspace' }
+                  nextCursor: { $ref: '#/components/schemas/Cursor' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+        default: { $ref: '#/components/responses/Error' }
+  /workspaces/{workspaceId}/albums:
+    get:
+      summary: 按工作空间列出相册
+      operationId: listAlbums
+      parameters:
+        - $ref: '#/components/parameters/Workspace'
+        - $ref: '#/components/parameters/After'
+        - $ref: '#/components/parameters/Limit'
+      responses:
+        '200':
+          description: 相册列表
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [albums, nextCursor]
+                properties:
+                  albums:
+                    type: array
+                    items: { $ref: '#/components/schemas/Album' }
+                  nextCursor: { $ref: '#/components/schemas/Cursor' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/Missing' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+        default: { $ref: '#/components/responses/Error' }
+  /workspaces/{workspaceId}/albums/{albumId}:
+    get:
+      summary: 获取相册详情
+      operationId: getAlbum
+      parameters:
+        - $ref: '#/components/parameters/Workspace'
+        - name: albumId
+          in: path
+          required: true
+          schema: { $ref: '#/components/schemas/Id' }
+      responses:
+        '200':
+          description: 相册详情
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Album' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/Missing' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+        default: { $ref: '#/components/responses/Error' }
+  /workspaces/{workspaceId}/photos:
+    get:
+      summary: 列出工作空间或相册中的照片
+      operationId: listPhotos
+      parameters:
+        - $ref: '#/components/parameters/Workspace'
+        - $ref: '#/components/parameters/AlbumFilter'
+        - $ref: '#/components/parameters/After'
+        - $ref: '#/components/parameters/Limit'
+      responses:
+        '200': { $ref: '#/components/responses/Photos' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/Missing' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+        default: { $ref: '#/components/responses/Error' }
+  /workspaces/{workspaceId}/search:
+    get:
+      summary: 按相册和照片的文字信息检索照片
+      operationId: searchPhotos
+      parameters:
+        - $ref: '#/components/parameters/Workspace'
+        - name: q
+          in: query
+          required: true
+          description: 最多 6 个空白分隔的关键词，全部命中才返回。可分别命中相册与照片。
+          schema: { type: string, minLength: 1, maxLength: 100 }
+          example: 社团 合影
+        - $ref: '#/components/parameters/AlbumFilter'
+        - $ref: '#/components/parameters/After'
+        - $ref: '#/components/parameters/Limit'
+      responses:
+        '200': { $ref: '#/components/responses/Photos' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/Missing' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+        default: { $ref: '#/components/responses/Error' }
+  /workspaces/{workspaceId}/photos/{photoId}:
+    get:
+      summary: 获取照片元数据
+      operationId: getPhoto
+      parameters:
+        - $ref: '#/components/parameters/Workspace'
+        - $ref: '#/components/parameters/Photo'
+      responses:
+        '200':
+          description: 照片详情
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Photo' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/Missing' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+        default: { $ref: '#/components/responses/Error' }
+  /workspaces/{workspaceId}/photos/{photoId}/download:
+    get:
+      summary: 重新检查权限并流式下载原图
+      operationId: downloadPhoto
+      parameters:
+        - $ref: '#/components/parameters/Workspace'
+        - $ref: '#/components/parameters/Photo'
+      responses:
+        '200':
+          description: 原始图片字节，单张最大 512 MiB
+          headers:
+            Content-Disposition:
+              schema: { type: string }
+          content:
+            'image/*':
+              schema: { type: string, format: binary }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/Missing' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+        '502': { $ref: '#/components/responses/Error' }
+        default: { $ref: '#/components/responses/Error' }
+components:
+  securitySchemes:
+    serviceKey:
+      type: http
+      scheme: bearer
+      description: 管理员为调用服务单独配置的密钥，仅由服务端持有。
+  parameters:
+    Workspace:
+      name: workspaceId
+      in: path
+      required: true
+      schema: { $ref: '#/components/schemas/Id' }
+    Photo:
+      name: photoId
+      in: path
+      required: true
+      schema: { $ref: '#/components/schemas/Id' }
+    AlbumFilter:
+      name: albumId
+      in: query
+      schema: { $ref: '#/components/schemas/Id' }
+    After:
+      name: after
+      in: query
+      description: 传上页的 nextCursor，第一页省略。
+      schema: { $ref: '#/components/schemas/Id' }
+    Limit:
+      name: limit
+      in: query
+      schema: { type: integer, minimum: 1, maximum: 100, default: 50 }
+  schemas:
+    Id: { type: integer, format: int64, minimum: 1, maximum: 4294967295 }
+    Cursor: { type: integer, format: int64, nullable: true }
+    Workspace:
+      type: object
+      required: [id, name, organizationId, organizationName]
+      properties:
+        id: { $ref: '#/components/schemas/Id' }
+        name: { type: string }
+        organizationId: { $ref: '#/components/schemas/Id' }
+        organizationName: { type: string }
+    Album:
+      type: object
+      required: [id, name, eventDate, description]
+      properties:
+        id: { $ref: '#/components/schemas/Id' }
+        name: { type: string }
+        eventDate: { type: string, format: date, nullable: true }
+        description: { type: string, nullable: true }
+    Photo:
+      type: object
+      required: [id, albumId, albumName, title, description, tags, captureDate, downloadPath]
+      properties:
+        id: { $ref: '#/components/schemas/Id' }
+        albumId: { type: integer, format: int64, nullable: true }
+        albumName: { type: string, nullable: true }
+        title: { type: string, nullable: true }
+        description: { type: string, nullable: true }
+        tags:
+          type: array
+          items: { type: string }
+        captureDate: { type: string, format: date, nullable: true }
+        downloadPath:
+          type: string
+          nullable: true
+          description: 从站点根目录开始的路径，仍需服务密钥。没有可用原图地址时返回 null。
+    Error:
+      type: object
+      required: [error]
+      properties:
+        error: { type: string }
+  responses:
+    Photos:
+      description: 照片列表
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [photos, nextCursor]
+            properties:
+              photos:
+                type: array
+                items: { $ref: '#/components/schemas/Photo' }
+              nextCursor: { $ref: '#/components/schemas/Cursor' }
+    Unauthorized:
+      description: 未通过服务认证或来源校验
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    Missing:
+      description: 对象不存在、已撤回或不在授权范围内
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    RateLimited:
+      description: 超过服务请求配额
+      headers:
+        Retry-After:
+          schema: { type: integer, minimum: 1 }
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    Error:
+      description: 参数错误或服务暂不可用
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }

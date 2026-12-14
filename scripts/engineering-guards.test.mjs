@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
+import { createRequire } from 'node:module';
 import { budgetViolations, scanRouteSql } from './audit-inline-sql.mjs';
 import { inventory } from './gen-auth-matrix.mjs';
 
@@ -89,4 +90,20 @@ test('the MaMage inventory includes separately registered and generated API rout
   assert.deepEqual(find('GET', '/api/folder-shares/received').guards, ['权限 photos.view']);
   assert.deepEqual(find('GET', '/api/organizations').guards, ['权限 photos.view']);
   assert.equal(find('GET', '/api/news-paragraphs/rewrites/:clientRequestId'), undefined);
+});
+
+test('library service OpenAPI paths match the mounted read-only routes', () => {
+  const load = createRequire(new URL('../apps/server/package.json', import.meta.url));
+  const spec = load('yaml').parse(fs.readFileSync(new URL('../docs/integrations/library/openapi.yaml', import.meta.url), 'utf8'));
+  const base = new URL(spec.servers[0].url).pathname;
+  const endpoints = inventory().filter(row => row.endpoint.startsWith(base + '/'));
+  assert.ok(endpoints.length > 0);
+  assert.deepEqual(spec.security, [{ serviceKey:[] }]);
+  const routes = endpoints.map(row => {
+    assert.equal(row.method, 'GET');
+    assert.ok(row.guards.includes('校内服务认证及工作空间授权'));
+    return row.endpoint.slice(base.length).replace(/:(\w+)/g,'{$1}');
+  });
+  assert.deepEqual(routes.sort(), Object.keys(spec.paths).sort());
+  for (const item of Object.values(spec.paths)) assert.deepEqual(Object.keys(item), ['get']);
 });

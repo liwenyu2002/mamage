@@ -3,7 +3,7 @@
 > 根据 app.js 的挂载及其引用的路由注册函数生成；不猜测文件名对应的路径。
 > 仅列出显式 HTTP 方法注册和可静态识别的鉴权。未标出守卫不代表匿名可访问；路由内部、动态中间件及对象权限靠行为测试验证。
 
-共 250 条显式路由。
+共 257 条显式路由。
 
 | 方法 | 路径 | 可识别的守卫 | 源文件 |
 | --- | --- | --- | --- |
@@ -77,6 +77,13 @@
 | GET | `/api/health/ready` | 未由静态检查确认 | `apps/server/app.js` |
 | POST | `/api/integrations/iam/accounts` | 未由静态检查确认 | `apps/server/routes/iam_push.js` |
 | POST | `/api/integrations/iam/departments` | 未由静态检查确认 | `apps/server/routes/iam_push.js` |
+| GET | `/api/integrations/library/v1/workspaces` | 校内服务认证及工作空间授权 | `apps/server/routes/library.js` |
+| GET | `/api/integrations/library/v1/workspaces/:workspaceId/albums` | 校内服务认证及工作空间授权 | `apps/server/routes/library.js` |
+| GET | `/api/integrations/library/v1/workspaces/:workspaceId/albums/:albumId` | 校内服务认证及工作空间授权 | `apps/server/routes/library.js` |
+| GET | `/api/integrations/library/v1/workspaces/:workspaceId/photos` | 校内服务认证及工作空间授权 | `apps/server/routes/library.js` |
+| GET | `/api/integrations/library/v1/workspaces/:workspaceId/photos/:photoId` | 校内服务认证及工作空间授权 | `apps/server/routes/library.js` |
+| GET | `/api/integrations/library/v1/workspaces/:workspaceId/photos/:photoId/download` | 校内服务认证及工作空间授权 | `apps/server/routes/library.js` |
+| GET | `/api/integrations/library/v1/workspaces/:workspaceId/search` | 校内服务认证及工作空间授权 | `apps/server/routes/library.js` |
 | POST | `/api/internal-shares` | 权限 photos.view | `apps/server/routes/internal_shares.js` |
 | GET | `/api/internal-shares/:id` | 权限 photos.view | `apps/server/routes/internal_shares.js` |
 | POST | `/api/internal-shares/:id/copy` | 权限 photos.view | `apps/server/routes/internal_shares.js` |

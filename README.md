@@ -15,3 +15,7 @@ MaMage 将照片、视频、人物档案与编辑工具连接起来，服务校�
 ## 产品体验
 
 采用液态玻璃界面，适配电脑与手机，提供玻璃堆叠与经典多栏两种文件夹视图。照片支持非破坏性调色预览与调色后下载；耗时的转存、分析与视频处理在后台完成，页面持续展示任务状态。
+
+## 校内服务接入
+
+[只读 API 使用指南](docs/integrations/library/README.md) · [OpenAPI 3.0](docs/integrations/library/openapi.yaml) · [管理员配置](docs/library-service-setup.md)

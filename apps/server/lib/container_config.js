@@ -33,6 +33,10 @@ function checkContainerConfig(env = process.env, exists = fs.existsSync) {
       }
     }
   }
+  if ((env.MAMAGE_LIBRARY_SERVICES || env.MAMAGE_LIBRARY_GATEWAY) &&
+    !require('./library_policy').libraryConfig(env)) {
+    errors.push('MAMAGE_LIBRARY_GATEWAY / MAMAGE_LIBRARY_SERVICES: invalid or incomplete library configuration');
+  }
   return [...new Set(errors)];
 }
 

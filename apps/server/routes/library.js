@@ -1,0 +1,134 @@
+const express = require('express');
+const { pipeline } = require('node:stream/promises');
+const { pool } = require('../db');
+const storage = require('../lib/cos_storage');
+const { id, deliveryTags, safeText } = require('../lib/college_window_policy');
+const { originalObject } = require('../lib/college_window_media');
+const { libraryConfig, libraryClient } = require('../lib/library_policy');
+const { createRateLimit } = require('../lib/shared_rate_limit');
+const { boundedMediaStream, isMediaErrorDocument } = require('../lib/media_read_stream');
+const repo = require('../lib/queries/library');
+
+const missing = res => res.status(404).json({ error:'NOT_FOUND' });
+const invalid = res => res.status(400).json({ error:'INVALID_PARAMETERS' });
+function paging(query, { photo = false, search = false } = {}) {
+  const valid = ['limit', 'after', ...(photo ? ['albumId'] : []), ...(search ? ['q'] : [])];
+  if (Object.entries(query).some(([key, value]) => !valid.includes(key) || typeof value !== 'string')) return null;
+  const limit = id(query.limit ?? 50);
+  if (!limit || limit > 100 || ('after' in query && !id(query.after)) || ('albumId' in query && !id(query.albumId))) return null;
+  const q = (query.q || '').trim();
+  const terms = q ? q.split(/\s+/u) : [];
+  if (search && (!terms.length || q.length > 100 || terms.length > 6)) return null;
+  return { limit, after:id(query.after) || 0, albumId:id(query.albumId), terms };
+}
+function page(field, rows, limit, shape = row => row) {
+  return { [field]:rows.slice(0,limit).map(shape), nextCursor:rows.length > limit ? rows[limit-1].id : null };
+}
+function albumShape(row) {
+  return { id:row.id, name:row.name, eventDate:row.eventDate, description:safeText(row.description, 500) };
+}
+
+async function sendFile(res, store, file, photoId) {
+  if (!file) return missing(res);
+  const abort = new AbortController();
+  const cancel = () => abort.abort();
+  res.once('close', cancel);
+  const timeout = setTimeout(cancel, 15000);
+  try {
+    const data = await store.getObject(file.key, {signal:abort.signal});
+    clearTimeout(timeout);
+    if (!data.Body || isMediaErrorDocument(data.ContentType)) {
+      data.Body?.destroy();
+      return missing(res);
+    }
+    const body = boundedMediaStream(data.Body, { length:data.ContentLength, signal:abort.signal,
+      maxBytes:512 * 1024 * 1024, idleTimeoutMs:30000 });
+    res.set('Content-Type', file.contentType);
+    res.set('Content-Disposition', 'attachment; filename="photo-' + photoId + file.extension + '"');
+    if (data.ContentLength != null) res.set('Content-Length', String(data.ContentLength));
+    await pipeline(body,res);
+  } catch (error) {
+    if (res.headersSent || res.destroyed) return res.destroy();
+    if (error.name === 'NoSuchKey' || error.$metadata?.httpStatusCode === 404) return missing(res);
+    res.status(502).json({error:'MEDIA_UNAVAILABLE'});
+  } finally {
+    clearTimeout(timeout);
+    res.off('close', cancel);
+  }
+}
+
+function createLibraryRouter({ env = process.env, db = pool, store = storage, limiter = createRateLimit('library-read') } = {}) {
+  const router = express.Router();
+  const config = libraryConfig(env);
+  if (!config && (env.MAMAGE_LIBRARY_SERVICES || env.MAMAGE_LIBRARY_GATEWAY)) {
+    console.error('[library] invalid service configuration, access disabled');
+  }
+
+  async function requireLibraryClient(req, res, next) {
+    res.set({ 'Cache-Control':'private, no-store', 'X-Content-Type-Options':'nosniff' });
+    if (!config) return missing(res);
+    const client = libraryClient(config,req);
+    if (!client) return res.set('WWW-Authenticate','Bearer realm="library"').status(401).json({error:'UNAUTHORIZED'});
+    res.once('finish', () => {
+      if (env.REQUEST_LOGS !== '0') console.info('[library]', client.name, req.route?.path || '-', res.locals.workspaceId || '-', res.statusCode);
+    });
+    if (req.method !== 'GET') return res.set('Allow','GET').status(405).json({error:'READ_ONLY'});
+    try {
+      const rate = await limiter.take(client.name, 120, 60000);
+      if (!rate.allowed) return res.set('Retry-After', String(rate.retryAfterSec)).status(429).json({error:'RATE_LIMITED'});
+      res.locals.grant = client.workspaces;
+      next();
+    } catch (error) { next(error); }
+  }
+
+  router.use(requireLibraryClient);
+  router.get('/workspaces', async (req,res,next) => {
+    const params = paging(req.query);
+    if (!params) return invalid(res);
+    try {
+      const rows = await repo.workspaces(db,res.locals.grant,{...params,limit:params.limit+1});
+      res.json(page('workspaces', rows, params.limit));
+    } catch (error) { next(error); }
+  });
+
+  function read(kind, { detail = false, search = false, download = false } = {}) {
+    return async (req,res,next) => {
+      const workspaceId = id(req.params.workspaceId);
+      const itemId = id(req.params.albumId || req.params.photoId);
+      const params = detail ? {limit:1} : paging(req.query, {photo:kind === 'photos', search});
+      if (!workspaceId || !params || (detail && (!itemId || Object.keys(req.query).length))) return invalid(res);
+      res.locals.workspaceId = workspaceId;
+      try {
+        const [workspace] = await repo.workspaces(db, res.locals.grant, {workspaceId,limit:1});
+        if (!workspace) return missing(res);
+        const scope = {orgId:workspace.organizationId, unitId:workspace.id};
+        const rows = await repo[kind](db,scope,{...params, limit:detail ? 1 : params.limit + 1,
+          ...(detail ? { [kind === 'albums' ? 'albumId' : 'photoId']:itemId } : {})});
+        if (detail && !rows.length) return missing(res);
+        const original = row => originalObject(row.sourceKey, workspace.id, store);
+        if (download) return await sendFile(res,store,original(rows[0]),itemId);
+        const shape = kind === 'albums' ? albumShape : row => ({
+          id:row.id, albumId:row.albumId, albumName:row.albumName, title:safeText(row.title,200),
+          description:safeText(row.description,500), tags:deliveryTags(row.tags), captureDate:row.captureDate,
+          downloadPath:original(row) ? req.baseUrl + '/workspaces/' + workspace.id + '/photos/' + row.id + '/download' : null,
+        });
+        res.json(detail ? shape(rows[0]) : page(kind,rows,params.limit,shape));
+      } catch (error) { next(error); }
+    };
+  }
+  router.get('/workspaces/:workspaceId/albums', read('albums'));
+  router.get('/workspaces/:workspaceId/albums/:albumId', read('albums',{detail:true}));
+  router.get('/workspaces/:workspaceId/photos', read('photos'));
+  router.get('/workspaces/:workspaceId/search', read('photos',{search:true}));
+  router.get('/workspaces/:workspaceId/photos/:photoId', read('photos',{detail:true}));
+  router.get('/workspaces/:workspaceId/photos/:photoId/download', read('photos',{detail:true,download:true}));
+  router.use((req,res) => missing(res));
+  router.use((error,req,res,next) => {
+    if (res.headersSent) return next(error);
+    console.error('[library] request failed',error.code || error.name);
+    res.status(503).json({error:'LIBRARY_UNAVAILABLE'});
+  });
+  return router;
+}
+module.exports = createLibraryRouter();
+module.exports.createLibraryRouter = createLibraryRouter;

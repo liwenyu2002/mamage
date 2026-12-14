@@ -1,0 +1,18 @@
+# Install only inside the internal TLS server. Replace the upstream placeholder.
+# The upstream is the internal API service, not the public web proxy.
+location ^~ /api/integrations/library/v1/ {
+    allow 10.0.0.0/8;
+    deny all;
+    limit_except GET { deny all; }
+    access_log off;
+    proxy_pass http://MAMAGE_API_CLUSTER_IP:8080;
+    proxy_http_version 1.1;
+    proxy_set_header Host $host;
+    proxy_set_header Authorization $http_authorization;
+    proxy_set_header X-MaMage-Client-IP $remote_addr;
+    proxy_set_header X-Forwarded-For "";
+    proxy_set_header Connection "";
+    proxy_cache off;
+    proxy_buffering off;
+    proxy_read_timeout 60s;
+}

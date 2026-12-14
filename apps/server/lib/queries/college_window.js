@@ -36,10 +36,17 @@ function sourceWhere(scope, workspace) {
       ...(workspace?.ownPhotosOnly ? [workspace.userId] : [])] };
 }
 
-function candidateWhere(scope, workspace, excluded = [], contentFilter) {
+// Original-file eligibility is shared by both read-only delivery services.
+// Being in the College Window publication queue is specific to that product.
+function originalSourceWhere(scope, workspace) {
   const source = sourceWhere(scope, workspace);
+  return { sql: source.sql + ' AND ' + ORIGINAL_OK, params: source.params };
+}
+
+function candidateWhere(scope, workspace, excluded = [], contentFilter) {
+  const source = originalSourceWhere(scope, workspace);
   return {
-    sql: `(${source.sql} AND ${ORIGINAL_OK} AND NOT EXISTS (SELECT 1 FROM college_window_photos active WHERE active.active_photo_id = p.id)
+    sql: `(${source.sql} AND NOT EXISTS (SELECT 1 FROM college_window_photos active WHERE active.active_photo_id = p.id)
       ${excluded.length ? 'AND p.id NOT IN (?)' : ''} ${photoContentWhere(contentFilter)})`,
     params: [...source.params, ...(excluded.length ? [excluded] : [])],
   };
@@ -205,4 +212,4 @@ async function withdraw(scope, workspace, id, db = pool) {
   return result.affectedRows === 1;
 }
 
-module.exports = { candidateWhere, lockSourceUnit, readSources, eligibleIds, shortlist, confirmedNames, listPublished, getPublished, insertPublished, withdraw };
+module.exports = { originalSourceWhere, candidateWhere, lockSourceUnit, readSources, eligibleIds, shortlist, confirmedNames, listPublished, getPublished, insertPublished, withdraw };

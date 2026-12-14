@@ -170,6 +170,9 @@ app.use('/uploads', require('./lib/legacy_media_guard').createLegacyMediaGuard({
   authorizeMediaKey: require('./lib/media_access').authorizeMediaKey,
 }), express.static(staticUploadsDir, { dotfiles: 'deny' }));
 // ============ 鏃ュ織 ============
+// Machine clients have independent read grants and never use a browser session.
+// Mount before the general URL logger so search terms stay out of access logs.
+app.use('/api/integrations/library/v1', require('./routes/library'));
 app.use((req, res, next) => {
   if (process.env.REQUEST_LOGS !== '0') console.log(`${req.method} ${searchRequestLogTarget(req)}`);
   next();

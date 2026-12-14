@@ -50,6 +50,7 @@ function guardLabel(node) {
   const permission = node?.type === 'CallExpression' && literalString(node.arguments[0]);
   if (name === 'requirePermission' && permission) return `权限 ${permission}`;
   if (name === 'authMiddleware' || name === 'requireAuth') return '登录';
+  if (name === 'requireLibraryClient') return '校内服务认证及工作空间授权';
   if (name === 'requireAdmin') return '管理员';
   if (name === 'requireSuperAdmin') return '超级管理员';
   return null;
