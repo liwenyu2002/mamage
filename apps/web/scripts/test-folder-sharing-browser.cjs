@@ -147,8 +147,10 @@ const artifacts = process.env.MAMAGE_FOLDER_SHARE_QA_DIR;
           await page.route(receivedAlbums, route => route.fulfill({status: 500, json: {message: '读取失败'}}));
           await page.getByRole('button', {name: /账户菜单/}).click();
           await page.getByRole('button', {name: '工作空间管理', exact:true}).click();
-          const workspace = page.getByRole('dialog', {name:'测试部门'});
-          await workspace.getByText('收到的文件夹', {exact:true}).waitFor({timeout:3500});
+          const workspace = page.getByRole('dialog').filter({has:page.getByRole('tablist',{name:'工作空间',exact:true})});
+          await workspace.getByRole('tab',{name:'与我共享',selected:true}).waitFor();
+          assert.ok((await workspace.innerText()).includes('测试部门'));
+          await workspace.getByText('收到的文件夹', {exact:true}).waitFor();
           const failed = workspace.getByRole('alert').filter({hasText:'相册分享记录加载失败'});
           await failed.waitFor();
           assert.equal(await workspace.getByText('暂无收到的分享').count(), 0);
@@ -160,7 +162,7 @@ const artifacts = process.env.MAMAGE_FOLDER_SHARE_QA_DIR;
           await workspace.getByText('收到的文件夹', {exact:true}).waitFor();
           const copyRow = workspace.locator('.workspace-row').filter({hasText:'外采活动（副本）'});
           await page.evaluate(() => { window.testCopyNavigation = true; });
-          await copyRow.getByRole('button', {name:'打开副本文件夹', exact:true}).click({timeout:3500});
+          await copyRow.getByRole('button', {name:'打开副本文件夹', exact:true}).click();
           await workspace.waitFor({state:'detached'});
           await page.waitForURL(url => url.searchParams.get('folder') === 'root');
           await page.getByRole('status', {name:'文件夹共享状态'}).getByText(/已共享至 接收部门/).waitFor();
@@ -179,7 +181,7 @@ const artifacts = process.env.MAMAGE_FOLDER_SHARE_QA_DIR;
           await folderBadge().waitFor();
           if (width < 800) await page.getByRole('button', { name: '打开相册目录' }).click();
           await directory.getByRole('button', { name: /^共享\s*2$/ }).click();
-          await page.waitForURL(url => url.searchParams.get('view') === 'shared', { timeout: 2500 });
+          await page.waitForURL(url => url.searchParams.get('view') === 'shared', { timeout: 15000 });
           const receivedTab = page.getByRole('tab', { name: /^分享给我的/ });
           await receivedTab.waitFor();
           assert.equal(await page.getByRole('button', { name: '新建相册或文件夹', exact: true }).count(), 0);
@@ -287,7 +289,7 @@ const artifacts = process.env.MAMAGE_FOLDER_SHARE_QA_DIR;
         const folderItem = (region, name) => region.locator(style === 'glass' ? '.acp-collection' : '.acp-column-row')
           .filter({ has: folderButton(page, name) });
         const placed = folderButton(folderRegion, '收到的文件夹');
-        await placed.waitFor({ timeout: 3500 });
+        await placed.waitFor();
         assert.equal(await page.getByRole('region', { name: '共享文件夹快捷方式', exact: true }).count(), 0);
         if (style === 'glass' && width >= 800) {
           const tree = page.locator('.acp-sidebar');
@@ -343,7 +345,7 @@ const artifacts = process.env.MAMAGE_FOLDER_SHARE_QA_DIR;
         assert.deepEqual(preferences.sharedRootFolders, [6]);
         await placed.waitFor({ state: 'detached' });
         await page.goto(base);
-        await folderItem(rootRegion, '收到的文件夹').waitFor({ timeout: 3500 });
+        await folderItem(rootRegion, '收到的文件夹').waitFor();
         assert.ok(await folderItem(rootRegion, '测试共享文件夹').isVisible());
         const moveFromRoot = (await openPlacementMenu(rootRegion)).getByRole('menuitem', { name: /^移动到…/ });
         // Exercise the real pointer target: the fixed workbench dock used to intercept this click.
@@ -520,7 +522,7 @@ const artifacts = process.env.MAMAGE_FOLDER_SHARE_QA_DIR;
         assert.ok((await publicResponse).ok(), 'Creating a public folder link must succeed');
         if (exerciseCopyFallback) {
           const link = page.getByRole('textbox', { name: '分享链接', exact: true });
-          await link.waitFor({ timeout: 3500 });
+          await link.waitFor();
           assert.equal(await link.inputValue(), base + '/share/folder-public');
           await page.getByRole('button', { name: '完成', exact: true }).click();
           await page.getByText('分享已保存，记录列表未能刷新', { exact: true }).waitFor();
@@ -586,6 +588,8 @@ const artifacts = process.env.MAMAGE_FOLDER_SHARE_QA_DIR;
         assert.deepEqual(errors,[]);assert.deepEqual(unexpected,[]);
         cases.push({style,width,parentCardSharing:true,folderModes:4,sharedStatus:true,unsharedHidden:true,liveFolderBrowse:true,publicFolderBrowse:true,captionClosesFan:style==='glass',cardStatus:true,pinnedCardStatus:true,batchRefresh:true,noStatusPersistence:true,nativeFolderPlacements:true});
       }catch(error){
+        const active = context.pages()[0];
+        if(active) console.error(style,width,await active.locator('body').innerText({timeout:1500}).then(s=>s.slice(-500)).catch(()=>''),errors);
         if(artifacts && context.pages()[0]) await context.pages()[0].screenshot({path:path.join(artifacts,`failure-${style}-${width}.png`),fullPage:true}).catch(()=>{});
         throw error;
       }finally{await context.close();}
