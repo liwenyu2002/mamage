@@ -394,9 +394,10 @@ export default function AuthPage({ onAuthenticated }) {
                 <div className="auth-campus-divider"><span>或</span></div>
               </> :
             null}
-            <Button className="auth-primary" loading={redirecting} onClick={beginCampusLogin}>
+            <button type="button" className="auth-primary" disabled={redirecting} aria-busy={redirecting || undefined} onClick={beginCampusLogin}>
+              {redirecting && <span className="mamage-button-spinner" aria-hidden="true" />}
               {authProviders.iam ? '前往校园登录' : '使用钉钉登录'}<IconChevronRight />
-            </Button>
+            </button>
           </div> :
 
           <form className="auth-login-form" id="password-login-panel" role={hasCampusLogin ? 'tabpanel' : undefined}

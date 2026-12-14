@@ -93,9 +93,6 @@
 .auth-page-root .mamage-input-wrapper::placeholder { color: #9b9fa6; }
 
 .auth-page-root button.auth-primary {
-  --button-fill: #1677ff;
-  --button-hover: #0969da;
-  --button-ink: #fff;
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -124,7 +121,6 @@
 .auth-page-root .auth-primary:not(:disabled):hover { background: #0969da; border-color: #0969da; box-shadow: none; transform: none; }
 .auth-page-root .auth-primary:disabled { opacity: .55; cursor: wait; }
 .auth-page-root .auth-primary svg { width: 18px; height: 18px; flex: none; }
-.auth-primary .mamage-button-content { display: inline-flex; align-items: center; justify-content: center; gap: 8px; }
 
 .auth-page-root .auth-secondary-link {
   align-self: center; margin-top: 10px; padding: 6px 4px; border: 0; background: none;

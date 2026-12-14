@@ -8,12 +8,17 @@
     "setup": "node scripts/workspace.cjs setup",
     "test": "node scripts/workspace.cjs test",
     "build": "npm --prefix apps/web run build",
-    "dev": "WEBPACK_DEV_SERVER_PORT=5188 npm --prefix apps/web run dev:prod",
+    "dev": "WEBPACK_DEV_SERVER_PORT=5188 npm --prefix apps/web run dev:full",
     "dev:api": "npm --prefix apps/server start",
     "deploy": "node scripts/deploy.cjs",
-    "test:deploy": "node --test scripts/deploy.test.cjs scripts/deploy-kubernetes.test.cjs",
+    "test:deploy": "node --test scripts/deploy.test.cjs scripts/deploy-kubernetes.test.cjs scripts/release-retention.test.cjs",
     "test:k8s": "node --test scripts/kubernetes.test.cjs",
     "test:workspace:isolated": "node scripts/verify-workspace-db.cjs",
-    "test:k8s:smoke": "node scripts/verify-kubernetes.cjs"
+    "test:k8s:smoke": "node scripts/verify-kubernetes.cjs",
+    "dev:preview": "WEBPACK_DEV_SERVER_PORT=5188 npm --prefix apps/web run dev:prod",
+    "release:preflight": "node scripts/deploy.cjs --preflight",
+    "release:plan": "node scripts/release-admin.cjs plan",
+    "release:retain": "node scripts/release-admin.cjs apply",
+    "release:restore-test": "node scripts/release-admin.cjs restore"
   }
 }

@@ -26,3 +26,6 @@
 **/readme.md
 **/README.generated.md
 **/RELEASE_NOTES.md
+
+!release-web/
+!release-web/**

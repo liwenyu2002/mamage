@@ -1,0 +1,21 @@
+// Maintenance uses the same host lock and retention implementation as a successful release.
+const {execFileSync} = require('node:child_process');
+const {targetOptions} = require('./deploy-kubernetes.cjs');
+const commands = {
+  plan:'release-retention.cjs',
+  apply:'release-retention.cjs --apply',
+  restore:'release-retention.cjs --restore',
+};
+const action = process.argv[2];
+if (!Object.hasOwn(commands,action)) throw Error('Use plan, apply or restore');
+const {host,namespace,release} = targetOptions();
+if (host!=='ubuntu@10.1.131.37'||namespace!=='mamage'||release!=='school') throw Error('School target required');
+const scripts = ['deploy-kubernetes','check-publish','release-retention','verify-release-backup'].map(file=>file+'.cjs');
+const input = execFileSync('tar',['-cf','-',...scripts],{cwd:__dirname,env:{...process.env,COPYFILE_DISABLE:'1'}});
+execFileSync('ssh',['-o','BatchMode=yes','-o','ConnectTimeout=10',host,`set -eu
+umask 077
+dir=$(mktemp -d)
+trap 'rm -rf -- "$dir"' EXIT
+cd "$dir"
+tar --warning=no-unknown-keyword -xf -
+~/.local/bin/node ${commands[action]}`],{input,stdio:['pipe','inherit','inherit']});

@@ -8,36 +8,96 @@ function targetOptions(env = process.env) {
   const namespace = env.MAMAGE_NAMESPACE || 'mamage';
   const release = env.MAMAGE_RELEASE || 'school';
   if (!/^[a-zA-Z0-9_.@-]+$/.test(host) || ![namespace, release].every(s => /^[a-z][a-z0-9-]{0,45}$/.test(s))) throw Error('Invalid deployment target');
-  const base = env.MAMAGE_COMPAT_BASE_IMAGE || '';
-  const webBase = env.MAMAGE_WEB_BASE_IMAGE || '';
+  const school = host === 'ubuntu@10.1.131.37' && namespace === 'mamage' && release === 'school';
+  const base = env.MAMAGE_COMPAT_BASE_IMAGE || (school && env.MAMAGE_COMPAT_BUILD !== '0'
+    ? 'sha256:4c64656c06931319333d604dc08640d01121a38ba5be66b045c7ec5fbca9bfca' : '');
+  const webBase = env.MAMAGE_WEB_BASE_IMAGE || (school
+    ? 'sha256:8540b614e2762c815863424829d8b1953e19f5ad68647e946ed3cf7c2150752f' : '');
   if ([base, webBase].some(value => value && !/^(?:[a-zA-Z0-9._/:@-]+@)?sha256:[a-f0-9]{64}$/.test(value))) throw Error('Build base must be digest-pinned');
   return { host, namespace, release, base, webBase, compatibility: env.MAMAGE_COMPAT_BUILD !== '0' };
 }
+const repository = 'liwenyu2002/mamage';
+function verifiedRun(runs, sha) {
+  const run = runs.find(r=>r.headSha===sha && r.headBranch==='main' && r.event==='push');
+  if (!run || run.status !== 'completed') return null;
+  if (run.conclusion !== 'success' || !Number.isSafeInteger(run.databaseId)) {
+    throw Error('CI failed for '+sha+'; see https://github.com/'+repository+'/actions/runs/'+run.databaseId);
+  }
+  return run.databaseId;
+}
+function checkTips(sha, tips) {
+  if (tips.length !== 2 || tips.some(tip=>tip!==sha)) throw Error('Both mirror main branches must match the verified commit');
+}
+
+function waitForCI(sha) {
+  const deadline = Date.now()+30*60000;
+  console.log('Waiting for Verify on main '+sha);
+  while (Date.now()<deadline) {
+    const raw = execFileSync('gh',['run','list','-R',repository,'--workflow','ci.yml','--branch','main',
+      '--event','push','--commit',sha,'--json','databaseId,headSha,headBranch,event,status,conclusion'],
+    {encoding:'utf8', timeout:60000});
+    const runId = verifiedRun(JSON.parse(raw),sha);
+    if (runId) return runId;
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,12000);
+  }
+  throw Error('CI timeout; no release started');
+}
+
+function webArtifact(sha, runId) {
+  const temp = fs.mkdtempSync(path.join(require('node:os').tmpdir(),'mamage-verified-web-'));
+  try {
+    execFileSync('gh',['run','download',String(runId),'-R',repository,'-n','web-'+sha,'-D',temp],
+      {stdio:'inherit',timeout:180000});
+    const bytes = fs.readFileSync(path.join(temp,'web.tar.gz'));
+    const hash = require('node:crypto').createHash('sha256').update(bytes).digest('hex');
+    if (fs.readFileSync(path.join(temp,'web.sha256'),'utf8').trim()!==hash+'  web.tar.gz') throw Error('Artifact mismatch');
+    return {bytes,hash};
+  } finally { fs.rmSync(temp,{recursive:true,force:true}); }
+}
+
 function main() {
   const root = path.resolve(__dirname, '..');
   const git = (...args) => execFileSync('git', args, { cwd: root, encoding: 'utf8' }).trim();
   const run = (name, args, options = {}) => execFileSync(name, args, { cwd: root, stdio: 'inherit', ...options });
-  if (git('branch', '--show-current') !== 'main' || git('status', '--porcelain')) throw Error('Deploy only a clean, committed main');
-  const sha = git('rev-parse', 'HEAD');
-  if (!/^[a-f0-9]{40}$/.test(sha)) throw Error('Invalid revision');
-  if (!/github\.com[:/]liwenyu2002\/mamage(?:\.git)?$/.test(git('remote', 'get-url', 'origin'))) throw Error('Unexpected repository');
-  checkPublish(root);
   const target = targetOptions();
-  if (!process.argv.includes('--skip-push')) for (const remote of ['origin', 'gitee']) run('git', ['push', remote, 'main']);
-  const sshArgs = ['-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10', target.host];
-  const ssh = (command, input) => run('ssh', [...sshArgs, command], input === undefined ? {} : { input, stdio: ['pipe', 'inherit', 'inherit'] });
+  const ssh = (command,input) => run('ssh',['-o','BatchMode=yes','-o','ConnectTimeout=10',target.host,command],
+    input===undefined ? {} : {input,stdio:['pipe','inherit','inherit']});
+  const preflight = () => ssh(`set -eu
+    test ! -e ~/mamage-deploy/kubernetes-release.lock || { echo "Release lock present"; exit 1; }
+    free=$(df -B1 --output=avail ~/mamage-deploy | tail -1)
+    echo "Available release space: $free bytes"
+    test "$free" -ge ${12*1024**3 + 64*1024**2} || { echo "Need 12 GiB plus staging space; run npm run release:plan"; exit 1; }
+    sudo -n k3s kubectl -n ${target.namespace} get deployment ${target.release}-mamage-api ${target.release}-mamage-web
+    ${[target.base,target.webBase].filter(Boolean).map(id=>'sudo -n docker image inspect --format \'{{.Id}}\' '+quote(id)).join('\n')}
+  `);
+  if (process.argv.includes('--preflight')) return preflight();
+  if (git('branch','--show-current')!=='main' || git('status','--porcelain')) throw Error('Deploy only a clean, committed main');
+  const sha = git('rev-parse','HEAD');
+  if (!/^[a-f0-9]{40}$/.test(sha)) throw Error('Invalid revision');
+  if (!/github\.com[:/]liwenyu2002\/mamage(?:\.git)?$/.test(git('remote','get-url','origin'))) throw Error('Unexpected repository');
+  checkPublish(root);
+  const values = process.env.MAMAGE_HELM_VALUES && fs.readFileSync(process.env.MAMAGE_HELM_VALUES);
+  if (values) JSON.parse(values);
+  preflight();
+  const mirrors = ['origin','gitee'];
+  const verifyTips = () => checkTips(sha,mirrors.map(remote=>git('ls-remote',remote,'refs/heads/main').split(/\s+/)[0]));
+  if (!process.argv.includes('--skip-push') && !process.argv.includes('--verify-only')) for (const remote of mirrors) run('git',['push',remote,sha+':refs/heads/main']);
+  verifyTips();
+  const runId = waitForCI(sha);
+  const web = webArtifact(sha,runId);
+  const archive = execFileSync('git',['archive',sha],{cwd:root,maxBuffer:128*1024**2});
+  verifyTips();
+  preflight();
+  console.log('Verified GitHub run '+runId+'; web SHA256 '+web.hash);
+  if (process.argv.includes('--verify-only')) return;
   const image = target.base || 'mamage-api:bootstrap';
-  ssh(`test -x ~/.local/bin/node || { mkdir -p ~/.local/bin; c=$(sudo docker create ${quote(image)}); sudo docker cp "$c":/usr/local/bin/node ~/.local/bin/node; sudo docker rm "$c"; sudo chown "$(id -u):$(id -g)" ~/.local/bin/node; }`);
+  ssh(`set -e; test -x ~/.local/bin/node || { mkdir -p ~/.local/bin; c=$(sudo docker create ${quote(image)}); sudo docker cp "$c":/usr/local/bin/node ~/.local/bin/node; sudo docker rm "$c"; sudo chown "$(id -u):$(id -g)" ~/.local/bin/node; }`);
   const directory = `/home/${target.host.includes('@') ? target.host.split('@')[0] : 'ubuntu'}/mamage-releases/${sha}-${Date.now()}`;
-  ssh(`umask 077; mkdir -p ${quote(directory)}`);
-  const archive = execFileSync('git', ['archive', sha], { cwd: root, maxBuffer: 128 * 1024 ** 2 });
-  ssh(`tar -xf - -C ${quote(directory)}`, archive);
-  const values = process.env.MAMAGE_HELM_VALUES;
-  if (values) {
-    JSON.parse(fs.readFileSync(values, 'utf8'));
-    ssh(`umask 077; dd of=${quote(directory + '/release-values.private.json')} status=none`, fs.readFileSync(values));
-  }
-  ssh(`~/.local/bin/node ${quote(directory + '/scripts/deploy-kubernetes-remote.cjs')} ${quote(sha)} ${quote(JSON.stringify({ ...target, values: Boolean(values) }))}`);
+  ssh(`set -e; umask 077; mkdir -p ~/mamage-releases; mkdir ${quote(directory)}; tar -xf - -C ${quote(directory)}`,archive);
+  ssh(`set -e; umask 077; cd ${quote(directory)}; cat > web.tar.gz; echo '${web.hash}  web.tar.gz' | sha256sum -c -; mkdir release-web; tar -xzf web.tar.gz -C release-web --no-same-owner; chmod -R a+rX release-web; test -s release-web/index.html; rm web.tar.gz`,web.bytes);
+  if (values) ssh(`umask 077; dd of=${quote(directory+'/release-values.private.json')} status=none`,values);
+  const options = {...target,values:Boolean(values),runId,webSHA256:web.hash};
+  ssh(`~/.local/bin/node ${quote(directory+'/scripts/deploy-kubernetes-remote.cjs')} ${quote(sha)} ${quote(JSON.stringify(options))}`);
 }
-if (require.main === module) { try { main(); } catch (error) { console.error(error.message); process.exitCode = 1; } }
-module.exports = { quote, targetOptions, main };
+if (require.main === module) main();
+module.exports = { quote, targetOptions, verifiedRun, checkTips, main };

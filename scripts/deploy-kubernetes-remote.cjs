@@ -25,6 +25,8 @@ function assertReleaseMigrations(applied, directory) {
 async function main() {
   const sha = process.argv[2], options = JSON.parse(process.argv[3]);
   if (!/^[a-f0-9]{40}$/.test(sha) || ![options.namespace, options.release].every(s => /^[a-z][a-z0-9-]{0,45}$/.test(s))) throw Error('Invalid release');
+  assert.ok(Number.isSafeInteger(options.runId) && options.runId > 0 && /^[a-f0-9]{64}$/.test(options.webSHA256),
+    'A verified CI build is required');
   const root = path.resolve(__dirname, '..'), home = os.homedir();
   const archive = path.join(home, 'mamage-deploy/releases', sha + '-' + Date.now());
   const lock = path.join(home, 'mamage-deploy/kubernetes-release.lock');
@@ -72,16 +74,6 @@ async function main() {
       console.log(JSON.stringify(rows.map(row=>row.filename)));await pool.end();
     })().catch(e=>{console.error(e.code);process.exitCode=1})`));
     assertReleaseMigrations(applied);
-    const before = snapshot(); save('protected-before.json', before);
-    const databasePod = json('get', 'pods').items.find(p => p.spec.containers.some(c => /mamage-mysql/.test(c.image)) && p.status.phase === 'Running');
-    if (!databasePod) throw Error('Database pod not found');
-    console.log('Backing up the live database before building');
-    const dumpFd = fs.openSync(path.join(archive, 'database-before.sql.gz'), 'w', 0o600);
-    try {
-      run('sudo', ['k3s', 'kubectl', '-n', options.namespace, 'exec', databasePod.metadata.name, '--',
-        'bash', '-o', 'pipefail', '-ec', `export MYSQL_PWD="$MYSQL_ROOT_PASSWORD"; mysqldump -uroot --single-transaction --quick --no-tablespaces --set-gtid-purged=OFF --hex-blob ${db} | gzip -1`], { stdio: ['ignore', dumpFd, 'inherit'], timeout: 300000 });
-    } finally { fs.closeSync(dumpFd); }
-    run('gzip', ['-t', path.join(archive, 'database-before.sql.gz')]);
     const tag = 'release-' + sha.slice(0, 12);
     const localBase = (reference, component) => {
       const id = run('sudo', ['docker', 'image', 'inspect', reference, '--format', '{{.Id}}']).trim();
@@ -107,11 +99,12 @@ async function main() {
       logRun('api-native-' + script, 'sudo', ['docker', 'run', '--rm', '--network=none', '--read-only', '--tmpfs', '/tmp', '--cap-drop', 'ALL',
         '-e', 'EXPECT_LEGACY_CPU=' + (options.compatibility ? '1' : '0'), 'mamage-api:' + tag, 'node', 'scripts/' + script]);
     }
-    logRun('api-tests', 'sudo', ['docker', 'run', '--rm', '--network=none', 'mamage-api:' + tag, 'npm', 'test']);
-    console.log('Building the portable same-origin web image');
-    logRun('web-build', 'sudo', ['docker', 'build', '--pull=false', ...(apiBase ? ['--build-arg', 'NODE_IMAGE=' + apiBase] : []),
+    // The complete API and browser suites ran in CI. Check native binaries here on the actual CPU.
+    logRun('api-migrations', 'sudo', ['docker', 'run', '--rm', '--network=none', 'mamage-api:' + tag, 'node', 'scripts/test_migration_files.js']);
+    console.log('Packaging the browser-tested web artifact from CI run ' + options.runId);
+    logRun('web-build', 'sudo', ['docker', 'build', '--pull=false',
       ...(webBase ? ['--build-arg', 'NGINX_IMAGE=' + webBase] : []), '--label', 'org.opencontainers.image.revision=' + sha,
-      '-f', 'deploy/docker/Dockerfile.web', '-t', 'mamage-web:' + tag, '.']);
+      '-f', 'deploy/docker/Dockerfile.web.release', '-t', 'mamage-web:' + tag, '.']);
     logRun('web-check', 'sudo', ['docker', 'run', '--rm', '--network=none', '--read-only', '--tmpfs', '/tmp', '--add-host', 'mamage-api:127.0.0.1', 'mamage-web:' + tag, 'nginx', '-t']);
     const images = {};
     for (const component of ['api', 'web']) {
@@ -130,6 +123,16 @@ async function main() {
     const override = options.values ? JSON.parse(fs.readFileSync(path.join(root, 'release-values.private.json'), 'utf8')) : {};
     const next = merge(beforeValues, override);
     next.config = { ...next.config, MAMAGE_RELEASE_SHA: sha };
+    const before = snapshot(); save('protected-before.json', before);
+    const databasePod = json('get', 'pods').items.find(p => p.spec.containers.some(c => /mamage-mysql/.test(c.image)) && p.status.phase === 'Running');
+    if (!databasePod) throw Error('Database pod not found');
+    console.log('Backing up the live database before switch');
+    const dumpFd = fs.openSync(path.join(archive, 'database-before.sql.gz'), 'w', 0o600);
+    try {
+      run('sudo', ['k3s', 'kubectl', '-n', options.namespace, 'exec', databasePod.metadata.name, '--',
+        'bash', '-o', 'pipefail', '-ec', `export MYSQL_PWD="$MYSQL_ROOT_PASSWORD"; mysqldump -uroot --single-transaction --quick --no-tablespaces --set-gtid-purged=OFF --hex-blob ${db} | gzip -1`], { stdio: ['ignore', dumpFd, 'inherit'], timeout: 300000 });
+    } finally { fs.closeSync(dumpFd); }
+    run('gzip', ['-t', path.join(archive, 'database-before.sql.gz')]);
     next.images = { ...next.images, api: images.api };
     for (const component of ['api', 'web']) {
       console.log('Releasing ' + component + ' with a healthy transition guard');
@@ -164,10 +167,27 @@ async function main() {
     assert.deepEqual(snapshot(), before, 'Protected data changed during release; inspect, never restore the production database automatically');
     assert.equal(json('get', 'pod', databasePod.metadata.name).metadata.uid, databasePod.metadata.uid, 'Database pod unexpectedly changed');
     run('curl', ['--fail', '--silent', '--max-time', '15', next.publicURL + '/api/health/ready']);
-    const receipt = { sha, images, archive, at: new Date().toISOString(), dataVerified: true };
+    const liveIndex = run('curl', ['--fail', '--silent', '--max-time', '15', next.publicURL + '/']);
+    assert.equal(liveIndex,fs.readFileSync(path.join(root,'release-web/index.html'),'utf8'),'Web build differs from the tested artifact');
+    const receipt = { sha, images, archive, at: new Date().toISOString(), dataVerified: true,
+      ciRun:options.runId, webSHA256:options.webSHA256 };
     save('receipt.json', receipt);
-    fs.writeFileSync(path.join(home, 'mamage-deploy/current-kubernetes-release.json'), JSON.stringify(receipt, null, 2), { mode: 0o600 });
+    const pointer = path.join(home,'mamage-deploy/current-kubernetes-release.json');
+    const pending = pointer+'.'+process.pid;
+    fs.writeFileSync(pending, JSON.stringify(receipt,null,2), {mode:0o600,flag:'wx'});
+    fs.renameSync(pending,pointer);
     console.log(JSON.stringify({ deployed: sha, dataVerified: true, archive }));
+    // Keep the exclusive lock through retirement. A maintenance error does not invalidate a live release.
+    if (options.host==='ubuntu@10.1.131.37' && options.namespace==='mamage' && options.release==='school') {
+      try {
+        const report = require('./release-retention.cjs').maintain(options,true);
+        save('retention.json',report);
+        console.log('Retired '+report.snapshots+' snapshot(s), '+(report.removedTags || 0)+' old image tag(s)');
+      } catch (error) {
+        console.warn('Release healthy; retention stopped. Inspect inventory with npm run release:plan.');
+        save('retention-warning.json',{error:error.name,reason:error.message.split('\n')[0].slice(0,140)});
+      }
+    }
   } catch (error) {
     save('attention.json', { error: error.message, guards, action: 'Keep healthy guards online. Do not restore the database or roll back across permission migrations.' });
     throw Error('Release stopped; inspect private logs in ' + archive + ': ' + error.message);

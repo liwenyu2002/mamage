@@ -39,3 +39,17 @@ test('preflight checks the candidate migration list against the live database le
     assert.doesNotThrow(() => assertReleaseMigrations(['old.sql', 'new.SQL', 'later.sql'], dir));
   } finally { fs.rmSync(dir, {recursive:true, force:true}); }
 });
+
+test('publish requires a successful main push for the exact revision and both mirror tips', () => {
+  const { verifiedRun, checkTips } = require('./deploy-kubernetes.cjs');
+  const sha = 'a'.repeat(40);
+  const run = { databaseId:123, headSha:sha, headBranch:'main', event:'push', status:'completed', conclusion:'success' };
+  assert.equal(verifiedRun([run],sha),123);
+  for (const mismatch of [{status:'in_progress'}, {event:'pull_request'}, {headBranch:'dev'}, {headSha:'b'.repeat(40)}]) {
+    assert.equal(verifiedRun([{...run,...mismatch}],sha),null);
+  }
+  assert.throws(()=>verifiedRun([{...run,conclusion:'failure'},run],sha), /failed/);
+  assert.throws(()=>checkTips(sha,[sha,'b'.repeat(40)]),/mirror/);
+  assert.throws(()=>checkTips(sha,[sha]),/mirror/);
+  assert.doesNotThrow(()=>checkTips(sha,[sha,sha]));
+});
