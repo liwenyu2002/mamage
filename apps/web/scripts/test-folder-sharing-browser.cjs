@@ -34,11 +34,13 @@ const artifacts = process.env.MAMAGE_FOLDER_SHARE_QA_DIR;
   try {
     for (const style of ['glass', 'classic']) for (const width of [1440, 390]) {
       if(process.env.MAMAGE_FOLDER_SHARE_QA_CASE && process.env.MAMAGE_FOLDER_SHARE_QA_CASE!==`${style}-${width}`)continue;
+      const errors = [];
+      console.log('Folder sharing',style,width);
       const context = await browser.newContext({ viewport: { width, height: 980 } });
       try {
         await context.addInitScript(style => { localStorage.setItem('mamage_jwt_token', 'isolated-folder-sharing-fixture'); localStorage.setItem('mamage-folder-style:v1:7', style); }, style);
         await context.addInitScript(()=>Object.defineProperty(navigator,'clipboard',{configurable:true,value:{writeText:async()=>{}}}));
-        const errors = [], posts = [], unexpected = [];
+        const posts = [], unexpected = [];
         const photo = { id: 1001, projectId: 76, type: 'normal', url: '/api/image/fixture.jpg', thumbUrl: '/api/image/fixture.jpg', title: '原片', photographerId: 7, aiStatus: 'done' };
         const albums = [76,77,78].map((id, i) => ({ id, name: ['原相册','子层相册','未共享相册'][i], title: ['原相册','子层相册','未共享相册'][i],
           count: 1, unitId: 1, createdAt: '2026-10-01', updatedAt: '2026-10-22', image: '/api/image/fixture.jpg', canEdit: true }));

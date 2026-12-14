@@ -21,7 +21,10 @@ jobs:
       - run: npm run setup
       - run: npx playwright install --with-deps chromium
         working-directory: apps/server
-      - run: bash scripts/ci.sh
+      - name: Provide Chinese text metrics for Chromium
+        run: sudo apt-get install -y --no-install-recommends fonts-noto-cjk
+      - id: build
+        run: bash scripts/ci.sh
       - run: npm --prefix apps/server run test:external-gallery
       - run: node scripts/test-project-hardening-browser.cjs
         working-directory: apps/web
@@ -30,9 +33,12 @@ jobs:
       - run: npm run test:iam-browser
         working-directory: apps/web
       - run: node apps/web/scripts/test-iam-qr-browser.cjs
-      - run: node apps/web/scripts/test-folder-sharing-browser.cjs
-      - run: node apps/web/scripts/test-navigation-browser.cjs
-      - run: node apps/web/scripts/test-photo-geometry-browser.cjs
+      - if: "!cancelled() && steps.build.outcome == 'success'"
+        run: node apps/web/scripts/test-folder-sharing-browser.cjs
+      - if: "!cancelled() && steps.build.outcome == 'success'"
+        run: node apps/web/scripts/test-navigation-browser.cjs
+      - if: "!cancelled() && steps.build.outcome == 'success'"
+        run: node apps/web/scripts/test-photo-geometry-browser.cjs
       - run: node scripts/install-helm.cjs
       - run: npm run test:k8s
         env:
