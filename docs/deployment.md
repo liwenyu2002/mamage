@@ -54,4 +54,6 @@ Chart 的 `backup.enabled` 启用每日 02:35（Asia/Shanghai）CronJob；禁止
 
 ## 学校接入
 
-HTTPS 与钉钉必须使用学校域名、受信证书及学校应用凭证。配置示例在 `deploy/helm/values.school-https.example.yaml`；`npm --prefix apps/server run integrations:check` 检查配置及 HTTPS 可达性。资料不齐时保持禁用，不使用个人域名或要求用户安装自签名证书。
+面向用户的网站 HTTPS 与钉钉必须使用学校域名、受信证书及学校应用凭证。配置示例在 `deploy/helm/values.school-https.example.yaml`。`npm --prefix apps/server run integrations:check` 检查配置及 HTTPS 可达性。资料不齐时保持禁用，不使用个人域名或要求用户安装自签名证书。
+
+PhotoStory 后端使用[独立的图库 HTTPS 入口](library-service-setup.md)，只在校内节点的 8443 端口为指定来源提供服务。其证书信任限于调用方客户端，不改变网站和登录回调地址。

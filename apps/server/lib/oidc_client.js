@@ -125,26 +125,42 @@ function createOidcClient({ request = (...args) => fetch(...args), now = Date.no
     verifySignature(parsed.header, parsed.claims, parsed.signature, key);
     return checkClaims(parsed.claims, parsed.header, cfg, nonce);
   }
-  async function exchangeCode({ cfg, document, code, codeVerifier }) {
-    const body = new URLSearchParams({ grant_type: 'authorization_code', code, redirect_uri: cfg.callback });
-    if (codeVerifier) body.set('code_verifier', codeVerifier);
+  async function requestToken(cfg, document, body) {
     const headers = { 'Content-Type': 'application/x-www-form-urlencoded', Accept: 'application/json' };
     if (cfg.clientAuth === 'client_secret_basic') {
       headers.Authorization = 'Basic ' + Buffer.from(`${encodeURIComponent(cfg.clientId)}:${encodeURIComponent(cfg.clientSecret)}`).toString('base64');
     } else { body.set('client_id', cfg.clientId); body.set('client_secret', cfg.clientSecret); }
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), cfg.timeoutMs);
-    let token;
     try {
-      token = await readJson(await request(document.token_endpoint, { method: 'POST', headers, body: body.toString(),
-        redirect: 'error', signal: controller.signal }), 64 * 1024);
+      const response = await request(document.token_endpoint, { method: 'POST', headers, body: body.toString(),
+        redirect: 'error', signal: controller.signal });
+      if (body.get('grant_type') === 'client_credentials' && [400, 401, 403].includes(response.status)) {
+        await response.body?.cancel();
+        throw error('OIDC_CLIENT_GRANT_DENIED', response.status);
+      }
+      return await readJson(response, 64 * 1024);
     } catch (e) {
       if (e.code) throw e;
       throw error('OIDC_UPSTREAM_UNAVAILABLE', 502);
     } finally { clearTimeout(timer); }
+  }
+  async function exchangeCode({ cfg, document, code, codeVerifier }) {
+    const body = new URLSearchParams({ grant_type: 'authorization_code', code, redirect_uri: cfg.callback });
+    if (codeVerifier) body.set('code_verifier', codeVerifier);
+    const token = await requestToken(cfg, document, body);
     if (!token || typeof token !== 'object' || token.token_type && String(token.token_type).toLowerCase() !== 'bearer'
       || !string(token.access_token, 16000) || !string(token.id_token, 16000)) throw error('OIDC_INVALID_TOKEN_RESPONSE', 502);
     return token;
+  }
+  async function clientCredentials(cfg) {
+    if (!cfg.issuer.startsWith('https://') || !cfg.clientId || !cfg.clientSecret) throw error('OIDC_INVALID_CLIENT_CONFIG');
+    const document = await discovery(cfg);
+    const token = await requestToken(cfg, document, new URLSearchParams({ grant_type: 'client_credentials' }));
+    if (typeof token?.token_type !== 'string' || token.token_type.toLowerCase() !== 'bearer' || !string(token.access_token, 16000)) {
+      throw error('OIDC_INVALID_TOKEN_RESPONSE', 502);
+    }
+    return token.access_token;
   }
   async function userinfo({ document, accessToken, timeoutMs }) {
     if (!document.userinfo_endpoint) return null;
@@ -158,6 +174,6 @@ function createOidcClient({ request = (...args) => fetch(...args), now = Date.no
       throw error('OIDC_UPSTREAM_UNAVAILABLE', 502);
     } finally { clearTimeout(timer); }
   }
-  return { discovery, verifyIdToken, exchangeCode, userinfo };
+  return { discovery, jwks, verifyIdToken, exchangeCode, clientCredentials, userinfo };
 }
-module.exports = { createOidcClient, error, allowedAlgorithms };
+module.exports = { createOidcClient, error, allowedAlgorithms, readJson };

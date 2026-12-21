@@ -10,6 +10,7 @@ if (process.env.NODE_ENV !== 'test' || !String(process.env.DB_NAME).endsWith('_w
 const { pool } = require('../db');
 const { createLibraryRouter } = require('../routes/library');
 const storage = require('../lib/cos_storage');
+const { issuer, service, serviceIssuerFixture } = require('./fixtures/service_issuer');
 
 async function main() {
   const conn = await pool.getConnection();
@@ -26,7 +27,7 @@ async function main() {
   } };
   const serve = async (services, extra = {}) => {
     const app = express();
-    const env = services ? { REQUEST_LOGS:'0', MAMAGE_LIBRARY_GATEWAY:'127.0.0.1',
+    const env = services ? { REQUEST_LOGS:'0', MAMAGE_LIBRARY_GATEWAY:'127.0.0.1', OIDC_ISSUER:issuer,
       MAMAGE_LIBRARY_SERVICES:JSON.stringify(services) } : {};
     app.use('/api/integrations/library/v1', createLibraryRouter({ env, db:conn, store, ...extra }));
     const server = app.listen(0,'127.0.0.1');
@@ -58,7 +59,9 @@ async function main() {
       await photo(other,await album(other,'第二小组'),'另一个组')];
     const original = client('reader',secret,[w]);
     const all = client('catalog',allSecret,'*');
-    const call = await serve([original,all]);
+    const { sign, oidc } = serviceIssuerFixture();
+    const story = sign();
+    const call = await serve([original,all,service],{oidc});
     const root = '/workspaces/' + w;
     const json = async (path, token) => {
       const res = await call(path,token);
@@ -81,6 +84,17 @@ async function main() {
     assert.equal((await call('/workspaces/'+other+'/photos',secret,{headers:{'X-Mamage-Unit-Id':other}})).status,404);
     assert.equal((await call('/workspaces/'+other+'/photos',allSecret)).status,200);
     const later = await unit(org2,'新工作空间');
+    assert.equal((await json('/identity')).name,'svc:reader');
+    assert.equal((await json('/identity',story)).name,'svc:story-fixture');
+    assert.equal((await call('/identity?workspaceId=1',story)).status,400);
+    assert.equal((await call('/workspaces/'+later+'/albums',story)).status,200);
+    assert.equal((await call('/workspaces/'+foreign+'/photos',story)).status,200);
+    assert.deepEqual((await json(root+'/albums',story)).albums.map(x=>x.id),[a,empty]);
+    assert.deepEqual((await json(root+'/search?q=社团%20对弈',story)).photos.map(x=>x.id),[p2]);
+    assert.equal((await call(root+'/albums/'+personal,story)).status,404);
+    assert.equal((await call(root+'/photos/'+p1,sign({sub:'person'}))).status,401);
+    const limited = await serve([{...service,workspaces:[w]}],{oidc});
+    assert.equal((await limited('/workspaces/'+other+'/photos',story)).status,404);
     assert.equal((await call('/workspaces/'+later+'/albums',allSecret)).status,200);
     assert.equal((await call('/workspaces/'+later+'/albums',secret)).status,404);
     assert.deepEqual((await json(root+'/albums')).albums.map(x=>x.id),[a,empty]);
@@ -106,6 +120,7 @@ async function main() {
     for (const id of hidden) {
       assert.equal((await call(root+'/photos/'+id)).status,404);
       assert.equal((await call(root+'/photos/'+id+'/download',allSecret)).status,404);
+      assert.equal((await call(root+'/photos/'+id+'/download',story)).status,404);
     }
     assert.equal(reads.length,0);
     const downloaded = await call(payload.photos[0].downloadPath.replace('/api/integrations/library/v1',''));
@@ -113,11 +128,13 @@ async function main() {
     assert.match(downloaded.headers.get('content-disposition'),/^attachment/);
     assert.equal(await downloaded.text(),'photo bytes');
     assert.equal(reads.length,1);
+    assert.equal(await (await call(root+'/photos/'+p1+'/download',story)).text(),'photo bytes');
     await conn.query('UPDATE photos SET tags=JSON_ARRAY(?) WHERE id=?',['保密',p1]);
+    assert.equal((await call(root+'/photos/'+p1+'/download',story)).status,404);
     assert.equal((await call(root+'/photos/'+p1+'/download')).status,404);
     await conn.query('UPDATE photos SET url=? WHERE id=?',['uploads/units/'+other+'/file.jpg',p2]);
     assert.equal((await call(root+'/photos/'+p2+'/download')).status,404);
-    assert.equal(reads.length,1);
+    assert.equal(reads.length,2);
     const throttled = await serve([original],{ limiter:{ take:async()=>({allowed:false,retryAfterSec:5}) } });
     const response = await throttled('/workspaces');
     assert.equal(response.status,429);

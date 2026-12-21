@@ -47,6 +47,9 @@ test('library clients are optional, explicit, and confined to the school network
   assert.deepEqual(checkContainerConfig(valid()), []);
   assert.deepEqual(checkContainerConfig(config({})), []);
   assert.deepEqual(checkContainerConfig(config({workspaces:[1,2]})), []);
+  const service = config({tokenSha256:undefined, keycloak:{azp:'story-fixture', sub:'service-story'}});
+  assert.match(checkContainerConfig(service).join(' '),/MAMAGE_LIBRARY_SERVICES/);
+  assert.deepEqual(checkContainerConfig({...service,OIDC_ISSUER:'https://auth.example.invalid/realms/test'}),[]);
   for (const fields of [{peers:'0.0.0.0/1'}, {peers:'10.0.0.0/7'}, {workspaces:[]}, {workspaces:['*']},
     {workspaces:[0]}, {tokenSha256:'not-a-digest'}, {token:'do-not-log'}]) {
     const errors = checkContainerConfig(config(fields)).join('\n');

@@ -1,18 +1,49 @@
-# Install only inside the internal TLS server. Replace the upstream placeholder.
-# The upstream is the internal API service, not the public web proxy.
-location ^~ /api/integrations/library/v1/ {
-    allow 10.0.0.0/8;
-    deny all;
-    limit_except GET { deny all; }
+# MaMage library TLS gateway. Render with install-school-library.sh.
+# Only this API port trusts the internal service. Do not include in the web vhost.
+server {
+    listen MAMAGE_GATEWAY_IP:8443 ssl default_server;
+    server_name MAMAGE_GATEWAY_IP;
+    ssl_certificate /etc/mamage-library-tls/server.crt;
+    ssl_certificate_key /etc/mamage-library-tls/server.key;
+    ssl_protocols TLSv1.2 TLSv1.3;
+    ssl_ciphers ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES256-GCM-SHA384;
+    ssl_session_tickets off;
+    server_tokens off;
     access_log off;
-    proxy_pass http://MAMAGE_API_CLUSTER_IP:8080;
+    error_log /var/log/nginx/mamage-library-error.log crit;
+    add_header Cache-Control "private, no-store" always;
+    add_header X-Content-Type-Options nosniff always;
+
+    allow MAMAGE_PEER_IP;
+    deny all;
+    if ($host != MAMAGE_GATEWAY_IP) { return 404; }
+    if ($request_method != GET) { return 405; }
+
+    # Never relay caller-supplied forwarding headers, cookies or request bodies.
+    proxy_pass_request_headers off;
+    proxy_pass_request_body off;
     proxy_http_version 1.1;
-    proxy_set_header Host $host;
-    proxy_set_header Authorization $http_authorization;
-    proxy_set_header X-MaMage-Client-IP $remote_addr;
-    proxy_set_header X-Forwarded-For "";
-    proxy_set_header Connection "";
     proxy_cache off;
     proxy_buffering off;
+    proxy_connect_timeout 5s;
     proxy_read_timeout 60s;
+    proxy_hide_header Set-Cookie;
+
+    location = /healthz {
+        proxy_set_header Host $host;
+        proxy_set_header Content-Length "";
+        proxy_set_header Connection "";
+        proxy_pass http://MAMAGE_API_CLUSTER_IP:8080/api/health/live;
+    }
+
+    location ^~ /api/integrations/library/v1/ {
+        proxy_set_header Host $host;
+        proxy_set_header Content-Length "";
+        proxy_set_header Connection "";
+        proxy_set_header Authorization $http_authorization;
+        proxy_set_header X-MaMage-Client-IP $remote_addr;
+        proxy_pass http://MAMAGE_API_CLUSTER_IP:8080/api/integrations/library/v1/;
+    }
+
+    location / { return 404; }
 }

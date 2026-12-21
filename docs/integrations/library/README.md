@@ -4,14 +4,18 @@
 
 ## 首次调用
 
-由 MaMage 管理员确认调用服务的出口 IP 和工作空间范围。服务开通后，向调用方的后端进程注入两个变量。
+由 MaMage 管理员确认调用服务的出口 IP 和工作空间范围。首次联调先用 `GET /api/integrations/library/v1/identity` 核对身份。服务开通后，在调用方后端选择一种认证方式。
 
 | 变量 | 内容 |
 | --- | --- |
 | `MAMAGE_ORIGIN` | 管理员提供的内网 HTTPS 站点根地址，不含路径。示例域名 `https://gallery.example.invalid` 需要替换 |
-| `MAMAGE_API_KEY` | 当前服务独享的密钥。只在服务端使用，避免进入前端代码、URL、仓库或日志 |
+| `MAMAGE_CA_FILE` | 使用专用证书时，指定管理员提供的图库 CA 公共证书路径。仅用于图库请求 |
+| `OIDC_ISSUER`、`OIDC_CLIENT_ID`、`OIDC_CLIENT_SECRET` | 使用 Keycloak 时，从调用服务自己的后端配置读取可信 HTTPS realm 和客户端凭据 |
+| `MAMAGE_API_KEY` | 使用独立服务密钥时配置。文档页的通用 Bearer 示例也可用短期访问令牌代入此变量 |
 
-每次请求均使用 `Authorization: Bearer <服务密钥>`。无需用户登录或填写来源地址。首次联调先列出工作空间。
+使用 Keycloak 时，登记服务账号的 `azp` 和 `sub`，启用服务账号并配置 `mamage-library` 受众。后端向本校 Keycloak 的 `/realms/{realm}/protocol/openid-connect/token` 提交 `client_credentials` 请求，用返回的 `access_token` 访问图库。令牌在内存缓存，到期前重新获取。仅将客户端密钥发送给可信的 SSO，避免凭据进入前端代码、URL、仓库或日志。
+
+每次请求均使用 `Authorization: Bearer <访问令牌或服务密钥>`。无需用户登录或填写来源地址。以下是独立密钥示例。
 
 ```sh
 curl --fail --silent --show-error \
@@ -27,9 +31,19 @@ curl --fail --silent --show-error \
 
 ## Python 快速试用
 
-在解压目录下运行。如果校内 HTTPS 使用专用证书颁发机构，可用 `SSL_CERT_FILE` 指向管理员提供的受信任 CA 证书文件（PEM 格式）。示例只依赖 Python 3 标准库，自动翻页，每行输出一条 JSON。下载命令把一张原图保存在当前目录，不覆盖同名文件。
+在解压目录下运行。请核对图库 CA 证书的 SHA-256 指纹，保留系统和 SSO 的证书设置。部署了独立网关时，可用 `python3 example.py --health` 检查 TLS 和后端，不读取图库数据。示例只依赖 Python 3 标准库，自动翻页，每行输出一条 JSON。下载命令把一张原图保存在当前目录，不覆盖同名文件。
+
+Keycloak 模式会自动获取短期令牌，并核对返回的客户端 ID。下面的列表、查询和下载命令均可加上 `--keycloak`。
 
 ```sh
+python3 example.py --keycloak --identity
+python3 example.py --keycloak --workspace 12 --query "社团 合影"
+```
+
+使用独立服务密钥时执行以下命令。
+
+```sh
+python3 example.py --identity
 python3 example.py
 python3 example.py --workspace 12
 python3 example.py --workspace 12 --album 85
@@ -44,6 +58,7 @@ python3 example.py --workspace 12 --download 178
 
 | 路径 | 返回值 |
 | --- | --- |
+| `/identity` | 返回服务名、服务账号标记、客户端 ID、只读标记和管理员标记，不读取工作空间。使用独立密钥时客户端 ID 为 null |
 | `/workspaces` | 授权范围内未归档的工作空间，数组字段为 `workspaces` |
 | `/workspaces/{workspaceId}/albums` | 该空间的相册，数组字段为 `albums` |
 | `/workspaces/{workspaceId}/albums/{albumId}` | 单个相册的名称、活动日期、描述 |
@@ -64,5 +79,5 @@ python3 example.py --workspace 12 --download 178
 
 - 仅提供空间自有照片，排除私有相册、跨组共享副本、视频和标注禁止外发或需脱敏的原图。返回的描述与标签会经过筛选。接口不提供人脸档案、存储密钥和底层对象路径。
 - `downloadPath` 从站点根目录开始，仍需同一服务授权。值为 `null` 时跳过下载。原图可能包含拍摄信息，调用方应按授权用途保管。撤权会阻止后续读取，无法收回已下载副本。
-- `400` 请检查参数，`401` 请核对密钥与服务出口 IP，`403` 请核对网关范围，`404` 表示接口未启用、对象不可用或不在授权范围，`405` 表示方法不受支持。
+- `400` 请检查参数，`401` 请核对服务凭据、受众、主体 ID 与服务出口 IP，`403` 请核对网关范围，`404` 表示接口未启用、对象不可用或不在授权范围，`405` 表示方法不受支持。
 - 每个调用服务合计每分钟最多 120 次请求。收到 `429` 请按 `Retry-After` 指示的秒数等待。遇到 `502`、`503` 或连接中断，丢弃未完成文件，有限次退避重试。

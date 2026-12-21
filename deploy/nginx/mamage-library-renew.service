@@ -1,0 +1,11 @@
+[Unit]
+Description=Renew MaMage's internal library certificate
+After=nginx.service
+
+[Service]
+Type=oneshot
+WorkingDirectory=/etc/mamage-library-tls
+ExecStart=/etc/mamage-library-tls/issue renew
+UMask=0077
+PrivateTmp=true
+NoNewPrivileges=true

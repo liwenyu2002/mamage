@@ -83,7 +83,12 @@ test('Vite proxies reads, blocks production writes, renders the shared template 
     await docs.getByRole('button', { name: 'Python' }).click();
     assert.match(await docs.locator('article:visible pre[data-code]:visible').textContent(), /urlencode/);
     await docs.getByRole('button', { name: '接口目录' }).click();
-    assert.equal(await docs.locator('nav .method').count(), 7);
+    assert.equal(await docs.locator('nav .method').count(), 8);
+    await docs.locator('nav a[href="#getIdentity"]').click();
+    await docs.locator('article[data-id="getIdentity"]').waitFor({ state: 'visible' });
+    assert.match(await docs.locator('article:visible .examples').textContent(), /service_account_azp/);
+    assert.ok(await docs.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+    await docs.getByRole('button', { name: '接口目录' }).click();
     await docs.locator('nav a[href="#downloadPhoto"]').click();
     await docs.waitForURL('**/docs/library#downloadPhoto');
     await docs.locator('article[data-id="downloadPhoto"]').waitFor({ state: 'visible' });

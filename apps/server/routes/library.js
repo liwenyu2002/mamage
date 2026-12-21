@@ -5,6 +5,7 @@ const storage = require('../lib/cos_storage');
 const { id, deliveryTags, safeText } = require('../lib/college_window_policy');
 const { originalObject } = require('../lib/college_window_media');
 const { libraryConfig, libraryClient } = require('../lib/library_policy');
+const { createServiceVerifier } = require('../lib/keycloak_service');
 const { createRateLimit } = require('../lib/shared_rate_limit');
 const { boundedMediaStream, isMediaErrorDocument } = require('../lib/media_read_stream');
 const repo = require('../lib/queries/library');
@@ -57,9 +58,10 @@ async function sendFile(res, store, file, photoId) {
   }
 }
 
-function createLibraryRouter({ env = process.env, db = pool, store = storage, limiter = createRateLimit('library-read') } = {}) {
+function createLibraryRouter({ env = process.env, db = pool, store = storage, limiter = createRateLimit('library-read'), oidc } = {}) {
   const router = express.Router();
   const config = libraryConfig(env);
+  const verify = config?.issuer && createServiceVerifier({ issuer:config.issuer, audience:'mamage-library', oidc });
   if (!config && (env.MAMAGE_LIBRARY_SERVICES || env.MAMAGE_LIBRARY_GATEWAY)) {
     console.error('[library] invalid service configuration, access disabled');
   }
@@ -67,7 +69,9 @@ function createLibraryRouter({ env = process.env, db = pool, store = storage, li
   async function requireLibraryClient(req, res, next) {
     res.set({ 'Cache-Control':'private, no-store', 'X-Content-Type-Options':'nosniff' });
     if (!config) return missing(res);
-    const client = libraryClient(config,req);
+    let client;
+    try { client = await libraryClient(config,req,verify); }
+    catch { return res.status(503).json({error:'IDENTITY_UNAVAILABLE'}); }
     if (!client) return res.set('WWW-Authenticate','Bearer realm="library"').status(401).json({error:'UNAUTHORIZED'});
     res.once('finish', () => {
       if (env.REQUEST_LOGS !== '0') console.info('[library]', client.name, req.route?.path || '-', res.locals.workspaceId || '-', res.statusCode);
@@ -77,11 +81,17 @@ function createLibraryRouter({ env = process.env, db = pool, store = storage, li
       const rate = await limiter.take(client.name, 120, 60000);
       if (!rate.allowed) return res.set('Retry-After', String(rate.retryAfterSec)).status(429).json({error:'RATE_LIMITED'});
       res.locals.grant = client.workspaces;
+      res.locals.identity = { name:'svc:' + (client.keycloak?.azp || client.name),
+        is_service_account:true, service_account_azp:client.keycloak?.azp ?? null, readOnly:true, isAdmin:false };
       next();
     } catch (error) { next(error); }
   }
 
   router.use(requireLibraryClient);
+  router.get('/identity', (req,res) => {
+    if (Object.keys(req.query).length) return invalid(res);
+    res.json(res.locals.identity);
+  });
   router.get('/workspaces', async (req,res,next) => {
     const params = paging(req.query);
     if (!params) return invalid(res);

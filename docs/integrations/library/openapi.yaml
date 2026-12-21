@@ -1,9 +1,9 @@
 openapi: 3.0.3
 info:
   title: MaMage 校内图库只读 API
-  version: 1.0.0
+  version: 1.1.0
   description: |
-    校内后端按服务密钥与来源地址授权。请将服务器地址换成管理员提供的内网入口。
+    校内后端按服务身份与来源地址授权。请将服务器地址换成管理员提供的内网 HTTPS 入口。
     每个服务每分钟最多 120 次请求。列表按 ID 递增，nextCursor 为 null 时结束。
     所有照片读取均排除私有相册、限制外发的内容、跨组共享副本和视频。
 servers:
@@ -12,6 +12,28 @@ servers:
 security:
   - serviceKey: []
 paths:
+  /identity:
+    get:
+      summary: 核对当前只读服务身份，无需读取图库数据
+      operationId: getIdentity
+      parameters: []
+      responses:
+        '200':
+          description: 已认证的服务
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [name, is_service_account, service_account_azp, readOnly, isAdmin]
+                properties:
+                  name: { type: string, example: 'svc:newsdesk' }
+                  is_service_account: { type: boolean, enum: [true] }
+                  service_account_azp: { type: string, nullable: true, description: Keycloak 客户端 ID，静态服务密钥返回 null }
+                  readOnly: { type: boolean, enum: [true] }
+                  isAdmin: { type: boolean, enum: [false] }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+        default: { $ref: '#/components/responses/Error' }
   /workspaces:
     get:
       summary: 列出授权且未归档的工作空间
@@ -159,7 +181,7 @@ components:
     serviceKey:
       type: http
       scheme: bearer
-      description: 管理员为调用服务单独配置的密钥，仅由服务端持有。
+      description: 已登记服务通过 client_credentials 获取的 Keycloak 访问令牌（aud 包含 mamage-library），或独立授权的服务密钥。仅由后端持有。
   parameters:
     Workspace:
       name: workspaceId
@@ -219,7 +241,7 @@ components:
         downloadPath:
           type: string
           nullable: true
-          description: 从站点根目录开始的路径，仍需服务密钥。没有可用原图地址时返回 null。
+          description: 从站点根目录开始的路径，仍需服务认证。没有可用原图地址时返回 null。
     Error:
       type: object
       required: [error]

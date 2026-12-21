@@ -19,6 +19,7 @@ const icons = {
 const icon = name => `<svg class="icon i-${name}" viewBox="0 0 24 24" aria-hidden="true"><path d="${icons[name]}"/></svg>`;
 const method = '<span class="method">GET</span>';
 const titles = {
+  getIdentity: '核对服务身份',
   listWorkspaces: '列出工作空间', listAlbums: '列出相册', getAlbum: '相册详情',
   listPhotos: '列出照片', searchPhotos: '搜索照片', getPhoto: '照片详情', downloadPhoto: '下载原图',
 };
@@ -27,6 +28,7 @@ const hints = {
   limit: '每页 1 至 100 条，默认 50 条。',
 };
 const notes = {
+  getIdentity: '检查服务身份与只读标记，不查询图库。使用 Keycloak 时，service_account_azp 应为自己的客户端 ID。使用静态服务密钥时该字段为 null。',
   listWorkspaces: '返回服务获授权的未归档工作空间。拥有全部空间权限时，列表会包含以后新增的空间。',
   listAlbums: '按 ID 升序返回当前空间可读取的相册，包括空相册。',
   getAlbum: '读取当前空间内一个相册的名称、活动日期和描述。要查看相册中的照片，请用相册 ID 查询照片列表。',
@@ -83,14 +85,15 @@ function parameters(params) {
 
 const intro = `<div class="steps">
   <section><h2>配置服务凭据</h2><p>向管理员提供出口 IP 和所需工作空间，在后端配置以下变量。</p>
-    <p><code>MAMAGE_ORIGIN</code> 校内 HTTPS 根地址，去掉末尾的 /。<br><code>MAMAGE_API_KEY</code> 服务专用密钥，仅保存在后端。</p></section>
-  <section><h2>发送第一个请求</h2><p>在后端运行示例，通过 Bearer 认证后即可获取<a href="#listWorkspaces">工作空间列表</a>。</p></section>
+    <p><code>MAMAGE_ORIGIN</code> 校内 HTTPS 根地址，去掉末尾的 /。<br><code>MAMAGE_API_KEY</code> 示例中使用的短期访问令牌或独立服务密钥。</p></section>
+  <section><h2>发送第一个请求</h2><p>先<a href="#getIdentity">核对服务身份</a>，再获取<a href="#listWorkspaces">工作空间列表</a>。使用 Keycloak 时请先查看<a href="#rules">认证说明</a>。</p></section>
   <section><h2>查询照片并下载</h2><p>将空间 <code>id</code> 填入 <code>workspaceId</code>，即可<a href="#listAlbums">查看相册</a>或<a href="#searchPhotos">搜索照片</a>。用照片 ID <a href="#downloadPhoto">下载原图</a>。</p></section>
 </div>`;
 
 function rules(prefix) {
   return `<h2>认证与地址</h2><p>使用管理员提供的 HTTPS 根地址，拼接各接口展示的完整路径。接口只支持 GET，所有请求都需要以下认证头，来源 IP 也必须在授权范围内。</p>
-  <pre class="line">Authorization: Bearer &lt;服务密钥&gt;</pre>
+  <pre class="line">Authorization: Bearer &lt;访问令牌或服务密钥&gt;</pre>
+  <p>使用 Keycloak 时，先登记客户端 ID 和服务账号的 sub。后端用自己的客户端凭据通过 <code>client_credentials</code> 获取 <code>access_token</code>，受众必须包含 <code>mamage-library</code>。令牌到期前重新获取。请勿向图库发送客户端密钥或用户登录令牌。</p>
   <p>统一路径前缀为 <code>${escape(prefix)}</code>。示例中的 ID 均为演示值。</p>
   <h2>数据范围</h2><p>服务可以获准读取指定空间或全部工作空间。每次查询相册或照片时指定一个空间。仅提供空间自有内容，排除私有相册、跨组共享副本、视频及限制外发或需要脱敏的照片。照片描述和标签经过筛选。</p>
   <h2>分页</h2><p>列表按 ID 升序排列，默认每页 50 条，最多 100 条。第一页省略 <code>after</code>。下一页保持原筛选条件，将上页的 <code>nextCursor</code> 传给 <code>after</code>，直到游标为 <code>null</code>。</p>
@@ -99,7 +102,7 @@ function rules(prefix) {
 
 const errors = [
   [400, '请求参数错误', '核对 ID、分页范围和关键词。'],
-  [401, '认证失败', '确认服务密钥和校内出口 IP。无需用户登录。'],
+  [401, '认证失败', '确认校内出口 IP 和服务凭据。使用 Keycloak 时核对令牌有效期、受众及服务账号。'],
   [403, '网关拒绝访问', '核对内网入口、来源地址及请求方法。'],
   [404, '资源不可用', '确认服务已开通，资源存在且属于授权空间。'],
   [405, '方法错误', '所有接口只接受 GET。'],
@@ -117,6 +120,7 @@ function renderApiDocs(script) {
   const photo = { id: 178, albumId: album.id, albumName: album.name, title: '社团合影', description: null,
     tags: ['合影'], captureDate: album.eventDate, downloadPath: prefix + '/workspaces/12/photos/178/download' };
   const responses = {
+    getIdentity: { name:'svc:newsdesk', is_service_account:true, service_account_azp:'newsdesk', readOnly:true, isAdmin:false },
     listWorkspaces: { workspaces: [{ id: 12, name: '校园影像', organizationId: 2, organizationName: '示例学院' }], nextCursor: null },
     listAlbums: { albums: [album], nextCursor: null }, getAlbum: album,
     listPhotos: { photos: [photo], nextCursor: null }, getPhoto: photo,
@@ -140,13 +144,13 @@ function renderApiDocs(script) {
   });
   const pages = [
     { id: 'start', title: '快速开始', icon: 'book', summary: '校内服务可查询相册、搜索照片和下载原图。', body: intro,
-      sample: entries.find(e => e.id === 'listWorkspaces').sample },
+      sample: entries.find(e => e.id === 'getIdentity').sample },
     ...entries,
     { id: 'rules', title: '调用规则', icon: 'settings', body: rules(prefix) },
     { id: 'errors', title: '状态码', icon: 'status', summary: '成功的请求返回 HTTP 200。以下是常见错误及处理方式。', body: `<dl class="errors">${errors}</dl>` },
   ];
   const logo = dataUri('image/svg+xml', read('../public/favicon.svg'));
-  const menu = pages.map(p => `${p.id === 'listWorkspaces' ? '<h2>接口参考</h2>' : p.id === 'rules' ? '<h2>通用说明</h2>' : ''}
+  const menu = pages.map(p => `${p.id === 'getIdentity' ? '<h2>接口参考</h2>' : p.id === 'rules' ? '<h2>通用说明</h2>' : ''}
     <a href="#${p.id}">${p.icon ? icon(p.icon) : method}${p.title}</a>`).join('');
   const articles = pages.map((p, i) => {
     const next = pages[i + 1] || pages[0];
