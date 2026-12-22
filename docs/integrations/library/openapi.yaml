@@ -181,7 +181,7 @@ components:
     serviceKey:
       type: http
       scheme: bearer
-      description: 已登记服务通过 client_credentials 获取的 Keycloak 访问令牌（aud 包含 mamage-library），或独立授权的服务密钥。仅由后端持有。
+      description: 已登记服务通过 client_credentials 获取的 Keycloak 访问令牌（默认 aud 包含 mamage-library），或独立授权的服务密钥。仅由后端持有。
   parameters:
     Workspace:
       name: workspaceId

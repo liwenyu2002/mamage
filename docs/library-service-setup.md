@@ -17,7 +17,8 @@
 
 - `MAMAGE_LIBRARY_GATEWAY` 填 API 进程看到的校内专用反向代理直连 IPv4。确认是受控入口，不使用共享客户端 NAT 地址。
 - `MAMAGE_LIBRARY_SERVICES` 填 JSON 数组字符串。服务名须唯一，每项只能填写 `keycloak` 或 `tokenSha256`。客户端 ID、主体 ID 和密钥摘要各自不能重复。来源 peers 只允许 10.0.0.0/8 范围内的 IPv4 或 CIDR，多条用英文逗号分隔。优先使用单个出口 IP。
-- 使用 Keycloak 时，`OIDC_ISSUER` 必须为受信任的 HTTPS realm。服务只从该 realm 获取发现文档和签名公钥。核对 RS256 签名、签发方、有效期、Bearer 类型和受众 `mamage-library` 后，再精确匹配 `azp` 和 `sub`。用户会话不能代替服务认证。签名密钥缓存 60 秒。
+- 使用 Keycloak 时，`OIDC_ISSUER` 必须为受信任的 HTTPS realm。服务只从该 realm 获取发现文档和签名公钥。默认核对 RS256 签名、签发方、有效期、Bearer 类型和受众 `mamage-library` 后，再精确匹配 `azp` 和 `sub`。用户会话不能代替服务认证。签名密钥缓存 60 秒。
+- 仅在双方约定兼容默认受众时设置 `MAMAGE_LIBRARY_ACCOUNT_AZP`。它必须匹配授权列表中一个服务的 `keycloak.azp`，该服务的 `peers` 必须是单个 IPv4。撤销此服务时同步移除此变量。参见 [PhotoStory 兼容配置和诊断](photostory-interoperability.md)。
 
 ```json
 [

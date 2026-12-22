@@ -13,7 +13,7 @@
 | `OIDC_ISSUER`、`OIDC_CLIENT_ID`、`OIDC_CLIENT_SECRET` | 使用 Keycloak 时，从调用服务自己的后端配置读取可信 HTTPS realm 和客户端凭据 |
 | `MAMAGE_API_KEY` | 使用独立服务密钥时配置。文档页的通用 Bearer 示例也可用短期访问令牌代入此变量 |
 
-使用 Keycloak 时，登记服务账号的 `azp` 和 `sub`，启用服务账号并配置 `mamage-library` 受众。后端向本校 Keycloak 的 `/realms/{realm}/protocol/openid-connect/token` 提交 `client_credentials` 请求，用返回的 `access_token` 访问图库。令牌在内存缓存，到期前重新获取。仅将客户端密钥发送给可信的 SSO，避免凭据进入前端代码、URL、仓库或日志。
+使用 Keycloak 时，登记服务账号的 `azp` 和 `sub`，默认配置 `mamage-library` 受众。如果学校只签发 `aud=account` 的服务令牌，需由图库管理员为该账号和固定校内出口单独启用兼容配置。后端向本校 Keycloak 的 `/realms/{realm}/protocol/openid-connect/token` 提交 `client_credentials` 请求，用返回的 `access_token` 访问图库。令牌在内存缓存，到期前重新获取。仅将客户端密钥发送给可信的 SSO，避免凭据进入前端代码、URL、仓库或日志。
 
 每次请求均使用 `Authorization: Bearer <访问令牌或服务密钥>`。无需用户登录或填写来源地址。以下是独立密钥示例。
 

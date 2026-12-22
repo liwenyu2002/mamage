@@ -40,6 +40,22 @@ test('remote transcription requires a reachable endpoint and a separate strong s
   assert.equal(checkContainerConfig({ ...env, VIDEO_TRANSCRIPT_SERVICE_URL: 'http://localhost:8009' }).length, 1);
 });
 
+test('account compatibility requires an explicit registered caller with a single peer', () => {
+  const client = {name:'photostory',keycloak:{azp:'story-fixture',sub:'service-story'},workspaces:'*'};
+  const env = {...valid(),OIDC_ISSUER:'https://auth.example.invalid/realms/test',
+    MAMAGE_LIBRARY_GATEWAY:'10.42.0.1',MAMAGE_LIBRARY_ACCOUNT_AZP:'story-fixture',
+    MAMAGE_PHOTOSTORY_ACCOUNT_SUB:'service-mamage'};
+  const check = (peers, extra = {}) => checkContainerConfig({...env,
+    MAMAGE_LIBRARY_SERVICES:JSON.stringify([{...client,peers}]),...extra});
+  assert.deepEqual(check('10.17.3.4'),[]);
+  assert.match(checkContainerConfig({...valid(),MAMAGE_LIBRARY_ACCOUNT_AZP:'other'}).join(' '),/MAMAGE_LIBRARY_ACCOUNT_AZP/);
+  for (const bad of ['10.17.3.4,10.17.3.5','10.17.0.0/16']) {
+    assert.match(check(bad).join(' '),/MAMAGE_LIBRARY_ACCOUNT_AZP/);
+  }
+  assert.match(check('10.17.3.4',{MAMAGE_LIBRARY_ACCOUNT_AZP:'another'}).join(' '),/MAMAGE_LIBRARY_ACCOUNT_AZP/);
+  assert.match(check('10.17.3.4',{MAMAGE_PHOTOSTORY_ACCOUNT_SUB:'*'}).join(' '),/MAMAGE_PHOTOSTORY_ACCOUNT_SUB/);
+});
+
 test('library clients are optional, explicit, and confined to the school network', () => {
   const client = { name:'catalog', peers:'10.17.3.4,10.18.0.0/16', tokenSha256:'a'.repeat(64), workspaces:'*' };
   const config = changes => ({...valid(), MAMAGE_LIBRARY_GATEWAY:'10.42.0.1',

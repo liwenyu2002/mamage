@@ -20,15 +20,20 @@ async function checkPhotoStory({ env = process.env, request = fetch } = {}) {
       ? { ok:false, stage:'sso', status:err.status, error:'CLIENT_GRANT_DENIED' }
       : { ok:false, stage:'sso', error:'TOKEN_UNAVAILABLE' };
   }
-  const verify = createServiceVerifier({ issuer, audience:'story-api', oidc });
+  const accountCaller = env.MAMAGE_PHOTOSTORY_ACCOUNT_SUB
+    ? { azp:cfg.clientId, sub:env.MAMAGE_PHOTOSTORY_ACCOUNT_SUB } : undefined;
+  const verify = createServiceVerifier({ issuer, audience:'story-api', accountCaller, oidc });
   try {
     const caller = await verify(token);
-    if (caller?.azp !== cfg.clientId) return { ok:false, stage:'verify', error:'INVALID_STORY_ACCESS_TOKEN' };
+    if (caller?.azp !== cfg.clientId || (accountCaller && caller.sub !== accountCaller.sub)) {
+      return { ok:false, stage:'verify', error:'INVALID_STORY_ACCESS_TOKEN' };
+    }
   } catch { return { ok:false, stage:'verify', error:'SIGNING_KEYS_UNAVAILABLE' }; }
 
   try {
     const response = await request(IDENTITY, {
-      method:'GET', redirect:'error', signal:AbortSignal.timeout(cfg.timeoutMs),
+      // A cold PhotoStory instance can make two sequential 10s discovery/JWKS requests.
+      method:'GET', redirect:'error', signal:AbortSignal.timeout(Math.max(25000,cfg.timeoutMs)),
       headers:{ Authorization:'Bearer ' + token, Accept:'application/json' }
     });
     if (response.status !== 200) {

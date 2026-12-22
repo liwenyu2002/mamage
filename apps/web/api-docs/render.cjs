@@ -93,7 +93,7 @@ const intro = `<div class="steps">
 function rules(prefix) {
   return `<h2>认证与地址</h2><p>使用管理员提供的 HTTPS 根地址，拼接各接口展示的完整路径。接口只支持 GET，所有请求都需要以下认证头，来源 IP 也必须在授权范围内。</p>
   <pre class="line">Authorization: Bearer &lt;访问令牌或服务密钥&gt;</pre>
-  <p>使用 Keycloak 时，先登记客户端 ID 和服务账号的 sub。后端用自己的客户端凭据通过 <code>client_credentials</code> 获取 <code>access_token</code>，受众必须包含 <code>mamage-library</code>。令牌到期前重新获取。请勿向图库发送客户端密钥或用户登录令牌。</p>
+  <p>使用 Keycloak 时，先登记客户端 ID 和服务账号的 sub。后端用自己的客户端凭据通过 <code>client_credentials</code> 获取 <code>access_token</code>，默认要求受众包含 <code>mamage-library</code>。仅经单独登记的服务账号可从固定校内出口使用默认 <code>account</code> 受众。令牌到期前重新获取。请勿向图库发送客户端密钥或用户登录令牌。</p>
   <p>统一路径前缀为 <code>${escape(prefix)}</code>。示例中的 ID 均为演示值。</p>
   <h2>数据范围</h2><p>服务可以获准读取指定空间或全部工作空间。每次查询相册或照片时指定一个空间。仅提供空间自有内容，排除私有相册、跨组共享副本、视频及限制外发或需要脱敏的照片。照片描述和标签经过筛选。</p>
   <h2>分页</h2><p>列表按 ID 升序排列，默认每页 50 条，最多 100 条。第一页省略 <code>after</code>。下一页保持原筛选条件，将上页的 <code>nextCursor</code> 传给 <code>after</code>，直到游标为 <code>null</code>。</p>

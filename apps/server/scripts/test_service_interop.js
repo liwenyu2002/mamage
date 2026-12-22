@@ -25,10 +25,10 @@ test('only explicitly bound service accounts can use the library', () => {
   assert.equal(libraryConfig({...env,MAMAGE_LIBRARY_SERVICES:JSON.stringify([service,duplicate])}),null);
 });
 
-async function endpoint(t, oidc) {
+async function endpoint(t, oidc, settings = env) {
   const app = express();
   const charges = [];
-  app.use('/library',createLibraryRouter({env,oidc,db:{},store:{},
+  app.use('/library',createLibraryRouter({env:settings,oidc,db:{},store:{},
     limiter:{ async take(name) { charges.push(name); return {allowed:true}; } }}));
   const server = app.listen(0,'127.0.0.1');
   t.after(() => server.close());
@@ -67,6 +67,49 @@ test('Story → MaMage checks peer, signature, subject, service audience and rea
   assert.deepEqual(charges,['photostory','photostory']);
 });
 
+test('only the designated machine on its fixed peer can use the Keycloak account audience', async t => {
+  const {sign,oidc} = serviceIssuerFixture();
+  const second = {...service,name:'second',keycloak:{azp:'another',sub:'other-service'}};
+  const settings = {...env,MAMAGE_LIBRARY_SERVICES:JSON.stringify([service,second]),
+    MAMAGE_LIBRARY_ACCOUNT_AZP:service.keycloak.azp};
+  const {call,charges} = await endpoint(t,oidc,settings);
+  const token = sign({aud:'account'});
+  const response = await call(token);
+  assert.equal(response.status,200);
+  assert.deepEqual(await response.json(),{name:'svc:story-fixture',service_account_azp:'story-fixture',
+    is_service_account:true,isAdmin:false,readOnly:true});
+  assert.equal((await call(sign({aud:['account']}))).status,200);
+  assert.equal((await call(token,'POST')).status,405);
+  assert.equal((await call(token,'GET','10.5.1.3')).status,401);
+  for (const other of [second.keycloak,{sub:'ordinary-user'},{azp:'another'},{typ:'ID'},
+    {exp:1},{iss:issuer+'-other'},{aud:undefined},{aud:'unrelated'},{aud:['unrelated','account']}]) {
+    assert.equal((await call(sign({aud:'account',...other}))).status,401);
+  }
+  assert.equal((await call(serviceIssuerFixture().sign({aud:'account'}))).status,401);
+  assert.equal((await call(sign({...second.keycloak,aud:['account','mamage-library']}))).status,200);
+  assert.deepEqual(charges,['photostory','photostory','second']);
+  const strict = await endpoint(t,oidc);
+  assert.equal((await strict.call(token)).status,401);
+});
+
+test('identity diagnostics distinguish rejection causes without logging credentials or claims', async t => {
+  const lines = [];
+  t.mock.method(console,'info',(...args) => lines.push(args.join(' ')));
+  const {sign,oidc} = serviceIssuerFixture();
+  const {call} = await endpoint(t,oidc,{...env,MAMAGE_LIBRARY_IDENTITY_LOGS:'1'});
+  for (const [claims,reason] of [[{aud:'account'},'audience'],[{iss:issuer+'/wrong'},'issuer'],
+    [{sub:'private-subject'},'subject'],[{azp:'other-client'},'client'],[{exp:1},'expired']]) {
+    const response = await call(sign(claims));
+    assert.deepEqual(await response.json(),{error:'UNAUTHORIZED'});
+    assert.deepEqual(lines.splice(0),['[library] /identity 401 '+reason]);
+  }
+  assert.equal((await call(serviceIssuerFixture().sign())).status,401);
+  assert.equal((await call(sign(),'GET','10.5.1.3')).status,401);
+  assert.equal((await call(sign())).status,200);
+  assert.deepEqual(lines,['[library] /identity 401 signature','[library] /identity 401 peer',
+    '[library] /identity 200 matched']);
+});
+
 test('SSO outages do not expose upstream data or grant access', async t => {
   const oidc = createOidcClient({ request:async () => { throw Error('private upstream details'); } });
   const {call} = await endpoint(t,oidc);
@@ -98,6 +141,24 @@ test('MaMage → Story only sends a verified service token to the fixed identity
     assert.equal(get.body,undefined);
     assert.ok(!JSON.stringify(get).includes(env.OIDC_CLIENT_SECRET));
   }
+});
+
+test('the operator check only uses account tokens from the pinned MaMage service account', async () => {
+  const f = serviceIssuerFixture();
+  const settings = {...env,MAMAGE_PHOTOSTORY_ACCOUNT_SUB:'service-mamage'};
+  const check = claims => {
+    const access_token = f.sign({azp:'mamage',sub:'service-mamage',aud:'account',...claims});
+    f.grant = () => Response.json({token_type:'bearer',access_token});
+    return checkPhotoStory({env:settings,request:f.request});
+  };
+  f.identity = () => Response.json(machine);
+  assert.equal((await check({})).ok,true);
+  assert.equal((await check({aud:'story-api'})).ok,true);
+  for (const invalid of [{sub:'person'},{azp:'other'},{aud:'unrelated'},{aud:['account','unrelated']},
+    {sub:'another',aud:'story-api'},{aud:undefined},{exp:1}]) {
+    assert.equal((await check(invalid)).stage,'verify');
+  }
+  assert.equal(f.calls.filter(c=>c.url===story).length,2);
 });
 
 test('outgoing check stops at failed grants and misdirected tokens, rejects human or admin identities', async () => {

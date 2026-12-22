@@ -2,7 +2,7 @@
 
 两个后端各用自己的客户端凭据，向学校 Keycloak 换取短期访问令牌。双方只需交换客户端 ID、服务账号主体 ID、受众及网络入口信息。请勿转发客户端密钥、访问令牌、个人登录凭据或整份环境配置。
 
-| 发起方 | 接收方 | 服务客户端 ID | 令牌受众 | 验收请求 | 成功身份 |
+| 发起方 | 接收方 | 服务客户端 ID | 默认令牌受众 | 验收请求 | 成功身份 |
 | --- | --- | --- | --- | --- | --- |
 | MaMage | PhotoStory | `mamage` | `story-api` | `GET /api/v1/auth/user` | `svc:mamage` |
 | PhotoStory | MaMage | `<实际客户端 ID>` | `mamage-library` | `GET /api/integrations/library/v1/identity` | `svc:<实际客户端 ID>` |
@@ -10,6 +10,16 @@
 ## 1. SSO 管理员
 
 在学校统一认证的 realm 中确认两个客户端的 Client authentication 和 Service accounts roles 已开启。核实 PhotoStory 实际用于后台调用的客户端 ID，分别提供两个服务账号的稳定主体 ID（令牌中的 `sub`），与普通用户账号区分。请按表中方向为服务账号发放包含目标受众的访问令牌，可使用仅分配给相应服务账号的客户端角色和 Audience Resolve 映射。不要为普通登录用户授予服务权限。参见 [Keycloak 服务账号说明](https://www.keycloak.org/docs/latest/server_admin/index.html#_service_accounts)。
+
+### 学校默认受众的兼容配置
+
+如果学校只签发 `aud=account` 的服务令牌，双方可在确认服务主体后分别启用以下设置。默认关闭。只接受唯一受众为 `account` 的兼容令牌，或含表中目标受众的正常令牌。缺失受众和仅包含其他服务受众的令牌仍会被拒绝。
+
+- PhotoStory 调用 MaMage 时，将 `MAMAGE_LIBRARY_ACCOUNT_AZP` 设为下方服务登记中的客户端 ID。该登记必须绑定一个固定的校内 IPv4 和服务账号 `sub`。签名、签发方、有效期、令牌类型、入口和读权限仍会校验。
+- MaMage 调用 PhotoStory 时，将 `MAMAGE_PHOTOSTORY_ACCOUNT_SUB` 设为 **MaMage 自己** 的服务账号主体 ID。检查脚本只接受本客户端向学校 SSO 新申请的机器令牌，且只向固定的 PhotoStory 身份接口发起 GET。
+- 排查联调时可设置 `MAMAGE_LIBRARY_IDENTITY_LOGS=1`。图库身份接口会记录状态码和固定类别，例如 `audience`、`client`、`subject`、`peer` 或 `matched`，不写入令牌或主体值。
+
+兼容期间，服务令牌本身不能证明目标 API。双方完成专用受众映射并验证新令牌后，移除对应的兼容配置，更新 API 实例，再按下文验收。
 
 ## 2. MaMage 访问 PhotoStory
 

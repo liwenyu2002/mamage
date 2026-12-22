@@ -63,6 +63,17 @@ async function main() {
     const story = sign();
     const call = await serve([original,all,service],{oidc});
     const root = '/workspaces/' + w;
+    const account = sign({aud:'account'});
+    assert.equal((await call('/identity',account)).status,401);
+    const compatible = await serve([service],{oidc,env:{
+      REQUEST_LOGS:'0', OIDC_ISSUER:issuer, MAMAGE_LIBRARY_GATEWAY:'127.0.0.1',
+      MAMAGE_LIBRARY_SERVICES:JSON.stringify([service]), MAMAGE_LIBRARY_ACCOUNT_AZP:service.keycloak.azp
+    }});
+    const results = await compatible(root+'/search?q=社团%20对弈',account);
+    assert.equal(results.status,200);
+    assert.deepEqual((await results.json()).photos.map(x=>x.id),[p2]);
+    assert.equal((await compatible(root+'/albums/'+personal,account)).status,404);
+    assert.equal((await compatible(root+'/photos/'+p1,account,{method:'DELETE'})).status,405);
     const json = async (path, token) => {
       const res = await call(path,token);
       assert.equal(res.status,200, path + ' ' + await res.clone().text());
@@ -121,6 +132,7 @@ async function main() {
       assert.equal((await call(root+'/photos/'+id)).status,404);
       assert.equal((await call(root+'/photos/'+id+'/download',allSecret)).status,404);
       assert.equal((await call(root+'/photos/'+id+'/download',story)).status,404);
+      assert.equal((await compatible(root+'/photos/'+id+'/download',account)).status,404);
     }
     assert.equal(reads.length,0);
     const downloaded = await call(payload.photos[0].downloadPath.replace('/api/integrations/library/v1',''));
@@ -129,12 +141,14 @@ async function main() {
     assert.equal(await downloaded.text(),'photo bytes');
     assert.equal(reads.length,1);
     assert.equal(await (await call(root+'/photos/'+p1+'/download',story)).text(),'photo bytes');
+    assert.equal(await (await compatible(root+'/photos/'+p1+'/download',account)).text(),'photo bytes');
     await conn.query('UPDATE photos SET tags=JSON_ARRAY(?) WHERE id=?',['保密',p1]);
+    assert.equal((await compatible(root+'/photos/'+p1+'/download',account)).status,404);
     assert.equal((await call(root+'/photos/'+p1+'/download',story)).status,404);
     assert.equal((await call(root+'/photos/'+p1+'/download')).status,404);
     await conn.query('UPDATE photos SET url=? WHERE id=?',['uploads/units/'+other+'/file.jpg',p2]);
     assert.equal((await call(root+'/photos/'+p2+'/download')).status,404);
-    assert.equal(reads.length,2);
+    assert.equal(reads.length,3);
     const throttled = await serve([original],{ limiter:{ take:async()=>({allowed:false,retryAfterSec:5}) } });
     const response = await throttled('/workspaces');
     assert.equal(response.status,429);

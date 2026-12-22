@@ -61,7 +61,9 @@ async function sendFile(res, store, file, photoId) {
 function createLibraryRouter({ env = process.env, db = pool, store = storage, limiter = createRateLimit('library-read'), oidc } = {}) {
   const router = express.Router();
   const config = libraryConfig(env);
-  const verify = config?.issuer && createServiceVerifier({ issuer:config.issuer, audience:'mamage-library', oidc });
+  const verify = config?.issuer && createServiceVerifier({
+    issuer:config.issuer, audience:'mamage-library', accountCaller:config.accountCaller, oidc
+  });
   if (!config && (env.MAMAGE_LIBRARY_SERVICES || env.MAMAGE_LIBRARY_GATEWAY)) {
     console.error('[library] invalid service configuration, access disabled');
   }
@@ -69,13 +71,22 @@ function createLibraryRouter({ env = process.env, db = pool, store = storage, li
   async function requireLibraryClient(req, res, next) {
     res.set({ 'Cache-Control':'private, no-store', 'X-Content-Type-Options':'nosniff' });
     if (!config) return missing(res);
-    let client;
-    try { client = await libraryClient(config,req,verify); }
-    catch { return res.status(503).json({error:'IDENTITY_UNAVAILABLE'}); }
+    let client, report;
+    if (env.MAMAGE_LIBRARY_IDENTITY_LOGS === '1' && req.path === '/identity') {
+      let reason = 'invalid-token';
+      report = code => { reason = code; };
+      res.once('finish', () => console.info('[library]', '/identity', res.statusCode, reason));
+    }
+    try { client = await libraryClient(config,req,verify,report); }
+    catch {
+      report?.('identity-unavailable');
+      return res.status(503).json({error:'IDENTITY_UNAVAILABLE'});
+    }
     if (!client) return res.set('WWW-Authenticate','Bearer realm="library"').status(401).json({error:'UNAUTHORIZED'});
-    res.once('finish', () => {
-      if (env.REQUEST_LOGS !== '0') console.info('[library]', client.name, req.route?.path || '-', res.locals.workspaceId || '-', res.statusCode);
-    });
+    report?.('matched');
+    if (!report && env.REQUEST_LOGS !== '0') {
+      res.once('finish', () => console.info('[library]', client.name, req.route?.path || '-', res.locals.workspaceId || '-', res.statusCode));
+    }
     if (req.method !== 'GET') return res.set('Allow','GET').status(405).json({error:'READ_ONLY'});
     try {
       const rate = await limiter.take(client.name, 120, 60000);

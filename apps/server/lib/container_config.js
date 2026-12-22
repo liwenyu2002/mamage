@@ -33,9 +33,15 @@ function checkContainerConfig(env = process.env, exists = fs.existsSync) {
       }
     }
   }
-  if ((env.MAMAGE_LIBRARY_SERVICES || env.MAMAGE_LIBRARY_GATEWAY) &&
+  if ((env.MAMAGE_LIBRARY_SERVICES || env.MAMAGE_LIBRARY_GATEWAY || env.MAMAGE_LIBRARY_ACCOUNT_AZP) &&
     !require('./library_policy').libraryConfig(env)) {
-    errors.push('MAMAGE_LIBRARY_GATEWAY / MAMAGE_LIBRARY_SERVICES: invalid or incomplete library configuration');
+    errors.push('MAMAGE_LIBRARY_GATEWAY / MAMAGE_LIBRARY_SERVICES / MAMAGE_LIBRARY_ACCOUNT_AZP: invalid or incomplete library configuration');
+  }
+  if (env.MAMAGE_PHOTOSTORY_ACCOUNT_SUB && !/^[\w.:-]{1,255}$/.test(env.MAMAGE_PHOTOSTORY_ACCOUNT_SUB)) {
+    errors.push('MAMAGE_PHOTOSTORY_ACCOUNT_SUB: invalid service account subject');
+  }
+  if (env.MAMAGE_LIBRARY_IDENTITY_LOGS && !['0','1'].includes(env.MAMAGE_LIBRARY_IDENTITY_LOGS)) {
+    errors.push('MAMAGE_LIBRARY_IDENTITY_LOGS: expected 0 or 1');
   }
   return [...new Set(errors)];
 }
