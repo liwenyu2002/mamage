@@ -7,6 +7,10 @@ const origin = 'http://activity.test';
 const reportUrl = 'https://news.example.org/post?id=123&source=资料+整理#正文';
 const archiveQuery = '档案专属词';
 const material = '活动要点\n来源：官网新闻 · 春季论坛报道\n' + reportUrl + 'a'.repeat(160);
+const handoffVersion = 'c'.repeat(64);
+const handoffParagraphs = ['主会场开场记录。', '记者选用的原文。', '主会场闭幕记录。'];
+const handoffText = ['单篇总相册材料', reportUrl, '', '存档原文', ...handoffParagraphs].join('\n');
+
 
 // Build the real application in memory. No local env, sign-in or backend is needed.
 async function bundle() {
@@ -38,7 +42,7 @@ async function setup(page, app, allowed, { video = false } = {}) {
     { projectId: 71, title: '会务相册', sectionId: null, sectionName: null },
     { projectId: 72, title: '融媒体相册', sectionId: 8, sectionName: '圆桌交流' },
   ] };
-  const calls = [], units = [], videoChecks = [];
+  const calls = [], units = [], videoChecks = [], handoffChecks = [], photoReads = [];
   const videoReport = {
     text: '已确认的春季圆桌记录。', title: '春季论坛报道', url: reportUrl, hasOriginal: true, version: 'a'.repeat(64),
   };
@@ -48,7 +52,19 @@ async function setup(page, app, allowed, { video = false } = {}) {
   await page.route('**/*', async route => {
     const req = route.request(), url = new URL(req.url()), p = url.pathname;
     if (url.origin !== origin) return route.abort();
+    if (p === '/api/photos/station-items' && req.method() === 'POST') {
+      const { photoIds } = req.postDataJSON();
+      photoReads.push(photoIds);
+      units.push(req.headers()['x-mamage-unit-id']);
+      return route.fulfill({ json: { items: photoIds.toReversed().flatMap(id => id === 104 ? [] : [{
+        id, projectId: id === 105 ? 72 : 73, originalFilename: '主会场原片-' + id,
+        url: '/original-' + id + '.jpg', thumbUrl: '/thumb-' + id + '.jpg',
+      }]) } });
+    }
     if (req.method() !== 'GET') writes.push(p);
+    if (/^\/thumb-\d+\.jpg$/.test(p)) return route.fulfill({
+      contentType: 'image/svg+xml', body: '<svg xmlns="http://www.w3.org/2000/svg" width="32" height="24"/>',
+    });
     if (req.isNavigationRequest()) return route.fulfill({ contentType: 'text/html', body: app.html });
     const asset = app.files.get(p);
     if (asset) return route.fulfill({ contentType: p.endsWith('.css') ? 'text/css' : 'text/javascript', body: asset.code || asset.source });
@@ -82,8 +98,17 @@ async function setup(page, app, allowed, { video = false } = {}) {
       if (p.endsWith('/events') && q) return route.fulfill({ json: { events: [{ ...event, id: 26, name: q }] } });
       if (p.endsWith('/events')) return route.fulfill({ json: { events: [event,
         { ...event, id: 25, date: null, name: '秋季论坛', linkedCount: 0 }] } });
-      if (p.endsWith('/events/27/material') && url.searchParams.get('assetId') === '37') {
-        return route.fulfill({ json: { text: '单篇总相册材料', title: '春季论坛报道', url: reportUrl, hasOriginal: true } });
+      if (p.endsWith('/albums/73/article-photos') && url.searchParams.get('cached') === '1' &&
+          url.searchParams.get('assetId') === '37') {
+        handoffChecks.push('matches');
+        return route.fulfill({ json: { matches: [{ id: 37, state: 'ready', photoIds: [102, 101, 103, 104, 105] }] } });
+      }
+      if (p.endsWith('/events/27/material') && url.searchParams.get('assetId') === '37' &&
+          url.searchParams.get('versioned') === '1') {
+        const version = url.searchParams.get('ifVersion');
+        handoffChecks.push(version);
+        return route.fulfill({ json: version === handoffVersion ? { unchanged: true }
+          : { text: handoffText, title: '春季论坛报道', url: reportUrl, hasOriginal: true, version: handoffVersion } });
       }
       if (video && p.endsWith('/events/24')) return route.fulfill({ json: event });
       if (video && p.endsWith('/events/24/material')) {
@@ -118,7 +143,7 @@ async function setup(page, app, allowed, { video = false } = {}) {
     ] } });
     return route.fulfill({ json: { list: [], total: 0 } });
   });
-  return { calls, videoChecks, videoReport, revisedReport, finishOld: old.resolve, revokeAlbum: () => { revokedAlbum = true; }, verify() {
+  return { calls, videoChecks, videoReport, revisedReport, handoffChecks, photoReads, finishOld: old.resolve, revokeAlbum: () => { revokedAlbum = true; }, verify() {
     assert.deepEqual(errors, []);
     assert.ok(units.every(unit => unit === '11'), '活动资料请求应绑定当前空间');
     assert.deepEqual(writes, [], '查找、预览与追加均不得提交写稿任务');
@@ -240,7 +265,7 @@ async function verifySearch(page, allowed, { calls, finishOld }) {
   assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
 }
 
-async function verifyReportLookup(page, { calls, revokeAlbum }) {
+async function verifyReportLookup(page, { calls, revokeAlbum, handoffChecks, photoReads }) {
   calls.length = 0;
   const original = '未提交的采访草稿';
   const field = page.getByRole('textbox', { name: '写作材料', exact: true });
@@ -284,16 +309,46 @@ async function verifyReportLookup(page, { calls, revokeAlbum }) {
   assert.deepEqual(calls.slice(searchCalls + 1), [['/albums/72/articles/33', null]], '撤权后不回退到其他相册');
   await button(reader, '关闭').click();
 
-  const other = lookup.getByRole('article').filter({ has: button(page, '阅读正文：总相册') });
-  await button(other, '用于写稿').click();
+  await button(lookup, '阅读正文：总相册').click();
+  await reader.getByText('已确认的总相册记录').waitFor();
+  await button(reader, '用于写稿').click();
   await page.waitForURL(origin + '/function/news');
   const preview = page.getByRole('dialog', { name: '预览活动资料' });
-  await preview.getByText('单篇总相册材料', { exact: true }).waitFor();
+  await preview.getByText(handoffText, { exact: true }).waitFor();
   assert.equal(await field.inputValue(), original);
-  const append = button(preview, '追加到写作材料');
-  await append.click();
+  assert.deepEqual(handoffChecks, [null]);
+
+  await button(preview, '选段追加').click();
+  const excerpt = page.getByRole('dialog', { name: '选择报道原文段落' });
+  await excerpt.getByRole('checkbox', { name: handoffParagraphs[1], exact: true }).check();
+  await button(excerpt, '确认选段').click();
+  await excerpt.waitFor({ state: 'detached' });
+  await button(preview, '同时选用本册匹配照片').click();
+  const matches = preview.getByRole('region', { name: '本册匹配照片' });
+  await matches.getByText('本册可用 3 张 · 已在写作材料 0 张 · 本次选用 0 张').waitFor();
+  assert.deepEqual(await matches.getByRole('listitem').allTextContents(), [
+    '1. 主会场原片-102', '2. 主会场原片-101', '3. 主会场原片-103',
+  ]);
+  await matches.getByRole('checkbox', { name: /主会场原片-101/ }).check();
+  await matches.getByRole('checkbox', { name: /主会场原片-102/ }).check();
+  await matches.getByText(/本次选用 2 张/).waitFor();
+  assert.equal(await field.inputValue(), original, '确认追加前应保留原材料');
+  await button(preview, '追加到写作材料').click();
   await preview.waitFor({ state: 'detached' });
-  assert.equal(await field.inputValue(), original + '\n\n单篇总相册材料');
+
+  const expectedMaterial = [original, handoffParagraphs[1], reportUrl].join('\n\n');
+  assert.equal(await field.inputValue(), expectedMaterial);
+  assert.deepEqual(handoffChecks, [null, 'matches', 'matches', handoffVersion]);
+  assert.deepEqual(photoReads, [[102, 101, 103, 104, 105], [102, 101]]);
+  const readDraft = text => Object.values(localStorage).map(raw => {
+    try { return JSON.parse(raw); } catch { return null; }
+  }).find(draft => draft?.formValues?.sourceMaterial === text);
+  await page.waitForFunction(readDraft, expectedMaterial);
+  const saved = await page.evaluate(readDraft, expectedMaterial);
+  assert.deepEqual(saved.selectedPhotos.map(photo => [Number(photo.id), photo.url]), [
+    [102, '/original-102.jpg'], [101, '/original-101.jpg'],
+  ]);
+  assert.deepEqual(saved.formValues.activitySources, [{ eventId: 27, assetId: 37, url: reportUrl }]);
 }
 
 async function verifyReportReturn(page, { calls }) {
@@ -471,7 +526,7 @@ async function verifySameLinkEditions(page, { calls }) {
     { album: '会务相册', reader: '/albums/71/articles/33', material: '/events/24/material',
       archived: '已确认的春季圆桌记录', writing: '单篇圆桌记录' },
     { album: '总相册', reader: '/albums/73/articles/37', material: '/events/27/material',
-      archived: '已确认的总相册记录', writing: '单篇总相册材料' },
+      archived: '已确认的总相册记录', writing: handoffText },
   ];
   for (const { album } of versions) {
     for (const version of versions) {

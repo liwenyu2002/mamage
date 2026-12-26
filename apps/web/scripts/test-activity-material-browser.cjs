@@ -87,13 +87,24 @@ test('material append uses conditional confirmation, rereads changed previews, a
       await page.goto(origin);
       const append = page.getByRole('button', { name: '追加到写作材料' });
       if (mode === 'excerpt') {
-        const excerpt = page.getByRole('textbox', { name: '原文摘录' });
+        const choose = page.getByRole('button', { name: '选段追加', exact: true });
+        const excerpt = page.getByRole('dialog', { name: '选择报道原文段落' });
+        const confirm = excerpt.getByRole('button', { name: '确认选段', exact: true });
+        await choose.waitFor();
+        assert.equal(await append.isDisabled(), true);
+        await choose.click();
         await excerpt.waitFor();
+        assert.equal(await confirm.isDisabled(), true);
+        await excerpt.getByRole('checkbox', { name: /^余{5}/ }).check();
+        await confirm.click();
+        await excerpt.waitFor({ state: 'detached' });
+        await page.getByRole('alert').getByText(/摘录和来源共超出/).waitFor();
         assert.equal(await append.isDisabled(), true);
-        await excerpt.fill('与审批正文无关');
-        await page.getByText('摘录须是当前原文中的连续段落。').waitFor();
-        assert.equal(await append.isDisabled(), true);
-        await excerpt.fill(original);
+        assert.equal(await page.evaluate(() => window.appended), undefined);
+        await choose.click();
+        await excerpt.getByRole('checkbox', { name: original, exact: true }).check();
+        await confirm.click();
+        await excerpt.waitFor({ state: 'detached' });
       } else await page.getByText(original, { exact: true }).waitFor();
       await append.click();
       if (mode === 'changed') {

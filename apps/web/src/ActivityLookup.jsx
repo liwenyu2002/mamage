@@ -3,6 +3,9 @@ import { ArrowUpRight, ChevronRight, Images } from 'lucide-react';
 import { Button, Input, Modal, SegmentedControl, Select } from './ui';
 import { AlbumArticleReader } from './activityDialogs';
 import WriteFromArticle from './WriteFromArticle';
+import ActivityLookupPhotos, { readActivityMatchedPhotos, readActivityPhotoMatches } from './ActivityLookupPhotos';
+import { ExcerptDialog } from './NewsExcerpt';
+import { NEWS_PHOTO_LIMIT } from './utils/newsPhotoSelection';
 import collectRelatedReports from './collectRelatedReports';
 import useReportReader from './useReportReader';
 import useFocusAfterRender from './ui/useFocusAfterRender';
@@ -95,7 +98,8 @@ function ReportResult({ lookupId, controlId, article, albums, onRead, onOpenAlbu
     <h3 id={headingId} className="activity-lookup-report"><ReportLink title={article.title} url={article.link} /></h3>
     {article.meta && <span className="activity-lookup-meta">{article.meta}</span>}
     {(article.excerpt || article.summary) && <p>{article.excerpt || article.summary}</p>}
-    <WriteFromArticle article={article} onWrite={onWrite} />
+    <WriteFromArticle article={albums.length === 1 && !albums[0].needsReview
+      ? { ...article, projectId: albums[0].projectId } : article} onWrite={onWrite} />
     <ul className="activity-lookup-destinations">
       {albums.map(({ projectId, title, section, sectionName }) => {
         return <li key={projectId}>
@@ -112,7 +116,16 @@ function ReportResult({ lookupId, controlId, article, albums, onRead, onOpenAlbu
   </article>;
 }
 
-export default function ActivityLookup({ scope, onSearch, initialQuery = '', intent, photoIds = [], onClose, onOpenAlbum, onWrite, onAppend, materialLength = 0, materialLimit }) {
+function excerptBody(preview) {
+  if (!preview?.url || !preview.text) return '';
+  const text = preview.text.replace(/\r\n/g, '\n');
+  const archive = /\n\n存档原文(?:（节选）)?\n/.exec(text);
+  const body = archive ? text.slice(archive.index + archive[0].length) : text;
+  return body.split('\n').map(line => line.trim()).filter(line => line && line !== preview.url).join('\n\n');
+}
+
+export default function ActivityLookup({ scope, onSearch, initialQuery = '', intent, photoIds = [], onClose, onOpenAlbum, onWrite,
+  onAppend, materialLength = 0, materialLimit, draftMaterial, attachedPhotoIds, attachedPhotoCount = 0, headers }) {
   const lookupId = React.useId();
   const writing = Boolean(onAppend);
   const photos = writing ? photoIds.join(',') : '';
@@ -122,11 +135,20 @@ export default function ActivityLookup({ scope, onSearch, initialQuery = '', int
   const [search, setSearch] = React.useState(!direct && (writing || initialQuery) ? { q: initialQuery } : null);
   const [lookupResults, setResults] = React.useState(null);
   const [selected, setSelected] = React.useState(() => direct
-    ? { id: parseRecordId(intent.eventId), name: intent.name || '活动报道', assetId: parseRecordId(intent.assetId) }
+    ? { id: parseRecordId(intent.eventId), name: intent.name || '活动报道', assetId: parseRecordId(intent.assetId),
+      albums: [{ projectId: intent.projectId }] }
     : null);
   const [sources, setSources] = React.useState([]);
   const [checking, setChecking] = React.useState(false);
   const [excerptDraft, setExcerptDraft] = React.useState(null);
+  const [excerptOpen, setExcerptOpen] = React.useState(false);
+  const [photoDraft, setPhotoDraft] = React.useState(null);
+  const [photoRevision, resetPhotos] = React.useReducer(value => value + 1, 0);
+  const [appendError, setAppendError] = React.useState('');
+  const latestDraft = React.useRef(null);
+  React.useLayoutEffect(() => {
+    latestDraft.current = { draftMaterial, onAppend, headers };
+  }, [draftMaterial, onAppend, headers]);
   const confirmation = React.useRef(null);
   React.useLayoutEffect(() => () => confirmation.current?.abort(), []);
   const [preview, setPreview] = React.useState(null);
@@ -150,7 +172,7 @@ export default function ActivityLookup({ scope, onSearch, initialQuery = '', int
     const { signal } = controller;
     const query = encodeURIComponent(search.q);
     const path = byPhoto ? `/events?photoIds=${photos}` : `/${mode}?q=${query}${archiveResults ? '&preview=1' : ''}`;
-    activityRequest(path, { signal }).then(data => {
+    activityRequest(path, { signal, headers }).then(data => {
       if (!signal.aborted) setResults(archiveResults
         ? { reports: collectRelatedReports(data.events, search.q) }
         : { events: data.events, photos: data.photos, photoKey: photos });
@@ -158,7 +180,7 @@ export default function ActivityLookup({ scope, onSearch, initialQuery = '', int
       if (!signal.aborted) setResults({ error: error.message || '查询失败，请重试', photoKey: photos });
     });
     return () => controller.abort();
-  }, [mode, search, byPhoto, photos, archiveResults]);
+  }, [mode, search, byPhoto, photos, archiveResults, headers]);
 
   const assetId = selected?.assetId;
   const path = selected && `/events/${selected.id}/material?versioned=1&${assetId ? `assetId=${assetId}` : 'sources=1'}`;
@@ -170,7 +192,7 @@ export default function ActivityLookup({ scope, onSearch, initialQuery = '', int
     }
     const controller = new AbortController();
     const { signal } = controller;
-    activityRequest(path, { signal }).then(data => {
+    activityRequest(path, { signal, headers }).then(data => {
       if (signal.aborted) return;
       if (!assetId) setSources(data.sources || []);
       setPreview(data);
@@ -178,7 +200,7 @@ export default function ActivityLookup({ scope, onSearch, initialQuery = '', int
       if (!signal.aborted) setPreview({ error: error.message || '资料加载失败，请重试' });
     });
     return () => controller.abort();
-  }, [selected, path, direct, assetId]);
+  }, [selected, path, direct, assetId, headers]);
 
   // A link may have been removed or its confirmed version replaced during preview.
   async function confirmAppend() {
@@ -186,24 +208,56 @@ export default function ActivityLookup({ scope, onSearch, initialQuery = '', int
     const controller = new AbortController();
     confirmation.current = controller;
     setChecking(true);
+    setAppendError('');
     try {
+      let additions = [];
+      if (chosenPhotos?.ids.length) {
+        try {
+          const options = { signal: controller.signal, headers };
+          const { projectId, ids } = chosenPhotos;
+          const current = await readActivityPhotoMatches(projectId, assetId, options);
+          const picked = new Set(ids);
+          const currentOrder = current.ids.filter(id => picked.has(id));
+          if (currentOrder.length !== ids.length || currentOrder.some((id, index) => id !== ids[index])) {
+            throw Error('本册匹配已变化，请重新选择照片');
+          }
+          additions = await readActivityMatchedPhotos(projectId, ids, options);
+          if (additions.length !== ids.length) throw Error('部分照片已不可用，请重新选择');
+        } catch (error) {
+          if (!controller.signal.aborted) {
+            setPhotoDraft(null);
+            resetPhotos();
+            setAppendError(error.message || '本册匹配照片无法复核，请重新选择');
+          }
+          return;
+        }
+      }
       const verifyPath = preview.version ? `${path}&ifVersion=${encodeURIComponent(preview.version)}` : path;
-      const latest = await activityRequest(verifyPath, { signal: controller.signal });
+      const latest = await activityRequest(verifyPath, { signal: controller.signal, headers });
       if (controller.signal.aborted) return;
       const unchanged = preview.version && latest.unchanged === true;
       if (!unchanged && (latest.text !== preview.text || latest.title !== preview.title || latest.url !== preview.url ||
           latest.stale !== preview.stale || latest.hasOriginal !== preview.hasOriginal || latest.partial !== preview.partial ||
-          (preview.version && latest.version && latest.version !== preview.version))) {
+          (preview.version && (latest.version || additions.length) && latest.version !== preview.version))) {
         if (!assetId) setSources(latest.sources || []);
         setPreview({ ...latest, changed: true });
         return;
       }
       const confirmed = unchanged ? preview : latest;
       const selectedSources = assetId ? [{ id: assetId, url: confirmed.url }] : confirmed.sources || [];
-      onAppend(suffix, selectedSources.map(source => ({
+      if (latestDraft.current.headers !== headers) {
+        setAppendError('当前工作空间已变化，请重新打开资料');
+        return;
+      }
+      if (latestDraft.current.draftMaterial !== draftMaterial) {
+        setAppendError('写作材料已变化，请核对后重新追加');
+        return;
+      }
+      const accepted = latestDraft.current.onAppend(suffix, selectedSources.map(source => ({
         eventId: selected.id, assetId: source.id, url: source.url,
-      })));
-      onClose();
+      })), additions);
+      if (accepted !== false) onClose();
+      else setAppendError('稿件或配图数量已变化，请核对后重新追加');
     } catch (error) {
       if (!controller.signal.aborted) setPreview({ error: error.message || '资料已不可用，请重新选择' });
     } finally {
@@ -227,11 +281,13 @@ export default function ActivityLookup({ scope, onSearch, initialQuery = '', int
   }
 
   function previewEvent(event) {
-    setSelected({ id: event.id, name: event.name, date: event.date });
+    setAppendError('');
+    setSelected({ id: event.id, name: event.name, date: event.date, albums: event.albums });
     focusAfterRender(() => previewHeading.current);
   }
 
   function backToResults() {
+    setAppendError('');
     setSources([]);
     setSelected(null);
     setPreview(null);
@@ -242,19 +298,22 @@ export default function ActivityLookup({ scope, onSearch, initialQuery = '', int
   const separator = materialLength ? '\n\n' : '';
   const fullLength = materialLength + separator.length + (text?.length || 0);
   const needsExcerpt = fullLength > materialLimit;
-  const canExcerpt = needsExcerpt && assetId && preview?.url;
-  const excerptInput = excerptDraft?.preview === preview ? excerptDraft.text : '';
-  const excerpt = excerptInput.trim();
-  const isExcerpt = Boolean(canExcerpt && excerpt && text.replace(/\r\n/g, '\n').includes(excerpt));
+  const body = assetId && excerptBody(preview);
+  const excerpt = excerptDraft?.preview === preview ? excerptDraft.text : '';
   // The verifier requires the approved URL on its own line, even for an excerpt.
-  const material = needsExcerpt ? (isExcerpt ? excerpt + '\n\n' + preview.url : '') : text;
+  const material = excerpt ? excerpt + '\n\n' + preview.url : needsExcerpt ? '' : text;
+  const chosenPhotos = photoDraft?.preview === preview ? photoDraft.selection : null;
+  const albums = attachedPhotoIds && assetId && preview?.version && !preview.error ? (selected?.albums || []).flatMap(album => {
+    const projectId = parseRecordId(album.projectId);
+    return projectId && !album.needsReview ? [{ projectId, title: album.title || `相册 ${projectId}` }] : [];
+  }) : [];
   const suffix = material?.trim() ? separator + material : '';
   const total = materialLength + suffix.length;
   const overLimit = total > materialLimit;
   const footer = selected && <>
     {text?.trim() && <span className="activity-lookup-count" role={overLimit || needsExcerpt && !suffix ? 'alert' : 'status'}>
       {overLimit ? `摘录和来源共超出 ${total - materialLimit} 字，请缩短选择`
-        : needsExcerpt && !suffix ? `超出 ${fullLength - materialLimit} 字，${canExcerpt ? '请复制一段原文到摘录框' : '请先选择一篇报道'}`
+        : needsExcerpt && !suffix ? `超出 ${fullLength - materialLimit} 字，${body ? '请选段追加' : '请先选择一篇报道'}`
           : `追加后 ${total} / ${materialLimit} 字`}
     </span>}
     {direct ? <Button onClick={onClose}>取消</Button> : <Button disabled={checking} onClick={backToResults}>返回选择</Button>}
@@ -264,7 +323,7 @@ export default function ActivityLookup({ scope, onSearch, initialQuery = '', int
 
   if (reader) return <AlbumArticleReader {...reader} locateMatchedPhotos onWrite={onWrite} />;
 
-  return <Modal visible lockBackground className="activity-lookup"
+  return <><Modal visible lockBackground className="activity-lookup"
     title={selected ? '预览活动资料' : writing ? '取用活动资料' : '按报道找相册'}
     onCancel={onClose} footer={footer || null}>
     {selected ? <section className="activity-lookup-preview" aria-busy={!preview}>
@@ -277,6 +336,7 @@ export default function ActivityLookup({ scope, onSearch, initialQuery = '', int
       </>}
       {!direct && sources.length > 0 && <Select className="activity-lookup-source" aria-label="取用范围"
         value={assetId || ''} disabled={checking} onChange={value => {
+          setAppendError('');
           setPreview(null);
           setSelected({ ...selected, assetId: parseRecordId(value) });
         }}>
@@ -297,15 +357,16 @@ export default function ActivityLookup({ scope, onSearch, initialQuery = '', int
         : preview.error ? <p role="alert">{preview.error}</p>
         : text?.trim() ? <p className="activity-lookup-text">{text}</p>
           : <p role="status">暂无已确认资料可追加</p>}
-      {canExcerpt && <>
-        <label className="activity-lookup-excerpt-label">
-          原文摘录
-          <textarea rows={4} value={excerptInput} disabled={checking}
-            className="activity-lookup-excerpt" placeholder="粘贴一段原文，追加时会保留来源"
-            onChange={event => setExcerptDraft({ preview, text: event.currentTarget.value })} />
-        </label>
-        {excerpt && !isExcerpt && <p role="alert">摘录须是当前原文中的连续段落。</p>}
-      </>}
+      {appendError && <p role="alert">{appendError}</p>}
+      {body && <div className="activity-lookup-actions">
+        <Button size="small" disabled={checking} onClick={() => setExcerptOpen(true)}>选段追加</Button>
+        {excerpt && <Button size="small" disabled={checking} onClick={() => setExcerptDraft(null)}>改为追加全文</Button>}
+        {excerpt && <span role="status">已选摘录 {excerpt.length} 字</span>}
+      </div>}
+      {albums.length > 0 && <ActivityLookupPhotos key={`${selected.id}:${assetId}:${preview.version}:${photoRevision}`}
+        albums={albums} assetId={assetId} headers={headers} attached={attachedPhotoIds}
+        remaining={Math.max(0, NEWS_PHOTO_LIMIT - attachedPhotoCount)} disabled={checking}
+        onPick={selection => setPhotoDraft({ preview, selection })} />}
     </section> : <>
       {writing && <SegmentedControl label="查找活动" value={mode} options={photos ? [{ value: 'photos', label: '按照片' }, ...SEARCH_MODES] : SEARCH_MODES}
         onChange={next => { if (next !== mode) updateKeyword('', next); }} />}
@@ -334,5 +395,8 @@ export default function ActivityLookup({ scope, onSearch, initialQuery = '', int
           onOpenAlbum={onOpenAlbum} onPreview={writing ? previewEvent : null}
           photoDetails={byPhoto ? photoDetails : null} photoCount={photoIds.length} />)}
     </>}
-  </Modal>;
+  </Modal>
+    {excerptOpen && body && <ExcerptDialog label="选择报道原文段落" original={{ title: preview.title, body }}
+      replaceLabel="确认选段" onUse={text => setExcerptDraft({ preview, text })} onClose={() => setExcerptOpen(false)} />}
+  </>;
 }

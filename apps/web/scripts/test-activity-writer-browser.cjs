@@ -10,6 +10,7 @@ const article = materialPath + '?versioned=1&assetId=123';
 const originalVersion = 'a'.repeat(64);
 const changedVersion = 'b'.repeat(64);
 const original = '论坛报道\n出处：官网\nhttps://news.test/post\n确认时的原文';
+const photoArticle = '论坛报道\nhttps://news.test/post\n\n存档原文\n第一段原文。\n第二段原文。\n第三段原文。';
 const summary = '次日报道\n未存原文，仅含摘要';
 
 // Mount only the real writer. All draft and API data lives in an isolated browser context.
@@ -38,7 +39,8 @@ async function bundle() {
           const props = {
             workspaceId: 11, currentUser: { id: 7, permissions: mode === 'denied' ? [] : ['ai.generate'] },
             draftStorageKey: 'fixture', initialChannelKey: 'press_release',
-            activityIntent: mode === 'photos' ? null : { eventId: 24, assetId: 123, name: '论坛' },
+            activityIntent: mode === 'photos' ? null : { eventId: 24, assetId: 123, name: '论坛',
+              ...(mode === 'matched-photos' ? { projectId: 71 } : {}) },
             initialDraft: {
               formValues: { sourceMaterial: '原材料' },
               selectedPhotos: [34, '35', 'local-file'].map(id => ({ id, url: '/test.jpg' })),
@@ -61,7 +63,8 @@ async function verify(browser, app, width) {
   const page = await browser.newPage({ viewport: { width, height: 720 } });
   page.setDefaultTimeout(5000);
   const errors = [], calls = [], reviews = [];
-  let removed = false, matched = false, changed = false, pending;
+  let removed = false, matched = false, changed = false, pending, revoked = false, photoMode = false, photoForbidden = false;
+  const photoReads = [];
   const mainAlbum = { projectId: 71, title: '会务相册', sectionId: 8, sectionName: '开幕' };
   const secondAlbum = { projectId: 72, title: '融媒体相册', sectionId: null, sectionName: null };
   page.on('pageerror', error => errors.push(error.message));
@@ -77,6 +80,16 @@ async function verify(browser, app, width) {
         activity: { status: 'available', mode: 'selected', sources: [source] },
       } : { activity: { status: 'ambiguous', sources: [] }, issues: [] } });
     }
+    if (url.origin === origin && req.method() === 'POST' && p === '/api/photos/station-items') {
+      if (req.headers()['x-mamage-unit-id'] !== '11') errors.push('照片工作空间错误');
+      const ids = req.postDataJSON().photoIds;
+      photoReads.push(ids);
+      return route.fulfill({ json: { items: ids.toReversed().flatMap(id => {
+        if (id === 74 || (id === 41 && revoked)) return [];
+        return [{ id, projectId: id === 98 ? 72 : 71,
+          url: '/original-' + id + '.jpg', thumbUrl: '/thumb-' + id + '.jpg', originalFilename: '原片-' + id }];
+      }) } });
+    }
     if (req.method() !== 'GET') errors.push(req.method() + ' ' + p);
     if (url.origin !== origin) return route.abort();
     if (req.isNavigationRequest()) return route.fulfill({ contentType: 'text/html', body: app.html });
@@ -86,6 +99,10 @@ async function verify(browser, app, width) {
       if (req.headers()['x-mamage-unit-id'] !== '11') errors.push('工作空间错误');
       const key = p.slice('/api/activity-assets'.length) + url.search;
       calls.push(key);
+      if (key === '/albums/71/article-photos?cached=1&assetId=123') {
+        if (photoForbidden) return route.fulfill({ status: 403, json: { message: '无本册照片权限' } });
+        return route.fulfill({ json: { matches: [{ id: 123, state: 'ready', photoIds: [43, 34, 41, 43, 74, 98] }] } });
+      }
       if (removed) return route.fulfill({ status: 404, json: { message: '已移除' } });
       if (key === '/events?photoIds=34,35') return route.fulfill({ json: matched ? {
         events: [
@@ -111,7 +128,7 @@ async function verify(browser, app, width) {
             text: '重新确认的节选', title: '论坛报道', url: 'https://news.test/post',
             hasOriginal: true, partial: true, version: changedVersion,
           } : {
-            text: original, title: '论坛报道', url: 'https://news.test/post',
+            text: photoMode ? photoArticle : original, title: '论坛报道', url: 'https://news.test/post',
             hasOriginal: true, stale: true, version: originalVersion,
           };
           const reply = () => route.fulfill({ json: ifVersion === preview.version ? { unchanged: true } : preview });
@@ -235,6 +252,13 @@ async function verify(browser, app, width) {
   await range.selectOption('123');
   await dialog.getByText(original, { exact: true }).waitFor();
   assert.ok(await append.isDisabled());
+  const multipleAlbums = dialog.getByRole('region', { name: '本册匹配照片' });
+  await button(multipleAlbums, '同时选用本册匹配照片').click();
+  const matchAlbum = multipleAlbums.getByRole('combobox', { name: '匹配照片所在相册' });
+  assert.equal(await matchAlbum.inputValue(), '');
+  assert.deepEqual(await matchAlbum.getByRole('option').allTextContents(), ['选择相册', '会务相册', '融媒体相册']);
+  assert.equal(calls.filter(call => call.includes('article-photos')).length, 0);
+  await button(multipleAlbums, '同时选用本册匹配照片').click();
   assert.ok(await dialog.evaluate(el => [el, ...el.querySelectorAll('.mamage-modal-body, .mamage-modal-footer')]
     .every(node => node.scrollWidth <= node.clientWidth)));
   await page.keyboard.press('Escape');
@@ -247,6 +271,68 @@ async function verify(browser, app, width) {
   await append.click();
   await dialog.waitFor({ state: 'hidden' });
   assert.equal(await field.inputValue(), '旧材料\n\n' + summary);
+  photoMode = true;
+  await page.goto(origin + '/matched-photos');
+  const chooser = dialog.getByRole('region', { name: '本册匹配照片' });
+  await dialog.getByText(photoArticle, { exact: true }).waitFor();
+  const openMatches = button(chooser, '同时选用本册匹配照片');
+  assert.equal(calls.filter(call => call.includes('article-photos')).length, 0);
+  photoForbidden = true;
+  await openMatches.click();
+  await chooser.getByRole('alert').getByText('无本册照片权限').waitFor();
+  assert.deepEqual(photoReads, []);
+  photoForbidden = false;
+  await button(chooser, '刷新本册匹配').click();
+  await chooser.getByText('本册可用 3 张 · 已在写作材料 1 张 · 本次选用 0 张').waitFor();
+  assert.deepEqual(photoReads[0], [43, 34, 41, 74, 98]);
+  assert.deepEqual(await chooser.getByRole('listitem').allTextContents(), [
+    '1. 原片-43', '2. 原片-34（已选用）', '3. 原片-41',
+  ]);
+  assert.ok(await chooser.getByRole('checkbox', { name: /原片-34/ }).isDisabled());
+  await chooser.getByRole('checkbox', { name: /原片-41/ }).check();
+  await chooser.getByRole('checkbox', { name: /原片-43/ }).check();
+  revoked = true;
+  await append.click();
+  await dialog.getByRole('alert').getByText('部分照片已不可用，请重新选择').waitFor();
+  assert.deepEqual(photoReads.at(-1), [43, 41]);
+  assert.equal(await field.inputValue(), '原材料');
+
+  revoked = false;
+  await openMatches.click();
+  await chooser.getByRole('checkbox', { name: /原片-41/ }).check();
+  await chooser.getByRole('checkbox', { name: /原片-43/ }).check();
+  await button(dialog, '选段追加').click();
+  const excerpt = page.getByRole('dialog', { name: '选择报道原文段落' });
+  await excerpt.waitFor();
+  await page.keyboard.press('Escape');
+  await excerpt.waitFor({ state: 'hidden' });
+  await dialog.waitFor();
+  await button(dialog, '选段追加').click();
+  await excerpt.getByRole('checkbox', { name: '第三段原文。' }).check();
+  await excerpt.getByRole('checkbox', { name: '第一段原文。' }).check();
+  await button(excerpt, '确认选段').click();
+  await excerpt.waitFor({ state: 'hidden' });
+  await dialog.getByText(/已选摘录/).waitFor();
+  pending = Promise.withResolvers();
+  await append.click();
+  await button(dialog, '正在核对资料…').waitFor();
+  await field.evaluate(el => {
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(el, '其他操作刚追加的材料');
+    el.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+  pending.resolve();
+  pending = null;
+  await dialog.getByRole('alert').getByText('写作材料已变化，请核对后重新追加').waitFor();
+  assert.equal(await field.inputValue(), '其他操作刚追加的材料');
+  await append.click();
+  await dialog.waitFor({ state: 'hidden' });
+  assert.equal(await field.inputValue(), '其他操作刚追加的材料\n\n第一段原文。\n\n第三段原文。\n\nhttps://news.test/post');
+  await page.waitForFunction(() => JSON.parse(localStorage.fixture).selectedPhotos.length === 5);
+  const saved = await page.evaluate(() => JSON.parse(localStorage.fixture));
+  assert.deepEqual(saved.selectedPhotos.map(photo => String(photo.id)), ['34', '35', 'local-file', '43', '41']);
+  assert.deepEqual(saved.selectedPhotos.slice(-2).map(photo => photo.url), ['/original-43.jpg', '/original-41.jpg']);
+  assert.deepEqual(saved.formValues.activitySources, [{ eventId: 24, assetId: 123, url: 'https://news.test/post' }]);
+  assert.equal(saved.channelContent.press_release.markdownText, '已有正文');
   assert.deepEqual(errors, []);
   await page.close();
   console.log('写稿活动资料验证通过', width);

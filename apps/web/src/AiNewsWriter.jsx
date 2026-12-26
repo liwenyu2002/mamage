@@ -889,7 +889,12 @@ const NewsWriter = ({ activityIntent, incoming, onDismiss, onTransfer, initialCh
   </div>;
   const canUseActivities = workspaceId !== undefined && Array.isArray(currentUser?.permissions)
     && currentUser.permissions.includes('ai.generate');
-  const appendActivity = (suffix, sources) => {
+  const appendActivity = (suffix, sources, photos = []) => {
+    if (!draftReady || isGenerating || !canUseActivities || materialLength + suffix.length > MATERIAL_LIMIT) return false;
+    const attached = new Set(selectedPhotos.map(getPhotoId).filter(Boolean));
+    const additions = mergeNewsPhotos([], photos).filter(photo => !attached.has(getPhotoId(photo)));
+    if (additions.length && selectedPhotos.length + additions.length > NEWS_PHOTO_LIMIT) return false;
+    if (additions.length) setSelectedPhotos([...selectedPhotos, ...additions]);
     setFormValues(previous => {
       const sourceMaterial = (previous.sourceMaterial || '') + suffix;
       return editSourceMaterial(previous, sourceMaterial, sources);
@@ -903,7 +908,7 @@ const NewsWriter = ({ activityIntent, incoming, onDismiss, onTransfer, initialCh
       field.setSelectionRange(field.value.length, field.value.length);
       field.scrollTop = field.scrollHeight;
     });
-    Toast.success('已追加到写作材料');
+    Toast.success(additions.length ? `已追加材料和 ${additions.length} 张照片` : '已追加到写作材料');
   };
   const shortSupplement = isWechat && formValues.writingMode !== 'rewrite';
 
@@ -962,7 +967,9 @@ const NewsWriter = ({ activityIntent, incoming, onDismiss, onTransfer, initialCh
           {photoPickerOpen ? <NewsPhotoPicker workspaceId={workspaceId} photos={selectedPhotos} onConfirm={acceptPhotos} onClose={() => setPhotoPickerOpen(false)} /> : null}
           {canUseActivities && draftReady && activityLookup && !isGenerating &&
             <ActivityLookup intent={activityLookup.intent}
-              photoIds={activityPhotoIds}
+              photoIds={activityPhotoIds} headers={scopeHeaders}
+              attachedPhotoIds={new Set(selectedPhotos.map(getPhotoId).filter(Boolean))}
+              attachedPhotoCount={selectedPhotos.length} draftMaterial={formValues.sourceMaterial || ''}
               materialLength={materialLength} materialLimit={MATERIAL_LIMIT}
               onAppend={appendActivity} onClose={() => setActivityLookup(null)} />}
           <div className="news-workspace" data-source-open={!hasManuscript || sourceOpen}>
