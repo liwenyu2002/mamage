@@ -6,13 +6,23 @@
 //   编辑态块内部的 pointerdown 直接 return（不 toggle 不进框选）；pointerdown 落在其它块上先 commitEdit 再按普通态处理。
 // - 框选态：普通态 pointerdown 后 move 超 5px 阈值 → 进入；rAF 节流用容器相对坐标算相交块预高亮；
 //   pointerup 定案（Alt=从选中里减，否则并入选中）回普通态；pointercancel 或 Esc（框选中优先响应）丢弃预案回普通态。
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import NativeDialog from '../ui/NativeDialog';
+import PreviewBody from '../ui/PreviewBody';
 import { isComposingKey } from '../utils/keyboard';
 import DOMPurify from 'dompurify';
 import './importPreview.css';
 
-const SANITIZE_CONFIG = { FORBID_TAGS: ['script', 'style', 'iframe'], ADD_ATTR: ['style', 'referrerpolicy'] };
+function importPreview(html) {
+  const clean = DOMPurify.sanitize(html || '', {
+    FORBID_TAGS: ['script', 'style', 'iframe', 'object', 'embed', 'form', 'input'],
+    ADD_ATTR: ['style', 'referrerpolicy'], RETURN_DOM_FRAGMENT: true,
+  });
+  // Load only nearby photos when importing a long article.
+  for (const image of clean.querySelectorAll('img')) image.setAttribute('loading', 'lazy');
+  return clean;
+}
+
 const DRAG_THRESHOLD_PX = 5;
 const DOUBLE_CLICK_WINDOW_MS = 400;
 
@@ -59,16 +69,6 @@ function ImportPreviewModal({ visible, result, canvasHasContent, onCancel, onImp
   useEffect(() => () => {
     if (rafRef.current != null) cancelAnimationFrame(rafRef.current);
   }, []);
-
-  // 长文可能十几张 mmbiz 大图，一次性全量加载会拖慢预览首屏——给每张 img 补 loading="lazy"
-  // （后端属性白名单剥掉了原文的 loading）。标签级正则安全：img 无内容体。
-  const sanitizedBlocks = useMemo(
-    () => localBlocks.map((html) => {
-      const clean = DOMPurify.sanitize(html || '', SANITIZE_CONFIG);
-      return clean.replace(/<img\b(?![^>]*\bloading=)/gi, '<img loading="lazy"');
-    }),
-    [localBlocks],
-  );
 
   function resetDragVisuals() {
     if (rafRef.current != null) {
@@ -244,15 +244,9 @@ function ImportPreviewModal({ visible, result, canvasHasContent, onCancel, onImp
     setEditingIndex(idx);
   }
 
-  // 编辑态挂载时一次性灌入 sanitize 后的 html 并聚焦；此后不再受 dangerouslySetInnerHTML 控制，
-  // 避免 React 重渲染打字过程中的光标位置
+  // A double click keeps the preview nodes and the user's caret in place.
   useEffect(() => {
-    if (editingIndex == null) return;
-    const el = editBodyRef.current;
-    if (!el) return;
-    el.innerHTML = sanitizedBlocks[editingIndex] || '';
-    el.focus();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+    if (editingIndex != null) editBodyRef.current?.focus();
   }, [editingIndex]);
 
   function dismiss() {
@@ -313,7 +307,7 @@ function ImportPreviewModal({ visible, result, canvasHasContent, onCancel, onImp
           onDragStart={(e) => e.preventDefault()}
         >
           <div className="wxc-ipv-content">
-            {localBlocks.map((_, idx) => {
+            {localBlocks.map((html, idx) => {
               const isEditing = editingIndex === idx;
               const isSelected = selected.has(idx);
               const isPre = preSelected.has(idx);
@@ -324,8 +318,6 @@ function ImportPreviewModal({ visible, result, canvasHasContent, onCancel, onImp
                 isPre ? 'is-preselect' : '',
               ].filter(Boolean).join(' ');
               return (
-                // 注意：dangerouslySetInnerHTML 与 JSX children 不能共存于同一节点（React 会抛异常），
-                // 故 html 内容单独放内层 body 节点，勾选角标作为 wrapper 的兄弟节点
                 <div
                   key={idx}
                   data-index={idx}
@@ -345,13 +337,14 @@ function ImportPreviewModal({ visible, result, canvasHasContent, onCancel, onImp
                   ref={(el) => { blockRefs.current[idx] = el; }}
                   onDoubleClick={() => handleBlockDoubleClick(idx)}
                 >
-                  <div
+                  <PreviewBody
+                    value={html}
+                    render={importPreview}
                     className="wxc-ipv-block-body"
                     contentEditable={isEditing}
                     suppressContentEditableWarning={isEditing}
                     onBlur={isEditing ? commitEdit : undefined}
-                    ref={(el) => { if (isEditing) editBodyRef.current = el; }}
-                    dangerouslySetInnerHTML={isEditing ? undefined : { __html: sanitizedBlocks[idx] }}
+                    ref={isEditing ? editBodyRef : null}
                   />
                   {isSelected && !isEditing ? <span className="wxc-ipv-check" aria-hidden="true">✓</span> : null}
                 </div>

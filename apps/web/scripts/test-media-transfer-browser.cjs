@@ -984,3 +984,22 @@ test('小红书经公众号编辑和刷新再转微博，复制全文保留独�
   const copied = await page.waitForFunction(() => window.copiedHandoff).then(result => result.jsonValue());
   assert.equal(copied, [exampleTitle, revised, '#第二话题# #第一话题#'].join('\n\n'));
 });
+
+test('公众号内容稿转微博时提示未关联配图，并交接已关联的图库图', async t => {
+  const weiboKey = draftBase + ':weibo';
+  const page = await setup(t, { drafts: [[noteKey, draftWith('xiaohongshu', [testImage(7)])]] });
+  await page.goto(origin + '/function/xiaohongshu');
+  const wechat = await transfer(page, '公众号推文', 'wechat-composer', '取用小红书笔记稿件', exampleTitle, exampleText);
+  await button(wechat, '直接编辑').click();
+  const revised = [exampleText, '![已关联](/test-image/7)', '![未关联](/test-image/99)',
+    '`![示例](/test-image/88)`'].join('\n\n');
+  await (await markdownField(page)).fill(revised);
+  await page.locator('.news-markdown-editor img[src="/test-image/99"]').waitFor();
+  const weibo = await transfer(page, '微博', 'weibo', '取用公众号推文稿件', exampleTitle, exampleText);
+  await weibo.getByText('带入 1 张图库照片。', { exact: true }).waitFor();
+  await weibo.getByText('有 1 张正文配图未关联可用图库照片，将略过。可从相册重新选图。', { exact: true }).waitFor();
+  await button(weibo, '直接编辑').click();
+  assert.match(await textbox(page, '微博正文').inputValue(), new RegExp(exampleText));
+  const photos = await page.evaluate(key => JSON.parse(localStorage.getItem(key)).channelContent.weibo.extra.deliveryPhotoIds, weiboKey);
+  assert.deepEqual(photos, [7]);
+});

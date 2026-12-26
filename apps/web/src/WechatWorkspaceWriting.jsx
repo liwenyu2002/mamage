@@ -12,6 +12,8 @@ import './newsWriter.css';
 import WechatLayoutPanel from './WechatLayoutPanel';
 import { ManuscriptChoice, materialText } from './NewsIntake';
 import { manuscriptTopics } from './utils/manuscriptHandoff';
+import { articleImages } from './utils/newsArticle';
+import { indexArticlePhotoReferences } from './utils/newsPhotoSelection';
 import WechatDraftBackups from './WechatDraftBackups';
 import { RestoredLayoutDraft } from './wechat/useComposerDraftQueue';
 
@@ -146,6 +148,12 @@ export default function WechatWorkspaceWriting({ currentUser, workspaceId, view,
 }
 
 function ArticleWorkspace({ currentUser, workspaceId, initialMode, session, openArticle, onTransfer, consumeActivityIntent, view, concealed }) {
+  const transferContent = React.useCallback((destination, draft) => {
+    if (draft.target !== 'social') return onTransfer(destination, draft);
+    const photoIdFor = indexArticlePhotoReferences(draft.photos);
+    const unlinkedImages = articleImages(draft.markdown).filter(({ href }) => !photoIdFor(href)).length;
+    return onTransfer(destination, unlinkedImages > (draft.unlinkedImages || 0) ? { ...draft, unlinkedImages } : draft);
+  }, [onTransfer]);
   const scopeHeaders = React.useMemo(() => workspaceHeaders(workspaceId), [workspaceId]);
   const draftKey = articleKey(wechatAiDraftKey(currentUser?.id, workspaceId), session.id);
   const previousLayoutKey = draftKey && `${draftKey}:previous`;
@@ -654,7 +662,8 @@ function ArticleWorkspace({ currentUser, workspaceId, initialMode, session, open
     {stage !== 'content' && confirmed && !contentCurrent ? <p className="wechat-workflow-notice" role="status">内容稿已修改，现有排版稿仍保留。重新确认内容后可生成新版排版。</p> : null}
     {stage === 'content' && layoutDirty ? <p className="wechat-workflow-notice" role="status">排版稿有未回写的文字改动。 <Button size="small" onClick={syncLayoutToContent}>同步回内容稿</Button></p> : null}
     <div hidden={stage !== 'content'}><React.Suspense fallback={<p role="status">正在加载内容稿…</p>}>
-      <Writer currentUser={currentUser} workspaceId={workspaceId} initialChannelKey="wechat_article" onOpenComposer={confirmContent} onTransfer={onTransfer}
+      <Writer currentUser={currentUser} workspaceId={workspaceId} initialChannelKey="wechat_article" onOpenComposer={confirmContent}
+        onTransfer={onTransfer ? transferContent : undefined}
         activityIntent={session.activityIntent}
         draftStorageKey={contentKey} snapshotHandle={snapshotHandle} onDraftSaved={onContentSaved} onArticleChange={onArticleChange} onBusyChange={onBusyChange}
         restoredArticle={restoredArticle} onRestoreConflict={blockContentRestore} initialDraft={initialContentDraft} />

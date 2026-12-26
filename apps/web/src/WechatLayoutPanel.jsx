@@ -1,13 +1,14 @@
 import React from 'react';
 import { createClientRequestId } from './utils/clientRequestId';
 import DOMPurify from 'dompurify';
+import PreviewBody from './ui/PreviewBody';
 import { Button, Modal, TextArea, SegmentedControl } from './ui';
 import { IconSparkleAI, IconChevronLeft } from './ui/icons';
 import { request } from './services/request';
 import { pollEditorJob } from './services/editorJobPolling';
 import { THEME_PRESETS, WECHAT_THEMES, BUILTIN_BLOCKS_BY_ID, applyBlock } from './wechat/themes';
 import { normalizeLayoutLibrary, templateLayout, captureStyleSource, buildStyleTrial, mergeContentIntoLayout, layoutArtwork, materializeLayout } from './utils/wechatWorkflow';
-import { docToHtml, docToPlainText } from './wechat/docModel';
+import { docToPreview, docToPlainText } from './wechat/docModel';
 import { escapeHtml } from './utils/escapeHtml';
 import { imageRuns } from './wechat/imageGroups';
 import { wechatSampleReference } from './wechat/sampleReferences';
@@ -22,9 +23,9 @@ function sampleHeading(source) {
 const HeadingSample = React.memo(function HeadingSample({ heading, title, accent }) {
   // Treat draft text as literal text, even when it contains markup or theme slots.
   const content = escapeHtml(title).replace(/\{/g, '&#123;');
-  const html = heading ? DOMPurify.sanitize(applyBlock(heading, { content, accent }),
-    { FORBID_TAGS: ['button', 'input', 'a', 'img', 'video', 'audio'] }) : '';
-  return <div aria-hidden="true" className="wechat-template-sample" dangerouslySetInnerHTML={{ __html: html }} />;
+  const sample = heading && DOMPurify.sanitize(applyBlock(heading, { content, accent }),
+    { FORBID_TAGS: ['button', 'input', 'a', 'img', 'video', 'audio'], RETURN_DOM_FRAGMENT: true });
+  return <PreviewBody aria-hidden="true" className="wechat-template-sample" value={sample} />;
 });
 
 export default function WechatLayoutPanel({ headers, confirmed, current, existing, active = true, storageKey, onBack, onApply, onSaveContent }) {
@@ -98,10 +99,10 @@ export default function WechatLayoutPanel({ headers, confirmed, current, existin
   const showingCurrent = compare === 'current' && existing;
   const preview = showingCurrent ? existing : trial?.layout;
   const displayedAccent = showingCurrent ? existing.blockConfig?.accent : previewAccent;
-  const html = React.useMemo(() => active && trial && preview && docToHtml(preview.doc, {
+  const trialPreview = React.useMemo(() => active && trial && preview && docToPreview(preview.doc, {
     blocksById: preview.sourceDocument?.styleBlocks, globalAccent: displayedAccent,
     body: preview.blockConfig?.body, page: preview.blockConfig?.page,
-  }).html, [active, trial, preview, displayedAccent]);
+  }), [active, trial, preview, displayedAccent]);
   React.useEffect(() => {
     const controller = new AbortController();
     request('/api/wechat-style/monitor-templates', { signal: controller.signal, headers, timeoutMs: 6500 }).then(data => {
@@ -305,7 +306,7 @@ export default function WechatLayoutPanel({ headers, confirmed, current, existin
         <label>主题色 <input type="color" value={accent} onChange={e => { setAccent(e.target.value); setCompare('trial'); }} /></label>
       </div>
       {base?.photoConflict && <p className="news-input-error" role="status">同一张照片或图题在两份稿件中都改过。本次试排采用内容稿版本；取消可保留现有排版。</p>}
-      <article className="wechat-trial-article" aria-label="整篇试排效果"><h2>{preview.title}</h2><div dangerouslySetInnerHTML={{ __html: html }} /></article>
+      <article className="wechat-trial-article" aria-label="整篇试排效果"><h2>{preview.title}</h2><PreviewBody value={trialPreview} /></article>
     </Modal>}
   </section>;
 }

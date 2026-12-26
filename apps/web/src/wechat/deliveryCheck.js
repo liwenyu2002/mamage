@@ -50,6 +50,48 @@ export function inspectClipboardOutput({ html, imageCount, diagnostics, imageSou
   };
 }
 
+function probeCover(src, signal) {
+  let url;
+  try {
+    url = new URL(src, window.location.href);
+  } catch {
+    return '封面地址无效，请重新选图';
+  }
+  const allowed = ['http:', 'https:', 'blob:'].includes(url.protocol) || /^data:image\//i.test(src);
+  if (!allowed || url.username || url.password || isPlaceholderImage(src)) return '封面地址无效，请重新选图';
+  return new Promise(resolve => {
+    if (signal.aborted) { resolve(null); return; }
+    const image = new Image();
+    function finish(problem) {
+      clearTimeout(timer);
+      signal.removeEventListener('abort', abort);
+      image.onload = image.onerror = null;
+      image.removeAttribute('src');
+      resolve(problem);
+    }
+    const abort = () => finish(null);
+    const unavailable = '封面无法加载，可能已失效，请重新选图';
+    const timer = setTimeout(() => finish('暂时无法确认封面，请重新检查'), 5000);
+    signal.addEventListener('abort', abort, { once: true });
+    image.onload = () => finish(image.naturalWidth > 0 ? null : unavailable);
+    image.onerror = () => finish(unavailable);
+    image.src = url.href;
+  });
+}
+
+export async function checkDeliveryCovers(meta, signal) {
+  const probes = new Map();
+  const covers = [['coverBig', '大图封面'], ['coverSmall', '小图封面']];
+  const results = await Promise.all(covers.map(async ([target, label]) => {
+    const src = meta[target]?.trim();
+    if (!src) return null;
+    if (!probes.has(src)) probes.set(src, probeCover(src, signal));
+    const problem = await probes.get(src);
+    return problem ? { target, label, problems: [problem] } : null;
+  }));
+  return results.filter(Boolean);
+}
+
 export function checkDelivery({ doc, title, digest, titleLimit, digestLimit, renderOptions }) {
   const issues = [];
   const titleLength = Array.from(title).length;

@@ -1,4 +1,5 @@
 import React from 'react';
+import PreviewBody from '../ui/PreviewBody';
 import { Crop, ImagePlus, Moon, PanelRightClose, PanelRightOpen, Sun } from 'lucide-react';
 import { Button, Modal, SegmentedControl } from '../ui';
 import './articlePreview.css';
@@ -33,7 +34,7 @@ const metaFields = [
 
 export default function ArticlePreviewModal({
   visible, onClose, isMobile,
-  title = '', wxName = '', author = '', publishTime = '', bodyHtml = '',
+  title = '', wxName = '', author = '', publishTime = '', body = null,
   coverBig = '', coverSmall = '', output = 'article', onOutputChange,
   onChangeMeta = () => {}, onPickCover = () => {}, onEditCover = () => {},
 }) {
@@ -66,7 +67,8 @@ export default function ArticlePreviewModal({
             <div className="wx-preview-account">{wxName || '公众号名称'}</div>
             <div className="wx-preview-byline">{author || '作者'}<span aria-hidden="true">·</span>{publishTime || '刚刚'}</div>
             {/* Keep the original article colors intact to surface dark-mode readability issues. */}
-            <div className="wx-preview-body" dangerouslySetInnerHTML={{ __html: bodyHtml || '<p>正文为空</p>' }} />
+            {body?.hasChildNodes() ? <PreviewBody className="wx-preview-body" value={body} /> :
+            <div className="wx-preview-body"><p>正文为空</p></div>}
           </article>
         </div>
       </div>

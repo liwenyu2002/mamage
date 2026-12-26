@@ -6,10 +6,11 @@ import { hasOpenModal, isComposingKey } from '../utils/keyboard';
 // 不改动 WechatComposer.jsx / themes.js / builtinBlocks*.js / wechatExport.js，样式渲染只经 applyBlock。
 import React from 'react';
 import DOMPurify from 'dompurify';
+import PreviewBody from '../ui/PreviewBody';
 import { Modal } from '../ui';
 import { applyBlock, escapeHtml, BUILTIN_BLOCKS_BY_ID, DEFAULT_BLOCK_IDS, paragraphTypography, WECHAT_THEMES, sectionParts } from './themes.js';
 import {
-  makeUid, sanitizeParaHtml, sanitizeRawHtml,
+  makeUid, sanitizeParaHtml, sanitizeRawHtml, rawBlockPreview,
   splitRawHtml, applyRawImgStyle, describeRawPhoto, isRawPhotoEl, listRawPhotos, splitPastedToParagraphs,
   spacingToStyleObject, setElBoxStyle, readElBoxFromEl, applyElBoxToEl } from
 './docModel.js';
@@ -26,11 +27,11 @@ import './canvas.css';
 // 画布主渲染路径的客户端兜底清洗：样式块的 htmlTemplate 可能来自"我的库"或收藏快照，
 // 后端手写正则清洗存在 <svg/onload=> 一类分隔符绕过，这里对 applyBlock 产出统一过一遍 DOMPurify，
 // 与 renderBlockPreview/ImportPreviewModal/docToHtml 的口径一致（style/referrerpolicy 放行，禁可执行标签）。
-function purifyBlockHtml(html, asFragment = false) {
+function blockPreview(html) {
   return DOMPurify.sanitize(String(html || ''), {
     FORBID_TAGS: ['script', 'style', 'iframe', 'object', 'embed', 'form', 'input'],
     ADD_ATTR: ['style', 'referrerpolicy'],
-    RETURN_DOM_FRAGMENT: asFragment,
+    RETURN_DOM_FRAGMENT: true,
   });
 }
 
@@ -230,9 +231,8 @@ function resolveStyleBlock(blocksById, block) {
 // 分隔线：无内容、无编辑，只走 applyBlock 渲染 + accent
 // ---------------------------------------------------------------------------
 function DividerView({ styleBlock, accent }) {
-  const html = React.useMemo(() => purifyBlockHtml(applyBlock(styleBlock, { accent })), [styleBlock, accent]);
-  // eslint-disable-next-line react/no-danger
-  return <div className="cve-divider-host" dangerouslySetInnerHTML={{ __html: html }} />;
+  const html = React.useMemo(() => applyBlock(styleBlock, { accent }), [styleBlock, accent]);
+  return <PreviewBody className="cve-divider-host" render={blockPreview} value={html} />;
 }
 
 // ---------------------------------------------------------------------------
@@ -266,7 +266,7 @@ function StyledSlotView({ block, styleBlock, accent, onCommitContent, bodyStyle,
     const slotHtml = `<span data-cve-slot="content" data-cve-placeholder="${placeholder}">${body}</span>`;
     // 先在原始模板上 split/join 塞入可编辑 span（token 含 ，purify 会剥掉故必须在清洗前替换），
     // 再对拼装结果整体过 DOMPurify——恶意模板标签被剥，data-cve-slot span 与 img 存活
-    host.innerHTML = purifyBlockHtml(templateHtml.split(SLOT_TOKEN).join(slotHtml));
+    host.replaceChildren(blockPreview(templateHtml.split(SLOT_TOKEN).join(slotHtml)));
     const slot = host.querySelector('[data-cve-slot="content"]');
     if (slot) {
       slot.contentEditable = 'true';
@@ -329,7 +329,7 @@ function ImageCardView({ block, styleBlock, accent, onImageClick, onCommitCaptio
     refreshOnBlur.current = false;
     const placeholder = escapeHtml(CAPTION_PLACEHOLDER);
     const slotHtml = `<span data-cve-slot="caption" data-cve-placeholder="${placeholder}">${escapeHtml(block.caption || '')}</span>`;
-    const fragment = purifyBlockHtml(templateHtml.split(SLOT_TOKEN).join(slotHtml), true);
+    const fragment = blockPreview(templateHtml.split(SLOT_TOKEN).join(slotHtml));
     const slot = fragment.querySelector('[data-cve-slot="caption"]');
     if (slot) slot.contentEditable = 'true';
     const img = fragment.querySelector('img');
@@ -935,7 +935,7 @@ function BlockWrapper({
 const MemoBlockWrapper = React.memo(BlockWrapper);
 
 const ObservedGalleryPreview = React.memo(function ObservedGalleryPreview({ run, actionsRef }) {
-  return <div className="cve-observed-original" data-cve-gallery-uid={run.items[0].block.uid}
+  return <PreviewBody className="cve-observed-original" data-cve-gallery-uid={run.items[0].block.uid}
     data-cve-drop-start={run.items[0].index} data-cve-drop-end={run.items.at(-1).index + 1}
     onClick={(event) => {
       const photo = event.target.closest('[data-gallery-slot]') ||
@@ -948,7 +948,7 @@ const ObservedGalleryPreview = React.memo(function ObservedGalleryPreview({ run,
       const item = slot && /^\d+$/.test(slot) ? run.items[Number(slot)] : null;
       if (item) actionsRef.current.onRequestImagePick(item.block.uid);
     }}
-    dangerouslySetInnerHTML={{ __html: sanitizeRawHtml(observedGalleryHtml(run.items.map(item => item.block), run.template)) }} />;
+    value={observedGalleryHtml(run.items.map(item => item.block), run.template)} render={rawBlockPreview} />;
 }, (previous, next) => previous.actionsRef === next.actionsRef && previous.run.template === next.run.template &&
   previous.run.items.length === next.run.items.length && previous.run.items.every(({ block, index }, i) =>
     block === next.run.items[i].block && index === next.run.items[i].index));

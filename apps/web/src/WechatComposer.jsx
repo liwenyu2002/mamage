@@ -12,6 +12,7 @@ import { copyText } from './utils/clipboard';
 import { describeLayoutOmissions, semanticLayoutExport } from './wechat/layoutSemanticExport';
 import { readErrorBody } from './services/httpError.mjs';
 import DOMPurify from 'dompurify';
+import PreviewBody from './ui/PreviewBody';
 import { Layout, Button, Input, Modal, Toast, Typography, Empty } from './ui';
 import { TransferManuscript } from './NewsIntake';
 import { isSocialChannel } from './utils/mediaPlatforms';
@@ -28,9 +29,9 @@ import {
   isArchiveChangedError, isArchiveLimitError, getArchiveLimitFromError,
 } from './services/wechatCompositionService';
 import { THEME_PRESETS, BUILTIN_BLOCKS_BY_ID, applyBlock } from './wechat/themes';
-import { copyWechatRichText, renderClipboardArticle, renderLinkedWechatPreview } from './wechat/wechatExport';
+import { copyWechatRichText, renderClipboardArticle, renderClipboardPreview, renderLinkedWechatPreview } from './wechat/wechatExport';
 import { buildWechatMobilePreview, PREVIEW_SIZE_MESSAGE } from './wechat/wechatMobilePreview';
-import { checkDelivery, inspectClipboardOutput } from './wechat/deliveryCheck';
+import { checkDelivery, checkDeliveryCovers, inspectClipboardOutput } from './wechat/deliveryCheck';
 import { useNewsImageDownload } from './wechat/useNewsImageDownload';
 import { missingRequiredFields } from './utils/wechatRequiredFields';
 import CanvasEditor from './wechat/CanvasEditor';
@@ -42,7 +43,7 @@ import ImageEditorModal from './wechat/ImageEditorModal';
 import ArticlePreviewModal from './wechat/ArticlePreviewModal';
 import RawImagesModal from './wechat/RawImagesModal';
 import useComposerFavorites from './wechat/useComposerFavorites';
-import { makeUid, markdownToDoc, docToHtml, docToPlainText, sanitizeRawHtml, sanitizeParaHtml, replaceRawPhotoSrc, listRawPhotos, listLayoutPhotos, listRawPhotoGroups, unproxyWeChatImages, dequoteWeChatCssUrls } from './wechat/docModel';
+import { makeUid, markdownToDoc, docToHtml, docToPreview, docToPlainText, rawBlockPreview, sanitizeRawHtml, sanitizeParaHtml, replaceRawPhotoSrc, listRawPhotos, listLayoutPhotos, listRawPhotoGroups, unproxyWeChatImages, dequoteWeChatCssUrls } from './wechat/docModel';
 import { ARTICLE_TEMPLATES, draftPlaceholders, fillTemplateDraft } from './wechat/articleTemplates';
 import TemplatePanel from './wechat/TemplatePanel';
 import PhotoPickerModal from './wechat/PhotoPickerModal';
@@ -208,7 +209,8 @@ function WechatComposer({ currentUser, workspaceId, initialArticle = null, activ
   // 推文预览元信息：公众号名/作者/时间 + 大小图封面（仅用于「推文预览」的文章页与卡片，不进正文）
   const [previewMeta, setPreviewMeta] = React.useState(initial.meta);
   const [articlePreviewOpen, setArticlePreviewOpen] = React.useState(false);
-  const [deliveryIssues, setDeliveryIssues] = React.useState(null);
+  const [deliveryReview, setDeliveryReview] = React.useState(null);
+  const deliveryCoverRequest = React.useRef(null);
   const [rawImagesUid, setRawImagesUid] = React.useState(null); // 「本块图片」列表弹层目标块 uid
   const setMetaField = React.useCallback((field, val) => setPreviewMeta((m) => ({ ...m, [field]: val })), []);
   // 主题模板 UI 已移除：themeKey 仅作为 blockConfig 未自定义时的预设兜底键保留（草稿兼容）。
@@ -445,7 +447,7 @@ function WechatComposer({ currentUser, workspaceId, initialArticle = null, activ
   const [importResult, setImportResult] = React.useState(null); // 画布非空时的"替换/追加"确认弹层数据
   const [previewGen, setPreviewGen] = React.useState(false);     // 手机预览：生成中
   const mobilePreviewRequest = React.useRef(null);
-  const [previewInfo, setPreviewInfo] = React.useState(null);    // { url, qrSvg } | null，非空显示二维码弹层
+  const [previewInfo, setPreviewInfo] = React.useState(null);    // { url, qrCode } | null，非空显示二维码弹层
   const [imgEditTarget, setImgEditTarget] = React.useState(null); // { uid, imgIndex?, src } | null，图片编辑器
 
   // ── 存档（服务端多份快照）──────────────────────────────────────
@@ -463,6 +465,10 @@ function WechatComposer({ currentUser, workspaceId, initialArticle = null, activ
   // openId=当前编辑的服务端文件 id（null=尚未保存的新推文）；dirty=自上次保存/载入后有改动。
   // 文件列表复用上面的 archiveList* 状态（就是 /api/wechat-compositions 的列表）。
   const [view, setView] = React.useState(preferLibrary ? 'manager' : initial.view);
+  React.useEffect(() => {
+    setDeliveryReview(null);
+    return () => deliveryCoverRequest.current?.abort();
+  }, [active, view, workspaceId]);
   const [parkedManual, setParkedManual] = React.useState(() => preferLibrary && initial.view === 'editor');
   const recovery = useWechatDraftRecovery(view === 'manager' ? recoveryDraftKey : null, onOpenContentDraft, onRemoveContentDraft, scopeHeaders);
   const manualLibrary = useManualCompositionDrafts(manualEditor, view === 'manager');
@@ -545,28 +551,28 @@ function WechatComposer({ currentUser, workspaceId, initialArticle = null, activ
   }), [blocksById, effectiveConfig.accent, effectiveConfig.body, effectiveConfig.page]);
 
   // 收藏面板里的多块排版使用正式导出链渲染，确保插入前看到的文字、图片、间距和主题效果
-  // 与画布/公众号复制结果一致；docToHtml 末端自带 DOMPurify 清洗。
+  // 与画布/公众号复制结果一致。
   const renderSnippetPreview = React.useCallback((favorite) => {
     const blocks = favorite && favorite.payload && Array.isArray(favorite.payload.blocks)
       ? favorite.payload.blocks
       : [];
-    if (!blocks.length) return '<span style="color:#999;font-size:12px">收藏内容为空</span>';
+    if (!blocks.length) return rawBlockPreview('<span style="color:#999;font-size:12px">收藏内容为空</span>');
     try {
-      return docToHtml(blocks, renderOptions).html;
+      return docToPreview(blocks, renderOptions);
     } catch (e) {
-      return '<span style="color:#999;font-size:12px">预览失败</span>';
+      return rawBlockPreview('<span style="color:#999;font-size:12px">预览失败</span>');
     }
   }, [renderOptions]);
 
   // 推文预览与手机预览共用链接和原版样式，仅在预览打开时渲染。
   const [previewOutput, setPreviewOutput] = React.useState('article');
-  const previewBodyHtml = React.useMemo(() => {
-    if (!articlePreviewOpen) return '';
+  const previewBody = React.useMemo(() => {
+    if (!articlePreviewOpen) return null;
     try {
-      return previewOutput === 'clipboard' ? renderClipboardArticle(doc, renderOptions).html
-        : renderLinkedWechatPreview(doc, renderOptions);
+      return previewOutput === 'clipboard' ? renderClipboardPreview(doc, renderOptions)
+        : renderLinkedWechatPreview(doc, renderOptions, true);
     } catch (e) {
-      return '';
+      return null;
     }
   }, [articlePreviewOpen, previewOutput, doc, renderOptions]);
 
@@ -794,8 +800,8 @@ function WechatComposer({ currentUser, workspaceId, initialArticle = null, activ
     const block = result.doc.find(item => item.uid === pendingStyle.uid);
     const previewDoc = style.type === 'imageGroup'
       ? imageRunForUid(result.doc, pendingStyle.uid).items.map(item => item.block) : [block];
-    return docToHtml(previewDoc, { blocksById: { ...blocksById, [style.id]: style },
-      globalAccent: effectiveConfig.accent, body: effectiveConfig.body }).html;
+    return docToPreview(previewDoc, { blocksById: { ...blocksById, [style.id]: style },
+      globalAccent: effectiveConfig.accent, body: effectiveConfig.body });
   }, [pendingStyle, doc, blocksById, effectiveConfig]);
 
   // 每种类型插入新块时的默认内容
@@ -855,14 +861,21 @@ function WechatComposer({ currentUser, workspaceId, initialArticle = null, activ
   }, [effectiveConfig.accent, handleGlobalProps]);
 
   // 单块微缩预览：提取块模板来自后端（已服务端清洗），此处再过一遍 DOMPurify 兜底
+  // All gallery styles share the selected run. Ordinary text edits leave
+  // the library untouched when there is no image selection.
+  const previewSources = React.useMemo(() => {
+    const uid = replaceTarget || selectedUid;
+    if (!uid || !doc.some(block => block.uid === uid && block.type === 'imageCard')) return null;
+    return imageRunForUid(doc, uid)?.items.map(item => item.block.src).filter(Boolean);
+  }, [doc, replaceTarget, selectedUid]);
   const renderBlockPreview = React.useCallback((block) => {
     try {
       if (block.type === 'imageGroup') {
-        const source = imageRunForUid(doc, replaceTarget || selectedUid)?.items.map(item => item.block.src).filter(Boolean) || [];
+        const source = previewSources || [];
         const count = block.galleryKind === 'carousel' && source.length >= 2 ? source.length : Math.min(block.slots, MAX_WECHAT_GROUP_PHOTOS);
         const images = Array.from({ length: count }, (_, i) => source[i] || PREVIEW_IMG);
-        if (isObservedGallery(block)) return sanitizeRawHtml(observedGalleryHtml(images.map((src, i) => ({ src: source[i] || block.sourceImages?.[i] || src })), block));
-        return DOMPurify.sanitize(galleryStyleHtml(images.map(src => `<img src="${String(src).replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;')}" style="display:block;width:100%;height:auto;aspect-ratio:16/9;object-fit:cover;" />`), block.id));
+        if (isObservedGallery(block)) return rawBlockPreview(observedGalleryHtml(images.map((src, i) => ({ src: source[i] || block.sourceImages?.[i] || src })), block));
+        return DOMPurify.sanitize(galleryStyleHtml(images.map(src => `<img src="${String(src).replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;')}" style="display:block;width:100%;height:auto;aspect-ratio:16/9;object-fit:cover;" />`), block.id), { RETURN_DOM_FRAGMENT: true });
       }
       const typeDef = BLOCK_TYPES.find((t) => t.key === block.type);
       const raw = applyBlock(block, {
@@ -871,11 +884,11 @@ function WechatComposer({ currentUser, workspaceId, initialArticle = null, activ
         caption: block.type === 'imageCard' ? '图注示例' : '',
         accent: effectiveConfig.accent,
       });
-      return DOMPurify.sanitize(raw, { FORBID_TAGS: ['style', 'script', 'iframe'], ADD_ATTR: ['style'] });
+      return DOMPurify.sanitize(raw, { FORBID_TAGS: ['style', 'script', 'iframe'], ADD_ATTR: ['style'], RETURN_DOM_FRAGMENT: true });
     } catch (e) {
-      return '<span style="color:#999;font-size:12px">预览失败</span>';
+      return rawBlockPreview('<span style="color:#999;font-size:12px">预览失败</span>');
     }
-  }, [effectiveConfig.accent, doc, replaceTarget, selectedUid]);
+  }, [effectiveConfig.accent, previewSources]);
 
   // ── 全文复现：把别人的推文完整解析成 raw 块导入画布（文字/图片/排版全保留）──────
 
@@ -1080,17 +1093,40 @@ function WechatComposer({ currentUser, workspaceId, initialArticle = null, activ
     insertDocBlock(block, idx);
   }, [doc.length, insertDocBlock, insertPanelPhoto, DEFAULT_CONTENT, requestStyleReplacement, pickStyle, keepStyleSnapshot]);
 
-  function runDeliveryCheck() {
+  function closeDeliveryCheck() {
+    deliveryCoverRequest.current?.abort();
+    deliveryCoverRequest.current = null;
+    setDeliveryReview(null);
+  }
+
+  async function runDeliveryCheck() {
+    closeDeliveryCheck();
+    const request = new AbortController();
+    deliveryCoverRequest.current = request;
     try {
-      setDeliveryIssues(checkDelivery({ doc, title, digest, titleLimit: TITLE_LIMIT, digestLimit: DIGEST_LIMIT, renderOptions }));
+      const issues = checkDelivery({ doc, title, digest, titleLimit: TITLE_LIMIT, digestLimit: DIGEST_LIMIT, renderOptions });
+      const checking = Boolean(previewMeta.coverBig || previewMeta.coverSmall);
+      setDeliveryReview({ issues, checking });
+      if (!checking) return;
+      const coverIssues = await checkDeliveryCovers(previewMeta, request.signal);
+      if (!request.signal.aborted) setDeliveryReview({ issues: [...issues, ...coverIssues], checking: false });
     } catch {
-      setDeliveryIssues(null);
-      Toast.error('交稿检查暂未完成，请重试');
+      if (!request.signal.aborted) {
+        closeDeliveryCheck();
+        Toast.error('交稿检查暂未完成，请重试');
+      }
+    } finally {
+      if (deliveryCoverRequest.current === request) deliveryCoverRequest.current = null;
     }
   }
 
   function locateDeliveryIssue(issue) {
-    setDeliveryIssues(null);
+    closeDeliveryCheck();
+    if (issue.target === 'coverBig' || issue.target === 'coverSmall') {
+      setPickerTarget({ cover: issue.target === 'coverSmall' ? 'small' : 'big' });
+      setPickerOpen(true);
+      return;
+    }
     if (issue.target === 'block') setSelectedUid(issue.uid);
     if (compact && issue.target === 'digest') setDigestOpen(true);
     // Let the modal return focus first, then move to the selected edit target.
@@ -1167,7 +1203,9 @@ function WechatComposer({ currentUser, workspaceId, initialArticle = null, activ
       // 绝对 URL 用当前站点 origin 拼（生产 = mamage.wenyuli.site，手机可直达；本地 dev 手机不可达但流程可测）
       const url = `${window.location.origin}${path}`;
       const { makeQrSvg } = await import(/* webpackChunkName: "wechat-preview-qr" */ './wechat/qr');
-      if (!controller.signal.aborted) setPreviewInfo({ url, qrSvg: makeQrSvg(url, { cellSize: 6, margin: 12 }) });
+      if (!controller.signal.aborted) setPreviewInfo({ url, qrCode: DOMPurify.sanitize(
+        makeQrSvg(url, { cellSize: 6, margin: 12 }), { USE_PROFILES: { svg: true }, RETURN_DOM_FRAGMENT: true },
+      ) });
     } catch (e) {
       if (controller.signal.aborted) return;
       if (e.message === PREVIEW_SIZE_MESSAGE || e?.status === 413) Toast.warning(PREVIEW_SIZE_MESSAGE);
@@ -1873,8 +1911,8 @@ function WechatComposer({ currentUser, workspaceId, initialArticle = null, activ
                     photoFavs={photoFavs}
                     snippets={favorites.snippets}
                     isPending={favorites.isPending}
-                    renderBlockHtml={renderBlockPreview}
-                    renderSnippetHtml={renderSnippetPreview}
+                    renderBlock={renderBlockPreview}
+                    renderSnippet={renderSnippetPreview}
                     onInsertBlock={handleFavInsertBlock}
                     onInsertPhoto={insertPanelPhoto}
                     onInsertSnippet={insertSnippet}
@@ -1964,11 +2002,7 @@ function WechatComposer({ currentUser, workspaceId, initialArticle = null, activ
                     onClick={() => applyBlockPick(libType, b.id)}
                     drag={{ kind: 'style-block', data: { type: b.type, blockId: b.id }, ghostLabel: b.name }} />
                   <div className="wxc-lib-block-stage" inert aria-hidden="true">
-                    <div
-                      className="wxc-lib-block-scale"
-                      // eslint-disable-next-line react/no-danger
-                      dangerouslySetInnerHTML={{ __html: renderBlockPreview(b) }}
-                    />
+                    <PreviewBody className="wxc-lib-block-scale" render={renderBlockPreview} value={b} />
                   </div>
                   <div className="wxc-lib-block-meta">
                     <span className="wxc-lib-block-name">{b.name}</span>
@@ -2051,18 +2085,19 @@ function WechatComposer({ currentUser, workspaceId, initialArticle = null, activ
       </>
       )}
 
-      <Modal visible={active && view === 'editor' && deliveryIssues !== null} title="交稿前检查" width={520}
-        lockBackground onCancel={() => setDeliveryIssues(null)}
+      <Modal visible={active && view === 'editor' && deliveryReview !== null} title="交稿前检查" width={520}
+        lockBackground onCancel={closeDeliveryCheck}
         footer={<Button onClick={runDeliveryCheck}>重新检查</Button>}>
-        {deliveryIssues?.length ? <ul className="ctr-delivery-issues" aria-label="交稿检查结果">
-          {deliveryIssues.map(issue => <li key={issue.uid ?? issue.target}>
+        {deliveryReview?.checking ? <p role="status">正在检查封面…</p> : null}
+        {deliveryReview?.issues.length ? <ul className="ctr-delivery-issues" aria-label="交稿检查结果">
+          {deliveryReview.issues.map(issue => <li key={issue.uid ?? issue.target}>
             <div>
               <strong>{issue.label}</strong>
               <p>{issue.problems.join('；')}</p>
             </div>
             <Button size="small" aria-label={`定位到${issue.label}`} onClick={() => locateDeliveryIssue(issue)}>去处理</Button>
           </li>)}
-        </ul> : <p role="status">本次检查未发现待处理项。</p>}
+        </ul> : deliveryReview && !deliveryReview.checking ? <p role="status">本次检查未发现待处理项。</p> : null}
       </Modal>
 
       <AIImageFillModal
@@ -2116,7 +2151,7 @@ function WechatComposer({ currentUser, workspaceId, initialArticle = null, activ
         wxName={previewMeta.wxName}
         author={previewMeta.author}
         publishTime={previewMeta.publishTime}
-        bodyHtml={previewBodyHtml}
+        body={previewBody}
         output={previewOutput}
         onOutputChange={setPreviewOutput}
         coverBig={previewMeta.coverBig}
@@ -2181,7 +2216,7 @@ function WechatComposer({ currentUser, workspaceId, initialArticle = null, activ
         okButtonProps={{ disabled: !replacementPreview }}
       >
         <div className="wxc-style-confirm-name">{pendingStyle?.style.name}</div>
-        <div className="wxc-style-confirm-preview" dangerouslySetInnerHTML={{ __html: replacementPreview }} />
+        <PreviewBody className="wxc-style-confirm-preview" value={replacementPreview} />
       </Modal>
 
       {/* 手机预览：扫码或复制链接，手机上直接打开看排版效果 */}
@@ -2195,11 +2230,7 @@ function WechatComposer({ currentUser, workspaceId, initialArticle = null, activ
         {previewInfo ? (
           <div className="wxc-qr-body">
             <p className="wxc-qr-hint">用手机扫码，或复制链接在手机浏览器打开，即可看到排版效果（链接 20 分钟内有效）。</p>
-            <div
-              className="wxc-qr-code"
-              // eslint-disable-next-line react/no-danger -- qrSvg 由 qrcode-generator 生成的纯 SVG，无外部输入
-              dangerouslySetInnerHTML={{ __html: previewInfo.qrSvg }}
-            />
+            <PreviewBody className="wxc-qr-code" value={previewInfo.qrCode} />
             <div className="wxc-qr-url" title={previewInfo.url}>{previewInfo.url}</div>
             <div className="wxc-qr-actions">
               <Button type="primary" onClick={handleCopyPreviewUrl}>复制链接</Button>

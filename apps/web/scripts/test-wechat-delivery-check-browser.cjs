@@ -66,6 +66,9 @@ async function bundle() {
 async function verify(browser, app, width) {
   const page = await browser.newPage({ viewport: { width, height: 650 }, isMobile: width === 320,
     hasTouch: width === 320, reducedMotion: 'reduce' });
+  page.setDefaultTimeout(7500);
+  let releaseCover;
+  const coverResponse = new Promise(resolve => { releaseCover = resolve; });
   const errors = [];
   page.on('pageerror', error => errors.push(error.message));
   try {
@@ -83,6 +86,8 @@ async function verify(browser, app, width) {
       const url = new URL(route.request().url());
       if (url.origin !== origin) return route.abort();
       if (route.request().isNavigationRequest()) return route.fulfill({ contentType: 'text/html', body: app.html });
+      if (url.pathname === '/fixture/revoked-cover.jpg') return coverResponse.then(() => route.fulfill({ status: 403 }));
+      if (url.pathname === '/fixture/corrupt-cover.jpg') return route.fulfill({ contentType: 'image/jpeg', body: 'invalid JPEG' });
       const asset = app.files.get(url.pathname);
       if (asset) return route.fulfill({ contentType: asset.fileName.endsWith('.css') ? 'text/css' : 'text/javascript',
         body: asset.source || asset.code });
@@ -165,6 +170,36 @@ async function verify(browser, app, width) {
     assert.deepEqual(await page.evaluate(() => window.inspectClipboardOutput({
       html: '<img src="/photo.jpg"><img src="https://mmbiz.qpic.cn.evil.test/wrong.jpg">{{待补}}', imageCount: 3,
     })), { missingImages: 1, hasPlaceholder: true, imageProblems: ['有非完整图片地址，公众号粘贴时可能失效', '有外链图片，公众号可能无法转存'] });
+    await page.keyboard.press('Escape');
+    const renderCovers = (title, meta) => page.evaluate(({ title, meta }) =>
+      window.renderArticle({ title, meta, doc: [{ uid: 'copy', kind: 'para', html: '已经核实的稿件。' }] }, title), { title, meta });
+    await renderCovers('失效封面', {
+      coverBig: '/fixture/revoked-cover.jpg#photo-7',
+      coverSmall: '/fixture/corrupt-cover.jpg',
+    });
+    await page.waitForFunction(() => document.getElementById('wxc-title-input').value === '失效封面');
+    await entry.click();
+    await dialog.getByText('正在检查封面…').waitFor();
+    assert.equal(await dialog.getByText('本次检查未发现待处理项。').count(), 0);
+    releaseCover();
+    const unavailable = '封面无法加载，可能已失效，请重新选图';
+    for (const label of ['大图封面', '小图封面']) {
+      await dialog.getByRole('listitem').filter({ hasText: label }).getByText(unavailable, { exact: true }).waitFor();
+    }
+    assert.equal(await dialog.getByText('本次检查未发现待处理项。').count(), 0);
+    await dialog.getByRole('button', { name: '定位到大图封面', exact: true }).click();
+    const picker = page.getByRole('dialog', { name: '选择照片（替换当前图片）' });
+    await picker.waitFor();
+    await page.keyboard.press('Escape');
+    await picker.waitFor({ state: 'hidden' });
+
+    await renderCovers('保留裁剪封面', {
+      coverBig: 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAACklEQVR4nGMAAQAABQABDQottAAAAABJRU5ErkJggg==',
+      coverSmall: '',
+    });
+    await page.waitForFunction(() => document.getElementById('wxc-title-input').value === '保留裁剪封面');
+    await entry.click();
+    await dialog.getByText('本次检查未发现待处理项。').waitFor();
     if (width === 1440) {
       const measurement = await page.evaluate(() => {
         const doc = Array.from({ length: 300 }, (_, i) => ({ kind: 'para', uid: `p${i}`, html: '长稿正文' }));
@@ -209,6 +244,7 @@ async function verify(browser, app, width) {
     assert.deepEqual(errors, []);
     console.log(`交稿前检查通过（${width}px）`);
   } finally {
+    releaseCover();
     await page.close();
   }
 }

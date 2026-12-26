@@ -1,4 +1,5 @@
 import React from 'react';
+import PreviewBody from '../ui/PreviewBody';
 import PageControls from './PageControls';
 import ComposerCardAction from './ComposerCardAction';
 import './favoritesPanel.css';
@@ -12,8 +13,8 @@ function FavoritesPanel({
   photoFavs = [],
   snippets,
   isPending,
-  renderBlockHtml,
-  renderSnippetHtml,
+  renderBlock,
+  renderSnippet,
   onInsertBlock,
   onInsertPhoto,
   onInsertSnippet,
@@ -21,13 +22,10 @@ function FavoritesPanel({
 }) {
   const snippetFavs = snippets.items;
   const layoutFavs = React.useMemo(() => [
-    ...styleFavs.map(fav => {
-      const block = { id: fav.refKey, ...fav.payload };
-      return { fav, block, preview: renderBlockHtml?.(block) };
-    }),
-    ...snippetFavs.map(fav => ({ fav, preview: renderSnippetHtml?.(fav) })),
+    ...styleFavs.map(fav => ({ fav, block: { id: fav.refKey, ...fav.payload } })),
+    ...snippetFavs.map(fav => ({ fav })),
   ].sort((a, b) => (Date.parse(b.fav.createdAt) || 0) - (Date.parse(a.fav.createdAt) || 0)
-    || Number(b.fav.id) - Number(a.fav.id)), [styleFavs, snippetFavs, renderBlockHtml, renderSnippetHtml]);
+    || Number(b.fav.id) - Number(a.fav.id)), [styleFavs, snippetFavs]);
 
   return (
     <div className="wxc-fav-panel">
@@ -37,13 +35,13 @@ function FavoritesPanel({
           <div className="wxc-fav-empty">在样式库或画布中点 ★ 收藏</div>
         ) : (
           <div className="wxc-fav-layout-grid">
-            {layoutFavs.map(({ fav, block, preview }) => {
+            {layoutFavs.map(({ fav, block }) => {
               const name = fav.payload?.name || (block ? '未命名样式' : '未命名排版');
               return <div key={fav.id} className={block ? 'wxc-fav-block' : 'wxc-fav-snippet'}>
                 <ComposerCardAction label={`插入${name}`} onClick={() => block ? onInsertBlock(block) : onInsertSnippet?.(fav)}
                   drag={block && { kind: 'style-block', data: { type: block.type, blockId: fav.refKey }, ghostLabel: name }} />
                 <div className="wxc-fav-preview-stage" inert aria-hidden="true">
-                  <div className="wxc-fav-preview-canvas" dangerouslySetInnerHTML={{ __html: preview || '' }} />
+                  <PreviewBody className="wxc-fav-preview-canvas" value={block || fav} render={block ? renderBlock : renderSnippet} />
                 </div>
                 <div className="wxc-fav-block-meta">
                   <span className={block ? 'wxc-fav-block-name' : 'wxc-fav-snippet-name'}>{name}</span>

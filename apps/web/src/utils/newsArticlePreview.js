@@ -1,5 +1,5 @@
 import { marked } from 'marked';
-import { markdownLines, sanitizeArticleBody, sanitizeArticleHtml } from './newsMarkdown';
+import { markdownLines, sanitizeArticleBody } from './newsMarkdown';
 import { groupDraftImages, renderDraftArticle, withoutImageGroupMarkers } from './newsArticle';
 import { newsPhotoUrls, withArticleDescriptions, indexArticleDescriptions } from './newsPhotoSelection';
 
@@ -107,9 +107,13 @@ function formatImageGroups(body) {
 }
 
 export function renderNewsPreviewHtml(markdown, fallbackHtml, selectedPhotos, articlePhotos) {
+  return renderNewsPreviewBody(markdown, fallbackHtml, selectedPhotos, articlePhotos)?.innerHTML || '';
+}
+
+export function renderNewsPreviewBody(markdown, fallbackHtml, selectedPhotos, articlePhotos) {
   const draft = markdown && normalizeDraftMarkdown(markdown);
   const html = draft ? renderDraftArticle(draft) : fallbackHtml;
-  if (!html || !/<img\b/i.test(html)) return sanitizeArticleHtml(html);
+  if (!html || !/<img\b/i.test(html)) return sanitizeArticleBody(html);
   const doc = new DOMParser().parseFromString(html, 'text/html');
   if (draft) groupDraftImages(doc, draft);
   const all = [...(selectedPhotos || []), ...(articlePhotos || [])];
@@ -124,7 +128,6 @@ export function renderNewsPreviewHtml(markdown, fallbackHtml, selectedPhotos, ar
     if (description !== undefined) image.alt = description;
   });
   const body = sanitizeArticleBody(doc.body.innerHTML);
-  if (!body) return '';
-  formatImageGroups(body);
-  return body.innerHTML;
+  if (body) formatImageGroups(body);
+  return body;
 }

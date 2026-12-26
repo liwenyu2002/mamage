@@ -29,7 +29,7 @@ const probes = {
     editorDocument: 'markdown?.length ?? 0', editorMarkdown: 'doc.childCount', editorPhotoGroups: 'doc.childCount',
   },
   'utils/newsArticle.js': { articleImageSources: 'markdown?.length ?? 0', withoutImageCaptions: 'markdown?.length ?? 0' },
-  'utils/newsArticlePreview.js': { countVisibleChars: 'md?.length ?? 0', renderNewsPreviewHtml: 'markdown?.length ?? 0' },
+  'utils/newsArticlePreview.js': { countVisibleChars: 'md?.length ?? 0', renderNewsPreviewHtml: 'markdown?.length ?? 0', renderNewsPreviewBody: 'markdown?.length ?? 0' },
   'utils/newsWriterState.js': { recordNewsEdit: '0' },
 };
 
@@ -233,6 +233,7 @@ async function measure(page, fixture, variant, count) {
   assert.deepEqual(result.changedBlocks, [String(index + 1)]);
   assert.ok(result.writes.length >= 1, 'draft should reach local storage');
   assert.equal(result.probes.editorDocument?.calls ?? 0, 0, 'local typing should not reparse the document into ProseMirror');
+  assert.equal(result.probes.renderNewsPreviewBody?.calls ?? 0, 0, 'closed preview should not build a detached document');
   assert.equal(result.probes.renderNewsPreviewHtml?.calls ?? 0, 0, 'closed preview should not render');
   assert.equal(apiRequests.length, apiBefore, 'typing should not call an API');
   assert.deepEqual(errors, []);

@@ -9,6 +9,7 @@ import { contentSignature } from './utils/wechatWorkflow';
 import { floatingPosition } from './utils/newsEditorSelection';
 import { parseNewsMarkdown } from './utils/newsMarkdown';
 import DOMPurify from 'dompurify';
+import PreviewBody from './ui/PreviewBody';
 
 export const NewsRevisionEnvironment = React.createContext('api');
 function read(key, execution) {
@@ -19,6 +20,10 @@ function read(key, execution) {
   } catch { /* A stale suggestion must never prevent opening the manuscript. */ }
   return {};
 }
+function proposalPreview(markdown) {
+  return DOMPurify.sanitize(parseNewsMarkdown(markdown), { FORBID_TAGS: ['img'], RETURN_DOM_FRAGMENT: true });
+}
+
 export default function NewsDraftChat({ article, storageKey, disabled, onApply, selection, onHighlightChange }) {
   const execution = React.useContext(NewsRevisionEnvironment);
   const [initial] = React.useState(() => read(storageKey, execution));
@@ -225,10 +230,10 @@ export default function NewsDraftChat({ article, storageKey, disabled, onApply, 
     {proposal && scope === 'proposal' ? <div className="news-chat-proposal">
       <div className="news-chat-proposal-preview" aria-label="修改建议">
         {(proposal.changes || [{ text: proposal.markdown }]).map((change, index) => <div key={index} className="news-chat-comparison">
-          {change.original ? <div><span className="news-chat-comparison-label">原文</span><div
-            dangerouslySetInnerHTML={{ __html: DOMPurify.sanitize(parseNewsMarkdown(change.original), { FORBID_TAGS: ['img'] }) }} /></div> : null}
-          <div><span className="news-chat-comparison-label">建议</span><div
-            dangerouslySetInnerHTML={{ __html: DOMPurify.sanitize(parseNewsMarkdown(change.text), { FORBID_TAGS: ['img'] }) }} /></div>
+          {change.original ? <div><span className="news-chat-comparison-label">原文</span>
+            <PreviewBody value={change.original} render={proposalPreview} /></div> : null}
+          <div><span className="news-chat-comparison-label">建议</span>
+            <PreviewBody value={change.text} render={proposalPreview} /></div>
         </div>)}
       </div>
       {!current ? <p role="status">正文已修改，这份建议不能覆盖当前稿件。</p> : null}

@@ -1,5 +1,6 @@
 import React from 'react';
-import { parseNewsMarkdown, sanitizeArticleHtml } from '../utils/newsMarkdown';
+import PreviewBody from '../ui/PreviewBody';
+import { parseNewsMarkdown, sanitizeArticleBody } from '../utils/newsMarkdown';
 import { Button } from '../ui';
 import './wechat.css';
 
@@ -41,9 +42,9 @@ export default function WechatPreviewEditor({
   const titleLen = React.useMemo(() => Array.from(String(title || '')).length, [title]);
   const titleOver = titleLen > TITLE_LIMIT;
 
-  const previewHtml = React.useMemo(() => {
+  const previewBody = React.useMemo(() => {
     if (mode !== 'preview') return '';
-    try { return sanitizeArticleHtml(parseNewsMarkdown(resolvePhotoPlaceholders(markdown, photosMap))); }
+    try { return sanitizeArticleBody(parseNewsMarkdown(resolvePhotoPlaceholders(markdown, photosMap))); }
     catch (error) { console.error('[WechatPreviewEditor] 预览生成失败', error); return ''; }
   }, [mode, markdown, photosMap]);
 
@@ -89,11 +90,8 @@ export default function WechatPreviewEditor({
               placeholder="正文 markdown，图片请用 ![图注](PHOTO:图片id) 占位符"
             />
           ) : (
-            <div
-              className="wechat-body-preview"
-              // eslint-disable-next-line react/no-danger
-              dangerouslySetInnerHTML={{ __html: previewHtml || '<p class="wechat-empty-hint">暂无内容，切换到编辑模式开始撰写</p>' }}
-            />
+            previewBody?.hasChildNodes() ? <PreviewBody className="wechat-body-preview" value={previewBody} /> :
+            <div className="wechat-body-preview"><p className="wechat-empty-hint">暂无内容，切换到编辑模式开始撰写</p></div>
           )}
         </div>
       </div>

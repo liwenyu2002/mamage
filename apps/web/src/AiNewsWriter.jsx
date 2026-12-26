@@ -25,7 +25,8 @@ import './newsWriter.css';
 import { IconClose, IconPlus, IconSparkleAI, IconDownload, IconTrash, IconChevronRight, IconEditStroked } from './ui/icons';
 import { Newspaper } from 'lucide-react';
 import { articleTitle, articleBodyMarkdown, articleImageSources, resolveNewsPhotos, newsPhotoSupplyLine, withoutImageCaptions, withoutImageGroupMarkers } from './utils/newsArticle';
-import { countVisibleChars, normalizeDraftMarkdown, renderNewsPreviewHtml } from './utils/newsArticlePreview';
+import PreviewBody from './ui/PreviewBody';
+import { countVisibleChars, normalizeDraftMarkdown, renderNewsPreviewHtml, renderNewsPreviewBody } from './utils/newsArticlePreview';
 import { isSocialChannel } from './utils/mediaPlatforms';
 import { NOTE_MODES, assignmentFor, changeNoteMode, channelSettings, resolveAssignment } from './utils/newsAssignment';
 import { socialNote, editSocialNote, socialDeliveryText } from './utils/socialNote';
@@ -617,15 +618,16 @@ const NewsWriter = ({ activityIntent, incoming, onDismiss, onTransfer, initialCh
 
   const { markdownText, generatedHtml, photos: articlePhotos } = activeContent;
   const editorPhotos = React.useMemo(() => withArticleDescriptions(selectedPhotos, articlePhotos || []), [selectedPhotos, articlePhotos]);
-  const renderCurrentArticle = React.useCallback(() =>
-    renderNewsPreviewHtml(markdownText, generatedHtml, selectedPhotos, articlePhotos),
-  [markdownText, generatedHtml, selectedPhotos, articlePhotos]);
-  const finalPreviewHtml = React.useMemo(() => documentView === 'preview' && !isSocial ? renderCurrentArticle() : '',
-    [documentView, isSocial, renderCurrentArticle]);
+  const previewBody = React.useMemo(() => documentView === 'preview' && !isSocial
+    ? renderNewsPreviewBody(markdownText, generatedHtml, selectedPhotos, articlePhotos) : null,
+  [documentView, isSocial, markdownText, generatedHtml, selectedPhotos, articlePhotos]);
+  const finalPreviewHtml = React.useMemo(() => previewBody?.innerHTML || '', [previewBody]);
+  const currentArticleHtml = () => finalPreviewHtml ||
+    renderNewsPreviewHtml(markdownText, generatedHtml, selectedPhotos, articlePhotos);
 
   const copyHtml = async () => {
     try {
-      await copyText(finalPreviewHtml || renderCurrentArticle());
+      await copyText(currentArticleHtml());
       Toast.success('已复制为 HTML');
     } catch {
       Toast.error('复制失败');
@@ -676,7 +678,7 @@ const NewsWriter = ({ activityIntent, incoming, onDismiss, onTransfer, initialCh
 
   const [downloadingImages, downloadImages] = useNewsImageDownload();
   const handleSaveActiveImages = () =>
-    downloadImages(listRawPhotos(finalPreviewHtml || renderCurrentArticle()), activeContent.title || '图片');
+    downloadImages(listRawPhotos(currentArticleHtml()), activeContent.title || '图片');
 
   const handleExportWord = async () => {
     try {
@@ -1276,7 +1278,7 @@ const NewsWriter = ({ activityIntent, incoming, onDismiss, onTransfer, initialCh
                           <article className="news-article-preview" ref={previewContentRef}>
                             {activeContent.title && !manuscriptHeading ? <h1>{activeContent.title}</h1> : null}
                             {finalPreviewHtml ?
-                            <div dangerouslySetInnerHTML={{ __html: finalPreviewHtml }} /> :
+                            <PreviewBody value={previewBody} /> :
 
                             <div style={{ color: '#999' }}>暂无内容</div>
                             }

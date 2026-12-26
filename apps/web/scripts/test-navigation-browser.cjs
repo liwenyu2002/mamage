@@ -3554,7 +3554,8 @@ async function main() {
           '<h2>把开场白留给学生</h2>',
           '<p>操场边的长椅成了临时采访席。摄影组收好三脚架，记录组把刚才没听清的问题又问了一遍。</p>',
           '<p>“最想让大家记住哪个瞬间？”录音笔放到两人中间，刚才一直忙着拍照的同学先开了口。</p>',
-        ], imageCount:0,
+          '<p>采访现场</p><img alt="现场合影" loading="eager" width="56" height="32" src="data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22/%3E"><form><input value="不要显示"></form>',
+        ], imageCount:1,
       }}));
       await page.goto(base + '/function/wechat-composer');
       const blocks = page.locator('.cve-block');
@@ -3574,6 +3575,10 @@ async function main() {
       await page.keyboard.press('Control+s');
       assert.equal(await page.locator('.mamage-modal-mask').count(), 0, 'background save stays closed');
       assert.equal(await preview.getAttribute('aria-label'), '推文导入预览');
+      const image = preview.getByRole('img', { name: '现场合影' });
+      const photoNode = await image.elementHandle();
+      assert.equal(await image.getAttribute('loading'), 'lazy');
+      assert.equal(await preview.locator('.wxc-ipv-block-body form, .wxc-ipv-block-body input').count(), 0);
       const first = preview.getByRole('checkbox', {name:'把开场白留给学生', exact:true});
       await first.press('Space');
       assert.equal(await first.isChecked(), false);
@@ -3587,9 +3592,17 @@ async function main() {
       assert.equal(await preview.isVisible(), true);
       const revised = preview.getByRole('checkbox', {name:'第一段已校对。', exact:true});
       assert.equal(await revised.evaluate(el => el === document.activeElement), true);
+      assert.equal(await image.evaluate((img, original) => img === original, photoNode), true,
+        'editing a heading must leave other blocks and decoded photos in place');
+      await photoNode.dispose();
       assert.equal(await revised.evaluate(el => el.dispatchEvent(new KeyboardEvent('keydown',
         {key:'Escape', isComposing:true, bubbles:true, cancelable:true}))), false);
       await page.setViewportSize({width:390, height:844});
+      await preview.locator('.wxc-ipv-block-body').nth(1).dblclick();
+      await edited.waitFor();
+      assert.ok(await edited.evaluate(el => el === document.activeElement && el.textContent.includes('操场边的长椅')));
+      await edited.press('Escape');
+      await edited.waitFor({state:'hidden'});
       await preview.screenshot({path:path.join(screenshotDir, 'wechat-import-review-390.png')});
       for (const button of await preview.getByRole('button').all()) {
         const box = await button.boundingBox();

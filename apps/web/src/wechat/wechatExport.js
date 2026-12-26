@@ -181,9 +181,9 @@ function resolveClipboardUrls(html, origin) {
   return template.innerHTML;
 }
 
-export function renderLinkedWechatPreview(doc, options) {
+export function renderLinkedWechatPreview(doc, options, asFragment = false) {
   const { html, runs, grouped, pageStyle } = docToHtmlRaw(doc, { ...options, trackDelivery: true });
-  if (!doc.some(block => block.type === 'imageCard' && safeLayoutHref(block.linkHref))) return sanitizeWechatHtml(html);
+  if (!doc.some(block => block.type === 'imageCard' && safeLayoutHref(block.linkHref))) return sanitizeWechatHtml(html, asFragment);
   const template = clipboardTemplate('<section></section>');
   const article = template.content.firstElementChild;
   article.style.cssText = pageStyle;
@@ -192,10 +192,19 @@ export function renderLinkedWechatPreview(doc, options) {
     restoreImageLinks(run.content, items, true);
     article.append(run.content);
   }
-  return sanitizeWechatHtml(template.innerHTML);
+  return sanitizeWechatHtml(template.innerHTML, asFragment);
 }
 
 export function renderClipboardArticle(doc, options) {
+  const { template, ...details } = clipboardArticle(doc, options);
+  return { html: template.innerHTML, ...details };
+}
+
+export function renderClipboardPreview(doc, options) {
+  return clipboardArticle(doc, options).template.content;
+}
+
+function clipboardArticle(doc, options) {
   const { runs, grouped, pageStyle } = docToHtmlRaw(doc, { ...options, compatibleGalleries: true, trackDelivery: true });
   const template = clipboardTemplate('<section></section>');
   const article = template.content.firstElementChild;
@@ -258,7 +267,7 @@ export function renderClipboardArticle(doc, options) {
     });
     node.replaceWith(...node.childNodes);
   }
-  return { html: template.innerHTML, imageCount, diagnostics, imageSources };
+  return { template, imageCount, diagnostics, imageSources };
 }
 
 /**

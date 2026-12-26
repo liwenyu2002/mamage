@@ -587,6 +587,10 @@ export function docToHtml(doc, options) {
   return { html: sanitizeWechatHtml(html), imageCount };
 }
 
+export function docToPreview(doc, options) {
+  return sanitizeWechatHtml(docToHtmlRaw(doc, options).html, true);
+}
+
 export function sanitizeWechatHtml(html, asFragment = false) {
   return DOMPurify.sanitize(html, {
     FORBID_TAGS: ['style', 'script', 'iframe', 'object', 'embed', 'input', 'form'],
@@ -753,6 +757,17 @@ export function createHistory(initialDoc) {
 // 只禁"可执行/可外联"类标签；on* 事件属性由 DOMPurify 默认剥除
 const RAW_FORBID_TAGS = ['script', 'style', 'iframe', 'link', 'meta', 'base', 'form', 'input', 'button', 'object', 'embed', 'video', 'audio'];
 
+// The SVG allowlist and hooks preserve imported interactive slides.
+const rawBlockPolicy = {
+  FORBID_TAGS: RAW_FORBID_TAGS,
+  ADD_TAGS: SVG_ALL_TAGS,
+  ADD_ATTR: ['style', 'referrerpolicy', ...SVG_SMIL_ATTRS],
+};
+
+export function rawBlockPreview(html) {
+  return DOMPurify.sanitize(html || '', { ...rawBlockPolicy, RETURN_DOM_FRAGMENT: true });
+}
+
 /**
  * raw 块内容清洗：服务端导入接口已洗过一遍，这里是画布 contenteditable 编辑提交与草稿回读的
  * 客户端防线。浏览器环境走 DOMPurify；Node 自测环境（无 window，DOMPurify 不可用）退回正则
@@ -764,12 +779,7 @@ const RAW_FORBID_TAGS = ['script', 'style', 'iframe', 'link', 'meta', 'base', 'f
 export function sanitizeRawHtml(html) {
   const input = String(html == null ? '' : html);
   if (typeof window !== 'undefined' && DOMPurify && DOMPurify.isSupported) {
-    return DOMPurify.sanitize(input, {
-      FORBID_TAGS: RAW_FORBID_TAGS,
-      // 放行 SVG SMIL 动画标签/属性 + foreignObject，保住整文复现里可点击 SVG 的交互与彩色层（见各常量注释）
-      ADD_TAGS: SVG_ALL_TAGS,
-      ADD_ATTR: ['style', 'referrerpolicy', ...SVG_SMIL_ATTRS],
-    });
+    return DOMPurify.sanitize(input, rawBlockPolicy);
   }
   let out = input;
   out = out.replace(/<(script|style|iframe)\b[\s\S]*?<\/\1\s*>/gi, '');
