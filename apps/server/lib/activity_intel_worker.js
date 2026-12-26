@@ -57,17 +57,17 @@ function duePages(feeds, windows, albums, now) {
 async function saveArticles(db, scope, feedKey, items) {
   const changed = new Set();
   for (const item of items) {
-    const { channel, title, url, publishedAt, summary, plainText } = item;
+    const { channel, title, url, publishedAt, summary, plainText, originalText = null } = item;
     const values = [channel, title, url, publishedAt, summary, plainText];
-    const version = hash(values), key = [scope, feedKey, hash(url)];
+    const version = hash(originalText ? [...values, originalText] : values), key = [scope, feedKey, hash(url)];
     const [[old]] = await db.query(`SELECT version,DATE_FORMAT(published_at,'%Y-%m-%d') AS day
       FROM activity_intel_articles WHERE scope_key=? AND feed_key=? AND url_hash=?`, key);
     if (old?.version === version) continue;
     await db.query(`INSERT INTO activity_intel_articles
-      (scope_key,feed_key,url_hash,version,channel,title,source_url,published_at,summary,plain_text)
-      VALUES (?,?,?,?,?,?,?,?,?,?) ON DUPLICATE KEY UPDATE
-      version=?, channel=?,title=?,source_url=?,published_at=?,summary=?,plain_text=?`,
-    [...key, version, ...values, version, ...values]);
+      (scope_key,feed_key,url_hash,version,channel,title,source_url,published_at,summary,plain_text,original_text)
+      VALUES (?,?,?,?,?,?,?,?,?,?,?) ON DUPLICATE KEY UPDATE
+      version=?, channel=?,title=?,source_url=?,published_at=?,summary=?,plain_text=?,original_text=?`,
+    [...key, version, ...values, originalText, version, ...values, originalText]);
     if (old) changed.add(old.day);
     changed.add(publishedAt);
   }

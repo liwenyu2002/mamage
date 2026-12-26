@@ -3,6 +3,7 @@ import { createPortal } from 'react-dom';
 import { ArrowUpRight, Newspaper, PanelRightClose, X } from 'lucide-react';
 import { GlassPopoverPanel } from './components/liquid-glass/glass-popover';
 import { Button } from './ui';
+import AlbumArticleReader from './AlbumArticleReader';
 import { activityRequest } from './activityAssetsApi';
 import { publicArticleUrl } from './utils/activityIntelImport';
 import { getPhotoRecordId } from './utils/photoMedia';
@@ -20,16 +21,21 @@ function matchText(result, count) {
 
 const PREVIEWS = 3;
 
-function ArticleCard({ article, result, indexes, photos, onPreview }) {
-  const matched = (result?.photoIds || []).map(id => indexes.get(String(id))).filter(i => i != null);
-  const link = publicArticleUrl(article.url);
+function matchedIndexes(result, indexes) {
+  return (result?.photoIds || []).map(id => indexes.get(String(id))).filter(i => i != null);
+}
+
+function ArticleCard({ article, result, indexes, photos, onPreview, onRead }) {
+  const matched = matchedIndexes(result, indexes);
+  const link = publicArticleUrl(article.url || '');
   const meta = [article.sourceLabel || article.channel, article.publishedAt, article.sectionName].filter(Boolean).join(' · ');
-  const heading = <>
-    <h3>{article.title}</h3>
-    {link && <ArrowUpRight size={16} aria-hidden="true" />}
-  </>;
   return <article>
-    {link ? <a href={link} title={article.title} target="_blank" rel="noopener noreferrer">{heading}</a> : heading}
+    <div className="album-articles__heading">
+      <h3><button type="button" aria-haspopup="dialog" title={article.title}
+        onClick={event => onRead({ ...article, link, meta }, event.currentTarget)}>{article.title}</button></h3>
+      {link && <a href={link} title="打开原文" aria-label={`打开《${article.title}》原文`}
+        target="_blank" rel="noopener noreferrer"><ArrowUpRight size={17} aria-hidden="true" /></a>}
+    </div>
     <p>
       <span title={meta}>{meta}</span>
       <span role="status">{matchText(result, matched.length)}</span>
@@ -67,14 +73,14 @@ function useArticles(projectId, enabled, reviewing, photos) {
     const { signal } = controller;
     const root = `/albums/${projectId}/`;
     async function load() {
-      const { articles: items, canReview } = await activityRequest(root + 'articles', { signal });
+      const { articles: items, canReview, pendingWeb } = await activityRequest(root + 'articles', { signal });
       if (signal.aborted) return;
       const linked = items.filter(item => item.state == null || item.state === 'linked');
-      setList({ articles: linked, canReview });
+      setList({ articles: linked, canReview, pendingWeb });
       if (linked.length) {
         const data = await activityRequest(root + 'article-photos', { signal });
         if (signal.aborted) return;
-        setList({ articles: linked, canReview, matches: new Map(data.matches.map(row => [row.id, row])) });
+        setList({ articles: linked, canReview, pendingWeb, matches: new Map(data.matches.map(row => [row.id, row])) });
       }
       lastRead.current = { projectId, photoIds, until: Date.now() + 60_000 };
     }
@@ -85,29 +91,58 @@ function useArticles(projectId, enabled, reviewing, photos) {
   return list;
 }
 
-function ArticleList({ list, photos, onPreview, onReview }) {
+function ArticleList({ list, photos, indexes, onPreview, onReview, onRead }) {
   const { articles, canReview, matches, failed } = list;
-  const indexes = React.useMemo(() => new Map(photos.map((photo, i) => [getPhotoRecordId(photo), i])), [photos]);
   if (!articles) return <p role="status">{failed ? '文章暂时无法加载' : '加载中…'}</p>;
   if (!articles.length) return <p className="album-articles__empty">
     <span role="status">暂无相关文章</span>
     {canReview === true && onReview && <Button size="small" aria-haspopup="dialog" onClick={onReview}>查找报道</Button>}
   </p>;
-  return articles.map(article => <ArticleCard key={article.id} article={article} photos={photos} indexes={indexes}
-    result={matches?.get(article.id) || (failed || matches ? { state: 'error' } : null)} onPreview={onPreview} />);
+  return <>
+    {articles.map(article => <ArticleCard key={article.id} article={article} photos={photos} indexes={indexes} onRead={onRead}
+      result={matches?.get(article.id) || (failed || matches ? { state: 'error' } : null)} onPreview={onPreview} />)}
+    {list.pendingWeb > 0 && onReview && <Button size="small" theme="borderless" aria-haspopup="dialog" onClick={onReview}>
+      核对新报道 · {list.pendingWeb}
+    </Button>}
+  </>;
 }
 
 export default function AlbumArticles({ projectId, compact, photos, onPreview, previewing, reviewing, toggleRef, onReview }) {
   const id = React.useId();
   const [manualOpen, setOpen] = React.useState(null);
+  const [reading, setReading] = React.useState(null);
+  const opener = React.useRef(null);
   const automatic = manualOpen == null && !compact && photos.length > 0;
   const enabled = !reviewing && (automatic || manualOpen === true);
   const list = useArticles(projectId, enabled, reviewing, photos);
   const open = enabled && (manualOpen === true || Boolean(list.articles?.length));
+  const indexes = React.useMemo(() => new Map(list.matches ? photos.map((photo, i) => [getPhotoRecordId(photo), i]) : []),
+    [photos, list.matches]);
+
+  function read(article, button) {
+    opener.current = button;
+    setReading(article);
+  }
+  // The dialog unmounts before React removes inert from the rail, including its mobile portal.
+  React.useLayoutEffect(() => {
+    if (reading || !opener.current) return;
+    (opener.current.isConnected ? opener.current : toggleRef.current)?.focus({ preventScroll: true });
+    opener.current = null;
+  }, [reading, toggleRef]);
+
+  // Matching can finish after the reader opens. Use the same filtered order as the card.
+  const result = reading && list.matches?.get(reading.id);
+  const sequence = matchedIndexes(result, indexes);
+  function matchImage(key) {
+    const photoId = result?.imageMatches?.[key];
+    const index = indexes.get(String(photoId));
+    if (index == null || !sequence.includes(index)) return null;
+    return { thumbSrc: photos[index].thumbSrc, preview: () => onPreview(index, sequence) };
+  }
 
   // On phones the panel floats over the grid. Dismiss without stealing Escape from the photo viewer.
   React.useEffect(() => {
-    if (!compact || !open || previewing) return;
+    if (!compact || !open || previewing || reading) return;
     const panel = toggleRef.current?.closest('.album-articles');
     const outside = event => {
       if (panel?.contains(event.target)) return;
@@ -120,12 +155,12 @@ export default function AlbumArticles({ projectId, compact, photos, onPreview, p
     };
     document.addEventListener('click', outside, true);
     return () => document.removeEventListener('click', outside, true);
-  }, [compact, open, previewing, toggleRef]);
+  }, [compact, open, previewing, reading, toggleRef]);
 
   if (reviewing) return null;
   const panel = <GlassPopoverPanel className="album-articles" role="region" aria-label="相关文章" data-compact={compact}
-    data-open={open} onKeyDown={event => {
-      if (open && event.key === 'Escape') {
+    data-open={open} inert={Boolean(reading)} onKeyDown={event => {
+      if (open && !previewing && !reading && event.key === 'Escape') {
         event.stopPropagation();
         setOpen(false);
         toggleRef.current?.focus({ preventScroll: true });
@@ -138,8 +173,12 @@ export default function AlbumArticles({ projectId, compact, photos, onPreview, p
       {open && (compact ? <X size={17} /> : <PanelRightClose size={16} />)}
     </button>
     <div className="album-articles__list" id={id} hidden={!open}>
-      {open && <ArticleList list={list} photos={photos} onPreview={onPreview} onReview={onReview} />}
+      {open && <ArticleList list={list} photos={photos} indexes={indexes} onPreview={onPreview} onReview={onReview} onRead={read} />}
     </div>
   </GlassPopoverPanel>;
-  return compact ? createPortal(panel, document.body) : panel;
+  return <>
+    {compact ? createPortal(panel, document.body) : panel}
+    {reading && <AlbumArticleReader key={reading.id} projectId={projectId} article={reading}
+      matchImage={matchImage} previewing={previewing} onClose={() => setReading(null)} />}
+  </>;
 }

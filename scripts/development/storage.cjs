@@ -5,7 +5,8 @@ const { pipeline } = require('node:stream/promises');
 function localStorage(profile, storage) {
   function file(key, write = false) {
     const normalized = storage.normalizeKey(key);
-    if (!storage.isSafeKey(normalized) || !/^uploads\//.test(normalized) ||
+    const article = /^private\/activity-articles\/[0-9a-f]{64}\.webp$/.test(normalized);
+    if (!storage.isSafeKey(normalized) || (!article && !/^uploads\//.test(normalized)) ||
         normalized.split('/').some(s => !s || s === '.' || s === '..')) throw Error('Invalid local key');
     const match = /^uploads\/units\/1\/snapshot\/(\d+)\.jpg$/.exec(normalized);
     if (match) {

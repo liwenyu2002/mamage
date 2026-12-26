@@ -152,7 +152,8 @@ integration('new article reaches existing event without opening it; only review 
   await worker.pump();
   const cached = async () => (await pool.query('SELECT JSON_LENGTH(suggestions) AS n FROM activity_intel_matches WHERE event_id=?', [id]))[0][0].n;
   assert.equal(await cached(), 0);
-  results = page(article, { ...article, url: 'https://mp.weixin.qq.com/s/second' });
+  const originalText = '正文'.repeat(1100) + '\n结尾唯一词';
+  results = page({ ...article, originalText }, { ...article, originalText, url: 'https://mp.weixin.qq.com/s/second' });
   now += 3600000;
   await worker.pump();
   assert.equal(await cached(), 2);
@@ -173,6 +174,7 @@ integration('new article reaches existing event without opening it; only review 
   await api(event + '/assets', { intelId: b.intelId, version: b.version, state: 'excluded' }, 201);
   assert.match((await api(event + '/material')).text, /创业企业的财务底层逻辑/);
   assert.equal((await api('/search?q=财务')).events.length, 1);
+  assert.equal((await api('/search?q=结尾唯一词')).events.length, 1);
   assert.deepEqual((await api(event, null, 200, member)).assets.map(asset => asset.intelId), [a.intelId]);
   now += 3600000;
   await worker.pump();
@@ -184,6 +186,7 @@ integration('new article reaches existing event without opening it; only review 
   const snapshot = (await api(event)).assets.find(item => item.intelId === a.intelId);
   assert.ok(snapshot.stale);
   assert.equal(snapshot.title, article.title);
+  assert.equal((await api('/search?q=结尾唯一词')).events.length, 1, 'source refresh must not rewrite a reviewed archive');
   assert.equal((await pool.query('SELECT COUNT(*) AS n FROM activity_intel_articles'))[0][0].n, 2);
 });
 

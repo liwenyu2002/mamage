@@ -20,7 +20,10 @@ async function seed(db) {
   await db.query(sql('20261025_001_wechat_monitor'));
   for (let i = 0; i < 2; i++) await db.query(sql('20261226_001_activity_assets'));
   for (let i = 0; i < 2; i++) await db.query(sql('20261226_002_activity_intelligence'));
-  await db.query(`ALTER TABLE projects ADD COLUMN event_date DATE NULL, ADD COLUMN description TEXT NULL;
+  for (let i = 0; i < 2; i++) await db.query(sql('20261226_003_activity_article_archives'));
+  for (let i = 0; i < 2; i++) await db.query(sql('20261226_004_activity_web'));
+  await db.query(`ALTER TABLE projects ADD COLUMN event_date DATE NULL, ADD COLUMN description TEXT NULL,
+    ADD COLUMN created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP;
     CREATE TABLE photos(id INT PRIMARY KEY, project_id INT, timeline_section_id INT, capture_time DATE, KEY(project_id));`);
   for (const [n, scope] of [[1, '10:20'], [2, '10:30']]) {
     await db.query(`INSERT INTO wechat_monitor_articles (id,account_id,scope_key,canonical_key,source_url,title,author,
@@ -32,7 +35,7 @@ async function seed(db) {
   }
 }
 
-async function sandbox(run, intelFeeds = new Map(), matchArticlePhotos, reports = new Map()) {
+async function sandbox(run, intelFeeds = new Map(), matchArticlePhotos, reports = new Map(), readImage, webScopes) {
   if (!socketPath || !path.isAbsolute(socketPath) || !fs.statSync(socketPath).isSocket()) throw Error('A local test socket is required');
   const name = 'mamage_activity_test_' + crypto.randomBytes(8).toString('hex');
   const conn = { socketPath, user: 'root', charset: 'utf8mb4' };
@@ -45,7 +48,7 @@ async function sandbox(run, intelFeeds = new Map(), matchArticlePhotos, reports 
     const app = express();
     app.use(express.json());
     const { createRouter } = require('../routes/activity_assets');
-    app.use('/api/activity-assets', createRouter({ pool: db, intelFeeds, matchArticlePhotos, reports,
+    app.use('/api/activity-assets', createRouter({ pool: db, intelFeeds, matchArticlePhotos, reports, readImage, webScopes,
       requirePermission: (req, res, next) => req.get('x-test-denied') ? res.sendStatus(403) : next(),
       resolveWorkspace: req => ({ userId: Number(req.get('x-test-user') || 7), enabled: true, orgId: 10, ownPhotosOnly: !!req.get('x-test-own'),
         unitId: Number(req.get('x-test-unit') || 20), role: req.get('x-test-role') || 'manager' }) }));
@@ -113,6 +116,7 @@ if (require.main === module) test('activity assets: migration, review, recovery,
   await api(root + '/assets', 'POST', { ...manual, url: 'https://test:pass@example.org' }, 400);
   const added = await api(root + '/assets', 'POST', manual, 201);
   assert.equal(added.state, 'pending');
+  await api('/albums/1/articles/' + added.id, 'GET', undefined, 404);
   await api(root + '/assets', 'POST', { ...manual, url: 'https://example.org/report' }, 409);
   assert.equal((await api(root + '/material')).text, text);
   assert.deepEqual((await api('/search?q=活动前瞻')).events, []);
@@ -156,7 +160,8 @@ if (require.main === module) test('whole-album report from a scoped catalog stay
   const title = '共青团春山学院第一次代表大会胜利召开';
   const url = 'https://www.sohu.com/a/1111111111_222222222';
   const image = 'https://q2.itc.cn/q_70/images03/20250715/0123456789abcdef0123456789abcdef.jpeg';
-  const report = { title, url, publishedAt: '2025-07-15', illustrationUrls: [image] };
+  const report = { title, url, publishedAt: '2025-07-15', illustrationUrls: [image],
+    blocks: [{ type: 'paragraph', text: '独有正文检索词' }, { type: 'image', url: image }, { type: 'caption', text: '图注' }] };
   const catalog = reportCatalog({ '10:20': [report], '10:30': [report] });
   const key = catalog.get('10:20').get(url).reportKey;
   const otherKey = catalog.get('10:30').get(url).reportKey;
@@ -192,7 +197,9 @@ if (require.main === module) test('whole-album report from a scoped catalog stay
     await api(root + '/assets', { ...review, reportKey: otherKey }, 409);
     await api(root + '/assets', review, 403, viewer);
     assert.deepEqual((await api(root + '/candidates')).candidates.map(c => c.reportKey), [key]);
-    await api(root + '/assets', { ...review, title: '改写', url: 'https://example.org/', illustrationUrls: [] });
+    const linked = await api(root + '/assets', { ...review, title: '改写', url: 'https://example.org/', illustrationUrls: [],
+      blocks: [{ type: 'paragraph', text: '篡改' }] });
+    assert.equal((await api('/search?q=独有正文检索词')).events.length, 1);
     await api(root + '/assets', review, 409);
     assert.deepEqual((await api(root + '/candidates')).candidates, []);
     assert.equal((await api(root)).assets[0].sourceLabel, '搜狐转载');
@@ -205,7 +212,34 @@ if (require.main === module) test('whole-album report from a scoped catalog stay
     await api(album + '/article-photos');
     assert.deepEqual(requests[0].photos.map(p => p.id), [10]);
     assert.deepEqual(requests[0].articles[0].illustrationUrls, [image]);
-  }, new Map(), input => { requests.push(input); return { matches: [] }; }, catalog);
+    // Drop the input manifest. Existing approved text, order and protected images still work.
+    catalog.get('10:20').clear();
+    const reader = album + '/articles/' + linked.id;
+    const detail = await api(reader, undefined, 200, viewer);
+    assert.deepEqual(detail.blocks.map(b => b.type), ['paragraph', 'image', 'caption']);
+    assert.equal(detail.blocks[0].text, '独有正文检索词');
+    assert.equal(JSON.stringify(detail).includes(image), false);
+    const imageKey = detail.blocks[1].key;
+    assert.match(imageKey, /^[0-9a-f]{64}$/);
+    const bytes = reader + '/images/' + imageKey;
+    const res = await fetch(base + '/api/activity-assets' + bytes, { headers: viewer });
+    assert.equal(res.headers.get('content-type'), 'image/webp');
+    assert.match(res.headers.get('cache-control'), /private, no-store/);
+    assert.equal(await res.text(), 'image-data');
+    await api(reader + '/images/' + 'a'.repeat(64), undefined, 404);
+    for (const endpoint of [reader, bytes]) {
+      await api(endpoint, undefined, 404, { 'x-test-unit': '30' });
+      await api(endpoint.replace('/albums/1/', '/albums/2/'), undefined, 404);
+    }
+    await db.query("UPDATE activity_assets SET state='excluded' WHERE id=?", [linked.id]);
+    await api(reader, undefined, 404);
+    await api(bytes, undefined, 404);
+    assert.deepEqual(await api('/search?q=独有正文检索词'), { events: [] });
+  }, new Map(), input => { requests.push(input); return { matches: [] }; }, catalog, async (scope, url) => {
+    assert.equal(scope, '10:20');
+    assert.equal(url, image);
+    return Buffer.from('image-data');
+  });
 });
 
 module.exports = { sandbox };

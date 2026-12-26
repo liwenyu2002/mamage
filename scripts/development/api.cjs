@@ -29,13 +29,14 @@ Object.assign(storage, localStorage(profile, storage));
 const matcher = serverRequire('./lib/activity_article_photos');
 process.env.ACTIVITY_REPORTS_FILE = fs.existsSync(indexFile(profile)) ? indexFile(profile) : '';
 const article = catalog(profile).article;
-matcher.matchArticlePhotos = matcher.createMatcher({
-  download: async (url, signal) => {
-    const index = article?.urls.indexOf(url) ?? -1;
-    const file = index < 0 ? imageFile(profile, url) : path.join(profile.snapshot, 'article', String(index));
-    return fs.promises.readFile(file, { signal });
-  },
-});
+const download = async (url, signal) => {
+  const index = article?.urls.indexOf(url) ?? -1;
+  const file = index < 0 ? imageFile(profile, url) : path.join(profile.snapshot, 'article', String(index));
+  return fs.promises.readFile(file, { signal });
+};
+matcher.matchArticlePhotos = matcher.createMatcher({ download });
+const reader = serverRequire('./lib/activity_article_images');
+reader.readImage = reader.createArticleImages({ download });
 
 const { app, runtime } = serverRequire('./app');
 const server = http.createServer((req, res) => {

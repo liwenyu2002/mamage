@@ -20,6 +20,10 @@ const repost = { reportKey: 'c'.repeat(64), title: suggestedEvent.name + '胜利
   channel: '其他', sourceLabel: '搜狐转载', publishedAt: '2026-07-15', summary: '会议回顾', reason: '活动名称和日期吻合' };
 const otherReport = { ...repost, reportKey: 'd'.repeat(64), title: '另一期报道', url: 'https://example.org/other', sourceLabel: undefined };
 const material = '论坛回顾\n来源 https://example.org/review';
+const coverKey = '1'.repeat(64), discussionKey = 'a'.repeat(64), missingKey = 'f'.repeat(64);
+const literalText = '<img src="https://example.org/tracker"> 是一段原文';
+const imageResponse = { contentType: 'image/svg+xml',
+  body: '<svg width="240" height="160" xmlns="http://www.w3.org/2000/svg"><rect width="240" height="160" fill="#146"/></svg>' };
 
 // Render the album and its real controls without starting a dev server or loading local env files.
 async function bundle() {
@@ -38,9 +42,14 @@ async function bundle() {
           import './ui/liquidGlassKit.css';
           import './global.css';
           import { createAppRoot } from './createAppRoot';
+          import { bindTabWorkspace, setToken } from './services/sessionToken';
           import './ui/navigation.css';
           import ProjectDetail from './ProjectDetail';
           import './ui/darkTheme.css';
+          if (window.testReader) {
+            setToken('reader-session');
+            bindTabWorkspace({ 'x-mamage-unit-id': '11' });
+          }
           createAppRoot().render(<ProjectDetail projectId={8} shareUnitId={11} compactHeader={window.innerWidth <= 1024}
             currentUser={{ id: 5, permissions: window.allowed ? ['ai.generate'] : [] }} />);
         `;
@@ -76,7 +85,8 @@ function fixture({ intel, readOnly, articles, canReview, noDate }) {
       // Include explicitly excluded rows to ensure they cannot trigger a match.
       if (route === '/albums/8/articles' && discovery) return { canReview,
         articles: assets.map(item => ({ ...item, channel: '公众号', sourceLabel: '搜狐转载' })) };
-      if (route === '/albums/8/articles') return { canReview: true, articles: [{ ...report, id: 12 }, { ...hint, id: 13 }] };
+      if (route === '/albums/8/articles') return { canReview: true, pendingWeb: articles === 'many' ? 2 : 0,
+        articles: [{ ...report, id: 12 }, { ...hint, id: 13 }] };
       if (route === '/albums/8/article-photos' && discovery) return { matches: [
         { id: 12, photoIds: [103, 101, 102], state: 'ready' },
       ] };
@@ -152,6 +162,51 @@ function fixture({ intel, readOnly, articles, canReview, noDate }) {
 
 const button = (scope, name) => scope.getByRole('button', { name, exact: true });
 const tab = (scope, name) => scope.getByRole('radio', { name, exact: true });
+
+async function mockReader(page, data, dark) {
+  const matches = Promise.withResolvers();
+  data.showMatches = matches.resolve;
+  await page.addInitScript(dark => {
+    window.testReader = true;
+    localStorage.setItem('mamage-viewer-appearance', JSON.stringify({ dark }));
+    const revoke = URL.revokeObjectURL;
+    window.revoked = [];
+    URL.revokeObjectURL = url => { window.revoked.push(url); revoke.call(URL, url); };
+  }, dark);
+  const album = origin + '/api/activity-assets/albums/8';
+  await page.route(album + '/article-photos', async route => {
+    const json = data.respond(new URL(route.request().url()), 'GET');
+    json.matches[0].imageMatches = { [coverKey]: 103, [discussionKey]: 101, [missingKey]: 3000 };
+    await matches.promise;
+    await route.fulfill({ json });
+  });
+  let retry = false;
+  await page.route(album + '/articles/**', route => {
+    const req = route.request(), path = req.url().slice(album.length);
+    data.calls.push({ method: req.method(), path, headers: req.headers() });
+    if (path === '/articles/12') return route.fulfill({ json: { partial: true, summary: report.summary, blocks: [
+      { type: 'heading', text: '论坛开幕' },
+      { type: 'image', key: coverKey, width: 240, height: 160, alt: '开幕现场' },
+      { type: 'caption', text: '全体合影' },
+      { type: 'paragraph', text: literalText },
+      { type: 'quote', text: '嘉宾发言' },
+      { type: 'list', text: '第一场' }, { type: 'list', text: '第二场' },
+      { type: 'paragraph', text: '参会嘉宾围绕议题展开交流。'.repeat(130) },
+      { type: 'image', key: discussionKey, alt: '圆桌交流' },
+      { type: 'image', key: missingKey, alt: '册外图片' },
+      { type: 'image', key: 'https://example.org/untrusted.jpg', alt: '非法图片' },
+    ] } });
+    if (path === '/articles/13') {
+      if (!retry) { retry = true; return route.fulfill({ status: 404 }); }
+      return route.fulfill({ json: { blocks: [], summary: '只有摘要的报道' } });
+    }
+    if (path === '/articles/12/images/' + coverKey) return route.fulfill(imageResponse);
+    if (path === '/articles/12/images/' + discussionKey) return route.fulfill({ status: 404 });
+    if (path === '/articles/12/images/' + missingKey) return route.fulfill({ contentType: 'image/jpeg', body: 'broken' });
+    return route.abort();
+  });
+}
+
 async function setup(page, app, scenario) {
   const { allowed, unitId, visible } = scenario;
   const data = fixture(scenario);
@@ -168,15 +223,17 @@ async function setup(page, app, scenario) {
   }, allowed);
   await page.route('**/*', route => {
     const req = route.request(), url = new URL(req.url()), p = url.pathname;
-    if (url.origin !== origin) return route.abort();
+    if (url.origin !== origin) {
+      if (scenario.articles === 'reader') errors.push('意外的外部请求 ' + url.origin);
+      return route.abort();
+    }
     if (req.isNavigationRequest()) return route.fulfill({ contentType: 'text/html', body: app.html });
     const asset = app.files.get(p);
     if (asset) return route.fulfill({ contentType: p.endsWith('.css') ? 'text/css' : 'text/javascript', body: asset.code || asset.source });
     if (p === '/api/projects/8') return route.fulfill({ json: { ...project, ...(scenario.articles === 'empty' && meeting), unitId,
       photos: scenario.articles ? (scenario.articles === 'many' ? [101, 102, 103, 104, 105] : [101, 102, 103])
         .map(id => ({ id, url: '/p/' + id + '.jpg', thumbUrl: '/p/' + id + '.jpg' })) : [] } });
-    if (p.startsWith('/p/')) return route.fulfill({ contentType: 'image/svg+xml',
-      body: '<svg width="240" height="160" xmlns="http://www.w3.org/2000/svg"><rect width="240" height="160" fill="#146"/></svg>' });
+    if (p.startsWith('/p/')) return route.fulfill(imageResponse);
     if (p.startsWith('/api/activity-assets/')) {
       try {
         return route.fulfill({ json: data.respond(url, req.method(), req.postDataJSON()) });
@@ -187,6 +244,7 @@ async function setup(page, app, scenario) {
     }
     return route.fulfill({ json: { list: [], total: 0 } });
   });
+  if (scenario.articles === 'reader') await mockReader(page, data, scenario.dark);
   await page.goto(origin + '/?projectId=8');
   if (scenario.articles) return { ...data, errors };
   await button(page, '打开功能').click();
@@ -230,6 +288,7 @@ async function verifyArticles(page, data, { width, articles }) {
   assert.ok(sidebar.x >= 0 && sidebar.x + sidebar.width <= width);
   assert.match(await list.innerText(), /公众号/);
   assert.equal(await button(list, '查找报道').count(), 0);
+  assert.equal(await button(list, '核对新报道 · 2').count(), many ? 1 : 0);
   assert.equal(await list.getByRole('link').first().getAttribute('href'), report.url);
   const previews = list.getByRole('button', { name: /^预览/ });
   assert.equal(await previews.count(), many ? 3 : 2);
@@ -258,6 +317,108 @@ async function verifyArticles(page, data, { width, articles }) {
   }
   assert.equal(await toggle.getAttribute('aria-expanded'), 'false');
   assert.deepEqual(data.calls.map(item => item.path), ['/albums/8/articles', '/albums/8/article-photos']);
+}
+
+async function verifyReader(page, data, { width, dark }) {
+  const mobile = width === 320;
+  const toggle = button(page, '相关文章');
+  if (mobile) await toggle.tap();
+  const list = page.getByRole('region', { name: '相关文章' });
+  const title = button(list, report.title);
+  const arrow = list.getByRole('link', { name: `打开《${report.title}》原文` });
+  const reader = page.getByRole('dialog', { name: report.title, exact: true });
+  const body = reader.locator('.mamage-modal-body');
+  const viewer = page.getByRole('dialog', { name: '媒体查看器' });
+  const focused = locator => locator.evaluate(el => document.activeElement === el);
+  const reads = () => data.calls.filter(call => call.path.startsWith('/articles/'));
+  await title.waitFor();
+  assert.ok(await title.evaluate(el => el.offsetHeight <= 2 * parseFloat(getComputedStyle(el).lineHeight) + 1));
+  assert.equal(await arrow.getAttribute('href'), report.url);
+  assert.equal(await arrow.getAttribute('target'), '_blank');
+  assert.match(await arrow.getAttribute('rel'), /noreferrer/);
+  await page.context().route(report.url, route => route.fulfill({ contentType: 'text/plain', body: '原文' }));
+  const [original] = await Promise.all([page.waitForEvent('popup'), mobile ? arrow.tap() : arrow.click()]);
+  await original.waitForURL(report.url, { timeout: 6000 });
+  await original.close();
+  assert.equal(await reader.count(), 0);
+  assert.deepEqual(reads(), []);
+  if (mobile) await title.tap();
+  else await title.press('Enter');
+  await reader.getByRole('heading', { name: '论坛开幕' }).waitFor();
+  assert.ok(await focused(body));
+  assert.ok(await page.evaluate(() => document.getElementById('root').inert && document.body.style.overflow === 'hidden'));
+  assert.equal(await body.evaluate(el => getComputedStyle(el).color), dark ? 'rgb(243, 243, 244)' : 'rgb(32, 33, 35)');
+  assert.equal(await reader.getByRole('link', { name: '打开原文' }).getAttribute('href'), report.url);
+  await reader.getByText(literalText, { exact: true }).waitFor();
+  await reader.getByText(/部分图文未收录/).waitFor();
+  assert.equal(await reader.locator('iframe, img[src^="http"]').count(), 0);
+  assert.equal(await reader.locator('figure figcaption').innerText(), '全体合影');
+  assert.equal(await reader.locator('blockquote').innerText(), '嘉宾发言');
+  assert.equal(await reader.getByRole('list').count(), 1);
+  assert.deepEqual(await reader.getByRole('listitem').allTextContents(), ['第一场', '第二场']);
+  const cover = reader.getByRole('img', { name: '开幕现场' });
+  await cover.waitFor();
+  const blobUrl = await cover.getAttribute('src');
+  assert.match(blobUrl, /^blob:/);
+  assert.deepEqual(reads().map(call => call.path), ['/articles/12', '/articles/12/images/' + coverKey]);
+  // Matching finishes after the first image has loaded. It must not restart the reader.
+  data.showMatches();
+  await button(reader, '预览本册照片：开幕现场').getByText('本册').waitFor();
+  const photo = button(reader, '预览本册照片：圆桌交流');
+  await photo.scrollIntoViewIfNeeded();
+  await photo.getByText('本册 · 缩略图').waitFor();
+  assert.match(await photo.locator('img').getAttribute('src'), /101\.jpg/);
+  await reader.locator('figure').last().scrollIntoViewIfNeeded();
+  await reader.locator('figure').last().getByText('配图暂时无法显示').waitFor();
+  assert.equal(await reader.getByRole('button', { name: /^预览本册照片/ }).count(), 2);
+  await checkFit(reader);
+  await photo.focus();
+  await page.keyboard.press('Tab');
+  assert.ok(await focused(reader.getByRole('link')));
+  await photo.evaluate(el => el.scrollIntoView({ block: 'center' }));
+  const position = await body.evaluate(el => el.scrollTop);
+  assert.ok(position > 0);
+  if (mobile) await photo.tap();
+  else await photo.click();
+  await viewer.getByText('2 / 2 · 文章配图').waitFor();
+  assert.equal(await reader.count(), 0);
+  assert.equal(new URL(page.url()).searchParams.get('photoId'), '101');
+  await page.keyboard.press('ArrowLeft');
+  await viewer.getByText('1 / 2 · 文章配图').waitFor();
+  if (mobile) await button(viewer, '关闭').tap();
+  else await page.keyboard.press('Escape');
+  await reader.waitFor();
+  assert.ok(await focused(photo));
+  assert.equal(await body.evaluate(el => el.scrollTop), position);
+  assert.equal(await cover.getAttribute('src'), blobUrl);
+  assert.equal(await page.evaluate(url => window.revoked.includes(url), blobUrl), false);
+  assert.deepEqual(reads().map(call => call.path).sort(), ['/articles/12',
+    ...[coverKey, discussionKey, missingKey].map(key => '/articles/12/images/' + key)]);
+  for (const call of reads()) {
+    assert.equal(call.method, 'GET');
+    assert.equal(call.headers.authorization, 'Bearer reader-session');
+    assert.equal(call.headers['x-mamage-unit-id'], '11');
+  }
+  await page.keyboard.press('Escape');
+  await title.waitFor();
+  assert.ok(await focused(title));
+  assert.equal(await toggle.getAttribute('aria-expanded'), 'true');
+  await page.waitForFunction(url => window.revoked.includes(url), blobUrl);
+  assert.ok(await page.evaluate(() => !document.getElementById('root').inert && document.body.style.overflow !== 'hidden'));
+
+  const second = page.getByRole('dialog', { name: hint.title });
+  await button(list, hint.title).click();
+  await second.getByRole('alert').waitFor();
+  await button(second, '重试').click();
+  await second.getByText('只有摘要的报道').waitFor();
+  assert.ok(await focused(second.locator('.mamage-modal-body')));
+  await second.getByText(/暂未收录正文/).waitFor();
+  assert.equal(await second.getByRole('link').getAttribute('href'), hint.url);
+  await checkFit(second);
+  if (mobile) await page.touchscreen.tap(3, 3);
+  else await button(second, '关闭').click();
+  await title.waitFor();
+  assert.equal(await viewer.count(), 0);
 }
 
 async function verifyDiscovery(page, data, { canReview, noDate }) {
@@ -526,6 +687,8 @@ async function main() {
   const browser = await chromium.launch({ executablePath: process.env.CHROMIUM_PATH || undefined });
   try {
     for (const scenario of [
+      { width: 1280, allowed: true, unitId: 11, articles: 'reader', dark: false },
+      { width: 320, allowed: true, unitId: 11, articles: 'reader', dark: true },
       { width: 1280, allowed: true, unitId: 11, visible: true, articles: true },
       { width: 1120, allowed: true, unitId: 11, visible: true, articles: 'many' },
       { width: 820, allowed: true, unitId: 11, visible: true, articles: 'many' },
@@ -548,7 +711,8 @@ async function main() {
         isMobile: width === 320, hasTouch: width === 320, reducedMotion: width === 320 ? 'reduce' : 'no-preference' });
       try {
         const data = await setup(page, app, scenario);
-        if (scenario.articles === 'empty') await verifyDiscovery(page, data, scenario);
+        if (scenario.articles === 'reader') await verifyReader(page, data, scenario);
+        else if (scenario.articles === 'empty') await verifyDiscovery(page, data, scenario);
         else if (scenario.articles) await verifyArticles(page, data, scenario);
         else if (scenario.intel) await verifyIntel(page, data, scenario.readOnly);
         else if (visible) await verify(page, data);

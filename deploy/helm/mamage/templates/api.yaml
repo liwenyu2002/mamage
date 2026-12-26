@@ -65,6 +65,9 @@ spec:
             {{- if eq .Values.config.ACTIVITY_INTEL_ENABLED "1" }}
             - { name: ACTIVITY_INTEL_TOKEN_FILE, value: /run/mamage-intel/token }
             {{- end }}
+            {{- if eq .Values.config.ACTIVITY_WEB_ENABLED "1" }}
+            - { name: DEEPSEEK_API_KEY_FILE, value: /run/mamage-web-search/key }
+            {{- end }}
             - { name: FFMPEG_PATH, value: /usr/bin/ffmpeg }
             - { name: FFPROBE_PATH, value: /usr/bin/ffprobe }
             - { name: UPLOAD_ABS_DIR, value: /data/uploads }
@@ -121,7 +124,17 @@ spec:
             {{- if eq .Values.config.ACTIVITY_INTEL_ENABLED "1" }}
             - { name: activity-intel, mountPath: /run/mamage-intel, readOnly: true }
             {{- end }}
+            {{- if eq .Values.config.ACTIVITY_WEB_ENABLED "1" }}
+            - { name: activity-web-search, mountPath: /run/mamage-web-search, readOnly: true }
+            {{- end }}
       volumes:
+        {{- if eq .Values.config.ACTIVITY_WEB_ENABLED "1" }}
+        - name: activity-web-search
+          secret:
+            secretName: {{ include "mamage.name" . }}-activity-web-search
+            optional: true
+            items: [{ key: key, path: key, mode: 288 }]
+        {{- end }}
         {{- if eq .Values.config.ACTIVITY_INTEL_ENABLED "1" }}
         - name: activity-intel
           secret:

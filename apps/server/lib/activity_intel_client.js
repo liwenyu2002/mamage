@@ -110,6 +110,7 @@ function project(row, feed, from, to) {
   const summary = text(row.summary);
   const translated = text(row.content_zh), original = text(row.content_text);
   const plainText = limit(translated || original || summary, 2000);
+  const originalText = limit(original || translated, 100000);
   const title = text(row.title) || plainText.split('\n', 1)[0];
   if (!title) return null;
   if (feed.keyword) {
@@ -123,7 +124,7 @@ function project(row, feed, from, to) {
     summary: limit((summary || plainText).replace(/\s+/g, ' '), 200),
   });
   if ((new URL(asset.url).hostname === 'mp.weixin.qq.com') !== wechat) return null;
-  return { ...asset, plainText };
+  return { ...asset, plainText, ...(originalText && originalText !== plainText && { originalText }) };
 }
 
 async function readPage(response, url) {

@@ -1,0 +1,154 @@
+// Store ordered reading blocks. Never retain executable markup, inline styles or external links.
+const cheerio = require('cheerio');
+const { parsed, hash } = require('./wechat_monitor_content');
+const { wechatImageUrl, normalizeReportImages } = require('./activity_article_photos');
+const { openPublicHttps, readLimitedText } = require('./public_remote_fetch');
+const { assetUrl, lazySrc, fetchPage } = require('./activity_web_source');
+
+const clean = value => String(value || '').replace(/[\u200b\ufeff]/g, '').replace(/\s+/g, ' ').trim();
+const same = value => clean(value).replace(/\s/g, '');
+const textTypes = new Set(['paragraph', 'heading', 'quote', 'caption', 'list']);
+const boundaries = /^(p|section|div|article|h[1-6]|blockquote|li|figcaption|figure|tr|br|hr)$/;
+
+function validateBlocks(blocks, reportUrls, pageUrl) {
+  if (!Array.isArray(blocks) || blocks.length > 5000 ||
+    Buffer.byteLength(JSON.stringify(blocks)) > 1024 * 1024) throw Error('INVALID_ARTICLE_CONTENT');
+  const images = new Set();
+  const result = blocks.map(block => {
+    if (block?.type === 'image' && typeof block.url === 'string') {
+      images.add(block.url);
+      const verified = reportUrls ? reportUrls.includes(block.url) :
+        (pageUrl ? assetUrl(block.url, pageUrl) : wechatImageUrl(block.url)) === block.url;
+      if (images.size > 60 || !verified) {
+        throw Error('INVALID_ARTICLE_IMAGE');
+      }
+      const alt = clean(block.alt).slice(0, 256);
+      return { type: 'image', url: block.url, ...(alt && { alt }) };
+    }
+    if (!textTypes.has(block?.type) || typeof block.text !== 'string' || !clean(block.text)) throw Error('INVALID_ARTICLE_TEXT');
+    return { type: block.type, text: clean(block.text) };
+  });
+  if (reportUrls && [...images].join('\n') !== reportUrls.join('\n')) throw Error('REPORT_IMAGES_CHANGED');
+  return result;
+}
+
+function readBody($, root, title, reportUrls, pageUrl) {
+  if (!root.length) throw Error('ARTICLE_BODY_MISSING');
+  root.find('script,style,noscript,template,iframe,form,object,video,audio,[hidden],[aria-hidden="true"],[style*="display:none"],[style*="display: none"]').remove();
+  if (reportUrls) root.find('a[title="点击进入搜狐首页"]').remove();
+  if (pageUrl) root.find('a').filter((_, node) =>
+    /^(?:返回.{1,14}[，, ]*)?(?:查看更多|点击阅读原文|更多精彩|read more)$/i.test(clean($(node).text()))).remove();
+  const blocks = [], seenImages = new Set();
+  let buffer = '', type = 'paragraph', imageIndex = 0, partial = false;
+  function flush() {
+    const text = clean(buffer);
+    if (text) {
+      const caption = blocks.at(-1)?.type === 'image' && type === 'paragraph' && text.length <= 35 && !/[。！？]$/.test(text);
+      blocks.push({ type: caption ? 'caption' : type, text });
+    }
+    buffer = '';
+  }
+  function addImage(src, alt) {
+    if (!reportUrls && (!src || src.startsWith('data:'))) return;
+    let url;
+    if (reportUrls) {
+      // The publisher uses opaque lazy-load placeholders. Use only the editor's
+      // previously verified image manifest, in order, never page-supplied URLs.
+      url = reportUrls[imageIndex++];
+      if (!url || (/^(https?:)?\/\//i.test(src) && new URL(src, 'https://www.sohu.com').href !== url)) {
+        throw Error('REPORT_IMAGES_CHANGED');
+      }
+    } else {
+      try { url = pageUrl ? assetUrl(src, pageUrl) : wechatImageUrl(src); } catch { partial = true; return; }
+      if (!url) return;
+      if (seenImages.size >= 60 && !seenImages.has(url)) { partial = true; return; }
+      seenImages.add(url);
+    }
+    flush();
+    blocks.push({ type: 'image', url, alt });
+  }
+  function visit(node, depth) {
+    if (node.type === 'text') { buffer += node.data; return; }
+    if (!node.name) return;
+    if (depth > 100) { partial = true; return; }
+    const name = node.name, attr = node.attribs || {};
+    const boundary = boundaries.test(name), previous = type;
+    if (boundary) {
+      flush();
+      const el = $(node);
+      if (/^h[1-6]$/.test(name)) type = 'heading';
+      else if (name === 'blockquote') type = 'quote';
+      else if (name === 'li') type = 'list';
+      else if (name === 'figcaption') type = 'caption';
+      else if (name === 'p' && type === 'paragraph') {
+        const strong = el.find('strong,b').first();
+        if (strong.length && clean(el.text()).length <= 50 && clean(el.text()) === clean(strong.text())) type = 'heading';
+      }
+    }
+    if (name === 'img') {
+      if (pageUrl && [attr.width, attr.height].some(d => d && Number(d) <= 2)) return;
+      addImage(pageUrl ? lazySrc(node) : attr['data-src'] || attr.src || '', attr.alt);
+    }
+    else if (!reportUrls && name === 'image') addImage(attr.href || $(node).attr('xlink:href'), attr.alt);
+    if (!reportUrls && attr.style) {
+      for (const m of attr.style.matchAll(/background(?:-image)?\s*:[^;]*?url\(\s*['"]?([^)'"]+)/gi)) addImage(m[1]);
+    }
+    for (const child of node.children || []) visit(child, depth + 1);
+    if (boundary) { flush(); type = previous; }
+  }
+  root.contents().each((_, node) => visit(node, 0));
+  flush();
+  // Some publishers repeat the title in several short paragraphs under the page headline.
+  let prefix = '';
+  for (let i = 0; i < Math.min(blocks.length, 6) && blocks[i].text; i++) {
+    prefix += same(blocks[i].text);
+    if (prefix === same(title)) { blocks.splice(0, i + 1); break; }
+    if (!same(title).startsWith(prefix)) break;
+  }
+  return { blocks: validateBlocks(blocks, reportUrls, pageUrl), partial };
+}
+
+async function fetchWebContent(article, open) {
+  const { findArticleBody } = require('./activity_page');
+  const { $, url } = await fetchPage(article.url, open);
+  const found = findArticleBody($, article.title);
+  if (!found?.root?.length) throw Error('NO_VERIFIED_ARTICLE');
+  const content = readBody($, found.root, article.title, null, url);
+  if (found.partial) content.partial = true;
+  if (!content.blocks.some(b => b.text)) throw Error('NO_ARTICLE_TEXT');
+  return content;
+}
+
+function wechatContent({ blocks, title }, html) {
+  const source = parsed(blocks);
+  if (!html && (!Array.isArray(source) || !source.every(item => typeof item === 'string'))) return null;
+  const $ = cheerio.load(html || source.join('\n'));
+  if (html) {
+    const headline = $('#activity-name').first().text() || $('meta[property="og:title"]').attr('content');
+    if (!same(title) || same(headline) !== same(title)) return null;
+  }
+  return readBody($, html ? $('#js_content').first() : $('body'), title);
+}
+
+async function fetchReportBlocks(report, open = openPublicHttps) {
+  const { url, title } = report;
+  const urls = normalizeReportImages(url, report.illustrationUrls);
+  const { response } = await open(url, { maxRedirects: 0, timeoutMs: 10000, accept: 'text/html' });
+  if (response.statusCode !== 200 || !/^text\/html\b/i.test(response.headers['content-type'] || '')) {
+    response.resume();
+    throw Error('REPORT_UNAVAILABLE');
+  }
+  const $ = cheerio.load(await readLimitedText(response));
+  const headline = same($('h1').first().text());
+  if (!same(title) || ![same(title), same(title).repeat(2)].includes(headline)) throw Error('REPORT_TITLE_CHANGED');
+  const { blocks, partial } = readBody($, $('#mp-editor').first(), title, urls);
+  if (partial || !blocks.some(b => b.text)) throw Error('REPORT_BODY_MISSING');
+  return blocks;
+}
+
+function forReader({ blocks, partial, summary }) {
+  return { summary, blocks: blocks.map(({ type, text, url, alt }) => type === 'image'
+    ? { type, key: hash(url), ...(alt && { alt }) } : { type, text }), ...(partial && { partial: true }) };
+}
+
+module.exports = { validateBlocks, wechatContent, fetchWebContent, fetchReportBlocks, forReader };

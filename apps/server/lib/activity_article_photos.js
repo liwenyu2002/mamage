@@ -50,6 +50,14 @@ function checkImage(url) {
     || url.port || url.username || url.password) throw Error('UNSUPPORTED_IMAGE');
 }
 
+function wechatImageUrl(src) {
+  const url = new URL(unwrapProxyUrl(src), 'https://mp.weixin.qq.com');
+  if (url.protocol === 'http:') url.protocol = 'https:';
+  checkImage(url);
+  url.hash = '';
+  return url.href;
+}
+
 function illustrations(html, live = false) {
   const $ = cheerio.load(html);
   const urls = new Set();
@@ -57,11 +65,7 @@ function illustrations(html, live = false) {
   const add = src => {
     if (!src || src.startsWith('data:')) return;
     try {
-      const url = new URL(unwrapProxyUrl(src), 'https://mp.weixin.qq.com');
-      if (url.protocol === 'http:') url.protocol = 'https:';
-      checkImage(url);
-      url.hash = '';
-      urls.add(url.href);
+      urls.add(wechatImageUrl(src));
     } catch { skipped = true; }
   };
   const content = live ? $('#js_content') : $.root();
@@ -74,8 +78,13 @@ function illustrations(html, live = false) {
   return { urls: [...urls], skipped };
 }
 
-async function source(article) {
+async function source(article, enrich) {
   if (article.unavailable) return null;
+  if (enrich && article.intelId) await enrich(article);
+  if (article.archive) {
+    const urls = [...new Set(article.archive.blocks.filter(b => b.type === 'image').map(b => b.url))];
+    return { urls, skipped: article.archive.partial };
+  }
   if (article.illustrationUrls !== undefined) return { urls: article.illustrationUrls, skipped: false };
   if (article.revisionId) {
     if (article.url != null) assertAllowedWechatUrl(article.url);
@@ -84,7 +93,7 @@ async function source(article) {
   }
   // Only a confirmed feed record can fall back to the public WeChat article.
   // Manual links, drafts and verification pages are never fetched as illustrations.
-  if (!article.intelId) return null;
+  if (!article.intelId || enrich) return null;
   const { html } = await fetchWechatArticleHtml(assertAllowedWechatUrl(article.url).href);
   return illustrations(html, true);
 }
@@ -154,12 +163,12 @@ function best(candidates) {
   return first[2];
 }
 
-async function match({ articles, photos }, deps, signal) {
-  const sources = await mapConcurrent(articles, 2, a => source(a).catch(() => null), signal);
+async function match({ articles, photos, enrich, readImage, scope }, deps, signal) {
+  const sources = await mapConcurrent(articles, 2, a => source(a, enrich).catch(() => null), signal);
   const urls = [...new Set(sources.flatMap(s => s?.urls || []))].slice(0, MAX_ILLUSTRATIONS);
   const images = new Map();
   if (photos.length) await mapConcurrent(urls, 3, async url => {
-    try { images.set(url, await reduceImage(await deps.download(url, signal))); }
+    try { images.set(url, await reduceImage(await (readImage ? readImage(scope, url) : deps.download(url, signal)))); }
     catch { /* Inaccessible images must not count as negative matches. */ }
   }, signal);
 
@@ -204,7 +213,15 @@ async function match({ articles, photos }, deps, signal) {
   return { matches: rows.map(({ id, state, indexes }, i) => {
     const section = articles[i].sectionId;
     if (state === 'ready' && missed.size && (section == null || missed.has(section))) state = 'partial';
-    return { id, state, photoIds: [...new Set(indexes.map(n => hits[n]).filter(Boolean))] };
+    const result = { id, state, photoIds: [...new Set(indexes.map(n => hits[n]).filter(Boolean))] };
+    if (readImage && result.photoIds.length) {
+      result.imageMatches = {};
+      for (const url of sources[i].urls) {
+        const hit = hits[positions.get([section, url].join(':'))];
+        if (hit) result.imageMatches[hash(url)] = hit;
+      }
+    }
+    return result;
   }) };
 }
 
@@ -217,15 +234,16 @@ function createMatcher(overrides = {}) {
   return async input => {
     const { scope, projectId, photos } = input;
     const articles = input.articles.map(prepareArticle);
-    const key = hash([scope, projectId, articles.map(a =>
-      [a.id, a.revisionId, a.intelId, a.version, a.reportKey, a.url, a.sectionId, a.unavailable, a.illustrationUrls]), photos]);
+    const key = hash([scope, projectId, !!input.readImage, articles.map(a =>
+      [a.id, a.revisionId, a.intelId, a.version, a.reportKey, a.url, a.sectionId, a.unavailable, a.illustrationUrls,
+        a.archive?.blocks.filter(b => b.type === 'image').map(b => b.url), a.archive?.partial]), photos]);
     const previous = cache.get(key);
     if (previous?.expires > Date.now()) return previous.result;
     if (active >= 2) throw Object.assign(Error('配图匹配繁忙'), { status: 429, code: 'MATCH_BUSY' });
     active++;
     const item = { expires: Infinity };
     const signal = AbortSignal.timeout(TIMEOUT);
-    item.result = match({ articles, photos }, deps, signal).then(result => {
+    item.result = match({ ...input, articles }, deps, signal).then(result => {
       item.expires = Date.now() + (result.matches.some(r => ['partial', 'unavailable'].includes(r.state)) ? 120000 : 3600000);
       return result;
     }).catch(() => {
@@ -240,5 +258,5 @@ function createMatcher(overrides = {}) {
 
 module.exports = {
   createMatcher, matchArticlePhotos: createMatcher(), illustrations, download, best, compare, reduceImage,
-  normalizeReportImages, downloadReportImage,
+  normalizeReportImages, downloadReportImage, downloadIllustration, downloadImage, wechatImageUrl,
 };

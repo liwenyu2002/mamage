@@ -60,7 +60,7 @@ export default function ActivityLookup({ initialQuery = '', onClose, onOpenAlbum
   const focusAfterRender = useFocusAfterRender();
   const byReport = mode === 'search';
   const canSearch = !byReport || Boolean(keyword.trim());
-  const searchLabel = byReport ? '报道标题、链接或要点' : '活动名称';
+  const searchLabel = byReport ? '报道标题、正文、要点或链接' : '活动名称';
 
   React.useEffect(() => {
     if (!search) return;

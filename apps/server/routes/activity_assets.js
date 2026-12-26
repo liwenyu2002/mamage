@@ -7,13 +7,20 @@ const { scopeFor } = require('../lib/wechat_monitor_store');
 const { id } = require('../lib/activity_values');
 const activities = require('../lib/activity_assets');
 const { matchArticlePhotos } = require('../lib/activity_article_photos');
+const { forReader } = require('../lib/activity_article_content');
+const { enrich, imageSource } = require('../lib/activity_article_archive');
+const { readImage } = require('../lib/activity_article_images');
 const { configuredFeeds } = require('../lib/activity_intel_config');
 const { configuredReports } = require('../lib/activity_reports');
+const { configuredWebScopes } = require('../lib/activity_web_config');
 
 function createRouter(dependencies = {}) {
   const db = dependencies.pool || pool;
   const feeds = dependencies.intelFeeds || configuredFeeds();
   const reports = dependencies.reports || configuredReports();
+  const webScopes = dependencies.webScopes || configuredWebScopes();
+  const images = dependencies.readImage || readImage;
+  const loadContent = article => enrich(db, article);
   const router = express.Router();
   router.use(dependencies.requirePermission || requirePermission('ai.generate'));
   router.use(async (req, res, next) => {
@@ -21,7 +28,8 @@ function createRouter(dependencies = {}) {
     try {
       const workspace = await (dependencies.resolveWorkspace || resolveWorkspace)(req, db);
       const scope = scopeFor(workspace);
-      req.activity = { workspace, scope, reports: reports.get(scope), intelKeys: [...(feeds.get(scope)?.keys() || [])].sort() };
+      req.activity = { workspace, scope, reports: reports.get(scope), web: webScopes.get(scope),
+        intelKeys: [...(feeds.get(scope)?.keys() || [])].sort() };
       next();
     } catch (error) { next(error); }
   });
@@ -35,11 +43,28 @@ function createRouter(dependencies = {}) {
   };
   router.get('/albums/:projectId', run((conn, ctx, p) => activities.forAlbum(conn, ctx, id(p.projectId))));
   router.get('/albums/:projectId/articles', run((conn, ctx, p) => activities.articles(conn, ctx, id(p.projectId))));
+  const readingCopy = req => withTransaction(db, conn => activities.articles(conn, req.activity,
+    id(req.params.projectId), false, id(req.params.assetId)));
+  router.get('/albums/:projectId/articles/:assetId', async (req, res, next) => {
+    try {
+      const article = await readingCopy(req);
+      await loadContent(article);
+      res.json(forReader({ blocks: [], summary: article.summary, ...article.archive }));
+    } catch (error) { next(error); }
+  });
+  router.get('/albums/:projectId/articles/:assetId/images/:key', async (req, res, next) => {
+    try {
+      const article = await readingCopy(req);
+      const url = imageSource(article, req.params.key);
+      const bytes = await images(req.activity.scope, url);
+      res.set('X-Content-Type-Options', 'nosniff').type('image/webp').send(bytes);
+    } catch (error) { next(error); }
+  });
   router.get('/albums/:projectId/article-photos', async (req, res, next) => {
     try {
       const input = await withTransaction(db, conn => activities.articles(conn, req.activity, id(req.params.projectId), true));
       // Release the connection before fetching thumbnails or comparing images.
-      res.json(await (dependencies.matchArticlePhotos || matchArticlePhotos)(input));
+      res.json(await (dependencies.matchArticlePhotos || matchArticlePhotos)({ ...input, enrich: loadContent, readImage: images }));
     } catch (error) { next(error); }
   });
   router.post('/albums/:projectId/events', run((conn, ctx, p, body) => activities.attach(conn, ctx, id(p.projectId), body), 201));

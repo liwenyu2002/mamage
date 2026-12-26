@@ -14,8 +14,15 @@ async function seedArticle(db, article, project) {
   const [{ insertId }] = await db.query(`INSERT INTO activity_events (scope_key,name,event_date,created_by)
     VALUES ('1:1',?,?,1)`, [project.name, project.event_date]);
   await db.query('INSERT INTO activity_albums (event_id, project_id) VALUES (?,?)', [insertId, project.id]);
-  await db.query(`INSERT INTO activity_assets (event_id,article_id,revision_id,channel,title,source_url,url_hash,published_at,state)
+  const [asset] = await db.query(`INSERT INTO activity_assets (event_id,article_id,revision_id,channel,title,source_url,url_hash,published_at,state)
     VALUES (?,?,1,'公众号',?,?,?,?,'linked')`, [insertId, article.id, article.title, article.url, digest(article.url), article.day]);
+  // Snapshots made before the reader only have an image manifest.
+  if (article.reading) {
+    const { blocks, partial } = article.reading;
+    const text = blocks.map(block => block.text || block.alt).filter(Boolean).join('\n');
+    await db.query('INSERT INTO activity_article_archives(asset_id,blocks,plain_text,partial) VALUES (?,?,?,?)',
+      [asset.insertId, JSON.stringify(blocks), text, partial ? 1 : 0]);
+  }
 }
 
 async function seed(db, profile) {

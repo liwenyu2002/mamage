@@ -153,7 +153,7 @@ test('官网按 UTC 日界和 source_id 定向，固定全文检索，规范原�
     date_from: '2026-04-01', date_to: '2026-04-30',
   });
   assert.deepEqual(page, { items: [{ title: '论坛回顾', channel: '官网新闻', publishedAt: '2026-04-30',
-    url: 'https://example.org/news?id=8', plainText: '中文正文', summary: '活动摘要' }], skipped: 4, nextCursor: null });
+    url: 'https://example.org/news?id=8', plainText: '中文正文', originalText: 'Campus AI & IT', summary: '活动摘要' }], skipped: 4, nextCursor: null });
 });
 
 test('逐条跳过越界、错误或只有抓取时间的记录，以及非法、跨渠道链接和无关内容', async () => {
@@ -183,7 +183,8 @@ test('缺标题取首行，按 UTF-16 长度安全截断，不传出多余响应
   assert.equal(items[1].title.length, 255);
   assert.equal(items[1].summary, '字'.repeat(199));
   assert.equal(items[1].plainText, '文'.repeat(1999));
-  assert.deepEqual(Object.keys(items[1]).sort(), ['channel', 'plainText', 'publishedAt', 'summary', 'title', 'url']);
+  assert.equal(items[1].originalText, '文'.repeat(1999) + '📷');
+  assert.deepEqual(Object.keys(items[1]).sort(), ['channel', 'originalText', 'plainText', 'publishedAt', 'summary', 'title', 'url']);
   assert.equal(items[2].plainText, topic.keyword);
 });
 

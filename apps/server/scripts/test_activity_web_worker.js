@@ -1,0 +1,232 @@
+const { test } = require('node:test');
+const assert = require('node:assert/strict');
+const { Readable } = require('node:stream');
+const { sandbox } = require('./test_activity_assets_mysql');
+const { configuredWebScopes, deepseekKey } = require('../lib/activity_web_config');
+const { createDeepseek } = require('../lib/activity_web_deepseek');
+const { fetchWebContent } = require('../lib/activity_article_content');
+const { runBatch } = require('../lib/activity_web_worker');
+const { targets } = require('../lib/queries/activity_web');
+
+const config = { organization: '海岚大学', projects: [1, 3, 4], dailyLimit: 2 };
+const scopesFor = value => configuredWebScopes({ ACTIVITY_WEB_ENABLED: '1',
+  ACTIVITY_WEB_SCOPES: JSON.stringify({ '10:20': value }) }, { error() {} });
+
+test('web discovery requires opt-in, an explicit scope, a valid budget and its own key', async () => {
+  assert.equal(configuredWebScopes({}).size, 0);
+  assert.deepEqual(scopesFor(config).get('10:20'), config);
+  assert.equal(scopesFor({ ...config, projects: 'all' }).get('10:20').projects, null);
+  for (const bad of [{ projects: [] }, { projects: undefined }, { projects: [1, 0] }, { dailyLimit: 0 }, { org: 1 }]) {
+    assert.equal(scopesFor({ ...config, ...bad }).size, 0);
+  }
+  await assert.rejects(deepseekKey({ OPENAI_API_KEY: 'wrong-provider' }), /MISSING_DEEPSEEK_KEY/);
+  await assert.rejects(deepseekKey({ DEEPSEEK_API_KEY_FILE: 'relative', DEEPSEEK_API_KEY: 'fallback' }));
+});
+
+const dbTest = { skip: !process.env.MAMAGE_ACTIVITY_TEST_SOCKET };
+const name = '潮汐大讲堂 · 第十六期', date = '2026-06-01';
+const hour = 3600000;
+const title = '海岚大学第16期潮汐大讲堂开讲';
+const lead = '6月1日，海岚大学举办第十六期潮汐大讲堂。';
+const body = lead + '主讲报告题为《水下声学的边界》。科研团队带来深海浮标，现场演示如何用传感器测量海水盐度。学生分组完成了标定实验。';
+const latest = lead + '参加本期活动的学生还参观了浮标研制车间，与工程师讨论实验数据。他们将整理一份面向中学生的科普手册。';
+const url = 'https://news.example.org/story/1';
+const seed = db => db.query(`UPDATE projects SET name=?,event_date=?,created_at='2025-01-01',description='原始描述不外发';
+  INSERT INTO photos(id,project_id) VALUES(1,1),(2,2),(3,3),(4,4),(5,5)`, [name, date]);
+
+function apiFor(base) {
+  return async (p, body, status = body ? 201 : 200, headers = {}) => {
+    const res = await fetch(base + '/api/activity-assets' + p, { method: body ? 'POST' : 'GET',
+      headers: { 'content-type': 'application/json', ...headers }, body: body ? JSON.stringify(body) : undefined });
+    assert.equal(res.status, status, p);
+    return res.json();
+  };
+}
+
+test('discovery → private suggestions → manual confirmation → ordered archive → scoped search and next round', dbTest, async () => {
+  const scopes = scopesFor(config);
+  await sandbox(async (pool, base) => {
+    const api = apiFor(base);
+    const db = await pool.getConnection();
+    try {
+      await seed(db);
+      const event = await api('/albums/1/events', { name, date });
+      const path = '/events/' + event.id;
+      const queries = [], checks = [], downloads = [];
+      let now = Date.parse('2026-06-04T00:00:00Z');
+      let results = [{ url, title, date: '2026-06-03', content: '不可信的搜索摘要' }];
+      const provider = createDeepseek({ apiKey: 'fixture-only', fetchImpl: async (endpoint, opts) => {
+        const payload = JSON.parse(opts.body);
+        if (endpoint.endsWith('/search')) {
+          queries.push(payload.query);
+          return Response.json({ results });
+        }
+        checks.push(JSON.parse(payload.messages[1].content));
+        return Response.json({ choices: [{ message: { content: JSON.stringify({
+          verdicts: [{ index: 0, sameEvent: true, evidence: lead }],
+        }) } }] });
+      } });
+      const fetchArticle = row => fetchWebContent(row, async target => {
+        downloads.push(target);
+        const text = target === url ? body : latest;
+        const html = '<article><h1>' + row.title + '</h1><p>' + text +
+          '</p><img data-src="/a.jpg"><p>海上实验记录和志愿者讲解纪实。</p></article>';
+        const response = Readable.from([Buffer.from(html)]);
+        response.headers = { 'content-type': 'text/html' };
+        response.statusCode = 200;
+        return { response, url: target };
+      });
+      const run = () => runBatch({ db, scopes, provider, fetchArticle, clock: () => now });
+      const state = async () => (await db.query('SELECT * FROM activity_web_polls'))[0][0];
+      assert.deepEqual(await run(), { searched: 1, added: 1, failed: 0 });
+      assert.equal((await run()).searched, 0);
+      assert.equal((await state()).last_novel, 0);
+      assert.deepEqual(downloads, [url]);
+      assert.doesNotMatch(JSON.stringify(checks), /原始描述|不可信的搜索摘要|a\.jpg/);
+      assert.equal((await api('/albums/1/articles')).articles.length, 0);
+      assert.equal((await api('/albums/1/articles')).pendingWeb, 1);
+      assert.equal((await api('/albums/1/articles', null, 200, { 'x-test-role': 'contributor', 'x-test-user': '8' })).pendingWeb, undefined);
+      await api(path + '/candidates', null, 403, { 'x-test-role': 'contributor', 'x-test-user': '8' });
+      await api(path + '/candidates', null, 404, { 'x-test-unit': '30' });
+      const [row] = (await api(path + '/candidates')).candidates;
+      assert.equal(row.url, url);
+      assert.equal(row.fromWeb, true);
+      assert.equal(row.blocks, undefined);
+      assert.match(row.reason, /机构/);
+      const next = (await state()).next_run;
+      assert.ok(next - now >= 150 * hour);
+      await db.query('INSERT INTO photos(id,project_id) VALUES(99,1),(100,1)');
+      now += 5 * hour;
+      assert.equal((await run()).searched, 0);
+      now += hour;
+      assert.equal((await run()).searched, 1, 'coalesce new photos and check before the weekly deadline');
+      assert.equal((await run()).added, 0);
+      assert.equal(downloads.length, 1);
+      assert.doesNotMatch(queries[1], /水下声学/);
+      await api(path + '/assets', { reportKey: 'a'.repeat(64), state: 'linked' }, 409);
+      const saved = await api(path + '/assets', { reportKey: row.reportKey, title: '不可信字段', state: 'linked' });
+      assert.equal((await api(path + '/candidates')).candidates.length, 0);
+      const [linked] = (await api('/albums/1/articles')).articles;
+      assert.equal((await api('/albums/1/articles')).pendingWeb, undefined);
+      assert.equal(linked.title, title);
+      assert.equal(linked.sourceLabel, '全网报道');
+      const reader = await api('/albums/1/articles/' + saved.id);
+      assert.deepEqual(reader.blocks.map(b => b.type), ['paragraph', 'image', 'paragraph']);
+      assert.equal(reader.blocks[1].url, undefined);
+      assert.match(reader.blocks[1].key, /^[a-f0-9]{64}$/);
+      assert.equal((await api('/search?q=' + encodeURIComponent('志愿者讲解'))).events[0].id, event.id);
+      // Start the boost at 08:00 China time so all three checks fall on the same budget day.
+      now = Math.ceil((await state()).next_run / (24 * hour)) * 24 * hour;
+      results.push({ url: 'https://other.example.org/b', title: '海岚大学第十六期潮汐大讲堂活动侧记',
+        date: new Date(now).toISOString() });
+      assert.equal((await run()).added, 1);
+      assert.equal((await state()).last_novel, now);
+      assert.match(queries.at(-1), /水下声学/);
+      assert.match(checks.at(-1).confirmed[0].plainText, /水下声学/);
+      const boost = (await state()).next_run;
+      assert.ok(boost - now > 5 * hour && boost - now < 7 * hour);
+      now = boost;
+      results = [{ ...results[1], url: 'https://syndicated.example.org/reprint' }];
+      assert.equal((await run()).added, 0);
+      assert.notEqual((await state()).last_novel, now);
+      now = (await state()).next_run;
+      assert.equal((await run()).searched, 0, 'daily budget includes repeat searches');
+      assert.equal((await state()).quota_used, 2);
+    } finally { db.release(); }
+  }, new Map(), null, new Map(), null, scopes);
+});
+
+test('once an edition is confirmed, a different edition in the same batch becomes ineligible even with a saved key', dbTest, async () => {
+  const scopes = scopesFor(config);
+  await sandbox(async (pool, base) => {
+    const api = apiFor(base), db = await pool.getConnection();
+    try {
+      await seed(db);
+      const event = await api('/albums/1/events', { name: '潮汐大讲堂', date });
+      const path = '/events/' + event.id;
+      const other = '海岚大学第十七期潮汐大讲堂举行';
+      const provider = {
+        search: async () => [{ title, url, publishedAt: date }, { title: other, url: url + 'b', publishedAt: date }],
+        verify: async () => [title, other].map((evidence, index) => ({ index, sameEvent: true, evidence })),
+      };
+      await runBatch({ db, scopes, provider, clock: () => Date.parse('2026-06-02'),
+        fetchArticle: async row => ({ blocks: [{ type: 'paragraph', text: row.url === url ? body :
+          '6月2日，海岚大学举办第十七期潮汐大讲堂。与会老师围绕海洋塑料污染治理分享了研究成果。' }] }) });
+      const before = (await api(path + '/candidates')).candidates;
+      assert.equal(before.length, 2);
+      const review = item => ({ reportKey: item.reportKey, state: 'linked' });
+      await api(path + '/assets', review(before.find(item => item.title === title)));
+      assert.equal((await api(path + '/candidates')).candidates.length, 0);
+      assert.equal((await api('/albums/1/articles')).pendingWeb, undefined);
+      await api(path + '/assets', review(before.find(item => item.title === other)), 409);
+    } finally { db.release(); }
+  }, new Map(), null, new Map(), null, scopes);
+});
+
+test('alternate queries always check the top two results and rotate coverage of lower ranks', dbTest, async () => {
+  const scopes = scopesFor(config);
+  await sandbox(async pool => {
+    const db = await pool.getConnection();
+    try {
+      await seed(db);
+      const visits = [];
+      let now = Date.parse('2026-06-04');
+      const provider = {
+        search: async () => Array.from({ length: 8 }, (_, i) => ({ title, url: url + i, publishedAt: date })),
+        verify: async () => [],
+      };
+      for (let i = 0; i < 6; i++) {
+        visits.push([]);
+        await runBatch({ db, scopes, provider, clock: () => now,
+          fetchArticle: async row => {
+            visits[i].push(row.url.at(-1));
+            return { blocks: [{ type: 'paragraph', text: body }] };
+          } });
+        assert.deepEqual(visits[i].slice(0, 2), ['0', '1']);
+        assert.equal(visits[i].length, 4);
+        now += 8 * 24 * hour;
+      }
+      for (const parity of [0, 1]) assert.equal(new Set(visits.filter((_, i) => i % 2 === parity).flat()).size, 8);
+    } finally { db.release(); }
+  }, new Map(), null, new Map(), null, scopes);
+});
+
+test('unbound album hints survive a matching attachment, reviewed sources stay scoped, errors and stale work fail closed', dbTest, async () => {
+  const scopes = scopesFor({ ...config, dailyLimit: 10 });
+  await sandbox(async (pool, base) => {
+    const db = await pool.getConnection();
+    const api = apiFor(base);
+    try {
+      await seed(db);
+      let now = Date.parse('2026-06-04T00:00:00Z');
+      const logs = [];
+      const provider = { search: async () => { throw Error('do not log'); },
+        verify: async () => [{ index: 0, sameEvent: true, evidence: lead }] };
+      const run = () => runBatch({ db, scopes, provider, clock: () => now,
+        logger: { error: (...args) => logs.push(args) },
+        fetchArticle: async () => ({ blocks: [{ type: 'paragraph', text: body }] }),
+      });
+      assert.equal((await run()).failed, 1);
+      assert.doesNotMatch(JSON.stringify(logs), /do not log/);
+      now += 8 * 24 * hour;
+      provider.search = async () => [{ url, title, publishedAt: date }];
+      assert.equal((await run()).added, 1);
+      const hints = (await api('/albums/1')).monitorHints;
+      assert.equal(hints[0].url, url);
+      const event = await api('/albums/1/events', { name, date });
+      const root = '/events/' + event.id;
+      const [item] = (await api(root + '/candidates')).candidates;
+      assert.equal(item.reportKey, hints[0].reportKey);
+      await db.query('UPDATE projects SET restricted_to_user_id=7 WHERE id=1');
+      await api(root + '/assets', { reportKey: item.reportKey, state: 'linked' }, 409);
+      await db.query('UPDATE projects SET restricted_to_user_id=NULL WHERE id=1');
+      provider.search = async () => {
+        await db.query('UPDATE projects SET restricted_to_user_id=7 WHERE id=1');
+        return [{ url: url + '2', title, publishedAt: date }];
+      };
+      assert.equal((await run()).added, 0);
+      assert.deepEqual(await targets(db, '10:20', config), []);
+      assert.equal((await db.query('SELECT COUNT(*) AS n FROM activity_web_candidates'))[0][0].n, 1);
+    } finally { db.release(); }
+  }, new Map(), null, new Map(), null, scopes);
+});

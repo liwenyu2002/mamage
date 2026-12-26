@@ -1,0 +1,83 @@
+// Public article pages only. No browser session, forwarded cookies, arbitrary
+// request headers or client-supplied target. The transport pins a public IP on each hop.
+const cheerio = require('cheerio');
+const { parsePublicHttpsUrl, openPublicHttps } = require('./public_remote_fetch');
+const { normalizeUrl } = require('./activity_values');
+const { downloadImage } = require('./activity_article_photos');
+
+function publicUrl(input) {
+  const clean = normalizeUrl(input);
+  const url = parsePublicHttpsUrl(clean);
+  if (!url || !url.hostname.includes('.') || /\.(?:local|internal|localhost|test|invalid)$/i.test(url.hostname)) {
+    throw Error('NOT_PUBLIC_HTTPS');
+  }
+  return url;
+}
+
+function assetUrl(src, page) {
+  if (!src || /^(?:data:|blob:|#|javascript:)/i.test(src.trim()) || /[\u0000-\u001f\\]/.test(src)) throw Error('BAD_MEDIA_SOURCE');
+  // Some publishers use an opaque JavaScript identifier in place of a URL.
+  // Never turn it into a request to a guessed, relative path.
+  if (/^[a-z0-9+_-][a-z0-9+/_-]{47,}={0,2}$/i.test(src.trim())) throw Error('UNRESOLVED_IMAGE');
+  const resolved = new URL(src, page);
+  if (resolved.protocol === 'http:') resolved.protocol = 'https:';
+  const url = publicUrl(resolved.href);
+  // Dynamic image endpoints must belong to the publisher. Cross-site hosts
+  // are for static images only. Check redirects against the same rule.
+  if (url.origin !== new URL(page).origin && !/\.(jpe?g|png|gif|webp|avif)$/i.test(url.pathname)
+    && !/^mmbiz(?:-\w+)?\.qpic\.cn$/.test(url.hostname)) throw Error('NOT_AN_IMAGE');
+  if (/(^|[/.=_-])(beacon|spacer|blank|tracking|pixel|loading|transparent|placeholder|1x1)([/.?=_-]|$)/i.test(url.pathname)) return '';
+  return url.href;
+}
+
+function lazySrc(node) {
+  const attrs = node.attribs || {};
+  const picture = node.parent?.name === 'picture' && node.parent.children.find(n => n.name === 'source');
+  const set = attrs['data-srcset'] || attrs.srcset || picture?.attribs?.srcset || '';
+  const best = set.split(',').map(token => token.trim().split(/\s+/))
+    .filter(([url]) => url && !/^data:/i.test(url))
+    .sort((a, b) => (parseFloat(b[1]) || 1) - (parseFloat(a[1]) || 1))[0]?.[0];
+  return attrs['data-original'] || attrs['data-src'] || attrs['data-lazy-src'] ||
+    attrs['data-actualsrc'] || attrs['data-url'] || best || attrs.src;
+}
+
+async function fetchPage(url, open = openPublicHttps) {
+  const original = publicUrl(url);
+  const validateUrl = next => {
+    if (publicUrl(next.href).origin !== original.origin) throw Error('UNRELATED_REDIRECT');
+  };
+  const { response, url: finalUrl } = await open(original.href, {
+    validateUrl, timeoutMs: 9000, maxRedirects: 2, accept: 'text/html,application/xhtml+xml',
+  });
+  const mime = response.headers['content-type'] || '';
+  const maxBytes = 4 * 1024 * 1024;
+  if (response.statusCode !== 200 || !/^(?:text\/html|application\/xhtml\+xml)\b/i.test(mime)
+    || Number(response.headers['content-length']) > maxBytes) {
+    response.destroy();
+    throw Error('ARTICLE_UNAVAILABLE');
+  }
+  const timer = setTimeout(() => response.destroy(Error('ARTICLE_TIMEOUT')), 12000);
+  try {
+    let size = 0;
+    const chunks = [];
+    for await (const chunk of response) {
+      size += chunk.length;
+      if (size > maxBytes) throw Error('ARTICLE_TOO_LARGE');
+      chunks.push(chunk);
+    }
+    const encoding = { defaultEncoding: 'utf-8', transportLayerEncodingLabel: /charset\s*=\s*['"]?([\w.-]+)/i.exec(mime)?.[1] };
+    return { $: cheerio.loadBuffer(Buffer.concat(chunks), { encoding }), url: finalUrl || original.href };
+  } finally {
+    clearTimeout(timer);
+    response.destroy();
+  }
+}
+
+async function downloadWebImage(url, signal) {
+  const origin = publicUrl(url).origin;
+  return downloadImage(url, signal, next => {
+    if (!assetUrl(next.href, origin)) throw Error('NOT_AN_IMAGE');
+  });
+}
+
+module.exports = { publicUrl, assetUrl, lazySrc, fetchPage, downloadWebImage };

@@ -105,7 +105,7 @@ export default function HeaderSearch({ groupRef, inputRef, submitRef, keyword, o
             onReportSearch(keyword.trim());
           }}>
           <Newspaper aria-hidden="true" />
-          <span className="mamage-search-scope-copy"><strong>按报道找相册</strong><small>报道标题、链接或要点</small></span>
+          <span className="mamage-search-scope-copy"><strong>按报道找相册</strong><small>报道标题、正文、要点或链接</small></span>
         </button>}
       </div>}
       {keyword && <button type="button" className="mamage-search-clear" aria-label="清空搜索"

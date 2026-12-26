@@ -52,6 +52,7 @@ function reportRowKey(item) {
 }
 
 function reportOrigin(item, previewSource) {
+  if (item.fromWeb) return 'DeepSeek 检索';
   if (item.reportKey) return '受信来源';
   if (previewSource) return previewSource;
   if (item.intelId != null) return '情报引擎';
@@ -310,7 +311,8 @@ export default function ActivityAssetsPanel({ projectId, albumTitle, albumDate, 
   const [relinkName, setRelinkName] = React.useState('');
   const pending = React.useRef(null);
   const content = React.useRef(null);
-  const current = album?.events.find(item => item.id === selectedId) || album?.events[0];
+  const current = album?.events.find(item => item.id === selectedId) ||
+    album?.events.find(item => item.webCount > 0) || album?.events[0];
   const eventId = current?.id;
   const adding = album?.canEdit && (screen === 'add' || !current);
   const mayReview = album?.canEdit && current?.canEdit;
@@ -491,8 +493,9 @@ export default function ActivityAssetsPanel({ projectId, albumTitle, albumDate, 
     if (!current) return <p className="activity-empty">本册还没有关联场次</p>;
     function intelLabel(event) {
       const editable = event.id === eventId ? canEdit : album.canEdit && event.canEdit;
-      return editable && Number.isFinite(event.intelCount) && event.intelCount > 0
-        ? `情报待核对 ${event.intelCount} 条` : '';
+      if (!editable) return '';
+      if (event.webCount > 0) return `全网待核对 ${event.webCount} 条`;
+      return event.intelCount > 0 ? `情报待核对 ${event.intelCount} 条` : '';
     }
     const singleIntel = reviewing && album.events.length === 1 && intelLabel(current);
     return <>

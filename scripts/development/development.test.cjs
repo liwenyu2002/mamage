@@ -56,7 +56,8 @@ test('API environment is socket-only and never inherits production credentials',
   assert.equal(env.DB_HOST, '127.0.0.1');
   assert.equal(env.DB_PORT, '1');
   assert.equal(env.DB_NAME, 'mamage_dev_empty');
-  for (const key of ['COS_SECRET_KEY', 'REDIS_URL', 'OIDC_CLIENT_SECRET', 'SMTP_PASS', 'DASHSCOPE_API_KEY']) {
+  for (const key of ['COS_SECRET_KEY', 'REDIS_URL', 'OIDC_CLIENT_SECRET', 'SMTP_PASS', 'DASHSCOPE_API_KEY',
+    'ACTIVITY_WEB_ENABLED', 'DEEPSEEK_API_KEY', 'DEEPSEEK_API_KEY_FILE']) {
     assert.equal(env[key], undefined);
   }
   assert.equal(env.UPLOAD_BASE_URL, 'http://127.0.0.1:5188/api/image');

@@ -6,6 +6,9 @@ const { mediaTypeWhere } = require('./photos');
 const articleJoin = `LEFT JOIN wechat_monitor_articles m ON m.id=a.article_id AND m.scope_key=?
   LEFT JOIN wechat_monitor_revisions r ON r.id=a.revision_id AND r.article_id=m.id`;
 const available = '(a.article_id IS NULL OR r.id IS NOT NULL)';
+const reportSearch = `${articleJoin} LEFT JOIN activity_article_archives archive ON archive.asset_id=a.id`;
+const containsQuery = `(LOCATE(?,a.title)>0 OR LOCATE(?,a.summary)>0 OR LOCATE(?,a.source_url)>0
+  OR LOCATE(?,COALESCE(archive.plain_text,r.plain_text))>0)`;
 const albumFields = 'p.id, p.name, p.organization_id, p.unit_id, p.restricted_to_user_id, p.admin_id';
 
 async function project(db, projectId, lock = false) {
@@ -30,10 +33,10 @@ async function eventRows(db, ctx, { eventId, projectId, query, reports, recovery
     params.push(workspace.userId);
   } else where.push('b.detached=0');
   if (reports) {
-    where.push(`EXISTS (SELECT 1 FROM activity_assets a ${articleJoin}
+    where.push(`EXISTS (SELECT 1 FROM activity_assets a ${reportSearch}
       WHERE a.event_id=e.id AND a.state='linked' AND ${available}
-      AND (LOCATE(?,a.title)>0 OR LOCATE(?,a.summary)>0 OR LOCATE(?,a.source_url)>0))`);
-    params.push(scope, query, query, query);
+      AND ${containsQuery})`);
+    params.push(scope, query, query, query, query);
   } else if (query) {
     where.push('LOCATE(?,e.name)>0');
     params.push(query);
@@ -59,9 +62,9 @@ async function reportsByEvent(db, scope, eventIds, query) {
   const result = new Map();
   if (!eventIds.length) return result;
   const [rows] = await db.query(`SELECT a.event_id, a.title, a.source_url AS url, a.channel
-    FROM activity_assets a ${articleJoin} WHERE a.event_id IN (?) AND a.state='linked' AND ${available}
-    AND (LOCATE(?,a.title)>0 OR LOCATE(?,a.summary)>0 OR LOCATE(?,a.source_url)>0) ORDER BY a.id DESC`,
-  [scope, eventIds, query, query, query]);
+    FROM activity_assets a ${reportSearch} WHERE a.event_id IN (?) AND a.state='linked' AND ${available}
+    AND ${containsQuery} ORDER BY a.id DESC`,
+  [scope, eventIds, query, query, query, query]);
   for (const { event_id, ...report } of rows) {
     const key = Number(event_id);
     if (!result.has(key)) result.set(key, []);
@@ -73,26 +76,28 @@ async function reportsByEvent(db, scope, eventIds, query) {
 async function assets(db, scope, eventId, assetId = null, lock = false) {
   const [rows] = await db.query(`SELECT a.id, a.title, a.source_url AS url, a.channel, a.summary,
       DATE_FORMAT(a.published_at,'%Y-%m-%d') AS publishedAt, a.state, a.article_id AS articleId, a.revision_id AS revisionId,
-      ir.intel_id AS intelId,
+      ir.intel_id AS intelId,wr.asset_id AS webId,
       ((a.article_id IS NOT NULL AND NOT (a.revision_id <=> m.current_revision_id))
         OR (ir.asset_id IS NOT NULL AND NOT (ir.version <=> ia.version))) AS stale
     FROM activity_assets a ${articleJoin}
     LEFT JOIN activity_intel_reviews ir ON ir.asset_id=a.id
+    LEFT JOIN activity_web_reviews wr ON wr.asset_id=a.id
     LEFT JOIN activity_intel_articles ia ON ia.id=ir.intel_id AND ia.scope_key=?
     WHERE a.event_id=? AND ${available} ${assetId ? 'AND a.id=?' : ''}
     ORDER BY a.published_at DESC,a.id DESC${lock ? ' FOR UPDATE' : ''}`, [scope, scope, eventId, ...(assetId ? [assetId] : [])]);
-  return rows.map(a => ({ ...a, stale: Boolean(a.stale) }));
+  return rows.map(({ webId, ...a }) => ({ ...a, ...(webId && { sourceLabel: '全网报道' }), stale: Boolean(a.stale) }));
 }
 
-async function linkedArticles(db, scope, eventIds) {
+async function linkedArticles(db, scope, eventIds, assetId = null) {
   if (!eventIds.length) return [];
-  const [rows] = await db.query(`SELECT a.id, a.event_id AS eventId, a.title, a.channel, a.source_url AS url,
+  const [rows] = await db.query(`SELECT a.id, a.event_id AS eventId, a.title, a.channel, a.source_url AS url, a.summary,
       DATE_FORMAT(a.published_at,'%Y-%m-%d') AS publishedAt, r.id AS revisionId,
-      ir.intel_id AS intelId
+      ir.intel_id AS intelId,wr.asset_id AS webId
     FROM activity_assets a ${articleJoin}
     LEFT JOIN activity_intel_reviews ir ON ir.asset_id=a.id
-    WHERE a.event_id IN (?) AND a.state='linked' AND ${available}
-    ORDER BY a.published_at DESC, a.id DESC`, [scope, eventIds]);
+    LEFT JOIN activity_web_reviews wr ON wr.asset_id=a.id
+    WHERE a.event_id IN (?) AND a.state='linked' AND ${available} ${assetId ? 'AND a.id=?' : ''}
+    ORDER BY a.published_at DESC, a.id DESC`, [scope, eventIds, ...(assetId ? [assetId] : [])]);
   return rows;
 }
 
@@ -103,7 +108,7 @@ async function articleSnapshots(db, scope, articles) {
   const urls = [...new Set(articles.filter(a => !a.revisionId).map(a => a.url))];
   const snapshots = new Map();
   if (!ids.length && !urls.length) return snapshots;
-  const [rows] = await db.query(`SELECT r.id, r.blocks, a.source_url AS url, a.current_revision_id AS currentId
+  const [rows] = await db.query(`SELECT r.id, r.blocks, r.plain_text AS plainText, a.source_url AS url, a.current_revision_id AS currentId
     FROM wechat_monitor_articles a JOIN wechat_monitor_revisions r ON r.article_id=a.id
     WHERE a.scope_key=? AND (r.id IN (?) OR (a.source_url IN (?) AND r.id=a.current_revision_id))
     ORDER BY r.id`, [scope, ids.length ? ids : [null], urls.length ? urls : [null]]);

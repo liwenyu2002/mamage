@@ -5,13 +5,15 @@ const path = require('node:path');
 const { assetValues } = require('./activity_values');
 const { hash } = require('./wechat_monitor_content');
 const { normalizeReportImages } = require('./activity_article_photos');
+const { validateBlocks } = require('./activity_article_content');
 
 const MAX_BYTES = 2 * 1024 * 1024;
 function normalizeReport(row) {
   const illustrationUrls = normalizeReportImages(row.url, row.illustrationUrls);
   const report = assetValues({ ...row, channel: '其他' });
   if (!report.publishedAt || !illustrationUrls.length) throw Error('INCOMPLETE_REPORT');
-  return { ...report, illustrationUrls };
+  const blocks = row.blocks == null ? undefined : validateBlocks(row.blocks, illustrationUrls);
+  return { ...report, illustrationUrls, ...(blocks && { blocks }) };
 }
 
 function reportCatalog(config) {

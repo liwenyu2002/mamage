@@ -192,7 +192,7 @@ async function verifyWriter(page, { calls }) {
   await button(page, '返回选择').click();
   assert.equal(await byName.inputValue(), '夏季论坛');
   await button(page, '按报道').click();
-  const byReport = page.getByRole('textbox', { name: '报道标题、链接或要点' });
+  const byReport = page.getByRole('textbox', { name: '报道标题、正文、要点或链接' });
   await byReport.fill('圆桌交流');
   await byReport.press('Enter');
   await preview.first().click();

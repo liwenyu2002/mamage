@@ -79,8 +79,26 @@ test('activity sync mounts its own read-only credential only on the enabled API'
   assert.ok(!component(rendered.resources, 'web').spec.template.spec.volumes.some(v => v.name === mount.name));
 });
 
+test('DeepSeek search uses an opt-in API-only secret, independent of the intelligence feed', () => {
+  const name = 'activity-web-search';
+  const api = result => component(result.resources, 'api').spec.template.spec;
+  assert.ok(!api(render()).volumes.some(v => v.name === name));
+  const rendered = render({ config: { ACTIVITY_WEB_ENABLED: '1',
+    ACTIVITY_WEB_SCOPES: JSON.stringify({ '10:20': { organization: '海岚大学', projects: [67] } }) } });
+  assert.equal(rendered.status, 0, rendered.stderr);
+  const pod = api(rendered), container = pod.containers[0];
+  const mount = container.volumeMounts.find(v => v.name === name);
+  assert.ok(mount.readOnly);
+  const { secret } = pod.volumes.find(v => v.name === name);
+  assert.equal(secret.secretName, 'migration-mamage-activity-web-search');
+  assert.deepEqual(secret.items, [{ key: 'key', path: 'key', mode: 0o440 }]);
+  assert.equal(container.env.find(v => v.name === 'DEEPSEEK_API_KEY_FILE').value, mount.mountPath + '/key');
+  assert.ok(!component(rendered.resources, 'web').spec.template.spec.volumes.some(v => v.name === name));
+});
+
 test('dangerous deployment options, secrets in ConfigMaps and accidental unknown keys are rejected', () => {
   for (const values of [
+    { config: { DEEPSEEK_API_KEY: 'not-a-real-secret' } },
     { api: { replicaCount: 2 } }, { api: { autoscaling: true } }, { api: { strategy: 'RollingUpdate' } },
     { api: { terminationGracePeriodSeconds: 15 } }, { web: { replicaCount: 2 } },
     { images: { api: { tag: 'latest' } } }, { config: { ORGANIZATION_UNITS_ACTIVE: '0' } },

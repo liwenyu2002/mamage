@@ -19,10 +19,12 @@ function options(args) {
 }
 
 async function cacheArticle(snapshot, article) {
-  const { illustrations, download } = serverRequire('./lib/activity_article_photos');
-  const { urls } = illustrations(article.blocks.join(''));
+  const { download } = serverRequire('./lib/activity_article_photos');
+  const { wechatContent } = serverRequire('./lib/activity_article_content');
+  article.reading = wechatContent(article);
+  if (!article.reading?.blocks.length) throw Error('无法识别文章快照');
   delete article.blocks;
-  article.urls = urls.slice(0, 60);
+  article.urls = [...new Set(article.reading.blocks.filter(b => b.type === 'image').map(b => b.url))];
   const dir = path.join(snapshot, 'article');
   fs.mkdirSync(dir);
   for (const [i, url] of article.urls.entries()) {

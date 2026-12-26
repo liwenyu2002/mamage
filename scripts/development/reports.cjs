@@ -1,5 +1,5 @@
 // Explicit, offline-first supplement for a report verified by an editor.
-// Only this import step contacts the public image CDN. No DB or album inputs.
+// Only this import step contacts the publisher and its CDN. No DB or album inputs.
 const fs = require('node:fs');
 const path = require('node:path');
 const { init, selected, serverRequire } = require('./paths.cjs');
@@ -43,8 +43,12 @@ async function main() {
   if (profile.id === 'empty') throw Error('请先选择开发快照');
   const row = JSON.parse(fs.readFileSync(process.argv[2], 'utf8'));
   const { downloadReportImage } = serverRequire('./lib/activity_article_photos');
+  if (!row.blocks) {
+    const { fetchReportBlocks } = serverRequire('./lib/activity_article_content');
+    row.blocks = await fetchReportBlocks(row);
+  }
   const count = await cacheReport(profile, row, downloadReportImage);
-  console.log('已缓存报道配图', count, '张。重启开发服务后可在相册中核对推荐。');
+  console.log('已缓存报道正文和配图', count, '张。重启开发服务后可在相册中核对推荐。');
 }
 
 if (require.main === module) main().catch(error => {

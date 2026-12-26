@@ -1,0 +1,125 @@
+const { mapConcurrent } = require('./editor_shared/mapConcurrent.mjs');
+const { chinaDay } = require('./activity_candidates');
+const { fetchWebContent } = require('./activity_article_content');
+const { publicUrl } = require('./activity_web_source');
+const { buildQuery, isDuplicate, assess } = require('./activity_web_policy');
+const { nextPoll, createScheduler } = require('./activity_web_schedule');
+const { configuredWebScopes, deepseekKey } = require('./activity_web_config');
+const { createDeepseek } = require('./activity_web_deepseek');
+const dao = require('./queries/activity_web');
+
+const MAX_PAGES = 4;
+const MAX_JOBS = 3;
+
+function known(row, previous) {
+  // Compare both the independently bounded review history and discovery history.
+  return isDuplicate(row, previous.slice(0, 60)) || isDuplicate(row, previous.slice(60));
+}
+
+async function discover({ db, job, query, history, now, provider, fetchArticle, active }) {
+  const { event } = job;
+  const { previous, confirmed } = history;
+  const results = await provider.search(query);
+  const candidates = [];
+  for (const result of results) {
+    if (result.publishedAt && result.publishedAt > chinaDay(now)) continue;
+    let url;
+    try { url = publicUrl(result.url).href; } catch { continue; }
+    if (known({ url }, previous) || isDuplicate({ url }, candidates)) continue;
+    // Search snippets and provider-rendered text are not evidence. Verify against
+    // the publisher's page and preserve the block order from that same response.
+    candidates.push({ url, title: result.title, publishedAt: result.publishedAt || null });
+  }
+  const links = await dao.unseen(db, job, candidates);
+  if (!links.length || !active()) return [];
+  // Always read the top two. Rotate the rest independently of the odd/even
+  // abbreviation cycle, so an alternate name cannot lose all of its top hits.
+  const tail = links.slice(2);
+  const start = (Math.floor(job.round / 2) + job.failures) * (MAX_PAGES - 2) % (tail.length || 1);
+  const selected = [...links.slice(0, 2), ...tail.slice(start), ...tail.slice(0, start)].slice(0, MAX_PAGES);
+  const fetched = await mapConcurrent(selected, 2, async row => {
+    if (!active()) return;
+    try {
+      const { blocks, partial } = await fetchArticle(row);
+      const plainText = blocks.map(b => b.text).filter(Boolean).join('\n');
+      if (plainText) return { ...row, blocks, partial, plainText };
+    } catch { /* An unreadable page must not block other publishers. */ }
+  });
+  if (!active()) return [];
+  if (!fetched.some(Boolean)) throw Error('NO_READABLE_PAGES');
+  const pages = [];
+  for (const page of fetched) {
+    if (page && !known(page, previous) && !isDuplicate(page, pages)) pages.push(page);
+  }
+  if (!pages.length) return [];
+  const evidence = pages.map(({ title, plainText, publishedAt }) => ({ title, plainText, publishedAt }));
+  const verdicts = await provider.verify(event, confirmed, evidence);
+  const accepted = [];
+  for (const vote of verdicts) {
+    const row = pages[vote.index];
+    const decision = row && assess(event, confirmed, row, vote);
+    if (decision && !isDuplicate(row, accepted)) accepted.push({ ...row, evidence: vote.evidence });
+  }
+  return accepted;
+}
+
+async function runBatch({ db, scopes, provider, active = () => true, clock = Date.now,
+  fetchArticle = fetchWebContent, logger = console }) {
+  const stats = { searched: 0, added: 0, failed: 0 };
+  for (const [scope, config] of scopes) {
+    if (!active()) break;
+    const jobs = await dao.targets(db, scope, config, { now: clock(), limit: MAX_JOBS });
+    for (const job of jobs) {
+      if (!active()) return stats;
+      const now = clock();
+      if (!await dao.remaining(db, scope, chinaDay(now), config.dailyLimit)) break;
+      const history = await dao.history(db, job);
+      const query = buildQuery(job.event, history.confirmed, job.round);
+      let accepted = [];
+      if (query && active()) {
+        await dao.reserve(db, job, now);
+        stats.searched++;
+        try {
+          accepted = await discover({ db, job, query, history, now, provider, fetchArticle, active });
+          // Backfills and syndicated copies should not restart the high-frequency window.
+          if (job.lastSuccess && accepted.some(row => row.publishedAt && row.publishedAt >= chinaDay(job.lastSuccess))) {
+            job.lastNovelAt = now;
+          }
+          job.round++;
+          job.lastSuccess = now;
+          job.failures = 0;
+        } catch (error) {
+          stats.failed++;
+          job.failures = Math.min(7, job.failures + 1);
+          const code = /^(HTTP_\d{3}|TIMEOUT|REQUEST_FAILED)$/.test(error.code) ? error.code : 'DISCOVERY_FAILED';
+          logger.error('[activity-web]', code);
+        }
+      }
+      if (!active()) return stats;
+      const [current] = await dao.targets(db, scope, config, { projectId: job.projectId, eventId: job.eventId });
+      if (current?.fingerprint !== job.fingerprint) continue;
+      const seed = [scope, job.projectId, job.eventId].join(':');
+      const next = nextPoll({ now, createdAt: job.createdAt, lastNovelAt: job.lastNovelAt, failures: job.failures, seed });
+      await dao.finish(db, job, now, next, accepted, !!query);
+      stats.added += accepted.length;
+    }
+  }
+  return stats;
+}
+
+let instance;
+function start(isLeader) {
+  if (instance) return;
+  const scopes = configuredWebScopes();
+  if (!scopes.size) return;
+  instance = createScheduler({
+    pool: require('../db').pool, isLeader,
+    runBatch: async context => {
+      const provider = createDeepseek({ apiKey: await deepseekKey() });
+      return runBatch({ ...context, scopes, provider });
+    },
+  });
+  instance.start();
+}
+
+module.exports = { runBatch, start, stop: () => instance?.stop() };
