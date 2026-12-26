@@ -16,13 +16,21 @@ const upload010 = '20261226_010_photo_upload_receipts.sql';
 const news011 = '20261226_011_ai_news_dispatch_and_receipts.sql';
 const archive012 = '20261226_012_activity_article_images.sql';
 const photoIndex013 = '20261226_013_photo_owner_pagination_index.sql';
+const activityWebProgress014 = '20261226_014_activity_web_progress.sql';
 const migrationPolicies = new Map([
   [news009, 'maintenance-window'],
   [upload010, 'upload-overlap'],
   [news011, 'maintenance-window'],
   [archive012, 'archive-write-overlap'],
   [photoIndex013, 'online-index'],
+  [activityWebProgress014, 'maintenance-window'],
 ]);
+
+const activityWebContract = {
+  'lib/activity_web_worker.js': ['job.localDue', 'await dao.markVisualProgress('],
+  'lib/queries/activity_web.js': ['p.activity_media_version>', 'UPDATE activity_web_polls SET last_visual_at=?,last_visual_photo=?'],
+  'lib/queries/activity_web_album.js': ['p.activity_media_version AS photoVersion'],
+};
 
 function maintenanceMigrations(names) {
   return [...names].filter(name => migrationPolicies.get(name) === 'maintenance-window');
@@ -34,10 +42,11 @@ function guardSensitiveMigrations(names) {
   return [...names].filter(name => migrationPolicies.has(name) && migrationPolicies.get(name) !== 'online-index');
 }
 
+const git = args => execFileSync('git', args, { cwd:root, encoding:'utf8', stdio:['ignore','pipe','ignore'],
+  env:{ ...process.env, GIT_NO_LAZY_FETCH:'1' } });
+
 function committedMigrations(sha) {
   if (!commitPattern.test(sha || '')) throw Error('Use a full committed SHA');
-  const git = args => execFileSync('git', args, { cwd:root, encoding:'utf8', stdio:['ignore','pipe','ignore'],
-    env:{ ...process.env, GIT_NO_LAZY_FETCH:'1' } });
   if (git(['cat-file', '-t', sha]).trim() !== 'commit') throw Error('Candidate and baseline must be commits');
   const files = new Map();
   for (const entry of git(['ls-tree', '-rz', sha, '--', migrations]).split('\0').filter(Boolean)) {
@@ -49,6 +58,30 @@ function committedMigrations(sha) {
     files.set(name, id);
   }
   return files;
+}
+
+function hasActivityWebContract(read) {
+  return Object.entries(activityWebContract).every(([file, markers]) => {
+    const content = read(file);
+    return typeof content === 'string' && markers.every(marker => content.includes(marker));
+  });
+}
+
+function committedActivityWebContract(sha) {
+  return hasActivityWebContract(file => {
+    const spec = sha + ':apps/server/' + file;
+    try { return git(['cat-file','blob',spec]); }
+    catch { return null; }
+  });
+}
+
+function worktreeActivityWebContract() {
+  const api = path.resolve(MIGRATIONS_DIR, '../..');
+  return hasActivityWebContract(file => {
+    const filename = path.join(api, file);
+    if (!fs.lstatSync(filename, {throwIfNoEntry:false})?.isFile()) return null;
+    return fs.readFileSync(filename, 'utf8');
+  });
 }
 
 function worktreeMigrations() {
@@ -68,7 +101,7 @@ function readJson(file, label) {
   catch { throw Error(`Invalid ${label} JSON`); }
 }
 
-function assessRelease({ baseline, candidate, applied, candidateSha, worktree = false, evidence }) {
+function assessRelease({ baseline, baselineSha, candidate, applied, candidateSha, worktree = false, evidence, activityWebCompatibility }) {
   if (!baseline.size || !candidate.size) throw Error('Baseline and candidate must contain migration SQL');
   if (!Array.isArray(applied) || applied.some(name => typeof name !== 'string' || !filenamePattern.test(name)) ||
       new Set(applied).size !== applied.length) throw Error('Ledger must be a JSON array of unique migration filenames');
@@ -83,7 +116,16 @@ function assessRelease({ baseline, candidate, applied, candidateSha, worktree = 
   const differsFromBaseline = name => baseline.get(name) !== candidate.get(name);
   const changedApplied = ordered.filter(name => ledger.has(name) && baseline.has(name) && differsFromBaseline(name));
   const appliedNotInCandidate = applied.filter(name => !candidate.has(name)).sort();
-  const migrationChecks = ordered.filter(name => migrationPolicies.has(name) && (!ledger.has(name) || differsFromBaseline(name)))
+  const contains014 = candidate.has(activityWebProgress014);
+  const baseline014 = baseline.has(activityWebProgress014);
+  const activityWebRollback = !contains014 && (baseline014 || ledger.has(activityWebProgress014));
+  const activityWebSqlChanged = contains014 && baseline014 && differsFromBaseline(activityWebProgress014);
+  const activityWebHandoff = contains014 && (!baseline014 || !ledger.has(activityWebProgress014)
+    || activityWebSqlChanged || activityWebCompatibility?.baseline !== true);
+  const activityWebOrdinaryReleaseBlocked = activityWebRollback || activityWebHandoff
+    || (contains014 && activityWebCompatibility?.candidate !== true);
+  const migrationChecks = ordered.filter(name => migrationPolicies.has(name) && (!ledger.has(name) || differsFromBaseline(name)
+    || (name === activityWebProgress014 && activityWebOrdinaryReleaseBlocked)))
     .map(name => ({ migration:name, policy:migrationPolicies.get(name) }));
   const requiredMaintenance = maintenanceMigrations(migrationChecks.map(check => check.migration));
   const unclassifiedMigrations = ordered.filter(name => differsFromBaseline(name) && !migrationPolicies.has(name));
@@ -94,8 +136,9 @@ function assessRelease({ baseline, candidate, applied, candidateSha, worktree = 
     && evidence.backup.databaseSHA256 === evidence.backup.restoredDatabaseSHA256;
   const missingEvidence = [];
   if (maintenanceWindow && !backupVerified) missingEvidence.push('same-backup-restore');
-  if (maintenanceWindow && evidence?.news?.writesStopped !== true) missingEvidence.push('old-news-writes-stopped');
-  if (maintenanceWindow && evidence?.news?.workersStopped !== true) missingEvidence.push('old-news-workers-stopped');
+  const newsMaintenance = requiredMaintenance.includes(news009) || requiredMaintenance.includes(news011);
+  if (newsMaintenance && evidence?.news?.writesStopped !== true) missingEvidence.push('old-news-writes-stopped');
+  if (newsMaintenance && evidence?.news?.workersStopped !== true) missingEvidence.push('old-news-workers-stopped');
   if (requiredMaintenance.includes(news011) && evidence?.news?.workerHandoff !== 'drained-and-fenced') {
     missingEvidence.push('legacy-news-worker-handoff');
   }
@@ -105,8 +148,18 @@ function assessRelease({ baseline, candidate, applied, candidateSha, worktree = 
   if (archiveWriteOverlapReview && evidence?.archiveImages?.writesDrained !== true) {
     missingEvidence.push('legacy-archive-image-writes-drained');
   }
+  if (contains014 && activityWebCompatibility?.candidate !== true) missingEvidence.push('candidate-activity-web-worker-contract');
+  if (activityWebHandoff) {
+    if (!commitPattern.test(baselineSha || '') || evidence?.activityWeb?.baseline !== baselineSha) {
+      missingEvidence.push('activity-web-handoff-baseline');
+    }
+    if (evidence?.activityWeb?.workerHandoff !== 'drained-and-fenced') missingEvidence.push('legacy-activity-web-worker-handoff');
+    if (evidence?.activityWeb?.mediaWritesStopped !== true) missingEvidence.push('activity-web-media-writes-stopped');
+    if (evidence?.activityWeb?.schemaVerified !== true) missingEvidence.push('activity-web-schema-verified');
+    if (evidence?.activityWeb?.progressVerified !== true) missingEvidence.push('activity-web-progress-verified');
+  }
   const retainedOnlineMigrations = appliedNotInCandidate.filter(name => migrationPolicies.get(name) === 'online-index');
-  const blocked = worktree || pending.length || changedApplied.length ||
+  const blocked = worktree || pending.length || changedApplied.length || activityWebRollback || activityWebSqlChanged ||
     appliedNotInCandidate.some(name => !retainedOnlineMigrations.includes(name))
     || unclassifiedMigrations.length || missingEvidence.length;
   return {
@@ -114,6 +167,7 @@ function assessRelease({ baseline, candidate, applied, candidateSha, worktree = 
     status: blocked ? 'review-required' : maintenanceWindow ? 'maintenance-evidence-consistent' : 'no-blocker-in-supplied-evidence',
     newInCandidate, pending, changedApplied, appliedNotInCandidate, retainedOnlineMigrations, unclassifiedMigrations,
     migrationChecks, maintenanceWindow, maintenanceMigrations:requiredMaintenance, uploadOverlapReview, archiveWriteOverlapReview, missingEvidence,
+    activityWebOrdinaryReleaseBlocked, activityWebRollback, activityWebSqlChanged,
   };
 }
 
@@ -122,11 +176,18 @@ function main(args) {
     ledger:{type:'string'}, evidence:{type:'string'}, help:{type:'boolean'}}});
   if (values.help) {
     console.log('node scripts/maintenance-release-preflight.cjs --baseline <SHA> (--candidate <SHA> | --worktree) --ledger <json> [--evidence <json>]');
+    console.log('014 maintenance evidence requires a verified same-backup restore and activityWeb: { baseline: "<SHA>", workerHandoff: "drained-and-fenced", mediaWritesStopped: true, schemaVerified: true, progressVerified: true }.');
+    console.log('An 014 handoff remains blocked for ordinary release even when the maintenance evidence is consistent.');
     return 0;
   }
   if (!values.baseline || !values.ledger || Boolean(values.candidate) === Boolean(values.worktree)) throw Error('Supply --baseline, --ledger and exactly one of --candidate or --worktree');
-  const report = assessRelease({ baseline:committedMigrations(values.baseline),
-    candidate:values.worktree ? worktreeMigrations() : committedMigrations(values.candidate), candidateSha:values.candidate,
+  const baseline = committedMigrations(values.baseline);
+  const candidate = values.worktree ? worktreeMigrations() : committedMigrations(values.candidate);
+  const activityWebCompatibility = candidate.has(activityWebProgress014) ? {
+    baseline:baseline.has(activityWebProgress014) && committedActivityWebContract(values.baseline),
+    candidate:values.worktree ? worktreeActivityWebContract() : committedActivityWebContract(values.candidate),
+  } : undefined;
+  const report = assessRelease({ baseline, baselineSha:values.baseline, candidate, candidateSha:values.candidate, activityWebCompatibility,
     worktree:values.worktree, applied:readJson(values.ledger, 'ledger'),
     evidence:values.evidence ? readJson(values.evidence, 'evidence') : undefined });
   console.log(JSON.stringify(report, null, 2));
@@ -137,4 +198,4 @@ if (require.main === module) {
   try { process.exitCode = main(process.argv.slice(2)); }
   catch (error) { console.error(error.message); process.exitCode = 1; }
 }
-module.exports = { assessRelease, guardSensitiveMigrations, news009, upload010, news011, archive012, photoIndex013 };
+module.exports = { assessRelease, guardSensitiveMigrations, news009, upload010, news011, archive012, photoIndex013, activityWebProgress014 };

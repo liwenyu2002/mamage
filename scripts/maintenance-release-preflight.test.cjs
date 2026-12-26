@@ -1,6 +1,6 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
-const { assessRelease, photoIndex013 } = require('./maintenance-release-preflight.cjs');
+const { assessRelease, guardSensitiveMigrations, photoIndex013, activityWebProgress014 } = require('./maintenance-release-preflight.cjs');
 
 const older = '20261226_008_activity_web_layout.sql';
 const news = '20261226_009_ai_news_receipts_and_scope.sql';
@@ -8,6 +8,7 @@ const upload = '20261226_010_photo_upload_receipts.sql';
 const dispatch = '20261226_011_ai_news_dispatch_and_receipts.sql';
 const archive = '20261226_012_activity_article_images.sql';
 const candidateSha = 'a'.repeat(40);
+const baselineSha = 'e'.repeat(40);
 const digest = 'b'.repeat(64);
 const baseline = new Map([[older,'unchanged']]);
 const candidate = new Map([[upload,'upload'], [older,'unchanged'], [news,'news']]);
@@ -16,6 +17,11 @@ const approvedFacts = {
   candidate:candidateSha, backup:{databaseSHA256:digest,restoredDatabaseSHA256:digest},
   news:{writesStopped:true,workersStopped:true}, upload:{overlap:'drained'},
 };
+const activityWebFacts = {
+  candidate:candidateSha, backup:approvedFacts.backup,
+  activityWeb:{baseline:baselineSha, workerHandoff:'drained-and-fenced', mediaWritesStopped:true, schemaVerified:true, progressVerified:true},
+};
+const with014 = new Map([...baseline, [activityWebProgress014,'progress']]);
 
 test('preflight lists candidates in runner order and flags every incomplete gate without writing SQL', () => {
   const report = assess();
@@ -132,4 +138,74 @@ test('013 is an online index and code rollback can retain the applied index', ()
   const rollback = assess({baseline:indexed,candidate:baseline,applied});
   assert.equal(rollback.status, 'no-blocker-in-supplied-evidence');
   assert.deepEqual(rollback.retainedOnlineMigrations, [photoIndex013]);
+});
+
+test('014 first adoption requires a dedicated maintenance handoff even with a preapplied ledger', () => {
+  const applied = [older,activityWebProgress014];
+  const options = {baselineSha, candidate:with014, applied, activityWebCompatibility:{baseline:false,candidate:true}};
+  const report = assess(options);
+  assert.deepEqual(guardSensitiveMigrations([photoIndex013,activityWebProgress014]), [activityWebProgress014]);
+  assert.deepEqual(report.pending, []);
+  assert.deepEqual(report.unclassifiedMigrations, []);
+  assert.deepEqual(report.migrationChecks, [{migration:activityWebProgress014,policy:'maintenance-window'}]);
+  assert.deepEqual(report.maintenanceMigrations, [activityWebProgress014]);
+  assert.equal(report.activityWebOrdinaryReleaseBlocked, true);
+  assert.deepEqual(report.missingEvidence, [
+    'same-backup-restore','activity-web-handoff-baseline','legacy-activity-web-worker-handoff',
+    'activity-web-media-writes-stopped','activity-web-schema-verified','activity-web-progress-verified',
+  ]);
+  assert.equal(report.status,'review-required');
+  assert.equal(assess({...options, applied:[older], evidence:activityWebFacts}).status,'review-required');
+  const ready = assess({...options,evidence:activityWebFacts});
+  assert.equal(ready.status,'maintenance-evidence-consistent');
+  assert.equal(ready.activityWebOrdinaryReleaseBlocked,true);
+  for (const [field,value] of [
+    ['baseline','f'.repeat(40)], ['workerHandoff','drained'], ['mediaWritesStopped',false],
+    ['schemaVerified',false], ['progressVerified',false],
+  ]) {
+    const evidence = {...activityWebFacts,activityWeb:{...activityWebFacts.activityWeb,[field]:value}};
+    assert.equal(assess({...options,evidence}).status,'review-required',field);
+  }
+});
+
+test('keeping the 014 SQL cannot pass with an incompatible candidate or restart an incompatible baseline', () => {
+  const options = {baseline:with014, baselineSha, candidate:new Map(with014), applied:[older,activityWebProgress014]};
+  const compatible = {baseline:true,candidate:true};
+  const current = assess({...options, activityWebCompatibility:compatible});
+  assert.equal(current.status,'no-blocker-in-supplied-evidence');
+  assert.equal(current.activityWebOrdinaryReleaseBlocked,false);
+  const staleBaseline = assess({...options, activityWebCompatibility:{...compatible,baseline:false}});
+  assert.equal(staleBaseline.status,'review-required');
+  assert.deepEqual(staleBaseline.maintenanceMigrations,[activityWebProgress014]);
+  assert.equal(staleBaseline.activityWebOrdinaryReleaseBlocked,true);
+  const staleCandidate = assess({...options, activityWebCompatibility:{...compatible,candidate:false}, evidence:activityWebFacts});
+  assert.equal(staleCandidate.status,'review-required');
+  assert.ok(staleCandidate.missingEvidence.includes('candidate-activity-web-worker-contract'));
+});
+
+test('014 rollback cannot remove or rewrite the migration even if maintenance is attested or its ledger is incomplete', () => {
+  for (const applied of [[older],[older,activityWebProgress014]]) {
+    const options = {baseline:with014, baselineSha, applied, evidence:activityWebFacts,
+      activityWebCompatibility:{baseline:true,candidate:true}};
+    const rollback = assess({...options,candidate:baseline});
+    assert.equal(rollback.status,'review-required');
+    assert.equal(rollback.activityWebRollback,true);
+    assert.equal(rollback.activityWebOrdinaryReleaseBlocked,true);
+    const rewritten = assess({...options,candidate:new Map([[older,'unchanged'],[activityWebProgress014,'edited']])});
+    assert.equal(rewritten.activityWebSqlChanged,true);
+    assert.equal(rewritten.status,'review-required');
+  }
+  const ledgerOnly = assess({candidate:baseline,applied:[older,activityWebProgress014],evidence:activityWebFacts});
+  assert.equal(ledgerOnly.activityWebRollback,true);
+  assert.equal(ledgerOnly.status,'review-required');
+});
+
+test('a future unknown SQL still blocks even alongside a compatible 014 and an up-to-date ledger', () => {
+  const future = '20261226_015_future.sql';
+  const options = {baseline:with014, candidate:new Map([...with014,[future,'new']]),
+    activityWebCompatibility:{baseline:true,candidate:true},applied:[older,activityWebProgress014,future]};
+  const report = assess(options);
+  assert.deepEqual(report.pending,[]);
+  assert.deepEqual(report.unclassifiedMigrations,[future]);
+  assert.equal(report.status,'review-required');
 });
