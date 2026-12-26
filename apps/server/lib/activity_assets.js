@@ -206,14 +206,9 @@ async function articleMatchInput(db, ctx, projectId, assetId, { withPhotos = tru
 }
 
 async function articleImage(db, ctx, projectId, assetId, key) {
-  await album(db, ctx, projectId);
-  const eventId = await dao.linkedArticleEvent(db, ctx.scope, projectId, assetId);
-  if (!eventId) throw missing();
-  await getEvent(db, ctx, eventId);
-  if (/^[0-9a-f]{64}$/.test(key)) {
-    const bytes = await dao.archivedImage(db, ctx.scope, assetId, key);
-    if (bytes) return bytes;
-  }
+  const image = await dao.authorizedArticleImage(db, ctx, projectId, assetId, /^[0-9a-f]{64}$/.test(key) ? key : null);
+  if (!image) throw missing();
+  if (image.bytes) return image.bytes;
   throw invalid('IMAGE_NOT_FOUND', '该配图未存档或已不可用', 404);
 }
 
@@ -267,14 +262,10 @@ async function search(db, ctx, value, { reports = false, attachMode = false, pre
   if (reports && !/^https?:\/\//i.test(query)) {
     // Only read local, approved legacy WeChat copies with missing text. Search
     // uses the same edition/image checks as the reader, without writing archives.
-    const catalog = [...(ctx.reports?.values() || [])].filter(report => report.publisher);
-    const previewCatalog = preview ? catalog.map(({ url, title, publishedAt, blocks }) => ({
-      url, title, publishedAt, text: blocks.map(block => block.text || block.alt).filter(Boolean).join('\n'),
-    })) : undefined;
-    const catalogUrls = preview ? [] : catalog.map(report => report.url);
-    const candidates = await dao.legacyReportCandidates(db, ctx, query, catalogUrls, previewCatalog, projectId);
+    const catalogUrls = [...(ctx.reports?.values() || [])].filter(report => report.publisher).map(report => report.url);
+    const candidates = await dao.legacyReportCandidates(db, ctx, query, catalogUrls, { preview, projectId });
     legacyBodies = candidates.flatMap(article => {
-      const text = legacySearchText(article, ctx.reports?.get(article.url));
+      const text = legacySearchText(article);
       return text ? [{ id: article.id, text }] : [];
     });
   }

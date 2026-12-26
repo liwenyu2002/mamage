@@ -2,6 +2,8 @@ const { createHash } = require('node:crypto');
 // Event ids are only resolved through this workspace's visible project bindings.
 // A detached last binding keeps a recovery path for the editor who removed it.
 const { projectListScope } = require('../workspace_access');
+const { unitRoleAllows } = require('../access_policy');
+const { LIVE_RECIPIENT_GRANT } = require('./internal_shares');
 const { mediaTypeWhere } = require('./photos');
 const { parsed } = require('../wechat_monitor_content');
 
@@ -17,7 +19,8 @@ function reportFilter(query, searchableBody = body, workspace) {
   const words = query.split(/\s+/);
   const isUrl = /^https?:\/\//i.test(query);
   const terms = isUrl || words.length > 6 ? [query] : [...new Set(words)];
-  const fields = ['a.title', 'a.summary', 'a.source_url', searchableBody, 'e.name'];
+  // Check short metadata before reading the normalized archive body.
+  const fields = ['a.title', 'a.summary', 'a.source_url', 'e.name', searchableBody];
   const conditions = fields.map(column => `LOCATE(?,${column})>0`);
   const visible = !isUrl && workspace && projectListScope(workspace, 'named_album');
   if (visible) {
@@ -33,11 +36,14 @@ function reportFilter(query, searchableBody = body, workspace) {
   return { terms, sql: terms.map(() => clause).join(' AND '), params };
 }
 function reportBody(legacyBodies) {
-  if (!legacyBodies?.length) return { joins: reportSearch, text: body, params: [] };
+  if (!legacyBodies?.length) return { joins: reportSearch, text: body, params: [], cte: '' };
   return {
-    joins: `${reportSearch} LEFT JOIN JSON_TABLE(?, '$[*]' COLUMNS (
-      assetId BIGINT PATH '$.id', plainText MEDIUMTEXT PATH '$.text'
-    )) AS legacy ON legacy.assetId=a.id`,
+    cte: `legacy_bodies AS (
+      SELECT assetId, plainText FROM JSON_TABLE(?, '$[*]' COLUMNS (
+        assetId BIGINT PATH '$.id', plainText MEDIUMTEXT PATH '$.text'
+      )) AS recovered
+    )`,
+    joins: `${reportSearch} LEFT JOIN legacy_bodies legacy ON legacy.assetId=a.id`,
     text: "COALESCE(NULLIF(archive.plain_text,''),NULLIF(r.plain_text,''),legacy.plainText,'')",
     params: [JSON.stringify(legacyBodies)],
   };
@@ -60,42 +66,22 @@ function visibleEvents(workspace, eventIds, projectId = null) {
   };
 }
 
-function legacyPreviewCatalog(query, catalog, workspace) {
-  if (!catalog.length) return { join: '', condition: '', params: [], terms: [] };
-  const filter = reportFilter(query, 'catalog.plainText', workspace);
-  const bodyHit = filter.terms.map(() => 'LOCATE(?,catalog.plainText)>0').join(' OR ');
-  // A pinned HTML revision may encode text that raw LOCATE cannot see. Only
-  // trivial image-only revisions are safe to rule out in that fallback.
-  return {
-    join: `JOIN activity_events e ON e.id=a.event_id
-    LEFT JOIN JSON_TABLE(?, '$[*]' COLUMNS (
-      url VARCHAR(2048) PATH '$.url', title VARCHAR(255) PATH '$.title',
-      publishedAt DATE PATH '$.publishedAt', plainText MEDIUMTEXT PATH '$.text'
-    )) AS catalog ON BINARY catalog.url=BINARY a.source_url`,
-    condition: `(catalog.url IS NOT NULL AND (
-      (BINARY catalog.title=BINARY a.title AND catalog.publishedAt=a.published_at AND (${bodyHit}) AND ${filter.sql})
-      OR EXISTS (SELECT 1 FROM JSON_TABLE(r.blocks, '$[*]' COLUMNS (html MEDIUMTEXT PATH '$')) AS old
-        WHERE NOT REGEXP_LIKE(old.html,'^[[:space:]]*<img[[:space:]][^>]*>[[:space:]]*$','i'))
-    )) OR `,
-    params: [JSON.stringify(catalog)],
-    terms: [...filter.terms, ...filter.params],
-  };
-}
-
-async function legacyReportCandidates(db, { scope, workspace }, query, catalogUrls, previewCatalog, projectId) {
+async function legacyReportCandidates(db, { scope, workspace }, query, catalogUrls, { preview, projectId } = {}) {
   const visible = visibleEvents(workspace, null, projectId);
   const { terms } = reportFilter(query);
   const blockMatch = terms.map(() => 'LOCATE(?,r.blocks)>0').join(' OR ');
-  // The explicit search keeps its legacy lookup. For preview, only send image
-  // manifests to JS when a catalog body or pinned revision can contain a hit.
-  const source = previewCatalog ? legacyPreviewCatalog(query, previewCatalog, workspace) : {
-    join: '', condition: catalogUrls.length ? 'a.source_url IN (?) OR ' : '',
-    params: [], terms: catalogUrls.length ? [catalogUrls] : [],
-  };
+  // Catalog membership can flag a pinned revision whose HTML masks a term.
+  // Image-only HTML cannot restore text, and catalog text is not the approved revision.
+  const catalogMatch = !catalogUrls.length ? '' : preview
+    ? `(BINARY a.source_url IN (?) AND EXISTS (
+        SELECT 1 FROM JSON_TABLE(r.blocks, '$[*]' COLUMNS (html MEDIUMTEXT PATH '$')) AS old
+        WHERE NOT REGEXP_LIKE(old.html,'^[[:space:]]*<img[[:space:]][^>]*>[[:space:]]*$', 'i')
+      )) OR `
+    : 'a.source_url IN (?) OR ';
   const [rows] = await db.query(`WITH visible_events AS (${visible.sql})
     SELECT a.id,a.title,a.source_url AS url,DATE_FORMAT(a.published_at,'%Y-%m-%d') AS publishedAt,
       archive.blocks AS savedBlocks,r.blocks AS revisionBlocks
-    FROM visible_events v JOIN activity_assets a ON a.event_id=v.id ${reportSearch} ${source.join}
+    FROM visible_events v JOIN activity_assets a ON a.event_id=v.id ${reportSearch}
     WHERE a.state='linked' AND ${available} AND a.source_url LIKE 'https://mp.weixin.qq.com/s%'
       AND BINARY m.source_url=BINARY a.source_url
       AND archive.plain_text='' AND COALESCE(r.plain_text,'')=''
@@ -103,8 +89,8 @@ async function legacyReportCandidates(db, { scope, workspace }, query, catalogUr
       AND NOT EXISTS (SELECT 1 FROM JSON_TABLE(archive.blocks, '$[*]' COLUMNS (
         kind VARCHAR(24) PATH '$.type', alt TEXT PATH '$.alt'
       )) AS block WHERE block.kind IS NULL OR block.kind<>'image' OR COALESCE(block.alt,'')<>'')
-      AND (${source.condition}${blockMatch})`,
-  [scope, ...visible.params, scope, ...source.params, ...source.terms, ...terms]);
+      AND (${catalogMatch}${blockMatch})`,
+  [scope, ...visible.params, scope, ...(catalogMatch ? [catalogUrls] : []), ...terms]);
   return rows;
 }
 
@@ -187,7 +173,8 @@ async function setAssetState(db, eventId, assetId, state) {
 async function eventRows(db, ctx, { eventId, eventIds, projectId, projectIds, query, reports, recovery, lock, unrestricted, legacyBodies } = {}) {
   const { workspace, scope } = ctx;
   const visible = projectListScope(workspace, 'p');
-  const params = [scope, workspace.orgId, ...visible.params];
+  const prepared = reports ? reportBody(legacyBodies) : null;
+  const params = [...(prepared?.params || []), scope, workspace.orgId, ...visible.params];
   const where = ['e.scope_key=?', 'p.organization_id=?', visible.sql];
   if (unrestricted) where.push('p.restricted_to_user_id IS NULL');
   if (eventId) { where.push('e.id=?'); params.push(eventId); }
@@ -209,18 +196,17 @@ async function eventRows(db, ctx, { eventId, eventIds, projectId, projectIds, qu
       (SELECT 1 FROM activity_albums other WHERE other.event_id=e.id AND other.detached=0)))`);
     params.push(workspace.userId);
   } else where.push('b.detached=0');
-  if (reports) {
-    const prepared = reportBody(legacyBodies);
+  if (prepared) {
     const filter = reportFilter(query, prepared.text, workspace);
     where.push(`EXISTS (SELECT 1 FROM activity_assets a ${prepared.joins}
       WHERE a.event_id=e.id AND a.state='linked' AND ${available}
       AND ${filter.sql})`);
-    params.push(scope, ...prepared.params, ...filter.params);
+    params.push(scope, ...filter.params);
   } else if (query) {
     where.push('LOCATE(?,e.name)>0');
     params.push(query);
   }
-  const [rows] = await db.query(`SELECT e.id AS eventId, e.name AS eventName, DATE_FORMAT(e.event_date,'%Y-%m-%d') AS eventDate,
+  const [rows] = await db.query(`${prepared?.cte ? 'WITH ' + prepared.cte + ' ' : ''}SELECT e.id AS eventId, e.name AS eventName, DATE_FORMAT(e.event_date,'%Y-%m-%d') AS eventDate,
       ${albumFields}, b.section_id AS sectionId, s.name AS sectionName, b.detached,
       (SELECT COUNT(*) FROM activity_albums x WHERE x.event_id=e.id AND x.detached=0) AS bindingCount
     FROM activity_events e JOIN activity_albums b ON b.event_id=e.id JOIN projects p ON p.id=b.project_id
@@ -241,10 +227,10 @@ async function reportsByEvent(db, { scope, workspace }, eventIds, query, legacyB
   if (!eventIds.length) return new Map();
   const prepared = reportBody(legacyBodies);
   const filter = reportFilter(query, prepared.text, workspace);
-  const [rows] = await db.query(`SELECT a.event_id, a.title, a.source_url AS url, a.channel
+  const [rows] = await db.query(`${prepared.cte ? 'WITH ' + prepared.cte + ' ' : ''}SELECT a.event_id, a.title, a.source_url AS url, a.channel
     FROM activity_assets a JOIN activity_events e ON e.id=a.event_id ${prepared.joins}
     WHERE a.event_id IN (?) AND a.state='linked' AND ${available} AND ${filter.sql}
-    ORDER BY a.id DESC`, [scope, ...prepared.params, eventIds, ...filter.params]);
+    ORDER BY a.id DESC`, [...prepared.params, scope, eventIds, ...filter.params]);
   return groupReports(rows);
 }
 
@@ -265,7 +251,7 @@ async function previewReports(db, { scope, workspace }, query, legacyBodies, pro
   const exactQuery = query.replace(/\s+/g, ' ');
   // Rank exact titles before applying the cap, then project authorized destinations.
   const positions = filter.terms.map(() => `NULLIF(LOCATE(?,${prepared.text}),0)`).join(',');
-  const [rows] = await db.query(`WITH visible_events AS (${visible.sql}), matches AS (
+  const [rows] = await db.query(`WITH ${prepared.cte ? prepared.cte + ', ' : ''}visible_events AS (${visible.sql}), matches AS (
     SELECT a.id,a.event_id,TRIM(REGEXP_REPLACE(a.title,'[[:space:]]+',' '))=? AS exact_title
     FROM visible_events v JOIN activity_events e ON e.id=v.id
     JOIN activity_assets a ON a.event_id=e.id ${prepared.joins}
@@ -293,8 +279,8 @@ async function previewReports(db, { scope, workspace }, query, legacyBodies, pro
   JOIN album_destinations destinations ON destinations.event_id=matches.event_id ${prepared.joins}
   ORDER BY MAX(matches.exact_title) OVER (PARTITION BY a.event_id) DESC,
     e.event_date DESC,e.id DESC,matches.exact_title DESC,a.published_at DESC,a.id DESC`,
-  [scope, ...visible.params, exactQuery, scope, ...prepared.params, ...filter.params,
-    ...(projectId == null ? [] : [projectId]), ...filter.terms.slice().reverse(), scope, ...prepared.params]);
+  [...prepared.params, scope, ...visible.params, exactQuery, scope, ...filter.params,
+    ...(projectId == null ? [] : [projectId]), ...filter.terms.slice().reverse(), scope]);
   const events = new Map();
   for (const { event_id, eventName, eventDate, albums, ...report } of rows) {
     const id = Number(event_id);
@@ -346,18 +332,60 @@ async function insertArchivedImages(db, images) {
     VALUES ? ON DUPLICATE KEY UPDATE image_key=image_key`, [images]);
 }
 
+const archiveImageBlocks = `JSON_TABLE(c.blocks, '$[*]' COLUMNS (
+  kind VARCHAR(24) PATH '$.type', url TEXT PATH '$.url'
+)) AS image`;
+const archiveImageKey = "CAST(image.kind AS BINARY)=CAST('image' AS BINARY) AND SHA2(image.url,256)=p.image_key";
+
+function verifiedImageBytes(image) {
+  if (Buffer.isBuffer(image?.bytes) && createHash('sha256').update(image.bytes).digest('hex') === image.digest) {
+    return image.bytes;
+  }
+}
+
 async function archivedImage(db, scope, assetId, key) {
   const [rows] = await db.query(`SELECT p.bytes,p.content_hash AS digest FROM activity_article_archives c
     JOIN activity_assets a ON a.id=c.asset_id JOIN activity_events e ON e.id=a.event_id
     JOIN activity_article_archive_images p ON p.asset_id=c.asset_id AND p.image_key=?
-    JOIN JSON_TABLE(c.blocks, '$[*]' COLUMNS (
-      kind VARCHAR(24) PATH '$.type', url TEXT PATH '$.url'
-    )) AS image ON CAST(image.kind AS BINARY)=CAST('image' AS BINARY) AND SHA2(image.url,256)=p.image_key
+    JOIN ${archiveImageBlocks} ON ${archiveImageKey}
     WHERE c.asset_id=? AND a.state='linked' AND e.scope_key=? LIMIT 1`, [key, assetId, scope]);
-  const image = rows[0];
-  if (Buffer.isBuffer(image?.bytes) && createHash('sha256').update(image.bytes).digest('hex') === image.digest) {
-    return image.bytes;
-  }
+  return verifiedImageBytes(rows[0]);
+}
+
+// Resolve the live requested binding and every other live binding before serving
+// bytes from the approved asset. A missing image is still distinct from a missing report.
+async function authorizedArticleImage(db, { scope, workspace }, projectId, assetId, key) {
+  const visible = projectListScope(workspace, 'bound_project');
+  const restrictOwnerless = workspace.enabled && !workspace.unitId && !workspace.collegeAdmin;
+  const needsGrant = workspace.enabled && workspace.unitId && !workspace.collegeAdmin && !unitRoleAllows(workspace.role, 'read');
+  const [rows] = await db.query(`SELECT p.bytes,p.content_hash AS digest
+    FROM activity_assets a JOIN activity_events e ON e.id=a.event_id
+    JOIN activity_albums requested ON requested.event_id=e.id AND requested.project_id=? AND requested.detached=0
+    JOIN projects album ON album.id=requested.project_id
+    ${articleJoin}
+    LEFT JOIN activity_article_archive_images p ON p.asset_id=a.id AND p.image_key=? AND EXISTS (
+      SELECT 1 FROM activity_article_archives c JOIN ${archiveImageBlocks}
+      WHERE c.asset_id=p.asset_id AND ${archiveImageKey}
+    )
+    WHERE a.id=? AND a.state='linked' AND e.scope_key=? AND ${available}
+      AND album.unit_id <=> ?
+      ${restrictOwnerless ? 'AND (COALESCE(album.restricted_to_user_id,0)=0 OR album.restricted_to_user_id=?)' : ''}
+      ${needsGrant ? `AND EXISTS (
+        SELECT 1 FROM internal_shares s WHERE s.organization_id=? AND s.target_unit_id=?
+          AND (s.target_user_id IS NULL OR s.target_user_id=?) AND s.mode IN ('read','collaborate')
+          AND s.share_type='album' AND s.project_id=album.id AND ${LIVE_RECIPIENT_GRANT}
+      )` : ''}
+      AND NOT EXISTS (
+        SELECT 1 FROM activity_albums binding
+        LEFT JOIN projects bound_project ON bound_project.id=binding.project_id
+          AND bound_project.organization_id=? AND ${visible.sql}
+        WHERE binding.event_id=e.id AND binding.detached=0 AND bound_project.id IS NULL
+      ) LIMIT 1`,
+    [projectId, scope, key, assetId, scope, workspace.unitId ?? null,
+      ...(restrictOwnerless ? [workspace.userId] : []),
+      ...(needsGrant ? [workspace.orgId, workspace.unitId, workspace.userId] : []),
+      workspace.orgId, ...visible.params]);
+  if (rows.length) return { bytes: verifiedImageBytes(rows[0]) };
 }
 
 async function assets(db, scope, eventId, assetId = null, lock = false) {
@@ -466,5 +494,5 @@ async function record(db, ctx, eventId, action, { projectId = null, sectionId = 
 
 module.exports = { visibleEvents, project, hasBinding, lockSection, hasDifferentVisibility, createEventIfAbsent, bindAlbum, detachAlbum,
   byUrl, lockIntelVersion, createAsset, recordIntelReview, setAssetState,
-  eventRows, counts, reportsByEvent, previewReports, legacyReportCandidates, linkedArticleEvent, archivedImage, lockArchiveCapture, archiveApprovalId, archivedImageInventory, insertArchivedImages,
+  eventRows, counts, reportsByEvent, previewReports, legacyReportCandidates, linkedArticleEvent, archivedImage, authorizedArticleImage, lockArchiveCapture, archiveApprovalId, archivedImageInventory, insertArchivedImages,
   assets, record, excludedCandidateSources, linkedArticles, articleSnapshots, albumPhotoRevision, albumThumbnails };

@@ -13,7 +13,8 @@ function measure(db) {
   const reads = [];
   return { reads, conn: { async query(sql, params) {
     const result = await db.query(sql, params);
-    reads.push({ sql, rows: result[0].length, bytes: Buffer.byteLength(JSON.stringify(result[0])) });
+    reads.push({ sql, params, rows: result[0].length, bytes: Buffer.byteLength(JSON.stringify(result[0])),
+      paramBytes: Buffer.byteLength(JSON.stringify(params || [])) });
     return result;
   } } };
 }
@@ -37,6 +38,7 @@ test('activity previews return only matching reports and album destinations afte
   assert.deepEqual(reads.map(read => read.rows), [0, 24]);
   assert.match(reads[0].sql, /archive.plain_text=''/);
   assert.match(reads[1].sql, /LIMIT 24[\s\S]+AS excerpt/);
+  assert.match(reads[1].sql, /LOCATE\(\?,e\.name\)>0 OR LOCATE\(\?,COALESCE/);
   const previous = measure(db);
   const displayed = events.map(event => event.id);
   await dao.eventRows(previous.conn, ctx, { eventIds: displayed });
@@ -63,7 +65,8 @@ test('legacy preview hydrates only possible body hits and retains scope, edition
   const catalog = Array.from({ length: 60 }, (_, index) => {
     const url = 'https://mp.weixin.qq.com/s/fixture-' + index;
     const image = 'https://mmbiz.qpic.cn/album/' + 'a'.repeat(768) + index;
-    const body = index === 0 || index === 59 ? '旧闻补救线索，详情含图。' : '常规归档内容';
+    const sample = index === 0 || index === 59 ? '旧闻补救线索，详情含图。' : '常规归档内容';
+    const body = sample + '合成目录正文'.repeat(4000);
     return { title, publisher: '离线账号', url, publishedAt: date,
       blocks: [{ type: 'paragraph', text: body }, { type: 'image', url: image }] };
   });
@@ -96,6 +99,9 @@ test('legacy preview hydrates only possible body hits and retains scope, edition
     const { events } = await activities.search(unpinned.conn, fixture, '旧闻补救线索', { reports: true, preview: true });
     assert.deepEqual(events, []);
     assert.deepEqual(unpinned.reads.map(read => read.rows), [0, 0]);
+    assert.ok(Buffer.byteLength(JSON.stringify(catalog)) > 4000000);
+    assert.ok(unpinned.reads[0].paramBytes < 5000, 'the catalog contributes only identifiers');
+    assert.ok(!JSON.stringify(unpinned.reads[0].params).includes('合成目录正文'));
 
     // The pinned edition has verified text even though JSON contains an HTML
     // entity and neither the searchable column nor the catalog contains it.
@@ -104,18 +110,29 @@ test('legacy preview hydrates only possible body hits and retains scope, edition
     await db.query('UPDATE activity_article_archives SET blocks=? WHERE asset_id=69', [JSON.stringify([pinned.blocks[1]])]);
     await db.query('UPDATE wechat_monitor_articles SET source_url=? WHERE id=1', [pinned.url]);
     await db.query("UPDATE wechat_monitor_revisions SET blocks=?,plain_text='' WHERE id=1",
-      [JSON.stringify(['<p>编码&#25214;旧文</p>', '<img src="' + pinned.blocks[1].url + '">'])]);
+      [JSON.stringify(['<p>编码&#25214;<span>旧</span>文，别名北岸会，编号100%_。</p>', '<img src="' + pinned.blocks[1].url + '">'])]);
     const current = measure(db);
     const query = '编码找旧文';
     const { events: hits } = await activities.search(current.conn, fixture, query, { reports: true, preview: true });
     assert.deepEqual(hits.map(event => event.id), [11]);
     assert.match(hits[0].reports[0].excerpt, /编码找旧文/);
     assert.deepEqual(current.reads.map(read => read.rows), [1, 1]);
-    console.log('300 legacy copies: one authorized pinned manifest returned in two SQL statements');
+    assert.equal(current.reads[1].params.filter(value =>
+      typeof value === 'string' && value.includes('编码找旧文，别名北岸会')).length, 1);
+    console.log('300 legacy copies: one authorized manifest in two SQL statements, catalog inputs %d bytes',
+      unpinned.reads[0].paramBytes);
     assert.deepEqual(await request(query), hits);
     const titled = await request('零一大讲堂 ' + query);
     assert.deepEqual(titled.map(event => event.id), [11]);
     assert.deepEqual(await request(query, true, { 'x-test-unit': '30' }), []);
+    for (const preview of [false, true]) {
+      const alias = await request('零一大讲堂 北岸会 100%_', preview);
+      assert.deepEqual(alias.map(event => event.id), [11]);
+      assert.deepEqual(await request('零一大讲堂 北岸会 100__', preview), [], 'SQL wildcard characters are literal');
+      const recovered = await request(query, preview);
+      assert.deepEqual(recovered.map(event => event.id), [11]);
+      if (!preview) assert.equal(recovered[0].linkedCount, 1);
+    }
     const [[unrepaired]] = await db.query('SELECT plain_text FROM activity_article_archives WHERE asset_id=11');
     assert.equal(unrepaired.plain_text, '');
     const detail = await (await fetch(root + '/albums/1/articles/11')).json();
@@ -146,7 +163,12 @@ test('article images recheck whole-event access and return just the selected sav
     assert.deepEqual(await activities.articleImage(after.conn, ctx, 1, 8, hash(url)), Buffer.from(url));
   }
   assert.equal(before.reads.length, 150);
-  assert.equal(after.reads.length, 120);
+  assert.equal(after.reads.length, 30, 'authorize and fetch with one SELECT per image');
+  const parallel = measure(db);
+  assert.deepEqual(await Promise.all(images.slice(0, 6).map(({ url }) =>
+    activities.articleImage(parallel.conn, ctx, 1, 8, hash(url)))), images.slice(0, 6).map(({ url }) => Buffer.from(url)));
+  assert.equal(parallel.reads.length, 6);
+  assert.ok(parallel.reads.every(({ sql }) => /NOT EXISTS[\s\S]+bound_project\.id IS NULL/.test(sql)));
   const transferred = reads => reads.reduce((sum, read) => sum + read.bytes, 0);
   assert.ok(transferred(after.reads) < 40000);
   assert.ok(transferred(before.reads) > 14000000);
@@ -154,9 +176,41 @@ test('article images recheck whole-event access and return just the selected sav
   const served = await fetch(path);
   assert.equal(served.status, 200);
   assert.equal(await served.text(), images[0].url);
+  assert.equal(served.headers.get('cache-control'), 'private, no-store');
+  const checkMissing = async (target, code, headers) => {
+    const response = await fetch(target, { headers });
+    assert.equal(response.status, 404);
+    assert.equal((await response.json()).error, code);
+  };
+  await checkMissing(path.replace('/albums/1/', '/albums/2/'), 'ACTIVITY_NOT_FOUND');
+  await checkMissing(path.replace(hash(images[0].url), 'bad-key'), 'IMAGE_NOT_FOUND');
+  await checkMissing(path, 'ACTIVITY_NOT_FOUND', { 'x-test-unit': '30' });
+
+  // An old image row is insufficient after the approved manifest changes.
+  await db.query('UPDATE activity_article_archives SET blocks=? WHERE asset_id=8',
+    [JSON.stringify([{ type: 'paragraph', text: '新版正文' }, ...images.slice(1)])]);
+  await checkMissing(path, 'IMAGE_NOT_FOUND');
+  assert.equal((await fetch(path.replace(hash(images[0].url), hash(images[1].url)))).status, 200);
+  await db.query('UPDATE activity_article_archives SET blocks=? WHERE asset_id=8', [blocks]);
+  await db.query('UPDATE activity_article_archive_images SET content_hash=? WHERE asset_id=8 AND image_key=?',
+    ['0'.repeat(64), hash(images[0].url)]);
+  await checkMissing(path, 'IMAGE_NOT_FOUND');
+  await db.query('UPDATE activity_article_archive_images SET content_hash=? WHERE asset_id=8 AND image_key=?',
+    [digest(Buffer.from(images[0].url)), hash(images[0].url)]);
+
+  // The newest monitor revision may change while this approved revision remains readable.
+  await db.query('UPDATE activity_assets SET article_id=1,revision_id=1 WHERE id=8');
+  await db.query('UPDATE wechat_monitor_articles SET current_revision_id=NULL WHERE id=1');
+  assert.equal((await fetch(path)).status, 200);
+  await db.query('UPDATE activity_assets SET revision_id=2 WHERE id=8');
+  await checkMissing(path, 'ACTIVITY_NOT_FOUND');
+  await db.query('UPDATE activity_assets SET article_id=NULL,revision_id=NULL WHERE id=8');
   await db.query('INSERT INTO activity_albums(event_id,project_id) VALUES (10,4)');
-  assert.equal((await fetch(path)).status, 404);
+  await checkMissing(path, 'ACTIVITY_NOT_FOUND');
   assert.equal((await fetch(path, { headers: { 'x-test-user': '8' } })).status, 200);
+  await db.query('UPDATE activity_albums SET detached=1 WHERE event_id=10 AND project_id=4');
+  assert.equal((await fetch(path)).status, 200);
+  await db.query('UPDATE activity_albums SET detached=0 WHERE event_id=10 AND project_id=4');
   await db.query("INSERT INTO activity_events(id,scope_key,name,created_by) VALUES (11,'10:20','另一本相册',8)");
   await require('../lib/queries/activity_related_albums').copyArticle(db, ctx, { id: 8, eventId: 10 }, 11);
   const [[copy]] = await db.query('SELECT id FROM activity_assets WHERE event_id=11');
@@ -169,8 +223,30 @@ test('article images recheck whole-event access and return just the selected sav
   const [[purged]] = await db.query('SELECT COUNT(*) AS count FROM activity_article_archive_images WHERE asset_id=8');
   assert.equal(purged.count, 0, 'permanent deletion cascades to the original image bytes');
   assert.deepEqual(await dao.archivedImage(db, ctx.scope, copy.id, hash(images[0].url)), Buffer.from(images[0].url));
+  console.log('6 parallel image lookups: %d SELECTs', parallel.reads.length);
   console.log('30 image lookups: queries %d → %d, DAO row bytes %d → %d',
     before.reads.length, after.reads.length, transferred(before.reads), transferred(after.reads));
+}));
+
+test('archive image lookup preserves legacy albums without unit bindings', activityDbTest, () => sandbox(async db => {
+  const image = 'https://fixture.invalid/legacy.png';
+  const bytes = Buffer.from('legacy bytes');
+  const digest = require('node:crypto').createHash('sha256').update(bytes).digest('hex');
+  await db.query(`UPDATE projects SET unit_id=NULL WHERE id=1;
+    INSERT INTO activity_events(id,scope_key,name,created_by) VALUES (10,'10:0','旧活动',7);
+    INSERT INTO activity_albums(event_id,project_id) VALUES (10,1);
+    INSERT INTO activity_assets(id,event_id,state,channel,title,source_url,url_hash)
+      VALUES (8,10,'linked','其他','旧报道','https://fixture.invalid/legacy','hash');
+    INSERT INTO activity_article_archives(asset_id,blocks,plain_text) VALUES (8,?,'');
+    INSERT INTO activity_article_archive_images VALUES(8,?,?,?)`,
+  [JSON.stringify([{ type: 'image', url: image }]), hash(image), digest, bytes]);
+  const legacy = { scope: '10:0', workspace: { ...ctx.workspace, enabled: false, unitId: null } };
+  const lookup = measure(db);
+  assert.deepEqual(await activities.articleImage(lookup.conn, legacy, 1, 8, hash(image)), bytes);
+  assert.equal(lookup.reads.length, 1);
+  await assert.rejects(activities.articleImage(db, ctx, 1, 8, hash(image)), { code: 'ACTIVITY_NOT_FOUND' });
+  await db.query('INSERT INTO activity_albums(event_id,project_id) VALUES (10,3)');
+  await assert.rejects(activities.articleImage(db, legacy, 1, 8, hash(image)), { code: 'ACTIVITY_NOT_FOUND' });
 }));
 
 test('material version confirmation keeps permissions and skips the full selected archive on a hit', activityDbTest, () => sandbox(async (db, base) => {
