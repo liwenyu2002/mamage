@@ -67,7 +67,7 @@ async function getEvent(db, ctx, eventId, write = false, recovery = false) {
 
 function withSource(ctx, item) {
   const report = ctx.reports?.get(item.url);
-  return report ? { ...item, sourceLabel: report.sourceLabel } : item;
+  return report ? { ...item, ...(item.reportKey && { channel: report.channel }), sourceLabel: report.sourceLabel } : item;
 }
 
 async function localCandidates(db, ctx, event, excluded = new Set()) {
@@ -114,6 +114,9 @@ async function forAlbum(db, ctx, projectId) {
     }) };
 }
 
+// A change of linked albums or sections invalidates an open confirmation dialog.
+const targetVersion = event => hash([event.id, event.albums.map(a => [a.projectId, a.sectionId])]);
+
 async function articles(db, ctx, projectId, withPhotos = false, assetId = null) {
   const project = await album(db, ctx, projectId);
   const events = await list(db, ctx, { projectId });
@@ -122,11 +125,17 @@ async function articles(db, ctx, projectId, withPhotos = false, assetId = null) 
   if (!withPhotos && !assetId) {
     const pending = await web.pendingCounts(db, ctx, events);
     const pendingWeb = [...pending.values()].reduce((sum, n) => sum + n, 0);
+    const editableEvents = events.filter(event => event.canEdit).map(event => ({
+      id: event.id, name: event.name, date: event.date, sectionName: bindings.get(event.id).sectionName,
+      albumCount: event.albums.length, version: targetVersion(event),
+    }));
     return {
       ...(pendingWeb && { pendingWeb }),
-      ...(!rows.length && editable(ctx.workspace, project) && { canReview: true }),
+      ...(editable(ctx.workspace, project) && (!events.length || editableEvents.length) && { canReview: true }),
+      ...(editableEvents.length && { editableEvents }),
       articles: rows.map(({ id, title, channel, url, publishedAt, eventId, webId }) => withSource(ctx,
         { id, title, channel, url, publishedAt, ...(webId && { sourceLabel: '全网报道' }),
+          ...(editableEvents.length && { eventId: Number(eventId) }),
           sectionName: bindings.get(Number(eventId)).sectionName })),
     };
   }
@@ -252,16 +261,23 @@ async function add(db, ctx, eventId, body) {
     source = await readCandidate(db, ctx.scope, articleId, revisionId);
     if (!source) throw changed();
   }
-  const a = assetValues(source);
+  return insertAsset(db, ctx, eventId, assetValues(source), state, {
+    articleId, revisionId, intelId: body.intelId != null && source.intelId, version: source.version,
+    webKey: body.reportKey && source.fromWeb && body.reportKey,
+  });
+}
+
+async function insertAsset(db, ctx, eventId, a, state,
+  { articleId = null, revisionId = null, intelId, version, webKey } = {}) {
   const [result] = await db.query(`INSERT INTO activity_assets
     (event_id,article_id,revision_id,channel,title,source_url,url_hash,published_at,summary,state)
     VALUES (?,?,?,?,?,?,?,?,?,?)`,
   [eventId, articleId, revisionId, a.channel, a.title, a.url, hash(a.url), a.publishedAt, a.summary, state]);
-  if (body.intelId != null) {
+  if (intelId) {
     await db.query('INSERT INTO activity_intel_reviews(asset_id,intel_id,version) VALUES (?,?,?)',
-      [result.insertId, source.intelId, source.version]);
+      [result.insertId, intelId, version]);
   }
-  if (body.reportKey && source.fromWeb) await web.recordReview(db, result.insertId, body.reportKey);
+  if (webKey) await web.recordReview(db, result.insertId, webKey);
   if (state === 'linked') await archiveLinked(db, ctx, eventId, result.insertId);
   await dao.record(db, ctx, eventId, state, { assetId: result.insertId });
   return { id: result.insertId, state };
@@ -275,10 +291,60 @@ async function update(db, ctx, eventId, assetId, { state, previousState }) {
   if (!(a.state === 'pending' ? ['linked', 'excluded'].includes(state) : state === 'pending')) {
     throw invalid('INVALID_STATE', '请先恢复为待核对，再确认或排除');
   }
+  return changeState(db, ctx, eventId, assetId, state);
+}
+
+async function changeState(db, ctx, eventId, assetId, state) {
   await db.query('UPDATE activity_assets SET state=? WHERE id=? AND event_id=?', [state, assetId, eventId]);
   if (state === 'linked') await archiveLinked(db, ctx, eventId, assetId);
   await dao.record(db, ctx, eventId, state, { assetId });
   return { id: assetId, state };
+}
+
+async function articleTarget(db, ctx, projectId, body) {
+  const event = await getEvent(db, ctx, id(body.eventId), true);
+  if (!event.albums.some(a => a.projectId === projectId)) throw missing();
+  if (body.version !== targetVersion(event)) throw changed();
+  return event.id;
+}
+
+// This is an explicit editorial decision in the album, separate from submitting
+// a draft for review. A first link and its whole-album event commit together.
+async function linkArticle(db, ctx, projectId, body) {
+  const project = await album(db, ctx, projectId, true);
+  const url = normalizeUrl(body.url);
+  let eventId;
+  if (body.eventId != null) {
+    eventId = await articleTarget(db, ctx, projectId, body);
+  } else {
+    if (await dao.hasBinding(db, projectId)) throw changed();
+    const { date } = albumClues({ name: project.name, date: project.albumDate, albumDescription: project.albumDescription });
+    ({ id: eventId } = await attach(db, ctx, projectId, { name: project.name, date: project.albumDate || date }));
+  }
+  const existing = await dao.byUrl(db, eventId, hash(url));
+  if (body.previousState != null && body.previousState !== existing?.state) throw changed();
+  if (existing) {
+    if (existing.state === 'linked') throw invalid('DUPLICATE_ASSET', '这篇文章已关联到本场活动', 409);
+    if (!body.previousState) throw existing.state === 'excluded'
+      ? invalid('ARTICLE_EXCLUDED', '该链接曾被移除。恢复后将沿用原有标题和存档。', 409)
+      : invalid('ARTICLE_PENDING', '该链接已在待核对列表中。确认后将使用已有记录。', 409);
+    return changeState(db, ctx, eventId, existing.id, 'linked');
+  }
+  // Reuse a matching source's snapshot and provenance. Never fetch a pasted URL
+  // or accept source IDs, HTML, or image URLs from the form.
+  const match = (await candidates(db, ctx, eventId)).candidates.find(item => item.url === url);
+  if (match) return add(db, ctx, eventId, { ...match, state: 'linked' });
+  return insertAsset(db, ctx, eventId, assetValues(body), 'linked');
+}
+
+async function unlinkArticle(db, ctx, projectId, assetId, body) {
+  await album(db, ctx, projectId, true);
+  const eventId = await articleTarget(db, ctx, projectId, body);
+  const [asset] = await dao.assets(db, ctx.scope, eventId, assetId, true);
+  if (!asset) throw missing();
+  if (asset.state !== 'linked') throw changed();
+  // Keep the canonical URL decision so future discovery skips this association.
+  return changeState(db, ctx, eventId, assetId, 'excluded');
 }
 
 async function material(db, ctx, eventId) {
@@ -286,4 +352,4 @@ async function material(db, ctx, eventId) {
   return { text: materialText(event, event.assets) };
 }
 
-module.exports = { forAlbum, articles, attach, detach, search, detail, candidates, add, update, material };
+module.exports = { forAlbum, articles, linkArticle, unlinkArticle, attach, detach, search, detail, candidates, add, update, material };

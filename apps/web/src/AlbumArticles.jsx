@@ -1,9 +1,10 @@
 import React from 'react';
 import { createPortal } from 'react-dom';
-import { ArrowUpRight, Newspaper, PanelRightClose, X } from 'lucide-react';
+import { ArrowUpRight, Newspaper, PanelRightClose, Plus, Trash2, X } from 'lucide-react';
 import { GlassPopoverPanel } from './components/liquid-glass/glass-popover';
 import { Button } from './ui';
 import AlbumArticleReader from './AlbumArticleReader';
+import AlbumArticleEdit, { ArticleUndo } from './AlbumArticleEdit';
 import { activityRequest } from './activityAssetsApi';
 import { publicArticleUrl } from './utils/activityIntelImport';
 import { getPhotoRecordId } from './utils/photoMedia';
@@ -25,19 +26,26 @@ function matchedIndexes(result, indexes) {
   return (result?.photoIds || []).map(id => indexes.get(String(id))).filter(i => i != null);
 }
 
-function ArticleCard({ article, result, indexes, photos, onPreview, onRead }) {
+function ArticleCard({ article, result, indexes, photos, onPreview, onRead, onRemove }) {
   const matched = matchedIndexes(result, indexes);
   const link = publicArticleUrl(article.url || '');
-  const meta = [article.sourceLabel || article.channel, article.publishedAt, article.sectionName].filter(Boolean).join(' · ');
+  const metaId = React.useId();
+  const source = article.sourceLabel || article.channel;
+  const meta = [source, article.publishedAt, article.sectionName].filter(Boolean).join(' · ');
   return <article>
     <div className="album-articles__heading">
-      <h3><button type="button" aria-haspopup="dialog" title={article.title}
+      <h3><button type="button" aria-haspopup="dialog" aria-describedby={metaId} title={article.title}
         onClick={event => onRead({ ...article, link, meta }, event.currentTarget)}>{article.title}</button></h3>
       {link && <a href={link} title="打开原文" aria-label={`打开《${article.title}》原文`}
-        target="_blank" rel="noopener noreferrer"><ArrowUpRight size={17} aria-hidden="true" /></a>}
+        aria-describedby={metaId} target="_blank" rel="noopener noreferrer"><ArrowUpRight size={17} aria-hidden="true" /></a>}
+      {onRemove && <button type="button" className="album-articles__remove" aria-haspopup="dialog"
+        title="移除关联" aria-label={`移除《${article.title}》的关联`} aria-describedby={metaId}
+        onClick={event => onRemove(article, event.currentTarget)}><Trash2 size={15} aria-hidden="true" /></button>}
     </div>
     <p>
-      <span title={meta}>{meta}</span>
+      <span id={metaId} title={meta}>{source}
+        {article.publishedAt && <>{source && ' · '}<time>{article.publishedAt}</time></>}
+        {article.sectionName && ` · ${article.sectionName}`}</span>
       <span role="status">{matchText(result, matched.length)}</span>
     </p>
     {matched.length > 0 && <div className="album-articles__photos">
@@ -52,7 +60,7 @@ function ArticleCard({ article, result, indexes, photos, onPreview, onRead }) {
   </article>;
 }
 
-function useArticles(projectId, enabled, reviewing, photos) {
+function useArticles(projectId, enabled, reviewing, photos, revision) {
   const [list, setList] = React.useState({});
   const lastRead = React.useRef(null);
   const photoIds = React.useMemo(() => enabled
@@ -67,31 +75,32 @@ function useArticles(projectId, enabled, reviewing, photos) {
     if (!enabled) return;
     // Keep a successful result for quick toggles in this album only. Recheck after edits.
     const last = lastRead.current;
-    if (last?.projectId === projectId && last.photoIds === photoIds && last.until > Date.now()) return;
+    if (last?.projectId === projectId && last.revision === revision && last.photoIds === photoIds && last.until > Date.now()) return;
     lastRead.current = null;
     const controller = new AbortController();
     const { signal } = controller;
     const root = `/albums/${projectId}/`;
     async function load() {
-      const { articles: items, canReview, pendingWeb } = await activityRequest(root + 'articles', { signal });
+      const { articles: items, canReview, pendingWeb, editableEvents = [] } = await activityRequest(root + 'articles', { signal });
       if (signal.aborted) return;
       const linked = items.filter(item => item.state == null || item.state === 'linked');
-      setList({ articles: linked, canReview, pendingWeb });
+      const next = { articles: linked, canReview, pendingWeb, editableEvents };
+      setList(next);
       if (linked.length) {
         const data = await activityRequest(root + 'article-photos', { signal });
         if (signal.aborted) return;
-        setList({ articles: linked, canReview, pendingWeb, matches: new Map(data.matches.map(row => [row.id, row])) });
+        setList({ ...next, matches: new Map(data.matches.map(row => [row.id, row])) });
       }
-      lastRead.current = { projectId, photoIds, until: Date.now() + 60_000 };
+      lastRead.current = { projectId, photoIds, revision, until: Date.now() + 60_000 };
     }
     setList({});
     load().catch(() => { if (!signal.aborted) setList(prev => ({ ...prev, failed: true })); });
     return () => controller.abort();
-  }, [projectId, enabled, reviewing, photoIds]);
+  }, [projectId, enabled, reviewing, photoIds, revision]);
   return list;
 }
 
-function ArticleList({ list, photos, indexes, onPreview, onReview, onRead }) {
+function ArticleList({ list, photos, indexes, onPreview, onReview, onRead, onEdit }) {
   const { articles, canReview, matches, failed } = list;
   if (!articles) return <p role="status">{failed ? '文章暂时无法加载' : '加载中…'}</p>;
   if (!articles.length) return <p className="album-articles__empty">
@@ -100,6 +109,7 @@ function ArticleList({ list, photos, indexes, onPreview, onReview, onRead }) {
   </p>;
   return <>
     {articles.map(article => <ArticleCard key={article.id} article={article} photos={photos} indexes={indexes} onRead={onRead}
+      onRemove={canReview === true && list.editableEvents.some(item => item.id === article.eventId) ? onEdit : null}
       result={matches?.get(article.id) || (failed || matches ? { state: 'error' } : null)} onPreview={onPreview} />)}
     {list.pendingWeb > 0 && onReview && <Button size="small" theme="borderless" aria-haspopup="dialog" onClick={onReview}>
       核对新报道 · {list.pendingWeb}
@@ -111,10 +121,13 @@ export default function AlbumArticles({ projectId, compact, photos, onPreview, p
   const id = React.useId();
   const [manualOpen, setOpen] = React.useState(null);
   const [reading, setReading] = React.useState(null);
+  const [editing, setEditing] = React.useState(null);
+  const [removed, setRemoved] = React.useState(null);
+  const [revision, refresh] = React.useReducer(n => n + 1, 0);
   const opener = React.useRef(null);
   const automatic = manualOpen == null && !compact && photos.length > 0;
   const enabled = !reviewing && (automatic || manualOpen === true);
-  const list = useArticles(projectId, enabled, reviewing, photos);
+  const list = useArticles(projectId, enabled, reviewing, photos, revision);
   const open = enabled && (manualOpen === true || Boolean(list.articles?.length));
   const indexes = React.useMemo(() => new Map(list.matches ? photos.map((photo, i) => [getPhotoRecordId(photo), i]) : []),
     [photos, list.matches]);
@@ -123,12 +136,24 @@ export default function AlbumArticles({ projectId, compact, photos, onPreview, p
     opener.current = button;
     setReading(article);
   }
+  function edit(article, button) {
+    opener.current = button;
+    setEditing({ article, events: list.editableEvents });
+  }
+  function saved(undo = null) {
+    setEditing(null);
+    setOpen(true);
+    setRemoved(undo);
+    opener.current = toggleRef.current;
+    refresh();
+  }
+  const modalOpen = Boolean(reading || editing);
   // The dialog unmounts before React removes inert from the rail, including its mobile portal.
   React.useLayoutEffect(() => {
-    if (reading || !opener.current) return;
+    if (modalOpen || !opener.current) return;
     (opener.current.isConnected ? opener.current : toggleRef.current)?.focus({ preventScroll: true });
     opener.current = null;
-  }, [reading, toggleRef]);
+  }, [modalOpen, toggleRef]);
 
   // Matching can finish after the reader opens. Use the same filtered order as the card.
   const result = reading && list.matches?.get(reading.id);
@@ -142,7 +167,7 @@ export default function AlbumArticles({ projectId, compact, photos, onPreview, p
 
   // On phones the panel floats over the grid. Dismiss without stealing Escape from the photo viewer.
   React.useEffect(() => {
-    if (!compact || !open || previewing || reading) return;
+    if (!compact || !open || previewing || modalOpen) return;
     const panel = toggleRef.current?.closest('.album-articles');
     const outside = event => {
       if (panel?.contains(event.target)) return;
@@ -155,29 +180,39 @@ export default function AlbumArticles({ projectId, compact, photos, onPreview, p
     };
     document.addEventListener('click', outside, true);
     return () => document.removeEventListener('click', outside, true);
-  }, [compact, open, previewing, reading, toggleRef]);
+  }, [compact, open, previewing, modalOpen, toggleRef]);
 
   if (reviewing) return null;
   const panel = <GlassPopoverPanel className="album-articles" role="region" aria-label="相关文章" data-compact={compact}
-    data-open={open} inert={Boolean(reading)} onKeyDown={event => {
-      if (open && !previewing && !reading && event.key === 'Escape') {
+    data-open={open} inert={modalOpen} onKeyDown={event => {
+      if (open && !previewing && !modalOpen && event.key === 'Escape') {
         event.stopPropagation();
         setOpen(false);
         toggleRef.current?.focus({ preventScroll: true });
       }
     }}>
-    <button className="album-articles__toggle" type="button" ref={toggleRef} aria-expanded={open} aria-controls={id}
-      aria-label="相关文章" title={open ? '收起相关文章' : '展开相关文章'} onClick={() => setOpen(!open)}>
-      <Newspaper size={16} aria-hidden="true" />
-      <span>{compact && !open ? '文章' : '相关文章'}</span>
-      {open && (compact ? <X size={17} /> : <PanelRightClose size={16} />)}
-    </button>
+    <div className="album-articles__bar">
+      <button className="album-articles__toggle" type="button" ref={toggleRef} aria-expanded={open} aria-controls={id}
+        aria-label="相关文章" title={open ? '收起相关文章' : '展开相关文章'} onClick={() => setOpen(!open)}>
+        <Newspaper size={16} aria-hidden="true" />
+        <span>{compact && !open ? '文章' : '相关文章'}</span>
+        {open && (compact ? <X size={17} /> : <PanelRightClose size={16} />)}
+      </button>
+      {open && list.canReview === true && <button type="button" title="添加相关文章" aria-label="添加相关文章"
+        className="album-articles__add" aria-haspopup="dialog" onClick={event => edit(null, event.currentTarget)}>
+        <Plus size={17} aria-hidden="true" />
+      </button>}
+    </div>
     <div className="album-articles__list" id={id} hidden={!open}>
-      {open && <ArticleList list={list} photos={photos} indexes={indexes} onPreview={onPreview} onReview={onReview} onRead={read} />}
+      {open && removed && <ArticleUndo key={removed.url} projectId={projectId} removed={removed} onRestore={saved} />}
+      {open && <ArticleList list={list} photos={photos} indexes={indexes} onPreview={onPreview} onReview={onReview}
+        onRead={read} onEdit={edit} />}
     </div>
   </GlassPopoverPanel>;
   return <>
     {compact ? createPortal(panel, document.body) : panel}
+    {editing && <AlbumArticleEdit {...editing} projectId={projectId} onSaved={saved}
+      onClose={stale => { setEditing(null); if (stale) refresh(); }} />}
     {reading && <AlbumArticleReader key={reading.id} projectId={projectId} article={reading}
       matchImage={matchImage} previewing={previewing} onClose={() => setReading(null)} />}
   </>;

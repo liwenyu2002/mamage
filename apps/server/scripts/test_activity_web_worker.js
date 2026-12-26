@@ -6,7 +6,7 @@ const { configuredWebScopes, deepseekKey } = require('../lib/activity_web_config
 const { createDeepseek } = require('../lib/activity_web_deepseek');
 const { fetchWebContent } = require('../lib/activity_article_content');
 const { runBatch } = require('../lib/activity_web_worker');
-const { targets } = require('../lib/queries/activity_web');
+const { targets, history } = require('../lib/queries/activity_web');
 
 const config = { organization: '海岚大学', projects: [1, 3, 4], dailyLimit: 2 };
 const scopesFor = value => configuredWebScopes({ ACTIVITY_WEB_ENABLED: '1',
@@ -42,6 +42,78 @@ function apiFor(base) {
     return res.json();
   };
 }
+
+test('new albums run immediately, then wait at least 12h even with legacy deadlines', dbTest, async () => {
+  const scopes = scopesFor(config);
+  await sandbox(async pool => {
+    const db = await pool.getConnection();
+    try {
+      await seed(db);
+      const now = Date.parse('2026-06-04T00:00:00Z');
+      await db.query('UPDATE projects SET created_at=FROM_UNIXTIME(?) WHERE id=1', [now / 1000]);
+      const due = async at => (await targets(db, '10:20', config, { now: at, limit: 3 })).length;
+      const first = await runBatch({ db, scopes, clock: () => now, provider: { search: async () => [] } });
+      assert.equal(first.searched, 1);
+      const [[poll]] = await db.query('SELECT next_run FROM activity_web_polls');
+      assert.equal(poll.next_run, now + 12 * hour);
+
+      for (const hours of [2, 6]) {
+        await db.query('UPDATE activity_web_polls SET next_run=?', [now + hours * hour]);
+        assert.equal(await due(now + hours * hour), 0);
+        assert.equal(await due(now + 12 * hour - 1), 0);
+        assert.equal(await due(now + 12 * hour), 1);
+      }
+
+      await db.query('UPDATE activity_web_polls SET failures=1,next_run=?', [now + 24 * hour]);
+      await db.query('INSERT INTO photos(id,project_id) VALUES(99,1)');
+      assert.equal(await due(now + 12 * hour), 0, 'photos cannot bypass backoff');
+      assert.equal(await due(now + 24 * hour), 1);
+    } finally { db.release(); }
+  }, new Map(), null, new Map(), null, scopes);
+});
+
+test('pasting a discovered link reuses its archive and removing it keeps it out of later web rounds', dbTest, async () => {
+  const scopes = scopesFor(config);
+  await sandbox(async (pool, base) => {
+    const api = apiFor(base), db = await pool.getConnection();
+    try {
+      await seed(db);
+      let now = Date.parse('2026-06-04');
+      const downloads = [];
+      const run = () => runBatch({ db, scopes, clock: () => now,
+        provider: {
+          search: async () => [{ title, url, publishedAt: date }],
+          verify: async () => [{ index: 0, sameEvent: true, evidence: lead }],
+        },
+        fetchArticle: async row => {
+          downloads.push(row.url);
+          return { blocks: [{ type: 'paragraph', text: body }] };
+        } });
+      assert.equal((await run()).added, 1);
+      const rail = '/albums/1/articles';
+      const saved = await api(rail, { title: '手动粘贴', url: url + '?utm_source=test', channel: '其他' });
+      const { articles, editableEvents: [event] } = await api(rail);
+      assert.equal(articles[0].title, title);
+      assert.equal(articles[0].sourceLabel, '全网报道');
+      const item = rail + '/' + saved.id;
+      assert.equal((await api(item)).blocks[0].text, body);
+      const scope = { eventId: event.id, version: event.version };
+      const remove = await fetch(base + '/api/activity-assets' + item, { method: 'DELETE',
+        headers: { 'content-type': 'application/json' }, body: JSON.stringify(scope) });
+      assert.equal(remove.status, 200);
+      assert.equal((await api(rail)).pendingWeb, undefined);
+      const [job] = await targets(db, '10:20', config, { projectId: 1 });
+      assert.deepEqual((await history(db, job)).confirmed, []);
+      assert.equal((await run()).searched, 0, 'creating a whole-album event must not immediately repeat the unbound search');
+      now += 12 * hour;
+      assert.deepEqual(await run(), { searched: 1, added: 0, failed: 0 });
+      assert.deepEqual(downloads, [url]);
+      assert.deepEqual((await api('/events/' + event.id + '/candidates')).candidates, []);
+      await api(rail, { ...scope, url, previousState: 'excluded' });
+      assert.equal((await history(db, job)).confirmed[0].plainText, body);
+    } finally { db.release(); }
+  }, new Map(), null, new Map(), null, scopes);
+});
 
 test('discovery → private suggestions → manual confirmation → ordered archive → scoped search and next round', dbTest, async () => {
   const scopes = scopesFor(config);
@@ -96,9 +168,9 @@ test('discovery → private suggestions → manual confirmation → ordered arch
       const next = (await state()).next_run;
       assert.ok(next - now >= 150 * hour);
       await db.query('INSERT INTO photos(id,project_id) VALUES(99,1),(100,1)');
-      now += 5 * hour;
+      now += 12 * hour - 1;
       assert.equal((await run()).searched, 0);
-      now += hour;
+      now++;
       assert.equal((await run()).searched, 1, 'coalesce new photos and check before the weekly deadline');
       assert.equal((await run()).added, 0);
       assert.equal(downloads.length, 1);
@@ -115,23 +187,27 @@ test('discovery → private suggestions → manual confirmation → ordered arch
       assert.equal(reader.blocks[1].url, undefined);
       assert.match(reader.blocks[1].key, /^[a-f0-9]{64}$/);
       assert.equal((await api('/search?q=' + encodeURIComponent('志愿者讲解'))).events[0].id, event.id);
-      // Start the boost at 08:00 China time so all three checks fall on the same budget day.
+      // Start the boost at 08:00 China time so the next 12h poll uses the same day's budget.
       now = Math.ceil((await state()).next_run / (24 * hour)) * 24 * hour;
       results.push({ url: 'https://other.example.org/b', title: '海岚大学第十六期潮汐大讲堂活动侧记',
         date: new Date(now).toISOString() });
       assert.equal((await run()).added, 1);
-      assert.equal((await state()).last_novel, now);
+      const boosted = await state();
+      assert.equal(boosted.last_novel, now);
       assert.match(queries.at(-1), /水下声学/);
       assert.match(checks.at(-1).confirmed[0].plainText, /水下声学/);
-      const boost = (await state()).next_run;
-      assert.ok(boost - now > 5 * hour && boost - now < 7 * hour);
-      now = boost;
+      assert.equal(boosted.next_run - now, 12 * hour);
+      now = boosted.next_run;
       results = [{ ...results[1], url: 'https://syndicated.example.org/reprint' }];
       assert.equal((await run()).added, 0);
-      assert.notEqual((await state()).last_novel, now);
-      now = (await state()).next_run;
-      assert.equal((await run()).searched, 0, 'daily budget includes repeat searches');
-      assert.equal((await state()).quota_used, 2);
+      const repeat = await state();
+      assert.equal(repeat.last_novel, boosted.last_novel);
+      assert.equal(repeat.quota_used, 2);
+      assert.equal(repeat.next_run - now, 12 * hour);
+      scopes.get('10:20').projects.push(2);
+      assert.equal((await run()).searched, 0, 'repeat searches exhausted the budget for a new target');
+      now = repeat.next_run;
+      assert.equal((await run()).searched, 2, 'both targets can run on the next budget day');
     } finally { db.release(); }
   }, new Map(), null, new Map(), null, scopes);
 });
@@ -207,6 +283,7 @@ test('unbound album hints survive a matching attachment, reviewed sources stay s
         fetchArticle: async () => ({ blocks: [{ type: 'paragraph', text: body }] }),
       });
       assert.equal((await run()).failed, 1);
+      assert.equal((await run()).searched, 0, 'a failed first search must wait for its retry');
       assert.doesNotMatch(JSON.stringify(logs), /do not log/);
       now += 8 * 24 * hour;
       provider.search = async () => [{ url, title, publishedAt: date }];
@@ -220,6 +297,7 @@ test('unbound album hints survive a matching attachment, reviewed sources stay s
       await db.query('UPDATE projects SET restricted_to_user_id=7 WHERE id=1');
       await api(root + '/assets', { reportKey: item.reportKey, state: 'linked' }, 409);
       await db.query('UPDATE projects SET restricted_to_user_id=NULL WHERE id=1');
+      now += 12 * hour;
       provider.search = async () => {
         await db.query('UPDATE projects SET restricted_to_user_id=7 WHERE id=1');
         return [{ url: url + '2', title, publishedAt: date }];

@@ -17,6 +17,16 @@ async function project(db, projectId, lock = false) {
   return rows[0];
 }
 
+async function hasBinding(db, projectId) {
+  const [rows] = await db.query('SELECT 1 FROM activity_albums WHERE project_id=? AND detached=0 LIMIT 1 FOR UPDATE', [projectId]);
+  return rows.length > 0;
+}
+
+async function byUrl(db, eventId, urlHash) {
+  const [rows] = await db.query('SELECT id,state FROM activity_assets WHERE event_id=? AND url_hash=? FOR UPDATE', [eventId, urlHash]);
+  return rows[0];
+}
+
 async function eventRows(db, ctx, { eventId, projectId, query, reports, recovery, lock } = {}) {
   const { workspace, scope } = ctx;
   const visible = projectListScope(workspace, 'p');
@@ -134,4 +144,4 @@ async function record(db, ctx, eventId, action, { projectId = null, sectionId = 
     VALUES (?,?,?,?,?,?)`, [eventId, ctx.workspace.userId, action, projectId, sectionId, assetId]);
 }
 
-module.exports = { project, eventRows, counts, reportsByEvent, assets, record, linkedArticles, articleSnapshots, albumThumbnails };
+module.exports = { project, hasBinding, byUrl, eventRows, counts, reportsByEvent, assets, record, linkedArticles, articleSnapshots, albumThumbnails };

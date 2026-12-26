@@ -1,6 +1,7 @@
 const { hash } = require('../wechat_monitor_content');
 const { chinaDay, albumClues } = require('../activity_candidates');
 const { assess } = require('../activity_web_policy');
+const { MIN_POLL_MS } = require('../activity_web_schedule');
 
 // Also used when presenting and accepting candidates. Re-evaluate the exact
 // scope, public album, current section and event on every read.
@@ -13,11 +14,18 @@ async function targets(db, scope, config, { now, limit, projectId, eventId, even
   if (eventId != null) { where.push('COALESCE(e.id,0)=?'); params.push(eventId); }
   if (eventIds) { where.push('b.event_id IN (?)'); params.push(eventIds); }
   if (now) {
-    // A burst of new photos may wake an old album once per six hours. A
-    // pending retry or a removal must not trigger extra paid requests.
+    // New photos may advance a slow poll, never a pending retry.
     where.push(`(COALESCE(w.next_run,0)<=? OR
-      (w.failures=0 AND f.id>w.last_photo AND w.last_success>0 AND w.last_success<=?))`);
-    params.push(now, now - 6 * 3600000, limit);
+      (w.failures=0 AND f.id>w.last_photo AND w.last_success>0))`);
+    // Apply the same floor to photo wakes and stored 2h/6h deadlines.
+    where.push('COALESCE(w.last_success,0)<=?');
+    // Saving a first article turns event 0 into a bound whole-album event.
+    // Do not pay for the same album again at the next scheduler tick.
+    where.push(`(b.section_id IS NOT NULL OR b.event_id IS NULL OR NOT EXISTS (
+      SELECT 1 FROM activity_web_polls base WHERE base.scope_key=? AND base.project_id=p.id
+        AND base.event_id=0 AND base.last_success>?))`);
+    const deadline = Math.max(0, now - MIN_POLL_MS);
+    params.push(now, deadline, scope, deadline, limit);
   }
   const [rows] = await db.query(`SELECT p.id AS projectId, UNIX_TIMESTAMP(p.created_at)*1000 AS createdAt,
       COALESCE(e.id,0) AS eventId, COALESCE(e.name,p.name) AS name, s.name AS sectionName,

@@ -43,6 +43,10 @@ function createRouter(dependencies = {}) {
   };
   router.get('/albums/:projectId', run((conn, ctx, p) => activities.forAlbum(conn, ctx, id(p.projectId))));
   router.get('/albums/:projectId/articles', run((conn, ctx, p) => activities.articles(conn, ctx, id(p.projectId))));
+  router.post('/albums/:projectId/articles', run((conn, ctx, p, body) =>
+    activities.linkArticle(conn, ctx, id(p.projectId), body), 201));
+  router.delete('/albums/:projectId/articles/:assetId', run((conn, ctx, p, body) =>
+    activities.unlinkArticle(conn, ctx, id(p.projectId), id(p.assetId), body)));
   const readingCopy = req => withTransaction(db, conn => activities.articles(conn, req.activity,
     id(req.params.projectId), false, id(req.params.assetId)));
   router.get('/albums/:projectId/articles/:assetId', async (req, res, next) => {

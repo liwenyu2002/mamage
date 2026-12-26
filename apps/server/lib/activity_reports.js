@@ -2,13 +2,24 @@
 // Only the server operator can supply the image list. A client submits a review key.
 const fs = require('node:fs');
 const path = require('node:path');
-const { assetValues } = require('./activity_values');
+const { assetValues, field } = require('./activity_values');
 const { hash } = require('./wechat_monitor_content');
 const { normalizeReportImages } = require('./activity_article_photos');
 const { validateBlocks } = require('./activity_article_content');
 
 const MAX_BYTES = 2 * 1024 * 1024;
 function normalizeReport(row) {
+  if (row.publisher != null) {
+    const report = assetValues({ ...row, channel: '公众号' });
+    const publisher = field(row.publisher, '公众号名称', 100);
+    if (!report.url.startsWith('https://mp.weixin.qq.com/s') || !report.publishedAt) throw Error('INVALID_WECHAT_REPORT');
+    // A verified WeChat snapshot carries its own ordered images. Do not mix in
+    // an operator-supplied URL list or fall back to another publisher's CDN.
+    const blocks = validateBlocks(row.blocks);
+    if (!blocks.some(b => b.text)) throw Error('INCOMPLETE_REPORT');
+    const illustrationUrls = [...new Set(blocks.filter(b => b.type === 'image').map(b => b.url))];
+    return { ...report, publisher, illustrationUrls, blocks };
+  }
   const illustrationUrls = normalizeReportImages(row.url, row.illustrationUrls);
   const report = assetValues({ ...row, channel: '其他' });
   if (!report.publishedAt || !illustrationUrls.length) throw Error('INCOMPLETE_REPORT');
@@ -27,7 +38,7 @@ function reportCatalog(config) {
     for (const row of rows) {
       const report = normalizeReport(row);
       if (reports.has(report.url)) throw Error('DUPLICATE_REPORT');
-      reports.set(report.url, { ...report, sourceLabel: '搜狐转载', reportKey: hash([scope, report]) });
+      reports.set(report.url, { ...report, sourceLabel: report.publisher || '搜狐转载', reportKey: hash([scope, report]) });
     }
     result.set(scope, reports);
   }

@@ -77,10 +77,31 @@ function fixture({ intel, readOnly, articles, canReview, noDate }) {
     album.intelHints = [intelReports[0], { ...intelReports[1], url: report.url }];
   }
   const assets = [];
+  const targets = [{ id: 21, name: '第一场', version: 'v1', albumCount: 1 },
+    { id: 24, name: '第二场', version: 'v2', albumCount: 2 }];
   let rejectNext = false;
   function respond(url, method, body) {
     const route = url.pathname.slice('/api/activity-assets'.length);
     calls.push({ method, path: route + url.search, body });
+    if (articles === 'edit' && route === '/albums/8/articles') {
+      if (method === 'GET') return { canReview: true, editableEvents: targets,
+        articles: [{ ...hint, eventId: 22, id: 13 }, ...assets.filter(a => a.state === 'linked')] };
+      if (method === 'POST') {
+        assert.equal(body.eventId, 24);
+        assert.equal(body.version, 'v2');
+        if (assets.length) {
+          if (body.previousState !== 'excluded') throw Error('该链接曾被移除');
+          assert.equal(body.url, assets[0].url);
+          assets[0].state = 'linked';
+        } else assets.push({ ...body, id: 12, state: 'linked' });
+        return { id: 12, state: 'linked' };
+      }
+    }
+    if (articles === 'edit' && method === 'DELETE' && route === '/albums/8/articles/12') {
+      assert.deepEqual(body, { eventId: 24, version: 'v2' });
+      assets[0].state = 'excluded';
+      return { id: 12, state: 'excluded' };
+    }
     if (method === 'GET') {
       // Include explicitly excluded rows to ensure they cannot trigger a match.
       if (route === '/albums/8/articles' && discovery) return { canReview,
@@ -238,6 +259,9 @@ async function setup(page, app, scenario) {
       try {
         return route.fulfill({ json: data.respond(url, req.method(), req.postDataJSON()) });
       } catch (error) {
+        if (error.message === '该链接曾被移除') return route.fulfill({
+          status: 409, json: { error: 'ARTICLE_EXCLUDED', message: error.message },
+        });
         if (error.message !== '此链接已收录') errors.push(error.message);
         return route.fulfill({ status: 409, json: { error: 'CONFLICT', message: error.message } });
       }
@@ -421,6 +445,57 @@ async function verifyReader(page, data, { width, dark }) {
   assert.equal(await viewer.count(), 0);
 }
 
+async function verifyArticleEdits(page, data, { width }) {
+  const list = page.getByRole('region', { name: '相关文章' });
+  if (width === 320) await button(list, '相关文章').tap();
+  const add = button(list, '添加相关文章');
+  await add.waitFor();
+  assert.equal(await list.getByRole('button', { name: /^移除/ }).count(), 0, 'read-only event');
+  const title = '手动关联的文章';
+  const address = 'https://mp.weixin.qq.com/s/editor';
+  const remove = button(list, '移除《' + title + '》的关联');
+  const edit = page.getByRole('dialog', { name: '添加相关文章' });
+  const confirm = page.getByRole('dialog', { name: '移除关联' });
+  async function fill() {
+    await add.click();
+    const url = edit.getByLabel('原文链接');
+    await url.fill('javascript:alert(1)');
+    await edit.getByLabel('报道标题').fill(title);
+    await edit.getByRole('alert').waitFor();
+    await url.fill(address + '?utm_medium=feed');
+    assert.ok(await button(edit, '添加并关联').isDisabled(), 'multiple events need an explicit selection');
+    await edit.getByRole('combobox').click();
+    await page.getByRole('option', { name: '第二场' }).click();
+    await edit.getByText(/2 本相册/).waitFor();
+    assert.ok(await edit.evaluate(el => el.scrollWidth <= el.clientWidth + 1));
+    await button(edit, '添加并关联').click();
+  }
+  await fill();
+  await remove.waitFor();
+  assert.equal(data.calls.find(item => item.method === 'POST').body.url, address);
+  assert.equal(await list.getByRole('button', { name: /^移除/ }).count(), 1);
+  await remove.click();
+  await confirm.getByText(/2 本相册/).waitFor();
+  await confirm.getByText(/公众号 · mp\.weixin\.qq\.com/).waitFor();
+  await button(confirm, '取消').click();
+  assert.equal(data.calls.filter(item => item.method === 'DELETE').length, 0);
+  await remove.click();
+  await button(confirm, '确认移除').click();
+  await button(list, '撤销').waitFor();
+  await remove.waitFor({ state: 'hidden' });
+  await button(list, '撤销').click();
+  await remove.click();
+  await button(confirm, '确认移除').click();
+  await remove.waitFor({ state: 'hidden' });
+  await fill();
+  await button(edit, '恢复关联').click();
+  await remove.waitFor();
+  assert.equal(await button(list, '撤销').count(), 0);
+  assert.ok(await list.evaluate(el => el.scrollWidth <= el.clientWidth + 1));
+  assert.deepEqual(data.calls.filter(item => item.method !== 'GET').map(item => item.method),
+    ['POST', 'DELETE', 'POST', 'DELETE', 'POST', 'POST']);
+}
+
 async function verifyDiscovery(page, data, { canReview, noDate }) {
   const toggle = button(page, '相关文章');
   const list = page.getByRole('region', { name: '相关文章' });
@@ -435,8 +510,13 @@ async function verifyDiscovery(page, data, { canReview, noDate }) {
   assert.deepEqual(data.calls.map(item => item.path), ['/albums/8/articles']);
   if (canReview !== true) {
     assert.equal(await find.count(), 0);
+    assert.equal(await button(list, '添加相关文章').count(), 0);
     return;
   }
+  await button(list, '添加相关文章').click();
+  await page.getByText('按相册名称创建场次，关联整本相册。').waitFor();
+  await page.keyboard.press('Escape');
+  await page.getByRole('dialog', { name: '添加相关文章' }).waitFor({ state: 'hidden' });
   await find.click();
   await dialog.getByText('本册还没有关联场次').waitFor();
   const preview = dialog.locator('details');
@@ -687,6 +767,8 @@ async function main() {
   const browser = await chromium.launch({ executablePath: process.env.CHROMIUM_PATH || undefined });
   try {
     for (const scenario of [
+      { width: 1280, allowed: true, unitId: 11, articles: 'edit' },
+      { width: 320, allowed: true, unitId: 11, articles: 'edit' },
       { width: 1280, allowed: true, unitId: 11, articles: 'reader', dark: false },
       { width: 320, allowed: true, unitId: 11, articles: 'reader', dark: true },
       { width: 1280, allowed: true, unitId: 11, visible: true, articles: true },
@@ -711,7 +793,8 @@ async function main() {
         isMobile: width === 320, hasTouch: width === 320, reducedMotion: width === 320 ? 'reduce' : 'no-preference' });
       try {
         const data = await setup(page, app, scenario);
-        if (scenario.articles === 'reader') await verifyReader(page, data, scenario);
+        if (scenario.articles === 'edit') await verifyArticleEdits(page, data, scenario);
+        else if (scenario.articles === 'reader') await verifyReader(page, data, scenario);
         else if (scenario.articles === 'empty') await verifyDiscovery(page, data, scenario);
         else if (scenario.articles) await verifyArticles(page, data, scenario);
         else if (scenario.intel) await verifyIntel(page, data, scenario.readOnly);

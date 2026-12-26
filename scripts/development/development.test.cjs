@@ -8,7 +8,7 @@ const { catalog, version, socket, serverRequire } = require('./paths.cjs');
 const { environment } = require('./database.cjs');
 const { localStorage } = require('./storage.cjs');
 const { localPlugin } = require('./web.cjs');
-const { cacheReport, indexFile, imageFile } = require('./reports.cjs');
+const { cacheReport, wechatReport, indexFile, imageFile } = require('./reports.cjs');
 
 function sandbox(t) {
   const base = fs.mkdtempSync(path.join(os.tmpdir(), 'mamage-dev-test-'));
@@ -39,6 +39,35 @@ test('editorial report cache is per snapshot, validates first and publishes only
   assert.equal(fs.readFileSync(index, 'utf8'), saved);
   assert.equal(fs.existsSync(indexFile(version('empty', base))), false);
   assert.equal(fs.existsSync(profile.snapshot), false);
+});
+
+test('verified WeChat reports keep only selected article images, in original order', async t => {
+  const profile = version('20261226100000000', sandbox(t));
+  const row = { url: 'https://mp.weixin.qq.com/s/test-report', title: '学院大会召开',
+    publisher: '学院研究生会', publishedAt: '2025-07-14', imageNumbers: [3, 2] };
+  const image = n => 'https://mmbiz.qpic.cn/mmbiz_jpg/report/' + n;
+  const fetch = async url => {
+    assert.equal(url, row.url);
+    return { html: `<h1 id="activity-name">学院大会召开</h1><a id="js_name">学院研究生会</a>
+      <span id="publish_time">2025年7月14日</span><div id="js_content">
+        <img data-src="${image(1)}"><p>七月十四日，学院大会在报告厅召开，学生代表参加会议。</p>
+        <img data-src="${image(2)}"><p>第一场会议</p><img data-src="${image(3)}"></div>` };
+  };
+  for (const change of [{ url: 'https://example.org/s/test' }, { publisher: '其他账号' },
+    { title: '标题不符' }, { publishedAt: '2025-07-15' }, { imageNumbers: [4] }]) {
+    await assert.rejects(wechatReport({ ...row, ...change }, fetch), err => err.code !== 'ERR_ASSERTION');
+  }
+  const report = await wechatReport(row, fetch);
+  const { configuredReports, normalizeReport } = serverRequire('./lib/activity_reports');
+  assert.throws(() => normalizeReport({ ...report, blocks: [...report.blocks,
+    { type: 'image', url: 'https://example.org/photo.jpg' }] }), /UNSUPPORTED_IMAGE/);
+  const calls = [];
+  await cacheReport(profile, report, async url => { calls.push(url); return Buffer.from('cached'); });
+  assert.deepEqual(calls, [image(2), image(3)]);
+  const item = configuredReports(indexFile(profile)).get('1:1').get(row.url);
+  assert.equal(item.sourceLabel, row.publisher);
+  assert.equal(item.channel, '公众号');
+  assert.deepEqual(item.illustrationUrls, calls);
 });
 
 test('sync requires explicit workspace and numeric IDs, with a paired album for the optional article', () => {

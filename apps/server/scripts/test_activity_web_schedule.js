@@ -19,10 +19,17 @@ function near(actual, expected) {
     'expected about ' + expected / HOUR + 'h, got ' + actual / HOUR + 'h');
 }
 
-test('polling slows with elapsed time since album creation, including tier boundaries', () => {
+test('successful polls stay exactly 12 hours apart through the first week', () => {
+  for (const age of [0, 2 * DAY, 2 * DAY + 1, WEEK]) {
+    for (const seed of ['', 'album-1', 'album-2']) {
+      assert.equal(delay(age, { seed }), 12 * HOUR);
+    }
+  }
+});
+
+test('polling slows after the first week, including tier boundaries', () => {
   for (const [age, interval] of [
-    [0, 2 * HOUR], [2 * DAY, 2 * HOUR], [2 * DAY + 1, 6 * HOUR], [7 * DAY, 6 * HOUR],
-    [7 * DAY + 1, DAY], [30 * DAY, DAY], [30 * DAY + 1, 3 * DAY], [90 * DAY, 3 * DAY],
+    [WEEK + 1, DAY], [30 * DAY, DAY], [30 * DAY + 1, 3 * DAY], [90 * DAY, 3 * DAY],
     [90 * DAY + 1, WEEK], [365 * DAY, WEEK],
   ]) near(delay(age), interval);
 });
@@ -30,30 +37,34 @@ test('polling slows with elapsed time since album creation, including tier bound
 test('one new report revives an old album temporarily without slowing a new album', () => {
   const age = 120 * DAY, lastNovelAt = createdAt + age;
   near(delay(age), WEEK);
-  for (const [days, interval] of [[0, 6 * HOUR], [2, 6 * HOUR], [3, DAY], [8, 3 * DAY], [31, WEEK]]) {
-    near(delay(age + days * DAY, { lastNovelAt }), interval);
+  assert.equal(delay(age, { lastNovelAt }), 12 * HOUR);
+  assert.equal(delay(age + 2 * DAY, { lastNovelAt }), 12 * HOUR);
+  for (const [elapsed, interval] of [
+    [2 * DAY + 1, DAY], [WEEK, DAY], [WEEK + 1, 3 * DAY], [30 * DAY, 3 * DAY], [30 * DAY + 1, WEEK],
+  ]) {
+    near(delay(age + elapsed, { lastNovelAt }), interval);
   }
-  near(delay(DAY, { lastNovelAt: createdAt + DAY }), 2 * HOUR);
+  assert.equal(delay(WEEK, { lastNovelAt: createdAt + DAY }), 12 * HOUR);
   near(delay(age, { lastNovelAt: lastNovelAt + DAY }), WEEK);
 });
 
 test('failures double the current interval from the first failure and never accelerate old albums', () => {
   for (let failures = 1; failures <= 7; failures++) {
-    near(delay(DAY, { failures }), Math.min(WEEK, 2 * HOUR * 2 ** failures));
+    near(delay(DAY, { failures }), Math.min(WEEK, 12 * HOUR * 2 ** failures));
   }
   near(delay(120 * DAY, { failures: 1 }), WEEK);
-  near(delay(120 * DAY, { lastNovelAt: createdAt + 119 * DAY, failures: 2 }), DAY);
-  near(delay(DAY, { failures: 0 }), 2 * HOUR);
+  near(delay(120 * DAY, { lastNovelAt: createdAt + 119 * DAY, failures: 2 }), 2 * DAY);
+  assert.equal(delay(DAY, { failures: 0 }), 12 * HOUR);
 });
 
-test('stable seeds spread both ordinary polls and capped retries', () => {
-  for (const failures of [0, 100000]) {
+test('stable seeds spread slower polls and retries, including capped retries', () => {
+  for (const [age, failures, expected] of [[8 * DAY, 0, DAY], [DAY, 1, DAY], [DAY, 100000, WEEK]]) {
     const times = new Set();
     for (let i = 0; i < 32; i++) {
       const options = { failures, seed: 'album-' + i };
-      const interval = delay(DAY, options);
-      near(interval, failures ? WEEK : 2 * HOUR);
-      assert.equal(delay(DAY, options), interval);
+      const interval = delay(age, options);
+      near(interval, expected);
+      assert.equal(delay(age, options), interval);
       times.add(interval);
     }
     assert.ok(times.size > 20);

@@ -153,6 +153,70 @@ if (require.main === module) test('activity assets: migration, review, recovery,
   assert.ok(n >= 9);
 }));
 
+if (require.main === module) test('album article edits are atomic, scoped to the selected event and reversible', {
+  skip: !socketPath && 'Set MAMAGE_ACTIVITY_TEST_SOCKET to an isolated local test socket',
+}, () => sandbox(async (db, base) => {
+  async function api(path, method = 'GET', body, status = 200, headers = {}) {
+    const res = await fetch(base + '/api/activity-assets' + path, { method,
+      headers: { 'content-type': 'application/json', ...headers }, body: JSON.stringify(body) });
+    const data = await res.json();
+    assert.equal(res.status, status, [path, data.error, data.message].join(' '));
+    return data;
+  }
+  const rail = '/albums/1/articles';
+  const viewer = { 'x-test-role': 'contributor', 'x-test-user': '8' };
+  const input = { title: '补录测试稿', url: 'https://example.org/news?utm_medium=feed', channel: '其他' };
+  const target = event => ({ eventId: event.id, version: event.version });
+  await api(rail, 'POST', input, 403, viewer);
+  await api(rail, 'POST', { ...input, title: ' ' }, 400);
+  await api(rail, 'POST', { ...input, url: 'https://test.invalid/?token=test' }, 400);
+  assert.equal((await api('/albums/1')).events.length, 0, 'a failed first addition must not create an empty event');
+  const saved = await api(rail, 'POST', { ...input, state: 'excluded', articleId: 2, blocks: [{ text: '伪造' }] }, 201);
+  assert.equal(saved.state, 'linked');
+  const article = rail + '/' + saved.id;
+  const list = await api(rail);
+  assert.equal(list.canReview, true);
+  assert.equal(list.articles[0].url, 'https://example.org/news');
+  const event = list.editableEvents[0];
+  assert.equal(event.name, '零一大讲堂');
+  assert.equal(event.id, list.articles[0].eventId);
+  assert.equal(event.albumCount, 1);
+  const root = '/events/' + event.id;
+  const scope = target(event);
+  assert.equal((await api(rail, 'GET', undefined, 200, viewer)).editableEvents, undefined);
+  assert.deepEqual((await api(article)).blocks, []);
+  await api(rail, 'POST', input, 409);
+  await api(rail, 'POST', { ...scope, ...input, url: list.articles[0].url }, 409);
+  await api(article, 'DELETE', scope, 403, viewer);
+  await api(article, 'DELETE', scope, 404, { 'x-test-unit': '30' });
+  await api('/albums/2/articles/' + saved.id, 'DELETE', scope, 404);
+  await api('/albums/2/articles', 'POST', { ...scope, ...input }, 404);
+  await api('/albums/2/events', 'POST', { eventId: event.id }, 201);
+  await api(article, 'DELETE', scope, 409); // A second album was attached after the editor saw the confirmation.
+  const shared = (await api(rail)).editableEvents[0];
+  assert.equal(shared.albumCount, 2);
+  const other = await api('/albums/1/events', 'POST', { name: '第二场', sectionId: 12 }, 201);
+  const second = target((await api(rail)).editableEvents.find(e => e.id === other.id));
+  await api(article, 'DELETE', second, 404);
+  await api(rail, 'POST', { ...input, ...second }, 201);
+  const removed = await api(article, 'DELETE', target(shared));
+  assert.equal(removed.state, 'excluded');
+  await api(article, 'DELETE', target(shared), 409);
+  await api(article, 'GET', undefined, 404);
+  assert.equal((await api('/albums/2/articles')).articles.length, 0);
+  assert.equal((await api(root + '/material')).text, '');
+  assert.deepEqual((await api('/search?q=补录测试稿')).events.map(e => e.id), [other.id]);
+  const readd = { ...input, ...target(shared), title: '不能覆盖原文' };
+  assert.equal((await api(rail, 'POST', readd, 409)).error, 'ARTICLE_EXCLUDED');
+  await api(rail, 'POST', { ...readd, previousState: 'pending' }, 409);
+  assert.equal((await api(rail, 'POST', { ...readd, previousState: 'excluded' }, 201)).id, saved.id);
+  assert.match((await api(root + '/material')).text, /补录测试稿/);
+  const draft = { ...input, url: 'https://example.org/draft' };
+  const pending = await api(root + '/assets', 'POST', draft, 201);
+  assert.equal((await api(rail, 'POST', { ...draft, ...target(shared) }, 409)).error, 'ARTICLE_PENDING');
+  assert.equal((await api(rail, 'POST', { ...draft, ...target(shared), previousState: 'pending' }, 201)).id, pending.id);
+}));
+
 if (require.main === module) test('whole-album report from a scoped catalog stays private until reviewed', {
   skip: !socketPath && 'Set MAMAGE_ACTIVITY_TEST_SOCKET to an isolated local test socket',
 }, async () => {
@@ -163,7 +227,8 @@ if (require.main === module) test('whole-album report from a scoped catalog stay
   const report = { title, url, publishedAt: '2025-07-15', illustrationUrls: [image],
     blocks: [{ type: 'paragraph', text: '独有正文检索词' }, { type: 'image', url: image }, { type: 'caption', text: '图注' }] };
   const catalog = reportCatalog({ '10:20': [report], '10:30': [report] });
-  const key = catalog.get('10:20').get(url).reportKey;
+  const entry = catalog.get('10:20').get(url);
+  const key = entry.reportKey;
   const otherKey = catalog.get('10:30').get(url).reportKey;
   assert.notEqual(key, otherKey);
   assert.throws(() => reportCatalog({ '10:20': [report, report] }));
@@ -231,7 +296,12 @@ if (require.main === module) test('whole-album report from a scoped catalog stay
       await api(endpoint, undefined, 404, { 'x-test-unit': '30' });
       await api(endpoint.replace('/albums/1/', '/albums/2/'), undefined, 404);
     }
-    await db.query("UPDATE activity_assets SET state='excluded' WHERE id=?", [linked.id]);
+    const [target] = (await api(album + '/articles')).editableEvents;
+    const remove = await fetch(base + '/api/activity-assets' + reader, { method: 'DELETE',
+      headers: { 'content-type': 'application/json' }, body: JSON.stringify({ eventId: target.id, version: target.version }) });
+    assert.equal(remove.status, 200);
+    catalog.get('10:20').set(url, entry);
+    assert.deepEqual((await api(root + '/candidates')).candidates, []);
     await api(reader, undefined, 404);
     await api(bytes, undefined, 404);
     assert.deepEqual(await api('/search?q=独有正文检索词'), { events: [] });

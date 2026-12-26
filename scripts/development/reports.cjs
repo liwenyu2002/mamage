@@ -9,6 +9,30 @@ const directory = profile => path.join(profile.overlay, 'reports');
 const indexFile = profile => path.join(directory(profile), 'index.json');
 const imageFile = (profile, url) => path.join(directory(profile), hash(url));
 
+async function wechatReport(row, fetchPage = serverRequire('./lib/wechat_article_source').fetchWechatArticleHtml) {
+  const { normalizeUrl } = serverRequire('./lib/activity_values');
+  const { parseArticle } = serverRequire('./lib/wechat_monitor_content');
+  const { wechatContent } = serverRequire('./lib/activity_article_content');
+  const { chinaDay } = serverRequire('./lib/activity_candidates');
+  const url = normalizeUrl(row.url);
+  if (!url.startsWith('https://mp.weixin.qq.com/s')) throw Error('INVALID_WECHAT_REPORT');
+  const { html } = await fetchPage(url);
+  const article = parseArticle(html, url, { expected_names: [row.publisher], since_date: '1970-01-01' });
+  if (article.title !== row.title || chinaDay(article.publishedAt) !== row.publishedAt) throw Error('REPORT_METADATA_CHANGED');
+  const $ = serverRequire('cheerio').load(html);
+  // Overlapping layout ornaments become full-size pictures in a linear reader.
+  // An editor can explicitly keep only the numbered photos from the original.
+  if (row.imageNumbers != null) {
+    const images = $('#js_content img');
+    if (!Array.isArray(row.imageNumbers) || !row.imageNumbers.length ||
+        row.imageNumbers.some(n => !Number.isInteger(n) || n < 1 || n > images.length)) throw Error('INVALID_IMAGE_NUMBERS');
+    images.filter(i => !row.imageNumbers.includes(i + 1)).remove();
+  }
+  const content = wechatContent(row, $.html());
+  if (!content || content.partial) throw Error('INCOMPLETE_REPORT');
+  return { ...row, blocks: content.blocks };
+}
+
 async function cacheReport(profile, row, download) {
   const { normalizeReport, reportCatalog, MAX_BYTES } = serverRequire('./lib/activity_reports');
   const report = normalizeReport(row);
@@ -41,13 +65,15 @@ async function main() {
   if (process.argv.length !== 3) throw Error('npm run dev:report -- <report.json>');
   const profile = selected();
   if (profile.id === 'empty') throw Error('请先选择开发快照');
-  const row = JSON.parse(fs.readFileSync(process.argv[2], 'utf8'));
-  const { downloadReportImage } = serverRequire('./lib/activity_article_photos');
-  if (!row.blocks) {
+  let row = JSON.parse(fs.readFileSync(process.argv[2], 'utf8'));
+  const { downloadIllustration } = serverRequire('./lib/activity_article_photos');
+  if (row.publisher != null) {
+    row = await wechatReport(row);
+  } else if (!row.blocks) {
     const { fetchReportBlocks } = serverRequire('./lib/activity_article_content');
     row.blocks = await fetchReportBlocks(row);
   }
-  const count = await cacheReport(profile, row, downloadReportImage);
+  const count = await cacheReport(profile, row, downloadIllustration);
   console.log('已缓存报道正文和配图', count, '张。重启开发服务后可在相册中核对推荐。');
 }
 
@@ -55,4 +81,4 @@ if (require.main === module) main().catch(error => {
   console.error('导入失败', error instanceof SyntaxError ? '请核对 JSON 格式' : error.message);
   process.exitCode = 1;
 });
-module.exports = { cacheReport, indexFile, imageFile };
+module.exports = { cacheReport, wechatReport, indexFile, imageFile };

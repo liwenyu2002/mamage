@@ -54,7 +54,7 @@ npm run dev -- --snapshot=empty
 
 ### 核对公开转载的配图
 
-在仓库外准备单篇报道的 JSON 文件，填入人工核实过的标题、发布日期和链接。`illustrationUrls` 按原文顺序填写公开配图的 HTTPS 地址，最多 60 张。以下地址仅示意格式。
+在仓库外准备单篇报道的 JSON 文件，填入人工核实过的标题、发布日期和链接。搜狐转载用 `illustrationUrls` 按原文顺序填写公开配图的 HTTPS 地址，最多 60 张。以下地址仅示意格式。
 
 ```json
 {
@@ -65,6 +65,8 @@ npm run dev -- --snapshot=empty
   "illustrationUrls": ["https://q2.itc.cn/q_70/images03/20260715/0123456789abcdef0123456789abcdef.jpeg"]
 }
 ```
+
+公众号文章改用原文链接，增加 `publisher` 填写公众号全名，去掉 `illustrationUrls`。命令会核对标题、账号名和北京时间的发布日期。默认保留正文图文顺序。需要去掉模板装饰图时，可选填 `"imageNumbers": [2, 3, 5]`，按原网页 `#js_content img` 从 1 开始编号选取配图。正文与配图只在本机缓存，不会回写情报引擎。
 
 ```bash
 npm run dev:report -- "$HOME/Downloads/report.json"

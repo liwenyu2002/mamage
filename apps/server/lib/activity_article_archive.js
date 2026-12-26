@@ -55,7 +55,7 @@ async function loadArchives(db, ctx, articles) {
     if (snapshot) {
       article.revisionId = snapshot.id;
       article.blocks = snapshot.blocks;
-    } else if (report) {
+    } else if (report && !report.publisher) {
       article.illustrationUrls = report.illustrationUrls;
       article.reportKey = report.reportKey;
     }
