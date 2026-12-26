@@ -1,4 +1,5 @@
 import { workspaceHeaders } from './utils/workspaceHeaders.mjs';
+import { getPhotoId } from './utils/photoMedia';
 import { hasDragType, STATION_PHOTO_DRAG_TYPE } from './utils/photoDrag';
 import { extractFaceNames, toNameList } from './utils/photoPeople';
 import React from 'react';
@@ -134,7 +135,7 @@ function AiNewsWriter(props) {
     draftStorageKey={storageKey} legacyStorageKey={standalone ? legacyKey : null} />;
 }
 
-const NewsWriter = ({ initialChannelKey = null, currentUser, workspaceId, headerActions, onOpenComposer, onArticleChange, restoredArticle, initialDraft, onBusyChange, draftStorageKey: DRAFT_STORAGE_KEY, legacyStorageKey, onDraftSaved, snapshotHandle }) => {
+const NewsWriter = ({ activityIntent, initialChannelKey = null, currentUser, workspaceId, headerActions, onOpenComposer, onArticleChange, restoredArticle, initialDraft, onBusyChange, draftStorageKey: DRAFT_STORAGE_KEY, legacyStorageKey, onDraftSaved, snapshotHandle }) => {
   const scopeHeaders = React.useMemo(() => workspaceHeaders(workspaceId), [workspaceId]);
   const preferredChannelKey = CHANNELS.some((item) => item.key === initialChannelKey) ? initialChannelKey : null;
   const preferredChannel = CHANNELS.find((item) => item.key === preferredChannelKey) || null;
@@ -166,7 +167,7 @@ const NewsWriter = ({ initialChannelKey = null, currentUser, workspaceId, header
   const [selectedPhotos, setSelectedPhotos] = React.useState([]);
   const [sourceAlbumDefaults, setSourceAlbumDefaults] = React.useState({});
   const [photoPickerOpen, setPhotoPickerOpen] = React.useState(false);
-  const [activityLookupOpen, setActivityLookupOpen] = React.useState(false);
+  const [activityLookup, setActivityLookup] = React.useState(() => activityIntent ? { intent: activityIntent } : null);
   const [photoDragOver, setPhotoDragOver] = React.useState(false);
   React.useEffect(() => {
     if (!photoDragOver) return undefined;
@@ -1198,6 +1199,14 @@ const NewsWriter = ({ initialChannelKey = null, currentUser, workspaceId, header
   const appendActivity = suffix => {
     setFormValues(previous => ({ ...previous, sourceMaterial: (previous.sourceMaterial || '') + suffix }));
     setInputError('');
+    setSourceOpen(true);
+    requestAnimationFrame(() => {
+      const field = document.getElementById('news-source-material');
+      if (!field) return;
+      field.focus();
+      field.setSelectionRange(field.value.length, field.value.length);
+      field.scrollTop = field.scrollHeight;
+    });
     Toast.success('已追加到写作材料');
   };
   const shortSupplement = isWechat && formValues.writingMode !== 'rewrite';
@@ -1240,9 +1249,12 @@ const NewsWriter = ({ initialChannelKey = null, currentUser, workspaceId, header
       <Content>
         <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
           {photoPickerOpen ? <NewsPhotoPicker workspaceId={workspaceId} photos={selectedPhotos} onConfirm={acceptPhotos} onClose={() => setPhotoPickerOpen(false)} /> : null}
-          {canUseActivities && activityLookupOpen && !isGenerating &&
-            <ActivityLookup materialLength={materialLength} materialLimit={MATERIAL_LIMIT}
-              onAppend={appendActivity} onClose={() => setActivityLookupOpen(false)} />}
+          {canUseActivities && draftReady && activityLookup && !isGenerating &&
+            <ActivityLookup intent={activityLookup.intent}
+              photoIds={[...new Set(selectedPhotos.filter(photo => photo && !photo.uploadPlaceholder && getMediaKind(photo) === 'image')
+                .map(getPhotoId).filter(Boolean))].slice(0, NEWS_PHOTO_LIMIT)}
+              materialLength={materialLength} materialLimit={MATERIAL_LIMIT}
+              onAppend={appendActivity} onClose={() => setActivityLookup(null)} />}
           <div className="news-workspace" data-source-open={!hasManuscript || sourceOpen}>
             <div className="news-source-pane" data-photo-drag-over={photoDragOver || undefined}
               onDragOver={handleStationDragOver}
@@ -1269,7 +1281,7 @@ const NewsWriter = ({ initialChannelKey = null, currentUser, workspaceId, header
                     {formValues.writingMode === 'rewrite' ? '稿件原文' : isWechat ? <>详细信息补充 <span className="news-material-optional">可选</span></> : '现场情况'}
                   </label>
                   {canUseActivities && <Button size="small" icon={<Newspaper />} aria-haspopup="dialog"
-                    disabled={isGenerating || !draftReady} onClick={() => setActivityLookupOpen(true)}>取用活动资料</Button>}
+                    disabled={isGenerating || !draftReady} onClick={() => setActivityLookup({})}>取用活动资料</Button>}
                 </div>
                 <TextArea id="news-source-material" className={`news-material-input${shortSupplement ? ' news-material-input--supplement' : ''}`}
                 aria-label={isWechat ? '详细信息补充' : '写作材料'} value={formValues.sourceMaterial || ''}

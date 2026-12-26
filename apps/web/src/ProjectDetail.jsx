@@ -453,6 +453,7 @@ function ProjectDetailInner({
   onProjectHeaderChange,
   onFocusHeaderSearch,
   onShareAlbum,
+  onWriteReport,
   shareUnitId,
   albumCopyReceipt,
   stationSelectionRef
@@ -3984,6 +3985,7 @@ function ProjectDetailInner({
         <AlbumArticles key={`${activityProjectId}:${shareUnitId}:${currentUser.id}:${compactArticles}`}
           compact={compactArticles} previewing={viewerVisible} reviewing={Boolean(activityAssetsFrom)} toggleRef={articlesToggleRef}
           onReview={() => setActivityAssetsFrom('articles')}
+          onWrite={onWriteReport}
           projectId={activityProjectId} photos={photoMetas} onPreview={(index, indexes) => {
             openViewerAt(index);
             setViewerSeq({ label: '文章配图', indexes });

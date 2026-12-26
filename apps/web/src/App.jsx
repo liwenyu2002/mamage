@@ -30,6 +30,7 @@ import { canAll, clearPermissions } from './permissions/permissionStore';
 import { LiquidGlassDefs } from './liquidGlass';
 import HeaderSearch from './HeaderSearch';
 import ActivityLookup from './ActivityLookup';
+import RelatedReports from './RelatedReports';
 import { GlassTabs } from './components/liquid-glass/glass-tabs';
 import { GlassLayer, followGlass } from './components/liquid-glass/glass-layer';
 import { GlassButton } from './components/liquid-glass/glass-button';
@@ -38,7 +39,7 @@ import { GlassAccountMenu, HeaderDisplaySettings, HeaderNavigationMenu, useViewe
 import UiZoomControl, { useUiZoom, applyDocumentZoom } from './UiZoomControl';
 import { IconChevronLeft, IconChevronRight, IconPlus } from './ui/icons';
 import useNavigation, { useNavigationScroll } from './useNavigation';
-import { navigate, goBack, navigatePhotoSearch, openMediaRoute, closeMediaRoute } from './utils/navigation';
+import { getNavigation, navigate, goBack, navigatePhotoSearch, openMediaRoute, closeMediaRoute } from './utils/navigation';
 import AppLoadingState from './ui/AppLoadingState';
 import AlbumHeaderInfo from './ui/AlbumHeaderInfo';
 import { albumHeaderLocationKey, storeHeaderLocation } from './ui/albumHeaderLocation';
@@ -161,6 +162,7 @@ function AppSession() {
   const [error, setError] = React.useState(null);
   const [keyword, setKeyword] = React.useState('');
   const [reportLookup, setReportLookup] = React.useState(null);
+  const [writingFrom, setWritingFrom] = React.useState(null);
   const [searchSuggestion] = React.useState(() => {
     let previous;
     try {previous = window.sessionStorage.getItem(SEARCH_SUGGESTION_KEY);} catch {/* Storage is optional. */}
@@ -672,6 +674,19 @@ function AppSession() {
   );
   const openReportLookup = canUseMediaStudio && listRoute && previewScope && !personalView && !workspaceSwitching
     ? query => setReportLookup({ query, scope: previewScope }) : null;
+
+  // Keep the handoff within this visit and workspace. No article text or
+  // source links in browser history, and no edits until the writer confirms.
+  const openWriting = canUseMediaStudio && previewScope && !personalView && !workspaceSwitching
+    ? ({ eventId, id, title }) => {
+      if (!eventId || !id || !navigate('/function/news')) return;
+      setWritingFrom({ key: getNavigation().getSnapshot().entry.key, scope: previewScope,
+        intent: { eventId, assetId: id, name: title } });
+    } : undefined;
+  const writingHere = writingFrom && writingFrom.key === route.entry.key && writingFrom.scope === previewScope;
+  React.useEffect(() => {
+    if (writingFrom && !writingHere) setWritingFrom(null);
+  }, [writingFrom, writingHere]);
 
   // 无 ai.generate 权限的人直接访问编辑台 URL（如 /wechat）时，弹回项目列表
   React.useEffect(() => {
@@ -1190,6 +1205,7 @@ function AppSession() {
               onProjectHeaderChange={setActiveProjectHeader}
               onFocusHeaderSearch={isMobileHeader ? focusHeaderSearch : undefined}
               onShareAlbum={!isDemoPath && canShareWorkspace ? openAlbumShare : null}
+              onWriteReport={openWriting}
               shareUnitId={workspaceInfo?.activeUnitId}
               albumCopyReceipt={albumCopyReceipt} />
             }
@@ -1207,6 +1223,9 @@ function AppSession() {
               </div>
             </header>
 
+            {openReportLookup && !photoSearch.unconfirmed && <RelatedReports
+              key={JSON.stringify([previewScope, globalQuery])} query={globalQuery.trim()} onWrite={openWriting}
+              onOpenAlbum={(projectId, activitySectionId) => handleSelectProject(projectId, null, { activitySectionId })} />}
             {!photoSearchLoading && <SearchCriteria search={photoSearchMeta} />}
             <SearchFeedback search={photoSearchMeta} loading={photoSearchLoading}
               phase={photoSearchPhase} found={photoSearchResults.length} displayedTotal={photoSearchResults.length}
@@ -1298,6 +1317,7 @@ function AppSession() {
               <LazyPanel title={`正在加载${activeMediaPlatform.label}编辑台`}>
                       <AiNewsWriter key={`${currentUser?.id}:${pageWorkspaceId || 'legacy'}`}
                 currentUser={currentUser} workspaceId={pageWorkspaceId}
+                activityIntent={writingHere && activeMediaPlatform.key === 'press_release' ? writingFrom.intent : undefined}
                 initialChannelKey={activeMediaPlatform.key} />
                     </LazyPanel>
               }

@@ -89,8 +89,11 @@ if (require.main === module) test('activity assets: migration, review, recovery,
   const member = { 'x-test-role': 'contributor', 'x-test-user': '8' };
   const other = { 'x-test-unit': '30' };
   const addEvent = '/albums/1/events';
+  const searchPreview = q => '/search?preview=1&q=' + encodeURIComponent(q);
   const event = { name: '零一大讲堂第16期', sectionId: 11, date: '2025-09-23' };
   await api('/events', 'GET', undefined, 403, { 'x-test-denied': '1' });
+  await api(searchPreview('财务'), 'GET', undefined, 403, { 'x-test-denied': '1' });
+  await api('/events?photoIds=34,abc', 'GET', undefined, 400);
   for (const album of [3, 4, 5]) await api('/albums/' + album, 'GET', undefined, 404);
   await api(addEvent, 'POST', event, 403, member);
   await api(addEvent, 'POST', { ...event, date: '2025-02-29' }, 400);
@@ -114,6 +117,8 @@ if (require.main === module) test('activity assets: migration, review, recovery,
   const confirm = { previousState: 'pending', state: 'linked' };
   await api(path, 'PATCH', confirm, 409);
   await api(path, 'PATCH', { previousState: 'excluded', state: 'pending' });
+  assert.deepEqual((await api(searchPreview('雷江'))).events, []);
+  await api(root + '/material?assetId=' + excluded.id, 'GET', undefined, 404);
   await api(path, 'PATCH', confirm, 403, member);
   await api(path, 'PATCH', confirm);
   const text = (await api(root + '/material')).text;
@@ -121,6 +126,17 @@ if (require.main === module) test('activity assets: migration, review, recovery,
   assert.doesNotMatch(text, /伪造/);
   assert.equal((await api('/events/' + second.id + '/material')).text, '');
   assert.equal((await api('/search?q=雷江')).events.length, 1);
+  const [hit] = (await api(searchPreview('第16期 雷江'))).events;
+  assert.equal(hit.id, id);
+  assert.equal(hit.albums[0].sectionId, 11);
+  assert.equal(hit.reports[0].id, excluded.id);
+  assert.match(hit.reports[0].excerpt, /雷江/);
+  assert.ok(hit.reports[0].excerpt.length <= 120);
+  assert.deepEqual((await api(searchPreview('雷江'), 'GET', undefined, 200, other)).events, []);
+  const one = await api(root + '/material?assetId=' + excluded.id);
+  assert.ok(one.hasOriginal);
+  assert.match(one.text, /雷江/);
+  assert.equal((await api(root + '/material?sources=1')).sources.length, 1);
   assert.deepEqual((await api('/search?q=雷江', 'GET', undefined, 200, other)).events, []);
   const manual = { url: 'https://example.org/report?utm_source=abc', title: '活动前瞻', channel: '官网新闻', state: 'linked' };
   await api(root + '/assets', 'POST', { ...manual, url: 'javascript:alert(1)' }, 400);
@@ -141,6 +157,8 @@ if (require.main === module) test('activity assets: migration, review, recovery,
   }
   await api('/albums/2/events', 'POST', { eventId: id }, 201);
   const result = await api('/search?q=' + encodeURIComponent(manual.url));
+  assert.deepEqual((await api(searchPreview('雷江 活动前瞻'))).events, [], '不能拼接同场不同报道的证据');
+  assert.equal((await api(searchPreview(manual.url))).events[0].reports[0].id, added.id);
   assert.equal(result.events[0].albums.length, 2);
   assert.equal(result.events[0].reports.length, 1);
   await db.query('UPDATE wechat_monitor_articles SET current_revision_id=NULL WHERE id=1');
@@ -152,6 +170,8 @@ if (require.main === module) test('activity assets: migration, review, recovery,
   await db.query('UPDATE projects SET restricted_to_user_id=8 WHERE id=2');
   await api(root, 'GET', undefined, 404);
   assert.deepEqual((await api('/search?q=雷江')).events, []);
+  assert.deepEqual((await api(searchPreview('雷江'))).events, []);
+  await api(root + '/material?assetId=' + excluded.id, 'GET', undefined, 404);
   await db.query('UPDATE projects SET restricted_to_user_id=NULL WHERE id=2');
   await api('/albums/2/events/' + id, 'DELETE');
   await api(addEvent + '/' + id, 'DELETE');

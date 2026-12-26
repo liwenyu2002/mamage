@@ -142,7 +142,7 @@ function ArticleList({ list, photos, indexes, onPreview, onReview, onRead, onEdi
   </>;
 }
 
-export default function AlbumArticles({ projectId, compact, photos, onPreview, previewing, reviewing, toggleRef, onReview }) {
+export default function AlbumArticles({ projectId, compact, photos, onPreview, previewing, reviewing, toggleRef, onReview, onWrite }) {
   const id = React.useId();
   const [manualOpen, setOpen] = React.useState(null);
   const [reading, setReading] = React.useState(null);
@@ -239,6 +239,6 @@ export default function AlbumArticles({ projectId, compact, photos, onPreview, p
     {editing && <AlbumArticleEdit {...editing} projectId={projectId} onSaved={saved}
       onClose={stale => { setEditing(null); if (stale) refresh(); }} />}
     {reading && <AlbumArticleReader key={reading.id} projectId={projectId} article={reading}
-      matchImage={matchImage} previewing={previewing} onClose={() => setReading(null)} />}
+      matchImage={matchImage} previewing={previewing} onWrite={onWrite} onClose={() => setReading(null)} />}
   </>;
 }

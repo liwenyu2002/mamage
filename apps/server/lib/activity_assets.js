@@ -59,7 +59,7 @@ async function list(db, ctx, options) {
   if (options.eventId) return events;
   const ids = events.map(e => e.id);
   const counts = await dao.counts(db, ctx.scope, ids);
-  const reports = options.reports && await dao.reportsByEvent(db, ctx.scope, ids, options.query);
+  const reports = options.reports && await dao.reportsByEvent(db, ctx.scope, ids, options.query, options.preview);
   return events.map(event => ({ ...event, linkedCount: counts.get(event.id) || 0,
     ...(reports && { reports: reports.get(event.id) || [] }) }));
 }
@@ -143,7 +143,7 @@ async function articles(db, ctx, projectId, withPhotos = false, assetId = null, 
       ...(editableEvents.length && { editableEvents }),
       articles: rows.map(({ id, title, channel, url, publishedAt, eventId, webId }) => withSource(ctx,
         { id, title, channel, url, publishedAt, ...(webId && { sourceLabel: '全网报道' }),
-          ...(editableEvents.length && { eventId: Number(eventId) }),
+          eventId: Number(eventId),
           sectionName: bindings.get(Number(eventId)).sectionName })),
     };
   }
@@ -208,10 +208,11 @@ async function detach(db, ctx, projectId, eventId) {
   return { id: eventId };
 }
 
-async function search(db, ctx, value, reports, attachMode = false) {
+async function search(db, ctx, value, { reports = false, attachMode = false, preview = false } = {}) {
   let query = field(value, '搜索词', reports ? 8192 : 200, !reports);
   if (reports && /^https?:\/\//i.test(query)) query = normalizeUrl(query);
-  const events = await list(db, ctx, { query, reports, recovery: attachMode });
+  const events = await list(db, ctx, { query, reports, recovery: attachMode, preview });
+  if (preview) return { events: events.filter(event => event.reports.length) };
   return { events: attachMode ? events.filter(e => e.canEdit) : events };
 }
 

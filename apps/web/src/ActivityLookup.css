@@ -62,3 +62,20 @@
   .activity-lookup-search .mamage-button,
   .activity-lookup-event .mamage-button { min-height: 44px; }
 }
+
+.activity-lookup-photo-filter {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  color: var(--glass-control-muted);
+  font-size: 13px;
+}
+.activity-lookup .activity-lookup-source {
+  width: 100%;
+  min-width: 0;
+  margin-top: 12px;
+  text-overflow: ellipsis;
+}
+.activity-lookup-origin { margin-top: 12px; }

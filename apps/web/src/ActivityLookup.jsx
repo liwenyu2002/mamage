@@ -1,8 +1,9 @@
 import React from 'react';
 import { ArrowUpRight, ChevronRight, Images } from 'lucide-react';
-import { Button, Input, Modal, SegmentedControl } from './ui';
+import { Button, Input, Modal, SegmentedControl, Select } from './ui';
 import useFocusAfterRender from './ui/useFocusAfterRender';
 import { activityRequest } from './activityAssetsApi.js';
+import { parseRecordId } from './utils/recordId';
 import './ActivityLookup.css';
 
 const SEARCH_MODES = [{ value: 'events', label: '按活动名' }, { value: 'search', label: '按报道' }];
@@ -48,16 +49,25 @@ function EventResult({ event, onOpenAlbum, onPreview }) {
   </article>;
 }
 
-export default function ActivityLookup({ initialQuery = '', onClose, onOpenAlbum, onAppend, materialLength = 0, materialLimit }) {
+export default function ActivityLookup({ initialQuery = '', intent, photoIds = [], onClose, onOpenAlbum, onAppend, materialLength = 0, materialLimit }) {
   const writing = Boolean(onAppend);
-  const [mode, setMode] = React.useState(writing ? 'events' : 'search');
+  const photos = writing ? photoIds.join(',') : '';
+  const direct = writing && Boolean(intent);
+  const [mode, setMode] = React.useState(photos ? 'photos' : writing ? 'events' : 'search');
   const [keyword, setKeyword] = React.useState(initialQuery);
-  const [search, setSearch] = React.useState(writing || initialQuery ? { q: initialQuery } : null);
+  const [search, setSearch] = React.useState(!direct && (writing || initialQuery) ? { q: initialQuery } : null);
   const [results, setResults] = React.useState(null);
-  const [selected, setSelected] = React.useState(null);
+  const [selected, setSelected] = React.useState(() => direct
+    ? { id: parseRecordId(intent.eventId), name: intent.name || '活动报道', assetId: parseRecordId(intent.assetId) }
+    : null);
+  const [sources, setSources] = React.useState([]);
+  const [checking, setChecking] = React.useState(false);
+  const confirmation = React.useRef(null);
+  React.useLayoutEffect(() => () => confirmation.current?.abort(), []);
   const [preview, setPreview] = React.useState(null);
   const previewHeading = React.useRef(null);
   const focusAfterRender = useFocusAfterRender();
+  const byPhoto = mode === 'photos';
   const byReport = mode === 'search';
   const canSearch = !byReport || Boolean(keyword.trim());
   const searchLabel = byReport ? '报道标题、正文、要点或链接' : '活动名称';
@@ -66,31 +76,64 @@ export default function ActivityLookup({ initialQuery = '', onClose, onOpenAlbum
     if (!search) return;
     const controller = new AbortController();
     const { signal } = controller;
-    activityRequest(`/${mode}?q=${encodeURIComponent(search.q)}`, { signal }).then(data => {
+    const path = byPhoto ? `/events?photoIds=${photos}` : `/${mode}?q=${encodeURIComponent(search.q)}`;
+    activityRequest(path, { signal }).then(data => {
       if (!signal.aborted) setResults({ events: data.events });
     }, error => {
       if (!signal.aborted) setResults({ error: error.message || '查询失败，请重试' });
     });
     return () => controller.abort();
-  }, [mode, search]);
+  }, [mode, search, byPhoto, photos]);
 
+  const assetId = selected?.assetId;
+  const path = selected && `/events/${selected.id}/material?${assetId ? `assetId=${assetId}` : 'sources=1'}`;
   React.useEffect(() => {
     if (!selected) return;
+    if (!selected.id || (direct && !assetId)) {
+      setPreview({ error: '报道链接无效，请重新选择' });
+      return;
+    }
     const controller = new AbortController();
     const { signal } = controller;
-    activityRequest(`/events/${selected.id}/material`, { signal }).then(data => {
-      if (!signal.aborted) setPreview({ text: data.text });
+    activityRequest(path, { signal }).then(data => {
+      if (signal.aborted) return;
+      if (!assetId) setSources(data.sources || []);
+      setPreview(data);
     }, error => {
       if (!signal.aborted) setPreview({ error: error.message || '资料加载失败，请重试' });
     });
     return () => controller.abort();
-  }, [selected]);
+  }, [selected, path, direct, assetId]);
+
+  // A link may have been removed or its confirmed version replaced during preview.
+  async function confirmAppend() {
+    if (checking || !suffix || overLimit) return;
+    const controller = new AbortController();
+    confirmation.current = controller;
+    setChecking(true);
+    try {
+      const latest = await activityRequest(path, { signal: controller.signal });
+      if (controller.signal.aborted) return;
+      if (latest.text !== preview.text || latest.title !== preview.title || latest.url !== preview.url ||
+          latest.stale !== preview.stale || latest.hasOriginal !== preview.hasOriginal || latest.partial !== preview.partial) {
+        if (!assetId) setSources(latest.sources || []);
+        setPreview({ ...latest, changed: true });
+        return;
+      }
+      onAppend(suffix);
+      onClose();
+    } catch (error) {
+      if (!controller.signal.aborted) setPreview({ error: error.message || '资料已不可用，请重新选择' });
+    } finally {
+      if (!controller.signal.aborted) setChecking(false);
+    }
+  }
 
   function updateKeyword(value, nextMode = mode) {
     setMode(nextMode);
     setKeyword(value);
     setResults(null);
-    setSearch(nextMode === 'events' && !value ? { q: '' } : null);
+    setSearch(nextMode !== 'search' && !value ? { q: '' } : null);
   }
 
   function submit() {
@@ -100,11 +143,12 @@ export default function ActivityLookup({ initialQuery = '', onClose, onOpenAlbum
   }
 
   function previewEvent(event) {
-    setSelected(event);
+    setSelected({ id: event.id, name: event.name, date: event.date });
     focusAfterRender(() => previewHeading.current);
   }
 
   function backToResults() {
+    setSources([]);
     setSelected(null);
     setPreview(null);
     focusAfterRender(() => document.getElementById(`activity-preview-${selected.id}`));
@@ -118,9 +162,9 @@ export default function ActivityLookup({ initialQuery = '', onClose, onOpenAlbum
     {suffix && <span className="activity-lookup-count" role={overLimit ? 'alert' : 'status'}>
       {overLimit ? `超出 ${total - materialLimit} 字，可复制所需段落` : `追加后 ${total} / ${materialLimit} 字`}
     </span>}
-    <Button onClick={backToResults}>返回选择</Button>
-    <Button type="primary" disabled={!suffix || overLimit}
-      onClick={() => { onAppend(suffix); onClose(); }}>追加到写作材料</Button>
+    {direct ? <Button onClick={onClose}>取消</Button> : <Button disabled={checking} onClick={backToResults}>返回选择</Button>}
+    <Button type="primary" disabled={!suffix || overLimit || checking}
+      onClick={confirmAppend}>{checking ? '正在核对资料…' : '追加到写作材料'}</Button>
   </>;
 
   return <Modal visible lockBackground className="activity-lookup"
@@ -129,22 +173,43 @@ export default function ActivityLookup({ initialQuery = '', onClose, onOpenAlbum
     {selected ? <section className="activity-lookup-preview" aria-busy={!preview}>
       <h3 tabIndex={-1} ref={previewHeading}>{selected.name}</h3>
       {selected.date && <time className="activity-lookup-meta" dateTime={selected.date}>{selected.date}</time>}
+      {!direct && sources.length > 0 && <Select className="activity-lookup-source" aria-label="取用范围"
+        value={assetId || ''} disabled={checking} onChange={value => {
+          setPreview(null);
+          setSelected({ ...selected, assetId: parseRecordId(value) });
+        }}>
+        <option value="">全部要点</option>
+        {sources.map(source => <option key={source.id} value={source.id}>
+          {[source.title || source.url, source.channel, source.publishedAt?.slice(0, 10), source.stale && '原文已更新'].filter(Boolean).join(' · ')}
+        </option>)}
+      </Select>}
+      {assetId && preview && !preview.error && <>
+        <div className="activity-lookup-report activity-lookup-origin">
+          <span>出处</span><ReportLink title={preview.title} url={preview.url} />
+        </div>
+        <p role="status">{!preview.hasOriginal ? '未存原文，提供已确认摘要' : preview.partial ? '仅存部分原文' : '已确认存档原文'}
+          {preview.stale && ' · 原文已更新，使用确认时的版本'}</p>
+      </>}
+      {preview?.changed && <p role="alert">资料已变化，请重新核对后追加</p>}
       {!preview ? <p role="status">正在加载已确认资料…</p>
         : preview.error ? <p role="alert">{preview.error}</p>
         : suffix ? <p className="activity-lookup-text">{text}</p>
         : <p role="status">暂无已确认资料可追加</p>}
     </section> : <>
-      {writing && <SegmentedControl label="查找活动" value={mode} options={SEARCH_MODES}
+      {writing && <SegmentedControl label="查找活动" value={mode} options={photos ? [{ value: 'photos', label: '按照片' }, ...SEARCH_MODES] : SEARCH_MODES}
         onChange={next => { if (next !== mode) updateKeyword('', next); }} />}
-      <div className="activity-lookup-search">
+      {byPhoto ? <div className="activity-lookup-photo-filter">
+        <span>根据所选 {photoIds.length} 张照片推荐</span>
+        <Button size="small" onClick={() => updateKeyword('', 'events')}>全部活动</Button>
+      </div> : <div className="activity-lookup-search">
         <Input aria-label={searchLabel} placeholder={searchLabel} autoComplete="off" showClear
           value={keyword} onChange={value => updateKeyword(value)} onEnterPress={submit} />
         <Button type="primary" onClick={submit} disabled={!canSearch}>搜索</Button>
-      </div>
+      </div>}
       {!search ? <p role="status">{byReport ? '仅搜索当前空间已确认的报道' : '输入活动名称后点击搜索'}</p>
         : !results ? <p role="status">正在查找活动…</p>
         : results.error ? <p role="alert">{results.error}</p>
-        : !results.events.length ? <p role="status">{byReport ? '未找到匹配的已确认报道' : '未找到匹配的活动'}</p>
+        : !results.events.length ? <p role="status">{byPhoto ? '所选照片暂无已确认报道，可查看全部活动或按报道查找' : byReport ? '未找到匹配的已确认报道' : '未找到匹配的活动'}</p>
         : results.events.map(event => <EventResult key={event.id} event={event}
           onOpenAlbum={onOpenAlbum} onPreview={writing ? previewEvent : null} />)}
     </>}

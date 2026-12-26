@@ -6,6 +6,7 @@ const { resolveWorkspace, sendWorkspaceError } = require('../lib/workspace_acces
 const { scopeFor } = require('../lib/wechat_monitor_store');
 const { id } = require('../lib/activity_values');
 const activities = require('../lib/activity_assets');
+const writing = require('../lib/activity_writing');
 const { matchArticlePhotos } = require('../lib/activity_article_photos');
 const { forReader } = require('../lib/activity_article_content');
 const { enrich, imageSource } = require('../lib/activity_article_archive');
@@ -83,11 +84,13 @@ function createRouter(dependencies = {}) {
   });
   router.post('/albums/:projectId/events', run((conn, ctx, p, body) => activities.attach(conn, ctx, id(p.projectId), body), 201));
   router.delete('/albums/:projectId/events/:eventId', run((conn, ctx, p) => activities.detach(conn, ctx, id(p.projectId), id(p.eventId))));
-  router.get('/events', run((conn, ctx, p, body, q) => activities.search(conn, ctx, q.q, false, q.attach === '1')));
-  router.get('/search', run((conn, ctx, p, body, q) => activities.search(conn, ctx, q.q, true)));
+  router.get('/events', run((conn, ctx, p, body, q) => q.photoIds !== undefined
+    ? writing.forPhotos(conn, ctx, q.photoIds) : activities.search(conn, ctx, q.q, { attachMode: q.attach === '1' })));
+  router.get('/search', run((conn, ctx, p, body, q) =>
+    activities.search(conn, ctx, q.q, { reports: true, preview: q.preview === '1' })));
   router.get('/events/:eventId', run((conn, ctx, p) => activities.detail(conn, ctx, id(p.eventId))));
   router.get('/events/:eventId/candidates', run((conn, ctx, p) => activities.candidates(conn, ctx, id(p.eventId))));
-  router.get('/events/:eventId/material', run((conn, ctx, p) => activities.material(conn, ctx, id(p.eventId))));
+  router.get('/events/:eventId/material', run((conn, ctx, p, body, q) => writing.material(conn, ctx, id(p.eventId), q)));
   router.post('/events/:eventId/assets', run((conn, ctx, p, body) => activities.add(conn, ctx, id(p.eventId), body), 201));
   router.patch('/events/:eventId/assets/:assetId', run((conn, ctx, p, body) =>
     activities.update(conn, ctx, id(p.eventId), id(p.assetId), body)));

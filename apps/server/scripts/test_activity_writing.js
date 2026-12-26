@@ -1,0 +1,118 @@
+const assert = require('node:assert/strict');
+const { test } = require('node:test');
+const { sandbox, addPhotoFields } = require('./test_activity_assets_mysql');
+const { forPhotos, material } = require('../lib/activity_writing');
+const activities = require('../lib/activity_assets');
+
+const ctx = { scope: '10:20', workspace: { enabled: true, orgId: 10, unitId: 20, role: 'manager', userId: 7 } };
+
+test('invalid selectors fail before querying or falling back to all reports', async () => {
+  for (const value of ['', undefined, ['1'], '1,,2', '1,0', '1.2', '9007199254740992', Array(31).fill(1).join(',')]) {
+    await assert.rejects(forPhotos(null, ctx, value), { status: 400 });
+  }
+  for (const assetId of ['', ['1'], '1,2', '-1']) {
+    await assert.rejects(material(null, ctx, 1, { assetId }), { status: 400 });
+  }
+});
+
+test('photo matches require a live binding, full album access and linked material', async () => {
+  const db = { async query(sql) {
+    if (sql.includes('FROM photos')) return [[{ projectId: 1, sectionId: 11 }]];
+    if (sql.includes('AS eventId')) {
+      const row = { id: 1, bindingCount: 1, sectionId: null };
+      return [[
+        { ...row, eventId: 1 },
+        { ...row, eventId: 2, sectionId: 11, sectionName: '专场' },
+        { ...row, eventId: 3, sectionId: 11, sectionName: null },
+        { ...row, eventId: 4, sectionId: 12, sectionName: '其他' },
+        { ...row, eventId: 5, bindingCount: 2 },
+        { ...row, eventId: 6 },
+      ]];
+    }
+    if (sql.includes('COUNT(*) AS n')) return [[1, 2, 3, 4, 5].map(event_id => ({ event_id, n: 2 }))];
+    assert.fail(sql);
+  } };
+  const { events } = await forPhotos(db, ctx, '34,35');
+  assert.deepEqual(events.map(e => e.id), [1, 2]);
+});
+
+test('writing uses the full approved archive and preserves the original notes', async () => {
+  const original = '报道正文'.repeat(6000) + '末段';
+  const article = { id: 8, state: 'linked', title: '旧标题', channel: '公众号', url: 'https://example.org/a',
+    summary: '要点', publishedAt: null, stale: true };
+  const db = { async query(sql) {
+    if (sql.includes('AS eventId')) return [[{ eventId: 1, eventName: '活动', id: 1, bindingCount: 1 }]];
+    if (sql.includes('AS archiveText')) return [[{ archiveText: original, partial: 1, revisionText: '其他版本' }]];
+    if (sql.includes('AS stale')) return [[article, { ...article, id: 9, state: 'pending', title: '待确认' }]];
+    assert.fail(sql);
+  } };
+  const notes = await material(db, ctx, 1, {});
+  const { state, summary, ...source } = article;
+  assert.deepEqual(await material(db, ctx, 1, { sources: '1' }), { ...notes, sources: [source] });
+  const result = await material(db, ctx, 1, { assetId: '8' });
+  assert.ok(result.text.startsWith(notes.text) && result.text.endsWith(original));
+  assert.match(result.text, /确认时的版本/);
+  assert.doesNotMatch(result.text, /待确认|其他版本/);
+  assert.ok(result.hasOriginal && result.partial && result.stale);
+  await assert.rejects(material(db, ctx, 1, { assetId: '9' }), { status: 404 });
+});
+
+test('photo scope, confirmed sources and pinned revisions in isolated MySQL', {
+  skip: !process.env.MAMAGE_ACTIVITY_TEST_SOCKET && 'Requires isolated local test socket',
+}, () => sandbox(async db => {
+  await addPhotoFields(db);
+  await db.query(`ALTER TABLE photos ADD COLUMN photographer_id INT DEFAULT 7;
+    INSERT INTO photos(id,project_id,timeline_section_id,photographer_id) VALUES
+      (34,1,11,7),(35,1,12,8),(36,2,NULL,7),(37,1,11,7),(38,1,11,7),(39,1,11,7);
+    UPDATE photos SET unit_id=30 WHERE id=37;
+    UPDATE photos SET organization_id=11 WHERE id=38;
+    UPDATE photos SET type='video' WHERE id=39;
+    INSERT INTO activity_events(id,scope_key,name,created_by) VALUES
+      (1,'10:20','专场',7),(2,'10:20','整册',7),(3,'10:20','受限',7),
+      (4,'10:20','空活动',7),(5,'10:30','跨空间',7),(6,'10:20','移除',7);
+    INSERT INTO activity_albums(event_id,project_id,section_id,detached) VALUES
+      (1,1,11,0),(2,1,NULL,0),(3,1,NULL,0),(3,4,NULL,0),(4,1,NULL,0),
+      (5,1,NULL,0),(6,1,NULL,1),(6,2,NULL,0);
+    INSERT INTO activity_assets(id,event_id,channel,title,source_url,url_hash,state,summary) VALUES
+      (11,1,'公众号','首篇','https://mp.weixin.qq.com/s/demo-1','1','linked','首篇摘要'),
+      (12,1,'其他','次篇','https://example.org/b','2','linked','次篇摘要'),
+      (13,1,'其他','候选','https://example.org/c','3','pending',''),
+      (14,1,'其他','撤回','https://example.org/d','4','excluded','');
+    INSERT INTO activity_assets(event_id,channel,title,source_url,url_hash,state)
+      SELECT id,'其他',name,'https://example.org','1','linked' FROM activity_events WHERE id IN (2,3,5,6);
+    UPDATE activity_assets SET article_id=1,revision_id=1 WHERE id=11;
+    INSERT INTO wechat_monitor_revisions(id,article_id,content_hash,blocks,plain_text,style_blocks,visual_features,metadata)
+      VALUES (3,1,'3','[]','更新后的内容','[]','{}','{}');
+    UPDATE wechat_monitor_articles SET current_revision_id=3 WHERE id=1;`);
+  const ids = async (photos, workspace = ctx.workspace) =>
+    (await forPhotos(db, { ...ctx, workspace }, photos)).events.map(e => e.id);
+  assert.deepEqual(await ids('34,35'), [2, 1]);
+  assert.deepEqual(await ids('35'), [2]);
+  assert.deepEqual(await ids('35', { ...ctx.workspace, ownPhotosOnly: true }), []);
+  assert.deepEqual(await ids('36'), [6]);
+  assert.deepEqual(await ids('37,38,39'), []);
+  await db.query('DELETE FROM project_timeline_sections WHERE id=11');
+  assert.deepEqual(await ids('34'), [2]);
+
+  const all = await material(db, ctx, 1, { sources: '1' });
+  assert.equal(all.text, (await activities.material(db, ctx, 1)).text);
+  assert.deepEqual(all.sources.map(s => s.id), [12, 11]);
+  assert.doesNotMatch(all.text, /候选|撤回/);
+  const single = assetId => material(db, ctx, 1, { assetId });
+  const first = await single('11');
+  assert.ok(first.hasOriginal && first.stale);
+  assert.match(first.text, /财务实务/);
+  assert.doesNotMatch(first.text, /更新后的内容|次篇/);
+  const second = await single('12');
+  assert.equal(second.hasOriginal, false);
+  assert.match(second.text, /次篇摘要/);
+  for (const assetId of ['13', '14']) await assert.rejects(single(assetId), { status: 404 });
+  for (const eventId of [2, 3, 5]) {
+    await assert.rejects(material(db, ctx, eventId, { assetId: '11' }), { status: 404 });
+  }
+  await db.query("INSERT INTO activity_article_archives(asset_id,blocks,plain_text,partial) VALUES (11,'[]','已存档正文',1)");
+  const archived = await single('11');
+  assert.ok(archived.partial);
+  assert.match(archived.text, /已存档正文/);
+  assert.doesNotMatch(archived.text, /财务实务/);
+}));

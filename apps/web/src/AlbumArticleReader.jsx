@@ -108,7 +108,7 @@ function ArticleBlocks({ path, blocks, matchImage, onPreview }) {
   });
 }
 
-export default function AlbumArticleReader({ projectId, article, matchImage, previewing, onClose }) {
+export default function AlbumArticleReader({ projectId, article, matchImage, previewing, onClose, onWrite }) {
   const titleId = React.useId();
   const dialog = React.useRef(null);
   const body = React.useRef(null);
@@ -178,6 +178,8 @@ export default function AlbumArticleReader({ projectId, article, matchImage, pre
       ref={dialog} tabIndex={-1} aria-labelledby={titleId} onKeyDown={handleKey}>
       <div className="mamage-modal-header">
         <span><BookOpen size={17} aria-hidden="true" />文章阅读</span>
+        {onWrite && article.eventId && <Button theme="borderless" size="small" className="album-reader__write"
+          onClick={() => onWrite(article)}>用于写稿</Button>}
         {article.link && <a href={article.link} target="_blank" rel="noopener noreferrer">
           打开原文<ArrowUpRight size={16} aria-hidden="true" />
         </a>}

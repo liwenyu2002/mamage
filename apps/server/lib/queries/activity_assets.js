@@ -7,8 +7,18 @@ const articleJoin = `LEFT JOIN wechat_monitor_articles m ON m.id=a.article_id AN
   LEFT JOIN wechat_monitor_revisions r ON r.id=a.revision_id AND r.article_id=m.id`;
 const available = '(a.article_id IS NULL OR r.id IS NOT NULL)';
 const reportSearch = `${articleJoin} LEFT JOIN activity_article_archives archive ON archive.asset_id=a.id`;
-const containsQuery = `(LOCATE(?,a.title)>0 OR LOCATE(?,a.summary)>0 OR LOCATE(?,a.source_url)>0
-  OR LOCATE(?,COALESCE(archive.plain_text,r.plain_text))>0)`;
+const body = "COALESCE(NULLIF(archive.plain_text,''),r.plain_text,'')";
+
+// Keep pasted links and long quotations intact. Short terms must agree on
+// one linked report: two different articles cannot jointly satisfy a query.
+function reportFilter(query, preview) {
+  const words = query.split(/\s+/);
+  const terms = /^https?:\/\//i.test(query) || words.length > 6 ? [query] : [...new Set(words)];
+  const fields = ['a.title', 'a.summary', 'a.source_url', body];
+  if (preview || terms.length > 1) fields.push('e.name');
+  const clause = '(' + fields.map(column => `LOCATE(?,${column})>0`).join(' OR ') + ')';
+  return { terms, sql: terms.map(() => clause).join(' AND '), params: terms.flatMap(term => fields.map(() => term)) };
+}
 const albumFields = 'p.id, p.name, p.organization_id, p.unit_id, p.restricted_to_user_id, p.admin_id';
 
 async function project(db, projectId, lock = false) {
@@ -27,7 +37,7 @@ async function byUrl(db, eventId, urlHash) {
   return rows[0];
 }
 
-async function eventRows(db, ctx, { eventId, projectId, query, reports, recovery, lock, unrestricted } = {}) {
+async function eventRows(db, ctx, { eventId, projectId, projectIds, query, reports, recovery, lock, unrestricted, preview } = {}) {
   const { workspace, scope } = ctx;
   const visible = projectListScope(workspace, 'p');
   const params = [scope, workspace.orgId, ...visible.params];
@@ -38,16 +48,21 @@ async function eventRows(db, ctx, { eventId, projectId, query, reports, recovery
     where.push('EXISTS (SELECT 1 FROM activity_albums j WHERE j.event_id=e.id AND j.project_id=? AND j.detached=0)');
     params.push(projectId);
   }
+  if (projectIds) {
+    where.push('EXISTS (SELECT 1 FROM activity_albums j WHERE j.event_id=e.id AND j.project_id IN (?) AND j.detached=0)');
+    params.push(projectIds);
+  }
   if (recovery) {
     where.push(`(b.detached=0 OR (b.detached_by=? AND NOT EXISTS
       (SELECT 1 FROM activity_albums other WHERE other.event_id=e.id AND other.detached=0)))`);
     params.push(workspace.userId);
   } else where.push('b.detached=0');
   if (reports) {
+    const filter = reportFilter(query, preview);
     where.push(`EXISTS (SELECT 1 FROM activity_assets a ${reportSearch}
       WHERE a.event_id=e.id AND a.state='linked' AND ${available}
-      AND ${containsQuery})`);
-    params.push(scope, query, query, query, query);
+      AND ${filter.sql})`);
+    params.push(scope, ...filter.params);
   } else if (query) {
     where.push('LOCATE(?,e.name)>0');
     params.push(query);
@@ -69,13 +84,21 @@ async function counts(db, scope, eventIds) {
   return new Map(rows.map(row => [Number(row.event_id), Number(row.n)]));
 }
 
-async function reportsByEvent(db, scope, eventIds, query) {
+async function reportsByEvent(db, scope, eventIds, query, preview) {
   const result = new Map();
   if (!eventIds.length) return result;
-  const [rows] = await db.query(`SELECT a.event_id, a.title, a.source_url AS url, a.channel
-    FROM activity_assets a ${reportSearch} WHERE a.event_id IN (?) AND a.state='linked' AND ${available}
-    AND ${containsQuery} ORDER BY a.id DESC`,
-  [scope, eventIds, query, query, query, query]);
+  const filter = reportFilter(query, preview);
+  // Never send whole archives to the search page. Locate the most specific
+  // (last) available keyword in the stored text, falling back to the summary.
+  const positions = filter.terms.map(() => `NULLIF(LOCATE(?,${body}),0)`).join(',');
+  const extra = preview ? `,a.id,DATE_FORMAT(a.published_at,'%Y-%m-%d') AS publishedAt,
+    SUBSTRING(${body},GREATEST(1,CAST(COALESCE(${positions},1) AS SIGNED)-35),120) AS excerpt,
+    LEFT(a.summary,120) AS summary` : '';
+  const [rows] = await db.query(`SELECT a.event_id, a.title, a.source_url AS url, a.channel${extra}
+    FROM activity_assets a JOIN activity_events e ON e.id=a.event_id ${reportSearch}
+    WHERE a.event_id IN (?) AND a.state='linked' AND ${available} AND ${filter.sql}
+    ORDER BY ${preview ? 'a.published_at DESC,' : ''}a.id DESC${preview ? ' LIMIT 24' : ''}`,
+  [...(preview ? [...filter.terms].reverse() : []), scope, eventIds, ...filter.params]);
   for (const { event_id, ...report } of rows) {
     const key = Number(event_id);
     if (!result.has(key)) result.set(key, []);

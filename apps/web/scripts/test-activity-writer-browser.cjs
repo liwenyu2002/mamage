@@ -1,0 +1,188 @@
+const assert = require('node:assert/strict');
+const path = require('node:path');
+const { createRequire } = require('node:module');
+const { chromium } = createRequire(path.resolve(__dirname, '../../server/package.json'))('playwright');
+const root = path.resolve(__dirname, '..');
+const origin = 'http://writer.test';
+const button = (page, name) => page.getByRole('button', { name, exact: true });
+const article = '/events/24/material?assetId=123';
+const original = '论坛报道\n出处：官网\nhttps://news.test/post\n确认时的原文';
+const summary = '次日报道\n未存原文，仅含摘要';
+
+// Mount only the real writer. All draft and API data lives in an isolated browser context.
+async function bundle() {
+  const { build } = await import('vite');
+  const input = path.join(root, 'src/activity-writer-fixture.jsx');
+  const { output } = await build({
+    root, configFile: false, envFile: false, publicDir: false, logLevel: 'error',
+    plugins: [{
+      name: 'writer-fixture',
+      resolveId(id) { if (id === input) return input; },
+      load(id) {
+        if (id === input) return `
+          import React from 'react';
+          import { createRoot } from 'react-dom/client';
+          import './ui/liquidGlassKit.css';
+          import './global.css';
+          import Writer from './AiNewsWriter';
+          import { bindTabWorkspace } from './services/sessionToken';
+          const read = Storage.prototype.getItem;
+          Storage.prototype.getItem = function(key) {
+            return key === 'mamage_jwt_token' ? true : read.call(this, key);
+          };
+          bindTabWorkspace({ 'x-mamage-unit-id': '11' });
+          const mode = location.pathname.slice(1);
+          const props = {
+            workspaceId: 11, currentUser: { id: 7, permissions: mode === 'denied' ? [] : ['ai.generate'] },
+            draftStorageKey: 'fixture', initialChannelKey: 'press_release',
+            activityIntent: mode === 'photos' ? null : { eventId: 24, assetId: 123, name: '论坛' },
+            initialDraft: {
+              formValues: { sourceMaterial: '原材料' },
+              selectedPhotos: [34, '35', 'local-file'].map(id => ({ id, url: '/test.jpg' })),
+              channelContent: mode === 'photos' ? {} : { press_release: { title: '旧标题', markdownText: '已有正文' } }
+            }
+          };
+          createRoot(document.getElementById('root')).render(<Writer {...props} />);
+        `;
+      },
+    }],
+    build: { write: false, minify: false, cssCodeSplit: false, rolldownOptions: { input } },
+  });
+  const html = '<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">' +
+    '<link rel="stylesheet" href="/' + output.find(item => item.fileName.endsWith('.css')).fileName + '">' +
+    '<div id="root"></div><script type="module" src="/' + output.find(item => item.isEntry).fileName + '"></script>';
+  return { html, files: new Map(output.map(item => ['/' + item.fileName, item])) };
+}
+
+async function verify(browser, app, width) {
+  const page = await browser.newPage({ viewport: { width, height: 720 } });
+  page.setDefaultTimeout(5000);
+  const errors = [], calls = [];
+  let removed = false, matched = false, changed = false, pending;
+  page.on('pageerror', error => errors.push(error.message));
+  await page.route('**/*', route => {
+    const req = route.request(), url = new URL(req.url()), p = url.pathname;
+    if (req.method() !== 'GET') errors.push(req.method() + ' ' + p);
+    if (url.origin !== origin) return route.abort();
+    if (req.isNavigationRequest()) return route.fulfill({ contentType: 'text/html', body: app.html });
+    const asset = app.files.get(p);
+    if (asset) return route.fulfill({ contentType: p.endsWith('.css') ? 'text/css' : 'text/javascript', body: asset.code || asset.source });
+    if (p.startsWith('/api/activity-assets/')) {
+      if (req.headers()['x-mamage-unit-id'] !== '11') errors.push('工作空间错误');
+      const key = p.slice('/api/activity-assets'.length) + url.search;
+      calls.push(key);
+      if (removed) return route.fulfill({ status: 404, json: { message: '已移除' } });
+      if (key === '/events?photoIds=34,35' && !matched) return route.fulfill({ json: { events: [] } });
+      if (p.endsWith('/events')) return route.fulfill({ json: { events: [{ id: 24, name: '论坛', linkedCount: 2, albums: [] }] } });
+      if (key === '/events/24/material?sources=1') return route.fulfill({ json: {
+        text: '两篇报道要点', sources: [{ id: 123, title: '论坛报道'.repeat(30), channel: '官网', stale: true }, { id: 124, title: '次日报道' }],
+      } });
+      if (key === article && pending) return pending.promise.then(() => route.fulfill({ json: { text: original } }));
+      if (key === article && changed) return route.fulfill({ json: {
+        text: '重新确认的节选', title: '论坛报道', url: 'https://news.test/post', hasOriginal: true, partial: true,
+      } });
+      if (key === article) return route.fulfill({ json: { text: original, title: '论坛报道', url: 'https://news.test/post', hasOriginal: true, stale: true } });
+      if (key === '/events/24/material?assetId=124') return route.fulfill({ json: { text: summary, title: '次日报道', hasOriginal: false } });
+      errors.push(key);
+    }
+    return route.fulfill({ json: { list: [] } });
+  });
+  const field = page.locator('#news-source-material');
+  const dialog = page.getByRole('dialog');
+  const append = button(dialog, '追加到写作材料');
+  const open = button(page, '取用活动资料');
+  const range = dialog.getByRole('combobox');
+  await page.goto(origin + '/denied');
+  await field.waitFor({ state: 'attached' });
+  assert.equal(await dialog.count(), 0);
+  await page.goto(origin + '/direct');
+  await dialog.getByText(original, { exact: true }).waitFor();
+  assert.deepEqual(calls, [article]);
+  assert.equal(await range.count(), 0);
+  assert.equal(await dialog.getByRole('link').getAttribute('href'), 'https://news.test/post');
+  await dialog.getByText(/原文已更新/).waitFor();
+  await button(dialog, '取消').click();
+  assert.equal(await field.inputValue(), '原材料');
+  assert.ok(await field.isHidden());
+  await button(page, '补充材料 / 重新生成').click();
+  await open.click();
+  await dialog.getByText(/所选照片暂无/).waitFor();
+  assert.equal(calls.at(-1), '/events?photoIds=34,35');
+  await button(dialog, '全部活动').click();
+  await button(dialog, '预览资料').waitFor();
+  assert.equal(calls.at(-1), '/events?q=');
+  await page.keyboard.press('Escape');
+
+  await page.goto(origin + '/direct');
+  await append.click();
+  await field.waitFor();
+  assert.equal(await field.inputValue(), '原材料\n\n' + original);
+  await page.waitForFunction(() => JSON.parse(localStorage.fixture).formValues.sourceMaterial.includes('确认时的原文'));
+  assert.equal(await page.evaluate(() => JSON.parse(localStorage.fixture).channelContent.press_release.markdownText), '已有正文');
+  assert.equal(await dialog.count(), 0);
+
+  await page.goto(origin + '/direct');
+  await dialog.getByText(original, { exact: true }).waitFor();
+  changed = true;
+  await append.click();
+  await dialog.getByText(/资料已变化/).waitFor();
+  await dialog.getByText('仅存部分原文').waitFor();
+  assert.equal(await field.inputValue(), '原材料');
+  changed = false;
+  pending = Promise.withResolvers();
+  await append.click();
+  await button(dialog, '正在核对资料…').waitFor();
+  await button(dialog, '取消').click();
+  pending.resolve();
+  pending = null;
+  await dialog.waitFor({ state: 'hidden' });
+  assert.equal(await field.inputValue(), '原材料');
+
+  await page.reload();
+  await dialog.getByText(original, { exact: true }).waitFor();
+  removed = true;
+  await append.click();
+  await dialog.getByRole('alert').waitFor();
+  assert.ok(await append.isDisabled());
+  assert.equal(await field.inputValue(), '原材料');
+  await page.reload();
+  await dialog.getByRole('alert').waitFor();
+  assert.ok(await append.isDisabled());
+
+  removed = false;
+  matched = true;
+  await page.goto(origin + '/photos');
+  await field.fill('字'.repeat(19999));
+  await open.click();
+  await button(dialog, '预览资料').click();
+  await dialog.getByText('两篇报道要点').waitFor();
+  assert.equal(await range.inputValue(), '');
+  await range.selectOption('123');
+  await dialog.getByText(original, { exact: true }).waitFor();
+  assert.ok(await append.isDisabled());
+  assert.ok(await dialog.evaluate(el => [el, ...el.querySelectorAll('.mamage-modal-body, .mamage-modal-footer')]
+    .every(node => node.scrollWidth <= node.clientWidth)));
+  await page.keyboard.press('Escape');
+  assert.equal(await field.inputValue(), '字'.repeat(19999));
+  await field.fill('旧材料');
+  await open.click();
+  await button(dialog, '预览资料').click();
+  await range.selectOption('124');
+  await dialog.getByText('未存原文，提供已确认摘要').waitFor();
+  await append.click();
+  await dialog.waitFor({ state: 'hidden' });
+  assert.equal(await field.inputValue(), '旧材料\n\n' + summary);
+  assert.deepEqual(errors, []);
+  await page.close();
+  console.log('写稿活动资料验证通过', width);
+}
+
+async function main() {
+  const app = await bundle();
+  const browser = await chromium.launch({ executablePath: process.env.CHROMIUM_PATH || undefined });
+  try {
+    for (const width of [1280, 320]) await verify(browser, app, width);
+  } finally { await browser.close(); }
+}
+
+main().catch(error => { console.error(error); process.exitCode = 1; });

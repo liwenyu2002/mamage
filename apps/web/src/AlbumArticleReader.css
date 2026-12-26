@@ -29,6 +29,12 @@
   color: inherit;
   text-decoration: none;
 }
+.album-reader .mamage-modal-header .album-reader__write { margin-left: auto; flex: none; }
+.album-reader .album-reader__write + a { margin-left: 0; }
+@media (max-width: 430px) {
+  .album-reader .mamage-modal-header:has(.album-reader__write) > span:first-child { font-size: 0; gap: 0; }
+  .album-reader .mamage-modal-header .album-reader__write { min-height: 44px; }
+}
 .album-reader a:hover { background: var(--glass-control-hover); }
 .album-reader :is(button, a):focus-visible { outline: 2px solid var(--glass-focus); outline-offset: 2px; }
 .album-reader .mamage-modal-body {
