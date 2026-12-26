@@ -6,6 +6,7 @@ const { resolveWorkspace, sendWorkspaceError } = require('../lib/workspace_acces
 const { scopeFor } = require('../lib/wechat_monitor_store');
 const { id } = require('../lib/activity_values');
 const activities = require('../lib/activity_assets');
+const { matchArticlePhotos } = require('../lib/activity_article_photos');
 const { configuredFeeds } = require('../lib/activity_intel_config');
 
 function createRouter(dependencies = {}) {
@@ -31,6 +32,14 @@ function createRouter(dependencies = {}) {
     } catch (error) { next(error); }
   };
   router.get('/albums/:projectId', run((conn, ctx, p) => activities.forAlbum(conn, ctx, id(p.projectId))));
+  router.get('/albums/:projectId/articles', run((conn, ctx, p) => activities.articles(conn, ctx, id(p.projectId))));
+  router.get('/albums/:projectId/article-photos', async (req, res, next) => {
+    try {
+      const input = await withTransaction(db, conn => activities.articles(conn, req.activity, id(req.params.projectId), true));
+      // Release the connection before fetching thumbnails or comparing images.
+      res.json(await (dependencies.matchArticlePhotos || matchArticlePhotos)(input));
+    } catch (error) { next(error); }
+  });
   router.post('/albums/:projectId/events', run((conn, ctx, p, body) => activities.attach(conn, ctx, id(p.projectId), body), 201));
   router.delete('/albums/:projectId/events/:eventId', run((conn, ctx, p) => activities.detach(conn, ctx, id(p.projectId), id(p.eventId))));
   router.get('/events', run((conn, ctx, p, body, q) => activities.search(conn, ctx, q.q, false, q.attach === '1')));

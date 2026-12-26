@@ -28,8 +28,10 @@ function fixture({ inferenceError } = {}) {
       if (inferenceError) throw inferenceError;
       return new Map(selected.map(face => [Number(face.id), { binding: 'clear', profile: { description: '可见人物' } }]));
     } },
-    './cos_storage': { keyFromUrlOrPath: () => 'uploads/thumb.jpg', isConfigured: () => true, isSafeKey: () => true,
-      getObject: async () => ({ ContentLength: 4, Body: Readable.from([Buffer.from('test')]) }) },
+    './read_thumbnail': { readThumbnail: (photo, signal) => require('../lib/read_thumbnail').readThumbnail(photo, signal, {
+      keyFromUrlOrPath: () => 'uploads/thumb.jpg', isConfigured: () => true, isSafeKey: () => true,
+      getObject: async () => ({ ContentLength: 4, Body: Readable.from([Buffer.from('test')]) }),
+    }) },
   };
   const module = { exports: {} };
   vm.runInNewContext(fs.readFileSync(path.resolve(__dirname, '../lib/search_visual_worker.js'), 'utf8'), {

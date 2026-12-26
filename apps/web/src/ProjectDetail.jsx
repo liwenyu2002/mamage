@@ -37,6 +37,7 @@ import AlbumFormModal from './AlbumFormModal';
 import AlbumActionBar from './AlbumActionBar';
 import AlbumFunctionsPopover from './AlbumFunctionsPopover';
 import ActivityAssetsPanel from './ActivityAssetsPanel';
+import AlbumArticles from './AlbumArticles';
 import AlbumSelectionBar from './AlbumSelectionBar';
 import AlbumRecommendationReview from './AlbumRecommendationReview';
 import { albumRecommendationScope, isAlbumReviewImage } from './utils/albumRecommendationReview';
@@ -3204,7 +3205,7 @@ function ProjectDetailInner({
   }, [viewerIndex, closeFacePersonModal]);
 
   const viewerCount = images.length || 0;
-  const activeViewerSeq = viewerSeq || (recommendationReview ? recommendationIndexes : onlyOwnUploads ? mediaFilteredIndexes : null);
+  const activeViewerSeq = viewerSeq?.indexes || (recommendationReview ? recommendationIndexes : onlyOwnUploads ? mediaFilteredIndexes : null);
   const sequenceLength = activeViewerSeq ? activeViewerSeq.length : viewerCount;
   const sequencePosition = activeViewerSeq ? activeViewerSeq.indexOf(viewerIndex) : viewerIndex;
   const neighborIndex = direction => {
@@ -3265,7 +3266,7 @@ function ProjectDetailInner({
     setViewerIndex(index);
     setViewerShowOriginal(false);
     setViewerVisible(true);
-    setViewerSeq(null); // 普通打开走整册顺序；找我等场景在调用后另行设序列
+    setViewerSeq(null); // 找我和文章配图在调用后指定翻页范围
   }, [getViewerTargetSrc, photoMetas]);
 
   // 拍照找我：命中照片 → 打开查看器,且翻页限定在命中集合内(按相似度顺序)
@@ -3276,7 +3277,7 @@ function ProjectDetailInner({
     if (idx == null) { Toast.info('这张照片当前不在画廊列表里（可能被筛选条件过滤）'); return; }
     setFindMeOpen(false);
     openViewerAt(idx);
-    setViewerSeq(allMatches.map(match => indexes.get(String(match.photoId))).filter(index => index != null));
+    setViewerSeq({ label: '找我结果', indexes: allMatches.map(match => indexes.get(String(match.photoId))).filter(index => index != null) });
   }, [photoMetas, openViewerAt]);
 
   const lastAutoOpenedPhotoKeyRef = React.useRef('');
@@ -4008,6 +4009,14 @@ function ProjectDetailInner({
           {renderAlbumFunctions()}
         </div>
       </div>, document.body)}
+
+      {activityProjectId && !activityAssetsOpen && !detailSearchVisible && !recommendationReview &&
+        !selectingGallery && !uploadMode && !onlyOwnUploads && mediaFilter !== 'video' &&
+        <AlbumArticles key={`${activityProjectId}:${shareUnitId}:${currentUser.id}`}
+          projectId={activityProjectId} photos={photoMetas} onPreview={(index, indexes) => {
+            openViewerAt(index);
+            setViewerSeq({ label: '文章配图', indexes });
+          }} />}
 
       {originLabel ?
       <div className="detail-copy-origin" aria-label="相册来源">
@@ -4818,7 +4827,7 @@ function ProjectDetailInner({
                   </button>
                   <span className="viewer-topbar-counter">
                     {activeViewerSeq && sequencePosition >= 0 ?
-                    `${sequencePosition + 1} / ${sequenceLength} · ${viewerSeq ? '找我结果' : recommendationReview ? 'AI 推荐照片' : '我上传的'}` :
+                    `${sequencePosition + 1} / ${sequenceLength} · ${viewerSeq ? viewerSeq.label : recommendationReview ? 'AI 推荐照片' : '我上传的'}` :
                     `${Math.min(viewerIndex + 1, images.length)} / ${images.length}`}
                   </span>
                   <strong className="viewer-topbar-title" title={currentViewerMeta?.title || ''}>

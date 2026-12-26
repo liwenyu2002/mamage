@@ -80,6 +80,32 @@ async function forAlbum(db, ctx, projectId) {
     }) };
 }
 
+async function articles(db, ctx, projectId, withPhotos = false) {
+  await album(db, ctx, projectId);
+  const events = await list(db, ctx, { projectId });
+  const bindings = new Map(events.map(event => [event.id, event.albums.find(a => a.projectId === projectId)]));
+  const rows = await dao.linkedArticles(db, ctx.scope, [...bindings.keys()]);
+  if (!withPhotos) return { articles: rows.map(({ id, title, channel, url, publishedAt, eventId }) =>
+    ({ id, title, channel, url, publishedAt, sectionName: bindings.get(Number(eventId)).sectionName })) };
+
+  const snapshots = await dao.articleSnapshots(db, ctx.scope, rows);
+  const sections = new Set();
+  for (const article of rows) {
+    const binding = bindings.get(Number(article.eventId));
+    article.sectionId = binding.sectionId;
+    if (binding.needsReview) { article.unavailable = true; continue; }
+    const snapshot = snapshots.get(article.revisionId || article.url);
+    if (snapshot) {
+      article.revisionId = snapshot.id;
+      article.blocks = snapshot.blocks;
+    }
+    if (!snapshot && !article.intelId) article.unavailable = true;
+    else sections.add(binding.sectionId);
+  }
+  const photos = sections.size ? await dao.albumThumbnails(db, ctx.workspace, projectId, [...sections]) : [];
+  return { scope: ctx.scope, projectId, articles: rows, photos };
+}
+
 async function attach(db, ctx, projectId, body) {
   const sectionId = body.sectionId == null || body.sectionId === '' ? null : id(body.sectionId);
   const project = await album(db, ctx, projectId, true);
@@ -204,4 +230,4 @@ async function material(db, ctx, eventId) {
   return { text: materialText(event, event.assets) };
 }
 
-module.exports = { forAlbum, attach, detach, search, detail, candidates, add, update, material };
+module.exports = { forAlbum, articles, attach, detach, search, detail, candidates, add, update, material };

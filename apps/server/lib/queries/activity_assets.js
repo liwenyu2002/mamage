@@ -1,6 +1,7 @@
 // Event ids are only resolved through this workspace's visible project bindings.
 // A detached last binding keeps a recovery path for the editor who removed it.
 const { projectListScope } = require('../workspace_access');
+const { mediaTypeWhere } = require('./photos');
 
 const articleJoin = `LEFT JOIN wechat_monitor_articles m ON m.id=a.article_id AND m.scope_key=?
   LEFT JOIN wechat_monitor_revisions r ON r.id=a.revision_id AND r.article_id=m.id`;
@@ -82,9 +83,49 @@ async function assets(db, scope, eventId, assetId = null, lock = false) {
   return rows.map(a => ({ ...a, stale: Boolean(a.stale) }));
 }
 
+async function linkedArticles(db, scope, eventIds) {
+  if (!eventIds.length) return [];
+  const [rows] = await db.query(`SELECT a.id, a.event_id AS eventId, a.title, a.channel, a.source_url AS url,
+      DATE_FORMAT(a.published_at,'%Y-%m-%d') AS publishedAt, r.id AS revisionId,
+      ir.intel_id AS intelId
+    FROM activity_assets a ${articleJoin}
+    LEFT JOIN activity_intel_reviews ir ON ir.asset_id=a.id
+    WHERE a.event_id IN (?) AND a.state='linked' AND ${available}
+    ORDER BY a.published_at DESC, a.id DESC`, [scope, eventIds]);
+  return rows;
+}
+
+// A confirmed monitor article uses its saved revision even if the source has changed.
+// A link from another channel can reuse a local archive of that exact URL.
+async function articleSnapshots(db, scope, articles) {
+  const ids = [...new Set(articles.map(a => a.revisionId).filter(Boolean))];
+  const urls = [...new Set(articles.filter(a => !a.revisionId).map(a => a.url))];
+  const snapshots = new Map();
+  if (!ids.length && !urls.length) return snapshots;
+  const [rows] = await db.query(`SELECT r.id, r.blocks, a.source_url AS url, a.current_revision_id AS currentId
+    FROM wechat_monitor_articles a JOIN wechat_monitor_revisions r ON r.article_id=a.id
+    WHERE a.scope_key=? AND (r.id IN (?) OR (a.source_url IN (?) AND r.id=a.current_revision_id))
+    ORDER BY r.id`, [scope, ids.length ? ids : [null], urls.length ? urls : [null]]);
+  for (const row of rows) {
+    snapshots.set(row.id, row);
+    if (row.id === row.currentId) snapshots.set(row.url, row);
+  }
+  return snapshots;
+}
+
+async function albumThumbnails(db, w, projectId, sections) {
+  const [rows] = await db.query(`SELECT p.id, p.thumb_url AS thumbUrl, p.timeline_section_id AS sectionId
+    FROM photos p WHERE p.project_id=? AND p.organization_id=? AND p.unit_id <=> ?
+      ${w.ownPhotosOnly ? 'AND p.photographer_id=?' : ''}
+      ${sections.includes(null) ? '' : 'AND p.timeline_section_id IN (?)'}
+      AND ${mediaTypeWhere('image')} ORDER BY p.id`, [projectId, w.orgId, w.unitId,
+    ...(w.ownPhotosOnly ? [w.userId] : []), ...(sections.includes(null) ? [] : [sections])]);
+  return rows;
+}
+
 async function record(db, ctx, eventId, action, { projectId = null, sectionId = null, assetId = null }) {
   await db.query(`INSERT INTO activity_history(event_id,actor_id,action,project_id,section_id,asset_id)
     VALUES (?,?,?,?,?,?)`, [eventId, ctx.workspace.userId, action, projectId, sectionId, assetId]);
 }
 
-module.exports = { project, eventRows, counts, reportsByEvent, assets, record };
+module.exports = { project, eventRows, counts, reportsByEvent, assets, record, linkedArticles, articleSnapshots, albumThumbnails };

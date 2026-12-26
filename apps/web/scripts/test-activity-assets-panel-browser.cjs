@@ -60,6 +60,10 @@ function fixture({ intel, readOnly }) {
     const route = url.pathname.slice('/api/activity-assets'.length);
     calls.push({ method, path: route + url.search, body });
     if (method === 'GET') {
+      if (route === '/albums/8/articles') return { articles: [{ ...report, id: 12 }, { ...hint, id: 13 }] };
+      if (route === '/albums/8/article-photos') return { matches: [
+        { id: 12, photoIds: [103, 3000, 101], state: 'ready' }, { id: 13, photoIds: [], state: 'unavailable' },
+      ] };
       if (route === '/albums/8') return album;
       if (route === '/events') {
         assert.equal(url.searchParams.get('attach'), '1');
@@ -133,7 +137,10 @@ async function setup(page, app, scenario) {
     if (req.isNavigationRequest()) return route.fulfill({ contentType: 'text/html', body: app.html });
     const asset = app.files.get(p);
     if (asset) return route.fulfill({ contentType: p.endsWith('.css') ? 'text/css' : 'text/javascript', body: asset.code || asset.source });
-    if (p === '/api/projects/8') return route.fulfill({ json: { ...project, unitId } });
+    if (p === '/api/projects/8') return route.fulfill({ json: { ...project, unitId,
+      photos: scenario.articles ? [101, 102, 103].map(id => ({ id, url: '/p/' + id + '.jpg', thumbUrl: '/p/' + id + '.jpg' })) : [] } });
+    if (p.startsWith('/p/')) return route.fulfill({ contentType: 'image/svg+xml',
+      body: '<svg width="240" height="160" xmlns="http://www.w3.org/2000/svg"><rect width="240" height="160" fill="#146"/></svg>' });
     if (p.startsWith('/api/activity-assets/')) {
       try {
         return route.fulfill({ json: data.respond(url, req.method(), req.postDataJSON()) });
@@ -145,12 +152,39 @@ async function setup(page, app, scenario) {
     return route.fulfill({ json: { list: [], total: 0 } });
   });
   await page.goto(origin + '/?projectId=8');
+  if (scenario.articles) return { ...data, errors };
   await button(page, '打开功能').click();
   await page.getByText('开始 ' + project.eventDate, { exact: true }).waitFor();
   assert.equal(await button(page, '活动资料').count(), visible ? 1 : 0);
+  assert.equal(await button(page, '相关文章').count(), visible ? 1 : 0);
   assert.deepEqual(data.calls, []);
   if (visible) await button(page, '活动资料').click();
   return { ...data, errors };
+}
+
+async function verifyArticles(page, data) {
+  const toggle = button(page, '相关文章');
+  await toggle.waitFor();
+  assert.deepEqual(data.calls, []);
+  await toggle.click();
+  const list = page.getByRole('region', { name: '相关文章' });
+  await list.getByText('本册匹配 2 张').waitFor();
+  await list.getByText('暂时无法读取配图').waitFor();
+  assert.equal(await list.getByRole('link').first().getAttribute('href'), report.url);
+  const previews = list.getByRole('button', { name: /^预览/ });
+  assert.equal(await previews.count(), 2);
+  assert.match(await previews.first().locator('img').getAttribute('src'), /103\.jpg/);
+  assert.ok(await list.evaluate(el => el.scrollWidth <= el.clientWidth + 1));
+  await previews.first().click();
+  const viewer = page.getByRole('dialog', { name: '媒体查看器' });
+  await viewer.getByText('1 / 2 · 文章配图').waitFor();
+  await page.keyboard.press('ArrowRight');
+  await viewer.getByText('2 / 2 · 文章配图').waitFor();
+  assert.equal(new URL(page.url()).searchParams.get('photoId'), '101');
+  await button(viewer, '关闭').click();
+  await toggle.click();
+  assert.equal(await list.getByRole('link').count(), 0);
+  assert.deepEqual(data.calls.map(item => item.path), ['/albums/8/articles', '/albums/8/article-photos']);
 }
 
 async function checkFit(dialog) {
@@ -347,6 +381,8 @@ async function main() {
   const browser = await chromium.launch({ executablePath: process.env.CHROMIUM_PATH || undefined });
   try {
     for (const scenario of [
+      { width: 1280, allowed: true, unitId: 11, visible: true, articles: true },
+      { width: 320, allowed: true, unitId: 11, visible: true, articles: true },
       { width: 1280, allowed: false, unitId: 11, visible: false },
       { width: 320, allowed: true, unitId: 12, visible: false },
       { width: 1280, allowed: true, unitId: '11', visible: true },
@@ -359,7 +395,8 @@ async function main() {
         isMobile: width === 320, hasTouch: width === 320, reducedMotion: width === 320 ? 'reduce' : 'no-preference' });
       try {
         const data = await setup(page, app, scenario);
-        if (scenario.intel) await verifyIntel(page, data, scenario.readOnly);
+        if (scenario.articles) await verifyArticles(page, data);
+        else if (scenario.intel) await verifyIntel(page, data, scenario.readOnly);
         else if (visible) await verify(page, data);
         assert.deepEqual(data.errors, []);
         console.log('活动资料相册组件通过', scenario);

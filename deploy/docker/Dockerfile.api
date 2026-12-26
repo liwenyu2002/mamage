@@ -23,7 +23,7 @@ RUN npm ci --omit=dev --no-audit --no-fund \
     && rm -rf /var/lib/apt/lists/* /root/.npm
 RUN python3 -m venv /opt/python \
     && /opt/python/bin/pip install --no-cache-dir pip==25.3 \
-    && /opt/python/bin/pip install --no-cache-dir numpy==2.2.6 Pillow==11.3.0 \
+    && /opt/python/bin/pip install --no-cache-dir numpy==2.2.6 Pillow==11.3.0 opencv-python-headless==4.10.0.84 \
     && /opt/python/bin/pip install --no-cache-dir --index-url https://download.pytorch.org/whl/cpu torch==2.8.0 torchvision==0.23.0 \
     && /opt/python/bin/python -c 'from torchvision.models import resnet50, ResNet50_Weights; resnet50(weights=ResNet50_Weights.IMAGENET1K_V2)' \
     && chmod -R a+rX /opt/mamage-models /opt/playwright

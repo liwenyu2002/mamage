@@ -32,7 +32,7 @@ async function seed(db) {
   }
 }
 
-async function sandbox(run, intelFeeds = new Map()) {
+async function sandbox(run, intelFeeds = new Map(), matchArticlePhotos) {
   if (!socketPath || !path.isAbsolute(socketPath) || !fs.statSync(socketPath).isSocket()) throw Error('A local test socket is required');
   const name = 'mamage_activity_test_' + crypto.randomBytes(8).toString('hex');
   const conn = { socketPath, user: 'root', charset: 'utf8mb4' };
@@ -45,9 +45,9 @@ async function sandbox(run, intelFeeds = new Map()) {
     const app = express();
     app.use(express.json());
     const { createRouter } = require('../routes/activity_assets');
-    app.use('/api/activity-assets', createRouter({ pool: db, intelFeeds,
+    app.use('/api/activity-assets', createRouter({ pool: db, intelFeeds, matchArticlePhotos,
       requirePermission: (req, res, next) => req.get('x-test-denied') ? res.sendStatus(403) : next(),
-      resolveWorkspace: req => ({ userId: Number(req.get('x-test-user') || 7), enabled: true, orgId: 10,
+      resolveWorkspace: req => ({ userId: Number(req.get('x-test-user') || 7), enabled: true, orgId: 10, ownPhotosOnly: !!req.get('x-test-own'),
         unitId: Number(req.get('x-test-unit') || 20), role: req.get('x-test-role') || 'manager' }) }));
     server = app.listen(0, '127.0.0.1');
     await once(server, 'listening');

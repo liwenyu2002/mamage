@@ -1,0 +1,122 @@
+"""Compare one bounded batch of local thumbnails. No network, files, or model downloads."""
+import base64
+from collections import Counter
+import json
+import sys
+
+import cv2 as cv
+import numpy as np
+
+cv.setNumThreads(1)
+cv.setRNGSeed(8362)
+detector = cv.SIFT_create(nfeatures=450, contrastThreshold=0.025)
+matcher = cv.BFMatcher(cv.NORM_L2)
+
+
+def features(gray):
+    keypoints, descriptors = detector.detectAndCompute(gray, None)
+    if descriptors is None:
+        descriptors = np.empty((0, 128), np.float32)
+    points = np.float32([p.pt for p in keypoints]).reshape(-1, 2)
+    desc = np.sqrt(descriptors / np.maximum(descriptors.sum(axis=1, keepdims=True), 1e-6))
+    return gray, points, desc
+
+
+def verify(query, gallery):
+    # Reject an accidental match on a single logo, podium, or background.
+    im, pts, desc = query
+    target, ref, train = gallery
+    if min(len(desc), len(train)) < 8:
+        return None
+    pairs = [a for a, b in matcher.knnMatch(desc, train, k=2) if a.distance < 0.79 * b.distance]
+    unique = {p.trainIdx: p for p in sorted(pairs, key=lambda x: -x.distance)}
+    if len(unique) < 8:
+        return None
+    a = np.float32([pts[p.queryIdx] for p in unique.values()])
+    b = np.float32([ref[p.trainIdx] for p in unique.values()])
+    matrix, mask = cv.estimateAffinePartial2D(a, b, method=cv.RANSAC, ransacReprojThreshold=2.6, maxIters=700)
+    if matrix is None or mask.sum() < 8:
+        return None
+    keep = a[mask.ravel().astype(bool)]
+    h, w = im.shape
+    hull = cv.contourArea(cv.convexHull(keep)) / (h*w)
+    if hull < .045:
+        return None
+    flags = cv.INTER_LINEAR | cv.WARP_INVERSE_MAP
+    aligned = cv.warpAffine(target, matrix, (w, h), flags=flags)
+    valid = cv.warpAffine(np.ones(target.shape, np.uint8), matrix, (w, h), flags=flags)
+    if valid.mean() < .74:
+        return None
+    valid = cv.erode(valid, np.ones((9, 9), np.uint8)).astype(bool)
+    if valid.sum() < 512:
+        return None
+    def corr(a, b):
+        x, y = a[valid].astype(np.float32), b[valid].astype(np.float32)
+        x -= x.mean()
+        y -= y.mean()
+        return float((x*y).sum() / max(1., np.sqrt((x*x).sum() * (y*y).sum())))
+    def edges(image):
+        return cv.subtract(cv.GaussianBlur(image, (3, 3), .7), cv.GaussianBlur(image, (13, 13), 2.5), dtype=cv.CV_32F)
+    intensity, detail = corr(im, aligned), corr(edges(im), edges(aligned))
+    if intensity < .68 or detail < .40:
+        return None
+    support = len(keep)/len(a)
+    # A stage or presentation screen can match across a burst. Check for
+    # localized differences as well as geometric and global similarity.
+    delta = cv.absdiff(cv.GaussianBlur(im,(5,5),1.2), cv.GaussianBlur(aligned,(5,5),1.2))
+    delta[~valid] = 0
+    local_error = float(np.percentile(cv.blur(delta,(16,16))[valid], 99.5))
+    score = .36 * intensity + .44 * detail + .10 * min(len(keep)/60., 1.) + .10 * min(hull/.35, 1.)
+    reliable = (intensity > .967 and detail > .86 and len(keep) >= 20 and hull > .13
+                and support > .5 and local_error < 7 and valid.mean() > .91)
+    return score, bool(reliable)
+
+
+class LocalIndex:
+    def __init__(self, samples):
+        self.samples = samples
+        self.owner = np.repeat(np.arange(len(samples)), [len(g[2]) for g in self.samples])
+        self.search = cv.flann_Index(np.vstack([s[2] for s in self.samples]), dict(algorithm=1, trees=4))
+
+    def rank(self, sample):
+        if len(sample[2]) < 8:
+            return []
+        indices, distances = self.search.knnSearch(sample[2], 3, params=dict(checks=40))
+        weights = Counter()
+        for ids, distances_sq in zip(indices, distances):
+            weight = 3 if distances_sq[0] < .64 * distances_sq[-1] else 1
+            weights[int(self.owner[ids[0]])] += weight
+            weights[int(self.owner[ids[1]])] += .25
+        pool = []
+        for i, _ in weights.most_common(8):
+            result = verify(sample, self.samples[i])
+            if result:
+                pool.append((*result, int(i)))
+        return sorted(pool, reverse=True)[:2]
+
+
+def decode(data):
+    image = cv.imdecode(np.frombuffer(base64.b64decode(data), np.uint8), cv.IMREAD_GRAYSCALE)
+    return features(image)
+
+
+def compare(batch):
+    # Never compete across unrelated timeline sections. Extract a gallery image only once.
+    gallery = batch["gallery"]
+    samples = [decode(item["data"]) for item in gallery]
+    queries = batch["queries"]
+    results = [[] for _ in queries]
+    for section in dict.fromkeys(q["section"] for q in queries):
+        eligible = [i for i, p in enumerate(gallery) if section is None or p["section"] == section]
+        if sum(len(samples[i][2]) for i in eligible) < 4:
+            continue
+        index = LocalIndex([samples[i] for i in eligible])
+        for n, q in enumerate(queries):
+            if q["section"] == section:
+                results[n] = [(score, reliable, gallery[eligible[i]]["id"])
+                              for score, reliable, i in index.rank(decode(q["data"]))]
+    return results
+
+
+if __name__ == "__main__":
+    json.dump(compare(json.load(sys.stdin)), sys.stdout)
