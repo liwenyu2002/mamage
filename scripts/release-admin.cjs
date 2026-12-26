@@ -3,14 +3,15 @@ const {execFileSync} = require('node:child_process');
 const {targetOptions} = require('./deploy-kubernetes.cjs');
 const commands = {
   plan:'release-retention.cjs',
+  'plan-failed':'release-retention.cjs --plan-failed',
   apply:'release-retention.cjs --apply',
   restore:'release-retention.cjs --restore',
 };
 const action = process.argv[2];
-if (!Object.hasOwn(commands,action)) throw Error('Use plan, apply or restore');
+if (!Object.hasOwn(commands,action)) throw Error('Use plan, plan-failed, apply or restore');
 const {host,namespace,release} = targetOptions();
 if (host!=='ubuntu@10.1.131.37'||namespace!=='mamage'||release!=='school') throw Error('School target required');
-const scripts = ['deploy-kubernetes','check-publish','release-retention','release-capacity','verify-release-backup'].map(file=>file+'.cjs');
+const scripts = ['deploy-kubernetes','check-publish','release-retention','release-capacity','release-attempts','verify-release-backup'].map(file=>file+'.cjs');
 const input = execFileSync('tar',['-cf','-',...scripts],{cwd:__dirname,env:{...process.env,COPYFILE_DISABLE:'1'}});
 execFileSync('ssh',['-o','BatchMode=yes','-o','ConnectTimeout=10',host,`set -eu
 umask 077

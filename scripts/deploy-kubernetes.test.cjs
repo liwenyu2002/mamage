@@ -14,6 +14,7 @@ const {
 } = require('./deploy-kubernetes-remote.cjs');
 const { assertLegacyHandoff } = require('./deploy-remote.cjs');
 const { news009, upload010, news011, archive012, photoIndex013 } = require('./maintenance-release-preflight.cjs');
+const activityWebProgress014 = '20261226_014_activity_web_progress.sql';
 test('deployment uses the school cluster, validates targets and only accepts immutable native bases', () => {
   assert.equal(targetOptions({}).host, 'ubuntu@10.1.131.37');
   for (const env of [{ MAMAGE_DEPLOY_HOST: 'host;exit' }, { MAMAGE_NAMESPACE: '../db' }, { MAMAGE_COMPAT_BASE_IMAGE: 'api:latest' }]) {
@@ -45,7 +46,7 @@ test('preflight checks the candidate migration list against the live database le
     write('new.SQL');
     assert.throws(() => assertReleaseMigrations(['old.sql'], dir), /new\.SQL/);
     assert.doesNotThrow(() => assertReleaseMigrations(['old.sql', 'new.SQL', 'later.sql'], dir));
-    for (const protectedMigration of [news009, upload010, news011, archive012]) {
+    for (const protectedMigration of [news009, upload010, news011, archive012, activityWebProgress014]) {
       assert.throws(() => assertReleaseMigrations(['old.sql','new.SQL',protectedMigration], dir), /cannot roll back across protected migrations/);
     }
     assert.doesNotThrow(() => assertReleaseMigrations(['old.sql','new.SQL',photoIndex013], dir));
@@ -150,6 +151,34 @@ test('010 and 012 require compatible write paths even with identical SQL and an 
   older.writeOverlap();
   current.write('scripts/migrations/' + photoIndex013, 'SELECT 1;');
   assert.doesNotThrow(() => assertReleaseSourceCompatibility(older.root, current.root));
+});
+
+test('014 requires both releases to understand visual checkpoints and media revisions', t => {
+  const before = workerFixture(t, [photoIndex013]);
+  const current = workerFixture(t, [photoIndex013, activityWebProgress014]);
+  const next = workerFixture(t, [photoIndex013, activityWebProgress014]);
+  const compatible = ({write}, extra = '') => {
+    write('lib/activity_web_worker.js', 'if (job.localDue) await dao.markVisualProgress(db, job, now);' + extra);
+    write('lib/queries/activity_web.js', 'p.activity_media_version>? UPDATE activity_web_polls SET last_visual_at=?,last_visual_photo=?');
+    write('lib/queries/activity_web_album.js', 'SELECT p.activity_media_version AS photoVersion');
+  };
+  compatible(current);
+  compatible(next, '\n// Different release with the same worker contract');
+  const requirements = workerRequirements(current.directory);
+  assert.deepEqual(requirements.map(({migration}) => migration), [activityWebProgress014]);
+  assert.throws(() => assertReleaseMigrations([photoIndex013], current.directory), /separately verify candidate database migrations.*014/);
+  assert.doesNotThrow(() => assertReleaseMigrations([photoIndex013, activityWebProgress014], current.directory));
+  assert.throws(() => assertReleaseSourceCompatibility(before.root, current.root), /separate handoff.*014/);
+  assert.throws(() => assertReleaseSourceCompatibility(current.root, before.root), /separate handoff.*014/);
+  assert.doesNotThrow(() => assertReleaseSourceCompatibility(current.root, next.root));
+  assert.doesNotThrow(() => assertReleaseSourceCompatibility(next.root, current.root));
+  next.write('lib/activity_web_worker.js', 'if (job.localDue) await dao.scheduleAgain(db, job);');
+  assert.deepEqual(incompatibleWorkerMigrations(next.root, requirements), [activityWebProgress014]);
+  const process = {name:'mamage-server',pm2_env:{pm_cwd:current.root}};
+  assert.throws(() => assertLegacyHandoff([process], next.root), /separate handoff.*014/);
+  compatible(next);
+  next.write('scripts/migrations/' + activityWebProgress014, 'SELECT 2;');
+  assert.throws(() => assertReleaseSourceCompatibility(current.root, next.root), /separate handoff.*014/);
 });
 
 test('legacy deployment and rollback check every PM2 API process against the target release', t => {
@@ -604,7 +633,7 @@ test('release preflight blocks a previous guard already labeled for traffic befo
   assert.equal(execute.mock.callCount(), 1);
 });
 
-test('remote main blocks a legacy worker before ledger, Docker, Helm or guard changes', async t => {
+test('remote main blocks a pre-014 worker before ledger, Docker, Helm or guard changes', async t => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'mamage-worker-gate-'));
   t.after(() => fs.rmSync(home,{recursive:true,force:true}));
   t.mock.method(os, 'homedir', () => home);
@@ -617,7 +646,8 @@ test('remote main blocks a legacy worker before ledger, Docker, Helm or guard ch
     calls.push([command,resource]);
     if (command === 'exec') {
       assert.equal(resource,'pod/api-a');
-      return JSON.stringify([news009]);
+      assert.ok(args.at(-1).includes(activityWebProgress014));
+      return JSON.stringify([activityWebProgress014]);
     }
     assert.equal(command,'get');
     if (resource === 'pods') return JSON.stringify({items:argument === '-l' ? pods : []});

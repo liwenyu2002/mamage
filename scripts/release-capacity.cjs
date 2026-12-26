@@ -37,26 +37,39 @@ function imageStorage(run) {
   return { snapshots: [...new Set(paths)], content: [...new Set(content)] };
 }
 
+function storageBudget(run, reservations) {
+  const budgets = new Map();
+  for (const {directory, amount, label} of reservations) {
+    const {device, free} = filesystem(run, directory);
+    assert.match(device, /^\d+$/, 'Cannot identify storage device: ' + directory);
+    const budget = budgets.get(device) ?? {device, free, need:GiB, labels:[]};
+    budget.free = Math.min(free, budget.free);
+    budget.need += bytes(amount, label);
+    assert.ok(Number.isSafeInteger(budget.need), 'Storage budget overflow');
+    budget.labels.push(label + ' (' + directory + ')');
+    budgets.set(device, budget);
+  }
+  return [...budgets.values()];
+}
+
+function assertStorageBudget(budgets) {
+  for (const {free,need,labels} of budgets) requireSpace(free, need, labels.join(' + '));
+}
+
+function importReservations(storage, archive, imageBytes, snapshotBytes) {
+  // Assume a complete content copy and an unpacked copy on each possible store.
+  return [
+    ...storage.content.map(directory => ({directory, amount:imageBytes, label:'K3s image content'})),
+    ...storage.snapshots.map(directory => ({directory, amount:imageBytes, label:'K3s unpacked layers'})),
+    {directory:archive, amount:snapshotBytes, label:'release archive'},
+  ];
+}
+
 function checkImageImport(run, storage, archive, tag, snapshotBytes) {
   const total = ['api', 'web'].reduce((sum, component) => sum + bytes(
     run('docker', 'image', 'inspect', '--format', '{{.Size}}', 'mamage-' + component + ':' + tag).trim(),
     component + ' image size'), 0);
-  const budgets = new Map();
-  const reserve = (directory, amount, label) => {
-    const { device, free } = filesystem(run, directory);
-    assert.match(device, /^\d+$/, 'Cannot identify storage device: ' + directory);
-    const budget = budgets.get(device) ?? {free, need:GiB, labels:[]};
-    budget.free = Math.min(free, budget.free);
-    budget.need += amount;
-    budget.labels.push(label + ' (' + directory + ')');
-    budgets.set(device, budget);
-  };
-  // Budget a full copy for content and one for unpacked snapshots. Do not
-  // depend on deduplication, build-cache eviction, or reclaiming rollback images.
-  for (const directory of storage.content) reserve(directory, total, 'K3s image content');
-  for (const directory of storage.snapshots) reserve(directory, total, 'K3s unpacked layers');
-  reserve(archive, bytes(snapshotBytes, 'snapshot reserve'), 'release archive');
-  for (const {free,need,labels} of budgets.values()) requireSpace(free, need, labels.join(' + '));
+  assertStorageBudget(storageBudget(run, importReservations(storage, archive, total, snapshotBytes)));
 }
 
 function checkWebAssets(kube, deployment, directory, guards) {
@@ -122,4 +135,4 @@ function checkRestoreCapacity(run, kube, release, now = Date.now()) {
   requireSpace(filesystem(run, tmp).free, peak, 'Kubelet emptyDir filesystem ' + tmp);
 }
 
-module.exports = { GiB, bytes, databaseSizeSQL, imageStorage, checkImageImport, checkWebAssets, checkRestoreCapacity };
+module.exports = { GiB, bytes, databaseSizeSQL, imageStorage, checkImageImport, checkWebAssets, checkRestoreCapacity, storageBudget, assertStorageBudget, importReservations };

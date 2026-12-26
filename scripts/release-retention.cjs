@@ -323,10 +323,18 @@ if (require.main === module) {
   const lock = path.join(os.homedir(),'mamage-deploy/kubernetes-release.lock');
   const apply = process.argv[2]==='--apply';
   const drill = process.argv[2]==='--restore';
+  const failed = process.argv[2]==='--plan-failed';
   const fd = fs.openSync(lock,'wx',0o600);
   try {
     fs.writeFileSync(fd,JSON.stringify({pid:process.pid,retention:true}));
-    if (drill) {
+    if (failed) {
+      assert.equal(options.host, 'ubuntu@10.1.131.37');
+      assert.equal(options.namespace, 'mamage');
+      assert.equal(options.release, 'school');
+      const home = os.homedir();
+      const run = (...args) => execFileSync('sudo',['-n',...args],{encoding:'utf8',timeout:120000,maxBuffer:16*1024*1024});
+      console.log(JSON.stringify(require('./release-attempts.cjs').failedBuildPlan(path.join(home,'mamage-deploy'), home, run)));
+    } else if (drill) {
       const run = (...args) => execFileSync('sudo',['-n',...args],
         {encoding:'utf8',timeout:120000,maxBuffer:16*1024*1024});
       const kube = (...args) => run('k3s','kubectl','-n',options.namespace,...args);

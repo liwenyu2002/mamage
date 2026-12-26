@@ -372,3 +372,234 @@ test('legacy cleanup retries only a verified remaining tag after snapshot retire
   fs.writeFileSync(path.join(record.archive,'.keep'),'hold');
   assert.ok(!result().remove.some(item=>item.ref===web));
 });
+
+test('pre-build capacity separates cold, compatible, refresh and same-SHA retry estimates', () => {
+  const { GiB } = require('./release-capacity.cjs');
+  const { planBuildBudget, assertBuildBudget } = require('./release-build-budget.cjs');
+  const paths = {dockerRoot:'/docker', storage:{content:['/content'], snapshots:['/snapshots']},
+    archive:'/archive', sources:{api:'/api', web:'/web'}, snapshotBytes:2*GiB};
+  const devices = {'/docker':'1','/content':'1','/snapshots':'1','/archive':'1'};
+  let free = 24 * GiB;
+  const run = (...args) => {
+    if (args[0] === 'stat') return devices[args.at(-1)];
+    if (args[0] === 'df') return 'Avail\n' + free;
+    if (args[0] === 'du') return '512\t' + args.at(-1);
+    assert.deepEqual(args.slice(0,5), ['docker','image','inspect','--format','{{.Size}}']);
+    return String(3*GiB);
+  };
+  const cold = planBuildBudget(run, paths);
+  const compat = planBuildBudget(run, {...paths, compatibility:true});
+  const refresh = planBuildBudget(run, {...paths, compatibility:true, apiBase:'pinned'});
+  assert.equal(cold.mode, 'cold');
+  assert.equal(compat.mode, 'compatible');
+  assert.equal(refresh.mode, 'refresh');
+  assert.ok(refresh.devices[0].need < cold.devices[0].need && cold.devices[0].need < compat.devices[0].need);
+  assertBuildBudget(cold);
+  assert.throws(() => assertBuildBudget(compat), /Docker compatible build.*K3s image content.*unpacked layers.*release archive/);
+
+  devices['/content'] = '2';
+  devices['/snapshots'] = '3';
+  devices['/archive'] = '4';
+  assertBuildBudget(planBuildBudget(run, {...paths, compatibility:true}));
+  const attempts = [{archive:'/old-attempt', outputs:{api:{size:7*GiB}}}];
+  const retry = planBuildBudget(run, {...paths, attempts});
+  assert.equal(retry.retry, true);
+  assert.deepEqual(retry.priorAttempts, ['/old-attempt']);
+  assert.equal(retry.api, 7*GiB);
+  assert.equal(retry.devices.find(device => device.device === '1').need, 7*GiB + cold.web + cold.work + GiB);
+  free = 7*GiB;
+  assert.throws(() => assertBuildBudget(planBuildBudget(run, {...paths, attempts})), /Docker cold build/);
+});
+
+function failedBuildFixture(t) {
+  const home = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()),'mamage-failed-build-'));
+  t.after(() => fs.rmSync(home,{recursive:true,force:true}));
+  const root = path.join(home,'mamage-deploy');
+  const sha = 'a'.repeat(40);
+  const id = 'sha256:' + 'b'.repeat(64);
+  const write = (dir,name,value) => fs.writeFileSync(path.join(dir,name),JSON.stringify(value),{mode:0o600});
+  function add(counter, phase = 'build', sharedStage) {
+    const time = String(1700000000000 + counter);
+    const archive = path.join(root,'releases',sha + '-' + time);
+    fs.mkdirSync(archive,{recursive:true,mode:0o700});
+    const tag = 'release-' + sha.slice(0,12) + '-' + time + '-1234567890abcdef';
+    write(archive,'attention.json',{error:'fixture failure'});
+    write(archive,'candidate-tag.json',{tag});
+    write(archive,'build-attempt.json',{sha,tag,phase});
+    const stageId = sharedStage || sha + '-' + time + '-fedcba0987654321';
+    const stage = path.join(home,'mamage-releases',stageId);
+    const source = path.join(stage,'source');
+    fs.mkdirSync(source,{recursive:true,mode:0o700});
+    fs.writeFileSync(path.join(stage,'.source-stage'),stageId,{mode:0o600});
+    write(archive,'source-stage.json',{stageId,path:source});
+    const output = {ref:'mamage-api:' + tag,id,size:4096};
+    write(archive,'build-output-api.json',output);
+    return {archive,source,stageId,tag,output};
+  }
+  return { home, root, sha, id, write, add };
+}
+
+function sharedDiskBudget({root, sha}, archive, free, options = {}) {
+  const { GiB } = require('./release-capacity.cjs');
+  const { failedAttempts } = require('./release-attempts.cjs');
+  const { planBuildBudget } = require('./release-build-budget.cjs');
+  const run = (...args) => {
+    if (args[0] === 'stat') return '3';
+    if (args[0] === 'df') return 'Avail\n' + free;
+    if (args[0] === 'du') return GiB / 8 + '\t' + args.at(-1);
+    assert.deepEqual(args.slice(0,5), ['docker','image','inspect','--format','{{.Size}}']);
+    return String(3 * GiB);
+  };
+  return planBuildBudget(run, {
+    dockerRoot:'/docker', storage:{content:['/content'], snapshots:['/snapshots']},
+    archive, sources:{api:'/api', web:'/web'}, snapshotBytes:2 * GiB,
+    attempts:failedAttempts(root, sha), ...options,
+  });
+}
+
+test('interrupted builds inform the next budget but never nominate artifacts or count the active attempt', t => {
+  const { GiB } = require('./release-capacity.cjs');
+  const { assertBuildBudget } = require('./release-build-budget.cjs');
+  const { failedBuildPlan } = require('./release-attempts.cjs');
+  const fixture = failedBuildFixture(t);
+  const { root, home, add, write } = fixture;
+  const first = add(1);
+  fs.unlinkSync(path.join(first.archive,'attention.json'));
+  write(first.archive,'build-output-api.json',{...first.output,size:7 * GiB});
+  const report = failedBuildPlan(root,home,() => assert.fail('No cleanup inventory needed'));
+  assert.deepEqual(report.potential,[]);
+  assert.deepEqual(report.manualReview.map(row=>row.archive),[first.archive]);
+
+  const current = add(2);
+  fs.unlinkSync(path.join(current.archive,'attention.json'));
+  fs.unlinkSync(path.join(current.archive,'build-output-api.json'));
+  const retry = sharedDiskBudget(fixture,current.archive,25 * GiB);
+  assert.deepEqual(retry.priorAttempts,[first.archive]);
+  assert.equal(retry.devices[0].need,31.25 * GiB);
+  assert.throws(() => assertBuildBudget(retry),/Docker cold build/);
+});
+
+test('same-SHA retries reuse measured sizes only for the matching build mode and component base', t => {
+  const { GiB } = require('./release-capacity.cjs');
+  const { assertBuildBudget } = require('./release-build-budget.cjs');
+  const fixture = failedBuildFixture(t);
+  const { add, write } = fixture;
+  const free = 20 * GiB;
+  const apiBase = 'sha256:' + '1'.repeat(64);
+  const webBase = 'sha256:' + '2'.repeat(64);
+  const compatible = add(1);
+  write(compatible.archive,'build-budget.json',{mode:'compatible'});
+  write(compatible.archive,'build-output-api.json',{...compatible.output,size:7 * GiB});
+  const refresh = add(2);
+  const fresh = sharedDiskBudget(fixture,refresh.archive,free,{apiBase,compatibility:true});
+  assert.equal(fresh.devices[0].need,16 * GiB);
+  assertBuildBudget(fresh);
+  assert.equal(sharedDiskBudget(fixture,refresh.archive,free,{compatibility:true}).api,7 * GiB);
+  assert.equal(sharedDiskBudget(fixture,refresh.archive,free).api,4.25 * GiB);
+
+  write(refresh.archive,'build-budget.json',sharedDiskBudget(fixture,refresh.archive,free,{apiBase, webBase}));
+  write(refresh.archive,'build-output-api.json',{...refresh.output,size:6 * GiB});
+  write(refresh.archive,'build-output-web.json',{...refresh.output,ref:'mamage-web:'+refresh.tag,size:5 * GiB});
+  const retry = (api,web) => sharedDiskBudget(fixture,'/next',free,{apiBase:api,webBase:web});
+  const other = 'sha256:' + '3'.repeat(64);
+  assert.equal(retry(apiBase,other).api,6 * GiB);
+  assert.equal(retry(apiBase,other).web,3.25 * GiB);
+  assert.equal(retry(other,webBase).api,3.25 * GiB);
+  assert.equal(retry(other,webBase).web,5 * GiB);
+  assert.deepEqual(retry(apiBase,webBase),retry(apiBase,webBase));
+});
+
+test('a source shared across retries is counted once and any protected owner vetoes its nomination', t => {
+  const { failedBuildPlan, recordImportStart } = require('./release-attempts.cjs');
+  const { GiB } = require('./release-capacity.cjs');
+  const { root, home, add, write, sha } = failedBuildFixture(t);
+  const shared = add(1);
+  add(2,'build',shared.stageId);
+  const pair = i => add(i + 1,'build',add(i).stageId);
+  write(pair(3).archive,'.keep',true);
+  const imported = pair(5);
+  recordImportStart(imported.archive,sha,imported.tag);
+  const completed = pair(7);
+  write(completed.archive,'receipt.json',{sha,stageId:completed.stageId,dataVerified:true});
+  const interrupted = pair(9);
+  fs.unlinkSync(path.join(interrupted.archive,'attention.json'));
+  const inContainerd = pair(11);
+  const current = add(13);
+  write(root,'current-kubernetes-release.json',{sha,archive:path.join(root,'other'),stageId:current.stageId});
+  const measured = [];
+  const run = (...args) => {
+    switch (args.slice(0,3).join(' ')) {
+      case 'docker image ls':
+      case 'docker ps -aq': return '';
+      case 'k3s ctr images': return 'REF TYPE DIGEST\ndocker.io/library/' + inContainerd.output.ref + ' manifest digest';
+      case 'du -s -B1':
+        measured.push(args.at(-1));
+        return GiB / 2 + '\t' + args.at(-1);
+      default: assert.fail('Unexpected command ' + JSON.stringify(args));
+    }
+  };
+  const report = failedBuildPlan(root,home,run);
+  assert.deepEqual(measured,[shared.source]);
+  assert.deepEqual(report.potential,[{archive:shared.archive, source:shared.source, sourceBytes:GiB / 2, tags:[]}]);
+  assert.deepEqual(failedBuildPlan(root,home,run),report);
+});
+
+test('failed build cleanup inventory is read-only and requires exact owned artifacts before import', t => {
+  const { failedBuildPlan, failedAttempts, recordImportStart } = require('./release-attempts.cjs');
+  const { home, root, sha, id, write, add } = failedBuildFixture(t);
+  const eligible = add(1);
+  const imported = add(2,'import');
+  const kept = add(3);
+  write(kept.archive,'.keep',true);
+  const stalePhase = add(4);
+  recordImportStart(stalePhase.archive, sha, stalePhase.output.ref.split(':')[1]);
+  const actualImport = add(5);
+  const success = add(6);
+  write(success.archive,'receipt.json',{dataVerified:true});
+  const unsafeSource = add(7);
+  fs.rmdirSync(unsafeSource.source);
+  fs.symlinkSync(eligible.source,unsafeSource.source);
+  const calls = [];
+  let live = false, rewritten = false;
+  const run = (...args) => {
+    calls.push(args);
+    switch (args.slice(0,3).join(' ')) {
+      case 'docker image ls': return eligible.output.ref + ' ' + id;
+      case 'docker ps -aq': return live ? 'f'.repeat(64) : '';
+      case 'docker container inspect': return id;
+      case 'docker image inspect': return JSON.stringify({Id:id, Size:4096,
+        Config:{Labels:{'org.opencontainers.image.revision':rewritten ? 'c'.repeat(40) : sha}}});
+      case 'k3s ctr images': return 'REF TYPE DIGEST\ndocker.io/library/' + actualImport.output.ref + ' manifest digest';
+      case 'du -s -B1': return '8192\t' + eligible.source;
+      default: assert.fail('Unexpected command ' + JSON.stringify(args));
+    }
+  };
+  assert.equal(failedAttempts(root,sha).length,6);
+  const report = failedBuildPlan(root,home,run);
+  assert.equal(report.readOnly,true);
+  assert.deepEqual(report.potential,[{archive:eligible.archive, source:eligible.source, sourceBytes:8192, tags:[eligible.output]}]);
+  assert.deepEqual(new Set(report.manualReview.map(row=>row.archive)),
+    new Set([imported.archive,kept.archive,stalePhase.archive,actualImport.archive,unsafeSource.archive]));
+  live = true;
+  assert.deepEqual(failedBuildPlan(root,home,run).potential[0].tags,[]);
+  live = false;
+  rewritten = true;
+  assert.deepEqual(failedBuildPlan(root,home,run).potential[0].tags,[]);
+  assert.ok(calls.every(args => !args.some(arg => ['rm','rmi','prune'].includes(arg))));
+  assert.ok(fs.existsSync(eligible.source) && fs.existsSync(success.archive));
+});
+
+test('compatible-build failure records the completed intermediate image without nominating an unbuilt final image', () => {
+  const { buildReleaseApi } = require('./deploy-kubernetes-remote.cjs');
+  const outputs = [];
+  const failCompilation = (stage) => {
+    if (stage === 'api-compatible-build') throw Error('Fixture compilation failure');
+  };
+  assert.throws(() => buildReleaseApi(() => assert.fail('Unexpected cleanup'), failCompilation, {
+    compatibility:true, sha:'a'.repeat(40), tag:'fixture', onBuilt:kind => outputs.push(kind),
+  }), /Fixture compilation failure/);
+  assert.deepEqual(outputs,['api-base']);
+
+  const source = fs.readFileSync(require.resolve('./deploy-kubernetes-remote.cjs'),'utf8');
+  assert.match(source, /assertBuildBudget\(budget\)[\s\S]*buildReleaseApi\(run, logRun, \{ apiBase,[\s\S]*checkImageImport\(storage,[\s\S]*recordImportStart\(archive,[\s\S]*importReleaseImage\(/);
+});

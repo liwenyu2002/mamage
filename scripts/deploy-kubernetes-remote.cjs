@@ -9,7 +9,17 @@ const { listMigrationFiles, MIGRATIONS_DIR } = require('../apps/server/lib/migra
 const { guardSensitiveMigrations, news009, upload010, news011, archive012 } = require('./maintenance-release-preflight.cjs');
 const { containerdTargets, dockerConfig, verifyContainerdConfig } = require('./release-retention.cjs');
 const { GiB, bytes, databaseSizeSQL, imageStorage, checkImageImport, checkWebAssets } = require('./release-capacity.cjs');
+const { planBuildBudget, assertBuildBudget } = require('./release-build-budget.cjs');
+const { buildOutput, recordImportStart, failedAttempts } = require('./release-attempts.cjs');
 const { assertNoTransitionGuards, releaseCapacity, trafficLabel, verifiedApiLabel, releaseName } = require('./deploy-kubernetes.cjs');
+
+const activityWebProgress014 = '20261226_014_activity_web_progress.sql';
+
+function protectedReleaseMigrations(names) {
+  const writeContracts = new Set(guardSensitiveMigrations(names));
+  // 014 changes the activity-web worker's durable visual checkpoint and media versions.
+  return names.filter(name => writeContracts.has(name) || name === activityWebProgress014);
+}
 
 function merge(base, override) {
   const result = structuredClone(base);
@@ -23,7 +33,7 @@ function assertReleaseMigrations(applied, directory) {
   const expected = listMigrationFiles(directory);
   assert.ok(expected.length, 'No migration files found in candidate release');
   const recorded = new Set(applied);
-  const removed = guardSensitiveMigrations(applied).filter(file => !expected.includes(file));
+  const removed = protectedReleaseMigrations(applied).filter(file => !expected.includes(file));
   if (removed.length) throw Error('Ordinary release cannot roll back across protected migrations: ' + removed.join(', '));
   const missing = expected.filter(file => !recorded.has(file));
   if (missing.length) throw Error('Apply and separately verify candidate database migrations before releasing: ' + missing.join(', '));
@@ -50,10 +60,15 @@ const workerContracts = {
     'lib/queries/activity_assets.js': ['INSERT INTO activity_article_archive_images'],
     'lib/queries/activity_related_albums.js': ['INSERT INTO activity_article_archive_images'],
   },
+  [activityWebProgress014]: {
+    'lib/activity_web_worker.js': ['job.localDue', 'await dao.markVisualProgress('],
+    'lib/queries/activity_web.js': ['p.activity_media_version>', 'UPDATE activity_web_polls SET last_visual_at=?,last_visual_photo=?'],
+    'lib/queries/activity_web_album.js': ['p.activity_media_version AS photoVersion'],
+  },
 };
 
 function workerRequirements(directory = MIGRATIONS_DIR) {
-  return guardSensitiveMigrations(listMigrationFiles(directory)).map(migration => {
+  return protectedReleaseMigrations(listMigrationFiles(directory)).map(migration => {
     const markers = workerContracts[migration];
     assert.ok(markers, 'No online API compatibility check defined for ' + migration);
     const digest = createHash('sha256').update(fs.readFileSync(path.join(directory, migration))).digest('hex');
@@ -292,10 +307,13 @@ function scheduleGuardOnNode(spec, nodeName) {
   delete spec.nodeName;
 }
 
-function buildReleaseApi(run, logRun, { apiBase, compatibility, sha, tag }) {
+function buildReleaseApi(run, logRun, { apiBase, compatibility, sha, tag, onBuilt = () => {} }) {
   const image = 'mamage-api:' + tag;
-  const build = (log, dockerfile, target, args = []) => logRun(log, 'sudo', ['docker', 'build', ...args,
-    '--label', 'org.opencontainers.image.revision=' + sha, '-f', 'deploy/docker/Dockerfile.api' + dockerfile, '-t', target, '.']);
+  const build = (log, dockerfile, target, args = []) => {
+    logRun(log, 'sudo', ['docker', 'build', ...args,
+      '--label', 'org.opencontainers.image.revision=' + sha, '-f', 'deploy/docker/Dockerfile.api' + dockerfile, '-t', target, '.']);
+    onBuilt(target === image ? 'api' : 'api-base');
+  };
   if (apiBase) {
     build('api-build', '.refresh', image, ['--pull=false', '--build-arg', 'API_IMAGE=' + apiBase]);
     return;
@@ -667,10 +685,6 @@ async function main(sha = process.argv[2], options = JSON.parse(process.argv[3])
     const storage = (...args) => run('sudo', ['-n', ...args]);
     const imagePaths = imageStorage(storage);
     assert.ok(path.isAbsolute(dockerRoot), 'Cannot identify Docker storage directory');
-    const disk = fs.statfsSync(archive);
-    const dockerFree = Number(run('sudo', ['-n', 'df', '-B1', '--output=avail', '--', dockerRoot]).trim().split('\n').at(-1));
-    assert.ok(Number(disk.bavail) * Number(disk.bsize) >= 12 * 1024 ** 3, 'Need 12 GiB available at ' + archive);
-    assert.ok(dockerFree >= 12 * 1024 ** 3, 'Need 12 GiB available at ' + dockerRoot);
     const webName = releaseName(options.release) + '-web';
     const assetDirectory = path.join(root, 'release-web');
     const webGuards = Math.max(capacity.web.guards, next.web.replicaCount);
@@ -684,18 +698,36 @@ async function main(sha = process.argv[2], options = JSON.parse(process.argv[3])
     const db = database.target.database;
     const tag = candidateTag(sha);
     save('candidate-tag.json', {tag});
-    const localBase = (reference, component) => {
-      const id = run('sudo', ['docker', 'image', 'inspect', reference, '--format', '{{.Id}}']).trim();
+    save('build-attempt.json', {sha, tag, phase:'build'});
+    const measureDatabaseBytes = () => bytes(JSON.parse(node(`const {pool}=require('./db');
+      pool.query(${JSON.stringify(databaseSizeSQL)}).then(([[row]])=>console.log(JSON.stringify(row.bytes)))
+        .catch(e=>{console.error(e.code||e.name);process.exitCode=1}).finally(()=>pool.end());`)), 'current database size');
+    // Measure and tag the same immutable base even if a local reference moves.
+    const resolveBaseId = reference => {
+      if (!reference) return null;
+      const id = storage('docker', 'image', 'inspect', reference, '--format', '{{.Id}}').trim();
       assert.match(id, /^sha256:[a-f0-9]{64}$/);
       if (reference.startsWith('sha256:')) assert.equal(id, reference);
+      return id;
+    };
+    const budget = planBuildBudget(storage, {
+      dockerRoot, storage:imagePaths, archive, sources:{api:path.join(root,'apps/server'), web:assetDirectory},
+      apiBase:resolveBaseId(options.base), webBase:resolveBaseId(options.webBase), compatibility:options.compatibility,
+      snapshotBytes:Math.max(GiB, 2 * measureDatabaseBytes()), attempts:failedAttempts(path.join(home,'mamage-deploy'), sha),
+    });
+    save('build-budget.json', budget);
+    assertBuildBudget(budget);
+    const onBuilt = kind => save('build-output-' + kind + '.json', buildOutput(storage, kind, sha, tag));
+    const localBase = (id, component) => {
+      if (!id) return null;
       const alias = `mamage-${component}:verified-base-${id.slice(7, 19)}`;
       run('sudo', ['docker', 'tag', id, alias]);
       return alias;
     };
-    const apiBase = options.base ? localBase(options.base, 'api') : null;
-    const webBase = options.webBase ? localBase(options.webBase, 'web') : null;
+    const apiBase = localBase(budget.apiBaseId, 'api');
+    const webBase = localBase(budget.webBaseId, 'web');
     console.log('Building API and checking the actual native runtime');
-    buildReleaseApi(run, logRun, { apiBase, compatibility: options.compatibility, sha, tag });
+    buildReleaseApi(run, logRun, { apiBase, compatibility: options.compatibility, sha, tag, onBuilt });
     for (const script of ['verify_container_runtime.js', 'test_compatible_image_runtime.js']) {
       logRun('api-native-' + script, 'sudo', ['docker', 'run', '--rm', '--network=none', '--read-only', '--tmpfs', '/tmp', '--cap-drop', 'ALL',
         '-e', 'EXPECT_LEGACY_CPU=' + (options.compatibility ? '1' : '0'), 'mamage-api:' + tag, 'node', 'scripts/' + script]);
@@ -706,6 +738,7 @@ async function main(sha = process.argv[2], options = JSON.parse(process.argv[3])
     logRun('web-build', 'sudo', ['docker', 'build', '--pull=false',
       ...(webBase ? ['--build-arg', 'NGINX_IMAGE=' + webBase] : []), '--label', 'org.opencontainers.image.revision=' + sha,
       '-f', 'deploy/docker/Dockerfile.web.release', '-t', 'mamage-web:' + tag, '.']);
+    onBuilt('web');
     logRun('web-check', 'sudo', ['docker', 'run', '--rm', '--network=none', '--read-only', '--tmpfs', '/tmp', '--add-host', 'mamage-api:127.0.0.1', 'mamage-web:' + tag, 'nginx', '-t']);
     // Compare the complete served tree, including extra files inherited from a base.
     const listFiles = ['find', '.', '-type', 'f', '-exec', 'sha256sum', '{}', '+'];
@@ -714,10 +747,8 @@ async function main(sha = process.argv[2], options = JSON.parse(process.argv[3])
     const imageFiles = manifest(run('sudo', ['docker', 'run', '--rm', '--network=none', '--read-only',
       '-w', '/usr/share/nginx/html', '--entrypoint', listFiles[0], 'mamage-web:' + tag, ...listFiles.slice(1)]));
     assert.equal(imageFiles, artifactFiles, 'Web image file list or content differs from CI');
-    const databaseBytes = bytes(JSON.parse(node(`const {pool}=require('./db');
-      pool.query(${JSON.stringify(databaseSizeSQL)}).then(([[row]])=>console.log(JSON.stringify(row.bytes)))
-        .catch(e=>{console.error(e.code||e.name);process.exitCode=1}).finally(()=>pool.end());`)), 'current database size');
-    checkImageImport(storage, imagePaths, archive, tag, Math.max(GiB, 2 * databaseBytes));
+    checkImageImport(storage, imagePaths, archive, tag, Math.max(GiB, 2 * measureDatabaseBytes()));
+    recordImportStart(archive, sha, tag);
     const images = {};
     for (const component of ['api', 'web']) {
       console.log('Importing verified ' + component + ' image');

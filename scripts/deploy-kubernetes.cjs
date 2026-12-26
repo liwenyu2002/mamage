@@ -95,7 +95,7 @@ function releasePreflight(target, ssh, read) {
     test ! -e ~/mamage-deploy/kubernetes-release.lock || { echo "Release lock present"; exit 1; }
     free=$(df -B1 --output=avail ~/mamage-deploy | tail -1)
     echo "Available release space: $free bytes"
-    test "$free" -ge ${12*1024**3 + 64*1024**2} || { echo "Need 12 GiB plus staging space; run npm run release:plan"; exit 1; }
+    test "$free" -ge ${64*1024**2} || { echo "Need 64 MiB staging reserve before the full build budget check"; exit 1; }
     sudo -n k3s kubectl -n ${target.namespace} get deployment ${releaseName(target.release)}-api ${releaseName(target.release)}-web
     ${[target.base,target.webBase].filter(Boolean).map(id=>'sudo -n docker image inspect --format \'{{.Id}}\' '+quote(id)).join('\n')}
   `);
