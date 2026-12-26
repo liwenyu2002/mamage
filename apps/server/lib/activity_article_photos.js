@@ -1,5 +1,4 @@
 const { execFile } = require('node:child_process');
-const { randomUUID } = require('node:crypto');
 const path = require('node:path');
 const cheerio = require('cheerio');
 const sharp = require('sharp');
@@ -8,49 +7,18 @@ const { normalizeUrl } = require('./activity_values');
 const { openPublicHttps } = require('./public_remote_fetch');
 const { fetchWechatArticleHtml, assertAllowedWechatUrl } = require('./wechat_article_source');
 const { unwrapProxyUrl } = require('./wechat_image_rehost');
-const { hash, parsed, dateTimestamp } = require('./wechat_monitor_content');
+const { hash, parsed } = require('./wechat_monitor_content');
 const { readThumbnail } = require('./read_thumbnail');
+const { MAX_JOB_MS, articleScopeKey, articleMatchKey, sectionManifests, createArticlePhotoLookup } = require('./activity_photo_lookup');
 const { lanes, withComparisonSlot } = require('./activity_photo_batches');
-const { createSharedStore } = require('./shared_runtime_state');
 
-const MAX_ILLUSTRATIONS = 60;
+
+const { MAX_ILLUSTRATIONS, REPORT_IMAGE, checkReportImage, normalizeReportImages, prepareArticle } = require('./activity_report_images');
+
 const MAX_IMAGE_BYTES = 8 * 1024 * 1024;
 const BATCH = 128;
 const TIMEOUT = 45000;
 const READ_TIMEOUT = 15000;
-const MAX_JOB_MS = 20 * 60_000;
-const REPORT_URL = /^https:\/\/www\.sohu\.com\/a\/\d+_\d+$/;
-const REPORT_IMAGE = /^https:\/\/q\d{1,62}\.itc\.cn\/q_70\/images03\/([1-9]\d{3})(\d{2})(\d{2})\/[a-f0-9]{32}\.jpeg$/;
-
-// Check the original spelling before URL parsing can remove ports, whitespace or dot segments.
-function checkReportImage(value) {
-  const match = typeof value === 'string' && REPORT_IMAGE.exec(value);
-  if (!match) throw Error('UNSUPPORTED_IMAGE');
-  dateTimestamp(match[1] + '-' + match[2] + '-' + match[3]);
-}
-
-function normalizeReportImages(articleUrl, urls) {
-  if (typeof articleUrl !== 'string' || !REPORT_URL.test(articleUrl)) throw Error('INVALID_REPORT_URL');
-  if (!Array.isArray(urls) || urls.length > MAX_ILLUSTRATIONS) throw Error('INVALID_REPORT_IMAGES');
-  const unique = new Set();
-  for (const url of urls) {
-    checkReportImage(url);
-    unique.add(url);
-  }
-  return [...unique];
-}
-
-// Snapshot the trusted manifest before hashing. A bad list disables only its own article.
-function prepareArticle({ illustrationUrls, ...article }) {
-  if (illustrationUrls === undefined) return article;
-  try {
-    article.illustrationUrls = normalizeReportImages(article.url, illustrationUrls);
-  } catch {
-    article.unavailable = true;
-  }
-  return article;
-}
-
 // WeChat also serves inline animated artwork from an extensionless CDN path.
 function isWechatImageSource(url) {
   return /^mmbiz(?:-\w+)?\.qpic\.cn$/.test(url.hostname)
@@ -316,19 +284,6 @@ async function matchBeforeDeadline(input, deps, signal) {
   finally { signal.removeEventListener('abort', abort); }
 }
 
-const MATCH_VERSION = 2;
-
-function articleScopeKey({ scope, projectId, ownPhotoUserId, assetId }) {
-  return hash([MATCH_VERSION, scope, projectId, ownPhotoUserId ?? null, assetId]);
-}
-
-function articleMatchKey(input, article) {
-  return hash([articleScopeKey({ ...input, assetId: article.id }), article.revisionId, article.intelId, article.version,
-    article.reportKey, article.url, article.sectionId, article.unavailable, article.illustrationUrls,
-    article.archive?.blocks.filter(block => block.type === 'image').map(block => block.url),
-    article.archive?.partial, article.archive?.imageKeys, article.archive?.matchVersion]);
-}
-
 // Coalesce simultaneous views. Cache only IDs and status, never the photos themselves.
 // Each request has already rechecked access and supplied its own visible photo manifest.
 function createMatcher(overrides = {}) {
@@ -340,14 +295,8 @@ function createMatcher(overrides = {}) {
   const run = async (input, { background = false, cachedOnly = false, wait = false } = {}) => {
     const { scope, projectId, photos } = input;
     const articles = input.articles.map(prepareArticle);
-    const manifests = new Map();
-    const cacheKey = article => {
-      const section = article.sectionId;
-      if (!manifests.has(section)) {
-        manifests.set(section, hash(section == null ? photos : photos.filter(photo => photo.sectionId === section)));
-      }
-      return [articleMatchKey(input, article), manifests.get(section)];
-    };
+    const manifestFor = sectionManifests(photos);
+    const cacheKey = article => [articleMatchKey(input, article), manifestFor(article.sectionId)];
     const scopeKey = article => articleScopeKey({ ...input, assetId: article.id });
     if (cachedOnly) return { matches: articles.flatMap(article => {
       const [version, manifest] = cacheKey(article);
@@ -436,136 +385,6 @@ function createMatcher(overrides = {}) {
     if (articleMatches.get(key) === entry) articleMatches.delete(key);
   };
   return run;
-}
-
-const MATCH_FAILURE_TTL = 120_000;
-const pendingResult = { matches: [], state: 'pending', pending: true, retryAfterMs: 2000 };
-const emptyResult = state => ({ matches: [], state });
-const lookupKey = input => input.articles.length && articleMatchKey(input, prepareArticle(input.articles[0]));
-
-// Store only the job lease and verified IDs. With distributed runtime enabled,
-// polling on another API instance observes the same lease and result.
-function createArticlePhotoLookup({ db, matcher, store = createSharedStore('activity-article-photo-match', { db }), now = Date.now }) {
-  let active = 0, pruneAt = 0;
-
-  function status(entry) {
-    const time = now();
-    if (!entry || entry.expiresAt <= time) return null;
-    if (entry.state === 'pending' && entry.deadline <= time) {
-      return { ...entry, state: 'failed', error: 'MATCH_TIMEOUT' };
-    }
-    return entry;
-  }
-
-  const failure = entry => ({ ...emptyResult('failed'), error: entry.error,
-    retryAfterMs: Math.max(0, entry.expiresAt - now()) });
-  const withClaimLock = (key, run) => store.withLock(key, run).catch(error => {
-    if (error.message === 'RUNTIME_STATE_BUSY') {
-      throw Object.assign(Error('配图匹配繁忙'), { status: 429, code: 'MATCH_BUSY' });
-    }
-    throw error;
-  });
-
-  async function work(key, claim, load) {
-    let result;
-    try {
-      const input = await load(true);
-      if (lookupKey(input) !== claim.version) throw Object.assign(Error('报道或工作区已变化'), { code: 'MATCH_CHANGED' });
-      if (now() >= claim.deadline) throw Object.assign(Error('配图匹配超时'), { code: 'MATCH_TIMEOUT' });
-      const manifest = hash(input.photos);
-      const data = input.photos.length ? await matcher(input, { background: true, wait: true })
-        : { matches: [{ id: input.articles[0].id, state: 'ready', photoIds: [] }] };
-      if (data.matches.some(row => row.state === 'unavailable')) {
-        throw Object.assign(Error('配图匹配暂不可用'), { code: 'MATCH_UNAVAILABLE' });
-      }
-      const current = await load(true);
-      if (lookupKey(current) !== claim.version || hash(current.photos) !== manifest) {
-        throw Object.assign(Error('报道或照片清单已变化'), { code: 'MATCH_CHANGED' });
-      }
-      const partial = data.matches.some(row => ['partial', 'unavailable'].includes(row.state));
-      result = { state: 'ready', manifest, data, expiresAt: now() + (partial ? MATCH_FAILURE_TTL : 3600000) };
-    } catch (error) {
-      const code = error.cause?.name === 'TimeoutError' ? 'MATCH_TIMEOUT'
-        : ['MATCH_CHANGED', 'MATCH_BUSY', 'MATCH_TIMEOUT'].includes(error.code) ? error.code
-          : [401, 403, 404].includes(error.status) ? 'MATCH_CHANGED' : 'MATCH_UNAVAILABLE';
-      result = { state: 'failed', error: code, expiresAt: now() + MATCH_FAILURE_TTL };
-    }
-    try {
-      await store.withLock(key, async () => {
-        const entry = status(await store.get(key));
-        if (entry?.state === 'pending' && entry.jobId === claim.jobId) {
-          await store.set(key, { ...result, jobId: claim.jobId, version: claim.version });
-        }
-      });
-    } catch (error) {
-      // The shared lease still expires and reports a timeout if publishing fails.
-      console.warn('[activity-article-match]', error.code || error.name);
-    } finally { active--; }
-  }
-
-  return async (identity, load, { cachedOnly = false, canStart = () => true } = {}) => {
-    const key = articleScopeKey(identity);
-    let entry, stateError;
-    try { entry = status(await store.get(key)); }
-    catch (error) { stateError = error; }
-    const localVersion = () => matcher.cachedArticle?.(key);
-    const mayHaveResult = entry?.state === 'ready' || localVersion()?.expiresAt > now();
-    const input = await load(mayHaveResult ? candidate => {
-      const version = lookupKey(candidate);
-      const local = localVersion();
-      return (entry?.state === 'ready' && entry.version === version) ||
-        (local?.version === version && local.expiresAt > now());
-    } : false);
-    const version = lookupKey(input);
-    if (!version) return emptyResult('unavailable');
-    if (stateError) throw stateError;
-    const article = input.articles[0];
-    const sameVersion = entry?.version === version;
-    const local = localVersion();
-    if (input.photos) {
-      const manifest = hash(input.photos);
-      const localValid = local?.version === version && local.expiresAt > now() && manifest === local.manifest;
-      const sharedValid = sameVersion && entry?.state === 'ready' && manifest === entry.manifest;
-      if (sharedValid && entry.data.matches.every(row => row.state === 'ready')) return { ...entry.data, state: 'ready' };
-      if (localValid && local.match.state === 'ready') return { matches: [local.match], state: 'ready' };
-      if (sharedValid) return { ...entry.data, state: 'ready' };
-      if (localValid) return { matches: [local.match], state: 'ready' };
-      if (local?.version === version && manifest !== local.manifest) matcher.forgetCachedArticle?.(key, local);
-      if (sameVersion && entry?.state === 'ready') await withClaimLock(key, async () => {
-        if ((await store.get(key))?.jobId === entry.jobId) await store.delete(key);
-      });
-    }
-    if (sameVersion && entry?.state === 'pending') return pendingResult;
-    if (sameVersion && entry?.state === 'failed') return failure(entry);
-    if (!article.archive?.imageKeys?.length) return emptyResult('unavailable');
-    if (cachedOnly || !canStart()) return emptyResult('miss');
-
-    let claim;
-    const response = await withClaimLock(key, async () => {
-      const latest = status(await store.get(key));
-      if (latest?.version === version && latest.state === 'pending') return pendingResult;
-      if (latest?.version === version && latest.state === 'failed') return failure(latest);
-      // A different request completed while this one was validating.
-      if (latest && latest.jobId !== entry?.jobId) return pendingResult;
-      if (!canStart()) return emptyResult('miss');
-      if (active >= 2) throw Object.assign(Error('配图匹配繁忙'), { status: 429, code: 'MATCH_BUSY' });
-      const deadline = now() + MAX_JOB_MS + 30_000;
-      const next = { jobId: randomUUID(), version, state: 'pending', deadline, expiresAt: deadline + MATCH_FAILURE_TTL };
-      active++;
-      try { await store.set(key, next); }
-      catch (error) { active--; throw error; }
-      claim = next;
-      return pendingResult;
-    });
-    if (claim) {
-      if (now() >= pruneAt) {
-        pruneAt = now() + 60_000;
-        void store.pruneExpired(128).catch(() => {});
-      }
-      setImmediate(() => void work(key, claim, load));
-    }
-    return response;
-  };
 }
 
 module.exports = {

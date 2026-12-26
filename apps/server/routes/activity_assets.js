@@ -112,6 +112,10 @@ function createRouter(dependencies = {}) {
       const projectId = id(req.params.projectId);
       const cachedOnly = req.query.cached === '1';
       const { activity } = req;
+      const { workspace } = activity;
+      const identity = { projectId, scope: activity.scope,
+        ownPhotoUserId: workspace.ownPhotosOnly ? workspace.userId : null,
+        viewerUserId: workspace.unitId && !workspace.collegeAdmin ? workspace.userId : null };
       if (cachedOnly || req.query.assetId !== undefined) {
         const assetId = id(req.query.assetId);
         const authorizedAt = Date.now();
@@ -147,18 +151,16 @@ function createRouter(dependencies = {}) {
             { withPhotos: typeof withPhotos === 'function' ? verifyManifest : withPhotos });
           return { ...input, readArchived };
         });
-        const result = await lookupArticlePhotos({
-          assetId, projectId, scope: activity.scope,
-          ownPhotoUserId: activity.workspace.ownPhotosOnly ? activity.workspace.userId : null,
-        }, load, { cachedOnly, canStart: () => !res.destroyed });
+        const result = await lookupArticlePhotos({ ...identity, assetId }, load,
+          { cachedOnly, canStart: () => !res.destroyed });
         if (!res.destroyed) res.json(result);
         return;
       }
-      const input = await withTransaction(db, conn => activities.articles(conn, activity, projectId, true));
-      // Release the connection before fetching thumbnails or comparing images.
-      if (res.destroyed) return;
-      res.json(await matcher({ ...input, readArchived,
-        ownPhotoUserId: activity.workspace.ownPhotosOnly ? activity.workspace.userId : null }, { background: true }));
+      const load = withPhotos => withTransaction(db, async conn => ({
+        ...await activities.articles(conn, activity, projectId, withPhotos), readArchived,
+      }));
+      const result = await lookupArticlePhotos.album(identity, load, { canStart: () => !res.destroyed });
+      if (!res.destroyed) res.json(result);
     } catch (error) { next(error); }
   });
   router.post('/albums/:projectId/events', run((conn, ctx, p, body) => activities.attach(conn, ctx, id(p.projectId), body), 201));

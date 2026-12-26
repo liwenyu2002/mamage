@@ -336,6 +336,101 @@ async function waitForLookup(read) {
   assert.fail('the photo match did not settle');
 }
 
+test('two APIs share the album job and deliver its separate approved hits only to current readers', async () => {
+  const store = createSharedStore('album-claim-fixture', { enabled: false });
+  const fixture = lookupFixture();
+  const original = await fixture.load(true);
+  const other = { ...original.articles[0], id: 2, sectionId: 12 };
+  const input = { ...original, articles: [...original.articles, other],
+    photos: [...original.photos, { ...original.photos[0], id: 5555, sectionId: 12 }] };
+  const calls = [], entered = Promise.withResolvers(), release = Promise.withResolvers();
+  const data = { matches: [1, 5555].map((photoId, i) => ({
+    id: i + 1, photoIds: [photoId], imageMatches: { [hash(src)]: photoId }, state: 'ready',
+  })) };
+  const matcher = async (album, options) => {
+    assert.deepEqual(options, { background: true, wait: true });
+    calls.push(album.photos.length);
+    entered.resolve();
+    await release.promise;
+    return data;
+  };
+  let reads = 0, allowed = true;
+  const identity = { scope: original.scope, projectId: original.projectId };
+  const load = async shouldRead => {
+    if (!allowed) throw Object.assign(Error('not visible'), { status: 403 });
+    const metadata = { ...input, photos: undefined };
+    if (!shouldRead(metadata)) return metadata;
+    reads++;
+    return input;
+  };
+  const a = createArticlePhotoLookup({ matcher, store });
+  const b = createArticlePhotoLookup({ matcher, store });
+  const cachedOnly = { cachedOnly: true };
+  try {
+    assert.equal((await a.album(identity, load)).pending, true);
+    await entered.promise;
+    for (let i = 0; i < 4; i++) assert.equal((await b.album(identity, load)).pending, true);
+    assert.equal(reads, 1, 'pending polls re-check visibility without fetching the entire album');
+    assert.equal((await b(fixture.identity, fixture.load, cachedOnly)).pending, true);
+    assert.equal(fixture.reads, 1);
+    allowed = false;
+    await assert.rejects(b.album(identity, load), { status: 403 });
+    allowed = true;
+  } finally { release.resolve(); }
+  const ready = await waitForLookup(() => b.album(identity, load));
+  assert.deepEqual(ready.matches, data.matches);
+  assert.deepEqual(calls, [2001]);
+  assert.deepEqual((await b(fixture.identity, fixture.load, cachedOnly)).matches, [data.matches[0]]);
+  const readSecond = async withPhotos => {
+    const row = { ...identity, articles: [other] };
+    return withPhotos && withPhotos(row) ? { ...row, photos: input.photos.slice(-1) } : row;
+  };
+  assert.deepEqual((await b({ ...identity, assetId: 2 }, readSecond, cachedOnly)).matches, [data.matches[1]]);
+  assert.deepEqual((await b({ ...identity, assetId: 2, ownPhotoUserId: 7 }, readSecond, cachedOnly)).matches, []);
+  assert.deepEqual((await b({ ...identity, scope: '3:4', assetId: 2 }, readSecond, cachedOnly)).matches, []);
+  fixture.revisePhoto();
+  assert.deepEqual((await b(fixture.identity, fixture.load, cachedOnly)).matches, []);
+  other.revisionId++;
+  assert.deepEqual((await b({ ...identity, assetId: 2 }, readSecond, cachedOnly)).matches, []);
+  const serialized = JSON.stringify(await store.values());
+  assert.ok(!serialized.includes('/fixture/') && !serialized.includes(src));
+  assert.deepEqual(calls, [2001]);
+});
+
+test('different visible event sets cannot displace each other and old album work cannot publish over a newer revision', async () => {
+  const store = createSharedStore('album-claim-fencing', { enabled: false });
+  const fixture = lookupFixture(1);
+  const first = await fixture.load(true);
+  const release = Promise.withResolvers();
+  const calls = [];
+  const api = createArticlePhotoLookup({ store, matcher: async input => {
+    const { id, revisionId } = input.articles[0];
+    calls.push([id, revisionId]);
+    if (revisionId === 1) await release.promise;
+    return { matches: [{ id, state: 'ready', photoIds: [input.photos[0].id] }] };
+  } });
+  const poll = (viewerUserId, revisionId, photoId = 1) => {
+    const article = { ...first.articles[0], id: viewerUserId, revisionId };
+    const metadata = { scope: first.scope, projectId: first.projectId, articles: [article] };
+    return api.album({ ...metadata, viewerUserId }, async withPhotos => {
+      if (!withPhotos(metadata)) return metadata;
+      return { ...metadata, photos: [{ ...first.photos[0], id: photoId }] };
+    });
+  };
+  try {
+    assert.equal((await poll(7, 1)).pending, true);
+    assert.deepEqual((await waitForLookup(() => poll(8, 2))).matches[0].photoIds, [1]);
+    assert.equal((await poll(7, 1)).pending, true);
+    assert.deepEqual(calls, [[7, 1], [8, 2]]);
+    assert.deepEqual((await waitForLookup(() => poll(7, 3, 2))).matches[0].photoIds, [2]);
+  } finally { release.resolve(); }
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual((await poll(7, 3, 2)).matches[0].photoIds, [2]);
+  assert.deepEqual((await poll(8, 2)).matches[0].photoIds, [1]);
+  assert.deepEqual((await waitForLookup(() => poll(7, 3, 3))).matches[0].photoIds, [3]);
+  assert.deepEqual(calls, [[7, 1], [8, 2], [7, 3], [7, 3]]);
+});
+
 test('cold and pending reads skip a 2000-photo manifest; one job serves concurrent readers and validates on delivery', async () => {
   const fixture = lookupFixture();
   const store = createSharedStore('article-photo-fixture', { enabled: false });

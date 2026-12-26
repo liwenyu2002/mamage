@@ -173,8 +173,12 @@ async function articles(db, ctx, projectId, withPhotos = false, assetId = null, 
     if (!article.archive && !article.blocks && !article.intelId && !article.illustrationUrls) article.unavailable = true;
     else sections.add(binding.sectionId);
   }
-  const photos = sections.size ? await dao.albumThumbnails(db, ctx.workspace, projectId, [...sections]) : [];
-  return { scope: ctx.scope, projectId, articles: rows, photos };
+  const input = { scope: ctx.scope, projectId, articles: rows,
+    ownPhotoUserId: ctx.workspace.ownPhotosOnly ? ctx.workspace.userId : null };
+  if (typeof withPhotos !== 'function' || withPhotos(input)) {
+    input.photos = sections.size ? await dao.albumThumbnails(db, ctx.workspace, projectId, [...sections]) : [];
+  }
+  return input;
 }
 
 async function articleMatchInput(db, ctx, projectId, assetId, { withPhotos = true } = {}) {
