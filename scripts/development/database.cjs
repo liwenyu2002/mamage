@@ -4,6 +4,7 @@ const crypto = require('node:crypto');
 const { spawn, execFileSync } = require('node:child_process');
 const { setTimeout: sleep } = require('node:timers/promises');
 const { home, server, socket, serverRequire } = require('./paths.cjs');
+const { bootstrapDatabase } = require('./database-bootstrap.cjs');
 const mysql = serverRequire('mysql2/promise');
 
 function environment(profile) {
@@ -52,14 +53,7 @@ async function prepare(daemon, env) {
     if (path.resolve(vars.dir) !== path.join(home, 'mysql') || !vars.offline ||
         Number(fs.readFileSync(vars.pid, 'utf8')) !== daemon.pid) throw Error('Unexpected MySQL instance');
     const name = env.DB_NAME;
-    const [schemas] = await db.query('SELECT 1 FROM information_schema.schemata WHERE schema_name=?', [name]);
-    if (!schemas.length) {
-      await db.query('CREATE DATABASE ?? CHARACTER SET utf8mb4', [name]);
-      await db.changeUser({ database: name });
-      for (const script of ['mamage_schema_only.sql', 'role_permissions_seed.sql']) {
-        await db.query(fs.readFileSync(path.join(server, 'db', script), 'utf8'));
-      }
-    } else await db.changeUser({ database: name });
+    await bootstrapDatabase(db, name, env.MAMAGE_DEV_PROFILE);
     await db.query("DROP USER IF EXISTS 'mamage_dev'@'localhost'");
     await db.query("CREATE USER 'mamage_dev'@'localhost' IDENTIFIED BY ?", [env.DB_PASSWORD]);
     await db.query("GRANT ALL ON ??.* TO 'mamage_dev'@'localhost'", [name]);
