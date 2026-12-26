@@ -359,15 +359,32 @@ async function main() {
         await snapshot('photos');
         await dialog.getByRole('button', { name: '使用所选照片', exact: true }).click();
         await page.locator('.news-event-context').getByText('学生实践交流').waitFor();
+        await page.evaluate(() => {
+          window.__fixtureBatchResponses = [];
+          const fetchFixture = window.fetch.bind(window);
+          window.fetch = async (url, options) => {
+            const response = await fetchFixture(url, options);
+            if (options?.method === 'POST' && new URL(url, location.href).pathname === '/api/ai/news/generate/batch') {
+              window.__fixtureBatchResponses.push({
+                requestId: JSON.parse(options.body).clientRequestId, status: response.status,
+              });
+            }
+            return response;
+          };
+        });
         await page.getByRole('button', { name: '生成初稿', exact: true }).click();
         await page.getByRole('alert').filter({ hasText: '现有图库材料不足以起稿' }).waitFor();
         await page.waitForFunction(() => document.activeElement?.id === 'news-source-material');
         assert.equal(await page.evaluate(() => JSON.parse(sessionStorage.getItem('fixture-writes') || '[]').length), 0, 'photos/album title do not substitute for facts');
         await material.fill('今天在报告厅举行学生实践交流，同学介绍项目，教师点评。重点写交流过程。');
         await snapshot('materials');
-        await confirmNewUsage(page, () => page.getByRole('button', { name: '生成初稿', exact: true }).dblclick());
+        await page.getByRole('button', { name: '生成初稿', exact: true }).dblclick();
         await page.getByText('后台生成中', { exact: true }).waitFor();
         await page.waitForFunction(key => Boolean(JSON.parse(localStorage.getItem(key) || '{}').batchId), pressKey);
+        const batchResponses = await page.evaluate(() => window.__fixtureBatchResponses);
+        assert.deepEqual(batchResponses.map(response => response.status), [422, 200], '补料双击只发一次成功请求');
+        assert.match(batchResponses[0].requestId, /^[a-zA-Z0-9_-]{8,100}$/);
+        assert.equal(batchResponses[0].requestId, batchResponses[1].requestId, '明确拒绝后补料沿用请求号');
         await page.reload();
         await page.getByRole('textbox', { name: '稿件标题', exact: true }).waitFor();
         writes.push(...await page.evaluate(() => JSON.parse(sessionStorage.getItem('fixture-writes') || '[]')));

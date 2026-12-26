@@ -3,7 +3,7 @@
 // 全部走 services/request（自带 token 头 + JSON 序列化），与后端 /api/ai/news/* 契约对齐。
 import { request } from './request';
 import { assertCurrentSession, getToken, sessionHeaders } from './sessionToken';
-import { prepareNewsSubmission, completeNewsSubmission } from '../utils/newsSubmission';
+import { prepareNewsSubmission, completeNewsSubmission, rejectNewsBatchSubmission } from '../utils/newsSubmission';
 import { imageFileFromResponse } from '../utils/imageFile';
 
 import { CHANNELS } from '../utils/mediaPlatforms';
@@ -18,26 +18,38 @@ const DEFAULT_CHANNEL_KEYS = CHANNELS
   .map((c) => c.key);
 
 // Keep the same ID through a lost response, including from another tab.
-async function submitNewsRequest({ path, data, identity = data, headers, key, valid, retryCount, knownReceipt, confirmNew }) {
+async function submitNewsRequest({ path, data, identity = data, headers, key, valid, retryCount, knownReceipt, confirmNew, allowRejectedCorrection = false }) {
   const token = getToken();
   const intent = await prepareNewsSubmission(key, identity, {
-    expectedRetryCount: retryCount, knownReceipt,
+    expectedRetryCount: retryCount, knownReceipt, allowRejectedCorrection,
     confirmNew: () => token === getToken() && confirmNew?.(),
   });
   if (!intent) return null;
   assertCurrentSession(token);
-  const { clientRequestId, replay, expectedRetryCount } = intent;
-  const receipt = await request(path, {
-    method: 'POST', data: { ...data, clientRequestId, expectedRetryCount }, headers: sessionHeaders(token, headers), timeoutMs: 60000,
-  });
+  const { clientRequestId, replay, expectedRetryCount, attempt } = intent;
+  let receipt;
+  try {
+    receipt = await request(path, {
+      method: 'POST', data: { ...data, clientRequestId, expectedRetryCount }, headers: sessionHeaders(token, headers), timeoutMs: 60000,
+    });
+  } catch (error) {
+    assertCurrentSession(token);
+    if (attempt && (error.status === 422 || (error.status === 429 && error.details?.code === 4290))) {
+      await rejectNewsBatchSubmission(key, clientRequestId, attempt).catch(() => {});
+    }
+    if (attempt?.corrected && error.status === 409 && !error.details?.code) {
+      error.message = '这次请求编号可能已有任务，请核对原任务。未自动发起新任务。';
+    }
+    throw error;
+  }
   assertCurrentSession(token);
   if (!valid(receipt)) throw new Error('未收到完整的写稿回执，请重试');
-  return { ...receipt, replay, acknowledge: () => completeNewsSubmission(key, clientRequestId, receipt.batchId || receipt.jobId) };
+  return { ...receipt, replay, acknowledge: () => completeNewsSubmission(key, clientRequestId, receipt.batchId || receipt.jobId, { attempt }) };
 }
 
 function startBatch(payload, headers, draftKey, { knownReceipt, confirmNew } = {}) {
   return submitNewsRequest({
-    path: '/api/ai/news/generate/batch', data: payload, headers, key: draftKey, knownReceipt, confirmNew,
+    path: '/api/ai/news/generate/batch', data: payload, headers, key: draftKey, knownReceipt, confirmNew, allowRejectedCorrection: true,
     valid: receipt => receipt?.batchId && Array.isArray(receipt.jobs) && receipt.jobs.length > 0 &&
       receipt.jobs.every(job => job?.jobId && job.channelKey),
   });

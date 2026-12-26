@@ -479,18 +479,18 @@ async function verifyPhotoOnly(page, base) {
   await page.locator('#news-source-material').fill('代表就工作报告分组讨论。');
   const [receipt] = await Promise.all([
     waitForPost(page, '/api/ai/news/generate/batch'),
-    clickWithNewUsageConfirmation(page, page.getByRole('button', { name: '生成初稿', exact: true })),
+    page.getByRole('button', { name: '生成初稿', exact: true }).dblclick(),
   ]);
   assert.equal(receipt.status(), 202);
-  assert.equal(submitted.length, 2);
   assert.equal(submitted[1].form.sourceMaterial, '代表就工作报告分组讨论。');
   assert.deepEqual(submitted[1].selectedPhotos, [{ id: 131 }]);
-  assert.notEqual(submitted[0].clientRequestId, submitted[1].clientRequestId);
+  assert.equal(submitted[0].clientRequestId, submitted[1].clientRequestId, '明确拒绝后补料沿用请求号');
   await page.getByRole('textbox', { name: '稿件标题', exact: true }).filter({ hasText: generated().title }).waitFor();
   await page.waitForFunction(key => {
     const draft = JSON.parse(localStorage.getItem(key) || '{}');
     return draft.batchId === 788 && draft.channelContent?.press_release?.sourceJobId === 789;
   }, key);
+  assert.equal(submitted.length, 2, '第二次双击只提交一次');
 }
 
 async function verifyReceiptRecovery(page, base) {
@@ -539,6 +539,11 @@ async function verifyReceiptRecovery(page, base) {
   await clickWithNewUsageConfirmation(page, page.getByRole('button', { name: '重新生成', exact: true }));
   await page.locator('#news-input-error').waitFor();
   assert.notEqual(requests[2].clientRequestId, requests[1].clientRequestId, '主动重新生成是新意图');
+  const originalMaterial = await material.inputValue();
+  await material.fill('补充采访后发起另一篇。');
+  await clickWithNewUsageConfirmation(page, page.getByRole('button', { name: '重新生成', exact: true }), false);
+  assert.equal(requests.length, 3, '回执不确定时改材料，取消确认不提交新任务');
+  await material.fill(originalMaterial);
   await title.fill('已核实后的标题');
   const [replayed] = await Promise.all([
     waitForPost(page, '/api/ai/news/generate/batch'),
