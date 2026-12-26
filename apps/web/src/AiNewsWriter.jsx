@@ -106,20 +106,21 @@ function hasFactIssues(content) {
 
 const { Header, Content } = Layout;
 
-function NewsGenerationStatus({ startedAt, jobs, submitting, error, onReconnect }) {
+function NewsGenerationStatus({ startedAt, jobs, submitting, receiving, error, onReconnect }) {
   const [now, setNow] = React.useState(Date.now);
   React.useEffect(() => {
+    if (receiving) return;
     const timer = setInterval(() => setNow(Date.now()), 1000);
     return () => clearInterval(timer);
-  }, []);
+  }, [receiving]);
   const list = Object.values(jobs);
   const complete = list.filter((job) => isNewsBatchDone(job.status)).length;
   const running = list.some((job) => job.status === 'running');
   const elapsed = Math.max(0, Math.floor((now - (startedAt || now)) / 1000));
   return <div className="news-generation-status" role="status" aria-live="polite">
     <div><span className="news-status-dot" aria-hidden="true" />
-      <strong>{submitting ? '正在提交' : error ? '正在重新连接' : running ? '正在生成初稿' : '等待生成'}</strong>
-      <span>{Math.floor(elapsed / 60)}:{String(elapsed % 60).padStart(2, '0')}</span>
+      <strong>{submitting ? '正在提交' : error ? '正在重新连接' : receiving ? '正在接收稿件' : running ? '正在生成初稿' : '等待生成'}</strong>
+      {!receiving && <span>{Math.floor(elapsed / 60)}:{String(elapsed % 60).padStart(2, '0')}</span>}
     </div>
     <span>{error ? '暂时无法读取任务状态，原任务已保留' : list.length ? `${complete} / ${list.length} 个渠道完成` : '正在创建任务'}</span>
     {error && !submitting ? <Button size="small" theme="borderless" onClick={onReconnect}>立即重连</Button> : null}
@@ -905,7 +906,7 @@ const NewsWriter = ({ activityIntent, incoming, onDismiss, onTransfer, initialCh
           </div>
         </div>
         {isGenerating && <NewsGenerationStatus startedAt={generationStartedAt} jobs={channelJobs}
-        submitting={isSubmitting} error={trackingError}
+        submitting={isSubmitting} receiving={progress.receiving} error={trackingError}
         onReconnect={reconnect} />}
         {!isGenerating && trackingError && <div className="news-reconnect" role="alert">
           <span>{trackingError}</span><Button size="small" onClick={reconnect}>重新连接</Button>

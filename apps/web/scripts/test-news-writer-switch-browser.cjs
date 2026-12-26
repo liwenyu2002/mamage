@@ -489,6 +489,144 @@ async function verifyReceiptRecovery(page, base) {
   await title.filter({ hasText: '已核实后的标题' }).waitFor();
 }
 
+async function verifyRevokedSource(page, base, sourceKind) {
+  const key = legacyKey + ':' + news;
+  const url = 'https://example.test/events/reused';
+  const fromArticle = sourceKind === 'activity';
+  const text = '编辑采访补记。';
+  const sources = [24, 25].map(assetId => ({ eventId: assetId + 10, assetId, title: '会议报道', url }));
+  const draft = {
+    formValues: { sourceMaterial: text + '\n' + url, activitySources: sources },
+    activeChannelKey: news, selectedChannels: [news],
+    channelContent: { [news]: { title: '编辑的稿件', markdownText: '# 编辑的稿件\n\n正文保留。', manual: true } },
+    batchId: 910, batchStatus: 'succeeded', processedJobIds: [911],
+    channelJobs: { [news]: { jobId: 911, status: 'succeeded' } },
+    pendingResults: { [news]: { jobId: 911, result: generated(), cleaned: '已退回的内容', title: '旧稿' } },
+  };
+  await page.addInitScript(({ key, draft }) => {
+    if (!localStorage.getItem(key)) localStorage.setItem(key, JSON.stringify(draft));
+  }, { key, draft });
+  const submitted = [], calls = [];
+  const gate = deferred();
+  const errors = [];
+  page.on('pageerror', error => errors.push(error.message));
+  await page.route('**/*', async route => {
+    const u = new URL(route.request().url());
+    if (u.origin !== base) return route.abort();
+    if (u.pathname === '/api/ai/news/batches/910') {
+      calls.push([u.searchParams.get('verifySources'), u.searchParams.get('received')]);
+      await gate.wait;
+      return route.fulfill({ json: { batchId: 910, status: 'succeeded', jobs: [{
+        jobId: 911, status: 'succeeded', channelKey: news, result: null, sourceKind, errorCode: 'ACTIVITY_SOURCE_UNAVAILABLE',
+      }] } });
+    }
+    if (u.pathname === '/api/ai/news/generate/batch') {
+      submitted.push(route.request().postDataJSON());
+      return route.fulfill({ status: 202, json: { batchId: 912, jobs: [{ jobId: 913, channelKey: news }] } });
+    }
+    if (u.pathname === '/api/ai/news/batches/912') return route.fulfill({ json: { batchId: 912, status: 'succeeded',
+      jobs: [{ jobId: 913, status: 'succeeded', channelKey: news, result: generated() }] } });
+    if (u.pathname.startsWith('/api/')) return route.fulfill({ status: 404, json: {} });
+    return route.continue();
+  });
+  const button = name => page.getByRole('button', { name, exact: true });
+  const saved = () => page.evaluate(key => JSON.parse(localStorage.getItem(key)), key);
+  const loading = page.waitForRequest(req => req.url().includes('/batches/910'));
+  await page.goto(base);
+  await loading;
+  assert.equal(await button('采用生成结果').count(), 0, '重新核验前不应显示上次尚未采用的稿件');
+  gate.release();
+  await button('检查材料').click();
+  assert.deepEqual(calls, [['1', '911']]);
+  const warning = page.getByRole('region', { name: '活动报道可用性' });
+  await warning.waitFor();
+  assert.match(await warning.innerText(), fromArticle ? /部分报道已无法取用/ : /图库材料/);
+  assert.equal(await button('采用生成结果').count(), 0);
+  assert.equal(await button('重试').count(), 0);
+  assert.equal(await page.getByRole('textbox', { name: '正文段落 1' }).innerText(), '正文保留。');
+  await page.waitForFunction(key => !JSON.parse(localStorage.getItem(key)).pendingResults?.press_release, key);
+  if (!fromArticle) {
+    await button('重新选图').waitFor();
+    assert.equal(await button('重新选取报道').count(), 0);
+    return;
+  }
+  const input = page.locator('#news-source-material');
+  await page.locator('.news-material-sources summary').click();
+  await button('移除引用 24').click();
+  await page.getByText(/其他报道仍引用此链接/).waitFor();
+  await button('确认移除').click();
+  assert.equal(await input.inputValue(), text + '\n' + url);
+  await input.fill(text);
+  await button('移除引用 25').waitFor();
+  await input.fill(text + '\n' + url);
+  await page.waitForFunction(key => JSON.parse(localStorage.getItem(key)).formValues?.activitySources?.length === 1, key);
+  assert.equal((await saved()).formValues.activitySources[0].assetId, 25);
+  await page.reload();
+  await button('检查材料').click();
+  await page.locator('.news-material-sources summary').click();
+  await button('移除引用 25').click();
+  await button('确认移除').click();
+  assert.equal(await input.inputValue(), text);
+  await warning.waitFor({ state: 'detached' });
+  await button('重新生成').click();
+  await page.waitForFunction(key => JSON.parse(localStorage.getItem(key)).batchStatus === 'succeeded' &&
+    JSON.parse(localStorage.getItem(key)).batchId === 912, key);
+  assert.deepEqual(errors, []);
+  assert.equal(submitted.length, 1);
+  assert.equal(submitted[0].form.sourceMaterial, text);
+  assert.equal(submitted[0].form.activitySources, undefined);
+  assert.equal((await saved()).formValues.activitySources, undefined);
+}
+
+async function verifyLateReceipt(page, base) {
+  const key = legacyKey + ':' + news;
+  const seed = {
+    formValues: { sourceMaterial: '会议材料' },
+    activeChannelKey: news, selectedChannels: [news],
+    channelContent: { [news]: { title: '会议稿', markdownText: '# 会议稿\n\n原正文。' } },
+  };
+  await page.addInitScript(({ key, seed }) => localStorage.setItem(key, JSON.stringify(seed)), { key, seed });
+  const submit = deferred(), calls = [];
+  await page.route('**/*', async route => {
+    const u = new URL(route.request().url());
+    if (u.origin !== base) return route.abort();
+    if (u.pathname.endsWith('/generate/batch')) {
+      await submit.wait;
+      return route.fulfill({ status: 202, json: { batchId: 915, jobs: [{ jobId: 916, channelKey: news }] } });
+    }
+    if (u.pathname.includes('/batches/')) {
+      calls.push(u.pathname);
+      const id = Number(u.pathname.split('/').pop());
+      return route.fulfill({ json: { batchId: id, status: 'failed', jobs: [{ jobId: id + 1, channelKey: news, status: 'failed', error: '另一页的任务' }] } });
+    }
+    if (u.pathname.startsWith('/api/')) return route.fulfill({ status: 404, json: {} });
+    return route.continue();
+  });
+  const click = name => page.getByRole('button', { name, exact: true }).click();
+  await page.goto(base);
+  await click('补充材料 / 重新生成');
+  const post = page.waitForRequest(req => req.url().endsWith('/generate/batch'));
+  await click('重新生成');
+  await post;
+  await click('打开工作简报');
+  await page.getByRole('button', { name: '打开新闻稿', exact: true }).waitFor();
+  await page.evaluate(key => {
+    const draft = JSON.parse(localStorage.getItem(key));
+    localStorage.setItem(key, JSON.stringify({ ...draft, batchId: 917, batchStatus: 'failed',
+      channelJobs: { press_release: { jobId: 918, status: 'failed', error: '另一页的任务' } } }));
+  }, key);
+  const revalidated = page.waitForResponse(res => res.url().includes('/batches/917'));
+  await click('打开新闻稿');
+  await revalidated;
+  await page.getByRole('textbox', { name: '稿件标题', exact: true }).filter({ hasText: '会议稿' }).waitFor();
+  const verified = page.waitForResponse(res => res.url().endsWith('/generate/batch'));
+  submit.release();
+  await verified;
+  await page.getByText('本稿已切换生成任务，保留了当前任务').first().waitFor();
+  assert.deepEqual(calls, ['/api/ai/news/batches/917']);
+  assert.equal(await page.evaluate(key => JSON.parse(localStorage.getItem(key)).batchId, key), 917);
+}
+
 async function verifyRetryRecovery(page, base) {
   const key = legacyKey + ':' + news;
   const draft = {
@@ -562,6 +700,13 @@ async function main() {
     const page = await browser.newPage({ viewport: { width: 1440, height: 960 } });
     page.setDefaultTimeout(7000);
     await verify(page, `http://127.0.0.1:${server.address().port}`);
+    for (const kind of ['activity', 'gallery', 'late']) {
+      const view = await browser.newPage({ viewport: { width: kind === 'activity' ? 390 : 1440, height: 920 } });
+      view.setDefaultTimeout(5500);
+      if (kind === 'late') await verifyLateReceipt(view, `http://127.0.0.1:${server.address().port}`);
+      else await verifyRevokedSource(view, `http://127.0.0.1:${server.address().port}`, kind);
+      await view.close();
+    }
     const activityPage = await browser.newPage({ viewport: { width: 1440, height: 960 } });
     activityPage.setDefaultTimeout(7000);
     await verifyActivityAndReview(activityPage, `http://127.0.0.1:${server.address().port}`);

@@ -69,9 +69,13 @@ export default function useNewsBatchProgress(headers, processedJobIds, onResults
   };
 
   const revalidating = Boolean(batchId) && tracking.revalidate && validated !== tracking;
-  const shouldPoll = Boolean(batchId) && batchStatus !== 'unavailable' && (revalidating || !isNewsBatchDone(batchStatus)
-    || Object.values(channelJobs).some(job => job.status === 'succeeded' && !blocksDelivery(job) &&
-      !processedJobIds.some(id => String(id) === String(job.jobId))));
+  // A recovered batch can already be "succeeded" when the editor has never
+  // received its body. Keep the original job active until delivery or failure.
+  const receiving = Boolean(batchId) && batchStatus !== 'unavailable' && isNewsBatchDone(batchStatus) &&
+    Object.values(channelJobs).some(job => job.status === 'succeeded' && !blocksDelivery(job) &&
+      !processedJobIds.some(id => String(id) === String(job.jobId)));
+  const shouldPoll = Boolean(batchId) && batchStatus !== 'unavailable' &&
+    (revalidating || receiving || !isNewsBatchDone(batchStatus));
   React.useEffect(() => {
     if (!shouldPoll) return undefined;
     const controller = new AbortController();
@@ -132,5 +136,5 @@ export default function useNewsBatchProgress(headers, processedJobIds, onResults
   return { batchId, batchStatus: inScope ? batchStatus : '', channelJobs: inScope ? channelJobs : emptyJobs,
     generationStartedAt: generation?.scope === scope ? generation.startedAt : null,
     trackingError: inScope ? trackingError : '', revalidating: Boolean(revalidating && inScope), generationBaseRef,
-    restoreBatchTracking, reconnect, beginSubmission };
+    receiving, restoreBatchTracking, reconnect, beginSubmission };
 }

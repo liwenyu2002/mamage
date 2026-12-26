@@ -28,7 +28,7 @@ export default function useNewsDispatch({ draftKey, headers, progress, snapshot,
   const receiver = React.useRef(null);
   const [submitting, setSubmitting] = React.useState(() => dispatches.has(key));
   const { batchId, channelJobs, batchStatus } = progress;
-  const isGenerating = submitting || ['pending', 'running'].includes(batchStatus);
+  const isGenerating = submitting || progress.receiving || ['pending', 'running'].includes(batchStatus);
 
   React.useLayoutEffect(() => {
     const receive = ({ update, error, retry, sources, previousBatchId }) => {
