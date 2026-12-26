@@ -5,6 +5,7 @@ import { BUILTIN_BLOCKS_BY_ID, THEME_PRESETS } from '../wechat/themes';
 import { arrangeImageGroups, imageRuns, normalizeImageGroup } from '../wechat/imageGroups';
 import { withDraftImageGroups, imageGroupMetadata } from './newsImageGroups';
 import { versionedStyle } from '../wechat/styleReplacement';
+import { layoutPhotoCropRecovery } from '../wechat/imagePlaceholders';
 
 export { workflowKey } from './wechatDraftState';
 export function hasLargeInlineImage(value) {
@@ -165,12 +166,17 @@ export function writeLayoutToContent(article, layout, resolutions) {
     throw Error('这份排版稿缺少共同底稿，无法安全回写到现有内容稿');
   }
   const merged = hasContent ? mergeContentIntoLayout(freezeContent(article), layout, resolutions) : layout;
+  for (const [index, block] of merged.doc.entries()) {
+    if (!sharedBlock(block) || !isPhoto(block)) continue;
+    const recovery = layoutPhotoCropRecovery(block);
+    if (recovery) throw Error(`第 ${index + 1} 块的排版裁切版本无法回写。本次未更新内容稿，排版稿仍保留。${recovery}`);
+  }
   const photos = new Map((article?.photos || []).map(photo => [String(photo.id), photo]));
   const photoUrls = newsPhotoUrls(article?.photos);
   const markdown = layoutToMarkdown(merged.doc, block => {
     const id = block.photoId;
     const photo = photos.get(String(id));
-    const src = [block.originalImageSrc, block.src, photoUrls.get(String(id))].find(stablePhotoUrl);
+    const src = [block.src, block.originalImageSrc, photoUrls.get(String(id))].find(stablePhotoUrl);
     if (!src) throw Error('排版稿有图片缺少可复用的原图地址，请先换成相册图片再回写');
     // The rich editor needs a renderable URL. A fragment distinguishes records sharing one URL.
     const href = id ? photoWritebackUrl(src, id) : src;

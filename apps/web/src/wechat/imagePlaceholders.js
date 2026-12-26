@@ -14,3 +14,10 @@ export const PREVIEW_IMG = 'data:image/svg+xml;utf8,' + encodeURIComponent('<svg
 export function isPlaceholderImage(src) {
   return !src || src === PLACEHOLDER_IMAGE || src === PREVIEW_IMG;
 }
+
+export function layoutPhotoCropRecovery(block) {
+  const src = String(block.src || '').trim();
+  const local = !isPlaceholderImage(src) && /^(?:data:image\/|blob:)/i.test(src);
+  if (local) return '请先把裁切版本保存到图库并在画布中换图' + (block.imgStyle?.aspect ? '，再将图片比例设为「原图」。' : '。');
+  return block.imgStyle?.aspect ? '请将画布图片比例设为「原图」；如需保留裁切，请使用已保存到图库的裁切照片。' : '';
+}

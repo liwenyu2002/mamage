@@ -3,7 +3,8 @@ const path = require('node:path');
 const { createRequire } = require('node:module');
 
 const root = path.resolve(__dirname, '..');
-const { chromium } = createRequire(path.join(root, '../server/package.json'))('playwright');
+const requireServer = createRequire(path.join(root, '../server/package.json'));
+const { chromium } = requireServer('playwright');
 const origin = 'http://wechat-layout-transfer.fixture';
 const id = 'transfer';
 const flowBase = 'mamage.wechat.workflow.v1:901:902';
@@ -60,18 +61,18 @@ async function bundle() {
   files: new Map(output.map(file => ['/' + file.fileName, file])) };
 }
 
-async function withDraft(browser, app, layout, mobile, verify) {
+async function withDraft(browser, app, layout, mobile, verify, { content = savedContent, layoutDirty = false } = {}) {
   const page = await browser.newPage({ viewport: { width: mobile ? 390 : 1280, height: 840 },
     isMobile: mobile, hasTouch: mobile, reducedMotion: 'reduce' });
   page.setDefaultTimeout(8000);
   try {
-    await page.addInitScript(({ id, flowBase, layoutKey, contentKey, layout, savedContent }) => {
+    await page.addInitScript(({ id, flowBase, layoutKey, contentKey, layout, content, layoutDirty }) => {
       if (localStorage.getItem(flowBase + ':active-article')) return;
       localStorage.setItem(flowBase + ':active-article', JSON.stringify(id));
-      localStorage.setItem(flowBase + ':article:' + id, JSON.stringify({ mode: 'ai', stage: 'styled' }));
+      localStorage.setItem(flowBase + ':article:' + id, JSON.stringify({ mode: 'ai', stage: 'styled', layoutDirty }));
       localStorage.setItem(layoutKey, JSON.stringify(layout));
-      localStorage.setItem(contentKey, JSON.stringify(savedContent));
-    }, { id, flowBase, layoutKey, contentKey, layout, savedContent });
+      localStorage.setItem(contentKey, JSON.stringify(content));
+    }, { id, flowBase, layoutKey, contentKey, layout, content, layoutDirty });
     await page.route('**/*', route => {
       const request = route.request(), url = new URL(request.url());
       if (url.origin !== origin) return route.abort();
@@ -123,6 +124,67 @@ async function main() {
     for (const [name, key] of [['小红书笔记', 'xiaohongshu'], ['微博', 'weibo'], ['新闻稿', 'press_release'], ['工作简报', 'report_brief']]) {
       await withDraft(browser, app, draft, key === 'xiaohongshu', page => verifyTransfer(page, name, key));
     }
+    const sharp = requireServer('sharp');
+    const crop = await sharp({ create: { width: 9, height: 7, channels: 3, background: '#ed6534' } }).png().toBuffer();
+    const cropUrl = 'data:image/png;base64,' + crop.toString('base64');
+    const originalUrl = '/fixture/original.jpg?ma=old';
+    const originalPhotos = [{ id: 25, url: originalUrl }];
+    const originalArticle = { title: '活动图文', markdown: `裁切前正文。\n\n![展览现场](${originalUrl})`, photos: originalPhotos };
+    const originalContent = { ...savedContent, selectedPhotos: originalPhotos,
+      channelContent: { wechat_article: { title: originalArticle.title, markdownText: originalArticle.markdown,
+        manual: true, photos: originalPhotos } } };
+    const croppedLayout = { title: originalArticle.title, v: 5, dirty: true,
+      sourceDocument: { ...originalArticle, contentOrder: ['opening', 'photo-25'] }, doc: [
+        { uid: 'opening', kind: 'para', html: '排版稿更新了现场文字。' },
+        photo(25, '展览现场', { src: cropUrl, originalImageSrc: originalUrl }),
+      ] };
+    const cropOptions = { content: originalContent, layoutDirty: true };
+    await withDraft(browser, app, croppedLayout, false, async page => {
+      const image = page.locator('[data-cve-uid="photo-25"] img');
+      await image.waitFor();
+      assert.deepEqual(await image.evaluate(async img => {
+        await img.decode();
+        return [img.naturalWidth, img.naturalHeight];
+      }), [9, 7]);
+      await page.getByRole('button', { name: '文字回写内容稿', exact: true }).click();
+      await page.getByRole('alert').getByText(/第 2 块的排版裁切版本无法回写.*本次未更新内容稿/).waitFor();
+      assert.equal(await image.getAttribute('src'), cropUrl);
+      const state = await page.evaluate(({ layoutKey, contentKey, flowKey }) => ({
+        layout: JSON.parse(localStorage.getItem(layoutKey)), content: JSON.parse(localStorage.getItem(contentKey)),
+        flow: JSON.parse(localStorage.getItem(flowKey)),
+      }), { layoutKey, contentKey, flowKey: flowBase + ':article:' + id });
+      assert.equal(state.layout.doc[1].src, cropUrl);
+      assert.equal(state.content.channelContent.wechat_article.markdownText, originalArticle.markdown);
+      assert.equal(state.flow.stage, 'styled');
+      assert.ok(!state.flow.pendingContent);
+
+      await choose(page, '新闻稿');
+      await page.getByRole('alert').getByText(/第 2 块的排版裁切效果无法随稿带走.*保存到图库/).waitFor();
+      assert.equal(await page.evaluate(() => window.handoff), undefined);
+      assert.equal(await image.getAttribute('src'), cropUrl);
+
+      await page.reload();
+      await image.waitFor();
+      assert.equal(await image.getAttribute('src'), cropUrl);
+      const restored = await page.evaluate(key => JSON.parse(localStorage.getItem(key)).channelContent.wechat_article.markdownText, contentKey);
+      assert.equal(restored, originalArticle.markdown);
+    }, cropOptions);
+
+    const galleryCrop = '/fixture/gallery-crop.png?ma=fresh';
+    const savedCropLayout = { ...croppedLayout, doc: [
+      croppedLayout.doc[0], { ...croppedLayout.doc[1], src: galleryCrop },
+    ] };
+    await withDraft(browser, app, savedCropLayout, false, async page => {
+      await page.getByRole('button', { name: '文字回写内容稿', exact: true }).click();
+      await page.waitForFunction(({ contentKey, galleryCrop }) => {
+        const md = JSON.parse(localStorage.getItem(contentKey))?.channelContent?.wechat_article?.markdownText;
+        return md?.includes(galleryCrop) && md.includes('排版稿更新了现场文字');
+      }, { contentKey, galleryCrop });
+      const saved = await page.evaluate(key => JSON.parse(localStorage.getItem(key)).channelContent.wechat_article, contentKey);
+      assert.match(saved.markdownText, /gallery-crop\.png\?ma=fresh/);
+      assert.doesNotMatch(saved.markdownText, /original\.jpg|data:image/);
+    }, cropOptions);
+
     const raw = { uid: 'raw', kind: 'raw', html: '<h2>复刻小节</h2><p>复刻内容 <a href="/fixture/ref">材料</a></p>'
       + '<p><a href="/fixture/linked"><img alt="已选图" src="/fixture/unused.jpg"></a><img src="/fixture/raw.jpg"></p>'
       + '<table><tr><td>不可转表格</td></tr></table><svg><text>不可转 SVG</text></svg>' };

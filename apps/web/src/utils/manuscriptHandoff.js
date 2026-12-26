@@ -24,7 +24,26 @@ export function manuscriptAvailability(draft) {
   const topics = draft.target === 'social' && Boolean(manuscriptTopics(draft)?.length);
   const inlineImages = draft.target === 'article' && !material && !gallery &&
     articleImages(draft.markdown).some(({ href }) => /^(?:https?:\/\/|\/[^/])/i.test(href || ''));
-  return { material, edit: material || gallery || topics || inlineImages };
+  const photoReview = incomingPhotoReview(draft);
+  const canMerge = !photoReview || photoReview.code === 'PHOTO_REPEATED';
+  return { material, edit: canMerge && (material || gallery || topics || inlineImages),
+    ...(photoReview && { photoReview }) };
+}
+
+// Some callers choose the destination after normalization and forward just
+// the resolved Markdown and gallery. Check those placements before accepting.
+function incomingPhotoReview(draft) {
+  if (draft.target !== 'social') return;
+  if (draft.photoReview || draft.plain || !draft.photos?.length) return draft.photoReview;
+  const images = articleImages(draft.markdown);
+  if (images.length < 2) return;
+  const idFor = indexManuscriptPhotoReferences(draft.photos);
+  const placements = [];
+  for (const [index, { href, caption }] of images.entries()) {
+    const id = idFor(href);
+    if (id) placements.push({ id, url: href, caption, position: index + 1 });
+  }
+  return reviewManuscriptPhotos(placements, draft.photos);
 }
 
 export function escapeManuscriptBlockStarts(text) {
@@ -45,46 +64,129 @@ function editablePhotoUrl(photo) {
   return url + (url.includes('#') ? '&' : '#') + marker;
 }
 
+// An editor marker is only valid on the corresponding known photo URL.
+export function indexManuscriptPhotoReferences(photos) {
+  const references = [...photos];
+  for (const photo of photos) {
+    const id = getPhotoId(photo);
+    if (!id || typeof photo.url !== 'string' || !photo.url) continue;
+    const url = editablePhotoUrl({ id, url: photo.url });
+    if (url !== photo.url && url !== photo.src) references.push({ id, url });
+  }
+  return indexArticlePhotoReferences(references);
+}
+
+// Only our own editor marker and Markdown's parenthesis escaping are aliases.
+// Other fragments and query parameters can select a different rendition.
+function photoVersion(id, url) {
+  const encoded = url.replace(/\(/g, '%28').replace(/\)/g, '%29');
+  const hash = encoded.indexOf('#');
+  if (hash < 0) return encoded;
+  const rest = encoded.slice(hash + 1).split('&').filter(part => part !== 'mamage-photo=' + id).join('&');
+  return encoded.slice(0, hash) + (rest ? '#' + rest : '');
+}
+
+const versionConflict = position => ({ code: 'PHOTO_VERSION_CONFLICT',
+  message: `第 ${position} 处配图对应同一图库照片的不同版本，请核对原片后再转稿。` });
+
+// Count actual placements only. Rich manuscripts keep individual captions in
+// Markdown, but even they store just one original and alt text per gallery ID.
+export function reviewManuscriptPhotos(placements, candidates = placements) {
+  const first = new Map();
+  let count = 0, captions, descriptions;
+  for (const [index, photo] of placements.entries()) {
+    const { id, url, caption, altText } = photo;
+    const previous = first.get(id);
+    if (!previous) {
+      first.set(id, { photo, position: photo.position ?? index + 1 });
+      continue;
+    }
+    count++;
+    previous.repeated = true;
+    if (photo.ambiguous || previous.photo.ambiguous || !url || !previous.photo.url ||
+        photoVersion(id, url) !== photoVersion(id, previous.photo.url)) {
+      return versionConflict(previous.position);
+    }
+    const pair = [previous.position, photo.position ?? index + 1];
+    if ((previous.photo.caption ?? '') !== (caption ?? '')) captions ??= pair;
+    if ((previous.photo.altText ?? '') !== (altText ?? '')) descriptions ??= pair;
+  }
+  if (!count) return undefined;
+  // Identical previews can point to different originals. Only compare records
+  // eligible to supply an actual repeated image, never unrelated selections.
+  for (const candidate of candidates) {
+    const id = getPhotoId(candidate);
+    const group = first.get(id);
+    if (!group?.repeated) continue;
+    for (const key of ['url', 'fullUrl']) {
+      if (typeof candidate[key] !== 'string' || !candidate[key]) continue;
+      const version = photoVersion(id, candidate[key]);
+      if (group[key] && group[key] !== version) return versionConflict(group.position);
+      group[key] = version;
+    }
+  }
+  if (descriptions) return { code: 'PHOTO_TEXT_CONFLICT', field: 'altText', count,
+    message: `第 ${descriptions.join('、')} 处是同一张照片，图片说明不同。每张照片只能带一份说明，请在副本中把不同的文字移入正文后再转稿。` };
+  if (captions) return { code: 'PHOTO_TEXT_CONFLICT', field: 'caption', count,
+    message: `第 ${captions.join('、')} 处是同一张照片，图题不同。微博和小红书每张图只能出现一次，请在副本中把不同的图题移入正文后再转稿。` };
+  return { code: 'PHOTO_REPEATED', count,
+    message: `有 ${count} 处重复配图。转微博或小红书时按首次出现的顺序每张只带一次，保留图题和各段正文。` };
+}
+
 // Pass the manuscript and selection before either list is limited. An explicit delivery
 // order, including [], takes precedence over attachment fallback for unplaced photos.
 export function normalizeManuscriptHandoff({
-  markdown = '', photos = [], selectedPhotos = [], deliveryPhotoIds,
+  markdown = '', photos = [], selectedPhotos = [], deliveryPhotoIds, target,
   appendUnplaced = false, reportUnlinkedImages = false, limit = NEWS_PHOTO_LIMIT,
 } = {}) {
   if (!Number.isSafeInteger(limit) || limit < 0) throw new RangeError('Invalid photo limit');
-  const captions = new Map(), descriptions = new Map();
+  const metadata = new Map();
   for (const photo of photos) {
     const id = getPhotoId(photo);
     if (!id) continue;
-    if (!captions.has(id) && typeof photo.caption === 'string') captions.set(id, photo.caption);
-    if (!descriptions.has(id) && typeof photo.altText === 'string') descriptions.set(id, photo.altText);
+    if (!metadata.has(id)) metadata.set(id, { entries: [], next: 0, defaults: {} });
+    const { entries, defaults } = metadata.get(id);
+    entries.push(photo);
+    if (typeof photo.caption === 'string') defaults.caption ??= photo.caption;
+    if (typeof photo.altText === 'string') defaults.altText ??= photo.altText;
   }
-  const candidates = [...photos, ...selectedPhotos].map(photo => normalizeNewsPhoto(photo)).filter(Boolean);
-  const usable = [];
-  const byId = new Map();
-  for (const photo of withArticleDescriptions(candidates, photos)) {
+  const primary = photos.map(photo => normalizeNewsPhoto(photo)).filter(Boolean);
+  const candidates = primary.concat(selectedPhotos.map(photo => normalizeNewsPhoto(photo)).filter(Boolean));
+  const usable = [], eligible = [];
+  const byId = new Map(), primaryIds = new Set();
+  for (const [index, photo] of withArticleDescriptions(candidates, photos).entries()) {
     const url = newsPhotoUrls([photo]).get(String(photo.id));
     if (!url) continue;
-    const record = { ...photo, url,
-      ...(captions.has(photo.id) ? { caption: captions.get(photo.id) } : {}),
-      ...(descriptions.has(photo.id) ? { altText: descriptions.get(photo.id) } : {}) };
+    const record = { ...photo, url, ...metadata.get(photo.id)?.defaults };
     usable.push(record);
+    // A selected thumbnail is a lookup alias, not another placement in the draft.
+    if (index < primary.length) primaryIds.add(record.id);
+    else if (primaryIds.has(record.id)) continue;
+    eligible.push(record);
     if (!byId.has(record.id)) byId.set(record.id, record);
   }
-  const idFor = indexArticlePhotoReferences(usable);
+  const idFor = indexManuscriptPhotoReferences(usable);
   const images = articleImages(markdown);
+  const placements = [];
   const referenced = new Set();
   const missing = new Set();
   const placeholders = new Map();
   let unlinkedImages = 0;
-  for (const { href: source, caption } of images) {
+  for (const [index, { href: source, caption }] of images.entries()) {
     const placeholder = /^PHOTO:(\d+)$/.exec(source ?? '')?.[1];
     const id = placeholder === undefined ? idFor(source) : parseRecordId(placeholder);
     if (id && byId.has(id)) {
+      const record = byId.get(id);
+      const detail = metadata.get(id);
+      const placement = detail ? detail.entries[detail.next++] ?? detail.entries[0] : record;
+      const url = placeholder === undefined ? source : record.url;
+      const ambiguous = url !== record.url && indexManuscriptPhotoReferences([record])(url) !== id;
+      if (url === editablePhotoUrl(record)) record.src = url;
+      placements.push({ id, position: index + 1, url, caption: caption ?? placement.caption,
+        altText: placement.altText, ambiguous });
       // Social posts use one instance per photo. Keep its first placement and
       // respect even a deliberately blank caption instead of restoring stale text.
       if (!referenced.has(id) && caption !== undefined) {
-        const record = byId.get(id);
         record.caption = caption;
         record.manuscriptCaption = caption;
       }
@@ -107,6 +209,11 @@ export function normalizeManuscriptHandoff({
   }
   if (missing.size) return { ok: false, code: 'PHOTO_UNAVAILABLE', photoIds: [...missing],
     message: `有 ${missing.size} 张配图缺少可用地址，请重新选图后再转稿。` };
+  const photoReview = reviewManuscriptPhotos(placements, eligible);
+  if (photoReview?.code === 'PHOTO_VERSION_CONFLICT' ||
+      (photoReview?.code === 'PHOTO_TEXT_CONFLICT' && (target === 'social' || photoReview.field === 'altText'))) {
+    return { ok: false, code: photoReview.code, message: photoReview.message, photoReview };
+  }
   if (ordered.size > limit) return { ok: false, code: 'PHOTO_LIMIT_EXCEEDED', count: ordered.size, limit,
     message: `这份稿件需要转入 ${ordered.size} 张照片，目标最多支持 ${limit} 张。请减少配图后再转稿。` };
 
@@ -124,6 +231,7 @@ export function normalizeManuscriptHandoff({
   const separator = !content || content.endsWith('\n\n') ? '' : content.endsWith('\n') ? '\n' : '\n\n';
   return {
     ok: true, markdown: blocks.length ? content + separator + blocks.join('\n\n') : content, photos: resultPhotos,
+    ...(photoReview && { photoReview }),
     ...(unlinkedImages > 0 && { unlinkedImages }),
   };
 }

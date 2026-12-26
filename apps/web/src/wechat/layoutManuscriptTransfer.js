@@ -1,10 +1,12 @@
 import { articleImages, changeArticleBlock } from '../utils/newsArticle';
-import { escapeManuscriptBlockStarts, manuscriptTopics } from '../utils/manuscriptHandoff';
+import {
+  escapeManuscriptBlockStarts, indexManuscriptPhotoReferences, manuscriptTopics, reviewManuscriptPhotos,
+} from '../utils/manuscriptHandoff';
 import { tablePlainText } from '../utils/newsPlainText';
 import { indexArticlePhotoReferences } from '../utils/newsPhotoSelection';
 import { getMediaKind, getPhotoId, parsePhotoId } from '../utils/photoMedia';
 import { semanticLayoutExport, semanticUrl } from './layoutSemanticExport';
-import { isPlaceholderImage } from './imagePlaceholders';
+import { isPlaceholderImage, layoutPhotoCropRecovery } from './imagePlaceholders';
 
 // Put standalone pasted tables through the same inline/link/photo checks as
 // Word tables on the canvas. Mixed imported blocks keep their omission review.
@@ -94,23 +96,42 @@ function layoutTableText(markdown) {
 function prepareLayout({ doc, sourceDocument }) {
   const unavailable = message => ({ markdownText: '', photos: [], message });
   const sourcePhotos = Array.isArray(sourceDocument?.photos) ? sourceDocument.photos : [];
-  const idFor = indexArticlePhotoReferences(sourcePhotos);
-  const metadata = new Map(sourcePhotos.map(photo => [getPhotoId(photo), photo]));
+  const idFor = indexManuscriptPhotoReferences(sourcePhotos);
+  const metadata = new Map(), originals = new Set();
+  for (const photo of sourcePhotos) {
+    const id = getPhotoId(photo);
+    if (!metadata.has(id)) metadata.set(id, { entries: [], next: 0 });
+    metadata.get(id).entries.push({ photo, idFor: indexManuscriptPhotoReferences([photo]) });
+  }
   const photos = [];
   let blocked = '';
   // A headline on the actual canvas stays as a section of the transferred article.
   const blocks = doc.map(block => block?.headingLevel === 1 && block.type !== 'imageCard' ? { ...block, headingLevel: 2 } : block);
   const { markdown, omissions } = semanticLayoutExport(blocks.map(standaloneTable), (block, { index, imported, skip }) => {
     const url = semanticUrl(block.src, true);
-    const id = getPhotoId(block) || idFor(url);
-    if (block.imgStyle?.aspect || isPlaceholderImage(url) || !id || !url || getMediaKind(url) === 'video') {
-      if (imported) skip('无法核对图库记录的配图');
-      else if (!blocked) blocked = block.imgStyle?.aspect
-        ? `第 ${index + 1} 块的裁切效果无法随稿带走，请先换成已裁切的图库照片。`
-        : `第 ${index + 1} 块的图片无法随稿带走，请换成可用的图库照片。`;
+    const linkedId = idFor(url);
+    const id = getPhotoId(block) || linkedId;
+    if (linkedId && linkedId !== id) {
+      blocked ||= `第 ${index + 1} 块的图库编号和图片地址不一致，请重新核对配图。`;
       return '';
     }
-    const photo = { ...metadata.get(id), id, url, src: url,
+    const recovery = layoutPhotoCropRecovery(block);
+    if (recovery) {
+      blocked ||= `第 ${index + 1} 块的排版裁切效果无法随稿带走。${recovery}`;
+      return '';
+    }
+    if (isPlaceholderImage(url) || !id || !url || getMediaKind(url) === 'video') {
+      if (imported) skip('无法核对图库记录的配图');
+      else blocked ||= `第 ${index + 1} 块的图片无法随稿带走，请换成可用的图库照片。`;
+      return '';
+    }
+    // A replaced canvas photo can keep its ID. Do not inherit a stale original
+    // URL or description from a different rendition in the source document.
+    const group = metadata.get(id);
+    const matches = group?.entries.filter(entry => entry.idFor(url) === id) || [];
+    for (const match of matches) originals.add(match.photo);
+    const original = matches.length ? (matches[group.next++] ?? matches[0]).photo : undefined;
+    const photo = { ...original, id, url, src: url,
       thumbUrl: url, caption: String(block.caption ?? ''),
       ...(typeof block.altText === 'string' ? { altText: block.altText } : {}) };
     photos.push(photo);
@@ -123,13 +144,13 @@ function prepareLayout({ doc, sourceDocument }) {
   if (images.length !== photos.length || images.some((image, index) => image.href !== `PHOTO:${photos[index].id}`)) {
     return unavailable('排版含无法完整带走的图片，请检查图块后再转稿。');
   }
-  // The destination selects one source URL per ID. Different renditions must never be silently merged.
-  const urls = new Map();
-  for (const { id, url } of photos) {
-    if (urls.has(id) && urls.get(id) !== url) return unavailable('同一图库照片用了不同版本，请统一后再转稿。');
-    urls.set(id, url);
+  const photoReview = reviewManuscriptPhotos(photos, originals);
+  if (photoReview?.code === 'PHOTO_VERSION_CONFLICT') {
+    return { ...unavailable(photoReview.message), code: photoReview.code, photoReview };
   }
-  return { markdownText, photos, omissions, repeatedPhotos: urls.size !== photos.length };
+  // The current social transfer guard only needs to stop lossy merges.
+  return { markdownText, photos, omissions, repeatedPhotos: photoReview?.code === 'PHOTO_TEXT_CONFLICT',
+    ...(photoReview && { photoReview }) };
 }
 
 // TransferManuscript reads these fields when a destination is chosen. Keep conversion out of typing.
@@ -190,9 +211,17 @@ export function matchesLayoutCover(choice, photo, origin) {
 export function includeLayoutCover(article, photo) {
   const id = getPhotoId(photo);
   const existing = article.photos.find(item => getPhotoId(item) === id);
+  if (existing) {
+    const review = reviewManuscriptPhotos([{ ...existing, id }, { ...photo, id }]);
+    if (review?.code === 'PHOTO_VERSION_CONFLICT') {
+      const message = '封面和正文用了同一图库照片的不同版本，请核对原片后再转稿。';
+      return { ...article, ok: false, code: review.code, message, photoReview: { ...review, message } };
+    }
+  }
   const url = layoutCoverUrl(photo.url, id);
-  const cover = { ...existing, ...photo, url, src: url, fullUrl: url, thumbUrl: url };
-  const image = changeArticleBlock({ type: 'image', href: url }, '').raw;
+  const cover = existing ? { ...existing, src: url } : { ...photo, url, src: url, fullUrl: url, thumbUrl: url };
+  // This ordering marker is not an authored blank caption.
+  const image = changeArticleBlock({ type: 'image', href: url }, String(existing?.caption ?? '')).raw;
   return {
     ...article,
     // The social editor derives the initial order from Markdown references.
