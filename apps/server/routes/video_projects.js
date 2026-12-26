@@ -9,6 +9,8 @@ const fs = require('fs');
 const path = require('path');
 const multer = require('multer');
 const videoDao = require('../lib/queries/video_projects');
+const { videoCutFingerprint } = require('../lib/editor_shared/videoCut.mjs');
+const { publicationFingerprint, publicationId, snapshotPublications } = require('../lib/video_publications');
 const { pool } = require('../db');
 const { withTransaction } = require('../lib/db_transaction');
 const { requirePermission } = require('../lib/permissions');
@@ -20,6 +22,7 @@ const cosStorage = require('../lib/cos_storage');
 const { getMaxVideoUploadBytes, getMaxVideoApiFallbackBytes } = require('../config/video_upload_limits');
 
 const router = express.Router();
+router.use(require('./video_publications'));
 const assetUploadDir = videoStorage.getUploadTempDir();
 const MAX_VIDEO_UPLOAD_BYTES = getMaxVideoUploadBytes();
 const MAX_VIDEO_API_FALLBACK_BYTES = getMaxVideoApiFallbackBytes();
@@ -466,7 +469,7 @@ router.post('/', requirePermission('ai.generate'), async (req, res) => {
 const RENDER_HISTORY_PAGE_SIZE = 30;
 
 function isRenderHistoryId(value) {
-  return typeof value === 'string' && /^[1-9]\d{0,19}$/.test(value) && BigInt(value) <= 18446744073709551615n;
+  return typeof value === 'string' && Boolean(publicationId(value));
 }
 
 async function completedRenderHistory({ project, userId, orgId, unitId, beforeId }) {
@@ -761,30 +764,62 @@ async function recoverInterruptedRenders() {
 }
 
 router.post('/:id/render', requirePermission('ai.generate'), async (req, res) => {
-  const scope = workspaceUnitScope(await resolveWorkspace(req));
-  const ownedProject = await videoDao.findOwnedProject(pool, { id: req.params.id, userId: req.user.id, scope });
-  if (!ownedProject) return res.status(404).json({ error: 'VIDEO_PROJECT_NOT_FOUND' });
-  const { expectedVersion, ...renderOptions } = req.body || {};
-  if (expectedVersion !== undefined && (!Number.isSafeInteger(expectedVersion) || expectedVersion < 1)) {
+  if (!isRenderHistoryId(req.params.id)) return res.status(404).json({ error: 'VIDEO_PROJECT_NOT_FOUND' });
+  const { expectedVersion, publicationCutFingerprint: fingerprint, ...renderOptions } = req.body || {};
+  const bindDrafts = fingerprint !== undefined;
+  if (bindDrafts && !publicationFingerprint(fingerprint)) {
+    return res.status(400).json({ error: 'INVALID_PUBLICATION_CUT' });
+  }
+  if ((bindDrafts || expectedVersion !== undefined) && (!Number.isSafeInteger(expectedVersion) || expectedVersion < 1)) {
     return res.status(400).json({ error: 'INVALID_PROJECT_VERSION' });
   }
-  if (expectedVersion !== undefined && expectedVersion !== Number(ownedProject.version)) {
-    return res.status(409).json({ error: 'VIDEO_PROJECT_CHANGED' });
-  }
-  const limit = renderLimitMessage(readJsonColumn(ownedProject.project_json, {}));
-  if (limit) return res.status(422).json({ error: 'VIDEO_RENDER_LIMIT', message: limit });
-  try {
-    videoStorage.assertObjectStorage();
-  } catch (error) {
-    return res.status(error.status || 503).json({ error: error.code || 'VIDEO_STORAGE_NOT_CONFIGURED', message: error.message });
-  }
-  const options = { ...renderOptions, projectVersion: Number(ownedProject.version) };
-  const task = { userId: req.user.id, projectRow: ownedProject, options };
-  const job = await withTransaction(pool, async connection => {
-    const result = await videoDao.insertRenderJob(connection, { ...task, projectId: ownedProject.id });
-    if (distributed()) await coordinator.enqueue('video-render', result.insertId, { ...task, jobId: result.insertId }, { connection });
-    return videoDao.findRenderJob(connection, result.insertId);
+
+  const workspace = await resolveWorkspace(req);
+  const scope = workspaceUnitScope({ ...workspace, enabled: true });
+  const userId = req.user.id;
+  const submitted = await withTransaction(pool, async connection => {
+    // The publication writer locks the same project first. A concurrent editor can land
+    // before this export or after it, never between checking the cut and binding its copy.
+    const projectRow = await videoDao.findOwnedProject(connection, {
+      id: req.params.id, userId, scope, orgId: workspace.orgId ?? null, lock: true,
+    });
+    if (!projectRow) return { status: 404, error: 'VIDEO_PROJECT_NOT_FOUND' };
+    const projectVersion = Number(projectRow.version);
+    if (expectedVersion !== undefined && expectedVersion !== projectVersion) {
+      return { status: 409, error: 'VIDEO_PROJECT_CHANGED' };
+    }
+    const project = readJsonColumn(projectRow.project_json, {});
+    const limit = renderLimitMessage(project);
+    if (limit) return { status: 422, error: 'VIDEO_RENDER_LIMIT', message: limit };
+    try {
+      videoStorage.assertObjectStorage();
+    } catch (error) {
+      return { status: error.status || 503, error: error.code || 'VIDEO_STORAGE_NOT_CONFIGURED', message: error.message };
+    }
+    // A legacy timeline can still render. Only attach reviewed text when the
+    // persisted cut positively matches the editor, independent of refreshed media URLs.
+    const canPair = bindDrafts && ['clips', 'audioClips', 'captions', 'sources'].every(key => Array.isArray(project[key]))
+      && videoCutFingerprint(project) === fingerprint;
+    delete renderOptions.publicationCount;
+    const options = { ...renderOptions, projectVersion };
+    const task = { userId, projectRow, options };
+    const projectId = projectRow.id;
+    const { insertId: jobId } = await videoDao.insertRenderJob(connection, { ...task, projectId });
+    if (canPair) {
+      const count = await snapshotPublications(connection, { projectId, jobId, fingerprint });
+      if (count > 0) {
+        await videoDao.setRenderPublicationCount(connection, jobId, count);
+        options.publicationCount = count;
+      }
+    }
+    if (distributed()) await coordinator.enqueue('video-render', jobId, { ...task, jobId }, { connection });
+    return { job: await videoDao.findRenderJob(connection, jobId), task };
   });
+  if (submitted.error) {
+    const { status, ...body } = submitted;
+    return res.status(status).json(body);
+  }
+  const { job, task } = submitted;
   if (!distributed()) await enqueueRender({ ...task, jobId: job.id });
   res.status(202).json({ job: renderDto(job) });
 });

@@ -21,12 +21,12 @@ async function findProjectById(db, id) {
   return rows && rows.length ? rows[0] : null;
 }
 
-async function findOwnedProject(db, { id, userId, scope, orgId }) {
+async function findOwnedProject(db, { id, userId, scope, orgId, lock = false }) {
   const checkOrganization = orgId !== undefined;
   const [rows] = await db.query(
     `SELECT *${checkOrganization ? ', CAST(id AS CHAR) AS exact_id' : ''}
        FROM video_projects WHERE id = ${checkOrganization ? 'CAST(? AS UNSIGNED)' : '?'}
-        AND user_id = ?${scope.sql}${checkOrganization ? ' AND org_id <=> ?' : ''} LIMIT 1`,
+        AND user_id = ?${scope.sql}${checkOrganization ? ' AND org_id <=> ?' : ''} LIMIT 1${lock ? ' FOR UPDATE' : ''}`,
     [id, userId, ...scope.params, ...(checkOrganization ? [orgId] : [])]);
   if (checkOrganization && rows?.length) {
     const { exact_id: exactId, ...row } = rows[0];
@@ -55,6 +55,11 @@ async function insertRenderJob(db, { projectId, userId, options }) {
     "INSERT INTO video_render_jobs (project_id, user_id, status, progress, stage, render_options) VALUES (?, ?, 'queued', 0, '等待渲染', ?)",
     [projectId, userId, JSON.stringify(options)]);
   return result;
+}
+
+async function setRenderPublicationCount(db, jobId, count) {
+  await db.query("UPDATE video_render_jobs SET render_options = JSON_SET(render_options, '$.publicationCount', ?) WHERE id = ?",
+    [count, jobId]);
 }
 
 async function findRenderJob(db, id) {
@@ -131,7 +136,7 @@ async function listQueuedRenderJobs(db, { afterId, lastId, cluster, limit }) {
 
 module.exports = {
   listProjects, insertProject, findProjectById, findOwnedProject, updateProject, deleteProject,
-  insertRenderJob, findRenderJob, findOwnedRenderJob, listCompletedProjectRenders, cancelRenderJob,
+  insertRenderJob, setRenderPublicationCount, findRenderJob, findOwnedRenderJob, listCompletedProjectRenders, cancelRenderJob,
   requeueInterruptedRenders, lastRenderJobId, listQueuedRenderJobs,
 };
 

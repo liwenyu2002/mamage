@@ -3,7 +3,7 @@
 > 根据 app.js 的挂载及其引用的路由注册函数生成；不猜测文件名对应的路径。
 > 仅列出显式 HTTP 方法注册和可静态识别的鉴权。未标出守卫不代表匿名可访问；路由内部、动态中间件及对象权限靠行为测试验证。
 
-共 279 条显式路由。
+共 282 条显式路由。
 
 | 方法 | 路径 | 可识别的守卫 | 源文件 |
 | --- | --- | --- | --- |
@@ -226,6 +226,8 @@
 | DELETE | `/api/video-projects/:id` | 权限 ai.generate | `apps/server/routes/video_projects.js` |
 | GET | `/api/video-projects/:id` | 权限 ai.generate | `apps/server/routes/video_projects.js` |
 | PUT | `/api/video-projects/:id` | 权限 ai.generate | `apps/server/routes/video_projects.js` |
+| GET | `/api/video-projects/:id/publications` | 权限 ai.generate | `apps/server/routes/video_publications.js` |
+| PUT | `/api/video-projects/:id/publications/:platform` | 权限 ai.generate | `apps/server/routes/video_publications.js` |
 | POST | `/api/video-projects/:id/render` | 权限 ai.generate | `apps/server/routes/video_projects.js` |
 | GET | `/api/video-projects/assets` | 权限 ai.generate | `apps/server/routes/video_projects.js` |
 | POST | `/api/video-projects/assets` | 权限 ai.generate | `apps/server/routes/video_projects.js` |
@@ -235,6 +237,7 @@
 | POST | `/api/video-projects/assets/direct/init` | 权限 ai.generate | `apps/server/routes/video_projects.js` |
 | GET | `/api/video-projects/renders/:jobId` | 权限 ai.generate | `apps/server/routes/video_projects.js` |
 | POST | `/api/video-projects/renders/:jobId/cancel` | 权限 ai.generate | `apps/server/routes/video_projects.js` |
+| GET | `/api/video-projects/renders/:jobId/publications` | 权限 ai.generate | `apps/server/routes/video_publications.js` |
 | GET | `/api/wechat-compositions` | 权限 ai.generate | `apps/server/routes/wechat_compositions.js` |
 | POST | `/api/wechat-compositions` | 权限 ai.generate | `apps/server/routes/wechat_compositions.js` |
 | DELETE | `/api/wechat-compositions/:id` | 权限 ai.generate | `apps/server/routes/wechat_compositions.js` |

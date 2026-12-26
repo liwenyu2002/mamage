@@ -16,6 +16,8 @@ const activityOfflineFiles = new Set(['test_activity_assets.js', 'test_activity_
 const collegeWindowSuite = 'test_college_window_mysql';
 const externalImportFixtures = new Set(['test_external_import_jobs_db', 'test_project_external_import_db']);
 const mysqlFixtures = new Map([
+  ['test_video_publications', 'test_video_publications.js'],
+  ['test_video_publication_handoff', 'test_video_publication_handoff.js'],
   ['test_editor_ai_jobs_mysql', 'test_editor_ai_jobs_mysql.js'],
   ['test_release_database_probe_mysql', '../../../scripts/deploy-database-probe.mysql.test.cjs'],
   ['test_ai_news_migration_009_mysql', 'test_ai_news_migration_009_mysql.js'],
@@ -31,6 +33,8 @@ const mysqlFixtures = new Map([
   ...[...externalImportFixtures].map(name => [name, name + '.js']),
 ]);
 const mysqlFixturePrivileges = new Map([
+  ['test_video_publications', 'SELECT, INSERT, UPDATE, DELETE, CREATE, REFERENCES'],
+  ['test_video_publication_handoff', 'SELECT, INSERT, UPDATE, DELETE, CREATE, ALTER, INDEX, REFERENCES'],
   ['test_editor_ai_jobs_mysql', 'SELECT, INSERT, UPDATE, DELETE, CREATE, ALTER, INDEX, REFERENCES'],
   ['test_release_database_probe_mysql', 'SELECT, INSERT, CREATE'],
   ['test_ai_news_migration_011_mysql', 'SELECT, INSERT, UPDATE, DELETE, CREATE, ALTER'],

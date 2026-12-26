@@ -67,7 +67,7 @@ function fixture(t) {
   const router = { get: (route, ...chain) => handlers.set(route, chain), post() {}, put() {}, delete() {}, use() {} };
   const multer = Object.assign(() => ({}), { diskStorage() {} });
   load('routes/video_projects.js', {
-    express: { Router: () => router }, multer, '../db': { pool },
+    express: { Router: () => router }, multer, '../db': { pool }, './video_publications': {},
     '../lib/permissions': permissions, '../lib/workspace_access': workspace, '../lib/video_editor_storage': storage,
     '../lib/cos_storage': cosStorage, '../lib/video_render': {}, '../lib/video_analysis': {},
     '../lib/shared_runtime_state': { createSharedStore() {} },
