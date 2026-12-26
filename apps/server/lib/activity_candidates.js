@@ -258,6 +258,22 @@ function rankCandidates(event, rows, excludedUrls) {
   return rank(clues(event), rows, excludedUrls);
 }
 
+// For reverse discovery require both pieces of evidence in one sentence.
+// Publication dates, another event in the next paragraph and generic names
+// cannot supply the missing evidence.
+function mentionsAlbum({ title, day }, article, sentences) {
+  if (!day || /预告|报名|征集|招募/.test(article.title)) return false;
+  const clue = clues({ name: title, date: day });
+  const name = topic(fold(title));
+  if (!clue || !name || name.name.length < 4 || name.needsOrganization) return false;
+  return sentences.some(sentence => {
+    if (sentence.length > 200 || /往届|去年|预告|报名|资料图/.test(sentence)) return false;
+    const text = fold(sentence);
+    if (!name.pattern.test(letters(text)) || !dateEvidence([text], clue.day)) return false;
+    return !!match(clue, { title: article.title, publishedAt: article.publishedAt, plainText: sentence });
+  });
+}
+
 function rank(clue, rows, excludedUrls = new Set()) {
   if (!clue) return [];
   const matches = [];
@@ -321,5 +337,5 @@ async function readCandidate(db, scope, articleId, revisionId) {
   return row ? candidate(monitorRow(row), '当前工作空间的公众号文章，版本已核对') : null;
 }
 
-module.exports = { findCandidates, readCandidate, rankCandidates, albumClues, chinaDay,
+module.exports = { findCandidates, readCandidate, rankCandidates, mentionsAlbum, albumClues, chinaDay,
   BEFORE, AFTER, ALBUM_DESCRIPTION_LIMIT, TEXT_LIMIT };

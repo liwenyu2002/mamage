@@ -3,17 +3,19 @@
 > 根据 app.js 的挂载及其引用的路由注册函数生成；不猜测文件名对应的路径。
 > 仅列出显式 HTTP 方法注册和可静态识别的鉴权。未标出守卫不代表匿名可访问；路由内部、动态中间件及对象权限靠行为测试验证。
 
-共 274 条显式路由。
+共 276 条显式路由。
 
 | 方法 | 路径 | 可识别的守卫 | 源文件 |
 | --- | --- | --- | --- |
 | GET | `/api/activity-assets/albums/:projectId` | 未由静态检查确认 | `apps/server/routes/activity_assets.js` |
+| GET | `/api/activity-assets/albums/:projectId/article-albums` | 未由静态检查确认 | `apps/server/routes/activity_assets.js` |
 | GET | `/api/activity-assets/albums/:projectId/article-photos` | 未由静态检查确认 | `apps/server/routes/activity_assets.js` |
 | GET | `/api/activity-assets/albums/:projectId/articles` | 未由静态检查确认 | `apps/server/routes/activity_assets.js` |
 | POST | `/api/activity-assets/albums/:projectId/articles` | 未由静态检查确认 | `apps/server/routes/activity_assets.js` |
 | DELETE | `/api/activity-assets/albums/:projectId/articles/:assetId` | 未由静态检查确认 | `apps/server/routes/activity_assets.js` |
 | GET | `/api/activity-assets/albums/:projectId/articles/:assetId` | 未由静态检查确认 | `apps/server/routes/activity_assets.js` |
 | GET | `/api/activity-assets/albums/:projectId/articles/:assetId/images/:key` | 未由静态检查确认 | `apps/server/routes/activity_assets.js` |
+| POST | `/api/activity-assets/albums/:projectId/articles/:assetId/related-albums` | 未由静态检查确认 | `apps/server/routes/activity_assets.js` |
 | POST | `/api/activity-assets/albums/:projectId/events` | 未由静态检查确认 | `apps/server/routes/activity_assets.js` |
 | DELETE | `/api/activity-assets/albums/:projectId/events/:eventId` | 未由静态检查确认 | `apps/server/routes/activity_assets.js` |
 | GET | `/api/activity-assets/events` | 未由静态检查确认 | `apps/server/routes/activity_assets.js` |

@@ -1,0 +1,102 @@
+const { mediaTypeWhere } = require('./photos');
+const { record } = require('./activity_assets');
+const { hash } = require('../wechat_monitor_content');
+
+// A suggestion must have one unambiguous destination. Never widen a section,
+// resurrect a removed link, or distribute a story to a third album by accident.
+async function targets(db, { scope, workspace: w }, source, ids) {
+  if (ids && !ids.length) return [];
+  const [rows] = await db.query(`SELECT t.id AS projectId,t.name AS title,b.event_id AS eventId,
+      DATE_FORMAT(COALESCE(e.event_date,t.event_date),'%Y-%m-%d') AS day
+    FROM projects t
+    LEFT JOIN activity_albums b ON b.project_id=t.id AND b.detached=0
+    LEFT JOIN activity_events e ON e.id=b.event_id AND e.scope_key=?
+    WHERE t.organization_id=? AND t.unit_id=? AND t.restricted_to_user_id IS NULL
+      AND t.id<>? ${ids ? 'AND t.id IN (?)' : ''}
+      AND (b.event_id IS NULL OR (e.id IS NOT NULL AND b.section_id IS NULL
+        AND NOT EXISTS (SELECT 1 FROM activity_albums x
+          WHERE x.project_id=t.id AND x.detached=0 AND x.event_id<>b.event_id)
+        AND NOT EXISTS (SELECT 1 FROM activity_albums x
+          WHERE x.event_id=b.event_id AND x.detached=0 AND x.project_id<>t.id)))
+      AND NOT EXISTS (SELECT 1 FROM activity_albums x WHERE x.project_id=t.id AND x.event_id=?)
+      AND NOT EXISTS (SELECT 1 FROM activity_albums x JOIN activity_assets a ON a.event_id=x.event_id
+        WHERE x.project_id=t.id AND a.url_hash=?)
+      AND NOT EXISTS (SELECT 1 FROM activity_history h WHERE h.event_id=? AND h.asset_id=?
+        AND h.project_id=t.id AND h.action='dismiss_album')
+    ORDER BY t.id`, [scope, w.orgId, w.unitId, source.projectId, ...(ids ? [ids] : []),
+    source.eventId, hash(source.url), source.eventId, source.id]);
+  return rows;
+}
+
+// A narrow capture span can seed an undated album. Don't infer a day for
+// collections spanning different events or write inferred dates to the album.
+async function captureDay(db, { workspace: w }, projectId) {
+  const [[row]] = await db.query(`SELECT DATE_FORMAT(MIN(p.capture_time),'%Y-%m-%d') AS day
+    FROM photos p WHERE p.project_id=? AND p.organization_id=? AND p.unit_id=? AND ${mediaTypeWhere('image')}
+    HAVING DATEDIFF(MAX(p.capture_time),MIN(p.capture_time))<=3`, [projectId, w.orgId, w.unitId]);
+  return row?.day || null;
+}
+
+// The same projection and scope checks are used to verify cached evidence.
+async function photos(db, { workspace: w }, projectIds, { ids, lock, window } = {}) {
+  if (!projectIds.length || (ids && !ids.length)) return [];
+  const [rows] = await db.query(`SELECT p.id,p.project_id AS projectId,p.thumb_url AS thumbUrl,
+      p.timeline_section_id AS sectionId,DATE_FORMAT(p.capture_time,'%Y-%m-%d') AS day
+    FROM photos p JOIN projects t ON t.id=p.project_id
+    LEFT JOIN project_timeline_sections s ON s.id=p.timeline_section_id AND s.project_id=p.project_id
+    WHERE p.project_id IN (?) AND p.organization_id=? AND p.unit_id=?
+      AND t.organization_id=p.organization_id AND t.unit_id=p.unit_id AND t.restricted_to_user_id IS NULL
+      AND (p.timeline_section_id IS NULL OR s.id IS NOT NULL)
+      AND p.thumb_url IS NOT NULL AND p.thumb_url<>'' AND ${mediaTypeWhere('image')}
+      ${window ? `AND (DATEDIFF(p.capture_time,?) BETWEEN ? AND ?
+        OR (p.capture_time IS NULL AND p.project_id IN (?)))` : ''}
+      ${ids ? 'AND p.id IN (?)' : ''}
+    ORDER BY FIELD(p.project_id,?),p.id LIMIT 6200 ${lock ? 'FOR UPDATE' : ''}`,
+  [projectIds, w.orgId, w.unitId,
+    ...(window ? [window.anchor, -window.before, window.after, window.dated.length ? window.dated : [null]] : []),
+    ...(ids ? [ids] : []), projectIds]);
+  return rows;
+}
+
+async function scans(db, projectId, ids, lock = false) {
+  if (!ids.length) return new Map();
+  const [rows] = await db.query(`SELECT asset_id,fingerprint,next_run,matches FROM activity_album_scans
+    WHERE source_project_id=? AND asset_id IN (?) ${lock ? 'FOR UPDATE' : ''}`, [projectId, ids]);
+  return new Map(rows.map(row => [row.asset_id, row]));
+}
+
+// A process crash only delays the next attempt. An expired worker cannot
+// replace a more recent result even when the article has not changed.
+async function claim(db, { id, projectId, fingerprint }, key, now) {
+  await db.query(`INSERT INTO activity_album_scans
+    (asset_id,source_project_id,fingerprint,scan_key,next_run) VALUES (?,?,?,?,0)
+    ON DUPLICATE KEY UPDATE asset_id=asset_id`, [id, projectId, fingerprint, key]);
+  const [changed] = await db.query(`UPDATE activity_album_scans SET fingerprint=?,scan_key=?,next_run=?,matches=NULL
+    WHERE asset_id=? AND source_project_id=? AND (fingerprint<>? OR next_run<=?)`,
+  [fingerprint, key, now + 120000, id, projectId, fingerprint, now]);
+  return changed.affectedRows === 1;
+}
+
+async function finish(db, { id, projectId }, key, matches, nextRun) {
+  await db.query(`UPDATE activity_album_scans SET matches=?,next_run=?
+    WHERE asset_id=? AND source_project_id=? AND scan_key=?`, [JSON.stringify(matches), nextRun, id, projectId, key]);
+}
+
+// Copy only the pinned reading copy and its provenance. Editors of either
+// album can subsequently remove the association independently.
+async function copyArticle(db, ctx, article, eventId) {
+  const [result] = await db.query(`INSERT INTO activity_assets
+      (event_id,article_id,revision_id,channel,title,source_url,url_hash,published_at,summary,state)
+    SELECT ?,article_id,revision_id,channel,title,source_url,url_hash,published_at,summary,state
+      FROM activity_assets WHERE id=? AND event_id=? AND state='linked'`, [eventId, article.id, article.eventId]);
+  const ids = [result.insertId, article.id];
+  await db.query(`INSERT INTO activity_intel_reviews(asset_id,intel_id,version)
+    SELECT ?,intel_id,version FROM activity_intel_reviews WHERE asset_id=?`, ids);
+  await db.query(`INSERT INTO activity_web_reviews(asset_id,candidate_key)
+    SELECT ?,candidate_key FROM activity_web_reviews WHERE asset_id=?`, ids);
+  await db.query(`INSERT INTO activity_article_archives(asset_id,blocks,plain_text,partial)
+    SELECT ?,blocks,plain_text,partial FROM activity_article_archives WHERE asset_id=?`, ids);
+  await record(db, ctx, eventId, 'linked', { assetId: result.insertId });
+}
+
+module.exports = { targets, captureDay, photos, scans, claim, finish, copyArticle };

@@ -23,6 +23,7 @@ async function seed(db) {
   for (let i = 0; i < 2; i++) await db.query(sql('20261226_003_activity_article_archives'));
   for (let i = 0; i < 2; i++) await db.query(sql('20261226_004_activity_web'));
   for (let i = 0; i < 2; i++) await db.query(sql('20261226_005_activity_web_photos'));
+  for (let i = 0; i < 2; i++) await db.query(sql('20261226_006_activity_related_albums'));
   await db.query(`ALTER TABLE projects ADD COLUMN event_date DATE NULL, ADD COLUMN description TEXT NULL,
     ADD COLUMN created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP;
     CREATE TABLE photos(id INT PRIMARY KEY, project_id INT, timeline_section_id INT, capture_time DATE, KEY(project_id));`);
@@ -42,7 +43,7 @@ async function addPhotoFields(db) {
     ADD COLUMN ocr_text TEXT`);
 }
 
-async function sandbox(run, intelFeeds = new Map(), matchArticlePhotos, reports = new Map(), readImage, webScopes) {
+async function sandbox(run, intelFeeds = new Map(), matchArticlePhotos, reports = new Map(), readImage, webScopes, matchRelatedPhotos) {
   if (!socketPath || !path.isAbsolute(socketPath) || !fs.statSync(socketPath).isSocket()) throw Error('A local test socket is required');
   const name = 'mamage_activity_test_' + crypto.randomBytes(8).toString('hex');
   const conn = { socketPath, user: 'root', charset: 'utf8mb4' };
@@ -56,6 +57,7 @@ async function sandbox(run, intelFeeds = new Map(), matchArticlePhotos, reports 
     app.use(express.json());
     const { createRouter } = require('../routes/activity_assets');
     app.use('/api/activity-assets', createRouter({ pool: db, intelFeeds, matchArticlePhotos, reports, readImage, webScopes,
+      matchRelatedPhotos,
       requirePermission: (req, res, next) => req.get('x-test-denied') ? res.sendStatus(403) : next(),
       resolveWorkspace: req => ({ userId: Number(req.get('x-test-user') || 7), enabled: true, orgId: 10, ownPhotosOnly: !!req.get('x-test-own'),
         unitId: Number(req.get('x-test-unit') || 20), role: req.get('x-test-role') || 'manager' }) }));

@@ -27,11 +27,12 @@ async function byUrl(db, eventId, urlHash) {
   return rows[0];
 }
 
-async function eventRows(db, ctx, { eventId, projectId, query, reports, recovery, lock } = {}) {
+async function eventRows(db, ctx, { eventId, projectId, query, reports, recovery, lock, unrestricted } = {}) {
   const { workspace, scope } = ctx;
   const visible = projectListScope(workspace, 'p');
   const params = [scope, workspace.orgId, ...visible.params];
   const where = ['e.scope_key=?', 'p.organization_id=?', visible.sql];
+  if (unrestricted) where.push('p.restricted_to_user_id IS NULL');
   if (eventId) { where.push('e.id=?'); params.push(eventId); }
   if (projectId) {
     where.push('EXISTS (SELECT 1 FROM activity_albums j WHERE j.event_id=e.id AND j.project_id=? AND j.detached=0)');
@@ -98,7 +99,7 @@ async function assets(db, scope, eventId, assetId = null, lock = false) {
   return rows.map(({ webId, ...a }) => ({ ...a, ...(webId && { sourceLabel: '全网报道' }), stale: Boolean(a.stale) }));
 }
 
-async function linkedArticles(db, scope, eventIds, assetId = null) {
+async function linkedArticles(db, scope, eventIds, assetId = null, lock = false) {
   if (!eventIds.length) return [];
   const [rows] = await db.query(`SELECT a.id, a.event_id AS eventId, a.title, a.channel, a.source_url AS url, a.summary,
       DATE_FORMAT(a.published_at,'%Y-%m-%d') AS publishedAt, r.id AS revisionId,
@@ -107,7 +108,7 @@ async function linkedArticles(db, scope, eventIds, assetId = null) {
     LEFT JOIN activity_intel_reviews ir ON ir.asset_id=a.id
     LEFT JOIN activity_web_reviews wr ON wr.asset_id=a.id
     WHERE a.event_id IN (?) AND a.state='linked' AND ${available} ${assetId ? 'AND a.id=?' : ''}
-    ORDER BY a.published_at DESC, a.id DESC`, [scope, eventIds, ...(assetId ? [assetId] : [])]);
+    ORDER BY a.published_at DESC, a.id DESC${lock ? ' FOR UPDATE' : ''}`, [scope, eventIds, ...(assetId ? [assetId] : [])]);
   return rows;
 }
 

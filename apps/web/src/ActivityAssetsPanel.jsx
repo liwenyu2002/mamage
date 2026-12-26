@@ -3,6 +3,7 @@ import { Check, Copy, ExternalLink, Link2, Plus, Search, Undo2 } from 'lucide-re
 import { Button, DateTimePicker, GlassSelect, Input, TextArea } from './ui';
 import { GlassTabs } from './components/liquid-glass/glass-tabs';
 import AlbumFormModal from './AlbumFormModal';
+import ArticleAlbumSuggestions, { useArticleAlbums } from './ArticleAlbumSuggestions';
 import { publicArticleUrl } from './utils/activityIntelImport';
 import ActivityIntelImport from './ActivityIntelImport';
 import { activityRequest } from './activityAssetsApi.js';
@@ -236,7 +237,7 @@ function ManualReport({ busy, onSubmit, onCancel }) {
   </>;
 }
 
-function Report({ item, previewSource, canEdit, busy, onReview }) {
+function Report({ item, previewSource, canEdit, busy, onReview, relatedAlbums }) {
   const link = reportLink(item.url);
   const review = item.state || 'pending';
   const source = reportOrigin(item, previewSource);
@@ -263,34 +264,30 @@ function Report({ item, previewSource, canEdit, busy, onReview }) {
         {review === 'linked' ? '撤销确认' : '撤销排除'}
       </Button>}
     </div>}
+    {review === 'linked' && relatedAlbums &&
+      <ArticleAlbumSuggestions albums={relatedAlbums} assetId={item.id} disabled={busy} />}
   </article>;
 }
 
-function Reports({ assets, suggestions, tab, onTab, onRetry, ...reviewProps }) {
-  if (!reviewProps.canEdit) {
-    const linked = assets.filter(item => item.state === 'linked');
-    return <>
-      <strong>已确认 · {linked.length} 条</strong>
-      {linked.map(item => <Report key={item.id} item={item} />)}
-      {!linked.length && <p className="activity-empty">暂无已确认的报道</p>}
-    </>;
-  }
+function Reports({ projectId, canSuggestAlbums, assets, suggestions, tab, onTab, onRetry, ...reviewProps }) {
   const pending = assets.filter(item => item.state === 'pending');
   const groups = {
     pending: [...pending, ...uniqueReports(suggestions?.candidates || [], assets)],
     linked: assets.filter(item => item.state === 'linked'),
     excluded: assets.filter(item => item.state === 'excluded'),
   };
-  const current = tab || (suggestions && !suggestions.error && !groups.pending.length && groups.linked.length ? 'linked' : 'pending');
+  const current = !reviewProps.canEdit ? 'linked' : tab ||
+    (suggestions && !suggestions.error && !groups.pending.length && groups.linked.length ? 'linked' : 'pending');
+  const relatedAlbums = useArticleAlbums(projectId, canSuggestAlbums, current === 'linked' ? groups.linked : null);
   return <>
-    <GlassTabs className="activity-tabs" aria-label="报道核对状态" value={current} onValueChange={onTab}
+    {reviewProps.canEdit ? <GlassTabs className="activity-tabs" aria-label="报道核对状态" value={current} onValueChange={onTab}
       options={Object.entries(states).map(([value, label]) => ({
         value, label: <>{label}<span className="activity-count">{groups[value].length}</span></>,
         'aria-label': `${label} ${groups[value].length}`,
-      }))} />
+      }))} /> : <strong>已确认 · {groups.linked.length} 条</strong>}
     {current === 'pending' && (!suggestions ? <p role="status">正在查找推荐报道…</p>
       : suggestions.error && <Retry message={suggestions.error} onRetry={onRetry} />)}
-    {groups[current].map(item => <Report key={reportRowKey(item)} item={item} {...reviewProps} />)}
+    {groups[current].map(item => <Report key={reportRowKey(item)} item={item} relatedAlbums={relatedAlbums} {...reviewProps} />)}
     {!groups[current].length && (current !== 'pending' || suggestions?.candidates) &&
       <p className="activity-empty">暂无{states[current]}的报道</p>}
   </>;
@@ -432,7 +429,8 @@ export default function ActivityAssetsPanel({ projectId, albumTitle, albumDate, 
         : { articleId: item.articleId, revisionId: item.revisionId, state };
       return activityRequest(path, { method: 'POST', body, signal });
     }
-    save(action, state === 'pending' ? '已恢复为待核对' : `报道${states[state]}`, item.state || 'pending');
+    const nextTab = state === 'linked' && album.canSuggestAlbums === true ? 'linked' : item.state || 'pending';
+    save(action, state === 'pending' ? '已恢复为待核对' : `报道${states[state]}`, nextTab);
   }
 
   async function copyMaterial() {
@@ -480,7 +478,8 @@ export default function ActivityAssetsPanel({ projectId, albumTitle, albumDate, 
       <TextArea readOnly aria-label="写稿素材" value={material} rows={8} onFocus={event => event.target.select()} />
       <Button onClick={() => navigate('reports')}>返回资料</Button>
     </>;
-    return <Reports assets={detail.assets} suggestions={suggestions} tab={tab} canEdit={canEdit}
+    return <Reports projectId={projectId} canSuggestAlbums={album.canSuggestAlbums}
+      assets={detail.assets} suggestions={suggestions} tab={tab} canEdit={canEdit}
       busy={busy} onRetry={refresh} onReview={review} onTab={next => { setTab(next); setNotice(null); }} />;
   }
 

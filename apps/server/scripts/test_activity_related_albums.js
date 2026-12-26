@@ -1,0 +1,217 @@
+const { test } = require('node:test');
+const assert = require('node:assert/strict');
+const { setTimeout: wait } = require('node:timers/promises');
+const { sandbox, addPhotoFields } = require('./test_activity_assets_mysql');
+const { mentionsAlbum } = require('../lib/activity_candidates');
+
+process.env.UPLOAD_BASE_URL = 'http://127.0.0.1:1/api/image';
+process.env.MEDIA_URL_SECRET = require('node:crypto').randomBytes(32).toString('hex');
+
+const day = '2025-09-23';
+const news = { title: '校园新动态', publishedAt: '2025-09-28' };
+const title = '零一大讲堂第十六期';
+const paragraph = '9月23日，零一大讲堂第十六期举行。';
+const sentence = { type: 'paragraph', text: paragraph };
+const image = n => ({ type: 'image', url: 'https://mmbiz.qpic.cn/article/' + n });
+const basePath = '/albums/1/article-albums';
+const endpoint = '/albums/1/articles/1/related-albums';
+const ok = { skip: !process.env.MAMAGE_ACTIVITY_TEST_SOCKET && 'Set MAMAGE_ACTIVITY_TEST_SOCKET to an isolated local test socket' };
+
+test('reverse text evidence requires a distinctive name, the right occurrence and a local event date', () => {
+  const match = (text, name = title, article = news) => mentionsAlbum({ title: name, day }, article, text.split('。'));
+  assert.ok(match(paragraph));
+  assert.ok(!match('零一大讲堂第十六期举行。9月23日，某活动开幕。'));
+  assert.ok(!match('9月23日，零一大讲堂第十五期举行。'));
+  assert.ok(!match('2024年9月23日，零一大讲堂第十六期举行。'));
+  assert.ok(!match('9月23日，校园活动举行。', '校园活动'));
+  assert.ok(!match('9月23日，零一大讲堂第十六期报名截止。'));
+  assert.ok(!match(paragraph, title, { ...news, title: '活动预告' }));
+  assert.ok(!match(paragraph, title, { ...news, publishedAt: '2026-09-23' }));
+});
+
+function fixture(run, match = async () => [{ projectId: 2, photoIds: [21, 22] }], blocks = [image(1), image(2)]) {
+  return sandbox(async (db, base) => {
+    const request = (path, body, headers = {}) => fetch(base + '/api/activity-assets' + path, {
+      method: body ? 'POST' : 'GET', headers: { 'content-type': 'application/json', ...headers }, body: body && JSON.stringify(body),
+    });
+    async function api(path, body, status = 200, headers) {
+      const response = await request(path, body, headers);
+      assert.equal(response.status, status, path + ' expected ' + status + ', got ' + response.status);
+      return response.json();
+    }
+    await addPhotoFields(db);
+    await db.query(`UPDATE projects SET event_date=?;
+      INSERT INTO photos(id,project_id,thumb_url,capture_time,timeline_section_id) VALUES
+        (11,1,'/uploads/units/20/a.webp',?,NULL),(21,2,'/uploads/units/20/b.webp',?,21),
+        (22,2,'/uploads/units/20/c.webp',?,NULL),(23,2,'/uploads/units/20/d.webp',?,999),
+        (31,3,'/uploads/units/30/else.webp',?,NULL),(41,4,'/uploads/units/20/private.webp',?,NULL),
+        (51,5,'/uploads/units/20/else.webp',?,NULL),(24,2,'/uploads/units/20/video.webp',?,NULL);
+      UPDATE photos SET type='video' WHERE id=24;`, Array(9).fill(day));
+    const { id } = await api('/albums/1/events', { name: title, date: day }, 201);
+    await api('/events/' + id + '/assets', { articleId: 1, revisionId: 1, state: 'linked' }, 201);
+    await db.query(`UPDATE activity_article_archives SET blocks=?,plain_text=?,partial=0 WHERE asset_id=1`,
+      [JSON.stringify(blocks), paragraph]);
+    async function ready() {
+      for (let i = 0; i < 60; i++) {
+        const { pending, suggestions } = await api(basePath);
+        if (!pending) return suggestions;
+        await wait(15);
+      }
+      assert.fail('scan did not finish');
+    }
+    await run({ db, api, request, ready });
+  }, new Map(), undefined, new Map(), undefined, undefined, match);
+}
+
+const confirm = item => ({ projectId: item.projectId, version: item.version, action: 'link' });
+
+test('only managers can request suggestions or confirm, comparison is scoped and does not block the article', ok, async () => {
+  const { promise, resolve } = Promise.withResolvers();
+  let requests = 0, input;
+  await fixture(async ({ db, api, request, ready }) => {
+    const roles = [{ 'x-test-role': 'contributor' }, { 'x-test-role': 'viewer' }, { 'x-test-own': '1' }];
+    for (const role of roles) {
+      assert.equal((await api('/albums/1/articles', null, 200, role)).canSuggestAlbums, undefined);
+      assert.equal((await api('/albums/1', null, 200, role)).canSuggestAlbums, undefined);
+      await api(basePath, null, 403, role);
+    }
+    await api('/albums/3/article-albums', null, 404);
+    await api('/albums/4/article-albums', null, 403, { 'x-test-user': '8' });
+    assert.equal((await api('/albums/1')).canSuggestAlbums, true);
+    assert.equal((await api('/albums/1/articles')).canSuggestAlbums, true);
+    assert.equal(requests, 0);
+    const results = await Promise.all([api(basePath), api(basePath)]);
+    assert.ok(results.every(item => item.pending && !item.suggestions.length));
+    assert.equal((await api('/albums/1/articles')).articles.length, 1);
+    resolve();
+    const [item, extra] = await ready();
+    assert.equal(extra, undefined);
+    assert.equal(requests, 1);
+    assert.equal(input.scope, '10:20');
+    assert.deepEqual(input.albums.map(a => [a.projectId, a.photos.map(p => p.id)]), [[2, [21, 22]]]);
+    assert.deepEqual([item.projectId, item.assetId, item.title, item.count], [2, 1, '会务相册', 2]);
+    assert.deepEqual(item.previews.map(p => p.id), [21, 22]);
+    assert.ok(item.previews.every(p => p.thumbUrl.includes('ma=')));
+    assert.equal((await api('/albums/2/articles')).articles.length, 0);
+    assert.equal((await api('/albums/2')).events.length, 0);
+    const [[cache]] = await db.query('SELECT matches FROM activity_album_scans');
+    assert.doesNotMatch(JSON.stringify(cache), /uploads|https:|thumbUrl|会务相册/);
+    const body = confirm(item);
+    for (const role of roles) await api(endpoint, body, 403, role);
+    await api(endpoint, { ...body, projectId: 3 }, 404);
+    await api(endpoint, { ...body, projectId: 1 }, 400);
+    await api(endpoint, { ...body, action: 'attach' }, 400);
+    await api(endpoint, { ...body, version: 'forged' }, 409);
+    const replies = await Promise.all([request(endpoint, body), request(endpoint, body)]);
+    assert.deepEqual(replies.map(r => r.status).sort(), [200, 409]);
+    assert.deepEqual(await ready(), []);
+    const [copies] = await db.query(`SELECT a.id,event_id,article_id,revision_id,c.plain_text
+      FROM activity_assets a JOIN activity_article_archives c ON c.asset_id=a.id ORDER BY a.id`);
+    assert.equal(copies.length, 2);
+    assert.notEqual(copies[1].event_id, copies[0].event_id);
+    assert.deepEqual(copies.map(c => [c.article_id, c.revision_id, c.plain_text]), [[1, 1, paragraph], [1, 1, paragraph]]);
+    assert.equal((await api('/albums/2/articles')).articles[0].title, (await api('/albums/1/articles')).articles[0].title);
+    const [[audit]] = await db.query("SELECT actor_id,project_id,asset_id FROM activity_history WHERE action='link_album'");
+    assert.deepEqual(audit, { actor_id: 7, project_id: 2, asset_id: 1 });
+    await db.query("UPDATE activity_assets SET state='excluded' WHERE id=?", [copies[1].id]);
+    assert.deepEqual(await ready(), []);
+    assert.equal((await api('/albums/1/articles')).articles.length, 1);
+  }, async args => {
+    requests++;
+    input = args;
+    await promise;
+    return [{ projectId: 2, photoIds: [21, 21, 22, 23, 24, 31] }, { projectId: 3, photoIds: [21, 22] }];
+  });
+});
+
+test('dismissal survives rescans and leaves the target untouched', ok, () => fixture(async ({ db, api, ready }) => {
+  const [item] = await ready();
+  await api(endpoint, { ...confirm(item), action: 'dismiss' });
+  assert.deepEqual(await ready(), []);
+  await api(endpoint, confirm(item), 409);
+  await db.query('UPDATE activity_album_scans SET next_run=0');
+  assert.deepEqual(await ready(), []);
+  assert.equal((await api('/albums/2')).events.length, 0);
+  assert.equal((await api('/albums/2/articles')).articles.length, 0);
+}));
+
+test('no stale, moved, private, ambiguous or unlinked evidence is accepted', ok, () => fixture(async ({ db, api, ready }) => {
+  const [item] = await ready();
+  const body = confirm(item);
+  await db.query('UPDATE photos SET project_id=1 WHERE id=22');
+  assert.deepEqual(await ready(), []);
+  await api(endpoint, body, 409);
+  await db.query("UPDATE photos SET project_id=2 WHERE id=22; UPDATE projects SET name='已改名' WHERE id=2");
+  await api(endpoint, body, 409);
+  await db.query("UPDATE projects SET name='会务相册', restricted_to_user_id=7 WHERE id=2");
+  assert.deepEqual(await ready(), []);
+  await api(endpoint, body, 403);
+  await db.query('UPDATE projects SET restricted_to_user_id=NULL WHERE id=2');
+  await api('/albums/2/events', { name: '仅某环节', date: day, sectionId: 21 }, 201);
+  await api(endpoint, body, 409);
+  await db.query('UPDATE activity_album_scans SET next_run=0');
+  assert.deepEqual(await ready(), []);
+  await db.query("UPDATE activity_assets SET state='excluded' WHERE id=1");
+  await api(endpoint, body, 409);
+  assert.deepEqual(await ready(), []);
+}));
+
+test('same-day text evidence reuses one existing whole-album event, ignores recommendation footers', ok, () =>
+  fixture(async ({ db, api, ready }) => {
+    await db.query('UPDATE projects SET name=? WHERE id=2', [title]);
+    const event = await api('/albums/2/events', { name: title, date: day }, 201);
+    assert.deepEqual(await ready(), []);
+    await db.query('UPDATE activity_article_archives SET blocks=? WHERE asset_id=1', [JSON.stringify([sentence])]);
+    const [item] = await ready();
+    assert.equal(item.count, 0);
+    assert.deepEqual(item.previews, []);
+    await api(endpoint, confirm(item));
+    assert.deepEqual((await api('/albums/2')).events.map(e => e.id), [event.id]);
+    assert.equal((await api('/albums/2/articles')).articles.length, 1);
+  }, () => assert.fail('text-only comparison must not read images'), [{ type: 'paragraph', text: '相关阅读' }, sentence]));
+
+test('one distinct photo, even when repeated, does not justify a suggestion', ok, () =>
+  fixture(async ({ ready }) => assert.deepEqual(await ready(), []), async () => [{ projectId: 2, photoIds: [22, 22] }]));
+
+test('undated albums can match on capture dates without inventing an event date', ok, () =>
+  fixture(async ({ db, api, ready }) => {
+    await db.query('UPDATE projects SET event_date=NULL; UPDATE activity_events SET event_date=NULL; UPDATE activity_assets SET published_at=NULL');
+    const [item] = await ready();
+    assert.equal(item.count, 2);
+    await api(endpoint, confirm(item));
+    assert.equal((await api('/albums/2')).events[0].date, null);
+  }));
+
+test('undated target with old or undated photos is not scanned', ok, () =>
+  fixture(async ({ db, ready }) => {
+    await db.query("UPDATE projects SET event_date=NULL WHERE id=2; UPDATE photos SET capture_time=NULL WHERE id=21; UPDATE photos SET capture_time='2024-09-23' WHERE id=22");
+    assert.deepEqual(await ready(), []);
+  }, () => assert.fail('no eligible photos')));
+
+test('one story at a time, keeping web and feed review provenance independent', ok, () =>
+  fixture(async ({ db, api, ready }) => {
+    await db.query(`UPDATE activity_assets SET article_id=NULL,revision_id=NULL WHERE id=1;
+      INSERT INTO activity_web_candidates(candidate_key,scope_key,project_id,event_id,fingerprint,title,source_url,
+        published_at,reason,plain_text,blocks,partial,discovered_at)
+        SELECT 'web','10:20',1,event_id,'old',title,source_url,published_at,'match','text','[]',0,1 FROM activity_assets;
+      INSERT INTO activity_web_reviews(asset_id,candidate_key) VALUES (1,'web');
+      INSERT INTO activity_assets(event_id,channel,title,source_url,url_hash,published_at,state)
+        VALUES (1,'公众号','另一篇','https://example.org/2',SHA2('https://example.org/2',256),'2025-09-24','linked');
+      INSERT INTO activity_intel_reviews(asset_id,intel_id,version) VALUES (2,18,'original');
+      INSERT INTO activity_article_archives(asset_id,blocks,plain_text,partial)
+        SELECT 2,blocks,'another',partial FROM activity_article_archives WHERE asset_id=1`);
+    const items = await ready();
+    assert.equal(items.length, 2);
+    await api(endpoint, confirm(items.find(item => item.assetId === 1)));
+    const target = await api('/albums/2/articles');
+    assert.equal(target.articles.length, 1);
+    assert.equal(target.articles[0].sourceLabel, '全网报道');
+    await api('/albums/1/articles/2/related-albums', confirm(items.find(item => item.assetId === 2)), 409);
+    const [remaining] = await ready();
+    assert.equal(remaining.assetId, 2);
+    await api('/albums/1/articles/2/related-albums', confirm(remaining));
+    const [[copy]] = await db.query('SELECT intel_id,version FROM activity_intel_reviews WHERE asset_id>2');
+    assert.deepEqual(copy, { intel_id: 18, version: 'original' });
+    assert.equal((await api('/albums/2/articles')).articles.length, 2);
+    assert.deepEqual(await ready(), []);
+  }));

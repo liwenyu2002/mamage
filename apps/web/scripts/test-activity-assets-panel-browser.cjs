@@ -19,6 +19,10 @@ const suggestedEvent = { name: '共青团北京中关村学院第一次代表大
 const repost = { reportKey: 'c'.repeat(64), title: suggestedEvent.name + '胜利召开', url: 'https://example.org/repost',
   channel: '其他', sourceLabel: '搜狐转载', publishedAt: '2026-07-15', summary: '会议回顾', reason: '活动名称和日期吻合' };
 const otherReport = { ...repost, reportKey: 'd'.repeat(64), title: '另一期报道', url: 'https://example.org/other', sourceLabel: undefined };
+const photoAlbum = { assetId: 12, projectId: 41, title: '论坛花絮', count: 4, version: 'v1',
+  previews: [701, 702, 703, 704].map(id => ({ id, thumbUrl: `/p/related/${id}.jpg?size=thumb` })) };
+const dateAlbum = { assetId: 13, projectId: 42, title: '秋季论坛开幕式', count: 0, version: 'v2', previews: [] };
+const anotherAlbum = { assetId: 12, projectId: 43, title: '论坛分会场' + 'A'.repeat(60), count: 2, version: 'v3' };
 const material = '论坛回顾\n来源 https://example.org/review';
 const coverKey = '1'.repeat(64), discussionKey = 'a'.repeat(64), missingKey = 'f'.repeat(64);
 const literalText = '<img src="https://example.org/tracker"> 是一段原文';
@@ -50,8 +54,10 @@ async function bundle() {
             setToken('reader-session');
             bindTabWorkspace({ 'x-mamage-unit-id': '11' });
           }
-          createAppRoot().render(<ProjectDetail projectId={8} shareUnitId={11} compactHeader={window.innerWidth <= 1024}
+          const app = createAppRoot();
+          window.renderProject = id => app.render(<ProjectDetail projectId={id} shareUnitId={11} compactHeader={window.innerWidth <= 1024}
             currentUser={{ id: 5, permissions: window.allowed ? ['ai.generate'] : [] }} />);
+          window.renderProject(8);
         `;
       },
     }],
@@ -63,20 +69,20 @@ async function bundle() {
   return { html, files: new Map(output.map(item => ['/' + item.fileName, item])) };
 }
 
-function fixture({ intel, readOnly, articles, canReview, noDate }) {
+function fixture({ intel, readOnly, articles, canReview, noDate, canSuggestAlbums, related }) {
   const discovery = articles === 'empty';
   const calls = [];
   const first = { id: 21, name: '第一场', date: null, canEdit: true, sectionId: 9, needsReview: true,
     sectionName: '原环节已删除，待重新选定', linkedCount: 0 };
   const second = { id: 22, name: '只读场次', canEdit: false, date: '2026-02-01', sectionId: null, linkedCount: 1, intelCount: 99 };
-  const album = { canEdit: !readOnly, sections: [section], events: intel || discovery ? [] : [first] };
+  const album = { canEdit: !readOnly, canSuggestAlbums, sections: [section], events: intel || discovery ? [] : [first] };
   if (intel) album.intelHints = [hint, { ...hint }];
   if (discovery) {
     album.suggestedEvent = noDate ? { date: null } : suggestedEvent;
     album.monitorHints = [report, { ...report }, repost, { ...repost, url: 'https://example.org/same' }];
     album.intelHints = [intelReports[0], { ...intelReports[1], url: report.url }];
   }
-  const assets = [];
+  const assets = related === 'panel' ? [{ ...hint, id: 1, state: 'pending' }] : [];
   const targets = [{ id: 21, name: '第一场', version: 'v1', albumCount: 1 },
     { id: 24, name: '第二场', version: 'v2', albumCount: 2 }];
   let rejectNext = false;
@@ -84,7 +90,7 @@ function fixture({ intel, readOnly, articles, canReview, noDate }) {
     const route = url.pathname.slice('/api/activity-assets'.length);
     calls.push({ method, path: route + url.search, body });
     if (articles === 'edit' && route === '/albums/8/articles') {
-      if (method === 'GET') return { canReview: true, editableEvents: targets,
+      if (method === 'GET') return { canReview: true, canSuggestAlbums, editableEvents: targets,
         articles: [{ ...hint, eventId: 22, id: 13 }, ...assets.filter(a => a.state === 'linked')] };
       if (method === 'POST') {
         assert.equal(body.eventId, 24);
@@ -104,10 +110,12 @@ function fixture({ intel, readOnly, articles, canReview, noDate }) {
     }
     if (method === 'GET') {
       // Include explicitly excluded rows to ensure they cannot trigger a match.
-      if (route === '/albums/8/articles' && discovery) return { canReview,
+      if (route === '/albums/8/articles' && discovery) return { canReview, canSuggestAlbums,
         articles: assets.map(item => ({ ...item, channel: '公众号', sourceLabel: '搜狐转载' })) };
-      if (route === '/albums/8/articles') return { canReview: true, pendingWeb: articles === 'many' ? 2 : 0,
+      if (route === '/albums/8/articles') return { canReview: true, canSuggestAlbums, pendingWeb: articles === 'many' ? 2 : 0,
         articles: [{ ...report, id: 12 }, { ...hint, id: 13 }] };
+      if (route === '/albums/9/articles') return { articles: [{ ...hint, id: 12, title: '新相册的报道' }] };
+      if (route === '/albums/9/article-photos') return { matches: [{ id: 12, state: 'empty', photoIds: [] }] };
       if (route === '/albums/8/article-photos' && discovery) return { matches: [
         { id: 12, photoIds: [103, 101, 102], state: 'ready' },
       ] };
@@ -228,6 +236,42 @@ async function mockReader(page, data, dark) {
   });
 }
 
+const relatedPath = '/albums/8/article-albums';
+const relatedReads = data => data.calls.filter(call => call.path === relatedPath && call.method === 'GET').length;
+const relatedWrites = data => data.calls.filter(call => call.path.endsWith('/related-albums'));
+
+async function mockRelated(page, data, { related, dark }) {
+  const api = origin + '/api/activity-assets';
+  const reply = data.related = { pending: related === 'poll', suggestions: related === 'rail'
+    ? [photoAlbum, dateAlbum, anotherAlbum, { ...dateAlbum, assetId: 99, title: '不属于本报道的相册' }] : [] };
+  if (related === 'edit') reply.suggestions = [dateAlbum];
+  data.thumbnails = [];
+  page.on('request', request => {
+    if (request.url().startsWith(origin + '/p/related/')) data.thumbnails.push(request.url().slice(origin.length));
+  });
+  if (dark) await page.addInitScript(() => localStorage.setItem('mamage-viewer-appearance', JSON.stringify({ dark: true })));
+  if (related === 'poll') {
+    await page.clock.install();
+    data.firstRead = page.waitForResponse(api + relatedPath).then(response => response.finished());
+  }
+  await page.route(api + relatedPath, async route => {
+    data.calls.push({ method: route.request().method(), path: relatedPath });
+    const { pending, suggestions, hold, status = 200 } = reply;
+    if (hold) await hold.promise;
+    await route.fulfill({ status, json: { pending, suggestions } });
+  });
+  await page.route(api + '/albums/8/articles/*/related-albums', route => {
+    const req = route.request();
+    data.calls.push({ method: req.method(), path: req.url().slice(api.length), body: req.postDataJSON() });
+    if (reply.failWrite) {
+      const status = reply.failWrite;
+      delete reply.failWrite;
+      return route.fulfill({ status, json: { error: 'REJECTED' } });
+    }
+    return route.fulfill({ json: { ok: true } });
+  });
+}
+
 async function setup(page, app, scenario) {
   const { allowed, unitId, visible } = scenario;
   const data = fixture(scenario);
@@ -251,7 +295,8 @@ async function setup(page, app, scenario) {
     if (req.isNavigationRequest()) return route.fulfill({ contentType: 'text/html', body: app.html });
     const asset = app.files.get(p);
     if (asset) return route.fulfill({ contentType: p.endsWith('.css') ? 'text/css' : 'text/javascript', body: asset.code || asset.source });
-    if (p === '/api/projects/8') return route.fulfill({ json: { ...project, ...(scenario.articles === 'empty' && meeting), unitId,
+    if (p === '/api/projects/8' || p === '/api/projects/9') return route.fulfill({ json: { ...project, id: Number(p.split('/').pop()),
+      ...(scenario.articles === 'empty' && meeting), unitId,
       photos: scenario.articles ? (scenario.articles === 'many' ? [101, 102, 103, 104, 105] : [101, 102, 103])
         .map(id => ({ id, url: '/p/' + id + '.jpg', thumbUrl: '/p/' + id + '.jpg' })) : [] } });
     if (p.startsWith('/p/')) return route.fulfill(imageResponse);
@@ -269,6 +314,7 @@ async function setup(page, app, scenario) {
     return route.fulfill({ json: { list: [], total: 0 } });
   });
   if (scenario.articles === 'reader') await mockReader(page, data, scenario.dark);
+  if (scenario.related) await mockRelated(page, data, scenario);
   await page.goto(origin + '/?projectId=8');
   if (scenario.articles) return { ...data, errors };
   await button(page, '打开功能').click();
@@ -341,6 +387,211 @@ async function verifyArticles(page, data, { width, articles }) {
   }
   assert.equal(await toggle.getAttribute('aria-expanded'), 'false');
   assert.deepEqual(data.calls.map(item => item.path), ['/albums/8/articles', '/albums/8/article-photos']);
+}
+
+async function verifyRelatedPreviews(page, data, card) {
+  const links = card.getByRole('link', { name: /中定位配图/ });
+  assert.equal(await links.count(), 0);
+  assert.deepEqual(data.thumbnails, []);
+  await button(card, '关联').press('Enter');
+  await links.first().waitFor();
+  assert.equal(await links.count(), 3);
+  const expected = photoAlbum.previews.slice(0, 3);
+  assert.deepEqual(await links.evaluateAll(elements => elements.map(el => el.getAttribute('href'))),
+    expected.map(({ id }) => '/?projectId=41&focusPhotoId=' + id));
+  await links.locator('img').evaluateAll(images => Promise.all(images.map(image => image.decode())));
+  assert.deepEqual(data.thumbnails.slice().sort(), expected.map(photo => photo.thumbUrl));
+  const thumbnail = links.nth(1);
+  assert.equal(await thumbnail.getAttribute('target'), '_blank');
+  assert.match(await thumbnail.getAttribute('rel'), /noopener/);
+  const box = await thumbnail.boundingBox();
+  assert.ok(box.width <= 70 && box.height >= 44, JSON.stringify(box));
+  const url = origin + '/?projectId=41&focusPhotoId=702';
+  await page.context().route(url, route => route.fulfill({ contentType: 'text/plain', body: '定位配图' }));
+  const [popup] = await Promise.all([page.waitForEvent('popup'), page.viewportSize().width === 320
+    ? thumbnail.tap() : thumbnail.press('Enter')]);
+  await popup.waitForURL(url);
+  await popup.close();
+  await button(card, '确认关联').waitFor();
+  assert.deepEqual(relatedWrites(data), []);
+}
+
+async function verifyRelatedRail(page, data, { width, dark }) {
+  const rail = page.getByRole('region', { name: '相关文章' });
+  if (width === 320) await button(rail, '相关文章').tap();
+  await rail.getByText('本册匹配 2 张').waitFor();
+  const first = rail.getByRole('article').filter({ hasText: report.title });
+  const second = rail.getByRole('article').filter({ hasText: hint.title });
+  const photo = first.getByRole('group', { name: photoAlbum.title });
+  const date = second.getByRole('group', { name: dateAlbum.title });
+  await photo.getByText('匹配 4 张配图').waitFor();
+  await date.getByText('名称和日期吻合').waitFor();
+  assert.equal(relatedReads(data), 1);
+  assert.equal(await rail.getByText('发现相关相册').count(), 2);
+  assert.doesNotMatch(await rail.innerText(), /0 张|不属于本报道的相册/);
+  const link = photo.getByRole('link', { name: photoAlbum.title });
+  assert.equal(await link.getAttribute('href'), '/?projectId=41');
+  assert.equal(await link.getAttribute('target'), '_blank');
+  assert.match(await link.getAttribute('rel'), /noopener/);
+  assert.equal(await link.evaluate(el => getComputedStyle(el).color), dark ? 'rgb(243, 243, 244)' : 'rgb(32, 33, 35)');
+  await page.context().route(origin + '/?projectId=41', route => route.fulfill({ contentType: 'text/plain', body: '目标相册' }));
+  const [popup] = await Promise.all([page.waitForEvent('popup'), link.click()]);
+  await popup.waitForURL(origin + '/?projectId=41');
+  await popup.close();
+  assert.equal(relatedReads(data), 1, 'returning from a preview must not restart completed matching');
+  const extra = first.getByRole('link', { name: anotherAlbum.title });
+  assert.ok(!await extra.isVisible());
+  await button(first, '另有 1 本').press('Enter');
+  await extra.waitFor();
+  await first.getByText('匹配 2 张配图').waitFor();
+  assert.ok(await rail.evaluate(el => el.scrollWidth <= el.clientWidth + 1));
+  if (width === 320) assert.ok((await button(photo, '关联').boundingBox()).height >= 44);
+  await verifyRelatedPreviews(page, data, photo);
+  assert.ok(await rail.evaluate(el => el.scrollWidth <= el.clientWidth + 1));
+  await button(photo, '取消').click();
+  assert.equal(await photo.locator('img').count(), 0);
+  const legacy = first.getByRole('group', { name: anotherAlbum.title });
+  await button(legacy, '关联').click();
+  assert.equal(await legacy.locator('.article-albums__previews').count(), 0);
+  await button(legacy, '取消').click();
+
+  await button(date, '关联').press('Enter');
+  const confirm = button(date, '确认关联');
+  await date.getByText('只将这篇报道关联到「秋季论坛开幕式」，不会合并相册或带入其他报道。').waitFor();
+  assert.equal(await date.locator('.article-albums__previews').count(), 0);
+  assert.equal(await page.getByRole('dialog').count(), 0);
+  assert.ok(await confirm.evaluate(el => document.activeElement === el));
+  await page.keyboard.press('Escape');
+  await button(date, '关联').waitFor();
+  assert.deepEqual(relatedWrites(data), []);
+  data.related.failWrite = 409;
+  await button(date, '关联').click();
+  await confirm.click();
+  await date.getByRole('alert').filter({ hasText: '过期' }).waitFor();
+  data.related.suggestions = [photoAlbum, { ...dateAlbum, version: 'v4' }, anotherAlbum];
+  await button(date, '刷新建议').click();
+  await button(date, '关联').click();
+  assert.equal(relatedWrites(data).length, 1, 'refreshed version needs a new confirmation');
+  await confirm.click();
+  await second.getByText('已关联这篇报道').waitFor();
+  assert.equal(await date.count(), 0);
+  assert.deepEqual(relatedWrites(data), ['v2', 'v4'].map(version => ({
+    method: 'POST', path: '/albums/8/articles/13/related-albums', body: { projectId: 42, version, action: 'link' },
+  })));
+  data.related.failWrite = 500;
+  await button(photo, '忽略').click();
+  await photo.getByRole('alert').filter({ hasText: '重试' }).waitFor();
+  await button(photo, '忽略').click();
+  await first.getByText('已忽略建议').waitFor();
+  assert.equal(await photo.count(), 0);
+  await extra.waitFor();
+  assert.deepEqual(relatedWrites(data).slice(2), Array(2).fill({
+    method: 'POST', path: '/albums/8/articles/12/related-albums', body: { projectId: 41, version: 'v1', action: 'dismiss' },
+  }));
+  assert.equal(relatedReads(data), 2);
+  assert.equal(data.calls.filter(item => item.path.endsWith('/article-photos')).length, 1);
+}
+
+async function verifyRelatedPanel(page, data) {
+  const panel = page.getByRole('dialog', { name: '活动资料', exact: true });
+  const card = item => panel.getByRole('article').filter({ hasText: item.title });
+  await tab(panel, '待核对 2').waitFor();
+  await tab(panel, '已确认 0').click();
+  await panel.getByText('暂无已确认的报道').waitFor();
+  assert.equal(relatedReads(data), 0);
+  await tab(panel, '待核对 2').click();
+  data.related.suggestions = [{ ...dateAlbum, assetId: 1 }];
+  await button(card(hint), '确认').click();
+  await card(hint).getByText('名称和日期吻合').waitFor();
+  assert.equal(relatedReads(data), 1);
+  assert.equal(await tab(panel, '已确认 1').getAttribute('aria-checked'), 'true');
+  await tab(panel, '待核对 1').click();
+  assert.equal(await panel.locator('.article-albums').count(), 0);
+  data.related.suggestions.push({ ...photoAlbum, assetId: 2 });
+  await button(card(report), '确认').click();
+  await card(report).getByText('匹配 4 张配图').waitFor();
+  await card(hint).getByText('名称和日期吻合').waitFor();
+  assert.equal(relatedReads(data), 2, 'adding a second article refreshes both cards with one read');
+  await verifyRelatedPreviews(page, data, card(report));
+  await checkFit(panel);
+  assert.equal(await page.getByRole('dialog').count(), 1);
+  await page.keyboard.press('Escape');
+  await button(card(report), '关联').click();
+  await button(card(report), '确认关联').click();
+  await card(report).getByText('已关联这篇报道').waitFor();
+  assert.deepEqual(relatedWrites(data), [{ method: 'POST', path: '/albums/8/articles/2/related-albums',
+    body: { projectId: 41, version: 'v1', action: 'link' } }]);
+  await button(card(hint), '忽略').click();
+  await card(hint).getByText('已忽略建议').waitFor();
+  assert.equal(await panel.getByText('发现相关相册').count(), 0);
+  assert.equal(await button(panel, '撤销确认').count(), 2);
+}
+
+async function verifyRelatedPolling(page, data) {
+  const rail = page.getByRole('region', { name: '相关文章' });
+  const toggle = button(rail, '相关文章');
+  const url = origin + '/api/activity-assets' + relatedPath;
+  const visibility = hidden => page.evaluate(hidden => {
+    Object.defineProperty(document, 'hidden', { value: hidden, configurable: true });
+    document.dispatchEvent(new Event('visibilitychange'));
+  }, hidden);
+  const read = async trigger => {
+    const [response] = await Promise.all([page.waitForResponse(url), trigger()]);
+    await response.finished();
+    await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => resolve())));
+  };
+  await rail.getByText('本册匹配 2 张').waitFor();
+  await data.firstRead;
+  assert.equal(relatedReads(data), 1);
+  assert.equal(await rail.locator('.article-albums').count(), 0);
+  await read(() => page.clock.fastForward(3200));
+  await visibility(true);
+  await page.clock.fastForward(15000);
+  assert.equal(relatedReads(data), 2);
+  data.related.suggestions = [photoAlbum];
+  await read(() => visibility(false));
+  await rail.getByText(photoAlbum.title).waitFor();
+  await button(rail, '忽略').click();
+  await rail.getByText('已忽略建议').waitFor();
+  // The last poll can still return the same version after dismissal.
+  data.related.pending = false;
+  await read(() => page.clock.fastForward(6100));
+  assert.equal(await rail.locator('.article-albums').count(), 0);
+  await page.clock.fastForward(9000);
+  assert.equal(relatedReads(data), 4);
+
+  await toggle.click();
+  data.related.pending = true;
+  data.related.suggestions = [];
+  await read(() => toggle.click());
+  await page.clock.fastForward(121000);
+  await visibility(true);
+  await visibility(false);
+  assert.equal(relatedReads(data), 5, 'expired polling must not restart on visibility changes');
+  await toggle.click();
+  data.related.status = 403;
+  await read(() => toggle.click());
+  await rail.getByText('本册匹配 2 张').waitFor();
+  assert.equal(await rail.locator('.article-albums, [role=alert]').count(), 0);
+  await toggle.click();
+  delete data.related.status;
+  await read(() => toggle.click());
+  await toggle.click();
+  await page.clock.fastForward(9000);
+  assert.equal(relatedReads(data), 7, 'collapsed sidebar stops polling');
+
+  data.related.hold = Promise.withResolvers();
+  data.related.pending = false;
+  data.related.suggestions = [photoAlbum];
+  await Promise.all([page.waitForRequest(url), toggle.click()]);
+  const aborted = page.waitForEvent('requestfailed', request => request.url() === url);
+  await page.evaluate(() => window.renderProject(9));
+  await rail.getByText('新相册的报道').waitFor();
+  await aborted;
+  data.related.hold.resolve();
+  await rail.getByText('原文没有配图').waitFor();
+  assert.equal(await rail.locator('.article-albums').count(), 0);
+  assert.ok(!data.calls.some(item => item.path === '/albums/9/article-albums'));
 }
 
 async function verifyReader(page, data, { width, dark }) {
@@ -470,8 +721,17 @@ async function verifyArticleEdits(page, data, { width }) {
     assert.ok(await edit.evaluate(el => el.scrollWidth <= el.clientWidth + 1));
     await button(edit, '添加并关联').click();
   }
+  if (data.related) {
+    await list.getByText('名称和日期吻合').waitFor();
+    assert.equal(relatedReads(data), 1);
+    data.related.suggestions.push(photoAlbum);
+  }
   await fill();
   await remove.waitFor();
+  if (data.related) {
+    await list.getByRole('article').filter({ hasText: title }).getByText('匹配 4 张配图').waitFor();
+    assert.equal(relatedReads(data), 2, 'adding an article in the sidebar refreshes suggestions once');
+  }
   assert.equal(data.calls.find(item => item.method === 'POST').body.url, address);
   assert.equal(await list.getByRole('button', { name: /^移除/ }).count(), 1);
   await remove.click();
@@ -767,6 +1027,13 @@ async function main() {
   const browser = await chromium.launch({ executablePath: process.env.CHROMIUM_PATH || undefined });
   try {
     for (const scenario of [
+      { width: 1280, allowed: true, unitId: 11, articles: true, canSuggestAlbums: true, related: 'rail' },
+      { width: 320, allowed: true, unitId: 11, articles: true, canSuggestAlbums: true, related: 'rail', dark: true },
+      { width: 320, allowed: true, unitId: 11, visible: true, canSuggestAlbums: true, related: 'panel' },
+      { width: 1280, allowed: true, unitId: 11, articles: true, canSuggestAlbums: true, related: 'poll' },
+      { width: 1280, allowed: true, unitId: 11, articles: 'edit', canSuggestAlbums: true, related: 'edit' },
+      { width: 1280, allowed: true, unitId: 11, articles: true, canSuggestAlbums: 'true' },
+      { width: 320, allowed: true, unitId: 11, articles: 'empty', canSuggestAlbums: true },
       { width: 1280, allowed: true, unitId: 11, articles: 'edit' },
       { width: 320, allowed: true, unitId: 11, articles: 'edit' },
       { width: 1280, allowed: true, unitId: 11, articles: 'reader', dark: false },
@@ -793,7 +1060,10 @@ async function main() {
         isMobile: width === 320, hasTouch: width === 320, reducedMotion: width === 320 ? 'reduce' : 'no-preference' });
       try {
         const data = await setup(page, app, scenario);
-        if (scenario.articles === 'edit') await verifyArticleEdits(page, data, scenario);
+        if (scenario.related === 'rail') await verifyRelatedRail(page, data, scenario);
+        else if (scenario.related === 'panel') await verifyRelatedPanel(page, data);
+        else if (scenario.related === 'poll') await verifyRelatedPolling(page, data);
+        else if (scenario.articles === 'edit') await verifyArticleEdits(page, data, scenario);
         else if (scenario.articles === 'reader') await verifyReader(page, data, scenario);
         else if (scenario.articles === 'empty') await verifyDiscovery(page, data, scenario);
         else if (scenario.articles) await verifyArticles(page, data, scenario);

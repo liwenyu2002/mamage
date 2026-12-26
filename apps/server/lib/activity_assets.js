@@ -20,6 +20,12 @@ function editable(workspace, p) {
     (scope === 'own' && Number(p.admin_id) === workspace.userId);
 }
 
+function canSuggestAlbums({ workspace: w }, project) {
+  return Boolean(w.enabled && w.unitId && !w.ownPhotosOnly && project.restricted_to_user_id == null &&
+    Number(project.organization_id) === Number(w.orgId) && Number(project.unit_id) === Number(w.unitId) &&
+    ['unit', 'organization'].includes(metadataEditScope(w)));
+}
+
 async function album(db, ctx, projectId, write = false) {
   const p = await dao.project(db, projectId, write);
   const w = ctx.workspace;
@@ -105,7 +111,8 @@ async function forAlbum(db, ctx, projectId) {
     const other = withoutDuplicates(intel.get(0) || [], local);
     if (other.length) hints.intelHints = other;
   }
-  return { canEdit, sections: sections.map(({ id, name }) => ({ id, name })), ...hints,
+  return { canEdit, ...(canSuggestAlbums(ctx, project) && { canSuggestAlbums: true }),
+    sections: sections.map(({ id, name }) => ({ id, name })), ...hints,
     events: events.map(({ albums, ...event }) => {
       const { sectionId, sectionName, needsReview } = albums.find(a => a.projectId === projectId);
       return { ...event, sectionId, sectionName, needsReview,
@@ -130,6 +137,7 @@ async function articles(db, ctx, projectId, withPhotos = false, assetId = null) 
       albumCount: event.albums.length, version: targetVersion(event),
     }));
     return {
+      ...(rows.length && canSuggestAlbums(ctx, project) && { canSuggestAlbums: true }),
       ...(pendingWeb && { pendingWeb }),
       ...(editable(ctx.workspace, project) && (!events.length || editableEvents.length) && { canReview: true }),
       ...(editableEvents.length && { editableEvents }),
@@ -352,4 +360,5 @@ async function material(db, ctx, eventId) {
   return { text: materialText(event, event.assets) };
 }
 
-module.exports = { forAlbum, articles, linkArticle, unlinkArticle, attach, detach, search, detail, candidates, add, update, material };
+module.exports = { forAlbum, articles, linkArticle, unlinkArticle, attach, detach, search, detail, candidates, add, update, material,
+  album, list, getEvent, canSuggestAlbums };

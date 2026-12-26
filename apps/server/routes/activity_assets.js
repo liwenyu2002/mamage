@@ -10,6 +10,7 @@ const { matchArticlePhotos } = require('../lib/activity_article_photos');
 const { forReader } = require('../lib/activity_article_content');
 const { enrich, imageSource } = require('../lib/activity_article_archive');
 const { readImage } = require('../lib/activity_article_images');
+const { createRelatedAlbums } = require('../lib/activity_related_albums');
 const { configuredFeeds } = require('../lib/activity_intel_config');
 const { configuredReports } = require('../lib/activity_reports');
 const { configuredWebScopes } = require('../lib/activity_web_config');
@@ -20,6 +21,7 @@ function createRouter(dependencies = {}) {
   const reports = dependencies.reports || configuredReports();
   const webScopes = dependencies.webScopes || configuredWebScopes();
   const images = dependencies.readImage || readImage;
+  const related = createRelatedAlbums({ pool: db, readImage: images, match: dependencies.matchRelatedPhotos });
   const loadContent = article => enrich(db, article);
   const router = express.Router();
   router.use(dependencies.requirePermission || requirePermission('ai.generate'));
@@ -43,6 +45,12 @@ function createRouter(dependencies = {}) {
   };
   router.get('/albums/:projectId', run((conn, ctx, p) => activities.forAlbum(conn, ctx, id(p.projectId))));
   router.get('/albums/:projectId/articles', run((conn, ctx, p) => activities.articles(conn, ctx, id(p.projectId))));
+  router.get('/albums/:projectId/article-albums', async (req, res, next) => {
+    try { res.json(await related.suggest(req.activity, id(req.params.projectId))); }
+    catch (error) { next(error); }
+  });
+  router.post('/albums/:projectId/articles/:assetId/related-albums', run((conn, ctx, p, body) =>
+    related.review(conn, ctx, id(p.projectId), id(p.assetId), body)));
   router.post('/albums/:projectId/articles', run((conn, ctx, p, body) =>
     activities.linkArticle(conn, ctx, id(p.projectId), body), 201));
   router.delete('/albums/:projectId/articles/:assetId', run((conn, ctx, p, body) =>

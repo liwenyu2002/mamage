@@ -5,6 +5,7 @@ import { GlassPopoverPanel } from './components/liquid-glass/glass-popover';
 import { Button } from './ui';
 import AlbumArticleReader from './AlbumArticleReader';
 import AlbumArticleEdit, { ArticleUndo } from './AlbumArticleEdit';
+import ArticleAlbumSuggestions, { useArticleAlbums } from './ArticleAlbumSuggestions';
 import { activityRequest } from './activityAssetsApi';
 import { publicArticleUrl } from './utils/activityIntelImport';
 import { getPhotoRecordId } from './utils/photoMedia';
@@ -26,7 +27,7 @@ function matchedIndexes(result, indexes) {
   return (result?.photoIds || []).map(id => indexes.get(String(id))).filter(i => i != null);
 }
 
-function ArticleCard({ article, result, indexes, photos, onPreview, onRead, onRemove }) {
+function ArticleCard({ article, result, indexes, photos, onPreview, onRead, onRemove, relatedAlbums }) {
   const matched = matchedIndexes(result, indexes);
   const link = publicArticleUrl(article.url || '');
   const metaId = React.useId();
@@ -57,6 +58,7 @@ function ArticleCard({ article, result, indexes, photos, onPreview, onRead, onRe
           <span aria-hidden="true">+{matched.length - PREVIEWS}</span>}
       </button>)}
     </div>}
+    {relatedAlbums && <ArticleAlbumSuggestions albums={relatedAlbums} assetId={article.id} />}
   </article>;
 }
 
@@ -67,31 +69,35 @@ function useArticles(projectId, enabled, reviewing, photos, revision) {
     ? photos.map(photo => `${getPhotoRecordId(photo)}:${photo.timelineSectionId ?? ''}`).join(',') : '', [enabled, photos]);
 
   React.useEffect(() => {
-    if (reviewing) {
-      lastRead.current = null;
+    if (!enabled) {
+      if (reviewing) lastRead.current = null;
       setList({});
       return;
     }
-    if (!enabled) return;
-    // Keep a successful result for quick toggles in this album only. Recheck after edits.
+    // Restore the list and its permissions together, only after validating the cache.
     const last = lastRead.current;
-    if (last?.projectId === projectId && last.revision === revision && last.photoIds === photoIds && last.until > Date.now()) return;
+    if (last?.projectId === projectId && last.revision === revision && last.photoIds === photoIds && last.until > Date.now()) {
+      setList(last.list);
+      return;
+    }
     lastRead.current = null;
     const controller = new AbortController();
     const { signal } = controller;
     const root = `/albums/${projectId}/`;
     async function load() {
-      const { articles: items, canReview, pendingWeb, editableEvents = [] } = await activityRequest(root + 'articles', { signal });
+      const { articles: items, canReview, canSuggestAlbums, pendingWeb, editableEvents = [] } =
+        await activityRequest(root + 'articles', { signal });
       if (signal.aborted) return;
       const linked = items.filter(item => item.state == null || item.state === 'linked');
-      const next = { articles: linked, canReview, pendingWeb, editableEvents };
+      let next = { projectId, articles: linked, canReview, canSuggestAlbums, pendingWeb, editableEvents };
       setList(next);
       if (linked.length) {
         const data = await activityRequest(root + 'article-photos', { signal });
         if (signal.aborted) return;
-        setList({ ...next, matches: new Map(data.matches.map(row => [row.id, row])) });
+        next = { ...next, matches: new Map(data.matches.map(row => [row.id, row])) };
+        setList(next);
       }
-      lastRead.current = { projectId, photoIds, revision, until: Date.now() + 60_000 };
+      lastRead.current = { projectId, photoIds, revision, list: next, until: Date.now() + 60_000 };
     }
     setList({});
     load().catch(() => { if (!signal.aborted) setList(prev => ({ ...prev, failed: true })); });
@@ -102,6 +108,7 @@ function useArticles(projectId, enabled, reviewing, photos, revision) {
 
 function ArticleList({ list, photos, indexes, onPreview, onReview, onRead, onEdit }) {
   const { articles, canReview, matches, failed } = list;
+  const relatedAlbums = useArticleAlbums(list.projectId, list.canSuggestAlbums, articles);
   if (!articles) return <p role="status">{failed ? '文章暂时无法加载' : '加载中…'}</p>;
   if (!articles.length) return <p className="album-articles__empty">
     <span role="status">暂无相关文章</span>
@@ -109,6 +116,7 @@ function ArticleList({ list, photos, indexes, onPreview, onReview, onRead, onEdi
   </p>;
   return <>
     {articles.map(article => <ArticleCard key={article.id} article={article} photos={photos} indexes={indexes} onRead={onRead}
+      relatedAlbums={relatedAlbums}
       onRemove={canReview === true && list.editableEvents.some(item => item.id === article.eventId) ? onEdit : null}
       result={matches?.get(article.id) || (failed || matches ? { state: 'error' } : null)} onPreview={onPreview} />)}
     {list.pendingWeb > 0 && onReview && <Button size="small" theme="borderless" aria-haspopup="dialog" onClick={onReview}>
