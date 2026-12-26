@@ -166,7 +166,7 @@ router.use(async (req, res) => {
   if (!verifyMediaSignature(key, req.query || {})) return res.status(403).end();
   let deliveryKey = key;
   try {
-    const context = {};
+    const context = { coalescePrincipal: true };
     if (!await authorizeMediaKey(key, req.query && req.query.ma, undefined, context)) return res.status(403).end();
     if (context.photo && req.query?.original !== '1') deliveryKey = savedDisplayKey(context.photo, key);
   } catch (err) {

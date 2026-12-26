@@ -3,12 +3,35 @@ const { findRequestUser, findUserWithPermission } = require('./queries/users');
 const crypto = require('crypto');
 const { pool, buildUploadUrl, UPLOAD_BASE_URL } = require('../db');
 const cosStorage = require('./cos_storage');
-const { requirePhotoAccess } = require('./workspace_access');
+const { requirePhotoAccess, resolveWorkspace } = require('./workspace_access');
 const { getBakedEdit, editableSourceUrl } = require('./photo_tone/artifacts.cjs');
 
 const SECRET = process.env.MEDIA_URL_SECRET || process.env.JWT_SECRET || '';
 const TTL_SECONDS = Math.max(60, Math.min(24 * 3600,
   Number(process.env.WORKSPACE_MEDIA_URL_TTL_SECONDS) || 4 * 3600));
+
+const pendingPrincipalQueries = new WeakMap();
+
+// Only account and workspace lookups can share pending I/O. Each request still
+// checks its own token, photo, and share. Remove results before any waiter resumes.
+function principalQueryDb(db) {
+  let pending = pendingPrincipalQueries.get(db);
+  if (!pending) {
+    pending = new Map();
+    pendingPrincipalQueries.set(db, pending);
+  }
+  return {
+    query(sql, params) {
+      const key = JSON.stringify([sql, params]);
+      let query = pending.get(key);
+      if (!query) {
+        query = Promise.resolve().then(() => db.query(sql, params)).finally(() => pending.delete(key));
+        pending.set(key, query);
+      }
+      return query;
+    },
+  };
+}
 
 async function currentMediaUser(userId, issuedAt, db = pool, permission) {
   if (!await require('./iam_account_guard').allowMedia(userId, issuedAt, db)) return null;
@@ -129,7 +152,8 @@ async function authorizeMediaKey(key, token, db = pool, context = null) {
 
   if (payload.t === 'user' && Number.isSafeInteger(payload.u)) {
     const workspaceBound = payload.workspaceId !== undefined;
-    const user = await currentMediaUser(payload.u, payload.i, db, workspaceBound ? 'photos.view' : undefined);
+    const principalDb = context?.coalescePrincipal ? principalQueryDb(db) : db;
+    const user = await currentMediaUser(payload.u, payload.i, principalDb, workspaceBound ? 'photos.view' : undefined);
     if (!user || Number(user.organization_id) !== Number(photo.organization_id)) return false;
     // Bound links must recheck the tab's workspace even if the user's default changed.
     const workspace = payload.workspaceId === null ? 'legacy' : payload.workspaceId;
@@ -137,6 +161,7 @@ async function authorizeMediaKey(key, token, db = pool, context = null) {
       return name === 'x-mamage-unit-id' && workspace !== undefined ? String(workspace) : undefined;
     } };
     try {
+      if (principalDb !== db) await resolveWorkspace(req, principalDb);
       await requirePhotoAccess(req, payload.p, 'read', db);
       return !workspaceBound || req.workspace?.unitId === payload.workspaceId;
     }
