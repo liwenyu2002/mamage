@@ -1,6 +1,6 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
-const { sandbox, addPhotoFields } = require('./test_activity_assets_mysql');
+const { sandbox, addPhotoFields, activityDbTest } = require('./test_activity_assets_mysql');
 
 function stub(name, exports) {
   const id = require.resolve(name);
@@ -8,9 +8,7 @@ function stub(name, exports) {
 }
 
 // Complete jobs in an isolated database. No generation or background workers.
-test('a batch and an edited draft use the same authorized evidence, including title, without persisting archives', {
-  skip: !process.env.MAMAGE_ACTIVITY_TEST_SOCKET && 'Requires isolated local test socket',
-}, () => sandbox(async db => {
+test('a batch and an edited draft use the same authorized evidence, including title, without persisting archives', activityDbTest, () => sandbox(async db => {
   stub('../db', { pool: db });
   stub('../lib/ai_job_worker', { getOrgIdForUser: async () => null });
   const router = require('../routes/ai_news');

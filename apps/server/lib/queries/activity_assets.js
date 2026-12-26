@@ -32,9 +32,67 @@ async function hasBinding(db, projectId) {
   return rows.length > 0;
 }
 
+async function lockSection(db, projectId, sectionId) {
+  const [rows] = await db.query('SELECT id FROM project_timeline_sections WHERE project_id=? AND id=? FOR UPDATE',
+    [projectId, sectionId]);
+  return rows.length > 0;
+}
+
+async function hasDifferentVisibility(db, eventId, userId, restrictedToUserId) {
+  const [rows] = await db.query(`SELECT 1 FROM activity_albums b JOIN projects p ON p.id=b.project_id
+    WHERE b.event_id=? AND (b.detached=0 OR b.detached_by=?) AND NOT (p.restricted_to_user_id <=> ?) LIMIT 1`,
+  [eventId, userId, restrictedToUserId]);
+  return rows.length > 0;
+}
+
+// The caller holds the project row lock through event creation and binding.
+async function createEventIfAbsent(db, scope, userId, projectId, sectionId, name, eventDate) {
+  const [result] = await db.query(`INSERT INTO activity_events (scope_key,name,event_date,created_by)
+    SELECT ?,?,?,? FROM (SELECT 1) AS seed
+    LEFT JOIN (activity_albums b JOIN activity_events e ON e.id=b.event_id)
+      ON b.project_id=? AND b.detached=0 AND b.section_id <=> ?
+      AND e.scope_key=? AND e.name=? AND e.event_date <=> ?
+    WHERE e.id IS NULL`, [scope, name, eventDate, userId, projectId, sectionId, scope, name, eventDate]);
+  return result.affectedRows ? result.insertId : null;
+}
+
+async function bindAlbum(db, eventId, projectId, sectionId) {
+  await db.query(`INSERT INTO activity_albums(event_id,project_id,section_id) VALUES (?,?,?)
+    ON DUPLICATE KEY UPDATE section_id=?, detached=0, detached_by=NULL`, [eventId, projectId, sectionId, sectionId]);
+}
+
+async function detachAlbum(db, eventId, projectId, recoveryUserId) {
+  await db.query('UPDATE activity_albums SET detached_by=NULL WHERE event_id=? AND detached=1', [eventId]);
+  await db.query('UPDATE activity_albums SET detached=1,detached_by=? WHERE project_id=? AND event_id=?',
+    [recoveryUserId, projectId, eventId]);
+}
+
 async function byUrl(db, eventId, urlHash) {
   const [rows] = await db.query('SELECT id,state FROM activity_assets WHERE event_id=? AND url_hash=? FOR UPDATE', [eventId, urlHash]);
   return rows[0];
+}
+
+async function lockIntelVersion(db, scope, intelId) {
+  const [[row]] = await db.query('SELECT version FROM activity_intel_articles WHERE scope_key=? AND id=? FOR UPDATE',
+    [scope, intelId]);
+  return row?.version;
+}
+
+async function createAsset(db, eventId, asset, { state, articleId, revisionId, urlHash }) {
+  const [result] = await db.query(`INSERT INTO activity_assets
+    (event_id,article_id,revision_id,channel,title,source_url,url_hash,published_at,summary,state)
+    VALUES (?,?,?,?,?,?,?,?,?,?)`,
+  [eventId, articleId, revisionId, asset.channel, asset.title, asset.url, urlHash, asset.publishedAt, asset.summary, state]);
+  return result.insertId;
+}
+
+async function recordIntelReview(db, assetId, intelId, version) {
+  await db.query('INSERT INTO activity_intel_reviews(asset_id,intel_id,version) VALUES (?,?,?)',
+    [assetId, intelId, version]);
+}
+
+async function setAssetState(db, eventId, assetId, state) {
+  await db.query('UPDATE activity_assets SET state=? WHERE id=? AND event_id=?', [state, assetId, eventId]);
 }
 
 async function eventRows(db, ctx, { eventId, projectId, projectIds, query, reports, recovery, lock, unrestricted, preview } = {}) {
@@ -170,4 +228,6 @@ async function record(db, ctx, eventId, action, { projectId = null, sectionId = 
     VALUES (?,?,?,?,?,?)`, [eventId, ctx.workspace.userId, action, projectId, sectionId, assetId]);
 }
 
-module.exports = { project, hasBinding, byUrl, eventRows, counts, reportsByEvent, assets, record, linkedArticles, articleSnapshots, albumThumbnails };
+module.exports = { project, hasBinding, lockSection, hasDifferentVisibility, createEventIfAbsent, bindAlbum, detachAlbum,
+  byUrl, lockIntelVersion, createAsset, recordIntelReview, setAssetState,
+  eventRows, counts, reportsByEvent, assets, record, linkedArticles, articleSnapshots, albumThumbnails };

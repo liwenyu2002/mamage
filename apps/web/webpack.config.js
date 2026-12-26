@@ -60,6 +60,37 @@ class CopyPublicAssetsPlugin {
   }
 }
 
+// Minify the extracted sheets before Webpack computes their content hashes.
+// Retain fallbacks used by older embedded browsers, including DingTalk.
+function minimizeStyles(compiler) {
+  const { Compilation, sources } = compiler.webpack;
+  const { transform } = require('lightningcss');
+  const postcss = require('postcss');
+  compiler.hooks.compilation.tap('MinimizeStyles', compilation => {
+    compilation.hooks.processAssets.tap({
+      name: 'MinimizeStyles', stage: Compilation.PROCESS_ASSETS_STAGE_OPTIMIZE_SIZE,
+    }, () => {
+      for (const { name, source, info } of compilation.getAssets()) {
+        if (!name.endsWith('.css') || info.minimized) continue;
+        // Lightning CSS 1.33 keeps only the last vendor form for var() values.
+        // Leave the standard declaration last so both Chrome and WebKit get a blur.
+        const sheet = postcss.parse(source.buffer(), { from: name });
+        sheet.walkDecls(/^-webkit-/, decl => {
+          const prev = decl.prev();
+          if (prev?.prop === decl.prop.slice(8) && prev.value === decl.value && prev.important === decl.important) {
+            prev.before(decl);
+          }
+        });
+        const { code } = transform({
+          filename: name, code: Buffer.from(sheet.toString()), minify: true,
+          targets: { chrome: 104 << 16, safari: 14 << 16, ios_saf: 14 << 16, firefox: 102 << 16 },
+        });
+        compilation.updateAsset(name, new sources.RawSource(code), { minimized: true });
+      }
+    });
+  });
+}
+
 function pageTemplate(options) {
   return new HtmlWebpackPlugin({
     ...options,
@@ -90,6 +121,7 @@ module.exports = (_env, argv) => ({
   },
   mode: 'development',
   optimization: {
+    minimizer: ['...', minimizeStyles],
     moduleIds: 'deterministic',
     chunkIds: 'deterministic',
     runtimeChunk: 'single',
@@ -101,6 +133,14 @@ module.exports = (_env, argv) => ({
       cacheGroups: {
         // Keep a cold dashboard visit independent of the API-key-only feed entry.
         default: { chunks: 'async', minChunks: 2, priority: -20, reuseExistingChunk: true },
+        // Share the material engine across entry points without loading controls unique to a page.
+        glass: {
+          test: /[\\/](?:src[\\/]components[\\/]liquid-glass|node_modules[\\/]@ui-sdk)[\\/].*\.[jt]sx?$/,
+          chunks: 'initial',
+          minChunks: 2,
+          priority: 25,
+          reuseExistingChunk: true,
+        },
         // Every page uses React and the same transpilation helpers. Cache them in one request.
         uiRuntime: {
           test: nodeModulePackageTest(['react', 'react-dom', 'scheduler', '@babel/runtime']),
@@ -109,20 +149,12 @@ module.exports = (_env, argv) => ({
           enforce: true,
           reuseExistingChunk: true,
         },
-        exportTools: {
-          test: nodeModulePackageTest(['html-to-image', 'marked']),
-          name: 'vendor-export-tools',
-          chunks: 'async',
-          priority: 30,
-          enforce: true,
-          reuseExistingChunk: true,
-        },
+        // A fixed name combines unrelated routes. Let Webpack group by actual consumers
+        // so browsing an album never pulls in the document exporters or rich editor.
         vendors: {
           test: /[\\/]node_modules[\\/]/,
-          name: 'vendor-async-common',
           chunks: 'async',
           priority: -10,
-          maxSize: 180000,
           reuseExistingChunk: true,
         },
       },
@@ -142,7 +174,7 @@ module.exports = (_env, argv) => ({
             cwd: __dirname,
             plugins: [['@babel/plugin-transform-runtime', { version: require('@babel/runtime/package.json').version }]],
             presets: [
-              '@babel/preset-env',
+              ['@babel/preset-env', { targets: { esmodules: true }, bugfixes: true }],
               ['@babel/preset-react', { runtime: 'automatic' }],
               // 新模块用 TS；老文件保持 JS，两者同一套 loader（只剥离类型，不做类型检查）
               '@babel/preset-typescript',
@@ -161,6 +193,8 @@ module.exports = (_env, argv) => ({
     ],
   },
   plugins: [
+    ...(argv.mode === 'production' && process.env.MAMAGE_CHECK_WEB_BUDGETS === '1'
+      ? [require('./scripts/check-delivery.cjs')] : []),
     ...(argv.mode === 'production' ? [new MiniCssExtractPlugin({
       filename: 'bundle.[contenthash].css',
       chunkFilename: 'bundle.[name].[contenthash].css',

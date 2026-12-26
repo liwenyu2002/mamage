@@ -155,9 +155,9 @@ async function renderProject({ project, assetRows, outputPath, options = {}, onP
   const filters = [];
   const offsets = buildOffsets(clips);
   clips.forEach((clip, index) => {
-    const renderedDuration = offsets[index].duration;
+    const renderedDuration = offsets[index].duration.toFixed(3);
     if (clip.kind === 'blank') {
-      filters.push(`[${index}:v]trim=duration=${renderedDuration.toFixed(3)},setpts=PTS-STARTPTS,setsar=1,fps=${canvas.fps},format=yuv420p,settb=AVTB[v${index}]`);
+      filters.push(`[${index}:v]trim=duration=${renderedDuration},setpts=PTS-STARTPTS,setsar=1,fps=${canvas.fps},format=yuv420p,settb=AVTB[v${index}]`);
     } else {
       filters.push(
         `[${index}:v]trim=start=${clip.inPoint.toFixed(3)}:end=${clip.outPoint.toFixed(3)},` +
@@ -167,12 +167,14 @@ async function renderProject({ project, assetRows, outputPath, options = {}, onP
       );
     }
     if (clip.kind !== 'blank' && Number(clip.asset.has_audio)) {
+      // Match the video cut length even if the source runs out of audio earlier.
       filters.push(
         `[${index}:a]atrim=start=${clip.inPoint.toFixed(3)}:end=${clip.outPoint.toFixed(3)},` +
-        `asetpts=PTS-STARTPTS,${atempoChain(clip.speed)},volume=${clip.volume.toFixed(3)},aresample=48000[a${index}]`
+        `asetpts=PTS-STARTPTS,${atempoChain(clip.speed)},volume=${clip.volume.toFixed(3)},aresample=48000,` +
+        `apad=whole_dur=${renderedDuration},atrim=duration=${renderedDuration}[a${index}]`
       );
     } else {
-      filters.push(`anullsrc=r=48000:cl=stereo,atrim=duration=${renderedDuration.toFixed(3)}[a${index}]`);
+      filters.push(`anullsrc=r=48000:cl=stereo,atrim=duration=${renderedDuration}[a${index}]`);
     }
   });
 
@@ -227,6 +229,7 @@ async function renderProject({ project, assetRows, outputPath, options = {}, onP
     if (signalRef) signalRef.child = child;
     let stderr = '';
     let buffer = '';
+    let lastProgress = 0;
     child.stdout.on('data', (chunk) => {
       buffer += chunk.toString();
       const lines = buffer.split(/\r?\n/);
@@ -235,7 +238,10 @@ async function renderProject({ project, assetRows, outputPath, options = {}, onP
         const match = line.match(/^out_time_(?:ms|us)=(\d+)/);
         if (!match || !onProgress) return;
         const seconds = Number(match[1]) / 1000000;
-        onProgress(Math.max(1, Math.min(99, Math.round((seconds / expectedDuration) * 100))), '正在合成视频');
+        const progress = Math.max(1, Math.min(99, Math.round((seconds / expectedDuration) * 100)));
+        if (progress <= lastProgress) return;
+        lastProgress = progress;
+        onProgress(progress, '正在合成视频');
       });
     });
     child.stderr.on('data', (chunk) => { stderr = (stderr + chunk.toString()).slice(-12000); });

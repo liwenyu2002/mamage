@@ -33,6 +33,14 @@ async function getBatch(batchId, options = {}) {
   });
 }
 
+export function checkNewsFacts(payload, { headers, signal } = {}) {
+  return request('/api/ai/news/check', { method: 'POST', data: payload, headers, signal, timeoutMs: 15000 });
+}
+
+export function getNewsJobReferences(jobId, { headers, signal } = {}) {
+  return request(`/api/ai/news/jobs/${encodeURIComponent(jobId)}/references`, { headers, signal });
+}
+
 export function listRecoverableWechatDrafts(signal, headers) {
   return request('/api/ai/news/recoverable-drafts', { method: 'GET', signal, headers });
 }

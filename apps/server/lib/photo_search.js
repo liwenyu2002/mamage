@@ -754,9 +754,10 @@ async function searchPhotos(options = {}) {
   // The first eight results bypass COUNT; later batches append without reranking visible cards.
   for (let taken = 0; taken < pageSize;) {
     const limit = Math.min(taken ? 64 : 8, pageSize - taken);
-    const batch = await readBatch(limit, offset + taken);
-    // A short first read gives the exact end. An empty later page only gives an upper bound.
-    if (taken === 0 && batch.length < limit && (offset === 0 || batch.length > 0)) knownTotal = offset + batch.length;
+    const batchOffset = offset + taken;
+    const batch = await readBatch(limit, batchOffset);
+    // A short batch gives the exact end when it has rows or starts at offset zero.
+    if (batch.length < limit && (batchOffset === 0 || batch.length > 0)) knownTotal = batchOffset + batch.length;
     const fresh = batch.filter(photo => !seen.has(String(photo.id)));
     fresh.forEach(photo => seen.add(String(photo.id)));
     list.push(...fresh);

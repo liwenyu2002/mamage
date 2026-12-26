@@ -3,7 +3,8 @@
 const axios = require('axios');
 const sharp = require('sharp');
 const { pool } = require('../db');
-const { buildMediaUrl } = require('./media_access');
+const { buildMediaUrl, buildShareOriginalUrl } = require('./media_access');
+const { getMediaKind, isImageUrl } = require('./editor_shared/mediaKind.mjs');
 const { publicPhotoSelection } = require('./queries/share_links');
 const { loadFeedbackMemory, normalize, cosine, attachFeedbackReferences } = require('./face_feedback');
 const { sameEmbeddingSpace, matchMargin, buildIdentityProfiles, scoreIdentityProfile,
@@ -83,12 +84,19 @@ async function detectSelfieFaces(buffer) {
  * 核心：单人照校验 + 范围内匹配。
  * @param {Buffer} fileBuffer 上传原图
  * @param {object} scope 已授权的相册、照片编号集合或公开分享，可进一步限定部门与上传人。
+ * @param {Function} [recheckAccess] 推理完成后重新校验访问范围，失效时抛出对应错误。
  * @returns {{matches: [{photoId,url,thumbUrl,title,sim}], scannedFaces, threshold}}
  */
-async function findMe(fileBuffer, scope) {
+async function findMe(fileBuffer, scope, recheckAccess) {
   if (!fileBuffer || !fileBuffer.length) throw new FindMeError(400, 'NO_FILE');
   const jpeg = await normalizeSelfie(fileBuffer);
-  const detected = await detectSelfieFaces(jpeg);
+  let detected;
+  try {
+    detected = await detectSelfieFaces(jpeg);
+  } finally {
+    // Check the grant again before using any detector result or reading face rows.
+    await recheckAccess?.();
+  }
   const { faces } = detected;
 
   if (!faces.length) throw new FindMeError(422, 'NO_FACE');
@@ -102,7 +110,8 @@ async function findMe(fileBuffer, scope) {
     const selected = publicPhotoSelection(scope.share, { projectId: scope.projectId });
     from = selected.from;
     where = selected.where + ` AND EXISTS (SELECT 1 FROM share_links live WHERE live.id = ?
-      AND live.revoked_at IS NULL AND (live.expires_at IS NULL OR live.expires_at > NOW())
+      AND live.revoked_at IS NULL
+      AND (live.expires_at > NOW() OR (live.unit_id IS NULL AND live.expires_at IS NULL))
       AND live.sync_mode <=> ?)`;
     params = [...selected.params, scope.share.id, scope.share.sync_mode];
   } else if (scope?.projectId) {
@@ -160,13 +169,21 @@ async function findMe(fileBuffer, scope) {
   const keep = (r, sim, viaPerson) => {
     const cur = byPhoto.get(r.photoId);
     if (!cur || sim > cur.sim) {
-      const displayPath = scope.mediaContext?.shareId
-        ? (r.type === 'video' ? (r.playbackUrl || r.thumbUrl) : (r.publicDownloadUrl || r.thumbUrl))
-        : r.url;
+      const context = { ...scope.mediaContext, photoId: r.photoId };
+      const thumbUrl = r.thumbUrl ? buildMediaUrl(r.thumbUrl, context) : null;
+      let url;
+      if (!context.shareId) {
+        url = r.url ? buildMediaUrl(r.url, context) : null;
+      } else if (getMediaKind(r) === 'video') {
+        url = r.playbackUrl && !isImageUrl(r.playbackUrl) ? buildMediaUrl(r.playbackUrl, context) : thumbUrl;
+      } else {
+        url = r.publicDownloadUrl ? buildMediaUrl(r.publicDownloadUrl, context)
+          : thumbUrl || buildShareOriginalUrl(r.url, context);
+      }
       byPhoto.set(r.photoId, {
         photoId: Number(r.photoId),
-        url: displayPath ? buildMediaUrl(displayPath, { ...scope.mediaContext, photoId: r.photoId }) : null,
-        thumbUrl: r.thumbUrl ? buildMediaUrl(r.thumbUrl, { ...scope.mediaContext, photoId: r.photoId }) : null,
+        url,
+        thumbUrl,
         title: r.title || null,
         sim: Number(sim.toFixed(4)),
         viaPerson: viaPerson || (cur ? cur.viaPerson : false),

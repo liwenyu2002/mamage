@@ -1,9 +1,9 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
-const { sandbox } = require('./test_activity_assets_mysql');
+const { sandbox, activityDbTest } = require('./test_activity_assets_mysql');
 const { createWorker, duePages } = require('../lib/activity_intel_worker');
 const { subscriptions } = require('../lib/activity_intel_config');
-const { targets } = require('../lib/activity_intel_matches');
+const { targets, suggestions } = require('../lib/activity_intel_matches');
 const { acquireJobLock } = require('../lib/job_lock');
 
 const scope = '10:20';
@@ -76,6 +76,57 @@ test('已有场次、整册、拍摄日依次优先，分区与整册描述及�
   assert.equal((await target({ ...section, ...dates })).event.date, dates.eventDate);
 });
 
+test('场次登记的起始日可用于整册连续拍摄核对，冲突或分场不扩展', async () => {
+  const start = '2025-09-23', later = '2025-09-24';
+  const name = '星海计算大会';
+  const binding = { projectId: 1, photoId: 6, eventId: 1, eventName: name, albumTitle: name,
+    eventDate: start, albumDate: null, captureDate: later };
+  const report = { ...article, intelId: 1, version: 'a'.repeat(64), title: name + '现场',
+    publishedAt: later, summary: '', plainText: `举办日期：9月24日，${name}举办主旨报告。` };
+  const days = [{ shotDay: start, n: 3 }, { shotDay: later, n: 3 }];
+  const intelKeys = [...sources.get(scope).keys()];
+  async function candidates({ bindingChanges, shotDays = days, reportChanges, readsDays = true } = {}) {
+    let reads = 0;
+    const db = { async query(sql, params) {
+      if (sql.includes('FROM projects p')) return [[{ ...binding, ...bindingChanges }]];
+      if (sql.includes('AS shotDay')) {
+        assert.deepEqual(params, [binding.projectId]);
+        reads++;
+        return [shotDays];
+      }
+      if (sql.includes('FROM activity_intel_articles')) return [[{ ...report, ...reportChanges }]];
+      if (sql.includes('FROM activity_assets')) return [[]];
+      assert.fail(sql);
+    } };
+    const found = await suggestions(db, { scope, intelKeys }, { eventIds: [1] });
+    assert.equal(reads, Number(readsDays));
+    return found.get(1) || [];
+  }
+  assert.match((await candidates())[0]?.reason || '', /连续拍摄日一致（2025-09-24）/);
+  assert.match((await candidates({ bindingChanges: { eventDate: null, albumDate: start } }))[0]?.reason || '', /连续拍摄日一致/);
+  for (const bindingChanges of [
+    { albumDate: later },
+    { eventDate: null, captureDate: start },
+    { eventName: '星海计算大会分论坛' },
+    { sectionId: 11, sectionName: '专题分场' },
+  ]) {
+    assert.deepEqual(await candidates({ bindingChanges, readsDays: false }), []);
+  }
+  for (const shotDays of [
+    [{ shotDay: later, n: 6 }],
+    [days[0], { shotDay: later, n: 2 }],
+    [days[0], { shotDay: '2025-09-25', n: 3 }],
+    Array.from({ length: 8 }, (_, i) => ({ shotDay: `2025-09-${23 + i}`, n: 3 })),
+  ]) {
+    assert.deepEqual(await candidates({ shotDays }), []);
+  }
+  assert.deepEqual(await candidates({ reportChanges: { publishedAt: start } }), []);
+  assert.deepEqual(await candidates({ bindingChanges: { eventName: name + '第2届', albumTitle: name + '第2届' },
+    reportChanges: { title: name + '第3届现场' } }), []);
+  const [publicationOnly] = await candidates({ reportChanges: { plainText: `9月24日发布${name}报道。` } });
+  assert.doesNotMatch(publicationOnly.reason, /连续拍摄日一致/);
+});
+
 test('只采用可验证的举办日，避免上传年份、报名日、其他会议或多日期定错窗口', async () => {
   const withLead = lead => congress + '胜利召开\n' + lead;
   for (const changes of [
@@ -126,7 +177,7 @@ test('scheduler wakes once at startup and every five minutes, shutdown cancels t
 });
 
 function integration(name, run) {
-  test(name, { skip: !process.env.MAMAGE_ACTIVITY_TEST_SOCKET && 'Requires an isolated test MySQL socket' },
+  test(name, activityDbTest,
     () => sandbox(async (pool, base) => {
       async function api(path, body, status = 200, headers = {}) {
         const response = await fetch(base + '/api/activity-assets' + path, { method: body ? 'POST' : 'GET',
@@ -193,7 +244,7 @@ integration('new article reaches existing event without opening it; only review 
 integration('连续拍摄日支持大会后续报道，保留独立稿件并合并同稿异链，不套用到分场', async (pool, api) => {
   const name = '星海计算大会';
   await pool.query("UPDATE project_timeline_sections SET name='主会场' WHERE id=11");
-  await pool.query(`UPDATE projects SET name=?,event_date='2025-09-23' WHERE id=1;
+  await pool.query(`UPDATE projects SET name=?,event_date=NULL WHERE id=1;
     INSERT INTO photos VALUES (1,1,11,'2025-09-23'),(2,1,11,'2025-09-23'),(3,1,11,'2025-09-23'),
       (4,1,11,'2025-09-24'),(5,1,11,'2025-09-24'),(6,1,11,'2025-09-24')`, [name]);
   const { id } = await api('/albums/1/events', { name, date: '2025-09-23' }, 201);

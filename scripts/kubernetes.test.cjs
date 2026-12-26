@@ -176,6 +176,15 @@ test('web proxy preserves streaming and private-media routing; asset cache survi
   const rendered = render();
   assert.equal(rendered.status, 0, rendered.stderr);
   const nginx = rendered.resources.find(r => r.kind === 'ConfigMap' && r.metadata.name.endsWith('-web')).data['nginx.conf'];
+  for (const config of [nginx, fs.readFileSync(path.join(root, 'deploy/docker/nginx.conf'), 'utf8')]) {
+    assert.match(config, /gzip on;/);
+    assert.match(config, /gzip_vary on;/);
+    assert.match(config, /gzip_types [^;]*text\/css [^;]*application\/javascript/);
+    assert.ok(config.split('^/(api|uploads)(/|$) {')[1].split('}')[0].includes('gzip off;'));
+    // Both current and historical assets can disappear. A 404 must not be immutable.
+    assert.equal(config.match(/immutable';/g)?.length, 2);
+    assert.doesNotMatch(config, /immutable' always/);
+  }
   for (const value of ['proxy_buffering off', 'proxy_request_buffering off', 'proxy_read_timeout 3600s', 'api|uploads', 'no-store', '@historical_asset', '$request_method $uri $server_protocol']) assert.ok(nginx.includes(value));
   const pod = component(rendered.resources, 'web').spec.template.spec;
   const command = pod.initContainers[0].args[0];

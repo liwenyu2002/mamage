@@ -21,7 +21,6 @@ import { hasIamHandoff, finishIamLogin, forwardIamRootCallback } from './service
 import { hasOidcHandoff, finishOidcLogin } from './services/oidcLogin';
 import { buildAlbumUploadUrl, readAlbumUploadIntent, rememberAlbumUploadIntent, storedAlbumUploadIntent, clearAlbumUploadIntent } from './utils/albumUploadLink';
 import PrivacyPage from './PrivacyPage';
-import MediaStudioNav from './MediaStudioNav';
 import { fetchProjectList, createProject } from './services/projectService';
 import usePhotoSearchResults from './usePhotoSearchResults';
 import { fetchWorkspaces, setActiveWorkspace } from './services/workspaceService';
@@ -29,8 +28,6 @@ import { resolveAssetUrl } from './services/request';
 import { canAll, clearPermissions } from './permissions/permissionStore';
 import { LiquidGlassDefs } from './liquidGlass';
 import HeaderSearch from './HeaderSearch';
-import ActivityLookup from './ActivityLookup';
-import RelatedReports from './RelatedReports';
 import { GlassTabs } from './components/liquid-glass/glass-tabs';
 import { GlassLayer, followGlass } from './components/liquid-glass/glass-layer';
 import { GlassButton } from './components/liquid-glass/glass-button';
@@ -53,6 +50,9 @@ const lazyWithPreload = (loader) => {
 };
 
 const AlbumDesktop = lazyWithPreload(() => import(/* webpackChunkName: "album-desktop" */'./AlbumDesktop'));
+const ActivityLookup = lazyWithPreload(() => import(/* webpackChunkName: "activity-lookup" */'./ActivityLookup'));
+const RelatedReports = lazyWithPreload(() => import(/* webpackChunkName: "related-reports" */'./RelatedReports'));
+const MediaStudioNav = lazyWithPreload(() => import(/* webpackChunkName: "media-studio-nav" */'./MediaStudioNav'));
 const ProjectDetail = lazyWithPreload(() => import(/* webpackChunkName: "project-detail" */'./ProjectDetail'));
 const AuthPage = lazyWithPreload(() => import(/* webpackChunkName: "auth-page" */'./AuthPage'));
 const CreateAlbumModal = lazyWithPreload(() => import(/* webpackChunkName: "create-album" */'./CreateAlbumModal'));
@@ -319,7 +319,10 @@ function AppSession() {
 
   const preloadNavItem = React.useCallback((key) => {
     if (key === 'scenery' && Scenery.preload) Scenery.preload();
-    if (key === 'function' && WechatComposer.preload) WechatComposer.preload();
+    if (key === 'function') {
+      MediaStudioNav.preload();
+      WechatComposer.preload();
+    }
     if (key === 'college-window') CollegeWindow.preload();
   }, []);
 
@@ -1010,7 +1013,7 @@ function AppSession() {
       <div className="mamage-dynamic-backdrop" aria-hidden="true" />
       <header className={`mamage-header${currentProjectId ? ' is-project-detail' : ''}${isMobileHeader ? ' is-mobile-header' : ' is-desktop-header'}`}
       data-title-open={isMobileHeader && projectInfoOpen} data-search-open={isMobileHeader && headerPanel === 'search'}
-      data-header-panel={headerPanel || 'idle'}>
+      data-nav-folded={foldAlbumNav} data-header-panel={headerPanel || 'idle'}>
         <div className={`mamage-topbar${currentProjectId ? ' is-project-detail' : ''}`} data-create-visible={showCreateAlbum}>
           <div className="mamage-nav-brand-slot" ref={albumMobileHeader ? headerInfoRef : undefined}>
             {isMobileHeader ? <div className="mamage-nav-brand-group mamage-header-glass" data-glass-host={albumMobileHeader ? '' : undefined}
@@ -1223,9 +1226,10 @@ function AppSession() {
               </div>
             </header>
 
-            {openReportLookup && !photoSearch.unconfirmed && <RelatedReports
-              key={JSON.stringify([previewScope, globalQuery])} query={globalQuery.trim()} onWrite={openWriting}
-              onOpenAlbum={(projectId, activitySectionId) => handleSelectProject(projectId, null, { activitySectionId })} />}
+            {openReportLookup && !photoSearch.unconfirmed && <LazySilent>
+              <RelatedReports key={JSON.stringify([previewScope, globalQuery])} query={globalQuery.trim()} onWrite={openWriting}
+                onOpenAlbum={(projectId, activitySectionId) => handleSelectProject(projectId, null, { activitySectionId })} />
+            </LazySilent>}
             {!photoSearchLoading && <SearchCriteria search={photoSearchMeta} />}
             <SearchFeedback search={photoSearchMeta} loading={photoSearchLoading}
               phase={photoSearchPhase} found={photoSearchResults.length} displayedTotal={photoSearchResults.length}
@@ -1301,8 +1305,10 @@ function AppSession() {
           selectedNav === 'function' ?
           canUseMediaStudio ?
           <section className="media-studio-shell" aria-label="全媒体编辑台">
-                <MediaStudioNav platforms={MEDIA_STUDIO_PLATFORMS} active={activeMediaPlatform}
-                  onSelect={handleNavigateMediaPlatform} onPreload={preloadMediaPlatform} />
+                <LazySilent>
+                  <MediaStudioNav platforms={MEDIA_STUDIO_PLATFORMS} active={activeMediaPlatform}
+                    onSelect={handleNavigateMediaPlatform} onPreload={preloadMediaPlatform} />
+                </LazySilent>
                 <div className="media-studio-workspace">
                   {pageWorkspaceId === undefined ? <AppLoadingState title="正在打开工作空间" compact /> : activeMediaPlatform.editor === 'wechat' ?
               <LazyPanel title="正在加载推文编辑台">
@@ -1412,11 +1418,13 @@ function AppSession() {
         onClose={() => setStationAlbumCopy(null)}
         onComplete={receipt => setAlbumCopyReceipt({ ...receipt, userId: currentUser?.id })} /></LazySilent>}
       {openReportLookup && reportLookup?.scope === previewScope &&
-        <ActivityLookup initialQuery={reportLookup.query} onClose={() => setReportLookup(null)}
-          onOpenAlbum={(projectId, activitySectionId) => {
-            setReportLookup(null);
-            handleSelectProject(projectId, null, { activitySectionId });
-          }} />}
+        <LazyPanel title="正在打开活动检索">
+          <ActivityLookup initialQuery={reportLookup.query} onClose={() => setReportLookup(null)}
+            onOpenAlbum={(projectId, activitySectionId) => {
+              setReportLookup(null);
+              handleSelectProject(projectId, null, { activitySectionId });
+            }} />
+        </LazyPanel>}
       {workspacePanelOpen ?
       <LazySilent>
           <WorkspacePanel visible={workspacePanelOpen} workspaceInfo={workspaceInfo}

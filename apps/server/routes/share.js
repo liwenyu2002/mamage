@@ -229,34 +229,10 @@ router.get('/mine', requirePermission('photos.view'), async (req, res) => {
             (projectId && folderId !== undefined)) {
             return res.status(400).json({ error: 'INVALID_SHARE_SCOPE' });
         }
-        const rows = await shareDao.queryMineShares(pool, { sql:
-            `SELECT s.code, s.share_type AS shareType, COALESCE(folder.folder_name, s.title) AS title, s.project_id AS projectId, s.folder_share_id AS folderShareId,
-                    folder.source_folder_id AS folderId,
-                    s.sync_mode AS syncMode, s.expires_at AS expiresAt, s.created_at AS createdAt,
-                    p.name AS albumName,
-                    CASE WHEN s.share_type = 'project' AND s.sync_mode = 'approval'
-                      THEN (SELECT COUNT(*) FROM photos ph
-                            LEFT JOIN share_link_items si ON si.share_id = s.id AND si.photo_id = ph.id
-                            WHERE ph.project_id = s.project_id AND ph.organization_id = s.organization_id
-                              AND ph.unit_id = s.unit_id AND si.photo_id IS NULL)
-                      WHEN s.folder_share_id IS NOT NULL AND s.sync_mode = 'approval'
-                      THEN (SELECT COUNT(*) FROM photos ph JOIN projects original ON original.id = ph.project_id
-                        LEFT JOIN share_link_items si ON si.share_id = s.id AND si.photo_id = ph.id
-                        WHERE ph.organization_id = s.organization_id AND ph.unit_id = s.unit_id
-                          AND original.restricted_to_user_id IS NULL AND si.photo_id IS NULL
-                          AND EXISTS (SELECT 1 FROM internal_shares membership WHERE membership.folder_share_id = s.folder_share_id
-                            AND membership.project_id = ph.project_id AND membership.revoked_at IS NULL))
-                      ELSE 0 END AS pendingCount
-             FROM share_links s LEFT JOIN projects p ON p.id = s.project_id
-             LEFT JOIN folder_shares folder ON folder.id = s.folder_share_id
-             WHERE s.organization_id = ? AND s.unit_id = ? AND s.revoked_at IS NULL
-               ${projectId ? 'AND s.project_id = ?' : folderId ? 'AND folder.source_folder_id = ?' : ''}
-               ${workspace.ownPhotosOnly ? `AND s.share_type = 'collection' AND s.folder_share_id IS NULL AND s.created_by = ?
-                 AND NOT EXISTS (SELECT 1 FROM share_link_items si JOIN photos ph ON ph.id = si.photo_id
-                   WHERE si.share_id = s.id AND NOT (ph.photographer_id <=> ?))` : ''}
-               AND (s.expires_at IS NULL OR s.expires_at > NOW())
-             ORDER BY s.created_at DESC, s.id DESC LIMIT 100`,
-            params: [workspace.orgId, workspace.unitId, ...(projectId || folderId ? [projectId || folderId] : []), ...(workspace.ownPhotosOnly ? [workspace.userId, workspace.userId] : [])] });
+        const rows = await shareDao.listUnitShareLinks(pool, {
+            orgId: workspace.orgId, unitId: workspace.unitId, userId: workspace.userId,
+            projectId, folderId, ownPhotosOnly: workspace.ownPhotosOnly,
+        });
         res.json(rows);
     } catch (err) {
         if (!sendWorkspaceError(res, err)) res.status(500).json({ error: 'INTERNAL_ERROR' });
@@ -319,16 +295,14 @@ router.get('/:code', async (req, res) => {
         const code = String(req.params.code || '').trim();
         if (!code) return res.status(400).json({ error: 'INVALID_PARAM' });
 
-        const shareRow = await shareDao.findPublicShare(pool, code);
-        if (!shareRow) return res.status(404).json({ error: 'NOT_FOUND' });
-        const rows = [shareRow];
-
-        const share = rows[0];
+        const share = await shareDao.findPublicShare(pool, code);
+        if (!share) return res.status(404).json({ error: 'NOT_FOUND' });
         const expiresAtIso = share.expires_at ? new Date(share.expires_at).toISOString() : null;
         const createdAtIso = share.created_at ? new Date(share.created_at).toISOString() : null;
         const revokedAtIso = share.revoked_at ? new Date(share.revoked_at).toISOString() : null;
-        const remainingSeconds = share.expires_at
-            ? Math.max(0, Math.floor((new Date(share.expires_at).getTime() - Date.now()) / 1000))
+        const now = Date.now();
+        const remainingSeconds = expiresAtIso
+            ? Math.max(0, Math.ceil((Date.parse(expiresAtIso) - now) / 1000))
             : null;
 
         if (share.revoked_at) {
@@ -348,7 +322,7 @@ router.get('/:code', async (req, res) => {
             });
         }
 
-        if (share.expires_at && new Date(share.expires_at).getTime() <= Date.now()) {
+        if (shareDao.isPublicShareExpired(share, now)) {
             return res.status(410).json({
                 error: 'EXPIRED',
                 message: '链接已过期',

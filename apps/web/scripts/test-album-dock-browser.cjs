@@ -113,7 +113,12 @@ async function main() {
         assert.equal(await page.getByRole('checkbox').count(), 0);
         await page.emulateMedia({ reducedMotion: 'reduce' });
         await dock.getByRole('button', { name: '选择', exact: true }).click();
-        assert.equal(await dock.evaluate(el => el.getAnimations({ subtree: true }).length), 0);
+        const reducedAnimations = await dock.evaluate(el => el.getAnimations({ subtree: true }).map(animation => ({
+          property: animation.transitionProperty || animation.animationName || animation.constructor.name,
+          target: animation.effect?.target?.getAttribute('class'),
+          pseudoElement: animation.effect?.pseudoElement,
+        })));
+        assert.deepEqual(reducedAnimations, [], `Reduced motion leaves no dock animation at ${width}px (${dark ? 'dark' : 'light'})`);
         await assertDockLayout(dock, width);
         await page.getByRole('button', { name: '小组空间', exact: true }).click();
         assert(await page.getByRole('button', { name: '新建相册', exact: true }).isVisible());

@@ -8,6 +8,7 @@ import { formatVideoSemanticTime, seekMediaTime, seekToTranscriptEvidence } from
 import { downloadBlob } from './utils/downloadBlob.js';
 import AlbumTimelineEditor from './AlbumTimelineEditor';
 import AlbumMasonry, { metadataAspectRatio } from './AlbumMasonry';
+import { useGalleryImageRatios, useGalleryPreviewWarmup } from './useGalleryImages';
 import SimilarPhotoCard from './SimilarPhotoCard';
 import PhotoSelectionBadges from './PhotoSelectionBadges';
 import PhotoTagPreview from './PhotoTagPreview';
@@ -47,6 +48,7 @@ import AlbumPhotoTransferDialog from './AlbumPhotoTransferDialog';
 import AlbumPhotoTransferReceipt from './AlbumPhotoTransferReceipt';
 import { prepareAlbumPhotoSelection } from './services/photoAlbumTransferService';
 import PhotoDescription from './PhotoDescription';
+import { FindMePhotoPreview, findMePreviewTarget } from './PhotoPreviewOverlay';
 import SearchFeedback, { SearchScopeHeading, SearchCriteria, SearchEmpty, SearchFailure, SearchMatchEvidence, SearchSkeleton } from './SearchFeedback';
 import {
 
@@ -592,7 +594,7 @@ function ProjectDetailInner({
   const [galleryWidth, setGalleryWidth] = React.useState(0);
   const [galleryRenderLimit, setGalleryRenderLimit] = useNavigationState('galleryLimit', GALLERY_INITIAL_RENDER_LIMIT);
   const galleryMoreRef = React.useRef(null);
-  const [loadedRatios, setLoadedRatios] = React.useState({});
+  const [loadedRatios, handleGalleryImageLoad] = useGalleryImageRatios(images);
   const timelineDefaultModeProjectRef = React.useRef(null);
   // image viewer
   const [viewerVisible, setViewerVisible] = React.useState(false);
@@ -2253,11 +2255,6 @@ function ProjectDetailInner({
 
   const ratioFor = React.useCallback((src, index) => loadedRatios[`${index}|${src}`] || metadataAspectRatio(photoMetas[index]),
     [loadedRatios, photoMetas]);
-  const handleGalleryImageLoad = React.useCallback((key, event) => {
-    const { naturalWidth, naturalHeight } = event.target;
-    const ratio = naturalWidth && naturalHeight ? naturalWidth / naturalHeight : 0;
-    setLoadedRatios(previous => previous[key] === ratio ? previous : { ...previous, [key]:ratio });
-  }, []);
 
   const renderTimelineGroupItems = group => galleryMode === 'masonry'
     ? <AlbumMasonry items={group.items} columns={masonryColumns} ratioFor={ratioFor} renderItem={renderPhotoItem} timeline />
@@ -2275,17 +2272,6 @@ function ProjectDetailInner({
     observer.observe(target);
     return () => observer.disconnect();
   }, [loading, error, hasMoreGalleryPhotos, loadMoreGalleryPhotos]);
-
-  React.useEffect(() => {
-    setLoadedRatios((prev) => {
-      const next = {};
-      (images || []).forEach((src, idx) => {
-        const key = `${idx}|${src}`;
-        if (Object.hasOwn(prev, key)) next[key] = prev[key];
-      });
-      return Object.keys(next).length === Object.keys(prev).length ? prev : next;
-    });
-  }, [images]);
 
   React.useEffect(() => {
     if (!galleryRef.current) return undefined;
@@ -3167,20 +3153,12 @@ function ProjectDetailInner({
   const viewerMediaSrc = viewerVisible ? getViewerTargetSrc(viewerIndex, viewerShowOriginal) : '';
   const viewerAdjustments = viewerToneVisible ? viewerToneDraft : currentViewerAdjustment;
 
-  React.useEffect(() => {
-    if (!viewerVisible) return;
-    // The current media is already mounted. Warm only the photos reachable by the next or previous action.
-    const urls = new Set();
-    for (const idx of [prevViewerIndex, nextViewerIndex]) {
-      if (idx !== viewerIndex && !isVideoMeta(photoMetas?.[idx])) urls.add(getViewerTargetSrc(idx, false));
-    }
-    for (const src of urls) {
-      if (!src || src === viewerMediaSrc) continue;
-      const image = new Image();
-      image.src = src;
-      image.decode?.().catch(() => {});
-    }
-  }, [viewerVisible, viewerIndex, viewerMediaSrc, prevViewerIndex, nextViewerIndex, getViewerTargetSrc, photoMetas]);
+  const viewerNeighborSrc = index => {
+    if (!viewerVisible || index === viewerIndex || isVideoMeta(photoMetas[index])) return '';
+    const src = getViewerTargetSrc(index, false);
+    return src === viewerMediaSrc ? '' : src;
+  };
+  useGalleryPreviewWarmup(viewerNeighborSrc(prevViewerIndex), viewerNeighborSrc(nextViewerIndex));
 
   React.useLayoutEffect(() => {
     const video = viewerVideoRef.current;
@@ -3202,32 +3180,32 @@ function ProjectDetailInner({
     setViewerIndex(nextIndex);
   }, [viewerVisible, sequenceLength, viewerIndex, prevViewerIndex, nextViewerIndex, photoMetas]);
 
-  const openViewerAt = React.useCallback((index, immediateSrc = '') => {
+  const openViewerAt = React.useCallback((index) => {
     if (index < 0) return;
     const photoId = getPhotoRecordId(photoMetas[index]);
     if (photoId && !openMediaRoute(photoId)) return;
-    const warmSrc = immediateSrc || getViewerTargetSrc(index, false);
     setViewerEnableOpenZoom(true);
-    if (warmSrc) {
-      const img = new Image();
-      img.src = warmSrc;
-    }
     setViewerIndex(index);
     setViewerShowOriginal(false);
     setViewerVisible(true);
     setViewerSeq(null); // 找我和文章配图在调用后指定翻页范围
-  }, [getViewerTargetSrc, photoMetas]);
+  }, [photoMetas]);
 
   // 拍照找我：命中照片 → 打开查看器,且翻页限定在命中集合内(按相似度顺序)
   const [findMeOpen, setFindMeOpen] = React.useState(false);
+  const [findMePreview, setFindMePreview] = React.useState(null);
   const handleFindMePick = React.useCallback((m, allMatches) => {
-    const indexes = new Map(photoMetas.map((photo, index) => [getPhotoRecordId(photo), index]));
-    const idx = indexes.get(String(m.photoId));
-    if (idx == null) { Toast.info('这张照片当前不在画廊列表里（可能被筛选条件过滤）'); return; }
+    const target = findMePreviewTarget(photoMetas, m, allMatches);
+    if (target.matches) {
+      setFindMeOpen(false);
+      setFindMePreview({ projectId, ...target });
+      return;
+    }
+    if (target.index == null) { Toast.info('这张照片没有可用的预览地址'); return; }
     setFindMeOpen(false);
-    openViewerAt(idx);
-    setViewerSeq({ label: '找我结果', indexes: allMatches.map(match => indexes.get(String(match.photoId))).filter(index => index != null) });
-  }, [photoMetas, openViewerAt]);
+    openViewerAt(target.index);
+    setViewerSeq({ label: '找我结果', indexes: target.indexes });
+  }, [photoMetas, openViewerAt, projectId]);
 
   const lastAutoOpenedPhotoKeyRef = React.useRef('');
   React.useEffect(() => {
@@ -3247,11 +3225,11 @@ function ProjectDetailInner({
     if (idx < 0) return;
     const targetPhotoId = getPhotoRecordId(photoMetas[idx]);
     lastAutoOpenedPhotoKeyRef.current = key;
-    if (!viewerVisible || viewerIndex !== idx) openViewerAt(idx, getViewerTargetSrc(idx, false));
+    if (!viewerVisible || viewerIndex !== idx) openViewerAt(idx);
     if (typeof onInitialOpenPhotoHandled === 'function') {
       onInitialOpenPhotoHandled(targetPhotoId);
     }
-  }, [routePhotoId, initialOpenPhotoSrc, loading, photoMetas, projectId, openViewerAt, getViewerTargetSrc, onInitialOpenPhotoHandled, viewerVisible, viewerIndex]);
+  }, [routePhotoId, initialOpenPhotoSrc, loading, photoMetas, projectId, openViewerAt, onInitialOpenPhotoHandled, viewerVisible, viewerIndex]);
 
   const closeViewer = React.useCallback(() => {
     if (new URLSearchParams(window.location.search).has('photoId')) {
@@ -3670,12 +3648,11 @@ function ProjectDetailInner({
       'aria-label': `${action} ${mediaName}`,
       'aria-pressed': selectingGallery ? Boolean(selectedMap[overallIndex]) : undefined,
       'aria-describedby': tagPreview ? `${captionId} ${tagDescriptionId}` : captionId,
-      onClick: event => {
+      onClick: () => {
         if (selectingGallery) return toggleSelect(overallIndex);
         if (videoUploadState === 'processing') return Toast.info('视频已上传，正在转码，完成后可观看');
         if (videoUploadState === 'failed') return Toast.warning('视频处理失败，请重新上传');
-        openViewerAt(overallIndex, isVideo ? mediaSrc || images[overallIndex] || ''
-          : event.currentTarget.querySelector('img[data-original]')?.currentSrc || src);
+        openViewerAt(overallIndex);
       },
     };
     const selectionMark = selectingGallery && <span className="detail-photo-select" aria-hidden="true">
@@ -3708,7 +3685,7 @@ function ProjectDetailInner({
                 alt={`${title}-${overallIndex}`}
                 loading="lazy"
                 decoding="async"
-                onLoad={event => handleGalleryImageLoad(readyKey, event)} /> :
+                onLoad={event => handleGalleryImageLoad(overallIndex, src, event)} /> :
 
 
               <span className="detail-video-thumb-placeholder" aria-hidden="true">
@@ -3741,7 +3718,7 @@ function ProjectDetailInner({
               decoding="async"
               className={`detail-photo-img${isReady ? ' is-ready' : ''}`}
               draggable={false}
-              onLoad={event => handleGalleryImageLoad(readyKey, event)}
+              onLoad={event => handleGalleryImageLoad(overallIndex, src, event)}
               style={{ display: 'block', cursor: selectingGallery ? 'pointer' : 'zoom-in', aspectRatio: galleryMode === 'masonry' ? `${ratio}` : undefined, ...(adjustmentStyle || {}) }}
               data-original={photoMetas && photoMetas[overallIndex] ? photoMetas[overallIndex].originalSrc || images[overallIndex] : images[overallIndex]}
               data-tried="0"
@@ -4278,13 +4255,13 @@ function ProjectDetailInner({
                         selectable={canDeletePhotos && canDeleteItem(simPhotos[id])} selecting={simDeleteMode}
                         selected={Boolean(simSelectedMap[String(id)])} deleting={simDeleting}
                         onToggle={toggleSimSelect} onDelete={confirmSimDeleteOne}
-                        onOpen={(event, thumb) => {
+                        onOpen={event => {
                           if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
                           const index = photoMetasRef.current.findIndex(photo => getPhotoRecordId(photo) === String(id));
                           if (index < 0) return;
                           event.preventDefault();
                           closeSimilarityModal();
-                          openViewerAt(index, thumb);
+                          openViewerAt(index);
                         }} />)}
                     </div>
                   </div>);
@@ -5051,6 +5028,8 @@ function ProjectDetailInner({
           projectId={projectId}
           onClose={() => setFindMeOpen(false)}
           onPickPhoto={handleFindMePick} />
+        {findMePreview?.projectId === projectId && <FindMePhotoPreview matches={findMePreview.matches}
+          position={findMePreview.position} onClose={() => setFindMePreview(null)} />}
       </div>
       </div>
     </div>);

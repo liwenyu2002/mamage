@@ -31,8 +31,9 @@ async function targets(db, scope, keys, today, { projectId, eventIds } = {}) {
       ${conditions.map(c => ' AND ' + c).join('')} ORDER BY f.id DESC, p.id DESC`, params);
 
   return rows.map(row => {
-    const { projectId, eventId, eventName, albumTitle, sectionName, sectionId, photoId } = row;
-    const knownDate = row.eventDate || (sectionId != null ? row.captureDate : row.albumDate || row.captureDate);
+    const { projectId, eventId, eventName, eventDate, albumTitle, albumDate, sectionName, sectionId, photoId } = row;
+    const registeredDate = eventDate || (sectionId == null ? albumDate : null);
+    const knownDate = registeredDate || row.captureDate;
     // Camera folders often start with MMDD or YYYYMMDD. Only strip a prefix
     // consistent with the metadata. Never derive the year from an upload.
     const compact = knownDate?.replaceAll('-', '');
@@ -50,7 +51,8 @@ async function targets(db, scope, keys, today, { projectId, eventIds } = {}) {
     const { date } = event;
     const from = shift(date || today, date ? -BEFORE : -44);
     const to = date ? shift(date, AFTER) : today;
-    const wholeConference = !!date && date === row.albumDate && sectionId == null &&
+    // Either record can supply the start day, but conflicting dates make the series uncertain.
+    const wholeConference = !!registeredDate && (!albumDate || registeredDate === albumDate) && sectionId == null &&
       (!eventName || eventName === albumTitle) && /大会|论坛|对话|主会场|峰会|年会|研讨会/.test(name);
     const fingerprint = hash(['reports-v2', keys, event, sectionId, photoId, from, to, wholeConference]);
     return { projectId, eventId: eventId || 0, event, from, to, fingerprint, wholeConference,

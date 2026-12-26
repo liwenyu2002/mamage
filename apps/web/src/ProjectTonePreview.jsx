@@ -1,6 +1,6 @@
 import React from 'react';
-import { getToken } from './services/authService';
-import { BASE_URL } from './services/request';
+import { getToken, tabWorkspaceHeaders } from './services/sessionToken';
+import { request } from './services/request';
 import { IconChevronLeft, IconChevronRight } from './ui/icons';
 import ReactCrop from 'react-image-crop';
 import 'react-image-crop/dist/ReactCrop.css';
@@ -31,54 +31,68 @@ function rememberRenderedToneThumb(key, promise) {
 export async function requestRenderedToneBlob(photoId, adjustments, options = {}) {
   if (!photoId) return null;
   const token = getToken();
+  const unitId = tabWorkspaceHeaders(token)?.['x-mamage-unit-id'];
   const variant = options.variant || 'original';
   const maxSize = options.maxSize || 4096;
   const format = options.format || 'jpeg';
   const quality = options.quality || 96;
-  const cacheKey = options.cache
-    ? [
-      token ? token.slice(-16) : '',
+  const cacheKey = options.cache && unitId !== undefined
+    ? JSON.stringify([
+      token,
+      unitId,
       photoId,
       variant,
       maxSize,
       format,
       quality,
       getToneAdjustmentKey(adjustments),
-    ].join('|')
+    ])
     : '';
   if (cacheKey && renderedToneThumbBlobCache.has(cacheKey)) {
     return renderedToneThumbBlobCache.get(cacheKey);
   }
 
-  const renderUrl = `${BASE_URL || ''}/api/photos/${encodeURIComponent(String(photoId))}/rendered`;
-  const loadPromise = fetch(renderUrl, {
+  const loadPromise = request(`/api/photos/${encodeURIComponent(String(photoId))}/rendered`, {
     method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      ...(token ? { Authorization: `Bearer ${token}` } : {}),
+    signal: cacheKey ? undefined : options.signal,
+    data: { adjustments, variant, maxSize, format, quality, fullResolution: variant === 'original' },
+    readResponse: (response) => {
+      if (normalizePhotoAdjustments(adjustments).version === 3 && response.headers.get('X-MaMage-Tone-Engine') !== 'mamage-tone-v3-srgb') {
+        throw new Error('当前服务器尚不支持新版调色，未下载不一致的结果');
+      }
+      return response.blob();
     },
-    credentials: 'same-origin',
-    signal: options.cache ? undefined : options.signal,
-    body: JSON.stringify({
-      adjustments,
-      variant,
-      maxSize,
-      format,
-      quality,
-      fullResolution: variant === 'original',
-    }),
-  }).then((response) => {
-    if (!response.ok) throw new Error(response.status === 401 || response.status === 403 ? '无权渲染照片' : '无法渲染照片');
-    if (normalizePhotoAdjustments(adjustments).version === 3 && response.headers.get('X-MaMage-Tone-Engine') !== 'mamage-tone-v3-srgb') {
-      throw new Error('当前服务器尚不支持新版调色，未下载不一致的结果');
-    }
-    return response.blob();
-  }).catch((err) => {
+  }).catch((error) => {
     if (cacheKey) renderedToneThumbBlobCache.delete(cacheKey);
-    throw err;
+    throw error;
   });
 
   return cacheKey ? rememberRenderedToneThumb(cacheKey, loadPromise) : loadPromise;
+}
+
+export async function requestWorkingTonePixels(photoId, { maxSize, signal }) {
+  const path = `/api/photos/${encodeURIComponent(String(photoId))}/pixel-source`;
+  const { blob, width, height } = await request(path, {
+    data: { variant: 'working', maxSize },
+    signal,
+    readResponse: async (response) => {
+      if (response.headers.get('X-MaMage-Tone-Engine') !== 'mamage-tone-v3-srgb') {
+        throw new Error('当前服务器尚不支持新版调色');
+      }
+      return {
+        blob: await response.blob(),
+        width: Number(response.headers.get('X-MaMage-Source-Width')),
+        height: Number(response.headers.get('X-MaMage-Source-Height')),
+      };
+    },
+  });
+  const url = URL.createObjectURL(blob);
+  try {
+    const source = await loadTonePixels(url, { maxSize, signal });
+    return { ...source, naturalWidth: width || source.naturalWidth, naturalHeight: height || source.naturalHeight };
+  } finally {
+    URL.revokeObjectURL(url);
+  }
 }
 
 export default function ViewerToneImage({
@@ -160,9 +174,9 @@ export default function ViewerToneImage({
 
   React.useLayoutEffect(() => { if (interactive) paintComparison(); }, [interactive, comparison, cropMode, geometryKey, splitPosition, paintComparison, onPaintCanvas]);
 
-  const sourceUrl = photoId ? `${BASE_URL || ''}/api/photos/${encodeURIComponent(String(photoId))}/pixel-source?variant=working&maxSize=${INTERACTIVE_PREVIEW_SIZE}` : src;
+  const localSource = photoId ? null : src;
   React.useEffect(() => {
-    if (!interactive || !sourceUrl) return undefined;
+    if (!interactive || (!photoId && !localSource)) return undefined;
     let disposed = false;
     let worker;
     let original;
@@ -177,7 +191,9 @@ export default function ViewerToneImage({
       setPreviewFailed(true);
       callbacksRef.current.onToneError?.(message || '无法加载调色预览');
     };
-    loadTonePixels(sourceUrl, { maxSize: INTERACTIVE_PREVIEW_SIZE, authenticated: Boolean(photoId), token: getToken(), signal: controller.signal })
+    const options = { maxSize: INTERACTIVE_PREVIEW_SIZE, signal: controller.signal };
+    const sourcePromise = photoId ? requestWorkingTonePixels(photoId, options) : loadTonePixels(localSource, options);
+    sourcePromise
       .then(source => {
         if (disposed) return;
         original = canvasFromPixels(source.data, source.width, source.height);
@@ -223,7 +239,7 @@ export default function ViewerToneImage({
       if (frameRef.current?.adjusted) frameRef.current.adjusted.width = frameRef.current.adjusted.height = 0;
       frameRef.current = null; worker?.terminate();
     };
-  }, [interactive, photoId, sourceUrl, previewAttempt, paintComparison]);
+  }, [interactive, photoId, localSource, previewAttempt, paintComparison]);
 
   React.useEffect(() => { localRef.current?.(); }, [adjustmentKey, meteringKey]);
 

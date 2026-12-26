@@ -18,6 +18,15 @@ async function findLatestResult(db, jobId) {
   return rows && rows.length ? rows[0] : null;
 }
 
+async function listLatestJobResults(db, jobIds) {
+  if (jobIds.length === 0) return [];
+  const [rows] = await db.query(
+    `SELECT r.* FROM ai_results r
+       JOIN (SELECT MAX(id) AS id FROM ai_results WHERE job_id IN (?) GROUP BY job_id) latest
+         ON latest.id = r.id`, [jobIds]);
+  return rows;
+}
+
 async function findJobForReferences(db, { jobId, userId }) {
   const [rows] = await db.query(
     `SELECT j.unit_id, j.prompt_text, b.form_snapshot FROM ai_jobs j
@@ -87,12 +96,14 @@ async function finishBatch(db, { batchId, status, finished }) {
 }
 
 async function requeueJob(db, jobId) {
-  await db.query(
-    'UPDATE ai_jobs SET status = ?, error = NULL, started_at = NULL, finished_at = NULL WHERE id = ?', ['pending', jobId]);
+  const [result] = await db.query(
+    `UPDATE ai_jobs SET status = ?, error = NULL, started_at = NULL, finished_at = NULL
+      WHERE id = ? AND status = 'failed'`, ['pending', jobId]);
+  return result.affectedRows;
 }
 
 module.exports = {
-  insertJob, findJob, findLatestResult, findJobForReferences, findBatch, listBatchJobs,
+  insertJob, findJob, findLatestResult, listLatestJobResults, findJobForReferences, findBatch, listBatchJobs,
   listPresets, listForbiddenWords, finishBatch, requeueJob, listRecoverableWechatDrafts, discardRecoverableWechatDraft,
 };
 

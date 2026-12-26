@@ -13,7 +13,7 @@ test('transcoding is not announced before the server has accepted the uploaded v
     requestWithUploadProgress: async () => ({ status: 200, responseText: JSON.stringify({ etag: 'part-etag' }), headers: {} }),
     requestUploadJson: async url => { calls.push(url); return new Promise(resolve => { finishComplete = resolve; }); },
   };
-  loadPhotoService(Object.assign(context, receiptHelpers), ['completeDirectUpload', 'uploadViaDirectVideoPartProxy']);
+  loadPhotoService(Object.assign(context, receiptHelpers), ['completeDirectUpload', 'runVideoPartWorkers', 'uploadViaDirectVideoPartProxy']);
   const upload = context.uploadViaDirectVideoPartProxy({ sessionId: 'session', partSize: 5 * 1024 ** 2, partCount: 1, partUploadUrlPath: '/part/{partNumber}' }, file);
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(calls.length, 1);
@@ -52,7 +52,7 @@ test('all video transports recover the original completion receipt without uploa
     loadPhotoService(Object.assign(ctx, receiptHelpers), [
       'DIRECT_VIDEO_UPLOAD_CONCURRENCY', 'DIRECT_VIDEO_PART_URL_BATCH', 'DIRECT_VIDEO_PROXY_UPLOAD_CONCURRENCY',
       'NON_RETRYABLE_DIRECT_VIDEO_ERRORS', 'abortDirectVideoUpload', 'isNetworkLevelError', 'completeDirectUpload',
-      'uploadViaDirectVideoPartProxy', 'uploadViaDirectVideo',
+      'runVideoPartWorkers', 'uploadViaDirectVideoPartProxy', 'uploadViaDirectVideo',
     ]);
     const result = ctx.uploadViaDirectVideo(file, {projectId:7});
     if (outcome === 'recovered') assert.equal((await result).id,28);
@@ -62,21 +62,75 @@ test('all video transports recover the original completion receipt without uploa
   }
 });
 
-test('ordinary upload distinguishes a refused file, a lost receipt and a confirmed media ID', async () => {
-  for (const outcome of ['refused','interrupted','invalid json','empty receipt','confirmed']) {
+test('multipart failure drains active parts before abort and stops scheduling new parts', async () => {
+  for (const { transport, status } of [
+    { transport: 'proxy', status: 422 },
+    { transport: 'direct', status: 422 },
+    { transport: 'direct', status: 0 },
+  ]) {
+    const writes = [], sessionCalls = [];
+    let rejectFirst, finishSecond;
     const ctx = {
-      isVideoFile:() => false, emitUploadProgress() {}, resolveUploadApiUrl:path => path, ...session,
+      setTimeout, parseMaybeJsonTags: () => undefined, emitUploadProgress() {},
+      resolveUploadApiUrl: path => path, ...session, readHeader: () => 'etag',
+      requestWithUploadProgress: ({ url }) => {
+        writes.push(url);
+        if (writes.length === 1) return new Promise((_resolve, reject) => { rejectFirst = reject; });
+        if (writes.length === 2) return new Promise(resolve => { finishSecond = resolve; });
+        return Promise.resolve({ status: 200, responseText: '{"etag":"etag"}' });
+      },
+      requestUploadJson: async (path, { data }) => {
+        if (path.endsWith('/init')) {
+          if (data.transport === 'proxy') {
+            sessionCalls.push('retry proxy');
+            throw new TypeError('proxy unavailable');
+          }
+          return { sessionId: 's', transport, partSize: 5242880, partCount: 14, partUploadUrlPath: '/part/{partNumber}' };
+        }
+        if (path.endsWith('/parts')) return { parts: data.partNumbers.map(partNumber => ({ partNumber, uploadUrl: '/part/' + partNumber })) };
+        if (path.endsWith('/abort')) { sessionCalls.push('abort ' + data.sessionId); return {}; }
+        assert.fail('A failed multipart upload cannot complete');
+      },
+    };
+    loadPhotoService(ctx, [
+      'DIRECT_VIDEO_UPLOAD_CONCURRENCY', 'DIRECT_VIDEO_PART_URL_BATCH', 'DIRECT_VIDEO_PROXY_UPLOAD_CONCURRENCY',
+      'NON_RETRYABLE_DIRECT_VIDEO_ERRORS', 'abortDirectVideoUpload', 'isNetworkLevelError',
+      'runVideoPartWorkers', 'uploadViaDirectVideoPartProxy', 'uploadViaDirectVideo',
+    ]);
+    const partSize = 5242880;
+    const file = { size: 14 * partSize, slice: (start, end) => ({ size: end - start }) };
+    const uploading = ctx.uploadViaDirectVideo(file, { projectId: 7 });
+    const failed = assert.rejects(uploading, /first part failed/);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(writes, ['/part/1', transport === 'proxy' ? '/part/2' : '/part/13']);
+    rejectFirst(Object.assign(new Error('first part failed'), { status }));
+    await new Promise(resolve => setImmediate(resolve));
+    const earlySessionCalls = sessionCalls.slice();
+    finishSecond({ status: 200, responseText: '{"etag":"etag"}' });
+    await failed;
+    assert.deepEqual(earlySessionCalls, [], transport + ' cleaned up while another part was still active');
+    assert.deepEqual(sessionCalls, status === 0 ? ['abort s', 'retry proxy'] : ['abort s']);
+    assert.equal(writes.length, 2, transport + ' submitted a new part after a terminal failure');
+  }
+});
+
+test('ordinary upload distinguishes a refused file, a lost receipt and a confirmed media ID', async () => {
+  for (const outcome of ['refused','stalled transfer','interrupted','invalid json','empty receipt','confirmed']) {
+    const ctx = {
+      XMLHttpRequest: class {}, isVideoFile:() => false, emitUploadProgress() {}, resolveUploadApiUrl:path => path, ...session,
       requestWithUploadProgress:async ({onUploadComplete}) => {
+        if (outcome === 'stalled transfer') throw Object.assign(new Error('上传传输超时'), { status: 0 });
         onUploadComplete();
         if (outcome === 'refused') return {status:422, responseText:'{}'};
         if (outcome === 'interrupted') throw new TypeError('lost response');
         return {status:200, responseText:outcome === 'confirmed' ? '{"id":31}' : outcome === 'invalid json' ? 'unexpected html' : '{}'};
       },
     };
-    loadPhotoService(Object.assign(ctx, receiptHelpers), ['PHOTO_UPLOAD_CONFIRMATION_TIMEOUT_MS', 'uploadViaApi']);
+    loadPhotoService(Object.assign(ctx, receiptHelpers), ['UPLOAD_CONFIRMATION_TIMEOUT_MS', 'VIDEO_API_CONFIRMATION_TIMEOUT_MS', 'uploadViaApi']);
     const result = ctx.uploadViaApi({}, {file:{size:6}});
     if (outcome === 'confirmed') assert.equal((await result).id,31);
     else if (outcome === 'refused') await assert.rejects(result, error => error.status === 422 && !error.uploadCompletionUnknown);
+    else if (outcome === 'stalled transfer') await assert.rejects(result, error => error.status === 0 && !error.uploadCompletionUnknown);
     else await assert.rejects(result, error => error.uploadCompletionUnknown === true);
   }
 });

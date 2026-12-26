@@ -137,12 +137,12 @@
 :root .mamage-header.is-desktop-header .mamage-topbar.is-project-detail { gap: 8px; }
 :root .mamage-header.is-desktop-header.is-project-detail .mamage-nav-links { flex: none; }
 :root .mamage-header.is-desktop-header.is-project-detail .mamage-nav-actions { flex: 1 0 514px; }
-:root .mamage-header.is-desktop-header .mamage-topbar:has(.mamage-header-nav-trigger) .mamage-nav-actions {
+:root .mamage-header.is-desktop-header[data-nav-folded="true"] .mamage-topbar .mamage-nav-actions {
   flex: 1 0 430px;
   --header-account-closed: clamp(164px, 100cqw - 360px, 288px);
 }
 /* Account width follows the available space continuously during the slide. */
-:root .mamage-header.is-desktop-header:has(#mamage-mobile-nav) .mamage-user-menu {
+:root .mamage-header.is-desktop-header[data-nav-folded="true"] .mamage-user-menu {
   transition: none;
 }
 :root .mamage-header.is-desktop-header.is-project-detail .mamage-nav-search-group { margin-left: auto; }

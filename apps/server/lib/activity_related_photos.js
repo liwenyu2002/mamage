@@ -1,7 +1,7 @@
 const sharp = require('sharp');
 const { setImmediate: yieldToQueue } = require('node:timers/promises');
 const { mapConcurrent } = require('./editor_shared/mapConcurrent.mjs');
-const { compare, best, reduceImage } = require('./activity_article_photos');
+const { compare, best, reduceImage, limitPhotoReads } = require('./activity_article_photos');
 const { readThumbnail } = require('./read_thumbnail');
 const { articleBody } = require('./activity_web_policy');
 const { hash } = require('./wechat_monitor_content');
@@ -67,8 +67,8 @@ function consider({ vector, top }, candidate, id) {
   if (top.length > TOP) top.pop();
 }
 
-// readImage has no signal parameter. Stop waiting even for non-cooperative
-// readers, and propagate cancellation to storage streams and the Python child.
+// Stop waiting for non-cooperative readers while propagating cancellation
+// to storage streams and the Python child.
 async function timed(signal, ms, run) {
   signal?.throwIfAborted();
   const controller = new AbortController();
@@ -109,10 +109,12 @@ function createRelatedMatcher(deps = {}) {
   const now = deps.now || Date.now;
   const imageTimeout = deps.imageTimeoutMs ?? 15000;
   const cache = new Map();
+  const readIllustration = limitPhotoReads(6);
+  const readGallery = limitPhotoReads(8);
 
   function thumbnail(photo, signal, transform) {
     return timed(signal, imageTimeout, async s => {
-      const bytes = await read(photo, s);
+      const bytes = await readGallery(readSignal => read(photo, readSignal), s);
       s.throwIfAborted();
       return transform(bytes);
     });
@@ -120,12 +122,15 @@ function createRelatedMatcher(deps = {}) {
 
   async function prepareQueries(scope, urls, readImage, signal) {
     const images = await mapConcurrent(urls, 3, url => timed(signal, imageTimeout, async s => {
-      const bytes = await readImage(scope, url);
+      const bytes = await readIllustration(readSignal => readImage(scope, url, readSignal), s);
       s.throwIfAborted();
       const vector = await extract(bytes, true);
       s.throwIfAborted();
       return vector && { vector, data: await reduce(bytes) };
-    }).catch(() => null), signal);
+    }).catch(error => {
+      if (error?.code === 'PHOTO_READ_BUSY') throw error;
+      return null;
+    }), signal);
     // The same decoded illustration can appear under several CDN URLs.
     return [...new Map(images.filter(Boolean).map(q => [q.data, q])).values()];
   }
@@ -143,7 +148,10 @@ function createRelatedMatcher(deps = {}) {
       if (cache.size >= CACHE_LIMIT) cache.delete(cache.keys().next().value);
       cache.set(key, { vector, expires: now() + CACHE_TTL });
       return vector;
-    } catch { return null; }
+    } catch (error) {
+      if (error?.code === 'PHOTO_READ_BUSY') throw error;
+      return null;
+    }
   }
 
   async function shortlist(scope, photos, queries, signal) {
@@ -173,8 +181,9 @@ function createRelatedMatcher(deps = {}) {
         try {
           const data = await thumbnail(photo, signal, reduce);
           return { id: photo.id, section: photo.sectionId ?? null, data };
-        } catch {
+        } catch (error) {
           cache.delete(hash([scope, photo.id, photo.thumbUrl]));
+          if (error?.code === 'PHOTO_READ_BUSY') throw error;
           return null;
         }
       }, signal);
@@ -202,7 +211,7 @@ function createRelatedMatcher(deps = {}) {
     return [...hits.values()];
   }
 
-  return async ({ scope, article, albums, readImage, signal }) => {
+  return async ({ scope, article, albums, readImage, signal, onIncomplete }) => {
     if (signal?.aborted || typeof readImage !== 'function' || !Array.isArray(article?.archive?.blocks) ||
       !Array.isArray(albums)) return [];
     const urls = illustrations(article.archive.blocks);
@@ -220,10 +229,16 @@ function createRelatedMatcher(deps = {}) {
         try {
           const photoIds = await verify(scope, photos, rows, signal);
           if (photoIds.length >= 2) results.push({ projectId, photoIds });
-        } catch { /* A missing comparison batch could conceal a runner-up. Skip this album. */ }
+        } catch {
+          // A missing comparison batch could conceal a runner-up. Retry this scan sooner.
+          onIncomplete?.();
+        }
       }
       return signal?.aborted ? [] : results;
-    } catch { return []; }
+    } catch {
+      onIncomplete?.();
+      return [];
+    }
   };
 }
 

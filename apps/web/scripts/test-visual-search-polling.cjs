@@ -37,6 +37,25 @@ test('changing search cancels polling and a bounded wait leaves backend work int
   assert.equal(complete.search.visual.watchPaused,undefined);
 });
 
+test('verification stops at its deadline without fetching after the final wait', async () => {
+  let clock = 0;
+  let calls = 0;
+  const waits = [];
+  const result = await watchVisualSearch(async () => {
+    calls++;
+    return snapshot([1], 1);
+  }, {
+    onProgress() {},
+    now: () => clock,
+    maxWaitMs: 1500,
+    wait: async ms => { waits.push(ms); clock += ms; },
+  });
+  assert.deepEqual(waits, [1000, 500]);
+  assert.equal(calls, 2);
+  assert.deepEqual(result.list, [{ id: 1 }]);
+  assert.equal(result.search.visual.watchPaused, true);
+});
+
 test('temporary refresh failures retry, but revoked authorization stops immediately',async()=>{
   let calls=0;
   const result=await watchVisualSearch(async()=>{

@@ -11,7 +11,9 @@ async function albumSnapshot(ownPhotosOnly = false) {
   const tasks = [{ dedupe_key: '11', status: 'running' }, { dedupe_key: '14', status: 'failed' }];
   let handler, body, status = 200;
   const pool = { query: async (sql, params) => {
-    if (sql.includes('FROM projects p')) return [[{ id: 9, organization_id: 2, unit_id: 1, meta: {}, photoIds: '[11,12,13,14]' }]];
+    if (sql.includes('FROM projects p')) {
+      return [[{ id: 9, meta: {}, ...(sql.includes('p.photo_ids AS photoIds') ? { photoIds: '[11,12,13,14]' } : {}) }]];
+    }
     if (sql.includes('FROM photos ph')) {
       if (!ownPhotosOnly) return [photos.map(p => ({ ...p }))];
       assert.match(sql, /ph\.photographer_id = \?/);

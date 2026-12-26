@@ -15,7 +15,6 @@ const { createHash } = require('node:crypto');
 const { populateReqUserFromAuthIfPresent } = require('../lib/request_user');
 const { cleanupPhotoFiles } = require('../lib/photo_files');
 const { buildMediaUrl } = require('../lib/media_access');
-const { usableFaceSql } = require('../lib/face_result_policy');
 const { createProjectPreviewReader } = require('../lib/project_previews');
 const readProjectPreviews = createProjectPreviewReader(pool);
 
@@ -335,11 +334,12 @@ router.get('/', async (req, res) => {
     const workspace = await resolveWorkspace(req);
     const unitScope = projectListScope(workspace);
 
-    const rows = await projectsDao.listLatestProjects(pool, { orgId, unitScope, limit });
+    const rows = await projectsDao.listLatestProjects(pool, {
+      orgId, unitScope, limit, includePhotoIds: !workspace.ownPhotosOnly,
+    });
 
     const list = rows.map((r) => ({
       ...r,
-      ...(workspace.ownPhotosOnly ? { photoIds: undefined } : {}),
       meta: parseMeta(r.meta),
       tags: parseTags(r.tags),
       // cover URL 会在下方统一计算（优先 '合影' + '推荐' 的最新照片）
@@ -563,11 +563,12 @@ router.get('/list', async (req, res) => {
     const offset = (page - 1) * pageSize;
 
     // 2) 再查当前页
-    const rows = await projectsDao.listProjectsPage(pool, { whereSql, params, orderBySql, pageSize, offset });
+    const rows = await projectsDao.listProjectsPage(pool, {
+      whereSql, params, orderBySql, pageSize, offset, includePhotoIds: !workspace.ownPhotosOnly,
+    });
 
     const list = rows.map((r) => ({
       ...r,
-      ...(workspace.ownPhotosOnly ? { photoIds: undefined } : {}),
       meta: parseMeta(r.meta),
       tags: parseTags(r.tags)
     }));
@@ -682,39 +683,12 @@ router.get('/:id', async (req, res) => {
 
     await populateReqUserFromAuthIfPresent(req);
     const orgId = getScopedOrgIdFromReq(req);
-    let projSql = `
-      SELECT
-        p.id,
-        p.uuid,
-        p.name AS projectName,
-        p.description,
-        CAST(p.event_date AS CHAR) AS eventDate,
-        p.meta,
-        p.photo_ids AS photoIds,
-        p.tags,
-        p.admin_id AS adminId,
-        p.unit_id AS unitId,
-        p.created_at AS createdAt,
-        p.updated_at AS updatedAt
-      FROM projects p
-      WHERE p.id = ?
-    `;
-    const projParams = [id];
-    if (orgId === null) {
-      projSql += ' AND p.organization_id IS NULL';
-    } else {
-      projSql += ' AND p.organization_id = ?';
-      projParams.push(orgId);
-    }
-    const projRows = await projectsDao.queryRows(pool, { sql: projSql, params: projParams });
-
-    if (!projRows.length) {
+    const workspace = await resolveWorkspace(req);
+    const project = await projectsDao.findProjectDetail(pool, { id, orgId, includePhotoIds: !workspace.ownPhotosOnly });
+    if (!project) {
       return res.status(404).json({ error: 'Project not found' });
     }
 
-    const project = projRows[0];
-    const workspace = await resolveWorkspace(req);
-    if (workspace.ownPhotosOnly) delete project.photoIds;
     project.meta = parseMeta(project.meta);
     project.tags = parseTags(project.tags);
     await attachTimelineToProject(project);
@@ -803,28 +777,12 @@ router.get('/:id', async (req, res) => {
     const faceSearchAllowed = shouldIncludeFaces && (await require('../lib/face_access').getFacePermissions(workspace)).search;
     if (shouldIncludeFaces && faceSearchAllowed && project.photos.length > 0) {
       try {
-        let faceSql = `
-          SELECT
-            pf.photo_id AS photoId,
-            pf.person_id AS personId,
-            fp.name AS personName
-          FROM photo_faces pf
-          LEFT JOIN face_persons fp ON pf.person_id = fp.id
-          WHERE pf.project_id = ? AND ${usableFaceSql('pf')}
-        `;
-        const faceParams = [id];
-        if (orgId === null) {
-          faceSql += ' AND pf.organization_id IS NULL';
-        } else {
-          faceSql += ' AND pf.organization_id = ?';
-          faceParams.push(orgId);
-        }
-        faceSql += ' ORDER BY pf.photo_id ASC, pf.id ASC';
-
-        const faceRows = await projectsDao.queryRows(pool, { sql: faceSql, params: faceParams });
+        const faceRows = await projectsDao.listProjectFaceNames(pool, {
+          projectId: id, orgId, photographerId: workspace.ownPhotosOnly ? workspace.userId : null,
+        });
         const namesByPhotoId = {};
 
-        (faceRows || []).forEach((row) => {
+        faceRows.forEach((row) => {
           const pid = row && row.photoId ? String(row.photoId) : '';
           if (!pid) return;
 

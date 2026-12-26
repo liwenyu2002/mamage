@@ -3,6 +3,7 @@ const router = express.Router();
 const { pool } = require('../db');
 const { LIVE_RECIPIENT_GRANT } = require('../lib/queries/internal_shares');
 const facesDao = require('../lib/queries/faces');
+const { findPublicFolderAccess, isPublicShareExpired } = require('../lib/queries/share_links');
 const { buildMediaUrl } = require('../lib/media_access');
 const { parseRecordId } = require('../lib/record_id');
 const { requirePermission } = require('../lib/permissions');
@@ -1594,6 +1595,26 @@ function findMeErrorResponse(res, err) {
   return res.status(500).json({ error: 'Internal server error' });
 }
 
+async function requireFindMeShare(code, projectId) {
+  const share = await facesDao.findShareLinkByCode(pool, code);
+  if (!share) throw new FindMeError(404, 'NOT_FOUND');
+  if (share.revoked_at) throw new FindMeError(410, 'REVOKED');
+  if (isPublicShareExpired(share)) throw new FindMeError(410, 'EXPIRED');
+
+  if (share.folder_share_id) {
+    const folder = await findPublicFolderAccess(pool, share, projectId);
+    if (!folder) throw new FindMeError(404, 'NOT_FOUND');
+    if (folder.revoked_at) throw new FindMeError(410, 'REVOKED');
+    if (Number(folder.expired)) throw new FindMeError(410, 'EXPIRED');
+    if (!Number(folder.albumAvailable)) throw new FindMeError(404, 'NOT_FOUND');
+  } else if (!['collection', 'project'].includes(share.share_type)) {
+    throw new FindMeError(400, 'UNSUPPORTED_SHARE_TYPE');
+  } else if (share.share_type === 'project' && projectId != null && projectId !== Number(share.project_id)) {
+    throw new FindMeError(404, 'NOT_FOUND');
+  }
+  return share;
+}
+
 // 登录态：在指定相册里找我
 router.post('/faces/find-me', requirePermission('photos.view'), (req, res) => {
   findMeUpload(req, res, async (mErr) => {
@@ -1605,10 +1626,24 @@ router.post('/faces/find-me', requirePermission('photos.view'), (req, res) => {
       const project = await requireProjectAccess(req, projectId, 'read');
       const workspace = await resolveWorkspace(req);
       const orgId = getOrgIdFromReq(req);
+      const recheckAccess = async () => {
+        // Workspace state is cached on the request. Resolve it fresh after inference.
+        const currentRequest = { user: req.user, get: req.get.bind(req) };
+        const currentProject = await requireProjectAccess(currentRequest, projectId, 'read').catch(error => {
+          if (error.code === 'UNIT_FORBIDDEN') throw new FindMeError(404, 'PROJECT_NOT_FOUND');
+          throw error;
+        });
+        const currentWorkspace = await resolveWorkspace(currentRequest);
+        if (currentProject.unit_id !== project.unit_id || currentWorkspace.unitId !== workspace.unitId
+          || currentWorkspace.ownPhotosOnly !== workspace.ownPhotosOnly || currentWorkspace.enabled !== workspace.enabled) {
+          throw new FindMeError(404, 'PROJECT_NOT_FOUND');
+        }
+      };
       const result = await findMe(req.file && req.file.buffer,
         { projectId, orgId, unitId: project.unit_id || null,
           photographerId: workspace.ownPhotosOnly ? workspace.userId : null,
-          mediaContext: { userId: req.user.id }, includePersonName: !workspace.enabled });
+          mediaContext: { userId: req.user.id }, includePersonName: !workspace.enabled }, recheckAccess);
+      await recheckAccess();
       return res.json(result);
     } catch (err) {
       return findMeErrorResponse(res, err);
@@ -1625,19 +1660,18 @@ router.post('/faces/find-me/share', (req, res) => {
       const code = String((req.body && req.body.shareCode) || '').trim();
       if (!code) return res.status(400).json({ error: 'shareCode is required' });
 
-      const s = await facesDao.findShareLinkByCode(pool, code);
-      if (!s) return res.status(404).json({ error: 'NOT_FOUND' });
-      if (s.revoked_at) return res.status(410).json({ error: 'REVOKED' });
-      if (s.expires_at && new Date(s.expires_at).getTime() <= Date.now()) return res.status(410).json({ error: 'EXPIRED' });
-
-      if (!s.folder_share_id && !['collection', 'project'].includes(s.share_type)) {
-        return res.status(400).json({ error: 'UNSUPPORTED_SHARE_TYPE' });
-      }
       const projectId = parseRecordId(req.body.projectId);
       if (req.body.projectId != null && !projectId) return res.status(400).json({ error: 'INVALID_PROJECT' });
+      const share = await requireFindMeShare(code, projectId);
+      const recheckAccess = async () => {
+        const current = await requireFindMeShare(code, projectId);
+        if (['id', 'project_id', 'share_type', 'sync_mode', 'folder_share_id', 'organization_id', 'unit_id']
+          .some(field => share[field] !== current[field])) throw new FindMeError(404, 'NOT_FOUND');
+      };
       const result = await findMe(req.file && req.file.buffer, {
-        share: s, projectId, orgId: s.organization_id, mediaContext: { shareId: s.id }, includePersonName: false,
-      });
+        share, projectId, orgId: share.organization_id, mediaContext: { shareId: share.id }, includePersonName: false,
+      }, recheckAccess);
+      await recheckAccess();
       return res.json(result);
     } catch (err) {
       return findMeErrorResponse(res, err);

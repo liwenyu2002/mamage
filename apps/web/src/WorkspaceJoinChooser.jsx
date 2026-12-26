@@ -1,5 +1,6 @@
 import React from 'react';
-import { Button, GlassSelect, Modal, Toast } from './ui';
+import { Button, Modal, Toast } from './ui';
+import GlassSelect from './ui/GlassSelect';
 import { Clock3, Check, CircleX } from 'lucide-react';
 import { getMyMembershipRequests, skipOrganizationChoice, applyToOrganization,
   withdrawOrganizationRequest, readMembershipNotifications } from './services/workspaceJoinService';

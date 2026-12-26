@@ -2,6 +2,7 @@ const assert = require('node:assert/strict');
 const path = require('node:path');
 const { createRequire } = require('node:module');
 const { chromium } = createRequire(path.resolve(__dirname, '../../server/package.json'))('playwright');
+const { normalizeUrl } = require('../../server/lib/activity_values');
 const root = path.resolve(__dirname, '..');
 const origin = 'http://album.test';
 const project = { id: 8, name: '秋季论坛', eventDate: '2026-09-23', photos: [] };
@@ -175,7 +176,8 @@ function fixture({ intel, readOnly, articles, layout, canReview, noDate, canSugg
         const { version, ...source } = intelReports.find(item => item.intelId === body.intelId);
         assets.push({ ...source, id, state: body.state });
         album.events[0].intelCount--;
-      } else assets.push(body.articleId ? { ...report, id, state: body.state } : { ...body, id, state: 'pending' });
+      } else assets.push(body.articleId ? { ...report, id, state: body.state } :
+        { ...body, url: normalizeUrl(body.url), id, state: 'pending' });
       return { id };
     }
     if (method === 'PATCH' && route.startsWith('/events/21/assets/')) {
@@ -330,6 +332,9 @@ async function setup(page, app, scenario) {
       } catch (error) {
         if (error.message === '该链接曾被移除') return route.fulfill({
           status: 409, json: { error: 'ARTICLE_EXCLUDED', message: error.message },
+        });
+        if (error.code === 'INVALID_ACTIVITY_URL') return route.fulfill({
+          status: 400, json: { error: error.code, message: error.message },
         });
         if (error.message !== '此链接已收录') errors.push(error.message);
         return route.fulfill({ status: 409, json: { error: 'CONFLICT', message: error.message } });
@@ -1116,12 +1121,14 @@ async function verify(page, data) {
 
   await button(dialog, '补充报道').click();
   const title = dialog.getByLabel('报道标题');
+  const link = dialog.getByLabel('原文链接');
+  const submitReport = button(dialog.locator('.mamage-modal-footer'), '提交待核对');
   assert.equal(await title.getAttribute('maxlength'), '255');
-  assert.equal(await dialog.getByLabel('原文链接').getAttribute('maxlength'), '2048');
+  assert.equal(await link.getAttribute('maxlength'), null);
   assert.equal(await dialog.getByLabel(/报道要点/).getAttribute('maxlength'), '1000');
   await title.fill('保留的标题');
-  await dialog.getByLabel('原文链接').fill('javascript:void(0)');
-  assert.ok(await button(dialog, '提交待核对').isDisabled());
+  await link.fill('javascript:void(0)');
+  assert.ok(await submitReport.isDisabled());
   const imported = { kind: 'official', title: '论坛新闻', url: 'https://example.org/1', snippet: '会议要点', published_at: '2026-09-24' };
   const choose = async () => {
     await dialog.locator('input[type=file]').setInputFiles({ name: 'forum.json', mimeType: 'application/json',
@@ -1137,14 +1144,21 @@ async function verify(page, data) {
   assert.equal(lastWrite().path, '/albums/8/events');
   await checkFit(dialog);
   await title.fill('修订后标题');
+  await link.fill(imported.url + '?token=example-placeholder');
+  await submitReport.click();
+  await dialog.getByRole('alert').filter({ hasText: /请填写不含账号、密码或访问凭据/ }).waitFor();
+  const trackedUrl = imported.url + '?utm_source=' + 'a'.repeat(2048);
+  await link.fill(trackedUrl);
+  assert.equal(await link.inputValue(), trackedUrl);
   data.reject();
-  await button(dialog, '提交待核对').click();
+  await submitReport.click();
   await dialog.getByRole('alert').filter({ hasText: /此链接已收录/ }).waitFor();
   assert.equal(await title.inputValue(), '修订后标题');
-  await button(dialog, '提交待核对').click();
+  await link.press('Enter');
   await tab(dialog, '待核对 2').waitFor();
-  assert.deepEqual(lastWrite().body, { title: '修订后标题', url: imported.url, channel: '官网新闻',
+  assert.deepEqual(lastWrite().body, { title: '修订后标题', url: trackedUrl, channel: '官网新闻',
     summary: imported.snippet, publishedAt: imported.published_at });
+  assert.equal(await dialog.getByRole('link', { name: '修订后标题', exact: true }).getAttribute('href'), imported.url);
   await dialog.getByText('手动补充').waitFor();
   await button(dialog.getByRole('article').filter({ hasText: '修订后标题' }), '确认').click();
   await tab(dialog, '已确认 1').click();
@@ -1153,11 +1167,12 @@ async function verify(page, data) {
 
   await button(dialog, '添加场次').click();
   await button(dialog, '已关联 第一场').waitFor();
+  assert.equal(await button(dialog, '新建并关联').count(), 0);
   assert.equal(data.calls.at(-1).path, '/events?q=&attach=1');
   await tab(dialog, '新建场次').click();
   assert.equal(await dialog.getByLabel('活动名称', { exact: true }).inputValue(), project.name);
   assert.equal(await dialog.getByLabel('活动名称', { exact: true }).getAttribute('maxlength'), '200');
-  await button(dialog, '新建并关联').click();
+  await button(dialog.locator('.mamage-modal-footer'), '新建并关联').click();
   await dialog.getByText('暂无待核对的报道').waitFor();
   assert.deepEqual(lastWrite().body, { name: project.name, date: project.eventDate, sectionId: null });
   await dialog.getByRole('combobox', { name: '选择场次' }).click();

@@ -1,6 +1,8 @@
 // 相册（projects）与时间线环节（project_timeline_sections）的 dao 层。
 // 约定同 lib/queries/photos.js：只放 SQL 与行整形，不做权限判断与错误码。
 
+const { usableFaceSql } = require('../face_result_policy');
+
 const SECTION_COLUMNS = 'id, project_id AS projectId, name, section_time AS sectionTime, sort_order AS sortOrder';
 
 /** 批量取时间线环节，按相册分组 */
@@ -145,13 +147,15 @@ module.exports.deletePhotosInProject = deletePhotosInProject;
 module.exports.deleteProjectRow = deleteProjectRow;
 
 // ---- 列表簇：首页取最新 + 分页 ----
-const PROJECT_LIST_COLUMNS = `p.id, p.uuid, p.name AS projectName, p.description, CAST(p.event_date AS CHAR) AS eventDate,
-  p.meta, p.photo_ids AS photoIds, p.tags, p.admin_id AS adminId, p.unit_id AS unitId,
-  p.created_at AS createdAt, p.updated_at AS updatedAt`;
+function projectReadColumns(includePhotoIds) {
+  return `p.id, p.uuid, p.name AS projectName, p.description, CAST(p.event_date AS CHAR) AS eventDate,
+    p.meta, ${includePhotoIds ? 'p.photo_ids AS photoIds, ' : ''}p.tags, p.admin_id AS adminId, p.unit_id AS unitId,
+    p.created_at AS createdAt, p.updated_at AS updatedAt`;
+}
 
 /** 最新若干相册（首页用），orgId 为 null 时取"无组织"相册 */
-async function listLatestProjects(db, { orgId, unitScope, limit }) {
-  let sql = `SELECT ${PROJECT_LIST_COLUMNS} FROM projects p WHERE `;
+async function listLatestProjects(db, { orgId, unitScope, limit, includePhotoIds = true }) {
+  let sql = `SELECT ${projectReadColumns(includePhotoIds)} FROM projects p WHERE `;
   const params = [];
   if (orgId === null) sql += 'p.organization_id IS NULL';
   else { sql += 'p.organization_id = ?'; params.push(orgId); }
@@ -167,9 +171,9 @@ async function countProjects(db, { whereSql, params }) {
   return Number(rows && rows[0] && rows[0].total) || 0;
 }
 
-async function listProjectsPage(db, { whereSql, params, orderBySql, pageSize, offset }) {
+async function listProjectsPage(db, { whereSql, params, orderBySql, pageSize, offset, includePhotoIds = true }) {
   const [rows] = await db.query(
-    `SELECT ${PROJECT_LIST_COLUMNS} FROM projects p ${whereSql} ORDER BY ${orderBySql} LIMIT ? OFFSET ?`,
+    `SELECT ${projectReadColumns(includePhotoIds)} FROM projects p ${whereSql} ORDER BY ${orderBySql} LIMIT ? OFFSET ?`,
     [...params, pageSize, offset]);
   return rows || [];
 }
@@ -178,7 +182,35 @@ module.exports.listLatestProjects = listLatestProjects;
 module.exports.countProjects = countProjects;
 module.exports.listProjectsPage = listProjectsPage;
 
-/** 单个相册的列表视图字段（详情/创建后回读共用） */
+async function findProjectDetail(db, { id, orgId, includePhotoIds }) {
+  const orgFilter = orgId === null ? 'p.organization_id IS NULL' : 'p.organization_id = ?';
+  const params = orgId === null ? [id] : [id, orgId];
+  const [[row]] = await db.query(
+    `SELECT ${projectReadColumns(includePhotoIds)} FROM projects p WHERE p.id = ? AND ${orgFilter}`, params);
+  return row || null;
+}
+
+async function listProjectFaceNames(db, { projectId, orgId, photographerId }) {
+  const orgFilter = orgId === null ? 'pf.organization_id IS NULL' : 'pf.organization_id = ?';
+  const params = orgId === null ? [projectId] : [projectId, orgId];
+  const photoJoin = photographerId == null ? '' : `JOIN photos ph ON ph.id = pf.photo_id
+    AND ph.project_id = pf.project_id AND ph.organization_id <=> pf.organization_id`;
+  const ownerFilter = photographerId == null ? '' : ' AND ph.photographer_id = ?';
+  if (photographerId != null) params.push(photographerId);
+  const [rows] = await db.query(
+    `SELECT pf.photo_id AS photoId, pf.person_id AS personId, fp.name AS personName
+       FROM photo_faces pf
+       ${photoJoin}
+       LEFT JOIN face_persons fp ON pf.person_id = fp.id
+       WHERE pf.project_id = ? AND ${usableFaceSql('pf')} AND ${orgFilter}${ownerFilter}
+       ORDER BY pf.photo_id ASC, pf.id ASC`, params);
+  return rows || [];
+}
+
+module.exports.findProjectDetail = findProjectDetail;
+module.exports.listProjectFaceNames = listProjectFaceNames;
+
+/** 单个相册的列表视图字段（写入后回读） */
 async function findProjectSummary(db, projectId) {
   const [rows] = await db.query(
     `SELECT p.id, p.uuid, p.name AS projectName, p.description, CAST(p.event_date AS CHAR) AS eventDate,

@@ -70,15 +70,22 @@ npm run dev -- --snapshot=empty
 }
 ```
 
-在仓库根目录依次运行以下命令，重启后进入相册的「功能 → 活动资料」。
+在仓库根目录运行导入命令。默认导入正在运行的开发副本。若要核对指定副本，可传 `--snapshot`，编号必须与运行中的副本一致。
 
 ```sh
 node scripts/development/intel.cjs /absolute/path/to/cleaned.json
-npm run dev:stop
-npm run dev
+# 也可以校验正在运行的副本编号
+node scripts/development/intel.cjs --snapshot="$SNAPSHOT_ID" /absolute/path/to/cleaned.json
 ```
 
-导入器仅连接当前非空开发副本的独立 MySQL 套接字，在本机工作空间 `1:1` 复用公众号字段校验、按链接去重和推荐缓存失效逻辑。通过条数包括重复导入的条目。订阅清单保存在本机副本的 `intel-feeds.json`，重启后仍可核对。导入不会开启联网采集、调整订阅进度或替管理员作出关联决定。
+导入后重启同一副本，再进入相册的「功能 → 活动资料」。若启动时指定了编号，重启时继续使用该编号。
+
+```sh
+npm run dev:stop
+npm run dev -- --snapshot="$SNAPSHOT_ID"
+```
+
+导入器核对运行中的非空开发副本、独立 MySQL 进程和数据库。服务未运行、副本不匹配或无法核验时，导入会退出。导入在本机工作空间 `1:1` 复用公众号字段校验、按链接去重和推荐缓存失效逻辑。通过条数包括重复导入的条目。订阅清单保存在该副本的 `intel-feeds.json`，重启后仍可核对。导入不会开启联网采集、调整订阅进度或替管理员作出关联决定。
 
 ### 核对公开转载的配图
 

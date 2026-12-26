@@ -183,6 +183,7 @@ export default function FolderColumns({ groups, albums, sharedAlbums = [], share
       label="分栏当前位置" leaf={chosenAlbum ? '相册预览' : virtualGroup?.name} />
     {searchResults ? <div className="acp-column-search-results">{searchResults}</div> : <div className="acp-column-rail" ref={railRef}>
       {columns.map((group, columnIndex) => {
+        const sourceId = group && !group.virtual && group.kind !== 'smart' ? group.id : null;
         const placedFolders = selecting || group?.virtual ? [] : sharesByParent?.get(group?.id ?? null) || [];
         const entries = group?.virtual ? searchAlbums.map(item => ({ kind: 'album', item })) : [
           ...childFolders(group?.id, groups).map(item => ({ kind: 'folder', item })),
@@ -224,7 +225,7 @@ export default function FolderColumns({ groups, albums, sharedAlbums = [], share
               return <div key={`${kind}:${item.id}`} className={`acp-column-row${selected ? ' is-selected' : ''}${localFolder && (path[columnIndex + 1] || chosenAlbum) ? ' is-ancestor' : ''}${!sharedFolder && dropTargetId === item.id ? ' is-drop-target' : ''}`}
                 {...(localFolder ? getGroupDropProps(item) : {})}>
                 {rowMenu(entry, <button type="button" className="acp-column-row-main" data-entry-id={sharedFolder ? `shared-folder:${item.id}` : item.id}
-                  {...(selecting || sharedFolder ? {} : localFolder ? getFolderDragProps(item) : getAlbumDragProps(item, group?.virtual ? null : group?.id))}
+                  {...(selecting || sharedFolder ? {} : localFolder ? getFolderDragProps(item) : getAlbumDragProps(item, sourceId))}
                   disabled={selecting && !selectable(entry)} aria-label={`${selecting ? folder ? '选择文件夹' : '选择相册' : folder ? '浏览文件夹' : '预览相册'} ${item.name}`} aria-pressed={selected}
                   aria-description={shareDescription || undefined}
                   title={`${item.name} · ${count} ${sharedFolder ? '个相册' : folder ? '项' : '张照片'}${shareDescription ? `\n${shareDescription}` : ''}`} onClick={() => choose(entry, columnIndex)}
@@ -233,7 +234,7 @@ export default function FolderColumns({ groups, albums, sharedAlbums = [], share
                   <span className="acp-column-row-copy"><span className="acp-column-row-name">{item.name}</span><CardSharingStatus item={item} type={folder ? '文件夹' : '相册'} /></span>
                   {pinned && <span className="acp-column-pin" aria-label="已置顶"><IconStar /></span>}
                   {folder && <IconChevronRight className="acp-column-chevron" />}
-                </button>, false, group?.virtual ? null : group?.id)}
+                </button>, false, sourceId)}
               </div>;
             })}
             {!group && <div className="acp-column-utility"><button type="button" className={`acp-column-unfiled${view === 'unfiled' ? ' is-selected' : ''}`} onClick={() => { setAlbumChoice(null); onView('unfiled'); }}><IconSimilarStack /><span>未归类</span><small>{unfiledCount}</small><IconChevronRight /></button></div>}

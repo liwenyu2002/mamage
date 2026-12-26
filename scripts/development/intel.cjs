@@ -1,6 +1,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
-const { home, init, selected, serverRequire, socket } = require('./paths.cjs');
+const { parseArgs } = require('node:util');
+const { init, runningSnapshot, serverRequire } = require('./paths.cjs');
 const { project } = serverRequire('./lib/activity_intel_client');
 const { subscriptions } = serverRequire('./lib/activity_intel_config');
 
@@ -30,7 +31,8 @@ function localFeeds(profile) {
 }
 
 async function importIntel(profile, input, connect = serverRequire('mysql2/promise').createConnection) {
-  if (profile.id === 'empty' || !Array.isArray(input?.batches) || !input.batches.length) throw Error('INVALID_IMPORT');
+  if (profile.id === 'empty' || !Number.isSafeInteger(profile.mysqlPid) || profile.mysqlPid <= 0 ||
+      !Array.isArray(input?.batches) || !input.batches.length) throw Error('INVALID_IMPORT');
   const feeds = localFeeds(profile).get(scope) || new Map();
   const batches = [];
   let accepted = 0, total = 0;
@@ -57,10 +59,14 @@ async function importIntel(profile, input, connect = serverRequire('mysql2/promi
   const { saveArticles } = serverRequire('./lib/activity_intel_worker');
   const file = indexFile(profile);
   let stage;
-  const db = await connect({ socketPath: socket, user: 'root', database: profile.database });
+  const db = await connect({ socketPath: path.join(profile.base, 'db.sock'), user: 'root', database: profile.database });
   try {
-    const [[vars]] = await db.query('SELECT @@datadir AS dir, @@skip_networking AS offline, DATABASE() AS db');
-    if (path.resolve(vars.dir) !== path.join(home, 'mysql') || Number(vars.offline) !== 1 || vars.db !== profile.database) {
+    const [[vars]] = await db.query('SELECT @@datadir AS dir, @@skip_networking AS offline, DATABASE() AS db, @@pid_file AS pid');
+    const pidFile = path.join(profile.base, 'mysql.pid');
+    // A restart can reuse the socket and the database while changing the MySQL process.
+    if (path.resolve(vars.dir) !== path.join(profile.base, 'mysql') || Number(vars.offline) !== 1 ||
+        vars.db !== profile.database || vars.pid !== pidFile ||
+        fs.readFileSync(pidFile, 'utf8').trim() !== String(profile.mysqlPid)) {
       throw Error('UNEXPECTED_MYSQL');
     }
     fs.mkdirSync(profile.overlay, { recursive: true, mode: 0o700 });
@@ -83,17 +89,29 @@ async function importIntel(profile, input, connect = serverRequire('mysql2/promi
   return { accepted, skipped: total - accepted };
 }
 
+async function runImport(args, { base, connect } = {}) {
+  const { values, positionals } = parseArgs({
+    args, allowPositionals: true, options: { snapshot: { type: 'string', multiple: true } },
+  });
+  if (positionals.length !== 1 || values.snapshot?.length > 1) throw Error('INVALID_ARGUMENTS');
+  const profile = await runningSnapshot(values.snapshot?.[0], base);
+  const result = await importIntel(profile, JSON.parse(fs.readFileSync(positionals[0], 'utf8')), connect);
+  return { id: profile.id, ...result };
+}
+
 async function main() {
   init();
-  if (process.argv.length !== 3) throw Error('INVALID_ARGUMENTS');
-  const profile = selected();
-  const { accepted, skipped } = await importIntel(profile, JSON.parse(fs.readFileSync(process.argv[2], 'utf8')));
-  console.log('开发副本', profile.id, '通过', accepted, '条，跳过', skipped, '条。');
+  const { id, accepted, skipped } = await runImport(process.argv.slice(2));
+  console.log('开发副本', id, '通过', accepted, '条，跳过', skipped, '条。');
 }
 
 // Parser and database errors can contain fragments of the original input.
-if (require.main === module) main().catch(() => {
-  console.error('离线导入失败，请检查本地 JSON、公众号订阅和当前开发副本的 MySQL。');
+if (require.main === module) main().catch(error => {
+  const messages = new Map([
+    ['DEV_SNAPSHOT_UNAVAILABLE', '无法识别运行中的开发副本，请先启动本地开发服务。'],
+    ['DEV_SNAPSHOT_MISMATCH', '指定的快照与运行中的开发副本不一致。'],
+  ]);
+  console.error(messages.get(error.message) || '离线导入失败，请检查本地 JSON、公众号订阅和当前开发副本的 MySQL。');
   process.exitCode = 1;
 });
-module.exports = { importIntel, localFeeds };
+module.exports = { importIntel, localFeeds, runImport };

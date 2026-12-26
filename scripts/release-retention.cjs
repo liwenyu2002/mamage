@@ -4,9 +4,11 @@ const fs = require('node:fs');
 const path = require('node:path');
 const os = require('node:os');
 const assert = require('node:assert/strict');
+const { createHash } = require('node:crypto');
 const { execFileSync } = require('node:child_process');
 
 const components = ['api', 'web'];
+const sha256 = /^sha256:[a-f0-9]{64}$/;
 const dump = r => path.join(r.archive, 'database-before.sql.gz');
 const tag = (r, c) => 'mamage-' + c + ':release-' + r.sha.slice(0,12);
 const stat = file => fs.lstatSync(file, {throwIfNoEntry:false});
@@ -23,14 +25,77 @@ function valid(r, archive) {
     && /^[a-f0-9]{40}$/.test(r.sha) && path.basename(archive).startsWith(r.sha + '-')
     && Number.isFinite(Date.parse(r.at)) && components.every(c => {
       const image = r.images?.[c];
-      return image && image.repository + ':' + image.tag === tag(r,c) && /^sha256:[a-f0-9]{64}$/.test(image.digest);
+      return image && image.repository + ':' + image.tag === tag(r,c) && sha256.test(image.digest);
     });
 }
-function plan(root) {
+const hasConfigIds = r => components.every(c => sha256.test(r.images[c].dockerConfigId));
+
+function containerdTargets(listing) {
+  return new Map(listing.trim().split('\n').slice(1).map(line => {
+    const [ref, mediaType, digest] = line.trim().split(/\s+/);
+    return [ref, { mediaType, digest }];
+  }));
+}
+
+function dockerConfig(run, ref) {
+  const { Id, Os, Architecture, Variant, Config } = JSON.parse(run('docker','image','inspect','--format','{{json .}}',ref));
+  assert.match(Id, sha256, 'Invalid Docker config ID: ' + ref);
+  return { id:Id, os:Os, architecture:Architecture, variant:Variant,
+    revision:Config?.Labels?.['org.opencontainers.image.revision'] };
+}
+
+function containerdContentDigests(run) {
+  return new Set(run('k3s','ctr','content','ls','--quiet').trim().split(/\s+/));
+}
+
+function verifyContainerdConfig(run, target, config, contentDigests = () => containerdContentDigests(run)) {
+  const readContent = ({digest}) => {
+    assert.match(digest, sha256, 'Invalid containerd target digest');
+    const content = run('k3s','ctr','content','get',digest);
+    assert.equal('sha256:' + createHash('sha256').update(content).digest('hex'), digest, 'Containerd content digest mismatch');
+    return JSON.parse(content);
+  };
+  const manifestTypes = ['application/vnd.oci.image.manifest.v1+json', 'application/vnd.docker.distribution.manifest.v2+json'];
+  const indexTypes = ['application/vnd.oci.image.index.v1+json', 'application/vnd.docker.distribution.manifest.list.v2+json'];
+  let descriptor = target;
+  assert.ok(descriptor, 'Missing containerd image target');
+  if (indexTypes.includes(descriptor.mediaType)) {
+    assert.ok(config.os && config.architecture, 'Missing Docker image platform');
+    const defaultVariant = {amd64:'v1', arm64:'v8'}[config.architecture];
+    const matches = readContent(descriptor).manifests.filter(({platform}) =>
+      platform?.os === config.os && platform.architecture === config.architecture
+      && (platform.variant || defaultVariant) === (config.variant || defaultVariant));
+    assert.equal(matches.length, 1, 'Expected one containerd manifest for the Docker image platform');
+    [descriptor] = matches;
+  }
+  assert.ok(manifestTypes.includes(descriptor.mediaType), 'Unsupported containerd image manifest type');
+  const manifest = readContent(descriptor);
+  assert.equal(manifest.config?.digest, config.id, 'Containerd manifest does not reference the Docker config ID');
+  assert.ok(Array.isArray(manifest.layers), 'Invalid containerd manifest layers');
+  // Only read the manifest bytes. Query containerd metadata for the referenced blobs.
+  const stored = contentDigests();
+  for (const {digest} of [manifest.config, ...manifest.layers]) {
+    assert.match(digest, sha256, 'Invalid containerd blob digest');
+    assert.ok(stored.has(digest), 'Missing containerd blob: ' + digest);
+  }
+}
+
+function hasRetiredSnapshot(r) {
+  const file = path.join(r.archive,'snapshot-retired.json');
+  if (stat(dump(r)) || !safe(file)) return false;
+  let marker;
+  try { marker = read(file); }
+  catch { return false; }
+  return marker?.sha === r.sha && [marker.at, marker.backup]
+    .every(value => typeof value === 'string' && Number.isFinite(Date.parse(value)));
+}
+
+function plan(root, resolveLegacy) {
   const dir = path.join(root, 'releases');
   assert.equal(fs.realpathSync(dir), dir);
   const current = read(path.join(root, 'current-kubernetes-release.json'));
   const records = [], blocked = new Set();
+  const legacyConfigIds = {};
   for (const item of fs.readdirSync(dir,{withFileTypes:true})) {
     if (!item.isDirectory() || !/^[a-f0-9]{40}-\d{13}$/.test(item.name)) continue;
     const archive = path.join(dir, item.name);
@@ -40,8 +105,22 @@ function plan(root) {
       continue;
     }
     const r = read(file);
-    if (valid(r,archive)) records.push(r);
-    else blocked.add(item.name.slice(0,12));
+    if (valid(r,archive)) {
+      records.push(r);
+      if (hasConfigIds(r)) continue;
+      // Original receipts only stored containerd digests. Never replace a malformed
+      // or partially populated ID, or edit historical receipts to make them eligible.
+      if (resolveLegacy && components.every(c => !Object.hasOwn(r.images[c], 'dockerConfigId'))) {
+        const ids = resolveLegacy(r);
+        const verified = components.filter(c => sha256.test(ids?.[c])).length;
+        // A partial proof can only resume tag cleanup after the snapshot was retired.
+        if (verified === components.length || (verified > 0 && hasRetiredSnapshot(r))) {
+          legacyConfigIds[archive] = ids;
+          continue;
+        }
+      }
+    }
+    blocked.add(item.name.slice(0,12));
   }
   records.sort((a,b)=>Date.parse(b.at)-Date.parse(a.at));
   assert.deepEqual(records[0],current,'Latest successful receipt must match the current release');
@@ -49,19 +128,21 @@ function plan(root) {
   assert.ok(previous,'Two distinct verified releases required');
   const keep = [current,previous];
   for (const r of keep) {
+    assert.ok(hasConfigIds(r) || components.every(c => sha256.test(legacyConfigIds[r.archive]?.[c])),
+      'Protected release receipt lacks verified Docker config IDs');
     assert.ok(safe(dump(r)), 'Missing protected database snapshot');
     blocked.add(r.sha.slice(0,12));
   }
   const eligible = records.filter(r=>!blocked.has(r.sha.slice(0,12)) && Date.parse(r.at)<Date.parse(previous.at));
   const expire = eligible.filter(r=>safe(dump(r)));
-  const retry = eligible.filter(r=>!stat(dump(r)) && safe(path.join(r.archive,'snapshot-retired.json')));
-  return {keep,expire,retry,bytes:expire.reduce((sum,r)=>sum+stat(dump(r)).size,0)};
+  const retry = eligible.filter(hasRetiredSnapshot);
+  return {keep,expire,retry,legacyConfigIds,bytes:expire.reduce((sum,r)=>sum+stat(dump(r)).size,0)};
 }
 
 function retireDumps(root, approved, backup) {
   const age = Date.now() - Date.parse(backup.createdAt);
   assert.ok(backup.checked && age >= 0 && age < 36 * 3600000, 'A recent verified offsite backup is required');
-  assert.deepEqual(plan(root),approved,'Release inventory changed, repeat the review');
+  assert.deepEqual(plan(root, r => approved.legacyConfigIds[r.archive]),approved,'Release inventory changed, repeat the review');
   for (const r of approved.expire) {
     assert.ok(!stat(path.join(r.archive,'snapshot-retired.json')));
     assert.ok(safe(dump(r)) && !stat(path.join(r.archive,'attention.json')) && !stat(path.join(r.archive,'.keep')));
@@ -72,16 +153,37 @@ function retireDumps(root, approved, backup) {
   }
 }
 
-function inspect(root, options) {
+function inspect(root, options, execute = execFileSync) {
   const {namespace, release} = options;
   assert.equal(namespace,'mamage');
   assert.equal(release,'school');
-  const inventory = plan(root);
-  const run = (...args) => execFileSync('sudo',['-n',...args],{encoding:'utf8',timeout:120000,maxBuffer:16*1024*1024}).trim();
+  const run = (...args) => execute('sudo',['-n',...args],{encoding:'utf8',timeout:120000,maxBuffer:16*1024*1024});
   const kube = (...args)=>JSON.parse(run('k3s','kubectl','-n',namespace,...args,'-o','json'));
   const deployments = kube('get','deployments').items;
   const pods = kube('get','pods').items;
   assert.ok(!pods.some(p=>p.metadata.name.includes('-release-')), 'Unresolved transition guard');
+  const images = new Map(run('docker','image','ls','--no-trunc','--format','{{.Repository}}:{{.Tag}} {{.ID}}')
+    .trim().split('\n').map(line=>line.split(' ')));
+  const targets = containerdTargets(run('k3s','ctr','images','list'));
+  const targetFor = ({repository,digest}) => targets.get('docker.io/library/'+repository+'@'+digest);
+  let stored;
+  const contentDigests = () => (stored ??= containerdContentDigests(run));
+  // Recheck each remaining tag against the immutable manifest and full revision.
+  // An absent tag is distinct from a present tag with unverified identity.
+  const inventory = plan(root, r => {
+    const ids = {};
+    for (const c of components) {
+      const ref = tag(r,c), image = r.images[c], target = targetFor(image);
+      if (!images.has(ref)) continue;
+      if (target?.digest !== image.digest) return null;
+      const config = dockerConfig(run, ref);
+      if (config.revision !== r.sha || config.id !== images.get(ref)) return null;
+      verifyContainerdConfig(run, target, config, contentDigests);
+      ids[c] = config.id;
+    }
+    return ids;
+  });
+  const configId = (r,c) => r.images[c].dockerConfigId ?? inventory.legacyConfigIds[r.archive][c];
   const current = inventory.keep[0];
   const inUse = new Set();
   for (const c of components) {
@@ -91,20 +193,36 @@ function inspect(root, options) {
       d.spec.template.spec.containers.some(container=>container.image===image),'Deployment not current: '+c);
   }
   for (const pod of pods) {
-    for (const container of [...(pod.spec.initContainers || []), ...pod.spec.containers]) {
-      inUse.add(container.image.split('@').at(-1));
-      inUse.add(container.image.split('/').at(-1));
+    const refs = [
+      ...[...(pod.spec.initContainers || []), ...pod.spec.containers, ...(pod.spec.ephemeralContainers || [])].map(c=>c.image),
+      ...[...(pod.status?.initContainerStatuses || []), ...(pod.status?.containerStatuses || []),
+        ...(pod.status?.ephemeralContainerStatuses || [])].map(c=>c.imageID).filter(Boolean)
+    ];
+    for (const ref of refs) {
+      inUse.add(ref.split('@').at(-1));
+      inUse.add(ref.split('/').at(-1));
     }
   }
-  const images = new Map(run('docker','image','ls','--no-trunc','--format','{{.Repository}}:{{.Tag}} {{.ID}}')
-    .split('\n').map(line=>line.split(' ')));
+  const verifyPair = (ref, id, target) => {
+    const config = dockerConfig(run, ref);
+    assert.equal(config.id, id, 'Docker config ID changed: '+ref);
+    verifyContainerdConfig(run, target, config, contentDigests);
+  };
   for (const r of inventory.keep) for (const c of components) {
-    assert.equal(images.get(tag(r,c)),r.images[c].digest, 'Missing rollback image: '+tag(r,c));
+    const ref = tag(r,c), image = r.images[c], target = targetFor(image);
+    const id = configId(r,c);
+    assert.equal(images.get(ref), id, 'Missing rollback image: '+ref);
+    assert.equal(target?.digest, image.digest, 'Missing containerd rollback image: '+ref);
+    if (!inventory.legacyConfigIds[r.archive]) verifyPair(ref, id, target);
   }
   const remove = [];
   for (const r of [...inventory.expire,...inventory.retry]) for (const c of components) {
-    const ref = tag(r,c), id = r.images[c].digest;
-    if (images.get(ref) === id && !inUse.has(id) && !inUse.has(ref)) remove.push({ref,id,sha:r.sha});
+    const ref = tag(r,c), image = r.images[c], {digest} = image, id = configId(r,c);
+    if (!id || images.get(ref) !== id || inUse.has(id) || inUse.has(digest) || inUse.has(ref)) continue;
+    const target = targetFor(image);
+    if (target?.digest !== digest) continue;
+    if (!inventory.legacyConfigIds[r.archive]) verifyPair(ref, id, target);
+    remove.push({ref,id,sha:r.sha});
   }
   return { inventory, remove };
 }
@@ -139,7 +257,8 @@ function maintain(options, apply = false) {
   const { inventory, remove } = inspect(root, options);
   const cache = overBudget(execFileSync('sudo',['-n','docker','builder','du','--verbose'],{encoding:'utf8',maxBuffer:16*1024*1024,timeout:90000}));
   const report = { cache, keep:inventory.keep.map(r=>r.sha.slice(0,12)), snapshots:inventory.expire.length,
-    bytes:inventory.bytes, tags:remove.length, candidates:inventory.expire.map(r=>path.basename(r.archive)) };
+    bytes:inventory.bytes, tags:remove.length, legacyConfigIds:inventory.legacyConfigIds,
+    candidates:inventory.expire.map(r=>path.basename(r.archive)) };
   if (!apply) return report;
   for (const id of cache) {
     execFileSync('sudo',['-n','docker','builder','prune','--force','--filter','id='+id],{timeout:120000});
@@ -181,4 +300,4 @@ if (require.main === module) {
     } else console.log(JSON.stringify(maintain(options,apply)));
   } finally {fs.closeSync(fd);fs.unlinkSync(lock);}
 }
-module.exports = {plan,retireDumps,maintain,overBudget};
+module.exports = {plan,retireDumps,maintain,overBudget,inspect,containerdTargets,dockerConfig,verifyContainerdConfig};

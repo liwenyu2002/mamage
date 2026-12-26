@@ -1,10 +1,11 @@
 import React from 'react';
+import { createPortal } from 'react-dom';
 import { Check, Copy, ExternalLink, Link2, Plus, Search, Undo2 } from 'lucide-react';
-import { Button, DateTimePicker, GlassSelect, Input, TextArea } from './ui';
+import { Button, DateTimePicker, Input, TextArea } from './ui';
+import GlassSelect from './ui/GlassSelect';
 import { GlassTabs } from './components/liquid-glass/glass-tabs';
 import AlbumFormModal from './AlbumFormModal';
 import ArticleAlbumSuggestions, { useArticleAlbums } from './ArticleAlbumSuggestions';
-import { publicArticleUrl } from './utils/activityIntelImport';
 import ActivityIntelImport from './ActivityIntelImport';
 import { activityRequest } from './activityAssetsApi.js';
 import { copyText } from './utils/clipboard';
@@ -125,13 +126,14 @@ function ExistingEvents({ associated, busy, onSelect, initialQuery }) {
   </>;
 }
 
-function AddEvent({ album, albumTitle, albumDate, initialQuery, busy, onSubmit, onCancel }) {
+function AddEvent({ album, albumTitle, albumDate, initialQuery, busy, mode, onModeChange, formActions, onSubmit, onCancel }) {
   const suggestion = album.events.length ? null : album.suggestedEvent;
-  const [mode, setMode] = React.useState('existing');
   const [name, setName] = React.useState(suggestion?.name?.trim() || albumTitle);
   const [date, setDate] = React.useState(suggestion?.date || albumDate);
   const [sectionId, setSectionId] = React.useState(null);
   const nameId = React.useId();
+  const formId = React.useId();
+  const canSubmit = !busy && name.trim() && name.length <= 200;
   const monitor = Array.isArray(album.monitorHints) ? album.monitorHints : [];
   const intel = Array.isArray(album.intelHints) ? album.intelHints : [];
   const hints = album.canEdit && !album.events.length ? uniqueReports([...monitor, ...intel]) : [];
@@ -148,7 +150,7 @@ function AddEvent({ album, albumTitle, albumDate, initialQuery, busy, onSubmit, 
         previewSource={monitor.includes(item) ? '公众号观察库' : '情报引擎'} />)}
     </details>}
     <GlassTabs className="activity-tabs" aria-label="添加场次方式" value={mode}
-      onValueChange={next => { if (!busy) setMode(next); }}
+      onValueChange={next => { if (!busy) onModeChange(next); }}
       options={[{ value: 'existing', label: '关联已有场次' }, { value: 'new', label: '新建场次' }]} />
     {album.sections.length ? <GlassSelect label="本册范围" value={sectionId ?? 0}
       disabled={busy} onChange={id => setSectionId(id || null)}
@@ -156,9 +158,9 @@ function AddEvent({ album, albumTitle, albumDate, initialQuery, busy, onSubmit, 
       : <p className="activity-muted">本册未设置环节，将关联整册。</p>}
     {mode === 'existing' ? <ExistingEvents initialQuery={initialQuery} associated={album.events}
       busy={busy} onSelect={eventId => onSubmit({ eventId, sectionId })} />
-      : <form className="activity-flow" onSubmit={event => {
+      : <form id={formId} className="activity-flow" onSubmit={event => {
         event.preventDefault();
-        if (name.trim() && name.length <= 200) onSubmit({ name: name.trim(), date: date || null, sectionId });
+        if (canSubmit) onSubmit({ name: name.trim(), date: date || null, sectionId });
       }}>
         <div className="album-field">
           <label className="album-field-label" htmlFor={nameId}>活动名称</label>
@@ -167,14 +169,14 @@ function AddEvent({ album, albumTitle, albumDate, initialQuery, busy, onSubmit, 
           {name.length > 200 && <span role="alert">活动名称最多 200 字，请缩短后再提交。</span>}
         </div>
         <OptionalDate label="活动日期" value={date} onChange={setDate} disabled={busy} />
-        <div className="activity-actions">
-          <Button type="primary" htmlType="submit" disabled={busy || !name.trim() || name.length > 200}>新建并关联</Button>
-        </div>
       </form>}
+    {mode === 'new' && formActions && createPortal(
+      <Button type="primary" htmlType="submit" form={formId} disabled={!canSubmit}>新建并关联</Button>,
+      formActions)}
   </>;
 }
 
-function ManualReport({ busy, onSubmit, onCancel }) {
+function ManualReport({ busy, formActions, onSubmit, onCancel }) {
   const [draft, setDraft] = React.useState(emptyReport);
   const [replacement, setReplacement] = React.useState(null);
   const fieldId = React.useId();
@@ -187,11 +189,12 @@ function ManualReport({ busy, onSubmit, onCancel }) {
     else setDraft(next);
   }
   const { title, url, channel, summary, publishedAt } = draft;
-  const publicUrl = publicArticleUrl(url.trim());
-  const invalid = title.length > 255 ? '报道标题最多 255 字' : url.length > 2048 ? '报道链接最多 2048 字符'
-    : summary.length > 1000 ? '报道要点最多 1000 字' : url.trim() && !publicUrl ? '请输入完整的 http 或 https 网址，请使用公开原文链接' : '';
+  const trimmedUrl = url.trim();
+  const invalid = title.length > 255 ? '报道标题最多 255 字'
+    : summary.length > 1000 ? '报道要点最多 1000 字'
+      : trimmedUrl && !reportLink(trimmedUrl) ? '请输入完整的 http 或 https 网址，请使用公开原文链接' : '';
   const disabled = busy || !!replacement;
-  const canSubmit = !disabled && !invalid && title.trim() && url.trim();
+  const canSubmit = !disabled && !invalid && title.trim() && trimmedUrl;
   return <>
     <div className="activity-row">
       <strong>补充报道</strong>
@@ -205,9 +208,9 @@ function ManualReport({ busy, onSubmit, onCancel }) {
         <Button type="primary" onClick={() => { setDraft(replacement); setReplacement(null); }}>替换内容</Button>
       </div>
     </div>}
-    <form className="activity-flow" onSubmit={event => {
+    <form id={fieldId} className="activity-flow" onSubmit={event => {
       event.preventDefault();
-      if (canSubmit) onSubmit({ title: title.trim(), url: publicUrl, channel,
+      if (canSubmit) onSubmit({ title: title.trim(), url: trimmedUrl, channel,
         ...(publishedAt && { publishedAt }), ...(summary.trim() && { summary: summary.trim() }) });
     }}>
       <div className="album-field">
@@ -217,7 +220,7 @@ function ManualReport({ busy, onSubmit, onCancel }) {
       <div className="album-field">
         <label className="album-field-label" htmlFor={fieldId + '-url'}>原文链接</label>
         <Input id={fieldId + '-url'} required type="url" inputMode="url" placeholder="https://"
-          maxLength={2048} value={url} onChange={update('url')} disabled={disabled} />
+          value={url} onChange={update('url')} disabled={disabled} />
       </div>
       <div className="activity-fields">
         <GlassSelect label="发布渠道" value={channel} options={channels.map(value => ({ value, label: value }))}
@@ -229,11 +232,11 @@ function ManualReport({ busy, onSubmit, onCancel }) {
         <TextArea id={fieldId + '-summary'} maxLength={1000} value={summary} onChange={update('summary')} disabled={disabled} />
       </div>
       {invalid && <span role="alert">{invalid}</span>}
-      <div className="activity-row">
-        <p className="activity-muted">核对确认后才会用于写稿。</p>
-        <Button type="primary" htmlType="submit" disabled={!canSubmit}>提交待核对</Button>
-      </div>
+      <p className="activity-muted">核对确认后才会用于写稿。</p>
     </form>
+    {formActions && createPortal(
+      <Button type="primary" htmlType="submit" form={fieldId} disabled={!canSubmit}>提交待核对</Button>,
+      formActions)}
   </>;
 }
 
@@ -301,6 +304,8 @@ export default function ActivityAssetsPanel({ projectId, albumTitle, albumDate, 
   const [readError, setReadError] = React.useState('');
   const [revision, setRevision] = React.useState(0);
   const [screen, setScreen] = React.useState('reports');
+  const [addMode, setAddMode] = React.useState('existing');
+  const [formActions, setFormActions] = React.useState(null);
   const [tab, setTab] = React.useState(null);
   const [notice, setNotice] = React.useState(null);
   const [busy, setBusy] = React.useState(false);
@@ -316,6 +321,7 @@ export default function ActivityAssetsPanel({ projectId, albumTitle, albumDate, 
   const canEdit = mayReview && detail?.canEdit;
   const canCopy = detail?.assets.some(item => item.state === 'linked');
   const reviewing = !adding && screen === 'reports' && !!current;
+  const hasFormAction = adding ? addMode === 'new' : screen === 'manual' && canEdit && !readError;
 
   React.useLayoutEffect(() => {
     const body = content.current?.parentElement;
@@ -374,6 +380,7 @@ export default function ActivityAssetsPanel({ projectId, albumTitle, albumDate, 
     }
     setSelectedId(nextId);
     setScreen(next);
+    setAddMode('existing');
     setNotice(null);
     setMaterial('');
     setRelinkName('');
@@ -404,6 +411,7 @@ export default function ActivityAssetsPanel({ projectId, albumTitle, albumDate, 
       } else setSelectedId(eventId);
       setTab(nextTab);
       setScreen(screen === 'remove' ? 'add' : 'reports');
+      setAddMode('existing');
       setNotice({ message });
       refresh();
       content.current?.focus({ preventScroll: true });
@@ -470,7 +478,7 @@ export default function ActivityAssetsPanel({ projectId, albumTitle, albumDate, 
           '已解除关联，原资料和核对结果已保留')}>确认解除</Button>
       </div>
     </>;
-    if (screen === 'manual' && canEdit) return <ManualReport busy={busy} onCancel={() => navigate('reports')}
+    if (screen === 'manual' && canEdit) return <ManualReport busy={busy} formActions={formActions} onCancel={() => navigate('reports')}
       onSubmit={body => save(signal => activityRequest(`/events/${eventId}/assets`, { method: 'POST', body, signal }),
         '报道已加入待核对', 'pending')} />;
     if (screen === 'copy') return <>
@@ -486,6 +494,7 @@ export default function ActivityAssetsPanel({ projectId, albumTitle, albumDate, 
   function renderBody() {
     if (!album) return readError ? <Retry message={readError} onRetry={refresh} /> : <p role="status">正在加载相册场次…</p>;
     if (adding) return <AddEvent album={album} albumTitle={albumTitle} albumDate={albumDate}
+      mode={addMode} onModeChange={setAddMode} formActions={formActions}
       busy={busy} initialQuery={relinkName} onCancel={() => navigate('reports')}
       onSubmit={body => save(signal => activityRequest(`/albums/${projectId}/events`, { method: 'POST', body, signal }),
         body.eventId ? '已关联场次' : '已新建并关联场次')} />;
@@ -522,6 +531,7 @@ export default function ActivityAssetsPanel({ projectId, albumTitle, albumDate, 
 
   const footer = <>
     {notice && <span className="activity-notice" role={notice.error ? 'alert' : 'status'}>{notice.message}</span>}
+    {hasFormAction && <span ref={setFormActions} />}
     {reviewing && detail && <>
       {canEdit && <Button icon={<Link2 />} disabled={busy} onClick={() => navigate('manual')}>补充报道</Button>}
       <Button type="primary" icon={<Copy />} disabled={busy || !canCopy} onClick={copyMaterial}
@@ -533,7 +543,7 @@ export default function ActivityAssetsPanel({ projectId, albumTitle, albumDate, 
     onCancel={onClose} closable={!busy} maskClosable={reviewing}
     headerActions={reviewing && album.canEdit && <Button size="small" icon={<Plus />} disabled={busy}
       onClick={() => navigate('add')}>添加场次</Button>}
-    footer={notice || (reviewing && detail) ? footer : null}>
+    footer={notice || hasFormAction || (reviewing && detail) ? footer : null}>
     <div className="activity-flow" ref={content} tabIndex={-1} aria-busy={busy}>
       {renderBody()}
     </div>

@@ -1,7 +1,8 @@
 import { shareStatusLabel } from './utils/sharingStatus';
 import React from 'react';
 import { Copy, Link2, X } from 'lucide-react';
-import { Button, GlassSelect, Input, Modal, MotionModal, SegmentedControl, Toast } from './ui';
+import { Button, Input, Modal, MotionModal, SegmentedControl, Toast } from './ui';
+import GlassSelect from './ui/GlassSelect';
 import { IconChevronRight, IconShare } from './ui/icons';
 import {
   listWorkspaceAlbums,

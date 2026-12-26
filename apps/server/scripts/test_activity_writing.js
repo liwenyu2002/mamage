@@ -1,6 +1,6 @@
 const assert = require('node:assert/strict');
 const { test } = require('node:test');
-const { sandbox, addPhotoFields } = require('./test_activity_assets_mysql');
+const { sandbox, addPhotoFields, activityDbTest } = require('./test_activity_assets_mysql');
 const { forPhotos, material } = require('../lib/activity_writing');
 const { loadActivityEvidence, selectedSources } = require('../lib/news_activity_evidence');
 const activities = require('../lib/activity_assets');
@@ -46,6 +46,33 @@ test('photo matches require a live binding, full album access and linked materia
   assert.deepEqual(events.map(e => e.id), [1, 2]);
 });
 
+test('automatic selection requires one authorized event covering every selected photo', async () => {
+  const bindings = [
+    { eventId: 1, id: 1, bindingCount: 1, sectionId: null },
+    { eventId: 2, id: 1, bindingCount: 1, sectionId: 11, sectionName: '专场' },
+    { eventId: 3, id: 1, bindingCount: 2, sectionId: null }, // Other album is inaccessible.
+    { eventId: 4, id: 1, bindingCount: 1, sectionId: null }, // No confirmed reports.
+    { eventId: 5, id: 2, bindingCount: 1, sectionId: null },
+  ];
+  const photos = new Map([
+    [34, { projectId: 1, sectionId: 11 }],
+    [35, { projectId: 1, sectionId: 12 }],
+    [36, { projectId: 2, sectionId: null }],
+  ]);
+  const db = { async query(sql, params) {
+    if (sql.includes('FROM photos')) return [params[0].map(photoId => photos.get(photoId)).filter(Boolean)];
+    if (sql.includes('AS eventId')) return [bindings.filter(binding => params.at(-1).includes(binding.id))];
+    if (sql.includes('COUNT(*) AS n')) return [params.at(-1).filter(id => id !== 4).map(event_id => ({ event_id, n: 1 }))];
+    assert.fail(sql);
+  } };
+  const match = photoIds => forPhotos(db, ctx, photoIds, { requireAll: true });
+  assert.deepEqual((await match('34,35')).events.map(event => event.id), [1]);
+  assert.deepEqual(await match('34'), { events: [], ambiguous: true });
+  assert.deepEqual(await match('35,36'), { events: [], ambiguous: true });
+  assert.deepEqual(await match('34,37'), { events: [] });
+  assert.deepEqual((await forPhotos(db, ctx, '34,35')).events.map(event => event.id), [1, 2]);
+});
+
 test('writing uses the full approved archive and preserves the original notes', async () => {
   const original = '报道正文'.repeat(6000) + '末段';
   const article = { id: 8, state: 'linked', title: '旧标题', channel: '公众号', url: 'https://example.org/a',
@@ -67,9 +94,7 @@ test('writing uses the full approved archive and preserves the original notes', 
   await assert.rejects(material(db, ctx, 1, { assetId: '9' }), { status: 404 });
 });
 
-test('photo scope, confirmed sources and pinned revisions in isolated MySQL', {
-  skip: !process.env.MAMAGE_ACTIVITY_TEST_SOCKET && 'Requires isolated local test socket',
-}, () => sandbox(async db => {
+test('photo scope, confirmed sources and pinned revisions in isolated MySQL', activityDbTest, () => sandbox(async db => {
   await addPhotoFields(db);
   await db.query(`ALTER TABLE photos ADD COLUMN photographer_id INT DEFAULT 7;
     INSERT INTO photos(id,project_id,timeline_section_id,photographer_id) VALUES
@@ -129,9 +154,11 @@ test('photo scope, confirmed sources and pinned revisions in isolated MySQL', {
     assert.deepEqual((await evidence({ sourceMaterial: url, activitySources: [ref] })).reports, []);
   }
   await db.query("UPDATE activity_assets SET summary='整册现场记录' WHERE event_id=2");
-  const inferred = await evidence({}, [35]);
-  assert.equal(inferred.mode, 'photos');
-  assert.deepEqual(inferred.reports.map(r => [r.text, r.summaryOnly]), [['整册现场记录', true]]);
+  for (const photos of [[35], [34, 35]]) {
+    const inferred = await evidence({}, photos);
+    assert.equal(inferred.mode, 'photos');
+    assert.deepEqual(inferred.reports.map(r => [r.eventId, r.text, r.summaryOnly]), [[2, '整册现场记录', true]]);
+  }
   await db.query('DELETE FROM project_timeline_sections WHERE id=11');
   assert.deepEqual(await ids('34'), [2]);
 

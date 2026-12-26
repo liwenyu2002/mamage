@@ -1,0 +1,86 @@
+import React from 'react';
+
+export function useGalleryImageRatios(images) {
+  const [loadedRatios, setLoadedRatios] = React.useState({});
+  const imagesRef = React.useRef(images);
+  const pending = React.useRef(new Map());
+  const frame = React.useRef(null);
+
+  React.useLayoutEffect(() => {
+    imagesRef.current = images;
+  }, [images]);
+
+  React.useLayoutEffect(() => {
+    return () => {
+      if (frame.current !== null) cancelAnimationFrame(frame.current);
+      frame.current = null;
+      pending.current.clear();
+    };
+  }, []);
+
+  const handleGalleryImageLoad = React.useCallback((index, src, event) => {
+    const { naturalWidth, naturalHeight } = event.target;
+    const ratio = naturalWidth && naturalHeight ? naturalWidth / naturalHeight : 0;
+    const key = `${index}|${src}`;
+    pending.current.set(key, { index, src, ratio });
+    // Image load events can arrive in separate tasks before the same paint.
+    if (frame.current !== null) return;
+    frame.current = requestAnimationFrame(() => {
+      frame.current = null;
+      const batch = pending.current;
+      pending.current = new Map();
+      const currentImages = imagesRef.current;
+      setLoadedRatios(previous => {
+        let next = previous;
+        for (const [loadedKey, { index: loadedIndex, src: loadedSrc, ratio: loadedRatio }] of batch) {
+          if (currentImages[loadedIndex] !== loadedSrc || previous[loadedKey] === loadedRatio) continue;
+          if (next === previous) next = { ...previous };
+          next[loadedKey] = loadedRatio;
+        }
+        return next;
+      });
+    });
+  }, []);
+
+  React.useEffect(() => {
+    setLoadedRatios(previous => {
+      const next = {};
+      images.forEach((src, index) => {
+        const key = `${index}|${src}`;
+        if (Object.hasOwn(previous, key)) next[key] = previous[key];
+      });
+      return Object.keys(next).length === Object.keys(previous).length ? previous : next;
+    });
+  }, [images]);
+
+  return [loadedRatios, handleGalleryImageLoad];
+}
+
+export function useGalleryPreviewWarmup(previousSrc, nextSrc) {
+  const images = React.useRef(new Map());
+
+  React.useEffect(() => {
+    const warm = images.current;
+    const neighbors = new Set([previousSrc, nextSrc]);
+    for (const [src, image] of warm) {
+      if (neighbors.has(src)) continue;
+      image.removeAttribute('src');
+      warm.delete(src);
+    }
+    for (const src of neighbors) {
+      if (!src || warm.has(src)) continue;
+      const image = new Image();
+      image.fetchPriority = 'low';
+      image.src = src;
+      warm.set(src, image);
+    }
+  }, [previousSrc, nextSrc]);
+
+  React.useEffect(() => {
+    const warm = images.current;
+    return () => {
+      for (const image of warm.values()) image.removeAttribute('src');
+      warm.clear();
+    };
+  }, []);
+}

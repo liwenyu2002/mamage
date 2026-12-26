@@ -71,21 +71,79 @@ function harness({ failAllCompletions = false, failThumbnail = false } = {}) {
   await batch.context.uploadPhotoFiles([file], { projectId: 1 });
   assert.equal(batch.calls.filter(call => call.route.endsWith('/init')).length, 2, 'a new batch can try direct upload again');
 
-  let deadline;
+  const timers = new Map();
+  let xhr, nextTimer = 0;
   const proxy = {
-    Promise, emitUploadProgress() {},
-    setTimeout: callback => { deadline = callback; return 1; }, clearTimeout() {},
+    Promise, UPLOAD_IDLE_TIMEOUT_MS: 120000, UPLOAD_CONFIRMATION_TIMEOUT_MS: 120000, emitUploadProgress() {},
+    setTimeout: (callback, ms) => { timers.set(++nextTimer, { callback, ms }); return nextTimer; },
+    clearTimeout: id => timers.delete(id),
     XMLHttpRequest: class {
       upload = {};
       open() {}
-      send() { this.upload.onload(); }
-      abort() { this.onabort?.(); }
+      send() { xhr = this; }
+      abort() { this.aborted = true; this.onabort?.(); }
     },
   };
   loadPhotoService(proxy, ['requestWithUploadProgress']);
-  const waiting = proxy.requestWithUploadProgress({url:'/api/upload/photo', confirmationTimeoutMs:120000});
-  assert.equal(typeof deadline, 'function', 'start the confirmation timeout after the request body is sent');
-  deadline();
-  await assert.rejects(waiting, /上传确认超时/);
-  console.log('PASS: upload receipt recovery, batch fallback and confirmation timeout');
+  const waiting = proxy.requestWithUploadProgress({ url: '/api/upload/photo', confirmationTimeoutMs: 120000 });
+  let [firstTimer] = timers.keys();
+  assert.ok(firstTimer, 'start a deadline before sending the first bytes');
+  xhr.upload.onprogress({ loaded: 3, total: 10, lengthComputable: true });
+  assert.equal(timers.has(firstTimer), false, 'advancing bytes refresh the deadline');
+  assert.equal(timers.size, 1);
+  [firstTimer] = timers.keys();
+  xhr.upload.onprogress({ loaded: 3, total: 10, lengthComputable: true });
+  assert.ok(timers.has(firstTimer), 'duplicate progress cannot keep a stalled request alive');
+  timers.get(firstTimer).callback();
+  await assert.rejects(waiting, /上传传输超时/);
+  assert.equal(xhr.aborted, true);
+  assert.equal(timers.size, 0);
+
+  const confirmation = proxy.requestWithUploadProgress({ url: '/api/upload/photo', confirmationTimeoutMs: 3456 });
+  xhr.upload.onload();
+  assert.equal(timers.size, 1);
+  const [confirmTimer] = timers.values();
+  assert.equal(confirmTimer.ms, 3456);
+  confirmTimer.callback();
+  await assert.rejects(confirmation, /上传确认超时/);
+  assert.equal(xhr.aborted, true);
+  assert.equal(timers.size, 0);
+
+  const success = proxy.requestWithUploadProgress({ url: '/api/upload/photo' });
+  xhr.upload.onload();
+  xhr.status = 200;
+  xhr.onload();
+  assert.equal((await success).status, 200);
+  assert.equal(timers.size, 0, 'successful requests release their timer');
+  const { requestDeadline } = await import('../src/services/requestDeadline.js');
+  const requestedTimeouts = [];
+  let lanRequests = 0;
+  const json = {
+    normalizeApiBase: base => base,
+    resolveUploadApiUrl: (path, base) => base + path,
+    request: async (_path, options) => { requestedTimeouts.push(options.timeoutMs); return { id: 91 }; },
+    getToken: () => null, sessionHeaders: (_token, headers) => headers,
+    requestDeadline: (signal, ms) => {
+      requestedTimeouts.push(ms);
+      return requestDeadline(signal, 5);
+    },
+    fetch: async (_url, { signal }) => {
+      lanRequests++;
+      if (lanRequests === 2) {
+        return { ok: true, headers: { get: () => 'application/json' }, text: async () => '{"id":92}' };
+      }
+      return {
+        text: () => new Promise((_resolve, reject) => {
+          signal.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')), { once: true });
+        }),
+      };
+    },
+    assertCurrentSession() {},
+    ...receiptHelpers,
+  };
+  loadPhotoService(json, ['UPLOAD_CONFIRMATION_TIMEOUT_MS', 'requestUploadJson', 'completeDirectUpload']);
+  await json.requestUploadJson('/api/upload/photo/direct/init');
+  assert.equal((await json.completeDirectUpload('/api/upload/photo/direct/complete', {}, 'https://lan.invalid')).id, 92);
+  assert.deepEqual(requestedTimeouts, [30000, 120000, 120000], 'both transports apply deadlines; a stalled LAN receipt retries the same completion');
+  console.log('PASS: upload receipt recovery, batch fallback and transport deadlines');
 })().catch(error => { console.error(error); process.exitCode = 1; });

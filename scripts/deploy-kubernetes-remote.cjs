@@ -4,7 +4,7 @@ const os = require('node:os');
 const assert = require('node:assert/strict');
 const cp = require('node:child_process');
 const { listMigrationFiles } = require('../apps/server/lib/migration_files');
-const { quote } = require('./deploy-kubernetes.cjs');
+const { containerdTargets, dockerConfig, verifyContainerdConfig } = require('./release-retention.cjs');
 
 function merge(base, override) {
   const result = structuredClone(base);
@@ -22,8 +22,164 @@ function assertReleaseMigrations(applied, directory) {
   if (missing.length) throw Error('Apply and separately verify candidate database migrations before releasing: ' + missing.join(', '));
 }
 
-async function main() {
-  const sha = process.argv[2], options = JSON.parse(process.argv[3]);
+function importReleaseImage(run, logRun, component, tag) {
+  const repository = 'mamage-' + component;
+  const config = dockerConfig(run, repository + ':' + tag);
+  // Stream to containerd rather than retaining a second multi-gigabyte image archive.
+  logRun(component + '-import', 'bash', ['-o', 'pipefail', '-ec', `sudo docker save ${repository}:${tag} | sudo k3s ctr images import -`], 600000);
+  const ref = `docker.io/library/${repository}:${tag}`;
+  const targets = containerdTargets(run('k3s', 'ctr', 'images', 'list'));
+  const target = targets.get(ref);
+  verifyContainerdConfig(run, target, config);
+  const { digest } = target;
+  const alias = `docker.io/library/${repository}@${digest}`;
+  if (targets.has(alias)) assert.deepEqual(targets.get(alias), target, 'Containerd digest alias has an unexpected target');
+  else run('k3s', 'ctr', 'images', 'tag', ref, alias);
+  return { repository, tag, digest, dockerConfigId: config.id, pullPolicy: 'Never' };
+}
+
+function releaseStageValues(stage, next, beforeValues, images) {
+  const chartImage = ({ repository, tag, digest, pullPolicy }) => ({ repository, tag, digest, pullPolicy });
+  return { ...next, images: { ...next.images, api: chartImage(images.api),
+    web: stage === 'web' ? chartImage(images.web) : beforeValues.images.web } };
+}
+
+function verifyWebHandoff(kube, guard, artifactFiles) {
+  const bundles = artifactFiles.split('\n').map(line =>
+    /^([a-f0-9]{64})  \.\/(bundle\.[A-Za-z0-9_.-]+\.(?:js|css)(?:\.LICENSE\.txt)?)$/.exec(line)).filter(Boolean);
+  assert.ok(bundles.some(([, , file]) => file.endsWith('.js')), 'Verified Web artifact has no hashed JavaScript bundles');
+  kube('exec', 'pod/' + guard, '-c', 'web', '--', 'sh', '-ec', `
+    set -o pipefail
+    origin=http://127.0.0.1:8080
+    while [ "$#" -gt 0 ]; do
+      expected=$1
+      file=$2
+      shift 2
+      stored=$(sha256sum "/var/cache/mamage-assets/$file" | cut -d ' ' -f1)
+      served=$(wget -T 10 -qO- "$origin/$file" | sha256sum | cut -d ' ' -f1)
+      if [ "$stored" != "$expected" ] || [ "$served" != "$expected" ]; then
+        echo "Hashed asset differs on the old Web guard: $file" >&2
+        exit 1
+      fi
+    done
+    wget -T 10 -qO /dev/null "$origin/api/health/ready"
+  `, '--', ...bundles.flatMap(([, digest, file]) => [digest, file]));
+}
+
+function endpointsReady(json, endpoints, exclusive) {
+  const services = [...new Set(endpoints.map(([name]) => name))];
+  const live = new Map(services.map(name => [name,
+    json('get', 'endpointslice', '-l', 'kubernetes.io/service-name=' + name).items.flatMap(s => s.endpoints || [])
+      .filter(e => e.conditions?.ready === true && !e.conditions.terminating)]));
+  const exclusiveService = exclusive[0]?.[0];
+  const exclusiveUids = new Set(exclusive.map(([,pod]) => pod.metadata.uid));
+  return endpoints.every(([name, pod]) => live.get(name).some(e =>
+    e.targetRef?.uid === pod.metadata.uid && e.addresses.includes(pod.status.podIP))) &&
+    (!exclusiveService || live.get(exclusiveService).every(e => exclusiveUids.has(e.targetRef?.uid)));
+}
+
+function assertNoTransitionGuards(json, release) {
+  const services = ['api', 'web'].map(component => release + '-mamage-' + component);
+  const isGuard = name => services.some(service => name?.startsWith(service + '-release-'));
+  const assertClear = names => {
+    const guards = [...new Set(names.filter(isGuard))];
+    assert.ok(!guards.length, 'Unresolved transition guards: ' + guards.join(', '));
+  };
+  // The instance label changes once a guard starts receiving traffic.
+  assertClear(json('get', 'pods').items.map(pod => pod.metadata.name));
+  const selector = 'kubernetes.io/service-name in (' + services.join(',') + ')';
+  assertClear(json('get', 'endpointslice', '-l', selector).items.flatMap(slice =>
+    (slice.endpoints || []).map(endpoint => endpoint.targetRef?.name)));
+}
+
+function buildReleaseApi(run, logRun, { apiBase, compatibility, sha, tag }) {
+  const image = 'mamage-api:' + tag;
+  const build = (log, dockerfile, target, args = []) => logRun(log, 'sudo', ['docker', 'build', ...args,
+    '--label', 'org.opencontainers.image.revision=' + sha, '-f', 'deploy/docker/Dockerfile.api' + dockerfile, '-t', target, '.']);
+  if (apiBase) {
+    build('api-build', '.refresh', image, ['--pull=false', '--build-arg', 'API_IMAGE=' + apiBase]);
+    return;
+  }
+  const base = image + '-base';
+  build('api-build', '', base);
+  if (compatibility) build('api-compatible-build', '.compat', image, ['--build-arg', 'API_IMAGE=' + base]);
+  else run('sudo', ['docker', 'tag', base, image]);
+}
+
+async function switchRelease({ release, sha, images, guards, kube, json, createPod, waitEndpoints, checkWebHandoff, webAssetsClaim, upgrade }) {
+  assertNoTransitionGuards(json, release);
+  const components = ['api', 'web'];
+  const name = component => release + '-mamage-' + component;
+  const image = component => images[component].repository + '@' + images[component].digest;
+  const ready = pod => !pod.metadata.deletionTimestamp && pod.status.conditions?.some(c => c.type === 'Ready' && c.status === 'True');
+  const managedPods = component => json('get', 'pods', '-l',
+    'app.kubernetes.io/instance=' + release + ',app.kubernetes.io/component=' + component).items
+    .filter(pod => pod.metadata.ownerReferences?.some(owner => owner.kind === 'ReplicaSet' && owner.controller) && ready(pod));
+  const guardNames = {};
+  for (const component of components) {
+    const deployment = json('get', 'deployment', name(component));
+    const spec = structuredClone(deployment.spec.template.spec);
+    spec.nodeName = managedPods(component).find(pod => pod.spec.nodeName)?.spec.nodeName;
+    assert.ok(spec.nodeName, 'No healthy baseline pod: ' + component);
+    delete spec.affinity;
+    const app = spec.containers.find(container => container.name === component);
+    assert.ok(app, 'Missing app container: ' + component);
+    if (component === 'web') {
+      const retain = spec.initContainers?.find(c => c.name === 'retain-hashed-assets');
+      const mount = app.volumeMounts?.find(m => m.mountPath === '/var/cache/mamage-assets' && m.readOnly && !m.subPath && !m.subPathExpr);
+      assert.ok(mount && retain?.volumeMounts?.some(m => m.name === mount.name && m.mountPath === '/assets' &&
+        !m.readOnly && !m.subPath && !m.subPathExpr), 'Web guard needs the shared hashed-assets volume');
+      assert.equal(spec.volumes?.find(v => v.name === mount.name)?.persistentVolumeClaim?.claimName,
+        webAssetsClaim, 'Web guard and release must use the same hashed-assets claim');
+      // Reuse the chart's append-only init. The old Nginx and its original init keep their images and configuration.
+      spec.initContainers.push({ ...retain, name: 'retain-candidate-assets', image: image('web'), imagePullPolicy: 'Never' });
+    } else {
+      for (const container of [app, ...(spec.initContainers || []).filter(c => c.image === app.image)]) {
+        container.image = image(component);
+        container.imagePullPolicy = 'Never';
+      }
+    }
+    const guard = name(component) + '-release-' + sha.slice(0, 8);
+    const labels = { ...deployment.spec.template.metadata.labels, 'app.kubernetes.io/instance': 'release-guard' };
+    delete labels['pod-template-hash'];
+    guardNames[component] = guard;
+    guards.push(guard);
+    createPod({ apiVersion: 'v1', kind: 'Pod', metadata: { name: guard, labels }, spec });
+  }
+  for (const guard of guards) kube('wait', '--for=condition=Ready', 'pod/' + guard, '--timeout=180s');
+  for (const guard of guards) kube('label', 'pod', guard, 'app.kubernetes.io/instance=' + release, '--overwrite');
+
+  const replacements = component => {
+    kube('rollout', 'status', 'deployment/' + name(component), '--timeout=300s');
+    const deployment = json('get', 'deployment', name(component));
+    assert.ok(deployment.spec.template.spec.containers.some(c => c.name === component && c.image === image(component)),
+      'Deployment does not target the candidate: ' + component);
+    const pods = managedPods(component).filter(p => p.spec.containers.some(c => c.name === component && c.image === image(component)));
+    assert.ok(pods.length, 'Replacement deployment is not ready: ' + component);
+    return pods.map(pod => [name(component), pod]);
+  };
+  const guardEndpoints = () => components.map(component => {
+    const pod = json('get', 'pod', guardNames[component]);
+    assert.ok(ready(pod), 'Transition guard is not ready: ' + component);
+    return [name(component), pod];
+  });
+  // The API chart render can also change the Web Deployment's Nginx checksum.
+  await waitEndpoints(guardEndpoints());
+  upgrade('api');
+  const candidateApi = replacements('api');
+  const liveGuards = guardEndpoints();
+  await waitEndpoints([...liveGuards, candidateApi[0]], [liveGuards[0], ...candidateApi]);
+  checkWebHandoff(guardNames.web);
+  upgrade('web');
+  await waitEndpoints(components.map(component => replacements(component)[0]));
+  for (const component of components) {
+    const guard = guardNames[component];
+    kube('delete', 'pod', guard, '--wait=true', '--timeout=120s');
+    guards.splice(guards.indexOf(guard), 1);
+  }
+}
+
+async function main(sha = process.argv[2], options = JSON.parse(process.argv[3])) {
   if (!/^[a-f0-9]{40}$/.test(sha) || ![options.namespace, options.release].every(s => /^[a-z][a-z0-9-]{0,45}$/.test(s))) throw Error('Invalid release');
   assert.ok(Number.isSafeInteger(options.runId) && options.runId > 0 && /^[a-f0-9]{64}$/.test(options.webSHA256),
     'A verified CI build is required');
@@ -52,15 +208,18 @@ async function main() {
     finally { fs.closeSync(fd); }
   };
   const guards = [];
-  const waitEndpoint = async (name, ip) => {
+  const waitEndpoints = async (endpoints, exclusive = []) => {
+    for (const [, pod] of endpoints) {
+      assert.ok(pod.metadata.uid && pod.status.podIP, 'Cannot identify endpoint for ' + pod.metadata.name);
+    }
     for (let attempt = 0; attempt < 90; attempt++) {
-      if (json('get', 'endpointslice', '-l', 'kubernetes.io/service-name=' + name).items.some(s =>
-        s.endpoints?.some(e => e.conditions?.ready !== false && e.addresses.includes(ip)))) return;
+      if (endpointsReady(json, endpoints, exclusive)) return;
       await new Promise(resolve => setTimeout(resolve, 500));
     }
-    throw Error('Ready endpoint missing');
+    throw Error('Ready endpoints missing for ' + endpoints.map(([,pod]) => pod.metadata.name).join(', '));
   };
   try {
+    assertNoTransitionGuards(json, options.release);
     const disk = fs.statfsSync(archive);
     if (Number(disk.bavail) * Number(disk.bsize) < 12 * 1024 ** 3) throw Error('Need 12 GiB available for a safe release');
     const beforeValues = JSON.parse(helm('get', 'values', options.release, '-n', options.namespace, '--all', '-o', 'json'));
@@ -86,15 +245,7 @@ async function main() {
     const apiBase = options.base ? localBase(options.base, 'api') : null;
     const webBase = options.webBase ? localBase(options.webBase, 'web') : null;
     console.log('Building API and checking the actual native runtime');
-    if (options.base) {
-      logRun('api-build', 'sudo', ['docker', 'build', '--pull=false', '--build-arg', 'API_IMAGE=' + apiBase,
-        '--label', 'org.opencontainers.image.revision=' + sha, '-f', 'deploy/docker/Dockerfile.api.refresh', '-t', 'mamage-api:' + tag, '.']);
-    } else {
-      logRun('api-build', 'sudo', ['docker', 'build', '-f', 'deploy/docker/Dockerfile.api', '-t', 'mamage-api:' + tag + '-base', '.']);
-      if (options.compatibility) logRun('api-compatible-build', 'sudo', ['docker', 'build', '--build-arg', 'API_IMAGE=mamage-api:' + tag + '-base',
-        '-f', 'deploy/docker/Dockerfile.api.compat', '-t', 'mamage-api:' + tag, '.']);
-      else run('sudo', ['docker', 'tag', 'mamage-api:' + tag + '-base', 'mamage-api:' + tag]);
-    }
+    buildReleaseApi(run, logRun, { apiBase, compatibility: options.compatibility, sha, tag });
     for (const script of ['verify_container_runtime.js', 'test_compatible_image_runtime.js']) {
       logRun('api-native-' + script, 'sudo', ['docker', 'run', '--rm', '--network=none', '--read-only', '--tmpfs', '/tmp', '--cap-drop', 'ALL',
         '-e', 'EXPECT_LEGACY_CPU=' + (options.compatibility ? '1' : '0'), 'mamage-api:' + tag, 'node', 'scripts/' + script]);
@@ -116,15 +267,7 @@ async function main() {
     const images = {};
     for (const component of ['api', 'web']) {
       console.log('Importing verified ' + component + ' image');
-      // Stream to containerd rather than retaining a second multi-gigabyte image archive.
-      logRun(component + '-import', 'bash', ['-o', 'pipefail', '-ec', `sudo docker save mamage-${component}:${tag} | sudo k3s ctr images import -`], 600000);
-      const ref = `docker.io/library/mamage-${component}:${tag}`;
-      const listing = run('sudo', ['k3s', 'ctr', 'images', 'list']);
-      const digest = listing.split('\n').find(line => line.split(/\s+/)[0] === ref)?.split(/\s+/)[2];
-      assert.match(digest, /^sha256:[a-f0-9]{64}$/);
-      const alias = `docker.io/library/mamage-${component}@${digest}`;
-      if (!listing.split('\n').some(line => line.split(/\s+/)[0] === alias)) run('sudo', ['k3s', 'ctr', 'images', 'tag', ref, alias]);
-      images[component] = { repository: 'mamage-' + component, tag, digest, pullPolicy: 'Never' };
+      images[component] = importReleaseImage((...args) => run('sudo', args), logRun, component, tag);
     }
     save('images.json', images);
     const override = options.values ? JSON.parse(fs.readFileSync(path.join(root, 'release-values.private.json'), 'utf8')) : {};
@@ -140,37 +283,19 @@ async function main() {
         'bash', '-o', 'pipefail', '-ec', `export MYSQL_PWD="$MYSQL_ROOT_PASSWORD"; mysqldump -uroot --single-transaction --quick --no-tablespaces --set-gtid-purged=OFF --hex-blob ${db} | gzip -1`], { stdio: ['ignore', dumpFd, 'inherit'], timeout: 300000 });
     } finally { fs.closeSync(dumpFd); }
     run('gzip', ['-t', path.join(archive, 'database-before.sql.gz')]);
-    next.images = { ...next.images, api: images.api };
-    for (const component of ['api', 'web']) {
-      console.log('Releasing ' + component + ' with a healthy transition guard');
-      if (component === 'web') next.images.web = images.web;
-      save('values-' + component + '.private.json', next);
-      const name = options.release + '-mamage-' + component;
-      const deployment = json('get', 'deployment', name);
-      const spec = structuredClone(deployment.spec.template.spec);
-      const managedPods = json('get', 'pods', '-l', 'app.kubernetes.io/instance=' + options.release + ',app.kubernetes.io/component=' + component).items;
-      spec.nodeName = managedPods.find(p => !p.metadata.deletionTimestamp && p.status.containerStatuses?.every(c => c.ready))?.spec.nodeName;
-      if (!spec.nodeName) throw Error('No healthy baseline pod');
-      delete spec.affinity;
-      for (const container of [...(spec.initContainers || []), ...spec.containers]) if (container.image.includes('mamage-' + component)) {
-        container.image = images[component].repository + '@' + images[component].digest; container.imagePullPolicy = 'Never';
+    await switchRelease({
+      release: options.release, sha, images, guards, kube, json, waitEndpoints,
+      webAssetsClaim: next.persistence.webAssets.existingClaim || options.release + '-mamage-webassets',
+      checkWebHandoff: guard => verifyWebHandoff(kube, guard, artifactFiles),
+      createPod: pod => run('sudo', ['k3s', 'kubectl', '-n', options.namespace, 'create', '-f', '-'], { input: JSON.stringify(pod) }),
+      upgrade: stage => {
+        console.log('Releasing ' + stage + ' with both transition guards online');
+        const values = releaseStageValues(stage, next, beforeValues, images);
+        save('values-' + stage + '.private.json', values);
+        logRun(stage + '-helm', 'sudo', ['env', 'KUBECONFIG=/etc/rancher/k3s/k3s.yaml', 'helm', 'upgrade', options.release,
+          path.join(root, 'deploy/helm/mamage'), '-n', options.namespace, '-f', path.join(archive, 'values-' + stage + '.private.json'), '--wait', '--timeout=300s'], 360000);
       }
-      const guard = name + '-release-' + sha.slice(0, 8);
-      const labels = { ...deployment.spec.template.metadata.labels, 'app.kubernetes.io/instance': 'release-guard' };
-      delete labels['pod-template-hash'];
-      run('sudo', ['k3s', 'kubectl', '-n', options.namespace, 'apply', '-f', '-'], { input: JSON.stringify({ apiVersion: 'v1', kind: 'Pod', metadata: { name: guard, labels }, spec }) });
-      guards.push(guard);
-      kube('wait', '--for=condition=Ready', 'pod/' + guard, '--timeout=180s');
-      kube('label', 'pod', guard, 'app.kubernetes.io/instance=' + options.release, '--overwrite');
-      await waitEndpoint(name, json('get', 'pod', guard).status.podIP);
-      logRun(component + '-helm', 'sudo', ['env', 'KUBECONFIG=/etc/rancher/k3s/k3s.yaml', 'helm', 'upgrade', options.release,
-        path.join(root, 'deploy/helm/mamage'), '-n', options.namespace, '-f', path.join(archive, 'values-' + component + '.private.json'), '--wait', '--timeout=300s'], 360000);
-      const managed = json('get', 'pods', '-l', 'app.kubernetes.io/instance=' + options.release + ',app.kubernetes.io/component=' + component).items
-        .find(p => p.metadata.labels['pod-template-hash'] && !p.metadata.deletionTimestamp && p.status.containerStatuses?.every(c => c.ready));
-      assert.ok(managed, 'Replacement deployment is not ready');
-      await waitEndpoint(name, managed.status.podIP);
-      kube('delete', 'pod', guard, '--wait=true', '--timeout=120s'); guards.pop();
-    }
+    });
     assert.deepEqual(snapshot(), before, 'Protected data changed during release; inspect, never restore the production database automatically');
     assert.equal(json('get', 'pod', databasePod.metadata.name).metadata.uid, databasePod.metadata.uid, 'Database pod unexpectedly changed');
     run('curl', ['--fail', '--silent', '--max-time', '15', next.publicURL + '/api/health/ready']);
@@ -201,4 +326,6 @@ async function main() {
   } finally { fs.closeSync(lockFd); fs.unlinkSync(lock); }
 }
 if (require.main === module) main().catch(error => { console.error(error.message); process.exitCode = 1; });
-module.exports = { merge, assertReleaseMigrations };
+module.exports = {
+  main, merge, assertReleaseMigrations, importReleaseImage, switchRelease, releaseStageValues, verifyWebHandoff, endpointsReady, buildReleaseApi
+};

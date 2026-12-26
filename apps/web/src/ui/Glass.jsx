@@ -55,7 +55,7 @@ export function HeaderNavigationMenu({ open, onOpenChange, children, brand = fal
 }
 
 export function GlassReveal({ open, children, className = '' }) {
-  return <div className={`glass-reveal ${className}`} data-open={Boolean(open)} aria-hidden={!open} inert={!open ? '' : undefined}>
+  return <div className={`glass-reveal ${className}`} data-open={Boolean(open)} aria-hidden={!open} inert={!open}>
     {children}
   </div>;
 }

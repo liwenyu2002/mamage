@@ -23,11 +23,15 @@ export async function watchVisualSearch(execute, { signal, onProgress, page = 1,
   let failures = 0;
   const deadline = now()+maxWaitMs;
   while (page === 1 && typeof onProgress === 'function' && result.search?.visual?.pending > 0
-    && !result.search.visual.unavailable && now()<deadline) {
+    && !result.search.visual.unavailable) {
+    const remaining = deadline - now();
+    if (remaining <= 0) break;
     const visual = result.search.visual;
     onProgress({ type: 'status', phase: 'verifying', search: result.search });
-    await wait(Math.max(1000,Math.min(10000,Number(visual.retryAfterMs)||4000)),signal);
+    const interval = Math.max(1000, Math.min(10000, Number(visual.retryAfterMs) || 4000));
+    await wait(Math.min(interval, remaining), signal);
     aborted(signal);
+    if (now() >= deadline) break;
     if (!visible()) continue;
     let next;
     try { next = await execute(undefined); failures = 0; }

@@ -1,5 +1,6 @@
 import React from 'react';
-import { GlassSelect, SegmentedControl } from './ui';
+import { SegmentedControl } from './ui';
+import GlassSelect from './ui/GlassSelect';
 
 export default function PersonalPdfOptions({ value, onChange, count, disabled }) {
   const update = patch => onChange(previous => ({ ...previous, ...patch }));

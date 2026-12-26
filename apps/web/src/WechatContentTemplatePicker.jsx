@@ -1,6 +1,7 @@
 import { workspaceHeaders } from './utils/workspaceHeaders.mjs';
 import React from 'react';
-import { Button, GlassSelect, Input, Modal, TextArea, Toast } from './ui';
+import { Button, Input, Modal, TextArea, Toast } from './ui';
+import GlassSelect from './ui/GlassSelect';
 import { IconPlus, IconEditStroked, IconTrash } from './ui/icons';
 import { request } from './services/request';
 

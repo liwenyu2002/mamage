@@ -1,13 +1,12 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
-const { sandbox, addPhotoFields } = require('./test_activity_assets_mysql');
+const { sandbox, addPhotoFields, activityDbTest } = require('./test_activity_assets_mysql');
 const { albumSample } = require('../lib/queries/activity_web_album');
 
-const dbTest = { skip: !process.env.MAMAGE_ACTIVITY_TEST_SOCKET };
 const job = { scope: '10:20', projectId: 1, sectionId: null };
 const ids = rows => rows.map(row => row.id);
 
-test('small albums keep timeline order, capture dates and only the six sample fields', dbTest, () => sandbox(async db => {
+test('small albums keep timeline order, capture dates and only the six sample fields', activityDbTest, () => sandbox(async db => {
   await addPhotoFields(db);
   assert.deepEqual(await albumSample(db, job), []);
   const text = '讲'.repeat(511) + '座';
@@ -31,7 +30,7 @@ test('small albums keep timeline order, capture dates and only the six sample fi
   assert.deepEqual(await albumSample(db, { ...job, sectionId: 12 }), rows.slice(0, 2));
 }));
 
-test('album and photo workspace, privacy, media and current section ownership are checked together', dbTest, () => sandbox(async db => {
+test('album and photo workspace, privacy, media and current section ownership are checked together', activityDbTest, () => sandbox(async db => {
   await addPhotoFields(db);
   await db.query(`INSERT INTO photos(id,project_id,timeline_section_id,organization_id,unit_id) VALUES
       (1,1,11,10,20),(2,1,12,10,20),(3,1,NULL,10,20),(4,1,21,10,20),(5,2,21,10,20),
@@ -51,7 +50,7 @@ test('album and photo workspace, privacy, media and current section ownership ar
   assert.deepEqual(ids(await albumSample(db, job)), [2, 3]);
 }));
 
-test('300 unclassified photos and a single large section span the full album within 256 slots', dbTest, () => sandbox(async db => {
+test('300 unclassified photos and a single large section span the full album within 256 slots', activityDbTest, () => sandbox(async db => {
   await addPhotoFields(db);
   await db.query('INSERT INTO photos(id, project_id) VALUES ?', [Array.from({ length: 300 }, (_, i) => [i + 1, 1])]);
   const rows = await albumSample(db, job);
@@ -64,7 +63,7 @@ test('300 unclassified photos and a single large section span the full album wit
   assert.deepEqual(ids(await albumSample(db, { ...job, sectionId: 11 })), ids(rows));
 }));
 
-test('large sections share the budget and retain their endpoints alongside tiny sections', dbTest, () => sandbox(async db => {
+test('large sections share the budget and retain their endpoints alongside tiny sections', activityDbTest, () => sandbox(async db => {
   await addPhotoFields(db);
   await db.query(`INSERT INTO project_timeline_sections(id,project_id,name) VALUES (13,1,'合影');
     INSERT INTO photos(id,project_id,timeline_section_id) VALUES ?`, [[
@@ -85,7 +84,7 @@ test('large sections share the budget and retain their endpoints alongside tiny 
   assert.deepEqual(ids(rows.slice(-4)), [1201, 1202, 1203, 1204]);
 }));
 
-test('over 256 sections get distinct, repeatable picks across the timeline, favoring small sections', dbTest, () => sandbox(async db => {
+test('over 256 sections get distinct, repeatable picks across the timeline, favoring small sections', activityDbTest, () => sandbox(async db => {
   await addPhotoFields(db);
   const sections = Array.from({ length: 300 }, (_, i) => [100 + i, 1, '环节' + i, i]);
   await db.query('INSERT INTO project_timeline_sections(id,project_id,name,sort_order) VALUES ?', [sections]);

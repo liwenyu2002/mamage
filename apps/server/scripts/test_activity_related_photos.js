@@ -54,7 +54,8 @@ test('uses only archive URLs, skipping decoration, file photos and unrelated rec
   const calls = [];
   input.readImage = (...args) => { calls.push(args); return readImage(...args); };
   assert.deepEqual(await createRelatedMatcher(fake)(input), [{ projectId: 101, photoIds: [1, 2] }]);
-  assert.deepEqual(calls, [[input.scope, image(1).url], [input.scope, image(2).url]]);
+  assert.deepEqual(calls.map(args => args.slice(0, 2)), [[input.scope, image(1).url], [input.scope, image(2).url]]);
+  assert.ok(calls.every(([, , signal]) => signal instanceof AbortSignal));
 });
 
 test('competes within each album, preserves illustration order and counts each original once', async () => {

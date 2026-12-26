@@ -13,6 +13,7 @@ const MAX_ILLUSTRATIONS = 60;
 const MAX_IMAGE_BYTES = 8 * 1024 * 1024;
 const BATCH = 128;
 const TIMEOUT = 45000;
+const READ_TIMEOUT = 15000;
 const MAX_JOB_MS = 20 * 60_000;
 const REPORT_URL = /^https:\/\/www\.sohu\.com\/a\/\d+_\d+$/;
 const REPORT_IMAGE = /^https:\/\/q\d{1,62}\.itc\.cn\/q_70\/images03\/([1-9]\d{3})(\d{2})(\d{2})\/[a-f0-9]{32}\.jpeg$/;
@@ -120,7 +121,7 @@ function downloadIllustration(url, signal) {
 
 async function downloadImage(url, signal, validateUrl) {
   signal.throwIfAborted();
-  const { response } = await openPublicHttps(url, { validateUrl, timeoutMs: 6000, maxRedirects: 1 });
+  const { response } = await openPublicHttps(url, { validateUrl, timeoutMs: 6000, maxRedirects: 1, signal });
   const chunks = [];
   let size = 0;
   const abort = () => response.destroy();
@@ -136,6 +137,7 @@ async function downloadImage(url, signal, validateUrl) {
       if (size > MAX_IMAGE_BYTES) throw Error('IMAGE_TOO_LARGE');
       chunks.push(chunk);
     }
+    signal.throwIfAborted();
     return Buffer.concat(chunks);
   } finally {
     signal.removeEventListener('abort', abort);
@@ -175,8 +177,14 @@ async function match({ articles, photos, enrich, readImage, scope }, deps, signa
   const urls = [...new Set(sources.flatMap(s => s?.urls || []))].slice(0, MAX_ILLUSTRATIONS);
   const images = new Map();
   if (photos.length) await mapConcurrent(urls, 3, async url => {
-    try { images.set(url, await reduceImage(await (readImage ? readImage(scope, url) : deps.download(url, signal)))); }
-    catch { /* Inaccessible images must not count as negative matches. */ }
+    try {
+      const bytes = await deps.readIllustration(s => readImage ? readImage(scope, url, s) : deps.download(url, s), signal);
+      signal.throwIfAborted();
+      images.set(url, await reduceImage(bytes));
+    } catch (error) {
+      if (error?.code === 'PHOTO_READ_BUSY') throw error;
+      // Inaccessible images must not count as negative matches.
+    }
   }, signal);
 
   const queries = [], positions = new Map();
@@ -207,11 +215,18 @@ async function match({ articles, photos, enrich, readImage, scope }, deps, signa
       const batch = await mapConcurrent(eligible.slice(i, i + BATCH), 4, async photo => {
         try {
           if (!photo.thumbUrl) throw Error('NO_THUMB');
-          return { id: photo.id, section: photo.sectionId, data: await reduceImage(await deps.readThumbnail(photo, signal)) };
-        } catch { missed.add(photo.sectionId); return null; }
+          const bytes = await deps.readGallery(s => deps.readThumbnail(photo, s), signal);
+          signal.throwIfAborted();
+          return { id: photo.id, section: photo.sectionId, data: await reduceImage(bytes) };
+        } catch (error) {
+          if (error?.code === 'PHOTO_READ_BUSY') throw error;
+          missed.add(photo.sectionId);
+          return null;
+        }
       }, signal);
       const gallery = batch.filter(Boolean);
       if (!gallery.length) continue;
+      signal.throwIfAborted();
       const matches = await deps.compare(queries, gallery, signal);
       if (matches.length !== queries.length) throw Error('INCOMPLETE_BATCH');
       matches.forEach((ranked, n) => candidates[n].push(...ranked));
@@ -234,10 +249,48 @@ async function match({ articles, photos, enrich, readImage, scope }, deps, signa
   }) };
 }
 
+// A reader that ignores cancellation keeps its read slot until it settles.
+// The request deadline can still release the job slot.
+function limitPhotoReads(limit, timeoutMs) {
+  let active = 0;
+  return async (read, signal) => {
+    signal?.throwIfAborted();
+    if (active >= limit) throw Object.assign(Error('Photo reads are busy'), { code: 'PHOTO_READ_BUSY' });
+    active++;
+    let timer;
+    try {
+      if (!timeoutMs) return await read(signal);
+      const deadline = new AbortController();
+      timer = setTimeout(() => deadline.abort(new DOMException('Photo read timed out', 'TimeoutError')), timeoutMs);
+      timer.unref();
+      const readSignal = AbortSignal.any([signal, deadline.signal]);
+      const bytes = await read(readSignal);
+      readSignal.throwIfAborted();
+      return bytes;
+    } finally {
+      clearTimeout(timer);
+      active--;
+    }
+  };
+}
+
+async function matchBeforeDeadline(input, deps, signal) {
+  signal.throwIfAborted();
+  let abort;
+  const deadline = new Promise((_, reject) => {
+    abort = () => reject(signal.reason);
+    signal.addEventListener('abort', abort, { once: true });
+  });
+  try { return await Promise.race([match(input, deps, signal), deadline]); }
+  finally { signal.removeEventListener('abort', abort); }
+}
+
 // Coalesce simultaneous views. Cache only IDs and status, never the photos themselves.
 // Each request has already rechecked access and supplied its own visible photo manifest.
 function createMatcher(overrides = {}) {
-  const deps = { readThumbnail, download: downloadIllustration, compare, ...overrides };
+  const readTimeout = overrides.readTimeoutMs ?? READ_TIMEOUT;
+  const deps = { readThumbnail, download: downloadIllustration, compare, ...overrides,
+    readIllustration: limitPhotoReads(6, readTimeout), readGallery: limitPhotoReads(8, readTimeout) };
   const cache = new Map();
   let active = 0;
   return async (input, { background = false } = {}) => {
@@ -261,7 +314,7 @@ function createMatcher(overrides = {}) {
       cache.set(key, item);
       const extraBatches = Math.max(0, Math.ceil(photos.length / BATCH) - 1);
       const budget = background ? Math.min(MAX_JOB_MS, TIMEOUT + extraBatches * 30_000) : TIMEOUT;
-      item.result = match({ ...input, articles }, deps, AbortSignal.timeout(budget)).then(result => {
+      item.result = matchBeforeDeadline({ ...input, articles }, deps, AbortSignal.timeout(budget)).then(result => {
         item.expires = Date.now() + (result.matches.some(r => ['partial', 'unavailable'].includes(r.state)) ? 120000 : 3600000);
         return result;
       }).catch(() => {
@@ -280,4 +333,5 @@ function createMatcher(overrides = {}) {
 module.exports = {
   createMatcher, matchArticlePhotos: createMatcher(), illustrations, download, best, compare, reduceImage,
   normalizeReportImages, downloadReportImage, downloadIllustration, downloadImage, wechatImageUrl, isWechatImageSource,
+  limitPhotoReads,
 };

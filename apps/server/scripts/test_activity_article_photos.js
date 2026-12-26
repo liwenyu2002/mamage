@@ -4,7 +4,7 @@ const { execFileSync } = require('node:child_process');
 const { EventEmitter } = require('node:events');
 const { Readable } = require('node:stream');
 const sharp = require('sharp');
-const { sandbox } = require('./test_activity_assets_mysql');
+const { sandbox, activityDbTest } = require('./test_activity_assets_mysql');
 const { createMatcher, illustrations, best, normalizeReportImages, downloadReportImage, download } =
   require('../lib/activity_article_photos');
 
@@ -241,6 +241,31 @@ test('the job deadline is capped and aborts cannot be cached as negative matches
   await assert.rejects(match(input, background), { status: 422 });
 });
 
+test('an unresponsive illustration reader cannot hold a background slot after the deadline', { timeout: 1000 }, async t => {
+  const controller = new AbortController();
+  const deadlines = t.mock.method(AbortSignal, 'timeout', () => controller.signal);
+  const entered = Promise.withResolvers(), stalled = Promise.withResolvers();
+  let reads = 0, thumbnailReads = 0;
+  const match = createMatcher({ async readThumbnail() { thumbnailReads++; } });
+  const input = { scope: '1:2', projectId: 1, photos, articles: [article], readImage() {
+    if (++reads === 2) entered.resolve();
+    return stalled.promise;
+  } };
+  await match(input, background);
+  await match({ ...input, projectId: 2 }, background);
+  await entered.promise;
+  const waiting = match(input);
+  controller.abort();
+  await assert.rejects(waiting, { code: 'MATCH_UNAVAILABLE' });
+  await assert.rejects(match(input, background), { code: 'MATCH_UNAVAILABLE' });
+  deadlines.mock.restore();
+  assert.deepEqual(await match({ ...input, projectId: 3, articles: [], photos: [] }), { matches: [] });
+
+  stalled.resolve(await sharp({ create: { width: 8, height: 8, channels: 3, background: 'red' } }).png().toBuffer());
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(thumbnailReads, 0);
+});
+
 test('a failed batch ends polling even when the initiating reader disconnected', async () => {
   const tiny = await sharp({ create: { width: 8, height: 8, channels: 3, background: 'red' } }).png().toBuffer();
   const failed = Promise.withResolvers();
@@ -338,9 +363,7 @@ test('a recurring gallery corner stamp can differ, a changed subject or one-off 
   });
 });
 
-test('album article endpoints respect workspace, source revision, own photos, video and deleted sections', {
-  skip: !process.env.MAMAGE_ACTIVITY_TEST_SOCKET && 'requires isolated MySQL',
-}, async () => {
+test('album article endpoints respect workspace, source revision, own photos, video and deleted sections', activityDbTest, async () => {
   const requests = [];
   await sandbox(async (db, base) => {
     await db.query(`ALTER TABLE photos ADD COLUMN organization_id INT DEFAULT 10, ADD COLUMN unit_id INT DEFAULT 20,

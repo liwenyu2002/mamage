@@ -716,6 +716,23 @@ test('multiple streamed batches preserve stable order and a single final result 
   assert.equal(queries.filter(query => query.sql.startsWith('SELECT COUNT(*) AS total')).length, 1);
 });
 
+test('streaming infers the exact total after reaching the end in a later batch', async () => {
+  for (const total of [32, 41]) {
+    reset({ people: ['甲老师'] }, { counts: [total] });
+    streamPhotos = Array.from({ length: total }, (_, index) => ({ id: index + 1, type: 'image' }));
+    const chunks = [];
+    const result = await searchPhotos({ ...options, q: '甲老师', page: 2, pageSize: 24, onProgress(event) {
+      if (event.type === 'results') chunks.push(event.data.list.length);
+    } });
+    assert.deepEqual(chunks, total === 32 ? [8] : [8, 9]);
+    assert.deepEqual(result.list.map(photo => photo.id), streamPhotos.slice(24).map(photo => photo.id));
+    assert.equal(result.total, total);
+    assert.equal(result.hasMore, false);
+    const countQueries = queries.filter(query => query.sql.startsWith('SELECT COUNT(*) AS total'));
+    assert.equal(countQueries.length, total === 32 ? 1 : 0, 'an empty batch at a nonzero offset still needs COUNT');
+  }
+});
+
 test('playback aliases share one signed URL from the current search request', async () => {
   reset({}, {counts:[1]});
   streamPhotos = [{id:101,type:'video',url:'/clip.mp4',thumbUrl:'/poster.jpg',playbackUrl:'/play.mp4'}];

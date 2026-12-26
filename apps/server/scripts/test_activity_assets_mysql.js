@@ -1,4 +1,4 @@
-// Opt in with an isolated local MySQL socket. No connection to the configured app database.
+// The workspace verifier provisions a scoped user. Standalone runs can opt in with a local test socket.
 const assert = require('node:assert/strict');
 const { test } = require('node:test');
 const fs = require('node:fs');
@@ -8,7 +8,23 @@ const mysql = require('mysql2/promise');
 const express = require('express');
 const { once } = require('node:events');
 const socketPath = process.env.MAMAGE_ACTIVITY_TEST_SOCKET;
+const runId = process.env.MAMAGE_ACTIVITY_TEST_RUN;
+const activityDbTest = { skip: runId === undefined && !socketPath && 'Requires the isolated workspace verifier or MAMAGE_ACTIVITY_TEST_SOCKET' };
 const sql = name => fs.readFileSync(path.join(__dirname, 'migrations', name + '.sql'), 'utf8');
+
+function sandboxConnection() {
+  if (runId !== undefined) {
+    const { DB_HOST, DB_PORT, DB_USER, DB_PASSWORD } = process.env;
+    const port = Number(DB_PORT);
+    if (!/^[0-9a-f]{16}$/.test(runId) || DB_HOST !== '127.0.0.1' || !/^\d+$/.test(DB_PORT) ||
+        port < 1 || port > 65535 || DB_USER !== `activity_${runId}` || !/^[0-9a-f]{48}$/.test(DB_PASSWORD)) {
+      throw Error('Invalid isolated activity test configuration');
+    }
+    return { host: DB_HOST, port, user: DB_USER, password: DB_PASSWORD };
+  }
+  if (!socketPath || !path.isAbsolute(socketPath) || !fs.statSync(socketPath).isSocket()) throw Error('A local test socket is required');
+  return { socketPath, user: 'root' };
+}
 
 async function seed(db) {
   await db.query(`CREATE TABLE projects (id INT UNSIGNED PRIMARY KEY, name VARCHAR(200), organization_id INT,
@@ -46,13 +62,13 @@ async function addPhotoFields(db) {
 }
 
 async function sandbox(run, intelFeeds = new Map(), matchArticlePhotos, reports = new Map(), readImage, webScopes, matchRelatedPhotos) {
-  if (!socketPath || !path.isAbsolute(socketPath) || !fs.statSync(socketPath).isSocket()) throw Error('A local test socket is required');
-  const name = 'mamage_activity_test_' + crypto.randomBytes(8).toString('hex');
-  const conn = { socketPath, user: 'root', charset: 'utf8mb4' };
-  const admin = await mysql.createConnection(conn);
-  let db, server;
+  const conn = { ...sandboxConnection(), charset: 'utf8mb4' };
+  const name = 'mamage_activity_test_' + (runId ? runId + '_' : '') + crypto.randomBytes(8).toString('hex');
+  const provisioner = await mysql.createConnection(conn);
+  let db, server, created;
   try {
-    await admin.query('CREATE DATABASE ?? CHARACTER SET utf8mb4', [name]);
+    await provisioner.query('CREATE DATABASE ?? CHARACTER SET utf8mb4', [name]);
+    created = true;
     db = mysql.createPool({ ...conn, database: name, multipleStatements: true });
     await seed(db);
     const app = express();
@@ -68,17 +84,30 @@ async function sandbox(run, intelFeeds = new Map(), matchArticlePhotos, reports 
     await run(db, 'http://127.0.0.1:' + server.address().port);
   } finally {
     if (server) server.close();
-    if (db) {
-      await db.end();
-      await admin.query('DROP DATABASE ??', [name]);
-    }
-    await admin.end();
+    try {
+      if (db) await db.end();
+      if (created) await provisioner.query('DROP DATABASE ??', [name]);
+    } finally { await provisioner.end(); }
   }
 }
 
-if (require.main === module) test('activity assets: migration, review, recovery, isolation, provenance and reverse lookup', {
-  skip: !socketPath && 'Set MAMAGE_ACTIVITY_TEST_SOCKET to an isolated local test socket',
-}, () => sandbox(async (db, base) => {
+if (require.main === module && runId !== undefined) test('the activity database user cannot create schemas outside its literal prefix', async () => {
+  const conn = await mysql.createConnection(sandboxConnection());
+  const name = `mamageXactivity_test_${runId}_${crypto.randomBytes(8).toString('hex')}`;
+  let created = false;
+  try {
+    await assert.rejects(async () => {
+      await conn.query('CREATE DATABASE ??', [name]);
+      created = true;
+    }, { code: 'ER_DBACCESS_DENIED_ERROR' });
+  } finally {
+    try {
+      if (created) await conn.query('DROP DATABASE ??', [name]);
+    } finally { await conn.end(); }
+  }
+});
+
+if (require.main === module) test('activity assets: migration, review, recovery, isolation, provenance and reverse lookup', activityDbTest, () => sandbox(async (db, base) => {
   async function api(path, method = 'GET', body, status = 200, headers = {}) {
     const res = await fetch(base + '/api/activity-assets' + path, { method, headers: { 'content-type': 'application/json', ...headers },
       body: JSON.stringify(body) });
@@ -190,9 +219,23 @@ if (require.main === module) test('activity assets: migration, review, recovery,
   assert.ok(n >= 9);
 }));
 
-if (require.main === module) test('album article edits are atomic, scoped to the selected event and reversible', {
-  skip: !socketPath && 'Set MAMAGE_ACTIVITY_TEST_SOCKET to an isolated local test socket',
-}, () => sandbox(async (db, base) => {
+if (require.main === module) test('concurrent whole-album creation with no date writes one event and one history entry', activityDbTest, () => sandbox(async (db, base) => {
+  const endpoint = base + '/api/activity-assets/albums/1/events';
+  const post = () => fetch(endpoint, { method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ name: '整册活动' }) });
+  const results = await Promise.all([post(), post()]);
+  assert.deepEqual(results.map(res => res.status).sort(), [201, 409]);
+  assert.equal((await results.find(res => res.status === 409).json()).error, 'DUPLICATE_ACTIVITY');
+  const { id } = await results.find(res => res.status === 201).json();
+  const [[{ total }]] = await db.query('SELECT COUNT(*) AS total FROM activity_events');
+  assert.equal(total, 1);
+  const [bindings] = await db.query('SELECT project_id, section_id FROM activity_albums WHERE event_id=?', [id]);
+  assert.deepEqual(bindings, [{ project_id: 1, section_id: null }]);
+  const [history] = await db.query('SELECT action FROM activity_history WHERE event_id=?', [id]);
+  assert.deepEqual(history, [{ action: 'create' }]);
+}));
+
+if (require.main === module) test('album article edits are atomic, scoped to the selected event and reversible', activityDbTest, () => sandbox(async (db, base) => {
   async function api(path, method = 'GET', body, status = 200, headers = {}) {
     const res = await fetch(base + '/api/activity-assets' + path, { method,
       headers: { 'content-type': 'application/json', ...headers }, body: JSON.stringify(body) });
@@ -254,9 +297,7 @@ if (require.main === module) test('album article edits are atomic, scoped to the
   assert.equal((await api(rail, 'POST', { ...draft, ...target(shared), previousState: 'pending' }, 201)).id, pending.id);
 }));
 
-if (require.main === module) test('whole-album report from a scoped catalog stays private until reviewed', {
-  skip: !socketPath && 'Set MAMAGE_ACTIVITY_TEST_SOCKET to an isolated local test socket',
-}, async () => {
+if (require.main === module) test('whole-album report from a scoped catalog stays private until reviewed', activityDbTest, async () => {
   const { reportCatalog } = require('../lib/activity_reports');
   const title = '共青团春山学院第一次代表大会胜利召开';
   const url = 'https://www.sohu.com/a/1111111111_222222222';
@@ -348,9 +389,7 @@ if (require.main === module) test('whole-album report from a scoped catalog stay
   });
 });
 
-if (require.main === module) test('a WeChat reading copy restores only a verified layout and indexes the missing text', {
-  skip: !socketPath && 'Set MAMAGE_ACTIVITY_TEST_SOCKET to an isolated local test socket',
-}, async () => {
+if (require.main === module) test('a WeChat reading copy restores only a verified layout and indexes the missing text', activityDbTest, async () => {
   const { reportCatalog } = require('../lib/activity_reports');
   const { wechatContent } = require('../lib/activity_article_content');
   const url = 'https://mp.weixin.qq.com/s/demo-1';
@@ -402,4 +441,4 @@ if (require.main === module) test('a WeChat reading copy restores only a verifie
   }, new Map(), undefined, catalog);
 });
 
-module.exports = { sandbox, addPhotoFields };
+module.exports = { sandbox, addPhotoFields, activityDbTest };

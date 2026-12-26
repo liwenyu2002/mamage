@@ -47,13 +47,18 @@ async function resolvePublicHost(hostname) {
 }
 
 async function openPublicHttps(value, options = {}) {
+  const { signal } = options;
+  signal?.throwIfAborted();
   const url = parsePublicHttpsUrl(value);
   if (!url) throw Object.assign(new Error('Only public HTTPS URLs are supported'), { code: 'INVALID_SOURCE_URL' });
   if (options.validateUrl) await options.validateUrl(url);
+  signal?.throwIfAborted();
   const address = await resolvePublicHost(url.hostname);
+  signal?.throwIfAborted();
   const timeoutMs = Number(options.timeoutMs) || 20000;
   const response = await new Promise((resolve, reject) => {
     const request = https.request(url, {
+      signal,
       method: options.method || 'GET',
       headers: { Accept: options.accept || '*/*', 'User-Agent': options.userAgent || 'MaMage-ExternalImport/1.0' },
       lookup: (_host, lookupOptions, callback) => {
@@ -71,7 +76,8 @@ async function openPublicHttps(value, options = {}) {
     request.end();
   });
   if (response.statusCode >= 300 && response.statusCode < 400) {
-    response.resume();
+    if (signal) response.destroy();
+    else response.resume();
     const maxRedirects = Number.isInteger(options.maxRedirects) ? Math.max(0, Math.min(5, options.maxRedirects)) : 2;
     if ((options.redirects || 0) >= maxRedirects) throw Object.assign(new Error('Too many redirects'), { code: 'SOURCE_REDIRECT' });
     const next = new URL(String(response.headers.location || ''), url);

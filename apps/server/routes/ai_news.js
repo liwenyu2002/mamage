@@ -687,10 +687,12 @@ router.get('/batches/:batchId', requirePermission('ai.generate'), async (req, re
       }
     }
 
+    const resultRows = await aiNewsDao.listLatestJobResults(pool, jobRows.map(job => job.id));
+    const resultsByJobId = new Map(resultRows.map(result => [String(result.job_id), result]));
     const jobs = [];
     let evidence;
     for (const job of jobRows) {
-      const result = await aiNewsDao.findLatestResult(pool, job.id);
+      const result = resultsByJobId.get(String(job.id));
 
       let photos = [];
       if (result && result.placeholders) {
@@ -794,7 +796,10 @@ router.post('/jobs/:jobId/retry', requirePermission('ai.generate'), async (req, 
       return res.status(409).json({ code: 4091, message: `job status is ${job.status}, only failed jobs can be retried` });
     }
 
-    await aiNewsDao.requeueJob(pool, id);
+    const updated = await aiNewsDao.requeueJob(pool, id);
+    if (!updated) {
+      return res.status(409).json({ code: 4091, message: 'job status changed, only failed jobs can be retried' });
+    }
     await enqueueJob(id);
 
     res.json({ jobId: id, status: 'pending' });

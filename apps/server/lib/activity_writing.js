@@ -23,10 +23,9 @@ async function forPhotos(db, ctx, photoIds, { requireAll = false } = {}) {
       (album.sectionId == null || photo.sectionId != null && Number(photo.sectionId) === Number(album.sectionId)));
   }
   const matching = events.filter(event => event.linkedCount > 0 && photos.some(photo => covered(event, photo)));
-  if (requireAll && matching.length && (matching.length !== 1 || !photos.every(photo => covered(matching[0], photo)))) {
-    return { events: [], ambiguous: true };
-  }
-  return { events: matching };
+  if (!requireAll || !matching.length) return { events: matching };
+  const complete = matching.filter(event => photos.every(photo => covered(event, photo)));
+  return complete.length === 1 ? { events: complete } : { events: [], ambiguous: true };
 }
 
 // Keep the checked archive and its limitations identical in the writer and the fact checker.

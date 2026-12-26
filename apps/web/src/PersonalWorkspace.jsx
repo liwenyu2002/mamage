@@ -1,7 +1,8 @@
 import { downloadBlob } from './utils/downloadBlob.js';
 import React from 'react';
 import { Images, Plus, Download, Trash2, ArrowLeft, ArrowRight, SlidersHorizontal, FileDown, PanelsTopLeft, Ruler, ShieldCheck, X, FileImage, Pencil } from 'lucide-react';
-import { Button, GlassSelect } from './ui';
+import { Button } from './ui';
+import GlassSelect from './ui/GlassSelect';
 import ViewerToneImage from './ProjectTonePreview';
 import PhotoToneControls from './PhotoToneControls';
 import PersonalRasterPreview from './PersonalRasterPreview';

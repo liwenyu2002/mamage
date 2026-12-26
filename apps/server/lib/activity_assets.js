@@ -166,33 +166,29 @@ async function articles(db, ctx, projectId, withPhotos = false, assetId = null, 
 async function attach(db, ctx, projectId, body) {
   const sectionId = body.sectionId == null || body.sectionId === '' ? null : id(body.sectionId);
   const project = await album(db, ctx, projectId, true);
-  if (sectionId) {
-    const [rows] = await db.query('SELECT id FROM project_timeline_sections WHERE project_id=? AND id=? FOR UPDATE', [projectId, sectionId]);
-    if (!rows.length) throw invalid('INVALID_SECTION', '请选择本相册的有效环节');
+  if (sectionId && !await dao.lockSection(db, projectId, sectionId)) {
+    throw invalid('INVALID_SECTION', '请选择本相册的有效环节');
   }
-  let eventId;
-  if (body.eventId != null) {
-    eventId = id(body.eventId);
-    const event = await getEvent(db, ctx, eventId, true, true);
-    if (event.albums.some(a => a.projectId === projectId)) throw invalid('ALREADY_ATTACHED', '本相册已关联该活动', 409);
-    const [mixed] = await db.query(`SELECT 1 FROM activity_albums b JOIN projects p ON p.id=b.project_id
-      WHERE b.event_id=? AND (b.detached=0 OR b.detached_by=?) AND NOT (p.restricted_to_user_id <=> ?) LIMIT 1`,
-    [eventId, ctx.workspace.userId, project.restricted_to_user_id]);
-    if (mixed.length) throw invalid('DIFFERENT_VISIBILITY', '只能关联可见范围相同的相册', 403);
-  } else {
-    const name = field(body.name, '活动名称', 200).replace(/[\r\n]+/g, ' ');
-    const eventDate = date(body.date);
-    const [duplicate] = await db.query(`SELECT 1 FROM activity_events e JOIN activity_albums b ON b.event_id=e.id
-      WHERE e.scope_key=? AND b.project_id=? AND b.detached=0 AND b.section_id <=> ? AND e.name=? AND e.event_date <=> ? LIMIT 1`,
-    [ctx.scope, projectId, sectionId, name, eventDate]);
-    if (duplicate.length) throw invalid('DUPLICATE_ACTIVITY', '此范围已有同名同日的活动，请选择已有活动', 409);
-    const [result] = await db.query('INSERT INTO activity_events (scope_key,name,event_date,created_by) VALUES (?,?,?,?)',
-      [ctx.scope, name, eventDate, ctx.workspace.userId]);
-    eventId = result.insertId;
+  if (body.eventId == null) return createAndBind(db, ctx, projectId, sectionId, body);
+
+  const eventId = id(body.eventId);
+  const event = await getEvent(db, ctx, eventId, true, true);
+  if (event.albums.some(a => a.projectId === projectId)) throw invalid('ALREADY_ATTACHED', '本相册已关联该活动', 409);
+  if (await dao.hasDifferentVisibility(db, eventId, ctx.workspace.userId, project.restricted_to_user_id)) {
+    throw invalid('DIFFERENT_VISIBILITY', '只能关联可见范围相同的相册', 403);
   }
-  await db.query(`INSERT INTO activity_albums(event_id,project_id,section_id) VALUES (?,?,?)
-    ON DUPLICATE KEY UPDATE section_id=?, detached=0, detached_by=NULL`, [eventId, projectId, sectionId, sectionId]);
-  await dao.record(db, ctx, eventId, body.eventId == null ? 'create' : 'attach', { projectId, sectionId });
+  await dao.bindAlbum(db, eventId, projectId, sectionId);
+  await dao.record(db, ctx, eventId, 'attach', { projectId, sectionId });
+  return { id: eventId };
+}
+
+async function createAndBind(db, ctx, projectId, sectionId, body) {
+  const name = field(body.name, '活动名称', 200).replace(/[\r\n]+/g, ' ');
+  const eventDate = date(body.date);
+  const eventId = await dao.createEventIfAbsent(db, ctx.scope, ctx.workspace.userId, projectId, sectionId, name, eventDate);
+  if (eventId == null) throw invalid('DUPLICATE_ACTIVITY', '此范围已有同名同日的活动，请选择已有活动', 409);
+  await dao.bindAlbum(db, eventId, projectId, sectionId);
+  await dao.record(db, ctx, eventId, 'create', { projectId, sectionId });
   return { id: eventId };
 }
 
@@ -201,9 +197,7 @@ async function detach(db, ctx, projectId, eventId) {
   const current = event.albums.find(a => a.projectId === projectId);
   if (!current) throw missing();
   // Only the last detaching editor can recover an otherwise unbound event.
-  await db.query('UPDATE activity_albums SET detached_by=NULL WHERE event_id=? AND detached=1', [eventId]);
-  await db.query('UPDATE activity_albums SET detached=1,detached_by=? WHERE project_id=? AND event_id=?',
-    [event.albums.length === 1 ? ctx.workspace.userId : null, projectId, eventId]);
+  await dao.detachAlbum(db, eventId, projectId, event.albums.length === 1 ? ctx.workspace.userId : null);
   await dao.record(db, ctx, eventId, 'detach', current);
   return { id: eventId };
 }
@@ -224,43 +218,58 @@ async function detail(db, ctx, eventId) {
 }
 
 async function candidates(db, ctx, eventId) {
-  const event = await detail(db, ctx, eventId);
+  const event = await getEvent(db, ctx, eventId);
   if (!event.canEdit) throw denied();
-  const urls = new Set(event.assets.map(a => a.url));
-  const articles = new Set(event.assets.map(a => a.articleId).filter(Boolean));
+  return { candidates: await eventCandidates(db, ctx, event) };
+}
+
+async function eventCandidates(db, ctx, event) {
+  const local = await candidatesForReview(db, ctx, event);
+  const intel = await suggestions(db, ctx, { eventIds: [event.id] });
+  return [...local, ...withoutDuplicates(intel.get(event.id) || [], local)];
+}
+
+async function candidatesForReview(db, ctx, event) {
+  const assets = await dao.assets(db, ctx.scope, event.id);
+  const urls = new Set(assets.map(a => a.url));
+  const articles = new Set(assets.map(a => a.articleId).filter(Boolean));
   const whole = event.albums.length === 1 && event.albums[0].sectionId == null
     ? await dao.project(db, event.albums[0].projectId) : null;
   const rows = await localCandidates(db, ctx, { id: event.id, name: event.name, date: event.date || whole?.albumDate,
     albumDescription: whole?.albumDescription,
     albumTitle: event.albums.map(a => a.title).join(' '),
     sectionName: event.albums.filter(a => !a.needsReview && a.sectionName).map(a => a.sectionName).join(' ') }, urls);
-  const local = rows.filter(c => !articles.has(c.articleId));
-  const intel = await suggestions(db, ctx, { eventIds: [eventId] });
-  return { candidates: [...local, ...withoutDuplicates(intel.get(eventId) || [], local)] };
+  return rows.filter(c => !articles.has(c.articleId));
 }
 
 async function add(db, ctx, eventId, body) {
-  await getEvent(db, ctx, eventId, true);
+  const event = await getEvent(db, ctx, eventId, true);
+  return addToEvent(db, ctx, event, body);
+}
+
+// A selected candidate comes only from discovery on the already locked event.
+async function addToEvent(db, ctx, event, body, selected) {
+  const eventId = event.id;
   let state = 'pending', articleId = null, revisionId = null, source = body;
   if (body.reportKey != null) {
     if (body.articleId != null || body.intelId != null || !['linked', 'excluded'].includes(body.state) ||
         typeof body.reportKey !== 'string' || !/^[0-9a-f]{64}$/.test(body.reportKey)) {
       throw invalid('INVALID_STATE', '请选择有效报道并确认或排除');
     }
-    const pending = await candidates(db, ctx, eventId);
-    const match = pending.candidates.find(row => row.reportKey === body.reportKey);
+    const match = selected ?? (await candidatesForReview(db, ctx, event)).find(row => row.reportKey === body.reportKey);
     source = match?.fromWeb ? match : match && ctx.reports?.get(match.url);
     if (!source) throw changed();
     state = body.state;
   } else if (body.intelId != null) {
     const intelId = id(body.intelId);
     if (body.articleId != null || !['linked', 'excluded'].includes(body.state)) throw invalid('INVALID_STATE', '请选择确认或排除');
-    const intel = await suggestions(db, ctx, { eventIds: [eventId] });
-    source = intel.get(eventId)?.find(row => row.intelId === intelId && row.version === body.version);
+    source = selected;
+    if (!source) {
+      const intel = await suggestions(db, ctx, { eventIds: [eventId] });
+      source = intel.get(eventId)?.find(row => row.intelId === intelId && row.version === body.version);
+    }
     if (!source) throw changed();
-    const [[current]] = await db.query('SELECT version FROM activity_intel_articles WHERE scope_key=? AND id=? FOR UPDATE',
-      [ctx.scope, intelId]);
-    if (current?.version !== source.version) throw changed();
+    if (await dao.lockIntelVersion(db, ctx.scope, intelId) !== source.version) throw changed();
     state = body.state;
   } else if (body.articleId != null) {
     articleId = id(body.articleId);
@@ -278,18 +287,12 @@ async function add(db, ctx, eventId, body) {
 
 async function insertAsset(db, ctx, eventId, a, state,
   { articleId = null, revisionId = null, intelId, version, webKey } = {}) {
-  const [result] = await db.query(`INSERT INTO activity_assets
-    (event_id,article_id,revision_id,channel,title,source_url,url_hash,published_at,summary,state)
-    VALUES (?,?,?,?,?,?,?,?,?,?)`,
-  [eventId, articleId, revisionId, a.channel, a.title, a.url, hash(a.url), a.publishedAt, a.summary, state]);
-  if (intelId) {
-    await db.query('INSERT INTO activity_intel_reviews(asset_id,intel_id,version) VALUES (?,?,?)',
-      [result.insertId, intelId, version]);
-  }
-  if (webKey) await web.recordReview(db, result.insertId, webKey);
-  if (state === 'linked') await archiveLinked(db, ctx, eventId, result.insertId);
-  await dao.record(db, ctx, eventId, state, { assetId: result.insertId });
-  return { id: result.insertId, state };
+  const assetId = await dao.createAsset(db, eventId, a, { state, articleId, revisionId, urlHash: hash(a.url) });
+  if (intelId) await dao.recordIntelReview(db, assetId, intelId, version);
+  if (webKey) await web.recordReview(db, assetId, webKey);
+  if (state === 'linked') await archiveLinked(db, ctx, eventId, assetId);
+  await dao.record(db, ctx, eventId, state, { assetId });
+  return { id: assetId, state };
 }
 
 async function update(db, ctx, eventId, assetId, { state, previousState }) {
@@ -304,7 +307,7 @@ async function update(db, ctx, eventId, assetId, { state, previousState }) {
 }
 
 async function changeState(db, ctx, eventId, assetId, state) {
-  await db.query('UPDATE activity_assets SET state=? WHERE id=? AND event_id=?', [state, assetId, eventId]);
+  await dao.setAssetState(db, eventId, assetId, state);
   if (state === 'linked') await archiveLinked(db, ctx, eventId, assetId);
   await dao.record(db, ctx, eventId, state, { assetId });
   return { id: assetId, state };
@@ -314,7 +317,7 @@ async function articleTarget(db, ctx, projectId, body) {
   const event = await getEvent(db, ctx, id(body.eventId), true);
   if (!event.albums.some(a => a.projectId === projectId)) throw missing();
   if (body.version !== targetVersion(event)) throw changed();
-  return event.id;
+  return event;
 }
 
 // This is an explicit editorial decision in the album, separate from submitting
@@ -322,14 +325,16 @@ async function articleTarget(db, ctx, projectId, body) {
 async function linkArticle(db, ctx, projectId, body) {
   const project = await album(db, ctx, projectId, true);
   const url = normalizeUrl(body.url);
-  let eventId;
+  let event;
   if (body.eventId != null) {
-    eventId = await articleTarget(db, ctx, projectId, body);
+    event = await articleTarget(db, ctx, projectId, body);
   } else {
     if (await dao.hasBinding(db, projectId)) throw changed();
     const { date } = albumClues({ name: project.name, date: project.albumDate, albumDescription: project.albumDescription });
-    ({ id: eventId } = await attach(db, ctx, projectId, { name: project.name, date: project.albumDate || date }));
+    const { id: eventId } = await createAndBind(db, ctx, projectId, null, { name: project.name, date: project.albumDate || date });
+    event = await getEvent(db, ctx, eventId, true);
   }
+  const eventId = event.id;
   const existing = await dao.byUrl(db, eventId, hash(url));
   if (body.previousState != null && body.previousState !== existing?.state) throw changed();
   if (existing) {
@@ -341,14 +346,14 @@ async function linkArticle(db, ctx, projectId, body) {
   }
   // Reuse a matching source's snapshot and provenance. Never fetch a pasted URL
   // or accept source IDs, HTML, or image URLs from the form.
-  const match = (await candidates(db, ctx, eventId)).candidates.find(item => item.url === url);
-  if (match) return add(db, ctx, eventId, { ...match, state: 'linked' });
+  const match = (await eventCandidates(db, ctx, event)).find(item => item.url === url);
+  if (match) return addToEvent(db, ctx, event, { ...match, state: 'linked' }, match);
   return insertAsset(db, ctx, eventId, assetValues(body), 'linked');
 }
 
 async function unlinkArticle(db, ctx, projectId, assetId, body) {
   await album(db, ctx, projectId, true);
-  const eventId = await articleTarget(db, ctx, projectId, body);
+  const { id: eventId } = await articleTarget(db, ctx, projectId, body);
   const [asset] = await dao.assets(db, ctx.scope, eventId, assetId, true);
   if (!asset) throw missing();
   if (asset.state !== 'linked') throw changed();

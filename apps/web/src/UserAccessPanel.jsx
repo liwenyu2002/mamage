@@ -1,6 +1,7 @@
 import React from 'react';
 import { Building2 } from 'lucide-react';
-import { Button, GlassSelect, Input } from './ui';
+import { Button, Input } from './ui';
+import GlassSelect from './ui/GlassSelect';
 import { IconChevronLeft, IconChevronRight, IconSearch, IconSliders } from './ui/icons';
 import { request } from './services/request';
 import './UserAccessPanel.css';

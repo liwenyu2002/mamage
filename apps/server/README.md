@@ -63,7 +63,7 @@ npm run face:backfill -- --limit=100 --orgId=1
 - 同人容易被拆分时，可调低 `FACE_CLUSTER_MATCH_THRESHOLD`（例如 `0.32~0.40`）。
 - `--resetOrg=1` 会清空指定组织的全部人脸和人物档案，随后只回填本次参数选中的照片。检测到人工归属、人物分离或已整理的档案时，会保留记录并停止重置。普通回填仍可处理缺少人脸记录的照片。
 - 支持手动人物合并：`POST /api/persons/merge`。
-- 支持按组织在线调阈值（持久化 DB）：`GET/POST /api/faces/cluster/config`。
+- 可查询当前组织生效的人脸聚类阈值：`GET /api/faces/cluster/config`。
 
 ## 2.3 配置环境变量
 

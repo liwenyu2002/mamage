@@ -3,7 +3,8 @@ import { seekMediaTime } from './utils/videoTime';
 import { SearchMatchEvidence } from './SearchFeedback';
 import { createPortal } from 'react-dom';
 import { ViewerInfoPanel } from './ui/ViewerControls';
-import { IconClose, IconListView } from './ui/icons';
+import { IconChevronLeft, IconChevronRight, IconClose, IconListView } from './ui/icons';
+import { getMediaKind, getPhotoRecordId } from './utils/photoMedia';
 import { readPhotoTags } from './utils/photoTags';
 import PhotoDescription from './PhotoDescription';
 import useMediaViewerDialog from './useMediaViewerDialog';
@@ -15,12 +16,46 @@ import './mediaViewer.css';
 
 const loadErrors = { original: '原图暂时无法显示，已切回缩略图', image: '照片加载失败', video: '视频加载失败' };
 
-function PhotoPreviewOverlay({ visible, src, originalSrc, videoSrc, mediaType, title, metadata, descriptionLabel, tagLimit, showEvidence = true, statusContent, initialOriginal = false, initialDetails, onClose, children }) {
+export function findMePreviewTarget(photos, picked, allMatches) {
+  const indexes = new Map(photos.map((photo, index) => [getPhotoRecordId(photo), index]));
+  const pickedId = String(picked.photoId);
+  const matches = allMatches.filter(match => match.thumbUrl || match.url);
+  const position = matches.findIndex(match => String(match.photoId) === pickedId);
+  // Album search can replace the gallery while match URLs still cover the authorized album.
+  if (position >= 0 && matches.some(match => !indexes.has(String(match.photoId)))) return { matches, position };
+  return { index: indexes.get(pickedId), indexes: allMatches.map(match => indexes.get(String(match.photoId))).filter(index => index != null) };
+}
+
+export function FindMePhotoPreview({ matches, position: initialPosition, onClose }) {
+  const [position, setPosition] = React.useState(initialPosition);
+  const match = matches[position];
+  const mediaType = getMediaKind(match);
+  const onMove = matches.length > 1
+    ? step => setPosition(current => (current + step + matches.length) % matches.length)
+    : undefined;
+  return <PhotoPreviewOverlay mediaKey={match.photoId} visible title={match.title}
+    src={match.thumbUrl} originalSrc={mediaType === 'image' ? match.url : undefined}
+    videoSrc={mediaType === 'video' ? match.url : undefined} mediaType={mediaType} initialDetails={false} showEvidence={false}
+    onMove={onMove} onClose={onClose} />;
+}
+
+function PhotoPreviewOverlay({ visible, mediaKey, src, originalSrc, videoSrc, mediaType, title, metadata, descriptionLabel, tagLimit, showEvidence = true, statusContent, initialOriginal = false, initialDetails, onClose, onMove, children }) {
   const { originalFilename, description, descriptionSource, tags, tagsSource, detailedDescription, ocrText } = metadata || {};
-  const [detailsVisible, setDetailsVisible] = React.useState(() => initialDetails ?? (typeof window !== 'undefined' && window.innerWidth > 900));
+  const defaultDetails = initialDetails ?? (typeof window !== 'undefined' && window.innerWidth > 900);
+  const [detailsVisible, setDetailsVisible] = React.useState(defaultDetails);
   const [original, setOriginal] = React.useState(initialOriginal);
   const [error, setError] = React.useState('');
   const [attempt, setAttempt] = React.useState(0);
+  const [previousMediaKey, setPreviousMediaKey] = React.useState(mediaKey);
+  // Reset the photo's controls without remounting the dialog or its focused button.
+  if (mediaKey !== previousMediaKey) {
+    setPreviousMediaKey(mediaKey);
+    setDetailsVisible(defaultDetails);
+    setOriginal(initialOriginal);
+    setError('');
+    setAttempt(0);
+  }
+  const mediaAttemptKey = `${mediaKey ?? ''}:${attempt}`;
   const videoRef = React.useRef(null);
   const detailsToggle = React.useRef(null);
   const detailsId = React.useId();
@@ -32,12 +67,12 @@ function PhotoPreviewOverlay({ visible, src, originalSrc, videoSrc, mediaType, t
   const canSwitchOriginal = !statusContent && !video && originalSrc && src && originalSrc !== src;
   const open = visible && Boolean(statusContent || hasMedia);
   const appearance = useViewerAppearance();
-  const { dialogRef, closeButtonRef } = useMediaViewerDialog(open, onClose);
+  const { dialogRef, closeButtonRef } = useMediaViewerDialog(open, onClose, onMove);
   const hasVideoPlayer = open && video && !statusContent && Boolean(videoSrc);
   React.useLayoutEffect(() => {
     const player = videoRef.current;
     return () => player?.pause();
-  }, [hasVideoPlayer, videoSrc, attempt]);
+  }, [hasVideoPlayer, videoSrc, mediaAttemptKey]);
   const evidence = showEvidence ? metadata?.matchEvidence : null;
   const transcriptStart = evidence?.source === 'transcript' ? evidence.startSeconds : null;
   React.useLayoutEffect(() => {
@@ -62,7 +97,7 @@ function PhotoPreviewOverlay({ visible, src, originalSrc, videoSrc, mediaType, t
       player.removeEventListener('loadedmetadata', position);
       player.removeEventListener('canplay', onPlayable);
     };
-  }, [hasVideoPlayer, videoSrc, attempt, transcriptStart]);
+  }, [hasVideoPlayer, videoSrc, mediaAttemptKey, transcriptStart]);
   if (!open) return null;
   const retry = () => { setError(''); setAttempt(value => value + 1); };
   const onImageError = () => {
@@ -81,10 +116,10 @@ function PhotoPreviewOverlay({ visible, src, originalSrc, videoSrc, mediaType, t
             <div className="viewer-carousel" style={{ width: '100%' }}><div className="viewer-slide is-active" style={{ width: '100%' }}>
               {statusContent ? <div className="viewer-preview-status" role="status">{statusContent}</div>
                 : video ? (videoSrc
-                ? <video key={attempt} ref={videoRef} src={videoSrc} poster={src || undefined} controls playsInline preload="metadata"
+                ? <video key={mediaAttemptKey} ref={videoRef} src={videoSrc} poster={src || undefined} controls playsInline preload="metadata"
                     aria-label={title || '视频预览'} className="viewer-carousel-img viewer-carousel-video" onError={() => setError('video')} />
                 : <p role="status">暂无可播放的视频</p>)
-                : <img key={attempt} src={imageSrc} alt={description || title || '照片预览'} className="viewer-carousel-img" onError={onImageError} />}
+                : <img key={mediaAttemptKey} src={imageSrc} alt={description || title || '照片预览'} className="viewer-carousel-img" onError={onImageError} />}
               {canSwitchOriginal && (
                 <GlassButton material="clear" size="sm" pull={false} className="viewer-preview-original"
                   aria-pressed={original} onClick={() => { setError(''); setOriginal(value => !value); }}>
@@ -98,7 +133,7 @@ function PhotoPreviewOverlay({ visible, src, originalSrc, videoSrc, mediaType, t
           </div>
         </div>
         <div className="viewer-dock" onClick={event => event.stopPropagation()}>
-          <ViewerInfoPanel id={detailsId} photoKey={metadata?.id || src || title} mediaLabel={mediaLabel} filename={originalFilename || metadata?.title || title}
+          <ViewerInfoPanel id={detailsId} photoKey={mediaKey ?? (metadata?.id || src || title)} mediaLabel={mediaLabel} filename={originalFilename || metadata?.title || title}
             open={showDetails} onClose={() => {
               setDetailsVisible(false);
               detailsToggle.current?.focus({ preventScroll: true });
@@ -116,6 +151,14 @@ function PhotoPreviewOverlay({ visible, src, originalSrc, videoSrc, mediaType, t
               <GlassButtonGroupItem ref={closeButtonRef} reveal="关闭" aria-label="关闭预览" title="关闭预览" onClick={onClose}>
                 <IconClose aria-hidden="true" />
               </GlassButtonGroupItem>
+              {onMove && <>
+                <GlassButtonGroupItem reveal="上一张" aria-label="上一张" onClick={() => onMove(-1)}>
+                  <IconChevronLeft aria-hidden="true" />
+                </GlassButtonGroupItem>
+                <GlassButtonGroupItem reveal="下一张" aria-label="下一张" onClick={() => onMove(1)}>
+                  <IconChevronRight aria-hidden="true" />
+                </GlassButtonGroupItem>
+              </>}
               {hasMedia && (
                 <GlassButtonGroupItem ref={detailsToggle} reveal="信息" aria-label={showDetails ? '隐藏信息' : '显示信息'}
                   title={showDetails ? '隐藏信息' : '显示信息'} aria-expanded={showDetails} aria-controls={detailsId}

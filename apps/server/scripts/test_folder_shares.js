@@ -166,6 +166,35 @@ test('anonymous share ZIPs use shared originals and playable videos within the a
   });
 });
 
+test('public share expiry agrees across the gallery, media and ZIP endpoints', async () => {
+  const f = fixture();
+  f.db.exec(`INSERT INTO share_links(id,code,share_type,project_id,organization_id,unit_id,sync_mode,expires_at)
+    VALUES(90,'no-expiry','project',76,2,1,'approval',NULL),
+          (91,'legacy-no-expiry','project',77,2,NULL,'automatic',NULL);
+    INSERT INTO share_link_items(share_id,photo_id,sort_order) VALUES(90,1,0);
+    UPDATE photos SET unit_id=NULL, url='/uploads/legacy-two.jpg', thumb_url=NULL WHERE id=2;`);
+  await serve(f, async call => {
+    const issue = (code, photoId) => call('/share/' + code + '/download-ticket', {
+      method: 'POST', body: { photoIds: [photoId] }, user: null,
+    });
+    const expired = await call('/share/no-expiry', { user: null });
+    assert.equal(expired.status, 410);
+    assert.equal(expired.body.error, 'EXPIRED');
+    const expiredUrl = new URL(f.mediaAcl.buildShareOriginalUrl('/uploads/units/1/one.jpg', { shareId: 90, photoId: 1 }));
+    assert.equal(await f.mediaAcl.authorizeMediaKey('uploads/units/1/one.jpg', expiredUrl.searchParams.get('ma'), f.pool), false);
+    assert.equal((await issue('no-expiry', 1)).status, 410);
+    assert.equal((await call('/share/no-expiry/pending', { role: 'manager' })).status, 404);
+    assert.deepEqual((await call('/share/mine')).body, []);
+    const legacy = await call('/share/legacy-no-expiry', { user: null });
+    assert.equal(legacy.status, 200);
+    assert.equal(legacy.body.remainingSeconds, null);
+    assert.deepEqual(legacy.body.photos.map(photo => photo.id), [2]);
+    const token = new URL(legacy.body.photos[0].url).searchParams.get('ma');
+    assert.equal(await f.mediaAcl.authorizeMediaKey('uploads/legacy-two.jpg', token, f.pool), true);
+    assert.equal((await issue('legacy-no-expiry', 2)).status, 200);
+  });
+});
+
 test('own-only covers and counts stay scoped in the desktop, shared album, and received folder', async () => {
   const f = fixture();
   f.db.exec(`INSERT INTO photos(id,organization_id,unit_id,project_id,photographer_id,type,title,url,thumb_url)
@@ -461,14 +490,37 @@ test('public folder links preserve approval, bounded browsing, safe metadata and
   });
 });
 
+test('pending counts only include photos from folder albums that still have a live grant', async () => {
+  const f = fixture();
+  await serve(f, async call => {
+    const created = await create(call, { mode: 'public' });
+    assert.equal(created.status, 201);
+    const { code } = created.body;
+    f.db.exec(`INSERT INTO photos(id,organization_id,unit_id,project_id,type,title)
+      VALUES(4,2,1,76,'normal','Active album'),(5,2,1,77,'normal','Expired album');
+      UPDATE internal_shares SET expires_at='2020-01-01' WHERE project_id=77;
+      INSERT INTO internal_shares(folder_share_id, project_id)
+        SELECT folder_share_id, project_id FROM internal_shares WHERE project_id=76;`);
+    const pending = await call('/share/' + code + '/pending', { role: 'manager' });
+    assert.equal(pending.status, 200);
+    assert.deepEqual(pending.body.photos.map(photo => photo.id), [4]);
+    const mine = await call('/share/mine?folderId=root');
+    assert.equal(mine.status, 200);
+    assert.deepEqual(mine.body.map(link => [link.code, link.pendingCount]), [[code, 1]]);
+    f.db.exec("UPDATE folder_shares SET expires_at='2020-01-01'");
+    assert.equal((await call('/share/' + code, { user: null })).status, 404);
+    assert.deepEqual((await call('/share/mine?folderId=root')).body, []);
+  });
+});
+
 test('an older album or folder link remains visible among newer links from the unit', async () => {
   const f = fixture();
   await serve(f, async call => {
     const folder = await create(call, {mode:'public'});
     assert.equal(folder.status, 201);
     const add = f.db.prepare(`INSERT INTO share_links
-      (code, share_type, project_id, organization_id, unit_id, sync_mode, created_at)
-      VALUES (?, 'project', ?, 2, 1, 'automatic', ?)`);
+      (code, share_type, project_id, organization_id, unit_id, sync_mode, created_at, expires_at)
+      VALUES (?, 'project', ?, 2, 1, 'automatic', ?, '2099-01-01')`);
     add.run('old-album-link', 76, '2025-01-01');
     for (let i = 0; i < 105; i++) add.run('recent-' + i, 77, '2026-10-23');
     const codes = async path => {

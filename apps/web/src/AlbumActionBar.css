@@ -334,7 +334,7 @@
 :root .detail-bottom-nav--adaptive button:not(:disabled):active { transform: scale(.94); }
 :root .detail-bottom-nav--adaptive button:focus-visible { outline: 2px solid var(--glass-ink); outline-offset: 3px; }
 .detail-bottom-nav--adaptive.is-morphing .detail-bottom-upload { animation: album-dock-hop var(--glass-duration) ease-out; }
-.detail-bottom-nav--adaptive.is-morphing .detail-bottom-nav-item--select > span { animation: album-dock-label var(--glass-duration) ease both; }
+.detail-bottom-nav--adaptive.is-morphing .detail-bottom-nav-item--select > span { animation: album-dock-label var(--glass-duration) ease; }
 @keyframes album-dock-hop { 0%, 80%, 100% { transform: translateY(0); } 20% { transform: translateY(-28px); } }
 @keyframes album-dock-label { 0%, 32% { opacity: 0; } 62%, 100% { opacity: 1; } }
 :root[data-glass-theme='dark'] .detail-bottom-nav--adaptive,

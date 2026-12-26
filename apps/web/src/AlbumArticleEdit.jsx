@@ -1,6 +1,7 @@
 import React from 'react';
 import AlbumFormModal from './AlbumFormModal';
-import { Button, GlassSelect, Input } from './ui';
+import { Button, Input } from './ui';
+import GlassSelect from './ui/GlassSelect';
 import { activityRequest } from './activityAssetsApi';
 import { publicArticleUrl } from './utils/activityIntelImport';
 import './ActivityAssetsPanel.css';

@@ -1,7 +1,7 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const { Readable } = require('node:stream');
-const { sandbox, addPhotoFields } = require('./test_activity_assets_mysql');
+const { sandbox, addPhotoFields, activityDbTest } = require('./test_activity_assets_mysql');
 const { configuredWebScopes, deepseekKey } = require('../lib/activity_web_config');
 const { createDeepseek } = require('../lib/activity_web_deepseek');
 const { fetchWebContent } = require('../lib/activity_article_content');
@@ -23,7 +23,6 @@ test('web discovery requires opt-in, an explicit scope, a valid budget and its o
   await assert.rejects(deepseekKey({ DEEPSEEK_API_KEY_FILE: 'relative', DEEPSEEK_API_KEY: 'fallback' }));
 });
 
-const dbTest = { skip: !process.env.MAMAGE_ACTIVITY_TEST_SOCKET };
 const name = '潮汐大讲堂 · 第十六期', date = '2026-06-01';
 const hour = 3600000;
 const title = '海岚大学第16期潮汐大讲堂开讲';
@@ -46,7 +45,7 @@ function apiFor(base) {
   };
 }
 
-test('new albums run immediately, then wait at least 12h even with legacy deadlines', dbTest, async () => {
+test('new albums run immediately, then wait at least 12h even with legacy deadlines', activityDbTest, async () => {
   const scopes = scopesFor(config);
   await sandbox(async pool => {
     const db = await pool.getConnection();
@@ -75,7 +74,7 @@ test('new albums run immediately, then wait at least 12h even with legacy deadli
   }, new Map(), null, new Map(), null, scopes);
 });
 
-test('pasting a discovered link reuses its archive and removing it keeps it out of later web rounds', dbTest, async () => {
+test('pasting a discovered link reuses its archive and removing it keeps it out of later web rounds', activityDbTest, async () => {
   const scopes = scopesFor(config);
   await sandbox(async (pool, base) => {
     const api = apiFor(base), db = await pool.getConnection();
@@ -118,7 +117,7 @@ test('pasting a discovered link reuses its archive and removing it keeps it out 
   }, new Map(), null, new Map(), null, scopes);
 });
 
-test('a WeChat result from web discovery keeps the verified layout through review without sending markup to the model', dbTest, async () => {
+test('a WeChat result from web discovery keeps the verified layout through review without sending markup to the model', activityDbTest, async () => {
   const scopes = scopesFor(config);
   await sandbox(async (pool, base) => {
     const api = apiFor(base);
@@ -159,7 +158,7 @@ test('a WeChat result from web discovery keeps the verified layout through revie
   }, new Map(), null, new Map(), null, scopes);
 });
 
-test('discovery → private suggestions → manual confirmation → ordered archive → scoped search and next round', dbTest, async () => {
+test('discovery → private suggestions → manual confirmation → ordered archive → scoped search and next round', activityDbTest, async () => {
   const scopes = scopesFor(config);
   await sandbox(async (pool, base) => {
     const api = apiFor(base);
@@ -256,7 +255,7 @@ test('discovery → private suggestions → manual confirmation → ordered arch
   }, new Map(), null, new Map(), null, scopes);
 });
 
-test('once an edition is confirmed, a different edition in the same batch becomes ineligible even with a saved key', dbTest, async () => {
+test('once an edition is confirmed, a different edition in the same batch becomes ineligible even with a saved key', activityDbTest, async () => {
   const scopes = scopesFor(config);
   await sandbox(async (pool, base) => {
     const api = apiFor(base), db = await pool.getConnection();
@@ -283,7 +282,7 @@ test('once an edition is confirmed, a different edition in the same batch become
   }, new Map(), null, new Map(), null, scopes);
 });
 
-test('alternate queries always check the top two results and rotate coverage of lower ranks', dbTest, async () => {
+test('alternate queries always check the top two results and rotate coverage of lower ranks', activityDbTest, async () => {
   const scopes = scopesFor(config);
   await sandbox(async pool => {
     const db = await pool.getConnection();
@@ -311,7 +310,7 @@ test('alternate queries always check the top two results and rotate coverage of 
   }, new Map(), null, new Map(), null, scopes);
 });
 
-test('unbound album hints survive a matching attachment, reviewed sources stay scoped, errors and stale work fail closed', dbTest, async () => {
+test('unbound album hints survive a matching attachment, reviewed sources stay scoped, errors and stale work fail closed', activityDbTest, async () => {
   const scopes = scopesFor({ ...config, dailyLimit: 10 });
   await sandbox(async (pool, base) => {
     const db = await pool.getConnection();
@@ -353,7 +352,7 @@ test('unbound album hints survive a matching attachment, reviewed sources stay s
   }, new Map(), null, new Map(), null, scopes);
 });
 
-test('discover by photo day → match an alias by image sequence → recheck evidence before linking', dbTest, async () => {
+test('discover by photo day → match an alias by image sequence → recheck evidence before linking', activityDbTest, async () => {
   const scopes = scopesFor(config);
   await sandbox(async (pool, base) => {
     const db = await pool.getConnection(), api = apiFor(base);
@@ -416,7 +415,7 @@ test('discover by photo day → match an alias by image sequence → recheck evi
   }, new Map(), null, new Map(), null, scopes);
 });
 
-test('missing visual service preserves the strict text path and cannot invent alias support', dbTest, async () => {
+test('missing visual service preserves the strict text path and cannot invent alias support', activityDbTest, async () => {
   const scopes = scopesFor(config);
   await sandbox(async (pool, base) => {
     const db = await pool.getConnection();

@@ -1,4 +1,5 @@
 import { readErrorBody } from './httpError.mjs';
+import { requestDeadline } from './requestDeadline';
 import { confirmDirectUpload, markUploadUnconfirmed, requireUploadReceipt } from './uploadReceipt';
 import { mapConcurrent } from '../../../server/lib/editor_shared/mapConcurrent.mjs';
 import { assertCurrentSession, getToken, sessionHeaders } from './sessionToken';
@@ -16,7 +17,10 @@ const DEFAULT_UPLOAD_CONCURRENCY = Math.max(1, Number(
 ));
 const FRONTEND_MAX_VIDEO_UPLOAD_BYTES = MAX_VIDEO_UPLOAD_BYTES;
 const FRONTEND_MAX_VIDEO_UPLOAD_TEXT = MAX_VIDEO_UPLOAD_TEXT;
-const PHOTO_UPLOAD_CONFIRMATION_TIMEOUT_MS = 120000;
+const UPLOAD_CONFIRMATION_TIMEOUT_MS = 120000;
+const UPLOAD_IDLE_TIMEOUT_MS = 120000;
+// The multipart API fallback may run faststart and two poster attempts before responding.
+const VIDEO_API_CONFIRMATION_TIMEOUT_MS = 15 * 60 * 1000;
 const DEFAULT_LAN_UPLOAD_API_BASES = [];
 const UPLOAD_PROBE_TIMEOUT_MS = Math.max(250, Number(
   typeof window !== 'undefined' && window.__MAMAGE_UPLOAD_PROBE_TIMEOUT_MS__ || 800
@@ -191,7 +195,8 @@ function resolveUploadApiUrl(path, uploadApiBase = '') {
 
 async function requestUploadJson(path, options = {}, uploadApiBase = '') {
   const base = normalizeApiBase(uploadApiBase);
-  if (!base) return request(path, options);
+  const timeoutMs = path.endsWith('/complete') ? UPLOAD_CONFIRMATION_TIMEOUT_MS : 30000;
+  if (!base) return request(path, { ...options, timeoutMs });
 
   const method = (options.method || 'GET').toUpperCase();
   let url = resolveUploadApiUrl(path, base);
@@ -208,18 +213,25 @@ async function requestUploadJson(path, options = {}, uploadApiBase = '') {
   } else if (options.data !== undefined) {
     fetchOpts.body = JSON.stringify(options.data);
   }
-  const resp = await fetch(url, fetchOpts);
-  const text = await resp.text();
-  assertCurrentSession(token);
-  if (!resp.ok) {
-    const err = new Error(`Request failed ${resp.status} ${resp.statusText}`);
-    err.status = resp.status;
-    err.body = text;
-    throw err;
+  const deadline = requestDeadline(options.signal, timeoutMs);
+  try {
+    const resp = await fetch(url, { ...fetchOpts, signal: deadline.signal });
+    const text = await resp.text();
+    assertCurrentSession(token);
+    if (!resp.ok) {
+      const err = new Error(`Request failed ${resp.status} ${resp.statusText}`);
+      err.status = resp.status;
+      err.body = text;
+      throw err;
+    }
+    const ct = resp.headers.get('content-type') || '';
+    if (ct.includes('application/json')) return text ? JSON.parse(text) : {};
+    return text;
+  } catch (error) {
+    throw deadline.error(error);
+  } finally {
+    deadline.close();
   }
-  const ct = resp.headers.get('content-type') || '';
-  if (ct.includes('application/json')) return text ? JSON.parse(text) : {};
-  return text;
 }
 
 function emitUploadProgress(onProgress, event) {
@@ -243,49 +255,60 @@ function readHeader(headersText, name) {
 }
 
 async function requestWithUploadProgress({ url, method = 'POST', headers = {}, body, withCredentials = false,
-  onProgress, onUploadComplete, confirmationTimeoutMs = 0 }) {
+  onProgress, onUploadComplete, confirmationTimeoutMs = UPLOAD_CONFIRMATION_TIMEOUT_MS }) {
   if (typeof XMLHttpRequest === 'undefined') {
-    const resp = await fetch(url, {
-      method,
-      headers,
-      body,
-      credentials: withCredentials ? 'include' : 'same-origin'
-    });
-    const responseText = await resp.text();
-    emitUploadProgress(onProgress, { loaded: 1, total: 1 });
-    return {
-      status: resp.status,
-      statusText: resp.statusText,
-      responseText,
-      headers: ''
-    };
+    const deadline = requestDeadline(undefined, UPLOAD_IDLE_TIMEOUT_MS + confirmationTimeoutMs);
+    try {
+      const resp = await fetch(url, {
+        method,
+        headers,
+        body,
+        credentials: withCredentials ? 'include' : 'same-origin',
+        signal: deadline.signal,
+      });
+      onUploadComplete?.();
+      const responseText = await resp.text();
+      emitUploadProgress(onProgress, { loaded: 1, total: 1 });
+      return { status: resp.status, statusText: resp.statusText, responseText, headers: '' };
+    } catch (error) {
+      throw deadline.error(error);
+    } finally {
+      deadline.close();
+    }
   }
 
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest();
-    let confirmationTimer;
+    let timer, sentBytes = 0, uploadComplete = false;
+    function armTimer(timeoutMs, message) {
+      clearTimeout(timer);
+      timer = setTimeout(() => {
+        reject(Object.assign(new Error(message), { status: 0 }));
+        xhr.abort();
+      }, timeoutMs);
+    }
     xhr.open(method, url, true);
     xhr.withCredentials = !!withCredentials;
     Object.entries(headers || {}).forEach(([key, value]) => {
       if (value !== undefined && value !== null) xhr.setRequestHeader(key, String(value));
     });
     xhr.upload.onprogress = (event) => {
+      if (!uploadComplete && event.loaded > sentBytes) {
+        sentBytes = event.loaded;
+        armTimer(UPLOAD_IDLE_TIMEOUT_MS, '上传传输超时');
+      }
       emitUploadProgress(onProgress, {
         loaded: event.loaded,
         total: event.lengthComputable ? event.total : 0
       });
     };
     xhr.upload.onload = () => {
-      if (confirmationTimeoutMs > 0) {
-        confirmationTimer = setTimeout(() => {
-          reject(new Error('上传确认超时'));
-          xhr.abort();
-        }, confirmationTimeoutMs);
-      }
-      if (typeof onUploadComplete === 'function') onUploadComplete();
+      uploadComplete = true;
+      armTimer(confirmationTimeoutMs, '上传确认超时');
+      onUploadComplete?.();
     };
     xhr.onload = () => {
-      clearTimeout(confirmationTimer);
+      clearTimeout(timer);
       resolve({
         status: xhr.status,
         statusText: xhr.statusText,
@@ -294,24 +317,23 @@ async function requestWithUploadProgress({ url, method = 'POST', headers = {}, b
       });
     };
     xhr.onerror = () => {
-      clearTimeout(confirmationTimer);
+      clearTimeout(timer);
       const err = new Error('Network error during upload');
       err.status = xhr.status || 0;
       err.body = xhr.responseText || '';
       reject(err);
     };
-    xhr.ontimeout = () => {
-      clearTimeout(confirmationTimer);
-      const err = new Error('Upload timed out');
-      err.status = xhr.status || 0;
-      err.body = xhr.responseText || '';
-      reject(err);
-    };
     xhr.onabort = () => {
-      clearTimeout(confirmationTimer);
+      clearTimeout(timer);
       reject(new Error('上传请求已取消'));
     };
-    xhr.send(body);
+    armTimer(UPLOAD_IDLE_TIMEOUT_MS, '上传传输超时');
+    try {
+      xhr.send(body);
+    } catch (error) {
+      clearTimeout(timer);
+      reject(error);
+    }
   });
 }
 
@@ -420,20 +442,8 @@ async function getFacePersonInfo({ faceId, personId, projectId, reviewCandidates
   if (projectId != null && String(projectId).trim()) q.projectId = String(projectId).trim();
 
   const encoded = encodeURIComponent(sid || pid);
-  const urls = sid ? [`/api/faces/${encoded}/person`, `/api/faces/${encoded}`] : [`/api/persons/${encoded}`];
-  urls.push('/api/faces/person', '/api/faces/profile');
-  if (!sid) urls.push(`/api/persons/${encoded}/photos`);
-
-  let lastErr;
-  for (const url of urls) {
-    try {
-      return await request(url, { method: 'GET', data: q, signal });
-    } catch (e) {
-      if (signal?.aborted || ![404, 405].includes(e?.status)) throw e;
-      lastErr = e;
-    }
-  }
-  throw lastErr || new Error('getFacePersonInfo failed');
+  const path = sid ? `/api/faces/${encoded}/person` : `/api/persons/${encoded}`;
+  return request(path, { method: 'GET', data: q, signal });
 }
 
 function getFaceAvatar(faceId, { signal } = {}) {
@@ -559,17 +569,6 @@ async function splitPerson({ personId, moveFaceIds, seedFaceIds, keepFaceIds, ad
 async function getFaceClusterConfig() {
   return request('/api/faces/cluster/config', {
     method: 'GET'
-  });
-}
-
-async function updateFaceClusterConfig(matchThreshold) {
-  const threshold = Number(matchThreshold);
-  if (!Number.isFinite(threshold)) {
-    throw new Error('updateFaceClusterConfig: matchThreshold must be a number');
-  }
-  return request('/api/faces/cluster/config', {
-    method: 'POST',
-    data: { matchThreshold: threshold }
   });
 }
 
@@ -860,7 +859,7 @@ async function uploadViaDirectCos(file, fields, { onProgress, uploadApiBase = ''
     if (failedUpload) {
       const error = failedUpload.reason;
       // A signed storage request may be blocked by the browser. This is before registration.
-      if (error.status === 0 || error.name === 'TypeError') error.directPhotoTransportFailed = true;
+      if (error.status === 0 || error.status === 408 || error.name === 'TypeError') error.directPhotoTransportFailed = true;
       throw error;
     }
 
@@ -912,7 +911,7 @@ async function uploadViaApi(formData, { onProgress, file, uploadApiBase = '' } =
         else report('uploading', event.loaded);
       },
       onUploadComplete:finishTransfer,
-      confirmationTimeoutMs: path.endsWith('/photo') ? PHOTO_UPLOAD_CONFIRMATION_TIMEOUT_MS : 0,
+      confirmationTimeoutMs: path.endsWith('/photo') ? UPLOAD_CONFIRMATION_TIMEOUT_MS : VIDEO_API_CONFIRMATION_TIMEOUT_MS,
     });
     if (response.status < 200 || response.status >= 300) {
       const error = new Error(`上传请求失败（${response.status}）`);
@@ -925,7 +924,11 @@ async function uploadViaApi(formData, { onProgress, file, uploadApiBase = '' } =
     emitUploadProgress(onProgress, {file:target, phase:'done', status:'fulfilled', loaded:total, total});
     return receipt;
   } catch (error) {
-    if (error.status >= 500 || (transferred && !error.status)) throw markUploadUnconfirmed(error);
+    // Fetch does not expose upload progress, so a transport failure may happen after registration.
+    const mayHaveTransferred = transferred || typeof XMLHttpRequest === 'undefined';
+    if (error.status >= 500 || (mayHaveTransferred && (!error.status || error.status === 408))) {
+      throw markUploadUnconfirmed(error);
+    }
     throw error;
   }
 }
@@ -957,6 +960,21 @@ function isNetworkLevelError(err) {
   return status === 0 || !Number.isFinite(status);
 }
 
+// Let active requests settle before the caller aborts their shared storage session.
+async function runVideoPartWorkers(count, work) {
+  let failed = false, failure;
+  const isStopped = () => failed;
+  await Promise.all(Array.from({ length: count }, async () => {
+    try {
+      await work(isStopped);
+    } catch (error) {
+      if (!failed) failure = error;
+      failed = true;
+    }
+  }));
+  if (failed) throw failure;
+}
+
 async function uploadViaDirectVideoPartProxy(init, file, { onProgress, uploadApiBase = '' } = {}) {
   const sessionId = init && init.sessionId;
   const partSize = Math.max(5 * 1024 * 1024, Number(init && init.partSize) || 0);
@@ -975,7 +993,7 @@ async function uploadViaDirectVideoPartProxy(init, file, { onProgress, uploadApi
     emitUploadProgress(onProgress, { file, phase: 'uploading', loaded: Math.min(file.size || loaded, loaded), total: file.size || 0 });
   };
 
-  const uploadPart = async (partNumber, attempt = 1) => {
+  const uploadPart = async (partNumber, isStopped, attempt = 1) => {
     const start = (partNumber - 1) * partSize;
     const body = file.slice(start, Math.min(file.size, start + partSize));
     const uploadUrl = resolveUploadApiUrl(partUrlTemplate.replace('{partNumber}', String(partNumber)), uploadApiBase);
@@ -994,7 +1012,8 @@ async function uploadViaDirectVideoPartProxy(init, file, { onProgress, uploadApi
       // 429（并发上限）/5xx（存储抖动）值得退避后重试同一分片，其他错误直接抛。
       if ((response.status === 429 || response.status >= 500) && attempt < 4) {
         await new Promise((resolve) => setTimeout(resolve, 500 * attempt));
-        return uploadPart(partNumber, attempt + 1);
+        if (!isStopped()) return uploadPart(partNumber, isStopped, attempt + 1);
+        return;
       }
       const err = new Error(`proxy video part upload failed ${response.status}`);
       err.status = response.status;
@@ -1014,14 +1033,13 @@ async function uploadViaDirectVideoPartProxy(init, file, { onProgress, uploadApi
   };
 
   try {
-    const workers = Array.from({ length: Math.min(DIRECT_VIDEO_PROXY_UPLOAD_CONCURRENCY, partCount) }, async () => {
-      while (nextPartNumber <= partCount) {
+    await runVideoPartWorkers(Math.min(DIRECT_VIDEO_PROXY_UPLOAD_CONCURRENCY, partCount), async (isStopped) => {
+      while (!isStopped() && nextPartNumber <= partCount) {
         const partNumber = nextPartNumber;
         nextPartNumber += 1;
-        await uploadPart(partNumber);
+        await uploadPart(partNumber, isStopped);
       }
     });
-    await Promise.all(workers);
     emitUploadProgress(onProgress, { file, phase: 'completing', loaded: file.size || 0, total: file.size || 0 });
     const response = await completeDirectUpload('/api/upload/video/direct/complete', { sessionId, parts:etags }, uploadApiBase);
     emitUploadProgress(onProgress, { file, phase: 'done', status: 'fulfilled', loaded: file.size || 0, total: file.size || 0 });
@@ -1109,8 +1127,8 @@ async function uploadViaDirectVideo(file, fields, { onProgress, uploadApiBase = 
   };
 
   try {
-    const workers = Array.from({ length: Math.min(DIRECT_VIDEO_UPLOAD_CONCURRENCY, partCount) }, async () => {
-      while (nextPartNumber <= partCount) {
+    await runVideoPartWorkers(Math.min(DIRECT_VIDEO_UPLOAD_CONCURRENCY, partCount), async (isStopped) => {
+      while (!isStopped() && nextPartNumber <= partCount) {
         const batch = [];
         while (batch.length < DIRECT_VIDEO_PART_URL_BATCH && nextPartNumber <= partCount) {
           batch.push(nextPartNumber);
@@ -1128,10 +1146,12 @@ async function uploadViaDirectVideo(file, fields, { onProgress, uploadApiBase = 
         }
         // 每个 worker 只负责一个批次，保持总并发为 DIRECT_VIDEO_UPLOAD_CONCURRENCY，
         // 同时把 100GB 文件的签名请求从数千次降到数百次。
-        for (const partNumber of batch) await uploadPart(partNumber, targets.get(partNumber));
+        for (const partNumber of batch) {
+          if (isStopped()) return;
+          await uploadPart(partNumber, targets.get(partNumber));
+        }
       }
     });
-    await Promise.all(workers);
     emitUploadProgress(onProgress, { file, phase: 'completing', loaded: file.size || 0, total: file.size || 0 });
     const response = await completeDirectUpload('/api/upload/video/direct/complete', { sessionId, parts:etags }, uploadApiBase);
     emitUploadProgress(onProgress, { file, phase: 'done', status: 'fulfilled', loaded: file.size || 0, total: file.size || 0 });
@@ -1139,8 +1159,10 @@ async function uploadViaDirectVideo(file, fields, { onProgress, uploadApiBase = 
   } catch (err) {
     // 直传分片遇到网络级失败（如 HTTPS 页面指向不可达端点、跨网防火墙）时，
     // 放弃该会话并改走代理通道重试一次；HTTP 层错误（4xx/5xx）不重试。
-    if (!err.directUploadCompletionUnknown && isNetworkLevelError(err)) {
-      await abortDirectVideoUpload(sessionId, uploadApiBase);
+    err.directUploadFailed = true;
+    if (err.directUploadCompletionUnknown || err.directUploadCompletionRejected) throw err;
+    await abortDirectVideoUpload(sessionId, uploadApiBase);
+    if (isNetworkLevelError(err)) {
       try {
         const retryInit = await requestUploadJson('/api/upload/video/direct/init', {
           method: 'POST', data: { ...initPayload, transport: 'proxy' }
@@ -1154,8 +1176,6 @@ async function uploadViaDirectVideo(file, fields, { onProgress, uploadApiBase = 
         throw err;
       }
     }
-    if (!err.directUploadCompletionUnknown && !err.directUploadCompletionRejected) await abortDirectVideoUpload(sessionId, uploadApiBase);
-    err.directUploadFailed = true;
     throw err;
   }
 }
@@ -1317,7 +1337,6 @@ export {
   previewPersonSplit,
   splitPerson,
   getFaceClusterConfig,
-  updateFaceClusterConfig,
   FRONTEND_MAX_VIDEO_UPLOAD_BYTES,
   FRONTEND_MAX_VIDEO_UPLOAD_TEXT,
   getUploadFileLimitError,

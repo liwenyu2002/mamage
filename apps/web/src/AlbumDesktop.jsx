@@ -1447,8 +1447,9 @@ export default function AlbumDesktop({ currentUser, workspaceInfo, onOpen, onSha
       try {
         const data = await loadAlbumDesktop();
         if (active && requestId === sequence) setInitial((old) => old && Number(old.scope.userId) === Number(data.scope.userId) &&
+        Number(old.scope.organizationId) === Number(data.scope.organizationId) &&
         Number(old.scope.unitId || 0) === Number(data.scope.unitId || 0) ?
-        { ...old, sharingStatuses: data.sharingStatuses, sharedFolders: data.sharedFolders } : old);
+        { ...old, sharingStatuses: data.sharingStatuses, sharedFolders: data.sharedFolders, sharedAlbums: data.sharedAlbums } : old);
       } catch (_) {/* Keep the last confirmed state if the workspace cannot be refreshed. */}
     };
     if (previousSharingOpen.current && !sharingOpen) void refresh();

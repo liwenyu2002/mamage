@@ -1,15 +1,13 @@
 const { fork } = require('node:child_process');
 const net = require('node:net');
 const fs = require('node:fs');
-const path = require('node:path');
 const { once } = require('node:events');
 const { parseArgs } = require('node:util');
-const { init, selected, server, catalog, home } = require('./paths.cjs');
+const { init, selected, server, catalog, controlPath, snapshotRequest } = require('./paths.cjs');
 const { environment, launch, prepare } = require('./database.cjs');
 const { seed } = require('./seed.cjs');
 const { startWeb } = require('./web.cjs');
 
-const controlPath = path.join(home, 'control.sock');
 let daemon, api, vite, stopping, control;
 
 async function running(shutdown) {
@@ -78,8 +76,11 @@ async function start() {
   control = net.createServer(client => {
     client.on('error', () => client.destroy());
     client.once('data', data => {
-      if (data.toString() === 'stop') void stop(0);
-      else client.end();
+      const request = data.toString();
+      if (request === 'stop') void stop(0);
+      else if (request === snapshotRequest && !stopping) {
+        client.end(JSON.stringify({ id: profile.id, mysqlPid: daemon.pid }));
+      } else client.end();
     });
   });
   control.listen(controlPath);

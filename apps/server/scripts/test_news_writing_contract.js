@@ -45,15 +45,15 @@ mock('../db', { pool: { getConnection: async () => connection, query: async (sql
   if (id === 201 && sql.includes('FROM ai_jobs')) {
     return [[{ id: 301, channel_key: 'press_release', status: 'succeeded' }]];
   }
-  if (id === 301 && sql.includes('FROM ai_results')) {
-    return [[{ title: '实践交流', markdown: '# 实践交流\n\n学生介绍实践成果。' }]];
+  if (id?.[0] === 301 && sql.includes('FROM ai_results')) {
+    return [[{ job_id: 301, title: '实践交流', markdown: '# 实践交流\n\n学生介绍实践成果。' }]];
   }
   if (id === 203 && sql.includes('FROM ai_jobs')) {
     return [[{ id: 303, user_id: 7, unit_id: 2, channel_key: 'wechat_article', status: 'succeeded',
       options: discarded ? '{"wechatDraftDiscarded":1}' : {} }]];
   }
-  if (id === 303 && sql.includes('FROM ai_results')) {
-    return [[{ title: '待恢复的稿件', markdown: '# 待恢复的稿件\n\n正文。' }]];
+  if (id?.[0] === 303 && sql.includes('FROM ai_results')) {
+    return [[{ job_id: 303, title: '待恢复的稿件', markdown: '# 待恢复的稿件\n\n正文。' }]];
   }
   return [[]];
 } } });

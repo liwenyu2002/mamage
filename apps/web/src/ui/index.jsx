@@ -7,7 +7,6 @@ import { createPortal } from 'react-dom';
 import { IconClose } from './icons';
 import { GlassInput } from '../components/liquid-glass/glass-input';
 import { GlassLens } from '../components/liquid-glass/glass-lens';
-import GlassSelect from './GlassSelect';
 import OverlayGlass from './OverlayGlass';
 import { FixedGlassButton } from './controlGlass';
 import './ui.css';
@@ -797,7 +796,6 @@ export {
   DateTimePicker,
   Divider,
   Empty,
-  GlassSelect,
   Input,
   Layout,
   List,

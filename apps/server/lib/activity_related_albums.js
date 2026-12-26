@@ -11,6 +11,9 @@ const activities = require('./activity_assets');
 const assets = require('./queries/activity_assets');
 const dao = require('./queries/activity_related_albums');
 
+const RETRY_MS = 5 * 60_000;
+const SCAN_TTL_MS = 12 * 3600_000;
+
 const stale = () => invalid('ACTIVITY_CHANGED', '相册或文章已变化，请刷新后再试', 409);
 // A first approval can create the target's event. Other stories keep their
 // evidence, but an open confirmation must still see the new destination.
@@ -51,6 +54,7 @@ async function discover(db, ctx, source, match, readImage, signal) {
   const text = articleBody(blocks.map(b => b.text || '').join('\n'));
   const sentences = text.split(/[\n。！？；]+/).filter(Boolean);
   const results = new Map();
+  let incomplete = false;
   for (const target of targets) {
     if (mentionsAlbum(target, source, sentences)) {
       results.set(target.projectId, { projectId: target.projectId, key: targetKey(target), photos: [] });
@@ -71,7 +75,10 @@ async function discover(db, ctx, source, match, readImage, signal) {
       albums.get(photo.projectId).photos.push(photo);
       byId.set(photo.id, photo);
     }
-    const matches = rows.length ? await match({ scope: ctx.scope, article: source, albums: [...albums.values()], readImage, signal }) : [];
+    const matches = rows.length ? await match({
+      scope: ctx.scope, article: source, albums: [...albums.values()], readImage, signal,
+      onIncomplete: () => { incomplete = true; },
+    }) : [];
     for (const { projectId, photoIds } of matches) {
       const photos = [...new Set(photoIds)].filter(id => byId.get(id)?.projectId === projectId)
         .map(id => ({ id, key: photoKey(byId.get(id)) }));
@@ -79,7 +86,7 @@ async function discover(db, ctx, source, match, readImage, signal) {
     }
   }
   signal.throwIfAborted();
-  return [...results.values()].sort((a, b) => b.photos.length - a.photos.length);
+  return { matches: [...results.values()].sort((a, b) => b.photos.length - a.photos.length), incomplete };
 }
 
 // Treat the cache as hints only. Revalidate visibility, binding, dismissal,
@@ -153,12 +160,12 @@ function createRelatedAlbums({ pool, readImage, match = createRelatedMatcher() }
       const previous = source.archive;
       if (source.intelId) await enrich(pool, source);
       if (source.archive !== previous) return await dao.finish(pool, source, key, [], 0);
-      const matches = source.archive
-        ? await discover(pool, ctx, source, match, readImage, AbortSignal.timeout(90000)) : [];
-      await dao.finish(pool, source, key, matches, Date.now() + 12 * 3600000);
+      const { matches, incomplete } = source.archive
+        ? await discover(pool, ctx, source, match, readImage, AbortSignal.timeout(90000)) : { matches: [] };
+      await dao.finish(pool, source, key, matches, Date.now() + (incomplete ? RETRY_MS : SCAN_TTL_MS));
     } catch (error) {
       console.warn('[activity-album-scan]', error.code || error.name);
-      await dao.finish(pool, source, key, [], Date.now() + 300000).catch(() => {});
+      await dao.finish(pool, source, key, [], Date.now() + RETRY_MS).catch(() => {});
     } finally { busy = false; }
   }
 

@@ -157,6 +157,138 @@ async function verify(page, base) {
   assert.deepEqual(errors, []);
 }
 
+async function verifyActivityAndReview(page, base) {
+  const pressKey = legacyKey + ':' + news;
+  const url = 'https://example.invalid/report';
+  const photo = { id: 13, url: '/api/image/fixture.jpg' };
+  await page.addInitScript(({ key, draft }) => {
+    if (!localStorage.getItem(key)) localStorage.setItem(key, JSON.stringify(draft));
+  }, { key: legacyKey, draft: {
+    formValues: { sourceMaterial: '共用旧材料' }, selectedPhotos: [photo],
+    channelContent: {
+      [news]: { title: '新闻稿', markdownText: '新闻正文' },
+      [brief]: { title: '工作简报', markdownText: '简报正文' },
+    },
+  } });
+  const checks = [];
+  const stale = deferred();
+  await page.route('**/*', async route => {
+    const target = new URL(route.request().url());
+    if (target.origin !== base) return route.abort();
+    if (target.pathname === '/api/activity-assets/events/17/material') {
+      assert.equal(target.searchParams.get('assetId'), '19');
+      return route.fulfill({ json: { title: '离线活动报道', url, text: '存档报道摘要\n' + url, hasOriginal: false } });
+    }
+    if (target.pathname === '/api/ai/news/check') {
+      const payload = route.request().postDataJSON();
+      checks.push(payload);
+      assert.equal(route.request().headers()['x-mamage-unit-id'], '82');
+      if (checks.length === 1) {
+        await stale.wait;
+        try { await route.fulfill({ status: 500, json: { message: '已离开的新闻稿核对失败' } }); }
+        catch (error) { if (!/canceled|closed|Invalid InterceptionId/i.test(error.message)) throw error; }
+        return;
+      }
+      if (checks.length === 2) return route.fulfill({ status: 500, json: { message: '当前简报核对失败' } });
+      return route.fulfill({ json: { issues: [{ message: '简报需核实名称' }] } });
+    }
+    if (target.pathname.startsWith('/api/')) return route.fulfill({ status: 404, json: {} });
+    return route.continue();
+  });
+
+  const click = name => page.getByRole('button', { name, exact: true }).click();
+  const material = page.getByRole('textbox', { name: '写作材料', exact: true });
+  await page.goto(base + '/?activity');
+  await click('追加到写作材料');
+  assert.equal(await material.inputValue(), '共用旧材料\n\n存档报道摘要\n' + url);
+  const reviewStarted = page.waitForRequest(req => req.url().endsWith('/api/ai/news/check'));
+  await click('核对当前稿');
+  const previousReview = await reviewStarted;
+  const cancelled = page.waitForEvent('requestfailed', { predicate: req => req === previousReview });
+  await click('打开工作简报');
+  await cancelled;
+  await click('补充材料 / 重新生成');
+  assert.equal(await material.inputValue(), '共用旧材料');
+  assert.equal(await page.getByText('1 张', { exact: true }).count(), 1, '旧草稿图片跟随所属渠道恢复');
+  await click('核对当前稿');
+  await page.getByText('当前简报核对失败', { exact: true }).waitFor();
+  stale.release();
+  await click('核对当前稿');
+  await page.getByText('简报需核实名称', { exact: true }).waitFor();
+  assert.equal(await page.getByText('已离开的新闻稿核对失败', { exact: true }).count(), 0);
+  assert.deepEqual(checks.map(payload => [payload.title, payload.photoIds, payload.form.activitySources]), [
+    ['新闻稿', [13], [{ eventId: 17, assetId: 19, url }]],
+    ['工作简报', [13], undefined],
+    ['工作简报', [13], undefined],
+  ]);
+
+  await click('打开新闻稿');
+  const dialog = page.getByRole('dialog', { name: '预览活动资料' });
+  if (await dialog.isVisible()) await dialog.getByRole('button', { name: '取消', exact: true }).click();
+  await click('补充材料 / 重新生成');
+  assert.match(await material.inputValue(), /存档报道摘要/);
+  const saved = await page.evaluate(key => {
+    const draft = JSON.parse(localStorage.getItem(key));
+    draft.formValues.sourceMaterial = '另一页刚写入的材料';
+    localStorage.setItem(key, JSON.stringify(draft));
+    return draft;
+  }, pressKey);
+  await click('清空草稿');
+  await page.getByRole('dialog').getByRole('button', { name: '清空草稿', exact: true }).click();
+  await page.getByText('草稿已在其他页面更新，当前内容已保留', { exact: true }).waitFor();
+  assert.match(await material.inputValue(), /存档报道摘要/);
+  assert.deepEqual(await page.evaluate(key => JSON.parse(localStorage.getItem(key)), pressKey), saved);
+  assert.deepEqual(saved.formValues.activitySources, [{ eventId: 17, assetId: 19, url }]);
+}
+
+async function verifyPartialBatch(page, base) {
+  const channelJobs = [{ jobId: 301, channelKey: news }, { jobId: 302, channelKey: brief }];
+  let retried = false;
+  await page.route('**/*', async route => {
+    const url = new URL(route.request().url());
+    if (url.origin !== base) return route.abort();
+    if (url.pathname === '/api/ai/news/generate/batch') {
+      assert.deepEqual(route.request().postDataJSON().channels, [news, brief]);
+      return route.fulfill({ status: 202, json: { batchId: 300, jobs: channelJobs } });
+    }
+    if (url.pathname === '/api/ai/news/jobs/301/retry') {
+      retried = true;
+      return route.fulfill({ json: { jobId: 301, status: 'pending' } });
+    }
+    if (url.pathname === '/api/ai/news/batches/300') {
+      return route.fulfill({ json: { batchId: 300, status: retried ? 'succeeded' : 'partial', jobs: channelJobs.map(job =>
+        !retried && job.channelKey === news ? { ...job, status: 'failed', error: '模拟主渠道失败' }
+          : { ...job, status: 'succeeded', result: generated(job.channelKey) }) } });
+    }
+    if (url.pathname.startsWith('/api/')) return route.fulfill({ status: 404, json: {} });
+    return route.continue();
+  });
+
+  const result = page.getByRole('region', { name: '稿件', exact: true });
+  const briefButton = result.getByRole('button', { name: '工作简报', exact: true });
+  const newsButton = result.getByRole('button', { name: '新闻稿', exact: true });
+  const title = result.getByRole('textbox', { name: '稿件标题', exact: true });
+  await page.goto(base);
+  await page.getByRole('textbox', { name: '写作材料', exact: true }).fill('离线模拟活动材料');
+  await page.getByText('更多设置', { exact: false }).click();
+  await page.getByText('写作设置', { exact: false }).click();
+  await page.getByText('同时生成其他平台', { exact: true }).click();
+  await page.getByRole('checkbox', { name: '工作简报', exact: true }).check();
+  await page.getByRole('button', { name: '生成初稿', exact: true }).click();
+  await page.getByText('模拟主渠道失败', { exact: true }).waitFor();
+  await briefButton.click();
+  await title.filter({ hasText: '模型工作简报' }).waitFor();
+  assert.equal(await briefButton.count(), 0, '已打开唯一成功稿件时无需再显示单个切换项');
+
+  await page.reload();
+  await title.filter({ hasText: '模型工作简报' }).waitFor();
+  await page.getByRole('button', { name: '重试', exact: true }).click();
+  await newsButton.click();
+  await title.filter({ hasText: '模型新闻稿' }).waitFor();
+  await briefButton.click();
+  await title.filter({ hasText: '模型工作简报' }).waitFor();
+}
+
 async function main() {
   const dist = await fs.mkdtemp(path.join(os.tmpdir(), 'mamage-news-writer-switch-'));
   let server, browser;
@@ -171,7 +303,13 @@ async function main() {
     const page = await browser.newPage({ viewport: { width: 1440, height: 960 } });
     page.setDefaultTimeout(7000);
     await verify(page, `http://127.0.0.1:${server.address().port}`);
-    console.log('通过：稿件切换、迟到回执、手改稿件、采用与撤销、连续打开和重试去重');
+    const activityPage = await browser.newPage({ viewport: { width: 1440, height: 960 } });
+    activityPage.setDefaultTimeout(7000);
+    await verifyActivityAndReview(activityPage, `http://127.0.0.1:${server.address().port}`);
+    const partialPage = await browser.newPage({ viewport: { width: 1440, height: 960 } });
+    partialPage.setDefaultTimeout(7000);
+    await verifyPartialBatch(partialPage, `http://127.0.0.1:${server.address().port}`);
+    console.log('通过：稿件切换与重试、草稿冲突、活动资料与核对、矩阵部分成功后的结果切换');
   } finally {
     await browser?.close();
     if (server) await new Promise(resolve => server.close(resolve));

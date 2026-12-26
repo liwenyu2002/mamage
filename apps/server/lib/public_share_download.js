@@ -37,9 +37,7 @@ function registerPublicShareDownload(router, pool) {
     const share = await shareDao.findPublicShare(pool, code);
     if (!share) throw failure(404, 'NOT_FOUND');
     if (share.revoked_at) throw failure(410, 'REVOKED');
-    if (share.expires_at ? new Date(share.expires_at).getTime() <= Date.now() : share.unit_id != null) {
-      throw failure(410, 'EXPIRED');
-    }
+    if (shareDao.isPublicShareExpired(share)) throw failure(410, 'EXPIRED');
     if (share.folder_share_id && !projectId) throw failure(400, 'INVALID_PROJECT');
     const photos = await shareDao.findPublicDownloadPhotos(pool, share, ids, projectId);
     const byId = new Map(photos.map(photo => [Number(photo.id), photo]));

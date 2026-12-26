@@ -23,7 +23,7 @@ async function findManageableShare(db, { code, orgId, unitId }) {
   const [rows] = await db.query(
     `SELECT id, project_id, share_type, sync_mode, folder_share_id, organization_id, unit_id FROM share_links
       WHERE code = ? AND organization_id = ? AND unit_id = ?
-        AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > NOW()) LIMIT 1`,
+        AND revoked_at IS NULL AND expires_at > NOW() LIMIT 1`,
     [code, orgId, unitId]);
   return rows && rows.length ? rows[0] : null;
 }
@@ -167,10 +167,64 @@ async function findPublicDownloadPhotos(db, share, ids, projectId) {
   return rows;
 }
 
-/** 我创建的分享列表（SQL 由路由拼装） */
-async function queryMineShares(db, { sql, params }) {
-  const [rows] = await db.query(sql, params);
+async function listUnitShareLinks(db, { orgId, unitId, userId, projectId, folderId, ownPhotosOnly }) {
+  const [rows] = await db.query(
+    `SELECT s.code, s.share_type AS shareType, COALESCE(folder.folder_name, s.title) AS title, s.project_id AS projectId, s.folder_share_id AS folderShareId,
+           folder.source_folder_id AS folderId,
+           s.sync_mode AS syncMode, s.expires_at AS expiresAt, s.created_at AS createdAt,
+           p.name AS albumName,
+           CASE WHEN s.share_type = 'project' AND s.sync_mode = 'approval'
+             THEN (SELECT COUNT(*) FROM photos ph
+                   LEFT JOIN share_link_items si ON si.share_id = s.id AND si.photo_id = ph.id
+                   WHERE ph.project_id = s.project_id AND ph.organization_id = s.organization_id
+                     AND ph.unit_id = s.unit_id AND si.photo_id IS NULL)
+             WHEN s.folder_share_id IS NOT NULL AND s.sync_mode = 'approval'
+             THEN (SELECT COUNT(DISTINCT ph.id)
+                   FROM internal_shares membership
+                   JOIN projects original ON original.id = membership.project_id
+                   JOIN photos ph ON ph.project_id = original.id
+                     AND ph.organization_id = original.organization_id AND ph.unit_id = original.unit_id
+                   LEFT JOIN share_link_items si ON si.share_id = s.id AND si.photo_id = ph.id
+                   WHERE membership.folder_share_id = s.folder_share_id AND membership.revoked_at IS NULL
+                     AND (membership.expires_at IS NULL OR membership.expires_at > NOW())
+                     AND original.organization_id = s.organization_id AND original.unit_id = s.unit_id
+                     AND original.restricted_to_user_id IS NULL AND si.photo_id IS NULL)
+             ELSE 0 END AS pendingCount
+    FROM share_links s LEFT JOIN projects p ON p.id = s.project_id
+    LEFT JOIN folder_shares folder ON folder.id = s.folder_share_id
+    WHERE s.organization_id = ? AND s.unit_id = ? AND s.revoked_at IS NULL
+      ${projectId ? 'AND s.project_id = ?' : folderId ? 'AND folder.source_folder_id = ?' : ''}
+      ${ownPhotosOnly ? `AND s.share_type = 'collection' AND s.folder_share_id IS NULL AND s.created_by = ?
+        AND NOT EXISTS (SELECT 1 FROM share_link_items si JOIN photos ph ON ph.id = si.photo_id
+          WHERE si.share_id = s.id AND NOT (ph.photographer_id <=> ?))` : ''}
+      AND s.expires_at > NOW()
+      AND (s.folder_share_id IS NULL OR (folder.mode = 'public'
+        AND folder.organization_id = s.organization_id AND folder.source_unit_id = s.unit_id
+        AND folder.revoked_at IS NULL AND (folder.expires_at IS NULL OR folder.expires_at > NOW())))
+    ORDER BY s.created_at DESC, s.id DESC LIMIT 100`,
+    [orgId, unitId, ...(projectId || folderId ? [projectId || folderId] : []),
+      ...(ownPhotosOnly ? [userId, userId] : [])]);
   return rows || [];
+}
+
+function isPublicShareExpired(share, now = Date.now()) {
+  return share.expires_at == null ? share.unit_id != null : new Date(share.expires_at).getTime() <= now;
+}
+
+// Read the parent state even when inactive so callers can distinguish expiry from a missing album.
+async function findPublicFolderAccess(db, share, projectId) {
+  const album = projectId == null ? '1' : `EXISTS (
+    SELECT 1 FROM internal_shares membership JOIN projects album ON album.id = membership.project_id
+    WHERE membership.folder_share_id = folder.id AND album.id = ?
+      AND album.organization_id = folder.organization_id AND album.unit_id = folder.source_unit_id
+      AND album.restricted_to_user_id IS NULL AND membership.revoked_at IS NULL
+      AND (membership.expires_at IS NULL OR membership.expires_at > NOW()))`;
+  const [[folder]] = await db.query(`SELECT folder.revoked_at, folder.expires_at <= NOW() AS expired,
+      ${album} AS albumAvailable
+    FROM folder_shares folder WHERE folder.id = ? AND folder.organization_id = ?
+      AND folder.source_unit_id = ? AND folder.mode = 'public' LIMIT 1`,
+  [...(projectId == null ? [] : [projectId]), share.folder_share_id, share.organization_id, share.unit_id]);
+  return folder || null;
 }
 
 module.exports.findPublicShare = findPublicShare;
@@ -178,4 +232,6 @@ module.exports.listTimelineSections = listTimelineSections;
 module.exports.publicPhotoSelection = publicPhotoSelection;
 module.exports.listPublicPhotos = listPublicPhotos;
 module.exports.findPublicDownloadPhotos = findPublicDownloadPhotos;
-module.exports.queryMineShares = queryMineShares;
+module.exports.listUnitShareLinks = listUnitShareLinks;
+module.exports.isPublicShareExpired = isPublicShareExpired;
+module.exports.findPublicFolderAccess = findPublicFolderAccess;

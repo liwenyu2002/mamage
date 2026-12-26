@@ -55,7 +55,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        suite: [folder-sharing, navigation, photo-geometry]
+        suite: [folder-sharing, navigation, photo-geometry, activity-assets, glass-fallback]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -76,7 +76,19 @@ jobs:
           sha256sum -c web.sha256
           mkdir -p apps/web/dist
           tar -xzf web.tar.gz -C apps/web/dist
-          node apps/web/scripts/test-${{ matrix.suite }}-browser.cjs
+      - if: matrix.suite != 'activity-assets'
+        run: node apps/web/scripts/test-${{ matrix.suite }}-browser.cjs
+      - if: matrix.suite == 'activity-assets'
+        run: |
+          npm --prefix apps/web run test:activity-assets
+          node apps/web/scripts/test-news-writer-switch-browser.cjs
+      - if: matrix.suite == 'folder-sharing'
+        run: |
+          node apps/web/scripts/test-album-desktop-workspace-browser.cjs
+          node apps/web/scripts/test-public-share-selection-browser.cjs
+          node apps/web/scripts/test-share-original-browser.cjs
+      - if: matrix.suite == 'photo-geometry'
+        run: node apps/web/scripts/test-gallery-image-loading-browser.cjs
   workspace-integration:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
@@ -89,6 +101,9 @@ jobs:
           cache-dependency-path: apps/server/package-lock.json
       - run: npm ci --no-audit --no-fund
         working-directory: apps/server
-      - name: Install renderer used by the video recovery test
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
+      - name: Install the video renderer and photo matcher
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg python3-opencv
+      - run: node --test apps/server/scripts/test_video_render.js
       - run: npm run test:workspace:isolated -- --docker
+        env:
+          IMAGE_SIMILARITY_PYTHON_PATH: /usr/bin/python3

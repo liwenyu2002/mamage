@@ -1,6 +1,7 @@
 // Local-only interaction preview. No request is sent to the production API.
 import React from 'react';
-import { Button, GlassSelect, MotionModal, SegmentedControl } from '../ui';
+import { Button, MotionModal, SegmentedControl } from '../ui';
+import GlassSelect from '../ui/GlassSelect';
 import { IconShare } from '../ui/icons';
 import { LiquidGlassDefs } from '../liquidGlass';
 import { initLiquidLens } from '../liquidLens';

@@ -1,6 +1,6 @@
 const assert = require('node:assert/strict');
 const { test } = require('node:test');
-const { sandbox, addPhotoFields } = require('./test_activity_assets_mysql');
+const { sandbox, addPhotoFields, activityDbTest } = require('./test_activity_assets_mysql');
 
 const { forPerson } = require('../lib/activity_person');
 const { withTransaction } = require('../lib/db_transaction');
@@ -96,9 +96,7 @@ async function seed(db) {
       (7,4,'秘密','网站','g','g','linked',NULL,NULL,NULL);`);
 }
 
-test('sandbox: trusted photos, sections, all album permissions, confirmed revisions and revocation', {
-  skip: !process.env.MAMAGE_ACTIVITY_TEST_SOCKET && 'Set MAMAGE_ACTIVITY_TEST_SOCKET to a local test socket',
-}, () => sandbox(async (db, base) => {
+test('sandbox: trusted photos, sections, all album permissions, confirmed revisions and revocation', activityDbTest, () => sandbox(async (db, base) => {
   await seed(db);
   await db.query(`CREATE TABLE organization_access_audit (organization_id INT, unit_id INT, user_id INT,
     action VARCHAR(64), resource_type VARCHAR(40), resource_id INT)`);

@@ -1,16 +1,18 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
+const net = require('node:net');
 const os = require('node:os');
 const path = require('node:path');
+const { once } = require('node:events');
 const { options, receive } = require('./sync.cjs');
-const { home, catalog, version, socket, serverRequire } = require('./paths.cjs');
+const { catalog, version, socket, snapshotRequest, serverRequire } = require('./paths.cjs');
 const { environment } = require('./database.cjs');
 const { localStorage } = require('./storage.cjs');
 const { localPlugin } = require('./web.cjs');
 const { cacheReport, wechatReport, indexFile, imageFile } = require('./reports.cjs');
 
-const { importIntel, localFeeds } = require('./intel.cjs');
+const { importIntel, localFeeds, runImport } = require('./intel.cjs');
 
 function sandbox(t) {
   const base = fs.mkdtempSync(path.join(os.tmpdir(), 'mamage-dev-test-'));
@@ -180,17 +182,36 @@ test('auto-login is restricted to local same-origin POSTs', () => {
 
 test('offline intel uses the private socket, production feed keys and only projected WeChat articles', async t => {
   const base = sandbox(t);
-  const profile = version('20261226100000000', base);
+  const active = version('20261226100000000', base);
+  const defaultProfile = version('20261226100000001', base);
+  fs.writeFileSync(path.join(base, 'current'), defaultProfile.id);
+  const pidFile = path.join(base, 'mysql.pid');
+  const mysqlPid = 12345;
+  fs.writeFileSync(pidFile, mysqlPid + '\n');
+  const profile = { ...active, mysqlPid };
+  let reply = JSON.stringify({ id: profile.id, mysqlPid });
+  const control = net.createServer(client => {
+    client.once('data', data => {
+      assert.equal(data.toString(), snapshotRequest);
+      client.end(reply);
+    });
+  });
+  control.listen(path.join(base, 'control.sock'));
+  await once(control, 'listening');
+  t.after(() => new Promise(resolve => control.close(resolve)));
   const feed = { kind: 'wechat', keyword: 'ICAIS', account: '学院', sourceId: 'news' };
   const row = { title: 'ICAIS 大会', post_url: 'https://mp.weixin.qq.com/s/report?scene=1&token=PRIVATE#top',
     published_at: '2025-07-14T18:00:00Z', source_id: 'news', content_text: '大会召开',
     author_display_name: '作者', authorization: 'Bearer PRIVATE', cookie: 'PRIVATE' };
   const writes = [], calls = [];
+  let connections = 0;
+  const vars = { dir: path.join(base, 'mysql'), offline: 1, db: profile.database, pid: pidFile };
   const connect = async options => {
-    assert.deepEqual(options, { socketPath: socket, user: 'root', database: profile.database });
+    connections++;
+    assert.deepEqual(options, { socketPath: path.join(base, 'db.sock'), user: 'root', database: profile.database });
     return {
       async query(sql, params) {
-        if (sql.startsWith('SELECT @@')) return [[{ dir: path.join(home, 'mysql'), offline: 1, db: profile.database }]];
+        if (sql.startsWith('SELECT @@')) return [[vars]];
         if (sql.includes('FROM activity_intel_articles')) return [[]];
         if (sql.startsWith('INSERT INTO activity_intel_articles')) writes.push(params);
         else assert.match(sql, /^DELETE FROM activity_intel_matches/);
@@ -201,18 +222,31 @@ test('offline intel uses the private socket, production feed keys and only proje
       async end() { calls.push('end'); },
     };
   };
-  const wrongDb = async () => ({
-    async query() { return [[{ dir: path.join(home, 'mysql'), offline: 1, db: 'another_profile' }]]; },
-    async end() {},
-  });
-  await assert.rejects(importIntel(profile, { batches: [{ feed, items: [row] }] }, wrongDb), /UNEXPECTED_MYSQL/);
-  assert.equal(localFeeds(profile).size, 0);
   const second = { kind: 'wechat', keyword: '大会' };
   const batch = { feed, items: [row, { ...row, source_id: 'other' }, { ...row, title: '无关' },
     { ...row, post_url: 'https://mp.weixin.qq.com/s?signature=PRIVATE' },
     { ...row, content_text: 'Authorization: Bearer PRIVATE' }] };
-  assert.deepEqual(await importIntel(profile, { batches: [batch, { feed: second, items: [row] }] }, connect),
-    { accepted: 2, skipped: 4 });
+  const input = path.join(base, 'articles.json');
+  fs.writeFileSync(input, JSON.stringify({ batches: [batch, { feed: second, items: [row] }] }));
+  const run = (...args) => runImport([...args, input], { base, connect });
+  await assert.rejects(run('--snapshot=' + defaultProfile.id), /DEV_SNAPSHOT_MISMATCH/);
+  await assert.rejects(run('--snapshot='), /Invalid snapshot ID/);
+  assert.equal(connections, 0);
+
+  const wrongDb = async () => ({
+    async query() { return [[{ ...vars, db: defaultProfile.database }]]; },
+    async end() {},
+  });
+  await assert.rejects(runImport([input], { base, connect: wrongDb }), /UNEXPECTED_MYSQL/);
+  fs.writeFileSync(pidFile, String(mysqlPid + 1));
+  await assert.rejects(run('--snapshot=' + profile.id), /UNEXPECTED_MYSQL/);
+  assert.deepEqual(calls, ['end']);
+  assert.equal(fs.existsSync(profile.overlay), false);
+  assert.equal(fs.existsSync(defaultProfile.overlay), false);
+  fs.writeFileSync(pidFile, String(mysqlPid));
+  calls.length = 0;
+
+  assert.deepEqual(await run(), { id: profile.id, accepted: 2, skipped: 4 });
   assert.deepEqual(calls, ['begin', 'commit', 'end']);
   const expected = serverRequire('./lib/activity_intel_config').subscriptions({
     ACTIVITY_INTEL_ENABLED: '1', ACTIVITY_INTEL_FEEDS: JSON.stringify({ '1:1': [feed, second] }),
@@ -225,8 +259,9 @@ test('offline intel uses the private socket, production feed keys and only proje
   const file = path.join(profile.overlay, 'intel-feeds.json');
   assert.equal(fs.statSync(file).mode & 0o077, 0);
   assert.doesNotMatch(fs.readFileSync(file, 'utf8'), /PRIVATE|post_url/);
-  assert.equal(localFeeds(version('20261226100000001', base)).size, 0);
-  await importIntel(profile, { batches: [batch] }, connect);
+  assert.equal(localFeeds(defaultProfile).size, 0);
+  assert.equal(fs.readFileSync(path.join(base, 'current'), 'utf8'), defaultProfile.id);
+  await run('--snapshot=' + profile.id);
   assert.deepEqual(localFeeds(profile), expected);
 
   const failing = async options => ({ ...await connect(options), async commit() { throw Error('failed'); } });
@@ -234,11 +269,27 @@ test('offline intel uses the private socket, production feed keys and only proje
   assert.deepEqual(calls.slice(-3), ['begin', 'rollback', 'end']);
   assert.deepEqual(localFeeds(profile), expected);
   assert.deepEqual(fs.readdirSync(profile.overlay), ['intel-feeds.json']);
+
+  const priorConnections = connections;
+  reply = ''; // Older control sockets close the connection without a profile reply.
+  await assert.rejects(run(), /DEV_SNAPSHOT_UNAVAILABLE/);
+  reply = JSON.stringify({ id: 'empty', mysqlPid });
+  await assert.rejects(run(), /INVALID_IMPORT/);
+  assert.equal(connections, priorConnections);
+});
+
+test('offline intel cannot use the default snapshot when the service is absent', async t => {
+  const base = sandbox(t);
+  const profile = version('20261226100000000', base);
+  fs.writeFileSync(path.join(base, 'current'), profile.id);
+  const connect = () => assert.fail('must not connect to MySQL');
+  await assert.rejects(runImport(['articles.json'], { base, connect }), /DEV_SNAPSHOT_UNAVAILABLE/);
+  assert.equal(fs.existsSync(profile.overlay), false);
 });
 
 test('invalid offline subscriptions and empty profiles never open MySQL', async t => {
   const base = sandbox(t);
-  const profile = version('20261226100000000', base);
+  const profile = { ...version('20261226100000000', base), mysqlPid: 12345 };
   const batch = { feed: { kind: 'wechat', keyword: '大会' }, items: [] };
   let connections = 0;
   const connect = () => { connections++; throw Error('unexpected connection'); };
@@ -246,7 +297,7 @@ test('invalid offline subscriptions and empty profiles never open MySQL', async 
     { kind: 'wechat', keyword: 'Bearer PRIVATE' }, { kind: 'official', sourceId: 'news' }]) {
     await assert.rejects(importIntel(profile, { batches: [batch, { feed, items: [] }] }, connect));
   }
-  await assert.rejects(importIntel(version('empty', base), { batches: [batch] }, connect));
+  await assert.rejects(importIntel({ ...version('empty', base), mysqlPid: 12345 }, { batches: [batch] }, connect));
   assert.equal(connections, 0);
   assert.equal(fs.existsSync(profile.overlay), false);
 });

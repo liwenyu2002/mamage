@@ -19,6 +19,10 @@ const ERR_TEXT = {
   RATE_LIMITED: '操作太频繁，请稍等一分钟再试',
   FACE_SERVICE_UNAVAILABLE: '识别服务暂时不可用，请稍后再试',
   EMPTY_SCOPE: '这里还没有可匹配的照片',
+  NOT_FOUND: '此分享或相册已不可访问',
+  PROJECT_NOT_FOUND: '此相册已不可访问，请确认相册仍与你共享',
+  EXPIRED: '此分享链接已过期，请联系分享者',
+  REVOKED: '此分享链接已被撤销，请联系分享者',
 };
 
 const FIND_ME_MAX_SIDE = 1600;
