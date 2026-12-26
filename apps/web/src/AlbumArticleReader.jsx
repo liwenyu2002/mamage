@@ -4,7 +4,8 @@ import { ArrowUpRight, BookOpen, ZoomIn, X } from 'lucide-react';
 import { activityRequest, isArticleAccessDenied } from './activityAssetsApi';
 import useArticlePhotoLookup, { articlePhotoPath, imageMatches } from './useArticlePhotoLookup';
 import { GlassPopoverPanel } from './components/liquid-glass/glass-popover';
-import { request } from './services/request';
+import useArticleImages, { validImage, archivedImage } from './useArticleImages';
+import ArticlePhotoIndex, { matchedArticlePhotos } from './ArticlePhotoIndex';
 import { Button } from './ui';
 import GlassSelect from './ui/GlassSelect';
 import ArticleArchiveRetry, { archiveImageMessage } from './ArticleArchiveRetry';
@@ -16,56 +17,16 @@ import { buildPhotoFocusUrl, readPhotoFocusIntent } from './utils/photoFocus';
 import { navigate } from './utils/navigation';
 import './AlbumArticleReader.css';
 
-const validImage = block => block.type === 'image' && typeof block.key === 'string' && /^[a-f0-9]{64}$/.test(block.key);
-const archivedImage = block => validImage(block) && block.imageStatus !== 'missing';
 const ArticleLayout = React.lazy(() => import('./AlbumArticleLayout').catch(() => ({
   default: ({ children }) => children,
 })));
 
-// One authenticated request and object URL per key, even for repeated carousel frames.
-function observeImages(path, body, images) {
-  const controller = new AbortController();
-  const { signal } = controller;
-  const loads = new Map(), urls = [];
-  let observer;
-  function load(target) {
-    observer?.unobserve(target);
-    for (const { key, show } of images.get(target)) {
-      if (!loads.has(key)) {
-        loads.set(key, request(`/api/activity-assets${path}/images/${key}`, {
-          signal, cache: 'no-store', readResponse: response => response.blob(),
-        }).then(blob => {
-          if (signal.aborted) return;
-          const url = URL.createObjectURL(blob);
-          urls.push(url);
-          return url;
-        }).catch(() => ''));
-      }
-      loads.get(key).then(url => { if (!signal.aborted) show(url); });
-    }
-  }
-  if ('IntersectionObserver' in window) {
-    observer = new IntersectionObserver(entries => {
-      for (const entry of entries) if (entry.isIntersecting) load(entry.target);
-    }, { root: body, rootMargin: '200px 0px' });
-  }
-  for (const target of images.keys()) {
-    if (observer) observer.observe(target);
-    else load(target);
-  }
-  return () => {
-    observer?.disconnect();
-    controller.abort();
-    for (const url of urls) URL.revokeObjectURL(url);
-  };
-}
-
-function ArticleImage({ path, block, caption, match, onPreview }) {
+function ArticleImage({ observeImages, block, caption, match, onPreview }) {
   const frame = React.useRef(null);
   const [url, setUrl] = React.useState(null);
   const { key, width, height, alt } = block;
-  React.useEffect(() => observeImages(path, frame.current.closest('.mamage-modal-body'),
-    new Map([[frame.current, [{ key, show: setUrl }]]])), [path, key]);
+  React.useEffect(() => observeImages(frame.current.closest('.mamage-modal-body'),
+    new Map([[frame.current, [{ key, show: url => setUrl(url) }]]])), [observeImages, key]);
 
   const ratio = Number.isFinite(width) && width > 0 && Number.isFinite(height) && height > 0
     ? `${width} / ${height}` : '16 / 9';
@@ -85,7 +46,7 @@ function ArticleImage({ path, block, caption, match, onPreview }) {
   </figure>;
 }
 
-function ArticleBlocks({ path, blocks, matchImage, onPreview, partialImages }) {
+function ArticleBlocks({ observeImages, blocks, matchImage, onPreview, partialImages }) {
   return blocks.map((block, i) => {
     const { type, text, key } = block;
     if (type === 'image') {
@@ -99,7 +60,7 @@ function ArticleBlocks({ path, blocks, matchImage, onPreview, partialImages }) {
       if (!validImage(block)) {
         return <p key={i} className="album-reader__image-note">{caption || '配图暂时无法显示'}</p>;
       }
-      return <ArticleImage key={i} path={path} block={block} caption={caption}
+      return <ArticleImage key={i} observeImages={observeImages} block={block} caption={caption}
         match={matchImage(key)} onPreview={onPreview} />;
     }
     if (typeof text !== 'string') return null;
@@ -175,6 +136,7 @@ function ArticleReader({ visit, projectId, article, albums, onAlbumChange, match
   const title = article.title?.trim() || '文章阅读';
   const original = publicArticleUrl(typeof article.link === 'string' ? article.link.trim() : '');
   const canOpenOriginal = original && !detail?.accessDenied;
+  const observeImages = useArticleImages(path, detail);
   const counts = detail?.images;
   const imageCounts = Number.isSafeInteger(counts?.saved) && counts.saved >= 0 &&
     Number.isSafeInteger(counts?.missing) && counts.missing >= 0 ? counts : null;
@@ -218,6 +180,9 @@ function ArticleReader({ visit, projectId, article, albums, onAlbumChange, match
     const target = buildPhotoFocusUrl(projectId, photoId);
     return readPhotoFocusIntent(target) ? { key, photoId, label: '在本册定位照片' } : null;
   }
+
+  const matched = !previewError && (matchImage || located.images)
+    ? matchedArticlePhotos(detail?.blocks, matchArticleImage) : [];
 
   // Keep the scroll container and its object URLs alive underneath the album viewer.
   useModalFocus(true, dialog, true);
@@ -271,13 +236,13 @@ function ArticleReader({ visit, projectId, article, albums, onAlbumChange, match
   function renderBody() {
     if (!detail) return <p role="status" className="album-reader__note">正在加载正文…</p>;
     if (detail.blocks?.length) {
-      const blocks = <ArticleBlocks path={path} blocks={detail.blocks} matchImage={matchArticleImage}
+      const blocks = <ArticleBlocks observeImages={observeImages} blocks={detail.blocks} matchImage={matchArticleImage}
         onPreview={preview} partialImages={partialImages} />;
       const wechat = !hasMissingImages && original.startsWith('https://mp.weixin.qq.com/s') &&
         typeof detail.layout === 'string' && detail.layout.trim();
       return <>
         {wechat ? <React.Suspense fallback={<p role="status" className="album-reader__note">正在加载排版…</p>}>
-          <ArticleLayout path={path} layout={detail.layout} blocks={detail.blocks} matchImage={matchArticleImage}
+          <ArticleLayout layout={detail.layout} blocks={detail.blocks} matchImage={matchArticleImage}
             onPreview={preview} previewing={previewing} observeImages={observeImages} validImage={validImage}>
             {blocks}
           </ArticleLayout>
@@ -315,9 +280,10 @@ function ArticleReader({ visit, projectId, article, albums, onAlbumChange, match
           {article.meta && <p className="album-reader__meta">{article.meta}</p>}
           {albums.length > 1 && <GlassSelect className="album-reader__scope" aria-label="配图相册"
             value={projectId} onChange={onAlbumChange} wrapLabels options={albums} />}
-          {!previewError && (located.lookup || located.label) && <div className="album-reader__matches" role="status">
+          {!previewError && (matched.length > 0 || located.lookup || located.label) && <div className="album-reader__matches">
             {albums.length === 1 && <span className="album-reader__single-scope">{albums[0].label}</span>}
-            {located.label && <span>{located.label}</span>}
+            {matched.length > 0 ? <ArticlePhotoIndex photos={matched} label={located.label} visit={visit}
+              observeImages={observeImages} preview={preview} /> : located.label && <span role="status">{located.label}</span>}
             {located.lookup && <Button size="small" onClick={located.lookup}>查找本册照片</Button>}
           </div>}
           {imageCounts?.missing > 0 && <p role="status" className="album-reader__archive-note">

@@ -31,6 +31,27 @@ function checkMarkup(content) {
   return true;
 }
 
+// Older archives sometimes kept only the white opening frame of an animated
+// header. Inspect tiny, opaque, still WebP banners only. Never sample a live
+// animation or hide text, captions, panels or ordinary illustrations.
+async function collapseBlankHeader(section, img, url, blob) {
+  if (blob?.type !== 'image/webp' || blob.size > 4096) return;
+  try {
+    if (await blob.slice(12, 16).text() !== 'VP8 ') return;
+    await img.decode();
+    const { naturalWidth: w, naturalHeight: h } = img;
+    if (w < 320 || h < 60 || w < h || w * h > 1000000 || !img.isConnected || img.src !== url) return;
+    const canvas = document.createElement('canvas');
+    canvas.width = w;
+    canvas.height = h;
+    const ctx = canvas.getContext('2d', { willReadFrequently: true });
+    ctx.drawImage(img, 0, 0);
+    const data = new Uint32Array(ctx.getImageData(0, 0, w, h).data.buffer);
+    for (let i = 0; i < data.length; i++) if (data[i] !== 0xffffffff) return;
+    section.hidden = true;
+  } catch { /* If decoding or canvas access fails, preserve the source layout. */ }
+}
+
 function prepareLayout(layout, blocks, validImage) {
   const template = document.createElement('template');
   template.innerHTML = layout;
@@ -58,10 +79,16 @@ function prepareLayout(layout, blocks, validImage) {
     const target = frame ? frame.closest('svg') : node;
     if (frame && (!target || !('IntersectionObserver' in window))) return null;
     if (!images.has(target)) images.set(target, []);
-    function show(url) {
+    const section = node.parentElement;
+    const header = img && key === blocks[0]?.key && !node.alt
+      && node.style.width === '100%' && section === content.firstElementChild && section?.localName === 'section'
+      && !section.textContent.trim() && section.childElementCount === 1 && !section.hasAttribute('data-article-bg');
+    function show(url, blob) {
       if (img) {
-        if (url) node.src = url;
-        else node.alt ||= '配图暂时无法显示';
+        if (url) {
+          node.src = url;
+          if (header) collapseBlankHeader(section, node, url, blob);
+        } else node.alt ||= '配图暂时无法显示';
       } else if (url) node.style.backgroundImage = `url("${url}")`;
     }
     images.get(target).push({ key, frame, alt: block.alt || node.getAttribute('alt'), show });
@@ -121,7 +148,7 @@ function PhotoOverlay({ group, matchImage, onPreview }) {
 }
 
 export default function AlbumArticleLayout({
-  layout, blocks, validImage, path, observeImages, matchImage, onPreview, previewing, children,
+  layout, blocks, validImage, observeImages, matchImage, onPreview, previewing, children,
 }) {
   const host = React.useRef(null);
   const [loaded, setLoaded] = React.useState(null);
@@ -135,8 +162,8 @@ export default function AlbumArticleLayout({
     shadow.replaceChildren(article.root);
     const images = new Map([...article.images].map(([target, frames]) => [target, frames.map(frame => ({
       ...frame,
-      show(url) {
-        frame.show(url);
+      show(url, blob) {
+        frame.show(url, blob);
         if (url) setLoaded(previous => {
           const keys = previous?.article === article ? previous.keys : [];
           if (previous?.article === article && keys.has(frame.key)) return previous;
@@ -144,8 +171,8 @@ export default function AlbumArticleLayout({
         });
       },
     }))]));
-    return observeImages(path, el.closest('.mamage-modal-body'), images);
-  }, [article, path, observeImages]);
+    return observeImages(el.closest('.mamage-modal-body'), images);
+  }, [article, observeImages]);
   React.useLayoutEffect(() => {
     if (!previewing || !article) return;
     const playing = [...article.root.querySelectorAll('svg')].filter(svg => !svg.ownerSVGElement && !svg.animationsPaused());

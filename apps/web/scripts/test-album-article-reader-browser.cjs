@@ -1,12 +1,15 @@
 const assert = require('node:assert/strict');
 const path = require('node:path');
 const { createRequire } = require('node:module');
-const { chromium } = createRequire(path.resolve(__dirname, '../../server/package.json'))('playwright');
+const serverRequire = createRequire(path.resolve(__dirname, '../../server/package.json'));
+const { chromium } = serverRequire('playwright');
+const sharp = serverRequire('sharp');
 
 const root = path.resolve(__dirname, '..');
 const origin = 'http://reader.test';
 const source = 'https://mp.weixin.qq.com/s/offline-fixture';
 const kept = 'a'.repeat(64);
+const headerKey = 'd'.repeat(64);
 const missing = 'b'.repeat(64);
 const image = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jP5sAAAAASUVORK5CYII=', 'base64');
 
@@ -74,6 +77,14 @@ function setup(page, { html, files }) {
   detail[8] = detail[2];
   detail[9] = detail[2];
   detail[10] = detail[2];
+  const banner = { type: 'image', key: headerKey, imageStatus: 'saved' };
+  const strip = '<section style="margin-bottom: 24px"><img style="width: 100%" data-article-image="' + banner.key + '"></section>';
+  for (const id of [12, 13, 14]) {
+    detail[id] = { images: { saved: 1, missing: 0 }, blocks: [banner, { ...text, type: 'caption' }], layout: strip + '<p>' + text.text + '</p>' };
+  }
+  const frames = Array.from({ length: 8 }, (_, i) => ({ ...savedBlock, key: String(i).repeat(64), alt: '配图' + i }));
+  detail[11] = { images: { saved: frames.length, missing: 0 }, blocks: [text, frames[0], ...frames] };
+  const photoIds = Object.fromEntries(frames.map(({ key }, i) => [key, i === 2 ? 81 : 80 + i]));
   const requests = [];
   const lookups = [];
   const external = [];
@@ -112,12 +123,28 @@ function setup(page, { html, files }) {
         if (id === '4' || id === '5') return route.fulfill({ status: id === '4' ? 503 : 403, json: { error: 'fixture' } });
         return route.fulfill({ json: detail[id] });
       }
-      assert.equal(key, kept, 'known missing images must not request bytes');
+      if (key === banner.key) {
+        const animated = id === '14';
+        const input = { width: 640, height: 240, channels: 3, background: '#fff' };
+        const base = animated ? { ...input, height: 480, pageHeight: 240 } : input;
+        const stamp = { create: { width: 24, height: 12, channels: 3, background: '#222' } };
+        const out = sharp({ create: base });
+        if (id !== '12') out.composite([{ input: stamp, top: animated ? 300 : 100, left: 200 }]);
+        const body = await out.webp({ quality: 84 }).toBuffer();
+        if (animated) assert.equal((await sharp(body).metadata()).pages, 2);
+        return route.fulfill({ contentType: 'image/webp', body });
+      }
+      if (id === '11') assert.ok(Object.hasOwn(photoIds, key));
+      else assert.equal(key, kept, 'known missing images must not request bytes');
       if (deniedImage) return route.fulfill({ status: 403, json: { error: 'revoked' } });
       return route.fulfill({ contentType: 'image/png', body: image });
     }
     if (url.pathname.endsWith('/article-photos')) {
       const asset = Number(url.searchParams.get('assetId'));
+      if (asset === 11) {
+        assert.equal(url.searchParams.get('cached'), '1');
+        return route.fulfill({ json: { matches: [{ id: 11, state: 'ready', imageMatches: photoIds }] } });
+      }
       if (asset >= 7) {
         const cached = url.searchParams.get('cached') === '1';
         lookups.push([asset, cached]);
@@ -164,8 +191,15 @@ async function verify(page, fixture, width) {
   const locate = reader.getByRole('button', { name: '在本册定位照片：开幕照片' });
   await locate.waitFor();
   await reader.getByText('本册匹配 1 张', { exact: true }).waitFor();
+  const show = reader.getByRole('button', { name: '本册匹配 1 张', exact: true });
+  await show.click();
+  const strip = reader.getByRole('region', { name: '文章中的本册配图' });
+  const firstThumb = strip.getByRole('button', { name: '在本册定位第 1 张配图：开幕照片' });
+  await firstThumb.locator('img').waitFor();
+  assert.equal(api.requests.filter(url => url.includes('/images/')).length, 1, '正文和本册配图复用同一张存档图片');
+  assert.equal(await reader.locator('figure img').getAttribute('src'), await firstThumb.locator('img').getAttribute('src'));
   api.move();
-  await locate.click();
+  await firstThumb.click();
   await reader.getByText('配图已变化，请重新查找。').waitFor();
   assert.equal(await locate.count(), 0);
   assert.equal(new URL(page.url()).search, '');
@@ -200,7 +234,40 @@ async function verify(page, fixture, width) {
   await find.click();
   await reader.getByText('暂时无法读取配图').waitFor();
   assert.equal(await find.count(), 0);
-  await page.evaluate(() => window.openReader(1, { local: true, photoId: 56 }));
+  for (const id of [12, 13, 14]) {
+    await page.evaluate(value => window.openReader(value, { local: true }), id);
+    const banner = reader.locator('.album-reader__layout img[data-article-image^="dddd"][src]');
+    await banner.waitFor({ state: 'attached' });
+    await banner.evaluate(img => img.decode());
+    const first = reader.locator('.album-reader__layout section').first();
+    await first.waitFor({ state: id === 12 ? 'hidden' : 'visible', timeout: 3000 });
+    assert.equal(await reader.getByText('现场讨论按议程进行。').count(), 1);
+  }
+  await page.evaluate(() => window.openReader(11));
+  await reader.getByRole('button', { name: '本册匹配 7 张', exact: true }).click();
+  await strip.getByRole('button', { name: '在本册定位第 6 张配图：配图6' }).waitFor();
+  await strip.getByText('1–6 / 7').waitFor();
+  await strip.locator('img').last().waitFor();
+  assert.equal(await strip.locator('img').count(), 6, '按照片去重，页内最多六张');
+  assert.ok(await strip.evaluate(node => node.scrollWidth <= node.clientWidth + 1));
+  const across = strip.getByRole('button', { name: '下一页配图' });
+  await across.click();
+  await strip.getByText('7 / 7').waitFor();
+  assert.equal(await across.isDisabled(), true);
+  await strip.getByRole('button', { name: '上一页配图' }).click();
+  await strip.getByText('1–6 / 7').waitFor();
+  await across.click();
+  const seventh = strip.getByRole('button', { name: '在本册定位第 7 张配图：配图7' });
+  await seventh.locator('img').waitFor();
+  const images = api.requests.filter(url => url.includes('/11/images/'));
+  assert.equal(new Set(images).size, images.length, '同图重复出现或翻页不重复下载');
+  await seventh.click();
+  await page.waitForURL('**/?projectId=8&focusPhotoId=87');
+  await reader.waitFor({ state: 'detached' });
+  await page.evaluate(() => {
+    history.replaceState(history.state, '', '/');
+    window.openReader(1, { local: true, photoId: 56 });
+  });
   await reader.getByRole('button', { name: '预览本册照片：开幕照片' }).click();
   await reader.getByText('本册照片已不可用，请刷新相册后再试。').waitFor();
   assert.equal(await page.evaluate(() => window.localPreviews), 0, 'changed local matches must not preview another photo');
@@ -271,7 +338,7 @@ async function verify(page, fixture, width) {
   assert.equal(api.retryCalls(), 2);
   const imageRequests = api.requests.filter(url => url.includes('/images/'));
   assert.ok(imageRequests.length >= 3);
-  assert.ok(imageRequests.every(url => url.endsWith(kept)));
+  assert.ok(imageRequests.every(url => url.includes('/11/images/') || url.endsWith(kept) || url.endsWith(headerKey)));
   assert.deepEqual(api.external, []);
 }
 
