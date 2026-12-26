@@ -148,7 +148,8 @@ test('exports require explicit organization scope, bound time windows and exclud
 });
 
 test('ordinary application access logs do not retain raw search query strings', () => {
-  for (const path of ['/api/photos/search', '/api/photos/search/', '/API/PHOTOS/SEARCH']) {
+  for (const path of ['/api/photos/search', '/api/photos/search/', '/API/PHOTOS/SEARCH',
+    '/api/activity-assets/search', '/api/activity-assets/events']) {
     assert.equal(searchRequestLogTarget({ path, url: path + '?q=password=private' }), path);
   }
   assert.equal(searchRequestLogTarget({ path: '/api/health', url: '/api/health' }), '/api/health');

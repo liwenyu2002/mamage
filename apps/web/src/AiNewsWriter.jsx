@@ -17,11 +17,12 @@ import { wechatImportKey } from './utils/wechatDraftState';
 import { copyText } from './utils/clipboard';
 import './newsWriter.css';
 import { IconClose, IconPlus, IconSparkleAI, IconDownload, IconTrash, IconChevronLeft, IconChevronRight, IconEditStroked } from './ui/icons';
-import { CaptionsOff } from 'lucide-react';
+import { CaptionsOff, Newspaper } from 'lucide-react';
 import { articleTitle, articleBodyMarkdown, articleImageSources, resolveNewsPhotos, newsPhotoSupplyLine, withoutImageCaptions, withoutImageGroupMarkers } from './utils/newsArticle';
 import { countVisibleChars, normalizeDraftMarkdown, renderNewsPreviewHtml } from './utils/newsArticlePreview';
 import { toPng } from 'html-to-image';
 import NewsPhotoPicker from './NewsPhotoPicker';
+import ActivityLookup from './ActivityLookup';
 import NewsMaterialReview from './NewsMaterialReview';
 import NewsArticleEditor from './NewsArticleEditor';
 import NewsDraftChat from './NewsDraftChat';
@@ -57,6 +58,7 @@ const CHANNEL_USAGE = {
   weibo: '微博'
 };
 
+const MATERIAL_LIMIT = 20000;
 const INITIAL_FORM_VALUES = {
     sourceMaterial: '',
     writingMode: 'draft',
@@ -164,6 +166,7 @@ const NewsWriter = ({ initialChannelKey = null, currentUser, workspaceId, header
   const [selectedPhotos, setSelectedPhotos] = React.useState([]);
   const [sourceAlbumDefaults, setSourceAlbumDefaults] = React.useState({});
   const [photoPickerOpen, setPhotoPickerOpen] = React.useState(false);
+  const [activityLookupOpen, setActivityLookupOpen] = React.useState(false);
   const [photoDragOver, setPhotoDragOver] = React.useState(false);
   React.useEffect(() => {
     if (!photoDragOver) return undefined;
@@ -251,7 +254,6 @@ const NewsWriter = ({ initialChannelKey = null, currentUser, workspaceId, header
   }, []);
   React.useEffect(() => {onBusyChange?.(isGenerating);}, [isGenerating, onBusyChange]);
   const mountedRef = React.useRef(true);
-  const REFERENCE_MAX = 20000;
   const [showAdvancedEditor, setShowAdvancedEditor] = React.useState(false);
   const [advancedPrompt, setAdvancedPrompt] = React.useState('');
   const [documentView, setDocumentView] = React.useState('editor');
@@ -629,6 +631,7 @@ const NewsWriter = ({ initialChannelKey = null, currentUser, workspaceId, header
 
   const reportedForm = isWechat ? withoutAlbumDefaults(formValues, sourceAlbumDefaults) : formValues;
   const reportedParticipants = [...new Set([...toNameList(reportedForm.participants), ...participantChips])].join('、');
+  const materialLength = String(formValues.sourceMaterial || '').length;
   const materialInput = newsMaterialReviewInput({ ...reportedForm, participants: reportedParticipants }, selectedPhotos, interviewText);
 
   const receiveDispatch = React.useCallback(({ update, error, retry }) => {
@@ -711,8 +714,8 @@ const NewsWriter = ({ initialChannelKey = null, currentUser, workspaceId, header
       return;
     }
     const combinedReference = [referenceArticle, referenceFindings(Array.isArray(formValues.monitorReferences) ? formValues.monitorReferences : [])].filter(Boolean).join('\n\n');
-    if (selectedPhotos.length > 30 || String(formValues.sourceMaterial || '').length > 20000 || interviewText.length > 20000 || combinedReference.length > 20000 || advancedPrompt.length > 4000) {
-      Toast.warning('最多使用 30 张照片、每份 20000 字材料与 4000 字写作要求，请精简后提交');
+    if (selectedPhotos.length > 30 || materialLength > MATERIAL_LIMIT || interviewText.length > MATERIAL_LIMIT || combinedReference.length > MATERIAL_LIMIT || advancedPrompt.length > 4000) {
+      Toast.warning(`最多使用 30 张照片、每份 ${MATERIAL_LIMIT} 字材料与 4000 字写作要求，请精简后提交`);
       return;
     }
     setInputError('');
@@ -1187,10 +1190,16 @@ const NewsWriter = ({ initialChannelKey = null, currentUser, workspaceId, header
         sourceMaterial: [previous.sourceMaterial, `已确认的画面描述：${highlightSuggestion}`].filter(Boolean).join('\n\n') }))}>确认采用画面描述</Button>
     </details> : null}
   </div>;
-  const materialLength = String(formValues.sourceMaterial || '').length;
-  const materialCount = <div className="news-field-count" data-over-limit={materialLength > 20000}>
-    {materialLength} 字{materialLength > 18000 ? ' / 20000' : ''}
+  const materialCount = <div className="news-field-count" data-over-limit={materialLength > MATERIAL_LIMIT}>
+    {materialLength} 字{materialLength > 18000 ? ` / ${MATERIAL_LIMIT}` : ''}
   </div>;
+  const canUseActivities = workspaceId !== undefined && Array.isArray(currentUser?.permissions)
+    && currentUser.permissions.includes('ai.generate');
+  const appendActivity = suffix => {
+    setFormValues(previous => ({ ...previous, sourceMaterial: (previous.sourceMaterial || '') + suffix }));
+    setInputError('');
+    Toast.success('已追加到写作材料');
+  };
   const shortSupplement = isWechat && formValues.writingMode !== 'rewrite';
 
   return (
@@ -1231,6 +1240,9 @@ const NewsWriter = ({ initialChannelKey = null, currentUser, workspaceId, header
       <Content>
         <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
           {photoPickerOpen ? <NewsPhotoPicker workspaceId={workspaceId} photos={selectedPhotos} onConfirm={acceptPhotos} onClose={() => setPhotoPickerOpen(false)} /> : null}
+          {canUseActivities && activityLookupOpen && !isGenerating &&
+            <ActivityLookup materialLength={materialLength} materialLimit={MATERIAL_LIMIT}
+              onAppend={appendActivity} onClose={() => setActivityLookupOpen(false)} />}
           <div className="news-workspace" data-source-open={!hasManuscript || sourceOpen}>
             <div className="news-source-pane" data-photo-drag-over={photoDragOver || undefined}
               onDragOver={handleStationDragOver}
@@ -1252,9 +1264,13 @@ const NewsWriter = ({ initialChannelKey = null, currentUser, workspaceId, header
                 {!isWechat && (formValues.eventName || formValues.eventDate) ? <div className="news-event-context">
                   <span>{formValues.eventName}</span><time>{formatNewsDate(formValues.eventDate)}</time>
                 </div> : null}
-                <label className="news-material-label" htmlFor="news-source-material">
-                  {formValues.writingMode === 'rewrite' ? '稿件原文' : isWechat ? <>详细信息补充 <span className="news-material-optional">可选</span></> : '现场情况'}
-                </label>
+                <div className="activity-lookup-label">
+                  <label className="news-material-label" htmlFor="news-source-material">
+                    {formValues.writingMode === 'rewrite' ? '稿件原文' : isWechat ? <>详细信息补充 <span className="news-material-optional">可选</span></> : '现场情况'}
+                  </label>
+                  {canUseActivities && <Button size="small" icon={<Newspaper />} aria-haspopup="dialog"
+                    disabled={isGenerating || !draftReady} onClick={() => setActivityLookupOpen(true)}>取用活动资料</Button>}
+                </div>
                 <TextArea id="news-source-material" className={`news-material-input${shortSupplement ? ' news-material-input--supplement' : ''}`}
                 aria-label={isWechat ? '详细信息补充' : '写作材料'} value={formValues.sourceMaterial || ''}
                 aria-invalid={Boolean(inputError)} aria-describedby={inputError ? 'news-input-error' : undefined}
@@ -1386,13 +1402,13 @@ const NewsWriter = ({ initialChannelKey = null, currentUser, workspaceId, header
                   <div className="news-settings-field">
                     <label htmlFor="news-interview">已有采访资料</label>
                     <TextArea id="news-interview" value={interviewText} onChange={setInterviewText} rows={4} />
-                    <div className="news-field-count" data-over-limit={interviewText.length > 20000}>{interviewText.length} / 20000</div>
+                    <div className="news-field-count" data-over-limit={interviewText.length > MATERIAL_LIMIT}>{interviewText.length} / {MATERIAL_LIMIT}</div>
                   </div>
                   <div className="news-settings-field">
                     <label htmlFor="news-style-reference">文风范文 · 可选</label>
                     <TextArea id="news-style-reference" value={referenceArticle} onChange={setReferenceArticle}
                       rows={3} placeholder="仅参考表达方式，不引用范文里的活动事实" />
-                    <div className="news-field-count" data-over-limit={referenceArticle.length > REFERENCE_MAX}>{referenceArticle.length} / {REFERENCE_MAX}</div>
+                    <div className="news-field-count" data-over-limit={referenceArticle.length > MATERIAL_LIMIT}>{referenceArticle.length} / {MATERIAL_LIMIT}</div>
                   </div>
                 </details>
                 </details>

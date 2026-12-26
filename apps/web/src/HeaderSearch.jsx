@@ -1,10 +1,10 @@
 import React from 'react';
-import { Check, Folder, Globe2, Images, X } from 'lucide-react';
+import { Check, Folder, Globe2, Images, Newspaper, X } from 'lucide-react';
 import { GlassButton } from './components/liquid-glass/glass-button';
 import { GlassLayer } from './components/liquid-glass/glass-layer';
 import { IconSearch } from './ui/icons';
 
-export default function HeaderSearch({ groupRef, inputRef, submitRef, keyword, onChange, onClear, onSearch, scope, suggestion,
+export default function HeaderSearch({ groupRef, inputRef, submitRef, keyword, onChange, onClear, onSearch, onReportSearch, scope, suggestion,
   mobile, active, revealOnSubmit, onActiveChange, personal, location, defaultScope = 'local', keepFocusOnClear }) {
   const [open, setOpen] = React.useState(false);
   const [preferredScope, setPreferredScope] = React.useState(defaultScope);
@@ -13,7 +13,7 @@ export default function HeaderSearch({ groupRef, inputRef, submitRef, keyword, o
   const localLabel = scope?.type === 'album' ? '当前相册' : scope?.type === 'workspace' ? '当前小组' : '当前文件夹';
   const panelId = React.useId();
   const panelRef = React.useRef(null);
-  const expanded = open && Boolean(localScopeKey) && !personal;
+  const expanded = open && Boolean(localScopeKey || onReportSearch) && !personal;
   const label = selected === 'local' ? `${localLabel}内智能检索` : '用自然语言搜索项目、照片、人物或场景';
   const placeholder = mobile && !active ? '搜索' : selected === 'local' ? `在${localLabel}内搜索` : `试试：${suggestion}`;
 
@@ -71,8 +71,8 @@ export default function HeaderSearch({ groupRef, inputRef, submitRef, keyword, o
     }
   }
 
-  const choices = [{ value: 'global', label: '全局搜索', icon: Globe2 },
-    { value: 'local', label: localLabel, icon: scope?.type === 'album' ? Images : Folder }];
+  const choices = [{ value: 'global', label: '全局搜索', icon: Globe2 }];
+  if (localScopeKey) choices.push({ value: 'local', label: localLabel, icon: scope?.type === 'album' ? Images : Folder });
 
   return <form ref={groupRef} className="mamage-nav-search-group mamage-header-glass" role={personal ? undefined : 'search'}
     data-personal={personal} data-glass-host={personal ? undefined : ''} data-scope-open={expanded}
@@ -97,6 +97,16 @@ export default function HeaderSearch({ groupRef, inputRef, submitRef, keyword, o
           </span>
           {selected === value && <Check className="mamage-search-scope-check" aria-hidden="true" />}
         </button>)}
+        {onReportSearch && <button type="button" aria-label="按报道找相册" aria-haspopup="dialog"
+          onPointerDown={event => { if (event.button === 0) event.preventDefault(); }}
+          onClick={() => {
+            close();
+            if (mobile) inputRef.current?.blur();
+            onReportSearch(keyword.trim());
+          }}>
+          <Newspaper aria-hidden="true" />
+          <span className="mamage-search-scope-copy"><strong>按报道找相册</strong><small>报道标题、链接或要点</small></span>
+        </button>}
       </div>}
       {keyword && <button type="button" className="mamage-search-clear" aria-label="清空搜索"
         onPointerDown={event => { if (keepFocusOnClear && document.activeElement === inputRef.current) event.preventDefault(); }}

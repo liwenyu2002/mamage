@@ -1,0 +1,472 @@
+import React from 'react';
+import { Check, Copy, ExternalLink, Link2, Plus, Search, Undo2 } from 'lucide-react';
+import { Button, DateTimePicker, GlassSelect, Input, TextArea } from './ui';
+import { GlassTabs } from './components/liquid-glass/glass-tabs';
+import AlbumFormModal from './AlbumFormModal';
+import { publicArticleUrl } from './utils/activityIntelImport';
+import ActivityIntelImport from './ActivityIntelImport';
+import { activityRequest } from './activityAssetsApi.js';
+import { copyText } from './utils/clipboard';
+import './ActivityAssetsPanel.css';
+
+const channels = ['公众号', '官网新闻', '小红书', '视频号', '其他'];
+const states = { pending: '待核对', linked: '已确认', excluded: '已排除' };
+const emptyReport = { title: '', url: '', channel: '公众号', publishedAt: '', summary: '' };
+
+function reportLink(value) {
+  if (!/^https?:\/\/[^/\s]/i.test(value) || /[\r\n\t\\]/.test(value)) return null;
+  try {
+    const url = new URL(value);
+    return ['http:', 'https:'].includes(url.protocol) && !url.username && !url.password ? url : null;
+  } catch {
+    return null;
+  }
+}
+
+function scopeLabel(event) {
+  return event.sectionId == null ? '整册' : event.sectionName || '环节待核实';
+}
+
+function AlbumNames({ albums }) {
+  return albums.length > 0 && <p className="activity-muted">
+    关联相册 · {albums.map(album => album.title + (album.sectionId == null ? '' : `（${scopeLabel(album)}）`)).join('、')}
+  </p>;
+}
+
+function Retry({ message, onRetry }) {
+  return <div className="activity-row" role="alert">
+    <span>{message}</span><Button size="small" onClick={onRetry}>重试</Button>
+  </div>;
+}
+
+function OptionalDate({ label, value, onChange, disabled }) {
+  return <div className="album-field">
+    <span className="album-field-label">{label}<span className="album-field-optional">可选</span></span>
+    <DateTimePicker dateOnly followScroll clearable popoverClassName="album-form-calendar"
+      value={value} onChange={onChange} title={label} placeholder={`选择${label}`} disabled={disabled} />
+  </div>;
+}
+
+function ExistingEvents({ associated, busy, onSelect, initialQuery }) {
+  const [query, setQuery] = React.useState(initialQuery);
+  const [events, setEvents] = React.useState(null);
+  const [error, setError] = React.useState('');
+  const [retry, setRetry] = React.useState(0);
+  React.useEffect(() => {
+    const controller = new AbortController();
+    const { signal } = controller;
+    setError('');
+    setEvents(null);
+    const timer = setTimeout(() => {
+      activityRequest(`/events?q=${encodeURIComponent(query.trim())}&attach=1`, { signal }).then(result => {
+        if (!signal.aborted) setEvents(result.events);
+      }).catch(err => {
+        if (!signal.aborted) setError(err.message || '未能加载已有场次');
+      });
+    }, query ? 250 : 0);
+    return () => { clearTimeout(timer); controller.abort(); };
+  }, [query, retry]);
+
+  return <>
+    <Input prefix={<Search size={16} />} aria-label="搜索活动名称" placeholder="搜索活动名称"
+      showClear maxLength={200} value={query} onChange={setQuery} disabled={busy} />
+    {error ? <Retry message={error} onRetry={() => setRetry(n => n + 1)} />
+      : !events ? <p role="status">正在查找场次…</p>
+        : events.length === 0 && <p className="activity-muted" role="status">没有找到场次，试试其他名称或新建场次。</p>}
+    {events?.map(event => {
+      const attached = associated.some(item => item.id === event.id);
+      return <div className="activity-row activity-result" key={event.id}>
+        <div>
+          <strong>{event.name}</strong>
+          <p className="activity-muted">{event.date || '活动日期未填'} · 已确认 {event.linkedCount} 条</p>
+          <AlbumNames albums={event.albums} />
+        </div>
+        <Button size="small" onDemand disabled={busy || attached}
+          aria-label={`${attached ? '已关联' : '关联'} ${event.name}`} onClick={() => onSelect(event.id)}>
+          {attached ? '已关联' : '关联'}
+        </Button>
+      </div>;
+    })}
+  </>;
+}
+
+function AddEvent({ album, albumTitle, albumDate, initialQuery, busy, onSubmit, onCancel }) {
+  const [mode, setMode] = React.useState('existing');
+  const [name, setName] = React.useState(albumTitle);
+  const [date, setDate] = React.useState(albumDate);
+  const [sectionId, setSectionId] = React.useState(null);
+  const nameId = React.useId();
+  return <>
+    <div className="activity-row">
+      <strong>{album.events.length ? '添加场次' : '本册还没有关联场次'}</strong>
+      {album.events.length > 0 && <Button size="small" theme="borderless" disabled={busy} onClick={onCancel}>返回资料</Button>}
+    </div>
+    <p className="activity-muted">{albumTitle} · 同一场次下的相册共用报道和核对结果。</p>
+    <GlassTabs className="activity-tabs" aria-label="添加场次方式" value={mode}
+      onValueChange={next => { if (!busy) setMode(next); }}
+      options={[{ value: 'existing', label: '关联已有场次' }, { value: 'new', label: '新建场次' }]} />
+    {album.sections.length ? <GlassSelect label="本册范围" value={sectionId ?? 0}
+      disabled={busy} onChange={id => setSectionId(id || null)}
+      options={[{ value: 0, label: '整册' }, ...album.sections.map(section => ({ value: section.id, label: section.name }))]} />
+      : <p className="activity-muted">本册未设置环节，将关联整册。</p>}
+    {mode === 'existing' ? <ExistingEvents initialQuery={initialQuery} associated={album.events}
+      busy={busy} onSelect={eventId => onSubmit({ eventId, sectionId })} />
+      : <form className="activity-flow" onSubmit={event => {
+        event.preventDefault();
+        if (name.trim() && name.length <= 200) onSubmit({ name: name.trim(), date: date || null, sectionId });
+      }}>
+        <div className="album-field">
+          <label className="album-field-label" htmlFor={nameId}>活动名称</label>
+          <Input id={nameId} required maxLength={200} disabled={busy} value={name} onChange={setName}
+            placeholder="填写活动名称和期次" />
+          {name.length > 200 && <span role="alert">活动名称最多 200 字，请缩短后再提交。</span>}
+        </div>
+        <OptionalDate label="活动日期" value={date} onChange={setDate} disabled={busy} />
+        <div className="activity-actions">
+          <Button type="primary" htmlType="submit" disabled={busy || !name.trim() || name.length > 200}>新建并关联</Button>
+        </div>
+      </form>}
+  </>;
+}
+
+function ManualReport({ busy, onSubmit, onCancel }) {
+  const [draft, setDraft] = React.useState(emptyReport);
+  const [replacement, setReplacement] = React.useState(null);
+  const fieldId = React.useId();
+  const update = field => value => setDraft(prev => ({ ...prev, [field]: value }));
+  function choose({ title, url, channel, summary, publishedAt }) {
+    if (busy) return;
+    const next = { title: title || '', url: url || '', channel: channels.includes(channel) ? channel : '其他',
+      summary: summary || '', publishedAt: publishedAt || '' };
+    if (Object.keys(emptyReport).some(key => draft[key] !== emptyReport[key])) setReplacement(next);
+    else setDraft(next);
+  }
+  const { title, url, channel, summary, publishedAt } = draft;
+  const publicUrl = publicArticleUrl(url.trim());
+  const invalid = title.length > 255 ? '报道标题最多 255 字' : url.length > 2048 ? '报道链接最多 2048 字符'
+    : summary.length > 1000 ? '报道要点最多 1000 字' : url.trim() && !publicUrl ? '请输入完整的 http 或 https 网址，请使用公开原文链接' : '';
+  const disabled = busy || !!replacement;
+  const canSubmit = !disabled && !invalid && title.trim() && url.trim();
+  return <>
+    <div className="activity-row">
+      <strong>补充报道</strong>
+      <Button size="small" theme="borderless" disabled={busy} onClick={onCancel}>取消</Button>
+    </div>
+    <ActivityIntelImport onChoose={choose} />
+    {replacement && <div className="activity-note" role="alert">
+      <p>用「{replacement.title}」替换已填写的内容？</p>
+      <div className="activity-actions">
+        <Button onClick={() => setReplacement(null)}>保留原内容</Button>
+        <Button type="primary" onClick={() => { setDraft(replacement); setReplacement(null); }}>替换内容</Button>
+      </div>
+    </div>}
+    <form className="activity-flow" onSubmit={event => {
+      event.preventDefault();
+      if (canSubmit) onSubmit({ title: title.trim(), url: publicUrl, channel,
+        ...(publishedAt && { publishedAt }), ...(summary.trim() && { summary: summary.trim() }) });
+    }}>
+      <div className="album-field">
+        <label className="album-field-label" htmlFor={fieldId + '-title'}>报道标题</label>
+        <Input id={fieldId + '-title'} required value={title} maxLength={255} onChange={update('title')} disabled={disabled} />
+      </div>
+      <div className="album-field">
+        <label className="album-field-label" htmlFor={fieldId + '-url'}>原文链接</label>
+        <Input id={fieldId + '-url'} required type="url" inputMode="url" placeholder="https://"
+          maxLength={2048} value={url} onChange={update('url')} disabled={disabled} />
+      </div>
+      <div className="activity-fields">
+        <GlassSelect label="发布渠道" value={channel} options={channels.map(value => ({ value, label: value }))}
+          onChange={update('channel')} disabled={disabled} />
+        <OptionalDate label="发布日期" value={publishedAt} onChange={update('publishedAt')} disabled={disabled} />
+      </div>
+      <div className="album-field">
+        <label className="album-field-label" htmlFor={fieldId + '-summary'}>报道要点<span className="album-field-optional">可选</span></label>
+        <TextArea id={fieldId + '-summary'} maxLength={1000} value={summary} onChange={update('summary')} disabled={disabled} />
+      </div>
+      {invalid && <span role="alert">{invalid}</span>}
+      <div className="activity-row">
+        <p className="activity-muted">核对确认后才会用于写稿。</p>
+        <Button type="primary" htmlType="submit" disabled={!canSubmit}>提交待核对</Button>
+      </div>
+    </form>
+  </>;
+}
+
+function Report({ item, canEdit, busy, onReview }) {
+  const link = reportLink(item.url);
+  const review = item.state || 'pending';
+  return <article className="activity-report">
+    <div className="activity-meta">
+      <span>{item.channel}</span>
+      {item.publishedAt && <span>{item.publishedAt} 发布</span>}
+      {!item.articleId && <span>手动补充</span>}
+    </div>
+    <h3>{link ? <a href={link.href} target="_blank" rel="noopener noreferrer">
+      {item.title} <ExternalLink size={14} aria-hidden="true" />
+    </a> : item.title}</h3>
+    {link && <p className="activity-muted">{link.hostname}</p>}
+    {item.summary && <p className="activity-summary">{item.summary}</p>}
+    {item.reason && <p className="activity-muted">推荐依据 · {item.reason}</p>}
+    {item.stale && <p className="activity-note">原文已更新，写稿使用确认时的版本。</p>}
+    {canEdit && <div className="activity-actions">
+      {review === 'pending' ? <>
+        <Button size="small" theme="borderless" disabled={busy} onClick={() => onReview(item, 'excluded')}>排除</Button>
+        <Button size="small" type="primary" icon={<Check />} onDemand disabled={busy}
+          onClick={() => onReview(item, 'linked')}>确认</Button>
+      </> : <Button size="small" icon={<Undo2 />} onDemand disabled={busy}
+        title="恢复为待核对" onClick={() => onReview(item, 'pending')}>
+        {review === 'linked' ? '撤销确认' : '撤销排除'}
+      </Button>}
+    </div>}
+  </article>;
+}
+
+function Reports({ assets, suggestions, tab, onTab, onRetry, ...reviewProps }) {
+  if (!reviewProps.canEdit) {
+    const linked = assets.filter(item => item.state === 'linked');
+    return <>
+      <strong>已确认 · {linked.length} 条</strong>
+      {linked.map(item => <Report key={item.id} item={item} />)}
+      {!linked.length && <p className="activity-empty">暂无已确认的报道</p>}
+    </>;
+  }
+  const known = new Set(assets.map(asset => asset.articleId).filter(Boolean));
+  const pending = assets.filter(item => item.state === 'pending');
+  const groups = {
+    pending: [...pending, ...(suggestions?.candidates || []).filter(item => !known.has(item.articleId))],
+    linked: assets.filter(item => item.state === 'linked'),
+    excluded: assets.filter(item => item.state === 'excluded'),
+  };
+  const current = tab || (suggestions && !suggestions.error && !groups.pending.length && groups.linked.length ? 'linked' : 'pending');
+  return <>
+    <GlassTabs className="activity-tabs" aria-label="报道核对状态" value={current} onValueChange={onTab}
+      options={Object.entries(states).map(([value, label]) => ({
+        value, label: <>{label}<span className="activity-count">{groups[value].length}</span></>,
+        'aria-label': `${label} ${groups[value].length}`,
+      }))} />
+    {current === 'pending' && (!suggestions ? <p role="status">正在查找推荐报道…</p>
+      : suggestions.error && <Retry message={suggestions.error} onRetry={onRetry} />)}
+    {groups[current].map(item => <Report key={item.id ? `asset-${item.id}` : `article-${item.articleId}-${item.revisionId}`}
+      item={item} {...reviewProps} />)}
+    {!groups[current].length && (current !== 'pending' || suggestions?.candidates) &&
+      <p className="activity-empty">暂无{states[current]}的报道</p>}
+  </>;
+}
+
+export default function ActivityAssetsPanel({ projectId, albumTitle, albumDate, onClose }) {
+  const [album, setAlbum] = React.useState(null);
+  const [selectedId, setSelectedId] = React.useState(null);
+  const [detail, setDetail] = React.useState(null);
+  const [suggestions, setSuggestions] = React.useState(null);
+  const [readError, setReadError] = React.useState('');
+  const [revision, setRevision] = React.useState(0);
+  const [screen, setScreen] = React.useState('reports');
+  const [tab, setTab] = React.useState(null);
+  const [notice, setNotice] = React.useState(null);
+  const [busy, setBusy] = React.useState(false);
+  const [material, setMaterial] = React.useState('');
+  const [relinkName, setRelinkName] = React.useState('');
+  const pending = React.useRef(null);
+  const content = React.useRef(null);
+  const current = album?.events.find(item => item.id === selectedId) || album?.events[0];
+  const eventId = current?.id;
+  const adding = album?.canEdit && (screen === 'add' || !current);
+  const mayReview = album?.canEdit && current?.canEdit;
+  const canEdit = mayReview && detail?.canEdit;
+  const canCopy = detail?.assets.some(item => item.state === 'linked');
+  const reviewing = !adding && screen === 'reports' && !!current;
+
+  React.useLayoutEffect(() => {
+    const body = content.current?.parentElement;
+    if (body) body.scrollTop = 0;
+  }, [screen, eventId]);
+
+  React.useEffect(() => {
+    const controller = new AbortController();
+    const { signal } = controller;
+    activityRequest(`/albums/${projectId}`, { signal }).then(result => {
+      if (!signal.aborted) setAlbum(result);
+    }).catch(err => {
+      if (!signal.aborted) setReadError(err.message || '未能加载相册场次');
+    });
+    return () => controller.abort();
+  }, [projectId, revision]);
+
+  React.useEffect(() => {
+    if (!eventId || adding) return undefined;
+    const controller = new AbortController();
+    const { signal } = controller;
+    activityRequest(`/events/${eventId}`, { signal }).then(result => {
+      if (!signal.aborted) setDetail(result);
+    }).catch(err => {
+      if (!signal.aborted) setReadError(err.message || '未能加载场次资料');
+    });
+    if (!mayReview) return () => controller.abort();
+    activityRequest(`/events/${eventId}/candidates`, { signal }).then(result => {
+      if (!signal.aborted) setSuggestions(result);
+    }).catch(err => {
+      if (!signal.aborted) setSuggestions({ error: err.message || '未能加载推荐报道' });
+    });
+    return () => controller.abort();
+  }, [eventId, adding, mayReview]);
+
+  React.useEffect(() => () => pending.current?.abort(), []);
+
+  function navigate(next, nextId = eventId) {
+    if (busy) return;
+    if (nextId !== eventId || next === 'add') {
+      setDetail(null);
+      setSuggestions(null);
+      setReadError('');
+      setTab(null);
+    }
+    setSelectedId(nextId);
+    setScreen(next);
+    setNotice(null);
+    setMaterial('');
+    setRelinkName('');
+    content.current?.focus({ preventScroll: true });
+  }
+
+  function refresh() {
+    setReadError('');
+    setDetail(null);
+    setSuggestions(null);
+    setAlbum(null);
+    setRevision(n => n + 1);
+  }
+
+  async function save(operation, message, nextTab = null) {
+    if (pending.current) return;
+    const controller = new AbortController();
+    pending.current = controller;
+    setBusy(true);
+    setNotice(null);
+    try {
+      const result = await operation(controller.signal);
+      if (controller.signal.aborted) return;
+      if (adding) setSelectedId(result.id);
+      else if (screen === 'remove') {
+        setSelectedId(null);
+        setRelinkName(current.name);
+      } else setSelectedId(eventId);
+      setTab(nextTab);
+      setScreen(screen === 'remove' ? 'add' : 'reports');
+      setNotice({ message });
+      refresh();
+      content.current?.focus({ preventScroll: true });
+    } catch (error) {
+      if (controller.signal.aborted) return;
+      setNotice({ error: true, message: error.message || '操作失败，请重试' });
+      // Re-read a concurrent review before sending another previousState.
+      if (screen === 'reports' && !adding) refresh();
+    } finally {
+      pending.current = null;
+      setBusy(false);
+    }
+  }
+
+  function review(item, state) {
+    const path = `/events/${eventId}/assets`;
+    const action = item.id
+      ? signal => activityRequest(`${path}/${item.id}`, { method: 'PATCH', body: { state, previousState: item.state }, signal })
+      : signal => activityRequest(path, { method: 'POST', body: { articleId: item.articleId, revisionId: item.revisionId, state }, signal });
+    save(action, state === 'pending' ? '已恢复为待核对' : `报道${states[state]}`, item.state || 'pending');
+  }
+
+  async function copyMaterial() {
+    if (pending.current || !canCopy) return;
+    const controller = new AbortController();
+    pending.current = controller;
+    setBusy(true);
+    setNotice(null);
+    try {
+      const { text } = await activityRequest(`/events/${eventId}/material`, { signal: controller.signal });
+      if (controller.signal.aborted) return;
+      if (!text?.trim()) throw new Error('暂无可复制的已确认资料');
+      try {
+        await copyText(text);
+        setNotice({ message: '已复制本场已确认的写稿素材和来源' });
+      } catch {
+        setMaterial(text);
+        setScreen('copy');
+      }
+    } catch (error) {
+      if (!controller.signal.aborted) setNotice({ error: true, message: error.message || '未能获取写稿素材' });
+    } finally {
+      pending.current = null;
+      setBusy(false);
+    }
+  }
+
+  function renderEventBody() {
+    if (readError) return <Retry message={readError} onRetry={refresh} />;
+    if (!detail) return <p role="status">正在加载场次资料…</p>;
+    if (screen === 'remove' && canEdit) return <>
+      <p>解除「{albumTitle}」与此场次的关联？资料和核对结果会保留。即使这是最后一本相册，也可从「关联已有场次」找回。</p>
+      <div className="activity-actions">
+        <Button disabled={busy} onClick={() => navigate('reports')}>取消</Button>
+        <Button type="danger" loading={busy} onClick={() => save(signal =>
+          activityRequest(`/albums/${projectId}/events/${eventId}`, { method: 'DELETE', signal }),
+          '已解除关联，原资料和核对结果已保留')}>确认解除</Button>
+      </div>
+    </>;
+    if (screen === 'manual' && canEdit) return <ManualReport busy={busy} onCancel={() => navigate('reports')}
+      onSubmit={body => save(signal => activityRequest(`/events/${eventId}/assets`, { method: 'POST', body, signal }),
+        '报道已加入待核对', 'pending')} />;
+    if (screen === 'copy') return <>
+      <p>浏览器未允许自动复制，请选中下方素材手动复制。</p>
+      <TextArea readOnly aria-label="写稿素材" value={material} rows={8} onFocus={event => event.target.select()} />
+      <Button onClick={() => navigate('reports')}>返回资料</Button>
+    </>;
+    return <Reports assets={detail.assets} suggestions={suggestions} tab={tab} canEdit={canEdit}
+      busy={busy} onRetry={refresh} onReview={review} onTab={next => { setTab(next); setNotice(null); }} />;
+  }
+
+  function renderBody() {
+    if (!album) return readError ? <Retry message={readError} onRetry={refresh} /> : <p role="status">正在加载相册场次…</p>;
+    if (adding) return <AddEvent album={album} albumTitle={albumTitle} albumDate={albumDate}
+      busy={busy} initialQuery={relinkName} onCancel={() => navigate('reports')}
+      onSubmit={body => save(signal => activityRequest(`/albums/${projectId}/events`, { method: 'POST', body, signal }),
+        body.eventId ? '已关联场次' : '已新建并关联场次')} />;
+    if (!current) return <p className="activity-empty">本册还没有关联场次</p>;
+    return <>
+      {album.events.length > 1 && reviewing
+        ? <GlassSelect aria-label="选择场次" value={eventId} disabled={busy}
+          onChange={id => navigate('reports', id)}
+          options={album.events.map(item => ({ value: item.id, label: [item.name, item.date, scopeLabel(item)].filter(Boolean).join(' · ') }))} />
+        : <h3>{current.name}</h3>}
+      <div className="activity-context">
+        <div className="activity-row">
+          <p>{current.date || '活动日期未填'} · {scopeLabel(current)}</p>
+          {canEdit && reviewing && <Button theme="borderless" size="small" disabled={busy}
+            onClick={() => navigate('remove')}>解除关联</Button>}
+        </div>
+        {current.needsReview && <p className="activity-note">
+          要重新选定范围，请{!mayReview && '联系编辑'}解除关联，再关联此场次并选择环节。
+        </p>}
+        {detail && <AlbumNames albums={detail.albums.filter(item => item.projectId !== projectId)} />}
+      </div>
+      {renderEventBody()}
+    </>;
+  }
+
+  const footer = <>
+    {notice && <span className="activity-notice" role={notice.error ? 'alert' : 'status'}>{notice.message}</span>}
+    {reviewing && detail && <>
+      {canEdit && <Button icon={<Link2 />} disabled={busy} onClick={() => navigate('manual')}>补充报道</Button>}
+      <Button type="primary" icon={<Copy />} disabled={busy || !canCopy} onClick={copyMaterial}
+        title="仅复制本场已确认的报道与来源">复制写稿素材</Button>
+    </>}
+  </>;
+
+  return <AlbumFormModal visible title="活动资料" className="activity-assets-panel" width={600}
+    onCancel={onClose} closable={!busy} maskClosable={reviewing}
+    headerActions={reviewing && album.canEdit && <Button size="small" icon={<Plus />} disabled={busy}
+      onClick={() => navigate('add')}>添加场次</Button>}
+    footer={notice || (reviewing && detail) ? footer : null}>
+    <div className="activity-flow" ref={content} tabIndex={-1} aria-busy={busy}>
+      {renderBody()}
+    </div>
+  </AlbumFormModal>;
+}

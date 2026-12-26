@@ -29,6 +29,7 @@ import { resolveAssetUrl } from './services/request';
 import { canAll, clearPermissions } from './permissions/permissionStore';
 import { LiquidGlassDefs } from './liquidGlass';
 import HeaderSearch from './HeaderSearch';
+import ActivityLookup from './ActivityLookup';
 import { GlassTabs } from './components/liquid-glass/glass-tabs';
 import { GlassLayer, followGlass } from './components/liquid-glass/glass-layer';
 import { GlassButton } from './components/liquid-glass/glass-button';
@@ -159,6 +160,7 @@ function AppSession() {
   const [loading, setLoading] = React.useState(false);
   const [error, setError] = React.useState(null);
   const [keyword, setKeyword] = React.useState('');
+  const [reportLookup, setReportLookup] = React.useState(null);
   const [searchSuggestion] = React.useState(() => {
     let previous;
     try {previous = window.sessionStorage.getItem(SEARCH_SUGGESTION_KEY);} catch {/* Storage is optional. */}
@@ -563,7 +565,9 @@ function AppSession() {
       if (photoId) url.searchParams.set('photoId', photoId);else
       url.searchParams.delete('photoId');
       const desktopSort = location?.desktopSort;
-      if (navigate(url, { initialViews: desktopSort ? { desktopSort } : {} })) {
+      const initialViews = desktopSort ? { desktopSort } : {};
+      if (location?.activitySectionId) initialViews.activitySection = { projectId, sectionId: location.activitySectionId };
+      if (navigate(url, { initialViews })) {
         if (location && location.unitId !== undefined && pageWorkspaceId !== undefined &&
           Number(location.unitId || 0) === Number(pageWorkspaceId || 0)) {
           storeHeaderLocation(albumLocationCache, albumHeaderLocationKey(url, currentUser?.id, pageWorkspaceId), location, url);
@@ -649,6 +653,7 @@ function AppSession() {
     setCurrentProjectId(projectId);
     setPendingOpenPhotoId(projectId ? params.get('photoId') : null);
     setKeyword(params.get('q') || '');
+    setReportLookup(null);
     setFolderSearchRequest(null);
     setMobileNavVisible(false);
     resetHeaderPanel();
@@ -667,6 +672,8 @@ function AppSession() {
     Array.isArray(currentUser.permissions) &&
     currentUser.permissions.includes('ai.generate')
   );
+  const openReportLookup = canUseMediaStudio && listRoute && previewScope && !personalView && !workspaceSwitching
+    ? query => setReportLookup({ query, scope: previewScope }) : null;
 
   // 无 ai.generate 权限的人直接访问编辑台 URL（如 /wechat）时，弹回项目列表
   React.useEffect(() => {
@@ -1036,6 +1043,7 @@ function AppSession() {
           <div className="mamage-nav-actions">
             <HeaderSearch groupRef={headerSearchGroupRef} inputRef={headerSearchRef} submitRef={headerSearchSubmitRef}
               keyword={keyword} onChange={setKeyword} onSearch={handleSearchSubmit} suggestion={searchSuggestion}
+              onReportSearch={openReportLookup}
               scope={currentProjectId ? { type: 'album', key: currentProjectId, name: projectHeaderTitle }
                 : folderSearchScope ? { type: folderSearchScope.folderId === 'all' ? 'workspace' : 'folder',
                   key: folderSearchScope.folderId, name: folderSearchScope.name } : null}
@@ -1194,9 +1202,13 @@ function AppSession() {
           selectedNav === 'projects' ?
           photoSearchMode ?
           <section className="app-search-page" aria-labelledby="global-search-title">
-            <header className="app-search-page__header">
+            <header className="app-search-page__header activity-lookup-header">
               <h1 id="global-search-title">{`“${globalQuery}”的搜索结果`}</h1>
-              <Button size="small" onClick={handleSearchClear}>清空搜索</Button>
+              <div className="activity-lookup-actions">
+                {openReportLookup && <Button size="small" aria-haspopup="dialog"
+                  onClick={() => openReportLookup(globalQuery.trim())}>按报道找相册</Button>}
+                <Button size="small" onClick={handleSearchClear}>清空搜索</Button>
+              </div>
             </header>
 
             {!photoSearchLoading && <SearchCriteria search={photoSearchMeta} />}
@@ -1383,6 +1395,12 @@ function AppSession() {
       {stationAlbumCopy && <LazySilent><AlbumPhotoTransferDialog {...stationAlbumCopy}
         onClose={() => setStationAlbumCopy(null)}
         onComplete={receipt => setAlbumCopyReceipt({ ...receipt, userId: currentUser?.id })} /></LazySilent>}
+      {openReportLookup && reportLookup?.scope === previewScope &&
+        <ActivityLookup initialQuery={reportLookup.query} onClose={() => setReportLookup(null)}
+          onOpenAlbum={(projectId, activitySectionId) => {
+            setReportLookup(null);
+            handleSelectProject(projectId, null, { activitySectionId });
+          }} />}
       {workspacePanelOpen ?
       <LazySilent>
           <WorkspacePanel visible={workspacePanelOpen} workspaceInfo={workspaceInfo}

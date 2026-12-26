@@ -1,0 +1,85 @@
+// Event ids are only resolved through this workspace's visible project bindings.
+// A detached last binding keeps a recovery path for the editor who removed it.
+const { projectListScope } = require('../workspace_access');
+
+const articleJoin = `LEFT JOIN wechat_monitor_articles m ON m.id=a.article_id AND m.scope_key=?
+  LEFT JOIN wechat_monitor_revisions r ON r.id=a.revision_id AND r.article_id=m.id`;
+const available = '(a.article_id IS NULL OR r.id IS NOT NULL)';
+const albumFields = 'p.id, p.name, p.organization_id, p.unit_id, p.restricted_to_user_id, p.admin_id';
+
+async function project(db, projectId, lock = false) {
+  const [rows] = await db.query(`SELECT ${albumFields} FROM projects p WHERE p.id=?${lock ? ' FOR UPDATE' : ''}`, [projectId]);
+  return rows[0];
+}
+
+async function eventRows(db, ctx, { eventId, projectId, query, reports, recovery, lock } = {}) {
+  const { workspace, scope } = ctx;
+  const visible = projectListScope(workspace, 'p');
+  const params = [scope, workspace.orgId, ...visible.params];
+  const where = ['e.scope_key=?', 'p.organization_id=?', visible.sql];
+  if (eventId) { where.push('e.id=?'); params.push(eventId); }
+  if (projectId) {
+    where.push('EXISTS (SELECT 1 FROM activity_albums j WHERE j.event_id=e.id AND j.project_id=? AND j.detached=0)');
+    params.push(projectId);
+  }
+  if (recovery) {
+    where.push(`(b.detached=0 OR (b.detached_by=? AND NOT EXISTS
+      (SELECT 1 FROM activity_albums other WHERE other.event_id=e.id AND other.detached=0)))`);
+    params.push(workspace.userId);
+  } else where.push('b.detached=0');
+  if (reports) {
+    where.push(`EXISTS (SELECT 1 FROM activity_assets a ${articleJoin}
+      WHERE a.event_id=e.id AND a.state='linked' AND ${available}
+      AND (LOCATE(?,a.title)>0 OR LOCATE(?,a.summary)>0 OR LOCATE(?,a.source_url)>0))`);
+    params.push(scope, query, query, query);
+  } else if (query) {
+    where.push('LOCATE(?,e.name)>0');
+    params.push(query);
+  }
+  const [rows] = await db.query(`SELECT e.id AS eventId, e.name AS eventName, DATE_FORMAT(e.event_date,'%Y-%m-%d') AS eventDate,
+      ${albumFields}, b.section_id AS sectionId, s.name AS sectionName, b.detached,
+      (SELECT COUNT(*) FROM activity_albums x WHERE x.event_id=e.id AND x.detached=0) AS bindingCount
+    FROM activity_events e JOIN activity_albums b ON b.event_id=e.id JOIN projects p ON p.id=b.project_id
+    LEFT JOIN project_timeline_sections s ON s.id=b.section_id AND s.project_id=p.id
+    WHERE ${where.join(' AND ')}
+    ORDER BY e.event_date DESC,e.id DESC,p.id${lock ? ' FOR UPDATE' : ''}`, params);
+  return rows;
+}
+
+async function counts(db, scope, eventIds) {
+  if (!eventIds.length) return new Map();
+  const [rows] = await db.query(`SELECT a.event_id, COUNT(*) AS n FROM activity_assets a ${articleJoin}
+    WHERE a.event_id IN (?) AND a.state='linked' AND ${available} GROUP BY a.event_id`, [scope, eventIds]);
+  return new Map(rows.map(row => [Number(row.event_id), Number(row.n)]));
+}
+
+async function reportsByEvent(db, scope, eventIds, query) {
+  const result = new Map();
+  if (!eventIds.length) return result;
+  const [rows] = await db.query(`SELECT a.event_id, a.title, a.source_url AS url, a.channel
+    FROM activity_assets a ${articleJoin} WHERE a.event_id IN (?) AND a.state='linked' AND ${available}
+    AND (LOCATE(?,a.title)>0 OR LOCATE(?,a.summary)>0 OR LOCATE(?,a.source_url)>0) ORDER BY a.id DESC`,
+  [scope, eventIds, query, query, query]);
+  for (const { event_id, ...report } of rows) {
+    const key = Number(event_id);
+    if (!result.has(key)) result.set(key, []);
+    result.get(key).push(report);
+  }
+  return result;
+}
+
+async function assets(db, scope, eventId, assetId = null, lock = false) {
+  const [rows] = await db.query(`SELECT a.id, a.title, a.source_url AS url, a.channel, a.summary,
+      DATE_FORMAT(a.published_at,'%Y-%m-%d') AS publishedAt, a.state, a.article_id AS articleId, a.revision_id AS revisionId,
+      (a.article_id IS NOT NULL AND NOT (a.revision_id <=> m.current_revision_id)) AS stale
+    FROM activity_assets a ${articleJoin} WHERE a.event_id=? AND ${available} ${assetId ? 'AND a.id=?' : ''}
+    ORDER BY a.published_at DESC,a.id DESC${lock ? ' FOR UPDATE' : ''}`, [scope, eventId, ...(assetId ? [assetId] : [])]);
+  return rows.map(a => ({ ...a, stale: Boolean(a.stale) }));
+}
+
+async function record(db, ctx, eventId, action, { projectId = null, sectionId = null, assetId = null }) {
+  await db.query(`INSERT INTO activity_history(event_id,actor_id,action,project_id,section_id,asset_id)
+    VALUES (?,?,?,?,?,?)`, [eventId, ctx.workspace.userId, action, projectId, sectionId, assetId]);
+}
+
+module.exports = { project, eventRows, counts, reportsByEvent, assets, record };

@@ -1,0 +1,251 @@
+const { test } = require('node:test');
+const assert = require('node:assert/strict');
+const { DatabaseSync } = require('node:sqlite');
+const { findCandidates, rankCandidates, readCandidate } = require('../lib/activity_candidates');
+const { assetValues } = require('../lib/activity_values');
+
+const event = { id: 1, name: '零一大讲堂 · 第 16 期', date: '2026-09-23', albumTitle: '零一大讲堂', sectionName: null };
+const url = id => `https://mp.weixin.qq.com/s/activity-${id}`;
+function article(id, overrides = {}) {
+  return { articleId: id, revisionId: id + 100, title: '零一大讲堂第十六期', url: url(id), channel: '公众号',
+    publishedAt: '2026-09-23', summary: '', plainText: '', ...overrides };
+}
+const ids = result => result.map(item => item.articleId);
+
+test('正文、摘要、标题可分别提供证据，区分举办日、预告和迟发回顾', () => {
+  const rows = [
+    article(1, { title: '创业企业的财务底层逻辑', publishedAt: '2026-10-10',
+      plainText: '9 月 23 日，雷江在第十六期零一大讲堂分享财务实务。' }),
+    article(2, { title: '讲座预告', summary: '零一大讲堂（第１６期）', publishedAt: '2026-09-20' }),
+    article(3, { title: '第十六期零一大讲堂', plainText: '活动时间：2026-09-23，报名截止：9月18日。' }),
+    article(4, { title: '第十三期零一大讲堂', plainText: '下次预告：第十六期零一大讲堂' }),
+    article(5, { title: '零一大讲堂' }),
+    article(6, { title: '零一大讲堂 第116期' }),
+    article(7, { title: '零一大讲堂 第十六届' }),
+  ];
+  const result = rankCandidates(event, rows, new Set());
+  assert.deepEqual(ids(result), [3, 1, 2]);
+  assert.match(result[1].reason, /正文.*零一大讲堂.*16期.*9月23日.*17.*天/);
+  assert.match(result[2].reason, /摘要.*前.*3.*天/);
+  assert.equal(result[1].summary, rows[0].plainText);
+  assert.deepEqual(Object.keys(result[0]).sort(), ['articleId', 'channel', 'publishedAt', 'reason', 'revisionId', 'summary', 'title', 'url']);
+});
+
+test('按期次区分系列，允许具体环节或相册补足系列名，不能靠期号或相册名跨场匹配', () => {
+  const rows = [article(1), article(2, { title: '零一大讲堂第13期' }), article(3, { title: '名家讲堂第十六期' })];
+  assert.deepEqual(ids(rankCandidates({ ...event, name: '第十六期' }, rows)), [1]);
+  assert.deepEqual(ids(rankCandidates({ ...event, name: '零一大讲堂', sectionName: '第十三期' }, rows)), [2]);
+  assert.deepEqual(rankCandidates({ ...event, name: '第十六期', albumTitle: null }, rows), []);
+  assert.deepEqual(rankCandidates({ ...event, name: '北纬诺贝巅峰对话', albumTitle: 'ICAIS 2026' },
+    [article(4, { title: 'ICAIS 2026 大会开幕' })]), []);
+  assert.deepEqual(ids(rankCandidates({ ...event, name: '零一大讲堂 第一百零六期' }, [
+    article(5, { title: '零一大讲堂 Vol.106' }), article(6, { title: '零一大讲堂第十六期' }),
+  ])), [5]);
+});
+
+test('复合活动名允许主副标题分开出现，缺少分场主题的整场报道不入选', () => {
+  const session = { ...event, name: 'ICAIS 2026 · 北纬诺贝巅峰对话', albumTitle: 'ICAIS 2026' };
+  const rows = [
+    article(1, { title: '北纬诺贝巅峰对话 @ICAIS 2026' }),
+    article(2, { title: 'ICAIS 2026 圆满举行', plainText: '北纬诺贝巅峰对话邀请了科学家。' }),
+    article(3, { title: 'ICAIS 2026 大会开幕' }),
+    article(4, { title: '其他论坛的北纬诺贝巅峰对话' }),
+  ];
+  assert.deepEqual(ids(rankCandidates(session, rows)), [1, 2]);
+});
+
+test('正文末尾的往期推荐既不能证明本场，也不应覆盖本场的期次', () => {
+  const rows = [
+    article(1, { title: '校园招聘会', plainText: '岗位介绍\n推荐阅读：零一大讲堂第16期' }),
+    article(2, { plainText: '本期嘉宾分享财务实务。\n往期回顾\n零一大讲堂第13期' }),
+  ];
+  const result = rankCandidates(event, rows);
+  assert.deepEqual(ids(result), [2]);
+  assert.equal(result[0].summary, '本期嘉宾分享财务实务。');
+});
+
+test('同名异日、年份和届次冲突均拦截，发布日期本身不当作活动日', () => {
+  const forum = { ...event, name: '北纬诺贝巅峰对话（第二届）' };
+  const title = '第2届北纬诺贝巅峰对话';
+  const rows = [
+    article(1, { title, summary: '3月28日举行' }),
+    article(2, { title, plainText: '2025年9月23日召开' }),
+    article(3, { title: '第三届北纬诺贝巅峰对话' }),
+    article(4, { title: title + ' 2025' }),
+    article(5, { title, publishedAt: '2026-09-26', plainText: '9月26日发布。活动于2026/9/23举行。' }),
+    article(6, { title: '9月24日 ' + title, plainText: '上期回顾：9月23日' }),
+    article(7, { title, plainText: '9月23日报名截止，活动时间：9月24日' }),
+    article(8, { title, plainText: '活动时间：9月24日。9月23日在校园内领取入场券。' }),
+  ];
+  assert.deepEqual(ids(rankCandidates(forum, rows)), [5]);
+});
+
+test('日期未知时仍要求具体主题，不能靠通用词、词片段、期次或发布日期召回', () => {
+  const bare = { ...event, date: null, albumTitle: null };
+  for (const name of ['校园活动', '2026 年学术交流会', '第十六期讲座', '大学生工作会议', '活动现场', '嘉宾合影', '主会场', '论坛', '2026', '']) {
+    assert.deepEqual(rankCandidates({ ...bare, name }, [article(1, { title: name + '圆满举行' })]), []);
+  }
+  const rows = [article(1, { title: 'ＩＣＡＩＳ 2026 开幕', publishedAt: null }),
+    article(2, { title: 'ICAIS 2025 开幕' }), article(3, { title: 'ICAISLAND 2026' }),
+    article(4, { title: 'Welcome to ICAIS 2026' }), article(5, { title: 'ICAIS 开幕', publishedAt: '2025-08-20' }),
+    article(6, { title: '大会报道', plainText: 'ICAIS 2025 在京召开' })];
+  assert.deepEqual(ids(rankCandidates({ ...bare, name: 'ICAIS 2026' }, rows)).sort(), [1, 4]);
+});
+
+test('先规范网址再排除和择优去重，同标题不同链接保留，排序稳定且不修改入参', () => {
+  const rows = Object.freeze([
+    article(1, { title: '讲堂预告', plainText: '零一大讲堂第16期', url: url(2) + '#from' }),
+    article(2), article(3, { url: url(3) + '#history' }), article(4, { url: '无效网址' }),
+    article(5, { url: url(5) + '#from' }), article(6, { revisionId: 0 }), article(7, { title: ' ' }),
+  ].map(Object.freeze));
+  const excluded = new Set([url(3)]);
+  const result = rankCandidates(event, rows, excluded);
+  assert.deepEqual(ids(result).sort(), [2, 5]);
+  assert.deepEqual(result.map(item => item.url).sort(), [url(2), url(5)]);
+  assert.deepEqual(rankCandidates(event, [...rows].reverse(), excluded), result);
+  assert.deepEqual([...excluded], [url(3)]);
+  assert.equal(rankCandidates(event, Array.from({ length: 60 }, (_, i) => article(i + 1))).length, 20);
+});
+
+test('纯匹配保留其他渠道，忽略损坏的记录，原因由证据重新生成', () => {
+  const items = rankCandidates(event, [
+    article(1, { channel: '官网新闻', url: 'https://example.org/news/1?utm_source=share', reason: '虚构依据' }),
+    article(2, { publishedAt: '2026-02-29' }),
+    article(3, { articleId: Number.MAX_SAFE_INTEGER + 1 }),
+  ]);
+  assert.deepEqual(ids(items), [1]);
+  assert.equal(items[0].channel, '官网新闻');
+  assert.equal(items[0].url, 'https://example.org/news/1');
+  assert.doesNotMatch(items[0].reason, /虚构依据/);
+});
+
+// 只在内存构造观察库的必要列。执行原查询，确保两个入口都校验当前版本及其文章归属。
+function monitor(t) {
+  t.mock.method(Date, 'now', () => Date.parse('2026-12-01T00:00:00+08:00'));
+  const sqlite = new DatabaseSync(':memory:');
+  t.after(() => sqlite.close());
+  sqlite.exec(`
+    CREATE TABLE wechat_monitor_articles (id INTEGER PRIMARY KEY, scope_key TEXT, title TEXT,
+      source_url TEXT, published_at INTEGER, current_revision_id INTEGER);
+    CREATE INDEX ix_wechat_monitor_article_scope ON wechat_monitor_articles(scope_key, published_at, id);
+    CREATE TABLE wechat_monitor_revisions (id INTEGER PRIMARY KEY, article_id INTEGER, plain_text TEXT);
+  `);
+  const insert = sqlite.prepare('INSERT INTO wechat_monitor_articles VALUES (?, ?, ?, ?, ?, ?)');
+  const version = sqlite.prepare('INSERT INTO wechat_monitor_revisions VALUES (?, ?, ?)');
+  const calls = [];
+  return {
+    add(id, { scope = '1:2', title = '零一大讲堂第十六期', source = url(id), time = '2026-09-23T00:00:00+08:00',
+      text = '活动要点', owner = id, revision = id + 100 } = {}) {
+      insert.run(id, scope, title, source, Date.parse(time), revision);
+      version.run(id + 100, owner, text);
+    },
+    version, calls,
+    revise(id, revision, text) {
+      version.run(revision, id, text);
+      sqlite.prepare('UPDATE wechat_monitor_articles SET current_revision_id = ? WHERE id = ?').run(revision, id);
+    },
+    db: { async query(sql, params) {
+      assert.match(sql, /^\s*SELECT\b/i);
+      const rows = sqlite.prepare(sql).all(...params);
+      calls.push({ sql, count: rows.length });
+      return [rows];
+    } },
+  };
+}
+
+test('列表与单条校验只读取同空间、当前且归属正确的版本，返回相同快照', async t => {
+  const { db, add, version } = monitor(t);
+  add(1, { source: url(1).replace('https:', 'http:') + '#share', text: '9月23日，\n 举办讲座。' });
+  version.run(99, 1, '历史版本');
+  add(2, { scope: '1:3' });
+  add(3, { scope: '2:2' });
+  add(4, { owner: 1 });
+  add(5, { revision: null });
+  add(6, { time: '2026-12-02T00:00:00+08:00' });
+  add(7, { source: '无效链接' });
+  add(8, { source: 'https://example.org/s/other' });
+  const [candidate, ...rest] = await findCandidates(db, '1:2', event, new Set());
+  assert.deepEqual(rest, []);
+  assert.deepEqual(candidate, { articleId: 1, revisionId: 101, title: '零一大讲堂第十六期', url: url(1),
+    channel: '公众号', publishedAt: '2026-09-23', summary: '9月23日， 举办讲座。', reason: candidate.reason });
+  const current = await readCandidate(db, '1:2', 1, 101);
+  assert.ok(current.reason);
+  assert.deepEqual({ ...current, reason: candidate.reason }, candidate);
+  assert.deepEqual(await findCandidates(db, '1:2', event, new Set([url(1)])), []);
+  for (const [id, revision] of [[1, 99], [1, 102], [2, 102], [3, 103], [4, 104], [5, 105], [6, 106], [7, 107], [8, 108], [0, 101], [1, null]]) {
+    assert.equal(await readCandidate(db, '1:2', id, revision), null);
+  }
+});
+
+test('观察库列表和复核都截掉独立的推荐栏，保留正文里提到往期回顾的普通句子', async t => {
+  const { db, add } = monitor(t);
+  const lead = '往期回顾中提到的嘉宾，再次受邀参加零一大讲堂第十六期。';
+  add(1, { title: '嘉宾分享', text: lead + '\r\n【往期推荐】\r\n7月16日，零一大讲堂第十三期' });
+  add(2, { title: '校园招聘会', text: '岗位介绍\n相关阅读：零一大讲堂第16期' });
+  const result = await findCandidates(db, '1:2', event);
+  assert.deepEqual(ids(result), [1]);
+  assert.equal(result[0].summary, lead);
+  assert.equal((await readCandidate(db, '1:2', 1, 101)).summary, lead);
+});
+
+test('按北京时间包含前14天至后30天的完整自然日，纯匹配与召回边界一致', async t => {
+  const { db, add } = monitor(t);
+  const days = ['2026-09-08', '2026-09-09', '2026-10-23', '2026-10-24'];
+  days.forEach((day, i) => add(i + 1, { time: day + (i % 2 ? 'T00:00:00+08:00' : 'T23:59:59.999+08:00') }));
+  const result = await findCandidates(db, '1:2', event);
+  assert.deepEqual(result.map(row => row.publishedAt), days.slice(1, 3));
+  assert.deepEqual(ids(rankCandidates(event, days.map((publishedAt, i) => article(i + 1, { publishedAt })))), [2, 3]);
+});
+
+test('列表返回后文章更新，按旧版本复核失效，新版本可直接通过资料字段校验', async t => {
+  const { db, add, revise } = monitor(t);
+  add(1, { title: '零一大讲堂第16期' + '讲座'.repeat(140) });
+  const [shown] = await findCandidates(db, '1:2', event);
+  revise(1, 201, '更新后的要点' + '介绍'.repeat(200));
+  assert.equal(await readCandidate(db, '1:2', shown.articleId, shown.revisionId), null);
+  const current = await readCandidate(db, '1:2', 1, 201);
+  assert.equal(current.revisionId, 201);
+  assert.match(current.summary, /^更新后的要点/);
+  const { articleId, revisionId, reason, ...fields } = current;
+  assert.deepEqual(assetValues(current), fields);
+});
+
+test('无日期也限量读正文和结果，无有效线索不查库', async t => {
+  const { db, add, calls } = monitor(t);
+  for (let i = 1; i <= 350; i++) add(i, { text: '正文'.repeat(2000) });
+  assert.deepEqual(await findCandidates(db, '1:2', { ...event, name: '活动现场', albumTitle: null }), []);
+  assert.equal(calls.length, 0);
+  const result = await findCandidates(db, '1:2', { ...event, date: null });
+  assert.equal(result.length, 20);
+  assert.ok(result.every(row => row.summary.length <= 240 && !('plainText' in row)));
+  assert.equal(calls.length, 1);
+  assert.ok(calls[0].count <= 200);
+  assert.match(calls[0].sql, /SUBSTR\(r\.plain_text,\s*1,\s*\d+\)/i);
+});
+
+test('高发稿量时优先读活动日前后的文章，不让较远日期挤掉预告和当日报道', async t => {
+  const { db, add, calls } = monitor(t);
+  add(1);
+  add(2, { time: '2026-09-20T12:00:00+08:00' });
+  for (let i = 3; i <= 550; i++) {
+    add(i, { title: '其他文章', time: i % 2 ? '2026-10-22T00:00:00+08:00' : '2026-09-10T00:00:00+08:00' });
+  }
+  assert.deepEqual(ids(await findCandidates(db, '1:2', event)), [1, 2]);
+  assert.ok(calls.reduce((sum, call) => sum + call.count, 0) <= 200);
+});
+
+test('只有年份时按活动名里的年份取历史记录，允许跨年发布', async t => {
+  const { db, add } = monitor(t);
+  const title = '北纬诺贝巅峰对话回顾';
+  add(1, { title, time: '2025-12-25T00:00:00+08:00' });
+  add(2, { title, time: '2026-01-03T00:00:00+08:00' });
+  for (let i = 3; i <= 250; i++) add(i, { title });
+  const result = await findCandidates(db, '1:2', { ...event, name: '北纬诺贝巅峰对话 2025', date: null });
+  assert.deepEqual(ids(result), [2, 1]);
+});
+
+test('年份和通用赛事名不够区分不同学校的比赛', () => {
+  const match = article(1, { title: '2026人大新生足球赛', publishedAt: '2026-11-12' });
+  assert.deepEqual(rankCandidates({ name: '2026新生足球赛' }, [match]), []);
+  assert.deepEqual(ids(rankCandidates({ name: '2026人大新生足球赛' }, [match])), [1]);
+});

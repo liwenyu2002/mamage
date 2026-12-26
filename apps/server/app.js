@@ -200,6 +200,7 @@ app.use('/api/wechat-style', wechatStyleRouter);
 app.use('/api/wechat-preview', wechatPreviewRouter);
 app.use('/api/wechat-compositions', wechatCompositionsRouter);
 app.use('/api/wechat-monitor', require('./routes/wechat_monitor'));
+app.use('/api/activity-assets', require('./routes/activity_assets'));
 app.use('/api/favorites', userFavoritesRouter);
 app.use('/api/organizations', orgsRouter);
 app.use('/api/workspaces', workspacesRouter);

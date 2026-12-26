@@ -1,0 +1,64 @@
+.activity-lookup-header { flex-wrap: wrap; }
+.activity-lookup-actions,
+.activity-lookup-label {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.activity-lookup-label { margin: 22px 0 10px; justify-content: space-between; }
+.activity-lookup-label .news-material-label { margin: 0; }
+
+.activity-lookup .mamage-modal-body {
+  overflow-wrap: anywhere;
+  font-size: 14px;
+  line-height: 1.6;
+}
+.activity-lookup .mamage-segmented { width: 100%; margin-bottom: 12px; }
+.activity-lookup-search {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 8px;
+  margin-bottom: 14px;
+}
+.activity-lookup-event { display: grid; justify-items: start; gap: 8px; padding-block: 12px; }
+.activity-lookup-event + .activity-lookup-event { border-top: 1px solid var(--glass-line); }
+.activity-lookup h3 { margin: 0; font-size: 16px; }
+.activity-lookup-meta,
+.activity-lookup-count,
+.activity-lookup-report > span:first-child,
+.activity-lookup-album small,
+.activity-lookup p[role="status"] {
+  color: var(--glass-control-muted);
+  font-size: 13px;
+}
+.activity-lookup-meta { display: flex; flex-wrap: wrap; gap: 4px 12px; }
+.activity-lookup-report { display: flex; gap: 8px; align-items: baseline; }
+.activity-lookup-report > span:first-child { flex: none; }
+.activity-lookup-report a { color: inherit; text-underline-offset: 3px; }
+.activity-lookup-report svg { vertical-align: middle; }
+.activity-lookup .activity-lookup-album {
+  width: 100%;
+  min-width: 0;
+  white-space: normal;
+  text-align: left;
+}
+.activity-lookup button.activity-lookup-album { padding-block: 8px; }
+.activity-lookup-album .mamage-button-content,
+.activity-lookup div.activity-lookup-album {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  width: 100%;
+  align-items: center;
+  gap: 8px;
+}
+.activity-lookup-album small { display: block; font-weight: 400; }
+.activity-lookup-text { white-space: pre-wrap; line-height: 1.8; margin: 16px 0 0; }
+.activity-lookup-count { margin-right: auto; }
+.activity-lookup [role="alert"] { color: var(--glass-danger-ink); }
+
+@media (max-width: 540px) {
+  .activity-lookup-count { width: 100%; }
+  .activity-lookup-search .mamage-button,
+  .activity-lookup-event .mamage-button { min-height: 44px; }
+}

@@ -27,6 +27,8 @@ import { extractFaceNames } from './utils/photoPeople';
 // src/ProjectDetail.jsx
 import { getUser } from './services/accountService';
 import React from 'react';
+import { Newspaper } from 'lucide-react';
+import { parseRecordId } from './utils/recordId';
 import useMaxWidth from './useMaxWidth';
 import { createPortal } from 'react-dom';
 import { Button, Tag, Spin, Empty, Modal, Input, Toast, HexLoader, Typography } from './ui';
@@ -34,6 +36,7 @@ import AlbumDetailsFields from './AlbumDetailsFields';
 import AlbumFormModal from './AlbumFormModal';
 import AlbumActionBar from './AlbumActionBar';
 import AlbumFunctionsPopover from './AlbumFunctionsPopover';
+import ActivityAssetsPanel from './ActivityAssetsPanel';
 import AlbumSelectionBar from './AlbumSelectionBar';
 import AlbumRecommendationReview from './AlbumRecommendationReview';
 import { albumRecommendationScope, isAlbumReviewImage } from './utils/albumRecommendationReview';
@@ -505,6 +508,7 @@ function ProjectDetailInner({
   const [uploadProgress, setUploadProgress] = React.useState(null);
   const [externalImportVisible, setExternalImportVisible] = React.useState(false);
   const [externalImportRefreshKey, setExternalImportRefreshKey] = React.useState(0);
+  const [activityAssetsOpen, setActivityAssetsOpen] = React.useState(false);
 
   // edit modal
   const [editVisible, setEditVisible] = React.useState(false);
@@ -2203,6 +2207,24 @@ function ProjectDetailInner({
 
   }, [useTimelineGallery, uploadTimelineSections, visiblePhotoItems, photoMetas, projectId]);
 
+  // Consume the report lookup once. On back/forward the normal scroll restoration takes over.
+  const [activitySection, setActivitySection] = useNavigationState('activitySection', null);
+  React.useEffect(() => {
+    if (!activitySection || String(activitySection.projectId) !== String(projectId) || loading || error) return;
+    const target = timelineGalleryGroups.find(group => String(group.id) === String(activitySection.sectionId));
+    const frame = requestAnimationFrame(() => {
+      const section = target && document.getElementById(target.domId);
+      if (section) {
+        section.focus({ preventScroll: true });
+        section.scrollIntoView({ block: 'start' });
+      } else {
+        Toast.warning('关联环节暂不可用，请在活动资料中核对');
+      }
+      setActivitySection(null);
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [activitySection, projectId, loading, error, timelineGalleryGroups, setActivitySection]);
+
   React.useEffect(() => {
     let raf = 0;
     let attempts = 0;
@@ -3809,6 +3831,11 @@ function ProjectDetailInner({
   }, [galleryCaptionId, title, handlePhotoDragStart, handlePhotoDragEnd, handleGalleryImageLoad, selectingGallery, photoMetas, images, photoInfo, showGalleryAiLabels, selectedMap, toggleSelect, photographerCredit, openViewerAt, loadedRatios, ratioFor, galleryMode, searchKeywordTrimmed, highlightedPhotoId, getPhotoSemanticState, getAdjustmentForPhoto, uploadTimelineSections, recommendationReview, canSelectRecommendations, reviewSelectedMap, toggleReviewSelection]);
 
   const canManageAlbumActions = canUpdateProject && canAll('projects.update');
+  const albumUnitId = resolvedProject?.unitId ?? resolvedProject?.unit_id ?? initialProject?.unitId ?? initialProject?.unit_id;
+  const inCurrentUnit = albumUnitId == null || Number(albumUnitId) === Number(shareUnitId);
+  const activityProjectId = !readOnly && !loading && !error && resolvedProject && inCurrentUnit &&
+    Array.isArray(currentUser?.permissions) && currentUser.permissions.includes('ai.generate')
+    ? parseRecordId(projectId) : null;
   const closeAndRunAlbumAction = action => () => {
     setActionSheetOpen(false);
     action();
@@ -3834,6 +3861,10 @@ function ProjectDetailInner({
     { key: 'search', label: '搜索', ariaLabel: '搜索照片', icon: <IconSearch />, pressed: detailSearchVisible,
       note: searchKeywordTrimmed ? `${images.length} 张结果` : '照片/标签/人',
       onClick: closeAndRunAlbumAction(() => onFocusHeaderSearch ? onFocusHeaderSearch() : setSearchOpen(true)) },
+    activityProjectId && {
+      key: 'activity-assets', label: '活动资料', icon: <Newspaper />, note: '关联场次与报道',
+      onClick: closeAndRunAlbumAction(() => setActivityAssetsOpen(true)),
+    },
     canManageAlbumActions && {
       key: 'edit', label: '修改信息', ariaLabel: '修改相册信息', icon: <IconInfoEdit />, note: '标题/日期/标签',
       onClick: closeAndRunAlbumAction(openEdit),
@@ -4097,6 +4128,7 @@ function ProjectDetailInner({
               return (
                 <section
                   id={group.domId}
+                  tabIndex={-1}
                   className={`detail-timeline-section${fileDragActive && railDropKey === sectionRailKey ? ' is-file-drop-over' : ''}`}
                   key={sectionRailKey}
                   data-file-drop-zone="1"
@@ -4168,6 +4200,14 @@ function ProjectDetailInner({
         </div> : null}
         {albumTransfer && <AlbumPhotoTransferDialog {...albumTransfer}
           onClose={() => setAlbumTransfer(null)} onComplete={handleAlbumTransferComplete} />}
+
+        {activityAssetsOpen && activityProjectId && <ActivityAssetsPanel
+          key={`${activityProjectId}:${shareUnitId}:${currentUser.id}`}
+          projectId={activityProjectId} albumTitle={title} albumDate={startText}
+          onClose={() => {
+            setActivityAssetsOpen(false);
+            focusAfterReview(() => albumFunctionsRef.current, { preventScroll: true });
+          }} />}
 
         {!isMobile && fileDragActive && canUploadPhotos ?
         <div className="detail-file-drop-overlay" aria-hidden="true">

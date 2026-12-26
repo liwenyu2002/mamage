@@ -1,0 +1,149 @@
+// Opt in with an isolated local MySQL socket. No connection to the configured app database.
+const assert = require('node:assert/strict');
+const { test } = require('node:test');
+const fs = require('node:fs');
+const path = require('node:path');
+const crypto = require('node:crypto');
+const mysql = require('mysql2/promise');
+const express = require('express');
+const { once } = require('node:events');
+const socketPath = process.env.MAMAGE_ACTIVITY_TEST_SOCKET;
+const sql = name => fs.readFileSync(path.join(__dirname, 'migrations', name + '.sql'), 'utf8');
+
+async function seed(db) {
+  await db.query(`CREATE TABLE projects (id INT UNSIGNED PRIMARY KEY, name VARCHAR(200), organization_id INT,
+    unit_id INT, restricted_to_user_id INT, admin_id INT);
+    INSERT INTO projects VALUES (1,'零一大讲堂',10,20,NULL,7),(2,'会务相册',10,20,NULL,8),
+      (3,'其他小组',10,30,NULL,7),(4,'受限相册',10,20,8,8),(5,'其他组织',11,20,NULL,7);`);
+  await db.query(sql('20260708_002_project_timeline_sections').split(';')[0]);
+  await db.query("INSERT INTO project_timeline_sections(id,project_id,name) VALUES (11,1,'第16期'),(12,1,'第13期'),(21,2,'其他环节')");
+  await db.query(sql('20261025_001_wechat_monitor'));
+  for (let i = 0; i < 2; i++) await db.query(sql('20261226_001_activity_assets'));
+  for (const [n, scope] of [[1, '10:20'], [2, '10:30']]) {
+    await db.query(`INSERT INTO wechat_monitor_articles (id,account_id,scope_key,canonical_key,source_url,title,author,
+      published_at,identity_status,current_revision_id,first_seen_at,last_seen_at)
+      VALUES (?,1,?,?,?,'创业企业的财务底层逻辑','测试',?,'biz_verified',?,1,1)`,
+    [n, scope, String(n), 'https://mp.weixin.qq.com/s/demo-' + n, Date.parse('2025-10-10T01:00:00Z'), n]);
+    await db.query(`INSERT INTO wechat_monitor_revisions (id,article_id,content_hash,blocks,plain_text,style_blocks,visual_features,metadata)
+      VALUES (?,?,?,'[]','9月23日，零一大讲堂第十六期邀请雷江分享财务实务。','[]','{}','{}')`, [n, n, String(n)]);
+  }
+}
+
+async function sandbox(run) {
+  if (!socketPath || !path.isAbsolute(socketPath) || !fs.statSync(socketPath).isSocket()) throw Error('A local test socket is required');
+  const name = 'mamage_activity_test_' + crypto.randomBytes(8).toString('hex');
+  const conn = { socketPath, user: 'root', charset: 'utf8mb4' };
+  const admin = await mysql.createConnection(conn);
+  let db, server;
+  try {
+    await admin.query('CREATE DATABASE ?? CHARACTER SET utf8mb4', [name]);
+    db = mysql.createPool({ ...conn, database: name, multipleStatements: true });
+    await seed(db);
+    const app = express();
+    app.use(express.json());
+    const { createRouter } = require('../routes/activity_assets');
+    app.use('/api/activity-assets', createRouter({ pool: db,
+      requirePermission: (req, res, next) => req.get('x-test-denied') ? res.sendStatus(403) : next(),
+      resolveWorkspace: req => ({ userId: Number(req.get('x-test-user') || 7), enabled: true, orgId: 10,
+        unitId: Number(req.get('x-test-unit') || 20), role: req.get('x-test-role') || 'manager' }) }));
+    server = app.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    await run(db, 'http://127.0.0.1:' + server.address().port);
+  } finally {
+    if (server) server.close();
+    if (db) {
+      await db.end();
+      await admin.query('DROP DATABASE ??', [name]);
+    }
+    await admin.end();
+  }
+}
+
+if (require.main === module) test('activity assets: migration, review, recovery, isolation, provenance and reverse lookup', {
+  skip: !socketPath && 'Set MAMAGE_ACTIVITY_TEST_SOCKET to an isolated local test socket',
+}, () => sandbox(async (db, base) => {
+  async function api(path, method = 'GET', body, status = 200, headers = {}) {
+    const res = await fetch(base + '/api/activity-assets' + path, { method, headers: { 'content-type': 'application/json', ...headers },
+      body: JSON.stringify(body) });
+    const text = await res.text();
+    assert.equal(res.status, status, method + ' ' + path + ' ' + text.slice(0, 200));
+    return res.status === 403 ? {} : JSON.parse(text);
+  }
+  const member = { 'x-test-role': 'contributor', 'x-test-user': '8' };
+  const other = { 'x-test-unit': '30' };
+  const addEvent = '/albums/1/events';
+  const event = { name: '零一大讲堂第16期', sectionId: 11, date: '2025-09-23' };
+  await api('/events', 'GET', undefined, 403, { 'x-test-denied': '1' });
+  for (const album of [3, 4, 5]) await api('/albums/' + album, 'GET', undefined, 404);
+  await api(addEvent, 'POST', event, 403, member);
+  await api(addEvent, 'POST', { ...event, date: '2025-02-29' }, 400);
+  await api(addEvent, 'POST', { ...event, sectionId: 21 }, 400);
+  const { id } = await api(addEvent, 'POST', event, 201);
+  const root = '/events/' + id;
+  await api(addEvent, 'POST', event, 409);
+  const second = await api(addEvent, 'POST', { name: '零一大讲堂第13期', sectionId: 12 }, 201);
+  assert.equal((await api('/albums/1')).events.length, 2);
+  assert.equal((await api('/events?q=16')).events.length, 1);
+  assert.equal((await api('/events', 'GET', undefined, 200, other)).events.length, 0);
+  await api(root, 'GET', undefined, 404, other);
+  const { candidates } = await api(root + '/candidates');
+  assert.deepEqual(candidates.map(a => a.articleId), [1]);
+  await api(root + '/assets', 'POST', { articleId: 2, revisionId: 2, state: 'linked' }, 409);
+  await api(root + '/assets', 'POST', { articleId: 1, revisionId: 20, state: 'linked' }, 409);
+  const excluded = await api(root + '/assets', 'POST', { articleId: 1, revisionId: 1, title: '伪造', state: 'excluded' }, 201);
+  assert.deepEqual((await api(root + '/candidates')).candidates, []);
+  assert.deepEqual((await api(root, 'GET', undefined, 200, member)).assets, []);
+  const path = root + '/assets/' + excluded.id;
+  const confirm = { previousState: 'pending', state: 'linked' };
+  await api(path, 'PATCH', confirm, 409);
+  await api(path, 'PATCH', { previousState: 'excluded', state: 'pending' });
+  await api(path, 'PATCH', confirm, 403, member);
+  await api(path, 'PATCH', confirm);
+  const text = (await api(root + '/material')).text;
+  assert.match(text, /财务底层逻辑/);
+  assert.doesNotMatch(text, /伪造/);
+  assert.equal((await api('/events/' + second.id + '/material')).text, '');
+  assert.equal((await api('/search?q=雷江')).events.length, 1);
+  assert.deepEqual((await api('/search?q=雷江', 'GET', undefined, 200, other)).events, []);
+  const manual = { url: 'https://example.org/report?utm_source=abc', title: '活动前瞻', channel: '官网新闻', state: 'linked' };
+  await api(root + '/assets', 'POST', { ...manual, url: 'javascript:alert(1)' }, 400);
+  await api(root + '/assets', 'POST', { ...manual, url: 'https://test:pass@example.org' }, 400);
+  const added = await api(root + '/assets', 'POST', manual, 201);
+  assert.equal(added.state, 'pending');
+  await api(root + '/assets', 'POST', { ...manual, url: 'https://example.org/report' }, 409);
+  assert.equal((await api(root + '/material')).text, text);
+  assert.deepEqual((await api('/search?q=活动前瞻')).events, []);
+  const change = root + '/assets/' + added.id;
+  const races = await Promise.all(['linked', 'excluded'].map(state => fetch(base + '/api/activity-assets' + change, {
+    method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ...confirm, state }) })));
+  assert.deepEqual(races.map(r => r.status).sort(), [200, 409]);
+  if ((await api(root)).assets.find(a => a.id === added.id).state === 'excluded') {
+    await api(change, 'PATCH', { previousState: 'excluded', state: 'pending' });
+    await api(change, 'PATCH', confirm);
+  }
+  await api('/albums/2/events', 'POST', { eventId: id }, 201);
+  const result = await api('/search?q=' + encodeURIComponent(manual.url));
+  assert.equal(result.events[0].albums.length, 2);
+  assert.equal(result.events[0].reports.length, 1);
+  await db.query('UPDATE wechat_monitor_articles SET current_revision_id=NULL WHERE id=1');
+  assert.match((await api(root + '/material')).text, /原文已有更新/);
+  await db.query('DELETE FROM project_timeline_sections WHERE id=11');
+  const album = (await api('/albums/1')).events.find(e => e.id === id);
+  assert.equal(album.needsReview, true);
+  assert.equal(album.sectionId, 11);
+  await db.query('UPDATE projects SET restricted_to_user_id=8 WHERE id=2');
+  await api(root, 'GET', undefined, 404);
+  assert.deepEqual((await api('/search?q=雷江')).events, []);
+  await db.query('UPDATE projects SET restricted_to_user_id=NULL WHERE id=2');
+  await api('/albums/2/events/' + id, 'DELETE');
+  await api(addEvent + '/' + id, 'DELETE');
+  await api(root, 'GET', undefined, 404);
+  assert.deepEqual((await api('/events?q=16')).events, []);
+  assert.equal((await api('/events?q=16&attach=1')).events.length, 1);
+  await api(addEvent, 'POST', { eventId: id, sectionId: 12 }, 201);
+  assert.equal((await api(root)).assets.length, 2);
+  const [[{ n }]] = await db.query('SELECT COUNT(*) AS n FROM activity_history WHERE event_id=?', [id]);
+  assert.ok(n >= 9);
+}));
+
+module.exports = { sandbox };

@@ -23,6 +23,7 @@
   },
   "dependenciesMeta": {},
   "scripts": {
+    "test:activity-assets": "node --test scripts/test-activity-intel-import.cjs && node scripts/test-activity-assets-panel-browser.cjs && node scripts/test-activity-lookup-browser.cjs",
     "start": "vite",
     "dev:full": "MAMAGE_BACKEND_URL=http://localhost:8000 vite",
     "dev:prod": "MAMAGE_BACKEND_URL=http://10.1.131.37 MAMAGE_DISABLE_DIRECT_UPLOAD=1 MAMAGE_PRODUCTION_READONLY=1 vite",

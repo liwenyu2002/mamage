@@ -1,0 +1,183 @@
+const dao = require('./queries/activity_assets');
+const { listTimelineSectionsByProjects } = require('./queries/projects');
+const { metadataEditScope, canAccessProject } = require('./workspace_access');
+const { hash, invalid } = require('./wechat_monitor_content');
+const { id, field, date, assetValues, normalizeUrl, materialText } = require('./activity_values');
+const { findCandidates, readCandidate } = require('./activity_candidates');
+
+const missing = () => invalid('ACTIVITY_NOT_FOUND', '找不到对应活动或相册', 404);
+const denied = () => invalid('ACTIVITY_READ_ONLY', '需要所有关联相册的信息编辑权限', 403);
+const changed = () => invalid('ACTIVITY_CHANGED', '资料已变化，请刷新后再试', 409);
+
+// Only native albums in the active workspace are eligible. A cross-unit photo
+// share does not confer access to editorial material.
+function editable(workspace, p) {
+  const scope = metadataEditScope(workspace);
+  return scope === 'organization' || scope === 'unit' ||
+    (scope === 'own' && Number(p.admin_id) === workspace.userId);
+}
+
+async function album(db, ctx, projectId, write = false) {
+  const p = await dao.project(db, projectId, write);
+  const w = ctx.workspace;
+  if (!p || Number(p.unit_id) !== Number(w.unitId) || !await canAccessProject(w, p, 'read', db)) throw missing();
+  if (write && !editable(w, p)) throw denied();
+  return p;
+}
+
+function binding(row) {
+  const needsReview = row.sectionId != null && row.sectionName == null;
+  return { projectId: Number(row.id), title: row.name, sectionId: row.sectionId,
+    sectionName: needsReview ? '原环节已删除，待重新选定' : row.sectionName, needsReview };
+}
+
+async function list(db, ctx, options) {
+  const groups = new Map();
+  for (const row of await dao.eventRows(db, ctx, options)) {
+    if (!groups.has(row.eventId)) groups.set(row.eventId, []);
+    groups.get(row.eventId).push(row);
+  }
+  const events = [];
+  for (const rows of groups.values()) {
+    const first = rows[0], active = rows.filter(r => !r.detached);
+    // Never reveal an event or its counts through a partial set of permissions.
+    if (active.length !== Number(first.bindingCount)) continue;
+    const canEdit = rows.every(row => editable(ctx.workspace, row));
+    if (!active.length && !canEdit) continue;
+    events.push({ id: Number(first.eventId), name: first.eventName, date: first.eventDate, canEdit,
+      albums: active.map(binding) });
+  }
+  if (options.eventId) return events;
+  const ids = events.map(e => e.id);
+  const counts = await dao.counts(db, ctx.scope, ids);
+  const reports = options.reports && await dao.reportsByEvent(db, ctx.scope, ids, options.query);
+  return events.map(event => ({ ...event, linkedCount: counts.get(event.id) || 0,
+    ...(reports && { reports: reports.get(event.id) || [] }) }));
+}
+
+async function getEvent(db, ctx, eventId, write = false, recovery = false) {
+  const [event] = await list(db, ctx, { eventId, lock: write, recovery });
+  if (!event) throw missing();
+  if (write && !event.canEdit) throw denied();
+  return event;
+}
+
+async function forAlbum(db, ctx, projectId) {
+  const project = await album(db, ctx, projectId);
+  const sections = await listTimelineSectionsByProjects(db, [projectId]);
+  const events = await list(db, ctx, { projectId });
+  return { canEdit: editable(ctx.workspace, project), sections: sections.map(({ id, name }) => ({ id, name })),
+    events: events.map(({ albums, ...event }) => {
+      const { sectionId, sectionName, needsReview } = albums.find(a => a.projectId === projectId);
+      return { ...event, sectionId, sectionName, needsReview };
+    }) };
+}
+
+async function attach(db, ctx, projectId, body) {
+  const sectionId = body.sectionId == null || body.sectionId === '' ? null : id(body.sectionId);
+  const project = await album(db, ctx, projectId, true);
+  if (sectionId) {
+    const [rows] = await db.query('SELECT id FROM project_timeline_sections WHERE project_id=? AND id=? FOR UPDATE', [projectId, sectionId]);
+    if (!rows.length) throw invalid('INVALID_SECTION', '请选择本相册的有效环节');
+  }
+  let eventId;
+  if (body.eventId != null) {
+    eventId = id(body.eventId);
+    const event = await getEvent(db, ctx, eventId, true, true);
+    if (event.albums.some(a => a.projectId === projectId)) throw invalid('ALREADY_ATTACHED', '本相册已关联该活动', 409);
+    const [mixed] = await db.query(`SELECT 1 FROM activity_albums b JOIN projects p ON p.id=b.project_id
+      WHERE b.event_id=? AND (b.detached=0 OR b.detached_by=?) AND NOT (p.restricted_to_user_id <=> ?) LIMIT 1`,
+    [eventId, ctx.workspace.userId, project.restricted_to_user_id]);
+    if (mixed.length) throw invalid('DIFFERENT_VISIBILITY', '只能关联可见范围相同的相册', 403);
+  } else {
+    const name = field(body.name, '活动名称', 200).replace(/[\r\n]+/g, ' ');
+    const eventDate = date(body.date);
+    const [duplicate] = await db.query(`SELECT 1 FROM activity_events e JOIN activity_albums b ON b.event_id=e.id
+      WHERE e.scope_key=? AND b.project_id=? AND b.detached=0 AND b.section_id <=> ? AND e.name=? AND e.event_date <=> ? LIMIT 1`,
+    [ctx.scope, projectId, sectionId, name, eventDate]);
+    if (duplicate.length) throw invalid('DUPLICATE_ACTIVITY', '此范围已有同名同日的活动，请选择已有活动', 409);
+    const [result] = await db.query('INSERT INTO activity_events (scope_key,name,event_date,created_by) VALUES (?,?,?,?)',
+      [ctx.scope, name, eventDate, ctx.workspace.userId]);
+    eventId = result.insertId;
+  }
+  await db.query(`INSERT INTO activity_albums(event_id,project_id,section_id) VALUES (?,?,?)
+    ON DUPLICATE KEY UPDATE section_id=?, detached=0, detached_by=NULL`, [eventId, projectId, sectionId, sectionId]);
+  await dao.record(db, ctx, eventId, body.eventId == null ? 'create' : 'attach', { projectId, sectionId });
+  return { id: eventId };
+}
+
+async function detach(db, ctx, projectId, eventId) {
+  const event = await getEvent(db, ctx, eventId, true);
+  const current = event.albums.find(a => a.projectId === projectId);
+  if (!current) throw missing();
+  // Only the last detaching editor can recover an otherwise unbound event.
+  await db.query('UPDATE activity_albums SET detached_by=NULL WHERE event_id=? AND detached=1', [eventId]);
+  await db.query('UPDATE activity_albums SET detached=1,detached_by=? WHERE project_id=? AND event_id=?',
+    [event.albums.length === 1 ? ctx.workspace.userId : null, projectId, eventId]);
+  await dao.record(db, ctx, eventId, 'detach', current);
+  return { id: eventId };
+}
+
+async function search(db, ctx, value, reports, attachMode = false) {
+  let query = field(value, '搜索词', reports ? 8192 : 200, !reports);
+  if (reports && /^https?:\/\//i.test(query)) query = normalizeUrl(query);
+  const events = await list(db, ctx, { query, reports, recovery: attachMode });
+  return { events: attachMode ? events.filter(e => e.canEdit) : events };
+}
+
+async function detail(db, ctx, eventId) {
+  const event = await getEvent(db, ctx, eventId);
+  const assets = await dao.assets(db, ctx.scope, eventId);
+  return { ...event, assets: event.canEdit ? assets : assets.filter(a => a.state === 'linked') };
+}
+
+async function candidates(db, ctx, eventId) {
+  const event = await detail(db, ctx, eventId);
+  if (!event.canEdit) throw denied();
+  const urls = new Set(event.assets.map(a => a.url));
+  const articles = new Set(event.assets.map(a => a.articleId).filter(Boolean));
+  const rows = await findCandidates(db, ctx.scope, { id: event.id, name: event.name, date: event.date,
+    albumTitle: event.albums.map(a => a.title).join(' '),
+    sectionName: event.albums.filter(a => !a.needsReview && a.sectionName).map(a => a.sectionName).join(' ') }, urls);
+  return { candidates: rows.filter(c => !articles.has(c.articleId)) };
+}
+
+async function add(db, ctx, eventId, body) {
+  await getEvent(db, ctx, eventId, true);
+  let state = 'pending', articleId = null, revisionId = null, source = body;
+  if (body.articleId != null) {
+    articleId = id(body.articleId);
+    revisionId = id(body.revisionId);
+    if (!['linked', 'excluded'].includes(body.state)) throw invalid('INVALID_STATE', '请选择确认或排除');
+    state = body.state;
+    source = await readCandidate(db, ctx.scope, articleId, revisionId);
+    if (!source) throw changed();
+  }
+  const a = assetValues(source);
+  const [result] = await db.query(`INSERT INTO activity_assets
+    (event_id,article_id,revision_id,channel,title,source_url,url_hash,published_at,summary,state)
+    VALUES (?,?,?,?,?,?,?,?,?,?)`,
+  [eventId, articleId, revisionId, a.channel, a.title, a.url, hash(a.url), a.publishedAt, a.summary, state]);
+  await dao.record(db, ctx, eventId, state, { assetId: result.insertId });
+  return { id: result.insertId, state };
+}
+
+async function update(db, ctx, eventId, assetId, { state, previousState }) {
+  await getEvent(db, ctx, eventId, true);
+  const [a] = await dao.assets(db, ctx.scope, eventId, assetId, true);
+  if (!a) throw missing();
+  if (previousState !== a.state) throw changed();
+  if (!(a.state === 'pending' ? ['linked', 'excluded'].includes(state) : state === 'pending')) {
+    throw invalid('INVALID_STATE', '请先恢复为待核对，再确认或排除');
+  }
+  await db.query('UPDATE activity_assets SET state=? WHERE id=? AND event_id=?', [state, assetId, eventId]);
+  await dao.record(db, ctx, eventId, state, { assetId });
+  return { id: assetId, state };
+}
+
+async function material(db, ctx, eventId) {
+  const event = await detail(db, ctx, eventId);
+  return { text: materialText(event, event.assets) };
+}
+
+module.exports = { forAlbum, attach, detach, search, detail, candidates, add, update, material };

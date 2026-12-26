@@ -1,0 +1,68 @@
+.activity-intel-import {
+  min-width: 0;
+  color: var(--glass-ink);
+  font-size: 13px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.activity-intel-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px 8px;
+}
+
+.activity-intel-actions [role="status"],
+.activity-intel-meta {
+  color: var(--glass-control-muted);
+  font-size: 12px;
+}
+
+.activity-intel-error {
+  margin-top: 6px;
+  color: var(--glass-danger-ink);
+}
+
+.activity-intel-list {
+  margin-top: 8px;
+  padding: 4px;
+  max-height: min(42vh, 360px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  border-radius: var(--mamage-control-radius);
+  background: var(--glass-readable-material);
+  box-shadow: var(--glass-edge);
+}
+
+.activity-intel-choice {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 3px 12px;
+  width: 100%;
+  padding: 10px;
+  border: 0;
+  border-radius: 10px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: start;
+  cursor: pointer;
+}
+
+.activity-intel-choice:hover,
+.activity-intel-choice:focus-visible { background: var(--glass-control-hover); }
+.activity-intel-choice:focus-visible { outline: 2px solid var(--glass-focus); outline-offset: -2px; }
+.activity-intel-choice strong { font-size: 14px; }
+.activity-intel-pick { grid-area: 1 / 2 / 4 / 3; align-self: center; font-weight: 600; }
+
+.activity-intel-summary {
+  display: -webkit-box;
+  overflow: hidden;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+}
+
+@media (pointer: coarse) {
+  .activity-intel-import .mamage-button-small { min-height: 44px; }
+}
