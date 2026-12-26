@@ -56,8 +56,7 @@ if [[ ${1:-} == --server-regressions ]]; then
   exec node --test "${server_regressions[@]}"
 fi
 
-npm --prefix apps/web run lint
-npm --prefix apps/server run lint
+npm run lint
 npm --prefix apps/web run typecheck
 node --test scripts/engineering-guards.test.mjs scripts/verify-workspace-db.test.cjs scripts/maintenance-release-preflight.test.cjs "${server_regressions[@]}" apps/web/scripts/test-photo-api-contracts.cjs
 node scripts/audit-inline-sql.mjs

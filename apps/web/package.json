@@ -62,7 +62,7 @@
     "test:dev-server": "node --test scripts/test-dev-server.cjs",
     "test:media-download": "node --test scripts/test-media-download.cjs scripts/test-direct-storage-client.cjs",
     "typecheck": "tsc -p tsconfig.json --noEmit",
-    "lint": "eslint src --max-warnings 100000"
+    "lint": "eslint src --max-warnings 0"
   },
   "devDependencies": {
     "@babel/core": "^7.28.5",

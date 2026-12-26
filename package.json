@@ -7,6 +7,7 @@
   "scripts": {
     "setup": "node scripts/workspace.cjs setup",
     "test": "node scripts/workspace.cjs test",
+    "lint": "npm --prefix apps/web run lint && npm --prefix apps/server run lint",
     "build": "npm --prefix apps/web run build",
     "dev": "node scripts/development/start.cjs",
     "dev:stop": "node scripts/development/start.cjs --stop",
