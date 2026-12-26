@@ -15,7 +15,7 @@ const suites = {
   'drafts': { files: ['news-writer-switch-browser', 'wechat-clipboard-export', 'wechat-delivery-check-browser', 'wechat-draft-persistence-browser', 'wechat-content-conflicts-browser', 'wechat-long-editor-performance', 'wechat-workspace-persistence-browser'], repoConfig: true },
   'wechat-recovery': { files: ['wechat-handoff-safety-browser', 'wechat-recovery-photos-browser', 'wechat-layout-transfer-browser', 'wechat-layout-cover-handoff-browser'] },
   'media-fixtures': { files: ['media-transfer-browser', 'transfer-zip-recovery-browser', 'video-editor-framing-browser', 'video-delivery-version-browser'], ffmpeg: true },
-  'news-desk': { files: ['editor-job-polling-browser', 'news-rejected-submission-browser', 'news-usability-browser', 'news-task-recovery-hooks-browser'] },
+  'news-desk': { files: ['studio-deferred-loading-browser', 'news-plain-text-browser', 'editor-job-polling-browser', 'news-rejected-submission-browser', 'news-usability-browser', 'news-task-recovery-hooks-browser'] },
   'article-access': { files: ['album-article-reader-browser', 'article-album-scope-browser', 'public-share-management-browser'] },
   'tooling': { files: ['dev-server', 'project-hardening-browser'], repoConfig: true },
   'navigation': { dist: { 'navigation-browser': 'NAV_DIST' } },

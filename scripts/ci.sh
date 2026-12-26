@@ -14,6 +14,7 @@ server_regressions=(
   apps/server/scripts/test_news_sandbox.js
   apps/server/scripts/test_project_preview_route.js
   apps/server/scripts/test_project_previews.js
+  apps/server/scripts/test_album_photo_media_scope.js
   apps/server/scripts/test_similarity_groups.js
   apps/server/scripts/test_style_extract.js
   apps/server/scripts/test_wechat_article_source.js
@@ -59,7 +60,7 @@ fi
 
 npm run lint
 npm --prefix apps/web run typecheck
-node --test deploy/docker/check-api-base.test.cjs scripts/engineering-guards.test.mjs scripts/verify-workspace-db.test.cjs scripts/maintenance-release-preflight.test.cjs "${server_regressions[@]}" apps/web/scripts/test-photo-api-contracts.cjs
+node --test deploy/docker/check-api-base.test.cjs scripts/engineering-guards.test.mjs scripts/verify-workspace-db.test.cjs scripts/verify-release-backup.test.cjs scripts/maintenance-release-preflight.test.cjs "${server_regressions[@]}" apps/web/scripts/test-photo-api-contracts.cjs
 node scripts/audit-inline-sql.mjs
 node scripts/gen-auth-matrix.mjs --check
 npm test
