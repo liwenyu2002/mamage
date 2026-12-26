@@ -331,6 +331,10 @@ async function searchPhotos(options = {}) {
   }
 
   const faceSearchAllowed = !options.ownPhotosOnly && options.faceSearchAllowed !== false;
+  const canReviewVisual = faceSearchAllowed && visualSearchEnabled(options);
+  if (options.visualPollPersonId && (!canReviewVisual || typeof options.revalidateScope !== 'function')) {
+    throw new WorkspaceAccessError('SEARCH_SCOPE_CHANGED', 403);
+  }
   const peopleRows = faceSearchAllowed && !filenameQuery ? await findPeople(orgId, query, { where, whereParams }) : [];
   checkActive();
   const localIntent = filenameQuery || !query || canResolvePhotoSearchLocally(query, peopleRows);
@@ -374,7 +378,7 @@ async function searchPhotos(options = {}) {
     && !plan.identityUncertain && mustTerms.length > 0;
   const showingUnconfirmed = options.unconfirmed === true;
   const showingRelated = !showingUnconfirmed && options.related === true && relatedEligible;
-  const visualRequest = !options.collegeWindow && !filenameQuery && visualSearchEnabled(options) && !videoOnly && !plan.faceSearchUnavailable && !plan.identityUncertain
+  const visualRequest = !options.collegeWindow && !filenameQuery && canReviewVisual && !videoOnly && !plan.faceSearchUnavailable && !plan.identityUncertain
     && !plan.unknownPeople.length ? compileVisualConditions({ ...plan, mustTerms: showingRelated ? [] : mustTerms }, matchedPeople,
       { semantic: process.env.SEARCH_VISUAL_SEMANTIC_ENABLED === '1', anonymous: process.env.PHOTO_PERSON_OBSERVATIONS_ENABLED === '1' }) : null;
   if (options.visualPollPersonId && visualRequest?.personId !== options.visualPollPersonId) {

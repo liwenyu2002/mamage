@@ -115,6 +115,8 @@ test('album verification requests a snapshot and publishes only the full refresh
         const initial = calls.length === 1;
         const data = snapshot(initial ? [1] : [1, 2], initial ? 1 : 0);
         data.search.scope = { type: 'album', id: 42 };
+        data.search.visual.source = 'local-person-vision';
+        data.search.matchedPeople = [{ id: '91', name: '甲老师' }];
         data.list.forEach(photo => { photo.projectId = 42; });
         const { list, ...metadata } = data;
         const frames = list.map(photo => ({ type: 'results', data: { list: [photo], search: data.search } }));
@@ -135,7 +137,8 @@ test('album verification requests a snapshot and publishes only the full refresh
   await service.exports.searchPhotos({ q: '甲老师穿红外套', projectId: 42, headers, signal, onProgress(event) {
     if (event.type === 'results') results.push(event.data.list.map(photo => photo.id));
   } });
-  assert.deepEqual(calls.map(({ data }) => [data.projectId, data.stream, data.snapshot]), [[42, 1, undefined], [42, 1, 1]]);
+  assert.deepEqual(calls.map(({ data }) => [data.projectId, data.stream, data.snapshot, data.visualPollPersonId]),
+    [[42, 1, undefined, undefined], [42, 1, 1, '91']]);
   assert.ok(calls.every(call => call.signal === signal && call.headers === headers));
   assert.deepEqual(results, [[1], [1, 2]]);
 });

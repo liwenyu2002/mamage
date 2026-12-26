@@ -34,7 +34,7 @@ export async function watchVisualSearch(execute, { signal, onProgress, page = 1,
     if (now() >= deadline) break;
     if (!visible()) continue;
     let next;
-    try { next = await execute(undefined); failures = 0; }
+    try { next = await execute(undefined, result); failures = 0; }
     catch (error) {
       aborted(signal);
       if (isSearchScopeFailure(error)) throw error;

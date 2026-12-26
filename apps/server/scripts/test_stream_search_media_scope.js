@@ -8,6 +8,8 @@ const secret = 'offline-search-media-scope';
 Object.assign(process.env, {
   MEDIA_URL_SECRET: secret, ORGANIZATION_UNITS_ACTIVE: '1',
   IAM_ACCOUNT_GUARD: '1', OIDC_ENABLED: '0', MAMAGE_DISTRIBUTED_RUNTIME: '0',
+  SEARCH_VISUAL_ENABLED: '1', SEARCH_VISUAL_USER_IDS: '', SEARCH_VISUAL_ENQUEUE_ENABLED: '0',
+  PHOTO_PERSON_OBSERVATIONS_ENABLED: '0',
 });
 
 function stub(name, exports) {
@@ -82,6 +84,7 @@ test('stream frames and media links honor the live recipient workspace', async t
   sqlite.exec("UPDATE photos SET description='青舟社活动' WHERE id IN (1,17,18)");
 
   const queries = [];
+  let afterRankedPage;
   const db = {
     async query(sql, params = []) {
       assert.match(sql, /^\s*SELECT/i);
@@ -90,7 +93,9 @@ test('stream frames and media links honor the live recipient workspace', async t
       let index = 0;
       const statement = sql.replaceAll('<=>', 'IS').replaceAll('IN (?)', () =>
         'IN (' + arrays[index++].map(() => '?').join(',') + ')');
-      return [sqlite.prepare(statement).all(...params.flat())];
+      const result = sqlite.prepare(statement).all(...params.flat());
+      if (sql.includes(' AS relevanceScore')) afterRankedPage?.();
+      return [result];
     },
     async beginTransaction() {}, async commit() {}, async rollback() {}, release() {},
   };
@@ -231,4 +236,58 @@ test('stream frames and media links honor the live recipient workspace', async t
   assert.deepEqual(resultIds(await search('林岚 ' + title, '&projectId=1')).flat().sort((a,b) => a-b), [1,2]);
   sqlite.exec("UPDATE internal_shares SET revoked_at='2026-03-16' WHERE id=1");
   assert.deepEqual(resultIds(await search('林岚 2026年 ' + title)), []);
+
+  await t.test('a named visual poll ranks and authorizes once, and sends no rows after revocation', async () => {
+    sqlite.exec(`
+      UPDATE internal_shares SET revoked_at=NULL WHERE id=1;
+      ALTER TABLE photo_faces ADD COLUMN id INTEGER;
+      ALTER TABLE photo_faces ADD COLUMN bbox_x REAL DEFAULT 0.2;
+      ALTER TABLE photo_faces ADD COLUMN bbox_y REAL DEFAULT 0.2;
+      ALTER TABLE photo_faces ADD COLUMN bbox_w REAL DEFAULT 0.2;
+      ALTER TABLE photo_faces ADD COLUMN bbox_h REAL DEFAULT 0.2;
+      ALTER TABLE photo_faces ADD COLUMN bbox_unit TEXT DEFAULT 'ratio';
+      ALTER TABLE photo_faces ADD COLUMN image_width INTEGER DEFAULT 640;
+      ALTER TABLE photo_faces ADD COLUMN image_height INTEGER DEFAULT 480;
+      UPDATE photo_faces SET id=rowid;
+    `);
+    const visual = require('../lib/search_visual_index');
+    const faces = await visual.loadFaces([1, 2], 91, db);
+    const evidence = face => visual.writeEvidence(face, { binding: 'clear', visibility: 'clear', colors: ['red'] }, { durable: false });
+    for (const face of faces.filter(face => face.photoId === 1)) await evidence(face);
+    const q = '林岚 青舟社 穿红衣';
+    const poll = '&snapshot=1&visualPollPersonId=91';
+    queries.length = 0;
+    const ordinary = await search(q, '&snapshot=1');
+    const reads = queries.length;
+    assert.deepEqual(resultIds(ordinary), [[1]]);
+    assert.equal(ordinary.at(-1).data.search.visual.unconfirmedCount, 1);
+    queries.length = 0;
+    const atomic = await search(q, poll);
+    assert.deepEqual(resultIds(atomic), [[1]]);
+    assert.deepEqual(atomic.at(-1).data, ordinary.at(-1).data);
+    const isAccountState = ({ sql }) => sql.includes('FROM iam_user_state');
+    assert.equal(queries.filter(isAccountState).length, 1);
+    assert.equal(queries.filter(({ sql }) => sql.includes(' AS relevanceScore')).length, 1);
+    assert.ok(queries.length < reads);
+
+    await evidence(faces.find(face => face.photoId === 2));
+    assert.deepEqual(resultIds(await search(q, poll)).flat().sort(), [1, 2]);
+    assert.deepEqual((await search(q, '&snapshot=1&visualPollPersonId=95')).at(-1), { type: 'error', status: 403 });
+
+    afterRankedPage = () => sqlite.exec('DELETE FROM face_search_grants WHERE user_id=7');
+    const revoked = await search(q, poll);
+    afterRankedPage = null;
+    assert.deepEqual(resultIds(revoked), []);
+    assert.deepEqual(revoked.at(-1), { type: 'error', status: 403 });
+    const next = await search(q, poll);
+    assert.deepEqual(resultIds(next), []);
+    assert.deepEqual(next.at(-1), { type: 'error', status: 403 });
+
+    sqlite.exec('INSERT INTO face_search_grants VALUES (1,7,1,0)');
+    afterRankedPage = () => sqlite.exec("UPDATE internal_shares SET revoked_at='2026-03-16' WHERE id=1");
+    const albumRevoked = await search(q, poll + '&projectId=1');
+    afterRankedPage = null;
+    assert.deepEqual(resultIds(albumRevoked), []);
+    assert.deepEqual(albumRevoked.at(-1), { type: 'error', status: 403 });
+  });
 });

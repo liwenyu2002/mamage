@@ -79,10 +79,14 @@ async function searchPhotos({ q = '', projectId, folderId, mediaType, headers, p
   if (unconfirmed) data.unconfirmed = 1;
   const streaming = typeof onProgress === 'function' && typeof ReadableStream !== 'undefined' && typeof TextDecoder !== 'undefined';
   if (streaming) data.stream = 1;
-  const execute = async progress => {
+  const execute = async (progress, previous) => {
     assertCurrentSession(session);
+    const people = previous?.search?.matchedPeople;
+    const visualPollPersonId = previous?.search?.visual?.source === 'local-person-vision' && people?.length === 1
+      ? people[0].id : null;
     const result = await request('/api/photos/search', {
-      method:'GET', data: streaming && !progress ? { ...data, snapshot: 1 } : data, signal, headers,
+      method:'GET', data: streaming && !progress
+        ? { ...data, snapshot: 1, ...(visualPollPersonId ? { visualPollPersonId } : {}) } : data, signal, headers,
       ...(streaming ? {readResponse:response => readPhotoSearchStream(response, { signal, rewrite:rewriteMediaUrlsDeep,
         onProgress:event => {
           if (event.type === 'results') checkSearchScope(event.data, data);

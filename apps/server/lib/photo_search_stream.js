@@ -25,7 +25,20 @@ function createPhotoSearchStream(res) {
     });
   }
 
-  return { signal: controller.signal, send, end: () => res.end(), dispose: () => {
+  function endSnapshot({ list, ...metadata }) {
+    controller.signal.throwIfAborted();
+    const frames = [];
+    for (let start = 0; start < list.length;) {
+      const end = start + (start ? 64 : 8);
+      frames.push(JSON.stringify({ type: 'results', data: { ...metadata, total: null, hasMore: null, list: list.slice(start, end) } }));
+      start = end;
+    }
+    frames.push(JSON.stringify({ type: 'complete', data: metadata }));
+    // A refresh is consumed as a single page. No I/O or permission gap between frames.
+    res.end(frames.join('\n') + '\n');
+  }
+
+  return { signal: controller.signal, send, endSnapshot, end: () => res.end(), dispose: () => {
     clearInterval(heartbeat); res.off('close', abort); res.off('error', abort); abort();
   } };
 }
