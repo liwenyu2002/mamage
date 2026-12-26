@@ -170,7 +170,8 @@ test('公众号选图逐批核验，切组丢弃迟到结果，插入时重新�
     readable.click(),
   ]);
   assert.equal(verified.ok(), true);
-  await page.getByText('该照片已无法在当前小组使用').waitFor();
+  await page.getByRole('alert').getByText('所选照片已无法在当前小组使用，请重新选图', { exact: true }).waitFor();
+  assert.ok(await picker.isVisible(), 'a rejected photo can be retried in the same picker');
   assert.equal(await canvas.locator('img').first().getAttribute('src'), '/fixture/start.svg');
   assert.deepEqual(stationReads.at(-1), { unit: '9', ids: [targetId] });
   hidePhoto = false;

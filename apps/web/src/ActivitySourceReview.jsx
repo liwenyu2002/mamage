@@ -52,7 +52,8 @@ export default function ActivitySourceReview({ error, message, sourceKind, sourc
       <strong>本次提交带入的报道</strong>
       <ul>
         {sources.map(({ eventId, assetId, title, url }) => <li key={`${eventId}:${assetId}`}>
-          {title || `报道 ${assetId}`}{url && <span style={{ overflowWrap: 'anywhere' }}> · {url}</span>}
+          {title || `报道 ${assetId}`}{title && sources.some(other => other.title === title && other.assetId !== assetId) && ` · ${assetId}`}
+          {url && <span style={{ overflowWrap: 'anywhere' }}> · {url}</span>}
         </li>)}
       </ul>
     </div>}

@@ -607,7 +607,10 @@ async function verifyRevokedSource(page, base, sourceKind) {
   assert.deepEqual(calls, [['1', '911']]);
   const warning = page.getByRole('region', { name: '活动报道可用性' });
   await warning.waitFor();
-  assert.match(await warning.innerText(), fromArticle ? /部分报道已无法取用/ : /图库材料/);
+  assert.match(await warning.getByRole('alert').innerText(), fromArticle ? /部分报道已更新或无法取用，原稿已保留/ : /图库材料/);
+  if (fromArticle) {
+    assert.deepEqual(await warning.getByRole('listitem').allTextContents(), ['会议报道 · 24 · ' + url, '会议报道 · 25 · ' + url]);
+  }
   assert.equal(await button('采用生成结果').count(), 0);
   assert.equal(await button('查看生成稿').count(), 0);
   assert.equal(await button('重试').count(), 0);
