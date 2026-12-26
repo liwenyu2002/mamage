@@ -157,7 +157,9 @@ async function fixture(browser, base, viewport, images) {
           : { rootView: projectId === 4 ? 'shared' : 'all' }) };
     } else if (endpoint === '/api/photos' || endpoint === '/api/photos/search') {
       const list = endpoint.endsWith('/search') ? photos.slice(0, 1) : photos;
-      data = { list, total: list.length, hasMore: false, search: { scope: 'album', projectId: 1 } };
+      const projectId = url.searchParams.get('projectId');
+      data = { list, total: list.length, hasMore: false,
+        search: { scope: projectId ? { type: 'album', id: Number(projectId) } : { type: 'workspace' } } };
     } else if (endpoint === '/api/projects/import-status') data = { statuses: {} };
     else if (endpoint === '/api/favorites') data = { favorites: [] };
     if ((endpoint.startsWith(locationEndpoint) || (pathBefore && positionRequest(endpoint))) && state.failLocation > 0) {
