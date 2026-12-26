@@ -1,23 +1,15 @@
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
-const http = require('node:http');
 const { createRequire } = require('node:module');
 const { chromium } = createRequire(path.resolve(__dirname, '../../server/package.json'))('playwright');
-const dist = path.resolve(process.env.MAMAGE_DESKTOP_DOCK_DIST || path.join(__dirname, '../dist'));
+const { fixtureDist, openOfflineWeb } = require('./fixtures/offline-web.cjs');
+const dist = fixtureDist('MAMAGE_DESKTOP_DOCK_DIST');
 const artifacts = process.env.MAMAGE_DESKTOP_DOCK_QA_DIR;
 
 async function main() {
   if (artifacts) fs.mkdirSync(artifacts, { recursive: true });
-  const server = http.createServer((req, res) => {
-    const file = path.join(dist, new URL(req.url, 'http://fixture').pathname);
-    const target = file.startsWith(dist + '/') && fs.existsSync(file) && fs.statSync(file).isFile() ? file : path.join(dist, 'index.html');
-    res.setHeader('Content-Type', target.endsWith('.js') ? 'application/javascript' : target.endsWith('.css') ? 'text/css' : 'text/html');
-    fs.createReadStream(target).pipe(res);
-  });
-  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
-  const base = `http://127.0.0.1:${server.address().port}`;
-  const browser = await chromium.launch();
+  const { base, browser, close } = await openOfflineWeb(chromium, dist);
   const results = [];
   try {
     for (const style of ['glass', 'classic']) for (const width of [1440, 390]) {
@@ -35,7 +27,7 @@ async function main() {
         { id: 'depth4', name: 'Depth 4', parentId: 'depth3', projectIds: [] },
         { id: 'depth5', name: 'Depth 5', parentId: 'depth4', projectIds: [] },
       ].map(group => ({ parentId: null, kind: 'manual', createdBy: 7, canEdit: true, ...group }));
-      const state = { albums, groups, sharedAlbums: [], sharedFolders: [], preferences: { pins: ['album:1'], colors: {}, recentItems: [] },
+      const state = { albums, groups, sharedAlbums: albums.filter(album => album.isShared), sharedFolders: [], preferences: { pins: ['album:1'], colors: {}, recentItems: [] },
         workspaceRevision: 1, userRevision: 1, scope: { userId: 7, organizationId: 2, unitId: 1 }, canOrganize: true, canDeleteFolders: true };
       let failSaves = false, failDelete = null, wrongDeleteReceipt = null, failSavesAfterDelete = false, allowAlbum = true;
       try {
@@ -204,11 +196,14 @@ async function main() {
         await page.getByRole('toolbar', { name: '所选内容操作' }).getByRole('button', { name: '全选', exact: true }).click();
         const expected = style === 'glass' ? 25 : 29;
         await dock().getByRole('button', { name: `完成选择，已选 ${expected} 项` }).waitFor();
+        const sharedSelection = page.getByRole(style === 'glass' ? 'checkbox' : 'button', { name: '选择相册 Album 27', exact: true });
         if (style === 'glass') {
           await page.getByRole('button', { name: '加载更多', exact: true }).click();
+          await sharedSelection.waitFor();
           await dock().getByRole('button', { name: '完成选择，已选 25 项' }).waitFor();
           await page.getByRole('toolbar').getByRole('button', { name: '全选', exact: true }).click();
         }
+        await sharedSelection.and(page.locator(style === 'glass' ? ':checked, [aria-checked="true"]' : '[aria-pressed="true"]')).waitFor();
         assert.equal(await dock().getByRole('button', { name: '删除所选内容' }).count(), 0, 'shared albums cannot be deleted even by an administrator');
         await dock().getByRole('button', { name: /完成选择/ }).click();
         await dock().getByRole('button', { name: '选择', exact: true }).click();
@@ -290,7 +285,13 @@ async function main() {
           name: `${style === 'glass' ? '更多操作' : '文件操作'} ${emptyAlbum.name}`, exact: true,
         });
         await go('other');
-        await albumActions.click();
+        await albumActions.waitFor();
+        if (width === 390) {
+          const { width: buttonWidth, height } = await albumActions.boundingBox();
+          assert.ok(buttonWidth >= 44 && height >= 44);
+          const x = style === 'glass' ? buttonWidth - 3 : buttonWidth / 2;
+          await albumActions.click({ position: { x, y: height - 3 } });
+        } else await albumActions.click();
         const albumMenu = page.getByRole('menu', { name: style === 'glass' ? `相册操作 ${emptyAlbum.name}` : `${emptyAlbum.name}操作`, exact: true });
         const deleteAlbum = albumMenu.getByRole('menuitem', { name: '删除相册', exact: true });
         await deleteAlbum.click({ timeout: 3500 });
@@ -323,16 +324,18 @@ async function main() {
 
         const receivedAlbum = { ...emptyAlbum, isShared: true };
         state.albums.push(receivedAlbum);
+        state.sharedAlbums.push(receivedAlbum);
         state.groups.find(group => group.id === 'other').projectIds.push(emptyAlbum.id);
         await go('other');
-        await albumActions.click();
+        await albumActions.press('Enter');
         await albumMenu.waitFor();
         assert.equal(await deleteAlbum.count(), 0, 'A received share cannot be deleted from the card menu');
         await page.keyboard.press('Escape');
         receivedAlbum.isShared = false;
+        state.sharedAlbums = state.sharedAlbums.filter(album => album.id !== receivedAlbum.id);
         state.canDeleteFolders = false;
         await go('other');
-        await albumActions.click();
+        await albumActions.press('Enter');
         await albumMenu.waitFor();
         assert.equal(await deleteAlbum.count(), 0);
         await page.keyboard.press('Escape');
@@ -361,6 +364,6 @@ async function main() {
       } finally { releaseUpload?.(); await context.close(); }
     }
     console.log(JSON.stringify({ passed: true, fixtureOnly: true, results }));
-  } finally { await browser.close(); server.closeAllConnections(); await new Promise(resolve => server.close(resolve)); }
+  } finally { await close(); }
 }
 main().catch(error => { console.error(error); process.exitCode = 1; });

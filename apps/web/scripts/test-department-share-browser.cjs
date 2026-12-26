@@ -1,13 +1,13 @@
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
-const http = require('node:http');
 const path = require('node:path');
 const { createRequire } = require('node:module');
 
 const serverRequire = createRequire(path.resolve(__dirname, '../../server/package.json'));
 const { chromium } = serverRequire('playwright');
 const sharp = serverRequire('sharp');
-const dist = path.resolve(process.env.MAMAGE_DEPARTMENT_SHARE_DIST || path.join(__dirname, '../dist'));
+const { fixtureDist, openOfflineWeb } = require('./fixtures/offline-web.cjs');
+const dist = fixtureDist('MAMAGE_DEPARTMENT_SHARE_DIST');
 const artifacts = process.env.MAMAGE_DEPARTMENT_SHARE_ARTIFACTS;
 const baseline = process.env.MAMAGE_DEPARTMENT_SHARE_BASELINE === '1';
 const albumName = '校园开放日影像';
@@ -22,16 +22,11 @@ const units = [
 const permissions = ['photos.view', 'projects.view', 'projects.update', 'photos.edit', 'upload.photo'];
 const byName = (name, exact = true) => ({ name, exact });
 
-function serveBuild() {
-  assert.ok(fs.existsSync(path.join(dist, 'index.html')), 'Build the web app first');
-  return http.createServer((req, res) => {
-    const file = path.join(dist, new URL(req.url, 'http://fixture.test').pathname);
-    const target = file.startsWith(dist + path.sep) && fs.existsSync(file) && fs.statSync(file).isFile()
-      ? file : path.join(dist, 'index.html');
-    const contentType = { '.js': 'application/javascript', '.css': 'text/css', '.html': 'text/html' };
-    res.setHeader('Content-Type', contentType[path.extname(target)] || 'application/octet-stream');
-    fs.createReadStream(target).pipe(res);
-  });
+async function labelLayout(label) {
+  return label.evaluate(el => ({
+    text: el.textContent,
+    clipped: el.scrollWidth > el.clientWidth + 1 || el.scrollHeight > el.clientHeight + 1,
+  }));
 }
 
 async function shareScenario(browser, base, image, { width, height }) {
@@ -41,7 +36,7 @@ async function shareScenario(browser, base, image, { width, height }) {
   const steps = [];
   let failFirstSend = true;
   const contextOptions = {
-    viewport: { width, height }, reducedMotion: 'reduce', locale: 'zh-CN', timezoneId: 'Asia/Shanghai',
+    viewport: { width, height }, reducedMotion: 'reduce', serviceWorkers: 'block', locale: 'zh-CN', timezoneId: 'Asia/Shanghai',
   };
   const context = await browser.newContext(contextOptions);
   const recipientContext = await browser.newContext(contextOptions);
@@ -122,7 +117,8 @@ async function shareScenario(browser, base, image, { width, height }) {
       steps.push(step);
     };
     const dialog = page.getByRole('dialog', byName('分享相册'));
-    const button = name => dialog.getByRole('button', byName(name));
+    const button = name => dialog.getByRole(
+      !baseline && ['接收部门', '接收人', '有效期'].includes(name) ? 'combobox' : 'button', byName(name));
     const menu = name => page.getByRole('listbox', byName(name));
     const pressTab = name => dialog.getByRole('tab', byName(name)).click();
     const choose = async (field, name) => {
@@ -141,14 +137,21 @@ async function shareScenario(browser, base, image, { width, height }) {
     await shot(page, 'departments');
     assert.deepEqual(departmentLabels, baseline ? units.slice(1).map(unit => unit.name)
       : ['宣传组 · 部门编号 2', '宣传组 · 部门编号 3', units[3].name, units[4].name]);
+    const departmentControl = button('接收部门').locator('span').first();
+    if (!baseline) {
+      for (const unit of units.slice(3)) {
+        const option = menu('接收部门').getByRole('option', byName(unit.name));
+        assert.deepEqual(await labelLayout(option.locator('span').first()), { text: unit.name, clipped: false });
+      }
+      await click(menu('接收部门').getByRole('option', byName(units[3].name)), '选择东区宣传组');
+      assert.deepEqual(await labelLayout(departmentControl), { text: units[3].name, clipped: false });
+      await click(button('接收部门'), '再次展开接收部门');
+    }
     await click(menu('接收部门').getByRole('option', byName(units[4].name)), '选择西区宣传组');
     await click(button('可复制'), '选择可复制');
     await choose('有效期', '永久');
 
-    const departmentControl = button('接收部门').locator('span').first();
-    const selectedDepartment = await departmentControl.evaluate(el => ({
-      text: el.textContent, clipped: el.scrollWidth > el.clientWidth + 1 || el.scrollHeight > el.clientHeight + 1,
-    }));
+    const selectedDepartment = await labelLayout(departmentControl);
     assert.equal(selectedDepartment.text, units[4].name);
     assert.equal(selectedDepartment.clipped, baseline);
     const footer = dialog.locator('.mamage-modal-footer');
@@ -248,19 +251,14 @@ async function shareScenario(browser, base, image, { width, height }) {
 (async () => {
   if (artifacts) fs.mkdirSync(artifacts, { recursive: true });
   const image = await sharp({ create: { width: 640, height: 480, channels: 3, background: '#7f9a92' } }).jpeg().toBuffer();
-  const server = serveBuild();
-  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
-  let browser;
+  const { base, browser, close } = await openOfflineWeb(chromium, dist);
   try {
-    browser = await chromium.launch();
-    const base = `http://127.0.0.1:${server.address().port}`;
     const cases = [];
     for (const viewport of [{ width: 320, height: 568 }, { width: 390, height: 844 }, { width: 1440, height: 900 }]) {
       cases.push(await shareScenario(browser, base, image, viewport));
     }
     console.log(JSON.stringify({ baseline, cases }, null, 2));
   } finally {
-    await browser?.close();
-    await new Promise(resolve => server.close(resolve));
+    await close();
   }
 })().catch(error => { console.error(error); process.exitCode = 1; });

@@ -510,7 +510,7 @@ export default function WorkspacePanel({ visible, onClose, workspaceInfo, initia
         {tab === 'create' && canShare && (itemShare ? <div className="workspace-album-form">
           <div className="workspace-album-fields">
             <GlassSelect label="接收部门" value={targetUnitId} placeholder="选择部门"
-              className={albumShareProjectId ? 'workspace-album-department' : undefined}
+              className="workspace-album-department" wrapLabels
               options={shareTargets.map(({ id, name }) => ({
                 value: String(id),
                 label: targetNameCounts.get(name) > 1 ? `${name} · 部门编号 ${id}` : name,

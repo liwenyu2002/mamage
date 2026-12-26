@@ -223,14 +223,15 @@
   :is(.desktop-album-glass-trigger, .acp-collection-glass-trigger, .acp-shortcut-menu-trigger, .acp-heading-menu) {
   width: 44px; height: 44px; padding: 0;
 }
-.desktop-album .desktop-album-glass-trigger { position: absolute; inset-block-start: 12px; inset-inline-end: 12px; z-index: 2; }
+.desktop-album .desktop-album-glass-trigger { position: absolute; inset-block-start: 4px; inset-inline-end: 4px; z-index: 2; }
+/* Keep the glass surface round while making the full button box interactive. */
+.desktop-album .desktop-album-glass-trigger::after { content: ''; position: absolute; inset: -1px; z-index: 1; }
 .acp-collection-tools .acp-collection-glass-trigger { margin: 0; }
-.desktop-album .desktop-album-glass-trigger,
 .acp-shortcut .acp-shortcut-menu-trigger {
   width: 28px; height: 28px; padding: 0; border-radius: 50%;
 }
 .acp-shortcut .acp-shortcut-menu-trigger { position: relative; margin-inline: 7px; }
-:is(.desktop-album-glass-trigger, .acp-shortcut-menu-trigger)::after {
+.acp-shortcut-menu-trigger::after {
   content: '';
   position: absolute;
   inset: -8px;

@@ -1,11 +1,13 @@
 const assert = require('node:assert/strict');
 const fs = require('node:fs/promises');
-const http = require('node:http');
 const path = require('node:path');
 const { createRequire } = require('node:module');
 const { chromium } = createRequire(path.resolve(__dirname, '../../server/package.json'))('playwright');
 
-const [build, artifacts, phase = 'after'] = process.argv.slice(2);
+const { fixtureArtifacts, fixtureDist, openOfflineWeb } = require('./fixtures/offline-web.cjs');
+const [build, artifactOverride, phase = 'after'] = process.argv.slice(2);
+const dist = build ? path.resolve(build) : fixtureDist('MAMAGE_ALBUM_LIBRARY_DIST');
+const artifacts = artifactOverride || fixtureArtifacts('album-library', { required: true });
 const artifactPrefix = 'album-library-round2';
 const longName = '2026年校园文化艺术节暨校史主题展览志愿者团队与师生交流活动现场纪实照片归档（开幕式）';
 const folderNames = ['校园活动资料', '校园文化节筹备与现场报道', '校史展览及校园记忆专题', '大型活动现场摄影与采访', '校史展览开幕式特写'];
@@ -75,6 +77,7 @@ async function checkWriting({ page, home, activate, snapshot, style, state }) {
   state.includeShares = true;
   await home();
   const directAdd = page.getByRole('button', { name: `添加到本组织文件夹 ${sharedAlbum.name}`, exact: true });
+  const shareMenu = () => page.getByRole('button', { name: `更多操作 ${sharedAlbum.name}`, exact: true });
   const shareLink = page.getByRole('button', { name: '查看共享', exact: true });
   await page.getByText(sharedAlbum.name, { exact: true }).first().waitFor();
   const homeDirectAdd = await directAdd.isVisible();
@@ -97,16 +100,16 @@ async function checkWriting({ page, home, activate, snapshot, style, state }) {
     await page.waitForURL(url => url.searchParams.get('view') === 'shared');
     await page.getByRole('tab', { name: /分享给我的/ }).waitFor();
     if (phase === 'after') {
-      assert.equal(await directAdd.innerText(), '添加到文件夹');
       await snapshot('shared-entry');
-      await activate(directAdd);
+      await activate(shareMenu());
+      await activate(page.getByRole('menuitem', { name: '添加到小组空间…', exact: true }));
     } else {
       await snapshot('shared-entry');
       await activate(page.getByRole('button', { name: `更多操作 ${sharedAlbum.name}`, exact: true }));
       await activate(page.getByRole('menuitem', { name: '移动到…', exact: true }));
     }
   }
-  const picker = page.getByRole('dialog', { name: '添加到本组织文件夹', exact: true });
+  const picker = page.getByRole('dialog', { name: phase === 'after' ? '添加到小组空间' : '添加到本组织文件夹', exact: true });
   await picker.getByRole('checkbox', { name: folderNames[0], exact: true }).check();
   assert.ok(await picker.getByRole('checkbox', { name: '媒体资料', exact: true }).isDisabled());
   await activate(picker.getByRole('button', { name: '保存', exact: true }));
@@ -115,10 +118,11 @@ async function checkWriting({ page, home, activate, snapshot, style, state }) {
   await page.reload();
   await page.locator('.album-desktop').waitFor();
   if (phase === 'after') {
-    const organize = page.getByRole('button', { name: `整理共享相册 ${sharedAlbum.name}`, exact: true });
-    await activate(organize);
-    assert.equal(await picker.getByRole('checkbox', { name: folderNames[0], exact: true }).isChecked(), true);
-    await activate(picker.getByRole('button', { name: '关闭', exact: true }));
+    await activate(shareMenu());
+    await activate(page.getByRole('menuitem', { name: '更改位置…', exact: true }));
+    const placement = page.getByRole('dialog', { name: '更改相册位置', exact: true });
+    assert.equal(await placement.getByRole('checkbox', { name: folderNames[0], exact: true }).isChecked(), true);
+    await activate(placement.getByRole('button', { name: '关闭', exact: true }));
   }
   return { failureText, retryAttempts: records(retryFolderName).length, cancelledDraftPersisted, homeDirectAdd, homeShareLink };
 }
@@ -138,28 +142,17 @@ function cover(index) {
 }
 
 async function main() {
-  assert.ok(build && artifacts && ['before', 'after'].includes(phase),
-    'Usage: node scripts/test-album-library-ux-browser.cjs BUILD_DIR ARTIFACT_DIR before|after');
-  const dist = path.resolve(build);
-  if (!process.env.MAMAGE_ALBUM_LIBRARY_DEV_URL) await fs.access(path.join(dist, 'index.html'));
+  assert.ok(['before', 'after'].includes(phase));
   await fs.mkdir(artifacts, { recursive: true });
-  const types = { '.js': 'application/javascript', '.css': 'text/css', '.svg': 'image/svg+xml', '.html': 'text/html' };
-  const server = http.createServer(async (req, res) => {
-    const pathname = new URL(req.url, 'http://fixture').pathname;
-    const image = pathname.match(/^\/fixture-cover\/([0-5])\.svg$/);
-    if (image) {
-      res.setHeader('Content-Type', types['.svg']);
-      return res.end(cover(Number(image[1])));
-    }
-    const file = path.join(dist, pathname);
-    const target = file.startsWith(dist + path.sep) && (await fs.stat(file).catch(() => null))?.isFile()
-      ? file : path.join(dist, 'index.html');
-    res.setHeader('Content-Type', types[path.extname(target)] || 'application/octet-stream');
-    res.end(await fs.readFile(target));
+  const { base, browser, close } = await openOfflineWeb(chromium, dist, {
+    handleAsset(pathname, response) {
+      const image = pathname.match(/^\/fixture-cover\/([0-5])\.svg$/);
+      if (!image) return false;
+      response.setHeader('Content-Type', 'image/svg+xml');
+      response.end(cover(Number(image[1])));
+      return true;
+    },
   });
-  const browser = await chromium.launch();
-  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
-  const base = process.env.MAMAGE_ALBUM_LIBRARY_DEV_URL || `http://127.0.0.1:${server.address().port}`;
   const results = [];
   try {
     for (const style of ['glass', 'classic']) for (const width of [1440, 390, 320]) {
@@ -293,7 +286,19 @@ async function main() {
         await snapshot('folder');
         const more = page.getByRole('button', { name: `${style === 'glass' ? '更多操作' : '文件操作'} ${longName}`, exact: true });
         const triggerOpacity = await more.evaluate(node => Number(getComputedStyle(node).opacity));
-        await activate(more);
+        if (phase === 'after' && width < 800) {
+          await more.scrollIntoViewIfNeeded();
+          const box = await more.boundingBox();
+          assert.ok(box.width >= 44 && box.height >= 44);
+          const edges = await more.evaluate(button => {
+            const { left, right, top, bottom, width, height } = button.getBoundingClientRect();
+            const x = left + width / 2, y = top + height / 2;
+            return [[left + 2, y], [right - 2, y], [x, top + 2], [x, bottom - 2]]
+              .map(([px, py]) => button.contains(document.elementFromPoint(px, py)));
+          });
+          assert.deepEqual(edges, [true, true, true, true], 'all four edges open the album menu');
+          await page.touchscreen.tap(box.x + box.width / 2, box.y + box.height - 2);
+        } else await activate(more);
         const menu = page.getByRole('menu');
         await menu.waitFor();
         assert.equal(await menu.getByRole('menuitem', { name: '移动到…', exact: true }).count(), 1);
@@ -430,7 +435,10 @@ async function main() {
           assert.ok(await sentTab.evaluate(node => node === document.activeElement));
           await sentTab.press('Home');
           assert.equal(await receivedTab.getAttribute('aria-selected'), 'true');
-          assert.equal(await page.getByRole('button', { name: /添加到本组织文件夹|整理共享相册/ }).count(), 0);
+          await activate(page.getByRole('button', { name: `更多操作 ${sharedAlbum.name}`, exact: true }));
+          await menu.waitFor();
+          assert.equal(await menu.getByRole('menuitem', { name: /添加到小组空间|更改位置/ }).count(), 0);
+          await page.keyboard.press('Escape');
           await page.getByRole('button', { name: `打开相册 ${sharedAlbum.name}`, exact: true }).waitFor();
           summary.writes.readOnlyCanOpen = true;
         }
@@ -442,8 +450,7 @@ async function main() {
     }
     await fs.writeFile(path.join(artifacts, `${artifactPrefix}-${phase}-metrics.json`), JSON.stringify(results, null, 2) + '\n');
   } finally {
-    await browser.close();
-    await new Promise(resolve => server.close(resolve));
+    await close();
   }
 }
 

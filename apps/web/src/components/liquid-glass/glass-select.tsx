@@ -39,10 +39,12 @@ export type GlassSelectProps = {
   /** `quick`: it opens in 250 ms and shuts in 200 (Emil Kowalski's timings for a list that opens), the same motion played faster. Default: the page's tempo (`setGlassTempo`), else `default`, the time it was made with. */
   tempo?: GlassTempo
   className?: string
+  wrapLabels?: boolean
 }
 
 export function GlassSelect({ label, options, value, defaultValue, onValueChange, placeholder, disabled, name, tempo,
-  ref, container, side, ariaLabel, labelledBy, triggerId, required, opening = 'stretch', className = '' }: GlassSelectProps) {
+  ref, container, side, ariaLabel, labelledBy, triggerId, required, opening = 'stretch', className = '', wrapLabels = false }: GlassSelectProps) {
+  const labelLayout = wrapLabels ? 'whitespace-normal [overflow-wrap:anywhere]' : 'truncate'
   const anchored = opening === 'anchor'
   const popup = useGlassPopup({
     matchWidth: true,
@@ -70,10 +72,10 @@ export function GlassSelect({ label, options, value, defaultValue, onValueChange
           id={triggerId}
           aria-label={ariaLabel}
           aria-labelledby={labelledBy}
-          className="flex h-12 w-full cursor-pointer items-center justify-between rounded-full border border-black/10 bg-white/60 pr-4 pl-5 text-[15px] font-medium text-neutral-900 outline-none select-none focus-visible:ring-2 focus-visible:ring-glass-focus focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-40 dark:border-white/15 dark:bg-white/10 dark:text-white data-[glass-tone=dark]:text-white data-[glass-tone=light]:text-neutral-900"
+          className={`flex ${wrapLabels ? 'min-h-12 py-2' : 'h-12'} w-full cursor-pointer items-center justify-between rounded-full border border-black/10 bg-white/60 pr-4 pl-5 text-[15px] font-medium text-neutral-900 outline-none select-none focus-visible:ring-2 focus-visible:ring-glass-focus focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-40 dark:border-white/15 dark:bg-white/10 dark:text-white data-[glass-tone=dark]:text-white data-[glass-tone=light]:text-neutral-900`}
         >
           <GlassPopupAnchor popup={popup} />
-          <SelectValue className="min-w-0 truncate text-start" />
+          <SelectValue className={`min-w-0 text-start ${labelLayout}`} />
           <svg aria-hidden viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" className="size-4 shrink-0 opacity-60">
             <path d="m6 9 6 6 6-6" />
           </svg>
@@ -101,9 +103,9 @@ export function GlassSelect({ label, options, value, defaultValue, onValueChange
               value={o.value}
               disabled={o.disabled}
               style={{ '--glass-i': i } as CSSProperties}
-              className="relative flex h-10 cursor-pointer items-center rounded-2xl px-3.5 font-medium outline-none select-none data-[disabled]:cursor-not-allowed data-[disabled]:opacity-40 data-[highlighted]:bg-black/8 data-[selected]:font-semibold dark:data-[highlighted]:bg-white/12"
+              className={`relative flex ${wrapLabels ? 'min-h-10 py-2' : 'h-10'} cursor-pointer items-center rounded-2xl px-3.5 font-medium outline-none select-none data-[disabled]:cursor-not-allowed data-[disabled]:opacity-40 data-[highlighted]:bg-black/8 data-[selected]:font-semibold dark:data-[highlighted]:bg-white/12`}
             >
-              <span className="min-w-0 truncate" title={typeof o.label === 'string' ? o.label : undefined}>{o.label}</span>
+              <span className={`min-w-0 ${labelLayout}`} title={typeof o.label === 'string' ? o.label : undefined}>{o.label}</span>
             </SelectItem>
           ))}
         </SelectList>
