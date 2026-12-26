@@ -80,7 +80,7 @@ const overlap = (a, b) => Math.max(0, Math.min(a.x + a.w, b.x + b.w) - Math.max(
         const actor = { id: 7, name: '查看器测试', role: 'admin', activeUnitId: 1, canFaceSearch: true, metadataEditScope: 'own',
           permissions: ['projects.view', 'photos.view', 'photos.edit', 'photos.zip', 'upload.photo', 'tags.edit'] };
         const errors = [], edits = [];
-        let rejectEdit = false, pendingAnalysis, rejectPixels = false;
+        let rejectEdit = false, pendingAnalysis, pixelFailureStatus = 0;
         await context.route('**/api/**', async route => {
           const req = route.request(), p = new URL(req.url()).pathname;
           if (req.method() === 'PATCH' && /^\/api\/photos\/\d+$/.test(p)) {
@@ -105,7 +105,7 @@ const overlap = (a, b) => Math.max(0, Math.min(a.x + a.w, b.x + b.w) - Math.max(
             return route.fulfill({ contentType: 'application/json', body: JSON.stringify(photo) });
           }
           if (/^\/api\/photos\/\d+\/pixel-source$/.test(p)) {
-            if (rejectPixels) return route.fulfill({ status: 503, body: '' });
+            if (pixelFailureStatus) return route.fulfill({ status: pixelFailureStatus, body: '' });
             const imageKind = Number(p.split('/')[3]) === 13 ? 'portrait' : 'landscape';
             return route.fulfill({ contentType: 'image/jpeg', headers: { 'X-MaMage-Tone-Engine': 'mamage-tone-v3-srgb' }, body: images[imageKind] });
           }
@@ -421,16 +421,28 @@ const overlap = (a, b) => Math.max(0, Math.min(a.x + a.w, b.x + b.w) - Math.max(
         await page.getByRole('button', { name: '显示信息', exact: true }).click(); await measure();
         if (kind !== 'video') {
           const checkRetry = width === 1440 && zoom === 1;
-          rejectPixels = checkRetry;
-          await page.getByTitle('调色', { exact: true }).click(); await page.locator('.viewer-tone-panel').waitFor();
+          const tonePanel = page.locator('.viewer-tone-panel');
+          const toneAlert = tonePanel.getByRole('alert');
+          const retryPreview = page.getByRole('button', { name: '重试预览' });
+          pixelFailureStatus = checkRetry ? 503 : 0;
+          await page.getByTitle('调色', { exact: true }).click(); await tonePanel.waitFor();
           if (checkRetry) {
-            await page.getByRole('alert').filter({ hasText: '无法读取照片像素' }).waitFor();
+            await toneAlert.waitFor();
+            assert.equal(await toneAlert.innerText(), '无法读取照片像素');
+            await page.getByText('正在加载调色预览…', { exact: true }).waitFor({ state: 'hidden' });
             assert.equal(await page.getByText('正在读取原画质图片').count(), 0);
-            rejectPixels = false;
-            await page.getByRole('button', { name: '重试预览' }).click();
+            assert.ok(await retryPreview.isVisible());
+
+            pixelFailureStatus = 403;
+            await retryPreview.click();
+            await toneAlert.getByText('无权读取照片像素', { exact: true }).waitFor();
+            pixelFailureStatus = 0;
+            await retryPreview.click();
           }
           const canvas = page.locator('.viewer-slide.is-active canvas.viewer-adjusted-canvas');
           await canvas.waitFor({ state: 'visible' }); await measure(canvas);
+          await toneAlert.waitFor({ state: 'hidden' });
+          await retryPreview.waitFor({ state: 'hidden' });
           const titleBefore = await page.locator('.viewer-topbar-title').innerText();
           await page.getByRole('slider', { name: /曝光/ }).focus(); await page.keyboard.press('ArrowRight');
           assert.equal(await page.locator('.viewer-topbar-title').innerText(), titleBefore, 'Slider keys must not change the selected photo');

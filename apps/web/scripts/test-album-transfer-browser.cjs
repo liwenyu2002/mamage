@@ -9,6 +9,7 @@ const { chromium } = runtime('playwright');
 const sharp = runtime('sharp');
 const artifacts = path.resolve(process.env.ALBUM_TRANSFER_ARTIFACTS || path.join(__dirname, '../../../.local/pro-ux'));
 const before = process.argv.includes('--before');
+const screenshots = !process.argv.includes('--no-screenshots');
 const dist = path.resolve(process.env.ALBUM_TRANSFER_DIST || path.join(artifacts,
   `album-transfer-dist-${before ? 'before' : 'after'}`));
 const sourceName = '校园开放日 · 摄影组现场素材';
@@ -163,7 +164,7 @@ const search = dialog => dialog.getByRole('searchbox');
 const primary = dialog => dialog.locator('.mamage-modal-footer .mamage-button-primary');
 const receipt = page => page.getByRole('region', { name: '照片转存回执' });
 const review = page => exact(receipt(page), '查看目标相册');
-const captureReceipt = (page, name) => page.screenshot({
+const captureReceipt = async (page, name) => screenshots && page.screenshot({
   path: path.join(artifacts, `transfer-receipt-${name}.png`), animations: 'disabled',
 });
 
@@ -217,7 +218,7 @@ async function capture(page, dialog, stage, state, width) {
       ),
     };
   });
-  await page.screenshot({ path: path.join(artifacts, `transfer-receipt-dialog-${stage}-${state}-${width}.png`), animations: 'disabled' });
+  if (screenshots) await page.screenshot({ path: path.join(artifacts, `transfer-receipt-dialog-${stage}-${state}-${width}.png`), animations: 'disabled' });
   return result;
 }
 
@@ -486,12 +487,14 @@ async function copyLastBatch(browser, base, images) {
     assert.equal(await primary(dialog).isDisabled(), true);
     await dialog.getByText('其余 100 张将保持选中', { exact: true }).waitFor();
     await sharedRow(dialog).getByRole('radio').check();
-    await primary(dialog).click();
+    await primary(dialog).focus();
+    await page.keyboard.press('Enter');
     await dialog.waitFor({ state: 'hidden' });
     assert.deepEqual(state.writes[0].photoIds, photos.slice(100).map(photo => photo.id));
     await receipt(page).getByText(/已复制 3 张照片到/).waitFor();
+    await trigger.and(page.locator(':focus')).waitFor();
     assert.deepEqual(state.albumChecks, []);
-    await trigger.click();
+    await page.keyboard.press('Enter');
     await sharedRow(dialog).waitFor();
     assert.equal(await batch.count(), 0);
     assert.deepEqual(state.reads.at(-1).ids, photos.slice(0, 100).map(photo => photo.id));
@@ -612,7 +615,9 @@ async function keyboardCopyAndMissingPhoto(browser, base, images) {
     await primary(dialog).focus();
     await page.keyboard.press('Enter');
     await dialog.waitFor({ state: 'hidden' });
-    await page.locator('.album-photo-transfer-receipt:focus').waitFor();
+    const transferReceipt = receipt(page);
+    await transferReceipt.getByRole('status').getByText(/已复制 6 张照片到/).waitFor();
+    await transferReceipt.and(page.locator(':focus')).waitFor();
     await page.keyboard.press('Tab');
     assert.equal(await review(page).evaluate(node => node === document.activeElement), true);
     assert.deepEqual(state.albumChecks, []);

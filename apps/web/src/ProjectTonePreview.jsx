@@ -85,6 +85,10 @@ export async function requestWorkingTonePixels(photoId, { maxSize, signal }) {
         height: Number(response.headers.get('X-MaMage-Source-Height')),
       };
     },
+  }).catch(error => {
+    if (!error.status) throw error;
+    const message = error.status === 401 || error.status === 403 ? '无权读取照片像素' : '无法读取照片像素';
+    throw Object.assign(new Error(message, { cause: error }), { status: error.status });
   });
   const url = URL.createObjectURL(blob);
   try {

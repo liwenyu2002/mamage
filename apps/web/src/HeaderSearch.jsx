@@ -35,7 +35,9 @@ export default function HeaderSearch({ groupRef, inputRef, submitRef, keyword, o
 
   function submit(target = selected) {
     setPreferredScope(target);
-    if (!keyword.trim() || revealOnSubmit) {
+    const suggestionVisible = selected === 'global' && (!mobile || active) && Boolean(suggestion);
+    const canSubmitSuggestion = target === 'global' && suggestionVisible;
+    if (revealOnSubmit || (!keyword.trim() && !canSubmitSuggestion)) {
       onActiveChange(true, true);
       setOpen(true);
       return;

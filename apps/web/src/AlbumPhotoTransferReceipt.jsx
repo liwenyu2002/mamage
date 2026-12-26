@@ -14,10 +14,11 @@ export default function AlbumPhotoTransferReceipt({ receipt, placement, onDismis
   const currentCheck = check?.receipt === receipt ? check : null;
 
   React.useLayoutEffect(() => {
-    // When a completed selection removes the opener, keep keyboard users at the receipt.
+    // Ending selection can move focus to either album toolbar's select button.
     const frame = receipt?.restoreFocus && requestAnimationFrame(() => {
       const active = document.activeElement;
-      if (active === document.body || (placement === 'album' && active.matches('.detail-bottom-nav-item--select'))) {
+      const albumSelect = placement === 'album' && active.matches('.album-action-bar__select, .detail-bottom-nav-item--select');
+      if (active === document.body || albumSelect) {
         regionRef.current?.focus({ preventScroll: true });
       }
     });
