@@ -60,9 +60,17 @@ export function ImportManuscript({ selectedPhotos, workspaceId, busy, hasDraft, 
           if (!doc.title && !doc.markdown.trim()) return;
         }
       }
+      // The delivery ZIP writes a UTF-8 正文.txt. Keep its literal text separately
+      // from the generic import, which interprets headings and Markdown punctuation.
+      let deliveryBody;
+      if (selected.name === '正文.txt') {
+        try { deliveryBody = new TextDecoder('utf-8', { fatal: true }).decode(await selected.arrayBuffer()); }
+        catch { /* The generic text importer also accepts BOM-marked UTF-16. */ }
+      }
       if (request !== read.current) return;
       const tablePreview = /\.docx$/i.test(selected.name) ? wordTablePreview(doc.markdown) : null;
       setFile({ name: selected.name, title: doc.title, markdown: doc.markdown,
+        localText: /\.(?:txt|md)$/i.test(selected.name), deliveryBody,
         text: tablePreview?.text ?? (doc.markdown.includes('<table>') ? newsPlainText(doc.markdown) : undefined),
         previewTables: tablePreview?.tables, omittedImages: doc.omittedImages,
         tableLayoutWarnings: doc.tableLayoutWarnings, review });

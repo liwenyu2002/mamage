@@ -139,6 +139,7 @@ async function checkZip(page, mock, photosInOrder, title, body, bytes, channel) 
   }
   assert.deepEqual(mock.deliveries, photosInOrder.length ? [photosInOrder] : []);
   await download.delete();
+  return zip;
 }
 
 async function verify(page, mock, { channel, mode, width }, bytes) {
@@ -280,6 +281,75 @@ async function verifyAdvisories(page, mock, channel, bytes) {
   assert.deepEqual(mock.errors, []);
 }
 
+async function verifyTextReimport(page, mock, channel, bytes) {
+  const weibo = channel === 'weibo';
+  const title = weibo ? '' : '活动回顾';
+  const text = '# 原样留在正文的标题\n\n活动回顾（#现场）。';
+  const tag = name => '#' + name + (weibo ? '#' : '');
+  const clipboard = weibo ? '复制全文' : '复制正文+话题';
+  const delivered = text.replace('#现场', tag('现场')) + '\n\n' + [tag('待删'), tag('保留')].join(' ');
+  const button = name => page.getByRole('button', { name, exact: true });
+  const key = 'mamage.aiNewsWriter.draft.v2:71:82:' + channel;
+  const editorPhotos = photos.slice(0, 3);
+  const order = [103, 101];
+  const content = { title, markdownText: text, manual: true, photos: editorPhotos,
+    extra: { plainBody: true, deliveryPhotoIds: order, hashtags: ['现场', '待删', '保留'] } };
+  const seed = { activeChannelKey: channel, selectedChannels: [channel], selectedPhotos: editorPhotos,
+    channelContent: { [channel]: content } };
+  await page.addInitScript(({ key, seed }) => {
+    if (!localStorage.getItem(key)) localStorage.setItem(key, JSON.stringify(seed));
+  }, { key, seed });
+  await page.goto(origin + '/function/' + channel);
+  const field = page.getByRole('textbox', { name: weibo ? '微博正文' : '笔记正文', exact: true });
+  const pictureGroup = page.getByRole('group', { name: '图片顺序' });
+  const visibleOrder = () => imageIds(pictureGroup.getByRole('img'));
+  const importText = async (name, buffer) => {
+    if (await button('补充材料 / 重新生成').isVisible()) await button('补充材料 / 重新生成').click();
+    await page.getByLabel('选择本地文稿').setInputFiles({ name, mimeType: 'text/plain', buffer });
+    const dialog = page.getByRole('dialog', { name: '导入文稿', exact: true });
+    await dialog.getByRole('button', { name: '替换本稿', exact: true }).click();
+    await dialog.waitFor({ state: 'hidden' });
+  };
+  const zip = await checkZip(page, mock, order, title, delivered, bytes, channel);
+  await importText('正文.txt', await zip.file('正文.txt').async('nodebuffer'));
+  assert.equal(await field.inputValue(), text);
+  if (!weibo) assert.equal(await page.getByRole('textbox', { name: '笔记标题' }).inputValue(), title);
+  for (const name of ['现场', '待删', '保留']) await button('移除话题 ' + name).waitFor();
+  assert.deepEqual(await visibleOrder(), order);
+  await copy(page, button(clipboard), delivered);
+
+  const trimmed = delivered.replace(tag('待删') + ' ', '');
+  await importText('正文.txt', Buffer.from(trimmed));
+  assert.equal(await field.inputValue(), text);
+  assert.equal(await button('移除话题 待删').count(), 0);
+  await copy(page, button(clipboard), trimmed);
+  await button('撤销编辑').click();
+  await button('移除话题 待删').waitFor();
+  await button('重做编辑').click();
+  assert.equal(await button('移除话题 待删').count(), 0);
+  await page.reload();
+  await button('移除话题 保留').waitFor();
+  mock.deliveries.length = 0;
+  await checkZip(page, mock, order, title, trimmed, bytes, channel);
+
+  await importText('正文.txt', Buffer.from('# 本地标题\n\n另一个原稿的正文。\n\n' + tag('保留')));
+  assert.equal(await button('移除话题 保留').count(), 0);
+  if (!weibo) assert.equal(await page.getByRole('textbox', { name: '笔记标题' }).inputValue(), '本地标题');
+  assert.deepEqual(await visibleOrder(), order);
+  await page.reload();
+  await pictureGroup.getByRole('img').first().waitFor();
+  assert.deepEqual(await visibleOrder(), order);
+
+  await button('移除当前配图').click();
+  await button('移除当前配图').click();
+  await importText('其他原稿.md', Buffer.from('# Markdown 原稿\n\n段落正文。'));
+  assert.deepEqual(await visibleOrder(), []);
+  const saved = await page.evaluate(key => JSON.parse(localStorage.getItem(key)), key);
+  assert.deepEqual(saved.channelContent[channel].extra.deliveryPhotoIds, []);
+  assert.deepEqual(saved.selectedPhotos.map(photo => photo.id), editorPhotos.map(photo => photo.id));
+  assert.deepEqual(mock.errors, []);
+}
+
 async function main() {
   const fixture = await bundle();
   const bytes = new Map(await Promise.all(photos.map(async ({ id }) => [id, await sharp({
@@ -292,6 +362,7 @@ async function main() {
       ['xiaohongshu', 'manual', 390], ['weibo', 'ai', 390],
       ['xiaohongshu', 'ai', 1200], ['weibo', 'manual', 1200],
       ['xiaohongshu', 'advisories', 390], ['weibo', 'advisories', 390],
+      ['xiaohongshu', 'text-reimport', 390], ['weibo', 'text-reimport', 1200],
     ]) {
       const context = await browser.newContext({ viewport: { width, height: 844 }, isMobile: width < 500,
         hasTouch: width < 500, reducedMotion: 'reduce', serviceWorkers: 'block' });
@@ -302,6 +373,7 @@ async function main() {
         page.setDefaultTimeout(7500);
         const mock = await mockRequests(page, fixture, bytes, channel);
         if (mode === 'advisories') await verifyAdvisories(page, mock, channel, bytes);
+        else if (mode === 'text-reimport') await verifyTextReimport(page, mock, channel, bytes);
         else await verify(page, mock, { channel, mode, width }, bytes);
         console.log('PASS', channel, mode, width);
       } catch (error) {

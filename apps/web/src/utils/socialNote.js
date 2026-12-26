@@ -108,6 +108,36 @@ export function socialDeliveryText(note) {
   return { title: note.title, body: note.body };
 }
 
+export function restoreSocialDeliveryText(note, platform, deliveryBody) {
+  if (typeof deliveryBody !== 'string') return null;
+  const normalize = text => text.replace(/\r\n?/g, '\n');
+  const sameText = (a, b) => a.replace(/\n+$/, '') === b.replace(/\n+$/, '');
+  const imported = normalize(deliveryBody);
+  const delivered = normalize(note.body);
+  const { title, text, hashtags } = note;
+  if (sameText(imported, delivered)) return { title, text, hashtags };
+
+  // A plain TXT has no provenance record. Only recover edited footers when
+  // the body still matches this draft and the footer is a subset we emitted.
+  const inline = new Set(note.inlineHashtags);
+  const footer = hashtags.filter(tag => !inline.has(tag));
+  if (!footer.length) return null;
+  const body = normalize(platform === 'weibo' ? formatWeiboTopics(text, hashtags).text : text);
+  if (sameText(imported, body)) return { title, text, hashtags: hashtags.filter(tag => inline.has(tag)) };
+  const footerText = footer.map(tag => displayTopic(platform, tag)).join(' ');
+  const prefix = delivered.slice(0, -footerText.length);
+  if (!imported.startsWith(prefix)) return null;
+  let remaining = imported.slice(prefix.length).replace(/\n+$/, '');
+  for (const tag of footer) {
+    const printed = displayTopic(platform, tag);
+    if (remaining === printed || remaining.startsWith(printed + ' #')) {
+      inline.add(tag);
+      remaining = remaining.slice(printed.length + 1);
+    }
+  }
+  return remaining ? null : { title, text, hashtags: hashtags.filter(tag => inline.has(tag)) };
+}
+
 export function notePhotos(content, selection) {
   // A saved empty list means the author has explicitly removed all the pictures.
   const order = content.extra?.deliveryPhotoIds;

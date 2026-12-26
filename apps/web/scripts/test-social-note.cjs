@@ -25,7 +25,7 @@ function load(filename) {
   return instance.exports;
 }
 
-const { editSocialNote, notePhotos, socialDeliveryText, socialNote, withTopics } = load('src/utils/socialNote.js');
+const { editSocialNote, notePhotos, restoreSocialDeliveryText, socialDeliveryText, socialNote, withTopics } = load('src/utils/socialNote.js');
 const photo = id => ({ id, url: `/api/image/${id}.jpg` });
 const ids = photos => photos.map(item => item.id);
 const title = '校园摄影挑战';
@@ -111,4 +111,22 @@ test('Weibo closes only selected inline topics without touching the editing sour
   assert.deepEqual(socialDeliveryText(socialNote({
     title: '人工改过的标题', markdownText: text, extra: { plainBody: true, hashtags: ['待发布'] },
   }, 'xiaohongshu')), { title: '人工改过的标题', body: text + '\n\n#待发布' });
+});
+
+test('delivery text restores only a matching draft and preserves a deleted footer', () => {
+  for (const platform of ['xiaohongshu', 'weibo']) {
+    const text = '# Markdown 标题留在正文\n\n（#活动）。';
+    const note = socialNote({
+      title, markdownText: text, extra: { plainBody: true, hashtags: ['活动', '专题报道', 'AI 交流'] },
+    }, platform);
+    assert.deepEqual(restoreSocialDeliveryText(note, platform, note.body.replace(/\n/g, '\r\n')),
+      { title: note.title, text, hashtags: ['活动', '专题报道', 'AI 交流'] });
+    const tag = name => '#' + name + (platform === 'weibo' ? '#' : '');
+    assert.deepEqual(restoreSocialDeliveryText(note, platform, note.body.replace(tag('专题报道') + ' ', '')),
+      { title: note.title, text, hashtags: ['活动', 'AI 交流'] });
+    assert.deepEqual(restoreSocialDeliveryText(note, platform, note.body.split('\n\n').slice(0, -1).join('\n\n')),
+      { title: note.title, text, hashtags: ['活动'] });
+    assert.equal(restoreSocialDeliveryText(note, platform, '# 另一篇 Markdown 标题\n\n' + tag('专题报道')), null);
+    assert.equal(restoreSocialDeliveryText(note, platform, note.body.replace(tag('专题报道'), tag('已删旧话题'))), null);
+  }
 });

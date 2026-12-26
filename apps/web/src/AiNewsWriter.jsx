@@ -29,7 +29,7 @@ import PreviewBody from './ui/PreviewBody';
 import { countVisibleChars, normalizeDraftMarkdown, renderNewsPreviewHtml, renderNewsPreviewBody } from './utils/newsArticlePreview';
 import { isSocialChannel } from './utils/mediaPlatforms';
 import { NOTE_MODES, assignmentFor, changeNoteMode, channelSettings, resolveAssignment } from './utils/newsAssignment';
-import { socialNote, editSocialNote, socialDeliveryText, weiboTextWithTitle } from './utils/socialNote';
+import { socialNote, editSocialNote, restoreSocialDeliveryText, socialDeliveryText, weiboTextWithTitle } from './utils/socialNote';
 import { newsPlainText } from './utils/newsPlainText';
 import { manuscriptTopics, normalizeManuscriptHandoff } from './utils/manuscriptHandoff';
 import { ImportManuscript, materialText } from './NewsIntake';
@@ -761,7 +761,8 @@ const NewsWriter = ({ activityIntent, incoming, onDismiss, onTransfer, initialCh
     if (isGenerating || !draftReady) return false;
     const incomingPhotos = mergeNewsPhotos([], draft.photos || []);
     const replacing = mode === 'edit' && draft === incoming;
-    const merged = replacing ? incomingPhotos : mergeNewsPhotos(selectedPhotos, incomingPhotos);
+    const localTextOnly = draft !== incoming && draft.localText && !incomingPhotos.length;
+    const merged = replacing ? incomingPhotos : localTextOnly ? selectedPhotos : mergeNewsPhotos(selectedPhotos, incomingPhotos);
     if (incomingPhotos.some(p => !merged.some(item => item.id === p.id))) {
       Toast.warning(`超过 ${NEWS_PHOTO_LIMIT} 张，请先减少当前选图`);
       return false;
@@ -796,16 +797,19 @@ const NewsWriter = ({ activityIntent, incoming, onDismiss, onTransfer, initialCh
     } else {
       const key = (replacing && preferredChannelKey) || activeChannelKey || preferredChannelKey || selectedChannels[0] || 'press_release';
       const social = isSocialChannel(key);
-      const title = draft.title || (!draft.plain ? articleTitle(draft.markdown) : '') || '';
-      const pictures = replacing || incomingPhotos.length ? incomingPhotos : selectedPhotos;
+      const current = social && localTextOnly ? socialNote(channelContent[key] || EMPTY_CHANNEL_CONTENT, key, selectedPhotos) : null;
+      const restored = current && restoreSocialDeliveryText(current, key, draft.deliveryBody);
+      const title = restored?.title ?? (draft.title || (!draft.plain ? articleTitle(draft.markdown) : '') || '');
+      const pictures = replacing || incomingPhotos.length ? incomingPhotos : current?.photos ?? selectedPhotos;
       const replaceOptions = replacing || incomingPhotos.length ? { replacingPhotos: selectedPhotos } : undefined;
-      const hashtags = manuscriptTopics(draft);
+      const hashtags = restored?.hashtags ?? manuscriptTopics(draft);
       const initial = { ...emptyChannelContent(), manual: true, title, markdownText: draft.markdown,
-        photos: pictures, extra: hashtags ? { hashtags } : {} };
+        photos: pictures, extra: { ...(hashtags && { hashtags }), ...(current && { deliveryPhotoIds: pictures.map(photo => photo.id) }) } };
       let imported = initial;
       if (social) {
         const note = socialNote(initial, key, pictures);
-        if (draft.plain) note.text = key === 'weibo' ? weiboTextWithTitle(draft.markdown, title) : draft.markdown;
+        if (restored) note.text = restored.text;
+        else if (draft.plain) note.text = key === 'weibo' ? weiboTextWithTitle(draft.markdown, title) : draft.markdown;
         // Keep the text actually brought into this editor. Future changes to the
         // source article must not silently change a selection in an existing note.
         if (note.text?.trim() && (replacing || draft.name)) {
