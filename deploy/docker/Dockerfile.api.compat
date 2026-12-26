@@ -76,3 +76,4 @@ ENV LD_LIBRARY_PATH=/opt/vips/lib \
     IMAGE_SIMILARITY_CPU_BACKEND=generic
 USER node
 RUN node -e 'const sharp=require("sharp"); if(sharp.versions.vips!=="8.18.7")process.exit(1); console.log(sharp.versions)'
+COPY deploy/docker/Dockerfile.api.compat /opt/mamage-build/Dockerfile.api.compat

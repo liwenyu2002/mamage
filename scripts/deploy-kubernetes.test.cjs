@@ -66,6 +66,82 @@ test('release images only serve candidate sources and verify every static file b
   assert.match(script, /assert\.equal\(imageFiles, artifactFiles[^]*images\[component\] = importReleaseImage\(/);
 });
 
+test('API refresh permits JS updates but rejects browser, Sharp and lifecycle dependency changes', () => {
+  const { checkLock } = require('../deploy/docker/check-api-base.cjs');
+  const base = require('../apps/server/package-lock.json');
+  const candidate = structuredClone(base);
+  candidate.packages['node_modules/express'].version = '999.0.0';
+  assert.doesNotThrow(() => checkLock(base, candidate));
+  for (const name of ['playwright', 'playwright-core', 'sharp', '@img/sharp-linux-x64',
+    '@img/sharp-libvips-linux-x64', 'onnxruntime-node']) {
+    const key = 'node_modules/' + name;
+    const changed = structuredClone(candidate);
+    changed.packages[key].version = '999.0.0';
+    assert.throws(() => checkLock(base, changed), error => error.message.includes(key));
+  }
+  candidate.packages['node_modules/playwright-core'].integrity = 'changed';
+  assert.throws(() => checkLock(base, candidate), /Native dependency lock changed: node_modules\/playwright-core/);
+});
+
+test('API recipe edits require the matching full base, including for legacy compatible images', t => {
+  const { checkRecipes } = require('../deploy/docker/check-api-base.cjs');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mamage-api-recipes-'));
+  t.after(() => fs.rmSync(dir, {recursive:true, force:true}));
+  const candidate = path.resolve(__dirname, '../deploy/docker');
+  fs.copyFileSync(path.join(candidate, 'Dockerfile.api'), path.join(dir, 'Dockerfile.api'));
+  fs.copyFileSync(path.join(candidate, 'Dockerfile.api.compat'), path.join(dir, 'Dockerfile.api.compat'));
+  assert.doesNotThrow(() => checkRecipes(candidate, dir, true));
+  fs.appendFileSync(path.join(dir, 'Dockerfile.api.compat'), 'ARG VIPS_VERSION=99.0.0\n');
+  assert.throws(() => checkRecipes(dir, candidate, true), /Dockerfile\.api\.compat changed/);
+  assert.throws(() => checkRecipes(dir, candidate, false), /Dockerfile\.api\.compat changed/);
+  const standardBase = path.join(dir, 'standard');
+  fs.mkdirSync(standardBase);
+  fs.copyFileSync(path.join(candidate, 'Dockerfile.api'), path.join(standardBase, 'Dockerfile.api'));
+  assert.doesNotThrow(() => checkRecipes(dir, standardBase, false));
+  fs.appendFileSync(path.join(dir, 'Dockerfile.api'), 'RUN apt-get install ffmpeg=99\n');
+  assert.throws(() => checkRecipes(dir, candidate, false), /Dockerfile\.api changed/);
+  assert.throws(() => checkRecipes(dir, path.join(dir, 'legacy'), false), /Dockerfile\.api changed/);
+  assert.doesNotThrow(() => checkRecipes(dir, dir, true));
+  const refresh = fs.readFileSync(path.join(candidate, 'Dockerfile.api.refresh'), 'utf8');
+  assert.match(refresh, /check-api-base\.cjs before[^]*npm install --omit=dev --ignore-scripts[^]*check-api-base\.cjs after/);
+});
+
+test('API refresh checks installed versions, loaded Sharp and every Chromium executable under the inherited browser store', t => {
+  const { runtimeVersions } = require('../deploy/docker/check-api-base.cjs');
+  const app = fs.mkdtempSync(path.join(os.tmpdir(), 'mamage-api-runtime-'));
+  t.after(() => fs.rmSync(app, {recursive:true, force:true}));
+  const write = (file, content, options) => {
+    fs.mkdirSync(path.dirname(file), {recursive:true});
+    fs.writeFileSync(file, content, options);
+  };
+  const versions = {sharp:'0.35.5', playwright:'1.58.2', 'playwright-core':'1.58.2'};
+  const packages = {};
+  for (const [name, version] of Object.entries(versions)) {
+    const key = 'node_modules/' + name;
+    packages[key] = {version};
+    write(path.join(app, key, 'package.json'), JSON.stringify({version}));
+  }
+  write(path.join(app, 'package-lock.json'), JSON.stringify({packages}));
+  write(path.join(app, 'node_modules/sharp/index.js'), 'exports.versions = { sharp:"0.35.5", vips:"8.18.7" };');
+  const browserRoot = path.join(app, 'playwright');
+  const executables = Object.fromEntries(['chromium', 'chromium-headless-shell', 'ffmpeg'].map(name =>
+    [name, path.join(browserRoot, name + '-123', name)]));
+  write(path.join(app, 'node_modules/playwright-core/lib/server/registry/index.js'), `
+    const executables = ${JSON.stringify(executables)};
+    exports.registry = { findExecutable: name => ({ executablePath: () => executables[name] }) };`);
+  for (const file of Object.values(executables)) write(file, 'fixture', {mode:0o700});
+  assert.deepEqual(runtimeVersions(app, browserRoot), {sharp:{sharp:'0.35.5', vips:'8.18.7'}, browsers:executables});
+  fs.chmodSync(executables.ffmpeg, 0o600);
+  assert.throws(() => runtimeVersions(app, browserRoot), /Playwright ffmpeg is missing or non-executable/);
+  fs.chmodSync(executables.ffmpeg, 0o700);
+  fs.unlinkSync(executables['chromium-headless-shell']);
+  write(path.join(browserRoot, 'chromium-headless-shell-122', 'chromium-headless-shell'), 'old', {mode:0o700});
+  assert.throws(() => runtimeVersions(app, browserRoot), /Playwright chromium-headless-shell is missing/);
+  packages['node_modules/sharp'].version = '999.0.0';
+  write(path.join(app, 'package-lock.json'), JSON.stringify({packages}));
+  assert.throws(() => runtimeVersions(app, browserRoot), /Installed sharp does not match/);
+});
+
 function rolloutFixture() {
   const images = { api: {repository:'mamage-api', digest:'api-new'}, web: {repository:'mamage-web', digest:'web-new'} };
   const specs = Object.fromEntries(['api', 'web'].map(c => [c, { nodeName:'fixture-node', containers:[{name:c,image:'mamage-'+c+':old'}] }]));
