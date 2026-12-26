@@ -2,6 +2,7 @@ const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const { execFileSync } = require('node:child_process');
 const { createHash } = require('node:crypto');
+const { createPodImageVerifier } = require('./deploy-kubernetes-image.cjs');
 const fs = require('node:fs');
 const path = require('node:path');
 const os = require('node:os');
@@ -400,7 +401,7 @@ test('API refresh checks installed versions, loaded Sharp and every Chromium exe
 });
 
 function rolloutFixture(replicaCounts = {api:1,web:1}, {apiMax, nodes = ['fixture-node']} = {}) {
-  const images = { api: {repository:'mamage-api', digest:'api-new'}, web: {repository:'mamage-web', digest:'web-new'} };
+  const images = { api: {repository:'mamage-api', digest:'sha256:'+'1'.repeat(64)}, web: {repository:'mamage-web', digest:'sha256:'+'2'.repeat(64)} };
   const instance = 'app.kubernetes.io/instance', component = 'app.kubernetes.io/component';
   const labels = c => ({[instance]:'school', [component]:c});
   const specs = Object.fromEntries(['api', 'web'].map(c => [c, {
@@ -428,7 +429,16 @@ function rolloutFixture(replicaCounts = {api:1,web:1}, {apiMax, nodes = ['fixtur
   const routed = c => matchingPods(services.get('school-mamage-'+c).spec.selector)
     .filter(pod => pod.status?.conditions[0].status === 'True');
   let ip = 0;
-  const markReady = pod => { pod.status = {podIP:'192.0.2.'+(++ip),conditions:[{type:'Ready',status:'True'}]}; };
+  const markReady = pod => {
+    pod.spec.nodeName ||= pod.spec.affinity.nodeAffinity.requiredDuringSchedulingIgnoredDuringExecution
+      .nodeSelectorTerms[0].matchFields[0].values[0];
+    const statuses = containers => (containers || []).map(({name,image}) => ({
+      name, imageID: image.includes('@') ? image : 'containerd://sha256:' + '3'.repeat(64),
+      containerID:'containerd://' + pod.metadata.uid + '/' + name
+    }));
+    pod.status = {podIP:'192.0.2.'+(++ip),conditions:[{type:'Ready',status:'True'}],
+      containerStatuses:statuses(pod.spec.containers), initContainerStatuses:statuses(pod.spec.initContainers)};
+  };
   const setDeployment = (c, generation) => {
     const name = 'school-mamage-'+c, rs = name+'-'+generation;
     const replicas = c === 'api' && generation === '2' && controls.idleCandidate ? 1 : replicaCounts[c];
@@ -442,6 +452,9 @@ function rolloutFixture(replicaCounts = {api:1,web:1}, {apiMax, nodes = ['fixtur
         ownerReferences:[{kind:'ReplicaSet',controller:true,uid:rs}]},
         spec:{...structuredClone(specs[c]),nodeName:nodes[i % nodes.length]}};
       markReady(pod);
+      if (controls.wrongRunningImage === c && generation === '2') {
+        pod.status.containerStatuses[0].imageID = 'containerd://sha256:'+'f'.repeat(64);
+      }
       if (controls.unreadyApi && c === 'api') pod.status.conditions[0].status = 'False';
       pods.set(podName, pod);
     }
@@ -529,10 +542,12 @@ function rolloutFixture(replicaCounts = {api:1,web:1}, {apiMax, nodes = ['fixtur
       if (action === 'patch' && args[0] === 'pod') {
         const name = args[1];
         const pod = pods.get(name);
-        const [identity,...changes] = JSON.parse(args.at(-1));
+        const [identity,runningImage,...changes] = JSON.parse(args.at(-1));
         controls.beforePodPatch?.(name, changes);
         assert.equal(identity.path, '/metadata/uid');
         assert.equal(pods.get(name).metadata.uid, identity.value, 'UID precondition failed');
+        assert.equal(runningImage.path, '/status/containerStatuses/0/imageID');
+        assert.equal(pods.get(name).status.containerStatuses[0].imageID, runningImage.value, 'Image ID precondition failed');
         for (const change of changes) {
           const label = change.path.split('/').at(-1).replaceAll('~1','/').replaceAll('~0','~');
           pod.metadata.labels[label] = change.value;
@@ -584,7 +599,7 @@ function rolloutFixture(replicaCounts = {api:1,web:1}, {apiMax, nodes = ['fixtur
       assert.equal(spec.containers[0].volumeMounts[0].subPath, 'nginx.conf');
       assert.deepEqual(spec.initContainers.map(c => [c.name, c.image, c.volumeMounts[0].name]), [
         ['retain-hashed-assets','mamage-web:old','assets'],
-        ['retain-candidate-assets','mamage-web@web-new','assets']
+        ['retain-candidate-assets','mamage-web@' + images.web.digest,'assets']
       ]);
       if (stage === controls.failUpgrade) throw Error('Helm failed');
       specs[stage].containers[0].image = images[stage].repository + '@' + images[stage].digest;
@@ -1173,4 +1188,81 @@ test('import follows the platform manifest and records its Docker config separat
   dockerId = digest;
   assert.throws(() => importReleaseImage(run, log, 'web', tag), /does not reference the Docker config ID/);
   assert.equal(aliases.length, 1);
+});
+
+test('runtime image proof accepts the index, platform manifest and config ID across common CRI formats', () => {
+  const content = new Map();
+  const put = value => {
+    const bytes = JSON.stringify(value);
+    const digest = 'sha256:' + createHash('sha256').update(bytes).digest('hex');
+    content.set(digest, bytes);
+    return digest;
+  };
+  const manifestType = 'application/vnd.oci.image.manifest.v1+json';
+  const amdConfig = 'sha256:' + 'a'.repeat(64), armConfig = 'sha256:' + 'b'.repeat(64);
+  const amd = put({config:{digest:amdConfig},layers:[]});
+  const arm = put({config:{digest:armConfig},layers:[]});
+  const digest = put({manifests:[
+    {mediaType:manifestType,digest:amd,platform:{os:'linux',architecture:'amd64'}},
+    {mediaType:manifestType,digest:arm,platform:{os:'linux',architecture:'arm64',variant:'v8'}},
+  ]});
+  const requested = 'mamage-api@' + digest;
+  const verifier = createPodImageVerifier(id => content.get(id), nodeName => ({
+    status:{nodeInfo:{operatingSystem:'linux',architecture:nodeName}}
+  }));
+  const probe = (imageID, nodeName = 'arm64', reference = requested) =>
+    verifier({metadata:{name:'fixture'},spec:{nodeName},status:{containerStatuses:[{name:'api',imageID}]}}, 'api', reference);
+  for (const acceptable of [
+    digest, 'docker-pullable://docker.io/library/mamage-api@'+digest,
+    'cri-o://sha256:'+'b'.repeat(64), 'containerd://'+armConfig, 'docker://'+armConfig, armConfig.slice(7),
+    'localhost:5000/mamage/api@'+arm, 'cri-o://registry.example.invalid/mamage/api@'+arm
+  ]) assert.doesNotThrow(() => probe(acceptable));
+  assert.doesNotThrow(() => probe(amdConfig,'amd64'));
+  assert.doesNotThrow(() => probe(armConfig,'arm64','mamage-api@'+arm));
+  assert.throws(() => probe(amd), /Unexpected running image/);
+  assert.throws(() => probe(amdConfig), /Unexpected running image/);
+  assert.throws(() => probe('mamage-api:latest'), /invalid imageID/);
+  const dubious = createPodImageVerifier(() => '{}', () => assert.fail('Unexpected node lookup'));
+  assert.throws(() => dubious({metadata:{name:'fixture'},spec:{},status:{containerStatuses:[{name:'api',imageID:armConfig}]}},
+    'api', requested), /content digest mismatch/);
+});
+
+test('baseline and candidate gates reject a correct requested digest paired with the wrong runtime image', async () => {
+  const {deployment,pods} = runningApiFixture();
+  pods[0].status.containerStatuses[0].imageID = 'containerd://sha256:' + 'f'.repeat(64);
+  assert.throws(() => assertCompatibleApiWorkers({deployment,requirements:[{migration:news011}],release:'school',
+    json:() => ({items:pods}), kube:() => assert.fail('Unexpected probe of the wrong running image')}),
+  /Unexpected running image for api Pod api-a/);
+
+  for (const component of ['api','web']) {
+    const {options,controls,routed,events} = rolloutFixture();
+    controls.wrongRunningImage = component;
+    await assert.rejects(switchRelease(options), new RegExp('Unexpected running image for ' + component));
+    assert.ok(!events.includes('open:' + component));
+    assert.deepEqual(routed(component).map(pod => pod.metadata.name), [component === 'api' ? apiGuard : webGuard]);
+  }
+});
+
+test('guard admission rejects a tag that runs different content on the baseline node', async () => {
+  const {options,events,pods,routed} = rolloutFixture();
+  const kube = options.kube;
+  options.kube = (action,...args) => {
+    kube(action,...args);
+    if (action === 'wait') pods.get(apiGuard).status.containerStatuses[0].imageID = 'cri-o://sha256:'+'f'.repeat(64);
+  };
+  await assert.rejects(switchRelease(options), /tagged guard differs from its node baseline/);
+  assert.ok(!events.includes('pin:api'));
+  assert.deepEqual(routed('api').map(pod => pod.metadata.name), ['school-mamage-api-1']);
+});
+
+
+test('API admission rejects a runtime image change on the same Pod before applying its label', async () => {
+  const {options,controls,pods,routed} = rolloutFixture();
+  controls.beforePodPatch = name => {
+    if (name === 'school-mamage-api-2') {
+      pods.get(name).status.containerStatuses[0].imageID = 'containerd://sha256:'+'f'.repeat(64);
+    }
+  };
+  await assert.rejects(switchRelease(options), /Image ID precondition failed/);
+  assert.deepEqual(routed('api').map(pod => pod.metadata.name), [apiGuard]);
 });

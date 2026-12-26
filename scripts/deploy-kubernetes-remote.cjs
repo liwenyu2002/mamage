@@ -21,6 +21,9 @@ function protectedReleaseMigrations(names) {
   return names.filter(name => writeContracts.has(name) || name === activityWebProgress014);
 }
 
+const { createPodImageVerifier } = require('./deploy-kubernetes-image.cjs');
+const verifyExactPodImage = createPodImageVerifier();
+
 function merge(base, override) {
   const result = structuredClone(base);
   for (const [key, value] of Object.entries(override)) {
@@ -105,7 +108,7 @@ function assertReleaseSourceCompatibility(baseline, candidate) {
   }
 }
 
-function assertCompatibleApiWorkers({ json, kube, release, deployment, requirements }) {
+function assertCompatibleApiWorkers({ json, kube, release, deployment, requirements, verifyPodImage = verifyExactPodImage }) {
   if (!requirements.length) return;
   const migrations = requirements.map(({migration}) => migration).join(', ');
   const fail = detail => { throw Error(`Ordinary release requires compatible API replicas for ${migrations}. Use the documented maintenance or write handoff when crossing an incompatible version. ${detail}`); };
@@ -126,6 +129,7 @@ function assertCompatibleApiWorkers({ json, kube, release, deployment, requireme
     const name = pod.metadata.name;
     if (pod.metadata.deletionTimestamp || packagedApi(pod.spec)?.image !== image || !status?.containerID || !status.imageID ||
         !status.ready || !status.state?.running) fail('Unverified or mixed API replica: ' + name);
+    verifyPodImage(pod, 'api', image);
     let incompatible;
     try { incompatible = JSON.parse(kube('exec','pod/' + name,'-c','api','--','node','-e',source)); }
     catch { fail('Could not verify worker code in ' + name); }
@@ -192,7 +196,8 @@ const databaseStateQuery = `
 
 function apiPodIdentity(pod) {
   assert.ok(pod?.metadata.uid, 'API Pod identity is missing');
-  return [pod.metadata.uid, pod.status?.containerStatuses?.find(status => status.name === 'api')?.containerID];
+  const status = pod.status?.containerStatuses?.find(status => status.name === 'api');
+  return [pod.metadata.uid, status?.containerID, status?.imageID];
 }
 
 function readDatabaseState(kube, pod) {
@@ -334,7 +339,7 @@ function buildReleaseApi(run, logRun, { apiBase, compatibility, sha, tag, onBuil
 const guardedHelmFlags = help => /^\s+--server-side\s/m.test(help) ? ['--server-side=false'] : [];
 
 async function switchRelease({ release, sha, images, guards, kube, json, writePod, waitFor, checkWebHandoff, webAssetsClaim,
-  apiAutoscaling, verifyBaselineApi, verifyApiDatabase, upgrade, verify, complete, save }) {
+  apiAutoscaling, verifyBaselineApi, verifyApiDatabase, verifyPodImage = verifyExactPodImage, upgrade, verify, complete, save }) {
   assertNoTransitionGuards(json, release);
   const components = ['api', 'web'];
   const name = component => releaseName(release) + '-' + component;
@@ -352,6 +357,7 @@ async function switchRelease({ release, sha, images, guards, kube, json, writePo
   const selectedPods = component => json('get', 'pods', '-l', selectorQuery(component)).items;
   const guardNames = {};
   const guardPods = [];
+  const guardBaselines = new Map();
   const checkedNodes = new Set();
   releaseCapacity(json, release);
   for (const component of components) kube('rollout', 'status', 'deployment/' + name(component), '--timeout=300s');
@@ -384,7 +390,8 @@ async function switchRelease({ release, sha, images, guards, kube, json, writePo
     delete labels['pod-template-hash'];
     guardNames[component] = [];
     for (let index = 0; index < count; index++) {
-      const nodeName = baselines[index % baselines.length].spec.nodeName;
+      const baseline = baselines[index % baselines.length];
+      const nodeName = baseline.spec.nodeName;
       if (!checkedNodes.has(nodeName)) {
         const node = json('get', 'node', nodeName);
         assert.ok(node.status.conditions?.some(c => c.type === 'DiskPressure' && c.status === 'False'),
@@ -395,6 +402,7 @@ async function switchRelease({ release, sha, images, guards, kube, json, writePo
       const podSpec = structuredClone(spec);
       scheduleGuardOnNode(podSpec, nodeName);
       guardNames[component].push(guard);
+      guardBaselines.set(guard, baseline);
       guardPods.push({ apiVersion: 'v1', kind: 'Pod', metadata: { name: guard, labels: {...labels} }, spec: podSpec });
     }
   }
@@ -413,10 +421,16 @@ async function switchRelease({ release, sha, images, guards, kube, json, writePo
     verifyApiDatabase?.(pending);
     for (const identity of identities) verifiedPods.set(identity[0], identity);
   };
-  const setApiLabels = (pod, labels) => kube('patch', 'pod', pod.metadata.name, '--type=json', '-p', JSON.stringify([
-    {op:'test', path:'/metadata/uid', value:pod.metadata.uid},
-    ...Object.entries(labels).map(([key,value]) => ({op:'add', path:'/metadata/labels/' + key.replaceAll('~','~0').replaceAll('/','~1'), value}))
-  ]));
+  const setApiLabels = (pod, labels) => {
+    const index = pod.status.containerStatuses.findIndex(status => status.name === 'api');
+    assert.ok(index >= 0, 'Missing status for API Pod ' + pod.metadata.name);
+    const statusPath = '/status/containerStatuses/' + index;
+    kube('patch', 'pod', pod.metadata.name, '--type=json', '-p', JSON.stringify([
+      {op:'test', path:'/metadata/uid', value:pod.metadata.uid},
+      {op:'test', path:statusPath + '/imageID', value:pod.status.containerStatuses[index].imageID},
+      ...Object.entries(labels).map(([key,value]) => ({op:'add', path:'/metadata/labels/' + key.replaceAll('~','~0').replaceAll('/','~1'), value}))
+    ]));
+  };
   const setSelector = (component, from, to) => kube('patch', 'service', name(component), '--type=json', '-p', JSON.stringify([
     {op:'test',path:'/spec/selector',value:from}, {op:'replace',path:'/spec/selector',value:to}
   ]));
@@ -425,9 +439,13 @@ async function switchRelease({ release, sha, images, guards, kube, json, writePo
     return guardNames[component].map(guard => {
       const pod = pods.get(guard);
       assert.ok(pod && ready(pod) && pod.metadata.uid && pod.status.podIP, 'Transition guard is not ready: ' + guard);
-      if (component === 'api') {
-        const expected = guardPods.find(item => item.metadata.name === guard).spec.containers.find(c => c.name === 'api');
-        assert.ok(pod.spec.containers.some(c => c.name === 'api' && c.image === expected.image), 'API guard image changed: ' + guard);
+      const baseline = guardBaselines.get(guard);
+      const expected = baseline.spec.containers.find(c => c.name === component).image;
+      assert.ok(pod.spec.containers.some(c => c.name === component && c.image === expected), 'Guard image changed: ' + guard);
+      verifyPodImage(pod, component, expected, baseline);
+      if (component === 'web') {
+        verifyPodImage(pod, 'retain-candidate-assets', image('web'));
+      } else {
         assert.ok(allowUnverified || isVerified(pod), 'API guard changed identity since verification: ' + guard);
       }
       return [name(component), pod];
@@ -493,14 +511,16 @@ async function switchRelease({ release, sha, images, guards, kube, json, writePo
     const candidateEndpoints = () => candidates.map(pod => [name(component), pod]);
     const admitCandidates = () => {
       if (!candidatePodsReady()) return false;
+      for (const pod of candidates) verifyPodImage(pod, component, image(component));
       if (component === 'api') {
         verifyPods(candidates);
         for (const pod of candidates) {
           if (pod.metadata.labels[verifiedApiLabel] !== verification) setApiLabels(pod, {[verifiedApiLabel]:verification});
         }
         // Observe the current Deployment and Pods again after potentially slow probes.
-        return candidatePodsReady() && candidates.every(pod =>
-          pod.metadata.labels[verifiedApiLabel] === verification && isVerified(pod));
+        if (!candidatePodsReady()) return false;
+        for (const pod of candidates) verifyPodImage(pod, component, image(component));
+        return candidates.every(pod => pod.metadata.labels[verifiedApiLabel] === verification && isVerified(pod));
       }
       return true;
     };
@@ -653,8 +673,12 @@ async function main(sha = process.argv[2], options = JSON.parse(process.argv[3])
     if (stageId) save('source-stage.json', { stageId, path:root });
     assertNoTransitionGuards(json, options.release);
     const requirements = workerRequirements();
+    const verifyPodImage = createPodImageVerifier(
+      digest => run('sudo', ['k3s','ctr','content','get',digest]),
+      nodeName => json('get','node',nodeName)
+    );
     const verifyBaselineCompatibility = deployment => assertCompatibleApiWorkers({
-      json,kube,release:options.release,deployment,requirements
+      json,kube,release:options.release,deployment,requirements,verifyPodImage
     });
     if (requirements.length) {
       assert.deepEqual(incompatibleWorkerMigrations(path.join(root,'apps/server'), requirements), [],
@@ -772,7 +796,7 @@ async function main(sha = process.argv[2], options = JSON.parse(process.argv[3])
     await switchRelease({
       release: options.release, sha, images, guards, kube, json, waitFor, save,
       apiAutoscaling: next.api.autoscaling ? next.api : null,
-      verifyBaselineApi, verifyApiDatabase: pods => verifyDatabaseReplicas(kube, pods, database),
+      verifyBaselineApi, verifyPodImage, verifyApiDatabase: pods => verifyDatabaseReplicas(kube, pods, database),
       webAssetsClaim: next.persistence.webAssets.existingClaim || releaseName(options.release) + '-webassets',
       checkWebHandoff: guard => verifyWebHandoff(kube, guard, artifactFiles),
       writePod: (pod, dryRun) => run('sudo', ['k3s', 'kubectl', '-n', options.namespace, 'create', '-f', '-',
