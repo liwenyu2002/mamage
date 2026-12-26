@@ -68,6 +68,27 @@ export function buildOffsets(clips) {
 
 export function timelineDuration(clips) { return buildOffsets(clips).at(-1)?.end || 0; }
 
+// Find the last starting item in an ordered timeline without scanning on every playback tick.
+export function timelineItemIndex(items, time) {
+  let lo = 0, hi = items.length;
+  while (lo < hi) {
+    const mid = Math.floor((lo + hi) / 2);
+    if (items[mid].start <= time) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo - 1;
+}
+
+export function clipSourceTime({ clip, start }, time) {
+  const inPoint = Number(clip.inPoint ?? clip.start ?? 0);
+  const outPoint = Number(clip.outPoint ?? clip.end);
+  return clamp(inPoint + (time - start) * clamp(clip.speed || 1, 0.25, 4), inPoint, outPoint);
+}
+
+export function videoGain(clip, fallback = 1) {
+  return clamp(clip.volume ?? fallback, 0, 4);
+}
+
 export function captionRange(caption, duration) {
   const start = clamp(caption.at ?? caption.start, 0, duration);
   const end = clamp(caption.end ?? start + (Number(caption.duration) || 3.5), Math.min(start + 0.15, duration), duration);
@@ -100,9 +121,9 @@ export function transcriptCaptions(offsets) {
 export function videoCaptionSegments(captions, spoken, duration) {
   const manual = captions.map(caption => ({ ...captionRange(caption, duration), text: caption.text }))
     .filter(caption => caption.start < caption.end && String(caption.text || '').trim());
-  if (!spoken.length) return manual;
   // A single subtitle track can show one cue at a time. Prefer selected speech,
-  // then the incoming shot when two spoken cues overlap during a transition.
+  // then the incoming shot when speech overlaps. Manual cues keep their editor order.
+  if (!spoken.length && manual.every((cue, index) => index === 0 || manual[index - 1].end <= cue.start)) return manual;
   const cues = [...spoken.slice().reverse(), ...manual];
   const times = [...new Set(cues.flatMap(({ start, end }) => [start, end]))].sort((a, b) => a - b);
   const segments = [];

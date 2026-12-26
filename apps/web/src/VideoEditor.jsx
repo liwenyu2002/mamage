@@ -3,7 +3,8 @@ import { workspaceHeaders } from './utils/workspaceHeaders.mjs';
 import { getVideoTranscript } from '../../server/lib/editor_shared/videoEvidence.mjs';
 import { prepareRoughCutSources } from '../../server/lib/editor_shared/roughCutSources.mjs';
 import VideoTrackEditor from './VideoTrackEditor';
-import { buildOffsets, captionRange, clamp, clipDuration, clipFraming, renderLimitMessage, timelineDuration, trackClips, transcriptCaptions, videoCanvas, videoCaptionSegments } from '../../server/lib/editor_shared/videoTimeline.mjs';
+import { buildOffsets, captionRange, clamp, clipDuration, clipFraming, renderLimitMessage, timelineDuration, timelineItemIndex, trackClips, transcriptCaptions, videoCanvas, videoCaptionSegments } from '../../server/lib/editor_shared/videoTimeline.mjs';
+import VideoPreview from './VideoPreview';
 import { changedCreationReceipt, createClientRequestId } from './utils/clientRequestId';
 import { downloadBlob } from './utils/downloadBlob.js';
 import { promoteVideoPublicationDraft, videoPublicationKey } from './utils/videoPublicationDraft.mjs';
@@ -246,20 +247,6 @@ function projectFingerprint(project) {
   return JSON.stringify(snapshot);
 }
 
-function BackgroundAudio({ clip, source, playhead }) {
-  const ref = React.useRef(null);
-  const time = (Number(clip.inPoint) || 0) + playhead - (Number(clip.timelineStart) || 0);
-  const sync = React.useCallback(() => {
-    const audio = ref.current;
-    if (!audio || !audio.readyState) return;
-    audio.volume = clamp(clip.volume ?? 0.35, 0, 1);
-    if (Math.abs(audio.currentTime - time) > 0.2) audio.currentTime = Math.max(0, time);
-    if (audio.paused) audio.play().catch(() => {});
-  }, [clip.volume, time]);
-  React.useEffect(sync, [sync]);
-  return <audio ref={ref} data-preview-audio="" src={source.url} preload="auto" onLoadedMetadata={sync} />;
-}
-
 function ScopedVideoEditor({ userId, workspaceId, IncomingPublication, incoming, activityIntent, onDismiss }) {
   const draftKey = `mamage_video_editor_project_v2:${userId}:${workspaceId || 'legacy'}`;
   const scopeHeaders = React.useMemo(() => workspaceHeaders(workspaceId), [workspaceId]);
@@ -279,7 +266,7 @@ function ScopedVideoEditor({ userId, workspaceId, IncomingPublication, incoming,
   const [conflict, setConflict] = React.useState('');
   const loadRequest = React.useRef(0);
 
-  const videoRef = React.useRef(null);
+  const previewRef = React.useRef(null);
   const fileInputRef = React.useRef(null);
   const sourcesRef = React.useRef([]);
   const [projectName, setProjectName] = React.useState('未命名视频工程');
@@ -471,18 +458,11 @@ function ScopedVideoEditor({ userId, workspaceId, IncomingPublication, incoming,
     return !source || !(source.assetId || source.productionPhotoId);
   }), [clips, audioClips, sources]);
   const selectedClip = React.useMemo(() => clips.find((clip) => clip.id === selectedClipId) || null, [clips, selectedClipId]);
-  const activeInfo = React.useMemo(() => {
-    if (!offsets.length) return null;
-    return offsets.findLast(item => playhead >= item.start) || offsets[0];
-  }, [offsets, playhead]);
-  const activeSource = React.useMemo(() => (
-    activeInfo ? playbackSources.find((source) => source.id === activeInfo.clip.sourceId) || null : null
-  ), [activeInfo, playbackSources]);
-  const activeIsBlank = Boolean(activeInfo && isBlankClip(activeInfo.clip));
-  const activeFraming = clipFraming(activeInfo?.clip);
+  const activeInfo = offsets[Math.max(0, timelineItemIndex(offsets, playhead))];
   const selectedFraming = clipFraming(selectedClip);
   const selectedSpokenCaption = selectedClip ? spokenCaptions.find(caption => caption.clipId === selectedClip.id) : null;
-  const currentCaption = previewCaptions.find(caption => playhead >= caption.start && playhead < caption.end);
+  const cue = previewCaptions[timelineItemIndex(previewCaptions, playhead)];
+  const currentCaption = cue && playhead < cue.end ? cue : null;
 
   const seekTo = React.useCallback((next) => {
     setPlayhead(clamp(next, 0, duration || 0));
@@ -492,75 +472,11 @@ function ScopedVideoEditor({ userId, workspaceId, IncomingPublication, incoming,
     setPlayhead((value) => clamp(value, 0, duration || 0));
   }, [duration]);
 
-  // 派生稳定值：effect 内只读这些原始量，依赖数组里不再出现对象/复杂表达式
-  const activeClip = activeInfo?.clip || null;
-  const activeClipId = activeClip?.id ?? null;
-  const activeClipIn = activeClip?.inPoint ?? 0;
-  const activeClipOut = activeClip?.outPoint ?? 0;
-  const activeClipSpeed = activeClip?.speed || 1;
-  const activeClipVolume = activeClip?.volume === undefined ? 1 : activeClip.volume;
-  const activeStart = activeInfo?.start ?? 0;
-  const activeEnd = activeInfo?.end ?? 0;
-  const activeSourceUrl = activeSource?.url || '';
-  const activeBlank = activeClip ? isBlankClip(activeClip) : false;
+  const activeClipId = activeInfo?.clip.id;
 
   React.useEffect(() => {
     if (activeClipId) setSelectedClipId(activeClipId);
   }, [activeClipId]);
-
-  React.useEffect(() => {
-    const video = videoRef.current;
-    if (!video || !activeClipId || !activeSourceUrl) return;
-    const desired = activeClipIn + ((playhead - activeStart) * activeClipSpeed);
-    video.playbackRate = activeClipSpeed;
-    video.volume = clamp(activeClipVolume, 0, 1);
-    video.muted = Number(activeClipVolume) === 0;
-    if (Math.abs((video.currentTime || 0) - desired) > (isPlaying ? 0.25 : 0.04)) {
-      try { video.currentTime = clamp(desired, activeClipIn, activeClipOut); } catch { /* Metadata is still loading. */ }
-    }
-    if (isPlaying && video.paused) video.play().catch(() => { if (video === videoRef.current && video.paused) setIsPlaying(false); });
-    if (!isPlaying && !video.paused) video.pause();
-  }, [activeClipId, activeClipVolume, activeSourceUrl, isPlaying, activeClipIn, activeClipOut, activeClipSpeed, activeStart, playhead]);
-
-  const playheadRef = React.useRef(playhead);
-  playheadRef.current = playhead;
-  React.useEffect(() => {
-    if (!isPlaying || !activeClipId || !activeBlank) return undefined;
-    let frame = null;
-    let previousTime = performance.now();
-    const tick = (now) => {
-      const elapsed = Math.max(0, (now - previousTime) / 1000);
-      previousTime = now;
-      const cursor = Math.min(activeEnd, playheadRef.current + elapsed);
-      playheadRef.current = cursor;
-      setPlayhead(cursor);
-      if (cursor >= activeEnd - 0.001) {
-        if (activeEnd >= duration - 0.001) setIsPlaying(false);
-        return;
-      }
-      frame = window.requestAnimationFrame(tick);
-    };
-    frame = window.requestAnimationFrame(tick);
-    return () => { if (frame !== null) window.cancelAnimationFrame(frame); };
-  }, [isPlaying, activeClipId, activeBlank, activeEnd, duration]);
-
-  const handleVideoTimeUpdate = React.useCallback((event) => {
-    if (!activeInfo) return;
-    const mediaTime = event.currentTarget.currentTime;
-    if (mediaTime >= activeInfo.clip.outPoint - 0.04) {
-      const index = offsets.findIndex((item) => item.clip.id === activeInfo.clip.id);
-      const next = offsets[index + 1];
-      if (next) {
-        setPlayhead(next.start);
-      } else {
-        setPlayhead(duration);
-        setIsPlaying(false);
-      }
-      return;
-    }
-    const global = activeInfo.start + ((mediaTime - activeInfo.clip.inPoint) / Math.max(0.01, activeInfo.clip.speed || 1));
-    setPlayhead(clamp(global, activeInfo.start, activeInfo.end));
-  }, [activeInfo, offsets, duration]);
 
   const patchSource = React.useCallback((id, patch) => {
     setSources(items => items.map(source => source.id === id ? { ...source, ...patch } : source));
@@ -1521,40 +1437,16 @@ function ScopedVideoEditor({ userId, workspaceId, IncomingPublication, incoming,
 
         <main className="ve-stage-column">
           <section className="ve-preview-shell">
-            <div className="ve-preview" style={{ aspectRatio: `${canvasWidth} / ${canvasHeight}`, '--ve-preview-ratio': canvasWidth / canvasHeight }}>
-              {activeIsBlank ? (
-                <div className="ve-preview-blank" aria-label="留白黑场" />
-              ) : activeSource && activeSource.url ? (
-                <video
-                  ref={videoRef}
-                  src={activeSource.url}
-                  style={{ objectFit: activeFraming.fit, objectPosition: `${activeFraming.x * 100}% ${activeFraming.y * 100}%` }}
-                  onTimeUpdate={handleVideoTimeUpdate}
-                  onLoadedMetadata={(event) => {
-                    if (activeInfo) event.currentTarget.currentTime = activeInfo.clip.inPoint + ((playhead - activeInfo.start) * (activeInfo.clip.speed || 1));
-                  }}
-                  playsInline
-                />
-              ) : (
-                <div className="ve-preview-empty">
-                  <span>▶</span>
-                  <strong>{activeSource && activeSource.offline ? '素材当前离线' : '预览监视器'}</strong>
-                  <small>{activeSource && activeSource.offline ? '重新导入同名文件即可恢复' : '导入素材并添加到时间线后开始剪辑'}</small>
-                </div>
-              )}
-              {isPlaying && audioClips.map((clip, index) => {
-                const start = Number(clip.timelineStart) || 0;
-                if (playhead < start || playhead >= start + Number(clip.outPoint) - Number(clip.inPoint)) return null;
-                const source = playbackSources.find(item => item.id === clip.sourceId);
-                return source?.url ? <BackgroundAudio key={clip.id || index} clip={clip} source={source} playhead={playhead} /> : null;
-              })}
-              {currentCaption ? <div className="ve-preview-caption">{currentCaption.text}</div> : null}
-              {!activeIsBlank ? <div className="ve-preview-safe" /> : null}
-            </div>
+            <VideoPreview ref={previewRef} offsets={offsets} sources={playbackSources} audioClips={audioClips} caption={currentCaption}
+              playhead={playhead} playing={isPlaying} duration={duration} width={canvasWidth} height={canvasHeight}
+              onTime={setPlayhead} onStop={setIsPlaying} />
             <div className="ve-transport">
               <button type="button" onClick={() => seekTo(0)} aria-label="回到开头">|◀</button>
               <button type="button" className="is-play" aria-label={isPlaying ? '暂停' : '播放'} onClick={() => {
-                if (!isPlaying && playhead >= duration) seekTo(0);
+                if (!isPlaying) {
+                  previewRef.current?.activateAudio();
+                  if (playhead >= duration) seekTo(0);
+                }
                 setIsPlaying(value => !value);
               }} disabled={!clips.length}>{isPlaying ? '❚❚' : '▶'}</button>
               <button type="button" onClick={() => seekTo(duration)} aria-label="到结尾">▶|</button>

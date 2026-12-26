@@ -1,4 +1,4 @@
-const { clamp, trackClips, buildOffsets, clipDuration, normalizeTransition, clipFraming, videoCanvas, transcriptCaptions, videoCaptionSegments, renderLimitMessage } = require('./editor_shared/videoTimeline.mjs');
+const { clamp, trackClips, buildOffsets, clipDuration, normalizeTransition, clipFraming, videoCanvas, videoGain, transcriptCaptions, videoCaptionSegments, renderLimitMessage } = require('./editor_shared/videoTimeline.mjs');
 const fs = require('fs');
 const path = require('path');
 const { spawn, execFile } = require('child_process');
@@ -96,7 +96,7 @@ async function buildRenderSpec(project, assetRows, options = {}) {
       inPoint,
       outPoint,
       speed: clamp(clip.speed || 1, 0.25, 4),
-      volume: clamp(clip.volume === undefined ? 1 : clip.volume, 0, 4),
+      volume: videoGain(clip),
       transition: normalizeTransition(clip.transition),
     });
   }
@@ -120,7 +120,7 @@ async function buildRenderSpec(project, assetRows, options = {}) {
     const inPoint = clamp(clip.inPoint !== undefined ? clip.inPoint : clip.start, 0, duration);
     const outPoint = clamp(clip.outPoint !== undefined ? clip.outPoint : clip.end, inPoint, duration);
     if (outPoint - inPoint < 0.08) throw new Error('音频片段的有效时长不足 0.08 秒');
-    return [{ asset, inPoint, outPoint, timelineStart: Math.max(0, Number(clip.timelineStart) || 0), volume: clamp(clip.volume === undefined ? 0.35 : clip.volume, 0, 4) }];
+    return [{ asset, inPoint, outPoint, timelineStart: Math.max(0, Number(clip.timelineStart) || 0), volume: videoGain(clip, 0.35) }];
   });
   return { clips, audioClips, silentGalleryAudioClips, canvas: videoCanvas(project, options) };
 }

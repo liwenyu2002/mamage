@@ -26,6 +26,25 @@ function peakBetween(samples, start, end) {
   return peak;
 }
 
+test('overlapping manual captions render the same single-cue intervals as preview', async t => {
+  const outputPath = path.join(workDir(t), 'overlap.mp4');
+  const captions = [
+    { start: 0.2, end: 1.5, text: '第一段' },
+    { start: 0.8, end: 1.2, text: '被覆盖的段落' },
+    { start: 1.2, end: 1.8, text: '部分重叠段落' },
+  ];
+  const segments = videoCaptionSegments(captions, [], 2);
+  assert.deepEqual(segments.map(({ start, end, text }) => [start, end, text]), [
+    [0.2, 1.5, '第一段'], [1.5, 1.8, '部分重叠段落'],
+  ]);
+  await renderProject({ project: { clips: [{ kind: 'blank', outPoint: 2 }], captions }, assetRows: [], outputPath, options });
+  const srt = execFileSync(ffmpeg, ['-v', 'error', '-i', outputPath, '-map', '0:s:0', '-f', 'srt', 'pipe:1'],
+    { encoding: 'utf8', timeout: 10000 });
+  assert.match(srt, /00:00:00,200 --> 00:00:01,500\r?\n第一段/);
+  assert.match(srt, /00:00:01,500 --> 00:00:01,800\r?\n部分重叠段落/);
+  assert.doesNotMatch(srt, /被覆盖的段落/);
+});
+
 test('export keeps a silent gallery picture from an old draft with an invalid A1 clip', async t => {
   const dir = workDir(t);
   const input = path.join(dir, 'silent-gallery.mp4');

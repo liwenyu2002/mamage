@@ -148,6 +148,135 @@ test('local video excerpts distinguish the active WeChat layout from its content
   assert.deepEqual(writes, []);
 });
 
+test('editor previews overlapping captions, gain and transitions with bounded fallbacks', { timeout: 30000 }, async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mamage-preview-fixture-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  await bundleEditor(dir);
+  for (const color of ['red', 'blue']) {
+    execFileSync(process.env.FFMPEG_PATH || 'ffmpeg', ['-v', 'error',
+      '-f', 'lavfi', '-i', `color=${color}:s=160x90:r=25:d=2`,
+      '-f', 'lavfi', '-i', 'sine=frequency=600:duration=2',
+      '-c:v', 'libvpx-vp9', '-deadline', 'realtime', '-c:a', 'libopus', path.join(dir, color + '.webm')], { timeout: 10000 });
+  }
+  const browser = await chromium.launch();
+  t.after(() => browser.close());
+  const crossOrigin = 'http://video-cors-fixture.test';
+  const serveMedia = (route, filename, blockedCors = false) => {
+    const body = fs.readFileSync(path.join(dir, filename));
+    // Playwright fills in a permissive CORS header unless the fixture supplies one.
+    const headers = { 'accept-ranges': 'bytes', ...(blockedCors && { 'access-control-allow-origin': 'http://other.test' }) };
+    const range = /^bytes=(\d+)-(\d*)$/.exec(route.request().headers().range || '');
+    if (!range) return route.fulfill({ body, contentType: 'video/webm', headers });
+    const start = Number(range[1]);
+    const end = range[2] ? Number(range[2]) : body.length - 1;
+    return route.fulfill({ status: 206, body: body.subarray(start, end + 1), contentType: 'video/webm',
+      headers: { ...headers, 'content-range': `bytes ${start}-${end}/${body.length}` } });
+  };
+  const setup = async ({ slow = false, cors = false } = {}) => {
+    const page = await browser.newPage({ viewport: { width: 1440, height: 900 }, serviceWorkers: 'block' });
+    page.setDefaultTimeout(5000);
+    const errors = [];
+    page.on('pageerror', error => errors.push(error.message));
+    await page.route('**/*', async route => {
+      const url = new URL(route.request().url());
+      if (url.origin === crossOrigin && url.pathname === '/red.webm') {
+        return serveMedia(route, 'red.webm', true);
+      }
+      if (url.origin !== origin) return route.abort();
+      if (url.pathname === '/') return route.fulfill({ contentType: 'text/html', body: '<!doctype html><meta charset="utf-8"><div id="app"></div><script src="/editor.js"></script>' });
+      if (url.pathname.endsWith('.webm')) return serveMedia(route, path.basename(url.pathname));
+      if (/^\/(?:editor\.js|chunk-[.\w-]+\.js)$/.test(url.pathname)) {
+        return route.fulfill({ path: path.join(dir, path.basename(url.pathname)), contentType: 'text/javascript' });
+      }
+      return route.fulfill({ json: { assets: [], projects: [] } });
+    });
+    await page.addInitScript(({ slow, audioUrl }) => {
+      Object.defineProperty(navigator, 'hardwareConcurrency', { value: slow ? 2 : 8 });
+      window.previewGraphs = new WeakMap();
+      window.previewDisconnected = 0;
+      const attach = AudioContext.prototype.createMediaElementSource;
+      AudioContext.prototype.createMediaElementSource = function(element) {
+        const input = attach.call(this, element);
+        const connect = input.connect.bind(input);
+        input.connect = node => { window.previewGraphs.set(element, node); return connect(node); };
+        const disconnect = input.disconnect.bind(input);
+        input.disconnect = () => { window.previewDisconnected++; return disconnect(); };
+        return input;
+      };
+      localStorage.setItem('mamage_video_editor_project_v2:7:11', JSON.stringify({
+        name: '试听验收', aspectRatio: '9:16',
+        sources: [
+          { id: 'red', assetId: '1', name: '红', url: '/red.webm', duration: 2 },
+          { id: 'blue', assetId: '2', name: '蓝', url: '/blue.webm', duration: 2 },
+          { id: 'sound', assetId: '3', name: '音轨', url: audioUrl, duration: 2 },
+        ],
+        clips: [
+          { id: 'r', sourceId: 'red', inPoint: 0, outPoint: 2, volume: 2 },
+          { id: 'b', sourceId: 'blue', inPoint: 0, outPoint: 2, volume: 0, transition: 'dissolve' },
+        ],
+        audioClips: [{ id: 'audio', sourceId: 'sound', inPoint: 0, outPoint: 2, timelineStart: 0, volume: 4 }],
+        captions: [{ id: 'a', start: 0.2, end: 1.5, text: '第一段' }, { id: 'b', start: 0.8, end: 1.2, text: '第二段' }],
+      }));
+    }, { slow, audioUrl: cors ? crossOrigin + '/red.webm' : '/red.webm' });
+    await page.goto(origin + '/?workspace=11');
+    const seek = async seconds => {
+      const track = await page.locator('.ve-video-track').boundingBox();
+      const ruler = await page.locator('.ve-ruler').boundingBox();
+      await page.mouse.click(track.x + seconds * 14, ruler.y + ruler.height / 2);
+    };
+    return { page, seek, errors };
+  };
+  const regular = await setup();
+  const { page } = regular;
+  await regular.seek(0.95);
+  assert.equal(await page.locator('.ve-preview-caption').innerText(), '第一段');
+  await regular.seek(1.85);
+  const visibleVideos = () => page.locator('.ve-preview video').evaluateAll(items =>
+    items.filter(item => getComputedStyle(item).visibility === 'visible')
+      .map(item => [item.getAttribute('src'), Number(getComputedStyle(item).opacity)]));
+  try {
+    await page.waitForFunction(() => [...document.querySelectorAll('.ve-preview video')]
+      .filter(node => getComputedStyle(node).visibility === 'visible').length === 2);
+  } catch (error) {
+    const state = await page.locator('.ve-preview video').evaluateAll(items => items.map(item => ({
+      url: item.getAttribute('src'), ready: item.readyState, time: item.currentTime, seeking: item.seeking,
+      visible: getComputedStyle(item).visibility,
+    })));
+    throw new Error(JSON.stringify({ state, errors: regular.errors, time: await page.locator('.ve-timecode').innerText() }), { cause: error });
+  }
+  const layers = await visibleVideos();
+  assert.deepEqual(layers.map(item => item[0]), ['/red.webm', '/blue.webm']);
+  assert.ok(layers[1][1] > 0.25 && layers[1][1] < 0.85);
+  await page.getByRole('button', { name: '回到开头' }).click();
+  await page.getByRole('button', { name: '播放', exact: true }).click();
+  await page.waitForFunction(() => {
+    const audio = document.querySelector('audio[data-preview-audio]');
+    const video = document.querySelector('video[data-preview-video]');
+    return audio && !audio.paused && window.previewGraphs.get(audio)?.gain.value === 4
+      && window.previewGraphs.get(video)?.gain.value === 2;
+  });
+  await page.waitForFunction(() => document.querySelector('.ve-preview video[src="/blue.webm"]')?.currentTime > 0.6);
+  assert.ok(await page.evaluate(() => window.previewDisconnected > 0), 'finished audio elements disconnect from Web Audio');
+  await page.getByRole('button', { name: '播放', exact: true }).waitFor();
+  assert.deepEqual(regular.errors, []);
+
+  const slow = await setup({ slow: true });
+  await slow.seek(1.85);
+  await slow.page.getByText('转场预览暂受限，导出保留转场').waitFor();
+  assert.equal(await slow.page.locator('.ve-preview video').count(), 1);
+  assert.deepEqual(slow.errors, []);
+
+  const opaque = await setup({ cors: true });
+  await opaque.page.getByRole('button', { name: '播放', exact: true }).click();
+  await opaque.page.getByText('音量预览最高 100%，导出保留设定音量').waitFor();
+  await opaque.page.waitForFunction(() => {
+    const audio = document.querySelector('audio[data-preview-audio]');
+    return audio && !audio.paused && audio.readyState >= 2 && !audio.crossOrigin && audio.volume === 1
+      && !window.previewGraphs.has(audio);
+  });
+  assert.deepEqual(opaque.errors, []);
+});
+
 test('editor exports mixed album footage and recovers playback and separate platform drafts', { timeout: 30000 }, async t => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mamage-editor-fixture-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
