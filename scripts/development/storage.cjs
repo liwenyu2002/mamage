@@ -20,6 +20,9 @@ function localStorage(profile, storage) {
   }
   async function getObject(key, { signal, range } = {}) {
     const meta = await headObject(key);
+    // The client can disconnect during stat. Reject the request before a
+    // pre-aborted stream can emit an error without a consumer attached.
+    signal?.throwIfAborted();
     let start, end;
     if (range) {
       const match = /^bytes=(\d*)-(\d*)$/.exec(range);

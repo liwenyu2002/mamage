@@ -103,6 +103,10 @@ test('local uploads and deletions never write to snapshot media or escape the ov
   assert.equal((await store.headObject(upload)).ContentLength, 3);
   assert.deepEqual((await store.deleteObjects([photo, upload])).skipped, [photo]);
   await assert.rejects(store.headObject(upload));
+  const request = new AbortController();
+  const pending = store.getObject(photo, { signal: request.signal });
+  request.abort();
+  await assert.rejects(pending, { name: 'AbortError' });
   const { Body, ContentRange } = await store.getObject(photo, { range: 'bytes=1-3' });
   assert.equal(ContentRange, 'bytes 1-3/6');
   assert.equal(await require('node:stream/consumers').text(Body), 'bcd');
