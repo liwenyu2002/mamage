@@ -9,10 +9,13 @@ const fs = require('fs');
 const path = require('path');
 const multer = require('multer');
 const videoDao = require('../lib/queries/video_projects');
-const { videoCutFingerprint } = require('../lib/editor_shared/videoCut.mjs');
+const { renderSourceAssetId, videoCutFingerprint } = require('../lib/editor_shared/videoCut.mjs');
 const { publicationFingerprint, publicationId, snapshotPublications } = require('../lib/video_publications');
+const { isDeepStrictEqual } = require('node:util');
 const { pool } = require('../db');
 const { withTransaction } = require('../lib/db_transaction');
+const { buildVideoRenderUrl } = require('../lib/media_access');
+const { workspacePermission } = require('../lib/access_policy');
 const { requirePermission } = require('../lib/permissions');
 const { workspaceUnitScope, resolveWorkspace, requirePhotosAccess, sendWorkspaceError } = require('../lib/workspace_access');
 const { probeVideo, renderProject, normalizeProjectClips } = require('../lib/video_render');
@@ -161,9 +164,9 @@ const projectDto = (row, detail = false) => ({
   version: Number(row.version) || 1, createdAt: row.created_at, updatedAt: row.updated_at,
   ...(detail ? { project: readJsonColumn(row.project_json, {}) } : {}),
 });
-const renderDto = (row) => ({
+const renderDto = (row, outputUrl = null) => ({
   id: String(row.id), projectId: String(row.project_id), status: row.status, progress: Number(row.progress) || 0,
-  stage: row.stage, outputUrl: (row.output_path && videoStorage.mediaProxyUrl(row.output_path)) || row.output_url,
+  stage: row.stage, outputUrl,
   error: row.error_text, options: readJsonColumn(row.render_options, {}),
   createdAt: row.created_at, startedAt: row.started_at, finishedAt: row.finished_at,
 });
@@ -433,10 +436,14 @@ router.post('/assets/:assetId/analyze', requirePermission('ai.generate'), async 
   }
 });
 
+async function projectAccess(req) {
+  const { orgId, unitId } = await resolveWorkspace(req);
+  return { userId: req.user.id, orgId: orgId ?? null, unitId: unitId ?? null };
+}
+
 router.get('/', requirePermission('ai.generate'), async (req, res) => {
   try {
-    const scope = workspaceUnitScope(await resolveWorkspace(req));
-    const rows = await videoDao.listProjects(pool, { userId: req.user.id, scope, limit: 100 });
+    const rows = await videoDao.listProjects(pool, await projectAccess(req));
     res.json({ projects: rows.map((row) => projectDto(row, false)) });
   } catch (err) { if (!sendWorkspaceError(res, err)) throw err; }
 });
@@ -450,10 +457,9 @@ router.post('/', requirePermission('ai.generate'), async (req, res) => {
   const ratio = String(req.body.aspectRatio || project.aspectRatio || (project.canvas && project.canvas.aspectRatio) || '16:9').slice(0, 16);
   const requestId = req.body.clientRequestId;
   if (!validCreationKey(requestId)) return res.status(400).json({ error: 'INVALID_CREATE_REQUEST_ID' });
-  const row = { userId: req.user.id, orgId: req.user.organization_id, unitId: workspace.enabled ? workspace.unitId : null,
-    name, aspectRatio: ratio, project, durationSeconds: projectDuration(project) };
+  const row = { ...await projectAccess(req), name, aspectRatio: ratio, project, durationSeconds: projectDuration(project) };
   const saved = await createEditorDocument(pool, { kind: 'video', row, requestId,
-    exists: (db, id) => videoDao.findOwnedProject(db, { id, userId: row.userId, scope: workspaceUnitScope(workspace) }),
+    exists: (db, id) => videoDao.findOwnedProject(db, { id, userId: row.userId, orgId: row.orgId, unitId: row.unitId }),
     create: async db => {
       const result = await videoDao.insertProject(db, row);
       return projectDto(await videoDao.findProjectById(db, result.insertId));
@@ -472,6 +478,13 @@ function isRenderHistoryId(value) {
   return typeof value === 'string' && Boolean(publicationId(value));
 }
 
+function renderOutputUrl(row, access) {
+  if (row.status !== 'completed') return null;
+  const key = videoStorage.verifiedRenderOutputKey({ ...access, projectId: row.project_id, jobId: row.id },
+    row.output_path?.trim() || row.output_url);
+  return key ? buildVideoRenderUrl(videoStorage.mediaProxyUrl(key), key, { ...access, jobId: row.id }) : null;
+}
+
 async function completedRenderHistory({ project, userId, orgId, unitId, beforeId }) {
   const rows = await videoDao.listCompletedProjectRenders(pool, {
     projectId: String(project.id), userId, orgId, unitId, beforeId, limit: RENDER_HISTORY_PAGE_SIZE + 1,
@@ -479,12 +492,9 @@ async function completedRenderHistory({ project, userId, orgId, unitId, beforeId
   const page = rows.slice(0, RENDER_HISTORY_PAGE_SIZE);
   const jobs = [];
   for (const row of page) {
-    const key = videoStorage.verifiedRenderOutputKey(
-      { orgId, userId, projectId: project.id, jobId: row.id }, row.output_path?.trim() || row.output_url
-    );
-    if (!key) continue;
-    const job = renderDto({ ...row, output_path: key, output_url: null });
-    if (!job.outputUrl) continue;
+    const outputUrl = renderOutputUrl(row, { orgId, userId, unitId });
+    if (!outputUrl) continue;
+    const job = renderDto(row, outputUrl);
     const version = job.options?.projectVersion;
     jobs.push({ ...job, projectVersion: Number.isSafeInteger(version) && version > 0 ? version : null });
   }
@@ -493,33 +503,25 @@ async function completedRenderHistory({ project, userId, orgId, unitId, beforeId
 
 router.get('/:id', requirePermission('ai.generate'), async (req, res, next) => {
   if (!/^\d+$/.test(req.params.id)) return next();
+  if (!isRenderHistoryId(req.params.id)) return res.status(404).json({ error: 'VIDEO_PROJECT_NOT_FOUND' });
   const includeHistory = req.query.includeRenderHistory === '1';
   const beforeId = req.query.renderBeforeId;
   if (includeHistory) {
     res.set('Cache-Control', 'private, no-store');
-    if (!isRenderHistoryId(req.params.id)) return res.status(404).json({ error: 'VIDEO_PROJECT_NOT_FOUND' });
     if (beforeId !== undefined && !isRenderHistoryId(beforeId)) {
       return res.status(400).json({ error: 'INVALID_VIDEO_RENDER_CURSOR' });
     }
   }
-  const workspace = await resolveWorkspace(req);
-  // History exposes freshly signed downloads. Keep legacy projects in the legacy workspace.
-  const scope = workspaceUnitScope(includeHistory ? { ...workspace, enabled: true } : workspace);
-  const userId = req.user.id;
-  const orgId = workspace.orgId ?? null;
-  const row = await videoDao.findOwnedProject(pool, { id: req.params.id, userId, scope, orgId: includeHistory ? orgId : undefined });
+  const access = await projectAccess(req);
+  const row = await videoDao.findOwnedProject(pool, { ...access, id: req.params.id });
   if (!row) return res.status(404).json({ error: 'VIDEO_PROJECT_NOT_FOUND' });
   const response = { project: projectDto(row, true) };
-  if (includeHistory) {
-    response.renderHistory = await completedRenderHistory({
-      project: row, userId, orgId, unitId: workspace.unitId ?? null, beforeId,
-    });
-  }
+  if (includeHistory) response.renderHistory = await completedRenderHistory({ ...access, project: row, beforeId });
   res.json(response);
 });
 
 router.put('/:id', requirePermission('ai.generate'), async (req, res) => {
-  const scope = workspaceUnitScope(await resolveWorkspace(req));
+  if (!isRenderHistoryId(req.params.id)) return res.status(404).json({ error: 'VIDEO_PROJECT_NOT_FOUND' });
   const project = req.body && req.body.project;
   if (!project || typeof project !== 'object') return res.status(400).json({ error: 'VIDEO_PROJECT_REQUIRED' });
   const name = String(req.body.name || project.name || '未命名视频工程').trim().slice(0, 160) || '未命名视频工程';
@@ -528,7 +530,7 @@ router.put('/:id', requirePermission('ai.generate'), async (req, res) => {
   if (expectedVersion !== undefined && (!Number.isSafeInteger(expectedVersion) || expectedVersion < 1)) {
     return res.status(400).json({ error: 'INVALID_PROJECT_VERSION' });
   }
-  const owner = { id: req.params.id, userId: req.user.id, scope };
+  const owner = { ...await projectAccess(req), id: req.params.id };
   const { affected, row } = await withTransaction(pool, async conn => {
     const affected = await videoDao.updateProject(conn, { ...owner, name, aspectRatio: ratio,
       project, durationSeconds: projectDuration(project), expectedVersion });
@@ -541,8 +543,8 @@ router.put('/:id', requirePermission('ai.generate'), async (req, res) => {
 });
 
 router.delete('/:id', requirePermission('ai.generate'), async (req, res) => {
-  const scope = workspaceUnitScope(await resolveWorkspace(req));
-  const affected = await videoDao.deleteProject(pool, { id: req.params.id, userId: req.user.id, scope });
+  if (!isRenderHistoryId(req.params.id)) return res.status(404).json({ error: 'VIDEO_PROJECT_NOT_FOUND' });
+  const affected = await videoDao.deleteProject(pool, { ...await projectAccess(req), id: req.params.id });
   if (!affected) return res.status(404).json({ error: 'VIDEO_PROJECT_NOT_FOUND' });
   res.json({ ok: true });
 });
@@ -661,17 +663,26 @@ async function runRender({ jobId, userId, projectRow, projectId, options }) {
     if (options?.projectVersion != null && Number(projectRow.version) !== options.projectVersion) {
       throw new Error('排队时的工程版本已变更，请从当前工程重新导出');
     }
+    const orgId = projectRow.org_id ?? null;
+    const unitId = projectRow.unit_id ?? null;
+    const user = await findRequestUser(pool, userId);
+    if (!user || user.organization_id !== orgId) throw new Error('导出工程已不可用');
+    const workspace = await resolveWorkspace({ user, get: name => name === 'x-mamage-unit-id' ? String(unitId ?? 'legacy') : undefined });
+    if (String(workspace.unitId) !== String(unitId) || !workspacePermission(workspace, 'ai.generate', false)) {
+      throw new Error('导出工作空间已不可用');
+    }
+    const currentJob = await videoDao.findOwnedRenderJob(pool, { id: jobId, userId, orgId, unitId });
+    if (currentJob?.project_id !== String(projectRow.id)) throw new Error('导出工程已不可用');
     const project = readJsonColumn(projectRow.project_json, {});
     const sourceIds = referencedSourceIds(project);
     const renderSources = (Array.isArray(project.sources) ? project.sources : [])
       .filter((source) => source && sourceIds.has(String(source.id)));
-    const ids = [...new Set(renderSources.map((source) => String(source.assetId || source.asset_id || '')).filter((id) => /^\d+$/.test(id)))];
+    const ids = [...new Set(renderSources.map((source) => String(renderSourceAssetId(source) || '')).filter((id) => /^\d+$/.test(id)))];
     const hasBlankClip = normalizeProjectClips(project).some((clip) => clip && clip.kind === 'blank');
     const hasProductionSource = renderSources.some((source) => /^\d+$/.test(String(source.productionPhotoId || '')));
     if (!ids.length && !hasProductionSource && !hasBlankClip) throw new Error('工程素材尚未上传到服务端');
-    const scope = workspaceUnitScope({ enabled: process.env.ORGANIZATION_UNITS_ACTIVE === '1', unitId: projectRow.unit_id });
     const assets = ids.length
-      ? await videoDao.findAssetsByIdsScoped(pool, { userId, ids, scope })
+      ? await videoDao.findAssetsByIdsScoped(pool, { userId, ids, orgId, unitId })
       : [];
     if (assets.length !== ids.length) throw new Error('工程包含无权访问或已经不存在的素材');
     const productionAssets = await loadProductionRenderAssets(project, projectRow, userId);
@@ -765,25 +776,43 @@ async function recoverInterruptedRenders() {
 
 router.post('/:id/render', requirePermission('ai.generate'), async (req, res) => {
   if (!isRenderHistoryId(req.params.id)) return res.status(404).json({ error: 'VIDEO_PROJECT_NOT_FOUND' });
-  const { expectedVersion, publicationCutFingerprint: fingerprint, ...renderOptions } = req.body || {};
+  res.set('Cache-Control', 'private, no-store');
+  const { expectedVersion, clientRequestId, publicationCutFingerprint: fingerprint, ...renderOptions } = req.body || {};
+  if (!validCreationKey(clientRequestId)) return res.status(400).json({ error: 'INVALID_RENDER_REQUEST_ID' });
   const bindDrafts = fingerprint !== undefined;
   if (bindDrafts && !publicationFingerprint(fingerprint)) {
     return res.status(400).json({ error: 'INVALID_PUBLICATION_CUT' });
   }
-  if ((bindDrafts || expectedVersion !== undefined) && (!Number.isSafeInteger(expectedVersion) || expectedVersion < 1)) {
+  if ((clientRequestId || bindDrafts || expectedVersion !== undefined) && (!Number.isSafeInteger(expectedVersion) || expectedVersion < 1)) {
     return res.status(400).json({ error: 'INVALID_PROJECT_VERSION' });
   }
 
-  const workspace = await resolveWorkspace(req);
-  const scope = workspaceUnitScope({ ...workspace, enabled: true });
-  const userId = req.user.id;
+  const access = await projectAccess(req);
+  const { userId } = access;
   const submitted = await withTransaction(pool, async connection => {
     // The publication writer locks the same project first. A concurrent editor can land
     // before this export or after it, never between checking the cut and binding its copy.
     const projectRow = await videoDao.findOwnedProject(connection, {
-      id: req.params.id, userId, scope, orgId: workspace.orgId ?? null, lock: true,
+      ...access, id: req.params.id, lock: true,
     });
     if (!projectRow) return { status: 404, error: 'VIDEO_PROJECT_NOT_FOUND' };
+    // The project lock serializes receipt lookup, enqueue and publication snapshot.
+    // A lost acknowledgement can be recovered even after a later edit to the project.
+    delete renderOptions.submission;
+    delete renderOptions.publicationCount;
+    delete renderOptions.projectVersion;
+    if (clientRequestId) {
+      renderOptions.submission = { clientRequestId, cut: fingerprint ?? null };
+      const previous = await videoDao.findSubmittedRender(connection, projectRow.id, userId, clientRequestId);
+      if (previous) {
+        const saved = readJsonColumn(previous.render_options, {});
+        delete saved.publicationCount;
+        if (!isDeepStrictEqual(saved, { ...renderOptions, projectVersion: expectedVersion })) {
+          return { status: 409, error: 'VIDEO_RENDER_REQUEST_CHANGED' };
+        }
+        return { job: previous, replayed: true };
+      }
+    }
     const projectVersion = Number(projectRow.version);
     if (expectedVersion !== undefined && expectedVersion !== projectVersion) {
       return { status: 409, error: 'VIDEO_PROJECT_CHANGED' };
@@ -800,7 +829,6 @@ router.post('/:id/render', requirePermission('ai.generate'), async (req, res) =>
     // persisted cut positively matches the editor, independent of refreshed media URLs.
     const canPair = bindDrafts && ['clips', 'audioClips', 'captions', 'sources'].every(key => Array.isArray(project[key]))
       && videoCutFingerprint(project) === fingerprint;
-    delete renderOptions.publicationCount;
     const options = { ...renderOptions, projectVersion };
     const task = { userId, projectRow, options };
     const projectId = projectRow.id;
@@ -820,32 +848,35 @@ router.post('/:id/render', requirePermission('ai.generate'), async (req, res) =>
     return res.status(status).json(body);
   }
   const { job, task } = submitted;
+  if (submitted.replayed) return res.status(202).json({ job: renderDto(job, renderOutputUrl(job, access)), replayed: true });
   if (!distributed()) await enqueueRender({ ...task, jobId: job.id });
   res.status(202).json({ job: renderDto(job) });
 });
 
-async function renderJobScope(req) {
-  return { id: req.params.jobId, userId: req.user.id, scope: workspaceUnitScope(await resolveWorkspace(req)) };
-}
-
 router.get('/renders/:jobId', requirePermission('ai.generate'), async (req, res) => {
-  const job = await videoDao.findOwnedRenderJob(pool, await renderJobScope(req));
+  res.set('Cache-Control', 'private, no-store');
+  const id = publicationId(req.params.jobId);
+  const access = await projectAccess(req);
+  const job = id && await videoDao.findOwnedRenderJob(pool, { ...access, id });
   if (!job) return res.status(404).json({ error: 'VIDEO_RENDER_NOT_FOUND' });
-  res.json({ job: renderDto(job) });
+  res.json({ job: renderDto(job, renderOutputUrl(job, access)) });
 });
 
 router.post('/renders/:jobId/cancel', requirePermission('ai.generate'), async (req, res) => {
-  const scope = await renderJobScope(req);
-  const canceled = await videoDao.cancelRenderJob(pool, scope);
+  res.set('Cache-Control', 'private, no-store');
+  const id = publicationId(req.params.jobId);
+  if (!id) return res.status(404).json({ error: 'VIDEO_RENDER_NOT_FOUND' });
+  const access = await projectAccess(req);
+  const canceled = await videoDao.cancelRenderJob(pool, { ...access, id });
   if (canceled) {
-    const running = activeRenders.get(scope.id);
+    const running = activeRenders.get(id);
     if (running) { running.canceled = true; running.child?.kill('SIGTERM'); }
-    const queuedIndex = renderQueue.findIndex(task => String(task.jobId) === scope.id);
+    const queuedIndex = renderQueue.findIndex(task => String(task.jobId) === id);
     if (queuedIndex >= 0) renderQueue.splice(queuedIndex, 1);
   }
-  const job = await videoDao.findOwnedRenderJob(pool, scope);
+  const job = await videoDao.findOwnedRenderJob(pool, { ...access, id });
   if (!job) return res.status(404).json({ error: 'VIDEO_RENDER_NOT_FOUND' });
-  res.json({ ok: true, job: renderDto(job) });
+  res.json({ ok: true, job: renderDto(job, renderOutputUrl(job, access)) });
 });
 
 router.use((error, _req, res, _next) => {

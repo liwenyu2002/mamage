@@ -3,6 +3,7 @@ const { findRequestUser, findUserWithPermission } = require('./queries/users');
 const crypto = require('crypto');
 const { pool, buildUploadUrl, UPLOAD_BASE_URL } = require('../db');
 const cosStorage = require('./cos_storage');
+const { workspacePermission } = require('./access_policy');
 const { requirePhotoAccess, resolveWorkspace } = require('./workspace_access');
 const { getBakedEdit, editableSourceUrl } = require('./photo_tone/artifacts.cjs');
 
@@ -128,11 +129,48 @@ function publicPhotoMedia(photo, shareId) {
     downloadAvailable: Boolean(video ? playback : original || (!photo.url && highQuality)) };
 }
 
+function buildVideoRenderUrl(url, key, { userId, orgId, unitId, jobId }) {
+  if (!url) return null;
+  const issuedAt = Date.now();
+  const token = signPayload({
+    v: 1, t: 'video-render', k: key, w: 0, u: Number(userId), i: issuedAt,
+    orgId, unitId: unitId ?? null, jobId: String(jobId), e: Math.floor(issuedAt / 1000) + TTL_SECONDS,
+  });
+  return url + (url.includes('?') ? '&' : '?') + 'ma=' + token;
+}
+
+async function authorizeVideoRender(key, payload, db, context) {
+  const { publicationId } = require('./video_publications');
+  if (!Number.isSafeInteger(payload.u) || !publicationId(payload.jobId)) return false;
+  const principalDb = context?.coalescePrincipal ? principalQueryDb(db) : db;
+  const user = await currentMediaUser(payload.u, payload.i, principalDb);
+  if (!user || user.organization_id !== payload.orgId) return false;
+  let workspace;
+  try {
+    workspace = await resolveWorkspace({ user, get: name => name === 'x-mamage-unit-id'
+      ? String(payload.unitId ?? 'legacy') : undefined }, principalDb);
+  } catch (error) {
+    if (error.status < 500) return false;
+    throw error;
+  }
+  if (String(workspace.unitId) !== String(payload.unitId) || !workspacePermission(workspace, 'ai.generate', false)) return false;
+  const { findOwnedRenderJob } = require('./queries/video_projects');
+  const job = await findOwnedRenderJob(db, { id: payload.jobId, userId: user.id,
+    orgId: workspace.orgId, unitId: workspace.unitId });
+  if (job?.status !== 'completed') return false;
+  const { verifiedRenderOutputKey } = require('./video_editor_storage');
+  return verifiedRenderOutputKey({ orgId: workspace.orgId, userId: user.id, projectId: job.project_id, jobId: job.id },
+    job.output_path?.trim() || job.output_url) === key;
+}
+
 async function authorizeMediaKey(key, token, db = pool, context = null) {
   const unitId = unitIdFromKey(key);
   const payload = verifyPayload(token);
   if (!payload) return !unitId && /^uploads\/(?:wechat|avatars)\//.test(key);
   if (payload.k !== key || payload.w !== (unitId || 0)) return false;
+  if (key.startsWith('uploads/video-editor/renders/')) {
+    return payload.t === 'video-render' && authorizeVideoRender(key, payload, db, context);
+  }
   if (payload.t === 'service') return true;
   if (!Number.isSafeInteger(payload.p)) return false;
   const [rows] = await db.query(
@@ -188,4 +226,4 @@ async function authorizeMediaKey(key, token, db = pool, context = null) {
   return false;
 }
 
-module.exports = { currentMediaUser, unitIdFromKey, buildMediaUrl, buildShareOriginalUrl, publicPhotoMedia, authorizeMediaKey, verifyPayload };
+module.exports = { currentMediaUser, unitIdFromKey, buildMediaUrl, buildVideoRenderUrl, buildShareOriginalUrl, publicPhotoMedia, authorizeMediaKey, verifyPayload };

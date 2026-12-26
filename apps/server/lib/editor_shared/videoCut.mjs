@@ -1,7 +1,12 @@
+export function renderSourceAssetId(source) {
+  return source?.assetId || source?.asset_id || source?.serverId;
+}
+
 export function videoCutFingerprint({ aspectRatio, clips, audioClips, captions, sources }) {
-  const usedIds = new Set([...clips, ...audioClips].map(clip => clip.sourceId));
-  const usedSources = sources.filter(source => usedIds.has(source.id))
-    .map(({ id, assetId, productionPhotoId, name }) => ({ id, assetId, productionPhotoId, name }))
+  const usedIds = new Set([...clips, ...audioClips].filter(clip => clip?.sourceId != null).map(clip => String(clip.sourceId)));
+  const usedSources = sources.filter(source => source && usedIds.has(String(source.id)))
+    .map(source => ({ id: source.id, assetId: renderSourceAssetId(source) || source.assetId,
+      productionPhotoId: source.productionPhotoId, name: source.name }))
     .sort((a, b) => String(a.id).localeCompare(String(b.id)));
   const json = JSON.stringify([aspectRatio, clips, audioClips, captions, usedSources], (_, value) =>
     value && typeof value === 'object' && !Array.isArray(value)

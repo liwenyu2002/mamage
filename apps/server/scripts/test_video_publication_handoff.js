@@ -20,7 +20,7 @@ function load(relative, replacements, logger = console) {
   const module = { exports: {} };
   compileFunction(readFileSync(filename, 'utf8'), ['require', 'module', 'process', 'console'], { filename })(
     name => Object.hasOwn(replacements, name) ? replacements[name] : localRequire(name),
-    module, { env: { ORGANIZATION_UNITS_ACTIVE: '1', VIDEO_RENDER_RECOVER_ON_BOOT: '0' } }, logger);
+    module, { env: { ORGANIZATION_UNITS_ACTIVE: '1', VIDEO_RENDER_RECOVER_ON_BOOT: '0', MEDIA_URL_SECRET: 'isolated-video-render-fixture' } }, logger);
   return module.exports;
 }
 
@@ -53,7 +53,28 @@ async function fixture(t) {
   const permission = load('lib/permissions.js', {
     '../db': db, './request_user': requestUser, './workspace_access': workspace, './face_access': {},
   }, { ...console, warn() {} });
-  const dependencies = { '../db': db, '../lib/permissions': permission, '../lib/workspace_access': workspace };
+  const storage = {
+    getUploadTempDir: () => '/unused-fixture',
+    assertObjectStorage() {},
+    async createJobWorkDir() { return '/unused-fixture'; },
+    async removeWorkDir() {},
+    async uploadRender(_file, context) { return { key: outputKey(context) }; },
+    verifiedRenderOutputKey: (context, candidate) => candidate === outputKey(context) ? candidate : null,
+    mediaProxyUrl: key => '/api/image/' + key + '?fixture=download',
+  };
+  const cos = {
+    keyFromUrlOrPath: value => value,
+    isSafeKey: key => key.startsWith('uploads/'),
+    isConfigured: () => true,
+    async headObject() { return { ContentType: 'video/mp4', ContentLength: 1 }; },
+  };
+  const mediaAccess = load('lib/media_access.js', {
+    '../db': db, './workspace_access': workspace, './cos_storage': cos, './video_editor_storage': storage,
+    './iam_account_guard': { allowMedia: async () => true },
+    './oidc_assignment_guard': { isOidcAssignmentPending: async () => false },
+  });
+  const dependencies = { '../db': db, '../lib/permissions': permission, '../lib/workspace_access': workspace,
+    '../lib/video_editor_storage': storage, '../lib/media_access': mediaAccess };
   const publicationRouter = load('routes/video_publications.js', dependencies);
 
   const errors = [];
@@ -69,6 +90,7 @@ async function fixture(t) {
       assert.equal(String(task.jobId), String(id));
       await connection.query('INSERT INTO fixture_render_queue VALUES (?, ?)', [id, JSON.stringify(task)]);
       if (!rejectEnqueue) return;
+      rejectEnqueue = false;
       const [[{ count }]] = await connection.query('SELECT COUNT(*) AS count FROM video_publications WHERE render_job_id=?', [id]);
       rejectedJob = { id: String(id), snapshotCount: Number(count) };
       throw new Error('injected handoff queue failure');
@@ -89,20 +111,13 @@ async function fixture(t) {
         return { silentGalleryAudioClips: 0 };
       },
     },
-    '../lib/video_editor_storage': {
-      getUploadTempDir: () => '/unused-fixture',
-      assertObjectStorage() {},
-      async createJobWorkDir() { return '/unused-fixture'; },
-      async removeWorkDir() {},
-      async uploadRender(_file, context) { return { key: outputKey(context) }; },
-      verifiedRenderOutputKey: (context, candidate) => candidate === outputKey(context) ? candidate : null,
-      mediaProxyUrl: key => '/api/image/' + key + '?fixture=download',
-    },
+
   }, { ...console, error: (...args) => errors.push(args.join(' ')) });
 
   const app = express();
   app.use(express.json({ limit: '9mb' }));
   app.use('/api/video-projects', route);
+  app.use('/api/image', load('routes/image_proxy.js', { '../lib/cos_storage': cos, '../lib/media_access': mediaAccess }));
   const server = app.listen(0, '127.0.0.1');
   const closed = once(server, 'close');
   t.after(async () => { server.close(); await closed; });
@@ -123,6 +138,10 @@ async function fixture(t) {
 
   return {
     pool, device, errors, rendered,
+    async download(url) {
+      const response = await fetch(base.replace('/api/video-projects', '') + url, { method: 'HEAD', signal: AbortSignal.timeout(12000) });
+      return response.status;
+    },
     rejectNextEnqueue() { rejectEnqueue = true; },
     getRejectedJob() { return rejectedJob; },
     async complete(id, { fail = false } = {}) {
@@ -148,7 +167,7 @@ function expectStatus(response, status) {
 }
 
 test('video handoff binds immutable publication revisions to the rendered project transaction', { timeout: 100000 }, async t => {
-  const { pool, device, errors, rendered, complete, rejectNextEnqueue, getRejectedJob } = await fixture(t);
+  const { pool, device, errors, rendered, complete, rejectNextEnqueue, getRejectedJob, download } = await fixture(t);
   const first = device(), second = device();
   const clip = { id: 'opening', kind: 'blank', inPoint: 0, outPoint: 2 };
   const project = { name: '发布夹具', aspectRatio: '9:16', clips: [clip], audioClips: [], captions: [], sources: [] };
@@ -191,7 +210,13 @@ test('video handoff binds immutable publication revisions to the rendered projec
   expectStatus(await put(first, 'xiaohongshu', 1, { body: '字'.repeat(90000), topics: '' }), 413);
   assert.equal(expectStatus(await first('/40'), 200).project.version, 9);
 
-  const paired = expectStatus(await first(submit, 'POST', submitCut), 202).job;
+  const request = { ...submitCut, clientRequestId: 'hand-off-9', burnCaptions: true };
+  expectStatus(await first(submit, 'POST', { ...request, clientRequestId: 'bad id' }), 400);
+  const concurrentRenders = await Promise.all([first(submit, 'POST', request), second(submit, 'POST', request)]);
+  const submittedOnce = concurrentRenders.map(response => expectStatus(response, 202));
+  const paired = submittedOnce[0].job;
+  assert.equal(submittedOnce[1].job.id, paired.id, 'two devices retrying the same request enqueue just one render');
+  assert.equal(submittedOnce.filter(item => item.replayed).length, 1);
   assert.equal(paired.options.publicationCount, 2);
   assert.equal(paired.options.projectVersion, 9);
   assert.equal(paired.status, 'queued');
@@ -200,6 +225,11 @@ test('video handoff binds immutable publication revisions to the rendered projec
 
   const after = expectStatus(await put(second, 'wechat', 2, draft('同一剪辑新增文案')), 200).item;
   assert.equal(after.revision, 3);
+  const retried = expectStatus(await second(submit, 'POST', request), 202);
+  assert.equal(retried.job.id, paired.id);
+  assert.equal(retried.replayed, true);
+  const changedDelivery = { ...request, burnCaptions: false };
+  assert.equal(expectStatus(await first(submit, 'POST', changedDelivery), 409).error, 'VIDEO_RENDER_REQUEST_CHANGED');
   assert.equal(expectStatus(await second('/40'), 200).project.version, 9);
   const later = expectStatus(await second(submit, 'POST', submitCut), 202).job;
   assert.equal(later.options.publicationCount, 2);
@@ -209,6 +239,7 @@ test('video handoff binds immutable publication revisions to the rendered projec
   assert.notEqual(changedCut, cut);
   assert.equal(expectStatus(await second('/40', 'PUT', { expectedVersion: 9, project: changed }), 200).project.version, 10);
   assert.equal(expectStatus(await first(submit, 'POST', submitCut), 409).error, 'VIDEO_PROJECT_CHANGED');
+  assert.equal(expectStatus(await first(submit, 'POST', request), 202).job.id, paired.id);
   expectStatus(await first(submit, 'POST', { publicationCutFingerprint: changedCut }), 400);
   for (const fingerprint of ['ABC', 'f'.repeat(17), null]) {
     assert.equal(expectStatus(await first(submit, 'POST', {
@@ -240,7 +271,8 @@ test('video handoff binds immutable publication revisions to the rendered projec
   const expectedJobs = [...unmatchedJobs].reverse().map(job => [job.id, 10, 0]).concat([[later.id, 9, 2], [paired.id, 9, 2]]);
   assert.deepEqual(listed.map(job => [job.id, job.projectVersion, job.options.publicationCount ?? 0]), expectedJobs);
   for (const job of listed) {
-    assert.equal(job.outputUrl, '/api/image/' + outputKey({ orgId: 2, userId: 7, projectId, jobId: job.id }) + '?fixture=download');
+    assert.equal(job.outputUrl.split('&ma=')[0], '/api/image/' + outputKey({ orgId: 2, userId: 7, projectId, jobId: job.id }) + '?fixture=download');
+    assert.equal(await download(job.outputUrl), 200);
     assert.equal(expectStatus(await second(snapshot(job.id)), 200).items.length, job.options.publicationCount ?? 0);
   }
 
@@ -279,7 +311,79 @@ test('video handoff binds immutable publication revisions to the rendered projec
   assert.deepEqual(expectStatus(await first(current), 200).items.find(item => item.platform === 'wechat'), newest);
   assert.deepEqual(expectStatus(await first(snapshot(paired.id)), 200).items, [douyin, winner]);
 
+  const legacySource = { ...project, clips: [{ sourceId: 'opening', inPoint: 0, outPoint: 1 }],
+    sources: [{ id: 'opening', name: '原片', asset_id: '101' }] };
+  const canonicalSource = { ...legacySource, sources: [{ id: 'opening', name: '原片', assetId: '101' }] };
+  const swappedSource = { ...legacySource, sources: [{ id: 'opening', name: '原片', serverId: '102' }] };
+  const sourceCut = videoCutFingerprint(legacySource);
+  const swappedCut = videoCutFingerprint(swappedSource);
+  assert.equal(sourceCut, videoCutFingerprint(canonicalSource));
+  assert.notEqual(sourceCut, swappedCut);
+  const { buildRenderSpec } = require('../lib/video_render');
+  const assets = ['101', '102'].map(id => ({ id, storage_path: __filename, duration_seconds: 2 }));
+  const beforeSwap = await buildRenderSpec(legacySource, assets);
+  const afterSwap = await buildRenderSpec(swappedSource, assets);
+  assert.deepEqual([beforeSwap.clips[0].asset.id, afterSwap.clips[0].asset.id], ['101', '102']);
+  expectStatus(await first('/41', 'PUT', { expectedVersion: 9, project: legacySource }), 200);
+  expectStatus(await put(first, 'wechat', 0, { ...draft('原片甲'), reviewedCut: { version: 10, fingerprint: sourceCut } }, '/41/publications'), 200);
+  const matchedLegacySource = expectStatus(await first('/41/render', 'POST', {
+    expectedVersion: 10, publicationCutFingerprint: sourceCut,
+  }), 202).job;
+  assert.equal(matchedLegacySource.options.publicationCount, 1);
+  expectStatus(await first('/41', 'PUT', { expectedVersion: 10, project: swappedSource }), 200);
+  for (const fingerprint of [sourceCut, swappedCut]) {
+    const switched = expectStatus(await first('/41/render', 'POST', { expectedVersion: 11, publicationCutFingerprint: fingerprint }), 202).job;
+    assert.equal(switched.options.publicationCount ?? 0, 0);
+  }
+
+  const originalOutput = listed.find(job => job.id === paired.id).outputUrl;
+  await pool.query("UPDATE video_render_jobs SET output_path='unexpected.mp4' WHERE id=?", [paired.id]);
+  expectStatus(await first(snapshot(paired.id)), 404);
+  assert.equal(expectStatus(await first('/renders/' + paired.id), 200).job.outputUrl, null);
+  assert.ok(!expectStatus(await first(history), 200).renderHistory.jobs.some(job => job.id === paired.id));
+  assert.equal(await download(originalOutput), 403);
+  await pool.query('UPDATE video_render_jobs SET output_path=? WHERE id=?',
+    [outputKey({ orgId: 2, userId: 7, projectId, jobId: paired.id }), paired.id]);
+
+  const legacyOwner = device(11, 'legacy');
+  await pool.query("INSERT INTO users VALUES (11,3,NULL,1,'photographer')");
+  await pool.query('INSERT INTO video_projects (id,user_id,org_id,unit_id,name,project_json,version) VALUES (44,11,3,NULL,?,?,1)',
+    [project.name, JSON.stringify(project)]);
+  assert.equal(expectStatus(await legacyOwner('/'), 200).projects[0].id, '44');
+  expectStatus(await legacyOwner('/44', 'PUT', { project }), 200);
+  expectStatus(await put(legacyOwner, 'wechat', 0, { ...draft('旧机构稿'), reviewedCut: { version: 2, fingerprint: cut } }, '/44/publications'), 200);
+  const legacyJob = expectStatus(await legacyOwner('/44/render', 'POST', { expectedVersion: 2, publicationCutFingerprint: cut }), 202).job;
+  const pendingLegacyJob = expectStatus(await legacyOwner('/44/render', 'POST', {}), 202).job;
+  await complete(legacyJob.id);
+  const legacyUrl = expectStatus(await legacyOwner('/renders/' + legacyJob.id), 200).job.outputUrl;
+  assert.equal(await download(legacyUrl), 200);
+  await pool.query('INSERT INTO video_projects (id,user_id,org_id,unit_id,name,project_json,version) VALUES (45,11,3,NULL,?,?,1)',
+    [project.name, JSON.stringify(project)]);
+  const deletedProjectJob = expectStatus(await legacyOwner('/45/render', 'POST', {}), 202).job;
+  expectStatus(await legacyOwner('/45', 'DELETE'), 200);
+  await complete(deletedProjectJob.id);
+  const [[deletedJob]] = await pool.query('SELECT status FROM video_render_jobs WHERE id=?', [deletedProjectJob.id]);
+  assert.equal(deletedJob.status, 'failed');
+  await pool.query('UPDATE users SET organization_id=4 WHERE id=11');
+  assert.deepEqual(expectStatus(await legacyOwner('/'), 200).projects, []);
+  for (const endpoint of ['/44', '/44?includeRenderHistory=1', '/44/publications', '/renders/' + legacyJob.id, snapshot(legacyJob.id)]) {
+    expectStatus(await legacyOwner(endpoint), 404);
+  }
+  expectStatus(await legacyOwner('/44', 'PUT', { project }), 404);
+  expectStatus(await legacyOwner('/44', 'DELETE'), 404);
+  expectStatus(await legacyOwner('/44/render', 'POST', {}), 404);
+  expectStatus(await legacyOwner('/renders/' + pendingLegacyJob.id + '/cancel', 'POST'), 404);
+  assert.equal(await download(legacyUrl), 403);
+  const [[preserved]] = await pool.query('SELECT version FROM video_projects WHERE id=44');
+  assert.equal(preserved.version, 2);
+  const [[pendingAfterDeniedCancel]] = await pool.query('SELECT status FROM video_render_jobs WHERE id=?', [pendingLegacyJob.id]);
+  assert.equal(pendingAfterDeniedCancel.status, 'queued');
+  await complete(pendingLegacyJob.id);
+  const [[pendingAfterWorker]] = await pool.query('SELECT status FROM video_render_jobs WHERE id=?', [pendingLegacyJob.id]);
+  assert.equal(pendingAfterWorker.status, 'failed');
+
   await pool.query('UPDATE organization_unit_memberships SET removed_at=NOW() WHERE user_id=7 AND unit_id=8');
   expectStatus(await first(snapshot(paired.id)), 403);
   expectStatus(await second(history), 403);
+  assert.equal(await download(originalOutput), 403);
 });

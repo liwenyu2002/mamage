@@ -1,11 +1,14 @@
 const { VIDEO_MEDIA_SQL } = require('./photos');
 
-// 视频工程（video_projects）与渲染任务（video_render_jobs）的 dao 层。
-// 只放 SQL；所有者/单位范围片段（scope.sql）由调用方传入，权限判定留在路由。
-async function listProjects(db, { userId, scope, limit = 100 }) {
+const projectScope = 'user_id = ? AND org_id <=> ? AND unit_id <=> CAST(? AS UNSIGNED)';
+const renderScope = 'j.user_id = ? AND p.org_id <=> ? AND p.unit_id <=> CAST(? AS UNSIGNED)';
+const accessParams = ({ userId, orgId, unitId }) => [userId, orgId, unitId];
+
+async function listProjects(db, { limit = 100, ...access }) {
   const [rows] = await db.query(
-    `SELECT id, name, aspect_ratio, duration_seconds, version, created_at, updated_at FROM video_projects WHERE user_id = ?${scope.sql} ORDER BY updated_at DESC LIMIT ?`,
-    [userId, ...scope.params, limit]);
+    `SELECT CAST(id AS CHAR) AS id, name, aspect_ratio, duration_seconds, version, created_at, updated_at
+       FROM video_projects WHERE ${projectScope} ORDER BY updated_at DESC LIMIT ?`,
+    [...accessParams(access), limit]);
   return rows || [];
 }
 
@@ -21,32 +24,28 @@ async function findProjectById(db, id) {
   return rows && rows.length ? rows[0] : null;
 }
 
-async function findOwnedProject(db, { id, userId, scope, orgId, lock = false }) {
-  const checkOrganization = orgId !== undefined;
+async function findOwnedProject(db, { id, lock = false, ...access }) {
   const [rows] = await db.query(
-    `SELECT *${checkOrganization ? ', CAST(id AS CHAR) AS exact_id' : ''}
-       FROM video_projects WHERE id = ${checkOrganization ? 'CAST(? AS UNSIGNED)' : '?'}
-        AND user_id = ?${scope.sql}${checkOrganization ? ' AND org_id <=> ?' : ''} LIMIT 1${lock ? ' FOR UPDATE' : ''}`,
-    [id, userId, ...scope.params, ...(checkOrganization ? [orgId] : [])]);
-  if (checkOrganization && rows?.length) {
-    const { exact_id: exactId, ...row } = rows[0];
-    return { ...row, id: exactId };
-  }
-  return rows && rows.length ? rows[0] : null;
+    `SELECT *, CAST(id AS CHAR) AS exact_id FROM video_projects
+      WHERE id = CAST(? AS UNSIGNED) AND ${projectScope} LIMIT 1${lock ? ' FOR UPDATE' : ''}`,
+    [id, ...accessParams(access)]);
+  if (!rows.length) return null;
+  const { exact_id: exactId, ...row } = rows[0];
+  return { ...row, id: exactId };
 }
 
-async function updateProject(db, { id, userId, scope, name, aspectRatio, project, durationSeconds, expectedVersion }) {
+async function updateProject(db, { id, name, aspectRatio, project, durationSeconds, expectedVersion, ...access }) {
   const [result] = await db.query(
     `UPDATE video_projects SET name = ?, aspect_ratio = ?, project_json = ?, duration_seconds = ?, version = version + 1
-      WHERE id = ? AND user_id = ?${scope.sql}${expectedVersion === undefined ? '' : ' AND version = ?'}`,
-    [name, aspectRatio, JSON.stringify(project), durationSeconds, id, userId, ...scope.params,
+      WHERE id = CAST(? AS UNSIGNED) AND ${projectScope}${expectedVersion === undefined ? '' : ' AND version = ?'}`,
+    [name, aspectRatio, JSON.stringify(project), durationSeconds, id, ...accessParams(access),
       ...(expectedVersion === undefined ? [] : [expectedVersion])]);
   return Number(result && result.affectedRows) || 0;
 }
 
-async function deleteProject(db, { id, userId, scope }) {
-  const [result] = await db.query(`DELETE FROM video_projects WHERE id = ? AND user_id = ?${scope.sql}`,
-    [id, userId, ...scope.params]);
+async function deleteProject(db, { id, ...access }) {
+  const [result] = await db.query(`DELETE FROM video_projects WHERE id = CAST(? AS UNSIGNED) AND ${projectScope}`,
+    [id, ...accessParams(access)]);
   return Number(result && result.affectedRows) || 0;
 }
 
@@ -62,6 +61,18 @@ async function setRenderPublicationCount(db, jobId, count) {
     [count, jobId]);
 }
 
+// A request belongs to one project. Keep its receipt with the job, even
+// when that job fails or is canceled. Older jobs may have non-JSON options.
+async function findSubmittedRender(db, projectId, userId, requestId) {
+  const [rows] = await db.query(
+    `SELECT * FROM video_render_jobs
+      WHERE project_id = ? AND user_id = ?
+        AND BINARY CASE WHEN JSON_VALID(render_options)
+          THEN JSON_UNQUOTE(JSON_EXTRACT(render_options, '$.submission.clientRequestId')) END = BINARY ?
+      LIMIT 1`, [projectId, userId, requestId]);
+  return rows[0] ?? null;
+}
+
 async function findRenderJob(db, id) {
   const [rows] = await db.query('SELECT * FROM video_render_jobs WHERE id = ? LIMIT 1', [id]);
   return rows && rows.length ? rows[0] : null;
@@ -69,11 +80,15 @@ async function findRenderJob(db, id) {
 
 const RENDER_PROJECT_JOIN = 'JOIN video_projects p ON p.id = j.project_id AND p.user_id = j.user_id';
 
-async function findOwnedRenderJob(db, { id, userId, scope }) {
+async function findOwnedRenderJob(db, { id, ...access }) {
   const [rows] = await db.query(
-    `SELECT j.* FROM video_render_jobs j ${RENDER_PROJECT_JOIN} WHERE j.id = ? AND j.user_id = ?${scope.sql} LIMIT 1`,
-    [id, userId, ...scope.params]);
-  return rows[0] || null;
+    `SELECT j.*, CAST(j.id AS CHAR) AS exact_id, CAST(j.project_id AS CHAR) AS exact_project_id
+       FROM video_render_jobs j ${RENDER_PROJECT_JOIN}
+      WHERE j.id = CAST(? AS UNSIGNED) AND ${renderScope} LIMIT 1`,
+    [id, ...accessParams(access)]);
+  if (!rows.length) return null;
+  const { exact_id: exactId, exact_project_id: projectId, ...row } = rows[0];
+  return { ...row, id: exactId, project_id: projectId };
 }
 
 async function listCompletedProjectRenders(db, { projectId, userId, orgId, unitId, beforeId, limit }) {
@@ -82,7 +97,7 @@ async function listCompletedProjectRenders(db, { projectId, userId, orgId, unitI
             j.status, j.progress, j.stage, j.output_path, j.output_url, j.error_text,
             j.render_options, j.created_at, j.started_at, j.finished_at
        FROM video_render_jobs j ${RENDER_PROJECT_JOIN}
-      WHERE j.project_id = CAST(? AS UNSIGNED) AND j.user_id = ? AND p.org_id <=> ? AND p.unit_id <=> ?
+      WHERE j.project_id = CAST(? AS UNSIGNED) AND ${renderScope}
         AND j.status = 'completed'
         AND (NULLIF(TRIM(j.output_path), '') IS NOT NULL OR NULLIF(TRIM(j.output_url), '') IS NOT NULL)
         ${beforeId ? 'AND j.id < CAST(? AS UNSIGNED)' : ''}
@@ -91,11 +106,11 @@ async function listCompletedProjectRenders(db, { projectId, userId, orgId, unitI
   return rows;
 }
 
-async function cancelRenderJob(db, { id, userId, scope }) {
+async function cancelRenderJob(db, { id, ...access }) {
   const [result] = await db.query(
     `UPDATE video_render_jobs j ${RENDER_PROJECT_JOIN} SET j.status = 'canceled', j.stage = '已取消', j.finished_at = NOW()
-      WHERE j.id = ? AND j.user_id = ?${scope.sql} AND j.status IN ('queued','running')`,
-    [id, userId, ...scope.params]);
+      WHERE j.id = CAST(? AS UNSIGNED) AND ${renderScope} AND j.status IN ('queued','running')`,
+    [id, ...accessParams(access)]);
   return Number(result.affectedRows);
 }
 
@@ -136,7 +151,7 @@ async function listQueuedRenderJobs(db, { afterId, lastId, cluster, limit }) {
 
 module.exports = {
   listProjects, insertProject, findProjectById, findOwnedProject, updateProject, deleteProject,
-  insertRenderJob, setRenderPublicationCount, findRenderJob, findOwnedRenderJob, listCompletedProjectRenders, cancelRenderJob,
+  insertRenderJob, setRenderPublicationCount, findSubmittedRender, findRenderJob, findOwnedRenderJob, listCompletedProjectRenders, cancelRenderJob,
   requeueInterruptedRenders, lastRenderJobId, listQueuedRenderJobs,
 };
 
@@ -253,10 +268,10 @@ async function findProductionVideoSources(db, { photoIds, orgId }) {
   return rows || [];
 }
 
-async function findAssetsByIdsScoped(db, { userId, ids, scope }) {
+async function findAssetsByIdsScoped(db, { ids, ...access }) {
   const [rows] = await db.query(
-    `SELECT * FROM video_editor_assets WHERE user_id = ? AND id IN (${ids.map(() => '?').join(',')})${scope.sql}`,
-    [userId, ...ids, ...scope.params]);
+    `SELECT * FROM video_editor_assets WHERE ${projectScope} AND id IN (${ids.map(() => 'CAST(? AS UNSIGNED)').join(',')})`,
+    [...accessParams(access), ...ids]);
   return rows || [];
 }
 

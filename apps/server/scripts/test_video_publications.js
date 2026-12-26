@@ -27,6 +27,10 @@ function publicationFixture(pool, { permissions, workspace } = {}) {
       put: (route, ...chain) => handlers.set('PUT ' + route, chain),
     }) },
     '../db': { pool }, '../lib/permissions': permissions, '../lib/workspace_access': workspace,
+    '../lib/video_editor_storage': { verifiedRenderOutputKey({ orgId, userId, projectId, jobId }, candidate) {
+      const expected = `uploads/video-editor/renders/${orgId}/${userId}/${projectId}/${jobId}.mp4`;
+      return candidate === expected ? expected : null;
+    } },
   });
   return async (route, { params = {}, body, unit = '8', user = { id: 7, organization_id: 2 } } = {}) => {
     const [authorize, handle] = handlers.get(route);
@@ -193,7 +197,7 @@ test('isolated MySQL enforces current ownership, concurrent revisions, and immut
       INSERT INTO video_projects VALUES (9007199254740992,7,2,8,9), (9007199254740993,7,2,8,9), (41,7,2,4294967295,9),
         (42,7,3,8,9), (43,11,4,NULL,9), (44,11,4,8,9), (45,10,2,8,9);
       INSERT INTO video_render_jobs VALUES (9007199254741001,9007199254740993,7,'queued',NULL,NULL),
-        (51,9007199254740993,7,'completed','old/without/snapshot',NULL),
+        (51,9007199254740993,7,'completed','uploads/video-editor/renders/2/7/9007199254740993/51.mp4',NULL),
         (52,9007199254740993,9,'completed','old/other/owner',NULL),
         (53,9007199254740993,7,'failed',NULL,NULL),
         (54,9007199254740993,7,'completed',NULL,NULL),
@@ -252,6 +256,9 @@ test('isolated MySQL enforces current ownership, concurrent revisions, and immut
     assert.equal(updated.body.item.revision, 2);
     assert.equal((await put('wechat', 1, draft('新版'))).body.item.revision, 2);
     await pool.query("UPDATE video_render_jobs SET status='completed', output_path='new/export.mp4' WHERE id=CAST(? AS UNSIGNED)", [jobId]);
+    assert.equal((await render()).status, 404);
+    await pool.query('UPDATE video_render_jobs SET output_path=? WHERE id=CAST(? AS UNSIGNED)',
+      [`uploads/video-editor/renders/2/7/${id}/${jobId}.mp4`, jobId]);
     assert.deepEqual((await render()).body, { items: [saved] });
     assert.equal((await put('douyin', 1, draft('已核对抖音文案'))).status, 200);
     assert.equal((await put('xiaohongshu', 1, draft('已核对小红书文案'))).status, 200);

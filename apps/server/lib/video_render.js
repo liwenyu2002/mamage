@@ -1,4 +1,5 @@
 const { clamp, trackClips, buildOffsets, clipDuration, normalizeTransition, clipFraming, videoCanvas, videoGain, isCaptionAtTail, tailCaptionRange, transcriptCaptions, videoCaptionSegments, renderLimitMessage } = require('./editor_shared/videoTimeline.mjs');
+const { renderSourceAssetId } = require('./editor_shared/videoCut.mjs');
 const { layoutHardCaptions } = require('./video_caption_layout');
 const fs = require('fs');
 const path = require('path');
@@ -69,7 +70,7 @@ async function buildRenderSpec(project, assetRows, options = {}) {
   const assets = new Map(assetRows.map((row) => [String(row.id), row]));
   const sourceAliases = new Map();
   (Array.isArray(project.sources) ? project.sources : []).forEach((source) => {
-    const assetId = source.assetId || source.asset_id || source.serverId || source.id;
+    const assetId = renderSourceAssetId(source) || source.id;
     if (assetId !== undefined && assetId !== null) sourceAliases.set(String(source.id), String(assetId));
   });
   const rawClips = normalizeProjectClips(project);

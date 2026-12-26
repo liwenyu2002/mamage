@@ -13,14 +13,17 @@ async function listProjectPublications(db, { projectId, ...access }) {
 
 async function listRenderPublications(db, { jobId, ...access }) {
   const [rows] = await db.query(
-    `SELECT ${publicationFields} FROM video_render_jobs j
+    `SELECT ${publicationFields}, CAST(j.project_id AS CHAR) AS project_id, j.output_path, j.output_url
+       FROM video_render_jobs j
        JOIN video_projects p ON p.id = j.project_id AND p.user_id = j.user_id
        LEFT JOIN video_publications d ON d.project_id = p.id AND d.render_job_id = j.id
       WHERE j.id = CAST(? AS UNSIGNED) AND ${scope} AND j.status = 'completed'
         AND (NULLIF(TRIM(j.output_path), '') IS NOT NULL OR NULLIF(TRIM(j.output_url), '') IS NOT NULL)
       ORDER BY d.platform`,
     [jobId, ...owner(access)]);
-  return rows.length ? rows.filter(row => row.platform !== null) : null;
+  if (!rows.length) return null;
+  const { project_id, output_path, output_url } = rows[0];
+  return { render: { project_id, output_path, output_url }, publications: rows.filter(row => row.platform !== null) };
 }
 
 async function lockOwnedProject(db, { projectId, ...access }) {
