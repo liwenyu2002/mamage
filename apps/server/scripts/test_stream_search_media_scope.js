@@ -21,11 +21,13 @@ test('stream frames and media links honor the live recipient workspace', async t
   sqlite.function('NOW', () => '2026-01-02');
   sqlite.function('GREATEST', (a, b) => Math.max(a, b));
   sqlite.function('SUBSTRING_INDEX', (value, delimiter, count) => value.split(delimiter).slice(0, count).join(delimiter));
+  sqlite.function('CHAR_LENGTH', value => value?.length ?? null);
+  sqlite.function('LOCATE', (needle, value) => value?.indexOf(needle) + 1 || 0);
   sqlite.function('regexp', (pattern, value) => Number(new RegExp(pattern).test(value)));
   sqlite.exec(`
     CREATE TABLE users (id INTEGER, role TEXT, organization_id INTEGER, active_unit_id INTEGER,
-      view_organization_photos INTEGER, name TEXT, nickname TEXT);
-    INSERT INTO users VALUES (7,'viewer',1,24,1,'viewer',NULL);
+      view_organization_photos INTEGER, name TEXT, nickname TEXT, student_no TEXT);
+    INSERT INTO users VALUES (7,'viewer',1,24,1,'viewer',NULL,NULL);
     CREATE TABLE role_permissions (role TEXT, permission TEXT);
     INSERT INTO role_permissions VALUES ('viewer','photos.view');
     CREATE TABLE iam_user_state (user_id INTEGER, disabled INTEGER, session_version INTEGER, media_revoked_before INTEGER);
@@ -36,17 +38,25 @@ test('stream frames and media links honor the live recipient workspace', async t
     INSERT INTO organization_unit_memberships VALUES (7,23,'viewer',NULL),(7,24,'viewer',NULL);
     CREATE TABLE organization_admin_grants (organization_id INTEGER, user_id INTEGER);
     CREATE TABLE face_search_grants (organization_id INTEGER, user_id INTEGER, college_wide INTEGER, can_manage INTEGER);
+    INSERT INTO face_search_grants VALUES (1,7,1,0);
+    CREATE TABLE face_persons (id INTEGER, person_no TEXT, name TEXT, organization_id INTEGER, updated_at TEXT);
+    INSERT INTO face_persons VALUES (91,'P91','林岚',1,'2026-01-01'),(92,'P92','周晓',1,'2026-01-01');
+    CREATE TABLE photo_faces (photo_id INTEGER, person_id INTEGER, organization_id INTEGER, status TEXT);
+    INSERT INTO photo_faces VALUES
+      (1,91,1,'confirmed'),(1,91,1,'confirmed'),(2,91,1,'confirmed'),(3,91,1,'rejected'),
+      (17,91,1,'confirmed'),(17,92,1,'confirmed'),(18,91,2,'confirmed');
     CREATE TABLE projects (id INTEGER, organization_id INTEGER, unit_id INTEGER,
-      restricted_to_user_id INTEGER, admin_id INTEGER, name TEXT);
-    INSERT INTO projects VALUES (1,1,29,NULL,8,'shared'),(2,1,29,8,8,'restricted');
+      restricted_to_user_id INTEGER, admin_id INTEGER, name TEXT, description TEXT, tags TEXT);
+    INSERT INTO projects VALUES (1,1,29,NULL,8,'shared',NULL,NULL),(2,1,29,8,8,'restricted',NULL,NULL);
     CREATE TABLE project_timeline_sections (id INTEGER, project_id INTEGER, section_time TEXT, name TEXT);
     CREATE TABLE ai_image_embeddings (id INTEGER, photo_id INTEGER, embedding TEXT, model_name TEXT);
     CREATE TABLE photos (
       id INTEGER, uuid TEXT, organization_id INTEGER, project_id INTEGER, unit_id INTEGER, photographer_id INTEGER,
-      url TEXT, thumb_url TEXT, playback_url TEXT, public_download_url TEXT, type TEXT, description TEXT, tags TEXT,
+      url TEXT, thumb_url TEXT, playback_url TEXT, public_download_url TEXT, type TEXT, description TEXT, detailed_description TEXT, tags TEXT,
       capture_time TEXT, created_at TEXT, updated_at TEXT, timeline_section_id INTEGER, ai_started_at TEXT,
       ai_finished_at TEXT, title TEXT, original_filename TEXT, description_source TEXT, tags_source TEXT, adjustments TEXT,
-      ocr_text TEXT, ai_status TEXT, ai_error TEXT, ai_score REAL, ai_quality TEXT
+      ocr_text TEXT, ai_status TEXT, ai_error TEXT, ai_score REAL, ai_quality TEXT,
+      copy_origin_id INTEGER, source_attribution TEXT
     );
     CREATE TABLE internal_shares (
       id INTEGER, organization_id INTEGER, revoked_at TEXT, expires_at TEXT, folder_share_id INTEGER,
@@ -66,6 +76,7 @@ test('stream frames and media links honor the live recipient workspace', async t
   for (let id = 1; id <= 16; id++) addPhoto.run(id, 1, 1, `/uploads/units/29/${id}.jpg`);
   addPhoto.run(17, 1, 2, '/uploads/units/29/17.jpg');
   addPhoto.run(18, null, 1, '/uploads/units/29/18.jpg');
+  sqlite.exec("UPDATE photos SET description='青舟社活动' WHERE id IN (1,17,18)");
 
   const queries = [];
   const db = {
@@ -141,6 +152,23 @@ test('stream frames and media links honor the live recipient workspace', async t
     assert.equal(await mediaAccess(raw), true);
   }
 
+  const namedQuery = 'mediaType=image&q=' + encodeURIComponent('林岚 青舟社');
+  queries.length = 0;
+  const named = await stream(namedQuery);
+  const person = { id: '91', name: '林岚', photoCount: 2 };
+  assert.deepEqual(resultIds(named), [[1]]);
+  assert.equal(named.at(-1).data.total, 1);
+  for (const frame of named.filter(frame => frame.search || frame.data?.search)) {
+    assert.deepEqual((frame.search || frame.data.search).matchedPeople, [person]);
+  }
+  assert.equal(queries.filter(({ sql }) => sql.includes('FROM face_persons fp\n')).length, 1);
+  const otherUnit = await (await get('/photos/search?' + namedQuery, 24)).json();
+  assert.equal(otherUnit.total, 0);
+  assert.deepEqual(otherUnit.search.matchedPeople, []);
+  const privateOnly = await (await get('/photos/search?mediaType=image&q=' + encodeURIComponent('周晓 青舟社'))).json();
+  assert.equal(privateOnly.total, 0);
+  assert.deepEqual(privateOnly.search.matchedPeople, []);
+
   queries.length = 0;
   onBatch = () => sqlite.exec("UPDATE internal_shares SET revoked_at='2026-01-02' WHERE id=1");
   const withdrawn = await stream('');
@@ -150,6 +178,9 @@ test('stream frames and media links honor the live recipient workspace', async t
   assert.equal(queries.filter(({ sql }) => sql.includes(' AS relevanceScore')).length, 1);
   assert.equal((await get('/projects/1/previews')).status, 404);
   assert.equal(await mediaAccess(searchPhoto), false);
+  const noLongerShared = await (await get('/photos/search?' + namedQuery)).json();
+  assert.equal(noLongerShared.total, 0);
+  assert.deepEqual(noLongerShared.search.matchedPeople, []);
   assert.equal(await mediaAccess(recovery.list[1].url), false);
   assert.equal(await mediaAccess(recovery.list[0].url), true, 'the independent collection grant still applies to recovery');
   sqlite.exec('UPDATE internal_shares SET revoked_at=NULL WHERE id=1');

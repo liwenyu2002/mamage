@@ -168,7 +168,7 @@ function fieldGroupMatch(terms, sqlExpression) {
   return clauses.length ? { sql: `(${clauses.join(' OR ')})`, params } : null;
 }
 
-async function findPeople(orgId, query) {
+async function findPeople(orgId, query, photoScope) {
   if (!query) return [];
   const where = [orgId === null ? 'fp.organization_id IS NULL' : 'fp.organization_id = ?', "COALESCE(fp.name, '') <> ''"];
   const params = orgId === null ? [] : [orgId];
@@ -176,14 +176,20 @@ async function findPeople(orgId, query) {
   params.push(query.toLowerCase());
   try {
     const [rows] = await pool.query(
-      `SELECT fp.id, fp.person_no AS personNo, fp.name,
-              (SELECT COUNT(*) FROM photo_faces pfc WHERE pfc.person_id = fp.id AND ${usableFaceSql('pfc')}) AS photoCount
-       FROM face_persons fp
-       WHERE ${where.join(' AND ')}
-       HAVING photoCount > 0
-       ORDER BY photoCount DESC, fp.updated_at DESC
+      `SELECT id, personNo, name, photoCount FROM (
+         SELECT fp.id, fp.person_no AS personNo, fp.name, fp.updated_at,
+           (SELECT COUNT(DISTINCT pfc.photo_id) FROM photo_faces pfc
+            JOIN photos p ON p.id = pfc.photo_id
+            LEFT JOIN projects pr ON pr.id = p.project_id
+            WHERE pfc.person_id = fp.id AND pfc.organization_id <=> fp.organization_id
+              AND ${usableFaceSql('pfc')} AND ${photoScope.where.join(' AND ')}) AS photoCount
+         FROM face_persons fp
+         WHERE ${where.join(' AND ')}
+       ) named
+       WHERE photoCount > 0
+       ORDER BY photoCount DESC, updated_at DESC
        LIMIT 80`,
-      params
+      [...photoScope.whereParams, ...params]
     );
     return (rows || []).map((row) => ({
       id: Number(row.id),
@@ -297,8 +303,16 @@ async function searchPhotos(options = {}) {
   const projectId = Number(options.projectId) > 0 ? Number(options.projectId) : null;
   const orgId = options.orgId === null ? null : Number(options.orgId);
   const unitId = Number(options.unitId) > 0 ? Number(options.unitId) : null;
+  const { where, whereParams } = searchVisibility(options, { orgId, unitId, projectId });
+  if (options.collegeWindow) {
+    const { scope, workspace, excluded, contentFilter } = options.collegeWindow;
+    const eligibility = require('./queries/college_window').candidateWhere(scope, workspace, excluded, contentFilter);
+    where.push(eligibility.sql);
+    whereParams.push(...eligibility.params);
+  }
+
   const faceSearchAllowed = !options.ownPhotosOnly && options.faceSearchAllowed !== false;
-  const peopleRows = faceSearchAllowed && !filenameQuery ? await findPeople(orgId, query) : [];
+  const peopleRows = faceSearchAllowed && !filenameQuery ? await findPeople(orgId, query, { where, whereParams }) : [];
   checkActive();
   const localIntent = filenameQuery || !query || canResolvePhotoSearchLocally(query, peopleRows);
   await notify({ type: 'status', phase: localIntent ? 'searching' : 'understanding' });
@@ -345,14 +359,6 @@ async function searchPhotos(options = {}) {
     && !plan.unknownPeople.length ? compileVisualConditions({ ...plan, mustTerms: showingRelated ? [] : mustTerms }, matchedPeople,
       { semantic: process.env.SEARCH_VISUAL_SEMANTIC_ENABLED === '1', anonymous: process.env.PHOTO_PERSON_OBSERVATIONS_ENABLED === '1' }) : null;
   let visual = null;
-
-  const { where, whereParams } = searchVisibility(options, { orgId, unitId, projectId });
-  if (options.collegeWindow) {
-    const { scope, workspace, excluded, contentFilter } = options.collegeWindow;
-    const eligibility = require('./queries/college_window').candidateWhere(scope, workspace, excluded, contentFilter);
-    where.push(eligibility.sql);
-    whereParams.push(...eligibility.params);
-  }
 
   const mediaCondition = mediaFilter || mediaTypeWhere(plan.mediaType);
   if (mediaCondition) where.push(conflictingMedia ? '1 = 0' : mediaCondition);

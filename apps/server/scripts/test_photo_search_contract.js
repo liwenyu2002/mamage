@@ -298,7 +298,7 @@ test('folder scope applies to counts, streamed batches and visual candidates wit
     assert.ok(query.sql.includes('p.project_id IN (?)'));
     assert.ok(query.params.some(value => Array.isArray(value) && JSON.stringify(value) === '[83,84]'));
     assert.ok(query.sql.includes('COALESCE(pr.unit_id, p.unit_id) = ?'));
-    assert.ok(query.sql.includes('pf_person.person_id IN (?)'));
+    if (!query.sql.includes('FROM face_persons fp')) assert.ok(query.sql.includes('pf_person.person_id IN (?)'));
   }
   reset({ people: ['甲老师'] });
   const empty = await searchPhotos({ ...options, q: '甲老师', projectIds: [] });
@@ -345,14 +345,17 @@ test('registry lookup counts only name-matched people without materializing all 
   await searchPhotos({ ...options, q: '红衣服的甲老师' });
   const registry = queries.find(query => query.sql.includes('FROM face_persons fp\n'));
   assert.ok(registry, 'the real search path must resolve its person registry');
-  assert.ok(registry.sql.includes('HAVING photoCount > 0'), 'inactive profiles still need exclusion');
-  assert.ok(!registry.sql.includes('FROM photo_faces active'), 'an EXISTS semijoin can scan the full face table before name filtering');
+  assert.ok(registry.sql.includes('WHERE photoCount > 0'), 'inactive and inaccessible profiles must be excluded');
+  assert.ok(registry.sql.includes('COUNT(DISTINCT pfc.photo_id)'));
   assert.ok(registry.sql.includes('pfc.person_id = fp.id'));
+  assert.ok(registry.sql.includes('pfc.organization_id <=> fp.organization_id'));
+  assert.match(registry.sql, /COALESCE\(pr.unit_id, p.unit_id\) = \?/);
+  assert.match(registry.sql, /pr.restricted_to_user_id = \?/);
   assert.ok(registry.sql.includes("pfc.status NOT IN ('rejected', 'deleted', 'legacy_blocked')"));
   assert.ok(registry.sql.includes('fp.organization_id = ?'));
   assert.ok(registry.sql.includes('LOCATE(LOWER(TRIM(fp.name)), ?) > 0'));
-  assert.ok(registry.sql.includes('ORDER BY photoCount DESC, fp.updated_at DESC'));
-  assert.deepEqual(registry.params, [2, '红衣服的甲老师']);
+  assert.ok(registry.sql.includes('ORDER BY photoCount DESC, updated_at DESC'));
+  assert.deepEqual(registry.params, [2, 7, 47, 2, '红衣服的甲老师']);
 });
 
 test('query-bound registry names override model hallucinations and recover long sentences', () => {
