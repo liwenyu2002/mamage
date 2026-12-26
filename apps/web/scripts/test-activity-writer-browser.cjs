@@ -62,6 +62,8 @@ async function verify(browser, app, width) {
   page.setDefaultTimeout(5000);
   const errors = [], calls = [], reviews = [];
   let removed = false, matched = false, changed = false, pending;
+  const mainAlbum = { projectId: 71, title: '会务相册', sectionId: 8, sectionName: '开幕' };
+  const secondAlbum = { projectId: 72, title: '融媒体相册', sectionId: null, sectionName: null };
   page.on('pageerror', error => errors.push(error.message));
   await page.route('**/*', route => {
     const req = route.request(), url = new URL(req.url()), p = url.pathname;
@@ -85,7 +87,16 @@ async function verify(browser, app, width) {
       const key = p.slice('/api/activity-assets'.length) + url.search;
       calls.push(key);
       if (removed) return route.fulfill({ status: 404, json: { message: '已移除' } });
-      if (key === '/events?photoIds=34,35' && !matched) return route.fulfill({ json: { events: [] } });
+      if (key === '/events?photoIds=34,35') return route.fulfill({ json: matched ? {
+        events: [
+          { id: 24, name: '跨册论坛', linkedCount: 2, albums: [mainAlbum, secondAlbum], matchedPhotoIds: [34, 35] },
+          { id: 25, name: '部分活动', linkedCount: 1, albums: [mainAlbum, secondAlbum], matchedPhotoIds: [35] },
+        ],
+        photos: [
+          { photoId: 34, projectId: 71, originalFilename: '开场.JPG' },
+          { photoId: 35, projectId: 72, originalFilename: null },
+        ],
+      } : { events: [], photos: [] } });
       if (p.endsWith('/events')) return route.fulfill({ json: { events: [{ id: 24, name: '论坛', linkedCount: 2, albums: [] }] } });
       if (p.endsWith(materialPath)) {
         const assetId = url.searchParams.get('assetId');
@@ -204,8 +215,22 @@ async function verify(browser, app, width) {
   await page.goto(origin + '/photos');
   await field.fill('字'.repeat(19999));
   await open.click();
-  await button(dialog, '预览资料').click();
+  const full = dialog.getByRole('article', { name: '跨册论坛', exact: true });
+  const partial = dialog.getByRole('article', { name: '部分活动', exact: true });
+  await full.getByText('覆盖所选 2 / 2 张照片', { exact: true }).waitFor();
+  assert.equal(await partial.getByText('覆盖所选 1 / 2 张照片', { exact: true }).count(), 1);
+  assert.equal(await full.getByText('开场.JPG', { exact: true }).count(), 1);
+  assert.equal(await full.getByText('照片 #35', { exact: true }).count(), 1);
+  assert.equal(await full.getByText('会务相册 · 开幕', { exact: true }).count(), 1);
+  assert.equal(await partial.getByText('融媒体相册 · 整册', { exact: true }).count(), 1);
+  assert.equal(await partial.getByText('开场.JPG', { exact: true }).count(), 0);
+  assert.equal(await partial.getByText('会务相册 · 开幕', { exact: true }).count(), 0);
+  assert.equal(await dialog.getByText(/刊用需核对报道配图/).count(), 1);
+  await button(full, '预览资料').click();
   await dialog.getByText('两篇报道要点').waitFor();
+  assert.equal(await dialog.getByText(/刊用需核对报道配图/).count(), 1);
+  assert.equal(await dialog.getByText('覆盖所选 2 / 2 张照片', { exact: true }).count(), 1);
+  assert.equal(await range.getByRole('option', { name: '活动全部要点' }).count(), 1);
   assert.equal(await range.inputValue(), '');
   await range.selectOption('123');
   await dialog.getByText(original, { exact: true }).waitFor();
@@ -216,7 +241,7 @@ async function verify(browser, app, width) {
   assert.equal(await field.inputValue(), '字'.repeat(19999));
   await field.fill('旧材料');
   await open.click();
-  await button(dialog, '预览资料').click();
+  await button(full, '预览资料').click();
   await range.selectOption('124');
   await dialog.getByText('未存原文，提供已确认摘要').waitFor();
   await append.click();

@@ -11,22 +11,45 @@ async function forPhotos(db, ctx, photoIds, { requireAll = false } = {}) {
     throw invalid('INVALID_PHOTO_IDS', '请选择 1 至 30 张照片');
   }
   const ids = [...new Set(parts.map(id))];
-  const w = ctx.workspace;
-  if (w.enabled && !w.collegeAdmin && !unitRoleAllows(w.role, 'read')) return { events: [] };
-  const photos = await dao.visiblePhotos(db, w, ids);
-  if (!photos.length || (requireAll && photos.length !== ids.length)) return { events: [] };
+  const workspace = ctx.workspace;
+  const empty = requireAll ? { events: [] } : { events: [], photos: [] };
+  if (workspace.enabled && !workspace.collegeAdmin && !unitRoleAllows(workspace.role, 'read')) return empty;
+
+  const visible = await dao.visiblePhotos(db, workspace, ids, { includeFilename: !requireAll });
+  if (!visible.length || (requireAll && visible.length !== ids.length)) return empty;
+  const byId = new Map(visible.map(photo => [Number(photo.photoId), photo]));
+  const photos = ids.flatMap(photoId => {
+    const photo = byId.get(photoId);
+    return photo ? [{ photoId, projectId: Number(photo.projectId),
+      sectionId: photo.sectionId == null ? null : Number(photo.sectionId), originalFilename: photo.originalFilename }] : [];
+  });
 
   // Keep the full set of bindings for list's all-albums permission check.
   const projectIds = [...new Set(photos.map(photo => photo.projectId))];
   const events = await activities.list(db, ctx, { projectIds });
-  function covered(event, photo) {
-    return event.albums.some(album => !album.needsReview && Number(photo.projectId) === album.projectId &&
-      (album.sectionId == null || photo.sectionId != null && Number(photo.sectionId) === Number(album.sectionId)));
+  const matches = events.flatMap(event => {
+    if (!event.linkedCount) return [];
+    const bindings = new Map(event.albums.filter(album => !album.needsReview).map(album => [album.projectId, album]));
+    const matchedPhotoIds = photos.filter(photo => {
+      const binding = bindings.get(photo.projectId);
+      return binding && (binding.sectionId == null || Number(binding.sectionId) === photo.sectionId);
+    }).map(photo => photo.photoId);
+    return matchedPhotoIds.length ? [{ event, matchedPhotoIds }] : [];
+  });
+  if (!matches.length) return empty;
+  if (requireAll) {
+    const complete = matches.filter(match => match.matchedPhotoIds.length === ids.length);
+    return complete.length === 1 ? { events: [complete[0].event] } : { events: [], ambiguous: true };
   }
-  const matching = events.filter(event => event.linkedCount > 0 && photos.some(photo => covered(event, photo)));
-  if (!requireAll || !matching.length) return { events: matching };
-  const complete = matching.filter(event => photos.every(photo => covered(event, photo)));
-  return complete.length === 1 ? { events: complete } : { events: [], ambiguous: true };
+
+  // Equal coverage retains the activity list's date and ID ordering.
+  matches.sort((a, b) => b.matchedPhotoIds.length - a.matchedPhotoIds.length);
+  const matchedIds = new Set(matches.flatMap(match => match.matchedPhotoIds));
+  return {
+    events: matches.map(({ event, matchedPhotoIds }) => ({ ...event, matchedPhotoIds })),
+    photos: photos.filter(photo => matchedIds.has(photo.photoId)).map(({ photoId, projectId, originalFilename }) =>
+      ({ photoId, projectId, originalFilename })),
+  };
 }
 
 // Keep the checked archive and its limitations identical in the writer and the fact checker.

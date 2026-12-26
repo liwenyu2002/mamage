@@ -14,7 +14,11 @@ export default function useArticlePhotoLookup({ active, projectId, articleId, de
   const [request, refresh] = React.useReducer(n => n + 1, 0);
   const requestedFor = React.useRef(null);
   const [result, setResult] = React.useState(null);
-  const lookup = () => { requestedFor.current = detail; refresh(); };
+  const lookup = () => {
+    requestedFor.current = detail;
+    setResult({ detail, label: '正在查找本册照片…' });
+    refresh();
+  };
   React.useEffect(() => {
     if (!active) {
       requestedFor.current = null;
@@ -79,5 +83,6 @@ export default function useArticlePhotoLookup({ active, projectId, articleId, de
   }, [result]);
 
   if (!active || result?.detail !== detail) return {};
-  return { images: result.images, label: result.label, lookup: result.retry && !result.retryAfterMs ? lookup : null };
+  return { images: result.images, label: result.label, recheck: lookup,
+    lookup: result.retry && !result.retryAfterMs ? lookup : null };
 }

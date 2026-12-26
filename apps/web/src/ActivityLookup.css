@@ -101,3 +101,15 @@
   align-items: center;
   gap: 4px;
 }
+
+.activity-lookup-photo-note {
+  margin: 6px 0;
+  color: var(--glass-control-muted);
+  font-size: 13px;
+}
+.activity-lookup-coverage { width: 100%; }
+.activity-lookup-coverage ul { list-style: none; margin: 4px 0 0; padding: 0; }
+.activity-lookup-coverage > ul { display: grid; gap: 8px; }
+.activity-lookup-coverage ul ul { display: grid; gap: 2px; }
+.activity-lookup-coverage ul ul li { display: flex; flex-wrap: wrap; gap: 0 8px; }
+.activity-lookup-photo-id { color: var(--glass-control-muted); font-size: 13px; }

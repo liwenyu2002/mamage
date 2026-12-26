@@ -128,7 +128,7 @@ function setup(page, { html, files }) {
         if (asset === 9) return route.fulfill({ json: { state: 'failed', error: 'MATCH_TIMEOUT', matches: [], retryAfterMs: 100 } });
         if (count === 2) return route.fulfill({ json: { pending: true, matches: [] } });
       }
-      assert.equal(url.searchParams.get('cached'), '1');
+      if (asset !== 1 || photoId !== 57) assert.equal(url.searchParams.get('cached'), '1');
       if (!allowed) return route.fulfill({ status: 403, json: { error: 'revoked' } });
       return route.fulfill({ json: { matches: [{ id: url.searchParams.get('assetId'),
         imageMatches: { [kept]: photoId, [missing]: 82 } }] } });
@@ -166,10 +166,14 @@ async function verify(page, fixture, width) {
   await reader.getByText('本册匹配 1 张', { exact: true }).waitFor();
   api.move();
   await locate.click();
-  await reader.getByText('本册照片已不可用，请刷新相册后再试。').waitFor();
+  await reader.getByText('配图已变化，请重新查找。').waitFor();
   assert.equal(await locate.count(), 0);
   assert.equal(new URL(page.url()).search, '');
   assert.equal(await reader.getByRole('link').count(), 1);
+
+  await reader.getByRole('button', { name: '重新查找' }).click();
+  await locate.waitFor();
+  await reader.getByText('本册匹配 1 张', { exact: true }).waitFor();
 
   // Search opens the article without initiating album-wide comparison. The
   // user's first click starts just one job, all other reads remain cache-only.

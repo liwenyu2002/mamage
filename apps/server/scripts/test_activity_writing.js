@@ -27,7 +27,7 @@ test('invalid selectors fail before querying or falling back to all reports', as
 
 test('photo matches require a live binding, full album access and linked material', async () => {
   const db = { async query(sql) {
-    if (sql.includes('FROM photos')) return [[{ projectId: 1, sectionId: 11 }]];
+    if (sql.includes('FROM photos')) return [[{ photoId: 34, projectId: 1, sectionId: 11 }]];
     if (sql.includes('AS eventId')) {
       const row = { id: 1, bindingCount: 1, sectionId: null };
       return [[
@@ -60,7 +60,7 @@ test('automatic selection requires one authorized event covering every selected 
     [36, { projectId: 2, sectionId: null }],
   ]);
   const db = { async query(sql, params) {
-    if (sql.includes('FROM photos')) return [params[0].map(photoId => photos.get(photoId)).filter(Boolean)];
+    if (sql.includes('FROM photos')) return [params[0].filter(photoId => photos.has(photoId)).map(photoId => ({ photoId, ...photos.get(photoId) }))];
     if (sql.includes('AS eventId')) return [bindings.filter(binding => params.at(-1).includes(binding.id))];
     if (sql.includes('COUNT(*) AS n')) return [params.at(-1).filter(id => id !== 4).map(event_id => ({ event_id, n: 1 }))];
     assert.fail(sql);
@@ -98,9 +98,58 @@ test('writing uses the full approved archive and preserves the original notes', 
   await assert.rejects(material(db, ctx, 1, { assetId: '9' }), { status: 404 });
 });
 
+test('manual photo lookup ranks coverage and names only authorized matches across albums', activityDbTest, () => sandbox(async (db, base) => {
+  await addPhotoFields(db);
+  await db.query(`ALTER TABLE photos ADD COLUMN photographer_id INT DEFAULT 7, ADD COLUMN original_filename VARCHAR(512);
+    INSERT INTO photos(id,project_id,timeline_section_id,photographer_id,original_filename) VALUES
+      (34,1,11,7,'开场.JPG'),(35,1,12,7,'圆桌.JPG'),(36,2,21,7,NULL),(37,2,21,8,'他人.JPG'),
+      (38,3,NULL,7,'跨组.JPG'),(39,4,NULL,8,'限阅.JPG'),(40,5,NULL,7,'跨组织.JPG');
+    UPDATE photos SET unit_id=30 WHERE id=38;
+    UPDATE photos SET organization_id=11 WHERE id=40;
+    INSERT INTO activity_events(id,scope_key,name,event_date,created_by) VALUES
+      (21,'10:20','跨册开幕','2026-03-01',7),(22,'10:20','圆桌','2026-03-02',7),
+      (23,'10:20','含受限册的活动','2026-03-03',7),(24,'10:30','跨组活动','2026-03-04',7),
+      (25,'10:20','旧关联','2026-03-05',7),(26,'10:20','无确认报道','2026-03-06',7);
+    INSERT INTO activity_albums(event_id,project_id,section_id,detached) VALUES
+      (21,1,11,0),(21,2,21,0),(22,1,12,0),(23,1,NULL,0),(23,4,NULL,0),(24,3,NULL,0),
+      (25,1,11,1),(26,1,NULL,0);
+    INSERT INTO activity_assets(event_id,state,channel,title,source_url,url_hash)
+      SELECT id,IF(id=26,'pending','linked'),'其他',name,'https://fixture.invalid/report','a' FROM activity_events;`);
+  async function lookup(ids, headers, status = 200) {
+    const response = await fetch(base + '/api/activity-assets/events?photoIds=' + ids, { headers });
+    assert.equal(response.status, status);
+    return status === 200 ? response.json() : null;
+  }
+  const { events, photos } = await lookup('36,35,34,34,38,39,40');
+  assert.deepEqual(events.map(event => [event.id, event.matchedPhotoIds]), [[21, [36, 34]], [22, [35]]]);
+  assert.deepEqual(photos, [
+    { photoId: 36, projectId: 2, originalFilename: null },
+    { photoId: 35, projectId: 1, originalFilename: '圆桌.JPG' },
+    { photoId: 34, projectId: 1, originalFilename: '开场.JPG' },
+  ]);
+  assert.ok(events.every(event => event.albums.every(album => album.projectId <= 2)));
+  const own = await lookup('34,36,37', { 'x-test-own': '1' });
+  assert.deepEqual(own.events.map(event => event.matchedPhotoIds), [[34, 36]]);
+  assert.deepEqual(own.photos.map(photo => photo.photoId), [34, 36]);
+  const otherUnit = await lookup('34,38', { 'x-test-unit': '30' });
+  assert.deepEqual(otherUnit.events.map(event => [event.id, event.matchedPhotoIds]), [[24, [38]]]);
+  assert.deepEqual(otherUnit.photos.map(photo => photo.photoId), [38]);
+  await lookup('34', { 'x-test-denied': '1' }, 403);
+
+  await db.query('DELETE FROM project_timeline_sections WHERE id=11');
+  const afterSectionDeleted = await lookup('34,35,36');
+  assert.deepEqual(afterSectionDeleted.events.map(event => [event.id, event.matchedPhotoIds]), [[22, [35]], [21, [36]]]);
+  assert.deepEqual(afterSectionDeleted.photos.map(photo => photo.photoId), [35, 36]);
+
+  await db.query('UPDATE projects SET restricted_to_user_id=8 WHERE id=2');
+  const afterRevocation = await lookup('34,35,36');
+  assert.deepEqual(afterRevocation.events.map(event => [event.id, event.matchedPhotoIds]), [[22, [35]]]);
+  assert.deepEqual(afterRevocation.photos.map(photo => photo.photoId), [35]);
+}));
+
 test('photo scope, confirmed sources and pinned revisions in isolated MySQL', activityDbTest, () => sandbox(async db => {
   await addPhotoFields(db);
-  await db.query(`ALTER TABLE photos ADD COLUMN photographer_id INT DEFAULT 7;
+  await db.query(`ALTER TABLE photos ADD COLUMN photographer_id INT DEFAULT 7, ADD COLUMN original_filename VARCHAR(512);
     INSERT INTO photos(id,project_id,timeline_section_id,photographer_id) VALUES
       (34,1,11,7),(35,1,12,8),(36,2,NULL,7),(37,1,11,7),(38,1,11,7),(39,1,11,7);
     UPDATE photos SET unit_id=30 WHERE id=37;

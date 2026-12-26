@@ -6,6 +6,7 @@ import useArticlePhotoLookup, { articlePhotoPath, imageMatches } from './useArti
 import { GlassPopoverPanel } from './components/liquid-glass/glass-popover';
 import { request } from './services/request';
 import { Button } from './ui';
+import GlassSelect from './ui/GlassSelect';
 import ArticleArchiveRetry, { archiveImageMessage } from './ArticleArchiveRetry';
 import WriteFromArticle from './WriteFromArticle';
 import { cycleDialogTab, useModalFocus } from './ui/dialogFocus';
@@ -118,7 +119,8 @@ function ArticleBlocks({ path, blocks, matchImage, onPreview, partialImages }) {
   });
 }
 
-function ArticleReader({ projectId, article, matchImage, locateMatchedPhotos = false, previewing, onClose, onWrite }) {
+function ArticleReader({ projectId, article, albums, onAlbumChange, matchImage, locateMatchedPhotos = false,
+  previewing, onClose, onWrite, onRefreshMatches }) {
   const titleId = React.useId();
   const dialog = React.useRef(null);
   const body = React.useRef(null);
@@ -162,6 +164,13 @@ function ArticleReader({ projectId, article, matchImage, locateMatchedPhotos = f
     projectId, articleId: article.id, detail,
   });
 
+  const refreshMatches = matchImage ? onRefreshMatches : located.recheck;
+  function recheck() {
+    setPreviewError(false);
+    setUnavailableMatches(new Set());
+    refreshMatches();
+  }
+
   function matchArticleImage(key) {
     if (unavailableMatches.has(key)) return null;
     if (matchImage) {
@@ -191,20 +200,21 @@ function ArticleReader({ projectId, article, matchImage, locateMatchedPhotos = f
       if (signal.aborted) return;
       const photoId = imageMatches(data, article.id)?.[match.key];
       const href = buildPhotoFocusUrl(projectId, photoId);
-      if (!readPhotoFocusIntent(href) || String(photoId) !== String(match.photoId)) throw Error();
+      if (!readPhotoFocusIntent(href) || String(photoId) !== String(match.photoId)) throw Error('MATCH_CHANGED');
       if (!match.local) {
         if (navigate(href)) onClose();
       } else {
         // The list can be refreshed or reordered while authorization is in flight.
         const current = currentMatch.current?.(match.key);
-        if (String(current?.photoId) !== String(photoId)) throw Error();
+        if (String(current?.photoId) !== String(photoId)) throw Error('MATCH_CHANGED');
         previewButton.current = button;
         current.preview();
       }
-    } catch {
+    } catch (error) {
       if (!signal.aborted) {
         setUnavailableMatches(previous => new Set(previous).add(match.key));
-        setPreviewError(true);
+        const denied = [401, 403, 404].includes(error.status) || error.code === 'AUTH_SESSION_CHANGED';
+        setPreviewError(denied ? 'denied' : error.message === 'MATCH_CHANGED' ? 'changed' : 'failed');
         body.current?.focus({ preventScroll: true });
       }
     } finally {
@@ -266,7 +276,10 @@ function ArticleReader({ projectId, article, matchImage, locateMatchedPhotos = f
         <article>
           <h2 id={titleId}>{title}</h2>
           {article.meta && <p className="album-reader__meta">{article.meta}</p>}
+          {albums.length > 1 && <GlassSelect className="album-reader__scope" aria-label="配图相册"
+            value={projectId} onChange={onAlbumChange} wrapLabels options={albums} />}
           {!previewError && (located.lookup || located.label) && <div className="album-reader__matches" role="status">
+            {albums.length === 1 && <span className="album-reader__single-scope">{albums[0].label}</span>}
             {located.label && <span>{located.label}</span>}
             {located.lookup && <Button size="small" onClick={located.lookup}>查找本册照片</Button>}
           </div>}
@@ -283,7 +296,12 @@ function ArticleReader({ projectId, article, matchImage, locateMatchedPhotos = f
                 if (images?.saved > imageCounts.saved) setAttempt(n => n + 1);
               }} />
           </div>}
-          {previewError && <p role="status" className="album-reader__archive-note">本册照片已不可用，请刷新相册后再试。</p>}
+          {previewError && <div role="status" className="album-reader__matches">
+            {refreshMatches && previewError !== 'denied' ? <>
+              <span>{previewError === 'changed' ? '配图已变化，请重新查找。' : '暂时无法核对配图。'}</span>
+              <Button size="small" onClick={recheck}>重新查找</Button>
+            </> : <span>本册照片已不可用，请刷新相册后再试。</span>}
+          </div>}
           {renderBody()}
         </article>
       </div>
@@ -292,5 +310,15 @@ function ArticleReader({ projectId, article, matchImage, locateMatchedPhotos = f
 }
 
 export default function AlbumArticleReader(props) {
-  return <ArticleReader key={`${props.projectId}:${props.article.id}`} {...props} />;
+  const [choice, setChoice] = React.useState(null);
+  const albums = props.locateMatchedPhotos ? (props.albums || []).map(album => ({
+    value: album.projectId,
+    label: [album.title, album.sectionName].filter(Boolean).join(' · ') || '未命名相册',
+  })) : [];
+  const projectId = choice?.article === props.article && albums.some(a => a.value === choice.value)
+    ? choice.value : props.projectId;
+  // Swapping albums starts with a fresh permission check. The previous
+  // image URLs and any pending navigation are disposed with the reader.
+  return <ArticleReader key={`${projectId}:${props.article.id}`} {...props} projectId={projectId} albums={albums}
+    onAlbumChange={value => setChoice({ article: props.article, value })} />;
 }

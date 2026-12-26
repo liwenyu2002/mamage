@@ -24,7 +24,41 @@ function ReportLink({ title, url }) {
   return <span>{title}</span>;
 }
 
-function EventResult({ event, onOpenAlbum, onPreview }) {
+function PhotoCoverage({ event, photoDetails, total, showPhotos }) {
+  const matches = event?.matchedPhotoIds?.map(id => photoDetails.get(id)).filter(Boolean);
+  if (!matches?.length) return null;
+
+  const byAlbum = new Map();
+  for (const photo of matches) {
+    if (!byAlbum.has(photo.projectId)) byAlbum.set(photo.projectId, []);
+    byAlbum.get(photo.projectId).push(photo);
+  }
+
+  return <div className="activity-lookup-coverage">
+    <strong>覆盖所选 {matches.length} / {total} 张照片</strong>
+    {showPhotos && <ul aria-label="命中照片">
+      {event.albums.map(album => {
+        const group = byAlbum.get(album.projectId);
+        if (!group) return null;
+        return <li key={album.projectId}>
+          <span>{album.title} · {album.sectionName || '整册'}</span>
+          <ul>
+            {group.map(({ photoId, originalFilename }) => <li key={photoId}>
+              {originalFilename && <span>{originalFilename}</span>}
+              <span className="activity-lookup-photo-id">照片 #{photoId}</span>
+            </li>)}
+          </ul>
+        </li>;
+      })}
+    </ul>}
+  </div>;
+}
+
+function PhotoEvidenceNote() {
+  return <p className="activity-lookup-photo-note">此处按相册和环节查找候选活动。刊用需核对报道配图。</p>;
+}
+
+function EventResult({ event, onOpenAlbum, onPreview, photoDetails, photoCount }) {
   const headingId = React.useId();
   return <article className="activity-lookup-event" aria-labelledby={headingId}>
     <h3 id={headingId}>{event.name}</h3>
@@ -37,7 +71,8 @@ function EventResult({ event, onOpenAlbum, onPreview }) {
         <span>{channel}</span>
         <ReportLink title={title} url={url} />
       </div>)}
-    {event.albums.map(album => {
+    {photoDetails && <PhotoCoverage event={event} photoDetails={photoDetails} total={photoCount} showPhotos />}
+    {!event.matchedPhotoIds && event.albums.map(album => {
       const range = album.sectionId == null ? '整册' : `环节 · ${album.sectionName || '待核实'}`;
       const label = <><Images size={16} aria-hidden="true" /><span>{album.title}<small>{range}</small></span></>;
       return onOpenAlbum
@@ -70,7 +105,7 @@ function ReportResult({ lookupId, article, albums, onRead, onOpenAlbum, onWrite 
             <ChevronRight size={16} aria-hidden="true" />
           </Button>
           <Button id={controlId} size="small" aria-haspopup="dialog" aria-label={`阅读正文：${title}`}
-            onClick={() => onRead({ projectId, article, controlId })}>阅读正文</Button>
+            onClick={() => onRead({ projectId, article, controlId, albums })}>阅读正文</Button>
         </li>;
       })}
     </ul>
@@ -85,7 +120,7 @@ export default function ActivityLookup({ initialQuery = '', intent, photoIds = [
   const [mode, setMode] = React.useState(photos ? 'photos' : writing ? 'events' : 'search');
   const [keyword, setKeyword] = React.useState(initialQuery);
   const [search, setSearch] = React.useState(!direct && (writing || initialQuery) ? { q: initialQuery } : null);
-  const [results, setResults] = React.useState(null);
+  const [lookupResults, setResults] = React.useState(null);
   const [reading, setReading] = React.useState(null);
   const [selected, setSelected] = React.useState(() => direct
     ? { id: parseRecordId(intent.eventId), name: intent.name || '活动报道', assetId: parseRecordId(intent.assetId) }
@@ -99,6 +134,10 @@ export default function ActivityLookup({ initialQuery = '', intent, photoIds = [
   const previewHeading = React.useRef(null);
   const focusAfterRender = useFocusAfterRender();
   const byPhoto = mode === 'photos';
+  const results = byPhoto && lookupResults?.photoKey !== photos ? null : lookupResults;
+  const matchedPhotos = results?.photos;
+  const photoDetails = React.useMemo(() =>
+    new Map((matchedPhotos || []).map(photo => [photo.photoId, photo])), [matchedPhotos]);
   const byReport = mode === 'search';
   const archiveResults = byReport && !writing;
   const canSearch = !byReport || Boolean(keyword.trim());
@@ -113,9 +152,9 @@ export default function ActivityLookup({ initialQuery = '', intent, photoIds = [
     activityRequest(path, { signal }).then(data => {
       if (!signal.aborted) setResults(archiveResults
         ? { reports: collectRelatedReports(data.events, search.q) }
-        : { events: data.events });
+        : { events: data.events, photos: data.photos, photoKey: photos });
     }, error => {
-      if (!signal.aborted) setResults({ error: error.message || '查询失败，请重试' });
+      if (!signal.aborted) setResults({ error: error.message || '查询失败，请重试', photoKey: photos });
     });
     return () => controller.abort();
   }, [mode, search, byPhoto, photos, archiveResults]);
@@ -222,7 +261,7 @@ export default function ActivityLookup({ initialQuery = '', intent, photoIds = [
   </>;
 
   if (reading) {
-    return <AlbumArticleReader projectId={reading.projectId} article={reading.article}
+    return <AlbumArticleReader projectId={reading.projectId} article={reading.article} albums={reading.albums}
       locateMatchedPhotos onWrite={onWrite} onClose={() => {
         setReading(null);
         focusAfterRender(() => document.getElementById(reading.controlId));
@@ -235,12 +274,17 @@ export default function ActivityLookup({ initialQuery = '', intent, photoIds = [
     {selected ? <section className="activity-lookup-preview" aria-busy={!preview}>
       <h3 tabIndex={-1} ref={previewHeading}>{selected.name}</h3>
       {selected.date && <time className="activity-lookup-meta" dateTime={selected.date}>{selected.date}</time>}
+      {byPhoto && <>
+        {results?.events && <PhotoCoverage event={results.events.find(event => event.id === selected.id)}
+          photoDetails={photoDetails} total={photoIds.length} />}
+        <PhotoEvidenceNote />
+      </>}
       {!direct && sources.length > 0 && <Select className="activity-lookup-source" aria-label="取用范围"
         value={assetId || ''} disabled={checking} onChange={value => {
           setPreview(null);
           setSelected({ ...selected, assetId: parseRecordId(value) });
         }}>
-        <option value="">全部要点</option>
+        <option value="">{byPhoto ? '活动全部要点' : '全部要点'}</option>
         {sources.map(source => <option key={source.id} value={source.id}>
           {[source.title || source.url, source.channel, source.publishedAt?.slice(0, 10), source.stale && '原文已更新'].filter(Boolean).join(' · ')}
         </option>)}
@@ -269,10 +313,13 @@ export default function ActivityLookup({ initialQuery = '', intent, photoIds = [
     </section> : <>
       {writing && <SegmentedControl label="查找活动" value={mode} options={photos ? [{ value: 'photos', label: '按照片' }, ...SEARCH_MODES] : SEARCH_MODES}
         onChange={next => { if (next !== mode) updateKeyword('', next); }} />}
-      {byPhoto ? <div className="activity-lookup-photo-filter">
-        <span>根据所选 {photoIds.length} 张照片推荐</span>
-        <Button size="small" onClick={() => updateKeyword('', 'events')}>全部活动</Button>
-      </div> : <div className="activity-lookup-search">
+      {byPhoto ? <>
+        <div className="activity-lookup-photo-filter">
+          <span>已选 {photoIds.length} 张照片</span>
+          <Button size="small" onClick={() => updateKeyword('', 'events')}>全部活动</Button>
+        </div>
+        <PhotoEvidenceNote />
+      </> : <div className="activity-lookup-search">
         <Input aria-label={searchLabel} placeholder={searchLabel} autoComplete="off" showClear
           value={keyword} onChange={value => updateKeyword(value)} onEnterPress={submit} />
         <Button type="primary" onClick={submit} disabled={!canSearch}>搜索</Button>
@@ -286,9 +333,10 @@ export default function ActivityLookup({ initialQuery = '', intent, photoIds = [
           {results.reports.length === REPORT_PREVIEW_LIMIT &&
             <p role="status">最多展示 {REPORT_PREVIEW_LIMIT} 篇报道，可用更具体的关键词缩小范围。</p>}
         </> : <p role="status">未找到匹配的已确认报道</p>)
-        : !results.events.length ? <p role="status">{byPhoto ? '所选照片暂无已确认报道，可查看全部活动或按报道查找' : byReport ? '未找到匹配的已确认报道' : '未找到匹配的活动'}</p>
+        : !results.events.length ? <p role="status">{byPhoto ? '所选照片暂无可推荐的活动，可查看全部活动或按报道查找' : byReport ? '未找到匹配的已确认报道' : '未找到匹配的活动'}</p>
         : results.events.map(event => <EventResult key={event.id} event={event}
-          onOpenAlbum={onOpenAlbum} onPreview={writing ? previewEvent : null} />)}
+          onOpenAlbum={onOpenAlbum} onPreview={writing ? previewEvent : null}
+          photoDetails={byPhoto ? photoDetails : null} photoCount={photoIds.length} />)}
     </>}
   </Modal>;
 }

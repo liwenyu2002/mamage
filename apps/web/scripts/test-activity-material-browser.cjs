@@ -132,11 +132,16 @@ test('report reader rechecks a cached photo match before locating it in its own 
     if (url.pathname === '/fixture.js') return route.fulfill({ contentType: 'text/javascript', body: code });
     const endpoint = url.pathname.replace('/api/activity-assets', '');
     if (endpoint === '/search') return route.fulfill({ json: { events: [{ id: 10, name: '报道活动',
-      albums: [{ projectId: 71, title: '会务相册' }], reports: [{ ...report, id: 1 }] }] } });
-    if (endpoint === '/albums/71/articles/1') return route.fulfill({
+      albums: [{ projectId: 71, title: '会务相册' },
+        { projectId: 72, title: '融媒体相册', sectionId: 5, sectionName: '圆桌环节' }], reports: [{ ...report, id: 1 }] }] } });
+    if (endpoint === '/albums/72/article-photos') {
+      calls.push({ album: 72, ...Object.fromEntries(url.searchParams) });
+      return route.fulfill({ json: { matches: [{ id: 1, state: 'ready', photoIds: [] }] } });
+    }
+    if (endpoint === '/albums/71/articles/1' || endpoint === '/albums/72/articles/1') return route.fulfill({
       json: { blocks: [{ type: 'image', key, alt: '本册关联图' }, { type: 'image', key: 'e'.repeat(64), alt: '无匹配图' }] },
     });
-    if (endpoint.startsWith('/albums/71/articles/1/images/')) {
+    if (endpoint.startsWith('/albums/71/articles/1/images/') || endpoint.startsWith('/albums/72/articles/1/images/')) {
       return route.fulfill({ contentType: 'image/svg+xml', body: '<svg xmlns="http://www.w3.org/2000/svg" width="32" height="24"/>' });
     }
     if (endpoint === '/albums/71/article-photos') {
@@ -155,8 +160,16 @@ test('report reader rechecks a cached photo match before locating it in its own 
   await match.waitFor();
   assert.equal(await dialog.getByRole('button', { name: /在本册定位照片/ }).count(), 1);
   assert.deepEqual(calls, [{ cached: '1', assetId: '1' }]);
+  const select = dialog.getByRole('combobox', { name: '配图相册' });
+  await select.click();
+  await page.getByRole('option', { name: /融媒体相册.*圆桌环节/ }).click();
+  await dialog.getByText('未找到相同照片', { exact: true }).waitFor();
+  assert.equal(await match.count(), 0, 'switching must discard the previous photo links');
+  await select.click();
+  await page.getByRole('option', { name: '会务相册' }).click();
   await match.click();
   await page.waitForURL(url => url.searchParams.get('projectId') === '71' && url.searchParams.get('focusPhotoId') === '99');
   await dialog.waitFor({ state: 'detached' });
-  assert.deepEqual(calls, [{ cached: '1', assetId: '1' }, { cached: '1', assetId: '1' }]);
+  assert.deepEqual(calls, [{ cached: '1', assetId: '1' }, { album: 72, cached: '1', assetId: '1' },
+    { cached: '1', assetId: '1' }, { cached: '1', assetId: '1' }]);
 });

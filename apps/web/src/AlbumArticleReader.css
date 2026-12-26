@@ -73,6 +73,16 @@
   padding-bottom: 18px;
   border-bottom: 1px solid var(--glass-line);
 }
+.album-reader article > .album-reader__scope {
+  margin-block: 14px 4px;
+  width: min(100%, 360px);
+  min-width: 0;
+}
+.album-reader .album-reader__single-scope {
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  font-weight: 500;
+}
 .album-reader article > .album-reader__matches {
   display: flex;
   align-items: center;

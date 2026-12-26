@@ -66,7 +66,7 @@ export default function RelatedReports({ query, onOpenAlbum, onWrite }) {
           </div>
           <h3 id={headingId}><button type="button" aria-haspopup="dialog" title={article.title} onClick={event => {
             opener.current = event.currentTarget;
-            setReading({ article, projectId: albums[0].projectId });
+            setReading({ article, projectId: albums[0].projectId, albums });
           }}>{article.title}</button></h3>
           <Snippet query={query} article={article} />
           <div className="related-reports__albums" data-expanded={expanded}>
