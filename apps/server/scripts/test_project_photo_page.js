@@ -1,5 +1,6 @@
 const assert = require('node:assert/strict');
 const { once } = require('node:events');
+const { join } = require('node:path');
 const fs = require('node:fs');
 const { test } = require('node:test');
 const express = require('express');
@@ -52,7 +53,116 @@ async function seed(db) {
       VALUES (1,1,2,3,4,7,'read','album');`);
 }
 
-test('real project route binds cursors to access, counts once and checks ordered IDs at the end', async () => {
+async function verifyOwnerPaginationIndex(db, projectsDao, t) {
+  const conn = await db.getConnection();
+  const migration = fs.readFileSync(join(__dirname, 'migrations', '20261226_013_photo_owner_pagination_index.sql'), 'utf8');
+  const index = 'idx_photos_org_project_photographer_created_id';
+  const equivalent = 'fixture_owner_page';
+  const scope = { projectId: 99, orgId: 2, photographerId: 7 };
+  const scopes = [scope, { ...scope, photographerId: 8 }, { ...scope, photographerId: null }];
+  const pageSize = 96;
+  const page = (db, scope, cursor) => projectsDao.listProjectDetailPhotos(db, scope, { pageSize, cursor });
+  const count = (db, scope) => projectsDao.countProjectDetailPhotos(db, scope);
+  const ids = (db, scope) => projectsDao.listProjectDetailPhotoIds(db, scope);
+  const snapshot = async () => {
+    const results = [];
+    for (const scope of scopes) {
+      const first = await page(conn, scope);
+      const { id: photoId, cursorCreatedAt: createdAt } = first[pageSize - 1];
+      results.push({
+        first, next: await page(conn, scope, { photoId, createdAt }),
+        total: await count(conn, scope),
+        orderedIds: scope.photographerId == null ? undefined : await ids(conn, scope),
+      });
+    }
+    return results;
+  };
+  const plan = async (read, scope) => {
+    let statement;
+    await read({ query(sql, params) {
+      assert.equal(statement, undefined);
+      statement = [sql, params];
+      return conn.query(sql, params);
+    } }, scope);
+    const [[row]] = await conn.query('EXPLAIN ANALYZE ' + statement[0], statement[1]);
+    return row.EXPLAIN;
+  };
+  const migrationIndex = async () => {
+    const [rows] = await conn.query('SHOW INDEX FROM photos WHERE Key_name = ?', [index]);
+    return rows.sort((a, b) => a.Seq_in_index - b.Seq_in_index).map(row => row.Column_name);
+  };
+  try {
+    await conn.query(`INSERT INTO photos (id, project_id, organization_id, url, thumb_url, photographer_id, created_at, description)
+      WITH digits(n) AS (SELECT 0 UNION ALL SELECT 1 UNION ALL SELECT 2 UNION ALL SELECT 3 UNION ALL SELECT 4
+        UNION ALL SELECT 5 UNION ALL SELECT 6 UNION ALL SELECT 7 UNION ALL SELECT 8 UNION ALL SELECT 9),
+      sample AS (SELECT a.n + 10*b.n + 100*c.n + 1000*d.n + 10000*e.n AS n
+        FROM digits a CROSS JOIN digits b CROSS JOIN digits c CROSS JOIN digits d CROSS JOIN digits e WHERE e.n < 5)
+      SELECT n + 1000, 99, 2, CONCAT('/fixture/',n), CONCAT('/thumb/',n),
+        CASE MOD(n,250) WHEN 0 THEN 7 WHEN 1 THEN 8 ELSE 9 END,
+        TIMESTAMPADD(SECOND,FLOOR(n/1250),'2026-12-26 01:00:00'), REPEAT('x',300)
+      FROM sample;
+      INSERT INTO photos (id,project_id,organization_id,photographer_id,created_at,url)
+        VALUES (60000,99,4,7,'2026-12-25 01:00:00','/other-org'),
+          (60001,98,2,7,'2026-12-25 01:00:00','/other-project');
+      ANALYZE TABLE photos;`);
+
+    const before = await snapshot();
+    for (const [i, expected] of [7, 8].entries()) {
+      assert.equal(before[i].total, 200);
+      assert.ok([...before[i].first, ...before[i].next].every(photo => photo.photographerId === expected));
+      assert.equal(before[i].first[pageSize - 1].cursorCreatedAt, before[i].first[pageSize].cursorCreatedAt);
+      assert.equal(before[i].next[0].id, before[i].first[pageSize].id, 'cursor does not skip the lookahead row');
+    }
+    assert.equal(before[2].total, 50000);
+    assert.deepEqual(before[2].first.slice(0, 3).map(photo => photo.id), [1000, 1001, 1002]);
+    const baselinePage = await plan(page, scope);
+
+    const [[{ originalWait }]] = await conn.query('SELECT @@SESSION.lock_wait_timeout AS originalWait');
+    await conn.query(migration);
+    await conn.query(migration);
+    assert.deepEqual(await migrationIndex(), ['organization_id', 'project_id', 'photographer_id', 'created_at', 'id']);
+    const [[{ restoredWait }]] = await conn.query('SELECT @@SESSION.lock_wait_timeout AS restoredWait');
+    assert.equal(restoredWait, originalWait);
+    await conn.query('ANALYZE TABLE photos');
+    const indexedPage = await plan(page, scope);
+    const detail = indexedPage.split('\n').find(line => line.includes(index));
+    assert.ok(detail, indexedPage);
+    assert.match(detail, /actual time=[^)]*rows=(?:97|200) loops=1/);
+    for (const read of [count, ids]) assert.match(await plan(read, scope), new RegExp(index));
+    t.diagnostic('owner first page before: ' + baselinePage.split('\n')[0]);
+    t.diagnostic('owner first page after: ' + indexedPage.split('\n')[0]);
+    assert.deepEqual(await snapshot(), before);
+
+    // Application rollback needs no SQL changes. Dropping the optional index also preserves results.
+    await conn.query(`ALTER TABLE photos DROP INDEX \`${index}\`, ALGORITHM=INPLACE, LOCK=NONE`);
+    assert.deepEqual(await snapshot(), before);
+    await conn.query(`CREATE INDEX \`${equivalent}\` ON photos (project_id, organization_id, photographer_id, created_at, id, updated_at)`);
+    await conn.query(migration);
+    assert.deepEqual(await migrationIndex(), [], 'an equivalent visible wider index is reused');
+    await conn.query(`ALTER TABLE photos DROP INDEX \`${equivalent}\`, ALGORITHM=INPLACE, LOCK=NONE`);
+    await conn.query(`CREATE INDEX \`${index}\` ON photos (organization_id, project_id)`);
+    await assert.rejects(conn.query(migration), /013_incompatible_photo_owner_pagination_index/);
+    await conn.query('SET SESSION lock_wait_timeout = ?', [originalWait]);
+    assert.deepEqual(await migrationIndex(), ['organization_id', 'project_id'], 'a conflicting index is never overwritten');
+    await conn.query(`ALTER TABLE photos DROP INDEX \`${index}\`, ALGORITHM=INPLACE, LOCK=NONE`);
+    await conn.query(migration);
+    assert.equal((await migrationIndex()).length, 5);
+
+    await conn.query(`CREATE TABLE fresh_photos LIKE photos;
+      ALTER TABLE fresh_photos DROP INDEX \`${index}\`, ALGORITHM=INPLACE, LOCK=NONE;
+      RENAME TABLE photos TO populated_photos, fresh_photos TO photos;`);
+    try {
+      await conn.query(migration);
+      assert.equal((await migrationIndex()).length, 5, 'an empty bootstrap table gets the same index');
+    } finally {
+      await conn.query('RENAME TABLE photos TO fresh_photos, populated_photos TO photos; DROP TABLE fresh_photos;');
+    }
+  } finally {
+    conn.release();
+  }
+}
+
+test('real project route binds cursors to access, counts once and checks ordered IDs at the end', async t => {
   const db = mysql.createPool(mysqlFixtureOptions());
   let server;
   try {
@@ -72,6 +182,7 @@ test('real project route binds cursors to access, counts once and checks ordered
     } };
     const workspace = loadFixture(require.resolve('../lib/workspace_access'), { '../db': { pool } });
     const projectsDao = loadFixture(require.resolve('../lib/queries/projects'), { '../workspace_access': workspace });
+    await verifyOwnerPaginationIndex(db, projectsDao, t);
     const router = loadFixture(require.resolve('../routes/projects'), {
       '../db': { pool }, '../lib/workspace_access': workspace, '../lib/queries/projects': projectsDao,
       '../lib/request_user': { populateReqUserFromAuthIfPresent: async () => {} },
@@ -162,6 +273,9 @@ test('real project route binds cursors to access, counts once and checks ordered
     assert.equal(own.coverFullThumbUrl, '/signed/7/10/t10.jpg');
     assert.equal(countReads(), 0);
     assert.equal(idReads().length, 0);
+    const secondOwn = await read('includeFaces=0&photoPageSize=512', { headers: { ...ownHeaders, 'x-user': '8' } });
+    assert.deepEqual(secondOwn.photos.map(photo => photo.id), [12, 14]);
+    assert.deepEqual(secondOwn.photoPage, { total: 2, nextCursor: null });
     const ownFirst = await read(query, { headers: ownHeaders });
     const ownLast = await read('includeFaces=0&photoPageSize=512&photoCursor=' + ownFirst.photoPage.nextCursor, { headers: ownHeaders });
     assert.deepEqual(ownLast.photoPage, { total: 3, nextCursor: null, orderedIds: [11, 10, 13] });
