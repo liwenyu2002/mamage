@@ -1,7 +1,9 @@
-const { hash } = require('../wechat_monitor_content');
+const { hash, parsed } = require('../wechat_monitor_content');
 const { chinaDay, albumClues } = require('../activity_candidates');
 const { assess } = require('../activity_web_policy');
 const { MIN_POLL_MS } = require('../activity_web_schedule');
+const { albumSample } = require('./activity_web_album');
+const { albumContext, datedEvent, readRefs, supportFor } = require('../activity_web_context');
 
 // Also used when presenting and accepting candidates. Re-evaluate the exact
 // scope, public album, current section and event on every read.
@@ -28,7 +30,7 @@ async function targets(db, scope, config, { now, limit, projectId, eventId, even
     params.push(now, deadline, scope, deadline, limit);
   }
   const [rows] = await db.query(`SELECT p.id AS projectId, UNIX_TIMESTAMP(p.created_at)*1000 AS createdAt,
-      COALESCE(e.id,0) AS eventId, COALESCE(e.name,p.name) AS name, s.name AS sectionName,
+      COALESCE(e.id,0) AS eventId, COALESCE(e.name,p.name) AS name, s.name AS sectionName, s.id AS sectionId,
       f.id AS photoId,IF(b.section_id IS NULL,LEFT(p.description,2000),NULL) AS albumDescription,
       DATE_FORMAT(COALESCE(e.event_date,IF(b.section_id IS NULL,p.event_date,NULL)),'%Y-%m-%d') AS eventDate,
       w.fingerprint,w.round_no AS roundNo,w.failures,w.last_success AS lastSuccess,w.last_novel AS lastNovelAt
@@ -47,9 +49,10 @@ async function targets(db, scope, config, { now, limit, projectId, eventId, even
     // Only the inferred date may leave this process, never the description or photo metadata.
     const date = row.eventDate || albumClues({ name: row.name, albumDescription: row.albumDescription }).date || null;
     const event = { organization: config.organization, name: row.name, date, sectionName: row.sectionName };
-    const fingerprint = hash(event);
+    const sectionId = row.sectionId == null ? null : Number(row.sectionId);
+    const fingerprint = hash(sectionId == null ? event : [event, sectionId]);
     const same = fingerprint === row.fingerprint;
-    return { scope, projectId: Number(row.projectId), eventId: Number(row.eventId), photoId: row.photoId,
+    return { scope, projectId: Number(row.projectId), eventId: Number(row.eventId), sectionId, photoId: row.photoId,
       createdAt: Number(row.createdAt), event, fingerprint,
       round: same ? Number(row.roundNo) : 0, failures: same ? Number(row.failures) : 0,
       lastSuccess: same ? Number(row.lastSuccess) : 0, lastNovelAt: same ? Number(row.lastNovelAt) : 0 };
@@ -121,11 +124,16 @@ async function finish(db, job, now, nextRun, accepted, charged) {
   await db.beginTransaction();
   try {
     for (const item of accepted) {
+      const key = hash([...values(job), item.url]);
       await db.query(`INSERT INTO activity_web_candidates
         (scope_key,project_id,event_id,fingerprint,candidate_key,title,source_url,published_at,reason,plain_text,blocks,partial,discovered_at)
         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?) ON DUPLICATE KEY UPDATE candidate_key=candidate_key`,
-      [...values(job), hash([...values(job), item.url]), item.title, item.url, item.publishedAt, item.evidence,
+      [...values(job), key, item.title, item.url, item.publishedAt, item.evidence,
         item.plainText, JSON.stringify(item.blocks), item.partial ? 1 : 0, now]);
+      if (item.photoRefs) {
+        await db.query(`INSERT INTO activity_web_photo_evidence(candidate_key,photo_refs)
+          VALUES (?,?) ON DUPLICATE KEY UPDATE candidate_key=candidate_key`, [key, JSON.stringify(item.photoRefs)]);
+      }
     }
     await db.query(`INSERT INTO activity_web_polls
       (scope_key,project_id,event_id,fingerprint,next_run,last_success,last_novel,round_no,failures,quota_day,quota_used,last_photo)
@@ -144,23 +152,35 @@ async function listPending(db, ctx, options) {
   const jobs = await targets(db, ctx.scope, ctx.web, options);
   if (!jobs.length) return [];
   const [rows] = await db.query(`SELECT t.eventId,t.projectId,w.candidate_key AS reportKey,w.title,w.source_url AS url,
-    DATE_FORMAT(w.published_at,'%Y-%m-%d') AS publishedAt,w.reason AS evidence,LEFT(w.plain_text,12000) AS plainText FROM (` +
+    DATE_FORMAT(w.published_at,'%Y-%m-%d') AS publishedAt,w.reason AS evidence,LEFT(w.plain_text,12000) AS plainText,
+    v.photo_refs AS photoRefs FROM (` +
     jobs.map(() => 'SELECT ? AS scopeKey, ? AS projectId, ? AS eventId, ? AS fingerprint').join(' UNION ALL ') +
     `) t JOIN activity_web_candidates w ON w.project_id=t.projectId AND w.scope_key=t.scopeKey
       AND w.event_id IN (0,t.eventId) AND w.fingerprint=t.fingerprint
+      LEFT JOIN activity_web_photo_evidence v ON v.candidate_key=w.candidate_key
       WHERE NOT EXISTS (SELECT 1 FROM activity_assets a WHERE a.event_id=t.eventId AND a.source_url=w.source_url)
       ORDER BY w.discovered_at DESC,w.candidate_key LIMIT 60`, jobs.flatMap(values));
   const confirmed = await confirmedByEvent(db, ctx.scope, [...new Set(rows.map(r => r.eventId).filter(Boolean))]);
   // A newly confirmed edition can invalidate earlier hits. Recheck the stored
   // literal quote against today's references before counting, listing or saving.
-  const seen = new Set(), pending = [];
-  for (const { eventId: rawId, projectId, evidence, plainText, ...item } of rows) {
+  const seen = new Set(), pending = [], contexts = new Map();
+  for (const { eventId: rawId, projectId, evidence, plainText, photoRefs, ...item } of rows) {
     const eventId = Number(rawId);
     const key = eventId + ':' + item.url;
     if (seen.has(key)) continue;
     const job = jobs.find(j => j.eventId === eventId && j.projectId === Number(projectId));
-    const decision = job && assess(job.event, confirmed.get(eventId) || [], { ...item, plainText },
-      { index: 0, sameEvent: true, evidence });
+    if (!job) continue;
+    let event = job.event, signals;
+    // Never download or compare images inside the review request. A moved or
+    // removed photograph no longer contributes to its old recommendation.
+    if (photoRefs != null) {
+      if (!contexts.has(job)) contexts.set(job, albumContext(await albumSample(db, job)));
+      const context = contexts.get(job);
+      event = datedEvent(event, context);
+      signals = supportFor(context, plainText, readRefs(context, parsed(photoRefs, [])), event.date).signals;
+    }
+    const decision = assess(event, confirmed.get(eventId) || [], { ...item, plainText },
+      { index: 0, sameEvent: true, evidence }, signals);
     if (decision) {
       seen.add(key);
       pending.push({ ...item, eventId, summary: plainText.slice(0, 200), reason: decision.reason });

@@ -7,6 +7,9 @@ const { nextPoll, createScheduler } = require('./activity_web_schedule');
 const { configuredWebScopes, deepseekKey } = require('./activity_web_config');
 const { createDeepseek } = require('./activity_web_deepseek');
 const dao = require('./queries/activity_web');
+const { albumSample } = require('./queries/activity_web_album');
+const { albumContext, datedEvent, supportFor } = require('./activity_web_context');
+const { visualMatches } = require('./activity_web_visual');
 
 const MAX_PAGES = 4;
 const MAX_JOBS = 3;
@@ -16,8 +19,7 @@ function known(row, previous) {
   return isDuplicate(row, previous.slice(0, 60)) || isDuplicate(row, previous.slice(60));
 }
 
-async function discover({ db, job, query, history, now, provider, fetchArticle, active }) {
-  const { event } = job;
+async function discover({ db, job, event, context, photos, query, history, now, provider, fetchArticle, comparePhotos, active }) {
   const { previous, confirmed } = history;
   const results = await provider.search(query);
   const candidates = [];
@@ -52,19 +54,36 @@ async function discover({ db, job, query, history, now, provider, fetchArticle, 
     if (page && !known(page, previous) && !isDuplicate(page, pages)) pages.push(page);
   }
   if (!pages.length) return [];
-  const evidence = pages.map(({ title, plainText, publishedAt }) => ({ title, plainText, publishedAt }));
+  // Compare all pages in a single bounded local batch. No query contains an
+  // image, OCR fragment, path or photographer. Image outages leave text intact.
+  let matches = new Map();
+  if (context.byId.size && pages.some(p => p.blocks.some(b => b.type === 'image'))) {
+    try {
+      matches = await comparePhotos({ scope: job.scope, projectId: job.projectId, sectionId: job.sectionId,
+        photos, pages, active });
+    } catch { /* No positive visual evidence. */ }
+  }
+  if (!active()) return [];
+  const support = pages.map(row => supportFor(context, row.plainText, matches.get(row.url) || [], event.date));
+  const evidence = pages.map(({ title, plainText, publishedAt }, i) => {
+    const { signals } = support[i];
+    return { title, plainText, publishedAt, ...(signals.photos && { signals }) };
+  });
   const verdicts = await provider.verify(event, confirmed, evidence);
   const accepted = [];
   for (const vote of verdicts) {
     const row = pages[vote.index];
-    const decision = row && assess(event, confirmed, row, vote);
-    if (decision && !isDuplicate(row, accepted)) accepted.push({ ...row, evidence: vote.evidence });
+    const decision = row && assess(event, confirmed, row, vote, support[vote.index].signals);
+    if (!decision || isDuplicate(row, accepted)) continue;
+    const { refs } = support[vote.index];
+    const inferredDate = !job.event.date && event.date;
+    accepted.push({ ...row, evidence: vote.evidence, ...((refs.length || inferredDate) && { photoRefs: refs }) });
   }
   return accepted;
 }
 
 async function runBatch({ db, scopes, provider, active = () => true, clock = Date.now,
-  fetchArticle = fetchWebContent, logger = console }) {
+  fetchArticle = fetchWebContent, comparePhotos = visualMatches, logger = console }) {
   const stats = { searched: 0, added: 0, failed: 0 };
   for (const [scope, config] of scopes) {
     if (!active()) break;
@@ -74,13 +93,16 @@ async function runBatch({ db, scopes, provider, active = () => true, clock = Dat
       const now = clock();
       if (!await dao.remaining(db, scope, chinaDay(now), config.dailyLimit)) break;
       const history = await dao.history(db, job);
-      const query = buildQuery(job.event, history.confirmed, job.round);
+      const photos = await albumSample(db, job);
+      const context = albumContext(photos);
+      const event = datedEvent(job.event, context);
+      const query = buildQuery(event, history.confirmed, job.round, context);
       let accepted = [];
       if (query && active()) {
         await dao.reserve(db, job, now);
         stats.searched++;
         try {
-          accepted = await discover({ db, job, query, history, now, provider, fetchArticle, active });
+          accepted = await discover({ db, job, event, context, photos, query, history, now, provider, fetchArticle, comparePhotos, active });
           // Backfills and syndicated copies should not restart the high-frequency window.
           if (job.lastSuccess && accepted.some(row => row.publishedAt && row.publishedAt >= chinaDay(job.lastSuccess))) {
             job.lastNovelAt = now;

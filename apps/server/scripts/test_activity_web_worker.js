@@ -1,7 +1,7 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const { Readable } = require('node:stream');
-const { sandbox } = require('./test_activity_assets_mysql');
+const { sandbox, addPhotoFields } = require('./test_activity_assets_mysql');
 const { configuredWebScopes, deepseekKey } = require('../lib/activity_web_config');
 const { createDeepseek } = require('../lib/activity_web_deepseek');
 const { fetchWebContent } = require('../lib/activity_article_content');
@@ -31,8 +31,11 @@ const lead = '6月1日，海岚大学举办第十六期潮汐大讲堂。';
 const body = lead + '主讲报告题为《水下声学的边界》。科研团队带来深海浮标，现场演示如何用传感器测量海水盐度。学生分组完成了标定实验。';
 const latest = lead + '参加本期活动的学生还参观了浮标研制车间，与工程师讨论实验数据。他们将整理一份面向中学生的科普手册。';
 const url = 'https://news.example.org/story/1';
-const seed = db => db.query(`UPDATE projects SET name=?,event_date=?,created_at='2025-01-01',description='原始描述不外发';
-  INSERT INTO photos(id,project_id) VALUES(1,1),(2,2),(3,3),(4,4),(5,5)`, [name, date]);
+async function seed(db) {
+  await addPhotoFields(db);
+  await db.query(`UPDATE projects SET name=?,event_date=?,created_at='2025-01-01',description='原始描述不外发';
+    INSERT INTO photos(id,project_id) VALUES(1,1),(2,2),(3,3),(4,4),(5,5)`, [name, date]);
+}
 
 function apiFor(base) {
   return async (p, body, status = body ? 201 : 200, headers = {}) => {
@@ -305,6 +308,96 @@ test('unbound album hints survive a matching attachment, reviewed sources stay s
       assert.equal((await run()).added, 0);
       assert.deepEqual(await targets(db, '10:20', config), []);
       assert.equal((await db.query('SELECT COUNT(*) AS n FROM activity_web_candidates'))[0][0].n, 1);
+    } finally { db.release(); }
+  }, new Map(), null, new Map(), null, scopes);
+});
+
+test('discover by photo day → match an alias by image sequence → recheck evidence before linking', dbTest, async () => {
+  const scopes = scopesFor(config);
+  await sandbox(async (pool, base) => {
+    const db = await pool.getConnection(), api = apiFor(base);
+    try {
+      await seed(db);
+      await db.query(`UPDATE projects SET name='活动现场', event_date=NULL, description='未对外发布的备注' WHERE id=1;
+        UPDATE project_timeline_sections SET name=IF(id=11,'课程展演','实验操作'),section_time='2024-01-01' WHERE project_id=1;
+        UPDATE photos SET timeline_section_id=11, thumb_url='private-photo-1',capture_time='2026-06-01' WHERE id=1;
+        INSERT INTO photos(id,project_id,timeline_section_id,thumb_url,capture_time,ocr_text) VALUES
+          (6,1,11,'private-photo-6','2026-06-01','海洋公开讲座现场'),
+          (7,1,12,'private-photo-7','2026-06-01','海洋公开讲座现场'),
+          (8,1,12,'private-photo-8','2026-06-01',NULL)`);
+      const calls = [];
+      const alternate = '听见海洋的声音，校园科技日侧记';
+      const text = '6月1日，海岚大学举办深海科技交流日。学生走进实验室，体验水下声学实验。';
+      const provider = createDeepseek({ apiKey: 'fixture-only', fetchImpl: async (endpoint, opts) => {
+        calls.push(JSON.parse(opts.body));
+        if (endpoint.endsWith('/search')) return Response.json({ results: [{ url, title: alternate, date: '2026-06-03' }] });
+        return Response.json({ choices: [{ message: { content: JSON.stringify({
+          verdicts: [{ index: 0, sameEvent: true, evidence: text.split('。')[0] }],
+        }) } }] });
+      } });
+      const compared = [];
+      const result = await runBatch({ db, scopes, provider, clock: () => Date.parse('2026-06-04'),
+        fetchArticle: async () => ({ blocks: [{ type: 'paragraph', text },
+          { type: 'image', url: url + '.jpg' }, { type: 'image', url: url + '-b.jpg' }] }),
+        comparePhotos: async ({ photos, pages }) => {
+          compared.push([photos.map(p => p.id), pages.map(p => p.url)]);
+          return new Map([[url, [1, 7]]]);
+        },
+      });
+      assert.deepEqual(result, { searched: 1, added: 1, failed: 0 });
+      assert.deepEqual(compared, [[[1, 6, 7, 8], [url]]]);
+      assert.equal(calls.length, 2);
+      assert.equal(calls[0].query, '海岚大学 2026年6月1日 讲座');
+      const request = JSON.parse(calls[1].messages[1].content);
+      assert.equal(request.event.date, date);
+      assert.deepEqual(request.rows[0].signals, { photos: 2, sections: 2, inOrder: true, steps: 0, repeated: false });
+      assert.doesNotMatch(JSON.stringify(calls), /private-photo|海洋公开|课程展演|实验操作|备注|\.jpg|photoRefs|thumbUrl/);
+      const [hint] = (await api('/albums/1')).monitorHints;
+      assert.match(hint.reason, /匹配 2 张配图，覆盖 2 个环节且顺序一致/);
+      assert.doesNotMatch(JSON.stringify(hint), /photoRefs|private-photo|海洋公开/);
+      assert.deepEqual((await api('/albums/1/articles')).articles, []);
+      const event = await api('/albums/1/events', { name: '活动现场' });
+      const path = '/events/' + event.id;
+      const decision = { reportKey: hint.reportKey, state: 'linked' };
+      assert.equal((await api('/albums/1/articles')).pendingWeb, 1);
+      await db.query('UPDATE photos SET project_id=2 WHERE id=7');
+      assert.deepEqual((await api(path + '/candidates')).candidates, []);
+      assert.equal((await api('/albums/1/articles')).pendingWeb, undefined);
+      await api(path + '/assets', decision, 409);
+      await db.query("UPDATE photos SET project_id=1, thumb_url='new-image' WHERE id=7");
+      await api(path + '/assets', decision, 409);
+      await db.query("UPDATE photos SET thumb_url='private-photo-7' WHERE id=7");
+      await api(path + '/assets', decision);
+      assert.equal((await api('/albums/1/articles')).articles[0].title, alternate);
+      assert.equal(calls.length, 2, 'badge and approval must not request the external service');
+      assert.equal(compared.length, 1);
+    } finally { db.release(); }
+  }, new Map(), null, new Map(), null, scopes);
+});
+
+test('missing visual service preserves the strict text path and cannot invent alias support', dbTest, async () => {
+  const scopes = scopesFor(config);
+  await sandbox(async (pool, base) => {
+    const db = await pool.getConnection();
+    try {
+      await seed(db);
+      await db.query("UPDATE photos SET thumb_url='local-thumb' WHERE project_id=1");
+      const second = '海岚大学海洋节开幕';
+      let comparisons = 0;
+      const result = await runBatch({ db, scopes, clock: () => Date.parse('2026-06-04'),
+        provider: {
+          search: async () => [{ url, title, publishedAt: date }, { url: url + 'b', title: second, publishedAt: date }],
+          verify: async (event, confirmed, rows) => rows.map((r, index) => ({
+            index, sameEvent: true, evidence: r.title, signals: { photos: 9, repeated: true },
+          })),
+        },
+        fetchArticle: async r => ({ blocks: [{ type: 'image', url: url + '.jpg' }, {
+          type: 'paragraph', text: r.url === url ? body : '6月1日，海岚大学举行第16期海洋节活动。' }] }),
+        comparePhotos: async () => { comparisons++; throw Error('Unavailable'); },
+      });
+      assert.deepEqual(result, { searched: 1, added: 1, failed: 0 });
+      assert.equal(comparisons, 1);
+      assert.deepEqual((await apiFor(base)('/albums/1')).monitorHints.map(item => item.title), [title]);
     } finally { db.release(); }
   }, new Map(), null, new Map(), null, scopes);
 });

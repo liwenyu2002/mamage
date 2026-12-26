@@ -78,12 +78,18 @@ function term(name) {
   return new RegExp(left + name + right, 'u');
 }
 
-function eventClues(event) {
+function eventClues(event, allowGeneric = false) {
   const date = day(event?.date);
   if (Number.isNaN(date)) return null;
   let raw = event?.name;
   if (date != null && typeof raw === 'string') {
     const compact = event.date.replaceAll('-', '');
+    // A date-only album can use corroborated album evidence, but an
+    // inconsistent date must not be discarded as an uninformative title.
+    if (allowGeneric && /^(?:\d{4}|\d{8})$/.test(raw) && raw !== event.date.slice(0, 4)) {
+      if (raw !== compact && raw !== compact.slice(4)) return null;
+      raw = '活动';
+    }
     raw = raw.replace(new RegExp('^(?:' + compact + '|' + compact.slice(4) + ')(?!\\d)[\\s_-]*'), '');
   }
   const name = publicField(raw, 72), org = publicField(event?.organization, 40);
@@ -95,9 +101,12 @@ function eventClues(event) {
     .replace(/(?:胜利|顺利|成功|圆满)?(?:召开|举行|举办|开幕|闭幕|落幕)$/, ''));
   const components = parts(name);
   const subjects = components.filter(part => part.length >= 3 && specific(part) && !PHASE.test(part));
-  if (!subjects.length || (subjects.includes('团代会') && !organization)) return null;
+  const generic = !subjects.length;
+  if ((generic && (!allowGeneric || !organization || date == null)) ||
+      (subjects.includes('团代会') && !organization)) return null;
   const extra = parts(section).filter(part => specific(part) || PHASE.test(part));
   const source = fold(name + '\n' + section);
+  if (generic && (source.match(YEAR) || []).some(y => y.slice(0, 4) !== event.date.slice(0, 4))) return null;
   const required = issues(source);
   if ([...required.values()].some(n => !n)) return null;
   const year = event.date?.slice(0, 4) || source.match(YEAR)?.[0].slice(0, 4);
@@ -106,12 +115,14 @@ function eventClues(event) {
     extra.length || section.match(EDITION) ? section : ''].filter(Boolean).map(words).join(' ');
   if (base.length > 96) return null;
   const series = /讲堂|讲坛|系列|沙龙|读书会|讲座/.test(name);
-  return { base, terms, organization, date, year, required, series, congress: subjects.includes('团代会') };
+  return { base, terms, organization, date, year, required, series, generic, congress: subjects.includes('团代会') };
 }
+
+const articleBody = text => typeof text === 'string' ? text.slice(0, 12000).split(RELATED, 1)[0] : '';
 
 function article(row) {
   const title = typeof row?.title === 'string' ? row.title.slice(0, 512) : '';
-  const body = typeof row?.plainText === 'string' ? row.plainText.slice(0, 12000).split(RELATED, 1)[0] : '';
+  const body = articleBody(row?.plainText);
   const lines = body.split(/[。！？\r\n]+/).filter(line => line.trim());
   const lead = lines.slice(0, 3).join('。').slice(0, 480);
   const fields = [title, ...lines].map(raw => ({ raw, text: fold(raw), topic: topicKey(raw) }));
@@ -152,7 +163,7 @@ function eventDates(text, clues, anchored, published) {
 
 // Check the title, lead and event-bearing sentences, not an isolated excerpt
 // which might omit "报名截止" or the first digit of an edition number.
-function facts(clues, page, quote = '') {
+function facts(clues, page, quote = '', visual = false) {
   const { date, year, required, organization, terms } = clues;
   const { title, fields, published } = page;
   if (Number.isNaN(published)) return null;
@@ -169,7 +180,8 @@ function facts(clues, page, quote = '') {
   if (late && (!named || !hasOrg || date == null)) return null;
   const relevant = [], dates = [];
   for (const [i, { raw, topic, text }] of fields.entries()) {
-    const anchored = terms.some(pattern => pattern.test(topic));
+    const anchored = terms.some(pattern => pattern.test(topic)) || (visual && i <= 3 &&
+      /召开|举办|举行|开幕|开展|开讲|开赛|决赛|启幕/.test(text));
     if (i > 3 && !anchored && !(quote && raw.includes(quote)) && !/(?:时间|日期|(?:会|活动|讲座).{0,6}于\d)/.test(text)) continue;
     // The target institution may only be a guest at another institution's congress.
     if (clues.congress && anchored) {
@@ -246,9 +258,19 @@ function references(clues, confirmed) {
   return { phrases: [...phrases], inferred, formal };
 }
 
-function buildQuery(event, confirmed, round = 0) {
-  const clues = eventClues(event);
+// A descriptive name remains the primary query. Occasionally search by the
+// public institution and event day to find stories with entirely different
+// headlines. An ambiguous album needs independent support before doing this.
+function buildQuery(event, confirmed, round = 0, context) {
+  const explore = context?.byId.size >= 3 && event?.date &&
+    (context.day === event.date || context.agenda.length >= 2 || context.recurring.length > 0);
+  const clues = eventClues(event, !!explore);
   if (!clues || !Number.isSafeInteger(round) || round < 0) return '';
+  if (clues.generic || (explore && clues.organization && round % 4 === 3)) {
+    const [y, m, d] = event.date.split('-');
+    const hint = context.topic && round % 2 === 0 ? context.topic : ['活动', '现场', '报道', '新闻'][round % 4];
+    return words(event.organization) + ' ' + y + '年' + Number(m) + '月' + Number(d) + '日 ' + hint;
+  }
   const { base, year } = clues;
   const withYear = text => year && text.length <= 94 && !text.includes(year) ? text + ' ' + year + '年' : text;
   if (!round) return withYear(base);
@@ -262,7 +284,7 @@ function buildQuery(event, confirmed, round = 0) {
   return round % 3 === 2 ? query : withYear(query);
 }
 
-function assess(event, confirmed, row, verdict) {
+function assess(event, confirmed, row, verdict, signals) {
   if (verdict?.sameEvent !== true || !Number.isSafeInteger(verdict.index) || verdict.index < 0 ||
     typeof verdict.evidence !== 'string') return null;
   const quote = verdict.evidence.trim();
@@ -272,10 +294,14 @@ function assess(event, confirmed, row, verdict) {
   // numerals. In particular, neither the summary nor a stitched quote can pass.
   const inTitle = page.title.includes(quote);
   if (!inTitle && !page.body.includes(quote)) return null;
-  const clues = eventClues(event);
+  // Only reliable, distinct matches from our local matcher can loosen the
+  // literal-name requirement. A model's own claim about a photo never counts.
+  const visual = signals?.photos >= 2 &&
+    (signals.repeated || signals.steps >= 2 || (signals.sections >= 2 && signals.inOrder));
+  const clues = eventClues(event, !!visual);
   if (!clues) return null;
   const { terms, organization, date, required } = clues;
-  const info = facts(clues, page, quote);
+  const info = facts(clues, page, quote, visual);
   if (!info || (organization && !info.hasOrg)) return null;
   const { phrases, inferred } = references(clues, confirmed);
   let corroborated = false;
@@ -287,14 +313,26 @@ function assess(event, confirmed, row, verdict) {
   const excerpt = topicKey(quote);
   const quotedName = !PHASE.test(excerpt) && terms.some(pattern => pattern.test(excerpt));
   const shared = phrases.find(phrase => term(key(phrase)).test(key(quote)));
-  if (!quotedName && !shared) return null;
+  const visualAnchor = visual && organization && date != null && !info.late &&
+    (info.when === date || (info.when == null && info.published != null && info.published >= date && info.published <= date + 3 * DAY &&
+      (signals.repeated || signals.steps >= 2))) &&
+    (!event.sectionName || info.named) && key(quote).length >= 6 && key(quote) !== organization &&
+    (inTitle || key(quote).includes(organization) || /召开|举办|举行|开幕|开展|开讲|决赛|开赛/.test(quote));
+  if ((clues.generic || (!quotedName && !shared)) && !visualAnchor) return null;
   if (clues.series && !required.size && !shared && !corroborated && info.when == null &&
     (date == null || info.published == null || Math.abs(date - info.published) > 3 * DAY)) return null;
   // A different headline can identify the same talk by its confirmed subject.
   // Require independently matched context, including every explicit edition.
-  if (!info.named && !(shared?.length >= 6 && organization && terms.length === 1 &&
+  if (!info.named && !visualAnchor && !(shared?.length >= 6 && organization && terms.length === 1 &&
     (required.size || (date != null && info.when != null)))) return null;
   const reasons = [];
+  if (signals?.photos) {
+    let matched = '本册匹配 ' + signals.photos + ' 张配图';
+    if (signals.sections >= 2) matched += '，覆盖 ' + signals.sections + ' 个环节' + (signals.inOrder ? '且顺序一致' : '');
+    reasons.push(matched);
+    if (signals.repeated) reasons.push('多张照片中的活动文字与正文吻合');
+    if (signals.steps >= 2) reasons.push('正文与相册环节顺序吻合');
+  }
   if (quotedName) {
     reasons.push((inTitle ? '标题' : '正文') + (publicField(quote, 28) ? '含“' + quote + '”' : '提及活动名称'));
   }
@@ -385,4 +423,4 @@ function isDuplicate(row, previousRows) {
   });
 }
 
-module.exports = { buildQuery, assess, isDuplicate };
+module.exports = { buildQuery, assess, isDuplicate, articleBody };

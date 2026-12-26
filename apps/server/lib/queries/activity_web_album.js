@@ -1,0 +1,49 @@
+const { mediaTypeWhere } = require('./photos');
+
+const SAMPLE_LIMIT = 256;
+
+async function albumSample(db, job) {
+  const { scope, projectId, sectionId } = job;
+  if (typeof scope !== 'string' || !/^[1-9]\d{0,9}:[1-9]\d{0,9}$/.test(scope) ||
+      !Number.isSafeInteger(projectId) || projectId < 1 ||
+      (sectionId !== null && (!Number.isSafeInteger(sectionId) || sectionId < 1))) return [];
+  const [org, unit] = scope.split(':').map(Number);
+  const params = [projectId, org, unit];
+  if (sectionId !== null) params.push(sectionId);
+
+  // Allocate one slot per section per round, smaller sections first. Break ties
+  // deterministically across the album even when there are more sections than slots.
+  // Compute the target positions on the bounded slot set so MySQL can join on
+  // (sectionId, pos) before loading text. A lone slot gets the middle photo.
+  const [rows] = await db.query(`WITH numbered AS (
+      SELECT p.id, p.timeline_section_id AS sectionId,
+        ROW_NUMBER() OVER photoOrder AS pos,
+        COUNT(*) OVER (photoOrder ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS total
+      FROM photos p
+      JOIN projects pr ON pr.id=p.project_id AND pr.organization_id=p.organization_id AND pr.unit_id=p.unit_id
+      LEFT JOIN project_timeline_sections s ON s.id=p.timeline_section_id AND s.project_id=p.project_id
+      WHERE p.project_id=? AND p.organization_id=? AND p.unit_id=? AND pr.restricted_to_user_id IS NULL
+        AND (p.timeline_section_id IS NULL OR s.id IS NOT NULL)
+        ${sectionId === null ? '' : 'AND p.timeline_section_id=?'}
+        AND (COALESCE(p.type,'') IN ('','normal','cover','photo','image') OR p.type LIKE 'image/%')
+        AND ${mediaTypeWhere('image')}
+      WINDOW photoOrder AS (PARTITION BY p.timeline_section_id ORDER BY p.id)
+    ), slots AS (
+      SELECT sectionId, pos, total FROM numbered WHERE pos<=${SAMPLE_LIMIT}
+      ORDER BY pos, sectionId IS NULL, total, CRC32(sectionId), sectionId LIMIT ${SAMPLE_LIMIT}
+    ), picks AS (
+      SELECT sectionId, IF(COUNT(*) OVER sectionSlots = 1, CEIL(total / 2),
+        1 + ROUND((pos - 1) * (total - 1) / (COUNT(*) OVER sectionSlots - 1))) AS targetPos
+      FROM slots WINDOW sectionSlots AS (PARTITION BY sectionId)
+    )
+    SELECT /*+ MAX_EXECUTION_TIME(5000) */ p.id, p.thumb_url AS thumbUrl, s.id AS sectionId, s.name AS sectionName,
+      DATE_FORMAT(p.capture_time,'%Y-%m-%d') AS day, LEFT(p.ocr_text,512) AS ocrText
+    FROM picks a
+    JOIN numbered n ON n.sectionId <=> a.sectionId AND n.pos=a.targetPos
+    STRAIGHT_JOIN photos p ON p.id=n.id
+    LEFT JOIN project_timeline_sections s ON s.id=n.sectionId
+    ORDER BY s.id IS NULL, s.sort_order, s.id, p.id`, params);
+  return rows;
+}
+
+module.exports = { albumSample };

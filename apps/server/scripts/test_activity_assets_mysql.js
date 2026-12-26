@@ -22,6 +22,7 @@ async function seed(db) {
   for (let i = 0; i < 2; i++) await db.query(sql('20261226_002_activity_intelligence'));
   for (let i = 0; i < 2; i++) await db.query(sql('20261226_003_activity_article_archives'));
   for (let i = 0; i < 2; i++) await db.query(sql('20261226_004_activity_web'));
+  for (let i = 0; i < 2; i++) await db.query(sql('20261226_005_activity_web_photos'));
   await db.query(`ALTER TABLE projects ADD COLUMN event_date DATE NULL, ADD COLUMN description TEXT NULL,
     ADD COLUMN created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP;
     CREATE TABLE photos(id INT PRIMARY KEY, project_id INT, timeline_section_id INT, capture_time DATE, KEY(project_id));`);
@@ -33,6 +34,12 @@ async function seed(db) {
     await db.query(`INSERT INTO wechat_monitor_revisions (id,article_id,content_hash,blocks,plain_text,style_blocks,visual_features,metadata)
       VALUES (?,?,?,'[]','9月23日，零一大讲堂第十六期邀请雷江分享财务实务。','[]','{}','{}')`, [n, n, String(n)]);
   }
+}
+
+async function addPhotoFields(db) {
+  await db.query(`ALTER TABLE photos ADD COLUMN organization_id INT DEFAULT 10, ADD COLUMN unit_id INT DEFAULT 20,
+    ADD COLUMN thumb_url TEXT, ADD COLUMN url TEXT, ADD COLUMN type TEXT, ADD COLUMN playback_url TEXT,
+    ADD COLUMN ocr_text TEXT`);
 }
 
 async function sandbox(run, intelFeeds = new Map(), matchArticlePhotos, reports = new Map(), readImage, webScopes) {
@@ -235,9 +242,8 @@ if (require.main === module) test('whole-album report from a scoped catalog stay
   assert.throws(() => reportCatalog({ '*': [report] }));
   const requests = [];
   await sandbox(async (db, base) => {
-    await db.query(`ALTER TABLE photos ADD COLUMN organization_id INT DEFAULT 10, ADD COLUMN unit_id INT DEFAULT 20,
-      ADD COLUMN thumb_url TEXT, ADD COLUMN url TEXT, ADD COLUMN type TEXT, ADD COLUMN playback_url TEXT;
-      INSERT INTO photos(id,project_id,type) VALUES (10,1,'image'),(11,1,'video');
+    await addPhotoFields(db);
+    await db.query(`INSERT INTO photos(id,project_id,type) VALUES (10,1,'image'),(11,1,'video');
       UPDATE projects SET name='2025 团代会',description=? WHERE id=1`,
     [title + '\n7月14日下午，共青团春山学院第一次代表大会在报告厅召开。']);
     const viewer = { 'x-test-role': 'contributor', 'x-test-user': '8' };
@@ -312,4 +318,4 @@ if (require.main === module) test('whole-album report from a scoped catalog stay
   });
 });
 
-module.exports = { sandbox };
+module.exports = { sandbox, addPhotoFields };
