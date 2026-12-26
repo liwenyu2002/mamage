@@ -24,12 +24,13 @@ async function bundle() {
         import { createRoot } from 'react-dom/client';
         import NewsDraftChat from './NewsDraftChat';
         import { startBatch } from './services/newsMatrixService';
-        import { prepareNewsSubmission } from './utils/newsSubmission';
+        import { completeNewsSubmission, prepareNewsSubmission } from './utils/newsSubmission';
         const markdown = ${JSON.stringify(article)};
         const article = { title: '活动', markdown };
         const selection = { markdown, text: '学生参观校园。', uid: 'b-0', start: 0, end: 7 };
         const payload = { form: { sourceMaterial: markdown }, channels: ['press_release'], selectedPhotos: [{ id: 4 }] };
         window.prepare = prepareNewsSubmission;
+        window.complete = completeNewsSubmission;
         window.start = async ({ key, knownReceipt, confirm, change, acknowledge } = {}) => {
           window.confirmations = 0;
           const result = await startBatch(change ? { ...payload, writingRequirements: '保留原话' } : payload,
@@ -133,6 +134,8 @@ test('paid news submissions keep a durable, scoped request ID', { timeout: 25000
     });
     assert.deepEqual(old, { clientRequestId: 'legacy-receipt', expectedRetryCount: 0, replay: true });
     assert.deepEqual(await b.evaluate(() => window.prepare('scope:retry', 1, { expectedRetryCount: 4 })), old);
+    assert.equal(await a.evaluate(() => JSON.parse(sessionStorage.getItem('mamage.news-submission.v1:scope:retry')).requestId),
+      old.clientRequestId);
   });
 
   await t.test('blocked shared storage stops before any batch POST', async t => {
@@ -142,6 +145,155 @@ test('paid news submissions keep a durable, scoped request ID', { timeout: 25000
     await page.evaluate(() => { indexedDB.open = () => { throw new DOMException('full', 'QuotaExceededError'); }; });
     await assert.rejects(page.evaluate(() => window.start()), /无法保存 AI 请求回执/);
     assert.deepEqual(posts, []);
+  });
+
+  await t.test('a blocked open releases a late connection without starting a transaction', async t => {
+    const open = await fixture(t, route => route.abort());
+    const [a, b] = await Promise.all([open(), open()]);
+    const original = await b.evaluate(() => window.prepare('scope:existing', { source: '原稿' }));
+    await a.evaluate(() => {
+      const openDB = indexedDB.open.bind(indexedDB);
+      window.calls = { close: 0, transaction: 0 };
+      indexedDB.open = (...args) => {
+        const request = openDB(...args);
+        const delayed = {};
+        request.onsuccess = () => {
+          const db = request.result;
+          const close = db.close.bind(db), transaction = db.transaction.bind(db);
+          db.close = () => { window.calls.close++; close(); };
+          db.transaction = (...params) => { window.calls.transaction++; return transaction(...params); };
+          delayed.result = db;
+          window.deliverOpen = () => delayed.onsuccess();
+          delayed.onblocked();
+        };
+        return delayed;
+      };
+      window.prepare('scope:existing', { source: '其他文字' }, { confirmNew: () => true })
+        .catch(error => { window.errorMessage = error.message; });
+    });
+    await a.waitForFunction(() => window.errorMessage);
+    assert.match(await a.evaluate(() => window.errorMessage), /无法保存 AI 请求回执/);
+    await a.evaluate(() => window.deliverOpen());
+    assert.deepEqual(await a.evaluate(() => window.calls), { close: 1, transaction: 0 });
+    const reopened = await b.evaluate(() => window.prepare('scope:existing', { source: '原稿' }));
+    assert.equal(reopened.clientRequestId, original.clientRequestId);
+  });
+
+  await t.test('disposing an open request aborts a late database upgrade', async t => {
+    const open = await fixture(t, route => route.abort());
+    const a = await open();
+    await a.evaluate(() => {
+      const controller = new AbortController();
+      const openDB = indexedDB.open.bind(indexedDB);
+      indexedDB.open = (...args) => {
+        const request = openDB(...args);
+        const delayed = {};
+        request.onupgradeneeded = () => {
+          delayed.result = request.result;
+          delayed.transaction = request.transaction;
+          controller.abort();
+          delayed.onupgradeneeded();
+        };
+        request.onerror = () => { window.upgradeError = request.error.name; delayed.onerror(); };
+        request.onsuccess = () => { delayed.result = request.result; delayed.onsuccess(); };
+        return delayed;
+      };
+      window.prepare('scope:cancelled-upgrade', '原稿', { signal: controller.signal })
+        .catch(error => { window.errorMessage = error.message; });
+    });
+    await a.waitForFunction(() => window.errorMessage && window.upgradeError);
+    assert.equal(await a.evaluate(() => window.upgradeError), 'AbortError');
+    const b = await open();
+    assert.equal((await b.evaluate(() => window.prepare('scope:cancelled-upgrade', '原稿'))).replay, false);
+  });
+
+  await t.test('transaction setup and quota failures settle without replacing a durable receipt', async t => {
+    const posts = [];
+    const open = await fixture(t, route => { posts.push(route.request().url()); return route.abort(); });
+    const [a, b] = await Promise.all([open(), open()]);
+    const original = await b.evaluate(key => window.prepare(key, { source: '原稿' }), scope);
+    for (const failure of ['transaction', 'readonly', 'put', 'abort']) {
+      await a.evaluate(({ failure, key }) => {
+        const transaction = IDBDatabase.prototype.transaction;
+        const put = IDBObjectStore.prototype.put;
+        IDBDatabase.prototype.transaction = function (stores, mode, options) {
+          if (failure === 'transaction') throw new DOMException('closed', 'InvalidStateError');
+          return transaction.call(this, stores, failure === 'readonly' ? 'readonly' : mode, options);
+        };
+        IDBObjectStore.prototype.put = function (...args) {
+          if (failure === 'put') throw new DOMException('full', 'QuotaExceededError');
+          const request = put.apply(this, args);
+          if (failure === 'abort') this.transaction.abort();
+          return request;
+        };
+        window.errorMessage = '';
+        window.start({ key, change: true, confirm: true }).catch(error => {
+          window.errorMessage = error.message;
+        }).finally(() => {
+          IDBDatabase.prototype.transaction = transaction;
+          IDBObjectStore.prototype.put = put;
+        });
+      }, { failure, key: scope });
+      await a.waitForFunction(() => window.errorMessage);
+      assert.match(await a.evaluate(() => window.errorMessage), /无法保存 AI 请求回执/);
+      assert.equal((await b.evaluate(key => window.prepare(key, { source: '原稿' }), scope)).clientRequestId,
+        original.clientRequestId);
+    }
+    assert.deepEqual(posts, []);
+  });
+
+  await t.test('page exit and explicit disposal abort fresh writes while preserving both drafts and prior receipts', async t => {
+    const open = await fixture(t, route => route.abort());
+    const [a, b] = await Promise.all([open(), open()]);
+    const original = await b.evaluate(async key => {
+      localStorage.setItem(key, JSON.stringify({ pending: { clientRequestId: 'old-chat-receipt', source: '用户原稿' } }));
+      return window.prepare('scope:paid', { source: '原稿' });
+    }, chatKey);
+    for (const disposal of ['pagehide', 'signal']) {
+      await a.evaluate(disposal => {
+        const put = IDBObjectStore.prototype.put;
+        const controller = new AbortController();
+        IDBObjectStore.prototype.put = function (...args) {
+          const request = put.apply(this, args);
+          if (disposal === 'pagehide') window.dispatchEvent(new Event('pagehide'));
+          else controller.abort();
+          return request;
+        };
+        window.errorMessage = '';
+        window.prepare('scope:paid', { source: '更换材料' }, {
+          confirmNew: () => true, signal: controller.signal,
+        }).catch(error => { window.errorMessage = error.message; }).finally(() => {
+          IDBObjectStore.prototype.put = put;
+        });
+      }, disposal);
+      await a.waitForFunction(() => window.errorMessage);
+      assert.match(await a.evaluate(() => window.errorMessage), /无法保存 AI 请求回执/);
+      await a.goto(origin + '/other-page');
+      await a.waitForFunction(() => window.prepare);
+      const state = await b.evaluate(async key => ({
+        chat: JSON.parse(localStorage.getItem(key)),
+        paid: await window.prepare('scope:paid', { source: '原稿' }),
+      }), chatKey);
+      assert.equal(state.paid.clientRequestId, original.clientRequestId);
+      assert.deepEqual(state.chat, { pending: { clientRequestId: 'old-chat-receipt', source: '用户原稿' } });
+    }
+  });
+
+  await t.test('a late acknowledgement cannot mark a different request or account as completed', async t => {
+    const open = await fixture(t, route => route.abort());
+    const [a, b] = await Promise.all([open(), open()]);
+    const old = await a.evaluate(() => window.prepare('scope:account-7', '原稿'));
+    const newer = await b.evaluate(() => window.prepare('scope:account-7', '修改', { confirmNew: () => true }));
+    const other = await b.evaluate(() => window.prepare('scope:account-8', '修改'));
+    await assert.rejects(b.evaluate(id => window.complete('scope:account-7', id, { source: '全文' }),
+      newer.clientRequestId), /无法保存 AI 请求回执/);
+    await a.evaluate(({ old, newer }) => Promise.all([
+      window.complete('scope:account-7', old, 1), window.complete('scope:account-8', newer, 1),
+    ]), { old: old.clientRequestId, newer: newer.clientRequestId });
+    for (const [key, expected] of [['scope:account-7', newer], ['scope:account-8', other]]) {
+      assert.equal((await b.evaluate(key => window.prepare(key, '修改', { knownReceipt: 1 }), key)).clientRequestId,
+        expected.clientRequestId);
+    }
   });
 
   await t.test('changing accounts while acquiring an intent stops before the POST', async t => {
