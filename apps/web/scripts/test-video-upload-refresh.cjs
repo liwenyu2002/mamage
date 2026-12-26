@@ -1,6 +1,7 @@
 const loadPhotoService = require('./fixtures/photo-service.cjs');
 const assert = require('node:assert/strict'), { test } = require('node:test');
 const receiptHelpers = require('../src/services/uploadReceipt.js');
+const { readErrorBody } = require('../src/services/httpError.mjs');
 const session = require('../src/services/sessionToken.js');
 
 const multipartDeclarations = [
@@ -14,18 +15,21 @@ const makeVideo = (size = partSize * 13 + 17) => ({
   slice: (start, end) => ({ start, end, size: end - start }),
 });
 
-function multipartFixture(transport, file, { write, confirm, proxyFallback = false } = {}) {
+function multipartFixture(transport, file, {
+  write, confirm, sign, now, sliceSize = partSize, initExpiresIn, proxyFallback = false,
+} = {}) {
   let token = 'account-a', workspace = '17';
   const controller = new AbortController();
   const api = [], parts = [], progress = [];
   const context = {
+    ...(now && { Date: { now } }),
     setTimeout: callback => setTimeout(callback, 1), parseMaybeJsonTags: () => undefined,
     getToken: () => token,
     sessionHeaders: value => ({ Authorization: `Bearer ${value}`, 'x-mamage-unit-id': workspace }),
     emitUploadProgress: (_callback, event) => progress.push(event), resolveUploadApiUrl: path => path,
     requestWithUploadProgress: async options => {
       parts.push(options);
-      const number = Number(options.url.split('/').pop());
+      const number = Number(new URL(options.url, 'http://fixture').pathname.split('/').pop());
       return write ? write(options, number) : {
         status: 200, responseText: JSON.stringify({ etag: `tag-${number}` }), headers: `etag: tag-${number}`,
       };
@@ -35,9 +39,11 @@ function multipartFixture(transport, file, { write, confirm, proxyFallback = fal
       context.assertPhotoUploadScope(options.scope);
       const { data } = options;
       if (path.endsWith('/init')) return {
-        sessionId: data.transport ? 'proxy-session' : 'session', partSize, partCount: Math.ceil(file.size / partSize),
+        sessionId: data.transport ? 'proxy-session' : 'session', partSize: sliceSize, partCount: Math.ceil(file.size / sliceSize),
+        expiresIn: initExpiresIn,
         transport: data.transport && proxyFallback ? 'proxy' : transport, partUploadUrlPath: '/proxy/{partNumber}',
       };
+      if (path.endsWith('/parts') && sign) return sign(data);
       if (path.endsWith('/parts')) return {
         parts: data.partNumbers.slice().reverse().map(partNumber => ({ partNumber, uploadUrl: '/signed/' + partNumber })),
       };
@@ -49,7 +55,7 @@ function multipartFixture(transport, file, { write, confirm, proxyFallback = fal
       assert.ok(path.endsWith('/abort'));
       return {};
     },
-    getUploadFileLimitError: () => null, getUploadApiBase: async () => '',
+    getUploadFileLimitError: () => null, getUploadApiBase: async () => '', readErrorBody,
     normalizeUploadPayload: () => ({ file, fields: { projectId: 7 }, formData: null }),
     isVideoFile: () => true,
     uploadViaApi: async () => assert.fail('video bytes must not fall back to a second upload'),
@@ -101,6 +107,95 @@ test('multipart slices and ETags stay ordered across out-of-order replies and bo
     assert.ok(loaded.every((value, i) => value <= file.size && (i === 0 || loaded[i - 1] <= value)));
     assert.equal(loaded.at(-1), file.size);
     assert.deepEqual(fixture.progress.slice(-2).map(event => event.phase), ['completing', 'done']);
+  }
+});
+
+test('36 slow 32 MiB parts renew the pending batch tail without retransmitting completed parts', async () => {
+  const sliceSize = 32 * 1024 ** 2;
+  let now = 0;
+  const signatures = new Map(), wave = [], confirmations = [];
+  const fixture = multipartFixture('direct', makeVideo(sliceSize * 36), {
+    sliceSize,
+    now: () => now,
+    initExpiresIn: 3600,
+    sign: ({ sessionId, partNumbers }) => ({
+      sessionId,
+      parts: partNumbers.map(partNumber => {
+        const uploadUrl = '/signed/' + partNumber + '?issued=' + now;
+        signatures.set(uploadUrl, now + 900000);
+        return { partNumber, uploadUrl, expiresIn: 900 };
+      }),
+    }),
+    write: ({ url }, number) => new Promise(resolve => {
+      const expired = now >= signatures.get(url);
+      wave.push(() => resolve({
+        status: expired ? 403 : 200,
+        responseText: expired ? '<Code>AccessDenied</Code><Message>Request has expired</Message>' : '',
+        headers: 'etag: tag-' + number,
+      }));
+      if (wave.length === 3) {
+        now += 101000;
+        wave.splice(0).forEach(finish => finish());
+      }
+    }),
+    async confirm(data) {
+      confirmations.push(data);
+      if (confirmations.length === 1) throw new TypeError('lost completion receipt');
+      return { id: 81 };
+    },
+  });
+
+  assert.equal((await fixture.upload()).id, 81);
+  assert.equal(fixture.parts.length, 36);
+  const numbered = fixture.parts.map(part => Number(new URL(part.url, 'http://fixture').pathname.split('/').pop()));
+  assert.equal(new Set(numbered).size, 36);
+  const signed = fixture.api.filter(call => call.path.endsWith('/parts')).map(call => Array.from(call.data.partNumbers));
+  assert.deepEqual(signed, [
+    Array.from({ length: 12 }, (_, i) => 1 + i),
+    Array.from({ length: 12 }, (_, i) => 13 + i),
+    Array.from({ length: 12 }, (_, i) => 25 + i),
+    [10, 11, 12], [22, 23, 24], [34, 35, 36],
+  ]);
+  assert.ok(fixture.parts.some(part => part.url === '/signed/10?issued=909000'));
+  assert.deepEqual(confirmations[0], confirmations[1]);
+  assert.equal(confirmations[0].sessionId, 'session');
+  assert.deepEqual(Array.from(confirmations[0].parts, ({ partNumber, etag }) => [partNumber, etag]),
+    Array.from({ length: 36 }, (_, i) => [i + 1, 'tag-' + (i + 1)]));
+  assert.equal(fixture.api.filter(call => call.path.endsWith('/init')).length, 1);
+  assert.ok(fixture.api.every(call => !call.path.endsWith('/abort')));
+});
+
+test('an expired storage signature retries just that part once even when a legacy receipt omits expiry', async () => {
+  let signed = 0;
+  const fixture = multipartFixture('direct', makeVideo(partSize * 2), {
+    sign: ({ partNumbers }) => ({ parts: partNumbers.map(partNumber =>
+      ({ partNumber, uploadUrl: '/signed/' + partNumber + '?signature=' + ++signed })) }),
+    write: async ({ url }, number) => number === 2 && signed === 2
+      ? { status: 403, responseText: '<Error><Code>RequestExpired</Code></Error>' }
+      : { status: 200, headers: 'etag: tag-' + new URL(url, 'http://fixture').searchParams.get('signature') },
+  });
+  assert.equal((await fixture.upload()).id, 28);
+  assert.deepEqual(fixture.parts.map(part => part.url), ['/signed/1?signature=1', '/signed/2?signature=2', '/signed/2?signature=3']);
+  assert.equal(fixture.parts[1].body, fixture.parts[2].body);
+  const calls = fixture.api.filter(call => call.path.endsWith('/parts'));
+  assert.deepEqual(calls.map(call => Array.from(call.data.partNumbers)), [[1, 2], [2]]);
+  const completion = fixture.api.find(call => call.path.endsWith('/complete'));
+  assert.deepEqual(Array.from(completion.data.parts, part => part.etag), ['tag-1', 'tag-3']);
+});
+
+test('storage access denial is terminal and repeated expiration has a bounded retry', async () => {
+  for (const [message, attempts] of [
+    ['<Error><Code>AccessDenied</Code><Message>Access Denied</Message></Error>', 1],
+    ['<Error><Code>AccessDenied</Code><Message>Request has expired</Message></Error>', 2],
+  ]) {
+    const fixture = multipartFixture('direct', makeVideo(17), {
+      write: async () => ({ status: 403, responseText: message }),
+    });
+    await assert.rejects(fixture.upload(), { status: 403 });
+    assert.equal(fixture.parts.length, attempts);
+    assert.equal(fixture.api.filter(call => call.path.endsWith('/parts')).length, attempts);
+    assert.equal(fixture.api.filter(call => call.path.endsWith('/abort')).length, 1);
+    assert.ok(fixture.api.every(call => !call.path.endsWith('/complete')));
   }
 });
 

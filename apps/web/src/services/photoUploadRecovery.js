@@ -1,4 +1,7 @@
+import sha256 from 'hash.js/lib/hash/sha/256.js';
+
 const storageKey = 'mamage:photo-upload-recovery:v1';
+const pendingKey = 'mamage:photo-upload-pending:v1:';
 const lifetime = 2 * 60 * 60 * 1000;
 const maxEntries = 256;
 const maxFileSize = 30 * 1024 * 1024;
@@ -7,8 +10,10 @@ let digestQueue = Promise.resolve();
 let digestWorker, workerIdleTimer;
 let workerUnavailable = false;
 
+const validRequestId = value => typeof value === 'string' && /^[\da-f-]{32,36}$/i.test(value);
+const pendingId = id => sha256().update(id).digest('hex');
 const fullDigest = value => typeof value === 'string' && /^[\da-f]{64}$/i.test(value);
-export const canReplayPhotoUpload = record => record?.version === 2 && fullDigest(record.fingerprint);
+export const canReplayPhotoUpload = record => record?.version === 2 && fullDigest(record.fingerprint) && record.expires > Date.now();
 const canFingerprint = file => file?.size > 0 && file.size <= maxFileSize && (typeof globalThis.crypto?.subtle?.digest === 'function' || (!workerUnavailable && typeof Worker === 'function'));
 
 const positiveId = value => /^[1-9]\d{0,15}$/.test(String(value));
@@ -18,27 +23,38 @@ export function photoUploadRecoveryScope(userId, organizationId, unitId, project
   if (![userId, organizationId, projectId].every(positiveId) || !token) return null;
   const workspace = String(unitId || 'legacy');
   if (workspace !== 'legacy' && !positiveId(workspace)) return null;
-  const scope = { key: [userId, organizationId, workspace, projectId].join(':'), workspace, token };
+  const key = [userId, organizationId, workspace, projectId].join(':');
+  const storageScope = pendingId(key);
+  const scope = { key, workspace, token, storageScope, pendingPrefix: pendingKey + storageScope + ':' };
   return {
     ...scope,
     canFingerprint,
     fingerprint: photoRecoveryFingerprint,
     completeFingerprint: (id, fingerprint) => completeFingerprint(scope, id, fingerprint),
     read: () => readPhotoUploadRecovery(scope),
+    assertNewUpload() {
+      if (readPhotoUploadRecovery(scope)?.some(item => item.manualOnly)) {
+        const message = '有其他标签页或已过期的上传待核对，请重新打开上传面板核对';
+        throw Object.assign(new Error(message), { userMessage: message });
+      }
+    },
     remember: (id, fingerprint, section) => rememberPhotoUpload(scope, id, fingerprint, section),
     forget: ids => forgetPhotoUploads(scope, ids),
   };
+}
+
+function inScope(entry, scope) {
+  return entry.scope === scope.storageScope || entry.scope === scope.key;
 }
 
 function journal() {
   const storage = globalThis.sessionStorage;
   const raw = storage.getItem(storageKey);
   const entries = raw === null ? [] : JSON.parse(raw);
-  const now = Date.now();
   return { storage, raw, entries: (Array.isArray(entries) ? entries : []).filter(item =>
-    typeof item?.scope === 'string' && /^[\da-f-]{32,36}$/i.test(item.id) &&
-    (fullDigest(item.fingerprint) || (item.version === 2 && item.fingerprint === null)) && validSection(item.section) &&
-    item.expires > now && item.expires <= now + lifetime).slice(-maxEntries) };
+    typeof item?.scope === 'string' && validRequestId(item.id) &&
+    (fullDigest(item.fingerprint) || item.fingerprint === null) && validSection(item.section) &&
+    Number.isFinite(item.expires) && item.expires <= Date.now() + lifetime).slice(-maxEntries) };
 }
 
 function writeJournal(storage, entries) {
@@ -46,43 +62,112 @@ function writeJournal(storage, entries) {
   else storage.removeItem(storageKey);
 }
 
-function readPhotoUploadRecovery(scope) {
-  if (!scope) return [];
+function openPendingMarkers(scope) {
   try {
-    const { storage, raw, entries } = journal();
-    if (raw !== null && (entries.length ? JSON.stringify(entries) !== raw : true)) {
-      writeJournal(storage, entries);
+    const storage = globalThis.localStorage;
+    const ids = new Set();
+    for (let i = 0; i < storage.length; i++) {
+      const key = storage.key(i);
+      if (!key?.startsWith(scope.pendingPrefix)) continue;
+      const id = key.slice(scope.pendingPrefix.length);
+      if (fullDigest(id)) ids.add(id);
     }
-    return entries.filter(item => item.scope === scope.key);
+    return { storage, ids };
   } catch { return null; }
 }
 
+function sharePendingMarker(scope, pending, id) {
+  if (!pending) return false;
+  try {
+    // One key per request avoids replacing another tab's journal. There is no
+    // file data, digest, destination section or token in the shared marker.
+    pending.storage.setItem(scope.pendingPrefix + id, '1');
+    pending.ids.add(id);
+    return true;
+  } catch { return false; }
+}
+
+function readPhotoUploadRecovery(scope) {
+  const pending = openPendingMarkers(scope);
+  const manual = id => ({ id, manualOnly: true });
+  try {
+    const { storage, raw, entries } = journal();
+    const retained = [];
+    const visible = new Map();
+    for (let entry of entries) {
+      if (!inScope(entry, scope)) {
+        retained.push(entry);
+        continue;
+      }
+      // An acknowledgement or explicit discard may have happened in another tab.
+      const marker = pendingId(entry.id);
+      if (entry.scope !== scope.storageScope) entry = { ...entry, scope: scope.storageScope };
+      if (entry.shared && pending && !pending.ids.has(marker)) continue;
+      if (!entry.shared && sharePendingMarker(scope, pending, marker)) entry = { ...entry, shared: true };
+      if (entry.expires <= Date.now()) {
+        // Keep the warning, and retire the digest once exact replay expires.
+        if (!entry.shared || !pending) retained.push({ ...entry, fingerprint: null, section: '' });
+        visible.set(marker, manual(entry.id));
+        continue;
+      }
+      retained.push(entry);
+      visible.set(marker, entry);
+    }
+    if (raw !== null && (retained.length ? JSON.stringify(retained) !== raw : true)) writeJournal(storage, retained);
+    for (const id of pending?.ids || []) if (!visible.has(id)) visible.set(id, manual(id));
+    return [...visible.values()];
+  } catch {
+    return pending?.ids.size ? [...pending.ids].map(manual) : null;
+  }
+}
+
 function rememberPhotoUpload(scope, id, fingerprint, section) {
-  if (!scope || (fingerprint !== null && !fullDigest(fingerprint)) || !validSection(section) || !/^[\da-f-]{32,36}$/i.test(id)) return false;
+  if ((fingerprint !== null && !fullDigest(fingerprint)) || !validSection(section) || !validRequestId(id)) return false;
   try {
     const { storage, entries } = journal();
-    if (entries.some(item => item.scope === scope.key && item.id === id)) return true;
+    if (entries.some(item => inScope(item, scope) && item.id === id)) return true;
     if (entries.length >= maxEntries) return false;
-    writeJournal(storage, [...entries, { scope: scope.key, id, fingerprint, section, version: 2, expires: Date.now() + lifetime }]);
+    const pending = openPendingMarkers(scope);
+    const marker = pendingId(id);
+    const shared = sharePendingMarker(scope, pending, marker);
+    const entry = {
+      scope: scope.storageScope, id, fingerprint, section, version: 2, expires: Date.now() + lifetime, shared,
+    };
+    try {
+      writeJournal(storage, [...entries, entry]);
+    } catch (error) {
+      if (shared) pending.storage.removeItem(scope.pendingPrefix + marker);
+      throw error;
+    }
     return true;
   } catch { return false; }
 }
 
 function forgetPhotoUploads(scope, ids) {
-  if (!scope) return false;
+  let removedShared = false;
+  const markers = ids && new Set([...ids].map(id => validRequestId(id) ? pendingId(id) : id));
   try {
+    const pending = openPendingMarkers(scope);
+    if (pending) {
+      for (const id of pending.ids) {
+        if (!markers || markers.has(id)) {
+          pending.storage.removeItem(scope.pendingPrefix + id);
+          removedShared = true;
+        }
+      }
+    }
     const { storage, entries } = journal();
-    writeJournal(storage, entries.filter(item => item.scope !== scope.key || (ids && !ids.has(item.id))));
+    writeJournal(storage, entries.filter(item => !inScope(item, scope) || (markers && !markers.has(pendingId(item.id)))));
     return true;
-  } catch { return false; }
+  } catch { return removedShared; }
 }
 
 function completeFingerprint(scope, id, fingerprint) {
   if (!fullDigest(fingerprint)) return;
   try {
     const { storage, entries } = journal();
-    const entry = entries.find(item => item.scope === scope.key && item.id === id && item.version === 2);
-    if (entry?.fingerprint !== null) return;
+    const entry = entries.find(item => inScope(item, scope) && item.id === id && item.version === 2);
+    if (entry?.fingerprint !== null || entry.expires <= Date.now()) return;
     entry.fingerprint = fingerprint;
     writeJournal(storage, entries);
   } catch { /* The unfinished record remains for manual review when storage allows it. */ }

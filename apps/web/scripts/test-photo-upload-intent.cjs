@@ -465,7 +465,7 @@ test('ordinary upload journals a scoped key, hashes alongside sending, and clear
   assert.equal(values.size, 0);
 });
 
-test('storage denial preserves normal upload, and video, direct and large files create no recovery record', async t => {
+test('storage denial preserves normal upload; large ordinary photos get manual review only', async t => {
   const scope = recovery.photoUploadRecoveryScope(7, 2, 1, 7, 'fixture');
   const values = tempSessionStorage(t);
   const { ctx, posts, direct, allowDirect } = harness();
@@ -479,7 +479,16 @@ test('storage denial preserves normal upload, and video, direct and large files 
     slice() { assert.fail('large files must not be sampled'); },
   });
   Object.defineProperty(large, 'size', { value: 31 * 1024 * 1024 });
+  ctx.reply = () => {
+    const [record] = scope.read();
+    assert.ok(record);
+    assert.equal(record.fingerprint, null);
+    assert.equal(recovery.canReplayPhotoUpload(record), false);
+    return success(19);
+  };
   await ctx.uploadPhotos({ file: large, projectId: 7 }, options);
+  assert.equal(values.size, 0);
+  ctx.reply = () => success(19);
   Object.defineProperty(globalThis, 'sessionStorage', { configurable: true, get() { throw new Error('denied'); } });
   await ctx.uploadPhotos({ file: newPhoto(), projectId: 7 }, options);
   assert.equal(posts.length, 3);
@@ -496,7 +505,7 @@ test('storage denial preserves normal upload, and video, direct and large files 
   assert.equal(values.size, 0);
 });
 
-test('discard and expiration only clear the applicable short-lived recovery records', async t => {
+test('discard and expiration isolate recovery records and expired uploads still require review', async t => {
   const values = tempSessionStorage(t);
   const original = recovery.photoUploadRecoveryScope(7, 2, 1, 7, 'fixture');
   const otherAlbum = recovery.photoUploadRecoveryScope(7, 2, 1, 8, 'fixture');
@@ -510,6 +519,10 @@ test('discard and expiration only clear the applicable short-lived recovery reco
   assert.equal(otherAlbum.read()[0].id, otherId);
   const [[key, saved]] = values;
   values.set(key, JSON.stringify(JSON.parse(saved).map(record => ({ ...record, expires: Date.now() - 1 }))));
+  assert.deepEqual(otherAlbum.read(), [{ id: otherId, manualOnly: true }]);
+  assert.throws(() => otherAlbum.assertNewUpload(), /待核对/);
+  assert.doesNotMatch([...values.values()][0], new RegExp(fingerprint));
+  assert.ok(otherAlbum.forget(new Set([otherId])));
   assert.deepEqual(otherAlbum.read(), []);
   assert.equal(values.size, 0);
 });
@@ -596,7 +609,7 @@ test('without Web Crypto or Worker, normal uploads still work and keep same-page
   const values = tempSessionStorage(t);
   const found = Object.getOwnPropertyDescriptor(globalThis, 'crypto');
   const worker = Object.getOwnPropertyDescriptor(globalThis, 'Worker');
-  Object.defineProperty(globalThis, 'crypto', { configurable: true, value: { randomUUID: () => 'fixture-id' } });
+  Object.defineProperty(globalThis, 'crypto', { configurable: true, value: { randomUUID: () => '123e4567-e89b-12d3-a456-426614174000' } });
   Object.defineProperty(globalThis, 'Worker', { configurable: true, value: undefined });
   t.after(() => {
     Object.defineProperty(globalThis, 'crypto', found);
@@ -606,9 +619,14 @@ test('without Web Crypto or Worker, normal uploads still work and keep same-page
   const scope = recovery.photoUploadRecoveryScope(7, 2, 1, 7, 'fixture');
   const { ctx, posts } = harness();
   ctx.reply = () => { throw timeout(); };
-  await assert.rejects(ctx.uploadPhotos({ file: newPhoto(), projectId: 7 }, { recoveryScope: scope }),
-    error => error.uploadReceiptPending && /未保存刷新恢复记录/.test(error.userMessage));
+  const file = newPhoto();
+  await assert.rejects(ctx.uploadPhotos({ file, projectId: 7 }, { recoveryScope: scope }), { uploadReceiptPending: true });
   assert.equal(posts.length, 2);
+  assert.equal(values.size, 1);
+  assert.equal(recovery.canReplayPhotoUpload(scope.read()[0]), false);
+  ctx.reply = () => success(77);
+  assert.equal((await ctx.uploadPhotos({ file, projectId: 7 }, { recoveryScope: scope })).id, 77);
+  assert.equal(posts[0].id, posts[2].id);
   assert.equal(values.size, 0);
 });
 
@@ -634,4 +652,105 @@ test('a 54-file selection serializes full-file hashing and bounds each digest in
   assert.equal(peak, 1);
   assert.equal(calls, 54);
   assert.ok(inputLimit >= bytes.length && inputLimit < bytes.length + 100);
+});
+
+
+test('a same-page unclassified receipt can be confirmed without moving the photo or needing storage', async () => {
+  const { ctx, posts, rows } = harness();
+  const file = newPhoto();
+  const staging = ctx.useUploadStaging();
+  const uploadScope = ctx.photoUploadScope();
+  const options = { projectId: 7, uploadScope };
+  ctx.reply = () => { throw timeout(); };
+  const [unknown] = await ctx.uploadFileGroups(new Map([['', [file]]]), options);
+  await staging.add([file], '', false);
+  staging.applyResults([unknown]);
+  const [pending] = rows();
+  assert.equal(pending.sectionId, '');
+  assert.equal(pending.needsReceipt, true);
+  assert.equal(pending.recovery.samePage, true);
+  assert.equal(rows().some(row => !row.sectionId && !row.recovery), false, 'the album confirm button is enabled');
+  staging.assign(pending.key, '4');
+  assert.equal(rows()[0].sectionId, '');
+  const recoveryRecords = new Map([[file, pending.recovery]]);
+  const wrongFile = newPhoto();
+  const [wrong] = await ctx.uploadFileGroups(new Map([['', [wrongFile]]]), {
+    ...options, recoveryRecords: new Map([[wrongFile, pending.recovery]]),
+  });
+  assert.equal(wrong.error.uploadReceiptPending, true);
+  assert.equal(posts.length, 2);
+
+  ctx.reply = () => success(77);
+  const result = await ctx.uploadFileGroups(ctx.stagedFilesBySection(rows(), true), { ...options, recoveryRecords });
+  assert.equal(result[0].id, 77);
+  assert.equal(posts[2].id, posts[0].id);
+  assert.equal(posts[2].fields.timelineSectionId, undefined);
+  assert.equal(staging.applyResults(result), 0);
+});
+
+test('tabs share only unresolved markers and can deliberately upload the same file after acknowledgement', async t => {
+  const restore = name => {
+    const descriptor = Object.getOwnPropertyDescriptor(globalThis, name);
+    t.after(() => descriptor ? Object.defineProperty(globalThis, name, descriptor) : delete globalThis[name]);
+  };
+  restore('sessionStorage');
+  restore('localStorage');
+  const firstTab = new Map(), secondTab = new Map(), local = new Map();
+  let tab = firstTab;
+  const storage = values => ({
+    get length() { return values.size; },
+    key: i => [...values.keys()][i] ?? null,
+    getItem: key => values.get(key) ?? null,
+    setItem: (key, value) => values.set(key, value),
+    removeItem: key => values.delete(key),
+  });
+  Object.defineProperty(globalThis, 'sessionStorage', { configurable: true, get: () => storage(tab) });
+  Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: storage(local) });
+  const first = harness(), second = harness(), scope = recovery.photoUploadRecoveryScope(7, 2, 1, 7, 'fixture');
+  const file = newPhoto();
+  first.ctx.reply = () => { throw timeout(); };
+  await assert.rejects(first.ctx.uploadPhotos({ file, projectId: 7 }, { recoveryScope: scope }), { uploadReceiptPending: true });
+  const digest = await scope.fingerprint(file);
+  const [own] = scope.read();
+  assert.equal(recovery.canReplayPhotoUpload(own), true);
+  const shared = JSON.stringify([...local]);
+  for (const secret of [own.id, digest, '7:2:1:7', 'fixture', file.name]) assert.ok(!shared.includes(secret));
+
+  tab = secondTab;
+  const [foreign] = scope.read();
+  assert.equal(foreign.manualOnly, true);
+  assert.equal(recovery.canReplayPhotoUpload(foreign), false);
+  assert.equal(foreign.fingerprint, undefined);
+  assert.deepEqual(recovery.photoUploadRecoveryScope(8, 2, 1, 7, 'other-user').read(), []);
+  assert.deepEqual(recovery.photoUploadRecoveryScope(7, 2, 2, 7, 'fixture').read(), []);
+  second.ctx.reply = () => success(29);
+  await assert.rejects(second.ctx.uploadPhotos({ file: newPhoto(), projectId: 7 }, { recoveryScope: scope }), /待核对/);
+  second.allowDirect();
+  await assert.rejects(second.ctx.uploadPhotos({ file: newPhoto(), projectId: 7 }, { recoveryScope: scope }), /待核对/);
+  assert.equal(second.posts.length, 0);
+  assert.equal(second.direct.length, 0);
+
+  tab = firstTab;
+  first.ctx.reply = () => success(29);
+  await first.ctx.uploadPhotos({ file, projectId: 7 }, { recoveryScope: scope });
+  assert.equal(first.posts.at(-1).id, own.id);
+  assert.equal(local.size, 0);
+
+  tab = secondTab;
+  assert.deepEqual(scope.read(), []);
+  await second.ctx.uploadPhotos({ file: newPhoto(), projectId: 7 }, { recoveryScope: scope });
+  assert.equal(second.direct.length, 1, 'confirmed photos may be deliberately selected again');
+  const freshOrdinary = harness();
+  freshOrdinary.ctx.reply = () => success(30);
+  await freshOrdinary.ctx.uploadPhotos({ file: newPhoto(), projectId: 7 }, { recoveryScope: scope });
+  assert.notEqual(freshOrdinary.posts[0].id, own.id, 'a deliberate new selection gets a new receipt key');
+
+  tab = firstTab;
+  const waiting = createClientRequestId();
+  assert.equal(scope.remember(waiting, digest, ''), true);
+  tab = secondTab;
+  assert.ok(scope.forget(new Set(scope.read().map(record => record.id))));
+  tab = firstTab;
+  assert.deepEqual(scope.read(), [], 'discard from the other tab must not resurrect the local copy');
+  assert.equal(local.size, 0);
 });

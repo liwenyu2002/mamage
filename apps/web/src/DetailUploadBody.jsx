@@ -104,7 +104,7 @@ export default function DetailUploadBody({
               }} />
               <button type="button" disabled={uploading || selectingRecovery} onClick={() => recoveryInput.current?.click()}>重新选择原照片</button>
             </>}
-            {manualRecoveryCount > 0 && <p>{manualRecoveryCount} 条记录缺少完整文件摘要。请先到原环节人工核对，再放弃恢复。</p>}
+            {manualRecoveryCount > 0 && <p>{manualRecoveryCount} 条上传需人工核对，可能来自其他标签页，或已超过恢复时限。请到原相册核对后再放弃恢复。</p>}
             {recoveryHint && <p>{recoveryHint}</p>}
             <button type="button" disabled={uploading || selectingRecovery} onClick={onDiscardRecovery}>放弃恢复</button>
           </div>

@@ -171,8 +171,11 @@ export default function useUploadStaging() {
         if (result?.status === 'fulfilled' || result?.error?.uploadRecoveryMismatch) release(row);
         else if (result?.error?.uploadCompletionUnknown) {
           release(row);
-          next.push({...row, preview:'', needsReceipt: Boolean(result.error.uploadReceiptPending),
-            needsReview: !result.error.uploadReceiptPending});
+          const needsReceipt = Boolean(result.error.uploadReceiptPending);
+          const id = result.error.photoUploadRequestId;
+          // ProjectDetail treats a recovery row as assigned even if its original destination was unclassified.
+          const recovery = row.recovery || (needsReceipt && !row.sectionId && id ? { id, samePage: true } : undefined);
+          next.push({...row, preview:'', recovery, needsReceipt, needsReview: !needsReceipt});
         } else if (result?.error?.uploadReceiptRejected && row.needsReceipt) {
           next.push({ ...row, needsReceipt: false, recovery: undefined });
         } else next.push(row);

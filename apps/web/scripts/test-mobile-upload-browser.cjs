@@ -589,6 +589,8 @@ async function refreshRecovery() {
   const photo = (name, buffer = png) => ({ ...media[0], name, buffer });
   const acknowledged = photo('confirmed-fixture.png');
   const pending = photo('pending-fixture.png', Buffer.concat([png, Buffer.alloc(128 * 1024)]));
+  const unclassified = photo('unclassified-fixture.png');
+  let unclassifiedPosts = 0;
   const album = () => ({ id: 9001, unitId: 1, title: 'Local album', adminId: 7,
     timelineEnabled: true, timelineSections: sections.slice(0, 2),
     images: Array.from(records.values(), row => row.photo) });
@@ -615,16 +617,19 @@ async function refreshRecovery() {
         assert.equal(form.get('projectId'), '9001');
         assert.match(key, /^[a-f\d-]{32,36}$/);
         const stored = records.get(key);
+        const loseUnclassifiedReceipt = file.name === unclassified.name && ++unclassifiedPosts <= 2;
         if (stored) {
           if (stored.hash !== hash || stored.section !== section || stored.photo.title !== file.name) {
             return route.fulfill({ status: 409, json: { error: 'UPLOAD_REQUEST_CHANGED' } });
           }
+          if (loseUnclassifiedReceipt) return route.fulfill({ status: 502, json: {} });
           return route.fulfill({ json: stored.photo });
         }
         const row = { id: records.size + 100, projectId: 9001, unitId: 1, photographerId: 7,
           type: 'normal', title: file.name, timelineSectionId: Number(section), aiStatus: 'skipped',
           url: '/api/image/fixture.png', thumbUrl: '/api/image/fixture.png' };
         records.set(key, { hash, section, photo: row });
+        if (loseUnclassifiedReceipt) return route.fulfill({ status: 502, json: {} });
         if (file.name === pending.name) {
           // The server has committed, but the original document must never receive this response.
           await blockedResponse;
@@ -666,8 +671,19 @@ async function refreshRecovery() {
       for (let i = 0; i < 150 && records.size < 2; i++) await page.waitForTimeout(20);
       assert.equal(records.size, 2);
       const saved = await page.evaluate(key => sessionStorage.getItem(key), storageKey);
-      assert.deepEqual(Object.keys(JSON.parse(saved)[0]).sort(), ['expires', 'fingerprint', 'id', 'scope', 'section', 'version']);
+      assert.deepEqual(Object.keys(JSON.parse(saved)[0]).sort(), ['expires', 'fingerprint', 'id', 'scope', 'section', 'shared', 'version']);
       assert.doesNotMatch(saved, /fixture|\.png|Bearer/);
+      const otherTab = await context.newPage();
+      try {
+        await otherTab.goto(base + '/?projectId=9001');
+        assert.equal(await otherTab.evaluate(key => sessionStorage.getItem(key), storageKey), null);
+        await otherTab.getByRole('navigation', { name: '相册底部操作' })
+          .getByRole('button', { name: '上传照片或视频', exact: true }).click();
+        const otherModal = otherTab.getByRole('dialog', { name: '上传照片与视频' });
+        await otherModal.getByText(/上传需人工核对/).waitFor();
+        assert.equal(await otherModal.getByRole('button', { name: '重新选择原照片' }).count(), 0);
+        assert.equal(posts.length, 2);
+      } finally { await otherTab.close(); }
       await page.reload();
       unblock();
       await open();
@@ -717,16 +733,32 @@ async function refreshRecovery() {
       await page.evaluate(({ storageKey, saved }) => {
         const [legacy] = JSON.parse(saved);
         delete legacy.version;
+        delete legacy.shared;
+        legacy.scope = '7:2:1:9001';
         sessionStorage.setItem(storageKey, JSON.stringify([legacy]));
       }, { storageKey, saved });
       await open();
-      await modal.getByText(/缺少完整文件摘要/).waitFor();
+      await modal.getByText(/上传需人工核对/).waitFor();
       assert.equal(await modal.getByRole('button', { name: '重新选择原照片' }).count(), 0);
       await modal.getByRole('button', { name: '放弃恢复', exact: true }).click();
       assert.equal(await page.evaluate(key => sessionStorage.getItem(key), storageKey), null);
       assert.equal(posts.length, 3);
+      await modal.getByRole('button', { name: '取消', exact: true }).click();
+      await modal.waitFor({ state: 'hidden' });
+      await page.evaluate(({ name, data }) => {
+        const transfer = new DataTransfer();
+        transfer.items.add(new File([Uint8Array.from(atob(data), byte => byte.charCodeAt(0))], name, { type: 'image/png' }));
+        document.body.dispatchEvent(new DragEvent('drop', { bubbles: true, cancelable: true, dataTransfer: transfer }));
+      }, { name: unclassified.name, data: unclassified.buffer.toString('base64') });
+      await modal.getByRole('button', { name: '核对并重试', exact: true }).click();
+      await modal.waitFor({ state: 'hidden' });
+      const unclassifiedRequests = posts.filter(post => post.name === unclassified.name);
+      assert.equal(unclassifiedRequests.length, 3);
+      assert.equal(new Set(unclassifiedRequests.map(post => post.key)).size, 1);
+      assert.ok(unclassifiedRequests.every(post => post.section === null));
+      assert.equal(records.size, 3);
       assert.deepEqual(errors, []);
-      console.log('PASS: real browser reload after commit, scoped reselection, original key and section, dock guard, 2 writes / 3 posts');
+      console.log('PASS: real browser refresh recovery, cross-tab review and unclassified retry preserve the original request');
     } catch (error) {
       console.error({ errors, posts, text: (await page.locator('body').innerText()).slice(0, 1500) });
       throw error;

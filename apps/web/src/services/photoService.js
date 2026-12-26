@@ -1002,12 +1002,17 @@ async function uploadOrdinaryPhoto(file, formData, signature, scope, options) {
   assertPhotoUploadScope(scope);
   const previous = matchingPhotoUploadIntent(file, signature, scope);
   if (!previous) assertPhotoUploadDestination(file);
-  const { recoveryScope, recoveryRecord } = options;
+  const { recoveryScope, recoveryRecord: selectedRecovery } = options;
   const section = formData.get('timelineSectionId') || '';
   // Only the existing album uploader can restore requests, and it sends just album and section.
-  const canRecover = recoveryScope && recoveryScope.token === scope.token && recoveryScope.workspace === scope.workspace
+  const canRecover = recoveryScope && recoveryScope.token === scope.token && recoveryScope.workspace === (scope.workspace || 'legacy')
     && recoveryScope.key.endsWith(':' + formData.get('projectId'))
     && Array.from(formData.keys()).every(key => ['file', 'projectId', 'timelineSectionId'].includes(key));
+  const recoveryRecord = selectedRecovery?.samePage ? undefined : selectedRecovery;
+  if (selectedRecovery?.samePage && (!previous?.needsReceipt || previous.id !== selectedRecovery.id || section !== '')) {
+    throw pendingPhotoReceipt(new Error('原上传已失效，请先在相册中核对'));
+  }
+  if (!previous && !recoveryRecord && canRecover) recoveryScope.assertNewUpload();
   if (recoveryRecord && (!canRecover || recoveryRecord.section !== section
       || (previous && previous.id !== recoveryRecord.id))) {
     throw pendingPhotoReceipt(new Error('请在原工作区和环节核对上传'));
@@ -1031,16 +1036,17 @@ async function uploadOrdinaryPhoto(file, formData, signature, scope, options) {
           if (recoveryRecord) {
             const saved = recoveryScope.read()?.find(item => item.id === recoveryRecord.id);
             if (saved?.version !== 2 || !saved.fingerprint || saved.section !== section
-                || await recoveryScope.fingerprint(file) !== saved.fingerprint) {
+                || await recoveryScope.fingerprint(file) !== saved.fingerprint
+                || !recoveryScope.read()?.some(item => item.id === saved.id && item.fingerprint === saved.fingerprint)) {
               throw Object.assign(new Error('恢复记录已失效或文件不匹配，请核对原环节'), { uploadRecoveryMismatch: true });
             }
             signal.throwIfAborted();
             assertPhotoUploadScope(scope);
             intent.journalSaved = true;
-          } else if (recoveryScope.canFingerprint(file)) {
-            // Hash alongside the request. A refresh before the digest is ready allows manual review only.
+          } else {
+            // Record the pending receipt even when this browser cannot hash the file.
             intent.journalSaved = recoveryScope.remember(intent.id, null, section);
-            if (intent.journalSaved) {
+            if (intent.journalSaved && recoveryScope.canFingerprint(file)) {
               void recoveryScope.fingerprint(file).then(digest => recoveryScope.completeFingerprint(intent.id, digest));
             }
           }
@@ -1091,7 +1097,9 @@ async function uploadOrdinaryPhoto(file, formData, signature, scope, options) {
     }
     if (!intent.needsReceipt || error.uploadRecoveryMismatch) throw error;
     // Abort reasons can be reused by callers, so keep this classification on a fresh error.
-    const pending = Object.assign(new Error(error.message), { name: error.name, status: error.status, code: error.code, cause: error });
+    const pending = Object.assign(new Error(error.message), {
+      name: error.name, status: error.status, code: error.code, cause: error, photoUploadRequestId: intent.id,
+    });
     throw pendingPhotoReceipt(pending, canRecover && !intent.journalSaved
       ? '上传结果待核对。此文件未保存刷新恢复记录，请留在本页按原环节重试。' : undefined);
   }).finally(() => {
@@ -1209,8 +1217,27 @@ async function uploadVideoMultipart(init, file, { onProgress, uploadApiBase = ''
     const parts = new Array(partCount);
     let loaded = 0;
     let nextPartNumber = 1;
+    const signParts = async partNumbers => {
+      const requestedAt = Date.now();
+      const receipt = await requestUploadJson('/api/upload/video/direct/parts', {
+        scope, signal, method: 'POST', data: { sessionId, partNumbers },
+      }, uploadApiBase);
+      const targets = new Map((Array.isArray(receipt?.parts) ? receipt.parts : []).map(target => {
+        const ttl = Number(target?.expiresIn ?? init.expiresIn) * 1000;
+        // Allow for request latency and a short margin before handing the URL to storage.
+        const renewAt = Number.isFinite(ttl) && ttl > 0 ? requestedAt + ttl - Math.min(30000, ttl / 10) : Infinity;
+        return [Number(target?.partNumber), { url: target?.uploadUrl, renewAt }];
+      }));
+      if ((receipt?.sessionId != null && receipt.sessionId !== sessionId) ||
+          partNumbers.some(number => typeof targets.get(number)?.url !== 'string' || !targets.get(number).url)) {
+        throw new Error('DIRECT_VIDEO_PART_URL_MISSING');
+      }
+      return targets;
+    };
+
     const uploadPart = async (partNumber, uploadUrl, isStopped) => {
-      if (!uploadUrl) throw new Error('DIRECT_VIDEO_PART_URL_MISSING');
+      let url = uploadUrl;
+      let renewed = false;
       const start = (partNumber - 1) * partSize;
       const body = file.slice(start, Math.min(file.size, start + partSize));
       const index = partNumber - 1;
@@ -1224,7 +1251,7 @@ async function uploadVideoMultipart(init, file, { onProgress, uploadApiBase = ''
       for (let attempt = 1; !isStopped(); attempt++) {
         if (scope) assertPhotoUploadScope(scope);
         const response = await requestWithUploadProgress({
-          url: uploadUrl, method: 'PUT', body, signal, withCredentials: proxy,
+          url, method: 'PUT', body, signal, withCredentials: proxy,
           ...(proxy && { headers: { 'Content-Type': 'application/octet-stream', ...(scope?.headers || sessionHeaders(getToken())) } }),
           onProgress: event => reportPart(event?.loaded),
         });
@@ -1232,6 +1259,14 @@ async function uploadVideoMultipart(init, file, { onProgress, uploadApiBase = ''
           // Only the proxy retries throttling and upstream storage errors on the same part.
           if (proxy && (response.status === 429 || response.status >= 500) && attempt < 4) {
             if (!isStopped()) await new Promise(resolve => setTimeout(resolve, 500 * attempt));
+            continue;
+          }
+          const expiredSignature = !proxy && (response.status === 400 || response.status === 403) &&
+            /<Code>\s*(?:RequestExpired|ExpiredToken|ExpiredSignature)\s*<\/Code>|request (?:has )?expired|expired signature|signature (?:has )?expired/i
+              .test(response.responseText || '');
+          if (expiredSignature && !renewed && !isStopped()) {
+            renewed = true;
+            url = (await signParts([partNumber])).get(partNumber).url;
             continue;
           }
           throw Object.assign(new Error(`${proxy ? 'proxy' : 'direct'} video part upload failed ${response.status}`), {
@@ -1262,18 +1297,12 @@ async function uploadVideoMultipart(init, file, { onProgress, uploadApiBase = ''
         // A worker fetches a batch of signatures but only uploads one part at a time.
         const batch = [];
         while (batch.length < DIRECT_VIDEO_PART_URL_BATCH && nextPartNumber <= partCount) batch.push(nextPartNumber++);
-        const urlData = await requestUploadJson('/api/upload/video/direct/parts', {
-          scope, signal, method: 'POST', data: { sessionId, partNumbers: batch },
-        }, uploadApiBase);
-        if (isStopped()) return;
-        const targets = new Map((Array.isArray(urlData?.parts) ? urlData.parts : [])
-          .map(target => [Number(target?.partNumber), target?.uploadUrl]));
-        if (batch.some(partNumber => typeof targets.get(partNumber) !== 'string' || !targets.get(partNumber))) {
-          throw new Error('DIRECT_VIDEO_PART_URL_MISSING');
-        }
-        for (const partNumber of batch) {
+        let targets = await signParts(batch);
+        for (const [index, partNumber] of batch.entries()) {
           if (isStopped()) return;
-          await uploadPart(partNumber, targets.get(partNumber), isStopped);
+          // Keep completed ETags and renew only the unstarted tail of this worker's batch.
+          if (Date.now() >= targets.get(partNumber).renewAt) targets = await signParts(batch.slice(index));
+          await uploadPart(partNumber, targets.get(partNumber).url, isStopped);
         }
       }
     });
@@ -1407,6 +1436,10 @@ async function uploadPhotos(formDataOrObj, { onProgress, batchRoute, recoverySco
   }
   if (recoveryRecord && video) throw new Error('仅普通照片支持重新选择后核对');
   if (video || (!recoveryRecord && !previous && !batchRoute?.photoProxy && canTryDirectUpload(file))) {
+    if (!video && recoveryScope?.token === scope.token && recoveryScope.workspace === (scope.workspace || 'legacy')
+        && recoveryScope.key.endsWith(':' + photoForm.get('projectId'))) {
+      recoveryScope.assertNewUpload();
+    }
     const direct = video ? uploadViaDirectVideo : uploadViaDirectCos;
     try {
       return await direct(file, fields, {onProgress, uploadApiBase, scope});
