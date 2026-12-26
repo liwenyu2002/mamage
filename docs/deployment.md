@@ -12,8 +12,8 @@
 
 开发分支从最新的 `origin/main` 建立。开发与发布使用同一个提交历史，验收后在干净的 `main` 上执行 `git merge --ff-only <开发分支>`。如果不能快进，先在开发分支合入主线，解决冲突后重新测试。不要在名为 `.local` 的目录里启动 Vite，开发服务器会拒绝加载该路径下的文件。
 
-- `npm run dev` 连接本机 8000 端口的 API。用独立开发数据库配置 `npm run dev:api`。
-- `npm run dev:preview` 保留学校生产数据只读预览。涉及写入的验证使用隔离环境。
+- `npm run dev` 和 `npm run dev:preview` 启动本机前端、API 和独立 MySQL。开发改动只保存在本机。
+- 需要真实数据时按[开发说明](development.md)显式执行 `npm run dev:sync`。同步只读，重启后使用新副本，发布流程不读取开发副本。
 - `npm run test:workspace:isolated` 使用临时 MySQL。CI 同时运行 API、前端、浏览器、部署脚本及 Helm 测试。
 - `npm run release:preflight` 只检查生产机的锁、空间、部署状态和固定基础镜像。
 - `npm run deploy` 从干净主线发布整个版本。需要 Git、可访问仓库及 Actions 的 gh、SSH 和 Node.js。已推送两端时可用 `-- --skip-push`，仍会检查远端和 CI。`-- --verify-only` 只验证已推送的版本与构建产物。

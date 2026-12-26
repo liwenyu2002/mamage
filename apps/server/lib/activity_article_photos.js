@@ -188,4 +188,4 @@ function createMatcher(overrides = {}) {
   };
 }
 
-module.exports = { createMatcher, matchArticlePhotos: createMatcher(), illustrations, best, compare, reduceImage };
+module.exports = { createMatcher, matchArticlePhotos: createMatcher(), illustrations, download, best, compare, reduceImage };

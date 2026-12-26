@@ -108,6 +108,10 @@ ${missing.map(k => `  - ${k}`).join('\n')}
     throw new Error(errorMsg);
   }
 
+  if (process.env.NODE_ENV === 'development' && process.env.MAMAGE_DEV_SOCKET) {
+    console.log('本地开发环境通过必需配置检查');
+    return;
+  }
   // 打印警告（如果有）
   if (warnings.length > 0) {
     console.warn('\n📋 环境配置警告：');

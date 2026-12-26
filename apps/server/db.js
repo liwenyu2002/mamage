@@ -14,8 +14,11 @@ const DB_PORT = parseInt(keys.DB_PORT || '3306', 10) || 3306;
 const DB_USER = keys.DB_USER || 'root';
 const DB_PASSWORD = keys.DB_PASSWORD || '';
 const DB_NAME = keys.DB_NAME || 'mamage';
+const devSocket = process.env.NODE_ENV === 'development' && process.env.MAMAGE_DEV_SOCKET;
 
-if (process.env.LOG_DB_CONFIG === '1' || process.env.NODE_ENV !== 'production') {
+if (devSocket) {
+  console.log('[db] 本机独立 MySQL', DB_NAME);
+} else if (process.env.LOG_DB_CONFIG === '1' || process.env.NODE_ENV !== 'production') {
   console.log('[db] runtime mysql config =', {
     host: DB_HOST,
     port: DB_PORT,
@@ -29,6 +32,7 @@ const DB_CONNECTION_LIMIT = Math.max(1, Number(process.env.DB_CONNECTION_LIMIT |
 const DB_QUEUE_LIMIT = Math.max(0, Number(process.env.DB_QUEUE_LIMIT || 200));
 
 const pool = mysql.createPool({
+  ...(devSocket ? { socketPath: devSocket } : {}),
   host: DB_HOST,
   port: DB_PORT,
   user: DB_USER,

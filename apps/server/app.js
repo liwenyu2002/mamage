@@ -315,4 +315,4 @@ if (require.main === module) startup().catch(error => {
   console.error('[runtime] startup failed:', error?.stack || error);
   void runtime.shutdown('startup-error', 1);
 });
-module.exports = { app, startup };
+module.exports = { app, startup, runtime };

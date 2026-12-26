@@ -1,0 +1,51 @@
+const fs = require('node:fs');
+const path = require('node:path');
+const http = require('node:http');
+const { serverRequire, init, socket, version, catalog } = require('./paths.cjs');
+const { localStorage } = require('./storage.cjs');
+
+init();
+const profile = version(process.env.MAMAGE_DEV_PROFILE);
+if (process.env.NODE_ENV !== 'development' || process.env.MAMAGE_DEV_SOCKET !== socket ||
+    process.env.DB_NAME !== profile.database || process.env.DB_PORT !== '1' || !process.send) {
+  throw Error('Start the isolated API with npm run dev');
+}
+
+// In this child only, allow the private database and loopback HTTP services.
+// Direct web imports, remote workers and integrations have no role in local development.
+const net = require('node:net');
+const connect = net.Socket.prototype.connect;
+net.Socket.prototype.connect = function (...args) {
+  const params = Array.isArray(args[0]) ? args[0][0] : args[0];
+  const allowed = params?.path ? params.path === socket :
+    ['127.0.0.1', '::1', 'localhost'].includes(params?.host || args[1]);
+  if (!allowed) throw Object.assign(Error('Development network isolation'), { code: 'ENETUNREACH' });
+  return connect.apply(this, args);
+};
+
+const storage = serverRequire('./lib/cos_storage');
+Object.assign(storage, localStorage(profile, storage));
+const matcher = serverRequire('./lib/activity_article_photos');
+const article = catalog(profile).article;
+matcher.matchArticlePhotos = matcher.createMatcher({
+  download: async (url, signal) => {
+    const index = article?.urls.indexOf(url) ?? -1;
+    if (index < 0) throw Error('Illustration outside snapshot');
+    return fs.promises.readFile(path.join(profile.snapshot, 'article', String(index)), { signal });
+  },
+});
+
+const { app, runtime } = serverRequire('./app');
+const server = http.createServer((req, res) => {
+  if (req.headers.host !== '127.0.0.1:8000' ||
+      (req.headers.origin && req.headers.origin !== process.env.CORS_ORIGIN) ||
+      req.headers['sec-fetch-site'] === 'cross-site') {
+    res.writeHead(403).end(); return;
+  }
+  app(req, res);
+});
+process.on('disconnect', () => runtime.shutdown('local-parent-exit'));
+server.listen(8000, '127.0.0.1', () => {
+  runtime.markStarted(server);
+  process.send('ready');
+});

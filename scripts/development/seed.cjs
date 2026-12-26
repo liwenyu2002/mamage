@@ -1,0 +1,64 @@
+const { randomUUID, createHash } = require('node:crypto');
+const { catalog } = require('./paths.cjs');
+
+async function seedArticle(db, article, project) {
+  const digest = s => createHash('sha256').update(s).digest('hex');
+  const blocks = JSON.stringify(article.urls.map(url => '<img src="' + url.replaceAll('&', '&amp;').replaceAll('"', '&quot;') + '">'));
+  const published = Date.parse(article.day) || 0;
+  await db.query(`INSERT INTO wechat_monitor_articles (id,account_id,scope_key,canonical_key,source_url,title,author,
+    published_at,identity_status,current_revision_id,first_seen_at,last_seen_at)
+    VALUES (?,1,'1:1',?,?,?,?,?,'biz_verified',1,?,?)`,
+  [article.id, digest(article.url), article.url, article.title, article.author, published, published, published]);
+  await db.query(`INSERT INTO wechat_monitor_revisions (id,article_id,content_hash,blocks,plain_text,style_blocks,visual_features,metadata)
+    VALUES (1,?,?,?,'','[]','{}','{}')`, [article.id, digest(blocks), blocks]);
+  const [{ insertId }] = await db.query(`INSERT INTO activity_events (scope_key,name,event_date,created_by)
+    VALUES ('1:1',?,?,1)`, [project.name, project.event_date]);
+  await db.query('INSERT INTO activity_albums (event_id, project_id) VALUES (?,?)', [insertId, project.id]);
+  await db.query(`INSERT INTO activity_assets (event_id,article_id,revision_id,channel,title,source_url,url_hash,published_at,state)
+    VALUES (?,?,1,'公众号',?,?,?,?,'linked')`, [insertId, article.id, article.title, article.url, digest(article.url), article.day]);
+}
+
+async function seed(db, profile) {
+  await db.query('CREATE TABLE IF NOT EXISTS dev_seed (id VARCHAR(24) PRIMARY KEY)');
+  const [rows] = await db.query('SELECT id FROM dev_seed');
+  if (rows.length) return;
+  const { unit, projects, photos, groups, sections, article } = catalog(profile);
+  await db.beginTransaction();
+  try {
+    await db.query('INSERT INTO organizations (id,name) VALUES (1,?)', [unit.organization]);
+    await db.query("INSERT INTO organization_units (id,organization_id,slug,name) VALUES (1,1,'local',?)", [unit.name]);
+    await db.query(`INSERT INTO users (id,student_no,organization_id,role,name,active_unit_id,view_organization_photos)
+      VALUES (1,'dev-admin',1,'admin','本地开发',1,1)`);
+    await db.query("INSERT INTO organization_unit_memberships (unit_id,user_id,role) VALUES (1,1,'manager')");
+    for (const p of projects) {
+      await db.query(`INSERT INTO projects (id,uuid,name,description,event_date,photo_ids,tags,type,admin_id,organization_id,unit_id,created_at,updated_at)
+        VALUES (?,?,?,?,?,?,?,?,1,1,1,?,?)`, [p.id, randomUUID(), p.name, p.description, p.event_date, JSON.stringify(p.photo_ids),
+        p.tags, p.type, p.created_at, p.updated_at]);
+    }
+    const sectionIds = new Set();
+    for (const s of sections) {
+      await db.query('INSERT INTO project_timeline_sections (id,project_id,name,section_time,sort_order) VALUES (?,?,?,?,?)',
+        [s.id, s.project_id, s.name, s.section_time, s.sort_order]);
+      sectionIds.add(s.id);
+    }
+    for (let i = 0; i < photos.length; i += 250) {
+      const records = photos.slice(i, i + 250).map(photo => {
+        const image = '/uploads/units/1/snapshot/' + photo.id + '.jpg';
+        return [photo.id, randomUUID(), photo.project_id, sectionIds.has(photo.timeline_section_id) ? photo.timeline_section_id : null,
+          image, photo.missing ? null : image, photo.title, JSON.stringify(photo.tags), photo.type,
+          photo.capture_time, photo.created_at, 1, 1, 1];
+      });
+      await db.query(`INSERT INTO photos (id,uuid,project_id,timeline_section_id,url,thumb_url,title,tags,type,
+        capture_time,created_at,photographer_id,organization_id,unit_id) VALUES ?`, [records]);
+    }
+    await db.query('INSERT INTO album_desktop_workspaces (organization_id,unit_key,state) VALUES (1,1,?)', [JSON.stringify({ groups })]);
+    if (article) await seedArticle(db, article, projects.find(p => p.id === article.projectId));
+    await db.query('INSERT INTO dev_seed (id) VALUES (?)', [profile.id]);
+    await db.commit();
+    console.log('本地初始化完成', projects.length, '本相册', photos.length, '条媒体');
+  } catch (error) {
+    await db.rollback();
+    throw error;
+  }
+}
+module.exports = { seed };
