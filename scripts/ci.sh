@@ -58,7 +58,7 @@ fi
 
 npm run lint
 npm --prefix apps/web run typecheck
-node --test scripts/engineering-guards.test.mjs scripts/verify-workspace-db.test.cjs scripts/maintenance-release-preflight.test.cjs "${server_regressions[@]}" apps/web/scripts/test-photo-api-contracts.cjs
+node --test deploy/docker/check-api-base.test.cjs scripts/engineering-guards.test.mjs scripts/verify-workspace-db.test.cjs scripts/maintenance-release-preflight.test.cjs "${server_regressions[@]}" apps/web/scripts/test-photo-api-contracts.cjs
 node scripts/audit-inline-sql.mjs
 node scripts/gen-auth-matrix.mjs --check
 npm test

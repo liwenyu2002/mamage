@@ -3,12 +3,21 @@ ARG API_IMAGE
 FROM ${API_IMAGE} AS mamage-api
 USER root
 WORKDIR /app
-COPY apps/server/package.json apps/server/package-lock.json deploy/docker/Dockerfile.api deploy/docker/Dockerfile.api.compat deploy/docker/check-api-base.cjs /tmp/mamage-refresh/
+COPY apps/server/package.json apps/server/package-lock.json apps/server/scripts/verify_container_runtime.js deploy/docker/Dockerfile.api deploy/docker/Dockerfile.api.compat deploy/docker/check-api-base.cjs /tmp/mamage-refresh/
 RUN chmod 1777 /tmp \
-    && node /tmp/mamage-refresh/check-api-base.cjs before \
+    && node /tmp/mamage-refresh/check-api-base.cjs before
+
+# Exercise the inherited font, fontconfig and libass as the application user
+# before attempting npm reconciliation.
+USER node
+RUN --network=none node /tmp/mamage-refresh/check-api-base.cjs subtitles
+
+USER root
+ARG API_REFRESH_OFFLINE=0
+RUN case "$API_REFRESH_OFFLINE" in 0) offline= ;; 1) offline=--offline ;; *) echo "Invalid API_REFRESH_OFFLINE" >&2; exit 1 ;; esac \
     && find /app -mindepth 1 -maxdepth 1 ! -name node_modules -exec rm -rf -- {} + \
     && cp /tmp/mamage-refresh/package*.json /app/ \
-    && npm install --omit=dev --ignore-scripts --no-audit --no-fund \
+    && npm install --omit=dev --ignore-scripts --no-audit --no-fund ${offline:+"$offline"} \
     && node /tmp/mamage-refresh/check-api-base.cjs after \
     && chown -R node:node /app \
     && rm -rf /root/.npm /tmp/mamage-refresh

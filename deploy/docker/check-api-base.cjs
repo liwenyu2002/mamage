@@ -1,6 +1,7 @@
 const assert = require('node:assert/strict');
 const { createHash } = require('node:crypto');
 const fs = require('node:fs');
+const os = require('node:os');
 const path = require('node:path');
 const { isDeepStrictEqual } = require('node:util');
 
@@ -71,30 +72,50 @@ function runtimeVersions(app, browserRoot) {
   return { sharp: sharp.versions, browsers };
 }
 
-if (require.main === module) {
+function checkHardSubtitles(smokeFile) {
+  const { verifyHardSubtitles } = require(smokeFile);
+  assert.equal(typeof verifyHardSubtitles, 'function', 'Missing hard subtitle verifier');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mamage-base-subtitles-'));
   try {
-    const app = '/app';
-    const candidate = '/tmp/mamage-refresh';
-    const baseRecipes = '/opt/mamage-build';
-    const browserRoot = '/opt/playwright';
-    assert.equal(process.env.PLAYWRIGHT_BROWSERS_PATH, browserRoot, 'Unexpected Playwright browser store');
-    const current = readJson(path.join(app, 'package-lock.json'));
-    const next = readJson(path.join(candidate, 'package-lock.json'));
-    const snapshot = path.join(candidate, 'runtime.json');
-    const phase = process.argv[2];
-    if (phase === 'before') {
-      checkRecipes(candidate, baseRecipes, process.env.IMAGE_SIMILARITY_CPU_BACKEND === 'generic');
-      checkLock(current, next);
-      fs.writeFileSync(snapshot, JSON.stringify(runtimeVersions(app, browserRoot)));
-    } else {
-      assert.equal(phase, 'after');
-      checkLock(next, current);
-      assert.deepEqual(runtimeVersions(app, browserRoot), readJson(snapshot), 'Reused native runtime changed during npm install');
-    }
+    verifyHardSubtitles(dir);
   } catch (error) {
+    throw Error('CJK hard subtitle probe failed: ' + error.message, { cause:error });
+  } finally {
+    fs.rmSync(dir, {recursive:true, force:true});
+  }
+}
+
+function main(phase) {
+  const app = '/app';
+  const candidate = '/tmp/mamage-refresh';
+  if (phase === 'subtitles') {
+    assert.equal(process.getuid(), 1000, 'Subtitle preflight must run as the API user');
+    checkHardSubtitles(path.join(candidate, 'verify_container_runtime.js'));
+    return;
+  }
+  assert.ok(['before', 'after'].includes(phase), 'Expected before, subtitles or after');
+  const baseRecipes = '/opt/mamage-build';
+  const browserRoot = '/opt/playwright';
+  assert.equal(process.env.PLAYWRIGHT_BROWSERS_PATH, browserRoot, 'Unexpected Playwright browser store');
+  const current = readJson(path.join(app, 'package-lock.json'));
+  const next = readJson(path.join(candidate, 'package-lock.json'));
+  const snapshot = path.join(candidate, 'runtime.json');
+  if (phase === 'before') {
+    checkRecipes(candidate, baseRecipes, process.env.IMAGE_SIMILARITY_CPU_BACKEND === 'generic');
+    checkLock(current, next);
+    fs.writeFileSync(snapshot, JSON.stringify(runtimeVersions(app, browserRoot)));
+  } else {
+    checkLock(next, current);
+    assert.deepEqual(runtimeVersions(app, browserRoot), readJson(snapshot), 'Reused native runtime changed during npm install');
+  }
+}
+
+if (require.main === module) {
+  try { main(process.argv[2]); }
+  catch (error) {
     console.error(`API refresh refused: ${error.message}. Rebuild and verify the full API base (and compatibility image if used).`);
     process.exitCode = 1;
   }
 }
 
-module.exports = { checkRecipes, checkLock, runtimeVersions };
+module.exports = { checkRecipes, checkLock, runtimeVersions, checkHardSubtitles };
