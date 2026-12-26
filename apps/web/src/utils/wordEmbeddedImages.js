@@ -1,3 +1,5 @@
+import { hasAsciiControl, replaceAsciiControls } from './asciiControl';
+
 export const WORD_IMAGE_LIMIT = 30;
 const FILE_LIMIT = 8 * 1024 * 1024;
 const TOTAL_LIMIT = 24 * 1024 * 1024;
@@ -8,12 +10,12 @@ const WP_NAMESPACES = [
 ];
 
 export function wordImagePart(target) {
-  if (!target || /[?#\\\x00-\x1f]/.test(target)) return null;
+  if (!target || hasAsciiControl(target) || /[?#\\]/.test(target)) return null;
   try {
     const path = target.startsWith('/') ? target.slice(1) : 'word/' + target.replace(/^\.\//, '');
     const parts = path.split('/').map(decodeURIComponent);
     if (parts[0] !== 'word' || parts[1] !== 'media' || parts.length < 3 ||
-        parts.some(part => !part || part === '.' || part === '..' || /[\\/?#\x00-\x1f]/.test(part))) return null;
+        parts.some(part => !part || part === '.' || part === '..' || hasAsciiControl(part) || /[\\/?#]/.test(part))) return null;
     const name = parts.join('/');
     return /\.(?:png|jpe?g)$/i.test(name) ? name : null;
   } catch {
@@ -69,7 +71,7 @@ function readBounded(entry, declaredSize, budget) {
 }
 
 function snippet(text) {
-  return String(text || '').replace(/[\s\u0000-\u001f]+/g, ' ').trim().slice(0, 240);
+  return replaceAsciiControls(String(text || ''), ' ').replace(/\s+/g, ' ').trim().slice(0, 240);
 }
 
 function pictureDescription(node, paragraph) {

@@ -1,3 +1,5 @@
+import { replaceAsciiControls } from './asciiControl';
+
 export function fitImageSize(width, height, maxEdge) {
   if (!(width > 0 && height > 0)) throw new Error('图片尺寸无效');
   const edge = Number(maxEdge);
@@ -28,7 +30,8 @@ export function collageLayout(count, { width = 2400, columns = 2, gap = 24, labe
 }
 
 export function imageExportName(name, format, index) {
-  const stem = String(name || 'image').replace(/\.[^.]+$/, '').replace(/[<>:"/\\|?*\u0000-\u001f]/g, '_').slice(0, 90).trim() || 'image';
+  const base = String(name || 'image').replace(/\.[^.]+$/, '');
+  const stem = replaceAsciiControls(base, '_').replace(/[<>:"/\\|?*]/g, '_').slice(0, 90).trim() || 'image';
   const extension = format === 'jpeg' ? 'jpg' : format;
   if (!['jpg', 'png', 'webp'].includes(extension)) throw new Error('不支持的导出格式');
   return `${index == null ? '' : String(index + 1).padStart(2, '0') + '-'}${stem}-mamage.${extension}`;

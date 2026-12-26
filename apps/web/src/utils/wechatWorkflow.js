@@ -107,7 +107,7 @@ function layoutHtmlToText(html) {
 function paragraphMarkdown(html) {
   const inline = sanitizeParaHtml(html)
     .replace(/<a href="([^"]*)">([\s\S]*?)<\/a>/g, (_, href, label) =>
-      `[${label.replace(/<[^>]*>/g, '').replace(/([\\\[\]])/g, '\\$1')}](${href
+      `[${label.replace(/<[^>]*>/g, '').replace(/[\\[\]]/g, '\\$&')}](${href
         .replace(/&(?:amp;)+/g, '&').replace(/\(/g, '%28').replace(/\)/g, '%29').replace(/\s/g, encodeURIComponent)})`)
     .replace(/<strong>([\s\S]*?)<\/strong>/g, (_, text) => markEmphasis(text, '**'))
     .replace(/<em>([\s\S]*?)<\/em>/g, (_, text) => markEmphasis(text, '*'));

@@ -152,6 +152,17 @@ test('Word field links keep their labels and unsafe targets are discarded', asyn
     '[简单字段](<https://example.invalid/simple>) [复合字段](<https://example.invalid/field>) 保留文字');
 });
 
+test('Word hyperlink labels survive internal control characters and retain safe Chinese URLs', async () => {
+  const field = (target, label) => '<w:fldSimple w:instr="HYPERLINK &quot;' + target + '&quot;">'
+    + run(label) + '</w:fldSimple>';
+  const body = paragraph(field('https://example.invalid/a&#9;b', '制表符') + run(' ')
+    + field('https://example.invalid/a&#10;b', '换行') + run(' ')
+    + field('https://example.invalid/a&#127;b', 'DEL') + run(' ')
+    + field('https://example.invalid/中文 A', '有效'));
+  const data = await xmlPackage(body).generateAsync({ type: 'nodebuffer' });
+  assert.equal((await read('字段.docx', data)).markdown, '制表符 换行 DEL [有效](<https://example.invalid/中文%20A>)');
+});
+
 test('Markdown and plain text distinguish explicit titles from ordinary first paragraphs', async () => {
   assert.deepEqual(await read('title.md', '# 报道标题\r\n\r\n## 内容\r\n\r\n3. [链接](https://example.invalid)\r\n'),
     { title: '报道标题', markdown: '## 内容\n\n3. [链接](https://example.invalid)\n', omittedImages: 0 });
@@ -396,6 +407,18 @@ test('ignores external and ambiguous relationships, unsupported image parts and 
   assert.deepEqual(result.images.map(({ number, type }) => [number, type]), [[7, 'image/png']]);
   assert.equal(result.omittedImages, 7);
   assert.deepEqual(result.applied, { title: '', markdown: '![](PHOTO:7)', omittedImages: 6 });
+});
+
+test('rejects raw or decoded controls in Word image paths while allowing encoded Chinese names', async () => {
+  const zip = imagePackage(paragraph(['raw', 'nul', 'newline', 'valid'].map(id => embed(id)).join('')), [
+    relationship('raw', 'media/raw&#9;name.png'),
+    relationship('nul', 'media/control%00name.png'),
+    relationship('newline', 'media/line%0Aname.png'),
+    relationship('valid', 'media/' + encodeURIComponent('展位.png')),
+  ]).file('word/media/raw\tname.png', pixel).file('word/media/control\0name.png', pixel)
+    .file('word/media/line\nname.png', pixel).file('word/media/展位.png', pixel);
+  const result = await readEmbedded(await zip.generateAsync({ type: 'nodebuffer' }));
+  assert.deepEqual(result.images.map(({ number }) => number), [4]);
 });
 
 test('enforces image count, entry bytes and pixel limits while keeping Word text usable', async () => {

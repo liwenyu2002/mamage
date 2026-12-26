@@ -195,6 +195,18 @@ test('blocks untrusted URLs and redirects, skips bad or oversized previews, and 
   });
 });
 
+test('rejects embedded controls and spaces before URL parsing, while accepting a trimmed Chinese path', async () => {
+  await withPage(async (page, requests) => {
+    const blocked = ['\0', '\t', '\n', '\u001f', ' ', '\u007f'].map((character, index) => {
+      const url = imagePath('A' + character + '中');
+      return photo(index + 1, 'unused', { thumbUrl: url, url });
+    });
+    const eligible = photo(20, 'unused', { thumbUrl: ' \n' + imagePath('中文') + '\t ' });
+    assert.deepEqual(await suggest(page, [wordImage(1, pictures.b)], [...blocked, eligible]), [[1, 20, true]]);
+    assert.deepEqual(requests.map(request => decodeURIComponent(request.path.split('/').at(-1))), ['中文']);
+  }, route => media(route, pictures.smallB, 'image/webp'));
+});
+
 test('limits concurrent library reads and the photo set', async () => {
   let inFlight = 0, peak = 0;
   await withPage(async (page, requests) => {

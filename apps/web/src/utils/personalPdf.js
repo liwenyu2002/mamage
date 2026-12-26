@@ -1,3 +1,4 @@
+import { replaceAsciiControls } from './asciiControl';
 import { renderPersonalCanvas, encodePersonalCanvas } from './personalImageTools';
 import { personalPdfLayout } from './personalDocumentLayout';
 import { rotatedSize, cropPixels } from '../../../server/lib/photo_tone/geometry.mjs';
@@ -17,7 +18,7 @@ export async function exportPersonalPdf(items, options = {}, onProgress) {
   const { PDFDocument } = await import(/* webpackChunkName: "personal-pdf-engine" */ 'pdf-lib');
   const document = await PDFDocument.create();
   document.setCreator('MaMage'); document.setProducer('MaMage');
-  const title = String(options.title || '图片资料').replace(/[\u0000-\u001f]/g, '').trim().slice(0, 100) || '图片资料';
+  const title = replaceAsciiControls(String(options.title || '图片资料'), '').trim().slice(0, 100) || '图片资料';
   document.setTitle(title);
   let totalBytes = 0;
   for (let index = 0; index < items.length; index++) {

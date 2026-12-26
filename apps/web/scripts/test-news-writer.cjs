@@ -45,7 +45,7 @@ const { compositionBackupKind, compositionName } = load('src/utils/wechatDraftSt
 
 const { toNameList, extractFaceNames } = load('src/utils/photoPeople.js');
 const { newsPhotoSupplyLine } = load('src/utils/newsArticle.js');
-const { normalizeDraftMarkdown } = load('src/utils/newsArticlePreview.js');
+const { countVisibleChars, normalizeDraftMarkdown } = load('src/utils/newsArticlePreview.js');
 test('canvas, preview and exported paragraphs share typography and resolve missing styles consistently', () => {
   const { paragraphTypography, renderWechatHtmlRaw, lookupBlock, DEFAULT_BLOCK_IDS, BUILTIN_BLOCKS_BY_ID } = load('src/wechat/themes.js');
   const body = { fontSize: 17, lineHeight: 1.9, color: '#234567', justify: false, textIndent: true, letterSpacing: 0, paraSpacing: 0 };
@@ -66,6 +66,20 @@ test('preview preserves authored indentation and encoded URLs when repairing leg
   assert.equal(normalizeDraftMarkdown(`![](${encodeURIComponent('![原题](' + href + ')')})`), `![原题](${href})`);
   assert.equal(normalizeDraftMarkdown(`![原图](${href})`), `![原图](${href})`);
 });
+test('image labels and WeChat links keep literal backslashes and brackets across Chinese text and line breaks', () => {
+  const caption = 'A\\[图]\n第二行';
+  const href = 'https://campus.test/a(b).png';
+  assert.equal(changeArticleBlock({ type: 'image', href, tail: '\n' }, caption).raw,
+    String.raw`![A\\\[图\] 第二行](https://campus.test/a%28b%29.png)` + '\n');
+  const legacyUrl = encodeURIComponent('![A\\[图](' + href + ')');
+  assert.equal(normalizeDraftMarkdown('![](' + legacyUrl + ')'),
+    String.raw`![A\\\[图](https://campus.test/a%28b%29.png)`);
+  assert.equal(countVisibleChars('开头![中英A](/photo.jpg)\r\n结尾'), '开头中英A\n结尾'.length);
+  const html = '<a href="https://campus.test/a(b)?x=1&amp;y=2">A\\[中文]</a><br>第二行';
+  assert.equal(layoutToMarkdown([{ kind: 'para', html }]),
+    String.raw`[A\\\[中文\]](https://campus.test/a%28b%29?x=1&y=2)` + '\n第二行');
+});
+
 test('only manuscript headings and bylines affect titles, review layout and Word credits', () => {
   const { articleTitle, hasReviewCredits } = load('src/utils/newsArticle.js');
   const literal = '~~~~md\r\n# 示例标题\r\n初审：示例甲\r\n\r\n终审：示例乙\r\n供图：示例单位\r\n~~~\r\n~~~~';
@@ -471,6 +485,12 @@ test('single selection may expand within its sentence without crossing paragraph
   assert.equal(contextualRevisionTarget('custom', selected, source, '将选中文字替换，其他文字不变').target, selected);
   const richSource = { blocks: [{ uid: 'b-0', type: 'paragraph', text: '学校有**重点**活动。' }] };
   assert.equal(contextualRevisionTarget('custom', selected, richSource).target, selected);
+  for (const text of ['学校有[重点。', '学校有]重点。']) {
+    const bracketed = { blocks: [{ uid: 'b-0', type: 'paragraph', text }] };
+    assert.equal(contextualRevisionTarget('custom', selected, bracketed).target, selected);
+  }
+  const multiline = { blocks: [{ uid: 'b-0', type: 'paragraph', text: '学校举办\n下一段。' }] };
+  assert.equal(contextualRevisionTarget('custom', selected, multiline).target.end, 4);
   const multi = { ranges: [selected, { uid: 'b-1', start: 0, end: 2 }] };
   assert.equal(contextualRevisionTarget('polish', multi, source).target, multi);
 });

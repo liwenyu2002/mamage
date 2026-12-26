@@ -19,7 +19,7 @@ export function contextualRevisionTarget(mode, target, source, instruction = '')
   while (start > 0 && !/[。！？!?；;\n]/.test(block.text[start - 1])) start--;
   while (end < block.text.length && !/[。！？!?；;\n]/.test(block.text[end])) end++;
   if (end < block.text.length && block.text[end] !== '\n') end++;
-  if (end - start > 500 || /[\[\]*_`<>]/.test(block.text.slice(start, end))
+  if (end - start > 500 || /[[\]*_`<>]/.test(block.text.slice(start, end))
     || (start === target.start && end === target.end)) return { target, originalSelection: null };
   return { target: { uid: target.uid, start, end }, originalSelection: { ...target } };
 }

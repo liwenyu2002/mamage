@@ -1,6 +1,7 @@
 import { mapConcurrent } from '../../../server/lib/editor_shared/mapConcurrent.mjs';
 import { assertCurrentSession, getToken, subscribeSessionChange } from '../services/sessionToken';
 import { readImageFile } from './imageFile';
+import { hasAsciiControl } from './asciiControl';
 import { parseRecordId } from './recordId';
 import { SAMPLE_SIZE, clearMatch, documentSample, gallerySample, photoDistance } from './cropSimilarity';
 
@@ -11,9 +12,11 @@ const MAX_LIBRARY_BYTES = 2 * 1024 * 1024;
 const MEDIA_PREFIX = '/api/image/';
 
 function libraryUrl(value) {
-  if (typeof value !== 'string' || !value.trim() || /[\\\u0000-\u0020\u007f]/.test(value.trim())) return null;
+  if (typeof value !== 'string') return null;
+  const target = value.trim();
+  if (!target || hasAsciiControl(target) || /[\\ \u007f]/.test(target)) return null;
   try {
-    const url = new URL(value.trim(), window.location.origin);
+    const url = new URL(target, window.location.origin);
     if (!['http:', 'https:'].includes(url.protocol) || url.origin !== window.location.origin ||
         url.username || url.password || !url.pathname.startsWith(MEDIA_PREFIX) ||
         url.pathname.length === MEDIA_PREFIX.length || !url.searchParams.get('ma')) return null;

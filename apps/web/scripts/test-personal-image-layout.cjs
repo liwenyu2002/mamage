@@ -3,11 +3,13 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
+const { createRequire } = require('node:module');
 const { transformSync } = require('@babel/core');
 const moduleValue = { exports: {} };
-vm.runInNewContext(transformSync(fs.readFileSync(path.resolve(__dirname, '../src/utils/personalImageLayout.js'), 'utf8'), {
+const layoutPath = path.resolve(__dirname, '../src/utils/personalImageLayout.js');
+vm.runInNewContext(transformSync(fs.readFileSync(layoutPath, 'utf8'), {
   configFile: false, babelrc: false, plugins: [require.resolve('@babel/plugin-transform-modules-commonjs')],
-}).code, { module: moduleValue, exports: moduleValue.exports });
+}).code, { module: moduleValue, exports: moduleValue.exports, require: createRequire(layoutPath) });
 const { fitImageSize, printDimensions, collageLayout, imageExportName } = moduleValue.exports;
 
 test('resizing preserves aspect, does not upscale, and bounds canvas dimensions', () => {
@@ -40,4 +42,11 @@ test('export names are safe, predictable and cannot collide in batch ZIPs', () =
   assert.equal(imageExportName('../photo.png', 'jpeg', 0), '01-.._photo-mamage.jpg');
   assert.notEqual(imageExportName('同名.jpg', 'png', 0), imageExportName('同名.jpg', 'png', 1));
   assert.throws(() => imageExportName('name', 'html'));
+});
+
+test('image export cleans every C0 control while retaining Chinese and the existing DEL boundary', () => {
+  for (let code = 0; code < 32; code++) {
+    assert.equal(imageExportName('中文' + String.fromCharCode(code) + 'A.png', 'png'), '中文_A-mamage.png');
+  }
+  assert.equal(imageExportName('中文\\A [方括号]\u007f.png', 'png'), '中文_A [方括号]\u007f-mamage.png');
 });

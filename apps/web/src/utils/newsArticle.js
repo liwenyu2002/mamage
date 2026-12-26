@@ -232,7 +232,7 @@ export function articleBlocks(markdown) {
 export function changeArticleBlock(block, text) {
   const tail = block.tail ?? '';
   const raw = block.type === 'heading' ? `${'#'.repeat(block.depth)} ${text}${tail}`
-    : block.type === 'image' ? `${imageGroupMarker(block)}![${text.replace(/([\\\[\]])/g, '\\$1').replace(/\n/g, ' ')}](${block.href.replace(/\(/g, '%28').replace(/\)/g, '%29')})${tail}`
+    : block.type === 'image' ? `${imageGroupMarker(block)}![${text.replace(/[\\[\]]/g, '\\$&').replace(/\n/g, ' ')}](${block.href.replace(/\(/g, '%28').replace(/\)/g, '%29')})${tail}`
       : `${text}${tail}`;
   return { ...block, text, raw };
 }

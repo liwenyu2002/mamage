@@ -8,7 +8,7 @@ export function countVisibleChars(md) {
     if (!md) return 0;
     let s = withoutImageGroupMarkers(md);
     // Replace markdown image syntax ![alt](url) with the alt text only
-    s = s.replace(/!\[([^\]]*?)\]\([^\)]*?\)/g, (m, alt) => alt || '');
+    s = s.replace(/!\[([^\]]*?)\]\([^)]*?\)/g, (m, alt) => alt || '');
     // Replace HTML <img ... alt="..." ...> with its alt text when available
     s = s.replace(/<img\b[^>]*alt=(?:"([^"]*)"|'([^']*)'|([^\s>]+))[^>]*>/gi, (m, a, b, c) => a || b || c || '');
     // Remove any remaining http(s) URLs
@@ -42,7 +42,7 @@ function repairNestedImages(line) {
     const nested = token.type === 'image' && legacyImage(token.href);
     if (!nested) return token.raw;
     const label = token.text ? token.raw.slice(0, token.raw.indexOf('](') + 1)
-      : `![${nested.alt.replace(/([\\\[\]])/g, '\\$1')}]`;
+      : `![${nested.alt.replace(/[\\[\]]/g, '\\$&')}]`;
     return `${label}(${nested.url.replace(/\(/g, '%28').replace(/\)/g, '%29')})`;
   }).join('');
 }

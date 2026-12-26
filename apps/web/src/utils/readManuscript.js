@@ -1,5 +1,6 @@
 import JSZip from 'jszip';
 import { marked } from 'marked';
+import { hasAsciiControl } from './asciiControl';
 import { parseRecordId } from './recordId';
 import { extractWordImages, WORD_IMAGE_LIMIT, wordImagePart } from './wordEmbeddedImages';
 
@@ -48,7 +49,7 @@ function escapeMarkdown(text) {
 
 function safeTarget(value) {
   const url = value.trim();
-  if (!url || /[\u0000-\u001f\u007f<>\\]/.test(url)) return '';
+  if (!url || hasAsciiControl(url) || /[\u007f<>\\]/.test(url)) return '';
   const scheme = /^([a-z][a-z0-9+.-]*):/i.exec(url)?.[1].toLowerCase();
   if (scheme && !['http', 'https', 'mailto', 'tel'].includes(scheme)) return '';
   return url.replace(/ /g, '%20');
