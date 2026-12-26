@@ -1,3 +1,15 @@
+.detail-sim-modal .similarity-group {
+  /* Let the browser skip offscreen groups while retaining native focus and scrolling. */
+  content-visibility: auto;
+  contain-intrinsic-block-size: auto 195px;
+}
+
+@media (max-width: 768px) {
+  .detail-sim-modal .similarity-group {
+    contain-intrinsic-block-size: auto 175px;
+  }
+}
+
 .similarity-thumb-caption {
   flex: 1;
   min-width: 0;

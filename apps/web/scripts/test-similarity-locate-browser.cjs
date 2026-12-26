@@ -11,8 +11,8 @@ const sharp = runtime('sharp');
 const dist = path.resolve(process.env.MAMAGE_SIMILARITY_QA_DIST || path.join(__dirname, '../dist'));
 const width = Number(process.env.MAMAGE_SIMILARITY_QA_WIDTH || 1440);
 const sourceId = 9001, crossId = 9002, keyword = '现场筛选';
-const makeAlbum = (projectId, firstId, name) => {
-  const images = Array.from({ length: 130 }, (_, index) => {
+const makeAlbum = (projectId, firstId, name, count = 130) => {
+  const images = Array.from({ length: count }, (_, index) => {
     const id = firstId + index;
     return { id, projectId, title: `${name} ${index + 1}`, type: 'normal', aiStatus: 'skipped',
       unitId: 1, photographerId: 7, width: 320, height: 240, url: `/api/image/${id}.jpg`, thumbUrl: `/api/image/${id}.jpg` };
@@ -53,8 +53,18 @@ after(async () => {
   if (server) await new Promise(resolve => server.close(resolve));
 });
 
-async function withSimilarity(run) {
-  const context = await browser.newContext({ viewport: { width, height: 900 }, reducedMotion: 'reduce', serviceWorkers: 'block' });
+async function withSimilarity(run, { manyGroups = false, touch = false } = {}) {
+  const context = await browser.newContext({
+    viewport: { width: touch ? 390 : width, height: touch ? 844 : 900 },
+    hasTouch: touch, isMobile: touch, reducedMotion: 'reduce', serviceWorkers: 'block',
+  });
+  const album = manyGroups ? makeAlbum(sourceId, 1000, source.name, 800) : source;
+  const groups = [[...members.map(photo => photo.id), missingId]];
+  if (manyGroups) {
+    for (let offset = 130; offset < album.images.length - 3; offset += 4) {
+      groups.push(album.images.slice(offset, offset + 4).map(photo => photo.id));
+    }
+  }
   const writes = [], errors = [], photoBatches = [], detailReads = [];
   context.on('page', page => page.on('pageerror', error => errors.push(error.message)));
   try {
@@ -79,7 +89,7 @@ async function withSimilarity(run) {
       if (endpoint === '/api/users/me') return send({ id: 7, role: 'admin', name: '验收', activeUnitId: 1,
         photoDeleteScope: 'unit', permissions: ['projects.view', 'photos.view', 'photos.delete'] });
       if (endpoint === '/api/workspaces') return send({ enabled: true, activeUnitId: 1, units: [{ id: 1, name: '测试', role: 'manager' }] });
-      if (endpoint === `/api/projects/${sourceId}`) return send(source);
+      if (endpoint === `/api/projects/${sourceId}`) return send(album);
       if (endpoint === `/api/projects/${crossId}`) return send(cross);
       if (endpoint === '/api/album-desktop') return send({
         albums: [source], groups: [{ id: 'events', name: '测试文件夹', projectIds: [sourceId] }],
@@ -96,7 +106,7 @@ async function withSimilarity(run) {
         const { projectId: ignoredProjectId, ...legacyMeta } = matching;
         return send({ list: [legacyMeta], total: 1, hasMore: false, search: { scope: { type: 'album', id: String(sourceId) } } });
       }
-      if (endpoint === '/api/similarity/groups/simple') return send({ groups: [[...members.map(photo => photo.id), missingId]] });
+      if (endpoint === '/api/similarity/groups/simple') return send({ groups });
       if ([late.id, other.id, missingId].some(id => endpoint === `/api/photos/${id}`)) {
         detailReads.push(endpoint);
         return route.fulfill({ status: 404, json: { error: 'photo not found' } });
@@ -145,7 +155,7 @@ async function withSimilarity(run) {
       } finally { await target.close(); }
       await assertSource();
     };
-    await run({ page, context, dialog, card, previewLink, locateLink, assertSource, assertOpensAndLocates });
+    await run({ page, context, dialog, card, previewLink, locateLink, assertSource, assertOpensAndLocates, groups });
     assert.deepEqual(errors, []);
     assert.deepEqual(writes, []);
   } finally { await context.close(); }
@@ -163,6 +173,65 @@ test('native thumbnail links retain same-album previews and target the owning al
     assert.equal(new URL(page.url()).searchParams.get('q'), keyword);
   });
 });
+
+for (const touch of [false, true]) {
+  test(`large similarity lists preserve selections across scrolled groups (${touch ? 'touch' : 'keyboard'})`, async () => {
+    await withSimilarity(async ({ page, dialog, card, groups }) => {
+      const list = dialog.locator('.similarity-group');
+      const scrollBody = dialog.locator('.mamage-modal-body');
+      const first = list.first(), last = list.last();
+      const action = (control) => touch ? control.tap() : control.press('Enter');
+      assert.equal(await list.count(), groups.length);
+      assert.equal(await last.evaluate(group =>
+        group.querySelector('.similarity-photo-open').checkVisibility({ contentVisibilityAuto: true })), false);
+      if (!touch) {
+        const close = dialog.getByRole('button', { name: '关闭', exact: true });
+        const lastLocate = last.locator('.similarity-album-link').last();
+        const lastDelete = last.locator('.similarity-thumb-delete').last();
+        await close.focus();
+        await page.keyboard.press('Shift+Tab');
+        assert.ok(await lastDelete.evaluate(button => document.activeElement === button));
+        await page.keyboard.press('Shift+Tab');
+        assert.ok(await lastLocate.evaluate(anchor => document.activeElement === anchor));
+        await page.keyboard.press('Tab');
+        await page.keyboard.press('Tab');
+        assert.ok(await close.evaluate(button => document.activeElement === button));
+      }
+      await action(dialog.getByRole('button', { name: '批量选择', exact: true }));
+      await action(first.getByRole('button', { name: '全选本组', exact: true }));
+      assert.ok(await card(matching).getByRole('checkbox').isChecked());
+
+      await scrollBody.evaluate(body => { body.scrollTop = body.scrollHeight; });
+      const selectLast = last.getByRole('button', { name: '全选本组', exact: true });
+      await selectLast.scrollIntoViewIfNeeded();
+      await action(selectLast);
+      await dialog.getByRole('button', { name: '删除 (7)', exact: true }).waitFor();
+
+      const lastCard = last.locator('.similarity-thumb').last();
+      const lastThumb = lastCard.locator('button.similarity-photo-open');
+      const lastCheckbox = lastCard.getByRole('checkbox');
+      if (touch) {
+        const row = last.locator('.similarity-group-images');
+        await row.evaluate(node => { node.scrollLeft = node.scrollWidth; });
+        assert.ok(await row.evaluate(node => node.scrollLeft > 0));
+        await lastThumb.tap();
+      } else {
+        await lastThumb.focus();
+        await page.keyboard.press('Tab');
+        assert.ok(await lastCheckbox.evaluate(input => document.activeElement === input));
+        await page.keyboard.press('Space');
+      }
+      assert.equal(await lastCheckbox.isChecked(), false);
+      await dialog.getByRole('button', { name: '删除 (6)', exact: true }).waitFor();
+
+      await scrollBody.evaluate(body => { body.scrollTop = 0; });
+      assert.ok(await card(matching).getByRole('checkbox').isChecked());
+      await action(first.getByRole('button', { name: '取消全选', exact: true }));
+      await dialog.getByRole('button', { name: '删除 (3)', exact: true }).waitFor();
+      assert.equal(await card(matching).getByRole('checkbox').isChecked(), false);
+    }, { manyGroups: true, touch });
+  });
+}
 
 test('explicit locate links work by click, Tab and Enter and preserve batch selection', async () => {
   await withSimilarity(async ({ page, context, dialog, card, previewLink, locateLink, assertSource, assertOpensAndLocates }) => {

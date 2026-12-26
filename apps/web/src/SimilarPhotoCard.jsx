@@ -5,6 +5,44 @@ import { IconTrash } from './ui/icons';
 import { getPhotoAiScore, getPhotoAiLabel, getPhotoAiQuality, getAISelectionLabel, getAISelectionColor, formatAiQualityTooltip } from './utils/photoQuality';
 import './SimilarPhotoCard.css';
 
+const similarityDialogs = new WeakMap();
+const similarityTabStops = 'button, a[href], input, summary';
+
+function handleSimilarityTab(event) {
+  if (event.key !== 'Tab' || event.defaultPrevented || event.isComposing || event.altKey || event.ctrlKey || event.metaKey) return;
+  const dialog = event.currentTarget;
+  if (event.target.closest('[role="dialog"]') !== dialog) return;
+  const controls = Array.from(dialog.querySelectorAll(similarityTabStops)).filter(control =>
+    !control.matches(':disabled, [tabindex="-1"]') && !control.closest('[inert], [hidden], [aria-hidden="true"]'));
+  const current = controls.indexOf(event.target);
+  const next = current + (event.shiftKey ? -1 : 1);
+
+  // The shared trap measures every control, which lays out all skipped groups.
+  // Keep native Tab scrolling within this dialog and wrap only at its edges.
+  event.stopPropagation();
+  if (current >= 0 && controls[next]) return;
+  event.preventDefault();
+  (event.shiftKey ? controls.at(-1) : controls[0])?.focus();
+}
+
+function registerSimilarityCard(node) {
+  const dialog = node?.closest('.detail-sim-modal');
+  if (!dialog) return;
+  let registration = similarityDialogs.get(dialog);
+  if (!registration) {
+    registration = { cards: 0 };
+    similarityDialogs.set(dialog, registration);
+    dialog.addEventListener('keydown', handleSimilarityTab);
+  }
+  registration.cards += 1;
+  return () => {
+    registration.cards -= 1;
+    if (registration.cards > 0) return;
+    dialog.removeEventListener('keydown', handleSimilarityTab);
+    similarityDialogs.delete(dialog);
+  };
+}
+
 export default function SimilarPhotoCard({ id, photo, projectId, projectTitle, demo, best, tied, selectable, selecting, selected, deleting, onToggle, onDelete, onOpen }) {
   const name = photo?.title || photo?.originalFilename || photo?.name || `#${id}`;
   const thumb = photo?.thumbUrl || photo?.thumbSrc || photo?.url || photo?.originalSrc;
@@ -24,7 +62,7 @@ export default function SimilarPhotoCard({ id, photo, projectId, projectTitle, d
   const image = thumb ? <img src={thumb} alt="" loading="lazy" draggable={false} className="similarity-thumb-img" /> : <div className="similarity-thumb-empty" />;
   const toggle = () => onToggle(String(id));
 
-  return <div className={`similarity-thumb${selected ? ' is-selected' : ''}`}>
+  return <div ref={registerSimilarityCard} className={`similarity-thumb${selected ? ' is-selected' : ''}`}>
     {selecting && selectable
       ? <button type="button" className="similarity-photo-open" aria-label={`选择照片 ${name}`} aria-pressed={selected} onClick={toggle} {...dragProps}>{image}</button>
       : href
