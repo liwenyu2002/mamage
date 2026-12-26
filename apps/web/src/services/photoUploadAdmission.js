@@ -6,7 +6,7 @@ const unavailable = () => Object.assign(new Error('无法核对其他标签页�
 
 export function updatePhotoUploadAdmission(key, update) {
   return new Promise((resolve, reject) => {
-    let database, transaction, records, result, changed;
+    let database, transaction, records, retired, result, changed;
     let settled = false;
     const timeout = setTimeout(() => finish(false), 4000);
     function finish(committed) {
@@ -17,7 +17,7 @@ export function updatePhotoUploadAdmission(key, update) {
         try { transaction?.abort(); } catch { /* It may already have aborted. */ }
       }
       database?.close();
-      if (committed) resolve({ records, result, changed });
+      if (committed) resolve({ records, retired, result, changed });
       else reject(unavailable());
     }
     try {
@@ -37,18 +37,21 @@ export function updatePhotoUploadAdmission(key, update) {
           transaction.onabort = transaction.onerror = () => finish(false);
           transaction.oncomplete = () => finish(true);
           const store = transaction.objectStore('pending');
+          const retiredKey = key + ':retired';
           const read = store.get(key);
-          read.onsuccess = () => {
+          const readRetired = store.get(retiredKey);
+          readRetired.onsuccess = () => {
             if (settled) return;
             try {
               records = new Map(read.result);
-              const outcome = update(records);
+              retired = new Map(readRetired.result);
+              const outcome = update(records, retired);
               result = outcome?.result;
-              changed = outcome?.changed;
-              if (changed) {
-                if (records.size) store.put([...records], key);
-                else store.delete(key);
-              }
+              changed = Boolean(outcome?.changed || outcome?.retiredChanged);
+              // Replace even an empty registry. Some webviews allow record writes
+              // but deny delete. Pending removals and terminal marks commit together.
+              if (outcome?.changed) store.put([...records], key);
+              if (outcome?.retiredChanged) store.put([...retired], retiredKey);
             } catch { finish(false); }
           };
         } catch { finish(false); }

@@ -1110,8 +1110,7 @@ async function uploadOrdinaryPhoto(file, formData, signature, scope, options) {
   intent.active = Promise.resolve().then(send).catch(async error => {
     if (!intent.needsReceipt && intent.journalSaved) {
       await recoveryScope.finish(intent.id);
-      delete intent.journalChecked;
-      delete intent.journalSaved;
+      if (ordinaryPhotoRequests.get(file) === intent) ordinaryPhotoRequests.delete(file);
     }
     if (!intent.needsReceipt || error.uploadRecoveryMismatch) throw error;
     // Abort reasons can be reused by callers, so keep this classification on a fresh error.

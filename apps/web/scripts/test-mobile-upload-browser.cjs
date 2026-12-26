@@ -671,7 +671,7 @@ async function refreshRecovery() {
       for (let i = 0; i < 150 && records.size < 2; i++) await page.waitForTimeout(20);
       assert.equal(records.size, 2);
       const saved = await page.evaluate(key => sessionStorage.getItem(key), storageKey);
-      assert.deepEqual(Object.keys(JSON.parse(saved)[0]).sort(), ['expires', 'fingerprint', 'id', 'scope', 'section', 'shared', 'version']);
+      assert.deepEqual(Object.keys(JSON.parse(saved)[0]).sort(), ['admission', 'expires', 'fingerprint', 'id', 'scope', 'section', 'shared', 'version']);
       assert.doesNotMatch(saved, /fixture|\.png|Bearer/);
       const otherTab = await context.newPage();
       await otherTab.goto(base + '/?projectId=9001');
@@ -684,6 +684,11 @@ async function refreshRecovery() {
       assert.equal(await otherModal.getByRole('button', { name: '重新选择原照片' }).count(), 0);
       assert.ok(await otherModal.getByRole('button', { name: '放弃恢复', exact: true }).isDisabled());
       assert.equal(posts.length, 2);
+      await page.evaluate(() => {
+        for (const key of Object.keys(localStorage)) {
+          if (key.startsWith('mamage:photo-upload-pending:')) localStorage.removeItem(key);
+        }
+      });
       await page.reload();
       unblock();
       await open();
@@ -724,6 +729,9 @@ async function refreshRecovery() {
       const assignment = grid.getByRole('combobox', { name: '调整媒体环节' });
       assert.ok(await assignment.isDisabled());
       assert.equal(await assignment.inputValue(), '22');
+      await page.evaluate(() => {
+        IDBObjectStore.prototype.delete = () => { throw new DOMException('fixture deletion denied', 'QuotaExceededError'); };
+      });
       await modal.getByRole('button', { name: '核对并重试', exact: true }).click();
       await modal.waitFor({ state: 'hidden' });
       assert.equal(posts.length, 3);
@@ -735,8 +743,10 @@ async function refreshRecovery() {
       assert.equal(await page.evaluate(key => sessionStorage.getItem(key), storageKey), null);
       await page.evaluate(({ storageKey, saved }) => {
         const [legacy] = JSON.parse(saved);
+        legacy.id = 'c'.repeat(32);
         delete legacy.version;
         delete legacy.shared;
+        delete legacy.admission;
         legacy.scope = '7:2:1:9001';
         sessionStorage.setItem(storageKey, JSON.stringify([legacy]));
       }, { storageKey, saved });

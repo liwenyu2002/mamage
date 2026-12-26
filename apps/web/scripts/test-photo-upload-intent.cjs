@@ -21,36 +21,41 @@ function simulatedIndexedDB() {
     running = true;
     setImmediate(queue.shift());
   }
-  return { open() {
+  const database = { failRetirement: false, open() {
     const opening = {};
     setImmediate(() => {
       opening.result = { close() {}, transaction() {
-        let key, next, changed = false, abort = false;
+        const readings = [], writes = new Map();
+        let abort = false;
         const txn = {
           abort() { abort = true; },
           objectStore: () => ({
-            get(id) {
-              key = id;
+            get(key) {
               const reading = {};
-              queue.push(() => {
-                try {
-                  if (!abort) {
-                    reading.result = structuredClone(entries.get(key));
-                    reading.onsuccess();
-                  }
-                  if (abort) txn.onabort?.();
-                  else {
-                    if (changed && next === undefined) entries.delete(key);
-                    else if (changed) entries.set(key, next);
-                    txn.oncomplete();
-                  }
-                } finally { running = false; drain(); }
-              });
-              drain();
+              if (!readings.length) {
+                queue.push(() => {
+                  try {
+                    for (const [id, request] of readings) {
+                      if (abort) break;
+                      request.result = structuredClone(entries.get(id));
+                      request.onsuccess?.();
+                    }
+                    if (abort) txn.onabort?.();
+                    else {
+                      for (const [id, value] of writes) entries.set(id, value);
+                      txn.oncomplete();
+                    }
+                  } finally { running = false; drain(); }
+                });
+                drain();
+              }
+              readings.push([key, reading]);
               return reading;
             },
-            put(value) { changed = true; next = structuredClone(value); },
-            delete() { changed = true; next = undefined; },
+            put(value, key) {
+              if (key.endsWith(':retired') && database.failRetirement) throw new Error('IDB write denied');
+              writes.set(key, structuredClone(value));
+            },
           }),
         };
         return txn;
@@ -59,6 +64,7 @@ function simulatedIndexedDB() {
     });
     return opening;
   } };
+  return database;
 }
 
 const nativeIndexedDB = Object.getOwnPropertyDescriptor(globalThis, 'indexedDB');
@@ -754,7 +760,7 @@ function sharedPhotoStorage(t) {
   restore('sessionStorage');
   restore('localStorage');
   const firstTab = new Map(), secondTab = new Map(), local = new Map();
-  let tab = firstTab, sessionFull = false, enumerated = 0;
+  let tab = firstTab, sessionFull = false, refuseRemoval = false, enumerated = 0;
   const storage = (values, shared = false) => ({
     get length() { return values.size; },
     key(i) {
@@ -766,12 +772,16 @@ function sharedPhotoStorage(t) {
       if (!shared && sessionFull) throw Object.assign(new Error('storage quota'), { name: 'QuotaExceededError' });
       values.set(key, value);
     },
-    removeItem: key => values.delete(key),
+    removeItem(key) {
+      if (shared && refuseRemoval) throw new Error('storage removal denied');
+      values.delete(key);
+    },
   });
   Object.defineProperty(globalThis, 'sessionStorage', { configurable: true, get: () => storage(tab) });
   Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: storage(local, true) });
   return { firstTab, secondTab, local, use: value => { tab = value; },
-    fillSession: () => { sessionFull = true; }, countScans: () => enumerated };
+    fillSession: () => { sessionFull = true; }, refuseRemoval: () => { refuseRemoval = true; },
+    countScans: () => enumerated };
 }
 
 test('tabs share only unresolved markers and can deliberately upload the same file after acknowledgement', async t => {
@@ -852,6 +862,85 @@ test('session quota preserves the shared marker and same-page acknowledgement cl
   storage.use(storage.secondTab);
   await other.refresh();
   assert.deepEqual(other.read(), []);
+});
+
+test('refresh without a local mirror preserves the exact key and section until IndexedDB loads', async t => {
+  const storage = sharedPhotoStorage(t);
+  const scope = () => recovery.photoUploadRecoveryScope(7, 2, 1, 7, 'fixture');
+  const original = scope(), before = harness(), after = harness();
+  const file = newPhoto();
+  const rows = new Map();
+  before.ctx.reply = post => {
+    rows.set(post.id, 79);
+    throw timeout();
+  };
+  const send = (client, recoveryScope, file, recoveryRecord) => client.ctx.uploadPhotos(
+    {file, projectId: 7, timelineSectionId: '3'}, { recoveryScope, recoveryRecord },
+  );
+  await assert.rejects(send(before, original, file), { uploadReceiptPending: true });
+  const id = before.posts[0].id;
+  await original.fingerprint(file);
+  storage.local.clear();
+
+  const reloaded = scope();
+  assert.equal(reloaded.read()[0].id, id);
+  assert.equal(reloaded.readReceipt(id).section, '3');
+  await reloaded.refresh();
+  const [record] = reloaded.read();
+  const wrong = new File(['wrong'], file.name, {type: file.type, lastModified: file.lastModified});
+  after.ctx.reply = post => success(rows.get(post.id) || rows.set(post.id, 80).get(post.id));
+  await assert.rejects(send(after, reloaded, wrong, record), { uploadRecoveryMismatch: true });
+  assert.equal(after.posts.length, 0);
+  assert.equal((await send(after, reloaded, newPhoto(), record)).id, 79);
+  assert.deepEqual(after.posts.map(post => post.id), [id]);
+  assert.equal(rows.size, 1);
+});
+
+test('retirement is atomic and retried after refresh, then masks a stale mirror even past expiry', async t => {
+  const storage = sharedPhotoStorage(t);
+  const scope = (workspace = 1) => recovery.photoUploadRecoveryScope(7, 2, workspace, 7, 'fixture');
+  const original = scope(), other = scope(), isolated = scope(2);
+  const id = createClientRequestId(), otherId = createClientRequestId();
+  const now = Date.now();
+  const clock = t.mock.method(Date, 'now', () => now);
+  await original.reserve(id, '3');
+  original.completeFingerprint(id, '1'.repeat(64));
+  await isolated.reserve(otherId, '4');
+  const staleJournal = [...storage.firstTab];
+  storage.use(storage.secondTab);
+  await other.refresh();
+  assert.equal(other.read()[0].active, true);
+  storage.use(storage.firstTab);
+  indexedDB.failRetirement = true;
+  assert.equal(await original.finish(id), false);
+  assert.equal(original.readReceipt(id), undefined, 'known success is never replayed');
+  storage.use(storage.secondTab);
+  await other.refresh();
+  assert.equal(other.read()[0].active, true, 'an aborted transaction retains the existing lease');
+
+  indexedDB.failRetirement = false;
+  storage.refuseRemoval();
+  storage.use(storage.firstTab);
+  const reloaded = scope();
+  assert.equal(reloaded.readReceipt(id), undefined);
+  await reloaded.refresh();
+  assert.deepEqual(reloaded.read(), []);
+  assert.equal(isolated.read()[0].id, otherId);
+  assert.equal(storage.local.size, 2, 'both local mirrors remain in storage');
+
+  // Simulate an independently opened tab holding a stale copy of the session.
+  storage.use(storage.secondTab);
+  for (const [key, value] of staleJournal) storage.secondTab.set(key, value);
+  await assert.rejects(other.resume(id), { uploadRecoveryMismatch: true });
+  assert.deepEqual(other.read(), []);
+  clock.mock.mockImplementation(() => now + 3 * 60 * 60 * 1000);
+  await other.refresh();
+  assert.deepEqual(other.read(), []);
+  await other.reserve(createClientRequestId(), '3');
+  const elsewhere = scope(2);
+  await elsewhere.refresh();
+  assert.equal(elsewhere.read().length, 1);
+  assert.equal(recovery.canReplayPhotoUpload(elsewhere.read()[0]), false);
 });
 
 test('scoped writes and receipt acknowledgement do not enumerate unrelated storage keys', async t => {
@@ -953,6 +1042,7 @@ test('a definite 429 does not let a staged retry bypass another tab’s pending 
   storage.use(storage.firstTab);
   assert.equal((await sendStaged(staged)).id, 89);
   assert.equal(stagedTab.posts.length, 2);
+  assert.notEqual(stagedTab.posts[1].id, stagedTab.posts[0].id);
 });
 
 test('54 files keep 54 records across concurrent tabs with no Web Locks or localStorage', async t => {

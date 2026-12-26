@@ -31,7 +31,8 @@ export function photoUploadRecoveryScope(userId, organizationId, unitId, project
   const key = [userId, organizationId, workspace, projectId].join(':');
   const storageScope = pendingId(key);
   const scope = { key, workspace, token, storageScope,
-    pendingPrefix: pendingKey + storageScope + ':', localOnlyReceipts: new Map(), admitted: new Map(), ownsAdmission: new Set() };
+    pendingPrefix: pendingKey + storageScope + ':', localOnlyReceipts: new Map(), admitted: new Map(), retired: new Map(),
+    admissionLoaded: false, ownsAdmission: new Set(), toFinish: new Set() };
   return {
     ...scope,
     canFingerprint,
@@ -43,7 +44,7 @@ export function photoUploadRecoveryScope(userId, organizationId, unitId, project
     track: id => trackPhotoUpload(scope, id),
     reserve: (id, section, replayable = true) => reservePhotoUpload(scope, id, section, replayable),
     resume: id => resumePhotoAdmission(scope, id),
-    refresh: () => coordinate(scope, () => {}),
+    refresh: () => refreshPhotoAdmission(scope),
     finish: id => clearPhotoAdmission(scope, new Set([id]), true),
     discard: ids => clearPhotoAdmission(scope, ids),
 
@@ -66,8 +67,10 @@ function photoAdmissionEvents() {
 }
 
 async function coordinate(scope, change) {
-  const { records, result, changed } = await updatePhotoUploadAdmission(scope.storageScope, change);
+  const { records, retired, result, changed } = await updatePhotoUploadAdmission(scope.storageScope, change);
   scope.admitted = records;
+  scope.retired = retired;
+  scope.admissionLoaded = true;
   if (changed) {
     try { photoAdmissionEvents()?.postMessage(scope.storageScope); } catch { /* The database remains authoritative. */ }
   }
@@ -78,7 +81,8 @@ async function reservePhotoUpload(scope, id, section, replayable) {
   const marker = pendingId(id);
   scope.ownsAdmission.add(marker);
   try {
-    const allowed = await coordinate(scope, records => {
+    const allowed = await coordinate(scope, (records, retired) => {
+      if (retired.has(marker)) return { result: false };
       if ([...records.keys()].some(key => !scope.ownsAdmission.has(key))) return { result: false };
       const old = openPendingMarkers(scope);
       if (old?.size) {
@@ -88,7 +92,7 @@ async function reservePhotoUpload(scope, id, section, replayable) {
             if (inScope(entry, scope) && entry.expires > Date.now()) own.add(pendingId(entry.id));
           }
         } catch { /* Only this scope's in-memory admissions are known. */ }
-        if ([...old.keys()].some(key => !own.has(key))) return { result: false };
+        if ([...old.keys()].some(key => !own.has(key) && !retired.has(key))) return { result: false };
       }
       if (records.size >= maxEntries) return { result: false };
       records.set(marker, Date.now() + activeLifetime);
@@ -98,7 +102,7 @@ async function reservePhotoUpload(scope, id, section, replayable) {
       const message = '有其他标签页或已过期的上传待核对，请重新打开上传面板核对';
       throw Object.assign(new Error(message), { userMessage: message });
     }
-    if (!replayable || !rememberPhotoUpload(scope, id, null, section, true)) {
+    if (!replayable || !rememberPhotoUpload(scope, id, null, section, true, true)) {
       scope.localOnlyReceipts.set(marker, Date.now() + lifetime);
       sharePendingMarker(scope, marker, String(Date.now() + activeLifetime));
     }
@@ -109,14 +113,15 @@ async function reservePhotoUpload(scope, id, section, replayable) {
 async function resumePhotoAdmission(scope, id) {
   const marker = pendingId(id);
   try {
-    const allowed = await coordinate(scope, records => {
+    const allowed = await coordinate(scope, (records, retired) => {
+      if (retired.has(marker)) return { result: false };
       if (!records.has(marker) && [...records.keys()].some(key => !scope.ownsAdmission.has(key))) {
         return { result: false };
       }
       records.set(marker, Date.now() + activeLifetime);
       return { result: true, changed: true };
     });
-    if (!allowed) throw new Error('原恢复记录已变更，请先核对相册');
+    if (!allowed) throw Object.assign(new Error('原恢复记录已变更，请先核对相册'), { uploadRecoveryMismatch: true });
     scope.ownsAdmission.add(marker);
   } catch (error) {
     // An exact replay is still protected by the server's existing request key.
@@ -124,24 +129,84 @@ async function resumePhotoAdmission(scope, id) {
   }
 }
 
-async function clearPhotoAdmission(scope, ids, finished = false) {
-  const markers = [...ids].map(markerFor);
-  const local = !finished && openPendingMarkers(scope);
-  if (!finished && markers.some(id => activeMarkerUntil(local?.get(id)))) return false;
+function retirePhotoMarkers(scope, records, retired, markers) {
+  const now = Date.now();
+  const local = pendingStorage();
+  let changed = false, retiredChanged = false;
+  // A stale mirror can outlive its tab and even its exact replay window.
+  // Keep its terminal mark until the mirror can be verified absent.
+  if (local) {
+    for (const [id, expires] of retired) {
+      if (expires > now) continue;
+      try {
+        if (local.getItem(scope.pendingPrefix + id) === null) {
+          retired.delete(id);
+          retiredChanged = true;
+        }
+      } catch { break; }
+    }
+  }
+  for (const id of markers) {
+    if (records.delete(id)) changed = true;
+    if (!retired.has(id)) {
+      retired.set(id, now + lifetime);
+      retiredChanged = true;
+    }
+  }
+  return { result: true, changed, retiredChanged };
+}
+
+function markPhotoFinishInJournal(scope, markers) {
   try {
-    const removed = await coordinate(scope, records => {
-      if (!finished && markers.some(id => activeMarkerUntil(records.get(id)))) return { result: false };
-      let changed = false;
-      for (const id of markers) if (records.delete(id)) changed = true;
-      return { result: true, changed };
+    const { storage, entries } = journal();
+    const next = entries.map(entry => inScope(entry, scope) && markers.has(pendingId(entry.id))
+      ? { ...entry, cleanupPending: true } : entry);
+    if (next.some((entry, index) => entry !== entries[index])) writeJournal(storage, next);
+  } catch { /* Same-page memory can still retry the retirement. */ }
+}
+
+async function refreshPhotoAdmission(scope) {
+  const waiting = new Set(scope.toFinish);
+  try {
+    for (const entry of journal().entries) {
+      if (entry.cleanupPending && inScope(entry, scope)) waiting.add(pendingId(entry.id));
+    }
+  } catch { /* An unreadable browser journal is not proof of acknowledgement. */ }
+  try {
+    await coordinate(scope, (records, retired) => retirePhotoMarkers(scope, records, retired, waiting));
+  } catch (error) {
+    if (!waiting.size) throw error;
+    await coordinate(scope, () => {});
+    return;
+  }
+  for (const id of waiting) {
+    scope.toFinish.delete(id);
+    scope.ownsAdmission.delete(id);
+  }
+  if (waiting.size) forgetPhotoUploads(scope, waiting, true);
+}
+
+async function clearPhotoAdmission(scope, ids, finished = false) {
+  const markers = new Set([...ids].map(markerFor));
+  try {
+    const removed = await coordinate(scope, (records, retired) => {
+      const local = !finished && pendingStorage();
+      if (!finished && [...markers].some(id => !retired.has(id) &&
+          (activeMarkerUntil(records.get(id)) || activeMarkerUntil(readPendingMarker(scope, id, local))))) return { result: false };
+      return retirePhotoMarkers(scope, records, retired, markers);
     });
     if (!removed) return false;
   } catch {
     if (!finished) return false;
-    // The committed upload remains safe. Its unresolved marker can be reviewed later.
+    for (const id of markers) scope.toFinish.add(id);
+    markPhotoFinishInJournal(scope, markers);
+    return false;
   }
-  for (const marker of markers) scope.ownsAdmission.delete(marker);
-  forgetPhotoUploads(scope, ids, finished);
+  for (const id of markers) {
+    scope.ownsAdmission.delete(id);
+    scope.toFinish.delete(id);
+  }
+  forgetPhotoUploads(scope, markers, true);
   return true;
 }
 
@@ -166,6 +231,10 @@ function writeJournal(storage, entries) {
 
 function pendingStorage() {
   try { return globalThis.localStorage; } catch { return null; }
+}
+
+function readPendingMarker(scope, id, storage = pendingStorage()) {
+  try { return storage?.getItem(scope.pendingPrefix + id); } catch { return undefined; }
 }
 
 function activeMarkerUntil(value) {
@@ -244,7 +313,7 @@ function watchPhotoUploadRecovery(scope, onChange) {
     const deadlines = (records || []).flatMap(record => [record.activeUntil, record.expires])
       .filter(deadline => deadline > now);
     const nextExpiry = Math.min(...deadlines);
-    if (Number.isFinite(nextExpiry)) expiryTimer = setTimeout(notify, nextExpiry - now);
+    if (Number.isFinite(nextExpiry)) expiryTimer = setTimeout(() => { notify(); refresh(); }, nextExpiry - now);
   };
   const onStorage = event => {
     if (event.storageArea !== pendingStorage()) return;
@@ -256,7 +325,7 @@ function watchPhotoUploadRecovery(scope, onChange) {
   };
   let stopped = false;
   const refresh = () => {
-    void coordinate(scope, () => {}).then(() => { if (!stopped) notify(); }).catch(() => {});
+    void refreshPhotoAdmission(scope).then(() => { if (!stopped) notify(); }).catch(() => {});
   };
   const channel = photoAdmissionEvents();
   const onAdmission = event => { if (event.data === scope.storageScope) refresh(); };
@@ -276,7 +345,8 @@ function watchPhotoUploadRecovery(scope, onChange) {
 
 function readPhotoUploadRecovery(scope) {
   const local = openPendingMarkers(scope);
-  const pending = new Map([...scope.admitted, ...(local || [])]);
+  const pending = new Map([...(local || []), ...scope.admitted]);
+  for (const marker of scope.retired.keys()) pending.delete(marker);
   const manual = (id, value) => ({ id, manualOnly: true, ...activeMarker(value) });
   try {
     const { storage, raw, entries } = journal();
@@ -290,10 +360,21 @@ function readPhotoUploadRecovery(scope) {
       // An acknowledgement or explicit discard may have happened in another tab.
       const marker = pendingId(entry.id);
       if (entry.scope !== scope.storageScope) entry = { ...entry, scope: scope.storageScope };
-      if (entry.shared && local && !pending.has(marker)) continue;
-      if (!entry.shared && sharePendingMarker(scope, marker)) {
+      if (scope.retired.has(marker)) continue;
+      if (scope.admissionLoaded && !pending.has(marker) && (entry.admission || entry.shared && local)) {
+        // Absence in a snapshot can lag another tab. Only a terminal mark,
+        // explicit discard or expiry is evidence to remove the original key.
+        if (entry.expires > Date.now()) retained.push(entry);
+        continue;
+      }
+      if (entry.cleanupPending) {
+        retained.push(entry);
+        if (pending.has(marker)) visible.set(marker, manual(marker, pending.get(marker)));
+        continue;
+      }
+      if (!entry.shared && !entry.admission && sharePendingMarker(scope, marker)) {
         entry = { ...entry, shared: true };
-        if (!pending?.has(marker)) pending?.set(marker, '1');
+      if (!pending.has(marker)) pending.set(marker, '1');
       }
       if (entry.expires <= Date.now()) {
         // Keep the warning, and retire the digest once exact replay expires.
@@ -315,14 +396,16 @@ function readPhotoUploadRecovery(scope) {
 function readPhotoUploadReceipt(scope, id) {
   try {
     const entry = journal().entries.find(item => inScope(item, scope) && item.id === id);
-    if (!canReplayPhotoUpload(entry)) return undefined;
+    if (!canReplayPhotoUpload(entry) || entry.cleanupPending) return undefined;
     const marker = pendingId(id);
-    if (entry.shared && !scope.admitted.has(marker) && pendingStorage()?.getItem(scope.pendingPrefix + marker) === null) return undefined;
+    if (scope.retired.has(marker)) return undefined;
+    if (scope.admissionLoaded && !scope.admitted.has(marker) &&
+        (entry.admission || entry.shared && readPendingMarker(scope, marker) === null)) return undefined;
     return entry;
   } catch { return undefined; }
 }
 
-function rememberPhotoUpload(scope, id, fingerprint, section, inFlight = false) {
+function rememberPhotoUpload(scope, id, fingerprint, section, inFlight = false, admission = false) {
   if ((fingerprint !== null && !fullDigest(fingerprint)) || !validSection(section) || !validRequestId(id)) return false;
   const marker = pendingId(id);
   const shared = sharePendingMarker(scope, marker, inFlight ? String(Date.now() + activeLifetime) : '1');
@@ -331,7 +414,7 @@ function rememberPhotoUpload(scope, id, fingerprint, section, inFlight = false) 
     if (entries.some(item => inScope(item, scope) && item.id === id)) return true;
     if (entries.length < maxEntries) {
       const entry = {
-        scope: scope.storageScope, id, fingerprint, section, version: 2, expires: Date.now() + lifetime, shared,
+        scope: scope.storageScope, id, fingerprint, section, version: 2, expires: Date.now() + lifetime, shared, ...(admission && { admission: true }),
       };
       writeJournal(storage, [...entries, entry]);
       return true;
@@ -358,7 +441,9 @@ function forgetPhotoUploads(scope, ids, finished = false) {
         }
       }
     }
-    for (const id of targets) scope.localOnlyReceipts.delete(id);
+  } catch { if (!finished) return removedShared; }
+  for (const id of targets) scope.localOnlyReceipts.delete(id);
+  try {
     const { storage: session, entries } = journal();
     const markers = new Set(targets);
     const retained = entries.filter(item => !inScope(item, scope) || (ids && !markers.has(pendingId(item.id))));
