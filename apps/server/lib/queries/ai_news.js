@@ -279,27 +279,20 @@ module.exports.findDefaultPresetForbiddenWords = findDefaultPresetForbiddenWords
 // ---- 通用 AI 任务查询（排版/段落改写等任务共用）----
 async function findJobByClientRequestId(db, { userId, clientRequestId }) {
   const [rows] = await db.query(
-    'SELECT id,options,unit_id,organization_id FROM ai_jobs WHERE user_id=? AND client_request_id=? LIMIT 1',
+    'SELECT id,options,unit_id,organization_id,project_id FROM ai_jobs WHERE user_id=? AND client_request_id=? ORDER BY id LIMIT 1',
     [userId, clientRequestId]);
   return rows && rows.length ? rows[0] : null;
 }
 
-async function insertAiJob(db, { userId, projectId, unitId, organizationId, prompt, options, clientRequestId }) {
-  const [result] = await db.query(
-    `INSERT INTO ai_jobs (user_id,project_id,unit_id,status,model,prompt_text,options,client_request_id,organization_id,created_at)
-     VALUES (?,?,?,'pending','default',?,?,?,?,NOW())`,
-    [userId, projectId || null, unitId || null, prompt, JSON.stringify(options), clientRequestId, organizationId]);
-  return result;
-}
-
 /** 排版任务回查（带 unit 与 options 过滤） */
-async function findLayoutJob(db, { userId, clientRequestId, unitId, purpose, orgScope }) {
+async function findLayoutJob(db, { userId, clientRequestId, unitId, purpose, orgScope, organizationId }) {
   const [rows] = await db.query(
     `SELECT j.id,j.status,j.error,r.extra FROM ai_jobs j LEFT JOIN ai_results r ON r.job_id=j.id
       WHERE j.user_id=? AND j.client_request_id=? AND j.unit_id <=> ?
         AND JSON_UNQUOTE(JSON_EXTRACT(j.options,'$.purpose'))=?
-        AND JSON_UNQUOTE(JSON_EXTRACT(j.options,'$.organizationScope'))=? ORDER BY r.id DESC LIMIT 1`,
-    [userId, clientRequestId, unitId, purpose, orgScope]);
+        AND JSON_UNQUOTE(JSON_EXTRACT(j.options,'$.organizationScope'))=?
+        AND (j.organization_id IS NULL OR j.organization_id <=> ?) ORDER BY r.id DESC LIMIT 1`,
+    [userId, clientRequestId, unitId, purpose, orgScope, organizationId]);
   return rows && rows.length ? rows[0] : null;
 }
 
@@ -322,22 +315,9 @@ async function findParagraphRewriteJob(db, { userId, clientRequestId, unitId, or
 }
 
 module.exports.findJobByClientRequestId = findJobByClientRequestId;
-module.exports.insertAiJob = insertAiJob;
 module.exports.findLayoutJob = findLayoutJob;
 module.exports.listStyleBlocksForLayout = listStyleBlocksForLayout;
 module.exports.findParagraphRewriteJob = findParagraphRewriteJob;
-
-/** 排版类任务落库（无 project_id） */
-async function insertLayoutJob(db, { userId, unitId, prompt, options, clientRequestId }) {
-  const [result] = await db.query(
-    `INSERT INTO ai_jobs
-       (user_id,unit_id,status,model,prompt_text,options,client_request_id,organization_id,created_at)
-     VALUES (?,?,'pending','default',?,?,?,?,NOW())`,
-    [userId, unitId, prompt, JSON.stringify(options), clientRequestId, Number(options.organizationScope) || null]);
-  return result;
-}
-
-module.exports.insertLayoutJob = insertLayoutJob;
 
 /** 批量任务：建批次与逐渠道任务 */
 async function findBatchReceipt(db, { userId, clientRequestId }) {

@@ -1,12 +1,11 @@
 const crypto = require('node:crypto');
 const aiJobsDao = require('../lib/queries/ai_news');
-const { withTransaction } = require('../lib/db_transaction');
-const { createSharedStore } = require('../lib/shared_runtime_state');
+const { createEditorAiSubmission } = require('../lib/editor_ai_submission');
 const { compareParagraphSources, buildParagraphRewrite } = require('../lib/news_paragraphs');
 const { photoContextPrompt } = require('../lib/news_photo_context');
 
 function registerNewsParagraphRoutes(router, { pool, requirePermission, hydrateNewsPhotoContext, resolveWorkspace, checkAndReserveQuota, enqueueJob }) {
-  const lock = createSharedStore('news-paragraph', { db: pool });
+  const submit = createEditorAiSubmission({ pool, checkAndReserveQuota, enqueueJob });
   router.get('/rewrites/:clientRequestId', requirePermission('ai.generate'), async (req, res) => {
     const id = String(req.params.clientRequestId || '');
     if (!/^[A-Za-z0-9_-]{16,64}$/.test(id)) return res.status(400).json({ error: 'INVALID_REQUEST_ID' });
@@ -43,26 +42,11 @@ function registerNewsParagraphRoutes(router, { pool, requirePermission, hydrateN
       rewrite.prompt += photoContextPrompt(photoContext);
       const fingerprint = crypto.createHash('sha256').update(JSON.stringify([rewrite.documentHash,
         rewrite.selection.start, rewrite.selection.end, rewrite.mode, rewrite.sourceText, photoContext])).digest('hex');
-      const result = await lock.withLock(`${req.user.id}:${clientId}`, async () => {
-        const existing = await aiJobsDao.findJobByClientRequestId(pool, { userId: req.user.id, clientRequestId: clientId });
-        if (existing) {
-          const options = typeof existing.options === 'string' ? JSON.parse(existing.options) : existing.options;
-          if (options?.purpose !== 'paragraph-rewrite' || options.inputFingerprint !== fingerprint ||
-              Number(existing.organization_id) !== organizationId || (Number(existing.unit_id) || null) !== unitId) return null;
-          return { jobId: existing.id, status: 'pending' };
-        }
-        const options = { purpose: 'paragraph-rewrite', maxTokens: 2200, inputFingerprint: fingerprint,
-          channelTemplate: { prompt_fragments: { systemRules: ['仅改写选中的正文段落，不生成标题、图片或其他段落。'] } },
-          rewrite: { sourceText: rewrite.sourceText, original: rewrite.selection.text, documentHash: rewrite.documentHash } };
-        const inserted = await withTransaction(pool, async conn => {
-          await checkAndReserveQuota(organizationId, 1, conn);
-          return aiJobsDao.insertAiJob(conn, { userId: req.user.id, projectId: body.projectId,
-            unitId, organizationId, prompt: rewrite.prompt, options, clientRequestId: clientId });
-        });
-        try { await enqueueJob(inserted.insertId); }
-        catch (error) { console.error('[news.rewrite] committed job wake failed', error.code || error.name); }
-        return { jobId: inserted.insertId, status: 'pending' };
-      });
+      const options = { purpose: 'paragraph-rewrite', maxTokens: 2200, inputFingerprint: fingerprint,
+        channelTemplate: { prompt_fragments: { systemRules: ['仅改写选中的正文段落，不生成标题、图片或其他段落。'] } },
+        rewrite: { sourceText: rewrite.sourceText, original: rewrite.selection.text, documentHash: rewrite.documentHash } };
+      const result = await submit({ userId: req.user.id, projectId: body.projectId || null,
+        unitId, organizationId, prompt: rewrite.prompt, options, clientRequestId: clientId });
       if (!result) return res.status(409).json({ error: 'REQUEST_CONTENT_CHANGED', message: '这次修改的材料已变化，请重新提交' });
       return res.status(202).json(result);
     } catch (error) {

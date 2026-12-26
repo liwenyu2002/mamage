@@ -1,5 +1,5 @@
 const aiJobsDao = require('../lib/queries/ai_news');
-const { createSharedStore } = require('../lib/shared_runtime_state');
+const { createEditorAiSubmission } = require('../lib/editor_ai_submission');
 const { availableStyles, buildLayoutRequest } = require('../lib/wechat_layout');
 const { buildRevisionRequest } = require('../lib/news_revision');
 const { buildTemplateRequest } = require('../lib/wechat_content_template');
@@ -8,7 +8,7 @@ const { hydrateNewsPhotoContext } = require('../lib/news_photo_context');
 
 function registerWechatLayoutRoutes(router, { pool, requirePermission, resolveWorkspace, enqueueJob, checkAndReserveQuota, sendWorkspaceError,
   hydratePhotoContext = hydrateNewsPhotoContext }) {
-  const lock = createSharedStore('wechat-layout', { db: pool });
+  const submit = createEditorAiSubmission({ pool, checkAndReserveQuota, enqueueJob });
   for (const task of ['layout', 'revision', 'content-template']) {
     const purpose = `wechat-${task}`;
     const taskName = task === 'layout' ? '排版' : task === 'revision' ? '改稿' : '内容结构';
@@ -17,9 +17,10 @@ function registerWechatLayoutRoutes(router, { pool, requirePermission, resolveWo
       if (!/^[A-Za-z0-9_-]{16,64}$/.test(id)) return res.status(400).json({ error: 'INVALID_REQUEST_ID' });
       try {
         const workspace = await resolveWorkspace(req);
+        const organizationId = req.user.organization_id ?? null;
         const row = await aiJobsDao.findLayoutJob(pool, { userId: req.user.id, clientRequestId: id,
           unitId: workspace.enabled ? workspace.unitId : null, purpose,
-          orgScope: String(req.user.organization_id ?? 'none') });
+          organizationId, orgScope: String(organizationId ?? 'none') });
         if (!row) return res.status(404).json({ error: 'JOB_NOT_FOUND' });
         const extra = typeof row.extra === 'string' ? JSON.parse(row.extra) : row.extra;
         res.set('Cache-Control', 'private, no-store').json({ jobId: row.id, status: row.status, result: row.status === 'succeeded' ? extra : null,
@@ -50,21 +51,9 @@ function registerWechatLayoutRoutes(router, { pool, requirePermission, resolveWo
         }
         else input = buildTemplateRequest(body);
         const unitId = workspace.enabled ? workspace.unitId : null;
-        const result = await lock.withLock(`${req.user.id}:${id}`, async () => {
-          const previous = await aiJobsDao.findJobByClientRequestId(pool, { userId: req.user.id, clientRequestId: id });
-          if (previous) {
-            const options = typeof previous.options === 'string' ? JSON.parse(previous.options) : previous.options;
-            if (options?.purpose !== purpose || options.inputFingerprint !== input.fingerprint || String(previous.unit_id ?? '') !== String(unitId ?? '')
-              || options.organizationScope !== String(org ?? 'none')) return null;
-            return { jobId: previous.id, status: 'pending' };
-          }
-          await checkAndReserveQuota(org, 1);
-          const options = { purpose, inputFingerprint: input.fingerprint, organizationScope: String(org ?? 'none'), [task]: input };
-          const inserted = await aiJobsDao.insertLayoutJob(pool, { userId: req.user.id, unitId,
-            prompt: input.prompt, options, clientRequestId: id });
-          await enqueueJob(inserted.insertId);
-          return { jobId: inserted.insertId, status: 'pending' };
-        });
+        const options = { purpose, inputFingerprint: input.fingerprint, organizationScope: String(org ?? 'none'), [task]: input };
+        const result = await submit({ userId: req.user.id, unitId, organizationId: org,
+          prompt: input.prompt, options, clientRequestId: id });
         if (!result) return res.status(409).json({ error: 'LAYOUT_SOURCE_CHANGED', message: '材料或要求已变化，请重新提交' });
         res.status(202).json(result);
       } catch (error) {

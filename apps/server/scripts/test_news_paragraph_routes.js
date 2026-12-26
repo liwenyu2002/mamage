@@ -7,20 +7,35 @@ const { registerNewsParagraphRoutes } = require('../routes/news_paragraphs');
 const { paragraphsFromMarkdown } = require('../lib/news_paragraphs');
 
 test('paragraph jobs are durable, idempotent, owner-only and quota-bound', async () => {
-  const jobs = [];
+  const jobs = [], receipts = new Map();
   let reservations = 0, enqueues = 0, reads = 0;
   const pool = { query: async (sql, params) => {
     reads++;
     if (sql.startsWith('SELECT id,options')) return [jobs.filter(job => job.userId === params[0] && job.clientId === params[1]).map(job => ({ id: job.id, options: job.options, unit_id: 1, organization_id: 2 }))];
+    if (sql.startsWith('SELECT user_id, organization_id, unit_id, request_hash')) return [[receipts.get(params.join(':'))].filter(Boolean)];
+    if (sql.startsWith('INSERT INTO ai_news_job_receipts')) {
+      const [user_id, operation, key, organization_id, unit_id, request_hash, job_id] = params;
+      const lookup = [user_id, operation, key].join(':');
+      if (receipts.has(lookup)) throw Object.assign(Error('duplicate receipt'), { code: 'ER_DUP_ENTRY' });
+      receipts.set(lookup, { user_id, organization_id, unit_id, request_hash, job_id });
+      return [{}];
+    }
     if (sql.startsWith('INSERT INTO ai_jobs')) {
-      jobs.push({ id: jobs.length + 1, userId: params[0], options: JSON.parse(params[4]), clientId: params[5], prompt: params[3] });
+      jobs.push({ id: jobs.length + 1, userId: params[0], options: JSON.parse(params[6]), clientId: params[7], prompt: params[5] });
       return [{ insertId: jobs.length }];
     }
     if (sql.startsWith('SELECT j.id')) return [jobs.filter(job => job.userId === params[0] && job.clientId === params[1]).map(job => ({ id: job.id, status: 'pending' }))];
     throw new Error('Unexpected query');
   } };
-  pool.getConnection = async () => ({ query: pool.query, beginTransaction: async () => {},
-    commit: async () => {}, rollback: async () => {}, release() {} });
+  let last = Promise.resolve();
+  pool.getConnection = async () => {
+    const prior = last, { promise, resolve } = Promise.withResolvers();
+    last = promise;
+    await prior;
+    const before = jobs.length;
+    return { query: pool.query, beginTransaction: async () => {}, commit: async () => {},
+      rollback: async () => { jobs.length = before; }, release: resolve };
+  };
   const app = express(); app.use(express.json());
   app.use((req, _res, next) => { req.user = { id: Number(req.get('x-user') || 7), organization_id: 2 }; next(); });
   const router = express.Router();

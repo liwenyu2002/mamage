@@ -5,7 +5,7 @@ const express = require('express');
 const mock = (name, exports) => {
   const id = require.resolve(name); require.cache[id] = { id, filename: id, loaded: true, exports };
 };
-const jobs = [], batches = [];
+const jobs = [], batches = [], receipts = new Map();
 let reservations = 0, faceAllowed = true, personName = '当前人物';
 let galleryHasActivity = true;
 const db = { query: async (sql, args) => {
@@ -19,7 +19,13 @@ const db = { query: async (sql, args) => {
   if (sql.includes('FROM project_timeline_sections')) return [[{ id: 11, project_id: 10, name: '服务器环节', sort_order: 1 }]];
   if (sql.includes('FROM face_search_grants')) return [[{ college_wide: faceAllowed ? 1 : 0 }]];
   if (sql.includes('FROM org_presets')) return [[]];
+  if (sql.startsWith('SELECT user_id, organization_id, unit_id, request_hash')) return [[receipts.get(args.join(':'))].filter(Boolean)];
   if (sql.startsWith('SELECT id,options')) return [[]];
+  if (sql.startsWith('INSERT INTO ai_news_job_receipts')) {
+    const [user_id, operation, key, organization_id, unit_id, request_hash, job_id] = args;
+    receipts.set([user_id, operation, key].join(':'), { user_id, organization_id, unit_id, request_hash, job_id });
+    return [{}];
+  }
   if (sql.startsWith('INSERT INTO ai_job_batches')) { batches.push(args); return [{ insertId: 1 }]; }
   if (sql.startsWith('INSERT INTO ai_jobs')) {
     jobs.push(args); return [{ insertId: jobs.length }];
@@ -152,12 +158,12 @@ test('single and batch drafts reject isolated metadata without creating jobs, re
 
 test('both revision routes hydrate selected photos without turning AI context into confirmed facts', async () => {
   assert.equal((await submit(wechat, '/revision', revision)).statusCode, 202);
-  containsContext(jobs.at(-1)[2]);
-  const options = JSON.parse(jobs.at(-1)[3]);
+  containsContext(jobs.at(-1)[5]);
+  const options = JSON.parse(jobs.at(-1)[6]);
   assert.doesNotMatch(options.revision.sourceText, /当前人物|服务器详细描述/);
   assert.equal((await submit(news, '/rewrite', paragraph)).statusCode, 202);
-  containsContext(jobs.at(-1)[3]);
-  assert.doesNotMatch(JSON.parse(jobs.at(-1)[4]).rewrite.sourceText, /当前人物|服务器详细描述/);
+  containsContext(jobs.at(-1)[5]);
+  assert.doesNotMatch(JSON.parse(jobs.at(-1)[6]).rewrite.sourceText, /当前人物|服务器详细描述/);
 });
 
 test('inaccessible or deleted photos fail every route before quota reservation or jobs', async () => {
@@ -176,16 +182,16 @@ test('server grant removal suppresses face metadata in model inputs and batch sn
     assert.doesNotMatch(jobs.at(-1)[5], /当前人物|过期姓名/);
     assert.doesNotMatch(batches.at(-1)[3], /当前人物|过期姓名|faceNames/);
     assert.deepEqual(JSON.parse(batches.at(-1)[4]), [1]);
-    assert.equal((await submit(wechat, '/revision', revision)).statusCode, 202);
-    assert.doesNotMatch(jobs.at(-1)[2], /当前人物|过期姓名/);
+    assert.equal((await submit(wechat, '/revision', { ...revision, clientRequestId: 'news-hydration-face-revoked-1' })).statusCode, 202);
+    assert.doesNotMatch(jobs.at(-1)[5], /当前人物|过期姓名/);
   } finally { faceAllowed = true; }
 });
 
 test('revisions rehydrate current names instead of browser snapshots', async () => {
   personName = '改名后的当前人物';
   try {
-    assert.equal((await submit(wechat, '/revision', revision)).statusCode, 202);
-    assert.match(jobs.at(-1)[2], /改名后的当前人物/);
+    assert.equal((await submit(wechat, '/revision', { ...revision, clientRequestId: 'news-hydration-face-renamed-1' })).statusCode, 202);
+    assert.match(jobs.at(-1)[5], /改名后的当前人物/);
   } finally { personName = '当前人物'; }
 });
 

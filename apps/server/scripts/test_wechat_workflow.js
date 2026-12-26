@@ -235,18 +235,35 @@ test('dialogue revisions retain image identities, reject invented data and leave
 });
 
 test('layout and dialogue tasks are quota-bound, idempotent, owner/workspace/org scoped and permission gated', async () => {
-  const jobs = []; let reservations = 0, enqueues = 0, reads = 0, quotaBlocked = false;
+  const jobs = [], receipts = new Map();
+  let reservations = 0, enqueues = 0, reads = 0, quotaBlocked = false, wakeFails = false;
   const pool = { query: async (sql, params) => {
     reads++;
     if (sql.startsWith('SELECT id,type,name')) return [[{ id: 27, type: 'h2', name: '组织标题' }]];
     if (sql.startsWith('SELECT id,options')) return [jobs.filter(job => job.user === params[0] && job.client === params[1])];
+    if (sql.startsWith('SELECT user_id, organization_id, unit_id, request_hash')) return [[receipts.get(params.join(':'))].filter(Boolean)];
+    if (sql.startsWith('INSERT INTO ai_news_job_receipts')) {
+      const [user_id, operation, key, organization_id, unit_id, request_hash, job_id] = params;
+      receipts.set([user_id, operation, key].join(':'), { user_id, organization_id, unit_id, request_hash, job_id });
+      return [{}];
+    }
     if (sql.startsWith('INSERT INTO ai_jobs')) {
-      jobs.push({ id: jobs.length + 1, user: params[0], unit_id: params[1], options: JSON.parse(params[3]), client: params[4] }); return [{ insertId: jobs.length }];
+      jobs.push({ id: jobs.length + 1, user: params[0], unit_id: params[2],
+        options: JSON.parse(params[6]), client: params[7] });
+      return [{ insertId: jobs.length }];
     }
     if (sql.startsWith('SELECT j.id')) return [jobs.filter(job => job.user === params[0] && job.client === params[1]
       && job.unit_id === params[2] && job.options.purpose === params[3] && job.options.organizationScope === params[4]).map(job => ({ id: job.id, status: 'pending' }))];
     throw Error(`Unexpected SQL ${sql}`);
   } };
+  pool.getConnection = async () => {
+    const before = jobs.length, receiptsBefore = new Map(receipts);
+    return { query: pool.query, beginTransaction: async () => {}, commit: async () => {}, rollback: async () => {
+      jobs.length = before;
+      receipts.clear();
+      for (const [key, value] of receiptsBefore) receipts.set(key, value);
+    }, release() {} };
+  };
   const app = express(); app.use(express.json());
   app.use((req, _res, next) => { req.user = { id: Number(req.get('x-user') || 7), organization_id: Number(req.get('x-org') || 2) }; next(); });
   const router = express.Router();
@@ -257,7 +274,7 @@ test('layout and dialogue tasks are quota-bound, idempotent, owner/workspace/org
     checkAndReserveQuota: async () => {
       if (quotaBlocked) throw Object.assign(Error('本月配额已用完'), { statusCode: 429 });
       reservations++;
-    }, enqueueJob: async () => { enqueues++; } });
+    }, enqueueJob: async () => { enqueues++; if (wakeFails) throw Error('fixture wake failure'); } });
   app.use('/api/wechat-compositions', router);
   const server = app.listen(0, '127.0.0.1'); await new Promise(resolve => server.once('listening', resolve));
   const base = `http://127.0.0.1:${server.address().port}/api/wechat-compositions`;
@@ -276,6 +293,15 @@ test('layout and dialogue tasks are quota-bound, idempotent, owner/workspace/org
       for (const headers of [{ 'x-user': '8' }, { 'x-space': '3' }, { 'x-org': '4' }]) assert.equal((await fetch(`${base}/${task}/${body.clientRequestId}`, { headers })).status, 404);
       assert.equal((await post('/' + task, body, { 'x-space': '3' })).status, 409);
     }
+    wakeFails = true;
+    const payload = { ...revisionBody, clientRequestId: 'synthetic-wake-failure-001' };
+    const queued = await post('/revision', payload);
+    assert.equal(queued.status, 202, 'a committed job remains accepted when its wake hint fails');
+    const accepted = await queued.json();
+    assert.deepEqual(await (await post('/revision', payload)).json(), accepted);
+    assert.equal((await fetch(`${base}/revision/${payload.clientRequestId}`)).status, 200);
+    assert.equal(reservations, jobs.length);
+    assert.equal(enqueues, jobs.length);
     quotaBlocked = true;
     const before = jobs.length;
     assert.equal((await post('/revision', { ...revisionBody, clientRequestId: 'synthetic-quota-rejection-001' })).status, 429);
