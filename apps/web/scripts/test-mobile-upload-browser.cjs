@@ -14,6 +14,62 @@ const png = fs.readFileSync(path.join(root, 'public/favicon.png'));
 const media = [{ name: 'fixture.png', mimeType: 'image/png', buffer: png },
   { name: 'fixture.mp4', mimeType: 'video/mp4', buffer: Buffer.from('local video fixture') }];
 
+const sectionTime = '2026-03-08 10:00';
+const sections = ['Opening', 'Closing', ...Array.from({ length: 10 }, (_, i) => i === 3 ? '正式会议' : `分会场 ${i + 1}`),
+  '大会总结与嘉宾合影及后续交流 InternationalPhotographyWorkshopClosingSession']
+  .map((name, i) => ({ id: 21 + i, name, sectionTime, sortOrder: i }));
+const lastSection = sections.at(-1);
+
+async function assertUploadLayout(modal, mobile) {
+  const overflow = await modal.evaluate(dialog => {
+    const targets = [dialog, ...dialog.querySelectorAll('.mamage-modal-body, .detail-upload-body, .detail-upload-timeline, ' +
+      '.detail-upload-node-label, .detail-upload-main, .detail-upload-preview-grid, .upload-summary')];
+    return targets.filter(node => node.scrollWidth > node.clientWidth + 1).map(node => node.className);
+  });
+  assert.deepEqual(overflow, [], 'Long names and previews must fit without horizontal scrolling');
+  const box = await modal.boundingBox();
+  assert.ok(box.x >= -1 && box.x + box.width <= modal.page().viewportSize().width + 1);
+  const list = modal.getByRole('radiogroup', { name: '上传环节' });
+  if (!await list.count()) return;
+  const rail = await list.boundingBox();
+  const main = await modal.locator('.detail-upload-main').boundingBox();
+  assert.ok(mobile ? rail.y + rail.height <= main.y : rail.x + rail.width <= main.x);
+  assert.ok(await list.evaluate(node => node.scrollHeight > node.clientHeight), 'Long list scrolls vertically');
+  assert.ok(await list.locator('.detail-upload-node-label').last().evaluate(node =>
+    getComputedStyle(node).whiteSpace !== 'nowrap' && node.scrollHeight <= node.clientHeight + 1),
+    'The long section name wraps without being clipped');
+}
+
+async function checkSectionList(modal, mobile) {
+  const list = modal.getByRole('radiogroup', { name: '上传环节' });
+  const visibleRows = () => list.evaluate(node => {
+    const bounds = node.getBoundingClientRect();
+    return [...node.querySelectorAll('.detail-upload-node-label')].flatMap(label => {
+      const row = label.getBoundingClientRect();
+      if (row.bottom <= bounds.top || row.top >= bounds.bottom) return [];
+      return [{ name: label.textContent, whole: row.top >= bounds.top - 1 && row.bottom <= bounds.bottom + 1 }];
+    });
+  });
+  const initial = await visibleRows();
+  assert.ok(initial.every(row => row.whole), 'No partial section names at the bottom of the list');
+  if (!mobile) assert.ok(initial.some(row => row.name === '正式会议'), 'The sixth desktop section fits');
+  if (mobile) {
+    const fourth = list.getByRole('radio').nth(3);
+    await fourth.tap();
+    assert.ok(await fourth.isChecked());
+    await list.getByRole('radio').first().tap();
+    await fourth.hover();
+    const highlighted = await list.evaluate(node => [...node.children]
+      .filter(row => getComputedStyle(row).backgroundColor !== 'rgba(0, 0, 0, 0)')
+      .map(row => row.querySelector('input').value));
+    assert.deepEqual(highlighted, ['21'], 'A touch hover must not look like a second selection');
+  }
+  await list.evaluate(node => { node.scrollTop = node.firstElementChild.offsetHeight * 2.4; });
+  const scrolled = await visibleRows();
+  assert.notEqual(scrolled[0].name, initial[0].name);
+  assert.ok(scrolled.every(row => row.whole), 'Section scrolling settles on full rows');
+}
+
 async function main() {
   fs.mkdirSync(output, { recursive: true });
   const index = fs.readFileSync(path.join(dist, 'index.html'));
@@ -34,7 +90,7 @@ async function main() {
     browser = await chromium.launch();
     const widths = process.env.MAMAGE_MOBILE_UPLOAD_WIDTH ? [Number(process.env.MAMAGE_MOBILE_UPLOAD_WIDTH)] : [390, 320, 1440];
     for (const width of widths) for (const dark of (process.env.MAMAGE_MOBILE_UPLOAD_THEME
-      ? [process.env.MAMAGE_MOBILE_UPLOAD_THEME === 'dark'] : width <= 768 ? [false, true] : [false])) {
+      ? [process.env.MAMAGE_MOBILE_UPLOAD_THEME === 'dark'] : [false, true])) {
       const mobile = width <= 768;
       const label = `${width}-${dark ? 'dark' : 'light'}`;
       const context = await browser.newContext({ viewport: { width, height: 900 }, isMobile: mobile, hasTouch: mobile,
@@ -47,7 +103,6 @@ async function main() {
       let canReadSections = false;
       let lostReceipt = false, directParts = 0;
       const completionSessions = [];
-      const sections = [{ id: 21, name: 'Opening', sortOrder: 0 }, { id: 22, name: 'Closing', sortOrder: 1 }];
       let photos = [{ id: 11, projectId: 9001, unitId: 1, photographerId: 7, type: 'normal',
         url: '/api/image/fixture.png', thumbUrl: '/api/image/fixture.png', aiStatus: 'skipped' }];
       const projects = [{ id: 9001, name: 'Upload fixture', title: 'Upload fixture', adminId: 7, unitId: 1, canEdit: true }];
@@ -141,6 +196,12 @@ async function main() {
             if (mixed) transfer.items.add(new File(['local video fixture'], 'drag.mp4', { type: 'video/mp4' }));
             return transfer;
           }, { data: png.toString('base64'), mixed });
+        };
+        const dropFiles = async (target, transfer = drag) => {
+          await target.dispatchEvent('dragenter', { dataTransfer: transfer });
+          await target.dispatchEvent('dragover', { dataTransfer: transfer });
+          assert.equal(await page.locator('.detail-file-drop-overlay').count(), 0, 'Dialog owns the drag gesture');
+          await target.dispatchEvent('drop', { dataTransfer: transfer });
         };
         const noDropPresentation = async surface => {
           assert.doesNotMatch(await surface.innerText(), /拖入|拖拽|松手|松开/);
@@ -303,31 +364,62 @@ async function main() {
           modal = page.getByRole('dialog', { name: '上传照片与视频', exact: true }); await modal.waitFor();
           if (mobile) { await noDropPresentation(modal); assert.equal(await modal.locator('.detail-upload-dropzone').count(), 0); }
           else assert.equal(await modal.locator('.detail-upload-dropzone').count(), 1);
-          if (timeline) await modal.getByRole('radio', { name: 'Opening', exact: true }).click();
           const picker = modal.locator('.detail-upload-picker, .detail-upload-dropzone');
-          if (mobile) {
-            await picker.dispatchEvent('dragover', { dataTransfer: drag });
-            await picker.dispatchEvent('drop', { dataTransfer: drag });
-            assert.equal(await modal.locator('.detail-upload-preview-item').count(), 0);
-            assert.equal(uploads.length, before);
+          const radios = modal.getByRole('radio');
+          const confirm = modal.getByRole('button', { name: '确认上传', exact: true });
+          assert.equal(await radios.count(), timeline ? sections.length : 0);
+          assert.equal(await modal.locator('.detail-upload-section-group, .detail-upload-section-empty, .detail-upload-preview-grid').count(), 0);
+          assert.ok(await confirm.isDisabled());
+          assert.ok(await picker.evaluate(node => node.offsetHeight >= 44 && node.offsetHeight <= 56));
+          await assertUploadLayout(modal, mobile);
+          if (timeline) {
+            const opening = modal.getByRole('radio', { name: 'Opening', exact: true });
+            assert.ok(await opening.isChecked());
+            await checkSectionList(modal, mobile);
+            assert.ok((await modal.innerText()).split(sectionTime).length <= 2, 'The same date is shown at most once');
+            const last = modal.getByRole('radio', { name: lastSection.name, exact: true });
+            await last.click();
+            assert.ok(await last.isChecked());
+            assert.equal(await modal.getByRole('radio', { checked: true }).count(), 1);
+            await assertUploadLayout(modal, mobile);
+            if (!mobile) {
+              await last.press('ArrowUp');
+              assert.ok(await radios.nth(sections.length - 2).isChecked());
+            }
+            await opening.click();
           }
+          await dropFiles(picker);
+          assert.equal(await modal.locator('.detail-upload-preview-item').count(), mobile ? 0 : 1);
+          if (!mobile) {
+            if (timeline) assert.equal(await modal.locator('.detail-upload-preview-section').inputValue(), '21');
+            await modal.getByRole('button', { name: '移除媒体' }).click();
+          }
+          assert.equal(uploads.length, before, 'The main picker never starts an upload');
           await chooseFiles(picker, media);
           assert.equal(await modal.locator('.detail-upload-preview-item').count(), 2);
           const retainedPreview = await modal.locator('.detail-upload-preview-media').getAttribute('src');
           await modal.locator('.detail-upload-preview-media').evaluate(image => image.decode());
+          const ink = await picker.evaluate(node => getComputedStyle(node).color.match(/[\d.]+/g).slice(0, 3).map(Number));
+          assert.ok(dark ? ink.every(channel => channel > 160) : ink.every(channel => channel < 100), 'Picker text follows global theme');
           if (mobile) {
-            await modal.locator('.detail-upload-section-group').first().dispatchEvent('drop', { dataTransfer: drag });
+            await dropFiles(modal.locator('.detail-upload-preview-grid'));
+            if (timeline) await dropFiles(radios.nth(1));
             assert.equal(await modal.locator('.detail-upload-preview-item').count(), 2);
             assert.equal(uploads.length, before, 'Accidental mobile drop cannot auto-upload');
-            const ink = await picker.evaluate(node => getComputedStyle(node).color.match(/[\d.]+/g).slice(0, 3).map(Number));
-            assert.ok(dark ? ink.every(channel => channel > 160) : ink.every(channel => channel < 100), 'Picker text follows global theme');
           }
           await modal.getByRole('button', { name: '移除媒体', exact: true }).last().click();
           if (timeline) await modal.getByRole('radio', { name: 'Closing', exact: true }).click();
           await chooseFiles(picker, [media[1]]);
           if (timeline) {
-            await modal.locator('.detail-upload-preview-section').first().selectOption('22');
-            await modal.locator('.detail-upload-preview-section').first().selectOption('21');
+            const assignment = modal.locator('.detail-upload-preview-section').first();
+            const counts = modal.locator('.detail-upload-node-count');
+            await assignment.selectOption('22');
+            assert.deepEqual(await counts.allTextContents(), ['2']);
+            await assignment.selectOption('');
+            assert.ok(await confirm.isDisabled(), 'Unassigned files block batch confirmation');
+            await assignment.selectOption('21');
+            assert.ok(await confirm.isEnabled());
+            assert.deepEqual(await counts.allTextContents(), ['1', '1']);
           }
           assert.ok(await page.evaluate(async src => {
             // Load a fresh image so revoked URLs cannot pass via an existing image's
@@ -337,6 +429,8 @@ async function main() {
           }, retainedPreview), 'Removing another file must not revoke the retained photo preview');
           await modal.locator('.detail-upload-preview-media').evaluate(image => image.decode());
           if (mobile) await noDropPresentation(modal);
+          await assertUploadLayout(modal, mobile);
+          assert.equal(uploads.length, before, 'Picking, switching and reassigning are staging operations');
           await page.screenshot({ path: path.join(output, `project-${timeline ? 'timeline' : 'plain'}-${label}.png`) });
           if (!timeline && width === 390 && !dark) {
             rejectNextFile = 'fixture.mp4';
@@ -353,8 +447,91 @@ async function main() {
           assert.deepEqual(uploaded.map(item => item.name).sort(), ['fixture.mp4', 'fixture.png']);
           assert.ok(uploaded.every(item => item.projectId === '9001'));
           if (timeline) assert.deepEqual(uploaded.map(item => [item.name, item.timelineSectionId]).sort(), [['fixture.mp4', '22'], ['fixture.png', '21']]);
+          if (timeline && dark) {
+            if (mobile) await page.setViewportSize({ width, height: 568 });
+            await dock.getByRole('button', { name: '上传照片或视频', exact: true }).click();
+            await radios.last().click();
+            await chooseFiles(picker, Array.from({ length: 24 }, (_, i) => ({ ...media[0], name: `queue-${i}.png` })));
+            const grid = modal.locator('.detail-upload-preview-grid');
+            assert.equal(await grid.getByRole('group').count(), 24);
+            await assertUploadLayout(modal, mobile);
+            assert.ok(await grid.evaluate(node => {
+              const cards = [...node.children].map(card => card.getBoundingClientRect());
+              return node.scrollHeight > node.clientHeight && cards.every((card, i) =>
+                !i || card.top === cards[i - 1].top || card.top >= cards[i - 1].bottom - 1);
+            }), 'A full preview grid scrolls without shrinking or overlapping rows');
+            const finalSelect = grid.locator('.detail-upload-preview-section').last();
+            await finalSelect.scrollIntoViewIfNeeded();
+            assert.equal(await finalSelect.inputValue(), String(lastSection.id));
+            assert.ok(await radios.last().evaluate(input => {
+              const list = input.closest('[role=radiogroup]').getBoundingClientRect();
+              const row = input.closest('label').getBoundingClientRect();
+              return row.top >= list.top - 1 && row.bottom <= list.bottom + 1;
+            }), 'The last selected section still fits after the staged count changes');
+            await modal.getByRole('button', { name: '取消', exact: true }).click();
+            await modal.waitFor({ state: 'detached' });
+            assert.equal(uploads.length, before + 2, 'Cancelling the queue must not upload it');
+            if (mobile) await page.setViewportSize({ width, height: 900 });
+          }
         }
         if (!mobile) {
+          const start = uploads.length;
+          await page.getByRole('navigation', { name: '相册底部操作' }).getByRole('button', { name: '上传照片或视频' }).click();
+          const last = modal.getByRole('radio', { name: lastSection.name, exact: true });
+          await last.click();
+          const closing = modal.getByRole('radio', { name: 'Closing', exact: true });
+          await addDragFile();
+          await dropFiles(modal.locator('.mamage-modal-title'));
+          await dropFiles(modal.locator('.detail-upload-dropzone'));
+          assert.equal(await modal.locator('.detail-upload-preview-section').inputValue(), String(lastSection.id));
+
+          // An unsupported or duplicate-only drop must not commit already staged media.
+          const notes = await page.evaluateHandle(() => {
+            const data = new DataTransfer();
+            data.items.add(new File(['notes'], 'notes.txt', { type: 'text/plain' }));
+            return data;
+          });
+          await closing.scrollIntoViewIfNeeded();
+          await dropFiles(closing, notes);
+          await notes.dispose();
+          await dropFiles(closing);
+          await page.getByText('已跳过 1 个重复文件', { exact: true }).waitFor();
+          assert.equal(await modal.locator('.detail-upload-preview-item').count(), 1);
+          assert.equal(uploads.length, start, 'Only a valid drop on a specific section starts an upload');
+
+          const video = await page.evaluateHandle(() => {
+            const data = new DataTransfer();
+            data.items.add(new File(['local video fixture'], 'section.mp4', { type: 'video/mp4' }));
+            return data;
+          });
+          await last.click();
+          await closing.scrollIntoViewIfNeeded();
+          const beforeHover = await closing.boundingBox();
+          await closing.dispatchEvent('dragover', { dataTransfer: video });
+          assert.equal(await modal.locator('.detail-upload-timeline-node.is-drag-over').count(), 1);
+          assert.ok(await last.isChecked(), 'Hover must not change the selected section');
+          assert.match(await modal.getByRole('status').innerText(), /Closing[\s\S]*松开上传全部/);
+          assert.deepEqual(await closing.boundingBox(), beforeHover, 'Changing the drag hint must not move the target');
+          uploadGate = new Promise(resolve => { releaseUploads = resolve; });
+          rejectNextFile = 'section.mp4';
+          await closing.dispatchEvent('drop', { dataTransfer: video });
+          await video.dispose();
+          const progress = modal.getByRole('region', { name: '上传进度' });
+          await progress.waitFor();
+          assert.ok(await closing.isChecked());
+          assert.ok(await closing.isDisabled());
+          assert.equal(await modal.locator('.detail-upload-preview-section:disabled').count(), 2);
+          await assertUploadLayout(modal, false);
+          releaseUploads(); uploadGate = null; releaseUploads = null;
+          await progress.locator('.upload-summary-file.is-failed').waitFor();
+          await modal.locator('.detail-upload-preview-status.is-failed').waitFor();
+          assert.equal(await modal.locator('.detail-upload-preview-section:enabled').inputValue(), '22');
+          assert.deepEqual(uploads.slice(start).map(row => [row.name, row.timelineSectionId]), [['drag.png', String(lastSection.id)]]);
+          await modal.getByRole('button', { name: '确认上传', exact: true }).click();
+          await modal.waitFor({ state: 'detached' });
+          assert.deepEqual(uploads.slice(start).map(row => [row.name, row.timelineSectionId]),
+            [['drag.png', String(lastSection.id)], ['section.mp4', '22']], 'Retry only sends the failed item to its drop target');
+
           const before = uploads.length;
           await addDragFile(true);
           await drag.evaluate(transfer => {

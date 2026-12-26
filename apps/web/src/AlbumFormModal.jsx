@@ -1,4 +1,5 @@
 import React from 'react';
+import { GlassPopoverPanel } from './components/liquid-glass/glass-popover';
 import { MotionModal } from './ui';
 import { IconPlus, IconSimilarStack } from './ui/icons';
 import './AlbumDetailsFields.css';
@@ -11,8 +12,34 @@ export function AlbumMediaPicker({ className = '', children, ...props }) {
   </button>;
 }
 
+// Translate relative to the stationary frame so the page's CSS zoom cancels out.
+function uploadDockTransform(button, frame) {
+  const origin = button?.getBoundingClientRect();
+  const target = frame.getBoundingClientRect();
+  if (!origin?.width || !origin.height || !target.width || !target.height) return 'translateY(12px) scale(.96)';
+  const x = origin.left - target.left + (origin.width - target.width) / 2;
+  const y = origin.top - target.top + (origin.height - target.height) / 2;
+  return `translate(${100 * x / target.width}%, ${100 * y / target.height}%) scale(${origin.width / target.width}, ${origin.height / target.height})`;
+}
+
 export default function AlbumFormModal({ visible, className = '', presentation, originRef, ...props }) {
   const dock = presentation === 'dock';
+  const upload = dock && className.split(/\s+/).includes('detail-upload-modal');
+  // MotionModal keeps the mask mounted for dismissal. Rebind only at the two visibility changes.
+  const attachUploadMask = React.useCallback(node => {
+    const pane = node?.querySelector('.detail-upload-modal > .mamage-modal-content');
+    if (!pane?.animate || window.matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+    const collapsed = uploadDockTransform(originRef?.current, pane.parentElement);
+    const running = pane.getAnimations?.().find(animation => animation.id === 'album-upload-dock');
+    const from = running ? getComputedStyle(pane).transform : visible ? collapsed : 'none';
+    running?.cancel();
+    pane.animate({ transform: [from, visible ? 'none' : collapsed] }, {
+      id: 'album-upload-dock',
+      duration: visible ? 250 : 160,
+      easing: visible ? 'cubic-bezier(.22,.8,.25,1)' : 'cubic-bezier(.38,0,.38,1)',
+      fill: visible ? 'none' : 'forwards',
+    });
+  }, [originRef, visible]);
   const attachMask = React.useCallback(node => {
     const frame = node?.querySelector('.album-form-modal');
     const pane = frame?.querySelector('.mamage-modal-content');
@@ -64,8 +91,12 @@ export default function AlbumFormModal({ visible, className = '', presentation, 
     };
   }, [visible]);
 
+  const viewportPx = value => upload ? `calc(${value}px / var(--mamage-ui-zoom, 1))` : `${value}px`;
+  const height = viewport && viewportPx(viewport.height);
   return <MotionModal {...props} visible={visible} lockBackground lockWhilePending
+    panel={upload ? GlassPopoverPanel : undefined}
     className={`album-form-modal${dock ? ' album-form-modal--dock' : ''} ${className}`}
-    maskRef={attachMask} maskClassName={`album-form-mask${dock ? ' album-form-mask--dock' : ''}`}
-    maskStyle={viewport ? { height: viewport.height, top: viewport.top, bottom: 'auto', '--album-viewport-height': `${viewport.height}px` } : undefined} />;
+    maskRef={upload ? attachUploadMask : attachMask}
+    maskClassName={`album-form-mask${dock ? ' album-form-mask--dock' : ''}${upload ? ' album-upload-mask' : ''}`}
+    maskStyle={viewport ? { height, top: viewportPx(viewport.top), bottom: 'auto', '--album-viewport-height': height } : undefined} />;
 }

@@ -331,18 +331,19 @@
 :root[data-glass-theme='dark'] .detail-action-tile.mamage-button:is(:hover, .is-hovered, .is-active, .is-drag-active) {
   background: var(--glass-active) !important; border-color: var(--glass-muted) !important;
 }
-/* Upload labels only; upload layout and component behavior belong to their owner. */
-:root[data-glass-theme='dark'] :is(.detail-upload-timeline-title, .detail-upload-timeline-node,
-  .detail-upload-section-title, .detail-upload-section-count) { color: var(--glass-ink); }
-:root[data-glass-theme='dark'] :is(.detail-upload-node-time, .detail-upload-section-title em,
-  .detail-upload-section-empty) { color: var(--glass-muted); }
-:root[data-glass-theme='dark'] :is(.detail-upload-current-hint, .detail-upload-node-dot,
-  .detail-upload-preview-remove, .detail-upload-preview-section, .detail-upload-preview-status) {
-  background: var(--app-raised); color: var(--glass-ink); border-color: var(--glass-line); box-shadow: var(--glass-edge);
+/* The upload dialog shares its progress component with album creation. */
+:root[data-glass-theme='dark'] .detail-upload-body .upload-summary {
+  background: var(--glass-control-fill); color: var(--glass-ink); border-color: var(--glass-line);
 }
-:root[data-glass-theme='dark'] .detail-upload-timeline-track { background: var(--glass-line); }
+:root[data-glass-theme='dark'] .detail-upload-body :is(.upload-summary-heading > span, .upload-summary-metric small,
+  .upload-summary-activity, .upload-summary-details summary, .upload-summary-file-state) { color: var(--glass-muted); }
+:root[data-glass-theme='dark'] .detail-upload-body :is(.upload-summary-details, .upload-summary-file) { border-color: var(--glass-line); }
+:root[data-glass-theme='dark'] .detail-upload-body .upload-summary-track { background: var(--glass-line); }
+:root[data-glass-theme='dark'] .detail-upload-body .upload-summary-track span { background: var(--glass-ink); }
+:root[data-glass-theme='dark'] .detail-upload-body .upload-review a { color: var(--lg-blue); }
+:root[data-glass-theme='dark'] .detail-upload-body .upload-summary-file.is-done .upload-summary-file-state { color: var(--app-success); }
+:root[data-glass-theme='dark'] .detail-upload-body .upload-summary-file.is-failed :is(.upload-summary-file-state, small) { color: var(--app-danger); }
 :root[data-glass-theme='dark'] .detail-upload-preview-status.is-done { background: var(--app-success-fill); color: var(--app-success); }
-:root[data-glass-theme='dark'] .detail-upload-preview-status.is-failed { background: var(--app-danger-fill); color: var(--app-danger); }
 
 /* Raw imported article text keeps its original light-document inheritance.
    Inline document colors still win; no descendants or export styles are reset. */

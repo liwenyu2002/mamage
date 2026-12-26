@@ -521,6 +521,13 @@ function Title({ children, heading = 3, className = '', ...rest }) {
 
 const Typography = { Text, Title };
 
+function ModalOverlay({ className, children }) {
+  return <div className={cx(className, 'mamage-overlay-glass')} data-glass="readable" data-glass-host="">
+    <OverlayGlass />
+    {children}
+  </div>;
+}
+
 function Modal({
   visible,
   title,
@@ -540,6 +547,7 @@ function Modal({
   maskClassName = '',
   maskStyle,
   maskRef,
+  panel: Panel = ModalOverlay,
   zIndex,
   lockWhilePending = false,
   lockBackground = false,
@@ -601,8 +609,7 @@ function Modal({
         aria-modal="true"
         aria-labelledby={title ? titleId : undefined}
       >
-        <div className="mamage-modal-content mamage-overlay-glass" data-glass="readable" data-glass-host="">
-          <OverlayGlass />
+        <Panel className="mamage-modal-content" role="presentation">
           <div className="mamage-modal-header">
             <div id={titleId} className="mamage-modal-title">{title}</div>
             {headerActions}
@@ -625,7 +632,7 @@ function Modal({
               )}
             </div>
           )}
-        </div>
+        </Panel>
       </div>
     </div>
   );

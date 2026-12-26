@@ -11,8 +11,8 @@ import AlbumMasonry, { metadataAspectRatio } from './AlbumMasonry';
 import SimilarPhotoCard from './SimilarPhotoCard';
 import PhotoSelectionBadges from './PhotoSelectionBadges';
 import PhotoTagPreview from './PhotoTagPreview';
-import StagedMediaPreview from './StagedMediaPreview';
-import useUploadStaging, { acceptedUploadFiles, groupStagedFiles, stagedFilesBySection, uploadFileGroups, MOBILE_MEDIA_ACCEPT, DESKTOP_MEDIA_ACCEPT } from './useUploadStaging';
+import DetailUploadBody from './DetailUploadBody';
+import useUploadStaging, { acceptedUploadFiles, stagedFilesBySection, uploadFileGroups, MOBILE_MEDIA_ACCEPT, DESKTOP_MEDIA_ACCEPT } from './useUploadStaging';
 import { mergeAlbumPhotoMetadata } from './utils/albumPhotoMetadata';
 import { getPhotoRecordId, getOriginalFilename, getMediaKind as getMediaTypeFromItem, isImageUrl, mediaDownloadName, videoFileSource } from './utils/photoMedia';
 import { ViewerInfoButton, ViewerInfoPanel, ViewerOriginalButton } from './ui/ViewerControls';
@@ -59,7 +59,6 @@ import {
   IconTimelineFlow,
   IconGridView,
 
-  IconPlus,
   IconSearch,
   IconTrash,
   IconDownload,
@@ -100,7 +99,6 @@ import PersonFaceReview from './PersonFaceReview';
 import useFocusAfterRender from './ui/useFocusAfterRender';
 import { thumbnailRegion } from '../../server/lib/editor_shared/faceAvatarRegion.mjs';
 import FacePersonMerge, { FaceLabelChoice } from './FacePersonMerge';
-import UploadProgressSummary, { UploadReviewNotice } from './UploadProgressSummary';
 import ExternalImportModal from './ExternalImportModal';
 import ExternalImportStatus from './ExternalImportStatus';
 import PermButton from './permissions/PermButton';
@@ -504,7 +502,9 @@ function ProjectDetailInner({
   // upload / staging
   const [uploadMode, setUploadMode] = React.useState(false);
   const uploadLinkHandled = React.useRef(false);
-  const { rows: staged, files: stagingFiles, review, add, remove, clear, assign, previewFailed, applyResults } = useUploadStaging();
+  const staging = useUploadStaging();
+  const { rows: staged, files: stagingFiles, review, add, remove, clear, applyResults } = staging;
+  const [autoUploadFromCount, setAutoUploadFromCount] = React.useState(null);
   const [selectedUploadSectionId, setSelectedUploadSectionId] = React.useState('');
   const [uploading, setUploading] = React.useState(false);
   const uploadInFlight = React.useRef(false);
@@ -860,28 +860,8 @@ function ProjectDetailInner({
     });
   }, [uploadTimelineEnabled, uploadTimelineSections]);
 
-  const selectedUploadSection = React.useMemo(() => {
-    if (!selectedUploadSectionId) return null;
-    return uploadTimelineSections.find((section) => String(section.id) === String(selectedUploadSectionId)) || null;
-  }, [uploadTimelineSections, selectedUploadSectionId]);
+  const hasUnassignedStagedFiles = staged.some(row => !row.sectionId);
 
-  const stagingCountBySectionId = React.useMemo(() => {
-    const counts = new Map();
-    staged.forEach(({sectionId}) => counts.set(sectionId, (counts.get(sectionId) || 0) + 1));
-    return counts;
-  }, [staged]);
-  const hasUnassignedStagedFiles = Boolean(stagingCountBySectionId.get(''));
-  const stagedUploadGroups = React.useMemo(() => {
-    const groups = uploadTimelineEnabled ? uploadTimelineSections.map(section => ({
-      key: String(section.id || section.key), sectionId: String(section.id || ''),
-      name: section.name || '未命名环节', sectionTime: section.sectionTime || '',
-      active: String(section.id || '') === String(selectedUploadSectionId || ''), items: [],
-    })) : [];
-    return groupStagedFiles(staged, groups, {key:groups.length ? 'unassigned' : 'all', sectionId:'',
-      name:groups.length ? '未选择环节' : '待上传照片', sectionTime:'', active:!groups.length, items:[]});
-  }, [staged, uploadTimelineEnabled, uploadTimelineSections, selectedUploadSectionId]);
-
-  const stagedSectionOptions = React.useMemo(() => stagedUploadGroups.filter(group => group.sectionId), [stagedUploadGroups]);
   const upsertVideoUploadPlaceholder = React.useCallback((event, state = 'processing') => {
     const file = event && event.file;
     if (!file || !isVideoMeta(file)) return;
@@ -1359,7 +1339,7 @@ function ProjectDetailInner({
     setUploadMode(true);
   }, [DISABLE_UPLOAD_FEATURE]);
 
-  const handleFilesSelected = React.useCallback((files, forcedSectionId) => {
+  const handleFilesSelected = React.useCallback((files, droppedSectionId) => {
     if (DISABLE_UPLOAD_FEATURE) {
       Toast.warning('上传功能已禁用');
       return;
@@ -1371,7 +1351,7 @@ function ProjectDetailInner({
     const acceptedList = acceptedUploadFiles(files);
     if (!acceptedList.length) return;
     const fallbackSection = uploadTimelineSections.find((section) => section && section.id);
-    const nextSectionId = String(forcedSectionId || selectedUploadSectionId || fallbackSection && fallbackSection.id || '');
+    const nextSectionId = String(droppedSectionId || selectedUploadSectionId || fallbackSection && fallbackSection.id || '');
     if (uploadTimelineEnabled && uploadTimelineSections.length && !nextSectionId) {
       Toast.warning('请先选择要上传的环节');
       setUploadMode(true);
@@ -1381,9 +1361,10 @@ function ProjectDetailInner({
       setSelectedUploadSectionId(nextSectionId);
     }
     add(acceptedList, uploadTimelineEnabled && uploadTimelineSections.length ? nextSectionId : '');
+    if (droppedSectionId) setAutoUploadFromCount(stagingFiles.length);
     setUploadMode(true);
     setUploadProgress(null);
-  }, [DISABLE_UPLOAD_FEATURE, selectedUploadSectionId, uploadTimelineEnabled, uploadTimelineSections, uploading, add]);
+  }, [DISABLE_UPLOAD_FEATURE, selectedUploadSectionId, uploadTimelineEnabled, uploadTimelineSections, uploading, add, stagingFiles.length]);
 
   const cancelUpload = React.useCallback(() => {
     clear();
@@ -1492,16 +1473,12 @@ function ProjectDetailInner({
   performUploadGroups]
   );
 
-  // 弹窗内拖文件到具体环节后自动开始上传，与弹窗外直接拖拽的行为一致。
-  // 用票据等 staging 状态落定再触发（confirmUpload 闭包依赖 stagingFiles，
-  // effect 会在其重建后拿到最新值），避免同一 tick 里读到旧暂存列表。
-  const [autoUploadTicket, setAutoUploadTicket] = React.useState(0);
+  // 仅拖到具体环节且确实新增文件时，才在暂存更新后确认整批。重复文件不能触发上传。
   React.useEffect(() => {
-    if (!autoUploadTicket) return;
-    setAutoUploadTicket(0);
-    confirmUpload();
-  }, [autoUploadTicket, confirmUpload]);
-
+    if (autoUploadFromCount === null) return;
+    setAutoUploadFromCount(null);
+    if (stagingFiles.length > autoUploadFromCount) confirmUpload();
+  }, [autoUploadFromCount, stagingFiles.length, confirmUpload]);
 
   const openEdit = React.useCallback(() => {
     if (!canEditAlbumInfo) return;
@@ -1643,8 +1620,7 @@ function ProjectDetailInner({
     await assignSection(items.map(item => byId.get(getPhotoRecordId(item))), group?.id || null);
   }, [assigningSection, assignSection, handleDirectFileDrop, photoMetas]);
 
-  // 窗口级文件拖入侦测：进入相册页任意位置即提示可上传；
-  // 无环节相册整页即落点，带环节相册在窗口级 drop 仅收尾（各环节区/导航各自处理）
+  // 弹窗打开时禁用相册页的整页拖放，避免弹窗空白处或遮罩触发未归类上传。
   React.useEffect(() => {
     if (isMobile) {
       fileDragDepthRef.current = 0;
@@ -1654,7 +1630,7 @@ function ProjectDetailInner({
     if (!canUploadPhotos || typeof window === 'undefined') return undefined;
     const hasFiles = (e) => isExternalFileDrag(e.dataTransfer);
     const onEnter = (e) => {
-      if (!hasFiles(e)) return;
+      if (uploadMode || !hasFiles(e)) return;
       fileDragDepthRef.current += 1;
       setFileDragActive(true);
     };
@@ -1668,7 +1644,7 @@ function ProjectDetailInner({
       if (hasFiles(e) && !e.defaultPrevented) {
         e.preventDefault();
         const insideZone = e.target?.closest?.('[data-file-drop-zone="1"]');
-        if (!insideZone && directFileDropRef.current) {
+        if (!uploadMode && !insideZone && directFileDropRef.current) {
           // 无环节相册：整页任意位置松手都上传；带环节相册落到空白处 → 未归类
           directFileDropRef.current(e, '');
           return;
@@ -1688,7 +1664,7 @@ function ProjectDetailInner({
       window.removeEventListener('dragover', onOver);
       window.removeEventListener('drop', onDrop);
     };
-  }, [canUploadPhotos, isMobile]);
+  }, [canUploadPhotos, isMobile, uploadMode]);
 
   const handleDeleteProject = React.useCallback(() => {
     if (!canDeleteProject || deletingProject) return;
@@ -4340,125 +4316,12 @@ function ProjectDetailInner({
           closable={!uploading}
           width={isMobile ? 'calc(100vw - 12px)' : 720}
           className="detail-upload-modal">
-          
-          <div className={`detail-upload-body${isMobile ? ' is-mobile-upload' : ''}`}>
-            {uploadTimelineEnabled && uploadTimelineSections.length ?
-            <div className="detail-upload-timeline-panel">
-                <div className="detail-upload-timeline-title">选择上传环节</div>
-                <div className="detail-upload-timeline" role="radiogroup" aria-label="上传环节">
-                  <div className="detail-upload-timeline-track" aria-hidden="true" />
-                  {uploadTimelineSections.map((section, index) => {
-                  const sectionId = String(section.id || '');
-                  const active = sectionId === String(selectedUploadSectionId || '');
-                  const stagedCount = stagingCountBySectionId.get(sectionId) || 0;
-                  return (
-                    <button
-                      key={section.key || sectionId}
-                      type="button"
-                      disabled={uploading}
-                      className={`detail-upload-timeline-node ${index % 2 ? 'is-lower' : 'is-upper'}${active ? ' is-active' : ''}`}
-                      onClick={() => setSelectedUploadSectionId(sectionId)}
-                      role="radio"
-                      aria-checked={active}>
-                      
-                        <span className="detail-upload-node-dot" aria-hidden="true" />
-                        <span className="detail-upload-node-label">{section.name || '未命名环节'}</span>
-                        {section.sectionTime ? <span className="detail-upload-node-time">{section.sectionTime}</span> : null}
-                        {stagedCount ? <span className="detail-upload-node-count">{stagedCount}</span> : null}
-                      </button>);
 
-                })}
-                </div>
-                <div className="detail-upload-current-hint">
-                  {selectedUploadSection ? `请上传「${selectedUploadSection.name}」环节照片或视频` : '请选择要上传的环节'}
-                </div>
-              </div> :
-            null}
-
-            {!uploading ? <button
-              type="button"
-              className={isMobile ? 'detail-upload-picker' : `detail-upload-dropzone${dragActive ? ' is-drag-active' : ''}`}
-              onClick={() => {
-                if (uploadTimelineEnabled && uploadTimelineSections.length && !selectedUploadSectionId) {
-                  Toast.warning('请先选择要上传的环节');
-                  return;
-                }
-                if (fileInputRef.current) fileInputRef.current.click();
-              }}
-              onDragOver={isMobile ? undefined : (e) => {
-                if (!isExternalFileDrag(e.dataTransfer)) return;
-                e.preventDefault();
-                if (e.dataTransfer) e.dataTransfer.dropEffect = 'copy';
-                setDragActive(true);
-              }}
-              onDragEnter={isMobile ? undefined : (e) => {
-                if (!isExternalFileDrag(e.dataTransfer)) return;
-                e.preventDefault();
-                setDragActive(true);
-              }}
-              onDragLeave={isMobile ? undefined : (e) => {
-                e.preventDefault();
-                setDragActive(false);
-              }}
-              onDrop={isMobile ? undefined : (e) => {
-                e.preventDefault();
-                setDragActive(false);
-                if (isExternalFileDrag(e.dataTransfer)) handleFilesSelected(e.dataTransfer.files, selectedUploadSectionId);
-              }}>
-              
-              <IconPlus />
-              <span>
-                {uploadTimelineEnabled && uploadTimelineSections.length ?
-                selectedUploadSection ? `为「${selectedUploadSection.name}」添加照片/视频` : '请选择环节后上传' :
-                stagingFiles.length ? `继续添加（${stagingFiles.length} 个）` : isMobile ? '选择照片或视频' : '选择或拖入照片/视频'}
-              </span>
-            </button> : null}
-
-            <UploadProgressSummary progress={uploadProgress} />
-            <UploadReviewNotice files={review} projectId={projectId} />
-
-            <div className="detail-upload-section-groups">
-              {stagedUploadGroups.map((group) =>
-              <section
-                key={group.key}
-                className={`detail-upload-section-group${group.active ? ' is-active' : ''}`}
-                onDragOver={isMobile ? undefined : (e) => {
-                  if (!isExternalFileDrag(e.dataTransfer)) return;
-                  e.preventDefault();
-                  if (e.dataTransfer) e.dataTransfer.dropEffect = 'copy';
-                }}
-                onDrop={isMobile ? undefined : (e) => {
-                  e.preventDefault();
-                  if (!isExternalFileDrag(e.dataTransfer)) return;
-                  if (uploading) {Toast.warning('正在上传，请等待完成');return;}
-                  if (e.dataTransfer && e.dataTransfer.files) handleFilesSelected(e.dataTransfer.files, group.sectionId);
-                  // 拖到明确环节=明确上传意图：空闲时暂存落定后自动开始，无需再点「确认上传」
-                  if (!uploading) setAutoUploadTicket((t) => t + 1);
-                }}>
-                
-                  <div className="detail-upload-section-head">
-                    <div className="detail-upload-section-title">
-                      <span>{group.name}</span>
-                      {group.sectionTime ? <em>{group.sectionTime}</em> : null}
-                    </div>
-                    <span className="detail-upload-section-count">{group.items.length} 个</span>
-                  </div>
-                  {group.items.length ?
-                <div className="detail-upload-preview-grid">
-                      {group.items.map(item => <StagedMediaPreview key={item.key} item={item} prefix="detail-upload-preview"
-                        sections={stagedSectionOptions} unassignedLabel="未选择环节" disabled={uploading} progress={uploadProgress?.items?.[item.key]}
-                        onRemove={key => { remove(key); setUploadProgress(null); }} onAssign={assign} onPreviewError={previewFailed} />)}
-                    </div> :
-
-                <div className="detail-upload-section-empty">{isMobile ? '暂无媒体' : '暂无媒体，可直接拖入这一环节'}</div>
-                }
-                </section>
-              )}
-              {!stagedUploadGroups.length ?
-              <div className="detail-upload-section-empty">请选择照片或视频后上传</div> :
-              null}
-            </div>
-          </div>
+          <DetailUploadBody isMobile={isMobile} sections={uploadTimelineSections}
+            selectedId={selectedUploadSectionId} onSelect={setSelectedUploadSectionId}
+            staging={staging} uploading={uploading} progress={uploadProgress} projectId={projectId}
+            onPick={() => fileInputRef.current?.click()} onFiles={handleFilesSelected}
+            onRemove={key => { remove(key); setUploadProgress(null); }} />
         </AlbumFormModal>
 
         <Modal

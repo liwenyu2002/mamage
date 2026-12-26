@@ -328,6 +328,49 @@
 }
 @keyframes album-dock-content-in { from { opacity: 0; } to { opacity: 1; } }
 @keyframes album-dock-content-out { to { opacity: 0; } }
+
+/* The upload panel uses the popover material and moves as a single surface. */
+:root .album-form-modal.detail-upload-modal > .mamage-modal-content[data-glass-css] {
+  position: relative;
+  isolation: isolate;
+  box-sizing: border-box;
+  scale: none;
+  animation: none;
+  transition: none;
+}
+
+@media (max-width: 768px) {
+  /* Keep the popover edge, but block gallery text under the light upload list. */
+  :root:not([data-glass-theme='dark']) .album-upload-mask .detail-upload-modal > .mamage-modal-content {
+    background-color: #f8f9fa;
+  }
+}
+
+/* Fade only the scrim so the panel stays readable throughout the dock motion. */
+:root .album-form-mask.album-upload-mask {
+  animation: none;
+  background: transparent;
+}
+.album-upload-mask::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  pointer-events: none;
+  background: var(--glass-dialog-mask);
+}
+@media (prefers-reduced-motion: no-preference) {
+  .album-upload-mask .detail-upload-modal > .mamage-modal-content { will-change: transform; }
+  .album-upload-mask::before { transition: opacity 140ms ease-out; }
+  @starting-style {
+    .album-upload-mask::before { opacity: 0; }
+  }
+  .album-upload-mask:has(> .is-leaving)::before {
+    opacity: 0;
+    transition: opacity 160ms ease-in 20ms;
+  }
+}
+
 @media (max-width: 640px) {
   :root .album-form-mask.album-form-mask--dock {
     padding-left: max(12px, env(safe-area-inset-left));
