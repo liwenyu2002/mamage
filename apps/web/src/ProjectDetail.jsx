@@ -96,7 +96,8 @@ import { readSimilarityPhotos } from './services/similarityPhotos';
 import { findProjectPreviewIndex } from './utils/projectPreviewPhotos';
 import PhotoAlbumLink from './PhotoAlbumLink';
 import { readPhotoFocusIntent, consumePhotoFocusIntent, focusPhotoCard } from './utils/photoFocus';
-import { getDirectMediaUrl, downloadOriginalMedia, clearDirectMediaUrlCache } from './services/directStorage';
+import { downloadOriginalMedia, clearDirectMediaUrlCache, peekViewerDirectMediaLease } from './services/directStorage';
+import useViewerDirectMedia from './useViewerDirectMedia';
 import { getBatchVideoDownload } from './services/batchVideoDownload';
 import { PHOTO_DRAG_TYPE, hasDragType, isExternalFileDrag, readDraggedPhotos, writeDraggedPhotos } from './utils/photoDrag';
 import FindMeModal from './FindMeModal';
@@ -726,8 +727,6 @@ function ProjectDetailInner({
   const [viewerFaceOverlayVisible, setViewerFaceOverlayVisible] = React.useState(false);
   const [viewerFaceMap, setViewerFaceMap] = React.useState({});
   const [viewerFaceErrorMap, setViewerFaceErrorMap] = React.useState({});
-  const [directMediaUrlMap, setDirectMediaUrlMap] = React.useState({});
-  const directMediaRequestRef = React.useRef({});
   const faceRead = React.useMemo(() => createPhotoFaceRead((id, signal) =>
     getPhotoFaces(id, {projectId, signal}).then(normalizeFaceDetections)), [projectId]);
   React.useEffect(() => () => faceRead.invalidate(), [faceRead]);
@@ -1040,8 +1039,6 @@ function ProjectDetailInner({
     setViewerOpenerId(null);
     setViewerToneVisible(false);
     setViewerSeq(null);
-    setDirectMediaUrlMap({});
-    directMediaRequestRef.current = {};
     clearDirectMediaUrlCache();
     setPhotoInfo(new Map());
     setPhotoAdjustmentsMap({});
@@ -2378,24 +2375,17 @@ function ProjectDetailInner({
 
   const getViewerTargetSrc = React.useCallback((index, showOriginal = false) => {
     const meta = photoMetas?.[index] || {};
-    const photoId = getPhotoRecordId(meta);
     if (isVideoMeta(meta)) {
       // 优先 web 转码产物；仍在转码中的新上传不回退（由占位 UI 呈现），
       // 存量视频无 playback 时回退原始文件，保持可播。
       const playback = getVideoPlaybackCandidate(meta);
-      const directVariant = playback ? 'playback' : 'original';
-      const directUrl = photoId ? directMediaUrlMap[`${photoId}:${directVariant}`] : '';
-      if (directUrl) return directUrl;
-      if (playback) return playback;
+      if (playback && !isImageUrl(playback)) return playback;
       if (getVideoUploadState(meta)) return '';
-      return meta.originalSrc || meta.url || '';
+      return videoFileSource(meta.originalSrc)?.url || videoFileSource(meta.url)?.url || '';
     }
-    const variant = showOriginal ? 'original' : 'thumb';
-    const directUrl = photoId ? directMediaUrlMap[`${photoId}:${variant}`] : '';
-    if (directUrl) return directUrl;
     if (showOriginal) return meta.originalSrc || meta.url || meta.thumbSrc || images[index] || '';
     return meta.thumbSrc || images[index] || meta.originalSrc || meta.url || '';
-  }, [photoMetas, images, directMediaUrlMap]);
+  }, [photoMetas, images]);
 
   const viewerRow = photoMetas[viewerIndex] ?? null;
   const currentViewerPhotoId = getPhotoRecordId(viewerRow);
@@ -2435,44 +2425,18 @@ function ProjectDetailInner({
     if (seekMediaTime(video, target)) pendingVideoSeek.current = null;
     video.play()?.catch(() => {});
   }, [currentViewerPhotoId]);
-  // 校园网 HTTP 入口拿到的是对象存储的短时签名 URL：视频播放和查看原图不再绕行 Mac mini。
-  // 公网 HTTPS / 非白名单入口会无感回退到原有的受鉴权媒体代理。
-  React.useEffect(() => {
-    if (!canBrowse || !viewerVisible || !currentViewerPhotoId) return undefined;
-    const meta = photoMetas?.[viewerIndex] || {};
-    const variant = currentViewerIsVideo ?
-    getVideoPlaybackCandidate(meta) ? 'playback' : 'original' :
-    viewerShowOriginal ? 'original' : 'thumb';
-    const mapKey = `${currentViewerPhotoId}:${variant}`;
-    if (directMediaUrlMap[mapKey] || directMediaRequestRef.current[mapKey]) return undefined;
-
-    let disposed = false;
-    const requests = directMediaRequestRef.current;
-    requests[mapKey] = true;
-    getDirectMediaUrl(currentViewerPhotoId, variant).
-    then((url) => {
-      if (!disposed && !isGalleryDenied() && url) {
-        setDirectMediaUrlMap((previous) => ({ ...(previous || {}), [mapKey]: url }));
-      }
-    }).
-    catch(() => {
-
-
-      // 直连仅是加速层，代理链路始终是可靠回退。
-    }).finally(() => {delete requests[mapKey];
-      });
-    return () => {disposed = true;};
-  }, [
-  canBrowse,
-  currentViewerIsVideo,
-  currentViewerPhotoId,
-  directMediaUrlMap,
-  isGalleryDenied,
-  photoMetas,
-  viewerIndex,
-  viewerShowOriginal,
-  viewerVisible]
-  );
+  const viewerMediaScope = React.useMemo(() => ({
+    userId: uploadUserId, organizationId: uploadOrgId, unit: workspaceHeaders(galleryUnitId)['x-mamage-unit-id'],
+  }), [uploadUserId, uploadOrgId, galleryUnitId]);
+  const viewerPlayback = currentViewerIsVideo && getVideoPlaybackCandidate(viewerRow);
+  const viewerDirectMedia = useViewerDirectMedia({
+    enabled: canBrowse && !readOnly && viewerVisible,
+    photoId: currentViewerPhotoId,
+    variant: currentViewerIsVideo ? (viewerPlayback && !isImageUrl(viewerPlayback) ? 'playback' : 'original')
+      : viewerShowOriginal ? 'original' : 'thumb',
+    proxySrc: viewerVisible ? getViewerTargetSrc(viewerIndex, viewerShowOriginal) : '',
+    scope: viewerMediaScope, isGalleryDenied, videoRef: currentViewerIsVideo ? viewerVideoRef : undefined,
+  });
 
   const currentViewerFaces = React.useMemo(() => currentViewerPhotoId ? viewerFaceMap[currentViewerPhotoId] || [] : [], [currentViewerPhotoId, viewerFaceMap]);
   const currentViewerFaceError = currentViewerPhotoId ? viewerFaceErrorMap[currentViewerPhotoId] || '' : '';
@@ -2561,7 +2525,6 @@ function ProjectDetailInner({
     setPhotoAdjustmentsMap((prev) => ({ ...(prev || {}), [photoId]: normalized }));
     reconcileGalleryRows([photoId], meta => ({ ...meta, ...data, adjustments: normalized,
       thumbSrc: data.thumbUrl || meta.thumbSrc, originalSrc: data.url || meta.originalSrc }));
-    setDirectMediaUrlMap((previous) => Object.fromEntries(Object.entries(previous).filter(([key]) => !key.startsWith(`${photoId}:`))));
     clearDirectMediaUrlCache();
   }, [isGalleryDenied, reconcileGalleryRows, rememberPhotoMetadata]);
 
@@ -3275,12 +3238,14 @@ function ProjectDetailInner({
   };
   const prevViewerIndex = neighborIndex(-1);
   const nextViewerIndex = neighborIndex(1);
-  const viewerMediaSrc = viewerVisible ? getViewerTargetSrc(viewerIndex, viewerShowOriginal) : '';
+  const viewerMediaSrc = viewerDirectMedia.src;
   const viewerToneActive = viewerToneVisible && toneSource?.photoId === currentViewerPhotoId;
   const viewerAdjustments = viewerToneActive ? viewerToneDraft : currentViewerAdjustment;
 
   const viewerNeighborSrc = index => {
-    if (!viewerVisible || index === viewerIndex || isVideoMeta(photoMetas[index])) return '';
+    if (!viewerVisible || viewerDirectMedia.denied || index === viewerIndex || isVideoMeta(photoMetas[index])) return '';
+    const neighborId = getPhotoRecordId(photoMetas[index]);
+    if (!readOnly && peekViewerDirectMediaLease(neighborId, 'thumb', viewerMediaScope)) return '';
     const src = getViewerTargetSrc(index, false);
     return src === viewerMediaSrc ? '' : src;
   };
@@ -4833,9 +4798,12 @@ function ProjectDetailInner({
                     <div className="viewer-carousel">
                       <div className="viewer-slide is-active" key={currentViewerPhotoId || viewerIndex}>
                         <div className="viewer-face-image-surface">
-                          {currentViewerIsVideo ? (
+                          {viewerDirectMedia.denied ? <div role="status" className="viewer-video-processing">当前媒体已无法访问</div> : currentViewerIsVideo ? (
                             viewerMediaSrc ? <video ref={viewerVideoRef} src={viewerMediaSrc} className="viewer-carousel-img viewer-carousel-video"
-                              controls playsInline preload="metadata" onLoadedMetadata={event => handleViewerImageLoad(currentViewerPhotoId, event, searchKeywordTrimmed && currentViewerMeta?.matchEvidence)} />
+                              controls playsInline preload="metadata" onError={viewerDirectMedia.onError} onLoadedMetadata={event => {
+                                handleViewerImageLoad(currentViewerPhotoId, event, searchKeywordTrimmed && currentViewerMeta?.matchEvidence);
+                                viewerDirectMedia.resumeVideo(event.currentTarget);
+                              }} />
                               : <div className="viewer-carousel-img viewer-video-processing">
                                 {getVideoUploadState(currentViewerMeta) === 'failed' ? '视频处理失败' : '视频转码中，稍后可播放'}
                               </div>
@@ -4851,7 +4819,8 @@ function ProjectDetailInner({
                             maxSize={viewerShowOriginal ? 2600 : 1600} pixelVariant={viewerShowOriginal ? 'original' : 'thumb'}
                             alt={currentViewerMeta?.description || currentViewerMeta?.title || `相册照片 ${viewerIndex + 1}`}
                             className={`viewer-carousel-img${viewerEnableOpenZoom ? ' viewer-img--open-zoom' : ''}`}
-                            style={getPhotoAdjustmentStyle(viewerAdjustments)} onLoad={event => handleViewerImageLoad(currentViewerPhotoId, event)} />}
+                            style={getPhotoAdjustmentStyle(viewerAdjustments)} onError={viewerDirectMedia.onError}
+                            onLoad={event => handleViewerImageLoad(currentViewerPhotoId, event)} />}
                           {!currentViewerIsVideo && viewerFaceOverlayVisible && !viewerToneVisible && currentViewerFaces.length > 0 ? (
                             <div className="viewer-face-layer">
                               {currentViewerFaces.map((face, index) => {

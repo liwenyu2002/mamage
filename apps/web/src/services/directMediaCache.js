@@ -6,11 +6,25 @@ export function clearDirectMediaUrlCache() {
   current = undefined;
 }
 
-export function getDirectMediaCache() {
+function scopeKey(scope) {
+  return scope ? JSON.stringify([scope.userId, scope.organizationId, scope.unit]) : null;
+}
+
+export function peekDirectMediaCache(scope) {
   const token = getToken();
-  const unit = tabWorkspaceHeaders(token)?.['x-mamage-unit-id'];
-  if (!current || current.token !== token || current.unit !== unit) {
-    current = { token, unit, urls: new Map(), requests: new Map(), status: null, statusRequest: null };
+  return current?.token === token && current?.binding === tabWorkspaceHeaders(token)
+    ? current?.scopes.get(scopeKey(scope)) : undefined;
+}
+
+export function getDirectMediaCache(scope) {
+  const token = getToken();
+  const binding = tabWorkspaceHeaders(token);
+  if (!current || current.token !== token || current.binding !== binding) {
+    current = { token, binding, scopes: new Map() };
   }
-  return current;
+  const key = scopeKey(scope);
+  if (!current.scopes.has(key)) {
+    current.scopes.set(key, { urls: new Map(), requests: new Map(), status: null, statusRequest: null });
+  }
+  return current.scopes.get(key);
 }

@@ -21,7 +21,7 @@ let browser;
 before(async () => { browser = await chromium.launch(); });
 after(async () => { await browser?.close(); });
 
-async function fixture(t, { project, author } = {}) {
+async function fixture(t, { project, author, media } = {}) {
   const context = await browser.newContext({ viewport: { width: 1440, height: 960 }, serviceWorkers: 'block' });
   const page = await context.newPage();
   const reads = [], authors = [], errors = [];
@@ -44,6 +44,8 @@ async function fixture(t, { project, author } = {}) {
     const url = new URL(route.request().url());
     if (url.origin !== origin || route.request().method() !== 'GET') return route.abort();
     const endpoint = url.pathname;
+    const response = media?.(url, route.request());
+    if (response) return route.fulfill(response);
     if (endpoint === '/api/users/me') return route.fulfill({ json: actor });
     if (endpoint === '/api/workspaces') return route.fulfill({ json: {
       enabled: true, activeUnitId: 1, units: [{ id: 1, name: '夹具小组', role: 'manager' }],
@@ -68,6 +70,117 @@ async function fixture(t, { project, author } = {}) {
     return route.fulfill({ path: asset });
   });
   return { page, reads, authors, open: suffix => page.goto(origin + '/?projectId=1' + (suffix || '')) };
+}
+
+test('viewer reuses a live signature, renews after expiry and drops the source on revocation', async t => {
+  const signed = [], hits = [], proxyHits = [];
+  let expired = false;
+  let revoked = false;
+  const svg = width => ({ contentType: 'image/svg+xml', body: `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="200"/>` });
+  const rows = [11, 12].map(id => ({ ...photo(id, 7), photographerName: '原有署名',
+    url: `/api/image/${id}.svg`, thumbUrl: `/api/image/${id}.svg` }));
+  const f = await fixture(t, {
+    project: () => ({ json: { ...album, photos: rows } }),
+    media(url, request) {
+      if (url.pathname === '/api/photos/direct-status') return { json: { eligible: true } };
+      const signer = /^\/api\/photos\/(\d+)\/direct-url$/.exec(url.pathname);
+      if (signer) {
+        assert.equal(request.headers()['x-mamage-unit-id'], '1');
+        const id = Number(signer[1]);
+        signed.push(id);
+        if (revoked && id === 11) return { status: 403, json: { error: 'revoked' } };
+        return { json: { url: `${origin}/signed/${id}-${signed.length}.svg`, expiresIn: 60 } };
+      }
+      if (url.pathname.startsWith('/signed/')) {
+        hits.push(url.pathname);
+        const rejected = expired && ['/signed/11-1.svg', '/signed/11-3.svg'].includes(url.pathname);
+        return rejected ? { status: 403 } : svg(url.pathname.includes('11-') ? 311 : 312);
+      }
+      if (url.pathname.startsWith('/api/image/')) {
+        proxyHits.push(url.pathname);
+        return revoked && url.pathname.includes('11') ? { status: 403 } : svg(url.pathname.includes('11') ? 211 : 212);
+      }
+    },
+  });
+  const { page } = f;
+  const now = new Date();
+  await page.clock.setFixedTime(now);
+  await f.open('&photoId=11');
+  await visible(page, 'visible');
+  const viewer = page.getByRole('dialog', { name: '媒体查看器' });
+  const move = name => viewer.getByRole('button', { name, exact: true }).click();
+  const image = (suffix, width) => page.waitForFunction(({ suffix, width }) => {
+    const node = document.querySelector('.viewer-slide.is-active img.viewer-carousel-img');
+    return node?.currentSrc.endsWith(suffix) && node.complete && node.naturalWidth === width;
+  }, { suffix, width }, { timeout: 3500 });
+  await image('/signed/11-1.svg', 311);
+  await move('下一张');
+  await image('/signed/12-2.svg', 312);
+  const beforeReuse = proxyHits.filter(url => url === '/api/image/11.svg').length;
+  await move('上一张');
+  await image('/signed/11-1.svg', 311);
+  assert.deepEqual(signed, [11, 12]);
+  assert.equal(proxyHits.filter(url => url === '/api/image/11.svg').length, beforeReuse);
+  await move('下一张');
+  await image('/signed/12-2.svg', 312);
+  const oldHits = hits.filter(url => url === '/signed/11-1.svg').length;
+  expired = true;
+  await page.clock.setFixedTime(new Date(now.getTime() + 61_000));
+  const rejected = page.waitForResponse(response => response.url().endsWith('/signed/11-3.svg') && response.status() === 403);
+  await move('上一张');
+  await rejected;
+  await image('/api/image/11.svg', 211);
+  assert.deepEqual(signed, [11, 12, 11]);
+  assert.equal(hits.filter(url => url === '/signed/11-1.svg').length, oldHits);
+  await move('下一张');
+  await image('/signed/12-4.svg', 312);
+  await move('上一张');
+  await image('/signed/11-5.svg', 311);
+  assert.equal(hits.filter(url => url === '/signed/11-3.svg').length, 1);
+  await move('下一张');
+  await image('/signed/12-4.svg', 312);
+  const renewedHits = hits.filter(url => url === '/signed/11-5.svg').length;
+  revoked = true;
+  await page.clock.setFixedTime(new Date(now.getTime() + 122_000));
+  await move('上一张');
+  await viewer.getByRole('status').filter({ hasText: '当前媒体已无法访问' }).waitFor();
+  assert.equal(await viewer.locator('.viewer-slide img, .viewer-slide video').count(), 0);
+  assert.equal(hits.filter(url => url === '/signed/11-5.svg').length, renewedHits);
+});
+
+for (const variant of ['playback', 'original']) {
+  test(`a failed signed ${variant} video falls back to the matching video proxy`, async t => {
+    const video = fs.readFileSync(path.join(__dirname, 'fixtures/video-1s.webm'));
+    const variants = [], hits = [];
+    const signedPath = `/signed/${variant}.webm`;
+    const row = { ...photo(11, 7), type: 'video', photographerName: '原有署名',
+      url: '/api/image/original.webm', playbackUrl: variant === 'playback' ? '/api/image/playback.webm' : '/fixture.svg' };
+    const f = await fixture(t, {
+      project: () => ({ json: { ...album, photos: [row] } }),
+      media(url) {
+        if (url.pathname === '/api/photos/direct-status') return { json: { eligible: true } };
+        if (url.pathname === '/api/photos/11/direct-url') {
+          variants.push(url.searchParams.get('variant'));
+          return { json: { url: origin + signedPath, expiresIn: 60 } };
+        }
+        if (url.pathname === signedPath) {
+          hits.push(url.pathname);
+          return { status: 403 };
+        }
+        if (url.pathname === `/api/image/${variant}.webm`) return { contentType: 'video/webm', body: video };
+        if (url.pathname === '/api/image/original.webm') return { status: 404 };
+      },
+    });
+    await f.open('&photoId=11');
+    await visible(f.page, 'visible');
+    await f.page.waitForFunction(variant => {
+      const node = document.querySelector('.viewer-slide video');
+      return node?.currentSrc.endsWith(`/api/image/${variant}.webm`) && node.readyState >= 1 &&
+        performance.getEntriesByName(location.origin + `/signed/${variant}.webm`).length === 1;
+    }, variant, { timeout: 3500 });
+    assert.deepEqual(variants, [variant]);
+    assert.deepEqual(hits, [signedPath]);
+  });
 }
 
 test('hidden tabs stop before each continuation and resume the same cursor and deep link', { timeout: 15000 }, async t => {

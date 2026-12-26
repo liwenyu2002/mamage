@@ -41,6 +41,16 @@ test('short advertised lifetimes are not silently inflated to a minute',async()=
  let signed=0;const f=fixture(async url=>url.endsWith('direct-status')?{eligible:true}:{url:'http://storage/'+(++signed),expiresIn:10});
  await f.api.getDirectMediaUrl(1);f.advance(12000);await f.api.getDirectMediaUrl(1);assert.equal(signed,2);
 });
+test('a signature whose lifetime ended in flight is never returned or cached', async () => {
+  let signs = 0;
+  const f = fixture(async (url, _input, time) => {
+    if (url.endsWith('direct-status')) return { eligible: true };
+    if (++signs === 1) time.advance(1200);
+    return { url: 'http://storage/' + signs, expiresIn: 1 };
+  });
+  assert.equal(await f.api.getDirectMediaUrl(11), null);
+  assert.equal(await f.api.getDirectMediaUrl(11), 'http://storage/2');
+});
 test('forceRefresh bypasses a cached signed link',async()=>{
  let signed=0;const f=fixture(async url=>url.endsWith('direct-status')?{eligible:true}:{url:'http://storage/'+(++signed),expiresIn:900});
  await f.api.getDirectMediaUrl(1);assert.equal(await f.api.getDirectMediaUrl(1,'original',{forceRefresh:true}),'http://storage/2');
@@ -102,13 +112,12 @@ test('opening or saving a photo edit clears signed links through the page actual
   for(const spec of item.specifiers)bindings[spec.local.name]=f.api[spec.imported.name];
  }
  const photos=[{id:11,url:'/old.jpg',thumbUrl:'/old-thumb.jpg'},{id:12,url:'/other.jpg'}];
- const state={metas:photos,direct:{'11:original':'stale','12:original':'keep'},adjustments:{},remembered:[]};
+ const state={metas:photos,adjustments:{},remembered:[]};
  let denied=true;
  const sandbox={...bindings,isGalleryDenied:()=>denied,normalizePhotoAdjustments:value=>value,
   rememberPhotoMetadata:rows=>state.remembered.push(...rows),
   reconcileGalleryRows:(ids,update)=>{state.metas=state.metas.map(photo=>ids.includes(photo.id)?update(photo):photo);},
-  setPhotoAdjustmentsMap:update=>{state.adjustments=update(state.adjustments);},
-  setDirectMediaUrlMap:update=>{state.direct=update(state.direct);},encodeURIComponent};
+  setPhotoAdjustmentsMap:update=>{state.adjustments=update(state.adjustments);},encodeURIComponent};
  const extracted=transformFromAstSync(types.file(types.program([
   types.variableDeclaration('const',[types.variableDeclarator(types.identifier('patchPhotoAdjustmentState'),callback)]),
  ])),null,{configFile:false,babelrc:false}).code;
@@ -121,12 +130,51 @@ test('opening or saving a photo edit clears signed links through the page actual
  denied=false;
  sandbox.patchPhotoAdjustmentState(11,{version:3,exposure:0.7},{url:'/edited.jpg',thumbUrl:'/edited-thumb.jpg',editRevision:'new-revision'});
  assert.equal(await f.api.getDirectMediaUrl(11),'http://storage/2','the signed URL is regenerated after an edit');
- assert.equal(state.direct['11:original'],undefined);
- assert.equal(state.direct['12:original'],'keep');
  assert.equal(state.metas[0].thumbSrc,'/edited-thumb.jpg?edit=new-revision');
  assert.equal(state.remembered[0].url,'/edited.jpg?edit=new-revision');
  assert.equal(state.metas[1],photos[1]);
  assert.equal(state.metas[0].adjustments.exposure,0.7);
+});
+
+test('viewer signing separates actor, organization and displayed workspace, and sends that workspace explicitly', async () => {
+  let signs = 0;
+  const f = fixture(async url => url.endsWith('direct-status') ? { eligible: true }
+    : { url: 'http://storage/' + ++signs, expiresIn: 60 });
+  f.bind('5');
+  const first = { userId: 7, organizationId: 3, unit: '5' };
+  const scoped = scope => f.api.getDirectMediaLease(11, 'thumb', { scope });
+  const initial = await scoped(first);
+  assert.equal(await scoped(first), initial);
+  assert.notEqual(await scoped({ ...first, userId: 8 }), initial);
+  assert.notEqual(await scoped({ ...first, organizationId: 4 }), initial);
+  assert.notEqual(await scoped({ ...first, unit: '6' }), initial);
+  assert.equal(signs, 4);
+  assert.deepEqual(f.calls.filter(call => call.url.includes('direct-url')).map(call => call.input.headers['x-mamage-unit-id']),
+    ['5', '5', '5', '6']);
+  f.bind('6');
+  assert.equal(initial.isCurrent(), false);
+  f.setToken('actor-b');
+  assert.notEqual(await scoped(first), initial);
+  assert.equal(f.calls.at(-1).input.headers.Authorization, 'Bearer actor-b');
+});
+
+test('a scoped signer denial invalidates cached viewer leases and late results in the same scope', async () => {
+  const held = Promise.withResolvers(), started = Promise.withResolvers();
+  const scope = { userId: 7, organizationId: 3, unit: '5' };
+  const f = fixture(async url => {
+    if (url.endsWith('direct-status')) return { eligible: true };
+    if (url.includes('/13/')) return { status: 403, error: 'revoked' };
+    if (url.includes('/12/')) { started.resolve(); return held.promise; }
+    return { url: 'http://storage/1', expiresIn: 60 };
+  });
+  const lease = await f.api.getDirectMediaLease(11, 'thumb', { scope });
+  const old = f.api.getDirectMediaLease(12, 'thumb', { scope });
+  await started.promise;
+  try {
+    await assert.rejects(f.api.getDirectMediaLease(13, 'thumb', { scope }), error => error.status === 403);
+    assert.equal(lease.isCurrent(), false);
+  } finally { held.resolve({ url: 'http://storage/late', expiresIn: 60 }); }
+  assert.equal(await old, null);
 });
 
 test('switching the displayed workspace requests a fresh signed media URL even with the same login and photo ID', async () => {

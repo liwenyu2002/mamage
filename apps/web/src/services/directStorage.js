@@ -2,11 +2,16 @@ import { getMediaKind, videoFileSource } from '../utils/photoMedia';
 import { request } from './request';
 import { getToken } from './authService';
 import { createMediaDownloader } from './mediaDownload';
-import { getDirectMediaCache } from './directMediaCache';
-export { clearDirectMediaUrlCache } from './directMediaCache';
+import { clearDirectMediaUrlCache, getDirectMediaCache, peekDirectMediaCache } from './directMediaCache';
+export { clearDirectMediaUrlCache };
 
 function canAttemptDirectStorage() {
   return typeof window !== 'undefined' && window.location && window.location.protocol === 'http:';
+}
+
+export function isDirectMediaDenied(error) {
+  // The signer also returns 404 for a valid photo without a direct storage key.
+  return [401, 403].includes(error.status) || (error.status === 404 && error.details?.error === 'photo not found');
 }
 
 async function requestJson(path, options = {}) {
@@ -17,57 +22,107 @@ async function requestJson(path, options = {}) {
       readResponse: response => response.json(),
     });
   } catch (error) {
+    if (options.reportDenied && isDirectMediaDenied(error)) throw error;
     if ([401, 403, 409].includes(error.status) || error.code === 'AUTH_SESSION_CHANGED') return null;
     throw error;
   }
 }
 
-export async function getDirectStorageStatus() {
+export async function getDirectStorageStatus(scope) {
   if (!canAttemptDirectStorage()) return { eligible: false };
-  const cache = getDirectMediaCache();
+  const cache = getDirectMediaCache(scope);
+  const headers = scope && { 'x-mamage-unit-id': scope.unit };
   if (cache.status?.expiresAt > Date.now()) return cache.status.value;
   if (!cache.statusRequest) {
-    const pending = requestJson('/api/photos/direct-status')
+    const pending = requestJson('/api/photos/direct-status', { headers, reportDenied: Boolean(scope) })
       .then((result) => {
-        if (cache !== getDirectMediaCache()) return { eligible: false };
+        if (cache !== getDirectMediaCache(scope)) return { eligible: false };
         if (result) cache.status = { value: result, expiresAt: Date.now() + (result.eligible ? 30000 : 2000) };
         return result || { eligible: false };
       })
-      .catch(() => ({ eligible: false }))
+      .catch(error => {
+        if (scope && isDirectMediaDenied(error) && cache === getDirectMediaCache(scope)) {
+          clearDirectMediaUrlCache();
+          throw error;
+        }
+        return { eligible: false };
+      })
       .finally(() => { if (cache.statusRequest === pending) cache.statusRequest = null; });
     cache.statusRequest = pending;
   }
   return cache.statusRequest;
 }
 
-export async function getDirectMediaUrl(photoId, variant = 'original', options = {}) {
+function leaseKey(photoId, variant, options) {
+  return `${photoId}:${variant}:${options.download ? '1' : '0'}:${options.original ? '1' : '0'}`;
+}
+
+function freshLease(cache, key) {
+  const lease = cache?.urls.get(key);
+  return lease && lease.expiresAt > Date.now() + lease.refreshBefore ? lease : null;
+}
+
+export function peekViewerDirectMediaLease(photoId, variant, scope) {
+  const cache = peekDirectMediaCache(scope);
+  return cache?.status?.value.eligible && cache.status.expiresAt > Date.now()
+    ? freshLease(cache, leaseKey(photoId, variant, {})) : null;
+}
+
+export async function getDirectMediaLease(photoId, variant = 'original', options = {}) {
   if (!photoId || !canAttemptDirectStorage()) return null;
-  const cache = getDirectMediaCache();
-  const status = await getDirectStorageStatus();
-  if (cache !== getDirectMediaCache() || !status || !status.eligible) return null;
+  const { scope } = options;
+  const cache = getDirectMediaCache(scope);
+  const status = await getDirectStorageStatus(scope);
+  if (cache !== getDirectMediaCache(scope) || !status?.eligible) return null;
 
   const download = options.download ? '1' : '0';
   const original = options.original ? '1' : '0';
-  const key = `${photoId}:${variant}:${download}:${original}`;
-  const cached = cache.urls.get(key);
-  if (!options.forceRefresh && cached && cached.expiresAt > Date.now() + 30000) return cached.url;
+  const key = leaseKey(photoId, variant, options);
+  const cached = freshLease(cache, key);
+  if (!options.forceRefresh && cached) return cached;
   const existing = cache.requests.get(key);
   if (existing && (!options.forceRefresh || existing.refresh)) return existing.promise;
   if (options.forceRefresh) cache.urls.delete(key);
   // Network/signing latency consumes the lifetime; a short capability must not be extended by the client.
   const startedAt = Date.now(), entry = { refresh: !!options.forceRefresh };
-  entry.promise = requestJson(`/api/photos/${encodeURIComponent(String(photoId))}/direct-url?variant=${encodeURIComponent(variant)}&download=${download}&original=${original}`)
+  entry.promise = requestJson(`/api/photos/${encodeURIComponent(String(photoId))}/direct-url?variant=${encodeURIComponent(variant)}&download=${download}&original=${original}`, {
+    headers: scope && { 'x-mamage-unit-id': scope.unit }, reportDenied: Boolean(scope),
+  })
     .then((result) => {
-      if (cache !== getDirectMediaCache() || !result?.url) return null;
+      if (cache !== getDirectMediaCache(scope) || !result?.url) return null;
       const seconds = result.expiresIn == null ? 900 : Number(result.expiresIn);
-      if (Number.isFinite(seconds) && seconds > 0 && cache.requests.get(key) === entry) {
-        cache.urls.set(key, { url: result.url, expiresAt: startedAt + seconds * 1000 });
+      const expiresAt = startedAt + seconds * 1000;
+      if (!Number.isFinite(expiresAt) || expiresAt <= Date.now()) return null;
+      let invalidated = false;
+      const lease = {
+        url: result.url,
+        expiresAt,
+        refreshBefore: Math.min(30000, seconds * 500),
+        isCurrent: () => !invalidated && cache === peekDirectMediaCache(scope),
+        invalidate() {
+          invalidated = true;
+          if (cache.urls.get(key) === lease) cache.urls.delete(key);
+        },
+      };
+      if (cache.requests.get(key) === entry) {
+        cache.urls.delete(key);
+        cache.urls.set(key, lease);
+        if (cache.urls.size > 128) cache.urls.delete(cache.urls.keys().next().value);
       }
-      return result.url;
+      return lease;
+    })
+    .catch(error => {
+      if (cache !== getDirectMediaCache(scope)) return null;
+      if (scope && isDirectMediaDenied(error)) clearDirectMediaUrlCache();
+      throw error;
     })
     .finally(() => { if (cache.requests.get(key) === entry) cache.requests.delete(key); });
   cache.requests.set(key, entry);
   return entry.promise;
+}
+
+export async function getDirectMediaUrl(photoId, variant = 'original', options = {}) {
+  return (await getDirectMediaLease(photoId, variant, options))?.url ?? null;
 }
 
 export async function getDirectZipJob(jobId, { signal, headers } = {}) {
