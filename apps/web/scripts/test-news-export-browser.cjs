@@ -15,6 +15,9 @@ test('article exports retain tables, numbering, links and signed gallery image U
   const entry = {
     word: './src/utils/newsWordExport.js',
     preview: './src/utils/newsArticlePreview.js',
+    reader: './src/utils/readManuscript.js',
+    handoff: './src/utils/manuscriptHandoff.js',
+    editor: './src/utils/newsEditorModel.js',
     text: './src/utils/newsPlainText.js',
     wechat: './src/wechat/wechatExport.js',
   };
@@ -46,8 +49,9 @@ test('article exports retain tables, numbering, links and signed gallery image U
       ]);
       assert.equal(download.suggestedFilename(), '新闻稿.docx');
       const zip = await JSZip.loadAsync(Buffer.from(bytes));
-      return Promise.all(['document.xml', 'numbering.xml', '_rels/document.xml.rels']
+      const parts = await Promise.all(['document.xml', 'numbering.xml', '_rels/document.xml.rels']
         .map(file => zip.file('word/' + file).async('string')));
+      return [...parts, zip];
     }
 
     await t.test('Word writes native numbering and hyperlink relationships', async () => {
@@ -131,7 +135,7 @@ test('article exports retain tables, numbering, links and signed gallery image U
           + '<td><figure><img src="/api/image/1.png?e=1&amp;s=fixture"><figcaption>表内图说</figcaption></figure></td></tr>'
           + '<tr><td>一列续行</td><td><ol start="5"><li>表内编号</li></ol></td></tr></tbody></table>'
           + '<figure><img src="/api/image/1.png?e=1&amp;s=fixture"><figcaption>表后图说</figcaption></figure>';
-        const [doc, numbering, relations] = await exportWord({ html });
+        const [doc, numbering, relations, zip] = await exportWord({ html });
         const tableXml = /<w:tbl>.*?<\/w:tbl>/s.exec(doc)?.[0];
         assert.ok(tableXml);
         assert.match(tableXml, /<w:gridSpan w:val="3"/);
@@ -148,6 +152,45 @@ test('article exports retain tables, numbering, links and signed gallery image U
         assert.match(numbering, /<w:startOverride w:val="5"\/>/);
         assert.match(relations, /https:\/\/export-fixture\.invalid\/source\?item=2/);
         assert.deepEqual(imageRequests, [photoUrl, photoUrl]);
+
+        // Simulate an editor adding a second paragraph and a soft return in Word.
+        const updated = doc.replace(/(<w:t[^>]*>一列<\/w:t><\/w:r><\/w:p>)/,
+          '$1<w:p><w:r><w:t>Word 新增段</w:t><w:br/><w:t>手动续行</w:t></w:r></w:p>');
+        assert.notEqual(updated, doc);
+        zip.file('word/document.xml', updated);
+        const bytes = await zip.generateAsync({ type: 'base64' });
+        const result = await page.evaluate(async ({ bytes, photoUrl }) => {
+          const file = new File([Uint8Array.from(atob(bytes), c => c.charCodeAt(0))], '简报修改稿.docx');
+          const imported = await reader.readManuscript(file, { extractImages: true });
+          const matched = reader.applyManuscriptImageMatches(imported, new Map([[2, 202], [1, 201]]));
+          const normalized = handoff.normalizeManuscriptHandoff({ markdown: matched.markdown,
+            photos: [{ id: 202, url: photoUrl }, { id: 201, url: photoUrl }] });
+          if (!normalized.ok) throw new Error(normalized.message);
+          const { markdown: edited } = editor.editorMarkdown(editor.editorDocument(normalized.markdown));
+          const rendered = preview.renderNewsPreviewHtml(edited, '', [], normalized.photos);
+          const tree = new DOMParser().parseFromString(rendered, 'text/html');
+          return {
+            warnings: matched.tableLayoutWarnings || 0, images: imported.images.map(image => image.number),
+            photoIds: normalized.photos.map(photo => photo.id),
+            header: tree.querySelector('th[colspan="3"]')?.textContent.trim(),
+            mergedLink: tree.querySelector('td[rowspan="2"] a')?.getAttribute('href'),
+            paragraphs: Array.from(tree.querySelectorAll('tr:nth-child(2) td:first-child > p'), p => p.innerHTML),
+            tableList: tree.querySelector('table ol')?.start,
+            imagePositions: Array.from(tree.images, image => [Boolean(image.closest('table')), image.getAttribute('src').split('#')[1]]),
+            rendered,
+          };
+        }, { bytes, photoUrl });
+        const { rendered, ...preserved } = result;
+        assert.deepEqual(preserved, { warnings: 0, images: [1, 2], photoIds: [201, 202], header: '表头',
+          mergedLink: origin + '/source?item=2', paragraphs: ['一列', 'Word 新增段<br>手动续行'],
+          tableList: 5, imagePositions: [[true, 'mamage-photo=201'], [false, 'mamage-photo=202']],
+        });
+        const [secondExport, , secondRelationships] = await exportWord({ html: rendered });
+        assert.match(secondExport, /<w:gridSpan w:val="3"/);
+        assert.match(secondExport, /<w:vMerge w:val="continue"/);
+        assert.match(secondExport, /Word 新增段.*?<w:br\/>.*?手动续行/s);
+        assert.match(secondRelationships, /source\?item=2/);
+        assert.equal((secondExport.match(/<w:drawing>/g) || []).length, 2);
       } finally {
         await page.unroute(photoUrl);
       }

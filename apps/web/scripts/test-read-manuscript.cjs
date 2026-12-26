@@ -95,7 +95,7 @@ test('the Word round trip keeps title, headings, numbering, paragraphs, hyperlin
   assert.deepEqual(imported, {
     title: '实践活动报道',
     markdown: '## 活动安排\n\n查看 [活动通知](<https://example.invalid/news?q=1&x=2>)，按时参加。\n\n'
-      + '3. 签到  \n    a) 签到说明  \n4. 分组讨论  \n    a) 记录分工\n\n图前图后\n\n图片说明仍在。\n\n表格文字一\n\n表格文字二',
+      + '3. 签到  \n    a) 签到说明  \n4. 分组讨论  \n    a) 记录分工\n\n图前图后\n\n图片说明仍在。\n\n<table>\n<tbody>\n<tr><td>\n\n表格文字一\n\n表格文字二\n\n</td></tr>\n</tbody>\n</table>',
     omittedImages: 2,
   });
   const second = await Packer.toBuffer(new Document({ sections: [{ children: [
@@ -353,6 +353,31 @@ function imagePackage(body, relations = []) {
   return xmlPackage(body).file('word/_rels/document.xml.rels',
     `<Relationships xmlns="${packageRelNS}">${relations.join('')}</Relationships>`);
 }
+
+test('a merge continuation with edited content stays visible and reports the degraded layout', async () => {
+  const cell = (content, merge = '') => '<w:tc>' + (merge ? '<w:tcPr><w:vMerge w:val="' + merge + '"/></w:tcPr>' : '')
+    + content + '</w:tc>';
+  const row = (...cells) => '<w:tr>' + cells.join('') + '</w:tr>';
+  const insideLink = '<w:hyperlink r:id="ref">' + run('原始出处') + '</w:hyperlink>';
+  const body = paragraph(run('表前') + embed('image')) + '<w:tbl>'
+    + row(cell(paragraph(run('合并起始')), 'restart'), cell(paragraph(run('第一行右栏'))))
+    + row(cell(paragraph(run('继续格编辑') + insideLink + embed('image')), 'continue'), cell(paragraph(run('第二行右栏'))))
+    + '</w:tbl>' + paragraph(run('表后') + embed('image'));
+  const zip = imagePackage(body, [
+    relationship('image', 'media/pixel.png'),
+    relationship('ref', 'https://example.invalid/report?ref=a&amp;v=2', { type: 'hyperlink', mode: 'External' }),
+  ]).file('word/media/pixel.png', pixel);
+  const bytes = await zip.generateAsync({ type: 'nodebuffer' });
+  const result = await readEmbedded(bytes, [[3, 703], [2, 702], [1, 701]]);
+  assert.equal(result.original.tableLayoutWarnings, 1);
+  assert.equal((await readEmbedded(bytes)).applied.tableLayoutWarnings, 1);
+  assert.equal(result.applied.tableLayoutWarnings, 1);
+  assert.deepEqual(result.images.map(image => image.number), [1, 2, 3]);
+  assert.equal(result.applied.omittedImages, 0);
+  assert.doesNotMatch(result.applied.markdown, /rowspan/);
+  assert.match(result.applied.markdown,
+    /表前.*PHOTO:701.*合并起始.*第一行右栏.*继续格编辑\[原始出处\]\(<https:\/\/example\.invalid\/report\?ref=a&v=2>\).*PHOTO:702.*第二行右栏.*表后.*PHOTO:703/s);
+});
 
 test('ignores external and ambiguous relationships, unsupported image parts and mislabeled bytes', async () => {
   const zip = imagePackage(paragraph(['external', 'link', 'traversal', 'duplicate', 'svg', 'spoof', 'ok'].map((id, i) =>

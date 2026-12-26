@@ -39,7 +39,9 @@ export function ImportManuscript({ selectedPhotos, workspaceId, busy, hasDraft, 
           if (!doc.title && !doc.markdown.trim()) return;
         }
       }
-      if (request === read.current) setFile({ name: selected.name, title: doc.title, markdown: doc.markdown, omittedImages: doc.omittedImages, review });
+      if (request === read.current) setFile({ name: selected.name, title: doc.title, markdown: doc.markdown,
+        text: doc.markdown.includes('<table>') ? newsPlainText(doc.markdown) : undefined,
+        omittedImages: doc.omittedImages, tableLayoutWarnings: doc.tableLayoutWarnings, review });
     } catch (error) {
       if (request === read.current) Toast.error(error.message || '读取稿件失败');
     } finally {
@@ -123,6 +125,9 @@ export function ManuscriptChoice({ draft, incoming, busy, hasDraft, material = '
         {saveError && <p role="alert">{saveError === 'conflict'
           ? '其他页面更新了目标稿，未导入。请先核对两份稿件。'
           : '本机未能保存稿件。请释放空间后重试，当前选图仍保留。'}</p>}
+        {draft.tableLayoutWarnings > 0 && <span role="status">
+          有 {draft.tableLayoutWarnings} 个表格的行列或合并布局无法完整导入。已按原顺序保留可读取的内容，请核对。
+        </span>}
         <ManuscriptPreview body={draft.text ?? draft.markdown} />
         {Review && <Review images={draft.review.images} workspaceId={workspaceId} selectedPhotos={selectedPhotos}
           matches={matches} onChange={setMatches} />}

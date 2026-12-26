@@ -269,7 +269,7 @@ function alternate(node) {
   return [Array.from(node.children).find(child => child.localName === 'Choice') || node.firstElementChild].filter(Boolean);
 }
 
-function wordParagraph(node, links, onImage) {
+function wordParagraph(node, links, onImage, inCell = false) {
   const fields = [];
   let text = '';
   let plain = '';
@@ -293,7 +293,7 @@ function wordParagraph(node, links, onImage) {
     if (isWord(child, 'pPr') || isWord(child, 'del') || isWord(child, 'moveFrom')) return;
     if (isWord(child, 't')) return append(escapeMarkdown(child.textContent), child.textContent);
     if (isWord(child, 'tab')) return append('    ', '\t');
-    if (isWord(child, 'br') || isWord(child, 'cr')) return append('  \n', '\n');
+    if (isWord(child, 'br') || isWord(child, 'cr')) return append(inCell ? '<br>' : '  \n', '\n');
     if (isWord(child, 'noBreakHyphen')) return append('‑');
     if (isWord(child, 'softHyphen')) return append('\u00ad');
     if ((child.localName === 'blip' && DRAWING_NS.includes(child.namespaceURI))
@@ -351,32 +351,77 @@ function isLegacyWordTitle(node) {
     && wordNumber(wordChild(style, 'sz')) === 44 && wordAttr(wordChild(style, 'rFonts'), 'eastAsia') === '黑体';
 }
 
-function wordTableParagraphs(table) {
-  const rows = Array.from(table.children).filter(child => !isWord(child, 'tblPr') && !isWord(child, 'tblGrid'));
-  const header = wordChild(wordChild(rows[0], 'trPr'), 'tblHeader');
-  if (!header || /^(?:0|false|off)$/i.test(wordAttr(header))) return null;
+function tableChildren(node, ...properties) {
+  return Array.from(node.children).filter(child => !properties.some(name => isWord(child, name)));
+}
 
-  const grid = [];
-  for (const row of rows) {
+function wordTableRows(table) {
+  const rows = [];
+  for (const row of tableChildren(table, 'tblPr', 'tblGrid')) {
     if (!isWord(row, 'tr')) return null;
+    const header = wordChild(wordChild(row, 'trPr'), 'tblHeader');
+    const cells = tableChildren(row, 'trPr');
+    if (!cells.every(cell => isWord(cell, 'tc'))) return null;
+    rows.push({ row, header: Boolean(header && !/^(?:0|false|off)$/i.test(wordAttr(header))), cells });
+  }
+  return rows;
+}
+
+// A vertical continuation can carry edited text or a drawing. Keep it as a
+// separate cell in that case, rather than hiding it or changing the reading order.
+function emptyMergeContinuation(node) {
+  if (['pPr', 'rPr', 'tcPr'].some(name => isWord(node, name))) return true;
+  if (isWord(node, 't')) return !node.textContent.trim();
+  return ['tc', 'p', 'r'].some(name => isWord(node, name))
+    && Array.from(node.children).every(emptyMergeContinuation);
+}
+
+function wordTableLayout(rows) {
+  let previous = new Map();
+  const grid = [];
+  for (const { row, header, cells } of rows) {
     const rowProperties = wordChild(row, 'trPr');
-    if (wordChild(rowProperties, 'gridBefore') || wordChild(rowProperties, 'gridAfter')) return null;
-    const cells = Array.from(row.children).filter(child => !isWord(child, 'trPr'));
-    if (!cells.length || (grid.length && grid[0].length !== cells.length)) return null;
-    const paragraphs = [];
-    for (const cell of cells) {
-      if (!isWord(cell, 'tc')) return null;
-      const properties = wordChild(cell, 'tcPr');
-      if (['gridSpan', 'hMerge', 'vMerge'].some(name => wordChild(properties, name))) return null;
-      const children = Array.from(cell.children).filter(child => !isWord(child, 'tcPr'));
-      if (children.length !== 1 || !isWord(children[0], 'p')) return null;
-      const format = wordChild(children[0], 'pPr');
-      if (['numPr', 'pStyle', 'outlineLvl'].some(name => wordChild(format, name))) return null;
-      paragraphs.push(children[0]);
+    if (['gridBefore', 'gridAfter'].some(name => wordNumber(wordChild(rowProperties, name)) > 0)) return null;
+    const active = new Map();
+    const placed = [];
+    let column = 0;
+    for (const node of cells) {
+      const properties = wordChild(node, 'tcPr');
+      const span = wordChild(properties, 'gridSpan');
+      const colspan = span ? wordNumber(span) : 1;
+      const vertical = wordChild(properties, 'vMerge');
+      const merge = vertical ? wordAttr(vertical) || 'continue' : '';
+      if (!(colspan >= 1 && colspan <= 1000) || wordChild(properties, 'hMerge')
+        || !['', 'restart', 'continue'].includes(merge)) return null;
+      if (merge === 'continue') {
+        const origin = previous.get(column);
+        if (origin?.colspan !== colspan || !emptyMergeContinuation(node)) return null;
+        origin.rowspan++;
+        active.set(column, origin);
+      } else {
+        const cell = { node, colspan, rowspan: 1 };
+        placed.push(cell);
+        if (merge === 'restart') active.set(column, cell);
+      }
+      column += colspan;
     }
-    grid.push(paragraphs);
+    grid.push({ header, cells: placed });
+    previous = active;
   }
   return grid;
+}
+
+function compactWordTable(rows) {
+  if (!rows[0]?.header || !rows[0].cells.length) return false;
+  return rows.every(({ header, cells }, index) => header === (index === 0) && cells.length === rows[0].cells.length
+    && cells.every(({ node, colspan, rowspan }) => {
+      if (colspan !== 1 || rowspan !== 1) return false;
+      const content = tableChildren(node, 'tcPr');
+      if (content.length !== 1 || !isWord(content[0], 'p')) return false;
+      const format = wordChild(content[0], 'pPr');
+      if (['numPr', 'pStyle', 'outlineLvl'].some(name => wordChild(format, name))) return false;
+      return !['br', 'cr'].some(name => content[0].getElementsByTagNameNS(node.namespaceURI, name).length);
+    }));
 }
 
 function markdownTable(rows, headerRules = rows[0].map(() => '---')) {
@@ -392,8 +437,7 @@ function renderWordBody(body, styles, numbering, links, onImage) {
   let title = '';
   let omittedImages = 0;
   let firstParagraph = true;
-  let previousList = '';
-  let size = 0;
+  let tableLayoutWarnings = 0;
   const blocks = [];
   const placeImage = (node, paragraph, visible) => {
     omittedImages++;
@@ -404,53 +448,98 @@ function renderWordBody(body, styles, numbering, links, onImage) {
     matchedImages++;
     return photoMarkdown(id);
   };
-  function addBlock(block, list = '') {
-    size += block.length + 3;
-    if (size > OUTPUT_LIMIT) throw tooLarge();
-    if (blocks.length) {
-      if (!previousList || !list) blocks.push('\n\n');
-      else blocks.push(previousList === 'literal' || list === 'literal' ? '  \n' : '\n');
-    }
-    blocks.push(block);
-    previousList = list;
-  }
-  function visit(node) {
-    if (isWord(node, 'del') || isWord(node, 'moveFrom')) return;
-    if (isWord(node, 'tbl')) {
-      const table = wordTableParagraphs(node);
-      if (table) {
-        let tableSize = size;
-        const rows = table.map(row => row.map(cell => {
-          const text = wordParagraph(cell, links, placeImage).text.replace(WORD_IMAGE_SLOT, inlineImage);
-          tableSize += text.length + 4;
-          if (tableSize > OUTPUT_LIMIT) throw tooLarge();
-          return text;
-        }));
-        addBlock(markdownTable(rows));
-        firstParagraph = false;
-        return;
+  function blockWriter(target) {
+    let previousList = '';
+    let length = 0;
+    return (block, list = '') => {
+      length += block.length + 3;
+      if (length > OUTPUT_LIMIT) throw tooLarge();
+      if (target.length) {
+        if (!previousList || !list) target.push('\n\n');
+        else target.push(previousList === 'literal' || list === 'literal' ? '  \n' : '\n');
       }
+      target.push(block);
+      previousList = list;
+    };
+  }
+
+  function renderCell(node) {
+    const parts = [];
+    const append = blockWriter(parts);
+    for (const child of tableChildren(node, 'tcPr')) visit(child, append, true);
+    return parts.join('');
+  }
+
+  function renderTable(node, append) {
+    const rows = wordTableRows(node);
+    if (!rows) {
+      tableLayoutWarnings++;
+      return false;
     }
+    let layout = wordTableLayout(rows);
+    if (!layout) {
+      tableLayoutWarnings++;
+      layout = rows.map(({ header, cells }) => ({ header, cells: cells.map(node => ({ node, colspan: 1, rowspan: 1 })) }));
+    }
+    if (!layout.some(row => row.cells.length)) return true;
+    firstParagraph = false;
+    if (compactWordTable(layout)) {
+      let length = 0;
+      const values = layout.map(row => row.cells.map(({ node }) => {
+        const value = wordParagraph(wordChild(node, 'p'), links, placeImage).text.replace(WORD_IMAGE_SLOT, inlineImage);
+        length += value.length + 4;
+        if (length > OUTPUT_LIMIT) throw tooLarge();
+        return value;
+      }));
+      append(markdownTable(values));
+      return true;
+    }
+    // Blank lines let Marked parse the Markdown inside each cell, including
+    // normal links and PHOTO slots, while the table tags carry the layout.
+    let table = '<table>\n<tbody>';
+    for (const { header, cells } of layout) {
+      const tag = header ? 'th' : 'td';
+      table += '\n<tr>';
+      for (const { node, colspan, rowspan } of cells) {
+        const span = (colspan > 1 ? ` colspan="${colspan}"` : '') + (rowspan > 1 ? ` rowspan="${rowspan}"` : '');
+        const value = renderCell(node);
+        table += `<${tag}${span}>${value ? '\n\n' + value + '\n\n' : ''}</${tag}>`;
+        if (table.length > OUTPUT_LIMIT) throw tooLarge();
+      }
+      table += '</tr>';
+    }
+    append(table + '\n</tbody>\n</table>');
+    return true;
+  }
+
+  function visit(node, append, inCell = false) {
+    if (isWord(node, 'del') || isWord(node, 'moveFrom')) return;
+    if (isWord(node, 'tbl') && renderTable(node, append)) return;
     if (!isWord(node, 'p')) {
-      for (const child of alternate(node)) visit(child);
+      for (const child of alternate(node)) visit(child, append, inCell);
       return;
     }
-    const { text, plain } = wordParagraph(node, links, placeImage);
-    if (!text) return;
-    const { heading, numberId, level } = paragraphFormat(node, styles);
-    const asTitle = firstParagraph && plain && (!numberId || numberId === '0')
+    const imagesBefore = omittedImages;
+    const { text, plain } = wordParagraph(node, links, placeImage, inCell);
+    if (!text) {
+      if (inCell && omittedImages === imagesBefore) append('<p><br></p>');
+      return;
+    }
+    const { heading: paragraphHeading, numberId, level } = paragraphFormat(node, styles);
+    const heading = inCell ? undefined : paragraphHeading;
+    const asTitle = !inCell && firstParagraph && plain && (!numberId || numberId === '0')
       && (heading === 'title' || heading === 1 || (!heading && isLegacyWordTitle(node)));
     if (plain) firstParagraph = false;
     const prefix = plain ? listPrefix(numberId, level) : '';
-    if (text.includes('\0') && (!prefix || heading)) {
+    if (!inCell && text.includes('\0') && (!prefix || heading)) {
       const pieces = text.split(WORD_IMAGE_SLOT);
       if (asTitle) title = plain;
       else if (heading && plain) {
-        addBlock(`${'#'.repeat(heading === 'title' ? 1 : heading)} ${prefix}${pieces.filter((_, i) => i % 2 === 0).join('').trim()}`);
+        append(`${'#'.repeat(heading === 'title' ? 1 : heading)} ${prefix}${pieces.filter((_, i) => i % 2 === 0).join('').trim()}`);
       }
       for (const [i, piece] of pieces.entries()) {
-        if (i % 2) addBlock(inlineImage(null, piece));
-        else if (!asTitle && !heading && piece.trim()) addBlock(piece.trim());
+        if (i % 2) append(inlineImage(null, piece));
+        else if (!asTitle && !heading && piece.trim()) append(piece.trim());
       }
       return;
     }
@@ -459,10 +548,11 @@ function renderWordBody(body, styles, numbering, links, onImage) {
     const block = heading ? `${'#'.repeat(heading === 'title' ? 1 : heading)} ${prefix}${rendered}`
       : prefix + (prefix ? rendered.replace(/\n/g, '\n' + ' '.repeat(prefix.length)) : rendered);
     const list = !heading && prefix.trim() ? (/^ *(?:-|\d+\.) $/.test(prefix) ? 'markdown' : 'literal') : '';
-    addBlock(block, list);
+    append(block, list);
   }
-  visit(body);
-  return { title, markdown: blocks.join(''), omittedImages: omittedImages - matchedImages };
+  visit(body, blockWriter(blocks));
+  return { title, markdown: blocks.join(''), omittedImages: omittedImages - matchedImages,
+    ...(tableLayoutWarnings > 0 && { tableLayoutWarnings }) };
 }
 
 async function readWord(buffer, extractImages) {
@@ -527,7 +617,8 @@ async function readWord(buffer, extractImages) {
 export function applyManuscriptImageMatches(result, matches) {
   const source = wordImageRenderers.get(result);
   if (!source || !(matches instanceof Map) || !matches.size) {
-    return { title: result.title, markdown: result.markdown, omittedImages: result.omittedImages };
+    const { title, markdown, omittedImages, tableLayoutWarnings } = result;
+    return { title, markdown, omittedImages, ...(tableLayoutWarnings > 0 && { tableLayoutWarnings }) };
   }
   return source.render(node => {
     const number = source.imageNumbers.get(node);
