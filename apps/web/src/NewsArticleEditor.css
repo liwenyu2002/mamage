@@ -1,0 +1,15 @@
+@media (max-width: 520px) {
+  .news-article-editor .news-edit-canvas,
+  .news-article-editor .news-edit-title-field {
+    --news-edit-gutter: 18px;
+  }
+
+  /* Keep the full touch targets in the existing paper inset, clear of the text. */
+  .news-article-editor .news-block-gutter:not(.is-photo) {
+    left: calc(var(--news-edit-gutter) - 34px);
+  }
+
+  .news-article-editor .news-block-insert > button {
+    margin-left: calc(var(--news-edit-gutter) - 30px);
+  }
+}

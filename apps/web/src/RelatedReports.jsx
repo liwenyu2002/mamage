@@ -1,42 +1,16 @@
 import React from 'react';
-import { Images, Newspaper, PenLine } from 'lucide-react';
+import { Images, Newspaper } from 'lucide-react';
 import { GlassPopoverPanel } from './components/liquid-glass/glass-popover';
 import { Button } from './ui';
+import WriteFromArticle from './WriteFromArticle';
 import { activityRequest } from './activityAssetsApi';
 import useMaxWidth from './useMaxWidth';
-import { publicArticleUrl } from './utils/activityIntelImport';
+import collectRelatedReports from './collectRelatedReports';
 import './RelatedReports.css';
 
 const Reader = React.lazy(() => import('./AlbumArticleReader'));
 const DISPLAY = 3;
 const ALBUMS = 2;
-
-// One confirmed article may be attached to a whole event and to several
-// separately managed albums. Retain the exact source for each reading copy.
-function collect(events, query) {
-  const sources = new Map();
-  const terms = query.toLowerCase().split(/\s+/).slice(0, 6);
-  const matches = events.flatMap(event => event.albums.map(album => {
-    const name = [event.name, album.title, album.sectionName].join(' ').toLowerCase();
-    return { event, album, score: terms.filter(term => name.includes(term)).length };
-  }));
-  // Use the closest album's archive for both reading and writing.
-  for (const { event, album } of matches.sort((a, b) => b.score - a.score)) {
-    for (const report of event.reports || []) {
-      if (!report.id) continue;
-      const key = report.url || report.id;
-      if (!sources.has(key)) {
-        const article = { ...report, eventId: event.id, link: publicArticleUrl(report.url || ''),
-          meta: [report.channel, report.publishedAt].filter(Boolean).join(' · ') };
-        sources.set(key, { article, albums: new Map() });
-      }
-      const { albums } = sources.get(key);
-      const section = album.needsReview ? null : album.sectionId;
-      albums.set(`${album.projectId}:${section}`, { ...album, section });
-    }
-  }
-  return [...sources.values()].map(({ article, albums }) => ({ article, albums: [...albums.values()] }));
-}
 
 function Snippet({ query, article }) {
   const { excerpt, summary } = article;
@@ -52,6 +26,7 @@ function Snippet({ query, article }) {
 }
 
 export default function RelatedReports({ query, onOpenAlbum, onWrite }) {
+  const reportListId = React.useId();
   const [results, setResults] = React.useState([]);
   const [reading, setReading] = React.useState(null);
   const [expanded, setExpanded] = React.useState(false);
@@ -64,7 +39,7 @@ export default function RelatedReports({ query, onOpenAlbum, onWrite }) {
     const controller = new AbortController();
     const { signal } = controller;
     activityRequest(`/search?preview=1&q=${encodeURIComponent(query)}`, { signal }).then(data => {
-      if (!signal.aborted && Array.isArray(data.events)) setResults(collect(data.events, query));
+      if (!signal.aborted && Array.isArray(data.events)) setResults(collectRelatedReports(data.events, query));
     }).catch(() => { /* The explicit report lookup remains available with retry. */ });
     return () => controller.abort();
   }, [query]);
@@ -79,26 +54,33 @@ export default function RelatedReports({ query, onOpenAlbum, onWrite }) {
         onClick={() => setExpanded(!expanded)}>{expanded ? '收起' : '展开更多'}</Button>}
     </div>
     <div className="related-reports__grid">
-      {visible.map(({ article, albums }) => <GlassPopoverPanel key={article.id} className="related-reports__item">
-        <div className="related-reports__top">
-          <small>{article.meta}</small>
-          {onWrite && <Button size="small" theme="borderless" onDemand icon={<PenLine size={14} />}
-            onClick={() => onWrite(article)}>用于写稿</Button>}
-        </div>
-        <h3><button type="button" aria-haspopup="dialog" title={article.title} onClick={event => {
-          opener.current = event.currentTarget;
-          setReading({ article, projectId: albums[0].projectId });
-        }}>{article.title}</button></h3>
-        <Snippet query={query} article={article} />
-        <div className="related-reports__albums" data-expanded={expanded}>
-          {(expanded ? albums : albums.slice(0, ALBUMS)).map(({ projectId, title, section, sectionName }) =>
-            <button type="button" key={`${projectId}:${section}`} onClick={() => onOpenAlbum(projectId, section)}>
-              <Images size={14} aria-hidden="true" /><span>{title}{section && sectionName ? ' · ' + sectionName : ''}</span>
-            </button>)}
-        </div>
-      </GlassPopoverPanel>)}
+      {visible.map(({ article, albums }) => {
+        const key = `${article.eventId}:${article.id}`;
+        const headingId = `${reportListId}-title-${key}`;
+        const albumId = `${reportListId}-album-${key}`;
+        return <GlassPopoverPanel key={key} className="related-reports__item" role="group"
+          aria-labelledby={`${headingId} ${albumId}`}>
+          <div className="related-reports__top">
+            <small>{article.meta}</small>
+            <WriteFromArticle article={article} onWrite={onWrite} />
+          </div>
+          <h3 id={headingId}><button type="button" aria-haspopup="dialog" title={article.title} onClick={event => {
+            opener.current = event.currentTarget;
+            setReading({ article, projectId: albums[0].projectId });
+          }}>{article.title}</button></h3>
+          <Snippet query={query} article={article} />
+          <div className="related-reports__albums" data-expanded={expanded}>
+            {(expanded ? albums : albums.slice(0, ALBUMS)).map(({ projectId, title, section, sectionName }, index) =>
+              <button type="button" key={`${projectId}:${section}`} onClick={() => onOpenAlbum(projectId, section)}>
+                <Images size={14} aria-hidden="true" /><span id={index === 0 ? albumId : undefined}>
+                  {title}{section && sectionName ? ' · ' + sectionName : ''}
+                </span>
+              </button>)}
+          </div>
+        </GlassPopoverPanel>;
+      })}
     </div>
-    {reading && <React.Suspense fallback={null}><Reader {...reading} matchImage={() => null} onWrite={onWrite}
+    {reading && <React.Suspense fallback={null}><Reader {...reading} locateMatchedPhotos onWrite={onWrite}
       onClose={() => {
         setReading(null);
         requestAnimationFrame(() => opener.current?.focus({ preventScroll: true }));

@@ -16,41 +16,71 @@ function readPosition() {
   return null;
 }
 
-function readViewport() {
+function readViewport(isMobile) {
   if (typeof window === 'undefined') return { left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0, layoutWidth: 0, layoutHeight: 0, zoom: 1 };
   const vv = window.visualViewport;
-  const left = vv?.offsetLeft || 0;
-  const top = vv?.offsetTop || 0;
-  const width = vv?.width || window.innerWidth;
-  const height = vv?.height || window.innerHeight;
-  return { left, top, right: left + width, bottom: top + height, width, height,
-    layoutWidth: window.innerWidth, layoutHeight: window.innerHeight,
-    zoom: Number.parseFloat(document.documentElement.style.zoom) || 1 };
+  const { innerWidth: layoutWidth, innerHeight: layoutHeight } = window;
+  const root = document.documentElement;
+  const css = isMobile ? getComputedStyle(root) : null;
+  const safe = side => Number.parseFloat(css?.getPropertyValue(`--station-safe-${side}`)) || 0;
+  const visualLeft = vv?.offsetLeft || 0;
+  const visualTop = vv?.offsetTop || 0;
+  // The visual viewport may already exclude a safe inset after pinch zoom or keyboard resize.
+  const left = Math.max(visualLeft, safe('left'));
+  const top = Math.max(visualTop, safe('top'));
+  const right = Math.max(left, Math.min(visualLeft + (vv?.width || layoutWidth), layoutWidth - safe('right')));
+  const bottom = Math.max(top, Math.min(visualTop + (vv?.height || layoutHeight), layoutHeight - safe('bottom')));
+  return { left, top, right, bottom, width: right - left, height: bottom - top,
+    layoutWidth, layoutHeight, zoom: Number.parseFloat(root.style.zoom) || 1 };
 }
 
 function clamp(value, min, max) {
   return Math.min(Math.max(min, max), Math.max(min, value));
 }
 
-export default function useTransferDockPosition({ isMobile, onGrab, hidden }) {
+export default function useTransferDockPosition({ isMobile, onGrab, hidden, anchor, open }) {
   const [placement, setPlacement] = React.useState(readPosition);
-  const [viewport, setViewport] = React.useState(readViewport);
+  const [viewport, setViewport] = React.useState(() => readViewport(isMobile));
+  const [anchorFrame, setAnchorFrame] = React.useState(null);
   const gesture = React.useRef(null);
   const suppressClick = React.useRef(false);
   const snapOrigin = React.useRef(null);
   const snapAnimation = React.useRef(null);
   const { zoom } = viewport;
-  const size = (isMobile ? MOBILE_HEIGHT : DESKTOP_HEIGHT) * zoom;
+  const dockSize = (isMobile ? MOBILE_HEIGHT : DESKTOP_HEIGHT) * zoom;
   const minTop = viewport.top + EDGE;
-  const maxTop = Math.max(minTop, viewport.bottom - EDGE - size);
-  const top = placement ? minTop + placement.y * (maxTop - minTop) : clamp(
-    isMobile ? viewport.bottom - 94 - size : viewport.top + (viewport.height - size) / 2,
+  const maxTop = Math.max(minTop, viewport.bottom - EDGE - dockSize);
+  const dockTop = placement ? minTop + placement.y * (maxTop - minTop) : clamp(
+    isMobile ? viewport.bottom - 94 - dockSize : viewport.top + (viewport.height - dockSize) / 2,
     minTop, maxTop,
   );
-  const side = placement?.side || 'right';
+  const side = anchor ? 'right' : placement?.side || 'right';
+  const top = anchor && anchorFrame ? anchorFrame.top : dockTop;
+  const size = anchor && anchorFrame ? anchorFrame.height : dockSize;
   const inset = { left: viewport.left, right: Math.max(0, viewport.layoutWidth - viewport.right),
     bottom: Math.max(0, viewport.layoutHeight - viewport.bottom) };
-  const style = { top: top / zoom, [side]: (inset[side] + (isMobile ? 12 : 16)) / zoom };
+  const style = anchor ? undefined : { top: top / zoom, [side]: (inset[side] + (isMobile ? 12 : 16)) / zoom };
+
+  React.useLayoutEffect(() => {
+    if (!anchor || !open) return undefined;
+    let frame;
+    const measure = () => {
+      frame = undefined;
+      const { top, height } = anchor.getBoundingClientRect();
+      setAnchorFrame(previous => previous?.top === top && previous.height === height ? previous : { top, height });
+    };
+    const schedule = () => { frame ??= requestAnimationFrame(measure); };
+    measure();
+    window.addEventListener('scroll', schedule, true);
+    window.addEventListener('resize', schedule);
+    window.visualViewport?.addEventListener('resize', schedule);
+    return () => {
+      cancelAnimationFrame(frame);
+      window.removeEventListener('scroll', schedule, true);
+      window.removeEventListener('resize', schedule);
+      window.visualViewport?.removeEventListener('resize', schedule);
+    };
+  }, [anchor, open]);
 
   React.useEffect(() => {
     let frame;
@@ -59,7 +89,7 @@ export default function useTransferDockPosition({ isMobile, onGrab, hidden }) {
       frame = requestAnimationFrame(() => {
         frame = 0;
         gesture.current?.abort();
-        setViewport(readViewport());
+        setViewport(readViewport(isMobile));
       });
     };
     const vv = window.visualViewport;
@@ -78,7 +108,7 @@ export default function useTransferDockPosition({ isMobile, onGrab, hidden }) {
       vv?.removeEventListener('resize', update);
       vv?.removeEventListener('scroll', update);
     };
-  }, []);
+  }, [isMobile]);
 
   React.useLayoutEffect(() => {
     const previous = snapOrigin.current;
@@ -96,12 +126,12 @@ export default function useTransferDockPosition({ isMobile, onGrab, hidden }) {
   }, [placement, zoom]);
 
   React.useEffect(() => {
-    if (hidden) gesture.current?.abort();
+    if (hidden || anchor) gesture.current?.abort();
     return () => {
       gesture.current?.abort();
       snapAnimation.current?.cancel();
     };
-  }, [hidden]);
+  }, [hidden, anchor]);
 
   const onPointerDownCapture = event => {
     if (event.button !== 0 || !event.isPrimary || gesture.current) return;
@@ -177,5 +207,5 @@ export default function useTransferDockPosition({ isMobile, onGrab, hidden }) {
     onContextMenu: event => { if (gesture.current) event.preventDefault(); },
   };
 
-  return { viewport, inset, side, top, size, style, launcherProps, automatic: !placement };
+  return { viewport, inset, side, top, size, style, launcherProps: anchor ? {} : launcherProps, automatic: Boolean(anchor) || !placement };
 }

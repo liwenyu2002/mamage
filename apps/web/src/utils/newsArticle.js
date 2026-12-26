@@ -1,5 +1,5 @@
 import { marked } from 'marked';
-import { markdownLines, reviewRole, parseNewsMarkdown } from './newsMarkdown';
+import { imageLabel, markdownLines, reviewRole, parseNewsMarkdown } from './newsMarkdown';
 import { indexArticlePhotoReferences, newsPhotoId, newsPhotoUrls } from './newsPhotoSelection';
 import { parseImageGroupMarker, imageGroupMarker, withDraftImageGroups } from './newsImageGroups';
 
@@ -131,16 +131,21 @@ export function groupDraftImages(document, draft) {
   }
 }
 
-export function articleImageSources(markdown) {
-  const sources = [];
+export function articleImages(markdown) {
+  const images = [];
   marked.walkTokens(marked.lexer(String(markdown || '')), token => {
-    if (token.type === 'image') sources.push(token.href);
+    if (token.type === 'image') images.push({ href: token.href, caption: imageLabel(token) });
     if (token.type === 'html' && /<img\b/i.test(token.raw) && typeof DOMParser !== 'undefined') {
       const doc = new DOMParser().parseFromString(token.raw, 'text/html');
-      doc.querySelectorAll('img').forEach(image => sources.push(image.getAttribute('src')));
+      // HTML alt text is an accessibility description, not necessarily a publishable caption.
+      doc.querySelectorAll('img').forEach(image => images.push({ href: image.getAttribute('src') }));
     }
   });
-  return sources;
+  return images;
+}
+
+export function articleImageSources(markdown) {
+  return articleImages(markdown).map(image => image.href);
 }
 
 // Marked identifies images inside lists, quotes and tables but does not expose source offsets.
@@ -218,7 +223,7 @@ export function articleBlocks(markdown) {
     }
     const image = token.type === 'paragraph' && token.tokens?.length === 1 && token.tokens[0].type === 'image' ? token.tokens[0] : null;
     blocks.push({ id: index, raw: prefix + token.raw, type: image ? 'image' : token.type,
-      text: image ? image.text : token.type === 'heading' ? token.text : token.raw.trimEnd(),
+      text: image ? imageLabel(image) : token.type === 'heading' ? token.text : token.raw.trimEnd(),
       depth: token.depth, href: image?.href, ...(image ? { imageRaw: image.raw } : {}), ...metadata, tail: token.raw.match(/\s*$/)?.[0] || '' });
   }
   return blocks;

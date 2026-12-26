@@ -8,7 +8,8 @@ import { formatVideoSemanticTime, seekMediaTime, seekToTranscriptEvidence } from
 import { downloadBlob } from './utils/downloadBlob.js';
 import AlbumTimelineEditor from './AlbumTimelineEditor';
 import AlbumMasonry, { metadataAspectRatio } from './AlbumMasonry';
-import { useGalleryImageRatios, useGalleryPreviewWarmup } from './useGalleryImages';
+import AlbumPhotoWindow from './AlbumPhotoWindow';
+import { prioritizeVisibleGalleryThumbnails, useGalleryImageRatios, useGalleryPreviewWarmup } from './useGalleryImages';
 import SimilarPhotoCard from './SimilarPhotoCard';
 import PhotoSelectionBadges from './PhotoSelectionBadges';
 import PhotoTagPreview from './PhotoTagPreview';
@@ -26,7 +27,6 @@ import { albumEditPayload } from './utils/albumMetadata';
 import { eventDateKey, localMinute } from './utils/projectCalendar';
 import { extractFaceNames } from './utils/photoPeople';
 // src/ProjectDetail.jsx
-import { getUser } from './services/accountService';
 import React from 'react';
 import { Newspaper } from 'lucide-react';
 import { parseRecordId } from './utils/recordId';
@@ -37,12 +37,11 @@ import AlbumDetailsFields from './AlbumDetailsFields';
 import AlbumFormModal from './AlbumFormModal';
 import AlbumActionBar from './AlbumActionBar';
 import AlbumFunctionsPopover from './AlbumFunctionsPopover';
-import ActivityAssetsPanel from './ActivityAssetsPanel';
 import AlbumArticles from './AlbumArticles';
 import AlbumTimelineRail from './AlbumTimelineRail';
 import AlbumSelectionBar from './AlbumSelectionBar';
 import AlbumRecommendationReview from './AlbumRecommendationReview';
-import { albumRecommendationScope, isAlbumReviewImage } from './utils/albumRecommendationReview';
+import { albumRecommendationScope } from './utils/albumRecommendationReview';
 import storeTransferItems from './storeTransferItems';
 import AlbumPhotoTransferDialog from './AlbumPhotoTransferDialog';
 import AlbumPhotoTransferReceipt from './AlbumPhotoTransferReceipt';
@@ -76,18 +75,23 @@ import './ProjectDetail.css';
 import './mediaViewer.css';
 import { GlassReveal, ViewerDisplaySettings, useViewerAppearance } from './ui/Glass';
 import useMediaViewerDialog from './useMediaViewerDialog';
+import useMediaViewerModule from './useMediaViewerModule';
 import { cycleDialogTab } from './ui/dialogFocus';
 import { isComposingKey } from './utils/keyboard';
 import useNavigation, { useNavigationState } from './useNavigation';
 import { navigate, getNavigation, navigatePhotoSearch, openMediaRoute, closeMediaRoute } from './utils/navigation';
-import { getProjectById, updateProject, deleteProject } from './services/projectService';
+import { updateProject, deleteProject } from './services/projectService';
 import { canEditMetadata } from './utils/metadataEditPermissions';
 import { getToken } from './services/authService';
+import { assertCurrentSession, tabWorkspaceHeaders } from './services/sessionToken';
 import { createPhotoStatusPolling } from './services/photoStatusPolling';
-import usePhotoSearchResults from './usePhotoSearchResults';
-import { fetchRandomByProject, getPhotoById, getPhotoPersonObservations, updatePhoto, assignPhotosTimelineSection, getFacePersonInfo, getFaceAvatar, getFacePersonPhotos, labelFacePerson, renameFacePerson, warmUploadApiProbe, deletePhotos, getPhotoFaces, runGroupRescueJob, getPersonFaces, previewPersonSplit, splitPerson } from './services/photoService';
+import useProjectDetailGallery, {
+  albumPhotographerName, getPhotoOriginalCandidate, getPhotoThumbCandidate, getVideoPlaybackCandidate,
+  getVideoUploadState, isVideoMeta, normalizeProjectImageMeta,
+} from './useProjectDetailGallery';
+import { getPhotoById, getPhotoPersonObservations, updatePhoto, assignPhotosTimelineSection, getFacePersonInfo, getFaceAvatar, getFacePersonPhotos, labelFacePerson, renameFacePerson, warmUploadApiProbe, deletePhotos, getPhotoFaces, runGroupRescueJob, getPersonFaces, previewPersonSplit, splitPerson } from './services/photoService';
 import { resolveAssetUrl, BASE_URL, request } from './services/request';
-import { hydrateSimilarityPhotos } from './services/similarityPhotos';
+import { readSimilarityPhotos } from './services/similarityPhotos';
 import { findProjectPreviewIndex } from './utils/projectPreviewPhotos';
 import PhotoAlbumLink from './PhotoAlbumLink';
 import { readPhotoFocusIntent, consumePhotoFocusIntent, focusPhotoCard } from './utils/photoFocus';
@@ -117,9 +121,8 @@ import {
 './utils/photoAdjustments';
 import { getFaceBoxStyle } from './utils/faceGeometry';
 import { canDeletePhoto, getPhotoDeleteErrorMessage, isPhotoUploadedBy } from './utils/photoDeletePermissions';
-import ViewerToneImage, { requestRenderedToneBlob } from './ProjectTonePreview';
+import ViewerToneImage, { clearRenderedTonePhoto, requestRenderedToneBlob, requestWorkingToneSource } from './ProjectTonePreview';
 import { rotatedSize, cropPixels, straightenedCrop, fitCropAspect } from '../../server/lib/photo_tone/geometry.mjs';
-import PhotoToneControls from './PhotoToneControls';
 import {
   createInitialUploadProgress,
   getUploadFileKey,
@@ -130,47 +133,19 @@ import {
 const { Text } = Typography;
 const ACTIVE_ANALYSIS_STATUSES = new Set(['pending', 'queued', 'running', 'processing']);
 const GALLERY_INITIAL_RENDER_LIMIT = 96;
+const NATIVE_GALLERY_LIMIT = GALLERY_INITIAL_RENDER_LIMIT * 3;
+const NATIVE_TIMELINE_SECTION_LIMIT = 8;
 const GALLERY_RENDER_BATCH_SIZE = 96;
-const PROJECT_DETAIL_TIMEOUT_MS = 12000;
 const GROUP_RESCUE_VISIBLE = false;
 const EMPTY_REVIEW_PHOTOS = [];
+const TONE_SOURCE_CACHE_BYTES = 8 * 1024 * 1024;
+const loadActivityAssets = () => import(/* webpackChunkName: "viewer-activity-assets" */ './ActivityAssetsPanel');
+const loadToneControls = () => import(/* webpackChunkName: "viewer-tone-controls" */ './PhotoToneControls');
 
 
-
-function isVideoMeta(meta) {
-  return getMediaTypeFromItem(meta) === 'video';
-}
-
-function getVideoUploadState(meta) {
-  if (!meta || typeof meta !== 'object') return '';
-  const raw = String(meta.uploadState || meta.upload_state || meta.processingStatus || meta.processing_status || '').toLowerCase();
-  if (raw === 'failed' || raw === 'error') return 'failed';
-  if (raw === 'video-processing' || raw === 'transcoding' || raw === 'processing' || raw === 'queued') return 'processing';
-  // 无显式状态时不能把"视频且无 playback"判为 processing——
-  // 存量视频没有 playback_url 时应回退播放原始文件，否则永久卡在"转码中"。
-  return '';
-}
 
 function isVideoUploadPlaceholder(meta) {
   return Boolean(meta && meta.uploadPlaceholder && getMediaTypeFromItem(meta) === 'video');
-}
-
-function getPhotoThumbCandidate(item) {
-  if (!item) return '';
-  if (typeof item === 'string') return item;
-  if (getMediaTypeFromItem(item) === 'video') return item.thumbSrc || item.thumbUrl || item.posterUrl || item.poster || item.thumbnail || item.url || item.originalSrc || item.originalUrl || item.fullUrl || item.src || item.fileUrl || '';
-  return item.thumbSrc || item.thumbUrl || item.thumbnail || item.thumb || item.url || item.imageUrl || item.src || item.fileUrl || item.originalSrc || item.originalUrl || item.original || item.fullUrl || item.full || item.large || '';
-}
-
-function getPhotoOriginalCandidate(item) {
-  if (!item) return '';
-  if (typeof item === 'string') return item;
-  return item.originalSrc || item.originalUrl || item.original || item.fullUrl || item.full || item.large || item.url || item.imageUrl || item.src || item.fileUrl || item.thumbSrc || item.thumbUrl || item.thumbnail || item.thumb || '';
-}
-
-function getVideoPlaybackCandidate(item) {
-  if (!item || typeof item !== 'object') return '';
-  return item.playbackSrc || item.playbackUrl || item.playback_url || item.playback || item.webPlaybackUrl || item.web_playback_url || '';
 }
 
 function HistogramView({ histogram }) {
@@ -270,18 +245,6 @@ function normalizePhotoForGallery(photo) {
   return { src, meta: { ...meta, id, photoId: id } };
 }
 
-
-function normalizeProjectImageMeta(item) {
-  const meta = typeof item === 'string' ? { url: item } : item;
-  return {
-    ...meta,
-    mediaType: getMediaTypeFromItem(meta),
-    albumReviewImage: isAlbumReviewImage(meta),
-    thumbSrc: meta?.thumbSrc || resolveAssetUrl(getPhotoThumbCandidate(meta)),
-    originalSrc: meta?.originalSrc || resolveAssetUrl(getPhotoOriginalCandidate(meta)),
-    playbackSrc: meta?.playbackSrc || resolveAssetUrl(getVideoPlaybackCandidate(meta)) || undefined
-  };
-}
 
 function toFiniteNumber(v) {
   const n = Number(v);
@@ -443,7 +406,6 @@ function normalizeFacePerson(payload, sourceFace) {
 
 function ProjectDetailInner({
   projectId,
-  initialProject,
   onBack,
   initialOpenPhotoId,
   initialOpenPhotoSrc,
@@ -466,28 +428,150 @@ function ProjectDetailInner({
   const route = useNavigation();
   const routeParams = new URL(route.url, window.location.origin).searchParams;
   const routePhotoId = routeParams.get('photoId');
+  const routeProjectId = routeParams.get('projectId');
   const reviewingTransfer = Boolean(route.entry.views?.albumTransferReview);
-  const DISABLE_UPLOAD_FEATURE = !!readOnly;
-  const DISABLE_DELETE_FEATURE = !!readOnly;
-
+  const galleryUnitId = shareUnitId === undefined ? currentUser?.activeUnitId : shareUnitId;
   const searchKeyword = routeParams.get('q') || '';
   const searchKeywordTrimmed = searchKeyword.trim();
-  const albumSearchOptions = React.useMemo(() => searchKeywordTrimmed && projectId
-    ? { q: searchKeywordTrimmed, projectId, pageSize: 200, demo: readOnly,
-      headers: readOnly || shareUnitId === undefined ? undefined : workspaceHeaders(shareUnitId) } : null,
-    [searchKeywordTrimmed, projectId, readOnly, shareUnitId]);
-  const albumSearch = usePhotoSearchResults(albumSearchOptions, { delay: 360 });
-  // A completed upload or edit refreshes whichever query is on screen at that moment.
-  const activeAlbumSearch = React.useRef(null);
+  const galleryRetryRef = React.useRef(null);
+  const galleryFocus = React.useRef(null);
+  const scrollAnchor = React.useRef(null);
+  const initialScroll = React.useRef(route.entry.scroll?.y > 0 && !searchKeywordTrimmed ? route.entry.scroll : null);
+  const galleryRef = React.useRef(null);
+  const prioritizeFirstThumbnails = React.useCallback(signal => {
+    const params = new URLSearchParams(window.location.search);
+    if (initialScroll.current || ['photoId', 'focusPhotoId', 'q'].some(key => params.has(key))) return;
+    return prioritizeVisibleGalleryThumbnails(galleryRef.current, signal);
+  }, []);
+  const [viewerOpenerId, setViewerOpenerId] = React.useState(null);
+  const [galleryRenderLimit, setGalleryRenderLimit] = useNavigationState('galleryLimit', GALLERY_INITIAL_RENDER_LIMIT);
+  const [viewerVisible, setViewerVisible] = React.useState(false);
+  const [viewerIndex, setViewerIndex] = React.useState(0);
+  const [viewerToneVisible, setViewerToneVisible] = React.useState(false);
+  const [timelineEditVisible, setTimelineEditVisible] = React.useState(false);
+  const [photoAdjustmentsMap, setPhotoAdjustmentsMap] = React.useState({});
+  // 限定翻页序列（photoMetas 索引数组）：拍照找我等场景只在命中集合内切换；null=整册顺序
+  const [viewerSeq, setViewerSeq] = React.useState(null);
+  const viewerState = React.useRef(null);
   React.useLayoutEffect(() => {
-    activeAlbumSearch.current = albumSearchOptions ? albumSearch.refresh : null;
-    return () => { activeAlbumSearch.current = null; };
-  }, [albumSearchOptions, albumSearch.refresh]);
-  const [project, setProject] = React.useState(initialProject || null);
-  const [images, setImages] = React.useState(() => !searchKeyword.trim() && initialProject?.images ? initialProject.images.map((it) => resolveAssetUrl(getPhotoThumbCandidate(it))) : []);
-  const [photoMetas, setPhotoMetas] = React.useState(() => !searchKeyword.trim() && initialProject?.images ? initialProject.images.map(normalizeProjectImageMeta) : []);
-  const [loading, setLoading] = React.useState(() => !!projectId);
-  const [error, setError] = React.useState(null);
+    viewerState.current = { visible: viewerVisible, index: viewerIndex, sequence: viewerSeq };
+  }, [viewerVisible, viewerIndex, viewerSeq]);
+  // parsed photo tags and descriptions indexed by photo ID
+  const [photoInfo, setPhotoInfo] = React.useState(() => new Map());
+  const rememberPhotoMetadata = React.useCallback(photos => {
+    setPhotoInfo(previous => mergeAlbumPhotoMetadata(previous, photos));
+  }, []);
+  const rememberAlbumPhotos = React.useCallback(metas => {
+    rememberPhotoMetadata(metas);
+    const adjustments = {};
+    for (const meta of metas) {
+      const id = getPhotoRecordId(meta);
+      if (id && Object.hasOwn(meta, 'adjustments')) adjustments[id] = normalizePhotoAdjustments(meta.adjustments);
+    }
+    if (Object.keys(adjustments).length) setPhotoAdjustmentsMap(previous => ({ ...previous, ...adjustments }));
+  }, [rememberPhotoMetadata]);
+
+  const beforeGalleryPublish = React.useCallback((metas, previous, preserveScroll) => {
+    const viewer = viewerState.current;
+    if ((viewer?.visible || preserveScroll) && previous.length) {
+      const indexes = new Map();
+      for (const [index, meta] of metas.entries()) {
+        const id = getPhotoRecordId(meta);
+        if (id && !indexes.has(id)) indexes.set(id, index);
+      }
+      const nextIndex = oldIndex => indexes.get(getPhotoRecordId(previous[oldIndex]));
+      if (viewer?.visible) {
+        const index = nextIndex(viewer.index);
+        if (index === undefined) {
+          setViewerVisible(false);
+          setViewerToneVisible(false);
+          setViewerSeq(null);
+        } else {
+          setViewerIndex(index);
+          if (viewer.sequence) {
+            const sequence = viewer.sequence.indexes.map(nextIndex).filter(value => value !== undefined);
+            setViewerSeq({ ...viewer.sequence, indexes: sequence });
+          }
+        }
+      }
+      if (preserveScroll && !viewer?.visible && !new URLSearchParams(window.location.search).has('focusPhotoId')) {
+        for (const card of galleryRef.current?.querySelectorAll('.detail-photo-item[data-photo-id]') ?? []) {
+          const rect = card.getBoundingClientRect();
+          const index = indexes.get(card.dataset.photoId);
+          if (index === undefined || rect.bottom <= 0 || rect.top >= window.innerHeight) continue;
+          scrollAnchor.current = { id: card.dataset.photoId, top: rect.top };
+          setGalleryRenderLimit(limit => Math.max(limit, index + 1));
+          break;
+        }
+      }
+    }
+  }, [setGalleryRenderLimit]);
+
+  const beforeGalleryReadSettles = React.useCallback(outcome => {
+    const active = document.activeElement;
+    if (outcome === 'retried') {
+      if (active === galleryRetryRef.current) galleryFocus.current = 'functions';
+      return;
+    }
+    if (active === document.body || active?.closest('.timeline-editor, .album-action-bar, .album-batch-bar')) {
+      galleryFocus.current = 'retry';
+    }
+    setTimelineEditVisible(false);
+  }, []);
+
+  const {
+    project, setProject, images, photoMetas,
+    galleryPhase, gallerySettled, albumReady, accessLost, canBrowse, loading, error,
+    galleryError, galleryChangesSaved, isAlbumReady, isGalleryDenied, retryGallery,
+    reloadGalleryFromServer, refreshAfterAlbumEdit, editGalleryRows, reconcileGalleryRows, appendImportedPhotos,
+    albumSearchOptions, albumSearch, hasAlbumSearch, refreshAlbumSearch, importCursorRows,
+  } = useProjectDetailGallery({
+    projectId, galleryUnitId, readOnly, reviewingTransfer, searchKeywordTrimmed,
+    rememberAlbumPhotos, beforePublish: beforeGalleryPublish, beforeReadSettles: beforeGalleryReadSettles, prioritizeFirstThumbnails,
+  });
+  const DISABLE_UPLOAD_FEATURE = readOnly || !albumReady;
+  const DISABLE_DELETE_FEATURE = readOnly || !albumReady;
+  React.useEffect(() => {
+    if (albumReady || !initialScroll.current) return undefined;
+    const stop = () => { initialScroll.current = null; };
+    const events = ['pointerdown', 'wheel', 'touchstart', 'keydown'];
+    for (const event of events) window.addEventListener(event, stop, { passive: true });
+    return () => { for (const event of events) window.removeEventListener(event, stop); };
+  }, [albumReady]);
+  React.useLayoutEffect(() => {
+    const saved = albumReady && initialScroll.current;
+    if (saved) {
+      const params = new URLSearchParams(window.location.search);
+      if (!params.has('focusPhotoId') && !params.has('photoId') && !params.has('q')) {
+        scrollAnchor.current = null;
+        // The window can still be measuring its tracks on a restored route.
+        const frame = requestAnimationFrame(() => {
+          if (initialScroll.current !== saved) return;
+          initialScroll.current = null;
+          window.scrollTo({ left: saved.x, top: saved.y, behavior: 'instant' });
+        });
+        return () => cancelAnimationFrame(frame);
+      }
+      initialScroll.current = null;
+    }
+    const anchor = scrollAnchor.current;
+    if (!anchor) return undefined;
+    const restoreAnchor = () => {
+      if (scrollAnchor.current !== anchor) return true;
+      const card = galleryRef.current?.querySelector(`[data-photo-id="${CSS.escape(anchor.id)}"]`);
+      if (!card) return false;
+      scrollAnchor.current = null;
+      window.scrollBy({ top: card.getBoundingClientRect().top - anchor.top, behavior: 'instant' });
+      return true;
+    };
+    if (restoreAnchor()) return undefined;
+    const frame = requestAnimationFrame(() => {
+      if (!restoreAnchor() && scrollAnchor.current === anchor) scrollAnchor.current = null;
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [images, albumReady]);
+
+  const closeFacePersonModalRef = React.useRef(null);
   const [focusPhotoId, setFocusPhotoId] = React.useState(null);
   const [highlightedPhotoId, setHighlightedPhotoId] = React.useState(null);
   const photoFocusControllerRef = React.useRef(null);
@@ -496,14 +580,9 @@ function ProjectDetailInner({
     photoFocusControllerRef.current = null;
   }, [projectId, focusPhotoId]);
   React.useEffect(() => {
-    const readFocus = () => {
-      const intent = readPhotoFocusIntent(window.location.href);
-      setFocusPhotoId(intent?.projectId === String(projectId) ? intent.photoId : null);
-    };
-    readFocus();
-    window.addEventListener('popstate', readFocus);
-    return () => window.removeEventListener('popstate', readFocus);
-  }, [projectId]);
+    const intent = readPhotoFocusIntent(route.url);
+    setFocusPhotoId(intent?.projectId === String(projectId) ? intent.photoId : null);
+  }, [projectId, route.url]);
 
   // upload / staging
   const [uploadMode, setUploadMode] = React.useState(false);
@@ -518,6 +597,13 @@ function ProjectDetailInner({
   const [externalImportVisible, setExternalImportVisible] = React.useState(false);
   const [externalImportRefreshKey, setExternalImportRefreshKey] = React.useState(0);
   const [activityAssetsFrom, setActivityAssetsFrom] = React.useState(null);
+  const { Component: ActivityAssetsPanel, failed: activityLoadFailed, retry: retryActivity } =
+    useMediaViewerModule(loadActivityAssets, Boolean(activityAssetsFrom));
+  const closeActivityAssets = () => {
+    setActivityAssetsFrom(null);
+    focusAlbumControlAfterRender(() => activityAssetsFrom === 'articles' ? articlesToggleRef.current : albumFunctionsRef.current,
+      { preventScroll: true });
+  };
   const articlesToggleRef = React.useRef(null);
 
   // edit modal
@@ -532,7 +618,6 @@ function ProjectDetailInner({
   const [deletingProject, setDeletingProject] = React.useState(false);
 
   // timeline sections editor
-  const [timelineEditVisible, setTimelineEditVisible] = React.useState(false);
   const [moveSectionVisible, setMoveSectionVisible] = React.useState(false);
   const [assigningSection, setAssigningSection] = React.useState(false);
 
@@ -547,7 +632,7 @@ function ProjectDetailInner({
   // selection / delete
   const [deleteMode, setDeleteMode] = React.useState(false);
   const [recommendationReview, setRecommendationReview] = React.useState(false);
-  const selectingGallery = deleteMode && !recommendationReview;
+  const selectingGallery = albumReady && deleteMode && !recommendationReview;
   const [reviewRenderLimit, setReviewRenderLimit] = React.useState(GALLERY_INITIAL_RENDER_LIMIT);
   const { selectedMap, selectedIndexes, clearSelection, replaceSelection, toggleSelection } = useAlbumSelection(photoMetas, getPhotoRecordId);
   const selectedCount = selectedIndexes.length;
@@ -563,21 +648,21 @@ function ProjectDetailInner({
   const canDeleteItem = React.useCallback((meta) => canDeletePhoto(meta, currentUser, {
     readOnly, projectUnitId: project?.unitId
   }), [currentUser, readOnly, project?.unitId]);
-  const canEditItem = React.useCallback((meta) => canEditMetadata(meta, currentUser, {
+  const canEditItem = React.useCallback((meta) => isAlbumReady() && canEditMetadata(meta, currentUser, {
     readOnly, unitId: project?.unitId
-  }), [currentUser, readOnly, project?.unitId]);
-  const canEditAlbumInfo = canEditMetadata(project || initialProject, currentUser, { kind: 'album', readOnly });
+  }), [isAlbumReady, currentUser, readOnly, project?.unitId]);
+  const canEditAlbumInfo = albumReady && canEditMetadata(project, currentUser, { kind: 'album', readOnly });
   const hasPerm = React.useCallback((key) => userPermissions.includes(key) || canAny(key), [userPermissions]);
   const canUpdateProject = hasPerm('projects.update') && canEditAlbumInfo;
   const canUploadPhotos = !DISABLE_UPLOAD_FEATURE && (hasPerm('photos.upload') || hasPerm('upload.photo'));
   const canDeletePhotos = !DISABLE_DELETE_FEATURE && hasPerm('photos.delete') &&
   ['own', 'unit', 'organization'].includes(currentUser?.photoDeleteScope);
   const canDeleteProject = !DISABLE_DELETE_FEATURE && hasPerm('projects.delete');
-  const canEditTags = hasPerm('tags.edit');
-  const canEditPhotos = hasPerm('photos.edit');
-  const canPackDownload = readOnly || hasPerm('photos.zip');
-  const canEditFacePersonName = hasPerm('faces.label');
-  const canSplitFacePerson = hasPerm('faces.merge');
+  const canEditTags = albumReady && hasPerm('tags.edit');
+  const canEditPhotos = albumReady && hasPerm('photos.edit');
+  const canPackDownload = albumReady && (readOnly || hasPerm('photos.zip'));
+  const canEditFacePersonName = albumReady && hasPerm('faces.label');
+  const canSplitFacePerson = albumReady && hasPerm('faces.merge');
   const canDeleteSelection = React.useMemo(() => {
     const selected = Object.keys(selectedMap || {});
     return selected.length > 0 && selected.every((index) => canDeleteItem(photoMetas?.[Number(index)]));
@@ -586,18 +671,14 @@ function ProjectDetailInner({
   const fileInputRef = React.useRef(null);
   const uploadDockRef = React.useRef(null);
   const dragPreviewRef = React.useRef(null);
-  const photoMetasRef = React.useRef(photoMetas);
   const [dragActive, setDragActive] = React.useState(false);
   const [uploadHover, setUploadHover] = React.useState(false);
 
-  const galleryRef = React.useRef(null);
   const [galleryWidth, setGalleryWidth] = React.useState(0);
-  const [galleryRenderLimit, setGalleryRenderLimit] = useNavigationState('galleryLimit', GALLERY_INITIAL_RENDER_LIMIT);
   const galleryMoreRef = React.useRef(null);
   const [loadedRatios, handleGalleryImageLoad] = useGalleryImageRatios(images);
   const timelineDefaultModeProjectRef = React.useRef(null);
   // image viewer
-  const [viewerVisible, setViewerVisible] = React.useState(false);
   const editedSearch = React.useRef(null);
   const searchRegion = React.useRef(null);
   React.useEffect(() => {
@@ -607,17 +688,14 @@ function ProjectDetailInner({
     if (needsRefresh) {
       // Refreshing unmounts the result tile that the viewer returned focus to.
       if (document.activeElement?.closest('.detail-photo-item')) searchRegion.current?.focus({ preventScroll: true });
-      activeAlbumSearch.current?.();
+      refreshAlbumSearch();
     }
-  }, [viewerVisible, albumSearchOptions]);
+  }, [viewerVisible, albumSearchOptions, refreshAlbumSearch]);
   const [viewerDetailsVisible, setViewerDetailsVisible] = React.useState(() => typeof window !== 'undefined' && window.innerWidth > 900);
   const viewerInfoButtonRef = React.useRef(null);
   const viewerAppearance = useViewerAppearance();
   const [viewerDirection, setViewerDirection] = React.useState(1);
-  const [viewerIndex, setViewerIndex] = React.useState(0);
   const currentViewerIsVideo = React.useMemo(() => isVideoMeta(photoMetas?.[viewerIndex]), [photoMetas, viewerIndex]);
-  // 限定翻页序列（photoMetas 索引数组）：拍照找我等场景只在命中集合内切换；null=整册顺序
-  const [viewerSeq, setViewerSeq] = React.useState(null);
   const [viewerEnableOpenZoom, setViewerEnableOpenZoom] = React.useState(false);
   // whether viewer currently shows the original image (toggle per viewer open/index)
   const [viewerShowOriginal, setViewerShowOriginal] = React.useState(false);
@@ -691,11 +769,6 @@ function ProjectDetailInner({
       faceSplitConfirmRef.current?.scrollIntoView({ block: 'nearest' });
     }
   }, [faceSplitConfirming]);
-  // parsed photo tags and descriptions indexed by photo ID
-  const [photoInfo, setPhotoInfo] = React.useState(() => new Map());
-  const rememberPhotoMetadata = React.useCallback(photos => {
-    setPhotoInfo(previous => mergeAlbumPhotoMetadata(previous, photos));
-  }, []);
   const [photoAnalysisPendingMap, setPhotoAnalysisPendingMap] = React.useState({});
   const photoPolling = React.useMemo(() => createPhotoStatusPolling(getPhotoById),
     [projectId, readOnly, currentUser?.id, shareUnitId]);
@@ -706,9 +779,12 @@ function ProjectDetailInner({
   const [viewerVideoAnalysisExpanded, setViewerVideoAnalysisExpanded] = React.useState(false);
   // AI selection mode toggle
   const [showAILabels, setShowAILabels] = React.useState(false);
-  const [photoAdjustmentsMap, setPhotoAdjustmentsMap] = React.useState({});
-  const [viewerToneVisible, setViewerToneVisible] = React.useState(false);
   const [viewerToneLoading, setViewerToneLoading] = React.useState(false);
+  const toneMetadataRequest = React.useRef(null);
+  const toneSourceCache = React.useRef(null);
+  const [toneSource, setToneSource] = React.useState(null);
+  const { Component: PhotoToneControls, failed: toneControlsFailed, retry: retryToneControls } =
+    useMediaViewerModule(loadToneControls, viewerToneVisible || viewerToneLoading);
   const [viewerToneBaseRevision, setViewerToneBaseRevision] = React.useState(null);
   const [viewerToneMode, setViewerToneMode] = React.useState('tone');
   const [viewerToneAspect, setViewerToneAspect] = React.useState(undefined);
@@ -724,7 +800,6 @@ function ProjectDetailInner({
   const viewerToneComparing = viewerToneComparison === 'original';
   const [viewerToneHistory, setViewerToneHistory] = React.useState({ past: [], future: [] });
   const toneGestureRef = React.useRef(false);
-  const toneDraftsRef = React.useRef(new Map());
   const [internalGalleryMode, setInternalGalleryMode] = React.useState('masonry'); // 'grid' | 'masonry'
   const galleryMode = controlledGalleryMode || internalGalleryMode;
   const handleGalleryModeChange = React.useCallback((nextMode) => {
@@ -743,11 +818,11 @@ function ProjectDetailInner({
   const simSelectedIds = React.useMemo(() => Object.keys(simSelectedMap), [simSelectedMap]);
   const [simDeleting, setSimDeleting] = React.useState(false);
   const simRequestRef = React.useRef(null);
-  React.useEffect(() => {
+  React.useLayoutEffect(() => {
     setSimGroups(null);setSimPhotos({});setSimError(null);setSimLoading(false);
-    setSimSelectedMap({});setSimModalVisible(false);
+    setSimSelectedMap({});setSimModalVisible(false);setSimDeleteMode(false);
     return () => {simRequestRef.current?.controller.abort();simRequestRef.current = null;};
-  }, [projectId, readOnly, currentUser?.id, shareUnitId]);
+  }, [projectId, readOnly, currentUser?.id, currentUser?.organization_id, galleryUnitId, accessLost]);
   // 合影救场（查看器入口）状态机：null | { phase: 'loading'|'pick'|'running'|'done'|'noop'|'failed'|'nogroup', ... }
   const [viewerRescue, setViewerRescue] = React.useState(null);
   const isMobile = useMaxWidth(768);
@@ -755,15 +830,23 @@ function ProjectDetailInner({
   const viewerPointerRef = React.useRef({ active: false, pointerId: null, startX: 0, startY: 0 });
   const setSearchKeyword = value => navigatePhotoSearch(value, { replace: routeParams.has('q') });
   const [searchOpen, setSearchOpen] = React.useState(false);
-  const [galleryRestore, setGalleryRestore] = React.useState(null);
-  const [restoreAttempt, retryGalleryRestore] = React.useReducer(n => n + 1, 0);
-  const searchedProject = React.useRef(null);
-  const searching = albumSearchOptions ? albumSearch.loading : Boolean(galleryRestore?.loading);
-  const searchError = albumSearchOptions ? albumSearch.error : galleryRestore?.error;
+  const searching = Boolean(albumSearchOptions && albumSearch.loading);
+  const searchError = albumSearchOptions ? albumSearch.error : null;
   const searchMeta = albumSearch.search;
   const [actionSheetOpen, setActionSheetOpen] = React.useState(false);
   const albumFunctionsRef = React.useRef(null);
-  const focusAfterReview = useFocusAfterRender();
+  React.useLayoutEffect(() => {
+    const target = galleryFocus.current;
+    const retryReady = target === 'retry' && galleryPhase === 'failed';
+    const functionsReady = target === 'functions' && gallerySettled;
+    if (!retryReady && !functionsReady) return;
+    galleryFocus.current = null;
+    const active = document.activeElement;
+    if (active !== document.body && active?.isConnected && !active.closest('[inert]')) return;
+    const control = target === 'retry' ? galleryRetryRef.current : albumFunctionsRef.current;
+    control?.focus({ preventScroll: target === 'functions' });
+  }, [galleryPhase, gallerySettled]);
+  const focusAlbumControlAfterRender = useFocusAfterRender();
   const actionSheetRef = React.useRef(null);
   const actionSheetLayerRef = React.useRef(null);
   const [mediaFilter, setMediaFilter] = useNavigationState('albumMediaFilter', 'all');
@@ -819,18 +902,7 @@ function ProjectDetailInner({
   }, [actionSheetOpen]);
 
 
-  React.useEffect(() => photoPolling.attach(), [photoPolling]);
-
-  React.useEffect(() => {
-    photoMetasRef.current = Array.isArray(photoMetas) ? photoMetas : [];
-  }, [photoMetas]);
-
-  const applyGalleryMetas = React.useCallback((nextMetas) => {
-    const normalized = Array.isArray(nextMetas) ? nextMetas.filter(meta => meta && getPhotoThumbCandidate(meta)) : [];
-    photoMetasRef.current = normalized;
-    setPhotoMetas(normalized);
-    setImages(normalized.map(meta => meta.thumbSrc || resolveAssetUrl(getPhotoThumbCandidate(meta))));
-  }, []);
+  React.useEffect(() => accessLost ? undefined : photoPolling.attach(), [photoPolling, accessLost]);
 
   const applyImportedSourceTitle = React.useCallback((sourceTitle) => {
     setProject((prev) => {
@@ -841,18 +913,18 @@ function ProjectDetailInner({
       delete meta._pendingExternalImportTitle;
       return { ...prev, title: sourceTitle, projectName: sourceTitle, name: sourceTitle, meta };
     });
-  }, []);
+  }, [setProject]);
 
   const uploadTimelineSections = React.useMemo(() => {
-    const sourceProject = project || initialProject || null;
+    const sourceProject = project;
     return normalizeTimelineSections(sourceProject?.timelineSections || sourceProject?.timeline_sections || []);
-  }, [project, initialProject]);
+  }, [project]);
 
   const uploadTimelineEnabled = React.useMemo(() => {
-    const sourceProject = project || initialProject || null;
+    const sourceProject = project;
     const meta = sourceProject?.meta && typeof sourceProject.meta === 'object' ? sourceProject.meta : {};
     return Boolean(sourceProject?.timelineEnabled || sourceProject?.timeline_enabled || meta.timelineEnabled || uploadTimelineSections.length);
-  }, [project, initialProject, uploadTimelineSections]);
+  }, [project, uploadTimelineSections]);
 
   React.useEffect(() => {
     if (!uploadTimelineEnabled || !uploadTimelineSections.length) {
@@ -897,239 +969,73 @@ function ProjectDetailInner({
       originalUrl: placeholderSrc,
       url: placeholderSrc
     };
-    const current = Array.isArray(photoMetasRef.current) ? photoMetasRef.current : [];
-    const existingIndex = current.findIndex((meta) => isVideoUploadPlaceholder(meta) && meta.clientUploadKey === fileKey);
-    if (state === 'failed' && existingIndex < 0) return;
-    const next = existingIndex >= 0 ?
-    current.map((meta, index) => index === existingIndex ? { ...(meta || {}), ...placeholderMeta } : meta) :
-    [placeholderMeta, ...current];
-    applyGalleryMetas(next);
-  }, [applyGalleryMetas, staged]);
+    editGalleryRows(current => {
+      const existingIndex = current.findIndex(meta => isVideoUploadPlaceholder(meta) && meta.clientUploadKey === fileKey);
+      if (existingIndex >= 0) return current.map((meta, index) => index === existingIndex ? { ...meta, ...placeholderMeta } : meta);
+      return state === 'failed' ? current : [placeholderMeta, ...current];
+    });
+  }, [editGalleryRows, staged]);
 
   const removeVideoUploadPlaceholder = React.useCallback((file) => {
     const fileKey = getUploadFileKey(file);
     if (!fileKey) return;
-    const current = Array.isArray(photoMetasRef.current) ? photoMetasRef.current : [];
-    const next = current.filter((meta) => !(isVideoUploadPlaceholder(meta) && meta.clientUploadKey === fileKey));
-    if (next.length !== current.length) applyGalleryMetas(next);
-  }, [applyGalleryMetas]);
-
-  const rememberAlbumPhotos = React.useCallback(metas => {
-    rememberPhotoMetadata(metas);
-    const adjustments = {};
-    for (const meta of metas) {
-      const id = getPhotoRecordId(meta);
-      if (id && Object.hasOwn(meta, 'adjustments')) adjustments[id] = normalizePhotoAdjustments(meta.adjustments);
-    }
-    if (Object.keys(adjustments).length) setPhotoAdjustmentsMap(previous => ({ ...previous, ...adjustments }));
-  }, [rememberPhotoMetadata]);
-
-  // helper: construct aligned images (src strings) and metas (original objects) from project detail
-  const buildImagesAndMetas = React.useCallback((detail) => {
-    if (!detail) return { images: [], metas: [] };
-    const items = [detail.images, detail.photos, detail.gallery].find(rows => Array.isArray(rows) && rows.length) || [];
-    const photoIds = Array.isArray(detail.photo_ids) ? detail.photo_ids : Array.isArray(detail.photoIds) ? detail.photoIds : null;
-    const records = new Map();
-    if (items !== detail.photos && Array.isArray(detail.photos)) {
-      for (const photo of detail.photos) {
-        const id = getPhotoRecordId(photo);
-        if (id) records.set(id, photo);
-      }
-    }
-    const metas = [];
-    items.forEach((item, index) => {
-      if (!item) return;
-      const id = getPhotoRecordId(item) || photoIds?.[index];
-      const record = records.get(String(id));
-      const source = record ? { ...(typeof item === 'string' ? { url: item } : item), ...record } : item;
-      const meta = normalizeProjectImageMeta(source);
-      if (!meta.thumbSrc) return;
-      meta.id = meta.id || id;
-      metas.push(meta);
+    editGalleryRows(current => {
+      const next = current.filter(meta => !(isVideoUploadPlaceholder(meta) && meta.clientUploadKey === fileKey));
+      return next.length === current.length ? current : next;
     });
-    rememberAlbumPhotos(metas);
-    return { images: metas.map(meta => meta.thumbSrc), metas };
-  }, [rememberAlbumPhotos]);
+  }, [editGalleryRows]);
 
-  React.useEffect(() => {
-    if (!projectId) return undefined;
-    const controller = new AbortController();
-    const { signal } = controller;
-    let detailPending = true;
-    let previewRequest;
-    function readPreview() {
-      previewRequest ??= fetchRandomByProject(projectId, 30, signal).then(result =>
-        Array.isArray(result) ? result : Array.isArray(result?.list) ? result.list : []
-      ).catch(error => {
-        previewRequest = null;
-        throw error;
-      });
-      return previewRequest;
-    }
-    const timer = !reviewingTransfer && !readOnly && !initialProject?.images?.length ? setTimeout(async () => {
-      if (activeAlbumSearch.current || !detailPending) return;
-      try {
-        const rows = await readPreview();
-        if (signal.aborted || !detailPending || activeAlbumSearch.current || !rows.length) return;
-        const built = buildImagesAndMetas({ images: rows });
-        if (built.images.length) {
-          setPhotoMetas(built.metas);
-          setImages(built.images);
-          setLoading(false);
-        }
-      } catch { /* The album request supplies the final result. */ }
-    }, 1600) : null;
-
-    const load = async () => {
-      setLoading(true);
-      setError(null);
-      try {
-        const detail = await getProjectById(projectId, {
-          demo: readOnly,
-          includeFaces: false,
-          timeoutMs: PROJECT_DETAIL_TIMEOUT_MS, signal,
-          cache: reviewingTransfer ? 'no-store' : undefined,
-        });
-        detailPending = false;
-        clearTimeout(timer);
-        if (signal.aborted) return;
-
-        setProject(detail);
-        if (activeAlbumSearch.current) return;
-
-        let built = buildImagesAndMetas(detail);
-        if (!built.images.length && !Array.isArray(detail?.photos)) {
-          built = buildImagesAndMetas({ images: detail?.previewImages });
-          if (!built.images.length && !readOnly) {
-            const rows = await readPreview();
-            if (signal.aborted || activeAlbumSearch.current) return;
-            built = buildImagesAndMetas({ images: rows });
-          }
-          if (!built.images.length) built = buildImagesAndMetas(initialProject);
-        }
-        setPhotoMetas(built.metas);
-        setImages(built.images);
-        setLoading(false);
-
-        // Older album responses may omit photographer names. A late lookup should
-        // only fill missing names on the current rows, preserving edits and selection.
-        const ownerId = meta => String(meta.photographerId || meta.userId || meta.ownerId || '');
-        const missing = [...new Set(built.metas.filter(meta => !meta.photographerName).map(ownerId).filter(Boolean))];
-        for (let start = 0; start < missing.length && !signal.aborted; start += 4) {
-          const names = new Map();
-          await Promise.all(missing.slice(start, start + 4).map(async id => {
-            try {
-              const result = await getUser(id);
-              const user = result.ok && result.data;
-              const name = user && (user.name || user.username || user.displayName || user.display_name || user.realName);
-              if (name) names.set(id, name);
-            } catch { /* The photo remains usable without the directory entry. */ }
-          }));
-          if (!signal.aborted && names.size) setPhotoMetas(current => current.map(meta => {
-            const name = names.get(ownerId(meta));
-            return name && !meta.photographerName ? { ...meta, photographerName: name } : meta;
-          }));
-        }
-      } catch (err) {
-        if (signal.aborted) return;
-        if (reviewingTransfer && [403, 404].includes(err?.status)) {
-          setProject(null);
-          setImages([]);
-          setPhotoMetas([]);
-          setError('目标相册已删除或你已无权查看。');
-          return;
-        }
-        setError(err?.message || '获取项目详情失败');
-        if (!activeAlbumSearch.current && initialProject?.images?.length) {
-          const fallback = buildImagesAndMetas(initialProject);
-          setImages(fallback.images);
-          setPhotoMetas(fallback.metas);
-        }
-      } finally {
-        detailPending = false;
-        clearTimeout(timer);
-        if (!signal.aborted) setLoading(false);
-      }
-    };
-
-    load();
-
-    return () => {
-      clearTimeout(timer);
-      controller.abort();
-    };
-  }, [projectId, initialProject, readOnly, buildImagesAndMetas, reviewingTransfer]);
-
-  const galleryReadSequence = React.useRef(0);
-  const reloadGalleryFromServer = React.useCallback(async ({ isCurrent, signal } = {}) => {
-    if (!projectId) return;
-    const sequence = ++galleryReadSequence.current;
-    const detail = await getProjectById(projectId, {
-      demo: readOnly,
-      includeFaces: false,
-      timeoutMs: PROJECT_DETAIL_TIMEOUT_MS, signal
-    });
-    if (sequence !== galleryReadSequence.current || (isCurrent && !isCurrent())) return;
-    setProject(detail);
-    if (activeAlbumSearch.current) return;
-    const built = buildImagesAndMetas(detail);
-    const previousById = new Map(photoMetasRef.current.map(meta => [getPhotoRecordId(meta), meta]));
-    const metas = built.metas.map(meta => {
-      if (!isVideoMeta(meta) || getVideoPlaybackCandidate(meta)) return meta;
-      if (meta.processingStatus !== undefined || meta.processing_status !== undefined) return meta;
-      const previous = previousById.get(getPhotoRecordId(meta));
-      if (!getVideoUploadState(previous)) return meta;
-      return { ...meta, processingStatus:previous.processingStatus || previous.processing_status || null,
-        uploadState:previous.uploadState || previous.upload_state || null };
-    });
-    applyGalleryMetas(metas);
-  }, [projectId, buildImagesAndMetas, readOnly, applyGalleryMetas]);
-
-  const refreshAfterAlbumEdit = React.useCallback(async ({ quiet = false } = {}) => {
-    activeAlbumSearch.current?.();
-    try {
-      await reloadGalleryFromServer();
-      return true;
-    } catch {
-      if (!quiet) Toast.warning('修改已保存，相册信息暂未刷新');
-      return false;
-    }
-  }, [reloadGalleryFromServer]);
+  React.useLayoutEffect(() => {
+    if (!accessLost) return;
+    scrollAnchor.current = null;
+    initialScroll.current = null;
+    galleryFocus.current = null;
+    clearSelection();
+    setDeleteMode(false);
+    setRecommendationReview(false);
+    setViewerVisible(false);
+    setViewerOpenerId(null);
+    setViewerToneVisible(false);
+    setViewerSeq(null);
+    setDirectMediaUrlMap({});
+    directMediaRequestRef.current = {};
+    clearDirectMediaUrlCache();
+    setPhotoInfo(new Map());
+    setPhotoAdjustmentsMap({});
+    setViewerFaceMap({});
+    setViewerFaceErrorMap({});
+    faceRead.invalidate();
+    activeFaceRead.current?.abort();
+    setUploadMode(false);
+    setEditVisible(false);
+    setTimelineEditVisible(false);
+    setMoveSectionVisible(false);
+    setAlbumTransfer(null);
+    setAlbumTransferReceipt(null);
+    setExternalImportVisible(false);
+    setActivityAssetsFrom(null);
+    setSimModalVisible(false);
+    setActionSheetOpen(false);
+    setFindMeOpen(false);
+    setFindMePreview(null);
+    closeFacePersonModalRef.current?.();
+  }, [accessLost, clearSelection, faceRead]);
 
   const lastAlbumCopyReceipt = React.useRef(albumCopyReceipt);
   React.useEffect(() => {
     if (!albumCopyReceipt || lastAlbumCopyReceipt.current === albumCopyReceipt) return;
     lastAlbumCopyReceipt.current = albumCopyReceipt;
-    if (String(albumCopyReceipt.targetProjectId) !== String(projectId)) return;
-    if (activeAlbumSearch.current) {
-      activeAlbumSearch.current();
-      return;
-    }
-    let active = true;
-    reloadGalleryFromServer({ isCurrent: () => active }).catch(() => {});
-    return () => { active = false; };
-  }, [albumCopyReceipt, projectId, searchKeyword, reloadGalleryFromServer]);
+    if (String(albumCopyReceipt.targetProjectId) !== String(projectId)
+      || (albumCopyReceipt.userId != null && Number(albumCopyReceipt.userId) !== Number(currentUser?.id))
+      || (albumCopyReceipt.unitId !== undefined && Number(albumCopyReceipt.unitId || 0) !== Number(galleryUnitId || 0))) return;
+    refreshAlbumSearch();
+    void reloadGalleryFromServer().catch(() => {});
+  }, [albumCopyReceipt, projectId, currentUser?.id, galleryUnitId, reloadGalleryFromServer, refreshAlbumSearch]);
 
-  const importedPhotoCursor = React.useMemo(() => photoMetas.reduce((max, photo) => {
+  const importedPhotoCursor = React.useMemo(() => (importCursorRows || []).reduce((max, photo) => {
     const id = Number(photo?.id);
     return Number.isSafeInteger(id) ? Math.max(max, id) : max;
-  }, 0), [photoMetas]);
-
-  const appendImportedPhotos = React.useCallback((photos) => {
-    if (activeAlbumSearch.current) return;
-    if (!photos?.length) return;
-    const current = photoMetasRef.current || [];
-    const ids = new Set(current.map((photo) => String(photo?.id)));
-    const fresh = photos.filter((photo) => !ids.has(String(photo.id)));
-    if (!fresh.length) return;
-    const built = buildImagesAndMetas({ images: fresh });
-    applyGalleryMetas([...current, ...built.metas]);
-    setProject((prev) => prev ? {
-      ...prev,
-      photos: [...(prev.photos || []), ...fresh],
-      photoCount: current.length + fresh.length
-    } : prev);
-  }, [applyGalleryMetas, buildImagesAndMetas]);
+  }, 0), [importCursorRows]);
 
   const mergeImportedSections = React.useCallback((sections) => {
     if (!sections?.length) return;
@@ -1143,7 +1049,7 @@ function ProjectDetailInner({
       return { ...prev, timelineSections: sections, timelineEnabled: true,
         meta: { ...(prev.meta || {}), timelineEnabled: true } };
     });
-  }, []);
+  }, [setProject]);
 
   const mergePhotoAnalysisResult = React.useCallback((photo) => {
     const photoId = getPhotoRecordId(photo);
@@ -1154,16 +1060,7 @@ function ProjectDetailInner({
     rememberPhotoMetadata([photo]);
 
     if (normalized) {
-      setPhotoMetas((prev) => {
-        const list = Array.isArray(prev) ? prev : [];
-        let changed = false;
-        const next = list.map((meta) => {
-          if (String(getPhotoRecordId(meta) || '') !== photoId) return meta;
-          changed = true;
-          return { ...(meta || {}), ...normalized.meta };
-        });
-        return changed ? next : list;
-      });
+      reconcileGalleryRows([photoId], meta => ({ ...meta, ...normalized.meta }));
     }
 
     if (!semantic.analysisPending) {
@@ -1178,7 +1075,7 @@ function ProjectDetailInner({
     }
 
     return semantic.hasAnalysis || !semantic.analysisPending;
-  }, [rememberPhotoMetadata]);
+  }, [rememberPhotoMetadata, reconcileGalleryRows]);
 
   const prependUploadedPhotos = React.useCallback((photos) => {
     const updates = new Map();
@@ -1188,16 +1085,17 @@ function ProjectDetailInner({
     }
     if (!updates.size) return [];
     rememberAlbumPhotos([...updates.values()]);
-    const existing = photoMetasRef.current;
-    const fresh = new Map(updates);
-    const updated = existing.map(meta => {
-      const id = getPhotoRecordId(meta);
-      fresh.delete(id);
-      return updates.has(id) ? { ...meta, ...updates.get(id) } : meta;
+    editGalleryRows(existing => {
+      const fresh = new Map(updates);
+      const updated = existing.map(meta => {
+        const id = getPhotoRecordId(meta);
+        fresh.delete(id);
+        return updates.has(id) ? { ...meta, ...updates.get(id) } : meta;
+      });
+      return [...fresh.values(), ...updated];
     });
-    applyGalleryMetas([...fresh.values(), ...updated]);
     return [...updates.keys()];
-  }, [applyGalleryMetas, rememberAlbumPhotos]);
+  }, [editGalleryRows, rememberAlbumPhotos]);
 
   const scheduleAnalysisPolling = React.useCallback(ids => {
     const pending = ids.filter(id => photoPolling.start('analysis', id, mergePhotoAnalysisResult));
@@ -1234,9 +1132,7 @@ function ProjectDetailInner({
     if (!photoId || !photo || !isVideoMeta(photo)) return false;
     const playbackSrc = resolveAssetUrl(getVideoPlaybackCandidate(photo));
 
-    const currentMetas = Array.isArray(photoMetasRef.current) ? photoMetasRef.current : [];
-    const nextMetas = currentMetas.map((meta) => {
-      if (String(getPhotoRecordId(meta) || '') !== String(photoId)) return meta;
+    reconcileGalleryRows([photoId], meta => {
       const next = {
         ...(meta || {}),
         ...photo,
@@ -1256,9 +1152,8 @@ function ProjectDetailInner({
         upload_state: null
       };
     });
-    applyGalleryMetas(nextMetas);
     return Boolean(playbackSrc);
-  }, [applyGalleryMetas]);
+  }, [reconcileGalleryRows]);
 
   const scheduleVideoPlaybackPolling = React.useCallback((id) => {
     photoPolling.start('playback', id, (photo) =>
@@ -1300,37 +1195,6 @@ function ProjectDetailInner({
       pending: Boolean(photoId && (photoAnalysisPendingMap[photoId] || semantic.analysisPending) && !hasAnalysis)
     };
   }, [photoInfo, photoAnalysisPendingMap]);
-
-  React.useLayoutEffect(() => {
-    if (albumSearchOptions) {
-      searchedProject.current = projectId;
-      const gallery = buildImagesAndMetas({ photos: albumSearch.list });
-      setImages(gallery.images);
-      setPhotoMetas(gallery.metas);
-    } else if (searchedProject.current === projectId && projectId) {
-      setImages([]);
-      setPhotoMetas([]);
-    }
-  }, [albumSearchOptions, albumSearch.list, buildImagesAndMetas, projectId]);
-
-  React.useEffect(() => {
-    if (albumSearchOptions || !projectId || searchedProject.current !== projectId) {
-      setGalleryRestore(null);
-      return;
-    }
-    const controller = new AbortController();
-    setGalleryRestore({ loading: true });
-    reloadGalleryFromServer({ signal: controller.signal, isCurrent: () => !controller.signal.aborted })
-      .then(() => {
-        if (controller.signal.aborted) return;
-        searchedProject.current = null;
-        setGalleryRestore(null);
-      })
-      .catch(() => {
-        if (!controller.signal.aborted) setGalleryRestore({ error: { message: '恢复全部照片失败，请重试' } });
-      });
-    return () => controller.abort();
-  }, [albumSearchOptions, projectId, reloadGalleryFromServer, restoreAttempt]);
 
   React.useEffect(() => {
     setUserPermissions(getPermissions());
@@ -1388,7 +1252,7 @@ function ProjectDetailInner({
   }, [uploading]);
 
   const performUploadGroups = React.useCallback(async (groupedFiles, filesForProgress, fromStaging = false) => {
-    if (!projectId || uploadInFlight.current) return;
+    if (!isAlbumReady() || !projectId || uploadInFlight.current) return;
     uploadInFlight.current = true;
     setUploading(true);
     setUploadProgress(createInitialUploadProgress(filesForProgress));
@@ -1430,8 +1294,8 @@ function ProjectDetailInner({
         const uploadedPhotos = succeeded.
         map((r) => r && (r.response || r.photo) || null).
         filter((photo) => !!getPhotoRecordId(photo));
-        if (activeAlbumSearch.current) {
-          activeAlbumSearch.current();
+        if (hasAlbumSearch()) {
+          refreshAlbumSearch();
         } else {
           const uploadedIds = prependUploadedPhotos(uploadedPhotos);
           scheduleAnalysisPolling(uploadedIds);
@@ -1453,7 +1317,7 @@ function ProjectDetailInner({
   upsertVideoUploadPlaceholder,
   removeVideoUploadPlaceholder,
   scheduleAnalysisPolling,
-  reloadGalleryFromServer]
+  reloadGalleryFromServer, refreshAlbumSearch, hasAlbumSearch, isAlbumReady]
   );
 
   const confirmUpload = React.useCallback(async () => {
@@ -1488,17 +1352,17 @@ function ProjectDetailInner({
 
   const openEdit = React.useCallback(() => {
     if (!canEditAlbumInfo) return;
-    const p = project || initialProject || {};
+    const p = project || {};
     editOriginal.current = p;
     setEditTitle(p.title || p.projectName || p.name || '');
     setEditDescription(p.description || '');
     setEditEventDate(eventDateKey(p.eventDate || p.date));
     setEditTags(readAlbumTags(p));
     setEditVisible(true);
-  }, [project, initialProject, canEditAlbumInfo]);
+  }, [project, canEditAlbumInfo]);
 
   const saveEdit = React.useCallback(async () => {
-    if (!canEditAlbumInfo) return Toast.warning('只能修改自己创建或获共同编辑授权的相册');
+    if (!isAlbumReady() || !canEditAlbumInfo) return Toast.warning('只能修改自己创建或获共同编辑授权的相册');
     if (!projectId) return;
     if (!editTitle.trim()) return Toast.warning('相册名称为必填项');
     setEditSaving(true);
@@ -1534,19 +1398,19 @@ function ProjectDetailInner({
       setEditSaving(false);
     }
   }, [projectId, editTitle, editDescription, editEventDate, editTags, canEditAlbumInfo,
-    refreshAfterAlbumEdit, canEditTags, canUpdateProject, onBack]);
+    refreshAfterAlbumEdit, canEditTags, canUpdateProject, onBack, isAlbumReady, setProject]);
 
   const updateTimelineRows = React.useCallback(update => {
     setProject(previous => {
-      const album = previous || initialProject;
+      const album = previous;
       if (!album) return previous;
       const rows = normalizeTimelineSections(album.timelineSections || album.timeline_sections || []);
       return {...album, timelineSections:update(rows)};
     });
-  }, [initialProject]);
+  }, [setProject]);
 
   const assignSection = React.useCallback(async (items, sectionId) => {
-    if (assigningSection) return false;
+    if (!isAlbumReady() || assigningSection) return false;
     if (items.some(item => !canEditItem(item))) {
       Toast.warning('所选内容包含无权修改的照片或视频');
       return false;
@@ -1560,8 +1424,7 @@ function ProjectDetailInner({
       const missing = new Set((receipt.notFoundIds || []).map(Number));
       const moved = new Set(photoIds.filter(id => !missing.has(id)));
       const sectionName = uploadTimelineSections.find(section => String(section.id) === String(sectionId))?.name || '';
-      applyGalleryMetas(photoMetasRef.current.map(meta => moved.has(Number(getPhotoRecordId(meta)))
-        ? { ...meta, timelineSectionId:sectionId ?? '', timelineSectionName:sectionName } : meta));
+      reconcileGalleryRows(moved, meta => ({ ...meta, timelineSectionId:sectionId ?? '', timelineSectionName:sectionName }));
       const action = sectionId == null ? '已移出环节' : sectionName ? '已移入「' + sectionName + '」' : '已移入环节';
       Toast.success(action + '（' + receipt.updated + ' 张）');
       void refreshAfterAlbumEdit();
@@ -1574,7 +1437,7 @@ function ProjectDetailInner({
     } finally {
       setAssigningSection(false);
     }
-  }, [assigningSection, canEditItem, uploadTimelineSections, applyGalleryMetas, refreshAfterAlbumEdit]);
+  }, [assigningSection, canEditItem, uploadTimelineSections, reconcileGalleryRows, refreshAfterAlbumEdit, isAlbumReady]);
 
   const handleAssignSelectedToSection = async sectionId => {
     if (await assignSection(selectedIndexes.map(index => photoMetas[index]), sectionId)) {
@@ -1596,7 +1459,7 @@ function ProjectDetailInner({
     if (dropGestureGuardRef.current) return;
     dropGestureGuardRef.current = true;
     setTimeout(() => {dropGestureGuardRef.current = false;}, 600);
-    if (!canUploadPhotos) {Toast.warning('当前账号没有上传权限');return;}
+    if (!isAlbumReady() || !canUploadPhotos) {Toast.warning('当前账号没有上传权限');return;}
     if (uploading) {Toast.warning('正在上传中，请稍候再拖入');return;}
     const accepted = acceptedUploadFiles(e.dataTransfer?.files);
     if (!accepted.length) return;
@@ -1606,12 +1469,13 @@ function ProjectDetailInner({
     if (uploadTimelineEnabled && uploadTimelineSections.length) setSelectedUploadSectionId(key);
     setUploadMode(true);
     performUploadGroups(new Map([[key, accepted]]), accepted);
-  }, [isMobile, canUploadPhotos, uploading, uploadTimelineEnabled, uploadTimelineSections, performUploadGroups]);
+  }, [isMobile, canUploadPhotos, uploading, uploadTimelineEnabled, uploadTimelineSections, performUploadGroups, isAlbumReady]);
 
   React.useEffect(() => {directFileDropRef.current = handleDirectFileDrop;}, [handleDirectFileDrop]);
 
   // 拖拽照片放到左侧环节导航：批量移入该环节（未归类=移出）；拖入系统文件则直接上传到该环节
   const handleRailDrop = React.useCallback(async (e, group) => {
+    if (!isAlbumReady()) return;
     if (isExternalFileDrag(e.dataTransfer)) {
       handleDirectFileDrop(e, group && group.id ? group.id : '');
       return;
@@ -1624,7 +1488,7 @@ function ProjectDetailInner({
     const items = readDraggedPhotos(e.dataTransfer);
     const byId = new Map(photoMetas.map(meta => [getPhotoRecordId(meta), meta]));
     await assignSection(items.map(item => byId.get(getPhotoRecordId(item))), group?.id || null);
-  }, [assigningSection, assignSection, handleDirectFileDrop, photoMetas]);
+  }, [assigningSection, assignSection, handleDirectFileDrop, photoMetas, isAlbumReady]);
 
   // 弹窗打开时禁用相册页的整页拖放，避免弹窗空白处或遮罩触发未归类上传。
   React.useEffect(() => {
@@ -1681,6 +1545,7 @@ function ProjectDetailInner({
       okButtonProps: { type: 'danger' },
       content: '删除后将不可恢复，且可能同时删除关联照片。确定要删除该相册吗？',
       onOk: async () => {
+        if (!isAlbumReady()) return;
         setDeletingProject(true);
         try {
           await deleteProject(projectId, {
@@ -1716,7 +1581,7 @@ function ProjectDetailInner({
         }
       }
     });
-  }, [projectId, onBack, canDeleteProject, deletingProject, shareUnitId]);
+  }, [projectId, onBack, canDeleteProject, deletingProject, shareUnitId, isAlbumReady]);
 
   const mediaFilteredIndexes = React.useMemo(() => {
     const total = Array.isArray(images) ? images.length : 0;
@@ -1732,14 +1597,19 @@ function ProjectDetailInner({
     return indexes;
   }, [images, photoMetas, mediaFilter, onlyOwnUploads, currentUser?.id]);
 
-  const recommendationScope = React.useMemo(() => albumRecommendationScope(mediaFilteredIndexes, photoMetas, photoInfo,
-    meta => photoAnalysisPendingMap[getPhotoRecordId(meta)] || extractPhotoSemantic(meta).analysisPending
-  ), [mediaFilteredIndexes, photoMetas, photoInfo, photoAnalysisPendingMap]);
-  const recommendationIndexes = recommendationScope.indexes;
-  const canSelectRecommendations = recommendationReview && !readOnly && canUploadPhotos;
+  const recommendationVisible = actionSheetOpen || recommendationReview;
+  const recommendationScope = React.useMemo(() => recommendationVisible
+    ? albumRecommendationScope(mediaFilteredIndexes, photoMetas, photoInfo,
+      meta => photoAnalysisPendingMap[getPhotoRecordId(meta)] || extractPhotoSemantic(meta).analysisPending)
+    : null, [recommendationVisible, mediaFilteredIndexes, photoMetas, photoInfo, photoAnalysisPendingMap]);
+  const recommendationIndexes = recommendationScope?.indexes ?? EMPTY_REVIEW_PHOTOS;
+  const canSelectRecommendations = albumReady && recommendationReview && !readOnly && canUploadPhotos;
   const reviewSelection = useAlbumSelection(canSelectRecommendations ? photoMetas : EMPTY_REVIEW_PHOTOS,
     getPhotoRecordId, canSelectRecommendations ? recommendationIndexes : undefined);
-  const { selectedMap: reviewSelectedMap, toggleSelection: toggleReviewSelection } = reviewSelection;
+  const { selectedMap: reviewSelectedMap, toggleSelection: toggleReviewSelection, clearSelection: clearReviewSelection } = reviewSelection;
+  React.useEffect(() => {
+    if (accessLost) clearReviewSelection();
+  }, [accessLost, clearReviewSelection]);
   const reviewScopeLabel = [
     searchKeywordTrimmed ? '已加载的检索结果' : onlyOwnUploads ? null : '本活动',
     onlyOwnUploads ? '我上传的' : null,
@@ -1747,6 +1617,7 @@ function ProjectDetailInner({
   ].filter(Boolean).join(' · ');
   const reviewLoading = loading || searching && !images.length;
   const startRecommendationReview = () => {
+    if (!isAlbumReady()) return;
     reviewSelection.clearSelection();
     setReviewRenderLimit(GALLERY_INITIAL_RENDER_LIMIT);
     setActionSheetOpen(false);
@@ -1755,7 +1626,7 @@ function ProjectDetailInner({
   const exitRecommendationReview = () => {
     reviewSelection.clearSelection();
     setRecommendationReview(false);
-    focusAfterReview(() => albumFunctionsRef.current, { preventScroll: true });
+    focusAlbumControlAfterRender(() => albumFunctionsRef.current, { preventScroll: true });
   };
   const galleryIndexes = recommendationReview ? recommendationIndexes : mediaFilteredIndexes;
   const showGalleryAiLabels = showAILabels || recommendationReview;
@@ -1770,18 +1641,15 @@ function ProjectDetailInner({
   }, [onlyOwnUploads, selectedIndexes, replaceSelection, photoMetas, currentUser?.id, setOnlyOwnUploads]);
 
   const toggleDeleteMode = React.useCallback(() => {
+    if (!isAlbumReady()) return;
     setActionSheetOpen(false);
     setDeleteMode(!deleteMode);
     if (deleteMode) clearSelection();
-  }, [deleteMode, clearSelection]);
+  }, [deleteMode, clearSelection, isAlbumReady]);
 
   const toggleSelect = React.useCallback(index => toggleSelection([index]), [toggleSelection]);
-  const toggleSelectAll = () => toggleSelection(mediaFilteredIndexes);
+  const toggleSelectAll = () => { if (isAlbumReady()) toggleSelection(mediaFilteredIndexes); };
   const selectOwnUploads = () => replaceSelection(mediaFilteredIndexes.filter(index => canDeleteItem(photoMetas[index])));
-
-  const getTimelineSectionSelectionIndexes = (sectionId) =>
-    mediaFilteredIndexes.filter(index => getPhotoTimelineSectionId(photoMetas[index]) === String(sectionId ?? ''));
-  const toggleSelectTimelineSection = sectionId => toggleSelection(getTimelineSectionSelectionIndexes(sectionId));
 
   const confirmDelete = React.useCallback(() => {
     if (DISABLE_DELETE_FEATURE) {
@@ -1806,6 +1674,7 @@ function ProjectDetailInner({
       okButtonProps: { type: 'danger' },
       content: `删除后不可恢复，确定要删除所选的 ${ids.length} 项照片或视频吗？`,
       onOk: async () => {
+        if (!isAlbumReady()) return;
         setDeletingPhotos(true);
         try {
           const res = await deletePhotos(ids);
@@ -1824,8 +1693,8 @@ function ProjectDetailInner({
           setSimGroups(null);
           setSimPhotos({});
           const removed = new Set([deleted, notFound].filter(Array.isArray).flat().map(String));
-          if (removed.size) applyGalleryMetas(photoMetasRef.current.filter(meta => !removed.has(getPhotoRecordId(meta))));
-          activeAlbumSearch.current?.();
+          if (removed.size) reconcileGalleryRows(removed, () => null);
+          refreshAlbumSearch();
           void reloadGalleryFromServer().catch(() => {});
           setDeleteMode(false);clearSelection();
         } catch (err) {
@@ -1848,12 +1717,12 @@ function ProjectDetailInner({
         }
       }
     });
-  }, [selectedIndexes, photoMetas, canDeleteItem, DISABLE_DELETE_FEATURE, applyGalleryMetas, reloadGalleryFromServer, clearSelection]);
+  }, [selectedIndexes, photoMetas, canDeleteItem, DISABLE_DELETE_FEATURE, reconcileGalleryRows, reloadGalleryFromServer, clearSelection, isAlbumReady, refreshAlbumSearch]);
 
   // ========== Download helpers ==========
 
   const openAlbumTransfer = (review = false) => {
-    if (review && !canSelectRecommendations) return;
+    if (!isAlbumReady() || (review && !canSelectRecommendations)) return;
     const indexes = review ? reviewSelection.selectedIndexes : selectedIndexes;
     const selection = indexes.map(index => photoMetas[index]);
     const prepared = prepareAlbumPhotoSelection(selection.map(meta => meta && ({
@@ -1883,14 +1752,12 @@ function ProjectDetailInner({
       clearSelection();
     }
     if (mode !== 'move') return;
-    const moved = new Set(photoIds.map(String));
-    const remaining = meta => !moved.has(String(getPhotoRecordId(meta)));
-    applyGalleryMetas(photoMetasRef.current.filter(remaining));
+    reconcileGalleryRows(photoIds, () => null);
     setSimGroups(null);
     setSimPhotos({});
     clearDirectMediaUrlCache();
-    if (activeAlbumSearch.current) {
-      activeAlbumSearch.current({ keepLoadedPages: hasRemainingBatch });
+    if (hasAlbumSearch()) {
+      refreshAlbumSearch({ keepLoadedPages: hasRemainingBatch });
     } else {
       reloadGalleryFromServer().catch(() => {});
     }
@@ -1903,7 +1770,7 @@ function ProjectDetailInner({
 
   const buildDownloadBaseName = React.useCallback((meta, index) => {
     if (isVideoMeta(meta)) {
-      const parts = [...new Set([project?.name || project?.title || initialProject?.name || initialProject?.title,
+      const parts = [...new Set([project?.name || project?.title,
       meta?.timelineSectionName, meta?.title || meta?.name].filter(Boolean).
       map((value) => String(value).replace(/\.[a-z0-9]{2,8}$/i, '')))];
       const chars = Array.from(parts.join('_').replace(/[\u0000-\u001f\u007f\\/:*?"<>|]/g, '_').replace(/^[. ]+|[. ]+$/g, ''));
@@ -1913,7 +1780,7 @@ function ProjectDetailInner({
     return String(meta?.title || meta?.name || `photo-${meta?.id || index + 1}`).
     replace(/[\\/:*?"<>|]/g, '_').
     slice(0, 64) || `photo-${index + 1}`;
-  }, [project, initialProject]);
+  }, [project]);
 
   const canvasToBlob = React.useCallback((canvas, type = 'image/jpeg', quality = 0.94) => new Promise((resolve, reject) => {
     canvas.toBlob((blob) => {
@@ -1995,6 +1862,7 @@ function ProjectDetailInner({
   );
 
   const downloadOne = React.useCallback(async (index, options) => {
+    if (!isAlbumReady()) return;
     const meta = photoMetas?.[index];
     try {
       const result = await downloadRenderedPhoto(meta, index, options);
@@ -2003,9 +1871,10 @@ function ProjectDetailInner({
     } catch (error) {
       Toast.error(error?.message || '下载失败');
     }
-  }, [photoMetas, downloadRenderedPhoto]);
+  }, [isAlbumReady, photoMetas, downloadRenderedPhoto]);
 
   const packDownloadSelected = React.useCallback(() => {
+    if (!isAlbumReady()) return;
     const count = selectedIndexes.length;
     if (!count) return Toast.warning('未选择照片或视频');
     if (count > 1) {
@@ -2024,9 +1893,9 @@ function ProjectDetailInner({
       cancelText: '取消',
       onOk: () => downloadOne(selectedIndexes[0])
     });
-  }, [selectedIndexes, downloadOne, photoMetas]);
+  }, [selectedIndexes, downloadOne, photoMetas, isAlbumReady]);
 
-  const resolvedProject = project || initialProject;
+  const resolvedProject = project;
 
   const photographerCredit = React.useMemo(() => {
     const rows = [resolvedProject?.photos, resolvedProject?.images, resolvedProject?.gallery].find(Array.isArray) || [];
@@ -2037,11 +1906,8 @@ function ProjectDetailInner({
     }
     return photo => {
       const original = byId.get(getPhotoRecordId(photo));
-      for (const row of [photo, original]) {
-        const name = [row?.photographerName, row?.photographer_name, row?.photographer]
-          .find(value => typeof value === 'string' && value.trim());
-        if (name) return name.trim();
-      }
+      const name = albumPhotographerName(photo) || albumPhotographerName(original);
+      if (name) return name;
       const id = photo?.photographerId || photo?.photographer_id || original?.photographerId || original?.photographer_id
         || (typeof photo?.photographer === 'number' && photo.photographer) || (typeof original?.photographer === 'number' && original.photographer);
       return id ? `摄影师 #${id}` : '';
@@ -2118,9 +1984,25 @@ function ProjectDetailInner({
     filter((item) => !!item.src),
     [galleryIndexes, visiblePhotoCount, images]
   );
+  const focusIndex = React.useMemo(() => focusPhotoId ? mediaFilteredIndexes.find(index =>
+    String(getPhotoRecordId(photoMetas[index]) || '') === focusPhotoId) : undefined,
+  [focusPhotoId, mediaFilteredIndexes, photoMetas]);
+  const anchorId = scrollAnchor.current?.id;
+  const anchorIndex = anchorId ? galleryIndexes.find(index =>
+    String(getPhotoRecordId(photoMetas[index]) || '') === anchorId) : undefined;
   const hasMoreGalleryPhotos = visiblePhotoCount < galleryIndexes.length;
   React.useEffect(() => {
-    if (!focusPhotoId || loading || error || String(project?.id || '') !== String(projectId)) return undefined;
+    if (!focusPhotoId || gallerySettled || viewerVisible || initialOpenPhotoId) return undefined;
+    const cancel = () => {
+      consumePhotoFocusIntent(projectId, focusPhotoId);
+      setFocusPhotoId(previous => previous === focusPhotoId ? null : previous);
+    };
+    const events = ['pointerdown', 'wheel', 'touchstart', 'keydown'];
+    for (const event of events) window.addEventListener(event, cancel, { capture: true, passive: true });
+    return () => { for (const event of events) window.removeEventListener(event, cancel, true); };
+  }, [focusPhotoId, projectId, gallerySettled, viewerVisible, initialOpenPhotoId]);
+  React.useEffect(() => {
+    if (!focusPhotoId || !gallerySettled || String(project?.id || '') !== String(projectId)) return undefined;
     if (viewerVisible || initialOpenPhotoId) {
       photoFocusControllerRef.current?.cleanup();
       photoFocusControllerRef.current = null;
@@ -2135,7 +2017,7 @@ function ProjectDetailInner({
       consumePhotoFocusIntent(projectId, focusPhotoId);
       setFocusPhotoId((previous) => previous === focusPhotoId ? null : previous);
     };
-    const position = mediaFilteredIndexes.findIndex((index) => String(getPhotoRecordId(photoMetas?.[index]) || '') === focusPhotoId);
+    const position = mediaFilteredIndexes.indexOf(focusIndex);
     if (position < 0) {
       Toast.warning('这张照片不在当前可见相册中');
       finish();
@@ -2148,12 +2030,37 @@ function ProjectDetailInner({
     if (!galleryRef.current) return undefined;
     photoFocusControllerRef.current = { cleanup: focusPhotoCard(galleryRef.current, focusPhotoId, finish, setHighlightedPhotoId) };
     return undefined;
-  }, [focusPhotoId, loading, error, project, projectId, viewerVisible, initialOpenPhotoId, mediaFilter, onlyOwnUploads,
-  searchKeywordTrimmed, mediaFilteredIndexes, visiblePhotoCount, photoMetas,
+  }, [focusPhotoId, gallerySettled, project, projectId, viewerVisible, initialOpenPhotoId, mediaFilter, onlyOwnUploads,
+  searchKeywordTrimmed, mediaFilteredIndexes, visiblePhotoCount, focusIndex,
   setGalleryRenderLimit, setMediaFilter, setOnlyOwnUploads]);
   const useTimelineGallery = Boolean(uploadTimelineEnabled && uploadTimelineSections.length && !searchKeywordTrimmed && !recommendationReview);
+  const timelineIndex = React.useMemo(() => {
+    if (!useTimelineGallery) return null;
+    const indexesBySection = new Map(uploadTimelineSections.filter(section => section.id).map(section => [section.id, []]));
+    indexesBySection.set('', []);
+    const sectionByIndex = [];
+    // Include every loaded, filtered row. The render window only controls which cards are mounted.
+    for (const index of mediaFilteredIndexes) {
+      const id = getPhotoTimelineSectionId(photoMetas[index]);
+      const sectionId = indexesBySection.has(id) ? id : '';
+      indexesBySection.get(sectionId).push(index);
+      sectionByIndex[index] = sectionId;
+    }
+    return { indexesBySection, sectionByIndex };
+  }, [useTimelineGallery, uploadTimelineSections, mediaFilteredIndexes, photoMetas]);
+
+  const selectedTimelineCounts = React.useMemo(() => {
+    const counts = new Map();
+    if (!selectingGallery || !timelineIndex) return counts;
+    for (const index of Object.keys(selectedMap)) {
+      const sectionId = timelineIndex.sectionByIndex[index];
+      if (sectionId !== undefined) counts.set(sectionId, (counts.get(sectionId) || 0) + 1);
+    }
+    return counts;
+  }, [selectingGallery, timelineIndex, selectedMap]);
+
   const timelineGalleryGroups = React.useMemo(() => {
-    if (!useTimelineGallery) return [];
+    if (!timelineIndex) return [];
     const normalizeDomIdPart = (value) => String(value || '').
     replace(/[^a-zA-Z0-9_-]+/g, '-').
     replace(/^-+|-+$/g, '').
@@ -2173,24 +2080,25 @@ function ProjectDetailInner({
       sortOrder: 999999,
       items: []
     };
-    visiblePhotoItems.forEach(({ src, idx }) => {
-      const meta = photoMetas?.[idx] || {};
-      const sectionId = getPhotoTimelineSectionId(meta);
-      const target = sectionId ? byId.get(String(sectionId)) : null;
-      (target || uncategorized).items.push({ src, idx });
-    });
-    return [
-    // 空环节保留占位：移空不消失，避免"环节被删了"的错觉
-    ...groups,
-    ...(uncategorized.items.length ? [uncategorized] : [])];
-
-  }, [useTimelineGallery, uploadTimelineSections, visiblePhotoItems, photoMetas, projectId]);
+    for (const item of visiblePhotoItems) {
+      const target = byId.get(timelineIndex.sectionByIndex[item.idx]) || uncategorized;
+      target.items.push(item);
+    }
+    // Keep configured sections even when they have no photos.
+    return [...groups, ...(timelineIndex.indexesBySection.get('').length ? [uncategorized] : [])];
+  }, [timelineIndex, uploadTimelineSections, visiblePhotoItems, projectId]);
 
   // Consume the report lookup once. On back/forward the normal scroll restoration takes over.
   const [activitySection, setActivitySection] = useNavigationState('activitySection', null);
   React.useEffect(() => {
-    if (!activitySection || String(activitySection.projectId) !== String(projectId) || loading || error) return;
+    if (!activitySection || String(activitySection.projectId) !== String(projectId) || !gallerySettled) return;
     const target = timelineGalleryGroups.find(group => String(group.id) === String(activitySection.sectionId));
+    const first = target && timelineIndex.indexesBySection.get(target.id)?.[0];
+    const position = first == null ? -1 : galleryIndexes.indexOf(first);
+    if (position >= visiblePhotoCount) {
+      setGalleryRenderLimit(limit => Math.max(limit, position + 1));
+      return;
+    }
     const frame = requestAnimationFrame(() => {
       const section = target && document.getElementById(target.domId);
       if (section) {
@@ -2202,7 +2110,8 @@ function ProjectDetailInner({
       setActivitySection(null);
     });
     return () => cancelAnimationFrame(frame);
-  }, [activitySection, projectId, loading, error, timelineGalleryGroups, setActivitySection]);
+  }, [activitySection, projectId, gallerySettled, timelineGalleryGroups, timelineIndex, galleryIndexes,
+    visiblePhotoCount, setGalleryRenderLimit, setActivitySection]);
 
   React.useEffect(() => {
     if (!projectId || !useTimelineGallery) return;
@@ -2215,9 +2124,9 @@ function ProjectDetailInner({
     }
     setInternalGalleryMode('grid');
   }, [controlledGalleryMode, onGalleryModeChange, projectId, useTimelineGallery]);
-  const detailSearchVisible = Boolean(searchOpen || searching || searchError || searchKeywordTrimmed);
+  const detailSearchVisible = !accessLost && Boolean(searchOpen || searching || searchError || searchKeywordTrimmed);
   const mediaFilterLabel = mediaFilter === 'video' ? '视频' : mediaFilter === 'image' ? '照片' : '全部';
-  const compactCountText = onlyOwnUploads ?
+  const compactCountText = !albumReady ? `已显示 ${visiblePhotoCount} 项，整册尚未加载完成` : onlyOwnUploads ?
   `我上传的${mediaFilter === 'all' ? '照片和视频' : mediaFilterLabel} ${mediaFilteredIndexes.length} 项，已显示 ${visiblePhotoCount}` :
   mediaFilter === 'all' ?
   hasMoreGalleryPhotos ? `${count} 张，已显示 ${visiblePhotoCount}` : `${count} 张照片` :
@@ -2229,6 +2138,11 @@ function ProjectDetailInner({
   [mediaStats]);
   React.useEffect(() => {
     if (typeof onProjectHeaderChange !== 'function') return;
+    if (!canBrowse) {
+      onProjectHeaderChange({ id: projectId, title: accessLost ? '相册不可访问' : '',
+        subtitle: '', description: '', originLabel: '', count: undefined, createdText: '', updatedText: '', tags: [], coverSrc: '' });
+      return;
+    }
     onProjectHeaderChange({
       id: projectId,
       title,
@@ -2241,7 +2155,7 @@ function ProjectDetailInner({
       tags,
       coverSrc: coverSrc ? resolveAssetUrl(coverSrc) : ''
     });
-  }, [onProjectHeaderChange, projectId, title, subtitle, description, originLabel, count, createdText, updatedText, tags, coverSrc]);
+  }, [onProjectHeaderChange, canBrowse, accessLost, projectId, title, subtitle, description, originLabel, count, createdText, updatedText, tags, coverSrc]);
   React.useEffect(() => () => {
     if (typeof onProjectHeaderChange === 'function') onProjectHeaderChange(null);
   }, [onProjectHeaderChange]);
@@ -2256,9 +2170,27 @@ function ProjectDetailInner({
   const ratioFor = React.useCallback((src, index) => loadedRatios[`${index}|${src}`] || metadataAspectRatio(photoMetas[index]),
     [loadedRatios, photoMetas]);
 
-  const renderTimelineGroupItems = group => galleryMode === 'masonry'
-    ? <AlbumMasonry items={group.items} columns={masonryColumns} ratioFor={ratioFor} renderItem={renderPhotoItem} timeline />
-    : <div className="detail-timeline-grid">{group.items.map(({src, idx}) => renderPhotoItem(src, idx))}</div>;
+  const renderGalleryWindow = (items, timeline = false) => {
+    const masonry = galleryMode === 'masonry' && !searchKeywordTrimmed;
+    const estimatedSize = gallerySettled ? images.length
+      : Math.max(images.length, Number(project?.photoPage?.total ?? count) || 0);
+    // Keep compact albums in normal document flow, including photos in distant sections.
+    if (estimatedSize <= NATIVE_GALLERY_LIMIT) {
+      if (masonry) return <AlbumMasonry items={items} columns={masonryColumns}
+        ratioFor={ratioFor} renderItem={renderPhotoItem} timeline={timeline} />;
+      const cards = items.map(({ src, idx }) => renderPhotoItem(src, idx));
+      return timeline ? <div className="detail-timeline-grid">{cards}</div> : cards;
+    }
+    const className = masonry ? `detail-masonry-columns${timeline ? ' detail-timeline-masonry' : ''}`
+      : timeline ? 'detail-timeline-grid' : 'album-photo-window--flat';
+    // Tiny sections get a reachable keyboard entry during the initial browse. Keep the
+    // same window component when more cards arrive so an active card can stay mounted.
+    const showAll = timeline && visiblePhotoCount <= GALLERY_INITIAL_RENDER_LIMIT * 2 &&
+      items.length <= NATIVE_TIMELINE_SECTION_LIMIT;
+    return <AlbumPhotoWindow items={items} renderItem={renderPhotoItem} className={className}
+      columns={masonry ? masonryColumns : undefined} ratioFor={masonry ? ratioFor : undefined}
+      focusIndex={focusIndex} anchorIndex={anchorIndex} openerIndex={viewerOpenerIndex} showAll={showAll} />;
+  };
 
   React.useEffect(() => {
     if (loading || error || !hasMoreGalleryPhotos) return undefined;
@@ -2379,7 +2311,7 @@ function ProjectDetailInner({
   // 校园网 HTTP 入口拿到的是对象存储的短时签名 URL：视频播放和查看原图不再绕行 Mac mini。
   // 公网 HTTPS / 非白名单入口会无感回退到原有的受鉴权媒体代理。
   React.useEffect(() => {
-    if (!viewerVisible || !currentViewerPhotoId) return undefined;
+    if (!canBrowse || !viewerVisible || !currentViewerPhotoId) return undefined;
     const meta = photoMetas?.[viewerIndex] || {};
     const variant = currentViewerIsVideo ?
     getVideoPlaybackCandidate(meta) ? 'playback' : 'original' :
@@ -2388,10 +2320,11 @@ function ProjectDetailInner({
     if (directMediaUrlMap[mapKey] || directMediaRequestRef.current[mapKey]) return undefined;
 
     let disposed = false;
-    directMediaRequestRef.current[mapKey] = true;
+    const requests = directMediaRequestRef.current;
+    requests[mapKey] = true;
     getDirectMediaUrl(currentViewerPhotoId, variant).
     then((url) => {
-      if (!disposed && url) {
+      if (!disposed && !isGalleryDenied() && url) {
         setDirectMediaUrlMap((previous) => ({ ...(previous || {}), [mapKey]: url }));
       }
     }).
@@ -2399,13 +2332,15 @@ function ProjectDetailInner({
 
 
       // 直连仅是加速层，代理链路始终是可靠回退。
-    }).finally(() => {delete directMediaRequestRef.current[mapKey];
+    }).finally(() => {delete requests[mapKey];
       });
     return () => {disposed = true;};
   }, [
+  canBrowse,
   currentViewerIsVideo,
   currentViewerPhotoId,
   directMediaUrlMap,
+  isGalleryDenied,
   photoMetas,
   viewerIndex,
   viewerShowOriginal,
@@ -2437,8 +2372,17 @@ function ProjectDetailInner({
     });
   }, []);
 
-  React.useEffect(() => {
+  const closeToneEditor = React.useCallback(() => {
+    toneMetadataRequest.current?.abort();
+    toneMetadataRequest.current = null;
+    setViewerToneLoading(false);
     setViewerToneVisible(false);
+    setToneSource(null);
+  }, []);
+
+  React.useEffect(() => {
+    closeToneEditor();
+    toneSourceCache.current = null;
     setViewerToneComparison('adjusted');
     setViewerToneHoldingOriginal(false);
     setViewerToneError('');
@@ -2449,7 +2393,15 @@ function ProjectDetailInner({
     setViewerToneBaseRevision(null);
     setViewerToneAspect(undefined);
     toneGestureRef.current = false;
-  }, [currentViewerPhotoId]);
+    return () => toneMetadataRequest.current?.abort();
+  }, [currentViewerPhotoId, viewerVisible, closeToneEditor]);
+
+  React.useLayoutEffect(() => {
+    if (!accessLost) return;
+    closeToneEditor();
+    toneSourceCache.current = null;
+    clearRenderedTonePhoto();
+  }, [accessLost, closeToneEditor]);
 
   const receiveToneAnalysis = React.useCallback((result) => {
     setViewerToneAnalysis(result);
@@ -2463,50 +2415,83 @@ function ProjectDetailInner({
   }, []);
 
   const patchPhotoAdjustmentState = React.useCallback((photoId, adjustments, data = {}) => {
-    if (!photoId) return;
+    if (!photoId || isGalleryDenied()) return;
     const normalized = normalizePhotoAdjustments(adjustments);
     const versioned = (url) => url ? `${url}${url.includes('?') ? '&' : '?'}edit=${encodeURIComponent(data.editRevision || '')}` : url;
     data = { ...data, url: versioned(data.url), thumbUrl: versioned(data.thumbUrl) };
+    rememberPhotoMetadata([{ ...data, id: photoId }]);
     setPhotoAdjustmentsMap((prev) => ({ ...(prev || {}), [photoId]: normalized }));
-    setPhotoMetas((prev) => Array.isArray(prev) ?
-    prev.map((meta) => String(getPhotoRecordId(meta) || '') === String(photoId) ? { ...(meta || {}), ...data, adjustments: normalized,
-      thumbSrc: data.thumbUrl || meta.thumbSrc, originalSrc: data.url || meta.originalSrc } : meta) :
-    prev);
+    reconcileGalleryRows([photoId], meta => ({ ...meta, ...data, adjustments: normalized,
+      thumbSrc: data.thumbUrl || meta.thumbSrc, originalSrc: data.url || meta.originalSrc }));
     setDirectMediaUrlMap((previous) => Object.fromEntries(Object.entries(previous).filter(([key]) => !key.startsWith(`${photoId}:`))));
     clearDirectMediaUrlCache();
-    if (data.thumbUrl) setImages((previous) => previous.map((url, index) => String(getPhotoRecordId(photoMetas?.[index])) === String(photoId) ? data.thumbUrl : url));
-  }, [photoMetas]);
+  }, [isGalleryDenied, reconcileGalleryRows, rememberPhotoMetadata]);
 
   const activeTonePhotoRef = React.useRef(currentViewerPhotoId);
   activeTonePhotoRef.current = currentViewerPhotoId;
-  const toneDirty = !(isDefaultPhotoAdjustments(viewerToneDraft) && isDefaultPhotoAdjustments(currentViewerAdjustment)) &&
+  const toneDirty = Boolean(viewerToneBaseRevision) &&
+  !(isDefaultPhotoAdjustments(viewerToneDraft) && isDefaultPhotoAdjustments(currentViewerAdjustment)) &&
   getToneAdjustmentKey(viewerToneDraft) !== getToneAdjustmentKey(currentViewerAdjustment);
 
   const openToneEditor = React.useCallback(async () => {
-    if (viewerToneSaving || viewerToneLoading || !canEditItem(photoMetas?.[viewerIndex])) return;
+    if (viewerToneSaving || isGalleryDenied() || !canEditItem(photoMetas?.[viewerIndex])) return;
     if (!currentViewerPhotoId) return Toast.warning('无法获取照片 ID');
-    if (!viewerToneVisible) {
-      setViewerToneLoading(true);
-      try {
-        const data = await getPhotoById(currentViewerPhotoId);
-        if (activeTonePhotoRef.current !== currentViewerPhotoId) return;
-        if (!data.editRevision) throw new Error('服务器尚未支持原画质编辑保存');
-        const saved = normalizePhotoAdjustments(data.adjustments);
-        patchPhotoAdjustmentState(currentViewerPhotoId, saved, data);
+    if (viewerToneVisible || viewerToneLoading) { closeToneEditor(); return; }
+    const photoId = currentViewerPhotoId;
+    const token = getToken();
+    const controller = new AbortController();
+    const { signal } = controller;
+    toneMetadataRequest.current = controller;
+    setViewerToneLoading(true);
+    const current = () => !signal.aborted && toneMetadataRequest.current === controller && viewerState.current?.visible &&
+      getToken() === token && !isGalleryDenied() && activeTonePhotoRef.current === photoId;
+    const readSource = () => {
+      const promise = requestWorkingToneSource(photoId, { signal });
+      // The source may reject before the metadata request finishes.
+      void promise.catch(() => {});
+      return promise;
+    };
+    const cached = toneSourceCache.current;
+    const reusable = cached?.photoId === photoId && cached.token === token ? cached : null;
+    try {
+      const metadata = getPhotoById(photoId, { signal });
+      const prefetched = reusable ? null : readSource();
+      const data = await metadata;
+      if (!current()) { controller.abort(); return; }
+      if (!data.editRevision) throw new Error('服务器尚未支持原画质编辑保存');
+      const saved = normalizePhotoAdjustments(data.adjustments);
+      patchPhotoAdjustmentState(photoId, saved, data);
+      const source = reusable?.revision === data.editRevision ? Promise.resolve(reusable.source) : prefetched || readSource();
+      void source.then(result => {
+        if (current() && result.blob.size <= TONE_SOURCE_CACHE_BYTES) {
+          toneSourceCache.current = { photoId, token, revision: data.editRevision, source: result };
+        }
+      }, () => { if (current()) toneSourceCache.current = null; });
+      setToneSource({ photoId, promise: source });
+      if (!toneDirty) {
         setViewerToneDraft(saved);
         setViewerToneBaseRevision(data.editRevision);
-      } catch (error) {Toast.error(error.message || '无法读取编辑信息');return;} finally
-      {setViewerToneLoading(false);}
-      setViewerToneComparison('adjusted');
-      setViewerToneMode('tone');
-      setViewerToneSourceSize(null);
-      setViewerToneHistory({ past: [], future: [] });
-      setViewerToneHoldingOriginal(false);
+        setViewerToneComparison('adjusted');
+        setViewerToneMode('tone');
+        setViewerToneSourceSize(null);
+        setViewerToneHistory({ past: [], future: [] });
+        setViewerToneHoldingOriginal(false);
+      }
       setViewerToneAnalyzing(true);
       setViewerToneError('');
+      setViewerToneVisible(true);
+    } catch (error) {
+      if (current()) {
+        if ([401, 403, 404].includes(error.status)) clearRenderedTonePhoto(photoId);
+        toneSourceCache.current = null;
+        Toast.error(error.message || '无法读取编辑信息');
+      }
+      controller.abort();
+    } finally {
+      if (toneMetadataRequest.current === controller) setViewerToneLoading(false);
     }
-    setViewerToneVisible((prev) => !prev);
-  }, [currentViewerPhotoId, canEditItem, photoMetas, viewerIndex, viewerToneVisible, viewerToneSaving, viewerToneLoading, patchPhotoAdjustmentState]);
+  }, [currentViewerPhotoId, canEditItem, photoMetas, viewerIndex, viewerToneVisible, viewerToneSaving,
+    viewerToneLoading, toneDirty, closeToneEditor, isGalleryDenied, patchPhotoAdjustmentState]);
 
   const recordToneHistory = React.useCallback(() => {
     if (toneGestureRef.current?.recorded) return;
@@ -2525,9 +2510,8 @@ function ProjectDetailInner({
     setViewerToneComparison((mode) => mode === 'original' ? 'adjusted' : mode);
     setViewerToneHoldingOriginal(false);
     if (getToneAdjustmentKey({ ...next, rotation: 0, crop: null }) !== getToneAdjustmentKey({ ...viewerToneDraft, rotation: 0, crop: null })) setViewerToneAnalyzing(true);
-    toneDraftsRef.current.set(String(currentViewerPhotoId), next);
     setViewerToneDraft(next);
-  }, [currentViewerPhotoId, recordToneHistory, viewerToneDraft]);
+  }, [recordToneHistory, viewerToneDraft]);
 
   const updateToneDraft = React.useCallback((key, value) => {
     if (key === 'rotation' && viewerToneSourceSize) {
@@ -2581,8 +2565,9 @@ function ProjectDetailInner({
       const saved = normalizePhotoAdjustments(data?.adjustments || adjustments);
       if (getToneAdjustmentKey(saved) !== getToneAdjustmentKey(adjustments)) throw new Error('服务器未完整保存调色参数，请检查版本');
       if (!isDefaultPhotoAdjustments(saved) && !saved.baked) throw new Error('服务器未生成编辑图片，请检查版本');
+      toneSourceCache.current = null;
+      clearRenderedTonePhoto(currentViewerPhotoId);
       patchPhotoAdjustmentState(currentViewerPhotoId, saved, data);
-      toneDraftsRef.current.set(String(currentViewerPhotoId), saved);
       if (activeTonePhotoRef.current === currentViewerPhotoId) {setViewerToneDraft(saved);setViewerToneBaseRevision(data.editRevision);}
       Toast.success('编辑图片已保存');
     } catch (err) {
@@ -2649,6 +2634,8 @@ function ProjectDetailInner({
     setFaceMergeVisible(false);
     resetFaceSplitState();
   }, [resetFaceSplitState]);
+
+  React.useLayoutEffect(() => { closeFacePersonModalRef.current = closeFacePersonModal; }, [closeFacePersonModal]);
 
   const loadFacePersonAvatar = React.useCallback((data, controller) => {
     if (!data.avatarFaceId || data.avatarDataUrl || !controller) return;
@@ -3068,7 +3055,7 @@ function ProjectDetailInner({
   }, [viewerFaceMap, getStoredFacesByPhotoId, faceRead]);
 
   React.useEffect(() => {
-    if (!viewerToneVisible || !currentViewerPhotoId || Array.isArray(viewerFaceMap[currentViewerPhotoId])) {
+    if (!viewerToneVisible || toneSource?.photoId !== currentViewerPhotoId || Array.isArray(viewerFaceMap[currentViewerPhotoId])) {
       setViewerToneFacesLoading(false);
       return;
     }
@@ -3082,7 +3069,7 @@ function ProjectDetailInner({
       if (!controller.signal.aborted) setViewerToneFacesLoading(false);
     });
     return () => { window.clearTimeout(timer); controller.abort(); };
-  }, [viewerToneVisible, currentViewerPhotoId, viewerFaceMap, ensureViewerFacesCached]);
+  }, [viewerToneVisible, toneSource, currentViewerPhotoId, viewerFaceMap, ensureViewerFacesCached]);
 
   const handleDetectViewerFaces = React.useCallback(async () => {
     const meta = photoMetas?.[viewerIndex] || null;
@@ -3151,7 +3138,8 @@ function ProjectDetailInner({
   const prevViewerIndex = neighborIndex(-1);
   const nextViewerIndex = neighborIndex(1);
   const viewerMediaSrc = viewerVisible ? getViewerTargetSrc(viewerIndex, viewerShowOriginal) : '';
-  const viewerAdjustments = viewerToneVisible ? viewerToneDraft : currentViewerAdjustment;
+  const viewerToneActive = viewerToneVisible && toneSource?.photoId === currentViewerPhotoId;
+  const viewerAdjustments = viewerToneActive ? viewerToneDraft : currentViewerAdjustment;
 
   const viewerNeighborSrc = index => {
     if (!viewerVisible || index === viewerIndex || isVideoMeta(photoMetas[index])) return '';
@@ -3180,16 +3168,20 @@ function ProjectDetailInner({
     setViewerIndex(nextIndex);
   }, [viewerVisible, sequenceLength, viewerIndex, prevViewerIndex, nextViewerIndex, photoMetas]);
 
-  const openViewerAt = React.useCallback((index) => {
-    if (index < 0) return;
+  const openViewerAt = React.useCallback((index, openerId = null) => {
+    if (!canBrowse || index < 0 || !photoMetas[index]) return false;
     const photoId = getPhotoRecordId(photoMetas[index]);
-    if (photoId && !openMediaRoute(photoId)) return;
+    if (photoId && !openMediaRoute(photoId)) return false;
+    // History Forward reopens the viewer through its URL while the gallery tile has focus.
+    const focusedCard = document.activeElement?.closest('.detail-photo-item[data-photo-id]');
+    setViewerOpenerId(openerId ?? (galleryRef.current?.contains(focusedCard) ? focusedCard.dataset.photoId : null));
     setViewerEnableOpenZoom(true);
     setViewerIndex(index);
     setViewerShowOriginal(false);
     setViewerVisible(true);
     setViewerSeq(null); // 找我和文章配图在调用后指定翻页范围
-  }, [photoMetas]);
+    return true;
+  }, [canBrowse, photoMetas]);
 
   // 拍照找我：命中照片 → 打开查看器,且翻页限定在命中集合内(按相似度顺序)
   const [findMeOpen, setFindMeOpen] = React.useState(false);
@@ -3203,13 +3195,16 @@ function ProjectDetailInner({
     }
     if (target.index == null) { Toast.info('这张照片没有可用的预览地址'); return; }
     setFindMeOpen(false);
-    openViewerAt(target.index);
-    setViewerSeq({ label: '找我结果', indexes: target.indexes });
+    if (openViewerAt(target.index)) setViewerSeq({ label: '找我结果', indexes: target.indexes });
   }, [photoMetas, openViewerAt, projectId]);
 
   const lastAutoOpenedPhotoKeyRef = React.useRef('');
+  const missingAutoOpenKey = React.useRef('');
   React.useEffect(() => {
+    // Navigation publishes the target URL before the parent replaces the album component.
+    if (routeProjectId !== String(projectId)) return;
     if (!routePhotoId && !initialOpenPhotoSrc) {
+      missingAutoOpenKey.current = '';
       if (lastAutoOpenedPhotoKeyRef.current) {
         lastAutoOpenedPhotoKeyRef.current = '';
         setViewerVisible(false);setViewerToneVisible(false);
@@ -3217,19 +3212,26 @@ function ProjectDetailInner({
       }
       return;
     }
-    if (loading) return;
-    if (!Array.isArray(photoMetas) || !photoMetas.length) return;
+    if (!canBrowse) return;
     const key = `${String(projectId || '')}:${routePhotoId || initialOpenPhotoSrc}`;
     if (lastAutoOpenedPhotoKeyRef.current === key) return;
     const idx = findProjectPreviewIndex(photoMetas, { photoId: routePhotoId, src: initialOpenPhotoSrc }, resolveAssetUrl);
-    if (idx < 0) return;
+    if (idx < 0) {
+      if (gallerySettled && !searching && missingAutoOpenKey.current !== key) {
+        missingAutoOpenKey.current = key;
+        Toast.warning('这张照片不在当前可见相册中');
+        if (routePhotoId) closeMediaRoute();
+      }
+      return;
+    }
+    if ((!viewerVisible || viewerIndex !== idx) && !openViewerAt(idx)) return;
     const targetPhotoId = getPhotoRecordId(photoMetas[idx]);
+    missingAutoOpenKey.current = '';
     lastAutoOpenedPhotoKeyRef.current = key;
-    if (!viewerVisible || viewerIndex !== idx) openViewerAt(idx);
     if (typeof onInitialOpenPhotoHandled === 'function') {
       onInitialOpenPhotoHandled(targetPhotoId);
     }
-  }, [routePhotoId, initialOpenPhotoSrc, loading, photoMetas, projectId, openViewerAt, onInitialOpenPhotoHandled, viewerVisible, viewerIndex]);
+  }, [routeProjectId, routePhotoId, initialOpenPhotoSrc, canBrowse, gallerySettled, searching, photoMetas, projectId, openViewerAt, onInitialOpenPhotoHandled, viewerVisible, viewerIndex]);
 
   const closeViewer = React.useCallback(() => {
     if (new URLSearchParams(window.location.search).has('photoId')) {
@@ -3241,6 +3243,21 @@ function ProjectDetailInner({
     setViewerShowOriginal(false);
   }, []);
   const { dialogRef, closeButtonRef } = useMediaViewerDialog(viewerVisible, closeViewer, navigateViewer);
+  const viewerOpenerIndex = React.useMemo(() => viewerOpenerId ? galleryIndexes.find(index =>
+    String(getPhotoRecordId(photoMetas[index]) || '') === viewerOpenerId) : undefined,
+  [viewerOpenerId, galleryIndexes, photoMetas]);
+  const wasViewerOpen = React.useRef(false);
+  React.useLayoutEffect(() => {
+    const closed = wasViewerOpen.current && !viewerVisible;
+    wasViewerOpen.current = viewerVisible;
+    if (closed && viewerOpenerId && routeProjectId === String(projectId) && canBrowse) {
+      // Keep the opener mounted through dialog cleanup, even if its row left the window.
+      const card = galleryRef.current?.querySelector(`[data-photo-id="${CSS.escape(viewerOpenerId)}"]`);
+      const opener = card?.querySelector('.detail-photo-open, .detail-video-thumb');
+      if (opener && document.activeElement === document.body) opener.focus({ preventScroll: true });
+      if (opener && document.activeElement === opener) opener.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+    }
+  }, [viewerVisible, viewerOpenerId, routeProjectId, projectId, canBrowse]);
 
   const handleViewerPointerDown = React.useCallback((e) => {
     if (viewerToneVisible) return;
@@ -3269,12 +3286,13 @@ function ProjectDetailInner({
   }, []);
 
   React.useEffect(() => {
-    if (!initialOpenUpload || uploadLinkHandled.current || loading) return;
+    if (!initialOpenUpload) { uploadLinkHandled.current = false; return; }
+    if (uploadLinkHandled.current || !gallerySettled) return;
     uploadLinkHandled.current = true;
     if (!error && project && canUploadPhotos) setUploadMode(true);else
     if (!error) Toast.warning('当前账号没有该相册的上传权限');
     onInitialUploadHandled?.();
-  }, [initialOpenUpload, loading, error, project, canUploadPhotos, onInitialUploadHandled]);
+  }, [initialOpenUpload, gallerySettled, error, project, canUploadPhotos, onInitialUploadHandled]);
 
   React.useEffect(() => {
     if (!canUploadPhotos) return;
@@ -3283,18 +3301,19 @@ function ProjectDetailInner({
 
   // ========== Photo Editing Handlers ==========
   const applyPhotoMetadata = React.useCallback((photoId, data) => {
+    if (isGalleryDenied()) return;
     const tags = readPhotoTags(data.tags);
     const description = data.description ?? '';
     rememberPhotoMetadata([{ ...data, id: photoId }]);
-    setPhotoMetas(previous => previous.map(item => getPhotoRecordId(item) === photoId
-      ? { ...item, tags, description, descriptionSource: data.descriptionSource, tagsSource: data.tagsSource } : item));
+    reconcileGalleryRows([photoId], item => ({ ...item, tags, description,
+      descriptionSource: data.descriptionSource, tagsSource: data.tagsSource }));
     editedSearch.current = albumSearchOptions;
-  }, [rememberPhotoMetadata, albumSearchOptions]);
+  }, [rememberPhotoMetadata, albumSearchOptions, isGalleryDenied, reconcileGalleryRows]);
   const photoEditor = usePhotoMetadataEditor({ visible: viewerVisible, photoId: currentViewerPhotoId,
-    photo: currentViewerMeta, canEdit: canEditItem(currentViewerMeta), onMetadata: applyPhotoMetadata });
+    photo: currentViewerMeta, canEdit: albumReady && canEditItem(currentViewerMeta), onMetadata: applyPhotoMetadata });
   const { dirty: viewerEditDirty, saving: viewerEditSaving, recommended: viewerRecommended } = photoEditor;
   React.useEffect(() => {
-    if (!viewerVisible || !(viewerEditDirty || viewerToneVisible && toneDirty || viewerToneSaving || viewerEditSaving)) return undefined;
+    if (!viewerVisible || !(viewerEditDirty || toneDirty || viewerToneSaving || viewerEditSaving)) return undefined;
     const unblock = getNavigation().block((next) => {
       const current = new URL(window.location.origin + route.url),target = new URL(next, window.location.origin);
       if (current.pathname === target.pathname && ['projectId', 'photoId'].every((key) => current.searchParams.get(key) === target.searchParams.get(key))) return true;
@@ -3304,30 +3323,36 @@ function ProjectDetailInner({
     const beforeUnload = (event) => {event.preventDefault();event.returnValue = '';};
     window.addEventListener('beforeunload', beforeUnload);
     return () => {unblock();window.removeEventListener('beforeunload', beforeUnload);};
-  }, [viewerVisible, viewerEditDirty, viewerToneVisible, toneDirty, viewerToneSaving, viewerEditSaving, route.url]);
+  }, [viewerVisible, viewerEditDirty, toneDirty, viewerToneSaving, viewerEditSaving, route.url]);
 
 
   // Revalidate membership on reopen; the server reuses grouping by data revision.
   const loadSimGroups = React.useCallback(async () => {
-    if (!projectId) return { groups: [], photos: {} };
+    if (!projectId || isGalleryDenied()) return { groups: [], photos: {} };
     if (simRequestRef.current) return simRequestRef.current.promise;
     const controller = new AbortController();
+    const token = getToken(), binding = tabWorkspaceHeaders(token);
+    const headers = readOnly ? undefined : workspaceHeaders(galleryUnitId);
+    const checkScope = () => {
+      assertCurrentSession(token);
+      if (isGalleryDenied() || binding !== tabWorkspaceHeaders(token) ||
+          (!readOnly && binding && binding['x-mamage-unit-id'] !== headers['x-mamage-unit-id'])) {
+        throw new DOMException('相册所属工作空间已切换', 'AbortError');
+      }
+    };
     const active = { controller, promise: null };
     simRequestRef.current = active;
     const timeout = setTimeout(() => {active.timedOut = true;controller.abort();}, 90000);
-    setSimLoading(simGroups === null);
-    setSimError(null);
+    setSimLoading(true);
+    setSimError(null);setSimGroups(null);setSimPhotos({});
     active.promise = (async () => {
       try {
-        const url = `/api/similarity/groups/simple?projectId=${projectId}${readOnly ? '&demo=1' : ''}`;
-        const data = await request(url, { signal: controller.signal });
-        if (!Array.isArray(data?.groups) || data.groups.some((group) => !Array.isArray(group))) throw Error('分组数据不完整，请重试');
-        const groups = data.groups;
-        const map = await hydrateSimilarityPhotos(groups, photoMetas,
-        (id) => request(`/api/photos/${id}`, { signal: controller.signal }), { readOnly, signal: controller.signal });
+        const result = await readSimilarityPhotos(projectId, importCursorRows, request,
+          { readOnly, headers, signal: controller.signal, checkScope });
         if (controller.signal.aborted) return { groups: [], photos: {} };
-        setSimGroups(groups);setSimPhotos(map);
-        return { groups, photos: map };
+        checkScope();
+        setSimGroups(result.groups);setSimPhotos(result.photos);
+        return result;
       } catch (e) {
         if (!controller.signal.aborted || active.timedOut && simRequestRef.current === active) {
           setSimError(e.message || '加载失败，请重试');
@@ -3340,7 +3365,7 @@ function ProjectDetailInner({
       }
     })();
     return active.promise;
-  }, [projectId, simGroups, readOnly, photoMetas]);
+  }, [projectId, readOnly, galleryUnitId, importCursorRows, isGalleryDenied]);
 
   const openSimilarityModal = React.useCallback(() => {
     if (!projectId) return;
@@ -3384,8 +3409,7 @@ function ProjectDetailInner({
       if (!notFound.length) Toast.success('删除成功');
       setSimGroups((prev) => (prev || []).map((g) => g.filter((id) => !removed.includes(String(id)))).filter((g) => g.length > 1));
       setSimPhotos((prev) => {const next = Object.assign({}, prev || {});removed.forEach((id) => delete next[id]);return next;});
-      setImages((prev) => (prev || []).filter((src, idx) => {const m = photoMetas && photoMetas[idx];return !(m && removed.includes(String(m.id)));}));
-      setPhotoMetas((prev) => (prev || []).filter((m) => !removed.includes(String(m.id))));
+      reconcileGalleryRows(removed, () => null);
       setSimSelectedMap((prev) => {
         const next = Object.assign({}, prev || {});
         removed.forEach((id) => delete next[id]);
@@ -3399,7 +3423,7 @@ function ProjectDetailInner({
     } finally {
       setSimDeleting(false);
     }
-  }, [photoMetas, setPhotoMetas, canDeleteItem, simPhotos]);
+  }, [reconcileGalleryRows, canDeleteItem, simPhotos]);
 
   const confirmSimDelete = React.useCallback(() => {
     if (DISABLE_DELETE_FEATURE) {
@@ -3462,12 +3486,12 @@ function ProjectDetailInner({
       const thumbSrc = resolveAssetUrl(getPhotoThumbCandidate(p)) || resolveAssetUrl(p.thumbUrl || p.url);
       const originalSrc = resolveAssetUrl(getPhotoOriginalCandidate(p)) || resolveAssetUrl(p.url);
       if (!thumbSrc) return;
-      setImages((prev) => [...(prev || []), thumbSrc]);
-      setPhotoMetas((prev) => [...(prev || []), { ...p, thumbSrc, originalSrc }]);
+      editGalleryRows(current => current.some(meta => getPhotoRecordId(meta) === getPhotoRecordId(p))
+        ? current : [...current, { ...p, thumbSrc, originalSrc }]);
     } catch (e) {
       console.warn('append rescued photo failed', e);
     }
-  }, []);
+  }, [editGalleryRows]);
 
   const openViewerRescue = React.useCallback(async (meta) => {
     const photoId = meta && (meta.id || meta.photoId || meta.photo_id);
@@ -3541,7 +3565,7 @@ function ProjectDetailInner({
 
   const buildTransferItem = React.useCallback(index => {
     const meta = photoMetas[index];
-    if (!meta || meta.uploadPlaceholder) return null;
+    if (!isAlbumReady() || !meta || meta.uploadPlaceholder) return null;
     const id = getPhotoRecordId(meta);
     const url = meta.originalSrc || meta.url || meta.thumbSrc || images[index];
     if (!url) return null;
@@ -3556,7 +3580,7 @@ function ProjectDetailInner({
       photographerName: meta.photographerName || meta.photographer_name || '',
       faceNames: extractFaceNames(meta, viewerFaceMap[id]),
     };
-  }, [photoMetas, images, getPhotoSemanticState, projectId, resolvedProject, title, viewerFaceMap]);
+  }, [isAlbumReady, photoMetas, images, getPhotoSemanticState, projectId, resolvedProject, title, viewerFaceMap]);
 
   const selectedTransferItems = React.useCallback(() => selectedIndexes.map(buildTransferItem).filter(Boolean),
     [selectedIndexes, buildTransferItem]);
@@ -3564,16 +3588,17 @@ function ProjectDetailInner({
     [reviewSelection.selectedIndexes, buildTransferItem]);
   React.useEffect(() => {
     if (!stationSelectionRef) return;
-    stationSelectionRef.current = recommendationReview
+    stationSelectionRef.current = !albumReady ? null : recommendationReview
       ? canSelectRecommendations ? reviewTransferItems : null
       : selectedTransferItems;
     return () => { stationSelectionRef.current = null; };
-  }, [stationSelectionRef, selectedTransferItems, recommendationReview, canSelectRecommendations, reviewTransferItems]);
+  }, [stationSelectionRef, albumReady, selectedTransferItems, recommendationReview, canSelectRecommendations, reviewTransferItems]);
 
   const getDragSelectionIndexes = React.useCallback(index =>
     selectedMap[index] ? selectedIndexes : [index], [selectedMap, selectedIndexes]);
 
   const handlePhotoDragStart = React.useCallback((e, index) => {
+    if (!isAlbumReady()) { e.preventDefault(); return; }
     setPhotoDragActive(true);
     try {
       const dragIndexes = getDragSelectionIndexes(index);
@@ -3602,7 +3627,7 @@ function ProjectDetailInner({
         // ignore
       }} catch (err) {console.warn('photo dragstart failed', err);
     }
-  }, [buildTransferItem, getDragSelectionIndexes]);
+  }, [buildTransferItem, getDragSelectionIndexes, isAlbumReady]);
 
   const handlePhotoDragEnd = React.useCallback(() => {
     setPhotoDragActive(false);
@@ -3652,7 +3677,11 @@ function ProjectDetailInner({
         if (selectingGallery) return toggleSelect(overallIndex);
         if (videoUploadState === 'processing') return Toast.info('视频已上传，正在转码，完成后可观看');
         if (videoUploadState === 'failed') return Toast.warning('视频处理失败，请重新上传');
-        openViewerAt(overallIndex);
+        if (focusPhotoId) {
+          consumePhotoFocusIntent(projectId, focusPhotoId);
+          setFocusPhotoId(null);
+        }
+        openViewerAt(overallIndex, String(getPhotoRecordId(meta) || ''));
       },
     };
     const selectionMark = selectingGallery && <span className="detail-photo-select" aria-hidden="true">
@@ -3672,7 +3701,7 @@ function ProjectDetailInner({
           {isVideo ?
             <button {...tileProps}
               className={`detail-video-thumb${videoUnavailable ? ' is-unavailable' : ''}${videoUploadState === 'failed' ? ' is-failed' : ''}`}
-              draggable={!videoUnavailable}
+              draggable={albumReady && !videoUnavailable}
               onDragStart={(e) => handlePhotoDragStart(e, overallIndex)}
               onDragEnd={handlePhotoDragEnd}
               style={{ cursor: selectingGallery ? 'pointer' : videoUnavailable ? 'not-allowed' : 'zoom-in', aspectRatio: galleryMode === 'masonry' ? `${ratio}` : undefined }}
@@ -3683,6 +3712,7 @@ function ProjectDetailInner({
                 draggable={false}
                 className={`detail-photo-img detail-video-thumb-media${isReady ? ' is-ready' : ''}`}
                 alt={`${title}-${overallIndex}`}
+                data-gallery-thumbnail=""
                 loading="lazy"
                 decoding="async"
                 onLoad={event => handleGalleryImageLoad(overallIndex, src, event)} /> :
@@ -3703,17 +3733,19 @@ function ProjectDetailInner({
               {selectionMark}
             </button> :
 
-            <button {...tileProps} className="detail-photo-open" draggable={!recommendationReview && !meta.uploadPlaceholder}
+            <button {...tileProps} className="detail-photo-open" draggable={albumReady && !recommendationReview && !meta.uploadPlaceholder}
               onDragStart={(e) => handlePhotoDragStart(e, overallIndex)} onDragEnd={handlePhotoDragEnd}>
             <ViewerToneImage
               src={src}
               photoId={getPhotoRecordId(meta)}
               adjustments={adjustments}
               exact={useExactThumbnailTone}
+              revision={meta.editRevision}
               maxSize={720}
               pixelVariant="thumb"
               hiddenImageInteractive
               alt=""
+              data-gallery-thumbnail=""
               loading="lazy"
               decoding="async"
               className={`detail-photo-img${isReady ? ' is-ready' : ''}`}
@@ -3755,12 +3787,12 @@ function ProjectDetailInner({
       </div>
     </div>);
 
-  }, [galleryCaptionId, title, handlePhotoDragStart, handlePhotoDragEnd, handleGalleryImageLoad, selectingGallery, photoMetas, images, photoInfo, showGalleryAiLabels, selectedMap, toggleSelect, photographerCredit, openViewerAt, loadedRatios, ratioFor, galleryMode, searchKeywordTrimmed, highlightedPhotoId, getPhotoSemanticState, getAdjustmentForPhoto, uploadTimelineSections, useTimelineGallery, recommendationReview, canSelectRecommendations, reviewSelectedMap, toggleReviewSelection]);
+  }, [albumReady, galleryCaptionId, title, handlePhotoDragStart, handlePhotoDragEnd, handleGalleryImageLoad, selectingGallery, photoMetas, images, photoInfo, showGalleryAiLabels, selectedMap, toggleSelect, photographerCredit, openViewerAt, projectId, focusPhotoId, loadedRatios, ratioFor, galleryMode, searchKeywordTrimmed, highlightedPhotoId, getPhotoSemanticState, getAdjustmentForPhoto, uploadTimelineSections, useTimelineGallery, recommendationReview, canSelectRecommendations, reviewSelectedMap, toggleReviewSelection]);
 
   const canManageAlbumActions = canUpdateProject && canAll('projects.update');
-  const albumUnitId = resolvedProject?.unitId ?? resolvedProject?.unit_id ?? initialProject?.unitId ?? initialProject?.unit_id;
+  const albumUnitId = resolvedProject?.unitId ?? resolvedProject?.unit_id;
   const inCurrentUnit = albumUnitId == null || Number(albumUnitId) === Number(shareUnitId);
-  const activityProjectId = !readOnly && !loading && !error && resolvedProject && inCurrentUnit &&
+  const activityProjectId = albumReady && !readOnly && resolvedProject && inCurrentUnit &&
     Array.isArray(currentUser?.permissions) && currentUser.permissions.includes('ai.generate')
     ? parseRecordId(projectId) : null;
   const canReadPersonActivities = activityProjectId && currentUser.permissions.includes('photos.view')
@@ -3770,7 +3802,7 @@ function ProjectDetailInner({
     action();
   };
   const albumActions = [
-    onShareAlbum && shareUnitId && Number(resolvedProject?.unitId) === Number(shareUnitId) && {
+    albumReady && onShareAlbum && shareUnitId && Number(resolvedProject?.unitId) === Number(shareUnitId) && {
       key: 'share', label: '分享相册', ariaLabel: '分享当前相册', icon: <IconShare />, note: '部门或公开链接',
       onClick: closeAndRunAlbumAction(() => onShareAlbum({ id: Number(projectId), title, unitId: Number(shareUnitId) })),
     },
@@ -3781,11 +3813,11 @@ function ProjectDetailInner({
     { key: 'layout', label: galleryMode === 'grid' ? '瀑布流' : '网格', ariaLabel: '切换照片布局',
       icon: galleryMode === 'grid' ? <IconMasonryView /> : <IconGridView />, note: '切换排列',
       onClick: closeAndRunAlbumAction(() => handleGalleryModeChange(galleryMode === 'grid' ? 'masonry' : 'grid')) },
-    { key: 'recommendations', label: 'AI 推荐照片', ariaLabel: '查看 AI 推荐照片', icon: <IconSparkleAI />,
+    albumReady && { key: 'recommendations', label: 'AI 推荐照片', ariaLabel: '查看 AI 推荐照片', icon: <IconSparkleAI />,
       note: reviewLoading ? '正在加载' : `当前范围 ${recommendationIndexes.length} 张`, onClick: startRecommendationReview },
-    { key: 'similar', label: '相似照片', ariaLabel: '查看相似照片', icon: <IconSimilarStack />, note: '成组查看',
+    albumReady && { key: 'similar', label: '相似照片', ariaLabel: '查看相似照片', icon: <IconSimilarStack />, note: '成组查看',
       onClick: closeAndRunAlbumAction(openSimilarityModal) },
-    { key: 'find-me', label: '拍照找我', icon: <IconFaceScan />, note: '自拍一张，找出有你的照片',
+    albumReady && { key: 'find-me', label: '拍照找我', icon: <IconFaceScan />, note: '自拍一张，找出有你的照片',
       onClick: closeAndRunAlbumAction(() => setFindMeOpen(true)) },
     { key: 'search', label: '搜索', ariaLabel: '搜索照片', icon: <IconSearch />, pressed: detailSearchVisible,
       note: searchKeywordTrimmed ? `${images.length} 张结果` : '照片/标签/人',
@@ -3864,14 +3896,14 @@ function ProjectDetailInner({
               phase={albumSearch.phase} found={images.length}
               unconfirmed={albumSearch.unconfirmed} onUnconfirmed={() => albumSearch.setUnconfirmed(true)}
               onRefresh={albumSearch.refresh} onRelated={() => albumSearch.setRelated(true)} onStrict={() => albumSearch.setRelated(false)} />
-            <SearchFailure error={searchError} onRetry={albumSearchOptions ? albumSearch.retry : retryGalleryRestore} />
+            <SearchFailure error={searchError} onRetry={albumSearch.retry} />
           </div>
         </section> :
       null}
 
       <AlbumActionBar variant={canUploadPhotos ? 'adaptive-album' : 'reader-album'}
-      selecting={selectingGallery || canSelectRecommendations} selectedCount={selectedCount} onSelect={toggleDeleteMode}
-      inactive={uploadMode || editVisible || recommendationReview && !canSelectRecommendations}
+      selecting={selectingGallery || canSelectRecommendations} selectedCount={selectedCount} onSelect={albumReady ? toggleDeleteMode : undefined}
+      inactive={!albumReady || uploadMode || editVisible || recommendationReview && !canSelectRecommendations}
       selectionContent={canSelectRecommendations ?
         <AlbumSelectionBar count={reviewSelection.selectedIndexes.length}
           allSelected={recommendationIndexes.length > 0 && reviewSelection.selectedIndexes.length === recommendationIndexes.length}
@@ -3945,10 +3977,10 @@ function ProjectDetailInner({
         </div> :
       null}
 
-      {!readOnly ?
+      {albumReady && !readOnly ?
       <ExternalImportStatus
         projectId={projectId}
-        loading={loading}
+        loading={Boolean(albumSearchOptions)}
         initialPhotoCursor={importedPhotoCursor}
         refreshKey={externalImportRefreshKey}
         onPhotos={appendImportedPhotos}
@@ -3969,8 +4001,7 @@ function ProjectDetailInner({
           onReview={() => setActivityAssetsFrom('articles')}
           onWrite={onWriteReport}
           projectId={activityProjectId} photos={photoMetas} onPreview={(index, indexes) => {
-            openViewerAt(index);
-            setViewerSeq({ label: '文章配图', indexes });
+            if (openViewerAt(index)) setViewerSeq({ label: '文章配图', indexes });
           }} />}
 
       <div
@@ -3985,25 +4016,28 @@ function ProjectDetailInner({
           </div>
         }
 
-        {!loading && error &&
-        <div role={reviewingTransfer ? 'alert' : undefined}
-          style={{ width: '100%', display: 'flex', justifyContent: 'center', padding: '60px 0' }}>
-            <Text type="danger">{error}</Text>
-          </div>
-        }
+        {galleryError && <div role="alert">
+          {galleryChangesSaved && <p>修改已保存，相册信息暂未刷新</p>}
+          <Text type="danger">{galleryError}</Text>
+          {!accessLost && <Button ref={galleryRetryRef} aria-disabled={galleryPhase !== 'failed'}
+            onClick={retryGallery}>重试加载相册</Button>}
+        </div>}
+        {canBrowse && galleryPhase === 'partial' && <p role="status">正在加载整册，可先浏览已显示的照片</p>}
+        {canBrowse && !albumReady && !detailSearchVisible && <Button size="small"
+          onClick={onFocusHeaderSearch || (() => setSearchOpen(true))}>搜索照片</Button>}
 
         {!loading && !error && images.length === 0 && searching ? <SearchSkeleton square /> : null}
-        {!recommendationReview && !loading && !error && !searching && !searchError && !images.length &&
+        {!recommendationReview && (albumReady || (canBrowse && albumSearchOptions)) && !searching && !searchError && !images.length &&
           (searchKeywordTrimmed ? <SearchEmpty search={searchMeta} unconfirmed={albumSearch.unconfirmed} /> : <Empty description="该项目暂无图片" />)}
 
-        {!recommendationReview && !loading && !error && images.length > 0 && mediaFilteredIndexes.length === 0 &&
+        {!recommendationReview && albumReady && images.length > 0 && mediaFilteredIndexes.length === 0 &&
         <div style={{ width: '100%', display: 'flex', justifyContent: 'center', padding: '60px 0' }}>
             <Empty description={onlyOwnUploads ? mediaFilter === 'all' ? '你还没有在这个相册上传照片或视频' : `没有你上传的${mediaFilterLabel}` :
           mediaFilter === 'video' ? '当前相册暂无视频' : '当前相册暂无照片'} />
           </div>
         }
 
-        {!loading && !error && (
+        {canBrowse && (
         useTimelineGallery ?
         <div className="detail-timeline-layout">
               <AlbumTimelineRail groups={timelineGalleryGroups} mobile={isMobile}
@@ -4012,9 +4046,11 @@ function ProjectDetailInner({
               <div className="detail-timeline-gallery">
                 {timelineGalleryGroups.map((group) => {
               const sectionRailKey = group.key || group.id || group.name;
-              const sectionSelectionIndexes = deleteMode ? getTimelineSectionSelectionIndexes(group.id) : [];
-              const selectedSectionPhotoCount = sectionSelectionIndexes.filter((index) => !!selectedMap[String(index)]).length;
-              const sectionAllSelected = sectionSelectionIndexes.length > 0 && selectedSectionPhotoCount === sectionSelectionIndexes.length;
+              const hasSectionBucket = group.id || group.key === '__uncategorized__';
+              const sectionIndexes = hasSectionBucket ? timelineIndex.indexesBySection.get(group.id) : undefined;
+              const sectionPhotoCount = sectionIndexes?.length ?? 0;
+              const selectedSectionPhotoCount = hasSectionBucket ? selectedTimelineCounts.get(group.id) ?? 0 : 0;
+              const sectionAllSelected = sectionPhotoCount > 0 && selectedSectionPhotoCount === sectionPhotoCount;
               const sectionPartiallySelected = selectedSectionPhotoCount > 0 && !sectionAllSelected;
               return (
                 <section
@@ -4037,7 +4073,7 @@ function ProjectDetailInner({
                     <div className="detail-timeline-head">
                       <div className="detail-timeline-title">
                         <span>{group.name}</span>
-                        {deleteMode && sectionSelectionIndexes.length ?
+                        {selectingGallery && sectionPhotoCount ?
                       <label
                         className="detail-timeline-section-selectall"
                         title={sectionAllSelected ? `取消全选${group.name}` : `全选${group.name}`}
@@ -4046,9 +4082,10 @@ function ProjectDetailInner({
                             <input
                           type="checkbox"
                           className="mamage-photo-check-input"
+                          style={{ width: 18, height: 18, clipPath: 'none', zIndex: 1, cursor: 'pointer' }}
                           checked={sectionAllSelected}
                           ref={(node) => {if (node) node.indeterminate = sectionPartiallySelected;}}
-                          onChange={() => toggleSelectTimelineSection(group.id)}
+                          onChange={() => { if (isAlbumReady()) toggleSelection(sectionIndexes); }}
                           aria-label={`${sectionAllSelected ? '取消全选' : '全选'}${group.name}`} />
                         
                             <span className="mamage-photo-checkmark" aria-hidden="true" />
@@ -4057,15 +4094,16 @@ function ProjectDetailInner({
                       null}
                         {group.sectionTime ? <em>{group.sectionTime}</em> : null}
                       </div>
-                      <span className="detail-timeline-count">{deleteMode ? sectionSelectionIndexes.length : group.items.length} 张</span>
+                      <span className="detail-timeline-count">{selectingGallery ? sectionPhotoCount : group.items.length} 张</span>
                     </div>
-                    {group.items.length ? renderTimelineGroupItems(group) :
+                    {group.items.length ? renderGalleryWindow(group.items, true) :
                   <div
                     className={`detail-timeline-empty${isMobile ? ' is-mobile-upload' : photoDragActive || fileDragActive ? ' is-drop-ready' : ''}`}
                     onDragOver={(e) => {if (photoDragActive || fileDragActive) {e.preventDefault();e.dataTransfer.dropEffect = fileDragActive ? 'copy' : 'move';}}}
                     onDrop={(e) => handleRailDrop(e, group)}>
                     
-                        {isMobile ? '该环节暂无照片' : fileDragActive ? '松手上传到该环节' : photoDragActive ? '松手移入该环节' : '该环节暂无照片 · 可拖拽照片移入'}
+                        {sectionPhotoCount && !fileDragActive && !photoDragActive ? '继续加载可查看本环节照片' :
+                          isMobile ? '该环节暂无照片' : fileDragActive ? '松手上传到该环节' : photoDragActive ? '松手移入该环节' : '该环节暂无照片 · 可拖拽照片移入'}
                       </div>
                   }
                   </section>);
@@ -4073,9 +4111,7 @@ function ProjectDetailInner({
             })}
               </div>
             </div> :
-        galleryMode === 'masonry' && !searchKeywordTrimmed ?
-        <AlbumMasonry items={visiblePhotoItems} columns={masonryColumns} ratioFor={ratioFor} renderItem={renderPhotoItem} /> :
-        visiblePhotoItems.map(({ src, idx }) => renderPhotoItem(src, idx)))
+        visiblePhotoItems.length > 0 && renderGalleryWindow(visiblePhotoItems))
 
         }
         {!loading && !error && hasMoreGalleryPhotos ?
@@ -4092,14 +4128,14 @@ function ProjectDetailInner({
         {albumTransfer && <AlbumPhotoTransferDialog {...albumTransfer}
           onClose={() => setAlbumTransfer(null)} onComplete={handleAlbumTransferComplete} />}
 
-        {activityAssetsFrom && activityProjectId && <ActivityAssetsPanel
+        {activityAssetsFrom && activityProjectId && (ActivityAssetsPanel ? <ActivityAssetsPanel
           key={`${activityProjectId}:${shareUnitId}:${currentUser.id}`}
           projectId={activityProjectId} albumTitle={title} albumDate={eventDateKey(resolvedProject?.eventDate)}
-          onClose={() => {
-            setActivityAssetsFrom(null);
-            focusAfterReview(() => activityAssetsFrom === 'articles' ? articlesToggleRef.current : albumFunctionsRef.current,
-              { preventScroll: true });
-          }} />}
+          onClose={closeActivityAssets} /> : <AlbumFormModal visible title="活动资料" width={600}
+          onCancel={closeActivityAssets} footer={null}>
+          {activityLoadFailed ? <div role="alert">活动资料加载失败。 <Button onClick={retryActivity}>重试加载活动资料</Button></div>
+            : <p role="status">正在加载活动资料…</p>}
+        </AlbumFormModal>)}
 
         {!isMobile && fileDragActive && canUploadPhotos ?
         <div className="detail-file-drop-overlay" aria-hidden="true">
@@ -4113,7 +4149,7 @@ function ProjectDetailInner({
         <AlbumFormModal
           title="编辑相册"
           className="detail-edit-modal"
-          visible={editVisible}
+          visible={canBrowse && editVisible}
           onOk={saveEdit}
           onCancel={() => {if (!editSaving) setEditVisible(false);}}
           okText="保存"
@@ -4146,13 +4182,16 @@ function ProjectDetailInner({
 
         {timelineEditVisible && canUpdateProject && <AlbumTimelineEditor projectId={projectId}
           sections={uploadTimelineSections} onChange={updateTimelineRows} onRefresh={refreshAfterAlbumEdit}
-          onClose={() => setTimelineEditVisible(false)} />}
+          onClose={() => {
+            setTimelineEditVisible(false);
+            focusAlbumControlAfterRender(() => albumFunctionsRef.current, { preventScroll: true });
+          }} />}
 
         {/* 选中照片移入环节弹窗 */}
         <Modal
           title={`移入环节（已选 ${selectedCount} 张）`}
           className="detail-edit-modal"
-          visible={moveSectionVisible}
+          visible={canBrowse && moveSectionVisible}
           onCancel={() => setMoveSectionVisible(false)}
           footer={null}
           width={isMobile ? 'calc(100vw - 16px)' : 420}>
@@ -4184,7 +4223,7 @@ function ProjectDetailInner({
         <Modal
           title="相似照片分组"
           className="detail-sim-modal"
-          visible={simModalVisible}
+          visible={canBrowse && simModalVisible}
           onCancel={closeSimilarityModal}
           footer={null}
           size="large"
@@ -4220,7 +4259,9 @@ function ProjectDetailInner({
             <div className="similarity-list">
                 {simGroups.map((g, gi) => {
                 const deletableGroup = g.filter((id) => canDeleteItem(simPhotos[id]));
-                const { topIds, lowerIds } = rankSimilarPhotos(g, simPhotos);
+                // The batch preview doesn't carry scores or quality labels.
+                const rankedMembers = g.some(id => simPhotos[id]?.previewOnly) ? [] : g;
+                const { topIds, lowerIds } = rankSimilarPhotos(rankedMembers, simPhotos);
                 return (
                   <div key={gi} className="similarity-group">
                     <div className="similarity-group-head">
@@ -4257,7 +4298,7 @@ function ProjectDetailInner({
                         onToggle={toggleSimSelect} onDelete={confirmSimDeleteOne}
                         onOpen={event => {
                           if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
-                          const index = photoMetasRef.current.findIndex(photo => getPhotoRecordId(photo) === String(id));
+                          const index = photoMetas.findIndex(photo => getPhotoRecordId(photo) === String(id));
                           if (index < 0) return;
                           event.preventDefault();
                           closeSimilarityModal();
@@ -4277,7 +4318,7 @@ function ProjectDetailInner({
         </Modal>
 
         <ExternalImportModal
-          visible={externalImportVisible}
+          visible={albumReady && externalImportVisible}
           onClose={() => setExternalImportVisible(false)}
           projectId={projectId}
           onStarted={() => setExternalImportRefreshKey((value) => value + 1)} />
@@ -4287,7 +4328,7 @@ function ProjectDetailInner({
           title="上传照片与视频"
           presentation="dock"
           originRef={uploadDockRef}
-          visible={uploadMode}
+          visible={canBrowse && uploadMode}
           onOk={confirmUpload}
           onCancel={uploading ? () => Toast.warning('正在上传，请等待完成') : cancelUpload}
           okButtonProps={{
@@ -4311,7 +4352,7 @@ function ProjectDetailInner({
         <Modal
           title="人物信息"
           className="person-sheet-modal"
-          visible={facePersonVisible}
+          visible={canBrowse && facePersonVisible}
           onCancel={closeFacePersonModal}
           closable={!faceSplitSubmitting}
           footer={null}
@@ -4590,10 +4631,10 @@ function ProjectDetailInner({
         </Modal>
 
         {/* Image viewer overlay (no container) */}
-        {viewerVisible ? createPortal(
+        {canBrowse && viewerVisible ? createPortal(
           <div ref={dialogRef} tabIndex={-1} className="viewer-overlay viewer-overlay--workspace is-open" {...viewerAppearance.surfaceProps} onClick={closeViewer} role="dialog" aria-modal="true" aria-label="媒体查看器">
             <div className="mamage-dynamic-backdrop viewer-backdrop" aria-hidden="true" />
-            <div className={`viewer-wrap${viewerDetailsVisible || viewerToneVisible ? ' has-details' : ''}${viewerToneVisible ? ' has-tone-editor' : ''}`} style={{ '--viewer-direction': viewerDirection }}>
+            <div className={`viewer-wrap${viewerDetailsVisible || viewerToneVisible || viewerToneLoading ? ' has-details' : ''}${viewerToneVisible || viewerToneLoading ? ' has-tone-editor' : ''}`} style={{ '--viewer-direction': viewerDirection }}>
               {/* 顶部状态栏：关闭+计数+摄影师·环节 | AI 分+推荐+原图开关（只读状态集中于此） */}
               <div className="viewer-topbar" onClick={(e) => e.stopPropagation()}>
                 <div className="viewer-topbar-left">
@@ -4640,7 +4681,8 @@ function ProjectDetailInner({
                               </div>
                           ) : <ViewerToneImage
                             src={viewerMediaSrc} photoId={currentViewerPhotoId} adjustments={viewerAdjustments}
-                            exact={!isDefaultPhotoAdjustments(viewerAdjustments)} interactive={viewerToneVisible}
+                            exact={!isDefaultPhotoAdjustments(viewerAdjustments)} exactViewer revision={viewerRow?.editRevision}
+                            interactive={viewerToneActive && Boolean(PhotoToneControls)} workingToneSource={viewerToneActive ? toneSource.promise : undefined}
                             comparison={viewerToneHoldingOriginal ? 'original' : viewerToneComparison}
                             cropMode={viewerToneMode === 'crop'} cropAspect={viewerToneAspect} editingDisabled={viewerToneSaving}
                             onCropChange={crop => updateToneDraft('crop', crop)} onCropStart={beginToneGesture}
@@ -4669,9 +4711,9 @@ function ProjectDetailInner({
                 ) : null}
               </div>
 
-              {viewerToneVisible && !currentViewerIsVideo && photoMetas && photoMetas[viewerIndex] ?
+              {(viewerToneActive || viewerToneLoading) && !currentViewerIsVideo && photoMetas && photoMetas[viewerIndex] ?
               <GlassReveal open className="viewer-panel-slot">
-                <PhotoToneControls
+                {viewerToneVisible && PhotoToneControls ? <PhotoToneControls
                   draft={viewerToneDraft} analysis={viewerToneAnalysis}
                   busy={viewerToneMode === 'crop' ? false : viewerToneAnalyzing} saving={viewerToneSaving}
                   error={viewerToneMode === 'crop' ? '' : viewerToneError}
@@ -4686,10 +4728,17 @@ function ProjectDetailInner({
                   onCompare={setViewerToneComparison} onHoldOriginal={setViewerToneHoldingOriginal} onChange={updateToneDraft}
                   onGestureStart={beginToneGesture} onGestureEnd={() => {toneGestureRef.current = false;}}
                   onAuto={autoTuneCurrentPhoto} onReset={resetViewerTone} onSave={saveViewerTone}
-                  onClose={() => setViewerToneVisible(false)}
+                  onClose={closeToneEditor}
                   onUndo={undoViewerTone} onRedo={redoViewerTone}
                   canUndo={viewerToneHistory.past.length > 0} canRedo={viewerToneHistory.future.length > 0}
-                  histogram={<HistogramView histogram={viewerToneAnalysis?.adjustedHistogram} />} />
+                  histogram={<HistogramView histogram={viewerToneAnalysis?.adjustedHistogram} />} /> :
+                  <section className="viewer-tone-panel glass-reveal-surface" aria-label="照片编辑工具" onClick={event => event.stopPropagation()}>
+                    <div className="viewer-sidebar-head">
+                      {toneControlsFailed ? <p role="alert">照片编辑工具加载失败。 <Button onClick={retryToneControls}>重试加载编辑工具</Button></p>
+                        : <p role="status">正在加载照片编辑工具…</p>}
+                      <Button onClick={closeToneEditor}>关闭编辑工具</Button>
+                    </div>
+                  </section>}
                 
                 </GlassReveal> :
               null}
@@ -4698,7 +4747,7 @@ function ProjectDetailInner({
               <div className="viewer-dock" onClick={(e) => e.stopPropagation()}>
                 <ViewerInfoPanel id="viewer-details-panel" photoKey={currentViewerPhotoId || viewerIndex}
                   mediaLabel={currentViewerIsVideo ? '视频' : '照片'} filename={currentViewerMeta?.originalFilename || currentViewerMeta?.title}
-                  open={viewerDetailsVisible && !viewerToneVisible} onClose={() => {
+                  open={viewerDetailsVisible && !viewerToneVisible && !viewerToneLoading} onClose={() => {
                     setViewerDetailsVisible(false);
                     viewerInfoButtonRef.current?.focus({ preventScroll: true });
                   }}>
@@ -4875,7 +4924,7 @@ function ProjectDetailInner({
                     <button type="button" className="viewer-dock-btn viewer-step-btn" onClick={() => navigateViewer(1)} aria-label="下一张" title="下一张"><IconChevronRight /></button>
                     <span className="viewer-dock-divider" aria-hidden="true" />
                   </> : null}
-                  {!readOnly && !currentViewerIsVideo && photoMetas && photoMetas[viewerIndex] &&
+                  {albumReady && !readOnly && !currentViewerIsVideo && photoMetas && photoMetas[viewerIndex] &&
                   <button
                     type="button"
                     className={`viewer-dock-btn${viewerFaceOverlayVisible ? ' is-active' : ''}`}
@@ -4889,16 +4938,16 @@ function ProjectDetailInner({
                   {!readOnly && !currentViewerIsVideo && canEditPhotos && canEditItem(photoMetas?.[viewerIndex]) &&
                   <button
                     type="button"
-                    className={`viewer-dock-btn${viewerToneVisible ? ' is-active' : ''}`}
-                    title={viewerToneVisible ? '关闭调色' : '调色'}
+                    className={`viewer-dock-btn${viewerToneVisible || viewerToneLoading ? ' is-active' : ''}`}
+                    title={viewerToneVisible || viewerToneLoading ? '关闭调色' : '调色'}
                     onClick={(e) => {e.stopPropagation();openToneEditor();}}>
                     
                       <IconSliders />
                       <span>调色</span>
                     </button>
                   }
-                  <ViewerInfoButton ref={viewerInfoButtonRef} open={viewerDetailsVisible && !viewerToneVisible} controls="viewer-details-panel"
-                    onClick={() => { setViewerDetailsVisible(viewerToneVisible || !viewerDetailsVisible); setViewerToneVisible(false); }} />
+                  <ViewerInfoButton ref={viewerInfoButtonRef} open={viewerDetailsVisible && !viewerToneVisible && !viewerToneLoading} controls="viewer-details-panel"
+                    onClick={() => { setViewerDetailsVisible(viewerToneVisible || viewerToneLoading || !viewerDetailsVisible); closeToneEditor(); }} />
                   {currentViewerPhotoId && canEditTags && canEditItem(currentViewerMeta) &&
                     <button type="button" className={`viewer-dock-btn${viewerRecommended ? ' is-active' : ''}`}
                       aria-label="人工推荐" aria-pressed={viewerRecommended} title={viewerRecommended ? '取消人工推荐' : '添加人工推荐'}
@@ -4921,7 +4970,7 @@ function ProjectDetailInner({
                     type="button"
                     className="viewer-dock-btn viewer-dock-btn--primary"
                     title={currentViewerIsVideo ? '下载该视频' : viewerToneVisible ? viewerToneComparing ? '下载原图' : '下载当前调色' : '下载该照片'}
-                    disabled={viewerToneVisible && (viewerToneAnalyzing || Boolean(viewerToneError))}
+                    disabled={!albumReady || viewerToneVisible && (viewerToneAnalyzing || Boolean(viewerToneError))}
                     onClick={event => {
                       event.stopPropagation();
                       downloadOne(viewerIndex, { adjustments: viewerToneVisible ? viewerToneDraft : undefined,
@@ -5023,12 +5072,12 @@ function ProjectDetailInner({
         null}
 
         <FindMeModal
-          visible={findMeOpen}
+          visible={albumReady && findMeOpen}
           mode="album"
           projectId={projectId}
           onClose={() => setFindMeOpen(false)}
           onPickPhoto={handleFindMePick} />
-        {findMePreview?.projectId === projectId && <FindMePhotoPreview matches={findMePreview.matches}
+        {canBrowse && findMePreview?.projectId === projectId && <FindMePhotoPreview matches={findMePreview.matches}
           position={findMePreview.position} onClose={() => setFindMePreview(null)} />}
       </div>
       </div>
@@ -5039,7 +5088,9 @@ function ProjectDetailInner({
 // 守卫必须在 hooks 之前：直接在主组件里提前 return 会让 hooks 变成条件调用。
 function ProjectDetail(props) {
   if (!props.projectId) return null;
-  return <ProjectDetailInner {...props} />;
+  const scope = JSON.stringify([props.projectId, props.currentUser?.id, props.currentUser?.organization_id ?? props.currentUser?.organizationId,
+    props.shareUnitId === undefined ? props.currentUser?.activeUnitId : props.shareUnitId, Boolean(props.readOnly)]);
+  return <ProjectDetailInner key={scope} {...props} />;
 }
 
 export default ProjectDetail;

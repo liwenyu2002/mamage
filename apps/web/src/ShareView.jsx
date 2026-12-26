@@ -1,8 +1,11 @@
 import { normalizeTimelineSections, getPhotoTimelineSectionId, getPhotoTimelineSectionLabel } from './utils/albumTimeline';
-import { getMediaKind, isImageUrl, mediaFileExtension, mergePhotoPage, parsePhotoId } from './utils/photoMedia';
+import { getMediaKind, isImageUrl, mergePhotoPage, parsePhotoId } from './utils/photoMedia';
 import React from 'react';
 import { resolveAssetUrl, rewriteMediaUrlsDeep } from './services/request';
-import { fetchPublicShare, preparePublicShareDownload } from './services/shareService';
+import {
+  fetchPublicShare, preparePublicShareDownload, publicShareUnavailableMessage,
+  PUBLIC_SHARE_DOWNLOAD_LIMIT_MESSAGE, PUBLIC_SHARE_DOWNLOAD_MAX_ITEMS,
+} from './services/shareService';
 import { Checkbox } from './components/liquid-glass/controls/Checkbox';
 import { GlassButton } from './components/liquid-glass/glass-button';
 import { GlassButtonGroup, GlassButtonGroupItem, GlassButtonGroupText } from './components/liquid-glass/glass-button-group';
@@ -55,14 +58,14 @@ function PublicFolderView({ share, onBack }) {
   const projectId = new URL(route.url, window.location.origin).searchParams.get('projectId');
   const code = share.shareCode || share.code;
   const [folder, setFolder] = React.useState(share.folder);
+  const [unavailableMessage, setUnavailableMessage] = React.useState('');
   const [refreshFailed, setRefreshFailed] = React.useState(false);
-  const [attempt, retry] = React.useReducer(value => value + 1, 0);
+  const refreshFolder = React.useRef(null);
   React.useEffect(() => {
-    if (projectId) return undefined;
+    if (projectId || unavailableMessage) return undefined;
     let controller;
     const refresh = async () => {
-      if (document.hidden) return;
-      controller?.abort();
+      if (document.hidden || controller) return;
       const current = new AbortController();
       controller = current;
       try {
@@ -70,32 +73,44 @@ function PublicFolderView({ share, onBack }) {
         if (current.signal.aborted) return;
         if (next.folder) { setFolder(next.folder); setRefreshFailed(false); }
         else if (next.error === 'LOAD_FAILED' || !next.error) setRefreshFailed(true);
-        else { setFolder(null); setRefreshFailed(false); }
+        else setUnavailableMessage(next.message || publicShareUnavailableMessage(next.error));
       } catch { if (!current.signal.aborted) setRefreshFailed(true); }
+      finally { controller = undefined; }
     };
-    if (attempt) void refresh();
+    refreshFolder.current = refresh;
     const timer = setInterval(refresh, 30000);
     document.addEventListener('visibilitychange', refresh);
-    return () => { controller?.abort(); clearInterval(timer); document.removeEventListener('visibilitychange', refresh); };
-  }, [code, projectId, attempt]);
-  if (projectId) return <PublicFolderAlbum key={projectId} code={code} projectId={projectId} />;
-  if (!folder) return <main className="share-page"><div className="desktop-load-state" role="alert">
-    <p>分享已失效，或文件夹已移除</p><GlassButton onClick={onBack} pull={false}>返回图库</GlassButton>
+    return () => {
+      refreshFolder.current = null;
+      controller?.abort();
+      clearInterval(timer);
+      document.removeEventListener('visibilitychange', refresh);
+    };
+  }, [code, projectId, unavailableMessage]);
+  if (unavailableMessage) return <main className="share-page"><div className="desktop-load-state" role="alert">
+    <p>{unavailableMessage}</p><GlassButton onClick={onBack} pull={false}>返回图库</GlassButton>
   </div></main>;
+  if (projectId) return <PublicFolderAlbum key={projectId} code={code} projectId={projectId}
+    onShareUnavailable={setUnavailableMessage} />;
   return <main className="share-page"><div className="share-page-inner"><ShareNavigation />
     {refreshFailed && <p className="share-refresh-status" role="status"><span>暂时无法刷新，正在显示上次加载的文件夹。</span>
-      <GlassButton size="sm" pull={false} onClick={retry}>重新加载</GlassButton></p>}
+      <GlassButton size="sm" pull={false} onClick={() => refreshFolder.current?.()}>重新加载</GlassButton></p>}
     <React.Suspense fallback={<p role="status">正在打开共享文件夹…</p>}><FolderShareBrowser data={folder} onOpen={item => {
       const url = new URL(window.location.href); url.searchParams.set('projectId', String(item.id)); navigate(url);
     }} onBack={onBack || (() => { window.location.href = '/'; })} /></React.Suspense>
   </div></main>;
 }
 
-function PublicFolderAlbum({ code, projectId }) {
+function PublicFolderAlbum({ code, projectId, onShareUnavailable }) {
   const { result, reload } = usePublicShare(code, projectId);
   const back = () => goBack(withoutParams(window.location.href, ['projectId', 'previewId']));
+  const error = result?.error;
+  React.useLayoutEffect(() => {
+    if (error === 'REVOKED' || error === 'EXPIRED') onShareUnavailable(publicShareUnavailableMessage(error));
+  }, [error, onShareUnavailable]);
   if (!result) return <main className="share-page"><p className="share-page-loading" role="status">正在加载相册…</p></main>;
-  return <AlbumShareView share={result} onRetry={reload} onBack={back} backLabel="返回文件夹" />;
+  return <AlbumShareView share={result} onRetry={reload} onBack={back} backLabel="返回文件夹"
+    onShareUnavailable={onShareUnavailable} />;
 }
 
 const photoKey = (photo, index) => String(photo?.id || photo?.photoId || photo?.photo_id || `index-${index}`);
@@ -122,8 +137,14 @@ const playbackFor = photo => {
   const url = resolveAssetUrl(source);
   return url === posterFor(photo) ? null : url;
 };
-const downloadUrlFor = photo => getMediaKind(photo) === 'video'
-  ? playbackFor(photo) : originalFor(photo) || publicDownloadFor(photo) || thumbFor(photo);
+function canDownloadPhoto(photo) {
+  if (typeof photo?.downloadAvailable === 'boolean') return photo.downloadAvailable;
+  if (getMediaKind(photo) === 'video') return Boolean(playbackFor(photo));
+  const preview = posterFor(photo);
+  const original = originalFor(photo);
+  const rendition = publicDownloadFor(photo);
+  return Boolean(original && original !== preview || rendition && rendition !== preview);
+}
 
 const SharePhotoCard = React.memo(function SharePhotoCard({
   item, masonry, single, timelineSections, selecting, checked, disabled, onSelect, onOpen,
@@ -171,7 +192,7 @@ function useSharedPhotoDetail(code, projectId, photoId, onUnavailable) {
       try {
         const response = await fetchPublicShare(code, { projectId, photoId, limit: 1, signal: controller.signal });
         if (controller.signal.aborted) return;
-        if ([404, 410].includes(response.status)) { onUnavailable(true); return; }
+        if ([404, 410].includes(response.status)) { onUnavailable(response.status, response.data?.error); return; }
         if (!response.ok) throw new Error();
         const photo = response.data?.photos?.find(item => photoKey(item) === photoId);
         setDetail({ id: photoId, photo: photo && rewriteMediaUrlsDeep(photo) });
@@ -184,7 +205,7 @@ function useSharedPhotoDetail(code, projectId, photoId, onUnavailable) {
   return { detail: detail?.id === photoId ? detail : null, retry };
 }
 
-function AlbumShareView({ share = {}, onBack, onRetry, backLabel = '返回图库' }) {
+function AlbumShareView({ share = {}, onBack, onRetry, backLabel = '返回图库', onShareUnavailable }) {
   const route = useNavigation();
   const [viewMode, setViewMode] = React.useState('grid');
   const shareCode = share.shareCode || share.code || '';
@@ -199,11 +220,26 @@ function AlbumShareView({ share = {}, onBack, onRetry, backLabel = '返回图库
   const [selectedIds, setSelectedIds] = React.useState(null);
   const [downloadPending, setDownloadPending] = React.useState(false);
   const [downloadError, setDownloadError] = React.useState('');
+  const [downloadQuality, setDownloadQuality] = React.useState('');
   const selectionButton = React.useRef(null);
   const selectAllButton = React.useRef(null);
   const downloadRequest = React.useRef(null);
   const selecting = selectedIds !== null;
-  React.useEffect(() => () => downloadRequest.current?.abort(), []);
+  const cancelPendingDownload = React.useCallback(() => {
+    const pending = downloadRequest.current;
+    if (!pending) return;
+    downloadRequest.current = null;
+    pending.abort();
+    setDownloadPending(false);
+  }, []);
+  React.useLayoutEffect(() => {
+    window.addEventListener('pagehide', cancelPendingDownload);
+    return () => {
+      window.removeEventListener('pagehide', cancelPendingDownload);
+      downloadRequest.current?.abort();
+      downloadRequest.current = null;
+    };
+  }, [cancelPendingDownload]);
 
   const creatorName = share.creatorName
     || share.sharedBy
@@ -214,11 +250,19 @@ function AlbumShareView({ share = {}, onBack, onRetry, backLabel = '返回图库
     || '分享者';
   const expiresAtField = share.expiresAt;
   const remainingSec = share.remainingSeconds;
-  const [linkUnavailable, setLinkUnavailable] = React.useState(false);
-  const isUnavailable = linkUnavailable || !!(share && (
+  const [linkUnavailable, setLinkUnavailable] = React.useState('');
+  const markLinkUnavailable = React.useCallback((status, code) => {
+    const message = publicShareUnavailableMessage(code || (status === 404 ? 'NOT_FOUND' : null));
+    if (status === 410 && onShareUnavailable) onShareUnavailable(message);
+    else setLinkUnavailable(message);
+  }, [onShareUnavailable]);
+  const isUnavailable = !!(linkUnavailable || share && (
     share.error
     || (typeof share.message === 'string' && /过期/.test(share.message))
   ));
+  React.useLayoutEffect(() => {
+    if (isUnavailable) cancelPendingDownload();
+  }, [isUnavailable, cancelPendingDownload]);
   const unavailableTitle = share.error === 'LOAD_FAILED' ? '暂时无法打开分享'
     : share.error === 'NOT_FOUND' ? '分享链接不存在' : share.error === 'FORBIDDEN' ? '分享链接不可访问' : '分享链接已失效';
   const title = share.title || share.projectName
@@ -229,8 +273,10 @@ function AlbumShareView({ share = {}, onBack, onRetry, backLabel = '返回图库
     setMoreLoading(true);
     setMoreError('');
     try {
-      const response = await fetchPublicShare(shareCode, { limit: pageSize, ...pageLocation.current, projectId: share.projectId });
-      if ([404, 410].includes(response.status)) { setLinkUnavailable(true); return; }
+      const response = await fetchPublicShare(shareCode, {
+        limit: pageSize, ...pageLocation.current, projectId: share.projectId, includeTimeline: false,
+      });
+      if ([404, 410].includes(response.status)) { markLinkUnavailable(response.status, response.data?.error); return; }
       if (!response.ok) throw new Error('加载失败，请重试');
       const data = rewriteMediaUrlsDeep(response.data);
       const next = Array.isArray(data.photos) ? data.photos : [];
@@ -250,7 +296,7 @@ function AlbumShareView({ share = {}, onBack, onRetry, backLabel = '返回图库
     const galleryItems = photos.map((photo, idx) => {
       const id = photoKey(photo, idx);
       galleryIds.push(id);
-      if (parsePhotoId(id) && downloadUrlFor(photo)) selectableIds.add(id);
+      if (parsePhotoId(id) && canDownloadPhoto(photo)) selectableIds.add(id);
       return { photo, idx, id };
     });
     return { galleryItems, galleryIds, selectableIds };
@@ -269,6 +315,8 @@ function AlbumShareView({ share = {}, onBack, onRetry, backLabel = '返回图库
     });
   }, [selectableIds]);
   const allSelected = selectableIds.size > 0 && selectedIds?.size === selectableIds.size;
+  const overDownloadLimit = selectedIds?.size > PUBLIC_SHARE_DOWNLOAD_MAX_ITEMS;
+  const downloadNotice = overDownloadLimit ? PUBLIC_SHARE_DOWNLOAD_LIMIT_MESSAGE : downloadError;
 
   const sectionData = share.timelineSections || share.timeline_sections;
   const timelineSections = React.useMemo(() => normalizeTimelineSections(sectionData), [sectionData]);
@@ -301,10 +349,14 @@ function AlbumShareView({ share = {}, onBack, onRetry, backLabel = '返回图库
   }, [galleryItems, timelineSections]);
 
   const previewId = new URL(route.url, window.location.origin).searchParams.get('previewId');
+  React.useEffect(() => {
+    setDownloadError('');
+    setDownloadQuality('');
+  }, [previewId]);
   const galleryIndex = previewId ? galleryIds.indexOf(previewId) : -1;
   const viewerVisible = Boolean(previewId) && !isUnavailable;
   const { detail, retry } = useSharedPhotoDetail(shareCode, share.projectId,
-    viewerVisible && galleryIndex < 0 ? previewId : null, setLinkUnavailable);
+    viewerVisible && galleryIndex < 0 ? previewId : null, markLinkUnavailable);
   const viewerPhoto = galleryIndex >= 0 ? photos[galleryIndex] : detail?.photo;
   const [matchIds, setMatchIds] = React.useState(null);
   const fromMatches = Boolean(matchIds?.includes(previewId));
@@ -343,16 +395,9 @@ function AlbumShareView({ share = {}, onBack, onRetry, backLabel = '返回图库
       if (dx < 0) viewerNext(); else viewerPrev();
     }
   };
-  const downloadMedia = (photo, url, video) => {
-    if (!url) return;
-    const extension = mediaFileExtension(url, video ? '' : '.jpg');
-    const base = String(photo.title || '').replace(/\.[a-z0-9]{2,6}$/i, '').replace(/[\\/:*?"<>|]/g, '_').trim()
-      || `${video ? 'video' : 'photo'}_${photoKey(photo)}`;
-    downloadFile(url, base + extension);
-  };
-
   const setPhotoSelected = React.useCallback((id, checked) => {
     setDownloadError('');
+    setDownloadQuality('');
     setSelectedIds(current => {
       if (!current || current.has(id) === checked) return current;
       const next = new Set(current);
@@ -367,36 +412,44 @@ function AlbumShareView({ share = {}, onBack, onRetry, backLabel = '返回图库
     requestAnimationFrame(() => selectAllButton.current?.focus());
   };
   const endSelection = () => {
-    downloadRequest.current?.abort();
+    cancelPendingDownload();
     setSelectedIds(null);
     setDownloadError('');
+    setDownloadQuality('');
     requestAnimationFrame(() => selectionButton.current?.focus());
   };
-  const downloadSelection = async () => {
-    if (!selectedIds?.size || downloadRequest.current) return;
-    const items = galleryItems.filter(({ id }) => selectedIds.has(id) && selectableIds.has(id));
-    if (items.length === 1) {
-      const [{ photo }] = items;
-      downloadMedia(photo, downloadUrlFor(photo), getMediaKind(photo) === 'video');
-      return;
-    }
-    if (!items.length) return;
+  const downloadPhotos = async ids => {
+    if (isUnavailable || !shareCode || !ids.length || downloadRequest.current) return;
     const controller = new AbortController();
     downloadRequest.current = controller;
     setDownloadPending(true);
     setDownloadError('');
+    setDownloadQuality('');
     try {
-      const url = await preparePublicShareDownload(shareCode, items.map(({ id }) => parsePhotoId(id)),
-        share.projectId, controller.signal);
-      if (!controller.signal.aborted) downloadFile(url);
+      const { url, highQualityCount } = await preparePublicShareDownload(shareCode, ids, share.projectId, controller.signal);
+      if (!controller.signal.aborted) {
+        if (highQualityCount) setDownloadQuality(ids.length === 1 ? '原图缺失，本次下载高清版。'
+          : `${highQualityCount} 项原图缺失，压缩包中已标记为高清版。`);
+        downloadFile(url);
+      }
     } catch (error) {
       if (!controller.signal.aborted) {
-        setDownloadError(error?.status === 408 ? '准备下载超时，请重试。' : error?.message || '暂时无法下载，请重试。');
+        if (error?.status === 410 || error?.status === 404 && error?.code === 'NOT_FOUND') {
+          markLinkUnavailable(error.status, error.code);
+        } else {
+          setDownloadError(error?.status === 408 ? '准备下载超时，请重试。' : error?.message || '暂时无法下载，请重试。');
+        }
       }
     } finally {
-      downloadRequest.current = null;
-      if (!controller.signal.aborted) setDownloadPending(false);
+      if (downloadRequest.current === controller) {
+        downloadRequest.current = null;
+        setDownloadPending(false);
+      }
     }
+  };
+  const downloadSelection = () => {
+    if (!selectedIds?.size || overDownloadLimit) return;
+    void downloadPhotos(galleryIds.filter(id => selectedIds.has(id) && selectableIds.has(id)).map(parsePhotoId));
   };
 
   // 拍照找我（公开分享页,分享码鉴权）：命中照片 → 打开查看器,且翻页限定在命中集合内(按相似度顺序)
@@ -464,7 +517,7 @@ function AlbumShareView({ share = {}, onBack, onRetry, backLabel = '返回图库
               </div>
             ) : (
               <div className="share-unavailable">
-                <p className="share-unavailable-copy">{share.message || '此链接已过期或被撤销。'}</p>
+                <p className="share-unavailable-copy">{linkUnavailable || share.message || '此链接已过期或被撤销。'}</p>
                 {share.error === 'LOAD_FAILED' ? (
                   <GlassButton pull={false} onClick={onRetry || (() => window.location.reload())}>重新加载</GlassButton>
                 ) : null}
@@ -512,19 +565,20 @@ function AlbumShareView({ share = {}, onBack, onRetry, backLabel = '返回图库
               </div>
             ) : null}
             {selecting && <div className="share-selection-dock">
-              {downloadError && <p className="share-download-error" data-glass="readable" role="alert">{downloadError}</p>}
+              {downloadNotice && <p className="share-download-error" data-glass="readable" role="alert">{downloadNotice}</p>}
               <GlassButtonGroup className="share-selection-actions" aria-label="下载所选作品" material="clear" size="lg" tempo="quick">
                 <GlassButtonGroupItem ref={selectAllButton} disabled={downloadPending}
-                  onClick={() => { setDownloadError(''); setSelectedIds(allSelected ? new Set() : selectableIds); }}>
+                  onClick={() => { setDownloadError(''); setDownloadQuality(''); setSelectedIds(allSelected ? new Set() : selectableIds); }}>
                   {allSelected ? '清空' : hasMore ? '全选已加载' : '全选'}
                 </GlassButtonGroupItem>
                 <GlassButtonGroupText aria-live="polite">已选 {selectedIds.size} 项</GlassButtonGroupText>
                 <GlassButtonGroupItem className="share-download-button"
-                  disabled={!selectedIds.size || downloadPending} onClick={downloadSelection}>
+                  disabled={!selectedIds.size || overDownloadLimit || downloadPending} onClick={downloadSelection}>
                   <IconDownload aria-hidden="true" />{downloadPending ? '准备中…' : '下载'}
                 </GlassButtonGroupItem>
                 <GlassButtonGroupItem onClick={endSelection}>完成</GlassButtonGroupItem>
               </GlassButtonGroup>
+              {downloadQuality && <p className="share-download-error" data-glass="readable" role="status">{downloadQuality}</p>}
             </div>}
           </section>
         ) : null}
@@ -532,7 +586,7 @@ function AlbumShareView({ share = {}, onBack, onRetry, backLabel = '返回图库
         {viewerVisible ? (() => {
           const p = viewerPhoto;
           const isVid = p && getMediaKind(p) === 'video';
-          const downloadUrl = p && downloadUrlFor(p);
+          const playback = isVid && playbackFor(p);
           return (
             /* 沉浸式查看器（手机优先）：纯黑全屏图区 + 可隐藏的顶/底栏；左右滑动翻页,轻点切换栏 */
             <div ref={dialogRef} tabIndex={-1} className="sv-viewer" data-glass-theme="dark" role="dialog" aria-modal="true" aria-label="照片查看器">
@@ -556,12 +610,12 @@ function AlbumShareView({ share = {}, onBack, onRetry, backLabel = '返回图库
                       : detail || !parsePhotoId(previewId) || !shareCode ? '这张照片已移出分享或已删除' : '正在加载照片…'}
                   </div>
                 ) : isVid ? (
-                  !downloadUrl ? <div className="sv-video-error" role="status">暂无可播放的视频</div> : videoErrorMap[previewId] ? (
+                  !playback ? <div className="sv-video-error" role="status">暂无可播放的视频</div> : videoErrorMap[previewId] ? (
                     <div className="sv-video-error">该视频暂时无法在线播放（可能仍在转码或格式不受浏览器支持），可下载后观看。</div>
                   ) : (
                     <video
                       className="sv-media"
-                      src={downloadUrl}
+                      src={playback}
                       poster={posterFor(p) || undefined}
                       controls
                       playsInline
@@ -595,9 +649,12 @@ function AlbumShareView({ share = {}, onBack, onRetry, backLabel = '返回图库
                 <div className="sv-meta">
                   {p?.title ? <div className="sv-title">{p.title}</div> : null}
                   {p?.description ? <div className="sv-desc">{p.description}</div> : null}
+                  {downloadError && <div className="sv-desc" role="alert">{downloadError}</div>}
+                  {downloadQuality && <div className="sv-desc" role="status">{downloadQuality}</div>}
                 </div>
                 <GlassButton pull={false} icon={<IconDownload aria-hidden="true" />} iconPosition="start"
-                  disabled={!downloadUrl} onClick={() => downloadMedia(p, downloadUrl, isVid)}>下载</GlassButton>
+                  disabled={!p || !canDownloadPhoto(p) || !parsePhotoId(previewId) || downloadPending}
+                  onClick={() => { void downloadPhotos([parsePhotoId(previewId)]); }}>下载</GlassButton>
               </div>
 
               <GlassButton className="sv-nav sv-nav-left sv-icon-button" pull={false} onClick={viewerPrev} disabled={navPos <= 0} aria-label="上一张"><IconChevronLeft aria-hidden="true" /></GlassButton>

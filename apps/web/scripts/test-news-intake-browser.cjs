@@ -1,0 +1,362 @@
+const assert = require('node:assert/strict');
+const fs = require('node:fs/promises');
+const os = require('node:os');
+const path = require('node:path');
+const { createRequire } = require('node:module');
+const { after, before, test } = require('node:test');
+const { Document, ExternalHyperlink, HeadingLevel, ImageRun, Packer, Paragraph, TextRun } = require('docx');
+const webpack = require('webpack');
+const HtmlWebpackPlugin = require('html-webpack-plugin');
+const { createServer, root } = require('./serve-news-usability.cjs');
+const { chromium } = createRequire(path.join(root, '../server/package.json'))('playwright');
+
+const draftKey = 'mamage.aiNewsWriter.draft.v2:71:82:press_release';
+const title = '青禾校报活动记录';
+const section = '活动现场安排';
+const body = '同学分组展示作品，老师现场点评。';
+const revised = '同学分组展示作品，老师点评后安排了交流。';
+const articleLink = 'https://example.invalid/news/source';
+const unavailable = 'AI 写稿暂不可用，请联系管理员检查模型配置。';
+const fileName = '活动记录.docx';
+const pixel = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAACklEQVR4nGMAAQAABQABDQottAAAAABJRU5ErkJggg==', 'base64');
+
+let browser, server, dist, base, word;
+
+before(async () => {
+  const doc = new Document({ sections: [{ children: [
+    new Paragraph({ heading: HeadingLevel.TITLE, text: title }),
+    new Paragraph({ heading: HeadingLevel.HEADING_1, text: section }),
+    new Paragraph(body),
+    new Paragraph({ children: [
+      new TextRun('查阅'),
+      new ExternalHyperlink({ link: articleLink, children: [new TextRun('活动来源')] }),
+      new TextRun('了解详细安排。'),
+    ] }),
+    new Paragraph({ children: [new ImageRun({ type: 'png', data: pixel, transformation: { width: 1, height: 1 } })] }),
+    new Paragraph('现场照片由活动组提供。'),
+  ] }] });
+  word = await Packer.toBuffer(doc);
+  dist = await fs.mkdtemp(path.join(os.tmpdir(), 'mamage-news-intake-'));
+  // Only compile the existing writer fixture. The app Webpack config loads local .env settings.
+  await new Promise((resolve, reject) => webpack({
+    mode: 'development',
+    context: root,
+    devtool: false,
+    entry: './scripts/fixtures/news-writer-switch.jsx',
+    output: { path: dist, filename: 'main.js', publicPath: '/' },
+    resolve: { extensions: ['.ts', '.tsx', '.js', '.jsx'] },
+    module: { rules: [
+      { test: /\.[jt]sx?$/, exclude: /node_modules/, use: { loader: 'babel-loader', options: {
+        cwd: root, configFile: false, babelrc: false,
+        presets: [['@babel/preset-react', { runtime: 'automatic' }], '@babel/preset-typescript'],
+      } } },
+      { test: /\.css$/, use: ({ resource }) => ['style-loader', 'css-loader',
+        ...(resource === path.join(root, 'src/ui/liquidGlassKit.css') ? ['postcss-loader'] : [])] },
+    ] },
+    plugins: [new HtmlWebpackPlugin({ templateContent: '<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"></head><body><div id="root"></div><div class="mamage-toast-root"><div role="alert" aria-atomic="false"></div><div role="status" aria-atomic="true"></div></div></body></html>' })],
+  }, (error, stats) => error || stats.hasErrors()
+    ? reject(error || new Error(stats.toString({ all: false, errors: true }))) : resolve()));
+  server = createServer({ distDirectory: dist });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  base = `http://127.0.0.1:${server.address().port}`;
+  browser = await chromium.launch();
+});
+
+after(async () => {
+  await browser?.close();
+  if (server) await new Promise(resolve => server.close(resolve));
+  if (dist) await fs.rm(dist, { recursive: true, force: true });
+});
+
+async function offlineWriter(run) {
+  const context = await browser.newContext({ viewport: { width: 1440, height: 960 } });
+  const errors = [], writes = [], external = [];
+  try {
+    await context.route('**/*', route => {
+      const http = route.request();
+      const url = new URL(http.url());
+      if (url.origin !== base) {
+        external.push(url.href);
+        return route.abort();
+      }
+      if (url.pathname === '/api/ai/news/capabilities') {
+        return route.fulfill({ json: { channels: [{ key: 'press_release', name: '新闻稿' }],
+          generationAvailable: false, reason: unavailable } });
+      }
+      if (url.pathname.startsWith('/api/')) {
+        if (http.method() !== 'GET') writes.push(`${http.method()} ${url.pathname}`);
+        return route.fulfill({ status: 404, json: {} });
+      }
+      return route.continue();
+    });
+    const page = await context.newPage();
+    page.setDefaultTimeout(5000);
+    page.on('pageerror', error => errors.push(error.message));
+    await page.goto(base);
+    await page.getByRole('status').filter({ hasText: unavailable }).waitFor();
+    assert.equal(await button(page, '生成初稿').isEnabled(), false);
+    assert.equal(await button(page, '导入文稿').isEnabled(), true);
+    assert.equal(await button(page, '直接写稿').isEnabled(), true);
+    await run(page);
+  } finally {
+    await context.close();
+    assert.deepEqual(errors, [], 'editor runtime errors');
+    assert.deepEqual(writes, [], 'the manual path must not write to the API');
+    assert.deepEqual(external, [], 'import and preview must not request external assets');
+  }
+}
+
+function button(scope, name) {
+  return scope.getByRole('button', { name, exact: true });
+}
+
+function result(page) {
+  return page.getByRole('region', { name: '稿件', exact: true });
+}
+
+function paragraph(page) {
+  return result(page).getByRole('textbox', { name: '正文段落 1', exact: true });
+}
+
+function material(page) {
+  return page.getByRole('textbox', { name: '写作材料', exact: true });
+}
+
+async function chooseManuscript(page, file) {
+  const chosen = page.waitForEvent('filechooser');
+  await button(page, '导入文稿').click();
+  await (await chosen).setFiles(file);
+  return page.getByRole('dialog', { name: '导入文稿', exact: true });
+}
+
+async function chooseWord(page) {
+  const dialog = await chooseManuscript(page, {
+    name: fileName, mimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document', buffer: word,
+  });
+  await dialog.getByText(title, { exact: true }).waitFor();
+  await dialog.getByText('未确认的 1 张配图将略过。', { exact: true }).waitFor();
+  assert.match(await dialog.innerText(), new RegExp(section));
+  return dialog;
+}
+
+async function savedDraft(page, text) {
+  await page.waitForFunction(({ key, text }) => JSON.parse(localStorage.getItem(key) || '{}')
+    .channelContent?.press_release?.markdownText.includes(text), { key: draftKey, text });
+  return page.evaluate(key => JSON.parse(localStorage.getItem(key)), draftKey);
+}
+
+test('AI 未配置时从文件选择器导入 Word，预览正文与链接，再编辑、撤销并刷新', async () => offlineWriter(async page => {
+  const dialog = await chooseWord(page);
+  await button(dialog, '直接编辑').click();
+  await dialog.waitFor({ state: 'hidden' });
+  assert.equal(await paragraph(page).innerText(), body);
+
+  await result(page).getByRole('tab', { name: '预览', exact: true }).click();
+  const preview = result(page).getByRole('tabpanel', { name: '稿件预览' });
+  await preview.getByRole('heading', { name: title, exact: true, level: 1 }).waitFor();
+  await preview.getByRole('heading', { name: section, exact: true, level: 2 }).waitFor();
+  assert.equal(await preview.getByRole('link', { name: '活动来源' }).getAttribute('href'), articleLink);
+  assert.equal(await preview.getByRole('img').count(), 0, 'Word 图片不会混入图库或预览');
+  await preview.getByText('现场照片由活动组提供。', { exact: true }).waitFor();
+
+  await result(page).getByRole('tab', { name: '编辑', exact: true }).click();
+  await paragraph(page).fill(revised);
+  assert.equal(await paragraph(page).innerText(), revised);
+  await button(result(page), '撤销编辑').click();
+  assert.equal(await paragraph(page).innerText(), body);
+  const saved = await savedDraft(page, body);
+  assert.deepEqual(saved.selectedPhotos, []);
+  assert.match(saved.channelContent.press_release.markdownText, /\[活动来源\]\(<https:\/\/example\.invalid\/news\/source>\)/);
+  await page.reload();
+  await paragraph(page).waitFor();
+  assert.equal(await paragraph(page).innerText(), body);
+}));
+
+test('Word 配图只在手动确认后带入原文，替换可以撤销，刷新不存文档图片', async () => offlineWriter(async page => {
+  await page.setViewportSize({ width: 360, height: 800 });
+  await page.route('**/api/projects/list**', route => route.fulfill({ json: { list: [{ id: 33, projectName: '活动拍摄', photoCount: 1 }] } }));
+  await page.route('**/api/photos?**', route => route.fulfill({ json: { list: [{
+    id: 52, projectId: 33, url: '/api/image/52.png?ma=test', thumbUrl: '/api/image/52-thumb.png?ma=test',
+  }] } }));
+  await page.route('**/api/image/**', route => route.fulfill({ contentType: 'image/png', body: pixel }));
+  await material(page).fill('此前保存的材料');
+  await button(page, '直接编辑原文').click();
+  await button(page, '补充材料 / 重新生成').click();
+  const dialog = await chooseWord(page);
+  await button(dialog, '匹配图库照片').click();
+  const picker = page.getByRole('dialog', { name: '选择活动照片' });
+  await picker.getByText('活动拍摄', { exact: true }).click();
+  await button(picker, '选择照片 52').click();
+  await button(picker, '使用所选照片').click();
+  await dialog.getByRole('img', { name: '文档图 1' }).waitFor();
+  assert.ok(await dialog.evaluate(el => el.scrollWidth <= el.clientWidth + 1));
+  assert.equal(await button(dialog, '匹配图库照片 52').getAttribute('aria-pressed'), 'false');
+  await button(dialog, '匹配图库照片 52').click();
+  await button(dialog, '取消匹配').click();
+  await dialog.getByText('未确认的 1 张配图将略过。', { exact: true }).waitFor();
+  await button(dialog, '匹配图库照片 52').click();
+  await button(dialog, '替换本稿').click();
+  await dialog.waitFor({ state: 'hidden' });
+  const saved = await savedDraft(page, body);
+  assert.deepEqual(saved.selectedPhotos.map(item => item.id), [52]);
+  assert.doesNotMatch(JSON.stringify(saved), /blob:|data:image|PHOTO:52/);
+  const md = saved.channelContent.press_release.markdownText;
+  assert.ok(md.indexOf('/api/image/52.png') > md.indexOf('活动来源'));
+  assert.ok(md.indexOf('/api/image/52.png') < md.indexOf('现场照片由活动组提供'));
+  await button(result(page), '撤销编辑').click();
+  const previous = await savedDraft(page, '此前保存的材料');
+  assert.deepEqual(previous.selectedPhotos, []);
+  await button(result(page), '重做编辑').click();
+  await savedDraft(page, body);
+  await page.reload();
+  await page.locator('.news-markdown-editor img[src*="/api/image/52.png"]').waitFor();
+}));
+
+test('空白写作台可将 Word 用作材料，手写和导入仍可使用', async () => offlineWriter(async page => {
+  const dialog = await chooseWord(page);
+  await button(dialog, '用作材料').click();
+  await dialog.waitFor({ state: 'hidden' });
+  assert.ok((await material(page).inputValue()).startsWith(`${title}\n\n${section}`));
+  assert.equal(await result(page).isVisible(), false, '取用材料不应创建稿件');
+  assert.equal(await button(page, '直接编辑原文').isEnabled(), true);
+  assert.equal(await button(page, '导入文稿').isEnabled(), true);
+  assert.equal(await button(page, '生成初稿').isEnabled(), false);
+}));
+
+test('已有手写原文时，取消或追加为材料会保留正文；替换本稿可撤销', async () => offlineWriter(async page => {
+  await material(page).fill('原有采访材料。');
+  await button(page, '直接编辑原文').click();
+  const original = '这是编辑已核实的手写正文。';
+  await paragraph(page).fill(original);
+  await result(page).getByRole('textbox', { name: '稿件标题', exact: true }).fill('已有手写标题');
+
+  await button(page, '补充材料 / 重新生成').click();
+  let dialog = await chooseWord(page);
+  await dialog.getByText('替换后可撤销。追加材料会保留现有正文。', { exact: true }).waitFor();
+  await button(dialog, '取消').click();
+  await dialog.waitFor({ state: 'hidden' });
+  assert.equal(await material(page).inputValue(), '原有采访材料。');
+  assert.equal(await paragraph(page).innerText(), original);
+
+  dialog = await chooseWord(page);
+  await button(dialog, '追加为材料').click();
+  await dialog.waitFor({ state: 'hidden' });
+  const appended = await material(page).inputValue();
+  assert.ok(appended.startsWith(`原有采访材料。\n\n${title}`));
+  for (const text of [section, body, '活动来源']) assert.ok(appended.includes(text), `追加材料应保留：${text}`);
+  assert.equal(await paragraph(page).innerText(), original);
+  assert.equal(await result(page).getByRole('textbox', { name: '稿件标题', exact: true }).inputValue(), '已有手写标题');
+
+  dialog = await chooseWord(page);
+  await button(dialog, '替换本稿').click();
+  await dialog.waitFor({ state: 'hidden' });
+  assert.equal(await paragraph(page).innerText(), body);
+  await button(result(page), '撤销编辑').click();
+  assert.equal(await paragraph(page).innerText(), original);
+  assert.equal(await result(page).getByRole('textbox', { name: '稿件标题', exact: true }).inputValue(), '已有手写标题');
+  await page.reload();
+  assert.equal(await paragraph(page).innerText(), original);
+  await button(page, '补充材料 / 重新生成').click();
+  assert.equal(await material(page).inputValue(), appended);
+}));
+
+test('Word 文档标题与正文一级标题应在编辑及保存后保持独立', async () => offlineWriter(async page => {
+  await button(await chooseWord(page), '直接编辑').click();
+  const before = await savedDraft(page, body);
+  const visibleTitle = await result(page).getByRole('textbox', { name: '稿件标题', exact: true }).evaluateAll(nodes =>
+    nodes.map(node => node.value ?? node.textContent));
+  await paragraph(page).fill(revised);
+  const after = await savedDraft(page, revised);
+  assert.deepEqual({
+    importedTitle: before.channelContent.press_release.title,
+    visibleTitle,
+    titleAfterBodyEdit: after.channelContent.press_release.title,
+    bodyHeadingRetained: after.channelContent.press_release.markdownText.split('\n').includes(`## ${section}`),
+  }, {
+    importedTitle: title, visibleTitle: [title], titleAfterBodyEdit: title, bodyHeadingRetained: true,
+  });
+}));
+
+for (const [extension, marker, mimeType] of [['md', '# ', 'text/markdown'], ['txt', '标题：', 'text/plain']]) {
+  test(`带明确标题的 .${extension} 文稿在编辑正文后保留原题`, async () => offlineWriter(async page => {
+    const dialog = await chooseManuscript(page, {
+      name: `活动记录.${extension}`, mimeType,
+      buffer: Buffer.from(`${marker}${title}\n\n# ${section}\n\n${body}`),
+    });
+    await button(dialog, '直接编辑').click();
+    assert.equal(await result(page).getByRole('textbox', { name: '稿件标题', exact: true }).inputValue(), title);
+    await paragraph(page).fill(revised);
+    const saved = (await savedDraft(page, revised)).channelContent.press_release;
+    assert.equal(saved.title, title);
+    assert.ok(saved.markdownText.split('\n').includes(`## ${section}`));
+  }));
+}
+
+test('导出长图保留 Word 标题，拒绝无权导出，截图服务不可用时可在本机生成', async () => offlineWriter(async page => {
+  const calls = [];
+  let status = 200;
+  await page.route('**/api/ai/news/render-preview', route => {
+    const req = route.request();
+    calls.push({ unit: req.headers()['x-mamage-unit-id'], body: req.postDataJSON() });
+    return status === 200
+      ? route.fulfill({ contentType: 'image/png', body: pixel })
+      : route.fulfill({ status, json: { message: '当前工作区无导出权限' } });
+  });
+  const dialog = await chooseWord(page);
+  await button(dialog, '直接编辑').click();
+  await result(page).getByRole('tab', { name: '预览', exact: true }).click();
+  const download = button(result(page), '导出长图');
+  await download.click();
+  const preview = page.getByRole('dialog', { name: '预览长图' });
+  await preview.waitFor();
+  assert.equal(calls[0].unit, '82');
+  assert.match(calls[0].body.html, new RegExp('<h1>' + title + '</h1>'));
+  assert.ok(calls[0].body.html.includes(body));
+  const pending = page.waitForEvent('download');
+  await button(preview, '下载图片').click();
+  const file = await pending;
+  assert.equal(file.suggestedFilename(), title + '.png');
+  assert.deepEqual(await fs.readFile(await file.path()), pixel);
+  await page.keyboard.press('Escape');
+  await preview.waitFor({ state: 'detached' });
+  status = 403;
+  await download.click();
+  await page.getByText('当前工作区无导出权限', { exact: true }).waitFor();
+  assert.equal(await preview.count(), 0);
+  status = 501;
+  await download.click();
+  const image = preview.getByRole('img');
+  await image.waitFor();
+  assert.ok(await image.evaluate(async el => {
+    await el.decode();
+    return el.naturalWidth >= 720 && el.naturalHeight > 100;
+  }));
+  assert.equal(calls.length, 3);
+}));
+
+test('手机导入长稿，读到末段收起后回到开头，摘要不残留 Markdown 标记', async () => offlineWriter(async page => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  const lines = Array.from({ length: 60 }, (_, i) => `第${i + 1}段，校友分享在校期间参与项目的经历。`);
+  const dialog = await chooseManuscript(page, {
+    name: '采访稿.md', mimeType: 'text/markdown',
+    buffer: Buffer.from(['# 校友交流日', '## 现场交流', ...lines].join('\n\n')),
+  });
+  const more = button(dialog, '展开全文');
+  await more.waitFor();
+  const id = await more.getAttribute('aria-controls');
+  const body = dialog.locator(`p[id="${id}"]`);
+  assert.match(await body.textContent(), /^现场交流 第1段/);
+  await more.click();
+  const scroll = await body.evaluate(node => {
+    node.scrollTop = node.scrollHeight;
+    return node.scrollTop;
+  });
+  assert.ok(scroll > 0);
+  assert.ok((await body.textContent()).includes(lines.at(-1)));
+  await button(dialog, '收起正文').click();
+  await more.waitFor();
+  assert.equal(await body.evaluate(node => node.scrollTop), 0);
+  assert.match(await body.textContent(), /^现场交流 第1段/);
+  await more.click();
+  assert.equal(await body.evaluate(node => node.scrollTop), 0);
+}));

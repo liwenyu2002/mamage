@@ -47,7 +47,11 @@ test('native ZIP tickets and navigation use the same configured API base', async
   const anchor = { click() { clicked = this.href; }, remove() {} };
   const module = {exports:{}};
   vm.runInNewContext(code, {module, exports:module.exports, document:{createElement:()=>anchor,body:{appendChild(){}}},
-    require(name) { return name === './request' ? transport.api : { getToken: () => 'fixture-token' }; }});
+    require(name) {
+      if (name === './request') return transport.api;
+      assert.equal(name, './sessionToken');
+      return transport.session;
+    }});
   await module.exports.startNativeZipDownload({photoIds:[1,2], zipName:'News.zip'});
   assert.equal(transport.calls[0].url,'http://intranet.invalid/gallery/api/photos/zip-ticket');
   assert.equal(clicked,'http://intranet.invalid/gallery/api/photos/zip?ticket=synthetic%20%2F%20ticket');
@@ -70,6 +74,8 @@ test('changing accounts retires a running batch download and clears the visible 
   vm.runInNewContext(source,{module,exports:module.exports,window,require(name) {
     if (name === './sessionToken') return session.exports;
     if (name === './videoDownloadQueue') return queue;
+    if (name === './transferStore') return { getStationScopeKey: () => 'test-station' };
+    if (name === '../utils/workspaceHeaders.mjs') return require('../src/utils/workspaceHeaders.mjs');
     if (name === './zipDownload') return {startNativeZipDownload: () => { handoffs++; }};
     assert.equal(name,'./request');
     return {request:(_path,options)=>{activeSignal = options.signal;return new Promise(resolve=>{release=resolve;});}};

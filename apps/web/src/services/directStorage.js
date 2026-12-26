@@ -13,7 +13,7 @@ async function requestJson(path, options = {}) {
   if (!getToken()) return null;
   try {
     return await request(path, {
-      method: options.method, data: options.body, timeoutMs: 15000, cache: 'no-store',
+      method: options.method, data: options.body, signal: options.signal, headers: options.headers, timeoutMs: 15000, cache: 'no-store',
       readResponse: response => response.json(),
     });
   } catch (error) {
@@ -70,30 +70,20 @@ export async function getDirectMediaUrl(photoId, variant = 'original', options =
   return entry.promise;
 }
 
-export async function startDirectZipJob({ photoIds, zipName }) {
-  if (!canAttemptDirectStorage()) return null;
-  const status = await getDirectStorageStatus();
-  if (!status || !status.eligible) return null;
-  return requestJson('/api/photos/zip-direct', {
-    method: 'POST',
-    body: { photoIds, zipName },
-  });
-}
-
-export async function getDirectZipJob(jobId) {
+export async function getDirectZipJob(jobId, { signal, headers } = {}) {
   if (!jobId || !canAttemptDirectStorage()) return null;
-  return requestJson(`/api/photos/zip-direct/${encodeURIComponent(String(jobId))}`);
+  return requestJson(`/api/photos/zip-direct/${encodeURIComponent(String(jobId))}`, { signal, headers });
 }
 
-export async function listActiveDirectZipJobs() {
+export async function listActiveDirectZipJobs({ signal, headers } = {}) {
   if (!canAttemptDirectStorage()) return [];
-  const result = await requestJson('/api/photos/zip-direct');
+  const result = await requestJson('/api/photos/zip-direct', { signal, headers });
   return result && Array.isArray(result.jobs) ? result.jobs : [];
 }
 
-export async function cancelDirectZipJob(jobId) {
+export async function cancelDirectZipJob(jobId, { headers } = {}) {
   if (!jobId || !canAttemptDirectStorage()) return null;
-  return requestJson(`/api/photos/zip-direct/${encodeURIComponent(String(jobId))}/cancel`, { method: 'POST' });
+  return requestJson(`/api/photos/zip-direct/${encodeURIComponent(String(jobId))}/cancel`, { method: 'POST', headers });
 }
 
 export function triggerDirectDownload(url) {
@@ -103,8 +93,7 @@ export function triggerDirectDownload(url) {
   // 跨域下载是否保存由签名 URL 的 Content-Disposition 决定；不要依赖 download 属性。
   anchor.rel = 'noopener';
   document.body.appendChild(anchor);
-  anchor.click();
-  anchor.remove();
+  try { anchor.click(); } finally { anchor.remove(); }
   return true;
 }
 

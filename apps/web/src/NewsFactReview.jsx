@@ -29,12 +29,14 @@ function ActivitySources({ activity }) {
   </details>;
 }
 
-export default function NewsFactReview({ check, collapsed, onCollapse }) {
+export default function NewsFactReview({ check, collapsed, onCollapse, onLocate }) {
   if (!check) return null;
   const { activity, issues = [], forbiddenHits = check.hits || [] } = check;
   const count = issues.length + forbiddenHits.length;
   if (!count && !activity) return null;
   if (count && collapsed) return <Button size="small" theme="borderless" onClick={() => onCollapse(false)}>展开待核对项</Button>;
+  const locate = issue => onLocate && <Button size="small" theme="borderless" className="news-fact-locate"
+    onClick={() => onLocate(issue)}>定位原文</Button>;
   return <section className="news-fact-review" aria-label="稿件核对" data-warnings={count > 0}>
     {count > 0 && <>
       <div className="news-fact-heading">
@@ -45,7 +47,7 @@ export default function NewsFactReview({ check, collapsed, onCollapse }) {
         {issues.map((issue, index) => {
           const ref = issue.assetId && activity?.sources?.find(s => s.assetId === issue.assetId);
           return <li key={index}>
-            <strong>{issue.message || `请核对${LABELS[issue.type] || issue.type}`}</strong>
+            <strong>{issue.target === 'title' && '标题 · '}{issue.message || `请核对${LABELS[issue.type] || issue.type}`}</strong>
             {ref ? <>
               <p><span>稿件</span>{issue.snippet || issue.found}</p>
               <p><span>依据</span>{issue.evidence || issue.expect}</p>
@@ -54,10 +56,12 @@ export default function NewsFactReview({ check, collapsed, onCollapse }) {
               {issue.message ? issue.snippet || issue.found :
                 `材料中为「${issue.expect}」${issue.found ? '，稿件中为「' + issue.found + '」' : '，请核实正文'}`}
             </p>}
+            {locate(issue)}
           </li>;
         })}
         {forbiddenHits.map((hit, index) => <li key={`word-${index}`}>
-          <strong>命中禁用词「{hit.word}」</strong><p>{hit.snippet}</p>
+          <strong>{hit.target === 'title' && '标题 · '}命中禁用词「{hit.word}」</strong><p>{hit.snippet}</p>
+          {locate(hit)}
         </li>)}
       </ul>
     </>}

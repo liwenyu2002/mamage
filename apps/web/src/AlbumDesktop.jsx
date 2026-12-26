@@ -1,7 +1,6 @@
 import GalleryGlassSelect from './folders/GalleryGlassSelect';
 import { GlassLens } from './components/liquid-glass/glass-lens';
 import { Checkbox } from './components/liquid-glass/controls/Checkbox';
-import { FolderOrderModal, PinsModal } from './folders/AlbumOrderDialogs';
 import { workspaceHeaders } from './utils/workspaceHeaders.mjs';
 import FolderBreadcrumb from './folders/FolderBreadcrumb';
 import useProjectImportStatuses from './useProjectImportStatuses';
@@ -18,6 +17,7 @@ import { IconSearch, IconChevronRight, IconGridView, IconListView,
 IconClose, IconStar, IconSimilarStack, IconSliders, IconEditStroked, IconShare, IconTrash, IconPlus } from './ui/icons';
 
 import ProjectCard from './ProjectCard';
+import { pickProjectPreviewSrc } from './utils/projectPreviewPhotos';
 import { resolveAssetUrl } from './services/request';
 import { loadAlbumDesktop, createDesktopSaver } from './services/albumDesktopService';
 import { createProject, deleteProject } from './services/projectService';
@@ -26,6 +26,7 @@ import AlbumActionBar from './AlbumActionBar';
 import { CollectionCard, AlbumShortcut, AlbumDirectory, MoveFolderDirectory } from './folders/GlassFolders';
 import FolderColumns from './folders/FolderColumns';
 import useNavigation, { useNavigationState } from './useNavigation';
+import useMaxWidth from './useMaxWidth';
 import NewShares from './NewShares';
 import { sentRecords, ShareRecordStatus, useShareRecords } from './ShareRecords';
 import { navigate, goBack, withoutParams } from './utils/navigation';
@@ -33,7 +34,7 @@ import { albumLibraryLocation } from './utils/albumLibraryLocation';
 import ScopedPhotoSearch from './ScopedPhotoSearch';
 
 import AlbumSharingStatus from './AlbumSharingStatus';
-import SharedFolderView from './SharedFolderView';
+import { getFolderShare } from './services/workspaceService';
 import { receivedFolderSharing, shareStatusLabel } from './utils/sharingStatus';
 import { workspaceShares, folderById, childFolders, folderPath, folderBranchHeight, folderMoveIssue, groupsWithAlbumIds, directFolderAlbums, groupAlbums as treeAlbums, MAX_FOLDER_DEPTH, FOLDER_DEPTH_LIMIT_MESSAGE, ROOT_DROP_ID } from './folders/folderTree';
 import './AlbumDesktop.css';
@@ -158,11 +159,17 @@ function removeDesktopFolders(groups, ids) {
   });
 }
 
+function desktopAlbumCover(album) {
+  const source = album.coverThumbUrl || album.coverUrl || album.image || pickProjectPreviewSrc(album.previewImages?.[0]);
+  return source ? resolveAssetUrl(source) : null;
+}
+
 function AlbumCard({ album, groups, onOpen, shareMeta, onPlace, placed, onMove, onShare, onDelete, pinned, onPin, dragProps, importStatus, selecting, selected, onToggle, previewScope }) {
   const group = groups.find((g) => album.groups.includes(g.id));
   const [menuOpen, setMenuOpen] = React.useState(false);
   return <div className={`desktop-album${selecting ? ' is-selecting' : ''}${selected ? ' is-selected' : ''}`} {...dragProps}>
-    <ProjectCard {...album} title={album.name} coverSrc={album.image} cover={album.image} images={album.images || []}
+    <ProjectCard {...album} title={album.name} cover={desktopAlbumCover(album)} images={album.previewImages ?? album.images}
+    previewPhotos={album.previewImages ?? album.previewPhotos} previewSeeded={Array.isArray(album.previewImages)}
     thumbnails={album.thumbnails || []} subtitle={group?.name || ''} pinned={pinned} importStatus={importStatus} previewScope={previewScope} selectionMode={selecting}
     shareMeta={shareMeta} onClick={() => selecting ? onToggle(album.id) : onOpen(album)}
     onPreviewOpen={(photo) => selecting ? onToggle(album.id) : onOpen(album, photo)} />
@@ -190,16 +197,27 @@ function ResourceResult({ Icon, kind, name, location, onOpen }) {
   </button>;
 }
 
-function DesktopContent({ initial, userId, workspaceName, organizationName, onOpen, onShare, sharingOpen, onOpenSharedFolder, onReload, sort, projectPreviews, folderStyle, footer, onSearchScopeChange, searchRequest }) {
+function DesktopContent({ initial, userId, workspaceName, organizationName, onOpen, onShare, sharingOpen, onOpenSharedFolder, onReload, sort, folderStyle, footer, onSearchScopeChange, searchRequest }) {
   const route = useNavigation();
   const params = new URL(route.url, window.location.origin).searchParams;
-  const [albums, setAlbums] = React.useState(() => {
+  const [placedAlbums, setAlbums] = React.useState(() => {
     const memberships = new Map(initial.albums.map(album => [album.id, []]));
     for (const group of initial.groups) {
       for (const id of group.projectIds) memberships.get(id)?.push(group.id);
     }
-    return initial.albums.map(album => ({ ...album, groups: memberships.get(album.id), image: album.image ? resolveAssetUrl(album.image) : null }));
+    return initial.albums.map(album => ({ ...album, groups: memberships.get(album.id), image: desktopAlbumCover(album) }));
   });
+  const sharedAlbumIds = React.useMemo(() =>
+    new Set((initial.sharedAlbums || []).map(album => Number(album.id))), [initial.sharedAlbums]);
+  // Keep the placement draft while checking visibility against the latest grants.
+  const revokedAlbumIds = React.useMemo(() => new Set(placedAlbums
+    .filter(album => album.isShared && !sharedAlbumIds.has(Number(album.id))).map(album => Number(album.id))),
+  [placedAlbums, sharedAlbumIds]);
+  const albums = React.useMemo(() => revokedAlbumIds.size
+    ? placedAlbums.filter(album => !revokedAlbumIds.has(Number(album.id))) : placedAlbums,
+  [placedAlbums, revokedAlbumIds]);
+  const revokedAlbumsRef = React.useRef(revokedAlbumIds);
+  revokedAlbumsRef.current = revokedAlbumIds;
   const [groups, setGroups] = React.useState(initial.groups);
   const [pins, setPins] = React.useState(initial.preferences.pins);
   const [sharedFolderLocations, setSharedFolderLocations] = React.useState(initial.preferences.sharedFolderLocations || {});
@@ -260,7 +278,7 @@ function DesktopContent({ initial, userId, workspaceName, organizationName, onOp
     const handledInForm = status === 'error' && creatingFolderWriteRef.current && saverRef.current.canRetry();
     setSaveStatus(handledInForm ? 'saved' : status);
     if (status === 'saved') setSaveError('');
-  });
+  }, () => revokedAlbumsRef.current);
   const canOrganize = initial.canOrganize;
   const canDeleteFolders = canOrganize && initial.canDeleteFolders === true;
   const canEditFolder = (group) => Boolean(canOrganize && group && (canDeleteFolders || group.canEdit === true ||
@@ -279,6 +297,19 @@ function DesktopContent({ initial, userId, workspaceName, organizationName, onOp
   const [placingError, setPlacingError] = React.useState('');
   const [notice, setNotice] = React.useState('');
   const [pinsModal, setPinsModal] = React.useState(false);
+  const [orderDialogs, setOrderDialogs] = React.useState(null);
+  const [orderDialogsError, setOrderDialogsError] = React.useState(false);
+  const orderDialogOpen = pinsModal || Boolean(orderModal);
+  React.useEffect(() => {
+    if (!orderDialogOpen || orderDialogs) return undefined;
+    let active = true;
+    setOrderDialogsError(false);
+    import(/* webpackChunkName: "album-order-dialogs" */ './folders/AlbumOrderDialogs').then(
+      ({ PinChoices, OrderList }) => { if (active) setOrderDialogs({ PinChoices, OrderList }); },
+      () => { if (active) setOrderDialogsError(true); },
+    );
+    return () => { active = false; };
+  }, [orderDialogOpen, orderDialogs]);
   const [appearance, setAppearance] = React.useState(null);
   const [colorsByUser, setColorsByUser] = React.useState({ [userId]: initial.preferences.colors });
   const [selectingAlbums, setSelectingAlbums] = React.useState(false);
@@ -325,7 +356,7 @@ function DesktopContent({ initial, userId, workspaceName, organizationName, onOp
       if (!deletingRef.current && !creatingFolderWriteRef.current && !savingAlbumMoveRef.current) saverRef.current.save(snapshotRef.current);
     }, 300);
     return () => clearTimeout(timer);
-  }, [groups, albums, pins, recentItems, colorsByUser, sharedFolderLocations, sharedRootAlbums, sharedRootFolders, deletingBusy]);
+  }, [groups, placedAlbums, pins, recentItems, colorsByUser, sharedFolderLocations, sharedRootAlbums, sharedRootFolders, deletingBusy]);
   React.useEffect(() => () => {
     if (!creatingFolderWriteRef.current && !savingAlbumMoveRef.current) saverRef.current.save(snapshotRef.current);
   }, []);
@@ -334,9 +365,22 @@ function DesktopContent({ initial, userId, workspaceName, organizationName, onOp
     const inDesktop = albums.some(item => item.id === Number(album.id));
     const inReceived = initial.sharedAlbums?.some(item => item.id === Number(album.id) && !item.viaFolderOnly);
     const rootView = inDesktop ? 'all' : inReceived ? 'shared' : null;
-    onOpen(album.id, photo, rootView ? { groups: savedGroups, rootView, unitId: initial.scope.unitId, desktopSort: timeSort } : null);
+    onOpen(album.id, photo, rootView ? {
+      groups: savedGroups, rootView, unitId: initial.scope.unitId, desktopSort: timeSort,
+      albumPreview: { id: album.id, title: album.name, description: album.description, originLabel: album.originLabel,
+        count: album.count, createdAt: album.createdAt, updatedAt: album.updatedAt, coverSrc: desktopAlbumCover(album) },
+    } : null);
   };
   const [directoryOpen, setDirectoryOpen] = React.useState(false);
+  const narrowDirectory = useMaxWidth(760);
+  const directoryScrollTop = React.useRef(0);
+  const restoreDirectoryScroll = React.useCallback(node => {
+    if (!node) return undefined;
+    node.scrollTop = directoryScrollTop.current;
+    return () => {
+      if (node.clientHeight) directoryScrollTop.current = node.scrollTop;
+    };
+  }, []);
   const [draggedAlbumId, setDraggedAlbumId] = React.useState(null);
   const [dropTargetId, setDropTargetId] = React.useState(null);
   const [pendingDrop, setPendingDrop] = React.useState(null);
@@ -379,15 +423,19 @@ function DesktopContent({ initial, userId, workspaceName, organizationName, onOp
   const displayGroups = React.useMemo(() => groups.map((group) => ({ ...group,
     sharing: initial.sharingStatuses ? initial.sharingStatuses.folders?.[group.id] || null : undefined })), [groups, initial.sharingStatuses]);
   const enrichedAlbums = React.useMemo(() => {
-    const previews = new Map(projectPreviews.map(preview => [Number(preview.id), preview]));
+    const latest = new Map([...(initial.sharedAlbums || []), ...initial.albums].map(album => [Number(album.id), album]));
     return albums.map(album => {
-      const preview = previews.get(Number(album.id));
+      const refreshed = latest.get(Number(album.id));
+      const media = refreshed && !(Date.parse(album.updatedAt) > Date.parse(refreshed.updatedAt)) ? {
+        coverThumbUrl: refreshed.coverThumbUrl, coverUrl: refreshed.coverUrl, image: desktopAlbumCover(refreshed),
+        previewImages: refreshed.previewImages, count: refreshed.count ?? album.count, updatedAt: refreshed.updatedAt ?? album.updatedAt,
+      } : {};
       return {
-        ...(preview ? { ...preview, ...album, image: preview.coverSrc || album.image, images: preview.images || album.images, thumbnails: preview.thumbnails || album.thumbnails } : album),
+        ...album, ...media,
         sharing: initial.sharingStatuses ? initial.sharingStatuses.albums?.[album.id] || null : undefined
       };
     });
-  }, [albums, projectPreviews, initial.sharingStatuses]);
+  }, [albums, initial.albums, initial.sharedAlbums, initial.sharingStatuses]);
   const matches = enrichedAlbums.filter(album => (!searchPlan.year || album.year === searchPlan.year)
     && (!searchPlan.text || album.name.includes(searchPlan.text))
     && (!album.isShared || album.groups.length || sharedRootAlbums.includes(Number(album.id)))
@@ -538,6 +586,7 @@ function DesktopContent({ initial, userId, workspaceName, organizationName, onOp
   };
   const saveOrganization = async () => {
     if (!organizing || !canOrganize || organizingBusy || !saverRef.current.canRetry()) return;
+    if (!sharedAlbumIds.has(Number(organizing.id))) {setOrganizing(null);return;}
     const name = organizingRoot ? '' : organizingNewFolder.trim();
     const id = name ? `group-${Date.now()}-${Math.random().toString(36).slice(2, 8)}` : null;
     const targets = organizingRoot ? [] : [...new Set([...checked, ...(id ? [id] : [])])];
@@ -546,7 +595,7 @@ function DesktopContent({ initial, userId, workspaceName, organizationName, onOp
     const nextGroups = id ? [...groups, { ...COLORS[groups.length % COLORS.length], id, name, parentId: null, kind: 'manual',
       createdBy: Number(userId), canEdit: true, layout: 'mosaic', symbol: 'grid', projectIds: [] }] : groups;
     const placed = { ...(existing || organizing), image: organizing.image ? resolveAssetUrl(organizing.image) : null, groups: targets };
-    const nextAlbums = [...albums.filter((album) => album.id !== placed.id),
+    const nextAlbums = [...placedAlbums.filter((album) => album.id !== placed.id),
     ...(organizingRoot || targets.length ? [placed] : [])];
     // 共享相册放到第一级要单独记一份，否则刷新后没有落点。
     const nextRootAlbums = organizingRoot ? [...new Set([...sharedRootAlbums, Number(placed.id)])] :
@@ -988,7 +1037,7 @@ function DesktopContent({ initial, userId, workspaceName, organizationName, onOp
     }
   }, [activeSection, visiblePins.length, setJumpRequest]);
   const receivedCount = receivedAlbums.length + receivedFolders.length;
-  const directory = <AlbumDirectory onOpenShares={() => selectView('shared')}
+  const directory = <AlbumDirectory onOpenShares={() => selectView('shared')} scrollRef={restoreDirectoryScroll}
   sharesByParent={sharesByParent} onOpenSharedFolder={id => {setDirectoryOpen(false);onOpenSharedFolder?.(id);}}
   sharesCount={receivedCount} groups={groups} albums={albums} showPins={visiblePins.length > 0} selected={selected} view={view} isDesktop={home} activeSection={activeSection}
   onView={selectView} onJump={jumpToSection} onSelect={selectGroup} workspaceName={workspaceName} organizationName={organizationName} canOrganize={canOrganize}
@@ -1073,7 +1122,9 @@ function DesktopContent({ initial, userId, workspaceName, organizationName, onOp
 
   return <div className={`album-desktop acp-page acp-smart-page acp-layout-sidebar acp-refined acp-folders has-collection-toolbar${columnBrowsing ? ' acp-column-mode' : ''}${draggedFolderId ? ' is-dragging-folder' : ''}${draggedAlbumId !== null ? ' is-dragging-album' : ''}${sortSource ? ' is-sorting' : ''}`}>
     <div className="acp-workspace">
-      {!columnBrowsing && <aside className="acp-sidebar"><div className="acp-sidebar-directory" data-glass="readable">{directory}</div></aside>}
+      {!columnBrowsing && !narrowDirectory && <aside className="acp-sidebar">
+        {!directoryOpen && <div className="acp-sidebar-directory" data-glass="readable">{directory}</div>}
+      </aside>}
       <main className={home ? "acp-main is-workspace-home" : "acp-main"} ref={mainRef} id="desktop" data-desktop-section="desktop">
         {!columnBrowsing && <>
           {currentGroup && <FolderBreadcrumb path={currentPath} ancestorsOnly onSelect={selectGroup} getDropProps={getGroupDropProps}
@@ -1148,12 +1199,12 @@ function DesktopContent({ initial, userId, workspaceName, organizationName, onOp
                 <div className="acp-section-heading"><h2>相册 <small>{receivedAlbums.length}</small></h2></div>
                 <div className="acp-section-content"><div className="acp-albums">
                   {receivedAlbums.map((album) => {
-                    const placed = albums.find(item => item.id === album.id);
+                    const placed = enrichedAlbums.find(item => item.id === album.id);
                     return <AlbumCard key={album.id} album={placed || { ...album, groups: [], isShared: true }} groups={[]} onOpen={setOpened}
                     onPin={togglePin} pinned={pins.includes('album:' + album.id)}
                     onPlace={canOrganize && (!placed || placed.isShared) ? addSharedAlbum : undefined}
                     placed={Boolean(placed)} onMove={placed && !placed.isShared && canOrganize ? openAlbumMove : undefined}
-                    shareMeta={shareSource(album)} />;
+                    previewScope={initial.scope} shareMeta={shareSource(album)} />;
                   })}
                 </div></div>
               </section> : null}
@@ -1181,7 +1232,7 @@ function DesktopContent({ initial, userId, workspaceName, organizationName, onOp
                     return <AlbumCard key={item.album.id} album={owned || item.album} groups={owned ? groups : []}
                     onOpen={setOpened} shareMeta={item.meta} onPin={owned ? togglePin : undefined}
                     pinned={pins.includes(`album:${item.album.id}`)}
-                    onMove={owned && canOrganize ? openAlbumMove : undefined} />;
+                    onMove={owned && canOrganize ? openAlbumMove : undefined} previewScope={initial.scope} />;
                   })}
               </div></div> : null}
               <ShareRecordStatus records={sentShares} onRetry={refreshSent} desktop
@@ -1315,7 +1366,8 @@ function DesktopContent({ initial, userId, workspaceName, organizationName, onOp
       </div>}
     </MotionModal>
     {notice && <div className="acp-toast" role="status">{notice}</div>}
-    <MotionModal title="相册目录" visible={directoryOpen} onCancel={() => setDirectoryOpen(false)} width={320} className="acp-directory-modal" footer={null}>{directory}</MotionModal>
+    <MotionModal title="相册目录" visible={directoryOpen} onCancel={() => setDirectoryOpen(false)} width={320}
+      className="acp-directory-modal" footer={null}>{directoryOpen && directory}</MotionModal>
     <MotionModal title="移动相册到…" visible={Boolean(pickedAlbum)} onCancel={() => {if (!albumMoveBusy) setAlbumMovePicker(null);}}
       closable={!albumMoveBusy} lockWhilePending width={460} okText="移动"
       onOk={() => confirmAlbumMove(pickedAlbum, albumMovePicker?.sourceId, albumMovePicker?.targetId)}
@@ -1406,10 +1458,15 @@ function DesktopContent({ initial, userId, workspaceName, organizationName, onOp
         {placingError && <p className="shared-folder-error" role="alert">{placingError}</p>}
       </div>}
     </MotionModal>
-    <PinsModal visible={pinsModal} onClose={() => setPinsModal(false)} options={pinOptionsByKey} pins={visiblePins}
-      onToggle={togglePin} onMove={(key, step) => moveOne('pins', key, step)} />
-    <FolderOrderModal title="调整文件夹顺序" visible={Boolean(orderModal)} onClose={() => setOrderModal(null)}
-      items={orderLists.collections} onMove={(id, step) => moveOne('collections', id, step)} />
+    <MotionModal title="我的置顶" visible={pinsModal} onCancel={() => setPinsModal(false)} width={580} footer={null}>
+      {orderDialogs ? <orderDialogs.PinChoices options={pinOptionsByKey} pins={visiblePins}
+        onToggle={togglePin} onMove={(key, step) => moveOne('pins', key, step)} /> : <OrderDialogStatus failed={orderDialogsError} />}
+    </MotionModal>
+    <MotionModal title="调整文件夹顺序" visible={Boolean(orderModal)} onCancel={() => setOrderModal(null)}
+      width={480} className="acp-order-modal" footer={null}>
+      {orderDialogs ? <orderDialogs.OrderList items={orderLists.collections}
+        onMove={(id, step) => moveOne('collections', id, step)} /> : <OrderDialogStatus failed={orderDialogsError} />}
+    </MotionModal>
     <MotionModal title="我的文件夹外观" visible={Boolean(appearanceGroup)} onCancel={() => setAppearance(null)} width={540} footer={null}>
       {appearanceGroup && <div className="acp-appearance-form"><div className="acp-appearance-heading"><strong>{appearanceGroup.name}</strong><span>仅自己可见</span></div>
         <div className="acp-appearance-colors"><div className="acp-color-options" role="radiogroup" aria-label="容器底色">{COLLECTION_COLORS.map((color) => <button key={color.color} role="radio" aria-checked={appearance.color === color.color} aria-label={color.name} title={color.name} style={{ background: color.color }} onClick={() => setAppearance((old) => ({ ...old, color: color.color }))} />)}</div>
@@ -1420,26 +1477,79 @@ function DesktopContent({ initial, userId, workspaceName, organizationName, onOp
   </div>;
 }
 
-export default function AlbumDesktop({ currentUser, workspaceInfo, onOpen, onShare, sharingOpen, sort, projectPreviews = [], folderStyle = 'glass', footer, onSearchScopeChange, searchRequest }) {
+function OrderDialogStatus({ failed }) {
+  return failed ? <p role="alert">管理工具加载失败，请关闭后重试</p> : <p role="status">正在加载管理工具…</p>;
+}
+
+function SharedFolderRoute({ shareId, onOpen, onBack, folderStyle, previewScope }) {
+  const [view, setView] = React.useState(null);
+  const [data, setData] = React.useState(null);
+  const [error, setError] = React.useState('');
+  React.useEffect(() => {
+    let active = true, pending;
+    const headers = workspaceHeaders(previewScope.unitId);
+    const load = async () => {
+      pending?.abort();
+      pending = new AbortController();
+      const { signal } = pending;
+      try {
+        const result = await getFolderShare(shareId, { headers, signal });
+        if (!signal.aborted) { setData(result); setError(''); }
+      } catch (err) {
+        if (!signal.aborted) {
+          setData(null);
+          setError(err.status === 404 ? '共享已失效，或你没有访问权限' : '共享文件夹加载失败，请重试');
+        }
+      }
+    };
+    const visible = () => { if (!document.hidden) void load(); };
+    void load();
+    import(/* webpackChunkName: "shared-folder-view" */ './SharedFolderView').then(
+      ({ default: View }) => { if (active) setView({ View }); },
+      () => { if (active) setView({ failed: true }); },
+    );
+    const timer = setInterval(visible, 30000);
+    document.addEventListener('visibilitychange', visible);
+    return () => {
+      active = false;
+      pending?.abort();
+      clearInterval(timer);
+      document.removeEventListener('visibilitychange', visible);
+    };
+  }, [shareId, previewScope.unitId]);
+
+  if (error || view?.failed) return <div className="desktop-load-state" role="alert">
+    <p>{error || '共享文件夹加载失败，请重试'}</p><Button onClick={onBack}>返回小组空间</Button>
+  </div>;
+  if (!data || !view) return <div className="desktop-load-state" role="status">正在加载共享文件夹…</div>;
+  return <view.View data={data} shareId={shareId} onOpen={onOpen} onBack={onBack} folderStyle={folderStyle} previewScope={previewScope} />;
+}
+
+export default function AlbumDesktop({ currentUser, workspaceInfo, workspaceId = workspaceInfo?.activeUnitId ?? currentUser?.activeUnitId,
+  onOpen, onShare, sharingOpen, sort, folderStyle = 'glass', footer, onSearchScopeChange, searchRequest }) {
   const route = useNavigation();
+  const unitId = workspaceId === undefined ? undefined : Number(workspaceId) || null;
   const [initial, setInitial] = React.useState(null);
   const [error, setError] = React.useState('');
   const [reload, setReload] = React.useState(0);
   const previousSharingOpen = React.useRef(sharingOpen);
   const sharedFolderId = new URL(route.url, window.location.origin).searchParams.get('sharedFolder');
   const showingSharedFolder = Boolean(sharedFolderId);
+  const sharedPreviewScope = React.useMemo(() => ({
+    userId: currentUser?.id, organizationId: currentUser?.organization_id, unitId,
+  }), [currentUser?.id, currentUser?.organization_id, unitId]);
   const openSharedFolder = (id) => navigate(albumLibraryLocation(window.location.href, { shareId: id }));
   const closeSharedFolder = () => {
     goBack(withoutParams(window.location.href, ['sharedFolder', 'sharedPath']));
   };
   React.useEffect(() => {
-    if (showingSharedFolder) return undefined;
+    if (showingSharedFolder || unitId === undefined) return undefined;
     let active = true;setInitial(null);setError('');
     loadAlbumDesktop().then((data) => {if (active) setInitial(data);}).catch((err) => {if (active) setError(err?.message || '桌面加载失败');});
     return () => {active = false;};
-  }, [currentUser?.id, workspaceInfo?.activeUnitId, reload, showingSharedFolder]);
+  }, [currentUser?.id, unitId, reload, showingSharedFolder]);
   React.useEffect(() => {
-    if (showingSharedFolder) return undefined;
+    if (showingSharedFolder || unitId === undefined) return undefined;
     let active = true,sequence = 0;
     const refresh = async () => {
       if (sharingOpen || document.hidden) return;
@@ -1449,20 +1559,22 @@ export default function AlbumDesktop({ currentUser, workspaceInfo, onOpen, onSha
         if (active && requestId === sequence) setInitial((old) => old && Number(old.scope.userId) === Number(data.scope.userId) &&
         Number(old.scope.organizationId) === Number(data.scope.organizationId) &&
         Number(old.scope.unitId || 0) === Number(data.scope.unitId || 0) ?
-        { ...old, sharingStatuses: data.sharingStatuses, sharedFolders: data.sharedFolders, sharedAlbums: data.sharedAlbums } : old);
+        { ...old, albums: data.albums, sharingStatuses: data.sharingStatuses, sharedFolders: data.sharedFolders, sharedAlbums: data.sharedAlbums } : old);
       } catch (_) {/* Keep the last confirmed state if the workspace cannot be refreshed. */}
     };
     if (previousSharingOpen.current && !sharingOpen) void refresh();
     previousSharingOpen.current = sharingOpen;
     document.addEventListener('visibilitychange', refresh);
     return () => {active = false;document.removeEventListener('visibilitychange', refresh);};
-  }, [currentUser?.id, workspaceInfo?.activeUnitId, sharingOpen, showingSharedFolder]);
-  if (sharedFolderId) return <SharedFolderView shareId={sharedFolderId} onOpen={onOpen} onBack={closeSharedFolder} folderStyle={folderStyle} />;
+  }, [currentUser?.id, unitId, sharingOpen, showingSharedFolder]);
+  if (sharedFolderId) return unitId === undefined ? <DesktopSkeleton /> :
+    <SharedFolderRoute key={JSON.stringify([sharedFolderId, sharedPreviewScope])} shareId={sharedFolderId}
+      onOpen={onOpen} onBack={closeSharedFolder} folderStyle={folderStyle} previewScope={sharedPreviewScope} />;
   if (error) return <div className="desktop-load-state" role="alert"><p>{error}</p><Button onClick={() => setReload((n) => n + 1)}>重新加载</Button></div>;
   if (!initial) return <DesktopSkeleton />;
   const workspaceName = workspaceInfo?.units?.find((unit) => Number(unit.id) === Number(workspaceInfo.activeUnitId))?.name || '历史相册';
-  return <DesktopContent footer={footer} key={`${currentUser.id}-${workspaceInfo?.activeUnitId || 'legacy'}-${reload}`} initial={initial} userId={String(currentUser.id)} workspaceName={workspaceName}
+  return <DesktopContent footer={footer} key={`${currentUser.id}-${unitId || 'legacy'}-${reload}`} initial={initial} userId={String(currentUser.id)} workspaceName={workspaceName}
   organizationName={currentUser.organizationName || currentUser.organization_name || '当前组织'} onOpen={onOpen} onShare={onShare} sharingOpen={sharingOpen} onOpenSharedFolder={openSharedFolder}
-  onReload={() => setReload((n) => n + 1)} sort={sort} projectPreviews={projectPreviews} folderStyle={folderStyle}
+  onReload={() => setReload((n) => n + 1)} sort={sort} folderStyle={folderStyle}
   onSearchScopeChange={onSearchScopeChange} searchRequest={searchRequest} />;
 }

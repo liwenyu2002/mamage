@@ -6,6 +6,7 @@ import { assertCurrentSession, getToken, sessionHeaders } from './sessionToken';
 // src/services/photoService.js
 import { request, BASE_URL } from './request';
 import { fetchLatestByType, fetchRandomByProject, getPhotoById, searchPhotos } from './photoQueryService';
+import { createClientRequestId } from '../utils/clientRequestId';
 import { MAX_VIDEO_UPLOAD_BYTES, MAX_VIDEO_UPLOAD_TEXT, MAX_VIDEO_API_FALLBACK_BYTES } from '../constants/videoUpload';
 
 // 默认串行(并发 1，原 4)：公网经 cloudflared 慢隧道(~0.37MB/s)上传，多张并发会把带宽切分，
@@ -255,9 +256,9 @@ function readHeader(headersText, name) {
 }
 
 async function requestWithUploadProgress({ url, method = 'POST', headers = {}, body, withCredentials = false,
-  onProgress, onUploadComplete, confirmationTimeoutMs = UPLOAD_CONFIRMATION_TIMEOUT_MS }) {
+  onProgress, onUploadComplete, signal, confirmationTimeoutMs = UPLOAD_CONFIRMATION_TIMEOUT_MS }) {
   if (typeof XMLHttpRequest === 'undefined') {
-    const deadline = requestDeadline(undefined, UPLOAD_IDLE_TIMEOUT_MS + confirmationTimeoutMs);
+    const deadline = requestDeadline(signal, UPLOAD_IDLE_TIMEOUT_MS + confirmationTimeoutMs);
     try {
       const resp = await fetch(url, {
         method,
@@ -269,7 +270,8 @@ async function requestWithUploadProgress({ url, method = 'POST', headers = {}, b
       onUploadComplete?.();
       const responseText = await resp.text();
       emitUploadProgress(onProgress, { loaded: 1, total: 1 });
-      return { status: resp.status, statusText: resp.statusText, responseText, headers: '' };
+      const headersText = Array.from(resp.headers, ([name, value]) => `${name}: ${value}`).join('\r\n');
+      return { status: resp.status, statusText: resp.statusText, responseText, headers: headersText };
     } catch (error) {
       throw deadline.error(error);
     } finally {
@@ -286,6 +288,15 @@ async function requestWithUploadProgress({ url, method = 'POST', headers = {}, b
         reject(Object.assign(new Error(message), { status: 0 }));
         xhr.abort();
       }, timeoutMs);
+    }
+    function cleanup() {
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', cancel);
+    }
+    function cancel() {
+      cleanup();
+      reject(signal.reason);
+      xhr.abort();
     }
     xhr.open(method, url, true);
     xhr.withCredentials = !!withCredentials;
@@ -308,7 +319,7 @@ async function requestWithUploadProgress({ url, method = 'POST', headers = {}, b
       onUploadComplete?.();
     };
     xhr.onload = () => {
-      clearTimeout(timer);
+      cleanup();
       resolve({
         status: xhr.status,
         statusText: xhr.statusText,
@@ -317,21 +328,23 @@ async function requestWithUploadProgress({ url, method = 'POST', headers = {}, b
       });
     };
     xhr.onerror = () => {
-      clearTimeout(timer);
+      cleanup();
       const err = new Error('Network error during upload');
       err.status = xhr.status || 0;
       err.body = xhr.responseText || '';
       reject(err);
     };
     xhr.onabort = () => {
-      clearTimeout(timer);
+      cleanup();
       reject(new Error('上传请求已取消'));
     };
+    if (signal?.aborted) return cancel();
+    signal?.addEventListener('abort', cancel, { once: true });
     armTimer(UPLOAD_IDLE_TIMEOUT_MS, '上传传输超时');
     try {
       xhr.send(body);
     } catch (error) {
-      clearTimeout(timer);
+      cleanup();
       reject(error);
     }
   });
@@ -889,7 +902,123 @@ async function uploadViaDirectCos(file, fields, { onProgress, uploadApiBase = ''
   }
 }
 
-async function uploadViaApi(formData, { onProgress, file, uploadApiBase = '' } = {}) {
+const ordinaryPhotoRequests = new WeakMap();
+
+// File identity separates two selections of the same local filename.
+function resetPhotoUploadIntent(file) {
+  const intent = ordinaryPhotoRequests.get(file);
+  ordinaryPhotoRequests.delete(file);
+  intent?.active?.controller.abort();
+}
+
+function photoUploadScope() {
+  const token = getToken();
+  const headers = sessionHeaders(token);
+  const workspace = Object.entries(headers).find(([name]) => name.toLowerCase() === 'x-mamage-unit-id')?.[1];
+  return { token, headers, workspace };
+}
+
+function matchingPhotoUploadIntent(file, signature, scope) {
+  const previous = ordinaryPhotoRequests.get(file);
+  return previous?.signature === signature && previous.token === scope.token && previous.workspace === scope.workspace
+    ? previous : null;
+}
+
+function assertPhotoUploadScope(scope) {
+  assertCurrentSession(scope.token);
+  if (photoUploadScope().workspace !== scope.workspace) {
+    throw new Error('工作区已切换，请在当前工作区重新确认上传');
+  }
+}
+
+function isRetryablePhotoUploadError(error) {
+  return [0, 408, 502, 503, 504, 524].includes(error.status)
+    || (!error.status && error.name === 'TypeError');
+}
+
+const MAX_PHOTO_RETRY_WAIT_MS = 10000;
+
+function photoRetryAfterMs(value, now) {
+  if (!value) return 2000;
+  const delay = /^\d+$/.test(value) ? Number(value) * 1000 : Date.parse(value) - now;
+  return Number.isFinite(delay) ? Math.max(1000, delay) : 2000;
+}
+
+async function waitForPhotoRetry(intent, file, onProgress, controller) {
+  const remaining = intent.retryAt - Date.now();
+  if (!(remaining > 0)) return;
+  if (remaining > MAX_PHOTO_RETRY_WAIT_MS) throw intent.busyError;
+  const { signal } = controller;
+  await new Promise((resolve, reject) => {
+    let waiting = true;
+    const finish = () => {
+      waiting = false;
+      signal.removeEventListener('abort', stop);
+    };
+    const stop = () => {
+      clearTimeout(timer);
+      finish();
+      reject(signal.reason);
+    };
+    const timer = setTimeout(() => { finish(); resolve(); }, remaining);
+    signal.addEventListener('abort', stop, { once: true });
+    emitUploadProgress(onProgress, {
+      file, phase: 'retry-wait',
+      cancelRetry() {
+        if (waiting) controller.abort(Object.assign(new Error('已取消等待，可手动重试'), { name: 'AbortError' }));
+      },
+    });
+  });
+}
+
+async function uploadOrdinaryPhoto(file, formData, signature, scope, options) {
+  assertPhotoUploadScope(scope);
+  const intent = matchingPhotoUploadIntent(file, signature, scope)
+    || { signature, token: scope.token, workspace: scope.workspace, id: createClientRequestId() };
+  if (intent.active) return intent.active.promise;
+  formData.set('clientRequestId', intent.id);
+
+  const controller = new AbortController();
+  const { signal } = controller;
+  ordinaryPhotoRequests.set(file, intent);
+  async function send() {
+    for (let attempt = 0; ; attempt++) {
+      signal.throwIfAborted();
+      await waitForPhotoRetry(intent, file, options.onProgress, controller);
+      signal.throwIfAborted();
+      assertPhotoUploadScope(scope);
+      try {
+        const receipt = await uploadViaApi(formData, { ...options, file, headers: scope.headers, signal });
+        signal.throwIfAborted();
+        assertPhotoUploadScope(scope);
+        if (ordinaryPhotoRequests.get(file) === intent) ordinaryPhotoRequests.delete(file);
+        return receipt;
+      } catch (error) {
+        signal.throwIfAborted();
+        const busy = error.status === 409 && readErrorBody(error)?.error === 'UPLOAD_REQUEST_BUSY';
+        if (!busy && !isRetryablePhotoUploadError(error)) throw error;
+        if (busy) {
+          const now = Date.now();
+          intent.retryAt = now + photoRetryAfterMs(error.retryAfter, now);
+          error.userMessage = '服务器仍在处理同一次上传，请稍后重试';
+          intent.busyError = error;
+        }
+        if (attempt === 0) continue;
+        // A lost receipt remains retryable with the original key.
+        delete error.uploadCompletionUnknown;
+        if (!busy) error.userMessage = '上传暂未确认，可重试同一次上传';
+        throw error;
+      }
+    }
+  }
+
+  const promise = Promise.resolve().then(send);
+  intent.active = { controller, promise };
+  try { return await promise; }
+  finally { delete intent.active; }
+}
+
+async function uploadViaApi(formData, { onProgress, file, uploadApiBase = '', headers, signal } = {}) {
   const target = file || formData.get('file');
   const path = isVideoFile(target) ? '/api/upload/video' : '/api/upload/photo';
   let total = target.size;
@@ -904,7 +1033,7 @@ async function uploadViaApi(formData, { onProgress, file, uploadApiBase = '' } =
   try {
     const response = await requestWithUploadProgress({
       url:resolveUploadApiUrl(path, uploadApiBase), method:'POST', body:formData,
-      headers:sessionHeaders(getToken()), withCredentials:true,
+      headers:headers || sessionHeaders(getToken()), withCredentials:true, signal,
       onProgress:event => {
         if (event.total) total = event.total;
         if (total && event.loaded >= total) finishTransfer();
@@ -917,6 +1046,7 @@ async function uploadViaApi(formData, { onProgress, file, uploadApiBase = '' } =
       const error = new Error(`上传请求失败（${response.status}）`);
       error.status = response.status;
       error.body = response.responseText;
+      if (response.status === 409 && response.headers) error.retryAfter = readHeader(response.headers, 'retry-after');
       throw error;
     }
     transferred = true;
@@ -924,6 +1054,7 @@ async function uploadViaApi(formData, { onProgress, file, uploadApiBase = '' } =
     emitUploadProgress(onProgress, {file:target, phase:'done', status:'fulfilled', loaded:total, total});
     return receipt;
   } catch (error) {
+    signal?.throwIfAborted();
     // Fetch does not expose upload progress, so a transport failure may happen after registration.
     const mayHaveTransferred = transferred || typeof XMLHttpRequest === 'undefined';
     if (error.status >= 500 || (mayHaveTransferred && (!error.status || error.status === 408))) {
@@ -1206,9 +1337,22 @@ async function uploadPhotos(formDataOrObj, { onProgress, batchRoute } = {}) {
   }
   const limitError = getUploadFileLimitError(file);
   if (limitError) throw limitError;
-  const uploadApiBase = await getUploadApiBase();
   const video = isVideoFile(file);
-  if (video || (!batchRoute?.photoProxy && canTryDirectUpload(file))) {
+  const scope = video ? null : photoUploadScope();
+  let photoForm, signature, previous;
+  if (scope) {
+    // Snapshot the actual multipart fields before probing the route or starting a direct attempt.
+    photoForm = new FormData();
+    for (const [key, value] of formData) {
+      if (key !== 'clientRequestId') photoForm.append(key, value);
+    }
+    signature = JSON.stringify(Array.from(photoForm).filter(([key]) => key !== 'file'));
+    previous = matchingPhotoUploadIntent(file, signature, scope);
+    if (!previous) resetPhotoUploadIntent(file);
+  }
+  const uploadApiBase = await getUploadApiBase();
+  if (scope) assertPhotoUploadScope(scope);
+  if (video || (!previous && !batchRoute?.photoProxy && canTryDirectUpload(file))) {
     const direct = video ? uploadViaDirectVideo : uploadViaDirectCos;
     try {
       return await direct(file, fields, {onProgress, uploadApiBase});
@@ -1226,10 +1370,11 @@ async function uploadPhotos(formDataOrObj, { onProgress, batchRoute } = {}) {
       emitUploadProgress(onProgress, {file, phase:'fallback', loaded:0, total:file.size});
     }
   }
-  return uploadViaApi(formData, {onProgress, file, uploadApiBase});
+  if (video) return uploadViaApi(formData, {onProgress, file, uploadApiBase});
+  return uploadOrdinaryPhoto(file, photoForm, signature, scope, {onProgress, uploadApiBase});
 }
 
-async function uploadPhotoFiles(files, { projectId, timelineSectionId, title, type, tags, concurrency = DEFAULT_UPLOAD_CONCURRENCY, onProgress, batchRoute = {} } = {}) {
+async function uploadPhotoFiles(files, { projectId, timelineSectionId, title, description, type, tags, concurrency = DEFAULT_UPLOAD_CONCURRENCY, onProgress, batchRoute = {} } = {}) {
   return mapConcurrent(files, Number(concurrency) || DEFAULT_UPLOAD_CONCURRENCY, async (file, index) => {
     const report = (event) => emitUploadProgress(onProgress, {
       ...(event || {}),
@@ -1251,7 +1396,7 @@ async function uploadPhotoFiles(files, { projectId, timelineSectionId, title, ty
         loaded: 0,
         total: file && file.size ? file.size : 0
       });
-      const response = await uploadPhotos({ file, projectId, timelineSectionId, title, type, tags }, { onProgress: report, batchRoute });
+      const response = await uploadPhotos({ file, projectId, timelineSectionId, title, description, type, tags }, { onProgress: report, batchRoute });
       report({
         phase: 'done',
         status: 'fulfilled'
@@ -1342,6 +1487,7 @@ export {
   getUploadFileLimitError,
   uploadPhotos,
   uploadPhotoFiles,
+  resetPhotoUploadIntent,
   warmUploadApiProbe,
   deletePhotos,
   startGroupRescue,

@@ -1,5 +1,5 @@
 import React from 'react';
-import { ChartColumn, Code, Copy, Download, Ellipsis, Eye, FileUp, LayoutGrid, LoaderCircle,
+import { ChartColumn, ClipboardCheck, Code, Copy, Download, Ellipsis, Eye, FileUp, LayoutGrid, Link, LoaderCircle,
   ScanLine, SlidersHorizontal, Smartphone, Text } from 'lucide-react';
 import { computeDocStats } from './docModel.js';
 import NumInput from './NumInput.jsx';
@@ -13,7 +13,17 @@ const MORE_ACTIONS = [
   { key: 'download', label: '下载图片包', icon: Download },
   { key: 'markdown', label: '复制 Markdown', icon: Text },
   { key: 'svg', label: '复制 SVG 源码', icon: Code },
+  { key: 'samples', label: '样稿来源', icon: Link },
   { key: 'draft', label: '发送到草稿箱（即将开放）', icon: FileUp, disabled: true },
+];
+
+const COMPACT_ACTIONS = [
+  { tool: 'props', label: '全局属性', icon: SlidersHorizontal },
+  { tool: 'stats', label: '全文统计', icon: ChartColumn },
+  { tool: 'aids', label: '编辑辅助', icon: ScanLine },
+  { key: 'articlePreview', label: '推文预览', icon: Eye },
+  { key: 'mobilePreview', label: '手机预览', icon: Smartphone },
+  ...MORE_ACTIONS,
 ];
 
 function RailButton({ label, shortLabel, name = label, icon: Icon, className = '', busy, ...props }) {
@@ -30,21 +40,23 @@ function Toggle({ label, on, onChange }) {
 }
 
 export default function ComposerToolRail({
-  doc, layoutMode, onToggleLayout, editAids, onEditAids, body, accent, page, onGlobalProps, publish,
+  compact, editingTools, doc, layoutMode, onToggleLayout, editAids, onEditAids, body, accent, page, onGlobalProps, publish,
 }) {
   const [openTool, setOpenTool] = React.useState(null);
   const rootRef = React.useRef(null);
   const menuRef = React.useRef(null);
+  const panelRef = React.useRef(null);
   const menuId = React.useId();
   const focusTrigger = React.useCallback(() => {
-    rootRef.current?.querySelector('.ctr-icon[aria-expanded="true"]')?.focus({ preventScroll: true });
-  }, []);
+    rootRef.current?.querySelector('.ctr-icon[aria-expanded="true"]')?.focus({ preventScroll: !compact });
+  }, [compact]);
 
   React.useEffect(() => {
     if (!openTool) return undefined;
-    const onDown = event => { if (!rootRef.current?.contains(event.target)) setOpenTool(null); };
+    const onDown = event => { if (!compact && !rootRef.current?.contains(event.target)) setOpenTool(null); };
     const onKey = event => {
       if (event.key !== 'Escape' || event.isComposing) return;
+      if (compact && !rootRef.current?.contains(event.target)) return;
       focusTrigger();
       setOpenTool(null);
     };
@@ -54,10 +66,11 @@ export default function ComposerToolRail({
       document.removeEventListener('pointerdown', onDown);
       document.removeEventListener('keydown', onKey);
     };
-  }, [openTool, focusTrigger]);
+  }, [openTool, focusTrigger, compact]);
   React.useEffect(() => {
-    if (openTool === 'more') menuRef.current?.querySelector('button:not(:disabled)')?.focus({ preventScroll: true });
-  }, [openTool]);
+    if (openTool === 'more') menuRef.current?.querySelector('button:not(:disabled)')?.focus({ preventScroll: !compact });
+    else if (compact && openTool) panelRef.current?.focus();
+  }, [openTool, compact]);
 
   const b = body || {};
   const aids = editAids || {};
@@ -95,38 +108,50 @@ export default function ComposerToolRail({
 
   return (
     <aside className="ctr-rail" aria-label="排版工具栏" ref={rootRef}
-      onBlur={event => { if (event.relatedTarget && !event.currentTarget.contains(event.relatedTarget)) setOpenTool(null); }}>
+      onBlur={event => { if (!compact && event.relatedTarget && !event.currentTarget.contains(event.relatedTarget)) setOpenTool(null); }}>
       <div className="ctr-dock mamage-overlay-glass" data-glass-host="">
-        <OverlayGlass />
-        <div className="ctr-group" role="group" aria-label="编辑工具">
+        {!compact ? <OverlayGlass /> : null}
+        {compact ? <div role="group" aria-label="编辑工具" onClick={() => setOpenTool(null)}>{editingTools}</div> : <div className="ctr-group" role="group" aria-label="编辑工具">
           <RailButton label="布局" name="布局模式" icon={LayoutGrid} aria-pressed={layoutMode}
             onClick={() => { onToggleLayout(!layoutMode); setOpenTool(null); }} />
           <RailButton label="属性" name="全局属性" icon={SlidersHorizontal} aria-expanded={openTool === 'props'} onClick={() => toggleTool('props')} />
           <RailButton label="统计" name="全文统计" icon={ChartColumn} aria-expanded={openTool === 'stats'} onClick={() => toggleTool('stats')} />
           <RailButton label="辅助" name="编辑辅助" icon={ScanLine} aria-expanded={openTool === 'aids'} onClick={() => toggleTool('aids')} />
-        </div>
-        <div className="ctr-group" role="group" aria-label="发布操作">
+        </div>}
+        <div className="ctr-group ctr-group--publish" role="group" aria-label="发布操作">
+          <RailButton label="交稿检查" shortLabel="检查" name="交稿前检查" icon={ClipboardCheck} aria-haspopup="dialog"
+            onClick={() => runPublish(publish.check)} />
           <RailButton label="复制推文" shortLabel="复制" name="复制到公众号" icon={Copy} className="is-primary" onClick={() => runPublish(publish.copy)} />
-          <RailButton label="推文预览" shortLabel="推文" icon={Eye} onClick={() => runPublish(publish.articlePreview)} />
-          <RailButton label="手机预览" shortLabel="扫码" icon={Smartphone} busy={publish.mobilePending} onClick={() => runPublish(publish.mobilePreview)} />
+          {!compact ? <>
+            <RailButton label="推文预览" shortLabel="推文" icon={Eye} onClick={() => runPublish(publish.articlePreview)} />
+            <RailButton label="手机预览" shortLabel="扫码" icon={Smartphone} busy={publish.mobilePending}
+              onClick={() => runPublish(publish.mobilePreview)} />
+          </> : null}
           <RailButton label="更多" icon={Ellipsis} aria-haspopup="menu" aria-controls={openTool === 'more' ? menuId : undefined}
-            aria-expanded={openTool === 'more'} onClick={() => toggleTool('more')} />
+            aria-expanded={compact ? Boolean(openTool) : openTool === 'more'}
+            onClick={() => compact && openTool ? setOpenTool(null) : toggleTool('more')} />
         </div>
 
         {openTool === 'more' ? <div className="ctr-panel ctr-menu mamage-overlay-glass" data-glass-host="" ref={menuRef} id={menuId}
-          role="menu" aria-label="更多发布操作" onKeyDown={onMenuKey}>
-          <OverlayGlass />
-          {MORE_ACTIONS.map(({ key, label, icon: Icon, disabled }) => (
-            <button type="button" className="ctr-menu-item" role="menuitem" tabIndex={-1} key={key} disabled={disabled || (key === 'download' && publish.downloadPending)}
-              onClick={() => runPublish(publish[key], true)}>
+          role="menu" aria-label={compact ? '更多排版工具' : '更多发布操作'} onKeyDown={onMenuKey}>
+          {!compact ? <OverlayGlass /> : null}
+          {compact ? <button type="button" className="ctr-menu-item" role="menuitemcheckbox" tabIndex={-1} aria-checked={layoutMode}
+            onClick={() => runPublish(() => onToggleLayout(!layoutMode), true)}>
+            <LayoutGrid size={16} aria-hidden="true" /><span>布局模式</span>
+          </button> : null}
+          {(compact ? COMPACT_ACTIONS : MORE_ACTIONS).filter(({ key }) => key !== 'samples' || publish.samples).map(({ key, tool, label, icon: Icon, disabled }) => (
+            <button type="button" className="ctr-menu-item" role="menuitem" tabIndex={-1} key={tool || key}
+              disabled={disabled || (key === 'download' && publish.downloadPending) || (key === 'mobilePreview' && publish.mobilePending)}
+              onClick={() => tool ? setOpenTool(tool) : runPublish(publish[key], true)}>
               <Icon size={16} aria-hidden="true" /><span>{label}</span>
             </button>
           ))}
         </div> : null}
 
       {openTool === 'props' &&
-      <div className="ctr-panel mamage-overlay-glass" data-glass-host="">
-          <OverlayGlass />
+      <div className="ctr-panel mamage-overlay-glass" data-glass-host="" ref={panelRef}
+        tabIndex={compact ? -1 : undefined} role="region" aria-label="全局属性">
+          {!compact ? <OverlayGlass /> : null}
           <div className="ctr-panel-title">全局属性</div>
           <div className="ctr-row"><span className="ctr-row-label">正文字号</span><NumInput value={fontSize} onChange={(v) => setBody({ fontSize: v == null ? undefined : v })} min={12} max={40} step={1} suffix="px" /></div>
           <div className="ctr-row"><span className="ctr-row-label">行距</span><NumInput value={lineHeight} onChange={(v) => setBody({ lineHeight: v == null ? undefined : v })} min={1} max={3} step={0.1} /></div>
@@ -168,8 +193,9 @@ export default function ComposerToolRail({
       }
 
       {openTool === 'stats' &&
-      <div className="ctr-panel mamage-overlay-glass" data-glass-host="">
-          <OverlayGlass />
+      <div className="ctr-panel mamage-overlay-glass" data-glass-host="" ref={panelRef}
+        tabIndex={compact ? -1 : undefined} role="region" aria-label="全文统计">
+          {!compact ? <OverlayGlass /> : null}
           <div className="ctr-panel-title">全文统计</div>
           <div className="ctr-stat"><span>字数（中文字+英文词）</span><b>{stats.wordCount}</b></div>
           <div className="ctr-stat"><span>中文字符</span><b>{stats.cjk}</b></div>
@@ -184,8 +210,9 @@ export default function ComposerToolRail({
       }
 
       {openTool === 'aids' &&
-      <div className="ctr-panel mamage-overlay-glass" data-glass-host="">
-          <OverlayGlass />
+      <div className="ctr-panel mamage-overlay-glass" data-glass-host="" ref={panelRef}
+        tabIndex={compact ? -1 : undefined} role="region" aria-label="编辑辅助">
+          {!compact ? <OverlayGlass /> : null}
           <div className="ctr-panel-title">编辑辅助</div>
           <Toggle label="显示元素边框" on={!!aids.outline} onChange={(v) => onEditAids({ ...aids, outline: v })} />
           <Toggle label="显示元素序号" on={!!aids.index} onChange={(v) => onEditAids({ ...aids, index: v })} />

@@ -82,7 +82,7 @@ async function fixture(browser, base, viewport, canCopy = true) {
     viewport, isMobile: viewport.width < 500, hasTouch: viewport.width < 500, deviceScaleFactor: 1,
     locale: 'zh-CN', reducedMotion: 'reduce', serviceWorkers: 'block',
   });
-  const state = { attempts: [], writes: [], errors: [], pack: [], zipTickets: [], sourceReads: [], deniedProjects: new Set() };
+  const state = { unit: 1, lookups: [], attempts: [], writes: [], errors: [], pack: [], zipTickets: [], sourceReads: [], deniedProjects: new Set() };
   await context.addInitScript(() => {
     localStorage.setItem('mamage_jwt_token', 'isolated-station-fixture');
     localStorage.setItem('mamage-entry-pref', 'public');
@@ -98,10 +98,10 @@ async function fixture(browser, base, viewport, canCopy = true) {
     const photos = sources.get(albumId);
     const album = albums.find(item => item.id === albumId);
     let data = {};
-    if (endpoint === '/api/users/me') data = { id: 7, name: '摄影编辑', role: canCopy ? 'admin' : 'viewer', activeUnitId: 1,
+    if (endpoint === '/api/users/me') data = { id: 7, name: '摄影编辑', role: canCopy ? 'admin' : 'viewer', activeUnitId: state.unit,
       permissions: ['projects.view', 'photos.view', ...(canCopy ? ['upload.photo'] : [])] };
-    else if (endpoint === '/api/workspaces') data = { enabled: true, activeUnitId: 1,
-      units: [{ id: 1, name: '校园摄影部', role: canCopy ? 'manager' : 'viewer' }] };
+    else if (endpoint === '/api/workspaces') data = { enabled: true, activeUnitId: state.unit,
+      units: [{ id: state.unit, name: '校园摄影部', role: canCopy ? 'manager' : 'viewer' }] };
     else if (album) {
       state.sourceReads.push(albumId);
       if (state.deniedProjects.has(albumId)) return route.fulfill({ status: 403, json: { error: 'forbidden' } });
@@ -110,6 +110,19 @@ async function fixture(browser, base, viewport, canCopy = true) {
     else if (endpoint === '/api/album-desktop') data = { albums, groups: [], sharedAlbums: [],
       preferences: { pins: [], recentItems: [], colors: {} }, scope: { userId: 7, unitId: 1 }, workspaceRevision: 1, userRevision: 1 };
     else if (endpoint === '/api/projects/import-status') data = { statuses: {} };
+    else if (endpoint === '/api/photos/station-items') {
+      const { photoIds } = req.postDataJSON();
+      state.lookups.push(photoIds);
+      assert.equal(req.method(), 'POST');
+      assert.equal(req.headers()['x-mamage-unit-id'], String(state.unit));
+      assert.ok(photoIds.length <= 200);
+      if (state.deniedProjects.size) return route.fulfill({ status: 403, json: { error: 'UNIT_FORBIDDEN' } });
+      const permitted = new Set(state.unit === 1 ? [101, 102, 103] : [104]);
+      data = { items: photoIds.filter(id => permitted.has(id)).map(id => ({
+        id, mediaType: id === 102 ? 'video' : 'image', originalFilename: `本组素材-${id}.${id === 102 ? 'mp4' : 'jpg'}`,
+        url: `/fixture/${id}.jpg`, thumbUrl: `/fixture/${id}.jpg`,
+      })).reverse() };
+    }
     else if (endpoint === '/api/photos/album-transfer-targets') {
       const photoIds = url.searchParams.get('photoIds').split(',').map(Number);
       state.attempts.push(photoIds);
@@ -152,7 +165,7 @@ async function openPreview(page) {
 }
 
 async function storedIds(page) {
-  return page.evaluate(() => JSON.parse(localStorage.getItem('photo-transfer-selection:7') || '[]').map(item => item.id));
+  return page.evaluate(() => JSON.parse(localStorage.getItem('photo-transfer-selection:7:unknown:1') || '[]').map(item => item.id));
 }
 
 async function collect(page, base, selectedAlbums = albums) {
@@ -164,7 +177,7 @@ async function collect(page, base, selectedAlbums = albums) {
     await button(page, '全选').click();
     await launcher(page).getByTitle('中转站', { exact: true }).click();
     await page.getByTitle('存入当前选择').click();
-    await page.waitForFunction(expected => JSON.parse(localStorage.getItem('photo-transfer-selection:7') || '[]').length === expected,
+    await page.waitForFunction(expected => JSON.parse(localStorage.getItem('photo-transfer-selection:7:unknown:1') || '[]').length === expected,
       count + sources.get(album.id).length);
   }
 }
@@ -384,8 +397,8 @@ async function verifyPermissions(browser, base) {
   try {
     // Existing entries still work without the source album. The mock denies one filename lookup.
     await context.addInitScript(({ name, photoId }) => {
-      if (localStorage.getItem('photo-transfer-selection:7')) return;
-      localStorage.setItem('photo-transfer-selection:7', JSON.stringify([
+      if (localStorage.getItem('photo-transfer-selection:7:unknown:1')) return;
+      localStorage.setItem('photo-transfer-selection:7:unknown:1', JSON.stringify([
         { id: photoId, url: '/fixture/356.jpg', projectId: 3, projectTitle: name },
         { id: '/fixture/101.jpg', url: '/fixture/101.jpg', title: '旧稿原图.jpg', source: '旧相册' },
       ]));
@@ -404,12 +417,61 @@ async function verifyPermissions(browser, base) {
     await button(rows(page), '移出中转站').click();
     await panel(page).getByText('找到 0 / 1 项 · 部分文件名不可用', { exact: true }).waitFor();
     assert.deepEqual(await storedIds(page), [target.id]);
+    assert.deepEqual(state.lookups, [[target.id]]);
+    assert.ok(!state.sourceReads.includes(3), 'no full album read for one missing filename');
     assert.deepEqual(state.attempts, []);
     assert.deepEqual(state.errors, []);
     return { permissions: '无上传权限可查找和移出，无法勾选或复制；来源读取 403 可继续按相册查找；旧暂存标题可查找' };
   } finally {
     await context.close();
   }
+}
+
+async function verifyRecovery(browser, base) {
+  const { context, page, state } = await fixture(browser, base, viewports[0]);
+  const ids = Array.from({ length: 205 }, (_, i) => 101 + i);
+  const old = ids.map(id => ({ id, title: '不显示的旧版标题', originalFilename: '旧文件.jpg', url: '/fixture/old.jpg' }));
+  try {
+    await context.addInitScript(previous => {
+      if (!localStorage.getItem('photo-transfer-selection:7')) localStorage.setItem('photo-transfer-selection:7', JSON.stringify(previous));
+    }, old);
+    await page.goto(base);
+    await openPreview(page);
+    const find = button(panel(page), '找回旧选择');
+    const recover = button(panel(page), '存入本组');
+    assert.equal(await rows(page).count(), 0);
+    assert.deepEqual(state.lookups, []);
+    await find.click();
+    await recover.waitFor();
+    assert.deepEqual(state.lookups.map(batch => batch.length), [200, 5]);
+    assert.equal(await rows(page).count(), 0, 'review never imports silently');
+    assert.doesNotMatch(await panel(page).innerText(), /不显示的旧版标题|旧文件/);
+    await button(panel(page), '取消').click();
+    assert.deepEqual(await storedIds(page), []);
+    await find.click();
+    await recover.click();
+    await rows(page).getByText('本组素材-102.mp4').waitFor();
+    assert.deepEqual(await storedIds(page), [101, 102, 103]);
+    assert.deepEqual(state.lookups.at(-1), [101, 102, 103], 'recheck approved subset immediately before saving');
+    assert.doesNotMatch(await panel(page).innerText(), /旧文件|104/);
+    state.unit = 2;
+    await page.reload();
+    await openPreview(page);
+    assert.equal(await rows(page).count(), 0, 'another unit starts with a separate station');
+    assert.doesNotMatch(await panel(page).innerText(), /本组素材/);
+    await find.click();
+    await recover.click();
+    await rows(page).getByText('本组素材-104.jpg').waitFor();
+    assert.equal(await rows(page).count(), 1);
+    assert.deepEqual(await storedIds(page), [101, 102, 103], 'first station survives the switch');
+    assert.deepEqual(await page.evaluate(() => JSON.parse(localStorage.getItem('photo-transfer-selection:7'))), old);
+    state.unit = 1;
+    await page.reload();
+    await openPreview(page);
+    assert.equal(await rows(page).count(), 3);
+    assert.deepEqual(state.errors, []);
+    return { previous: ids.length, units: 2, restored: [3, 1] };
+  } finally { await context.close(); }
 }
 
 async function main() {
@@ -421,7 +483,7 @@ async function main() {
     const base = `http://127.0.0.1:${server.address().port}`;
     const results = [];
     for (const viewport of viewports) results.push(await compare(browser, base, viewport));
-    if (!before) results.push(await verifyPermissions(browser, base));
+    if (!before) results.push(await verifyPermissions(browser, base), await verifyRecovery(browser, base));
     const report = { stage, images: '本脚本生成的 192 个几何图形 JPEG，图内数字为图库编号', results };
     await fs.writeFile(path.join(artifacts, `station-find-${stage}-metrics.json`), JSON.stringify(report, null, 2) + '\n');
     console.log(JSON.stringify(report, null, 2));

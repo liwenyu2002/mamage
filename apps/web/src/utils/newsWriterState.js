@@ -19,14 +19,22 @@ export function splitNewsDraft(draft, channelKey) {
   };
 }
 
+function deliveryVersion(content) {
+  const { hashtags, deliveryPhotoIds } = content?.extra || {};
+  return hashtags?.length || deliveryPhotoIds
+    ? JSON.stringify([hashtags || [], deliveryPhotoIds || null]) : undefined;
+}
+
 export function newsGenerationBase(content) {
-  return { title: String(content?.title || ''), markdown: String(content?.markdownText || '') };
+  const delivery = deliveryVersion(content);
+  return { title: String(content?.title || ''), markdown: String(content?.markdownText || ''),
+    ...(delivery ? { delivery } : {}) };
 }
 
 export function newsGenerationConflicts(content, base, jobId) {
   const current = newsGenerationBase(content);
-  return base ? current.title !== base.title || current.markdown !== base.markdown
-    : Boolean((current.title || current.markdown) && content.sourceJobId !== jobId);
+  return base ? current.title !== base.title || current.markdown !== base.markdown || current.delivery !== base.delivery
+    : Boolean((current.title || current.markdown || current.delivery) && content.sourceJobId !== jobId);
 }
 
 export function hasNewsDraft(draft) {
@@ -35,18 +43,12 @@ export function hasNewsDraft(draft) {
     || hasNewsSource(draft.formValues || {}, draft.interviewText) || newsMaterialFromForm(draft.formValues || {})
     || [draft.referenceArticle, draft.advancedPrompt].some(value => typeof value === 'string' && value.trim())
     || Object.values(draft.channelContent || {}).some(content =>
-      [content?.title, content?.markdownText].some(value => typeof value === 'string' && value.trim())));
+      content?.manual || deliveryVersion(content) || [content?.title, content?.markdownText].some(value => typeof value === 'string' && value.trim())));
 }
 
-export function importLegacyNewsDraft(draft) {
-  if (!draft || typeof draft !== 'object' || Array.isArray(draft)) throw new Error('旧版草稿格式不正确');
-  // Legacy chips came directly from recognition, not human confirmation.
-  const channelContent = Object.fromEntries(Object.entries(draft.channelContent || {}).map(([key, value]) =>
-    [key, { ...value, generatedHtml: '', factCheck: null }]));
-  return { formValues: draft.formValues, selectedPhotos: draft.selectedPhotos,
-    selectedChannels: draft.selectedChannels, channelContent,
-    activeChannelKey: draft.activeChannelKey, referenceArticle: draft.referenceArticle,
-    interviewText: draft.interviewText, participantChips: [], advancedPrompt: '' };
+export function importLegacyNewsDraft() {
+  // The v1 key was global. Confirmation cannot establish who owns its contents.
+  throw new Error('这份旧版草稿没有账号和工作空间归属，原缓存已保留');
 }
 
 export { formatNewsDate };
@@ -58,10 +60,13 @@ export function newsMaterialFromForm(form = {}) {
     .map(([label, value]) => `${label}：${value.trim()}`).join('\n');
 }
 
-export function restoreNewsForm(form = {}) {
-  const rawDate = form.eventDate;
+export function newsEventDate(rawDate) {
   const date = rawDate ? new Date(/^\d{4}-\d{2}-\d{2}$/.test(rawDate) ? `${rawDate}T12:00:00` : rawDate) : null;
-  const eventDate = date && !Number.isNaN(date.getTime()) ? date : null;
+  return date && !Number.isNaN(date.getTime()) ? date : null;
+}
+
+export function restoreNewsForm(form = {}) {
+  const eventDate = newsEventDate(form.eventDate);
   if (typeof form.sourceMaterial === 'string') return { ...form, eventDate };
   // Move old facts into the visible material so hidden fields cannot override later edits.
   return { ...form, sourceMaterial: newsMaterialFromForm({ ...form, eventDate }),
@@ -91,6 +96,12 @@ export function newsMaterialReviewInput(form, photos, interviewText) {
   };
 }
 
+// Only the server can decide whether authorized photos carry enough evidence.
+export function canSubmitNewsMaterial(mode, { form, selectedPhotos, interviewText }) {
+  if (mode === 'rewrite') return Boolean(form.sourceMaterial);
+  return selectedPhotos.length > 0 || Boolean(form.eventName) || hasNewsSource(form, interviewText);
+}
+
 export const NEWS_EDIT_LIMIT = 10;
 // The server checks access to each archive on every review. Keep ordinary
 // warnings with the draft, but never save excerpts or restore them via undo.
@@ -115,31 +126,47 @@ export function withoutActivityReviews(draft) {
     ? draft : { ...draft, channelContent, pendingResults };
 }
 
-function newsVersion(content, now) {
+function newsVersion(content, now, next) {
   const { history, redoHistory, editGroup, editAt, ...version } = withoutReport(content);
+  // Consecutive edits share a single source. Only keep another full copy
+  // where an undo step crosses from one imported document into another.
+  if (next && version.original && version.original === next.original) {
+    delete version.original;
+    version.sameOriginal = true;
+  }
   return { ...version, savedAt: now };
 }
-export function archiveNewsContent(content, now = Date.now()) {
-  if (!content?.markdownText && !content?.title) return (content?.history || []).slice(0, NEWS_EDIT_LIMIT);
-  return [newsVersion(content, now), ...(content.history || [])].slice(0, NEWS_EDIT_LIMIT);
+export function archiveNewsContent(content, now = Date.now(), next) {
+  if (!content?.markdownText && !content?.title && !content?.manual && !deliveryVersion(content)) return (content?.history || []).slice(0, NEWS_EDIT_LIMIT);
+  return [newsVersion(content, now, next), ...(content.history || [])].slice(0, NEWS_EDIT_LIMIT);
 }
 
-export function recordNewsEdit(base, next, { group = null, now = Date.now(), record = true } = {}) {
+export function recordNewsEdit(base, next, { group = null, now = Date.now(), record = true, replacingPhotos } = {}) {
   if (base === next) return base;
-  if (base.title === next.title && base.markdownText === next.markdownText) return { ...next,
+  // A cross-platform replacement can have exactly the same text but a
+  // different set of pictures. Undo must restore source and output together.
+  if (Array.isArray(replacingPhotos) && (base.markdownText || base.title || base.manual || replacingPhotos.length)) {
+    const previous = { ...newsVersion(base, now, next), restorePhotos: replacingPhotos };
+    return { ...next, history: [previous, ...(base.history || [])].slice(0, NEWS_EDIT_LIMIT),
+      redoHistory: [], editGroup: null, editAt: now };
+  }
+  if (base.title === next.title && base.markdownText === next.markdownText && deliveryVersion(base) === deliveryVersion(next)) return { ...next,
     history: base.history || [], redoHistory: base.redoHistory || [], editGroup: base.editGroup, editAt: base.editAt };
   if (!record) return { ...next, history: base.history || [], redoHistory: base.redoHistory || [], editGroup: null, editAt: 0 };
   const joined = group && group === base.editGroup && now - base.editAt >= 0 && now - base.editAt < 750;
-  return { ...next, history: joined ? (base.history || []).slice(0, NEWS_EDIT_LIMIT) : archiveNewsContent(base, now),
+  return { ...next, history: joined ? (base.history || []).slice(0, NEWS_EDIT_LIMIT) : archiveNewsContent(base, now, next),
     redoHistory: [], editGroup: group, editAt: now };
 }
 
-export function stepNewsEdit(content, direction, now = Date.now()) {
+export function stepNewsEdit(content, direction, now = Date.now(), currentPhotos) {
   const undo = direction === 'undo', source = undo ? content.history : content.redoHistory;
   if (!source?.length) return content;
-  const version = newsVersion(source[0], now);
-  return { ...version, history: undo ? source.slice(1, NEWS_EDIT_LIMIT) : [newsVersion(content, now), ...(content.history || [])].slice(0, NEWS_EDIT_LIMIT),
-    redoHistory: undo ? [newsVersion(content, now), ...(content.redoHistory || [])].slice(0, NEWS_EDIT_LIMIT) : source.slice(1, NEWS_EDIT_LIMIT),
+  const { restorePhotos, sameOriginal, ...version } = newsVersion(source[0], now);
+  if (sameOriginal) version.original = content.original;
+  const previous = newsVersion(content, now, version);
+  if (Array.isArray(restorePhotos) && Array.isArray(currentPhotos)) previous.restorePhotos = currentPhotos;
+  return { ...version, history: undo ? source.slice(1, NEWS_EDIT_LIMIT) : [previous, ...(content.history || [])].slice(0, NEWS_EDIT_LIMIT),
+    redoHistory: undo ? [previous, ...(content.redoHistory || [])].slice(0, NEWS_EDIT_LIMIT) : source.slice(1, NEWS_EDIT_LIMIT),
     editGroup: null, editAt: 0 };
 }
 

@@ -1,31 +1,46 @@
 import { workspaceHeaders } from './utils/workspaceHeaders.mjs';
 import { getPhotoId } from './utils/photoMedia';
-import { hasDragType, STATION_PHOTO_DRAG_TYPE } from './utils/photoDrag';
+import useNewsStationDrop from './useNewsStationDrop';
 import { extractFaceNames, toNameList } from './utils/photoPeople';
 import React from 'react';
 import useMaxWidth from './useMaxWidth';
 import { navigate } from './utils/navigation';
 import { Layout, Input, TextArea, Modal, SegmentedControl, DatePicker, Button, Tag, Toast } from './ui';
-import GlassSelect from './ui/GlassSelect';
-import { CHANNELS, startBatch, getBatch, retryJob, renderNewsPreview, checkNewsFacts,
+import NewsChannelSettings from './NewsChannelSettings';
+import NewsAlbumSuggestions from './NewsAlbumSuggestions';
+import ActivitySourceReview, { ActivityReferences, isActivitySourceUnavailable } from './ActivitySourceReview';
+import { detachActivitySource, editSourceMaterial } from './utils/newsSourceLinks';
+import useNewsDispatch, { canRetryNewsJob } from './useNewsDispatch';
+import { CHANNELS, checkNewsFacts,
   getNewsJobReferences } from './services/newsMatrixService';
-import { pollNewsBatch } from './services/newsBatchPolling';
+import useNewsBatchProgress from './useNewsBatchProgress';
 import { newsDraftKey, importLegacyNewsDraft, formatNewsDate, recordNewsEdit, stepNewsEdit, isNewsBatchDone,
-restoreNewsForm, hasNewsSource, withoutAlbumDefaults, newsMaterialReviewInput, splitNewsDraft,
+restoreNewsForm, canSubmitNewsMaterial, withoutAlbumDefaults, newsMaterialReviewInput, splitNewsDraft,
 newsGenerationBase, newsGenerationConflicts, withoutActivityReviews } from './utils/newsWriterState';
-import { mergeNewsPhotos, newsAlbumDefaults, NEWS_PHOTO_LIMIT, withArticleDescriptions } from './utils/newsPhotoSelection';
-import { getAll as getTransferPhotos, getMediaKind, canDragStationPhotos } from './services/transferStore';
+import { mergeNewsPhotos, NEWS_PHOTO_LIMIT, withArticleDescriptions } from './utils/newsPhotoSelection';
+import { getMediaKind } from './services/transferStore';
 import { wechatImportKey } from './utils/wechatDraftState';
 import { copyText } from './utils/clipboard';
 import './newsWriter.css';
-import { IconClose, IconPlus, IconSparkleAI, IconDownload, IconTrash, IconChevronLeft, IconChevronRight, IconEditStroked } from './ui/icons';
-import { CaptionsOff, Newspaper } from 'lucide-react';
+import { IconClose, IconPlus, IconSparkleAI, IconDownload, IconTrash, IconChevronRight, IconEditStroked } from './ui/icons';
+import { Newspaper } from 'lucide-react';
 import { articleTitle, articleBodyMarkdown, articleImageSources, resolveNewsPhotos, newsPhotoSupplyLine, withoutImageCaptions, withoutImageGroupMarkers } from './utils/newsArticle';
 import { countVisibleChars, normalizeDraftMarkdown, renderNewsPreviewHtml } from './utils/newsArticlePreview';
-import { toPng } from 'html-to-image';
+import { isSocialChannel } from './utils/mediaPlatforms';
+import { NOTE_MODES, assignmentFor, changeNoteMode, channelSettings, resolveAssignment } from './utils/newsAssignment';
+import { socialNote, editSocialNote, socialDeliveryText } from './utils/socialNote';
+import { newsPlainText } from './utils/newsPlainText';
+import { normalizeManuscriptHandoff } from './utils/manuscriptHandoff';
+import { ImportManuscript, materialText } from './NewsIntake';
+import NewsSocialEditor from './NewsSocialEditor';
+import NewsDocumentToolbar from './NewsDocumentToolbar';
+import useNewsCapabilities from './useNewsCapabilities';
+import useNewsDraftStorage from './useNewsDraftStorage';
+import { downloadBlob } from './utils/downloadBlob';
 import NewsPhotoPicker from './NewsPhotoPicker';
 import ActivityLookup from './ActivityLookup';
 import NewsFactReview from './NewsFactReview';
+import NewsPreviewDownload from './NewsPreviewDownload';
 import NewsMaterialReview from './NewsMaterialReview';
 import NewsArticleEditor from './NewsArticleEditor';
 import NewsDraftChat from './NewsDraftChat';
@@ -45,14 +60,6 @@ const CHANNEL_STATUS_LABEL = {
   cancelled: '已取消'
 };
 
-const CHANNEL_USAGE = {
-  wechat_article: '公众号图文',
-  xiaohongshu: '小红书',
-  press_release: '官网新闻',
-  report_brief: '工作简报',
-  weibo: '微博'
-};
-
 const MATERIAL_LIMIT = 20000;
 const INITIAL_FORM_VALUES = {
     sourceMaterial: '',
@@ -67,27 +74,17 @@ const INITIAL_FORM_VALUES = {
     organizer: '',
     participants: '',
     highlights: '',
-    usage: '官网新闻',
-    tone: '正式',
-    targetWords: '500-800'
+    ...assignmentFor('press_release')
   };
+
+function newFormValues(key) {
+  return { ...INITIAL_FORM_VALUES, ...assignmentFor(key) };
+}
 
 function emptyChannelContent() {
   return { title: '', subtitle: '', markdownText: '', generatedHtml: '', extra: {}, photos: [], factCheck: null, references: null };
 }
 const EMPTY_CHANNEL_CONTENT = emptyChannelContent();
-const pendingDispatches = new Map();
-
-function retainedSources(form, material, added = []) {
-  const saved = Array.isArray(form.activitySources) ? form.activitySources : [];
-  if (!saved.length && !added.length) return undefined;
-  const links = new Set(material.split(/\r?\n/).map(line => line.trim()));
-  const refs = new Map();
-  for (const ref of [...saved, ...added]) {
-    if (ref?.url && links.has(ref.url)) refs.set(ref.assetId, ref);
-  }
-  return refs.size ? [...refs.values()] : undefined;
-}
 
 function resultContent({ result, cleaned, jobId, title }) {
   return {
@@ -139,59 +136,33 @@ function AiNewsWriter(props) {
     draftStorageKey={storageKey} legacyStorageKey={standalone ? legacyKey : null} />;
 }
 
-const NewsWriter = ({ activityIntent, initialChannelKey = null, currentUser, workspaceId, headerActions, onOpenComposer, onArticleChange, restoredArticle, initialDraft, onBusyChange, draftStorageKey: DRAFT_STORAGE_KEY, legacyStorageKey, onDraftSaved, snapshotHandle }) => {
+const NewsWriter = ({ activityIntent, incoming, onDismiss, onTransfer, initialChannelKey = null, currentUser, workspaceId, headerActions, onOpenComposer, onArticleChange, restoredArticle, onRestoreConflict, initialDraft, onBusyChange, draftStorageKey: DRAFT_STORAGE_KEY, legacyStorageKey, onDraftSaved, snapshotHandle }) => {
   const scopeHeaders = React.useMemo(() => workspaceHeaders(workspaceId), [workspaceId]);
   const preferredChannelKey = CHANNELS.some((item) => item.key === initialChannelKey) ? initialChannelKey : null;
   const preferredChannel = CHANNELS.find((item) => item.key === preferredChannelKey) || null;
   const isWechat = preferredChannelKey === 'wechat_article';
   const skipNextAutoSaveRef = React.useRef(false);
-  const draftSnapshotRef = React.useRef(null);
-  React.useImperativeHandle(snapshotHandle, () => ({ read: () => draftSnapshotRef.current }), []);
-  const storedDraftRef = React.useRef(null);
-  const storeDraft = React.useCallback((draft) => {
-    if (!DRAFT_STORAGE_KEY) return;
-    try {
-      // A different tab or a manual import may have saved a newer draft.
-      if (localStorage.getItem(DRAFT_STORAGE_KEY) !== storedDraftRef.current) {
-        onDraftSaved?.(false);
-        return false;
-      }
-      const serialized = draft === undefined ? null : JSON.stringify(draft);
-      if (serialized === null) localStorage.removeItem(DRAFT_STORAGE_KEY);
-      else if (serialized !== storedDraftRef.current) localStorage.setItem(DRAFT_STORAGE_KEY, serialized);
-      storedDraftRef.current = serialized;
-      onDraftSaved?.(true);
-      return true;
-    } catch (error) { onDraftSaved?.(false); throw error; }
-  }, [DRAFT_STORAGE_KEY, onDraftSaved]);
+  const { snapshot: draftSnapshotRef, readDraft, publish, storeDraft, failure: saveError, flush, canRestoreDraft } =
+    useNewsDraftStorage(DRAFT_STORAGE_KEY, onDraftSaved, snapshotHandle);
   const [hasLegacyDraft, setHasLegacyDraft] = React.useState(false);
   const [draftReady, setDraftReady] = React.useState(false);
 
   // state
   // 不要默认预填已选照片，用户从中转站或手动选择后再加入
   const [selectedPhotos, setSelectedPhotos] = React.useState([]);
-  const [sourceAlbumDefaults, setSourceAlbumDefaults] = React.useState({});
+  const [overrides, setOverrides] = React.useState({});
+  const [sourceFailure, setSourceFailure] = React.useState(null);
   const [photoPickerOpen, setPhotoPickerOpen] = React.useState(false);
   const [activityLookup, setActivityLookup] = React.useState(() => activityIntent ? { intent: activityIntent } : null);
-  const [photoDragOver, setPhotoDragOver] = React.useState(false);
-  React.useEffect(() => {
-    if (!photoDragOver) return undefined;
-    const clear = () => setPhotoDragOver(false);
-    window.addEventListener('dragend', clear);
-    return () => window.removeEventListener('dragend', clear);
-  }, [photoDragOver]);
   const [sourceOpen, setSourceOpen] = React.useState(false);
   const [inputError, setInputError] = React.useState('');
-  const [formValues, setFormValues] = React.useState(INITIAL_FORM_VALUES);
+  const [formValues, setFormValues] = React.useState(() => newFormValues(preferredChannelKey));
   const [referenceArticle, setReferenceArticle] = React.useState('');
   const [interviewText, setInterviewText] = React.useState('');
 
   // 矩阵生成：渠道多选 + 批次状态 + 逐渠道内容（原单份 title/subtitle/markdownText/generatedHtml
   // 拆成 keyed map，key 为 channel_key；下方所有引用点同步改为读写 channelContent[activeChannelKey]）
   const [selectedChannels, setSelectedChannels] = React.useState(() => [preferredChannelKey || 'press_release']);
-  const [batchId, setBatchId] = React.useState(null);
-  const [batchStatus, setBatchStatus] = React.useState('');
-  const [channelJobs, setChannelJobs] = React.useState({}); // channelKey -> { jobId, status, error }
   const [results, setResults] = React.useState({ channelContent: {}, pendingResults: {}, processedJobIds: [] });
   const { channelContent, pendingResults, processedJobIds } = results;
   const [activeChannelKey, setActiveChannelKey] = React.useState(preferredChannelKey);
@@ -208,12 +179,16 @@ const NewsWriter = ({ activityIntent, initialChannelKey = null, currentUser, wor
   }, []);
 
   const activeContent = channelContent[activeChannelKey] || EMPTY_CHANNEL_CONTENT;
-  const resultChannels = CHANNELS.filter(({ key }) => channelContent[key]
-    && (!preferredChannelKey || selectedChannels.includes(key) || channelJobs[key]?.status === 'succeeded'));
+  const capabilities = useNewsCapabilities(scopeHeaders, selectedChannels);
+  const isSocial = isSocialChannel(activeChannelKey);
+  const note = React.useMemo(() => isSocial ? socialNote(activeContent, activeChannelKey, selectedPhotos) : null,
+    [isSocial, activeContent, activeChannelKey, selectedPhotos]);
+  const [locateRequest, setLocateRequest] = React.useState(null);
+  // A completed draft remains available even when it is no longer a requested output.
+  const resultChannels = CHANNELS.filter(({ key }) => channelContent[key] || pendingResults[key]);
   const hasOtherResult = resultChannels.some(({ key }) => key !== activeChannelKey);
   const manuscriptHeading = React.useMemo(() => articleTitle(activeContent.markdownText), [activeContent.markdownText]);
-  const generationBaseRef = React.useRef({});
-  const hasManuscript = Boolean(activeContent.markdownText || activeContent.history?.length || activeContent.redoHistory?.length);
+  const hasManuscript = Boolean(activeContent.manual || activeContent.title || activeContent.markdownText || activeContent.history?.length || activeContent.redoHistory?.length);
   const inlineDocImages = React.useMemo(() => selectedPhotos.length ? 0 : articleImageSources(activeContent.markdownText).length,
     [activeContent.markdownText, selectedPhotos.length]);
   const setActiveMarkdownText = React.useCallback((v, options) => {
@@ -221,13 +196,6 @@ const NewsWriter = ({ activityIntent, initialChannelKey = null, currentUser, wor
       markdownText: v, generatedHtml: '', factCheck: null,
       title: articleTitle(v) ?? base.title }), options);
   }, [activeChannelKey, updateChannelContent]);
-  const stepActiveEdit = React.useCallback((direction) => {
-    updateChannelContent(activeChannelKey, (base) => stepNewsEdit(base, direction), { restore: true });
-    setEditSelection(null);
-  }, [activeChannelKey, updateChannelContent]);
-  // 小红书 Tab 话题标签的输入框草稿（回车确认后写入 activeContent.extra.hashtags）
-  const [hashtagDraft, setHashtagDraft] = React.useState('');
-
   // 智能预填：出席人物 chips（来自已选照片 faceNames 汇总去重 + 手输追加），提交时并入 form.participants
   const [participantChips, setParticipantChips] = React.useState([]);
   const [participantDraft, setParticipantDraft] = React.useState('');
@@ -247,20 +215,59 @@ const NewsWriter = ({ activityIntent, initialChannelKey = null, currentUser, wor
   // 校验标红：某渠道被用户点「忽略」后折叠警示条，channelKey -> true
   const [collapsedWarnings, setCollapsedWarnings] = React.useState({});
 
-  const localDispatchKey = React.useRef({});
-  const dispatchKey = DRAFT_STORAGE_KEY || localDispatchKey.current;
-  const [isSubmitting, setIsSubmitting] = React.useState(() => pendingDispatches.has(dispatchKey));
-  const [generationStartedAt, setGenerationStartedAt] = React.useState(null);
-  const [trackingError, setTrackingError] = React.useState('');
-  const [trackingEpoch, setTrackingEpoch] = React.useState(0);
-  const isGenerating = isSubmitting || ['pending', 'running'].includes(batchStatus);
-  const restoreBatchTracking = React.useCallback(draft => {
-    generationBaseRef.current = draft.generationBase || {};
-    setBatchId(draft.batchId || null);
-    setBatchStatus(draft.batchStatus || (draft.batchId ? 'pending' : ''));
-    setChannelJobs(draft.channelJobs || {});
-    setGenerationStartedAt(draft.generationStartedAt || (draft.batchId ? Date.now() : null));
-  }, []);
+  const applyResults = (jobs, generationBase) => {
+    const completed = jobs.map(({ channelKey, result, jobId }) => {
+      const photos = (result.photos || []).map(photo => {
+        const source = selectedPhotos.find(item => String(item.id) === String(photo.id)) || {};
+        return { ...source, ...photo, url: photo.url || source.url || source.thumbUrl || source.thumbSrc || source.thumb };
+      });
+      const social = isSocialChannel(channelKey);
+      let cleaned = result.markdown ? resolveNewsPhotos(result.markdown, [...selectedPhotos, ...photos]) : '';
+      if (!social) cleaned = normalizeDraftMarkdown(cleaned);
+      if (!social && result.markdown && result.title && !articleTitle(cleaned)) cleaned = `# ${result.title}\n\n${cleaned}`;
+      return { channelKey, result: { ...result, photos }, jobId, cleaned, title: result.title || formValues.eventName || '' };
+    });
+    setResults(previous => {
+      const channelContent = { ...previous.channelContent };
+      const pendingResults = { ...previous.pendingResults };
+      const processed = new Set(previous.processedJobIds);
+      for (const { channelKey, ...pending } of completed) {
+        if (processed.has(pending.jobId)) continue;
+        const base = channelContent[channelKey] || EMPTY_CHANNEL_CONTENT;
+        if (newsGenerationConflicts(base, generationBase[channelKey], pending.jobId)) pendingResults[channelKey] = pending;
+        else channelContent[channelKey] = recordNewsEdit(base, resultContent(pending));
+        processed.add(pending.jobId);
+      }
+      return { channelContent, pendingResults, processedJobIds: [...processed] };
+    });
+    setActiveChannelKey(previous => previous || completed[0].channelKey);
+    setCollapsedWarnings(previous => {
+      const next = { ...previous };
+      completed.forEach(({ channelKey }) => { delete next[channelKey]; });
+      return next;
+    });
+  };
+  const progress = useNewsBatchProgress(scopeHeaders, processedJobIds, applyResults, {
+    scopeKey: DRAFT_STORAGE_KEY,
+    onSourcesUnavailable: jobs => {
+      const revoked = new Set(jobs.map(job => String(job.jobId)));
+      setResults(previous => {
+        const pending = Object.entries(previous.pendingResults);
+        const kept = pending.filter(([, entry]) => !revoked.has(String(entry.jobId)));
+        return kept.length === pending.length ? previous : { ...previous, pendingResults: Object.fromEntries(kept) };
+      });
+      setSourceFailure({ sources: formValues.activitySources, message: jobs[0]?.error, sourceKind: jobs[0]?.sourceKind });
+    },
+  });
+  const { batchId, batchStatus, channelJobs, generationStartedAt, trackingError, generationBaseRef,
+    restoreBatchTracking, reconnect, revalidating } = progress;
+  const { isGenerating, isSubmitting, generate, retryChannel } = useNewsDispatch({
+    draftKey: DRAFT_STORAGE_KEY, headers: scopeHeaders, progress, snapshot: draftSnapshotRef, storeDraft,
+    onStart: () => setSourceFailure(null),
+    onNewBatch: () => setResults(previous => ({ ...previous, pendingResults: {}, processedJobIds: [] })),
+    onError: handleSubmissionError,
+  });
+  const handleRetryChannel = key => retryChannel(key, formValues.activitySources);
   React.useEffect(() => {onBusyChange?.(isGenerating);}, [isGenerating, onBusyChange]);
   const [showAdvancedEditor, setShowAdvancedEditor] = React.useState(false);
   const [advancedPrompt, setAdvancedPrompt] = React.useState('');
@@ -290,46 +297,31 @@ const NewsWriter = ({ activityIntent, initialChannelKey = null, currentUser, wor
     }).catch(() => {/* Older or inaccessible jobs remain explicitly unrecorded. */});
     return () => controller.abort();
   }, [activeChannelKey, activeContent.sourceJobId, activeContent.references, scopeHeaders, updateChannelContent]);
-  React.useEffect(() => {setDocumentView('editor');setEditSelection(null);}, [activeChannelKey]);
+  React.useEffect(() => {
+    setDocumentView('editor'); setEditSelection(null); setEditHighlight(null); setLocateRequest(null);
+  }, [activeChannelKey]);
   const restoreIdRef = React.useRef(null);
   React.useEffect(() => {
-    if (!restoredArticle?.restoreId || restoreIdRef.current === restoredArticle.restoreId || isGenerating) return;
+    if (!draftReady || !restoredArticle?.restoreId || restoreIdRef.current === restoredArticle.restoreId || isGenerating) return;
     restoreIdRef.current = restoredArticle.restoreId;
+    if (!canRestoreDraft(restoredArticle)) { onRestoreConflict?.(restoredArticle.restoreId); return; }
     const article = restoredArticle.article;
     if (typeof article?.markdown !== 'string') return;
     updateChannelContent('wechat_article', (base) => ({ ...emptyChannelContent(), title: article.title || '',
       markdownText: article.markdown, photos: article.photos || [], extra: article.extra || {},
       references: Array.isArray(article.references) ? article.references : null,
-      referenceStatus: article.referenceStatus || null, sourceJobId: article.sourceJobId || null }));
+      referenceStatus: article.referenceStatus || null, sourceJobId: article.sourceJobId || null }),
+      { replacingPhotos: selectedPhotos });
     setActiveChannelKey('wechat_article');setSelectedChannels(['wechat_article']);
     setSelectedPhotos(article.photos || []);
     if (article.formValues) setFormValues((previous) => ({ ...previous, ...restoreNewsForm(article.formValues) }));
     setInterviewText(article.interviewText || '');setParticipantChips(article.participantChips || []);
     restoreBatchTracking({});
-    setTrackingError('');
     setDocumentView('editor');
     setResults(previous => ({ ...previous, pendingResults: {}, processedJobIds: [] }));
-  }, [restoredArticle, isGenerating, restoreBatchTracking, updateChannelContent]);
+  }, [draftReady, restoredArticle, isGenerating, canRestoreDraft, onRestoreConflict, restoreBatchTracking, updateChannelContent, selectedPhotos]);
   const isMobile = useMaxWidth(768);
   const previewContentRef = React.useRef(null);
-  const [previewImageUrl, setPreviewImageUrl] = React.useState('');
-  const [showPreviewImage, setShowPreviewImage] = React.useState(false);
-  const [isGeneratingPreviewImage, setIsGeneratingPreviewImage] = React.useState(false);
-
-  const updatePreviewImageUrl = React.useCallback((nextUrl) => {
-    setPreviewImageUrl((prev) => {
-      if (prev && prev !== nextUrl && /^blob:/i.test(String(prev))) {
-        try {URL.revokeObjectURL(prev);} catch (e) {/* ignore */}
-      }
-      return nextUrl;
-    });
-  }, []);
-
-  React.useEffect(() => () => {
-    if (previewImageUrl && /^blob:/i.test(String(previewImageUrl))) {
-      try {URL.revokeObjectURL(previewImageUrl);} catch (e) {/* ignore */}
-    }
-  }, [previewImageUrl]);
 
   const clearAllDraft = React.useCallback(() => {
     if (isGenerating) {Toast.info('生成任务仍在后台处理，请完成后再清空');return;}
@@ -346,13 +338,13 @@ const NewsWriter = ({ activityIntent, initialChannelKey = null, currentUser, wor
     skipNextAutoSaveRef.current = true;
     draftSnapshotRef.current = null;
     setSelectedPhotos([]);
-    setSourceAlbumDefaults({});
-    setFormValues(INITIAL_FORM_VALUES);
+    setOverrides({});
+    setSourceFailure(null);
+    setFormValues(newFormValues(preferredChannelKey));
     setReferenceArticle('');
     setInterviewText('');
     setSelectedChannels([preferredChannelKey || 'press_release']);
     restoreBatchTracking({});
-    setTrackingError('');
     setHasLegacyDraft(false);
     setResults({ channelContent: {}, pendingResults: {}, processedJobIds: [] });
     setActiveChannelKey(preferredChannelKey);
@@ -374,13 +366,10 @@ const NewsWriter = ({ activityIntent, initialChannelKey = null, currentUser, wor
   React.useLayoutEffect(() => {
     try {
       if (!DRAFT_STORAGE_KEY) return;
-      const raw = localStorage.getItem(DRAFT_STORAGE_KEY);
-      storedDraftRef.current = raw;
-      let draft = initialDraft;
-      if (draft) {
-        try { storeDraft(draft); } catch (_) { /* The server task stays recoverable. */ }
+      let { raw, draft } = readDraft(initialDraft);
+      if (initialDraft) {
+        try { storeDraft(draft); } catch { /* The storage hook preserves the unsaved version. */ }
       } else {
-        draft = JSON.parse(raw);
         if (raw === null && legacyStorageKey) {
           const legacy = JSON.parse(localStorage.getItem(legacyStorageKey));
           if (legacy && typeof legacy === 'object') draft = splitNewsDraft(legacy, preferredChannelKey);
@@ -400,51 +389,50 @@ const NewsWriter = ({ activityIntent, initialChannelKey = null, currentUser, wor
         setHasLegacyDraft(Boolean(localStorage.getItem('mamage.aiNewsWriter.draft.v1')));
       }
 
+      const channels = Array.isArray(draft.selectedChannels)
+        ? draft.selectedChannels.filter(key => CHANNELS.some(channel => channel.key === key)) : [];
+      const main = preferredChannelKey || channels[0] || 'press_release';
+      setSelectedChannels([...new Set([main, ...channels])]);
+      const settings = draft.channelSettings || {};
+      setOverrides(Object.fromEntries(CHANNELS.filter(({ key }) => key !== main && settings[key]).map(({ key }) => [key, settings[key]])));
       if (draft.formValues && typeof draft.formValues === 'object') {
-        const form = restoreNewsForm(isWechat ? withoutAlbumDefaults(draft.formValues, draft.sourceAlbumDefaults || {}) : draft.formValues);
-        setFormValues((s) => ({ ...s, ...form }));
+        // Old drafts filled in the album date as fact. Keep it as a suggestion until confirmed.
+        const form = restoreNewsForm(withoutAlbumDefaults(draft.formValues, draft.sourceAlbumDefaults || {}));
+        const values = settings[main] || (channels.length && channels[0] !== main ? {} : form);
+        setFormValues(previous => ({ ...previous, ...form, ...resolveAssignment(main, values) }));
       }
 
       if (typeof draft.referenceArticle === 'string') setReferenceArticle(draft.referenceArticle);
       if (typeof draft.interviewText === 'string') setInterviewText(draft.interviewText);
       if (typeof draft.advancedPrompt === 'string') setAdvancedPrompt(draft.advancedPrompt);
 
-      if (Array.isArray(draft.selectedChannels) && draft.selectedChannels.length) {
-        setSelectedChannels(draft.selectedChannels);
-      }
       const content = draft.channelContent && typeof draft.channelContent === 'object' ? draft.channelContent : {};
       setResults({ channelContent: content, pendingResults: draft.pendingResults || {},
         processedJobIds: Array.isArray(draft.processedJobIds) ? draft.processedJobIds : [] });
       const keys = Object.keys(content);
-      if (keys.length) setActiveChannelKey(draft.activeChannelKey && keys.includes(draft.activeChannelKey) ? draft.activeChannelKey : preferredChannelKey || keys[0]);
+      if ((incoming || activityIntent) && preferredChannelKey) setActiveChannelKey(preferredChannelKey);
+      else if (keys.length) setActiveChannelKey(keys.includes(draft.activeChannelKey) ? draft.activeChannelKey : preferredChannelKey || keys[0]);
 
       if (Array.isArray(draft.selectedPhotos)) {
         setSelectedPhotos(draft.selectedPhotos);
       }
-      if (!isWechat && draft.sourceAlbumDefaults && typeof draft.sourceAlbumDefaults === 'object') setSourceAlbumDefaults(draft.sourceAlbumDefaults);
       if (Array.isArray(draft.participantChips)) {
         setParticipantChips(draft.participantChips);
       }
-      restoreBatchTracking(draft);
-    } catch (e) {
-
-      // ignore storage/parse errors
+      const revalidate = Boolean(draft.batchId && (draft.revalidateNewsSources || draft.formValues?.activitySources?.length ||
+        draft.processedJobIds?.length || Object.keys(draft.pendingResults || {}).length ||
+        Object.values(draft.channelJobs || {}).some(job => ['failed', 'succeeded'].includes(job?.status))));
+      if (draft.sourceStatus === 'unavailable') {
+        setSourceFailure({ message: draft.sourceMessage, sources: draft.formValues?.activitySources, sourceKind: draft.sourceKind });
+      }
+      restoreBatchTracking(draft, { revalidate });
+    } catch {
+      Toast.warning('本机草稿无法读取，原始记录已保留');
     } finally {
       setDraftReady(true);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
-
-  // 从全媒体编辑台切换平台时，默认只生成当前平台；用户仍可在页面里继续勾选其他渠道。
-  React.useEffect(() => {
-    if (!preferredChannelKey) return;
-    if (!legacyStorageKey) {
-      setSelectedChannels([preferredChannelKey]);
-      setActiveChannelKey(preferredChannelKey);
-    }
-    const usage = CHANNEL_USAGE[preferredChannelKey];
-    if (usage) setFormValues((prev) => prev.usage === usage ? prev : { ...prev, usage });
-  }, [preferredChannelKey, legacyStorageKey]);
 
   // Publish the latest committed edit before another editor can mount.
   React.useLayoutEffect(() => {
@@ -461,7 +449,7 @@ const NewsWriter = ({ activityIntent, initialChannelKey = null, currentUser, wor
       referenceArticle,
       interviewText,
       selectedPhotos,
-      sourceAlbumDefaults,
+      channelSettings: overrides,
       selectedChannels,
       channelContent,
       activeChannelKey,
@@ -471,40 +459,21 @@ const NewsWriter = ({ activityIntent, initialChannelKey = null, currentUser, wor
       processedJobIds, generationBase: generationBaseRef.current, pendingResults,
       savedAt: Date.now()
     };
-    draftSnapshotRef.current = withoutActivityReviews(payload);
-    const t = setTimeout(() => {
-      try { storeDraft(draftSnapshotRef.current); } catch { /* Storage failure is reported by storeDraft. */ }
-    }, 350);
-    return () => clearTimeout(t);
+    const restoreId = payload.channelContent?.wechat_article?.extra?.workspaceRestoreId;
+    return publish(withoutActivityReviews(payload), Boolean(restoreId && restoreId === restoreIdRef.current));
   }, [
   formValues,
   referenceArticle,
   interviewText,
   selectedPhotos,
-  sourceAlbumDefaults,
+  overrides,
   selectedChannels,
   channelContent,
   activeChannelKey,
   advancedPrompt,
   participantChips,
-  batchId, batchStatus, channelJobs, generationStartedAt, pendingResults, processedJobIds, draftReady, storeDraft]
+  batchId, batchStatus, channelJobs, generationStartedAt, pendingResults, processedJobIds, draftReady, publish]
   );
-  React.useLayoutEffect(() => {
-    const flush = () => {
-      if (!DRAFT_STORAGE_KEY || !draftSnapshotRef.current) return;
-      try {
-        storeDraft(draftSnapshotRef.current);
-      } catch (error) {/* ignore */}
-    };
-    const onHidden = () => {if (document.hidden) flush();};
-    window.addEventListener('pagehide', flush);
-    document.addEventListener('visibilitychange', onHidden);
-    return () => {
-      flush();window.removeEventListener('pagehide', flush);
-      document.removeEventListener('visibilitychange', onHidden);
-    };
-  }, [DRAFT_STORAGE_KEY, storeDraft]);
-
   const participantCandidates = React.useMemo(() => {
     const names = [];
     (selectedPhotos || []).forEach((p) => {
@@ -558,160 +527,53 @@ const NewsWriter = ({ activityIntent, initialChannelKey = null, currentUser, wor
     } else Toast.info('已保留你的修改，生成结果已丢弃');
   }, []);
 
-  const applyBatchResponse = React.useCallback((resp, isCurrent) => {
-    if (!resp || !isCurrent()) return;
-    const jobs = Array.isArray(resp.jobs) ? resp.jobs : [];
-    const generationBase = generationBaseRef.current;
-    const completed = jobs.filter(job => job.status === 'succeeded' && job.result && !processedJobIds.includes(job.jobId))
-      .map(({ channelKey, result, jobId }) => {
-        const photos = (result.photos || []).map(photo => {
-          const source = selectedPhotos.find(item => String(item.id) === String(photo.id)) || {};
-          return { ...source, ...photo, url: photo.url || source.url || source.thumbUrl || source.thumbSrc || source.thumb };
-        });
-        let cleaned = result.markdown ? normalizeDraftMarkdown(resolveNewsPhotos(result.markdown, [...selectedPhotos, ...photos])) : '';
-        if (result.markdown && result.title && !articleTitle(cleaned)) cleaned = `# ${result.title}\n\n${cleaned}`;
-        return { channelKey, result: { ...result, photos }, jobId, cleaned, title: result.title || formValues.eventName || '' };
-      });
-    setChannelJobs((prev) => {
-      const next = { ...prev };
-      jobs.forEach((job) => {
-        next[job.channelKey] = { jobId: job.jobId, status: job.status, error: job.error || null,
-          startedAt: job.startedAt, finishedAt: job.finishedAt };
-      });
-      return next;
-    });
-    if (completed.length) {
-      setResults(previous => {
-        const channelContent = { ...previous.channelContent };
-        const pendingResults = { ...previous.pendingResults };
-        const processed = new Set(previous.processedJobIds);
-        for (const { channelKey, ...pending } of completed) {
-          if (processed.has(pending.jobId)) continue;
-          const base = channelContent[channelKey] || EMPTY_CHANNEL_CONTENT;
-          if (newsGenerationConflicts(base, generationBase[channelKey], pending.jobId)) pendingResults[channelKey] = pending;
-          else channelContent[channelKey] = recordNewsEdit(base, resultContent(pending));
-          processed.add(pending.jobId);
-        }
-        return { channelContent, pendingResults, processedJobIds: [...processed] };
-      });
-      setActiveChannelKey(previous => previous || completed[0].channelKey);
-      setCollapsedWarnings(previous => {
-        const next = { ...previous };
-        completed.forEach(({ channelKey }) => { delete next[channelKey]; });
-        return next;
-      });
-    }
-    setBatchStatus(resp.status || '');
-  }, [formValues.eventName, processedJobIds, selectedPhotos]);
-
-  const batchResponseRef = React.useRef(applyBatchResponse);
-  batchResponseRef.current = applyBatchResponse;
   const previousProcessedJobs = React.useRef(processedJobIds);
   React.useEffect(() => {
     const previous = previousProcessedJobs.current;
     previousProcessedJobs.current = processedJobIds;
     if (processedJobIds.includes(activeContent.sourceJobId) && !previous.includes(activeContent.sourceJobId)) setSourceOpen(false);
   }, [activeContent.sourceJobId, processedJobIds]);
-  const shouldPoll = Boolean(batchId) && (!isNewsBatchDone(batchStatus)
-    || Object.values(channelJobs).some(job => job.status === 'succeeded' && !processedJobIds.includes(job.jobId)));
-  React.useEffect(() => {
-    if (!shouldPoll) return undefined;
-    const controller = new AbortController();
-    pollNewsBatch({ id: batchId, getBatch: (id, options) => getBatch(id, { ...options, headers: scopeHeaders }), signal: controller.signal,
-      onResponse: (response, isCurrent) => batchResponseRef.current(response, isCurrent),
-      onError: (error, fatal) => {
-        setTrackingError(error ? fatal ? '任务状态无法读取，请检查账号或工作空间' : '连接暂时中断' : '');
-        if (fatal) setBatchStatus('unavailable');
-      }
-    }).catch(() => {if (!controller.signal.aborted) setTrackingError('读取结果失败，请重新连接');});
-    return () => controller.abort();
-  }, [batchId, shouldPoll, trackingEpoch, scopeHeaders]);
-
-  const toggleChannel = React.useCallback((key) => {
-    setSelectedChannels((prev) => prev.includes(key) ? prev.filter((k) => k !== key) : [...prev, key]);
-  }, []);
-
-  const reportedForm = isWechat ? withoutAlbumDefaults(formValues, sourceAlbumDefaults) : formValues;
-  const reportedParticipants = [...new Set([...toNameList(reportedForm.participants), ...participantChips])].join('、');
+  const reportedParticipants = [...new Set([...toNameList(formValues.participants), ...participantChips])].join('、');
   const materialLength = String(formValues.sourceMaterial || '').length;
-  const materialInput = newsMaterialReviewInput({ ...reportedForm, participants: reportedParticipants }, selectedPhotos, interviewText);
-  const activityPhotoIds = [...new Set(selectedPhotos.filter(photo => photo && !photo.uploadPlaceholder && getMediaKind(photo) === 'image')
+  const materialInput = newsMaterialReviewInput({ ...formValues, participants: reportedParticipants }, selectedPhotos, interviewText);
+  const activityPhotoIds = [...new Set([...(note?.photos || []), ...selectedPhotos].filter(photo => photo && !photo.uploadPlaceholder && getMediaKind(photo) === 'image')
     .map(getPhotoId).filter(Boolean))].slice(0, NEWS_PHOTO_LIMIT);
   const activityPhotoKey = activityPhotoIds.join(',');
   React.useLayoutEffect(() => {
     setResults(withoutActivityReviews);
   }, [formValues.sourceMaterial, activityPhotoKey]);
 
-  const receiveDispatch = React.useCallback(({ update, error, retry }) => {
-    setIsSubmitting(false);
-    if (error) {
-      const reason = String(error.message || error.data?.message || '').slice(0, 140);
-      const message = retry ? '重试失败' : '生成请求失败';
-      if (!retry) setInputError(reason ? `${message}：${reason}` : message);
-      Toast.error(reason ? `${message}：${reason}` : message);
+  function handleSubmissionError({ error, retry, sources }) {
+    if (isActivitySourceUnavailable(error)) {
+      setInputError('');
+      setSourceOpen(true);
+      setSourceFailure({ error, sources, sourceKind: error.details?.sourceKind });
+      requestAnimationFrame(() => document.getElementById('news-sources-warning')?.focus());
       return;
     }
-    const draft = update(draftSnapshotRef.current || {});
-    restoreBatchTracking(draft);
-    if (!retry) setResults(previous => ({ ...previous, pendingResults: {}, processedJobIds: [] }));
-    setTrackingError('');
-    setTrackingEpoch(value => value + 1);
-    draftSnapshotRef.current = draft;
-    try {
-      if (storeDraft(draft) === false) Toast.warning('任务已提交，但本地草稿已在其他页面更新；请保留页面');
+    const reason = String(error.message || error.details?.message || '').slice(0, 140);
+    if (!retry && error.status === 422) {
+      setInputError(reason || '请补充活动要点，或选择有现场内容的照片');
+      setSourceOpen(true);
+      requestAnimationFrame(() => document.getElementById('news-source-material')?.focus());
+      return;
     }
-    catch { Toast.warning('任务已提交，但本地存储不可用；请保留页面'); }
-    Toast.info(retry ? '已重新提交，正在处理中' : '生成已提交，正在处理中');
-  }, [restoreBatchTracking, storeDraft]);
-
-  React.useLayoutEffect(() => {
-    const pending = pendingDispatches.get(dispatchKey);
-    if (pending) pending.receive = receiveDispatch;
-    return () => {
-      const pending = pendingDispatches.get(dispatchKey);
-      if (pending?.receive === receiveDispatch) pending.receive = null;
-    };
-  }, [dispatchKey, receiveDispatch]);
-
-  // Keep the dispatch claim until its POST settles, even when the editor is closed and reopened.
-  const dispatch = async (send, retry = false) => {
-    if (pendingDispatches.has(dispatchKey) || isGenerating) return;
-    const pending = { receive: receiveDispatch };
-    pendingDispatches.set(dispatchKey, pending);
-    const startedAt = Date.now();
-    const previousBatchId = batchId;
-    setIsSubmitting(true);
-    setGenerationStartedAt(startedAt);
-    setTrackingError('');
-    try {
-      const update = await send(startedAt);
-      if (pending.receive) pending.receive({ update, retry });
-      else if (DRAFT_STORAGE_KEY) {
-        try {
-          const latest = JSON.parse(localStorage.getItem(DRAFT_STORAGE_KEY));
-          if (latest && (latest.batchId || null) === previousBatchId) {
-            localStorage.setItem(DRAFT_STORAGE_KEY, JSON.stringify(update(latest)));
-          }
-        } catch { /* The local draft could not be updated after leaving the editor. */ }
-      }
-    } catch (error) {
-      pending.receive?.({ error, retry });
-    } finally {
-      pendingDispatches.delete(dispatchKey);
-    }
-  };
+    const label = retry ? '重试失败' : '生成请求失败';
+    const message = reason ? `${label}：${reason}` : label;
+    if (!retry) setInputError(message);
+    Toast.error(message);
+  }
 
   const handleGenerate = () => {
-    if (pendingDispatches.has(dispatchKey) || isGenerating) return;
+    if (isGenerating) return;
+    if (capabilities.refreshing || capabilities.message) return;
     if (!selectedChannels.length) {
       Toast.warning('请至少选择一个生成渠道');
       return;
     }
-    const hasWechatDraftInput = isWechat && formValues.writingMode !== 'rewrite'
-      && (materialInput.selectedPhotos.length > 0 || Object.keys(materialInput.form).length > 0);
-    if (!hasNewsSource(reportedForm, interviewText) && !hasWechatDraftInput) {
+    if (!canSubmitNewsMaterial(formValues.writingMode, materialInput)) {
       setInputError(formValues.writingMode === 'rewrite' ? '请先粘贴需要润色的稿件'
-        : isWechat ? '请添加活动照片或补充活动信息' : '再补几句活动情况，就可以开始写稿了');
+        : isWechat ? '请添加活动照片或补充活动信息' : '再补几句活动情况，或添加活动照片');
       setSourceOpen(true);
       requestAnimationFrame(() => document.getElementById('news-source-material')?.focus());
       return;
@@ -727,39 +589,22 @@ const NewsWriter = ({ activityIntent, initialChannelKey = null, currentUser, wor
       return;
     }
     setInputError('');
+    const { targetWordsEdited: _localChoice, ...facts } = formValues;
     const payload = {
-      form: { ...reportedForm, eventDate: formatNewsDate(reportedForm.eventDate), participants: reportedParticipants,
+      form: { ...facts, eventDate: formatNewsDate(formValues.eventDate), participants: reportedParticipants,
         confirmedParticipantNames: participantChips },
       referenceArticle: combinedReference,
       interviewText: interviewText || '',
       channels: selectedChannels,
+      channelSettings: channelSettings(selectedChannels, formValues, overrides),
       selectedPhotos: materialInput.selectedPhotos,
       writingRequirements: advancedPrompt
     };
     const generationBase = Object.fromEntries(selectedChannels.map(channelKey =>
       [channelKey, newsGenerationBase(channelContent[channelKey])]));
-    dispatch(async startedAt => {
-      const resp = await startBatch(payload, scopeHeaders);
-      if (!resp || !resp.batchId) throw new Error('批次创建失败：响应缺少 batchId');
-      const channelJobs = Object.fromEntries((resp.jobs || []).map(({ channelKey, jobId }) =>
-        [channelKey, { jobId, status: 'pending', error: null }]));
-      return draft => ({ ...draft, batchId: resp.batchId, batchStatus: 'pending', channelJobs,
-        processedJobIds: [], generationBase, pendingResults: {}, generationStartedAt: startedAt });
-    });
+    generate(payload, generationBase);
   };
 
-  // 单渠道失败重试：复用原 prompt 重新入队，然后恢复轮询直到该 batch 再次落定终态。
-  const handleRetryChannel = (channelKey) => {
-    const job = channelJobs[channelKey];
-    if (job?.status !== 'failed' || !job.jobId || !batchId) return;
-    dispatch(async startedAt => {
-      const resp = await retryJob(job.jobId, scopeHeaders);
-      return draft => ({ ...draft, batchStatus: 'pending', generationStartedAt: startedAt,
-        channelJobs: { ...draft.channelJobs, [channelKey]: { ...job, status: resp.status || 'pending', error: null } } });
-    }, true);
-  };
-
-  // 以下导出/预览函数均只作用于当前激活的渠道 Tab（activeContent），下一位 agent 会在此基础上做渠道特定导出
   const copyMarkdown = async () => {
     try {
       await copyText(activeContent.markdownText);
@@ -774,8 +619,8 @@ const NewsWriter = ({ activityIntent, initialChannelKey = null, currentUser, wor
   const renderCurrentArticle = React.useCallback(() =>
     renderNewsPreviewHtml(markdownText, generatedHtml, selectedPhotos, articlePhotos),
   [markdownText, generatedHtml, selectedPhotos, articlePhotos]);
-  const finalPreviewHtml = React.useMemo(() => documentView === 'preview' ? renderCurrentArticle() : '',
-    [documentView, renderCurrentArticle]);
+  const finalPreviewHtml = React.useMemo(() => documentView === 'preview' && !isSocial ? renderCurrentArticle() : '',
+    [documentView, isSocial, renderCurrentArticle]);
 
   const copyHtml = async () => {
     try {
@@ -786,20 +631,6 @@ const NewsWriter = ({ activityIntent, initialChannelKey = null, currentUser, wor
     }
   };
 
-  // markdown 纯文本化：去图片行/标题符号/加粗星号/列表短横，供小红书、微博的「复制正文」使用
-  const markdownToPlainText = (md) => withoutImageGroupMarkers(md).
-  replace(/!\[[^\]]*\]\([^)]*\)/g, '').
-  replace(/^#{1,6}\s*/gm, '').
-  replace(/\*\*([^*]+)\*\*/g, '$1').
-  replace(/\*([^*]+)\*/g, '$1').
-  replace(/^-\s+/gm, '').
-  replace(/\n{3,}/g, '\n\n').
-  trim();
-
-  const hashtagsToText = (content) => (Array.isArray(content?.extra?.hashtags) ? content.extra.hashtags : []).
-  map((t) => `#${t}#`).
-  join(' ');
-
   const [isCheckingFacts, setIsCheckingFacts] = React.useState(false);
   const factCheckRequest = React.useRef(null);
   React.useLayoutEffect(() => {
@@ -808,23 +639,27 @@ const NewsWriter = ({ activityIntent, initialChannelKey = null, currentUser, wor
       setIsCheckingFacts(false);
     }
     return () => factCheckRequest.current?.abort();
-  }, [formValues, selectedPhotos, participantChips, interviewText, isWechat, sourceAlbumDefaults, scopeHeaders, currentUser?.id,
-    activeContent.title, activeContent.markdownText, activeChannelKey]);
+  }, [formValues, selectedPhotos, participantChips, interviewText, scopeHeaders, currentUser?.id,
+    activeContent.title, activeContent.markdownText, activeContent.extra?.deliveryPhotoIds,
+    activeContent.extra?.hashtags, activeChannelKey]);
   const handleCheckFacts = async () => {
     if (factCheckRequest.current) return;
     const controller = new AbortController();
     factCheckRequest.current = controller;
     const channel = activeChannelKey;
-    const { title, markdownText: markdown } = activeContent;
+    const delivery = note && socialDeliveryText(note);
+    const title = delivery?.title ?? activeContent.title;
+    const markdown = delivery?.body ?? activeContent.markdownText;
     setIsCheckingFacts(true);
     try {
       const factCheck = await checkNewsFacts({
         title, markdown, photoIds: activityPhotoIds,
-        form: { ...reportedForm, eventDate: formatNewsDate(reportedForm.eventDate), interviewText },
+        form: { ...formValues, eventDate: formatNewsDate(formValues.eventDate), interviewText },
         personNames: participantChips
       }, { headers: scopeHeaders, signal: controller.signal });
       if (controller.signal.aborted) return;
-      updateChannelContent(channel, (base) => base.title === title && base.markdownText === markdown
+      updateChannelContent(channel, (base) => base.title === activeContent.title &&
+        base.markdownText === activeContent.markdownText && base.extra?.hashtags === activeContent.extra?.hashtags
         ? { ...base, factCheck } : base, { record: false });
       setCollapsedWarnings(prev => ({ ...prev, [channel]: false }));
       if (!hasFactIssues({ factCheck }) && !factCheck.activity) Toast.info('本次规则检查未发现需提醒的内容');
@@ -839,12 +674,8 @@ const NewsWriter = ({ activityIntent, initialChannelKey = null, currentUser, wor
   };
 
   const [downloadingImages, downloadImages] = useNewsImageDownload();
-  const handleSaveActiveImages = () => {
-    const photos = activeChannelKey === 'wechat_article'
-      ? listRawPhotos(finalPreviewHtml || renderCurrentArticle())
-      : (articlePhotos?.length ? articlePhotos : selectedPhotos);
-    return downloadImages(photos, activeContent.title || '图片');
-  };
+  const handleSaveActiveImages = () =>
+    downloadImages(listRawPhotos(finalPreviewHtml || renderCurrentArticle()), activeContent.title || '图片');
 
   const handleExportWord = async () => {
     try {
@@ -860,7 +691,7 @@ const NewsWriter = ({ activityIntent, initialChannelKey = null, currentUser, wor
         photographerLine: newsPhotoSupplyLine(body, photos)
       });
       if (missing) Toast.warning(`已导出 Word，${missing} 张配图待补`);
-      else Toast.success('已导出 Word 文档');
+      return !missing;
     } catch (e) {
       Toast.error(e && e.message ? e.message : '导出 Word 失败');
     }
@@ -877,317 +708,139 @@ const NewsWriter = ({ activityIntent, initialChannelKey = null, currentUser, wor
 
   const handleCopyBodyWithHashtags = async () => {
     try {
-      const body = markdownToPlainText(activeContent.markdownText);
-      const tags = hashtagsToText(activeContent);
-      await copyText(tags ? `${body}\n\n${tags}` : body);
+      const body = note ? note.body : newsPlainText(activeContent.markdownText);
+      if (!body) { Toast.info('暂无可复制的正文'); return; }
+      await copyText(body);
       Toast.success(activeChannelKey === 'xiaohongshu' ? '已复制正文与话题' : '已复制正文');
     } catch (e) {
       Toast.error('复制失败');
     }
   };
 
-  const escapeSvgText = (input) => String(input || '').
-  replace(/&/g, '&amp;').
-  replace(/</g, '&lt;').
-  replace(/>/g, '&gt;').
-  replace(/"/g, '&quot;').
-  replace(/'/g, '&#39;');
-
-  const blobToDataUrl = (blob) => new Promise((resolve, reject) => {
-    try {
-      const reader = new FileReader();
-      reader.onload = () => resolve(String(reader.result || ''));
-      reader.onerror = reject;
-      reader.readAsDataURL(blob);
-    } catch (e) {
-      reject(e);
-    }
-  });
-
-  const buildExportPlaceholder = (altText) =>
-  `data:image/svg+xml;utf8,${encodeURIComponent(
-    `<svg xmlns="http://www.w3.org/2000/svg" width="640" height="360">
-        <rect width="100%" height="100%" fill="#f1f5f9"/>
-        <text x="50%" y="50%" dominant-baseline="middle" text-anchor="middle" fill="#64748b" font-size="20">
-          ${escapeSvgText(altText || '图片')}
-        </text>
-      </svg>`
-  )}`;
-
-
-  const inlineCrossOriginImagesForExport = async (root) => {
-    const imgs = Array.from(root && root.querySelectorAll ? root.querySelectorAll('img') : []);
-    let inlinedCount = 0;
-    let unresolvedCount = 0;
-    for (const img of imgs) {
-      const rawSrc = String(img.getAttribute('src') || '').trim();
-      if (!rawSrc) continue;
-      if (/^data:/i.test(rawSrc)) continue;
-      if (/^blob:/i.test(rawSrc)) {
-        img.removeAttribute('srcset');
-        img.removeAttribute('data-export-unresolved');
-        inlinedCount += 1;
-        continue;
-      }
-
-      let targetUrl = null;
-      try {
-        targetUrl = new URL(rawSrc, window.location.href);
-      } catch (e) {
-        continue;
-      }
-      if (!targetUrl) continue;
-      if (targetUrl.origin === window.location.origin) {
-        img.removeAttribute('srcset');
-        img.removeAttribute('data-export-unresolved');
-        inlinedCount += 1;
-        continue;
-      }
-
-      try {
-        let resp = await fetch(targetUrl.toString(), { method: 'GET', mode: 'cors', credentials: 'include' });
-        if (!resp.ok) {
-          resp = await fetch(targetUrl.toString(), { method: 'GET', mode: 'cors', credentials: 'omit' });
-        }
-        if (!resp.ok) throw new Error(`fetch ${resp.status}`);
-        const blob = await resp.blob();
-        const dataUrl = await blobToDataUrl(blob);
-        if (!dataUrl) throw new Error('empty dataUrl');
-        img.setAttribute('src', dataUrl);
-        img.removeAttribute('srcset');
-        img.removeAttribute('data-export-unresolved');
-        inlinedCount += 1;
-      } catch (e) {
-        unresolvedCount += 1;
-        img.setAttribute('data-export-unresolved', '1');
-        img.removeAttribute('srcset');
-      }
-    }
-    return { inlinedCount, unresolvedCount };
-  };
-
-  const replaceUnresolvedImagesWithPlaceholdersForExport = (root) => {
-    const imgs = Array.from(root && root.querySelectorAll ? root.querySelectorAll('img[data-export-unresolved="1"]') : []);
-    imgs.forEach((img) => {
-      img.setAttribute('src', buildExportPlaceholder(img.getAttribute('alt') || '图片'));
-      img.removeAttribute('srcset');
-      img.removeAttribute('data-export-unresolved');
-    });
-    return imgs.length;
-  };
-
-  const replaceAllImagesWithPlaceholdersForExport = (root) => {
-    const imgs = Array.from(root && root.querySelectorAll ? root.querySelectorAll('img') : []);
-    imgs.forEach((img) => {
-      img.setAttribute('src', buildExportPlaceholder(img.getAttribute('alt') || '图片'));
-      img.removeAttribute('srcset');
-    });
-    return imgs.length;
-  };
-
-  const exportWrapperToDataUrl = async (wrapper, width, height) => {
-    const scale = Math.min(2, Math.max(1, window.devicePixelRatio || 1));
-    return toPng(wrapper, {
-      cacheBust: true,
-      pixelRatio: scale,
-      backgroundColor: '#ffffff',
-      width,
-      height,
-      imagePlaceholder: buildExportPlaceholder('图片'),
-      fetchRequestInit: {
-        method: 'GET',
-        mode: 'cors',
-        credentials: 'include'
-      }
-    });
-  };
-
-  const renderPreviewImageByServer = async ({ html, width, height }) => {
-    const resp = await renderNewsPreview({
-      html: String(html || ''),
-      width,
-      height,
-      baseHref: typeof window !== 'undefined' && window.location && window.location.origin
-        ? `${window.location.origin}/` : '',
-    }, scopeHeaders);
-
-    if (!resp.ok) {
-      const contentType = String(resp.headers.get('content-type') || '');
-      let msg = `server render failed (${resp.status})`;
-      try {
-        if (contentType.includes('application/json')) {
-          const data = await resp.json();
-          msg = String(data?.message || data?.error || msg);
-        } else {
-          const text = await resp.text();
-          if (text) msg = text.slice(0, 300);
-        }
-      } catch (e) {
-
-        // ignore parse error
-      }throw new Error(msg);
-    }
-
-    const blob = await resp.blob();
-    if (!blob || !blob.size) {
-      throw new Error('server render empty image');
-    }
-    return URL.createObjectURL(blob);
-  };
-
-  const generatePreviewImage = async () => {
-    const node = previewContentRef.current;
-    if (!node) {
-      Toast.warning('暂无可导出的预览内容');
-      return;
-    }
-
-    setIsGeneratingPreviewImage(true);
-    try {
-      const width = Math.max(720, Math.ceil(node.scrollWidth));
-      const height = Math.max(420, Math.ceil(node.scrollHeight));
-      const serverHtml = finalPreviewHtml || node.innerHTML || '';
-      if (serverHtml) {
-        try {
-          const serverBlobUrl = await renderPreviewImageByServer({ html: serverHtml, width, height });
-          updatePreviewImageUrl(serverBlobUrl);
-          setShowPreviewImage(true);
-          Toast.success('预览图已生成');
-          return;
-        } catch (serverErr) {
-          console.warn('[AiNewsWriter] server preview render failed, fallback to client', serverErr);
-          Toast.warning('后端截图不可用，已回退浏览器导出');
-        }
-      }
-
-      const clone = node.cloneNode(true);
-      const wrapper = document.createElement('div');
-      wrapper.setAttribute('xmlns', 'http://www.w3.org/1999/xhtml');
-      wrapper.style.width = `${width}px`;
-      wrapper.style.minHeight = `${height}px`;
-      wrapper.style.padding = '20px 24px';
-      wrapper.style.boxSizing = 'border-box';
-      wrapper.style.background = '#fff';
-      wrapper.style.color = '#111827';
-      wrapper.style.fontFamily = '-apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft Yahei", sans-serif';
-      wrapper.appendChild(clone);
-      const mount = document.createElement('div');
-      mount.style.position = 'fixed';
-      mount.style.left = '-99999px';
-      mount.style.top = '0';
-      mount.style.width = `${width}px`;
-      mount.style.height = `${height}px`;
-      mount.style.overflow = 'hidden';
-      mount.style.opacity = '0';
-      mount.style.pointerEvents = 'none';
-      mount.style.zIndex = '-1';
-      mount.appendChild(wrapper);
-      document.body.appendChild(mount);
-      const imgFixResult = await inlineCrossOriginImagesForExport(wrapper);
-      let fallbackPlaceholderCount = 0;
-      let fullFallbackPlaceholderCount = 0;
-      let dataUrl = '';
-      try {
-        dataUrl = await exportWrapperToDataUrl(wrapper, width, height);
-      } catch (firstErr) {
-        let nextErr = firstErr;
-        fallbackPlaceholderCount = replaceUnresolvedImagesWithPlaceholdersForExport(wrapper);
-        if (fallbackPlaceholderCount > 0) {
-          try {
-            dataUrl = await exportWrapperToDataUrl(wrapper, width, height);
-          } catch (secondErr) {
-            nextErr = secondErr;
-          }
-        }
-        if (!dataUrl) {
-          const msg = String(nextErr && (nextErr.message || nextErr.name) || '');
-          const isSecurityError = nextErr && nextErr.name === 'SecurityError' || /tainted canvas/i.test(msg);
-          if (!isSecurityError && fallbackPlaceholderCount <= 0) throw nextErr;
-          fullFallbackPlaceholderCount = replaceAllImagesWithPlaceholdersForExport(wrapper);
-          dataUrl = await exportWrapperToDataUrl(wrapper, width, height);
-        }
-      } finally {
-        if (mount && mount.parentNode) {
-          mount.parentNode.removeChild(mount);
-        }
-      }
-
-      updatePreviewImageUrl(dataUrl);
-      setShowPreviewImage(true);
-      if (imgFixResult && imgFixResult.unresolvedCount > 0 && fallbackPlaceholderCount > 0) {
-        Toast.warning(`已替换 ${fallbackPlaceholderCount} 张跨域图片占位后导出`);
-      }
-      if (fullFallbackPlaceholderCount > 0) {
-        Toast.warning(`浏览器限制已触发，已用 ${fullFallbackPlaceholderCount} 张占位图重试导出`);
-      }
-      Toast.success('预览图已生成');
-    } catch (e) {
-      console.error('[AiNewsWriter] generate preview image failed', e);
-      Toast.error('生成预览图失败，请稍后重试');
-    } finally {
-      setIsGeneratingPreviewImage(false);
-    }
-  };
-
-  const downloadPreviewImage = () => {
-    if (!previewImageUrl) return;
-    const link = document.createElement('a');
-    link.href = previewImageUrl;
-    link.download = `ai-news-preview-${Date.now()}.png`;
-    link.click();
-  };
-
-  const visibleChars = React.useMemo(() => countVisibleChars(markdownText), [markdownText]);
+  const visibleChars = React.useMemo(() => note ? [...note.body].length : countVisibleChars(markdownText), [note, markdownText]);
   const reviewNotes = Array.isArray(activeContent.extra?.reviewNotes) ?
   activeContent.extra.reviewNotes.filter((note) => typeof note === 'string' && note.trim()) : [];
 
-  const acceptPhotos = (photos) => {
+  const showInsights = hasManuscript && (!activeContent.manual || reviewNotes.length > 0 || activeContent.references?.length > 0);
+
+  const acceptPhotos = photos => {
     setSelectedPhotos(photos);
-    if (isWechat) {
-      setFormValues(previous => withoutAlbumDefaults(previous, sourceAlbumDefaults));
-      setSourceAlbumDefaults({});
-      setInputError('');
-      setPhotoPickerOpen(false);
-      return;
-    }
-    const defaults = newsAlbumDefaults(photos);
-    setFormValues((previous) => ({ ...previous,
-      eventName: !previous.eventName || previous.eventName === sourceAlbumDefaults.eventName ? defaults.eventName || '' : previous.eventName,
-      eventDate: !previous.eventDate || formatNewsDate(previous.eventDate) === formatNewsDate(sourceAlbumDefaults.eventDate) ?
-      defaults.eventDate || null : previous.eventDate }));
-    setSourceAlbumDefaults(defaults);
+    if (sourceFailure?.sourceKind === 'gallery') setSourceFailure(null);
+    setInputError('');
     setPhotoPickerOpen(false);
   };
 
-  const acceptsStationDrag = (event) => !isGenerating && !photoPickerOpen && canDragStationPhotos()
-    && hasDragType(event.dataTransfer, STATION_PHOTO_DRAG_TYPE);
-  const handleStationDragOver = (event) => {
-    if (!acceptsStationDrag(event)) return;
-    event.preventDefault();
-    event.dataTransfer.dropEffect = 'copy';
-    setPhotoDragOver(true);
+  const stepActiveEdit = direction => {
+    const entry = (direction === 'undo' ? activeContent.history : activeContent.redoHistory)?.[0];
+    if (!entry) return;
+    const now = Date.now();
+    updateChannelContent(activeChannelKey, base => stepNewsEdit(base, direction, now, selectedPhotos), { restore: true });
+    if (Array.isArray(entry.restorePhotos)) acceptPhotos(entry.restorePhotos);
+    setEditSelection(null);
   };
-  const handleStationDrop = (event) => {
-    setPhotoDragOver(false);
-    if (!acceptsStationDrag(event)) return;
-    event.preventDefault();
-    const source = event.dataTransfer.getData(STATION_PHOTO_DRAG_TYPE);
-    const photos = getTransferPhotos().filter(photo => getMediaKind(photo) === 'image'
-      && (source === 'all' || String(photo.id) === source));
-    const nextPhotos = mergeNewsPhotos(selectedPhotos, photos);
-    const added = nextPhotos.length - selectedPhotos.length;
-    if (added <= 0) {
-      Toast.info(selectedPhotos.length >= NEWS_PHOTO_LIMIT ? `最多添加 ${NEWS_PHOTO_LIMIT} 张照片` : '没有新的活动照片可添加');
-      return;
+
+  const station = useNewsStationDrop({
+    workspaceId, selectedPhotos, disabled: isGenerating || photoPickerOpen,
+    onAccept: photos => { acceptPhotos(photos); setSourceOpen(true); },
+  });
+
+  const acceptManuscript = (draft, mode) => {
+    if (isGenerating || !draftReady) return false;
+    const incomingPhotos = mergeNewsPhotos([], draft.photos || []);
+    const replacing = mode === 'edit' && draft === incoming;
+    const merged = replacing ? incomingPhotos : mergeNewsPhotos(selectedPhotos, incomingPhotos);
+    if (incomingPhotos.some(p => !merged.some(item => item.id === p.id))) {
+      Toast.warning(`超过 ${NEWS_PHOTO_LIMIT} 张，请先减少当前选图`);
+      return false;
     }
-    acceptPhotos(nextPhotos);
-    setSourceOpen(true);
-    Toast.success(`已添加 ${added} 张活动照片${nextPhotos.length === NEWS_PHOTO_LIMIT ? '，已达上限' : ''}`);
+    // Persist the accepted revision before dismissing the import dialog. A late
+    // storage failure must leave both the old editor and the import preview intact.
+    const saveImport = patch => {
+      if (!DRAFT_STORAGE_KEY || (!incoming && !draft.name)) return true;
+      const snapshot = draftSnapshotRef.current || { selectedChannels, activeChannelKey, channelContent };
+      const next = withoutActivityReviews({ ...snapshot, ...patch, selectedPhotos: merged, savedAt: Date.now() });
+      try {
+        if (storeDraft(next) === false) return false;
+      } catch {
+        return false;
+      }
+      draftSnapshotRef.current = next;
+      skipNextAutoSaveRef.current = true;
+      return true;
+    };
+    if (mode === 'material') {
+      const source = materialText(draft);
+      if (!source.trim()) { Toast.info('没有可以追加的文字'); return false; }
+      const sourceMaterial = [formValues.sourceMaterial, source].filter(Boolean).join('\n\n');
+      if (sourceMaterial.length > MATERIAL_LIMIT) {
+        Toast.warning(`追加后超过 ${MATERIAL_LIMIT} 字，请先精简材料`);
+        return false;
+      }
+      if (!saveImport({ formValues: { ...formValues, eventDate: formatNewsDate(formValues.eventDate) || null, sourceMaterial } })) return false;
+      setFormValues(previous => ({ ...previous, sourceMaterial }));
+      setSourceOpen(true);
+      requestAnimationFrame(() => document.getElementById('news-source-material')?.focus());
+    } else {
+      const key = (replacing && preferredChannelKey) || activeChannelKey || preferredChannelKey || selectedChannels[0] || 'press_release';
+      const social = isSocialChannel(key);
+      const title = draft.title || (!draft.plain ? articleTitle(draft.markdown) : '') || '';
+      const pictures = replacing || incomingPhotos.length ? incomingPhotos : selectedPhotos;
+      const replaceOptions = replacing || incomingPhotos.length ? { replacingPhotos: selectedPhotos } : undefined;
+      const initial = { ...emptyChannelContent(), manual: true, title, markdownText: draft.markdown,
+        photos: pictures, extra: draft.hashtags ? { hashtags: draft.hashtags } : {} };
+      let imported = initial;
+      if (social) {
+        const note = socialNote(initial, key, pictures);
+        if (draft.plain) note.text = key === 'weibo' ? [title, draft.markdown].filter(Boolean).join('\n\n') : draft.markdown;
+        // Keep the text actually brought into this editor. Future changes to the
+        // source article must not silently change a selection in an existing note.
+        if (note.text?.trim() && (replacing || draft.name)) {
+          initial.original = { label: draft.name, title, body: note.text };
+        }
+        imported = editSocialNote(initial, note, {});
+      }
+      const edited = recordNewsEdit(channelContent[key] || EMPTY_CHANNEL_CONTENT, imported, replaceOptions);
+      if (!saveImport({ activeChannelKey: key, channelContent: { ...channelContent, [key]: edited } })) return false;
+      updateChannelContent(key, () => edited, { restore: true });
+      setActiveChannelKey(key);
+      setDocumentView('editor'); setEditHighlight(null); setEditSelection(null); setLocateRequest(null);
+      setSourceOpen(false);
+      requestAnimationFrame(() => {
+        const editor = document.querySelector('.news-document-main [role="tabpanel"]');
+        editor?.scrollIntoView({ block: 'nearest' });
+        if (!draft.markdown) editor?.querySelector('input,textarea,[contenteditable="true"]')?.focus({ preventScroll: true });
+      });
+    }
+    if (replacing || incomingPhotos.length) acceptPhotos(merged);
+    setInputError('');
+    return true;
   };
+
+  const sendToPlatform = onTransfer && ((destination, article) => {
+    if (isGenerating || !draftReady || !draftSnapshotRef.current) return false;
+    try {
+      if (storeDraft(draftSnapshotRef.current) === false) {
+        Toast.warning('其他页面更新了这份稿件，请先保留本页修改');
+        return false;
+      }
+    } catch {
+      Toast.error('未能保存源稿，请先备份或释放本机空间');
+      return false;
+    }
+    return onTransfer(destination, article);
+  });
 
   const openComposer = () => {
     const article = articleSnapshot;
     if (onOpenComposer) {onOpenComposer(article);return;}
+    if (sendToPlatform) {
+      const converted = normalizeManuscriptHandoff({ markdown: article.markdown, photos: activeContent.photos,
+        selectedPhotos: article.photos, deliveryPhotoIds: [] });
+      if (!converted.ok) { Toast.warning(converted.message); return; }
+      sendToPlatform(CHANNELS.find(item => item.key === 'wechat_article'), {
+        ...article, markdown: converted.markdown, photos: converted.photos, name: '公众号', asDocument: true });
+      return;
+    }
     try {
       const key = wechatImportKey(currentUser?.id, workspaceId);
       if (!key) throw new Error('请先登录');
@@ -1224,7 +877,7 @@ const NewsWriter = ({ activityIntent, initialChannelKey = null, currentUser, wor
   const appendActivity = (suffix, sources) => {
     setFormValues(previous => {
       const sourceMaterial = (previous.sourceMaterial || '') + suffix;
-      return { ...previous, sourceMaterial, activitySources: retainedSources(previous, sourceMaterial, sources) };
+      return editSourceMaterial(previous, sourceMaterial, sources);
     });
     setInputError('');
     setSourceOpen(true);
@@ -1253,12 +906,26 @@ const NewsWriter = ({ activityIntent, initialChannelKey = null, currentUser, wor
         </div>
         {isGenerating && <NewsGenerationStatus startedAt={generationStartedAt} jobs={channelJobs}
         submitting={isSubmitting} error={trackingError}
-        onReconnect={() => setTrackingEpoch(value => value + 1)} />}
-        {hasManuscript && !sourceOpen && !isGenerating ? Object.entries(channelJobs).filter(([, job]) => job.status === 'failed').map(([key, job]) =>
+        onReconnect={reconnect} />}
+        {!isGenerating && trackingError && <div className="news-reconnect" role="alert">
+          <span>{trackingError}</span><Button size="small" onClick={reconnect}>重新连接</Button>
+        </div>}
+        {hasManuscript && !sourceOpen && sourceFailure && <div className="news-reconnect" role="alert">
+          <span>部分材料已不可用，已保留原稿。</span>
+          <Button size="small" onClick={() => setSourceOpen(true)}>检查材料</Button>
+        </div>}
+        {hasManuscript && !sourceOpen && !isGenerating ? Object.entries(channelJobs).filter(([, job]) => job.status === 'failed' && !(sourceFailure && job.errorCode === 'ACTIVITY_SOURCE_UNAVAILABLE')).map(([key, job]) =>
         <div className="news-reconnect" role="alert" key={key}>
             <span>{CHANNELS.find((channel) => channel.key === key)?.name}生成失败，原稿已保留{job.error ? `：${String(job.error).slice(0, 140)}` : ''}</span>
-            <Button size="small" onClick={() => handleRetryChannel(key)}>重试</Button>
+            {canRetryNewsJob(job) && <Button size="small" disabled={revalidating} onClick={() => handleRetryChannel(key)}>重试</Button>}
           </div>) : null}
+        {saveError && !onDraftSaved && <div className="news-reconnect" role="alert">
+          <span>{saveError === 'conflict' ? '本机已有其他版本，未覆盖。本页修改还未保存。' : '本机保存失败，请先备份稿件。'}</span>
+          <Button size="small" onClick={() => {
+            downloadBlob(new Blob([JSON.stringify(draftSnapshotRef.current)], { type: 'application/json' }), '稿件副本.json');
+          }}>下载草稿副本</Button>
+          {saveError === 'storage' && <Button size="small" onClick={flush}>重试保存</Button>}
+        </div>}
         {hasLegacyDraft && !isGenerating ? <div className="news-legacy-draft">
           <span>发现本机旧版草稿</span>
           <Button size="small" onClick={() => Modal.confirm({ title: '导入旧版草稿？',
@@ -1266,7 +933,8 @@ const NewsWriter = ({ activityIntent, initialChannelKey = null, currentUser, wor
             okText: '确认导入', onOk: () => {
               try {
                 const legacy = JSON.parse(localStorage.getItem('mamage.aiNewsWriter.draft.v1'));
-                localStorage.setItem(DRAFT_STORAGE_KEY, JSON.stringify(importLegacyNewsDraft(legacy)));
+                if (storeDraft(importLegacyNewsDraft(legacy)) === false) return;
+                draftSnapshotRef.current = null;
                 window.location.reload();
               } catch (error) {Toast.error(error.message || '导入失败');}
             } })}>导入旧稿</Button>
@@ -1283,29 +951,35 @@ const NewsWriter = ({ activityIntent, initialChannelKey = null, currentUser, wor
               materialLength={materialLength} materialLimit={MATERIAL_LIMIT}
               onAppend={appendActivity} onClose={() => setActivityLookup(null)} />}
           <div className="news-workspace" data-source-open={!hasManuscript || sourceOpen}>
-            <div className="news-source-pane" data-photo-drag-over={photoDragOver || undefined}
-              onDragOver={handleStationDragOver}
-              onDragLeave={(event) => {
-                if (!(event.relatedTarget instanceof Node) || !event.currentTarget.contains(event.relatedTarget)) setPhotoDragOver(false);
-              }}
-              onDrop={handleStationDrop}>
+            <div className="news-source-pane" {...station.dropProps}>
+              {station.checking && <p className="news-ai-status" role="status">正在核对中转站照片…</p>}
               {hasManuscript ? <div className="news-source-summary">
                 <div><strong>写作材料</strong><span>{selectedPhotos.length} 张配图{inlineDocImages ? ` · 稿件内 ${inlineDocImages} 张图` : ''}{formValues.eventName ? ` · ${formValues.eventName}` : ''}</span></div>
                 <Button theme="borderless" size="small" icon={<IconEditStroked />} aria-expanded={sourceOpen}
                 onClick={() => setSourceOpen((value) => !value)}>{sourceOpen ? '收起材料' : '补充材料 / 重新生成'}</Button>
               </div> : null}
               <section className="news-material-surface" aria-label="写作材料" hidden={hasManuscript && !sourceOpen}>
-                <div className="news-material-heading">
-                  <h3>{formValues.writingMode === 'rewrite' ? '润色已有稿件' : preferredChannelKey === 'wechat_article' ? '写作材料' : '本次活动'}</h3>
-                  <span>{preferredChannel?.name || '新闻稿'} · {formValues.targetWords} 字</span>
+                <div className="news-intake-heading">
+                  <div>
+                    <h3>{formValues.writingMode === 'rewrite' ? '润色已有稿件' : isWechat || isSocialChannel(preferredChannelKey) ? '写作材料' : '本次活动'}</h3>
+                    <div className="news-material-subtitle">{preferredChannel?.name || '新闻稿'} · 建议 {formValues.targetWords} 字</div>
+                  </div>
+                  <ImportManuscript workspaceId={workspaceId} selectedPhotos={selectedPhotos} busy={isGenerating || !draftReady} hasDraft={hasManuscript} material={formValues.sourceMaterial || ''}
+                    saveError={saveError} onUse={acceptManuscript} onWrite={() => acceptManuscript({ markdown: formValues.sourceMaterial || '', plain: isSocial }, 'edit')}
+                    incoming={incoming} onDismiss={onDismiss} />
                 </div>
+                {preferredChannelKey === 'xiaohongshu' && <div className="news-delivery-mode">
+                  <SegmentedControl label="笔记写法" value={formValues.noteMode || ''} options={NOTE_MODES}
+                    onChange={mode => setFormValues(form => ({ ...form, ...changeNoteMode(form, mode) }))} />
+                </div>}
                 {photoAttachments}
-                {!isWechat && (formValues.eventName || formValues.eventDate) ? <div className="news-event-context">
-                  <span>{formValues.eventName}</span><time>{formatNewsDate(formValues.eventDate)}</time>
-                </div> : null}
+                {!isWechat && <NewsAlbumSuggestions photos={selectedPhotos} form={formValues} setForm={setFormValues} />}
+                {sourceFailure && <ActivitySourceReview {...sourceFailure} onEdit={() => document.getElementById('news-source-material')?.focus()}
+                  onChoosePhotos={() => setPhotoPickerOpen(true)}
+                  onChooseReplacement={canUseActivities ? () => setActivityLookup({}) : undefined} />}
                 <div className="activity-lookup-label">
                   <label className="news-material-label" htmlFor="news-source-material">
-                    {formValues.writingMode === 'rewrite' ? '稿件原文' : isWechat ? <>详细信息补充 <span className="news-material-optional">可选</span></> : '现场情况'}
+                    {formValues.writingMode === 'rewrite' ? '稿件原文' : isWechat ? <>详细信息补充 <span className="news-material-optional">可选</span></> : isSocialChannel(preferredChannelKey) ? '内容要点' : '现场情况'}
                   </label>
                   {canUseActivities && <Button size="small" icon={<Newspaper />} aria-haspopup="dialog"
                     disabled={isGenerating || !draftReady} onClick={() => setActivityLookup({})}>取用活动资料</Button>}
@@ -1314,27 +988,43 @@ const NewsWriter = ({ activityIntent, initialChannelKey = null, currentUser, wor
                 aria-label={isWechat ? '详细信息补充' : '写作材料'} value={formValues.sourceMaterial || ''}
                 aria-invalid={Boolean(inputError)} aria-describedby={inputError ? 'news-input-error' : undefined}
                 onChange={value => {
-                  setFormValues(previous => ({ ...previous, sourceMaterial: value, activitySources: retainedSources(previous, value) }));
+                  const next = editSourceMaterial(formValues, value);
+                  setFormValues(next);
+                  if (sourceFailure?.sources?.length && !next.activitySources) setSourceFailure(null);
                   setInputError('');
                 }}
                 rows={shortSupplement ? 3 : 5} placeholder={formValues.writingMode === 'rewrite' ?
                 '粘贴需要润色的新闻稿原文……' :
+                preferredChannelKey === 'xiaohongshu' ? NOTE_MODES.find(item => item.value === (formValues.noteMode || ''))?.hint :
+                preferredChannelKey === 'weibo' ? '写下最重要的消息、时间和参与方式，也可以直接粘贴原稿。' :
+                preferredChannelKey === 'report_brief' ? '写下工作进展、可核实的成果和下一步安排。' :
                 isWechat ? '例如：活动时间、地点、参与人员或现场经过' :
                 '例如：今天在报告厅举行学生实践交流，几组同学分享了项目，老师现场点评。重点写学生的实践收获。'} />
-                {isWechat ? <>
-                  <NewsMaterialReview key={`material:${currentUser?.id || 'none'}`} input={materialInput} workspaceId={workspaceId} disabled={isGenerating}>{materialCount}</NewsMaterialReview>
-                  <div className="news-draft-choices" role="group" aria-label="写作选项">
+                <ActivityReferences sources={formValues.activitySources} disabled={isGenerating}
+                  onDetach={source => {
+                    const next = detachActivitySource(formValues, source);
+                    setFormValues(next);
+                    setInputError('');
+                    setSourceFailure(prev => prev && next.activitySources ? { ...prev, sources: next.activitySources } : null);
+                    requestAnimationFrame(() => document.getElementById('news-source-material')?.focus());
+                  }} />
+                {isWechat || selectedPhotos.length > 0 ?
+                  <NewsMaterialReview key={`material:${currentUser?.id || 'none'}:${workspaceId || 'legacy'}`} input={materialInput} workspaceId={workspaceId} disabled={isGenerating}>{materialCount}</NewsMaterialReview> : materialCount}
+                {isWechat && <div className="news-draft-choices" role="group" aria-label="写作选项">
                     <WechatReferencePicker key={`references:${currentUser?.id || 'none'}:${workspaceId || 'legacy'}`} workspaceId={workspaceId}
                       selected={Array.isArray(formValues.monitorReferences) ? formValues.monitorReferences : []}
                       onChange={(items) => setFormValues((previous) => ({ ...previous, monitorReferences: items }))} />
                     <WechatContentTemplatePicker key={`${currentUser?.id || 'none'}:${workspaceId || 'legacy'}`}
                       form={formValues} workspaceId={workspaceId}
                       onChange={(patch) => {setFormValues((previous) => ({ ...previous, ...patch }));setInputError('');}} />
-                  </div>
-                </> : materialCount}
+                </div>}
                 {inputError ? <p className="news-input-error" id="news-input-error" role="alert">{inputError}</p> : null}
+                {capabilities.message && <div role="status" className="news-ai-status">
+                  <span>{capabilities.message} · 可直接写稿或导入文稿</span>
+                  <Button size="small" theme="borderless" onClick={capabilities.refresh} disabled={capabilities.refreshing}>重试</Button>
+                </div>}
                 <div className="news-primary-submit">
-                  <Button className="news-generate-button" type="primary" icon={<IconSparkleAI />} onClick={handleGenerate} disabled={isGenerating || !selectedChannels.length}>
+                  <Button className="news-generate-button" type="primary" icon={<IconSparkleAI />} onClick={handleGenerate} disabled={isGenerating || station.checking || capabilities.refreshing || !!capabilities.message || !selectedChannels.length}>
                     {isSubmitting ? '正在提交' : isGenerating ? '后台生成中' : hasManuscript ? '重新生成' : formValues.writingMode === 'rewrite' ? '润色稿件' : '生成初稿'}
                   </Button>
                 </div>
@@ -1423,23 +1113,9 @@ const NewsWriter = ({ activityIntent, initialChannelKey = null, currentUser, wor
                 </div>
                 </details>
 
-                <details className="news-source-fields news-writing-settings">
-                  <summary><IconChevronRight />写作设置 <span>{selectedChannels.map((key) => CHANNELS.find((channel) => channel.key === key)?.name).filter(Boolean).join('、')} · {formValues.targetWords} 字</span></summary>
-                  <div className="news-settings-grid">
-                    {!preferredChannelKey ? <GlassSelect label="主要渠道" value={selectedChannels[0] || 'press_release'}
-                      options={CHANNELS.map((channel) => ({ value: channel.key, label: channel.name }))}
-                      onChange={(value) => setSelectedChannels([value])} /> : null}
-                    <GlassSelect label="篇幅" value={formValues.targetWords}
-                      options={[...new Set(['300-500', '500-800', '800-1200', formValues.targetWords])].filter(Boolean).
-                      map((value) => ({ value, label: `${value} 字` }))}
-                      onChange={(value) => setFormValues((previous) => ({ ...previous, targetWords: value }))} />
-                  </div>
-                  <details className="news-additional-channels">
-                    <summary>同时生成其他平台</summary>
-                    <div className="news-channel-checks">{CHANNELS.filter((channel) => channel.key !== selectedChannels[0]).map((channel) =>
-                        <label key={channel.key}><input type="checkbox" checked={selectedChannels.includes(channel.key)}
-                          onChange={() => toggleChannel(channel.key)} />{channel.name}</label>)}</div>
-                  </details>
+                <NewsChannelSettings fixed={preferredChannelKey} channels={selectedChannels} setChannels={setSelectedChannels}
+                  form={formValues} setForm={setFormValues} overrides={overrides} setOverrides={setOverrides}
+                  unavailable={capabilities.unavailable}>
                   <Button size="small" onClick={() => setShowAdvancedEditor(true)}>写作要求{advancedPrompt ? ' · 已设置' : ''}</Button>
                   <div className="news-settings-field">
                     <label htmlFor="news-interview">已有采访资料</label>
@@ -1452,15 +1128,10 @@ const NewsWriter = ({ activityIntent, initialChannelKey = null, currentUser, wor
                       rows={3} placeholder="仅参考表达方式，不引用范文里的活动事实" />
                     <div className="news-field-count" data-over-limit={referenceArticle.length > MATERIAL_LIMIT}>{referenceArticle.length} / {MATERIAL_LIMIT}</div>
                   </div>
-                </details>
+                </NewsChannelSettings>
                 </details>
 
                 <div className="news-submit-area">
-                  {!isGenerating && trackingError ? <div className="news-reconnect" role="alert">
-                    <span>{trackingError}</span><Button size="small" onClick={() => {
-                      setTrackingError('');setBatchStatus('pending');setTrackingEpoch((value) => value + 1);
-                    }}>重新连接</Button>
-                  </div> : null}
                   {(Object.values(channelJobs).some((job) => job.status === 'failed') || Object.keys(channelJobs).length > 1 && isGenerating) &&
                   <div style={{ width: '100%', display: 'flex', flexDirection: 'column', gap: 6 }}>
                       {CHANNELS.filter((ch) => channelJobs[ch.key]).map((ch) => {
@@ -1496,8 +1167,8 @@ const NewsWriter = ({ activityIntent, initialChannelKey = null, currentUser, wor
                                   {label}
                                 </span>
                               </div>
-                              {isFailed ?
-                            <Button size="small" type="danger" theme="borderless" disabled={isGenerating} onClick={() => handleRetryChannel(ch.key)}>重试</Button> :
+                              {canRetryNewsJob(job) ?
+                            <Button size="small" type="danger" theme="borderless" disabled={isGenerating || revalidating} onClick={() => handleRetryChannel(ch.key)}>重试</Button> :
                             null}
                             </div>
                             {isFailed && job.error ?
@@ -1528,29 +1199,6 @@ const NewsWriter = ({ activityIntent, initialChannelKey = null, currentUser, wor
               </div>
             </Modal>
 
-            <Modal
-              title="预览图"
-              visible={showPreviewImage}
-              footer={null}
-              width={isMobile ? '96vw' : 920}
-              onCancel={() => setShowPreviewImage(false)}>
-              
-              <div style={{ maxHeight: isMobile ? '68vh' : '72vh', overflow: 'auto', background: '#f8fafc', borderRadius: 8, padding: 10 }}>
-                {previewImageUrl ?
-                <img
-                  src={previewImageUrl}
-                  alt="preview"
-                  style={{ width: '100%', height: 'auto', display: 'block', borderRadius: 6, background: '#fff' }} /> :
-
-
-                <div style={{ color: '#64748b' }}>No preview image</div>
-                }
-              </div>
-              <div style={{ display: 'flex', justifyContent: 'flex-end', marginTop: 12 }}>
-                <Button onClick={downloadPreviewImage} disabled={!previewImageUrl}>下载图片</Button>
-              </div>
-            </Modal>
-
             <div className="news-result-pane" onKeyDown={(event) => {
               if (event.defaultPrevented || event.nativeEvent.isComposing || event.target.closest('.news-context-chat') || !(event.ctrlKey || event.metaKey)) return;
               const key = event.key.toLowerCase();
@@ -1559,40 +1207,25 @@ const NewsWriter = ({ activityIntent, initialChannelKey = null, currentUser, wor
               if (!isGenerating) stepActiveEdit(key === 'y' || event.shiftKey ? 'redo' : 'undo');
             }}>
               <section className="news-result-surface" aria-label="稿件">
-                {pendingResults[activeChannelKey] ? <div className="news-pending-result" role="status">
+                {pendingResults[activeChannelKey] && !revalidating && !trackingError ? <div className="news-pending-result" role="status">
                   <span>AI 生成结果待采用：你在生成期间修改过草稿，结果未自动覆盖。</span>
                   <Button size="small" type="primary" onClick={() => decidePendingResult(activeChannelKey, true)}>采用生成结果</Button>
                   <Button size="small" theme="borderless" onClick={() => decidePendingResult(activeChannelKey, false)}>保留我的修改</Button>
                 </div> : null}
-                <div className="news-result-heading">
-                  <div className="news-result-title"><h3>稿件</h3>
-                    <span>{hasManuscript ? `${visibleChars} 字 · ${activeChannelKey === 'wechat_article' ? '内容草稿' : 'AI 初稿'}` : '等待生成'}</span>
-                  </div>
-                  {hasManuscript ? <div className="news-document-controls">
-                    <div className="news-edit-history" aria-label="编辑撤销">
-                      <Button size="small" theme="borderless" icon={<IconChevronLeft />} aria-label="撤销编辑" title="撤销上一次编辑，最多 10 次" disabled={isGenerating || !activeContent.history?.length} onClick={() => stepActiveEdit('undo')} />
-                      <Button size="small" theme="borderless" icon={<IconChevronRight />} aria-label="重做编辑" title="重做编辑" disabled={isGenerating || !activeContent.redoHistory?.length} onClick={() => stepActiveEdit('redo')} />
-                    </div>
-                    <SegmentedControl label="稿件视图" kind="tabs" value={documentView}
-                    options={[{ value: 'preview', label: '预览' }, { value: 'editor', label: '编辑' }]}
-                    onChange={setDocumentView} />
-                    {documentView === 'editor' ? <Button size="small" theme="borderless" icon={<CaptionsOff size={14} />}
-                      title="移除当前稿件的所有图题" disabled={isGenerating || captionlessMarkdown === activeContent.markdownText}
-                      onClick={clearImageCaptions}>清空图题</Button> : null}
-                    <Button size="small" theme="borderless" onClick={handleCopyBodyWithHashtags}>
-                      {activeChannelKey === 'xiaohongshu' ? '复制正文+话题' : '复制正文'}
-                    </Button>
-                    {activeChannelKey === 'wechat_article' ? <Button size="small" type="primary" disabled={isGenerating} onClick={openComposer}>确认内容，选择样式</Button> : null}
-                    {['wechat_article', 'press_release', 'report_brief'].includes(activeChannelKey) ?
-                    <Button size="small" icon={<IconDownload />} title="导出 Word 文档" aria-label="导出 Word 文档" onClick={handleExportWord}>Word</Button> : null}
-                  </div> : null}
-                </div>
+                {hasManuscript && <NewsDocumentToolbar content={activeContent} note={note} photos={editorPhotos}
+                  channel={activeChannelKey} home={preferredChannelKey} workspaceId={workspaceId} view={documentView}
+                  onView={setDocumentView} chars={visibleChars} busy={isGenerating} onStep={stepActiveEdit}
+                  showCaptionControl={!!(inlineDocImages || selectedPhotos.length || activeContent.photos?.length)}
+                  onClearCaptions={captionlessMarkdown !== activeContent.markdownText ? clearImageCaptions : null}
+                  onCopyTitle={handleCopyXhsTitle} onCopyBody={handleCopyBodyWithHashtags}
+                  onTransfer={sendToPlatform} onWord={handleExportWord} onCompose={openComposer}
+                  checking={isCheckingFacts} onCheck={showInsights ? null : handleCheckFacts} />}
 
-                <div className={`news-document-layout${hasManuscript ? ' has-insights' : ''}${selectedReference ? ' has-reference' : ''}`}>
+                <div className={`news-document-layout${showInsights ? ' has-insights' : ''}${selectedReference ? ' has-reference' : ''}`}>
                 <div className="news-document-main">
                 {hasManuscript || hasOtherResult ?
                     <>
-                    {activeContent.markdownText && ['wechat_article', 'press_release', 'report_brief'].includes(activeChannelKey) ? <NewsDraftChat
+                    {activeContent.markdownText && !capabilities.generationDisabled && ['wechat_article', 'press_release', 'report_brief'].includes(activeChannelKey) ? <NewsDraftChat
                         key={`${DRAFT_STORAGE_KEY}:${activeChannelKey}:chat`} article={articleSnapshot} disabled={isGenerating} selection={editSelection}
                         onHighlightChange={setEditHighlight}
                         storageKey={DRAFT_STORAGE_KEY ? `${DRAFT_STORAGE_KEY}:${activeChannelKey}:chat` : null}
@@ -1600,57 +1233,26 @@ const NewsWriter = ({ activityIntent, initialChannelKey = null, currentUser, wor
                           if (base.markdownText !== proposal.base.markdown || (base.title || '') !== proposal.base.title) return base;
                           return { ...base, title: proposal.title, markdownText: proposal.markdown, generatedHtml: '', factCheck: null };
                         })} /> : null}
-                    {hasOtherResult ? <div role="group" aria-label="稿件渠道"
-                      style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginBottom: 14 }}>
-                      {resultChannels.map((ch) => {
-                          const isActive = ch.key === activeChannelKey;
-                          const flagged = hasFactIssues(channelContent[ch.key]);
-                          return (
-                            <button
-                              key={ch.key}
-                              type="button"
-                              aria-pressed={isActive}
-                              onClick={() => setActiveChannelKey(ch.key)}
-                              style={{
-                                position: 'relative',
-                                padding: '8px 16px',
-                                borderRadius: 999,
-                                border: `1px solid ${isActive ? '#111' : 'rgba(0,0,0,0.16)'}`,
-                                background: isActive ? 'linear-gradient(135deg, #2f2f2f, #101010)' : 'rgba(255,255,255,0.5)',
-                                color: isActive ? '#fff' : '#111',
-                                fontSize: 13,
-                                fontWeight: 800,
-                                cursor: 'pointer'
-                              }}>
-                              
-                            {ch.name}
-                            {flagged ?
-                              <span
-                                aria-hidden
-                                title="存在待核对信息"
-                                style={{
-                                  position: 'absolute',
-                                  top: -3,
-                                  right: -3,
-                                  width: 9,
-                                  height: 9,
-                                  borderRadius: '50%',
-                                  background: '#dc2626',
-                                  border: '1px solid #fff'
-                                }} /> :
-
-                              null}
-                          </button>);
-
-                        })}
-                    </div> : null}
+                    {hasOtherResult && <div className="news-draft-tabs" role="group" aria-label="稿件渠道">
+                      {resultChannels.map(ch => <Button key={ch.key} size="small" type={ch.key === activeChannelKey ? 'primary' : 'tertiary'}
+                        aria-pressed={ch.key === activeChannelKey} onClick={() => setActiveChannelKey(ch.key)}>
+                        {ch.name}
+                        {hasFactIssues(channelContent[ch.key]) && <span className="has-issue" title="存在待核对信息" />}
+                      </Button>)}
+                    </div>}
 
                     {hasManuscript ? <>
-                    <NewsFactReview check={activeContent.factCheck} collapsed={collapsedWarnings[activeChannelKey]}
+                    <NewsFactReview onLocate={issue => { setDocumentView('editor'); setLocateRequest({ issue }); }}
+                      check={activeContent.factCheck} collapsed={collapsedWarnings[activeChannelKey]}
                       onCollapse={value => setCollapsedWarnings(prev => ({ ...prev, [activeChannelKey]: value }))} />
 
-                      {documentView === 'editor' ? <div className="news-markdown-editor" role="tabpanel" aria-label="编辑稿件">
-                          <NewsArticleEditor markdown={activeContent.markdownText} onChange={setActiveMarkdownText} photos={editorPhotos} workspaceId={workspaceId}
+                      {isSocial ? <NewsSocialEditor key={activeChannelKey} materialPhotos={selectedPhotos}
+                        original={activeContent.original} material={formValues.sourceMaterial} platform={activeChannelKey} view={documentView}
+                        workspaceId={workspaceId} note={note} locateRequest={locateRequest}
+                        onChange={(changes, group) => updateChannelContent(activeChannelKey, base => editSocialNote(base, note, changes),
+                          group ? { group: `${activeChannelKey}:${group}` } : undefined)} />
+                        : documentView === 'editor' ? <div className="news-markdown-editor" role="tabpanel" aria-label="编辑稿件">
+                          <NewsArticleEditor key={activeChannelKey} locateRequest={locateRequest} markdown={activeContent.markdownText} onChange={setActiveMarkdownText} photos={editorPhotos} workspaceId={workspaceId}
                           onUndo={() => {if (!isGenerating) stepActiveEdit('undo');}} onRedo={() => {if (!isGenerating) stepActiveEdit('redo');}}
                           onSelectionChange={setEditSelection} highlight={editHighlight}
                           onPhotosAdded={(photos) => setSelectedPhotos((previous) => {
@@ -1665,59 +1267,9 @@ const NewsWriter = ({ activityIntent, initialChannelKey = null, currentUser, wor
                             <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', justifyContent: isMobile ? 'flex-end' : 'flex-start' }}>
                               <Button size="small" theme="borderless" onClick={copyMarkdown}>复制 Markdown</Button>
                               <Button size="small" theme="borderless" onClick={copyHtml}>复制 HTML</Button>
-                              {/* 渠道专属导出：新闻稿/通讯稿导出 Word；小红书复制标题/正文+话题/保存图片；微博复制全文 */}
-                              {activeChannelKey === 'xiaohongshu' ?
-                                <>
-                                  <Button onClick={handleCopyXhsTitle}>复制标题</Button>
-                                  <Button onClick={handleCopyBodyWithHashtags}>复制正文+话题</Button>
-                                  <Button loading={downloadingImages} onClick={handleSaveActiveImages}>保存图片</Button>
-                                </> :
-                                null}
-                              {activeChannelKey === 'weibo' ?
-                                <Button onClick={handleCopyBodyWithHashtags}>复制全文</Button> :
-                                null}
                             </div>
                           </div>
                           </details>
-
-                          {/* 小红书专属：extra.hashtags 话题胶囊，可删、可输入添加，不写进 markdown 正文 */}
-                          {activeChannelKey === 'xiaohongshu' ?
-                          <div style={{ marginTop: 14 }}>
-                              <div style={{ fontSize: 12, color: '#444', marginBottom: 6 }}>话题标签</div>
-                              <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
-                                {(Array.isArray(activeContent.extra?.hashtags) ? activeContent.extra.hashtags : []).map((tagText, idx) =>
-                              <Tag
-                                key={`${tagText}-${idx}`}
-                                size="small"
-                                type="light"
-                                onClick={() => {
-                                  updateChannelContent(activeChannelKey, (base) => ({
-                                    ...base,
-                                    extra: { ...base.extra, hashtags: (base.extra?.hashtags || []).filter((_, i) => i !== idx) }
-                                  }));
-                                }}>
-                                
-                                    #{tagText} ×
-                                  </Tag>
-                              )}
-                                <Input
-                                placeholder="添加话题，回车确认"
-                                style={{ width: 140 }}
-                                value={hashtagDraft}
-                                onChange={setHashtagDraft}
-                                onEnterPress={() => {
-                                  const t = hashtagDraft.trim().replace(/^#/, '');
-                                  if (!t) return;
-                                  updateChannelContent(activeChannelKey, (base) => ({
-                                    ...base,
-                                    extra: { ...base.extra, hashtags: [...(base.extra?.hashtags || []), t] }
-                                  }));
-                                  setHashtagDraft('');
-                                }} />
-                              
-                              </div>
-                            </div> :
-                          null}
                         </div> : <div className="news-paper-stage" role="tabpanel" aria-label="稿件预览">
                           <article className="news-article-preview" ref={previewContentRef}>
                             {activeContent.title && !manuscriptHeading ? <h1>{activeContent.title}</h1> : null}
@@ -1729,14 +1281,14 @@ const NewsWriter = ({ activityIntent, initialChannelKey = null, currentUser, wor
                           </article>
                           <div className="news-paper-footer"><span>{visibleChars} 字</span>
                             {activeChannelKey === 'wechat_article' ? <Button size="small" theme="borderless" icon={<IconDownload />} loading={downloadingImages} onClick={handleSaveActiveImages}>图片包</Button> : null}
-                            <Button size="small" theme="borderless" icon={<IconDownload />} onClick={generatePreviewImage}
-                            loading={isGeneratingPreviewImage} disabled={!finalPreviewHtml}>导出长图</Button>
+                            <NewsPreviewDownload articleRef={previewContentRef} headers={scopeHeaders} title={activeContent.title}
+                              html={finalPreviewHtml} disabled={!finalPreviewHtml} />
                           </div>
                         </div>}
                     </> : null}
                   </> : null}
                 </div>
-                {hasManuscript ? <NewsInsights notes={reviewNotes} references={Array.isArray(activeContent.references) ? activeContent.references : null}
+                {showInsights ? <NewsInsights notes={reviewNotes} references={Array.isArray(activeContent.references) ? activeContent.references : null}
                   supplementLabel={preferredChannelKey === 'wechat_article' ? '补充详细信息' : '补充现场情况'}
                   referenceStatus={activeContent.referenceStatus}
                   isGenerating={isGenerating} isCheckingFacts={isCheckingFacts} onCheckFacts={handleCheckFacts}

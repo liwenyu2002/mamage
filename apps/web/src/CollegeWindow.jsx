@@ -1,5 +1,5 @@
 import { workspaceHeaders } from './utils/workspaceHeaders.mjs';
-import { hasDragType, STATION_PHOTO_DRAG_TYPE } from './utils/photoDrag';
+import { captureStationDragScope, hasDragType, readStationPhotoDrag, STATION_PHOTO_DRAG_TYPE, watchStationDragScope } from './utils/photoDrag';
 import React from 'react';
 import { Button, Modal, SegmentedControl, TextArea, Toast } from './ui';
 import { IconChevronRight, IconPlus, IconSparkleAI, IconClose, IconShare } from './ui/icons';
@@ -227,10 +227,12 @@ export default function CollegeWindow({ unitId, draft }) {
   const visible = React.useRef(null);
   visible.current = { candidates, view };
   const submitLock = React.useRef(false);
+  const stationOperation = React.useRef(null);
   const ready = candidates.filter(item => reviewed[item.photoId]);
   const batchRunning = batchActive(batch);
   const busy = Boolean(pending) || batchRunning;
 
+  React.useLayoutEffect(() => () => stationOperation.current?.abort(), [unitId]);
   React.useEffect(() => subscribeStation(items => setStationIds(stationPhotoIds(items))), []);
   React.useEffect(() => {
     if (draft) draft.current = { query, candidates, candidateSearch, reviewed, excluded, batchId: knownBatch.current };
@@ -306,8 +308,8 @@ export default function CollegeWindow({ unitId, draft }) {
     const seen = new Set([...candidates.map(item => item.photoId), ...excluded]);
     return run('ai', () => fetchCandidates({ mode: 'ai', query, exclude: [...seen].slice(-500), capture: true }));
   }
-  function addFromStation(source) {
-    if (batchRunning) return;
+  function addFromStation(source, scope = captureStationDragScope(unitId)) {
+    if (batchRunning || !scope?.isCurrent()) return;
     return run('station', async () => {
       const isBatch = source === 'all';
       const seen = new Set([...candidates.map(item => item.photoId), ...(isBatch ? excluded : [])]);
@@ -317,12 +319,26 @@ export default function CollegeWindow({ unitId, draft }) {
         setMessage('中转站没有新的照片可添加。');
         return;
       }
-      const { photos, skipped } = await send('/candidates/from-station', { method: 'POST', data: { photoIds } });
-      setCandidates(prev => [...prev, ...photos]);
-      if (!isBatch && photos.length) setExcluded(prev => prev.filter(id => id !== photos[0].photoId));
-      setMessage(photos.length
-        ? `已从中转站添加 ${photos.length} 张${skipped ? `，另有 ${skipped} 张不符合供图范围` : ''}。`
-        : '没有可添加的照片：已发布、被限制或不在供图范围内。');
+      const controller = new AbortController();
+      stationOperation.current = controller;
+      const stopWatching = watchStationDragScope(scope, controller);
+      const isCurrent = () => !controller.signal.aborted && scope.isCurrent();
+      try {
+        const { photos, skipped } = await send('/candidates/from-station', {
+          method: 'POST', signal: controller.signal, data: { photoIds },
+        });
+        if (!isCurrent()) return;
+        setCandidates(prev => [...prev, ...photos]);
+        if (!isBatch && photos.length) setExcluded(prev => prev.filter(id => id !== photos[0].photoId));
+        setMessage(photos.length
+          ? `已从中转站添加 ${photos.length} 张${skipped ? `，另有 ${skipped} 张不符合供图范围` : ''}。`
+          : '没有可添加的照片：已发布、被限制或不在供图范围内。');
+      } catch (error) {
+        if (isCurrent()) throw error;
+      } finally {
+        stopWatching();
+        if (stationOperation.current === controller) stationOperation.current = null;
+      }
     });
   }
   function handleStationDragOver(event) {
@@ -335,7 +351,10 @@ export default function CollegeWindow({ unitId, draft }) {
     setStationDragOver(false);
     if (!isStationDrag(event)) return;
     event.preventDefault();
-    addFromStation(event.dataTransfer.getData(STATION_PHOTO_DRAG_TYPE));
+    const scope = captureStationDragScope(unitId);
+    const source = readStationPhotoDrag(event.dataTransfer, scope);
+    if (source) addFromStation(source, scope);
+    else if (!busy) setMessage('请从当前小组的中转站重新拖入照片。');
   }
   function moreCandidates() {
     if (!candidateSearch?.nextPage) return;

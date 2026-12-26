@@ -1,15 +1,14 @@
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
-const os = require('node:os');
-const http = require('node:http');
 const { createHash } = require('node:crypto');
 const { createRequire } = require('node:module');
 const runtime = createRequire(path.resolve(__dirname, '../../server/package.json'));
 const { chromium } = runtime('playwright');
 const root = path.resolve(__dirname, '..');
-const dist = path.resolve(process.env.MAMAGE_MOBILE_UPLOAD_DIST || path.join(root, 'dist'));
-const output = process.env.MAMAGE_MOBILE_UPLOAD_QA_DIR || fs.mkdtempSync(path.join(os.tmpdir(), 'mamage-mobile-upload-'));
+const { fixtureArtifacts, fixtureDist, openOfflineWeb } = require('./fixtures/offline-web.cjs');
+const dist = fixtureDist('MAMAGE_MOBILE_UPLOAD_DIST');
+const output = fixtureArtifacts('mobile-upload', { required: true });
 const png = fs.readFileSync(path.join(root, 'public/favicon.png'));
 const media = [{ name: 'fixture.png', mimeType: 'image/png', buffer: png },
   { name: 'fixture.mp4', mimeType: 'video/mp4', buffer: Buffer.from('local video fixture') }];
@@ -71,23 +70,10 @@ async function checkSectionList(modal, mobile) {
 }
 
 async function main() {
-  fs.mkdirSync(output, { recursive: true });
   const index = fs.readFileSync(path.join(dist, 'index.html'));
-  let server, browser;
+  const { base, browser, close } = await openOfflineWeb(chromium, dist);
   const results = [];
   try {
-    server = http.createServer((req, res) => {
-      const pathname = new URL(req.url, 'http://fixture').pathname;
-      if (pathname.startsWith('/api/')) { res.writeHead(500); res.end('Unmocked fixture API'); return; }
-      const requested = path.join(dist, pathname);
-      const file = requested.startsWith(dist + '/') && fs.existsSync(requested) && fs.statSync(requested).isFile() ? requested : path.join(dist, 'index.html');
-      res.setHeader('Content-Type', file.endsWith('.js') ? 'application/javascript' : file.endsWith('.css') ? 'text/css' : 'text/html');
-      if (file === path.join(dist, 'index.html')) { res.end(index); return; }
-      fs.createReadStream(file).pipe(res);
-    });
-    await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
-    const base = `http://127.0.0.1:${server.address().port}`;
-    browser = await chromium.launch();
     const widths = process.env.MAMAGE_MOBILE_UPLOAD_WIDTH ? [Number(process.env.MAMAGE_MOBILE_UPLOAD_WIDTH)] : [390, 320, 1440];
     for (const width of widths) for (const dark of (process.env.MAMAGE_MOBILE_UPLOAD_THEME
       ? [process.env.MAMAGE_MOBILE_UPLOAD_THEME === 'dark'] : [false, true])) {
@@ -557,8 +543,7 @@ async function main() {
     }
     console.log(JSON.stringify({ passed: true, results, output, dist, indexSha256: createHash('sha256').update(index).digest('hex'), fixtureOnly: true, buildRun: false }));
   } finally {
-    await browser?.close();
-    if (server) { server.closeAllConnections(); await new Promise(resolve => server.close(resolve)); }
+    await close();
   }
 }
 main().catch(error => { console.error(error); process.exitCode = 1; });

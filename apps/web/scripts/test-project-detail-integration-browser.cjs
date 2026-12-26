@@ -67,7 +67,7 @@ async function dragPhotoToStation(page, picture) {
     await station.dispatchEvent('dragover', { dataTransfer });
     await station.dispatchEvent('drop', { dataTransfer });
     await source.dispatchEvent('dragend', { dataTransfer });
-    await page.waitForFunction(() => JSON.parse(localStorage.getItem('photo-transfer-selection:7') || '[]')
+    await page.waitForFunction(() => JSON.parse(localStorage.getItem('photo-transfer-selection:7:2:1') || '[]')
       .some(photo => Number(photo.id) === 11));
     assert.equal(await upload, false, 'Dragging an existing photo into the station must not upload a copy to the album');
     assert.equal(await page.getByRole('dialog', { name: '上传照片与视频', exact: true }).count(), 0);
@@ -130,7 +130,8 @@ async function main() {
       let project = { id: 9001, title: 'Integration album', name: 'Integration album', adminId: 7, unitId: 1,
         description: 'Original description', eventDate: '2026-10-30', tags: ['original'], timelineEnabled: timeline,
         timelineSections: timeline ? [{ id: 21, name: 'Opening', sortOrder: 0 }, { id: 22, name: 'Closing', sortOrder: 1 }] : [] };
-      let rejectSectionRefresh = false;
+      let sectionRefreshFailures = 0, holdSectionRetry = null;
+      const sectionReads = [];
       let rejectDelete = false, rejectAlbumDelete = true, albumDeleted = false;
       let rejectTransfer = false, holdTargets = null, holdTransfer = null;
       const transferRequestIds = [];
@@ -172,7 +173,7 @@ async function main() {
           if (p.startsWith('/api/projects/9001/timeline-sections') && req.method() !== 'GET') {
             const body = req.postDataJSON();
             writes.push({kind:'timeline', path:p, method:req.method(), body});
-            rejectSectionRefresh = true;
+            sectionRefreshFailures = 1;
             const rows = project.timelineSections;
             if (p.endsWith('/reorder')) {
               project.timelineSections = body.sectionIds.map((id, index) => ({...rows.find(row => String(row.id) === String(id)), sortOrder:index}));
@@ -192,7 +193,7 @@ async function main() {
             const body = req.postDataJSON();
             writes.push({ kind:'section', body });
             photos = photos.map(photo => body.photoIds.includes(photo.id) ? { ...photo, timelineSectionId:body.timelineSectionId } : photo);
-            rejectSectionRefresh = true;
+            sectionRefreshFailures = 2;
             return send({ ok:true, updated:body.photoIds.length, timelineSectionId:body.timelineSectionId, notFoundIds:[] });
           }
           if (req.method() === 'POST' && p === '/api/photos/delete') {
@@ -226,6 +227,7 @@ async function main() {
             const fields = Object.fromEntries([...form.entries()].filter(([key]) => key !== 'file'));
             const file = form.get('file');
             writes.push({ kind: 'upload', path: p, method: req.method(), fields, name: file.name, size: file.size,
+              clientRequestIds: form.getAll('clientRequestId'),
               authorization: req.headers().authorization, unit: req.headers()['x-mamage-unit-id'] });
             if (holdUpload) await holdUpload.promise;
             const video = p.endsWith('/video');
@@ -248,11 +250,16 @@ async function main() {
           ], groups: [], sharedAlbums: [], sharedFolders: [], preferences: { pins: [], colors: {}, recentItems: [] },
           workspaceRevision: 1, userRevision: 1, canOrganize: false, canDeleteFolders: false,
           scope: { userId: 7, organizationId: 2, unitId: 1 } });
-          if (p === '/api/projects/9001' && rejectSectionRefresh) {
-            rejectSectionRefresh = false;
-            return route.fulfill({ status:503, body:'<html>unavailable</html>', contentType:'text/html' });
+          if (p === '/api/projects/9001') {
+            if (sectionRefreshFailures) {
+              sectionRefreshFailures--;
+              sectionReads.push(503);
+              return route.fulfill({ status:503, body:'<html>unavailable</html>', contentType:'text/html' });
+            }
+            sectionReads.push(200);
+            if (holdSectionRetry) await holdSectionRetry.promise;
+            return send(req.frame().page() === page ? snapshot() : {...snapshot(), images:[...photos,...similar]});
           }
-          if (p === '/api/projects/9001') return send(req.frame().page() === page ? snapshot() : {...snapshot(), images:[...photos,...similar]});
           if (p === '/api/photos') return send({ list: photos, total: photos.length });
           if (/^\/api\/photos\/\d+$/.test(p)) return send([...photos, ...similar].find(photo => photo.id === Number(p.split('/').at(-1))) || {});
           if (p === '/api/projects/import-status') return send({ statuses: {} });
@@ -504,7 +511,14 @@ async function main() {
           assert.equal(await videoCard.getByRole('button', { name: '移除媒体', exact: true }).isDisabled(), true);
           const uploads = writes.filter(write => write.kind === 'upload');
           for (const sent of uploads) {
-            assert.deepEqual(sent.fields, { projectId: '9001', ...(timeline ? { timelineSectionId: '21' } : {}) });
+            const { clientRequestId, ...fields } = sent.fields;
+            assert.deepEqual(fields, { projectId: '9001', ...(timeline ? { timelineSectionId: '21' } : {}) });
+            if (sent.path === '/api/upload/photo') {
+              assert.match(clientRequestId || '', /^[a-zA-Z0-9_-]{16,64}$/);
+              assert.deepEqual(sent.clientRequestIds, [clientRequestId]);
+            } else {
+              assert.deepEqual(sent.clientRequestIds, []);
+            }
             assert.equal(sent.authorization, 'Bearer isolated-project-detail-integration');
           }
           const photoUpload = uploads.find(write => write.path === '/api/upload/photo');
@@ -531,7 +545,11 @@ async function main() {
             assert.equal(await check(93).isChecked(), false, 'A new upload must never inherit an existing selection');
             const externalUploads = writes.filter(write => write.name === 'file-from-computer.jpg');
             assert.equal(externalUploads.length, 1, 'Dragging a local file into the album still uploads once');
-            assert.deepEqual(externalUploads[0].fields, { projectId: '9001', ...(timeline ? { timelineSectionId: '22' } : {}) });
+            const { clientRequestId, ...fields } = externalUploads[0].fields;
+            assert.deepEqual(fields, { projectId: '9001', ...(timeline ? { timelineSectionId: '22' } : {}) });
+            assert.match(clientRequestId || '', /^[a-zA-Z0-9_-]{16,64}$/);
+            assert.deepEqual(externalUploads[0].clientRequestIds, [clientRequestId]);
+            assert.notEqual(clientRequestId, photoUpload.fields.clientRequestId, 'A newly dropped photo has a separate upload intent');
           }
 
           const transferButton = page.getByRole('button', { name: '转到相册', exact: true });
@@ -577,10 +595,10 @@ async function main() {
           await select().click();
           await check(91).check();
           await showStationAction(stationStore);
-          await page.waitForFunction(() => JSON.parse(localStorage.getItem('photo-transfer-selection:7') || '[]').some(photo => Number(photo.id) === 91));
-          const stationIds = await page.evaluate(() => JSON.parse(localStorage.getItem('photo-transfer-selection:7') || '[]').map(photo => Number(photo.id)));
+          await page.waitForFunction(() => JSON.parse(localStorage.getItem('photo-transfer-selection:7:2:1') || '[]').some(photo => Number(photo.id) === 91));
+          const stationIds = await page.evaluate(() => JSON.parse(localStorage.getItem('photo-transfer-selection:7:2:1') || '[]').map(photo => Number(photo.id)));
           assert.ok(stationIds.includes(91));
-          const storedPhoto = await page.evaluate(() => JSON.parse(localStorage.getItem('photo-transfer-selection:7')).find(photo => Number(photo.id) === 91));
+          const storedPhoto = await page.evaluate(() => JSON.parse(localStorage.getItem('photo-transfer-selection:7:2:1')).find(photo => Number(photo.id) === 91));
           assert.equal(Number(storedPhoto.projectId), 9001);
           assert.equal(storedPhoto.eventDate, '2026-10-30');
           await showStationAction(stationStore);
@@ -594,7 +612,7 @@ async function main() {
           await stationCopy.getByRole('button', { name: /^复制 \d+ 张照片$/ }).click();
           await stationCopy.waitFor({ state: 'hidden' });
           assert.deepEqual(transferWrites()[1], { kind: 'transfer', body: { mode: 'copy', photoIds: stationIds, targetProjectId: 9002 }, unit: '1' });
-          assert.deepEqual(await page.evaluate(() => JSON.parse(localStorage.getItem('photo-transfer-selection:7')).map(photo => Number(photo.id))), stationIds);
+          assert.deepEqual(await page.evaluate(() => JSON.parse(localStorage.getItem('photo-transfer-selection:7:2:1')).map(photo => Number(photo.id))), stationIds);
 
           await transferButton.click();
           await transfer.getByRole('button', { name: '移动', exact: true }).click();
@@ -612,37 +630,125 @@ async function main() {
           assert.equal(transferRequestIds[3], transferRequestIds[2], 'Retry uses the same operation ID');
           assert.equal(new Set(transferRequestIds.slice(0, 3)).size, 3, 'Independent operations have distinct IDs');
           if (timeline) {
+            const functions = dock.getByRole('button', { name: '打开功能', exact: true });
+            const editor = page.getByRole('dialog', { name: '编辑时间线', exact: true });
+            const failure = page.getByRole('alert').filter({ hasText: '服务暂时不可用' });
+            const retry = failure.getByRole('button', { name: '重试加载相册', exact: true });
+            const gallery = page.locator('.detail-gallery');
+            const sectionTitles = () => gallery.locator('.detail-timeline-title > span').allTextContents();
+            const galleryIds = async () => gallery.locator('.detail-photo-item[data-photo-id]')
+              .evaluateAll(rows => rows.map(row => Number(row.dataset.photoId)).sort((a, b) => a - b));
+            const expectedIds = photos.map(photo => photo.id).sort((a, b) => a - b);
+            const movedPhoto = gallery.locator('.detail-timeline-section').filter({ hasText: 'Closing' })
+              .locator('[data-photo-id="15"]');
+            const focused = locator => locator.evaluate(el => el === document.activeElement);
+            const waitForFocus = locator => locator.and(page.locator(':focus')).waitFor();
+            const edits = () => writes.filter(write => write.kind === 'timeline');
+
+            async function assertFailed(titles) {
+              await retry.and(page.locator(':not([aria-disabled="true"])')).waitFor();
+              await editor.waitFor({ state: 'detached' });
+              assert.equal(await functions.count(), 0, 'Album operations stay locked after a failed refresh');
+              await waitForFocus(retry);
+              assert.deepEqual(await sectionTitles(), titles);
+              assert.deepEqual(await galleryIds(), expectedIds, 'A failed refresh keeps each saved photo exactly once');
+              assert.equal(await movedPhoto.count(), 1, 'Photo 15 stays in its saved section');
+            }
+
+            async function recover(titles, { hold = false } = {}) {
+              const beforeRead = sectionReads.length;
+              const beforeWrites = writes.length;
+              const refreshedCredit = '重试期间更新的署名';
+              if (hold) holdSectionRetry = gate();
+              try {
+                await retry.press('Enter');
+                await poll(() => sectionReads.length > beforeRead);
+                if (hold) {
+                  assert.equal(await retry.getAttribute('aria-disabled'), 'true');
+                  assert.equal(await focused(retry), true, 'Focus stays on retry while the read is pending');
+                  assert.equal(await functions.count(), 0);
+                  assert.deepEqual(await galleryIds(), expectedIds);
+                  assert.equal(await movedPhoto.getByText(refreshedCredit, { exact: true }).count(), 0);
+                  photos = photos.map(photo => photo.id === 15 ? { ...photo, photographerName: refreshedCredit } : photo);
+                }
+              } finally {
+                holdSectionRetry?.resolve();
+                holdSectionRetry = null;
+              }
+              await failure.waitFor({ state: 'detached' });
+              if (hold) await movedPhoto.getByText(refreshedCredit, { exact: true }).waitFor({ state: 'attached' });
+              await waitForFocus(functions);
+              assert.deepEqual(sectionReads.slice(beforeRead), [200], 'Retry issues one read');
+              assert.equal(writes.length, beforeWrites, 'Retry never repeats the successful write');
+              assert.deepEqual(await sectionTitles(), titles);
+              assert.deepEqual(await galleryIds(), expectedIds);
+              assert.equal(await movedPhoto.count(), 1);
+            }
+
+            async function openTimeline() {
+              await functions.press('Enter');
+              await page.getByRole('button', { name: '编辑时间线环节', exact: true }).press('Enter');
+              await editor.waitFor();
+              await editor.and(page.locator(':focus, :has(:focus)')).waitFor();
+            }
+
             await select().click();
             await check(15).check();
-            await page.getByRole('button', {name:'移入环节', exact:true}).click();
-            const picker = page.getByRole('dialog', { name:/移入环节/ });
-            await picker.getByRole('button', {name:'Closing', exact:true}).click();
-            await picker.waitFor({state:'hidden'});
-            await page.locator('.detail-timeline-section').filter({hasText:'Closing'}).locator('[data-photo-id="15"]').waitFor();
-            await page.getByText('修改已保存，相册信息暂未刷新', {exact:true}).waitFor();
-            assert.deepEqual(writes.filter(write => write.kind === 'section').map(write => write.body), [{photoIds:[15], timelineSectionId:22}]);
-            await dock.getByRole('button', {name:'打开功能', exact:true}).click();
-            await page.getByRole('button', {name:'编辑时间线环节', exact:true}).click();
-            const editor = page.getByRole('dialog', {name:'编辑时间线', exact:true});
-            await editor.getByRole('textbox', {name:'新环节名称'}).fill('颁奖');
-            await editor.getByRole('button', {name:'添加环节'}).click();
-            const award = editor.locator('.timeline-editor-row').filter({has:page.getByRole('group', {name:'调整环节顺序：颁奖'})});
+            await page.getByRole('button', { name: '移入环节', exact: true }).click();
+            const picker = page.getByRole('dialog', { name: /移入环节/ });
+            await picker.getByRole('button', { name: 'Closing', exact: true }).click();
+            await picker.waitFor({ state: 'hidden' });
+            await movedPhoto.waitFor();
+            await page.getByText('修改已保存，相册信息暂未刷新', { exact: true }).waitFor();
+            assert.deepEqual(writes.filter(write => write.kind === 'section').map(write => write.body), [{ photoIds: [15], timelineSectionId: 22 }]);
+            await assertFailed(['Opening', 'Closing']);
+            const beforeFailedRetry = sectionReads.length;
+            await retry.press('Enter');
+            await poll(() => sectionReads.length > beforeFailedRetry);
+            assert.deepEqual(sectionReads.slice(beforeFailedRetry), [503]);
+            await assertFailed(['Opening', 'Closing']);
+            assert.equal(writes.filter(write => write.kind === 'section').length, 1);
+            await recover(['Opening', 'Closing'], { hold: true });
+
+            await openTimeline();
+            await editor.getByRole('textbox', { name: '新环节名称' }).fill('颁奖');
+            await editor.getByRole('button', { name: '添加环节' }).click();
+            await assertFailed(['Opening', 'Closing', '颁奖']);
+            await failure.getByText('修改已保存，相册信息暂未刷新', { exact: true }).waitFor();
+            await recover(['Opening', 'Closing', '颁奖']);
+
+            await openTimeline();
+            const award = editor.locator('.timeline-editor-row').filter({ has: page.getByRole('group', { name: '调整环节顺序：颁奖' }) });
             await award.getByRole('textbox').fill('颁奖典礼');
-            await award.getByRole('button', {name:'保存'}).click();
-            const ceremony = editor.locator('.timeline-editor-row').filter({has:page.getByRole('group', {name:'调整环节顺序：颁奖典礼'})});
-            await ceremony.getByRole('button', {name:'上移环节'}).press('Enter');
-            await page.waitForFunction(() => document.querySelectorAll('.timeline-editor-row input[type=text]')[1]?.value === '颁奖典礼');
-            await editor.getByRole('status').filter({hasText:'环节顺序已更新，相册信息暂未刷新'}).waitFor();
-            assert.equal(await page.locator('.mamage-toast').filter({hasText:'环节顺序已更新'}).count(), 0);
+            await award.getByRole('button', { name: '保存' }).click();
+            await assertFailed(['Opening', 'Closing', '颁奖典礼']);
+            await recover(['Opening', 'Closing', '颁奖典礼']);
+
+            await openTimeline();
+            const ceremony = editor.locator('.timeline-editor-row').filter({ has: page.getByRole('group', { name: '调整环节顺序：颁奖典礼' }) });
+            await ceremony.getByRole('button', { name: '上移环节' }).press('Enter');
+            await assertFailed(['Opening', '颁奖典礼', 'Closing']);
+            await failure.getByText('修改已保存，相册信息暂未刷新', { exact: true }).waitFor();
+            assert.equal(await page.locator('.mamage-toast').filter({ hasText: '环节顺序已更新' }).count(), 0);
+            await recover(['Opening', '颁奖典礼', 'Closing']);
+
+            await openTimeline();
+            assert.equal(await editor.locator('.timeline-editor-row input[type=text]').nth(1).inputValue(), '颁奖典礼');
             await page.waitForFunction(() => !document.querySelector('.mamage-toast'));
             await assertLayout(page, editor);
-            await editor.screenshot({path:path.join(output, 'timeline-editor-' + width + '.png'), animations:'disabled'});
-            await ceremony.getByRole('button', {name:'删除', exact:true}).click();
-            await page.getByRole('dialog', {name:/删除环节「颁奖典礼」/}).getByRole('button', {name:'删除',exact:true}).click();
-            await ceremony.waitFor({state:'detached'});
-            await editor.getByRole('button', {name:'完成',exact:true}).click();
-            assert.deepEqual(writes.filter(write => write.kind === 'timeline').map(write => write.method), ['POST','PATCH','POST','DELETE']);
+            await editor.screenshot({ path: path.join(output, 'timeline-editor-' + width + '.png'), animations: 'disabled' });
+            await ceremony.getByRole('button', { name: '删除', exact: true }).click();
+            await page.getByRole('dialog', { name: /删除环节「颁奖典礼」/ }).getByRole('button', { name: '删除', exact: true }).click();
+            await assertFailed(['Opening', 'Closing']);
+            await recover(['Opening', 'Closing']);
 
+            await openTimeline();
+            assert.equal(await ceremony.count(), 0);
+            await editor.getByRole('button', { name: '完成', exact: true }).press('Enter');
+            await editor.waitFor({ state: 'detached' });
+            await waitForFocus(functions);
+            assert.deepEqual(edits().map(write => write.method), ['POST', 'PATCH', 'POST', 'DELETE']);
+            assert.deepEqual(project.timelineSections.map(section => section.name), ['Opening', 'Closing']);
           }
 
           await dock.getByRole('button', { name: '打开功能', exact: true }).click();

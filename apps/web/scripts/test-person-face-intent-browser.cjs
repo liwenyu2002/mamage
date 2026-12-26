@@ -1,13 +1,12 @@
 const assert = require('node:assert/strict');
-const fs = require('node:fs/promises');
 const path = require('node:path');
-const http = require('node:http');
 const { createRequire } = require('node:module');
 
 const fromServer = createRequire(path.resolve(__dirname, '../../server/package.json'));
-const { chromium } = process.env.PLAYWRIGHT_MODULE ? require(process.env.PLAYWRIGHT_MODULE) : fromServer('playwright');
-const dist = path.resolve(process.env.MAMAGE_TEST_DIST || path.join(__dirname, '../dist'));
-const screenshots = process.env.MAMAGE_FACE_INTENT_SCREENSHOTS;
+const { chromium } = fromServer('playwright');
+const { fixtureArtifacts, fixtureDist, openOfflineWeb } = require('./fixtures/offline-web.cjs');
+const dist = fixtureDist('MAMAGE_TEST_DIST');
+const screenshots = fixtureArtifacts('person-face-intent');
 const baseline = process.env.MAMAGE_FACE_INTENT_BASELINE === '1';
 const name = '林岚';
 const album = '秋季交流会';
@@ -58,27 +57,16 @@ const photos = faceRows.slice(0, 6).map((face, index) => ({
   ...(index === 0 && { faces: [{ id: 101, faceId: 101, personId: 1, personName: name, photoId: 1000, faceNo: 1,
     left: region.left, top: region.top, width: region.width, height: region.height, unit: 'ratio', imageWidth: 640, imageHeight: 400 }] })
 }));
-const server = http.createServer(async (req, res) => {
-  try {
-    const pathname = new URL(req.url, 'http://fixture.local').pathname;
-    const visual = pathname.match(/^\/fixture\/(crop|photo)-(\d+)\.svg$/);
-    if (visual) {
-      res.setHeader('Content-Type', 'image/svg+xml');
-      res.end(imageSvg(Number(visual[2]), visual[1] === 'crop'));
-      return;
-    }
-    if (pathname.startsWith('/api/')) { res.writeHead(404).end(); return; }
-    const file = path.join(dist, pathname === '/' ? 'index.html' : pathname);
-    const mime = { '.js': 'application/javascript', '.css': 'text/css', '.html': 'text/html', '.svg': 'image/svg+xml' };
-    res.setHeader('Content-Type', mime[path.extname(file)] || 'application/octet-stream');
-    res.end(await fs.readFile(file));
-  } catch {
-    res.writeHead(404).end();
-  }
-});
+function handleAsset(pathname, res) {
+  const visual = pathname.match(/^\/fixture\/(crop|photo)-(\d+)\.svg$/);
+  if (!visual) return false;
+  res.setHeader('Content-Type', 'image/svg+xml');
+  res.end(imageSvg(Number(visual[2]), visual[1] === 'crop'));
+  return true;
+}
 
 async function openProfile(browser, url, width, role = 'maintainer') {
-  const page = await browser.newPage({viewport: {width, height: width < 700 ? 844 : 900}, reducedMotion: 'reduce',
+  const page = await browser.newPage({serviceWorkers: 'block', viewport: {width, height: width < 700 ? 844 : 900}, reducedMotion: 'reduce',
     ...(width < 700 && {hasTouch: true, isMobile: true})});
   page.setDefaultTimeout(9000);
   const log = { reads: [], previews: [], writes: [], errors: [] };
@@ -149,7 +137,6 @@ async function openProfile(browser, url, width, role = 'maintainer') {
 
 async function captured(page, width, stage) {
   if (!screenshots) return;
-  await fs.mkdir(screenshots, {recursive: true});
   await page.evaluate(async () => {
     await document.fonts.ready;
     await Promise.all([...document.images].map(img => img.complete ? null : img.decode().catch(() => {})));
@@ -306,16 +293,11 @@ async function checkPermissions(browser, url, role) {
 }
 
 async function main() {
-  await fs.access(path.join(dist, 'index.html'));
-  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
-  const url = `http://127.0.0.1:${server.address().port}`;
+  const { base, browser, close } = await openOfflineWeb(chromium, dist, { handleAsset });
   try {
-    const browser = await chromium.launch({headless: true, ...(process.env.CHROMIUM_PATH && {executablePath: process.env.CHROMIUM_PATH})});
-    try {
-      for (const width of [1440, 390]) await runReview(browser, url, width);
-      for (const role of ['viewer', 'denied']) await checkPermissions(browser, url, role);
-    } finally { await browser.close(); }
-  } finally { server.close(); }
+    for (const width of [1440, 390]) await runReview(browser, base, width);
+    for (const role of ['viewer', 'denied']) await checkPermissions(browser, base, role);
+  } finally { await close(); }
 }
 
 main().catch(error => { console.error(error); process.exitCode = 1; });

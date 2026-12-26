@@ -1,0 +1,19 @@
+.article-writer { display: inline-flex; flex: none; align-items: center; white-space: nowrap; }
+.article-writer > button:first-child { padding-inline: 8px 5px; }
+.article-writer-target {
+  display: inline-grid;
+  place-items: center;
+  width: 30px;
+  height: 32px;
+  border: none;
+  padding: 0;
+  border-radius: 30px;
+  color: inherit;
+  background: transparent;
+  cursor: pointer;
+}
+.article-writer-target:is(:hover, [aria-expanded="true"]) { background: var(--glass-control-hover); }
+.article-writer-target:focus-visible { outline: 2px solid var(--glass-focus); }
+@media (pointer: coarse) {
+  .article-writer > button, .article-writer-target { min-height: 42px; min-width: 36px; }
+}

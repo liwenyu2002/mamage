@@ -16,20 +16,30 @@ export function createManualDraftEditor(base) {
   const candidate = initial && recoverable(initial) ? initial : readDraftSnapshot(base);
   let source = recoverable(candidate) ? candidate : null;
   let id = newArticleId();
+  const remove = snapshot => {
+    if (!removeDraftSnapshot(snapshot)) return false;
+    if (snapshot.key !== base) {
+      try { localStorage.removeItem(snapshot.key + ':history'); } catch { /* The draft itself was removed. */ }
+    }
+    return true;
+  };
   return {
     base,
     get initial() { return source; },
+    get historyKey() { return articleKey(base, id) + ':history'; },
+    remove,
     select(snapshot) { source = snapshot; id = newArticleId(); },
     save(draft) {
       if (!draft.dirty) return;
       localStorage.setItem(articleKey(base, id), JSON.stringify({ ...draft, savedAt: Date.now() }));
       try { sessionStorage.setItem(bookmark, id); } catch { /* The draft is already in the library. */ }
-      if (source) removeDraftSnapshot(source);
+      if (source) remove(source);
       source = null;
     },
     clear() {
       localStorage.removeItem(articleKey(base, id));
-      if (source) removeDraftSnapshot(source);
+      try { localStorage.removeItem(articleKey(base, id) + ':history'); } catch { /* The draft itself was removed. */ }
+      if (source) remove(source);
       try { sessionStorage.removeItem(bookmark); } catch { /* May be disabled. */ }
       source = null;
       id = newArticleId();

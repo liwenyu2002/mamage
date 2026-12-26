@@ -15,25 +15,28 @@
   font-size: 14px;
   font-weight: 600;
 }
-.album-reader .mamage-modal-header :is(span, a) {
+.album-reader .mamage-modal-header > span {
   display: inline-flex;
   align-items: center;
   gap: 7px;
 }
-.album-reader .mamage-modal-header a {
-  margin-left: auto;
-  padding: 0 10px;
-  min-height: 36px;
-  border-radius: 12px;
+.album-reader .mamage-modal-header .article-writer { margin-left: auto; flex: none; }
+.album-reader__original {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
   gap: 3px;
+  margin-inline-start: auto;
+  min-height: 36px;
+  padding-inline: 8px;
+  border-radius: 10px;
   color: inherit;
   text-decoration: none;
 }
-.album-reader .mamage-modal-header .album-reader__write { margin-left: auto; flex: none; }
-.album-reader .album-reader__write + a { margin-left: 0; }
+.album-reader .article-writer + .album-reader__original { margin-inline-start: 0; }
 @media (max-width: 430px) {
-  .album-reader .mamage-modal-header:has(.album-reader__write) > span:first-child { font-size: 0; gap: 0; }
-  .album-reader .mamage-modal-header .album-reader__write { min-height: 44px; }
+  .album-reader .mamage-modal-header:has(.article-writer) > span:first-child { font-size: 0; gap: 0; }
+  .album-reader .mamage-modal-header .article-writer { min-height: 44px; }
 }
 .album-reader a:hover { background: var(--glass-control-hover); }
 .album-reader :is(button, a):focus-visible { outline: 2px solid var(--glass-focus); outline-offset: 2px; }
@@ -84,7 +87,7 @@
 .album-reader__placeholder {
   display: grid;
   place-items: center;
-  min-height: 80px;
+  min-height: 36px;
   background: var(--glass-line);
   color: var(--glass-control-muted);
   font-size: 14px;
@@ -118,8 +121,8 @@
 }
 @media (max-width: 768px) {
   .album-reader .mamage-modal-header { gap: 4px; padding: 6px 10px 6px 16px; }
-  .album-reader .mamage-modal-header a { min-height: 44px; }
   .album-reader .mamage-modal-close { flex-basis: 44px; height: 44px; }
+  .album-reader .album-reader__original { min-height: 44px; }
 }
 
 .album-reader__layout {
@@ -139,3 +142,11 @@
   border-radius: 0;
 }
 .album-reader__layout > .album-reader__photo:focus-visible { outline-offset: -2px; }
+
+
+.album-reader :is(.album-reader__archive-note, .album-reader__image-note) {
+  margin-block: .55em;
+  color: var(--glass-control-muted);
+  font-size: 13px;
+  line-height: 1.55;
+}

@@ -3,8 +3,11 @@ import React from 'react';
 import { Button } from './ui';
 import { IconSearch, IconPlus, IconChevronLeft, IconChevronRight, IconDownload, IconClose } from './ui/icons';
 import { request } from './services/request';
-import { sanitizeRawHtml } from './wechat/docModel';
+import { getToken, subscribeSessionChange } from './services/sessionToken';
 import './wechatMonitor.css';
+
+const Original = React.lazy(() => import(/* webpackChunkName: "wechat-monitor-original" */ './WechatMonitorOriginal'));
+const FRESH_MS = 15000;
 
 const statusLabels = { pending: '等待处理', running: '处理中', retry: '延迟重试', succeeded: '完成', blocked: '来源受限', failed: '失败',
   skipped: '不在回溯范围',
@@ -31,11 +34,6 @@ function Learning({ analysis, dimensions = {} }) {
 }
 function ArticleDetail({ article, dimensions, onBack, onArticle }) {
   const [view, setView] = React.useState('analysis');
-  const source = React.useMemo(() => {
-    const safe = sanitizeRawHtml((article.blocks || []).join(''));
-    return `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="referrer" content="no-referrer"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src https: data: ${location.origin}; style-src 'unsafe-inline'; base-uri ${location.origin}; form-action 'none'"><base href="${location.origin}/"><style>body{margin:16px auto;max-width:677px;overflow-wrap:anywhere;font:16px/1.8 sans-serif}img{max-width:100%;height:auto}</style></head><body>${safe}</body></html>`;
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [article.id, article.revisionId]);
   return <div className="wxm-detail">
     <div className="wxm-detail-heading"><Button size="small" theme="borderless" icon={<IconChevronLeft />} onClick={onBack}>返回</Button>
       <a href={article.sourceUrl} target="_blank" rel="noopener noreferrer">微信原文</a></div>
@@ -46,7 +44,7 @@ function ArticleDetail({ article, dimensions, onBack, onArticle }) {
       {article.analysisError ? <p role="alert" className="wxm-error">{['pending', 'running', 'retry'].includes(article.analysisState) ? '上次分析未完成：' : '分析未完成：'}{article.analysisError.message} · {article.analysisError.code}</p> : null}
       <Learning analysis={article.analysis} dimensions={dimensions} /></> : null}
     {view === 'original' ? <><p className="wxm-muted">{article.blocks.length} 个内容块 · {article.styleBlocks.length} 个可复用样式 · 版本 {article.revisionId}</p>
-      <iframe className="wxm-original" title="逆向文章预览" sandbox="" referrerPolicy="no-referrer" srcDoc={source} /></> : null}
+      <React.Suspense fallback={<p role="status">正在准备原文预览…</p>}><Original blocks={article.blocks} /></React.Suspense></> : null}
     {view === 'related' ? article.relations.length ? <div>{article.relations.map(item => <section className="wxm-relation" key={item.id}>
       <button type="button" onClick={() => onArticle(item.id)}>{item.title}<IconChevronRight /></button>
       <span className="wxm-tag">{item.evidence?.kind === 'topic_only' ? '事实或题材相近，非通用写法' : '写作手法关联'}</span>
@@ -54,7 +52,40 @@ function ArticleDetail({ article, dimensions, onBack, onArticle }) {
     </section>)}</div> : <p className="wxm-empty">尚无经过双篇证据核验的关联</p> : null}
   </div>;
 }
-export default function WechatMonitor({ workspaceId }) {
+// Keep the last successful result in this mounted workspace only. URL changes
+// never render the previous result, even before the request effect runs.
+function useMonitorRead(api, path, active, refresh, revision) {
+  const [result, setResult] = React.useState(null);
+  const latest = React.useRef(null);
+  React.useEffect(() => {
+    if (!active || !path) return undefined;
+    const previous = latest.current;
+    if (previous?.path === path && previous.refresh === refresh &&
+        previous.revision === revision && Date.now() - previous.at < FRESH_MS) return undefined;
+    const controller = new AbortController();
+    api(path, { signal: controller.signal }).then(data => {
+      if (controller.signal.aborted) return;
+      const next = { path, refresh, revision, at: Date.now(), data };
+      latest.current = next;
+      setResult(next);
+    }).catch(failure => {
+      if (controller.signal.aborted) return;
+      latest.current = null;
+      setResult({ path, refresh, revision, error: errorMessage(failure) });
+    });
+    return () => controller.abort();
+  }, [api, path, active, refresh, revision]);
+  const current = result?.path === path ? result : null;
+  return { data: current?.data, error: current?.error, loading: !current };
+}
+
+export default function WechatMonitor({ workspaceId, active = true }) {
+  const token = React.useSyncExternalStore(subscribeSessionChange, getToken);
+  if (workspaceId === undefined) return null;
+  return <ScopedMonitor key={JSON.stringify([token, workspaceId])} workspaceId={workspaceId} active={active} />;
+}
+
+function ScopedMonitor({ workspaceId, active }) {
   const api = React.useCallback((path, options = {}) => request('/api/wechat-monitor' + path, { ...options,
     headers: { ...options.headers, ...workspaceHeaders(workspaceId) } }), [workspaceId]);
   const [overview, setOverview] = React.useState(null), [tab, setTab] = React.useState('articles');
@@ -62,64 +93,63 @@ export default function WechatMonitor({ workspaceId }) {
   const [search, setSearch] = React.useState(''), [page, setPage] = React.useState(1), [refresh, setRefresh] = React.useState(0);
   const [jobStatus, setJobStatus] = React.useState('');
   const [jobCursors, setJobCursors] = React.useState([null]);
-  const [items, setItems] = React.useState([]), [hasMore, setHasMore] = React.useState(false), [loading, setLoading] = React.useState(true);
-  const [listTab, setListTab] = React.useState('articles');
-  const [detailId, setDetailId] = React.useState(null), [article, setArticle] = React.useState(null), [group, setGroup] = React.useState(null);
-  const [error, setError] = React.useState(''), [busy, setBusy] = React.useState(false), [notice, setNotice] = React.useState('');
+  const [detailId, setDetailId] = React.useState(null);
+  const [actionError, setError] = React.useState(''), [notice, setNotice] = React.useState('');
+  const [overviewError, setOverviewError] = React.useState('');
+  const [busy, setBusy] = React.useState(false);
   const [importing, setImporting] = React.useState(false), [links, setLinks] = React.useState(''), [importAccount, setImportAccount] = React.useState('');
-  const [eventsFor, setEventsFor] = React.useState(null), [events, setEvents] = React.useState(null);
+  const [eventsFor, setEventsFor] = React.useState(null);
   const [dataRevision, setDataRevision] = React.useState(0);
-  const lastListRequest = React.useRef(null);
+  const lastOverview = React.useRef(null);
   React.useEffect(() => {
-    const controller = new AbortController(); let running = false, lastSignature = null, overviewFailed = false;
+    if (!active) return undefined;
+    const controller = new AbortController();
+    let running = false;
     const load = async () => {
-      if (running || document.hidden) return; running = true;
+      if (running || document.hidden) return;
+      const previous = lastOverview.current;
+      const startedAt = Date.now();
+      if (previous?.refresh === refresh && startedAt - previous.at < FRESH_MS) return;
+      running = true;
       try {
         const result = await api('/overview', { signal: controller.signal });
-        if (!controller.signal.aborted) {
-          const signature = JSON.stringify([result.accounts.map(item => [item.id, item.articleCount, item.analyzedCount, item.identityVerified]), result.jobs]);
-          if (overviewFailed || lastSignature !== null && signature !== lastSignature) setDataRevision(value => value + 1);
-          if (overviewFailed) setError('');
-          overviewFailed = false;
-          lastSignature = signature; setOverview(result);
+        if (controller.signal.aborted) return;
+        const signature = JSON.stringify([result.accounts.map(item => [item.id, item.articleCount, item.analyzedCount, item.identityVerified]), result.jobs]);
+        if (previous?.refresh === refresh && (previous.failed || previous.signature !== signature)) {
+          setDataRevision(value => value + 1);
         }
-      }
-      catch (failure) { if (!controller.signal.aborted) { overviewFailed = true; setError(errorMessage(failure)); } }
-      finally { running = false; }
+        lastOverview.current = { refresh, signature, at: startedAt };
+        setOverviewError('');
+        setOverview(result);
+      } catch (failure) {
+        if (controller.signal.aborted) return;
+        lastOverview.current = { refresh, failed: true, at: 0 };
+        if ([401, 403, 404].includes(failure.status)) setOverview(null);
+        setOverviewError(errorMessage(failure));
+      } finally { running = false; }
     };
-    load(); const timer = setInterval(load, 15000);
-    return () => { clearInterval(timer); controller.abort(); };
-  }, [api, refresh]);
-  React.useEffect(() => {
-    const controller = new AbortController(); setError('');
-    let path = tab === 'articles' ? '/articles?' + new URLSearchParams({ page, ...(accountId ? { accountId } : {}), ...(scene ? { scene } : {}), ...(search ? { q: search } : {}) })
-      : tab === 'groups' ? '/groups' : '/jobs?' + new URLSearchParams({ ...(accountId ? { accountId } : {}), ...(jobStatus ? { status: jobStatus } : {}),
-        ...(jobCursors[page - 1] ? { before: jobCursors[page - 1] } : {}) });
-    if (lastListRequest.current?.api !== api || lastListRequest.current?.path !== path) setLoading(true);
-    lastListRequest.current = { api, path };
-    api(path, { signal: controller.signal }).then(result => { if (!controller.signal.aborted) { setItems(result.items); setListTab(tab); setHasMore(Boolean(result.hasMore)); } })
-      .catch(failure => { if (!controller.signal.aborted) { setItems([]); setError(errorMessage(failure)); } })
-      .finally(() => { if (!controller.signal.aborted) setLoading(false); });
-    return () => controller.abort();
-  }, [api, tab, accountId, scene, search, page, jobStatus, jobCursors, refresh, dataRevision]);
-  React.useEffect(() => { setDetailId(null); setArticle(null); setGroup(null); setItems([]); setOverview(null); setAccountId(''); setScene('');
-    setPage(1); setJobCursors([null]); setEventsFor(null); }, [api]);
-  React.useEffect(() => { setArticle(null); setGroup(null); }, [api, tab, detailId]);
-  React.useEffect(() => {
-    if (!detailId) return undefined;
-    const controller = new AbortController(); setError('');
-    api(`/${tab === 'groups' ? 'groups' : 'articles'}/${detailId}`, { signal: controller.signal }).then(result => {
-      if (!controller.signal.aborted) (tab === 'groups' ? setGroup : setArticle)(result);
-    }).catch(failure => { if (!controller.signal.aborted) setError(errorMessage(failure)); });
-    return () => controller.abort();
-  }, [api, tab, detailId, refresh, dataRevision]);
-  React.useEffect(() => {
-    if (!eventsFor || tab !== 'jobs') return undefined;
-    const controller = new AbortController(); setEvents(null);
-    api(`/jobs/${eventsFor}/events`, { signal: controller.signal }).then(result => { if (!controller.signal.aborted) setEvents(result.items); })
-      .catch(failure => { if (!controller.signal.aborted) setError(errorMessage(failure)); });
-    return () => controller.abort();
-  }, [api, eventsFor, tab, refresh, dataRevision]);
+    void load();
+    const timer = setInterval(load, FRESH_MS);
+    document.addEventListener('visibilitychange', load);
+    return () => {
+      clearInterval(timer);
+      document.removeEventListener('visibilitychange', load);
+      controller.abort();
+    };
+  }, [api, active, refresh]);
+
+  const listPath = tab === 'articles' ? '/articles?' + new URLSearchParams({ page, ...(accountId ? { accountId } : {}), ...(scene ? { scene } : {}), ...(search ? { q: search } : {}) })
+    : tab === 'groups' ? '/groups' : '/jobs?' + new URLSearchParams({ ...(accountId ? { accountId } : {}), ...(jobStatus ? { status: jobStatus } : {}),
+      ...(jobCursors[page - 1] ? { before: jobCursors[page - 1] } : {}) });
+  const list = useMonitorRead(api, listPath, active, refresh, dataRevision);
+  const detail = useMonitorRead(api, detailId ? `/${tab === 'groups' ? 'groups' : 'articles'}/${detailId}` : null, active, refresh, dataRevision);
+  const history = useMonitorRead(api, eventsFor && tab === 'jobs' ? `/jobs/${eventsFor}/events` : null, active, refresh, dataRevision);
+  const { loading } = list;
+  const hasMore = Boolean(list.data?.hasMore);
+  const article = tab === 'articles' ? detail.data : null;
+  const group = tab === 'groups' ? detail.data : null;
+  const events = history.data?.items;
+  const error = actionError || overviewError || list.error || detail.error || history.error;
   const mutate = async (path, data, message, method = 'POST') => {
     if (busy) return false; setBusy(true); setError(''); setNotice('');
     try { const result = await api(path, { method, data }); setNotice(message); setRefresh(value => value + 1); return result; }
@@ -128,7 +158,7 @@ export default function WechatMonitor({ workspaceId }) {
   };
   const pending = overview?.jobs.filter(item => ['pending', 'retry', 'running'].includes(item.status)).reduce((sum, item) => sum + Number(item.count), 0) || 0;
   const blocked = overview?.jobs.filter(item => ['blocked', 'failed'].includes(item.status)).reduce((sum, item) => sum + Number(item.count), 0) || 0;
-  const rows = listTab === tab && !loading ? items : [];
+  const rows = list.data?.items || [];
   return <div className="wxm" aria-label="推文监控与学习">
     <header className="wxm-heading"><div><h1>推文观察</h1><span>{overview?.accounts.reduce((sum, item) => sum + item.articleCount, 0) || 0} 篇已入库 · {pending} 项待处理 · {blocked} 项受限或失败</span></div>
       <div className="wxm-heading-actions"><Button size="small" theme="borderless" onClick={() => setRefresh(value => value + 1)}>刷新</Button>

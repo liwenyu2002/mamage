@@ -18,10 +18,10 @@ export const saveAlbumDesktop = (data, scope) => request('/api/album-desktop/sta
   headers: scope ? workspaceHeaders(scope.unitId) : undefined, timeoutMs: 20000 });
 
 // Coalesce fast interactions, serialize writes, and never overwrite another tab's revision.
-export function createDesktopSaver(initial, onError, onStatus) {
+export function createDesktopSaver(initial, onError, onStatus, getRevokedAlbumIds) {
   let revision = { workspaceRevision: initial.workspaceRevision, userRevision: initial.userRevision };
   const groupKey = value => JSON.stringify(value.map(group => ({ ...group, projectIds: [...(group.projectIds || [])].sort((a,b)=>a-b) })));
-  let groups = groupKey(initial.groups);
+  let groups = initial.groups;
   const preferenceKey = value => JSON.stringify(desktopPreferences(value));
   let preferences = preferenceKey(initial.preferences);
   let pending;
@@ -43,17 +43,24 @@ export function createDesktopSaver(initial, onError, onStatus) {
       while (pending) {
         const next = pending;
         pending = null;
-        const groupJson = groupKey(next.groups);
+        // Compare both snapshots using current grants so a revocation is never a folder edit.
+        const revoked = getRevokedAlbumIds?.();
+        const visibleGroups = value => revoked?.size ? value.map(group => ({ ...group,
+          projectIds: (group.projectIds || []).filter(id => !revoked.has(Number(id))),
+        })) : value;
+        const nextGroups = visibleGroups(next.groups);
+        const groupsChanged = groupKey(nextGroups) !== groupKey(visibleGroups(groups));
         const preferenceJson = preferenceKey(next.preferences);
-        if (groupJson === groups && preferenceJson === preferences) continue;
+        if (!groupsChanged && preferenceJson === preferences) continue;
         const result = await persist({ ...revision,
-          ...(groupJson !== groups ? { groups: next.groups } : {}),
+          ...(groupsChanged ? { groups: nextGroups } : {}),
           ...(preferenceJson !== preferences ? { preferences: next.preferences } : {}) });
         revision = {
-          workspaceRevision: groupJson !== groups ? result.workspaceRevision : revision.workspaceRevision,
+          workspaceRevision: groupsChanged ? result.workspaceRevision : revision.workspaceRevision,
           userRevision: preferenceJson !== preferences ? result.userRevision : revision.userRevision,
         };
-        groups = groupJson; preferences = preferenceJson;
+        if (groupsChanged) groups = next.groups;
+        preferences = preferenceJson;
       }
       onStatus?.('saved');
       return true;

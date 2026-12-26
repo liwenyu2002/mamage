@@ -82,7 +82,7 @@ async function searchPhotos({ q = '', projectId, folderId, mediaType, headers, p
   const execute = async progress => {
     assertCurrentSession(session);
     const result = await request('/api/photos/search', {
-      method:'GET', data, signal, headers,
+      method:'GET', data: streaming && !progress ? { ...data, snapshot: 1 } : data, signal, headers,
       ...(streaming ? {readResponse:response => readPhotoSearchStream(response, { signal, rewrite:rewriteMediaUrlsDeep,
         onProgress:event => {
           if (event.type === 'results') checkSearchScope(event.data, data);

@@ -86,3 +86,56 @@ test('verification stops on a changed album scope before republishing prior rows
   }, {page:1, onProgress() {}, wait:async () => {}, visible:() => true}), {code:'SEARCH_SCOPE_CHANGED'});
   assert.equal(calls, 2);
 });
+
+
+test('album verification requests a snapshot and publishes only the full refreshed page', async () => {
+  const serviceFile = path.join(__dirname, '../src/services/photoQueryService.js');
+  const service = new Module(serviceFile, module);
+  service.filename = serviceFile;
+  const calls = [], results = [];
+  const { signal } = new AbortController();
+  const headers = { 'x-mamage-unit-id': '7' };
+  const readerFile = path.join(__dirname, '../src/services/photoSearchStream.js');
+  const reader = new Module(readerFile, module);
+  reader.filename = readerFile;
+  reader._compile(babel.transformSync(fs.readFileSync(readerFile, 'utf8'), { filename: readerFile,
+    presets: [['@babel/preset-env', { targets: { node: 'current' } }]],
+  }).code, readerFile);
+  const imports = {
+    '../utils/photoMedia': {},
+    './sessionToken': { getToken: () => 'fixture', assertCurrentSession() {} },
+    './photoSearchStream': reader.exports,
+    './visualSearchPolling': {
+      watchVisualSearch: (execute, options) => watchVisualSearch(execute, { ...options, wait: async () => {} }),
+    },
+    './request': {
+      rewriteMediaUrlsDeep: value => value,
+      async request(url, options) {
+        calls.push({ url, ...options });
+        const initial = calls.length === 1;
+        const data = snapshot(initial ? [1] : [1, 2], initial ? 1 : 0);
+        data.search.scope = { type: 'album', id: 42 };
+        data.list.forEach(photo => { photo.projectId = 42; });
+        const { list, ...metadata } = data;
+        const frames = list.map(photo => ({ type: 'results', data: { list: [photo], search: data.search } }));
+        frames.push({ type: 'complete', data: metadata });
+        return options.readResponse(new Response(frames.map(frame => JSON.stringify(frame)).join('\n'), {
+          headers: { 'Content-Type': 'application/x-ndjson' },
+        }));
+      },
+    },
+  };
+  service.require = name => {
+    assert.ok(Object.hasOwn(imports, name), name);
+    return imports[name];
+  };
+  service._compile(babel.transformSync(fs.readFileSync(serviceFile, 'utf8'), { filename: serviceFile,
+    presets: [['@babel/preset-env', { targets: { node: 'current' } }]],
+  }).code, serviceFile);
+  await service.exports.searchPhotos({ q: '甲老师穿红外套', projectId: 42, headers, signal, onProgress(event) {
+    if (event.type === 'results') results.push(event.data.list.map(photo => photo.id));
+  } });
+  assert.deepEqual(calls.map(({ data }) => [data.projectId, data.stream, data.snapshot]), [[42, 1, undefined], [42, 1, 1]]);
+  assert.ok(calls.every(call => call.signal === signal && call.headers === headers));
+  assert.deepEqual(results, [[1], [1, 2]]);
+});

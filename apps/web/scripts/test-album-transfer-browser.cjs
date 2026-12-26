@@ -68,7 +68,7 @@ async function fixture(browser, base, viewport, images, { station = false, canMo
     canEdit: true, coverThumbUrl: '/api/image/0.jpg', createdAt: '2026-11-24' };
   await context.addInitScript(items => {
     localStorage.setItem('mamage_jwt_token', 'isolated-transfer-fixture');
-    if (items.length) localStorage.setItem('photo-transfer-selection:7', JSON.stringify(items));
+    if (items.length) localStorage.setItem('photo-transfer-selection:7:unknown:1', JSON.stringify(items));
   }, station ? seedPhotos.slice(0, 2) : []);
   await context.route('**/*', route => {
     const request = route.request();
@@ -447,7 +447,7 @@ async function copyFromStation(browser, base, images) {
     await primary(dialog).tap();
     await dialog.waitFor({ state: 'hidden' });
     assert.deepEqual(state.writes.map(write => [write.mode, write.targetProjectId, write.photoIds]), [['copy', 10, [101, 102]]]);
-    assert.deepEqual(await page.evaluate(() => JSON.parse(localStorage.getItem('photo-transfer-selection:7')).map(photo => photo.id)), [101, 102]);
+    assert.deepEqual(await page.evaluate(() => JSON.parse(localStorage.getItem('photo-transfer-selection:7:unknown:1')).map(photo => photo.id)), [101, 102]);
     await receipt(panel).getByText(/已复制 2 张照片到/).waitFor();
     assert.deepEqual(state.albumChecks, []);
     assert.equal(page.url(), base + '/');
@@ -569,9 +569,12 @@ async function revokedBetweenReads(browser, base, images, viewport, status) {
   });
   let releaseDetail;
   try {
-    const loadedList = page.waitForResponse(response => new URL(response.url()).pathname === '/api/projects/list' && response.ok());
-    await page.goto(base);
-    await loadedList;
+    // Search populates the project-list cache; the ordinary library opens the desktop catalog.
+    await Promise.all([
+      page.waitForResponse(response => new URL(response.url()).pathname === '/api/projects/list' && response.ok()),
+      page.goto(base + '/?q=' + encodeURIComponent('共享相册')),
+    ]);
+    await exact(page, `打开相册 ${staleTitle}`).waitFor();
     await exact(page, `打开相册 ${sourceName}`).first().click();
     const { dialog } = await openAlbum(page);
     await sharedRow(dialog).getByRole('radio').check();

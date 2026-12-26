@@ -1,0 +1,162 @@
+const assert = require('node:assert/strict');
+const path = require('node:path');
+const { createRequire } = require('node:module');
+const { test } = require('node:test');
+const { chromium } = createRequire(path.resolve(__dirname, '../../server/package.json'))('playwright');
+
+const entry = path.resolve(__dirname, '../src/activity-material-fixture.jsx');
+const origin = 'http://material.fixture';
+const firstVersion = 'a'.repeat(64), secondVersion = 'b'.repeat(64);
+const report = { title: '已确认报道', url: 'https://fixture.invalid/report', hasOriginal: true };
+const original = '确认前的长文原文';
+const revised = '更新后须再次核对的原文';
+
+async function bundle(relatedReports = false) {
+  const { rolldown } = await import('rolldown');
+  const build = await rolldown({
+    input: entry,
+    platform: 'browser',
+    transform: { jsx: 'react-jsx' },
+    onwarn(warning, warn) { if (warning.code !== 'MODULE_LEVEL_DIRECTIVE') warn(warning); },
+    resolve: { extensions: ['.js', '.jsx', '.ts', '.tsx', '.mjs'] },
+    plugins: [{
+      name: 'activity-material-fixture',
+      resolveId(id) {
+        if (id === entry) return entry;
+        if (id.endsWith('.css')) return '\0fixture-css';
+      },
+      load(id) {
+        if (id === '\0fixture-css') return '';
+        if (id !== entry) return;
+        if (relatedReports) return `
+          import React from 'react';
+          import { createRoot } from 'react-dom/client';
+          import RelatedReports from './RelatedReports.jsx';
+          createRoot(document.getElementById('root')).render(<RelatedReports query="报道" />);
+        `;
+        return `
+          import React from 'react';
+          import { createRoot } from 'react-dom/client';
+          import ActivityLookup from './ActivityLookup.jsx';
+          function Fixture() {
+            const [open, setOpen] = React.useState(true);
+            return open && <ActivityLookup intent={{ eventId: 10, assetId: 1 }} materialLimit={20000}
+              onAppend={(text, sources) => { window.appended = { text, sources }; }}
+              onClose={() => setOpen(false)} />;
+          }
+          createRoot(document.getElementById('root')).render(<Fixture />);
+        `;
+      },
+    }],
+  });
+  const { output } = await build.generate({ format: 'iife' });
+  await build.close();
+  return output[0].code;
+}
+
+test('material append uses conditional confirmation, rereads changed previews, and accepts legacy responses', async t => {
+  const code = await bundle();
+  const browser = await chromium.launch();
+  t.after(() => browser.close());
+  for (const mode of ['unchanged', 'changed', 'legacy', 'excerpt']) {
+    await t.test(mode, async subtest => {
+      const page = await browser.newPage();
+      page.setDefaultTimeout(5000);
+      subtest.after(() => page.close());
+      const requests = [];
+      await page.route('**/*', route => {
+        const url = new URL(route.request().url());
+        if (url.origin !== origin) return route.abort();
+        if (url.pathname === '/') return route.fulfill({
+          contentType: 'text/html; charset=utf-8', body: '<!doctype html><div id="root"></div><script src="/fixture.js"></script>',
+        });
+        if (url.pathname === '/fixture.js') return route.fulfill({ contentType: 'text/javascript', body: code });
+        if (url.pathname !== '/api/activity-assets/events/10/material') return route.abort();
+        const ifVersion = url.searchParams.get('ifVersion');
+        requests.push({ ifVersion, versioned: url.searchParams.get('versioned'), assetId: url.searchParams.get('assetId') });
+        if (mode === 'legacy') return route.fulfill({ json: { ...report, text: original } });
+        if (!ifVersion) {
+          const text = mode === 'excerpt' ? original + '\n' + '余'.repeat(21000) + '\n' + report.url : original;
+          return route.fulfill({ json: { ...report, text, version: firstVersion } });
+        }
+        if (mode === 'changed' && ifVersion === firstVersion) {
+          return route.fulfill({ json: { ...report, text: revised, version: secondVersion } });
+        }
+        return route.fulfill({ json: { unchanged: true } });
+      });
+      await page.goto(origin);
+      const append = page.getByRole('button', { name: '追加到写作材料' });
+      if (mode === 'excerpt') {
+        const excerpt = page.getByRole('textbox', { name: '原文摘录' });
+        await excerpt.waitFor();
+        assert.equal(await append.isDisabled(), true);
+        await excerpt.fill('与审批正文无关');
+        await page.getByText('摘录须是当前原文中的连续段落。').waitFor();
+        assert.equal(await append.isDisabled(), true);
+        await excerpt.fill(original);
+      } else await page.getByText(original, { exact: true }).waitFor();
+      await append.click();
+      if (mode === 'changed') {
+        await page.getByRole('alert').getByText('资料已变化，请重新核对后追加').waitFor();
+        await page.getByText(revised, { exact: true }).waitFor();
+        assert.equal(await page.evaluate(() => window.appended), undefined);
+        await append.click();
+      }
+      await page.getByRole('dialog').waitFor({ state: 'detached' });
+      assert.deepEqual(await page.evaluate(() => window.appended), {
+        text: mode === 'excerpt' ? original + '\n\n' + report.url : mode === 'changed' ? revised : original,
+        sources: [{ eventId: 10, assetId: 1, url: report.url }],
+      });
+      assert.ok(requests.every(request => request.versioned === '1' && request.assetId === '1'));
+      assert.deepEqual(requests.map(request => request.ifVersion),
+        mode === 'legacy' ? [null, null] : mode === 'changed' ? [null, firstVersion, secondVersion] : [null, firstVersion]);
+    });
+  }
+});
+
+
+test('report reader rechecks a cached photo match before locating it in its own album', async t => {
+  const code = await bundle(true);
+  const browser = await chromium.launch();
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  page.setDefaultTimeout(5000);
+  const key = 'd'.repeat(64);
+  const calls = [];
+  await page.route('**/*', route => {
+    const url = new URL(route.request().url());
+    if (url.origin !== origin) return route.abort();
+    if (url.pathname === '/') return route.fulfill({
+      contentType: 'text/html; charset=utf-8', body: '<!doctype html><div id="root"></div><script src="/fixture.js"></script>',
+    });
+    if (url.pathname === '/fixture.js') return route.fulfill({ contentType: 'text/javascript', body: code });
+    const endpoint = url.pathname.replace('/api/activity-assets', '');
+    if (endpoint === '/search') return route.fulfill({ json: { events: [{ id: 10, name: '报道活动',
+      albums: [{ projectId: 71, title: '会务相册' }], reports: [{ ...report, id: 1 }] }] } });
+    if (endpoint === '/albums/71/articles/1') return route.fulfill({
+      json: { blocks: [{ type: 'image', key, alt: '本册关联图' }, { type: 'image', key: 'e'.repeat(64), alt: '无匹配图' }] },
+    });
+    if (endpoint.startsWith('/albums/71/articles/1/images/')) {
+      return route.fulfill({ contentType: 'image/svg+xml', body: '<svg xmlns="http://www.w3.org/2000/svg" width="32" height="24"/>' });
+    }
+    if (endpoint === '/albums/71/article-photos') {
+      calls.push(Object.fromEntries(url.searchParams));
+      return route.fulfill({ json: { matches: [{ id: 1, imageMatches: { [key]: 99 } }] } });
+    }
+    return route.abort();
+  });
+  await page.goto(origin);
+  const title = page.getByRole('button', { name: report.title, exact: true });
+  await title.waitFor();
+  assert.deepEqual(calls, []);
+  await title.click();
+  const dialog = page.getByRole('dialog', { name: report.title });
+  const match = dialog.getByRole('button', { name: /在本册定位照片.*本册关联图/ });
+  await match.waitFor();
+  assert.equal(await dialog.getByRole('button', { name: /在本册定位照片/ }).count(), 1);
+  assert.deepEqual(calls, [{ cached: '1', assetId: '1' }]);
+  await match.click();
+  await page.waitForURL(url => url.searchParams.get('projectId') === '71' && url.searchParams.get('focusPhotoId') === '99');
+  await dialog.waitFor({ state: 'detached' });
+  assert.deepEqual(calls, [{ cached: '1', assetId: '1' }, { cached: '1', assetId: '1' }]);
+});

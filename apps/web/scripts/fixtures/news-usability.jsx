@@ -5,6 +5,7 @@ import '../../src/liquidGlass.css';
 import '../../src/ui/glass.css';
 import '../../src/ui/navigation.css';
 import AiNewsWriter from '../../src/AiNewsWriter';
+import { CHANNELS } from '../../src/utils/mediaPlatforms';
 import WechatWorkspace from '../../src/WechatWorkspace';
 import { NewsRevisionEnvironment } from '../../src/NewsDraftChat';
 import { Button, SegmentedControl } from '../../src/ui';
@@ -13,6 +14,7 @@ import { THEME_PRESETS } from '../../src/wechat/themes';
 import GalleryStylePreview from './news-gallery-styles';
 
 const params = new URLSearchParams(location.search);
+const offlineUsability = params.get('fixture') === 'usability';
 let userId = Number(params.get('user')) || 900003;
 let workspaceId = Number(params.get('workspace')) || 900003;
 const backendKey = `news-usability-fixture:${userId}:${workspaceId}`;
@@ -30,6 +32,7 @@ const ready = nativeFetch('/__news-qa/config').then(response => {
   return response.json();
 }).then(config => {
   if (typeof config.liveRevision !== 'boolean') throw Error('本地预览配置无效');
+  if (offlineUsability && (config.liveRevision || config.liveBackend)) throw Error('交互回归仅支持离线配置');
   liveRevision = config.liveRevision === true;
   liveBackend = config.liveBackend === true;
   if (liveBackend) {
@@ -68,6 +71,7 @@ window.fetch = async (url, options = {}) => {
     return nativeFetch(url, { ...options, headers });
   }
   const json = (value, status = 200) => new Response(JSON.stringify(value), { status, headers: { 'Content-Type': 'application/json' } });
+  if (pathname === '/api/ai/news/capabilities') return json({ generationAvailable: true, channels: CHANNELS });
   if (pathname === '/api/ai/news/recoverable-drafts') return json({ items: [] });
   if (pathname === '/api/ai/news/material-review') {
     window.__materialReviewCalls = (window.__materialReviewCalls || 0) + 1;
@@ -117,6 +121,11 @@ window.fetch = async (url, options = {}) => {
   }
   if (pathname.endsWith('/generate/batch')) {
     const payload = JSON.parse(options.body), id = Date.now();
+    if (!payload.form.sourceMaterial?.trim() && !payload.interviewText?.trim() && !payload.form.highlights?.trim()
+      && !payload.form.eventName?.trim() && payload.selectedPhotos?.length
+      && payload.selectedPhotos.every(({ id }) => [9201, 9202].includes(Number(id)))) {
+      return json({ message: '现有图库材料不足以起稿。请补充一句活动要点，或选择有现场内容的照片。' }, 422);
+    }
     localStorage.setItem(backendKey, JSON.stringify({ payload, id, readyAt: Date.now() + 2200 }));
     return json({ batchId: id, jobs: payload.channels.map((channelKey, i) => ({ channelKey, jobId: id + i })) });
   }
@@ -240,10 +249,22 @@ window.fetch = async (url, options = {}) => {
 };
 function Fixture() {
   const [channel, setChannel] = React.useState(params.get('channel') === 'wechat' ? 'wechat' : 'news');
+  const [incoming, setIncoming] = React.useState(null);
   const changeChannel = value => {
+    setIncoming(null);
     const next = new URL(location.href); next.searchParams.set('channel', value); history.replaceState({}, '', next);
     setChannel(value);
   };
+  const manuscriptProps = offlineUsability ? {
+    incoming,
+    onDismiss: () => setIncoming(null),
+    onTransfer: (destination, draft) => {
+      if (!['press_release', 'wechat_article'].includes(destination?.key)) return false;
+      changeChannel(destination.key === 'wechat_article' ? 'wechat' : 'news');
+      setIncoming(draft);
+      return true;
+    },
+  } : {};
   return <NewsRevisionEnvironment.Provider value={liveBackend ? 'sandbox-api' : liveRevision ? 'model-only' : 'fixture'}>
     <header className="news-qa-navigation" style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, padding: '16px 24px', background: '#ffffffb3', borderBottom: '1px solid #dfe4e0' }}>
       <strong>MaMage</strong>
@@ -253,9 +274,9 @@ function Fixture() {
     <div className="news-qa-notice"><span>{liveBackend ? '真实 AI 后端 · 独立测试数据库 · 不写入生产数据'
       : liveRevision ? '示例初稿 · 真实 AI 改稿 · 不写入生产数据' : '本地交互预览 · 模拟 AI 回复，仅用于界面测试'}</span></div>
     {channel === 'wechat' ? <WechatWorkspace currentUser={{ id: userId }} workspaceId={workspaceId}
-      initialMode={params.get('entry') === 'library' ? 'library' : 'ai'} />
+      initialMode={params.get('entry') === 'library' ? 'library' : 'ai'} {...manuscriptProps} />
       : <AiNewsWriter currentUser={{ id: userId }} workspaceId={workspaceId} initialChannelKey="press_release"
-        draftStorageKey={newsDraftKey(userId, workspaceId)} />}
+        draftStorageKey={offlineUsability ? undefined : newsDraftKey(userId, workspaceId)} {...manuscriptProps} />}
   </NewsRevisionEnvironment.Provider>;
 }
 ready.then(() => createRoot(document.getElementById('root')).render(params.get('view') === 'gallery-styles' ? <GalleryStylePreview /> : <Fixture />)).catch(() => {

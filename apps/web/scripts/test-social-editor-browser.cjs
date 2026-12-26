@@ -1,0 +1,316 @@
+const assert = require('node:assert/strict');
+const path = require('node:path');
+const { createRequire } = require('node:module');
+const JSZip = require('jszip');
+
+const root = path.resolve(__dirname, '..');
+const requireServer = createRequire(path.resolve(root, '../server/package.json'));
+const { chromium } = requireServer('playwright');
+const sharp = requireServer('sharp');
+const origin = 'https://social-editor.fixture';
+const token = 'isolated-social-editor';
+const album = { id: 210, projectName: '校园开放日相册', photoCount: 12, eventDate: '2026-10-24' };
+const selected = [109, 102, 111, 101, 107, 104, 110, 108, 103, 106, 105];
+const photos = Array.from({ length: 12 }, (_, i) => ({
+  id: 101 + i, projectId: album.id, type: 'normal', description: '开放日现场 ' + (i + 1),
+  url: '/api/image/photo-' + (101 + i) + '.png', thumbUrl: '/api/image/thumb-' + (101 + i) + '.png',
+}));
+const material = '校园开放日周六在报告厅举行。学生展示了三个实践项目，随后与新生交流。';
+const generatedTitle = '开放日现场纪实';
+const generatedText = '同学们演示实践项目，并回答了新生的问题。';
+
+async function bundle() {
+  const { build } = await import('vite');
+  const { output } = await build({
+    root, configFile: false, envFile: false, publicDir: false, logLevel: 'error',
+    build: { write: false, cssCodeSplit: false, rolldownOptions: {
+      input: path.join(root, 'scripts/fixtures/social-editor.jsx'),
+    } },
+  });
+  const styles = output.filter(file => file.fileName.endsWith('.css'))
+    .map(file => '<link rel="stylesheet" href="/' + file.fileName + '">').join('');
+  const entry = output.find(file => file.isEntry).fileName;
+  return {
+    html: '<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">' +
+      styles + '<div id="root"></div><script type="module" src="/' + entry + '"></script>',
+    files: new Map(output.map(file => ['/' + file.fileName, file])),
+  };
+}
+
+async function mockRequests(page, fixture, bytes, channel) {
+  const errors = [], submissions = [], deliveries = [], albumReads = [];
+  let polls = 0;
+  page.on('pageerror', error => errors.push(error.message));
+  await page.route('**/*', async route => {
+    const req = route.request();
+    const url = new URL(req.url());
+    const { pathname } = url;
+    if (url.origin !== origin) {
+      errors.push('Unexpected origin ' + url.origin);
+      return route.abort();
+    }
+    if (pathname === '/function/' + channel) return route.fulfill({ contentType: 'text/html', body: fixture.html });
+    const asset = fixture.files.get(pathname);
+    if (asset) return route.fulfill({ contentType: asset.type === 'chunk' ? 'application/javascript' : 'text/css',
+      body: asset.code || asset.source });
+
+    const id = Number(pathname.match(/^\/api\/image\/(?:photo|thumb|delivery)-(\d+)\.png$/)?.[1]);
+    if (bytes.has(id)) return route.fulfill({ contentType: 'image/png', body: bytes.get(id) });
+    if (req.headers()['x-mamage-unit-id'] !== '82') errors.push('Missing workspace header for ' + pathname);
+    if (req.headers().authorization !== 'Bearer ' + token) errors.push('Missing fixture token for ' + pathname);
+    if (pathname === '/api/projects/list') return route.fulfill({ json: { list: [album], total: 1, hasMore: false } });
+    if (pathname === '/api/photos' && req.method() === 'GET') {
+      albumReads.push([Number(url.searchParams.get('projectId')), url.searchParams.get('mediaType')]);
+      return route.fulfill({ json: { list: photos, hasMore: false } });
+    }
+    if (pathname === '/api/ai/news/capabilities') {
+      return route.fulfill({ json: { generationAvailable: true, channels: [{ key: 'xiaohongshu' }, { key: 'weibo' }] } });
+    }
+    if (pathname === '/api/ai/news/generate/batch' && req.method() === 'POST') {
+      submissions.push(req.postDataJSON());
+      return route.fulfill({ status: 202, json: { batchId: 31, jobs: [{ jobId: 32, channelKey: channel }] } });
+    }
+    if (pathname === '/api/ai/news/batches/31' && req.method() === 'GET') {
+      polls++;
+      const ids = submissions[0].selectedPhotos.map(photo => Number(photo.id));
+      const result = {
+        title: generatedTitle,
+        markdown: '# ' + generatedTitle + '\n\n' + generatedText + '\n\n' +
+          ids.toReversed().map(photoId => '![活动配图](PHOTO:' + photoId + ')').join('\n\n'),
+        photos: ids.map(id => ({ id })), extra: { hashtags: ['模型推荐'] },
+      };
+      return route.fulfill({ json: { status: 'succeeded', jobs: [{ jobId: 32, channelKey: channel, status: 'succeeded', result }] } });
+    }
+    if (pathname === '/api/ai/news/jobs/32/references' && req.method() === 'GET') {
+      return route.fulfill({ json: { references: [] } });
+    }
+    if (pathname === '/api/photos/delivery-sources' && req.method() === 'POST') {
+      const { photoIds } = req.postDataJSON();
+      deliveries.push(photoIds);
+      return route.fulfill({ json: { items: photoIds.map(id => ({ id, url: '/api/image/delivery-' + id + '.png?original=1&ma=fixture' })) } });
+    }
+    errors.push('Unexpected ' + req.method() + ' ' + pathname);
+    return route.fulfill({ status: 404, json: {} });
+  });
+  return { errors, submissions, deliveries, albumReads, polls: () => polls };
+}
+
+async function selectFromAlbum(page, trigger) {
+  await trigger.click();
+  const picker = page.getByRole('dialog', { name: '选择活动照片' });
+  await picker.getByRole('button', { name: /校园开放日相册/ }).click();
+  for (const id of selected) await picker.getByRole('button', { name: '选择照片 ' + id, exact: true }).click();
+  await picker.getByRole('status').filter({ hasText: '已选 11 / 30 张' }).waitFor();
+  const initial = selected.slice();
+  await picker.getByRole('button', { name: '将照片 ' + initial[0] + ' 后移', exact: true }).click();
+  [initial[0], initial[1]] = [initial[1], initial[0]];
+  assert.deepEqual(await picker.getByRole('list', { name: '已选照片' }).locator('li').evaluateAll(rows =>
+    rows.map(row => Number(row.dataset.photoId))), initial);
+  await picker.getByRole('button', { name: '使用所选照片', exact: true }).click();
+  await picker.waitFor({ state: 'hidden' });
+  return initial;
+}
+
+async function imageIds(images) {
+  return images.evaluateAll(nodes => nodes.map(img => Number(new URL(img.src).pathname.match(/-(\d+)\.png$/)?.[1])));
+}
+
+async function copy(page, button, expected) {
+  await page.evaluate(() => navigator.clipboard.writeText('unmodified clipboard'));
+  await button.click();
+  await page.waitForFunction(async text => await navigator.clipboard.readText() === text, expected);
+}
+
+async function checkZip(page, mock, photosInOrder, title, body, bytes, channel) {
+  const waiting = page.waitForEvent('download');
+  await page.getByRole('button', { name: '下载图文包', exact: true }).click();
+  const download = await waiting;
+  assert.equal(download.suggestedFilename(), (title || '图文交付') + '-' + channel + '.zip');
+  const chunks = [];
+  for await (const chunk of await download.createReadStream()) chunks.push(chunk);
+  const zip = await JSZip.loadAsync(Buffer.concat(chunks));
+  assert.equal(await zip.file('标题.txt').async('string'), title);
+  assert.equal(await zip.file('正文.txt').async('string'), body);
+  const names = Object.keys(zip.files).filter(name => name.startsWith('图片/'));
+  assert.equal(names.length, photosInOrder.length);
+  for (const [index, id] of photosInOrder.entries()) {
+    const name = '图片/' + String(index + 1).padStart(2, '0') + (index === 0 ? '_封面' : '') + '.png';
+    assert.deepEqual(await zip.file(name).async('nodebuffer'), bytes.get(id), name);
+  }
+  assert.deepEqual(mock.deliveries, photosInOrder.length ? [photosInOrder] : []);
+  await download.delete();
+}
+
+async function verify(page, mock, { channel, mode, width }, bytes) {
+  const weibo = channel === 'weibo';
+  const button = name => page.getByRole('button', { name, exact: true });
+  const editor = page.getByRole('tabpanel', { name: '编辑稿件' });
+  const pictures = editor.getByRole('group', { name: '图片顺序' });
+  const titleField = editor.getByRole('textbox', { name: '笔记标题', exact: true });
+  const bodyField = editor.getByRole('textbox', { name: weibo ? '微博正文' : '笔记正文', exact: true });
+  const visibleOrder = () => imageIds(pictures.getByRole('img'));
+  const checkOrder = async expected => {
+    await pictures.getByRole('img').nth(expected.length - 1).waitFor({ state: 'attached' });
+    assert.deepEqual(await visibleOrder(), expected);
+  };
+  await page.goto(origin + '/function/' + channel);
+  let order;
+  if (mode === 'manual') {
+    await button('直接写稿').click();
+    await editor.waitFor();
+    order = await selectFromAlbum(page, editor.getByRole('button', { name: '从图库选图', exact: true }));
+  } else {
+    order = await selectFromAlbum(page, button('添加活动照片'));
+    await page.getByRole('textbox', { name: '写作材料', exact: true }).fill(material);
+    await button('生成初稿').click();
+    await editor.waitFor();
+    assert.deepEqual(mock.submissions.map(item => [item.channels, item.selectedPhotos.map(photo => Number(photo.id))]), [[[channel], order]]);
+    assert.ok(mock.polls() > 0);
+    order.reverse();
+    if (!weibo) assert.equal(await titleField.inputValue(), generatedTitle);
+    assert.equal(await bodyField.inputValue(), weibo ? generatedTitle + '\n\n' + generatedText : generatedText);
+    assert.equal(await editor.getByRole('button', { name: '移除话题 模型推荐' }).count(), 1);
+    await editor.getByRole('button', { name: '移除话题 模型推荐' }).click();
+  }
+  await checkOrder(order);
+  assert.deepEqual(mock.albumReads, [[album.id, 'image']]);
+  assert.equal(await titleField.count(), weibo ? 0 : 1);
+  const title = weibo ? '' : '小红书开放日笔记';
+  const tag = name => '#' + name + (weibo ? '#' : '');
+  const prose = '人工编辑：实践项目在校园开放日展出。 ';
+  const body = prose + '#校园开放日，欢迎报名。';
+  if (!weibo) await titleField.fill(title);
+  await bodyField.fill(body);
+  const topic = editor.getByRole('textbox', { name: '添加话题', exact: true });
+  await topic.fill('#校园开放日#，＃实践分享＃');
+  await topic.press('Enter');
+  await topic.fill('实践分享，待删话题');
+  await editor.getByRole('button', { name: '确认添加话题', exact: true }).click();
+  await editor.getByRole('button', { name: '移除话题 待删话题' }).click();
+  assert.deepEqual(await editor.locator('.news-note-topics > button').allTextContents().then(labels => labels.map(text => text.trim())),
+    [tag('校园开放日'), tag('实践分享')]);
+
+  await pictures.getByRole('button', { name: '选中第 11 张' }).click();
+  await button('设为封面').click();
+  order.unshift(order.pop());
+  await checkOrder(order);
+  assert.equal(await pictures.getByRole('button', { name: '封面图' }).getAttribute('aria-pressed'), 'true');
+  assert.equal(await button('图片前移').isDisabled(), true);
+  await button('图片后移').click();
+  [order[0], order[1]] = [order[1], order[0]];
+  await checkOrder(order);
+  await pictures.getByRole('button', { name: '选中第 5 张' }).click();
+  await button('图片前移').click();
+  [order[3], order[4]] = [order[4], order[3]];
+  await checkOrder(order);
+
+  const fullCopy = prose + tag('校园开放日') + '，欢迎报名。\n\n' + tag('实践分享');
+  if (!weibo) await copy(page, button('复制标题'), title);
+  await copy(page, button(weibo ? '复制全文' : '复制正文+话题'), fullCopy);
+  await page.getByRole('tab', { name: '预览', exact: true }).click();
+  const preview = page.getByRole('tabpanel', { name: '稿件预览' });
+  await preview.waitFor();
+  assert.equal(await preview.locator('article > p').textContent(), fullCopy);
+  if (weibo) assert.deepEqual(await imageIds(preview.getByRole('img')), order);
+  else {
+    assert.deepEqual(await imageIds(preview.getByRole('img')), [order[0]]);
+    for (let index = 1; index < order.length; index++) await button('下一张配图').click();
+    assert.equal(await button('下一张配图').isDisabled(), true);
+    assert.deepEqual(await imageIds(preview.getByRole('img')), [order.at(-1)]);
+    await button('上一张配图').click();
+    assert.deepEqual(await imageIds(preview.getByRole('img')), [order.at(-2)]);
+  }
+
+  await page.getByRole('tab', { name: '编辑', exact: true }).click();
+  await pictures.getByRole('button', { name: '选中第 4 张' }).click();
+  await button('移除当前配图').click();
+  const shortened = order.toSpliced(3, 1);
+  await checkOrder(shortened);
+  const key = 'mamage.aiNewsWriter.draft.v2:71:82:' + channel;
+  await page.waitForFunction(({ key, channel, shortened, body }) => {
+    const draft = JSON.parse(localStorage.getItem(key) || '{}').channelContent?.[channel];
+    return draft?.markdownText === body && String(draft.extra?.deliveryPhotoIds) === String(shortened);
+  }, { key, channel, shortened, body });
+  await page.reload();
+  await checkOrder(shortened);
+  assert.equal(await bodyField.inputValue(), body);
+  if (!weibo) assert.equal(await titleField.inputValue(), title);
+  await copy(page, button(weibo ? '复制全文' : '复制正文+话题'), fullCopy);
+  await button('撤销编辑').click();
+  await checkOrder(order);
+  if (mode === 'manual') await checkZip(page, mock, order, title, fullCopy, bytes, channel);
+  await button('重做编辑').click();
+  await checkOrder(shortened);
+  assert.equal(mock.submissions.length, mode === 'manual' ? 0 : 1, 'draft reload does not generate another article');
+  assert.ok(await editor.evaluate((element, viewport) => element.getBoundingClientRect().right <= viewport + 1, width));
+  assert.deepEqual(mock.errors, []);
+}
+
+async function verifyAdvisories(page, mock, channel, bytes) {
+  const weibo = channel === 'weibo';
+  const button = name => page.getByRole('button', { name, exact: true });
+  await page.goto(origin + '/function/' + channel);
+  await button('直接写稿').click();
+  const advisory = page.getByRole('complementary', { name: '交付提醒' });
+  assert.equal(await advisory.count(), 0);
+  const field = page.getByRole('textbox', { name: weibo ? '微博正文' : '笔记正文', exact: true });
+  await field.fill('正文');
+  await advisory.getByText('当前无配图', { exact: false }).waitFor();
+  assert.equal(await advisory.getByText(/写作参考/).count(), 0);
+
+  const text = '这段活动记录有意保留全文。'.repeat(90);
+  await field.fill(text);
+  await advisory.getByText(/写作参考/).waitFor();
+  await page.getByRole('tab', { name: '预览', exact: true }).click();
+  await advisory.getByText(/写作参考/).waitFor();
+  assert.equal(await page.getByRole('tabpanel', { name: '稿件预览' }).locator('article > p').textContent(), text);
+  await copy(page, button(weibo ? '复制全文' : '复制正文+话题'), text);
+  await checkZip(page, mock, [], '', text, bytes, channel);
+
+  await page.getByRole('tab', { name: '编辑', exact: true }).click();
+  await button('从图库选图').click();
+  const picker = page.getByRole('dialog', { name: '选择活动照片' });
+  await picker.getByRole('button', { name: /校园开放日相册/ }).click();
+  await picker.getByRole('button', { name: '选择照片 101', exact: true }).click();
+  await picker.getByRole('button', { name: '使用所选照片', exact: true }).click();
+  await advisory.getByText(/写作参考/).waitFor();
+  assert.equal(await advisory.getByText('当前无配图', { exact: false }).count(), 0);
+  await field.fill('一张图也能交付。');
+  assert.equal(await advisory.count(), 0);
+  assert.deepEqual(mock.errors, []);
+}
+
+async function main() {
+  const fixture = await bundle();
+  const bytes = new Map(await Promise.all(photos.map(async ({ id }) => [id, await sharp({
+    create: { width: 48, height: 36, channels: 3, background: { r: id, g: 90, b: 55 } },
+  }).png().toBuffer()])));
+  const browser = await chromium.launch();
+  const failures = [];
+  try {
+    for (const [channel, mode, width] of [
+      ['xiaohongshu', 'manual', 390], ['weibo', 'ai', 390],
+      ['xiaohongshu', 'ai', 1200], ['weibo', 'manual', 1200],
+      ['xiaohongshu', 'advisories', 390], ['weibo', 'advisories', 390],
+    ]) {
+      const context = await browser.newContext({ viewport: { width, height: 844 }, isMobile: width < 500,
+        hasTouch: width < 500, reducedMotion: 'reduce', serviceWorkers: 'block' });
+      try {
+        await context.grantPermissions(['clipboard-read', 'clipboard-write'], { origin });
+        await context.addInitScript(value => localStorage.setItem('mamage_jwt_token', value), token);
+        const page = await context.newPage();
+        page.setDefaultTimeout(7500);
+        const mock = await mockRequests(page, fixture, bytes, channel);
+        if (mode === 'advisories') await verifyAdvisories(page, mock, channel, bytes);
+        else await verify(page, mock, { channel, mode, width }, bytes);
+        console.log('PASS', channel, mode, width);
+      } catch (error) {
+        failures.push(error);
+        console.error('FAIL', channel, mode, width, error);
+      } finally { await context.close(); }
+    }
+    if (failures.length) throw new AggregateError(failures, 'Social editor browser regressions');
+  } finally { await browser.close(); }
+}
+
+main().catch(error => { console.error(error.message); process.exitCode = 1; });

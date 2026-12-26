@@ -1,6 +1,20 @@
 import { GALLERY_STYLES_BY_ID } from './galleryStyles';
 import { imageRunForUid, setImageRunStyle } from './imageGroups';
 import { isObservedGallery } from './observedGallery';
+import { createClientRequestId } from '../utils/clientRequestId';
+
+function sameStyleDefinition(left, right) {
+  return Boolean(left && right && left.type === right.type && left.htmlTemplate === right.htmlTemplate
+    && Boolean(left.inheritBody) === Boolean(right.inheritBody)
+    && Boolean(left.accentEditable) === Boolean(right.accentEditable));
+}
+
+export function versionedStyle(style, snapshots = {}) {
+  const saved = style && snapshots[style.id];
+  if (!saved || sameStyleDefinition(saved, style) || style.type === 'imageGroup') return style;
+  return Object.values(snapshots).find(candidate => candidate.originStyleId === style.id && sameStyleDefinition(candidate, style))
+    || { ...style, id: `db-${createClientRequestId()}`, originStyleId: style.id };
+}
 
 export function replacementError(block, style) {
   if (!block) return '原内容块已不存在，请重新选择';

@@ -31,7 +31,7 @@ async function verify(page, base) {
   await page.addInitScript(({ key, seed }) => {
     if (!localStorage.getItem(key)) localStorage.setItem(key, JSON.stringify(seed));
   }, { key: legacyKey, seed });
-  const posts = [], polls = [], errors = [];
+  const posts = [], polls = [], verifications = [], errors = [];
   const retryReceipt = deferred();
   let retries = 0, retried = false;
   const batches = {
@@ -57,13 +57,15 @@ async function verify(page, base) {
     }
     const id = Number(url.pathname.match(/\/batches\/(\d+)$/)?.[1]);
     if (id) {
-      polls.push(id);
+      const verifying = url.searchParams.get('verifySources') === '1';
+      if (verifying) verifications.push([id, url.searchParams.get('progress'), url.searchParams.get('received')]);
+      else polls.push(id);
       const { channel, done } = batches[id];
       await done.wait;
       const failed = id === 102 && !retried;
       const status = failed ? 'failed' : 'succeeded';
       await route.fulfill({ json: { batchId: id, status,
-        jobs: [{ jobId: id, channelKey: channel, status, result: failed ? null : generated(channel) }] } });
+        jobs: [{ jobId: id, channelKey: channel, status, result: failed || url.searchParams.get('received') === String(id) ? null : generated(channel) }] } });
       return;
     }
     if (url.pathname.startsWith('/api/')) return route.fulfill({ status: 404, json: {} });
@@ -77,7 +79,7 @@ async function verify(page, base) {
     if (!await material.isVisible()) await click('补充材料 / 重新生成');
   };
   const post = () => page.waitForRequest(req => req.method() === 'POST' && req.url().endsWith('/generate/batch'));
-  const poll = id => page.waitForRequest(req => req.url().endsWith('/batches/' + id));
+  const poll = id => page.waitForRequest(req => new URL(req.url()).pathname.endsWith('/batches/' + id));
   const expectTitle = value => page.getByRole('textbox', { name: '稿件标题', exact: true }).filter({ hasText: value }).waitFor({ timeout: 5000 });
 
   await page.goto(base);
@@ -154,6 +156,10 @@ async function verify(page, base) {
   ]);
   assert.equal(retries, 1, '连续点击重试只派发一次');
   assert.deepEqual(polls, [101, 101, 102, 102], '只恢复尚未完成的轮询');
+  assert.ok(verifications.length >= 2 && verifications.every(([, mode]) => mode === '1'));
+  for (const id of [101, 102]) {
+    assert.ok(verifications.some(([batch, , received]) => batch === id && received === String(id)), '已收稿只核验权限，不重复下载');
+  }
   assert.deepEqual(errors, []);
 }
 
@@ -244,11 +250,15 @@ async function verifyActivityAndReview(page, base) {
 async function verifyPartialBatch(page, base) {
   const channelJobs = [{ jobId: 301, channelKey: news }, { jobId: 302, channelKey: brief }];
   let retried = false;
+  const received = [];
   await page.route('**/*', async route => {
     const url = new URL(route.request().url());
     if (url.origin !== base) return route.abort();
     if (url.pathname === '/api/ai/news/generate/batch') {
-      assert.deepEqual(route.request().postDataJSON().channels, [news, brief]);
+      const payload = route.request().postDataJSON();
+      assert.deepEqual(payload.channels, [news, brief]);
+      assert.equal(payload.channelSettings[brief].targetWords, '500-1000');
+      assert.equal(payload.channelSettings[news].targetWords, '500-800');
       return route.fulfill({ status: 202, json: { batchId: 300, jobs: channelJobs } });
     }
     if (url.pathname === '/api/ai/news/jobs/301/retry') {
@@ -256,9 +266,12 @@ async function verifyPartialBatch(page, base) {
       return route.fulfill({ json: { jobId: 301, status: 'pending' } });
     }
     if (url.pathname === '/api/ai/news/batches/300') {
+      const seen = url.searchParams.get('received');
+      received.push([url.searchParams.get('progress'), seen, url.searchParams.get('verifySources')]);
+
       return route.fulfill({ json: { batchId: 300, status: retried ? 'succeeded' : 'partial', jobs: channelJobs.map(job =>
         !retried && job.channelKey === news ? { ...job, status: 'failed', error: '模拟主渠道失败' }
-          : { ...job, status: 'succeeded', result: generated(job.channelKey) }) } });
+          : { ...job, status: 'succeeded', result: seen === String(job.jobId) ? null : generated(job.channelKey) }) } });
     }
     if (url.pathname.startsWith('/api/')) return route.fulfill({ status: 404, json: {} });
     return route.continue();
@@ -287,6 +300,252 @@ async function verifyPartialBatch(page, base) {
   await title.filter({ hasText: '模型新闻稿' }).waitFor();
   await briefButton.click();
   await title.filter({ hasText: '模型工作简报' }).waitFor();
+  assert.deepEqual(received, [['1', null, null], ['1', '302', '1'], ['1', '302', null]], '重开只复核授权，重试只拉取尚未交付的稿件');
+}
+
+async function verifyChannelSettings(page, base) {
+  const submitted = [];
+  const url = 'https://example.invalid/association';
+  const date = '2026-07-08';
+  const title = '团代会筹备及正式会议';
+  const body = '7 月 14 日，会议召开。\n\n来源报道\n' + url;
+  await page.addInitScript(({ key, draft }) => {
+    if (!localStorage.getItem(key)) localStorage.setItem(key, JSON.stringify(draft));
+  }, { key: legacyKey + ':' + news, draft: {
+    sourceAlbumDefaults: { eventDate: date, eventName: title },
+    formValues: { sourceMaterial: body, eventDate: date, eventName: title,
+      activitySources: [{ eventId: 17, assetId: 19, title: '会议报道', url }] },
+    selectedPhotos: [{ id: 13, url: '/api/image/fixture.jpg', projectTitle: title, projectId: 67, eventDate: date }],
+    selectedChannels: [news],
+  } });
+  await page.route('**/*', route => {
+    const target = new URL(route.request().url());
+    if (target.origin !== base) return route.abort();
+    if (target.pathname.endsWith('/generate/batch')) {
+      submitted.push(route.request().postDataJSON());
+      if (submitted.length === 1) return route.fulfill({ status: 409, json: {
+        code: 'ACTIVITY_SOURCE_UNAVAILABLE', message: '报道不可用',
+      } });
+      return route.fulfill({ status: 422, json: { message: '材料待补充' } });
+    }
+    if (target.pathname.startsWith('/api/')) return route.fulfill({ status: 404, json: {} });
+    return route.continue();
+  });
+  const click = name => page.getByRole('button', { name, exact: true }).click();
+  const options = async () => {
+    for (const selector of ['.news-more-options', '.news-writing-settings', '.news-additional-channels'])
+      await page.locator(selector + ' > summary').click();
+  };
+  const select = async (label, value) => {
+    await page.getByRole('combobox', { name: label, exact: true }).click();
+    await page.getByRole('option', { name: value, exact: true }).click();
+  };
+  await page.goto(base);
+  await options();
+  await page.getByRole('checkbox', { name: '小红书笔记', exact: true }).check();
+  await select('笔记写法', '报名预告');
+  await select('小红书篇幅', '300-500 字');
+  await select('笔记写法', '互动征集');
+  await page.getByRole('combobox', { name: '小红书篇幅', exact: true }).filter({ hasText: '300-500 字' }).waitFor();
+  await select('笔记写法', '报名预告');
+  await page.getByRole('checkbox', { name: '微博', exact: true }).check();
+  assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1));
+  await click('生成初稿');
+  const warning = page.getByRole('region', { name: '活动报道可用性' });
+  await warning.waitFor();
+  assert.match(await warning.textContent(), /会议报道/);
+  assert.equal(submitted.length, 1);
+  const { channelSettings: settings, form } = submitted[0];
+  assert.equal(form.eventDate, '', 'the date of the photo album has not been confirmed');
+  assert.equal(form.eventName, '');
+  assert.equal(settings.press_release.targetWords, '500-800');
+  assert.equal(settings.xiaohongshu.targetWords, '300-500');
+  assert.match(settings.xiaohongshu.tone, /参加方式/);
+  assert.equal(settings.weibo.targetWords, '80-140');
+  await click('检查写作材料');
+  const material = page.getByRole('textbox', { name: '写作材料', exact: true });
+  assert.equal(await material.inputValue(), body);
+  assert.ok(await material.evaluate(field => field === document.activeElement));
+  await material.fill('确认活动日期，材料已核对。');
+  await warning.waitFor({ state: 'hidden' });
+  await click('用作活动名');
+  await click('用作活动日期');
+  await page.waitForFunction(({ key, date }) => JSON.parse(localStorage.getItem(key))?.formValues?.eventDate === date,
+    { key: legacyKey + ':' + news, date });
+  await page.reload();
+  await options();
+  await page.getByRole('combobox', { name: '笔记写法' }).filter({ hasText: '报名预告' }).waitFor();
+  await click('生成初稿');
+  await page.locator('#news-input-error').waitFor();
+  assert.equal(submitted.length, 2);
+  assert.deepEqual(submitted[1].channelSettings, settings);
+  assert.equal(submitted[1].form.eventName, title);
+  assert.equal(submitted[1].form.eventDate, date);
+  assert.equal(submitted[1].form.activitySources, undefined);
+}
+
+async function verifyPhotoOnly(page, base) {
+  const submitted = [], reviews = [];
+  await page.addInitScript(({ key, draft }) => localStorage.setItem(key, JSON.stringify(draft)), {
+    key: legacyKey + ':' + news, draft: {
+      selectedChannels: [news], formValues: { sourceMaterial: '' },
+      selectedPhotos: [{ id: 131, projectId: 67, projectTitle: '筹备与闭幕', description: '页面里的陈旧说明',
+        url: '/api/image/fixture.jpg', eventDate: '2026-07-08' }],
+    },
+  });
+  await page.route('**/*', route => {
+    const target = new URL(route.request().url());
+    if (target.origin !== base) return route.abort();
+    if (target.pathname.endsWith('/material-review')) {
+      reviews.push(route.request().postDataJSON());
+      return route.fulfill({ json: { groups: [], albumInfo: [{ id: 67, title: '当前可访问的相册', tags: [], timeline: [] }] } });
+    }
+    if (target.pathname.endsWith('/generate/batch')) {
+      submitted.push(route.request().postDataJSON());
+      if (submitted.length === 1) return route.fulfill({ status: 422, json: { message: '请补充一句活动要点' } });
+      return route.fulfill({ status: 202, json: { batchId: 788, jobs: [{ channelKey: news, jobId: 789 }] } });
+    }
+    if (target.pathname.endsWith('/batches/788')) return route.fulfill({ json: {
+      batchId: 788, status: 'succeeded', jobs: [{ jobId: 789, channelKey: news, status: 'succeeded', result: generated() }],
+    } });
+    if (target.pathname.startsWith('/api/')) return route.fulfill({ status: 404, json: {} });
+    return route.continue();
+  });
+  const click = name => page.getByRole('button', { name, exact: true }).click();
+  await page.goto(base);
+  await page.locator('#news-source-material').waitFor();
+  assert.equal(reviews.length, 0, 'review is opt-in');
+  await click('查看有效信息');
+  await page.getByRole('region', { name: '有效信息' }).getByText('当前可访问的相册').waitFor();
+  assert.deepEqual(reviews[0].selectedPhotos, [{ id: 131 }]);
+  await click('收起有效信息');
+  await click('生成初稿');
+  await page.getByRole('alert').filter({ hasText: '请补充一句活动要点' }).waitFor();
+  await page.waitForFunction(() => document.activeElement?.id === 'news-source-material');
+  assert.equal(submitted.length, 1);
+  assert.deepEqual(submitted[0].selectedPhotos, [{ id: 131 }]);
+  assert.equal(submitted[0].form.eventName, '');
+  assert.equal(submitted[0].form.eventDate, '');
+  assert.equal(submitted[0].form.sourceMaterial, '');
+  assert.equal(submitted[0].form.targetWordsEdited, undefined);
+  await page.locator('#news-source-material').fill('代表就工作报告分组讨论。');
+  await click('生成初稿');
+  await page.getByRole('textbox', { name: '稿件标题', exact: true }).waitFor();
+  assert.equal(submitted.length, 2);
+  assert.equal(submitted[1].form.sourceMaterial, '代表就工作报告分组讨论。');
+  assert.notEqual(submitted[0].clientRequestId, submitted[1].clientRequestId);
+}
+
+async function verifyReceiptRecovery(page, base) {
+  const requests = [];
+  const key = legacyKey + ':' + news;
+  let polls = 0;
+  await page.route('**/*', async route => {
+    const url = new URL(route.request().url());
+    if (url.origin !== base) return route.abort();
+    if (url.pathname === '/api/ai/news/generate/batch') {
+      requests.push(route.request().postDataJSON());
+      if (requests.length === 1 || requests.length === 3) {
+        return route.fulfill({ status: 502, json: { message: '响应中断' } });
+      }
+      const batchId = requests.length === 2 ? 500 : 600;
+      return route.fulfill({ status: 202, json: { batchId, jobs: [{ jobId: batchId + 1, channelKey: news }] } });
+    }
+    if (/^\/api\/ai\/news\/batches\/[56]00$/.test(url.pathname)) {
+      const batchId = Number(url.pathname.split('/').pop());
+      if (++polls === 1) return route.fulfill({ status: 403, json: {} });
+      return route.fulfill({ json: { batchId, status: 'succeeded',
+        jobs: [{ jobId: batchId + 1, channelKey: news, status: 'succeeded', result: generated() }] } });
+    }
+    if (url.pathname.startsWith('/api/')) return route.fulfill({ status: 404, json: {} });
+    return route.continue();
+  });
+  await page.goto(base);
+  const material = page.getByRole('textbox', { name: '写作材料', exact: true });
+  const click = name => page.getByRole('button', { name, exact: true }).click();
+  const showMaterial = async () => { if (!await material.isVisible()) await click('补充材料 / 重新生成'); };
+  await material.fill('参会人员核对完毕。');
+  await click('生成初稿');
+  await page.locator('#news-input-error').waitFor();
+  await page.waitForFunction(key => JSON.parse(localStorage.getItem(key) || '{}').formValues?.sourceMaterial, key);
+  await page.reload();
+  await material.waitFor();
+  assert.equal(await material.inputValue(), '参会人员核对完毕。');
+  await click('生成初稿');
+  await click('重新连接');
+  const title = page.getByRole('textbox', { name: '稿件标题', exact: true });
+  await title.filter({ hasText: '模型新闻稿' }).waitFor();
+  assert.match(requests[0].clientRequestId, /^[A-Za-z0-9_-]{8,100}$/);
+  assert.equal(requests[0].clientRequestId, requests[1].clientRequestId, '刷新后同一任务重试必须复用回执');
+  assert.equal(polls, 2);
+  await showMaterial();
+  await click('重新生成');
+  await page.locator('#news-input-error').waitFor();
+  assert.notEqual(requests[2].clientRequestId, requests[1].clientRequestId, '主动重新生成是新意图');
+  await title.fill('已核实后的标题');
+  await click('重新生成');
+  await click('保留我的修改');
+  assert.equal(requests[2].clientRequestId, requests[3].clientRequestId);
+  await title.filter({ hasText: '已核实后的标题' }).waitFor();
+}
+
+async function verifyRetryRecovery(page, base) {
+  const key = legacyKey + ':' + news;
+  const draft = {
+    formValues: { sourceMaterial: '经采访核实的材料' }, activeChannelKey: news, selectedChannels: [news],
+    channelContent: { [news]: { title: '已核实的标题', markdownText: '# 已核实的标题\n\n编辑追加的说明。', manual: true } },
+    batchId: 903, batchStatus: 'failed',
+    channelJobs: { [news]: { jobId: 904, status: 'failed', error: '生成中断' } },
+  };
+  await page.addInitScript(({ key, draft }) => {
+    if (!localStorage.getItem(key)) localStorage.setItem(key, JSON.stringify(draft));
+  }, { key, draft });
+  const receipts = [], versions = [];
+  let verify = 0;
+  let outcomeUnknown = false;
+  await page.route('**/*', route => {
+    const url = new URL(route.request().url());
+    if (url.origin !== base) return route.abort();
+    if (url.pathname === '/api/ai/news/jobs/904/retry') {
+      versions.push(route.request().postDataJSON().expectedRetryCount);
+      receipts.push(route.request().postDataJSON().clientRequestId);
+      if (receipts.length === 1) return route.fulfill({ status: 502, json: { message: '写稿回执中断' } });
+      if (receipts.length === 2) return route.fulfill({ json: { jobId: 904, status: 'pending' } });
+      outcomeUnknown = true;
+      return route.fulfill({ status: 409, json: { code: 4091, message: 'job status changed' } });
+    }
+    if (url.pathname === '/api/ai/news/batches/903') {
+      if (url.searchParams.get('verifySources') === '1') verify++;
+      return route.fulfill({ json: { batchId: 903, status: 'failed', jobs: [{
+        jobId: 904, status: 'failed', channelKey: news, result: null, retryCount: outcomeUnknown ? 2 : Math.min(1, receipts.length),
+        ...(outcomeUnknown
+          ? { error: '上次模型调用结果未确认，请核对用量', errorCode: 'MODEL_OUTCOME_UNKNOWN', retryable: false }
+          : { error: receipts.length >= 2 ? '第二次生成中断' : '生成中断' }),
+      }] } });
+    }
+    if (url.pathname.startsWith('/api/')) return route.fulfill({ status: 404, json: {} });
+    return route.continue();
+  });
+  const retry = page.getByRole('button', { name: '重试', exact: true });
+  const alert = text => page.getByRole('alert').filter({ hasText: text }).waitFor();
+  await page.goto(base);
+  await retry.click();
+  await page.getByText(/重试失败.*写稿回执中断/).first().waitFor();
+  await page.reload();
+  await retry.click();
+  await alert('第二次生成中断');
+  assert.match(receipts[0], /^[a-zA-Z0-9_-]{8,100}$/);
+  assert.equal(receipts[0], receipts[1], '刷新后找回已提交的重试，不再扣费');
+  await retry.click();
+  await alert('请核对用量');
+  assert.equal(receipts.length, 3);
+  assert.notEqual(receipts[2], receipts[1], '回执确认后显式重试重新编号');
+  assert.equal(verify, 3, '两次重开与一次冲突均核验最新任务');
+  assert.deepEqual(versions, [0, 0, 1], '回执丢失后沿用原始版本，新的重试使用最新失败版本');
+  assert.equal(await retry.count(), 0);
+  assert.equal(await page.getByRole('textbox', { name: '正文段落 1' }).innerText(), '编辑追加的说明。');
+  await page.getByRole('button', { name: '补充材料 / 重新生成', exact: true }).click();
+  assert.equal(await retry.count(), 0);
 }
 
 async function main() {
@@ -306,10 +565,23 @@ async function main() {
     const activityPage = await browser.newPage({ viewport: { width: 1440, height: 960 } });
     activityPage.setDefaultTimeout(7000);
     await verifyActivityAndReview(activityPage, `http://127.0.0.1:${server.address().port}`);
+    const retryPage = await browser.newPage({ viewport: { width: 1440, height: 960 } });
+    retryPage.setDefaultTimeout(7500);
+    await verifyRetryRecovery(retryPage, `http://127.0.0.1:${server.address().port}`);
     const partialPage = await browser.newPage({ viewport: { width: 1440, height: 960 } });
     partialPage.setDefaultTimeout(7000);
     await verifyPartialBatch(partialPage, `http://127.0.0.1:${server.address().port}`);
-    console.log('通过：稿件切换与重试、草稿冲突、活动资料与核对、矩阵部分成功后的结果切换');
+    const settings = await browser.newPage({ viewport: { width: 360, height: 800 } });
+    settings.setDefaultTimeout(5000);
+    await verifyChannelSettings(settings, `http://127.0.0.1:${server.address().port}`);
+    const photos = await browser.newPage({ viewport: { width: 390, height: 844 } });
+    photos.setDefaultTimeout(7500);
+    await verifyPhotoOnly(photos, `http://127.0.0.1:${server.address().port}`);
+    const recover = await browser.newContext();
+    const recoveryPage = await recover.newPage();
+    recoveryPage.setDefaultTimeout(7000);
+    await verifyReceiptRecovery(recoveryPage, `http://127.0.0.1:${server.address().port}`);
+    console.log('通过：回执丢失与重连、稿件切换与重试、草稿冲突、活动资料与核对、矩阵部分成功后的结果切换');
   } finally {
     await browser?.close();
     if (server) await new Promise(resolve => server.close(resolve));

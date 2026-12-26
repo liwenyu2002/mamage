@@ -5,10 +5,11 @@ import { GlassButton } from './components/liquid-glass/glass-button';
 import {
   GlassDropdownMenu, GlassDropdownMenuContent, GlassDropdownMenuItem, GlassDropdownMenuSeparator, GlassDropdownMenuTrigger,
 } from './components/liquid-glass/glass-dropdown-menu';
-import { hasDragType, PHOTO_DRAG_TYPE, readDraggedPhotos, STATION_PHOTO_DRAG_TYPE, writeDraggedPhotos } from './utils/photoDrag';
+import { hasDragType, PHOTO_DRAG_TYPE, readDraggedPhotos, STATION_PHOTO_DRAG_TYPE, writeDraggedPhotos, writeStationPhotoDrag } from './utils/photoDrag';
 import React from 'react';
 import useMaxWidth from './useMaxWidth';
 import useTransferDockPosition from './useTransferDockPosition';
+import { useMediaStudioStationSlot } from './mediaStudioStationSlot';
 import useFocusAfterRender from './ui/useFocusAfterRender';
 import storeTransferItems from './storeTransferItems';
 import ReactDOM from 'react-dom';
@@ -16,7 +17,7 @@ import { Archive, ArrowDownToLine, ArrowLeft, ClipboardCopy, Copy, Eye, FolderIn
 import { getPhotoId, countMediaItems, formatMediaSummary } from './utils/photoMedia';
 import './TransferStation.css';
 import { Toast, Modal } from './ui';
-import { getAll, clear, getMediaKind, subscribe, removeById, canDragStationPhotos } from './services/transferStore';
+import { getAll, clear, getMediaKind, subscribe, removeById, canDragStationPhotos, getStationScopeKey } from './services/transferStore';
 import { normalizeNewsPhoto } from './utils/newsPhotoSelection';
 import { resolveAssetUrl } from './services/request';
 import { copyContent, copyText } from './utils/clipboard';
@@ -24,11 +25,69 @@ import { escapeHtml } from './utils/escapeHtml';
 import { formatBytes } from './utils/formatBytes';
 import { cancelDirectZipJob, getDirectZipJob, listActiveDirectZipJobs, triggerDirectDownload } from './services/directStorage';
 import { getBatchVideoDownload } from './services/batchVideoDownload';
-import { getToken } from './services/authService';
+import { getToken, subscribeSessionChange, tabWorkspaceHeaders } from './services/sessionToken';
+import { workspaceHeaders } from './utils/workspaceHeaders.mjs';
 import useShareLink from './useShareLink';
 import { createPublicShare } from './services/workspaceService';
 import { prepareAlbumPhotoSelection } from './services/photoAlbumTransferService';
 import AlbumPhotoTransferReceipt from './AlbumPhotoTransferReceipt';
+
+const ZIP_POLL_MS = 1200;
+const MAX_ZIP_RETRY_MS = 9600;
+const isPendingZip = job => job.status === 'queued' || job.status === 'packing';
+
+function useResumedDirectZipJobs(scope) {
+  const [result, setResult] = React.useState(null);
+  const currentJobs = React.useRef([]);
+  const dismissed = React.useRef(new Set());
+  const publish = React.useCallback(list => {
+    currentJobs.current = list.filter(job => job?.id && !dismissed.current.has(job.id));
+    setResult({ scope, jobs: currentJobs.current });
+  }, [scope]);
+  const dismiss = React.useCallback(id => {
+    dismissed.current.add(id);
+    publish(currentJobs.current);
+  }, [publish]);
+
+  React.useEffect(() => {
+    if (typeof window === 'undefined' || window.location.protocol !== 'http:' || !scope.token) return undefined;
+    currentJobs.current = [];
+    dismissed.current.clear();
+    const controller = new AbortController();
+    const { signal } = controller;
+    const hasPending = () => currentJobs.current.some(isPendingZip);
+    let timer, inFlight = false, discovered = false, delay = ZIP_POLL_MS;
+    const poll = async () => {
+      if (signal.aborted || !scope.isCurrent() || document.hidden || inFlight || (discovered && !hasPending())) return;
+      inFlight = true;
+      try {
+        const list = await listActiveDirectZipJobs({ signal, headers: scope.headers });
+        if (signal.aborted || !scope.isCurrent()) return;
+        publish(list);
+        discovered = true;
+        delay = ZIP_POLL_MS;
+      } catch {
+        delay = Math.min(delay * 2, MAX_ZIP_RETRY_MS);
+      } finally {
+        inFlight = false;
+        if (!signal.aborted && scope.isCurrent() && !document.hidden && hasPending()) timer = window.setTimeout(poll, delay);
+      }
+    };
+    const onVisibilityChange = () => {
+      window.clearTimeout(timer);
+      if (!document.hidden) void poll();
+    };
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    void poll();
+    return () => {
+      controller.abort();
+      window.clearTimeout(timer);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+    };
+  }, [publish, scope]);
+
+  return { jobs: result?.scope === scope ? result.jobs : [], dismiss };
+}
 
 function readStationMedia() {
   const items = getAll();
@@ -45,9 +104,32 @@ function readStationMedia() {
   return { items, ids: [...new Set(ids)] };
 }
 
-export default function TransferStation({ stationSelectionRef, onInternalShare, onCopyAlbumPhotos,
+export default function TransferStation(props) {
+  const scopeKey = React.useSyncExternalStore(subscribe, getStationScopeKey, () => null);
+  const token = React.useSyncExternalStore(subscribeSessionChange, getToken, () => null);
+  return <ScopedTransferStation key={JSON.stringify([scopeKey, props.workspaceId])}
+    {...props} scopeKey={scopeKey} token={token} />;
+}
+
+function ScopedTransferStation({ workspaceId, scopeKey, token, stationSelectionRef, onInternalShare, onCopyAlbumPhotos,
   albumCopyPending, albumCopyReceipt, onDismissAlbumCopyReceipt,
-  hideLauncher = false, enableDraftPhotoDrag = false, allowPermanentPublicShare = false }) {
+  hideLauncher = false, compactStudio = false, enableDraftPhotoDrag = false, allowPermanentPublicShare = false }) {
+  const scope = React.useMemo(() => {
+    const headers = workspaceId === undefined
+      ? tabWorkspaceHeaders(token) || workspaceHeaders(null) : workspaceHeaders(workspaceId);
+    return {
+      token, headers, active: false,
+      isCurrent() {
+        const unit = tabWorkspaceHeaders(token)?.['x-mamage-unit-id'];
+        return this.active && Boolean(scopeKey) && getStationScopeKey() === scopeKey && getToken() === token
+          && (unit === undefined || unit === headers['x-mamage-unit-id']);
+      },
+    };
+  }, [scopeKey, token, workspaceId]);
+  React.useLayoutEffect(() => {
+    scope.active = true;
+    return () => { scope.active = false; };
+  }, [scope]);
   const [items, setItems] = React.useState(getAll);
   const count = items.length;
   const [batchSelection, setBatchSelection] = React.useState(null);
@@ -81,10 +163,21 @@ export default function TransferStation({ stationSelectionRef, onInternalShare, 
   const busyKeyRef = React.useRef('');
   const setBusy = (k) => {busyKeyRef.current = k;setBusyKey(k);};
   const { copyShareLink, shareLinkDialog } = useShareLink();
-  const [resumedDirectZipJobs, setResumedDirectZipJobs] = React.useState([]);
+  const { jobs: resumedTaskJobs, dismiss: dismissResumedZip } = useResumedDirectZipJobs(scope);
+  const resumeRequests = React.useRef(new Map());
+  const [resumingIds, setResumingIds] = React.useState(() => new Set());
+  React.useLayoutEffect(() => {
+    busyKeyRef.current = '';
+    setBusyKey('');
+    clearConfirmation.current = false;
+    setResumingIds(new Set());
+  }, [scope]);
   const [dragOver, setDragOver] = React.useState(false);
   const [isDraggingPhoto, setIsDraggingPhoto] = React.useState(false);
   const isMobile = useMaxWidth(900);
+  const studioSlot = useMediaStudioStationSlot();
+  const inStudioNav = compactStudio && isMobile;
+  const studioAnchor = inStudioNav ? studioSlot : null;
   const supportsDraftDrag = enableDraftPhotoDrag && !isMobile && canDragStationPhotos();
   const canDragDraftPhotos = supportsDraftDrag && items.some(photo => getMediaKind(photo) === 'image' && normalizeNewsPhoto(photo));
   const shareExpiryOptions = React.useMemo(() => [
@@ -98,7 +191,9 @@ export default function TransferStation({ stationSelectionRef, onInternalShare, 
   allowPermanentPublicShare ? { label: '永久', s: null } : { label: '1年', s: 86400 * 365 }],
   [allowPermanentPublicShare]);
 
-  React.useEffect(() => subscribe(setItems), []);
+  React.useEffect(() => subscribe(rows => {
+    if (scope.isCurrent()) setItems(rows);
+  }), [scope]);
 
 
   const hideMenu = React.useCallback(() => {
@@ -106,7 +201,7 @@ export default function TransferStation({ stationSelectionRef, onInternalShare, 
     setView('actions');
   }, []);
 
-  const dock = useTransferDockPosition({ isMobile, onGrab: hideMenu, hidden: hideLauncher });
+  const dock = useTransferDockPosition({ isMobile, onGrab: hideMenu, hidden: hideLauncher, anchor: studioAnchor, open });
 
   React.useLayoutEffect(() => {
     const panel = panelRef.current;
@@ -134,7 +229,7 @@ export default function TransferStation({ stationSelectionRef, onInternalShare, 
   }, [stationSelectionRef]);
 
   const handleClear = React.useCallback(() => {
-    if (clearConfirmation.current) return;
+    if (!scope.isCurrent() || clearConfirmation.current) return;
     const ids = getAll().map(item => item.id || item.url);
     const count = ids.length;
     if (!count) {
@@ -146,6 +241,7 @@ export default function TransferStation({ stationSelectionRef, onInternalShare, 
     const restoreFocus = () => {
       clearConfirmation.current = false;
       requestAnimationFrame(() => {
+        if (!scope.isCurrent()) return;
         const target = opener?.isConnected && !opener.disabled ? opener : panelRef.current || triggerRef.current;
         target?.focus({ preventScroll: true });
       });
@@ -158,8 +254,9 @@ export default function TransferStation({ stationSelectionRef, onInternalShare, 
       onCancel: restoreFocus,
       onOk: async () => {
         try {
+          if (!scope.isCurrent()) return;
           const saved = await clear(ids);
-          if (saved === null) return;
+          if (saved === null || !scope.isCurrent()) return;
           if (saved) Toast.info(getAll().length ? '已移除确认时的素材，保留了新加入的素材' : '已清空中转站');
           else Toast.warning('已在本页清空，浏览器未能保存，刷新后素材可能再次出现');
         } finally {
@@ -167,74 +264,72 @@ export default function TransferStation({ stationSelectionRef, onInternalShare, 
         }
       }
     });
-  }, []);
+  }, [scope]);
 
-  const refreshResumedDirectZipJobs = React.useCallback(async () => {
-    try {
-      const jobs = await listActiveDirectZipJobs();
-      setResumedDirectZipJobs(jobs || []);
-      return jobs || [];
-    } catch (err) {
-      console.warn('load active direct ZIP jobs failed', err);
-      return [];
-    }
-  }, []);
-
-  React.useEffect(() => {
-    if (typeof window === 'undefined' || window.location.protocol !== 'http:') return undefined;
-    let disposed = false;
-    let timer = null;
-    const poll = async () => {
-      const jobs = await refreshResumedDirectZipJobs();
-      if (disposed) return;
-      if (jobs.some((job) => job && ['queued', 'packing'].includes(job.status))) {
-        timer = window.setTimeout(poll, 1200);
-      }
-    };
-    poll();
+  React.useLayoutEffect(() => {
+    const requests = resumeRequests.current;
+    const abort = () => requests.forEach(controller => controller.abort());
+    window.addEventListener('pagehide', abort);
     return () => {
-      disposed = true;
-      if (timer) window.clearTimeout(timer);
+      abort();
+      requests.clear();
+      window.removeEventListener('pagehide', abort);
     };
-  }, [refreshResumedDirectZipJobs]);
+  }, [scope]);
 
   const handleResumeDirectZipDownload = React.useCallback(async (jobId) => {
+    const requests = resumeRequests.current;
+    if (!scope.isCurrent() || requests.has(jobId)) return;
+    const controller = new AbortController();
+    requests.set(jobId, controller);
+    setResumingIds(new Set(requests.keys()));
     try {
-      const job = await getDirectZipJob(jobId);
+      const job = await getDirectZipJob(jobId, { signal: controller.signal, headers: scope.headers });
+      if (controller.signal.aborted || !scope.isCurrent()) return;
       if (!job || !job.downloadUrl) throw new Error('DIRECT_ZIP_DOWNLOAD_URL_MISSING');
       triggerDirectDownload(job.downloadUrl);
-      setResumedDirectZipJobs((jobs) => (jobs || []).filter((entry) => entry && entry.id !== jobId));
+      dismissResumedZip(jobId);
       Toast.success('压缩包已交给浏览器下载');
     } catch (err) {
-      console.error('resume direct ZIP download failed', err);
-      Toast.error('压缩包暂不可下载，请稍后重试');
+      if (!controller.signal.aborted && scope.isCurrent()) {
+        console.error('resume direct ZIP download failed', err);
+        Toast.error('压缩包暂不可下载，请稍后重试');
+      }
+    } finally {
+      if (requests.get(jobId) === controller) {
+        requests.delete(jobId);
+        setResumingIds(new Set(requests.keys()));
+      }
     }
-  }, []);
+  }, [dismissResumedZip, scope]);
 
   const handleResumeDirectZipCancel = React.useCallback(async (jobId) => {
+    if (!scope.isCurrent()) return;
     try {
-      const result = await cancelDirectZipJob(jobId);
+      const result = await cancelDirectZipJob(jobId, { headers: scope.headers });
+      if (!scope.isCurrent()) return;
       if (!result || !result.cancelled) throw new Error('DIRECT_ZIP_CANCEL_FAILED');
-      setResumedDirectZipJobs((jobs) => (jobs || []).filter((entry) => entry && entry.id !== jobId));
+      dismissResumedZip(jobId);
       Toast.info('已中断压缩任务并清理临时文件');
     } catch (err) {
+      if (!scope.isCurrent()) return;
       console.error('cancel resumed direct ZIP failed', err);
       Toast.error('中断任务失败，请稍后重试');
     }
-  }, []);
+  }, [dismissResumedZip, scope]);
 
   const handlePackDownload = React.useCallback(() => {
-    if (busyKeyRef.current) return;
+    if (!scope.isCurrent() || busyKeyRef.current) return;
     const selection = readStationMedia();
     if (!selection) return;
-    const batchVideoDownload = getBatchVideoDownload();
+    const batchVideoDownload = getBatchVideoDownload(workspaceId);
     if (batchVideoDownload.isRunning()) return Toast.info('已有下载任务，请先查看下载进度');
     const videosOnly = selection.items.every((item) => getMediaKind(item) === 'video');
     void batchVideoDownload.start(selection.ids, { mediaKind: videosOnly ? 'video' : 'mixed', forceZip: !videosOnly });
-  }, []);
+  }, [scope, workspaceId]);
 
   const createShareWithExpiry = React.useCallback(async (expiresInSeconds) => {
-    if (busyKeyRef.current) return;
+    if (!scope.isCurrent() || busyKeyRef.current) return;
     const selection = readStationMedia();
     if (!selection) return;
 
@@ -250,18 +345,20 @@ export default function TransferStation({ stationSelectionRef, onInternalShare, 
         photoIds: selection.ids,
         expiresInSeconds: typeof expiresInSeconds === 'number' ? expiresInSeconds : null
       };
-      const share = await createPublicShare(body);
-      await copyShareLink(share, '分享链接已复制到剪贴板');
+      const share = await createPublicShare(body, { headers: scope.headers });
+      if (!scope.isCurrent()) return;
+      await copyShareLink(share, '分享链接已复制到剪贴板', () => scope.isCurrent());
     } catch (e) {
+      if (!scope.isCurrent()) return;
       console.error('create share failed', e);
       Toast.error(`创建分享失败: ${e?.message || '请求错误'}`);
     } finally {
-      setBusy('');
+      if (scope.isCurrent()) setBusy('');
     }
-  }, [copyShareLink]);
+  }, [copyShareLink, scope]);
 
   const startInternalShare = () => {
-    if (typeof onInternalShare !== 'function') return;
+    if (!scope.isCurrent() || typeof onInternalShare !== 'function') return;
     const selection = readStationMedia();
     if (!selection) return;
     hideMenu();
@@ -269,13 +366,14 @@ export default function TransferStation({ stationSelectionRef, onInternalShare, 
   };
 
   const startAlbumCopy = (photoIds, filtering) => {
+    if (!scope.isCurrent()) return;
     const selection = { ...eligible, photoIds, ignoredCount: filtering ? 0 : eligible.ignoredCount };
     if (!selection.photoIds.length) return Toast.warning('中转站内没有已入库的照片');
     onCopyAlbumPhotos(selection);
   };
 
   const handleCopyRichHtml = React.useCallback(async () => {
-    if (busyKeyRef.current) return;
+    if (!scope.isCurrent() || busyKeyRef.current) return;
     const list = getAll();
     if (!list.length) return Toast.warning('中转站为空');
     const rich = [], links = [];
@@ -294,25 +392,27 @@ export default function TransferStation({ stationSelectionRef, onInternalShare, 
     if (!links.length) return Toast.warning('中转站内没有可用链接');
     setBusy('copy');
     const plainText = links.join('\n');
+    const isCurrent = () => scope.isCurrent();
     try {
-      await copyContent({ html: rich.join('\n'), plainText });
-      Toast.success(`已复制 ${links.length} 项素材`);
+      await copyContent({ html: rich.join('\n'), plainText, isCurrent });
+      if (isCurrent()) Toast.success(`已复制 ${links.length} 项素材`);
     } catch {
+      if (!isCurrent()) return;
       try {
-        await copyText(plainText);
-        Toast.success('已复制素材链接');
-      } catch { Toast.error('复制失败，请检查浏览器的剪贴板权限后重试'); }
-    } finally { setBusy(''); }
-  }, []);
+        await copyText(plainText, isCurrent);
+        if (isCurrent()) Toast.success('已复制素材链接');
+      } catch { if (isCurrent()) Toast.error('复制失败，请检查浏览器的剪贴板权限后重试'); }
+    } finally { if (isCurrent()) setBusy(''); }
+  }, [scope]);
 
   const handleRemove = React.useCallback(async (photo) => {
     const key = photo.id || photo.url;
-    if (!key) return;
+    if (!key || !scope.isCurrent()) return;
     const saved = await removeById(key);
-    if (saved === null) return;
+    if (saved === null || !scope.isCurrent()) return;
     if (saved) Toast.success('已移出中转站');
     else Toast.warning('已在本页移出，浏览器未能保存，刷新后素材可能再次出现');
-  }, []);
+  }, [scope]);
 
   const internalDragRef = React.useRef(false);
   const handleDragOver = React.useCallback((e) => {
@@ -338,8 +438,7 @@ export default function TransferStation({ stationSelectionRef, onInternalShare, 
   // 条目拖出（如拖到"合影救场"候选区）：payload 与相册拖入一致；
   // 拖出过程中自己也是 drop 目标，标记内部拖动避免"拖回自己"触发重复入站提示
   const handleStationDragStart = (e) => {
-    e.dataTransfer.effectAllowed = 'copy';
-    e.dataTransfer.setData(STATION_PHOTO_DRAG_TYPE, 'all');
+    writeStationPhotoDrag(e.dataTransfer, 'all');
     hideMenu();
   };
   const handleItemDragStart = React.useCallback((e, p) => {
@@ -347,7 +446,7 @@ export default function TransferStation({ stationSelectionRef, onInternalShare, 
     try {
       writeDraggedPhotos(e.dataTransfer, [p]);
       if (supportsDraftDrag && getMediaKind(p) === 'image' && normalizeNewsPhoto(p)) {
-        e.dataTransfer.setData(STATION_PHOTO_DRAG_TYPE, String(p.id));
+        writeStationPhotoDrag(e.dataTransfer, p.id);
       }
     } catch (err) {}
   }, [supportsDraftDrag]);
@@ -420,7 +519,6 @@ export default function TransferStation({ stationSelectionRef, onInternalShare, 
 
   const stationMediaSummary = formatMediaSummary(countMediaItems(items));
 
-  const resumedTaskJobs = resumedDirectZipJobs;
   const resumedTaskTray = resumedTaskJobs.length ?
   <div
     className="transfer-task-tray"
@@ -458,7 +556,9 @@ export default function TransferStation({ stationSelectionRef, onInternalShare, 
                 {label}{job.fileCount ? ` · ${job.fileCount} 项` : ''}
               </div>
               {ready ?
-            <button type="button" onClick={() => handleResumeDirectZipDownload(job.id)} style={{ border: 0, borderRadius: 7, padding: '4px 7px', background: '#111827', color: '#fff', fontSize: 11, fontWeight: 700, cursor: 'pointer' }}>下载</button> :
+            <button type="button" disabled={resumingIds.has(job.id)} onClick={() => handleResumeDirectZipDownload(job.id)}
+              style={{ border: 0, borderRadius: 7, padding: '4px 7px', background: '#111827', color: '#fff', fontSize: 11, fontWeight: 700, cursor: 'pointer' }}>
+              {resumingIds.has(job.id) ? '准备中…' : '下载'}</button> :
 
             <button className="transfer-action--danger" type="button" onClick={() => handleResumeDirectZipCancel(job.id)} style={{ border: '1px solid var(--app-line, rgba(185,28,28,0.2))', borderRadius: 7, padding: '3px 6px', background: 'var(--app-danger-fill, #fff5f5)', color: 'var(--app-danger, #b91c1c)', fontSize: 11, fontWeight: 700, cursor: 'pointer' }}>中断</button>
             }
@@ -514,7 +614,7 @@ export default function TransferStation({ stationSelectionRef, onInternalShare, 
   };
 
   const dropProps = { onDragOver: handleDragOver, onDragLeave: handleDragLeave, onDrop: handleDrop };
-  const launcher = <div className={`station-launcher ${isMobile ? 'is-mobile' : 'is-desktop'}${dragOver ? ' is-drag-over' : ''}${isDraggingPhoto ? ' is-dragging' : ''}`}
+  const launcher = <div className={`station-launcher ${isMobile ? 'is-mobile' : 'is-desktop'}${inStudioNav ? ' is-studio-nav' : ''}${dragOver ? ' is-drag-over' : ''}${isDraggingPhoto ? ' is-dragging' : ''}`}
     data-transfer-station-root="1" data-dock-side={side} data-dock-auto={dock.automatic} style={dockStyle} {...dropProps}>
     {canDragDraftPhotos && <span className="station-dock-grip" title="拖动中转站位置" aria-hidden="true" {...launcherProps}>
       <GripVertical size={16} />
@@ -576,8 +676,8 @@ export default function TransferStation({ stationSelectionRef, onInternalShare, 
 
   if (isMobile) return ReactDOM.createPortal(<>
     {resumedTaskTray}{shareLinkDialog}
-    <div className="station-shade" data-open={open} aria-hidden="true" />
-    {launcher}
+    {!inStudioNav && <div className="station-shade" data-open={open} aria-hidden="true" />}
+    {inStudioNav ? studioAnchor && ReactDOM.createPortal(launcher, studioAnchor) : launcher}
   </>, document.body);
 
   return ReactDOM.createPortal(<>

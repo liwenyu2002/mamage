@@ -1,10 +1,8 @@
 import { readErrorBody } from './services/httpError.mjs';
-import { mapConcurrent } from '../../server/lib/editor_shared/mapConcurrent.mjs';
 import React from 'react';
 import { Modal, Toast } from './ui';
-import { request } from './services/request';
 import { discardRecoverableWechatDraft, getBatch, listRecoverableWechatDrafts } from './services/newsMatrixService';
-import { normalizeNewsPhoto, NEWS_PHOTO_LIMIT } from './utils/newsPhotoSelection';
+import { loadRecoveryPhotos } from './services/wechatRecoveryPhotosService';
 import { hasNewsDraft } from './utils/newsWriterState';
 import { readDraftSnapshot, removeDraftSnapshot } from './utils/wechatDraftState';
 
@@ -22,29 +20,30 @@ function isWechatContentDraft({ draft }) {
 
 const sameBatch = (a, b) => Boolean(a && b) && String(a) === String(b);
 
-async function loadRecoveryPhotos(ids = [], signal, headers) {
-  const results = await mapConcurrent(ids.slice(0, NEWS_PHOTO_LIMIT), 5, async photoId => {
-    try {
-      const row = await request('/api/photos/' + encodeURIComponent(photoId), { signal, headers });
-      const photo = normalizeNewsPhoto(row);
-      if (!photo) return null;
-      const { id, url, thumbUrl, description, tags, projectId, projectTitle, photographerId, photographerName } = photo;
-      return { id, url, thumbUrl, description, tags, projectId, projectTitle, photographerId, photographerName };
-    } catch (error) {
-      if (signal.aborted) throw error;
-      return null;
-    }
-  }, signal);
-  return results.filter(Boolean);
+function recoveryJobs(jobs) {
+  return Object.fromEntries(jobs.map(({ channelKey, jobId, status, error, errorCode, retryable, retryCount, sourceKind, startedAt, finishedAt }) =>
+    [channelKey, { jobId, status, error: error || null, errorCode, retryable, retryCount, sourceKind, startedAt, finishedAt }]));
+}
+
+function withoutPendingJobs(draft, jobIds) {
+  const removed = new Set();
+  const pendingResults = Object.fromEntries(Object.entries(draft.pendingResults || {}).filter(([, offer]) => {
+    const id = String(offer?.jobId);
+    if (!jobIds.has(id)) return true;
+    removed.add(id);
+    return false;
+  }));
+  return { ...draft, pendingResults, processedJobIds: (draft.processedJobIds || []).filter(id => !removed.has(String(id))) };
 }
 
 export default function useWechatDraftRecovery(draftKey, onOpen, onRemove, headers) {
-  const [items, setItems] = React.useState([]);
+  const scope = React.useMemo(() => ({ draftKey, headers }), [draftKey, headers]);
+  const [list, setList] = React.useState(null);
+  const items = list?.scope === scope ? list.items : [];
   const [attempt, reload] = React.useReducer(value => value + 1, 0);
-  const [loading, setLoading] = React.useState(Boolean(draftKey));
-  const [failed, setFailed] = React.useState(false);
   const [busy, setBusy] = React.useState(null);
   const operationRef = React.useRef(null);
+  const lifecycleRef = React.useRef(null);
   const listRef = React.useRef(null);
   const previousKey = draftKey && draftKey + ':before-recovery';
   const { snapshots: local, refresh: refreshLocal } = useWechatDraftSnapshots(draftKey, previousKey);
@@ -53,96 +52,159 @@ export default function useWechatDraftRecovery(draftKey, onOpen, onRemove, heade
     if (!draftKey) return undefined;
     const controller = new AbortController();
     listRef.current = controller;
-    setLoading(true);
-    setFailed(false);
+    setList(previous => ({ scope, items: previous?.scope === scope ? previous.items : [], loading: true, failed: false }));
     listRecoverableWechatDrafts(controller.signal, headers).then(data => {
-      if (!controller.signal.aborted) setItems(Array.isArray(data.items) ? data.items : []);
-    }).catch(() => { if (!controller.signal.aborted) setFailed(true); })
-      .finally(() => { if (!controller.signal.aborted) setLoading(false); });
+      if (!controller.signal.aborted) setList({ scope, items: Array.isArray(data.items) ? data.items : [], loading: false, failed: false });
+    }).catch(() => {
+      if (!controller.signal.aborted) setList(previous => ({ ...previous, scope, loading: false, failed: true }));
+    });
     return () => controller.abort();
-  }, [draftKey, attempt, headers]);
-  React.useEffect(() => () => operationRef.current?.controller?.abort(), [draftKey]);
+  }, [scope, draftKey, attempt, headers]);
+  React.useLayoutEffect(() => {
+    lifecycleRef.current = scope;
+    return () => {
+      lifecycleRef.current = null;
+      listRef.current?.abort();
+      operationRef.current?.controller?.abort();
+      operationRef.current = null;
+    };
+  }, [scope]);
 
   const open = async item => {
-    if (operationRef.current) return;
-    if (item.local) {
-      if (readDraftSnapshot(item.local.key).raw !== item.local.raw) {
-        refreshLocal();
-        Toast.info('草稿已更新，请重新打开');
-        return;
-      }
+    if (lifecycleRef.current !== scope || operationRef.current) return;
+    const localStillCurrent = () => {
+      if (!item.local || readDraftSnapshot(item.local.key).raw === item.local.raw) return true;
+      refreshLocal();
+      Toast.info('草稿已更新，请重新打开');
+      return false;
+    };
+    if (!localStillCurrent()) return;
+    if (item.local && !item.batchId) {
       if (item.local.key === previousKey) onOpen(item.local.draft);
       else onOpen(null, item.local.id || '');
       return;
     }
     const controller = new AbortController();
-    const operation = { key: item.key, action: 'open', controller };
+    const operation = { key: item.key, action: 'open', controller, scope };
     operationRef.current = operation;
     setBusy(operation);
+    const isCurrent = () => !controller.signal.aborted && operationRef.current === operation && lifecycleRef.current === scope;
+    const openLocal = draft => item.local.key === previousKey ? onOpen(draft) : onOpen(draft, item.local.id || '');
+    let verified = false;
     try {
       const batch = await getBatch(item.batchId, { recover: true, signal: controller.signal, headers });
+      if (!isCurrent()) return;
       const recovery = batch.recovery;
-      if (!recovery || !batch.jobs?.some(job => job.channelKey === WECHAT)) throw Error('未找到可恢复的稿件');
-      const photos = await loadRecoveryPhotos(recovery.selectedPhotoIds, controller.signal, headers);
-      if (controller.signal.aborted) return;
-      onOpen({
-        formValues: recovery.form, selectedPhotos: photos, interviewText: recovery.interviewText,
+      if (!sameBatch(batch.batchId, item.batchId) || !recovery || !batch.jobs?.some(job => job.channelKey === WECHAT)) {
+        throw Error('未找到可恢复的稿件');
+      }
+      verified = true;
+      const blocked = recovery.sourceStatus === 'unavailable';
+      const channelJobs = recoveryJobs(batch.jobs);
+      const sourceState = { sourceStatus: recovery.sourceStatus, sourceMessage: recovery.sourceMessage,
+        sourceKind: recovery.sourceKind, revalidateNewsSources: false };
+      if (item.local) {
+        if (!localStillCurrent()) return;
+        const affected = new Set(batch.jobs.filter(job => blocked || job.errorCode === 'ACTIVITY_SOURCE_UNAVAILABLE').map(job => String(job.jobId)));
+        const draft = withoutPendingJobs(item.local.draft, affected);
+        const formValues = { ...draft.formValues };
+        if (blocked && recovery.form?.sourceMaterial === '' && recovery.form.activitySources?.length === 0) {
+          formValues.sourceMaterial = '';
+          formValues.activitySources = [];
+        }
+        const opened = openLocal({ ...draft, ...sourceState, formValues, channelJobs, batchStatus: batch.status || draft.batchStatus,
+          selectedPhotos: blocked ? [] : draft.selectedPhotos });
+        if (opened !== false && blocked) Toast.warning(recovery.sourceMessage || '部分写作材料已不可用，本机手改稿已保留');
+        return;
+      }
+      const photos = blocked ? [] : await loadRecoveryPhotos(recovery.selectedPhotoIds, controller.signal, headers);
+      if (!isCurrent()) return;
+      const opened = onOpen({
+        ...sourceState,
+        formValues: recovery.form, channelSettings: recovery.channelSettings,
+        selectedPhotos: photos, interviewText: recovery.interviewText,
         advancedPrompt: recovery.writingRequirements, participantChips: recovery.participantChips,
         selectedChannels: batch.jobs.map(job => job.channelKey), activeChannelKey: WECHAT,
-        batchId: batch.batchId, batchStatus: 'pending', generationStartedAt: new Date(batch.createdAt).getTime() || Date.now(),
-        channelJobs: Object.fromEntries(batch.jobs.map(job => [job.channelKey, { jobId: job.jobId, status: job.status }])),
+        batchId: batch.batchId, batchStatus: batch.status || 'pending', generationStartedAt: new Date(batch.createdAt).getTime() || Date.now(),
+        channelJobs,
         savedAt: Date.now(),
       });
-      if (photos.length < (recovery.selectedPhotoIds?.length || 0)) Toast.info('部分照片暂不可读，稿件文字仍可恢复');
+      if (opened === false) return;
+      if (blocked) Toast.warning(recovery.sourceMessage || '部分写作材料已不可用，请重新选材');
+      else if (photos.length < (recovery.selectedPhotoIds?.length || 0)) Toast.info('部分照片暂不可读，稿件文字仍可恢复');
     } catch (_) {
-      if (!controller.signal.aborted) Toast.error('暂时无法恢复稿件，请重试');
+      if (!isCurrent()) return;
+      if (item.local && !verified) {
+        if (!localStillCurrent()) return;
+        const draft = item.local.draft;
+        const affected = new Set(Object.values(draft.pendingResults || {}).map(offer => String(offer?.jobId)));
+        const message = '暂时无法核验原批次来源，已打开本机手改稿';
+        const opened = openLocal({ ...withoutPendingJobs(draft, affected), sourceStatus: 'unverified', sourceMessage: message,
+          revalidateNewsSources: true });
+        if (opened !== false) Toast.warning(message);
+      } else Toast.error('暂时无法恢复稿件，请重试');
     } finally {
-      operationRef.current = null;
-      setBusy(null);
+      if (operationRef.current === operation) {
+        operationRef.current = null;
+        setBusy(null);
+      }
     }
   };
 
-  const discard = item => Modal.confirm({
-    title: '删除草稿',
-    content: `确定删除「${item.name}」？已保存的推文不受影响。`,
-    okText: '删除',
-    cancelText: '取消',
-    onOk: async () => {
-      if (operationRef.current) return;
-      const snapshots = readWechatDraftSnapshots(draftKey, previousKey).filter(isWechatContentDraft);
-      if (item.local && !snapshots.some(snapshot => snapshot.key === item.local.key && snapshot.raw === item.local.raw)) {
-        refreshLocal();
-        Toast.info('草稿已更新，未删除');
-        return;
-      }
-      const targets = snapshots.filter(snapshot => snapshot.key === item.local?.key);
-      const operation = { key: item.key, action: 'delete' };
-      operationRef.current = operation;
-      setBusy(operation);
-      try {
-        if (item.batchId && !snapshots.some(snapshot => snapshot.key !== item.local?.key && sameBatch(snapshot.draft.batchId, item.batchId))) {
-          try { await discardRecoverableWechatDraft(item.batchId, headers); }
-          catch (error) {
-            // A local copy may outlive its batch; it can still be discarded.
-            if (!item.local || error.status !== 404 || readErrorBody(error)?.code !== 4041) throw error;
+  const discard = item => {
+    const lifecycle = lifecycleRef.current;
+    if (lifecycle !== scope) return;
+    let localRemoval;
+    try { if (item.local?.id) localRemoval = onRemove?.(item.local); }
+    catch { Toast.error('暂时无法核对本机草稿和备份'); return; }
+    const matchesLocal = () => !item.local || (localRemoval
+      ? localRemoval.matches() : localStorage.getItem(item.local.key) === item.local.raw);
+    const reportChange = () => {
+      refreshLocal();
+      Toast.info('此稿件或本机备份已在另一个页面更新，未删除本机稿件');
+    };
+    Modal.confirm({
+      title: '删除草稿',
+      content: `确定删除「${item.name}」及同一稿件的本机排版和备份？已保存的推文不受影响。`,
+      okText: '删除',
+      cancelText: '取消',
+      onOk: async () => {
+        if (lifecycleRef.current !== lifecycle || operationRef.current) return;
+        const snapshots = readWechatDraftSnapshots(draftKey, previousKey).filter(isWechatContentDraft);
+        const operation = { key: item.key, action: 'delete', scope };
+        operationRef.current = operation;
+        setBusy(operation);
+        try {
+          if (!matchesLocal()) { reportChange(); return; }
+          if (item.batchId && !snapshots.some(snapshot => snapshot.key !== item.local?.key && sameBatch(snapshot.draft.batchId, item.batchId))) {
+            try { await discardRecoverableWechatDraft(item.batchId, headers); }
+            catch (error) {
+              // A local copy may outlive its batch; it can still be discarded.
+              if (!item.local || error.status !== 404 || readErrorBody(error)?.code !== 4041) throw error;
+            }
+            if (operationRef.current !== operation) return;
+            listRef.current?.abort();
+            setList(previous => previous?.scope === scope
+              ? { ...previous, items: previous.items.filter(row => !sameBatch(row.batchId, item.batchId)) } : previous);
+            reload();
           }
-          listRef.current?.abort();
-          setItems(previous => previous.filter(row => !sameBatch(row.batchId, item.batchId)));
-          reload();
+          if (item.local && !(localRemoval ? localRemoval.remove() : removeDraftSnapshot(item.local))) {
+            reportChange();
+            return;
+          }
+          Toast.success('草稿已删除');
+        } catch (_) {
+          if (operationRef.current === operation) Toast.error('删除草稿失败，请稍后重试');
+        } finally {
+          if (operationRef.current === operation) {
+            operationRef.current = null;
+            setBusy(null);
+            refreshLocal();
+          }
         }
-        for (const snapshot of targets) {
-          if (removeDraftSnapshot(snapshot) && snapshot.id) onRemove?.(snapshot.id);
-        }
-        Toast.success('草稿已删除');
-      } catch (_) {
-        Toast.error('删除草稿失败，请稍后重试');
-      } finally {
-        operationRef.current = null;
-        setBusy(null);
-        refreshLocal();
-      }
-    },
-  });
+      },
+    });
+  };
 
   const drafts = [];
   if (draftKey) {
@@ -162,5 +224,7 @@ export default function useWechatDraftRecovery(draftKey, onOpen, onRemove, heade
         name: String(item.title || '').trim() || '无标题推文', updatedAt: item.createdAt, status: statusLabels[item.status] || '草稿' });
     }
   }
-  return { drafts, loading: !!draftKey && loading, failed: !!draftKey && failed, reload, busy, open, discard };
+  const currentList = list?.scope === scope ? list : null;
+  return { drafts, loading: !!draftKey && (!currentList || currentList.loading), failed: !!currentList?.failed,
+    reload, busy: busy?.scope === scope ? busy : null, open, discard };
 }

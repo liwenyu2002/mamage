@@ -3,26 +3,23 @@ import React from 'react';
 import { Button } from './ui';
 import { IconClose, IconDownload } from './ui/icons';
 import { getBatchVideoDownload } from './services/batchVideoDownload';
+import { getStationScopeKey, subscribe } from './services/transferStore';
+import { getToken, subscribeSessionChange } from './services/sessionToken';
 import { formatBytes } from './utils/formatBytes';
 import './batchVideoDownload.css';
 
 const labels = { picking: '选择保存文件夹', preparing: '正在连接下载', running: '正在保存视频', done: '视频已保存',
   partial: '部分视频未保存', cancelled: '下载已取消', cancelling: '正在取消', failed: '下载未开始', 'handed-off': '已交给浏览器下载' };
 
-export default function BatchVideoDownload() {
-  const batchVideoDownload = getBatchVideoDownload();
+export default function BatchVideoDownload({ workspaceId }) {
+  React.useSyncExternalStore(subscribe, getStationScopeKey, () => null);
+  React.useSyncExternalStore(subscribeSessionChange, getToken, () => null);
+  const batchVideoDownload = getBatchVideoDownload(workspaceId);
   const job = React.useSyncExternalStore(batchVideoDownload.subscribe, batchVideoDownload.getSnapshot, () => null);
   const [collapsed, setCollapsed] = React.useState(false);
-  React.useEffect(() => { setCollapsed(false); }, [job?.startedAt]);
-  React.useEffect(() => {
-    if (!job || job.mode !== 'folder' || !batchVideoDownload.isRunning()) return undefined;
-    const warn = event => { event.preventDefault(); event.returnValue = ''; };
-    window.addEventListener('beforeunload', warn);
-    return () => window.removeEventListener('beforeunload', warn);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [job?.status, job?.mode]);
+  React.useEffect(() => { setCollapsed(false); }, [batchVideoDownload, job?.startedAt]);
+  const active = ['picking', 'preparing', 'running', 'cancelling'].includes(job?.status);
   if (!job) return null;
-  const active = ['picking', 'preparing', 'running', 'cancelling'].includes(job.status);
   const saved = job.items.filter(item => item.status === 'saved').length;
   const loaded = job.items.reduce((sum, item) => sum + item.loaded, 0);
   const failed = job.items.filter(item => ['failed', 'cancelled'].includes(item.status)).length;

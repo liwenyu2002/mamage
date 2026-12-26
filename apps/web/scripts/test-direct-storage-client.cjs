@@ -102,20 +102,30 @@ test('opening or saving a photo edit clears signed links through the page actual
   for(const spec of item.specifiers)bindings[spec.local.name]=f.api[spec.imported.name];
  }
  const photos=[{id:11,url:'/old.jpg',thumbUrl:'/old-thumb.jpg'},{id:12,url:'/other.jpg'}];
- const state={metas:photos,direct:{'11:original':'stale','12:original':'keep'},images:['/old-thumb.jpg','/other-thumb.jpg'],adjustments:{}};
- const sandbox={...bindings,photoMetas:photos,normalizePhotoAdjustments:value=>value,getPhotoRecordId:photo=>photo.id,
+ const state={metas:photos,direct:{'11:original':'stale','12:original':'keep'},adjustments:{},remembered:[]};
+ let denied=true;
+ const sandbox={...bindings,isGalleryDenied:()=>denied,normalizePhotoAdjustments:value=>value,
+  rememberPhotoMetadata:rows=>state.remembered.push(...rows),
+  reconcileGalleryRows:(ids,update)=>{state.metas=state.metas.map(photo=>ids.includes(photo.id)?update(photo):photo);},
   setPhotoAdjustmentsMap:update=>{state.adjustments=update(state.adjustments);},
-  setPhotoMetas:update=>{state.metas=update(state.metas);},setDirectMediaUrlMap:update=>{state.direct=update(state.direct);},
-  setImages:update=>{state.images=update(state.images);},encodeURIComponent};
+  setDirectMediaUrlMap:update=>{state.direct=update(state.direct);},encodeURIComponent};
  const extracted=transformFromAstSync(types.file(types.program([
   types.variableDeclaration('const',[types.variableDeclarator(types.identifier('patchPhotoAdjustmentState'),callback)]),
  ])),null,{configFile:false,babelrc:false}).code;
  vm.runInNewContext(extracted+'\nglobalThis.patchPhotoAdjustmentState=patchPhotoAdjustmentState;',sandbox);
+ sandbox.patchPhotoAdjustmentState(11,{version:2,exposure:1},{url:'/late.jpg',editRevision:'revoked'});
+ assert.equal(state.metas,photos,'late response must not reinsert media after access was withdrawn');
+ assert.equal(state.remembered.length,0);
+ assert.deepEqual(state.adjustments,{});
+ assert.equal(await f.api.getDirectMediaUrl(11),'http://storage/1');
+ denied=false;
  sandbox.patchPhotoAdjustmentState(11,{version:3,exposure:0.7},{url:'/edited.jpg',thumbUrl:'/edited-thumb.jpg',editRevision:'new-revision'});
  assert.equal(await f.api.getDirectMediaUrl(11),'http://storage/2','the signed URL is regenerated after an edit');
  assert.equal(state.direct['11:original'],undefined);
  assert.equal(state.direct['12:original'],'keep');
- assert.equal(state.images[0],'/edited-thumb.jpg?edit=new-revision');
+ assert.equal(state.metas[0].thumbSrc,'/edited-thumb.jpg?edit=new-revision');
+ assert.equal(state.remembered[0].url,'/edited.jpg?edit=new-revision');
+ assert.equal(state.metas[1],photos[1]);
  assert.equal(state.metas[0].adjustments.exposure,0.7);
 });
 

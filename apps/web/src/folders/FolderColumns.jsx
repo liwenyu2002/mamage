@@ -7,7 +7,7 @@ import CardSharingStatus from '../CardSharingStatus';
 import { IconChevronLeft, IconChevronRight, IconPlus, IconStar,
   IconSimilarStack, IconListView, IconSliders, IconShare, IconTrash } from '../ui/icons';
 import SharedAlbums from '../SharedAlbums';
-import { SharedFolders } from '../SharedFolderView';
+import SharedFolders from './SharedFolders';
 import { goBack } from '../utils/navigation';
 import { receivedFolderSharing, sharingStatusText } from '../utils/sharingStatus';
 import { useNavigationState } from '../useNavigation';

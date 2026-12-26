@@ -47,32 +47,58 @@ const PAGE_SIZE = 3;
 
 function ActivityList({ personId, onLeave }) {
   const [result, setResult] = React.useState(null);
-  const [attempt, setAttempt] = React.useState(0);
-  const [limit, setLimit] = React.useState(PAGE_SIZE);
+  const pending = React.useRef(null);
+  const limit = React.useRef(PAGE_SIZE);
 
-  React.useEffect(() => {
+  const load = React.useCallback((nextLimit = limit.current) => {
+    if (pending.current) return;
     const controller = new AbortController();
     const { signal } = controller;
+    pending.current = controller;
+    limit.current = nextLimit;
+    setResult(null);
     activityRequest(`/events?personId=${personId}`, { signal }).then(data => {
-      if (!signal.aborted) setResult(Array.isArray(data?.events) ? data : { error: true });
+      if (!signal.aborted) setResult(Array.isArray(data?.events) ? { ...data, limit: nextLimit } : { error: true });
     }, error => {
       if (!signal.aborted) setResult({ error: true, denied: error.status === 403 });
+    }).finally(() => {
+      if (pending.current === controller) pending.current = null;
     });
-    return () => controller.abort();
-  }, [personId, attempt]);
+  }, [personId]);
+
+  React.useEffect(() => {
+    const cancel = () => {
+      pending.current?.abort();
+      pending.current = null;
+    };
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') load();
+      else {
+        cancel();
+        setResult(null);
+      }
+    };
+    limit.current = PAGE_SIZE;
+    onVisibility();
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      document.removeEventListener('visibilitychange', onVisibility);
+      cancel();
+    };
+  }, [load]);
 
   if (!result) return <p role="status">正在读取相关活动…</p>;
   if (result.denied) return <p role="alert">暂无权限查看相关活动</p>;
   if (result.error) return <p role="alert">相关活动读取失败
-    <Button size="small" theme="borderless" onClick={() => { setResult(null); setAttempt(attempt + 1); }}>重试</Button>
+    <Button size="small" theme="borderless" onClick={() => load()}>重试</Button>
   </p>;
 
   return <>
     {result.events.length ? <p>仅按档案关联照片列出活动，不能据此认定本人参与、发言或报道使用了这些照片。</p>
       : <p role="status">暂无相关活动和报道</p>}
-    {result.events.slice(0, limit).map(event => <Activity key={event.id} event={event} onLeave={onLeave} />)}
-    {limit < result.events.length && <Button theme="borderless" size="small"
-      onClick={() => setLimit(limit + PAGE_SIZE)}>显示更多活动</Button>}
+    {result.events.slice(0, result.limit).map(event => <Activity key={event.id} event={event} onLeave={onLeave} />)}
+    {result.limit < result.events.length && <Button theme="borderless" size="small"
+      onClick={() => load(result.limit + PAGE_SIZE)}>显示更多活动</Button>}
     {result.truncated && <p role="status">仅显示部分相关活动</p>}
   </>;
 }

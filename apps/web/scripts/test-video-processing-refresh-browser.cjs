@@ -1,22 +1,17 @@
-const fs = require('node:fs'), path = require('node:path'), http = require('node:http');
+const path = require('node:path');
 const assert = require('node:assert/strict'), { createRequire } = require('node:module');
 const runtime = createRequire(path.resolve(__dirname, '../../server/package.json'));
 const { chromium } = runtime('playwright'), sharp = runtime('sharp');
 const { attachVideoProcessingState } = runtime('./lib/video_processing_state');
-const dist = process.env.MAMAGE_REFRESH_QA_DIST || path.resolve(__dirname, '../dist');
+const { fixtureDist, openOfflineWeb } = require('./fixtures/offline-web.cjs');
+const dist = fixtureDist('MAMAGE_REFRESH_QA_DIST');
 (async () => {
   const poster = await sharp({ create: { width: 640, height: 480, channels: 3, background: '#71998e' } }).jpeg().toBuffer();
-  const server = http.createServer((req, res) => {
-    const file = path.join(dist, new URL(req.url, 'http://fixture').pathname);
-    const target = file.startsWith(dist + '/') && fs.existsSync(file) && fs.statSync(file).isFile() ? file : path.join(dist, 'index.html');
-    res.setHeader('Content-Type', target.endsWith('.js') ? 'application/javascript' : target.endsWith('.css') ? 'text/css' : 'text/html');
-    fs.createReadStream(target).pipe(res);
-  });
-  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
-  const base = `http://127.0.0.1:${server.address().port}`, browser = await chromium.launch(), results = [];
+  const { base, browser, close } = await openOfflineWeb(chromium, dist);
+  const results = [];
   try {
     for (const width of [1440, 390]) {
-      const context = await browser.newContext({ viewport: { width, height: 900 } });
+      const context = await browser.newContext({ serviceWorkers: 'block', viewport: { width, height: 900 } });
       try {
         let status = 'running';
         const rawRequests = [], errors = [];
@@ -72,5 +67,5 @@ const dist = process.env.MAMAGE_REFRESH_QA_DIST || path.resolve(__dirname, '../d
       } finally { await context.close(); }
     }
     console.log(JSON.stringify({ passed: true, results, storageWrites: 0 }));
-  } finally { await browser.close(); server.closeAllConnections(); await new Promise(resolve => server.close(resolve)); }
+  } finally { await close(); }
 })().catch(error => { console.error(error); process.exitCode = 1; });

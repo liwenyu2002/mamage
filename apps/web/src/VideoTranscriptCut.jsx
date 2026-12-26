@@ -53,7 +53,7 @@ export default function VideoTranscriptCut({ source, onClose, onInsert }) {
     };
   }, [selected, mediaFailed]);
   const clear = () => { player.current?.pause(); excerpt.current = null; setSelected(null); setPlaybackNote(''); };
-  return <Modal visible title={source.name} width={690} onCancel={onClose} okText="加入时间线末尾"
+  return <Modal visible title={source.name} width={690} onCancel={onClose} okText="加入时间线和原话字幕"
     okButtonProps={{ disabled: !selected }} onOk={() => { if (selected) onInsert(selected); }}>
     <div className="ve-transcript-cut">
       {source.url && !source.offline && !mediaFailed

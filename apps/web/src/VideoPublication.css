@@ -1,0 +1,19 @@
+.ve-publication { display: grid; gap: 12px; }
+.ve-publication label { display: grid; gap: 5px; }
+.ve-publication input,
+.ve-publication select,
+.ve-publication textarea { padding: 8px; color: inherit; background: var(--app-surface, #fff); border: 1px solid var(--app-border, #bfc6ce); border-radius: 6px; font: inherit; }
+.ve-publication textarea { resize: vertical; }
+.ve-publication small { color: var(--app-muted, #525d68); }
+.ve-publication summary { cursor: pointer; }
+.ve-publication ul { max-height: 180px; overflow: auto; margin: 8px 0; padding: 0 0 0 16px; }
+.ve-publication li { padding: 5px 0; }
+.ve-publication li p { margin: 3px 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+.ve-publication-title { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 8px; align-items: end; }
+.ve-publication-version { display: grid; justify-items: start; gap: 4px; }
+.ve-publication-version button,
+.ve-publication-title button,
+.ve-publication details button { padding: 3px 8px; color: inherit; background: transparent; border: 1px solid var(--app-border, #bfc6ce); border-radius: 5px; cursor: pointer; }
+
+.ve-manuscript-source { display: flex; flex-wrap: wrap; gap: 6px; }
+.ve-manuscript-select { width: 100%; margin-bottom: 12px; padding: 8px; border: 1px solid var(--app-line); border-radius: 9px; background: var(--app-raised); color: inherit; }

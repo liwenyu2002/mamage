@@ -1,5 +1,4 @@
 const assert = require('node:assert/strict');
-const fs = require('node:fs');
 const path = require('node:path');
 const { createRequire } = require('node:module');
 const serverRequire = createRequire(path.resolve(__dirname, '../../server/package.json'));
@@ -7,15 +6,15 @@ const { chromium } = serverRequire('playwright');
 const sharp = serverRequire('sharp');
 const { randomBytes } = require('node:crypto');
 
-const output = path.resolve(__dirname, '../../../.local/college-window-qa');
-const base = new URL(process.env.MAMAGE_LOCAL_WEB || 'http://127.0.0.1:5300');
-assert.ok(['127.0.0.1', 'localhost'].includes(base.hostname), 'Run against the local UI only');
+const { fixtureArtifacts, fixtureDist, openOfflineWeb } = require('./fixtures/offline-web.cjs');
+const dist = fixtureDist('MAMAGE_COLLEGE_WINDOW_DIST');
+const output = fixtureArtifacts('college-window');
 const sample = { photoId: 71, id: '71aabbcc-0000-0000-0000-000000000000', albumName: '校园影像 / 2026 / 迎新 / 报到 / 上午 / 校园活动',
   tags: ['室内', '全景', '教学楼', '白天'], peopleNames: ['已确认人物'], description: '校园活动现场', publishedAt: '2026-11-26T00:00:00Z',
   publicImagePath: '/api/college-window-share/71aabbcc-0000-0000-0000-000000000000', thumbUrl: '/api/test-image' };
 
-async function check(browser, width, jpeg) {
-  const context = await browser.newContext({ viewport: { width, height: 850 } });
+async function check(browser, base, width, jpeg) {
+  const context = await browser.newContext({ serviceWorkers: 'block', viewport: { width, height: 850 } });
   await context.grantPermissions(['clipboard-read', 'clipboard-write'], { origin: base.origin });
   const page = await context.newPage();
   const errors = [];
@@ -34,7 +33,7 @@ async function check(browser, width, jpeg) {
   await page.addInitScript(photos => {
     localStorage.setItem('mamage_jwt_token', 'test-operator');
     localStorage.setItem('mamage-viewer-appearance', JSON.stringify({ dark: photos.length > 0 }));
-    if (photos.length) localStorage.setItem('photo-transfer-selection:7', JSON.stringify(photos));
+    if (photos.length) localStorage.setItem('photo-transfer-selection:7:unknown:1', JSON.stringify(photos));
   }, width > 1024 ? [] : galleryPhotos);
   await page.route('**/*', route => new URL(route.request().url()).origin === base.origin ? route.continue() : route.abort());
   await page.route('**/api/**', async route => {
@@ -139,7 +138,7 @@ async function check(browser, width, jpeg) {
       const station = page.locator('[data-transfer-station-root="1"]').first();
       for (const id of [74, 75, 76]) {
         await page.locator(`[data-photo-id="${id}"] .detail-photo-img`).dragTo(station.getByTitle('中转站', { exact: true }));
-        await page.waitForFunction(photoId => JSON.parse(localStorage.getItem('photo-transfer-selection:7') || '[]')
+        await page.waitForFunction(photoId => JSON.parse(localStorage.getItem('photo-transfer-selection:7:unknown:1') || '[]')
           .some(photo => Number(photo.id) === photoId), id);
       }
       await visit('/college-window');
@@ -147,7 +146,7 @@ async function check(browser, width, jpeg) {
       const trigger = station.getByTitle('中转站', { exact: true });
       await trigger.waitFor();
       assert.equal(await trigger.getAttribute('draggable'), 'true');
-      const expand = station.getByTitle('展开中转预览');
+      const expand = page.getByRole('menu').getByTitle('展开中转预览');
       if (!await expand.isVisible()) await trigger.click();
       await expand.click();
       await station.locator('.transfer-media-item').first().dragTo(target);
@@ -163,13 +162,13 @@ async function check(browser, width, jpeg) {
     await page.getByText(/没有可添加的照片/).waitFor();
     assert.equal(stationAdds, width > 1024 ? 3 : 2);
     assert.equal(await page.getByText('不选这张').count(), 0);
-    await page.screenshot({ path: path.join(output, 'candidates-' + width + '.png'), fullPage: true });
+    if (output) await page.screenshot({ path: path.join(output, 'candidates-' + width + '.png'), fullPage: true });
     await page.getByRole('button', { name: '预览 ' + sample.albumName, exact: true }).click();
     const modal = page.getByRole('dialog', { name: '确认供图' });
     await modal.getByText(sample.albumName, { exact: true }).waitFor();
     const tags = modal.getByRole('list', { name: '照片标签' });
     assert.deepEqual(await tags.getByRole('listitem').allTextContents(), sample.tags);
-    await page.screenshot({ path: path.join(output, 'review-' + width + '.png') });
+    if (output) await page.screenshot({ path: path.join(output, 'review-' + width + '.png') });
     await modal.getByText('校园活动现场', { exact: true }).waitFor();
     assert.ok(await modal.evaluate(el => el.contains(document.activeElement)), 'The review dialog takes keyboard focus');
     const confirmFirst = modal.getByRole('button', { name: '确认并看下一张' });
@@ -205,7 +204,7 @@ async function check(browser, width, jpeg) {
     await page.getByRole('dialog', { name: '已发布照片' }).getByRole('img').waitFor();
     await page.waitForFunction(() => document.querySelector('.college-window-preview-photo')?.naturalWidth > 0);
     assert.equal(originalViews, 1);
-    await page.screenshot({ path: path.join(output, 'preview-' + width + '.png'), fullPage: false });
+    if (output) await page.screenshot({ path: path.join(output, 'preview-' + width + '.png'), fullPage: false });
     await page.getByRole('dialog', { name: '已发布照片' }).getByRole('button', { name: '关闭' }).click();
     await page.getByRole('button', { name: '撤回', exact: true }).click();
     await page.getByRole('dialog', { name: '撤回这张照片？' }).getByRole('button', { name: '撤回照片' }).click();
@@ -214,14 +213,14 @@ async function check(browser, width, jpeg) {
     assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1));
     console.log('College Window UI passed at ' + width + 'px.');
   } catch (error) {
-    await page.screenshot({ path: path.join(output, 'failure-' + width + '.png'), fullPage: true });
+    if (output) await page.screenshot({ path: path.join(output, 'failure-' + width + '.png'), fullPage: true });
     console.error(errors);
     throw error;
   } finally { await context.close(); }
 }
 
-async function checkBulk(browser, width, jpeg) {
-  const context = await browser.newContext({ viewport: { width, height: 850 } });
+async function checkBulk(browser, base, width, jpeg) {
+  const context = await browser.newContext({ serviceWorkers: 'block', viewport: { width, height: 850 } });
   const page = await context.newPage();
   const searchId = 'aabaa001-0000-0000-0000-000000000000';
   const planId = 'aabaa002-0000-0000-0000-000000000000';
@@ -280,7 +279,7 @@ async function checkBulk(browser, width, jpeg) {
     await confirm.waitFor();
     await dialog.getByText(/拿到链接的人可以查看和下载原图/).waitFor();
     assert.equal(submitted, 0, 'No publishing until the confirmed count is accepted');
-    await page.screenshot({ path: path.join(output, 'batch-' + width + '.png'), fullPage: false });
+    if (output) await page.screenshot({ path: path.join(output, 'batch-' + width + '.png'), fullPage: false });
     await confirm.click();
     await page.getByRole('progressbar', { name: '发布进度' }).waitFor();
     assert.equal(submitted, 1);
@@ -295,14 +294,14 @@ async function checkBulk(browser, width, jpeg) {
     assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1));
     console.log('College Window batch UI passed at ' + width + 'px.');
   } catch (error) {
-    await page.screenshot({ path: path.join(output, 'batch-failure-' + width + '.png'), fullPage: true });
+    if (output) await page.screenshot({ path: path.join(output, 'batch-failure-' + width + '.png'), fullPage: true });
     console.error(errors);
     throw error;
   } finally { await context.close(); }
 }
 
-async function checkFeed(browser, width, jpeg) {
-  const context = await browser.newContext({ viewport: { width, height: 850 }, acceptDownloads: true });
+async function checkFeed(browser, base, width, jpeg) {
+  const context = await browser.newContext({ serviceWorkers: 'block', viewport: { width, height: 850 }, acceptDownloads: true });
   const page = await context.newPage();
   const key = 'test-' + randomBytes(32).toString('base64url');
   const prefix = '/api/integrations/college-window/v1';
@@ -405,7 +404,7 @@ async function checkFeed(browser, width, jpeg) {
     await photoModal.getByRole('button', { name: '关闭' }).click();
     assert.ok(await page.evaluate(value => !JSON.stringify([localStorage, sessionStorage]).includes(value), key));
     assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1));
-    await page.screenshot({ path: path.join(output, 'feed-' + width + '.png'), fullPage: false });
+    if (output) await page.screenshot({ path: path.join(output, 'feed-' + width + '.png'), fullPage: false });
     await page.getByRole('button', { name: '退出浏览' }).click();
     await field.waitFor();
     assert.equal(await field.inputValue(), '');
@@ -419,20 +418,20 @@ async function checkFeed(browser, width, jpeg) {
     assert.deepEqual(errors, []);
     console.log('College Window key-only viewer passed at ' + width + 'px.');
   } catch (error) {
-    await page.screenshot({ path: path.join(output, 'feed-failure-' + width + '.png'), fullPage: true });
+    if (output) await page.screenshot({ path: path.join(output, 'feed-failure-' + width + '.png'), fullPage: true });
     console.error(errors);
     throw error;
   } finally { await context.close(); }
 }
 
 (async () => {
-  fs.mkdirSync(output, { recursive: true });
   const pixels = Buffer.from('<svg xmlns="http://www.w3.org/2000/svg" width="360" height="240"><rect width="360" height="240" fill="#a6c0c3"/><path d="M0 240v-46l110-106 67 84 75-54 108 66v56" fill="#548369"/><path d="M0 206l103-51 83 46 109-29 65 32v36H0" fill="#253b38"/></svg>');
   const jpeg = await sharp(pixels).jpeg().toBuffer();
-  const browser = await chromium.launch();
+  const { base: origin, browser, close } = await openOfflineWeb(chromium, dist);
+  const base = new URL(origin);
   try {
-    for (const width of [1440, 1100, 390]) await check(browser, width, jpeg);
-    for (const width of [1440, 390]) await checkBulk(browser, width, jpeg);
-    for (const width of [1440, 390]) await checkFeed(browser, width, jpeg);
-  } finally { await browser.close(); }
+    for (const width of [1440, 1100, 390]) await check(browser, base, width, jpeg);
+    for (const width of [1440, 390]) await checkBulk(browser, base, width, jpeg);
+    for (const width of [1440, 390]) await checkFeed(browser, base, width, jpeg);
+  } finally { await close(); }
 })().catch(error => { console.error(error); process.exitCode = 1; });

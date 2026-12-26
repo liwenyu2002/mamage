@@ -3,12 +3,16 @@ import { workspaceHeaders } from './utils/workspaceHeaders.mjs';
 import { getVideoTranscript } from '../../server/lib/editor_shared/videoEvidence.mjs';
 import { prepareRoughCutSources } from '../../server/lib/editor_shared/roughCutSources.mjs';
 import VideoTrackEditor from './VideoTrackEditor';
-import { buildOffsets, captionRange, clamp, clipDuration, renderLimitMessage, timelineDuration, trackClips } from '../../server/lib/editor_shared/videoTimeline.mjs';
+import { buildOffsets, captionRange, clamp, clipDuration, clipFraming, renderLimitMessage, timelineDuration, trackClips, transcriptCaptions, videoCanvas, videoCaptionSegments } from '../../server/lib/editor_shared/videoTimeline.mjs';
 import { changedCreationReceipt, createClientRequestId } from './utils/clientRequestId';
 import { downloadBlob } from './utils/downloadBlob.js';
+import { promoteVideoPublicationDraft, videoPublicationKey } from './utils/videoPublicationDraft.mjs';
+import { videoCutFingerprint, videoRenderHistoryKey, readVideoRenderHistory, rememberVideoRender } from './utils/videoDeliveryVersion.mjs';
 import { mapConcurrent } from '../../server/lib/editor_shared/mapConcurrent.mjs';
 import { getMediaThumbnail, getMediaKind } from './utils/photoMedia';
 import { readPhotoTags } from './utils/photoTags';
+import { getPhotoTimelineSectionId } from './utils/albumTimeline';
+import { readVideoActivityAlbums } from './utils/videoActivitySources';
 import React from 'react';
 import { videoAnalysisLabel, visualAnalysisStatus } from './utils/videoAnalysis';
 import useAlbumPages from './useAlbumPages';
@@ -20,6 +24,7 @@ import {
   confirmVideoAsset,
   analyzeVideoAsset,
   listVideoAssets,
+  probeVideoAssetAudio,
   listVideoProjects,
   createVideoProject,
   getVideoProject,
@@ -121,6 +126,7 @@ function normalizeProductionVideo(item, project) {
     url,
     serverUrl: url,
     thumbUrl: getMediaThumbnail(item, 'video') || '',
+    processingStatus: item.playbackUrl ? null : item.processingStatus || item.processing_status || null,
     duration,
     width: Number(item.width || item.videoWidth || (item.metadata && item.metadata.width)) || 0,
     height: Number(item.height || item.videoHeight || (item.metadata && item.metadata.height)) || 0,
@@ -174,12 +180,32 @@ async function readVideoAlbums(albums, headers, signal) {
   return mapConcurrent(albums, 4, async project => {
     try {
       const media = await listProductionProjectMedia(projectIdentity(project), { headers, signal });
-      return { project, videos: media.filter(isProductionVideo).map(item => normalizeProductionVideo(item, project)) };
+      const { activitySectionId, ...sourceProject } = project;
+      const videos = media.filter(item => isProductionVideo(item) &&
+        (activitySectionId == null || getPhotoTimelineSectionId(item) === String(activitySectionId)));
+      return { project: sourceProject, videos: videos.map(item => normalizeProductionVideo(item, sourceProject)) };
     } catch (error) {
       if (signal.aborted) throw error;
       return { project, error };
     }
   }, signal);
+}
+
+async function refreshProjectMedia(sources, albums, headers, signal) {
+  const hasAlbumSources = albums.length && sources.some(source => source.productionPhotoId);
+  const [assetResponse, refreshed] = await Promise.all([
+    sources.some(source => source.assetId) ? listVideoAssets(headers, { signal }).catch(() => null) : null,
+    hasAlbumSources ? readVideoAlbums(albums, headers, signal) : [],
+  ]);
+  const assets = new Map((assetResponse?.assets || []).map(asset => [String(asset.assetId || asset.id), asset]));
+  const albumVideos = new Map(refreshed.flatMap(album => (album.videos || []).map(video => [video.productionPhotoId, video])));
+  return sources.map(source => {
+    const albumVideo = albumVideos.get(String(source.productionPhotoId || ''));
+    if (albumVideo) return { ...source, ...albumVideo, id: source.id, duration: albumVideo.duration || source.duration };
+    const asset = assets.get(String(source.assetId || ''));
+    const url = asset?.url || source.serverUrl || source.url || '';
+    return { ...source, ...asset, id: source.id, assetId: source.assetId, url, serverUrl: url, offline: !url };
+  });
 }
 
 function serializableProject(project) {
@@ -234,7 +260,7 @@ function BackgroundAudio({ clip, source, playhead }) {
   return <audio ref={ref} data-preview-audio="" src={source.url} preload="auto" onLoadedMetadata={sync} />;
 }
 
-function VideoEditor({ userId, workspaceId }) {
+function ScopedVideoEditor({ userId, workspaceId, IncomingPublication, incoming, activityIntent, onDismiss }) {
   const draftKey = `mamage_video_editor_project_v2:${userId}:${workspaceId || 'legacy'}`;
   const scopeHeaders = React.useMemo(() => workspaceHeaders(workspaceId), [workspaceId]);
   const [legacyAvailable, setLegacyAvailable] = React.useState(() => {
@@ -258,12 +284,24 @@ function VideoEditor({ userId, workspaceId }) {
   const sourcesRef = React.useRef([]);
   const [projectName, setProjectName] = React.useState('未命名视频工程');
   const [sources, setSources] = React.useState([]);
+  const [burnCaptions, setBurnCaptions] = React.useState(false);
+  const [audioProbe, setAudioProbe] = React.useState(null);
+  const [restoredPlayback, setRestoredPlayback] = React.useState(null);
+  const playbackSources = React.useMemo(() => restoredPlayback ? sources.map(source => {
+    const playback = restoredPlayback.get(source.id);
+    return playback && playback.savedUrl === source.url ? {
+      ...source, url: playback.url, offline: !playback.url,
+      processingStatus: playback.processingStatus, duration: playback.duration || source.duration,
+    } : source;
+  }) : sources, [sources, restoredPlayback]);
   const [clips, setClips] = React.useState([]);
   const [audioClips, setAudioClips] = React.useState([]);
   const [captions, setCaptions] = React.useState([]);
   const [transcriptId, setTranscriptId] = React.useState(null);
-  const transcriptSource = sources.find(source => source.id === transcriptId);
+  const transcriptSource = playbackSources.find(source => source.id === transcriptId);
   const [trackEdit, setTrackEdit] = React.useState(null);
+  const [publicationScope, setPublicationScope] = React.useState(null);
+  const [PublicationPanel, setPublicationPanel] = React.useState(null);
   const [captionDraft, setCaptionDraft] = React.useState('');
   const [selectedSourceId, setSelectedSourceId] = React.useState(null);
   const [selectedClipId, setSelectedClipId] = React.useState(null);
@@ -294,6 +332,8 @@ function VideoEditor({ userId, workspaceId }) {
   const [cloudBusy, setCloudBusy] = React.useState(false);
   const [uploadingCount, setUploadingCount] = React.useState(0);
   const [renderJob, setRenderJob] = React.useState(null);
+  const [renderHistory, setRenderHistory] = React.useState([]);
+  const renderViewRequest = React.useRef(0);
   const renderJobId = renderJob?.id ?? null;
   const renderJobStatus = renderJob?.status ?? null;
   const [history, setHistory] = React.useState([]);
@@ -319,6 +359,8 @@ function VideoEditor({ userId, workspaceId }) {
     projectWork.current?.abort();
     setAiBusy(false); setProjectImportBusy(false); setUploadingCount(0);
     setProjectPickerOpen(false); setProjectSearch(''); setIsPlaying(false); setTrackEdit(null); setTranscriptId(null); setCaptionDraft('');
+    setPublicationScope(null);
+    setRestoredPlayback(null);
     for (const source of sourcesRef.current) if (source.url?.startsWith('blob:')) URL.revokeObjectURL(source.url);
     skipAutoSaveRef.current = synced ? 'saved' : 'local';
     const id = saved.serverProjectId || null;
@@ -346,14 +388,28 @@ function VideoEditor({ userId, workspaceId }) {
     setSelectedProjects(restored.filter(projectIdentity));
     setSelectedClipId(clips[0]?.id || null);
     setSelectedSourceId(null); setHistory([]); setFuture([]); setPlayhead(0); setRenderJob(null); setAiResult(null);
+    setRenderHistory(readVideoRenderHistory(videoRenderHistoryKey(userId, workspaceId, id)));
     setSavedAt(saved.updatedAt || '');
     setCloudBusy(false);
-  }, []);
+  }, [userId, workspaceId]);
 
   React.useEffect(() => {
     const { draft } = readDraftSnapshot(draftKey);
-    if (Array.isArray(draft?.clips) || Array.isArray(draft?.tracks)) restoreProject(draft, null, draft.cloudSynced === true);
-  }, [draftKey, restoreProject]);
+    if (!Array.isArray(draft?.clips) && !Array.isArray(draft?.tracks)) return;
+    restoreProject(draft, null, draft.cloudSynced === true);
+    const savedSources = Array.isArray(draft.sources) ? draft.sources : [];
+    if (!savedSources.some(source => source.assetId || source.productionPhotoId)) return;
+    const albums = Array.isArray(draft.productionProjects) ? draft.productionProjects : [];
+    const signal = workSignal();
+    refreshProjectMedia(savedSources, albums, scopeHeaders, signal).then(refreshed => {
+      if (signal.aborted) return;
+      // Refresh playback without treating a signed URL change as a project edit.
+      setRestoredPlayback(new Map(refreshed.map((source, index) => [source.id, {
+        savedUrl: savedSources[index].url || '', url: source.url,
+        processingStatus: source.processingStatus, duration: source.duration,
+      }])));
+    }).catch(() => {});
+  }, [draftKey, restoreProject, scopeHeaders, workSignal]);
 
   React.useEffect(() => {
     let active = true;
@@ -380,10 +436,13 @@ function VideoEditor({ userId, workspaceId }) {
   }, [renderJobId, renderJobStatus, scopeHeaders]);
 
   const snapshot = React.useCallback(() => ({ clips, audioClips, captions }), [clips, audioClips, captions]);
+  const snapshotRef = React.useRef(snapshot);
+  React.useLayoutEffect(() => { snapshotRef.current = snapshot; }, [snapshot]);
   const pushHistory = React.useCallback(() => {
-    setHistory((items) => [...items.slice(-49), snapshot()]);
+    const current = snapshotRef.current();
+    setHistory((items) => [...items.slice(-49), current]);
     setFuture([]);
-  }, [snapshot]);
+  }, []);
   const undo = React.useCallback(() => {
     if (!history.length) return;
     const previous = history[history.length - 1];
@@ -403,7 +462,9 @@ function VideoEditor({ userId, workspaceId }) {
 
   const offsets = React.useMemo(() => buildOffsets(clips), [clips]);
   const duration = offsets.at(-1)?.end || 0;
-  const renderLimit = renderLimitMessage({ clips, audioClips, captions });
+  const spokenCaptions = React.useMemo(() => transcriptCaptions(offsets), [offsets]);
+  const previewCaptions = React.useMemo(() => videoCaptionSegments(captions, spokenCaptions, duration), [captions, spokenCaptions, duration]);
+  const renderLimit = React.useMemo(() => renderLimitMessage({ clips, audioClips, captions }), [clips, audioClips, captions]);
   const hasUnrenderableClips = React.useMemo(() => [...clips, ...audioClips].some((clip) => {
     if (isBlankClip(clip)) return false;
     const source = sources.find((item) => item.id === clip.sourceId);
@@ -415,15 +476,13 @@ function VideoEditor({ userId, workspaceId }) {
     return offsets.findLast(item => playhead >= item.start) || offsets[0];
   }, [offsets, playhead]);
   const activeSource = React.useMemo(() => (
-    activeInfo ? sources.find((source) => source.id === activeInfo.clip.sourceId) || null : null
-  ), [activeInfo, sources]);
+    activeInfo ? playbackSources.find((source) => source.id === activeInfo.clip.sourceId) || null : null
+  ), [activeInfo, playbackSources]);
   const activeIsBlank = Boolean(activeInfo && isBlankClip(activeInfo.clip));
-  const currentCaption = React.useMemo(() => (
-    captions.find(caption => {
-      const { start, end } = captionRange(caption, duration);
-      return playhead >= start && playhead < end;
-    }) || null
-  ), [captions, duration, playhead]);
+  const activeFraming = clipFraming(activeInfo?.clip);
+  const selectedFraming = clipFraming(selectedClip);
+  const selectedSpokenCaption = selectedClip ? spokenCaptions.find(caption => caption.clipId === selectedClip.id) : null;
+  const currentCaption = previewCaptions.find(caption => playhead >= caption.start && playhead < caption.end);
 
   const seekTo = React.useCallback((next) => {
     setPlayhead(clamp(next, 0, duration || 0));
@@ -595,7 +654,7 @@ function VideoEditor({ userId, workspaceId }) {
     if (!source || !source.duration) return;
     pushHistory();
     const clip = { id: uid('clip'), sourceId: source.id, assetId: source.assetId, inPoint: cue ? Number(cue.start) : 0, outPoint: cue ? Number(cue.end) : source.duration, speed: 1, volume: 1, transition: 'cut',
-      ...(cue ? { reason: '转写原文：' + cue.text } : {}) };
+      ...(cue ? { transcriptCue: { start: Number(cue.start), end: Number(cue.end), text: cue.text.trim() } } : {}) };
     setClips((previous) => {
       const index = Number.isInteger(requestedIndex) ? clamp(requestedIndex, 0, previous.length) : previous.length;
       const next = previous.slice();
@@ -624,27 +683,54 @@ function VideoEditor({ userId, workspaceId }) {
     Toast.success('已添加 2 秒留白，可在片段属性中修改时长');
   }, [clips, duration, offsets, pushHistory, selectedClipId]);
 
-  const addSelectedSourceAsAudio = React.useCallback(() => {
+  const addSelectedSourceAsAudio = React.useCallback(async () => {
     const source = sources.find((item) => item.id === selectedSourceId);
     if (!source) return Toast.warning('请先在媒体区选择一个素材');
-    if (source.hasAudio === false) return Toast.warning('这个素材没有音频轨');
+    let hasAudio = source.hasAudio;
+    if (source.assetId) {
+      const signal = workSignal();
+      const pending = { signal, sourceId: source.id };
+      setAudioProbe(pending);
+      try {
+        hasAudio = await probeVideoAssetAudio(source.assetId, { headers: scopeHeaders, signal });
+        if (signal.aborted || !sourcesRef.current.some(item => item.id === source.id && item.assetId === source.assetId)) return;
+        if (typeof hasAudio !== 'boolean') return Toast.warning('暂时无法确认此素材的音轨，请稍后重试');
+      } catch {
+        if (!signal.aborted) Toast.warning('暂时无法确认此素材的音轨，请稍后重试');
+        return;
+      } finally {
+        setAudioProbe(current => current === pending ? null : current);
+      }
+    } else if (!source.productionPhotoId) {
+      return Toast.warning('请先确认素材已上传，再添加音轨');
+    }
+    if (hasAudio === false) return Toast.warning('这个素材没有音频轨');
     pushHistory();
     setAudioClips((previous) => [...previous, {
       id: uid('audio'), sourceId: source.id, assetId: source.assetId,
       inPoint: 0, outPoint: source.duration, timelineStart: 0, volume: 0.35,
     }]);
     Toast.success('已把素材音频加入 A1 音轨');
-  }, [sources, selectedSourceId, pushHistory]);
+  }, [sources, selectedSourceId, pushHistory, scopeHeaders, workSignal]);
 
   const openTrackEditor = (event, kind, clip) => {
     event.stopPropagation();
     setIsPlaying(false);
-    seekTo(kind === 'caption' ? captionRange(clip, duration).start : clip.timelineStart || 0);
+    const start = kind === 'caption' ? captionRange(clip, duration).start : kind === 'transcript' ? clip.start : clip.timelineStart || 0;
+    seekTo(start);
     setTrackEdit({ kind, clip });
   };
 
   const changeTrackItem = next => {
     const { kind, clip } = trackEdit;
+    if (kind === 'transcript') {
+      pushHistory();
+      setClips(items => items.map(item => item.id === clip.clipId ? {
+        ...item, transcriptCue: next ? { ...item.transcriptCue, correctedText: next.text } : undefined,
+      } : item));
+      setTrackEdit(null);
+      return;
+    }
     const items = kind === 'caption' ? captions : audioClips;
     if (items.includes(clip)) {
       pushHistory();
@@ -683,6 +769,17 @@ function VideoEditor({ userId, workspaceId }) {
       return next;
     }));
   }, [selectedClipId, sources, pushHistory]);
+
+  const updateSelectedFraming = patch => {
+    setIsPlaying(false);
+    if (activeClipId !== selectedClipId) {
+      const shot = offsets.find(item => item.clip.id === selectedClipId);
+      if (shot) seekTo(shot.start);
+    }
+    pushHistory();
+    setClips(items => items.map(item => item.id === selectedClipId
+      ? { ...item, framing: { ...clipFraming(item), ...patch } } : item));
+  };
 
   const startClipTrim = React.useCallback((event, item, edge) => {
     if (event.button !== 0) return;
@@ -862,6 +959,14 @@ function VideoEditor({ userId, workspaceId }) {
   }), [projectName, aspectRatio, sources, clips, audioClips, captions, sourceProjects, brief, targetDuration, editStyle]);
   const latestDraft = React.useRef(draft);
   latestDraft.current = draft;
+  const checkingDelivery = publicationScope === draftKey || renderHistory.length > 0;
+  const cutFingerprint = React.useMemo(() => checkingDelivery ? videoCutFingerprint(draft) : null, [checkingDelivery, draft]);
+  const draftFingerprint = React.useMemo(() => projectFingerprint(draft), [draft]);
+  const version = !conflict && projectId && draftFingerprint === lastServerFingerprintRef.current ? cloudVersion.current : null;
+  const currentCut = { fingerprint: cutFingerprint, version };
+  const currentCutLabel = version ? `当前剪辑 v${version}` : cloudVersion.current
+    ? `当前为本机剪辑（最近保存 v${cloudVersion.current}）` : '当前剪辑未保存到服务端';
+  const viewedRender = renderHistory.find(item => item.id === renderJobId);
 
   const persistDraft = React.useCallback((project, id, synced, conflict = '') => {
     try {
@@ -875,7 +980,7 @@ function VideoEditor({ userId, workspaceId }) {
     if (asCopy) {
       generation.current++; savePromiseRef.current = null;
       creationKey.current = null; cloudVersion.current = null; projectIdRef.current = null; lastServerFingerprintRef.current = '';
-      setProjectId(null); setConflict('');
+      setProjectId(null); setConflict(''); setPublicationScope(null); setRenderJob(null); setRenderHistory([]);
       persistDraft(latestDraft.current, null, false);
     }
     const epoch = generation.current, project = latestDraft.current;
@@ -901,6 +1006,7 @@ function VideoEditor({ userId, workspaceId }) {
             const original = changedCreationReceipt(error);
             if (!original || !Number.isSafeInteger(original.version) || original.version < 1) throw error;
             id = String(original.id);
+            promoteVideoPublicationDraft(userId, workspaceId, creationKey.current, id);
             creationKey.current = null;
             cloudVersion.current = original.version;
             projectIdRef.current = id; setProjectId(id);
@@ -913,6 +1019,7 @@ function VideoEditor({ userId, workspaceId }) {
         const receipt = response?.project;
         if (!/^[1-9]\d*$/.test(String(receipt?.id || '')) || id && String(receipt.id) !== String(id)) throw Error('尚未收到工程保存确认');
         const savedId = String(receipt.id);
+        if (!id) promoteVideoPublicationDraft(userId, workspaceId, creationKey.current, savedId);
         creationKey.current = null;
         cloudVersion.current = Number(receipt.version) || (id ? cloudVersion.current + 1 : 1);
         projectIdRef.current = savedId; setProjectId(savedId);
@@ -948,13 +1055,13 @@ function VideoEditor({ userId, workspaceId }) {
       if (savePromiseRef.current === task) savePromiseRef.current = null;
       if (current() && !silent) setCloudBusy(false);
     });
-  }, [persistDraft, scopeHeaders, conflict]);
+  }, [persistDraft, scopeHeaders, conflict, userId, workspaceId]);
 
   React.useEffect(() => {
     if (!autoSaveMountedRef.current) { autoSaveMountedRef.current = true; return; }
     const restored = skipAutoSaveRef.current;
     skipAutoSaveRef.current = false;
-    const fingerprint = projectFingerprint(draft);
+    const fingerprint = draftFingerprint;
     if (restored) lastServerFingerprintRef.current = restored === 'saved' ? fingerprint : '';
     const synced = Boolean(projectIdRef.current && fingerprint === lastServerFingerprintRef.current);
     const local = restored === 'idle' || persistDraft(draft, projectIdRef.current, synced, conflict);
@@ -967,7 +1074,7 @@ function VideoEditor({ userId, workspaceId }) {
     if (uploadingCount) return;
     const timer = setTimeout(() => saveProject({ silent: true }), 1800);
     return () => clearTimeout(timer);
-  }, [draft, uploadingCount, persistDraft, saveProject, conflict]);
+  }, [draft, draftFingerprint, uploadingCount, persistDraft, saveProject, conflict]);
 
   const newProject = React.useCallback(() => {
     restoreProject({ clips: [] }, [], false);
@@ -986,32 +1093,9 @@ function VideoEditor({ userId, workspaceId }) {
       const response = await getVideoProject(id, scopeHeaders);
       const saved = response.project.project || {};
       if (!isCurrent()) return;
-      const assetResponse = await listVideoAssets(scopeHeaders).catch(() => ({ assets: [] }));
-      const assetsById = new Map((assetResponse.assets || []).map((asset) => [String(asset.assetId || asset.id), asset]));
-      let restoredSources = (saved.sources || []).map((source) => {
-        const freshAsset = assetsById.get(String(source.assetId || '')) || {};
-        // Bucket/代理签名会过期；有 assetId 时始终优先使用后端刚返回的播放地址。
-        const playableUrl = freshAsset.url || source.serverUrl || source.url || '';
-        return {
-          ...source,
-          ...freshAsset,
-          id: source.id,
-          assetId: source.assetId,
-          url: playableUrl,
-          serverUrl: playableUrl,
-          offline: !playableUrl,
-        };
-      });
       const restoredProductionProjects = Array.isArray(saved.productionProjects) ? saved.productionProjects : [];
-      if (restoredProductionProjects.length && restoredSources.some((source) => source.productionPhotoId)) {
-        if (!isCurrent()) return;
-        const refreshed = await readVideoAlbums(restoredProductionProjects, scopeHeaders, workSignal());
-        const mediaById = new Map(refreshed.flatMap(album => (album.videos || []).map(video => [video.productionPhotoId, video])));
-        restoredSources = restoredSources.map(source => {
-          const fresh = mediaById.get(String(source.productionPhotoId));
-          return fresh ? { ...source, ...fresh, id: source.id, duration: fresh.duration || source.duration } : source;
-        });
-      }
+      const restoredSources = await refreshProjectMedia(Array.isArray(saved.sources) ? saved.sources : [],
+        restoredProductionProjects, scopeHeaders, workSignal());
       if (!isCurrent()) return;
       restoreProject({ ...saved, serverProjectId: response.project.id, cloudVersion: response.project.version, conflict: '', name: response.project.name || saved.name,
         aspectRatio: response.project.aspectRatio || saved.aspectRatio, updatedAt: response.project.updatedAt }, restoredSources, true);
@@ -1036,18 +1120,26 @@ function VideoEditor({ userId, workspaceId }) {
     },
   });
 
+  const canBurnCaptions = previewCaptions.length > 0;
   const startRender = React.useCallback(async () => {
     if (!clips.length) return Toast.warning('时间线为空，无法导出');
     if (uploadingCount) return Toast.warning('素材仍在上传，请稍候');
     if (hasUnrenderableClips) return Toast.warning('时间线上有素材尚未上传，无法用 FFmpeg 导出');
     if (renderLimit) return Toast.warning(renderLimit);
     const signal = workSignal();
+    renderViewRequest.current++;
     setCloudBusy(true);
     try {
+      const project = latestDraft.current;
       const receipt = await saveProject();
       if (!receipt || signal.aborted) return;
-      const response = await startVideoRender(receipt.id, { expectedVersion: receipt.version, aspectRatio, preset: 'veryfast', crf: 23 }, scopeHeaders);
+      const response = await startVideoRender(receipt.id, {
+        expectedVersion: receipt.version, aspectRatio: project.aspectRatio, preset: 'veryfast', crf: 23,
+        burnCaptions: canBurnCaptions && burnCaptions,
+      }, scopeHeaders);
       if (signal.aborted) return;
+      const entry = { id: response.job.id, version: receipt.version, fingerprint: videoCutFingerprint(project) };
+      setRenderHistory(rememberVideoRender(videoRenderHistoryKey(userId, workspaceId, receipt.id), entry, renderHistory));
       setRenderJob(response.job);
       Toast.success('FFmpeg 导出任务已提交');
     } catch (error) {
@@ -1056,7 +1148,19 @@ function VideoEditor({ userId, workspaceId }) {
       else Toast.error(error.message || '提交导出失败');
     }
     finally { if (!signal.aborted) setCloudBusy(false); }
-  }, [clips, hasUnrenderableClips, renderLimit, uploadingCount, saveProject, aspectRatio, scopeHeaders, workSignal]);
+  }, [clips, hasUnrenderableClips, renderLimit, uploadingCount, saveProject, scopeHeaders, workSignal,
+    userId, workspaceId, renderHistory, canBurnCaptions, burnCaptions]);
+
+  const viewSavedRender = async entry => {
+    const signal = workSignal();
+    const request = ++renderViewRequest.current;
+    try {
+      const { job } = await getVideoRender(entry.id, scopeHeaders);
+      if (!signal.aborted && request === renderViewRequest.current) setRenderJob(job);
+    } catch (error) {
+      if (!signal.aborted && request === renderViewRequest.current) Toast.warning(error.message || '暂时无法打开这次导出');
+    }
+  };
 
   const cancelRender = async () => {
     const signal = workSignal();
@@ -1096,6 +1200,25 @@ function VideoEditor({ userId, workspaceId }) {
       else Toast.warning(message);
     } finally { if (!signal.aborted) setAiBusy(false); }
   }, [analysisCandidates, scopeHeaders, workSignal, patchSource]);
+
+  const openPublication = async () => {
+    const epoch = generation.current;
+    if (!projectIdRef.current && !creationKey.current) {
+      creationKey.current = createClientRequestId();
+      persistDraft(latestDraft.current, null, false, conflict);
+    }
+    setIsPlaying(false);
+    setPublicationScope(draftKey);
+    if (PublicationPanel) return;
+    try {
+      const { default: Panel } = await import(/* webpackChunkName: "video-publication" */ './VideoPublication');
+      if (generation.current === epoch) setPublicationPanel(() => Panel);
+    } catch {
+      if (generation.current !== epoch) return;
+      setPublicationScope(null);
+      Toast.warning('发布文案暂时无法打开，请重试');
+    }
+  };
 
   const exportEditDecisionList = React.useCallback(() => {
     const payload = { ...draft };
@@ -1171,12 +1294,22 @@ function VideoEditor({ userId, workspaceId }) {
     return applyAiRoughCut(available, sourceProjects);
   }, [sources, sourceProjects, applyAiRoughCut]);
 
-  const importSelectedProductionProjects = React.useCallback(async (arrangeWithAi = true) => {
-    if (!selectedProjects.length) return Toast.warning('请至少选择一个相册');
+  const importSelectedProductionProjects = React.useCallback(async (arrangeWithAi, activityAlbum) => {
+    if (projectImportBusy || aiBusy) return;
+    if (!activityAlbum && !selectedProjects.length) return Toast.warning('请至少选择一个相册');
     const signal = workSignal();
     setProjectImportBusy(true);
     try {
-      const results = await readVideoAlbums(selectedProjects, scopeHeaders, signal);
+      let projects = selectedProjects;
+      if (activityAlbum) {
+        const { eventId, projectId, sectionId } = activityAlbum;
+        const albums = await readVideoActivityAlbums(eventId, signal);
+        if (signal.aborted) return;
+        const album = albums.find(item => item.projectId === projectId && item.sectionId === sectionId);
+        if (!album) throw new Error('报道的相册或环节关联已变化，请重新取用报道');
+        projects = [{ id: album.projectId, name: album.title, activitySectionId: album.sectionId }];
+      }
+      const results = await readVideoAlbums(projects, scopeHeaders, signal);
       if (signal.aborted) return;
       const failures = results.filter(entry => entry.error);
       const albums = results.filter(entry => entry.videos?.some(video => video.url));
@@ -1206,11 +1339,13 @@ function VideoEditor({ userId, workspaceId }) {
     } finally {
       if (!signal.aborted) setProjectImportBusy(false);
     }
-  }, [selectedProjects, workSignal, sourceProjects, projectName, applyAiRoughCut, scopeHeaders]);
+  }, [selectedProjects, workSignal, sourceProjects, projectName, applyAiRoughCut, scopeHeaders, projectImportBusy, aiBusy]);
+
+  const loadActivityAlbum = (eventId, album) => importSelectedProductionProjects(false, { eventId, ...album });
 
   const timelineWidth = Math.max(900, (duration * zoom) + 90);
   const playheadLeft = duration > 0 ? playhead * zoom : 0;
-  const aspectStyle = aspectRatio === '9:16' ? '9 / 16' : aspectRatio === '1:1' ? '1 / 1' : aspectRatio === '4:3' ? '4 / 3' : '16 / 9';
+  const { width: canvasWidth, height: canvasHeight } = videoCanvas({ aspectRatio });
   const saveStatusText = autoSaveStatus === 'unsaved' ? '工程尚未保存，请保留此页并重试'
     : autoSaveStatus === 'local' ? '本机草稿，可保存到服务端' : uploadingCount > 0
     ? `素材上传中，完成后自动保存（${uploadingCount}）`
@@ -1246,6 +1381,11 @@ function VideoEditor({ userId, workspaceId }) {
           <button type="button" onClick={redo} disabled={!future.length} title="重做">↷</button>
           <button type="button" onClick={() => saveProject({ asCopy: Boolean(conflict) })} disabled={cloudBusy}>{cloudBusy ? '处理中…' : conflict ? '另存为新工程' : '立即保存'}</button>
           <button type="button" onClick={exportEditDecisionList}>导出剪辑单</button>
+          <button type="button" onClick={openPublication}>发布文案</button>
+          <label className="ve-burn-captions" title="把字幕直接显示在画面上，仍可选择独立字幕轨">
+            <input type="checkbox" checked={canBurnCaptions && burnCaptions} disabled={!canBurnCaptions} onChange={(event) => setBurnCaptions(event.target.checked)} />
+            烧录字幕
+          </label>
           <button type="button" className="is-export" onClick={startRender} disabled={cloudBusy || Boolean(conflict) || !clips.length || uploadingCount > 0 || hasUnrenderableClips || Boolean(renderLimit)} title={renderLimit || (hasUnrenderableClips ? '时间线上仍有未同步素材' : '使用本地 FFmpeg 渲染 MP4')}>FFmpeg 导出</button>
           <button type="button" className="is-primary" onClick={runAiRoughCut} disabled={aiBusy || projectImportBusy || !sources.length}>
             {aiBusy === 'rough-cut' ? 'AI 正在编排…' : 'AI 自动粗剪'}
@@ -1253,11 +1393,28 @@ function VideoEditor({ userId, workspaceId }) {
         </div>
       </header>
 
+      {(incoming || activityIntent) && <div className="ve-incoming">
+        <span>{incoming ? `已带来${incoming.name}《${incoming.title || '未命名稿件'}》` : `已带来活动报道《${activityIntent.name || '活动报道'}》`}</span>
+        <button type="button" onClick={openPublication}>选段写视频文案</button>
+        <button type="button" onClick={onDismiss}>移除来稿</button>
+      </div>}
+
+      {publicationScope === draftKey && (PublicationPanel
+        ? <PublicationPanel storageKey={videoPublicationKey(userId, workspaceId, projectId, creationKey.current)}
+          offsets={offsets} sources={sources} spokenCaptions={spokenCaptions} previewCaptions={previewCaptions}
+          currentCut={currentCut} currentCutLabel={currentCutLabel} IncomingPublication={IncomingPublication}
+          publicationContext={{ userId, workspaceId, projectId, incoming, activityIntent,
+            onLoadActivityAlbum: loadActivityAlbum, loadingActivityAlbum: projectImportBusy || Boolean(aiBusy) }}
+          onClose={() => setPublicationScope(null)} />
+        : <Modal visible title="发布文案" footer={null} onCancel={() => setPublicationScope(null)}>
+          <p role="status">正在打开发布文案…</p>
+        </Modal>)}
+
       {transcriptSource && <VideoTranscriptCut source={transcriptSource} onClose={() => setTranscriptId(null)}
         onInsert={cue => {
           addSourceToTimeline(transcriptSource, undefined, cue);
           setTranscriptId(null); setPlayhead(duration); setIsPlaying(false);
-          Toast.success('已将选中的原话加入时间线');
+          Toast.success('已加入原话片段和字幕，可在 T1 校对');
         }} />}
       {trackEdit && <VideoTrackEditor {...trackEdit} duration={duration} onClose={() => setTrackEdit(null)}
         onApply={changeTrackItem} onRemove={() => changeTrackItem(null)} />}
@@ -1321,7 +1478,7 @@ function VideoEditor({ userId, workspaceId }) {
                 <strong>选择相册或导入本地视频</strong>
                 <small>支持 MP4、MOV 和 WebM</small>
               </button>
-            ) : sources.map((source) => (
+            ) : playbackSources.map((source) => (
               <React.Fragment key={source.id}>
               <button
                 data-source-id={source.id}
@@ -1348,7 +1505,7 @@ function VideoEditor({ userId, workspaceId }) {
                 <span className="ve-media-meta">
                   <strong>{source.name}</strong>
                   {source.origin === 'production' ? <em>相册 · {source.productionProjectName}</em> : <em>本地上传</em>}
-                  <small>{source.offline ? '素材离线' : aiBusy === 'analysis' && source.analysisState === 'running' ? '正在理解全片时间线…' : source.analysisState === 'failed' ? (source.analysisError || '全程分析失败') : source.analysis ? videoAnalysisLabel(source.analysis) : '双击添加'}</small>
+                  <small>{source.processingStatus === 'transcoding' ? '视频转码中' : source.offline ? '素材离线' : aiBusy === 'analysis' && source.analysisState === 'running' ? '正在理解全片时间线…' : source.analysisState === 'failed' ? (source.analysisError || '全程分析失败') : source.analysis ? videoAnalysisLabel(source.analysis) : '双击添加'}</small>
                 </span>
               </button>
               {getVideoTranscript(source.analysis)?.segments?.length > 0 && <button type="button" className="ve-transcript-open"
@@ -1364,13 +1521,14 @@ function VideoEditor({ userId, workspaceId }) {
 
         <main className="ve-stage-column">
           <section className="ve-preview-shell">
-            <div className="ve-preview" style={{ aspectRatio: aspectStyle }}>
+            <div className="ve-preview" style={{ aspectRatio: `${canvasWidth} / ${canvasHeight}`, '--ve-preview-ratio': canvasWidth / canvasHeight }}>
               {activeIsBlank ? (
                 <div className="ve-preview-blank" aria-label="留白黑场" />
               ) : activeSource && activeSource.url ? (
                 <video
                   ref={videoRef}
                   src={activeSource.url}
+                  style={{ objectFit: activeFraming.fit, objectPosition: `${activeFraming.x * 100}% ${activeFraming.y * 100}%` }}
                   onTimeUpdate={handleVideoTimeUpdate}
                   onLoadedMetadata={(event) => {
                     if (activeInfo) event.currentTarget.currentTime = activeInfo.clip.inPoint + ((playhead - activeInfo.start) * (activeInfo.clip.speed || 1));
@@ -1387,7 +1545,7 @@ function VideoEditor({ userId, workspaceId }) {
               {isPlaying && audioClips.map((clip, index) => {
                 const start = Number(clip.timelineStart) || 0;
                 if (playhead < start || playhead >= start + Number(clip.outPoint) - Number(clip.inPoint)) return null;
-                const source = sources.find(item => item.id === clip.sourceId);
+                const source = playbackSources.find(item => item.id === clip.sourceId);
                 return source?.url ? <BackgroundAudio key={clip.id || index} clip={clip} source={source} playhead={playhead} /> : null;
               })}
               {currentCaption ? <div className="ve-preview-caption">{currentCaption.text}</div> : null}
@@ -1414,7 +1572,9 @@ function VideoEditor({ userId, workspaceId }) {
                 <button type="button" onClick={duplicateSelectedClip} disabled={!selectedClip}>▣ 复制</button>
                 <button type="button" onClick={deleteSelectedClip} disabled={!selectedClip} className="is-danger">⌫ 删除</button>
                 <button type="button" onClick={addBlankClip}>＋ 留白</button>
-                <button type="button" onClick={addSelectedSourceAsAudio} disabled={!selectedSourceId}>＋ 音频轨</button>
+                <button type="button" onClick={addSelectedSourceAsAudio} disabled={!selectedSourceId || (audioProbe && !audioProbe.signal.aborted)}>
+                  {audioProbe && !audioProbe.signal.aborted ? '正在核对音轨…' : '＋ 音频轨'}
+                </button>
               </div>
               <label>时间线缩放 <input type="range" min="5" max="48" value={zoom} onChange={(event) => setZoom(Number(event.target.value))} /></label>
             </div>
@@ -1524,6 +1684,9 @@ function VideoEditor({ userId, workspaceId }) {
                     const { start, end } = captionRange(caption, duration);
                     return <button type="button" key={caption.id || index} style={{ left: start * zoom, width: Math.max(1, (end - start) * zoom) }} onClick={event => openTrackEditor(event, 'caption', caption)} title={'编辑字幕「' + caption.text + '」'}>{caption.text}</button>;
                   })}
+                  {spokenCaptions.map(caption => <button type="button" className="is-transcript" key={`transcript-${caption.clipId}`}
+                    style={{ left: caption.start * zoom, width: Math.max(1, (caption.end - caption.start) * zoom) }}
+                    onClick={event => openTrackEditor(event, 'transcript', caption)} title={`校对原话字幕「${caption.text}」`}>{caption.text}</button>)}
                 </div>
                 <div className="ve-playhead" style={{ left: playheadLeft }}><i /></div>
               </div>
@@ -1575,6 +1738,20 @@ function VideoEditor({ userId, workspaceId }) {
                   <label>入点 <input type="number" min="0" step="0.1" value={Number(selectedClip.inPoint).toFixed(1)} onChange={(event) => updateSelectedClip({ inPoint: Number(event.target.value) })} /></label>
                   <label>出点 <input type="number" min="0.1" step="0.1" value={Number(selectedClip.outPoint).toFixed(1)} onChange={(event) => updateSelectedClip({ outPoint: Number(event.target.value) })} /></label>
                   <label>速度 <select value={selectedClip.speed || 1} onChange={(event) => updateSelectedClip({ speed: Number(event.target.value) })}><option value="0.5">0.5×</option><option value="0.75">0.75×</option><option value="1">1×</option><option value="1.25">1.25×</option><option value="1.5">1.5×</option><option value="2">2×</option></select></label>
+                  <label>画面构图 <select value={selectedFraming.fit} onChange={event => updateSelectedFraming({ fit: event.target.value })}>
+                    <option value="contain">保留完整画面</option>
+                    <option value="cover">填满画布</option>
+                  </select></label>
+                  <label>主体水平位置 · {Math.round(selectedFraming.x * 100)}%
+                    <input aria-label="主体水平位置" type="range" min="0" max="100" value={Math.round(selectedFraming.x * 100)}
+                      onChange={event => updateSelectedFraming({ x: Number(event.target.value) / 100 })} />
+                  </label>
+                  <label>主体垂直位置 · {Math.round(selectedFraming.y * 100)}%
+                    <input aria-label="主体垂直位置" type="range" min="0" max="100" value={Math.round(selectedFraming.y * 100)}
+                      onChange={event => updateSelectedFraming({ y: Number(event.target.value) / 100 })} />
+                  </label>
+                  {selectedSpokenCaption && <button type="button" className="ve-transcript-open"
+                    onClick={event => openTrackEditor(event, 'transcript', selectedSpokenCaption)}>校对原话字幕</button>}
                   <label>原声音量 <input type="range" min="0" max="2" step="0.05" value={selectedClip.volume === undefined ? 1 : selectedClip.volume} onChange={(event) => updateSelectedClip({ volume: Number(event.target.value) })} /></label>
                   <label>转场 <select value={selectedClip.transition || 'cut'} onChange={(event) => updateSelectedClip({ transition: event.target.value })}><option value="none">无</option><option value="cut">硬切</option><option value="dissolve">叠化</option><option value="fade">淡入淡出</option><option value="flash">闪白</option></select></label>
                   <div className="ve-trim-range"><span>片段长度</span><strong>{clipDuration(selectedClip).toFixed(1)} 秒</strong></div>
@@ -1584,18 +1761,29 @@ function VideoEditor({ userId, workspaceId }) {
             ) : <div className="ve-properties-empty">在时间线上选择一个片段，可调整入点、出点、速度和转场。</div>}
           </section>
 
-          {renderJob ? <section className="ve-render-card">
-            <div><strong>导出任务</strong><span>{renderJob.stage || renderJob.status}</span></div>
-            <progress max="100" value={renderJob.progress || 0} />
-            <small>{renderJob.progress || 0}% · {renderJob.status}</small>
-            {renderJob.outputUrl ? <a href={renderJob.outputUrl} download>下载 MP4</a> : null}
-            {['queued', 'running'].includes(renderJob.status) ? <button type="button" onClick={cancelRender}>取消导出</button> : null}
-            {renderJob.error ? <p>{renderJob.error}</p> : null}
-          </section> : null}
+          {(renderJob || renderHistory.length > 0) && <section className="ve-render-card">
+            <div><strong>导出任务</strong><span>{currentCutLabel}</span></div>
+            {renderJob && <>
+              <span role="status">导出自剪辑 v{viewedRender?.version || renderJob.options?.projectVersion || '未知'}
+                {viewedRender && (viewedRender.fingerprint === cutFingerprint ? ' · 画面与当前剪辑一致' : ' · 旧版成片')}</span>
+              <progress max="100" value={renderJob.progress || 0} />
+              <small>{renderJob.progress || 0}% · {renderJob.stage || renderJob.status}</small>
+              {renderJob.outputUrl && <a href={renderJob.outputUrl} download>下载 MP4</a>}
+              {['queued', 'running'].includes(renderJob.status) && <button type="button" onClick={cancelRender}>取消导出</button>}
+              {renderJob.error && <p>{renderJob.error}</p>}
+            </>}
+            {renderHistory.some(item => item.id !== renderJobId) && <details>
+              <summary>历史导出</summary>
+              {renderHistory.slice().reverse().filter(item => item.id !== renderJobId).map(item => <button key={item.id}
+                type="button" disabled={cloudBusy} onClick={() => viewSavedRender(item)}>查看 v{item.version} 导出</button>)}
+            </details>}
+          </section>}
         </aside>
       </div>
     </div>
   );
 }
 
-export default VideoEditor;
+export default function VideoEditor(props) {
+  return <ScopedVideoEditor key={JSON.stringify([props.userId, props.workspaceId])} {...props} />;
+}

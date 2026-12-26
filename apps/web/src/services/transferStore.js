@@ -1,12 +1,13 @@
 import { getToken } from './sessionToken';
-import { getMediaKind, getOriginalFilename, getPhotoId } from '../utils/photoMedia';
+import { getMediaKind, getOriginalFilename, getPhotoId, parsePhotoId } from '../utils/photoMedia';
 import { readPhotoTags } from '../utils/photoTags';
 import { extractFaceNames } from '../utils/photoPeople';
 // src/services/transferStore.js
-// 全局“中转站”选择仓库：最多 1000 张，跨页面、跨会话（localStorage）
+// 中转站选择仓库：每桶最多 1000 张，跨页面、跨会话（localStorage）
 // 上限须与服务端 PHOTO_ZIP_MAX_IDS 保持一致，否则存得下却打不了包（zip 接口返 413）
 
 const LEGACY_KEY = 'photo-transfer-selection';
+let accountKey = null;
 let storageKey = null;
 const MAX_COUNT = 1000;
 export function canDragStationPhotos() {
@@ -15,9 +16,10 @@ export function canDragStationPhotos() {
 
 let selection = [];
 
-let lastStored = null;
+let lastStored;
 let scopeVersion = 0;
-const unsaved = new Map();
+let unsaved = new Map();
+const unsavedByBucket = new Map();
 const itemKey = item => String(item.id || item.url);
 
 function load() {
@@ -99,6 +101,7 @@ async function withStationWriteLock(key, apply) {
 }
 
 function changeSelection(change) {
+  if (!storageKey) return null;
   const version = scopeVersion, token = getToken();
   return withStationWriteLock(storageKey, () => {
     if (version !== scopeVersion || token !== getToken()) return null;
@@ -207,20 +210,59 @@ function removeById(idOrUrl) {
 // Entries from the old shared key have no verified owner.
 try { localStorage.removeItem(LEGACY_KEY); } catch { /* Storage can be disabled. */ }
 
-export function setStationUser(userId) {
-  const key = Number.isSafeInteger(Number(userId)) && Number(userId) > 0 ? LEGACY_KEY + ':' + userId : null;
-  if (storageKey === key) return;
+function stationStorageKey(previousKey, scope) {
+  // An omitted scope is the original account-wide API. A pending scope must stay empty.
+  if (!previousKey || scope === undefined) return previousKey;
+  if (scope?.unitId === undefined) return null;
+  const { organizationId, unitId } = scope;
+  const organization = organizationId == null ? 'unknown' : parsePhotoId(organizationId);
+  const unit = unitId === null ? 'legacy' : parsePhotoId(unitId);
+  return organization && unit ? `${previousKey}:${organization}:${unit}` : null;
+}
+
+export function setStationUser(userId, scope) {
+  const id = parsePhotoId(userId);
+  const nextAccount = id ? `${LEGACY_KEY}:${id}` : null;
+  const key = stationStorageKey(nextAccount, scope);
+  if (accountKey === nextAccount && storageKey === key) return;
   scopeVersion++;
+  // Failed writes stay in their bucket for this tab, and never follow a different account.
+  if (accountKey !== nextAccount) unsavedByBucket.clear();
+  else if (storageKey && unsaved.size) unsavedByBucket.set(storageKey, unsaved);
+  accountKey = nextAccount;
   storageKey = key;
-  lastStored = null;
-  unsaved.clear();
-  selection = [];
+  lastStored = undefined;
+  unsaved = unsavedByBucket.get(key) || new Map();
+  unsavedByBucket.delete(key);
+  selection = [...unsaved.values()].filter(Boolean);
   load();
   notify();
 }
 
+export function getStationScopeKey() {
+  return storageKey;
+}
+
+export function getPreviousSelectionIds() {
+  if (!storageKey) return [];
+  try {
+    const previous = JSON.parse(localStorage.getItem(accountKey) ?? '[]');
+    return Array.isArray(previous) ? [...new Set(previous.map(getPhotoId).filter(Boolean))] : [];
+  } catch {
+    return [];
+  }
+}
+
 export function signOutStation() {
-  try { if (storageKey) localStorage.removeItem(storageKey); } catch { /* Clear memory as well. */ }
+  try {
+    if (accountKey) {
+      const keys = Array.from({ length: localStorage.length }, (_, index) => localStorage.key(index));
+      localStorage.removeItem(accountKey);
+      for (const key of keys) {
+        if (key?.startsWith(accountKey + ':')) localStorage.removeItem(key);
+      }
+    }
+  } catch { /* Clear memory as well. */ }
   setStationUser(null);
 }
 

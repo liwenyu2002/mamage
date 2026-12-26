@@ -62,6 +62,7 @@ export default function ActivityLookup({ initialQuery = '', intent, photoIds = [
     : null);
   const [sources, setSources] = React.useState([]);
   const [checking, setChecking] = React.useState(false);
+  const [excerptDraft, setExcerptDraft] = React.useState(null);
   const confirmation = React.useRef(null);
   React.useLayoutEffect(() => () => confirmation.current?.abort(), []);
   const [preview, setPreview] = React.useState(null);
@@ -86,7 +87,7 @@ export default function ActivityLookup({ initialQuery = '', intent, photoIds = [
   }, [mode, search, byPhoto, photos]);
 
   const assetId = selected?.assetId;
-  const path = selected && `/events/${selected.id}/material?${assetId ? `assetId=${assetId}` : 'sources=1'}`;
+  const path = selected && `/events/${selected.id}/material?versioned=1&${assetId ? `assetId=${assetId}` : 'sources=1'}`;
   React.useEffect(() => {
     if (!selected) return;
     if (!selected.id || (direct && !assetId)) {
@@ -107,20 +108,24 @@ export default function ActivityLookup({ initialQuery = '', intent, photoIds = [
 
   // A link may have been removed or its confirmed version replaced during preview.
   async function confirmAppend() {
-    if (checking || !suffix || overLimit) return;
+    if (confirmation.current || !suffix || overLimit) return;
     const controller = new AbortController();
     confirmation.current = controller;
     setChecking(true);
     try {
-      const latest = await activityRequest(path, { signal: controller.signal });
+      const verifyPath = preview.version ? `${path}&ifVersion=${encodeURIComponent(preview.version)}` : path;
+      const latest = await activityRequest(verifyPath, { signal: controller.signal });
       if (controller.signal.aborted) return;
-      if (latest.text !== preview.text || latest.title !== preview.title || latest.url !== preview.url ||
-          latest.stale !== preview.stale || latest.hasOriginal !== preview.hasOriginal || latest.partial !== preview.partial) {
+      const unchanged = preview.version && latest.unchanged === true;
+      if (!unchanged && (latest.text !== preview.text || latest.title !== preview.title || latest.url !== preview.url ||
+          latest.stale !== preview.stale || latest.hasOriginal !== preview.hasOriginal || latest.partial !== preview.partial ||
+          (preview.version && latest.version && latest.version !== preview.version))) {
         if (!assetId) setSources(latest.sources || []);
         setPreview({ ...latest, changed: true });
         return;
       }
-      const selectedSources = assetId ? [{ id: assetId, url: latest.url }] : latest.sources || [];
+      const confirmed = unchanged ? preview : latest;
+      const selectedSources = assetId ? [{ id: assetId, url: confirmed.url }] : confirmed.sources || [];
       onAppend(suffix, selectedSources.map(source => ({
         eventId: selected.id, assetId: source.id, url: source.url,
       })));
@@ -128,6 +133,7 @@ export default function ActivityLookup({ initialQuery = '', intent, photoIds = [
     } catch (error) {
       if (!controller.signal.aborted) setPreview({ error: error.message || '资料已不可用，请重新选择' });
     } finally {
+      if (confirmation.current === controller) confirmation.current = null;
       if (!controller.signal.aborted) setChecking(false);
     }
   }
@@ -158,12 +164,23 @@ export default function ActivityLookup({ initialQuery = '', intent, photoIds = [
   }
 
   const text = preview?.text;
-  const suffix = text?.trim() ? (materialLength ? '\n\n' : '') + text : '';
+  const separator = materialLength ? '\n\n' : '';
+  const fullLength = materialLength + separator.length + (text?.length || 0);
+  const needsExcerpt = fullLength > materialLimit;
+  const canExcerpt = needsExcerpt && assetId && preview?.url;
+  const excerptInput = excerptDraft?.preview === preview ? excerptDraft.text : '';
+  const excerpt = excerptInput.trim();
+  const isExcerpt = Boolean(canExcerpt && excerpt && text.replace(/\r\n/g, '\n').includes(excerpt));
+  // The verifier requires the approved URL on its own line, even for an excerpt.
+  const material = needsExcerpt ? (isExcerpt ? excerpt + '\n\n' + preview.url : '') : text;
+  const suffix = material?.trim() ? separator + material : '';
   const total = materialLength + suffix.length;
   const overLimit = total > materialLimit;
   const footer = selected && <>
-    {suffix && <span className="activity-lookup-count" role={overLimit ? 'alert' : 'status'}>
-      {overLimit ? `超出 ${total - materialLimit} 字，可复制所需段落` : `追加后 ${total} / ${materialLimit} 字`}
+    {text?.trim() && <span className="activity-lookup-count" role={overLimit || needsExcerpt && !suffix ? 'alert' : 'status'}>
+      {overLimit ? `摘录和来源共超出 ${total - materialLimit} 字，请缩短选择`
+        : needsExcerpt && !suffix ? `超出 ${fullLength - materialLimit} 字，${canExcerpt ? '请复制一段原文到摘录框' : '请先选择一篇报道'}`
+          : `追加后 ${total} / ${materialLimit} 字`}
     </span>}
     {direct ? <Button onClick={onClose}>取消</Button> : <Button disabled={checking} onClick={backToResults}>返回选择</Button>}
     <Button type="primary" disabled={!suffix || overLimit || checking}
@@ -196,8 +213,17 @@ export default function ActivityLookup({ initialQuery = '', intent, photoIds = [
       {preview?.changed && <p role="alert">资料已变化，请重新核对后追加</p>}
       {!preview ? <p role="status">正在加载已确认资料…</p>
         : preview.error ? <p role="alert">{preview.error}</p>
-        : suffix ? <p className="activity-lookup-text">{text}</p>
-        : <p role="status">暂无已确认资料可追加</p>}
+        : text?.trim() ? <p className="activity-lookup-text">{text}</p>
+          : <p role="status">暂无已确认资料可追加</p>}
+      {canExcerpt && <>
+        <label className="activity-lookup-excerpt-label">
+          原文摘录
+          <textarea rows={4} value={excerptInput} disabled={checking}
+            className="activity-lookup-excerpt" placeholder="粘贴一段原文，追加时会保留来源"
+            onChange={event => setExcerptDraft({ preview, text: event.currentTarget.value })} />
+        </label>
+        {excerpt && !isExcerpt && <p role="alert">摘录须是当前原文中的连续段落。</p>}
+      </>}
     </section> : <>
       {writing && <SegmentedControl label="查找活动" value={mode} options={photos ? [{ value: 'photos', label: '按照片' }, ...SEARCH_MODES] : SEARCH_MODES}
         onChange={next => { if (next !== mode) updateKeyword('', next); }} />}

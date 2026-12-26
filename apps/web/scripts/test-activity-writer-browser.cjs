@@ -5,7 +5,10 @@ const { chromium } = createRequire(path.resolve(__dirname, '../../server/package
 const root = path.resolve(__dirname, '..');
 const origin = 'http://writer.test';
 const button = (page, name) => page.getByRole('button', { name, exact: true });
-const article = '/events/24/material?assetId=123';
+const materialPath = '/events/24/material';
+const article = materialPath + '?versioned=1&assetId=123';
+const originalVersion = 'a'.repeat(64);
+const changedVersion = 'b'.repeat(64);
 const original = '论坛报道\n出处：官网\nhttps://news.test/post\n确认时的原文';
 const summary = '次日报道\n未存原文，仅含摘要';
 
@@ -84,15 +87,26 @@ async function verify(browser, app, width) {
       if (removed) return route.fulfill({ status: 404, json: { message: '已移除' } });
       if (key === '/events?photoIds=34,35' && !matched) return route.fulfill({ json: { events: [] } });
       if (p.endsWith('/events')) return route.fulfill({ json: { events: [{ id: 24, name: '论坛', linkedCount: 2, albums: [] }] } });
-      if (key === '/events/24/material?sources=1') return route.fulfill({ json: {
-        text: '两篇报道要点', sources: [{ id: 123, title: '论坛报道'.repeat(30), channel: '官网', stale: true }, { id: 124, title: '次日报道' }],
-      } });
-      if (key === article && pending) return pending.promise.then(() => route.fulfill({ json: { text: original } }));
-      if (key === article && changed) return route.fulfill({ json: {
-        text: '重新确认的节选', title: '论坛报道', url: 'https://news.test/post', hasOriginal: true, partial: true,
-      } });
-      if (key === article) return route.fulfill({ json: { text: original, title: '论坛报道', url: 'https://news.test/post', hasOriginal: true, stale: true } });
-      if (key === '/events/24/material?assetId=124') return route.fulfill({ json: { text: summary, title: '次日报道', hasOriginal: false } });
+      if (p.endsWith(materialPath)) {
+        const assetId = url.searchParams.get('assetId');
+        const ifVersion = url.searchParams.get('ifVersion');
+        if (url.searchParams.get('versioned') !== '1') errors.push('资料请求缺少版本协商');
+        if (url.searchParams.get('sources') === '1') return route.fulfill({ json: {
+          text: '两篇报道要点', sources: [{ id: 123, title: '论坛报道'.repeat(30), channel: '官网', stale: true }, { id: 124, title: '次日报道' }],
+        } });
+        if (assetId === '124') return route.fulfill({ json: { text: summary, title: '次日报道', hasOriginal: false } });
+        if (assetId === '123') {
+          const preview = changed ? {
+            text: '重新确认的节选', title: '论坛报道', url: 'https://news.test/post',
+            hasOriginal: true, partial: true, version: changedVersion,
+          } : {
+            text: original, title: '论坛报道', url: 'https://news.test/post',
+            hasOriginal: true, stale: true, version: originalVersion,
+          };
+          const reply = () => route.fulfill({ json: ifVersion === preview.version ? { unchanged: true } : preview });
+          return pending ? pending.promise.then(reply) : reply();
+        }
+      }
       errors.push(key);
     }
     return route.fulfill({ json: { list: [] } });
@@ -125,6 +139,7 @@ async function verify(browser, app, width) {
 
   await page.goto(origin + '/direct');
   await append.click();
+  assert.equal(calls.at(-1), article + '&ifVersion=' + originalVersion);
   await field.waitFor();
   assert.equal(await field.inputValue(), '原材料\n\n' + original);
   await page.waitForFunction(() => JSON.parse(localStorage.fixture).formValues.sourceMaterial.includes('确认时的原文'));
@@ -160,11 +175,13 @@ async function verify(browser, app, width) {
   await append.click();
   await dialog.getByText(/资料已变化/).waitFor();
   await dialog.getByText('仅存部分原文').waitFor();
+  assert.equal(calls.at(-1), article + '&ifVersion=' + originalVersion);
   assert.equal(await field.inputValue(), '原材料');
   changed = false;
   pending = Promise.withResolvers();
   await append.click();
   await button(dialog, '正在核对资料…').waitFor();
+  assert.equal(calls.at(-1), article + '&ifVersion=' + changedVersion);
   await button(dialog, '取消').click();
   pending.resolve();
   pending = null;

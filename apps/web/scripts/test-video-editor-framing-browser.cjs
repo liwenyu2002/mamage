@@ -1,0 +1,361 @@
+const assert = require('node:assert/strict');
+const { execFileSync } = require('node:child_process');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const { test } = require('node:test');
+const webpack = require('webpack');
+const { chromium } = require('../../server/node_modules/playwright');
+const { probeVideo, renderProject } = require('../../server/lib/video_render');
+const { videoPublicationKey } = require('../src/utils/videoPublicationDraft.mjs');
+
+const draftKey = 'mamage_video_editor_project_v2:7:legacy';
+const origin = 'http://mamage-video.test';
+
+async function bundleEditor(dir) {
+  const entry = path.join(dir, 'entry.js');
+  const editor = path.join(__dirname, '../src/VideoEditor.jsx');
+  fs.writeFileSync(entry, `
+    import React from 'react';
+    import { createRoot } from 'react-dom/client';
+    import Editor from ${JSON.stringify(editor)};
+    const params = new URLSearchParams(location.search);
+    createRoot(document.getElementById('app')).render(React.createElement(Editor, {
+      userId: Number(params.get('user') || 7), workspaceId: params.get('workspace'),
+    }));
+  `);
+  const compiler = webpack({
+    mode: 'development',
+    devtool: false,
+    entry,
+    output: { path: dir, filename: 'editor.js', chunkFilename: 'chunk-[id].js' },
+    resolve: {
+      extensions: ['.js', '.jsx', '.ts', '.tsx', '.mjs'],
+      modules: [path.join(__dirname, '../node_modules')],
+    },
+    module: {
+      rules: [
+        { test: /\.[jt]sx?$/, exclude: /node_modules/, use: { loader: require.resolve('babel-loader'), options: {
+          babelrc: false, configFile: false, presets: [[require.resolve('@babel/preset-react'), { runtime: 'automatic' }], require.resolve('@babel/preset-typescript')],
+        } } },
+        { test: /\.css$/, use: [require.resolve('style-loader'), require.resolve('css-loader')] },
+      ],
+    },
+  });
+  await new Promise((resolve, reject) => compiler.run((error, stats) => compiler.close(closeError => {
+    if (error || closeError) reject(error || closeError);
+    else if (stats.hasErrors()) reject(new Error(stats.toString({ all: false, errors: true })));
+    else resolve();
+  })));
+}
+
+test('editor exports mixed album footage and recovers playback and separate platform drafts', { timeout: 30000 }, async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mamage-editor-fixture-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  await bundleEditor(dir);
+  const videoFile = path.join(dir, 'interview.webm');
+  execFileSync(process.env.FFMPEG_PATH || 'ffmpeg', [
+    '-v', 'error', '-f', 'lavfi', '-i', 'color=red:s=640x360:r=25:d=3',
+    '-f', 'lavfi', '-i', 'sine=frequency=600:duration=3', '-c:a', 'libopus',
+    '-vf', 'drawbox=x=320:y=0:w=320:h=360:color=blue:t=fill', '-c:v', 'libvpx-vp9', '-deadline', 'realtime', videoFile,
+  ], { timeout: 10000 });
+
+  const portraitFile = path.join(dir, 'portrait.webm');
+  const photoFile = path.join(dir, 'scene.jpg');
+  const outputPath = path.join(dir, 'album-portrait.mp4');
+  const ffmpeg = process.env.FFMPEG_PATH || 'ffmpeg';
+  execFileSync(ffmpeg, ['-v', 'error', '-f', 'lavfi', '-i', 'color=green:s=360x640:r=25:d=3',
+    '-c:v', 'libvpx-vp9', '-deadline', 'realtime', portraitFile], { timeout: 10000 });
+  execFileSync(ffmpeg, ['-v', 'error', '-i', videoFile, '-frames:v', '1', photoFile], { timeout: 10000 });
+
+  const browser = await chromium.launch();
+  try {
+    const page = await browser.newPage({ viewport: { width: 1400, height: 900 } });
+    page.setDefaultTimeout(4500);
+    const errors = [], publicationChunks = [], savedPayloads = [];
+    let playbackReady = false, albumPlaybackReady = false, savedProject, exportOptions;
+    const audioProbeInputs = [null, portraitFile, videoFile];
+    page.on('pageerror', error => errors.push(error.message));
+    await page.route('**/*', async route => {
+      const url = new URL(route.request().url());
+      if (url.origin !== origin) return route.abort();
+      if (url.pathname === '/') return route.fulfill({ contentType: 'text/html', body: '<!doctype html><meta charset="utf-8"><div class="mamage-toast-root"><div role="alert"></div><div role="status"></div></div><div id="app"></div><script src="/editor.js"></script>' });
+      if (url.pathname === '/editor.js') return route.fulfill({ path: path.join(dir, 'editor.js'), contentType: 'text/javascript' });
+      if (/^\/chunk-[.\w-]+\.js$/.test(url.pathname)) {
+        if (url.pathname.startsWith('/chunk-video-publication')) publicationChunks.push(url.pathname);
+        return route.fulfill({ path: path.join(dir, path.basename(url.pathname)), contentType: 'text/javascript' });
+      }
+      if (['POST', 'PUT'].includes(route.request().method())) savedPayloads.push(route.request().postData());
+      if (url.pathname === '/interview.webm') return playbackReady
+        ? route.fulfill({ status: 403, body: 'expired playback URL' })
+        : route.fulfill({ path: videoFile, contentType: 'video/webm' });
+      if (url.pathname === '/ready.webm') return route.fulfill({ path: videoFile, contentType: 'video/webm' });
+      if (url.pathname === '/api/video-projects/assets' && url.searchParams.has('probeAudioFor')) {
+        assert.equal(url.searchParams.get('probeAudioFor'), '8');
+        const input = audioProbeInputs.shift();
+        return input
+          ? route.fulfill({ json: { hasAudio: (await probeVideo(input)).hasAudio } })
+          : route.fulfill({ status: 422, json: { error: 'VIDEO_AUDIO_UNVERIFIED' } });
+      }
+      if (url.pathname === '/api/video-projects/assets') return route.fulfill({ json: {
+        assets: playbackReady ? [{ id: '8', assetId: '8', url: '/ready.webm' }] : [],
+      } });
+      if (url.pathname === '/api/projects/list') return route.fulfill({ json: { list: [{ id: 42, name: '现场相册' }] } });
+      if (url.pathname === '/api/photos') return route.fulfill({ json: { list: [
+        { id: 21, projectId: 42, type: 'video', title: '现场横拍', url: '/gallery-landscape.webm', duration: 3 },
+        { id: 22, projectId: 42, type: 'video', title: '现场竖拍', url: '/gallery-original.webm', duration: 3,
+          ...(albumPlaybackReady ? { playbackUrl: '/gallery-ready.webm' } : { processingStatus: 'transcoding' }) },
+        { id: 23, projectId: 42, type: 'photo', title: '现场照片', url: '/scene.jpg' },
+      ], hasMore: false } });
+      if (url.pathname === '/scene.jpg') return route.fulfill({ path: photoFile, contentType: 'image/jpeg' });
+      if (url.pathname === '/gallery-landscape.webm') return route.fulfill({ path: videoFile, contentType: 'video/webm' });
+      if (url.pathname === '/gallery-original.webm' && albumPlaybackReady) return route.fulfill({ status: 403, body: 'expired raw URL' });
+      if (['/gallery-original.webm', '/gallery-ready.webm'].includes(url.pathname)) {
+        return route.fulfill({ path: portraitFile, contentType: 'video/webm' });
+      }
+      if (url.pathname === '/api/video-projects' && route.request().method() === 'GET') {
+        return route.fulfill({ json: { projects: [] } });
+      }
+      if (url.pathname === '/api/video-projects' || url.pathname === '/api/video-projects/1') {
+        savedProject = route.request().postDataJSON().project;
+        return route.fulfill({ json: { project: { id: '1', version: route.request().method() === 'POST' ? 1 : 2 } } });
+      }
+      if (url.pathname === '/api/video-projects/1/render') {
+        exportOptions = route.request().postDataJSON();
+        const result = await renderProject({
+          project: savedProject, outputPath, options: exportOptions,
+          assetRows: [videoFile, portraitFile].map((storage_path, index) => ({
+            id: 'production-42-' + (21 + index), storage_path, duration_seconds: 3, has_audio: 0,
+          })),
+        });
+        return route.fulfill({ json: { job: { id: '1', status: 'completed', progress: 100, outputUrl: '/album-portrait.mp4',
+          stage: result.captionWarning || '字幕已烧录，可选字幕轨已保留',
+        } } });
+      }
+      return route.abort();
+    });
+    await page.addInitScript(key => {
+      Object.defineProperty(navigator, 'clipboard', { configurable: true, value: {
+        writeText: async value => { window.videoFixtureClipboard = value; },
+      } });
+      const write = Storage.prototype.setItem;
+      Storage.prototype.setItem = function (name, value) {
+        if (window.blockPublicationWrites && name.startsWith('mamage_video_publication_v1:')) {
+          throw new DOMException('fixture storage quota exceeded', 'QuotaExceededError');
+        }
+        return write.call(this, name, value);
+      };
+      if (location.search || localStorage.getItem(key)) return;
+      localStorage.setItem(key, JSON.stringify({
+        name: '旧版采访草稿',
+        sources: [{ id: 'source', assetId: '8', name: '采访原片', url: '/interview.webm', duration: 3, hasAudio: false, analysis: {
+          transcript: { status: 'done', segments: [
+            { start: 0.5, end: 2, text: '这是会尝' }, { start: 2.1, end: 2.9, text: '没选中的另一句话' },
+          ] },
+        } }],
+        clips: [{ id: 'legacy', sourceId: 'source', assetId: '8', inPoint: 0, outPoint: 1 }],
+        captions: [{ id: 'legacy-caption', start: 0, end: 0.5, text: '保留的旧字幕' }],
+      }));
+    }, draftKey);
+    await page.goto(origin);
+    const preview = page.locator('.ve-preview');
+    const player = preview.locator('video');
+    await player.waitFor();
+    await page.waitForFunction(() => {
+      const video = document.querySelector('.ve-preview video');
+      return video?.videoWidth === 640 && video.videoHeight === 360;
+    });
+    assert.equal(await player.evaluate(video => getComputedStyle(video).objectFit), 'contain');
+    assert.equal(await preview.locator('.ve-preview-caption').innerText(), '保留的旧字幕');
+    await page.getByRole('button', { name: '9:16', exact: true }).click();
+    await page.getByLabel('画面构图').selectOption('cover');
+    await page.getByRole('slider', { name: '主体水平位置' }).press('End');
+    assert.deepEqual(await player.evaluate(video => {
+      const { objectFit, objectPosition } = getComputedStyle(video);
+      return [objectFit, objectPosition];
+    }), ['cover', '100% 50%']);
+    for (const width of [1400, 390]) {
+      await page.setViewportSize({ width, height: 900 });
+      const size = await preview.boundingBox();
+      assert.ok(size.x >= 0 && size.x + size.width <= width + 1, JSON.stringify(size));
+      assert.ok(Math.abs(size.width / size.height - 9 / 16) < 0.005, `portrait preview matches the output geometry at ${width}px: ${JSON.stringify(size)}`);
+    }
+    await page.setViewportSize({ width: 1400, height: 900 });
+
+    await page.locator('.ve-media-card').filter({ hasText: '采访原片' }).click();
+    const addAudio = page.getByRole('button', { name: '＋ 音频轨', exact: true });
+    const audioTrack = page.locator('.ve-audio-track button');
+    await addAudio.click();
+    await page.getByText('暂时无法确认此素材的音轨，请稍后重试', { exact: true }).waitFor();
+    assert.equal(await audioTrack.count(), 0);
+    await addAudio.click();
+    await page.getByText('这个素材没有音频轨', { exact: true }).waitFor();
+    assert.equal(await audioTrack.count(), 0);
+    await addAudio.click();
+    await audioTrack.waitFor();
+    assert.equal(audioProbeInputs.length, 0);
+    await page.getByRole('button', { name: '↶', exact: true }).click();
+    await audioTrack.waitFor({ state: 'detached' });
+
+    const transcriptButton = page.locator('.ve-media-list button.ve-transcript-open');
+    assert.equal(await transcriptButton.count(), 1, JSON.stringify({
+      errors, media: await page.locator('.ve-media-list').allTextContents(),
+    }));
+    assert.equal(await transcriptButton.getAttribute('aria-label'), '从「采访原片」按原话选段');
+    await transcriptButton.click();
+    assert.deepEqual(errors, []);
+    await page.getByRole('button', { name: /这是会尝/ }).click();
+    await page.getByRole('button', { name: '加入时间线和原话字幕' }).click();
+    assert.equal(await page.locator('.ve-caption-track .is-transcript').count(), 1);
+    assert.equal(await player.evaluate(video => getComputedStyle(video).objectFit), 'contain', 'the second cut keeps its own framing');
+    await page.getByLabel('速度').selectOption('2');
+    await page.getByRole('button', { name: '校对原话字幕', exact: true }).click();
+    const dialog = page.getByRole('dialog', { name: '校对原话字幕' });
+    await dialog.getByText('成片 1.00 至 1.75 秒，随片段裁切和变速调整。').waitFor();
+    assert.equal(await dialog.getByLabel('原始转写').inputValue(), '这是会尝');
+    await dialog.getByLabel('字幕内容').fill('这是会场');
+    await dialog.getByRole('button', { name: '应用' }).click();
+    await preview.getByText('这是会场').waitFor();
+    assert.deepEqual(publicationChunks, [], 'publication must not load before the editor opens it');
+    await page.getByRole('button', { name: '发布文案', exact: true }).click();
+    const publication = page.getByRole('dialog', { name: '发布文案' });
+    const text = publication.getByLabel('正文', { exact: true });
+    const platform = publication.getByLabel('发布平台');
+    await platform.selectOption('xiaohongshu');
+    assert.equal(publicationChunks.length, 1);
+    const title = publication.getByRole('textbox', { name: '标题', exact: true });
+    assert.equal(await title.inputValue(), '采访原片');
+    assert.equal(await text.inputValue(), '这是会场');
+    await publication.getByText('文案出处（2）', { exact: true }).click();
+    await publication.getByText('这是会尝', { exact: true }).waitFor();
+    await publication.getByText(/成片 00:01\.000–00:01\.750.*原片《采访原片》 00:00\.500–00:02\.000/).waitFor();
+    await publication.getByRole('button', { name: '复制出处', exact: true }).click();
+    assert.match(await page.evaluate(() => window.videoFixtureClipboard), /原片《采访原片》 00:00\.500–00:02\.000\n这是会尝/);
+    await publication.getByText('从成片补充', { exact: true }).click();
+    const additional = publication.locator('li').filter({ hasText: '保留的旧字幕' });
+    await additional.getByRole('button', { name: '加入正文', exact: true }).click();
+    assert.match(await text.inputValue(), /保留的旧字幕$/);
+    assert.equal(await publication.getByText('没选中的另一句话', { exact: true }).count(), 0);
+
+    const socialTitle = '采访现场';
+    const socialText = '这是会场。';
+    const topics = '#ICAIS #校园 #采访 #现场 #视频 #剪辑 #活动';
+    await title.fill(socialTitle);
+    await publication.getByRole('button', { name: '复制标题', exact: true }).click();
+    assert.equal(await page.evaluate(() => window.videoFixtureClipboard), socialTitle);
+    await page.evaluate(() => { window.blockPublicationWrites = true; });
+    await text.fill(socialText);
+    await publication.getByLabel('话题', { exact: true }).fill(topics);
+    await publication.getByText(/7 个话题/).waitFor();
+    await publication.getByRole('button', { name: '复制正文与话题', exact: true }).click();
+    assert.equal(await page.evaluate(() => window.videoFixtureClipboard), `${socialText}\n\n${topics}`);
+    await platform.selectOption('douyin');
+    assert.equal(await title.count(), 0);
+    assert.equal(await text.inputValue(), '采访原片\n\n这是会场');
+    assert.equal(await publication.getByLabel('话题', { exact: true }).inputValue(), '');
+    await page.evaluate(() => { window.blockPublicationWrites = false; });
+    const douyinText = '用于抖音的现场视频';
+    await text.fill(douyinText);
+    await publication.getByText('小红书文案未保存到本机。', { exact: true }).waitFor();
+    assert.equal(await page.evaluate(() => window.dispatchEvent(new Event('beforeunload', { cancelable: true }))), false);
+    await publication.getByRole('button', { name: '取消', exact: true }).click();
+    await page.getByText('仍有未保存的文案', { exact: true }).waitFor();
+    await page.getByRole('button', { name: '继续编辑', exact: true }).click();
+    await publication.getByRole('button', { name: '重试保存', exact: true }).click();
+    await publication.getByText('小红书文案未保存到本机。', { exact: true }).waitFor({ state: 'hidden' });
+    assert.equal(await page.evaluate(() => window.dispatchEvent(new Event('beforeunload', { cancelable: true }))), true);
+    await publication.getByRole('button', { name: '取消', exact: true }).click();
+    await page.getByRole('button', { name: '立即保存', exact: true }).click();
+    await page.waitForFunction(key => Boolean(JSON.parse(localStorage.getItem(key))?.serverProjectId), draftKey);
+
+    playbackReady = true;
+    await page.reload();
+    await page.waitForFunction(() => {
+      const video = document.querySelector('.ve-preview video');
+      return video?.getAttribute('src') === '/ready.webm' && video.videoWidth === 640;
+    });
+    await page.locator('.ve-caption-track .is-transcript', { hasText: '这是会场' }).waitFor();
+    const saved = await page.evaluate(key => JSON.parse(localStorage.getItem(key)), draftKey);
+    assert.equal(saved.clips[0].framing.x, 1);
+    assert.equal(saved.clips[1].transcriptCue.correctedText, '这是会场');
+    assert.equal(saved.clips[1].transcriptCue.text, '这是会尝');
+    await page.getByRole('button', { name: '发布文案', exact: true }).click();
+    await platform.selectOption('xiaohongshu');
+    assert.equal(await title.inputValue(), socialTitle);
+    assert.equal(await text.inputValue(), socialText);
+    assert.equal(await publication.getByLabel('话题', { exact: true }).inputValue(), topics);
+    await platform.selectOption('douyin');
+    assert.equal(await text.inputValue(), douyinText);
+    assert.ok(savedPayloads.every(payload => !payload?.includes('#ICAIS')), 'publication text is not part of project requests');
+
+    await publication.getByRole('button', { name: '取消', exact: true }).click();
+    await page.getByRole('button', { name: '新建工程', exact: true }).click();
+    await page.getByRole('button', { name: '发布文案', exact: true }).click();
+    await platform.selectOption('xiaohongshu');
+    assert.equal(await text.inputValue(), '');
+    for (const otherScope of ['?user=8', '?workspace=12']) {
+      await page.goto(origin + '/' + otherScope);
+      await page.getByRole('button', { name: '发布文案', exact: true }).click();
+      await platform.selectOption('xiaohongshu');
+      assert.equal(await text.inputValue(), '');
+    }
+
+    // Seed a pre-title draft in a separate workspace without colliding with the revisions above.
+    const legacyWorkspace = '14';
+    await page.evaluate(({ editorKey, publicationKey, project }) => {
+      localStorage.setItem(editorKey, JSON.stringify(project));
+      localStorage.setItem(publicationKey, JSON.stringify({
+        xiaohongshu: { body: '旧标题\n\n旧正文', topics: '旧话题', references: [] },
+      }));
+    }, {
+      editorKey: `mamage_video_editor_project_v2:7:${legacyWorkspace}`,
+      publicationKey: videoPublicationKey(7, legacyWorkspace, saved.serverProjectId),
+      project: saved,
+    });
+    await page.goto(origin + '/?workspace=' + legacyWorkspace);
+    await page.getByRole('button', { name: '发布文案', exact: true }).click();
+    await platform.selectOption('xiaohongshu');
+    assert.equal(await title.inputValue(), '');
+    assert.equal(await text.inputValue(), '旧标题\n\n旧正文');
+    await publication.getByRole('button', { name: '复制正文与话题', exact: true }).click();
+    assert.equal(await page.evaluate(() => window.videoFixtureClipboard), '旧标题\n\n旧正文\n\n#旧话题');
+    await publication.getByRole('button', { name: '取消', exact: true }).click();
+
+    await page.goto(origin + '/?workspace=15');
+    await page.getByRole('button', { name: '＋ 相册', exact: true }).click();
+    await page.getByRole('checkbox', { name: /现场相册/ }).check();
+    await page.getByRole('button', { name: '仅载入', exact: true }).click();
+    await page.getByText('视频转码中', { exact: true }).waitFor();
+    assert.equal(await page.locator('.ve-media-card').count(), 2, 'still photos are excluded from the video timeline');
+    await page.getByRole('button', { name: /现场横拍/ }).dblclick();
+    await page.getByRole('button', { name: /现场竖拍/ }).dblclick();
+    await page.getByRole('button', { name: '9:16', exact: true }).click();
+    await page.getByLabel('画面构图').selectOption('cover');
+    await page.getByPlaceholder(/添加字幕/).fill('现场采访：原话字幕');
+    await page.getByRole('button', { name: '＋ 字幕', exact: true }).click();
+    const burnCaptions = page.getByRole('checkbox', { name: '烧录字幕' });
+    assert.equal(await burnCaptions.isChecked(), false);
+    await burnCaptions.check();
+    await page.getByRole('button', { name: 'FFmpeg 导出' }).click();
+    await page.getByRole('link', { name: '下载 MP4' }).waitFor();
+    assert.equal(exportOptions.burnCaptions, true);
+    await page.getByText(/已保留.*字幕轨|字幕已烧录/).waitFor();
+    const exported = JSON.parse(execFileSync(process.env.FFPROBE_PATH || 'ffprobe', [
+      '-v', 'error', '-select_streams', 'v:0', '-show_entries', 'stream=width,height,duration', '-of', 'json', outputPath,
+    ], { encoding: 'utf8', timeout: 10000 })).streams[0];
+    assert.deepEqual([exported.width, exported.height, Number(exported.duration)], [1080, 1920, 6]);
+
+    albumPlaybackReady = true;
+    await page.goto(origin + '/?workspace=12');
+    await page.goto(origin + '/?workspace=15');
+    await page.getByRole('button', { name: /现场竖拍.*00:00 到/ }).press('Enter');
+    await page.waitForFunction(() => {
+      const video = document.querySelector('.ve-preview video');
+      return video?.getAttribute('src') === '/gallery-ready.webm' && video.videoHeight === 640;
+    });
+    await page.getByText('视频转码中', { exact: true }).waitFor({ state: 'hidden' });
+    assert.deepEqual(errors, []);
+  } finally {
+    await browser.close();
+  }
+});

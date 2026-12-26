@@ -11,7 +11,7 @@ function MoveButton({ name, step, disabled, onMove }) {
   </button>;
 }
 
-function OrderList({ items, onMove, onUnpin }) {
+export function OrderList({ items, onMove, onUnpin }) {
   return <div className="acp-pins-order">{items.map((item, index) => {
     const id = String(item.key ?? item.id);
     return <div key={id}>
@@ -28,7 +28,7 @@ const CHOICE_PAGE = 40;
 const PIN_CHECKBOX = 'input[type="checkbox"]';
 const REMOVE_PIN = '[data-pin-remove]';
 
-function PinChoices({ options, pins, onMove, onToggle }) {
+export function PinChoices({ options, pins, onMove, onToggle }) {
   const [query, setQuery] = React.useState('');
   const [limit, setLimit] = React.useState(CHOICE_PAGE);
   const root = React.useRef(null);

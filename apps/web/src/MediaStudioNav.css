@@ -23,6 +23,15 @@
 
 .media-studio-menu a { color: inherit; text-decoration: none; }
 
+.media-studio-station-slot { display: none; }
+
+@media (max-width: 900px) {
+  .media-studio-nav { width: 100%; box-sizing: border-box; }
+  .media-studio-station-slot { display: block; flex: 0 0 44px; margin-inline-start: auto; }
+  .media-studio-station-slot .is-studio-nav .station-trigger { height: 40px; }
+  .media-studio-trigger { min-width: 0; }
+}
+
 @media (max-width: 768px) {
   .media-studio-nav { margin-bottom: 7px; gap: 8px; }
 }

@@ -1,30 +1,21 @@
 const fs = require('node:fs');
 const path = require('node:path');
-const http = require('node:http');
 const assert = require('node:assert/strict');
 const { createRequire } = require('node:module');
 const serverRequire = createRequire(path.resolve(__dirname, '../../server/package.json'));
 const { chromium } = serverRequire('playwright');
 const sharp = serverRequire('sharp');
-const dist = process.env.MAMAGE_SEARCH_QA_DIST || path.resolve(__dirname, '../dist');
-const artifactDir = process.env.MAMAGE_SEARCH_QA_DIR;
+const { fixtureArtifacts, fixtureDist, openOfflineWeb } = require('./fixtures/offline-web.cjs');
+const dist = fixtureDist('MAMAGE_SEARCH_QA_DIST');
+const artifactDir = fixtureArtifacts('scoped-search');
 
 async function main() {
-  if (artifactDir) fs.mkdirSync(artifactDir, { recursive: true });
   const image = await sharp({ create: { width: 800, height: 600, channels: 3, background: '#becfc4' } }).jpeg().toBuffer();
-  const server = http.createServer((req, res) => {
-    const file = path.join(dist, new URL(req.url, 'http://fixture.test').pathname);
-    const target = file.startsWith(dist + path.sep) && fs.existsSync(file) && fs.statSync(file).isFile() ? file : path.join(dist, 'index.html');
-    res.setHeader('Content-Type', target.endsWith('.js') ? 'application/javascript' : target.endsWith('.css') ? 'text/css' : 'text/html');
-    fs.createReadStream(target).pipe(res);
-  });
-  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
-  const base = `http://127.0.0.1:${server.address().port}`;
-  const browser = await chromium.launch({ headless: true });
+  const { base, browser, close } = await openOfflineWeb(chromium, dist);
   const results = [];
   try {
     for (const style of ['glass', 'classic']) for (const width of [1440, 390]) {
-      const context = await browser.newContext({ viewport: { width, height: 900 } });
+      const context = await browser.newContext({ serviceWorkers: 'block', viewport: { width, height: 900 } });
       await context.addInitScript(style => {
         localStorage.setItem('mamage_jwt_token', 'isolated-fixture');
         localStorage.setItem('mamage-folder-style:v1:7', style);
@@ -44,7 +35,8 @@ async function main() {
       const desktop = { albums, groups, scope: { userId: 7, organizationId: 2, unitId: 1 }, preferences: { pins: [], recentItems: [], colors: {}, dismissed: [] },
         canOrganize: false, canDeleteFolders: false, workspaceRevision: 1, userRevision: 1 };
       const requests = [], errors = [];
-      let writes = 0, releaseSlow, interruptNextPage = true, interruptAlbumPage = true, failAlbumRestore = false, pendingAnalysis = true;
+      let writes = 0, releaseSlow, interruptNextPage = true, interruptAlbumPage = true, failAlbumRead = false, pendingAnalysis = true;
+      let galleryReads = 0;
       await context.route('**/api/**', async route => {
         const req = route.request(), url = new URL(req.url()), p = url.pathname;
         if (p.startsWith('/api/image/')) return route.fulfill({ contentType: 'image/jpeg', body: image });
@@ -55,7 +47,8 @@ async function main() {
           requests.push({ ...params, unitHeader: req.headers()['x-mamage-unit-id'] });
           if (params.q === '慢查询') await new Promise(resolve => { releaseSlow = resolve; });
           const progressQuery = params.q === '待分析横幅' && Boolean(params.projectId);
-          const selected = progressQuery && pendingAnalysis ? [] : params.projectId ? photos.filter(photo => photo.projectId === Number(params.projectId))
+          const wrongScope = params.q === '范围异常';
+          const selected = wrongScope ? [photos[2]] : progressQuery && pendingAnalysis ? [] : params.projectId ? photos.filter(photo => photo.projectId === Number(params.projectId))
             : params.folderId === 'smart' ? [photos[0]] : params.folderId === 'empty' ? [] : params.folderId === 'opening' ? [photos[1]]
               : params.folderId === 'events' ? [photos[0], photos[1], photos[3]] : photos;
           const page = Number(params.page || 1), batchSize = params.projectId ? 1 : 2;
@@ -71,7 +64,7 @@ async function main() {
           if (progressQuery) { search.chips = ['内容：横幅']; search.aiUsed = false; }
           if (progressQuery && pendingAnalysis) search.analysisProgress = {visiblePhotos:4, pendingPhotos:2};
           if (params.q === '等待核验') search.visual = {pending:1, uncertain:0, retryAfterMs:1000};
-          if (params.q === '范围异常') search.scope = { type: 'workspace' };
+          if (wrongScope) search.scope = { type: 'workspace' };
           if (params.projectId && page === 2 && interruptAlbumPage) {
             interruptAlbumPage = false;
             const partial = { ...list[0], id: 19, description: '中断前的临时结果' };
@@ -91,8 +84,11 @@ async function main() {
         else if (p === '/api/projects/list') data = { list: albums, total: 3, hasMore: false };
         else if (p === '/api/projects') data = albums;
         else if (p === '/api/projects/import-status') data = { statuses: {} };
-        else if (p === '/api/projects/9001' && failAlbumRestore) return route.fulfill({ status: 503, json: { message: 'temporary outage' } });
-        else if (p === '/api/projects/9001') data = { ...albums[0], images:[null,photos[0].url,photos[3].url], photo_ids:[999,11,14], photos:[photos[3],photos[0]] };
+        else if (p === '/api/projects/9001') {
+          galleryReads++;
+          if (failAlbumRead) return route.fulfill({ status: 503, json: { message: '模拟相册读取失败' } });
+          data = { ...albums[0], images:[null,photos[0].url,photos[3].url], photo_ids:[999,11,14], photos:[photos[3],photos[0]] };
+        }
         else if (/^\/api\/projects\/\d+$/.test(p)) data = albums.find(album => album.id === Number(p.split('/').at(-1))) || {};
         else if (/^\/api\/photos\/\d+$/.test(p)) data = photos.find(photo => photo.id === Number(p.split('/').at(-1))) || {};
         return route.fulfill({ contentType: 'application/json', body: JSON.stringify(data) });
@@ -196,19 +192,47 @@ async function main() {
       await page.getByRole('alert').filter({hasText:'登录账号已切换'}).waitFor({timeout:5000});
       assert.equal(await page.locator('.detail-photo-item').count(), 0);
       assert.equal(requests.filter(request => request.q === '等待核验').length, 1);
-      await albumInput.fill('范围异常'); await albumInput.press('Enter');
-      await page.locator('.detail-header--search-only').getByRole('alert').waitFor();
-      assert.equal(await page.locator('.detail-photo-item').count(),0, 'A response explicitly scoped to the workspace cannot populate an album search');
-      failAlbumRestore = true;
-      await page.locator('.mamage-search-clear').click();
-      await albumFailure.getByText('恢复全部照片失败，请重试').waitFor();
-      assert.equal(await page.locator('.detail-photo-item').count(), 0);
-      const searchesBeforeRestore = requests.length;
-      failAlbumRestore = false;
-      await albumFailure.getByRole('button', {name:'重试'}).click();
+      const albumUrl = base + '/?folder=events&projectId=9001';
+      const wrongScopeStart = requests.length;
+      // A scope change revokes the open gallery. Reopen it with a fresh fixture session.
+      await page.goto(albumUrl + '&q=' + encodeURIComponent('范围异常'));
+      await waitRequest(wrongScopeStart, request => request.q === '范围异常' && request.projectId === '9001');
+      await page.getByRole('alert').filter({ hasText: '检索范围已变化或无权访问' }).waitFor();
+      assert.equal(await page.locator('.detail-photo-item').count(), 0,
+        'A response explicitly scoped to the workspace cannot populate an album search');
+
+      // Clearing search restores the complete gallery already loaded for this session.
+      await page.goto(albumUrl);
+      const galleryItems = page.locator('.detail-photo-item');
+      const galleryIds = () => galleryItems.evaluateAll(items => items.map(item => item.getAttribute('data-photo-id')));
       await page.waitForFunction(() => document.querySelectorAll('.detail-photo-item').length === 2);
+      assert.deepEqual(await galleryIds(), ['11', '14']);
+      await albumInput.fill('甲老师发言');
+      await albumInput.press('Enter');
+      await page.locator('.detail-photo-item .search-match-evidence').first().waitFor();
+      assert.deepEqual(await galleryIds(), ['11']);
+      const readsBeforeClear = galleryReads;
+      const searchesBeforeClear = requests.length;
+      await page.locator('.mamage-search-clear').click();
+      await page.waitForFunction(() => document.querySelectorAll('.detail-photo-item').length === 2);
+      assert.deepEqual(await galleryIds(), ['11', '14']);
       assert.equal(await page.locator('.detail-header--search-only').count(), 0);
-      assert.equal(requests.length, searchesBeforeRestore, 'Restoring the gallery should read the album itself');
+      assert.equal(galleryReads, readsBeforeClear, 'Clearing search restores the gallery snapshot without making another request');
+      assert.equal(requests.length, searchesBeforeClear);
+
+      // Retry a real gallery read failure, independently of the snapshot restore.
+      failAlbumRead = true;
+      await page.goto(albumUrl);
+      const retryGallery = page.getByRole('button', { name: '重试加载相册', exact: true });
+      await retryGallery.waitFor();
+      assert.equal(await galleryItems.count(), 0);
+      const failedReads = galleryReads;
+      failAlbumRead = false;
+      await retryGallery.click();
+      await page.waitForFunction(() => document.querySelectorAll('.detail-photo-item').length === 2);
+      assert.deepEqual(await galleryIds(), ['11', '14']);
+      assert.equal(galleryReads, failedReads + 1);
+      assert.equal(requests.length, searchesBeforeClear, 'Gallery retries never replay the search');
 
       await page.goto(base, { waitUntil: 'domcontentloaded' }); await page.locator('.album-desktop').waitFor();
       await openFolder('活动');
@@ -260,6 +284,6 @@ async function main() {
     }
     console.log(JSON.stringify({ status: 'passed', cases: results }));
     if (artifactDir) fs.writeFileSync(path.join(artifactDir, 'browser-qa.json'), JSON.stringify(results, null, 2));
-  } finally { await browser.close(); await new Promise(resolve => server.close(resolve)); }
+  } finally { await close(); }
 }
 main().catch(error => { console.error(error); process.exitCode = 1; });

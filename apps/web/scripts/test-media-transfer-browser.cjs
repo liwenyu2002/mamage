@@ -1,0 +1,796 @@
+const assert = require('node:assert/strict');
+const path = require('node:path');
+const { createRequire } = require('node:module');
+const { test, before, after } = require('node:test');
+
+const root = path.resolve(__dirname, '..');
+const { chromium } = createRequire(path.join(root, '../server/package.json'))('playwright');
+const origin = 'http://media-transfer.test';
+const draftBase = 'mamage.aiNewsWriter.draft.v2:7:11';
+const workflowBase = 'mamage.wechat.workflow.v1:7:11';
+const priorId = 'prior-wechat';
+const priorTitle = '已有公众号独立稿';
+const priorBody = '这份旧稿必须保留，取消传稿或确认新稿均不能覆盖它。';
+const articlePrefix = draftBase + ':article:';
+const button = (scope, name) => scope.getByRole('button', { name, exact: true });
+const textbox = (scope, name) => scope.getByRole('textbox', { name, exact: true });
+
+let app, browser;
+
+before(async () => {
+  // Bundle the actual App in memory with no environment files, sign-in or server.
+  const { build } = await import('vite');
+  const { output } = await build({ root, configFile: false, envFile: false, publicDir: false, logLevel: 'error',
+    build: { write: false, minify: false, cssCodeSplit: false, rolldownOptions: { input: path.join(root, 'src/index.jsx') } },
+  });
+  const styles = output.filter(file => file.fileName.endsWith('.css'))
+    .map(file => `<link rel="stylesheet" href="/${file.fileName}">`).join('');
+  const entry = output.find(file => file.isEntry).fileName;
+  app = {
+    html: `<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">${styles}<div id="root"></div><div class="mamage-toast-root"><div role="alert"></div><div role="status"></div></div><script type="module" src="/${entry}"></script>`,
+    files: new Map(output.map(file => ['/' + file.fileName, file])),
+  };
+  browser = await chromium.launch();
+});
+
+after(async () => { await browser?.close(); });
+
+async function setup(t, { seedWechat = false, drafts = [], routeFixture } = {}) {
+  const context = await browser.newContext({ serviceWorkers: 'block', viewport: { width: 1400, height: 900 } });
+  const page = await context.newPage();
+  page.setDefaultTimeout(7500);
+  const errors = [], external = [], mutations = [], generation = [];
+  t.after(async () => {
+    await context.close();
+    assert.deepEqual(external, [], 'App must stay within the intercepted fixture origin');
+    assert.deepEqual(generation, [], 'direct editing and transfers must never generate or poll a task');
+    assert.deepEqual(mutations, [], 'this flow must make no backend writes');
+    assert.deepEqual(errors, [], 'App must complete without browser errors');
+  });
+  page.on('pageerror', error => errors.push(error.message));
+  await context.addInitScript(({ entries }) => {
+    const get = Storage.prototype.getItem;
+    Storage.prototype.getItem = function (key) {
+      return key === 'mamage_jwt_token' ? true : get.call(this, key);
+    };
+    if (!sessionStorage.getItem('media-transfer-seeded')) {
+      for (const [key, value] of entries) if (localStorage.getItem(key) === null) localStorage.setItem(key, JSON.stringify(value));
+      sessionStorage.setItem('media-transfer-seeded', '1');
+    }
+  }, { entries: seedWechat ? [
+    [`${workflowBase}:active-article`, priorId],
+    [`${workflowBase}:article:${priorId}`, { mode: 'ai', stage: 'content' }],
+    [articlePrefix + priorId, { activeChannelKey: 'wechat_article', selectedChannels: ['wechat_article'],
+      channelContent: { wechat_article: { title: priorTitle, markdownText: priorBody, manual: true } } }],
+  ] : drafts });
+  await context.route('**/*', route => {
+    const req = route.request(), url = new URL(req.url()), pathname = url.pathname;
+    if (url.origin !== origin) {
+      external.push(url.origin);
+      return route.abort();
+    }
+    if (/^\/api\/ai\/news\/(?:generate|batches|jobs)(?:\/|$)|^\/api\/wechat-compositions\/(?:layout|revision|content-template)(?:\/|$)/.test(pathname)) {
+      generation.push(`${req.method()} ${pathname}`);
+      return route.fulfill({ status: 501, json: { message: 'Unexpected generation request' } });
+    }
+    if (req.method() !== 'GET') {
+      mutations.push(`${req.method()} ${pathname}`);
+      return route.fulfill({ status: 501, json: { message: 'Unexpected mutation' } });
+    }
+    if (req.isNavigationRequest()) return route.fulfill({ contentType: 'text/html', body: app.html });
+    const asset = app.files.get(pathname);
+    if (asset) return route.fulfill({ contentType: pathname.endsWith('.css') ? 'text/css' : 'text/javascript',
+      body: asset.code || asset.source });
+    if (pathname.startsWith('/test-image/')) return route.fulfill({ contentType: 'image/png',
+      body: Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAACklEQVR4nGMAAQAABQABDQottAAAAABJRU5ErkJggg==', 'base64') });
+    if (pathname === '/api/users/me') return route.fulfill({ json: {
+      id: 7, name: '本地编辑', activeUnitId: 11, permissions: ['photos.view', 'projects.view', 'ai.generate'],
+    } });
+    if (pathname === '/api/workspaces') return route.fulfill({ json: {
+      enabled: true, activeUnitId: 11, units: [{ id: 11, name: '本地测试组' }],
+    } });
+    if (pathname === '/api/ai/news/capabilities') return route.fulfill({ json: {
+      generationAvailable: false, channels: ['press_release', 'xiaohongshu', 'wechat_article', 'weibo'].map(key => ({ key })),
+    } });
+    if (pathname === '/api/ai/news/recoverable-drafts') return route.fulfill({ json: { items: [] } });
+    const fixture = routeFixture?.(url, req);
+    if (fixture) return route.fulfill(fixture);
+    if (pathname.startsWith('/api/')) return route.fulfill({ json: { list: [], total: 0 } });
+    return route.fulfill({ status: 404, body: '' });
+  });
+  return page;
+}
+
+async function markdownField(page) {
+  const input = textbox(page, '稿件正文');
+  if (!await input.isVisible()) await page.locator('.news-source-editor summary').click();
+  await input.waitFor();
+  return input;
+}
+
+async function readTitle(page) {
+  return textbox(page, '稿件标题').evaluate(element => element.value ?? element.textContent);
+}
+
+async function switchPlatform(page, label, slug) {
+  if (new URL(page.url()).pathname === '/function/' + slug) return;
+  const nav = page.getByRole('navigation', { name: '媒体平台' });
+  await nav.getByRole('button', { name: /切换编辑类型/ }).click();
+  await page.getByRole('menuitemradio', { name: label, exact: true }).click();
+  await page.waitForURL(origin + '/function/' + slug);
+}
+
+async function transfer(page, label, slug, incomingTitle, manuscriptTitle, manuscriptText) {
+  await button(page, '转到其他平台').click();
+  await button(page.getByRole('dialog', { name: '选一个编辑台' }), label).click();
+  await page.waitForURL(origin + '/function/' + slug);
+  const incoming = page.getByRole('dialog', { name: incomingTitle, exact: true });
+  await incoming.getByText(manuscriptTitle, { exact: true }).waitFor();
+  assert.ok((await incoming.innerText()).includes(manuscriptText), 'incoming preview shows the current source text');
+  return incoming;
+}
+
+const persistedWechat = page => page.evaluate(prefix =>
+  Object.keys(localStorage).filter(key => key.startsWith(prefix)).map(key => {
+    try { return [key.slice(prefix.length), JSON.parse(localStorage.getItem(key))?.channelContent?.wechat_article]; }
+    catch { return [key, null]; }
+  }).filter(([, draft]) => draft?.markdownText).map(([id, draft]) => [id, draft.title, draft.markdownText]), articlePrefix);
+
+test('直接写稿从空白建立新闻稿，刷新保留手工正文', async t => {
+  const page = await setup(t);
+  await page.goto(origin + '/function/news');
+  await button(page, '直接写稿').click();
+  const title = '不经生成的手写新闻';
+  const body = '在编辑区从空白手工写下第一段。\n\n第二段也保留。';
+  await textbox(page, '稿件标题').fill(title);
+  await (await markdownField(page)).fill(body);
+  await page.reload();
+  assert.equal(await readTitle(page), title);
+  assert.equal(await (await markdownField(page)).inputValue(), body);
+});
+
+test('直接编辑原文后，从新闻稿到小红书，再传为独立公众号稿', async t => {
+  const page = await setup(t, { seedWechat: true });
+  await page.goto(origin + '/function/news');
+  const title = '校园开放日手记';
+  const original = '学生在开放日向来访家长演示作品。';
+  const material = `# ${title}\n\n${original}`;
+  await textbox(page, '写作材料').fill(material);
+  await button(page, '直接编辑原文').click();
+  assert.equal(await readTitle(page), title);
+  const news = await markdownField(page);
+  assert.equal(await news.inputValue(), material);
+  const newsBody = original + '\n\n志愿者协助观众入场。';
+  await news.fill(newsBody);
+
+  await button(page, '转到其他平台').click();
+  const chooser = page.getByRole('dialog', { name: '选一个编辑台' });
+  await chooser.waitFor();
+  await page.keyboard.press('Escape');
+  await chooser.waitFor({ state: 'hidden' });
+  assert.equal(new URL(page.url()).pathname, '/function/news');
+  assert.equal(await news.inputValue(), newsBody);
+
+  const toNote = await transfer(page, '小红书笔记', 'xiaohongshu', '取用新闻稿稿件', title, original);
+  await button(toNote, '直接编辑').click();
+  const noteTitle = textbox(page, '笔记标题'), noteBody = textbox(page, '笔记正文');
+  assert.equal(await noteTitle.inputValue(), title);
+  assert.equal(await noteBody.inputValue(), newsBody);
+  const editedTitle = '开放日体验笔记';
+  const editedBody = newsBody + '\n\n这是笔记里独有的现场感受。';
+  await noteTitle.fill(editedTitle);
+  await noteBody.fill(editedBody);
+  const topic = textbox(page, '添加话题');
+  for (const tag of ['待删除话题', '校园开放日', '作品分享']) {
+    await topic.fill(tag);
+    await topic.press('Enter');
+  }
+  await button(page, '移除话题 待删除话题').click();
+
+  const toWechat = () => transfer(page, '公众号推文', 'wechat-composer', '取用小红书笔记稿件',
+    editedTitle, '这是笔记里独有的现场感受。');
+  const first = await toWechat();
+  await button(first, '取消').click();
+  await first.waitFor({ state: 'hidden' });
+  assert.deepEqual(await persistedWechat(page), [[priorId, priorTitle, priorBody]], '取消不得修改现有稿件或留下已导入的新稿');
+
+  await switchPlatform(page, '小红书', 'xiaohongshu');
+  assert.equal(await noteBody.inputValue(), editedBody);
+  await button(page, '移除话题 校园开放日').waitFor();
+  await button(page, '移除话题 作品分享').waitFor();
+  assert.equal(await button(page, '移除话题 待删除话题').count(), 0);
+  const second = await toWechat();
+  await button(second, '直接编辑').click();
+  await second.waitFor({ state: 'hidden' });
+  assert.equal(await readTitle(page), editedTitle);
+  assert.equal(await (await markdownField(page)).inputValue(), editedBody);
+  await page.reload();
+  assert.equal(await readTitle(page), editedTitle);
+  const drafts = await persistedWechat(page);
+  assert.equal(drafts.length, 2, '公众号必须为这次传稿创建恰好一份独立稿件');
+  assert.deepEqual(drafts.find(([id]) => id === priorId), [priorId, priorTitle, priorBody]);
+  assert.deepEqual(drafts.find(([id]) => id !== priorId)?.slice(1), [editedTitle, editedBody]);
+
+  await switchPlatform(page, '新闻稿', 'news');
+  assert.equal(await readTitle(page), title);
+  assert.equal(await (await markdownField(page)).inputValue(), newsBody);
+  await switchPlatform(page, '小红书', 'xiaohongshu');
+  assert.equal(await noteTitle.inputValue(), editedTitle);
+  assert.equal(await noteBody.inputValue(), editedBody);
+  await button(page, '移除话题 校园开放日').waitFor();
+  await button(page, '移除话题 作品分享').waitFor();
+  assert.equal(await button(page, '移除话题 待删除话题').count(), 0);
+});
+
+const newsKey = draftBase + ':press_release';
+const noteKey = draftBase + ':xiaohongshu';
+const exampleTitle = '校友交流日';
+const exampleText = '校友与在校生交流了实习经历。';
+const draftWith = (key, photos = []) => ({ activeChannelKey: key, selectedChannels: [key], selectedPhotos: photos,
+  channelContent: { [key]: { title: exampleTitle, markdownText: exampleText, manual: true, photos,
+    extra: { deliveryPhotoIds: photos.map(p => p.id), plainBody: true } } } });
+const testImage = id => ({ id, url: `/test-image/${id}`, type: 'normal' });
+
+test('目标平台恢复过其他渠道的结果，无图转稿不会借用旧图，撤销和重做一起还原选图', async t => {
+  const original = draftWith('xiaohongshu', [testImage(302)]);
+  original.channelContent.report_brief = { title: '另一份简报', markdownText: '独立内容' };
+  original.activeChannelKey = 'report_brief';
+  const page = await setup(t, { drafts: [[noteKey, original], [newsKey, draftWith('press_release')]] });
+  await page.goto(origin + '/function/news');
+  const dialog = await transfer(page, '小红书笔记', 'xiaohongshu', '取用新闻稿稿件', exampleTitle, exampleText);
+  await button(dialog, '替换本稿').click();
+  await button(page, '选择封面和配图').waitFor();
+  assert.equal(await textbox(page, '笔记正文').inputValue(), exampleText);
+  await button(page, '撤销编辑').click();
+  await button(page, '已是封面').waitFor();
+  await page.reload();
+  await button(page, '已是封面').waitFor();
+  await button(page, '重做编辑').click();
+  await button(page, '选择封面和配图').waitFor();
+  await page.reload();
+  const restored = await page.evaluate(k => JSON.parse(localStorage.getItem(k)), noteKey);
+  assert.deepEqual(restored.selectedPhotos, []);
+  assert.equal(restored.channelContent.report_brief.markdownText, '独立内容');
+  assert.equal(restored.activeChannelKey, 'xiaohongshu');
+});
+
+test('另一个标签页只查看不改版本，编辑冲突时可留在原平台并下载副本', async t => {
+  const page = await setup(t, { drafts: [[newsKey, draftWith('press_release')]] });
+  await page.goto(origin + '/function/news');
+  const editor = await markdownField(page);
+  const second = await page.context().newPage();
+  second.setDefaultTimeout(7500);
+  await second.goto(origin + '/function/news');
+  const otherEditor = await markdownField(second);
+  const own = '第一份更新稿';
+  await editor.fill(own);
+  await page.waitForFunction(({ key, text }) =>
+    JSON.parse(localStorage.getItem(key)).channelContent.press_release.markdownText === text, { key: newsKey, text: own });
+  const other = '另一位编辑做了小改动';
+  await otherEditor.fill(other);
+  const nav = second.getByRole('navigation', { name: '媒体平台' });
+  await nav.getByRole('button', { name: /切换编辑类型/ }).click();
+  const dialogs = [];
+  second.on('dialog', d => { dialogs.push(d.message()); d.dismiss(); });
+  await second.getByRole('menuitemradio', { name: '小红书', exact: true }).click();
+  const backup = button(second, '下载草稿副本');
+  await backup.waitFor();
+  assert.equal(dialogs.length, 1);
+  assert.equal(await otherEditor.inputValue(), other);
+  assert.equal(await second.evaluate(k => JSON.parse(localStorage.getItem(k)).channelContent.press_release.markdownText, newsKey), own);
+  const downloaded = second.waitForEvent('download');
+  await backup.click();
+  const file = await downloaded;
+  const copy = JSON.parse(await require('node:fs/promises').readFile(await file.path(), 'utf8'));
+  assert.equal(copy.channelContent.press_release.markdownText, other);
+});
+
+test('本机空间不足时保住最后一次输入，释放空间后原地重试成功才换平台', async t => {
+  const page = await setup(t, { drafts: [[newsKey, draftWith('press_release')]] });
+  await page.goto(origin + '/function/news');
+  const editor = await markdownField(page);
+  await page.evaluate(k => {
+    const set = Storage.prototype.setItem;
+    Storage.prototype.setItem = function(key, value) {
+      if (key === k) throw new DOMException('full', 'QuotaExceededError');
+      return set.call(this, key, value);
+    };
+    window.resetQuota = () => { Storage.prototype.setItem = set; };
+  }, newsKey);
+  const latest = '最后一行也要保存';
+  await editor.fill(latest);
+  const nav = page.getByRole('navigation', { name: '媒体平台' });
+  await nav.getByRole('button', { name: /切换编辑类型/ }).click();
+  const dialogs = [];
+  page.on('dialog', dialog => { dialogs.push(dialog.type()); dialog.dismiss(); });
+  await page.getByRole('menuitemradio', { name: '小红书', exact: true }).click();
+  await button(page, '重试保存').waitFor();
+  assert.deepEqual(dialogs, ['confirm']);
+  assert.equal(await editor.inputValue(), latest);
+  await page.evaluate(() => window.resetQuota());
+  await button(page, '重试保存').click();
+  await button(page, '重试保存').waitFor({ state: 'hidden' });
+  await switchPlatform(page, '小红书', 'xiaohongshu');
+  await switchPlatform(page, '新闻稿', 'news');
+  assert.equal(await (await markdownField(page)).inputValue(), latest);
+  assert.equal(dialogs.length, 1);
+});
+
+
+test('小红书转公众号后，封面顺序与图题进入可编辑正文，用作材料不带图片地址', async t => {
+  const note = draftWith('xiaohongshu', [{ ...testImage(7), description: '视觉索引内容' }, { ...testImage(8), caption: '与学生交流' }]);
+  note.channelContent.xiaohongshu.extra.deliveryPhotoIds = [8, 7];
+  const page = await setup(t, { drafts: [[noteKey, note]] });
+  await page.goto(origin + '/function/xiaohongshu');
+  const open = () => transfer(page, '公众号推文', 'wechat-composer', '取用小红书笔记稿件', exampleTitle, exampleText);
+  const first = await open();
+  await button(first, '直接编辑').click();
+  const text = await (await markdownField(page)).inputValue();
+  assert.equal(text.includes('视觉索引内容'), false);
+  assert.match(text, /与学生交流/);
+  assert.ok(text.indexOf('/test-image/8') > 0 && text.indexOf('/test-image/8') < text.indexOf('/test-image/7'));
+  assert.equal(await page.locator('.news-markdown-editor img[src*="/test-image/"]').count(), 2);
+  await switchPlatform(page, '小红书', 'xiaohongshu');
+  const second = await open();
+  await button(second, '用作材料').click();
+  const material = page.locator('#news-source-material');
+  await material.waitFor();
+  assert.equal(await material.inputValue(), exampleTitle + '\n\n' + exampleText);
+});
+
+
+test('观察库为空时直接用本稿标题试排，手机上能滚到最后一个模板并应用', async t => {
+  const page = await setup(t, { drafts: [[noteKey, draftWith('xiaohongshu', [testImage(9)])]] });
+  await page.setViewportSize({ width: 360, height: 740 });
+  await page.goto(origin + '/function/xiaohongshu');
+  const dialog = await transfer(page, '公众号推文', 'wechat-composer', '取用小红书笔记稿件', exampleTitle, exampleText);
+  await button(dialog, '直接编辑').click();
+  await button(page, '确认内容，选择样式').click();
+  const templates = page.locator('.wechat-layout-templates > button');
+  await templates.first().waitFor();
+  assert.ok(await templates.count() > 1);
+  assert.match(await templates.first().locator('.wechat-template-sample').innerText(), /校友交流日/);
+  const last = templates.last();
+  await last.click();
+  assert.equal(await last.getAttribute('aria-pressed'), 'true');
+  await page.evaluate(() => window.scrollTo(0, document.documentElement.scrollHeight));
+  await page.waitForFunction(() => {
+    const buttons = document.querySelectorAll('.wechat-layout-templates > button');
+    return buttons[buttons.length - 1].getBoundingClientRect().bottom <= document.querySelector('.wechat-layout-actions').getBoundingClientRect().top + 1;
+  });
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1), true);
+  await button(page, '整篇试排').click();
+  const trial = page.getByRole('dialog', { name: '整篇试排' });
+  assert.ok((await trial.innerText()).includes(exampleText));
+  await button(trial, '使用此排版').click();
+  await page.locator('#wxc-title-input').waitFor();
+  assert.equal(await page.locator('#wxc-title-input').inputValue(), exampleTitle);
+});
+
+
+test('长稿转小红书后，可从本稿配图找回删掉的图，再按新封面顺序带图题转回公众号', async t => {
+  const draft = draftWith('press_release', [testImage(9), testImage(7)]);
+  draft.channelContent.press_release.markdownText = [
+    exampleText, '![体验交流](/test-image/9)', '![现场问答](/test-image/7)',
+  ].join('\n\n');
+  const page = await setup(t, { drafts: [[newsKey, draft]] });
+  await page.setViewportSize({ width: 390, height: 800 });
+  await page.goto(origin + '/function/news');
+  const note = await transfer(page, '小红书笔记', 'xiaohongshu', '取用新闻稿稿件', exampleTitle, exampleText);
+  await button(note, '直接编辑').click();
+  await button(page, '移除当前配图').click();
+  await page.reload();
+  await button(page, '从图库选图').click();
+  const picker = page.getByRole('dialog', { name: '选择活动照片' });
+  await picker.getByText('本稿配图').waitFor();
+  await button(picker, '选择照片 9').click();
+  assert.equal(await button(picker, '选择照片 7').getAttribute('aria-pressed'), 'true');
+  await button(picker, '使用所选照片').click();
+  const wechat = await transfer(page, '公众号推文', 'wechat-composer', '取用小红书笔记稿件', exampleTitle, exampleText);
+  await button(wechat, '直接编辑').click();
+  const raw = await (await markdownField(page)).inputValue();
+  const at = label => raw.indexOf('![' + label + ']');
+  assert.ok(at('现场问答') > 0 && at('体验交流') > at('现场问答'));
+  assert.equal((raw.match(/!\[/g) || []).length, 2);
+});
+
+
+test('转小红书后按原文顺序选段，话题与封面不动，刷新仍可撤销', async t => {
+  const draft = draftWith('press_release', [testImage(9), testImage(7)]);
+  draft.channelContent.press_release.markdownText = [
+    exampleText, '![现场问答](/test-image/7)', '参加者依次提问。', '![体验交流](/test-image/9)', '校友还分享了毕业后的经历。',
+  ].join('\n\n');
+  const page = await setup(t, { drafts: [[newsKey, draft]] });
+  await page.setViewportSize({ width: 360, height: 764 });
+  await page.goto(origin + '/function/news');
+  const note = await transfer(page, '小红书笔记', 'xiaohongshu', '取用新闻稿稿件', exampleTitle, exampleText);
+  await button(note, '直接编辑').click();
+  await button(page, '选中第 2 张').click();
+  await button(page, '设为封面').click();
+  const topics = textbox(page, '添加话题');
+  await topics.fill('校友交流日');
+  await topics.press('Enter');
+  const body = textbox(page, '笔记正文');
+  const original = await body.inputValue();
+  const pick = () => button(page, '从原稿选段').click();
+  await pick();
+  const dialog = page.getByRole('dialog', { name: '从原稿选段', exact: true });
+  const choose = text => dialog.getByRole('checkbox', { name: text, exact: true }).check();
+  await choose('校友还分享了毕业后的经历。');
+  await choose(exampleText);
+  await button(dialog, '只看已选').click();
+  assert.deepEqual(await dialog.locator('.news-excerpt label span').allTextContents(),
+    [exampleText, '校友还分享了毕业后的经历。']);
+  await button(dialog, '查看全部').click();
+  assert.equal(await dialog.getByRole('checkbox', { checked: true }).count(), 2);
+  await button(dialog, '只看已选').click();
+  assert.equal(await dialog.evaluate(el => el.scrollWidth <= el.clientWidth + 1), true);
+  await button(dialog, '替换正文').click();
+  const extracted = exampleText + '\n\n校友还分享了毕业后的经历。';
+  assert.equal(await body.inputValue(), extracted);
+  await page.reload();
+  await button(page, '移除话题 校友交流日').waitFor();
+  assert.equal(await body.inputValue(), extracted);
+  assert.match(await page.locator('.news-note-main-photo img').getAttribute('src'), /test-image\/9/);
+  await button(page, '撤销编辑').click();
+  assert.equal(await body.inputValue(), original);
+  await button(page, '重做编辑').click();
+  assert.equal(await body.inputValue(), extracted);
+  await pick();
+  await choose('参加者依次提问。');
+  await button(dialog, '追加到末尾').click();
+  assert.equal(await body.inputValue(), extracted + '\n\n参加者依次提问。');
+  assert.equal(await page.evaluate(key => {
+    const draft = JSON.parse(localStorage.getItem(key));
+    return draft.channelContent.xiaohongshu.history.filter(v => v.original?.body).length;
+  }, noteKey), 0);
+});
+
+
+test('为短视频从来稿或同小组稿件选择具体段落，按平台保留已写文案，不串到其他组', async t => {
+  const title = '学长学姐回校交流';
+  const event = '会后同学们分组交流。';
+  const note = draftWith('xiaohongshu');
+  const news = draftWith('press_release', [testImage(9)]);
+  news.channelContent.press_release.markdownText = [exampleText, '![现场](/test-image/9)', event].join('\n\n');
+  note.channelContent.xiaohongshu.title = title;
+  note.channelContent.xiaohongshu.markdownText = '如果有机会，你会问学长学姐什么？';
+  const standaloneBrief = '独立编辑台的简报正文。';
+  const batchBrief = '同批生成的简报正文。';
+  const batchWeibo = '同批生成的微博正文。';
+  const briefKey = draftBase + ':report_brief';
+  const brief = draftWith('report_brief');
+  brief.channelContent.report_brief.markdownText = standaloneBrief;
+  news.channelContent.report_brief = { title: exampleTitle, markdownText: batchBrief,
+    history: [{ markdownText: '简报历史正文。' }] };
+  news.channelContent.weibo = { title: '', markdownText: batchWeibo };
+  const page = await setup(t, { drafts: [
+    [newsKey, news], [noteKey, note], [briefKey, brief],
+    [draftBase.replace(':11', ':12') + ':press_release', news],
+    [draftBase.replace(':7:', ':8:') + ':press_release', news],
+    [draftBase, draftWith('report_brief')],
+    [articlePrefix + 'inactive', draftWith('wechat_article')],
+  ] });
+  await page.goto(origin + '/function/news');
+  await button(page, '转到其他平台').click();
+  await button(page.getByRole('dialog', { name: '选一个编辑台' }), '视频发布文案').click();
+  await page.waitForURL(origin + '/function/video');
+  await button(page, '选段写视频文案').click();
+  const panel = page.getByRole('dialog', { name: '发布文案', exact: true });
+  const body = textbox(panel, '正文');
+  const select = page.getByRole('dialog', { name: '选段写视频文案' });
+  await body.fill('视频开场');
+  await button(panel, '从来稿选段').click();
+  await select.getByRole('checkbox', { name: event, exact: true }).check();
+  await button(select, '追加到文案').click();
+  assert.equal(await body.inputValue(), '视频开场\n\n' + event);
+  await panel.getByRole('combobox', { name: '发布平台' }).selectOption('douyin');
+  assert.equal(await body.inputValue(), '');
+  await button(panel, '从本机稿件选段').click();
+  const options = select.getByRole('combobox', { name: '选择本机稿件' });
+  await options.waitFor();
+  const titles = await options.locator('option').allTextContents();
+  assert.deepEqual(titles.slice().sort(), [
+    `新闻稿 · ${exampleTitle}`, `小红书笔记 · ${title}`, `工作简报 · ${exampleTitle}`,
+    `工作简报 · 来自新闻稿编辑台 · ${exampleTitle}`, `微博 · 来自新闻稿编辑台 · ${batchWeibo}`,
+  ].sort());
+  const chooseSource = label => options.selectOption({ label });
+  await chooseSource(`工作简报 · ${exampleTitle}`);
+  const standalone = select.getByRole('checkbox', { name: standaloneBrief, exact: true });
+  await standalone.check();
+  await chooseSource(`工作简报 · 来自新闻稿编辑台 · ${exampleTitle}`);
+  assert.equal(await button(select, '追加到文案').isEnabled(), false);
+  await select.getByRole('checkbox', { name: batchBrief, exact: true }).check();
+  assert.equal(await standalone.count(), 0);
+  assert.equal(await select.getByRole('checkbox', { name: '简报历史正文。', exact: true }).count(), 0);
+  await button(select, '追加到文案').click();
+  assert.equal(await body.inputValue(), batchBrief);
+  await button(panel, '从本机稿件选段').click();
+  await chooseSource(`微博 · 来自新闻稿编辑台 · ${batchWeibo}`);
+  await select.getByRole('checkbox', { name: batchWeibo, exact: true }).check();
+  await button(select, '追加到文案').click();
+  assert.equal(await body.inputValue(), [batchBrief, batchWeibo].join('\n\n'));
+  await panel.getByText('文案出处（2）', { exact: true }).click();
+  await panel.getByText(/微博 · 来自新闻稿编辑台/).waitFor();
+  await button(panel, '从本机稿件选段').click();
+  await chooseSource(`小红书笔记 · ${title}`);
+  await select.getByRole('checkbox', { name: note.channelContent.xiaohongshu.markdownText, exact: true }).check();
+  await button(select, '追加到文案').click();
+  assert.equal(await body.inputValue(), [batchBrief, batchWeibo, note.channelContent.xiaohongshu.markdownText].join('\n\n'));
+  await panel.getByRole('combobox', { name: '发布平台' }).selectOption('wechat');
+  assert.equal(await body.inputValue(), '视频开场\n\n' + event);
+  await button(panel, '取消').click();
+  await button(page, '移除来稿').click();
+  await page.reload();
+  await button(page, '发布文案').click();
+  assert.equal(await button(panel, '从来稿选段').count(), 0);
+  assert.equal(await body.inputValue(), '视频开场\n\n' + event);
+  const sourceDrafts = await page.evaluate(keys =>
+    keys.map(key => JSON.parse(localStorage.getItem(key)).channelContent), [newsKey, briefKey]);
+  assert.equal(sourceDrafts[0].press_release.markdownText, news.channelContent.press_release.markdownText);
+  assert.deepEqual(sourceDrafts[0].report_brief, news.channelContent.report_brief);
+  assert.deepEqual(sourceDrafts[0].weibo, news.channelContent.weibo);
+  assert.deepEqual(sourceDrafts[1].report_brief, brief.channelContent.report_brief);
+});
+
+test('添加前阻止另一标签页更新过的本机稿件，并允许重新选段', async t => {
+  const page = await setup(t, { drafts: [[newsKey, draftWith('press_release')]] });
+  const other = await page.context().newPage();
+  await page.goto(origin + '/function/video');
+  await other.goto(origin + '/function/news');
+  await button(page, '发布文案').click();
+  const panel = page.getByRole('dialog', { name: '发布文案', exact: true });
+  const body = textbox(panel, '正文');
+  await body.fill('保留视频开场');
+  await button(panel, '从本机稿件选段').click();
+  const picker = page.getByRole('dialog', { name: '选段写视频文案' });
+  await picker.getByRole('checkbox', { name: exampleText, exact: true }).check();
+  const revision = '另一个标签页更新了报道正文。';
+  await (await markdownField(other)).fill(revision);
+  await other.waitForFunction(({ key, revision }) =>
+    JSON.parse(localStorage.getItem(key))?.channelContent?.press_release?.markdownText === revision, { key: newsKey, revision });
+  await button(picker, '追加到文案').click();
+  const fresh = picker.getByRole('checkbox', { name: revision, exact: true });
+  await fresh.waitFor();
+  assert.equal(await fresh.isChecked(), false);
+  assert.equal(await body.inputValue(), '保留视频开场');
+  await fresh.check();
+  await button(picker, '追加到文案').click();
+  assert.equal(await body.inputValue(), '保留视频开场\n\n' + revision);
+});
+
+test('活动报道版本变化须重选，出处可恢复，原相册环节只在点选后载入', async t => {
+  const articleUrl = 'https://report.invalid/42';
+  const event = { id: 24, name: '校友圆桌', linkedCount: 1, albums: [
+    { projectId: 55, title: '活动相册', sectionId: 8, sectionName: '圆桌交流' },
+    { projectId: 56, title: '旧相册', sectionId: 9, needsReview: true },
+  ] };
+  const report = { id: 42, title: '校友活动报道', url: articleUrl, hasOriginal: true };
+  const firstText = '旧稿记载有十位校友参加。';
+  const newText = '复核后确认有十二位校友参加。';
+  const first = { ...report, text: firstText, version: 'a'.repeat(64), sources: [report] };
+  const latest = { ...first, text: newText, version: 'b'.repeat(64) };
+  const requests = [];
+  let activeReport = first;
+  let changedBinding = false;
+  const page = await setup(t, { routeFixture(url, req) {
+    const pathname = url.pathname;
+    if (!pathname.startsWith('/api/activity-assets/') && pathname !== '/api/photos') return;
+    requests.push({ path: pathname, query: Object.fromEntries(url.searchParams), scope: req.headers()['x-mamage-unit-id'] });
+    if (pathname.endsWith('/events')) return { json: { events: [event] } };
+    if (pathname.endsWith('/events/24/material')) {
+      const match = url.searchParams.get('ifVersion');
+      return { json: match === activeReport.version ? { unchanged: true } : activeReport };
+    }
+    if (pathname.endsWith('/events/24')) return { json: changedBinding
+      ? { ...event, albums: [{ ...event.albums[0], sectionId: 88 }] } : event };
+    if (pathname === '/api/photos') return { json: { list: [
+      { id: 70, projectId: 55, timelineSectionId: 8, title: '圆桌原片', playbackUrl: '/media/70', duration: 10 },
+      { id: 71, projectId: 55, timelineSectionId: 99, title: '其他环节原片', playbackUrl: '/media/71', duration: 10 },
+    ] } };
+  } });
+  await page.goto(origin + '/function/video');
+  await button(page, '发布文案').click();
+  const panel = page.getByRole('dialog', { name: '发布文案', exact: true });
+  const body = textbox(panel, '正文');
+  await body.fill('手写开场  ');
+  await textbox(panel, '话题').fill('#校友');
+  await button(panel, '从活动报道选段').click();
+  await button(page.getByRole('dialog', { name: '取用活动资料' }), '预览资料').click();
+  const activity = page.getByRole('dialog', { name: '预览活动资料' });
+  await activity.getByRole('combobox', { name: '取用范围' }).selectOption('42');
+  await button(activity, '追加到写作材料').click();
+  const picker = page.getByRole('dialog', { name: '选段写视频文案' });
+  await picker.getByRole('checkbox', { name: firstText, exact: true }).check();
+  activeReport = latest;
+  await button(picker, '追加到文案').click();
+  await picker.getByRole('alert').getByText('报道已更新，请按新版本重新选择段落。').waitFor();
+  const fresh = picker.getByRole('checkbox', { name: newText, exact: true });
+  assert.equal(await fresh.isChecked(), false);
+  assert.equal(await body.inputValue(), '手写开场  ');
+  await fresh.check();
+  await button(picker, '追加到文案').click();
+  await picker.waitFor({ state: 'hidden' });
+  assert.equal(await body.inputValue(), '手写开场  \n\n' + newText);
+  assert.equal(await textbox(panel, '话题').inputValue(), '#校友');
+  assert.equal(requests.filter(request => request.path === '/api/photos').length, 0);
+  await page.reload();
+  await button(page, '发布文案').click();
+  await panel.getByText('文案出处（1）', { exact: true }).click();
+  await panel.getByText(/活动报道 · 校友活动报道 · https:\/\/report.invalid\/42 · 活动相册 · 圆桌交流/).waitFor();
+  const loadAlbum = button(panel, '载入活动相册 · 圆桌交流的视频');
+  assert.equal(await panel.getByText(/旧相册/).count(), 0);
+  changedBinding = true;
+  await loadAlbum.click();
+  await page.getByText('报道的相册或环节关联已变化，请重新取用报道', { exact: true }).waitFor();
+  assert.equal(requests.filter(request => request.path === '/api/photos').length, 0);
+  changedBinding = false;
+  await loadAlbum.click();
+  await page.getByText('已从 1 个相册载入 1 个视频', { exact: true }).waitFor();
+  await button(panel, '取消').click();
+  assert.equal(await page.locator('.ve-media-card').count(), 1);
+  assert.match(await page.locator('.ve-media-card').innerText(), /圆桌原片/);
+  assert.ok(requests.every(request => request.scope === '11'));
+  assert.ok(requests.some(request => request.query.ifVersion === latest.version && request.query.assetId === '42'));
+});
+
+for (const key of ['xiaohongshu', 'weibo']) {
+  test(`${key} 核对使用完整交付文案，同一词可分别定位至标题、正文、话题`, async t => {
+    const micro = key === 'weibo';
+    const draft = draftWith(key, [testImage(13)]);
+    const content = draft.channelContent[key];
+    content.title = '春日校园';
+    content.markdownText = '校园里的 #春日 🍃校园';
+    content.extra = { plainBody: true, hashtags: ['春日', '校园'], deliveryPhotoIds: [] };
+    const page = await setup(t, { drafts: [[draftBase + ':' + key, draft]] });
+    if (micro) await page.setViewportSize({ width: 390, height: 844 });
+    const text = micro ? '校园里的 #春日# 🍃校园\n\n#校园#' : '校园里的 #春日 🍃校园\n\n#校园';
+    const hits = [
+      { target: 'body', index: text.indexOf('校园', 1), word: '校园' },
+      { target: 'body', index: text.lastIndexOf('校园'), word: '校园' },
+    ];
+    if (!micro) hits.unshift({ target: 'title', index: 2, word: '校园' });
+    const checks = [];
+    await page.route('**/api/ai/news/check', route => {
+      checks.push(route.request().postDataJSON());
+      return route.fulfill({ json: { forbiddenHits: hits } });
+    });
+    await page.goto(origin + '/function/' + key);
+    await button(page, '核对当前稿').click();
+    const jump = page.locator('.news-fact-locate');
+    await jump.last().waitFor();
+    assert.equal(checks.length, 1);
+    assert.deepEqual(checks[0].photoIds, [13]);
+    assert.equal(checks[0].title, micro ? '' : content.title);
+    assert.equal(checks[0].markdown, text);
+    const focus = () => page.evaluate(() => {
+      const field = document.activeElement;
+      return [field.getAttribute('aria-label'), field.selectionStart ?? null, field.selectionEnd ?? null];
+    });
+    if (!micro) {
+      await jump.first().click();
+      assert.deepEqual(await focus(), ['笔记标题', 2, 4]);
+    }
+    await jump.nth(micro ? 0 : 1).click();
+    const end = content.markdownText.length;
+    assert.deepEqual(await focus(), [micro ? '微博正文' : '笔记正文', end - 2, end]);
+    await jump.last().click();
+    assert.deepEqual(await focus(), ['移除话题 校园', null, null]);
+    await textbox(page, micro ? '微博正文' : '笔记正文').fill('修改后的稿件');
+    assert.equal(await jump.count(), 0, '修改后旧定位无效');
+  });
+}
+
+
+for (const mode of ['替换本稿', '用作材料']) {
+  test(`跨平台${mode}时其他页面刚更新目标稿，确认框保留来稿且不覆盖编辑`, async t => {
+    const target = draftWith('xiaohongshu', [testImage(27)]);
+    target.channelContent.xiaohongshu.markdownText = '待确认的笔记底稿';
+    const page = await setup(t, { drafts: [[newsKey, draftWith('press_release')], [noteKey, target]] });
+    await page.goto(origin + '/function/news');
+    const dialog = await transfer(page, '小红书笔记', 'xiaohongshu', '取用新闻稿稿件', exampleTitle, exampleText);
+    const second = await page.context().newPage();
+    second.setDefaultTimeout(7500);
+    await second.goto(origin + '/function/xiaohongshu');
+    const edit = '另一个标签页刚核实的笔记正文';
+    await textbox(second, '笔记正文').fill(edit);
+    await second.waitForFunction(({ k, text }) =>
+      JSON.parse(localStorage.getItem(k)).channelContent.xiaohongshu.markdownText === text, { k: noteKey, text: edit });
+    const saved = await page.evaluate(k => localStorage.getItem(k), noteKey);
+    await button(dialog, mode).click();
+    await dialog.getByRole('alert').filter({ hasText: /其他页面/ }).waitFor();
+    assert.ok((await dialog.innerText()).includes(exampleText));
+    assert.equal(await page.evaluate(k => localStorage.getItem(k), noteKey), saved);
+    await button(dialog, '取消').click();
+    assert.equal(await textbox(page, '笔记正文').inputValue(), '待确认的笔记底稿');
+    await button(page, '已是封面').waitFor();
+    await page.reload();
+    assert.equal(await textbox(page, '笔记正文').inputValue(), edit);
+    await second.close();
+  });
+}
+
+test('磁盘写入失败时保留确认框，重试成功立即保存正文和封面', async t => {
+  const source = draftWith('press_release', [testImage(3)]);
+  source.channelContent.press_release.markdownText += '\n\n![会场](/test-image/3)';
+  const page = await setup(t, { drafts: [[newsKey, source]] });
+  await page.goto(origin + '/function/news');
+  const dialog = await transfer(page, '小红书笔记', 'xiaohongshu', '取用新闻稿稿件', exampleTitle, exampleText);
+  await dialog.getByText('带入 1 张图库照片。').waitFor();
+  await page.evaluate(key => {
+    const original = Storage.prototype.setItem;
+    window.restoreSpace = () => { Storage.prototype.setItem = original; };
+    Storage.prototype.setItem = function (k, value) {
+      if (key === k) throw new DOMException('模拟写入失败', 'QuotaExceededError');
+      original.call(this, k, value);
+    };
+  }, noteKey);
+  await button(dialog, '直接编辑').click();
+  await dialog.getByRole('alert').filter({ hasText: /保存/ }).waitFor();
+  await page.evaluate(() => window.restoreSpace());
+  const immediate = await button(dialog, '直接编辑').evaluate((node, key) => {
+    node.click();
+    return JSON.parse(localStorage.getItem(key));
+  }, noteKey);
+  assert.equal(immediate.channelContent.xiaohongshu.markdownText, exampleText);
+  assert.deepEqual(immediate.channelContent.xiaohongshu.extra.deliveryPhotoIds, [3]);
+  await page.reload();
+  assert.equal(await textbox(page, '笔记正文').inputValue(), exampleText);
+  await button(page, '已是封面').waitFor();
+});
+
+
+test('微博转工作简报保留正文标记的字面文字和图库配图顺序', async t => {
+  const weiboKey = draftBase + ':weibo';
+  const draft = draftWith('weibo', [testImage(7), { ...testImage(8), caption: '封面图题' }]);
+  const literal = '![示例写法](/test-image/99)';
+  const heading = '# 这行是纯文字';
+  const prose = '**保留星号**和原样的 &amp;';
+  const text = [heading, literal, prose].join('\n\n');
+  draft.channelContent.weibo = { ...draft.channelContent.weibo, title: '', markdownText: text };
+  draft.channelContent.weibo.extra.deliveryPhotoIds = [8, 7];
+  const page = await setup(t, { drafts: [[weiboKey, draft]] });
+  await page.goto(origin + '/function/weibo');
+  assert.equal(await textbox(page, '微博正文').inputValue(), text);
+  await button(page, '转到其他平台').click();
+  await button(page.getByRole('dialog', { name: '选一个编辑台' }), '工作简报').click();
+  await page.waitForURL(origin + '/function/brief');
+  const incoming = page.getByRole('dialog', { name: '取用微博稿件' });
+  await incoming.getByText('带入 2 张图库照片。', { exact: true }).waitFor();
+  await button(incoming, '直接编辑').click();
+  await page.reload();
+  const editor = page.locator('.news-markdown-editor');
+  await editor.waitFor();
+  const images = await editor.locator('img').evaluateAll(nodes => nodes.map(node => node.getAttribute('src').split('#')[0]));
+  assert.deepEqual(images, ['/test-image/8', '/test-image/7']);
+  for (const line of [heading, literal, prose, '封面图题']) await editor.getByText(line, { exact: true }).waitFor();
+
+  const returned = await transfer(page, '微博', 'weibo', '取用工作简报稿件', '工作简报', literal);
+  await button(returned, '替换本稿').click();
+  const returnedText = await textbox(page, '微博正文').inputValue();
+  for (const line of [heading, literal, prose]) assert.ok(returnedText.includes(line), returnedText);
+  const photos = await page.evaluate(key => JSON.parse(localStorage.getItem(key)).channelContent.weibo.extra.deliveryPhotoIds, weiboKey);
+  assert.deepEqual(photos, [8, 7]);
+});
+
+test('新闻稿转微博确认前提示无法带入的正文配图并保留已关联图库图', async t => {
+  const news = draftWith('press_release', [testImage(7)]);
+  news.channelContent.press_release.markdownText = [exampleText, '![已关联](/test-image/7)',
+    '![没有绑定图库记录](/test-image/99)', '`![示例](/test-image/88)`'].join('\n\n');
+  const page = await setup(t, { drafts: [[newsKey, news]] });
+  await page.goto(origin + '/function/news');
+  await page.locator('.news-markdown-editor img[src="/test-image/99"]').waitFor();
+  const incoming = await transfer(page, '微博', 'weibo', '取用新闻稿稿件', exampleTitle, exampleText);
+  await incoming.getByText('带入 1 张图库照片。', { exact: true }).waitFor();
+  const notice = incoming.getByText('有 1 张正文配图未关联可用图库照片，将略过。可从相册重新选图。', { exact: true });
+  await notice.waitFor();
+  await button(incoming, '取消').click();
+  assert.equal(await page.evaluate(key => localStorage.getItem(key), draftBase + ':weibo'), null);
+  await switchPlatform(page, '新闻', 'news');
+  const retry = await transfer(page, '微博', 'weibo', '取用新闻稿稿件', exampleTitle, exampleText);
+  await button(retry, '直接编辑').click();
+  assert.match(await textbox(page, '微博正文').inputValue(), new RegExp(exampleText));
+  const drafts = await page.evaluate(keys => keys.map(key => JSON.parse(localStorage.getItem(key))), [newsKey, draftBase + ':weibo']);
+  assert.equal(drafts[0].channelContent.press_release.markdownText, news.channelContent.press_release.markdownText);
+  assert.deepEqual(drafts[1].channelContent.weibo.extra.deliveryPhotoIds, [7]);
+});

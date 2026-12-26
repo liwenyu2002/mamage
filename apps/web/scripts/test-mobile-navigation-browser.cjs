@@ -1,18 +1,17 @@
 const assert = require('node:assert/strict');
-const fs = require('node:fs');
 const path = require('node:path');
 const { createRequire } = require('node:module');
 const { chromium } = createRequire(path.resolve(__dirname, '../../server/package.json'))('playwright');
-const base = process.env.MAMAGE_NAV_TEST_URL || 'http://127.0.0.1:5197';
-const artifacts = process.env.MAMAGE_NAV_QA_DIR;
+const { fixtureArtifacts, fixtureDist, openOfflineWeb } = require('./fixtures/offline-web.cjs');
+const dist = fixtureDist('MAMAGE_MOBILE_NAV_DIST');
+const artifacts = fixtureArtifacts('mobile-navigation');
 async function main() {
-  const browser = await chromium.launch();
-  if (artifacts) fs.mkdirSync(artifacts, { recursive: true });
+  const { base, browser, close } = await openOfflineWeb(chromium, dist);
   const results = [];
   try {
     for (const width of [320, 360, 390, 430, 768, 1024, 1440]) {
       for (const albumView of [true, false]) {
-        const context = await browser.newContext({ viewport: { width, height: 844 }, isMobile: width <= 430, hasTouch: width <= 430 });
+        const context = await browser.newContext({ serviceWorkers: 'block', viewport: { width, height: 844 }, isMobile: width <= 430, hasTouch: width <= 430 });
         const errors = [], requests = [];
         try {
           await context.addInitScript(() => localStorage.setItem('mamage_jwt_token', 'mobile-nav-isolated-test'));
@@ -139,6 +138,6 @@ async function main() {
       }
     }
     console.log(JSON.stringify({ passed: true, cases: results, productionRequests: 0 }));
-  } finally { await browser.close(); }
+  } finally { await close(); }
 }
 main().catch(e => { console.error(e); process.exitCode = 1; });

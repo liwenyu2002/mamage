@@ -45,7 +45,7 @@ export function splitGallery(doc, uid) {
   if (!run || run.items.length < 2) return doc;
   const ids = new Set(run.items.map(item => item.block.uid));
   return doc.map(block => ids.has(block.uid) ? { ...block, galleryId: undefined, galleryColumns: undefined,
-    galleryStyle: null, galleryTemplate: undefined } : block);
+    galleryColumnsAutomatic: undefined, galleryStyle: null, galleryTemplate: undefined } : block);
 }
 
 // 组图合并：只接受相邻的 2 张以上图片（否则返回原 doc，由调用方提示）。
@@ -58,7 +58,8 @@ export function mergeGallery(doc, uids) {
   if (!adjacent || !images) return doc;
   const galleryId = `group-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
   return doc.map((block, index) => indexes.includes(index)
-    ? { ...block, galleryId, galleryColumns: draftGalleryColumns(indexes.length), galleryStyle: null, galleryTemplate: undefined }
+    ? { ...block, galleryId, galleryColumns: draftGalleryColumns(indexes.length), galleryColumnsAutomatic: undefined,
+      galleryStyle: null, galleryTemplate: undefined }
     : block);
 }
 
@@ -77,17 +78,19 @@ export function setImageRunStyle(doc, uid, styleId, style = null) {
   });
 }
 
-export function arrangeImageGroups(doc, layout = 'auto', observed = null) {
+export function arrangeImageGroups(doc, layout = 'auto', observed = null, useTemplateColumns = false) {
   if (!IMAGE_LAYOUTS.some(item => item.value === layout)) throw Error('组图布局无效');
   const result = doc.map(block => ({ ...block }));
+  const learned = layout === 'auto' ? normalizeImageGroup(observed) : null;
   for (let start = 0; start < result.length; start++) {
     if (!isImage(result[start])) continue;
     let end = start + 1;
     while (end - start < MAX_WECHAT_GROUP_PHOTOS && end < result.length && isImage(result[end])
       && (result[end].galleryId || null) === (result[start].galleryId || null)) end++;
-    const learned = layout === 'auto' ? normalizeImageGroup(observed) : null;
+    const templateColumns = learned && (!result[start].galleryId ||
+      (useTemplateColumns && result.slice(start, end).every(block => block.galleryColumnsAutomatic))) ? learned.columns : null;
     const columns = layout === 'single' ? 1 : layout === 'pair' ? 2 : layout === 'triple' ? 3
-      : result[start].galleryId ? columnsFor(result[start]) : learned?.columns || draftGalleryColumns(end - start);
+      : templateColumns || (result[start].galleryId ? columnsFor(result[start]) : draftGalleryColumns(end - start));
     for (let index = start; index < end; index++) {
       if (columns > 1 && end - start > 1) result[index].galleryColumns = Math.min(columns, end - start);
       // 「沿用内容稿」时必须保留内容稿给每张图的分组列数：同一组的两张图可能被中间段落隔开，
@@ -111,7 +114,7 @@ export function setImageRunColumns(doc, uid, columns) {
   while (end < doc.length && sameGroup(doc[end])) end++;
   return doc.map((block, i) => {
     if (i < start || i >= end) return block;
-    const next = { ...block, galleryColumns: columns, galleryStyle: null };
+    const next = { ...block, galleryColumns: columns, galleryColumnsAutomatic: undefined, galleryStyle: null };
     delete next.galleryTemplate;
     return next;
   });

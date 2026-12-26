@@ -580,7 +580,7 @@ const artifacts = process.env.MAMAGE_FOLDER_SHARE_QA_DIR;
         else await page.locator('.shared-folder-row').filter({hasText:'子文件夹'}).click();
         assert.ok((await page.getByRole('region',{name:'共享文件夹内容'}).innerText()).includes('子层相册'));
         if (style === 'glass' && width === 1440) {
-          await page.evaluate(photos => localStorage.setItem('photo-transfer-selection:7', JSON.stringify(photos)), [photo]);
+          await page.evaluate(photos => localStorage.setItem('photo-transfer-selection:7:unknown:1', JSON.stringify(photos)), [photo]);
           await page.goto(base + '/?projectId=76');
           await page.getByTitle('中转站', { exact:true }).click();
           await page.getByTitle('分享中转站', { exact:true }).click();

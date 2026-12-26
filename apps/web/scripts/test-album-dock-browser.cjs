@@ -1,17 +1,75 @@
 const assert = require('node:assert/strict');
+const { once } = require('node:events');
 const fs = require('node:fs');
+const http = require('node:http');
 const path = require('node:path');
 const { createRequire } = require('node:module');
 const { chromium } = createRequire(path.resolve(__dirname, '../../server/package.json'))('playwright');
 
-const base = process.env.MAMAGE_ALBUM_FORM_URL || 'http://127.0.0.1:5201';
+const routePath = '/__prototype/album-form';
 const output = path.resolve(__dirname, '../test-results/album-form');
+
+async function serveAlbumForm() {
+  const { build } = await import('vite');
+  const root = path.resolve(__dirname, '..');
+  const input = path.join(root, 'src/album-dock-browser-fixture.jsx');
+  const { output: bundle } = await build({
+    root, configFile: false, envFile: false, publicDir: false, logLevel: 'error',
+    define: { 'process.env.NODE_ENV': JSON.stringify('development') },
+    plugins: [{
+      name: 'album-dock-browser-fixture',
+      resolveId(id) { if (id === input) return input; },
+      load(id) {
+        if (id === input) return `
+          import React from 'react';
+          import './ui/liquidGlassKit.css';
+          import './global.css';
+          import { createAppRoot } from './createAppRoot';
+          import './ui/navigation.css';
+          import './ui/darkTheme.css';
+          import AlbumFormPrototype from './prototypes/AlbumFormPrototype';
+          createAppRoot().render(<AlbumFormPrototype />);
+        `;
+      },
+    }],
+    build: { write: false, minify: false, cssCodeSplit: false, rolldownOptions: { input } },
+  });
+  const entry = bundle.find(file => file.isEntry).fileName;
+  const style = bundle.find(file => file.fileName.endsWith('.css')).fileName;
+  const html = `<!doctype html><html lang="zh-CN"><meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <link rel="stylesheet" href="/${style}">
+    <div id="root"></div><script type="module" src="/${entry}"></script></html>`;
+  const files = new Map([
+    [routePath, ['text/html', html]],
+    ['/icons/icon-512.png', ['image/png', fs.readFileSync(path.join(root, 'public/icons/icon-512.png'))]],
+    ...bundle.map(file => ['/' + file.fileName, file.type === 'chunk'
+      ? ['application/javascript', file.code] : ['text/css', file.source]]),
+  ]);
+  const server = http.createServer((request, response) => {
+    const file = files.get(new URL(request.url, 'http://127.0.0.1').pathname);
+    if (!file) return response.writeHead(404).end();
+    response.writeHead(200, { 'Content-Type': file[0] }).end(file[1]);
+  });
+  const listening = once(server, 'listening');
+  server.listen(0, '127.0.0.1');
+  await listening;
+  return {
+    base: `http://127.0.0.1:${server.address().port}`,
+    close: () => new Promise(resolve => server.close(resolve)),
+  };
+}
 
 async function main() {
   fs.mkdirSync(output, { recursive: true });
-  const browser = await chromium.launch();
+  const override = process.env.MAMAGE_ALBUM_FORM_URL;
+  const fixture = override ? null : await serveAlbumForm();
+  const base = override || fixture.base;
+  let browser;
   const results = [];
   try {
+    const origin = new URL(base).origin;
+    browser = await chromium.launch();
     for (const width of [320, 390, 430, 1440]) {
       for (const dark of [false, true]) {
         const context = await browser.newContext({ viewport: { width, height: 844 }, deviceScaleFactor: 2 });
@@ -20,12 +78,12 @@ async function main() {
         page.on('pageerror', error => errors.push(error.message));
         await context.route('**/*', route => {
           const url = new URL(route.request().url());
-          if (url.origin !== new URL(base).origin || url.pathname.startsWith('/api/')) {
+          if (url.origin !== origin || url.pathname.startsWith('/api/')) {
             blocked.push(url.pathname); return route.abort();
           }
           return route.continue();
         });
-        await page.goto(`${base}/__prototype/album-form`);
+        await page.goto(base + routePath);
         if (dark) await page.evaluate(() => document.documentElement.dataset.glassTheme = 'dark');
         const dock = page.getByRole('navigation', { name: '相册底部操作' });
         let plus = dock.getByRole('button', { name: '新建相册' });
@@ -90,8 +148,12 @@ async function main() {
         await dock.getByRole('button', { name: '完成选择', exact: true }).click();
         await page.waitForTimeout(700);
         await plus.click();
-        await page.getByRole('dialog', { name: '上传照片或视频' }).waitFor();
-        await page.getByLabel('选择照片和视频', { exact: true }).setInputFiles([
+        const upload = page.getByRole('dialog', { name: '上传照片或视频' });
+        const [chooser] = await Promise.all([
+          page.waitForEvent('filechooser'),
+          upload.getByLabel('选择照片和视频', { exact: true }).click(),
+        ]);
+        await chooser.setFiles([
           { name: 'one.png', mimeType: 'image/png', buffer: fs.readFileSync(path.resolve(__dirname, '../public/favicon.png')) },
           { name: 'two.png', mimeType: 'image/png', buffer: fs.readFileSync(path.resolve(__dirname, '../public/favicon.png')) },
         ]);
@@ -129,7 +191,10 @@ async function main() {
         await context.close();
       }
     }
-  } finally { await browser.close(); }
+  } finally {
+    try { await browser?.close(); }
+    finally { await fixture?.close(); }
+  }
   fs.writeFileSync(path.join(output, 'adaptive-results.json'), JSON.stringify(results, null, 2));
   console.log(`Passed ${results.length} responsive/theme cases, animation, local upload, selection, delete confirmation and reduced motion.`);
 }

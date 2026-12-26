@@ -13,8 +13,15 @@ async function requestRoughCut(payload, options = {}) {
   return videoRequest('/ai/video/rough-cut', { method: 'POST', ...options, data: payload, timeoutMs: 120000 });
 }
 
-async function listVideoAssets(headers) {
-  return videoRequest('/video-projects/assets', { headers });
+async function listVideoAssets(headers, { signal } = {}) {
+  return videoRequest('/video-projects/assets', { headers, signal });
+}
+
+export async function probeVideoAssetAudio(assetId, { headers, signal } = {}) {
+  const { hasAudio } = await videoRequest('/video-projects/assets', {
+    data: { probeAudioFor: assetId }, headers, signal, cache: 'no-store', timeoutMs: 12000,
+  });
+  return hasAudio;
 }
 
 function emitProgress(callback, event) {

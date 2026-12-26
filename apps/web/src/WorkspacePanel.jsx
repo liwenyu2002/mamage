@@ -102,6 +102,13 @@ export default function WorkspacePanel({ visible, onClose, workspaceInfo, initia
   const [pendingCode, setPendingCode] = React.useState('');
   const [pendingPhotos, setPendingPhotos] = React.useState([]);
   const [pendingIds, setPendingIds] = React.useState([]);
+  const pendingSession = React.useRef(null);
+  const closePending = React.useCallback(() => {
+    pendingSession.current = null;
+    setPendingCode('');
+    setPendingPhotos([]);
+    setPendingIds([]);
+  }, []);
   const [closing, setClosing] = React.useState(false);
   const closeTimer = React.useRef(null);
   const uploadLinkInput = React.useRef(null);
@@ -132,7 +139,11 @@ export default function WorkspacePanel({ visible, onClose, workspaceInfo, initia
     setTab(openingTab);
     setProjectId(String(albumShareProjectId || initialProjectId || ''));
     setDetail(null);
-  }, [activeUnitId, albumShareProjectId, folderShareFolderId, initialProjectId, openingTab]);
+    closePending();
+  }, [activeUnitId, albumShareProjectId, folderShareFolderId, initialProjectId, openingTab, closePending]);
+  React.useEffect(() => {
+    if (!visible || tab !== 'public') closePending();
+  }, [visible, tab, closePending]);
 
   const needsProjects = !itemShare && (tab === 'public' || (tab === 'create' && !initialPhotoIds.length));
   const needsMembers = !itemShare && canManage && tab === 'members';
@@ -247,8 +258,10 @@ export default function WorkspacePanel({ visible, onClose, workspaceInfo, initia
     onOk: async () => {
       setBusy(true);
       try {
-        if (isPublic) await (share.folderShareId ? revokeFolderShare(share.folderShareId) : revokePublicShare(share.code));
-        else await (share.shareType === 'folder' ? revokeFolderShare(share.id) : revokeInternalShare(share.id));
+        if (isPublic) {
+          await (share.folderShareId ? revokeFolderShare(share.folderShareId) : revokePublicShare(share.code));
+          if (pendingSession.current?.code === share.code) closePending();
+        } else await (share.shareType === 'folder' ? revokeFolderShare(share.id) : revokeInternalShare(share.id));
         await refreshAfterShareChange();
         Toast.success(isPublic ? '链接已撤销' : '分享已撤销');
       } catch (err) { Toast.error(err.message || '撤销失败'); }
@@ -309,23 +322,43 @@ export default function WorkspacePanel({ visible, onClose, workspaceInfo, initia
   };
 
   const openPending = async (code) => {
+    closePending();
+    const session = { code };
+    pendingSession.current = session;
     setBusy(true);
     try {
       const result = await listPendingPublicPhotos(code);
+      if (pendingSession.current !== session) return;
       setPendingCode(code);
       setPendingPhotos(result.photos || []);
-      setPendingIds([]);
     } catch (err) { Toast.error(err.message || '待确认照片加载失败'); }
     finally { setBusy(false); }
   };
 
   const approvePending = async () => {
     if (!pendingIds.length) return Toast.warning('请选择照片');
+    const session = pendingSession.current;
+    if (!session || busy) return;
+    const submitted = new Set(pendingIds);
     setBusy(true);
     try {
-      await approvePublicPhotos(pendingCode, pendingIds);
-      await refreshAfterShareChange();
-      await openPending(pendingCode);
+      await approvePublicPhotos(session.code, pendingIds);
+      if (pendingSession.current === session) {
+        setPendingPhotos(current => current.filter(photo => !submitted.has(photo.id)));
+        setPendingIds(current => current.filter(id => !submitted.has(id)));
+      }
+      await Promise.all([
+        refreshAfterShareChange(),
+        pendingSession.current === session && listPendingPublicPhotos(session.code).then(result => {
+          if (pendingSession.current !== session) return;
+          const photos = result.photos || [];
+          const remaining = new Set(photos.map(photo => photo.id));
+          setPendingPhotos(photos);
+          setPendingIds(current => current.filter(id => remaining.has(id)));
+        }).catch(() => {
+          if (pendingSession.current === session) Toast.warning('已确认照片，待确认列表未能刷新');
+        }),
+      ]);
       Toast.success('已同步到公开链接');
     } catch (err) { Toast.error(err.message || '确认失败'); }
     finally { setBusy(false); }
@@ -583,7 +616,7 @@ export default function WorkspacePanel({ visible, onClose, workspaceInfo, initia
           </div>)}
           {pendingCode && <div className="workspace-share-detail">
             <div className="workspace-detail-head"><strong>待确认照片</strong>
-              <Button size="small" type="tertiary" icon={<X />} onClick={() => setPendingCode('')} aria-label="关闭待确认照片" title="关闭待确认照片" /></div>
+              <Button size="small" type="tertiary" icon={<X />} onClick={closePending} aria-label="关闭待确认照片" title="关闭待确认照片" /></div>
             <div className="workspace-photo-grid">
               {pendingPhotos.map((photo) => <label className="workspace-pending-photo" key={photo.id}>
                 <img src={photo.thumbUrl} alt={photo.title || '待确认照片'} loading="lazy" />
@@ -594,7 +627,7 @@ export default function WorkspacePanel({ visible, onClose, workspaceInfo, initia
                   <span className="workspace-pending-photo-title">{photo.title || '照片'}</span></span>
               </label>)}
             </div>
-            <Button type="primary" loading={busy} disabled={!pendingIds.length} onClick={approvePending}>确认选中照片</Button>
+            <Button type="primary" loading={busy} disabled={busy || !pendingIds.length} onClick={approvePending}>确认选中照片</Button>
           </div>}
         </div>}
 

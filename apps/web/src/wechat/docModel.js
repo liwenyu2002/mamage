@@ -7,7 +7,7 @@ import { imageRuns, imageGroupHtml } from './imageGroups';
 import { galleryStyleHtml } from './galleryStyles';
 import { observedGalleryHtml } from './observedGallery';
 import { marked } from 'marked';
-import { markdownLines } from '../utils/newsMarkdown';
+import { imageLabel, markdownLines } from '../utils/newsMarkdown';
 import { parseRecordId } from '../utils/recordId';
 import { parseImageGroupMarker, imageGroupMetadata } from '../utils/newsImageGroups';
 
@@ -230,6 +230,8 @@ function makeStyledBlock(type, blockConfig, fields) {
     ...(f.headingLevel ? { headingLevel: f.headingLevel } : {}),
     ...(type === 'imageCard' ? imageGroupMetadata(f) : {}),
     ...(f.photoId ? { photoId: f.photoId } : {}),
+    ...(f.html ? { html: f.html } : {}),
+    ...(f.linkHref ? { linkHref: f.linkHref } : {}),
     src: f.src != null ? f.src : '',
     caption: f.caption != null ? f.caption : '',
     accent: null,
@@ -240,30 +242,37 @@ function makeParaBlock(html) {
   return { uid: makeUid(), kind: 'para', html };
 }
 
-// 行内格式：只认 **bold**、*em*、[text](url) 三种语法，按"链接 > 加粗 > 斜体"顺序在同一条正则里
-// 交替匹配（bold 写在 em 前面，保证 **x** 优先命中 bold 而不是被 * 提前截断成两个 em），
-// 命中片段之间的普通文本与命中片段内部文字统一转义，杜绝任何未转义字符流入输出 HTML
-const INLINE_MARKDOWN_RE = /\[([^\]]*)\]\(([^)\s]+)\)|\*\*([^*]+)\*\*|\*([^*]+)\*/g;
-
-function formatInlineMarkdown(line) {
-  const raw = String(line == null ? '' : line);
-  let out = '';
-  let last = 0;
-  let m;
-  INLINE_MARKDOWN_RE.lastIndex = 0;
-  while ((m = INLINE_MARKDOWN_RE.exec(raw))) {
-    out += escapeHtml(raw.slice(last, m.index));
-    if (m[1] !== undefined) {
-      out += `<a href="${escapeHtml(m[2])}">${escapeHtml(m[1])}</a>`;
-    } else if (m[3] !== undefined) {
-      out += `<strong>${escapeHtml(m[3])}</strong>`;
-    } else {
-      out += `<em>${escapeHtml(m[4])}</em>`;
+// Use the same Markdown lexer as the content editor. Keep pictures as slots
+// in the inline stream so promoting them to cards never changes their order.
+function layoutInlineParts(tokens) {
+  return tokens.flatMap(token => {
+    if (token.type === 'image') return [{ image: token }];
+    if (token.type === 'br') return [{ html: '<br>' }];
+    if (token.type === 'strong' || token.type === 'em' || token.type === 'link') {
+      const href = token.type === 'link' && safeLayoutHref(token.href);
+      const tag = token.type === 'link' ? (href ? 'a' : '') : token.type;
+      const start = href ? `<a href="${escapeHtml(href)}">` : tag ? `<${tag}>` : '';
+      const parts = [];
+      let html = '';
+      const flush = () => {
+        if (html) parts.push({ html: tag ? `${start}${html}</${tag}>` : html });
+        html = '';
+      };
+      for (const part of layoutInlineParts(token.tokens || [])) {
+        if (!part.image) { html += part.html; continue; }
+        flush();
+        parts.push({ ...part, ...(href ? { linkHref: href } : {}) });
+      }
+      flush();
+      return parts;
     }
-    last = INLINE_MARKDOWN_RE.lastIndex;
-  }
-  out += escapeHtml(raw.slice(last));
-  return out;
+    const value = token.type === 'escape' ? token.text : token.raw;
+    return [{ html: escapeHtml(imageLabel({ text: value })) }];
+  });
+}
+
+export function safeLayoutHref(href) {
+  return /^(?:https?:\/\/|mailto:|tel:|[#?]|\/(?!\/))/i.test(href || '') ? href : '';
 }
 
 const HEADING_RE = /^(#{1,3})\s+(.*)$/;
@@ -272,116 +281,98 @@ const DIVIDER_RE = /^-{3,}$/;
 const PHOTO_ID_RE = /^PHOTO:(.+)$/;
 
 /**
- * markdown → DocBlock[]。逐行扫描：# / ## / ### 开头→styled h2/h3，> 开头→styled quote（连续行合并，
- * 用 <br> 连接），--- 独占一行→styled divider，![alt](url|PHOTO:id) 独占一行→styled imageCard，
- * 其余非空行归入 para（连续行合并为一个 para block，同样用 <br> 连接，行内跑 **bold**、*em*、[a](url) 转换）。
- * PHOTO:id 在 photosMap 查不到时不生成 imageCard（避免画布出现死图），整行原文转义后降级为一个 para，
- * 保证来稿内容不会静默丢失、可被用户看到并手动修复。
- * @param {string} markdown
- * @param {{photosMap?: Object, blockConfig?: Object}} options
- * @returns {Array}
+ * Keep block structure while recognizing Markdown links and promoting inline
+ * pictures to editable cards. Missing numeric photo references stay as cards.
  */
-export function markdownToDoc(markdown, options) {
-  const opts = options || {};
-  const photosMap = opts.photosMap || {};
-  const blockConfig = opts.blockConfig || {};
-  const lines = markdownLines(String(markdown || '').replace(/\r\n?/g, '\n'));
-
+export function markdownToDoc(markdown, options = {}) {
+  const { photosMap = {}, blockConfig = {} } = options;
+  const source = String(markdown || '').replace(/\r\n?/g, '\n');
+  const lexer = new marked.Lexer();
+  const hasReferences = /^ {0,3}\[[^\]\n]+\]:/m.test(source);
+  if (hasReferences) lexer.lex(source);
   const blocks = [];
   let paraBuf = [];
   let quoteBuf = [];
   let pendingGroup = null;
-
-  function flushPara() {
-    if (!paraBuf.length) return;
-    blocks.push(makeParaBlock(paraBuf.map(formatInlineMarkdown).join('<br>')));
-    paraBuf = [];
-  }
-  function flushQuote() {
-    if (!quoteBuf.length) return;
-    blocks.push(makeStyledBlock('quote', blockConfig, { content: quoteBuf.join('<br>') }));
-    quoteBuf = [];
-  }
-
   let literalLines = [];
-  function flushLiteral() {
-    if (!literalLines.length) return;
-    blocks.push(makeParaBlock(literalLines.map(escapeHtml).join('<br>')));
+
+  const flushPara = () => {
+    if (paraBuf.length) blocks.push(makeParaBlock(paraBuf.join('<br>')));
+    paraBuf = [];
+  };
+  const makeTextBlock = (type, html, headingLevel) => {
+    const content = rawHtmlToPlainText(html).replace(/\n/g, '<br>');
+    if (!content) return;
+    blocks.push(makeStyledBlock(type, blockConfig, { content, headingLevel,
+      ...(escapeContentWithBreaks(content) !== html ? { html } : {}) }));
+  };
+  const flushQuote = () => {
+    if (quoteBuf.length) makeTextBlock('quote', quoteBuf.join('<br>'));
+    quoteBuf = [];
+  };
+  const flushLiteral = () => {
+    if (literalLines.length) blocks.push(makeParaBlock(literalLines.map(escapeHtml).join('<br>')));
     literalLines = [];
-  }
-  lines.forEach(({ line: rawLine, literal }) => {
+  };
+  const appendParts = (parts, appendText, group) => {
+    let html = '';
+    for (const part of parts) {
+      if (!part.image) { html += part.html; continue; }
+      if (html.trim()) appendText(html);
+      html = '';
+      flushPara(); flushQuote();
+      const { image, linkHref } = part;
+      const href = image.href.trim();
+      const photoMatch = PHOTO_ID_RE.exec(href);
+      const photoId = photoMatch && parseRecordId(photoMatch[1]);
+      if (photoMatch && !photoId) {
+        blocks.push(makeParaBlock(escapeHtml(image.raw)));
+        continue;
+      }
+      const src = photoId ? photosMap[photoId] : href;
+      blocks.push(makeStyledBlock('imageCard', blockConfig, { src: typeof src === 'string' ? src : '', caption: imageLabel(image),
+        photoId, linkHref, ...group }));
+      group = null;
+    }
+    if (html.trim()) appendText(html);
+  };
+
+  for (const { line: rawLine, literal } of markdownLines(source)) {
     if (literal) {
       flushPara(); flushQuote(); pendingGroup = null;
       literalLines.push(rawLine);
-      return;
+      continue;
     }
     flushLiteral();
-    const trimmed = rawLine.trim();
+    const line = rawLine.trim();
+    if (!line) { flushPara(); flushQuote(); continue; }
 
-    if (trimmed === '') {
-      flushPara();
-      flushQuote();
-      return;
-    }
+    const group = parseImageGroupMarker(line);
+    if (group) { flushPara(); flushQuote(); pendingGroup = group; continue; }
+    if (hasReferences && /^\[[^\]]+\]:/.test(line) && lexer.tokenizer.def(line)?.raw === line) continue;
+    const metadata = pendingGroup; pendingGroup = null;
 
-    const groupMarker = parseImageGroupMarker(trimmed);
-    if (groupMarker) { flushPara(); flushQuote(); pendingGroup = groupMarker; return; }
-    const metadata = pendingGroup || {}; pendingGroup = null;
-
-    const headingMatch = HEADING_RE.exec(trimmed);
-    if (headingMatch) {
-      flushPara();
-      flushQuote();
-      const type = headingMatch[1].length >= 3 ? 'h3' : 'h2';
-      blocks.push(makeStyledBlock(type, blockConfig, { content: headingMatch[2].trim(), headingLevel: headingMatch[1].length }));
-      return;
-    }
-
-    const imageTokens = trimmed.startsWith('![') ? marked.Lexer.lexInline(trimmed) : [];
-    const image = imageTokens.length === 1 && imageTokens[0].type === 'image' ? imageTokens[0] : null;
-    if (image) {
-      flushPara();
-      flushQuote();
-      const alt = image.text.replace(/\\([\\\[\]])/g, '$1');
-      const hrefRaw = image.href.trim();
-      const photoMatch = PHOTO_ID_RE.exec(hrefRaw);
-      if (photoMatch) {
-        const url = Object.hasOwn(photosMap, photoMatch[1]) && photosMap[photoMatch[1]];
-        if (typeof url === 'string' && url) {
-          blocks.push(makeStyledBlock('imageCard', blockConfig, { src: url, caption: alt,
-            photoId: parseRecordId(photoMatch[1]), ...metadata }));
-        } else {
-          // 查不到对应图片：保留占位符原文，降级为普通段落，不静默丢内容
-          blocks.push(makeParaBlock(escapeHtml(trimmed)));
-        }
-      } else {
-        blocks.push(makeStyledBlock('imageCard', blockConfig, { src: hrefRaw, caption: alt, ...metadata }));
-      }
-      return;
-    }
-
-    if (DIVIDER_RE.test(trimmed)) {
-      flushPara();
-      flushQuote();
+    const heading = HEADING_RE.exec(line);
+    if (heading) {
+      flushPara(); flushQuote();
+      const level = heading[1].length;
+      appendParts(layoutInlineParts(lexer.inlineTokens(heading[2])),
+        html => makeTextBlock(level >= 3 ? 'h3' : 'h2', html, level), metadata);
+    } else if (DIVIDER_RE.test(line)) {
+      flushPara(); flushQuote();
       blocks.push(makeStyledBlock('divider', blockConfig, {}));
-      return;
+    } else {
+      const quote = QUOTE_RE.exec(line);
+      if (quote) flushPara();
+      else flushQuote();
+      appendParts(layoutInlineParts(lexer.inlineTokens(quote ? quote[1] : line)),
+        html => (quote ? quoteBuf : paraBuf).push(html), metadata);
     }
-
-    const quoteMatch = QUOTE_RE.exec(trimmed);
-    if (quoteMatch) {
-      flushPara();
-      quoteBuf.push(quoteMatch[1]);
-      return;
-    }
-
-    flushQuote();
-    paraBuf.push(trimmed);
-  });
+  }
 
   flushPara();
   flushQuote();
   flushLiteral();
-
   return blocks;
 }
 
@@ -569,16 +560,19 @@ export function docToHtmlRaw(doc, options) {
       return applyBlock(styleBlock, { accent });
     }
     // h2/h3/quote/signoff
-    return applyBlock(styleBlock, { content: escapeContentWithBreaks(block.content || ''), accent, part: numbered.get(block.uid) });
+    return applyBlock(styleBlock, { content: block.html == null ? escapeContentWithBreaks(block.content || '') : sanitizeParaHtml(block.html),
+      accent, part: numbered.get(block.uid) });
   });
 
-  const grouped = imageRuns(doc).map(run => run.template
-    ? observedGalleryHtml(run.items.map(item => item.block), run.template, { compatible: opts.compatibleGalleries }) : run.styleId
-    ? galleryStyleHtml(run.items.map(item => parts[item.index]), run.styleId) : run.columns > 1
-    ? imageGroupHtml(run.items.map(item => parts[item.index]), run.columns, run.insetPercent)
-    : run.items.map(item => parts[item.index]).join('\n'));
-  const html = `<section style="font-family:${FONT_STACK};color:#333333;${computePageStyleString(opts.page)}">${grouped.join('\n')}</section>`;
-  return { html, imageCount };
+  const runs = imageRuns(doc);
+  const grouped = runs.map(({ template, styleId, items, columns, insetPercent }) =>
+    template ? observedGalleryHtml(items.map(item => item.block), template, { compatible: opts.compatibleGalleries })
+      : styleId ? galleryStyleHtml(items.map(item => parts[item.index]), styleId)
+      : columns > 1 ? imageGroupHtml(items.map(item => parts[item.index]), columns, insetPercent)
+      : items.map(item => parts[item.index]).join('\n'));
+  const pageStyle = `font-family:${FONT_STACK};color:#333333;${computePageStyleString(opts.page)}`;
+  const html = `<section style="${pageStyle}">${grouped.join('\n')}</section>`;
+  return { html, imageCount, ...(opts.trackDelivery ? { runs, grouped, pageStyle } : {}) };
 }
 
 /**
@@ -590,14 +584,18 @@ export function docToHtmlRaw(doc, options) {
  */
 export function docToHtml(doc, options) {
   const { html, imageCount } = docToHtmlRaw(doc, options);
-  const safe = DOMPurify.sanitize(html, {
+  return { html: sanitizeWechatHtml(html), imageCount };
+}
+
+export function sanitizeWechatHtml(html, asFragment = false) {
+  return DOMPurify.sanitize(html, {
     FORBID_TAGS: ['style', 'script', 'iframe', 'object', 'embed', 'input', 'form'],
     // 放行 SVG SMIL 动画标签 + foreignObject，保住整文复现里可点击 SVG 的交互与彩色层（见各常量注释）
     ADD_TAGS: SVG_ALL_TAGS,
     // referrerpolicy 是整文导入的 mmbiz 图片防盗链通行证（no-referrer），导出时必须保留
     ADD_ATTR: ['style', 'referrerpolicy', ...SVG_SMIL_ATTRS],
+    RETURN_DOM_FRAGMENT: asFragment,
   });
-  return { html: safe, imageCount };
 }
 
 // 「复制到公众号」专用：把整文复现里 background-image / <img> 上的 /api/wx-img?url=<mmbiz> 外链代理
@@ -605,7 +603,7 @@ export function docToHtml(doc, options) {
 // 代理链是本站地址、微信里无效，必须还原成 mmbiz 原链(在微信 referer 下能正常显示，等同复制原文)。
 // 只用于剪贴板导出这一条路——手机预览仍走代理链(非微信浏览器要靠它避免水印)，故不放进 docToHtml。
 export function unproxyWeChatImages(html) {
-  return String(html || '').replace(/\/api\/wx-img\?url=([^&"')\s]+)/g, (match, enc) => {
+  return String(html || '').replace(/(?:https?:\/\/[^/"'<>\s]+)?\/api\/wx-img\?url=([^&"')\s]+)/g, (match, enc) => {
     try {
       const orig = decodeURIComponent(enc);
       if (!/^https?:\/\/[^/]*\b(qpic|qlogo)\.cn\//i.test(orig)) return match; // 仅还原微信图片 CDN
@@ -626,75 +624,6 @@ export function dequoteWeChatCssUrls(html) {
       .trim();
     return `url(${cleaned})`;
   });
-}
-
-// 「复制到公众号」专用：原版复刻组图里的 SVG 轮播把照片放在 CSS background-image 上（还嵌在
-// <svg>/<foreignObject> 里）。微信粘贴会强剥 SVG 与背景图，这一整组照片会丢；这里把轮播帧内按
-// 顺序出现的背景图还原成块级 <img>，顺序与槽位一致（轮播尾帧重复首图，去掉尾帧重复项）。
-// 只处理"一帧里有多张背景图"的 svg，避免误伤其他装饰图；预览不走这条路径，仍按原 SVG 保真。
-export function flattenObservedGalleryToImg(html) {
-  if (typeof DOMParser === 'undefined') return html; // 非浏览器环境(Node 自测)跳过
-  const doc = new DOMParser().parseFromString(`<div id="__mm_obs_gallery__">${String(html || '')}</div>`, 'text/html');
-  const root = doc.getElementById('__mm_obs_gallery__');
-  if (!root) return html;
-  // 只替换最外层 svg（轮播帧容器）；内部 foreignObject 的嵌套 svg 一起被移除。
-  const frames = Array.from(root.querySelectorAll('svg')).filter(svg => !svg.parentElement?.closest('svg'));
-  const bgUrl = /background-image\s*:\s*url\(\s*(?:&quot;|&#0*34;|&#0*39;|&apos;|['"])?\s*([^)"'&]+?)\s*(?:&quot;|&#0*34;|&#0*39;|&apos;|['"])?\s*\)/i;
-  frames.forEach((svg) => {
-    const photos = [];
-    for (const el of [svg, ...svg.querySelectorAll('*')]) {
-      const m = bgUrl.exec(el.getAttribute('style') || '');
-      if (!m) continue;
-      const url = m[1].trim();
-      if (!/^(?:https?:\/\/|\/(?!\/))/i.test(url) || photos.includes(url)) continue;
-      photos.push(url);
-    }
-    if (photos.length < 2) return; // 单张背景图的装饰 svg 不算轮播帧
-    if (photos.length > 2 && photos[photos.length - 1] === photos[0]) photos.pop(); // 尾帧=首图别名
-    const strip = doc.createElement('section');
-    strip.setAttribute('style', 'margin:0;padding:0;font-size:0;line-height:0;');
-    photos.forEach((url) => {
-      const img = doc.createElement('img');
-      img.setAttribute('src', url.replace(/&amp;/g, '&'));
-      img.setAttribute('referrerpolicy', 'no-referrer');
-      img.setAttribute('style', 'display:block;width:100%;height:auto;margin:0 0 6px;');
-      strip.appendChild(img);
-    });
-    svg.replaceWith(strip);
-  });
-  return root.innerHTML;
-}
-
-// 「复制到公众号」专用：把无文字的"图片容器"上的 CSS background-image 就地展平成真 <img>。
-// 原因(adb 实测)：微信编辑器粘贴时会强剥 CSS 背景图 + <svg> 占位 + SVG 动画，只保留 <img>
-// 并自动转存到你自己的素材库。设计文(135/秀米)靠背景图铺版,直接粘过去图全没;转成 <img> 后
-// 图至少能显示(代价:丢叠层版式和交互,退化成图片流)。只在导出这一路做,预览仍用背景图保真。
-// 仅对无实义文字的容器展平(避免给文字块塞图),且只处理最外层背景图元素(避嵌套重复出图)。
-export function flattenWeChatBgToImg(html) {
-  if (typeof DOMParser === 'undefined') return html; // 非浏览器环境(Node 自测)跳过
-  const doc = new DOMParser().parseFromString(`<div id="__mm_flat__">${String(html || '')}</div>`, 'text/html');
-  const root = doc.getElementById('__mm_flat__');
-  if (!root) return html;
-  const candidates = Array.from(root.querySelectorAll('*')).filter((el) => /background-image\s*:\s*url\(/i.test(el.getAttribute('style') || ''));
-  const seen = new Set(); // 同一张图只展平出一次(设计文常把同图铺在多层容器上,避免重复出图)
-  candidates.forEach((el) => {
-    const style = el.getAttribute('style') || '';
-    const m = style.match(/background-image\s*:\s*url\(\s*["']?([^)"']+?)["']?\s*\)/i);
-    if (!m) return;
-    let url = m[1].trim();
-    if (/\/api\/wx-img\?url=/.test(url)) { try { url = decodeURIComponent(url.split('url=')[1]); } catch { /* keep */ } }
-    if (!/^https?:\/\/[^/]*\b(qpic|qlogo)\.cn\//i.test(url)) return; // 只处理微信图片 CDN
-    if ((el.textContent || '').trim().length > 0) return;            // 有文字的块不塞图
-    if (seen.has(url)) return;                                        // 同图去重(取首次出现位置)
-    seen.add(url);
-    const img = doc.createElement('img');
-    img.setAttribute('src', url);
-    img.setAttribute('referrerpolicy', 'no-referrer');
-    img.setAttribute('style', 'display:block;width:100%;height:auto;');
-    el.setAttribute('style', style.replace(/background-image\s*:\s*url\([^)]*\)\s*;?/ig, '').replace(/background-(size|position|repeat)\s*:[^;]*;?/ig, ''));
-    el.insertBefore(img, el.firstChild);
-  });
-  return root.innerHTML;
 }
 
 // ---------------------------------------------------------------------------

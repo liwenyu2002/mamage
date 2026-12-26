@@ -17,11 +17,13 @@ export function useArticleAlbums(projectId, canSuggestAlbums, articles) {
       setResult(null);
       return;
     }
-    const until = Date.now() + 120_000;
+    let until = Date.now() + 120_000;
     let delay = 3000;
+    let deferredUntil = 0;
     return pollWhileVisible(async signal => {
       if (Date.now() >= until) return null;
-      const { pending, suggestions } = await activityRequest(`/albums/${projectId}/article-albums`, { signal });
+      if (Date.now() < deferredUntil) return deferredUntil - Date.now();
+      const { pending, suggestions, retryAfterMs } = await activityRequest(`/albums/${projectId}/article-albums`, { signal });
       if (signal.aborted) return null;
       const byAsset = new Map();
       for (const item of suggestions) {
@@ -32,7 +34,14 @@ export function useArticleAlbums(projectId, canSuggestAlbums, articles) {
       setResult(byAsset.size ? { projectId, ids, revision, byAsset } : null);
       const next = delay;
       delay = Math.min(6000, delay + 1000);
-      return pending === true && Date.now() + next < until ? next : null;
+      if (pending === true) return Date.now() + next < until ? next : null;
+      if (!deferredUntil && Number.isFinite(retryAfterMs) && retryAfterMs > 0) {
+        const wait = Math.max(1000, retryAfterMs);
+        deferredUntil = Date.now() + wait;
+        until = deferredUntil + 120_000;
+        return wait;
+      }
+      return null;
     }, null, error => {
       if ([401, 403, 404].includes(error.status)) setResult(null);
     });
@@ -48,7 +57,7 @@ function AlbumMatch({ item, albums, disabled, onHandled }) {
   const error = failure?.revision === albums.revision ? failure.reason : '';
   const pending = React.useRef(null);
   const description = React.useId();
-  const { projectId, assetId, title, count, version } = item;
+  const { projectId, assetId, title, day, count, version } = item;
   const previews = confirming && count > 0 && Array.isArray(item.previews)
     ? item.previews.filter(photo => photo?.id && photo.thumbUrl).slice(0, 3) : [];
   React.useEffect(() => () => pending.current?.abort(), []);
@@ -71,9 +80,9 @@ function AlbumMatch({ item, albums, disabled, onHandled }) {
       if (controller.signal.aborted) return;
       if (result?.ok !== true) throw new Error();
       onHandled(projectId, action === 'link' ? '已关联这篇报道' : '已忽略建议');
-      // The first link may have created an event in this album. Refresh only
-      // if another story also has an open suggestion for that destination.
-      if (action === 'link' && [...albums.byAsset].some(([id, items]) =>
+      // Another suggestion for the same destination may share the dismissal
+      // or need a new version because the first link created an event.
+      if ([...albums.byAsset].some(([id, items]) =>
         id !== String(assetId) && items.some(item => item.projectId === projectId))) albums.refresh();
     } catch (err) {
       if (controller.signal.aborted) return;
@@ -99,6 +108,7 @@ function AlbumMatch({ item, albums, disabled, onHandled }) {
         {title} <ArrowUpRight size={13} aria-hidden="true" />
       </a>
       <span>{count === 0 ? '名称和日期吻合' : `匹配 ${count} 张配图`}</span>
+      {day && <span>目标日期 <time dateTime={day}>{day}</time></span>}
     </div>
     {confirming && <>
       <span id={description} className="article-albums__note">

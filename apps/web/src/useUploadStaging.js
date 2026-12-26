@@ -1,6 +1,6 @@
 import React from 'react';
 import { Toast } from './ui';
-import { getUnsupportedReason, getUploadFileLimitError, FRONTEND_MAX_VIDEO_UPLOAD_TEXT, isNeverBrowserPreviewable, isVideoFile, uploadPhotoFiles } from './services/photoService';
+import { getUnsupportedReason, getUploadFileLimitError, FRONTEND_MAX_VIDEO_UPLOAD_TEXT, isNeverBrowserPreviewable, isVideoFile, resetPhotoUploadIntent, uploadPhotoFiles } from './services/photoService';
 import { getUploadFileKey } from './utils/uploadProgress';
 
 // Extension filters can route a mobile picker away from the photo library.
@@ -52,6 +52,11 @@ function release(row) {
   if (row.preview) URL.revokeObjectURL(row.preview);
 }
 
+function discard(row) {
+  resetPhotoUploadIntent(row.file);
+  release(row);
+}
+
 export default function useUploadStaging() {
   const [rows, setRows] = React.useState([]);
   const current = React.useRef(rows);
@@ -60,13 +65,15 @@ export default function useUploadStaging() {
       current.current = next;
       setRows(next);
     }
-    function add(files, sectionId, warnDuplicates = true) {
+    function add(files, sectionId, newSelection = true) {
       const seen = new Set(current.current.map(row => row.key));
       const fresh = [];
       for (const file of files) {
         const key = getUploadFileKey(file);
         if (seen.has(key)) continue;
         seen.add(key);
+        // Returning a failed direct drop to staging keeps its ordinary upload intent.
+        if (newSelection) resetPhotoUploadIntent(file);
         let preview = '';
         if (!isVideoFile(file) && !isNeverBrowserPreviewable(file)) {
           try { preview = URL.createObjectURL(file); } catch { /* The file can still be uploaded without a preview. */ }
@@ -74,24 +81,33 @@ export default function useUploadStaging() {
         fresh.push({ key, file, preview, sectionId: String(sectionId || '') });
       }
       const skipped = files.length - fresh.length;
-      if (warnDuplicates && skipped) Toast.warning(`已跳过 ${skipped} 个重复文件`);
+      if (newSelection && skipped) Toast.warning(`已跳过 ${skipped} 个重复文件`);
       if (fresh.length) publish([...current.current, ...fresh]);
     }
     function remove(keys) {
       const selected = new Set(Array.isArray(keys) ? keys : [keys]);
       const keep = current.current.filter(row => {
         if (!selected.has(row.key)) return true;
-        release(row);
+        discard(row);
         return false;
       });
       if (keep.length !== current.current.length) publish(keep);
     }
     function assign(key, sectionId) {
-      publish(current.current.map(row => row.key === key ? {...row, sectionId:String(sectionId || '')} : row));
+      const nextSectionId = String(sectionId || '');
+      publish(current.current.map(row => {
+        if (row.key !== key || row.sectionId === nextSectionId) return row;
+        resetPhotoUploadIntent(row.file);
+        return {...row, sectionId:nextSectionId};
+      }));
     }
     function unassignSection(sectionId) {
       if (current.current.some(row => row.sectionId === String(sectionId))) {
-        publish(current.current.map(row => row.sectionId === String(sectionId) ? {...row, sectionId:''} : row));
+        publish(current.current.map(row => {
+          if (row.sectionId !== String(sectionId)) return row;
+          resetPhotoUploadIntent(row.file);
+          return {...row, sectionId:''};
+        }));
       }
     }
     function previewFailed(url) {
@@ -120,12 +136,12 @@ export default function useUploadStaging() {
     }
     function clear() {
       if (!current.current.length) return;
-      current.current.forEach(release);
+      current.current.forEach(discard);
       publish([]);
     }
     return { add, remove, assign, unassignSection, previewFailed, applyResults, clear };
   }, []);
-  React.useEffect(() => () => { current.current.forEach(release); current.current = []; }, []);
+  React.useEffect(() => () => { current.current.forEach(discard); current.current = []; }, []);
   const pending = React.useMemo(() => rows.filter(row => !row.needsReview), [rows]);
   const review = React.useMemo(() => rows.filter(row => row.needsReview), [rows]);
   const files = React.useMemo(() => pending.map(row => row.file), [pending]);

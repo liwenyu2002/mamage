@@ -3,8 +3,9 @@ import { FolderInput } from 'lucide-react';
 import { ALBUM_TRANSFER_LIMIT } from '../../server/lib/editor_shared/albumTransferBatch.mjs';
 import PhotoTransferBatchSelect from './PhotoTransferBatchSelect';
 import { getToken } from './services/authService';
-import { getProjectById } from './services/projectService';
-import { getMediaKind, getMediaThumbnail, getOriginalFilename, getPhotoId, parsePhotoId } from './utils/photoMedia';
+import { readStationItems } from './services/stationItems';
+import StationRecovery from './StationRecovery';
+import { getMediaKind, getMediaThumbnail, getOriginalFilename, getPhotoId } from './utils/photoMedia';
 import { Button } from './ui';
 
 const mediaLabel = item => getMediaKind(item) === 'video' ? '视频' : '照片';
@@ -12,40 +13,29 @@ const storedName = item => getOriginalFilename(item) || item.title || item.name 
 const searchable = value => String(value ?? '').normalize('NFKC').toLowerCase();
 
 function useSourceFilenames(items, filtering) {
-  const projectKey = filtering && getToken() ? [...new Set(items
-    .filter(item => getPhotoId(item) && !getOriginalFilename(item))
-    .map(item => parsePhotoId(item.projectId || item.project_id))
-    .filter(Boolean))].join(',') : '';
-  const completed = React.useRef(new Map());
   const [sources, setSources] = React.useState(() => new Map());
+  const missing = filtering && getToken() ? items.filter(item => {
+    const id = getPhotoId(item);
+    return id && !getOriginalFilename(item) && !sources.has(id);
+  }).map(getPhotoId).join(',') : '';
 
   React.useEffect(() => {
-    if (!projectKey) return undefined;
-    const projectIds = projectKey.split(',').map(Number).filter(id => !completed.current.has(id));
-    if (!projectIds.length) return undefined;
+    if (!missing) return undefined;
     const controller = new AbortController();
-    // Read one permission-scoped album per source, without face data or individual photo requests.
-    async function load() {
-      for (let start = 0; start < projectIds.length && !controller.signal.aborted; start += 4) {
-        await Promise.all(projectIds.slice(start, start + 4).map(async id => {
-          let names = new Map();
-          try {
-            const album = await getProjectById(id, { includeFaces: false, signal: controller.signal, timeoutMs: 10000 });
-            names = new Map((album?.photos || []).map(photo => [getPhotoId(photo), storedName(photo)]));
-          } catch {
-            // Existing station metadata remains usable if a source cannot be read.
-          }
-          if (controller.signal.aborted) return;
-          completed.current.set(id, names);
-          setSources(new Map(completed.current));
-        }));
-      }
-    }
-    void load();
+    const ids = missing.split(',').map(Number);
+    const finish = records => {
+      if (controller.signal.aborted) return;
+      const names = new Map(records.map(row => [getPhotoId(row), storedName(row)]));
+      setSources(previous => {
+        const next = new Map(previous);
+        for (const id of ids) next.set(id, names.get(id) || '');
+        return next;
+      });
+    };
+    readStationItems(ids, controller.signal).then(finish, () => finish([]));
     return () => controller.abort();
-  }, [projectKey]);
-
-  return { sources, pending: !!projectKey && projectKey.split(',').some(id => !sources.has(Number(id))) };
+  }, [missing]);
+  return { sources, pending: Boolean(missing) };
 }
 
 export default function TransferStationPreview({
@@ -59,8 +49,7 @@ export default function TransferStationPreview({
   const { sources, pending } = useSourceFilenames(items, filtering);
   const entries = items.map((item, index) => {
     const id = getPhotoId(item);
-    const projectId = parsePhotoId(item.projectId || item.project_id);
-    const filename = getOriginalFilename(item) || sources.get(projectId)?.get(id) || storedName(item);
+    const filename = getOriginalFilename(item) || sources.get(id) || storedName(item);
     return { item, index, id, filename, source: item.projectTitle || item.source || '' };
   });
   const results = filtering ? entries.filter(({ source, filename }) => {
@@ -92,6 +81,7 @@ export default function TransferStationPreview({
       </div>
     </div>
 
+    <StationRecovery items={items} />
     {items.length > 0 && <div className="transfer-preview-filter">
       <div className="transfer-preview-search">
         <input ref={searchRef} type="search" aria-label="查找相册名或文件名" placeholder="查找相册名或文件名"

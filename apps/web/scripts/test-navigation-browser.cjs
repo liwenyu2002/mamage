@@ -62,7 +62,7 @@ async function main() {
     // Background tabs may receive their storage event after the next local action.
     await Promise.all(tabs.map(async tab => {
       await tab.addInitScript(() => window.addEventListener('storage', event => {
-        if (window.deferStationEvents && event.key === 'photo-transfer-selection:7') event.stopImmediatePropagation();
+        if (window.deferStationEvents && event.key === 'photo-transfer-selection:7:unknown:1') event.stopImmediatePropagation();
       }, true));
       await tab.goto(origin);
       await tab.getByTitle('中转站', {exact:true}).waitFor();
@@ -76,14 +76,14 @@ async function main() {
       transfer.setData('application/x-mamage-photo', JSON.stringify(batch.map(id=>({id,url:'/api/image/test.jpg'}))));
       element.dispatchEvent(new DragEvent('drop', {dataTransfer:transfer, bubbles:true, cancelable:true}));
     }, ids);
-    const stored = tab => tab.evaluate(() => JSON.parse(localStorage.getItem('photo-transfer-selection:7') || '[]').map(item=>Number(item.id)));
+    const stored = tab => tab.evaluate(() => JSON.parse(localStorage.getItem('photo-transfer-selection:7:unknown:1') || '[]').map(item=>Number(item.id)));
     await drop(page, [1]);
     await page.getByText('已存入 1 项',{exact:true}).waitFor();
     await drop(other,[2]);
     await other.getByText('已存入 1 项',{exact:true}).waitFor();
     assert.deepEqual(await stored(page), [1,2], 'An unprocessed storage event must not erase a different tab’s addition');
     await Promise.all([drop(page, [3,4]), drop(other, [4,5])]);
-    await page.waitForFunction(() => JSON.parse(localStorage.getItem('photo-transfer-selection:7')).length === 5);
+    await page.waitForFunction(() => JSON.parse(localStorage.getItem('photo-transfer-selection:7:unknown:1')).length === 5);
     assert.deepEqual((await stored(page)).sort((a,b)=>a-b),[1,2,3,4,5]);
     await page.reload();
     await page.getByTitle('中转站', {exact:true}).click();
@@ -92,20 +92,20 @@ async function main() {
     assert.equal(await rows.count(),5);
     await page.evaluate(() => {window.deferStationEvents = true;});
     await drop(other,[6]);
-    await other.waitForFunction(() => JSON.parse(localStorage.getItem('photo-transfer-selection:7')).some(item=>Number(item.id)===6));
+    await other.waitForFunction(() => JSON.parse(localStorage.getItem('photo-transfer-selection:7:unknown:1')).some(item=>Number(item.id)===6));
     await rows.first().getByRole('button',{name:'移出中转站'}).click();
-    await page.waitForFunction(() => !JSON.parse(localStorage.getItem('photo-transfer-selection:7')).some(item=>Number(item.id)===1));
+    await page.waitForFunction(() => !JSON.parse(localStorage.getItem('photo-transfer-selection:7:unknown:1')).some(item=>Number(item.id)===1));
     assert.deepEqual((await stored(page)).sort((a,b)=>a-b),[2,3,4,5,6]);
     await page.locator('.transfer-preview-panel').getByRole('button',{name:'返回',exact:true}).click();
     await page.getByTitle('清空中转站').click();
     await page.getByRole('dialog').getByText('清空中转站？').waitFor();
     await drop(other,[7]);
-    await other.waitForFunction(() => JSON.parse(localStorage.getItem('photo-transfer-selection:7')).some(item=>Number(item.id)===7));
+    await other.waitForFunction(() => JSON.parse(localStorage.getItem('photo-transfer-selection:7:unknown:1')).some(item=>Number(item.id)===7));
     await page.getByRole('dialog').getByRole('button',{name:'清空',exact:true}).click();
-    await page.waitForFunction(() => JSON.parse(localStorage.getItem('photo-transfer-selection:7')).length === 1);
+    await page.waitForFunction(() => JSON.parse(localStorage.getItem('photo-transfer-selection:7:unknown:1')).length === 1);
     assert.deepEqual(await stored(page), [7], 'Confirmation only removes the items the user saw');
     await drop(other,Array.from({length:998},(_,i)=>100+i));
-    await other.waitForFunction(() => JSON.parse(localStorage.getItem('photo-transfer-selection:7')).length === 999);
+    await other.waitForFunction(() => JSON.parse(localStorage.getItem('photo-transfer-selection:7:unknown:1')).length === 999);
     await Promise.all([drop(page,[2001]),drop(other,[2002])]);
     await Promise.any(tabs.map(tab=>tab.getByText('空间已满，1 项未存入',{exact:true}).waitFor()));
     const full = await stored(page);
@@ -135,8 +135,9 @@ async function main() {
       await card.waitFor();
       const covers = card.locator('.acp-fan-cover');
       assert.equal(await covers.count(), 2);
-      const emptyCover = covers.last();
-      await emptyCover.locator('.acp-fan-cover-placeholder').waitFor();
+      const emptyCover = covers.filter({ has: page.locator('.acp-fan-cover-placeholder') });
+      await emptyCover.waitFor();
+      assert.equal(await emptyCover.count(), 1);
       assert.ok((await emptyCover.boundingBox()).width >= 44, 'Albums without images keep a usable cover target');
       await covers.first().focus();
       const stage = card.locator('.acp-fan-stage');
@@ -245,14 +246,23 @@ async function main() {
       await root.getByRole('checkbox', { name: '选择相册 顶层活动 12', exact: true, checked: false }).waitFor();
       assert.equal(await firstCheck.isChecked(), false);
       assert.deepEqual(shareRequests, [], 'The workspace home does not fetch outgoing share history');
-      assert.deepEqual(imports, [Array.from({length:24},(_,i)=>i+2).join(',')]);
+      const visibleIds = () => root.locator('.desktop-album[data-album-id]').evaluateAll(cards =>
+        cards.map(card => card.dataset.albumId));
+      const firstPageIds = await visibleIds();
+      assert.equal(firstPageIds.length, 24);
+      assert.deepEqual(imports, [firstPageIds.join(',')], 'The status request contains exactly the displayed grid, excluding pin-only cards');
       await dock.getByRole('button',{name:/完成选择/}).click();
+      const nextImports = page.waitForRequest(request => new URL(request.url()).pathname === '/api/projects/import-status');
       await root.getByRole('button',{name:'加载更多'}).click();
       await root.getByRole('button',{name:'更多操作 顶层活动 27'}).waitFor();
+      await nextImports;
       await dock.getByRole('button',{name:'选择',exact:true}).click();
       await page.getByRole('toolbar',{name:'所选内容操作'}).getByRole('button',{name:'全选',exact:true}).click();
       await dock.getByRole('button',{name:'完成选择，已选 27 项'}).waitFor();
-      assert.equal(imports.at(-1), Array.from({length:26},(_,i)=>i+2).join(','));
+      const allGridIds = await visibleIds();
+      assert.deepEqual(allGridIds.map(Number).sort((a, b) => a - b), Array.from({ length: 26 }, (_, i) => i + 2),
+        'The shared album remains in the grid when its current recipient grant is present');
+      assert.deepEqual(imports, [firstPageIds.join(','), allGridIds.join(',')]);
       await dock.getByRole('button',{name:/完成选择/}).click();
       await page.locator('.acp-sidebar').getByRole('button',{name:/未归类/}).click();
       await page.locator('.desktop-album[data-album-id="2"]').waitFor();
@@ -872,18 +882,24 @@ async function main() {
       await first.locator('.detail-tag-overlay').waitFor({state:'detached'});
     },
     async albumEntryRequests(page) {
-      let lists = 0, details = 0, random = 0;
+      let lists = 0, catalogs = 0, details = 0, random = 0;
       let detail = { id:1, projectName:'直达相册', photos:photos.slice(0, 2) };
-      let releaseDetail;
-      let waitForDetail;
+      let continuation;
+      const nextPage = Promise.withResolvers();
+      page.on('request', request => {
+        if (new URL(request.url()).pathname === '/api/album-desktop') catalogs++;
+      });
       await page.route('**/api/projects/list?**', route => {
         lists++;
         return route.fulfill({json:{list:[album], total:1}});
       });
       await page.route('**/api/projects/1?**', async route => {
         details++;
-        if (waitForDetail) await waitForDetail;
-        return route.fulfill({json:detail});
+        if (new URL(route.request().url()).searchParams.get('photoCursor')) {
+          await nextPage.promise;
+          return route.fulfill({ json: continuation });
+        }
+        return route.fulfill({ json: detail });
       });
       await page.route('**/api/photos?**', route => {
         if (new URL(route.request().url()).searchParams.get('random') !== '1') return route.fallback();
@@ -897,21 +913,38 @@ async function main() {
       await page.reload();
       await page.getByText('该项目暂无图片',{exact:true}).waitFor();
       assert.equal(random, 0, 'An explicit empty gallery is authoritative');
-      detail = {id:1, projectName:'旧版素材归档'};
-      waitForDetail = new Promise(resolve => { releaseDetail = resolve; });
+      detail = { id: 1, projectName: '分页相册', photos: [photos[1]], photoPage: { nextCursor: 'album-entry-next', total: 2 } };
+      continuation = { ...detail, photos: [photos[0]], photoPage: { nextCursor: null, total: 2, orderedIds: [102, 101] } };
       await page.goto(base + '/?projectId=1');
+      const first = page.locator('.detail-photo-item[data-photo-id="102"]');
+      const tail = page.locator('.detail-photo-item[data-photo-id="101"]');
       try {
-        await page.locator('.detail-photo-item[data-photo-id="102"]').waitFor();
-      } finally { releaseDetail(); }
-      await page.getByText('旧版素材归档',{exact:true}).first().waitFor();
-      assert.equal(random, 1, 'The provisional preview is reused by a legacy response without photos');
+        await first.waitFor();
+        assert.equal(await tail.count(), 0, 'Authorized first-page photos are usable while continuation is pending');
+        assert.equal(random, 0, 'No random preview request is needed for a paginated album');
+      } finally { nextPage.resolve(); }
+      await tail.waitFor();
+      assert.equal(await first.count(), 1, 'The completed gallery retains the original preview without duplicates');
+      detail = { id: 1, projectName: '旧版素材归档', previewImages: [photos[1]] };
+      await page.reload();
+      await page.getByText('旧版素材归档', { exact: true }).first().waitFor();
+      await first.waitFor();
+      assert.equal(await tail.count(), 0);
+      assert.equal(random, 0, 'A legacy detail without photos can use its embedded preview without another read');
       detail = {id:1, projectName:'演示相册', photos:[]};
       await page.goto(base + '/demo?projectId=1');
       await page.getByText('该项目暂无图片',{exact:true}).waitFor();
-      assert.equal(random, 1, 'The demo does not use the signed-in random photo endpoint');
+      assert.equal(random, 0, 'The demo does not use the signed-in random photo endpoint');
       await page.goto(base);
       await page.locator('.acp-sidebar').waitFor();
-      assert.equal(lists, 1, 'The workspace still loads its preview list');
+      assert.equal(catalogs, 1, 'The workspace loads its album catalog once');
+      assert.equal(lists, 0, 'The workspace catalog does not duplicate the general preview list');
+      const demoRead = page.waitForResponse(response => new URL(response.url()).pathname === '/api/projects/list');
+      await page.goto(base + '/demo');
+      const demoResult = await demoRead;
+      assert.equal(demoResult.ok(), true);
+      assert.equal(new URL(demoResult.url()).searchParams.get('demo'), '1');
+      assert.equal(lists, 1, 'The demo still loads its preview list');
     },
     async albumPartialMetadata(page) {
       const evaluated = { ...photos[0], aiScore:82, aiQuality:{tier:'rejected', reason:'主体被遮挡'}, tags:['推荐'], description:'手写图注', descriptionSource:'editor' };
@@ -982,21 +1015,33 @@ async function main() {
       assert.equal(searches, 2, 'Closing the edited preview revalidates the active query once');
     },
     async albumSearchLoadRace(page) {
-      let releaseDetail;
-      const gate = new Promise(resolve => { releaseDetail = resolve; });
+      const firstPage = Promise.withResolvers();
+      const nextPage = Promise.withResolvers();
       await page.route('**/api/projects/1?**', async route => {
-        await gate;
-        return route.fulfill({json:album});
+        const cursor = new URL(route.request().url()).searchParams.get('photoCursor');
+        if (cursor) {
+          await nextPage.promise;
+          return route.fulfill({ json: { ...album, photos: [photos[1]], photoPage: { total: 2, nextCursor: null } } });
+        }
+        await firstPage.promise;
+        return route.fulfill({ json: { ...album, photos: [photos[0]], photoPage: { total: 2, nextCursor: 'search-race-next' } } });
       });
       await page.route('**/api/photos/search?**', route => route.fulfill({json:{
         list:[photos[2]], total:1, hasMore:false, search:{scope:{type:'album',id:'1'}},
       }}));
+      const search = page.waitForResponse(response => new URL(response.url()).pathname === '/api/photos/search');
       await page.goto(base + '/?projectId=1&q=speaker');
+      const partial = page.getByText('正在加载整册，可先浏览已显示的照片', { exact: true });
       try {
-        await page.getByText('检索完成 · 已显示 1 张', {exact:true}).waitFor();
-      } finally { releaseDetail(); }
-      await page.locator('.detail-gallery .detail-photo-item').first().waitFor();
-      await page.waitForFunction(() => !document.querySelector('.detail-loading-state'));
+        await search;
+        assert.equal(await page.locator('.detail-gallery .detail-photo-item').count(), 0,
+          'Search results stay hidden until the album access response arrives');
+        firstPage.resolve();
+        await partial.waitFor();
+        await page.getByText('检索完成 · 已显示 1 张', { exact: true }).waitFor();
+        await page.locator('.detail-gallery .detail-photo-item[data-photo-id="103"]').waitFor();
+      } finally { firstPage.resolve(); nextPage.resolve(); }
+      await partial.waitFor({ state: 'detached' });
       assert.deepEqual(await page.locator('.detail-gallery .detail-photo-item').evaluateAll(items => items.map(item => item.dataset.photoId)), ['103'],
         'A late album response must preserve the active search results');
       await page.route('**/api/photos/album-transfer-targets?**', route => route.fulfill({json:{albums:[]}}));
@@ -1070,10 +1115,10 @@ async function main() {
         }
         const store = selection.getByRole('button',{name:'存入中转站',exact:true});
         const ids = await grid.filter({has:page.getByRole('button',{pressed:true})}).evaluateAll(nodes => nodes.map(el => el.dataset.photoId));
-        const previous = await page.evaluate(() => JSON.parse(localStorage.getItem('photo-transfer-selection:7') || '[]').map(item => String(item.id)));
+        const previous = await page.evaluate(() => JSON.parse(localStorage.getItem('photo-transfer-selection:7:unknown:1') || '[]').map(item => String(item.id)));
         await store.click();
         await page.waitForFunction(expected => {
-          const stored = JSON.parse(localStorage.getItem('photo-transfer-selection:7') || '[]').map(item => String(item.id));
+          const stored = JSON.parse(localStorage.getItem('photo-transfer-selection:7:unknown:1') || '[]').map(item => String(item.id));
           return stored.length === expected.length && expected.every(id => stored.includes(id));
         }, [...new Set([...previous,...ids])]);
         await store.click();
@@ -1375,12 +1420,23 @@ async function main() {
       const folder = { public: true, share: { folderId: 'campus', originLabel: '校园编辑部', mode: 'read' },
         groups: [{ id: 'campus', name: '活动资料', parentId: null, projectIds: [11] }],
         albums: [{ id: 11, name: '运动会', count: 1, groups: ['campus'] }] };
-      let releaseAlbum, allowRoot = true, revoked = false;
+      const albumResponse = Promise.withResolvers();
+      let rootReads = 0, allowRoot = true, revoked = false;
+      const isRoot = request => {
+        const url = new URL(request.url());
+        return url.pathname === '/api/share/refresh' && !url.searchParams.has('projectId');
+      };
+      const notifyVisible = async () => {
+        await page.bringToFront();
+        await page.waitForFunction(() => !document.hidden);
+        await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
+      };
       await page.route('**/api/share/refresh?**', async route => {
-        if (new URL(route.request().url()).searchParams.has('projectId')) {
-          await new Promise(resolve => { releaseAlbum = resolve; });
+        if (!isRoot(route.request())) {
+          await albumResponse.promise;
           return route.fulfill({ json: { projectId: 11, title: '运动会相册', photos: [] } });
         }
+        rootReads++;
         if (revoked) return route.fulfill({ status: 410, json: { error: 'REVOKED' } });
         if (!allowRoot) return route.fulfill({ status: 503, json: { error: 'INTERNAL_ERROR' } });
         return route.fulfill({ json: { folder } });
@@ -1389,31 +1445,43 @@ async function main() {
       const root = page.getByRole('heading', { name: '活动资料' });
       await root.waitFor();
       assert.ok(await page.locator('.album-sharing-status > svg').evaluate(icon => icon.getBoundingClientRect().width <= 20));
+      const readsBeforeAlbum = rootReads;
       const childStarted = page.waitForRequest(req => req.url().includes('projectId=11'));
-      await page.locator('.shared-folder-view .project-card').click();
-      await childStarted;
-      await page.getByRole('status').filter({ hasText: '正在加载' }).first().waitFor();
-      await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
-      releaseAlbum();
+      try {
+        await page.getByRole('button', { name: '进入相册 运动会', exact: true }).click();
+        await childStarted;
+        await page.getByRole('status').filter({ hasText: '正在加载' }).first().waitFor();
+        await notifyVisible();
+      } finally {
+        albumResponse.resolve();
+      }
       await page.getByRole('heading', { name: '运动会相册' }).waitFor({ timeout: 3500 });
+      assert.equal(rootReads, readsBeforeAlbum, 'Visibility changes inside an album do not refresh the folder');
       await page.getByRole('button', { name: '返回文件夹' }).click();
       await root.waitFor();
-      const refresh = async () => {
-        const done = page.waitForResponse(res => new URL(res.url()).pathname === '/api/share/refresh');
-        await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
+      const refresh = async status => {
+        const done = page.waitForResponse(res => isRoot(res.request()) && res.status() === status);
+        await notifyVisible();
         await done;
       };
       allowRoot = false;
-      await refresh();
+      await refresh(503);
       await page.getByText('暂时无法刷新，正在显示上次加载的文件夹。').waitFor();
       assert.ok(await root.isVisible());
+      assert.ok(await page.getByRole('button', { name: '进入相册 运动会', exact: true }).isVisible());
       allowRoot = true;
+      folder.albums[0].name = '运动会（刷新后）';
+      const retried = page.waitForResponse(res => isRoot(res.request()) && res.status() === 200);
       await page.getByRole('button', { name: '重新加载' }).click();
+      await retried;
+      await page.getByRole('button', { name: '进入相册 运动会（刷新后）', exact: true }).waitFor();
       await page.getByText('暂时无法刷新，正在显示上次加载的文件夹。').waitFor({ state: 'detached' });
       revoked = true;
-      await refresh();
-      await page.getByRole('alert').getByText('分享已失效，或文件夹已移除').waitFor();
+      await refresh(410);
+      await page.getByRole('alert').getByText('分享者已撤销链接。', { exact: true }).waitFor();
       assert.equal(await page.locator('.shared-folder-view .project-card').count(), 0);
+      assert.equal(await root.count(), 0);
+      assert.equal(await page.getByRole('button', { name: '重新加载', exact: true }).count(), 0);
     },
     async publicFolder(page) {
       await page.goto(base + '/share/folder-test');
@@ -1555,7 +1623,7 @@ async function main() {
         await page.setViewportSize({ width, height: 844 });
         await show.click();
         const dialog = page.getByRole('dialog', { name: draft.sources[0].name });
-        const insert = dialog.getByRole('button', { name: '加入时间线末尾' });
+        const insert = dialog.getByRole('button', { name: '加入时间线和原话字幕' });
         assert.equal(await insert.isDisabled(), true);
         await dialog.getByRole('searchbox').fill('校史口述');
         const cue = dialog.getByRole('button', { name: /录下了第一段/ });
@@ -1576,7 +1644,8 @@ async function main() {
         await page.waitForFunction(key => {
           const saved = JSON.parse(localStorage.getItem(key));
           return saved.clips.length === 2 && saved.clips[1].sourceId === 'speaker'
-            && saved.clips[1].inPoint === 2.332 && saved.clips[1].outPoint === 5.937;
+            && saved.clips[1].inPoint === 2.332 && saved.clips[1].outPoint === 5.937
+            && saved.clips[1].transcriptCue?.text === '那天，我们录下了第一段校史口述。';
         }, key);
         await page.getByTitle('撤销', { exact: true }).click();
         await page.waitForFunction(key => JSON.parse(localStorage.getItem(key)).clips.length === 1, key);
@@ -1589,7 +1658,7 @@ async function main() {
       await dialog.getByRole('button', { name: /录下了第一段/ }).click();
       await dialog.getByText('原片暂时无法跳播到这句，已保留选段。').waitFor();
       assert.ok(await dialog.locator('video').evaluate(video => video.paused && video.currentTime < 2.332));
-      assert.equal(await dialog.getByRole('button', {name: '加入时间线末尾'}).isEnabled(), true);
+      assert.equal(await dialog.getByRole('button', {name: '加入时间线和原话字幕'}).isEnabled(), true);
     },
     async videoRoughCutDuringEdit(page) {
       const key = 'mamage_video_editor_project_v2:7:1';
@@ -1762,8 +1831,10 @@ async function main() {
     async videoAnalysisCoverage(page) {
       const key = 'mamage_video_editor_project_v2:7:1';
       const analysis = (status, recognized) => ({ version: 5, semanticStatus: status, coverage: { segmentCount: 4, visualSegments: recognized }, summary: '活动视频' });
+      const media = fs.readFileSync(path.join(__dirname, 'fixtures/interview-example.webm'));
+      await page.route('**/qa-analysis-source.webm', route => serveMedia(route, media, 'video/webm'));
       const sources = ['technical', 'partial', 'done'].map((status, index) => ({ id: 'local-' + index, assetId: index + 1,
-        duration: 8, name: '采访素材 ' + (index + 1), analysis: analysis(status, index * 2) }));
+        duration: 8, url: '/qa-analysis-source.webm', name: '采访素材 ' + (index + 1), analysis: analysis(status, index * 2) }));
       await page.addInitScript(({ key, sources }) => localStorage.setItem(key, JSON.stringify({ name: '分析覆盖', sources, clips: [] })), { key, sources });
       const requested = [];
       await page.route('**/api/video-projects/assets/*/analyze', route => {
@@ -1951,10 +2022,19 @@ async function main() {
       assert.equal(await sibling.locator('.detail-page').count(), 0);
       assert.equal(await sibling.evaluate(() => window.__MAMAGE_LAST_PROJECT), undefined);
       await sibling.close();
-      assert.deepEqual(await page.evaluate(() => ['photo-transfer-selection:7','photo-transfer-selection'].map(key => localStorage.getItem(key))), [null, null]);
+      assert.deepEqual(await page.evaluate(() => ['photo-transfer-selection:7:unknown:1','photo-transfer-selection'].map(key => localStorage.getItem(key))), [null, null]);
     },
     async stationPhotoDrop(page) {
       await openWechatDraft(page);
+      const checked = [];
+      await page.route('**/api/photos/station-items', route => {
+        const ids = route.request().postDataJSON().photoIds;
+        assert.equal(route.request().method(), 'POST');
+        checked.push([ids, route.request().headers()['x-mamage-unit-id']]);
+        // Photo 104 has been withdrawn since the selection was saved on this browser.
+        return route.fulfill({ json: { items: photos.filter(photo => ids.includes(photo.id) && photo.id !== 104)
+          .map(photo => ({ ...photo, projectTitle: album.title, tags: ['exchange'] })) } });
+      });
       const trigger = page.locator('[data-transfer-station-root] [title="中转站"]');
       const sourcePane = page.locator('.news-source-pane');
       const count = sourcePane.locator('.news-attachment-count');
@@ -1974,9 +2054,10 @@ async function main() {
       await page.waitForFunction(key => JSON.parse(localStorage.getItem(key) || '{}').selectedPhotos?.length === 30, key);
       const persisted = await page.evaluate(key => ({
         attached: JSON.parse(localStorage.getItem(key)).selectedPhotos,
-        station: JSON.parse(localStorage.getItem('photo-transfer-selection:7')).length,
+        station: JSON.parse(localStorage.getItem('photo-transfer-selection:7:unknown:1')).length,
       }), key);
-      assert.deepEqual(persisted.attached.map(photo => photo.id), Array.from({ length: 30 }, (_, i) => i + 101));
+      assert.deepEqual(persisted.attached.map(photo => photo.id), Array.from({ length: 31 }, (_, i) => i + 101).filter(id => id !== 104));
+      assert.deepEqual(checked, [[[101], '1'], [Array.from({ length: 30 }, (_, i) => i + 102), '1']]);
       assert.equal(persisted.attached[0].projectTitle, 'Campus Album');
       assert.deepEqual(persisted.attached[0].tags, ['exchange']);
       assert.equal(persisted.station, 33);
@@ -1988,33 +2069,34 @@ async function main() {
       await page.emulateMedia({ reducedMotion: 'no-preference' });
       await page.goto(base);
       const trigger = page.getByRole('button', { name: '中转站菜单' });
-      // Hold the real transition at creation, before a slow runner can miss its
-      // 230 ms sampling window between the two Playwright commands.
+      // Sample the first real transition in one callback. Finishing it in a
+      // separate command can leave the listener armed for the next opening.
       await page.evaluate(() => {
         function capture(event) {
           if (event.propertyName !== 'transform' || !event.target.matches('.station-fan[data-open="true"] .station-fan-slot:last-child')) return;
-          const animation = event.target.getAnimations().find(a=>a.transitionProperty==='transform');
-          if (!animation) return;
-          animation.pause();
-          document.removeEventListener('transitionrun',capture);
+          const slot = event.target;
+          const transition = slot.getAnimations().find(animation => animation.transitionProperty === 'transform');
+          if (!transition) return;
+          document.removeEventListener('transitionrun', capture);
+          const box = () => slot.getBoundingClientRect().toJSON();
+          const timing = transition.effect.getTiming();
+          try {
+            transition.currentTime = 0;
+            const start = box();
+            transition.currentTime = timing.delay + timing.duration / 2;
+            const middle = box();
+            transition.finish();
+            window.stationFanMotion = { start, middle, end: box() };
+          } finally {
+            if (transition.playState !== 'finished') transition.finish();
+          }
         }
-        document.addEventListener('transitionrun',capture);
+        document.addEventListener('transitionrun', capture);
       });
       await trigger.click();
       const fan = page.locator('.station-fan');
-      const motion = await fan.locator('.station-fan-slot').last().evaluate(slot => {
-        const transition = slot.getAnimations().find(animation => animation.transitionProperty === 'transform');
-        if (!transition) return null;
-        const box = () => slot.getBoundingClientRect().toJSON();
-        const timing = transition.effect.getTiming();
-        transition.pause();
-        transition.currentTime = 0;
-        const start = box();
-        transition.currentTime = timing.delay + timing.duration / 2;
-        const middle = box();
-        transition.finish();
-        return { start, middle, end: box() };
-      });
+      await page.waitForFunction(() => Boolean(window.stationFanMotion));
+      const motion = await page.evaluate(() => window.stationFanMotion);
       const launcher = await trigger.boundingBox();
       assert.ok(motion, 'The fan animates its position when opened');
       assert.ok(Math.abs(motion.start.y + motion.start.height / 2 - launcher.y - launcher.height / 2) < 2,
@@ -2025,7 +2107,9 @@ async function main() {
       await page.getByRole('button', { name: '分享', exact: true }).click();
       const options = page.locator('.transfer-expiry-option');
       await options.last().waitFor();
-      await options.last().evaluate(node => Promise.all(node.getAnimations().map(animation => animation.finished)));
+      await page.waitForFunction(() =>
+        Array.from(document.querySelectorAll('.transfer-expiry-option')).at(-1)?.getAnimations()
+          .every(animation => !animation.pending && ['finished', 'idle'].includes(animation.playState)));
       const boxes = await options.evaluateAll(nodes => nodes.map(node => node.getBoundingClientRect().toJSON()));
       assert.equal(boxes.length, 8);
       await page.getByRole('button', { name: '1年', exact: true }).waitFor();
@@ -2041,7 +2125,11 @@ async function main() {
       }
       await page.keyboard.press('Escape');
       await page.getByRole('button', { name: '分享', exact: true }).waitFor();
-      await fan.evaluate(node => Promise.all(node.getAnimations({ subtree: true }).map(animation => animation.finished.catch(() => {}))));
+      await page.waitForFunction(() => {
+        const slots = Array.from(document.querySelectorAll('.station-fan[data-open="true"] .station-fan-slot'));
+        return slots.length > 0 && slots.every(slot => slot.getAnimations()
+          .every(animation => !animation.pending && ['finished', 'idle'].includes(animation.playState)));
+      });
       // Observe the closing state in the browser. It only lasts 160 ms.
       await fan.evaluate(node => {
         const observer = new MutationObserver(() => {
@@ -2108,7 +2196,7 @@ async function main() {
         for (const method of ['setItem', 'removeItem']) {
           const original = Storage.prototype[method];
           Storage.prototype[method] = function (key, ...args) {
-            if (key === 'photo-transfer-selection:7') throw new DOMException('Fixture storage denial', 'SecurityError');
+            if (key === 'photo-transfer-selection:7:unknown:1') throw new DOMException('Fixture storage denial', 'SecurityError');
             return original.call(this, key, ...args);
           };
         }
@@ -2120,7 +2208,7 @@ async function main() {
       await page.getByTitle('清空中转站').click();
       await page.getByRole('button', { name: '清空', exact: true }).last().click();
       await page.getByText('已在本页清空，浏览器未能保存，刷新后素材可能再次出现', { exact: true }).waitFor();
-      assert.equal(await page.evaluate(() => JSON.parse(localStorage.getItem('photo-transfer-selection:7')).length), 2);
+      assert.equal(await page.evaluate(() => JSON.parse(localStorage.getItem('photo-transfer-selection:7:unknown:1')).length), 2);
     },
     async stationPhotoMobile(page) {
       await page.setViewportSize({ width: 390, height: 860 });
@@ -2771,7 +2859,7 @@ async function main() {
       assert.deepEqual((await cards.allTextContents()).sort(), [items[0].name, items[4].name].sort());
       await page.getByRole('button', { name: '新建推文', exact: true }).click();
       await page.getByRole('button', { name: 'AI 工作流', exact: true }).click();
-      await page.getByRole('button', { name: '稿件备份', exact: true }).click();
+      await page.getByRole('button', { name: '查看备份', exact: true }).click();
       const modal = page.getByRole('dialog', { name: '稿件备份' });
       const rows = modal.locator('.wechat-backup-row strong');
       await rows.filter({ hasText: '长标题内容备份' }).waitFor();
@@ -3192,12 +3280,21 @@ async function main() {
       assert.equal(copy.credits, true);
     },
     async importedPictureEditing(page) {
+      const stationReads = [];
+      await page.route('**/api/photos/station-items', route => {
+        const request = route.request();
+        const ids = request.postDataJSON().photoIds;
+        assert.deepEqual(ids, [801]);
+        assert.equal(request.headers()['x-mamage-unit-id'], '1');
+        stationReads.push(ids);
+        return route.fulfill({ json: { items: [{ id: 801, url: '/api/image/test.jpg?podium', description: '颁奖台' }] } });
+      });
       await page.addInitScript(() => {
         const styled = { title:'接力赛图集',themeKey:'minimal',meta:{},doc:[{uid:'mixed-pictures',kind:'raw',
           html:'<section><span style="background-image:url(/api/image/test.jpg?bg)">接力赛</span><svg width="40" height="40"><image href="/api/image/test.jpg?svg" width="40" height="40"></image></svg><img src="/api/image/test.jpg?baton" alt="交接棒" style="width:55%"><img src="/api/image/test.jpg?finish" alt="终点线" style="width:45%"><p>比赛当天下午。</p></section>'}] };
         localStorage.setItem('mamage.wechat.workflow.v1:7:1',JSON.stringify({mode:'ai',stage:'styled',styled}));
-        localStorage.setItem('photo-transfer-selection:7',JSON.stringify([
-          { id:801, url:'/api/image/test.jpg?podium', description:'颁奖台' },
+        localStorage.setItem('photo-transfer-selection:7:unknown:1',JSON.stringify([
+          { id:801, url:'/api/image/test.jpg?stale-podium', description:'旧缓存图注' },
         ]));
       });
       await page.goto(base + '/function/wechat-composer');
@@ -3238,8 +3335,14 @@ async function main() {
       await page.getByRole('button',{name:'换图',exact:true}).click();
       const picker = page.getByRole('dialog',{name:'选择照片（替换当前图片）'});
       await picker.getByRole('tab',{name:'中转站'}).click();
-      await picker.getByRole('button',{name:'颁奖台',exact:true}).click();
-      assert.match(await raw.locator('img').last().getAttribute('src'),/podium/);
+      const podium = picker.getByRole('button',{name:'颁奖台',exact:true});
+      await podium.waitFor();
+      assert.equal(await picker.getByRole('button', { name: '旧缓存图注', exact: true }).count(), 0);
+      const readsBeforePick = stationReads.length;
+      await podium.click();
+      await picker.waitFor({ state: 'hidden' });
+      assert.equal(stationReads.length, readsBeforePick + 1, 'Choosing station media rechecks its workspace access');
+      assert.equal(new URL(await raw.locator('img').last().getAttribute('src'), base).search, '?podium');
       assert.equal(await raw.locator('img').last().getAttribute('alt'),'');
       assert.equal(await baton.getAttribute('alt'),'红衣选手将接力棒递给队友');
     },
@@ -3251,7 +3354,10 @@ async function main() {
       const publishing = rail.getByRole('group', { name: '发布操作', exact: true });
       await publishing.getByRole('button', { name: '复制到公众号', exact: true }).waitFor();
       assert.equal(await editing.getByRole('button').count(), 4);
-      assert.equal(await publishing.getByRole('button').count(), 4);
+      const deliveryCheck = publishing.getByRole('button', { name: '交稿前检查', exact: true });
+      assert.equal(await deliveryCheck.getAttribute('aria-haspopup'), 'dialog');
+      assert.equal(await publishing.getByRole('button', { name: /^(复制到公众号|推文预览|手机预览|更多)$/ }).count(), 4);
+      assert.equal(await publishing.getByRole('button').count(), 5);
       assert.equal(await page.locator('.wxc-export-card').count(), 0);
 
       const sidebar = page.locator('.wxc-side-lib');
@@ -3346,18 +3452,53 @@ async function main() {
       const compactDesktop = await dock.boundingBox();
       assert.ok(compactDesktop.y >= 136 && compactDesktop.y + compactDesktop.height < 560);
       await page.setViewportSize({ width: 390, height: 844 });
+      await dock.locator('.wxc-canvas-toolbar').waitFor();
+      await scrollTo(0);
       assert.equal(await sidebar.isVisible(), false, 'the narrow layout retains its drawer');
       const mobile = await dock.boundingBox();
       assert.ok(mobile.x >= 0 && mobile.x + mobile.width <= 390 && mobile.y + mobile.height <= 844);
-      // The transfer station switches to its floating mobile button on the next frame.
-      await page.waitForFunction(() => document.querySelector('[data-transfer-station-root="1"]')?.getBoundingClientRect().width <= 62);
-      const mobileStation = await station.boundingBox();
-      if (mobileStation) assert.ok(mobileStation.y + mobileStation.height <= mobile.y || mobileStation.x >= mobile.x + mobile.width);
+      const stationTrigger = page.locator('.media-studio-station-slot')
+        .getByRole('button', { name: '中转站菜单', exact: true });
+      await stationTrigger.waitFor();
+      const fitsWidth = box => box.x >= 0 && box.x + box.width <= 390;
+      const separate = (a, b) => a.x + a.width <= b.x || b.x + b.width <= a.x
+        || a.y + a.height <= b.y || b.y + b.height <= a.y;
+      const mobileStation = await stationTrigger.boundingBox();
+      assert.ok(fitsWidth(mobileStation) && mobileStation.y >= 0 && mobileStation.y + mobileStation.height <= 844);
+      assert.ok(separate(mobile, mobileStation), 'the compact toolbar leaves the station launcher reachable');
+
       await more.click();
-      const mobileMenu = await menu.boundingBox();
-      assert.ok(mobileMenu.x >= 0 && mobileMenu.x + mobileMenu.width <= 390 && mobileMenu.y + mobileMenu.height <= mobile.y);
-      if (mobileStation) assert.ok(mobileMenu.x + mobileMenu.width <= mobileStation.x, 'the menu clears the transfer station');
+      const inlineMenu = rail.getByRole('menu', { name: '更多排版工具', exact: true });
+      await inlineMenu.waitFor();
+      const mobileMenu = await inlineMenu.boundingBox();
+      const moreBox = await more.boundingBox();
+      assert.ok(fitsWidth(mobileMenu) && mobileMenu.y >= moreBox.y + moreBox.height,
+        'the compact menu opens inline below its trigger');
+      assert.ok(mobileMenu.y + mobileMenu.height <= (await paper.boundingBox()).y, 'the inline menu leaves the canvas uncovered');
+      assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), 390, 'opening the menu does not widen the page');
+      assert.ok(separate(mobileMenu, await stationTrigger.boundingBox()), 'the menu clears the station launcher');
+      await stationTrigger.click();
+      const stationActions = page.locator('.media-studio-station-slot .station-fan[data-open="true"] .station-fan-button');
+      await stationActions.first().waitFor();
+      const openMenuBox = await inlineMenu.boundingBox();
+      const actionBoxes = await stationActions.evaluateAll(buttons => buttons.map(button => button.getBoundingClientRect().toJSON()));
+      for (const box of actionBoxes) {
+        assert.ok(fitsWidth(box) && box.y >= 0 && box.y + box.height <= 844 && separate(box, openMenuBox),
+          'station actions are in view and clear of the inline menu');
+      }
+      await stationTrigger.click();
       await page.screenshot({ caret: 'initial', path: path.join(screenshotDir, 'wechat-publish-rail-mobile.png') });
+
+      await page.setViewportSize({ width: 390, height: 520 });
+      const lastAction = inlineMenu.getByRole('menuitem', { name: '复制 SVG 源码', exact: true });
+      await lastAction.evaluate(node => node.scrollIntoView({ block: 'center', behavior: 'instant' }));
+      const lastBox = await lastAction.boundingBox();
+      assert.ok(fitsWidth(lastBox) && lastBox.y >= 0 && lastBox.y + lastBox.height <= 520);
+      await lastAction.click({ trial: true });
+      await lastAction.focus();
+      await page.keyboard.press('Escape');
+      await inlineMenu.waitFor({ state: 'hidden' });
+      assert.equal(await more.evaluate(button => button === document.activeElement), true);
     },
     async layoutDialogShortcuts(page) {
       await page.route('**/api/wechat-style/import-article', route => route.fulfill({json:{
@@ -3413,6 +3554,7 @@ async function main() {
       assert.equal(await input.evaluate(el => document.activeElement === el), true);
     },
     async articlePreviewDisclosure(page) {
+      const stationReads = [];
       await page.emulateMedia({ reducedMotion: 'no-preference' });
       await page.goto(base + '/function/wechat-composer');
       const open = page.getByRole('button', { name: /推文预览/ });
@@ -3468,18 +3610,29 @@ async function main() {
       const smallCard = details.getByRole('group', { name: '次条列表卡片', exact: true });
       const cover = details.getByRole('button', { name: '更换大图封面', exact: true });
       assert.equal(await smallCard.locator('img').getAttribute('src'), await bigCard.locator('img').getAttribute('src'));
-      await cover.click();
       const picker = page.getByRole('dialog', { name: '选择照片（替换当前图片）', exact: true });
-      await picker.waitFor();
       await page.route('**/api/projects/list?**', route => {
         const params = new URL(route.request().url()).searchParams;
         return route.fulfill({ json: { page: Number(params.get('page')), hasMore: false,
           list: params.get('keyword') === '展览' ? [{ id: 765, projectName: '校园设计展览' }] : [] } });
       });
-      await page.route('**/api/photos?**', route => route.fulfill({ json: { hasMore:false, list: [
-        { id: 1, mediaType: 'video', url: '/video.mp4', thumbUrl: '/api/image/clip.jpg', description: '活动视频' },
-        { id: 2, url: '/api/image/exhibition-original.jpg', thumbUrl: '/api/image/exhibition-thumb.jpg', description: '校园设计展合影' },
-      ] } }));
+      await page.route('**/api/photos/station-items', route => {
+        const request = route.request();
+        const ids = request.postDataJSON().photoIds;
+        assert.deepEqual(ids, [801]);
+        assert.equal(request.headers()['x-mamage-unit-id'], '1');
+        stationReads.push(ids);
+        return route.fulfill({ json: { items: [{ id: 801, url: '/api/image/test.jpg?replacement&verified=1',
+          description: '中转站封面' }] } });
+      });
+      await page.route('**/api/photos?**', route => {
+        return route.fulfill({ json: { hasMore:false, list: [
+          { id: 1, mediaType: 'video', url: '/video.mp4', thumbUrl: '/api/image/clip.jpg', description: '活动视频' },
+          { id: 2, url: '/api/image/exhibition-original.jpg', thumbUrl: '/api/image/exhibition-thumb.jpg', description: '校园设计展合影' },
+        ] } });
+      });
+      await cover.click();
+      await picker.waitFor();
       await picker.getByRole('tab', { name: '相册', exact: true }).click();
       await picker.getByPlaceholder('搜索相册名…').fill('展览');
       await picker.getByRole('button', { name: /校园设计展览/ }).press('Enter');
@@ -3494,9 +3647,15 @@ async function main() {
       await picker.waitFor({ state: 'hidden' });
       assert.equal(await toggle.getAttribute('aria-expanded'), 'true', 'Escape only dismisses the frontmost photo picker');
       await cover.click();
-      await picker.getByRole('button', { name: '中转站封面', exact: true }).click();
+      await picker.getByRole('tab', { name: '中转站', exact: true }).click();
+      const stationCover = picker.getByRole('button', { name: '中转站封面', exact: true });
+      await stationCover.waitFor();
+      const readsBeforePick = stationReads.length;
+      await stationCover.click();
+      await picker.waitFor({ state: 'hidden' });
+      assert.equal(stationReads.length, readsBeforePick + 1, 'Choosing the cover rechecks its workspace access');
       const replacement = await bigCard.locator('img').getAttribute('src');
-      assert.match(replacement, /replacement/);
+      assert.equal(new URL(replacement, base).search, '?replacement&verified=1');
       assert.equal(await smallCard.locator('img').getAttribute('src'), replacement);
 
       await details.getByRole('button', { name: '裁剪大图封面', exact: true }).click();
@@ -3672,28 +3831,29 @@ async function main() {
       }
       if (name === 'smartFolderLayouts') {
         Object.assign(testAlbum, {year:'2026',name:'开学活动'});
-        testAlbums.push({...testAlbum, id:2, name:'毕业活动'}, {...testAlbum, id:3, name:'往届活动', year:'2025'});
+        testAlbums.push({ ...testAlbum, id: 2, name: '毕业活动', count: 0, images: [], coverThumbUrl: null },
+          { ...testAlbum, id: 3, name: '往届活动', year: '2025' });
         testGroups.find(group => group.id === 'events').projectIds = ['1', 1, '01'];
         testGroups.push({id:'term', name:'今年重点活动', kind:'smart', rule:{year:'2026',text:'活动'}, projectIds:[]});
       }
       await context.addInitScript(() => { try { localStorage.setItem('mamage_jwt_token', 'isolated-navigation-fixture'); } catch {} });
       if (name === 'stationBatch' || name === 'stationMenuLegacy') {
-        await context.addInitScript(() => {
+        await context.addInitScript(legacy => {
           if (sessionStorage.getItem('station-initialized')) return;
           sessionStorage.setItem('station-initialized','1');
           const items = Array.from({ length: 101 }, (_, i) => ({ id: 101 + i, title: i === 0 ? '签到合影.jpg' : '活动照片 ' + (i + 1), url: '/api/image/test.jpg' }));
           items.push({id: 800, mediaType: 'video', url: '/api/image/video.mp4?clip=1&v=2'});
-          localStorage.setItem('photo-transfer-selection:7', JSON.stringify(items));
+          localStorage.setItem(legacy ? 'photo-transfer-selection:7:unknown:legacy' : 'photo-transfer-selection:7:unknown:1', JSON.stringify(items));
           localStorage.setItem('photo-transfer-selection', JSON.stringify([{ id: 9000 }]));
-        });
+        }, name === 'stationMenuLegacy');
       }
       if (name === 'stationPhotoDrop' || name === 'stationPhotoMobile') {
-        const station = photos.slice(0, 32).map(photo => ({ ...photo, projectTitle: album.title, tags: ['exchange'] }));
+        const station = photos.slice(0, 32).map(photo => ({ ...photo, projectTitle: '旧相册名', tags: ['stale'] }));
         station.splice(1, 0, { id: 800, mediaType: 'video', url: '/api/image/video.mp4' });
-        await context.addInitScript(items => localStorage.setItem('photo-transfer-selection:7', JSON.stringify(items)), station);
+        await context.addInitScript(items => localStorage.setItem('photo-transfer-selection:7:unknown:1', JSON.stringify(items)), station);
       }
       if (['stationUnregisteredMedia', 'stationUnavailableStorage'].includes(name)) await context.addInitScript(() => {
-        localStorage.setItem('photo-transfer-selection:7', JSON.stringify([
+        localStorage.setItem('photo-transfer-selection:7:unknown:1', JSON.stringify([
           { photo_id: '101', url: '/api/image/test.jpg' }, { url: '/api/image/link-only.jpg' },
         ]));
       });
@@ -3745,7 +3905,7 @@ async function main() {
           html: '<section><img src="/api/image/test.jpg?imported"><span style="background-image:url(/api/image/test.jpg?background)">画册</span></section>',
         });
         localStorage.setItem('mamage.wechat.workflow.v1:7:1', JSON.stringify({ mode: 'ai', stage: 'styled', styled }));
-        localStorage.setItem('photo-transfer-selection:7', JSON.stringify([
+        localStorage.setItem('photo-transfer-selection:7:unknown:1', JSON.stringify([
           { id: 801, url: '/api/image/test.jpg?replacement', description: '中转站封面' },
         ]));
       }, name);
@@ -3790,6 +3950,11 @@ async function main() {
           if (name === 'draftRecovery' && req.method() === 'DELETE' && /^\/api\/ai\/news\/recoverable-drafts\/50[1-3]$/.test(p)) {
             discardedDrafts.add(Number(p.split('/').at(-1)));
             return route.fulfill({ status: 204 });
+          }
+          if (name === 'stationPhotoMobile' && p === '/api/photos/station-items' && req.method() === 'POST') {
+            const ids = req.postDataJSON().photoIds;
+            assert.equal(req.headers()['x-mamage-unit-id'], '1');
+            return route.fulfill({ json: { items: testPhotos.filter(photo => ids.includes(photo.id)) } });
           }
           if (req.method() !== 'GET') { writes.push(p); return route.abort(); }
           if (p === '/api/photos/search' && name === 'strictSearchQuery') {
@@ -3842,7 +4007,9 @@ async function main() {
           }
           else if (p === '/api/folder-shares/sent') data = name === 'sentFolderSummary' ? [sharedSummary] : [];
           else if (p === '/api/internal-shares/sent') data = [];
-          else if (p === '/api/album-desktop') data = { albums: testAlbums, groups: testGroups, sharedAlbums: [], sharedFolders: name === 'sentFolderSummary' ? [sharedSummary] : [],
+          else if (p === '/api/album-desktop') data = { albums: testAlbums, groups: testGroups,
+            sharedAlbums: name === 'rootAlbumSelection' ? testAlbums.filter(item => item.isShared) : [],
+            sharedFolders: name === 'sentFolderSummary' ? [sharedSummary] : [],
             preferences: { pins: name === 'pinCatalog' ? ['album:1'] : name === 'pinnedSort' ? ['album:1', 'album:9999', 'group:campus'] : name === 'smartFolderLayouts' ? ['group:term'] : name === 'sentFolderSummary' ? ['shared-folder:7'] : name === 'rootAlbumSelection' ? ['album:2'] : [], sharedRootAlbums:name === 'rootAlbumSelection' ? [2] : [], recentItems: [], colors: {} }, scope: { userId: 7, unitId: 1 },
             workspaceRevision: 1, userRevision: 1, canOrganize: true, canDeleteFolders: true };
           else if (p === '/api/projects/list') data = { list: [album], total: 1, hasMore: false };
@@ -3863,8 +4030,14 @@ async function main() {
       });
       const page = await context.newPage(); page.setDefaultTimeout(process.env.CI ? 15000 : 5000);
       page.on('pageerror', e => errors.push(e.message));
+      // Some interaction tests await an intercepted request. Playwright's locator
+      // timeout does not cover these promises if a regression prevents the request.
+      const started = Date.now();
+      let watchdog;
       try {
-        await check(page);
+        await Promise.race([check(page), new Promise((_, reject) => {
+          watchdog = setTimeout(() => reject(Error(`Navigation case timed out: ${name}`)), process.env.CI ? 120000 : 60000);
+        })]);
         assert.deepEqual(errors, []);
         assert.deepEqual(writes, []);
         if (['stationBatch', 'stationMenuLegacy', 'stationUnregisteredMedia'].includes(name)) assert.equal(stationShares, 1);
@@ -3876,7 +4049,12 @@ async function main() {
         const at = error.stack?.split('\n').find(line => line.includes(__filename + ':'))?.trim();
         results.push({ name, passed: false, error: error.message.slice(0, 800), at, url: page.url(), errors });
       }
-      finally { await context.close(); }
+      finally {
+        clearTimeout(watchdog);
+        const result = results.at(-1);
+        console.log(`${result.passed ? 'PASS' : 'FAIL'} ${name} (${Date.now() - started}ms)`);
+        await context.close();
+      }
     }
     console.log(JSON.stringify(results, null, 2));
     assert.ok(results.length && results.every(r => r.passed), 'All navigation paths must restore the expected page');

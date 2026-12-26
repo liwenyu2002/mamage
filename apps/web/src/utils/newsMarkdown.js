@@ -3,6 +3,13 @@ import DOMPurify from 'dompurify';
 
 export { markdownLines, reviewRole } from '../../../server/lib/editor_shared/markdownLines.mjs';
 
+// Marked escapes inline image labels even when it returns a token instead of HTML.
+// Restore a single layer for text fields. Do not feed this string into an HTML sink.
+const labelEscapes = { amp: '&', lt: '<', gt: '>', quot: '"', '#39': "'" };
+export function imageLabel(token) {
+  return String(token.text || '').replace(/&(amp|lt|gt|quot|#39);/g, (_, name) => labelEscapes[name]);
+}
+
 export function parseNewsMarkdown(value, options = {}) {
   return marked.parse(String(value || ''), { gfm: true, mangle: false, headerIds: false, ...options });
 }

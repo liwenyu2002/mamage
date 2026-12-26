@@ -113,8 +113,8 @@ function PhotoOverlay({ group, matchImage, onPreview }) {
   }, [box, frames]);
   const match = active && matchImage(active.key);
   if (!match) return null;
-  return <button slot={slot} type="button" className="album-reader__photo" aria-haspopup="dialog"
-    aria-label={active.alt ? `预览本册照片：${active.alt}` : '预览本册照片'}
+  return <button slot={slot} type="button" className="album-reader__photo" aria-haspopup={match.photoId ? undefined : 'dialog'}
+    aria-label={active.alt ? `${match.label}：${active.alt}` : match.label}
     onClick={event => onPreview(event.currentTarget, match)}>
     <span className="album-reader__badge"><ZoomIn size={14} aria-hidden="true" />本册</span>
   </button>;
@@ -124,6 +124,7 @@ export default function AlbumArticleLayout({
   layout, blocks, validImage, path, observeImages, matchImage, onPreview, previewing, children,
 }) {
   const host = React.useRef(null);
+  const [loaded, setLoaded] = React.useState(null);
   const article = React.useMemo(() => {
     try { return prepareLayout(layout, blocks, validImage); } catch { return null; }
   }, [layout, blocks, validImage]);
@@ -132,7 +133,18 @@ export default function AlbumArticleLayout({
     const el = host.current;
     const shadow = el.shadowRoot || el.attachShadow({ mode: 'open' });
     shadow.replaceChildren(article.root);
-    return observeImages(path, el.closest('.mamage-modal-body'), article.images);
+    const images = new Map([...article.images].map(([target, frames]) => [target, frames.map(frame => ({
+      ...frame,
+      show(url) {
+        frame.show(url);
+        if (url) setLoaded(previous => {
+          const keys = previous?.article === article ? previous.keys : [];
+          if (previous?.article === article && keys.has(frame.key)) return previous;
+          return { article, keys: new Set(keys).add(frame.key) };
+        });
+      },
+    }))]));
+    return observeImages(path, el.closest('.mamage-modal-body'), images);
   }, [article, path, observeImages]);
   React.useLayoutEffect(() => {
     if (!previewing || !article) return;
@@ -142,7 +154,8 @@ export default function AlbumArticleLayout({
   }, [article, previewing]);
   if (!article) return children;
   return <div ref={host} className="album-reader__layout">
-    {article.groups.map(group => <PhotoOverlay key={group.slot} group={group} matchImage={matchImage}
+    {article.groups.map(group => <PhotoOverlay key={group.slot} group={group}
+      matchImage={key => loaded?.article === article && loaded.keys.has(key) ? matchImage(key) : null}
       onPreview={onPreview} />)}
   </div>;
 }

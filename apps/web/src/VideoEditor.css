@@ -61,6 +61,7 @@
 .ve-save-status.is-pending,.ve-save-status.is-saving { color: #aeb2ff; }
 .ve-save-status.is-error { color: #ff929d; }
 .ve-top-actions { gap: 8px; }
+.ve-burn-captions { display: flex; align-items: center; gap: 4px; white-space: nowrap; font-size: 13px; }
 .ve-top-actions button,
 .ve-panel-head button,
 .ve-timeline-toolbar button {
@@ -117,10 +118,10 @@
 .ve-media-meta strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; }
 .ve-media-meta small { color: var(--ve-muted); line-height: 1.35; }
 
-.ve-stage-column { min-width: 0; display: grid; grid-template-rows: minmax(360px, 58vh) minmax(250px, 1fr); background: #10131b; }
+.ve-stage-column { --ve-preview-row: max(360px, 58vh); min-width: 0; display: grid; grid-template-columns: minmax(0, 1fr); grid-template-rows: var(--ve-preview-row) minmax(250px, 1fr); background: #10131b; }
 .ve-preview-shell { min-height: 0; display: flex; align-items: center; justify-content: center; flex-direction: column; padding: 16px 24px 8px; background: radial-gradient(circle at center, #202634 0, #11151e 58%, #0d1017 100%); }
-.ve-preview { position: relative; max-width: min(820px, 94%); max-height: calc(58vh - 74px); width: 100%; display: grid; place-items: center; overflow: hidden; background: #050608; box-shadow: 0 18px 60px rgba(0,0,0,.46); }
-.ve-preview video { width: 100%; height: 100%; object-fit: contain; background: #000; }
+.ve-preview { position: relative; flex: none; width: min(820px, 94%, calc((var(--ve-preview-row) - 74px) * var(--ve-preview-ratio))); display: grid; place-items: center; overflow: hidden; background: #050608; box-shadow: 0 18px 60px rgba(0,0,0,.46); }
+.ve-preview video { position: absolute; inset: 0; width: 100%; height: 100%; background: #000; }
 .ve-preview-blank { position: absolute; inset: 0; background: #000; }
 .ve-preview-empty { display: flex; align-items: center; justify-content: center; flex-direction: column; gap: 8px; color: var(--ve-muted); }
 .ve-preview-empty > span { width: 54px; height: 54px; display: grid; place-items: center; padding-left: 4px; border: 1px solid rgba(255,255,255,.12); border-radius: 50%; color: #bcc0cf; background: rgba(255,255,255,.04); font-size: 20px; }
@@ -186,6 +187,7 @@
 .ve-audio-track { height: 42px; position: relative; margin-top: 15px; border-radius: 6px; background: rgba(255,255,255,.02); }
 .ve-audio-track button { position: absolute; top: 5px; height: 31px; overflow: hidden; padding: 0 8px; border: 1px solid rgba(91, 193, 245, .4); border-radius: 5px; color: #c5eaff; text-align: left; white-space: nowrap; background: repeating-linear-gradient(90deg, rgba(37, 129, 177, .28) 0 7px, rgba(37, 129, 177, .17) 7px 14px); font-size: 9px; cursor: pointer; }
 .ve-caption-track { height: 42px; position: relative; margin-top: 15px; border-radius: 6px; background: rgba(255,255,255,.02); }
+.ve-caption-track button.is-transcript { border-color: #b8e1f3; background: #27556b; color: white; }
 .ve-caption-track button { position: absolute; top: 5px; height: 31px; overflow: hidden; padding: 7px 8px; border: 1px solid rgba(99,201,183,.35); border-radius: 5px; color: #bfe8df; white-space: nowrap; background: rgba(54,141,126,.19); font-size: 9px; cursor: pointer; }
 .ve-playhead { position: absolute; top: 28px; bottom: 10px; z-index: 5; width: 1px; background: #ff6d72; pointer-events: none; transform: translateX(76px); }
 .ve-playhead i { position: absolute; left: -5px; top: 0; width: 11px; height: 9px; border-radius: 3px 3px 6px 6px; background: #ff6d72; }
@@ -248,7 +250,7 @@
   .ve-body { display: flex; flex-direction: column; }
   .ve-media-panel { border-right: 0; border-bottom: 1px solid var(--ve-border); }
   .ve-media-list { max-height: 210px; }
-  .ve-stage-column { grid-template-rows: 420px 290px; }
+  .ve-stage-column { --ve-preview-row: 420px; grid-template-rows: var(--ve-preview-row) 290px; }
   .ve-preview-shell { padding-inline: 8px; }
   .ve-preview { max-width: 100%; }
   .ve-inspector { display: flex; flex-direction: column; }
@@ -560,3 +562,8 @@
 .ve-transcript-cut .viewer-video-transcript-toggle { color: inherit; font-size: 13px; }
 .ve-transcript-cut p { margin: 0; font-size: 13px; }
 .ve-transcript-choice { color: var(--app-muted, #555); font-variant-numeric: tabular-nums; }
+
+.ve-incoming { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; padding: 8px 18px; border-bottom: 1px solid var(--ve-border); }
+.ve-incoming > span { flex: 1 1 12em; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.ve-incoming > button { border: 0; border-radius: 8px; background: var(--ve-panel-2); padding: 8px 12px; cursor: pointer; }
+.ve-incoming > button:first-of-type { background: #4a50cf; }

@@ -5,11 +5,16 @@ import { activityRequest } from './activityAssetsApi';
 import { GlassPopoverPanel } from './components/liquid-glass/glass-popover';
 import { request } from './services/request';
 import { Button } from './ui';
+import WriteFromArticle from './WriteFromArticle';
 import { cycleDialogTab, useModalFocus } from './ui/dialogFocus';
 import { isComposingKey } from './utils/keyboard';
+import { publicArticleUrl } from './utils/activityIntelImport';
+import { buildPhotoFocusUrl, readPhotoFocusIntent } from './utils/photoFocus';
+import { navigate } from './utils/navigation';
 import './AlbumArticleReader.css';
 
 const validImage = block => block.type === 'image' && typeof block.key === 'string' && /^[a-f0-9]{64}$/.test(block.key);
+const archivedImage = block => validImage(block) && block.imageStatus !== 'missing';
 const ArticleLayout = React.lazy(() => import('./AlbumArticleLayout').catch(() => ({
   default: ({ children }) => children,
 })));
@@ -55,38 +60,41 @@ function observeImages(path, body, images) {
 function ArticleImage({ path, block, caption, match, onPreview }) {
   const frame = React.useRef(null);
   const [url, setUrl] = React.useState(null);
-  const [thumbFailed, setThumbFailed] = React.useState(false);
   const { key, width, height, alt } = block;
   React.useEffect(() => observeImages(path, frame.current.closest('.mamage-modal-body'),
     new Map([[frame.current, [{ key, show: setUrl }]]])), [path, key]);
 
-  const src = url === '' && !thumbFailed ? match?.thumbSrc : url;
   const ratio = Number.isFinite(width) && width > 0 && Number.isFinite(height) && height > 0
     ? `${width} / ${height}` : '16 / 9';
-  const media = src
-    ? <img src={src} alt={alt || ''} decoding="async" style={{ aspectRatio: `auto ${ratio}` }}
-      onError={() => url ? setUrl('') : setThumbFailed(true)} />
-    : <span className="album-reader__placeholder" style={{ aspectRatio: ratio }}>
+  const media = url
+    ? <img src={url} alt={alt || ''} decoding="async" style={{ aspectRatio: `auto ${ratio}` }}
+      onError={() => setUrl('')} />
+    : <span className="album-reader__placeholder">
       {url === null ? '正在加载配图…' : '配图暂时无法显示'}
     </span>;
   return <figure ref={frame}>
-    {match ? <button type="button" className="album-reader__photo" aria-haspopup="dialog"
-      aria-label={alt ? `预览本册照片：${alt}` : '预览本册照片'} onClick={event => onPreview(event.currentTarget, match)}>
+    {match && url ? <button type="button" className="album-reader__photo" aria-haspopup={match.photoId ? undefined : 'dialog'}
+      aria-label={alt ? `${match.label}：${alt}` : match.label} onClick={event => onPreview(event.currentTarget, match)}>
       {media}
-      <span className="album-reader__badge"><ZoomIn size={14} aria-hidden="true" />本册{!url && src && ' · 缩略图'}</span>
+      <span className="album-reader__badge"><ZoomIn size={14} aria-hidden="true" />本册</span>
     </button> : media}
     {caption && <figcaption>{caption}</figcaption>}
   </figure>;
 }
 
-function ArticleBlocks({ path, blocks, matchImage, onPreview }) {
+function ArticleBlocks({ path, blocks, matchImage, onPreview, partialImages }) {
   return blocks.map((block, i) => {
     const { type, text, key } = block;
     if (type === 'image') {
       const next = blocks[i + 1];
       const caption = next?.type === 'caption' && next.text;
+      if (block.imageStatus === 'missing') {
+        if (!partialImages) return caption ? <p key={i} className="album-reader__image-note">{caption}</p> : null;
+        const description = caption || block.alt;
+        return <p key={i} className="album-reader__image-note">配图未存档{description && ` · ${description}`}</p>;
+      }
       if (!validImage(block)) {
-        return <p key={i} className="album-reader__note">{caption || '配图暂时无法显示'}</p>;
+        return <p key={i} className="album-reader__image-note">{caption || '配图暂时无法显示'}</p>;
       }
       return <ArticleImage key={i} path={path} block={block} caption={caption}
         match={matchImage(key)} onPreview={onPreview} />;
@@ -108,23 +116,61 @@ function ArticleBlocks({ path, blocks, matchImage, onPreview }) {
   });
 }
 
-export default function AlbumArticleReader({ projectId, article, matchImage, previewing, onClose, onWrite }) {
+function ArticleReader({ projectId, article, matchImage, locateMatchedPhotos = false, previewing, onClose, onWrite }) {
   const titleId = React.useId();
   const dialog = React.useRef(null);
   const body = React.useRef(null);
   const previewButton = React.useRef(null);
+  const previewRequest = React.useRef(null);
+  const [unavailableMatches, setUnavailableMatches] = React.useState(new Set());
+  const [previewError, setPreviewError] = React.useState(false);
   const [detail, setDetail] = React.useState(null);
   const [attempt, setAttempt] = React.useState(0);
   const path = `/albums/${projectId}/articles/${article.id}`;
+  const matchPath = `/albums/${projectId}/article-photos?cached=1&assetId=${encodeURIComponent(article.id)}`;
+  const title = article.title?.trim() || '文章阅读';
+  const original = publicArticleUrl(typeof article.link === 'string' ? article.link.trim() : '');
+  const canOpenOriginal = original && !detail?.accessDenied;
+  const counts = detail?.images;
+  const imageCounts = Number.isSafeInteger(counts?.saved) && counts.saved >= 0 &&
+    Number.isSafeInteger(counts?.missing) && counts.missing >= 0 ? counts : null;
+  const partialImages = imageCounts?.saved > 0 && imageCounts.missing > 0;
+  const hasMissingImages = imageCounts?.missing > 0 || detail?.blocks?.some(block => block.imageStatus === 'missing');
+
+  React.useEffect(() => () => previewRequest.current?.abort(), []);
 
   React.useEffect(() => {
     const controller = new AbortController();
     const { signal } = controller;
     activityRequest(path, { signal }).then(data => {
       if (!signal.aborted) setDetail(data);
-    }).catch(() => { if (!signal.aborted) setDetail({ failed: true }); });
+    }).catch(error => {
+      if (signal.aborted) return;
+      const accessDenied = [401, 403, 404].includes(error.status) || error.code === 'AUTH_SESSION_CHANGED';
+      setDetail({ failed: true, accessDenied });
+    });
     return () => controller.abort();
   }, [path, attempt]);
+
+  const [locatedMatches, setLocatedMatches] = React.useState(null);
+  React.useEffect(() => {
+    if (!locateMatchedPhotos || !detail?.blocks?.some(archivedImage)) return undefined;
+    const controller = new AbortController();
+    const { signal } = controller;
+    activityRequest(matchPath, { signal }).then(data => {
+      if (!signal.aborted) setLocatedMatches({ detail, images: imageMatches(data, article.id) });
+    }).catch(() => { /* The article remains readable if a photo match is unavailable. */ });
+    return () => controller.abort();
+  }, [locateMatchedPhotos, detail, matchPath, article.id]);
+
+  function matchArticleImage(key) {
+    if (unavailableMatches.has(key)) return null;
+    if (matchImage) return matchImage(key) ? { key, label: '预览本册照片' } : null;
+    if (locatedMatches?.detail !== detail) return null;
+    const photoId = locatedMatches.images?.[key];
+    const target = buildPhotoFocusUrl(projectId, photoId);
+    return readPhotoFocusIntent(target) ? { key, photoId, label: '在本册定位照片' } : null;
+  }
 
   // Keep the scroll container and its object URLs alive underneath the album viewer.
   useModalFocus(true, dialog, true);
@@ -133,9 +179,35 @@ export default function AlbumArticleReader({ projectId, article, matchImage, pre
     (previewButton.current?.isConnected ? previewButton.current : body.current).focus({ preventScroll: true });
     previewButton.current = null;
   }, [previewing, attempt]);
-  function preview(button, match) {
-    previewButton.current = button;
-    match.preview();
+  async function preview(button, match) {
+    if (previewRequest.current) return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    previewRequest.current = controller;
+    setPreviewError(false);
+    try {
+      const data = await activityRequest(matchPath, { signal });
+      if (signal.aborted) return;
+      const photoId = imageMatches(data, article.id)?.[match.key];
+      const href = buildPhotoFocusUrl(projectId, photoId);
+      if (!readPhotoFocusIntent(href) || (match.photoId && String(photoId) !== String(match.photoId))) throw Error();
+      if (match.photoId) {
+        if (navigate(href)) onClose();
+      } else {
+        const current = matchImage?.(match.key);
+        if (!current) throw Error();
+        previewButton.current = button;
+        current.preview();
+      }
+    } catch {
+      if (!signal.aborted) {
+        setUnavailableMatches(previous => new Set(previous).add(match.key));
+        setPreviewError(true);
+        body.current?.focus({ preventScroll: true });
+      }
+    } finally {
+      if (previewRequest.current === controller) previewRequest.current = null;
+    }
   }
   function handleKey(event) {
     if (previewing || event.defaultPrevented || isComposingKey(event)) return;
@@ -150,25 +222,29 @@ export default function AlbumArticleReader({ projectId, article, matchImage, pre
   function renderBody() {
     if (!detail) return <p role="status" className="album-reader__note">正在加载正文…</p>;
     if (detail.blocks?.length) {
-      const blocks = <ArticleBlocks path={path} blocks={detail.blocks} matchImage={matchImage} onPreview={preview} />;
-      const wechat = article.link?.startsWith('https://mp.weixin.qq.com/s') &&
+      const blocks = <ArticleBlocks path={path} blocks={detail.blocks} matchImage={matchArticleImage}
+        onPreview={preview} partialImages={partialImages} />;
+      const wechat = !hasMissingImages && original.startsWith('https://mp.weixin.qq.com/s') &&
         typeof detail.layout === 'string' && detail.layout.trim();
       return <>
         {wechat ? <React.Suspense fallback={<p role="status" className="album-reader__note">正在加载排版…</p>}>
-          <ArticleLayout path={path} layout={detail.layout} blocks={detail.blocks} matchImage={matchImage}
+          <ArticleLayout path={path} layout={detail.layout} blocks={detail.blocks} matchImage={matchArticleImage}
             onPreview={preview} previewing={previewing} observeImages={observeImages} validImage={validImage}>
             {blocks}
           </ArticleLayout>
         </React.Suspense> : blocks}
-        {detail.partial && <p role="status" className="album-reader__note">部分图文未收录{article.link && '，可打开原文查看'}。</p>}
+        {detail.partial && !hasMissingImages && <p role="status" className="album-reader__note">部分图文未收录。</p>}
       </>;
     }
-    const summary = detail.summary || article.summary;
+    const summary = !detail.accessDenied && (detail.summary || article.summary);
     return <>
       {summary && <><h3>摘要</h3><p>{summary}</p></>}
       {detail.failed ? <div role="alert" className="album-reader__note">正文暂时无法加载
-        <Button size="small" onClick={() => { setDetail(null); setAttempt(n => n + 1); }}>重试</Button>
-      </div> : <p role="status" className="album-reader__note">暂未收录正文{article.link && '，可打开原文阅读'}。</p>}
+        <Button size="small" onClick={() => {
+          if (!detail.accessDenied) setDetail(null);
+          setAttempt(n => n + 1);
+        }}>重试</Button>
+      </div> : <p role="status" className="album-reader__note">暂未收录正文。</p>}
     </>;
   }
 
@@ -178,20 +254,33 @@ export default function AlbumArticleReader({ projectId, article, matchImage, pre
       ref={dialog} tabIndex={-1} aria-labelledby={titleId} onKeyDown={handleKey}>
       <div className="mamage-modal-header">
         <span><BookOpen size={17} aria-hidden="true" />文章阅读</span>
-        {onWrite && article.eventId && <Button theme="borderless" size="small" className="album-reader__write"
-          onClick={() => onWrite(article)}>用于写稿</Button>}
-        {article.link && <a href={article.link} target="_blank" rel="noopener noreferrer">
-          打开原文<ArrowUpRight size={16} aria-hidden="true" />
+        <WriteFromArticle article={{ ...article, projectId }} onWrite={onWrite} />
+        {canOpenOriginal && <a className="album-reader__original" href={original} target="_blank" rel="noopener noreferrer">
+          打开原文<ArrowUpRight size={14} aria-hidden="true" />
         </a>}
         <button type="button" className="mamage-modal-close" aria-label="关闭" onClick={onClose}><X aria-hidden="true" /></button>
       </div>
       <div className="mamage-modal-body" ref={body} tabIndex={0} role="region" aria-label="文章正文">
         <article>
-          <h2 id={titleId}>{article.title}</h2>
+          <h2 id={titleId}>{title}</h2>
           {article.meta && <p className="album-reader__meta">{article.meta}</p>}
+          {imageCounts?.missing > 0 && <p role="status" className="album-reader__archive-note">
+            {partialImages
+              ? `仅部分配图已存档（${imageCounts.saved}/${imageCounts.saved + imageCounts.missing} 张）`
+              : `配图未存档（${imageCounts.missing} 张）`}
+          </p>}
+          {previewError && <p role="status" className="album-reader__archive-note">本册照片已不可用，请刷新相册后再试。</p>}
           {renderBody()}
         </article>
       </div>
     </GlassPopoverPanel>
   </div>, document.body);
+}
+
+function imageMatches(data, assetId) {
+  return data?.matches?.find?.(item => String(item.id) === String(assetId))?.imageMatches;
+}
+
+export default function AlbumArticleReader(props) {
+  return <ArticleReader key={`${props.projectId}:${props.article.id}`} {...props} />;
 }

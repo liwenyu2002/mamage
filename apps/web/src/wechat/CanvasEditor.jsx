@@ -26,10 +26,11 @@ import './canvas.css';
 // 画布主渲染路径的客户端兜底清洗：样式块的 htmlTemplate 可能来自"我的库"或收藏快照，
 // 后端手写正则清洗存在 <svg/onload=> 一类分隔符绕过，这里对 applyBlock 产出统一过一遍 DOMPurify，
 // 与 renderBlockPreview/ImportPreviewModal/docToHtml 的口径一致（style/referrerpolicy 放行，禁可执行标签）。
-function purifyBlockHtml(html) {
+function purifyBlockHtml(html, asFragment = false) {
   return DOMPurify.sanitize(String(html || ''), {
     FORBID_TAGS: ['script', 'style', 'iframe', 'object', 'embed', 'form', 'input'],
-    ADD_ATTR: ['style', 'referrerpolicy']
+    ADD_ATTR: ['style', 'referrerpolicy'],
+    RETURN_DOM_FRAGMENT: asFragment,
   });
 }
 
@@ -261,7 +262,8 @@ function StyledSlotView({ block, styleBlock, accent, onCommitContent, bodyStyle,
       return;
     }
     const placeholder = escapeHtml(SLOT_PLACEHOLDER_BY_TYPE[block.type] || '点击输入文字');
-    const slotHtml = `<span data-cve-slot="content" data-cve-placeholder="${placeholder}">${block.kind === 'para' ? sanitizeParaHtml(block.html || '') : escapeHtml(block.content || '')}</span>`;
+    const body = block.html == null ? escapeHtml(block.content || '').replace(/&lt;br&gt;/g, '<br>') : sanitizeParaHtml(block.html);
+    const slotHtml = `<span data-cve-slot="content" data-cve-placeholder="${placeholder}">${body}</span>`;
     // 先在原始模板上 split/join 塞入可编辑 span（token 含 ，purify 会剥掉故必须在清洗前替换），
     // 再对拼装结果整体过 DOMPurify——恶意模板标签被剥，data-cve-slot span 与 img 存活
     host.innerHTML = purifyBlockHtml(templateHtml.split(SLOT_TOKEN).join(slotHtml));
@@ -279,7 +281,8 @@ function StyledSlotView({ block, styleBlock, accent, onCommitContent, bodyStyle,
   const handleBlur = (e) => {
     const target = e.target;
     if (target && target.getAttribute && target.getAttribute('data-cve-slot') === 'content') {
-      onCommitContent(block.kind === 'para' ? sanitizeParaHtml(target.innerHTML) : target.innerText);
+      if (block.kind === 'para') onCommitContent(sanitizeParaHtml(target.innerHTML));
+      else onCommitContent(target.innerText, block.html != null ? sanitizeParaHtml(target.innerHTML) : undefined);
     }
   };
 
@@ -290,8 +293,19 @@ function StyledSlotView({ block, styleBlock, accent, onCommitContent, bodyStyle,
 // ---------------------------------------------------------------------------
 // 图片卡：图片点击换图，图注原地编辑（与 StyledSlotView 同一套槽位替换手法）
 // ---------------------------------------------------------------------------
+function hasBlockImageContainers(image) {
+  for (let parent = image.parentElement; parent; parent = parent.parentElement) {
+    if (!parent.matches('section, div, p, figure') || (parent.style.display && parent.style.display !== 'block') ||
+      ['fit-content', 'max-content', 'min-content'].includes(parent.style.width)) return false;
+  }
+  return true;
+}
+
 function ImageCardView({ block, styleBlock, accent, onImageClick, onCommitCaption }) {
   const hostRef = React.useRef(null);
+  const captionOnFocus = React.useRef(null);
+  const refreshOnBlur = React.useRef(false);
+  const [refreshVersion, refresh] = React.useReducer(version => version + 1, 0);
   const src = block.src && String(block.src).trim() ? block.src : EMPTY_IMAGE_PLACEHOLDER;
 
   const templateHtml = React.useMemo(
@@ -309,14 +323,16 @@ function ImageCardView({ block, styleBlock, accent, onImageClick, onCommitCaptio
     active.getAttribute &&
     active.getAttribute('data-cve-slot') === 'caption')
     {
+      refreshOnBlur.current = true;
       return;
     }
+    refreshOnBlur.current = false;
     const placeholder = escapeHtml(CAPTION_PLACEHOLDER);
     const slotHtml = `<span data-cve-slot="caption" data-cve-placeholder="${placeholder}">${escapeHtml(block.caption || '')}</span>`;
-    host.innerHTML = purifyBlockHtml(templateHtml.split(SLOT_TOKEN).join(slotHtml));
-    const slot = host.querySelector('[data-cve-slot="caption"]');
+    const fragment = purifyBlockHtml(templateHtml.split(SLOT_TOKEN).join(slotHtml), true);
+    const slot = fragment.querySelector('[data-cve-slot="caption"]');
     if (slot) slot.contentEditable = 'true';
-    const img = host.querySelector('img');
+    const img = fragment.querySelector('img');
     // 内置模板规定图片一律不带 class（存活规则禁止 class=），这里赋值不存在覆盖冲突的风险
     if (img) {
       img.className = 'cve-image-click-target';
@@ -331,20 +347,26 @@ function ImageCardView({ block, styleBlock, accent, onImageClick, onCommitCaptio
       img.style.borderRadius = st.radius ? `${st.radius}px` : '';
       img.style.aspectRatio = st.aspect ? st.aspect.replace(':', ' / ') : '';
       img.style.objectFit = st.aspect ? 'cover' : '';
+      img.decoding = 'async';
+      // An explicit width and aspect ratio reserve the crop's space before the image loads.
+      if (narrowed && img.style.aspectRatio && hasBlockImageContainers(img)) img.loading = 'lazy';
     }
-  }, [templateHtml, block.caption, block.imgStyle]);
+    host.replaceChildren(fragment);
+  }, [templateHtml, block.caption, block.imgStyle, refreshVersion]);
 
   const handleClick = (e) => {
     if (e.target && e.target.tagName === 'IMG') onImageClick();
   };
-  const handleBlur = (e) => {
-    const target = e.target;
-    if (target && target.getAttribute && target.getAttribute('data-cve-slot') === 'caption') {
-      onCommitCaption(target.innerText);
-    }
+  const handleFocus = (event) => {
+    if (event.target.matches('[data-cve-slot="caption"]')) captionOnFocus.current = event.target.innerText;
+  };
+  const handleBlur = (event) => {
+    if (!event.target.matches('[data-cve-slot="caption"]')) return;
+    if (event.target.innerText !== captionOnFocus.current) onCommitCaption(event.target.innerText);
+    if (refreshOnBlur.current) refresh();
   };
 
-  return <div ref={hostRef} className="cve-imagecard-host" onClick={handleClick} onBlur={handleBlur} />;
+  return <div ref={hostRef} className="cve-imagecard-host" onClick={handleClick} onFocus={handleFocus} onBlur={handleBlur} />;
 }
 
 // ---------------------------------------------------------------------------
@@ -403,16 +425,21 @@ function ParaView({ block, bodyStyle, onTransient, onCommit, onPasteParagraphs }
 // ---------------------------------------------------------------------------
 function RawView({ block, activeImgIndex, themePalette, hostStyle, editable = true, onTransient, onCommit, onSelectImg }) {
   const ref = React.useRef(null);
+  const liveHtml = React.useRef(null);
+  const appliedPalette = React.useRef(null);
 
   React.useLayoutEffect(() => {
     const el = ref.current;
     if (!el) return;
-    // 编辑中（焦点落在本块任意后代）不回写 innerHTML，防光标跳动；提交发生在失焦后，重绘无损
-    if (document.activeElement && (document.activeElement === el || el.contains(document.activeElement))) return;
-    el.innerHTML = block.html || '';
-    // 秀米式主题色联动：把本块内带 data-mm-theme 标注的元素按当前调色板刷色（原文内联色被覆盖）。
-    // 无标注则是无操作，原样保留。themePalette 变化时本 effect 重跑，从原始 html 重铺再刷色。
-    applyThemeMasksToEl(el, themePalette);
+    const html = block.html || '';
+    // The editor already displays its own input. An external refresh may replace or remove that content.
+    const syncHtml = html !== liveHtml.current;
+    if (syncHtml && el.innerHTML !== html) el.innerHTML = html;
+    liveHtml.current = html;
+    if (syncHtml || appliedPalette.current !== themePalette) {
+      applyThemeMasksToEl(el, themePalette);
+      appliedPalette.current = themePalette;
+    }
   }, [block.html, themePalette]);
 
   // 选中照片的高亮标记直接打在 DOM 属性上（innerHTML 非 React 管理，无法走 className）。
@@ -427,7 +454,10 @@ function RawView({ block, activeImgIndex, themePalette, hostStyle, editable = tr
     });
   }, [activeImgIndex, block.html]);
 
-  const handleInput = (e) => onTransient(e.currentTarget.innerHTML);
+  const handleInput = (event) => {
+    liveHtml.current = event.currentTarget.innerHTML;
+    onTransient(liveHtml.current);
+  };
   const handleBlur = (e) => onCommit(e.currentTarget.innerHTML);
   // svg <text>/<tspan> 的文字用 contentEditable 改不动（svg 文本非 HTML 可编辑文本），双击就地改：
   // 取当前文字→轻量 prompt→写回 textContent→提交。普通 HTML 文字仍是整块 contentEditable 直接打字。
@@ -450,7 +480,7 @@ function RawView({ block, activeImgIndex, themePalette, hostStyle, editable = tr
   const selectPhoto = (node) => {
     const photos = Array.from(ref.current.querySelectorAll('*')).filter(isRawPhotoEl);
     const idx = photos.indexOf(node);
-    onSelectImg(idx >= 0 ? idx : null, node.tagName ? (node.tagName.baseVal || node.tagName).toLowerCase() : '');
+    onSelectImg(idx >= 0 ? idx : null);
   };
   const handleClick = (e) => {
     // 1) 直接命中：从点击目标向上找最近的照片元素
@@ -525,12 +555,14 @@ function BlockToolbar({
   const canChangeAccent = block.kind === 'styled' && styleBlock && styleBlock.accentEditable === true;
   const isTextBlock = block.kind === 'para' || block.kind === 'raw';
   const isImageCard = block.kind === 'styled' && block.type === 'imageCard';
-  const showRawImg = block.kind === 'raw' && activeRawImgIndex != null;
   const imgStyle = block.imgStyle || {};
   const rawPhotos = React.useMemo(() => block.kind === 'raw' ? listRawPhotos(block.html || '') : [], [block.kind, block.html]);
+  const selectedPhoto = rawPhotos[activeRawImgIndex];
+  const showRawImg = Boolean(selectedPhoto);
   const htmlImgIndex = showRawImg ? rawPhotos.slice(0, activeRawImgIndex).filter(photo => photo.kind === 'img').length : null;
   const editDescription = <button type="button" className="cve-toolbar-btn" onClick={() => setDescription({
-    index: showRawImg ? activeRawImgIndex : null, text: (showRawImg ? rawPhotos[activeRawImgIndex]?.altText : block.altText) || '',
+    index: showRawImg ? activeRawImgIndex : null, photo: selectedPhoto,
+    text: (showRawImg ? selectedPhoto.altText : block.altText) || '',
   })}>替代文本</button>;
   // anchorTop 非 null=跟随光标/选区/图片的浮动模式（top 由内联样式给,transform 决定锚点上/下方）；
   // null=默认钉块顶
@@ -571,7 +603,13 @@ function BlockToolbar({
       onClick={(e) => e.stopPropagation()}>
       
           {description !== null && <Modal visible title="图片替代文本" width={440}
-            onCancel={() => setDescription(null)} okText="保存" onOk={() => { onDescription(description.text.trim(), description.index); setDescription(null); }}>
+            onCancel={() => setDescription(null)} okText="保存" onOk={() => {
+              const photo = rawPhotos[description.index];
+              if (description.index == null || (photo?.url === description.photo.url && photo?.kind === description.photo.kind)) {
+                onDescription(description.text.trim(), description.index);
+              }
+              setDescription(null);
+            }}>
             <label className="cve-description-field">供屏幕阅读器朗读的画面说明
               <textarea rows={3} value={description.text} onChange={event => setDescription({...description, text:event.target.value})} autoFocus />
             </label>
@@ -756,14 +794,37 @@ function BlockToolbar({
 // 单个块的外层包裹：选中态/hover 态边框、浮动工具条定位、按 kind/type 派发到具体渲染
 // ---------------------------------------------------------------------------
 function BlockWrapper({
-  block, index, total, selected, multi, showBadge, layoutMode, styleBlock, accent, bodyStyle, activeRawImgIndex, activeRawImgKind, themePalette, part,
-  onSelect, onMoveUp, onMoveDown, onDuplicate, onDelete,
-  onChangeStyle, onChangeAccent, onInsertParaAfter, onImageClick,
-  onCommitContent, onCommitCaption, onParaTransient, onParaCommit, onPasteParagraphs,
-  onRawTransient, onRawCommit, onSelectRawImg,
-  onSplitRaw, onImgStyle, onDescription, onRawImgStyle, onImgReplace, onImgEdit, onManageImages, onSpacing, toolbarAnchor, onImageColumns,
-  onSplitGallery
+  block, index, total, selected, multi, showBadge, layoutMode, styleBlock, accent, bodyStyle,
+  activeRawImgIndex, activeRawImgKind, themePalette, part, toolbarAnchor, actionsRef,
 }) {
+  const { uid } = block;
+  const onSelect = () => actionsRef.current.onSelect(uid);
+  const onMoveUp = () => actionsRef.current.moveBlock(uid, -1);
+  const onMoveDown = () => actionsRef.current.moveBlock(uid, 1);
+  const onDuplicate = () => actionsRef.current.duplicateBlock(uid);
+  const onDelete = () => actionsRef.current.deleteBlock(uid);
+  const onChangeStyle = () => actionsRef.current.onRequestStylePicker(block.type, uid);
+  const onChangeAccent = hex => actionsRef.current.changeAccent(uid, hex);
+  const onInsertParaAfter = () => actionsRef.current.insertParaAfter(uid);
+  const onImageClick = () => actionsRef.current.onRequestImagePick(uid);
+  const onCommitContent = (content, html) => actionsRef.current.updateBlock(uid, { content, ...(html !== undefined ? { html } : {}) });
+  const onCommitCaption = caption => actionsRef.current.updateBlock(uid, { caption });
+  const onTransient = html => actionsRef.current.updateBlock(uid, { html }, { transient: true });
+  const onParaCommit = html => actionsRef.current.updateBlock(uid, { html: sanitizeParaHtml(html) });
+  const onRawCommit = html => actionsRef.current.updateBlock(uid, { html: sanitizeRawHtml(html) });
+  const onPasteParagraphs = (targetUid, paragraphs) => actionsRef.current.pasteAsParagraphs(targetUid, paragraphs);
+  const onSelectRawImg = imgIndex => actionsRef.current.selectRawImg(uid, imgIndex);
+  const onSplitRaw = () => actionsRef.current.splitRaw(uid);
+  const onImgStyle = imgStyle => actionsRef.current.setImgStyle(uid, imgStyle);
+  const onDescription = (altText, rawIndex) => actionsRef.current.updateBlock(uid, rawIndex == null
+    ? { altText } : { html: describeRawPhoto(block.html, rawIndex, altText) });
+  const onImageColumns = columns => actionsRef.current.setImageColumns(block, columns);
+  const onSplitGallery = () => actionsRef.current.splitImageGallery(uid);
+  const onRawImgStyle = (imgIndex, styleObj) => actionsRef.current.setRawImgStyle(uid, imgIndex, styleObj);
+  const onImgReplace = imgIndex => actionsRef.current.onRequestImagePick(uid, imgIndex ?? undefined);
+  const onImgEdit = imgIndex => actionsRef.current.onRequestImageEdit(uid, imgIndex ?? undefined);
+  const onManageImages = () => actionsRef.current.onManageImages(uid);
+  const onSpacing = spacing => actionsRef.current.setSpacing(uid, spacing);
   // 浮动锚点存在时垂直跟随光标（flip 由锚点视口位置定）；否则回退默认：首块钉块下方防裁,其余块上方
   const anchored = toolbarAnchor != null;
   const flip = anchored ? toolbarAnchor.flip : index === 0;
@@ -780,7 +841,7 @@ function BlockWrapper({
   function renderBody() {
     if (block.kind === 'para') {
       if (block.blockId && styleBlock) return <StyledSlotView block={block} styleBlock={styleBlock} accent={accent} bodyStyle={bodyStyle} onCommitContent={onParaCommit} />;
-      return <ParaView block={block} bodyStyle={{ ...bodyStyle, ...spacingStyle }} onTransient={onParaTransient} onCommit={onParaCommit} onPasteParagraphs={onPasteParagraphs} />;
+      return <ParaView block={block} bodyStyle={{ ...bodyStyle, ...spacingStyle }} onTransient={onTransient} onCommit={onParaCommit} onPasteParagraphs={onPasteParagraphs} />;
     }
     if (block.kind === 'raw') {
       return (
@@ -790,7 +851,7 @@ function BlockWrapper({
           themePalette={themePalette}
           hostStyle={spacingStyle}
           editable={!layoutMode}
-          onTransient={onRawTransient}
+          onTransient={onTransient}
           onCommit={onRawCommit}
           onSelectImg={onSelectRawImg} />);
 
@@ -870,6 +931,27 @@ function BlockWrapper({
     </div>);
 
 }
+
+const MemoBlockWrapper = React.memo(BlockWrapper);
+
+const ObservedGalleryPreview = React.memo(function ObservedGalleryPreview({ run, actionsRef }) {
+  return <div className="cve-observed-original" data-cve-gallery-uid={run.items[0].block.uid}
+    data-cve-drop-start={run.items[0].index} data-cve-drop-end={run.items.at(-1).index + 1}
+    onClick={(event) => {
+      const photo = event.target.closest('[data-gallery-slot]') ||
+        [...event.currentTarget.querySelectorAll('[data-gallery-slot]')].find(element => {
+          const rect = element.getBoundingClientRect();
+          return rect.width > 0 && rect.height > 0 && event.clientX >= rect.left && event.clientX <= rect.right &&
+            event.clientY >= rect.top && event.clientY <= rect.bottom;
+        });
+      const slot = photo?.getAttribute('data-gallery-slot');
+      const item = slot && /^\d+$/.test(slot) ? run.items[Number(slot)] : null;
+      if (item) actionsRef.current.onRequestImagePick(item.block.uid);
+    }}
+    dangerouslySetInnerHTML={{ __html: sanitizeRawHtml(observedGalleryHtml(run.items.map(item => item.block), run.template)) }} />;
+}, (previous, next) => previous.actionsRef === next.actionsRef && previous.run.template === next.run.template &&
+  previous.run.items.length === next.run.items.length && previous.run.items.every(({ block, index }, i) =>
+    block === next.run.items[i].block && index === next.run.items[i].index));
 
 // ---------------------------------------------------------------------------
 // 布局模式·元素检查器：选中 raw 块内某个嵌套元素后，浮在它上方，调它在父容器内的
@@ -951,6 +1033,8 @@ function CanvasEditor({
   const canvasRef = React.useRef(null);
   const list = React.useMemo(() => (Array.isArray(doc) ? doc : []), [doc]);
   const numbered = React.useMemo(() => sectionParts(list, blocksById), [list, blocksById]);
+  const runs = React.useMemo(() => imageRuns(list), [list]);
+  const blockActionsRef = React.useRef(null);
   const bodyStyle = React.useMemo(() => ({ ...paragraphTypography(bodyConfig), '--cve-accent': globalAccent || '#1a1a1a' }),
     [bodyConfig, globalAccent]);
   // 主题色调色板：以 globalAccent 为主色派生，刷到 raw 块内 data-mm-theme 标注元素（秀米式联动）
@@ -961,12 +1045,17 @@ function CanvasEditor({
   const lastRawCaretRef = React.useRef(null);
 
   // raw 块内当前选中的图片：{ uid, imgIndex } | null。选中块变化/点击非图片处清除
-  const [activeRawImg, setActiveRawImg] = React.useState(null);
+  const [rawImgSelection, setActiveRawImg] = React.useState(null);
+  const selectedRawHtml = rawImgSelection?.uid === selectedUid
+    ? list.find(block => block.uid === selectedUid && block.kind === 'raw')?.html : undefined;
+  const selectedRawIndex = rawImgSelection?.imgIndex;
+  const currentRawPhoto = React.useMemo(() => selectedRawHtml
+    ? listRawPhotos(selectedRawHtml)[selectedRawIndex] : undefined, [selectedRawHtml, selectedRawIndex]);
+  const activeRawImg = currentRawPhoto && currentRawPhoto.kind === rawImgSelection.kind &&
+    currentRawPhoto.url === rawImgSelection.url ? rawImgSelection : null;
   React.useEffect(() => {
-    if (!activeRawImg) return;
-    if (activeRawImg.uid !== selectedUid) setActiveRawImg(null);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [selectedUid]);
+    if (rawImgSelection && !activeRawImg) setActiveRawImg(null);
+  }, [rawImgSelection, activeRawImg]);
 
   // 布局模式下选中的"单一元素"：{ uid, path }（path=从 raw-host 到该元素的 element children 索引）
   const [elSel, setElSel] = React.useState(null);
@@ -1148,7 +1237,8 @@ function CanvasEditor({
       onNotify('info', '这个容器已是最小单元，拆不出更多元素');
       return;
     }
-    const newBlocks = parts.map((html) => ({ uid: makeUid(), kind: 'raw', html }));
+    const { sampleReference } = list[idx];
+    const newBlocks = parts.map((html) => ({ uid: makeUid(), kind: 'raw', html, ...(sampleReference ? { sampleReference } : {}) }));
     const next = list.slice();
     next.splice(idx, 1, ...newBlocks);
     onChange(next);
@@ -1229,13 +1319,15 @@ function CanvasEditor({
     setElSel({ uid, path });
   };
 
-  // 每次渲染刷新 ref，drop zone 回调永远读到最新的 doc 与回调 props
-  latestRef.current = { list, onChange, onSelect, onExternalDrop, selectedUid, blocksById };
+  // The drop zone and the imperative handle act on the committed canvas.
+  React.useLayoutEffect(() => {
+    latestRef.current = { list, onChange, onSelect, onExternalDrop, selectedUid, blocksById };
+  }, [list, onChange, onSelect, onExternalDrop, selectedUid, blocksById]);
 
   // 向父组件暴露命令式能力：把一段样式元素 HTML 插入到"当前选中 raw 容器"的光标处（嵌套）。
   // 成功返回 true（父组件据此不再新建顶层块），无有效 raw 光标返回 false（父组件回退新块）。
   React.useImperativeHandle(ref, () => ({
-    insertIntoRawCaret(html) {
+    insertIntoRawCaret(html, onInsert) {
       const cap = lastRawCaretRef.current;
       const latest = latestRef.current;
       if (!cap || !latest || !html) return false;
@@ -1253,7 +1345,7 @@ function CanvasEditor({
       range.insertNode(frag);
       // 直接改了 rawHost 的 DOM，读回 innerHTML 走 sanitizeRawHtml 提交（与 RawView 失焦提交同源）
       const next = latest.list.map((b) => b.uid === cap.uid ? { ...b, html: sanitizeRawHtml(rawHost.innerHTML) } : b);
-      latest.onChange(next);
+      (onInsert || latest.onChange)(next);
       return true;
     }
   }), []);
@@ -1475,6 +1567,32 @@ function CanvasEditor({
     return () => document.removeEventListener('keydown', onKeyDown);
   }, [list, multiSel, selectedUid, deleteSelection, deleteBlock, onSelect]);
 
+  // Memoized blocks dispatch against the latest committed document and callbacks.
+  React.useLayoutEffect(() => {
+    blockActionsRef.current = {
+      onSelect, moveBlock, duplicateBlock, deleteBlock, onRequestStylePicker, changeAccent, insertParaAfter,
+      onRequestImagePick, updateBlock, pasteAsParagraphs, splitRaw, setImgStyle, setRawImgStyle,
+      onRequestImageEdit, onManageImages, setSpacing,
+      selectRawImg(uid, imgIndex) {
+        const block = list.find(item => item.uid === uid && item.kind === 'raw');
+        const photo = block && imgIndex != null ? listRawPhotos(block.html || '')[imgIndex] : null;
+        setActiveRawImg(photo ? { uid, imgIndex, kind: photo.kind, url: photo.url } : null);
+      },
+      setImageColumns(block, columns) {
+        if (block.galleryStyle && block.galleryTemplate && (block.galleryColumns || 1) !== columns) {
+          onNotify?.('info', '已切换为普通组图列数，原版组图样式已移除，可用撤销恢复');
+        }
+        onChange(setImageRunColumns(list, block.uid, columns));
+      },
+      splitImageGallery(uid) {
+        const next = splitGallery(list, uid);
+        if (next === list) return;
+        onChange(next);
+        onNotify?.('success', '已拆分为独立图片');
+      },
+    };
+  });
+
   const aids = editAids || {};
   const canvasClass = [
   'cve-canvas',
@@ -1514,12 +1632,12 @@ function CanvasEditor({
         dropIndicator &&
         <div className="cve-drop-indicator" style={{ top: dropIndicator.top }} />
         }
-      {imageRuns(list).map((run) => {
+      {runs.map((run) => {
           const content = run.items.map(({ block, index: idx }) => {
             const styleBlock = block.kind === 'styled' || block.kind === 'para' && block.blockId ? resolveStyleBlock(blocksById, { ...block, type: block.type || 'body' }) : null;
             const accent = block.accent || globalAccent || '#1a1a1a';
             return (
-              <BlockWrapper
+              <MemoBlockWrapper
                 key={block.uid}
                 block={block}
                 index={idx}
@@ -1536,59 +1654,14 @@ function CanvasEditor({
                 activeRawImgKind={activeRawImg && activeRawImg.uid === block.uid ? activeRawImg.kind : null}
                 themePalette={themePalette}
                 toolbarAnchor={block.uid === selectedUid ? toolbarAnchor : null}
-                onSelect={() => onSelect(block.uid)}
-                onMoveUp={() => moveBlock(block.uid, -1)}
-                onMoveDown={() => moveBlock(block.uid, 1)}
-                onDuplicate={() => duplicateBlock(block.uid)}
-                onDelete={() => deleteBlock(block.uid)}
-                onChangeStyle={() => onRequestStylePicker(block.type, block.uid)}
-                onChangeAccent={(hex) => changeAccent(block.uid, hex)}
-                onInsertParaAfter={() => insertParaAfter(block.uid)}
-                onImageClick={() => onRequestImagePick(block.uid)}
-                onCommitContent={(text) => updateBlock(block.uid, { content: text })}
-                onCommitCaption={(text) => updateBlock(block.uid, { caption: text })}
-                onParaTransient={(html) => updateBlock(block.uid, { html }, { transient: true })}
-                onParaCommit={(html) => updateBlock(block.uid, { html: sanitizeParaHtml(html) })}
-                onPasteParagraphs={pasteAsParagraphs}
-                onRawTransient={(html) => updateBlock(block.uid, { html }, { transient: true })}
-                onRawCommit={(html) => updateBlock(block.uid, { html: sanitizeRawHtml(html) })}
-                onSelectRawImg={(imgIndex, kind) => setActiveRawImg(imgIndex == null ? null : { uid: block.uid, imgIndex, kind: kind === 'img' ? 'img' : kind === 'image' ? 'image' : 'bg' })}
-                onSplitRaw={() => splitRaw(block.uid)}
-                onDescription={(altText, rawIndex) => updateBlock(block.uid, rawIndex == null ? { altText }
-                  : { html: describeRawPhoto(block.html, rawIndex, altText) })}
-                onImgStyle={(imgStyle) => setImgStyle(block.uid, imgStyle)}
-                onImageColumns={(columns) => {
-                  if (block.galleryStyle && block.galleryTemplate && (block.galleryColumns || 1) !== columns) {
-                    onNotify?.('info', '已切换为普通组图列数，原版组图样式已移除；可用撤销恢复');
-                  }
-                  onChange(setImageRunColumns(list, block.uid, columns));
-                }}
-                onSplitGallery={() => {
-                  const next = splitGallery(list, block.uid);
-                  if (next !== list) {onChange(next);onNotify?.('success', '已拆分为独立图片');}
-                }}
-                onRawImgStyle={(imgIndex, styleObj) => setRawImgStyle(block.uid, imgIndex, styleObj)}
-                onImgReplace={(imgIndex) => onRequestImagePick(block.uid, imgIndex == null ? undefined : imgIndex)}
-                onImgEdit={(imgIndex) => onRequestImageEdit(block.uid, imgIndex == null ? undefined : imgIndex)}
-                onManageImages={() => onManageImages(block.uid)}
-                onSpacing={(spacing) => setSpacing(block.uid, spacing)} />);
+                actionsRef={blockActionsRef} />);
 
 
           });
           if (run.template) return <div key={run.items[0].block.uid} className="cve-image-group cve-image-group--observed" data-gallery-style={run.styleId}>
           <div className="cve-gallery-tools"><span>{run.template.name} · {content.length} 图组</span>
             <button type="button" onClick={() => onRequestStylePicker('imageGroup', run.items[0].block.uid)}>组图样式</button></div>
-          <div className="cve-observed-original" data-cve-gallery-uid={run.items[0].block.uid}
-            data-cve-drop-start={run.items[0].index} data-cve-drop-end={run.items[run.items.length - 1].index + 1}
-            onClick={(event) => {
-              const candidates = [...event.currentTarget.querySelectorAll('[data-gallery-slot]')];
-              const photo = event.target.closest('[data-gallery-slot]') || candidates.find((element) => {
-                const rect = element.getBoundingClientRect();
-                return rect.width > 0 && rect.height > 0 && event.clientX >= rect.left && event.clientX <= rect.right && event.clientY >= rect.top && event.clientY <= rect.bottom;
-              });
-              if (photo) {const item = run.items[Number(photo.getAttribute('data-gallery-slot'))];if (item) onRequestImagePick(item.block.uid);}
-            }}
-            dangerouslySetInnerHTML={{ __html: sanitizeRawHtml(observedGalleryHtml(run.items.map((item) => item.block), run.template)) }} />
+          <ObservedGalleryPreview run={run} actionsRef={blockActionsRef} />
           <details className="cve-observed-images"><summary>配图与图题 · {content.length}</summary><div>{content}</div></details>
         </div>;
           const tree = run.styleId ? galleryLayoutTree(run.styleId, content.length) : null;

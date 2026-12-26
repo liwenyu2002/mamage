@@ -1,0 +1,310 @@
+const assert = require('node:assert/strict');
+const path = require('node:path');
+const { createRequire } = require('node:module');
+const { after, before, test } = require('node:test');
+const { chromium } = createRequire(path.resolve(__dirname, '../../server/package.json'))('playwright');
+
+const root = path.resolve(__dirname, '..');
+const origin = 'http://127.0.0.1:41731';
+const picture = (id, projectId, section, thumb = true) => ({
+  id, projectId, timelineSectionId: section, timelineSectionName: { 7: '开场', 8: '颁奖', 9: '复盘' }[section],
+  title: '照片 ' + id, url: '/original/' + id + '.svg', thumbUrl: thumb ? '/thumb/' + id + '.svg' : null,
+});
+let assets, html, browser;
+
+before(async () => {
+  const { build } = await import('vite');
+  const input = path.join(root, 'src/news-photo-picker-fixture.jsx');
+  const { output } = await build({
+    root, configFile: false, envFile: false, publicDir: false, logLevel: 'error',
+    plugins: [{
+      name: 'news-photo-picker-fixture',
+      resolveId(id) { if (id === input) return input; },
+      load(id) {
+        if (id !== input) return;
+        return `
+          import React from 'react';
+          import { createRoot } from 'react-dom/client';
+          import NewsPhotoPicker from './NewsPhotoPicker';
+          import { addMany, getAll, setStationUser } from './services/transferStore';
+          import { readableStationPhotos } from './services/newsStationPhotos';
+          import './newsWriter.css';
+          setStationUser(7);
+          window.addStationPhotos = addMany;
+          window.readStationPhotos = getAll;
+          window.readableStationPhotos = readableStationPhotos;
+          const root = createRoot(document.getElementById('root'));
+          window.renderPicker = (workspaceId = 8, materialPhotos) => root.render(
+            <NewsPhotoPicker workspaceId={workspaceId} photos={[]} materialPhotos={materialPhotos}
+              onClose={() => { window.closedPicker = true; }}
+              onConfirm={photos => { window.confirmed = photos; }} />
+          );
+          window.renderPicker();
+        `;
+      },
+    }],
+    build: { write: false, minify: false, rolldownOptions: { input } },
+  });
+  const entry = output.find(asset => asset.isEntry);
+  const sheets = output.filter(asset => asset.fileName.endsWith('.css'))
+    .map(asset => '<link rel="stylesheet" href="/' + asset.fileName + '">').join('');
+  // Exercise selection with the app's CSS fallback so headless WebGL cannot stall clicks.
+  html = '<!doctype html><html data-glass-fallback="true"><meta charset="utf-8">' + sheets +
+    '<div id="root"></div><script type="module" src="/' + entry.fileName + '"></script>';
+  assets = new Map(output.map(asset => ['/' + asset.fileName, asset]));
+  browser = await chromium.launch();
+});
+after(async () => { await browser?.close(); });
+
+async function fixture(t, options = {}, readStation = ids => ids.map(id => picture(id, 2)), legacyStatus) {
+  const page = await browser.newPage({ reducedMotion: 'reduce', serviceWorkers: 'block', ...options });
+  t.after(() => page.close());
+  page.setDefaultTimeout(5000);
+  const photoPages = [], originals = [], otherRequests = [], stationReads = [];
+  await page.route('**/*', route => {
+    const request = route.request();
+    const url = new URL(request.url());
+    if (url.origin !== origin) return route.abort();
+    if (url.pathname === '/') return route.fulfill({ contentType: 'text/html', body: html });
+    const asset = assets.get(url.pathname);
+    if (asset) return route.fulfill({
+      contentType: asset.type === 'chunk' ? 'text/javascript' : 'text/css', body: asset.code || asset.source,
+    });
+    if (url.pathname === '/api/projects/list') return route.fulfill({ json: { list: [
+      { id: 1, projectName: '会议一', coverUrl: '/original/cover.svg',
+        timelineSections: [{ id: 7, name: '开场' }, { id: 8, name: '颁奖' }] },
+      { id: 2, projectName: '会议二' },
+      { id: 3, projectName: '长相册', meta: { timelineEnabled: true } },
+    ] } });
+    if (url.pathname === '/api/photos/station-items' && request.method() === 'POST') {
+      const { photoIds } = request.postDataJSON();
+      const workspace = request.headers()['x-mamage-unit-id'];
+      stationReads.push({ method: 'POST', ids: photoIds, workspace });
+      if (legacyStatus) return route.fulfill({ status: legacyStatus, json: {} });
+      const items = readStation(photoIds, workspace);
+      return route.fulfill(items ? { json: { items } } : { status: 503, json: { error: '暂时无法核对照片' } });
+    }
+    if (url.pathname === '/api/photos') {
+      if (url.searchParams.has('ids')) {
+        if (!legacyStatus || request.method() !== 'GET') return route.abort();
+        const ids = url.searchParams.get('ids').split(',').map(Number);
+        const workspace = request.headers()['x-mamage-unit-id'];
+        stationReads.push({ method: 'GET', ids, workspace });
+        return route.fulfill({ json: { list: readStation(ids, workspace) } });
+      }
+      const album = url.searchParams.get('projectId'), cursor = url.searchParams.get('cursor');
+      photoPages.push([album, cursor, url.searchParams.get('limit'), request.headers()['x-mamage-unit-id']]);
+      const list = album === '3' ? (cursor ? [picture(160, 3)] : Array.from({ length: 40 }, (_, index) => picture(200 - index, 3)))
+        : album === '2' ? [picture(60, 2)] : cursor ? [picture(88, 1, 8), picture(87, 1, 9)]
+          : [picture(90, 1, 7), picture(89, 1, 7, false)];
+      const hasMore = album !== '2' && !cursor;
+      return route.fulfill({ json: { list, hasMore, nextCursor: hasMore ? String(list.at(-1).id) : null } });
+    }
+    if (/^\/(thumb|original)\//.test(url.pathname)) {
+      if (url.pathname.startsWith('/original/')) originals.push(url.pathname);
+      return route.fulfill({
+        contentType: 'image/svg+xml', body: '<svg xmlns="http://www.w3.org/2000/svg" width="90" height="90"/>',
+      });
+    }
+    if (url.pathname.startsWith('/api/')) otherRequests.push(url.pathname);
+    return route.abort();
+  });
+  await page.goto(origin);
+  const dialog = page.getByRole('dialog', { name: '选择活动照片' });
+  const pick = id => dialog.getByRole('button', { name: '选择照片 ' + id, exact: true });
+  const selected = dialog.getByRole('list', { name: '已选照片' });
+  const order = () => selected.getByRole('listitem').evaluateAll(items => items.map(item => Number(item.dataset.photoId)));
+  return { page, dialog, pick, selected, order, photoPages, originals, otherRequests, stationReads };
+}
+
+test('timeline filters loaded pages, selections survive changing albums, and originals load only on demand', async t => {
+  const { page, dialog, pick, order, photoPages, originals, otherRequests, stationReads } = await fixture(t);
+  await dialog.getByRole('button', { name: /会议一/ }).click();
+  await pick(90).click();
+  await pick(89).click();
+  await dialog.getByRole('combobox', { name: '时间线环节' }).selectOption({ label: '颁奖' });
+  await dialog.getByText('已加载的照片中暂无此环节，可继续加载。', { exact: true }).waitFor();
+  assert.equal(await dialog.locator('option', { hasText: '复盘' }).count(), 0);
+  assert.deepEqual(photoPages, [['1', '', '40', '8']]);
+  await dialog.getByRole('button', { name: '加载更多', exact: true }).click();
+  await pick(88).waitFor();
+  assert.equal(await dialog.locator('option', { hasText: '复盘' }).count(), 1);
+  assert.equal(await pick(87).count(), 0);
+  await dialog.getByRole('button', { name: '选择本页', exact: true }).click();
+  assert.deepEqual(await order(), [90, 89, 88]);
+
+  await dialog.getByRole('button', { name: '相册', exact: true }).last().click();
+  await dialog.getByRole('button', { name: /会议二/ }).click();
+  await pick(60).click();
+  assert.deepEqual(await order(), [90, 89, 88, 60]);
+  await page.evaluate(photo => window.addStationPhotos([photo]), picture(59, 2));
+  await dialog.getByRole('button', { name: '中转站', exact: true }).click();
+  await pick(59).click();
+  assert.deepEqual(await order(), [90, 89, 88, 60, 59]);
+  assert.deepEqual(photoPages, [['1', '', '40', '8'], ['1', '89', '40', '8'], ['2', '', '40', '8']]);
+  assert.deepEqual(stationReads, [{ method: 'POST', ids: [59], workspace: '8' }]);
+  assert.deepEqual(otherRequests, []);
+  assert.deepEqual(originals, []);
+
+  await dialog.getByRole('button', { name: '查看原图 89', exact: true }).click();
+  const preview = page.getByRole('dialog', { name: '查看原图' });
+  await preview.locator('img').waitFor();
+  await preview.getByRole('button', { name: '关闭', exact: true }).click();
+  assert.deepEqual(originals, ['/original/89.svg']);
+  await dialog.getByRole('button', { name: '使用所选照片' }).click();
+  assert.deepEqual(await page.evaluate(() => window.confirmed.map(({ id, url }) => [id, url])),
+    [90, 89, 88, 60, 59].map(id => [id, '/original/' + id + '.svg']));
+});
+
+test('station only offers scoped readable photos in batches and leaves persisted photos intact', async t => {
+  const { page, dialog, pick, order, stationReads, originals } = await fixture(t, {}, (ids, workspace) => {
+    const allowed = workspace === '8' ? [502, 503, 531] : [501, 502];
+    return ids.filter(id => allowed.includes(id)).reverse().map(id => ({
+      ...picture(id, id === 503 ? 8 : 9), url: '/original/current-' + id + '.svg',
+    }));
+  });
+  const ids = Array.from({ length: 31 }, (_, index) => 501 + index);
+  // Old entries only have an ID and media URLs. Do not rely on origin metadata.
+  await page.evaluate(rows => window.addStationPhotos(rows), ids.map(id => ({
+    id, url: '/original/stale-' + id + '.svg', thumbUrl: '/thumb/stale-' + id + '.svg',
+  })));
+  await page.reload();
+  const station = dialog.getByRole('button', { name: '中转站', exact: true });
+  await station.click();
+  await pick(502).waitFor();
+  assert.deepEqual(stationReads, [{ method: 'POST', ids: ids.slice(0, 30), workspace: '8' }]);
+  assert.deepEqual(await dialog.locator('.news-picker-photo').evaluateAll(nodes => nodes.map(node => node.ariaLabel)),
+    ['选择照片 502', '选择照片 503']);
+  await pick(502).click();
+  await pick(503).click();
+  await dialog.getByRole('button', { name: '加载更多', exact: true }).click();
+  await pick(531).click();
+  assert.deepEqual(stationReads.at(-1), { method: 'POST', ids: [531], workspace: '8' });
+  await dialog.getByRole('status').filter({ hasText: '3 / 30' }).waitFor();
+  assert.deepEqual(await order(), [502, 503, 531]);
+  await dialog.getByRole('button', { name: '使用所选照片' }).click();
+  assert.deepEqual(await page.evaluate(() => window.confirmed.map(photo => photo.url)),
+    [502, 503, 531].map(id => '/original/current-' + id + '.svg'));
+  assert.deepEqual(originals, []);
+  assert.deepEqual(await page.evaluate(() => window.readStationPhotos().map(photo => photo.id)), ids);
+
+  // A bulk caller can submit the same station snapshot in one call.
+  const readsBeforeBulk = stationReads.length;
+  const bulkSelection = await page.evaluate(async () => {
+    const photos = await window.readableStationPhotos(window.readStationPhotos(), { workspaceId: 8 });
+    return photos.map(({ id, url }) => [id, url]);
+  });
+  assert.deepEqual(bulkSelection, [502, 503, 531].map(id => [id, '/original/current-' + id + '.svg']));
+  assert.deepEqual(stationReads.slice(readsBeforeBulk), [
+    { method: 'POST', ids, workspace: '8' },
+  ]);
+
+  await page.evaluate(() => window.renderPicker(9));
+  await dialog.getByRole('button', { name: /会议一/ }).waitFor();
+  await station.click();
+  await pick(501).click();
+  assert.deepEqual(stationReads.at(-1), { method: 'POST', ids: ids.slice(0, 30), workspace: '9' });
+  assert.deepEqual(await order(), [501]);
+});
+
+test('station lookup errors are retryable and manuscript illustrations stay available', async t => {
+  let attempts = 0;
+  const { page, dialog, pick, order, stationReads } = await fixture(t, {}, () => {
+    attempts += 1;
+    return attempts === 1 ? null : [];
+  });
+  await page.evaluate(({ material, station }) => {
+    window.renderPicker(9, [material]);
+    return window.addStationPhotos([station]);
+  }, { material: picture(70, 2), station: picture(71, 3) });
+  await pick(70).click();
+  await dialog.getByRole('button', { name: '中转站', exact: true }).click();
+  await dialog.getByRole('alert').getByText('暂时无法核对照片').waitFor();
+  assert.equal(await pick(71).count(), 0);
+  assert.deepEqual(await order(), [70]);
+  await dialog.getByRole('button', { name: '重试', exact: true }).click();
+  await dialog.getByText('中转站暂无当前小组可用的照片').waitFor();
+  assert.deepEqual(stationReads, Array(2).fill({ method: 'POST', ids: [71], workspace: '9' }));
+  await dialog.getByRole('button', { name: '本稿配图', exact: true }).click();
+  await pick(70).waitFor();
+  assert.equal(await pick(70).getAttribute('aria-pressed'), 'true');
+});
+
+for (const status of [404, 405]) {
+  test(`station picker falls back to the scoped legacy GET after HTTP ${status}`, async t => {
+    const { page, dialog, pick, stationReads } = await fixture(t, {}, undefined, status);
+    await page.evaluate(() => window.addStationPhotos([{ id: 59, url: '/original/stale-59.svg' }]));
+    await dialog.getByRole('button', { name: '中转站', exact: true }).click();
+    await pick(59).click();
+    await dialog.getByRole('button', { name: '使用所选照片' }).click();
+    assert.deepEqual(await page.evaluate(() => window.confirmed.map(photo => photo.url)), ['/original/59.svg']);
+    assert.deepEqual(stationReads, [
+      { method: 'POST', ids: [59], workspace: '8' },
+      { method: 'GET', ids: [59], workspace: '8' },
+    ]);
+  });
+}
+
+async function coordinates(locator) {
+  const box = await locator.boundingBox();
+  assert.ok(box);
+  return { x: Math.round(box.x + box.width / 2), y: Math.round(box.y + box.height / 2) };
+}
+
+test('mouse, keyboard and removal update the same selection order', async t => {
+  const { page, dialog, pick, selected, order } = await fixture(t);
+  await dialog.getByRole('button', { name: /会议一/ }).click();
+  await pick(90).click();
+  await pick(89).click();
+  const handle = id => selected.getByRole('button', { name: '调整照片 ' + id + ' 的顺序', exact: true });
+  const from = await coordinates(handle(90)), to = await coordinates(handle(89));
+  await page.mouse.move(from.x, from.y);
+  await page.mouse.down();
+  await page.mouse.move(to.x, to.y, { steps: 5 });
+  await page.mouse.up();
+  assert.deepEqual(await order(), [89, 90]);
+  await handle(90).press('Home');
+  assert.deepEqual(await order(), [90, 89]);
+  await selected.getByRole('button', { name: '移除照片 90', exact: true }).click();
+  assert.deepEqual(await order(), [89]);
+  assert.equal(await pick(90).getAttribute('aria-pressed'), 'false');
+  await dialog.getByRole('button', { name: '使用所选照片' }).click();
+  assert.deepEqual(await page.evaluate(() => window.confirmed.map(photo => photo.id)), [89]);
+});
+
+test('touch drag and tap controls reorder without losing selected photos', async t => {
+  const { page, dialog, pick, selected, order } = await fixture(t, {
+    viewport: { width: 390, height: 760 }, hasTouch: true, isMobile: true,
+  });
+  await dialog.getByRole('button', { name: /会议一/ }).tap();
+  await pick(90).tap();
+  await pick(89).tap();
+  const handle = id => selected.getByRole('button', { name: '调整照片 ' + id + ' 的顺序', exact: true });
+  const from = await coordinates(handle(90)), to = await coordinates(handle(89));
+  const session = await page.context().newCDPSession(page);
+  await session.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [from] });
+  await session.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [to] });
+  await session.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+  assert.deepEqual(await order(), [89, 90]);
+  await selected.getByRole('button', { name: '将照片 90 前移', exact: true }).tap();
+  assert.deepEqual(await order(), [90, 89]);
+});
+
+test('existing bulk selection, paging and clearing keep the 30-photo limit and a visible tray', async t => {
+  const { dialog, pick, selected, order, photoPages } = await fixture(t, { viewport: { width: 460, height: 680 } });
+  await dialog.getByRole('button', { name: /长相册/ }).click();
+  await pick(200).waitFor();
+  await dialog.getByRole('combobox', { name: '时间线环节' }).selectOption({ label: '未归类' });
+  await dialog.getByRole('button', { name: '选择本页', exact: true }).click();
+  await dialog.getByRole('status').filter({ hasText: '30 / 30' }).waitFor();
+  await dialog.getByRole('button', { name: '加载更多', exact: true }).click();
+  await pick(160).click();
+  assert.equal(await pick(160).getAttribute('aria-pressed'), 'false');
+  assert.equal((await order()).length, 30);
+  assert.deepEqual(photoPages, [['3', '', '40', '8'], ['3', '161', '40', '8']]);
+  const tray = await selected.boundingBox();
+  assert.ok(tray.y >= 0 && tray.y + tray.height <= 680);
+  await dialog.getByRole('button', { name: '清空选择', exact: true }).click();
+  await pick(160).click();
+  assert.deepEqual(await order(), [160]);
+});

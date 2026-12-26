@@ -1,12 +1,20 @@
 import { indexArticleDescriptions, indexArticlePhotoReferences, newsPhotoUrls } from './newsPhotoSelection';
 import { markdownToDoc, sanitizeParaHtml } from '../wechat/docModel';
-import { articleBodyMarkdown, hasReviewCredits, normalizeReviewCredits } from './newsArticle';
+import { articleBodyMarkdown, changeArticleBlock, hasReviewCredits, normalizeReviewCredits } from './newsArticle';
 import { BUILTIN_BLOCKS_BY_ID, THEME_PRESETS } from '../wechat/themes';
 import { arrangeImageGroups, imageRuns, normalizeImageGroup } from '../wechat/imageGroups';
 import { withDraftImageGroups, imageGroupMetadata } from './newsImageGroups';
+import { versionedStyle } from '../wechat/styleReplacement';
 
-export function workflowKey(userId, workspaceId) {
-  return userId ? `mamage.wechat.workflow.v1:${userId}:${workspaceId || 'legacy'}` : null;
+export { workflowKey } from './wechatDraftState';
+export function hasLargeInlineImage(value) {
+  if (typeof value === 'string') return value.length > 64 * 1024 && /data:image\//i.test(value);
+  return value != null && typeof value === 'object' && Object.values(value).some(hasLargeInlineImage);
+}
+export function workflowDraftForStorage({ mode, stage, confirmed, styled }) {
+  // The composer owns the editable layout. The workflow cache does not need its embedded pixels.
+  return { mode, stage, confirmed: hasLargeInlineImage(confirmed) ? null : confirmed,
+    styled: hasLargeInlineImage(styled) ? null : styled };
 }
 export function contentSignature(article) {
   // 归一化换行/尾随空白，避免编辑器 blur 或草稿回写产生的等义差异把内容稿判成“已修改”。
@@ -22,19 +30,25 @@ export function freezeContent(article) {
   const idFor = indexArticlePhotoReferences(photos);
   const altFor = indexArticleDescriptions(photos, idFor);
   const markdown = articleBodyMarkdown(normalizeReviewCredits(article.markdown), article.title);
-  const blocks = markdownToDoc(markdown, { photosMap: Object.fromEntries(newsPhotoUrls(photos)) });
+  const photoUrls = newsPhotoUrls(photos);
+  const blocks = markdownToDoc(markdown, { photosMap: Object.fromEntries(photoUrls) });
   const doc = withDraftImageGroups(blocks.map(block => {
     if (block.kind === 'para') return { uid: block.uid, kind: 'para', type: 'body',
       html: sanitizeParaHtml(block.html).replace(/<\/?(?:span|u)\b[^>]*>/gi, '') };
     const photoId = block.type === 'imageCard' && (block.photoId || idFor(block.src));
     const altText = photoId ? altFor('PHOTO:' + photoId) : undefined;
+    const url = photoUrls.get(String(photoId));
+    const src = url && block.src === photoWritebackUrl(url, photoId) ? url : block.src;
     return { uid: block.uid, kind: 'styled', type: block.type, content: block.content || '',
       ...(photoId ? { photoId } : {}),
       ...(altText !== undefined ? { altText } : {}),
+      ...(block.kind === 'styled' && block.html != null ? { html: sanitizeParaHtml(block.html) } : {}),
       ...(block.headingLevel ? { headingLevel: block.headingLevel } : {}),
-      ...(block.type === 'imageCard' ? { src: block.src, caption: block.caption || '', ...imageGroupMetadata(block) } : {}) };
-  }), block => block.type === 'imageCard');
-  if (!doc.length || doc.length > 120) throw Error('请将内容稿控制在 1 至 120 个内容块以内');
+      ...(block.type === 'imageCard' ? { src, caption: block.caption || '', ...imageGroupMetadata(block),
+        ...(block.linkHref ? { linkHref: block.linkHref } : {}) } : {}) };
+  }), block => block.type === 'imageCard').map((block, index) => block.galleryId && !blocks[index].galleryId
+    ? { ...block, galleryColumnsAutomatic: true } : block);
+  if (!doc.length) throw Error('内容稿没有可排版的段落或配图，请先补充正文。');
   return { article: JSON.parse(JSON.stringify(article)), source: { title: article.title || '', doc },
     signature: contentSignature(article), confirmedAt: Date.now() };
 }
@@ -70,9 +84,10 @@ export function materializeLayout(confirmed, plan, customBlocks = {}) {
   });
   const styleBlocks = Object.fromEntries([...new Set(doc.map(block => block.blockId))]
     .filter(id => id.startsWith('db-')).map(id => [id, library[id]]));
-  const imageGroup = normalizeImageGroup(plan.imageGroup) || doc.filter(block => block.type === 'imageCard')
+  const templateGroup = normalizeImageGroup(plan.imageGroup);
+  const imageGroup = templateGroup || doc.filter(block => block.type === 'imageCard')
     .map(block => normalizeImageGroup(library[block.blockId]?.imageGroup)).find(Boolean) || null;
-  return { title: source.title, doc: arrangeImageGroups(doc, plan.imageLayout || 'auto', imageGroup), themeKey: 'minimal',
+  return { title: source.title, doc: arrangeImageGroups(doc, plan.imageLayout || 'auto', imageGroup, Boolean(templateGroup)), themeKey: 'minimal',
     blockConfig: { ...THEME_PRESETS.minimal, signoff: null, accent: plan.accent, body: plan.body, page: plan.page },
     sourceDocument: { ...confirmed.article, styleBlocks, confirmedAt: confirmed.confirmedAt,
       contentOrder: source.doc.map(block => block.uid),
@@ -89,6 +104,20 @@ function layoutHtmlToText(html) {
     .replace(/[ \t]+\n/g, '\n').replace(/\n{3,}/g, '\n\n').trim();
 }
 
+function paragraphMarkdown(html) {
+  const inline = sanitizeParaHtml(html)
+    .replace(/<a href="([^"]*)">([\s\S]*?)<\/a>/g, (_, href, label) =>
+      `[${label.replace(/<[^>]*>/g, '').replace(/([\\\[\]])/g, '\\$1')}](${href
+        .replace(/&(?:amp;)+/g, '&').replace(/\(/g, '%28').replace(/\)/g, '%29').replace(/\s/g, encodeURIComponent)})`)
+    .replace(/<strong>([\s\S]*?)<\/strong>/g, (_, text) => markEmphasis(text, '**'))
+    .replace(/<em>([\s\S]*?)<\/em>/g, (_, text) => markEmphasis(text, '*'));
+  return layoutHtmlToText(inline);
+}
+
+function markEmphasis(text, delimiter) {
+  return text.replace(/^(\s*)(\S[\s\S]*?)(\s*)$/, (_, before, value, after) => before + delimiter + value + delimiter + after);
+}
+
 function brandAssetId(block) {
   return block?.kind === 'styled' && block.type === 'imageCard'
     ? /^brand-([a-f0-9]{16})(?:-\d+)?$/.exec(block.uid)?.[1] : undefined;
@@ -96,7 +125,7 @@ function brandAssetId(block) {
 
 // 排版稿 → 内容稿文字的轻量回写：只处理可可靠解析的段落/标题/图片/分隔线；
 // 含整文导入（raw）块时返回 null，由界面提示"暂不支持自动回写"，避免破坏复杂原文。
-export function layoutToMarkdown(doc) {
+export function layoutToMarkdown(doc, formatPhoto) {
   if (!Array.isArray(doc) || !doc.length) return '';
   if (doc.some(block => block?.kind === 'raw')) return null;
   const parts = doc.map(block => {
@@ -104,12 +133,15 @@ export function layoutToMarkdown(doc) {
     if (block.type === 'divider') return '---';
     if (block.type === 'imageCard') {
       const src = String(block.src || '').trim();
-      if (!src) return '';
+      if (!formatPhoto && !src) return '';
       const caption = String(block.caption || '').replace(/[[\]]/g, ' ').replace(/\s+/g, ' ').trim();
-      return `![${caption}](${src})`;
+      const image = formatPhoto ? formatPhoto(block) : `![${caption}](${src.replace(/\(/g, '%28').replace(/\)/g, '%29')})`;
+      return block.linkHref ? image.replace(/(^|\n)(!\[[\s\S]*)$/, (_, newline, markup) =>
+        `${newline}[${markup}](<${block.linkHref.replace(/[<>\s]/g, encodeURIComponent)}>)`) : image;
     }
-    const text = block.kind === 'para' ? layoutHtmlToText(block.html) : layoutHtmlToText(block.content);
+    const text = block.html != null ? paragraphMarkdown(block.html) : blockText(block);
     if (!text) return '';
+    if (block.headingLevel === 1) return `# ${text.replace(/\n+/g, ' ')}`;
     if (block.type === 'h2' || block.headingLevel === 2) return `## ${text.replace(/\n+/g, ' ')}`;
     if (block.type === 'h3' || block.headingLevel === 3) return `### ${text.replace(/\n+/g, ' ')}`;
     if (block.type === 'quote') return text.split('\n').map(line => `> ${line}`).join('\n');
@@ -121,27 +153,118 @@ export function layoutToMarkdown(doc) {
 const blockType = block => block?.kind === 'para' ? 'body' : block?.type;
 const isPhoto = block => blockType(block) === 'imageCard';
 const photoSource = block => block.originalImageSrc || block.src || '';
-const samePhoto = (a, b) => photoSource(a) === photoSource(b) && !(a.photoId && b.photoId && a.photoId !== b.photoId);
-const blockText = block => layoutHtmlToText(block.html ?? block.content);
+const samePhoto = (a, b) => a.photoId && b.photoId
+  ? String(a.photoId) === String(b.photoId) : photoSource(a) === photoSource(b);
+const blockText = block => block.kind === 'para' ? layoutHtmlToText(block.html) : String(block.content || '').trim();
 const sharedTypes = new Set(['body', 'h2', 'h3', 'quote', 'imageCard', 'divider']);
 const sharedBlock = block => block?.kind !== 'raw' && !brandAssetId(block) && sharedTypes.has(blockType(block));
+const textBlock = block => sharedBlock(block) && !isPhoto(block) && blockType(block) !== 'divider';
+const stablePhotoUrl = src => /^(?:https?:\/\/|\/[^/])/.test(src || '');
+function photoWritebackUrl(src, id) {
+  const url = src.replace(/\(/g, '%28').replace(/\)/g, '%29');
+  return `${url}${url.includes('#') ? '&' : '#'}mamage-photo=${id}`;
+}
+
+export function writeLayoutToContent(article, layout, resolutions) {
+  if (layout.doc.some(block => block.kind === 'raw')) throw Error('排版稿含整文复制的复杂块，暂不支持自动回写');
+  const hasContent = Boolean(article?.markdown?.trim());
+  if (hasContent && !layout.sourceDocument?.markdown?.trim()) {
+    throw Error('这份排版稿缺少共同底稿，无法安全回写到现有内容稿');
+  }
+  const merged = hasContent ? mergeContentIntoLayout(freezeContent(article), layout, resolutions) : layout;
+  const photos = new Map((article?.photos || []).map(photo => [String(photo.id), photo]));
+  const photoUrls = newsPhotoUrls(article?.photos);
+  const markdown = layoutToMarkdown(merged.doc, block => {
+    const id = block.photoId;
+    const photo = photos.get(String(id));
+    const src = [block.originalImageSrc, block.src, photoUrls.get(String(id))].find(stablePhotoUrl);
+    if (!src) throw Error('排版稿有图片缺少可复用的原图地址，请先换成相册图片再回写');
+    // The rich editor needs a renderable URL. A fragment distinguishes records sharing one URL.
+    const href = id ? photoWritebackUrl(src, id) : src;
+    if (id) photos.set(String(id), { ...photo, id, url: src, src: href,
+      ...(block.altText !== undefined ? { altText: block.altText } : {}) });
+    return changeArticleBlock({ ...block, type: 'image', href }, String(block.caption || '')).raw;
+  });
+  const snapshot = freezeContent({ ...article, title: article?.title || layout.title || '', markdown, photos: [...photos.values()] });
+  const shared = merged.doc.filter(sharedBlock);
+  const contentOrder = matchContent(snapshot.source.doc, shared).map(index => shared[index]?.uid || null);
+  return { snapshot, layout: { ...merged, title: layout.title,
+    sourceDocument: { ...merged.sourceDocument, ...snapshot.article, contentOrder, confirmedAt: snapshot.confirmedAt } } };
+}
 
 // Exact matches give surviving content its original ID even if nearby text is inserted or deleted.
 // Pair edited blocks only between those anchors, so a new photo cannot displace an unrelated crop.
 function matchContent(incoming, previous) {
-  const key = block => `${blockType(block)}:${isPhoto(block) ? photoSource(block) : blockText(block)}`;
-  const oldKeys = previous.map(key), used = new Set();
-  const matches = incoming.map(block => {
-    const at = oldKeys.findIndex((value, index) => value === key(block) && !used.has(index));
+  const key = block => `${blockType(block)}:${isPhoto(block) ? (block.photoId ? 'PHOTO:' + block.photoId : photoSource(block)) : blockText(block)}`;
+  const indexesByKey = blocks => {
+    const groups = new Map();
+    blocks.forEach((block, index) => {
+      const value = key(block);
+      if (!groups.has(value)) groups.set(value, []);
+      groups.get(value).push(index);
+    });
+    return groups;
+  };
+  const oldGroups = indexesByKey(previous), newGroups = indexesByKey(incoming);
+  const newKeys = incoming.map(key), used = new Set();
+  const matches = incoming.map((block, index) => {
+    const value = newKeys[index], old = oldGroups.get(value) || [];
+    if (isPhoto(block) && (old.length > 1 || newGroups.get(value).length > 1)) return -1;
+    const at = old.find(candidate => !used.has(candidate)) ?? -1;
     if (at >= 0) used.add(at);
     return at;
   });
+
+  // Reused source photos represent separate placements. Match their neighbouring text before falling back to captions.
+  const bounds = [];
+  let leftText = -1, rightText = previous.length;
+  incoming.forEach((block, i) => {
+    bounds.push([leftText, previous.length]);
+    if (!isPhoto(block) && matches[i] >= 0) leftText = matches[i];
+  });
+  for (let i = incoming.length - 1; i >= 0; i--) {
+    bounds[i][1] = rightText;
+    if (!isPhoto(incoming[i]) && matches[i] >= 0) rightText = matches[i];
+  }
+  const within = (i, at) => bounds[i][0] < at && at < bounds[i][1];
+  for (const [value, next] of newGroups) {
+    const old = oldGroups.get(value);
+    if (!old?.length || !isPhoto(incoming[next[0]]) || Math.max(old.length, next.length) < 2) continue;
+    const captionMatches = (i, at) => incoming[i].caption === previous[at].caption;
+    const pair = (i, at) => { matches[i] = at; used.add(at); };
+    const matchUnique = choose => {
+      const proposals = new Map();
+      for (const i of next.filter(i => matches[i] < 0)) {
+        const candidates = choose(i, old.filter(at => !used.has(at)));
+        if (candidates.length !== 1) continue;
+        const at = candidates[0];
+        proposals.set(at, proposals.has(at) ? null : i);
+      }
+      for (const [at, i] of proposals) if (i !== null) pair(i, at);
+    };
+    matchUnique((i, available) => {
+      const nearby = available.filter(at => within(i, at));
+      const captioned = available.filter(at => captionMatches(i, at));
+      if (!nearby.length) return captioned;
+      return captioned.length ? captioned.filter(at => within(i, at)) : nearby;
+    });
+    const remaining = next.filter(i => matches[i] < 0);
+    const available = old.filter(at => !used.has(at));
+    if (remaining.length && available.length) {
+      if (remaining.length !== available.length || !remaining.every((i, offset) =>
+        within(i, available[offset]) && captionMatches(i, available[offset]))) {
+        throw Error('同一原图出现多次，无法确认对应图位。请核对配图所在环节和图题后再同步，原稿已保留');
+      }
+      remaining.forEach((i, offset) => pair(i, available[offset]));
+    }
+  }
   for (let first = 0, left = -1; first < incoming.length;) {
     if (matches[first] >= 0) { left = matches[first++]; continue; }
     let end = first + 1;
     while (end < matches.length && matches[end] < 0) end++;
     const right = end < matches.length ? matches[end] : previous.length;
     for (let i = first; i < end; i++) {
+      if (isPhoto(incoming[i]) && oldGroups.has(newKeys[i])) continue;
       for (let at = left + 1; at < right; at++) {
         if (!used.has(at) && blockType(incoming[i]) === blockType(previous[at])) {
           matches[i] = at; used.add(at); break;
@@ -181,7 +304,7 @@ function insertBeside(doc, entry, before, after, keepGallery = false) {
   doc.splice(at < 0 ? doc.length : at, 0, entry);
 }
 
-export function mergeContentIntoLayout(snapshot, layout, useIncoming = false) {
+export function mergeContentIntoLayout(snapshot, layout, resolutions = {}) {
   if (!layout?.sourceDocument?.markdown?.trim()) throw Error('这份排版稿没有可对照的内容稿，请重新选样式并试排');
   const previous = layoutContent(layout);
   const incoming = snapshot.source.doc;
@@ -189,6 +312,71 @@ export function mergeContentIntoLayout(snapshot, layout, useIncoming = false) {
   const matches = matchContent(incoming, previous.doc);
   const ids = matches.map(index => index >= 0 ? previous.order[index] : null);
   const deleted = new Set(previous.order.filter(id => id && !ids.includes(id)));
+  const conflicts = [];
+  const photoConflicts = [];
+  const photoChoice = (uid, next, existing) => {
+    const choice = resolutions === true || resolutions.useIncomingPhotos ? 'content' : resolutions.photos?.[uid];
+    if (choice) return choice;
+    const label = block => {
+      if (!block) return null;
+      const src = block.src || '';
+      const file = /^(?:data:|blob:)/i.test(src) ? '' : src.split(/[?#]/, 1)[0].split('/').at(-1);
+      return [block.caption || '（无图题）', file && file.slice(-80), block.linkHref].filter(Boolean).join(' · ');
+    };
+    photoConflicts.push({ uid, content: label(next), layout: label(existing) });
+    return null;
+  };
+  const canApplyText = (prior, next, existing, uid) => {
+    if (!textBlock(prior)) return true;
+    const original = blockText(prior);
+    const draft = next ? blockText(next) : null;
+    const canvas = existing ? blockText(existing) : null;
+    const sameWords = original === draft && original === canvas &&
+      prior.html !== next.html && prior.html !== existing.html && next.html !== existing.html;
+    const markup = block => block.html != null ? paragraphMarkdown(block.html) : blockText(block);
+    const originalMarkup = sameWords ? markup(prior) : '';
+    const draftMarkup = sameWords ? markup(next) : '';
+    const canvasMarkup = sameWords ? markup(existing) : '';
+    const competingMarkup = sameWords && originalMarkup !== draftMarkup && originalMarkup !== canvasMarkup && draftMarkup !== canvasMarkup;
+    const deletedEditedMarkup = !next && existing && prior.html !== existing.html;
+    if (!competingMarkup && !deletedEditedMarkup && (original === draft || original === canvas || draft === canvas)) return true;
+    const choice = resolutions.text?.[uid];
+    if (choice === 'content' || choice === 'layout') return choice === 'content';
+    conflicts.push({ uid, content: competingMarkup ? draftMarkup : draft,
+      layout: competingMarkup ? canvasMarkup : deletedEditedMarkup ? paragraphMarkdown(existing.html) : canvas });
+    return false;
+  };
+  for (const [index, uid] of previous.order.entries()) {
+    if (!deleted.has(uid)) continue;
+    const prior = previous.doc[index], existing = byUid.get(uid);
+    if (isPhoto(prior) && existing && (!samePhoto(prior, existing) || prior.caption !== existing.caption ||
+      prior.altText !== existing.altText || prior.linkHref !== existing.linkHref
+      || (existing.originalImageSrc && existing.src !== existing.originalImageSrc) ||
+      existing.imgStyle?.aspect)) {
+      if (photoChoice(uid, null, existing) !== 'content') deleted.delete(uid);
+    } else if (!canApplyText(prior, null, existing, uid)) deleted.delete(uid);
+  }
+  const restore = new Set();
+  const textUpdates = new Set();
+  incoming.forEach((block, index) => {
+    const uid = ids[index];
+    if (!uid) return;
+    const prior = previous.doc[matches[index]], existing = byUid.get(uid);
+    if (isPhoto(block)) {
+      if (!existing && (!samePhoto(prior, block) || prior.caption !== block.caption || prior.altText !== block.altText
+        || prior.linkHref !== block.linkHref) &&
+          photoChoice(uid, block, null) === 'content') { restore.add(index); ids[index] = null; }
+      return;
+    }
+    if (!textBlock(block)) return;
+    const changed = (prior.html ?? prior.content) !== (block.html ?? block.content);
+    if (!changed || !canApplyText(prior, block, existing, uid)) return;
+    if (blockText(prior) === blockText(block)) {
+      if (existing && blockText(existing) === blockText(prior)) textUpdates.add(index);
+    } else if (!existing) { restore.add(index); ids[index] = null; }
+    else if (blockText(existing) !== blockText(block)) textUpdates.add(index);
+  });
+  if (conflicts.length) throw Object.assign(Error('同一段文字在两份稿件中都有改动'), { code: 'TEXT_EDIT_CONFLICT', conflicts });
   const updates = new Map();
   incoming.forEach((block, index) => {
     const prior = previous.doc[matches[index]], existing = byUid.get(ids[index]);
@@ -196,21 +384,26 @@ export function mergeContentIntoLayout(snapshot, layout, useIncoming = false) {
     if (isPhoto(block)) {
       const replaced = !samePhoto(prior, block);
       const recaptioned = prior.caption !== block.caption;
-      if (!useIncoming && ((replaced && !samePhoto(existing, prior) && !samePhoto(existing, block))
-        || (recaptioned && existing.caption !== prior.caption && existing.caption !== block.caption))) {
-        throw Object.assign(Error('内容稿和排版稿都修改了同一张图片或图题'), { code: 'PHOTO_EDIT_CONFLICT' });
-      }
+      const cropped = existing.originalImageSrc && existing.src !== existing.originalImageSrc;
+      const sourceConflict = replaced && (!samePhoto(existing, prior) || cropped) && !samePhoto(existing, block);
+      const captionConflict = recaptioned && existing.caption !== prior.caption && existing.caption !== block.caption;
+      const linkChanged = prior.linkHref !== block.linkHref;
+      const linkConflict = linkChanged && existing.linkHref !== prior.linkHref && existing.linkHref !== block.linkHref;
+      const choice = sourceConflict || captionConflict || linkConflict ? photoChoice(existing.uid, block, existing) : 'content';
       const regrouped = prior.galleryId !== block.galleryId || prior.galleryColumns !== block.galleryColumns;
       updates.set(existing.uid, { ...existing,
-        ...(recaptioned ? { caption: block.caption } : {}),
-        ...(regrouped ? { galleryId: block.galleryId, galleryColumns: block.galleryColumns } : {}),
-        ...(replaced ? { src: block.src, photoId: block.photoId, originalImageSrc: undefined, altText: block.altText }
+        ...(recaptioned && (!captionConflict || choice === 'content') ? { caption: block.caption } : {}),
+        ...(regrouped ? { galleryId: block.galleryId, galleryColumns: block.galleryColumns,
+          galleryColumnsAutomatic: block.galleryColumnsAutomatic } : {}),
+        ...(linkChanged && (!linkConflict || choice === 'content') ? { linkHref: block.linkHref } : {}),
+        ...(replaced && (!sourceConflict || choice === 'content') ? { src: block.src, photoId: block.photoId, originalImageSrc: undefined, altText: block.altText }
           : block.altText !== prior.altText && existing.altText === prior.altText ? { altText: block.altText } : {}) });
-    } else if ((prior.html ?? prior.content) !== (block.html ?? block.content)) {
+    } else if (textUpdates.has(index)) {
       updates.set(existing.uid, { ...existing, ...(existing.kind === 'para' ? { html: block.html }
-        : { content: block.content ?? blockText(block) }) });
+        : { content: block.content ?? blockText(block), html: block.html }) });
     }
   });
+  if (photoConflicts.length) throw Object.assign(Error('同一图位在两份稿件中都有改动'), { code: 'PHOTO_EDIT_CONFLICT', conflicts: photoConflicts });
   const doc = layout.doc.filter(block => !deleted.has(block.uid)).map(block => updates.get(block.uid) || block);
   const surviving = ids.filter(id => id && byUid.has(id));
   const members = new Set(surviving);
@@ -223,7 +416,7 @@ export function mergeContentIntoLayout(snapshot, layout, useIncoming = false) {
   for (let i = 0; i < incoming.length; i++) {
     if (ids[i]) continue;
     // A legacy canvas may have already deleted this source item before two-way sync existed.
-    if (matches[i] >= 0 && layout.sourceDocument?.markdown && !previous.order[matches[i]]) continue;
+    if (matches[i] >= 0 && !restore.has(i) && !previous.order[matches[i]]) continue;
     const block = incoming[i];
     const near = doc.find(item => !item.manualStyle && !brandAssetId(item) && blockType(item) === blockType(block) && item.blockId);
     const newBlock = block;
@@ -233,7 +426,6 @@ export function mergeContentIntoLayout(snapshot, layout, useIncoming = false) {
     ids.slice(0, i).reverse().find(id => id && doc.some(item => item.uid === id)),
     ids.slice(i + 1).find(id => id && doc.some(item => item.uid === id)) || footer?.uid, true);
   }
-  if (doc.length > 120) throw Error('同步后内容块超过 120 个，请减少内容块');
   return { ...layout, title: snapshot.source.title, doc,
     sourceDocument: { ...layout.sourceDocument, ...snapshot.article, contentOrder: ids, confirmedAt: snapshot.confirmedAt } };
 }
@@ -245,9 +437,10 @@ export function captureStyleSource(doc, title, forAi = false) {
     const body = type === 'body';
     return [{ uid: block.uid, kind: body ? 'para' : block.kind, type, ...(body
       ? { html: sanitizeParaHtml(block.html ?? String(block.content || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')) }
-      : { content: block.content || '' }),
+      : { content: block.content || '', ...(block.html != null ? { html: block.html } : {}) }),
     ...(block.headingLevel ? { headingLevel: block.headingLevel } : {}),
-    ...(isPhoto(block) ? { ...(block.altText !== undefined ? { altText: block.altText } : {}), src: photoSource(block), caption: block.caption || '', ...imageGroupMetadata(block) } : {}) }];
+    ...(isPhoto(block) ? { ...(block.altText !== undefined ? { altText: block.altText } : {}), src: photoSource(block), caption: block.caption || '',
+      ...imageGroupMetadata(block), ...(block.galleryColumnsAutomatic ? { galleryColumnsAutomatic: true } : {}) } : {}) }];
   }) };
 }
 
@@ -255,22 +448,25 @@ export function buildStyleTrial(layout, { source, plan, library = {}, selectionI
   const candidate = materializeLayout({ source, article: {} }, plan, library);
   const styles = new Map(candidate.doc.map(block => [block.uid, block]));
   const snapshots = layout.sourceDocument?.styleBlocks || {};
+  const adopted = new Map(Object.entries(candidate.sourceDocument.styleBlocks)
+    .map(([id, style]) => [id, versionedStyle(style, snapshots)]));
   const isLegacyManual = block => !layout.sourceDocument?.styleTracking && (block.accent || block.spacing
     || (block.blockId && !snapshots[block.blockId] && !Object.values(THEME_PRESETS).some(preset => preset[blockType(block)] === block.blockId)));
   const preserve = block => !force && (block.manualStyle || isLegacyManual(block));
   const groupStyle = normalizeImageGroup(plan.imageGroup);
   const restyledImages = new Set(groupStyle ? imageRuns(layout.doc).flatMap(run => run.items.length > 1 && !run.styleId
-    && (force || run.insetPercent == null)
+    && (force || run.insetPercent == null || run.items.every(({ block }) => block.galleryColumnsAutomatic))
     && run.items.every(({ block }) => styles.has(block.uid) && !preserve(block)) ? run.items.map(({ block }) => block.uid) : []) : []);
   const doc = layout.doc.map(block => {
     const assignment = styles.get(block.uid);
     if (!assignment || blockType(block) !== blockType(assignment)) return block;
     if (preserve(block)) return block.manualStyle ? block : { ...block, manualStyle: true };
     const { manualStyle, ...next } = block;
-    return { ...next, blockId: assignment.blockId, accent: null, ...(force ? { spacing: null } : {}),
-      ...(restyledImages.has(block.uid) ? { galleryInsetPercent: groupStyle.insetPercent } : {}) };
+    return { ...next, blockId: adopted.get(assignment.blockId)?.id ?? assignment.blockId, accent: null, ...(force ? { spacing: null } : {}),
+      ...(restyledImages.has(block.uid) ? { galleryInsetPercent: groupStyle.insetPercent,
+        ...(block.galleryColumnsAutomatic ? { galleryColumns: assignment.galleryColumns } : {}) } : {}) };
   });
-  const mergedBlocks = { ...snapshots, ...candidate.sourceDocument.styleBlocks };
+  const mergedBlocks = { ...snapshots, ...Object.fromEntries([...adopted.values()].map(style => [style.id, style])) };
   const usedBlocks = new Set(doc.map(block => block.blockId));
   return { ...layout, doc, blockConfig: { ...layout.blockConfig, accent: plan.accent, body: plan.body, page: plan.page },
     sourceDocument: { ...layout.sourceDocument, styleTracking: true, styleSelectionId: selectionId,
@@ -287,7 +483,6 @@ export function layoutArtwork(layout, assets, brandSetId) {
 
 export function addObservedBrandAssets(layout, assets) {
   if (!Array.isArray(assets) || !assets.length) return layout;
-  if (layout.doc.length + assets.length > 120) throw Error('加入固定图后内容块超过 120 个，请减少所选图片');
   const used = new Set(layout.doc.map(block => block.uid));
   const top = [], bottom = [];
   for (const asset of assets) {

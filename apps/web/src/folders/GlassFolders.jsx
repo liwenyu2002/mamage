@@ -217,7 +217,7 @@ export function MoveFolderDirectory({ groups, albums, originId, targetId, canSel
   </nav>;
 }
 
-export function AlbumDirectory({ groups, albums, showPins, selected, view, isDesktop, activeSection, onView, onJump, onSelect, onCreate, getGroupDropProps, getFolderDragProps, dropTargetId, expandedFolders, onToggleFolder, desktopExpanded, onToggleDesktop, workspaceName, organizationName, canOrganize, onOpenShares, sharesCount, sharesByParent, onOpenSharedFolder }) {
+export function AlbumDirectory({ groups, albums, showPins, selected, view, isDesktop, activeSection, onView, onJump, onSelect, onCreate, getGroupDropProps, getFolderDragProps, dropTargetId, expandedFolders, onToggleFolder, desktopExpanded, onToggleDesktop, workspaceName, organizationName, canOrganize, onOpenShares, sharesCount, sharesByParent, onOpenSharedFolder, scrollRef }) {
   const treeId = React.useId();
   const desktopCurrent = isDesktop && activeSection === 'desktop';
   return <nav className="acp-directory" aria-label="相册目录">
@@ -233,7 +233,7 @@ export function AlbumDirectory({ groups, albums, showPins, selected, view, isDes
         aria-label={`${desktopExpanded ? '收起' : '展开'}小组空间`} title={`${desktopExpanded ? '收起' : '展开'}小组空间`}
         aria-expanded={desktopExpanded} aria-controls={`${treeId}-desktop-sections`} onClick={onToggleDesktop}><IconChevronRight /></button>
     </div>
-    <div className="acp-directory-scroll">
+    <div className="acp-directory-scroll" ref={scrollRef}>
       <div id={`${treeId}-desktop-sections`} className="acp-directory-sections" hidden={!desktopExpanded}>
         {showPins && <DirectoryLink icon={<IconStar />}
           aria-current={isDesktop && activeSection === 'pins' ? 'location' : undefined}

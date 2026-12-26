@@ -20,7 +20,7 @@ async function bundle() {
   return { html, files: new Map(output.map(item => ['/' + item.fileName, item])) };
 }
 
-async function setup(page, app, allowed) {
+async function setup(page, app, allowed, { video = false } = {}) {
   const errors = [], writes = [];
   page.on('pageerror', error => errors.push(error.message));
   page.setDefaultTimeout(6000);
@@ -37,7 +37,11 @@ async function setup(page, app, allowed) {
     { projectId: 71, title: '会务相册', sectionId: null, sectionName: null },
     { projectId: 72, title: '融媒体相册', sectionId: 8, sectionName: '圆桌交流' },
   ] };
-  const calls = [], units = [];
+  const calls = [], units = [], videoChecks = [];
+  const videoReport = {
+    text: '已确认的春季圆桌记录。', title: '春季论坛报道', url: reportUrl, hasOriginal: true, version: 'a'.repeat(64),
+  };
+  const revisedReport = { ...videoReport, text: '复核后的春季圆桌记录。', version: 'b'.repeat(64) };
   const old = Promise.withResolvers();
   await page.route('**/*', async route => {
     const req = route.request(), url = new URL(req.url()), p = url.pathname;
@@ -63,12 +67,30 @@ async function setup(page, app, allowed) {
       }
       if (p.endsWith('/albums/71/articles/33')) return route.fulfill({ json: {
         blocks: [{ type: 'paragraph', text: '已确认的春季圆桌记录' }] } });
+      if (p.endsWith('/albums/73/articles/37')) return route.fulfill({ json: {
+        blocks: [{ type: 'paragraph', text: '已确认的总相册记录' }] } });
       if (p.endsWith('/search')) return route.fulfill({ json: { events: [{ ...event, reports: [
         { title: q === '旧查询' ? '过期结果' : '春季论坛报道', url: reportUrl, channel: '官网新闻' },
       ] }] } });
       if (p.endsWith('/events') && q) return route.fulfill({ json: { events: [{ ...event, id: 26, name: q }] } });
       if (p.endsWith('/events')) return route.fulfill({ json: { events: [event,
         { ...event, id: 25, date: null, name: '秋季论坛', linkedCount: 0 }] } });
+      if (p.endsWith('/events/27/material') && url.searchParams.get('assetId') === '37') {
+        return route.fulfill({ json: { text: '单篇总相册材料', title: '春季论坛报道', url: reportUrl, hasOriginal: true } });
+      }
+      if (video && p.endsWith('/events/24')) return route.fulfill({ json: event });
+      if (video && p.endsWith('/events/24/material')) {
+        if (url.searchParams.get('assetId') !== '33' || url.searchParams.get('versioned') !== '1') {
+          errors.push('视频选段未读取选中报道的版本');
+        }
+        const checkedVersion = url.searchParams.get('ifVersion');
+        if (!checkedVersion) return route.fulfill({ json: videoReport });
+        videoChecks.push(checkedVersion);
+        if (videoChecks.length === 1) return route.fulfill({
+          status: 404, json: { code: 'ACTIVITY_NOT_FOUND', message: '找不到对应报道' },
+        });
+        return route.fulfill({ json: checkedVersion === revisedReport.version ? { unchanged: true } : revisedReport });
+      }
       if (p.endsWith('/events/24/material')) {
         if (url.searchParams.has('assetId')) {
           if (url.searchParams.get('assetId') !== '33') errors.push('取用了错误的文章');
@@ -89,7 +111,7 @@ async function setup(page, app, allowed) {
     ] } });
     return route.fulfill({ json: { list: [], total: 0 } });
   });
-  return { calls, finishOld: old.resolve, verify() {
+  return { calls, videoChecks, videoReport, revisedReport, finishOld: old.resolve, verify() {
     assert.deepEqual(errors, []);
     assert.ok(units.every(unit => unit === '11'), '活动资料请求应绑定当前空间');
     assert.deepEqual(writes, [], '查找、预览与追加均不得提交写稿任务');
@@ -110,16 +132,20 @@ async function verifySearch(page, allowed, { calls, finishOld }) {
   assert.equal(await resultLookup.count(), allowed ? 1 : 0);
   const inline = page.getByRole('region', { name: '相关报道' });
   if (allowed) {
-    const read = button(inline, '春季论坛报道');
+    const mobile = page.viewportSize().width === 320;
+    const read = button(inline, '春季论坛报道').first();
     await read.waitFor();
-    assert.equal(await read.count(), 1, '同一篇跨相册报道只展示一次');
+    assert.equal(await button(inline, '春季论坛报道').count(), mobile ? 1 : 2);
     assert.equal(await inline.locator('.related-reports__albums button').first().innerText(), '会务相册');
-    assert.equal(await button(inline, '总相册').count(), 0);
-    await button(inline, '展开更多').click();
+    if (mobile) {
+      assert.equal(await button(inline, '总相册').count(), 0);
+      await button(inline, '展开更多').click();
+      assert.equal(await button(inline, '春季论坛报道').count(), 2);
+    }
     assert.equal(await button(inline, '总相册').count(), 1);
-    await button(inline, '收起').click();
+    if (mobile) await button(inline, '收起').click();
     assert.equal(await inline.getByRole('button', { name: /融媒体相册.*圆桌交流/ }).count(), 1);
-    assert.equal(await inline.locator('mark').innerText(), '春季论坛报道');
+    assert.equal(await inline.locator('mark').first().innerText(), '春季论坛报道');
     assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
     assert.deepEqual(calls, [['/search', '春季论坛报道']]);
     await read.click();
@@ -246,23 +272,6 @@ async function verifyWriter(page, { calls }) {
   await append.click();
   await page.getByRole('dialog', { name: '预览活动资料' }).waitFor({ state: 'detached' });
   assert.equal(await field.inputValue(), original + '\n\n' + material);
-  for (const excess of [1, 0]) {
-    const prefix = '字'.repeat(20000 - material.length - 2 + excess);
-    await field.fill(prefix);
-    await open.click();
-    await preview.first().click();
-    await page.getByText(material, { exact: true }).waitFor();
-    assert.equal(await append.isDisabled(), Boolean(excess));
-    if (excess) {
-      await page.getByRole('alert').filter({ hasText: /超出 1 字/ }).waitFor();
-      await page.keyboard.press('Escape');
-      assert.equal(await field.inputValue(), prefix);
-    } else {
-      await append.click();
-      await page.getByRole('dialog', { name: '预览活动资料' }).waitFor({ state: 'detached' });
-      assert.equal(await field.inputValue(), prefix + '\n\n' + material);
-    }
-  }
   await page.goto(origin + '/function/wechat-composer');
   await button(page, '新建推文').click();
   await button(page, 'AI 工作流').click();
@@ -275,6 +284,31 @@ async function verifyWriter(page, { calls }) {
   assert.equal(await supplement.inputValue(), material);
 }
 
+async function verifyMaterialBoundary(page) {
+  await page.goto(origin + '/function/news');
+  const field = page.getByRole('textbox', { name: '写作材料', exact: true });
+  const dialog = page.getByRole('dialog', { name: '预览活动资料' });
+  const limit = 20000;
+  for (const excess of [1, 0]) {
+    const prefix = '字'.repeat(limit - material.length - 2 + excess);
+    await field.fill(prefix);
+    await page.getByText(`${prefix.length} 字 / ${limit}`, { exact: true }).waitFor();
+    await button(page, '取用活动资料').click();
+    await page.getByRole('article', { name: '春季论坛', exact: true }).getByRole('button', { name: '预览资料' }).click();
+    await dialog.getByText(material, { exact: true }).waitFor();
+    const expected = excess ? '超出 1 字，请先选择一篇报道' : `追加后 ${limit} / ${limit} 字`;
+    const count = dialog.locator('.activity-lookup-count');
+    assert.equal(await count.textContent(), expected);
+    assert.equal(await count.getAttribute('role'), excess ? 'alert' : 'status');
+    const append = button(dialog, '追加到写作材料');
+    assert.equal(await append.isDisabled(), Boolean(excess));
+    if (excess) await page.keyboard.press('Escape');
+    else await append.click();
+    await dialog.waitFor({ state: 'detached' });
+    assert.equal(await field.inputValue(), excess ? prefix : prefix + '\n\n' + material);
+  }
+}
+
 async function verifyHandoff(page) {
   await page.goto(origin + '/?q=' + encodeURIComponent('春季论坛报道'));
   const results = page.getByRole('region', { name: '相关报道' });
@@ -282,7 +316,7 @@ async function verifyHandoff(page) {
     await button(results, '春季论坛报道').tap();
     await button(page.getByRole('dialog'), '用于写稿').tap();
   } else {
-    await button(results, '用于写稿').click();
+    await button(results, '用于写稿').first().click();
   }
   await page.waitForURL(origin + '/function/news');
   const dialog = page.getByRole('dialog', { name: '预览活动资料' });
@@ -300,21 +334,155 @@ async function verifyHandoff(page) {
   assert.equal(await dialog.count(), 0, '刷新不应重放上次跳转');
 }
 
+async function verifyPlatformChoice(page, label, path) {
+  await page.goto(origin + '/?q=' + encodeURIComponent('春季论坛报道'));
+  const results = page.getByRole('region', { name: '相关报道' });
+  const mobile = page.viewportSize().width === 320;
+  if (mobile) await button(results, '春季论坛报道').tap();
+  const parent = mobile ? page.getByRole('dialog') : results;
+  const choose = button(parent, '选择写稿平台').first();
+  if (mobile) {
+    assert.ok(await choose.evaluate(el => el.getBoundingClientRect().right <= innerWidth));
+    await choose.tap();
+  } else await choose.click();
+  const destination = page.getByRole('menuitem', { name: label, exact: true });
+  if (mobile) await destination.tap();
+  else await destination.click();
+  await page.waitForURL(origin + path);
+  const dialog = page.getByRole('dialog', { name: '预览活动资料' });
+  await dialog.getByText('单篇圆桌记录', { exact: true }).waitFor();
+  const field = page.locator('#news-source-material');
+  assert.ok(!(await field.inputValue()).includes('单篇圆桌记录'));
+  await button(dialog, '追加到写作材料').click();
+  await dialog.waitFor({ state: 'detached' });
+  assert.match(await field.inputValue(), /单篇圆桌记录/);
+  assert.ok(!await page.evaluate(() => JSON.stringify(history.state).includes('单篇圆桌记录')));
+}
+
+async function verifySameLinkEditions(page, { calls }) {
+  const versions = [
+    { album: '会务相册', reader: '/albums/71/articles/33', material: '/events/24/material',
+      archived: '已确认的春季圆桌记录', writing: '单篇圆桌记录' },
+    { album: '总相册', reader: '/albums/73/articles/37', material: '/events/27/material',
+      archived: '已确认的总相册记录', writing: '单篇总相册材料' },
+  ];
+  for (const { album } of versions) {
+    for (const version of versions) {
+      calls.length = 0;
+      await page.goto(origin + '/?q=' + encodeURIComponent(album));
+      const results = page.getByRole('region', { name: '相关报道' });
+      await button(results, '春季论坛报道').first().waitFor();
+      const cards = results.locator('.related-reports__item');
+      assert.equal(await button(cards.first(), album).count(), 1);
+      const expand = button(results, '展开更多');
+      if (await expand.count()) await expand.click();
+      assert.equal(await cards.count(), 2, 'distinct approved editions must remain separately selectable');
+      const card = cards.filter({ has: button(page, version.album) });
+      assert.deepEqual(calls, [['/search', album]], 'do not prefetch either reading copy');
+      await button(card, '春季论坛报道').click();
+      const reader = page.getByRole('dialog');
+      await reader.getByText(version.archived).waitFor();
+      assert.equal(calls.at(-1)[0], version.reader);
+      await button(reader, '用于写稿').click();
+      const preview = page.getByRole('dialog', { name: '预览活动资料' });
+      await preview.getByText(version.writing, { exact: true }).waitFor();
+      assert.equal(calls.at(-1)[0], version.material);
+    }
+  }
+}
+
+async function verifyVideoHandoff(page, { videoChecks, videoReport, revisedReport }) {
+  await page.goto(origin + '/?q=' + encodeURIComponent('春季论坛报道'));
+  const mobile = page.viewportSize().width === 320;
+  const operate = target => mobile ? target.tap() : target.click();
+  const results = page.getByRole('region', { name: '相关报道' });
+  const card = results.locator('.related-reports__item').filter({ has: button(page, '会务相册') });
+  await operate(button(card, '春季论坛报道'));
+  const reader = page.getByRole('dialog');
+  await reader.getByText('已确认的春季圆桌记录', { exact: true }).waitFor();
+  await operate(button(reader, '选择写稿平台'));
+  await operate(page.getByRole('menuitem', { name: '视频发布文案', exact: true }));
+  await page.waitForURL(origin + '/function/video');
+  await operate(button(page, '选段写视频文案'));
+  const panel = page.getByRole('dialog', { name: '发布文案', exact: true });
+  const body = panel.getByRole('textbox', { name: '正文', exact: true });
+  const topics = panel.getByRole('textbox', { name: '话题', exact: true });
+  const opening = '已有采访开场。';
+  await body.fill(opening);
+  await topics.fill('#春季论坛');
+  await operate(button(panel, '从带来的报道选段'));
+  const picker = page.getByRole('dialog', { name: '选段写视频文案', exact: true });
+  const checkbox = text => picker.getByRole('checkbox', { name: text, exact: true });
+  await picker.getByText(`出处 · ${reportUrl}`, { exact: true }).waitFor();
+  await checkWidth(picker);
+  await operate(checkbox(videoReport.text));
+  const append = button(picker, '追加到文案');
+  await operate(append);
+  await picker.getByRole('alert').getByText('找不到对应报道').waitFor();
+  assert.equal(await body.inputValue(), opening);
+  assert.equal(await panel.getByText('文案出处（1）', { exact: true }).count(), 0);
+
+  await operate(append);
+  await picker.getByRole('alert').getByText('报道已更新，请按新版本重新选择段落。').waitFor();
+  assert.equal(await checkbox(videoReport.text).count(), 0);
+  assert.equal(await checkbox(revisedReport.text).isChecked(), false);
+  assert.equal(await append.isDisabled(), true);
+  assert.equal(await body.inputValue(), opening);
+  await operate(checkbox(revisedReport.text));
+  await operate(append);
+  await picker.waitFor({ state: 'detached' });
+  assert.equal(await body.inputValue(), opening + '\n\n' + revisedReport.text);
+  assert.equal(await topics.inputValue(), '#春季论坛');
+  assert.deepEqual(videoChecks, [videoReport.version, videoReport.version, revisedReport.version]);
+  for (const reload of [false, true]) {
+    if (reload) {
+      await page.reload();
+      await operate(button(page, '发布文案'));
+      assert.equal(await button(panel, '从带来的报道选段').count(), 0, '刷新不应重放来稿');
+    }
+    await operate(panel.getByText('文案出处（1）', { exact: true }));
+    await panel.getByText(`活动报道 · 春季论坛报道 · ${reportUrl} · 会务相册 · 整册`, { exact: true }).waitFor();
+    assert.equal(await button(panel, '载入会务相册 · 整册的视频').count(), 1);
+    assert.equal(await button(panel, '载入融媒体相册 · 圆桌交流的视频').count(), 0);
+    assert.equal(await body.inputValue(), opening + '\n\n' + revisedReport.text);
+  }
+  assert.ok(!await page.evaluate(() => JSON.stringify(history.state).includes('春季论坛报道')));
+}
+
 async function main() {
   const app = await bundle();
   const browser = await chromium.launch({ executablePath: process.env.CHROMIUM_PATH || undefined });
   try {
-    for (const [width, allowed] of [[1280, false], [1280, true], [320, true]]) {
-      const page = await browser.newPage({ viewport: { width, height: 720 }, isMobile: width === 320, hasTouch: width === 320 });
-      const fixture = await setup(page, app, allowed);
-      await verifySearch(page, allowed, fixture);
-      if (allowed) {
-        await verifyWriter(page, fixture);
-        await verifyHandoff(page);
+    const boundaryOnly = process.argv.includes('--material-boundary');
+    const videoOnly = process.argv.includes('--video-handoff');
+    const full = !boundaryOnly && !videoOnly;
+    for (const [width, allowed] of (full ? [[1280, false], [1280, true], [320, true]] : [[1280, true], [320, true]])) {
+      if (!videoOnly) {
+        const page = await browser.newPage({ viewport: { width, height: 720 }, isMobile: width === 320, hasTouch: width === 320 });
+        const fixture = await setup(page, app, allowed);
+        if (full) await verifySearch(page, allowed, fixture);
+        if (allowed) {
+          if (full) await verifyWriter(page, fixture);
+          await verifyMaterialBoundary(page);
+          if (full) {
+            await verifyHandoff(page);
+            await verifySameLinkEditions(page, fixture);
+            await verifyPlatformChoice(page, '小红书笔记', '/function/xiaohongshu');
+            await verifyPlatformChoice(page, '公众号推文', '/function/wechat-composer');
+          }
+        }
+        fixture.verify();
+        await page.close();
+        console.log('活动资料浏览器验证通过', { width, allowed, boundaryOnly });
       }
-      fixture.verify();
-      await page.close();
-      console.log('活动资料浏览器验证通过', { width, allowed });
+      if (allowed && !boundaryOnly) {
+        const page = await browser.newPage({ viewport: { width, height: 720 }, isMobile: width === 320, hasTouch: width === 320 });
+        const fixture = await setup(page, app, true, { video: true });
+        await verifyVideoHandoff(page, fixture);
+        fixture.verify();
+        await page.close();
+        console.log('活动报道转视频验证通过', { width });
+      }
     }
   } finally { await browser.close(); }
 }

@@ -1,0 +1,8 @@
+.wechat-view-tabs { display: flex; gap: 8px; padding: 16px 24px 0; max-width: 1440px; margin: 0 auto; }
+.wechat-view-tabs button { display: inline-flex; gap: 7px; align-items: center; min-height: 36px; padding: 7px 12px; font: inherit; font-size: 13px; border: 0; border-radius: 4px; background: transparent; color: #777; cursor: pointer; }
+.wechat-view-tabs button[aria-selected="true"] { background: #e6e6e6; color: #252525; }
+.wechat-view-tabs svg { width: 16px; height: 16px; }
+.wechat-view-tabs[hidden] { display: none; }
+@media (max-width: 800px) {
+  nav.wechat-view-tabs { padding: 12px 14px 0; }
+}

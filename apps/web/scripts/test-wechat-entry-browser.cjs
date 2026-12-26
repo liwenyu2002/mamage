@@ -189,10 +189,10 @@ async function main() {
         await create.waitFor();
         await page.getByTitle('打开「原有推文」', { exact: true }).waitFor();
         await page.getByTitle('打开「手动创建的推文」', { exact: true }).waitFor();
-        await page.getByRole('button', { name: '导入本机旧草稿', exact: true }).click();
-        await page.getByRole('dialog', { name: '导入本机旧草稿？', exact: true }).getByRole('button', { name: '确认导入', exact: true }).click();
-        assert.equal(await page.locator('#wxc-title-input').inputValue(), '旧版未保存推文');
-        assert.ok(await page.evaluate(() => JSON.parse(localStorage.getItem('wechat-composer-draft')).markdown.includes('未保存')));
+        assert.equal(await page.getByRole('button', { name: '导入本机旧草稿', exact: true }).count(), 0);
+        assert.equal(await page.locator('#wxc-title-input').count(), 0);
+        assert.deepEqual(await page.evaluate(() => JSON.parse(localStorage.getItem('wechat-composer-draft'))),
+          { title: '旧版未保存推文', markdown: '保留旧版未保存的正文。' });
         assert.deepEqual(errors, []);
         assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1));
         console.log(JSON.stringify({ width, originalEntry: true, customSaved: true, aiWorkflow: true,

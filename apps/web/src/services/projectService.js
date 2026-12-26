@@ -1,5 +1,7 @@
 // src/services/projectService.js
 import { request } from './request';
+import { getToken, sessionHeaders, subscribeSessionChange, tabWorkspaceHeaders } from './sessionToken';
+import { parseRecordId } from '../utils/recordId';
 
 async function fetchLatestProjects(limit = 4) {
   return request('/api/projects', {
@@ -8,14 +10,15 @@ async function fetchLatestProjects(limit = 4) {
   });
 }
 
-async function fetchProjectList({ page = 1, pageSize = 24, keyword = '', demo = false, sort, order, dateFrom, dateTo, signal, headers } = {}) {
+async function fetchProjectList({ page = 1, pageSize = 24, keyword = '', demo = false, compact = false, sort, order, dateFrom, dateTo, signal, headers } = {}) {
   const res = await request('/api/projects/list', {
-    method: 'GET', signal, headers,
+    method: 'GET', signal, headers, ...(compact && { cache: 'no-store' }),
     data: {
       page,
       pageSize,
       keyword,
       demo: demo ? 1 : undefined,
+      ...(compact && { view: 'compact' }),
       sort: sort || undefined,
       order: order || undefined,
       dateFrom: dateFrom || undefined,
@@ -27,6 +30,7 @@ async function fetchProjectList({ page = 1, pageSize = 24, keyword = '', demo = 
 
   return {
     list,
+    ...(compact && res.view === 'compact' && { view: 'compact' }),
     hasMore: !!res.hasMore,
     total: res.total || 0,
     page: res.page || page,
@@ -48,6 +52,112 @@ async function getProjectById(id, { demo = false, includeFaces = true, timeoutMs
     data: { includeFaces: includeFaces ? 1 : 0, demo: demo ? 1 : undefined },
     timeoutMs, signal, headers, cache,
   });
+}
+
+function invalidGalleryPage() {
+  return Object.assign(new Error('相册分页发生变化，请重新载入相册'), { code: 'INVALID_PROJECT_GALLERY_PAGE' });
+}
+
+function abortReason(signal) {
+  return signal.reason ?? new DOMException('请求已取消', 'AbortError');
+}
+
+async function getProjectGallery(id, { onFirstPage, beforeContinuation, demo = false, includeFaces = demo, timeoutMs, signal, headers, cache } = {}) {
+  if (demo || includeFaces) return getProjectById(id, { demo, includeFaces, timeoutMs, signal, headers, cache });
+
+  const projectId = parseRecordId(id);
+  if (!projectId) throw invalidGalleryPage();
+
+  if (signal?.aborted) throw abortReason(signal);
+  const token = getToken();
+  const currentUnit = () => tabWorkspaceHeaders(token)?.['x-mamage-unit-id'];
+  const unitId = currentUnit();
+  const fixedHeaders = sessionHeaders(token, headers);
+  const controller = new AbortController();
+  const abort = () => controller.abort(signal.reason);
+  const checkScope = () => {
+    if (getToken() !== token || currentUnit() !== unitId) {
+      controller.abort(new DOMException('账号或工作空间已切换', 'AbortError'));
+    }
+  };
+  const requireCurrentScope = () => {
+    checkScope();
+    if (controller.signal.aborted) throw abortReason(controller.signal);
+  };
+  function readPage(photoPageSize, photoCursor) {
+    requireCurrentScope();
+    return request(`/api/projects/${id}`, {
+      method: 'GET', data: { includeFaces: 0, photoView: 'gallery', photoPageSize, photoCursor },
+      timeoutMs, signal: controller.signal, headers: fixedHeaders, cache: cache ?? 'no-store',
+    });
+  }
+
+  let rejectOnAbort;
+  const cancelled = new Promise((_, reject) => {
+    rejectOnAbort = () => reject(abortReason(controller.signal));
+    controller.signal.addEventListener('abort', rejectOnAbort, { once: true });
+  });
+  signal?.addEventListener('abort', abort, { once: true });
+  const unsubscribe = subscribeSessionChange(checkScope);
+  // Workspace binding is tab-local and has no change event. Check only while
+  // loading so even an in-flight page is cancelled if the binding changes.
+  const scopeTimer = setInterval(checkScope, 250);
+  try {
+    const readContinuation = async cursor => {
+      requireCurrentScope();
+      await beforeContinuation?.(controller.signal);
+      return readPage(512, cursor);
+    };
+    return await Promise.race([collectProjectGallery(projectId, readPage, readContinuation, onFirstPage, requireCurrentScope), cancelled]);
+  } finally {
+    clearInterval(scopeTimer);
+    unsubscribe();
+    signal?.removeEventListener('abort', abort);
+    controller.signal.removeEventListener('abort', rejectOnAbort);
+  }
+}
+
+async function collectProjectGallery(projectId, readFirstPage, readContinuation, onFirstPage, requireCurrentScope) {
+  const detail = await readFirstPage(96);
+  requireCurrentScope();
+  // Older backends ignore the pagination query and return the full album.
+  if (!Object.hasOwn(detail ?? {}, 'photoPage')) return detail;
+
+  const expectedTotal = detail.photoPage?.total;
+  const photos = new Map();
+  const cursors = new Set();
+  let page = detail;
+  for (;;) {
+    const { photos: batch, photoPage } = page ?? {};
+    const { nextCursor, total } = photoPage ?? {};
+    if (parseRecordId(page?.id) !== projectId || !Array.isArray(batch) ||
+        !Number.isSafeInteger(total) || total < 0 || total !== expectedTotal ||
+        (nextCursor !== null && (typeof nextCursor !== 'string' || !nextCursor || cursors.has(nextCursor)))) {
+      throw invalidGalleryPage();
+    }
+    for (const photo of batch) {
+      const photoId = parseRecordId(photo?.id);
+      if (!photoId || (photo.projectId != null && parseRecordId(photo.projectId) !== projectId)) {
+        throw invalidGalleryPage();
+      }
+      if (!photos.has(photoId)) photos.set(photoId, photo);
+    }
+    const hasOrderedIds = Object.hasOwn(photoPage, 'orderedIds');
+    if (nextCursor === null) {
+      if (photos.size !== total) throw invalidGalleryPage();
+      if (hasOrderedIds) {
+        const { orderedIds } = photoPage;
+        if (!Array.isArray(orderedIds) || orderedIds.length !== total ||
+            [...photos.keys()].some((id, index) => id !== orderedIds[index])) throw invalidGalleryPage();
+      }
+      return { ...detail, photos: [...photos.values()], photoPage };
+    }
+    if (hasOrderedIds) throw invalidGalleryPage();
+    cursors.add(nextCursor);
+    if (page === detail) await onFirstPage?.(detail);
+    page = await readContinuation(nextCursor);
+    requireCurrentScope();
+  }
 }
 
 async function updateProject(id, data, options = {}) {
@@ -126,6 +236,6 @@ async function fetchSceneryProjects({ signal } = {}) {
 
 export {
   fetchSceneryProjects,
-  fetchLatestProjects, fetchProjectList, fetchProjectImportStatuses, getProjectById, updateProject, createProject, deleteProject,
+  fetchLatestProjects, fetchProjectList, fetchProjectImportStatuses, getProjectById, getProjectGallery, updateProject, createProject, deleteProject,
   createTimelineSection, updateTimelineSection, deleteTimelineSection, reorderTimelineSections,
 };

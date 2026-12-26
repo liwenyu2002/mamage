@@ -1,9 +1,12 @@
 const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
 const path = require('node:path');
 const { createRequire } = require('node:module');
 const { createServer, root } = require('./serve-news-usability.cjs');
-const { chromium } = createRequire(path.join(root, '../server/package.json'))('playwright');
-const output = path.resolve(root, '../../.local/wechat-monitor-qa');
+const requireServer = createRequire(path.join(root, '../server/package.json'));
+const { chromium } = requireServer('playwright');
+const sharp = requireServer('sharp');
 const dimensions = { headline: '标题策略', lead: '导语与切口', narrative: '叙事与视角', paragraphs: '段落层级', language: '语言修辞', images: '图文编排', ending: '结尾互动', editorial: '品牌辨识' };
 const evidence = '从一个问题开始，再用行动回应';
 const analysis = { summary: '以问题引出实践行动，邀请读者分享自己的观察。', dimensions: Object.fromEntries(Object.keys(dimensions).map(key => [key, { finding: '先引出问题，再交代行动。', evidence: [evidence] }])),
@@ -24,6 +27,8 @@ const failedFixture = { ...articles[0], id: 4, title: '分析失败的测试文�
   analysisError: { code: 'ANALYSIS_INVALID', message: '测试：分析证据不合格，已停止重试' } };
 async function main() {
   process.chdir(root);
+  const output = fs.mkdtempSync(path.join(os.tmpdir(), 'mamage-monitor-browser-'));
+  const originalImage = await sharp({ create: { width: 24, height: 16, channels: 3, background: '#7592a2' } }).jpeg().toBuffer();
   const config = require('../webpack.config')({}, { mode: 'development' });
   await new Promise((resolve, reject) => require('webpack')({ ...config, context: root, entry: './scripts/fixtures/wechat-monitor.jsx', devtool: false,
     output: { ...config.output, path: path.join(output, 'dist') }, optimization: { splitChunks: false } }, (error, stats) =>
@@ -35,6 +40,7 @@ async function main() {
       const context = await browser.newContext({ viewport: { width, height: 1000 }, hasTouch: width === 390, isMobile: width === 390 });
       const page = await context.newPage(), errors = [], writes = [], taskRequests = [];
       await page.clock.install();
+      await page.route('**/__news-qa/images/1681.jpg', route => route.fulfill({ contentType: 'image/jpeg', body: originalImage }));
       page.setDefaultTimeout(7000);
       page.on('pageerror', error => errors.push(error.message));
       let allowed = true, enabled = true, additionalArticle = false, failOverview = false, failedArticle = false, articleReads = 0, newerJobs = false;
@@ -75,6 +81,8 @@ async function main() {
       });
       await page.goto(`http://127.0.0.1:${server.address().port}/`);
       await page.getByText('1 项正文任务受限或失败，目录检查正常不代表正文已收录。', { exact: true }).first().waitFor();
+      await page.getByRole('button', { name: /观察计划｜测试内容 1/ }).waitFor();
+      assert.equal(articleReads, 1, 'A cold monitor opens with one article-list GET');
       await page.getByText(/下次检查/).first().waitFor();
       await page.getByText(/每天 09:00 \/ 21:00 · 检查于/).first().waitFor();
       await page.getByText(/最近目录检查/).first().waitFor();
@@ -87,17 +95,25 @@ async function main() {
       await page.getByRole('button', { name: /观察计划｜测试内容 1/ }).waitFor();
       await page.getByRole('button', { name: /观察计划｜测试内容 1/ }).click();
       await page.getByRole('heading', { name: '标题策略', exact: true }).waitFor();
+      assert.equal(await page.locator('iframe[title="逆向文章预览"]').count(), 0);
       await page.screenshot({ path: path.join(output, `monitor-analysis-${width}.png`), fullPage: true });
       await page.getByRole('button', { name: '逆向原文', exact: true }).click();
       const frame = page.frameLocator('iframe[title="逆向文章预览"]');
       await frame.getByText(evidence, { exact: true }).waitFor();
+      const iframe = page.getByTitle('逆向文章预览', { exact: true });
+      assert.equal(await iframe.getAttribute('sandbox'), '');
+      assert.equal(await iframe.getAttribute('referrerpolicy'), 'no-referrer');
+      const srcdoc = await iframe.getAttribute('srcdoc');
+      assert.match(srcdoc, /default-src 'none'/);
+      assert.match(srcdoc, /form-action 'none'/);
+      assert.doesNotMatch(srcdoc, /<script|__unsafe/);
       await frame.locator('img').evaluate(image => image.decode());
       assert.ok(await frame.locator('img').evaluate(image => image.naturalWidth > 0));
       await page.screenshot({ path: path.join(output, `monitor-original-${width}.png`), fullPage: true });
       assert.equal(await page.evaluate(() => Boolean(window.__unsafe)), false);
       await page.getByRole('button', { name: '相似文章 1', exact: true }).click();
       await page.getByRole('button', { name: '相关测试文章', exact: true }).click();
-      await page.getByRole('heading', { name: '观察计划｜测试内容 2', exact: true }).waitFor();
+      await page.locator('.wxm-detail').getByRole('heading', { name: '观察计划｜测试内容 2', exact: true }).waitFor();
       await page.getByRole('button', { name: '返回', exact: true }).click();
       await page.getByRole('button', { name: '系列与场景', exact: true }).click();
       await page.getByRole('button', { name: /多篇支持.*观察计划/ }).click();

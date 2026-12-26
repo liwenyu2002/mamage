@@ -1,6 +1,7 @@
 import { formatBytes } from './utils/formatBytes';
 import React from 'react';
 import ProgressTrack from './ui/ProgressTrack';
+import { Button } from './ui';
 import { IconChevronRight } from './ui/icons';
 import {
   formatUploadRemainingTime,
@@ -39,6 +40,7 @@ export default function UploadProgressSummary({ progress }) {
   const finished = (progress.completedFiles || 0) + (progress.failedFiles || 0) + (progress.reviewFiles || 0);
   const transferringDone = total > finished && progress.totalBytes > 0
     && progress.loadedBytes >= progress.totalBytes;
+  const waitingRetries = Object.values(progress.items || {}).filter(item => item.cancelRetry);
   const reportedPercent = Math.max(0, Math.min(100, Number(progress.percent) || 0));
   const percent = progress.totalBytes > 0 && progress.loadedBytes < progress.totalBytes
     ? Math.min(99, reportedPercent)
@@ -70,6 +72,10 @@ export default function UploadProgressSummary({ progress }) {
       <div className="upload-summary-activity">
         <span title={activeLabel}>{activeLabel}</span>
         {timing ? <span>{timing}</span> : null}
+        {waitingRetries.length > 0 && (
+          <Button size="small" aria-label="取消等待重试"
+            onClick={() => waitingRetries.forEach(item => item.cancelRetry())}>取消等待</Button>
+        )}
       </div>
       {total > 1 || progress.failedFiles ? (
         <details className="upload-summary-details" open={detailsOpen} onToggle={(event) => setDetailsOpen(event.currentTarget.open)}>

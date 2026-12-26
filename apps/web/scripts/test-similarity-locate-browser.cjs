@@ -55,7 +55,7 @@ after(async () => {
 
 async function withSimilarity(run) {
   const context = await browser.newContext({ viewport: { width, height: 900 }, reducedMotion: 'reduce', serviceWorkers: 'block' });
-  const writes = [], errors = [];
+  const writes = [], errors = [], photoBatches = [], detailReads = [];
   context.on('page', page => page.on('pageerror', error => errors.push(error.message)));
   try {
     await context.addInitScript(origin => {
@@ -66,6 +66,11 @@ async function withSimilarity(run) {
       if (url.origin !== base) return route.abort();
       if (endpoint === `/api/photos/${adjusted.id}/rendered` && req.method() === 'POST') {
         return route.fulfill({ contentType: 'image/jpeg', headers: { 'X-MaMage-Tone-Engine': 'mamage-tone-v3-srgb' }, body: picture });
+      }
+      if (endpoint === '/api/photos/station-items' && req.method() === 'POST') {
+        photoBatches.push({ ids: req.postDataJSON().photoIds, unitId: req.headers()['x-mamage-unit-id'] });
+        return route.fulfill({ json: { items: [{ id: other.id, projectId: other.projectId, url: other.url,
+          thumbUrl: other.thumbUrl, originalFilename: other.title }] } });
       }
       if (!['GET', 'HEAD', 'OPTIONS'].includes(req.method())) { writes.push(endpoint); return route.abort(); }
       if (!endpoint.startsWith('/api/')) return route.continue();
@@ -92,12 +97,10 @@ async function withSimilarity(run) {
         return send({ list: [legacyMeta], total: 1, hasMore: false, search: { scope: { type: 'album', id: String(sourceId) } } });
       }
       if (endpoint === '/api/similarity/groups/simple') return send({ groups: [[...members.map(photo => photo.id), missingId]] });
-      if (endpoint === `/api/photos/${late.id}`) return send(late);
-      if (endpoint === `/api/photos/${other.id}`) {
-        const { projectId, ...meta } = other;
-        return send({ ...meta, project_id: projectId });
+      if ([late.id, other.id, missingId].some(id => endpoint === `/api/photos/${id}`)) {
+        detailReads.push(endpoint);
+        return route.fulfill({ status: 404, json: { error: 'photo not found' } });
       }
-      if (endpoint === `/api/photos/${missingId}`) return route.fulfill({ status: 404, json: { error: 'photo not found' } });
       return send([]);
     });
     const page = await context.newPage();
@@ -114,6 +117,8 @@ async function withSimilarity(run) {
     await page.getByRole('button', { name: '查看相似照片', exact: true }).click();
     const dialog = page.getByRole('dialog', { name: '相似照片分组', exact: true });
     await dialog.getByText(other.title, { exact: true }).waitFor();
+    assert.deepEqual(photoBatches, [{ ids: [other.id, missingId], unitId: '1' }]);
+    assert.deepEqual(detailReads, []);
 
     const card = photo => dialog.locator('.similarity-thumb').filter({ has: page.getByText(photo.title, { exact: true }) });
     const previewLink = photo => card(photo).getByRole('link', { name: `打开照片 ${photo.title}`, exact: true });
@@ -211,9 +216,9 @@ test('similarity and search thumbnails drop into the closed transfer station', a
       } finally {
         await page.mouse.up();
       }
-      await page.waitForFunction(id => JSON.parse(localStorage.getItem('photo-transfer-selection:7') || '[]')
+      await page.waitForFunction(id => JSON.parse(localStorage.getItem('photo-transfer-selection:7:unknown:1') || '[]')
         .some(item => item.id === id), photo.id);
-      const stored = await page.evaluate(id => JSON.parse(localStorage.getItem('photo-transfer-selection:7'))
+      const stored = await page.evaluate(id => JSON.parse(localStorage.getItem('photo-transfer-selection:7:unknown:1'))
         .find(item => item.id === id), photo.id);
       assert.equal(String(stored.projectId), String(photo.projectId));
       assert.equal(new URL(stored.url, base).pathname, photo.url);

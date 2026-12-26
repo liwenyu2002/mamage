@@ -44,7 +44,7 @@ async function main() {
         assert.equal(await draft.getByRole('button', { name: /单列|双列|三列/ }).count(), 0);
         assert.equal(await photos.first().getAttribute('data-gallery-columns'), '3');
         assert.equal(await photos.nth(5).getAttribute('data-gallery-columns'), '3');
-        await page.getByRole('button', { name: '备份内容稿', exact: true }).click();
+        await page.getByRole('button', { name: '保存内容稿备份', exact: true }).click();
         await page.reload();
         await draft.waitFor();
         assert.equal(await draft.locator('.news-edit-gallery-header').count(), 5);
@@ -132,7 +132,7 @@ async function main() {
         await page.screenshot({ path: path.join(output, `gallery-shots/${width}-editor.png`) });
         await toolbar.getByRole('button', { name: '删除', exact: true }).click();
         assert.equal(await canvas.locator('.cve-image-group img').count(), 29);
-        await page.getByRole('button', { name: '备份排版稿', exact: true }).click();
+        await page.getByRole('button', { name: '保存排版稿备份', exact: true }).click();
         await page.reload();
         await canvas.waitFor();
         assert.equal(await canvas.locator('.cve-image-group img').count(), 29);

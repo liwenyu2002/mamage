@@ -65,6 +65,7 @@
 .is-side-by-side .tone-before-image, .is-side-by-side .tone-after-image { flex: 1 1 0; width: 50%; }
 .tone-before-image figcaption, .tone-after-caption { position: absolute; left: 8px; bottom: 8px; font-size: 11px; line-height: 18px; padding: 2px 6px; background: #17191dde; color: white; border-radius: 4px; }
 .tone-crop { max-width: 100%; line-height: 0; }
+.tone-crop > :is(.tone-source-loading, .tone-retry-preview) { line-height: normal; }
 .tone-crop .ReactCrop__child-wrapper { display: block; }
 .tone-crop .ReactCrop__crop-selection { border-radius: 0; }
 .tone-crop .ReactCrop__drag-handle { background: white; border: 1px solid #313638; }

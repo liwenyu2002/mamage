@@ -33,7 +33,8 @@ function copyThroughSelection({ html, plainText }) {
   }
 }
 
-export async function copyContent({ html, plainText = '' }) {
+export async function copyContent({ html, plainText = '', isCurrent = () => true }) {
+  if (!isCurrent()) return;
   try {
     if (html !== undefined && navigator.clipboard?.write && typeof window.ClipboardItem === 'function') {
       await navigator.clipboard.write([new window.ClipboardItem({
@@ -46,7 +47,7 @@ export async function copyContent({ html, plainText = '' }) {
       await navigator.clipboard.writeText(String(plainText)); return;
     }
   } catch (error) { /* Fall back to an explicit, verified copy action. */ }
-  copyThroughSelection({ html, plainText });
+  if (isCurrent()) copyThroughSelection({ html, plainText });
 }
 
-export function copyText(text) { return copyContent({ plainText: text }); }
+export function copyText(text, isCurrent) { return copyContent({ plainText: text, isCurrent }); }

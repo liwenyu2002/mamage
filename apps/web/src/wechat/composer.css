@@ -346,8 +346,60 @@
 }
 
 @media (max-width: 520px) {
-  .wxc-field {
-    flex-basis: 100%;
+  .wxc-field { flex-basis: 100%; min-width: 0; }
+  .wxc-field[hidden] { display: none; }
+  .wxc-title-field {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    align-items: center;
+  }
+  .wxc-title-label-row {
+    display: flex;
+    align-items: baseline;
+    gap: 8px;
+  }
+  .wxc-title-grow {
+    display: grid;
+    grid-column: 1 / -1;
+    min-width: 0;
+  }
+  /* The hidden mirror sizes the editor to wrapped text, including on older WebViews. */
+  .wxc-title-grow::after, .wxc-title-grow textarea {
+    grid-area: 1 / 1;
+    box-sizing: border-box;
+    min-width: 0;
+    padding: 7px 10px;
+    border: 1px solid var(--glass-line);
+    border-radius: 8px;
+    font: 600 18px/1.4 system-ui, sans-serif;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+  }
+  .wxc-title-grow::after {
+    content: attr(data-value) ' ';
+    visibility: hidden;
+  }
+  .wxc-title-grow textarea {
+    width: 100%;
+    resize: none;
+    color: var(--glass-ink);
+    background: var(--glass-control-fill);
+  }
+  .wxc-digest-toggle {
+    grid-area: 1 / 2;
+    min-height: 34px;
+    padding: 0 8px;
+    border: 0;
+    border-radius: 6px;
+    background: transparent;
+    color: var(--glass-ink);
+    font: inherit;
+    font-size: 13px;
+    cursor: pointer;
+  }
+  .wxc-digest-toggle:focus-visible, .wxc-title-grow textarea:focus-visible {
+    outline: 2px solid var(--glass-focus);
+    outline-offset: 1px;
   }
   .wxc-theme-card {
     width: 108px;

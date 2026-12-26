@@ -10,7 +10,7 @@ const { createPersonalPreview } = require('./serve-personal-workspace.cjs');
 const directory = path.resolve(__dirname, '../../../.local/personal-documents-qa');
 
 async function choose(page, label, option) {
-  await page.getByRole('button', { name: label, exact: true }).click();
+  await page.getByRole('combobox', { name: label, exact: true }).click();
   await page.getByRole('option', { name: option, exact: true }).click();
 }
 async function download(page, label, name) {

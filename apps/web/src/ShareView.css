@@ -326,7 +326,10 @@ video.sv-media {
   aspect-ratio: auto;
 }
 
-.share-photo.is-masonry img { height: auto; }
+.share-photo.is-masonry img {
+  height: auto;
+  aspect-ratio: auto 4 / 3;
+}
 .share-photo.is-single,
 .share-photo.is-masonry.is-single { width: min(100%, 980px); height: auto; margin: 0; aspect-ratio: auto; }
 .share-photo.is-single img { width: 100%; height: auto; max-height: 68dvh; object-fit: contain; }

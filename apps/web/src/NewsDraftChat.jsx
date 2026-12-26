@@ -55,23 +55,42 @@ export default function NewsDraftChat({ article, storageKey, disabled, onApply, 
     else if (!selection && openReason.current === 'selection') setOpen(false);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selection]);
+  const anchorRef = React.useRef(anchor);
+  const panelHeight = React.useRef(0);
+  anchorRef.current = anchor;
+  const place = React.useCallback(() => {
+    const viewport = window.visualViewport;
+    const next = floatingPosition(anchorRef.current, { height: panelHeight.current, width: 420 }, {
+      width: viewport?.width || innerWidth, height: viewport?.height || innerHeight,
+      left: viewport?.offsetLeft || 0, top: viewport?.offsetTop || 0,
+    });
+    setPosition(previous => previous.left === next.left && previous.top === next.top
+      && previous.width === next.width && previous.maxHeight === next.maxHeight ? previous : next);
+  }, []);
   React.useLayoutEffect(() => {
     if (!open) return undefined;
-    const place = () => {
-      const viewport = window.visualViewport;
-      setPosition(floatingPosition(anchor, { height: panel.current?.getBoundingClientRect().height, width: 420 }, {
-        width: viewport?.width || innerWidth, height: viewport?.height || innerHeight,
-        left: viewport?.offsetLeft || 0, top: viewport?.offsetTop || 0,
-      }));
+    const element = panel.current;
+    const viewport = window.visualViewport;
+    panelHeight.current = element.getBoundingClientRect().height;
+    let frame;
+    const schedule = () => {
+      if (frame != null) return;
+      frame = requestAnimationFrame(() => { frame = null; place(); });
     };
-    place();
-    const observer = new ResizeObserver(place); if (panel.current) observer.observe(panel.current);
-    window.addEventListener('resize', place); window.visualViewport?.addEventListener('resize', place);
+    const observer = new ResizeObserver(([entry]) => {
+      const height = entry.borderBoxSize?.[0]?.blockSize ?? element.offsetHeight;
+      if (height === panelHeight.current) return;
+      panelHeight.current = height;
+      schedule();
+    });
+    observer.observe(element, { box: 'border-box' });
+    window.addEventListener('resize', schedule); viewport?.addEventListener('resize', schedule);
+    viewport?.addEventListener('scroll', schedule);
     const outside = event => { if (!panel.current?.contains(event.target)) setOpen(false); };
     const escape = event => { if (event.key === 'Escape') setOpen(false); };
     let scrollX = window.scrollX, scrollY = window.scrollY;
     const scroll = event => {
-      if (panel.current?.contains(event.target)) return;
+      if (event.target instanceof Node && panel.current?.contains(event.target)) return;
       const dx = window.scrollX - scrollX, dy = window.scrollY - scrollY;
       scrollX = window.scrollX; scrollY = window.scrollY;
       if (dx || dy) setAnchor(previous => previous ? { x: previous.x - dx, top: previous.top - dy, bottom: previous.bottom - dy } : previous);
@@ -79,10 +98,13 @@ export default function NewsDraftChat({ article, storageKey, disabled, onApply, 
     document.addEventListener('pointerdown', outside); document.addEventListener('keydown', escape);
     document.addEventListener('scroll', scroll, true);
     return () => {
-      observer.disconnect(); window.removeEventListener('resize', place); window.visualViewport?.removeEventListener('resize', place);
+      observer.disconnect(); cancelAnimationFrame(frame);
+      window.removeEventListener('resize', schedule); viewport?.removeEventListener('resize', schedule);
+      viewport?.removeEventListener('scroll', schedule);
       document.removeEventListener('pointerdown', outside); document.removeEventListener('keydown', escape); document.removeEventListener('scroll', scroll, true);
     };
-  }, [open, anchor]);
+  }, [open, place]);
+  React.useLayoutEffect(() => { if (open) place(); }, [open, anchor, place]);
   React.useEffect(() => { alive.current = true; return () => { alive.current = false; }; }, []);
   const remember = React.useCallback(value => {
     if (!storageKey) return;

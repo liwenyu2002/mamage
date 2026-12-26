@@ -1,0 +1,22 @@
+.news-word-photos { margin: 14px 0; padding-block: 12px; border-block: 1px solid var(--app-line); font-size: 13px; }
+.news-word-heading { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px; }
+.news-word-photos p { margin: 8px 0; color: var(--app-muted); line-height: 1.5; }
+.news-word-compare { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; align-items: center; margin: 10px 0; }
+.news-word-compare img { width: 100%; height: clamp(90px, 16dvh, 154px); object-fit: contain; background: var(--app-hover); border-radius: 9px; }
+.news-word-compare p { max-height: 112px; overflow: auto; overflow-wrap: anywhere; }
+.news-word-candidates {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(74px, 1fr));
+  gap: 6px;
+  margin-inline: -3px;
+  padding: 3px;
+  max-height: 144px;
+  overflow-y: auto;
+  scroll-padding: 3px;
+  scroll-snap-type: y proximity;
+  overscroll-behavior: contain;
+}
+.news-word-candidates button { position: relative; scroll-snap-align: start; background: color-mix(in srgb, currentColor 7%, transparent); height: 66px; padding: 0; border: 0; cursor: pointer; border-radius: 8px; overflow: hidden; }
+.news-word-candidates button[aria-pressed="true"] { outline: 2px solid currentColor; outline-offset: 1px; }
+.news-word-candidates img { display: block; width: 100%; height: 100%; object-fit: contain; }
+.news-word-candidates span { position: absolute; display: flex; right: 3px; bottom: 3px; padding: 2px 6px; font-size: 11px; color: white; background: rgb(0 0 0 / 72%); border-radius: 10px; }

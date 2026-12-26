@@ -9,6 +9,7 @@ import {
   GlassMenuSeparator,
 } from './components/liquid-glass/glass-menu';
 import './MediaStudioNav.css';
+import { setMediaStudioStationSlot } from './mediaStudioStationSlot';
 
 export default function MediaStudioNav({ platforms, active, onSelect, onPreload }) {
   const menuLabelId = React.useId();
@@ -58,6 +59,7 @@ export default function MediaStudioNav({ platforms, active, onSelect, onPreload 
           </GlassMenuRadioGroup>
         </GlassDropdownMenuContent>
       </GlassDropdownMenu>
+      <div className="media-studio-station-slot" ref={setMediaStudioStationSlot} />
     </nav>
   );
 }

@@ -41,6 +41,7 @@ export function getUploadPhaseLabel(phase, status) {
   if (phase === 'video-processing') return '处理视频';
   if (phase === 'processing') return '服务器处理中';
   if (phase === 'completing') return '等待服务器确认';
+  if (phase === 'retry-wait') return '等待重试';
   if (phase === 'fallback') return '切换上传通道';
   return '等待';
 }
@@ -187,6 +188,7 @@ export function reduceUploadProgress(prev, event) {
     phase: nextPhase,
     status: nextStatus,
     error: event.error || existing.error,
+    cancelRetry: nextPhase === 'retry-wait' ? event.cancelRetry : undefined,
     uploadStartedAt,
     updatedAt: now,
   };

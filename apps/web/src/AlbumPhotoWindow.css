@@ -1,0 +1,19 @@
+.album-photo-window {
+  position: relative;
+  overflow-anchor: none;
+}
+
+.album-photo-window--flat {
+  grid-column: 1 / -1;
+  display: grid;
+  grid-template-columns: inherit;
+  gap: inherit;
+}
+
+.album-photo-window--masonry .detail-photo,
+.album-photo-window--masonry .detail-photo > div,
+.album-photo-window--masonry .detail-photo-open,
+.album-photo-window--masonry .detail-video-thumb,
+.album-photo-window--masonry .detail-photo img {
+  height: 100%;
+}

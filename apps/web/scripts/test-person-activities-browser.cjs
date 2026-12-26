@@ -184,6 +184,43 @@ async function verifyAccess(browser, app) {
   await finish();
 }
 
+async function verifyRevocation(browser, app) {
+  const { page, open, state, panel, toggle, calls, finish } = await setup(browser, app);
+  const extra = { id: 99, name: '从未显示的活动', photoCount: 1, reports: [], albums: [] };
+  state.activities = () => ({ json: { events: [event, ...[2, 3].map(id => ({ ...extra, id, name: '活动' + id })), extra] },
+    headers: { 'cache-control': 'private, no-store' } });
+  await open();
+  await toggle.click();
+  await panel.getByText(event.name).waitFor();
+  assert.equal(await panel.getByText(extra.name).count(), 0);
+
+  const revoked = Promise.withResolvers();
+  state.activities = () => revoked.promise;
+  const requested = page.waitForRequest('**/events?personId=1');
+  await panel.getByRole('button', { name: '显示更多活动' }).click();
+  assert.equal((await requested).headers()['x-mamage-unit-id'], '11');
+  await page.evaluate(() => {
+    document.dispatchEvent(new Event('visibilitychange'));
+    document.dispatchEvent(new Event('visibilitychange'));
+  });
+  assert.equal(calls.length, 2, 'a pending recheck coalesces other visible refreshes');
+  assert.equal(await panel.getByRole('article').count(), 0);
+  revoked.resolve({ status: 403, json: { code: 'FACE_SEARCH_GRANT_REQUIRED' } });
+  await panel.getByText('暂无权限查看相关活动').waitFor();
+  assert.equal(await panel.getByText(extra.name).count(), 0);
+
+  await page.evaluate(() => {
+    Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'hidden' });
+    document.dispatchEvent(new Event('visibilitychange'));
+    Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' });
+    document.dispatchEvent(new Event('visibilitychange'));
+  });
+  await panel.getByText('暂无权限查看相关活动').waitFor();
+  assert.equal(calls.length, 3);
+  assert.equal(await panel.getByRole('article').count(), 0);
+  await finish();
+}
+
 async function verifySwitch(browser, app, changeWorkspace) {
   // /users/me initially selects 11. A later workspace response may replace it.
   const workspace = Promise.withResolvers(), old = Promise.withResolvers();
@@ -219,6 +256,7 @@ async function verifySwitch(browser, app, changeWorkspace) {
   try {
     await verifyDetails(browser, app);
     await verifyAccess(browser, app);
+    await verifyRevocation(browser, app);
     await verifySwitch(browser, app, false);
     await verifySwitch(browser, app, true);
     console.log('Person activities browser checks passed');

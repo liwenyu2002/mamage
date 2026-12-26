@@ -1,4 +1,9 @@
 import { createClientRequestId } from './clientRequestId';
+import { readDraftSnapshot as readLocalDraftSnapshot } from './localDraftSnapshot';
+
+export function workflowKey(userId, workspaceId) {
+  return userId ? `mamage.wechat.workflow.v1:${userId}:${workspaceId || 'legacy'}` : null;
+}
 
 export function wechatDraftKey(userId, workspaceId) {
   return userId ? `wechat-composer-draft.v2:${userId}:${workspaceId || 'legacy'}` : null;
@@ -17,7 +22,13 @@ export function hasWechatDraft(draft) {
   return Boolean(draft && (String(draft.title || '').trim() || draft.doc?.length || draft.markdown));
 }
 
-export { readDraftSnapshot, removeDraftSnapshot } from './localDraftSnapshot';
+export function readDraftSnapshot(key) {
+  // The original global record has no account or workspace provenance.
+  if (key === 'wechat-composer-draft') return { key, raw: null, draft: null };
+  return readLocalDraftSnapshot(key);
+}
+
+export { removeDraftSnapshot } from './localDraftSnapshot';
 
 export { createClientRequestId as newArticleId };
 

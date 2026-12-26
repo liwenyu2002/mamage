@@ -244,8 +244,8 @@ async function previousSelectionAndKeyboard(browser, base, images) {
     await page.keyboard.press('Space');
     assert.equal(await mark(page, 113).getAttribute('aria-pressed'), 'false');
     await button(page, '存入中转站').click();
-    await page.waitForFunction(() => JSON.parse(localStorage.getItem('photo-transfer-selection:7') || '[]').length === 2);
-    assert.deepEqual(await page.evaluate(() => JSON.parse(localStorage.getItem('photo-transfer-selection:7')).map(item => Number(item.id))), [104, 127]);
+    await page.waitForFunction(() => JSON.parse(localStorage.getItem('photo-transfer-selection:7:unknown:1') || '[]').length === 2);
+    assert.deepEqual(await page.evaluate(() => JSON.parse(localStorage.getItem('photo-transfer-selection:7:unknown:1')).map(item => Number(item.id))), [104, 127]);
     await button(page, '转到相册').click();
     const transfer = page.getByRole('dialog', { name: '转到相册' });
     await transfer.getByText(targets[0].name).click();
@@ -277,13 +277,14 @@ async function filters(browser, base, images) {
     assert.equal(new URL(page.url()).searchParams.get('q'), '现场');
     await button(page, '打开功能').click();
     assert.equal(await page.getByRole('checkbox', { name: '只看我上传的' }).isChecked(), true);
-    await button(page, '只看视频 0').click();
+    const videoFilter = page.getByRole('radio', { name: '只看视频 0', exact: true });
+    await videoFilter.click();
     await openReview(page);
     await review(page).getByText('当前只看视频。返回相册可调整筛选。').waitFor();
     assert.equal(await button(page, '全选').isDisabled(), true);
     await button(page, '返回相册').click();
     await button(page, '打开功能').click();
-    assert.equal(await button(page, '只看视频 0').getAttribute('aria-pressed'), 'true');
+    assert.equal(await videoFilter.getAttribute('aria-checked'), 'true');
     assert.deepEqual(state.errors, []);
   } finally { await context.close(); }
 }

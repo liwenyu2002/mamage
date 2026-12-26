@@ -1,7 +1,6 @@
 // src/ProjectCard.jsx
 import React from 'react';
 import { fetchProjectPreviews, PROJECT_PREVIEW_LIMIT } from './services/projectPreviewService';
-import { warmProjectPreviewImages } from './services/projectPreviewWarmup';
 import { resolveAssetUrl } from './services/request';
 import { pickProjectPreviewSrc as pickThumbSrc, projectPreviewSourceKey, findProjectPreviewPhotoId } from './utils/projectPreviewPhotos';
 import { IconGridView, IconListView, IconSimilarStack, IconStar } from './ui/icons';
@@ -66,6 +65,9 @@ function ProjectCard({
   cover = null,
   thumbnails = [],
   previewPhotos = [],
+  previewSeeded = false,
+  allowLegacyPreviewFallback = !previewSeeded,
+  previewVersion = '',
   importStatus,
   previewScope,
   previewsEnabled = true,
@@ -105,7 +107,13 @@ function ProjectCard({
   const [isVisible, setIsVisible] = React.useState(false);
   const cardRef = React.useRef(null);
   const emptyAlbum = count != null && Number(count) === 0;
-  const previewRevision = `${updatedAt || ''}:${count ?? ''}`;
+  const canExtendSeed = previewSeeded && previewPhotos.length > 0 &&
+    (count == null || Number(count) > previewPhotos.length);
+  const seedKey = previewSeeded
+    ? [projectPreviewSourceKey(resolvedMain), ...previewPhotos.map(photo => `${photo?.id}:${projectPreviewSourceKey(pickThumbSrc(photo))}`)].join(',')
+    : '';
+  const previewRevision = `${previewVersion}:${updatedAt || ''}:${count ?? ''}:${seedKey}`;
+  const shouldFetchPreviews = previewSeeded ? previewExpanded && canExtendSeed : isVisible || previewExpanded;
 
   React.useEffect(() => {
     setDiverseThumbs(null);
@@ -116,12 +124,12 @@ function ProjectCard({
   }, [id, previewRevision, previewScope?.userId, previewScope?.unitId, previewScope?.organizationId]);
 
   React.useEffect(() => {
-    if (!previewsEnabled || (!isVisible && !previewExpanded) || !id || emptyAlbum || diverseThumbs !== null
+    if (!previewsEnabled || !shouldFetchPreviews || !id || emptyAlbum || diverseThumbs !== null
       || (selectionMode && resolvedMain)) return undefined;
     let cancelled = false;
     const timer = setTimeout(() => {
       setPreviewLoading(true);
-      fetchProjectPreviews(id, { scope: previewScope, revision: previewRevision }).then(list => {
+      fetchProjectPreviews(id, { scope: previewScope, revision: previewRevision, allowLegacyFallback: allowLegacyPreviewFallback }).then(list => {
         if (cancelled) return;
         const buttons = [...(thumbGridRef.current?.querySelectorAll('button') || [])];
         const focusedIndex = buttons.indexOf(document.activeElement);
@@ -130,7 +138,7 @@ function ProjectCard({
       }).catch(() => {}).finally(() => { if (!cancelled) setPreviewLoading(false); });
     }, previewExpanded ? 0 : 240);
     return () => { cancelled = true; clearTimeout(timer); setPreviewLoading(false); };
-  }, [id, isVisible, emptyAlbum, selectionMode, resolvedMain, previewExpanded, diverseThumbs, previewRevision, previewScope, previewsEnabled]);
+  }, [id, shouldFetchPreviews, emptyAlbum, selectionMode, resolvedMain, previewExpanded, diverseThumbs, previewRevision, previewScope, previewsEnabled, allowLegacyPreviewFallback]);
 
   React.useLayoutEffect(() => {
     if (restorePreviewFocus.current === null) return;
@@ -196,8 +204,9 @@ function ProjectCard({
   };
   const representatives = uniqueSources((diverseThumbs || []).map(item => resolveAssetUrl(pickThumbSrc(item))));
   const coverSrc = resolvedMain || pickByMaxId() || normalizedThumbnails[0];
+  const firstPreviews = [...normalizedThumbnails, ...normalizedImages];
   const previewSources = emptyAlbum ? [] : uniqueSources([coverSrc,
-    ...(representatives.length ? representatives : [...normalizedThumbnails, ...normalizedImages]),
+    ...(previewSeeded ? [...firstPreviews, ...representatives] : representatives.length ? representatives : firstPreviews),
   ]).slice(0, PROJECT_PREVIEW_LIMIT + 1);
   const others = previewSources.slice(1, PROJECT_PREVIEW_LIMIT + 1);
   const visiblePreviewCount = previewExpanded ? others.length : Math.min(3, others.length);
@@ -208,20 +217,7 @@ function ProjectCard({
   const coverSources = uniqueSources([previewSources[0], activeSource]);
   const visibleCover = loadedMap[activeSource] ? activeSource : previewSources[0];
   const closePreview = () => { setPreviewExpanded(false); setHoverPreview(null); };
-  const warmupKey = others.join('\n');
-  React.useEffect(() => {
-    if ((!isVisible && !previewExpanded) || selectionMode || !warmupKey) return undefined;
-    const controller = new AbortController();
-    warmProjectPreviewImages(warmupKey.split('\n'), { signal: controller.signal }).then(sources => {
-      if (controller.signal.aborted || !sources.length) return;
-      setLoadedMap(previous => {
-        if (sources.every(src => previous[src])) return previous;
-        return { ...previous, ...Object.fromEntries(sources.map(src => [src, true])) };
-      });
-    });
-    return () => controller.abort();
-  }, [warmupKey, isVisible, previewExpanded, selectionMode]);
-
+  const expandFromCover = previewsEnabled && canExtendSeed && !others.length && !selectionMode;
   const activityDate = eventDate || startDate;
   const cardDate = activityDate || createdAt || date;
   const dateLabel = activityDate ? '开展于' : createdAt ? '创建于' : '';
@@ -237,8 +233,13 @@ function ProjectCard({
   };
 
   return (
-    <article className="project-card project-card--visual" ref={cardRef} aria-label={title}>
-      <button type="button" className="project-card__open" onClick={onClick} aria-label={`打开相册 ${title}`}>
+    <article className="project-card project-card--visual" ref={cardRef} aria-label={title}
+      onPointerLeave={previewSeeded ? () => {
+        if (!thumbGridRef.current?.contains(document.activeElement) || !document.activeElement?.matches(':focus-visible')) closePreview();
+      } : undefined}>
+      <button type="button" className="project-card__open" onClick={onClick} aria-label={`打开相册 ${title}`}
+        onPointerEnter={expandFromCover ? event => { if (event.pointerType === 'mouse') setPreviewExpanded(true); } : undefined}
+        onFocus={expandFromCover ? event => { if (event.target.matches(':focus-visible')) setPreviewExpanded(true); } : undefined}>
         <span className="project-card__cover-image" id={mediaId} data-active-preview={activeIndex}>
           {coverSources.map((src) => <img key={src} src={src} alt="" loading="lazy" decoding="async" draggable={false}
             className={`project-card__img${loadedMap[src] ? ' is-ready' : ''}${src === visibleCover ? ' is-active' : ''}`}
@@ -274,7 +275,7 @@ function ProjectCard({
             if (onPreviewOpen) onPreviewOpen({ photoId, src });
             else onClick?.();
           }}>
-          <img src={index < 3 || previewExpanded || (isVisible && loadedMap[src]) ? src : undefined} data-preview-src={src} alt="" loading={loadedMap[src] || previewExpanded ? 'eager' : 'lazy'} decoding="async" draggable={false}
+          <img src={index < visiblePreviewCount ? src : undefined} data-preview-src={src} alt="" loading={previewExpanded ? 'eager' : 'lazy'} decoding="async" draggable={false}
             className={`project-card__img${loadedMap[src] ? ' is-ready' : ''}`}
             onLoad={() => markLoaded(src)} onError={() => markFailed(src)} />
         </button>)}

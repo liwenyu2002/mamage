@@ -49,8 +49,7 @@ function toneFixture() {
     './services/sessionToken': session,
     './services/request': transport,
     './ui/icons': {},
-    'react-image-crop': {},
-    'react-image-crop/dist/ReactCrop.css': {},
+    './useMediaViewerModule': {},
     './utils/photoGeometry': {},
     './utils/photoAdjustments': {
       getToneAdjustmentKey: JSON.stringify,
@@ -114,6 +113,7 @@ function photoService(request) {
     './sessionToken': {},
     './request': { request },
     './photoQueryService': {},
+    '../utils/clientRequestId': require('../src/utils/clientRequestId.js'),
     '../constants/videoUpload': {},
   });
 }

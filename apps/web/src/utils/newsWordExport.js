@@ -1,22 +1,19 @@
 import { getToken, assertCurrentSession } from '../services/sessionToken.js';
 import { downloadBlob } from './downloadBlob.js';
 import { readImageFile } from './imageFile.js';
+import { parseNewsMarkdown } from './newsMarkdown.js';
 // src/utils/newsWordExport.js
 // 「AI 创作矩阵」把渠道生成结果（title/subtitle/markdown）导出为 Word (.docx) 的独立工具模块。
 //
-// 约束与设计取舍：
-// - 只依赖已安装的 docx 包 + 浏览器原生 fetch/Image/Blob/URL API，不引入重型 markdown 解析器
-//   （markdown 解析只覆盖契约要求的 #/##/### 标题、![alt](PHOTO:id|url) 图片、- 列表、普通段落）。
-// - 纯解析逻辑 parseMarkdownBlocks 与浏览器专属逻辑（抓图/量尺寸/触发下载）拆开：前者不碰
-//   document/Image/fetch，可以在 Node 里直接 import 验证；后者依赖 DOM，只能在浏览器里跑，
-//   由 newsWordExport.selfcheck.js 明确跳过。
-// - WebP 和 AVIF 等可解码素材转为 PNG。取图失败时保留图题，并向调用方报告缺图数量。
+// WebP 和 AVIF 等可解码素材转为 PNG。取图失败时保留图题，并向调用方报告缺图数量。
 
 import {
   Document,
   Packer,
   Paragraph,
   TextRun,
+  ExternalHyperlink,
+  LevelFormat,
   ImageRun,
   HeadingLevel,
   AlignmentType,
@@ -33,6 +30,13 @@ const SIZE_TITLE = pt(22); // 二号
 const SIZE_SUBTITLE = pt(15); // 小三——契约未指定副标题字号，取标题与正文之间的层级
 const SIZE_BODY = pt(12); // 小四
 const SIZE_CAPTION = pt(9); // 小五
+
+const ORDERED_LIST_FORMATS = new Map([
+  ['a', LevelFormat.LOWER_LETTER],
+  ['A', LevelFormat.UPPER_LETTER],
+  ['i', LevelFormat.LOWER_ROMAN],
+  ['I', LevelFormat.UPPER_ROMAN],
+]);
 
 const GRAY = '808080';
 
@@ -101,47 +105,112 @@ function parseMarkdownBlocks(markdown) {
   return blocks;
 }
 
+function wordLink(href) {
+  if (!href?.trim()) return undefined;
+  try {
+    const url = new URL(href, typeof window === 'undefined' ? undefined : window.location.href);
+    return ['https:', 'http:', 'mailto:', 'tel:'].includes(url.protocol) ? url.href : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 // Read the prepared article in publication order, including inline images and imported figures.
 function articleWordBlocks(html) {
   const root = new DOMParser().parseFromString(html, 'text/html').body;
   const blocks = [];
-  let pending = '';
-  const flush = style => {
-    const text = pending.trim();
-    if (text) blocks.push({ ...style, text });
-    pending = '';
-  };
-  function visit(node, style) {
-    if (node.nodeType === 3) { pending += node.textContent; return; }
+  const numbering = [];
+  const paragraph = { type: 'paragraph' };
+  let pending = [];
+
+  function flush(style, includeMarker = false) {
+    const runs = pending;
+    pending = [];
+    while (runs.length && !runs[0].text.trim()) runs.shift();
+    while (runs.length && !runs.at(-1).text.trim()) runs.pop();
+    if (runs.length) {
+      runs[0].text = runs[0].text.trimStart();
+      runs.at(-1).text = runs.at(-1).text.trimEnd();
+    }
+    const { item, ...blockStyle } = style;
+    if (!runs.length && !(includeMarker && item && !item.emitted)) return;
+    const reference = item && !item.emitted ? item.reference : undefined;
+    blocks.push({ ...blockStyle, runs, reference, indent: item?.indent });
+    if (item) item.emitted = true;
+  }
+
+  function visit(node, style, list, href) {
+    if (node.nodeType === 3) {
+      const text = node.textContent;
+      if (pending.length && pending.at(-1).href === href) pending.at(-1).text += text;
+      else pending.push({ text, href });
+      return;
+    }
     if (node.nodeType !== 1) return;
     const tag = node.tagName;
+    if (['SCRIPT', 'STYLE', 'TEMPLATE'].includes(tag)) return;
+    if (tag === 'A') {
+      const target = wordLink(node.getAttribute('href'));
+      for (const child of node.childNodes) visit(child, style, list, target);
+      return;
+    }
+    if (tag === 'OL' || tag === 'UL') {
+      flush(style, true);
+      const ordered = tag === 'OL';
+      const reversed = ordered && node.reversed;
+      let next = ordered ? node.start : 1;
+      if (reversed && !node.hasAttribute('start')) {
+        next = Array.from(node.children).filter(child => child.tagName === 'LI').length;
+      }
+      const format = ordered ? ORDERED_LIST_FORMATS.get(node.getAttribute('type')) ?? LevelFormat.DECIMAL : LevelFormat.BULLET;
+      const nested = { ordered, reversed, format, next, indent: (list?.indent || 0) + 480 };
+      for (const child of node.children) visit(child, paragraph, nested, href);
+      return;
+    }
+    if (tag === 'LI' && list) {
+      const value = list.ordered && node.hasAttribute('value') ? node.value : list.next;
+      if (!list.reference || value !== list.next || list.reversed) {
+        list.reference = `article-list-${numbering.length}`;
+        numbering.push({ reference: list.reference, levels: [{
+          level: 0, start: value, format: list.format,
+          text: list.ordered ? '%1.' : '•', alignment: AlignmentType.LEFT,
+          style: { paragraph: { indent: { left: list.indent, hanging: 240 } } },
+        }] });
+      }
+      list.next = value + (list.reversed ? -1 : 1);
+      const itemStyle = { type: 'listItem', item: { reference: list.reference, indent: list.indent } };
+      for (const child of node.childNodes) visit(child, itemStyle, list, href);
+      flush(itemStyle, true);
+      return;
+    }
     if (tag === 'IMG') {
-      flush(style);
+      flush(style, true);
       const figure = node.closest('figure');
       const caption = figure?.querySelectorAll('img').length === 1 && figure.querySelector(':scope > figcaption');
-      blocks.push({ type: 'image', alt: node.getAttribute('alt') || '', caption: caption?.textContent || '',
-        url: node.getAttribute('src') || null });
+      const src = node.getAttribute('src') || '';
+      const photoId = /^PHOTO:(.+)$/i.exec(src)?.[1] ?? null;
+      blocks.push({ type: 'image', alt: node.getAttribute('alt') || '', caption: figure ? caption?.textContent || '' : undefined,
+        photoId, url: photoId ? null : src || null });
       return;
     }
     if (tag === 'FIGCAPTION' && node.parentElement?.querySelectorAll('img').length === 1) return;
     if (tag === 'BR') { flush(style); return; }
     if (tag === 'PRE') {
-      flush(style);
+      flush(style, true);
       for (const text of node.textContent.trimEnd().split('\n')) blocks.push({ type: 'paragraph', text });
       return;
     }
-    const isBlock = /^(?:H[1-6]|P|DIV|SECTION|BLOCKQUOTE|UL|OL|LI|FIGURE|FIGCAPTION|TR)$/.test(tag);
+    const isBlock = /^(?:H[1-6]|P|DIV|SECTION|BLOCKQUOTE|FIGURE|FIGCAPTION|TR)$/.test(tag);
     if (isBlock) flush(style);
-    const blockStyle = /^H[1-6]$/.test(tag) ? { type: 'heading', level: Number(tag[1]) }
-      : tag === 'LI' ? { type: 'listItem' } : style;
-    for (const child of node.childNodes) visit(child, blockStyle);
+    const blockStyle = /^H[1-6]$/.test(tag) && !style.item ? { type: 'heading', level: Number(tag[1]) } : style;
+    for (const child of node.childNodes) visit(child, blockStyle, list, href);
     if (isBlock) flush(blockStyle);
-    else if (tag === 'TD' || tag === 'TH') pending += '\t';
+    else if (tag === 'TD' || tag === 'TH') pending.push({ text: '\t' });
   }
-  const paragraph = { type: 'paragraph' };
+
   visit(root, paragraph);
   flush(paragraph);
-  return blocks;
+  return { blocks, numbering };
 }
 
 // ============================================================
@@ -201,30 +270,29 @@ function sanitizeFileName(name) {
 // 3. docx 段落构建
 // ============================================================
 
+function wordRuns(block, style) {
+  return (block.runs || [{ text: block.text }]).map(({ text, href }) => {
+    if (!href) return new TextRun({ text, ...style });
+    return new ExternalHyperlink({ link: href, children: [new TextRun({ text, ...style, style: 'Hyperlink' })] });
+  });
+}
+
 function headingParagraph(block) {
   const levelMap = { 1: HeadingLevel.HEADING_1, 2: HeadingLevel.HEADING_2, 3: HeadingLevel.HEADING_3 };
   const sizeMap = { 1: pt(18), 2: pt(16), 3: pt(14) };
   return new Paragraph({
     heading: levelMap[block.level] || HeadingLevel.HEADING_3,
     spacing: { before: 240, after: 120 },
-    children: [
-      new TextRun({ text: block.text, bold: true, font: FONT_HEI, size: sizeMap[block.level] || pt(14) }),
-    ],
+    children: wordRuns(block, { bold: true, font: FONT_HEI, size: sizeMap[block.level] || pt(14) }),
   });
 }
 
-function bodyParagraph(text) {
+function bodyParagraph(block) {
   return new Paragraph({
-    spacing: { line: 360, lineRule: LineRuleType.AUTO, after: 120 },
-    children: [new TextRun({ text, font: FONT_SONG, size: SIZE_BODY })],
-  });
-}
-
-function listItemParagraph(text) {
-  return new Paragraph({
-    spacing: { line: 360, lineRule: LineRuleType.AUTO, after: 60 },
-    indent: { left: 480 },
-    children: [new TextRun({ text: `• ${text}`, font: FONT_SONG, size: SIZE_BODY })],
+    spacing: { line: 360, lineRule: LineRuleType.AUTO, after: block.type === 'listItem' ? 60 : 120 },
+    numbering: block.reference ? { reference: block.reference, level: 0 } : undefined,
+    indent: !block.reference && block.indent ? { left: block.indent } : undefined,
+    children: wordRuns(block, { font: FONT_SONG, size: SIZE_BODY }),
   });
 }
 
@@ -255,7 +323,7 @@ async function buildImageParagraphs(block, photosMap, captions, onImageUnavailab
     return paragraphs;
   } catch {
     onImageUnavailable?.();
-    return [bodyParagraph('【配图待补：' + (captionText || block.photoId || '未命名') + '】')];
+    return [bodyParagraph({ text: '【配图待补：' + (captionText || block.photoId || '未命名') + '】' })];
   }
 }
 
@@ -282,9 +350,10 @@ async function exportNewsDocx({ title, subtitle, html, markdown, photosMap = {},
   }
 
   const session = getToken();
-  const blocks = typeof html === 'string' ? articleWordBlocks(html) : parseMarkdownBlocks(markdown);
+  const { blocks, numbering } = articleWordBlocks(typeof html === 'string' ? html : parseNewsMarkdown(markdown));
   const children = [
     new Paragraph({
+      heading: HeadingLevel.TITLE,
       alignment: AlignmentType.CENTER,
       spacing: { after: 120 },
       children: [new TextRun({ text: title || '未命名文档', bold: true, font: FONT_HEI, size: SIZE_TITLE })],
@@ -307,10 +376,8 @@ async function exportNewsDocx({ title, subtitle, html, markdown, photosMap = {},
     } else if (block.type === 'image') {
       assertCurrentSession(session);
       children.push(...(await buildImageParagraphs(block, photosMap, captions, onImageUnavailable)));
-    } else if (block.type === 'listItem') {
-      children.push(listItemParagraph(block.text));
     } else {
-      children.push(bodyParagraph(block.text));
+      children.push(bodyParagraph(block));
     }
   }
 
@@ -324,7 +391,12 @@ async function exportNewsDocx({ title, subtitle, html, markdown, photosMap = {},
     );
   }
 
-  const doc = new Document({ sections: [{ children }] });
+  const doc = new Document({
+    // Use the semantic Title style without its default 28 pt size on the paragraph mark.
+    styles: { default: { title: { run: {} } } },
+    numbering: { config: numbering },
+    sections: [{ children }],
+  });
   const blob = await Packer.toBlob(doc);
   assertCurrentSession(session);
   downloadBlob(blob, `${sanitizeFileName(title)}.docx`);

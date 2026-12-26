@@ -57,16 +57,23 @@ function harness({ failAllCompletions = false, failThumbnail = false } = {}) {
   Object.assign(batch.context, {
     DEFAULT_UPLOAD_CONCURRENCY: 1,
     mapConcurrent: require('../../server/lib/editor_shared/mapConcurrent.mjs').mapConcurrent,
-    normalizeUploadPayload: payload => ({file:payload.file, fields:payload, formData:payload}),
+    FormData, AbortController, getToken: () => null, sessionHeaders: () => ({}), assertCurrentSession() {},
+    createClientRequestId: require('../src/utils/clientRequestId.js').createClientRequestId,
+    normalizeUploadPayload: payload => ({file:payload.file, fields:payload, formData:new FormData()}),
     getUploadFileLimitError: () => null, getUnsupportedReason: () => null,
     getUploadApiBase: async () => '', isVideoFile: () => false, canTryDirectUpload: () => true,
     readErrorBody: () => null,
     putSignedObject: async () => { throw Object.assign(new Error('Network error during upload'), { status: 0 }); },
     uploadViaApi: async () => ({ id: ++proxyWrites }),
   });
-  loadPhotoService(batch.context, ['isDirectUploadUnavailable', 'uploadPhotos', 'uploadPhotoFiles']);
+  loadPhotoService(batch.context, [
+    'ordinaryPhotoRequests', 'resetPhotoUploadIntent', 'photoUploadScope', 'matchingPhotoUploadIntent', 'assertPhotoUploadScope',
+    'isRetryablePhotoUploadError', 'MAX_PHOTO_RETRY_WAIT_MS', 'photoRetryAfterMs', 'waitForPhotoRetry', 'uploadOrdinaryPhoto', 'isDirectUploadUnavailable', 'uploadPhotos', 'uploadPhotoFiles',
+  ]);
   const files = [file, {...file, name: 'next.jpg'}];
-  assert.equal((await batch.context.uploadPhotoFiles(files, { projectId: 1 })).filter(item => item.status === 'fulfilled').length, 2);
+  const outcomes = await batch.context.uploadPhotoFiles(files, { projectId: 1 });
+  assert.equal(outcomes.filter(item => item.status === 'fulfilled').length, 2,
+    outcomes.map(item => item.error?.stack || item.status).join('\n'));
   assert.equal(batch.calls.filter(call => call.route.endsWith('/init')).length, 1, 'one unreachable direct upload switches the rest of this batch to the server');
   await batch.context.uploadPhotoFiles([file], { projectId: 1 });
   assert.equal(batch.calls.filter(call => call.route.endsWith('/init')).length, 2, 'a new batch can try direct upload again');
@@ -115,6 +122,12 @@ function harness({ failAllCompletions = false, failThumbnail = false } = {}) {
   xhr.onload();
   assert.equal((await success).status, 200);
   assert.equal(timers.size, 0, 'successful requests release their timer');
+  const cancellation = new AbortController();
+  const canceled = proxy.requestWithUploadProgress({ url: '/api/upload/photo', signal: cancellation.signal });
+  cancellation.abort();
+  await assert.rejects(canceled, { name: 'AbortError' });
+  assert.equal(xhr.aborted, true, 'explicit cancellation aborts the pending XHR');
+  assert.equal(timers.size, 0);
   const { requestDeadline } = await import('../src/services/requestDeadline.js');
   const requestedTimeouts = [];
   let lanRequests = 0;

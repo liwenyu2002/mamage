@@ -22,7 +22,7 @@ const repost = { reportKey: 'c'.repeat(64), title: suggestedEvent.name + '胜利
 const otherReport = { ...repost, reportKey: 'd'.repeat(64), title: '另一期报道', url: 'https://example.org/other', sourceLabel: undefined };
 const photoAlbum = { assetId: 12, projectId: 41, title: '论坛花絮', count: 4, version: 'v1',
   previews: [701, 702, 703, 704].map(id => ({ id, thumbUrl: `/p/related/${id}.jpg?size=thumb` })) };
-const dateAlbum = { assetId: 13, projectId: 42, title: '秋季论坛开幕式', count: 0, version: 'v2', previews: [] };
+const dateAlbum = { assetId: 13, projectId: 42, title: '秋季论坛开幕式', day: '2026-09-23', count: 0, version: 'v2', previews: [] };
 const anotherAlbum = { assetId: 12, projectId: 43, title: '论坛分会场' + 'A'.repeat(60), count: 2, version: 'v3' };
 const material = '论坛回顾\n来源 https://example.org/review';
 const coverKey = '1'.repeat(64), discussionKey = 'a'.repeat(64), missingKey = 'f'.repeat(64);
@@ -222,8 +222,15 @@ async function mockReader(page, data, { dark, layout }) {
     URL.revokeObjectURL = url => { window.revoked.push(url); revoke.call(URL, url); };
   }, dark);
   const album = origin + '/api/activity-assets/albums/8';
-  await page.route(album + '/article-photos', async route => {
-    const json = data.respond(new URL(route.request().url()), 'GET');
+  await page.route(url => url.href.split('?')[0] === album + '/article-photos', async route => {
+    const request = route.request();
+    const url = new URL(request.url());
+    if (url.search) {
+      assert.deepEqual(Object.fromEntries(url.searchParams), { cached: '1', assetId: '12' });
+      assert.equal(request.headers().authorization, 'Bearer reader-session');
+      assert.equal(request.headers()['x-mamage-unit-id'], '11');
+    }
+    const json = data.respond(url, 'GET');
     json.matches[0].imageMatches = { [coverKey]: 103, [discussionKey]: 101, [missingKey]: 3000 };
     await matches.promise;
     await route.fulfill({ json });
@@ -256,7 +263,7 @@ async function mockReader(page, data, { dark, layout }) {
       return route.fulfill({ json: { blocks: [], summary: '只有摘要的报道' } });
     }
     if (path === '/articles/12/images/' + coverKey) return route.fulfill(imageResponse);
-    if (path === '/articles/12/images/' + discussionKey) return route.fulfill({ status: 404 });
+    if (path === '/articles/12/images/' + discussionKey) return route.fulfill(imageResponse);
     if (path === '/articles/12/images/' + missingKey) return route.fulfill({ contentType: 'image/jpeg', body: 'broken' });
     return route.abort();
   });
@@ -282,9 +289,9 @@ async function mockRelated(page, data, { related, dark }) {
   }
   await page.route(api + relatedPath, async route => {
     data.calls.push({ method: route.request().method(), path: relatedPath });
-    const { pending, suggestions, hold, status = 200 } = reply;
+    const { pending, suggestions, retryAfterMs, hold, status = 200 } = reply;
     if (hold) await hold.promise;
-    await route.fulfill({ status, json: { pending, suggestions } });
+    await route.fulfill({ status, json: { pending, suggestions, retryAfterMs } });
   });
   await page.route(api + '/albums/8/articles/*/related-albums', route => {
     const req = route.request();
@@ -465,6 +472,7 @@ async function verifyRelatedRail(page, data, { width, dark }) {
   const date = second.getByRole('group', { name: dateAlbum.title });
   await photo.getByText('匹配 4 张配图').waitFor();
   await date.getByText('名称和日期吻合').waitFor();
+  assert.equal(await date.locator('time').getAttribute('datetime'), dateAlbum.day);
   assert.equal(relatedReads(data), 1);
   assert.equal(await rail.getByText('发现相关相册').count(), 2);
   assert.doesNotMatch(await rail.innerText(), /0 张|不属于本报道的相册/);
@@ -655,6 +663,21 @@ async function verifyRelatedPolling(page, data) {
   await page.clock.fastForward(9000);
   assert.equal(relatedReads(data), 7, 'collapsed sidebar stops polling');
 
+  data.related.pending = false;
+  data.related.retryAfterMs = 300000;
+  await read(() => toggle.click());
+  await page.clock.fastForward(290000);
+  await visibility(true);
+  await visibility(false);
+  assert.equal(relatedReads(data), 8, 'visibility changes must honor the deferred deadline');
+  data.related.suggestions = [dateAlbum];
+  await read(() => page.clock.fastForward(11000));
+  await rail.getByText(dateAlbum.title).waitFor();
+  await page.clock.fastForward(301000);
+  assert.equal(relatedReads(data), 9, 'only one deferred scan is polled per open view');
+  delete data.related.retryAfterMs;
+  await toggle.click();
+
   data.related.hold = Promise.withResolvers();
   data.related.pending = false;
   data.related.suggestions = [photoAlbum];
@@ -807,10 +830,10 @@ async function verifyReader(page, data, { width, dark }) {
   // Matching finishes after the first image has loaded. It must not restart the reader.
   data.showMatches();
   await button(reader, '预览本册照片：开幕现场').getByText('本册').waitFor();
+  await reader.locator('figure').nth(1).scrollIntoViewIfNeeded();
   const photo = button(reader, '预览本册照片：圆桌交流');
-  await photo.scrollIntoViewIfNeeded();
-  await photo.getByText('本册 · 缩略图').waitFor();
-  assert.match(await photo.locator('img').getAttribute('src'), /101\.jpg/);
+  await photo.getByText('本册', { exact: true }).waitFor();
+  assert.match(await photo.locator('img').getAttribute('src'), /^blob:/);
   await reader.locator('figure').last().scrollIntoViewIfNeeded();
   await reader.locator('figure').last().getByText('配图暂时无法显示').waitFor();
   assert.equal(await reader.getByRole('button', { name: /^预览本册照片/ }).count(), 2);
@@ -852,6 +875,7 @@ async function verifyReader(page, data, { width, dark }) {
   const second = page.getByRole('dialog', { name: hint.title });
   await button(list, hint.title).click();
   await second.getByRole('alert').waitFor();
+  assert.equal(await second.getByRole('link', { name: '打开原文' }).count(), 0);
   await button(second, '重试').click();
   await second.getByText('只有摘要的报道').waitFor();
   assert.ok(await focused(second.locator('.mamage-modal-body')));

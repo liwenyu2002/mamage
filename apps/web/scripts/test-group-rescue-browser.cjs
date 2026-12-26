@@ -45,7 +45,7 @@ test('the private result opens source originals and rechecks them on reload', as
       const errors = [];
       await context.addInitScript(() => {
         localStorage.setItem('mamage_jwt_token', 'isolated-group-rescue-editor');
-        localStorage.setItem('photo-transfer-selection:7', JSON.stringify(
+        localStorage.setItem('photo-transfer-selection:7:unknown:legacy', JSON.stringify(
           [1, 2, 4].map(id => ({ id, url: '/api/image/fixture-' + id + '.png', type: 'normal' }))
         ));
       });

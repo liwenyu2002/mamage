@@ -150,7 +150,7 @@ async function main() {
         const hierarchical = await page.evaluate(key => JSON.parse(localStorage.getItem(key)).channelContent.wechat_article.markdownText, draftKey);
         await page.getByText('源码与导出', { exact: true }).click();
         await page.getByRole('textbox', { name: '稿件正文', exact: true }).fill(hierarchical + '\n\n# 现场记录\n\n## 项目交流\n\n### 讨论要点\n\n围绕原有活动材料整理。');
-        await page.getByRole('button', { name: '备份内容稿', exact: true }).click();
+        await page.getByRole('button', { name: '保存内容稿备份', exact: true }).click();
         await page.getByText('内容稿已备份', { exact: true }).waitFor();
         await page.getByRole('button', { name: '确认内容，选择样式', exact: true }).click();
         const frozen = await page.evaluate(key => JSON.parse(localStorage.getItem(key)).confirmed, workflowKey);
@@ -171,10 +171,10 @@ async function main() {
         const styled = await page.evaluate(key => JSON.parse(localStorage.getItem(key)), layoutKey);
         assert.equal(styled.title, frozen.source.title);
         assert.deepEqual(styled.doc.map(({ blockId, accent, ...block }) => block), frozen.source.doc, 'AI layout preserves exact confirmed text and images');
-        await page.getByRole('button', { name: '备份排版稿', exact: true }).click();
+        await page.getByRole('button', { name: '保存排版稿备份', exact: true }).click();
         await page.getByText('排版稿已备份', { exact: true }).waitFor();
         await page.screenshot({ path: path.join(output, `real-backend-wechat-${width}.png`), fullPage: true });
-        await page.getByRole('button', { name: '稿件备份', exact: true }).click();
+        await page.getByRole('button', { name: '查看备份', exact: true }).click();
         await page.getByRole('dialog').getByRole('button', { name: '内容稿', exact: true }).click();
         await page.getByRole('dialog').getByRole('button', { name: '恢复内容稿', exact: true }).first().click();
         await page.getByRole('dialog').getByRole('button', { name: '确认恢复', exact: true }).click();

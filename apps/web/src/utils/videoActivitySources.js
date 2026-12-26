@@ -1,0 +1,29 @@
+import { activityRequest } from '../activityAssetsApi';
+import { parseRecordId } from './recordId';
+
+export function videoActivityReport(intent) {
+  const eventId = parseRecordId(intent?.eventId);
+  const assetId = parseRecordId(intent?.assetId);
+  return eventId && assetId ? { eventId, assetId, projectId: parseRecordId(intent.projectId) } : null;
+}
+
+export async function readVideoActivityReport({ eventId, assetId }, { signal, version } = {}) {
+  const query = new URLSearchParams({ assetId, versioned: '1' });
+  if (version) query.set('ifVersion', version);
+  const report = await activityRequest(`/events/${eventId}/material?${query}`, { signal });
+  if (version && report.unchanged === true) return report;
+  if (typeof report.version !== 'string' || !report.version || typeof report.text !== 'string' ||
+      !report.text.trim() || !report.url) throw new Error('没有可核对的报道存档');
+  return report;
+}
+
+export async function readVideoActivityAlbums(eventId, signal) {
+  const event = await activityRequest(`/events/${eventId}`, { signal });
+  if (parseRecordId(event.id) !== eventId || !Array.isArray(event.albums)) throw new Error('无法核对活动相册');
+  return event.albums.flatMap(album => {
+    const projectId = parseRecordId(album.projectId);
+    const sectionId = parseRecordId(album.sectionId);
+    if (!projectId || album.needsReview || (album.sectionId != null && !sectionId)) return [];
+    return [{ projectId, sectionId, title: album.title || `相册 ${projectId}`, sectionName: album.sectionName || '' }];
+  });
+}

@@ -29,3 +29,4 @@
 .news-review-source { display: block; font-size: 12px; margin: 4px 0; }
 .news-review-source a { color: inherit; text-decoration: underline; text-underline-offset: 3px; }
 .news-review-source svg { display: inline; vertical-align: middle; }
+.news-fact-locate { margin-top: 4px; }

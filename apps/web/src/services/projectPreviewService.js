@@ -1,11 +1,11 @@
 import { workspaceHeaders } from '../utils/workspaceHeaders.mjs';
 import { request } from './request';
-import { getToken } from './authService';
+import { getToken, tabWorkspaceHeaders } from './sessionToken';
 
 export const PROJECT_PREVIEW_LIMIT = 20;
 
 const cache = new Map(), inFlight = new Map(), queue = [];
-let active = 0, authToken, epoch = 0;
+let active = 0, authToken, authWorkspace, epoch = 0;
 
 function drain() {
   while (active < 3 && queue.length) {
@@ -15,34 +15,46 @@ function drain() {
   }
 }
 
-export function fetchProjectPreviews(id, { scope, revision = '' } = {}) {
+export function fetchProjectPreviews(id, { scope, revision = '', allowLegacyFallback = true } = {}) {
   const token = getToken();
-  if (authToken !== token) { authToken = token; epoch++; cache.clear(); inFlight.clear(); }
+  const binding = tabWorkspaceHeaders(token);
+  if (authToken !== token || authWorkspace !== binding) {
+    authToken = token;
+    authWorkspace = binding;
+    epoch++;
+    cache.clear();
+    inFlight.clear();
+  }
   const currentEpoch = epoch;
-  const checkSession = () => {
-    if (currentEpoch !== epoch || getToken() !== token) throw new Error('PREVIEW_SESSION_CHANGED');
+  const checkScope = () => {
+    if (getToken() !== token) throw new Error('PREVIEW_SESSION_CHANGED');
+    if (currentEpoch !== epoch || tabWorkspaceHeaders(token) !== binding) throw new Error('PREVIEW_WORKSPACE_CHANGED');
   };
-  const unit = scope ? scope.unitId || 'legacy' : '';
-  const key = `${epoch}:${scope?.organizationId || ''}:${unit}:${id}:${revision}`;
+  const headers = scope ? workspaceHeaders(scope.unitId) : binding;
+  const unit = headers?.['x-mamage-unit-id'] || '';
+  const key = `${epoch}:${scope?.userId || ''}:${scope?.organizationId || ''}:${unit}:${id}:${allowLegacyFallback}:${revision}`;
   const cached = cache.get(key);
-  if (cached && cached.expires > Date.now()) return Promise.resolve(cached.list);
+  if (cached && cached.expires > Date.now()) return Promise.resolve().then(() => {
+    checkScope();
+    return cached.list;
+  });
   if (inFlight.has(key)) return inFlight.get(key);
   const promise = new Promise((resolve, reject) => {
     queue.push({ resolve, reject, task: () => {
-      checkSession();
+      checkScope();
       return request(`/api/projects/${encodeURIComponent(id)}/previews`, {
-        timeoutMs: 8000, headers: scope ? workspaceHeaders(unit) : undefined,
+        timeoutMs: 8000, headers,
       }).catch(error => {
-        checkSession();
-        if (error.status !== 404) throw error;
+        checkScope();
+        if (!allowLegacyFallback || error.status !== 404) throw error;
         // Keep local frontends usable against a backend not yet upgraded.
         return request('/api/photos', { data: { projectId: id, limit: PROJECT_PREVIEW_LIMIT + 1, random: 1, mediaType: 'image' }, timeoutMs: 8000,
-          headers: scope ? workspaceHeaders(unit) : undefined });
+          headers });
       });
     } });
     drain();
   }).then(result => {
-    checkSession();
+    checkScope();
     const list = Array.isArray(result?.list) ? result.list : Array.isArray(result) ? result : [];
     cache.delete(key);
     cache.set(key, { list, expires: Date.now() + 30000 });

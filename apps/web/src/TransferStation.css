@@ -1,3 +1,10 @@
+:root {
+  --station-safe-top: env(safe-area-inset-top, 0px);
+  --station-safe-right: env(safe-area-inset-right, 0px);
+  --station-safe-bottom: env(safe-area-inset-bottom, 0px);
+  --station-safe-left: env(safe-area-inset-left, 0px);
+}
+
 .station-launcher, .transfer-station-menu {
   font-family: system-ui, -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif;
 }
@@ -41,6 +48,10 @@ body:has(.detail-sim-modal) .station-launcher.is-dragging { z-index: 10001; }
 .is-mobile .station-trigger { width: 56px; height: 56px; padding: 0; }
 .is-mobile .station-trigger svg { width: 22px; height: 22px; }
 .is-mobile .station-count { position: absolute; right: -2px; top: -4px; }
+.station-launcher.is-studio-nav { position: relative; }
+.is-studio-nav .station-trigger { width: 44px; height: 44px; }
+.is-studio-nav .station-trigger svg { width: 19px; height: 19px; }
+.is-studio-nav .station-count { min-width: 16px; height: 16px; padding-inline: 3px; font-size: 10px; }
 .station-shade { position: fixed; inset: 0; z-index: 2080; background: #10182838; pointer-events: none; opacity: 0; transition: opacity 160ms ease; }
 .station-shade[data-open="true"] { opacity: 1; }
 .station-panel {
@@ -55,10 +66,15 @@ body:has(.detail-sim-modal) .station-launcher.is-dragging { z-index: 10001; }
 .station-panel-heading { display: flex; align-items: center; justify-content: space-between; min-height: 26px; gap: 8px; margin-bottom: 10px; font-size: 14px; }
 .station-panel-heading button, .transfer-item-remove { border: none; background: transparent; color: inherit; font: inherit; font-size: 12px; cursor: pointer; }
 .station-panel-heading button { min-height: 32px; padding: 4px 8px; }
-.station-expiry-grid { display: grid; gap: 6px; grid-template-columns: repeat(4, minmax(0, 1fr)); }
+.station-expiry-grid {
+  display: grid;
+  gap: 6px;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, max(48px, calc((100% - 18px) / 4))), 1fr));
+}
 .station-expiry-grid button {
   display: flex; align-items: center; justify-content: center; gap: 7px;
   border: 1px solid var(--app-line, #d9dde2); border-radius: 9px; min-height: 44px; min-width: 0;
+  padding: 0 2px; white-space: nowrap;
   background: var(--app-surface, #fff); color: inherit; font: inherit; font-size: 13px; cursor: pointer;
 }
 @media (hover: hover) {

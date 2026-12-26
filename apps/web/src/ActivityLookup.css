@@ -79,3 +79,15 @@
   text-overflow: ellipsis;
 }
 .activity-lookup-origin { margin-top: 12px; }
+
+.activity-lookup-excerpt-label { display: grid; gap: 6px; }
+
+.activity-lookup-excerpt {
+  box-sizing: border-box;
+  width: 100%;
+  max-height: 48vh;
+  resize: vertical;
+  font: inherit;
+  color: inherit;
+  background: transparent;
+}

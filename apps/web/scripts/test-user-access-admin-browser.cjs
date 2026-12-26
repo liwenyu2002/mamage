@@ -1,26 +1,17 @@
 const assert = require('node:assert/strict');
-const fs = require('node:fs');
 const path = require('node:path');
-const http = require('node:http');
 const { createRequire } = require('node:module');
 const { chromium } = createRequire(path.resolve(__dirname, '../../server/package.json'))('playwright');
-const dist = path.resolve(process.env.MAMAGE_ACCESS_ADMIN_QA_DIST || path.resolve(__dirname, '../dist'));
-const artifacts = process.env.MAMAGE_ACCESS_ADMIN_QA_DIR;
+const { fixtureArtifacts, fixtureDist, openOfflineWeb } = require('./fixtures/offline-web.cjs');
+const dist = fixtureDist('MAMAGE_ACCESS_ADMIN_QA_DIST');
+const artifacts = fixtureArtifacts('access-admin');
 
 async function main() {
-  if (artifacts) fs.mkdirSync(artifacts, { recursive: true });
-  const server = http.createServer((req, res) => {
-    const file = path.join(dist, new URL(req.url, 'http://fixture').pathname);
-    const target = file.startsWith(dist + '/') && fs.existsSync(file) && fs.statSync(file).isFile() ? file : path.join(dist, 'index.html');
-    res.setHeader('Content-Type', target.endsWith('.js') ? 'application/javascript' : target.endsWith('.css') ? 'text/css' : 'text/html');
-    fs.createReadStream(target).pipe(res);
-  });
-  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
-  const browser = await chromium.launch();
+  const { base, browser, close } = await openOfflineWeb(chromium, dist);
   const cases = [];
   try {
     for (const width of [1440, 390, 320]) for (const canManage of [true, false]) {
-      const context = await browser.newContext({ viewport: { width, height: width === 320 ? 520 : 900 } });
+      const context = await browser.newContext({ serviceWorkers: 'block', viewport: { width, height: width === 320 ? 520 : 900 } });
       const errors = [], writes = [], unexpected = [], unitWrites = [];
       const currentUser = { id: 1, name: '测试管理员', role: canManage ? 'superadmin' : 'admin', organization_id: 2,
         email: 'admin@example.invalid', workspaceEnabled: true, activeUnitId: 1, unitRole: 'manager', collegeAdmin: canManage,
@@ -32,7 +23,6 @@ async function main() {
       let teacher = { id: 3, name: '新教师', email: 'teacher@example.invalid', student_no: 'T003', role: 'visitor', iamLinked: true,
         memberships: [], collegeAdmin: false, viewOrganizationPhotos: false, facePermissions: { search: false, manage: false }, revision: 'a'.repeat(64) };
       const roots = [1, 2].map(id => ({ ...teacher, id, name: id === 1 ? '测试管理员' : '第二超管', role: 'superadmin', collegeAdmin: true, viewOrganizationPhotos: true }));
-      const base = `http://127.0.0.1:${server.address().port}`;
       let page;
       try {
         await context.addInitScript(() => localStorage.setItem('mamage_jwt_token', 'isolated-access-admin-fixture'));
@@ -261,6 +251,6 @@ async function main() {
       } finally { await context.close(); }
     }
     console.log(JSON.stringify({ passed: true, cases }));
-  } finally { await browser.close(); server.closeAllConnections(); await new Promise(resolve => server.close(resolve)); }
+  } finally { await close(); }
 }
 main().catch(error => { console.error(error); process.exitCode = 1; });
