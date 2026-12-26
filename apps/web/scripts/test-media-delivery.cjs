@@ -7,6 +7,7 @@ const { imageFileFromResponse, readImageFile } = require('../src/utils/imageFile
 const { bindTabWorkspace, setToken, TOKEN_KEY } = require('../src/services/sessionToken.js');
 
 const jpeg = id => Uint8Array.from([0xff, 0xd8, 0xff, id]);
+const displayProxy = id => '/api/image/uploads/' + id + '.jpg?ma=fixture';
 const proxy = id => '/api/image/uploads/' + id + '.jpg?ma=fixture&original=1';
 const response = id => new Response(jpeg(id), { headers: { 'Content-Type': 'image/jpeg' } });
 const photos = [8, 3, 17].map(id => ({ id, url: 'https://untrusted.test/discard-me' }));
@@ -56,7 +57,7 @@ function fixture(t, { read = id => response(id), readPlacement, scheduleRelease 
       assert.equal(options.method, 'POST');
       return source(JSON.parse(options.body).photoIds, options);
     }
-    const match = /^\/api\/image\/uploads\/(\d+)\.jpg\?ma=fixture&original=1$/.exec(path);
+    const match = /^\/api\/image\/uploads\/(\d+)\.jpg\?ma=fixture(?:&original=1)?$/.exec(path);
     assert.ok(match, `unexpected URL ${path}`);
     assert.equal(options.credentials, 'omit');
     assert.equal(options.headers, undefined);
@@ -426,7 +427,7 @@ test('公众号只下载一个按文中位置编号的 ZIP，过期签名按图�
   ];
   assert.equal(await downloadImagePack({ baseName: 'ICAIS/纪要', photos: data, workspaceId: 23 }), 3);
   assert.deepEqual(f.downloads, ['ICAIS_纪要-图片.zip']);
-  assert.deepEqual(f.requests.map(req => req.path), ['/api/photos/delivery-sources', proxy(8), proxy(3)]);
+  assert.deepEqual(f.requests.map(req => req.path), ['/api/photos/delivery-sources', displayProxy(8), displayProxy(3)]);
   assert.deepEqual(JSON.parse(f.requests[0].options.body).photoIds, [8, 3]);
   const zip = await JSZip.loadAsync(await f.blobs[0].arrayBuffer(), { checkCRC32: true });
   assert.deepEqual(Object.keys(zip.files), ['图01.jpg', '图02.jpg', '图03.jpg']);

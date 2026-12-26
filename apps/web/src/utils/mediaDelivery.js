@@ -3,7 +3,7 @@ import { getMediaKind } from '../../../server/lib/editor_shared/mediaKind.mjs';
 import { assertCurrentSession, getToken, sessionHeaders, subscribeSessionChange, tabWorkspaceHeaders } from '../services/sessionToken.js';
 import { downloadBlob } from './downloadBlob.js';
 import { readImageFile } from './imageFile.js';
-import { ORIGINAL_FETCH, PHOTO_SOURCE_BATCH, galleryOriginalId, photoAddress, requestOriginalBatch } from './galleryOriginals.js';
+import { ORIGINAL_FETCH, PHOTO_SOURCE_BATCH, galleryDeliveryUrl, galleryOriginalId, photoAddress, requestOriginalBatch } from './galleryOriginals.js';
 import { parseRecordId } from './recordId.js';
 import { workspaceHeaders } from './workspaceHeaders.mjs';
 
@@ -14,8 +14,12 @@ const MAX_TEXT_BYTES = 512 * 1024;
 let delivering = false;
 let awaitingArchiveRelease = false;
 
-async function loadPhotoSources(selections, headers, signal, check) {
-  const galleryIds = [...selections.keys()].filter(Number.isSafeInteger);
+function placementUrl(photo) {
+  return photo?.url || photo?.fullUrl || photo?.thumbUrl || photo?.thumbSrc || photo?.thumb || photo?.src;
+}
+
+async function loadPhotoSources(ids, photos, headers, signal, check) {
+  const galleryIds = [...new Set(ids.filter(Number.isSafeInteger))];
   const signed = new Map();
   for (let start = 0; start < galleryIds.length; start += PHOTO_SOURCE_BATCH) {
     check();
@@ -24,11 +28,12 @@ async function loadPhotoSources(selections, headers, signal, check) {
     check();
     urls.forEach((url, i) => {
       const id = batch[i];
-      if (!url) throw new Error(`第 ${selections.get(id).index + 1} 张照片缺少同源原图地址`);
+      if (!url) throw new Error(`第 ${ids.indexOf(id) + 1} 张照片缺少同源原图地址`);
       signed.set(id, url);
     });
   }
-  return [...selections.keys()].map(id => signed.get(id) || id);
+  return ids.map((id, index) => typeof id === 'string' ? id
+    : galleryDeliveryUrl(signed.get(id), placementUrl(photos[index])));
 }
 
 function abortReason(signal) {
@@ -130,11 +135,11 @@ export async function downloadMediaDelivery({ title, body, photos, platform, wor
     }
     if (captions.length) textFiles.push(['图题.txt', captions.join('\n\n')]);
   }
-  return saveArchive({ ids, textFiles, title, platform, nameFor: imageEntryStem, encoder, workspaceId, signal, onProgress });
+  return saveArchive({ ids, photos, textFiles, title, platform, nameFor: imageEntryStem, encoder, workspaceId, signal, onProgress });
 }
 
 function layoutSource(photo, index) {
-  const source = photo?.url || photo?.fullUrl || photo?.thumbUrl || photo?.thumbSrc || photo?.thumb || photo?.src;
+  const source = placementUrl(photo);
   if (typeof source !== 'string' || !source || /^PHOTO:/i.test(source)) {
     throw new Error(`第 ${index + 1} 张配图缺少地址，请补图后再下载`);
   }
@@ -156,13 +161,13 @@ export async function downloadImagePack({ photos, baseName, workspaceId, signal,
   if (photos.length >= 65535) throw new Error('图片数量超过 ZIP 上限');
   const digits = Math.max(2, String(photos.length).length);
   return saveArchive({
-    ids: Array.from(photos, layoutSource), title: String(baseName || '公众号'), platform: '图片',
+    ids: Array.from(photos, layoutSource), photos, title: String(baseName || '公众号'), platform: '图片',
     textFiles: [], encoder: new TextEncoder(), nameFor: i => '图' + String(i + 1).padStart(digits, '0'),
     workspaceId, signal, onProgress,
   });
 }
 
-async function saveArchive({ ids, textFiles, title, platform, nameFor, encoder, workspaceId, signal, onProgress }) {
+async function saveArchive({ ids, photos, textFiles, title, platform, nameFor, encoder, workspaceId, signal, onProgress }) {
   const unitId = workspaceId == null || workspaceId === 'legacy' ? null : parseRecordId(workspaceId);
   if (workspaceId != null && workspaceId !== 'legacy' && !unitId) throw new Error('工作空间无效');
   const token = getToken();
@@ -199,26 +204,24 @@ async function saveArchive({ ids, textFiles, title, platform, nameFor, encoder, 
     if (signal?.aborted) abort();
     check();
     const headers = sessionHeaders(token, { ...workspaceHeaders(unitId), 'Content-Type': 'application/json' });
-    const selections = new Map();
-    ids.forEach((id, index) => {
-      const current = selections.get(id);
-      if (current) current.count++;
-      else selections.set(id, { index, count: 1 });
-    });
-    const uniqueIds = [...selections.keys()];
-
     let done = 0, mediaBytes = 0;
     onProgress?.({ done, total: ids.length });
-    const sources = await loadPhotoSources(selections, headers, controller.signal, check);
-    const images = await mapConcurrent(sources, 3, async (url, sourceIndex) => {
-      const id = uniqueIds[sourceIndex];
-      const { index, count } = selections.get(id);
+    const sources = await loadPhotoSources(ids, photos, headers, controller.signal, check);
+    // One authorization per photo ID, one byte stream per distinct rendition.
+    const selections = new Map();
+    sources.forEach((url, index) => {
+      const current = selections.get(url);
+      if (current) current.count++;
+      else selections.set(url, { index, count: 1 });
+    });
+    const images = await mapConcurrent([...selections.keys()], 3, async url => {
+      const { index, count } = selections.get(url);
       try {
         check();
         let crc = 0xffffffff;
         // The proxy URL carries its own capability, so the byte request omits the session credentials.
         const { blob, format } = await readImageFile(url, {
-          ...ORIGINAL_FETCH, mode: typeof id === 'string' ? 'cors' : 'same-origin', credentials: 'omit',
+          ...ORIGINAL_FETCH, mode: typeof ids[index] === 'string' ? 'cors' : 'same-origin', credentials: 'omit',
           signal: controller.signal, maxBytes: MAX_IMAGE_BYTES,
           onBytes(bytes, chunk) {
             check();
@@ -235,7 +238,7 @@ async function saveArchive({ ids, textFiles, title, platform, nameFor, encoder, 
           done++;
           onProgress?.({ done, total: ids.length });
         }
-        return [id, { blob, format, crc: (crc ^ 0xffffffff) >>> 0 }];
+        return [url, { blob, format, crc: (crc ^ 0xffffffff) >>> 0 }];
       } catch (error) {
         const message = error?.message || '读取失败';
         const failure = new Error(`第 ${index + 1} 张照片打包失败：${message}`, { cause: error });
@@ -252,9 +255,9 @@ async function saveArchive({ ids, textFiles, title, platform, nameFor, encoder, 
       const crc = (updateCrc32(0xffffffff, bytes) ^ 0xffffffff) >>> 0;
       files.push({ name, blob: new Blob([bytes]), crc });
     }
-    const byId = new Map(images);
-    for (const [index, id] of ids.entries()) {
-      const { blob, format, crc } = byId.get(id);
+    const byUrl = new Map(images);
+    for (const [index, url] of sources.entries()) {
+      const { blob, format, crc } = byUrl.get(url);
       files.push({ name: `${nameFor(index)}.${format}`, blob, crc });
     }
     check();

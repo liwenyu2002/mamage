@@ -6,7 +6,7 @@ const { Readable } = require('node:stream');
 const { DatabaseSync } = require('node:sqlite');
 const express = require('express');
 const jwt = require('jsonwebtoken');
-const { downloadMediaDelivery } = require('../../web/src/utils/mediaDelivery.js');
+const { downloadImagePack, downloadMediaDelivery } = require('../../web/src/utils/mediaDelivery.js');
 const { setToken, TOKEN_KEY } = require('../../web/src/services/sessionToken.js');
 const JSZip = createRequire(require.resolve('../../web/package.json'))('jszip');
 
@@ -178,6 +178,23 @@ test('the registered photo handler, signed proxy and browser ZIP honor photo and
     const zip = await JSZip.loadAsync(await f.archives.at(-1).arrayBuffer(), { checkCRC32: true });
     assert.deepEqual(await zip.file('图片/01_封面.jpg').async('nodebuffer'), jpeg(129));
     assert.deepEqual(await zip.file('图片/30.jpg').async('nodebuffer'), jpeg(100));
+  });
+
+  await t.test('a displayed crop and its explicit original share one authorization but retain different pixels', async () => {
+    const first = f.storageReads.length;
+    const manifestCount = () => f.requests.filter(({ path }) => path === endpoint).length;
+    const before = manifestCount();
+    const display = '/api/image/' + originalKey(100) + '?ma=expired';
+    const photos = [display, display + '&original=1', display + '#mamage-photo=100'].map(url => ({ photoId: 100, url }));
+    assert.equal(await downloadImagePack({ baseName: '图文', photos, workspaceId: 23 }), 3);
+    assert.equal(manifestCount(), before + 1);
+    assert.deepEqual(f.storageReads.slice(first).sort(), [
+      'uploads/photo-edits/100/11111111-1111-1111-1111-111111111111/image.jpg', originalKey(100),
+    ].sort());
+    const zip = await JSZip.loadAsync(await f.archives.at(-1).arrayBuffer(), { checkCRC32: true });
+    for (const [position, variant] of [0, 100, 0].entries()) {
+      assert.deepEqual(await zip.file('图0' + (position + 1) + '.jpg').async('nodebuffer'), jpeg(variant));
+    }
   });
 
   await t.test('private photos, wrong workspaces, videos and missing originals fail closed', async () => {

@@ -147,7 +147,7 @@ async function verifyDraftImagePack(browser, base) {
         }
         if (url.includes('/api/image/uploads/1683.jpg')) {
           window.packReads.push(url);
-          if (url === '/api/image/uploads/1683.jpg?ma=fresh&original=1') return fetch(source, options);
+          if (url === '/api/image/uploads/1683.jpg?ma=fresh') return fetch(source, options);
           return new Response('', { status: 403 });
         }
         return fetch(url, options);
@@ -180,7 +180,7 @@ async function verifyDraftImagePack(browser, base) {
     ]);
     assert.equal(downloaded.suggestedFilename(), '编辑选图-图片.zip');
     assert.deepEqual(await page.evaluate(() => window.packReads), [
-      [1683], '/api/image/uploads/1683.jpg?ma=fresh&original=1',
+      [1683], '/api/image/uploads/1683.jpg?ma=fresh',
     ]);
     const zip = await require('jszip').loadAsync(fs.readFileSync(await downloaded.path()), { checkCRC32: true });
     const names = ['图01.jpg', '图02.webp', '图03.jpg', '图04.jpg'];

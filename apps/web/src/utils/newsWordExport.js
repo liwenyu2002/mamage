@@ -1,6 +1,6 @@
 import { getToken, assertCurrentSession, sessionHeaders, tabWorkspaceHeaders } from '../services/sessionToken.js';
 import { requestDeadline } from '../services/requestDeadline';
-import { ORIGINAL_FETCH, PHOTO_SOURCE_BATCH, galleryOriginalId, photoAddress, photoPlacementId, requestOriginalBatch } from './galleryOriginals.js';
+import { ORIGINAL_FETCH, PHOTO_SOURCE_BATCH, galleryDeliveryUrl, galleryOriginalId, photoAddress, photoPlacementId, requestOriginalBatch } from './galleryOriginals.js';
 import { downloadBlob } from './downloadBlob.js';
 import { readImageFile } from './imageFile.js';
 import { parseNewsMarkdown } from './newsMarkdown.js';
@@ -419,8 +419,9 @@ function captionParagraph(text) {
 }
 
 async function buildImageParagraphs(block, { photosMap, captions, onImageUnavailable, originals, images }, maxWidth = MAX_IMAGE_WIDTH_PX) {
-  const id = refreshPhotoId(block, photosMap);
-  const src = id ? originals.get(id) : resolveImageSource(block, photosMap);
+  const placement = resolveImageSource(block, photosMap);
+  const id = galleryOriginalId(placement, block.photoId);
+  const src = id ? galleryDeliveryUrl(originals.get(id), placement) : placement;
   const captionText = (block.photoId != null && captions && captions[block.photoId]) || (block.caption ?? block.alt ?? '');
 
   try {

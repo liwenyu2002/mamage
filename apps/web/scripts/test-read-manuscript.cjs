@@ -145,8 +145,8 @@ test('Word refreshes expired gallery originals once, keeps per-placement alt, an
   const requireServer = createRequire(path.resolve(__dirname, '../../server/package.json'));
   const sharp = requireServer('sharp');
   const makePhoto = (width, height, background) => sharp({ create: { width, height, channels: 3, background } }).png().toBuffer();
-  const [first, second, publicPhoto] = await Promise.all([
-    makePhoto(12, 18, '#d23b31'), makePhoto(24, 16, '#24a772'), makePhoto(20, 20, '#2d6ba7'),
+  const [first, second, publicPhoto, rawPhoto] = await Promise.all([
+    makePhoto(12, 18, '#d23b31'), makePhoto(24, 16, '#24a772'), makePhoto(20, 20, '#2d6ba7'), makePhoto(36, 24, '#112233'),
   ]);
   const origin = 'https://word-delivery.fixture';
   const publicUrl = 'https://public-picture.fixture/photo.png';
@@ -172,7 +172,7 @@ test('Word refreshes expired gallery originals once, keeps per-placement alt, an
     if (url.href === publicUrl) return route.fulfill({ contentType: 'image/png', body: publicPhoto,
       headers: { 'Access-Control-Allow-Origin': origin } });
     if (url.origin === origin && url.searchParams.get('ma') === 'fresh') {
-      return route.fulfill({ contentType: 'image/png', body: url.pathname.endsWith('/41.png') ? first : second });
+      return route.fulfill({ contentType: 'image/png', body: url.pathname.endsWith('/41.png') ? (url.searchParams.get('original') === '1' ? rawPhoto : first) : second });
     }
     return route.fulfill({ status: 403 });
   });
@@ -189,6 +189,7 @@ test('Word refreshes expired gallery originals once, keeps per-placement alt, an
     const doc = await manuscriptExporter.exportNewsDocx({
       title: '校园活动',
       html: image(41, '展板全景') + image(99, '已撤回原片') + image(41, '展板细节') +
+        image(41, '未经裁切的展板').replace('ma=expired', 'ma=expired&original=1') +
         '<table><tr><td><img src="PHOTO:42" alt="表格配图"></td></tr></table>' + image(43, '无可信地址') +
         `<p><img src="${publicUrl}" alt="外部公开图"></p>`,
       onImageUnavailable: () => { missing++; },
@@ -198,9 +199,9 @@ test('Word refreshes expired gallery originals once, keeps per-placement alt, an
       [image.altText, Array.from(new Uint8Array(await image.blob.arrayBuffer()))])) };
   }, publicUrl);
   assert.deepEqual(batches, [[41, 99, 42, 43], [41, 99], [41], [99], [42, 43]]);
-  assert.deepEqual(requested, ['/api/image/41.png?ma=fresh&original=1', '/api/image/42.png?ma=fresh&original=1', publicUrl]);
+  assert.deepEqual(requested, ['/api/image/41.png?ma=fresh', '/api/image/41.png?ma=fresh&original=1', '/api/image/42.png?ma=fresh&original=1', publicUrl]);
   assert.deepEqual(imported.images.map(([alt, bytes]) => [alt, Buffer.from(bytes)]), [
-    ['展板全景', first], ['展板细节', first], ['表格配图', second], ['外部公开图', publicPhoto],
+    ['展板全景', first], ['展板细节', first], ['未经裁切的展板', rawPhoto], ['表格配图', second], ['外部公开图', publicPhoto],
   ]);
   assert.equal(imported.missing, 2);
   assert.match(imported.markdown, /配图待补：已撤回原片/);
