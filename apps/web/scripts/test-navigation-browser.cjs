@@ -3168,6 +3168,18 @@ async function main() {
       assert.equal(await blocks.last().locator('img').getAttribute('src'), graduateArtwork[1].src);
     },
     async templateCarousel(page) {
+      await page.addInitScript(() => {
+        const imageStatus = new WeakMap();
+        window.fixtureSvgImageStatus = image => imageStatus.get(image);
+        for (const type of ['load', 'error']) document.addEventListener(type, event => {
+          if (event.target instanceof SVGImageElement) imageStatus.set(event.target, type);
+        }, true);
+      });
+      // Keep only frame 9 in the expected color so another rendered frame cannot pass the pixel check.
+      const alternateFrame = await sharp({ create: { width: 640, height: 480, channels: 3, background: '#a34d39' } }).jpeg().toBuffer();
+      const frameNumber = url => url.origin === base && url.pathname === '/api/image/test.jpg' ? url.searchParams.get('frame') : null;
+      await page.route(url => frameNumber(url) !== null && frameNumber(url) !== '9',
+        route => route.fulfill({ contentType: 'image/jpeg', body: alternateFrame }));
       await page.goto(base + '/function/wechat-composer');
       const editor = page.locator('.news-edit-document');
       await editor.getByRole('group', { name: '8 图组', exact: true }).waitFor();
@@ -3237,28 +3249,57 @@ async function main() {
       const preview = page.getByRole('dialog', { name: '应用此样式？' });
       const slots = locator => locator.locator('[data-gallery-slot]').evaluateAll(nodes => [...new Set(nodes.map(node => node.dataset.gallerySlot))]);
       assert.deepEqual(await slots(preview), ['0', '1', '2']);
-      await preview.getByRole('button', { name: '应用样式', exact: true }).click();
       const rendered = canvas.locator('.cve-observed-original');
-      await rendered.locator('svg').waitFor();
-      assert.deepEqual(await slots(rendered), ['0', '1', '2']);
-      const motion = await rendered.locator('svg').evaluate(svg => {
-        svg.pauseAnimations();
-        const track = svg.querySelector('g');
-        svg.setCurrentTime(0);
-        const start = track.transform.animVal.getItem(0).matrix.e;
-        svg.setCurrentTime(3.1);
-        return { start, moved: track.transform.animVal.getItem(0).matrix.e };
+      const carouselSvg = rendered.locator('svg');
+      // Model a photo response that arrives after the SVG is already on screen.
+      const activeFrameResponse = Promise.withResolvers();
+      await page.route(url => frameNumber(url) === '9', async route => {
+        await activeFrameResponse.promise;
+        await route.fallback();
       });
-      assert.deepEqual(motion, { start: 0, moved: -640 });
-      await page.setViewportSize({ width: 390, height: 860 });
-      const closeLibrary = page.getByRole('button', { name: '关闭样式面板', exact: true });
-      if (await closeLibrary.isVisible()) await closeLibrary.click();
-      await rendered.scrollIntoViewIfNeeded();
-      assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1), true);
-      const pixels = PNG.sync.read(await rendered.locator('svg').screenshot());
+      try {
+        await preview.getByRole('button', { name: '应用样式', exact: true }).click();
+        await carouselSvg.waitFor();
+        assert.deepEqual(await slots(rendered), ['0', '1', '2']);
+        const motion = await carouselSvg.evaluate(svg => {
+          svg.pauseAnimations();
+          const track = svg.querySelector('g');
+          svg.setCurrentTime(0);
+          const start = track.transform.animVal.getItem(0).matrix.e;
+          svg.setCurrentTime(3.1);
+          return { start, moved: track.transform.animVal.getItem(0).matrix.e };
+        });
+        assert.deepEqual(motion, { start: 0, moved: -640 });
+        await page.setViewportSize({ width: 390, height: 860 });
+        // Responsive drawer state can commit after the viewport change returns.
+        const styleToggle = page.locator('.wxc-lib-toggle-mobile');
+        await styleToggle.waitFor();
+        if (await styleToggle.getAttribute('aria-expanded') === 'true') {
+          await page.getByRole('dialog', { name: '样式面板', exact: true })
+            .getByRole('button', { name: '关闭样式面板', exact: true }).click();
+        }
+        await page.locator('.wxc-side-backdrop').waitFor({ state: 'detached' });
+        await rendered.scrollIntoViewIfNeeded();
+        assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1), true);
+      } finally {
+        activeFrameResponse.resolve();
+      }
+
+      const activeFrame = await carouselSvg.locator('image[data-gallery-slot="1"]').elementHandle();
+      const state = await page.waitForFunction(frame => window.fixtureSvgImageStatus(frame), activeFrame, { timeout: 5000 });
+      assert.equal(await state.jsonValue(), 'load', 'the active SVG image request must succeed');
+      const translation = await carouselSvg.evaluate(async svg => {
+        svg.pauseAnimations();
+        svg.setCurrentTime(3.1);
+        await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+        return svg.querySelector('g').transform.animVal.getItem(0).matrix.e;
+      });
+      assert.equal(translation, -640, 'the mobile SVG is paused on the expected frame');
+      const pixels = PNG.sync.read(await carouselSvg.screenshot());
       const center = (Math.floor(pixels.height / 2) * pixels.width + Math.floor(pixels.width / 2)) * 4;
-      assert.deepEqual([...pixels.data.subarray(center, center + 3)].map((value, index) =>
-        Math.abs(value - [133, 157, 169][index]) < 4), [true, true, true], 'the active SVG frame visibly loads a photo');
+      const rgb = [...pixels.data.subarray(center, center + 3)];
+      assert.deepEqual(rgb.map((value, index) =>
+        Math.abs(value - [133, 157, 169][index]) < 4), [true, true, true], `the active SVG frame visibly loads a photo, RGB=${rgb}`);
       await page.screenshot({ path: path.join(screenshotDir, 'wechat-template-carousel-mobile.png') });
 
       await page.evaluate(() => {
