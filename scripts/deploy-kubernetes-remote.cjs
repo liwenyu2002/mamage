@@ -9,7 +9,7 @@ const { listMigrationFiles, MIGRATIONS_DIR } = require('../apps/server/lib/migra
 const { guardSensitiveMigrations, news009, upload010, news011, archive012 } = require('./maintenance-release-preflight.cjs');
 const { containerdTargets, dockerConfig, verifyContainerdConfig } = require('./release-retention.cjs');
 const { GiB, bytes, databaseSizeSQL, imageStorage, checkImageImport, checkWebAssets } = require('./release-capacity.cjs');
-const { assertNoTransitionGuards, releaseCapacity, trafficLabel, releaseName } = require('./deploy-kubernetes.cjs');
+const { assertNoTransitionGuards, releaseCapacity, trafficLabel, verifiedApiLabel, releaseName } = require('./deploy-kubernetes.cjs');
 
 function merge(base, override) {
   const result = structuredClone(base);
@@ -167,7 +167,7 @@ function assertGuardDatabaseTarget(json, deployment, baseline) {
 const databaseStateQuery = `
   const {pool} = require('./db');
   (async () => {
-    const [[identity]] = await pool.query('SELECT DATABASE() AS database, @@server_uuid AS serverUuid');
+    const [[identity]] = await pool.query('SELECT DATABASE() AS schemaName, @@server_uuid AS serverUuid');
     const [rows] = await pool.query('SELECT filename FROM schema_migrations');
     console.log(JSON.stringify({ ...identity, env: {
       DB_HOST: process.env.DB_HOST, DB_PORT: process.env.DB_PORT, DB_NAME: process.env.DB_NAME
@@ -175,11 +175,20 @@ const databaseStateQuery = `
   })().catch(error => { console.error(error.code); process.exitCode = 1; }).finally(() => pool.end());
 `;
 
+function apiPodIdentity(pod) {
+  assert.ok(pod?.metadata.uid, 'API Pod identity is missing');
+  return [pod.metadata.uid, pod.status?.containerStatuses?.find(status => status.name === 'api')?.containerID];
+}
+
 function readDatabaseState(kube, pod) {
-  const output = kube('exec', 'pod/' + pod, '-c', 'api', '--', 'node', '-e', databaseStateQuery);
+  const name = pod.metadata.name;
+  const identity = apiPodIdentity(pod);
+  const output = kube('exec', 'pod/' + name, '-c', 'api', '--', 'node', '-e', databaseStateQuery);
+  const live = JSON.parse(kube('get', 'pod', name, '-o', 'json'));
+  assert.ok(isDeepStrictEqual(apiPodIdentity(live), identity), 'API Pod changed identity during database verification: ' + name);
   const row = JSON.parse(output.trim().split('\n').at(-1));
   const target = databaseTarget(row.env);
-  assert.ok(row.database === target.database && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(row.serverUuid),
+  assert.ok(row.schemaName === target.database && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(row.serverUuid),
     'API database identity could not be verified');
   assert.ok(Array.isArray(row.applied), 'API migration ledger could not be verified');
   return { target, serverUuid: row.serverUuid, applied: [...row.applied].sort() };
@@ -189,7 +198,7 @@ function verifyDatabaseReplicas(kube, pods, baseline) {
   assert.ok(pods.length, 'No API replicas available for the database check');
   let expected = baseline;
   for (const pod of pods) {
-    const state = readDatabaseState(kube, pod.metadata.name);
+    const state = readDatabaseState(kube, pod);
     if (!expected) expected = state;
     assert.ok(isDeepStrictEqual(state, expected), 'API replicas disagree on database identity or migration ledger');
   }
@@ -307,7 +316,7 @@ function buildReleaseApi(run, logRun, { apiBase, compatibility, sha, tag }) {
 const guardedHelmFlags = help => /^\s+--server-side\s/m.test(help) ? ['--server-side=false'] : [];
 
 async function switchRelease({ release, sha, images, guards, kube, json, writePod, waitFor, checkWebHandoff, webAssetsClaim,
-  apiAutoscaling, verifyBaselineApi, verifyApiDatabase, upgrade, verify, save }) {
+  apiAutoscaling, verifyBaselineApi, verifyApiDatabase, upgrade, verify, complete, save }) {
   assertNoTransitionGuards(json, release);
   const components = ['api', 'web'];
   const name = component => releaseName(release) + '-' + component;
@@ -373,26 +382,58 @@ async function switchRelease({ release, sha, images, guards, kube, json, writePo
   }
   save('guard-capacity.json', capacity);
   const pinned = component => ({...selectors[component], [trafficLabel]:sha});
+  // Replacement pods never inherit the admission label. Keep the selector
+  // restricted through verification, then restore normal HPA selection.
+  const verification = randomBytes(12).toString('hex');
+  const verifiedSelector = {...selectors.api, [verifiedApiLabel]:verification};
+  const verifiedPods = new Map();
+  const isVerified = pod => isDeepStrictEqual(verifiedPods.get(pod.metadata.uid), apiPodIdentity(pod));
+  const verifyPods = pods => {
+    const pending = pods.filter(pod => !isVerified(pod));
+    if (!pending.length) return;
+    const identities = pending.map(apiPodIdentity);
+    verifyApiDatabase?.(pending);
+    for (const identity of identities) verifiedPods.set(identity[0], identity);
+  };
+  const setApiLabels = (pod, labels) => kube('patch', 'pod', pod.metadata.name, '--type=json', '-p', JSON.stringify([
+    {op:'test', path:'/metadata/uid', value:pod.metadata.uid},
+    ...Object.entries(labels).map(([key,value]) => ({op:'add', path:'/metadata/labels/' + key.replaceAll('~','~0').replaceAll('/','~1'), value}))
+  ]));
   const setSelector = (component, from, to) => kube('patch', 'service', name(component), '--type=json', '-p', JSON.stringify([
     {op:'test',path:'/spec/selector',value:from}, {op:'replace',path:'/spec/selector',value:to}
   ]));
-  const guardEndpoints = component => {
+  const guardEndpoints = (component, allowUnverified = false) => {
     const pods = new Map(json('get', 'pods', '-l', trafficLabel+'='+sha).items.map(pod => [pod.metadata.name, pod]));
     return guardNames[component].map(guard => {
       const pod = pods.get(guard);
       assert.ok(pod && ready(pod) && pod.metadata.uid && pod.status.podIP, 'Transition guard is not ready: ' + guard);
+      if (component === 'api') {
+        const expected = guardPods.find(item => item.metadata.name === guard).spec.containers.find(c => c.name === 'api');
+        assert.ok(pod.spec.containers.some(c => c.name === 'api' && c.image === expected.image), 'API guard image changed: ' + guard);
+        assert.ok(allowUnverified || isVerified(pod), 'API guard changed identity since verification: ' + guard);
+      }
       return [name(component), pod];
     });
   };
-  const labelGuards = (component, instance) => kube('label', 'pod', ...guardNames[component],
-    'app.kubernetes.io/instance=' + instance, '--overwrite');
+  const labelGuards = (component, instance, endpoints = guardEndpoints(component)) => {
+    if (component !== 'api') {
+      kube('label', 'pod', ...guardNames[component], 'app.kubernetes.io/instance=' + instance, '--overwrite');
+      return;
+    }
+    for (const [,pod] of endpoints) setApiLabels(pod, {
+      'app.kubernetes.io/instance':instance, [verifiedApiLabel]:verification
+    });
+  };
   const routeToGuard = async component => {
     const current = service(component).spec.selector;
     const guardOnly = pinned(component);
     const alreadyPinned = isDeepStrictEqual(current, guardOnly);
-    if (!alreadyPinned) assert.deepEqual(current, selectors[component], 'Unexpected Service selector during guard handoff');
-    guardEndpoints(component);
-    labelGuards(component, release);
+    if (!alreadyPinned && !(component === 'api' && isDeepStrictEqual(current, verifiedSelector))) {
+      assert.deepEqual(current, selectors[component], 'Unexpected Service selector during guard handoff');
+    }
+    const guards = guardEndpoints(component, true);
+    if (component === 'api') verifyPods(guards.map(([,pod]) => pod));
+    labelGuards(component, release, guards);
     await waitFor(() => endpointsReady(json, guardEndpoints(component), []), 'Guard endpoint missing: ' + name(component));
     if (!alreadyPinned) setSelector(component, current, guardOnly);
     await waitFor(() => {
@@ -405,6 +446,7 @@ async function switchRelease({ release, sha, images, guards, kube, json, writePo
     guards.splice(guards.indexOf(guard), 1);
   };
 
+  let verifyServingApi;
   const promote = async component => {
     assert.deepEqual(service(component).spec.selector, pinned(component), 'Helm changed the guarded Service selector');
     kube('rollout', 'status', 'deployment/' + name(component), '--timeout=300s');
@@ -430,17 +472,34 @@ async function switchRelease({ release, sha, images, guards, kube, json, writePo
         pod.spec.containers.some(c => c.name === component && c.image === image(component)));
     };
     const candidateFailure = 'Candidate pods are not all ready or old pods are still present: ' + component;
-    await waitFor(candidatePodsReady, candidateFailure);
-    if (component === 'api') verifyApiDatabase?.(candidates);
-    // Keep the old guard selected until the Service actually publishes the new endpoint.
-    guardEndpoints(component);
-    setSelector(component, pinned(component), selectors[component]);
     const candidateEndpoints = () => candidates.map(pod => [name(component), pod]);
-    await waitFor(() => candidatePodsReady() && endpointsReady(json, [...guardEndpoints(component), ...candidateEndpoints()], []),
+    const admitCandidates = () => {
+      if (!candidatePodsReady()) return false;
+      if (component === 'api') {
+        verifyPods(candidates);
+        for (const pod of candidates) {
+          if (pod.metadata.labels[verifiedApiLabel] !== verification) setApiLabels(pod, {[verifiedApiLabel]:verification});
+        }
+        // Observe the current Deployment and Pods again after potentially slow probes.
+        return candidatePodsReady() && candidates.every(pod =>
+          pod.metadata.labels[verifiedApiLabel] === verification && isVerified(pod));
+      }
+      return true;
+    };
+    await waitFor(admitCandidates, candidateFailure);
+    // Keep serving the old guards until all admitted candidates have endpoints.
+    guardEndpoints(component);
+    setSelector(component, pinned(component), component === 'api' ? verifiedSelector : selectors[component]);
+    await waitFor(() => admitCandidates() && endpointsReady(json, [...guardEndpoints(component), ...candidateEndpoints()], []),
       'Candidate endpoint missing during handoff: ' + name(component));
     labelGuards(component, 'release-guard');
-    await waitFor(() => candidatePodsReady() && endpointsReady(json, candidateEndpoints(), candidateEndpoints()),
+    const verifyServing = () => waitFor(() => admitCandidates() && endpointsReady(json, candidateEndpoints(), candidateEndpoints()),
       'Candidate endpoint did not become exclusive: ' + name(component));
+    await verifyServing();
+    if (component === 'api') verifyServingApi = async () => {
+      assert.deepEqual(service('api').spec.selector, verifiedSelector, 'Verified API Service selector changed during handoff');
+      await verifyServing();
+    };
   };
 
   let routingStarted = false;
@@ -451,7 +510,7 @@ async function switchRelease({ release, sha, images, guards, kube, json, writePo
       guards.push(pod.metadata.name);
     }
     kube('wait', '--for=condition=Ready', ...guards.map(guard => 'pod/' + guard), '--timeout=300s');
-    verifyApiDatabase?.(guardNames.api.map(name => ({ metadata: { name } })));
+    verifyPods(guardEndpoints('api', true).map(([,pod]) => pod));
     const currentCapacity = releaseCapacity(json, release);
     for (const component of components) {
       assert.ok(currentCapacity[component].guards <= guardNames[component].length, 'Guard capacity changed before handoff: ' + component);
@@ -460,13 +519,20 @@ async function switchRelease({ release, sha, images, guards, kube, json, writePo
     for (const component of components) await routeToGuard(component);
     for (const component of components) {
       for (const rollbackComponent of components) guardEndpoints(rollbackComponent);
-      if (component === 'web') for (const guard of guardNames.web) checkWebHandoff(guard);
+      if (component === 'web') {
+        await verifyServingApi();
+        for (const guard of guardNames.web) checkWebHandoff(guard);
+      }
       upgrade(component);
       // The first chart render can also change the Web Deployment.
       if (component === 'api') assert.deepEqual(service('web').spec.selector, pinned('web'), 'Helm changed the guarded Web selector');
       await promote(component);
     }
+    await verifyServingApi();
     await verify();
+    await verifyServingApi();
+    setSelector('api', verifiedSelector, selectors.api);
+    await complete?.();
   } catch (error) {
     const recovery = [];
     if (routingStarted) {
@@ -693,6 +759,8 @@ async function main(sha = process.argv[2], options = JSON.parse(process.argv[3])
         run('curl', ['--fail', '--silent', '--max-time', '15', next.publicURL + '/api/health/ready']);
         const liveIndex = run('curl', ['--fail', '--silent', '--max-time', '15', next.publicURL + '/']);
         assert.equal(liveIndex,fs.readFileSync(path.join(root,'release-web/index.html'),'utf8'),'Web build differs from the tested artifact');
+      },
+      complete: () => {
         const receipt = { sha, images, archive, at: new Date().toISOString(), dataVerified: true,
           ciRun:options.runId, webSHA256:options.webSHA256, ...(stageId ? {stageId} : {}) };
         save('receipt.json', receipt);
@@ -737,5 +805,5 @@ module.exports = {
   main, merge, assertReleaseMigrations, importReleaseImage, switchRelease, releaseStageValues, verifyWebHandoff, endpointsReady,
   buildReleaseApi, guardedHelmFlags, assertCandidateCapacity, cleanStagedSource, candidateTag,
   workerRequirements, incompatibleWorkerMigrations, assertCompatibleApiWorkers,
-  assertDatabaseTarget, assertGuardDatabaseTarget, verifyDatabaseReplicas, assertReleaseSourceCompatibility
+  assertDatabaseTarget, assertGuardDatabaseTarget, readDatabaseState, verifyDatabaseReplicas, assertReleaseSourceCompatibility
 };

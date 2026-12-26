@@ -4,6 +4,7 @@ const { randomBytes } = require('node:crypto');
 const { execFileSync } = require('node:child_process');
 const { checkPublish } = require('./check-publish.cjs');
 const trafficLabel = 'mamage.io/release-guard';
+const verifiedApiLabel = 'mamage.io/release-verified';
 const quote = value => "'" + String(value).replaceAll("'", "'\\''") + "'";
 const releaseName = release => (release + '-mamage').slice(0, 48).replace(/-$/, '');
 
@@ -18,7 +19,8 @@ function assertNoTransitionGuards(json, release) {
   assertClear(json('get', 'endpointslice', '-l', selector).items.flatMap(slice =>
     (slice.endpoints || []).map(endpoint => endpoint.targetRef?.name)));
   for (const service of services) {
-    if (Object.hasOwn(json('get', 'service', service).spec.selector || {}, trafficLabel)) {
+    const selector = json('get', 'service', service).spec.selector || {};
+    if ([trafficLabel, verifiedApiLabel].some(label => Object.hasOwn(selector, label))) {
       throw Error('Unresolved transition Service selector: ' + service);
     }
   }
@@ -149,4 +151,4 @@ function main() {
 }
 if (require.main === module) main();
 module.exports = { quote, targetOptions, verifiedRun, checkTips, main, releasePreflight, assertNoTransitionGuards,
-  releaseCapacity, trafficLabel, releaseName };
+  releaseCapacity, trafficLabel, verifiedApiLabel, releaseName };

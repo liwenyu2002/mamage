@@ -16,6 +16,7 @@ const activityOfflineFiles = new Set(['test_activity_assets.js', 'test_activity_
 const collegeWindowSuite = 'test_college_window_mysql';
 const externalImportFixtures = new Set(['test_external_import_jobs_db', 'test_project_external_import_db']);
 const mysqlFixtures = new Map([
+  ['test_release_database_probe_mysql', '../../../scripts/deploy-database-probe.mysql.test.cjs'],
   ['test_ai_news_migration_009_mysql', 'test_ai_news_migration_009_mysql.js'],
   ['test_photo_upload_receipts_010_mysql', 'test_photo_upload_receipts_010_mysql.js'],
   ['test_ai_news_migration_011_mysql', 'test_ai_news_migration_011_mysql.js'],
@@ -29,6 +30,7 @@ const mysqlFixtures = new Map([
   ...[...externalImportFixtures].map(name => [name, name + '.js']),
 ]);
 const mysqlFixturePrivileges = new Map([
+  ['test_release_database_probe_mysql', 'SELECT, INSERT, CREATE'],
   ['test_ai_news_migration_011_mysql', 'SELECT, INSERT, UPDATE, DELETE, CREATE, ALTER'],
   ['test_wechat_monitor_database', 'SELECT, INSERT, UPDATE, DELETE, CREATE'],
   ['test_group_rescue', 'SELECT, INSERT, UPDATE, DELETE, CREATE, TRIGGER'],

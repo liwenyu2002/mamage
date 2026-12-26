@@ -5,7 +5,7 @@ const { createHash } = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
 const os = require('node:os');
-const { quote, targetOptions, releasePreflight, trafficLabel } = require('./deploy-kubernetes.cjs');
+const { quote, targetOptions, releasePreflight, trafficLabel, verifiedApiLabel } = require('./deploy-kubernetes.cjs');
 const {
   main, merge, assertReleaseMigrations, importReleaseImage, switchRelease, releaseStageValues, verifyWebHandoff, endpointsReady,
   buildReleaseApi, guardedHelmFlags, assertCandidateCapacity, cleanStagedSource, candidateTag,
@@ -86,7 +86,7 @@ function runningApiFixture() {
   const image = 'mamage-api@sha256:'+'a'.repeat(64);
   const spec = {containers:[{name:'api',image,securityContext:{readOnlyRootFilesystem:true}}]};
   const deployment = {spec:{replicas:2,template:{spec}}};
-  const pods = ['api-a','api-b'].map(name=>({metadata:{name},spec:structuredClone(spec),status:{
+  const pods = ['api-a','api-b'].map(name=>({metadata:{name,uid:name},spec:structuredClone(spec),status:{
     containerStatuses:[{name:'api',ready:true,imageID:image,containerID:'containerd://'+name,state:{running:{}}}]
   }}));
   return {deployment,pods};
@@ -189,14 +189,15 @@ test('a changed Secret or ConfigMap cannot silently redirect a fresh API guard',
 });
 
 test('database verification rejects mismatched servers and ledgers across API replicas', () => {
-  const pods = ['api-a','api-b'].map(name => ({metadata:{name}}));
+  const pods = ['api-a','api-b'].map(name => ({metadata:{name,uid:name}}));
   const env = {DB_HOST:'db.fixture',DB_NAME:'workspace'};
   const serverUuid = 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa';
-  const state = {database:'workspace', env, serverUuid, applied:[news009,news011]};
+  const state = {schemaName:'workspace', env, serverUuid, applied:[news009,news011]};
   const responses = {'pod/api-a':state, 'pod/api-b':{...state, applied:[news011,news009]}};
   const kube = (...args) => {
+    if (args[0] === 'get') return JSON.stringify(pods.find(pod => pod.metadata.name === args[2]));
     assert.deepEqual(args.slice(2,7), ['-c','api','--','node','-e']);
-    assert.match(args[7], /SELECT DATABASE\(\) AS database, @@server_uuid/);
+    assert.match(args[7], /SELECT DATABASE\(\) AS schemaName, @@server_uuid/);
     return 'db fixture diagnostic\n' + JSON.stringify(responses[args[1]]);
   };
   const baseline = verifyDatabaseReplicas(kube, pods);
@@ -496,6 +497,25 @@ function rolloutFixture(replicaCounts = {api:1,web:1}, {apiMax, nodes = ['fixtur
         } else stale.delete(c);
         assert.ok(routed(c).length, 'Guard label change dropped every endpoint for '+c);
       }
+      if (action === 'patch' && args[0] === 'pod') {
+        const name = args[1];
+        const pod = pods.get(name);
+        const [identity,...changes] = JSON.parse(args.at(-1));
+        controls.beforePodPatch?.(name, changes);
+        assert.equal(identity.path, '/metadata/uid');
+        assert.equal(pods.get(name).metadata.uid, identity.value, 'UID precondition failed');
+        for (const change of changes) {
+          const label = change.path.split('/').at(-1).replaceAll('~1','/').replaceAll('~0','~');
+          pod.metadata.labels[label] = change.value;
+          if (label === instance && change.value === 'release-guard') {
+            if (name === apiGuard) events.push('detach:api');
+            if (controls.staleApi) stale.set('api', endpoint(pod));
+          }
+          if (label === instance && change.value === 'school') stale.delete('api');
+        }
+        assert.ok(routed('api').length, 'API pod patch dropped every endpoint');
+        return;
+      }
       if (action === 'patch') {
         const [{value:from},{value:to}] = JSON.parse(args.at(-1));
         const c = args[1].split('-').at(-1), spec = services.get(args[1]).spec;
@@ -503,8 +523,10 @@ function rolloutFixture(replicaCounts = {api:1,web:1}, {apiMax, nodes = ['fixtur
         spec.selector = to;
         assert.ok(routed(c).length, 'Selector change dropped every endpoint for '+c);
         if (to[trafficLabel]) assert.deepEqual(readyGuardNames(c), baselineGuardNames(c).sort());
-        if (!to[trafficLabel]) assert.ok(routed(c).some(pod => pod.metadata.name === (c === 'api' ? apiGuard : webGuard)), 'Open while the guard is still serving');
-        events.push((to[trafficLabel] ? 'pin:' : 'open:')+c);
+        if (!to[trafficLabel] && (c === 'web' || to[verifiedApiLabel])) {
+          assert.ok(routed(c).some(pod => pod.metadata.name === (c === 'api' ? apiGuard : webGuard)), 'Open while the guard is still serving');
+        }
+        events.push((to[trafficLabel] ? 'pin:' : to[verifiedApiLabel] || c === 'web' ? 'open:' : 'restore:')+c);
       }
       if (action === 'delete') {
         const pod = pods.get(args[1]), c = pod.metadata.labels[component];
@@ -559,7 +581,7 @@ function rolloutFixture(replicaCounts = {api:1,web:1}, {apiMax, nodes = ['fixtur
       if (controls.failVerify) throw Error('Final verification failed');
     },
   };
-  return {options, controls, events, routed, evidence};
+  return {options, controls, events, routed, evidence, pods, deployments};
 }
 
 const apiGuard = 'school-mamage-api-release-aaaaaaaa';
@@ -630,13 +652,14 @@ test('remote main rejects a redirected candidate database before building or sta
     if (command === 'exec') {
       const probe = args.at(-1);
       if (!probe.includes('SELECT DATABASE()')) return '[]';
-      return JSON.stringify({ env:{DB_HOST:'db.fixture',DB_NAME:'workspace'}, database:'workspace',
+      return JSON.stringify({ env:{DB_HOST:'db.fixture',DB_NAME:'workspace'}, schemaName:'workspace',
         serverUuid:'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa', applied });
     }
     assert.equal(command,'get');
     if (resource === 'pods') return JSON.stringify({items:argument === '-l' ? pods : []});
     if (['endpointslice','hpa'].includes(resource)) return JSON.stringify({items:[]});
     if (resource === 'service') return JSON.stringify({spec:{selector:{}}});
+    if (resource === 'pod') return JSON.stringify(pods.find(pod => pod.metadata.name === argument));
     if (resource === 'secret') return JSON.stringify({data:argument === 'baseline' ? baselineData :
       {...baselineData, DB_HOST:Buffer.from('other.fixture').toString('base64')}});
     assert.equal(resource,'deployment');
@@ -677,6 +700,14 @@ test('database identity is verified before either API guards or candidate replic
   }
 });
 
+test('an API Pod that changes UID during its database probe is rejected', () => {
+  const pod = {metadata:{name:'same-name',uid:'original'}};
+  const kube = action => JSON.stringify(action === 'get'
+    ? {metadata:{...pod.metadata,uid:'replacement'}}
+    : {schemaName:'fixture',serverUuid:'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa',env:{DB_NAME:'fixture'},applied:[]});
+  assert.throws(() => verifyDatabaseReplicas(kube, [pod]), /changed identity during database verification/);
+});
+
 test('pre-switch recheck blocks even a lingering guard endpoint when the pod list is clear', async () => {
   const {options, events} = rolloutFixture();
   options.json = (_get, kind, flag, selector) => {
@@ -708,6 +739,9 @@ test('standalone preflight rejects a serving guard, a lingering EndpointSlice, a
   });
   assert.throws(() => run('pod'), /Unresolved transition guards/);
   assert.throws(() => run('endpoint'), /Unresolved transition guards/);
+  assert.throws(() => releasePreflight({namespace:'fixture',release:'school'}, () => {}, command =>
+    command.includes("'service'") ? JSON.stringify({spec:{selector:{[verifiedApiLabel]:'old'}}}) : JSON.stringify({items:[]})),
+  /Unresolved transition Service selector/);
   assert.throws(() => run('selector'), /Unresolved transition Service selector/);
   assert.deepEqual(run('replicas'), {api:{replicas:2,guards:2},web:{replicas:2,guards:2}});
   assert.deepEqual(run(), {api:{replicas:1,guards:1},web:{replicas:1,guards:1}});
@@ -817,7 +851,7 @@ test('candidate endpoints join before the guards detach, and both guards survive
     'dry-run:'+apiGuard, 'dry-run:'+webGuard,
     'create:'+apiGuard, 'create:'+webGuard, 'pin:api', 'pin:web',
     'helm:api', 'open:api', 'detach:api', 'web-handoff',
-    'helm:web', 'open:web', 'detach:web', 'verify', 'delete:'+apiGuard, 'delete:'+webGuard
+    'helm:web', 'open:web', 'detach:web', 'verify', 'restore:api', 'delete:'+apiGuard, 'delete:'+webGuard
   ]);
   assert.deepEqual(options.guards, []);
   assert.deepEqual(routed('api').map(p => p.metadata.name), ['school-mamage-api-2']);
@@ -879,6 +913,71 @@ test('active HPA reserves its configured ceiling and a late failure rolls back t
   assert.deepEqual(evidence['guard-capacity.json'], {api:{replicas:2,guards:3},web:{replicas:2,guards:2}});
   assert.deepEqual(routed('api').map(pod=>pod.metadata.name), [apiGuard,apiGuard+'-2',apiGuard+'-3']);
   assert.deepEqual(routed('web').map(pod=>pod.metadata.name), [webGuard,webGuard+'-2']);
+});
+
+test('HPA scale-up and a same-name replacement stay off the API Service until their UIDs are verified', async () => {
+  const {options, routed, pods, deployments, events} = rolloutFixture({api:2,web:1}, {apiMax:3});
+  options.apiAutoscaling = {minReplicas:1,maxReplicas:3};
+  const admitted = new Set();
+  options.verifyApiDatabase = batch => {
+    for (const pod of batch) {
+      assert.ok(!routed('api').some(serving => serving.metadata.uid === pod.metadata.uid));
+      admitted.add(pod.metadata.uid);
+    }
+  };
+  const beforeVerify = options.verify;
+  options.verify = () => {
+    beforeVerify();
+    const previous = pods.get('school-mamage-api-2-1');
+    const replacement = (name, uid, ip) => {
+      const pod = structuredClone(previous);
+      Object.assign(pod.metadata, {name,uid});
+      delete pod.metadata.labels[verifiedApiLabel];
+      pod.status.podIP = ip;
+      pods.set(name,pod);
+    };
+    replacement(previous.metadata.name, 'replacement-uid', '192.0.2.201');
+    replacement('school-mamage-api-2-2', 'hpa-uid', '192.0.2.202');
+    deployments.get('school-mamage-api').spec.replicas = 3;
+    assert.deepEqual(routed('api').map(pod => pod.metadata.uid), ['school-mamage-api-2']);
+  };
+  await switchRelease(options);
+  assert.ok(admitted.has('replacement-uid') && admitted.has('hpa-uid'));
+  assert.equal(routed('api').length,3);
+  assert.ok(events.indexOf('restore:api') > events.indexOf('verify'));
+});
+
+test('the API admission patch cannot label a replacement that races a verified candidate', async () => {
+  const {options, controls, pods, routed} = rolloutFixture();
+  controls.beforePodPatch = name => {
+    if (name !== 'school-mamage-api-2') return;
+    const replacement = structuredClone(pods.get(name));
+    replacement.metadata.uid = 'unverified-uid';
+    pods.set(name,replacement);
+  };
+  await assert.rejects(switchRelease(options), /UID precondition failed/);
+  assert.equal(pods.get('school-mamage-api-2').metadata.labels[verifiedApiLabel], undefined);
+  assert.deepEqual(routed('api').map(pod => pod.metadata.name), [apiGuard]);
+});
+
+test('rollback rechecks a same-name replacement guard before exposing it', async () => {
+  const {options, controls, pods, routed, evidence} = rolloutFixture();
+  const previousVerify = options.verify;
+  options.verify = () => {
+    previousVerify();
+    const replacement = structuredClone(pods.get(apiGuard));
+    replacement.metadata.uid = 'replacement-guard-uid';
+    delete replacement.metadata.labels[verifiedApiLabel];
+    pods.set(apiGuard,replacement);
+    throw Error('Final verification failed');
+  };
+  options.verifyApiDatabase = batch => {
+    if (batch.some(pod => pod.metadata.uid === 'replacement-guard-uid')) throw Error('Replacement guard database mismatch');
+  };
+  await assert.rejects(switchRelease(options), /Final verification failed/);
+  assert.equal(pods.get(apiGuard).metadata.labels[verifiedApiLabel], undefined);
+  assert.deepEqual(routed('api').map(pod => pod.metadata.name), ['school-mamage-api-2']);
+  assert.match(evidence['traffic-recovery.json'][1].error, /Replacement guard database mismatch/);
 });
 
 test('an autoscaled candidate that shrinks while isolated cannot cut serving capacity', async () => {
