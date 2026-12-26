@@ -1,6 +1,7 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const { assessRelease, guardSensitiveMigrations, photoIndex013, activityWebProgress014 } = require('./maintenance-release-preflight.cjs');
+const { videoPublications015 } = require('../apps/server/scripts/video-publications-schema.cjs');
 
 const older = '20261226_008_activity_web_layout.sql';
 const news = '20261226_009_ai_news_receipts_and_scope.sql';
@@ -22,6 +23,26 @@ const activityWebFacts = {
   activityWeb:{baseline:baselineSha, workerHandoff:'drained-and-fenced', mediaWritesStopped:true, schemaVerified:true, progressVerified:true},
 };
 const with014 = new Map([...baseline, [activityWebProgress014,'progress']]);
+
+test('015 requires its own receipt without reopening the 014 handoff and can remain after code rollback', () => {
+  const next = new Map([...with014, [videoPublications015, 'publications']]);
+  const applied = [...with014.keys()];
+  const compatible = { baseline:true,candidate:true };
+  const options = {baseline:with014, candidate:next, activityWebCompatibility:compatible, applied};
+  const pending = assess(options);
+  assert.deepEqual(pending.pending, [videoPublications015]);
+  assert.deepEqual(pending.migrationChecks, [{migration:videoPublications015, policy:'additive-table'}]);
+  assert.equal(pending.maintenanceWindow, false);
+  assert.equal(pending.activityWebOrdinaryReleaseBlocked, false);
+  assert.deepEqual(guardSensitiveMigrations([activityWebProgress014,videoPublications015]), [activityWebProgress014]);
+  assert.equal(assess({...options, applied:[...next.keys()]}).status, 'no-blocker-in-supplied-evidence');
+  const rollback = assess({...options, baseline:next, candidate:with014, applied:[...next.keys()]});
+  assert.deepEqual(rollback.retainedAdditiveMigrations, [videoPublications015]);
+  assert.equal(rollback.status, 'no-blocker-in-supplied-evidence');
+  const edited = assess({...options, baseline:next, candidate:new Map([...next,[videoPublications015,'rewritten']]), applied:[...next.keys()]});
+  assert.deepEqual(edited.changedApplied, [videoPublications015]);
+  assert.equal(edited.status, 'review-required');
+});
 
 test('preflight lists candidates in runner order and flags every incomplete gate without writing SQL', () => {
   const report = assess();

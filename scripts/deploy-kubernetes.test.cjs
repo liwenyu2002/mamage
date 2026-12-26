@@ -17,6 +17,7 @@ const {
 const { assertLegacyHandoff } = require('./deploy-remote.cjs');
 const { news009, upload010, news011, archive012, photoIndex013 } = require('./maintenance-release-preflight.cjs');
 const activityWebProgress014 = '20261226_014_activity_web_progress.sql';
+const { videoPublications015 } = require('../apps/server/scripts/video-publications-schema.cjs');
 test('deployment uses the school cluster, validates targets and only accepts immutable native bases', () => {
   assert.equal(targetOptions({}).host, 'ubuntu@10.1.131.37');
   for (const env of [{ MAMAGE_DEPLOY_HOST: 'host;exit' }, { MAMAGE_NAMESPACE: '../db' }, { MAMAGE_COMPAT_BASE_IMAGE: 'api:latest' }]) {
@@ -90,6 +91,10 @@ test('preflight checks the candidate migration list against the live database le
       assert.throws(() => assertReleaseMigrations(['old.sql','new.SQL',protectedMigration], dir), /cannot roll back across protected migrations/);
     }
     assert.doesNotThrow(() => assertReleaseMigrations(['old.sql','new.SQL',photoIndex013], dir));
+    assert.doesNotThrow(() => assertReleaseMigrations(['old.sql','new.SQL',videoPublications015], dir));
+    write(videoPublications015);
+    assert.throws(() => assertReleaseMigrations(['old.sql','new.SQL'], dir), /015_video_publications/);
+    assert.doesNotThrow(() => assertReleaseMigrations(['old.sql','new.SQL',videoPublications015], dir));
   } finally { fs.rmSync(dir, {recursive:true, force:true}); }
 });
 

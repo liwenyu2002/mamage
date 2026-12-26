@@ -7,6 +7,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { parseArgs } = require('node:util');
+const { videoPublicationsState } = require('../apps/server/scripts/video-publications-schema.cjs');
 
 async function checkBundle(r) {
   const fs = require('node:fs');
@@ -128,7 +129,13 @@ PROBE
         ;;
       *) exit 1 ;;
     esac
-    printf 'restore-result\t%s\t%s\n' "$("\${cli[@]}" -e 'SELECT VERSION()')" "$activity"
+    echo video-015-structure
+    if ! publications=$("\${cli[@]}" drill -e "${videoPublicationsState}" 2>/tmp/check-error); then exit 1; fi
+    case "$publications" in
+      not-installed|verified) ;;
+      *) exit 1 ;;
+    esac
+    printf 'restore-result\t%s\t%s\t%s\n' "$("\${cli[@]}" -e 'SELECT VERSION()')" "$activity" "$publications"
     printf '%s\n' "$counts"
   `;
   return {
@@ -141,13 +148,13 @@ PROBE
 
 function restoreResult(log) {
   const [marker, ...counts] = log.split('\n').slice(-7);
-  const match = /^restore-result\t(\d+\.\d+\.\d+[^\s]*)\t(verified|not-installed)$/.exec(marker);
+  const match = /^restore-result\t(\d+\.\d+\.\d+[^\s]*)\t(verified|not-installed)\t(verified|not-installed)$/.exec(marker);
   const values = counts.map(Number);
   assert.ok(match && counts.length === 6 && counts.every(value => /^\d+$/.test(value))
     && values.every(Number.isSafeInteger) && values[0]>0 && values[5]>0, 'Incomplete database restore verification');
   return {
     ...Object.fromEntries(['tables','projects','photos','folders','grants','migrations'].map((key,i)=>[key,values[i]])),
-    mysqlVersion: match[1], activity014: match[2],
+    mysqlVersion: match[1], activity014: match[2], videoPublications015: match[3],
   };
 }
 
@@ -200,7 +207,7 @@ function verify({ namespace, release }, drill = false, {
         };
         const stages = logs(worker.name).filter(s => /^(receipt|download|extract|manifest|failure [A-Za-z0-9_]+)$/.test(s));
         if (drill) {
-          const steps = logs('restore').filter(s => /^(initialize|import|checks|activity-014-structure|activity-014-write|activity-014-mysql-error [0-9]+)$/.test(s));
+          const steps = logs('restore').filter(s => /^(initialize|import|checks|activity-014-structure|activity-014-write|activity-014-mysql-error [0-9]+|video-015-structure)$/.test(s));
           stages.push(...steps);
         }
         throw Error('Bundle check failed' + (stages.length ? ' at ' + stages.join(' ') : ' (' + (done.reason || 'no logs') + ')'));

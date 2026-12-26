@@ -32,6 +32,7 @@ RUN python3 -m venv /opt/python \
 COPY --chown=node:node apps/server/ ./
 COPY deploy/docker/Dockerfile.api /opt/mamage-build/Dockerfile.api
 USER node
+RUN --network=none node scripts/test_migration_files.js
 EXPOSE 8080
 STOPSIGNAL SIGTERM
 ENTRYPOINT ["/usr/bin/tini", "--"]

@@ -71,9 +71,12 @@ COPY --from=build /opt/vips/lib/ /opt/vips/lib/
 COPY --from=build /opt/vips/share/ /opt/vips/share/
 COPY --from=build --chown=node:node /app/node_modules/sharp/src/build/Release/ /app/node_modules/sharp/src/build/Release/
 COPY --chown=node:node apps/server/scripts/resnet_feature.py apps/server/scripts/test_compatible_image_runtime.js apps/server/scripts/verify_container_runtime.js apps/server/scripts/run_migrations.js apps/server/scripts/test_migration_files.js /app/scripts/
+COPY --chown=node:node apps/server/scripts/migration_schema_checks.js apps/server/scripts/video-publications-schema.cjs /app/scripts/
+COPY --chown=node:node apps/server/scripts/migrations/ /app/scripts/migrations/
 RUN find /app -type f -name '._*' -delete
 ENV LD_LIBRARY_PATH=/opt/vips/lib \
     IMAGE_SIMILARITY_CPU_BACKEND=generic
 USER node
+RUN --network=none node scripts/test_migration_files.js
 RUN node -e 'const sharp=require("sharp"); if(sharp.versions.vips!=="8.18.7")process.exit(1); console.log(sharp.versions)'
 COPY deploy/docker/Dockerfile.api.compat /opt/mamage-build/Dockerfile.api.compat

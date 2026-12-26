@@ -23,6 +23,7 @@ const { acquireJobLock } = require('../lib/job_lock');
 
 const { MIGRATIONS_DIR, listMigrationFiles } = require('../lib/migration_files');
 const { assertMigrationSchema, schemaCheckedMigrations } = require('./migration_schema_checks');
+const { videoPublications015, videoPublicationsState, assertVideoPublicationsSchema } = require('./video-publications-schema.cjs');
 const ACTIVITY_PROGRESS_MIGRATION = '20261226_014_activity_web_progress.sql';
 
 function splitStatements(sqlText) {
@@ -166,12 +167,14 @@ async function applyOne(conn, filename) {
   const statements = splitStatements(sql);
   try {
     await assertMigrationSchema(conn, filename, { before: true });
+    if (filename === videoPublications015) await assertVideoPublicationsSchema(conn, { before: true });
     await conn.beginTransaction();
     const offset = filename === ACTIVITY_PROGRESS_MIGRATION ? await activityProgressResumeOffset(conn, statements) : 0;
     for (const stmt of statements.slice(offset)) {
       await conn.query(stmt);
     }
     await assertMigrationSchema(conn, filename);
+    if (filename === videoPublications015) await assertVideoPublicationsSchema(conn);
     await conn.query('INSERT INTO schema_migrations (filename) VALUES (?)', [filename]);
     await conn.commit();
     console.log(`[migrate] applied: ${filename} (${statements.length} statements)`);
@@ -195,7 +198,10 @@ async function verifySchema(conn, applied) {
       throw Error(`migration schema verification failed (${filename}): ${err.message}`);
     }
   }
+  const [[{ state }]] = await conn.query(videoPublicationsState);
+  if (!['verified', 'not-installed'].includes(state)) throw Error(`migration schema verification failed (${videoPublications015}): incomplete schema or receipt`);
   console.log('[migrate] verified: 009–012 and 014');
+  console.log(`[migrate] video publications (015): ${state}`);
 }
 
 async function main() {

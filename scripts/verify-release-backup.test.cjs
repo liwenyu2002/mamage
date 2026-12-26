@@ -52,7 +52,8 @@ function cluster({ createError, deleteError, failure = false, restoreLog, bundle
   return { options, calls, get job() { return job; } };
 }
 
-const restoreLog = activity => ['restore-result\t9.6.0\t' + activity, 6, 1, 2, 0, 0, 1].join('\n');
+const restoreLog = (activity, publications = 'not-installed') =>
+  [`restore-result\t9.6.0\t${activity}\t${publications}`, 6, 1, 2, 0, 0, 1].join('\n');
 
 test('restore reports the exact backup digest, runtime version and separate 014 result', () => {
   for (const activity of ['verified', 'not-installed']) {
@@ -60,6 +61,7 @@ test('restore reports the exact backup digest, runtime version and separate 014 
     const result = verify(target, true, mocked.options);
     assert.equal(result.restoredDatabaseSHA256, digest);
     assert.equal(result.restored.activity014, activity);
+    assert.equal(result.restored.videoPublications015, 'not-installed');
     assert.equal(result.restored.mysqlVersion, '9.6.0');
     assert.equal(mocked.job.kind, 'Job');
     assert.equal(mocked.job.spec.ttlSecondsAfterFinished, 600);
@@ -114,6 +116,11 @@ CREATE TABLE schema_migrations (filename VARCHAR(190) PRIMARY KEY);
 INSERT INTO schema_migrations VALUES ('legacy-fixture.sql');
 `;
 const filename014 = '20261226_014_activity_web_progress.sql';
+const { videoPublications015 } = require('../apps/server/scripts/video-publications-schema.cjs');
+const videoDdl = readFileSync(join(__dirname, '../apps/server/scripts/migrations', videoPublications015), 'utf8');
+const videoDump = 'CREATE TABLE video_projects (id BIGINT UNSIGNED PRIMARY KEY); INSERT INTO video_projects VALUES (1);'
+  + videoDdl + "INSERT INTO video_publications VALUES (1,0,'wechat',1,'synthetic',CURRENT_TIMESTAMP(3));"
+  + `INSERT INTO schema_migrations VALUES ('${videoPublications015}');`;
 const ddl = readFileSync(join(__dirname, '../apps/server/scripts/migrations', filename014), 'utf8');
 const receipt014 = `INSERT INTO schema_migrations VALUES ('${filename014}');`;
 const mysqlAvailable = spawnSync('mysqld', ['--no-defaults', '--version'], { stdio: 'ignore' }).status === 0;
@@ -240,6 +247,9 @@ test('socket-only MySQL restore exercises legacy, real 014, missing and unprivil
   const cases = [
     ['legacy fixture', minimalDump, /restore-result\t[^\t]+\tnot-installed/],
     ['complete 014', minimalDump + ddl + receipt014, /restore-result\t[^\t]+\tverified/],
+    ['complete 014 and 015', minimalDump + ddl + receipt014 + videoDump, /restore-result\t[^\t]+\tverified\tverified/],
+    ['015 missing its cascade', minimalDump + videoDump + 'ALTER TABLE video_publications DROP FOREIGN KEY fk_video_publications_project;',
+      null, /video-015-structure/],
     ['missing 014 trigger', minimalDump + ddl + receipt014 + 'DROP TRIGGER activity_web_media_update;', null, /activity-014-structure/],
     ['missing definer', minimalDump + ddl.replaceAll('CREATE TRIGGER', "CREATE DEFINER='missing_fixture'@'localhost' TRIGGER")
       + receipt014, null, /activity-014-mysql-error 1449/],
@@ -266,7 +276,7 @@ test('socket-only MySQL restore exercises legacy, real 014, missing and unprivil
         if (success) {
           assert.equal(result.status, 0, result.stdout + result.stderr);
           assert.match(result.stdout, success);
-          assert.match(result.stdout, /\n6\n0\n0\n0\n0\n[12]\n$/, 'Synthetic rows must not affect restored counts');
+          assert.match(result.stdout, /\n[68]\n0\n0\n0\n0\n[123]\n$/, 'Synthetic rows must not affect restored counts');
         } else {
           assert.equal(result.status, 1, result.stdout + result.stderr);
           assert.match(result.stdout, failure);

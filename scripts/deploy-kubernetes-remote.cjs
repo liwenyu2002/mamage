@@ -14,6 +14,7 @@ const { buildOutput, recordImportStart, failedAttempts } = require('./release-at
 const { assertNoTransitionGuards, releaseCapacity, trafficLabel, verifiedApiLabel, releaseName } = require('./deploy-kubernetes.cjs');
 
 const activityWebProgress014 = '20261226_014_activity_web_progress.sql';
+const { videoPublications015, videoPublicationsState } = require('../apps/server/scripts/video-publications-schema.cjs');
 
 function protectedReleaseMigrations(names) {
   const writeContracts = new Set(guardSensitiveMigrations(names));
@@ -241,6 +242,10 @@ const databaseStateQuery = `
   (async () => {
     const [[identity]] = await pool.query('SELECT DATABASE() AS schemaName, @@server_uuid AS serverUuid');
     const [rows] = await pool.query('SELECT filename FROM schema_migrations');
+    if (rows.some(row => row.filename === ${JSON.stringify(videoPublications015)})) {
+      const [[{state}]] = await pool.query(${JSON.stringify(videoPublicationsState)});
+      if (state !== 'verified') throw Object.assign(Error('Incompatible video publications schema'), {code: 'VIDEO_PUBLICATIONS_SCHEMA_UNVERIFIED'});
+    }
     console.log(JSON.stringify({ ...identity, env: {
       DB_HOST: process.env.DB_HOST, DB_PORT: process.env.DB_PORT, DB_NAME: process.env.DB_NAME
     }, applied: rows.map(row => row.filename) }));

@@ -5,6 +5,7 @@ const { execFileSync } = require('node:child_process');
 const { createHash } = require('node:crypto');
 const { parseArgs } = require('node:util');
 const { listMigrationFiles, MIGRATIONS_DIR } = require('../apps/server/lib/migration_files');
+const { videoPublications015 } = require('../apps/server/scripts/video-publications-schema.cjs');
 
 const root = path.resolve(__dirname, '..');
 const migrations = 'apps/server/scripts/migrations/';
@@ -24,6 +25,7 @@ const migrationPolicies = new Map([
   [archive012, 'archive-write-overlap'],
   [photoIndex013, 'online-index'],
   [activityWebProgress014, 'maintenance-window'],
+  [videoPublications015, 'additive-table'],
 ]);
 
 const activityWebContract = {
@@ -39,7 +41,8 @@ function maintenanceMigrations(names) {
 // Ordinary releases restart old API code in guards, so both versions must
 // implement every write contract. Online index changes add no write contract.
 function guardSensitiveMigrations(names) {
-  return [...names].filter(name => migrationPolicies.has(name) && migrationPolicies.get(name) !== 'online-index');
+  return [...names].filter(name => migrationPolicies.has(name)
+    && !['online-index', 'additive-table'].includes(migrationPolicies.get(name)));
 }
 
 const git = args => execFileSync('git', args, { cwd:root, encoding:'utf8', stdio:['ignore','pipe','ignore'],
@@ -159,13 +162,14 @@ function assessRelease({ baseline, baselineSha, candidate, applied, candidateSha
     if (evidence?.activityWeb?.progressVerified !== true) missingEvidence.push('activity-web-progress-verified');
   }
   const retainedOnlineMigrations = appliedNotInCandidate.filter(name => migrationPolicies.get(name) === 'online-index');
+  const retainedAdditiveMigrations = appliedNotInCandidate.filter(name => migrationPolicies.get(name) === 'additive-table');
   const blocked = worktree || pending.length || changedApplied.length || activityWebRollback || activityWebSqlChanged ||
-    appliedNotInCandidate.some(name => !retainedOnlineMigrations.includes(name))
+    appliedNotInCandidate.some(name => !retainedOnlineMigrations.includes(name) && !retainedAdditiveMigrations.includes(name))
     || unclassifiedMigrations.length || missingEvidence.length;
   return {
     candidate: worktree ? 'worktree-preview' : candidateSha,
     status: blocked ? 'review-required' : maintenanceWindow ? 'maintenance-evidence-consistent' : 'no-blocker-in-supplied-evidence',
-    newInCandidate, pending, changedApplied, appliedNotInCandidate, retainedOnlineMigrations, unclassifiedMigrations,
+    newInCandidate, pending, changedApplied, appliedNotInCandidate, retainedOnlineMigrations, retainedAdditiveMigrations, unclassifiedMigrations,
     migrationChecks, maintenanceWindow, maintenanceMigrations:requiredMaintenance, uploadOverlapReview, archiveWriteOverlapReview, missingEvidence,
     activityWebOrdinaryReleaseBlocked, activityWebRollback, activityWebSqlChanged,
   };

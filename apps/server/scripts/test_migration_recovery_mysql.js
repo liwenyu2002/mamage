@@ -14,6 +14,53 @@ const runMigrations = (...args) => execute(process.execPath, [require.resolve('.
   timeout: 30000, env: { ...process.env, DB_CONNECTION_LIMIT: '1' },
 });
 
+async function verifyVideoPublicationsUpgrade() {
+  const { videoPublications015, videoPublicationsState } = require('./video-publications-schema.cjs');
+  const ddl = readFileSync(path.join(__dirname, 'migrations', videoPublications015), 'utf8');
+  const forget = () => pool.query('DELETE FROM schema_migrations WHERE filename = ?', [videoPublications015]);
+  const state = async () => (await pool.query(videoPublicationsState))[0][0].state;
+  const [project] = await pool.query("INSERT INTO video_projects (user_id,name,project_json) VALUES (1,'015 fixture','{}')");
+  try {
+    assert.equal(await state(), 'verified', 'fresh bootstrap includes 015');
+    await pool.query('DROP TABLE video_publications');
+    await forget();
+    assert.equal(await state(), 'not-installed');
+    assert.match((await runMigrations('--verify-schema')).stdout, /015\): not-installed/);
+    assert.match((await runMigrations()).stdout, /newly applied: 1,/);
+    const id = project.insertId;
+    await pool.query("INSERT INTO video_publications (project_id,platform,revision,draft_json) VALUES (?,'wechat',1,'draft')", [id]);
+    await pool.query('INSERT INTO video_publications (project_id,render_job_id,platform,revision,draft_json) VALUES ?', [
+      [[id,7,'wechat',2,'export'], [id,0,'WECHAT',1,'distinct platform']],
+    ]);
+    await assert.rejects(pool.query("INSERT INTO video_publications (project_id,platform,revision,draft_json) VALUES (?,'wechat',1,'duplicate')", [id]),
+      { code: 'ER_DUP_ENTRY' });
+    await assert.rejects(pool.query("INSERT INTO video_publications (project_id,platform,revision,draft_json) VALUES (0,'wechat',1,'orphan')"),
+      { code: 'ER_NO_REFERENCED_ROW_2' });
+    await forget();
+    assert.equal(await state(), 'incomplete');
+    await assert.rejects(runMigrations('--verify-schema'), /015_video_publications/);
+    assert.match((await runMigrations()).stdout, /newly applied: 1,/);
+    const [rows] = await pool.query('SELECT render_job_id,platform,draft_json FROM video_publications WHERE project_id=? ORDER BY render_job_id,platform', [id]);
+    assert.deepEqual(rows.map(row => [Number(row.render_job_id),row.platform,row.draft_json]), [[0,'WECHAT','distinct platform'],[0,'wechat','draft'],[7,'wechat','export']]);
+    await pool.query('DELETE FROM video_projects WHERE id=?', [id]);
+    const [[{ count }]] = await pool.query('SELECT COUNT(*) AS count FROM video_publications WHERE project_id=?', [id]);
+    assert.equal(count, 0);
+
+    await pool.query('ALTER TABLE video_publications DROP FOREIGN KEY fk_video_publications_project');
+    await assert.rejects(runMigrations('--verify-schema'), /015_video_publications/);
+    await forget();
+    await assert.rejects(runMigrations(), /Incompatible migration schema: video_publications/);
+    assert.equal(await state(), 'incomplete');
+    await pool.query('DROP TABLE video_publications');
+    await pool.query(ddl);
+    await runMigrations();
+    assert.equal(await state(), 'verified');
+    console.log('015 fresh install, old project upgrade, receipt recovery and cascades passed');
+  } finally {
+    await pool.query('DELETE FROM video_projects WHERE id=?', [project.insertId]);
+  }
+}
+
 async function verifyMigrationSchemaContracts() {
   const cases = [
     {
@@ -193,6 +240,7 @@ async function main() {
   }
   await verifyActivityProgressRecovery();
   await verifyMigrationSchemaContracts();
+  await verifyVideoPublicationsUpgrade();
 }
 main().catch(error => { console.error(error.stderr || error.message); process.exitCode = 1; })
   .finally(() => pool.end());
