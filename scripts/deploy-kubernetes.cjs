@@ -1,8 +1,41 @@
 const fs = require('node:fs');
 const path = require('node:path');
+const { randomBytes } = require('node:crypto');
 const { execFileSync } = require('node:child_process');
 const { checkPublish } = require('./check-publish.cjs');
+const trafficLabel = 'mamage.io/release-guard';
 const quote = value => "'" + String(value).replaceAll("'", "'\\''") + "'";
+const releaseName = release => (release + '-mamage').slice(0, 48).replace(/-$/, '');
+
+function assertNoTransitionGuards(json, release) {
+  const services = ['api', 'web'].map(component => releaseName(release) + '-' + component);
+  const assertClear = names => {
+    const guards = [...new Set(names.filter(name => services.some(service => name?.startsWith(service + '-release-'))))];
+    if (guards.length) throw Error('Unresolved transition guards: ' + guards.join(', '));
+  };
+  assertClear(json('get', 'pods').items.map(pod => pod.metadata.name));
+  const selector = 'kubernetes.io/service-name in (' + services.join(',') + ')';
+  assertClear(json('get', 'endpointslice', '-l', selector).items.flatMap(slice =>
+    (slice.endpoints || []).map(endpoint => endpoint.targetRef?.name)));
+  for (const service of services) {
+    if (Object.hasOwn(json('get', 'service', service).spec.selector || {}, trafficLabel)) {
+      throw Error('Unresolved transition Service selector: ' + service);
+    }
+  }
+}
+
+function releaseCapacity(json, release) {
+  const autoscalers = json('get', 'hpa').items.filter(hpa => hpa.spec.scaleTargetRef.kind === 'Deployment');
+  return Object.fromEntries(['api', 'web'].map(component => {
+    const name = releaseName(release) + '-' + component;
+    const { replicas } = json('get', 'deployment', name).spec;
+    if (!Number.isSafeInteger(replicas) || replicas < 1) throw Error('Guarded release requires a serving replica: ' + name);
+    const limits = autoscalers.filter(hpa => hpa.spec.scaleTargetRef.name === name).map(hpa => hpa.spec.maxReplicas);
+    const guards = Math.max(replicas, ...limits);
+    if (!Number.isSafeInteger(guards)) throw Error('Cannot determine guard capacity: ' + name);
+    return [component, { replicas, guards }];
+  }));
+}
 function targetOptions(env = process.env) {
   const host = env.MAMAGE_DEPLOY_HOST || 'ubuntu@10.1.131.37';
   const namespace = env.MAMAGE_NAMESPACE || 'mamage';
@@ -55,22 +88,35 @@ function webArtifact(sha, runId) {
   } finally { fs.rmSync(temp,{recursive:true,force:true}); }
 }
 
+function releasePreflight(target, ssh, read) {
+  ssh(`set -eu
+    test ! -e ~/mamage-deploy/kubernetes-release.lock || { echo "Release lock present"; exit 1; }
+    free=$(df -B1 --output=avail ~/mamage-deploy | tail -1)
+    echo "Available release space: $free bytes"
+    test "$free" -ge ${12*1024**3 + 64*1024**2} || { echo "Need 12 GiB plus staging space; run npm run release:plan"; exit 1; }
+    sudo -n k3s kubectl -n ${target.namespace} get deployment ${releaseName(target.release)}-api ${releaseName(target.release)}-web
+    ${[target.base,target.webBase].filter(Boolean).map(id=>'sudo -n docker image inspect --format \'{{.Id}}\' '+quote(id)).join('\n')}
+  `);
+  const json = (...args) => JSON.parse(read('sudo -n k3s kubectl -n ' +
+    [target.namespace, ...args, '-o', 'json'].map(quote).join(' ')));
+  assertNoTransitionGuards(json, target.release);
+  return releaseCapacity(json, target.release);
+}
+
 function main() {
   const root = path.resolve(__dirname, '..');
   const git = (...args) => execFileSync('git', args, { cwd: root, encoding: 'utf8' }).trim();
   const run = (name, args, options = {}) => execFileSync(name, args, { cwd: root, stdio: 'inherit', ...options });
   const target = targetOptions();
-  const ssh = (command,input) => run('ssh',['-o','BatchMode=yes','-o','ConnectTimeout=10',target.host,command],
+  const sshArgs = ['-o','BatchMode=yes','-o','ConnectTimeout=10',target.host];
+  const ssh = (command,input) => run('ssh',[...sshArgs,command],
     input===undefined ? {} : {input,stdio:['pipe','inherit','inherit']});
-  const preflight = () => ssh(`set -eu
-    test ! -e ~/mamage-deploy/kubernetes-release.lock || { echo "Release lock present"; exit 1; }
-    free=$(df -B1 --output=avail ~/mamage-deploy | tail -1)
-    echo "Available release space: $free bytes"
-    test "$free" -ge ${12*1024**3 + 64*1024**2} || { echo "Need 12 GiB plus staging space; run npm run release:plan"; exit 1; }
-    sudo -n k3s kubectl -n ${target.namespace} get deployment ${target.release}-mamage-api ${target.release}-mamage-web
-    ${[target.base,target.webBase].filter(Boolean).map(id=>'sudo -n docker image inspect --format \'{{.Id}}\' '+quote(id)).join('\n')}
-  `);
-  if (process.argv.includes('--preflight')) return preflight();
+  const preflight = () => releasePreflight(target, ssh, command => run('ssh',[...sshArgs,command],
+    {encoding:'utf8',stdio:['ignore','pipe','inherit'],maxBuffer:32*1024**2,timeout:60000}));
+  if (process.argv.includes('--preflight')) {
+    console.log(JSON.stringify({guardCapacity: preflight()}));
+    return;
+  }
   if (git('branch','--show-current')!=='main' || git('status','--porcelain')) throw Error('Deploy only a clean, committed main');
   const sha = git('rev-parse','HEAD');
   if (!/^[a-f0-9]{40}$/.test(sha)) throw Error('Invalid revision');
@@ -92,12 +138,15 @@ function main() {
   if (process.argv.includes('--verify-only')) return;
   const image = target.base || 'mamage-api:bootstrap';
   ssh(`set -e; test -x ~/.local/bin/node || { mkdir -p ~/.local/bin; c=$(sudo docker create ${quote(image)}); sudo docker cp "$c":/usr/local/bin/node ~/.local/bin/node; sudo docker rm "$c"; sudo chown "$(id -u):$(id -g)" ~/.local/bin/node; }`);
-  const directory = `/home/${target.host.includes('@') ? target.host.split('@')[0] : 'ubuntu'}/mamage-releases/${sha}-${Date.now()}`;
-  ssh(`set -e; umask 077; mkdir -p ~/mamage-releases; mkdir ${quote(directory)}; tar -xf - -C ${quote(directory)}`,archive);
-  ssh(`set -e; umask 077; cd ${quote(directory)}; cat > web.tar.gz; echo '${web.hash}  web.tar.gz' | sha256sum -c -; mkdir release-web; tar -xzf web.tar.gz -C release-web --no-same-owner; chmod -R a+rX release-web; test -s release-web/index.html; rm web.tar.gz`,web.bytes);
+  const stageId = `${sha}-${Date.now()}-${randomBytes(8).toString('hex')}`;
+  const directory = `/home/${target.host.includes('@') ? target.host.split('@')[0] : 'ubuntu'}/mamage-releases/${stageId}`;
+  const source = directory + '/source';
+  ssh(`set -e; umask 077; mkdir -p ~/mamage-releases; mkdir ${quote(directory)}; mkdir ${quote(source)}; printf %s ${quote(stageId)} > ${quote(directory+'/.source-stage')}; tar -xf - -C ${quote(source)}`,archive);
+  ssh(`set -e; umask 077; cd ${quote(source)}; cat > web.tar.gz; echo '${web.hash}  web.tar.gz' | sha256sum -c -; mkdir release-web; tar -xzf web.tar.gz -C release-web --no-same-owner; chmod -R a+rX release-web; test -s release-web/index.html; rm web.tar.gz`,web.bytes);
   if (values) ssh(`umask 077; dd of=${quote(directory+'/release-values.private.json')} status=none`,values);
-  const options = {...target,values:Boolean(values),runId,webSHA256:web.hash};
-  ssh(`~/.local/bin/node ${quote(directory+'/scripts/deploy-kubernetes-remote.cjs')} ${quote(sha)} ${quote(JSON.stringify(options))}`);
+  const options = {...target,values:Boolean(values),runId,webSHA256:web.hash,stageId};
+  ssh(`~/.local/bin/node ${quote(source+'/scripts/deploy-kubernetes-remote.cjs')} ${quote(sha)} ${quote(JSON.stringify(options))}`);
 }
 if (require.main === module) main();
-module.exports = { quote, targetOptions, verifiedRun, checkTips, main };
+module.exports = { quote, targetOptions, verifiedRun, checkTips, main, releasePreflight, assertNoTransitionGuards,
+  releaseCapacity, trafficLabel, releaseName };

@@ -5,9 +5,10 @@ const { createHash } = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
 const os = require('node:os');
-const { quote, targetOptions } = require('./deploy-kubernetes.cjs');
+const { quote, targetOptions, releasePreflight, trafficLabel } = require('./deploy-kubernetes.cjs');
 const {
-  main, merge, assertReleaseMigrations, importReleaseImage, switchRelease, releaseStageValues, verifyWebHandoff, endpointsReady, buildReleaseApi
+  main, merge, assertReleaseMigrations, importReleaseImage, switchRelease, releaseStageValues, verifyWebHandoff, endpointsReady,
+  buildReleaseApi, guardedHelmFlags, assertCandidateCapacity, cleanStagedSource
 } = require('./deploy-kubernetes-remote.cjs');
 test('deployment uses the school cluster, validates targets and only accepts immutable native bases', () => {
   assert.equal(targetOptions({}).host, 'ubuntu@10.1.131.37');
@@ -64,6 +65,68 @@ test('release images only serve candidate sources and verify every static file b
   assert.match(web, /RUN rm -rf \/usr\/share\/nginx\/html\b[^]*USER 101[^]*COPY release-web\//);
   assert.match(api, /find \/app -mindepth 1 -maxdepth 1 ! -name node_modules [^]*COPY --chown=node:node apps\/server\//);
   assert.match(script, /assert\.equal\(imageFiles, artifactFiles[^]*images\[component\] = importReleaseImage\(/);
+});
+
+function stagedSourceFixture(t) {
+  const home = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'mamage-source-stage-'));
+  t.after(() => fs.rmSync(home, {recursive:true, force:true}));
+  const sha = 'a'.repeat(40), stageId = sha + '-1700000000000-' + 'b'.repeat(16);
+  const parent = path.join(home, 'mamage-releases', stageId);
+  const root = path.join(parent, 'source');
+  const archive = path.join(home, 'mamage-deploy/releases', sha+'-1700000000001');
+  const pointer = path.join(home, 'mamage-deploy/current-kubernetes-release.json');
+  const receipt = {sha, stageId, archive, dataVerified:true};
+  const evidence = [path.join(parent, '.source-stage'), path.join(parent, 'release-values.private.json'),
+    path.join(archive, 'database-before.sql.gz'), path.join(archive, 'api-build.log'),
+    path.join(home, 'mamage-releases', sha+'-1600000000000', 'old-source.js')];
+  const write = (file, value = 'fixture') => {
+    fs.mkdirSync(path.dirname(file), {recursive:true});
+    fs.writeFileSync(file, value);
+  };
+  evidence.forEach(file=>write(file));
+  write(evidence[0], stageId);
+  write(path.join(root, 'release-web/index.html'));
+  write(path.join(root, 'apps/server/app.js'));
+  write(path.join(archive, 'receipt.json'), JSON.stringify(receipt));
+  write(pointer, JSON.stringify(receipt));
+  return {options:{root, home, sha, stageId, archive, guards:[], retentionHealthy:true}, evidence, receipt, pointer, write};
+}
+
+test('successful release removes only its disposable source and Web tree', t => {
+  const {options, evidence, pointer} = stagedSourceFixture(t);
+  assert.equal(cleanStagedSource(options), true);
+  assert.ok(!fs.existsSync(options.root));
+  for (const file of [...evidence, pointer, path.join(options.archive, 'receipt.json')]) assert.ok(fs.existsSync(file));
+});
+
+test('unfinished, legacy and mismatched releases preserve the staged tree', t => {
+  const {options, receipt, pointer, write} = stagedSourceFixture(t);
+  for (const changes of [{stageId:undefined}, {guards:['unresolved-guard']}, {retentionHealthy:false}]) {
+    assert.equal(cleanStagedSource({...options, ...changes}), false);
+  }
+  write(pointer, JSON.stringify({...receipt, stageId:'another-stage'}));
+  assert.throws(()=>cleanStagedSource(options), /matching published release pointer/);
+  write(pointer, JSON.stringify(receipt));
+  const attention = path.join(options.archive, 'attention.json');
+  write(attention);
+  assert.throws(()=>cleanStagedSource(options), /requires investigation/);
+  fs.unlinkSync(attention);
+  fs.unlinkSync(path.join(options.archive, 'receipt.json'));
+  assert.throws(()=>cleanStagedSource(options), {code:'ENOENT'});
+  assert.ok(fs.existsSync(path.join(options.root, 'release-web/index.html')));
+});
+
+test('source cleanup refuses a mismatched stage, marker or symlinked source directory', t => {
+  const {options, evidence, write} = stagedSourceFixture(t);
+  assert.throws(()=>cleanStagedSource({...options, root:path.dirname(options.root)}), /stage path/);
+  write(evidence[0], 'another-stage');
+  assert.throws(()=>cleanStagedSource(options), /marker does not match/);
+  write(evidence[0], options.stageId);
+  const unrelated = path.join(options.home, 'unrelated');
+  fs.renameSync(options.root, unrelated);
+  fs.symlinkSync(unrelated, options.root);
+  assert.throws(()=>cleanStagedSource(options), /Unsafe source stage directory/);
+  assert.ok(fs.existsSync(path.join(unrelated, 'release-web/index.html')));
 });
 
 test('API refresh permits JS updates but rejects browser, Sharp and lifecycle dependency changes', () => {
@@ -142,9 +205,16 @@ test('API refresh checks installed versions, loaded Sharp and every Chromium exe
   assert.throws(() => runtimeVersions(app, browserRoot), /Installed sharp does not match/);
 });
 
-function rolloutFixture() {
+function rolloutFixture(replicaCounts = {api:1,web:1}, {apiMax, nodes = ['fixture-node']} = {}) {
   const images = { api: {repository:'mamage-api', digest:'api-new'}, web: {repository:'mamage-web', digest:'web-new'} };
-  const specs = Object.fromEntries(['api', 'web'].map(c => [c, { nodeName:'fixture-node', containers:[{name:c,image:'mamage-'+c+':old'}] }]));
+  const instance = 'app.kubernetes.io/instance', component = 'app.kubernetes.io/component';
+  const labels = c => ({[instance]:'school', [component]:c});
+  const specs = Object.fromEntries(['api', 'web'].map(c => [c, {
+    affinity:{nodeAffinity:{requiredDuringSchedulingIgnoredDuringExecution:{nodeSelectorTerms:[
+      {matchExpressions:[{key:'storage',operator:'In',values:['local']}]}]}}},
+    containers:[{name:c,image:'mamage-'+c+':old'}]
+  }]));
+  specs.api.containers[0].envFrom = [{secretRef:{name:'old-api-config'}}];
   specs.web.containers[0].volumeMounts = [
     {name:'config',mountPath:'/etc/nginx/conf.d/default.conf',subPath:'nginx.conf',readOnly:true},
     {name:'assets',mountPath:'/var/cache/mamage-assets',readOnly:true}
@@ -154,52 +224,145 @@ function rolloutFixture() {
     {name:'assets',persistentVolumeClaim:{claimName:'web-assets'}}
   ];
   specs.web.initContainers = [{name:'retain-hashed-assets',image:'mamage-web:old',volumeMounts:[{name:'assets',mountPath:'/assets'}]}];
-  const pods = new Map(), endpoints = new Set(), events = [];
-  const controls = { failEndpoint:null, failUpgrade:null, staleApi:false, failHandoff:false };
-  const ready = [{type:'Ready',status:'True'}];
+  const pods = new Map(), services = new Map(), deployments = new Map(), replicaSets = new Map(), events = [];
+  const controls = {};
+  const revision = 'deployment.kubernetes.io/revision';
+  const endpoint = pod => ({targetRef:{name:pod.metadata.name,uid:pod.metadata.uid},
+    addresses:[pod.status.podIP],conditions:{ready:true,serving:true,terminating:false}});
+  const matchingPods = selector => [...pods.values()].filter(pod =>
+    Object.entries(selector).every(([key,value]) => pod.metadata.labels[key] === value));
+  const routed = c => matchingPods(services.get('school-mamage-'+c).spec.selector)
+    .filter(pod => pod.status?.conditions[0].status === 'True');
+  let ip = 0;
+  const markReady = pod => { pod.status = {podIP:'192.0.2.'+(++ip),conditions:[{type:'Ready',status:'True'}]}; };
+  const setDeployment = (c, generation) => {
+    const name = 'school-mamage-'+c, rs = name+'-'+generation;
+    const replicas = c === 'api' && generation === '2' && controls.idleCandidate ? 1 : replicaCounts[c];
+    deployments.set(name, {metadata:{uid:name,annotations:{[revision]:generation}},
+      spec:{replicas,template:{metadata:{labels:labels(c)},spec:structuredClone(specs[c])}}});
+    replicaSets.set(name, {metadata:{uid:rs,annotations:{[revision]:generation},
+      ownerReferences:[{kind:'Deployment',controller:true,uid:name}]}});
+    for (let i = 0; i < replicas; i++) {
+      const podName = i === 0 ? rs : rs+'-'+i;
+      const pod = {metadata:{name:podName,uid:podName,labels:labels(c),
+        ownerReferences:[{kind:'ReplicaSet',controller:true,uid:rs}]},
+        spec:{...structuredClone(specs[c]),nodeName:nodes[i % nodes.length]}};
+      markReady(pod);
+      if (controls.unreadyApi && c === 'api') pod.status.conditions[0].status = 'False';
+      pods.set(podName, pod);
+    }
+  };
+  for (const c of ['api','web']) {
+    services.set('school-mamage-'+c,{spec:{selector:labels(c)}});
+    setDeployment(c,'1');
+  }
+  const stale = new Map(), evidence = {};
+  const baselineGuardNames = c => Array.from({length:c === 'api' ? Math.max(replicaCounts.api, apiMax || 1) : replicaCounts.web},
+    (_, i) => (c === 'api' ? apiGuard : webGuard) + (i ? '-'+(i+1) : ''));
+  const candidateNames = c => Array.from({length:replicaCounts[c]}, (_, i) => 'school-mamage-'+c+'-2'+(i ? '-'+i : ''));
+  const readyGuardNames = c => routed(c).map(p=>p.metadata.name).sort();
+  const removeDeployment = c => {
+    for (const pod of pods.values()) {
+      if (pod.metadata.ownerReferences?.some(owner => owner.uid === 'school-mamage-'+c+'-1')) pods.delete(pod.metadata.name);
+    }
+  };
   const options = {
     release:'school', sha:'a'.repeat(40), images, guards:[], webAssetsClaim:'web-assets',
+    save(file, selectors) {
+      if (file === 'service-selectors-before.json') assert.deepEqual(selectors, {api:labels('api'),web:labels('web')});
+      evidence[file] = selectors;
+    },
     json(_get, kind, value, selector) {
       if (kind === 'pod') return pods.get(value);
-      if (kind === 'endpointslice' || (kind === 'pods' && !value)) return {items:[]};
-      const component = (selector || value).split(/[-=]/).at(-1);
-      if (kind === 'deployment') return {spec:{template:{metadata:{labels:{}},spec:specs[component]}}};
-      assert.equal(kind,'pods');
-      return {items:[...pods.values(), {
-        metadata:{name:component+'-managed',ownerReferences:[{kind:'ReplicaSet',controller:true}]},
-        spec:specs[component], status:{conditions:ready}
-      }]};
+      if (kind === 'service') return services.get(value);
+      if (kind === 'deployment') {
+        const deployment = structuredClone(deployments.get(value));
+        if (controls.scaleUp && value.endsWith('-api')) deployment.spec.replicas++;
+        return deployment;
+      }
+      if (kind === 'hpa') return {items:apiMax ? [{spec:{maxReplicas:apiMax,scaleTargetRef:{kind:'Deployment',name:'school-mamage-api'}}}] : []};
+      if (kind === 'node') return {status:{conditions:[{type:'DiskPressure',status:controls.diskPressure ? 'True' : 'False'}]}};
+      if (kind === 'replicasets') return {items:[replicaSets.get('school-mamage-'+selector.split('=').at(-1))]};
+      if (kind === 'endpointslice') {
+        if (selector.includes(' in ')) return {items:[]};
+        const c = selector.split('-').at(-1);
+        const endpoints = routed(c).filter(pod => !(controls.noCandidateEndpoint && c === 'api' && pod.metadata.name === 'school-mamage-api-2')).map(endpoint);
+        const previous = stale.get(c);
+        if (!previous) return {items:[{endpoints}]};
+        return {items:[{endpoints},{endpoints:[previous]}]};
+      }
+      assert.equal(kind, 'pods');
+      const filter = selector ? Object.fromEntries(selector.split(',').map(pair => pair.split('='))) : {};
+      return {items:matchingPods(filter)};
     },
-    createPod(pod) {
+    writePod(pod, dryRun) {
+      assert.equal(pod.spec.nodeName, undefined);
+      assert.equal(pod.spec.restartPolicy, 'Never');
+      const {name} = pod.metadata;
+      const c = pod.metadata.labels[component];
+      const index = baselineGuardNames(c).indexOf(name);
+      assert.ok(index >= 0);
+      assert.deepEqual(pod.spec.affinity.nodeAffinity.requiredDuringSchedulingIgnoredDuringExecution.nodeSelectorTerms, [
+        {matchExpressions:[{key:'storage',operator:'In',values:['local']}],
+          matchFields:[{key:'metadata.name',operator:'In',values:[nodes[index % replicaCounts[c] % nodes.length]]}]}
+      ]);
+      if (dryRun) {
+        events.push('dry-run:'+pod.metadata.name);
+        if (controls.rejectDryRun && pod.metadata.name === webGuard) throw Error('Guard rejected by admission');
+        return;
+      }
+      pod.metadata.uid = pod.metadata.name;
       pods.set(pod.metadata.name, pod);
       events.push('create:'+pod.metadata.name);
     },
     kube(action, ...args) {
-      if (action === 'wait') pods.get(args[1].slice(4)).status = {conditions:ready};
-      if (action === 'label') endpoints.add(args[1]);
-      if (action === 'delete') events.push('delete:'+args[1]);
+      if (action === 'wait') {
+        if (controls.unschedulable) throw Error('FailedScheduling: insufficient memory');
+        for (const resource of args.slice(1,-1)) markReady(pods.get(resource.slice(4)));
+        if (controls.scaleAfterReady) controls.scaleUp = true;
+      }
+      if (action === 'label') {
+        const selected = args.slice(1,-2).map(name=>pods.get(name));
+        const c = selected[0].metadata.labels[component];
+        const target = args.at(-2).split('=')[1];
+        for (const pod of selected) pod.metadata.labels[instance] = target;
+        if (target === 'release-guard') {
+          events.push('detach:'+c);
+          if (controls.staleApi && c === 'api') stale.set(c, endpoint(selected[0]));
+        } else stale.delete(c);
+        assert.ok(routed(c).length, 'Guard label change dropped every endpoint for '+c);
+      }
+      if (action === 'patch') {
+        const [{value:from},{value:to}] = JSON.parse(args.at(-1));
+        const c = args[1].split('-').at(-1), spec = services.get(args[1]).spec;
+        assert.deepEqual(spec.selector, from);
+        spec.selector = to;
+        assert.ok(routed(c).length, 'Selector change dropped every endpoint for '+c);
+        if (to[trafficLabel]) assert.deepEqual(readyGuardNames(c), baselineGuardNames(c).sort());
+        if (!to[trafficLabel]) assert.ok(routed(c).some(pod => pod.metadata.name === (c === 'api' ? apiGuard : webGuard)), 'Open while the guard is still serving');
+        events.push((to[trafficLabel] ? 'pin:' : 'open:')+c);
+      }
+      if (action === 'delete') {
+        const pod = pods.get(args[1]), c = pod.metadata.labels[component];
+        assert.ok(!routed(c).some(selected => selected.metadata.uid === pod.metadata.uid));
+        if (controls.cleanupFailure && c === 'web') throw Error('Fixture cleanup failed');
+        pods.delete(args[1]);
+        events.push('delete:'+args[1]);
+      }
     },
-    async waitEndpoints(batch, exclusive) {
-      for (const [, pod] of batch) {
-        if (pods.has(pod.metadata.name)) assert.ok(endpoints.has(pod.metadata.name), 'Guard is not selected');
-        if (pod.metadata.name === controls.failEndpoint) throw Error('Endpoint missing');
-        events.push('endpoint:'+pod.metadata.name);
-      }
-      if (exclusive) {
-        assert.deepEqual(exclusive.map(([service, pod]) => [service, pod.metadata.name]), [
-          ['school-mamage-api',apiGuard], ['school-mamage-api','api-managed']
-        ]);
-        if (controls.staleApi) throw Error('Old API endpoint remains');
-        events.push('api-only-candidate');
-      }
+    async waitFor(condition, failure) {
+      if (!condition() && !condition()) throw Error(failure);
     },
     checkWebHandoff(guard) {
-      assert.equal(guard, webGuard);
+      assert.ok(baselineGuardNames('web').includes(guard));
+      assert.deepEqual(routed('api').map(p => p.spec.containers[0].envFrom[0].secretRef.name), Array(replicaCounts.api).fill('new-api-config'));
+      assert.deepEqual(readyGuardNames('web'), baselineGuardNames('web').sort());
       if (controls.failHandoff) throw Error('Web handoff failed');
       events.push('web-handoff');
     },
     upgrade(stage) {
       events.push('helm:'+stage);
+      assert.deepEqual(readyGuardNames(stage), baselineGuardNames(stage).sort());
       const {spec} = pods.get(webGuard);
       assert.equal(spec.containers[0].image, 'mamage-web:old');
       assert.equal(spec.volumes[0].configMap.name, 'old-web-config');
@@ -209,12 +372,30 @@ function rolloutFixture() {
         ['retain-candidate-assets','mamage-web@web-new','assets']
       ]);
       if (stage === controls.failUpgrade) throw Error('Helm failed');
-      // The first chart render also changes Web's pod template.
-      specs.web = {...specs.web, nginxChecksum:'new'};
       specs[stage].containers[0].image = images[stage].repository + '@' + images[stage].digest;
-    }
+      if (stage === 'api') {
+        assert.deepEqual(routed('api').map(p => p.spec.containers[0].envFrom[0].secretRef.name), Array(baselineGuardNames('api').length).fill('old-api-config'));
+        specs.api.containers[0].envFrom = [{secretRef:{name:'new-api-config'}}];
+      }
+      if (!controls.oldApi || stage !== 'api') removeDeployment(stage);
+      setDeployment(stage,'2');
+      // The first chart render may replace managed Web while it is pinned to its guard.
+      if (stage === 'api') {
+        removeDeployment('web');
+        setDeployment('web','1');
+        assert.deepEqual(readyGuardNames('web'),baselineGuardNames('web').sort());
+      }
+      assert.deepEqual(readyGuardNames(stage), baselineGuardNames(stage).sort());
+    },
+    verify() {
+      events.push('verify');
+      assert.ok(pods.has(apiGuard) && pods.has(webGuard));
+      for (const c of ['api','web']) assert.deepEqual(routed(c).map(p=>p.metadata.name), candidateNames(c));
+      if (controls.deadApiGuard) pods.get(apiGuard).status.conditions[0].status = 'False';
+      if (controls.failVerify) throw Error('Final verification failed');
+    },
   };
-  return {options, controls, events};
+  return {options, controls, events, routed, evidence};
 }
 
 const apiGuard = 'school-mamage-api-release-aaaaaaaa';
@@ -250,6 +431,34 @@ test('pre-switch recheck blocks even a lingering guard endpoint when the pod lis
   assert.deepEqual(options.guards, []);
 });
 
+test('standalone preflight rejects a serving guard, a lingering EndpointSlice, and a pinned Service', () => {
+  const target = {namespace:'fixture',release:'school'};
+  const pod = {metadata:{name:apiGuard,labels:{'app.kubernetes.io/instance':'school'}}};
+  const endpoint = {targetRef:{name:apiGuard,uid:'guard'},addresses:['192.0.2.1'],conditions:{ready:true}};
+  const run = obstruction => releasePreflight(target, command => assert.match(command,/get deployment/), command => {
+    assert.match(command, /^sudo -n k3s kubectl -n 'fixture' 'get'/);
+    if (command.includes("'pods'")) return JSON.stringify({items:obstruction === 'pod' ? [pod] : []});
+    if (command.includes("'endpointslice'")) {
+      assert.match(command,/kubernetes.io\/service-name in \(school-mamage-api,school-mamage-web\)/);
+      return JSON.stringify({items:obstruction === 'endpoint' ? [{endpoints:[endpoint]}] : []});
+    }
+    if (command.includes("'deployment'")) return JSON.stringify({spec:{replicas:obstruction === 'replicas' ? 2 : 1}});
+    if (command.includes("'hpa'")) return JSON.stringify({items:[]});
+    assert.match(command, /'service' 'school-mamage-(api|web)'/);
+    return JSON.stringify({spec:{selector:obstruction === 'selector' ? {[trafficLabel]:'fixture-sha'} : {}}});
+  });
+  assert.throws(() => run('pod'), /Unresolved transition guards/);
+  assert.throws(() => run('endpoint'), /Unresolved transition guards/);
+  assert.throws(() => run('selector'), /Unresolved transition Service selector/);
+  assert.deepEqual(run('replicas'), {api:{replicas:2,guards:2},web:{replicas:2,guards:2}});
+  assert.deepEqual(run(), {api:{replicas:1,guards:1},web:{replicas:1,guards:1}});
+});
+
+test('Helm 4 selects client-side merging to preserve the temporary selector key and Helm 3 keeps its default', () => {
+  assert.deepEqual(guardedHelmFlags('      --server-side string   must be "true", "false" or "auto"'), ['--server-side=false']);
+  assert.deepEqual(guardedHelmFlags('      --force   force resource updates'), []);
+});
+
 test('full, full-compatible, and refresh API builds all stamp the current OCI revision', () => {
   const sha = 'a'.repeat(40), tag = 'release-' + sha.slice(0,12), image = 'mamage-api:' + tag;
   for (const [options, expected, retag] of [
@@ -269,29 +478,122 @@ test('full, full-compatible, and refresh API builds all stamp the current OCI re
   }
 });
 
-test('both guards serve traffic before the first chart render and stay through both replacement endpoint checks', async () => {
-  const {options, events} = rolloutFixture();
+test('candidate endpoints join before the guards detach, and both guards survive final verification', async () => {
+  const {options, events, routed} = rolloutFixture();
   await switchRelease(options);
   assert.deepEqual(events, [
-    'create:'+apiGuard, 'create:'+webGuard, 'endpoint:'+apiGuard, 'endpoint:'+webGuard,
-    'helm:api', 'endpoint:'+apiGuard, 'endpoint:'+webGuard, 'endpoint:api-managed', 'api-only-candidate', 'web-handoff',
-    'helm:web', 'endpoint:api-managed', 'endpoint:web-managed', 'delete:'+apiGuard, 'delete:'+webGuard
+    'dry-run:'+apiGuard, 'dry-run:'+webGuard,
+    'create:'+apiGuard, 'create:'+webGuard, 'pin:api', 'pin:web',
+    'helm:api', 'open:api', 'detach:api', 'web-handoff',
+    'helm:web', 'open:web', 'detach:web', 'verify', 'delete:'+apiGuard, 'delete:'+webGuard
   ]);
   assert.deepEqual(options.guards, []);
+  assert.deepEqual(routed('api').map(p => p.metadata.name), ['school-mamage-api-2']);
+  assert.deepEqual(routed('web').map(p => p.metadata.name), ['school-mamage-web-2']);
 });
 
-test('a missing Web guard prevents Helm, and a stale API or unsafe asset handoff blocks Web with both guards online', async () => {
-  for (const [fail, value, stages] of [
-    ['failEndpoint',webGuard,[]], ['failUpgrade','api',['helm:api']],
-    ['staleApi',true,['helm:api']], ['failHandoff',true,['helm:api']],
-    ['failEndpoint','web-managed',['helm:api','helm:web']]
-  ]) {
-    const {options, controls, events} = rolloutFixture();
-    controls[fail] = value;
-    await assert.rejects(switchRelease(options), /Endpoint missing|Helm failed|Old API endpoint remains|Web handoff failed/);
-    assert.deepEqual(events.filter(e => /^(helm|delete):/.test(e)), stages);
-    assert.deepEqual(options.guards, [apiGuard, webGuard]);
+test('admission or scheduling failures leave the original Services serving and clean up created guards', async () => {
+  for (const [failure, message] of [['rejectDryRun',/Guard rejected/],['unschedulable',/FailedScheduling/]]) {
+    const {options, controls, events, routed} = rolloutFixture();
+    controls[failure] = true;
+    await assert.rejects(switchRelease(options), message);
+    assert.ok(!events.some(event => /^(helm|pin):/.test(event)));
+    if (failure === 'rejectDryRun') assert.ok(!events.some(event => event.startsWith('create:')));
+    assert.deepEqual(options.guards, []);
+    assert.deepEqual(routed('api').map(p=>p.metadata.name), ['school-mamage-api-1']);
+    assert.deepEqual(routed('web').map(p=>p.metadata.name), ['school-mamage-web-1']);
   }
+});
+
+test('preflight checks healthy baseline capacity, disk pressure and the candidate shared storage contract', async () => {
+  const {options, controls, events} = rolloutFixture();
+  controls.diskPressure = true;
+  await assert.rejects(switchRelease(options), /disk pressure/);
+  assert.deepEqual(events, []);
+  const singleton = {api:{replicaCount:1,autoscaling:false},web:{replicaCount:1}};
+  assert.doesNotThrow(() => assertCandidateCapacity(singleton));
+  const multi = {api:{replicaCount:2,autoscaling:true,minReplicas:2,maxReplicas:3},web:{replicaCount:2}};
+  assert.throws(() => assertCandidateCapacity(multi), /ReadWriteMany claim: data/);
+  const data = {accessMode:'ReadWriteMany'};
+  assert.throws(() => assertCandidateCapacity({...multi,persistence:{data}}), /ReadWriteMany claim: webAssets/);
+  assert.doesNotThrow(() => assertCandidateCapacity({...multi,persistence:{data,webAssets:data}}));
+
+  const insufficient = rolloutFixture();
+  insufficient.controls.scaleUp = true;
+  await assert.rejects(switchRelease(insufficient.options), /Insufficient healthy baseline pods/);
+  assert.deepEqual(insufficient.events, []);
+  const changed = rolloutFixture();
+  changed.controls.scaleAfterReady = true;
+  await assert.rejects(switchRelease(changed.options), /Guard capacity changed before handoff/);
+  assert.ok(!changed.events.some(event=>/^(pin|helm):/.test(event)));
+  assert.deepEqual(changed.options.guards, []);
+});
+
+test('two replicas per component retain two serving guards, and every new endpoint joins before detaching', async () => {
+  const {options, events, routed, evidence} = rolloutFixture({api:2,web:2}, {nodes:['node-a','node-b']});
+  await switchRelease(options);
+  assert.deepEqual(evidence['guard-capacity.json'], {api:{replicas:2,guards:2},web:{replicas:2,guards:2}});
+  assert.deepEqual(events.filter(event=>event.startsWith('dry-run:')), [apiGuard,apiGuard+'-2',webGuard,webGuard+'-2'].map(guard=>'dry-run:'+guard));
+  assert.equal(events.filter(event=>event==='web-handoff').length,2);
+  assert.equal(routed('api').length,2);
+  assert.equal(routed('web').length,2);
+});
+
+test('active HPA reserves its configured ceiling and a late failure rolls back to all guards', async () => {
+  const {options, controls, routed, evidence} = rolloutFixture({api:2,web:2}, {apiMax:3});
+  options.apiAutoscaling = {minReplicas:1,maxReplicas:3};
+  controls.failVerify = true;
+  await assert.rejects(switchRelease(options), /Final verification failed/);
+  assert.deepEqual(evidence['guard-capacity.json'], {api:{replicas:2,guards:3},web:{replicas:2,guards:2}});
+  assert.deepEqual(routed('api').map(pod=>pod.metadata.name), [apiGuard,apiGuard+'-2',apiGuard+'-3']);
+  assert.deepEqual(routed('web').map(pod=>pod.metadata.name), [webGuard,webGuard+'-2']);
+});
+
+test('an autoscaled candidate that shrinks while isolated cannot cut serving capacity', async () => {
+  const {options, controls, routed, events} = rolloutFixture({api:2,web:1}, {apiMax:3});
+  options.apiAutoscaling = {minReplicas:1,maxReplicas:3};
+  controls.idleCandidate = true;
+  await assert.rejects(switchRelease(options), /Candidate pods are not all ready/);
+  assert.ok(!events.includes('open:api'));
+  assert.equal(routed('api').length,3);
+});
+
+test('rollout, handoff and final verification failures restore both Services to their original guards', async () => {
+  for (const [fail, value, message] of [
+    ['failUpgrade','api',/Helm failed/], ['unreadyApi',true,/Candidate pods are not all ready/],
+    ['oldApi',true,/old pods are still present/], ['noCandidateEndpoint',true,/Candidate endpoint missing/],
+    ['staleApi',true,/Candidate endpoint did not become exclusive/], ['failHandoff',true,/Web handoff failed/],
+    ['failUpgrade','web',/Helm failed/], ['failVerify',true,/Final verification failed/]
+  ]) {
+    const {options, controls, events, routed, evidence} = rolloutFixture();
+    controls[fail] = value;
+    await assert.rejects(switchRelease(options), message);
+    assert.ok(!events.some(e => e.startsWith('delete:')));
+    assert.deepEqual(options.guards, [apiGuard, webGuard]);
+    assert.deepEqual(routed('api').map(p=>p.metadata.name), [apiGuard]);
+    assert.deepEqual(routed('web').map(p=>p.metadata.name), [webGuard]);
+    assert.deepEqual(evidence['traffic-recovery.json'], [{component:'web',serving:[webGuard]},{component:'api',serving:[apiGuard]}]);
+    if (fail === 'noCandidateEndpoint') assert.ok(!events.includes('detach:api'));
+  }
+});
+
+test('cleanup failure leaves the validated candidate serving and records the remaining detached guard', async () => {
+  const {options, controls, routed, evidence} = rolloutFixture();
+  controls.cleanupFailure = true;
+  await switchRelease(options);
+  assert.deepEqual(options.guards,[webGuard]);
+  assert.deepEqual(routed('web').map(p=>p.metadata.name), ['school-mamage-web-2']);
+  assert.deepEqual(evidence['guard-cleanup-warning.json'], [{guard:webGuard,error:'Fixture cleanup failed'}]);
+});
+
+test('a failed guard cannot displace a ready candidate during recovery', async () => {
+  const {options, controls, routed, evidence} = rolloutFixture();
+  controls.failVerify = true;
+  controls.deadApiGuard = true;
+  await assert.rejects(switchRelease(options), /Final verification failed/);
+  assert.deepEqual(routed('api').map(p=>p.metadata.name), ['school-mamage-api-2']);
+  assert.deepEqual(routed('web').map(p=>p.metadata.name), [webGuard]);
+  assert.match(evidence['traffic-recovery.json'][1].error, /Transition guard is not ready/);
 });
 
 test('the first upgrade is blocked if the candidate Web release would use a different asset claim', async () => {
@@ -310,6 +612,8 @@ test('an old ready API endpoint in a separate slice blocks the Web handoff', () 
     assert.equal(args.at(-1),'kubernetes.io/service-name='+api);
     return {items:[{endpoints:[candidate]},{endpoints:[old]}]};
   };
+  assert.equal(endpointsReady(json, [[api,pod]], [[api,pod]]), false);
+  old.conditions = {ready:false,terminating:true,serving:true};
   assert.equal(endpointsReady(json, [[api,pod]], [[api,pod]]), false);
   old.conditions = {ready:false,terminating:true};
   assert.equal(endpointsReady(json, [[api,pod]], [[api,pod]]), true);

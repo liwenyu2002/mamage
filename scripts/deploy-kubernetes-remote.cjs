@@ -3,8 +3,10 @@ const path = require('node:path');
 const os = require('node:os');
 const assert = require('node:assert/strict');
 const cp = require('node:child_process');
+const { isDeepStrictEqual } = require('node:util');
 const { listMigrationFiles } = require('../apps/server/lib/migration_files');
 const { containerdTargets, dockerConfig, verifyContainerdConfig } = require('./release-retention.cjs');
+const { assertNoTransitionGuards, releaseCapacity, trafficLabel, releaseName } = require('./deploy-kubernetes.cjs');
 
 function merge(base, override) {
   const result = structuredClone(base);
@@ -44,6 +46,21 @@ function releaseStageValues(stage, next, beforeValues, images) {
     web: stage === 'web' ? chartImage(images.web) : beforeValues.images.web } };
 }
 
+function assertCandidateCapacity(values) {
+  for (const [component, claim] of [['api', 'data'], ['web', 'webAssets']]) {
+    const { replicaCount, autoscaling, strategy } = values[component];
+    assert.ok(Number.isSafeInteger(replicaCount) && replicaCount > 0, 'Invalid candidate replica count: ' + component);
+    if (replicaCount > 1 || autoscaling || strategy === 'RollingUpdate') {
+      assert.equal(values.persistence?.[claim]?.accessMode, 'ReadWriteMany', 'Candidate requires a shared ReadWriteMany claim: ' + claim);
+    }
+  }
+  if (values.api.autoscaling) {
+    const {minReplicas, maxReplicas} = values.api;
+    assert.ok(Number.isSafeInteger(minReplicas) && minReplicas > 0 && Number.isSafeInteger(maxReplicas) && maxReplicas >= minReplicas,
+      'Invalid candidate API HPA replica bounds');
+  }
+}
+
 function verifyWebHandoff(kube, guard, artifactFiles) {
   const bundles = artifactFiles.split('\n').map(line =>
     /^([a-f0-9]{64})  \.\/(bundle\.[A-Za-z0-9_.-]+\.(?:js|css)(?:\.LICENSE\.txt)?)$/.exec(line)).filter(Boolean);
@@ -66,30 +83,30 @@ function verifyWebHandoff(kube, guard, artifactFiles) {
   `, '--', ...bundles.flatMap(([, digest, file]) => [digest, file]));
 }
 
+const serviceEndpoints = (json, name) =>
+  json('get', 'endpointslice', '-l', 'kubernetes.io/service-name=' + name).items.flatMap(slice => slice.endpoints || []);
+
 function endpointsReady(json, endpoints, exclusive) {
   const services = [...new Set(endpoints.map(([name]) => name))];
-  const live = new Map(services.map(name => [name,
-    json('get', 'endpointslice', '-l', 'kubernetes.io/service-name=' + name).items.flatMap(s => s.endpoints || [])
-      .filter(e => e.conditions?.ready === true && !e.conditions.terminating)]));
+  const live = new Map(services.map(name => [name, serviceEndpoints(json, name)]));
   const exclusiveService = exclusive[0]?.[0];
   const exclusiveUids = new Set(exclusive.map(([,pod]) => pod.metadata.uid));
   return endpoints.every(([name, pod]) => live.get(name).some(e =>
+    e.conditions?.ready === true && !e.conditions.terminating &&
     e.targetRef?.uid === pod.metadata.uid && e.addresses.includes(pod.status.podIP))) &&
-    (!exclusiveService || live.get(exclusiveService).every(e => exclusiveUids.has(e.targetRef?.uid)));
+    (!exclusiveService || live.get(exclusiveService).every(e =>
+      (e.conditions?.ready === false && e.conditions.serving !== true) || exclusiveUids.has(e.targetRef?.uid)));
 }
 
-function assertNoTransitionGuards(json, release) {
-  const services = ['api', 'web'].map(component => release + '-mamage-' + component);
-  const isGuard = name => services.some(service => name?.startsWith(service + '-release-'));
-  const assertClear = names => {
-    const guards = [...new Set(names.filter(isGuard))];
-    assert.ok(!guards.length, 'Unresolved transition guards: ' + guards.join(', '));
-  };
-  // The instance label changes once a guard starts receiving traffic.
-  assertClear(json('get', 'pods').items.map(pod => pod.metadata.name));
-  const selector = 'kubernetes.io/service-name in (' + services.join(',') + ')';
-  assertClear(json('get', 'endpointslice', '-l', selector).items.flatMap(slice =>
-    (slice.endpoints || []).map(endpoint => endpoint.targetRef?.name)));
+function scheduleGuardOnNode(spec, nodeName) {
+  const terms = spec.affinity?.nodeAffinity?.requiredDuringSchedulingIgnoredDuringExecution?.nodeSelectorTerms || [{}];
+  for (const term of terms) {
+    term.matchFields = [...(term.matchFields || []), {key:'metadata.name', operator:'In', values:[nodeName]}];
+  }
+  spec.affinity ??= {};
+  spec.affinity.nodeAffinity ??= {};
+  spec.affinity.nodeAffinity.requiredDuringSchedulingIgnoredDuringExecution = {nodeSelectorTerms:terms};
+  delete spec.nodeName;
 }
 
 function buildReleaseApi(run, logRun, { apiBase, compatibility, sha, tag }) {
@@ -106,24 +123,45 @@ function buildReleaseApi(run, logRun, { apiBase, compatibility, sha, tag }) {
   else run('sudo', ['docker', 'tag', base, image]);
 }
 
-async function switchRelease({ release, sha, images, guards, kube, json, createPod, waitEndpoints, checkWebHandoff, webAssetsClaim, upgrade }) {
+// Keep the temporary selector key outside Helm's recorded manifest. Server-side
+// apply treats Service selectors as atomic and could drop it or raise a conflict.
+const guardedHelmFlags = help => /^\s+--server-side\s/m.test(help) ? ['--server-side=false'] : [];
+
+async function switchRelease({ release, sha, images, guards, kube, json, writePod, waitFor, checkWebHandoff, webAssetsClaim,
+  apiAutoscaling, upgrade, verify, save }) {
   assertNoTransitionGuards(json, release);
   const components = ['api', 'web'];
-  const name = component => release + '-mamage-' + component;
+  const name = component => releaseName(release) + '-' + component;
   const image = component => images[component].repository + '@' + images[component].digest;
   const ready = pod => !pod.metadata.deletionTimestamp && pod.status.conditions?.some(c => c.type === 'Ready' && c.status === 'True');
-  const managedPods = component => json('get', 'pods', '-l',
-    'app.kubernetes.io/instance=' + release + ',app.kubernetes.io/component=' + component).items
-    .filter(pod => pod.metadata.ownerReferences?.some(owner => owner.kind === 'ReplicaSet' && owner.controller) && ready(pod));
+  const service = component => json('get', 'service', name(component));
+  const selectors = Object.fromEntries(components.map(c => {
+    const spec = service(c).spec;
+    assert.ok(!spec.publishNotReadyAddresses && spec.selector?.['app.kubernetes.io/instance'] === release &&
+      spec.selector['app.kubernetes.io/component'] === c, 'Unexpected Service selector: ' + name(c));
+    return [c,spec.selector];
+  }));
+  save('service-selectors-before.json', selectors);
+  const selectorQuery = component => Object.entries(selectors[component]).map(([key,value]) => key + '=' + value).join(',');
+  const selectedPods = component => json('get', 'pods', '-l', selectorQuery(component)).items;
   const guardNames = {};
+  const guardPods = [];
+  const checkedNodes = new Set();
+  releaseCapacity(json, release);
+  for (const component of components) kube('rollout', 'status', 'deployment/' + name(component), '--timeout=300s');
+  const capacity = releaseCapacity(json, release);
   for (const component of components) {
     const deployment = json('get', 'deployment', name(component));
     const spec = structuredClone(deployment.spec.template.spec);
-    spec.nodeName = managedPods(component).find(pod => pod.spec.nodeName)?.spec.nodeName;
-    assert.ok(spec.nodeName, 'No healthy baseline pod: ' + component);
-    delete spec.affinity;
     const app = spec.containers.find(container => container.name === component);
     assert.ok(app, 'Missing app container: ' + component);
+    const baselines = selectedPods(component).filter(pod => ready(pod) && pod.spec.nodeName &&
+      pod.metadata.ownerReferences?.some(owner => owner.kind === 'ReplicaSet' && owner.controller) &&
+      pod.spec.containers.some(container => container.name === component && container.image === app.image));
+    const {replicas, guards: count} = capacity[component];
+    assert.ok(baselines.length >= replicas, 'Insufficient healthy baseline pods: ' + component);
+    // Exiting guards must never restart into the candidate ConfigMap under an old image.
+    spec.restartPolicy = 'Never';
     if (component === 'web') {
       const retain = spec.initContainers?.find(c => c.name === 'retain-hashed-assets');
       const mount = app.volumeMounts?.find(m => m.mountPath === '/var/cache/mamage-assets' && m.readOnly && !m.subPath && !m.subPathExpr);
@@ -133,50 +171,173 @@ async function switchRelease({ release, sha, images, guards, kube, json, createP
         webAssetsClaim, 'Web guard and release must use the same hashed-assets claim');
       // Reuse the chart's append-only init. The old Nginx and its original init keep their images and configuration.
       spec.initContainers.push({ ...retain, name: 'retain-candidate-assets', image: image('web'), imagePullPolicy: 'Never' });
-    } else {
-      for (const container of [app, ...(spec.initContainers || []).filter(c => c.image === app.image)]) {
-        container.image = image(component);
-        container.imagePullPolicy = 'Never';
-      }
     }
-    const guard = name(component) + '-release-' + sha.slice(0, 8);
-    const labels = { ...deployment.spec.template.metadata.labels, 'app.kubernetes.io/instance': 'release-guard' };
+    const labels = { ...deployment.spec.template.metadata.labels, ...selectors[component],
+      'app.kubernetes.io/instance': 'release-guard', [trafficLabel]:sha };
     delete labels['pod-template-hash'];
-    guardNames[component] = guard;
-    guards.push(guard);
-    createPod({ apiVersion: 'v1', kind: 'Pod', metadata: { name: guard, labels }, spec });
+    guardNames[component] = [];
+    for (let index = 0; index < count; index++) {
+      const nodeName = baselines[index % baselines.length].spec.nodeName;
+      if (!checkedNodes.has(nodeName)) {
+        const node = json('get', 'node', nodeName);
+        assert.ok(node.status.conditions?.some(c => c.type === 'DiskPressure' && c.status === 'False'),
+          'Guard node has disk pressure or unknown disk condition: ' + nodeName);
+        checkedNodes.add(nodeName);
+      }
+      const guard = name(component) + '-release-' + sha.slice(0, 8) + (index ? '-' + (index + 1) : '');
+      const podSpec = structuredClone(spec);
+      scheduleGuardOnNode(podSpec, nodeName);
+      guardNames[component].push(guard);
+      guardPods.push({ apiVersion: 'v1', kind: 'Pod', metadata: { name: guard, labels: {...labels} }, spec: podSpec });
+    }
   }
-  for (const guard of guards) kube('wait', '--for=condition=Ready', 'pod/' + guard, '--timeout=180s');
-  for (const guard of guards) kube('label', 'pod', guard, 'app.kubernetes.io/instance=' + release, '--overwrite');
+  save('guard-capacity.json', capacity);
+  const pinned = component => ({...selectors[component], [trafficLabel]:sha});
+  const setSelector = (component, from, to) => kube('patch', 'service', name(component), '--type=json', '-p', JSON.stringify([
+    {op:'test',path:'/spec/selector',value:from}, {op:'replace',path:'/spec/selector',value:to}
+  ]));
+  const guardEndpoints = component => {
+    const pods = new Map(json('get', 'pods', '-l', trafficLabel+'='+sha).items.map(pod => [pod.metadata.name, pod]));
+    return guardNames[component].map(guard => {
+      const pod = pods.get(guard);
+      assert.ok(pod && ready(pod) && pod.metadata.uid && pod.status.podIP, 'Transition guard is not ready: ' + guard);
+      return [name(component), pod];
+    });
+  };
+  const labelGuards = (component, instance) => kube('label', 'pod', ...guardNames[component],
+    'app.kubernetes.io/instance=' + instance, '--overwrite');
+  const routeToGuard = async component => {
+    const current = service(component).spec.selector;
+    const guardOnly = pinned(component);
+    const alreadyPinned = isDeepStrictEqual(current, guardOnly);
+    if (!alreadyPinned) assert.deepEqual(current, selectors[component], 'Unexpected Service selector during guard handoff');
+    guardEndpoints(component);
+    labelGuards(component, release);
+    await waitFor(() => endpointsReady(json, guardEndpoints(component), []), 'Guard endpoint missing: ' + name(component));
+    if (!alreadyPinned) setSelector(component, current, guardOnly);
+    await waitFor(() => {
+      const endpoints = guardEndpoints(component);
+      return endpointsReady(json, endpoints, endpoints);
+    }, 'Exclusive ready endpoints missing for ' + name(component));
+  };
+  const removeGuard = guard => {
+    kube('delete', 'pod', guard, '--ignore-not-found=true', '--wait=true', '--timeout=120s');
+    guards.splice(guards.indexOf(guard), 1);
+  };
 
-  const replacements = component => {
+  const promote = async component => {
+    assert.deepEqual(service(component).spec.selector, pinned(component), 'Helm changed the guarded Service selector');
     kube('rollout', 'status', 'deployment/' + name(component), '--timeout=300s');
     const deployment = json('get', 'deployment', name(component));
     assert.ok(deployment.spec.template.spec.containers.some(c => c.name === component && c.image === image(component)),
       'Deployment does not target the candidate: ' + component);
-    const pods = managedPods(component).filter(p => p.spec.containers.some(c => c.name === component && c.image === image(component)));
-    assert.ok(pods.length, 'Replacement deployment is not ready: ' + component);
-    return pods.map(pod => [name(component), pod]);
+    const revision = 'deployment.kubernetes.io/revision';
+    const replicaSet = json('get', 'replicasets', '-l', selectorQuery(component)).items.find(rs =>
+      rs.metadata.annotations?.[revision] === deployment.metadata.annotations?.[revision] &&
+      rs.metadata.ownerReferences?.some(owner => owner.kind === 'Deployment' && owner.controller && owner.uid === deployment.metadata.uid));
+    assert.ok(deployment.metadata.annotations?.[revision] && replicaSet?.metadata.uid, 'Candidate ReplicaSet missing: ' + component);
+    // An isolated candidate can look idle to HPA. Keep the existing serving floor
+    // up to the operator's new ceiling, even if the HPA temporarily scales it down.
+    const floor = component === 'api' && apiAutoscaling
+      ? Math.max(apiAutoscaling.minReplicas, Math.min(capacity.api.replicas, apiAutoscaling.maxReplicas)) : 1;
+    let candidates;
+    const candidatePodsReady = () => {
+      const desired = json('get', 'deployment', name(component)).spec.replicas;
+      candidates = selectedPods(component).filter(pod => !guardNames[component].includes(pod.metadata.name));
+      return candidates.length >= Math.max(desired, floor) && candidates.every(pod =>
+        ready(pod) && pod.metadata.uid && pod.status.podIP &&
+        pod.metadata.ownerReferences?.some(owner => owner.controller && owner.uid === replicaSet.metadata.uid) &&
+        pod.spec.containers.some(c => c.name === component && c.image === image(component)));
+    };
+    const candidateFailure = 'Candidate pods are not all ready or old pods are still present: ' + component;
+    await waitFor(candidatePodsReady, candidateFailure);
+    // Keep the old guard selected until the Service actually publishes the new endpoint.
+    guardEndpoints(component);
+    setSelector(component, pinned(component), selectors[component]);
+    const candidateEndpoints = () => candidates.map(pod => [name(component), pod]);
+    await waitFor(() => candidatePodsReady() && endpointsReady(json, [...guardEndpoints(component), ...candidateEndpoints()], []),
+      'Candidate endpoint missing during handoff: ' + name(component));
+    labelGuards(component, 'release-guard');
+    await waitFor(() => candidatePodsReady() && endpointsReady(json, candidateEndpoints(), candidateEndpoints()),
+      'Candidate endpoint did not become exclusive: ' + name(component));
   };
-  const guardEndpoints = () => components.map(component => {
-    const pod = json('get', 'pod', guardNames[component]);
-    assert.ok(ready(pod), 'Transition guard is not ready: ' + component);
-    return [name(component), pod];
-  });
-  // The API chart render can also change the Web Deployment's Nginx checksum.
-  await waitEndpoints(guardEndpoints());
-  upgrade('api');
-  const candidateApi = replacements('api');
-  const liveGuards = guardEndpoints();
-  await waitEndpoints([...liveGuards, candidateApi[0]], [liveGuards[0], ...candidateApi]);
-  checkWebHandoff(guardNames.web);
-  upgrade('web');
-  await waitEndpoints(components.map(component => replacements(component)[0]));
-  for (const component of components) {
-    const guard = guardNames[component];
-    kube('delete', 'pod', guard, '--wait=true', '--timeout=120s');
-    guards.splice(guards.indexOf(guard), 1);
+
+  let routingStarted = false;
+  try {
+    for (const pod of guardPods) writePod(pod, true);
+    for (const pod of guardPods) {
+      writePod(pod, false);
+      guards.push(pod.metadata.name);
+    }
+    kube('wait', '--for=condition=Ready', ...guards.map(guard => 'pod/' + guard), '--timeout=300s');
+    const currentCapacity = releaseCapacity(json, release);
+    for (const component of components) {
+      assert.ok(currentCapacity[component].guards <= guardNames[component].length, 'Guard capacity changed before handoff: ' + component);
+    }
+    routingStarted = true;
+    for (const component of components) await routeToGuard(component);
+    for (const component of components) {
+      for (const rollbackComponent of components) guardEndpoints(rollbackComponent);
+      if (component === 'web') for (const guard of guardNames.web) checkWebHandoff(guard);
+      upgrade(component);
+      // The first chart render can also change the Web Deployment.
+      if (component === 'api') assert.deepEqual(service('web').spec.selector, pinned('web'), 'Helm changed the guarded Web selector');
+      await promote(component);
+    }
+    await verify();
+  } catch (error) {
+    const recovery = [];
+    if (routingStarted) {
+      for (const component of [...components].reverse()) {
+        try { await routeToGuard(component); recovery.push({ component, serving: guardNames[component] }); }
+        catch (failure) { recovery.push({ component, error: failure.message }); }
+      }
+    } else {
+      for (const guard of [...guards]) {
+        try { removeGuard(guard); } catch (failure) { recovery.push({ guard, error: failure.message }); }
+      }
+    }
+    save('traffic-recovery.json', recovery);
+    throw error;
   }
+  const cleanup = [];
+  for (const guard of [...guards]) {
+    try { removeGuard(guard); } catch (error) { cleanup.push({ guard, error: error.message }); }
+  }
+  if (cleanup.length) {
+    console.warn('Verified release is serving; detached guard cleanup failed: ' + cleanup.map(item => item.guard).join(', '));
+    try { save('guard-cleanup-warning.json', cleanup); }
+    catch (error) { console.warn('Could not write guard cleanup warning: ' + error.message); }
+  }
+}
+
+function stagedSourceParent({ root, home, sha, stageId }) {
+  assert.ok(/^[a-f0-9]{40}-\d{13}-[a-f0-9]{16}$/.test(stageId) && stageId.startsWith(sha+'-'), 'Invalid source stage ID');
+  const releases = path.join(home, 'mamage-releases');
+  const parent = path.join(releases, stageId);
+  assert.equal(root, path.join(parent, 'source'), 'Source stage path does not match this release');
+  for (const dir of [releases, parent, root]) {
+    const stat = fs.lstatSync(dir);
+    assert.ok(stat.isDirectory() && stat.uid === process.getuid() && fs.realpathSync(dir) === dir, 'Unsafe source stage directory');
+  }
+  const marker = path.join(parent, '.source-stage');
+  const stat = fs.lstatSync(marker);
+  assert.ok(stat.isFile() && stat.uid === process.getuid() && stat.nlink === 1, 'Unsafe source stage marker');
+  assert.equal(fs.readFileSync(marker, 'utf8'), stageId, 'Source stage marker does not match this release');
+  return parent;
+}
+
+function cleanStagedSource({ root, home, sha, stageId, archive, guards, retentionHealthy }) {
+  if (!stageId || guards.length || !retentionHealthy) return false;
+  stagedSourceParent({ root, home, sha, stageId });
+  assert.ok(!fs.existsSync(path.join(archive, 'attention.json')), 'Release requires investigation');
+  const receipt = JSON.parse(fs.readFileSync(path.join(archive, 'receipt.json'), 'utf8'));
+  assert.ok(receipt.dataVerified === true && receipt.sha === sha && receipt.stageId === stageId && receipt.archive === archive,
+    'Successful receipt does not match this source stage');
+  const current = JSON.parse(fs.readFileSync(path.join(home, 'mamage-deploy/current-kubernetes-release.json'), 'utf8'));
+  assert.deepEqual(current, receipt, 'Source stage has no matching published release pointer');
+  fs.rmSync(root, {recursive:true});
+  return true;
 }
 
 async function main(sha = process.argv[2], options = JSON.parse(process.argv[3])) {
@@ -184,6 +345,8 @@ async function main(sha = process.argv[2], options = JSON.parse(process.argv[3])
   assert.ok(Number.isSafeInteger(options.runId) && options.runId > 0 && /^[a-f0-9]{64}$/.test(options.webSHA256),
     'A verified CI build is required');
   const root = path.resolve(__dirname, '..'), home = os.homedir();
+  const stageId = options.stageId;
+  const valuesDirectory = stageId === undefined ? root : stagedSourceParent({ root, home, sha, stageId });
   const archive = path.join(home, 'mamage-deploy/releases', sha + '-' + Date.now());
   const lock = path.join(home, 'mamage-deploy/kubernetes-release.lock');
   fs.mkdirSync(archive, { recursive: true, mode: 0o700 });
@@ -194,7 +357,7 @@ async function main(sha = process.argv[2], options = JSON.parse(process.argv[3])
   const kube = (...args) => run('sudo', ['k3s', 'kubectl', '-n', options.namespace, ...args]);
   const json = (...args) => JSON.parse(kube(...args, '-o', 'json'));
   const helm = (...args) => run('sudo', ['env', 'KUBECONFIG=/etc/rancher/k3s/k3s.yaml', 'helm', ...args]);
-  const apiName = options.release + '-mamage-api';
+  const apiName = releaseName(options.release) + '-api';
   const node = source => run('sudo', ['k3s', 'kubectl', '-n', options.namespace, 'exec', '-i', 'deployment/' + apiName, '--', 'node'], { input: source });
   const snapshot = () => JSON.parse(node(`const {pool}=require('./db');(async()=>{
     const [counts]=await pool.query('SELECT p.organization_id,p.unit_id,COUNT(DISTINCT p.id) albums,COUNT(ph.id) photos FROM projects p LEFT JOIN photos ph ON ph.project_id=p.id GROUP BY p.organization_id,p.unit_id ORDER BY p.organization_id,p.unit_id');
@@ -208,21 +371,32 @@ async function main(sha = process.argv[2], options = JSON.parse(process.argv[3])
     finally { fs.closeSync(fd); }
   };
   const guards = [];
-  const waitEndpoints = async (endpoints, exclusive = []) => {
-    for (const [, pod] of endpoints) {
-      assert.ok(pod.metadata.uid && pod.status.podIP, 'Cannot identify endpoint for ' + pod.metadata.name);
-    }
+  const waitFor = async (condition, failure) => {
     for (let attempt = 0; attempt < 90; attempt++) {
-      if (endpointsReady(json, endpoints, exclusive)) return;
+      if (condition()) return;
       await new Promise(resolve => setTimeout(resolve, 500));
     }
-    throw Error('Ready endpoints missing for ' + endpoints.map(([,pod]) => pod.metadata.name).join(', '));
+    throw Error(failure);
   };
   try {
+    if (stageId) save('source-stage.json', { stageId, path:root });
     assertNoTransitionGuards(json, options.release);
-    const disk = fs.statfsSync(archive);
-    if (Number(disk.bavail) * Number(disk.bsize) < 12 * 1024 ** 3) throw Error('Need 12 GiB available for a safe release');
+    releaseCapacity(json, options.release);
+    const helmFlags = guardedHelmFlags(helm('upgrade', '--help'));
     const beforeValues = JSON.parse(helm('get', 'values', options.release, '-n', options.namespace, '--all', '-o', 'json'));
+    const override = options.values ? JSON.parse(fs.readFileSync(path.join(valuesDirectory, 'release-values.private.json'), 'utf8')) : {};
+    const next = merge(beforeValues, override);
+    assertCandidateCapacity(next);
+    next.config = { ...next.config, MAMAGE_RELEASE_SHA: sha };
+    const dockerRoot = run('sudo', ['docker', 'info', '--format', '{{.DockerRootDir}}']).trim();
+    assert.ok(path.isAbsolute(dockerRoot), 'Cannot identify Docker storage directory');
+    const disk = fs.statfsSync(archive);
+    const dockerFree = Number(run('sudo', ['-n', 'df', '-B1', '--output=avail', '--', dockerRoot]).trim().split('\n').at(-1));
+    assert.ok(Number(disk.bavail) * Number(disk.bsize) >= 12 * 1024 ** 3, 'Need 12 GiB available at ' + archive);
+    assert.ok(dockerFree >= 12 * 1024 ** 3, 'Need 12 GiB available at ' + dockerRoot);
+    const { version: helmRevision } = JSON.parse(helm('status', options.release, '-n', options.namespace, '-o', 'json'));
+    assert.ok(Number.isSafeInteger(helmRevision) && helmRevision > 0, 'Cannot identify baseline Helm revision');
+    save('helm-revision-before.json', { revision: helmRevision });
     save('values-before.private.json', beforeValues);
     const secret = json('get', 'secret', beforeValues.existingSecret);
     save('runtime-secret-before.private.json', secret);
@@ -270,9 +444,6 @@ async function main(sha = process.argv[2], options = JSON.parse(process.argv[3])
       images[component] = importReleaseImage((...args) => run('sudo', args), logRun, component, tag);
     }
     save('images.json', images);
-    const override = options.values ? JSON.parse(fs.readFileSync(path.join(root, 'release-values.private.json'), 'utf8')) : {};
-    const next = merge(beforeValues, override);
-    next.config = { ...next.config, MAMAGE_RELEASE_SHA: sha };
     const before = snapshot(); save('protected-before.json', before);
     const databasePod = json('get', 'pods').items.find(p => p.spec.containers.some(c => /mamage-mysql/.test(c.image)) && p.status.phase === 'Running');
     if (!databasePod) throw Error('Database pod not found');
@@ -284,48 +455,65 @@ async function main(sha = process.argv[2], options = JSON.parse(process.argv[3])
     } finally { fs.closeSync(dumpFd); }
     run('gzip', ['-t', path.join(archive, 'database-before.sql.gz')]);
     await switchRelease({
-      release: options.release, sha, images, guards, kube, json, waitEndpoints,
-      webAssetsClaim: next.persistence.webAssets.existingClaim || options.release + '-mamage-webassets',
+      release: options.release, sha, images, guards, kube, json, waitFor, save,
+      apiAutoscaling: next.api.autoscaling ? next.api : null,
+      webAssetsClaim: next.persistence.webAssets.existingClaim || releaseName(options.release) + '-webassets',
       checkWebHandoff: guard => verifyWebHandoff(kube, guard, artifactFiles),
-      createPod: pod => run('sudo', ['k3s', 'kubectl', '-n', options.namespace, 'create', '-f', '-'], { input: JSON.stringify(pod) }),
+      writePod: (pod, dryRun) => run('sudo', ['k3s', 'kubectl', '-n', options.namespace, 'create', '-f', '-',
+        ...(dryRun ? ['--dry-run=server'] : [])], { input: JSON.stringify(pod) }),
       upgrade: stage => {
-        console.log('Releasing ' + stage + ' with both transition guards online');
+        console.log('Releasing ' + stage + ' with baseline guards available');
         const values = releaseStageValues(stage, next, beforeValues, images);
         save('values-' + stage + '.private.json', values);
-        logRun(stage + '-helm', 'sudo', ['env', 'KUBECONFIG=/etc/rancher/k3s/k3s.yaml', 'helm', 'upgrade', options.release,
+        logRun(stage + '-helm', 'sudo', ['env', 'KUBECONFIG=/etc/rancher/k3s/k3s.yaml', 'helm', 'upgrade', ...helmFlags, options.release,
           path.join(root, 'deploy/helm/mamage'), '-n', options.namespace, '-f', path.join(archive, 'values-' + stage + '.private.json'), '--wait', '--timeout=300s'], 360000);
-      }
+      },
+      verify: () => {
+        assert.deepEqual(snapshot(), before, 'Protected data changed during release; inspect, never restore the production database automatically');
+        assert.equal(json('get', 'pod', databasePod.metadata.name).metadata.uid, databasePod.metadata.uid, 'Database pod unexpectedly changed');
+        run('curl', ['--fail', '--silent', '--max-time', '15', next.publicURL + '/api/health/ready']);
+        const liveIndex = run('curl', ['--fail', '--silent', '--max-time', '15', next.publicURL + '/']);
+        assert.equal(liveIndex,fs.readFileSync(path.join(root,'release-web/index.html'),'utf8'),'Web build differs from the tested artifact');
+        const receipt = { sha, images, archive, at: new Date().toISOString(), dataVerified: true,
+          ciRun:options.runId, webSHA256:options.webSHA256, ...(stageId ? {stageId} : {}) };
+        save('receipt.json', receipt);
+        const pointer = path.join(home,'mamage-deploy/current-kubernetes-release.json');
+        const pending = pointer+'.'+process.pid;
+        fs.writeFileSync(pending, JSON.stringify(receipt,null,2), {mode:0o600,flag:'wx'});
+        fs.renameSync(pending,pointer);
+      },
     });
-    assert.deepEqual(snapshot(), before, 'Protected data changed during release; inspect, never restore the production database automatically');
-    assert.equal(json('get', 'pod', databasePod.metadata.name).metadata.uid, databasePod.metadata.uid, 'Database pod unexpectedly changed');
-    run('curl', ['--fail', '--silent', '--max-time', '15', next.publicURL + '/api/health/ready']);
-    const liveIndex = run('curl', ['--fail', '--silent', '--max-time', '15', next.publicURL + '/']);
-    assert.equal(liveIndex,fs.readFileSync(path.join(root,'release-web/index.html'),'utf8'),'Web build differs from the tested artifact');
-    const receipt = { sha, images, archive, at: new Date().toISOString(), dataVerified: true,
-      ciRun:options.runId, webSHA256:options.webSHA256 };
-    save('receipt.json', receipt);
-    const pointer = path.join(home,'mamage-deploy/current-kubernetes-release.json');
-    const pending = pointer+'.'+process.pid;
-    fs.writeFileSync(pending, JSON.stringify(receipt,null,2), {mode:0o600,flag:'wx'});
-    fs.renameSync(pending,pointer);
     console.log(JSON.stringify({ deployed: sha, dataVerified: true, archive }));
     // Keep the exclusive lock through retirement. A maintenance error does not invalidate a live release.
+    let retentionHealthy = true;
     if (options.host==='ubuntu@10.1.131.37' && options.namespace==='mamage' && options.release==='school') {
       try {
         const report = require('./release-retention.cjs').maintain(options,true);
         save('retention.json',report);
         console.log('Retired '+report.snapshots+' snapshot(s), '+(report.removedTags || 0)+' old image tag(s)');
       } catch (error) {
+        retentionHealthy = false;
         console.warn('Release healthy; retention stopped. Inspect inventory with npm run release:plan.');
         save('retention-warning.json',{error:error.name,reason:error.message.split('\n')[0].slice(0,140)});
       }
     }
+    // Nothing after this point uses the extracted checkout or Web tree.
+    try {
+      if (cleanStagedSource({ root, home, sha, stageId, archive, guards, retentionHealthy })) {
+        console.log('Removed this release source and Web staging: ' + stageId);
+      }
+    } catch (error) {
+      console.warn('Release healthy; source stage cleanup did not complete: ' + error.message.split('\n')[0]);
+      try { save('source-cleanup-warning.json', { stageId, error: error.message.split('\n')[0] }); }
+      catch { /* The warning is already in the release output. */ }
+    }
   } catch (error) {
-    save('attention.json', { error: error.message, guards, action: 'Keep healthy guards online. Do not restore the database or roll back across permission migrations.' });
+    save('attention.json', { error: error.message, guards, action: 'Review traffic-recovery.json, Service selectors and EndpointSlices. Keep healthy guards until the reviewed Helm revision or a forward repair is serving. Do not restore the database or roll back across permission migrations.' });
     throw Error('Release stopped; inspect private logs in ' + archive + ': ' + error.message);
   } finally { fs.closeSync(lockFd); fs.unlinkSync(lock); }
 }
 if (require.main === module) main().catch(error => { console.error(error.message); process.exitCode = 1; });
 module.exports = {
-  main, merge, assertReleaseMigrations, importReleaseImage, switchRelease, releaseStageValues, verifyWebHandoff, endpointsReady, buildReleaseApi
+  main, merge, assertReleaseMigrations, importReleaseImage, switchRelease, releaseStageValues, verifyWebHandoff, endpointsReady,
+  buildReleaseApi, guardedHelmFlags, assertCandidateCapacity, cleanStagedSource
 };

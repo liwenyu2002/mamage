@@ -4,7 +4,7 @@
 
 ## 发布源
 
-`main` 同时推送到 GitHub `liwenyu2002/mamage` 与校内 Gitee `Levy/MaMage`。发布仅接受干净工作区的完整提交，导出同一份源码到服务器不可变目录 `~/mamage-releases/<提交>-<时间戳>`，不从临时工作目录发布。
+`main` 同时推送到 GitHub `liwenyu2002/mamage` 与校内 Gitee `Levy/MaMage`。发布仅接受干净工作区的完整提交。服务器把该提交的源码和已验证 Web 产物解包到本次专属的 `~/mamage-releases/<提交>-<时间戳>-<随机值>/source`。私有覆盖文件放在同级目录的 `release-values.private.json`。
 
 根目录 `npm run deploy` 是当前入口。`scripts/deploy-remote.cjs` 是历史 Mac 流程，不再使用。通用集群安装与存储要求见 [Kubernetes 部署](kubernetes.md)。
 
@@ -15,19 +15,23 @@
 - `npm run dev` 和 `npm run dev:preview` 启动本机前端、API 和独立 MySQL。开发改动只保存在本机。
 - 需要真实数据时按[开发说明](development.md)显式执行 `npm run dev:sync`。同步只读，重启后使用新副本，发布流程不读取开发副本。
 - `npm run test:workspace:isolated` 使用临时 MySQL。CI 同时运行 API、前端、浏览器、部署脚本及 Helm 测试。
-- `npm run release:preflight` 只检查生产机的锁、空间、部署状态和固定基础镜像。
+- `npm run release:preflight` 只读检查发布锁、空间、部署状态和固定基础镜像，并列出 API、Web 的现有副本数与所需 guard 数。
 - `npm run deploy` 从干净主线发布整个版本。需要 Git、可访问仓库及 Actions 的 gh、SSH 和 Node.js。已推送两端时可用 `-- --skip-push`，仍会检查远端和 CI。`-- --verify-only` 只验证已推送的版本与构建产物。
 
 ## 更新流程
 
 1. 推送前预检学校机器，预留 12 GiB 和 64 MiB 暂存空间。两端主线都要与同一提交一致。
 2. 只接受这个提交由 main 推送触发、最终成功的 GitHub Verify 工作流。CI 将浏览器测试使用的前端产物保存 14 天。下载后检查 SHA256，再核对两端主线与服务器。产物过期时重新运行对应提交的工作流。
-3. 从同一提交导出源代码，上传经过验证的前端包并在服务器复核摘要。取得发布锁后再次检查 12 GiB 下限和数据库迁移账本。完整构建 API 和 Web 镜像，生产机保留本机 CPU、原生依赖和 Nginx 验证，前端不再二次编译。
+3. 从同一提交导出源代码，上传经过验证的前端包并在服务器复核摘要。取得发布锁后，校验候选副本数和共享卷配置，检查发布归档与 Docker 存储各有至少 12 GiB 可用空间，并核对数据库迁移账本。完整构建 API 和 Web 镜像，验证本机 CPU、原生依赖和 Nginx。
 4. 镜像均已通过检查并导入后，保存切换前的完整数据库快照，校验 gzip，记录媒体数量、目录状态和授权。构建失败不会新增数据库快照。
-5. 通过健康过渡 Pod 逐个更新 API 和前端。核对数据库 Pod、受保护记录、健康接口和线上首页。回执写入提交、镜像摘要、CI 运行编号与前端摘要，原子替换当前版本指针。
-6. 保持发布锁，执行学校环境的回收检查。回收失败会告警，已经健康上线的版本继续运行。检查告警和保留清单后可单独重试。
+5. 固定副本按当前 Deployment 的副本数创建 guard。有 HPA 时按当前副本数与 `maxReplicas` 的较大值预留，计划写入 `guard-capacity.json`。guard 分配到现有健康副本所在节点，检查磁盘压力和准入，全部调度、就绪并确认容量没有增长超出计划后才开始切换。逐个更新 API 和 Web，每组候选达到当前期望副本数并进入 EndpointSlice 后才摘下该组旧 guard。启用 HPA 的候选 API 还须在新 HPA 上下限内维持切流前的 API 副本容量。交接期间短暂共存，候选 API 必须兼容旧 Web，旧版与候选也须兼容当前数据库和共享资源。每个 Web guard 均从同一共享卷验证候选哈希资源。
+6. 核对数据库 Pod、受保护记录、健康接口和线上首页。回执写入提交、镜像摘要、CI 运行编号与前端摘要，原子替换当前版本指针，再按 Pod 的终止配置清理已摘流 guard。guard 清理失败会写 `guard-cleanup-warning.json`，已验收版本继续服务。
+7. 保持发布锁，执行学校环境的回收检查。回收失败会告警，已经健康上线的版本继续运行。检查告警和保留清单后可单独重试。
+8. 回执和当前指针均匹配、guard 已清理且回收无告警时，释放本次专属的 `source` 子目录。失败或待调查时保留暂存目录，发布归档的 `source-stage.json` 记录位置。历史目录、私有覆盖文件、回执、日志、备份和回滚镜像保留。
 
 学校机器默认固定已经通过原生兼容验证的基础镜像 ID。更换镜像时使用 `MAMAGE_COMPAT_BASE_IMAGE`、`MAMAGE_WEB_BASE_IMAGE` 指定完整摘要并先验证运行时。Sharp 版本变化需要重新做兼容构建。其他集群可通过 `MAMAGE_DEPLOY_HOST`、`MAMAGE_NAMESPACE`、`MAMAGE_RELEASE` 指定，自动回收只针对学校。私有 Helm 覆盖文件由 `MAMAGE_HELM_VALUES` 传入，不入库。
+
+仓库默认和学校 HTTPS 示例沿用 API、Web 各一副本。[Kubernetes 多副本示例](kubernetes.md#多副本运行)配置双 API、双 Web 和 RWX 共享卷。全量发布需要同时容纳在运行的工作负载、guard 及 Deployment 滚动余量。脚本的镜像导入仅覆盖执行导入的 K3s 节点；多节点部署须另行保证目标节点已有对应摘要的镜像，且共享卷和调度策略允许交接。准入、镜像或容量不足导致 guard 无法全部就绪时，保留原流量。
 
 ## 学校生产机的回收边界
 
@@ -40,7 +44,9 @@
 
 详细日志、导出数据与回执在 `~/mamage-deploy/releases/`，权限仅限部署账号。当前成功版本记录在 `~/mamage-deploy/current-kubernetes-release.json`。
 
-构建失败不更新在线服务；切换失败保留健康过渡 Pod并记录待处理事项，不自动恢复数据库。先核对 EndpointSlice、Pod 和日志，再对兼容现有 schema 的已验证镜像做代码回退。不得跨越人物维护权限迁移，恢复忽略 `can_manage` 的旧 API。不要删除仍在运行的发布锁或过渡 Pod。
+切流前的准入或调度失败会清理已创建的过渡 Pod。切流或整版验收失败时，脚本先恢复 Web、再恢复 API。每次回切先确认旧 guard 已重新成为健康端点，再收窄 Service selector。无法确认旧 guard 健康时，保留该 Service 当时的路由。
+
+按 `traffic-recovery.json` 核对实际回切结果，参考 `helm-revision-before.json` 和 `service-selectors-before.json` 审核 Helm 回退或继续修复。恢复 Helm 工作负载后，确认受管 Pod 能接流，再摘下旧 guard。流量回切不恢复 Helm revision 或数据库。代码回退须兼容现有 schema 和人物维护权限。残留 guard 或临时 selector 会拦截下一轮发布。
 
 ## 加密备份
 

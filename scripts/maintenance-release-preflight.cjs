@@ -1,0 +1,105 @@
+#!/usr/bin/env node
+const fs = require('node:fs');
+const path = require('node:path');
+const { execFileSync } = require('node:child_process');
+const { createHash } = require('node:crypto');
+const { parseArgs } = require('node:util');
+const { listMigrationFiles, MIGRATIONS_DIR } = require('../apps/server/lib/migration_files');
+
+const root = path.resolve(__dirname, '..');
+const migrations = 'apps/server/scripts/migrations/';
+const commitPattern = /^[a-f0-9]{40}$/;
+const filenamePattern = /^[0-9]{8}_[0-9]{3}_[A-Za-z0-9_]+\.sql$/;
+const digestPattern = /^[a-f0-9]{64}$/;
+const news009 = '20261226_009_ai_news_receipts_and_scope.sql';
+const upload010 = '20261226_010_photo_upload_receipts.sql';
+
+function committedMigrations(sha) {
+  if (!commitPattern.test(sha || '')) throw Error('Use a full committed SHA');
+  const git = args => execFileSync('git', args, { cwd:root, encoding:'utf8', stdio:['ignore','pipe','ignore'],
+    env:{ ...process.env, GIT_NO_LAZY_FETCH:'1' } });
+  if (git(['cat-file', '-t', sha]).trim() !== 'commit') throw Error('Candidate and baseline must be commits');
+  const files = new Map();
+  for (const entry of git(['ls-tree', '-rz', sha, '--', migrations]).split('\0').filter(Boolean)) {
+    const [header, file] = entry.split('\t');
+    const [mode, type, id] = header.split(' ');
+    const name = file.slice(migrations.length);
+    if (path.basename(name) !== name || name.startsWith('.') || !/\.sql$/i.test(name)) continue;
+    if (type !== 'blob' || !/^100[0-7]{3}$/.test(mode) || !filenamePattern.test(name)) throw Error('Unsafe or invalid committed migration entry');
+    files.set(name, id);
+  }
+  return files;
+}
+
+function worktreeMigrations() {
+  return new Map(listMigrationFiles().map(name => {
+    const file = path.join(MIGRATIONS_DIR, name);
+    if (!filenamePattern.test(name) || !fs.lstatSync(file).isFile()) throw Error('Unsafe or invalid worktree migration entry');
+    const bytes = fs.readFileSync(file);
+    const id = createHash('sha1').update(`blob ${bytes.length}\0`).update(bytes).digest('hex');
+    return [name, id];
+  }));
+}
+
+function readJson(file, label) {
+  const stat = fs.lstatSync(file);
+  if (!stat.isFile() || stat.size > 1024 * 1024) throw Error(`Use a local regular ${label} JSON file of at most 1 MiB`);
+  try { return JSON.parse(fs.readFileSync(file, 'utf8')); }
+  catch { throw Error(`Invalid ${label} JSON`); }
+}
+
+function assessRelease({ baseline, candidate, applied, candidateSha, worktree = false, evidence }) {
+  if (!baseline.size || !candidate.size) throw Error('Baseline and candidate must contain migration SQL');
+  if (!Array.isArray(applied) || applied.some(name => typeof name !== 'string' || !filenamePattern.test(name)) ||
+      new Set(applied).size !== applied.length) throw Error('Ledger must be a JSON array of unique migration filenames');
+  if (evidence !== undefined && (!evidence || typeof evidence !== 'object' || Array.isArray(evidence) ||
+      evidence.candidate !== candidateSha || worktree)) {
+    throw Error('Evidence must identify the exact committed candidate SHA');
+  }
+  const ledger = new Set(applied);
+  const ordered = [...candidate.keys()].sort((a,b) => a.localeCompare(b));
+  const newInCandidate = ordered.filter(name => !baseline.has(name));
+  const pending = ordered.filter(name => !ledger.has(name));
+  const changedApplied = ordered.filter(name => ledger.has(name) && baseline.has(name) && baseline.get(name) !== candidate.get(name));
+  const appliedNotInCandidate = applied.filter(name => !candidate.has(name)).sort();
+  const activates = name => candidate.has(name) && (!ledger.has(name) || baseline.get(name) !== candidate.get(name));
+  const news = activates(news009);
+  const upload = activates(upload010);
+  const backupVerified = typeof evidence?.backup?.databaseSHA256 === 'string' && digestPattern.test(evidence.backup.databaseSHA256)
+    && evidence.backup.databaseSHA256 === evidence.backup.restoredDatabaseSHA256;
+  const missingEvidence = [];
+  if (news && !backupVerified) missingEvidence.push('same-backup-restore');
+  if (news && evidence?.news?.writesStopped !== true) missingEvidence.push('old-news-writes-stopped');
+  if (news && evidence?.news?.workersStopped !== true) missingEvidence.push('old-news-workers-stopped');
+  if (upload && !['disabled', 'drained', 'verified-compatible'].includes(evidence?.upload?.overlap)) {
+    missingEvidence.push('keyed-upload-overlap-reviewed');
+  }
+  const blocked = worktree || pending.length || changedApplied.length || appliedNotInCandidate.length || missingEvidence.length;
+  return {
+    candidate: worktree ? 'worktree-preview' : candidateSha,
+    status: blocked ? 'review-required' : news ? 'maintenance-evidence-consistent' : 'no-blocker-in-supplied-evidence',
+    newInCandidate, pending, changedApplied, appliedNotInCandidate, maintenanceWindow: news, uploadOverlapReview: upload, missingEvidence,
+  };
+}
+
+function main(args) {
+  const { values } = parseArgs({args, options:{baseline:{type:'string'}, candidate:{type:'string'}, worktree:{type:'boolean'},
+    ledger:{type:'string'}, evidence:{type:'string'}, help:{type:'boolean'}}});
+  if (values.help) {
+    console.log('node scripts/maintenance-release-preflight.cjs --baseline <SHA> (--candidate <SHA> | --worktree) --ledger <json> [--evidence <json>]');
+    return 0;
+  }
+  if (!values.baseline || !values.ledger || Boolean(values.candidate) === Boolean(values.worktree)) throw Error('Supply --baseline, --ledger and exactly one of --candidate or --worktree');
+  const report = assessRelease({ baseline:committedMigrations(values.baseline),
+    candidate:values.worktree ? worktreeMigrations() : committedMigrations(values.candidate), candidateSha:values.candidate,
+    worktree:values.worktree, applied:readJson(values.ledger, 'ledger'),
+    evidence:values.evidence ? readJson(values.evidence, 'evidence') : undefined });
+  console.log(JSON.stringify(report, null, 2));
+  return report.status === 'review-required' ? 2 : 0;
+}
+
+if (require.main === module) {
+  try { process.exitCode = main(process.argv.slice(2)); }
+  catch (error) { console.error(error.message); process.exitCode = 1; }
+}
+module.exports = { assessRelease };
