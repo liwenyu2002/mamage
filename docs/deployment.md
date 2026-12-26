@@ -58,6 +58,24 @@ node -e 'require("./scripts/deploy-kubernetes-remote.cjs").assertReleaseSourceCo
 
 恢复回执记录导入的备份摘要、实际 MySQL 版本、关键表行数及 `restored.activity014`。旧快照完全没有 014 时记录 `not-installed`，只证明旧库已导入。若有 014 回执或结构，必须完整匹配，随后用隔离库内只有照片读写权限的账号执行合成插入、元数据更新和媒体更新，并回滚。触发器保留原定义者。数据库快照通常不含 MySQL 账号与授权，若原定义者缺失或失权，演练失败。需要在独立恢复环境按经批准的授权记录重建账号后再验收。演练只证明所用 MySQL 版本及隔离授权下的行为，真实库授权仍走维护窗口的只读核验。
 
+### 演练指定的停写快照
+
+在获准保管该快照的本机验收环境使用预加载的可信 MySQL 镜像。将 `database-before.sql.gz` 和捕获回执 `snapshot.json` 放入 `~/mamage-deploy/maintenance/<attempt>/`。部署根、维护目录和本次目录均须归当前账号所有且权限为 `0700`；两份文件须为私有普通文件，无符号链接或硬链接。
+
+捕获时在同一停写窗口记录 `attempt`、压缩文件的 `databaseSHA256` 和 `bytes`、完整提交 `baseline` 和 `candidate`、`namespace`、`release`、`deploymentUid`、`databaseUuid`，以及带时区的 `fencedAt` 和 `capturedAt`。先确认 Deployment 与源库身份匹配，再捕获快照。传递回执时同时经可信渠道传递预期摘要。演练只核对本机文件与捕获回执，源库身份及停写事实由捕获方核验。
+
+```bash
+umask 077
+node scripts/verify-release-backup.cjs \
+  --attempt "$ATTEMPT" --sha256 "$SNAPSHOT_SHA256" \
+  --image "$LOCAL_MYSQL_CONFIG_ID" --docker-socket "$LOCAL_DOCKER_SOCKET" \
+  > "$HOME/mamage-deploy/maintenance/$ATTEMPT/restore-receipt.json"
+```
+
+使用已获准且正在运行的本机 Docker Unix socket。命令使用本机发布独占锁，将打开的快照文件经 stdin 交给断网、只读根的临时容器，不挂载宿主机目录。容器内 MySQL 只监听 Unix socket，数据使用最多 6 GiB 的临时卷。演练不拉镜像、不读取 `backup:latest` 或生产凭据。先比对文件摘要，再比对实际导入的压缩字节摘要。只有导入、校验和清理都成功才输出 `source: maintenance-snapshot` 回执。
+
+复用回执时核对本次维护尝试、源身份及快照摘要。恢复写入、切换目标或更换快照后重新取证。当前独立维护预检仍需操作者从这一对回执摘录摘要和核验结果；本机锁不能替代维护窗口的集群端停写与排空。既有 `npm run release:restore-test` 继续验证异地最新备份。
+
 需要验证旧快照升级时，可在一次经授权的隔离恢复会话中保留同一份已验摘要的库，先记录原始恢复结果，再依次做候选迁移、结构和行为核验。按备份摘要、候选镜像和目标 MySQL 版本记录结果。不同版本或需要重跑迁移前状态时，从原始快照或干净副本开始。标准演练命令仍在结束后清理临时库。
 
 ## 失败与回退

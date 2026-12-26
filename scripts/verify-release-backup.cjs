@@ -1,8 +1,12 @@
 // Runs on the school host. Read the last verified bundle inside the backup workload.
 // No key, runtime config or SQL is copied to the host or written to the job log.
 const { execFileSync } = require('node:child_process');
-const { randomBytes } = require('node:crypto');
+const { createHash, randomBytes } = require('node:crypto');
 const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const { parseArgs } = require('node:util');
 
 async function checkBundle(r) {
   const fs = require('node:fs');
@@ -72,7 +76,16 @@ ROLLBACK;`;
 
 // Standalone, socket-only restore. The database container receives neither production
 // credentials nor persistent volumes, and has no connection to a live database.
-function restoreContainer(source) {
+function restoreContainer(source, { snapshotStdin = false } = {}) {
+  const importDump = snapshotStdin ? `
+    mkfifo /tmp/snapshot-hash
+    sha256sum </tmp/snapshot-hash >/tmp/snapshot-digest &
+    hasher=$!
+    tee /tmp/snapshot-hash | gzip -dc | "\${cli[@]}" --binary-mode --local-infile=0 drill >/dev/null 2>/tmp/import-error
+    wait "$hasher"
+    read -r importedDigest _ </tmp/snapshot-digest
+    printf 'snapshot-sha256\\t%s\\n' "$importedDigest"`
+    : 'gzip -dc /work/check/database.sql.gz | "${cli[@]}" --binary-mode drill 2>/tmp/import-error';
   const script = `
     umask 077
     mkdir /drill/data
@@ -88,7 +101,7 @@ function restoreContainer(source) {
     for i in {1..120}; do "\${cli[@]}" -e 'SELECT 1' >/dev/null 2>&1 && break; sleep 1; done
     "\${cli[@]}" -e 'CREATE DATABASE drill CHARACTER SET utf8mb4'
     echo import
-    gzip -dc /work/check/database.sql.gz | "\${cli[@]}" --binary-mode drill 2>/tmp/import-error
+    ${importDump}
     echo checks
     if ! counts=$("\${cli[@]}" drill -e "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema='drill';
       SELECT COUNT(*) FROM projects; SELECT COUNT(*) FROM photos;
@@ -216,4 +229,139 @@ function verify({ namespace, release }, drill = false, {
     }
   }
 }
-module.exports = { verify, restoreContainer };
+const sha256 = /^[a-f0-9]{64}$/;
+const commit = /^[a-f0-9]{40}$/;
+const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
+const releaseName = /^[a-z][a-z0-9-]{0,45}$/;
+
+function privateDirectory(directory) {
+  const stat = fs.lstatSync(directory);
+  assert.ok(stat.isDirectory() && stat.uid === process.getuid() && !(stat.mode & 0o077)
+    && fs.realpathSync(directory) === directory, 'Expected a private owned drill directory');
+}
+
+function privateFile(file) {
+  const fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+  try {
+    const stat = fs.fstatSync(fd);
+    assert.ok(stat.isFile() && stat.uid === process.getuid() && stat.nlink === 1 && !(stat.mode & 0o077)
+      && stat.size > 0, 'Expected a private owned snapshot file');
+    return fd;
+  } catch (error) {
+    fs.closeSync(fd);
+    throw error;
+  }
+}
+
+function readCapture(directory, attempt, expected) {
+  const fd = privateFile(path.join(directory, 'snapshot.json'));
+  try {
+    assert.ok(fs.fstatSync(fd).size <= 16384, 'Snapshot receipt is too large');
+    let receipt;
+    try { receipt = JSON.parse(fs.readFileSync(fd,'utf8')); }
+    catch { throw Error('Invalid snapshot receipt'); }
+    assert.ok(receipt && typeof receipt === 'object' && !Array.isArray(receipt), 'Invalid snapshot receipt');
+    const { attempt: capturedAttempt, databaseSHA256, bytes, baseline, candidate, namespace, release,
+      deploymentUid, databaseUuid, fencedAt, capturedAt } = receipt;
+    assert.ok(capturedAttempt === attempt && databaseSHA256 === expected && Number.isSafeInteger(bytes) && bytes > 0,
+      'Snapshot receipt does not match the selected attempt and digest');
+    assert.ok([baseline,candidate].every(value => typeof value === 'string' && commit.test(value))
+      && [namespace,release].every(value => typeof value === 'string' && releaseName.test(value))
+      && [deploymentUid,databaseUuid].every(value => typeof value === 'string' && uuid.test(value)),
+    'Invalid snapshot source identity');
+    const fence = Date.parse(fencedAt), capture = Date.parse(capturedAt);
+    assert.ok(Number.isFinite(fence) && fence <= capture && capture <= Date.now(), 'Invalid fence or capture time');
+    return { attempt, databaseSHA256, bytes, baseline, candidate, namespace, release, deploymentUid, databaseUuid,
+      fencedAt: new Date(fence).toISOString(), capturedAt: new Date(capture).toISOString() };
+  } finally { fs.closeSync(fd); }
+}
+
+const fileIdentity = ({dev,ino,size,mtimeMs,ctimeMs}) => ({dev,ino,size,mtimeMs,ctimeMs});
+
+function digestFile(fd, size) {
+  const hash = createHash('sha256');
+  const buffer = Buffer.alloc(1024 * 1024);
+  let position = 0;
+  while (position < size) {
+    const count = fs.readSync(fd, buffer, 0, Math.min(buffer.length,size-position), position);
+    if (!count) throw Error('Snapshot was truncated during hashing');
+    hash.update(buffer.subarray(0,count));
+    position += count;
+  }
+  return hash.digest('hex');
+}
+
+function verifySnapshot({ attempt, expected, image, socket }, { home = os.homedir(), execute = execFileSync } = {}) {
+  assert.match(attempt || '', /^[a-z0-9][a-z0-9-]{0,79}$/, 'Use an explicit maintenance attempt ID');
+  assert.match(expected || '', sha256, 'Use the expected compressed snapshot SHA-256');
+  assert.match(image || '', /^sha256:[a-f0-9]{64}$/, 'Use a preloaded MySQL image config ID');
+  assert.ok(typeof socket === 'string' && path.isAbsolute(socket) && !socket.startsWith('//')
+    && fs.statSync(socket).isSocket(), 'Use a trusted local Docker Unix socket');
+  const root = path.join(fs.realpathSync(home), 'mamage-deploy');
+  const maintenance = path.join(root,'maintenance');
+  const directory = path.join(maintenance,attempt);
+  [root,maintenance,directory].forEach(privateDirectory);
+  const lock = path.join(root,'kubernetes-release.lock');
+  const lockFd = fs.openSync(lock,'wx',0o600);
+  try {
+    fs.writeFileSync(lockFd, JSON.stringify({pid:process.pid,snapshotRestore:attempt}));
+    const capture = readCapture(directory,attempt,expected);
+    const fd = privateFile(path.join(directory,'database-before.sql.gz'));
+    try {
+      const identity = fileIdentity(fs.fstatSync(fd));
+      assert.equal(identity.size,capture.bytes,'Snapshot size differs from the capture receipt');
+      if (digestFile(fd,identity.size) !== expected) throw Error('Snapshot digest differs from the capture receipt');
+      assert.deepEqual(fileIdentity(fs.fstatSync(fd)),identity,'Snapshot changed during hashing');
+      const config = fs.mkdtempSync(path.join(os.tmpdir(),'mamage-restore-cli-'));
+      try {
+        const run = (args, stdio = ['ignore','pipe','pipe'], timeout = 30000) => execute('docker',
+          ['--config',config,'--host','unix://' + socket,...args],
+          {stdio,encoding:'utf8',timeout,maxBuffer:65536,env:{PATH:process.env.PATH,HOME:config}});
+        const name = 'mamage-local-restore-' + randomBytes(8).toString('hex');
+        const command = restoreContainer({}, {snapshotStdin:true}).command;
+        let output, failure;
+        try {
+          output = run(['run','--rm','--name',name,'--pull=never','--network','none','--read-only','--interactive',
+            '--user','1000:1000','--cap-drop','ALL','--security-opt','no-new-privileges','--log-driver','none',
+            '--tmpfs','/tmp:uid=1000,gid=1000,mode=0700,size=128m',
+            '--tmpfs','/drill:uid=1000,gid=1000,mode=0700,size=6g',
+            '--tmpfs','/var/lib/mysql:uid=1000,gid=1000,mode=0700,size=1m',
+            '--entrypoint',command[0],image,...command.slice(1)], [fd,'pipe','pipe'], 900000);
+        } catch { failure = 'Local MySQL snapshot restore failed'; }
+        finally {
+          try { run(['rm','--force','--volumes',name]); }
+          catch (error) {
+            if (!/No such container/i.test(String(error.stderr))) {
+              throw Error('Cleanup failed for local restore container ' + name);
+            }
+          }
+        }
+        if (failure) throw Error(failure);
+        const digestLines = output.trim().split('\n').filter(line => line.startsWith('snapshot-sha256\t'));
+        if (digestLines.length !== 1 || digestLines[0] !== 'snapshot-sha256\t' + expected) {
+          throw Error('Imported snapshot digest differs from the capture receipt');
+        }
+        assert.deepEqual(fileIdentity(fs.fstatSync(fd)),identity,'Snapshot changed during restore');
+        return {source:'maintenance-snapshot',checked:true,...capture,image,restoredDatabaseSHA256:expected,
+          restored:restoreResult(output.trim()),verifiedAt:new Date().toISOString()};
+      } finally { fs.rmSync(config,{recursive:true,force:true}); }
+    } finally { fs.closeSync(fd); }
+  } finally {
+    const held = fs.fstatSync(lockFd);
+    fs.closeSync(lockFd);
+    const current = fs.lstatSync(lock,{throwIfNoEntry:false});
+    if (current?.ino === held.ino && current.dev === held.dev) fs.unlinkSync(lock);
+  }
+}
+
+if (require.main === module) {
+  try {
+    const { values } = parseArgs({options:{attempt:{type:'string'},sha256:{type:'string'},image:{type:'string'},'docker-socket':{type:'string'}}});
+    console.log(JSON.stringify(verifySnapshot({attempt:values.attempt,expected:values.sha256,image:values.image,socket:values['docker-socket']})));
+  } catch (error) {
+    // Filesystem errors can contain private paths and subprocess errors can contain SQL.
+    console.error(error.code ? 'Local snapshot restore stopped: ' + error.code : error.message);
+    process.exitCode = 1;
+  }
+}
+module.exports = { verify, restoreContainer, verifySnapshot };

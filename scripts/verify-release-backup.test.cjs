@@ -1,10 +1,13 @@
 const assert = require('node:assert/strict');
 const { test } = require('node:test');
 const { spawnSync } = require('node:child_process');
-const { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } = require('node:fs');
+const { createHash } = require('node:crypto');
+const { createServer } = require('node:net');
+const { once } = require('node:events');
+const { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } = require('node:fs');
 const { join } = require('node:path');
 const { gzipSync } = require('node:zlib');
-const { verify, restoreContainer } = require('./verify-release-backup.cjs');
+const { verify, restoreContainer, verifySnapshot } = require('./verify-release-backup.cjs');
 
 const digest = 'a'.repeat(64);
 const receipt = { verified: true, databaseSHA256: digest };
@@ -114,6 +117,122 @@ const filename014 = '20261226_014_activity_web_progress.sql';
 const ddl = readFileSync(join(__dirname, '../apps/server/scripts/migrations', filename014), 'utf8');
 const receipt014 = `INSERT INTO schema_migrations VALUES ('${filename014}');`;
 const mysqlAvailable = spawnSync('mysqld', ['--no-defaults', '--version'], { stdio: 'ignore' }).status === 0;
+
+const hash = bytes => createHash('sha256').update(bytes).digest('hex');
+async function localSnapshot(t) {
+  const home = realpathSync(mkdtempSync('/tmp/mamage-snapshot-'));
+  const socket = join(home,'fixture.sock');
+  const listener = createServer().listen(socket);
+  t.after(() => new Promise(resolve => listener.close(() => {
+    rmSync(home,{recursive:true,force:true});
+    resolve();
+  })));
+  await once(listener,'listening');
+  const attempt = 'fixture-014';
+  const releaseRoot = join(home,'mamage-deploy');
+  const directory = join(releaseRoot,'maintenance',attempt);
+  mkdirSync(directory,{recursive:true,mode:0o700});
+  const file = join(directory,'database-before.sql.gz');
+  const bytes = gzipSync(minimalDump);
+  const expected = hash(bytes);
+  writeFileSync(file,bytes,{mode:0o600});
+  const capturedAt = new Date().toISOString();
+  writeFileSync(join(directory,'snapshot.json'), JSON.stringify({attempt,bytes:bytes.length,databaseSHA256:expected,
+    baseline:'a'.repeat(40),candidate:'b'.repeat(40),namespace:'fixture',release:'fixture',
+    deploymentUid:'33333333-3333-3333-3333-333333333333',databaseUuid:'44444444-4444-4444-4444-444444444444',
+    fencedAt:capturedAt,capturedAt,privateProbe:'must never reach Docker or the receipt'}),{mode:0o600});
+  return {home,file,bytes,expected,lock:join(releaseRoot,'kubernetes-release.lock'),
+    inputs:{attempt,expected,image:'sha256:'+'1'.repeat(64),socket}};
+}
+
+test('explicit snapshot receipt binds the streamed bytes and rejects a different latest receipt', async t => {
+  const fixture = await localSnapshot(t);
+  const latest = verify(target,true,cluster({restoreLog:restoreLog('verified')}).options);
+  const calls = [];
+  let imported = fixture.expected;
+  const execute = (file,args,options) => {
+    assert.equal(file,'docker');
+    assert.deepEqual(args.slice(2,4),['--host','unix://'+fixture.inputs.socket]);
+    assert.deepEqual(Object.keys(options.env).sort(),['HOME','PATH']);
+    assert.ok(existsSync(fixture.lock));
+    calls.push(args[4]);
+    if (args[4] === 'rm') return '';
+    assert.ok(args.includes('--pull=never') && args.includes('--read-only') && args.includes('none'));
+    assert.ok(!args.includes('--mount') && !args.includes('-e'));
+    assert.deepEqual(readFileSync(options.stdio[0]),fixture.bytes);
+    return 'snapshot-sha256\t' + imported + '\n' + restoreLog('not-installed') + '\n';
+  };
+  const options = {home:fixture.home,execute};
+  const result = verifySnapshot(fixture.inputs,options);
+  assert.deepEqual(calls,['run','rm']);
+  assert.equal(result.source,'maintenance-snapshot');
+  assert.equal(result.restoredDatabaseSHA256,fixture.expected);
+  assert.notEqual(result.restoredDatabaseSHA256,latest.restoredDatabaseSHA256);
+  assert.ok(!JSON.stringify(result).includes('privateProbe'));
+  assert.throws(()=>verifySnapshot({...fixture.inputs,expected:latest.restoredDatabaseSHA256},options),/selected attempt and digest/);
+  assert.deepEqual(calls,['run','rm']);
+  imported = latest.restoredDatabaseSHA256;
+  assert.throws(()=>verifySnapshot(fixture.inputs,options),/Imported snapshot digest differs/);
+  assert.equal(existsSync(fixture.lock),false);
+});
+
+test('explicit snapshot refuses conflicting locks, changed bytes and symlinked input before Docker', async t => {
+  const fixture = await localSnapshot(t);
+  const execute = () => assert.fail('Docker must not run');
+  const run = () => verifySnapshot(fixture.inputs,{home:fixture.home,execute});
+  writeFileSync(fixture.lock,'already held',{mode:0o600});
+  assert.throws(run,{code:'EEXIST'});
+  assert.equal(readFileSync(fixture.lock,'utf8'),'already held');
+  rmSync(fixture.lock);
+  const changed = Buffer.from(fixture.bytes);
+  changed[0] ^= 1;
+  writeFileSync(fixture.file,changed);
+  assert.throws(run,/Snapshot digest differs/);
+  rmSync(fixture.file);
+  writeFileSync(fixture.file+'.real',fixture.bytes,{mode:0o600});
+  symlinkSync(fixture.file+'.real',fixture.file);
+  assert.throws(run,{code:'ELOOP'});
+  assert.equal(existsSync(fixture.lock),false);
+});
+
+test('local restore withholds receipts on cleanup failure and sanitizes subprocess diagnostics', async t => {
+  const fixture = await localSnapshot(t);
+  let failure = 'import';
+  let named;
+  const execute = (_file,args) => {
+    if (args[4] === 'run') {
+      named = args[args.indexOf('--name') + 1];
+      if (failure === 'import') throw Error('fixture-private-sql');
+      return 'snapshot-sha256\t' + fixture.expected + '\n' + restoreLog('not-installed') + '\n';
+    }
+    assert.deepEqual(args.slice(4),['rm','--force','--volumes',named]);
+    if (failure === 'cleanup') throw Error('fixture-docker-diagnostic');
+    return '';
+  };
+  const run = () => verifySnapshot(fixture.inputs,{home:fixture.home,execute});
+  assert.throws(run,{message:'Local MySQL snapshot restore failed'});
+  failure = 'cleanup';
+  assert.throws(run,error => error.message === 'Cleanup failed for local restore container ' + named);
+  assert.equal(existsSync(fixture.lock),false);
+});
+
+test('socket-only stdin import hashes the actual compressed stream', {skip:!mysqlAvailable}, () => {
+  const dir = mkdtempSync('/tmp/mamage-stdin-restore-');
+  try {
+    mkdirSync(join(dir,'drill'));
+    const bytes = gzipSync(minimalDump);
+    const script = restoreContainer({}, {snapshotStdin:true}).command.at(-1)
+      .replaceAll('/tmp/check', dir+'/check').replaceAll('/tmp/import-error',dir+'/import-error')
+      .replaceAll('/tmp/snapshot-', dir+'/snapshot-').replaceAll('/drill/data',dir+'/drill/data');
+    const result = spawnSync('bash',['-euo','pipefail','-c',script],{
+      input:bytes,cwd:dir,env:{PATH:process.env.PATH,HOME:dir,TZ:'UTC'},encoding:'utf8',timeout:12000,
+    });
+    assert.ifError(result.error);
+    assert.equal(result.status,0,result.stdout+result.stderr);
+    assert.ok(result.stdout.includes('snapshot-sha256\t'+hash(bytes)+'\n'));
+    assert.match(result.stdout,/restore-result\t[^\t]+\tnot-installed/);
+  } finally { rmSync(dir,{recursive:true,force:true}); }
+});
 
 test('socket-only MySQL restore exercises legacy, real 014, missing and unprivileged definers', {
   timeout: 60000, skip: mysqlAvailable ? false : 'Local mysqld is required for the isolated restore probe',
