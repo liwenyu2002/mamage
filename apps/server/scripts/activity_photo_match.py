@@ -22,7 +22,31 @@ def features(gray):
     return gray, points, desc
 
 
-def verify(query, gallery):
+def shared_corner_edges(samples):
+    """Find a small, fixed graphic repeated across many album thumbnails."""
+    by_shape = {}
+    for image, _, _ in samples:
+        by_shape.setdefault(image.shape, []).append(image)
+    masks = {}
+    for (h, w), images in by_shape.items():
+        if len(images) < 8:
+            continue
+        votes = np.zeros((h, w), np.uint16)
+        for image in images:
+            votes += cv.Canny(image, 70, 140) > 0
+        y, x = np.ogrid[:h, :w]
+        corners = (np.minimum(y, h-1-y) < .15*h) & (np.minimum(x, w-1-x) < .4*w)
+        fixed = (votes >= .55 * len(images)) & corners
+        if fixed.sum() < max(48, .001 * h*w):
+            continue
+        radius = max(2, round(.025 * min(w, h)))
+        mask = cv.dilate(fixed.astype(np.uint8), np.ones((2*radius+1, 2*radius+1), np.uint8))
+        if mask.mean() < .06:
+            masks[h, w] = mask
+    return masks
+
+
+def verify(query, gallery, overlays):
     # Reject an accidental match on a single logo, podium, or background.
     im, pts, desc = query
     target, ref, train = gallery
@@ -65,7 +89,16 @@ def verify(query, gallery):
     # localized differences as well as geometric and global similarity.
     delta = cv.absdiff(cv.GaussianBlur(im,(5,5),1.2), cv.GaussianBlur(aligned,(5,5),1.2))
     delta[~valid] = 0
-    local_error = float(np.percentile(cv.blur(delta,(16,16))[valid], 99.5))
+    local = cv.blur(delta, (16, 16))
+    local_error = float(np.percentile(local[valid], 99.5))
+    # Only reconsider a local discrepancy after strong, widely spread geometric
+    # agreement. Keep the original global checks, runner-up margin and scores.
+    overlay = overlays.get(target.shape)
+    if local_error >= 7 and overlay is not None and len(keep) >= 60 and hull > .25 and support > .85:
+        projected = cv.warpAffine(overlay, matrix, (w, h), flags=flags)
+        rest = valid & (projected == 0)
+        if rest.sum() >= .92 * valid.sum():
+            local_error = float(np.percentile(local[rest], 99.5))
     score = .36 * intensity + .44 * detail + .10 * min(len(keep)/60., 1.) + .10 * min(hull/.35, 1.)
     reliable = (intensity > .967 and detail > .86 and len(keep) >= 20 and hull > .13
                 and support > .5 and local_error < 7 and valid.mean() > .91)
@@ -75,6 +108,7 @@ def verify(query, gallery):
 class LocalIndex:
     def __init__(self, samples):
         self.samples = samples
+        self.overlays = shared_corner_edges(samples)
         self.owner = np.repeat(np.arange(len(samples)), [len(g[2]) for g in self.samples])
         self.search = cv.flann_Index(np.vstack([s[2] for s in self.samples]), dict(algorithm=1, trees=4))
 
@@ -89,7 +123,7 @@ class LocalIndex:
             weights[int(self.owner[ids[1]])] += .25
         pool = []
         for i, _ in weights.most_common(8):
-            result = verify(sample, self.samples[i])
+            result = verify(sample, self.samples[i], self.overlays)
             if result:
                 pool.append((*result, int(i)))
         return sorted(pool, reverse=True)[:2]

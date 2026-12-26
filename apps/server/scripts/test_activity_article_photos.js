@@ -64,6 +64,33 @@ test('real visual match against compressed crop in the bound section only', {
   assert.deepEqual((await match({ ...input, photos })).matches[0].photoIds, []); // identical copies are ambiguous
 });
 
+test('a recurring gallery corner stamp can differ, a changed subject or one-off graphic cannot', {
+  skip: !hasOpenCV() && 'requires opencv-python-headless',
+}, async () => {
+  const gallery = [], thumbs = new Map();
+  const render = async (seed, stamp, change = false) => {
+    const marks = Array.from({ length: 155 }, (_, i) =>
+      `<circle cx="${(i*353 + seed*i*i*17) % 500}" cy="${(i*197 + seed*i*i*9) % 360}"
+        r="${3 + i % 13}" fill="hsl(${i*49 % 360},60%,${i % 70 + 15}%)"/>`);
+    const logo = '<rect x="380" y="323" width="102" height="22" fill="#707070"/>' +
+      Array.from({ length: 11 }, (_, i) => `<rect x="${385+i*9}" y="326" width="4" height="16" fill="white"/>`).join('');
+    const changeMark = '<rect x="228" y="150" width="17" height="16" fill="black"/>';
+    return sharp(Buffer.from(`<svg xmlns="http://www.w3.org/2000/svg" width="500" height="360">
+      <rect width="500" height="360" fill="white"/>${marks.join('')}${stamp ? logo : ''}${change ? changeMark : ''}</svg>`)).png().toBuffer();
+  };
+  for (let id = 1; id <= 10; id++) {
+    gallery.push({ id, sectionId: 11, thumbUrl: 'thumb/' + id });
+    thumbs.set(id, await render(id, true));
+  }
+  const match = createMatcher({ async readThumbnail(p) { return thumbs.get(p.id); },
+    async download(url) { return render(1, false, url.endsWith('changed')); } });
+  const input = { scope: '1:2', projectId: 1, articles: [article,
+    { ...article, id: 2, revisionId: 2, blocks: JSON.stringify([`<img src="${src}/changed">`]) }] };
+  assert.deepEqual((await match({ ...input, photos: gallery.slice(0, 1) })).matches[0].photoIds, []);
+  const { matches } = await match({ ...input, photos: gallery });
+  assert.deepEqual(matches.map(m => m.photoIds), [[1], []]);
+});
+
 test('album article endpoints respect workspace, source revision, own photos, video and deleted sections', {
   skip: !process.env.MAMAGE_ACTIVITY_TEST_SOCKET && 'requires isolated MySQL',
 }, async () => {
