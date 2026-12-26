@@ -13,7 +13,7 @@ export function pollEditorJob(path, { headers, skipHidden, onResult, onFailed, o
       if (signal.aborted) return null;
       if (job.status === 'succeeded' && await onResult(job.result, signal)) return null;
       if (job.status === 'failed' || job.status === 'cancelled') {
-        onFailed(job.error);
+        onFailed(job.error, job);
         return null;
       }
       misses = 0;

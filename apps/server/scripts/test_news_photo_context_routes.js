@@ -6,10 +6,12 @@ const mock = (name, exports) => {
   const id = require.resolve(name); require.cache[id] = { id, filename: id, loaded: true, exports };
 };
 const jobs = [], batches = [], receipts = new Map();
+let completedRevision = null;
 let reservations = 0, faceAllowed = true, personName = '当前人物';
-let galleryHasActivity = true;
+let galleryHasActivity = true, photoShared = true;
 const db = { query: async (sql, args) => {
-  if (sql.includes('SELECT ph.id,')) return [args[0].every(id => id === 1) ? [{ id: 1, project_id: 10, organization_id: 1, unit_id: 2 }] : []];
+  if (sql.includes('SELECT ph.id,')) return [photoShared && args[0].every(id => id === 1) ? [{ id: 1, project_id: 10, organization_id: 1, unit_id: 2 }] : []];
+  if (sql.startsWith('SELECT id, unit_id, restricted_to_user_id FROM projects')) return [[{ id: 10, unit_id: 2 }]];
   if (sql.startsWith('SELECT id, organization_id')) return [[{ id: 10, organization_id: 1, unit_id: 2 }]];
   if (sql.includes('SELECT p.id,p.project_id')) return [[{ id: 1, project_id: 10, original_filename: 'DSC001.jpg',
     description: galleryHasActivity ? '服务器摘要：学生展示自制工具。' : '镜头展示身穿黑衣的人。',
@@ -21,6 +23,7 @@ const db = { query: async (sql, args) => {
   if (sql.includes('FROM org_presets')) return [[]];
   if (sql.startsWith('SELECT user_id, organization_id, unit_id, request_hash')) return [[receipts.get(args.join(':'))].filter(Boolean)];
   if (sql.startsWith('SELECT id,options')) return [[]];
+  if (sql.startsWith('SELECT j.id,j.status,j.error')) return [completedRevision ? [completedRevision] : []];
   if (sql.startsWith('INSERT INTO ai_news_job_receipts')) {
     const [user_id, operation, key, organization_id, unit_id, request_hash, job_id] = args;
     receipts.set([user_id, operation, key].join(':'), { user_id, organization_id, unit_id, request_hash, job_id });
@@ -201,4 +204,34 @@ test('oversized combined context fails preview and generation rather than trunca
     assert.equal((await submit(news, path, { ...material, fullPrompt: 'x'.repeat(99999) })).statusCode, 413);
   }
   assert.equal(jobs.length, before);
+});
+
+
+test('revision delivery rechecks withdrawn photos in current and legacy receipts', async () => {
+  const workspace = { enabled: true, userId: 5, orgId: 1, unitId: 2, role: 'editor' };
+  const id = 'news-revision-source-recheck-001';
+  const accepted = await submit(wechat, '/revision', { ...revision, clientRequestId: id });
+  assert.equal(accepted.statusCode, 202);
+  const prompt = jobs.at(-1)[5];
+  const { newsSourceScope } = JSON.parse(jobs.at(-1)[6]);
+  assert.deepEqual(newsSourceScope, { photoIds: [1], albumIds: [10], faceSearch: true });
+  const handler = wechat.stack.find(layer => layer.route?.path === '/revision/:clientRequestId').route.stack.at(-1).handle;
+  const get = async () => {
+    const res = { statusCode: 200, set() { return this; }, status(value) { this.statusCode = value; return this; },
+      json(value) { this.body = value; return this; } };
+    await handler({ user: { id: 5, organization_id: 1 }, workspace, params: { clientRequestId: id } }, res);
+    return res.body;
+  };
+  try {
+    for (const source of [{ newsSourceScope: JSON.stringify(newsSourceScope) }, { prompt_text: prompt }]) {
+      completedRevision = { id: accepted.body.jobId, status: 'succeeded', extra: { plan: '合成旧配图内容' }, ...source };
+      photoShared = true;
+      assert.equal((await get()).status, 'succeeded');
+      photoShared = false;
+      const revoked = await get();
+      assert.equal(revoked.errorCode, 'ACTIVITY_SOURCE_UNAVAILABLE');
+      assert.equal(revoked.result, null);
+      assert.equal(revoked.status, 'failed');
+    }
+  } finally { photoShared = true; completedRevision = null; }
 });

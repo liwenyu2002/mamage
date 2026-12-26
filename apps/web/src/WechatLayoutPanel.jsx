@@ -1,5 +1,7 @@
 import React from 'react';
 import { createClientRequestId } from './utils/clientRequestId';
+import { withLayoutReceiptLock } from './utils/newsSubmission';
+import { assertCurrentSession, getToken, sessionHeaders } from './services/sessionToken';
 import DOMPurify from 'dompurify';
 import PreviewBody from './ui/PreviewBody';
 import { Button, Modal, TextArea, SegmentedControl } from './ui';
@@ -28,25 +30,21 @@ const HeadingSample = React.memo(function HeadingSample({ heading, title, accent
   return <PreviewBody aria-hidden="true" className="wechat-template-sample" value={sample} />;
 });
 
+const readReceipt = key => key ? JSON.parse(localStorage.getItem(key) || 'null') : null;
+function cachedReceipt(key) {
+  try { return readReceipt(key); } catch { return null; }
+}
+
 export default function WechatLayoutPanel({ headers, confirmed, current, existing, active = true, storageKey, onBack, onApply, onSaveContent }) {
   const jobKey = storageKey ? `${storageKey}:layout-job` : null;
   const finishedKey = jobKey ? `${jobKey}:finished` : null;
-  const readFinished = () => {
-    try { return finishedKey ? JSON.parse(localStorage.getItem(finishedKey) || 'null') : null; } catch { return null; }
-  };
-  const [choice, setChoice] = React.useState(() => {
-    try { return JSON.parse(localStorage.getItem(jobKey) || 'null') ? 'ai' : 'template'; } catch { return 'template'; }
-  });
+  const [choice, setChoice] = React.useState(() => cachedReceipt(jobKey) ? 'ai' : 'template');
   const [template, setTemplate] = React.useState('');
   const [slowLibrary, setSlowLibrary] = React.useState(false);
   const [observed, setObserved] = React.useState({ templates: [], brandImageSets: [], library: {}, loading: true, error: '' });
   const [failedAssets, setFailedAssets] = React.useState([]);
-  const [brief, setBrief] = React.useState(() => {
-    try { return JSON.parse(localStorage.getItem(jobKey) || 'null')?.brief || ''; } catch { return ''; }
-  });
-  const [pending, setPending] = React.useState(() => {
-    try { return JSON.parse(localStorage.getItem(jobKey) || 'null'); } catch { return null; }
-  });
+  const [brief, setBrief] = React.useState(() => cachedReceipt(jobKey)?.brief || '');
+  const [pending, setPending] = React.useState(() => cachedReceipt(jobKey));
   const [brandChoice, setBrandSetId] = React.useState(() => pending?.brandSetId ?? null);
   const savedAssets = existing?.sourceDocument?.brandAssets || [];
   const savedSetId = existing?.sourceDocument?.brandSetId || observed.brandImageSets.find(set =>
@@ -54,7 +52,14 @@ export default function WechatLayoutPanel({ headers, confirmed, current, existin
   const brandSetId = brandChoice ?? savedSetId;
   const [assetSelections, setAssetSelections] = React.useState(() => pending?.assetSelections || {});
   const [error, setError] = React.useState('');
-  const [finished, setFinished] = React.useState(readFinished);
+  const [finished, setFinished] = React.useState(() => cachedReceipt(finishedKey));
+  const [uncertain, setUncertain] = React.useState(false);
+  const sessionToken = React.useRef(getToken());
+  const alive = React.useRef(true);
+  React.useLayoutEffect(() => {
+    alive.current = true;
+    return () => { alive.current = false; };
+  }, []);
   const [submitting, setSubmitting] = React.useState(false);
   const busyRef = React.useRef(false);
   const [epoch, setEpoch] = React.useState(0);
@@ -84,13 +89,13 @@ export default function WechatLayoutPanel({ headers, confirmed, current, existin
     const timer = setTimeout(() => setSlowLibrary(true), 350);
     return () => clearTimeout(timer);
   }, [observed.loading]);
-  const startTrial = (plan, library, assets, kind, setId = brandSetId, layoutSample = null) => {
+  const startTrial = (plan, library, assets, kind, setId = brandSetId, layoutSample = null, receipt = null) => {
     try {
       if (base?.failure) throw base.failure;
       const layout = base ? buildStyleTrial(base, { source, plan, library })
         : materializeLayout(confirmed, plan, library);
       if (kind === 'template') layout.sourceDocument = { ...layout.sourceDocument, layoutSample };
-      setTrial({ layout: layoutArtwork(layout, assets || [], setId), kind });
+      setTrial({ layout: layoutArtwork(layout, assets || [], setId), kind, receipt });
       setAccent(plan.accent); setPreviewAccent(plan.accent); setCompare('trial'); setError('');
     } catch (failure) { setError(failure.message || '无法试排，原稿未改变'); }
   };
@@ -121,15 +126,45 @@ export default function WechatLayoutPanel({ headers, confirmed, current, existin
     }).catch(() => { if (!controller.signal.aborted) setObserved(previous => ({ ...previous, loading: false, error: '推文观察库样式暂时无法读取' })); });
     return () => controller.abort();
   }, [headers]);
-  const clearFinished = () => {
-    try { if (finishedKey) localStorage.removeItem(finishedKey); } catch (e) { /* ignore */ }
-    setFinished(null);
+  const refreshReceipts = React.useCallback(() => {
+    if (!alive.current || getToken() !== sessionToken.current) return;
+    const next = cachedReceipt(jobKey);
+    if (next) setChoice('ai');
+    setPending(last => last?.clientRequestId === next?.clientRequestId ? last : next);
+    setFinished(cachedReceipt(finishedKey));
+  }, [jobKey, finishedKey]);
+  React.useEffect(() => {
+    const changed = event => {
+      if (event.storageArea === localStorage && (event.key === jobKey || event.key === finishedKey || event.key === null)) {
+        refreshReceipts();
+      }
+    };
+    window.addEventListener('storage', changed);
+    return () => window.removeEventListener('storage', changed);
+  }, [jobKey, finishedKey, refreshReceipts]);
+
+  const changeReceipts = async change => {
+    const applied = await withLayoutReceiptLock(jobKey, () => {
+      if (!alive.current) return false;
+      assertCurrentSession(sessionToken.current);
+      return change(readReceipt(jobKey), readReceipt(finishedKey));
+    });
+    refreshReceipts();
+    return applied;
+  };
+  const clearFinished = async expected => {
+    if (!expected) return;
+    try {
+      await changeReceipts((_job, result) => {
+        if (JSON.stringify(result) === JSON.stringify(expected)) localStorage.removeItem(finishedKey);
+      });
+    } catch (failure) { setError(failure.message); }
   };
   const applyFinished = () => {
     if (!finished) return;
     if (!confirmed || finished.confirmedSignature !== confirmed.signature) {
       setError('内容稿已变化或排版与当前内容不匹配，请重新排版');
-      clearFinished();
+      void clearFinished(finished);
       return;
     }
     try {
@@ -138,67 +173,86 @@ export default function WechatLayoutPanel({ headers, confirmed, current, existin
       if (original && shape(original.doc) !== shape(source.doc)) { setError('画布已修改，请重新试排'); return; }
       const ids = new Map(original?.doc.map((block, i) => [block.uid, source.doc[i].uid]));
       startTrial({ ...finished.plan, blocks: finished.plan.blocks.map(row => ({ ...row, uid: ids.get(row.uid) || row.uid })) },
-        finished.library, finished.assets, 'ai', finished.brandSetId ?? brandSetId);
+        finished.library, finished.assets, 'ai', finished.brandSetId ?? brandSetId, null, finished);
     } catch (failure) { setError(failure.message || '应用失败，原稿已保留'); }
   };
-  const remember = value => {
-    if (jobKey) {
-      try { if (value) localStorage.setItem(jobKey, JSON.stringify(value)); else localStorage.removeItem(jobKey); }
-      catch { if (value) throw Error('本机空间不足，请先备份内容稿'); }
-    }
-    setPending(value);
+  const finishPending = (id, result) => changeReceipts(job => {
+    if (job?.clientRequestId !== id) return false;
+    if (result) localStorage.setItem(finishedKey, JSON.stringify(result));
+    localStorage.removeItem(jobKey);
+    return true;
+  });
+  const discardPending = async () => {
+    if (!pending || !window.confirm('停止跟踪这次 AI 排版？已提交的任务可能仍在处理或已计用量，重新排版会另计用量。')) return;
+    try {
+      if (await finishPending(pending.clientRequestId)) setError('已停止跟踪本次 AI 排版，原稿保持不变');
+    } catch (failure) { setError(failure.message); }
   };
   React.useEffect(() => {
+    setUncertain(false);
     if (!pending?.clientRequestId || submitting) return undefined;
-    if (pending.startedAt && Date.now() - pending.startedAt > 15 * 60 * 1000) {
-      setError('AI 排版超过 15 分钟未完成，已停止等待；可取消后重新排版，原稿未改变');
-      remember(null);
-      return undefined;
-    }
+    // Even an old local receipt can point to an accepted or completed task.
+    // Poll its original ID until the server settles it or the editor opts out.
     return pollEditorJob(`/api/wechat-compositions/layout/${pending.clientRequestId}`, {
-      headers,
+      headers: sessionHeaders(sessionToken.current, headers),
       async onResult(result, signal) {
         if (!result?.plan) return false;
-        const library = await request('/api/wechat-style/blocks', { signal, headers });
+        const library = await request('/api/wechat-style/blocks', { signal, headers: sessionHeaders(sessionToken.current, headers) });
         if (signal.aborted) return true;
         const plan = { ...result.plan, imageLayout: pending.imageLayout || 'auto' };
         const normalized = normalizeLayoutLibrary(library.blocks || []);
-        const receipt = { plan, library: normalized, assets: pending.assets, brandSetId: pending.brandSetId, source: pending.confirmed.source,
-          confirmedSignature: pending.confirmed.signature, at: Date.now() };
-        setFinished(receipt);
-        try { if (finishedKey) localStorage.setItem(finishedKey, JSON.stringify(receipt)); }
-        catch { setError('排版已完成，但本机未能保存。请在离开前试排'); }
-        remember(null);
+        const receipt = { clientRequestId: pending.clientRequestId, plan, library: normalized, assets: pending.assets,
+          brandSetId: pending.brandSetId, source: pending.confirmed.source, confirmedSignature: pending.confirmed.signature, at: Date.now() };
+        try { await finishPending(pending.clientRequestId, receipt); }
+        catch { if (!signal.aborted) setError('排版已完成，但本机未能保存。原任务回执已保留。'); }
         return true;
       },
-      onFailed(error) { setError(error || 'AI 排版未完成，原稿已保留'); remember(null); },
+      onFailed(error, job) {
+        setError(error || 'AI 排版未完成，原稿已保留');
+        if (job.errorCode === 'MODEL_OUTCOME_UNKNOWN') {
+          setUncertain(true);
+          return;
+        }
+        void finishPending(pending.clientRequestId).catch(failure => setError(failure.message));
+      },
       onForbidden: () => setError('账号或空间已变化，无法读取此排版任务'),
       onMissingReceipt: () => setError('尚未确认任务是否提交。可重试同一任务，不会重复创建。'),
       onError: () => setError('暂时无法读取排版状态，后台任务仍保留'),
     });
-    // pending is an immutable request snapshot, so a changed brief never changes an in-flight job.
+    // The pending request is immutable. Polling depends on its identity and request scope.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [pending, epoch, jobKey, submitting, headers]);
-  const submit = async snapshot => {
+  const submit = async (snapshot, retry = false) => {
     if (busyRef.current) return;
     busyRef.current = true; setSubmitting(true); setError('');
     try {
-      remember(snapshot);
-      await request('/api/wechat-compositions/layout', { headers, method: 'POST', data: {
+      const owned = await changeReceipts(job => {
+        if (retry) return job?.clientRequestId === snapshot.clientRequestId;
+        if (job) return false;
+        localStorage.setItem(jobKey, JSON.stringify(snapshot));
+        return true;
+      });
+      if (!owned) { setError('其他页面已更新排版任务，请先处理当前回执'); return; }
+      if (!alive.current) return;
+      assertCurrentSession(sessionToken.current);
+      if (readReceipt(jobKey)?.clientRequestId !== snapshot.clientRequestId) { refreshReceipts(); return; }
+      await request('/api/wechat-compositions/layout', { headers: sessionHeaders(sessionToken.current, headers), method: 'POST', data: {
         source: snapshot.confirmed.source, brief: snapshot.brief, clientRequestId: snapshot.clientRequestId,
       } });
-      setEpoch(value => value + 1);
+      if (getToken() === sessionToken.current) setEpoch(value => value + 1);
     } catch (failure) {
-      setError(failure.message || '排版请求暂未确认，原稿已保留');
-      if (failure.status && failure.status < 500) remember(null);
-    }
-    finally { busyRef.current = false; setSubmitting(false); }
+      if (getToken() === sessionToken.current) {
+        setError(failure.message || '排版请求暂未确认，原稿已保留');
+        if (!retry && [400, 413, 422].includes(failure.status)) {
+          await finishPending(snapshot.clientRequestId).catch(() => {});
+        }
+      }
+    } finally { busyRef.current = false; setSubmitting(false); }
   };
   const aiBlockLimitExceeded = source.doc.length > 120;
   const run = () => {
     if (!current || !brief.trim() || pending || aiBlockLimitExceeded) return;
-    clearFinished();
-    submit({ confirmed: { ...confirmed, source }, brief: brief.trim(), brandSetId, assetSelections, assets: selectedAssets,
+    void submit({ confirmed: { ...confirmed, source }, brief: brief.trim(), brandSetId, assetSelections, assets: selectedAssets,
       startedAt: Date.now(), clientRequestId: createClientRequestId() });
   };
   // Keep editing possible before the first monitored article is ingested,
@@ -285,12 +339,12 @@ export default function WechatLayoutPanel({ headers, confirmed, current, existin
     </div>}
     {finished && !pending ? <div className="news-generation-status" role="status"><IconSparkleAI /> AI 排版已完成，等待应用到当前内容稿
       <Button size="small" onClick={applyFinished}>试排 AI 结果</Button>
-      <Button size="small" theme="borderless" onClick={clearFinished}>忽略</Button></div> : null}
+      <Button size="small" theme="borderless" onClick={() => void clearFinished(finished)}>忽略</Button></div> : null}
     {pending ? <div className="news-generation-status" role="status"><IconSparkleAI /> 正在从样式库匹配排版，内容稿保持不变
-      <Button size="small" theme="borderless" onClick={() => { remember(null); setError('已取消本次 AI 排版，原稿保持不变'); }}>取消这次 AI 排版</Button></div> : null}
+      <Button size="small" theme="borderless" disabled={submitting} onClick={discardPending}>取消这次 AI 排版</Button></div> : null}
     {error ? <p className="news-input-error" role="alert">{error}</p> : null}
     <div className="wechat-layout-actions"><Button size="small" theme="borderless" icon={<IconChevronLeft />} onClick={onBack}>返回内容稿</Button>
-      {pending && error ? <Button disabled={submitting} onClick={() => submit(pending)}>重试同一任务</Button> : null}
+      {pending && error && !uncertain ? <Button disabled={submitting} onClick={() => submit(pending, true)}>重试同一任务</Button> : null}
       {choice === 'template' ? <Button type="primary" disabled={!current || Boolean(pending) || !templateConfig} onClick={() =>
         startTrial(templateLayout(source, templateConfig), observed.library, selectedAssets, 'template', brandSetId, layoutSample)}>整篇试排</Button>
         : <Button type="primary" icon={<IconSparkleAI />} disabled={!current || !brief.trim() || Boolean(pending) || submitting || aiBlockLimitExceeded} onClick={run}>AI 自动排版</Button>}
@@ -298,7 +352,7 @@ export default function WechatLayoutPanel({ headers, confirmed, current, existin
     {active && trial && <Modal title="整篇试排" visible width={540} onCancel={() => setTrial(null)} footer={<>
       <Button onClick={() => setTrial(null)}>取消试排</Button>
       <Button type="primary" disabled={!current} onClick={() => {
-        if (onApply(confirmed, candidate)) { if (trial.kind === 'ai') clearFinished(); setTrial(null); }
+        if (onApply(confirmed, candidate)) { if (trial.kind === 'ai') void clearFinished(trial.receipt); setTrial(null); }
       }}>使用此排版</Button></>}>
       <div className="wechat-trial-tools">
         {existing && <SegmentedControl label="试排对比" value={compare} onChange={setCompare}

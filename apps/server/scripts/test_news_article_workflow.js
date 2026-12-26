@@ -713,6 +713,50 @@ test('HTTP matrix work reaches the model per channel and polling exposes only ge
       /只有导入报道的正文/, 'recovery filters the response without deleting stored drafts');
   });
 
+  await t.test('queued revisions cannot reach the model after their photo is withdrawn', async () => {
+    const { createEditorAiSubmission } = require('../lib/editor_ai_submission');
+    const { checkAndReserveQuota } = require('../lib/ai_quota');
+    const { assertJobActivitySources, snapshotNewsSources } = require('../lib/news_activity_evidence');
+    const { pool } = require('../db');
+    const submitRevision = createEditorAiSubmission({ pool, checkAndReserveQuota, enqueueJob: async () => {} });
+    const revision = require('../lib/news_revision');
+    const original = revision.generateRevision;
+    let adapterCalls = 0;
+    revision.generateRevision = async () => { adapterCalls++; throw new Error('fixture must never run'); };
+    try {
+      db.exec(`INSERT INTO organization_units VALUES (6,20,NULL);
+        INSERT INTO organization_unit_memberships VALUES (6,7,'contributor',NULL);
+        INSERT INTO projects VALUES (35,20,6,NULL);
+        INSERT INTO photos(id,project_id,organization_id,unit_id,description,type,original_filename,photographer_id)
+        VALUES (91,35,20,6,'授权期间可见的图片说明。','image','fixture.jpg',7)`);
+      const source = { title: '活动', blocks: [{ uid: 'b-1', type: 'image', text: '图注', photoId: 91 }] };
+      const photoContext = { version: 1, photos: [{ id: 91, description: '授权期间可见的图片说明。' }], albums: [{ id: 35 }] };
+      const input = revision.buildRevisionRequest({ source, instruction: '核对图注' }, { photoContext });
+      const pending = [];
+      for (const legacy of [true, false]) {
+        pending.push(await submitRevision({ userId: 7, organizationId: 20, unitId: 6,
+          clientRequestId: legacy ? 'fixture-old-revision-source' : 'fixture-new-revision-source', prompt: input.prompt,
+          options: { purpose: 'wechat-revision', organizationScope: '20', inputFingerprint: input.fingerprint, revision: input,
+            ...(legacy ? {} : { newsSourceScope: snapshotNewsSources(photoContext) }) } }));
+      }
+      for (const { jobId } of pending) {
+        const job = db.prepare('SELECT * FROM ai_jobs WHERE id=?').get(jobId);
+        await assertJobActivitySources(pool, job, JSON.parse(job.options));
+      }
+      // The photo still exists. The user has lost access to its album and its photo.
+      db.prepare('UPDATE projects SET restricted_to_user_id=? WHERE id=?').run(8, 35);
+      for (const { jobId } of pending) {
+        await assert.rejects(fixture.worker.runJobNow(jobId), { code: 'ACTIVITY_SOURCE_UNAVAILABLE' });
+        const saved = db.prepare('SELECT dispatch_started_at FROM ai_jobs WHERE id=?').get(jobId);
+        assert.equal(saved.dispatch_started_at, null);
+      }
+      assert.equal(adapterCalls, 0);
+    } finally {
+      revision.generateRevision = original;
+      db.exec('DELETE FROM organization_unit_memberships WHERE unit_id=6; DELETE FROM organization_units WHERE id=6');
+    }
+  });
+
   await t.test('a worker taking over an uncertain paid call cannot re-dispatch or charge a retry', async () => {
     const made = await submit({ channels: ['press_release'], form: { sourceMaterial: '学生展示方案。' } });
     assert.equal(made.status, 202);

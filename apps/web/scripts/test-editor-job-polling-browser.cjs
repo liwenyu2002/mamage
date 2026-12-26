@@ -61,8 +61,8 @@ test('editor jobs retain their polling and receipt recovery behavior', { timeout
   const browser = await chromium.launch();
   t.after(() => browser.close());
 
-  async function open(t, editor, handle, fixture = saved) {
-    const page = await browser.newPage();
+  async function open(t, editor, handle, fixture = saved, context = browser) {
+    const page = await context.newPage();
     t.after(() => page.close());
     page.setDefaultTimeout(5000);
     await page.addInitScript(drafts => {
@@ -155,15 +155,76 @@ test('editor jobs retain their polling and receipt recovery behavior', { timeout
     assert.equal(calls.length, 6);
   });
 
-  await t.test('an expired layout receipt is cleared on entry without a status request', async t => {
+  await t.test('a layout receipt older than 15 minutes still recovers its original task', async t => {
     const calls = [];
     const page = await open(t, 'layout', (route, url) => {
-      calls.push(url);
-      return route.fulfill({ json: { status: 'running' } });
+      calls.push([route.request().method(), url]);
+      if (url === '/api/wechat-style/blocks') return route.fulfill({ json: { blocks: [] } });
+      return route.fulfill({ json: { status: 'succeeded', result: { plan: { blocks: [] } } } });
     }, { ...saved, 'group-1:layout-job': { ...saved['group-1:layout-job'], startedAt: Date.now() - 16 * 60 * 1000 } });
-    await page.getByText(/AI 排版超过 15 分钟未完成/).waitFor();
-    assert.deepEqual(calls, []);
+    await page.getByRole('button', { name: '试排 AI 结果' }).waitFor();
+    assert.deepEqual(calls, [
+      ['GET', `/api/wechat-compositions/layout/${requestId}`], ['GET', '/api/wechat-style/blocks'],
+    ]);
+    assert.equal(await page.evaluate(() => JSON.parse(localStorage.getItem('group-1:layout-job:finished')).clientRequestId), requestId);
+  });
+
+  await t.test('two tabs cannot fork a paid layout or discard another attempt on completion', async t => {
+    const context = await browser.newContext();
+    t.after(() => context.close());
+    const finish = Promise.withResolvers();
+    t.after(() => finish.resolve());
+    const posts = [];
+    const routeJob = async (route, url) => {
+      if (route.request().method() === 'POST') {
+        posts.push(route.request().postDataJSON());
+        return route.fulfill({ status: 202, json: { jobId: 42 } });
+      }
+      if (url === '/api/wechat-style/blocks') return route.fulfill({ json: { blocks: [] } });
+      await finish.promise;
+      return route.fulfill({ json: { status: 'succeeded', result: { plan: { blocks: [] } } } });
+    };
+    const [a, b] = await Promise.all([open(t, 'layout', routeJob, {}, context), open(t, 'layout', routeJob, {}, context)]);
+    for (const [page, brief] of [[a, '黑白纪实'], [b, '彩色校园']]) {
+      await page.getByRole('button', { name: 'AI 排版', exact: true }).click();
+      await page.getByRole('textbox', { name: '排版风格描述' }).fill(brief);
+    }
+    await Promise.all([a, b].map(page => page.getByRole('button', { name: 'AI 自动排版', exact: true }).evaluate(button => {
+      button.click();
+      button.click();
+    })));
+    for (const page of [a, b]) await page.getByRole('button', { name: '取消这次 AI 排版' }).waitFor();
+    assert.equal(posts.length, 1);
+    const winner = posts[0].clientRequestId;
+    assert.equal(await b.evaluate(() => JSON.parse(localStorage.getItem('group-1:layout-job')).clientRequestId), winner);
+    finish.resolve();
+    for (const page of [a, b]) await page.getByRole('button', { name: '试排 AI 结果' }).waitFor();
+    assert.equal(await b.evaluate(() => JSON.parse(localStorage.getItem('group-1:layout-job:finished')).clientRequestId), winner);
+    assert.equal(posts.length, 1);
+  });
+
+  await t.test('an uncertain paid layout stays recoverable until explicitly discarded', async t => {
+    const calls = [];
+    const page = await open(t, 'layout', (route, url) => {
+      calls.push([route.request().method(), url]);
+      return route.fulfill({ json: { status: 'failed', error: '请核对用量', errorCode: 'MODEL_OUTCOME_UNKNOWN' } });
+    });
+    await page.getByRole('alert').filter({ hasText: '请核对用量' }).waitFor();
+    assert.equal(await page.getByRole('button', { name: 'AI 自动排版' }).isDisabled(), true);
+    assert.equal(await page.getByRole('button', { name: '重试同一任务' }).count(), 0);
+    const cancel = page.getByRole('button', { name: '取消这次 AI 排版' });
+    page.once('dialog', dialog => dialog.dismiss());
+    await cancel.click();
+    assert.equal(await page.evaluate(() => JSON.parse(localStorage.getItem('group-1:layout-job')).clientRequestId), requestId);
+    page.once('dialog', async dialog => {
+      const message = dialog.message();
+      await dialog.accept();
+      assert.match(message, /重新排版会另计用量/);
+    });
+    await cancel.click();
+    await cancel.waitFor({ state: 'detached' });
     assert.equal(await page.evaluate(() => localStorage.getItem('group-1:layout-job')), null);
+    assert.deepEqual(calls, [['GET', `/api/wechat-compositions/layout/${requestId}`]]);
   });
 
   await t.test('chat reconnects after a gateway error and discards a late response on group switch', async t => {

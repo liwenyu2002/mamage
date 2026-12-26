@@ -286,8 +286,11 @@ async function findJobByClientRequestId(db, { userId, clientRequestId }) {
 
 /** 排版任务回查（带 unit 与 options 过滤） */
 async function findLayoutJob(db, { userId, clientRequestId, unitId, purpose, orgScope, organizationId }) {
+  const revisionSources = purpose === 'wechat-revision' ? `,
+      CASE WHEN j.status='succeeded' THEN JSON_EXTRACT(j.options,'$.newsSourceScope') END AS newsSourceScope,
+      CASE WHEN j.status='succeeded' AND JSON_EXTRACT(j.options,'$.newsSourceScope') IS NULL THEN j.prompt_text END AS prompt_text` : '';
   const [rows] = await db.query(
-    `SELECT j.id,j.status,j.error,r.extra FROM ai_jobs j LEFT JOIN ai_results r ON r.job_id=j.id
+    `SELECT j.id,j.status,j.error,j.failure_code,r.extra${revisionSources} FROM ai_jobs j LEFT JOIN ai_results r ON r.job_id=j.id
       WHERE j.user_id=? AND j.client_request_id=? AND j.unit_id <=> ?
         AND JSON_UNQUOTE(JSON_EXTRACT(j.options,'$.purpose'))=?
         AND JSON_UNQUOTE(JSON_EXTRACT(j.options,'$.organizationScope'))=?

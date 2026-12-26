@@ -100,6 +100,11 @@ function updateReceipt(key, update, signal) {
   });
 }
 
+// Serialize the existing local layout receipt keys across tabs, including on HTTP.
+export function withLayoutReceiptLock(key, change) {
+  return updateReceipt(key && `layout-lock:${key}`, () => ({ value: change() }));
+}
+
 // A confirmation is tied to the request the user saw. A concurrent replacement
 // must never be overwritten by a stale confirmation.
 export async function prepareNewsSubmission(key, payload, { expectedRetryCount, knownReceipt, previousRequestId, replaceRequestId, confirmNew, signal, allowRejectedCorrection = false } = {}) {

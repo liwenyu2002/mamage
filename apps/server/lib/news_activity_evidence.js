@@ -74,7 +74,18 @@ function legacyPhotoContext(prompt) {
 }
 
 function readJobNewsSources(job, options, oldPhotoIds = []) {
-  return options?.newsSourceScope || snapshotNewsSources(legacyPhotoContext(job.prompt_text),
+  if (options?.newsSourceScope) return options.newsSourceScope;
+  if (options?.purpose === 'wechat-revision') {
+    // Legacy revisions embedded server-hydrated evidence in a JSON prompt.
+    const prompt = readJsonColumn(job.prompt_text ?? options.revision?.prompt, null);
+    const context = prompt?.photoContext;
+    if (!Array.isArray(prompt?.source?.blocks) || (context != null &&
+      (context.version !== 1 || !Array.isArray(context.albums) || !Array.isArray(context.photos)))) {
+      throw sourceUnavailable('gallery');
+    }
+    return snapshotNewsSources(context);
+  }
+  return snapshotNewsSources(legacyPhotoContext(job.prompt_text),
     [...(options?.selectedPhotos || []), ...oldPhotoIds.map(id => ({ id }))], job.project_id);
 }
 
