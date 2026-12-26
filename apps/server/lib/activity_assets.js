@@ -150,9 +150,10 @@ async function articles(db, ctx, projectId, withPhotos = false, assetId = null, 
       ...(pendingWeb && { pendingWeb }),
       ...(editable(ctx.workspace, project) && (!events.length || editableEvents.length) && { canReview: true }),
       ...(editableEvents.length && { editableEvents }),
-      articles: rows.map(({ id, title, channel, url, publishedAt, eventId, webId, publisher }) => withSource(ctx,
+      articles: rows.map(({ id, title, channel, url, publishedAt, eventId, webId, publisher, revisionId, editionVersion }) => withSource(ctx,
         { id, title, channel, url, publishedAt, ...((publisher || webId) && { sourceLabel: publisher || '全网报道' }),
           eventId: Number(eventId),
+          ...(revisionId || editionVersion ? { edition: hash([revisionId, editionVersion]) } : {}),
           sectionName: bindings.get(Number(eventId)).sectionName })),
     };
   }
@@ -255,7 +256,11 @@ async function detach(db, ctx, projectId, eventId) {
   return { id: eventId };
 }
 
-async function search(db, ctx, value, { reports = false, attachMode = false, preview = false } = {}) {
+async function search(db, ctx, value, { reports = false, attachMode = false, preview = false, projectId = null } = {}) {
+  if (projectId != null) {
+    if (!reports || !preview) throw invalid('INVALID_SEARCH_SCOPE', '相册筛选仅用于报道预览');
+    await album(db, ctx, projectId);
+  }
   let query = field(value, '搜索词', reports ? 8192 : 200, !reports);
   if (reports && /^https?:\/\//i.test(query)) query = normalizeUrl(query);
   let legacyBodies;
@@ -267,14 +272,14 @@ async function search(db, ctx, value, { reports = false, attachMode = false, pre
       url, title, publishedAt, text: blocks.map(block => block.text || block.alt).filter(Boolean).join('\n'),
     })) : undefined;
     const catalogUrls = preview ? [] : catalog.map(report => report.url);
-    const candidates = await dao.legacyReportCandidates(db, ctx, query, catalogUrls, previewCatalog);
+    const candidates = await dao.legacyReportCandidates(db, ctx, query, catalogUrls, previewCatalog, projectId);
     legacyBodies = candidates.flatMap(article => {
       const text = legacySearchText(article, ctx.reports?.get(article.url));
       return text ? [{ id: article.id, text }] : [];
     });
   }
   if (reports && preview) {
-    return { events: await dao.previewReports(db, ctx, query, legacyBodies) };
+    return { events: await dao.previewReports(db, ctx, query, legacyBodies, projectId) };
   }
   const events = await list(db, ctx, { query, reports, recovery: attachMode, legacyBodies });
   return { events: attachMode ? events.filter(e => e.canEdit) : events };

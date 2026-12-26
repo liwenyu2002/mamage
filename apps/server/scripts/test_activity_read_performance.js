@@ -214,3 +214,27 @@ test('material version confirmation keeps permissions and skips the full selecte
   await db.query('INSERT INTO activity_albums(event_id,project_id) VALUES (10,4)');
   assert.equal((await fetch(endpoint + 'sources=1&versioned=1&ifVersion=' + summaries.version)).status, 404);
 }));
+
+test('album report preview scopes before ranking and preserves all-binding visibility', activityDbTest, () => sandbox(async (db, base) => {
+  const ids = Array.from({ length: 28 }, (_, i) => i + 1);
+  await db.query('INSERT INTO activity_events(id,scope_key,name,created_by) VALUES ?',
+    [ids.map(id => [id, '10:20', '学生社团节 ' + id, 7])]);
+  await db.query('INSERT INTO activity_albums(event_id,project_id) VALUES ?',
+    [ids.map(id => [id, 1]).concat([[1, 2], [2, 2], [2, 4], [3, 2]])]);
+  await db.query('UPDATE activity_albums SET detached=1 WHERE event_id=3 AND project_id=2');
+  await db.query(`INSERT INTO activity_assets(id,event_id,state,channel,title,source_url,url_hash,published_at)
+    VALUES ?`, [ids.map(id => [id, id, 'linked', '其他', '社团报道', 'https://fixture.invalid/' + id, hash(String(id)), '2026-01-01'])]);
+  const search = base + '/api/activity-assets/search?q=' + encodeURIComponent('社团报道');
+  assert.equal((await (await fetch(search + '&preview=1')).json()).events.length, 24);
+  const local = search + '&preview=1&projectId=2';
+  const response = await fetch(local);
+  assert.equal(response.status, 200);
+  const result = await response.json();
+  assert.deepEqual(result.events.map(event => event.id), [1]);
+  assert.deepEqual(result.events[0].albums.map(album => Number(album.projectId)), [2]);
+  assert.deepEqual(result.events[0].reports.map(report => report.id), [1]);
+  assert.equal((await fetch(local, { headers: { 'x-test-denied': '1' } })).status, 403);
+  assert.equal((await fetch(local, { headers: { 'x-test-unit': '30' } })).status, 404);
+  assert.equal((await fetch(search + '&preview=1&projectId=no')).status, 400);
+  assert.equal((await fetch(search + '&projectId=2')).status, 400);
+}));

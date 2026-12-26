@@ -176,7 +176,8 @@ function createRouter(dependencies = {}) {
     return activities.search(conn, ctx, q.q, { attachMode: q.attach === '1' });
   }));
   router.get('/search', run((conn, ctx, p, body, q) =>
-    activities.search(conn, ctx, q.q, { reports: true, preview: q.preview === '1' })));
+    activities.search(conn, ctx, q.q, { reports: true, preview: q.preview === '1',
+      projectId: q.projectId === undefined ? null : id(q.projectId) })));
   router.get('/events/:eventId', run((conn, ctx, p) => activities.detail(conn, ctx, id(p.eventId))));
   router.get('/events/:eventId/candidates', run((conn, ctx, p) => activities.candidates(conn, ctx, id(p.eventId))));
   router.get('/events/:eventId/material', run((conn, ctx, p, body, q) => writing.material(conn, ctx, id(p.eventId), q)));

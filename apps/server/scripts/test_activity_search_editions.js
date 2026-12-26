@@ -73,6 +73,36 @@ test('album names combine with report keywords only through live, authorized bin
   assert.deepEqual((await revoked.json()).events, []);
 }));
 
+test('writer and preview search find the same reports by the activity name alone', activityDbTest, () => sandbox(async (db, base) => {
+  await db.query(`INSERT INTO activity_events(id,scope_key,name,created_by) VALUES
+      (10,'10:20','银杏公益周',7),(20,'10:30','银杏公益周',7);
+    INSERT INTO activity_albums(event_id,project_id) VALUES (10,1),(10,2),(20,3);
+    INSERT INTO activity_assets(id,event_id,state,channel,title,source_url,url_hash) VALUES
+      (41,10,'linked','其他','五月简讯','https://fixture.invalid/notes','a'),
+      (42,10,'pending','其他','待核准简讯','https://fixture.invalid/draft','b'),
+      (43,20,'linked','其他','另一组简讯','https://fixture.invalid/outside','c');
+    INSERT INTO activity_article_archives(asset_id,blocks,plain_text) VALUES
+      (41,'[]','林岚介绍现场工作。')`);
+  const root = base + '/api/activity-assets';
+  async function search(preview) {
+    const response = await fetch(root + '/search?' + new URLSearchParams({ q: '银杏公益周',
+      ...(preview ? { preview: '1' } : {}) }));
+    assert.equal(response.status, 200);
+    return (await response.json()).events;
+  }
+  for (const preview of [false, true]) {
+    const events = await search(preview);
+    assert.deepEqual(events.map(event => [event.id, event.albums.map(album => album.projectId),
+      event.reports.map(report => report.url)]), [[10, [1, 2], ['https://fixture.invalid/notes']]]);
+    if (preview) assert.equal(events[0].reports[0].id, 41);
+  }
+  const material = await fetch(root + '/events/10/material?assetId=41');
+  assert.equal(material.status, 200);
+  assert.match((await material.json()).text, /林岚介绍现场工作/);
+  await db.query('UPDATE projects SET restricted_to_user_id=8 WHERE id=2');
+  for (const preview of [false, true]) assert.deepEqual(await search(preview), []);
+}));
+
 test('exact approved titles rank above recent mentions before the preview cap', activityDbTest, () => sandbox(async (db, base) => {
   const query = '海潮专题报道';
   const ids = Array.from({ length: 26 }, (_, index) => index + 1);
