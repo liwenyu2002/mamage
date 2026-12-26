@@ -61,7 +61,7 @@ import { Children, createContext, useEffect, useMemo, useRef, type CSSProperties
 
 import { drawAround, drawDom } from './dom-snapshot'
 import { GLOW, GLOW_SMALL, GOOEY, HANDED_ON, MENU, MORPH, MORPH_GLOW, MORPH_GLOW_SMALL, QUICK, SPRINGS, TEMPO_CSS, clamp, getGlassEngine, lerp, mixRgb, rgbCss, smooth, stepSpring, surfaceColorOf, tempoOf, type GlassEngine, type GlassTempo, type GlassLens, type GlassView, type Rgb, type Spring } from './engine'
-import { GlassStyles, whenSettled, type GlassOptics } from './glass-layer'
+import { CONTROL_OPTICS, GlassStyles, whenSettled, type GlassOptics } from './glass-layer'
 
 const DESIGN_HEIGHT = 120
 // Both canvases draw the same shape, so they use the same bitmap scale at their shared edge.
@@ -76,6 +76,8 @@ const TINT = 0.6
  * as vivid, and a bend that stays close to the edge.
  */
 const CARD = { tint: 0.6, darkTint: 0.6, dark: [0, 0, 0] as Rgb, blur: 10.25, frostMix: 0.89, frostEdge: 1.15, saturation: 1.5, bendCurve: 12, bendDepth: 0.7 }
+// Only the surface is frosted, so both canvases can keep its frost at the rim.
+const TRIGGER_TUNE = { ...CONTROL_OPTICS, frostEdge: CARD.frostEdge }
 /** Under a control painted in its own colour, the surface's tint covers this much. */
 const FILLED = 0.92
 /** The surface has no light of its own: this 0.3 px line draws its edge (black at 8% on light glass, white at 79% on dark), a soft CSS shadow lifts it. */
@@ -872,14 +874,19 @@ function createMorph(matchWidth: boolean, opening: GlassPopupOpening, from: Glas
       radius: 999,
       bodyX: 0,
       blob: s.blob,
-      bevel: DESIGN_HEIGHT * 0.42,
+      bevel: DESIGN_HEIGHT * 0.42 * lerp(CONTROL_OPTICS.bevel, 1, card),
       // The engine scales the shadow with `strength`, so both leave together as the card arrives.
-      shadow: 0.12 * lerp(0.55, 1, s.t),
+      shadow: 0.12 * CONTROL_OPTICS.shadow * lerp(0.55, 1, s.t),
       shadowSoftness: 34 * lerp(0.6, 1, s.t),
-      shadowOffset: 22 * lerp(0.5, 1, s.t),
+      shadowOffset: 22 * CONTROL_OPTICS.shadowOffset * lerp(0.5, 1, s.t),
       strength: 1 - card,
-      // (Only the surface is frosted, so its rim's frost can be set for the whole lens.)
-      tune: { bendCurve: lerp(1.6, CARD.bendCurve, card), bendDepth: lerp(1, CARD.bendDepth, card), saturation: lerp(1, CARD.saturation, card), frostEdge: CARD.frostEdge, fresnel: 1 - card },
+      tune: card ? {
+        ...TRIGGER_TUNE,
+        bendCurve: lerp(1.6, CARD.bendCurve, card),
+        bendDepth: lerp(1, CARD.bendDepth, card),
+        saturation: lerp(1, CARD.saturation, card),
+        fresnel: 1 - card,
+      } : TRIGGER_TUNE,
       color: card > 0 ? mixRgb(tint, cardTint, card) : tint,
       border: card > 0 ? (lightTone ? [0, 0, 0] : [1, 1, 1]) : undefined,
       borderAlpha: card > 0 ? card * (lightTone ? LINE.alpha : LINE.darkAlpha) : undefined,

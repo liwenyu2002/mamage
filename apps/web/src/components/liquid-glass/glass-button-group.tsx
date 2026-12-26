@@ -50,7 +50,7 @@ import {
 } from 'react'
 
 import type { GlassTempo } from './engine'
-import { GLASS_REVEAL, GlassLayer, GlassReveal, GlassSwap, followGlass, type GlassMaterial } from './glass-layer'
+import { CONTROL_OPTICS, GLASS_REVEAL, GlassLayer, GlassReveal, GlassSwap, followGlass, type GlassMaterial } from './glass-layer'
 import { GlassPopupAnchor, GlassPopupContext } from './glass-popup'
 
 export type GlassButtonGroupSize = 'sm' | 'md' | 'lg'
@@ -140,9 +140,8 @@ const gaps: Record<GlassButtonGroupSize, number> = { sm: 6, md: 8, lg: 8 }
 /** How long a word a finger brought stays after the finger has lifted (ms). */
 const TOUCH_HOLD = 1200
 
-// The glass sizes its shadow by its height. A stack is several items tall: bring the shadow
-// back to about one item's.
-const STACKED = { shadowOffset: 0.35, shadowSoftness: 0.35 }
+// A stack is several items tall. Keep the bevel and shadow close to one button's.
+const STACKED = { ...CONTROL_OPTICS, bevel: 0.45, shadowOffset: CONTROL_OPTICS.shadowOffset * 0.35, shadowSoftness: 0.35 }
 
 // Tinted glass with no `bg-*` class of your own is white, in light and dark.
 const DEFAULT_TINT = 'bg-[var(--glass-group-fill,#fff)] text-[color:var(--glass-group-ink,#171717)]'

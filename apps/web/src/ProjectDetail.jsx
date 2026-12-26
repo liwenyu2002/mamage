@@ -38,6 +38,7 @@ import AlbumActionBar from './AlbumActionBar';
 import AlbumFunctionsPopover from './AlbumFunctionsPopover';
 import ActivityAssetsPanel from './ActivityAssetsPanel';
 import AlbumArticles from './AlbumArticles';
+import AlbumTimelineRail from './AlbumTimelineRail';
 import AlbumSelectionBar from './AlbumSelectionBar';
 import AlbumRecommendationReview from './AlbumRecommendationReview';
 import { albumRecommendationScope, isAlbumReviewImage } from './utils/albumRecommendationReview';
@@ -446,6 +447,7 @@ function ProjectDetailInner({
   onInitialOpenPhotoHandled,
   initialOpenUpload = false,
   onInitialUploadHandled,
+  compactHeader = false,
   readOnly = false,
   currentUser = null,
   galleryMode: controlledGalleryMode,
@@ -536,14 +538,6 @@ function ProjectDetailInner({
   const fileDragDepthRef = React.useRef(0);
   const directFileDropRef = React.useRef(null);
   const dropGestureGuardRef = React.useRef(false);
-  // 环节导航溢出与"展开全部"
-  const railRef = React.useRef(null);
-  const [railExpanded, setRailExpanded] = React.useState(false);
-  const [railOverflow, setRailOverflow] = React.useState(false);
-  // 桌面端：环节名被截断时可向右加宽导航
-  const [railWide, setRailWide] = React.useState(false);
-  const [railNameTruncated, setRailNameTruncated] = React.useState(false);
-
   // selection / delete
   const [deleteMode, setDeleteMode] = React.useState(false);
   const [recommendationReview, setRecommendationReview] = React.useState(false);
@@ -751,6 +745,7 @@ function ProjectDetailInner({
   // 合影救场（查看器入口）状态机：null | { phase: 'loading'|'pick'|'running'|'done'|'noop'|'failed'|'nogroup', ... }
   const [viewerRescue, setViewerRescue] = React.useState(null);
   const isMobile = useMaxWidth(768);
+  const compactArticles = compactHeader || isMobile;
   const viewerPointerRef = React.useRef({ active: false, pointerId: null, startX: 0, startY: 0 });
   const setSearchKeyword = value => navigatePhotoSearch(value, { replace: routeParams.has('q') });
   const [searchOpen, setSearchOpen] = React.useState(false);
@@ -2226,33 +2221,6 @@ function ProjectDetailInner({
     });
     return () => cancelAnimationFrame(frame);
   }, [activitySection, projectId, loading, error, timelineGalleryGroups, setActivitySection]);
-
-  React.useEffect(() => {
-    let raf = 0;
-    let attempts = 0;
-    const measure = () => {
-      const el = railRef.current;
-      if (!el) {
-        // nav 可能晚于分组数据挂载，rAF 重试直到出现
-        if (attempts < 30) {attempts += 1;raf = requestAnimationFrame(measure);}
-        return;
-      }
-      setRailOverflow(el.scrollWidth > el.clientWidth + 4 || el.scrollHeight > el.clientHeight + 4);
-      const spans = el.querySelectorAll('.detail-timeline-rail-text span');
-      let truncated = false;
-      spans.forEach((sp) => {if (sp.scrollWidth > sp.clientWidth + 1) truncated = true;});
-      setRailNameTruncated(truncated);
-    };
-    measure();
-    window.addEventListener('resize', measure);
-    const ro = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(() => measure()) : null;
-    if (ro && railRef.current) ro.observe(railRef.current);
-    return () => {
-      if (raf) cancelAnimationFrame(raf);
-      window.removeEventListener('resize', measure);
-      if (ro) ro.disconnect();
-    };
-  }, [timelineGalleryGroups, railExpanded, railWide, useTimelineGallery]);
 
   React.useEffect(() => {
     if (!projectId || !useTimelineGallery) return;
@@ -3734,7 +3702,7 @@ function ProjectDetailInner({
       <span className={`mamage-photo-checkmark${selectedMap[overallIndex] ? ' is-on' : ''}`} />
     </span>;
     const photographerLabel = photographerCredit(meta) || '未知摄影师';
-    const timelineLabel = getPhotoTimelineSectionLabel(meta, uploadTimelineSections);
+    const timelineLabel = !useTimelineGallery && getPhotoTimelineSectionLabel(meta, uploadTimelineSections);
     const adjustments = getAdjustmentForPhoto(meta);
     const adjustmentStyle = getPhotoAdjustmentStyle(adjustments);
     const useExactThumbnailTone = !isDefaultPhotoAdjustments(adjustments);
@@ -3830,7 +3798,7 @@ function ProjectDetailInner({
       </div>
     </div>);
 
-  }, [galleryCaptionId, title, handlePhotoDragStart, handlePhotoDragEnd, handleGalleryImageLoad, selectingGallery, photoMetas, images, photoInfo, showGalleryAiLabels, selectedMap, toggleSelect, photographerCredit, openViewerAt, loadedRatios, ratioFor, galleryMode, searchKeywordTrimmed, highlightedPhotoId, getPhotoSemanticState, getAdjustmentForPhoto, uploadTimelineSections, recommendationReview, canSelectRecommendations, reviewSelectedMap, toggleReviewSelection]);
+  }, [galleryCaptionId, title, handlePhotoDragStart, handlePhotoDragEnd, handleGalleryImageLoad, selectingGallery, photoMetas, images, photoInfo, showGalleryAiLabels, selectedMap, toggleSelect, photographerCredit, openViewerAt, loadedRatios, ratioFor, galleryMode, searchKeywordTrimmed, highlightedPhotoId, getPhotoSemanticState, getAdjustmentForPhoto, uploadTimelineSections, useTimelineGallery, recommendationReview, canSelectRecommendations, reviewSelectedMap, toggleReviewSelection]);
 
   const canManageAlbumActions = canUpdateProject && canAll('projects.update');
   const albumUnitId = resolvedProject?.unitId ?? resolvedProject?.unit_id ?? initialProject?.unitId ?? initialProject?.unit_id;
@@ -4011,16 +3979,6 @@ function ProjectDetailInner({
         </div>
       </div>, document.body)}
 
-      {activityProjectId && activityAssetsFrom !== 'functions' && !detailSearchVisible && !recommendationReview &&
-        !selectingGallery && !uploadMode && !onlyOwnUploads && mediaFilter !== 'video' &&
-        <AlbumArticles key={`${activityProjectId}:${shareUnitId}:${currentUser.id}`}
-          reviewing={Boolean(activityAssetsFrom)} toggleRef={articlesToggleRef}
-          onReview={() => setActivityAssetsFrom('articles')}
-          projectId={activityProjectId} photos={photoMetas} onPreview={(index, indexes) => {
-            openViewerAt(index);
-            setViewerSeq({ label: '文章配图', indexes });
-          }} />}
-
       {originLabel ?
       <div className="detail-copy-origin" aria-label="相册来源">
           <span>来自 {originLabel}</span>
@@ -4043,6 +4001,17 @@ function ProjectDetailInner({
       {recommendationReview && <AlbumRecommendationReview scope={reviewScopeLabel} count={recommendationIndexes.length}
         pending={recommendationScope.pending} loading={reviewLoading} videoOnly={mediaFilter === 'video'}
         canSelect={canSelectRecommendations} onExit={exitRecommendationReview} />}
+
+      <div className="detail-gallery-layout">
+      {activityProjectId && !detailSearchVisible && !recommendationReview &&
+        !selectingGallery && !uploadMode && !onlyOwnUploads && mediaFilter !== 'video' &&
+        <AlbumArticles key={`${activityProjectId}:${shareUnitId}:${currentUser.id}:${compactArticles}`}
+          compact={compactArticles} previewing={viewerVisible} reviewing={Boolean(activityAssetsFrom)} toggleRef={articlesToggleRef}
+          onReview={() => setActivityAssetsFrom('articles')}
+          projectId={activityProjectId} photos={photoMetas} onPreview={(index, indexes) => {
+            openViewerAt(index);
+            setViewerSeq({ label: '文章配图', indexes });
+          }} />}
 
       <div
         className={`detail-gallery ${searchKeywordTrimmed ? 'detail-gallery--search' : ''} ${galleryMode === 'masonry' && !searchKeywordTrimmed ? 'detail-gallery--masonry' : 'detail-gallery--grid'} ${useTimelineGallery ? 'detail-gallery--timeline' : ''}${recommendationReview ? ' detail-gallery--recommendations' : ''}`}
@@ -4076,60 +4045,10 @@ function ProjectDetailInner({
 
         {!loading && !error && (
         useTimelineGallery ?
-        <div className={`detail-timeline-layout${railWide ? ' is-rail-wide' : ''}`}>
-              <nav ref={railRef} className={`detail-timeline-rail${photoDragActive || fileDragActive ? ' is-drop-mode' : ''}${railExpanded ? ' is-expanded-full' : ''}`} data-file-drop-zone="1" aria-label="时间轴快速导航">
-                <span className="detail-timeline-rail-line" aria-hidden="true" />
-                {photoDragActive || fileDragActive ?
-            <span className="detail-timeline-rail-hint">{fileDragActive ? '松手上传到环节' : '松手移入环节'}</span> :
-            null}
-                {timelineGalleryGroups.map((group) => {
-              const railKey = group.key || group.id || group.name;
-              return (
-                <a
-                  key={`rail-${railKey}`}
-                  className={`detail-timeline-rail-item${(photoDragActive || fileDragActive) && railDropKey === railKey ? ' is-drag-over' : ''}`}
-                  href={`#${group.domId}`}
-                  title={group.sectionTime ? `${group.name} · ${group.sectionTime}` : group.name}
-                  onDragOver={(e) => {
-                    if (!photoDragActive && !fileDragActive) return;
-                    e.preventDefault();
-                    e.dataTransfer.dropEffect = fileDragActive ? 'copy' : 'move';
-                    if (railDropKey !== railKey) setRailDropKey(railKey);
-                  }}
-                  onDragLeave={() => {
-                    setRailDropKey((prev) => prev === railKey ? null : prev);
-                  }}
-                  onDrop={(e) => handleRailDrop(e, group)}>
-                  
-                    <span className="detail-timeline-rail-dot" aria-hidden="true" />
-                    <span className="detail-timeline-rail-text">
-                      <span>{group.name}</span>
-                      {group.sectionTime ? <em>{group.sectionTime}</em> : null}
-                    </span>
-                    <strong>{group.items.length}</strong>
-                  </a>);
-
-            })}
-                {railOverflow || railExpanded ?
-            <button
-              type="button"
-              className="detail-timeline-rail-toggle"
-              onClick={() => setRailExpanded((v) => !v)}
-              aria-expanded={railExpanded}>
-              
-                    {railExpanded ? '收起' : `展开全部 (${timelineGalleryGroups.length})`}
-                  </button> :
-            null}
-                {railNameTruncated || railWide ?
-            <button
-              type="button"
-              className="detail-timeline-rail-widen"
-              onClick={() => setRailWide((v) => !v)}
-              title={railWide ? '收起导航宽度' : '向右展开显示完整环节名'}
-              aria-label={railWide ? '收起导航宽度' : '向右展开显示完整环节名'}>
-              {railWide ? '«' : '»'}</button> :
-            null}
-              </nav>
+        <div className="detail-timeline-layout">
+              <AlbumTimelineRail groups={timelineGalleryGroups} mobile={isMobile}
+                photoDragActive={photoDragActive} fileDragActive={fileDragActive}
+                dropKey={railDropKey} setDropKey={setRailDropKey} onDrop={handleRailDrop} />
               <div className="detail-timeline-gallery">
                 {timelineGalleryGroups.map((group) => {
               const sectionRailKey = group.key || group.id || group.name;
@@ -5257,8 +5176,7 @@ function ProjectDetailInner({
           projectId={projectId}
           onClose={() => setFindMeOpen(false)}
           onPickPhoto={handleFindMePick} />
-        
-
+      </div>
       </div>
     </div>);
 

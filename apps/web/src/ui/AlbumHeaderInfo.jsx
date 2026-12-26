@@ -12,7 +12,7 @@ function LocationLink({ href, desktopSort, children }) {
   }}>{children}</a>;
 }
 
-export default function AlbumHeaderInfo({ open, mobile, meta, description, origin, workspace, workspaceId,
+export default function AlbumHeaderInfo({ open, mobile, title, meta, description, origin, workspace, workspaceId,
   locationKey, locationCache, url, demo, desktopSort }) {
   const projectId = url.searchParams.get('projectId');
   const shareId = demo ? null : url.searchParams.get('sharedFolder');
@@ -58,6 +58,7 @@ export default function AlbumHeaderInfo({ open, mobile, meta, description, origi
   return <div ref={panelRef} className="mamage-project-info-panel" id="mamage-album-header-info" role="region" aria-label="相册信息"
     data-glass={mobile ? undefined : 'readable'} hidden={!mobile && !open}
     aria-hidden={!open} inert={!open ? '' : undefined} tabIndex={open ? 0 : undefined}>
+    {!mobile && open && title && <h3 className="mamage-project-info-title">{title}</h3>}
     <div className="mamage-project-info-location">
       <span className="mamage-project-location-label">位置</span>
       <div className="mamage-project-location-paths">

@@ -41,7 +41,7 @@ async function bundle() {
           import './ui/navigation.css';
           import ProjectDetail from './ProjectDetail';
           import './ui/darkTheme.css';
-          createAppRoot().render(<ProjectDetail projectId={8} shareUnitId={11}
+          createAppRoot().render(<ProjectDetail projectId={8} shareUnitId={11} compactHeader={window.innerWidth <= 1024}
             currentUser={{ id: 5, permissions: window.allowed ? ['ai.generate'] : [] }} />);
         `;
       },
@@ -81,7 +81,8 @@ function fixture({ intel, readOnly, articles, canReview, noDate }) {
         { id: 12, photoIds: [103, 101, 102], state: 'ready' },
       ] };
       if (route === '/albums/8/article-photos') return { matches: [
-        { id: 12, photoIds: [103, 3000, 101], state: 'ready' }, { id: 13, photoIds: [], state: 'unavailable' },
+        { id: 12, photoIds: articles === 'many' ? [103, 101, 102, 104, 105] : [103, 3000, 101], state: 'ready' },
+        { id: 13, photoIds: [], state: 'unavailable' },
       ] };
       if (route === '/albums/8') return album;
       if (route === '/events') {
@@ -172,7 +173,8 @@ async function setup(page, app, scenario) {
     const asset = app.files.get(p);
     if (asset) return route.fulfill({ contentType: p.endsWith('.css') ? 'text/css' : 'text/javascript', body: asset.code || asset.source });
     if (p === '/api/projects/8') return route.fulfill({ json: { ...project, ...(scenario.articles === 'empty' && meeting), unitId,
-      photos: scenario.articles ? [101, 102, 103].map(id => ({ id, url: '/p/' + id + '.jpg', thumbUrl: '/p/' + id + '.jpg' })) : [] } });
+      photos: scenario.articles ? (scenario.articles === 'many' ? [101, 102, 103, 104, 105] : [101, 102, 103])
+        .map(id => ({ id, url: '/p/' + id + '.jpg', thumbUrl: '/p/' + id + '.jpg' })) : [] } });
     if (p.startsWith('/p/')) return route.fulfill({ contentType: 'image/svg+xml',
       body: '<svg width="240" height="160" xmlns="http://www.w3.org/2000/svg"><rect width="240" height="160" fill="#146"/></svg>' });
     if (p.startsWith('/api/activity-assets/')) {
@@ -196,30 +198,65 @@ async function setup(page, app, scenario) {
   return { ...data, errors };
 }
 
-async function verifyArticles(page, data) {
+async function verifyArticles(page, data, { width, articles }) {
   const toggle = button(page, '相关文章');
   await toggle.waitFor();
-  assert.deepEqual(data.calls, []);
-  await toggle.click();
+  const many = articles === 'many';
+  const mobile = width <= 1024;
+  const gallery = page.locator('.detail-gallery');
+  const before = await gallery.boundingBox();
+  if (mobile) {
+    assert.deepEqual(data.calls, []);
+    assert.equal(await toggle.getAttribute('aria-expanded'), 'false');
+    await toggle.click();
+  }
   const list = page.getByRole('region', { name: '相关文章' });
-  await list.getByText('本册匹配 2 张').waitFor();
+  await list.getByText(many ? '本册匹配 5 张' : '本册匹配 2 张').waitFor();
   await list.getByText('暂时无法读取配图').waitFor();
+  assert.equal(await toggle.getAttribute('aria-expanded'), 'true');
+  const [sidebar, grid] = await Promise.all([list.boundingBox(), gallery.boundingBox()]);
+  if (mobile) {
+    assert.equal(before.y, grid.y);
+    assert.equal(before.width, grid.width);
+    assert.equal(await list.evaluate(el => getComputedStyle(el).position), 'fixed');
+  } else {
+    assert.ok(sidebar.x >= grid.x + grid.width);
+    // The test shell omits the app header. A sticky rail may start at its top inset.
+    const top = await list.evaluate(el => parseFloat(getComputedStyle(el).top));
+    assert.ok(sidebar.y >= grid.y && sidebar.y <= Math.max(grid.y, top) + 1,
+      JSON.stringify({ width, sidebar, grid, top }));
+    assert.ok(sidebar.width <= 312);
+  }
+  assert.ok(sidebar.x >= 0 && sidebar.x + sidebar.width <= width);
   assert.match(await list.innerText(), /公众号/);
   assert.equal(await button(list, '查找报道').count(), 0);
   assert.equal(await list.getByRole('link').first().getAttribute('href'), report.url);
   const previews = list.getByRole('button', { name: /^预览/ });
-  assert.equal(await previews.count(), 2);
+  assert.equal(await previews.count(), many ? 3 : 2);
   assert.match(await previews.first().locator('img').getAttribute('src'), /103\.jpg/);
   assert.ok(await list.evaluate(el => el.scrollWidth <= el.clientWidth + 1));
-  await previews.first().click();
+  if (many) await previews.last().getByText('+2').waitFor();
+  await (many ? previews.last() : previews.first()).click();
   const viewer = page.getByRole('dialog', { name: '媒体查看器' });
-  await viewer.getByText('1 / 2 · 文章配图').waitFor();
+  await viewer.getByText(many ? '3 / 5 · 文章配图' : '1 / 2 · 文章配图').waitFor();
   await page.keyboard.press('ArrowRight');
-  await viewer.getByText('2 / 2 · 文章配图').waitFor();
-  assert.equal(new URL(page.url()).searchParams.get('photoId'), '101');
+  await viewer.getByText(many ? '4 / 5 · 文章配图' : '2 / 2 · 文章配图').waitFor();
+  assert.equal(new URL(page.url()).searchParams.get('photoId'), many ? '104' : '101');
   await button(viewer, '关闭').click();
   await toggle.click();
   assert.equal(await list.getByRole('link').count(), 0);
+  await toggle.click();
+  await previews.first().waitFor();
+  if (mobile) {
+    // Closing on a thumbnail must not also open the viewer underneath.
+    await page.locator('.detail-photo-open').first().evaluate(el => el.click());
+    await list.getByRole('link').first().waitFor({ state: 'hidden' });
+    assert.equal(await viewer.count(), 0);
+  } else {
+    await toggle.press('Escape');
+    assert.ok((await gallery.boundingBox()).width > grid.width);
+  }
+  assert.equal(await toggle.getAttribute('aria-expanded'), 'false');
   assert.deepEqual(data.calls.map(item => item.path), ['/albums/8/articles', '/albums/8/article-photos']);
 }
 
@@ -230,6 +267,8 @@ async function verifyDiscovery(page, data, { canReview, noDate }) {
   const dialog = page.getByRole('dialog', { name: '活动资料', exact: true });
   const writes = () => data.calls.filter(item => item.method !== 'GET');
   const card = (scope, item) => scope.getByRole('article').filter({ hasText: item.title });
+  await toggle.waitFor();
+  assert.equal(await toggle.getAttribute('aria-expanded'), 'false');
   await toggle.click();
   await list.getByText('暂无相关文章').waitFor();
   assert.deepEqual(data.calls.map(item => item.path), ['/albums/8/articles']);
@@ -488,6 +527,8 @@ async function main() {
   try {
     for (const scenario of [
       { width: 1280, allowed: true, unitId: 11, visible: true, articles: true },
+      { width: 1120, allowed: true, unitId: 11, visible: true, articles: 'many' },
+      { width: 820, allowed: true, unitId: 11, visible: true, articles: 'many' },
       { width: 320, allowed: true, unitId: 11, visible: true, articles: true },
       { width: 1280, allowed: true, unitId: 11, articles: 'empty', canReview: true },
       { width: 320, allowed: true, unitId: 11, articles: 'empty', canReview: true },
@@ -508,7 +549,7 @@ async function main() {
       try {
         const data = await setup(page, app, scenario);
         if (scenario.articles === 'empty') await verifyDiscovery(page, data, scenario);
-        else if (scenario.articles) await verifyArticles(page, data);
+        else if (scenario.articles) await verifyArticles(page, data, scenario);
         else if (scenario.intel) await verifyIntel(page, data, scenario.readOnly);
         else if (visible) await verify(page, data);
         assert.deepEqual(data.errors, []);

@@ -515,7 +515,7 @@ export default function TransferStation({ stationSelectionRef, onInternalShare, 
 
   const dropProps = { onDragOver: handleDragOver, onDragLeave: handleDragLeave, onDrop: handleDrop };
   const launcher = <div className={`station-launcher ${isMobile ? 'is-mobile' : 'is-desktop'}${dragOver ? ' is-drag-over' : ''}${isDraggingPhoto ? ' is-dragging' : ''}`}
-    data-transfer-station-root="1" data-dock-side={side} style={dockStyle} {...dropProps}>
+    data-transfer-station-root="1" data-dock-side={side} data-dock-auto={dock.automatic} style={dockStyle} {...dropProps}>
     {canDragDraftPhotos && <span className="station-dock-grip" title="拖动中转站位置" aria-hidden="true" {...launcherProps}>
       <GripVertical size={16} />
     </span>}

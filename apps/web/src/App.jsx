@@ -216,7 +216,6 @@ function AppSession() {
   const inMainAppView = !authLoading && (currentUser || isDemoPath);
   const effectiveZoom = inMainAppView && !isNarrowViewport && !personalView ? uiZoom : 1;
   const isMobileHeader = useMaxWidth(Math.max(1024, Math.round(1024 * effectiveZoom)));
-  const [mobileNavVisible, setMobileNavVisible] = React.useState(false);
   const [headerPanel, setHeaderPanel] = React.useState(null);
   const projectInfoOpen = headerPanel === 'title';
   const headerInfoRef = React.useRef(null);
@@ -655,7 +654,6 @@ function AppSession() {
     setKeyword(params.get('q') || '');
     setReportLookup(null);
     setFolderSearchRequest(null);
-    setMobileNavVisible(false);
     resetHeaderPanel();
   }, [route.url, currentUser, globalQuery, resetHeaderPanel]);
   const previewId = routeUrl.searchParams.get('previewId');
@@ -813,7 +811,7 @@ function AppSession() {
   const headerLocationKey = albumHeaderLocationKey(routeUrl, currentUser?.id, pageWorkspaceId);
   const albumHeaderInfo = currentProjectId ? <AlbumHeaderInfo
     key={headerLocationKey} open={projectInfoOpen && routeUrl.searchParams.get('projectId') === currentProjectId} mobile={isMobileHeader}
-    meta={projectHeaderMeta} description={projectHeaderDescriptionText} origin={projectHeaderOrigin}
+    title={projectHeaderTitle} meta={projectHeaderMeta} description={projectHeaderDescriptionText} origin={projectHeaderOrigin}
     workspace={workspaceLabel} workspaceId={currentUser ? pageWorkspaceId : undefined}
     locationKey={headerLocationKey} locationCache={albumLocationCache} url={routeUrl} demo={isDemoPath} desktopSort={route.entry.views.desktopSort} /> : null;
   const albumMobileHeader = Boolean(currentProjectId && isMobileHeader);
@@ -822,16 +820,6 @@ function AppSession() {
   };
 
   const activeMediaPlatform = MEDIA_STUDIO_PLATFORMS.find((item) => item.key === functionPage) || DEFAULT_MEDIA_PLATFORM;
-
-  const closeMobileNav = React.useCallback(() => {
-    setMobileNavVisible(false);
-  }, []);
-
-  React.useEffect(() => {
-    if (!isMobileHeader && mobileNavVisible) {
-      setMobileNavVisible(false);
-    }
-  }, [isMobileHeader, mobileNavVisible]);
 
   const handleNavigateScenery = React.useCallback(() => {
     navigate('/scenery');
@@ -882,21 +870,32 @@ function AppSession() {
 
   const selectMainNav = value => navItems.find(item => item.key === value)?.onClick();
 
-  const renderNavItem = React.useCallback((item, mobile = false) =>
-  <button
-    key={item.key}
-    type="button"
-    className={`${mobile ? 'mamage-mobile-nav-item' : 'mamage-nav-link'}${selectedNav === item.key ? ' is-active' : ''}`}
-    onPointerEnter={() => preloadNavItem(item.key)}
-    onFocus={() => preloadNavItem(item.key)}
-    onClick={() => {
-      item.onClick();
-      if (mobile) closeMobileNav();
-    }}>
-    
-      {item.label}
-    </button>,
-  [closeMobileNav, preloadNavItem, selectedNav]);
+  // Reserve the brand, album title and controls. GlassTabs md adds 28px of
+  // padding and a 4px gap to each 13px CJK label. Permissions change the tab set.
+  const tabsWidth = navItems.reduce((width, item) => width + 32 + item.label.length * 13, 4);
+  const narrowAlbumBar = useMaxWidth(Math.round((892 + tabsWidth) * effectiveZoom));
+  const foldAlbumNav = Boolean(currentProjectId && !isMobileHeader && narrowAlbumBar);
+  React.useEffect(() => {
+    if (!foldAlbumNav && !isMobileHeader) {
+      setHeaderPanel(current => current === 'navigation' ? null : current);
+    }
+  }, [foldAlbumNav, isMobileHeader]);
+
+  const navigationMenu = <HeaderNavigationMenu brand={!isMobileHeader} open={headerPanel === 'navigation'}
+    onOpenChange={open => changeHeaderMenu('navigation', open)}>
+    {navItems.map(item =>
+      <button key={item.key} type="button"
+        className={`mamage-mobile-nav-item${selectedNav === item.key ? ' is-active' : ''}`}
+        aria-current={selectedNav === item.key ? 'page' : undefined}
+        onPointerEnter={() => preloadNavItem(item.key)}
+        onFocus={() => preloadNavItem(item.key)}
+        onClick={() => {
+          changeHeaderMenu('navigation', false);
+          item.onClick();
+        }}>
+        {item.label}
+      </button>)}
+  </HeaderNavigationMenu>;
 
   const handleProjectSortSelect = React.useCallback(({ key, order }) => {
     setProjectSort({ key, order });
@@ -996,7 +995,7 @@ function AppSession() {
       <div className="mamage-dynamic-backdrop" aria-hidden="true" />
       <header className={`mamage-header${currentProjectId ? ' is-project-detail' : ''}${isMobileHeader ? ' is-mobile-header' : ' is-desktop-header'}`}
       data-title-open={isMobileHeader && projectInfoOpen} data-search-open={isMobileHeader && headerPanel === 'search'}
-      data-header-panel={mobileNavVisible ? 'navigation' : headerPanel || 'idle'}>
+      data-header-panel={headerPanel || 'idle'}>
         <div className={`mamage-topbar${currentProjectId ? ' is-project-detail' : ''}`} data-create-visible={showCreateAlbum}>
           <div className="mamage-nav-brand-slot" ref={albumMobileHeader ? headerInfoRef : undefined}>
             {isMobileHeader ? <div className="mamage-nav-brand-group mamage-header-glass" data-glass-host={albumMobileHeader ? '' : undefined}
@@ -1009,10 +1008,7 @@ function AppSession() {
                   {isMobileHeader && (currentProjectId ? <button type="button"
                     className="mamage-menu-trigger is-back" aria-label="返回上一页" onClick={handleAlbumHeaderBack}>
                     <IconChevronLeft />
-                  </button> : <HeaderNavigationMenu open={mobileNavVisible} onOpenChange={open => {
-                    setMobileNavVisible(open);
-                    if (open) setHeaderPanel(null);
-                  }}>{navItems.map(item => renderNavItem(item, true))}</HeaderNavigationMenu>)}
+                  </button> : navigationMenu)}
                   <button type="button"
                     ref={albumMobileHeader ? headerTitleRef : undefined}
                     onClick={albumMobileHeader ? toggleProjectInfo : handleBackToList}
@@ -1028,17 +1024,33 @@ function AppSession() {
                 </div>
                 {albumMobileHeader ? albumHeaderInfo : null}
               </div>
-            </div> : <>
-              <GlassButton material="clear" pull={false} className="mamage-brand-button mamage-nav-home"
-                title="返回工作台首页" onClick={handleGoHome}>MaMage</GlassButton>
-              <nav className="mamage-nav-links" aria-label="主导航">
-                <GlassTabs aria-label="站点页面" className="mamage-nav-tabs"
-                  value={navItems.some(item => item.key === selectedNav) ? selectedNav : null}
-                  options={navItems.map(item => ({ value: item.key, label: item.label, 'aria-current': 'page' }))}
-                  onValueChange={selectMainNav} onReselect={selectMainNav} onItemIntent={preloadNavItem} />
-              </nav>
-            </>}
+            </div> : foldAlbumNav ? navigationMenu :
+              <GlassButton material="clear" pull={false} className="mamage-brand-button mamage-nav-home mamage-header-glass"
+                title="返回工作台首页" onClick={handleGoHome}>MaMage</GlassButton>}
           </div>
+
+          {currentProjectId && !isMobileHeader &&
+            <div className="mamage-desktop-project-notch mamage-header-glass" data-glass-host="" ref={headerInfoRef}>
+              <GlassLayer swell={false} />
+              <button type="button" className="mamage-menu-trigger is-back" aria-label="返回上一页"
+                title="返回上一页" onClick={handleAlbumHeaderBack}><IconChevronLeft /></button>
+              <button type="button" className="mamage-desktop-project-title" ref={headerTitleRef}
+                title={projectHeaderTitle} aria-controls="mamage-album-header-info" aria-expanded={projectInfoOpen}
+                onClick={toggleProjectInfo}>
+                <span className="mamage-project-title-text">{projectHeaderTitle}</span>
+                <IconChevronRight className="mamage-album-info-chevron" aria-hidden="true" />
+              </button>
+              {projectHeaderMeta.length > 0 ? <span className="mamage-notch-meta">{projectHeaderMeta[0]}</span> : null}
+              {albumHeaderInfo}
+            </div>}
+
+          {!isMobileHeader && !foldAlbumNav &&
+            <nav className="mamage-nav-links" aria-label="主导航">
+              <GlassTabs aria-label="站点页面" className="mamage-nav-tabs"
+                value={navItems.some(item => item.key === selectedNav) ? selectedNav : null}
+                options={navItems.map(item => ({ value: item.key, label: item.label, 'aria-current': 'page' }))}
+                onValueChange={selectMainNav} onReselect={selectMainNav} onItemIntent={preloadNavItem} />
+            </nav>}
 
           <div className="mamage-nav-actions">
             <HeaderSearch groupRef={headerSearchGroupRef} inputRef={headerSearchRef} submitRef={headerSearchSubmitRef}
@@ -1153,23 +1165,6 @@ function AppSession() {
             </div>
           </div>
         </div>
-
-        {currentProjectId && !isMobileHeader ?
-          <div className="mamage-desktop-project-notch mamage-header-glass" data-glass-host="" ref={headerInfoRef}>
-            <GlassLayer swell={false} />
-            <button type="button" className="mamage-menu-trigger is-back" aria-label="返回上一页"
-              title="返回上一页" onClick={handleAlbumHeaderBack}><IconChevronLeft /></button>
-            <button type="button" className="mamage-desktop-project-title" ref={headerTitleRef}
-              title="查看相册信息" aria-controls="mamage-album-header-info" aria-expanded={projectInfoOpen}
-              onClick={toggleProjectInfo}>
-              <span className="mamage-project-title-text">{projectHeaderTitle}</span>
-              <IconChevronRight className="mamage-album-info-chevron" aria-hidden="true" />
-            </button>
-            {projectHeaderMeta.length > 0 ? <span className="mamage-notch-meta">{projectHeaderMeta[0]}</span> : null}
-            {albumHeaderInfo}
-          </div> :
-          null}
-
       </header>
 
       <main ref={contentRef} className="mamage-content" style={{ padding: 'clamp(10px, 2.5vw, 24px)' }}>
@@ -1182,6 +1177,7 @@ function AppSession() {
               key={`project-${currentProjectId}:${isDemoPath ? 'demo' : pageWorkspaceId ?? 'legacy'}${reviewingAlbumTransfer ? `:${route.entry.key}` : ''}`}
               projectId={currentProjectId}
               stationSelectionRef={stationSelectionRef}
+              compactHeader={albumMobileHeader}
               initialProject={currentProject || null}
               currentUser={currentUser}
               onBack={handleBackToList}

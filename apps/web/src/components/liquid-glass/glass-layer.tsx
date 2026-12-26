@@ -143,6 +143,32 @@ export type GlassOptics = {
   dark?: { tint?: number; tintColor?: string; borderColor?: string; borderAlpha?: number; outlineColor?: string; outlineAlpha?: number }
 }
 
+// Keep the moving glint, but confine the inner shading to a shallow bevel.
+// Popup anchors draw the same controls on their own canvas.
+export const CONTROL_OPTICS = {
+  bevel: 0.62,
+  rim: 0.7,
+  rimWidth: 0.75,
+  inner: 0.48,
+  reflection: 0.46,
+  caustic: 0.55,
+  shadow: 0.68,
+  shadowOffset: 0.62,
+} satisfies GlassOptics
+
+// Fixed clear fields sit closer to the page than the buttons they contain.
+const FIELD_OPTICS = {
+  ...CONTROL_OPTICS,
+  bevel: 0.52,
+  inner: 0.38,
+  reflection: 0.35,
+  shadow: 0.55,
+  shadowOffset: 0.5,
+  outlineAlpha: 0.065,
+  outlineWidth: 0.7,
+  dark: { outlineColor: '#ffffff', outlineAlpha: 0.09 },
+} satisfies GlassOptics
+
 export type GlassLayerProps = {
   /**
    * `clear`: transparent glass that bends the page behind it (default).
@@ -202,7 +228,7 @@ export type GlassLayerProps = {
    * height it has at rest.
    */
   restHeight?: number
-  /** Fine-tuning: tint colour, a rim line, frost mix, bend, light and shadow (see GlassOptics). */
+  /** Custom optics replace the control or fixed-field preset (see GlassOptics). */
   optics?: GlassOptics
 }
 
@@ -504,7 +530,7 @@ export function GlassStyles() {
 export function GlassLayer({
   material = 'clear',
   droplet = 'none',
-  tint = 0.6,
+  tint,
   blur = 0,
   backdrop,
   live = false,
@@ -517,7 +543,7 @@ export function GlassLayer({
   pulseHold,
   pull = true,
   restHeight,
-  optics,
+  optics = material === 'clear' && !swell ? FIELD_OPTICS : CONTROL_OPTICS,
 }: GlassLayerProps) {
   const canvasRef = useRef<HTMLCanvasElement>(null)
   // The droplet mode changes without rebuilding the glass, so the change itself animates.
@@ -897,7 +923,8 @@ export function GlassLayer({
         // Square corners swell with the glass.
         const radius = corner === null ? 999 : corner * (hy / (h / 2))
         const each = corners ? (corners.map((r) => r * (hy / (h / 2))) as [number, number, number, number]) : undefined
-        const { tint, blur, optics: o } = tuneRef.current
+        // Keep muted labels readable on dark fields even over a bright backdrop.
+        const { tint = darkGlass && !swell ? 0.76 : 0.6, blur, optics: o } = tuneRef.current
         // The engine scales the shadow with the light too; divide it back out, so they tune apart.
         const strength = Math.max(clamp(o?.light ?? 1, 0, 3), 1e-4)
         // The gooey bridge opens as the droplet leaves and closes once it has snapped.
@@ -952,19 +979,7 @@ export function GlassLayer({
           shadowOffset: 22 * lerp(0.5, 1, pc) * Math.max(0, o?.shadowOffset ?? 1),
           shadowFlush: o?.shadowFlush,
           strength,
-          tune: o && {
-            rim: o.rim,
-            rimWidth: o.rimWidth,
-            fresnel: o.fresnel,
-            inner: o.inner,
-            reflection: o.reflection,
-            caustic: o.caustic,
-            mirror: o.mirror,
-            bendCurve: o.bendCurve,
-            bendDepth: o.bendDepth,
-            saturation: o.saturation,
-            frostEdge: o.frostEdge,
-          },
+          tune: o,
           color: mixRgb(color[0], color[1], colorT),
           border: border ? mixRgb(border[0], border[1], colorT) : undefined,
           borderAlpha: clear ? borderAlpha : undefined,

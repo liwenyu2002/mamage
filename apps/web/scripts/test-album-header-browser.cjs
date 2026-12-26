@@ -201,14 +201,84 @@ async function geometry(header) {
   });
 }
 
-async function assertFocused(locator) {
-  await locator.evaluate(element => {
-    if (document.activeElement !== element) throw new Error(`Expected focus on ${element.outerHTML}`);
+async function assertDesktopAlbumRow(header) {
+  const row = await header.evaluate(node => {
+    const bar = node.querySelector('.mamage-topbar');
+    const box = selector => {
+      const el = bar.querySelector(selector);
+      if (!el || getComputedStyle(el).visibility !== 'visible') {
+        throw new Error(`Expected visible ${selector} inside .mamage-topbar at ${innerWidth}px`);
+      }
+      return el.getBoundingClientRect().toJSON();
+    };
+    const controls = {
+      navigation: box('.mamage-nav-home'), notch: box('.mamage-desktop-project-notch'),
+      ...(bar.querySelector('.mamage-nav-tabs') && { tabs: box('.mamage-nav-tabs') }),
+      search: box('.mamage-nav-search-group'), settings: box('.glass-settings-trigger'), account: box('.mamage-user-chip'),
+    };
+    const buttons = {
+      back: box('.mamage-desktop-project-notch button.mamage-menu-trigger.is-back'),
+      title: box('.mamage-desktop-project-notch button.mamage-desktop-project-title'),
+    };
+    const text = bar.querySelector('.mamage-desktop-project-title .mamage-project-title-text');
+    const style = getComputedStyle(text);
+    return {
+      width: innerWidth, panel: node.dataset.headerPanel, height: node.getBoundingClientRect().height,
+      bar: bar.getBoundingClientRect().toJSON(), controls, buttons,
+      menu: Boolean(bar.querySelector('.mamage-header-nav-trigger')),
+      glass: bar.querySelectorAll('.mamage-nav-home[data-glass-host] > canvas').length,
+      submit: box('.mamage-desktop-search-button'),
+      title: { width: text.clientWidth, scrollWidth: text.scrollWidth,
+        whiteSpace: style.whiteSpace, overflow: style.overflowX, textOverflow: style.textOverflow },
+    };
   });
+  const label = `desktop album at ${row.width}px (${row.panel})`;
+  assert.equal(row.menu, !row.controls.tabs, `One way to switch pages for ${label}`);
+  assert.equal(row.glass, 1, `MaMage uses a glass button for ${label}`);
+  if (row.width === 1025) assert.ok(row.menu, `Fold tabs for ${label}`);
+  if (row.width >= 1440) assert.ok(row.controls.tabs, `Show full tabs for ${label}`);
+  const inset = row.controls.search.right - row.submit.right;
+  assert.ok(row.submit.width > 0 && inset >= 0 && inset <= 6, `Search button at right edge for ${label}, inset ${inset}`);
+  assert.ok(row.height <= row.bar.height + 1 && row.bar.height <= 48, `One header row for ${label}`);
+  assert.ok(row.bar.left >= -1 && row.bar.right <= row.width + 1, `Topbar fits the viewport for ${label}`);
+  const center = row.bar.y + row.bar.height / 2;
+  const checkGroup = (container, controls) => {
+    let left = container.left;
+    for (const [name, box] of Object.entries(controls)) {
+      assert.ok(box.width > 0 && box.height > 0 && box.height <= row.bar.height + 1, `Visible ${name} within ${label}`);
+      assert.ok(Math.abs(box.y + box.height / 2 - center) <= 1, `Vertically aligned ${name} for ${label}`);
+      assert.ok(box.left >= left - 1 && box.right <= container.right + 1, `Separate hit area for ${name} in ${label}`);
+      left = box.right;
+    }
+  };
+  checkGroup(row.bar, row.controls);
+  checkGroup(row.controls.notch, row.buttons);
+  assert.ok(row.buttons.back.left - row.bar.left <= row.controls.navigation.width + 24,
+    `Back button sits beside MaMage at the left of the topbar for ${label}`);
+  assert.ok(row.title.width > 0, `Title text remains visible for ${label}`);
+  assert.equal(row.title.whiteSpace, 'nowrap', label);
+  assert.equal(row.title.textOverflow, 'ellipsis', label);
+  assert.match(row.title.overflow, /^(hidden|clip)$/, label);
+  if (row.width === 1025) assert.ok(row.title.scrollWidth > row.title.width, `Long title exercises truncation for ${label}`);
+}
+
+async function assertExpandedAlbumTitle(header, mobile) {
+  const details = header.locator('.mamage-project-info-panel');
+  if (mobile) assert.equal(await details.getByText(albumName, { exact: true }).count(), 0);
+  const title = mobile ? header.locator('.mamage-project-title-text') : details.locator('.mamage-project-info-title');
+  await title.waitFor();
+  assert.equal((await title.textContent()).trim(), albumName);
+  assert.ok(await title.evaluate(el =>
+    el.scrollWidth <= el.clientWidth + 1 && el.scrollHeight <= el.clientHeight + 1), 'Expanded title is readable');
+}
+
+async function assertFocused(locator) {
+  // Popovers return focus on the next animation frame after changing view.
+  await locator.and(locator.page().locator(':focus')).waitFor({ state: 'attached', timeout: 2000 });
 }
 
 async function assertExpanded(trigger, open) {
-  assert.equal(await trigger.getAttribute('aria-expanded'), String(open));
+  await trigger.and(trigger.page().locator(`[aria-expanded="${open}"]`)).waitFor({ state: 'attached', timeout: 2000 });
 }
 
 async function checkViewport(browser, base, viewport, images) {
@@ -218,9 +288,9 @@ async function checkViewport(browser, base, viewport, images) {
     await button(page, `打开相册 ${albumName}`).click();
     await page.locator('.detail-photo-item img').first().waitFor();
     const header = page.locator('.mamage-header.is-project-detail');
-    await header.getByText(albumName, { exact: true }).waitFor();
-    await page.locator('.detail-photo-item img').first().evaluate(img => img.decode());
     const title = header.locator(mobile ? '.mamage-brand-button.is-project-title' : '.mamage-desktop-project-title');
+    await title.getByText(albumName, { exact: true }).waitFor();
+    await page.locator('.detail-photo-item img').first().evaluate(img => img.decode());
     const input = header.getByRole('textbox', { name: '当前相册内智能检索', exact: true });
     const account = button(header, `${userName}，账户菜单`);
     const settings = button(header, '显示设置');
@@ -256,9 +326,27 @@ async function checkViewport(browser, base, viewport, images) {
     } else {
       assert.equal(result.overflow, 0);
       if (!mobile) {
-        const tabs = header.getByRole('navigation', { name: '主导航' }).locator('.mamage-nav-tabs');
-        assert.equal(await tabs.getAttribute('data-glass-host'), '');
-        assert.equal(await tabs.locator('[aria-current="page"]').textContent(), '项目');
+        for (const width of [1280, 1156, 1060, 1025]) {
+          await page.setViewportSize({ ...viewport, width });
+          // matchMedia notifies React on the next frame after a viewport change.
+          if (width <= 1060) await header.locator('.mamage-header-nav-trigger').waitFor();
+          else await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
+          await assertDesktopAlbumRow(header);
+        }
+        const navigation = header.locator('.mamage-header-nav-trigger[aria-label="打开导航"]');
+        assert.equal((await navigation.innerText()).trim(), 'MaMage');
+        await navigation.click();
+        const menu = page.locator('.mamage-header-nav-popover').and(page.getByRole('dialog', { name: '导航', exact: true }));
+        await menu.waitFor();
+        await assertExpanded(navigation, true);
+        for (const name of ['项目', '个人工具', '关于']) await button(menu, name).waitFor();
+        await assertDesktopAlbumRow(header);
+        await page.keyboard.press('Escape');
+        await menu.waitFor({ state: 'hidden' });
+        await assertExpanded(navigation, false);
+        await page.setViewportSize(viewport);
+        await header.locator('.mamage-nav-tabs').waitFor();
+        await assertDesktopAlbumRow(header);
       }
       if (mobile) {
         assert.equal(result.topbar.height, 44);
@@ -287,8 +375,8 @@ async function checkViewport(browser, base, viewport, images) {
       await capture(page, viewport.width, 'details');
       result.details = await geometry(header);
       assert.equal((await content.boundingBox()).y, contentTop);
-      assert.ok(await header.locator('.mamage-project-title-text').evaluate(el =>
-        el.scrollWidth <= el.clientWidth + 1 && el.scrollHeight <= el.clientHeight + 1), 'Expanded title is readable');
+      await assertExpandedAlbumTitle(header, mobile);
+      if (!mobile) await assertDesktopAlbumRow(header);
       await page.keyboard.press('Tab');
       await assertFocused(details);
       await page.keyboard.press('Escape');
@@ -310,6 +398,7 @@ async function checkViewport(browser, base, viewport, images) {
       }
       await capture(page, viewport.width, 'search');
       result.searchFocused = await geometry(header);
+      if (!mobile) await assertDesktopAlbumRow(header);
       if (mobile) {
         assert.ok(result.searchFocused.search.width > result.search.width + 60);
         await page.keyboard.press('Escape');
@@ -340,10 +429,12 @@ async function checkViewport(browser, base, viewport, images) {
       await assertFocused(switchWorkspace);
       await assertExpanded(account, true);
       await capture(page, viewport.width, 'account');
+      if (!mobile) await assertDesktopAlbumRow(header);
       await page.keyboard.press('Escape');
       await assertFocused(account);
       await assertExpanded(account, false);
       await account.click();
+      await assertExpanded(account, true);
       await settings.click();
       await assertExpanded(account, false);
       await assertExpanded(settings, true);
@@ -355,6 +446,7 @@ async function checkViewport(browser, base, viewport, images) {
       assert.equal(await settings.getAttribute('data-glass-host'), '');
       assert.equal(await settings.locator(':scope > canvas').count(), 1);
       await capture(page, viewport.width, 'settings');
+      if (!mobile) await assertDesktopAlbumRow(header);
       await page.keyboard.press('Tab');
       await assertFocused(appearance.getByRole('button', { name: '关闭显示设置', exact: true }));
       await page.keyboard.press('Tab');
@@ -379,7 +471,8 @@ async function checkViewport(browser, base, viewport, images) {
         const url = new URL(request.url());
         return url.pathname === '/api/photos/search' && url.searchParams.get('q') === '田径决赛';
       });
-      await input.press('Enter');
+      if (mobile) await input.press('Enter');
+      else await search.click();
       assert.equal(new URL((await searched).url()).searchParams.get('projectId'), '1');
       await page.waitForURL(url => url.searchParams.get('q') === '田径决赛' && url.searchParams.get('folder') === 'sports');
       await button(header, '清空搜索').click();
@@ -392,6 +485,11 @@ async function checkViewport(browser, base, viewport, images) {
       await back.click();
       await page.waitForURL(url => url.searchParams.get('folder') === 'sports' && !url.searchParams.has('projectId'));
       await page.getByRole('heading', { name: new RegExp(folderName), level: 1 }).waitFor();
+      if (!mobile) {
+        const tabs = page.getByRole('navigation', { name: '主导航' }).locator('.mamage-nav-tabs');
+        assert.equal(await tabs.getAttribute('data-glass-host'), '');
+        assert.equal(await tabs.locator('[aria-current="page"]').textContent(), '项目');
+      }
       result.headerBackLeftAlbumAfterSearch = true;
       assert.deepEqual(state.writes, []);
     }
@@ -595,7 +693,7 @@ async function pathCapture(page, label) {
 }
 
 async function checkAncestorJourney(browser, base, viewport, images) {
-  const { context, page, state } = await fixture(browser, base, viewport, images);
+  const { context, page, state, mobile } = await fixture(browser, base, viewport, images);
   try {
     await page.goto(base + '/?folder=sports');
     await button(page, `打开相册 ${albumName}`).click();
@@ -620,7 +718,7 @@ async function checkAncestorJourney(browser, base, viewport, images) {
       await locationLink(page, folderName).waitFor();
       assert.deepEqual(await panel(page).getByRole('link').evaluateAll(links =>
         links.map(link => [link.textContent, link.getAttribute('href')])), expected);
-      assert.equal(await panel(page).getByText(albumName, { exact: true }).count(), 0);
+      await assertExpandedAlbumTitle(header(page), mobile);
       assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
     }
     const expand = positionsSince(state, start);

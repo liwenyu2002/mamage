@@ -177,5 +177,5 @@ export default function useTransferDockPosition({ isMobile, onGrab, hidden }) {
     onContextMenu: event => { if (gesture.current) event.preventDefault(); },
   };
 
-  return { viewport, inset, side, top, size, style, launcherProps };
+  return { viewport, inset, side, top, size, style, launcherProps, automatic: !placement };
 }

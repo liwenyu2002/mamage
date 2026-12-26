@@ -272,24 +272,22 @@
 
 /* Detail chrome only. Viewer materials and photo/video presentation stay local. */
 :root[data-glass-theme='dark'] :is(.detail-copy-origin, .detail-loading-state,
-  .detail-timeline-rail-item, .detail-timeline-section-selectall,
+  .detail-timeline-section-selectall,
   .similarity-group-head, .similarity-thumb-title, .person-sheet-progress,
   .person-sheet-more, .person-loading-copy, .person-sheet-card-title,
   .person-sheet-album-link, .person-split-title, .person-split-group-title) { color: var(--glass-ink); }
-:root[data-glass-theme='dark'] :is(.detail-loading-subtitle, .detail-timeline-rail-text em,
-  .detail-timeline-title em, .detail-timeline-count, .similarity-group-count,
+:root[data-glass-theme='dark'] :is(.detail-loading-subtitle, .similarity-group-count,
   .person-loading-subtitle, .person-sheet-desc, .person-sheet-stats,
   .person-split-sub) { color: var(--glass-muted); }
-:root[data-glass-theme='dark'] :is(.detail-timeline-head, .detail-file-drop-overlay-card,
-  .detail-timeline-rail.is-drop-mode, .person-sheet-hero, .person-sheet-card,
+:root[data-glass-theme='dark'] :is(.detail-file-drop-overlay-card,
+  .person-sheet-hero, .person-sheet-card,
   .person-sheet-loading, .person-split, .similarity-group) {
   background: var(--glass-readable-material);
   border-color: var(--glass-line);
   box-shadow: var(--glass-edge);
 }
 :root[data-glass-theme='dark'] :is(.detail-timeline-empty:not(.is-mobile-upload),
-  .detail-timeline-rail-widen, .detail-timeline-rail-toggle, .detail-timeline-rail-hint,
-  .detail-timeline-rail-item strong, .detail-actions-info, .detail-media-filter,
+  .detail-actions-info, .detail-media-filter,
   .detail-photo-chip, .detail-tag-chip, .detail-video-badge.is-processing,
   .detail-video-processing-mark, .similarity-group-selectall, .similarity-thumb,
   .similarity-thumb-empty, .similarity-thumb-ai:not(.is-best), .similarity-thumb-delete,
@@ -300,9 +298,7 @@
   border-color: var(--glass-line);
   box-shadow: var(--glass-edge);
 }
-:root[data-glass-theme='dark'] :is(.detail-timeline-rail-item:hover,
-  .detail-timeline-rail-item.is-drag-over, .detail-timeline-empty.is-drop-ready,
-  .detail-timeline-rail-widen:hover, .detail-timeline-rail-toggle:hover,
+:root[data-glass-theme='dark'] :is(.detail-timeline-empty.is-drop-ready,
   .detail-media-filter-btn:hover, .detail-media-filter-btn.is-active,
   .similarity-group-selectall:hover, .similarity-thumb:hover, .similarity-thumb.is-selected) {
   background: var(--glass-active); color: var(--glass-ink); box-shadow: var(--glass-edge);
@@ -313,12 +309,6 @@
 }
 :root[data-glass-theme='dark'] .detail-media-owner-filter input:checked + .detail-media-owner-switch { background: #547ca4; }
 :root[data-glass-theme='dark'] .detail-media-owner-filter:focus-within { outline-color: var(--glass-ink); }
-:root[data-glass-theme='dark'] .detail-timeline-rail-line { background: var(--glass-line); }
-:root[data-glass-theme='dark'] .detail-timeline-gallery::before {
-  border-color: var(--glass-line);
-  background-image: repeating-linear-gradient(to bottom, var(--glass-line) 0 1px, transparent 1px 12px);
-}
-:root[data-glass-theme='dark'] .detail-timeline-section::after { background: var(--glass-muted); }
 :root[data-glass-theme='dark'] .detail-timeline-section.is-file-drop-over {
   background: var(--glass-hover); box-shadow: inset 0 0 0 2px var(--glass-line);
 }

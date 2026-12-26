@@ -67,7 +67,10 @@ async function setup(page, app, allowed) {
     if (p === '/api/workspaces') return route.fulfill({ json: { enabled: true, activeUnitId: 11, units: [{ id: 11, name: '测试组' }] } });
     if (p === '/api/album-desktop') return route.fulfill({ json: { albums: [], groups: [], preferences: { pins: [], recentItems: [], colors: {}, dismissed: [] },
       scope: { userId: 7, organizationId: 2, unitId: 11 } } });
-    if (p === '/api/projects/72') return route.fulfill({ json: { id: 72, name: '融媒体相册', images: [], timelineSections: [{ id: 2, name: '签到' }, { id: 8, name: '圆桌交流' }] } });
+    if (p === '/api/projects/72') return route.fulfill({ json: { id: 72, name: '融媒体相册', images: [], timelineSections: [
+      { id: 2, name: '签到', sectionTime: '2026-07-08 09:00' }, { id: 8, name: '圆桌交流' },
+      ...Array.from({ length: 10 }, (_, index) => ({ id: 10 + index, name: '交流环节' + index })),
+    ] } });
     return route.fulfill({ json: { list: [], total: 0 } });
   });
   return { calls, finishOld: old.resolve, verify() {
@@ -145,6 +148,23 @@ async function verifySearch(page, allowed, { calls, finishOld }) {
   await page.locator('.mamage-project-title-text').filter({ hasText: '融媒体相册' }).first().waitFor();
   await page.locator('section.detail-timeline-section:focus').filter({ hasText: '圆桌交流' }).waitFor();
   assert.equal(await dialog.count(), 0);
+
+  const rail = page.getByRole('navigation', { name: '时间轴快速导航' });
+  const url = page.url();
+  await rail.getByText('07/08 09:00').waitFor();
+  await button(rail, '展开完整时间轴').click();
+  const target = rail.getByRole('link').filter({ hasText: '交流环节1' });
+  await target.click();
+  const section = page.locator('section.detail-timeline-section:focus').filter({ hasText: '交流环节1' });
+  await section.waitFor();
+  assert.equal(await target.getAttribute('aria-current'), 'location');
+  assert.equal(page.url(), url, '相册内跳转不应新建历史条目');
+  assert.ok(await section.evaluate(el =>
+    Math.abs(el.getBoundingClientRect().top - parseFloat(getComputedStyle(el).scrollMarginTop)) < 2),
+  '目标环节应刚好位于吸顶导航下方');
+  if (page.viewportSize().width <= 768) await button(rail, '展开完整时间轴').waitFor();
+  else await button(rail, '收起时间轴').click();
+  assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
 }
 
 async function verifyWriter(page, { calls }) {

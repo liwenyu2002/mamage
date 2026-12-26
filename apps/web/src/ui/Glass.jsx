@@ -1,17 +1,21 @@
 import React from 'react';
 import { GlassTabs } from '../components/liquid-glass/glass-tabs';
+import { GlassButton } from '../components/liquid-glass/glass-button';
 import { IconSliders } from './icons';
-import { Check, ChevronLeft, ChevronRight, Layers, Menu, X } from 'lucide-react';
+import { Check, ChevronDown, ChevronLeft, ChevronRight, Layers, Menu, X } from 'lucide-react';
 import { GlassPopover, GlassPopoverTrigger, GlassPopoverContent, GlassPopoverTitle, GlassPopoverClose } from '../components/liquid-glass/glass-popover';
 import { ControlGlass } from './controlGlass';
 import { GLASS_APPEARANCE_KEY, GLASS_APPEARANCE_EVENT, GLASS_BLUR_LEVELS, readGlassAppearance, normalizeGlassAppearance,
   applyGlassAppearance, saveGlassAppearance } from './glassAppearance';
 
-export function HeaderNavigationMenu({ open, onOpenChange, children }) {
+export function HeaderNavigationMenu({ open, onOpenChange, children, brand = false }) {
   return <GlassPopover rendering="css" open={open} onOpenChange={onOpenChange} modal={false}>
-    <GlassPopoverTrigger className="mamage-header-nav-trigger" aria-label="打开导航">
+    {brand ? <GlassPopoverTrigger asChild>
+      <GlassButton material="clear" pull={false} className="mamage-brand-button mamage-nav-home mamage-header-glass mamage-header-nav-trigger"
+        aria-label="打开导航" icon={<ChevronDown size={15} aria-hidden="true" />}>MaMage</GlassButton>
+    </GlassPopoverTrigger> : <GlassPopoverTrigger className="mamage-header-nav-trigger" aria-label="打开导航">
       <Menu aria-hidden="true" />
-    </GlassPopoverTrigger>
+    </GlassPopoverTrigger>}
     <GlassPopoverContent id="mamage-mobile-nav" className="mamage-header-nav-popover mamage-scrollable-glass-menu"
       align="start" over="edge" side="bottom" finalFocus="trigger">
       <div className="mamage-header-nav-popover-heading">
