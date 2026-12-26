@@ -39,9 +39,59 @@ function ViewerInfoHeading({ mediaLabel, filename, open, onClose }) {
   </div>;
 }
 
+// As in the album upload dialog, use the visual viewport when the browser leaves
+// the layout viewport at full height while a keyboard is visible.
+function useViewerInfoKeyboard(panel, open) {
+  React.useLayoutEffect(() => {
+    const info = panel.current;
+    const overlay = info?.closest('.viewer-overlay--workspace');
+    const viewport = window.visualViewport;
+    if (!open || !overlay || !viewport) return undefined;
+
+    let frame;
+    const reset = () => {
+      overlay.removeAttribute('data-info-keyboard');
+      overlay.style.removeProperty('--viewer-visible-height');
+      overlay.style.removeProperty('--viewer-visible-top');
+    };
+    const update = () => {
+      const focused = document.activeElement;
+      const input = info.contains(focused) && focused.matches('.viewer-edit-panel :is(input:not([type="checkbox"]), textarea)');
+      const occluded = viewport.scale <= 1.05 && window.innerHeight - viewport.height >= 80;
+      if (!occluded || (!input && !overlay.hasAttribute('data-info-keyboard'))) {
+        reset();
+        return;
+      }
+      overlay.setAttribute('data-info-keyboard', '');
+      overlay.style.setProperty('--viewer-visible-height', `calc(${viewport.height}px / var(--mamage-ui-zoom, 1))`);
+      overlay.style.setProperty('--viewer-visible-top', `calc(${viewport.offsetTop}px / var(--mamage-ui-zoom, 1))`);
+      if (input) focused.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+    };
+    const schedule = () => {
+      cancelAnimationFrame(frame);
+      frame = requestAnimationFrame(update);
+    };
+    info.addEventListener('focusin', schedule);
+    viewport.addEventListener('resize', schedule);
+    viewport.addEventListener('scroll', schedule);
+    window.addEventListener('resize', schedule);
+    schedule();
+    return () => {
+      cancelAnimationFrame(frame);
+      info.removeEventListener('focusin', schedule);
+      viewport.removeEventListener('resize', schedule);
+      viewport.removeEventListener('scroll', schedule);
+      window.removeEventListener('resize', schedule);
+      reset();
+    };
+  }, [panel, open]);
+}
+
 export function ViewerInfoPanel({ id, photoKey, mediaLabel, filename, open, onClose, children }) {
+  const panel = React.useRef(null);
+  useViewerInfoKeyboard(panel, open);
   return <GlassReveal open={open} className="viewer-panel-slot">
-    <GlassPopoverPanel className="viewer-details-panel glass-reveal-surface" id={id} aria-label="媒体信息">
+    <GlassPopoverPanel ref={panel} className="viewer-details-panel glass-reveal-surface" id={id} aria-label="媒体信息">
       <ViewerInfoHeading key={photoKey} mediaLabel={mediaLabel} filename={filename} open={open} onClose={onClose} />
       {children}
     </GlassPopoverPanel>

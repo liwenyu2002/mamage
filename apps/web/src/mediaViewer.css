@@ -466,6 +466,46 @@ body:has(.viewer-overlay--workspace.is-open) .video-download { visibility: hidde
   .viewer-overlay--workspace .viewer-dock .viewer-info-card { padding: 12px; }
 }
 
+@media (pointer: coarse) and ((max-width: 900px) or (max-height: 500px)) {
+  /* The header and details share one scroll area so a long name can't squeeze out the editor. */
+  .viewer-overlay--workspace .viewer-details-panel {
+    overflow: auto;
+    overscroll-behavior: contain;
+    scroll-padding-block: 8px;
+    scrollbar-width: thin;
+  }
+  .viewer-overlay--workspace .viewer-file-heading[data-expanded="true"] > strong {
+    max-height: none;
+    overflow: visible;
+  }
+  .viewer-overlay--workspace .viewer-dock :is(.viewer-info-card, .viewer-info-card.is-expanded, .viewer-info-card.is-editing) {
+    flex: 1 0 auto;
+    overflow: visible;
+  }
+  .viewer-overlay--workspace :is(.viewer-dock-btn, .viewer-topbar-close, .viewer-topbar-toggle) {
+    flex-shrink: 0;
+    min-width: 44px;
+    min-height: 44px;
+  }
+  .viewer-overlay--workspace .viewer-dock-divider { display: none; }
+}
+
+.viewer-overlay.viewer-overlay--workspace[data-info-keyboard] {
+  top: var(--viewer-visible-top);
+  bottom: auto;
+  height: var(--viewer-visible-height);
+}
+.viewer-overlay--workspace[data-info-keyboard] .viewer-wrap.has-details {
+  grid-template: minmax(0, 1fr) / minmax(0, 1fr);
+  transition: none;
+}
+.viewer-overlay--workspace[data-info-keyboard] :is(.viewer-topbar, .viewer-img-wrap, .viewer-dock-actions, .viewer-dock-error) {
+  display: none;
+}
+.viewer-overlay--workspace[data-info-keyboard] .viewer-panel-slot:has(> .viewer-details-panel) {
+  grid-area: 1 / 1;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .viewer-overlay--workspace *, .viewer-overlay--workspace *::before, .viewer-overlay--workspace *::after { animation: none !important; transition: none !important; }
 }

@@ -4,6 +4,7 @@ import StagedMediaPreview from './StagedMediaPreview';
 import UploadProgressSummary, { UploadReceiptNotice, UploadReviewNotice } from './UploadProgressSummary';
 import { isExternalFileDrag } from './utils/photoDrag';
 import { canReplayPhotoUpload } from './services/photoUploadRecovery';
+import './DetailUploadBody.css';
 
 export default function DetailUploadBody({
   isMobile, sections, selectedId, onSelect, staging, uploading, progress, projectId, onPick, onFiles, onRemove,
@@ -126,8 +127,9 @@ export default function DetailUploadBody({
         )}
         {!uploading && !hasRecovery && (
           <div className={`detail-upload-action${dropTarget === '' ? ' is-drag-over' : ''}`}>
-            {selected && !isMobile && (
+            {selected && (!isMobile || rows.length > 0) && (
               <div className="detail-upload-destination">
+                {isMobile && <span>继续添加到</span>}
                 <strong>{selected.name}</strong>
                 {selected.sectionTime && <span>{selected.sectionTime}</span>}
               </div>
@@ -148,9 +150,12 @@ export default function DetailUploadBody({
         {rows.length > 0 && (
           <div className="detail-upload-preview-grid">
             {rows.map(item => (
-              <StagedMediaPreview key={item.key} item={item} prefix="detail-upload-preview"
-                sections={options} unassignedLabel="未选择环节" disabled={uploading}
-                progress={progress?.items?.[item.key]} onRemove={onRemove} onAssign={assign} onPreviewError={previewFailed} />
+              <div key={item.key} className="detail-upload-preview-entry">
+                <StagedMediaPreview item={item} prefix="detail-upload-preview"
+                  sections={options} unassignedLabel="未选择环节" disabled={uploading}
+                  progress={progress?.items?.[item.key]} onRemove={onRemove} onAssign={assign} onPreviewError={previewFailed} />
+                {isMobile && <p className="detail-upload-preview-filename">{item.file.name}</p>}
+              </div>
             ))}
           </div>
         )}
