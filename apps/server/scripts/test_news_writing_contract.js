@@ -49,6 +49,7 @@ mock('../db', { pool: { getConnection: async () => connection, query: async (sql
       form_snapshot: { sourceMaterial: '原始材料', interviewText: '原有采访', writingRequirements: '保持原语气',
         selectedPhotos: [{ id: 101, faceNames: ['不可从任务记录恢复的识别字段'] }] } }]];
   }
+  if ((workspaceId === 301 || workspaceId === 303) && sql.includes('AS photoContextTail')) return [[{}]];
   if (id === 201 && sql.includes('FROM ai_jobs')) {
     return [[{ id: 301, user_id: 7, organization_id: 10, channel_key: 'press_release', status: 'succeeded' }]];
   }
@@ -57,7 +58,7 @@ mock('../db', { pool: { getConnection: async () => connection, query: async (sql
   }
   if (id === 203 && sql.includes('FROM ai_jobs')) {
     return [[{ id: 303, user_id: 7, unit_id: 2, organization_id: 10, channel_key: 'wechat_article', status: 'succeeded',
-      options: discarded ? '{"wechatDraftDiscarded":1}' : {} }]];
+      discardFlags: discarded ? '[1,1]' : null }]];
   }
   if (id?.[0] === 303 && sql.includes('FROM ai_results')) {
     return [[{ job_id: 303, title: '待恢复的稿件', markdown: '# 待恢复的稿件\n\n正文。' }]];

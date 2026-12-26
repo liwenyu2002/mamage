@@ -1,5 +1,6 @@
 // AI 新闻任务（ai_jobs / ai_results / ai_job_batches / org_presets）dao。
 // 权限与错误码留在 routes/ai_news.js。
+const { LIVE_RECIPIENT_GRANT } = require('./internal_shares');
 async function insertJob(db, { userId, projectId, unitId, organizationId, model, prompt, options, clientRequestId }) {
   const [result] = await db.query(
     'INSERT INTO ai_jobs (user_id, project_id, unit_id, status, model, prompt_text, options, client_request_id, organization_id, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NOW())',
@@ -27,6 +28,12 @@ async function listLatestJobResults(db, jobIds) {
   return rows;
 }
 
+async function hasJobResults(db, jobIds) {
+  if (!jobIds.length) return false;
+  const [rows] = await db.query('SELECT 1 FROM ai_results WHERE job_id IN (?) LIMIT 1', [jobIds]);
+  return rows.length > 0;
+}
+
 async function findJobForReferences(db, { jobId, userId }) {
   const [rows] = await db.query(
     `SELECT j.user_id, j.unit_id, j.organization_id, j.project_id, j.prompt_text, j.options,
@@ -34,11 +41,6 @@ async function findJobForReferences(db, { jobId, userId }) {
        JOIN ai_job_batches b ON b.id = j.batch_id AND b.user_id = j.user_id
         AND b.organization_id = j.organization_id AND b.unit_id <=> j.unit_id
       WHERE j.id = ? AND j.user_id = ? LIMIT 1`, [jobId, userId]);
-  return rows && rows.length ? rows[0] : null;
-}
-
-async function findBatch(db, batchId) {
-  const [rows] = await db.query('SELECT * FROM ai_job_batches WHERE id = ?', [batchId]);
   return rows && rows.length ? rows[0] : null;
 }
 
@@ -53,9 +55,14 @@ async function findBatchProgress(db, batchId) {
   return rows[0] || null;
 }
 
-async function listBatchJobProgress(db, batchId) {
+async function listBatchJobProgress(db, batchId, { recovering = false } = {}) {
+  // Two paths retain the JSON number type across mysql2 and SQLite.
+  const recoveryFlags = recovering ? `, CASE WHEN channel_key = 'wechat_article' AND JSON_VALID(options)
+    THEN JSON_EXTRACT(options, '$.wechatDraftDiscarded', '$.wechatDraftDiscarded') END AS discardFlags,
+    CASE WHEN channel_key = 'wechat_article' AND JSON_VALID(options)
+    THEN JSON_EXTRACT(options, '$.reviewCredits', '$.contentTemplate.reviewCredits') END AS reviewFlags` : '';
   const [rows] = await db.query(
-    `SELECT id, user_id, organization_id, unit_id, channel_key, status, created_at, started_at, finished_at, error, failure_code, retry_count
+    `SELECT id, user_id, organization_id, unit_id, channel_key, status, created_at, started_at, finished_at, error, failure_code, retry_count${recoveryFlags}
        FROM ai_jobs WHERE batch_id = ? ORDER BY id ASC`, [batchId]);
   return rows || [];
 }
@@ -68,14 +75,59 @@ async function listNewsPhotoOcr(db, photoIds, organizationId) {
   return rows;
 }
 
-async function findBatchDraftMaterial(db, batchId) {
-  const [rows] = await db.query('SELECT form_snapshot, selected_photo_ids FROM ai_job_batches WHERE id = ?', [batchId]);
+async function findBatchSourceProjection(db, batchId, { userId, organizationId, unitId }) {
+  const [rows] = await db.query(
+    `SELECT JSON_EXTRACT(form_snapshot, '$.newsSourceScope') AS newsSourceScope,
+            CASE WHEN JSON_CONTAINS_PATH(form_snapshot, 'one', '$.activitySources')
+              THEN JSON_ARRAY(JSON_EXTRACT(form_snapshot, '$.activitySources')) END AS activitySourceFlags,
+            project_id, selected_photo_ids
+       FROM ai_job_batches WHERE id = ? AND user_id = ? AND organization_id = ? AND unit_id <=> ?`,
+    [batchId, userId, organizationId, unitId]);
   return rows[0] || null;
+}
+
+async function findBatchDraftMaterial(db, batchId, { userId, organizationId, unitId }, { omitActivityMaterial = false } = {}) {
+  const snapshot = omitActivityMaterial
+    ? "JSON_REMOVE(form_snapshot, '$.sourceMaterial', '$.activitySources', '$.usedReferenceArticles')"
+    : 'form_snapshot';
+  const [rows] = await db.query(
+    `SELECT ${snapshot} AS form_snapshot, selected_photo_ids
+       FROM ai_job_batches WHERE id = ? AND user_id = ? AND organization_id = ? AND unit_id <=> ?`,
+    [batchId, userId, organizationId, unitId]);
+  return rows[0] || null;
+}
+
+async function findLegacyBatchSourceJob(db, batchId, jobId, { userId, organizationId, unitId }, photoContextMarker) {
+  const [rows] = await db.query(
+    `SELECT project_id, options,
+            CASE WHEN CHAR_LENGTH(SUBSTRING_INDEX(prompt_text, ?, -1)) < CHAR_LENGTH(prompt_text)
+              THEN SUBSTRING_INDEX(prompt_text, ?, -1) END AS photoContextTail
+       FROM ai_jobs WHERE id = ? AND batch_id = ? AND user_id = ? AND organization_id = ? AND unit_id <=> ?`,
+    [photoContextMarker, photoContextMarker, jobId, batchId, userId, organizationId, unitId]);
+  return rows[0] || null;
+}
+
+async function listNewsSourceAlbums(db, albumIds, organizationId) {
+  const [rows] = await db.query(
+    'SELECT id, unit_id, restricted_to_user_id FROM projects WHERE id IN (?) AND organization_id = ?',
+    [albumIds, organizationId]);
+  return rows;
+}
+
+async function listSharedNewsSourceAlbumIds(db, albumIds, { orgId, unitId, userId }) {
+  const [rows] = await db.query(
+    `SELECT DISTINCT s.project_id AS id FROM internal_shares s
+       WHERE s.organization_id = ? AND s.target_unit_id = ?
+         AND (s.target_user_id IS NULL OR s.target_user_id = ?)
+         AND s.share_type = 'album' AND s.mode IN ('read', 'collaborate') AND s.project_id IN (?)
+         AND ${LIVE_RECIPIENT_GRANT}`, [orgId, unitId, userId, albumIds]);
+  return rows;
 }
 
 async function findJobReviewCredits(db, jobId, { userId, organizationId, unitId }) {
   const [rows] = await db.query(
-    `SELECT JSON_EXTRACT(options, '$.reviewCredits', '$.contentTemplate.reviewCredits') AS reviewCredits
+    `SELECT CASE WHEN JSON_VALID(options)
+              THEN JSON_EXTRACT(options, '$.reviewCredits', '$.contentTemplate.reviewCredits') END AS reviewCredits
        FROM ai_jobs WHERE id = ? AND user_id = ? AND organization_id = ? AND unit_id <=> ?`,
     [jobId, userId, organizationId, unitId]);
   return rows[0]?.reviewCredits;
@@ -202,8 +254,10 @@ async function requeueJob(db, jobId, retryCount) {
 }
 
 module.exports = {
-  insertJob, findJob, findLatestResult, listLatestJobResults, findJobForReferences, findBatch, listBatchJobs,
-  findBatchProgress, listBatchJobProgress, findBatchDraftMaterial, findLegacyJobActivitySources, findJobReviewCredits,
+  insertJob, findJob, findLatestResult, listLatestJobResults, findJobForReferences, listBatchJobs,
+  findBatchProgress, listBatchJobProgress, hasJobResults, findBatchSourceProjection, findBatchDraftMaterial,
+  findLegacyBatchSourceJob, findLegacyJobActivitySources, findJobReviewCredits,
+  listNewsSourceAlbums, listSharedNewsSourceAlbumIds,
   listPresets, listForbiddenWords, finishBatch, requeueJob, listRecoverableWechatDrafts, discardRecoverableWechatDraft,
   findNewsJobReceipt, insertNewsJobReceipt, hasLegacyGenerateKey, blockNewsRetry, startNewsDispatch, failNewsJob,
 };

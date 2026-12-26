@@ -30,10 +30,9 @@ async function forPhotos(db, ctx, photoIds, { requireAll = false } = {}) {
 }
 
 // Keep the checked archive and its limitations identical in the writer and the fact checker.
-async function archivedSource(db, ctx, eventId, assetId) {
-  const saved = await dao.confirmedText(db, ctx.scope, eventId, assetId);
-  if (!saved) return null;
-  return originalText(saved);
+async function archivedSources(db, ctx, eventId, assetIds) {
+  const rows = await dao.confirmedTexts(db, ctx.scope, eventId, assetIds);
+  return new Map(rows.map(saved => [Number(saved.assetId), originalText(saved)]));
 }
 
 function originalText(saved) {
@@ -85,4 +84,4 @@ async function material(db, ctx, eventId, query = {}) {
     ...(versioned && { version: sourceVersion(event, asset, textDigest(asset.archiveText), textDigest(asset.revisionText)) }) };
 }
 
-module.exports = { forPhotos, material, archivedSource };
+module.exports = { forPhotos, material, archivedSources };

@@ -4002,11 +4002,12 @@ async function main() {
           else if (name === 'draftRecovery' && ['/api/ai/news/batches/501', '/api/ai/news/batches/502'].includes(p)) {
             const batchId = Number(p.split('/').at(-1));
             const recovering = url.searchParams.get('recover') === '1';
+            if (recovering) assert.equal(url.searchParams.get('summary'), '1');
             const ready = batchId === 501;
             if (ready && !recovering && recoveryPolls++ === 0) return route.fulfill({ status: 500, json: { message: 'Temporary status failure' } });
             const status = ready ? 'succeeded' : 'running';
             data = { batchId, status, createdAt: '2026-11-24T11:00:00Z', jobs: [{ jobId: batchId + 100, channelKey: 'wechat_article', status,
-              result: ready ? { title: '从线上找回的稿件', photos: [{ id: 101, url: null }], markdown: '# 从线上找回的稿件\n\n正文。\n\n![活动](PHOTO:101)' } : null }],
+              result: ready && !recovering ? { title: '从线上找回的稿件', photos: [{ id: 101, url: null }], markdown: '# 从线上找回的稿件\n\n正文。\n\n![活动](PHOTO:101)' } : null }],
               ...(recovering ? { recovery: { form: { sourceMaterial: '原始活动材料' }, selectedPhotoIds: ready ? [101] : [] } } : {}) };
           }
           else if (name === 'sentFolderSummary' && p === '/api/internal-shares/sent') {

@@ -29,10 +29,19 @@ mock('../lib/workspace_access', {
   resolveWorkspace: async req => req.workspace,
 });
 const router = require('../routes/ai_news');
+const { requireProjectAccess } = require('../lib/workspace_access');
+const { assertNewsSourceAccess } = require('../lib/news_activity_evidence');
 
 function setup(t) {
   const db = new DatabaseSync(':memory:');
   db.function('NOW', () => new Date().toISOString());
+  db.function('CHAR_LENGTH', value => value?.length ?? null);
+  db.function('SUBSTRING_INDEX', (value, separator, count) => {
+    assert.equal(count, -1);
+    return value == null ? null : value.split(separator).at(-1);
+  });
+  db.function('JSON_CONTAINS_PATH', (document, mode, path) =>
+    Number(Boolean(document) && Object.hasOwn(JSON.parse(document), path.slice(2))));
   t.after(() => db.close());
   db.exec(`
     CREATE TABLE users (id INTEGER, role TEXT);
@@ -61,10 +70,11 @@ function setup(t) {
     ALTER TABLE ai_jobs ADD COLUMN created_at TEXT DEFAULT 'job time';
     ALTER TABLE ai_jobs ADD COLUMN options TEXT;
     ALTER TABLE ai_jobs ADD COLUMN prompt_text TEXT;
+    ALTER TABLE ai_jobs ADD COLUMN project_id INTEGER;
     ALTER TABLE ai_jobs ADD COLUMN failure_code TEXT;
     ALTER TABLE ai_jobs ADD COLUMN dispatch_started_at TEXT;
     CREATE TABLE org_presets (org_id INTEGER, is_default INTEGER, forbidden_words TEXT);
-    CREATE TABLE projects (id INTEGER, unit_id INTEGER, restricted_to_user_id INTEGER);
+    CREATE TABLE projects (id INTEGER, unit_id INTEGER, restricted_to_user_id INTEGER, organization_id INTEGER DEFAULT 10, admin_id INTEGER);
     CREATE TABLE photos (id INTEGER, project_id INTEGER, organization_id INTEGER, photographer_id INTEGER, unit_id INTEGER,
       url TEXT, playback_url TEXT, type TEXT, ocr_text TEXT);
     INSERT INTO photos VALUES (42, NULL, 10, 7, 20, 'allowed.jpg', NULL, 'image', NULL);
@@ -152,12 +162,13 @@ test('batch polling reads latest channel results together and preserves missing 
 
 test('three unchanged progress polls read only scope and status metadata', async t => {
   const queue = setup(t);
+  queue.db.exec(`UPDATE ai_job_batches SET form_snapshot='{"newsSourceScope":{"photoIds":[],"albumIds":[]}}' WHERE id=1`);
   let legacy;
   for (let i = 0; i < 3; i++) {
     legacy = await poll('1');
     assert.equal(legacy.statusCode, 200);
   }
-  assert.equal(queue.sqlReads.length, 18);
+  assert.equal(queue.sqlReads.length, 24);
   assert.equal(queue.evidenceReads, 3);
   assert.deepEqual(queue.resultReads, [[11, 12, 13], [11, 12, 13], [11, 12, 13]]);
 
@@ -209,6 +220,126 @@ test('progress acknowledgements cannot bypass owner, organization or child job s
   assert.equal((await poll('1', { query })).statusCode, 404);
   assert.deepEqual(queue.resultReads, []);
   assert.equal(queue.evidenceReads, 0);
+});
+
+test('summary skips manuscripts and acknowledged verification batch-checks all eight albums', async t => {
+  const queue = setup(t);
+  const { db, sqlReads } = queue;
+  const manuscript = '应用离线模拟稿件。'.repeat(6400);
+  const sourceMaterial = '活动现场可核对事实。'.repeat(4800);
+  const albumIds = Array.from({ length: 8 }, (_, i) => i + 101);
+  for (const id of albumIds) db.prepare('INSERT INTO projects (id, unit_id) VALUES (?, 20)').run(id);
+  db.prepare('UPDATE ai_job_batches SET form_snapshot=?, selected_photo_ids=NULL WHERE id=2').run(JSON.stringify({
+    sourceMaterial, noteMode: 'recap', reviewCredits: false,
+    newsSourceScope: { albumIds, photoIds: [], faceSearch: false },
+  }));
+  db.prepare('UPDATE ai_results SET markdown=? WHERE job_id=21').run(manuscript);
+  db.exec('UPDATE ai_jobs SET retry_count=2 WHERE id=21');
+
+  const path = { recover: '1', summary: '1' };
+  for (const scope of [{ userId: 8 }, { orgId: 11 }, { unitId: 30 }]) {
+    sqlReads.length = 0;
+    assert.equal((await poll('2', { ...scope, query: path })).statusCode, 404);
+    assert.ok(sqlReads.every(sql => !/form_snapshot|prompt_text|ai_results/.test(sql)));
+  }
+  db.exec('UPDATE ai_jobs SET organization_id=11 WHERE id=21');
+  sqlReads.length = 0;
+  assert.equal((await poll('2', { query: path })).statusCode, 404);
+  assert.ok(sqlReads.every(sql => !/form_snapshot|prompt_text|ai_results/.test(sql)));
+  db.exec('UPDATE ai_jobs SET organization_id=10 WHERE id=21');
+
+  sqlReads.length = 0;
+  const legacy = await poll('2', { query: { recover: '1' } });
+  assert.equal(legacy.statusCode, 200);
+  assert.equal(legacy.body.jobs[0].result.markdown, manuscript);
+  const legacyReadCount = sqlReads.length;
+  sqlReads.length = 0;
+  const summary = await poll('2', { query: { ...path, received: '21' } });
+  assert.equal(summary.statusCode, 200);
+  assert.deepEqual(summary.body, {
+    ...legacy.body, jobs: [{ ...legacy.body.jobs[0], result: null }],
+  });
+  assert.equal(summary.body.jobs[0].retryCount, 2);
+  assert.ok(sqlReads.length < legacyReadCount);
+  assert.equal(sqlReads.filter(sql => sql.includes('FROM projects')).length, 1);
+  assert.ok(sqlReads.every(sql => !/ai_results|org_presets|prompt_text/.test(sql)));
+
+  sqlReads.length = 0;
+  for (let i = 0; i < 3; i++) {
+    const verified = await poll('2', { query: { progress: '1', verifySources: '1', received: '21' } });
+    assert.equal(verified.body.jobs[0].result, null);
+    assert.equal(verified.body.jobs[0].errorCode, undefined);
+  }
+  assert.equal(sqlReads.length, 18);
+  assert.equal(sqlReads.filter(sql => sql.includes('FROM projects')).length, 3);
+  assert.equal(sqlReads.filter(sql => sql.includes('AS activitySourceFlags')).length, 3);
+  assert.ok(sqlReads.every(sql => !/AS form_snapshot|prompt_text|ai_results|org_presets/.test(sql)));
+
+  db.exec('UPDATE projects SET restricted_to_user_id=8 WHERE id=108');
+  sqlReads.length = 0;
+  const revoked = await poll('2', { query: { progress: '1', verifySources: '1' } });
+  assert.equal(revoked.statusCode, 200);
+  assert.equal(revoked.body.jobs[0].result, null);
+  assert.equal(revoked.body.jobs[0].sourceKind, 'gallery');
+  assert.equal(revoked.body.jobs[0].retryable, false);
+  assert.ok(sqlReads.every(sql => !/AS form_snapshot|ai_results|org_presets/.test(sql)));
+});
+
+test('batched album verification preserves individual album ACLs and live recipient grants', async t => {
+  const queue = setup(t);
+  queue.db.exec(`
+    CREATE TABLE internal_shares (id INTEGER, organization_id INTEGER, project_id INTEGER, share_type TEXT,
+      mode TEXT, source_unit_id INTEGER, target_unit_id INTEGER, target_user_id INTEGER, folder_share_id INTEGER,
+      revoked_at TEXT, expires_at TEXT);
+    CREATE TABLE internal_share_items (share_id INTEGER, photo_id INTEGER);
+    CREATE TABLE folder_shares (id INTEGER, organization_id INTEGER, source_unit_id INTEGER, target_unit_id INTEGER,
+      target_user_id INTEGER, mode TEXT, revoked_at TEXT, expires_at TEXT);
+    INSERT INTO projects (id, unit_id, restricted_to_user_id, organization_id)
+      VALUES (1,20,NULL,10),(2,30,NULL,10),(3,30,NULL,10),(4,30,NULL,10),(5,30,8,10),(6,NULL,NULL,11),
+             (7,30,NULL,10),(8,NULL,NULL,10),(9,30,NULL,10);
+    INSERT INTO internal_shares VALUES
+      (1,10,2,'album','read',30,20,NULL,NULL,NULL,NULL),
+      (2,10,3,'album','collaborate',30,20,7,1,NULL,NULL),
+      (3,10,4,'album','read',30,20,8,NULL,NULL,NULL),
+      (4,10,5,'album','read',30,20,7,NULL,NULL,NULL),
+      (5,10,7,'collection','read',30,20,7,NULL,NULL,NULL),
+      (6,10,9,'album','read',30,20,7,NULL,NULL,'2000-01-01');
+    INSERT INTO folder_shares VALUES (1,10,30,20,7,'collaborate',NULL,NULL);
+  `);
+  const db = { query: queue.query };
+  const workspace = { orgId: 10, unitId: 20, userId: 7, enabled: true, role: 'contributor' };
+  const readBatch = (w, albumIds) => assertNewsSourceAccess(db, w, { sources: { photoIds: [], albumIds } });
+  await readBatch(workspace, [1, 2, 3, 8]);
+  assert.equal(queue.sqlReads.length, 2, 'one project query and one grant query');
+  for (const w of [workspace, { ...workspace, collegeAdmin: true }, { ...workspace, enabled: false, unitId: null }]) {
+    for (const id of [1, 2, 3, 4, 5, 6, 7, 8, 9, 99]) {
+      const individuallyAllowed = await requireProjectAccess({ workspace: w }, id, 'read', db).then(() => true, () => false);
+      const batchAllowed = await readBatch(w, [id]).then(() => true, error => {
+        assert.equal(error.kind, 'gallery');
+        return false;
+      });
+      assert.equal(batchAllowed, individuallyAllowed, `album ${id} / ${JSON.stringify(w)}`);
+    }
+  }
+  queue.db.exec("UPDATE folder_shares SET revoked_at='2026-01-01' WHERE id=1");
+  await assert.rejects(readBatch(workspace, [1, 2, 3, 8]), { kind: 'gallery' });
+});
+
+test('legacy source verification uses the saved photo context tail', async t => {
+  const queue = setup(t);
+  const { db, sqlReads } = queue;
+  db.exec(`INSERT INTO projects (id, unit_id, restricted_to_user_id) VALUES (77,20,8);
+    UPDATE ai_job_batches SET selected_photo_ids=NULL WHERE id=2`);
+  const context = { version: 1, photos: [], albums: [{ id: 77 }] };
+  db.prepare('UPDATE ai_jobs SET prompt_text=? WHERE id=21').run(
+    '旧材料正文。'.repeat(8000) + '\n<<<SRC photo_context>>>\n' + JSON.stringify(context) + '\n<<<END photo_context>>>',
+  );
+  const response = await poll('2', { query: { progress: '1', verifySources: '1', received: '21' } });
+  assert.equal(response.statusCode, 200);
+  assert.equal(response.body.jobs[0].sourceKind, 'gallery');
+  assert.equal(response.body.jobs[0].result, null);
+  assert.equal(sqlReads.filter(sql => sql.includes('AS photoContextTail')).length, 1);
+  assert.ok(sqlReads.every(sql => !/AS form_snapshot|ai_results|org_presets/.test(sql)));
 });
 
 test('recovery keeps legacy WeChat opt-outs without returning job options or modifying saved drafts', async t => {
@@ -288,7 +419,7 @@ test('a concurrent retry cannot overwrite a job already claimed by the worker', 
 test('batch delivery and edited review use only currently readable gallery image OCR', async t => {
   const queue = setup(t);
   queue.db.exec(`
-    INSERT INTO projects VALUES (1, 20, NULL);
+    INSERT INTO projects (id, unit_id, restricted_to_user_id) VALUES (1, 20, NULL);
     DELETE FROM photos WHERE id=42;
     INSERT INTO photos VALUES
       (42, 1, 10, 7, 20, 'allowed.jpg', NULL, 'image', '到场人数120人。不可回传的 OCR 原文。'),

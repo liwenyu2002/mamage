@@ -207,7 +207,7 @@ test('news tracking and recovery hooks', { timeout: 35000 }, async t => {
     let requests = 0;
     const page = await pageFor(t, async (route, url) => {
       if (url.pathname.endsWith('/recoverable-drafts')) return route.fulfill({ json: { items: [] } });
-      assert.equal(url.search, '?recover=1');
+      assert.equal(url.search, '?recover=1&summary=1', 'recover the form without another full copy of each result');
       requests++;
       opened.resolve();
       await release.promise;

@@ -53,7 +53,8 @@ function retryJob(jobId, headers, draftKey, expectedRetryCount) {
 // 查询批次状态（含每个渠道 job 的状态与已完成的结果），用于 2.5s 轮询。
 // resp: { batchId, status, jobs: [{ jobId, channelKey, status, error, result }] }
 async function getBatch(batchId, options = {}) {
-  const data = options.recover ? { recover: 1 } : options.progress
+  // The editor receives any missing results on the first authorized progress read.
+  const data = options.recover ? { recover: 1, summary: 1 } : options.progress
     ? { progress: 1, verifySources: options.verifySources ? 1 : undefined,
       received: options.received?.length ? options.received.join(',') : undefined } : undefined;
   return request(`/api/ai/news/batches/${encodeURIComponent(batchId)}`, {

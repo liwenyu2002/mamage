@@ -18,7 +18,7 @@ const { getNewsGenerationAvailability, WECHAT_PHOTO_EVIDENCE_MESSAGE, NEWS_CHANN
 const quota = require('../lib/ai_quota');
 const { checkAndReserveQuota } = quota;
 const { checkFacts, checkForbiddenWords, generateCaptions, hasDraftQuantity } = require('../lib/news_fact_check');
-const { loadActivityEvidence, selectedSources, explicitActivitySources, assertNewsSourceAccess, snapshotNewsSources, readJobNewsSources,
+const { loadActivityEvidence, selectedSources, explicitActivitySources, assertNewsSourceAccess, snapshotNewsSources, readJobNewsSources, PHOTO_CONTEXT_MARKER,
   assertJobActivitySources, ACTIVITY_SOURCE_UNAVAILABLE } = require('../lib/news_activity_evidence');
 const { checkActivityClaims } = require('../lib/news_activity_claims');
 const { normalizeContentTemplate, omitReviewPlaceholders } = require('../lib/wechat_content_template');
@@ -856,11 +856,7 @@ router.delete('/recoverable-drafts/:batchId', requirePermission('ai.generate'), 
 });
 
 function isRecoverableWechatJob(job) {
-  if (job.channel_key !== 'wechat_article') return false;
-  try {
-    const options = typeof job.options === 'string' ? JSON.parse(job.options) : job.options;
-    return options?.wechatDraftDiscarded !== 1;
-  } catch (_) { return true; }
+  return job.channel_key === 'wechat_article' && readJsonColumn(job.discardFlags, [])?.[0] !== 1;
 }
 
 function batchRecovery(formSnapshot, storedIds, jobRows, reviewCredits, sourceError) {
@@ -903,65 +899,79 @@ router.get('/batches/:batchId', requirePermission('ai.generate'), async (req, re
     if (!id) return res.status(400).json({ code: 4001, message: 'invalid batch id' });
 
     const recovering = req.query?.recover === '1';
+    const summaryOnly = recovering && req.query.summary === '1';
     const progressOnly = !recovering && req.query?.progress === '1';
-    const batch = progressOnly ? await aiNewsDao.findBatchProgress(pool, id) : await aiNewsDao.findBatch(pool, id);
+    const batch = await aiNewsDao.findBatchProgress(pool, id);
     if (!batch) return res.status(404).json({ code: 4041, message: 'batch not found' });
 
     const workspace = await resolveWorkspace(req);
     const scope = newsScope(req, workspace);
     if (!ownsNewsRecord(batch, scope)) return res.status(404).json({ code: 4041, message: 'batch not found' });
 
-    const jobRows = progressOnly ? await aiNewsDao.listBatchJobProgress(pool, id) : await aiNewsDao.listBatchJobs(pool, id);
+    const jobRows = await aiNewsDao.listBatchJobProgress(pool, id, { recovering });
     if (jobRows.some(job => !ownsNewsRecord(job, scope)) || (recovering && !jobRows.some(isRecoverableWechatJob))) {
       return res.status(404).json({ code: 4041, message: 'batch not found' });
     }
 
-    let resultJobs = jobRows;
+    let resultJobs = summaryOnly ? [] : jobRows;
     if (progressOnly) {
       const received = typeof req.query.received === 'string' ? req.query.received.split(',').map(value => value.trim()) : [];
       const receivedIds = new Set(received);
       resultJobs = jobRows.filter(job => job.status === 'succeeded' && !receivedIds.has(String(job.id)));
     }
-    const resultRows = await aiNewsDao.listLatestJobResults(pool, resultJobs.map(job => job.id));
-    const resultsByJobId = new Map(resultRows.map(result => [String(result.job_id), result]));
+    const resultJobIds = resultJobs.map(job => job.id);
 
-    // Reopening a draft verifies access even for results already on the device.
-    // Do not re-send or re-check the entire text of an acknowledged article.
-    const verifySources = recovering || resultRows.length > 0 || (progressOnly && req.query.verifySources === '1');
-    const material = progressOnly && verifySources ? await aiNewsDao.findBatchDraftMaterial(pool, id) : batch;
-    if (!material) return res.status(404).json({ code: 4041, message: 'batch not found' });
-    const formSnapshot = readJsonColumn(material.form_snapshot, {}) || {};
+    // A legacy response can include an earlier result even after a failed retry.
+    // Probe for it without fetching its text before verifying the saved sources.
+    const verifySources = recovering || (progressOnly && req.query.verifySources === '1') ||
+      resultJobs.some(job => job.status === 'succeeded') || await aiNewsDao.hasJobResults(pool, resultJobIds);
+    const sourceProjection = verifySources ? await aiNewsDao.findBatchSourceProjection(pool, id, scope) : null;
+    if (verifySources && !sourceProjection) return res.status(404).json({ code: 4041, message: 'batch not found' });
+
     const sourceError = verifySources ? await unavailableNewsSources(async () => {
-      if (formSnapshot.newsSourceScope) {
-        await assertNewsSourceAccess(pool, workspace, { activitySources: formSnapshot.activitySources, sources: formSnapshot.newsSourceScope });
+      const [activitySources] = readJsonColumn(sourceProjection.activitySourceFlags, []) || [];
+      const sources = readJsonColumn(sourceProjection.newsSourceScope, null);
+      if (sources) {
+        await assertNewsSourceAccess(pool, workspace, { activitySources, sources });
       } else if (jobRows.length) {
-        const record = progressOnly ? await aiNewsDao.findJob(pool, jobRows[0].id) : jobRows[0];
-        if (!ownsNewsRecord(record, scope)) throw new Error('Missing scoped legacy job');
+        const record = await aiNewsDao.findLegacyBatchSourceJob(pool, id, jobRows[0].id, scope, PHOTO_CONTEXT_MARKER);
+        if (!record) throw new Error('Missing scoped legacy job');
         const options = readJsonColumn(record.options, {});
         await assertNewsSourceAccess(pool, workspace, {
-          activitySources: formSnapshot.activitySources ?? options?.activitySources,
-          sources: readJobNewsSources(record, options, recoveryPhotoIds(material.selected_photo_ids)),
+          activitySources: activitySources ?? options?.activitySources,
+          sources: readJobNewsSources({
+            project_id: record.project_id ?? sourceProjection.project_id,
+            prompt_text: record.photoContextTail == null ? null : PHOTO_CONTEXT_MARKER + record.photoContextTail,
+          }, options, recoveryPhotoIds(sourceProjection.selected_photo_ids)),
         });
       }
     }) : null;
+
+    const resultRows = verifySources && !sourceError ? await aiNewsDao.listLatestJobResults(pool, resultJobIds) : [];
+    const resultsByJobId = new Map(resultRows.map(result => [String(result.job_id), result]));
+    const material = recovering || resultRows.length ? await aiNewsDao.findBatchDraftMaterial(pool, id, scope, {
+      omitActivityMaterial: sourceError?.kind === 'activity' || sourceError?.kind === 'scope',
+    }) : null;
+    if ((recovering || resultRows.length) && !material) {
+      return res.status(404).json({ code: 4041, message: 'batch not found' });
+    }
+    const formSnapshot = readJsonColumn(material?.form_snapshot, {}) || {};
     const wechatJob = jobRows.find(job => job.channel_key === 'wechat_article');
-    const wechatOptions = readJsonColumn(wechatJob?.options, {});
-    let reviewCredits = typeof formSnapshot.reviewCredits === 'boolean' ? formSnapshot.reviewCredits
-      : wechatOptions?.reviewCredits ?? wechatOptions?.contentTemplate?.reviewCredits;
-    // Progress reads omit job options. Look up legacy flags only while delivering a WeChat result.
-    if (progressOnly && typeof reviewCredits !== 'boolean' && resultsByJobId.has(String(wechatJob?.id))) {
-      const flags = readJsonColumn(await aiNewsDao.findJobReviewCredits(pool, wechatJob.id, scope), []);
+    let reviewCredits = formSnapshot.reviewCredits;
+    if (wechatJob && typeof reviewCredits !== 'boolean' && (recovering || resultsByJobId.has(String(wechatJob.id)))) {
+      const flags = readJsonColumn(recovering ? wechatJob.reviewFlags
+        : await aiNewsDao.findJobReviewCredits(pool, wechatJob.id, scope), []);
       if (Array.isArray(flags)) reviewCredits = flags.find(flag => typeof flag === 'boolean');
     }
     const personNames = toNameList(formSnapshot.confirmedParticipantNames || []);
-    const preset = !progressOnly || resultRows.some(result => result.markdown)
+    const preset = jobRows.some(job => job.status === 'succeeded' && resultsByJobId.get(String(job.id))?.markdown)
       ? await aiNewsDao.findDefaultPresetForbiddenWords(pool, batch.organization_id) : null;
     const forbiddenWords = readJsonColumn(preset?.forbidden_words, []);
 
     const jobs = [];
     let evidence, photoOcr, selectedPhotoIds;
     for (const job of jobRows) {
-      const result = sourceError ? null : resultsByJobId.get(String(job.id));
+      const result = resultsByJobId.get(String(job.id));
       const markdown = result?.markdown && job.channel_key === 'wechat_article' && reviewCredits === false
         ? omitReviewPlaceholders(result.markdown) : result?.markdown;
 

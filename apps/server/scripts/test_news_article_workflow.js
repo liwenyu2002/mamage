@@ -13,6 +13,8 @@ function mock(name, exports) {
 function createDatabase() {
   const db = new DatabaseSync(':memory:');
   db.function('NOW', () => new Date().toISOString());
+  db.function('JSON_CONTAINS_PATH', (document, mode, path) =>
+    Number(Boolean(document) && Object.hasOwn(JSON.parse(document), path.slice(2))));
   db.exec(`
     CREATE TABLE users (id INTEGER PRIMARY KEY, role TEXT, organization_id INTEGER,
       active_unit_id INTEGER, view_organization_photos INTEGER, name TEXT);
@@ -53,7 +55,9 @@ function createDatabase() {
 
   let receiptGate, receiptsContested = 0;
   const sourceQueries = [];
+  const sqlReads = [];
   async function query(sql, values = []) {
+    if (sql.startsWith('SELECT')) sqlReads.push(sql);
     if (sql.includes('visible ON visible.id=e.id')) sourceQueries.push(values);
     const lists = values.filter(Array.isArray).values();
     const expanded = sql
@@ -125,7 +129,7 @@ function createDatabase() {
       return connection;
     },
   };
-  return { db, pool, locks, sourceQueries, receiptsContested: () => receiptsContested,
+  return { db, pool, locks, sourceQueries, sqlReads, receiptsContested: () => receiptsContested,
     holdReceiptReads() { receiptGate = { calls: 0, ...Promise.withResolvers() }; },
   };
 }
@@ -141,7 +145,7 @@ async function until(check, description) {
 }
 
 async function createWorkflow(t) {
-  const { db, pool, locks, sourceQueries, holdReceiptReads, receiptsContested } = createDatabase();
+  const { db, pool, locks, sourceQueries, sqlReads, holdReceiptReads, receiptsContested } = createDatabase();
   const modelCalls = [];
   const modelEnvironment = {
     AI_TEXT_API_KEY: 'test-fixture',
@@ -247,7 +251,7 @@ async function createWorkflow(t) {
     return { ...response.body, byChannel: new Map(response.body.jobs.map(job => [job.channelKey, job])) };
   }
   return {
-    db, locks, worker, modelCalls, request, poll, socialReply, wechatReply, sourceQueries, holdReceiptReads, receiptsContested,
+    db, locks, worker, modelCalls, request, poll, socialReply, wechatReply, sourceQueries, sqlReads, holdReceiptReads, receiptsContested,
     recoverWeibo() { weiboRecovery = 1; },
     failWeiboFormat() { weiboRecovery = 0; },
     startWorker() { leader = true; worker.start(); },
@@ -689,6 +693,15 @@ test('HTTP matrix work reaches the model per channel and polling exposes only ge
     assert.equal(revoked.body.jobs[0].retryable, false);
     assert.equal(revoked.body.jobs[0].result, null);
     assert.doesNotMatch(JSON.stringify(revoked.body), /只有导入报道的正文|off-link/);
+    const readStart = fixture.sqlReads.length;
+    const withdrawnSummary = await request(`/batches/${reportBatch.body.batchId}?recover=1&summary=1`);
+    assert.equal(withdrawnSummary.status, 200);
+    assert.deepEqual(withdrawnSummary.body.recovery.form, {
+      sourceMaterial: '', activitySources: [], highlights: '保留独立手填要点。',
+    });
+    const reads = fixture.sqlReads.slice(readStart);
+    assert.ok(reads.some(sql => sql.includes("JSON_REMOVE(form_snapshot, '$.sourceMaterial'")));
+    assert.ok(reads.every(sql => !/SELECT form_snapshot|ai_results|org_presets|archiveText/.test(sql)));
     const withdrawn = await request(`/batches/${reportBatch.body.batchId}?recover=1`);
     assert.equal(withdrawn.status, 200);
     assert.equal(withdrawn.body.recovery.sourceStatus, 'unavailable');

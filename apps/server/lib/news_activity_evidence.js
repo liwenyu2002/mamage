@@ -2,16 +2,17 @@
 // Evidence is read once per check (once per batch response across all channels).
 const { withTransaction } = require('./db_transaction');
 const { scopeFor } = require('./wechat_monitor_store');
-const { resolveWorkspace, WorkspaceAccessError, requirePhotosAccess, requireProjectAccess } = require('./workspace_access');
+const { resolveWorkspace, WorkspaceAccessError, requirePhotosAccess, positiveId } = require('./workspace_access');
 const { getFacePermissions } = require('./face_access');
-const { workspacePermission } = require('./access_policy');
+const { unitRoleAllows, workspacePermission } = require('./access_policy');
 const { readJsonColumn } = require('./json_column');
-const { visibleConfirmedSources } = require('./queries/activity_writing');
-const { findLegacyJobActivitySources } = require('./queries/ai_news');
+const { linkedSources, visibleConfirmedSources } = require('./queries/activity_writing');
+const { findLegacyJobActivitySources, listNewsSourceAlbums, listSharedNewsSourceAlbumIds } = require('./queries/ai_news');
 const { findRequestUser } = require('./queries/users');
-const { detail } = require('./activity_assets');
-const { forPhotos, archivedSource } = require('./activity_writing');
+const { getEvent } = require('./activity_assets');
+const { forPhotos, archivedSources } = require('./activity_writing');
 
+const PHOTO_CONTEXT_MARKER = '\n<<<SRC photo_context>>>\n';
 const MAX_REPORTS = 6;
 const MAX_CHARS = 20000;
 const positive = value => (typeof value === 'string' || typeof value === 'number') &&
@@ -64,7 +65,7 @@ function snapshotNewsSources(photoContext, selectedPhotos = [], projectId) {
 }
 
 function legacyPhotoContext(prompt) {
-  const section = '\n<<<SRC photo_context>>>\n';
+  const section = PHOTO_CONTEXT_MARKER;
   const start = typeof prompt === 'string' ? prompt.lastIndexOf(section) : -1;
   if (start < 0 || !prompt.endsWith('\n<<<END photo_context>>>')) return null;
   const context = readJsonColumn(prompt.slice(start + section.length, -'\n<<<END photo_context>>>'.length), null);
@@ -77,13 +78,44 @@ function readJobNewsSources(job, options, oldPhotoIds = []) {
     [...(options?.selectedPhotos || []), ...oldPhotoIds.map(id => ({ id }))], job.project_id);
 }
 
+async function assertNewsSourceAlbums(db, workspace, albumIds) {
+  if (!albumIds.length) return;
+  if (albumIds.some(id => !positive(id))) throw sourceUnavailable('gallery');
+  const ids = [...new Set(albumIds.map(Number))];
+  const albums = await listNewsSourceAlbums(db, ids, workspace.orgId);
+  if (albums.length !== ids.length) throw sourceUnavailable('gallery');
+
+  // Match canAccessProject's read policy. Only live album shares can grant
+  // access here. Collection shares apply to a photo, not to its album.
+  const sharedIds = [];
+  for (const album of albums) {
+    const unitId = positiveId(album.unit_id);
+    if (!workspace.enabled) {
+      if (unitId) throw sourceUnavailable('gallery');
+      continue;
+    }
+    if (workspace.collegeAdmin) continue;
+    const restrictedUserId = positiveId(album.restricted_to_user_id);
+    if (restrictedUserId && restrictedUserId !== workspace.userId) {
+      throw sourceUnavailable('gallery');
+    }
+    if (unitId && !(unitId === workspace.unitId && unitRoleAllows(workspace.role, 'read'))) {
+      sharedIds.push(Number(album.id));
+    }
+  }
+  if (sharedIds.length && (!workspace.unitId ||
+      (await listSharedNewsSourceAlbumIds(db, sharedIds, workspace)).length !== sharedIds.length)) {
+    throw sourceUnavailable('gallery');
+  }
+}
+
 async function assertNewsSourceAccess(db, workspace, { activitySources, sources }) {
   await assertActivitySources(db, workspace, explicitActivitySources(activitySources));
   if (!sources) return;
   const req = { workspace };
   try {
     if (sources.photoIds.length) await requirePhotosAccess(req, sources.photoIds, 'read', db);
-    for (const id of sources.albumIds) await requireProjectAccess(req, id, 'read', db);
+    await assertNewsSourceAlbums(db, workspace, sources.albumIds);
     if (sources.faceSearch && !(await getFacePermissions(workspace, db)).search) throw sourceUnavailable('gallery');
   } catch (error) {
     if (error instanceof WorkspaceAccessError && error.status < 500) throw sourceUnavailable('gallery');
@@ -145,15 +177,19 @@ async function evidenceFor(db, ctx, refs, photoIds) {
     if (!matches.events.length) return null;
     eventId = matches.events[0].id;
   }
-  const event = await detail(db, ctx, eventId);
-  const linked = event.assets.filter(asset => asset.state === 'linked');
-  const assets = refs.length ? refs.slice(0, MAX_REPORTS).map(ref =>
-    linked.find(a => Number(a.id) === ref.assetId && a.url === ref.url)) : linked.slice(0, MAX_REPORTS);
+  const event = await getEvent(db, ctx, eventId);
+  const wanted = refs.slice(0, MAX_REPORTS);
+  const linked = await linkedSources(db, ctx.scope, eventId, wanted.length
+    ? { assetIds: wanted.map(ref => ref.assetId) }
+    : { limit: MAX_REPORTS + 1 });
+  const assets = wanted.length ? wanted.map(ref =>
+    linked.find(asset => Number(asset.id) === ref.assetId && asset.url === ref.url)) : linked.slice(0, MAX_REPORTS);
+  const eligible = assets.filter(asset => asset && (wanted.length || !asset.stale));
+  const savedByAsset = await archivedSources(db, ctx, eventId, eligible.map(asset => Number(asset.id)));
   const reports = [];
-  let incomplete = (refs.length || linked.length) > MAX_REPORTS;
-  for (const asset of assets) {
-    if (!asset || (!refs.length && asset.stale)) { incomplete = true; continue; }
-    const saved = await archivedSource(db, ctx, eventId, asset.id);
+  let incomplete = (refs.length || linked.length) > MAX_REPORTS || eligible.length !== assets.length;
+  for (const asset of eligible) {
+    const saved = savedByAsset.get(Number(asset.id));
     if (!saved) { incomplete = true; continue; }
     const text = (saved.hasOriginal ? saved.original : asset.summary || '').trim();
     if (!text) { incomplete = true; continue; }
@@ -183,4 +219,4 @@ async function loadActivityEvidence(pool, req, form, photoIds, batch) {
 }
 
 module.exports = { loadActivityEvidence, evidenceFor, selectedSources, explicitActivitySources, assertActivitySources,
-  assertJobActivitySources, assertNewsSourceAccess, snapshotNewsSources, readJobNewsSources, ACTIVITY_SOURCE_UNAVAILABLE };
+  assertJobActivitySources, assertNewsSourceAccess, snapshotNewsSources, readJobNewsSources, PHOTO_CONTEXT_MARKER, ACTIVITY_SOURCE_UNAVAILABLE };

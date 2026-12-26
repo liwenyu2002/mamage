@@ -36,10 +36,11 @@ const reviewJoins = `LEFT JOIN activity_intel_reviews ir ON ir.asset_id=a.id
     LEFT JOIN activity_intel_articles ia ON ia.id=ir.intel_id AND ia.scope_key=e.scope_key`;
 
 // Never resolve an unpinned URL to today's article, even for a local monitor.
-async function confirmedText(db, scope, eventId, assetId) {
-  const [rows] = await db.query(`SELECT a.source_url AS url, ${texts}, c.partial ${confirmed} ${archiveJoin}
-    WHERE ${linked} AND a.id=?`, [scope, eventId, assetId]);
-  return rows[0];
+async function confirmedTexts(db, scope, eventId, assetIds) {
+  if (!assetIds.length) return [];
+  const [rows] = await db.query(`SELECT a.id AS assetId, a.source_url AS url, ${texts}, c.partial ${confirmed} ${archiveJoin}
+    WHERE ${linked} AND a.id IN (?)`, [scope, eventId, assetIds]);
+  return rows;
 }
 
 async function confirmedMaterial(db, scope, eventId, assetId, { digestOnly = false } = {}) {
@@ -50,9 +51,13 @@ async function confirmedMaterial(db, scope, eventId, assetId, { digestOnly = fal
   return rows[0];
 }
 
-async function linkedSources(db, scope, eventId) {
+async function linkedSources(db, scope, eventId, { assetIds, limit } = {}) {
+  if (assetIds && !assetIds.length) return [];
+  const filter = assetIds ? ' AND a.id IN (?)' : '';
+  const max = limit === undefined ? '' : ' LIMIT ?';
   const [rows] = await db.query(`SELECT ${materialFields} ${confirmed} ${reviewJoins}
-    WHERE ${linked} ORDER BY a.published_at DESC,a.id DESC`, [scope, eventId]);
+    WHERE ${linked}${filter} ORDER BY a.published_at DESC,a.id DESC${max}`,
+    [scope, eventId, ...(assetIds ? [assetIds] : []), ...(limit === undefined ? [] : [limit])]);
   return rows;
 }
 
@@ -64,4 +69,4 @@ async function visibleConfirmedSources(db, { scope, workspace }, { eventIds, ass
   return rows;
 }
 
-module.exports = { visiblePhotos, confirmedText, confirmedMaterial, linkedSources, visibleConfirmedSources };
+module.exports = { visiblePhotos, confirmedTexts, confirmedMaterial, linkedSources, visibleConfirmedSources };

@@ -33,6 +33,7 @@ server_regressions=(
   apps/server/scripts/test_auth_identity_queries.js
   apps/server/scripts/test_faces_query_scope.js
   apps/server/scripts/test_news_article_workflow.js
+  apps/server/scripts/test_news_recovery_evidence.js
   apps/server/scripts/test_news_channel_capabilities.js
   apps/server/scripts/test_news_preview_renderer.js
   apps/server/scripts/test_photo_delivery_integration.js

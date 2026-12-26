@@ -27,24 +27,34 @@ test('a batch and an edited draft use the same authorized evidence, including ti
     INSERT INTO activity_assets(id,event_id,channel,title,source_url,url_hash,state)
       VALUES(1,1,'公众号','共青团春山学院第一次代表大会胜利召开',?,'1','linked');
     INSERT INTO activity_article_archives(asset_id,blocks,plain_text) VALUES (1,'[]',?);
-    CREATE TABLE ai_job_batches(id INT,user_id INT,unit_id INT,organization_id INT,status TEXT,form_snapshot JSON,selected_photo_ids JSON);
-    INSERT INTO ai_job_batches VALUES(1,7,20,10,'succeeded',?,'[]');
-    CREATE TABLE ai_jobs(id INT,batch_id INT,user_id INT,unit_id INT,organization_id INT,channel_key TEXT,status TEXT);
-    INSERT INTO ai_jobs VALUES(1,1,7,20,10,'press_release','succeeded'),(2,1,7,20,10,'wechat_article','succeeded');
+    CREATE TABLE ai_job_batches(id INT,user_id INT,unit_id INT,organization_id INT,project_id INT,
+      status TEXT,form_snapshot JSON,selected_photo_ids JSON,created_at DATETIME DEFAULT CURRENT_TIMESTAMP);
+    INSERT INTO ai_job_batches(id,user_id,unit_id,organization_id,status,form_snapshot,selected_photo_ids)
+      VALUES(1,7,20,10,'succeeded',?,'[]');
+    CREATE TABLE ai_jobs(id INT,batch_id INT,user_id INT,unit_id INT,organization_id INT,project_id INT,
+      channel_key TEXT,status TEXT,options JSON,prompt_text TEXT,created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+      started_at DATETIME,finished_at DATETIME,error TEXT,failure_code VARCHAR(64),retry_count INT NOT NULL DEFAULT 0);
+    INSERT INTO ai_jobs(id,batch_id,user_id,unit_id,organization_id,channel_key,status,options)
+      VALUES(1,1,7,20,10,'press_release','succeeded',NULL),
+            (2,1,7,20,10,'wechat_article','succeeded','{"reviewCredits":false}');
     CREATE TABLE IF NOT EXISTS org_presets(org_id INT,is_default INT,forbidden_words JSON);
     CREATE TABLE ai_results(id INT,job_id INT,title TEXT,markdown TEXT,subtitle TEXT,placeholders JSON,extra JSON);
     INSERT INTO ai_results (id,job_id,title,markdown) VALUES(1,1,?,?),(2,2,?,?)`,
   [url, text, JSON.stringify(form), title, markdown, title, markdown]);
 
-  async function invoke(path, body, space = workspace) {
+  async function invoke(path, body, space = workspace, query = {}) {
     const handler = router.stack.find(layer => layer.route?.path === path).route.stack.at(-1).handle;
     const res = { statusCode: 200, status(code) { this.statusCode = code; return this; }, json(data) { this.data = data; },
       set(name, value) { this[name] = value; return this; } };
-    await handler({ user: { id: 7 }, workspace: space, body, params: { batchId: '1' }, query: {} }, res);
+    await handler({ user: { id: 7 }, workspace: space, body, params: { batchId: '1' }, query }, res);
     assert.equal(res['Cache-Control'], 'private, no-store');
     return res;
   }
-  const poll = async space => (await invoke('/batches/:batchId', {}, space)).data.jobs;
+  const poll = async () => {
+    const response = await invoke('/batches/:batchId', {});
+    assert.equal(response.statusCode, 200, JSON.stringify(response.data));
+    return response.data.jobs;
+  };
   const jobs = await poll();
   assert.equal(jobs.length, 2);
   for (const { result } of jobs) {
@@ -54,6 +64,11 @@ test('a batch and an edited draft use the same authorized evidence, including ti
     assert.ok(result.factCheck.issues.every(issue => issue.assetId === 1 && issue.evidence));
     assert.doesNotMatch(JSON.stringify(result), /未引用的存档详情/);
   }
+  const summary = await invoke('/batches/:batchId', {}, workspace, { recover: '1', summary: '1' });
+  assert.equal(summary.statusCode, 200, JSON.stringify(summary.data));
+  assert.deepEqual(summary.data.jobs, jobs.map(job => ({ ...job, result: null })));
+  assert.deepEqual(summary.data.recovery.form, { ...form, reviewCredits: false });
+
   const edited = (await invoke('/check', { title, markdown, photoIds: [30], form: { activity: { reports: [{ text: '伪造证据' }] } } })).data;
   assert.equal(edited.activity.mode, 'photos');
   assert.deepEqual(edited.issues, jobs[0].result.factCheck.issues);
