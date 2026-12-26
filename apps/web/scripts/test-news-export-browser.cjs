@@ -9,11 +9,12 @@ const webpack = require('webpack');
 const root = path.resolve(__dirname, '..');
 const { chromium } = createRequire(path.join(root, '../server/package.json'))('playwright');
 
-test('article exports retain numbering, links and signed gallery image URLs', async t => {
+test('article exports retain tables, numbering, links and signed gallery image URLs', async t => {
   const output = await fs.mkdtemp(path.join(os.tmpdir(), 'mamage-news-export-'));
   t.after(() => fs.rm(output, { recursive: true, force: true }));
   const entry = {
     word: './src/utils/newsWordExport.js',
+    preview: './src/utils/newsArticlePreview.js',
     text: './src/utils/newsPlainText.js',
     wechat: './src/wechat/wechatExport.js',
   };
@@ -35,23 +36,24 @@ test('article exports retain numbering, links and signed gallery image URLs', as
     await page.goto(origin);
     for (const name of Object.keys(entry)) await page.addScriptTag({ path: path.join(output, name + '.js') });
 
+    async function exportWord(params) {
+      const [bytes, download] = await Promise.all([
+        page.evaluate(async data => {
+          const blob = await word.exportNewsDocx({ title: '新闻稿', ...data });
+          return Array.from(new Uint8Array(await blob.arrayBuffer()));
+        }, params),
+        page.waitForEvent('download'),
+      ]);
+      assert.equal(download.suggestedFilename(), '新闻稿.docx');
+      const zip = await JSZip.loadAsync(Buffer.from(bytes));
+      return Promise.all(['document.xml', 'numbering.xml', '_rels/document.xml.rels']
+        .map(file => zip.file('word/' + file).async('string')));
+    }
+
     await t.test('Word writes native numbering and hyperlink relationships', async () => {
       const html = '<ol start="3"><li><p>先看 <a href="/source?a=1&amp;b=2">活动链接</a>。</p>'
         + '<ol type="I" start="8"><li>子项</li></ol><p>续段</p></li><li>第二项</li><li value="7">指定序号</li></ol>'
         + '<p><a href="javascript:void(0)">普通文本</a> <a href="mailto:editor@example.invalid">编辑邮箱</a></p>';
-      async function exportWord(params) {
-        const [bytes, download] = await Promise.all([
-          page.evaluate(async data => {
-            const blob = await word.exportNewsDocx({ title: '新闻稿', ...data });
-            return Array.from(new Uint8Array(await blob.arrayBuffer()));
-          }, params),
-          page.waitForEvent('download'),
-        ]);
-        assert.equal(download.suggestedFilename(), '新闻稿.docx');
-        const zip = await JSZip.loadAsync(Buffer.from(bytes));
-        return Promise.all(['document.xml', 'numbering.xml', '_rels/document.xml.rels']
-          .map(file => zip.file('word/' + file).async('string')));
-      }
       const [doc, numbering, relations] = await exportWord({ html });
       const indicators = [...doc.matchAll(/<w:numId w:val="(\d+)"\/>/g)].map(match => match[1]);
       assert.equal(indicators.length, 4);
@@ -70,6 +72,85 @@ test('article exports retain numbering, links and signed gallery image URLs', as
       assert.equal((markdownDoc.match(/<w:numPr>/g) || []).length, 2);
       assert.match(markdownNumbering, /<w:start w:val="5"\/>/);
       assert.match(markdownRelations, /https:\/\/example\.invalid\/a_\(1\)/);
+    });
+
+    await t.test('Word exports the brief preview as one native table with an editable header and body', async () => {
+      const longText = '现场工作简报记录1234567890'.repeat(45);
+      const markdown = [
+        '汇总开始。', '',
+        '| 环节 | 人数 | 备注 |',
+        '| --- | ---: | --- |',
+        '| 签到 | 12 | ' + longText + '<br>另起一行 |',
+        '| 分组 | 0 | |', '',
+        '汇总结束。',
+      ].join('\n');
+      const html = await page.evaluate(markdown => preview.renderNewsPreviewHtml(markdown, '', [], []), markdown);
+      assert.match(html, /<table>/);
+      const [doc] = await exportWord({ html });
+      const result = await page.evaluate(xml => {
+        const tree = new DOMParser().parseFromString(xml, 'application/xml');
+        const ns = tree.documentElement.namespaceURI;
+        const find = (node, name) => Array.from(node.getElementsByTagNameNS(ns, name));
+        const text = node => find(node, 't').map(el => el.textContent).join('');
+        const [body] = find(tree, 'body');
+        const [table] = find(body, 'tbl');
+        if (!table) return null;
+        const rows = find(table, 'tr');
+        return {
+          tableCount: find(body, 'tbl').length,
+          blockOrder: Array.from(body.children, el => el === table ? '表格' : text(el)).filter(Boolean),
+          gridColumns: find(table, 'gridCol').length,
+          layout: find(table, 'tblLayout')[0]?.getAttributeNS(ns, 'type'),
+          headerRows: rows.map(row => find(row, 'tblHeader').length),
+          boldHeaders: find(rows[0], 'tc').map(cell => find(cell, 'b').length),
+          numericAlignment: find(find(rows[1], 'tc')[1], 'jc')[0]?.getAttributeNS(ns, 'val'),
+          cells: rows.map(row => find(row, 'tc').map(text)),
+          wrap: { breaks: find(table, 'br').length, noWrap: find(table, 'noWrap').length, fixedRowHeight: find(table, 'trHeight').length },
+        };
+      }, doc);
+      assert.deepEqual(result, {
+        tableCount: 1, blockOrder: ['新闻稿', '汇总开始。', '表格', '汇总结束。'],
+        gridColumns: 3, layout: 'fixed', headerRows: [1, 0, 0], boldHeaders: [1, 1, 1], numericAlignment: 'right',
+        cells: [['环节', '人数', '备注'], ['签到', '12', longText + '另起一行'], ['分组', '0', '']],
+        wrap: { breaks: 1, noWrap: 0, fixedRowHeight: 0 },
+      });
+    });
+
+    await t.test('Word preserves merged cells, links, lists and signed photos in and around a table', async () => {
+      const pixel = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAACklEQVR4nGMAAQAABQABDQottAAAAABJRU5ErkJggg==', 'base64');
+      const photoUrl = origin + '/api/image/1.png?e=1&s=fixture';
+      const imageRequests = [];
+      await page.route(photoUrl, route => {
+        imageRequests.push(route.request().url());
+        return route.fulfill({ contentType: 'image/png', body: pixel });
+      });
+      try {
+        const html = '<ol start="3"><li>表前编号</li></ol>'
+          + '<table><caption>表格说明</caption><thead><tr><th colspan="3">表头</th></tr></thead>'
+          + '<tbody><tr><td>一列</td><td rowspan="2"><a href="/source?item=2">原文链接</a></td>'
+          + '<td><figure><img src="/api/image/1.png?e=1&amp;s=fixture"><figcaption>表内图说</figcaption></figure></td></tr>'
+          + '<tr><td>一列续行</td><td><ol start="5"><li>表内编号</li></ol></td></tr></tbody></table>'
+          + '<figure><img src="/api/image/1.png?e=1&amp;s=fixture"><figcaption>表后图说</figcaption></figure>';
+        const [doc, numbering, relations] = await exportWord({ html });
+        const tableXml = /<w:tbl>.*?<\/w:tbl>/s.exec(doc)?.[0];
+        assert.ok(tableXml);
+        assert.match(tableXml, /<w:gridSpan w:val="3"/);
+        assert.match(tableXml, /<w:vMerge w:val="restart"/);
+        assert.match(tableXml, /一列续行.*?<w:vMerge w:val="continue".*?表内编号/s);
+        assert.match(tableXml, /<w:hyperlink\b.*?原文链接/s);
+        assert.match(tableXml, /<w:drawing>.*?表内图说/s);
+        assert.match(doc, /表前编号.*?表格说明.*?<w:tbl>.*?<\/w:tbl>.*?<w:drawing>.*?表后图说/s);
+        for (const label of ['表格说明', '表内图说', '表后图说', '原文链接']) {
+          assert.equal(doc.split(label).length - 1, 1, label);
+        }
+        assert.equal((doc.match(/<w:drawing>/g) || []).length, 2);
+        assert.equal((doc.match(/<w:numPr>/g) || []).length, 2);
+        assert.match(numbering, /<w:startOverride w:val="5"\/>/);
+        assert.match(relations, /https:\/\/export-fixture\.invalid\/source\?item=2/);
+        assert.deepEqual(imageRequests, [photoUrl, photoUrl]);
+      } finally {
+        await page.unroute(photoUrl);
+      }
     });
 
     await t.test('plain text keeps link labels and destinations, drops complete image tokens', async () => {

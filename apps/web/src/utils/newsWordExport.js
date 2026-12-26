@@ -18,6 +18,11 @@ import {
   HeadingLevel,
   AlignmentType,
   LineRuleType,
+  Table,
+  TableCell,
+  TableLayoutType,
+  TableRow,
+  WidthType,
 } from 'docx';
 
 // ---------- 中文印刷字号 → docx half-point 换算（docx size 单位是半磅） ----------
@@ -44,6 +49,8 @@ const GRAY = '808080';
 // 96dpi），所以把契约里的“宽度 ≤550pt”换算成像素上限再传给 docx。
 const PX_PER_PT = 96 / 72;
 const MAX_IMAGE_WIDTH_PX = Math.round(550 * PX_PER_PT);
+const PAGE_CONTENT_WIDTH = 11906 - 2 * 1440; // docx 默认 A4 页面，单位为 twip
+const CELL_PADDING = 120;
 
 // ============================================================
 // 1. 纯解析逻辑：markdown → blocks（DOM 无关，selfcheck 直接验证）
@@ -118,20 +125,22 @@ function wordLink(href) {
 // Read the prepared article in publication order, including inline images and imported figures.
 function articleWordBlocks(html) {
   const root = new DOMParser().parseFromString(html, 'text/html').body;
-  const blocks = [];
   const numbering = [];
+  return { blocks: readWordBlocks(root, numbering), numbering };
+}
+
+function readWordBlocks(root, numbering, inheritedLink, inCell = false) {
+  const blocks = [];
   const paragraph = { type: 'paragraph' };
   let pending = [];
 
   function flush(style, includeMarker = false) {
     const runs = pending;
     pending = [];
-    while (runs.length && !runs[0].text.trim()) runs.shift();
-    while (runs.length && !runs.at(-1).text.trim()) runs.pop();
-    if (runs.length) {
-      runs[0].text = runs[0].text.trimStart();
-      runs.at(-1).text = runs.at(-1).text.trimEnd();
-    }
+    while (runs.length && !runs[0].lineBreak && !runs[0].text.trim()) runs.shift();
+    while (runs.length && !runs.at(-1).lineBreak && !runs.at(-1).text.trim()) runs.pop();
+    if (runs[0]?.text) runs[0].text = runs[0].text.trimStart();
+    if (runs.at(-1)?.text) runs.at(-1).text = runs.at(-1).text.trimEnd();
     const { item, ...blockStyle } = style;
     if (!runs.length && !(includeMarker && item && !item.emitted)) return;
     const reference = item && !item.emitted ? item.reference : undefined;
@@ -142,7 +151,7 @@ function articleWordBlocks(html) {
   function visit(node, style, list, href) {
     if (node.nodeType === 3) {
       const text = node.textContent;
-      if (pending.length && pending.at(-1).href === href) pending.at(-1).text += text;
+      if (pending.length && !pending.at(-1).lineBreak && pending.at(-1).href === href) pending.at(-1).text += text;
       else pending.push({ text, href });
       return;
     }
@@ -183,6 +192,13 @@ function articleWordBlocks(html) {
       flush(itemStyle, true);
       return;
     }
+    if (tag === 'TABLE') {
+      flush(style, true);
+      if (node.caption) blocks.push(...readWordBlocks(node.caption, numbering, href, inCell));
+      const table = readWordTable(node, numbering, href);
+      if (table.columnCount) blocks.push(table);
+      return;
+    }
     if (tag === 'IMG') {
       flush(style, true);
       const figure = node.closest('figure');
@@ -194,23 +210,59 @@ function articleWordBlocks(html) {
       return;
     }
     if (tag === 'FIGCAPTION' && node.parentElement?.querySelectorAll('img').length === 1) return;
-    if (tag === 'BR') { flush(style); return; }
+    if (tag === 'BR') {
+      if (inCell) pending.push({ lineBreak: true });
+      else flush(style);
+      return;
+    }
     if (tag === 'PRE') {
       flush(style, true);
       for (const text of node.textContent.trimEnd().split('\n')) blocks.push({ type: 'paragraph', text });
       return;
     }
-    const isBlock = /^(?:H[1-6]|P|DIV|SECTION|BLOCKQUOTE|FIGURE|FIGCAPTION|TR)$/.test(tag);
+    const isBlock = /^(?:H[1-6]|P|DIV|SECTION|BLOCKQUOTE|FIGURE|FIGCAPTION)$/.test(tag);
     if (isBlock) flush(style);
     const blockStyle = /^H[1-6]$/.test(tag) && !style.item ? { type: 'heading', level: Number(tag[1]) } : style;
     for (const child of node.childNodes) visit(child, blockStyle, list, href);
     if (isBlock) flush(blockStyle);
-    else if (tag === 'TD' || tag === 'TH') pending.push({ text: '\t' });
   }
 
-  visit(root, paragraph);
+  for (const child of root.childNodes) visit(child, paragraph, undefined, inheritedLink);
   flush(paragraph);
-  return { blocks, numbering };
+  return blocks;
+}
+
+function readWordTable(table, numbering, href) {
+  const occupiedUntil = [];
+  let columnCount = 0;
+  let leadingHeader = true;
+  const rows = Array.from(table.rows, (row, rowIndex) => {
+    const header = row.parentElement.tagName === 'THEAD'
+      || (row.cells.length > 0 && Array.from(row.cells).every(cell => cell.tagName === 'TH'));
+    leadingHeader &&= header;
+    const sectionRows = row.parentElement.rows;
+    const rowsLeft = sectionRows.length - (rowIndex - sectionRows[0].rowIndex);
+    let column = 0;
+    const cells = Array.from(row.cells, cell => {
+      while (occupiedUntil[column] > rowIndex) column++;
+      const columnSpan = cell.colSpan;
+      const rowSpan = Math.min(cell.rowSpan || rowsLeft, rowsLeft);
+      if (rowSpan > 1) {
+        for (let index = column; index < column + columnSpan; index++) occupiedUntil[index] = rowIndex + rowSpan;
+      }
+      const align = (cell.style.textAlign || cell.getAttribute('align') || '').toLowerCase();
+      const result = {
+        column, columnSpan, rowSpan, header: cell.tagName === 'TH',
+        alignment: ['left', 'center', 'right'].includes(align) ? align : undefined,
+        blocks: readWordBlocks(cell, numbering, href, true),
+      };
+      column += columnSpan;
+      return result;
+    });
+    columnCount = Math.max(columnCount, column);
+    return { cells, header: leadingHeader };
+  });
+  return { type: 'table', rows, columnCount };
 }
 
 // ============================================================
@@ -242,11 +294,11 @@ async function fetchDocxImage(url) {
   } finally { URL.revokeObjectURL(objectUrl); }
 }
 
-function scaleToMaxWidth(width, height) {
-  if (!width || !height) return { width: MAX_IMAGE_WIDTH_PX, height: Math.round(MAX_IMAGE_WIDTH_PX * 0.6) };
-  if (width <= MAX_IMAGE_WIDTH_PX) return { width, height };
-  const ratio = MAX_IMAGE_WIDTH_PX / width;
-  return { width: MAX_IMAGE_WIDTH_PX, height: Math.round(height * ratio) };
+function scaleToMaxWidth(width, height, maxWidth) {
+  if (!width || !height) return { width: maxWidth, height: Math.round(maxWidth * 0.6) };
+  if (width <= maxWidth) return { width, height };
+  const ratio = maxWidth / width;
+  return { width: maxWidth, height: Math.max(1, Math.round(height * ratio)) };
 }
 
 function resolveImageSource(block, photosMap) {
@@ -271,28 +323,31 @@ function sanitizeFileName(name) {
 // ============================================================
 
 function wordRuns(block, style) {
-  return (block.runs || [{ text: block.text }]).map(({ text, href }) => {
+  return (block.runs || [{ text: block.text }]).map(({ text, href, lineBreak }) => {
+    if (lineBreak) return new TextRun({ break: 1, ...style });
     if (!href) return new TextRun({ text, ...style });
     return new ExternalHyperlink({ link: href, children: [new TextRun({ text, ...style, style: 'Hyperlink' })] });
   });
 }
 
-function headingParagraph(block) {
+function headingParagraph(block, { alignment } = {}) {
   const levelMap = { 1: HeadingLevel.HEADING_1, 2: HeadingLevel.HEADING_2, 3: HeadingLevel.HEADING_3 };
   const sizeMap = { 1: pt(18), 2: pt(16), 3: pt(14) };
   return new Paragraph({
     heading: levelMap[block.level] || HeadingLevel.HEADING_3,
+    alignment,
     spacing: { before: 240, after: 120 },
     children: wordRuns(block, { bold: true, font: FONT_HEI, size: sizeMap[block.level] || pt(14) }),
   });
 }
 
-function bodyParagraph(block) {
+function bodyParagraph(block, { alignment, header, inCell } = {}) {
   return new Paragraph({
-    spacing: { line: 360, lineRule: LineRuleType.AUTO, after: block.type === 'listItem' ? 60 : 120 },
+    alignment,
+    spacing: { line: 360, lineRule: LineRuleType.AUTO, after: inCell || block.type === 'listItem' ? 60 : 120 },
     numbering: block.reference ? { reference: block.reference, level: 0 } : undefined,
     indent: !block.reference && block.indent ? { left: block.indent } : undefined,
-    children: wordRuns(block, { font: FONT_SONG, size: SIZE_BODY }),
+    children: wordRuns(block, { font: FONT_SONG, size: SIZE_BODY, bold: header }),
   });
 }
 
@@ -304,14 +359,14 @@ function captionParagraph(text) {
   });
 }
 
-async function buildImageParagraphs(block, photosMap, captions, onImageUnavailable) {
+async function buildImageParagraphs(block, { photosMap, captions, onImageUnavailable }, maxWidth = MAX_IMAGE_WIDTH_PX) {
   const src = resolveImageSource(block, photosMap);
   const captionText = (block.photoId != null && captions && captions[block.photoId]) || (block.caption ?? block.alt ?? '');
 
   try {
     if (!src) throw new Error('找不到对应配图');
     const img = await fetchDocxImage(src);
-    const { width, height } = scaleToMaxWidth(img.width, img.height);
+    const { width, height } = scaleToMaxWidth(img.width, img.height, maxWidth);
     const imageParagraph = new Paragraph({
       alignment: AlignmentType.CENTER,
       spacing: { before: 120, after: 60 },
@@ -325,6 +380,51 @@ async function buildImageParagraphs(block, photosMap, captions, onImageUnavailab
     onImageUnavailable?.();
     return [bodyParagraph({ text: '【配图待补：' + (captionText || block.photoId || '未命名') + '】' })];
   }
+}
+
+async function buildWordChildren(blocks, options, cell) {
+  const children = [];
+  for (const block of blocks) {
+    if (block.type === 'table') {
+      children.push(await buildWordTable(block, options, cell?.contentWidth || PAGE_CONTENT_WIDTH));
+    } else if (block.type === 'heading') {
+      children.push(headingParagraph(block, cell));
+    } else if (block.type === 'image') {
+      assertCurrentSession(options.session);
+      const maxWidth = cell && Math.max(1, Math.floor(cell.contentWidth * PX_PER_PT / 20));
+      children.push(...await buildImageParagraphs(block, options, maxWidth));
+    } else {
+      children.push(bodyParagraph(block, cell));
+    }
+  }
+  return children;
+}
+
+async function buildWordTable(block, options, width) {
+  const columnWidths = Array.from({ length: block.columnCount }, (_, index) =>
+    Math.round(width * (index + 1) / block.columnCount) - Math.round(width * index / block.columnCount));
+  const rows = [];
+  for (const row of block.rows) {
+    const cells = [];
+    for (const cell of row.cells) {
+      const cellWidth = columnWidths.slice(cell.column, cell.column + cell.columnSpan).reduce((total, value) => total + value, 0);
+      const contentWidth = Math.max(1, cellWidth - 2 * CELL_PADDING);
+      const alignment = cell.alignment || (cell.header ? AlignmentType.CENTER : undefined);
+      const children = await buildWordChildren(cell.blocks, options, { contentWidth, alignment, header: cell.header, inCell: true });
+      cells.push(new TableCell({
+        children,
+        width: { size: cellWidth, type: WidthType.DXA },
+        columnSpan: cell.columnSpan > 1 ? cell.columnSpan : undefined,
+        rowSpan: cell.rowSpan > 1 ? cell.rowSpan : undefined,
+      }));
+    }
+    rows.push(new TableRow({ children: cells, tableHeader: row.header || undefined }));
+  }
+  return new Table({
+    rows, columnWidths, width: { size: width, type: WidthType.DXA },
+    layout: TableLayoutType.FIXED,
+    margins: { top: 80, bottom: 80, left: CELL_PADDING, right: CELL_PADDING },
+  });
 }
 
 // ============================================================
@@ -370,16 +470,7 @@ async function exportNewsDocx({ title, subtitle, html, markdown, photosMap = {},
     );
   }
 
-  for (const block of blocks) {
-    if (block.type === 'heading') {
-      children.push(headingParagraph(block));
-    } else if (block.type === 'image') {
-      assertCurrentSession(session);
-      children.push(...(await buildImageParagraphs(block, photosMap, captions, onImageUnavailable)));
-    } else {
-      children.push(bodyParagraph(block));
-    }
-  }
+  children.push(...await buildWordChildren(blocks, { photosMap, captions, onImageUnavailable, session }));
 
   if (photographerLine) {
     children.push(

@@ -3426,7 +3426,14 @@ async function main() {
       await more.press('Enter');
       await page.keyboard.press('ArrowDown');
       await page.keyboard.press('Enter');
+      const review = page.getByRole('dialog').filter({ hasText: '核对 Markdown 转出内容' });
+      await review.getByText(/背景图/).waitFor();
+      assert.equal(await page.evaluate(() => window.fixtureMarkdown), undefined, 'wait for consent before dropping a background image');
+      await review.getByRole('button', { name: '复制可转出的内容' }).click();
       await page.waitForFunction(() => window.fixtureMarkdown?.includes('秋日的香山'));
+      const copied = await page.evaluate(() => window.fixtureMarkdown);
+      assert.match(copied, /画册/);
+      assert.doesNotMatch(copied, /\?background/);
       await more.click();
       const files = [], sources = [];
       page.on('download', file => files.push(file));
