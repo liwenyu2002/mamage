@@ -6,7 +6,8 @@ const os = require('node:os');
 const path = require('node:path');
 const { test } = require('node:test');
 const { probeVideo, renderProject } = require('../lib/video_render');
-const { buildOffsets, previewTransitionOpacity, transcriptCaptions, videoCaptionSegments } = require('../lib/editor_shared/videoTimeline.mjs');
+const { buildOffsets, previewTransitionOpacity, tailCaptionRange, transcriptCaptions, videoCaptionSegments } = require('../lib/editor_shared/videoTimeline.mjs');
+const { layoutHardCaptions } = require('../lib/video_caption_layout');
 
 const ffmpeg = process.env.FFMPEG_PATH || 'ffmpeg';
 const ffprobe = process.env.FFPROBE_PATH || 'ffprobe';
@@ -64,6 +65,73 @@ test('overlapping manual captions render the same single-cue intervals as previe
   assert.match(srt, /00:00:00,200 --> 00:00:01,500\r?\n第一段/);
   assert.match(srt, /00:00:01,500 --> 00:00:01,800\r?\n部分重叠段落/);
   assert.doesNotMatch(srt, /被覆盖的段落/);
+});
+
+test('portrait MP4 keeps a long title and a legacy rounded tail caption in its original text track', async t => {
+  const outputPath = path.join(workDir(t), 'long-title.mp4');
+  const title = '现场标题与完整正文'.repeat(18) + 'ICAIS2026InternationalConferenceOnAppliedIntelligentSystems';
+  const captions = [
+    { at: 0, end: 1.5, text: title },
+    { at: 3, duration: 3.5, text: '片尾字幕原文' },
+  ];
+  const duration = 3.003;
+  assert.deepEqual(tailCaptionRange(3, 2.8), { start: 2.8, end: 3 });
+  assert.equal(tailCaptionRange(3, 2.88), null);
+  assert.deepEqual(tailCaptionRange(0.08), { start: 0, end: 0.08 });
+  const result = await renderProject({ project: { aspectRatio: '9:16', clips: [{ kind: 'blank', outPoint: duration }], captions },
+    assetRows: [], outputPath, options: { ...options, height: 568, burnCaptions: true } });
+  assert.equal(result.captionsBurned, false);
+  assert.match(result.captionWarning, /字幕超出烧录安全区.*已保留完整可选字幕轨/);
+  const srt = execFileSync(ffmpeg, ['-v', 'error', '-i', outputPath, '-map', '0:s:0', '-f', 'srt', 'pipe:1'],
+    { encoding: 'utf8', timeout: 10000 });
+  assert.ok(srt.includes(title));
+  assert.match(srt, /00:00:00,000 --> 00:00:01,500/);
+  assert.match(srt, /00:00:01,503 --> 00:00:03,003\r?\n片尾字幕原文/);
+  assert.equal(captions[1].at, 3, 'legacy draft timing is not overwritten');
+
+  const covered = await renderProject({
+    project: { clips: [{ kind: 'blank', outPoint: duration }],
+      captions: [{ at: 0, end: duration, text: '整段字幕' }, captions[1]] },
+    assetRows: [], outputPath: path.join(path.dirname(outputPath), 'covered.mp4'), options,
+  });
+  assert.match(covered.captionWarning, /片尾字幕被其他字幕覆盖，原文仍在工程/);
+});
+
+test('burn layout fits a title with long tokens without changing the selectable text', () => {
+  const text = '现场标题ICAIS2026InternationalConference';
+  const segments = [{ start: 0, end: 1.5, text }];
+  const layout = layoutHardCaptions(segments, { width: 1080, height: 1920 });
+  assert.ok(layout.fontSize <= 17);
+  assert.ok(layout.segments[0].text.includes('\n'));
+  assert.equal(layout.segments[0].text.replaceAll('\n', ''), text);
+  assert.equal(segments[0].text, text);
+  assert.equal(layoutHardCaptions([{ text: text.repeat(10) }], { width: 1080, height: 1920 }), null);
+});
+
+test('portrait title burning keeps its pixels in the safe area when dependencies are available', async t => {
+  const outputPath = path.join(workDir(t), 'wrapped-title.mp4');
+  const text = '开场标题ICAIS2026Report现场活动记录汇总';
+  const result = await renderProject({
+    project: { clips: [{ kind: 'blank', outPoint: 2 }], captions: [{ at: 0, end: 1.5, text }] },
+    assetRows: [], outputPath, options: { ...options, height: 568, burnCaptions: true },
+  });
+  const srt = execFileSync(ffmpeg, ['-v', 'error', '-i', outputPath, '-map', '0:s:0', '-f', 'srt', 'pipe:1'],
+    { encoding: 'utf8', timeout: 10000 });
+  assert.ok(srt.includes(text));
+  if (!result.captionsBurned) {
+    assert.notEqual(process.env.MAMAGE_REQUIRE_LIBASS_TEST, '1', result.captionWarning);
+    assert.match(result.captionWarning, /缺少.*已保留可选字幕轨/);
+    return;
+  }
+  const pixels = execFileSync(ffmpeg, ['-v', 'error', '-ss', '0.5', '-i', outputPath, '-map', '0:v:0',
+    '-frames:v', '1', '-pix_fmt', 'gray', '-f', 'rawvideo', 'pipe:1'], { timeout: 10000 });
+  const width = 320, height = 568;
+  const bright = [];
+  for (let index = 0; index < pixels.length; index++) {
+    if (pixels[index] > 128) bright.push([index % width, Math.floor(index / width)]);
+  }
+  assert.ok(bright.length > 150);
+  assert.ok(bright.every(([x, y]) => width * 0.1 <= x && x < width * 0.9 && height * 0.07 <= y && y < height * 0.92));
 });
 
 test('export keeps a silent gallery picture from an old draft with an invalid A1 clip', async t => {

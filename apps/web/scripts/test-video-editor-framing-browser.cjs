@@ -719,8 +719,34 @@ test('editor exports mixed album footage and recovers playback and separate plat
     assert.deepEqual(galleryAudioProbes, ['22', '21']);
     await page.getByRole('button', { name: '9:16', exact: true }).click();
     await page.getByLabel('画面构图').selectOption('cover');
-    await page.getByPlaceholder(/添加字幕/).fill('现场采访：原话字幕');
-    await page.getByRole('button', { name: '＋ 字幕', exact: true }).click();
+    const captionInput = page.getByPlaceholder(/添加字幕/);
+    const addCaption = page.getByRole('button', { name: '＋ 字幕', exact: true });
+    const titleCaption = '现场标题与完整正文'.repeat(18) + 'ICAIS2026InternationalConferenceOnAppliedIntelligentSystems';
+    await page.getByRole('button', { name: '回到开头', exact: true }).click();
+    await captionInput.fill(titleCaption);
+    await addCaption.click();
+    for (const width of [390, 1440]) {
+      await page.setViewportSize({ width, height: 900 });
+      const box = page.locator('.ve-preview-caption');
+      assert.equal(await box.textContent(), titleCaption);
+      const geometry = await box.evaluate(element => {
+        const frame = element.closest('.ve-preview').getBoundingClientRect();
+        const bounds = element.getBoundingClientRect();
+        return { inside: bounds.top >= frame.top + .07 * frame.height && bounds.left >= frame.left &&
+          bounds.right <= frame.right && bounds.bottom <= frame.bottom, horizontal: element.scrollWidth > element.clientWidth + 1 };
+      });
+      assert.deepEqual(geometry, { inside: true, horizontal: false });
+      if (width === 390) await page.getByText('字幕超出安全区，可滚动查看全文', { exact: true }).waitFor();
+    }
+    await page.getByRole('button', { name: '到结尾', exact: true }).click();
+    await captionInput.fill('片尾字幕原文');
+    await addCaption.click();
+    assert.equal(await page.locator('.ve-preview-caption').textContent(), '片尾字幕原文');
+    await page.getByRole('button', { name: '到结尾', exact: true }).click();
+    await captionInput.fill('片尾冲突的待编辑文字');
+    await addCaption.click();
+    await page.getByText(/片尾没有足够的空白时间/).waitFor();
+    assert.equal(await captionInput.inputValue(), '片尾冲突的待编辑文字');
     const burnCaptions = page.getByRole('checkbox', { name: '烧录字幕' });
     assert.equal(await burnCaptions.isChecked(), false);
     await burnCaptions.check();
@@ -728,7 +754,12 @@ test('editor exports mixed album footage and recovers playback and separate plat
     await page.getByRole('link', { name: '下载 MP4' }).waitFor();
     assert.deepEqual(savedProject.tracks.find(track => track.id === 'A1').clips.map(clip => clip.sourceId), ['production-42-21']);
     assert.equal(exportOptions.burnCaptions, true);
-    await page.getByText(/已保留.*字幕轨|字幕已烧录/).waitFor();
+    await page.getByText(/字幕超出烧录安全区.*已保留完整可选字幕轨/).waitFor();
+    const srt = execFileSync(ffmpeg, ['-v', 'error', '-i', outputPath, '-map', '0:s:0', '-f', 'srt', 'pipe:1'],
+      { encoding: 'utf8', timeout: 10000 });
+    assert.ok(srt.includes(titleCaption));
+    assert.match(srt, /00:00:04,500 --> 00:00:06,000\r?\n片尾字幕原文/);
+    assert.doesNotMatch(srt, /片尾冲突的待编辑文字/);
     const exported = JSON.parse(execFileSync(process.env.FFPROBE_PATH || 'ffprobe', [
       '-v', 'error', '-select_streams', 'v:0', '-show_entries', 'stream=width,height,duration', '-of', 'json', outputPath,
     ], { encoding: 'utf8', timeout: 10000 })).streams[0];

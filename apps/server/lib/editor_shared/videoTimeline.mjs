@@ -105,9 +105,27 @@ export function videoGain(clip, fallback = 1) {
   return clamp(clip.volume ?? fallback, 0, 4);
 }
 
+export const MIN_CAPTION_DURATION = 0.15;
+const TAIL_CAPTION_DURATION = 1.5;
+const CAPTION_END_ROUNDING = 0.005001;
+
+export function isCaptionAtTail(time, duration) {
+  return duration > 0 && Math.abs(Number(time) - duration) <= CAPTION_END_ROUNDING;
+}
+
+export function tailCaptionRange(duration, occupiedEnd = 0) {
+  const start = Math.max(0, duration - TAIL_CAPTION_DURATION, occupiedEnd);
+  if (duration <= 0 || duration - start + 1e-6 < Math.min(duration, MIN_CAPTION_DURATION)) return null;
+  return { start, end: duration };
+}
+
 export function captionRange(caption, duration) {
+  const requested = Number(caption.at ?? caption.start);
+  if (isCaptionAtTail(requested, duration)) {
+    return tailCaptionRange(duration);
+  }
   const start = clamp(caption.at ?? caption.start, 0, duration);
-  const end = clamp(caption.end ?? start + (Number(caption.duration) || 3.5), Math.min(start + 0.15, duration), duration);
+  const end = clamp(caption.end ?? start + (Number(caption.duration) || 3.5), Math.min(start + MIN_CAPTION_DURATION, duration), duration);
   return { start, end };
 }
 

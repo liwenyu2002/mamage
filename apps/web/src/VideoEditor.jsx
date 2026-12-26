@@ -3,7 +3,7 @@ import { workspaceHeaders } from './utils/workspaceHeaders.mjs';
 import { getVideoTranscript } from '../../server/lib/editor_shared/videoEvidence.mjs';
 import { prepareRoughCutSources } from '../../server/lib/editor_shared/roughCutSources.mjs';
 import VideoTrackEditor from './VideoTrackEditor';
-import { buildOffsets, captionRange, clamp, clipDuration, clipFraming, renderLimitMessage, timelineDuration, timelineItemIndex, trackClips, transcriptCaptions, videoCanvas, videoCaptionSegments } from '../../server/lib/editor_shared/videoTimeline.mjs';
+import { buildOffsets, captionRange, clamp, clipDuration, clipFraming, isCaptionAtTail, renderLimitMessage, tailCaptionRange, timelineDuration, timelineItemIndex, trackClips, transcriptCaptions, videoCanvas, videoCaptionSegments } from '../../server/lib/editor_shared/videoTimeline.mjs';
 import VideoPreview from './VideoPreview';
 import { changedCreationReceipt, createClientRequestId } from './utils/clientRequestId';
 import { downloadBlob } from './utils/downloadBlob.js';
@@ -461,8 +461,9 @@ function ScopedVideoEditor({ userId, workspaceId, IncomingPublication, incoming,
   const activeInfo = offsets[Math.max(0, timelineItemIndex(offsets, playhead))];
   const selectedFraming = clipFraming(selectedClip);
   const selectedSpokenCaption = selectedClip ? spokenCaptions.find(caption => caption.clipId === selectedClip.id) : null;
-  const cue = previewCaptions[timelineItemIndex(previewCaptions, playhead)];
-  const currentCaption = cue && playhead < cue.end ? cue : null;
+  const captionTime = playhead === duration ? Math.max(0, duration - 0.001) : playhead;
+  const cue = previewCaptions[timelineItemIndex(previewCaptions, captionTime)];
+  const currentCaption = cue && captionTime < cue.end ? cue : null;
 
   const seekTo = React.useCallback((next) => {
     setPlayhead(clamp(next, 0, duration || 0));
@@ -660,10 +661,22 @@ function ScopedVideoEditor({ userId, workspaceId, IncomingPublication, incoming,
   const addCaptionAtPlayhead = React.useCallback(() => {
     const text = captionDraft.trim();
     if (!text) return Toast.warning('请输入字幕内容');
+    if (!duration) return Toast.warning('请先加入视频片段，字幕原文已保留在输入框');
+    const atTail = isCaptionAtTail(playhead, duration);
+    const tail = atTail ? tailCaptionRange(duration, previewCaptions.at(-1)?.end) : null;
+    if (atTail && !tail) return Toast.warning('片尾没有足够的空白时间，请移动播放头。字幕原文已保留在输入框');
+    const caption = tail
+      ? { at: tail.start, end: tail.end, duration: tail.end - tail.start }
+      : { at: playhead, duration: 3.5 };
     pushHistory();
-    setCaptions((items) => [...items, { id: uid('caption'), at: Number(playhead.toFixed(2)), duration: 3.5, text }].sort((a, b) => Number(a.at) - Number(b.at)));
+    setCaptions((items) => [...items, { id: uid('caption'), ...caption, text }].sort((a, b) => Number(a.at ?? a.start) - Number(b.at ?? b.start)));
     setCaptionDraft('');
-  }, [captionDraft, playhead, pushHistory]);
+    if (tail) {
+      setIsPlaying(false);
+      seekTo(tail.start);
+      Toast.info('字幕已放在片尾最后一段空白内');
+    }
+  }, [captionDraft, duration, playhead, previewCaptions, pushHistory, seekTo]);
 
   const updateSelectedClip = React.useCallback((patch) => {
     if (!selectedClipId) return;

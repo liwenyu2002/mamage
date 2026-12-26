@@ -1,4 +1,5 @@
-const { clamp, trackClips, buildOffsets, clipDuration, normalizeTransition, clipFraming, videoCanvas, videoGain, transcriptCaptions, videoCaptionSegments, renderLimitMessage } = require('./editor_shared/videoTimeline.mjs');
+const { clamp, trackClips, buildOffsets, clipDuration, normalizeTransition, clipFraming, videoCanvas, videoGain, isCaptionAtTail, tailCaptionRange, transcriptCaptions, videoCaptionSegments, renderLimitMessage } = require('./editor_shared/videoTimeline.mjs');
+const { layoutHardCaptions } = require('./video_caption_layout');
 const fs = require('fs');
 const path = require('path');
 const { spawn, execFile } = require('child_process');
@@ -133,26 +134,24 @@ function srtTime(totalMs) {
   return `${String(hours).padStart(2, '0')}:${String(minutes).padStart(2, '0')}:${String(seconds).padStart(2, '0')},${String(ms).padStart(3, '0')}`;
 }
 
-function captionFileContent(project, offsets) {
-  const segments = videoCaptionSegments(trackClips(project, 'caption'), transcriptCaptions(offsets), offsets.at(-1).end);
+function captionFileContent(segments) {
   const captions = [];
   for (const segment of segments) {
     const start = Math.round(segment.start * 1000);
     const end = Math.round(segment.end * 1000);
     if (start >= end) continue;
-    const text = String(segment.text).replace(/\r\n?/g, '\n').replace(/\n[ \t]*\n+/g, '\n').trim();
-    captions.push(`${captions.length + 1}\n${srtTime(start)} --> ${srtTime(end)}\n${text}\n`);
+    captions.push(`${captions.length + 1}\n${srtTime(start)} --> ${srtTime(end)}\n${segment.text}\n`);
   }
   return captions.join('\n');
 }
 
-async function hardCaptionFilter(content) {
+async function hardCaptionFilter(content, fontSize) {
   const check = { timeout: 5000, maxBuffer: 4 * 1024 * 1024 };
   const { stdout: filters } = await execFileAsync(FFMPEG_PATH, ['-hide_banner', '-filters'], check).catch(() => ({}));
   if (!/^\s*\S+\s+subtitles\s+V->V/m.test(filters || '')) {
     return { warning: '缺少 FFmpeg libass，已保留可选字幕轨' };
   }
-  const required = [...new Set(content.match(/[\p{Script=Han}\u3000-\u303f\uff01-\uff60]/gu) || [])]
+  const required = [...new Set(content.match(/[^\p{White_Space}\p{Default_Ignorable_Code_Point}]/gu) || [])]
     .map(character => character.codePointAt(0).toString(16));
   // Filter by glyph coverage in fontconfig without returning every installed font's charset.
   const fontArgs = ['-f', '%{family[0]}\n'];
@@ -160,7 +159,7 @@ async function hardCaptionFilter(content) {
   const { stdout: fonts } = await execFileAsync('fc-list', fontArgs, check).catch(() => ({}));
   const family = (fonts || '').split('\n').find(name => /^[\w -]+$/.test(name) && /\w/.test(name));
   if (family) {
-    return { filter: `subtitles=filename=captions.srt:force_style='FontName=${family},FontSize=17,MarginV=28'` };
+    return { filter: `subtitles=filename=burn.srt:force_style='FontName=${family},FontSize=${fontSize},MarginL=46,MarginR=46,MarginV=28,WrapStyle=2'` };
   }
   return { warning: '缺少可用字幕字体或中文字形，已保留可选字幕轨' };
 }
@@ -236,19 +235,36 @@ async function renderProject({ project, assetRows, outputPath, options = {}, onP
   if (mixedInputs.length > 1) filters.push(`${mixedInputs.join('')}amix=inputs=${mixedInputs.length}:duration=first:dropout_transition=2:normalize=0[aout]`);
   else filters.push('[amain]anull[aout]');
 
-  const content = captionFileContent(project, offsets);
+  const manualCaptions = trackClips(project, 'caption');
+  const captions = videoCaptionSegments(manualCaptions, transcriptCaptions(offsets), expectedDuration);
+  const segments = captions.map(segment => ({ ...segment,
+    text: String(segment.text).replace(/\r\n?/g, '\n').replace(/\n[ \t]*\n+/g, '\n').trim(),
+  }));
+  const content = captionFileContent(segments);
   const captionDir = content ? fs.mkdtempSync(path.join(path.resolve(path.dirname(outputPath)), 'captions-')) : null;
   const subtitlePath = captionDir && path.join(captionDir, 'captions.srt');
-  let captionWarning;
+  const tailStart = tailCaptionRange(expectedDuration)?.start;
+  const hiddenTail = manualCaptions.some(caption => isCaptionAtTail(caption.at ?? caption.start, expectedDuration) &&
+    String(caption.text || '').trim() && !captions.some(segment => segment.text === caption.text && segment.end > tailStart));
+  const captionWarnings = hiddenTail ? ['片尾字幕被其他字幕覆盖，原文仍在工程'] : [];
   let captionsBurned = false;
   try {
     if (subtitlePath) fs.writeFileSync(subtitlePath, content, 'utf8');
     let captionFilter = 'null';
     if (subtitlePath && options.burnCaptions === true) {
-      const result = await hardCaptionFilter(content);
-      captionFilter = result.filter || 'null';
-      captionWarning = result.warning;
-      captionsBurned = Boolean(result.filter);
+      const layout = layoutHardCaptions(segments, canvas);
+      if (layout) {
+        const result = await hardCaptionFilter(content, layout.fontSize);
+        if (result.filter) {
+          fs.writeFileSync(path.join(captionDir, 'burn.srt'), captionFileContent(layout.segments), 'utf8');
+          captionFilter = result.filter;
+          captionsBurned = true;
+        } else {
+          captionWarnings.push(result.warning);
+        }
+      } else {
+        captionWarnings.push('字幕超出烧录安全区或含复杂标记，已保留完整可选字幕轨');
+      }
     }
     if (signalRef?.canceled) throw new Error('渲染已中止');
     const subtitleInputIndex = clips.length + audioClips.length;
@@ -295,7 +311,8 @@ async function renderProject({ project, assetRows, outputPath, options = {}, onP
   } finally {
     if (captionDir) await fs.promises.rm(captionDir, { recursive: true, force: true }).catch(() => {});
   }
-  return { outputPath, duration: expectedDuration, canvas, captionsBurned, captionWarning, silentGalleryAudioClips };
+  return { outputPath, duration: expectedDuration, canvas, captionsBurned,
+    captionWarning: captionWarnings.join(' · ') || undefined, silentGalleryAudioClips };
 }
 
 module.exports = { probeVideo, renderProject, buildRenderSpec, normalizeProjectClips };

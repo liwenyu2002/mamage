@@ -1,6 +1,7 @@
 import React from 'react';
 import { clamp, clipFraming, clipSourceTime, normalizeTransition, previewTransitionOpacity, timelineItemIndex, videoGain } from '../../server/lib/editor_shared/videoTimeline.mjs';
 import { sharesPreviewClock } from './utils/videoPreviewAudio.mjs';
+import VideoPreviewCaption from './VideoPreviewCaption';
 
 const blank = item => item?.clip.kind === 'blank';
 const failed = media => media?.error && !media.crossOrigin;
@@ -296,7 +297,7 @@ export default React.forwardRef(function VideoPreview({
     })}
     {previewAudio.map(({ key, ...track }) => <PreviewMedia key={key} audio {...track} {...{ context, onLimited }}
       playing={Boolean(playing && clockReady && !masterFailed)} preload={playing ? 'auto' : 'none'} onChange={refresh} />)}
-    {caption && <div className="ve-preview-caption">{caption.text}</div>}
+    {caption && <VideoPreviewCaption text={caption.text} />}
     {!blank(current?.part) && <div className="ve-preview-safe" />}
     {limits.length > 0 && <small className="ve-preview-limits" role="status">{limits.join('；')}</small>}
     {masterFailed && <div className="ve-preview-retry">

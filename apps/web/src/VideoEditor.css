@@ -132,7 +132,13 @@
 .ve-preview-empty strong { color: #c8ceda; }
 .ve-preview-empty small { font-size: 11px; }
 .ve-preview-safe { position: absolute; inset: 7%; border: 1px dashed rgba(255,255,255,.12); pointer-events: none; }
-.ve-preview-caption { position: absolute; left: 12%; right: 12%; bottom: 10%; padding: 7px 12px; color: white; text-align: center; font-size: 19px; font-weight: 700; text-shadow: 0 2px 5px #000, 0 0 2px #000; }
+.ve-preview-caption {
+  position: absolute; left: 12%; right: 12%; bottom: 10%; max-height: 76%; box-sizing: border-box;
+  padding: 7px 12px; overflow: auto; overscroll-behavior: contain; overflow-wrap: anywhere; white-space: pre-wrap;
+  color: white; text-align: center; font-size: 19px; font-weight: 700; text-shadow: 0 2px 5px #000, 0 0 2px #000;
+}
+.ve-preview-caption > span { display: block; }
+.ve-caption-overflow { position: absolute; bottom: 3%; left: 12%; right: 12%; text-align: center; color: white; background: #20242b; border-radius: 4px; }
 .ve-transport { width: min(820px, 94%); min-height: 48px; justify-content: center; gap: 8px; }
 .ve-transport > button { width: 34px; height: 32px; border: 0; border-radius: 7px; color: #b7becc; background: transparent; cursor: pointer; }
 .ve-transport > button:hover { background: rgba(255,255,255,.07); }
