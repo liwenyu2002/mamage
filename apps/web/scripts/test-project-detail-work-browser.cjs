@@ -88,7 +88,7 @@ async function fixture(t, photos, { sections = [], authorReads = false } = {}) {
     if (!cdp) return {};
     const { result } = await cdp.send('Profiler.takePreciseCoverage');
     return Object.fromEntries(['getPhotoTimelineSectionId', 'albumRecommendationScope'].map(name => [
-      name, result.filter(script => script.url.includes('bundle.project-detail.'))
+      name, result.filter(script => script.url.startsWith(origin + '/'))
         .flatMap(script => script.functions).filter(fn => fn.functionName === name)
         .reduce((count, fn) => count + fn.ranges[0].count, 0),
     ]));
@@ -96,44 +96,70 @@ async function fixture(t, photos, { sections = [], authorReads = false } = {}) {
   return { page, authors, counts };
 }
 
-test('timeline selection covers loaded photos beyond the render window and orphaned sections', async t => {
-  const sections = Array.from({ length: 40 }, (_, index) => ({ id: index + 1, name: `环节 ${index + 1}`, sortOrder: index }));
-  const photos = Array.from({ length: 2000 }, (_, index) => photo(index + 1, {
-    timelineSectionId: index === 0 || index === 1999 ? 900 : index === 120 ? null : index % sections.length + 1,
-  }));
-  const { page, counts } = await fixture(t, photos, { sections });
-  await page.goto(origin + '/?projectId=1');
-  const orphan = page.locator('.detail-timeline-section').filter({ has: page.getByText('未归类', { exact: true }) });
-  await card(page, 1).waitFor();
-  const initial = await counts();
-  assert.equal(await card(page, 121).count(), 0);
-  assert.equal(await card(page, 2000).count(), 0);
-  await button(page, '选择').click();
-  const selectAll = orphan.getByRole('checkbox');
-  await selectAll.waitFor();
-  const enteringSelection = await counts();
-  await selectAll.press('Space');
-  const all = orphan.getByRole('checkbox', { name: '取消全选未归类', checked: true });
-  await all.waitFor();
-  const selecting = await counts();
-  if (measure) {
-    t.diagnostic(JSON.stringify({ initial, enteringSelection, selecting }));
-    assert.ok(initial.getPhotoTimelineSectionId >= photos.length && initial.getPhotoTimelineSectionId < photos.length + 100);
-    assert.ok(enteringSelection.getPhotoTimelineSectionId < 100);
-    assert.ok(selecting.getPhotoTimelineSectionId < 100);
-  }
-  const selection = page.getByRole('navigation', { name: '相册底部操作', exact: true });
-  await selection.getByText('已选 3 项', { exact: true }).waitFor();
-  await page.getByRole('button', { name: /加载更多照片/ }).evaluate(control => control.click());
-  await card(page, 121).getByRole('button', { pressed: true }).waitFor();
-  const first = card(page, 1).getByRole('button', { pressed: true });
-  await first.click();
-  assert.equal(await selectAll.evaluate(input => input.indeterminate), true);
-  await selection.getByText('已选 2 项', { exact: true }).waitFor();
-  await selectAll.press('Space');
-  await all.press('Space');
-  assert.equal(await selectAll.isChecked(), false);
-});
+for (const extraOrphans of [0, 200]) {
+  const orphanCount = extraOrphans + 3;
+  test(`timeline selection covers all ${orphanCount} unclassified photos after locating their section`, async t => {
+    const sections = Array.from({ length: 40 }, (_, index) => ({ id: index + 1, name: `环节 ${index + 1}`, sortOrder: index }));
+    const photos = Array.from({ length: 2000 }, (_, index) => photo(index + 1, {
+      timelineSectionId: index === 0 || index === 1999 ? 900
+        : index === 120 || (index >= 1700 && index < 1700 + extraOrphans) ? null : index % sections.length + 1,
+    }));
+    const { page, counts } = await fixture(t, photos, { sections });
+    await page.goto(origin + '/?projectId=1');
+    const rail = page.getByRole('navigation', { name: '时间轴快速导航' });
+    const locate = rail.getByRole('link', { name: new RegExp(`^未归类\\s*${orphanCount}$`) });
+    const orphanId = (await locate.getAttribute('href')).slice(1);
+    const orphan = page.locator('#' + orphanId);
+    const cards = page.locator('.detail-gallery .detail-photo-item');
+    await cards.first().waitFor();
+    const initial = await counts();
+    for (const id of [1, 121, 2000]) assert.equal(await card(page, id).count(), 0);
+
+    await locate.press('Enter');
+    await page.waitForFunction(id => {
+      const first = document.getElementById(id)?.querySelector('[data-photo-id="1"]');
+      const rect = first?.getBoundingClientRect();
+      return document.activeElement?.id === id && rect && rect.top < innerHeight && rect.bottom > 0;
+    }, orphanId);
+    assert.equal(await locate.getAttribute('aria-current'), 'location');
+    assert.equal(await orphan.locator('.detail-timeline-count').textContent(), `${orphanCount} 张`);
+    await button(page, '选择').click();
+    const selectAll = orphan.getByRole('checkbox');
+    await selectAll.waitFor();
+    if (extraOrphans) assert.equal(await card(page, 2000).count(), 0, '组尾照片尚未挂载');
+    const enteringSelection = await counts();
+    await selectAll.press('Space');
+    const all = orphan.getByRole('checkbox', { name: '取消全选未归类', checked: true });
+    await all.waitFor();
+    const selecting = await counts();
+    if (measure) {
+      t.diagnostic(JSON.stringify({ initial, enteringSelection, selecting }));
+      assert.ok(initial.getPhotoTimelineSectionId >= photos.length && initial.getPhotoTimelineSectionId < photos.length + 100);
+      assert.ok(enteringSelection.getPhotoTimelineSectionId < 100);
+      assert.ok(selecting.getPhotoTimelineSectionId < 100);
+    }
+    const selection = page.getByRole('navigation', { name: '相册底部操作', exact: true });
+    await selection.getByText(`已选 ${orphanCount} 项`, { exact: true }).waitFor();
+    await card(page, 121).getByRole('button', { pressed: true }).waitFor();
+    const mountedAtHead = await cards.count();
+    assert.ok(mountedAtHead < 150);
+    if (extraOrphans) {
+      assert.equal(await card(page, 2000).count(), 0, '组尾参与全选，仍未挂载');
+      await page.evaluate(() => window.scrollTo({ top: document.scrollingElement.scrollHeight, behavior: 'instant' }));
+    }
+    await card(page, 2000).getByRole('button', { pressed: true }).waitFor();
+    const mountedAtTail = await cards.count();
+    assert.ok(mountedAtTail < 150);
+    t.diagnostic(`未归类 ${orphanCount} 张，组首/组尾挂载 ${mountedAtHead}/${mountedAtTail} 张图库卡片`);
+    await locate.click();
+    await card(page, 1).getByRole('button', { pressed: true }).click();
+    assert.equal(await selectAll.evaluate(input => input.indeterminate), true);
+    await selection.getByText(`已选 ${orphanCount - 1} 项`, { exact: true }).waitFor();
+    await selectAll.press('Space');
+    await all.press('Space');
+    assert.equal(await selectAll.isChecked(), false);
+  });
+}
 
 test('photographer names apply together and preserve existing credits', async t => {
   const photos = [8, 9, 10, 11, 12, 8, 8].map((owner, index) => photo(index + 1, {

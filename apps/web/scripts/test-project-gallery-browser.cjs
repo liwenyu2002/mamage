@@ -88,7 +88,8 @@ before(async () => {
             if (params.has('hook')) return <GalleryState key={id} id={id} query={params.get('q') || ''} />;
             return <>
               <button type="button" onClick={() => navigate('/?projectId=${legacyId}')}>切换到旧服务相册</button>
-              <ProjectDetail key={id} projectId={id} shareUnitId={${unitId}} currentUser={user}
+              <ProjectDetail key={id} projectId={id} shareUnitId={${unitId}}
+                currentUser={params.has('articles') ? {...user, permissions: [...user.permissions, 'ai.generate']} : user}
                 galleryMode={params.get('layout') || undefined} />
             </>;
           }
@@ -117,9 +118,10 @@ async function within(promise, message, timeout = 4000) {
   } finally { clearTimeout(timer); }
 }
 
-async function fixture(t, denial = null, { size = total, timeline = true, thumbnailNetwork = false } = {}) {
+async function fixture(t, denial = null, { size = total, timeline = true, thumbnailNetwork = false, timelineJump = false, mobile = false } = {}) {
   const context = await browser.newContext({
-    viewport: { width: 1280, height: 820 }, reducedMotion: 'reduce', serviceWorkers: 'block',
+    viewport: mobile ? { width: 390, height: 844 } : { width: 1280, height: 820 },
+    isMobile: mobile, hasTouch: mobile, reducedMotion: 'reduce', serviceWorkers: 'block',
   });
   const gate = Promise.withResolvers();
   const continuation = Promise.withResolvers();
@@ -180,11 +182,22 @@ async function fixture(t, denial = null, { size = total, timeline = true, thumbn
       if (size !== total) {
         const start = cursor ? Number(cursor) - firstId + 1 : 0;
         const end = Math.min(size, start + (cursor ? 512 : 96));
+        if (timelineJump && start === 96) {
+          continuation.resolve(read);
+          await gate.promise;
+        }
+        const timelineSections = !timeline ? [] : timelineJump ? [
+          ...Array.from({ length: 8 }, (_, index) => ({ id: 31 + index, name: `环节 ${index + 1}`, sortOrder: index })),
+          { id: 40, name: '空环节', sortOrder: 8 },
+        ] : project.timelineSections;
         return route.fulfill({ json: {
-          ...(cursor ? { id } : { ...project, count: size, timelineEnabled: timeline, timelineSections: timeline ? project.timelineSections : [] }),
+          ...(cursor ? { id } : { ...project, count: size, timelineEnabled: timeline, timelineSections }),
           photos: Array.from({ length: end - start }, (_, offset) => {
             const index = start + offset;
-            return photo(id, firstId + index, timeline ? (index < size / 2 ? 31 : 32) : null);
+            const section = timelineJump ? (index === size - 1 ? null : 31 + Math.floor(index / 500))
+              : timeline ? (index < size / 2 ? 31 : 32) : null;
+            const row = photo(id, firstId + index, section);
+            return timelineJump && index >= 500 && index < 1000 ? { ...row, type: 'video' } : row;
           }),
           photoPage: { total: size, nextCursor: end < size ? String(firstId + end - 1) : null },
         } });
@@ -220,6 +233,12 @@ async function fixture(t, denial = null, { size = total, timeline = true, thumbn
         JSON.stringify({ type: 'results', data }) + '\n' + JSON.stringify({ type: 'complete', data }) + '\n' });
     }
     if (pathname === '/api/photos') return route.fulfill({ json: { list: [], total: 0 } });
+    if (pathname === '/api/activity-assets/albums/9001/articles') return route.fulfill({ json: {
+      articles: [{ id: 51, title: '夹具报道', url: 'https://report.fixture/51', state: 'linked' }],
+    } });
+    if (pathname === '/api/activity-assets/albums/9001/article-photos') return route.fulfill({ json: {
+      matches: [{ id: 51, state: 'ready', photoIds: [firstId + 2500] }],
+    } });
     if (pathname.startsWith('/api/')) return route.fulfill({ json: {} });
     return route.abort();
   });
@@ -531,4 +550,159 @@ test('分页等待期间用户滚动接管后不再抢焦点', async t => {
   f.release();
   await selectionBar(f.page);
   assert.equal(await f.card(targetId).count(), 0);
+});
+
+async function expectTimelineJump(page, link, id, emptyText) {
+  const sectionId = (await link.getAttribute('href')).slice(1);
+  await page.waitForFunction(({ sectionId, id, emptyText }) => {
+    const section = document.getElementById(sectionId);
+    if (document.activeElement !== section) return false;
+    const item = id ? section.querySelector(`[data-photo-id="${id}"]`) : section.querySelector('.detail-timeline-empty');
+    const rect = item?.getBoundingClientRect();
+    return rect && rect.top < innerHeight && rect.bottom > 0 && (!emptyText || item.textContent.includes(emptyText));
+  }, { sectionId, id, emptyText });
+  assert.equal(await link.getAttribute('aria-current'), 'location');
+}
+
+test('时间轴冷开跳到末环节，中间及返回保持有界，空环节和筛选反馈准确', async t => {
+  const f = await fixture(t, null, { size: 4000, timelineJump: true });
+  await f.open(projectId, { layout: 'grid' });
+  await f.nextPage();
+  const rail = f.page.getByRole('navigation', { name: '时间轴快速导航' });
+  const link = name => rail.getByRole('link', { name: new RegExp(`^${name}\\s*\\d`) });
+  const last = link('环节 8');
+  await last.click();
+  await rail.getByRole('status').filter({ hasText: /正在加载.*环节 8/ }).waitFor();
+  await f.card(firstId).waitFor();
+  f.release();
+  await expectTimelineJump(f.page, last, firstId + 3500);
+  assert.ok(await f.cards.count() < 150);
+
+  for (const [name, offset, emptyText] of [
+    ['环节 4', 1500], ['环节 1', 0], ['未归类', 3999], ['空环节', null, '暂无照片'],
+  ]) {
+    const target = link(name);
+    await target.click();
+    await expectTimelineJump(f.page, target, offset === null ? null : firstId + offset, emptyText);
+    assert.ok(await f.cards.count() < 150);
+  }
+
+  const middleId = (await link('环节 4').getAttribute('href')).slice(1);
+  await f.page.evaluate(id => document.getElementById(id).scrollIntoView(), middleId);
+  await f.page.waitForFunction(id => document.querySelector(`a[href="#${id}"]`)?.getAttribute('aria-current') === 'location', middleId);
+  const scroll = await f.page.evaluate(() => scrollY);
+  await f.page.getByRole('button', { name: '切换到旧服务相册' }).evaluate(button => button.click());
+  await f.card(otherId).waitFor();
+  await f.page.goBack();
+  await f.page.waitForFunction(y => Math.abs(scrollY - y) < 16, scroll);
+  await f.card(firstId + 1500).waitFor();
+
+  await f.page.getByRole('button', { name: '打开功能', exact: true }).click();
+  await f.page.getByRole('radio', { name: /只看视频/ }).click();
+  const filtered = link('环节 8');
+  await filtered.click();
+  await expectTimelineJump(f.page, filtered, null, '当前筛选');
+  const videos = link('环节 2');
+  await videos.click();
+  await expectTimelineJump(f.page, videos, firstId + 500);
+});
+
+test('手机快速改选加载中的环节只定位最后一次，收起展开导航', async t => {
+  const f = await fixture(t, null, { size: 4000, timelineJump: true, mobile: true });
+  await f.open(projectId, { layout: 'grid' });
+  await f.nextPage();
+  const rail = f.page.getByRole('navigation', { name: '时间轴快速导航' });
+  const expand = rail.getByRole('button', { name: '展开完整时间轴', exact: true });
+  await expand.tap();
+  await rail.getByRole('link', { name: /^环节 8\s*\d/ }).tap();
+  await rail.getByRole('status').filter({ hasText: /正在加载.*环节 8/ }).waitFor();
+  await expand.tap();
+  const middle = rail.getByRole('link', { name: /^环节 4\s*\d/ });
+  await middle.tap();
+  await rail.getByRole('status').filter({ hasText: /正在加载.*环节 4/ }).waitFor();
+  assert.equal(await expand.getAttribute('aria-expanded'), 'false');
+  f.release();
+  await expectTimelineJump(f.page, middle, firstId + 1500);
+  assert.ok(await f.cards.count() < 100);
+});
+
+test('续页期间用户滚动取消待定位，加载完成不抢焦点', async t => {
+  const f = await fixture(t, null, { size: 4000, timelineJump: true });
+  await f.open(projectId, { layout: 'grid' });
+  await f.nextPage();
+  const rail = f.page.getByRole('navigation', { name: '时间轴快速导航' });
+  const target = rail.getByRole('link', { name: /^环节 8\s*\d/ });
+  const targetId = (await target.getAttribute('href')).slice(1);
+  await target.click();
+  const status = rail.getByRole('status').filter({ hasText: /正在加载.*环节 8/ });
+  await status.waitFor();
+  await f.page.mouse.move(700, 500);
+  await f.page.mouse.wheel(0, 480);
+  await status.waitFor({ state: 'detached' });
+  await f.page.waitForFunction(() => scrollY > 300);
+  f.release();
+  await f.page.getByRole('button', { name: '选择', exact: true }).waitFor();
+  assert.ok(await f.page.evaluate(() => scrollY > 300 && scrollY < 2000));
+  assert.notEqual(await f.page.evaluate(() => document.activeElement?.id), targetId);
+});
+
+test('时间线在新闻栏开合、缩放和旋转后保留阅读位置及卡片热区', async t => {
+  const f = await fixture(t, null, { size: 4000, timelineJump: true });
+  const page = f.page;
+  await f.open(projectId, { layout: 'grid', articles: 1 });
+  await f.nextPage();
+  f.release();
+  const articleRail = page.getByRole('button', { name: '相关文章', exact: true });
+  await page.getByText('夹具报道', { exact: true }).waitFor();
+  const section = page.getByRole('navigation', { name: '时间轴快速导航' }).getByRole('link', { name: /^环节 6\s*\d/ });
+  const setZoom = zoom => page.evaluate(value => {
+    document.documentElement.style.zoom = value;
+    document.documentElement.style.setProperty('--mamage-ui-zoom', value);
+  }, zoom);
+  const visible = () => page.evaluate(() => {
+    const cards = [];
+    for (const card of document.querySelectorAll('.detail-gallery [data-photo-id]')) {
+      const open = card.querySelector('.detail-photo-open');
+      const box = open?.getBoundingClientRect();
+      if (!box || box.width < 40) continue;
+      const top = Math.max(box.top, 145);
+      const bottom = Math.min(box.bottom, innerHeight - 55);
+      if (bottom - top < 35) continue;
+      const x = box.left + box.width / 2, y = (top + bottom) / 2;
+      if (open.contains(document.elementFromPoint(x, y))) cards.push({ id: Number(card.dataset.photoId), x, y });
+    }
+    return cards;
+  });
+  let before;
+  const preserve = async change => {
+    await change();
+    await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() =>
+      requestAnimationFrame(() => requestAnimationFrame(resolve))))));
+    const after = await visible();
+    assert.ok(after.length > 0, '视口内应有可点照片');
+    assert.ok(after.some(card => before.some(old => Math.abs(old.id - card.id) <= 8)),
+      `视口从 ${before.map(card => card.id)} 跳到了 ${after.map(card => card.id)}`);
+    assert.ok(await f.cards.count() < 150);
+    before = after;
+  };
+  await setZoom(1.25);
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  await section.click();
+  await expectTimelineJump(page, section, firstId + 2500);
+  await page.mouse.move(650, 520);
+  await page.mouse.wheel(0, 1300);
+  await page.waitForFunction(id => !document.querySelector(`.detail-gallery [data-photo-id="${id}"]`), firstId + 2500);
+  before = await visible();
+  assert.ok(before.length > 0);
+  await preserve(() => articleRail.click());
+  await preserve(() => articleRail.click());
+  await preserve(() => setZoom(0.8));
+  await preserve(() => articleRail.click());
+  await preserve(() => page.setViewportSize({ width: 430, height: 820 }));
+  await articleRail.click();
+  await preserve(() => articleRail.click());
+  await preserve(() => page.setViewportSize({ width: 820, height: 430 }));
+  await page.mouse.click(before[0].x, before[0].y);
+  await page.getByRole('dialog', { name: '媒体查看器' }).waitFor();
+  assert.equal(new URL(page.url()).searchParams.get('photoId'), String(before[0].id));
 });

@@ -2099,7 +2099,10 @@ function ProjectDetailInner({
     galleryFilterRef.current = { entryKey: route.entry.key, filter: galleryFilterKey };
   }, [route.entry.key, galleryFilterKey, setGalleryRenderLimit]);
 
-  const visiblePhotoCount = Math.min(galleryIndexes.length, Math.max(GALLERY_INITIAL_RENDER_LIMIT, recommendationReview ? reviewRenderLimit : galleryRenderLimit));
+  const useTimelineGallery = Boolean(uploadTimelineEnabled && uploadTimelineSections.length && !searchKeywordTrimmed && !recommendationReview);
+  // The timeline needs the full section geometry. Each section's window still mounts only nearby cards.
+  const visiblePhotoCount = useTimelineGallery ? galleryIndexes.length
+    : Math.min(galleryIndexes.length, Math.max(GALLERY_INITIAL_RENDER_LIMIT, recommendationReview ? reviewRenderLimit : galleryRenderLimit));
   const visiblePhotoItems = React.useMemo(
     () => galleryIndexes.
     slice(0, visiblePhotoCount).
@@ -2156,7 +2159,6 @@ function ProjectDetailInner({
   }, [focusPhotoId, gallerySettled, project, projectId, viewerVisible, initialOpenPhotoId, mediaFilter, onlyOwnUploads,
   searchKeywordTrimmed, mediaFilteredIndexes, visiblePhotoCount, focusIndex,
   setGalleryRenderLimit, setMediaFilter, setOnlyOwnUploads, setSearchKeyword]);
-  const useTimelineGallery = Boolean(uploadTimelineEnabled && uploadTimelineSections.length && !searchKeywordTrimmed && !recommendationReview);
   const timelineIndex = React.useMemo(() => {
     if (!useTimelineGallery) return null;
     const indexesBySection = new Map(uploadTimelineSections.filter(section => section.id).map(section => [section.id, []]));
@@ -4178,6 +4180,7 @@ function ProjectDetailInner({
         useTimelineGallery ?
         <div className="detail-timeline-layout">
               <AlbumTimelineRail groups={timelineGalleryGroups} mobile={isMobile}
+                waitingForAlbum={!albumReady && galleryPhase !== 'failed'} jumpScope={JSON.stringify([route.entry.key, galleryFilterKey])}
                 photoDragActive={photoDragActive} fileDragActive={fileDragActive}
                 dropKey={railDropKey} setDropKey={setRailDropKey} onDrop={handleRailDrop} />
               <div className="detail-timeline-gallery">
@@ -4239,8 +4242,10 @@ function ProjectDetailInner({
                     onDragOver={(e) => {if (photoDragActive || fileDragActive) {e.preventDefault();e.dataTransfer.dropEffect = fileDragActive ? 'copy' : 'move';}}}
                     onDrop={(e) => handleRailDrop(e, group)}>
                     
-                        {sectionPhotoCount && !fileDragActive && !photoDragActive ? '继续加载可查看本环节照片' :
-                          isMobile ? '该环节暂无照片' : fileDragActive ? '松手上传到该环节' : photoDragActive ? '松手移入该环节' : '该环节暂无照片 · 可拖拽照片移入'}
+                        {fileDragActive ? '松手上传到该环节' : photoDragActive ? '松手移入该环节' :
+                          !albumReady ? galleryPhase === 'failed' ? '相册尚未读完，重试后可核对该环节' : '正在加载该环节的照片' :
+                          mediaFilter !== 'all' || onlyOwnUploads ? '当前筛选下该环节暂无照片' :
+                          isMobile ? '该环节暂无照片' : '该环节暂无照片 · 可拖拽照片移入'}
                       </div>
                   }
                   </section>);

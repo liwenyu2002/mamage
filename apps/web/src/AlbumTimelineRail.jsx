@@ -8,12 +8,48 @@ function shortTime(value) {
   return value?.replace(/^\d{4}-(\d\d)-(\d\d)[ T](\d\d:\d\d)(?::\d\d)?$/, '$1/$2 $3');
 }
 
-export default function AlbumTimelineRail({ groups, mobile, photoDragActive, fileDragActive, dropKey, setDropKey, onDrop }) {
+export default function AlbumTimelineRail({ groups, mobile, waitingForAlbum, jumpScope, photoDragActive, fileDragActive, dropKey, setDropKey, onDrop }) {
   const [expanded, setExpanded] = React.useState(false);
   const [current, setCurrent] = React.useState(groups[0]?.domId);
+  const [jump, setJump] = React.useState(null);
+  const landed = React.useRef(null);
   const list = React.useRef(null);
   const listId = React.useId();
   const dragging = photoDragActive || fileDragActive;
+  const pending = jump?.scope === jumpScope ? jump : null;
+
+  React.useEffect(() => {
+    if (!pending) {
+      if (jump) setJump(previous => previous === jump ? null : previous);
+      return undefined;
+    }
+    if (waitingForAlbum) {
+      const cancel = () => setJump(previous => previous === pending ? null : previous);
+      const onKeyDown = event => {
+        if (!event.defaultPrevented && ['ArrowUp', 'ArrowDown', 'PageUp', 'PageDown', 'Home', 'End'].includes(event.key)) cancel();
+      };
+      window.addEventListener('wheel', cancel, { passive: true });
+      window.addEventListener('touchmove', cancel, { passive: true });
+      window.addEventListener('keydown', onKeyDown);
+      return () => {
+        window.removeEventListener('wheel', cancel);
+        window.removeEventListener('touchmove', cancel);
+        window.removeEventListener('keydown', onKeyDown);
+      };
+    }
+    // Let the album publish its section heights and the mobile rail fold before scrolling.
+    const frame = requestAnimationFrame(() => {
+      const section = document.getElementById(pending.id);
+      if (section) {
+        section.focus({ preventScroll: true });
+        section.scrollIntoView({ block: 'start', behavior: 'instant' });
+        landed.current = { scope: jumpScope, y: window.scrollY };
+        setCurrent(section.id);
+      }
+      setJump(previous => previous === pending ? null : previous);
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [jump, pending, waitingForAlbum, jumpScope]);
 
   // Observe only the band below the sticky navigation. Scroll updates stay in the rail.
   React.useEffect(() => {
@@ -26,6 +62,10 @@ export default function AlbumTimelineRail({ groups, mobile, photoDragActive, fil
       const top = Math.round(parseFloat(getComputedStyle(sections[0]).scrollMarginTop) * zoom) + 2;
       const bottom = Math.max(0, window.innerHeight - top - 36);
       observer = new IntersectionObserver(entries => {
+        // At the bottom a short section can be visible below the observer band.
+        // Keep the explicit target active until the viewport moves again.
+        if (landed.current?.scope === jumpScope && landed.current.y === window.scrollY) return;
+        landed.current = null;
         const active = entries.find(entry => entry.isIntersecting);
         if (active) setCurrent(active.target.id);
       }, { rootMargin: `-${top}px 0px -${bottom}px 0px` });
@@ -37,7 +77,7 @@ export default function AlbumTimelineRail({ groups, mobile, photoDragActive, fil
       observer.disconnect();
       window.removeEventListener('resize', observe);
     };
-  }, [groups, mobile]);
+  }, [groups, mobile, jumpScope]);
 
   React.useEffect(() => {
     const rail = list.current;
@@ -79,13 +119,8 @@ export default function AlbumTimelineRail({ groups, mobile, photoDragActive, fil
             // A native hash change triggers route scroll restoration. Jump within
             // this album after the mobile list has folded, keeping Back for the album.
             event.preventDefault();
-            setCurrent(group.domId);
             if (mobile) setExpanded(false);
-            requestAnimationFrame(() => {
-              const section = document.getElementById(group.domId);
-              section?.focus({ preventScroll: true });
-              section?.scrollIntoView({ block: 'start' });
-            });
+            setJump({ id: group.domId, name: group.name, scope: jumpScope });
           }}
           onDragOver={event => {
             if (!dragging) return;
@@ -103,5 +138,8 @@ export default function AlbumTimelineRail({ groups, mobile, photoDragActive, fil
         </a>;
       })}
     </div>
+    {pending && waitingForAlbum && <div className="detail-timeline-rail-status" role="status">
+      正在加载「{pending.name}」
+    </div>}
   </GlassPopoverPanel>;
 }

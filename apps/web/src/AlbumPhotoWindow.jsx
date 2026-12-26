@@ -3,7 +3,13 @@ import './AlbumPhotoWindow.css';
 
 const OVERSCAN = 400;
 const SCROLL_STEP = 128;
+const ANCHOR_LINE = 130;
 const EMPTY_RANGE = { top: Infinity, bottom: -Infinity };
+const galleryAnchors = new WeakMap();
+
+function viewportKey() {
+  return `${window.innerWidth}:${document.documentElement.style.zoom}`;
+}
 
 function measureTracks(element) {
   const style = getComputedStyle(element);
@@ -66,6 +72,7 @@ export default function AlbumPhotoWindow({ items, renderItem, className, columns
   const root = React.useRef(null);
   const pendingTab = React.useRef(null);
   const previousLayout = React.useRef(null);
+  const syncVisibleRange = React.useRef(null);
   const [tracks, setTracks] = React.useState(null);
   const [range, setRange] = React.useState({ top: 0, bottom: 0 });
   const [focusedIndex, setFocusedIndex] = React.useState(null);
@@ -75,23 +82,64 @@ export default function AlbumPhotoWindow({ items, renderItem, className, columns
 
   React.useLayoutEffect(() => {
     const previous = previousLayout.current;
-    previousLayout.current = { items, layout };
+    previousLayout.current = { items, layout, tracks };
     if (!layout || !previous?.layout || previous.items !== items || previous.layout === layout || focusIndex != null) return;
-    // Keep the row at the top of the viewport when columns or intrinsic image sizes change.
-    const rect = root.current.getBoundingClientRect();
-    const scale = rect.width / tracks.width;
-    const viewportTop = window.visualViewport?.offsetTop ?? 0;
-    const top = (viewportTop - rect.top) / scale;
-    if (!scale || top <= 0 || top >= previous.layout.height) return;
-    const [anchor] = visibleEntries(previous.layout, { top, bottom: top + tracks.rowGap }, []);
-    const next = anchor && layout.byIndex.get(anchor.item.idx);
-    if (next && Math.abs(next.top - anchor.top) * scale > 1) {
-      window.scrollBy({ top: (next.top - anchor.top) * scale, behavior: 'instant' });
-    }
+    const node = root.current;
+    const gallery = node.closest('.detail-gallery') || node;
+    const anchor = galleryAnchors.get(gallery);
+    const next = anchor?.node === node && anchor.items === items && layout.byIndex.get(anchor.index);
+    if (!next) return;
+    // Earlier timeline sections also change height. Restore from the position
+    // sampled before reflow, after the new positions have been committed.
+    let frame;
+    let settleTimer;
+    const viewportChanged = anchor.viewport !== viewportKey();
+    const events = ['pointerdown', 'wheel', 'touchstart', 'keydown'];
+    const cleanup = () => {
+      cancelAnimationFrame(frame);
+      clearTimeout(settleTimer);
+      for (const event of events) window.removeEventListener(event, interrupt);
+    };
+    const interrupt = () => {
+      cleanup();
+      if (galleryAnchors.get(gallery) === anchor) {
+        anchor.viewport = viewportKey();
+        syncVisibleRange.current?.();
+      }
+    };
+    const restore = () => {
+      const rect = node.getBoundingClientRect();
+      const scale = rect.width / tracks.width;
+      const top = Math.max(anchor.top, anchor.line - next.height * scale + 1);
+      const delta = rect.top + next.top * scale - top;
+      if (scale && Math.abs(delta) > 1) window.scrollBy({ top: delta, behavior: 'instant' });
+      syncVisibleRange.current?.();
+    };
+    const finish = () => {
+      if (galleryAnchors.get(gallery) === anchor) anchor.viewport = viewportKey();
+      restore();
+      cleanup();
+    };
+    for (const event of events) window.addEventListener(event, interrupt, { passive: true });
+    frame = requestAnimationFrame(() => {
+      // Route restoration can apply its saved offset as the resized document commits.
+      frame = requestAnimationFrame(() => {
+        if (!viewportChanged) {
+          finish();
+          return;
+        }
+        restore();
+        frame = requestAnimationFrame(restore);
+        // Rotation can resize the gallery again when the compact sidebar mounts.
+        settleTimer = setTimeout(finish, 180);
+      });
+    });
+    return cleanup;
   }, [items, layout, tracks, focusIndex]);
 
   React.useLayoutEffect(() => {
     const node = root.current;
+    const gallery = node.closest('.detail-gallery') || node;
     let frame = 0;
     let geometry = null;
     let nearViewport = true;
@@ -104,6 +152,20 @@ export default function AlbumPhotoWindow({ items, renderItem, className, columns
       if (!scale) return;
       const viewportTop = viewport?.offsetTop ?? 0;
       const viewportBottom = viewportTop + (viewport?.height ?? window.innerHeight);
+      const committed = previousLayout.current;
+      const zoom = Number(document.documentElement.style.zoom) || 1;
+      const saved = galleryAnchors.get(gallery);
+      const dimensions = viewportKey();
+      if ((!saved || saved.viewport === dimensions) && committed?.layout && committed.tracks === geometry &&
+        Math.abs(rect.width / zoom - geometry.width) < 2) {
+        const line = Math.min(viewportTop + ANCHOR_LINE, (viewportTop + viewportBottom) / 2);
+        const offset = (line - rect.top) / scale;
+        const [entry] = offset >= 0 && offset < committed.layout.height
+          ? visibleEntries(committed.layout, { top: offset, bottom: offset + geometry.rowGap }, []) : [];
+        if (entry) galleryAnchors.set(gallery, { node, items: committed.items, index: entry.item.idx,
+          top: rect.top + entry.top * scale, line, viewport: dimensions });
+        else if (saved?.node === node) galleryAnchors.delete(gallery);
+      }
       const top = Math.floor(((viewportTop - rect.top) / scale - OVERSCAN) / SCROLL_STEP) * SCROLL_STEP;
       const bottom = Math.ceil(((viewportBottom - rect.top) / scale + OVERSCAN) / SCROLL_STEP) * SCROLL_STEP;
       if (bottom < 0 || top > rect.height / scale) {
@@ -113,14 +175,20 @@ export default function AlbumPhotoWindow({ items, renderItem, className, columns
       setRange(previous => previous.top === top && previous.bottom === bottom ? previous : { top, bottom });
     };
     const scheduleRange = () => { if (!frame) frame = requestAnimationFrame(updateRange); };
+    const syncRange = () => {
+      cancelAnimationFrame(frame);
+      updateRange();
+    };
+    syncVisibleRange.current = syncRange;
     const onScroll = () => { if (nearViewport) scheduleRange(); };
     const onResize = () => {
       const next = measureTracks(node);
       if (!next) return;
-      if (!geometry || geometry.rowGap !== next.rowGap || geometry.columnGap !== next.columnGap ||
+      const dimensions = viewportKey();
+      if (!geometry || geometry.viewport !== dimensions || geometry.rowGap !== next.rowGap || geometry.columnGap !== next.columnGap ||
         geometry.widths.length !== next.widths.length || geometry.widths.some((width, i) => width !== next.widths[i])) {
-        geometry = next;
-        setTracks(next);
+        geometry = { ...next, viewport: dimensions };
+        setTracks(geometry);
       }
       scheduleRange();
     };
@@ -144,6 +212,7 @@ export default function AlbumPhotoWindow({ items, renderItem, className, columns
     viewport?.addEventListener('resize', scheduleRange);
     viewport?.addEventListener('scroll', scheduleRange);
     return () => {
+      syncVisibleRange.current = null;
       if (frame) cancelAnimationFrame(frame);
       resize?.disconnect();
       intersection?.disconnect();
