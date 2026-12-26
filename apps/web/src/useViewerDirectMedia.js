@@ -11,18 +11,20 @@ export default function useViewerDirectMedia({ enabled, photoId, variant, proxyS
     ? { photoId, variant, scope } : null,
   [enabled, token, sessionChanged, photoId, variant, scope, proxySrc]);
   const [result, setResult] = useState(null);
+  const [renewal, renew] = useState(0);
   const resume = useRef(null);
   const active = result?.activation === activation ? result : null;
   const candidate = active ? (active.lease?.isCurrent() ? active.lease : null)
     : activation && peekViewerDirectMediaLease(photoId, variant, scope);
-  const lease = videoRef && isImageUrl(candidate?.url) ? null : candidate;
+  const lease = videoRef ? (isImageUrl(candidate?.url) ? null : candidate)
+    : candidate?.expiresAt > Date.now() ? candidate : null;
   const denied = enabled && (sessionChanged || active?.denied);
 
   useEffect(() => {
     if (!activation) return undefined;
     let active = true;
     getDirectMediaLease(activation.photoId, activation.variant, { scope: activation.scope }).then(lease => {
-      if (!active || isGalleryDenied() || !lease?.isCurrent()) return;
+      if (!active || isGalleryDenied() || !lease?.isCurrent() || lease.expiresAt <= Date.now()) return;
       // The authorized proxy may already be playing while the signing request runs.
       const video = videoRef?.current;
       if (videoRef && isImageUrl(lease.url)) {
@@ -37,7 +39,29 @@ export default function useViewerDirectMedia({ enabled, photoId, variant, proxyS
       }
     });
     return () => { active = false; };
-  }, [activation, isGalleryDenied, videoRef]);
+  }, [activation, isGalleryDenied, videoRef, renewal]);
+
+  useEffect(() => {
+    if (!activation || !candidate || videoRef) return undefined;
+    let timer;
+    function refreshExpiredImage() {
+      clearTimeout(timer);
+      const remaining = candidate.expiresAt - Date.now();
+      if (remaining > 0) {
+        timer = setTimeout(refreshExpiredImage, remaining);
+      } else if (!document.hidden && candidate.isCurrent()) {
+        candidate.invalidate();
+        setResult({ activation });
+        renew(value => value + 1);
+      }
+    }
+    refreshExpiredImage();
+    document.addEventListener('visibilitychange', refreshExpiredImage);
+    return () => {
+      clearTimeout(timer);
+      document.removeEventListener('visibilitychange', refreshExpiredImage);
+    };
+  }, [activation, candidate, videoRef]);
 
   function onError(event) {
     const media = event.currentTarget;

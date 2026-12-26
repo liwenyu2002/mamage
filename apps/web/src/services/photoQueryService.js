@@ -9,7 +9,7 @@ export async function getPhotoById(photoId, options = {}) {
     throw new Error('getPhotoById: photoId is required');
   }
   return request(`/api/photos/${encodeURIComponent(String(photoId).trim())}`, {
-    method: 'GET', signal: options.signal, timeoutMs: options.timeoutMs, headers: options.headers
+    method: 'GET', signal: options.signal, timeoutMs: options.timeoutMs, headers: options.headers, cache: options.cache
   });
 }
 

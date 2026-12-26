@@ -29,8 +29,9 @@ before(async () => {
 });
 after(async () => { await browser?.close(); });
 
-async function fixture(t, { project, author, media, beforeAsset } = {}) {
-  const context = await browser.newContext({ viewport: { width: 1440, height: 960 }, serviceWorkers: 'block' });
+async function fixture(t, { project, author, media, beforeAsset, operator = actor,
+  viewport = { width: 1440, height: 960 } } = {}) {
+  const context = await browser.newContext({ viewport, serviceWorkers: 'block' });
   const page = await context.newPage();
   const reads = [], authors = [], errors = [];
   page.setDefaultTimeout(8000);
@@ -52,9 +53,9 @@ async function fixture(t, { project, author, media, beforeAsset } = {}) {
     const url = new URL(route.request().url());
     if (url.origin !== origin || route.request().method() !== 'GET') return route.abort();
     const endpoint = url.pathname;
-    const response = media?.(url, route.request());
+    const response = await media?.(url, route.request());
     if (response) return route.fulfill(response);
-    if (endpoint === '/api/users/me') return route.fulfill({ json: actor });
+    if (endpoint === '/api/users/me') return route.fulfill({ json: operator });
     if (endpoint === '/api/workspaces') return route.fulfill({ json: {
       enabled: true, activeUnitId: 1, units: [{ id: 1, name: '夹具小组', role: 'manager' }],
     } });
@@ -182,6 +183,141 @@ for (const { name, url, demo } of [
     if (albumSearch) assert.equal(new URL((await albumSearch).url()).searchParams.get('q'), 'fixture-search');
     await card(f.page, 11).waitFor();
     assert.deepEqual(f.reads, [null]);
+  });
+}
+
+test('viewer publishes the current details, discards late responses, and clears denied media', async t => {
+  const firstRead = Promise.withResolvers(), lateRead = Promise.withResolvers();
+  t.after(() => { firstRead.resolve(); lateRead.resolve(); });
+  const rows = [11, 12].map(id => ({ ...photo(id, 7), photographerName: '相册旧署名', description: '相册旧图注' }));
+  const requests = [];
+  const f = await fixture(t, {
+    project: () => ({ json: { ...album, photos: rows } }),
+    async media(url, req) {
+      const match = /^\/api\/photos\/(11|12)$/.exec(url.pathname);
+      if (!match) return;
+      assert.equal(req.headers()['x-mamage-unit-id'], '1');
+      const id = Number(match[1]);
+      const attempt = requests.filter(i => i === id).length + 1;
+      requests.push(id);
+      if (id === 11 && attempt === 1) await firstRead.promise;
+      if (id === 12 && attempt === 1) await lateRead.promise;
+      if (attempt >= 2) return { status: id === 11 ? 403 : 404, json: { error: '不可访问' } };
+      return { json: { id, title: `复核图题 ${id}`, photographerName: `复核署名 ${id}`,
+        description: `复核图注 ${id}`, detailedDescription: null, ocrText: null } };
+    },
+  });
+  const { page } = f;
+  await f.open('&photoId=11');
+  const viewer = page.getByRole('dialog', { name: '媒体查看器' });
+  const image = viewer.locator('.viewer-slide.is-active img');
+  const move = name => viewer.getByRole('button', { name, exact: true }).click();
+  await image.evaluate(node => node.decode());
+  firstRead.resolve();
+  await viewer.locator('.viewer-topbar-title').filter({ hasText: '复核图题 11' }).waitFor();
+  for (const value of ['复核署名 11', '复核图注 11']) await viewer.getByText(value, { exact: true }).waitFor();
+  assert.equal(await viewer.getByText('相册旧图注').count(), 0);
+  const pending = page.waitForRequest(req => new URL(req.url()).pathname === '/api/photos/12');
+  const canceled = page.waitForEvent('requestfailed', req => new URL(req.url()).pathname === '/api/photos/12');
+  await move('下一张');
+  await pending;
+  await move('上一张');
+  assert.match((await canceled).failure()?.errorText || '', /abort|cancel/i);
+  const unavailable = viewer.getByRole('status').filter({ hasText: '当前媒体已无法访问' });
+  await unavailable.waitFor();
+  lateRead.resolve();
+  assert.equal(await image.count(), 0);
+  assert.equal(await viewer.getByText(/复核图题|旧署名|旧图注/).count(), 0);
+  const notFound = page.waitForResponse(res => new URL(res.url()).pathname === '/api/photos/12' && res.status() === 404);
+  await move('下一张');
+  await notFound;
+  await unavailable.waitFor();
+  assert.equal(await image.count(), 0);
+  assert.deepEqual(requests, [11, 12, 11, 12]);
+});
+
+test('an open image renews its expired signature without reusing it or renewing other slides', async t => {
+  const signs = [];
+  const f = await fixture(t, {
+    project: () => ({ json: { ...album, photos: [photo(11, 7), photo(12, 7)] } }),
+    media(url) {
+      if (url.pathname === '/api/photos/direct-status') return { json: { eligible: true } };
+      const id = /^\/api\/photos\/(\d+)\/direct-url$/.exec(url.pathname)?.[1];
+      if (id) {
+        signs.push(id);
+        return { json: { url: `${origin}/signed/${signs.length}.svg`, expiresIn: signs.length === 1 ? 2 : 60 } };
+      }
+      if (url.pathname.startsWith('/signed/')) return { contentType: 'image/svg+xml',
+        body: `<svg xmlns="http://www.w3.org/2000/svg" width="${url.pathname.includes('1.svg') ? 311 : 312}" height="200"/>` };
+    },
+  });
+  const { page } = f;
+  await page.clock.setFixedTime(new Date());
+  await f.open('&photoId=11');
+  const source = number => page.waitForFunction(n => {
+    const image = document.querySelector('.viewer-slide.is-active img');
+    return image?.currentSrc.endsWith(`/signed/${n}.svg`) && image.naturalWidth === 310 + n;
+  }, number);
+  await source(1);
+  await page.clock.setFixedTime(new Date(Date.now() + 3000));
+  await visible(page, 'visible');
+  await source(2);
+  assert.deepEqual(signs, ['11', '11']);
+});
+
+for (const mobile of [false, true]) {
+  test(`publication checks follow the visible ${mobile ? 'mobile' : 'desktop'} inspector and drop removed matches`, async t => {
+    const requests = { detail: 0, matches: 0 };
+    let linked = true;
+    const actorWithArticles = { ...actor, permissions: [...actor.permissions, 'ai.generate'] };
+    const f = await fixture(t, {
+      operator: actorWithArticles, ...(mobile && { viewport: { width: 390, height: 844 } }),
+      project: () => ({ json: { ...album, photos: [photo(11, 7)] } }),
+      media(url) {
+        const endpoint = url.pathname;
+        if (endpoint === '/api/photos/11') {
+          requests.detail++;
+          return { json: photo(11, 7) };
+        }
+        if (endpoint.endsWith('/albums/1/articles')) return { json: {
+          articles: [{ id: 5, title: '离线刊用报道', url: 'https://report.fixture/story', state: 'linked' }],
+        } };
+        if (endpoint.endsWith('/albums/1/article-photos')) {
+          requests.matches++;
+          return { json: { matches: [{ id: 5, state: 'ready', photoIds: linked ? [11] : [] }] } };
+        }
+      },
+    });
+    const { page } = f;
+    await f.open('&photoId=11');
+    await visible(page, 'visible');
+    const viewer = page.getByRole('dialog', { name: '媒体查看器' });
+    const publications = viewer.getByRole('region', { name: '这张照片的刊用线索' });
+    const move = name => viewer.getByRole('button', { name, exact: true }).click();
+    const image = viewer.locator('.viewer-slide.is-active img');
+    await image.waitFor();
+    if (mobile) {
+      assert.deepEqual(requests, { detail: 0, matches: 0 });
+      await move('显示信息');
+      await move('查找刊用报道');
+    }
+    await publications.getByRole('button', { name: /离线刊用报道/ }).waitFor();
+    const previous = { ...requests };
+    linked = false;
+    const refreshed = page.waitForResponse(response => new URL(response.url()).pathname.endsWith('/albums/1/article-photos'));
+    if (mobile) {
+      await move('隐藏信息');
+      await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+      assert.deepEqual(requests, previous);
+      await move('显示信息');
+    } else {
+      await move('关闭');
+      await card(page, 11).locator('.detail-photo-open').click();
+    }
+    await publications.waitFor({ state: 'hidden' });
+    await refreshed;
+    assert.equal(await publications.count(), 0);
+    assert.equal(requests.matches, previous.matches + 1);
   });
 }
 
@@ -361,8 +497,8 @@ test('leaving a paused album discards its pending continuation', async t => {
   await card(f.page, 11).waitFor();
   await f.page.getByRole('button', { name: '返回上一页', exact: true }).first().click();
   await f.page.waitForURL(url => !url.searchParams.has('projectId'));
-  await visible(f.page, 'visible');
   await card(f.page, 11).waitFor({ state: 'detached' });
+  await visible(f.page, 'visible');
   assert.deepEqual(f.reads, [null]);
   assert.deepEqual(f.authors, []);
 });

@@ -98,6 +98,7 @@ import PhotoAlbumLink from './PhotoAlbumLink';
 import { readPhotoFocusIntent, consumePhotoFocusIntent, focusPhotoCard } from './utils/photoFocus';
 import { downloadOriginalMedia, clearDirectMediaUrlCache, peekViewerDirectMediaLease } from './services/directStorage';
 import useViewerDirectMedia from './useViewerDirectMedia';
+import useViewerPhotoDetails from './useViewerPhotoDetails';
 import { getBatchVideoDownload } from './services/batchVideoDownload';
 import { PHOTO_DRAG_TYPE, hasDragType, isExternalFileDrag, readDraggedPhotos, writeDraggedPhotos } from './utils/photoDrag';
 import FindMeModal from './FindMeModal';
@@ -1219,10 +1220,10 @@ function ProjectDetailInner({
     scheduleAnalysisPolling(pending);
   }, [readOnly, photoMetas, scheduleAnalysisPolling, scheduleVideoPlaybackPolling]);
 
-  const getPhotoSemanticState = React.useCallback((meta) => {
+  const getPhotoSemanticState = React.useCallback((meta, fresh = false) => {
     const photoId = getPhotoRecordId(meta);
     const semantic = extractPhotoSemantic(meta);
-    const known = photoInfo.get(photoId);
+    const known = fresh ? null : photoInfo.get(photoId);
     const description = String(known?.description ?? semantic.description).trim();
     const tags = known?.visibleTags ?? semantic.tags;
     const hasAnalysis = Boolean(description || tags.length);
@@ -2390,14 +2391,27 @@ function ProjectDetailInner({
 
   const viewerRow = photoMetas[viewerIndex] ?? null;
   const currentViewerPhotoId = getPhotoRecordId(viewerRow);
+  const viewerInfoOpen = viewerDetailsVisible && !viewerToneVisible && !viewerToneLoading;
+  const { photo: freshViewerPhoto, denied: viewerDetailDenied, apply: applyViewerMetadata } = useViewerPhotoDetails({
+    visible: viewerVisible && !readOnly && canBrowse, open: viewerInfoOpen,
+    photoId: currentViewerPhotoId, read: albumReads.photo, analysisStatus: viewerRow?.aiStatus ?? viewerRow?.ai_status,
+  });
   const viewerInfo = photoInfo.get(currentViewerPhotoId);
-  const currentViewerMeta = React.useMemo(() => viewerInfo ? { ...viewerRow, ...viewerInfo } : viewerRow, [viewerRow, viewerInfo]);
+  const currentViewerMeta = React.useMemo(() => {
+    const snapshot = viewerInfo ? { ...viewerRow, ...viewerInfo } : viewerRow;
+    if (!freshViewerPhoto) return snapshot;
+    return {
+      ...snapshot, ...freshViewerPhoto,
+      ...(Object.hasOwn(freshViewerPhoto, 'description') && { desc: freshViewerPhoto.description }),
+      ...(Object.hasOwn(freshViewerPhoto, 'tags') && { visibleTags: undefined }),
+    };
+  }, [viewerRow, viewerInfo, freshViewerPhoto]);
   React.useLayoutEffect(() => {
-    if (!viewerVisible || !currentViewerPhotoId) return;
+    if (!viewerVisible || viewerDetailDenied || !currentViewerPhotoId) return;
     const controller = new AbortController();
     activeFaceRead.current = controller;
     return () => { controller.abort(); activeFaceRead.current = null; };
-  }, [viewerVisible, currentViewerPhotoId, projectId]);
+  }, [viewerVisible, viewerDetailDenied, currentViewerPhotoId, projectId]);
   const currentViewerVideoAnalysis = React.useMemo(() => {
     if (!currentViewerIsVideo || !currentViewerPhotoId) return null;
     return viewerVideoAnalysisMap[currentViewerPhotoId] || getVideoSemanticAnalysis(currentViewerMeta);
@@ -2410,13 +2424,12 @@ function ProjectDetailInner({
     setViewerVideoAnalysisExpanded(false);
   }, [currentViewerPhotoId, viewerVisible]);
 
-  const viewerInfoOpen = viewerDetailsVisible && !viewerToneVisible && !viewerToneLoading;
   const videoNeedsTranscript = !currentViewerVideoAnalysis || !isVideoTranscriptFinal(currentViewerVideoAnalysis);
   React.useEffect(() => {
-    if (readOnly || !viewerVisible || !viewerInfoOpen || !currentViewerIsVideo || !currentViewerPhotoId || !videoNeedsTranscript) return;
+    if (readOnly || !viewerVisible || viewerDetailDenied || !viewerInfoOpen || !currentViewerIsVideo || !currentViewerPhotoId || !videoNeedsTranscript) return;
     scheduleVideoSemanticPolling(currentViewerPhotoId);
     return () => photoPolling.cancel('transcript', currentViewerPhotoId);
-  }, [readOnly, viewerVisible, viewerInfoOpen, currentViewerIsVideo, currentViewerPhotoId, videoNeedsTranscript, photoPolling, scheduleVideoSemanticPolling]);
+  }, [readOnly, viewerVisible, viewerDetailDenied, viewerInfoOpen, currentViewerIsVideo, currentViewerPhotoId, videoNeedsTranscript, photoPolling, scheduleVideoSemanticPolling]);
 
   const seekViewerVideo = React.useCallback(seconds => {
     const video = viewerVideoRef.current;
@@ -2431,13 +2444,14 @@ function ProjectDetailInner({
   }), [uploadUserId, uploadOrgId, galleryUnitId]);
   const viewerPlayback = currentViewerIsVideo && getVideoPlaybackCandidate(viewerRow);
   const viewerDirectMedia = useViewerDirectMedia({
-    enabled: canBrowse && !readOnly && viewerVisible,
+    enabled: canBrowse && !readOnly && viewerVisible && !viewerDetailDenied,
     photoId: currentViewerPhotoId,
     variant: currentViewerIsVideo ? (viewerPlayback && !isImageUrl(viewerPlayback) ? 'playback' : 'original')
       : viewerShowOriginal ? 'original' : 'thumb',
     proxySrc: viewerVisible ? getViewerTargetSrc(viewerIndex, viewerShowOriginal) : '',
     scope: viewerMediaScope, isGalleryDenied, videoRef: currentViewerIsVideo ? viewerVideoRef : undefined,
   });
+  const viewerAccessDenied = viewerDetailDenied || viewerDirectMedia.denied;
 
   const currentViewerFaces = React.useMemo(() => currentViewerPhotoId ? viewerFaceMap[currentViewerPhotoId] || [] : [], [currentViewerPhotoId, viewerFaceMap]);
   const currentViewerFaceError = currentViewerPhotoId ? viewerFaceErrorMap[currentViewerPhotoId] || '' : '';
@@ -3239,12 +3253,12 @@ function ProjectDetailInner({
   };
   const prevViewerIndex = neighborIndex(-1);
   const nextViewerIndex = neighborIndex(1);
-  const viewerMediaSrc = viewerDirectMedia.src;
+  const viewerMediaSrc = viewerAccessDenied ? '' : viewerDirectMedia.src;
   const viewerToneActive = viewerToneVisible && toneSource?.photoId === currentViewerPhotoId;
   const viewerAdjustments = viewerToneActive ? viewerToneDraft : currentViewerAdjustment;
 
   const viewerNeighborSrc = index => {
-    if (!viewerVisible || viewerDirectMedia.denied || index === viewerIndex || isVideoMeta(photoMetas[index])) return '';
+    if (!viewerVisible || viewerAccessDenied || index === viewerIndex || isVideoMeta(photoMetas[index])) return '';
     const neighborId = getPhotoRecordId(photoMetas[index]);
     if (!readOnly && peekViewerDirectMediaLease(neighborId, 'thumb', viewerMediaScope)) return '';
     const src = getViewerTargetSrc(index, false);
@@ -3418,11 +3432,12 @@ function ProjectDetailInner({
     if (isGalleryDenied()) return;
     const tags = readPhotoTags(data.tags);
     const description = data.description ?? '';
+    applyViewerMetadata(photoId, { ...data, tags, description });
     rememberPhotoMetadata([{ ...data, id: photoId }]);
     reconcileGalleryRows([photoId], item => ({ ...item, tags, description,
       descriptionSource: data.descriptionSource, tagsSource: data.tagsSource }));
     editedSearch.current = albumSearchOptions;
-  }, [rememberPhotoMetadata, albumSearchOptions, isGalleryDenied, reconcileGalleryRows]);
+  }, [rememberPhotoMetadata, albumSearchOptions, isGalleryDenied, reconcileGalleryRows, applyViewerMetadata]);
   const photoEditor = usePhotoMetadataEditor({ visible: viewerVisible, photoId: currentViewerPhotoId,
     photo: currentViewerMeta, canEdit: albumReady && canEditItem(currentViewerMeta), onMetadata: applyPhotoMetadata });
   const { dirty: viewerEditDirty, saving: viewerEditSaving, recommended: viewerRecommended } = photoEditor;
@@ -3761,7 +3776,10 @@ function ProjectDetailInner({
 
       // ignore
     }}, []);
-  const viewerCredit = [photographerCredit(currentViewerMeta), getPhotoTimelineSectionLabel(currentViewerMeta, uploadTimelineSections)]
+  const viewerPhotographer = freshViewerPhoto && Object.hasOwn(freshViewerPhoto, 'photographerName')
+    ? freshViewerPhoto.photographerName || (freshViewerPhoto.photographerId ? `摄影师 #${freshViewerPhoto.photographerId}` : '')
+    : photographerCredit(currentViewerMeta);
+  const viewerCredit = [viewerPhotographer, getPhotoTimelineSectionLabel(currentViewerMeta, uploadTimelineSections)]
     .filter(Boolean).join(' · ');
   const galleryCaptionId = React.useId();
   const renderPhotoItem = React.useCallback((src, overallIndex) => {
@@ -4108,7 +4126,7 @@ function ProjectDetailInner({
           compact={compactArticles} previewing={viewerVisible} reviewing={Boolean(activityAssetsFrom)} toggleRef={articlesToggleRef}
           onReview={() => setActivityAssetsFrom('articles')}
           scope={reportScope} onWrite={onWriteReport}
-          inspector={publicationOutlet && {
+          inspector={!viewerAccessDenied && publicationOutlet && {
             outlet: publicationOutlet, photoId: currentViewerPhotoId,
             remember: () => {
               publicationOrigin.current = viewerSeq && {
@@ -4772,15 +4790,15 @@ function ProjectDetailInner({
                     `${sequencePosition + 1} / ${sequenceLength} · ${viewerSeq ? viewerSeq.label : recommendationReview ? 'AI 推荐照片' : '我上传的'}` :
                     `${Math.min(viewerIndex + 1, images.length)} / ${images.length}`}
                   </span>
-                  <strong className="viewer-topbar-title" title={currentViewerMeta?.title || ''}>
-                    {currentViewerMeta?.title || (currentViewerIsVideo ? '视频预览' : '照片预览')}
+                  <strong className="viewer-topbar-title" title={!viewerAccessDenied ? currentViewerMeta?.title || '' : ''}>
+                    {(!viewerAccessDenied && currentViewerMeta?.title) || (currentViewerIsVideo ? '视频预览' : '照片预览')}
                   </strong>
-                  {viewerCredit && <span className="viewer-topbar-meta" title={viewerCredit}>{viewerCredit}</span>}
+                  {!viewerAccessDenied && viewerCredit && <span className="viewer-topbar-meta" title={viewerCredit}>{viewerCredit}</span>}
                 </div>
                 <div className="viewer-topbar-right">
-                  <PhotoSelectionBadges viewer photo={currentViewerMeta} aiLabel={!currentViewerIsVideo && showGalleryAiLabels && viewerInfo?.aiLabel}
-                    recommended={viewerRecommended} />
-                  {!currentViewerIsVideo && photoMetas && photoMetas[viewerIndex] ?
+                  {!viewerAccessDenied && <PhotoSelectionBadges viewer photo={currentViewerMeta} aiLabel={!currentViewerIsVideo && showGalleryAiLabels && viewerInfo?.aiLabel}
+                    recommended={viewerRecommended} />}
+                  {!viewerAccessDenied && !currentViewerIsVideo && photoMetas && photoMetas[viewerIndex] ?
                   <ViewerOriginalButton original={viewerShowOriginal} onClick={() => {
                     setViewerEnableOpenZoom(false); setViewerShowOriginal(value => !value);
                   }} /> :
@@ -4799,7 +4817,7 @@ function ProjectDetailInner({
                     <div className="viewer-carousel">
                       <div className="viewer-slide is-active" key={currentViewerPhotoId || viewerIndex}>
                         <div className="viewer-face-image-surface">
-                          {viewerDirectMedia.denied ? <div role="status" className="viewer-video-processing">当前媒体已无法访问</div> : currentViewerIsVideo ? (
+                          {viewerAccessDenied ? <div role="status" className="viewer-video-processing">当前媒体已无法访问</div> : currentViewerIsVideo ? (
                             viewerMediaSrc ? <video ref={viewerVideoRef} src={viewerMediaSrc} className="viewer-carousel-img viewer-carousel-video"
                               controls playsInline preload="metadata" onError={viewerDirectMedia.onError} onLoadedMetadata={event => {
                                 handleViewerImageLoad(currentViewerPhotoId, event, searchKeywordTrimmed && currentViewerMeta?.matchEvidence);
@@ -4841,7 +4859,7 @@ function ProjectDetailInner({
                 ) : null}
               </div>
 
-              {(viewerToneActive || viewerToneLoading) && !currentViewerIsVideo && photoMetas && photoMetas[viewerIndex] ?
+              {!viewerAccessDenied && (viewerToneActive || viewerToneLoading) && !currentViewerIsVideo && photoMetas && photoMetas[viewerIndex] ?
               <GlassReveal open className="viewer-panel-slot">
                 {viewerToneVisible && PhotoToneControls ? <PhotoToneControls
                   draft={viewerToneDraft} analysis={viewerToneAnalysis}
@@ -4876,14 +4894,14 @@ function ProjectDetailInner({
               {/* 底部信息+操作坞：语义信息卡 + 一条图标操作栏，全部集中在此 */}
               <div className="viewer-dock" onClick={(e) => e.stopPropagation()}>
                 <ViewerInfoPanel id="viewer-details-panel" photoKey={currentViewerPhotoId || viewerIndex}
-                  mediaLabel={currentViewerIsVideo ? '视频' : '照片'} filename={currentViewerMeta?.originalFilename || currentViewerMeta?.title}
+                  mediaLabel={currentViewerIsVideo ? '视频' : '照片'} filename={!viewerAccessDenied ? currentViewerMeta?.originalFilename || currentViewerMeta?.title : undefined}
                   open={viewerInfoOpen} onClose={() => {
                     setViewerDetailsVisible(false);
                     viewerInfoButtonRef.current?.focus({ preventScroll: true });
                   }}>
-                {photoMetas && photoMetas[viewerIndex] ? (() => {
+                {!viewerAccessDenied && photoMetas && photoMetas[viewerIndex] ? (() => {
                       const meta = currentViewerMeta;
-                      const state = getPhotoSemanticState(meta);
+                      const state = getPhotoSemanticState(meta, Boolean(freshViewerPhoto));
                       const { description, tags, pending } = state;
                       const hasDesc = !!description;
                       const hasTags = tags.length > 0;
@@ -5027,7 +5045,6 @@ function ProjectDetailInner({
                               initialPeopleEnabled={meta.personObservationsEnabled}
                               analysisStatus={state.aiStatus}
                               active={viewerInfoOpen}
-                              loadPhoto={readOnly ? undefined : albumReads.photo}
                               loadPeople={readOnly ? undefined : albumReads.people} />
                             
                               {(() => {
@@ -5057,7 +5074,7 @@ function ProjectDetailInner({
                     <button type="button" className="viewer-dock-btn viewer-step-btn" onClick={() => navigateViewer(1)} aria-label="下一张" title="下一张"><IconChevronRight /></button>
                     <span className="viewer-dock-divider" aria-hidden="true" />
                   </> : null}
-                  {albumReady && !readOnly && !currentViewerIsVideo && photoMetas && photoMetas[viewerIndex] &&
+                  {!viewerAccessDenied && albumReady && !readOnly && !currentViewerIsVideo && photoMetas && photoMetas[viewerIndex] &&
                   <button
                     type="button"
                     className={`viewer-dock-btn${viewerFaceOverlayVisible ? ' is-active' : ''}`}
@@ -5068,7 +5085,7 @@ function ProjectDetailInner({
                       <span>人脸框</span>
                     </button>
                   }
-                  {!readOnly && !currentViewerIsVideo && canEditPhotos && canEditItem(photoMetas?.[viewerIndex]) &&
+                  {!viewerAccessDenied && !readOnly && !currentViewerIsVideo && canEditPhotos && canEditItem(currentViewerMeta) &&
                   <button
                     type="button"
                     ref={viewerToneButtonRef}
@@ -5082,14 +5099,14 @@ function ProjectDetailInner({
                   }
                   <ViewerInfoButton ref={viewerInfoButtonRef} open={viewerInfoOpen} controls="viewer-details-panel"
                     onClick={() => { setViewerDetailsVisible(!viewerInfoOpen); closeToneEditor(); }} />
-                  {currentViewerPhotoId && canEditTags && canEditItem(currentViewerMeta) &&
+                  {!viewerAccessDenied && currentViewerPhotoId && canEditTags && canEditItem(currentViewerMeta) &&
                     <button type="button" className={`viewer-dock-btn${viewerRecommended ? ' is-active' : ''}`}
                       aria-label="人工推荐" aria-pressed={viewerRecommended} title={viewerRecommended ? '取消人工推荐' : '添加人工推荐'}
                       disabled={viewerEditSaving}
                       onClick={event => { event.stopPropagation(); photoEditor.setRecommended(!viewerRecommended); }}>
                       <IconStar filled={viewerRecommended} /><span>推荐</span>
                     </button>}
-                  {GROUP_RESCUE_VISIBLE && !readOnly && !currentViewerIsVideo && canEditPhotos && isGroupPhotoMeta(photoMetas?.[viewerIndex]) ?
+                  {!viewerAccessDenied && GROUP_RESCUE_VISIBLE && !readOnly && !currentViewerIsVideo && canEditPhotos && isGroupPhotoMeta(photoMetas?.[viewerIndex]) ?
                   <button
                     type="button"
                     className="viewer-dock-btn"
@@ -5104,7 +5121,7 @@ function ProjectDetailInner({
                     type="button"
                     className="viewer-dock-btn viewer-dock-btn--primary"
                     title={currentViewerIsVideo ? '下载该视频' : viewerToneVisible ? viewerToneComparing ? '下载原图' : '下载当前调色' : '下载该照片'}
-                    disabled={!albumReady || viewerToneVisible && (viewerToneAnalyzing || Boolean(viewerToneError))}
+                    disabled={viewerAccessDenied || !albumReady || viewerToneVisible && (viewerToneAnalyzing || Boolean(viewerToneError))}
                     onClick={event => {
                       event.stopPropagation();
                       downloadOne(viewerIndex, { adjustments: viewerToneVisible ? viewerToneDraft : undefined,
