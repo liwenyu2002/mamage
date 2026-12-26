@@ -46,8 +46,8 @@ export default function VideoPublication({ storageKey, offsets, sources, spokenC
   const evidence = React.useMemo(() => collectVideoPublicationEvidence({ offsets, sources, spokenCaptions, previewCaptions }),
     [offsets, sources, spokenCaptions, previewCaptions]);
   const [platform, setPlatform] = React.useState('wechat');
-  const separateTitle = platform === 'xiaohongshu';
-  const initialDraft = React.useMemo(() => initialVideoPublicationDraft(evidence, { separateTitle }), [evidence, separateTitle]);
+  const isXiaohongshu = platform === 'xiaohongshu';
+  const initialDraft = React.useMemo(() => initialVideoPublicationDraft(evidence, { separateTitle: isXiaohongshu }), [evidence, isXiaohongshu]);
   const [starting] = React.useState(() => ({
     stored: readVideoPublicationState(storageKey), recovery: readVideoPublicationRecovery(storageKey),
   }));
@@ -190,9 +190,9 @@ export default function VideoPublication({ storageKey, offsets, sources, spokenC
     return copy(value, message);
   }
 
-  return <Modal visible title="发布文案" width={620} onCancel={close} okText={separateTitle ? '复制正文与话题' : '复制文案'}
+  return <Modal visible title="发布文案" width={620} onCancel={close} okText={isXiaohongshu ? '复制正文与话题' : '复制文案'}
     okButtonProps={{ disabled: !output }}
-    onOk={() => copyDraft(output, separateTitle ? '已复制小红书正文与话题' : `已复制${platforms[platform]}文案`)}>
+    onOk={() => copyDraft(output, isXiaohongshu ? '已复制小红书正文与话题' : `已复制${platforms[platform]}文案`)}>
     <div className="ve-publication">
       <label>发布平台
         <select aria-label="发布平台" value={platform} onChange={event => { setPlatform(event.target.value); setReviewing(false); }}>
@@ -206,16 +206,17 @@ export default function VideoPublication({ storageKey, offsets, sources, spokenC
           : '文案未核对剪辑版本'}</small>
         {!onCurrentCut && <button type="button" onClick={() => { setReviewing(true); setShowEvidence(true); }}>按当前片段重新核对</button>}
       </div>
-      {separateTitle && <div className="ve-publication-title">
+      <div className="ve-publication-title">
         <label>标题
           <input aria-label="标题" value={title} onChange={event => update({ title: event.target.value })} />
         </label>
-        <button type="button" disabled={!title.trim()} onClick={() => copyDraft(title.trim(), '已复制小红书标题')}>复制标题</button>
-      </div>}
+        <button type="button" disabled={!title.trim()} onClick={() => copyDraft(title.trim(), `已复制${platforms[platform]}标题`)}>复制标题</button>
+      </div>
       <label>正文
         <textarea aria-label="正文" rows={6} value={draft.body} onChange={event => update({ body: event.target.value })} />
       </label>
-      {IncomingPublication && <IncomingPublication key={platform} {...publicationContext} platform={platform} onAppend={appendManuscript} />}
+      {IncomingPublication && <IncomingPublication key={platform} {...publicationContext} platform={platform}
+        publicationTitle={title} onAdoptTitle={isXiaohongshu ? undefined : nextTitle => update({ title: nextTitle })} onAppend={appendManuscript} />}
       <label>话题
         <input aria-label="话题" value={draft.topics} onChange={event => update({ topics: event.target.value })} placeholder="#话题，可用空格分隔" />
       </label>

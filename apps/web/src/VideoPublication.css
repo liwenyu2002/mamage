@@ -10,6 +10,7 @@
 .ve-publication li { padding: 5px 0; }
 .ve-publication li p { margin: 3px 0; white-space: pre-wrap; overflow-wrap: anywhere; }
 .ve-publication-title { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 8px; align-items: end; }
+.ve-publication-title input { min-width: 0; }
 .ve-publication-version { display: grid; justify-items: start; gap: 4px; }
 .ve-publication-version button,
 .ve-publication-title button,
@@ -17,3 +18,10 @@
 
 .ve-manuscript-source { display: flex; flex-wrap: wrap; gap: 6px; }
 .ve-manuscript-select { width: 100%; margin-bottom: 12px; padding: 8px; border: 1px solid var(--app-line); border-radius: 9px; background: var(--app-raised); color: inherit; }
+.ve-manuscript-adopt { margin-bottom: 8px; }
+
+@media (max-width: 600px) {
+  .ve-publication-title input { font-size: 16px; }
+  .ve-publication-title button,
+  .ve-manuscript-adopt.mamage-button { min-height: 44px; }
+}

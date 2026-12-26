@@ -14,7 +14,7 @@ function version(source) {
   return [label, source.savedAt ? '本机保存' : '转入', new Date(timestamp).toLocaleString('zh-CN', { hour12: false })].join(' · ');
 }
 
-export default function VideoManuscriptSource({ userId, workspaceId, incoming, activityIntent, onAppend }) {
+export default function VideoManuscriptSource({ userId, workspaceId, incoming, activityIntent, publicationTitle, onAdoptTitle, onAppend }) {
   const [dialog, setDialog] = React.useState(null);
   const [loading, setLoading] = React.useState(false);
   const mounted = React.useRef(false);
@@ -35,7 +35,9 @@ export default function VideoManuscriptSource({ userId, workspaceId, incoming, a
     } finally { if (mounted.current) setLoading(false); }
   };
   const current = dialog?.options[dialog.index];
-  function append(text) {
+  const sourceTitle = typeof current?.title === 'string' ? current.title.replace(/\s*[\r\n]+\s*/g, ' ').trim() : '';
+
+  function verifiedSource() {
     if (dialog.currentVideoSources) {
       const options = dialog.currentVideoSources(userId, workspaceId);
       const index = options.findIndex(item => item.id === current.id);
@@ -43,10 +45,15 @@ export default function VideoManuscriptSource({ userId, workspaceId, incoming, a
       if (!latest || latest.title !== current.title || latest.body !== current.body || latest.editAt !== current.editAt) {
         setDialog(latest ? { ...dialog, options, index, revision: dialog.revision + 1 } : null);
         Toast.warning(latest ? '本机稿件已更新，请从新版本重新选段' : '本机稿件已移除，请重新选择');
-        return false;
+        return null;
       }
     }
-    return onAppend({ text, sourceTitle: current.title, sourceVersion: version(current) });
+    return current;
+  }
+
+  function append(text) {
+    const source = verifiedSource();
+    return source ? onAppend({ text, sourceTitle: source.title, sourceVersion: version(source) }) : false;
   }
 
   return <div className="ve-manuscript-source">
@@ -64,6 +71,10 @@ export default function VideoManuscriptSource({ userId, workspaceId, incoming, a
           {sourceLabel(source)} · {source.title || source.body.slice(0, 36)}
         </option>)}
       </select>}
+      {sourceTitle && onAdoptTitle && <Button size="small" className="ve-manuscript-adopt" disabled={sourceTitle === publicationTitle}
+        onClick={() => { if (verifiedSource()) onAdoptTitle(sourceTitle); }}>
+        {sourceTitle === publicationTitle ? '已采用来稿标题' : '采用来稿标题'}
+      </Button>}
     </ExcerptDialog>}
   </div>;
 }
