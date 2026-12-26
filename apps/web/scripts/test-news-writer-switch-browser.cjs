@@ -19,12 +19,26 @@ const deferred = () => {
   return { wait, release };
 };
 
+const waitForPost = (page, pathname) => page.waitForResponse(response =>
+  response.request().method() === 'POST' && new URL(response.url()).pathname === pathname);
+
+async function clickWithNewUsageConfirmation(page, button, accept = true) {
+  const prompt = page.waitForEvent('dialog').then(async dialog => {
+    const message = dialog.message();
+    if (accept) await dialog.accept();
+    else await dialog.dismiss();
+    assert.match(message, /新任务会另计用量/);
+  });
+  await Promise.all([prompt, button.click()]);
+}
+
 async function verify(page, base) {
   const seed = {
     formValues: { sourceMaterial: '历史材料' },
     activeChannelKey: news, selectedChannels: [news, brief],
     channelContent: {
-      [news]: { title: '种子新闻稿', markdownText: '# 种子新闻稿\n\n新闻正文。' },
+      [news]: { title: '种子新闻稿', markdownText: '# 种子新闻稿\n\n新闻正文。\n\n![原图库配图](/api/image/current.jpg)',
+        photos: [{ id: 301, url: '/api/image/current.jpg' }] },
       [brief]: { title: '种子工作简报', markdownText: '# 种子工作简报\n\n简报正文。' },
     },
   };
@@ -32,6 +46,13 @@ async function verify(page, base) {
     if (!localStorage.getItem(key)) localStorage.setItem(key, JSON.stringify(seed));
   }, { key: legacyKey, seed });
   const posts = [], polls = [], verifications = [], errors = [];
+  const comparisonReads = [];
+  let comparing = false;
+  const candidate = { ...generated(),
+    markdown: generated().markdown + '\n\n![生成稿配图](/api/image/candidate.jpg)\n\n<img src="https://example.invalid/unrequested.jpg" alt="文内配图">',
+    photos: [{ id: 302, url: '/api/image/candidate.jpg' }],
+    references: [{ id: 40, revisionId: 7, title: '团代会会议记录' }],
+  };
   const retryReceipt = deferred();
   let retries = 0, retried = false;
   const batches = {
@@ -41,6 +62,7 @@ async function verify(page, base) {
   page.on('pageerror', error => errors.push(error.message));
   await page.route('**/*', async route => {
     const url = new URL(route.request().url());
+    if (comparing && (url.origin !== base || url.pathname.startsWith('/api/'))) comparisonReads.push(url.pathname);
     if (url.origin !== base) return route.abort();
     if (url.pathname.endsWith('/generate/batch')) {
       const payload = route.request().postDataJSON();
@@ -65,7 +87,7 @@ async function verify(page, base) {
       const failed = id === 102 && !retried;
       const status = failed ? 'failed' : 'succeeded';
       await route.fulfill({ json: { batchId: id, status,
-        jobs: [{ jobId: id, channelKey: channel, status, result: failed || url.searchParams.get('received') === String(id) ? null : generated(channel) }] } });
+        jobs: [{ jobId: id, channelKey: channel, status, result: failed || url.searchParams.get('received') === String(id) ? null : id === 101 ? candidate : generated(channel) }] } });
       return;
     }
     if (url.pathname.startsWith('/api/')) return route.fulfill({ status: 404, json: {} });
@@ -120,6 +142,31 @@ async function verify(page, base) {
   await click('打开新闻稿');
   await page.getByRole('button', { name: '采用生成结果', exact: true }).waitFor();
   await expectTitle('编辑核实后的新闻标题');
+  const pressKey = legacyKey + ':' + news;
+  await page.waitForFunction(key => JSON.parse(localStorage.getItem(key) || '{}').pendingResults?.press_release?.jobId === 101, pressKey);
+  const beforePreview = await page.evaluate(key => localStorage.getItem(key), pressKey);
+  comparing = true;
+  await click('查看生成稿');
+  const dialog = page.getByRole('dialog', { name: '对照生成稿' });
+  const before = dialog.getByRole('region', { name: '当前稿', exact: true });
+  const after = dialog.getByRole('region', { name: '生成稿', exact: true });
+  await before.getByText('编辑核实后的新闻标题', { exact: true }).waitFor();
+  assert.match(await before.innerText(), /新闻正文。/);
+  assert.match(await before.innerText(), /图库照片 #301 · 原图库配图 · 移除/);
+  await after.getByText('模型新闻稿', { exact: true }).waitFor();
+  await after.locator('mark').filter({ hasText: '生成的新闻正文。' }).waitFor();
+  assert.match(await after.innerText(), /图库照片 #302 · 生成稿配图 · 新增/);
+  assert.match(await after.innerText(), /团代会会议记录 · 版本 #7/);
+  assert.match(await after.innerText(), /来源任务 #101/);
+  assert.equal(await dialog.locator('img, iframe, a, input, [contenteditable=true]').count(), 0);
+  await page.setViewportSize({ width: 390, height: 844 });
+  assert.ok(await dialog.evaluate(element => element.getBoundingClientRect().right <= innerWidth));
+  await click('关闭对照');
+  await dialog.waitFor({ state: 'detached' });
+  await page.setViewportSize({ width: 1440, height: 960 });
+  assert.deepEqual(comparisonReads, []);
+  assert.equal(await page.evaluate(key => localStorage.getItem(key), pressKey), beforePreview);
+  comparing = false;
   await click('采用生成结果');
   await click('打开工作简报');
   const retry = page.getByRole('button', { name: '重试', exact: true });
@@ -375,7 +422,7 @@ async function verifyChannelSettings(page, base) {
   await page.reload();
   await options();
   await page.getByRole('combobox', { name: '笔记写法' }).filter({ hasText: '报名预告' }).waitFor();
-  await click('生成初稿');
+  await clickWithNewUsageConfirmation(page, page.getByRole('button', { name: '生成初稿', exact: true }));
   await page.locator('#news-input-error').waitFor();
   assert.equal(submitted.length, 2);
   assert.deepEqual(submitted[1].channelSettings, settings);
@@ -386,8 +433,9 @@ async function verifyChannelSettings(page, base) {
 
 async function verifyPhotoOnly(page, base) {
   const submitted = [], reviews = [];
+  const key = legacyKey + ':' + news;
   await page.addInitScript(({ key, draft }) => localStorage.setItem(key, JSON.stringify(draft)), {
-    key: legacyKey + ':' + news, draft: {
+    key, draft: {
       selectedChannels: [news], formValues: { sourceMaterial: '' },
       selectedPhotos: [{ id: 131, projectId: 67, projectTitle: '筹备与闭幕', description: '页面里的陈旧说明',
         url: '/api/image/fixture.jpg', eventDate: '2026-07-08' }],
@@ -429,11 +477,20 @@ async function verifyPhotoOnly(page, base) {
   assert.equal(submitted[0].form.sourceMaterial, '');
   assert.equal(submitted[0].form.targetWordsEdited, undefined);
   await page.locator('#news-source-material').fill('代表就工作报告分组讨论。');
-  await click('生成初稿');
-  await page.getByRole('textbox', { name: '稿件标题', exact: true }).waitFor();
+  const [receipt] = await Promise.all([
+    waitForPost(page, '/api/ai/news/generate/batch'),
+    clickWithNewUsageConfirmation(page, page.getByRole('button', { name: '生成初稿', exact: true })),
+  ]);
+  assert.equal(receipt.status(), 202);
   assert.equal(submitted.length, 2);
   assert.equal(submitted[1].form.sourceMaterial, '代表就工作报告分组讨论。');
+  assert.deepEqual(submitted[1].selectedPhotos, [{ id: 131 }]);
   assert.notEqual(submitted[0].clientRequestId, submitted[1].clientRequestId);
+  await page.getByRole('textbox', { name: '稿件标题', exact: true }).filter({ hasText: generated().title }).waitFor();
+  await page.waitForFunction(key => {
+    const draft = JSON.parse(localStorage.getItem(key) || '{}');
+    return draft.batchId === 788 && draft.channelContent?.press_release?.sourceJobId === 789;
+  }, key);
 }
 
 async function verifyReceiptRecovery(page, base) {
@@ -479,13 +536,17 @@ async function verifyReceiptRecovery(page, base) {
   assert.equal(requests[0].clientRequestId, requests[1].clientRequestId, '刷新后同一任务重试必须复用回执');
   assert.equal(polls, 2);
   await showMaterial();
-  await click('重新生成');
+  await clickWithNewUsageConfirmation(page, page.getByRole('button', { name: '重新生成', exact: true }));
   await page.locator('#news-input-error').waitFor();
   assert.notEqual(requests[2].clientRequestId, requests[1].clientRequestId, '主动重新生成是新意图');
   await title.fill('已核实后的标题');
-  await click('重新生成');
-  await click('保留我的修改');
+  const [replayed] = await Promise.all([
+    waitForPost(page, '/api/ai/news/generate/batch'),
+    click('重新生成'),
+  ]);
+  assert.equal(replayed.status(), 202);
   assert.equal(requests[2].clientRequestId, requests[3].clientRequestId);
+  await click('保留我的修改');
   await title.filter({ hasText: '已核实后的标题' }).waitFor();
 }
 
@@ -535,6 +596,7 @@ async function verifyRevokedSource(page, base, sourceKind) {
   await page.goto(base);
   await loading;
   assert.equal(await button('采用生成结果').count(), 0, '重新核验前不应显示上次尚未采用的稿件');
+  assert.equal(await button('查看生成稿').count(), 0);
   gate.release();
   await button('检查材料').click();
   assert.deepEqual(calls, [['1', '911']]);
@@ -542,6 +604,7 @@ async function verifyRevokedSource(page, base, sourceKind) {
   await warning.waitFor();
   assert.match(await warning.innerText(), fromArticle ? /部分报道已无法取用/ : /图库材料/);
   assert.equal(await button('采用生成结果').count(), 0);
+  assert.equal(await button('查看生成稿').count(), 0);
   assert.equal(await button('重试').count(), 0);
   assert.equal(await page.getByRole('textbox', { name: '正文段落 1' }).innerText(), '正文保留。');
   await page.waitForFunction(key => !JSON.parse(localStorage.getItem(key)).pendingResults?.press_release, key);
@@ -674,7 +737,14 @@ async function verifyRetryRecovery(page, base) {
   await alert('第二次生成中断');
   assert.match(receipts[0], /^[a-zA-Z0-9_-]{8,100}$/);
   assert.equal(receipts[0], receipts[1], '刷新后找回已提交的重试，不再扣费');
-  await retry.click();
+
+  await clickWithNewUsageConfirmation(page, retry, false);
+  assert.equal(receipts.length, 2, '取消另计用量后不发重试请求');
+  const [conflict] = await Promise.all([
+    waitForPost(page, '/api/ai/news/jobs/904/retry'),
+    clickWithNewUsageConfirmation(page, retry),
+  ]);
+  assert.equal(conflict.status(), 409);
   await alert('请核对用量');
   assert.equal(receipts.length, 3);
   assert.notEqual(receipts[2], receipts[1], '回执确认后显式重试重新编号');

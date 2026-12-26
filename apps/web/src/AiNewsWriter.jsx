@@ -52,6 +52,8 @@ import { NewsInsights, NewsReferencePanel } from './NewsInsights';
 import { listRawPhotos } from './wechat/docModel';
 import { useNewsImageDownload } from './wechat/useNewsImageDownload';
 
+const NewsResultComparison = React.lazy(() => import('./NewsResultComparison'));
+
 // 渠道状态中文标签（ai_jobs.status 取值集：pending/running/succeeded/failed/cancelled）
 const CHANNEL_STATUS_LABEL = {
   pending: '排队中',
@@ -511,6 +513,15 @@ const NewsWriter = ({ activityIntent, incoming, onDismiss, onTransfer, initialCh
 
   }, [selectedPhotos]);
 
+
+  const availableResult = !revalidating && !trackingError ? pendingResults[activeChannelKey] : null;
+  const [comparison, setComparison] = React.useState(null);
+  const comparisonOpen = Boolean(availableResult && comparison?.result === availableResult &&
+    comparison.channel === activeChannelKey && comparison.headers === scopeHeaders && comparison.userId === currentUser?.id);
+  const comparisonDraft = React.useMemo(() => comparisonOpen ? resultContent(availableResult) : null, [comparisonOpen, availableResult]);
+  React.useEffect(() => {
+    if (!comparisonOpen && comparison) setComparison(null);
+  }, [comparison, comparisonOpen]);
 
   const decidePendingResult = React.useCallback((channelKey, adopt) => {
     setResults(previous => {
@@ -1203,6 +1214,11 @@ const NewsWriter = ({ activityIntent, incoming, onDismiss, onTransfer, initialCh
               </div>
             </Modal>
 
+            {comparisonOpen ? <React.Suspense fallback={<Modal visible title="对照生成稿" onCancel={() => setComparison(null)}
+              footer={null}><p role="status">正在打开对照…</p></Modal>}>
+              <NewsResultComparison current={activeContent} generated={comparisonDraft} channel={activeChannelKey}
+                selectedPhotos={selectedPhotos} onClose={() => setComparison(null)} />
+            </React.Suspense> : null}
             <div className="news-result-pane" onKeyDown={(event) => {
               if (event.defaultPrevented || event.nativeEvent.isComposing || event.target.closest('.news-context-chat') || !(event.ctrlKey || event.metaKey)) return;
               const key = event.key.toLowerCase();
@@ -1211,8 +1227,11 @@ const NewsWriter = ({ activityIntent, incoming, onDismiss, onTransfer, initialCh
               if (!isGenerating) stepActiveEdit(key === 'y' || event.shiftKey ? 'redo' : 'undo');
             }}>
               <section className="news-result-surface" aria-label="稿件">
-                {pendingResults[activeChannelKey] && !revalidating && !trackingError ? <div className="news-pending-result" role="status">
+                {availableResult ? <div className="news-pending-result" role="status">
                   <span>AI 生成结果待采用：你在生成期间修改过草稿，结果未自动覆盖。</span>
+                  <Button size="small" onClick={() => setComparison({
+                    result: availableResult, channel: activeChannelKey, headers: scopeHeaders, userId: currentUser?.id,
+                  })}>查看生成稿</Button>
                   <Button size="small" type="primary" onClick={() => decidePendingResult(activeChannelKey, true)}>采用生成结果</Button>
                   <Button size="small" theme="borderless" onClick={() => decidePendingResult(activeChannelKey, false)}>保留我的修改</Button>
                 </div> : null}

@@ -31,6 +31,23 @@ async function newOfflineContext(browser, base, options = {}, insecureOrigin) {
   return { context, blocked };
 }
 
+async function confirmNewUsage(page, action) {
+  const confirmation = page.waitForEvent('dialog').then(async dialog => {
+    const message = dialog.message();
+    await dialog.accept();
+    assert.match(message, /新任务会另计用量/);
+  });
+  await Promise.all([confirmation, action()]);
+}
+
+async function waitForRevisionRequest(page, instruction) {
+  const request = await page.waitForFunction(instruction => Object.keys(localStorage)
+    .filter(key => key.includes(':revision:'))
+    .map(key => JSON.parse(localStorage.getItem(key)).payload)
+    .find(payload => payload.instruction === instruction), instruction);
+  return request.jsonValue();
+}
+
 async function activeArticle(page) {
   const handle = await page.waitForFunction(key => JSON.parse(localStorage.getItem(key)), workflowRoot + ':active-article');
   return handle.jsonValue();
@@ -348,7 +365,7 @@ async function main() {
         assert.equal(await page.evaluate(() => JSON.parse(sessionStorage.getItem('fixture-writes') || '[]').length), 0, 'photos/album title do not substitute for facts');
         await material.fill('今天在报告厅举行学生实践交流，同学介绍项目，教师点评。重点写交流过程。');
         await snapshot('materials');
-        await page.getByRole('button', { name: '生成初稿', exact: true }).dblclick();
+        await confirmNewUsage(page, () => page.getByRole('button', { name: '生成初稿', exact: true }).dblclick());
         await page.getByText('后台生成中', { exact: true }).waitFor();
         await page.waitForFunction(key => Boolean(JSON.parse(localStorage.getItem(key) || '{}').batchId), pressKey);
         await page.reload();
@@ -422,7 +439,7 @@ async function main() {
         await snapshot('news-edit');
         await page.getByRole('button', { name: '补充材料 / 重新生成', exact: true }).click();
         await material.fill('学生在报告厅交流，教师点评，补充报道重点：实践过程。');
-        await page.getByRole('button', { name: '重新生成', exact: true }).click();
+        await confirmNewUsage(page, () => page.getByRole('button', { name: '重新生成', exact: true }).click());
         assert.equal(await textValue(page.getByRole('textbox', { name: '稿件标题', exact: true })), '人工修改的标题', 'old edits remain visible during regeneration');
         await page.waitForFunction(key => JSON.parse(localStorage.getItem(key) || '{}').channelContent?.press_release?.history?.[0]?.title === '人工修改的标题', pressKey);
         await waitForTitle(page, '学生分享实践项目 师生交流推进思路');
@@ -517,7 +534,7 @@ async function main() {
         assert.equal(await page.evaluate(() => Object.keys(localStorage).filter(key => key.includes(':revision:')).length), 1);
         await snapshot('wechat-chat');
         await page.getByRole('textbox', { name: '改稿要求', exact: true }).fill('在这版建议上再简短一点。');
-        await page.getByRole('button', { name: '继续调整', exact: true }).click();
+        await confirmNewUsage(page, () => page.getByRole('button', { name: '继续调整', exact: true }).click());
         await page.getByRole('status').filter({ hasText: '后台改稿中' }).waitFor();
         await page.getByRole('button', { name: '采用修改', exact: true }).waitFor();
         const roundTwo = await page.evaluate(() => Object.keys(localStorage).filter(key => key.includes(':revision:'))
@@ -535,9 +552,8 @@ async function main() {
         await firstParagraph.click();
         await openBlockAI(page, firstParagraph);
         await page.getByRole('textbox', { name: '改稿要求', exact: true }).fill('语气再自然一点。');
-        await page.getByRole('button', { name: '发送', exact: true }).click();
-        const freshRequest = await page.evaluate(() => Object.keys(localStorage).filter(key => key.includes(':revision:'))
-          .map(key => JSON.parse(localStorage.getItem(key)).payload).find(payload => payload.instruction === '语气再自然一点。'));
+        await confirmNewUsage(page, () => page.getByRole('button', { name: '发送', exact: true }).click());
+        const freshRequest = await waitForRevisionRequest(page, '语气再自然一点。');
         assert.deepEqual(freshRequest.conversation, [], 'a new edit does not inherit instructions from earlier edits');
         await page.getByRole('textbox', { name: '正文段落 1', exact: true }).fill('手动修改的新版本，不能被旧建议覆盖。');
         await page.waitForFunction(key => JSON.parse(localStorage.getItem(key) || '{}').channelContent?.wechat_article?.markdownText.includes('手动修改的新版本'), draftKey);
@@ -636,14 +652,14 @@ async function main() {
         const bounds = await floating.boundingBox(), targetBounds = await paragraph.boundingBox();
         assert.ok(bounds.x >= 0 && bounds.x + bounds.width <= width + 1);
         assert.ok(Math.abs(bounds.y - targetBounds.y) < 500, 'popup is anchored near the text, not a separate page section');
-        await page.getByRole('button', { name: '润色', exact: true }).click();
+        await confirmNewUsage(page, () => page.getByRole('button', { name: '润色', exact: true }).click());
         await page.getByRole('button', { name: '采用修改', exact: true }).waitFor();
         assert.equal(await textValue(paragraph), sourceBeforePolish);
         await page.getByRole('button', { name: '采用修改', exact: true }).click();
         await page.waitForFunction(() => document.querySelector('.news-edit-paragraph')?.textContent.includes('学生围绕实践项目'));
         const beforeCompletion = await textValue(paragraph);
         await selectText(page, paragraph, 1);
-        await page.getByRole('button', { name: '补全', exact: true }).click();
+        await confirmNewUsage(page, () => page.getByRole('button', { name: '补全', exact: true }).click());
         await page.getByRole('button', { name: '采用修改', exact: true }).waitFor();
         await snapshot('context-completion');
         await page.getByRole('button', { name: '采用修改', exact: true }).click();
@@ -655,10 +671,10 @@ async function main() {
         assert.ok(completionRequest.source.blocks.length >= 5, 'a one-character target still receives the entire document and photo captions');
         await paragraph.click();
         await openBlockAI(page, paragraph);
-        await page.getByRole('button', { name: '补段落', exact: true }).click();
+        await confirmNewUsage(page, () => page.getByRole('button', { name: '补段落', exact: true }).click());
         await page.getByRole('button', { name: '采用修改', exact: true }).waitFor();
         await page.getByRole('textbox', { name: '改稿要求', exact: true }).fill('这段再简短一点。');
-        await page.getByRole('button', { name: '继续调整', exact: true }).click();
+        await confirmNewUsage(page, () => page.getByRole('button', { name: '继续调整', exact: true }).click());
         await page.getByRole('button', { name: '采用修改', exact: true }).waitFor();
         const scopedFollowUp = await page.evaluate(() => Object.keys(localStorage).filter(key => key.includes(':revision:'))
           .map(key => JSON.parse(localStorage.getItem(key)).payload).find(payload => payload.instruction === '这段再简短一点。'));
@@ -675,7 +691,7 @@ async function main() {
         await selectText(page, paragraph, 2, secondParagraph, 3);
         assert.equal(await page.getByRole('button', { name: '补全', exact: true }).isDisabled(), true);
         await page.getByRole('textbox', { name: '改稿要求', exact: true }).fill('保留全文事实，只改我选中的这些文字。');
-        await page.getByRole('button', { name: '精简', exact: true }).click();
+        await confirmNewUsage(page, () => page.getByRole('button', { name: '精简', exact: true }).click());
         await page.getByRole('button', { name: '采用修改', exact: true }).waitFor();
         const ranged = await page.evaluate(() => Object.keys(localStorage).filter(key => key.includes(':revision:'))
           .map(key => JSON.parse(localStorage.getItem(key)).payload).find(payload => payload.instruction === '保留全文事实，只改我选中的这些文字。'));
@@ -691,14 +707,13 @@ async function main() {
         await paragraph.click();
         await openBlockAI(page, paragraph);
         await page.getByRole('textbox', { name: '改稿要求', exact: true }).fill('补一段本次负责人在现场说的原话。');
-        await page.getByRole('button', { name: '补段落', exact: true }).click();
+        await confirmNewUsage(page, () => page.getByRole('button', { name: '补段落', exact: true }).click());
         await page.getByText('请提供本次负责人的现场发言原文。', { exact: true }).waitFor();
         assert.equal(await page.getByRole('button', { name: '采用修改', exact: true }).count(), 0, 'missing facts are a clarification, not invented prose');
         await snapshot('context-clarification');
         await page.getByRole('textbox', { name: '改稿要求', exact: true }).fill('负责人说：“大家交流得很充分。”');
-        await page.getByRole('button', { name: '发送', exact: true }).click();
-        const clarification = await page.evaluate(() => Object.keys(localStorage).filter(key => key.includes(':revision:'))
-          .map(key => JSON.parse(localStorage.getItem(key)).payload).find(payload => payload.instruction.startsWith('负责人说')));
+        await confirmNewUsage(page, () => page.getByRole('button', { name: '发送', exact: true }).click());
+        const clarification = await waitForRevisionRequest(page, '负责人说：“大家交流得很充分。”');
         assert.equal(clarification.mode, 'add_paragraph', 'answering the current fact question retains the original editing action');
         assert.ok(clarification.conversation.some(item => item.text === '补一段本次负责人在现场说的原话。'));
         assert.ok(clarification.conversation.some(item => item.text === '请提供本次负责人的现场发言原文。'));

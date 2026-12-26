@@ -1,0 +1,30 @@
+.news-comparison-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px;
+}
+.news-comparison-version {
+  border: 1px solid color-mix(in srgb, currentColor 18%, transparent);
+  border-radius: 8px;
+  padding: 12px;
+  overflow-wrap: anywhere;
+}
+.news-comparison-version h3,
+.news-comparison-version p { margin: 0 0 8px; }
+.news-comparison-version h4 { margin: 12px 0 6px; }
+.news-comparison-version ol,
+.news-comparison-version ul { margin: 0; padding-inline-start: 24px; }
+.news-comparison-body {
+  max-height: 45vh;
+  overflow: auto;
+  line-height: 1.65;
+  white-space: pre-wrap;
+}
+.news-comparison-body mark {
+  color: inherit;
+  background: color-mix(in srgb, #d7a331 30%, transparent);
+}
+@media (max-width: 640px) {
+  .news-comparison-grid { grid-template-columns: minmax(0, 1fr); }
+  .news-comparison-body { max-height: 30vh; }
+}
