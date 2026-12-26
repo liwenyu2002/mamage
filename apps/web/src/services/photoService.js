@@ -1012,9 +1012,6 @@ async function uploadOrdinaryPhoto(file, formData, signature, scope, options) {
   if (selectedRecovery?.samePage && (!previous?.needsReceipt || previous.id !== selectedRecovery.id || section !== '')) {
     throw pendingPhotoReceipt(new Error('原上传已失效，请先在相册中核对'));
   }
-  if (!previous?.active && !previous?.needsReceipt && !recoveryRecord && canRecover) {
-    recoveryScope.assertNewUpload();
-  }
   if (recoveryRecord && (!canRecover || recoveryRecord.section !== section
       || (previous && previous.id !== recoveryRecord.id))) {
     throw pendingPhotoReceipt(new Error('请在原工作区和环节核对上传'));
@@ -1027,7 +1024,7 @@ async function uploadOrdinaryPhoto(file, formData, signature, scope, options) {
   const controller = new AbortController();
   const { signal } = controller;
   ordinaryPhotoRequests.set(file, intent);
-  let touchMarker;
+  let touchMarker, resumedAdmission = false;
   async function send() {
     for (let attempt = 0; ; attempt++) {
       signal.throwIfAborted();
@@ -1037,6 +1034,7 @@ async function uploadOrdinaryPhoto(file, formData, signature, scope, options) {
       try {
         if (canRecover && !intent.journalChecked) {
           if (recoveryRecord) {
+            await recoveryScope.refresh().catch(() => {});
             const saved = recoveryScope.readReceipt(recoveryRecord.id);
             if (saved?.version !== 2 || !saved.fingerprint || saved.section !== section
                 || await recoveryScope.fingerprint(file) !== saved.fingerprint
@@ -1048,12 +1046,22 @@ async function uploadOrdinaryPhoto(file, formData, signature, scope, options) {
             intent.journalSaved = true;
           } else {
             // Record the pending receipt even when this browser cannot hash the file.
-            intent.journalSaved = recoveryScope.remember(intent.id, null, section, true);
+            if (!intent.needsReceipt) {
+              intent.journalSaved = await recoveryScope.reserve(intent.id, section);
+              signal.throwIfAborted();
+              assertPhotoUploadScope(scope);
+            }
             if (intent.journalSaved && recoveryScope.canFingerprint(file)) {
               void recoveryScope.fingerprint(file).then(digest => recoveryScope.completeFingerprint(intent.id, digest));
             }
           }
           intent.journalChecked = true;
+        }
+        if (intent.journalSaved && intent.needsReceipt && !resumedAdmission) {
+          await recoveryScope.resume(intent.id);
+          signal.throwIfAborted();
+          assertPhotoUploadScope(scope);
+          resumedAdmission = true;
         }
         if (intent.journalSaved) touchMarker ??= recoveryScope.track(intent.id);
         touchMarker?.();
@@ -1066,7 +1074,7 @@ async function uploadOrdinaryPhoto(file, formData, signature, scope, options) {
         intent.needsReceipt = true;
         signal.throwIfAborted();
         assertPhotoUploadScope(scope);
-        if (intent.journalSaved) recoveryScope?.finish(intent.id);
+        if (intent.journalSaved) await recoveryScope.finish(intent.id);
         if (ordinaryPhotoRequests.get(file) === intent) ordinaryPhotoRequests.delete(file);
         return receipt;
       } catch (error) {
@@ -1099,9 +1107,9 @@ async function uploadOrdinaryPhoto(file, formData, signature, scope, options) {
   }
 
   intent.controller = controller;
-  intent.active = Promise.resolve().then(send).catch(error => {
+  intent.active = Promise.resolve().then(send).catch(async error => {
     if (!intent.needsReceipt && intent.journalSaved) {
-      recoveryScope?.finish(intent.id);
+      await recoveryScope.finish(intent.id);
       delete intent.journalChecked;
       delete intent.journalSaved;
     }
@@ -1446,14 +1454,20 @@ async function uploadPhotos(formDataOrObj, { onProgress, batchRoute, recoverySco
   }
   if (recoveryRecord && video) throw new Error('仅普通照片支持重新选择后核对');
   if (video || (!recoveryRecord && !previous && !batchRoute?.photoProxy && canTryDirectUpload(file))) {
-    if (!video && recoveryScope?.token === scope.token && recoveryScope.workspace === (scope.workspace || 'legacy')
-        && recoveryScope.key.endsWith(':' + photoForm.get('projectId'))) {
-      recoveryScope.assertNewUpload();
-    }
+    const coordinateDirect = !video && recoveryScope?.token === scope.token && recoveryScope.workspace === (scope.workspace || 'legacy')
+      && recoveryScope.key.endsWith(':' + photoForm.get('projectId'));
+    const directId = coordinateDirect ? createClientRequestId() : null;
+    if (directId) await recoveryScope.reserve(directId, '', false);
     const direct = video ? uploadViaDirectVideo : uploadViaDirectCos;
     try {
-      return await direct(file, fields, {onProgress, uploadApiBase, scope});
+      assertPhotoUploadScope(scope);
+      const touch = directId && recoveryScope.track(directId);
+      const receipt = await direct(file, fields, { onProgress: touch ? event => { touch(); onProgress?.(event); } : onProgress,
+        uploadApiBase, scope });
+      if (directId) await recoveryScope.finish(directId);
+      return receipt;
     } catch (error) {
+      if (directId && !error.directUploadCompletionUnknown) await recoveryScope.finish(directId);
       if (video && (error.directUploadCompletionUnknown || error.directUploadCompletionRejected)) throw error;
       assertPhotoUploadScope(scope);
       if (isDirectUploadUnavailable(error) && typeof window !== 'undefined') {

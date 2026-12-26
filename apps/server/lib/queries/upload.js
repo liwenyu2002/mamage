@@ -7,6 +7,24 @@ async function findProjectPhotoIdsForUpdate(conn, projectId, photoId) {
   return rows && rows.length ? rows[0] : null;
 }
 
+// Legacy CSV and string IDs use the locked compatibility path. Canonical
+// arrays can be appended atomically without transferring the old list.
+async function appendCanonicalProjectPhotoId(conn, projectId, photoId) {
+  const [result] = await conn.query(
+    `UPDATE projects p JOIN photos ph ON ph.project_id = p.id AND ph.id = ?
+        SET p.photo_ids = CASE
+          WHEN JSON_CONTAINS(COALESCE(p.photo_ids, JSON_ARRAY()), CAST(? AS JSON)) THEN p.photo_ids
+          ELSE JSON_ARRAY_APPEND(COALESCE(p.photo_ids, JSON_ARRAY()), '$', CAST(? AS UNSIGNED))
+        END
+      WHERE p.id = ? AND CASE
+        WHEN p.photo_ids IS NULL THEN TRUE
+        WHEN JSON_VALID(p.photo_ids) THEN JSON_SCHEMA_VALID(
+          '{"type":"array","items":{"type":"integer","minimum":1,"maximum":9007199254740991}}', p.photo_ids)
+        ELSE FALSE END`,
+    [photoId, String(photoId), photoId, projectId]);
+  return result.affectedRows > 0;
+}
+
 async function findProjectUnitId(conn, projectId) {
   const [rows] = await conn.query('SELECT unit_id FROM projects WHERE id = ? LIMIT 1', [projectId]);
   return rows && rows.length ? rows[0].unit_id : null;
@@ -36,7 +54,7 @@ async function markVideoSemanticPending(db, photoId) {
 }
 
 module.exports = {
-  findProjectPhotoIdsForUpdate, findProjectUnitId,
+  findProjectPhotoIdsForUpdate, appendCanonicalProjectPhotoId, findProjectUnitId,
   findPhotographerName, findVideoAiStatus, findSemanticTaskStatus, markVideoSemanticPending,
 };
 

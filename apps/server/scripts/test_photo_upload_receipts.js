@@ -297,3 +297,64 @@ test('video replay reports queued and failed work, and completed preview-only ha
     assert.equal(replay.body.aiStatus, 'done');
   }
 });
+
+function projectIndexFixture({ value, live, oldServer = false }) {
+  const { parseProjectPhotoIds, updateProjectPhotoIds } = require('../lib/queries/photos');
+  const commands = [];
+  const conn = {
+    async beginTransaction() { commands.push('begin'); },
+    async commit() { commands.push('commit'); },
+    async rollback() {},
+    release() {},
+    async query(sql, params) {
+      if (sql.includes('JSON_ARRAY_APPEND')) {
+        commands.push('atomic');
+        assert.match(sql, /JOIN photos ph ON ph.project_id = p.id AND ph.id = \?/);
+        assert.deepEqual(params, [params[0], String(params[0]), params[0], 7]);
+        if (oldServer) throw Object.assign(Error('function unavailable'), { errno: 1305 });
+        if (!live.has(params[0])) return [{ affectedRows: 0 }];
+        let ids;
+        try { ids = value === null ? [] : JSON.parse(value); } catch { return [{ affectedRows: 0 }]; }
+        if (!Array.isArray(ids) || !ids.every(Number.isSafeInteger)) return [{ affectedRows: 0 }];
+        if (!ids.includes(params[0])) value = JSON.stringify([...ids, params[0]]);
+        return [{ affectedRows: 1 }];
+      }
+      if (sql.includes('FOR UPDATE')) {
+        commands.push('legacy-read');
+        return [live.has(params[0]) ? [{ photo_ids: value }] : []];
+      }
+      assert.match(sql, /^UPDATE projects SET photo_ids/);
+      commands.push('legacy-write');
+      value = params[0];
+      return [{}];
+    },
+  };
+  const append = vm.runInNewContext(section('async function appendPhotoIdToProject(', 'async function createPhotoRecord(')
+    + section('async function appendPhotoIdToProjectBestEffort(', 'function nowMs(')
+    + '\nappendPhotoIdToProjectBestEffort;', { pool: { getConnection: async () => conn },
+    uploadDao: dao, parseProjectPhotoIds, updateProjectPhotoIds, process: { env: {} }, console });
+  return { append, commands, value: () => value };
+}
+
+test('54 project index additions use one small parameterized statement each without fetching the array', async t => {
+  const original = Array.from({ length: 4000 }, (_, i) => 100001 + i);
+  const added = Array.from({ length: 54 }, (_, i) => 104001 + i);
+  const fixture = projectIndexFixture({ value: JSON.stringify(original), live: new Set(added) });
+  await Promise.all(added.map(id => fixture.append(7, id)));
+  assert.deepEqual(JSON.parse(fixture.value()), [...original, ...added]);
+  assert.deepEqual(fixture.commands, Array(54).fill('atomic'));
+  t.diagnostic('54 statements, 0 explicit index transactions, 0 ID arrays returned');
+  await fixture.append(7, added[0]);
+  assert.equal(JSON.parse(fixture.value()).length, 4054);
+});
+
+test('mixed ID arrays and older MySQL use the locked parser, and moved photos stay out', async () => {
+  for (const [value, oldServer] of [['["1","2"]', false], ['1,2', false], ['1,2', true]]) {
+    const fixture = projectIndexFixture({ value, live: new Set([3]), oldServer });
+    await fixture.append(7, 3);
+    await fixture.append(7, 6);
+    assert.deepEqual(JSON.parse(fixture.value()), [1, 2, 3]);
+    assert.deepEqual(fixture.commands, ['atomic', 'begin', 'legacy-read', 'legacy-write', 'commit',
+      'atomic', 'begin', 'legacy-read', 'commit']);
+  }
+});

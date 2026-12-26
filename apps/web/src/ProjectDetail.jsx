@@ -1327,11 +1327,11 @@ function ProjectDetailInner({
     }
   }, [add, recoveryScope, readActiveUploadRecovery, staged]);
 
-  const discardPhotoRecovery = React.useCallback((visibleIds) => {
+  const discardPhotoRecovery = React.useCallback(async (visibleIds) => {
     if (uploadInFlight.current || selectingRecovery || getToken() !== recoveryScope?.token) return;
     if (!window.confirm('请先在原相册核对这些照片。放弃后，同一浏览器的其他标签页也会清除这些待核对记录。仍在上传的记录会保留。')) return;
     const selectedIds = new Set(visibleIds ?? recoveryRecords.map(item => item.id));
-    if (!recoveryScope.forget(selectedIds)) {
+    if (!(await recoveryScope.discard(selectedIds))) {
       const active = readActiveUploadRecovery()?.some(item => item.active && selectedIds.has(item.id));
       Toast.warning(active ? '还有照片正在上传或等待确认，请稍后再清除恢复记录' : '无法清除恢复记录，请检查浏览器存储权限');
       return;

@@ -981,22 +981,29 @@ async function appendPhotoIdToProjectBestEffort(projectId, insertedId) {
   if (!projectId || !insertedId) return;
   const maxAttempts = Math.max(1, Number(process.env.UPLOAD_PROJECT_PHOTO_IDS_ATTEMPTS || 2));
   for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
-    const conn = await pool.getConnection();
+    let conn, inTransaction = false;
     try {
+      conn = await pool.getConnection();
+      try {
+        if (await uploadDao.appendCanonicalProjectPhotoId(conn, projectId, insertedId)) return;
+      } catch (error) {
+        if (error.code !== 'ER_SP_DOES_NOT_EXIST' && error.errno !== 1305) throw error;
+      }
       await conn.beginTransaction();
+      inTransaction = true;
       await appendPhotoIdToProject(conn, projectId, insertedId);
       await conn.commit();
       return;
-    } catch (err) {
-      try { await conn.rollback(); } catch (e) { }
-      if (!isRetryableDbWriteError(err) || attempt >= maxAttempts) {
-        console.warn('[upload] skip project photo_ids sync:', err && err.message ? err.message : err);
+    } catch (error) {
+      if (inTransaction) await conn.rollback().catch(() => {});
+      if (!isRetryableDbWriteError(error) || attempt >= maxAttempts) {
+        console.warn('[upload] skip project photo_ids sync:', error.message);
         return;
       }
-      await sleep(80 * attempt + Math.floor(Math.random() * 80));
     } finally {
-      conn.release();
+      conn?.release();
     }
+    await sleep(80 * attempt + Math.floor(Math.random() * 80));
   }
 }
 

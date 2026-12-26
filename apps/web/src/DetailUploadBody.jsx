@@ -15,10 +15,7 @@ export default function DetailUploadBody({
   const recoveryInput = React.useRef(null);
   const [liveRecovery, setLiveRecovery] = React.useState(null);
   React.useEffect(() => {
-    if (!initialRecoveryCount && !initialManualCount) {
-      setLiveRecovery(null);
-      return undefined;
-    }
+    setLiveRecovery(null);
     return recoveryScope?.watch(setLiveRecovery);
   }, [recoveryScope, initialRecoveryCount, initialManualCount]);
   const recoveryCount = liveRecovery ? liveRecovery.filter(canReplayPhotoUpload).length : initialRecoveryCount;

@@ -1,7 +1,8 @@
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
-const { test } = require('node:test');
+const { test, beforeEach, afterEach } = require('node:test');
 const vm = require('node:vm');
+const { AsyncLocalStorage } = require('node:async_hooks');
 const { createHash } = require('node:crypto');
 const recovery = require('../src/services/photoUploadRecovery.js');
 const loadPhotoService = require('./fixtures/photo-service.cjs');
@@ -9,6 +10,63 @@ const { createClientRequestId } = require('../src/utils/clientRequestId.js');
 const { readErrorBody } = require('../src/services/httpError.mjs');
 const receiptHelpers = require('../src/services/uploadReceipt.js');
 const { createInitialUploadProgress, reduceUploadProgress, getUploadFileKey, getUploadFileMetadataKey } = require('../src/utils/uploadProgress.js');
+
+// The browser fixture also exercises real IndexedDB. This mock makes the
+// interleaving reproducible and only commits changes after a transaction ends.
+function simulatedIndexedDB() {
+  const entries = new Map(), queue = [];
+  let running = false;
+  function drain() {
+    if (running || !queue.length) return;
+    running = true;
+    setImmediate(queue.shift());
+  }
+  return { open() {
+    const opening = {};
+    setImmediate(() => {
+      opening.result = { close() {}, transaction() {
+        let key, next, changed = false, abort = false;
+        const txn = {
+          abort() { abort = true; },
+          objectStore: () => ({
+            get(id) {
+              key = id;
+              const reading = {};
+              queue.push(() => {
+                try {
+                  if (!abort) {
+                    reading.result = structuredClone(entries.get(key));
+                    reading.onsuccess();
+                  }
+                  if (abort) txn.onabort?.();
+                  else {
+                    if (changed && next === undefined) entries.delete(key);
+                    else if (changed) entries.set(key, next);
+                    txn.oncomplete();
+                  }
+                } finally { running = false; drain(); }
+              });
+              drain();
+              return reading;
+            },
+            put(value) { changed = true; next = structuredClone(value); },
+            delete() { changed = true; next = undefined; },
+          }),
+        };
+        return txn;
+      } };
+      opening.onsuccess();
+    });
+    return opening;
+  } };
+}
+
+const nativeIndexedDB = Object.getOwnPropertyDescriptor(globalThis, 'indexedDB');
+beforeEach(() => Object.defineProperty(globalThis, 'indexedDB', { configurable: true, value: simulatedIndexedDB() }));
+afterEach(() => {
+  if (nativeIndexedDB) Object.defineProperty(globalThis, 'indexedDB', nativeIndexedDB);
+  else delete globalThis.indexedDB;
+});
 
 const newPhoto = () => new File(['image'], 'sample.jpg', { type: 'image/jpeg', lastModified: 1 });
 const timeout = () => Object.assign(new Error('上传确认超时'), { status: 0 });
@@ -514,7 +572,7 @@ test('discard and expiration isolate recovery records and expired uploads still 
   const id = createClientRequestId(), otherId = createClientRequestId();
   assert.ok(original.remember(id, fingerprint, '3'));
   assert.ok(otherAlbum.remember(otherId, fingerprint, ''));
-  assert.ok(original.forget(new Set([id])));
+  assert.ok(await original.discard(new Set([id])));
   assert.deepEqual(original.read(), []);
   assert.equal(otherAlbum.read()[0].id, otherId);
   const [[key, saved]] = values;
@@ -522,7 +580,7 @@ test('discard and expiration isolate recovery records and expired uploads still 
   assert.deepEqual(otherAlbum.read(), [{ id: otherId, manualOnly: true }]);
   assert.throws(() => otherAlbum.assertNewUpload(), /待核对/);
   assert.doesNotMatch([...values.values()][0], new RegExp(fingerprint));
-  assert.ok(otherAlbum.forget(new Set([otherId])));
+  assert.ok(await otherAlbum.discard(new Set([otherId])));
   assert.deepEqual(otherAlbum.read(), []);
   assert.equal(values.size, 0);
 });
@@ -719,6 +777,7 @@ function sharedPhotoStorage(t) {
 test('tabs share only unresolved markers and can deliberately upload the same file after acknowledgement', async t => {
   const { firstTab, secondTab, local, use } = sharedPhotoStorage(t);
   const first = harness(), second = harness(), scope = recovery.photoUploadRecoveryScope(7, 2, 1, 7, 'fixture');
+  const otherScope = recovery.photoUploadRecoveryScope(7, 2, 1, 7, 'fixture');
   const file = newPhoto();
   first.ctx.reply = () => { throw timeout(); };
   await assert.rejects(first.ctx.uploadPhotos({ file, projectId: 7 }, { recoveryScope: scope }), { uploadReceiptPending: true });
@@ -729,16 +788,16 @@ test('tabs share only unresolved markers and can deliberately upload the same fi
   for (const secret of [own.id, digest, '7:2:1:7', 'fixture', file.name]) assert.ok(!shared.includes(secret));
 
   use(secondTab);
-  const [foreign] = scope.read();
+  const [foreign] = otherScope.read();
   assert.equal(foreign.manualOnly, true);
   assert.equal(recovery.canReplayPhotoUpload(foreign), false);
   assert.equal(foreign.fingerprint, undefined);
   assert.deepEqual(recovery.photoUploadRecoveryScope(8, 2, 1, 7, 'other-user').read(), []);
   assert.deepEqual(recovery.photoUploadRecoveryScope(7, 2, 2, 7, 'fixture').read(), []);
   second.ctx.reply = () => success(29);
-  await assert.rejects(second.ctx.uploadPhotos({ file: newPhoto(), projectId: 7 }, { recoveryScope: scope }), /待核对/);
+  await assert.rejects(second.ctx.uploadPhotos({ file: newPhoto(), projectId: 7 }, { recoveryScope: otherScope }), /待核对/);
   second.allowDirect();
-  await assert.rejects(second.ctx.uploadPhotos({ file: newPhoto(), projectId: 7 }, { recoveryScope: scope }), /待核对/);
+  await assert.rejects(second.ctx.uploadPhotos({ file: newPhoto(), projectId: 7 }, { recoveryScope: otherScope }), /待核对/);
   assert.equal(second.posts.length, 0);
   assert.equal(second.direct.length, 0);
 
@@ -749,8 +808,9 @@ test('tabs share only unresolved markers and can deliberately upload the same fi
   assert.equal(local.size, 0);
 
   use(secondTab);
-  assert.deepEqual(scope.read(), []);
-  await second.ctx.uploadPhotos({ file: newPhoto(), projectId: 7 }, { recoveryScope: scope });
+  await otherScope.refresh();
+  assert.deepEqual(otherScope.read(), []);
+  await second.ctx.uploadPhotos({ file: newPhoto(), projectId: 7 }, { recoveryScope: otherScope });
   assert.equal(second.direct.length, 1, 'confirmed photos may be deliberately selected again');
   const freshOrdinary = harness();
   freshOrdinary.ctx.reply = () => success(30);
@@ -761,7 +821,7 @@ test('tabs share only unresolved markers and can deliberately upload the same fi
   const waiting = createClientRequestId();
   assert.equal(scope.remember(waiting, digest, ''), true);
   use(secondTab);
-  assert.ok(scope.forget(new Set(scope.read().map(record => record.id))));
+  assert.ok(await otherScope.discard(new Set(otherScope.read().map(record => record.id))));
   use(firstTab);
   assert.deepEqual(scope.read(), [], 'discard from the other tab must not resurrect the local copy');
   assert.equal(local.size, 0);
@@ -790,10 +850,11 @@ test('session quota preserves the shared marker and same-page acknowledgement cl
   assert.equal((await upload(first, original, file)).id, 77);
   assert.equal(first.posts.at(-1).id, first.posts[0].id);
   storage.use(storage.secondTab);
+  await other.refresh();
   assert.deepEqual(other.read(), []);
 });
 
-test('scoped writes and receipt acknowledgement do not enumerate unrelated storage keys', t => {
+test('scoped writes and receipt acknowledgement do not enumerate unrelated storage keys', async t => {
   const storage = sharedPhotoStorage(t);
   const scope = recovery.photoUploadRecoveryScope(7, 2, 1, 7, 'fixture');
   for (let i = 0; i < 2000; i++) storage.local.set('unrelated:' + i, '1');
@@ -801,7 +862,7 @@ test('scoped writes and receipt acknowledgement do not enumerate unrelated stora
     const id = createClientRequestId();
     scope.remember(id, '1'.repeat(64), '');
     assert.equal(scope.readReceipt(id).id, id);
-    scope.finish(id);
+    await scope.finish(id);
   }
   assert.equal(storage.local.size, 2000);
   assert.equal(storage.countScans(), 0);
@@ -826,8 +887,8 @@ test('selected discard leaves other in-flight markers intact, including when the
   let notices = second.read();
   assert.equal(notices.length, 2);
   assert.equal(notices.filter(record => record.active).length, 1);
-  assert.equal(second.forget(new Set(notices.map(record => record.id))), false);
-  assert.ok(second.forget(olderSelection));
+  assert.equal(await second.discard(new Set(notices.map(record => record.id))), false);
+  assert.ok(await second.discard(olderSelection));
   notices = second.read();
   assert.equal(notices.length, 1);
   assert.equal(notices[0].active, true);
@@ -837,6 +898,7 @@ test('selected discard leaves other in-flight markers intact, including when the
   release.resolve();
   assert.equal((await uploading).id, 88);
   storage.use(storage.secondTab);
+  await second.refresh();
   assert.deepEqual(second.read(), []);
 });
 
@@ -854,10 +916,10 @@ test('a timed-out request cannot be discarded from another tab until its in-flig
   storage.use(storage.secondTab);
   const [record] = second.read();
   assert.equal(record.active, true);
-  assert.equal(second.forget(new Set([record.id])), false);
+  assert.equal(await second.discard(new Set([record.id])), false);
   clock.mock.mockImplementation(() => record.activeUntil + 1);
   assert.equal(second.read()[0].active, undefined);
-  assert.ok(second.forget(new Set([record.id])));
+  assert.ok(await second.discard(new Set([record.id])));
   assert.deepEqual(second.read(), []);
 });
 
@@ -891,4 +953,98 @@ test('a definite 429 does not let a staged retry bypass another tab’s pending 
   storage.use(storage.firstTab);
   assert.equal((await sendStaged(staged)).id, 89);
   assert.equal(stagedTab.posts.length, 2);
+});
+
+test('54 files keep 54 records across concurrent tabs with no Web Locks or localStorage', async t => {
+  const contexts = new AsyncLocalStorage();
+  const session = Object.getOwnPropertyDescriptor(globalThis, 'sessionStorage');
+  const local = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
+  Object.defineProperty(globalThis, 'sessionStorage', { configurable: true, get() {
+    const values = contexts.getStore();
+    return { getItem: key => values.get(key) ?? null, setItem: (key, value) => values.set(key, value),
+      removeItem: key => values.delete(key) };
+  } });
+  Object.defineProperty(globalThis, 'localStorage', { configurable: true, get() { throw Error('blocked'); } });
+  t.after(() => {
+    if (session) Object.defineProperty(globalThis, 'sessionStorage', session); else delete globalThis.sessionStorage;
+    if (local) Object.defineProperty(globalThis, 'localStorage', local); else delete globalThis.localStorage;
+  });
+
+  const firstTab = new Map(), secondTab = new Map();
+  const first = harness(), second = harness(), store = fakePhotoReceiptRoute();
+  const scope = () => recovery.photoUploadRecoveryScope(7, 2, 1, 7, 'fixture');
+  const a = scope(), b = scope();
+  const input = i => ({ file: new File(['photo-' + i], 'photo-' + i + '.jpg', { type: 'image/jpeg' }),
+    projectId: 7, timelineSectionId: '301' });
+  const uploadA = photo => contexts.run(firstTab, () => first.ctx.uploadPhotos(photo, { recoveryScope: a }));
+  const uploadB = photo => contexts.run(secondTab, () => second.ctx.uploadPhotos(photo, { recoveryScope: b }));
+  first.ctx.reply = store.request;
+  second.ctx.reply = store.request;
+  for (let i = 1; i <= 53; i++) await uploadA(input(i));
+  first.ctx.reply = async post => { await store.request(post); throw timeout(); };
+  const last = input(54);
+  await Promise.all([
+    assert.rejects(uploadA(last), { uploadReceiptPending: true }),
+    assert.rejects(uploadB(input(54)), /待核对/),
+  ]);
+  assert.equal(second.posts.length, 0);
+  assert.equal(store.writes.length, 54);
+  assert.equal(first.posts.length, 55);
+  assert.equal(contexts.run(secondTab, () => b.read()[0].manualOnly), true);
+  first.ctx.reply = store.request;
+  await uploadA(last);
+  assert.equal(first.posts.at(-1).id, first.posts.at(-2).id);
+  assert.equal(store.writes.length, 54);
+  assert.equal(first.posts.length, 56);
+  await contexts.run(secondTab, () => b.refresh());
+  assert.deepEqual(contexts.run(secondTab, () => b.read()), []);
+});
+
+test('unavailable IndexedDB blocks fresh ordinary and direct submissions before transferring files', async () => {
+  Object.defineProperty(globalThis, 'indexedDB', { configurable: true, get() { throw Error('blocked'); } });
+  const { ctx, posts, direct, allowDirect } = harness();
+  const scope = recovery.photoUploadRecoveryScope(7, 2, 1, 7, 'fixture');
+  const submit = () => ctx.uploadPhotos({ file: newPhoto(), projectId: 7 }, { recoveryScope: scope });
+  await assert.rejects(submit(), { code: 'PHOTO_UPLOAD_COORDINATION_UNAVAILABLE' });
+  allowDirect();
+  await assert.rejects(submit(), { code: 'PHOTO_UPLOAD_COORDINATION_UNAVAILABLE' });
+  assert.deepEqual(posts, []);
+  assert.deepEqual(direct, []);
+});
+
+test('an already admitted upload can still recover its original key if IndexedDB becomes unavailable', async t => {
+  tempSessionStorage(t);
+  const { ctx, posts } = harness();
+  const recoveryScope = recovery.photoUploadRecoveryScope(7, 2, 1, 7, 'fixture');
+  const input = { file: newPhoto(), projectId: 7 };
+  ctx.reply = () => { throw timeout(); };
+  await assert.rejects(ctx.uploadPhotos(input, { recoveryScope }), { uploadReceiptPending: true });
+  Object.defineProperty(globalThis, 'indexedDB', { configurable: true, get() { throw Error('blocked'); } });
+  ctx.reply = () => success(32);
+  assert.equal((await ctx.uploadPhotos(input, { recoveryScope })).id, 32);
+  assert.equal(new Set(posts.map(post => post.id)).size, 1);
+});
+
+test('resuming a timed-out key renews admission before another tab can discard it', async t => {
+  const storage = sharedPhotoStorage(t);
+  const a = recovery.photoUploadRecoveryScope(7, 2, 1, 7, 'fixture');
+  const b = recovery.photoUploadRecoveryScope(7, 2, 1, 7, 'fixture');
+  const client = harness(), input = { file: newPhoto(), projectId: 7 };
+  client.ctx.reply = () => { throw timeout(); };
+  await assert.rejects(client.ctx.uploadPhotos(input, { recoveryScope: a }), { uploadReceiptPending: true });
+  const originalNow = Date.now, advanced = Date.now() + 5 * 60 * 1000 + 1;
+  Date.now = () => advanced;
+  t.after(() => { Date.now = originalNow; });
+  const entered = Promise.withResolvers(), finish = Promise.withResolvers();
+  client.ctx.reply = async () => { entered.resolve(); await finish.promise; return success(100); };
+  const resumed = client.ctx.uploadPhotos(input, { recoveryScope: a });
+  await entered.promise;
+  storage.use(storage.secondTab);
+  await b.refresh();
+  const [notice] = b.read();
+  assert.equal(notice.active, true);
+  assert.equal(await b.discard(new Set([notice.id])), false);
+  storage.use(storage.firstTab);
+  finish.resolve();
+  assert.equal((await resumed).id, 100);
 });

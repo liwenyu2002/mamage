@@ -744,7 +744,7 @@ async function refreshRecovery() {
       await modal.getByText(/上传需人工核对/).waitFor();
       assert.equal(await modal.getByRole('button', { name: '重新选择原照片' }).count(), 0);
       await modal.getByRole('button', { name: '放弃恢复', exact: true }).click();
-      assert.equal(await page.evaluate(key => sessionStorage.getItem(key), storageKey), null);
+      await page.waitForFunction(key => sessionStorage.getItem(key) === null, storageKey);
       assert.equal(posts.length, 3);
       await modal.getByRole('button', { name: '取消', exact: true }).click();
       await modal.waitFor({ state: 'hidden' });
@@ -779,6 +779,9 @@ async function digestBundleFixture() {
     import { photoUploadRecoveryScope } from ${JSON.stringify(path.join(root, 'src/services/photoUploadRecovery.js'))};
     const scope = photoUploadRecoveryScope(7, 2, 1, 9001, 'fixture');
     globalThis.fixtureDigest = files => Promise.all(files.map(file => scope.fingerprint(file)));
+    globalThis.reservePhoto = id => scope.reserve(id, '');
+    globalThis.finishPhoto = id => scope.finish(id);
+    globalThis.pendingPhotos = async () => { await scope.refresh(); return scope.read(); };
   `);
   const viteDir = path.join(work, 'vite');
   await build({ root, configFile: false, envDir: false, publicDir: false, logLevel: 'error', build: {
@@ -871,6 +874,25 @@ async function digestBundleFixture() {
         assert.equal(workerStarts.length, 1, name + ' reuses one worker for the entire selection');
         assert.ok(workerStarts[0].startsWith(origin + '/'));
         assert.ok(!secureRequests.includes(new URL(workerStarts[0]).pathname), name + ' keeps the worker off the initial route');
+        const peer = await context.newPage();
+        await peer.goto(origin);
+        for (const tab of [page, peer]) {
+          await tab.waitForFunction(() => typeof window.reservePhoto === 'function');
+          await tab.evaluate(() => Object.defineProperty(window, 'localStorage', { get() { throw Error('blocked'); } }));
+        }
+        const candidates = ['b'.repeat(32), 'c'.repeat(32)];
+        const admitted = await Promise.all([page, peer].map((tab, index) => tab.evaluate(
+          id => reservePhoto(id).then(() => true, error => {
+            if (!error.message.includes('待核对')) throw error;
+            return false;
+          }), candidates[index])));
+        assert.equal(admitted.filter(Boolean).length, 1, 'real HTTP IndexedDB admits one tab without localStorage');
+        const winner = admitted[0] ? page : peer;
+        const loser = admitted[0] ? peer : page;
+        assert.equal((await loser.evaluate(() => pendingPhotos()))[0].manualOnly, true);
+        await winner.evaluate(id => finishPhoto(id), candidates[admitted.indexOf(true)]);
+        assert.deepEqual(await loser.evaluate(() => pendingPhotos()), []);
+        await peer.close();
         await page.goto(origin + '/?blockWorker');
         await page.waitForFunction(() => typeof window.fixtureDigest === 'function');
         assert.deepEqual(await page.evaluate(() => fixtureDigest([new File(['abc'], 'sample.jpg')])), ['']);
