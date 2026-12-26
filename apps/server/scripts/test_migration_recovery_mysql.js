@@ -10,9 +10,63 @@ if (process.env.DB_HOST !== '127.0.0.1' || !process.env.DB_NAME?.endsWith('_work
 const { pool } = require('../db');
 const files = ['20261202_001_photo_metadata_sources.sql', '20261203_003_wechat_archive_revision.sql', '20261203_005_photo_copy_origin.sql'];
 const execute = promisify(execFile);
-const runMigrations = () => execute(process.execPath, [require.resolve('./run_migrations')], {
+const runMigrations = (...args) => execute(process.execPath, [require.resolve('./run_migrations'), ...args], {
   timeout: 30000, env: { ...process.env, DB_CONNECTION_LIMIT: '1' },
 });
+
+async function verifyMigrationSchemaContracts() {
+  const cases = [
+    {
+      filename: '20261226_009_ai_news_receipts_and_scope.sql',
+      corrupt: 'ALTER TABLE ai_jobs MODIFY retry_count INT UNSIGNED NOT NULL DEFAULT 1',
+      repair: 'ALTER TABLE ai_jobs MODIFY retry_count INT UNSIGNED NOT NULL DEFAULT 0',
+      appliedError: /ai_jobs\.retry_count/, pendingError: /009_incompatible_ai_jobs_retry_count/,
+    },
+    {
+      filename: '20261226_010_photo_upload_receipts.sql',
+      corrupt: 'ALTER TABLE photo_upload_receipts MODIFY lease_until DATETIME NULL',
+      repair: 'ALTER TABLE photo_upload_receipts MODIFY lease_until DATETIME(6) NULL',
+      appliedError: /photo_upload_receipts\.lease_until/,
+    },
+    {
+      filename: '20261226_011_ai_news_dispatch_and_receipts.sql',
+      corrupt: 'ALTER TABLE ai_jobs MODIFY failure_code VARCHAR(1) NULL',
+      repair: 'ALTER TABLE ai_jobs MODIFY failure_code VARCHAR(32) NULL',
+      appliedError: /ai_jobs\.failure_code/,
+    },
+    {
+      filename: '20261226_011_ai_news_dispatch_and_receipts.sql',
+      corrupt: 'ALTER TABLE ai_news_job_receipts DROP PRIMARY KEY, ADD PRIMARY KEY (user_id, request_key)',
+      repair: 'ALTER TABLE ai_news_job_receipts DROP PRIMARY KEY, ADD PRIMARY KEY (user_id, operation, request_key)',
+      appliedError: /ai_news_job_receipts\.PRIMARY/,
+    },
+    {
+      filename: '20261226_012_activity_article_images.sql',
+      corrupt: 'ALTER TABLE activity_article_archive_images DROP FOREIGN KEY fk_activity_archive_image',
+      repair: `ALTER TABLE activity_article_archive_images ADD CONSTRAINT fk_activity_archive_image
+        FOREIGN KEY (asset_id) REFERENCES activity_article_archives(asset_id) ON DELETE CASCADE`,
+      appliedError: /activity_article_archive_images\.fk_activity_archive_image/,
+    },
+  ];
+  assert.match((await runMigrations('--verify-schema')).stdout, /verified: 009–012 and 014/);
+  for (const { filename, corrupt, repair, appliedError, pendingError = appliedError } of cases) {
+    await pool.query(corrupt);
+    try {
+      await assert.rejects(runMigrations('--verify-schema'), error => appliedError.test(error.stderr));
+      const [oldReceipt] = await pool.query('SELECT filename FROM schema_migrations WHERE filename = ?', [filename]);
+      assert.equal(oldReceipt.length, 1);
+      await pool.query('DELETE FROM schema_migrations WHERE filename = ?', [filename]);
+      await assert.rejects(runMigrations(), error => pendingError.test(error.stderr));
+      const [falseReceipt] = await pool.query('SELECT filename FROM schema_migrations WHERE filename = ?', [filename]);
+      assert.equal(falseReceipt.length, 0);
+    } finally {
+      await pool.query(repair);
+    }
+    assert.match((await runMigrations()).stdout, /newly applied: 1,/);
+  }
+  assert.match((await runMigrations('--verify-schema')).stdout, /verified: 009–012 and 014/);
+  console.log('009–012 refuse incompatible existing objects with or without migration receipts');
+}
 
 async function verifyActivityProgressRecovery() {
   const filename = '20261226_014_activity_web_progress.sql';
@@ -138,6 +192,7 @@ async function main() {
     await pool.query('DELETE FROM photos WHERE id=?', [photo.insertId]);
   }
   await verifyActivityProgressRecovery();
+  await verifyMigrationSchemaContracts();
 }
 main().catch(error => { console.error(error.stderr || error.message); process.exitCode = 1; })
   .finally(() => pool.end());

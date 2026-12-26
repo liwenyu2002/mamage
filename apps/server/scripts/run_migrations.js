@@ -9,6 +9,7 @@
 //
 // Usage:
 //   node scripts/run_migrations.js
+//   node scripts/run_migrations.js --verify-schema  (read-only rollout check)
 
 try {
   const path = require('path');
@@ -21,6 +22,7 @@ const { pool } = require('../db');
 const { acquireJobLock } = require('../lib/job_lock');
 
 const { MIGRATIONS_DIR, listMigrationFiles } = require('../lib/migration_files');
+const { assertMigrationSchema, schemaCheckedMigrations } = require('./migration_schema_checks');
 const ACTIVITY_PROGRESS_MIGRATION = '20261226_014_activity_web_progress.sql';
 
 function splitStatements(sqlText) {
@@ -61,7 +63,7 @@ async function listApplied(conn) {
   return new Set((rows || []).map((r) => r.filename));
 }
 
-async function activityProgressResumeOffset(conn, statements) {
+async function activityProgressResumeOffset(conn, statements, { verifyDefiners = false } = {}) {
   if (statements.length !== 4) throw Error('Unexpected 014 statement count');
 
   const incompatible = name => Error(`Incompatible 014 definition: ${name}`);
@@ -96,7 +98,7 @@ async function activityProgressResumeOffset(conn, statements) {
 
   const [triggers] = await conn.query(`
     SELECT TRIGGER_NAME AS name, EVENT_OBJECT_TABLE AS tableName, EVENT_MANIPULATION AS event,
-           ACTION_TIMING AS timing, ACTION_ORIENTATION AS orientation, ACTION_STATEMENT AS body
+           ACTION_TIMING AS timing, ACTION_ORIENTATION AS orientation, ACTION_STATEMENT AS body, DEFINER AS definer
     FROM information_schema.TRIGGERS
     WHERE TRIGGER_SCHEMA = DATABASE() AND TRIGGER_NAME IN ('activity_web_media_insert', 'activity_web_media_update')`);
   const triggerPresent = ['INSERT', 'UPDATE'].map((event, i) => {
@@ -121,9 +123,41 @@ async function activityProgressResumeOffset(conn, statements) {
   // MySQL commits each DDL separately. Only an exact, ordered prefix can be resumed.
   const applied = [photoColumn, pollColumnCount === 2, ...triggerPresent];
   const firstMissing = applied.indexOf(false);
-  if (firstMissing === -1) return applied.length;
+  if (firstMissing === -1) {
+    if (verifyDefiners) await assertActivityTriggerDefiners(conn, new Set(triggers.map(trigger => trigger.definer)));
+    return applied.length;
+  }
   if (applied.slice(firstMissing).some(Boolean)) throw Error('Out-of-order 014 schema objects');
   return firstMissing;
+}
+
+async function assertActivityTriggerDefiners(conn, definers) {
+  const [[{ database, partialRevokes }]] = await conn.query('SELECT DATABASE() AS `database`, @@GLOBAL.partial_revokes AS partialRevokes');
+  const quote = name => '`' + name.replaceAll('`', '``') + '`';
+  const scopes = new Set(['*.*', quote(database) + '.*', quote(database) + '.`photos`']);
+  if (!Number(partialRevokes)) scopes.add(quote(database.replace(/[_%]/g, '\\$&')) + '.*');
+  const required = ['TRIGGER', 'SELECT', 'UPDATE'];
+  for (const definer of definers) {
+    const separator = definer.lastIndexOf('@');
+    let grants;
+    try {
+      [grants] = await conn.query('SHOW GRANTS FOR ?@?', [definer.slice(0, separator), definer.slice(separator + 1)]);
+    } catch (err) {
+      throw Error(`Cannot verify 014 DEFINER ${definer} (${err.code || 'SHOW GRANTS failed'})`);
+    }
+    const privileges = new Set();
+    const statements = grants.flatMap(Object.values);
+    for (const statement of statements) {
+      const match = /^GRANT (.+?) ON (.+?) TO /.exec(statement);
+      if (!match || !scopes.has(match[2])) continue;
+      for (const privilege of match[1].split(', ')) privileges.add(privilege);
+    }
+    // Role grants and partial revokes cannot be proven by these direct grants alone.
+    if (statements.some(statement => statement.startsWith('REVOKE '))
+        || (!privileges.has('ALL PRIVILEGES') && !required.every(privilege => privileges.has(privilege)))) {
+      throw Error(`Cannot verify 014 DEFINER ${definer}: require direct TRIGGER, SELECT and UPDATE grants on photos without partial revokes`);
+    }
+  }
 }
 
 async function applyOne(conn, filename) {
@@ -131,11 +165,13 @@ async function applyOne(conn, filename) {
   const sql = fs.readFileSync(fullPath, 'utf8');
   const statements = splitStatements(sql);
   try {
+    await assertMigrationSchema(conn, filename, { before: true });
     await conn.beginTransaction();
     const offset = filename === ACTIVITY_PROGRESS_MIGRATION ? await activityProgressResumeOffset(conn, statements) : 0;
     for (const stmt of statements.slice(offset)) {
       await conn.query(stmt);
     }
+    await assertMigrationSchema(conn, filename);
     await conn.query('INSERT INTO schema_migrations (filename) VALUES (?)', [filename]);
     await conn.commit();
     console.log(`[migrate] applied: ${filename} (${statements.length} statements)`);
@@ -145,16 +181,37 @@ async function applyOne(conn, filename) {
   }
 }
 
+async function verifySchema(conn, applied) {
+  for (const filename of [...schemaCheckedMigrations, ACTIVITY_PROGRESS_MIGRATION]) {
+    if (!applied.has(filename)) throw Error(`Migration receipt missing: ${filename}`);
+    try {
+      await assertMigrationSchema(conn, filename);
+      if (filename === ACTIVITY_PROGRESS_MIGRATION) {
+        const statements = splitStatements(fs.readFileSync(path.join(MIGRATIONS_DIR, filename), 'utf8'));
+        const offset = await activityProgressResumeOffset(conn, statements, { verifyDefiners: true });
+        if (offset !== statements.length) throw Error('Incomplete 014 schema');
+      }
+    } catch (err) {
+      throw Error(`migration schema verification failed (${filename}): ${err.message}`);
+    }
+  }
+  console.log('[migrate] verified: 009–012 and 014');
+}
+
 async function main() {
+  const args = process.argv.slice(2);
+  const verify = args.length === 1 && args[0] === '--verify-schema';
+  if (args.length && !verify) throw Error('Usage: run_migrations.js [--verify-schema]');
   let lock;
   try {
     const [[{ database }]] = await pool.query('SELECT DATABASE() AS `database`');
     lock = await acquireJobLock(pool, 'schema-migrations:' + database, 30);
     if (!lock) throw Error('Another migration runner still holds the database lock');
     const conn = lock.connection;
-    await ensureMigrationsTable(conn);
-    const files = listMigrationFiles();
+    if (!verify) await ensureMigrationsTable(conn);
     const applied = await listApplied(conn);
+    if (verify) return await verifySchema(conn, applied);
+    const files = listMigrationFiles();
 
     if (files.length === 0) {
       console.log('[migrate] no migration files found');
