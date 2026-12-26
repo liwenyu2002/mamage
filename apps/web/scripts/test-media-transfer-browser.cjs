@@ -1,5 +1,7 @@
 const assert = require('node:assert/strict');
 const path = require('node:path');
+const fs = require('node:fs/promises');
+const JSZip = require('jszip');
 const { createRequire } = require('node:module');
 const { test, before, after } = require('node:test');
 
@@ -35,7 +37,7 @@ before(async () => {
 
 after(async () => { await browser?.close(); });
 
-async function setup(t, { seedWechat = false, drafts = [], routeFixture } = {}) {
+async function setup(t, { seedWechat = false, drafts = [], routeFixture, deliverySources } = {}) {
   const context = await browser.newContext({ serviceWorkers: 'block', viewport: { width: 1400, height: 900 } });
   const page = await context.newPage();
   page.setDefaultTimeout(7500);
@@ -72,6 +74,10 @@ async function setup(t, { seedWechat = false, drafts = [], routeFixture } = {}) 
     if (/^\/api\/ai\/news\/(?:generate|batches|jobs)(?:\/|$)|^\/api\/wechat-compositions\/(?:layout|revision|content-template)(?:\/|$)/.test(pathname)) {
       generation.push(`${req.method()} ${pathname}`);
       return route.fulfill({ status: 501, json: { message: 'Unexpected generation request' } });
+    }
+    if (pathname === '/api/photos/delivery-sources' && req.method() === 'POST' && deliverySources) {
+      const { photoIds } = req.postDataJSON();
+      return route.fulfill({ json: { items: deliverySources(photoIds, req.headers()['x-mamage-unit-id']) } });
     }
     if (req.method() !== 'GET') {
       mutations.push(`${req.method()} ${pathname}`);
@@ -800,4 +806,85 @@ test('新闻稿转微博确认前提示无法带入的正文配图并保留已�
   const drafts = await page.evaluate(keys => keys.map(key => JSON.parse(localStorage.getItem(key))), [newsKey, draftBase + ':weibo']);
   assert.equal(drafts[0].channelContent.press_release.markdownText, news.channelContent.press_release.markdownText);
   assert.deepEqual(drafts[1].channelContent.weibo.extra.deliveryPhotoIds, [7]);
+});
+
+test('小红书话题经简报刷新后交付给微博，已删除话题不恢复，作者顺序不变', async t => {
+  const note = draftWith('xiaohongshu');
+  note.channelContent.xiaohongshu.extra.hashtags = ['待删话题', '第二话题', '第一话题'];
+  const page = await setup(t, { drafts: [[noteKey, note]] });
+  await page.goto(origin + '/function/xiaohongshu');
+  await button(page, '移除话题 待删话题').click();
+  const brief = await transfer(page, '工作简报', 'brief', '取用小红书笔记稿件', exampleTitle, exampleText);
+  await button(brief, '直接编辑').click();
+  await page.reload();
+  const weibo = await transfer(page, '微博', 'weibo', '取用工作简报稿件', exampleTitle, exampleText);
+  await button(weibo, '直接编辑').click();
+  await page.reload();
+  assert.equal(await textbox(page, '微博正文').inputValue(), exampleTitle + '\n\n' + exampleText);
+  const topics = await page.evaluate(key => JSON.parse(localStorage.getItem(key)).channelContent.weibo.extra.hashtags, draftBase + ':weibo');
+  assert.deepEqual(topics, ['第二话题', '第一话题']);
+  await page.evaluate(() => Object.defineProperty(navigator, 'clipboard', {
+    configurable: true, value: { writeText: async value => { window.copiedHandoff = value; } },
+  }));
+  await button(page, '复制全文').click();
+  const copied = await page.waitForFunction(() => window.copiedHandoff).then(result => result.jsonValue());
+  assert.equal(copied, [exampleTitle, exampleText, '#第二话题# #第一话题#'].join('\n\n'));
+});
+
+test('纯图稿可接力并保留封面和 ZIP 顺序，须确认替换，撤销可恢复旧稿', async t => {
+  const note = draftWith('xiaohongshu', [
+    { ...testImage(7), manuscriptCaption: '第二张图' }, { ...testImage(8), manuscriptCaption: '新封面' },
+  ]);
+  Object.assign(note.channelContent.xiaohongshu, { title: '', markdownText: '' });
+  const weiboKey = draftBase + ':weibo';
+  const prior = draftWith('weibo', [testImage(9)]);
+  Object.assign(prior.channelContent.weibo, { title: '', markdownText: '已有微博正文' });
+  const manifests = [];
+  const page = await setup(t, { drafts: [[noteKey, note], [weiboKey, prior]], deliverySources(ids, unit) {
+    manifests.push([ids, unit]);
+    return ids.map(id => ({ id, url: `/api/image/fixture/${id}.png?ma=fixture&original=1` }));
+  }, routeFixture(url) {
+    if (url.pathname.startsWith('/api/image/fixture/')) {
+      return { contentType: 'image/png', body: Buffer.from(
+        'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAACklEQVR4nGMAAQAABQABDQottAAAAABJRU5ErkJggg==', 'base64') };
+    }
+  } });
+  const saved = () => page.evaluate(key => JSON.parse(localStorage.getItem(key)).channelContent.weibo, weiboKey);
+  await page.goto(origin + '/function/xiaohongshu');
+  await button(page, '选中第 2 张').click();
+  await button(page, '设为封面').click();
+
+  const open = async () => {
+    await button(page, '转到其他平台').click();
+    const destinations = page.getByRole('dialog', { name: '选一个编辑台' });
+    assert.equal(await button(destinations, '视频发布文案').count(), 0);
+    await button(destinations, '微博').click();
+    const incoming = page.getByRole('dialog', { name: '取用小红书笔记稿件' });
+    await incoming.getByText('带入 2 张图库照片。', { exact: true }).waitFor();
+    assert.equal(await button(incoming, '用作材料').isDisabled(), true);
+    assert.equal(await button(incoming, '替换本稿').isEnabled(), true);
+    return incoming;
+  };
+  let incoming = await open();
+  await button(incoming, '取消').click();
+  assert.equal((await saved()).markdownText, '已有微博正文');
+  assert.deepEqual((await saved()).extra.deliveryPhotoIds, [9]);
+  await switchPlatform(page, '小红书', 'xiaohongshu');
+  incoming = await open();
+  await button(incoming, '替换本稿').click();
+  await page.reload();
+  assert.equal(await textbox(page, '微博正文').inputValue(), '');
+  assert.deepEqual((await saved()).extra.deliveryPhotoIds, [8, 7]);
+  await button(page, '撤销编辑').click();
+  assert.equal(await textbox(page, '微博正文').inputValue(), '已有微博正文');
+  await page.waitForFunction(key => JSON.parse(localStorage.getItem(key))?.channelContent?.weibo?.markdownText === '已有微博正文', weiboKey);
+  assert.deepEqual((await saved()).extra.deliveryPhotoIds, [9]);
+  await button(page, '重做编辑').click();
+  const downloading = page.waitForEvent('download', { timeout: 7500 });
+  await button(page, '下载图文包').click();
+  const archive = await JSZip.loadAsync(await fs.readFile(await (await downloading).path()));
+  assert.deepEqual(manifests, [[[8, 7], '11']]);
+  assert.equal(await archive.file('正文.txt').async('string'), '');
+  assert.equal(await archive.file('图题.txt').async('string'), '图片/01_封面：新封面\n\n图片/02：第二张图');
+  assert.ok(archive.file('图片/01_封面.png') && archive.file('图片/02.png'));
 });

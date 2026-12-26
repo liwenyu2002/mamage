@@ -99,7 +99,10 @@ function ManuscriptPreview({ body }) {
 export function ManuscriptChoice({ draft, incoming, busy, hasDraft, material = '', onUse, close, selectedPhotos, workspaceId, saveError }) {
   const [matches, setMatches] = React.useState(() => new Map());
   const Review = draft.review?.Review;
-  const textOnlyEmpty = !draft.title && !draft.markdown.trim();
+  const textOnlyEmpty = !draft.title?.trim() && !draft.markdown.trim();
+  const materialEmpty = draft.plain
+    ? !draft.title?.trim() && !(draft.text ?? draft.markdown).trim()
+    : textOnlyEmpty;
   const omitted = (draft.omittedImages || 0) - matches.size;
   const take = mode => {
     if (busy) return;
@@ -117,8 +120,8 @@ export function ManuscriptChoice({ draft, incoming, busy, hasDraft, material = '
   return <Modal visible title={incoming ? `取用${incoming.name}稿件` : '导入文稿'} width={528} onCancel={close}
       footer={<div className="news-import-actions">
         <Button theme="borderless" onClick={close}>取消</Button>
-        <Button disabled={busy || textOnlyEmpty} onClick={() => take('material')}>{material.trim() ? '追加为材料' : '用作材料'}</Button>
-        <Button type="primary" disabled={busy || (textOnlyEmpty && !matches.size)} onClick={() => take('edit')}>{hasDraft ? '替换本稿' : '直接编辑'}</Button>
+        <Button disabled={busy || materialEmpty} onClick={() => take('material')}>{material.trim() ? '追加为材料' : '用作材料'}</Button>
+        <Button type="primary" disabled={busy || (textOnlyEmpty && !draft.photos?.length && !matches.size)} onClick={() => take('edit')}>{hasDraft ? '替换本稿' : '直接编辑'}</Button>
       </div>}>
       <div className="news-import-preview">
         <strong>{draft.title || draft.name}</strong>
@@ -165,11 +168,18 @@ export function TransferManuscript({ source, home, content, note, photos, onTran
       reportUnlinkedImages: !social && source !== 'wechat_article' && socialDestination,
     });
     if (!converted.ok) { Toast.warning(converted.message); return; }
+    const title = social ? note.title : content.title || '';
+    const hashtags = note ? note.hashtags : content.extra?.hashtags;
+    const markdown = social && socialDestination ? text : converted.markdown;
+    const hasTopics = socialDestination && hashtags?.length;
+    if (!title.trim() && !converted.photos.length && !hasTopics &&
+        !(social ? text.trim() : newsPlainText(markdown))) {
+      Toast.info('没有可转入的正文或图库配图');
+      return;
+    }
     const article = {
-      title: social ? note.title : content.title || '',
-      markdown: social && socialDestination ? text : converted.markdown,
-      photos: converted.photos, name, unlinkedImages: converted.unlinkedImages,
-      text, plain: social, hashtags: note?.hashtags,
+      title, markdown, photos: converted.photos, name, unlinkedImages: converted.unlinkedImages,
+      text, plain: social, hashtags,
     };
     if (onTransfer(destination, article)) setOpen(false);
   };
@@ -181,7 +191,8 @@ export function TransferManuscript({ source, home, content, note, photos, onTran
         <p>图文稿可带上文字和配图，视频文案可摘选正文。</p>
         {CHANNELS.filter(item => item.key !== home && item.key !== source).map(item =>
           <Button key={item.key} onClick={() => transfer(item)}>{item.name}</Button>)}
-        <Button onClick={() => transfer(MEDIA_STUDIO_PLATFORMS.find(item => item.editor === 'video'))}>视频发布文案</Button>
+        {(!note || note.text.trim()) &&
+          <Button onClick={() => transfer(MEDIA_STUDIO_PLATFORMS.find(item => item.editor === 'video'))}>视频发布文案</Button>}
       </div>
     </Modal>}
   </>;
