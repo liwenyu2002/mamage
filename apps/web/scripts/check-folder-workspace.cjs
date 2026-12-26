@@ -65,4 +65,24 @@ assert.deepEqual(tree.directFolderAlbums({ ...smart, rule: { year: '2026' } }, i
 assert.deepEqual(tree.directFolderAlbums({ ...smart, rule: { year: '2025' } }, inputs), [outside]);
 assert.deepEqual(tree.directFolderAlbums(smart, [...inputs, {...matching, id: 7}]).map(item => item.id), [4, 7]);
 assert.deepEqual(tree.folderPath(manual, [{...root, name:'已改名'}, manual]).map(item => item.name), ['已改名', undefined]);
+for (const folder of folders) {
+  assert.equal(tree.folderAlbumCount(folder, inputs, folders), tree.groupAlbums(folder, inputs, folders).length);
+}
+assert.equal(tree.folderAlbumCount(root, [...inputs, { id: 9, groups: ['0', '1', '1', 'missing'] }], folders), 3);
+assert.equal(tree.folderAlbumCount(manual, inputs, [root, { ...manual, parentId: null }, nestedSmart]), 2);
+assert.equal(tree.folderAlbumCount(root, inputs, [root, { ...manual, parentId: null }, nestedSmart]), 1);
+
+const parents = Array.from({ length: 300 }, (_, i) => ({ id: 'parent-' + i }));
+const descendants = [...parents, ...parents.map(folder => ({ id: 'child-' + folder.id, parentId: folder.id }))];
+let membershipReads = 0;
+const catalog = Array.from({ length: 4000 }, (_, i) => ({ id: i, get groups() {
+  membershipReads++;
+  return ['child-' + parents[i % parents.length].id];
+} }));
+const countAll = () => parents.reduce((total, folder) => total + tree.folderAlbumCount(folder, catalog, descendants), 0);
+assert.equal(countAll(), 4000);
+assert.equal(membershipReads, 4000, 'Cold directory visits each album once');
+membershipReads = 0;
+assert.equal(countAll(), 4000);
+assert.equal(membershipReads, 0, 'Reopening a directory with the same catalog reuses the counts');
 console.log('PASS: account style persistence, folder depth, cycles, direct previews and smart folders');

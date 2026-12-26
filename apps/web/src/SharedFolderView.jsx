@@ -52,7 +52,9 @@ export function FolderShareBrowser({ data, onOpen, onBack, folderStyle = 'glass'
         onSelect={setSelected} onOpen={onOpen} />)}
     </div>}
     {items.length > 0 && <div className="acp-albums">{items.map(album => <ProjectCard key={album.id} {...album} title={album.name}
-      cover={album.image} previewScope={previewScope} previewsEnabled={!data.public && Boolean(previewScope)} onClick={() => onOpen(album)} onPreviewOpen={photo => onOpen(album, photo)} />)}</div>}
+      cover={album.image} previewScope={previewScope} previewVersion={shareId} previewsOnIntent
+      allowLegacyPreviewFallback={false} previewsEnabled={!data.public && Boolean(previewScope)}
+      onClick={() => onOpen(album)} onPreviewOpen={photo => onOpen(album, photo)} />)}</div>}
     {!children.length && !items.length && <div className="shared-folder-empty"><IconGridView /><p>这个文件夹暂时没有可查看的内容</p></div>}
   </section>;
 }

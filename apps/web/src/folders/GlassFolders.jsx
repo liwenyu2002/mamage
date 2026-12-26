@@ -5,7 +5,7 @@ import CardActionMenu from './CardActionMenu';
 import { Checkbox } from '../components/liquid-glass/controls/Checkbox';
 import React from 'react';
 import { IconPlus, IconChevronRight, IconGridView, IconListView, IconStar, IconSimilarStack, IconSliders, IconGroupRescue, IconShare } from '../ui/icons';
-import { childFolders, directFolderAlbums, folderById, folderPath, groupAlbums, folderPreviewItems, ROOT_DROP_ID } from './folderTree';
+import { childFolders, directFolderAlbums, folderAlbumCount, folderById, folderPath, groupAlbums, folderPreviewItems, ROOT_DROP_ID } from './folderTree';
 import CardSharingStatus from '../CardSharingStatus';
 import { receivedFolderSharing, sharingStatusText } from '../utils/sharingStatus';
 import './directory.css';
@@ -189,7 +189,7 @@ function DirectoryFolderTree({ groups, albums, selected, expandedFolders, onTogg
         {hasChildren ? <button type="button" className="acp-directory-control acp-folder-toggle" aria-label={`${expanded ? '收起' : '展开'} ${group.name}`}
           aria-expanded={expanded} aria-controls={`${treeId}-${group.id}`} onClick={() => onToggleFolder(group.id)}><IconChevronRight /></button> : <span className="acp-folder-toggle-space" />}
         <DirectoryLink {...getFolderDragProps?.(group)} className="acp-folder-link" folder icon={<GroupSymbol group={group} />}
-          count={groupAlbums(group, albums, groups).length} disabled={canSelect ? !canSelect(group.id) : undefined}
+          count={folderAlbumCount(group, albums, groups)} disabled={canSelect ? !canSelect(group.id) : undefined}
           aria-pressed={canSelect ? active : undefined} aria-current={!canSelect && active ? 'page' : undefined}
           title={folderPath(group, groups).map((item) => item.name).join(' / ')} onClick={() => onSelect(group.id)}>{group.name}</DirectoryLink>
       </div>

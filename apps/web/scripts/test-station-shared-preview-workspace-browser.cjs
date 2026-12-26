@@ -98,8 +98,8 @@ before(async () => {
 }, { timeout: 45000 });
 after(async () => { await browser?.close(); }, { timeout: 10000 });
 
-async function fixture(t, intercept, query = '') {
-  const page = await browser.newPage({ reducedMotion: 'reduce', serviceWorkers: 'block', viewport: { width: 1440, height: 900 } });
+async function fixture(t, intercept, query = '', options = {}) {
+  const page = await browser.newPage({ reducedMotion: 'reduce', serviceWorkers: 'block', viewport: { width: 1440, height: 900 }, ...options });
   t.after(() => page.close(), { timeout: STEP_TIMEOUT });
   page.setDefaultTimeout(STEP_TIMEOUT);
   await page.route('**/*', route => {
@@ -181,6 +181,7 @@ test('公众号选图逐批核验，切组丢弃迟到结果，插入时重新�
 
 test('共享文件夹切组后重新读取，旧预览的在途请求和缓存不复用', { timeout: CASE_TIMEOUT }, async t => {
   const first = holdResponse(t, 'workspace 8 shared folder preview');
+  const leaving = holdResponse(t, 'unmounted shared folder preview');
   const folderReads = [], previews = [];
   const page = await fixture(t, async (route, url) => {
     const unit = route.request().headers()['x-mamage-unit-id'];
@@ -188,20 +189,28 @@ test('共享文件夹切组后重新读取，旧预览的在途请求和缓存�
       folderReads.push(unit);
       return route.fulfill({ json: {
         share: { folderId: 'root', mode: 'read', originLabel: '来源小组', targetUnitId: Number(unit) },
-        groups: [{ id: 'root', name: '共享文件夹' + unit, projectIds: [17] }],
-        albums: [{ id: 17, name: '同一相册', count: 2 }],
+        groups: [{ id: 'root', name: '共享文件夹' + unit, projectIds: [17, 18] }],
+        albums: [{ id: 17, name: '同一相册', count: 2 }, { id: 18, name: '另一相册', count: 2 }],
       } });
     }
     if (!/\/api\/projects\/\d+\/previews$/.test(url.pathname)) return route.abort();
     previews.push({ path: url.pathname, unit });
     const reply = () => route.fulfill({ json: { list: [{ id: 1, thumbUrl: '/fixture/thumb-' + unit + '.svg' }] } });
-    return unit === '8' && url.pathname.includes('/17/') ? first.reply(() => reply().catch(() => {})) : reply();
+    if (unit === '8' && url.pathname.includes('/17/')) return first.reply(() => reply().catch(() => {}));
+    if (url.pathname.includes('/18/')) return leaving.reply(() => reply().catch(() => {}));
+    return reply();
   }, '?sharedFolder=6');
   await page.evaluate(() => window.show('albums', 8));
   await page.getByRole('heading', { name: '共享文件夹8' }).waitFor();
+  assert.deepEqual(previews, [], 'The visible cards do not read previews before intent');
+  await page.getByRole('button', { name: '预览 同一相册 的照片' }).press('Enter');
   await first.waitForStart();
+  const cancelled = page.waitForEvent('requestfailed', { predicate: req =>
+    req.url().endsWith('/api/projects/17/previews') && req.headers()['x-mamage-unit-id'] === '8' });
   await page.evaluate(() => window.show('albums', 9));
   await page.getByRole('heading', { name: '共享文件夹9' }).waitFor();
+  await cancelled;
+  await page.getByRole('button', { name: '预览 同一相册 的照片' }).press('Enter');
   await page.locator('img[src="/fixture/thumb-9.svg"]').first().waitFor();
   await first.release();
   assert.equal(await page.locator('img[src="/fixture/thumb-8.svg"]').count(), 0);
@@ -215,4 +224,47 @@ test('共享文件夹切组后重新读取，旧预览的在途请求和缓存�
     const fresh = await window.preview(19);
     return [old[0].thumbUrl, await fromCache, fresh[0].thumbUrl];
   }), 'scoped preview cache check'), ['/fixture/thumb-8.svg', 'PREVIEW_WORKSPACE_CHANGED', '/fixture/thumb-9.svg']);
+
+  await page.getByRole('button', { name: '预览 另一相册 的照片' }).press('Enter');
+  await leaving.waitForStart();
+  const abandoned = page.waitForEvent('requestfailed', { predicate: req => req.url().endsWith('/api/projects/18/previews') });
+  await page.evaluate(() => window.show('composer', 9));
+  await abandoned;
+  await leaving.release();
+  assert.equal(await page.locator('.shared-folder-view').count(), 0);
+  assert.deepEqual(previews.filter(row => row.path.includes('/18/')).map(row => row.unit), ['9']);
+});
+
+
+test('共享封面保持可见，触屏按需展开，404 不查询旧照片接口', { timeout: CASE_TIMEOUT }, async t => {
+  let previews = 0, legacyReads = 0;
+  const page = await fixture(t, (route, url) => {
+    if (url.pathname === '/api/folder-shares/6') return route.fulfill({ json: {
+      share: { folderId: 'root', mode: 'read', originLabel: '来源小组', targetUnitId: 8 },
+      groups: [{ id: 'root', name: '触屏共享夹具', projectIds: [17] }],
+      albums: [{ id: 17, name: '触屏相册', count: 3, image: '/fixture/cover.svg' }],
+    } });
+    if (url.pathname === '/api/projects/17/previews') {
+      if (++previews === 1) return route.fulfill({ status: 404, json: {} });
+      return route.fulfill({ json: { list: [{ id: 1, thumbUrl: '/fixture/preview.svg' }] } });
+    }
+    if (url.pathname === '/api/photos') legacyReads++;
+    return route.abort();
+  }, '?sharedFolder=6', { viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
+  await page.evaluate(() => window.show('albums', 8));
+  await page.locator('img[src="/fixture/cover.svg"]').waitFor();
+  const toggle = page.getByRole('button', { name: '预览 触屏相册 的照片' });
+  assert.equal(await toggle.getAttribute('aria-expanded'), 'false');
+  assert.equal(previews, 0);
+
+  await Promise.all([page.waitForResponse(response => response.url().endsWith('/api/projects/17/previews') &&
+    response.status() === 404), toggle.tap()]);
+  await toggle.and(page.locator('[aria-busy="false"]')).waitFor();
+  await toggle.tap();
+  assert.equal(await toggle.getAttribute('aria-expanded'), 'false');
+  await toggle.tap();
+  await page.locator('img[src="/fixture/preview.svg"]').waitFor();
+  assert.equal(await toggle.getAttribute('aria-expanded'), 'true');
+  assert.equal(previews, 2);
+  assert.equal(legacyReads, 0);
 });

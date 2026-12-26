@@ -4,6 +4,7 @@ export const ROOT_DROP_ID = 'folder-root';
 // React replaces the folder and album arrays on edits. Index each immutable snapshot once.
 const trees = new WeakMap();
 const memberships = new WeakMap();
+const directoryCounts = new WeakMap();
 const empty = Object.freeze([]);
 
 function append(map, key, item) {
@@ -121,6 +122,36 @@ export function groupAlbums(group, albums, groups = empty) {
   if (!ids) return empty;
   if (ids.size === 1) return directFolderAlbums(group, albums);
   return albums.filter(album => album.groups.some(id => ids.has(id)));
+}
+
+export function folderAlbumCount(group, albums, groups) {
+  let byAlbums = directoryCounts.get(groups);
+  if (!byAlbums) {
+    byAlbums = new WeakMap();
+    directoryCounts.set(groups, byAlbums);
+  }
+  let counts = byAlbums.get(albums);
+  if (!counts) {
+    counts = { manual: new Map(), smart: new WeakMap() };
+    const { byId } = folderTree(groups);
+    const paths = new Map();
+    for (const album of albums) {
+      const folders = new Set();
+      for (const id of album.groups) {
+        if (!paths.has(id)) paths.set(id, folderPath(byId.get(id), groups).map(folder => folder.id));
+        for (const ancestor of paths.get(id)) folders.add(ancestor);
+      }
+      // An album placed under two descendants still counts once at their parent.
+      for (const id of folders) counts.manual.set(id, (counts.manual.get(id) || 0) + 1);
+    }
+    byAlbums.set(albums, counts);
+  }
+  if (group.kind === 'smart') {
+    const smartCounts = counts.smart;
+    if (!smartCounts.has(group)) smartCounts.set(group, directFolderAlbums(group, albums).length);
+    return smartCounts.get(group);
+  }
+  return counts.manual.get(group.id) || 0;
 }
 
 export function folderPreviewItems(group, albums, groups) {

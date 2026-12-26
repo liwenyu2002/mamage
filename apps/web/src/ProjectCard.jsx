@@ -71,6 +71,7 @@ function ProjectCard({
   importStatus,
   previewScope,
   previewsEnabled = true,
+  previewsOnIntent = false,
   selectionMode = false,
   onClick,
   onPreviewOpen,
@@ -94,10 +95,11 @@ function ProjectCard({
   const [failedMap, setFailedMap] = React.useState({});
   const [hoverPreview, setHoverPreview] = React.useState(null);
   const [previewExpanded, setPreviewExpanded] = React.useState(false);
-  const [diverseThumbs, setDiverseThumbs] = React.useState(null);
+  const [previewResult, setPreviewResult] = React.useState(null);
   const [previewLoading, setPreviewLoading] = React.useState(false);
   const previewPointerInside = React.useRef(false);
   const thumbGridRef = React.useRef(null);
+  const previewToggleRef = React.useRef(null);
   const restorePreviewFocus = React.useRef(null);
   const mediaId = React.useId();
   const markFailed = (src) => {
@@ -113,32 +115,40 @@ function ProjectCard({
     ? [projectPreviewSourceKey(resolvedMain), ...previewPhotos.map(photo => `${photo?.id}:${projectPreviewSourceKey(pickThumbSrc(photo))}`)].join(',')
     : '';
   const previewRevision = `${previewVersion}:${updatedAt || ''}:${count ?? ''}:${seedKey}`;
-  const shouldFetchPreviews = previewSeeded ? previewExpanded && canExtendSeed : isVisible || previewExpanded;
+  const userId = previewScope?.userId, unitId = previewScope?.unitId, organizationId = previewScope?.organizationId;
+  const previewKey = JSON.stringify([id, previewRevision, userId, unitId, organizationId, allowLegacyPreviewFallback, previewsEnabled]);
+  const diverseThumbs = previewResult?.key === previewKey && previewsEnabled ? previewResult.list : null;
+  const shouldFetchPreviews = previewSeeded ? previewExpanded && canExtendSeed :
+    previewExpanded || (!previewsOnIntent && isVisible);
 
   React.useEffect(() => {
-    setDiverseThumbs(null);
+    setPreviewResult(null);
     setPreviewExpanded(false);
     setHoverPreview(null);
     setFailedMap({});
     previewPointerInside.current = false;
-  }, [id, previewRevision, previewScope?.userId, previewScope?.unitId, previewScope?.organizationId]);
+  }, [previewKey]);
 
   React.useEffect(() => {
     if (!previewsEnabled || !shouldFetchPreviews || !id || emptyAlbum || diverseThumbs !== null
       || (selectionMode && resolvedMain)) return undefined;
-    let cancelled = false;
+    const controller = new AbortController();
+    const { signal } = controller;
+    const scope = unitId === undefined && userId === undefined && organizationId === undefined ? undefined :
+      { userId, unitId, organizationId };
     const timer = setTimeout(() => {
       setPreviewLoading(true);
-      fetchProjectPreviews(id, { scope: previewScope, revision: previewRevision, allowLegacyFallback: allowLegacyPreviewFallback }).then(list => {
-        if (cancelled) return;
+      fetchProjectPreviews(id, { scope, revision: previewRevision, allowLegacyFallback: allowLegacyPreviewFallback, signal }).then(list => {
+        if (signal.aborted) return;
         const buttons = [...(thumbGridRef.current?.querySelectorAll('button') || [])];
         const focusedIndex = buttons.indexOf(document.activeElement);
         if (focusedIndex >= 0 && document.activeElement.matches(':focus-visible')) restorePreviewFocus.current = focusedIndex;
-        setDiverseThumbs(list);
-      }).catch(() => {}).finally(() => { if (!cancelled) setPreviewLoading(false); });
+        setPreviewResult({ key: previewKey, list });
+      }).catch(() => {}).finally(() => { if (!signal.aborted) setPreviewLoading(false); });
     }, previewExpanded ? 0 : 240);
-    return () => { cancelled = true; clearTimeout(timer); setPreviewLoading(false); };
-  }, [id, shouldFetchPreviews, emptyAlbum, selectionMode, resolvedMain, previewExpanded, diverseThumbs, previewRevision, previewScope, previewsEnabled, allowLegacyPreviewFallback]);
+    return () => { controller.abort(); clearTimeout(timer); setPreviewLoading(false); };
+  }, [id, shouldFetchPreviews, emptyAlbum, selectionMode, resolvedMain, previewExpanded, diverseThumbs,
+    previewRevision, previewKey, userId, unitId, organizationId, previewsEnabled, allowLegacyPreviewFallback]);
 
   React.useLayoutEffect(() => {
     if (restorePreviewFocus.current === null) return;
@@ -161,6 +171,7 @@ function ProjectCard({
 
   React.useEffect(() => {
     const node = cardRef.current;
+    if (previewsOnIntent) return undefined;
     if (!node || typeof IntersectionObserver === 'undefined') {
       setIsVisible(true);
       return undefined;
@@ -171,7 +182,7 @@ function ProjectCard({
     }, { rootMargin: isMobile ? '120px 0px' : '180px 0px' });
     observer.observe(node);
     return () => observer.disconnect();
-  }, []);
+  }, [previewsOnIntent]);
 
   const pickByMaxId = () => {
     const candidates = [];
@@ -217,7 +228,8 @@ function ProjectCard({
   const coverSources = uniqueSources([previewSources[0], activeSource]);
   const visibleCover = loadedMap[activeSource] ? activeSource : previewSources[0];
   const closePreview = () => { setPreviewExpanded(false); setHoverPreview(null); };
-  const expandFromCover = previewsEnabled && canExtendSeed && !others.length && !selectionMode;
+  const canRequestPreview = previewsEnabled && !emptyAlbum && !selectionMode;
+  const expandFromCover = canRequestPreview && (previewsOnIntent || (canExtendSeed && !others.length));
   const activityDate = eventDate || startDate;
   const cardDate = activityDate || createdAt || date;
   const dateLabel = activityDate ? '开展于' : createdAt ? '创建于' : '';
@@ -234,7 +246,8 @@ function ProjectCard({
 
   return (
     <article className="project-card project-card--visual" ref={cardRef} aria-label={title}
-      onPointerLeave={previewSeeded ? () => {
+      onPointerLeave={previewSeeded || previewsOnIntent ? event => {
+        if (previewsOnIntent && event.pointerType !== 'mouse') return;
         if (!thumbGridRef.current?.contains(document.activeElement) || !document.activeElement?.matches(':focus-visible')) closePreview();
       } : undefined}>
       <button type="button" className="project-card__open" onClick={onClick} aria-label={`打开相册 ${title}`}
@@ -249,13 +262,29 @@ function ProjectCard({
           {activeIndex > 0 && <span className="project-card__frame-index" aria-hidden="true">{String(activeIndex + 1).padStart(2, '0')} / {String(previewSources.length).padStart(2, '0')}</span>}
         </span>
       </button>
-      {others.length > 0 && <div ref={thumbGridRef} className={`project-card__thumb-grid${previewExpanded && others.length > 3 ? ' is-expanded' : ''}`} style={{ '--project-preview-columns': previewColumns, '--project-preview-rows': previewRows }} role="group" aria-label={`${title} 照片预览`} aria-busy={previewLoading}
+      {previewsOnIntent && canRequestPreview && <button type="button" ref={previewToggleRef}
+        className="mamage-button mamage-button-borderless mamage-button-small" aria-label={`预览 ${title} 的照片`}
+        aria-expanded={previewExpanded} aria-busy={previewLoading}
+        onClick={() => previewExpanded ? closePreview() : setPreviewExpanded(true)}>{previewExpanded ? '收起预览' : '照片预览'}</button>}
+      {others.length > 0 && (!previewsOnIntent || previewExpanded) && <div ref={thumbGridRef} className={`project-card__thumb-grid${previewExpanded && others.length > 3 ? ' is-expanded' : ''}`} style={{ '--project-preview-columns': previewColumns, '--project-preview-rows': previewRows }} role="group" aria-label={`${title} 照片预览`} aria-busy={previewLoading}
         onPointerEnter={(event) => { if (!selectionMode && event.pointerType === 'mouse') { previewPointerInside.current = true; setPreviewExpanded(true); } }}
-        onPointerLeave={() => { previewPointerInside.current = false; setHoverPreview(null); if (!thumbGridRef.current?.contains(document.activeElement) || !document.activeElement?.matches(':focus-visible')) setPreviewExpanded(false); }}
+        onPointerLeave={() => {
+          previewPointerInside.current = false;
+          setHoverPreview(null);
+          if (!previewsOnIntent && (!thumbGridRef.current?.contains(document.activeElement) || !document.activeElement?.matches(':focus-visible'))) setPreviewExpanded(false);
+        }}
         onFocus={(event) => { if (!selectionMode && event.target.matches(':focus-visible')) setPreviewExpanded(true); }}
-        onBlur={(event) => { if (!event.currentTarget.contains(event.relatedTarget)) { setHoverPreview(null); if (!previewPointerInside.current) setPreviewExpanded(false); } }}
+        onBlur={(event) => {
+          if (event.currentTarget.contains(event.relatedTarget)) return;
+          setHoverPreview(null);
+          if (!previewPointerInside.current && (!previewsOnIntent || !cardRef.current?.contains(event.relatedTarget))) setPreviewExpanded(false);
+        }}
         onKeyDown={(event) => {
-          if (event.key === 'Escape') { event.currentTarget.querySelector('button')?.focus({ preventScroll: true }); closePreview(); return; }
+          if (event.key === 'Escape') {
+            (previewToggleRef.current || event.currentTarget.querySelector('button'))?.focus({ preventScroll: true });
+            closePreview();
+            return;
+          }
           if (!['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Home', 'End'].includes(event.key)) return;
           event.preventDefault();
           const buttons = [...event.currentTarget.querySelectorAll('button:not([hidden])')];
