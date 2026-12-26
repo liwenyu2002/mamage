@@ -185,6 +185,34 @@ test('WeChat rich-text export retains article semantics in an offline clipboard 
     assert.ok(report.missing.includes('1 张图片未进入复制内容'));
   });
 
+  await t.test('copies repeated Word placements with separate alt and preserves explicit layout descriptions', async () => {
+    await page.goto(source);
+    await page.waitForFunction(() => window.fixture);
+    const result = await page.evaluate(async () => {
+      const { freezeContent, templateLayout, materializeLayout, THEME_PRESETS, renderClipboardArticle, copyWechatRichText } = window.fixture;
+      const src = '/api/image/52.png?ma=fixture';
+      const article = freezeContent({ title: '校园通讯', photos: [{ id: 52, url: src }],
+        markdown: ['展板记录', ...['展板全景', '展板细节', '图题与替代文字不同', '装饰图'].map(label =>
+          `![${label}](${src}#mamage-photo=52)`)].join('\n\n') });
+      const layout = materializeLayout(article, templateLayout(article.source, THEME_PRESETS.minimal));
+      const photos = layout.doc.filter(block => block.type === 'imageCard');
+      photos[2].altText = '作者填写的替代文字';
+      photos[3].altText = '';
+      const output = renderClipboardArticle(layout.doc);
+      await copyWechatRichText({ html: output.html, plainText: article.article.title });
+      const [item] = await navigator.clipboard.read();
+      const root = document.createElement('template');
+      root.innerHTML = await (await item.getType('text/html')).text();
+      return { pictures: [...root.content.querySelectorAll('img')].map(img => [img.getAttribute('src'), img.getAttribute('alt')]),
+        captions: photos.map(photo => root.content.textContent.includes(photo.caption)), missing: output.diagnostics.some(item => item.missingImages) };
+    });
+    assert.deepEqual(result.pictures, ['展板全景', '展板细节', '作者填写的替代文字', ''].map(alt => [
+      source + '/api/image/52.png?ma=fixture#mamage-photo=52', alt,
+    ]));
+    assert.deepEqual(result.captions, [true, true, true, true]);
+    assert.equal(result.missing, false);
+  });
+
   await t.test('duplicated template photos cannot hide a missing photo; usable pictures fall back in order', async () => {
     await page.goto(source);
     await page.waitForFunction(() => window.fixture);

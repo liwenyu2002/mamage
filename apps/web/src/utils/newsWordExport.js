@@ -1,4 +1,7 @@
-import { getToken, assertCurrentSession } from '../services/sessionToken.js';
+import { getToken, assertCurrentSession, sessionHeaders, tabWorkspaceHeaders } from '../services/sessionToken.js';
+import { requestDeadline } from '../services/requestDeadline';
+import { parseRecordId } from './recordId.js';
+import { hasAsciiControl } from './asciiControl';
 import { downloadBlob } from './downloadBlob.js';
 import { readImageFile } from './imageFile.js';
 import { parseNewsMarkdown } from './newsMarkdown.js';
@@ -51,6 +54,9 @@ const PX_PER_PT = 96 / 72;
 const MAX_IMAGE_WIDTH_PX = Math.round(550 * PX_PER_PT);
 const PAGE_CONTENT_WIDTH = 11906 - 2 * 1440; // docx 默认 A4 页面，单位为 twip
 const CELL_PADDING = 120;
+const PHOTO_SOURCE_BATCH = 30;
+const PHOTO_SOURCE_ERRORS = new Set(['PHOTO_NOT_FOUND', 'PHOTO_ORIGINAL_UNAVAILABLE', 'PHOTOS_ONLY']);
+const ORIGINAL_FETCH = { mode: 'same-origin', redirect: 'error', cache: 'no-store', referrerPolicy: 'no-referrer' };
 
 // ============================================================
 // 1. 纯解析逻辑：markdown → blocks（DOM 无关，selfcheck 直接验证）
@@ -205,7 +211,13 @@ function readWordBlocks(root, numbering, inheritedLink, inCell = false) {
       const caption = figure?.querySelectorAll('img').length === 1 && figure.querySelector(':scope > figcaption');
       const src = node.getAttribute('src') || '';
       const photoId = /^PHOTO:(.+)$/i.exec(src)?.[1] ?? null;
-      blocks.push({ type: 'image', alt: node.getAttribute('alt') || '', caption: figure ? caption?.textContent || '' : undefined,
+      const address = photoAddress(src);
+      const placementId = address && photoPlacementId(address);
+      // Imported placements carry their own description as the figure caption.
+      // The article preview can replace the img alt with one gallery-wide value.
+      const label = caption?.textContent;
+      const alt = placementId && label ? label : node.getAttribute('alt') || '';
+      blocks.push({ type: 'image', alt, caption: figure ? label || '' : undefined,
         photoId, url: photoId ? null : src || null });
       return;
     }
@@ -269,8 +281,92 @@ function readWordTable(table, numbering, href) {
 // 2. 浏览器专属：图片抓取 / 尺寸测量 / 触发下载（依赖 fetch/Image/document）
 // ============================================================
 
-async function fetchDocxImage(url) {
-  const { blob, format } = await readImageFile(url);
+function photoAddress(value) {
+  if (typeof value !== 'string' || !value || hasAsciiControl(value) || /[\s\\]/.test(value)) return null;
+  try {
+    const url = new URL(value, window.location.origin);
+    return ['http:', 'https:'].includes(url.protocol) && !url.username && !url.password ? url : null;
+  } catch { return null; }
+}
+
+function photoPlacementId(url) {
+  const ids = new URLSearchParams(url.hash.slice(1)).getAll('mamage-photo');
+  return ids.length === 1 ? parseRecordId(ids[0]) : null;
+}
+
+function isManagedOriginal(url) {
+  return url?.origin === window.location.origin && url.pathname.startsWith('/api/image/')
+    && url.pathname !== '/api/image/' && url.searchParams.getAll('ma').length === 1 && Boolean(url.searchParams.get('ma'));
+}
+
+function refreshPhotoId(block, photosMap) {
+  const source = resolveImageSource(block, photosMap);
+  const address = photoAddress(source);
+  // An explicit PHOTO token can be resolved even when the legacy caller has no URL.
+  if (block.photoId && (!source || isManagedOriginal(address))) return parseRecordId(block.photoId);
+  return isManagedOriginal(address) ? photoPlacementId(address) : null;
+}
+
+function galleryIds(blocks, photosMap) {
+  const ids = new Set();
+  function visit(items) {
+    for (const block of items) {
+      if (block.type === 'table') {
+        for (const row of block.rows) for (const cell of row.cells) visit(cell.blocks);
+      } else if (block.type === 'image') {
+        const id = refreshPhotoId(block, photosMap);
+        if (id) ids.add(id);
+      }
+    }
+  }
+  visit(blocks);
+  return [...ids];
+}
+
+async function loadOriginals(ids, session, checkScope) {
+  const sources = new Map();
+  if (!session) return sources;
+  const headers = sessionHeaders(session, { 'Content-Type': 'application/json' });
+  async function readBatch(batch) {
+    checkScope();
+    const deadline = requestDeadline(undefined, 10000);
+    let result, ok;
+    try {
+      const response = await fetch('/api/photos/delivery-sources', {
+        ...ORIGINAL_FETCH, method: 'POST', credentials: 'same-origin', headers,
+        signal: deadline.signal, body: JSON.stringify({ photoIds: batch }),
+      });
+      ok = response.ok;
+      result = await response.json();
+    } catch { /* Unavailable photos retain their text placeholders. */ }
+    finally { deadline.close(); }
+    checkScope();
+    if (!ok) {
+      // The original manifest is all-or-nothing. Isolate unavailable IDs
+      // without replaying a failed workspace/session request.
+      if (batch.length > 1 && PHOTO_SOURCE_ERRORS.has(result?.error)) {
+        const middle = Math.ceil(batch.length / 2);
+        await readBatch(batch.slice(0, middle));
+        await readBatch(batch.slice(middle));
+      }
+      return;
+    }
+    if (!Array.isArray(result?.items) || result.items.length !== batch.length ||
+      result.items.some((item, index) => parseRecordId(item?.id) !== batch[index])) return;
+    for (const item of result.items) {
+      const url = photoAddress(item?.url);
+      if (isManagedOriginal(url) && !url.hash && url.searchParams.getAll('original').length === 1 &&
+        url.searchParams.get('original') === '1') sources.set(parseRecordId(item.id), url.pathname + url.search);
+    }
+  }
+  for (let start = 0; start < ids.length; start += PHOTO_SOURCE_BATCH) {
+    await readBatch(ids.slice(start, start + PHOTO_SOURCE_BATCH));
+  }
+  return sources;
+}
+
+async function fetchDocxImage(url, original) {
+  const { blob, format } = await readImageFile(url, original ? { ...ORIGINAL_FETCH, credentials: 'omit' } : {});
   const objectUrl = URL.createObjectURL(blob);
   try {
     const image = new Image();
@@ -359,13 +455,15 @@ function captionParagraph(text) {
   });
 }
 
-async function buildImageParagraphs(block, { photosMap, captions, onImageUnavailable }, maxWidth = MAX_IMAGE_WIDTH_PX) {
-  const src = resolveImageSource(block, photosMap);
+async function buildImageParagraphs(block, { photosMap, captions, onImageUnavailable, originals, images }, maxWidth = MAX_IMAGE_WIDTH_PX) {
+  const id = refreshPhotoId(block, photosMap);
+  const src = id ? originals.get(id) : resolveImageSource(block, photosMap);
   const captionText = (block.photoId != null && captions && captions[block.photoId]) || (block.caption ?? block.alt ?? '');
 
   try {
     if (!src) throw new Error('找不到对应配图');
-    const img = await fetchDocxImage(src);
+    if (!images.has(src)) images.set(src, fetchDocxImage(src, Boolean(id)));
+    const img = await images.get(src);
     const { width, height } = scaleToMaxWidth(img.width, img.height, maxWidth);
     const imageParagraph = new Paragraph({
       alignment: AlignmentType.CENTER,
@@ -390,7 +488,7 @@ async function buildWordChildren(blocks, options, cell) {
     } else if (block.type === 'heading') {
       children.push(headingParagraph(block, cell));
     } else if (block.type === 'image') {
-      assertCurrentSession(options.session);
+      options.checkScope();
       const maxWidth = cell && Math.max(1, Math.floor(cell.contentWidth * PX_PER_PT / 20));
       children.push(...await buildImageParagraphs(block, options, maxWidth));
     } else {
@@ -450,7 +548,13 @@ async function exportNewsDocx({ title, subtitle, html, markdown, photosMap = {},
   }
 
   const session = getToken();
+  const workspace = tabWorkspaceHeaders(session);
+  const checkScope = () => {
+    assertCurrentSession(session);
+    if (workspace !== tabWorkspaceHeaders(session)) throw new Error('工作空间已切换，请重新导出');
+  };
   const { blocks, numbering } = articleWordBlocks(typeof html === 'string' ? html : parseNewsMarkdown(markdown));
+  const originals = await loadOriginals(galleryIds(blocks, photosMap), session, checkScope);
   const children = [
     new Paragraph({
       heading: HeadingLevel.TITLE,
@@ -470,7 +574,7 @@ async function exportNewsDocx({ title, subtitle, html, markdown, photosMap = {},
     );
   }
 
-  children.push(...await buildWordChildren(blocks, { photosMap, captions, onImageUnavailable, session }));
+  children.push(...await buildWordChildren(blocks, { photosMap, captions, onImageUnavailable, originals, images: new Map(), checkScope }));
 
   if (photographerLine) {
     children.push(
@@ -489,7 +593,7 @@ async function exportNewsDocx({ title, subtitle, html, markdown, photosMap = {},
     sections: [{ children }],
   });
   const blob = await Packer.toBlob(doc);
-  assertCurrentSession(session);
+  checkScope();
   downloadBlob(blob, `${sanitizeFileName(title)}.docx`);
   return blob;
 }

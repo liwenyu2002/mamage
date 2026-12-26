@@ -167,6 +167,21 @@ function restoreImageLinks(node, items, includeNative = false) {
   }
 }
 
+function restoreClipboardDescriptions(node, items) {
+  const descriptions = new Map();
+  for (const { block } of items) {
+    if (block?.type !== 'imageCard') continue;
+    const source = comparableImageUrl(block.src);
+    const alt = typeof block.altText === 'string' ? block.altText : block.caption || undefined;
+    if (!descriptions.has(source)) descriptions.set(source, []);
+    descriptions.get(source).push(alt);
+  }
+  for (const image of node.querySelectorAll('img[src]')) {
+    const alt = descriptions.get(comparableImageUrl(image.getAttribute('src')))?.shift();
+    if (alt !== undefined) image.setAttribute('alt', alt);
+  }
+}
+
 function resolveClipboardUrls(html, origin) {
   const template = clipboardTemplate(html);
   for (const node of template.content.querySelectorAll('img[src],a[href]')) {
@@ -260,6 +275,7 @@ function clipboardArticle(doc, options) {
       }
     }
     restoreImageLinks(node, items);
+    if (!missing && (simplifiedStyle || (!duplicate && !reordered))) restoreClipboardDescriptions(node, items);
     imageSources.push(...urls);
     imageCount += sources.length;
     if (missing || hasPlaceholder || simplifiedStyle || flattenedSvg) diagnostics.push({

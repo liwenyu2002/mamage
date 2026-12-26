@@ -141,6 +141,72 @@ test('MaMage Word round trip preserves the semantic title, its appearance, numbe
   assert.doesNotMatch(titleStyle, /<w:(?:sz|spacing)\b/);
 });
 
+test('Word refreshes expired gallery originals once, keeps per-placement alt, and isolates denied or unsafe sources', async t => {
+  const requireServer = createRequire(path.resolve(__dirname, '../../server/package.json'));
+  const sharp = requireServer('sharp');
+  const makePhoto = (width, height, background) => sharp({ create: { width, height, channels: 3, background } }).png().toBuffer();
+  const [first, second, publicPhoto] = await Promise.all([
+    makePhoto(12, 18, '#d23b31'), makePhoto(24, 16, '#24a772'), makePhoto(20, 20, '#2d6ba7'),
+  ]);
+  const origin = 'https://word-delivery.fixture';
+  const publicUrl = 'https://public-picture.fixture/photo.png';
+  const requested = [], batches = [];
+  const exportContext = await browser.newContext({ serviceWorkers: 'block' });
+  t.after(() => exportContext.close());
+  await exportContext.route('**/*', async route => {
+    const req = route.request();
+    const url = new URL(req.url());
+    if (url.href === origin + '/') return route.fulfill({ contentType: 'text/html', body: '<!doctype html>' });
+    if (url.href === origin + '/api/photos/delivery-sources') {
+      assert.equal(req.method(), 'POST');
+      assert.equal(req.headers().authorization, 'Bearer word-delivery-fixture');
+      const { photoIds } = req.postDataJSON();
+      batches.push(photoIds);
+      if (photoIds.includes(99)) return route.fulfill({ status: 404, json: { error: 'PHOTO_NOT_FOUND' } });
+      return route.fulfill({ json: { items: photoIds.map(id => ({ id, url: id === 43
+        ? 'https://untrusted.fixture/api/image/43.png?ma=foo&original=1' : `/api/image/${id}.png?ma=fresh&original=1`,
+      })) } });
+    }
+    requested.push(url.origin === origin ? url.pathname + url.search : url.href);
+    assert.equal(req.headers().authorization, undefined);
+    if (url.href === publicUrl) return route.fulfill({ contentType: 'image/png', body: publicPhoto,
+      headers: { 'Access-Control-Allow-Origin': origin } });
+    if (url.origin === origin && url.searchParams.get('ma') === 'fresh') {
+      return route.fulfill({ contentType: 'image/png', body: url.pathname.endsWith('/41.png') ? first : second });
+    }
+    return route.fulfill({ status: 403 });
+  });
+  const exportPage = await exportContext.newPage();
+  await exportPage.goto(origin);
+  for (const bundle of ['manuscriptReader.js', 'manuscriptExporter.js']) {
+    await exportPage.addScriptTag({ path: path.join(directory, bundle) });
+  }
+  const imported = await exportPage.evaluate(async publicUrl => {
+    localStorage.setItem('mamage_jwt_token', 'word-delivery-fixture');
+    document.addEventListener('click', event => { if (event.target.download) event.preventDefault(); });
+    const image = (id, label) => `<figure><img src="/api/image/${id}.png?ma=expired#mamage-photo=${id}" alt="图库旧说明"><figcaption>${label}</figcaption></figure>`;
+    let missing = 0;
+    const doc = await manuscriptExporter.exportNewsDocx({
+      title: '校园活动',
+      html: image(41, '展板全景') + image(99, '已撤回原片') + image(41, '展板细节') +
+        '<table><tr><td><img src="PHOTO:42" alt="表格配图"></td></tr></table>' + image(43, '无可信地址') +
+        `<p><img src="${publicUrl}" alt="外部公开图"></p>`,
+      onImageUnavailable: () => { missing++; },
+    });
+    const data = await manuscriptReader.readManuscript(new File([doc], '校园活动.docx'), { extractImages: true });
+    return { missing, markdown: data.markdown, images: await Promise.all(data.images.map(async image =>
+      [image.altText, Array.from(new Uint8Array(await image.blob.arrayBuffer()))])) };
+  }, publicUrl);
+  assert.deepEqual(batches, [[41, 99, 42, 43], [41, 99], [41], [99], [42, 43]]);
+  assert.deepEqual(requested, ['/api/image/41.png?ma=fresh&original=1', '/api/image/42.png?ma=fresh&original=1', publicUrl]);
+  assert.deepEqual(imported.images.map(([alt, bytes]) => [alt, Buffer.from(bytes)]), [
+    ['展板全景', first], ['展板细节', first], ['表格配图', second], ['外部公开图', publicPhoto],
+  ]);
+  assert.equal(imported.missing, 2);
+  assert.match(imported.markdown, /配图待补：已撤回原片/);
+  assert.match(imported.markdown, /配图待补：无可信地址/);
+});
+
 test('Word field links keep their labels and unsafe targets are discarded', async () => {
   const body = paragraph('<w:fldSimple w:instr="HYPERLINK &quot;https://example.invalid/simple&quot;">'
     + run('简单字段') + '</w:fldSimple>' + run(' ')

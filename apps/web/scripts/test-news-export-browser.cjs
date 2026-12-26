@@ -151,7 +151,7 @@ test('article exports retain tables, numbering, links and signed gallery image U
         assert.equal((doc.match(/<w:numPr>/g) || []).length, 2);
         assert.match(numbering, /<w:startOverride w:val="5"\/>/);
         assert.match(relations, /https:\/\/export-fixture\.invalid\/source\?item=2/);
-        assert.deepEqual(imageRequests, [photoUrl, photoUrl]);
+        assert.deepEqual(imageRequests, [photoUrl], 'two independent Word drawings reuse one download');
 
         // Simulate an editor adding a second paragraph and a soft return in Word.
         const updated = doc.replace(/(<w:t[^>]*>一列<\/w:t><\/w:r><\/w:p>)/,
