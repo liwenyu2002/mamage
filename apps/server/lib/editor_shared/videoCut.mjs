@@ -9,7 +9,7 @@ export function videoCutFingerprint({ aspectRatio, clips, audioClips, captions, 
       : value);
   // Compare the content of a cut. Access and concurrency are checked separately on the server.
   let hash = 0xcbf29ce484222325n;
-  for (const byte of new TextEncoder().encode(json)) {
+  for (const byte of new globalThis.TextEncoder().encode(json)) {
     hash = BigInt.asUintN(64, (hash ^ BigInt(byte)) * 0x100000001b3n);
   }
   return hash.toString(16);

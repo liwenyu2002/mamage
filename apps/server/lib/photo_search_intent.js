@@ -43,7 +43,7 @@ function localAlbumName(text) {
     visualCondition(clothing) ? ' ' : original)).split(/\s+/).filter(term => !visualCondition(term)).join(' ')
     .replace(/^(?:in|at)\s+|(?:里|中|内)$/gi, '').replace(/^[\s，、,]+|[\s，、,]+$/g, '');
   if (/^[A-Z][A-Z0-9-]{2,11}$/.test(phrase)
-    || /^[\p{Script=Han}A-Za-z0-9·＆&\-]{2,48}(?:交流会|研讨会|分享会|发布会|运动会|典礼|论坛|年会|协会|社)$/u.test(phrase)
+    || /^[\p{Script=Han}A-Za-z0-9·＆&-]{2,48}(?:交流会|研讨会|分享会|发布会|运动会|典礼|论坛|年会|协会|社)$/u.test(phrase)
     || /^(?:[\w-]+\s+){1,6}(?:summit|forum|conference|ceremony)$/i.test(phrase)) return phrase;
   return null;
 }

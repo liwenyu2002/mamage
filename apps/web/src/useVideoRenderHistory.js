@@ -6,7 +6,8 @@ const EMPTY_HISTORY = { status: 'loading', jobs: [], nextBeforeId: null, loading
 const DENIED_HISTORY = { ...EMPTY_HISTORY, status: 'error', accessDenied: true, error: '当前无法访问此工程的导出历史。' };
 
 export default function useVideoRenderHistory(projectId, generation, headers, completedRenderId) {
-  const scope = React.useMemo(() => ({ projectId }), [projectId, generation, headers, completedRenderId]);
+  const scope = React.useMemo(() => ({ projectId, generation, headers, completedRenderId }),
+    [projectId, generation, headers, completedRenderId]);
   const [history, setHistory] = React.useState(null);
   const requestRef = React.useRef(null);
   const load = React.useCallback(async (request, beforeId) => {
@@ -16,7 +17,7 @@ export default function useVideoRenderHistory(projectId, generation, headers, co
     setHistory(current => beforeId && current?.scope === scope
       ? { ...current, loadingMore: true, error: '' } : { ...EMPTY_HISTORY, scope });
     try {
-      const response = await getVideoProject(scope.projectId, headers, { includeRenderHistory: true, beforeId, signal });
+      const response = await getVideoProject(scope.projectId, scope.headers, { includeRenderHistory: true, beforeId, signal });
       if (signal.aborted) return;
       if (String(response?.project?.id) !== String(scope.projectId)) throw new Error('工程回执不匹配');
       if (!Object.hasOwn(response, 'renderHistory') && !beforeId) {
@@ -45,7 +46,7 @@ export default function useVideoRenderHistory(projectId, generation, headers, co
     } finally {
       request.busy = false;
     }
-  }, [headers, scope]);
+  }, [scope]);
 
   React.useEffect(() => {
     if (!projectId) return;
