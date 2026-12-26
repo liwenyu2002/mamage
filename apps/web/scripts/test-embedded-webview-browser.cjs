@@ -122,7 +122,15 @@ async function main() {
         check((await page.locator('.mamage-topbar').boundingBox()).height <= 48, 'Opening menus does not wrap the header');
         await page.keyboard.press('Escape');
         const input = page.locator('.mamage-nav-search-input'); await input.fill('拿话筒的人');
-        check(await input.evaluate(el => getComputedStyle(el).paddingRight === '60px'), 'Text leaves room for search and clear buttons');
+        await input.evaluate(el => Promise.all(el.closest('.mamage-topbar').getAnimations().map(animation => animation.finished)));
+        check(await input.evaluate(el => {
+          const field = el.getBoundingClientRect();
+          const textEnd = field.right - parseFloat(getComputedStyle(el).paddingRight);
+          const clear = el.parentElement.querySelector('.mamage-search-clear').getBoundingClientRect();
+          const submit = el.parentElement.querySelector('.mamage-search-submit').getBoundingClientRect();
+          return clear.width > 0 && submit.width > 0 && textEnd <= clear.left + 1 &&
+            clear.right <= submit.left + 1 && submit.right <= field.right + 1;
+        }), 'Text leaves room for search and clear buttons');
         check(metrics.scrollWidth <= width + 1, 'Page has horizontal overflow');
         check(errors.length === 0, `Page errors: ${errors.join('; ')}`);
       } finally { await context.close(); }

@@ -884,7 +884,7 @@ function AppSession() {
   const navigationMenu = <HeaderNavigationMenu brand={!isMobileHeader} open={headerPanel === 'navigation'}
     onOpenChange={open => changeHeaderMenu('navigation', open)}>
     {navItems.map(item =>
-      <button key={item.key} type="button"
+      <button key={item.key} type="button" data-glass-item=""
         className={`mamage-mobile-nav-item${selectedNav === item.key ? ' is-active' : ''}`}
         aria-current={selectedNav === item.key ? 'page' : undefined}
         onPointerEnter={() => preloadNavItem(item.key)}

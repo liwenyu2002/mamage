@@ -267,6 +267,7 @@ export type GlassView = {
 }
 
 export type GlassEngine = {
+  readonly software: boolean
   add: (view: GlassView) => void
   remove: (view: GlassView) => void
   /** Schedule a frame (call after changing state the springs read). */
@@ -3151,6 +3152,7 @@ function createEngine(): GlassEngine | null {
   })
 
   return {
+    software: Boolean(software),
     add: (v) => {
       views.add(v)
       meltsChanged = true

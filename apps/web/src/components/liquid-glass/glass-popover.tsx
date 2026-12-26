@@ -31,6 +31,8 @@ import { GlassPopupAnchor, GlassPopupContext, GlassPopupSurface, OVER_CENTER, OV
 export type GlassPopoverProps = PopoverProps & {
   /** Use a frosted CSS surface with a short transition and no live backdrop sampling. */
   rendering?: 'canvas' | 'css'
+  /** Grow a single outline from the trigger, using the same spring as GlassMenu. */
+  opening?: 'morph' | 'grow'
   /**
    * Which way the popover comes into place. `bottom` (default): the button is thrown up and the
    * popover comes up from below. `top`: it comes down from above. `anchor`: both axes grow
@@ -39,7 +41,7 @@ export type GlassPopoverProps = PopoverProps & {
   from?: GlassPopupFrom
   /** `quick`: it opens in 250 ms and shuts in 200 (Emil Kowalski's timings for a list that opens), the same motion played faster. Default: the page's tempo (`setGlassTempo`), else `default`, the time it was made with. */
   tempo?: GlassTempo
-  /** Resolution cap for the popover's glass backing on software WebGL. The content stays in the DOM. */
+  /** Resolution cap on software WebGL. Zero keeps the trigger and uses the CSS panel fallback. */
   softwarePanelPixelRatio?: number
   /** Multiplier for the surface's frost radius. The trigger keeps its own optics. */
   surfaceBlurScale?: number
@@ -126,7 +128,7 @@ export function GlassPopoverPanel({ className = '', ...props }: ComponentProps<'
 
 export function GlassPopover({ rendering = 'canvas', ...props }: GlassPopoverProps) {
   if (rendering === 'canvas') return <CanvasPopover {...props} />
-  const { children, from, tempo, onRevealProgress, softwarePanelPixelRatio, surfaceBlurScale, ...options } = props
+  const { children, opening, from, tempo, onRevealProgress, softwarePanelPixelRatio, surfaceBlurScale, ...options } = props
   return (
     <Popover {...options}>
       <CssPopoverStyles />
@@ -137,8 +139,8 @@ export function GlassPopover({ rendering = 'canvas', ...props }: GlassPopoverPro
   )
 }
 
-function CanvasPopover({ children, from = 'bottom', tempo, onRevealProgress, softwarePanelPixelRatio, surfaceBlurScale, ...options }: Omit<GlassPopoverProps, 'rendering'>) {
-  const popup = useGlassPopup({ opening: 'morph', from, tempo, onRevealProgress, softwarePanelPixelRatio, surfaceBlurScale })
+function CanvasPopover({ children, opening = 'morph', from = 'bottom', tempo, onRevealProgress, softwarePanelPixelRatio, surfaceBlurScale, ...options }: Omit<GlassPopoverProps, 'rendering'>) {
+  const popup = useGlassPopup({ opening, from, tempo, onRevealProgress, softwarePanelPixelRatio, surfaceBlurScale })
   return (
     <Popover {...options}>
       <GlassPopupContext.Provider value={popup}>

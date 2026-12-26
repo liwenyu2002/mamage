@@ -234,11 +234,11 @@ async function main() {
         await step('display-settings', async () => {
           await home();
           await page.locator('.mamage-header').getByRole('button', { name: '显示设置', exact: true }).click();
-          await inspect('display-settings', '.mamage-header-settings-popover[data-glass-css]');
+          await inspect('display-settings', '.mamage-header-settings-popover[data-glass-popup]');
         });
         await step('navigation', async () => {
           await home(); await page.getByRole('button', { name: '打开导航', exact: true }).click();
-          await inspect('navigation', '.mamage-header-nav-popover[data-glass-css]');
+          await inspect('navigation', '#mamage-mobile-nav[data-glass-popup]');
         });
         await step('account', async () => {
           await home(); await page.locator('.mamage-user-chip').click();
@@ -325,10 +325,10 @@ async function main() {
           check(siteTheme.body.slice(0, 3).every(value => value < 80), 'Site background stayed light');
           check(siteTheme.title.slice(0, 3).every(value => value > 180), 'Site heading is not readable in dark mode');
           check(siteTheme.folderTitle.slice(0, 3).every(value => value > 180), 'Folder heading is not readable in dark mode');
-          await inspect('site-dark-settings', '.mamage-header-settings-popover[data-glass-css]');
+          await inspect('site-dark-settings', '.mamage-header-settings-popover[data-glass-popup]');
           await page.keyboard.press('Escape');
           await page.getByRole('button', { name: '打开导航', exact: true }).click();
-          await inspect('site-dark-navigation', '.mamage-header-nav-popover[data-glass-css]');
+          await inspect('site-dark-navigation', '#mamage-mobile-nav[data-glass-popup]');
           await page.keyboard.press('Escape');
           await page.locator('.mamage-user-chip').click();
           await page.getByRole('button', { name: '退出账号', exact: true }).waitFor();

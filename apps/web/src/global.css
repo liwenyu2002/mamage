@@ -955,16 +955,20 @@
     }
 
     :root .mamage-header.is-mobile-header.is-project-detail .mamage-topbar.is-project-detail {
-        grid-template-columns: minmax(0, 1fr) clamp(84px, 23vw, 108px) repeat(2, var(--album-header-control));
+        /* Keep the same four tracks throughout the transition. */
+        --album-search-width: clamp(84px, 23vw, 108px);
+        grid-template-columns: minmax(0, 1fr) var(--album-search-width)
+            var(--settings-slot, var(--album-header-control)) var(--album-header-control);
         min-height: var(--album-header-control);
     }
 
+    :root .mamage-header.is-mobile-header.is-project-detail[data-header-panel="settings"] .mamage-topbar.is-project-detail,
     :root .mamage-header.is-mobile-header.is-project-detail[data-title-open="true"] .mamage-topbar.is-project-detail {
-        grid-template-columns: minmax(0, 1fr) var(--album-header-control) repeat(2, var(--album-header-control));
+        --album-search-width: var(--album-header-control);
     }
 
     :root .mamage-header.is-mobile-header.is-project-detail[data-search-open="true"] .mamage-topbar.is-project-detail {
-        grid-template-columns: var(--album-header-control) minmax(0, 1fr) repeat(2, var(--album-header-control));
+        --album-search-width: calc(100% - 3 * (var(--album-header-control) + var(--mobile-header-gap)));
     }
 
     :root .mamage-header.is-mobile-header.is-project-detail .mamage-nav-brand-slot,
@@ -1024,6 +1028,23 @@
     :root .mamage-header.is-mobile-header.is-project-detail[data-title-open="true"] .mamage-project-title-text {
         display: block;
         font-size: 15px;
+    }
+
+    :root .mamage-header.is-mobile-header.is-project-detail[data-header-panel="settings"] .mamage-project-title-text {
+        display: block;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+    }
+
+    :root .mamage-header.is-mobile-header.is-project-detail[data-header-panel="settings"] .mamage-album-info-chevron {
+        display: none;
+    }
+
+    @media (max-width: 360px) {
+        :root .mamage-header.is-mobile-header.is-project-detail[data-header-panel="settings"] .mamage-brand-button.is-project-title {
+            display: none;
+        }
     }
 
     :root .mamage-header.is-mobile-header.is-project-detail .mamage-project-info-panel {

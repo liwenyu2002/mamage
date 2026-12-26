@@ -1,6 +1,5 @@
 import React from 'react';
 import { GlassTabs } from '../components/liquid-glass/glass-tabs';
-import { GlassButton } from '../components/liquid-glass/glass-button';
 import { IconSliders } from './icons';
 import { Check, ChevronDown, ChevronLeft, ChevronRight, Layers, Menu, X } from 'lucide-react';
 import { GlassPopover, GlassPopoverTrigger, GlassPopoverContent, GlassPopoverTitle, GlassPopoverClose } from '../components/liquid-glass/glass-popover';
@@ -8,15 +7,43 @@ import { ControlGlass } from './controlGlass';
 import { GLASS_APPEARANCE_KEY, GLASS_APPEARANCE_EVENT, GLASS_BLUR_LEVELS, readGlassAppearance, normalizeGlassAppearance,
   applyGlassAppearance, saveGlassAppearance } from './glassAppearance';
 
+function HeaderPopover({ open, onOpenChange, children }) {
+  // An outside press normally closes the popup on pointerdown. Keep the row
+  // still until pointerup so the adjacent button receives the same click.
+  const pendingPress = React.useRef(null);
+  React.useEffect(() => () => {
+    pendingPress.current?.abort();
+    pendingPress.current = null;
+  }, [open]);
+  function changeOpen(next, { reason, event }) {
+    if (reason === 'focus-out' && pendingPress.current) return;
+    if (reason === 'outside-press' && event?.type === 'pointerdown' && event.target?.closest?.('.mamage-topbar button')) {
+      pendingPress.current?.abort();
+      const press = new AbortController();
+      pendingPress.current = press;
+      const release = () => {
+        press.abort();
+        pendingPress.current = null;
+        onOpenChange(false);
+      };
+      for (const type of ['pointerup', 'pointercancel', 'blur']) {
+        window.addEventListener(type, release, { signal: press.signal });
+      }
+      return;
+    }
+    onOpenChange(next);
+  }
+  return <GlassPopover opening="grow" tempo="quick" softwarePanelPixelRatio={0} surfaceBlurScale={1.7}
+    open={open} onOpenChange={changeOpen} modal={false}>{children}</GlassPopover>;
+}
+
 export function HeaderNavigationMenu({ open, onOpenChange, children, brand = false }) {
-  return <GlassPopover rendering="css" open={open} onOpenChange={onOpenChange} modal={false}>
-    {brand ? <GlassPopoverTrigger asChild>
-      <GlassButton material="clear" pull={false} className="mamage-brand-button mamage-nav-home mamage-header-glass mamage-header-nav-trigger"
-        aria-label="打开导航" icon={<ChevronDown size={15} aria-hidden="true" />}>MaMage</GlassButton>
-    </GlassPopoverTrigger> : <GlassPopoverTrigger className="mamage-header-nav-trigger" aria-label="打开导航">
-      <Menu aria-hidden="true" />
-    </GlassPopoverTrigger>}
-    <GlassPopoverContent id="mamage-mobile-nav" className="mamage-header-nav-popover mamage-scrollable-glass-menu"
+  return <HeaderPopover open={open} onOpenChange={onOpenChange}>
+    <GlassPopoverTrigger aria-label="打开导航"
+      className={`mamage-header-nav-trigger mamage-header-glass${brand ? ' mamage-brand-button mamage-nav-home' : ''}`}>
+      {brand ? <><span>MaMage</span><ChevronDown size={15} aria-hidden="true" /></> : <Menu aria-hidden="true" />}
+    </GlassPopoverTrigger>
+    <GlassPopoverContent id="mamage-mobile-nav" className="mamage-header-grow mamage-header-nav-popover mamage-scrollable-glass-menu"
       align="start" over="edge" side="bottom" finalFocus="trigger">
       <div className="mamage-header-nav-popover-heading">
         <GlassPopoverTitle>导航</GlassPopoverTitle>
@@ -24,7 +51,7 @@ export function HeaderNavigationMenu({ open, onOpenChange, children, brand = fal
       </div>
       <div className="mamage-mobile-nav-list">{children}</div>
     </GlassPopoverContent>
-  </GlassPopover>;
+  </HeaderPopover>;
 }
 
 export function GlassReveal({ open, children, className = '' }) {
@@ -163,15 +190,11 @@ function DisplaySettingsFields({ appearance, onChange, darkLabel = '深色外观
 
 export function HeaderDisplaySettings({ appearance, onChange, open, onOpenChange }) {
   return <div className="glass-settings-slot mamage-header-settings-slot">
-    <GlassPopover rendering="css" modal={false} open={open} onOpenChange={onOpenChange}>
-      <GlassPopoverTrigger asChild>
-        <button type="button" className="glass-settings-trigger mamage-header-glass" data-glass-host=""
-          title="显示设置" aria-label="显示设置">
-          <ControlGlass material="clear" />
-          <IconSliders aria-hidden="true" />
-        </button>
+    <HeaderPopover open={open} onOpenChange={onOpenChange}>
+      <GlassPopoverTrigger className="glass-settings-trigger mamage-header-glass" title="显示设置" aria-label="显示设置">
+        <IconSliders aria-hidden="true" />
       </GlassPopoverTrigger>
-      <GlassPopoverContent className="mamage-header-settings-popover" over="edge" align="end"
+      <GlassPopoverContent className="mamage-header-grow mamage-header-settings-popover" over="edge" align="end"
         initialFocus="none" finalFocus="trigger">
         <div className="mamage-header-settings-heading">
           <GlassPopoverTitle>显示设置</GlassPopoverTitle>
@@ -181,7 +204,7 @@ export function HeaderDisplaySettings({ appearance, onChange, open, onOpenChange
         </div>
         <DisplaySettingsFields appearance={appearance} onChange={onChange} />
       </GlassPopoverContent>
-    </GlassPopover>
+    </HeaderPopover>
   </div>;
 }
 

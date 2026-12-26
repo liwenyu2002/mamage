@@ -57,7 +57,7 @@ export default function AlbumHeaderInfo({ open, mobile, title, meta, description
 
   return <div ref={panelRef} className="mamage-project-info-panel" id="mamage-album-header-info" role="region" aria-label="相册信息"
     data-glass={mobile ? undefined : 'readable'} hidden={!mobile && !open}
-    aria-hidden={!open} inert={!open ? '' : undefined} tabIndex={open ? 0 : undefined}>
+    aria-hidden={!open} inert={!open} tabIndex={open ? 0 : undefined}>
     {!mobile && open && title && <h3 className="mamage-project-info-title">{title}</h3>}
     <div className="mamage-project-info-location">
       <span className="mamage-project-location-label">位置</span>

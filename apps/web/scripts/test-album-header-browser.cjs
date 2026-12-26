@@ -216,6 +216,8 @@ async function assertDesktopAlbumRow(header) {
       ...(bar.querySelector('.mamage-nav-tabs') && { tabs: box('.mamage-nav-tabs') }),
       search: box('.mamage-nav-search-group'), settings: box('.glass-settings-trigger'), account: box('.mamage-user-chip'),
     };
+    const menu = document.querySelector('#mamage-mobile-nav');
+    if (menu) controls.navigation.right = menu.getBoundingClientRect().right;
     const buttons = {
       back: box('.mamage-desktop-project-notch button.mamage-menu-trigger.is-back'),
       title: box('.mamage-desktop-project-notch button.mamage-desktop-project-title'),
@@ -253,7 +255,7 @@ async function assertDesktopAlbumRow(header) {
   };
   checkGroup(row.bar, row.controls);
   checkGroup(row.controls.notch, row.buttons);
-  assert.ok(row.buttons.back.left - row.bar.left <= row.controls.navigation.width + 24,
+  assert.ok(row.buttons.back.left - row.controls.navigation.right <= 24,
     `Back button sits beside MaMage at the left of the topbar for ${label}`);
   assert.ok(row.title.width > 0, `Title text remains visible for ${label}`);
   assert.equal(row.title.whiteSpace, 'nowrap', label);
@@ -279,6 +281,33 @@ async function assertFocused(locator) {
 
 async function assertExpanded(trigger, open) {
   await trigger.and(trigger.page().locator(`[aria-expanded="${open}"]`)).waitFor({ state: 'attached', timeout: 2000 });
+}
+
+async function assertHeaderSurface(trigger, menu, edge) {
+  assert.equal(await trigger.getAttribute('data-glass-host'), '');
+  assert.equal(await menu.getAttribute('data-glass-popup'), '');
+  for (const surface of [trigger, menu]) assert.equal(await surface.locator(':scope > canvas').count(), 1);
+  if (await menu.getAttribute('data-glass-off') !== null) {
+    assert.equal(await trigger.evaluate(node => getComputedStyle(node).opacity), '0', 'Only one visible glass surface');
+    await menu.evaluate(node => Promise.all(node.getAnimations().map(animation => animation.finished)));
+  } else {
+    await trigger.and(trigger.page().locator('[data-glass-morphing]')).waitFor();
+  }
+  await trigger.evaluate(node => Promise.all([node, node.parentElement, node.closest('.mamage-topbar')]
+    .flatMap(el => el.getAnimations()).map(animation => animation.finished)));
+  const [anchor, panel] = await Promise.all([trigger.boundingBox(), menu.boundingBox()]);
+  const x = box => edge === 'start' ? box.x : box.x + box.width;
+  assert.ok(Math.abs(x(panel) - x(anchor)) < 4 && Math.abs(panel.y - anchor.y) < 4,
+    `Panel grows from the button corner: ${JSON.stringify({ anchor, panel })}`);
+  const neighbors = await trigger.page().locator('.mamage-topbar').evaluate(bar => {
+    const box = selector => bar.querySelector(selector).getBoundingClientRect().toJSON();
+    return { search: box('.mamage-nav-search-group'), account: box('.mamage-user-chip'),
+      notch: bar.querySelector('.mamage-desktop-project-notch')?.getBoundingClientRect().toJSON() };
+  });
+  const next = edge === 'start' ? neighbors.notch || neighbors.search : neighbors.account;
+  assert.ok(panel.width > anchor.width && next.left >= panel.x + panel.width - 1, 'Expanded panel has its own space');
+  if (edge === 'end') assert.ok(neighbors.search.right <= panel.x + 1, 'Settings leave search accessible');
+  assert.ok(Math.abs(next.top - anchor.y) < 1, 'Adjacent control stays in the same row');
 }
 
 async function checkViewport(browser, base, viewport, images) {
@@ -339,11 +368,19 @@ async function checkViewport(browser, base, viewport, images) {
         const menu = page.locator('.mamage-header-nav-popover').and(page.getByRole('dialog', { name: '导航', exact: true }));
         await menu.waitFor();
         await assertExpanded(navigation, true);
+        await assertHeaderSurface(navigation, menu, 'start');
         for (const name of ['项目', '个人工具', '关于']) await button(menu, name).waitFor();
         await assertDesktopAlbumRow(header);
         await page.keyboard.press('Escape');
         await menu.waitFor({ state: 'hidden' });
         await assertExpanded(navigation, false);
+        await navigation.click();
+        await menu.waitFor();
+        await title.click({ delay: 110 });
+        await assertExpanded(title, true);
+        await menu.waitFor({ state: 'hidden' });
+        await page.keyboard.press('Escape');
+        await assertExpanded(title, false);
         await page.setViewportSize(viewport);
         await header.locator('.mamage-nav-tabs').waitFor();
         await assertDesktopAlbumRow(header);
@@ -441,10 +478,10 @@ async function checkViewport(browser, base, viewport, images) {
       const appearance = page.getByRole('dialog', { name: '显示设置', exact: true });
       const dark = appearance.getByRole('checkbox', { name: '深色外观' });
       await dark.waitFor();
-      assert.equal(await appearance.getAttribute('data-glass-css'), '');
-      assert.equal(await appearance.locator(':scope > canvas').count(), 0);
-      assert.equal(await settings.getAttribute('data-glass-host'), '');
-      assert.equal(await settings.locator(':scope > canvas').count(), 1);
+      await assertHeaderSurface(settings, appearance, 'end');
+      if (mobile) assert.ok(await title.locator('.mamage-project-title-text').evaluate(el =>
+        el.getBoundingClientRect().height <= parseFloat(getComputedStyle(el).lineHeight) + 1),
+      'Settings compress the album label to at most one line');
       await capture(page, viewport.width, 'settings');
       if (!mobile) await assertDesktopAlbumRow(header);
       await page.keyboard.press('Tab');
@@ -552,19 +589,24 @@ async function checkDarkMobileDetails(browser, base, images) {
 async function checkHeaderGlassNavigation(browser, base, images) {
   const { context, page, state } = await fixture(browser, base, sizes[1], images);
   try {
+    await page.emulateMedia({ reducedMotion: 'no-preference' });
     await page.goto(base);
     const navigation = button(page, '打开导航');
     const searchBar = page.locator('.mamage-header .mamage-nav-search-group');
-    const closedX = (await searchBar.boundingBox()).x;
+    const closed = await searchBar.boundingBox();
     await navigation.tap();
     const menu = page.getByRole('dialog', { name: '导航', exact: true });
     await menu.waitFor();
-    assert.equal(await menu.getAttribute('data-glass-css'), '');
-    assert.equal(await menu.locator(':scope > canvas').count(), 0);
-    assert.equal(await navigation.locator(':scope > canvas').count(), 0);
-    await page.waitForFunction(x => document.querySelector('.mamage-header .mamage-nav-search-group').getBoundingClientRect().x > x + 12, closedX);
+    await assertHeaderSurface(navigation, menu, 'start');
+    const compact = await searchBar.boundingBox();
+    assert.ok(compact.width >= 40 && compact.width < closed.width && compact.x > closed.x, 'Search gives room to navigation');
+    assert.ok(Math.abs(compact.x + compact.width - closed.x - closed.width) < 1, 'Right side remains anchored');
     await button(menu, '关闭导航').tap();
     await menu.waitFor({ state: 'hidden' });
+    await assertExpanded(navigation, false);
+    assert.equal(await navigation.evaluate(node => getComputedStyle(node).opacity), '1');
+    await searchBar.evaluate(node => Promise.all(node.closest('.mamage-topbar').getAnimations().map(animation => animation.finished)));
+    assert.deepEqual(await searchBar.boundingBox(), closed, 'Closing the menu restores the search field');
     await page.goto(base + '/?folder=sports&projectId=1');
     const header = page.locator('.mamage-header.is-project-detail');
     await button(header, '搜索').tap();
@@ -622,8 +664,20 @@ async function checkDesktopHeaderAlignment(browser, base, images) {
       if (!compact) assert.equal(await header.locator('.mamage-user-chip .mamage-user-name').evaluate(
         name => getComputedStyle(name).whiteSpace), 'nowrap');
       const searchBefore = await search.boundingBox();
+      if (compact) {
+        const navigation = button(header, '打开导航');
+        await navigation.click();
+        const menu = page.locator('#mamage-mobile-nav');
+        await menu.waitFor();
+        await assertHeaderSurface(navigation, menu, 'start');
+        await aligned(width, zoom, 'navigation');
+        await page.keyboard.press('Escape');
+        await menu.waitFor({ state: 'hidden' });
+      }
       await settings.click();
-      await page.getByRole('dialog', { name: '显示设置', exact: true }).waitFor();
+      const appearance = page.getByRole('dialog', { name: '显示设置', exact: true });
+      await appearance.waitFor();
+      await assertHeaderSurface(settings, appearance, 'end');
       await aligned(width, zoom, 'settings');
       if (width === 1156) assert.ok((await search.boundingBox()).width < searchBefore.width - 20, 'search gives up space for settings');
       await page.keyboard.press('Escape');

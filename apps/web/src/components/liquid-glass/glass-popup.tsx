@@ -1501,7 +1501,7 @@ function createMorph(matchWidth: boolean, opening: GlassPopupOpening, from: Glas
     const ctx = canvas?.getContext('2d')
     if (!canvas || !el || !ctx) return () => {}
     const e = getGlassEngine()
-    if (!e) {
+    if (!e || (e.software && softwarePanelPixelRatio === 0)) {
       el.dataset.glassOff = ''
       // The panel is portaled. Its trigger can belong to a different theme from the page.
       const scope = host?.closest<HTMLElement>('[data-glass-theme], [data-theme], .dark') ?? document.documentElement
