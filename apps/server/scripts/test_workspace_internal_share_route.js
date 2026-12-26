@@ -343,6 +343,16 @@ async function main() {
     assert.equal(job.status, 'ready', job.error_code || 'copy timed out');
     const result = typeof job.result_json === 'string' ? JSON.parse(job.result_json) : job.result_json;
     ids.copiedProject = result.projectId;
+    const sent = await fetch(`${base}/sent`, { headers: { Authorization: `Bearer ${token(ids.owner)}` } });
+    assert.equal(sent.status, 200);
+    const sentShare = (await sent.json()).find(row => row.id === ids.share);
+    assert.equal(sentShare.photoCount, 1);
+    assert.equal(sentShare.coverPhotoId, ids.photo);
+    assert.equal(new URL(sentShare.coverUrl).pathname, `/api/image/uploads/units/${ids.sourceUnit}/source-thumb.jpg`);
+    assert.equal(sentShare.copyStatus, 'ready');
+    const targetSent = await fetch(`${base}/sent`, { headers: { Authorization: `Bearer ${token(ids.recipient)}` } });
+    assert.equal(targetSent.status, 200);
+    assert.deepEqual(await targetSent.json(), []);
     const received = await fetch(`${base}/received`, { headers: { Authorization: `Bearer ${token(ids.recipient)}` } });
     assert.equal(received.status, 200);
     const inbox = await received.json();

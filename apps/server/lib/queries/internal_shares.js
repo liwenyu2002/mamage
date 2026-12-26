@@ -124,27 +124,50 @@ async function listReceivedShares(db, scope) {
 }
 
 async function listSentShares(db, scope) {
-  const owner = photoOwnerFilter(scope, 'ph');
+  const countOwner = photoOwnerFilter(scope, 'ph');
+  const coverOwner = photoOwnerFilter(scope, 'latest');
+  // Limit the sent history first. Count and find the latest cover once per visible album in that history.
   const [rows] = await db.query(
-    `SELECT s.id, s.share_type AS shareType, s.mode, s.project_id AS projectId,
+    `WITH sent AS (
+      SELECT s.id, s.share_type AS shareType, s.mode, s.project_id AS projectId,
             s.expires_at AS expiresAt, s.revoked_at AS revokedAt,
             s.created_at AS createdAt, target.name AS targetUnitName,
             recipient.name AS targetUserName, p.name AS albumName,
-            (SELECT ph.thumb_url FROM photos ph WHERE ph.project_id = p.id AND ph.organization_id = p.organization_id${owner.sql}
-              ORDER BY ph.created_at DESC, ph.id DESC LIMIT 1) AS coverThumb,
-            (SELECT ph.id FROM photos ph WHERE ph.project_id = p.id AND ph.organization_id = p.organization_id${owner.sql}
-              ORDER BY ph.created_at DESC, ph.id DESC LIMIT 1) AS coverPhotoId,
-            (SELECT COUNT(*) FROM photos ph WHERE ph.project_id = p.id AND ph.organization_id = s.organization_id${owner.sql}) AS photoCount,
+            p.id AS albumId, s.organization_id AS orgId,
             (SELECT j.status FROM organization_copy_jobs j
              WHERE j.share_id = s.id AND j.system_initiated = 1 ORDER BY j.id DESC LIMIT 1) AS copyStatus
-     FROM internal_shares s
-     JOIN organization_units target ON target.id = s.target_unit_id
-     LEFT JOIN users recipient ON recipient.id = s.target_user_id
-     LEFT JOIN projects p ON p.id = s.project_id
-     WHERE s.organization_id = ? AND s.source_unit_id = ?
-       AND s.folder_share_id IS NULL
-     ORDER BY s.created_at DESC LIMIT 200`,
-    [...owner.params, ...owner.params, ...owner.params, scope.orgId, scope.unitId]);
+      FROM internal_shares s
+      JOIN organization_units target ON target.id = s.target_unit_id
+      LEFT JOIN users recipient ON recipient.id = s.target_user_id
+      LEFT JOIN projects p ON p.id = s.project_id AND p.organization_id = s.organization_id
+        AND p.unit_id = s.source_unit_id
+        AND (p.restricted_to_user_id IS NULL OR p.restricted_to_user_id = ? OR ? = 1)
+      WHERE s.organization_id = ? AND s.source_unit_id = ?
+        AND s.folder_share_id IS NULL
+      ORDER BY s.created_at DESC, s.id DESC LIMIT 200
+    ), albums AS (
+      SELECT DISTINCT albumId, orgId FROM sent WHERE albumId IS NOT NULL
+    ), summaries AS (
+      SELECT a.albumId, COUNT(ph.id) AS photoCount,
+        (SELECT latest.id FROM photos latest
+         WHERE latest.project_id = a.albumId AND latest.organization_id = a.orgId${coverOwner.sql}
+         ORDER BY latest.created_at DESC, latest.id DESC LIMIT 1) AS coverPhotoId
+      FROM albums a
+      LEFT JOIN photos ph ON ph.project_id = a.albumId AND ph.organization_id = a.orgId${countOwner.sql}
+      GROUP BY a.albumId, a.orgId
+    ), album_details AS (
+      SELECT DISTINCT summary.albumId, summary.photoCount, summary.coverPhotoId, cover.thumb_url AS coverThumb
+      FROM summaries summary
+      LEFT JOIN photos cover ON cover.id = summary.coverPhotoId
+    )
+    SELECT s.id, s.shareType, s.mode, s.projectId, s.expiresAt, s.revokedAt, s.createdAt,
+      s.targetUnitName, s.targetUserName, s.albumName,
+      a.coverThumb, a.coverPhotoId, COALESCE(a.photoCount, 0) AS photoCount,
+      s.copyStatus
+    FROM sent s
+    LEFT JOIN album_details a ON a.albumId = s.albumId
+    ORDER BY s.createdAt DESC, s.id DESC`,
+    [scope.userId, scope.collegeAdmin ? 1 : 0, scope.orgId, scope.unitId, ...coverOwner.params, ...countOwner.params]);
   return rows;
 }
 

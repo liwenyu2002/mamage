@@ -9,10 +9,11 @@ process.env.MEDIA_URL_SECRET = 'isolated-share-original-test-secret';
 function load(file, deps) {
   const module = { exports: {} }, actual = createRequire(file);
   vm.runInNewContext(fs.readFileSync(file, 'utf8'), { module, exports: module.exports, process, console, Buffer, URL,
+    AbortController, setTimeout, clearTimeout,
     require: key => Object.hasOwn(deps, key) ? deps[key] : actual(key) }, { filename: file });
   return module.exports;
 }
-function fixture({ planFor = () => false } = {}) {
+function fixture({ planFor = () => false, storageObjects } = {}) {
   const db = new DatabaseSync(':memory:');
   db.function('NOW', () => '2026-10-22 00:00:00');
   db.function('UUID', () => require('crypto').randomUUID());
@@ -97,14 +98,30 @@ function fixture({ planFor = () => false } = {}) {
     '../lib/media_access': media, '../lib/shared_albums': shared, '../lib/organization_copy_worker': { wake() { wakes++; } },
     '../lib/permissions': { requirePermission: () => (req, res, next) => req.workspace.userId ? next() : res.status(401).json({ error: 'UNAUTHORIZED' }) } };
   const folderRouter = load(require.resolve('../routes/folder_shares'), common);
+  const internalRouter = load(require.resolve('../routes/internal_shares'), common);
   const desktopRouter = load(require.resolve('../routes/album_desktop'), common);
   const publicModule = load(require.resolve('../lib/public_folder_share'), { './media_access': media });
   const downloadedKeys = [];
+  const probedKeys = [];
+  const objectBytes = key => {
+    if (!storageObjects) return Buffer.from(key);
+    const object = storageObjects.get(key);
+    if (object instanceof Error) throw object;
+    if (!object) throw Object.assign(new Error('missing fixture object'), { name: 'NotFound', $metadata: { httpStatusCode: 404 } });
+    return object;
+  };
   const publicDownloads = load(require.resolve('../lib/public_share_download'), {
     './media_access': mediaAcl, './cos_storage': { isSafeKey: key => !key.includes('..'),
+      buildAttachmentDisposition: require('../lib/cos_storage').buildAttachmentDisposition,
+      extFromFilenameOrMime: require('../lib/cos_storage').extFromFilenameOrMime,
+      headObject: async key => {
+        probedKeys.push(key);
+        return { ContentLength: objectBytes(key).length, ContentType: 'image/jpeg' };
+      },
       getObject: async key => {
         downloadedKeys.push(key);
-        return { Body: Readable.from([Buffer.from(key)]), ContentLength: Buffer.byteLength(key) };
+        const bytes = objectBytes(key);
+        return { Body: Readable.from([bytes]), ContentLength: bytes.length, ContentType: 'image/jpeg' };
       } },
   });
   const shareRouter = load(require.resolve('../routes/share'), { ...common, '../lib/public_folder_share': publicModule,
@@ -116,7 +133,8 @@ function fixture({ planFor = () => false } = {}) {
       ownPhotosOnly: req.get('x-own-only') === '1' };
     req.user = { id: userId, organization_id: req.workspace.orgId }; next(); });
   app.use('/folder-shares', folderRouter); app.use('/desktop', desktopRouter); app.use('/share', shareRouter);
-  return { db, conn, pool, access, folders, shared, groups, app, mediaAcl, queries, queryPlans, downloadedKeys,
+  app.use('/internal-shares', internalRouter);
+  return { db, conn, pool, access, folders, shared, groups, app, mediaAcl, queries, queryPlans, downloadedKeys, probedKeys,
     get wakes() { return wakes; }, inject: value => { failure = value; } };
 }
 async function serve(f, run) {
@@ -127,7 +145,7 @@ async function serve(f, run) {
         ...(unit ? { 'x-unit': String(unit) } : {}), ...(role ? { 'x-role': role } : {}),
         ...(ownOnly ? { 'x-own-only': '1' } : {}) },
       ...(body ? { body: JSON.stringify(body) } : {}) });
-    const binary = response.headers.get('content-type') === 'application/zip';
+    const binary = response.headers.get('content-disposition')?.startsWith('attachment');
     return { status: response.status, headers: response.headers, body: binary ? Buffer.from(await response.arrayBuffer()) : await response.json() };
   }); } finally { await new Promise(resolve => server.close(resolve)); f.db.close(); }
 }
@@ -196,6 +214,74 @@ test('public share expiry agrees across the gallery, media and ZIP endpoints', a
   });
 });
 
+test('public downloads authorize before probing and deliver only originals or marked high-quality files', async () => {
+  const sharp = require('sharp');
+  const jpeg = (width, background) => sharp({ create: { width, height: 16, channels: 3, background } }).jpeg().toBuffer();
+  const [original, rendition, thumb] = await Promise.all([jpeg(2400, 'red'), jpeg(1000, 'blue'), jpeg(160, 'green')]);
+  const objects = new Map([
+    ['uploads/units/1/one.jpg', original],
+    ['uploads/units/1/high.jpg', rendition],
+    ['uploads/units/1/thumb.jpg', thumb],
+  ]);
+  const f = fixture({ storageObjects: objects });
+  f.db.exec(`INSERT INTO share_links(id,code,share_type,project_id,title,organization_id,unit_id,sync_mode,expires_at)
+    VALUES(90,'quality','project',76,'中文相册',2,1,'approval','2099-01-01');
+    UPDATE photos SET title='可用原图', public_download_url='/uploads/units/1/high.jpg' WHERE id=1;
+    INSERT INTO photos(id,organization_id,unit_id,project_id,photographer_id,type,title,url,thumb_url,public_download_url)
+    VALUES(4,2,1,76,7,'normal','缺失原图','/uploads/units/1/missing.jpg','/uploads/units/1/thumb.jpg','/uploads/units/1/high.jpg'),
+          (5,2,1,76,7,'normal','仅有缩略图',NULL,'/uploads/units/1/thumb.jpg','/uploads/units/1/thumb.jpg'),
+          (6,2,1,76,7,'normal','跨部门高清','/uploads/units/1/missing.jpg',NULL,'/uploads/units/2/private.jpg'),
+          (7,2,1,76,7,'normal','跨部门原图','/uploads/units/2/private.jpg',NULL,'/uploads/units/1/high.jpg');
+    INSERT INTO share_link_items(share_id,photo_id,sort_order) VALUES(90,1,0),(90,4,1),(90,5,2),(90,6,3),(90,7,4);`);
+  await serve(f, async call => {
+    const issue = (photoIds, format = 'zip') => call('/share/quality/download-ticket', { method: 'POST', body: { photoIds, format }, user: null });
+    const get = prepared => call('/share/quality/download?ticket=' + prepared.body.ticket, { user: null });
+    const filename = result => decodeURIComponent(result.headers.get('content-disposition').split("filename*=UTF-8''")[1]);
+    assert.equal((await issue([2], 'file')).status, 404);
+    assert.equal((await issue([5], 'file')).status, 409);
+    assert.equal((await issue([7], 'file')).status, 409);
+    assert.deepEqual(f.probedKeys, []);
+    assert.equal((await issue([6], 'file')).status, 409);
+    assert.ok(!f.probedKeys.includes('uploads/units/2/private.jpg'));
+    assert.deepEqual(f.downloadedKeys, []);
+    const gallery = await call('/share/quality', { user: null });
+    assert.equal(gallery.body.photos.find(photo => photo.id === 5).downloadAvailable, false);
+
+    const full = await issue([1], 'file');
+    assert.equal(full.body.highQualityCount, 0);
+    const fullFile = await get(full);
+    assert.equal(filename(fullFile), '可用原图.jpg');
+    assert.deepEqual(fullFile.body, original);
+    const fallback = await issue([4], 'file');
+    assert.equal(fallback.body.highQualityCount, 1);
+    const fallbackFile = await get(fallback);
+    assert.equal(filename(fallbackFile), '缺失原图（高清版）.jpg');
+    assert.deepEqual(fallbackFile.body, rendition);
+    const packed = await issue([1, 4]);
+    assert.equal(packed.body.highQualityCount, 1);
+    const zip = await get(packed);
+    assert.equal(zip.status, 200);
+    assert.equal(filename(zip), '中文相册.zip');
+    assert.ok(zip.body.includes(Buffer.from('中文相册/可用原图_1.jpg')));
+    assert.ok(zip.body.includes(Buffer.from('中文相册/缺失原图_4（高清版）.jpg')));
+    assert.ok(zip.body.includes(original) && zip.body.includes(rendition) && !zip.body.includes(thumb));
+
+    for (const status of [403, 503]) {
+      objects.set('uploads/units/1/missing.jpg', Object.assign(new Error('storage refused'),
+        { $metadata: { httpStatusCode: status } }));
+      const count = f.probedKeys.length;
+      assert.equal((await issue([4], 'file')).status, 500);
+      assert.deepEqual(f.probedKeys.slice(count), ['uploads/units/1/missing.jpg']);
+    }
+    objects.delete('uploads/units/1/missing.jpg');
+    const stale = await issue([4], 'file');
+    f.db.exec("UPDATE share_links SET revoked_at='2026-10-22' WHERE id=90");
+    const reads = f.downloadedKeys.length;
+    assert.equal((await get(stale)).status, 410);
+    assert.equal(f.downloadedKeys.length, reads);
+  });
+});
+
 test('own-only covers and counts stay scoped in the desktop, shared album, and received folder', async () => {
   const f = fixture();
   f.db.exec(`INSERT INTO photos(id,organization_id,unit_id,project_id,photographer_id,type,title,url,thumb_url)
@@ -217,6 +303,66 @@ test('own-only covers and counts stay scoped in the desktop, shared album, and r
     const shared = await f.shared.listSharedAlbums({ ...scope(2), ownPhotosOnly: true }, f.pool);
     assert.deepEqual(shared.map(album => [album.id, album.count, album.image]).sort((a,b) => a[0]-b[0]), [[76, 1, '/collab-thumb.jpg'], [77, 0, null]]);
     assert.equal((await call('/folder-shares', { ownOnly: true, method: 'POST', body: { folderId: 'root', mode: 'read', targetUnitId: 2 } })).status, 403);
+  });
+});
+
+test('sent album summaries keep sender scope, history, and public links independent', async () => {
+  const f = fixture();
+  f.db.exec(`
+    INSERT INTO photos(id,organization_id,unit_id,project_id,photographer_id,thumb_url,created_at) VALUES
+      (10,2,1,76,7,'own-cover.jpg','2026-10-23'),
+      (11,2,1,76,67,'peer-cover.jpg','2026-10-23'),
+      (12,2,NULL,76,7,'legacy-cover.jpg','2026-10-20'),
+      (13,3,1,76,7,'wrong-college.jpg','2026-10-25');
+    INSERT INTO internal_shares(id,organization_id,source_unit_id,target_unit_id,target_user_id,share_type,mode,
+      project_id,created_by,created_at,expires_at,revoked_at,folder_share_id) VALUES
+      (101,2,1,2,67,'album','read',76,7,'2026-10-22','2099-01-01',NULL,NULL),
+      (102,2,1,2,NULL,'album','copy',76,7,'2026-10-23','2099-01-01','2026-10-23',NULL),
+      (103,2,1,2,NULL,'collection','read',NULL,7,'2026-10-23','2099-01-01',NULL,NULL),
+      (104,2,1,2,NULL,'album','read',76,7,'2026-10-23','2020-01-01',NULL,NULL),
+      (105,2,1,2,NULL,'album','read',76,7,'2026-10-23','2099-01-01',NULL,1),
+      (106,2,2,1,NULL,'album','read',81,67,'2026-10-23','2099-01-01',NULL,NULL),
+      (107,2,1,2,NULL,'album','read',81,7,'2026-10-23','2099-01-01',NULL,NULL),
+      (108,2,1,2,NULL,'album','read',99,7,'2026-10-23','2099-01-01',NULL,NULL);
+    INSERT INTO organization_copy_jobs(share_id,system_initiated,status) VALUES
+      (102,1,'pending'),(102,1,'ready'),(102,0,'failed');
+    INSERT INTO share_links(id,code,share_type,project_id,organization_id,unit_id,sync_mode,expires_at)
+      VALUES(90,'independent-public','project',76,2,1,'automatic','2099-01-01');`);
+  await serve(f, async call => {
+    const sent = async options => {
+      const response = await call('/internal-shares/sent', options);
+      assert.equal(response.status, 200);
+      return response.body;
+    };
+    const coverFields = row => [row.photoCount, row.coverPhotoId, row.coverThumb, row.coverUrl];
+    const byId = (rows, id) => rows.find(row => row.id === id);
+    const sender = await sent();
+    assert.deepEqual(sender.map(row => row.id), [108, 107, 104, 103, 102, 101]);
+    for (const id of [101, 102, 104]) assert.deepEqual(coverFields(byId(sender, id)), [4, 11, 'peer-cover.jpg', 'peer-cover.jpg']);
+    assert.equal(byId(sender, 101).targetUserName, 'Recipient');
+    assert.equal(byId(sender, 102).copyStatus, 'ready');
+    assert.ok(byId(sender, 102).revokedAt);
+    for (const id of [103, 107]) {
+      assert.equal(byId(sender, id).albumName, null);
+      assert.deepEqual(coverFields(byId(sender, id)), [0, null, null, null]);
+    }
+    const own = await sent({ ownOnly: true });
+    assert.deepEqual(coverFields(byId(own, 101)), [3, 10, 'own-cover.jpg', 'own-cover.jpg']);
+    const peerSource = await sent({ user: 68, unit: 1, ownOnly: true });
+    assert.deepEqual(coverFields(byId(peerSource, 101)), [0, null, null, null]);
+    assert.equal(byId(peerSource, 108).albumName, null);
+    assert.deepEqual(coverFields(byId(peerSource, 108)), [0, null, null, null]);
+    assert.deepEqual((await sent({ user: 67, unit: 2 })).map(row => row.id), [106]);
+    assert.deepEqual(await sent({ user: 90, unit: 1 }), []);
+    assert.deepEqual((await call('/internal-shares/received', { user: 67 })).body.map(row => row.id).sort(), [101, 103, 107, 108]);
+    assert.deepEqual((await call('/internal-shares/received', { user: 68 })).body.map(row => row.id).sort(), [103, 107, 108]);
+    assert.equal((await call('/internal-shares/101/revoke', { method: 'POST', user: 67 })).status, 403);
+    assert.equal((await call('/internal-shares/101/revoke', { method: 'POST' })).status, 200);
+    assert.ok(byId(await sent(), 101).revokedAt);
+    assert.equal((await call('/internal-shares/received', { user: 67 })).body.some(row => row.id === 101), false);
+    assert.deepEqual((await call('/share/mine?projectId=76')).body.map(row => row.code), ['independent-public']);
+    assert.deepEqual((await call('/share/mine?projectId=76', { user: 67 })).body, []);
+    assert.equal((await call('/share/independent-public', { user: null })).status, 200);
   });
 });
 
