@@ -29,7 +29,7 @@ import PreviewBody from './ui/PreviewBody';
 import { countVisibleChars, normalizeDraftMarkdown, renderNewsPreviewHtml, renderNewsPreviewBody } from './utils/newsArticlePreview';
 import { isSocialChannel } from './utils/mediaPlatforms';
 import { NOTE_MODES, assignmentFor, changeNoteMode, channelSettings, resolveAssignment } from './utils/newsAssignment';
-import { socialNote, editSocialNote, socialDeliveryText } from './utils/socialNote';
+import { socialNote, editSocialNote, socialDeliveryText, weiboTextWithTitle } from './utils/socialNote';
 import { newsPlainText } from './utils/newsPlainText';
 import { manuscriptTopics, normalizeManuscriptHandoff } from './utils/manuscriptHandoff';
 import { ImportManuscript, materialText } from './NewsIntake';
@@ -806,7 +806,7 @@ const NewsWriter = ({ activityIntent, incoming, onDismiss, onTransfer, initialCh
       let imported = initial;
       if (social) {
         const note = socialNote(initial, key, pictures);
-        if (draft.plain) note.text = key === 'weibo' ? [title, draft.markdown].filter(Boolean).join('\n\n') : draft.markdown;
+        if (draft.plain) note.text = key === 'weibo' ? weiboTextWithTitle(draft.markdown, title) : draft.markdown;
         // Keep the text actually brought into this editor. Future changes to the
         // source article must not silently change a selection in an existing note.
         if (note.text?.trim() && (replacing || draft.name)) {
@@ -987,6 +987,34 @@ const NewsWriter = ({ activityIntent, incoming, onDismiss, onTransfer, initialCh
                     <div className="news-material-subtitle">{preferredChannel?.name || '新闻稿'} · 建议 {formValues.targetWords} 字</div>
                   </div>
                   <ImportManuscript workspaceId={workspaceId} selectedPhotos={selectedPhotos} busy={isGenerating || !draftReady} hasDraft={hasManuscript} material={formValues.sourceMaterial || ''}
+                    localTarget={canUseActivities && onTransfer && activeChannelKey && !revalidating && {
+                      userId: currentUser.id, channel: activeChannelKey, limit: MATERIAL_LIMIT,
+                      body: note?.text ?? activeContent.markdownText ?? '',
+                      onApply: (text, destination) => {
+                        const snapshot = draftSnapshotRef.current || { selectedChannels, activeChannelKey, channelContent,
+                          selectedPhotos, pendingResults, formValues };
+                        const base = hasManuscript ? activeContent : { ...activeContent, manual: true };
+                        const needsPhotoOrder = note && (!base.extra?.plainBody || !Array.isArray(base.extra.deliveryPhotoIds));
+                        const edited = destination === 'body' && recordNewsEdit(base,
+                          needsPhotoOrder ? editSocialNote(base, note, { text })
+                            : { ...base, markdownText: text, generatedHtml: '', factCheck: null });
+                        const next = withoutActivityReviews({ ...snapshot, savedAt: Date.now(), ...(edited
+                          ? { channelContent: { ...channelContent, [activeChannelKey]: edited } }
+                          : { formValues: { ...snapshot.formValues, sourceMaterial: text } }) });
+                        try { if (storeDraft(next) === false) return false; } catch { return false; }
+                        draftSnapshotRef.current = next;
+                        skipNextAutoSaveRef.current = true;
+                        setInputError('');
+                        if (!edited) {
+                          setFormValues(previous => ({ ...previous, sourceMaterial: text }));
+                          requestAnimationFrame(() => document.getElementById('news-source-material')?.focus());
+                          return;
+                        }
+                        updateChannelContent(activeChannelKey, () => edited, { restore: true });
+                        setDocumentView('editor'); setEditHighlight(null); setEditSelection(null); setLocateRequest(null);
+                        setSourceOpen(false);
+                      },
+                    }}
                     saveError={saveError} onUse={acceptManuscript} onWrite={() => acceptManuscript({ markdown: formValues.sourceMaterial || '', plain: isSocial }, 'edit')}
                     incoming={incoming} onDismiss={onDismiss} />
                 </div>

@@ -1,4 +1,5 @@
 import { articleImages, changeArticleBlock } from '../utils/newsArticle';
+import { manuscriptTopics } from '../utils/manuscriptHandoff';
 import { indexArticlePhotoReferences } from '../utils/newsPhotoSelection';
 import { getMediaKind, getPhotoId, parsePhotoId } from '../utils/photoMedia';
 import { semanticLayoutExport, semanticUrl } from './layoutSemanticExport';
@@ -50,6 +51,7 @@ export function layoutManuscriptSource(layout) {
   const read = () => prepared ??= prepareLayout(layout);
   return {
     title: layout.title,
+    hashtags: manuscriptTopics(layout.sourceDocument || {}),
     get markdownText() { return read().markdownText; },
     get photos() { return read().photos; },
     read,

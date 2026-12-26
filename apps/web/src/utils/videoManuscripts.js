@@ -1,4 +1,5 @@
 import { CHANNELS, isSocialChannel } from './mediaPlatforms';
+import { parseRecordId } from './recordId';
 import { newsDraftKey } from './newsWriterState';
 import { articleKey, hasWechatDraft, readDraftSnapshot, wechatAiDraftKey, wechatDraftKey, workflowKey } from './wechatDraftState';
 import { layoutToMarkdown } from './wechatWorkflow';
@@ -21,6 +22,7 @@ function readLayoutSource(store, draft, edition) {
       id: JSON.stringify([store, 'layout']), title, body, edition,
       name: wechatChannel.name,
       editAt: draft.workspaceSavedRevision ?? draft.composerHistoryRevision ?? draft.savedAt,
+      revision: draft.localDraftRevision,
       savedAt: Number(draft.savedAt) || 0,
     };
   } catch { return null; }
@@ -39,16 +41,19 @@ function currentManualLayout(base) {
 }
 
 // Read current channel content from known editors. Never enumerate archived article keys.
-export function currentVideoSources(userId, workspaceId) {
-  if (!userId || workspaceId === undefined) return [];
+export function currentManuscriptSources(userId, workspaceId, excludeChannel) {
+  if (!parseRecordId(userId) || (workspaceId !== null && !parseRecordId(workspaceId))) return [];
   const { draft: articleId } = readDraftSnapshot(workflowKey(userId, workspaceId) + ':active-article');
   const activeArticleId = typeof articleId === 'string' && /^[a-z0-9-]+$/.test(articleId) ? articleId : '';
-  const guided = readDraftSnapshot(articleKey(wechatAiDraftKey(userId, workspaceId), activeArticleId));
-  const manual = currentManualLayout(wechatDraftKey(userId, workspaceId));
-  const layouts = [
-    readLayoutSource(guided.key, guided.draft, '排版稿'),
-    manual && readLayoutSource(manual.key, manual.draft, '手动排版稿'),
-  ].filter(Boolean);
+  const layouts = [];
+  if (excludeChannel !== wechatChannel.key) {
+    const guided = readDraftSnapshot(articleKey(wechatAiDraftKey(userId, workspaceId), activeArticleId));
+    const manual = currentManualLayout(wechatDraftKey(userId, workspaceId));
+    const layout = readLayoutSource(guided.key, guided.draft, '排版稿');
+    const handEdited = manual && readLayoutSource(manual.key, manual.draft, '手动排版稿');
+    if (layout) layouts.push(layout);
+    if (handEdited) layouts.push(handEdited);
+  }
   const sources = [];
   for (const origin of CHANNELS) {
     const isWechat = origin === wechatChannel;
@@ -58,6 +63,7 @@ export function currentVideoSources(userId, workspaceId) {
     const { draft } = readDraftSnapshot(store);
     if (!draft?.channelContent) continue;
     for (const { key, name } of CHANNELS) {
+      if (key === excludeChannel) continue;
       // The unqualified legacy record may hold drafts since cleared in standalone editors.
       if (isWechat && !activeArticleId && key !== origin.key) continue;
       const content = draft.channelContent[key];
@@ -68,7 +74,8 @@ export function currentVideoSources(userId, workspaceId) {
           ? socialNote(content, key, []).text
           : newsPlainText(articleBodyMarkdown(content.markdownText, title));
         if (body.trim()) sources.push({
-          id: JSON.stringify([store, key]), editAt: content.editAt, title, name, originName: origin.name,
+          id: JSON.stringify([store, key]), editAt: content.editAt, revision: draft.localDraftRevision,
+          title, name, originName: origin.name,
           ...(isWechat && key === origin.key ? { edition: '内容稿' } : {}),
           body, savedAt: Number(draft.savedAt) || 0,
         });
@@ -85,3 +92,5 @@ export function currentVideoSources(userId, workspaceId) {
     return true;
   });
 }
+
+export { currentManuscriptSources as currentVideoSources };

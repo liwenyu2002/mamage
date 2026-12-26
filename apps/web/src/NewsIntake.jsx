@@ -2,6 +2,7 @@ import React from 'react';
 import { FileInput, PenLine, ArrowRightLeft } from 'lucide-react';
 import { Button, Modal, Toast } from './ui';
 import PreviewBody from './ui/PreviewBody';
+import NewsLocalManuscript from './NewsLocalManuscript';
 import { CHANNELS, isSocialChannel, MEDIA_STUDIO_PLATFORMS } from './utils/mediaPlatforms';
 import { articleBodyMarkdown, renderDraftArticle } from './utils/newsArticle';
 import { sanitizeArticleBody } from './utils/newsMarkdown';
@@ -27,7 +28,7 @@ function wordTablePreview(markdown) {
   return { tables: fragments, text: newsPlainText(body.innerHTML) };
 }
 
-export function ImportManuscript({ selectedPhotos, workspaceId, busy, hasDraft, material, onUse, onWrite, incoming, onDismiss, saveError }) {
+export function ImportManuscript({ selectedPhotos, workspaceId, busy, hasDraft, material, onUse, onWrite, incoming, onDismiss, saveError, localTarget }) {
   const field = React.useRef(null);
   const read = React.useRef(0);
   const [file, setFile] = React.useState(null);
@@ -84,6 +85,9 @@ export function ImportManuscript({ selectedPhotos, workspaceId, busy, hasDraft, 
       <Button size="small" icon={<FileInput size={15} />} loading={loading} disabled={busy || !!draft}
         onClick={() => field.current?.click()} title="支持 Word 文档、Markdown 和纯文本">导入文稿</Button>
       <input ref={field} hidden type="file" accept=".docx,.md,.txt" aria-label="选择本地文稿" onChange={choose} />
+      {localTarget && !busy && !draft && !loading && <NewsLocalManuscript
+        key={JSON.stringify([localTarget.userId, workspaceId, localTarget.channel])}
+        target={localTarget} workspaceId={workspaceId} material={material} saveError={saveError} />}
     </div>
     {draft && <ManuscriptChoice key={incoming ? 'incoming' : 'file'} draft={draft} incoming={incoming} busy={busy} hasDraft={hasDraft}
       workspaceId={workspaceId} selectedPhotos={selectedPhotos}

@@ -1,12 +1,12 @@
 import React from 'react';
 import NewsExcerpt from './NewsExcerpt';
 import { ArrowLeft, ArrowRight, Check, Download, ImagePlus, X } from 'lucide-react';
-import { Button, Toast } from './ui';
+import { Button, Modal, Toast } from './ui';
 import PhotoImage from './PhotoImage';
 import NewsPhotoPicker from './NewsPhotoPicker';
 import { isComposingKey } from './utils/keyboard';
 import { findSocialFactLocation } from './utils/newsFactLocation';
-import { displayTopic, parseTopics, socialDeliveryText, topicNames } from './utils/socialNote';
+import { displayTopic, inlineTopicMatches, parseTopics, socialDeliveryText, topicNames } from './utils/socialNote';
 import { assignmentFor, NOTE_MODES } from './utils/newsAssignment';
 import { getMediaThumbnail } from './utils/photoMedia';
 import './NewsSocialEditor.css';
@@ -154,6 +154,7 @@ function PublishedNote({ note, platform, bodyLength }) {
 
 export default function NewsSocialEditor({ workspaceId, platform, note, original, material, materialPhotos, onChange, view, locateRequest }) {
   const [topic, setTopic] = React.useState('');
+  const [removingTopic, setRemovingTopic] = React.useState(null);
   const microblog = platform === 'weibo';
   const body = React.useRef(null);
   const title = React.useRef(null);
@@ -165,6 +166,26 @@ export default function NewsSocialEditor({ workspaceId, platform, note, original
     const hashtags = topicNames([...note.hashtags, ...incoming]);
     if (hashtags.length !== note.hashtags.length) onChange({ hashtags });
     setTopic('');
+  };
+  const matchesFor = tag => inlineTopicMatches(note.text, note.hashtags).filter(match => match.topic === tag);
+  const removeTopic = tag => {
+    if (matchesFor(tag).length) setRemovingTopic(tag);
+    else onChange({ hashtags: note.hashtags.filter(topic => topic !== tag) });
+  };
+  const locateInlineTopic = () => {
+    const [first] = matchesFor(removingTopic);
+    setRemovingTopic(null);
+    if (!first) return;
+    requestAnimationFrame(() => {
+      body.current?.focus();
+      body.current?.setSelectionRange(first.start, first.end);
+    });
+  };
+  const removeInlineTopic = () => {
+    const text = matchesFor(removingTopic).reverse().reduce((value, { start, end }) =>
+      value.slice(0, start) + value.slice(end), note.text);
+    onChange({ text, hashtags: note.hashtags.filter(topic => topic !== removingTopic) });
+    setRemovingTopic(null);
   };
   React.useLayoutEffect(() => {
     if (!locateRequest || view !== 'editor' || located.current === locateRequest) return;
@@ -211,8 +232,8 @@ export default function NewsSocialEditor({ workspaceId, platform, note, original
       </label>
       <div className="news-note-label"><strong>话题</strong></div>
       <div className="news-note-topics" ref={topics}>
-        {note.hashtags.map((tag, i) => <button type="button" key={tag} aria-label={`移除话题 ${tag}`}
-          onClick={() => onChange({ hashtags: note.hashtags.filter((_, n) => n !== i) })}>{displayTopic(platform, tag)} <X size={13} /></button>)}
+        {note.hashtags.map(tag => <button type="button" key={tag} aria-label={`移除话题 ${tag}`}
+          onClick={() => removeTopic(tag)}>{displayTopic(platform, tag)} <X size={13} /></button>)}
         <div>
           <input value={topic} aria-label="添加话题" placeholder="输入话题，回车添加" onChange={e => setTopic(e.target.value)}
             onBlur={add} onKeyDown={e => {
@@ -222,6 +243,11 @@ export default function NewsSocialEditor({ workspaceId, platform, note, original
             onMouseDown={event => event.preventDefault()} onClick={add}><Check size={16} /></button>
         </div>
       </div>
+      {removingTopic && <Modal visible title="移除正文话题？" width={400} lockBackground
+        onCancel={() => setRemovingTopic(null)} cancelText="取消" okText="同时移除" onOk={removeInlineTopic}>
+        <p>正文也含有 {displayTopic(platform, removingTopic)}。可同时移除，或先定位到正文核对。</p>
+        <Button size="small" onClick={locateInlineTopic}>定位到正文</Button>
+      </Modal>}
       <DeliveryNotes note={note} platform={platform} bodyLength={bodyLength} />
     </section>
   </div>;

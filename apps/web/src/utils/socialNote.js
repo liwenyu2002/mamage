@@ -44,27 +44,39 @@ function topicPattern(topic) {
   }).join('');
 }
 
-// Repair only explicitly selected topics. Preserve the editor text, links and literal hashes.
-function formatWeiboTopics(text, topics) {
+export function inlineTopicMatches(text, topics) {
+  if (!topics.length || !/[#＃]/.test(text)) return [];
   const names = new Map(topics.map(topic => [topicKey(topic), topic]));
-  const inline = new Set();
-  const insertedClosers = [];
   const alternatives = [...topics].sort((a, b) => b.length - a.length).map(topicPattern).join('|');
   const token = new RegExp(`${WEB_LINK}|[#＃](${alternatives})([#＃]|(?=$|${TOPIC_BOUNDARY}))`, 'giu');
+  const matches = [];
   let previousEnd = -1;
-  const formatted = text.replace(token, (match, name, closing, offset) => {
-    if (!name) return match;
-    const previous = text[offset - 1];
-    if (previous === '\\' || (previousEnd !== offset && (previous === '#' || previous === '＃'))) return match;
+  for (const { 0: match, 1: name, 2: closing, index: start } of text.matchAll(token)) {
+    if (!name) continue;
+    const previous = text[start - 1];
+    if (previous === '\\' || (previousEnd !== start && (previous === '#' || previous === '＃'))) continue;
     const topic = names.get(topicKey(name));
-    if (!topic) return match;
+    if (!topic) continue;
+    const end = start + match.length;
+    matches.push({ topic, name, start, end, closed: Boolean(closing) });
+    previousEnd = closing ? end : -1;
+  }
+  return matches;
+}
+
+// Repair only explicitly selected topics. Preserve the editor text, links and literal hashes.
+function formatWeiboTopics(text, topics) {
+  const inline = new Set();
+  const insertedClosers = [];
+  let formatted = '', cursor = 0;
+  for (const { topic, name, start, end, closed } of inlineTopicMatches(text, topics)) {
     inline.add(topic);
-    previousEnd = closing ? offset + match.length : -1;
     // Keep offsets in the delivered body. The editor still has the author's original text.
-    if (!closing) insertedClosers.push(offset + match.length + insertedClosers.length);
-    return displayTopic('weibo', name);
-  });
-  return { text: formatted, inline: topics.filter(topic => inline.has(topic)), insertedClosers };
+    if (!closed) insertedClosers.push(end + insertedClosers.length);
+    formatted += text.slice(cursor, start) + displayTopic('weibo', name);
+    cursor = end;
+  }
+  return { text: formatted + text.slice(cursor), inline: topics.filter(topic => inline.has(topic)), insertedClosers };
 }
 
 function appendTopics(text, topics, inline, platform) {
@@ -123,6 +135,11 @@ function withoutRepeatedHeadline(markdown, title) {
   return end < 0 ? '' : first.slice(end).replace(blankLines, '');
 }
 
+export function weiboTextWithTitle(text, title) {
+  if (!title.trim() || withoutRepeatedHeadline(text, title) !== text) return text;
+  return [title, text].filter(Boolean).join('\n\n');
+}
+
 export function socialNote(content, platform, selection) {
   const title = String(content.title || '');
   const literal = content.extra?.plainBody === true;
@@ -135,9 +152,7 @@ export function socialNote(content, platform, selection) {
   let text = literal ? raw : newsPlainText(markdown);
   const hashtags = topicNames(content.extra?.hashtags);
   // A microblog has a single text box. Keep an existing headline when converting old rich drafts.
-  if (!literal && platform === 'weibo' && title && !text.startsWith(title)) {
-    text = [title, text].filter(Boolean).join('\n\n');
-  }
+  if (!literal && platform === 'weibo') text = weiboTextWithTitle(text, title);
   return { title: platform === 'weibo' ? '' : title, text, hashtags,
     ...formatSocialBody(text, hashtags, platform), photos: notePhotos(content, selection) };
 }
