@@ -236,3 +236,12 @@ export function changeArticleBlock(block, text) {
       : `${text}${tail}`;
   return { ...block, text, raw };
 }
+
+export function contentSignature(article) {
+  // 归一化换行/尾随空白，避免编辑器 blur 或草稿回写产生的等义差异把内容稿判成“已修改”。
+  const title = String(article?.title || '').trim();
+  const markdown = String(article?.markdown || '').replace(/\r\n/g, '\n').replace(/\u00a0/g, ' ').replace(/[ \t]+$/gm, '').replace(/\s+$/, '');
+  const descriptions = (article?.photos || []).filter(photo => typeof photo.altText === 'string').map(photo => [String(photo.id), photo.altText])
+    .sort(([a], [b]) => a.localeCompare(b));
+  return JSON.stringify(descriptions.length ? [title, markdown, descriptions] : [title, markdown]);
+}

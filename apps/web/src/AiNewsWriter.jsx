@@ -43,15 +43,25 @@ import { ActivityLookup } from './activityDialogs';
 import NewsFactReview from './NewsFactReview';
 import NewsPreviewDownload from './NewsPreviewDownload';
 import NewsMaterialReview from './NewsMaterialReview';
-import NewsArticleEditor from './NewsArticleEditor';
+import useDeferredComponent from './ui/useDeferredComponent';
 import NewsDraftChat from './NewsDraftChat';
 import WechatContentTemplatePicker from './WechatContentTemplatePicker';
 import WechatReferencePicker from './WechatReferencePicker';
 import { referenceFindings } from './utils/wechatReferences';
 import { NewsInsights, NewsReferencePanel } from './NewsInsights';
-import { listRawPhotos } from './wechat/docModel';
 import { useNewsImageDownload } from './wechat/useNewsImageDownload';
 
+
+const loadArticleEditor = () => import(/* webpackChunkName: "news-article-editor" */ './NewsArticleEditor');
+
+function NewsArticleEditor(props) {
+  const { Component, loading, failed, retry } = useDeferredComponent(loadArticleEditor);
+  if (Component) return <Component {...props} />;
+  if (failed) return <div role="alert">编辑器加载失败，可先在下方编辑源码。
+    <Button size="small" onClick={retry}>重试加载编辑器</Button>
+  </div>;
+  return loading ? <p role="status">正在打开编辑器…</p> : null;
+}
 
 // 渠道状态中文标签（ai_jobs.status 取值集：pending/running/succeeded/failed/cancelled）
 const CHANNEL_STATUS_LABEL = {
@@ -688,7 +698,7 @@ const NewsWriter = ({ activityIntent, incoming, onDismiss, onTransfer, initialCh
 
   const [downloadingImages, downloadImages] = useNewsImageDownload();
   const handleSaveActiveImages = () =>
-    downloadImages(listRawPhotos(currentArticleHtml()), activeContent.title || '图片');
+    downloadImages(currentArticleHtml(), activeContent.title || '图片');
 
   const handleExportWord = async () => {
     try {

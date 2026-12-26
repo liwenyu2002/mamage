@@ -616,3 +616,27 @@ test('手机 eventSpec Word 导入确认保留行列、合并表头和降级提�
     }
   }
 }));
+
+test('长文编辑器只在编辑时加载，失败后仍能改源码并恢复到最新正文', async () => offlineWriter(async page => {
+  const script = 'news-article-editor';
+  const preload = await page.evaluate(name => performance.getEntriesByType('resource')
+    .some(item => new URL(item.name).pathname.includes(name)), script);
+  assert.equal(preload, false, 'collecting material should not load the article editor');
+  let attempts = 0;
+  await page.route('**/' + script + '*.js', route => ++attempts === 1 ? route.abort() : route.continue());
+  await material(page).fill(body);
+  await button(page, '直接编辑原文').click();
+  const retry = button(page, '重试加载编辑器');
+  await retry.waitFor();
+  assert.equal(attempts, 1);
+  await result(page).getByText('源码与导出', { exact: true }).click();
+  const source = result(page).getByRole('textbox', { name: '稿件正文', exact: true });
+  assert.ok((await source.inputValue()).includes(body));
+  await source.fill(revised);
+  await savedDraft(page, revised);
+  await retry.click();
+  await paragraph(page).waitFor();
+  assert.equal(attempts, 2);
+  assert.equal(await paragraph(page).innerText(), revised);
+  assert.equal(await retry.count(), 0);
+}));

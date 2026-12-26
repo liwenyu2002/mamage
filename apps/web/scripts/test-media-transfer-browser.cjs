@@ -980,10 +980,10 @@ test('微博转工作简报保留正文标记的字面文字和图库配图顺�
   await button(incoming, '直接编辑').click();
   await page.reload();
   const editor = page.locator('.news-markdown-editor');
-  await editor.waitFor();
+  // The source panel is usable before the interactive editor finishes loading.
+  await editor.getByText('封面图题', { exact: true }).waitFor();
   const images = await editor.locator('img').evaluateAll(nodes => nodes.map(node => node.getAttribute('src').split('#')[0]));
   assert.deepEqual(images, ['/test-image/8', '/test-image/7']);
-  await editor.getByText('封面图题', { exact: true }).waitFor();
   await page.getByText('预览', { exact: true }).click();
   const preview = page.getByRole('tabpanel', { name: '稿件预览' });
   for (const line of [heading, literal, prose]) await preview.getByText(line, { exact: true }).waitFor();

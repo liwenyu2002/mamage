@@ -8,8 +8,10 @@ const budgets = new Map([
   ['college-feed-page', 180000],
   ['album-desktop', 110000],
   ['project-detail', 250000],
-  ['ai-news-writer', 265000],
-  ['wechat-workspace', 110000],
+  ['ai-news-writer', 170000],
+  ['news-article-editor', 85000],
+  ['wechat-workspace', 12000],
+  ['wechat-writing', 120000],
 ]);
 
 module.exports = function checkDelivery(compiler) {

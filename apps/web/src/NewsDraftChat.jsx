@@ -6,10 +6,10 @@ import { IconSparkleAI, IconClose } from './ui/icons';
 import { request } from './services/request';
 import { pollEditorJob } from './services/editorJobPolling';
 import { revisionSource, revisionPhotoReferences, applyRevision, revisionTarget, contextualRevisionTarget, requiresExactSelection, revisionContinuation, REVISION_ACTIONS } from './utils/newsRevision';
-import { contentSignature } from './utils/wechatWorkflow';
+import { contentSignature } from './utils/newsArticle';
 import { floatingPosition } from './utils/newsEditorSelection';
 import { parseNewsMarkdown } from './utils/newsMarkdown';
-import DOMPurify from 'dompurify';
+import DOMPurify from './utils/articlePurifier';
 import PreviewBody from './ui/PreviewBody';
 
 export const NewsRevisionEnvironment = React.createContext('api');

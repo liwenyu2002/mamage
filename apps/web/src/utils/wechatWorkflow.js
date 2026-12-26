@@ -1,6 +1,6 @@
 import { indexArticleDescriptions, indexArticlePhotoReferences, newsPhotoUrls } from './newsPhotoSelection';
 import { markdownToDoc, sanitizeParaHtml } from '../wechat/docModel';
-import { articleBodyMarkdown, changeArticleBlock, hasReviewCredits, normalizeReviewCredits } from './newsArticle';
+import { articleBodyMarkdown, contentSignature, changeArticleBlock, hasReviewCredits, normalizeReviewCredits } from './newsArticle';
 import { BUILTIN_BLOCKS_BY_ID, THEME_PRESETS } from '../wechat/themes';
 import { arrangeImageGroups, imageRuns, normalizeImageGroup } from '../wechat/imageGroups';
 import { withDraftImageGroups, imageGroupMetadata } from './newsImageGroups';
@@ -16,14 +16,7 @@ export function workflowDraftForStorage({ mode, stage, confirmed, styled }) {
   return { mode, stage, confirmed: hasLargeInlineImage(confirmed) ? null : confirmed,
     styled: hasLargeInlineImage(styled) ? null : styled };
 }
-export function contentSignature(article) {
-  // 归一化换行/尾随空白，避免编辑器 blur 或草稿回写产生的等义差异把内容稿判成“已修改”。
-  const title = String(article?.title || '').trim();
-  const markdown = String(article?.markdown || '').replace(/\r\n/g, '\n').replace(/\u00a0/g, ' ').replace(/[ \t]+$/gm, '').replace(/\s+$/, '');
-  const descriptions = (article?.photos || []).filter(photo => typeof photo.altText === 'string').map(photo => [String(photo.id), photo.altText])
-    .sort(([a], [b]) => a.localeCompare(b));
-  return JSON.stringify(descriptions.length ? [title, markdown, descriptions] : [title, markdown]);
-}
+export { contentSignature };
 export function freezeContent(article) {
   if (!article?.markdown?.trim()) throw Error('请先完成内容稿');
   const photos = article.photos || [];
