@@ -75,6 +75,10 @@
 .viewer-overlay--workspace .has-tone-side-compare .viewer-face-image-surface { width: 100%; }
 @media (pointer: coarse) {
   .tone-editor .tone-icon { width: 36px; height: 36px; flex-basis: 36px; }
+  .viewer-overlay--workspace .tone-editor-head .tone-icon { width: 44px; height: 44px; flex-basis: 44px; }
+  .viewer-overlay--workspace .tone-editor-footer button { min-height: 44px; }
+  .viewer-overlay--workspace .tone-control .tone-number { min-height: 34px; font-size: 16px; }
+  .viewer-overlay--workspace .tone-control { grid-template-rows: 34px auto; }
 }
 @media (max-width: 900px) {
   .tone-editor-head { gap: 12px; padding: 6px 12px; }
@@ -91,9 +95,4 @@
   .tone-editor .tone-hold-original { min-height: 28px; }
   .tone-group { padding: 4px 0 10px; }
   .tone-editor-footer { padding: 6px 12px; }
-}
-@media (max-width: 900px) and (min-height: 501px) {
-  .viewer-overlay--workspace .viewer-wrap.has-details.has-tone-editor {
-    grid-template-rows: auto minmax(0, 1fr) minmax(0, max(344px, 40%)) auto auto;
-  }
 }

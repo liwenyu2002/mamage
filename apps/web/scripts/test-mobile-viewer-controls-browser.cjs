@@ -4,7 +4,8 @@ const { createRequire } = require('node:module');
 const { test } = require('node:test');
 
 const root = path.resolve(__dirname, '..');
-const { chromium } = createRequire(path.join(root, '../server/package.json'))('playwright');
+const runtime = createRequire(path.join(root, '../server/package.json'));
+const { chromium } = runtime('playwright');
 const origin = 'http://mobile-viewer.fixture';
 const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jP5sAAAAASUVORK5CYII=', 'base64');
 const filename = '现场原始相机文件_摄影报道与环节照片_'.repeat(8) + '.png';
@@ -56,32 +57,118 @@ function visibleHit(node) {
   return rect.top >= offsetTop && rect.bottom <= offsetTop + height && node.contains(hit);
 }
 
+function setKeyboardHeight(page, height) {
+  return page.evaluate(height => {
+    const viewport = window.visualViewport;
+    if (height === null) delete viewport.height;
+    else Object.defineProperty(viewport, 'height', { configurable: true, value: height });
+    viewport.dispatchEvent(new Event('resize'));
+  }, height);
+}
+
+async function verifyTone(page, viewer, keyboardHeight, renders, saves) {
+  const toolbar = viewer.getByRole('toolbar', { name: '媒体操作' });
+  const button = toolbar.getByRole('button', { name: '调色', exact: true });
+  await button.tap();
+  const tone = viewer.getByRole('region', { name: '照片调色' });
+  const canvas = viewer.locator('canvas[data-tone-duration]');
+  await canvas.waitFor({ state: 'attached' });
+  const image = await canvas.boundingBox();
+  assert.ok(image.height >= 136 && image.width >= 208, `调色预览尺寸 ${JSON.stringify(image)}`);
+  assert.ok(await canvas.evaluate(visibleHit));
+
+  await tone.getByRole('tab', { name: '裁切与旋转' }).tap();
+  await tone.getByRole('button', { name: '1:1', exact: true }).tap();
+  const grip = viewer.locator('.ReactCrop__drag-handle.ord-nw');
+  await grip.waitFor();
+  const before = await viewer.locator('.ReactCrop__crop-selection').boundingBox();
+  const handle = await grip.boundingBox();
+  assert.ok(await grip.evaluate(visibleHit));
+  const session = await page.context().newCDPSession(page);
+  try {
+    const point = { x: handle.x + handle.width / 2, y: handle.y + handle.height / 2 };
+    await session.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [point] });
+    await session.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [{ x: point.x + 16, y: point.y + 16 }] });
+    await session.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+  } finally { await session.detach(); }
+  const after = await viewer.locator('.ReactCrop__crop-selection').boundingBox();
+  assert.ok(after.width < before.width - 4, '拖动裁剪手柄会缩小选区');
+  assert.ok(Math.abs(after.width - after.height) <= 2, '拖动后仍保留 1:1 比例');
+
+  const [download] = await Promise.all([
+    page.waitForEvent('download'),
+    toolbar.getByRole('button', { name: '下载当前调色', exact: true }).tap(),
+  ]);
+  assert.match(download.suggestedFilename(), /\.jpg$/);
+  assert.equal(await download.failure(), null);
+  assert.ok(renders.some(request => request.variant === 'original' && request.adjustments.crop?.width > 0));
+
+  await tone.getByRole('tab', { name: '调色', exact: true }).tap();
+  const exposure = tone.getByRole('spinbutton', { name: '曝光数值' });
+  await exposure.tap();
+  await exposure.fill('0.5');
+  await setKeyboardHeight(page, keyboardHeight);
+  await page.waitForFunction(height =>
+    document.querySelector('.viewer-overlay--workspace').getBoundingClientRect().bottom <= height + 1, keyboardHeight);
+  const save = tone.getByRole('button', { name: '保存', exact: true });
+  await page.waitForFunction(() => !document.querySelector('.tone-save').disabled);
+  assert.ok(await exposure.evaluate(visibleHit));
+  assert.ok(await save.evaluate(visibleHit));
+  assert.ok((await canvas.boundingBox()).height >= 72, '键盘打开时仍能看到调色照片');
+  await Promise.all([
+    page.waitForResponse(response => new URL(response.url()).pathname === '/api/photos/101' &&
+      response.request().method() === 'PATCH' && response.ok()),
+    save.tap(),
+  ]);
+  await tone.getByText('已保存', { exact: true }).waitFor();
+  assert.equal(saves[0].adjustments.exposure, 0.5);
+  assert.deepEqual(saves[0].adjustments.crop, renders.find(request => request.variant === 'original').adjustments.crop);
+  await tone.getByRole('button', { name: '关闭调色', exact: true }).tap();
+  await tone.waitFor({ state: 'hidden' });
+  await setKeyboardHeight(page, null);
+  assert.ok(await button.evaluate(el => document.activeElement === el));
+}
+
 test('mobile photo viewer and upload leave touch controls and full names reachable', { timeout: 45000 }, async t => {
   const app = await bundle();
+  const pixels = await runtime('sharp')({ create: { width: 640, height: 360, channels: 3, background: '#556677' } }).jpeg().toBuffer();
   const browser = await chromium.launch();
   t.after(() => browser.close());
-  for (const [width, height, keyboardHeight] of [[320, 568, 352], [390, 844, 523], [568, 320, 180]]) {
+  for (const [width, height, keyboardHeight] of [[320, 568, 352], [360, 640, 385], [390, 844, 523], [568, 320, 180], [844, 390, 220]]) {
     await t.test(`${width}×${height}`, async t => {
       const page = await browser.newPage({ viewport: { width, height }, isMobile: true, hasTouch: true, reducedMotion: 'reduce' });
       t.after(() => page.close());
       page.setDefaultTimeout(5000);
-      const uploaded = [], edits = [];
+      const uploaded = [], edits = [], renders = [], saves = [];
+      let photo = { ...photos[0], editRevision: 'fixture-v1' };
       await page.route('**/*', async route => {
         const req = route.request(), url = new URL(req.url());
         if (url.origin !== origin) return route.abort();
         if (req.isNavigationRequest()) return route.fulfill({ contentType: 'text/html', body: app.html });
         const asset = app.assets.get(url.pathname);
-        if (asset) return route.fulfill({ contentType: asset.type === 'chunk' ? 'text/javascript' : 'text/css', body: asset.code || asset.source });
-        if (url.pathname.startsWith('/api/image/')) return route.fulfill({ contentType: 'image/png', body: png });
+        if (asset) return route.fulfill({ contentType: asset.fileName.endsWith('.css') ? 'text/css' : 'text/javascript', body: asset.code || asset.source });
+        if (url.pathname.startsWith('/api/image/')) return route.fulfill({ contentType: 'image/jpeg', body: pixels });
+        if (url.pathname === '/api/photos/101/pixel-source' || url.pathname === '/api/photos/101/rendered') {
+          if (req.method() === 'POST') renders.push(req.postDataJSON());
+          return route.fulfill({ contentType: 'image/jpeg', body: pixels, headers: {
+            'X-MaMage-Tone-Engine': 'mamage-tone-v3-srgb', 'X-MaMage-Source-Width': '640', 'X-MaMage-Source-Height': '360',
+          } });
+        }
         if (url.pathname === '/api/projects/8') return route.fulfill({
           json: { id: 8, name: '离线校园相册', unitId: 11, photos, count: photos.length, timelineEnabled: true, timelineSections: sections },
         });
         if (url.pathname === '/api/photos/101' && req.method() === 'PATCH') {
           const { expectedMetadata, ...change } = req.postDataJSON();
-          edits.push(change);
-          return route.fulfill({ json: { ...photos[0], ...change, descriptionSource: 'editor' } });
+          if (change.adjustments) {
+            saves.push(change);
+            photo = { ...photo, adjustments: { ...change.adjustments, baked: true }, editRevision: 'fixture-v2' };
+          } else {
+            edits.push(change);
+            photo = { ...photo, ...change, descriptionSource: 'editor' };
+          }
+          return route.fulfill({ json: photo });
         }
-        if (url.pathname === '/api/photos/101') return route.fulfill({ json: photos[0] });
+        if (url.pathname === '/api/photos/101') return route.fulfill({ json: photo });
         if (url.pathname === '/api/upload/photo' && req.method() === 'POST') {
           const form = await new Response(req.postDataBuffer(), { headers: { 'content-type': req.headers()['content-type'] } }).formData();
           uploaded.push([form.get('file').name, form.get('timelineSectionId')]);
@@ -95,11 +182,15 @@ test('mobile photo viewer and upload leave touch controls and full names reachab
       const controls = viewer.getByRole('toolbar', { name: '媒体操作' }).getByRole('button');
       await controls.last().waitFor();
       assert.equal(await controls.count(), 7);
+      const rows = await controls.evaluateAll(buttons => [...new Set(buttons.map(button => Math.round(button.getBoundingClientRect().y)))]);
+      assert.equal(rows.length, 1, '常用按钮在一行内可达');
       for (const button of await controls.all()) {
         const box = await button.boundingBox();
         assert.ok(box.width >= 44 && box.height >= 44, JSON.stringify(box));
         assert.ok(await button.evaluate(visibleHit));
       }
+
+      await verifyTone(page, viewer, keyboardHeight, renders, saves);
 
       await viewer.getByRole('button', { name: '显示信息', exact: true }).tap();
       const info = viewer.getByRole('complementary', { name: '媒体信息' });
@@ -115,11 +206,7 @@ test('mobile photo viewer and upload leave touch controls and full names reachab
 
       await info.locator('#viewer-description').fill('现场补记已核对');
       await tag.tap();
-      await page.evaluate(height => {
-        const viewport = window.visualViewport;
-        Object.defineProperty(viewport, 'height', { configurable: true, value: height });
-        viewport.dispatchEvent(new Event('resize'));
-      }, keyboardHeight);
+      await setKeyboardHeight(page, keyboardHeight);
       const save = info.getByRole('button', { name: '保存', exact: true });
       await page.waitForFunction(h => document.querySelector('.viewer-overlay--workspace').getBoundingClientRect().bottom <= h + 1, keyboardHeight);
       assert.ok(await tag.evaluate(visibleHit), 'the focused editor is visible above the keyboard');
@@ -130,12 +217,11 @@ test('mobile photo viewer and upload leave touch controls and full names reachab
         save.tap(),
       ]);
       assert.deepEqual(edits, [{ description: '现场补记已核对' }]);
-      await page.evaluate(() => {
-        const viewport = window.visualViewport;
-        delete viewport.height;
-        viewport.dispatchEvent(new Event('resize'));
-      });
+      await setKeyboardHeight(page, null);
       await viewer.getByRole('button', { name: '关闭', exact: true }).tap();
+      await viewer.waitFor({ state: 'hidden' });
+      // This width uses the desktop upload form even in landscape touch mode.
+      if (width > 768) return;
       await page.getByRole('button', { name: '上传照片或视频', exact: true }).tap();
       const upload = page.getByRole('dialog', { name: '上传照片与视频' });
       await upload.getByText(sectionName, { exact: true }).tap();

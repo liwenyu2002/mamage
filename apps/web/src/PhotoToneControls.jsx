@@ -1,5 +1,6 @@
 import React from 'react';
 import { EditorRange } from './ui/EditorControls';
+import { useViewerPanelKeyboard } from './ui/ViewerControls';
 import { IconClose, IconChevronLeft, IconChevronRight } from './ui/icons';
 import { Crop, SlidersHorizontal, RotateCcw, RotateCw, Columns2 } from 'lucide-react';
 import './PhotoToneControls.css';
@@ -9,6 +10,8 @@ export default function PhotoToneControls({ draft, analysis, busy, facesLoading,
   onSave, onClose, onUndo, onRedo, canUndo, canRedo, histogram,
   mode = 'tone', onMode, aspect, onAspect, onRotate, onResetCrop, sourceSize, outputSize,
   saveLabel = '保存', savedLabel = '已保存', dirtyLabel = '未保存' }) {
+  const panel = React.useRef(null);
+  useViewerPanelKeyboard(panel, true, 'tone', 'input.tone-number');
   React.useEffect(() => {
     const release = () => onHoldOriginal(false);
     const onVisibility = () => { if (document.hidden) release(); };
@@ -32,7 +35,7 @@ export default function PhotoToneControls({ draft, analysis, busy, facesLoading,
     ['肤色', [['skinSaturation', '肤色饱和度'], ['skinBrightness', '肤色亮度']]],
   ];
   return (
-    <section className="viewer-tone-panel glass-reveal-surface tone-editor" aria-label="照片调色" onClick={e => e.stopPropagation()}>
+    <section ref={panel} className="viewer-tone-panel glass-reveal-surface tone-editor" aria-label="照片调色" onClick={e => e.stopPropagation()}>
       <header className="tone-editor-head">
         <div className="tone-editor-title"><h2>编辑照片</h2><span>{dirty ? dirtyLabel : savedLabel}</span></div>
         <div className="tone-head-chart" aria-label="亮度直方图">{histogram}</div>

@@ -41,28 +41,29 @@ function ViewerInfoHeading({ mediaLabel, filename, open, onClose }) {
 
 // As in the album upload dialog, use the visual viewport when the browser leaves
 // the layout viewport at full height while a keyboard is visible.
-function useViewerInfoKeyboard(panel, open) {
+export function useViewerPanelKeyboard(panel, open, kind, inputSelector) {
   React.useLayoutEffect(() => {
-    const info = panel.current;
-    const overlay = info?.closest('.viewer-overlay--workspace');
+    const surface = panel.current;
+    const overlay = surface?.closest('.viewer-overlay--workspace');
     const viewport = window.visualViewport;
     if (!open || !overlay || !viewport) return undefined;
 
     let frame;
     const reset = () => {
-      overlay.removeAttribute('data-info-keyboard');
+      if (overlay.dataset.viewerKeyboard !== kind) return;
+      delete overlay.dataset.viewerKeyboard;
       overlay.style.removeProperty('--viewer-visible-height');
       overlay.style.removeProperty('--viewer-visible-top');
     };
     const update = () => {
       const focused = document.activeElement;
-      const input = info.contains(focused) && focused.matches('.viewer-edit-panel :is(input:not([type="checkbox"]), textarea)');
+      const input = surface.contains(focused) && focused.matches(inputSelector);
       const occluded = viewport.scale <= 1.05 && window.innerHeight - viewport.height >= 80;
-      if (!occluded || (!input && !overlay.hasAttribute('data-info-keyboard'))) {
+      if (!occluded || (!input && overlay.dataset.viewerKeyboard !== kind)) {
         reset();
         return;
       }
-      overlay.setAttribute('data-info-keyboard', '');
+      overlay.dataset.viewerKeyboard = kind;
       overlay.style.setProperty('--viewer-visible-height', `calc(${viewport.height}px / var(--mamage-ui-zoom, 1))`);
       overlay.style.setProperty('--viewer-visible-top', `calc(${viewport.offsetTop}px / var(--mamage-ui-zoom, 1))`);
       if (input) focused.scrollIntoView({ block: 'nearest', inline: 'nearest' });
@@ -71,25 +72,25 @@ function useViewerInfoKeyboard(panel, open) {
       cancelAnimationFrame(frame);
       frame = requestAnimationFrame(update);
     };
-    info.addEventListener('focusin', schedule);
+    surface.addEventListener('focusin', schedule);
     viewport.addEventListener('resize', schedule);
     viewport.addEventListener('scroll', schedule);
     window.addEventListener('resize', schedule);
     schedule();
     return () => {
       cancelAnimationFrame(frame);
-      info.removeEventListener('focusin', schedule);
+      surface.removeEventListener('focusin', schedule);
       viewport.removeEventListener('resize', schedule);
       viewport.removeEventListener('scroll', schedule);
       window.removeEventListener('resize', schedule);
       reset();
     };
-  }, [panel, open]);
+  }, [panel, open, kind, inputSelector]);
 }
 
 export function ViewerInfoPanel({ id, photoKey, mediaLabel, filename, open, onClose, children }) {
   const panel = React.useRef(null);
-  useViewerInfoKeyboard(panel, open);
+  useViewerPanelKeyboard(panel, open, 'info', '.viewer-edit-panel :is(input:not([type="checkbox"]), textarea)');
   return <GlassReveal open={open} className="viewer-panel-slot">
     <GlassPopoverPanel ref={panel} className="viewer-details-panel glass-reveal-surface" id={id} aria-label="媒体信息">
       <ViewerInfoHeading key={photoKey} mediaLabel={mediaLabel} filename={filename} open={open} onClose={onClose} />

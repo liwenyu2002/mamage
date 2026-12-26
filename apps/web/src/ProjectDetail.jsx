@@ -2499,6 +2499,8 @@ function ProjectDetailInner({
     });
   }, []);
 
+  const viewerToneButtonRef = React.useRef(null);
+  const restoreToneButtonFocus = React.useRef(false);
   const closeToneEditor = React.useCallback(() => {
     toneMetadataRequest.current?.abort();
     toneMetadataRequest.current = null;
@@ -2506,6 +2508,15 @@ function ProjectDetailInner({
     setViewerToneVisible(false);
     setToneSource(null);
   }, []);
+  const dismissToneEditor = () => {
+    restoreToneButtonFocus.current = true;
+    closeToneEditor();
+  };
+  React.useLayoutEffect(() => {
+    if (viewerToneVisible || viewerToneLoading || !restoreToneButtonFocus.current) return;
+    restoreToneButtonFocus.current = false;
+    if (viewerVisible) viewerToneButtonRef.current?.focus({ preventScroll: true });
+  }, [viewerToneVisible, viewerToneLoading, viewerVisible]);
 
   React.useEffect(() => {
     closeToneEditor();
@@ -4877,7 +4888,7 @@ function ProjectDetailInner({
                   onCompare={setViewerToneComparison} onHoldOriginal={setViewerToneHoldingOriginal} onChange={updateToneDraft}
                   onGestureStart={beginToneGesture} onGestureEnd={() => {toneGestureRef.current = false;}}
                   onAuto={autoTuneCurrentPhoto} onReset={resetViewerTone} onSave={saveViewerTone}
-                  onClose={closeToneEditor}
+                  onClose={dismissToneEditor}
                   onUndo={undoViewerTone} onRedo={redoViewerTone}
                   canUndo={viewerToneHistory.past.length > 0} canRedo={viewerToneHistory.future.length > 0}
                   histogram={<HistogramView histogram={viewerToneAnalysis?.adjustedHistogram} />} /> :
@@ -4885,7 +4896,7 @@ function ProjectDetailInner({
                     <div className="viewer-sidebar-head">
                       {toneControlsFailed ? <p role="alert">照片编辑工具加载失败。 <Button onClick={retryToneControls}>重试加载编辑工具</Button></p>
                         : <p role="status">正在加载照片编辑工具…</p>}
-                      <Button onClick={closeToneEditor}>关闭编辑工具</Button>
+                      <Button onClick={dismissToneEditor}>关闭编辑工具</Button>
                     </div>
                   </section>}
                 
@@ -5090,6 +5101,7 @@ function ProjectDetailInner({
                   {!readOnly && !currentViewerIsVideo && canEditPhotos && canEditItem(photoMetas?.[viewerIndex]) &&
                   <button
                     type="button"
+                    ref={viewerToneButtonRef}
                     className={`viewer-dock-btn${viewerToneVisible || viewerToneLoading ? ' is-active' : ''}`}
                     title={viewerToneVisible || viewerToneLoading ? '关闭调色' : '调色'}
                     onClick={(e) => {e.stopPropagation();openToneEditor();}}>
