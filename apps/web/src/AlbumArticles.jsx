@@ -236,7 +236,7 @@ export default function AlbumArticles({ projectId, scope, compact, photos, onPre
     };
     document.addEventListener('click', outside, true);
     return () => document.removeEventListener('click', outside, true);
-  }, [compact, open, previewing, modalOpen, toggleRef]);
+  }, [compact, open, previewing, modalOpen, toggleRef, setOpen]);
 
   if (reviewing) return null;
   const panel = <GlassPopoverPanel className="album-articles" role="region" aria-label="相关文章" data-compact={compact}

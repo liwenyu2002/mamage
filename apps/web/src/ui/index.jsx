@@ -1,4 +1,3 @@
-import { movePopupFocus } from './PopupMenu';
 import { cycleDialogTab, useModalFocus } from './dialogFocus';
 import { isComposingKey } from '../utils/keyboard';
 import React from 'react';

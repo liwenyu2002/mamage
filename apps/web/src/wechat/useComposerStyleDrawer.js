@@ -5,6 +5,7 @@ import { hasOpenModal, isComposingKey } from '../utils/keyboard';
 export default function useComposerStyleDrawer(open, nestedOpen, onClose, toggleRef, closeRef) {
   const drawerRef = React.useRef(null);
   const lastFocus = React.useRef(null);
+  const nestedWasOpen = React.useRef(false);
 
   function onKeyDown(event) {
     const drawer = drawerRef.current;
@@ -27,6 +28,8 @@ export default function useComposerStyleDrawer(open, nestedOpen, onClose, toggle
     const drawer = drawerRef.current;
     if (!open || !drawer) return undefined;
     const opener = document.activeElement;
+    const toggle = toggleRef.current;
+    const close = closeRef.current;
     const viewport = window.visualViewport;
     let frame;
 
@@ -52,12 +55,12 @@ export default function useComposerStyleDrawer(open, nestedOpen, onClose, toggle
       if (hasOpenModal()) return;
       const ownsPopup = Array.from(drawer.querySelectorAll('[aria-expanded="true"][aria-controls]')).some(control =>
         document.getElementById(control.getAttribute('aria-controls'))?.contains(event.target));
-      if (!ownsPopup) closeRef.current?.focus({ preventScroll: true });
+      if (!ownsPopup) close?.focus({ preventScroll: true });
     }
 
     measure();
-    lastFocus.current = closeRef.current;
-    lastFocus.current?.focus({ preventScroll: true });
+    lastFocus.current = close;
+    close?.focus({ preventScroll: true });
     document.addEventListener('focusin', onFocus);
     window.addEventListener('resize', schedule);
     viewport?.addEventListener('resize', schedule);
@@ -69,24 +72,27 @@ export default function useComposerStyleDrawer(open, nestedOpen, onClose, toggle
       viewport?.removeEventListener('scroll', schedule);
       document.removeEventListener('focusin', onFocus);
       const active = document.activeElement;
-      if (active === document.body || drawer.contains(active)) {
+      if (!hasOpenModal() && (active === document.body || drawer.contains(active))) {
         const target = opener && opener !== document.body && opener.isConnected && !drawer.contains(opener)
-          ? opener : toggleRef.current;
-        target?.focus({ preventScroll: true });
+          ? opener : toggle;
+        if (target?.isConnected && !target.closest('[inert]')) target.focus({ preventScroll: true });
       }
     };
   }, [open, toggleRef, closeRef]);
 
   React.useLayoutEffect(() => {
-    if (!open || !nestedOpen) return undefined;
-    return () => {
-      requestAnimationFrame(() => {
-        const drawer = drawerRef.current;
-        if (drawer?.getAttribute('aria-modal') !== 'true' || hasOpenModal() || drawer.contains(document.activeElement)) return;
-        const target = lastFocus.current;
-        (drawer.contains(target) && !target.matches(':disabled') ? target : closeRef.current)?.focus({ preventScroll: true });
-      });
-    };
+    const restore = open && !nestedOpen && nestedWasOpen.current;
+    nestedWasOpen.current = open && nestedOpen;
+    const drawer = drawerRef.current;
+    const close = closeRef.current;
+    if (!restore || !drawer) return undefined;
+    const frame = requestAnimationFrame(() => {
+      if (!drawer.isConnected || drawer.getAttribute('aria-modal') !== 'true' ||
+          hasOpenModal() || drawer.contains(document.activeElement)) return;
+      const target = lastFocus.current;
+      (drawer.contains(target) && !target.matches(':disabled') ? target : close)?.focus({ preventScroll: true });
+    });
+    return () => cancelAnimationFrame(frame);
   }, [open, nestedOpen, closeRef]);
 
   return { ref: drawerRef, onKeyDown };

@@ -10,7 +10,6 @@ import React from 'react';
 import useMaxWidth from './useMaxWidth';
 import useTransferDockPosition from './useTransferDockPosition';
 import { useMediaStudioStationSlot } from './mediaStudioStationSlot';
-import useFocusAfterRender from './ui/useFocusAfterRender';
 import storeTransferItems from './storeTransferItems';
 import ReactDOM from 'react-dom';
 import { Archive, ArrowDownToLine, ArrowLeft, ClipboardCopy, Copy, Eye, FolderInput, GripVertical, List, Share2, Trash2, X } from 'lucide-react';
@@ -152,7 +151,7 @@ function ScopedTransferStation({ workspaceId, scopeKey, token, stationSelectionR
   const panelRef = React.useRef(null);
   const menuRef = React.useRef(null);
   const draftDragPointer = React.useRef(false);
-  const focusAfterRender = useFocusAfterRender();
+  const pendingViewFocus = React.useRef(null);
   const clearConfirmation = React.useRef(false);
   const [panelHeight, setPanelHeight] = React.useState(0);
   const panelId = React.useId();
@@ -197,6 +196,7 @@ function ScopedTransferStation({ workspaceId, scopeKey, token, stationSelectionR
 
 
   const hideMenu = React.useCallback(() => {
+    pendingViewFocus.current = null;
     setOpen(false);
     setView('actions');
   }, []);
@@ -213,12 +213,20 @@ function ScopedTransferStation({ workspaceId, scopeKey, token, stationSelectionR
     return () => observer.disconnect();
   }, [open, view, isMobile, hideLauncher]);
 
-  const changeView = next => {
-    // Hand over focus as the new panel mounts so consecutive Escape presses reach it.
-    focusAfterRender(() => isMobile || next === 'preview' ? panelRef.current
-      : menuRef.current?.querySelector('[role="menuitem"]:not([data-disabled])'), { preventScroll: true });
+  const changeView = React.useCallback(next => {
+    if (next === view) return;
+    pendingViewFocus.current = next;
     setView(next);
-  };
+  }, [view]);
+
+  React.useLayoutEffect(() => {
+    if (!open || pendingViewFocus.current !== view) return;
+    pendingViewFocus.current = null;
+    // Move focus to the committed panel so consecutive Escape presses reach it.
+    const target = isMobile || view === 'preview' ? panelRef.current
+      : menuRef.current?.querySelector('[role="menuitem"]:not([data-disabled])');
+    target?.focus({ preventScroll: true });
+  }, [open, view, isMobile]);
 
   const handleStore = React.useCallback(() => {
     const readSelection = stationSelectionRef?.current;
@@ -515,7 +523,7 @@ function ScopedTransferStation({ workspaceId, scopeKey, token, stationSelectionR
       document.removeEventListener('click', onDocClick, true);
       document.removeEventListener('keydown', onKeyDown);
     };
-  }, [open, view, hideMenu, albumCopyPending, isMobile]);
+  }, [open, view, hideMenu, albumCopyPending, isMobile, changeView]);
 
   const stationMediaSummary = formatMediaSummary(countMediaItems(items));
 

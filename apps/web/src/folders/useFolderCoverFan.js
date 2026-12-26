@@ -17,44 +17,47 @@ export default function useFolderCoverFan(count, { blocked, onOpen, onDirectOpen
   const [expanded, setExpanded] = React.useState(false);
   const [folderTarget, setFolderTarget] = React.useState(false);
 
-  function select(index) {
+  const select = React.useCallback(index => {
     if (selected.current === index) return;
     selected.current = index;
     setActiveIndex(index);
-  }
-  function cancelFrame() {
+  }, []);
+  const cancelFrame = React.useCallback(() => {
     if (frame.current !== null) cancelAnimationFrame(frame.current);
     frame.current = null;
-  }
-  function collapse() {
+  }, []);
+  const collapse = React.useCallback(() => {
     cancelFrame();
     setExpanded(false);
-  }
+  }, [cancelFrame]);
   function targetFolder() {
     if (expanded) setFolderTarget(true);
     collapse();
   }
-  function fit() {
-    const rect = card.current.getBoundingClientRect();
-    bounds.current = stage.current.getBoundingClientRect();
-    const main = card.current.closest('.acp-main')?.getBoundingClientRect();
+  const fit = React.useCallback(() => {
+    const element = card.current;
+    const coverStage = stage.current;
+    if (!element || !coverStage) return;
+    const rect = element.getBoundingClientRect();
+    bounds.current = coverStage.getBoundingClientRect();
+    const main = element.closest('.acp-main')?.getBoundingClientRect();
     const atScreenEdge = Math.min(rect.left, window.innerWidth - rect.right) < 40;
     const atColumnEdge = main && Math.min(rect.left - main.left, main.right - rect.right) < 40;
-    const style = card.current.style;
+    const style = element.style;
     style.setProperty('--fan-open-spread', atScreenEdge ? '22%' : atColumnEdge ? '28%' : '43%');
     style.setProperty('--fan-open-angle', atScreenEdge ? '5deg' : atColumnEdge ? '12deg' : '15deg');
     style.setProperty('--fan-active-extra', atScreenEdge ? '1%' : '4%');
     style.setProperty('--fan-edge-scale', atScreenEdge ? '1.04' : '');
-  }
+  }, []);
   React.useEffect(() => {
     cancelFrame();
     select(Math.min(selected.current, Math.max(0, count - 1)));
     if (!count) collapse();
-  }, [count]);
-  React.useEffect(() => () => cancelFrame(), []);
+  }, [count, cancelFrame, select, collapse]);
+  React.useEffect(() => cancelFrame, [cancelFrame]);
   React.useEffect(() => {
     if (blocked) collapse();
-  }, [blocked]);
+  }, [blocked, collapse]);
   React.useEffect(() => {
     if (!expanded) return;
     const outside = event => { if (!card.current?.contains(event.target)) collapse(); };
@@ -64,7 +67,7 @@ export default function useFolderCoverFan(count, { blocked, onOpen, onDirectOpen
       document.removeEventListener('pointerdown', outside);
       window.removeEventListener('resize', fit);
     };
-  }, [expanded]);
+  }, [expanded, collapse, fit]);
 
   function scrub(event, immediate = false) {
     if (blocked || event.pointerType !== 'mouse' || !count || !bounds.current?.width) return;

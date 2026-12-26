@@ -404,12 +404,14 @@ export default function AlbumCollectionsPrototype({ userId = 'preview:liwenyu' }
       aria-expanded={!collapsed.includes(key)}><IconChevronRight className={collapsed.includes(key) ? '' : 'is-expanded'} /><h2>{name}</h2><span>{items.length}</span></button></div>
     {!collapsed.includes(key) && <div className="acp-section-content">{grid(items)}</div>}
   </section>;
-  const desktopSections = DESKTOP_SECTIONS.filter(({ id }) => id !== 'pins' || visiblePins.length > 0);
+  const hasPins = visiblePins.length > 0;
+  const desktopSections = DESKTOP_SECTIONS.filter(({ id }) => id !== 'pins' || hasPins);
   React.useEffect(() => {
-    if (activeSection === 'pins' && !visiblePins.length) {
-      setActiveSection('desktop'); setJumpRequest(null);
+    if (activeSection === 'pins' && !hasPins) {
+      setActiveSection('desktop');
+      setJumpRequest(null);
     }
-  }, [activeSection, visiblePins.length]);
+  }, [activeSection, hasPins, setJumpRequest]);
   const directory = <AlbumDirectory groups={groups} albums={albums} sections={desktopSections} selected={selected} view={view} isDesktop={home} activeSection={activeSection}
     onView={selectView} onJump={jumpToSection} onSelect={selectGroup}
     onCreate={() => { setDirectoryOpen(false); setGroupName(''); setNewGroup(true); }} getGroupDropProps={getGroupDropProps} dropTargetId={dropTargetId} />;

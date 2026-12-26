@@ -9,15 +9,14 @@ export default function useReportReader(name, scope, results) {
     article.eventId === visit.eventId && article.id === visit.assetId &&
     albums.some(album => album.projectId === visit.projectId));
   const prefix = React.useId();
-  function controlId(article, album) {
-    return `${prefix}-read-${article.eventId}-${article.id}-${album}`;
-  }
+  const controlId = React.useCallback((article, album) =>
+    `${prefix}-read-${article.eventId}-${article.id}-${album}`, [prefix]);
   const last = React.useRef(null);
   React.useLayoutEffect(() => {
     if (visit && results && !reading) close();
     if (!visit && last.current) document.getElementById(last.current)?.focus();
     last.current = reading ? controlId(reading.article, visit.fromAlbum) : null;
-  }, [visit, reading, results, close]);
+  }, [visit, reading, results, close, controlId]);
   const read = (article, projectId) =>
     open({ eventId: article.eventId, assetId: article.id, projectId, fromAlbum: projectId, position: 0 });
   return { read, controlId, reader: reading && { ...reading, visit, projectId: visit.projectId, onClose: close } };

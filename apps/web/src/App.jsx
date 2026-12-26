@@ -179,7 +179,8 @@ function AppSession() {
   const [showCreateModal, setShowCreateModal] = React.useState(false);
   const [functionPage, setFunctionPage] = React.useState(null);
   const [currentUser, setCurrentUser] = React.useState(null);
-  const collegeWindowDraft = React.useMemo(() => ({ current: null }), [currentUser?.id, currentUser?.activeUnitId]);
+  const collegeScope = `${currentUser?.id}:${currentUser?.activeUnitId}`;
+  const collegeWindowDraft = React.useMemo(() => ({ key: collegeScope, current: null }), [collegeScope]);
   const collegeWindowActive = selectedNav === 'college-window' && currentUser?.canManageCollegeWindow;
   const personalOnly = Boolean(currentUser?.needsAssignment);
   const personalView = selectedNav === 'personal' || personalOnly && ['projects', 'scenery', 'function'].includes(selectedNav);
@@ -1320,7 +1321,7 @@ function AppSession() {
           selectedNav === 'college-window' ?
           currentUser?.canManageCollegeWindow ?
           <LazyPanel title="正在加载学院窗">
-            <CollegeWindow key={`${currentUser.id}:${currentUser.activeUnitId}`} unitId={currentUser.activeUnitId} draft={collegeWindowDraft} />
+            <CollegeWindow key={collegeWindowDraft.key} unitId={currentUser.activeUnitId} draft={collegeWindowDraft} />
           </LazyPanel> :
           <Empty description="当前账号或工作空间无权管理学院窗" /> :
           selectedNav === 'group-rescue' ?

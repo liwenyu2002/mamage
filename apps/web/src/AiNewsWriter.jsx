@@ -357,7 +357,7 @@ const NewsWriter = ({ activityIntent, incoming, onDismiss, onTransfer, initialCh
     setInputError('');
     setSourceOpen(false);
     Toast.success('已清空本页缓存');
-  }, [legacyStorageKey, storeDraft, preferredChannelKey, isGenerating, restoreBatchTracking]);
+  }, [legacyStorageKey, storeDraft, preferredChannelKey, isGenerating, restoreBatchTracking, draftSnapshotRef]);
 
   const removePhoto = React.useCallback((photoId) => {
     setSelectedPhotos((prev) => (prev || []).filter((p) => String(p.id) !== String(photoId)));
@@ -473,7 +473,7 @@ const NewsWriter = ({ activityIntent, incoming, onDismiss, onTransfer, initialCh
   activeChannelKey,
   advancedPrompt,
   participantChips,
-  batchId, batchStatus, channelJobs, generationStartedAt, pendingResults, processedJobIds, draftReady, publish]
+  batchId, batchStatus, channelJobs, generationStartedAt, pendingResults, processedJobIds, draftReady, publish, generationBaseRef]
   );
   const participantCandidates = React.useMemo(() => {
     const names = [];
