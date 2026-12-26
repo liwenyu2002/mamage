@@ -32,7 +32,11 @@ async function bundle() {
         if (id !== input) return;
         return `
           import React from 'react';
-          import DOMPurify from 'dompurify';
+          import { layoutPurifier as DOMPurify } from './wechat/articleMarkup';
+          import defaultPurifier from './utils/articlePurifier';
+          if (defaultPurifier === DOMPurify || defaultPurifier.__mamageSvgAttrHook) {
+            throw new Error('WeChat layout hooks must remain isolated from the general editor');
+          }
           import './ui/liquidGlassKit.css';
           import './global.css';
           import { createAppRoot } from './createAppRoot';

@@ -10,7 +10,7 @@ import React, { useCallback, useEffect, useRef, useState } from 'react';
 import NativeDialog from '../ui/NativeDialog';
 import PreviewBody from '../ui/PreviewBody';
 import { isComposingKey } from '../utils/keyboard';
-import DOMPurify from 'dompurify';
+import DOMPurify from '../utils/articlePurifier';
 import './importPreview.css';
 
 function importPreview(html) {

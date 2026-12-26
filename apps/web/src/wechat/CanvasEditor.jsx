@@ -5,7 +5,7 @@ import { hasOpenModal, isComposingKey } from '../utils/keyboard';
 // 不做撤销/重做（历史栈是调用方 createHistory 的职责，这里只在 opts.transient 上如实标注"是否为打字中间态"）；
 // 不改动 WechatComposer.jsx / themes.js / builtinBlocks*.js / wechatExport.js，样式渲染只经 applyBlock。
 import React from 'react';
-import DOMPurify from 'dompurify';
+import DOMPurify from '../utils/articlePurifier';
 import PreviewBody from '../ui/PreviewBody';
 import { Modal } from '../ui';
 import { applyBlock, escapeHtml, BUILTIN_BLOCKS_BY_ID, DEFAULT_BLOCK_IDS, paragraphTypography, WECHAT_THEMES, sectionParts } from './themes.js';

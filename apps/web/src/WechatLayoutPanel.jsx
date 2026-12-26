@@ -2,7 +2,7 @@ import React from 'react';
 import { createClientRequestId } from './utils/clientRequestId';
 import { withLayoutReceiptLock } from './utils/newsSubmission';
 import { assertCurrentSession, getToken, sessionHeaders } from './services/sessionToken';
-import DOMPurify from 'dompurify';
+import DOMPurify from './utils/articlePurifier';
 import PreviewBody from './ui/PreviewBody';
 import { Button, Modal, TextArea, SegmentedControl } from './ui';
 import { IconSparkleAI, IconChevronLeft } from './ui/icons';

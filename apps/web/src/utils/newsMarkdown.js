@@ -1,5 +1,5 @@
 import { marked } from 'marked';
-import DOMPurify from 'dompurify';
+import DOMPurify from './articlePurifier';
 
 export { markdownLines, reviewRole } from '../../../server/lib/editor_shared/markdownLines.mjs';
 

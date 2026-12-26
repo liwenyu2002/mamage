@@ -1,6 +1,6 @@
 import React from 'react';
 import { ZoomIn } from 'lucide-react';
-import { sanitizeRawHtml } from './wechat/docModel';
+import { sanitizeRawHtml } from './wechat/articleMarkup';
 
 const tags = new Set(('section div p span br hr strong b i em u s small sub sup mark font a ' +
   'h1 h2 h3 h4 h5 h6 blockquote pre code ul ol li table thead tbody tr th td figure figcaption img ' +

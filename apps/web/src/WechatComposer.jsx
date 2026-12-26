@@ -11,7 +11,7 @@ import useMaxWidth from './useMaxWidth';
 import { copyText } from './utils/clipboard';
 import { describeLayoutOmissions, semanticLayoutExport } from './wechat/layoutSemanticExport';
 import { readErrorBody } from './services/httpError.mjs';
-import DOMPurify from 'dompurify';
+import DOMPurify from './utils/articlePurifier';
 import PreviewBody from './ui/PreviewBody';
 import { Layout, Button, Input, Modal, Toast, Typography, Empty } from './ui';
 import { TransferManuscript } from './NewsIntake';

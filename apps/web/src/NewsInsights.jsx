@@ -3,7 +3,7 @@ import React from 'react';
 import { Button } from './ui';
 import { IconClose, IconSparkleAI } from './ui/icons';
 import { request } from './services/request';
-import { sanitizeRawHtml } from './wechat/docModel';
+import { sanitizeRawHtml } from './wechat/articleMarkup';
 
 export function NewsInsights({ notes, references, referenceStatus, isGenerating, isCheckingFacts, onCheckFacts, onSupplement, onReference, selectedId, supplementLabel = '补充现场情况' }) {
   return <aside className="news-insights" aria-label="AI 建议补充">

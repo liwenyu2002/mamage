@@ -13,7 +13,7 @@ export { escapeHtml };
 //      不再维护第二套独立的渲染逻辑。
 import { marked } from 'marked';
 import { parseNewsMarkdown } from '../utils/newsMarkdown.js';
-import DOMPurify from 'dompurify';
+import DOMPurify from '../utils/articlePurifier';
 import { BUILTIN_BLOCKS } from './builtinBlocks.js';
 import { derivePalette } from './themeColor.js';
 
