@@ -1,6 +1,7 @@
 const { mediaTypeWhere } = require('./photos');
 
 const SAMPLE_LIMIT = 256;
+const webPhoto = "(COALESCE(p.type,'') IN ('','normal','cover','photo','image') OR p.type LIKE 'image/%') AND " + mediaTypeWhere('image');
 
 async function albumSample(db, job) {
   const { scope, projectId, sectionId } = job;
@@ -25,8 +26,7 @@ async function albumSample(db, job) {
       WHERE p.project_id=? AND p.organization_id=? AND p.unit_id=? AND pr.restricted_to_user_id IS NULL
         AND (p.timeline_section_id IS NULL OR s.id IS NOT NULL)
         ${sectionId === null ? '' : 'AND p.timeline_section_id=?'}
-        AND (COALESCE(p.type,'') IN ('','normal','cover','photo','image') OR p.type LIKE 'image/%')
-        AND ${mediaTypeWhere('image')}
+        AND ${webPhoto}
       WINDOW photoOrder AS (PARTITION BY p.timeline_section_id ORDER BY p.id)
     ), slots AS (
       SELECT sectionId, pos, total FROM numbered WHERE pos<=${SAMPLE_LIMIT}
@@ -37,7 +37,8 @@ async function albumSample(db, job) {
       FROM slots WINDOW sectionSlots AS (PARTITION BY sectionId)
     )
     SELECT /*+ MAX_EXECUTION_TIME(5000) */ p.id, p.thumb_url AS thumbUrl, s.id AS sectionId, s.name AS sectionName,
-      DATE_FORMAT(p.capture_time,'%Y-%m-%d') AS day, LEFT(p.ocr_text,512) AS ocrText
+      DATE_FORMAT(p.capture_time,'%Y-%m-%d') AS day, LEFT(p.ocr_text,512) AS ocrText,
+      UNIX_TIMESTAMP(p.updated_at)*1000 AS photoVersion
     FROM picks a
     JOIN numbered n ON n.sectionId <=> a.sectionId AND n.pos=a.targetPos
     STRAIGHT_JOIN photos p ON p.id=n.id
@@ -46,4 +47,4 @@ async function albumSample(db, job) {
   return rows;
 }
 
-module.exports = { albumSample };
+module.exports = { albumSample, webPhoto };

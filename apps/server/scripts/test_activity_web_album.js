@@ -6,7 +6,7 @@ const { albumSample } = require('../lib/queries/activity_web_album');
 const job = { scope: '10:20', projectId: 1, sectionId: null };
 const ids = rows => rows.map(row => row.id);
 
-test('small albums keep timeline order, capture dates and only the six sample fields', activityDbTest, () => sandbox(async db => {
+test('small albums keep timeline order, capture dates and bounded sample fields and the photo revision', activityDbTest, () => sandbox(async db => {
   await addPhotoFields(db);
   assert.deepEqual(await albumSample(db, job), []);
   const text = '讲'.repeat(511) + '座';
@@ -20,7 +20,8 @@ test('small albums keep timeline order, capture dates and only the six sample fi
       (9,1,12,'2025-12-31','thumb.jpg','full.jpg',?),
       (8,1,12,'2026-01-03',NULL,NULL,NULL)`, [text + '截断']);
   const rows = await albumSample(db, job);
-  assert.deepEqual(rows, [
+  assert.ok(rows.every(row => Number.isSafeInteger(row.photoVersion) && row.photoVersion > 0));
+  assert.deepEqual(rows.map(({ photoVersion, ...row }) => row), [
     { id: 8, thumbUrl: null, sectionId: 12, sectionName: '第13期', day: '2026-01-03', ocrText: null },
     { id: 9, thumbUrl: 'thumb.jpg', sectionId: 12, sectionName: '第13期', day: '2025-12-31', ocrText: text },
     { id: 3, thumbUrl: null, sectionId: 11, sectionName: '第16期', day: null, ocrText: '短文' },

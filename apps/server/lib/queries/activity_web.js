@@ -4,12 +4,13 @@ const { assess } = require('../activity_web_policy');
 const { loadExclusions, wasExcluded } = require('../activity_candidate_feedback');
 const { isRejectedEdition } = require('../activity_web_feedback');
 const { MIN_POLL_MS } = require('../activity_web_schedule');
-const { albumSample } = require('./activity_web_album');
+const { albumSample, webPhoto } = require('./activity_web_album');
 const { albumContext, datedEvent, readRefs, supportFor } = require('../activity_web_context');
 
 // The scheduler caps consecutive failures at seven. The next bit marks a
 // charged attempt whose finish transaction has not committed.
 const ATTEMPT_PENDING = 8;
+const NO_QUERY = 16;
 
 // Also used when presenting and accepting candidates. Re-evaluate the exact
 // scope, public album, current section and event on every read.
@@ -17,52 +18,81 @@ async function targets(db, scope, config, { now, limit, projectId, eventId, even
   const [org, unit] = scope.split(':').map(Number);
   const params = [scope, org, unit, scope];
   const where = [];
-  if (config.projects) { where.push('p.id IN (?)'); params.push(config.projects); }
-  if (projectId) { where.push('p.id=?'); params.push(projectId); }
+  if (config.projects) { where.push('album.id IN (?)'); params.push(config.projects); }
+  if (projectId) { where.push('album.id=?'); params.push(projectId); }
   if (eventId != null) { where.push('COALESCE(e.id,0)=?'); params.push(eventId); }
   if (eventIds) { where.push('b.event_id IN (?)'); params.push(eventIds); }
-  if (now) {
-    // New photos may advance a slow poll, never a pending retry.
-    where.push(`(COALESCE(w.next_run,0)<=? OR
-      (w.failures=0 AND f.id>w.last_photo AND w.last_success>0))`);
-    // Apply the same floor to photo wakes and stored 2h/6h deadlines.
-    where.push('COALESCE(w.last_success,0)<=?');
-    // Saving a first article turns event 0 into a bound whole-album event.
-    // Do not pay for the same album again at the next scheduler tick.
-    where.push(`(b.section_id IS NOT NULL OR b.event_id IS NULL OR NOT EXISTS (
-      SELECT 1 FROM activity_web_polls base WHERE base.scope_key=? AND base.project_id=p.id
-        AND base.event_id=0 AND (base.last_success>? OR
-          (base.failures>=${ATTEMPT_PENDING} AND base.next_run>?))))`);
-    const deadline = Math.max(0, now - MIN_POLL_MS);
-    params.push(now, deadline, scope, deadline, now, limit);
-  }
-  const [rows] = await db.query(`SELECT p.id AS projectId, UNIX_TIMESTAMP(p.created_at)*1000 AS createdAt,
-      COALESCE(e.id,0) AS eventId, COALESCE(e.name,p.name) AS name, s.name AS sectionName, s.id AS sectionId,
-      f.id AS photoId,IF(b.section_id IS NULL,LEFT(p.description,2000),NULL) AS albumDescription,
-      DATE_FORMAT(COALESCE(e.event_date,IF(b.section_id IS NULL,p.event_date,NULL)),'%Y-%m-%d') AS eventDate,
-      w.fingerprint,w.round_no AS roundNo,w.failures,w.last_success AS lastSuccess,w.last_novel AS lastNovelAt
-    FROM projects p
-    LEFT JOIN activity_albums b ON b.project_id=p.id AND b.detached=0
+  const timed = now != null;
+  const photoScope = `p.project_id=album.id AND p.organization_id=album.organization_id AND p.unit_id=album.unit_id
+    AND (b.section_id IS NULL OR p.timeline_section_id=b.section_id)
+    AND (p.timeline_section_id IS NULL OR EXISTS (
+      SELECT 1 FROM project_timeline_sections ps WHERE ps.id=p.timeline_section_id AND ps.project_id=album.id))
+    AND ${webPhoto}`;
+  const [rows] = await db.query(`SELECT * FROM (
+    SELECT album.id AS projectId, UNIX_TIMESTAMP(album.created_at)*1000 AS createdAt,
+      COALESCE(e.id,0) AS eventId, COALESCE(e.name,album.name) AS name, s.name AS sectionName, s.id AS sectionId,
+      f.id AS photoId,IF(b.section_id IS NULL,LEFT(album.description,2000),NULL) AS albumDescription,
+      DATE_FORMAT(COALESCE(e.event_date,IF(b.section_id IS NULL,album.event_date,NULL)),'%Y-%m-%d') AS eventDate,
+      w.fingerprint,w.round_no AS roundNo,w.failures,w.last_success AS lastSuccess,w.last_novel AS lastNovelAt,
+      w.next_run AS nextRun,w.last_photo AS lastPhoto,
+      base.fingerprint AS baseFingerprint,base.round_no AS baseRound,base.failures AS baseFailures,
+      base.last_success AS baseSuccess,base.last_novel AS baseNovel,base.last_photo AS basePhoto,base.next_run AS baseNext,
+      ${timed ? `(f.id<>COALESCE(w.last_photo,base.last_photo,0) OR EXISTS (
+        SELECT 1 FROM photos p WHERE ${photoScope}
+          AND p.updated_at>FROM_UNIXTIME(COALESCE(w.last_success,base.last_success,0)/1000)
+          AND p.updated_at<=FROM_UNIXTIME(?/1000)
+      )) AS photoChanged,
+      (SELECT MAX(UNIX_TIMESTAMP(h.created_at)*1000) FROM activity_history h
+        JOIN activity_assets a ON a.id=h.asset_id AND a.event_id=h.event_id AND a.state='linked'
+        WHERE h.event_id=e.id AND h.action='linked'
+          AND h.created_at>FROM_UNIXTIME(COALESCE(w.last_success,base.last_success,0)/1000)
+          AND h.created_at<=FROM_UNIXTIME(?/1000)
+          AND NOT EXISTS (SELECT 1 FROM activity_history earlier WHERE earlier.event_id=h.event_id
+            AND earlier.asset_id=h.asset_id AND earlier.action='linked' AND earlier.id<h.id)
+          AND (base.fingerprint IS NULL OR NOT EXISTS (
+            SELECT 1 FROM activity_web_candidates old WHERE old.scope_key=e.scope_key AND old.project_id=album.id
+              AND old.event_id=0 AND old.fingerprint=base.fingerprint AND old.source_url=a.source_url
+          ))
+      ) AS approvalAt` : '0 AS photoChanged,NULL AS approvalAt'}
+    FROM projects album
+    LEFT JOIN activity_albums b ON b.project_id=album.id AND b.detached=0
     LEFT JOIN activity_events e ON e.id=b.event_id
-    LEFT JOIN project_timeline_sections s ON s.id=b.section_id AND s.project_id=p.id
-    JOIN photos f ON f.id=(SELECT x.id FROM photos x WHERE x.project_id=p.id
-      AND (b.section_id IS NULL OR x.timeline_section_id=b.section_id) ORDER BY x.id DESC LIMIT 1)
-    LEFT JOIN activity_web_polls w ON w.project_id=p.id AND w.event_id=COALESCE(b.event_id,0) AND w.scope_key=?
-    WHERE p.organization_id=? AND p.unit_id=? AND p.restricted_to_user_id IS NULL
+    LEFT JOIN project_timeline_sections s ON s.id=b.section_id AND s.project_id=album.id
+    JOIN photos f ON f.id=(SELECT p.id FROM photos p WHERE ${timed ? photoScope :
+      'p.project_id=album.id AND (b.section_id IS NULL OR p.timeline_section_id=b.section_id)'} ORDER BY p.id DESC LIMIT 1)
+    LEFT JOIN activity_web_polls w ON w.project_id=album.id AND w.event_id=COALESCE(b.event_id,0) AND w.scope_key=?
+    LEFT JOIN activity_web_polls base ON w.project_id IS NULL AND b.event_id IS NOT NULL AND b.section_id IS NULL
+      AND base.scope_key=e.scope_key AND base.project_id=album.id AND base.event_id=0
+    WHERE album.organization_id=? AND album.unit_id=? AND album.restricted_to_user_id IS NULL
       AND (e.scope_key=? OR b.event_id IS NULL) AND (b.section_id IS NULL OR s.id IS NOT NULL)
-      ` + where.map(condition => ' AND ' + condition).join('') +
-    (now ? ' ORDER BY COALESCE(w.next_run,0),p.created_at DESC,p.id DESC,e.id LIMIT ?' : ''), params);
+    ${where.map(condition => ' AND ' + condition).join('')}
+  ) jobs` + (timed ? ` WHERE COALESCE(lastSuccess,baseSuccess,0)<=?
+    AND (COALESCE(baseFailures,0) % ${NO_QUERY}<${ATTEMPT_PENDING} OR baseNext<=?)
+    AND (COALESCE(nextRun,0)<=? OR (failures=0 AND (photoChanged OR approvalAt IS NOT NULL))
+      OR (failures=${NO_QUERY} AND photoId<>lastPhoto))
+    ORDER BY COALESCE(nextRun,0),createdAt DESC,projectId DESC,eventId LIMIT ?` : ''),
+  timed ? [now, now, ...params, Math.max(0, now - MIN_POLL_MS), now, now, limit] : params);
   return rows.map(row => {
     // Only the inferred date may leave this process, never the description or photo metadata.
     const date = row.eventDate || albumClues({ name: row.name, albumDescription: row.albumDescription }).date || null;
     const event = { organization: config.organization, name: row.name, date, sectionName: row.sectionName };
     const sectionId = row.sectionId == null ? null : Number(row.sectionId);
     const fingerprint = hash(sectionId == null ? event : [event, sectionId]);
+    const inherited = !row.fingerprint && fingerprint === row.baseFingerprint;
     const same = fingerprint === row.fingerprint;
+    const failures = Number(inherited ? row.baseFailures : same ? row.failures : 0);
+    const lastSuccess = Number(inherited ? row.baseSuccess : same ? row.lastSuccess : 0);
+    const lastNovelAt = Number(inherited ? row.baseNovel : same ? row.lastNovelAt : 0);
+    const nextRun = Number(inherited ? row.baseNext : row.nextRun) || 0;
+    const approvalAt = Number(row.approvalAt) || 0;
+    const photoChanged = lastSuccess > 0 && Boolean(row.photoChanged);
+    const due = !inherited || nextRun <= now || (!failures && (photoChanged || approvalAt > lastSuccess)) ||
+      (failures === NO_QUERY && Number(row.photoId) !== Number(row.basePhoto));
     return { scope, projectId: Number(row.projectId), eventId: Number(row.eventId), sectionId, photoId: row.photoId,
-      createdAt: Number(row.createdAt), event, fingerprint,
-      round: same ? Number(row.roundNo) : 0, failures: same ? Number(row.failures) % ATTEMPT_PENDING : 0,
-      lastSuccess: same ? Number(row.lastSuccess) : 0, lastNovelAt: same ? Number(row.lastNovelAt) : 0 };
+      createdAt: Number(row.createdAt), event, fingerprint, inherited, due, nextRun, approvalAt, photoChanged,
+      lastPhoto: inherited ? row.basePhoto : row.lastPhoto,
+      round: Number(inherited ? row.baseRound : same ? row.roundNo : 0), failures: failures % ATTEMPT_PENDING,
+      lastSuccess, lastNovelAt, noQuery: failures === NO_QUERY };
   });
 }
 
@@ -137,6 +167,45 @@ async function rejectedEditions(db, job) {
   return rows;
 }
 
+// Reuse the stored edition, without repeating text verification or inserting a candidate.
+async function refreshableCandidates(db, job, sample, now) {
+  const [rows] = await db.query(`SELECT w.candidate_key AS reportKey,w.source_url AS url,w.plain_text AS plainText,
+    w.blocks,v.photo_refs AS photoRefs FROM activity_web_candidates w
+    LEFT JOIN activity_web_photo_evidence v ON v.candidate_key=w.candidate_key
+    WHERE w.scope_key=? AND w.project_id=? AND w.event_id IN (0,?) AND w.fingerprint=?
+      AND JSON_SEARCH(w.blocks,'one','image',NULL,'$[*].type') IS NOT NULL
+      AND (COALESCE(JSON_UNQUOTE(JSON_EXTRACT(v.photo_refs,'$.sample')),'')<>?
+        OR CAST(JSON_UNQUOTE(JSON_EXTRACT(v.photo_refs,'$.retryAt')) AS UNSIGNED)<=?)
+      AND NOT EXISTS (SELECT 1 FROM activity_assets a WHERE a.event_id=? AND a.source_url=w.source_url)
+      AND NOT EXISTS (SELECT 1 FROM activity_web_reviews r WHERE r.candidate_key=w.candidate_key)
+    ORDER BY w.discovered_at DESC,w.candidate_key LIMIT 2`, [...values(job), sample, now, job.eventId]);
+  return rows.map(row => ({ ...row, blocks: parsed(row.blocks, []), photoRefs: parsed(row.photoRefs, []) }));
+}
+
+async function savePhotoEvidence(db, job, changes) {
+  await db.beginTransaction();
+  try {
+    for (const { reportKey, evidence } of changes) {
+      const [rows] = await db.query(`SELECT w.candidate_key FROM activity_web_candidates w
+        WHERE w.scope_key=? AND w.project_id=? AND w.event_id IN (0,?) AND w.fingerprint=? AND w.candidate_key=?
+          AND NOT EXISTS (SELECT 1 FROM activity_assets a WHERE a.event_id=? AND a.source_url=w.source_url)
+          AND NOT EXISTS (SELECT 1 FROM activity_web_reviews r WHERE r.candidate_key=w.candidate_key)
+        FOR UPDATE`, [...values(job), reportKey, job.eventId]);
+      if (rows.length) await db.query(`INSERT INTO activity_web_photo_evidence(candidate_key,photo_refs)
+        VALUES (?,?) ON DUPLICATE KEY UPDATE photo_refs=VALUES(photo_refs)`, [reportKey, JSON.stringify(evidence)]);
+    }
+    await db.commit();
+  } catch (error) { await db.rollback(); throw error; }
+}
+
+// Materialize the inherited schedule without inheriting the old row's quota charge.
+async function inheritBoundPoll(db, job, now) {
+  await db.query(`INSERT INTO activity_web_polls
+    (scope_key,project_id,event_id,fingerprint,next_run,last_success,last_novel,last_photo,round_no,failures,quota_day,quota_used)
+    VALUES (?,?,?,?,?,?,?,?,?,?,?,0) ON DUPLICATE KEY UPDATE fingerprint=fingerprint`,
+  [...values(job), job.nextRun, job.lastSuccess, job.lastNovelAt, job.lastPhoto, job.round, job.noQuery ? NO_QUERY : job.failures, chinaDay(now)]);
+}
+
 // Charge before the external request. If finish never commits, the durable
 // reservation disables photo wakes and expires after the same 12h floor.
 async function reserve(db, job, now) {
@@ -160,7 +229,7 @@ async function finish(db, job, now, nextRun, accepted, charged) {
         item.plainText, JSON.stringify(item.blocks), item.partial ? 1 : 0, now, item.layout || null]);
       if (item.photoRefs) {
         await db.query(`INSERT INTO activity_web_photo_evidence(candidate_key,photo_refs)
-          VALUES (?,?) ON DUPLICATE KEY UPDATE candidate_key=candidate_key`, [key, JSON.stringify(item.photoRefs)]);
+          VALUES (?,?) ON DUPLICATE KEY UPDATE candidate_key=candidate_key`, [key, JSON.stringify(item.photoEvidence || item.photoRefs)]);
       }
     }
     await db.query(`INSERT INTO activity_web_polls
@@ -168,7 +237,7 @@ async function finish(db, job, now, nextRun, accepted, charged) {
       VALUES (?,?,?,?,?,?,?,?,?,?,?,?) ON DUPLICATE KEY UPDATE fingerprint=VALUES(fingerprint),next_run=VALUES(next_run),
       last_photo=VALUES(last_photo),
       last_success=VALUES(last_success),last_novel=VALUES(last_novel),round_no=VALUES(round_no),failures=VALUES(failures)`,
-    [...values(job), nextRun, job.lastSuccess, job.lastNovelAt, job.round, job.failures, chinaDay(now), charged ? 1 : 0, job.photoId]);
+    [...values(job), nextRun, job.lastSuccess, job.lastNovelAt, job.round, job.noQuery ? NO_QUERY : job.failures, chinaDay(now), charged ? 1 : 0, job.photoId]);
     await db.commit();
   } catch (error) { await db.rollback(); throw error; }
 }
@@ -250,4 +319,4 @@ async function recordReview(db, assetId, key) {
   await db.query('INSERT INTO activity_web_reviews(asset_id,candidate_key) VALUES (?,?)', [assetId, key]);
 }
 
-module.exports = { targets, history, unseen, rejectedEditions, reserve, remaining, finish, recommendations, pendingCounts, recordReview };
+module.exports = { targets, inheritBoundPoll, refreshableCandidates, savePhotoEvidence, history, unseen, rejectedEditions, reserve, remaining, finish, recommendations, pendingCounts, recordReview };

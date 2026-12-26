@@ -1,5 +1,6 @@
 const { parsed } = require('./wechat_monitor_content');
 const { assess } = require('./activity_web_policy');
+const { evidenceRefs } = require('./activity_web_context');
 
 const UNDATED_WINDOW_MS = 48 * 3600000;
 const UPDATE = /更新(?:于|时间|说明)|最新进展|后续进展|补充通报|更正说明|\b(?:updated|correction)\s*[:：]/iu;
@@ -20,7 +21,7 @@ function isRejectedEdition(event, row, { refs, signals }, rejected) {
   if (!rejected.length || row.partial || refs.length < 2 || refs.length !== Number(row.imageCount) ||
       !event.date || UPDATE.test(row.title + '\n' + row.plainText)) return false;
   return rejected.some(old => {
-    const original = parsed(old.photoRefs, []);
+    const original = evidenceRefs(parsed(old.photoRefs, []));
     if (!Array.isArray(original) || original.length !== refs.length || Number(old.imageCount) !== refs.length ||
         !refs.every((ref, index) => ref === original[index]) || !samePublication(old, row) ||
         typeof old.evidence !== 'string' || old.evidence.replace(/[^\p{L}\p{N}]/gu, '').length < 12) return false;

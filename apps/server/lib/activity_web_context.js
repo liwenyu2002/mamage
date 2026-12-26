@@ -29,7 +29,7 @@ function albumContext(photos) {
       if (text.length < 6 || text.length > 64 || !heading.test(text)) continue;
       lines.set(text, (lines.get(text) || 0) + 1);
     }
-    byId.set(id, { sectionId, day, ref: hash([id, sectionId, thumbUrl]) });
+    byId.set(id, { sectionId, day, ref: hash([id, sectionId, thumbUrl]), version: Number(photo.photoVersion) || 0 });
   }
   const recurring = [...lines].filter(([, n]) => n >= 2).sort((a, b) => b[1] - a[1])
     .slice(0, 12).map(([text]) => text);
@@ -39,11 +39,22 @@ function albumContext(photos) {
   return { byId, sections, recurring, agenda, day, topic };
 }
 
-// Review repeats local checks against the current photo records. A move, a
-// changed thumbnail or a new section cannot inherit an old visual match.
-function readRefs(context, refs) {
-  const current = new Map([...context.byId].map(([id, photo]) => [photo.ref, id]));
-  return Array.isArray(refs) ? refs.slice(0, 6).map(ref => current.get(ref)).filter(Boolean) : [];
+function evidenceRefs(evidence) {
+  return Array.isArray(evidence) ? evidence : Array.isArray(evidence?.refs) ? evidence.refs : [];
+}
+
+// Keep historical reference hashes readable while pinning new comparisons to photo versions.
+function evidenceRecord(context, refs) {
+  const versions = new Map([...context.byId.values()].map(photo => [photo.ref, photo.version]));
+  return { refs, versions: refs.map(ref => versions.get(ref)), sample: hash([...context.byId.values()]) };
+}
+
+function readRefs(context, evidence) {
+  const current = new Map([...context.byId].map(([id, photo]) => [photo.ref, { id, version: photo.version }]));
+  return evidenceRefs(evidence).slice(0, 6).flatMap((ref, i) => {
+    const photo = current.get(ref);
+    return photo && (Array.isArray(evidence) || evidence.versions?.[i] === photo.version) ? [photo.id] : [];
+  });
 }
 
 function supportFor(context, plainText, ids, date) {
@@ -80,4 +91,4 @@ function datedEvent(event, context) {
   return year && year[0] !== context.day.slice(0, 4) ? event : { ...event, date: context.day };
 }
 
-module.exports = { albumContext, datedEvent, readRefs, supportFor };
+module.exports = { albumContext, datedEvent, evidenceRefs, evidenceRecord, readRefs, supportFor };

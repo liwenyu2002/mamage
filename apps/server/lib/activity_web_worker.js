@@ -9,11 +9,12 @@ const { createDeepseek } = require('./activity_web_deepseek');
 const dao = require('./queries/activity_web');
 const { isRejectedEdition } = require('./activity_web_feedback');
 const { albumSample } = require('./queries/activity_web_album');
-const { albumContext, datedEvent, supportFor } = require('./activity_web_context');
+const { albumContext, datedEvent, evidenceRecord, readRefs, supportFor } = require('./activity_web_context');
 const { visualMatches } = require('./activity_web_visual');
 
 const MAX_PAGES = 4;
 const MAX_JOBS = 3;
+const VISUAL_RETRY_MS = 30 * 60 * 1000;
 
 function known(row, previous) {
   // Compare both the independently bounded review history and discovery history.
@@ -92,9 +93,37 @@ async function discover({ db, job, event, context, photos, query, history, now, 
     const decision = assess(event, confirmed, row, vote, signals);
     if (!decision || isDuplicate(row, accepted)) continue;
     const inferredDate = !job.event.date && event.date;
-    accepted.push({ ...row, evidence: vote.evidence, ...((refs.length || inferredDate) && { photoRefs: refs }) });
+    const recordPhotos = context.byId.size > 0 && row.blocks.some(block => block.type === 'image');
+    accepted.push({ ...row, evidence: vote.evidence, ...((recordPhotos || refs.length || inferredDate) &&
+      { photoRefs: refs, photoEvidence: evidenceRecord(context, refs) }) });
   }
   return accepted;
+}
+
+async function refreshPhotoEvidence(db, job, context, photos, event, comparePhotos, now, active) {
+  if (!job.lastSuccess || !context.byId.size || !active()) return [];
+  const { sample } = evidenceRecord(context, []);
+  const pages = await dao.refreshableCandidates(db, job, sample, now);
+  if (!pages.length || !active()) return [];
+  let matches = new Map();
+  const incomplete = new Set();
+  const onIncomplete = url => {
+    if (url) incomplete.add(url);
+    else for (const page of pages) incomplete.add(page.url);
+  };
+  try {
+    matches = await comparePhotos({ scope: job.scope, projectId: job.projectId, sectionId: job.sectionId,
+      photos, pages, active, onIncomplete });
+  } catch { onIncomplete(); }
+  if (!active()) return [];
+  return pages.map(row => {
+    // On a missing visual result keep only evidence still pinned to the current photo version.
+    const ids = incomplete.has(row.url) ? readRefs(context, row.photoRefs) : matches.get(row.url) || [];
+    const { refs } = supportFor(context, row.plainText, ids, event.date);
+    const evidence = evidenceRecord(context, refs);
+    if (incomplete.has(row.url)) evidence.retryAt = now + VISUAL_RETRY_MS;
+    return { reportKey: row.reportKey, evidence };
+  });
 }
 
 async function runBatch({ db, scopes, provider, active = () => true, clock = Date.now,
@@ -106,13 +135,26 @@ async function runBatch({ db, scopes, provider, active = () => true, clock = Dat
     for (const job of jobs) {
       if (!active()) return stats;
       let now = clock();
-      if (!await dao.remaining(db, scope, chinaDay(now), config.dailyLimit)) break;
-      const history = await dao.history(db, job);
+      if (job.inherited) {
+        await dao.inheritBoundPoll(db, job, now);
+        if (!job.due) continue;
+      }
+      const remaining = await dao.remaining(db, scope, chinaDay(now), config.dailyLimit);
+      if (!remaining && !job.photoChanged) continue;
       const photos = await albumSample(db, job);
       const context = albumContext(photos);
       const event = datedEvent(job.event, context);
+      const changes = await refreshPhotoEvidence(db, job, context, photos, event, comparePhotos, now, active);
+      if (changes.length && active()) {
+        const [current] = await dao.targets(db, scope, config, { projectId: job.projectId, eventId: job.eventId });
+        if (current?.fingerprint !== job.fingerprint) continue;
+        await dao.savePhotoEvidence(db, job, changes);
+      }
+      if (!remaining || !active()) continue;
+      const history = await dao.history(db, job);
       const query = buildQuery(event, history.confirmed, job.round, context);
       let accepted = [];
+      job.noQuery = !query;
       if (query && active()) {
         const startedAt = clock();
         if (chinaDay(startedAt) !== chinaDay(now) &&
@@ -129,6 +171,9 @@ async function runBatch({ db, scopes, provider, active = () => true, clock = Dat
           // to the event, and known backfills still keep their slower cadence.
           if (job.lastSuccess && accepted.some(row => !row.publishedAt || row.publishedAt >= chinaDay(job.lastSuccess))) {
             job.lastNovelAt = now;
+          }
+          if (job.lastSuccess && job.approvalAt > job.lastSuccess) {
+            job.lastNovelAt = Math.max(job.lastNovelAt, job.approvalAt);
           }
           job.round++;
           job.lastSuccess = now;

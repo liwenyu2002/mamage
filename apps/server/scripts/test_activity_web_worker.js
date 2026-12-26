@@ -52,6 +52,7 @@ function offlinePoll(t, { now, event, photos = [], lastSuccess = 0, createdAt = 
   const previous = [];
   t.mock.method(webDao, 'targets', async () => [{ ...state }]);
   t.mock.method(webDao, 'remaining', async () => 1);
+  t.mock.method(webDao, 'refreshableCandidates', async () => []);
   t.mock.method(webDao, 'history', async () => ({ previous, confirmed: [] }));
   t.mock.method(webDao, 'rejectedEditions', async (_db, job) => job.eventId === 1 ? rejected : []);
   t.mock.method(webDao, 'unseen', async (_db, _job, links) => links);
@@ -236,9 +237,16 @@ test('a charged interruption survives a restart and new photos until the 12h flo
   const sqlite = new DatabaseSync(':memory:');
   sqlite.function('UNIX_TIMESTAMP', value => Date.parse(value) / 1000);
   sqlite.function('DATE_FORMAT', (value, _format) => value);
+  sqlite.function('FROM_UNIXTIME', seconds => new Date(seconds * 1000).toISOString());
+  sqlite.function('SUBSTRING_INDEX', (value, _separator, _count) => value);
+  sqlite.function('REGEXP', (_pattern, _value) => 0);
   sqlite.exec(`
     CREATE TABLE projects (id, name, created_at, description, event_date, organization_id, unit_id, restricted_to_user_id);
-    CREATE TABLE photos (id, project_id, timeline_section_id);
+    CREATE TABLE photos (id, project_id, timeline_section_id,type DEFAULT 'image',organization_id DEFAULT 10,
+      unit_id DEFAULT 20,playback_url,url,updated_at DEFAULT '2026-06-01');
+    CREATE TABLE activity_history (id,event_id,asset_id,action,created_at);
+    CREATE TABLE activity_assets (id,event_id,state,source_url);
+    CREATE TABLE activity_web_candidates (scope_key,project_id,event_id,fingerprint,source_url);
     CREATE TABLE activity_albums (project_id, event_id, detached, section_id);
     CREATE TABLE activity_events (id, scope_key, name, event_date);
     CREATE TABLE project_timeline_sections (id, project_id, name);
@@ -247,15 +255,15 @@ test('a charged interruption survives a restart and new photos until the 12h flo
       last_success DEFAULT 0, last_novel DEFAULT 0, round_no DEFAULT 0, failures DEFAULT 0,
       PRIMARY KEY (scope_key,project_id,event_id));
     INSERT INTO projects VALUES (1,'潮汐大讲堂第十六期','2026-06-03','','2026-06-01',10,20,NULL);
-    INSERT INTO photos VALUES (1,1,NULL);
+    INSERT INTO photos(id,project_id,timeline_section_id) VALUES (1,1,NULL);
   `);
   const db = {
     async beginTransaction() { sqlite.exec('BEGIN'); },
     async commit() { sqlite.exec('COMMIT'); },
     async rollback() { sqlite.exec('ROLLBACK'); },
     async query(sql, args) {
-      if (/SELECT title,source_url|WITH numbered AS/.test(sql)) return [[]];
-      const dialect = sql.replace('LEFT(p.description,2000)', 'SUBSTR(p.description,1,2000)')
+      if (/SELECT title,source_url|WITH numbered AS|SELECT w.candidate_key AS reportKey/.test(sql)) return [[]];
+      const dialect = sql.replace('LEFT(album.description,2000)', 'SUBSTR(album.description,1,2000)')
         .replace('ON DUPLICATE KEY UPDATE', 'ON CONFLICT(scope_key,project_id,event_id) DO UPDATE SET')
         .replace(/VALUES\((\w+)\)/g, 'excluded.$1');
       const statement = sqlite.prepare(dialect);
@@ -281,7 +289,7 @@ test('a charged interruption survives a restart and new photos until the 12h flo
     assert.equal(poll().next_run, now + 24 * hour);
 
     active = true;
-    sqlite.exec('INSERT INTO photos VALUES (2,1,NULL)');
+    sqlite.exec('INSERT INTO photos(id,project_id,timeline_section_id) VALUES (2,1,NULL)');
     await run(now + 12 * hour + 5 * 60000, search);
     await run(now + 24 * hour - 1, search);
     sqlite.exec("INSERT INTO activity_events VALUES (3,'10:20','潮汐大讲堂第十六期','2026-06-01'); INSERT INTO activity_albums VALUES (1,3,0,NULL)");
@@ -294,7 +302,7 @@ test('a charged interruption survives a restart and new photos until the 12h flo
     assert.equal(poll().failures, 1);
     assert.equal(poll().last_success, now);
     assert.ok(poll().next_run > now + 36 * hour);
-    sqlite.exec('INSERT INTO photos VALUES (3,1,NULL)');
+    sqlite.exec('INSERT INTO photos(id,project_id,timeline_section_id) VALUES (3,1,NULL)');
     await run(poll().next_run - 1, search);
     assert.equal(paid, 2, 'a completed failure retains its normal backoff');
     const retryAt = poll().next_run;
@@ -376,6 +384,9 @@ test('pasting a discovered link reuses its archive and removing it keeps it out 
       assert.deepEqual((await history(db, job)).confirmed, []);
       assert.equal((await run()).searched, 0, 'creating a whole-album event must not immediately repeat the unbound search');
       now += 12 * hour;
+      assert.deepEqual(await run(), { searched: 0, added: 0, failed: 0 });
+      const [[schedule]] = await db.query('SELECT next_run FROM activity_web_polls WHERE event_id=?', [event.id]);
+      now = Number(schedule.next_run);
       assert.deepEqual(await run(), { searched: 1, added: 0, failed: 0 });
       assert.deepEqual(downloads, [url]);
       assert.deepEqual((await api('/events/' + event.id + '/candidates')).candidates, []);
@@ -609,6 +620,9 @@ test('unbound album hints survive a matching attachment, reviewed sources stay s
       await api(root + '/assets', { reportKey: item.reportKey, state: 'linked' }, 409);
       await db.query('UPDATE projects SET restricted_to_user_id=NULL WHERE id=1');
       now += 12 * hour;
+      assert.equal((await run()).searched, 0, 'keep the full unbound deadline after matching attachment');
+      const [[schedule]] = await db.query('SELECT next_run FROM activity_web_polls WHERE event_id=?', [event.id]);
+      now = Number(schedule.next_run);
       provider.search = async () => {
         await db.query('UPDATE projects SET restricted_to_user_id=7 WHERE id=1');
         return [{ url: url + '2', title, publishedAt: date }];
@@ -709,3 +723,108 @@ test('missing visual service preserves the strict text path and cannot invent al
     } finally { db.release(); }
   }, new Map(), null, new Map(), null, scopes);
 });
+
+test('whole-album bindings inherit the weekly deadline; video uploads and reapproval do not wake it',
+  activityDbTest, () => sandbox(async (pool, base) => {
+    const db = await pool.getConnection();
+    const api = apiFor(base);
+    const scopes = scopesFor({ ...config, dailyLimit: 10 });
+    const first = Date.parse('2026-06-10T01:00:00Z');
+    let now = first;
+    const queries = [];
+    const provider = { search: async query => { queries.push(query); return []; } };
+    const run = () => runBatch({ db, scopes, provider, clock: () => now });
+    try {
+      await seed(db);
+      assert.equal((await run()).searched, 1);
+      await db.query("UPDATE activity_web_polls SET round_no=3; INSERT INTO photos(id,project_id,type) VALUES(30,1,'video'),(31,1,'normal'); UPDATE photos SET playback_url='clip.mp4' WHERE id=31");
+      const [[prior]] = await db.query('SELECT next_run,last_success FROM activity_web_polls');
+      now = first + 13 * hour;
+      assert.equal((await run()).searched, 0);
+      const event = await api('/albums/1/events', { name, date });
+      assert.equal((await run()).searched, 0);
+      const [[bound]] = await db.query('SELECT * FROM activity_web_polls WHERE event_id=?', [event.id]);
+      assert.equal(bound.next_run, prior.next_run);
+      assert.equal(bound.last_success, prior.last_success);
+      assert.equal(bound.round_no, 3);
+      assert.equal(bound.last_photo, 1);
+      assert.equal(bound.quota_used, 0);
+      assert.equal(queries.length, 1);
+
+      await db.query(`INSERT INTO activity_assets(id,event_id,channel,title,source_url,url_hash,state)
+        VALUES(81,?,'其他',?,?,'81','linked');
+        INSERT INTO activity_history(event_id,actor_id,asset_id,action,created_at) VALUES(?,7,81,'linked',FROM_UNIXTIME(?/1000))`,
+      [event.id, title, url, event.id, first + 2 * hour]);
+      assert.equal((await run()).searched, 1, 'a new confirmation wakes the bound schedule after the floor');
+      const [[noticed]] = await db.query('SELECT last_novel, next_run FROM activity_web_polls WHERE event_id=?', [event.id]);
+      assert.equal(noticed.last_novel, first + 2 * hour);
+      assert.equal(noticed.next_run, now + 12 * hour);
+      assert.equal((await run()).searched, 0);
+      await db.query(`INSERT INTO activity_history(event_id,actor_id,asset_id,action,created_at)
+        VALUES(?,7,81,'excluded',FROM_UNIXTIME(?/1000)),(?,7,81,'linked',FROM_UNIXTIME(?/1000))`,
+      [event.id, now + hour, event.id, now + 2 * hour]);
+      const later = first + 40 * hour;
+      await db.query('UPDATE activity_web_polls SET next_run=? WHERE event_id=?', [later + 24 * hour, event.id]);
+      now = later;
+      assert.equal((await run()).searched, 0, 'reapproval of the same asset does not reset cadence');
+    } finally { db.release(); }
+  }, new Map(), null, new Map(), null, scopesFor(config)));
+
+test('replacement and new photos refresh existing web evidence without search quota or changing the review decision',
+  activityDbTest, () => sandbox(async (pool, base) => {
+    const db = await pool.getConnection();
+    const api = apiFor(base);
+    const scopes = scopesFor({ ...config, dailyLimit: 1 });
+    const first = Date.parse('2026-06-04T01:00:00Z');
+    let now = first, searches = 0, compares = 0, hits = [1, 11];
+    const quote = '6月1日，海岚大学举办深海科技交流日';
+    const text = quote + '。团队展示了深海实验装置，现场演示声学测量。';
+    const rows = [{ type: 'paragraph', text }, ...[1, 2].map(n => ({ type: 'image', url: url + n + '.jpg' }))];
+    const run = () => runBatch({ db, scopes, clock: () => now,
+      provider: {
+        search: async () => { searches++; return [{ title: '校园科技日侧记', url, publishedAt: date }]; },
+        verify: async () => [{ index: 0, sameEvent: true, evidence: quote }],
+      },
+      fetchArticle: async () => ({ blocks: rows }),
+      comparePhotos: async () => { compares++; return new Map([[url, hits]]); },
+    });
+    try {
+      await seed(db);
+      await db.query(`UPDATE photos SET thumb_url='first.jpg',timeline_section_id=11,capture_time='2026-06-01' WHERE id=1;
+        UPDATE project_timeline_sections SET name=IF(id=11,'课程展演','实验操作') WHERE project_id=1;
+        INSERT INTO photos(id,project_id,thumb_url,timeline_section_id,capture_time)
+          VALUES(11,1,'second.jpg',12,'2026-06-01'),(12,1,'third.jpg',12,'2026-06-01')`);
+      const event = await api('/albums/1/events', { name: '活动现场', date });
+      assert.equal((await run()).added, 1);
+      const path = '/events/' + event.id + '/candidates';
+      const [initial] = (await api(path)).candidates;
+      assert.ok(initial);
+      await db.query('UPDATE photos SET updated_at=FROM_UNIXTIME(?/1000) WHERE id=11', [first + hour]);
+      now = first + 12 * hour;
+      assert.deepEqual(await run(), { searched: 0, added: 0, failed: 0 });
+      assert.equal(compares, 2, 'same URL and photo ID with a changed version wakes local comparison');
+      const [[replacement]] = await db.query('SELECT photo_refs AS evidence FROM activity_web_photo_evidence WHERE candidate_key=?',
+        [initial.reportKey]);
+      const evidence = typeof replacement.evidence === 'string' ? JSON.parse(replacement.evidence) : replacement.evidence;
+      assert.ok(evidence.versions.includes(first + hour));
+
+      await db.query(`INSERT INTO photos(id,project_id,thumb_url,timeline_section_id,capture_time,updated_at)
+        VALUES(15,1,'new.jpg',12,'2026-06-01',FROM_UNIXTIME(?/1000))`, [first + 2 * hour]);
+      hits = [1, 15];
+      now += 5 * 60000;
+      assert.deepEqual(await run(), { searched: 0, added: 0, failed: 0 });
+      assert.equal(searches, 1);
+      assert.equal(compares, 3);
+      const [refreshed] = (await api(path)).candidates;
+      assert.equal(refreshed.reportKey, initial.reportKey);
+      assert.equal((await api('/events/' + event.id)).assets.length, 0);
+      await run();
+      assert.equal(compares, 3, 'the same photo revision is not compared again');
+      await api('/events/' + event.id + '/assets', { reportKey: initial.reportKey, state: 'excluded' });
+      await db.query("UPDATE photos SET thumb_url='replacement.jpg' WHERE id=15");
+      now += 24 * hour;
+      await run();
+      assert.equal(compares, 3, 'an excluded source is not re-compared or suggested');
+      assert.deepEqual((await api(path)).candidates, []);
+    } finally { db.release(); }
+  }, new Map(), null, new Map(), null, scopesFor(config)));

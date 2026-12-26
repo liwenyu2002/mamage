@@ -75,7 +75,7 @@ async function interruptible(signal, run) {
   finally { signal.removeEventListener('abort', abort); }
 }
 
-async function visualMatches({ scope, projectId, sectionId, photos, pages, active = () => true }, deps = {}) {
+async function visualMatches({ scope, projectId, sectionId, photos, pages, active = () => true, onIncomplete }, deps = {}) {
   const hits = new Map();
   const controller = new AbortController();
   const { signal } = controller;
@@ -128,12 +128,13 @@ async function visualMatches({ scope, projectId, sectionId, photos, pages, activ
     });
     const { matches } = await run(() => match({ scope, projectId, articles, photos: [...album.values()] }));
     if (!check()) return hits;
-    for (const { id, photoIds } of matches) {
+    for (const { id, state, photoIds } of matches) {
+      if (state === 'partial' || state === 'unavailable') onIncomplete?.(id);
       const ids = photoIds.filter(photoId => compared.has(photoId));
       // The caller decides how much weight a single verified photo can carry.
       if (ids.length) hits.set(id, ids);
     }
-  } catch { /* Unavailable visual evidence must leave text discovery usable. */ }
+  } catch { onIncomplete?.(); }
   finally { clearInterval(monitor); clearTimeout(deadline); }
   return hits;
 }
