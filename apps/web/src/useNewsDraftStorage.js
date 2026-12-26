@@ -12,19 +12,26 @@ export function serializeNewsDraft(draft) {
   return JSON.stringify({ ...draft, localDraftRevision: createClientRequestId() });
 }
 
+function sameDraftContent(previous, next) {
+  const content = draft => JSON.stringify({ ...draft, savedAt: undefined, localDraftRevision: undefined });
+  try { return content(previous) === content(next); }
+  catch { return false; } // Let storeDraft report a serialization failure.
+}
+
 // The writer is keyed by user, workspace, channel and (for WeChat) article.
 // Check the exact version read by this instance before every replacement.
 export default function useNewsDraftStorage(key, onSaved, snapshotHandle) {
   const snapshot = React.useRef(null);
   const stored = React.useRef();
   const saved = React.useRef(null);
-  const firstSnapshotFromStorage = React.useRef(false);
+  const baselinePending = React.useRef(false);
   const [failure, setFailure] = React.useState('');
 
   const readDraft = React.useCallback((initialDraft) => {
     const raw = localStorage.getItem(key);
     if (raw === null || initialDraft) {
       stored.current = raw;
+      baselinePending.current = !initialDraft;
       return { raw, draft: initialDraft || null };
     }
     // A malformed value must survive an attempted restore. Leave 'stored'
@@ -32,12 +39,14 @@ export default function useNewsDraftStorage(key, onSaved, snapshotHandle) {
     const draft = JSON.parse(raw);
     if (draft !== null && (typeof draft !== 'object' || Array.isArray(draft))) throw new Error('Invalid draft');
     stored.current = raw;
-    firstSnapshotFromStorage.current = true;
+    baselinePending.current = true;
     return { raw, draft };
   }, [key]);
 
   const storeDraft = React.useCallback(draft => {
     if (!key) return;
+    // A migration or explicit write before the first render must still be retried on failure.
+    baselinePending.current = false;
     try {
       if (localStorage.getItem(key) !== stored.current) {
         setFailure('conflict');
@@ -87,12 +96,13 @@ export default function useNewsDraftStorage(key, onSaved, snapshotHandle) {
   }, [key]);
 
   const publish = React.useCallback((draft, applyingRestore = false) => {
+    const first = baselinePending.current;
+    baselinePending.current = false;
+    // A fresh editor may publish its defaults again with a new timestamp.
+    // Compare only until the first edit, never while typing or clearing a saved draft.
+    const pristine = stored.current === null && saved.current && snapshot.current === saved.current;
     snapshot.current = draft;
-    // Simply opening the same draft in a second tab must not change savedAt
-    // and turn the first writer's next real edit into a conflict.
-    const first = firstSnapshotFromStorage.current;
-    firstSnapshotFromStorage.current = false;
-    if (first && !applyingRestore) {
+    if (!applyingRestore && (first || (pristine && sameDraftContent(saved.current, draft)))) {
       saved.current = draft;
       return;
     }

@@ -1001,6 +1001,7 @@ test('微博转工作简报保留正文标记的字面文字和图库配图顺�
 });
 
 test('新闻稿转微博确认前提示无法带入的正文配图并保留已关联图库图', async t => {
+  const weiboKey = draftBase + ':weibo';
   const news = draftWith('press_release', [testImage(7)]);
   news.channelContent.press_release.markdownText = [exampleText, '![已关联](/test-image/7)',
     '![没有绑定图库记录](/test-image/99)', '`![示例](/test-image/88)`'].join('\n\n');
@@ -1011,15 +1012,31 @@ test('新闻稿转微博确认前提示无法带入的正文配图并保留已�
   await incoming.getByText('带入 1 张图库照片。', { exact: true }).waitFor();
   const notice = incoming.getByText('有 1 张正文配图未关联可用图库照片，将略过。可从相册重新选图。', { exact: true });
   await notice.waitFor();
+  const readTarget = () => page.evaluate(key => localStorage.getItem(key), weiboKey);
+  // Stay in the preview past the writer's 350 ms autosave, then exercise the navigation flush.
+  await page.waitForTimeout(500);
+  assert.equal(await readTarget(), null, '预览来稿不能创建空白目标稿');
   await button(incoming, '取消').click();
-  assert.equal(await page.evaluate(key => localStorage.getItem(key), draftBase + ':weibo'), null);
+  assert.equal(await readTarget(), null);
+  await page.reload();
+  const material = textbox(page, '写作材料');
+  await material.waitFor();
+  assert.equal(await readTarget(), null, '取消后离开页面也不能写入空草稿');
+  const source = '仅补充材料，尚未写正文';
+  await material.fill(source);
   await switchPlatform(page, '新闻稿', 'news');
+  assert.equal(JSON.parse(await readTarget())?.formValues.sourceMaterial, source);
   const retry = await transfer(page, '微博', 'weibo', '取用新闻稿稿件', exampleTitle, exampleText);
   await button(retry, '直接编辑').click();
-  assert.match(await textbox(page, '微博正文').inputValue(), new RegExp(exampleText));
-  const drafts = await page.evaluate(keys => keys.map(key => JSON.parse(localStorage.getItem(key))), [newsKey, draftBase + ':weibo']);
+  const body = textbox(page, '微博正文');
+  assert.match(await body.inputValue(), new RegExp(exampleText));
+  const drafts = await page.evaluate(keys => keys.map(key => JSON.parse(localStorage.getItem(key))), [newsKey, weiboKey]);
   assert.equal(drafts[0].channelContent.press_release.markdownText, news.channelContent.press_release.markdownText);
   assert.deepEqual(drafts[1].channelContent.weibo.extra.deliveryPhotoIds, [7]);
+  await body.fill('');
+  await page.reload();
+  assert.equal(await body.inputValue(), '', '主动删空正文后刷新不能恢复旧稿');
+  assert.deepEqual(JSON.parse(await readTarget()).channelContent.weibo.extra.deliveryPhotoIds, [7]);
 });
 
 test('小红书话题经简报刷新后交付给微博，已删除话题不恢复，作者顺序不变', async t => {
