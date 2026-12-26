@@ -10,7 +10,6 @@ const MAX_PHOTOS = 30;
 const MAX_IMAGE_BYTES = 16 * 1024 * 1024;
 const MAX_MEDIA_BYTES = 96 * 1024 * 1024;
 const MAX_TEXT_BYTES = 512 * 1024;
-const CRC_CHUNK_BYTES = 256 * 1024;
 const FETCH_POLICY = { mode: 'same-origin', redirect: 'error', cache: 'no-store', referrerPolicy: 'no-referrer' };
 let delivering = false;
 let awaitingArchiveRelease = false;
@@ -50,22 +49,16 @@ function imageEntryStem(index) {
   return `图片/${number}${index === 0 ? '_封面' : ''}`;
 }
 
-// CRC-32 (IEEE) over bounded slices. The complete image stays in its original Blob.
+// ZIP uses CRC-32 (IEEE). Update it as the existing image stream delivers bytes.
 const crcTable = Uint32Array.from({ length: 256 }, (_, value) => {
   for (let bit = 0; bit < 8; bit++) value = (value >>> 1) ^ ((value & 1) ? 0xedb88320 : 0);
   return value;
 });
-async function crc32(blob, check) {
-  let crc = 0xffffffff;
-  check();
-  for (let offset = 0; offset < blob.size; offset += CRC_CHUNK_BYTES) {
-    const bytes = new Uint8Array(await blob.slice(offset, offset + CRC_CHUNK_BYTES).arrayBuffer());
-    check();
-    for (let index = 0; index < bytes.length; index++) {
-      crc = (crc >>> 8) ^ crcTable[(crc ^ bytes[index]) & 0xff];
-    }
+function updateCrc32(crc, bytes) {
+  for (let index = 0; index < bytes.length; index++) {
+    crc = (crc >>> 8) ^ crcTable[(crc ^ bytes[index]) & 0xff];
   }
-  return (crc ^ 0xffffffff) >>> 0;
+  return crc;
 }
 
 // ZIP32 STORE records with UTF-8 names. The delivery caps keep all sizes and offsets within ZIP32.
@@ -196,25 +189,26 @@ export async function downloadMediaDelivery({ title, body, photos, platform, wor
       const { index, count } = selections.get(id);
       try {
         check();
+        let crc = 0xffffffff;
         // The proxy URL carries its own capability, so the byte request omits the session credentials.
         const { blob, format } = await readImageFile(url, {
           ...FETCH_POLICY, credentials: 'omit', signal: controller.signal, maxBytes: MAX_IMAGE_BYTES,
-          onBytes(bytes) {
+          onBytes(bytes, chunk) {
             check();
             // Repeated entries share a read but each consumes part of the archive budget.
             mediaBytes += bytes * count;
             if (mediaBytes > MAX_MEDIA_BYTES) {
               throw Object.assign(new Error('图片合计超过 96 MiB，请减少照片后重试'), { code: 'DELIVERY_MEDIA_LIMIT' });
             }
+            crc = updateCrc32(crc, chunk);
           },
         });
-        const crc = await crc32(blob, check);
         for (let i = 0; i < count; i++) {
           check();
           done++;
           onProgress?.({ done, total: ids.length });
         }
-        return [id, { blob, format, crc }];
+        return [id, { blob, format, crc: (crc ^ 0xffffffff) >>> 0 }];
       } catch (error) {
         const message = error?.message || '读取失败';
         const failure = new Error(`第 ${index + 1} 张照片打包失败：${message}`, { cause: error });
@@ -226,8 +220,10 @@ export async function downloadMediaDelivery({ title, body, photos, platform, wor
 
     const files = [];
     for (const [name, text] of textFiles) {
-      const blob = new Blob([text]);
-      files.push({ name, blob, crc: await crc32(blob, check) });
+      check();
+      const bytes = encoder.encode(text);
+      const crc = (updateCrc32(0xffffffff, bytes) ^ 0xffffffff) >>> 0;
+      files.push({ name, blob: new Blob([bytes]), crc });
     }
     const byId = new Map(images);
     for (const [index, id] of ids.entries()) {

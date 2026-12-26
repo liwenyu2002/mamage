@@ -1,7 +1,8 @@
 import { isMediaResponse } from '../services/downloadResponse.js';
 
-async function imageFormat(blob) {
-  const bytes = new Uint8Array(await blob.slice(0, 96).arrayBuffer());
+const IMAGE_HEADER_BYTES = 96;
+
+function imageFormat(bytes) {
   const header = String.fromCharCode(...bytes);
   if (bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) return 'jpg';
   if (header.startsWith('\x89PNG\r\n\x1a\n')) return 'png';
@@ -20,10 +21,11 @@ async function imageFormat(blob) {
 
 const abortReason = signal => signal.reason ?? new DOMException('已取消读取图片', 'AbortError');
 
-async function boundedImageBlob(response, maxBytes, type, { signal, onBytes }) {
+async function readBoundedImage(response, maxBytes, type, { signal, onBytes }) {
   const reader = response.body?.getReader();
   if (!reader) throw new Error('无法流式读取配图');
   const chunks = [];
+  const header = new Uint8Array(IMAGE_HEADER_BYTES);
   let size = 0;
   const cancel = () => { reader.cancel().catch(() => {}); };
   signal?.addEventListener('abort', cancel, { once: true });
@@ -33,12 +35,15 @@ async function boundedImageBlob(response, maxBytes, type, { signal, onBytes }) {
     for (;;) {
       const { done, value } = await reader.read();
       if (signal?.aborted) throw abortReason(signal);
-      if (done) return new Blob(chunks, { type });
+      if (done) break;
+      if (size + value.byteLength > maxBytes) throw new Error('图片超过体积上限');
+      onBytes?.(value.byteLength, value);
+      if (size < header.length) header.set(value.subarray(0, header.length - size), size);
       size += value.byteLength;
-      if (size > maxBytes) throw new Error('图片超过体积上限');
-      onBytes?.(value.byteLength);
       chunks.push(value);
     }
+    const format = imageFormat(header.subarray(0, Math.min(size, header.length)));
+    return { blob: new Blob(chunks, { type }), format };
   } finally {
     signal?.removeEventListener('abort', cancel);
     cancel();
@@ -49,12 +54,14 @@ async function boundedImageBlob(response, maxBytes, type, { signal, onBytes }) {
 export async function imageFileFromResponse(response, maxBytes, options = {}) {
   const type = response.headers.get('content-type') || '';
   if (!isMediaResponse(response) || /^(?:audio\/|video\/|application\/(?:pdf|zip)\b)/i.test(type)) throw new Error('无法读取配图');
-  const blob = maxBytes == null && !options.onBytes ? await response.blob()
-    : await boundedImageBlob(response, maxBytes ?? Infinity, type, options);
-  return { blob, format: await imageFormat(blob) };
+  if (maxBytes != null || options.onBytes) return readBoundedImage(response, maxBytes ?? Infinity, type, options);
+  const blob = await response.blob();
+  const header = new Uint8Array(await blob.slice(0, IMAGE_HEADER_BYTES).arrayBuffer());
+  return { blob, format: imageFormat(header) };
 }
 
-// onBytes receives each accepted chunk size before buffering and may throw to stop the read.
+// onBytes(size, chunk) observes each accepted chunk before buffering and may throw to stop the read.
+// Treat the chunk as read-only: it is also used in the resulting Blob.
 export async function readImageFile(url, { signal, maxBytes, onBytes, ...fetchOptions } = {}) {
   const controller = new AbortController();
   const abort = () => controller.abort(abortReason(signal));

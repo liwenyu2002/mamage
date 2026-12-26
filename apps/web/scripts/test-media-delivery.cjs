@@ -166,21 +166,56 @@ test('older AbortSignal implementations support exports and cancellation without
   assert.equal(f.downloads.length, 1);
 });
 
-test('large pictures only require bounded binary reads to build a CRC-checked ZIP', async t => {
-  const photoBytes = new Uint8Array(2 * 1024 * 1024);
-  photoBytes.set(jpeg(8));
-  const f = fixture(t, { read: () => new Response(photoBytes, { headers: { 'Content-Type': 'image/jpeg' } }) });
-  const readSizes = [];
+test('split image headers and payloads form CRC-checked ZIP entries without reading image Blobs back', async t => {
+  const png = Uint8Array.from(Buffer.from(
+    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAACklEQVR4nGMAAQAABQABDQottAAAAABJRU5ErkJggg==', 'base64'));
+  const gif = Uint8Array.from(Buffer.from('R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7', 'base64'));
+  const webp = Uint8Array.from(Buffer.from('UklGRiIAAABXRUJQVlA4IBYAAAAwAQCdASoBAAEADMDOJaQAA3AAAAAA', 'base64'));
+  const images = new Map([[8, png], [3, gif], [17, webp]]);
+  const f = fixture(t, { read: id => new Response(new ReadableStream({
+    start(controller) {
+      const bytes = images.get(id);
+      for (const [start, end] of [[0, 1], [1, 5], [5, 9], [9, bytes.length]]) {
+        controller.enqueue(bytes.subarray(start, end));
+      }
+      controller.close();
+    },
+  }), { headers: { 'Content-Type': 'application/octet-stream' } }) });
   const originalRead = Blob.prototype.arrayBuffer;
-  t.mock.method(Blob.prototype, 'arrayBuffer', function () {
-    readSizes.push(this.size);
-    return originalRead.call(this);
-  });
-  assert.equal(await downloadMediaDelivery({ ...input, photos: [photos[0]] }), 1);
-  assert.ok(readSizes.length > 1, 'photo data must be checked in chunks');
-  assert.ok(Math.max(...readSizes) <= 256 * 1024, `largest binary read: ${Math.max(...readSizes)} bytes`);
+  const blobRead = t.mock.method(Blob.prototype, 'arrayBuffer', () => assert.fail('unexpected Blob reread'));
+  assert.equal(await downloadMediaDelivery(input), 3);
+  assert.equal(blobRead.mock.callCount(), 0);
   const zip = await JSZip.loadAsync(await originalRead.call(f.blobs[0]), { checkCRC32: true });
-  assert.deepEqual(await zip.file('图片/01_封面.jpg').async('uint8array'), photoBytes);
+  const names = ['图片/01_封面.png', '图片/02.gif', '图片/03.webp'];
+  assert.deepEqual(Object.keys(zip.files), ['标题.txt', '正文.txt', ...names]);
+  for (const [index, bytes] of [...images.values()].entries()) {
+    assert.deepEqual(await zip.file(names[index]).async('uint8array'), bytes);
+  }
+});
+
+test('six 16 MiB originals require a single 96 MiB read and no Blob reread', async t => {
+  const chunk = new Uint8Array(64 * 1024);
+  const selection = [8, 3, 17, 6, 21, 9].map(id => ({ id }));
+  let bytesRead = 0;
+  const f = fixture(t, { read: id => {
+    const first = chunk.slice();
+    first.set(jpeg(id));
+    let count = 0;
+    return new Response(new ReadableStream({
+      pull(controller) {
+        if (count === 256) { controller.close(); return; }
+        controller.enqueue(count === 0 ? first : chunk);
+        count++;
+        bytesRead += chunk.byteLength;
+      },
+    }));
+  } });
+  const blobRead = t.mock.method(Blob.prototype, 'arrayBuffer', () => assert.fail('unexpected Blob reread'));
+  assert.equal(await downloadMediaDelivery({ ...input, photos: selection }), selection.length);
+  assert.equal(bytesRead, 96 * 1024 * 1024);
+  assert.equal(blobRead.mock.callCount(), 0);
+  assert.deepEqual(f.requests.slice(1).map(({ path }) => path), selection.map(photo => proxy(photo.id)));
+  assert.ok(f.blobs[0].size > bytesRead, 'ZIP includes the original byte payload and metadata');
 });
 
 test('workspace denials and foreign source addresses fail the whole export', async t => {
@@ -317,6 +352,40 @@ test('pagehide cancels open image readers and allows a later export', async t =>
   assert.deepEqual(f.downloads, []);
   assert.equal(await downloadMediaDelivery({ ...input, photos: [] }), 0);
 });
+
+for (const failure of ['cancel', 'network']) {
+  const event = failure === 'cancel' ? 'cancellation' : 'network loss';
+  test(`${event} after image bytes arrive discards the partial ZIP and permits retry`, async t => {
+    const cancelled = new Set();
+    let streamError;
+    let hold = true;
+    const f = fixture(t, { read: id => {
+      if (!hold) return response(id);
+      return new Response(new ReadableStream({
+        start(controller) {
+          controller.enqueue(jpeg(id));
+          if (id === 8) streamError = () => controller.error(new TypeError('connection dropped'));
+        },
+        pull() { return new Promise(() => {}); },
+        cancel() { cancelled.add(id); },
+      }));
+    } });
+    const controller = new AbortController();
+    const progress = [];
+    const work = downloadMediaDelivery({ ...input, signal: controller.signal, onProgress: item => progress.push(item.done) });
+    await turn();
+    assert.equal(typeof streamError, 'function');
+    if (failure === 'cancel') controller.abort();
+    else streamError();
+    await assert.rejects(work, failure === 'cancel' ? { name: 'AbortError' } : /第 1 张照片.*connection dropped/);
+    assert.deepEqual(cancelled, new Set(failure === 'cancel' ? [8, 3, 17] : [3, 17]));
+    assert.deepEqual(progress, [0]);
+    assert.deepEqual(f.downloads, []);
+    assert.deepEqual(f.blobs, []);
+    hold = false;
+    assert.equal(await downloadMediaDelivery(input), 3);
+  });
+}
 
 test('existing image callers can still read with or without a per-image limit', async t => {
   t.mock.method(globalThis, 'fetch', async (_url, options) => {
