@@ -9,6 +9,15 @@ const WP_NAMESPACES = [
   'http://purl.oclc.org/ooxml/drawingml/wordprocessingDrawing',
 ];
 
+const PICTURE_NAMESPACES = [
+  'http://schemas.openxmlformats.org/drawingml/2006/picture',
+  'http://purl.oclc.org/ooxml/drawingml/picture',
+];
+const DRAWING_NAMESPACES = [
+  'http://schemas.openxmlformats.org/drawingml/2006/main',
+  'http://purl.oclc.org/ooxml/drawingml/main',
+];
+
 export function wordImagePart(target) {
   if (!target || hasAsciiControl(target) || /[?#\\]/.test(target)) return null;
   try {
@@ -87,6 +96,18 @@ function pictureDescription(node, paragraph) {
   return '';
 }
 
+function pictureRotation(node) {
+  let picture = node.parentElement;
+  while (picture && ((PICTURE_NAMESPACES.includes(picture.namespaceURI) && picture.localName === 'blipFill') ||
+      DRAWING_NAMESPACES.includes(picture.namespaceURI))) picture = picture.parentElement;
+  if (!picture || !PICTURE_NAMESPACES.includes(picture.namespaceURI) || picture.localName !== 'pic') return 0;
+  const properties = Array.from(picture.children).find(child => child.namespaceURI === picture.namespaceURI && child.localName === 'spPr');
+  const transform = Array.from(properties?.children || []).find(child => DRAWING_NAMESPACES.includes(child.namespaceURI) && child.localName === 'xfrm');
+  const raw = transform?.getAttribute('rot');
+  if (!/^-?\d{1,10}$/.test(raw || '') || Math.abs(Number(raw)) > 2147483647) return 0;
+  return (Number(raw) % 21600000 + 21600000) % 21600000 / 60000;
+}
+
 export async function extractWordImages(zip, sizes, occurrences, paragraphText) {
   const budget = { remaining: TOTAL_LIMIT };
   const assets = new Map();
@@ -105,7 +126,8 @@ export async function extractWordImages(zip, sizes, occurrences, paragraphText) 
     const altText = pictureDescription(node, paragraph);
     const nearbyText = snippet(paragraphText(paragraph) || paragraphText(paragraph.nextElementSibling) ||
       paragraphText(paragraph.previousElementSibling));
-    images.push({ number, blob, altText, nearbyText });
+    const rotation = pictureRotation(node);
+    images.push({ number, blob, altText, nearbyText, ...(rotation && { rotation }) });
   }
   return images;
 }

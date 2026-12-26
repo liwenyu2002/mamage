@@ -27,7 +27,10 @@ const wordImageRenderers = new WeakMap();
 
 // NUL is forbidden in XML text, so an imported document cannot forge these slots.
 const WORD_IMAGE_SLOT = /\0(\d+)\0/g;
-const photoMarkdown = id => `![](PHOTO:${id})`;
+function photoMarkdown(id, altText) {
+  const label = altText.replace(/&/g, '&amp;').replace(/[\\[\]]/g, '\\$&');
+  return `![${label}](PHOTO:${id})`;
+}
 const relAttr = (node, attr) => REL_NS.map(ns => node.getAttributeNS(ns, attr)).find(Boolean);
 
 const invalidWord = () => new Error('Word 文件损坏或格式不受支持');
@@ -433,7 +436,7 @@ function markdownTable(rows, headerRules = rows[0].map(() => '---')) {
   return [line(header), line(headerRules), ...body.map(line)].join('\n');
 }
 
-function renderWordBody(body, styles, numbering, links, onImage) {
+function renderWordBody(body, styles, numbering, links, onImage, imageMarkdown) {
   const listPrefix = makeListNumberer(numbering);
   let title = '';
   let omittedImages = 0;
@@ -445,9 +448,9 @@ function renderWordBody(body, styles, numbering, links, onImage) {
     return onImage?.(node, paragraph, omittedImages, visible);
   };
   let matchedImages = 0;
-  const inlineImage = (_slot, id) => {
+  const inlineImage = (_slot, number) => {
     matchedImages++;
-    return photoMarkdown(id);
+    return imageMarkdown(Number(number));
   };
   function blockWriter(target) {
     let previousList = '';
@@ -572,7 +575,7 @@ async function readWord(buffer, extractImages) {
     node.namespaceURI === PACKAGE_REL_NS && node.localName === 'Relationship');
   const links = new Map(relations.filter(node => REL_NS.some(ns => node.getAttribute('Type') === ns + '/hyperlink'))
     .map(node => [node.getAttribute('Id'), node.getAttribute('Target') || '']));
-  const render = onImage => separateBodyHeadings(renderWordBody(body, styles, numbering, links, onImage));
+  const render = (onImage, imageMarkdown) => separateBodyHeadings(renderWordBody(body, styles, numbering, links, onImage, imageMarkdown));
   if (!extractImages) return render();
 
   const imageParts = new Map();
@@ -602,11 +605,11 @@ async function readWord(buffer, extractImages) {
     if (!plainParagraphs.has(node)) plainParagraphs.set(node, wordParagraph(node, links, () => {}).plain);
     return plainParagraphs.get(node);
   });
-  const included = new Set(images.map(image => image.number));
-  const imageNumbers = new Map(occurrences.filter(({ number }) => included.has(number))
+  const descriptions = new Map(images.map(image => [image.number, image.altText]));
+  const imageNumbers = new Map(occurrences.filter(({ number }) => descriptions.has(number))
     .map(({ node, number }) => [node, number]));
   result.images = images;
-  if (images.length) wordImageRenderers.set(result, { render, imageNumbers });
+  if (images.length) wordImageRenderers.set(result, { render, imageNumbers, descriptions });
   return result;
 }
 
@@ -623,8 +626,8 @@ export function applyManuscriptImageMatches(result, matches) {
   }
   return source.render(node => {
     const number = source.imageNumbers.get(node);
-    return number === undefined ? null : parseRecordId(matches.get(number));
-  });
+    return parseRecordId(matches.get(number)) ? number : null;
+  }, number => photoMarkdown(parseRecordId(matches.get(number)), source.descriptions.get(number)));
 }
 
 function codeSpan(text) {

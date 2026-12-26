@@ -314,8 +314,8 @@ async function readEmbedded(input, matches = []) {
     const original = await manuscriptReader.readManuscript(file);
     const result = await manuscriptReader.readManuscript(file, { extractImages: true });
     const applied = manuscriptReader.applyManuscriptImageMatches(result, new Map(matches));
-    const images = await Promise.all(result.images.map(async ({ number, blob, altText, nearbyText }) => ({
-      number, type: blob.type, bytes: Array.from(new Uint8Array(await blob.arrayBuffer())), altText, nearbyText,
+    const images = await Promise.all(result.images.map(async ({ number, blob, altText, nearbyText, rotation }) => ({
+      number, type: blob.type, bytes: Array.from(new Uint8Array(await blob.arrayBuffer())), altText, nearbyText, ...(rotation && { rotation }),
     })));
     return { original, markdown: result.markdown, omittedImages: result.omittedImages, images, applied };
   }, { bytes: Buffer.from(input).toString('base64'), matches });
@@ -324,20 +324,20 @@ async function readEmbedded(input, matches = []) {
 test('Word drawings remain opt-in local files, and confirmed IDs replace their original placements', async () => {
   const sharp = createRequire(path.resolve(__dirname, '../../server/package.json'))('sharp');
   const jpeg = await sharp(pixel).jpeg().toBuffer();
-  const drawing = (type, data, description) => new ImageRun({
-    type, data, transformation: { width: 40, height: 24 },
+  const drawing = (type, data, description, rotation) => new ImageRun({
+    type, data, transformation: { width: 40, height: 24, rotation },
     altText: { title: '图片标题', description, name: description },
   });
   const doc = await Packer.toBuffer(new Document({ sections: [{ children: [
     new Paragraph({ heading: HeadingLevel.TITLE, text: '独立标题' }),
     new Paragraph({ children: [new TextRun('图前'), drawing('png', pixel, '绿色展位'), new TextRun('图后')] }),
-    new Paragraph({ children: [drawing('jpg', jpeg, '讲台'), drawing('png', pixel, '展位重用')] }),
+    new Paragraph({ children: [drawing('jpg', jpeg, '讲台'), drawing('png', pixel, '展位重用', 90)] }),
     new Paragraph({ style: 'Caption', text: '图二、图三：独立图题。' }),
     new Paragraph({ heading: HeadingLevel.HEADING_1, text: '下一节' }),
     new Paragraph({ children: [new TextRun('第一行'), new TextRun({ break: 1, text: '第二行 ' }),
       new ExternalHyperlink({ link: 'https://links.invalid/a?x=1&y=2', children: [new TextRun('会场安排')] })] }),
   ] }] }));
-  const outcome = await readEmbedded(doc, [[1, 501], [3, '503'], [2, 'https://example.invalid/photo'], [undefined, 999]]);
+  const outcome = await readEmbedded(doc, [[1, 501], [3, '501'], [2, 'https://example.invalid/photo'], [undefined, 999]]);
   const unchanged = '图前图后\n\n图二、图三：独立图题。\n\n## 下一节\n\n第一行  \n第二行 [会场安排](<https://links.invalid/a?x=1&y=2>)';
   assert.deepEqual(outcome.original, { title: '独立标题', markdown: unchanged, omittedImages: 3 });
   assert.equal(outcome.markdown, unchanged);
@@ -345,10 +345,10 @@ test('Word drawings remain opt-in local files, and confirmed IDs replace their o
   assert.deepEqual(outcome.images.map(({ bytes, ...image }) => ({ ...image, bytes: Buffer.from(bytes) })), [
     { number: 1, type: 'image/png', bytes: pixel, altText: '绿色展位', nearbyText: '图前图后' },
     { number: 2, type: 'image/jpeg', bytes: jpeg, altText: '讲台', nearbyText: '图二、图三：独立图题。' },
-    { number: 3, type: 'image/png', bytes: pixel, altText: '展位重用', nearbyText: '图二、图三：独立图题。' },
+    { number: 3, type: 'image/png', bytes: pixel, altText: '展位重用', nearbyText: '图二、图三：独立图题。', rotation: 90 },
   ]);
   assert.deepEqual(outcome.applied, { title: '独立标题', omittedImages: 1,
-    markdown: '图前\n\n![](PHOTO:501)\n\n图后\n\n![](PHOTO:503)\n\n' + unchanged.slice('图前图后\n\n'.length) });
+    markdown: '图前\n\n![绿色展位](PHOTO:501)\n\n图后\n\n![展位重用](PHOTO:501)\n\n' + unchanged.slice('图前图后\n\n'.length) });
   assert.deepEqual((await readEmbedded(doc)).applied, outcome.original);
 });
 
@@ -467,7 +467,7 @@ test('supports VML fallbacks and Strict OOXML while retaining title and table po
   const result = await readEmbedded(await zip.generateAsync({ type: 'nodebuffer' }), [[1, 41], [2, 42]]);
   assert.deepEqual(result.images.map(({ number, altText }) => [number, altText]), [[1, '旧版说明'], [2, '']]);
   assert.deepEqual(result.applied, { title: '馆内导览', omittedImages: 0,
-    markdown: '![](PHOTO:41)\n\n| 展位 |\n| --- |\n| 图位![](PHOTO:42) |' });
+    markdown: '![旧版说明](PHOTO:41)\n\n| 展位 |\n| --- |\n| 图位![](PHOTO:42) |' });
 });
 
 test('counts distinct expanded bytes against the combined media limit and reuses repeated assets', async () => {

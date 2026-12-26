@@ -57,26 +57,36 @@ function decodeThumbnail(blob, signal) {
   });
 }
 
-async function signature(blob, canvas, signal, sample) {
+async function signature(blob, canvas, signal, sample, rotation = 0) {
   const bitmap = await decodeThumbnail(blob, signal);
   try {
     signal.throwIfAborted();
     canvas.fillStyle = '#fff';
     canvas.fillRect(0, 0, SAMPLE_SIZE, SAMPLE_SIZE);
-    canvas.drawImage(bitmap, 0, 0, SAMPLE_SIZE, SAMPLE_SIZE);
+    if (rotation) {
+      const radians = rotation * Math.PI / 180;
+      const scale = 1 / (Math.abs(Math.sin(radians)) + Math.abs(Math.cos(radians)));
+      canvas.save();
+      try {
+        canvas.translate(SAMPLE_SIZE / 2, SAMPLE_SIZE / 2);
+        canvas.rotate(radians);
+        canvas.scale(scale, scale);
+        canvas.drawImage(bitmap, -SAMPLE_SIZE / 2, -SAMPLE_SIZE / 2, SAMPLE_SIZE, SAMPLE_SIZE);
+      } finally { canvas.restore(); }
+    } else canvas.drawImage(bitmap, 0, 0, SAMPLE_SIZE, SAMPLE_SIZE);
     return sample(canvas.getImageData(0, 0, SAMPLE_SIZE, SAMPLE_SIZE).data);
   } finally {
     bitmap.close();
   }
 }
 
-async function wordSignature(blob, canvas, signal) {
+async function wordSignature(blob, canvas, signal, rotation) {
   const view = new DataView(await blob.slice(0, 8).arrayBuffer());
   const png = blob.type === 'image/png' && view.byteLength === 8 &&
     view.getUint32(0) === 0x89504e47 && view.getUint32(4) === 0x0d0a1a0a;
   const jpeg = blob.type === 'image/jpeg' && view.byteLength >= 3 &&
     view.getUint16(0) === 0xffd8 && view.getUint8(2) === 0xff;
-  return png || jpeg ? signature(blob, canvas, signal, documentSample) : null;
+  return png || jpeg ? signature(blob, canvas, signal, documentSample, rotation) : null;
 }
 
 // Ask for manual selection if different pictures compete for one photo.
@@ -168,11 +178,14 @@ export async function suggestWordPhotoMatches(images, photos, { signal } = {}) {
       const blob = image?.blob;
       if (!Number.isSafeInteger(number) || number < 1 || local.has(number) || !(blob instanceof Blob) ||
           !['image/png', 'image/jpeg'].includes(blob.type) || !blob.size || blob.size > MAX_WORD_BYTES) continue;
-      local.set(number, blob);
+      const rotation = Number.isFinite(image.rotation) ? image.rotation % 360 : 0;
+      local.set(number, { blob, rotation });
     }
-    const needles = (await mapConcurrent(local, CONCURRENCY, async ([number, blob]) => {
-      if (!decoded.has(blob)) decoded.set(blob, ignoreBadImage(() => wordSignature(blob, canvas, active), active));
-      return { number, pixels: await decoded.get(blob) };
+    const needles = (await mapConcurrent(local, CONCURRENCY, async ([number, { blob, rotation }]) => {
+      if (!decoded.has(blob)) decoded.set(blob, new Map());
+      const variants = decoded.get(blob);
+      if (!variants.has(rotation)) variants.set(rotation, ignoreBadImage(() => wordSignature(blob, canvas, active, rotation), active));
+      return { number, pixels: await variants.get(rotation) };
     }, active)).filter(item => item.pixels);
     checkSession();
     if (!needles.length) return matches;

@@ -151,6 +151,16 @@ async function chooseWord(page) {
   return dialog;
 }
 
+async function mockWordPhotoPermissions(page, lookup) {
+  await page.route('**/api/photos/station-items', async route => {
+    const request = route.request();
+    assert.equal(request.method(), 'POST');
+    assert.equal(request.headers()['x-mamage-unit-id'], '82');
+    const { photoIds } = request.postDataJSON();
+    await route.fulfill({ json: { items: photoIds.flatMap(id => lookup(id) || []) } });
+  });
+}
+
 async function savedDraft(page, text) {
   await page.waitForFunction(({ key, text }) => JSON.parse(localStorage.getItem(key) || '{}')
     .channelContent?.press_release?.markdownText.includes(text), { key: draftKey, text });
@@ -191,6 +201,9 @@ test('Word 配图只在手动确认后带入原文，替换可以撤销，刷新
     id: 52, projectId: 33, url: '/api/image/52.png?ma=test', thumbUrl: '/api/image/52-thumb.png?ma=test',
   }] } }));
   await page.route('**/api/image/**', route => route.fulfill({ contentType: 'image/png', body: pixel }));
+  await mockWordPhotoPermissions(page, id => id === 52 && [{
+    id, projectId: 33, url: '/api/image/52.png?ma=fresh',
+  }]);
   await material(page).fill('此前保存的材料');
   await button(page, '直接编辑原文').click();
   await button(page, '补充材料 / 重新生成').click();
@@ -207,12 +220,14 @@ test('Word 配图只在手动确认后带入原文，替换可以撤销，刷新
   await button(dialog, '取消匹配').click();
   await dialog.getByText('未确认的 1 张配图将略过。', { exact: true }).waitFor();
   await button(dialog, '匹配图库照片 52').click();
+  await button(dialog, '取消匹配').waitFor();
   await button(dialog, '替换本稿').click();
   await dialog.waitFor({ state: 'hidden' });
   const saved = await savedDraft(page, body);
   assert.deepEqual(saved.selectedPhotos.map(item => item.id), [52]);
   assert.doesNotMatch(JSON.stringify(saved), /blob:|data:image|PHOTO:52/);
   const md = saved.channelContent.press_release.markdownText;
+  assert.match(md, /52\.png\?ma=fresh/);
   assert.ok(md.indexOf('/api/image/52.png') > md.indexOf('活动来源'));
   assert.ok(md.indexOf('/api/image/52.png') < md.indexOf('现场照片由活动组提供'));
   await button(result(page), '撤销编辑').click();
@@ -229,6 +244,7 @@ test('手机 Word 导入一键比对本稿配图，仍可更换候选、逐图�
     id, projectId: 33, url: `/api/image/${id}.png?ma=test`, thumbUrl: `/api/image/${id}-thumb.png?ma=test`,
   });
   const selected = [galleryPhoto(52), galleryPhoto(53)];
+  await mockWordPhotoPermissions(page, id => selected.find(photo => photo.id === id));
   const compared = [];
   await page.route('**/api/image/**', route => {
     const request = route.request();
@@ -274,10 +290,12 @@ test('手机 Word 导入一键比对本稿配图，仍可更换候选、逐图�
   const candidate = button(review, '匹配图库照片 53');
   assert.equal(await candidate.getAttribute('aria-pressed'), 'false');
   await candidate.click();
+  await button(review, '取消匹配').waitFor();
   assert.equal(await candidate.getAttribute('aria-pressed'), 'true');
   await button(review, '取消匹配').click();
   assert.equal(await candidate.getAttribute('aria-pressed'), 'false');
   await candidate.click();
+  await button(review, '取消匹配').waitFor();
 
   await button(dialog, '替换本稿').click();
   const saved = await savedDraft(page, body);
@@ -289,6 +307,111 @@ test('手机 Word 导入一键比对本稿配图，仍可更换候选、逐图�
   const previous = await savedDraft(page, previousText);
   assert.equal(previous.channelContent.press_release.markdownText, previousText);
   assert.deepEqual(previous.selectedPhotos.map(photo => photo.id), [52, 53, 60, 61, 62]);
+}));
+
+test('Word 配图权限撤回时不确认，重试采用新核验的本地或外部地址', async () => offlineWriter(async page => {
+  const externalUrl = 'https://gallery.example.invalid/fresh/52.png';
+  const galleryPhoto = { id: 52, projectId: 33, url: '/api/image/52.png?ma=expired' };
+  let approvedUrl, stationLookups = 0, detailLookups = 0, deniedMedia = 0;
+  await page.route(externalUrl, route => route.fulfill({ contentType: 'image/png', body: wordPhoto }));
+  await page.route('**/api/image/52.png?ma=expired', route => {
+    deniedMedia++;
+    return route.fulfill({ status: 403 });
+  });
+  await page.route('**/fixture-media/52.png', route => route.fulfill({ contentType: 'image/png', body: wordPhoto }));
+  await page.route('**/api/projects/list**', route => route.fulfill({ json: { list: [{ id: 33, projectName: '含过期照片的相册' }] } }));
+  await page.route('**/api/photos?**', route => route.fulfill({ json: { list: [galleryPhoto] } }));
+  await mockWordPhotoPermissions(page, id => {
+    assert.equal(id, 52);
+    stationLookups++;
+    return null;
+  });
+  await page.route('**/api/photos/52', route => {
+    assert.equal(route.request().method(), 'GET');
+    assert.equal(route.request().headers()['x-mamage-unit-id'], '82');
+    detailLookups++;
+    return approvedUrl
+      ? route.fulfill({ json: { id: 52, projectId: 33, url: approvedUrl } })
+      : route.fulfill({ status: 404, json: { error: 'PHOTO_NOT_FOUND' } });
+  });
+
+  const dialog = await chooseWord(page);
+  await button(dialog, '匹配图库照片').click();
+  const picker = page.getByRole('dialog', { name: '选择活动照片' });
+  await picker.getByText('含过期照片的相册', { exact: true }).click();
+  await button(picker, '选择照片 52').click();
+  await button(picker, '使用所选照片').click();
+  const candidate = button(dialog, '匹配图库照片 52');
+  await dialog.getByText('请点选对应照片，也可略过。', { exact: true }).waitFor();
+  assert.ok(deniedMedia > 0);
+  await candidate.click();
+  await dialog.getByRole('alert').getByText('这张图库照片已不可用，请更换照片或略过。').waitFor();
+  assert.equal(await candidate.getAttribute('aria-pressed'), 'false');
+  await dialog.getByText('未确认的 1 张配图将略过。', { exact: true }).waitFor();
+
+  approvedUrl = '/fixture-media/52.png';
+  await candidate.click();
+  const confirmed = dialog.getByRole('img', { name: '图 1 已确认的图库照片' });
+  await confirmed.waitFor();
+  assert.equal(new URL(await confirmed.getAttribute('src'), base).pathname, approvedUrl);
+  await button(dialog, '取消匹配').click();
+
+  approvedUrl = externalUrl;
+  await candidate.click();
+  await confirmed.waitFor();
+  assert.equal(await confirmed.getAttribute('src'), externalUrl);
+  await button(dialog, '直接编辑').click();
+  const md = (await savedDraft(page, body)).channelContent.press_release.markdownText;
+  assert.ok(md.includes(externalUrl));
+  assert.doesNotMatch(md, /ma=expired/);
+  assert.equal(stationLookups, 3);
+  assert.equal(detailLookups, 3);
+}));
+
+test('Word 手机原片按每处旋转比对，同一图库图保留两处替代文字', async () => offlineWriter(async page => {
+  const camera = await sharp(wordPhoto).jpeg({ quality: 95 }).withMetadata({ orientation: 6 }).toBuffer();
+  const upright = await sharp(camera).autoOrient().jpeg({ quality: 95 }).toBuffer();
+  const rotated = await sharp(upright).rotate(90).jpeg({ quality: 95 }).toBuffer();
+  const gallery = [52, 53].map(id => ({ id, url: `/api/image/${id}.jpg?ma=fixture` }));
+  await page.route('**/api/image/*.jpg?ma=fixture', route => route.fulfill({
+    contentType: 'image/jpeg', body: new URL(route.request().url()).pathname.endsWith('/52.jpg') ? upright : rotated,
+  }));
+  await mockWordPhotoPermissions(page, id => gallery.find(photo => photo.id === id));
+  await page.setViewportSize({ width: 390, height: 800 });
+  await page.evaluate(({ key, gallery }) => {
+    localStorage.setItem(key, JSON.stringify({ selectedPhotos: gallery, selectedChannels: ['press_release'] }));
+  }, { key: draftKey, gallery });
+  await page.reload();
+
+  function drawing(description, rotation) {
+    return new Paragraph({ children: [new ImageRun({ type: 'jpg', data: camera,
+      transformation: { width: 180, height: 120, rotation },
+      altText: { name: description, description, title: description },
+    })] });
+  }
+  const buffer = await Packer.toBuffer(new Document({ sections: [{ children: [
+    new Paragraph({ heading: HeadingLevel.TITLE, text: title }),
+    new Paragraph(body), drawing('竖拍展板', 0), new Paragraph('以下按 Word 内旋转核对。'), drawing('横置[展板] <说明> &amp;', 90),
+  ] }] }));
+  const dialog = await chooseManuscript(page, { name: fileName, mimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document', buffer });
+  await button(dialog, '用本稿 2 张照片比对').click();
+  const recommendation = dialog.getByRole('button', { name: /^匹配图库照片 / }).filter({ hasText: '相似' });
+  await recommendation.waitFor();
+  assert.equal(await recommendation.getAttribute('aria-label'), '匹配图库照片 52');
+  await button(dialog, '匹配图库照片 52').click();
+  const second = dialog.getByRole('img', { name: '文档图 2' });
+  await second.waitFor();
+  assert.equal(await second.evaluate(image => getComputedStyle(image).transform), 'matrix(0, 1, -1, 0, 0, 0)');
+  assert.equal(await recommendation.getAttribute('aria-label'), '匹配图库照片 53');
+  // The author's manual choice overrides the suggestion and uses the same photo twice.
+  await button(dialog, '匹配图库照片 52').click();
+  await dialog.getByText('文档配图 · 已确认 2/2', { exact: true }).waitFor();
+  await button(dialog, '直接编辑').click();
+  const md = (await savedDraft(page, body)).channelContent.press_release.markdownText;
+  assert.match(md, /!\[竖拍展板\]\(.*52\.jpg[^\n]*\).*以下按 Word 内旋转核对。.*!\[横置[^\n]*52\.jpg/s);
+  for (const description of ['竖拍展板', '横置[展板] <说明> &amp;']) {
+    await result(page).getByRole('img', { name: description, exact: true }).waitFor();
+  }
 }));
 
 test('空白写作台可将 Word 用作材料，手写和导入仍可使用', async () => offlineWriter(async page => {
