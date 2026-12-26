@@ -1647,7 +1647,7 @@ function WechatComposer({ currentUser, workspaceId, initialArticle = null, activ
                     title={`${b.name}（${b.type === 'imageGroup' ? '应用到组图' : replaceTarget ? '替换样式' : '点击插入 / 拖到内容块替换'}）`}
                     onClick={() => applyBlockPick(libType, b.id)}
                     drag={{ kind: 'style-block', data: { type: b.type, blockId: b.id }, ghostLabel: b.name }} />
-                  <div className="wxc-lib-block-stage" inert="" aria-hidden="true">
+                  <div className="wxc-lib-block-stage" inert aria-hidden="true">
                     <div
                       className="wxc-lib-block-scale"
                       // eslint-disable-next-line react/no-danger

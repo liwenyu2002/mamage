@@ -32,9 +32,12 @@ async function openBlockAI(page, block) {
 }
 
 async function resumeAi(page) {
-  if (!await page.getByRole('dialog', { name: 'AI 就地改稿', exact: true }).isVisible()) {
-    await page.getByRole('button', { name: /^(查看修改建议|AI 修改中|补充材料)$/ }).click();
-  }
+  const dialog = page.getByRole('dialog', { name: 'AI 就地改稿', exact: true });
+  const resume = page.getByRole('button', { name: /^(查看修改建议|AI 修改中|补充材料)$/ });
+  // Reload can finish before the editor restores an open dialog or a collapsed task.
+  await dialog.or(resume).waitFor();
+  if (!await dialog.isVisible()) await resume.click();
+  await dialog.waitFor();
 }
 
 async function waitForTitle(page, value) {
@@ -544,7 +547,8 @@ async function main() {
         assert.equal(await credits.isVisible(), false, 'review credits stay in advanced settings');
         assert.equal(await page.getByRole('button', { name: 'AI 生成结构', exact: true }).count(), 0);
         await page.getByRole('textbox', { name: '详细信息补充', exact: true }).waitFor();
-        await page.getByRole('button', { name: '文章类型', exact: true }).waitFor();
+        const articleType = page.getByRole('combobox', { name: '文章类型', exact: true });
+        await articleType.waitFor();
         await material.fill('学生进行了现场交流。');
         await page.getByRole('button', { name: '选择参考文章', exact: true }).click();
         const referenceDialog = page.getByRole('dialog').filter({ hasText: '选择参考文章' });
@@ -553,14 +557,14 @@ async function main() {
         await snapshot('wechat-reference');
         await referenceDialog.getByRole('button', { name: '使用参考', exact: true }).click();
         await page.getByRole('button', { name: '选择参考文章', exact: true }).getByText('校园交流范例', { exact: true }).waitFor();
-        await page.getByRole('button', { name: '文章类型', exact: true }).click();
+        await articleType.click();
         await page.getByRole('option', { name: '讲座交流', exact: true }).click();
         await page.waitForFunction(() => JSON.parse(localStorage.getItem('mamage.aiNewsWriter.draft.v2:900004:900003') || '{}').formValues?.contentTemplate === 'lecture');
         await page.reload();
-        await page.getByRole('button', { name: '文章类型', exact: true }).getByText('讲座交流', { exact: true }).waitFor();
+        await articleType.getByText('讲座交流', { exact: true }).waitFor();
         await page.getByRole('button', { name: '选择参考文章', exact: true }).getByText('校园交流范例', { exact: true }).waitFor();
         assert.equal(await page.getByRole('textbox', { name: '内容结构', exact: true }).count(), 0);
-        await page.getByRole('button', { name: '文章类型', exact: true }).click();
+        await articleType.click();
         await page.getByRole('option', { name: '自定义结构', exact: true }).click();
         await page.getByRole('textbox', { name: '内容结构', exact: true }).fill('导语\n现场交流\n结尾');
         await page.locator('.news-more-options > summary').click();
@@ -578,7 +582,7 @@ async function main() {
         await page.reload();
         assert.equal(await page.getByRole('textbox', { name: '内容结构', exact: true }).inputValue(), '导语\n现场交流\n结尾');
         assert.equal(await credits.isChecked(), false);
-        await page.getByRole('button', { name: '文章类型', exact: true }).getByText('校园交流模板 · 小组', { exact: true }).waitFor();
+        await articleType.getByText('校园交流模板 · 小组', { exact: true }).waitFor();
         await seedDraftOnReload(page, 'mamage.aiNewsWriter.draft.v2:900004:900003', {
           formValues: { sourceMaterial: '保留的活动材料' }, channelContent: {
             wechat_article: { title: '旧稿独立标题', markdownText: '旧稿正文没有一级标题。', photos: [] },

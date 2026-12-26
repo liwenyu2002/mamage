@@ -42,7 +42,7 @@ function FavoritesPanel({
               return <div key={fav.id} className={block ? 'wxc-fav-block' : 'wxc-fav-snippet'}>
                 <ComposerCardAction label={`插入${name}`} onClick={() => block ? onInsertBlock(block) : onInsertSnippet?.(fav)}
                   drag={block && { kind: 'style-block', data: { type: block.type, blockId: fav.refKey }, ghostLabel: name }} />
-                <div className="wxc-fav-preview-stage" inert="" aria-hidden="true">
+                <div className="wxc-fav-preview-stage" inert aria-hidden="true">
                   <div className="wxc-fav-preview-canvas" dangerouslySetInnerHTML={{ __html: preview || '' }} />
                 </div>
                 <div className="wxc-fav-block-meta">
