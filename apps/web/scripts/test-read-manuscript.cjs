@@ -141,6 +141,60 @@ test('MaMage Word round trip preserves the semantic title, its appearance, numbe
   assert.doesNotMatch(titleStyle, /<w:(?:sz|spacing)\b/);
 });
 
+test('orientation ignores malformed offsets, non-image IFD entries and metadata after JPEG scan data', () => {
+  const { jpegNeedsOrientation } = require('../src/utils/jpegOrientation.js');
+  const check = hex => jpegNeedsOrientation(Uint8Array.from(Buffer.from(hex.replaceAll(' ', ''), 'hex')).buffer);
+  const app1 = 'ffe1 0022 457869660000 ';
+  const be = '4d4d 002a 00000008 0001 0112 0003 00000001 00060000 00000000';
+  const le = '4949 2a00 08000000 0100 1201 0300 01000000 06000000 00000000';
+  assert.equal(check('ffd8 ffe0 0002 ' + app1 + be), true);
+  assert.equal(check('ffd8 ffff e0 0002 ' + app1 + le), true);
+  for (const bytes of ['ffd8', 'ffd8 ff', 'ffd8 ffe1 0000', 'ffd8 ffda 0002 ' + app1 + be,
+    'ffd8 ' + app1 + be.slice(0, 16), 'ffd8 ' + app1 + be.replace('00000008', 'fffffffc'),
+    'ffd8 ' + app1 + be.replace('0112', '011a'), 'ffd8 ' + app1 + be.replace('00060000', '00090000')]) {
+    assert.equal(check(bytes), false);
+  }
+});
+
+test('Word normalizes EXIF rotations and reflections while keeping upright JPEGs byte for byte', async () => {
+  const sharp = createRequire(path.resolve(__dirname, '../../server/package.json'))('sharp');
+  const source = sharp({ create: { width: 48, height: 24, channels: 3, background: '#e32828' } })
+    .composite([{ input: { create: { width: 24, height: 24, channels: 3, background: '#184dc8' } }, left: 24, top: 0 }]);
+  const originals = await Promise.all([1, 2, 3, 4, 5, 6, 7, 8].map(orientation =>
+    source.clone().withMetadata({ orientation }).jpeg({ quality: 96 }).toBuffer()));
+  const files = await page.evaluate(async variants => {
+    const urls = variants.map(bytes => URL.createObjectURL(new Blob([Uint8Array.from(bytes)], { type: 'image/jpeg' })));
+    const preventDownload = event => { if (event.target.download) event.preventDefault(); };
+    document.addEventListener('click', preventDownload);
+    try {
+      const doc = await manuscriptExporter.exportNewsDocx({
+        title: '手机照片',
+        html: urls.map((url, i) => `<img src="${url}" alt="配图${i + 1}">`).join(''),
+      });
+      const data = await manuscriptReader.readManuscript(new File([doc], '手机照片.docx'), { extractImages: true });
+      return Promise.all(data.images.map(async image => Array.from(new Uint8Array(await image.blob.arrayBuffer()))));
+    } finally {
+      urls.forEach(url => URL.revokeObjectURL(url));
+      document.removeEventListener('click', preventDownload);
+    }
+  }, originals.map(bytes => [...bytes]));
+  assert.equal(files.length, 8);
+  assert.deepEqual(Buffer.from(files[0]), originals[0]);
+  for (const [index, encoded] of files.entries()) {
+    const embedded = sharp(Buffer.from(encoded));
+    const { orientation = 1, width, height, format } = await embedded.metadata();
+    assert.equal(orientation, 1, 'EXIF ' + (index + 1) + ' still needs reader-side correction');
+    assert.equal(format, 'jpeg');
+    assert.deepEqual([width, height], index >= 4 ? [24, 48] : [48, 24]);
+    const reference = sharp(originals[index]).rotate();
+    const corner = async pipeline => {
+      const [red, , blue] = await pipeline.extract({ left: 6, top: 6, width: 1, height: 1 }).raw().toBuffer();
+      return red > blue ? 'red' : 'blue';
+    };
+    assert.equal(await corner(embedded), await corner(reference), 'EXIF ' + (index + 1));
+  }
+});
+
 test('Word refreshes expired gallery originals once, keeps per-placement alt, and isolates denied or unsafe sources', async t => {
   const requireServer = createRequire(path.resolve(__dirname, '../../server/package.json'));
   const sharp = requireServer('sharp');
@@ -169,6 +223,7 @@ test('Word refreshes expired gallery originals once, keeps per-placement alt, an
     }
     requested.push(url.origin === origin ? url.pathname + url.search : url.href);
     assert.equal(req.headers().authorization, undefined);
+    assert.equal(req.headers().referer, undefined);
     if (url.href === publicUrl) return route.fulfill({ contentType: 'image/png', body: publicPhoto,
       headers: { 'Access-Control-Allow-Origin': origin } });
     if (url.origin === origin && url.searchParams.get('ma') === 'fresh') {

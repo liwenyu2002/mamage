@@ -3,6 +3,7 @@ import { requestDeadline } from '../services/requestDeadline';
 import { ORIGINAL_FETCH, PHOTO_SOURCE_BATCH, galleryDeliveryUrl, galleryOriginalId, photoAddress, photoPlacementId, requestOriginalBatch } from './galleryOriginals.js';
 import { downloadBlob } from './downloadBlob.js';
 import { readImageFile } from './imageFile.js';
+import { jpegNeedsOrientation } from './jpegOrientation.js';
 import { parseNewsMarkdown } from './newsMarkdown.js';
 // src/utils/newsWordExport.js
 // 「AI 创作矩阵」把渠道生成结果（title/subtitle/markdown）导出为 Word (.docx) 的独立工具模块。
@@ -329,26 +330,31 @@ async function loadOriginals(ids, session, checkScope) {
 }
 
 async function fetchDocxImage(url, original) {
-  const { blob, format } = await readImageFile(url, original ? { ...ORIGINAL_FETCH, credentials: 'omit' } : {});
+  const { blob, format } = await readImageFile(url, {
+    ...(original ? ORIGINAL_FETCH : { referrerPolicy: 'no-referrer' }), credentials: 'omit',
+  });
   const objectUrl = URL.createObjectURL(blob);
   try {
     const image = new Image();
     image.src = objectUrl;
     await image.decode();
     const width = image.naturalWidth, height = image.naturalHeight;
-    if (['jpg', 'png', 'gif', 'bmp'].includes(format)) {
-      return { type: format, data: await blob.arrayBuffer(), width, height };
+    const jpeg = format === 'jpg';
+    if (jpeg || ['png', 'gif', 'bmp'].includes(format)) {
+      const data = await blob.arrayBuffer();
+      if (!jpeg || !jpegNeedsOrientation(data)) return { type: format, data, width, height };
     }
-    // Preserve transparency in formats that Word cannot embed directly.
-    const scale = Math.min(1, 2048 / Math.max(width, height));
+    // The browser decoder already applied EXIF. Bake that transform into
+    // JPEGs only when necessary. Keep transparency in other conversions.
+    const scale = Math.min(1, (jpeg ? 4096 : 2048) / Math.max(width, height));
     const canvas = document.createElement('canvas');
     try {
       canvas.width = Math.max(1, Math.round(width * scale));
       canvas.height = Math.max(1, Math.round(height * scale));
       canvas.getContext('2d').drawImage(image, 0, 0, canvas.width, canvas.height);
-      const png = await new Promise(resolve => canvas.toBlob(resolve, 'image/png'));
-      if (!png) throw new Error('无法转换配图');
-      return { type: 'png', data: await png.arrayBuffer(), width: canvas.width, height: canvas.height };
+      const encoded = await new Promise(resolve => canvas.toBlob(resolve, jpeg ? 'image/jpeg' : 'image/png', 0.95));
+      if (!encoded) throw new Error('无法转换配图');
+      return { type: jpeg ? 'jpg' : 'png', data: await encoded.arrayBuffer(), width: canvas.width, height: canvas.height };
     } finally { canvas.width = canvas.height = 0; }
   } finally { URL.revokeObjectURL(objectUrl); }
 }
