@@ -27,10 +27,13 @@ export function manuscriptAvailability(draft) {
   return { material, edit: material || gallery || topics || inlineImages };
 }
 
+export function escapeManuscriptBlockStarts(text) {
+  return text.replace(/^([ \t]*)([#+=-])/gm, '$1\\$2')
+    .replace(/^([ \t]*\d+)([.)])(?=[ \t]|$)/gm, '$1\\$2');
+}
+
 export function plainTextToManuscriptMarkdown(text) {
-  return text.replace(/[\\`*_[\]<>~|!&]/g, '\\$&')
-    .replace(/^([ \t]*)([#+=-])/gm, '$1\\$2')
-    .replace(/^([ \t]*\d+)([.)])(?=[ \t]|$)/gm, '$1\\$2')
+  return escapeManuscriptBlockStarts(text.replace(/[\\`*_[\]<>~|!&]/g, '\\$&'))
     // Leading indent is text here, even when Markdown would open a code block.
     .replace(/^[ \t]+(?=\S)/gm, indent => indent.replace(/ /g, '&#32;').replace(/\t/g, '&#9;'));
 }

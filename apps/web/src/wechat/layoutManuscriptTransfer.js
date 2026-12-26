@@ -1,9 +1,95 @@
 import { articleImages, changeArticleBlock } from '../utils/newsArticle';
-import { manuscriptTopics } from '../utils/manuscriptHandoff';
+import { escapeManuscriptBlockStarts, manuscriptTopics } from '../utils/manuscriptHandoff';
+import { tablePlainText } from '../utils/newsPlainText';
 import { indexArticlePhotoReferences } from '../utils/newsPhotoSelection';
 import { getMediaKind, getPhotoId, parsePhotoId } from '../utils/photoMedia';
 import { semanticLayoutExport, semanticUrl } from './layoutSemanticExport';
 import { isPlaceholderImage } from './imagePlaceholders';
+
+// Put standalone pasted tables through the same inline/link/photo checks as
+// Word tables on the canvas. Mixed imported blocks keep their omission review.
+function standaloneTable(block) {
+  if (!/^\s*<table(?:\s|>)/i.test(block?.html)) return block;
+  const template = document.createElement('template');
+  template.innerHTML = block.html.trim();
+  const table = template.content.firstChild;
+  if (table?.tagName !== 'TABLE' || table.nextSibling || table.querySelector('table')) return block;
+  for (const node of [...table.querySelectorAll('caption,thead,tbody,tfoot,tr,td,th'), table]) {
+    const tag = node.localName;
+    const spans = ['rowspan', 'colspan'].map(name => {
+      const value = node.getAttribute(name);
+      return /^\d+$/.test(value) ? ' ' + name + '="' + value + '"' : '';
+    }).join('');
+    node.replaceWith('<' + tag + spans + '>', ...node.childNodes, '</' + tag + '>');
+  }
+  return { ...block, html: template.innerHTML };
+}
+
+const photoLine = /^!\[[^\n]*\]\(PHOTO:\d+\)$/;
+const photoGroup = /^<!-- mamage-image-group [^\n]* -->$/;
+const pipeCells = line => line.trim().replace(/^\\\||\\\|$/g, '').split(/(?<!\\)\\\|/).map(s => s.trim());
+const cellBreaks = text => text.replace(/&lt;br\s*\/?&gt;/gi, ' / ');
+
+function wordTableText(source) {
+  // Layout paragraphs contain escaped table syntax. Decode only the structural
+  // tags, keeping cell contents as text, including the exporter's photo tokens.
+  const template = document.createElement('template');
+  template.innerHTML = source.replace(/&/g, '&amp;').replace(/</g, '&lt;')
+    .replace(/&amp;lt;(\/?(?:table|caption|thead|tbody|tfoot|tr|td|th)|(?:td|th)(?: (?:rowspan|colspan)="\d+"){1,2})&amp;gt;/gi, '<$1>');
+  const table = template.content.firstChild;
+  if (table?.tagName !== 'TABLE' || table.nextSibling || !table.rows.length) return source;
+  const images = [];
+  let hasText = false;
+  const text = tablePlainText(table, cell => {
+    const pieces = cell.textContent.split('\n\n').filter(part => !photoGroup.test(part));
+    return pieces.map((part, i) => {
+      if (photoLine.test(part)) { images.push(part); return part; }
+      if (part.trim()) hasText = true;
+      return (i && !photoLine.test(pieces[i - 1]) ? '\n' : '') + cellBreaks(part);
+    }).join('');
+  });
+  return hasText ? escapeManuscriptBlockStarts(text) : images.join('\n\n');
+}
+
+function layoutTableText(markdown) {
+  const text = markdown.replace(/^&lt;table&gt;[\s\S]*?&lt;\/table&gt;$/gm, wordTableText);
+  if (!text.includes('\\|')) return text;
+  const blocks = text.split('\n\n');
+  const result = [];
+  for (let i = 0; i < blocks.length; i++) {
+    const lines = blocks[i].split('\n');
+    if (!lines[0].includes('\\|')) { result.push(blocks[i]); continue; }
+    // An image card can interrupt the header or a data row. Only consume
+    // these blocks once a matching Markdown separator row confirms the table.
+    let end = i;
+    while (lines.length === 1 || lines.at(-1).split('\\|').length < lines[1].split('\\|').length) {
+      const nextPhoto = end + (photoGroup.test(blocks[end + 1]) ? 2 : 1);
+      if (!photoLine.test(blocks[nextPhoto])) break;
+      end = nextPhoto;
+      lines[lines.length - 1] += blocks[end];
+      if (blocks[end + 1] && !photoLine.test(blocks[end + 1]) && !photoGroup.test(blocks[end + 1])) {
+        const [rest, ...next] = blocks[++end].split('\n');
+        lines[lines.length - 1] += rest;
+        lines.push(...next);
+      }
+    }
+    const rule = lines[1]?.includes('\\|') && pipeCells(lines[1]);
+    if (!rule || pipeCells(lines[0]).length !== rule.length || !rule.every(cell => /^:?-+:?$/.test(cell))) {
+      result.push(blocks[i]);
+      continue;
+    }
+    i = end;
+    lines.splice(1, 1);
+    const rows = lines.map(line => {
+      const cells = pipeCells(line);
+      // A literal pipe and a delimiter can look identical after layout. Keep
+      // the whole line in that case instead of inventing a column or losing text.
+      return cellBreaks(cells.length > rule.length ? line : cells.join(' ｜ '));
+    });
+    result.push(escapeManuscriptBlockStarts(rows.join('\n')));
+  }
+  return result.join('\n\n');
+}
 
 function prepareLayout({ doc, sourceDocument }) {
   const unavailable = message => ({ markdownText: '', photos: [], message });
@@ -14,7 +100,7 @@ function prepareLayout({ doc, sourceDocument }) {
   let blocked = '';
   // A headline on the actual canvas stays as a section of the transferred article.
   const blocks = doc.map(block => block?.headingLevel === 1 && block.type !== 'imageCard' ? { ...block, headingLevel: 2 } : block);
-  const { markdown: markdownText, omissions } = semanticLayoutExport(blocks, (block, { index, imported, skip }) => {
+  const { markdown, omissions } = semanticLayoutExport(blocks.map(standaloneTable), (block, { index, imported, skip }) => {
     const url = semanticUrl(block.src, true);
     const id = getPhotoId(block) || idFor(url);
     if (block.imgStyle?.aspect || isPlaceholderImage(url) || !id || !url || getMediaKind(url) === 'video') {
@@ -31,6 +117,7 @@ function prepareLayout({ doc, sourceDocument }) {
     return changeArticleBlock({ ...block, type: 'image', href: `PHOTO:${id}` }, photo.caption).raw;
   });
   if (blocked) return unavailable(blocked);
+  const markdownText = layoutTableText(markdown);
   if (!markdownText) return { ...unavailable('排版稿还没有可转出的正文或配图。'), omissions };
   const images = articleImages(markdownText);
   if (images.length !== photos.length || images.some((image, index) => image.href !== `PHOTO:${photos[index].id}`)) {
