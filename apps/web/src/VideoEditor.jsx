@@ -6,6 +6,7 @@ import VideoTrackEditor from './VideoTrackEditor';
 import { buildOffsets, captionRange, clamp, clipDuration, clipFraming, isCaptionAtTail, renderLimitMessage, tailCaptionRange, timelineDuration, timelineItemIndex, trackClips, transcriptCaptions, videoCanvas, videoCaptionSegments } from '../../server/lib/editor_shared/videoTimeline.mjs';
 import VideoPreview from './VideoPreview';
 import useVideoRenderHistory from './useVideoRenderHistory';
+import VideoRenderPublications from './VideoRenderPublications';
 import { changedCreationReceipt, createClientRequestId } from './utils/clientRequestId';
 import { downloadBlob } from './utils/downloadBlob.js';
 import { promoteVideoPublicationDraft, videoPublicationKey } from './utils/videoPublicationDraft.mjs';
@@ -1090,12 +1091,14 @@ function ScopedVideoEditor({ userId, workspaceId, IncomingPublication, incoming,
       const project = latestDraft.current;
       const receipt = await saveProject();
       if (!receipt || signal.aborted) return;
+      const fingerprint = videoCutFingerprint(project);
       const response = await startVideoRender(receipt.id, {
-        expectedVersion: receipt.version, aspectRatio: project.aspectRatio, preset: 'veryfast', crf: 23,
+        expectedVersion: receipt.version, publicationCutFingerprint: fingerprint,
+        aspectRatio: project.aspectRatio, preset: 'veryfast', crf: 23,
         burnCaptions: canBurnCaptions && burnCaptions,
       }, scopeHeaders);
       if (signal.aborted || projectIdRef.current !== receipt.id) return;
-      const entry = { id: response.job.id, version: receipt.version, fingerprint: videoCutFingerprint(project) };
+      const entry = { id: response.job.id, version: receipt.version, fingerprint };
       const stored = rememberVideoRender(videoRenderHistoryKey(userId, workspaceId, receipt.id), entry, localRenderEntries);
       setLocalRenderEntries(stored);
       setRenderJob({ ...response.job, localCut: entry });
@@ -1371,7 +1374,7 @@ function ScopedVideoEditor({ userId, workspaceId, IncomingPublication, incoming,
         ? <PublicationPanel storageKey={videoPublicationKey(userId, workspaceId, projectId, creationKey.current)}
           offsets={offsets} sources={sources} spokenCaptions={spokenCaptions} previewCaptions={previewCaptions}
           currentCut={currentCut} currentCutLabel={currentCutLabel} IncomingPublication={IncomingPublication}
-          publicationContext={{ userId, workspaceId, projectId, incoming, activityIntent,
+          publicationContext={{ userId, workspaceId, projectId, scopeHeaders, incoming, activityIntent,
             onLoadActivityAlbum: loadActivityAlbum, loadingActivityAlbum: projectImportBusy || Boolean(aiBusy) }}
           onClose={() => setPublicationScope(null)} />
         : <Modal visible title="发布文案" footer={null} onCancel={() => setPublicationScope(null)}>
@@ -1711,7 +1714,12 @@ function ScopedVideoEditor({ userId, workspaceId, IncomingPublication, incoming,
               <span role="status">{renderedVersion ? '导出自剪辑 v' + renderedVersion : '导出版本未知'}{renderComparison}</span>
               <progress max="100" value={shownRender.progress || 0} />
               <small>{shownRender.progress || 0}% · {shownRender.stage || shownRender.status}</small>
-              {shownRender.outputUrl && !cloudRenders.accessDenied && <a href={shownRender.outputUrl} download>下载 MP4</a>}
+              {shownRender.outputUrl && !cloudRenders.accessDenied && <>
+                <a href={shownRender.outputUrl} download>下载 MP4</a>
+                {shownRender.status === 'completed' && shownRender.options?.publicationCount > 0 &&
+                  <VideoRenderPublications key={shownRender.id} jobId={shownRender.id} headers={scopeHeaders}
+                    version={renderedVersion} count={shownRender.options.publicationCount} onDenied={cloudRenders.denyHistory} />}
+              </>}
               {['queued', 'running'].includes(shownRender.status) && <button type="button" onClick={cancelRender}>取消导出</button>}
               {shownRender.error && <p>{shownRender.error}</p>}
             </>}

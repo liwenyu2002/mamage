@@ -99,8 +99,9 @@ test('edits distinguish delivery versions, preserve old copies and MP4s, and all
         return route.fulfill({ json: { project: { id: '42', version: ++version } } });
       }
       if (pathname === '/api/video-projects/42/render') {
-        const { expectedVersion } = req.postDataJSON();
+        const { expectedVersion, publicationCutFingerprint } = req.postDataJSON();
         assert.equal(expectedVersion, version);
+        assert.match(publicationCutFingerprint, /^[a-f0-9]{1,16}$/);
         renderedVersions.push(version);
         const job = { id: String(jobs.length + 1), projectId: '42', status: 'completed', progress: 100,
           outputUrl: `/cut-v${version}.mp4`, options: { projectVersion: version } };
@@ -242,6 +243,7 @@ test('云端导出历史按当前工程恢复，支持分页、撤权和迟到�
   } });
   const cachedKey = 'mamage_video_renders_v1:' + JSON.stringify(['7', '11', '42']);
   await context.addInitScript(({ draftKey, cachedKey }) => {
+    Object.defineProperty(navigator, 'clipboard', { value: { writeText: async value => { window.copied = value; } } });
     if (!localStorage.getItem(draftKey)) localStorage.setItem(draftKey, JSON.stringify({
       serverProjectId: '42', cloudVersion: 9, cloudSynced: true, name: '工程 42',
       clips: [{ id: 'opening', kind: 'blank', inPoint: 0, outPoint: 2 }],
@@ -252,8 +254,10 @@ test('云端导出历史按当前工程恢复，支持分页、撤权和迟到�
   let pageStarted;
   const pendingPage = new Promise(resolve => { pageStarted = resolve; });
   let cursorBehavior = 'success';
+  let textBehavior = 'retry';
+  const renderedCopies = [];
   const job = (id, projectId, projectVersion) => ({
-    id, projectId, projectVersion, options: { projectVersion: 9 },
+    id, projectId, projectVersion, options: { projectVersion: 9, ...(id === '124' && { publicationCount: 2 }) },
     status: 'completed', progress: 100, outputUrl: '/fixture-render-' + id + '.mp4',
   });
   await context.route('**/*', async route => {
@@ -267,6 +271,15 @@ test('云端导出历史按当前工程恢复，支持分页、撤权和迟到�
     }
     if (request.method() !== 'GET') { unexpected.push(request.method() + ' ' + url.pathname); return route.abort(); }
     if (url.pathname === '/api/video-projects') return route.fulfill({ json: { projects: [project('42'), project('43')] } });
+    if (url.pathname === '/api/video-projects/renders/124/publications') {
+      renderedCopies.push(request.headers()['x-mamage-unit-id']);
+      if (textBehavior === 'denied') return route.fulfill({ status: 403, json: { error: 'forbidden' } });
+      if (textBehavior === 'retry') return route.fulfill({ json: { items: [] } });
+      return route.fulfill({ json: { items: [
+        { platform: 'douyin', draft: { title: '抖音发布标题', body: '投票现场', topics: '#代表大会 #校园' } },
+        { platform: 'wechat', draft: { title: '代表们在闭幕会上发言', body: '发言回顾', topics: '校园' } },
+      ] } });
+    }
     const id = /^\/api\/video-projects\/(42|43)$/.exec(url.pathname)?.[1];
     if (!id) { unexpected.push(url.pathname); return route.abort(); }
     assert.equal(request.headers()['x-mamage-unit-id'], '11');
@@ -295,11 +308,29 @@ test('云端导出历史按当前工程恢复，支持分页、撤权和迟到�
   await button('查看 v9 导出').click();
   await page.getByText('导出自剪辑 v9 · 画面与当前剪辑一致').waitFor();
   assert.equal(await download.getAttribute('href'), '/fixture-render-124.mp4');
+  const copies = button('随片文案');
+  const copyDialog = page.getByRole('dialog', { name: '导出时的文案 · 剪辑 v9' });
+  assert.deepEqual(renderedCopies, []);
+  await copies.click();
+  await copyDialog.getByText('暂时无法读取这次导出的文案。').waitFor();
+  assert.equal(await copyDialog.getByRole('button', { name: '复制文案' }).count(), 0);
+  textBehavior = 'success';
+  await button('重试').click();
+  await copyDialog.getByText('代表们在闭幕会上发言').waitFor();
+  await button('复制标题').click();
+  await page.waitForFunction(() => window.copied === '代表们在闭幕会上发言');
+  await copyDialog.getByRole('button', { name: '抖音', exact: true }).click();
+  await button('复制文案').click();
+  await page.waitForFunction(() => window.copied === '投票现场\n\n#代表大会 #校园');
+  await page.keyboard.press('Escape');
+  await copyDialog.waitFor({ state: 'hidden' });
+  assert.deepEqual(renderedCopies, ['11', '11']);
   assert.equal(await button('查看 v7 导出').count(), 0);
   assert.equal(await button('查看 v8 导出').count(), 0);
   await button('查看版本未知的导出').click();
   await page.getByText('导出版本未知', { exact: true }).waitFor();
   assert.equal(await download.getAttribute('href'), '/fixture-render-123.mp4');
+  assert.equal(await copies.count(), 0);
   await Promise.all([
     page.waitForResponse(response => new URL(response.url()).searchParams.get('renderBeforeId') === '123'),
     button('加载更多导出').click(),
@@ -329,6 +360,16 @@ test('云端导出历史按当前工程恢复，支持分页、撤权和迟到�
   await history.waitFor();
   if (!(await button('查看 v9 导出').isVisible())) await history.click();
   await button('查看 v9 导出').click();
+  textBehavior = 'denied';
+  await copies.click();
+  await page.getByText('当前无法访问此工程的导出历史。').waitFor();
+  await download.waitFor({ state: 'hidden' });
+  await copyDialog.waitFor({ state: 'hidden' });
+  assert.deepEqual(renderedCopies, ['11', '11', '11']);
+  await button('重试读取历史').click();
+  await download.waitFor();
+  assert.equal(await download.getAttribute('href'), '/fixture-render-124.mp4');
+  await history.click();
   cursorBehavior = 'denied';
   await button('加载更多导出').click();
   await page.getByText('当前无法访问此工程的导出历史。').waitFor();

@@ -13,15 +13,22 @@
 .ve-publication-title input { min-width: 0; }
 .ve-publication-version { display: grid; justify-items: start; gap: 4px; }
 .ve-publication-version button,
+.ve-publication-cloud-compare button,
 .ve-publication-title button,
 .ve-publication details button { padding: 3px 8px; color: inherit; background: transparent; border: 1px solid var(--app-border, #bfc6ce); border-radius: 5px; cursor: pointer; }
 
 .ve-manuscript-source { display: flex; flex-wrap: wrap; gap: 6px; }
 .ve-manuscript-select { width: 100%; margin-bottom: 12px; padding: 8px; border: 1px solid var(--app-line); border-radius: 9px; background: var(--app-raised); color: inherit; }
 .ve-manuscript-adopt { margin-bottom: 8px; }
+.ve-publication-cloud-compare { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+.ve-publication-cloud-compare > small { grid-column: 1 / -1; }
+.ve-publication-cloud-compare > div { padding: 8px; border: 1px solid var(--app-border, #bfc6ce); border-radius: 6px; }
+.ve-publication-cloud-compare p { margin: 6px 0; max-height: 10rem; overflow: auto; overflow-wrap: anywhere; white-space: pre-wrap; }
 
 @media (max-width: 600px) {
   .ve-publication-title input { font-size: 16px; }
+  .ve-publication-cloud-compare { grid-template-columns: minmax(0, 1fr); }
+  .ve-publication-cloud-compare button,
   .ve-publication-title button,
   .ve-manuscript-adopt.mamage-button { min-height: 44px; }
 }

@@ -3,6 +3,8 @@ import { getVideoProject } from './services/videoEditorService';
 
 const EMPTY_HISTORY = { status: 'loading', jobs: [], nextBeforeId: null, loadingMore: false, error: '' };
 
+const DENIED_HISTORY = { ...EMPTY_HISTORY, status: 'error', accessDenied: true, error: '当前无法访问此工程的导出历史。' };
+
 export default function useVideoRenderHistory(projectId, generation, headers, completedRenderId) {
   const scope = React.useMemo(() => ({ projectId }), [projectId, generation, headers, completedRenderId]);
   const [history, setHistory] = React.useState(null);
@@ -36,11 +38,10 @@ export default function useVideoRenderHistory(projectId, generation, headers, co
       });
     } catch (error) {
       if (signal.aborted) return;
-      const denied = [401, 403, 404].includes(error.status);
-      setHistory(current => beforeId && !denied && current?.scope === scope
+      if ([401, 403, 404].includes(error.status)) setHistory({ ...DENIED_HISTORY, scope });
+      else setHistory(current => beforeId && current?.scope === scope
         ? { ...current, loadingMore: false, error: '暂时无法加载更多导出，请重试。' }
-        : { ...EMPTY_HISTORY, scope, status: 'error', accessDenied: denied,
-          error: denied ? '当前无法访问此工程的导出历史。' : '暂时无法读取导出历史，请重试。' });
+        : { ...EMPTY_HISTORY, scope, status: 'error', error: '暂时无法读取导出历史，请重试。' });
     } finally {
       request.busy = false;
     }
@@ -51,13 +52,22 @@ export default function useVideoRenderHistory(projectId, generation, headers, co
     const request = { scope, controller: new AbortController(), busy: false };
     requestRef.current = request;
     load(request);
-    return () => request.controller.abort();
+    return () => {
+      if (requestRef.current?.scope === scope) requestRef.current.controller.abort();
+    };
   }, [load, projectId, scope]);
 
+  const denyHistory = React.useCallback(() => {
+    const request = requestRef.current;
+    if (request?.scope !== scope) return;
+    request.controller.abort();
+    requestRef.current = { scope, controller: new AbortController(), busy: false };
+    setHistory({ ...DENIED_HISTORY, scope });
+  }, [scope]);
   const current = history?.scope === scope ? history : EMPTY_HISTORY;
   const continueHistory = () => {
     const request = requestRef.current;
     if (request?.scope === scope) load(request, current.nextBeforeId);
   };
-  return { ...current, continueHistory };
+  return { ...current, continueHistory, denyHistory };
 }

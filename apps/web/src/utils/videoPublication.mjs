@@ -1,3 +1,5 @@
+export const videoPublicationPlatforms = { wechat: '视频号', douyin: '抖音', xiaohongshu: '小红书' };
+
 function text(value) {
   return typeof value === 'string' ? value.trim() : '';
 }

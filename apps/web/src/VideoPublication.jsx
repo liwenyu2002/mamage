@@ -2,18 +2,25 @@ import React from 'react';
 import { Modal, Toast } from './ui';
 import { copyText } from './utils/clipboard';
 import { formatVideoSemanticTime } from './utils/videoTime';
-import { collectVideoPublicationEvidence, initialVideoPublicationDraft, videoPublicationText, videoPublicationTopics } from './utils/videoPublication.mjs';
+import { collectVideoPublicationEvidence, initialVideoPublicationDraft, videoPublicationPlatforms as platforms,
+  videoPublicationText, videoPublicationTopics } from './utils/videoPublication.mjs';
 import {
   readVideoPublicationState, publicationHeadIds, samePublicationHeads, saveVideoPublicationDraft,
   readVideoPublicationRecovery, writeVideoPublicationRecovery, mergePublicationVersions,
 } from './utils/videoPublicationDraft.mjs';
 import { createClientRequestId } from './utils/clientRequestId';
 import { downloadBlob } from './utils/downloadBlob';
+import { getToken } from './services/sessionToken';
 import VideoManuscriptSource from './VideoManuscriptSource';
+import useVideoPublicationSync from './hooks/useVideoPublicationSync';
 import './VideoPublication.css';
 
-const platforms = { wechat: '视频号', douyin: '抖音', xiaohongshu: '小红书' };
 const evidenceLabels = { title: '片段标题', quote: '已选原话', caption: '成片字幕' };
+const cloudStatus = {
+  loading: '正在读取云端文案…', empty: '当前平台尚无云端文案', pending: '文案已保存在本机，待同步到云端',
+  saving: '正在同步文案…', synced: '文案已同步到云端', unavailable: '云端文案暂不可用，可继续在本机编辑',
+  'local-conflict': '请先处理本机文案，再同步云端', 'too-large': '文案超过每平台 256 KiB 的云端上限，已保存在本机',
+};
 
 function range(start, end) {
   return `${formatVideoSemanticTime(start, true)}–${formatVideoSemanticTime(end, true)}`;
@@ -57,14 +64,16 @@ export default function VideoPublication({ storageKey, offsets, sources, spokenC
     [key, starting.recovery[key]?.draft || starting.stored.heads[key]?.[0]?.draft])));
   const [unsaved, setUnsaved] = React.useState(() => Object.fromEntries(
     Object.keys(starting.recovery).map(key => [key, true])));
+  const unsavedRef = React.useRef(unsaved);
   const expected = React.useRef(Object.fromEntries(Object.keys(platforms).map(key => [key,
     starting.recovery[key] ? starting.recovery[key].expected : publicationHeadIds(starting.stored, key)])));
   const unsavedPlatforms = Object.keys(unsaved);
   const [showEvidence, setShowEvidence] = React.useState(false);
   const [reviewing, setReviewing] = React.useState(false);
   const saved = drafts[platform];
+  const hasCloudContext = Boolean(publicationContext?.scopeHeaders && getToken());
   const draft = typeof saved?.body === 'string' && typeof saved.topics === 'string'
-    ? saved : { ...initialDraft, reviewedCut: currentCut };
+    ? saved : { ...initialDraft, ...(!hasCloudContext && { reviewedCut: currentCut }) };
   const title = typeof draft.title === 'string' ? draft.title : '';
   const references = Array.isArray(draft.references) ? draft.references : [];
   const previousVersions = Array.isArray(draft.previousVersions) ? draft.previousVersions : [];
@@ -75,6 +84,21 @@ export default function VideoPublication({ storageKey, offsets, sources, spokenC
   const hasUnsaved = unsavedPlatforms.length > 0;
   const remote = stored.heads[platform] || [];
   const needsChoice = stored.ok && (remote.length > 1 || !samePublicationHeads(expected.current[platform], publicationHeadIds(stored, platform)));
+  const { states, sync } = useVideoPublicationSync({
+    projectId: publicationContext?.projectId, scopeHeaders: publicationContext?.scopeHeaders,
+    workspaceId: publicationContext?.workspaceId, storageKey,
+    getLocal(target) {
+      const state = readVideoPublicationState(storageKey);
+      const [head] = state.heads[target] || [];
+      return {
+        head: head?.id, draft: head?.draft,
+        blocked: Object.hasOwn(unsavedRef.current, target) ||
+          !samePublicationHeads(expected.current[target], publicationHeadIds(state, target)),
+      };
+    },
+    adopt: (target, next) => persist(target, next, { fromCloud: true }),
+  });
+  const cloud = states[platform];
   React.useEffect(() => {
     const refresh = () => setStored(readVideoPublicationState(storageKey));
     refresh();
@@ -95,7 +119,7 @@ export default function VideoPublication({ storageKey, offsets, sources, spokenC
     return () => window.removeEventListener('beforeunload', warn);
   }, [hasUnsaved]);
 
-  function persist(target, next, resolution) {
+  function persist(target, next, { resolution = false, fromCloud = false, syncEdit = true } = {}) {
     const base = resolution ? publicationHeadIds(stored, target) : expected.current[target];
     const result = saveVideoPublicationDraft(storageKey, target, next, {
       writer, expected: base, resolveConflict: resolution,
@@ -104,23 +128,26 @@ export default function VideoPublication({ storageKey, offsets, sources, spokenC
     if (result.status === 'saved') {
       expected.current[target] = [result.id];
       writeVideoPublicationRecovery(storageKey, target, null);
-      setUnsaved(current => {
-        const remaining = { ...current };
-        delete remaining[target];
-        return remaining;
-      });
-      return true;
+      const remaining = { ...unsavedRef.current };
+      delete remaining[target];
+      unsavedRef.current = remaining;
+      setUnsaved(remaining);
+      if (fromCloud) setDrafts(current => ({ ...current, [target]: next }));
+      else if (syncEdit) sync.current?.queue(target, result.id);
+      return result.id;
     }
+    if (fromCloud) return false;
     const recovery = resolution ? drafts[target] || draft : next;
     const backedUp = writeVideoPublicationRecovery(storageKey, target, { draft: recovery, expected: expected.current[target] });
-    setUnsaved(current => ({ ...current, [target]: backedUp }));
+    unsavedRef.current = { ...unsavedRef.current, [target]: backedUp };
+    setUnsaved(unsavedRef.current);
     return false;
   }
 
-  function update(patch) {
+  function update(patch, options) {
     const next = { ...draft, ...patch };
     setDrafts(current => ({ ...current, [platform]: next }));
-    persist(platform, next);
+    persist(platform, next, options);
   }
 
   function resolve(chosen) {
@@ -131,7 +158,7 @@ export default function VideoPublication({ storageKey, offsets, sources, spokenC
       cancelText: '继续比对',
       onOk: () => {
         const next = mergePublicationVersions(chosen, [draft, ...remote.map(item => item.draft)]);
-        if (persist(platform, next, true)) setDrafts(current => ({ ...current, [platform]: next }));
+        if (persist(platform, next, { resolution: true })) setDrafts(current => ({ ...current, [platform]: next }));
       },
     });
   }
@@ -143,7 +170,8 @@ export default function VideoPublication({ storageKey, offsets, sources, spokenC
   }
 
   function close() {
-    if (!hasUnsaved) return onClose();
+    const closePanel = () => { sync.current?.flush(); onClose(); };
+    if (!hasUnsaved) return closePanel();
     const recoverable = unsavedPlatforms.every(key => unsaved[key]);
     Modal.confirm({
       title: '仍有未保存的文案',
@@ -151,7 +179,7 @@ export default function VideoPublication({ storageKey, offsets, sources, spokenC
         : '有修改只保留在页面中。关闭前可先下载备份，或继续编辑并重试保存。',
       okText: recoverable ? '保留标签页副本并关闭' : '关闭并放弃未备份修改',
       cancelText: '继续编辑',
-      onOk: onClose,
+      onOk: closePanel,
     });
   }
 
@@ -186,7 +214,7 @@ export default function VideoPublication({ storageKey, offsets, sources, spokenC
   }
 
   function copyDraft(value, message) {
-    if (!saved) update({});
+    if (!saved) update({}, { syncEdit: false });
     return copy(value, message);
   }
 
@@ -221,6 +249,32 @@ export default function VideoPublication({ storageKey, offsets, sources, spokenC
         <input aria-label="话题" value={draft.topics} onChange={event => update({ topics: event.target.value })} placeholder="#话题，可用空格分隔" />
       </label>
       <small>{[...draft.body.replace(/\s/gu, '')].length} 字 · {topicCount} 个话题</small>
+      {cloud && cloud.phase !== 'conflict' && <div className="ve-publication-version">
+        <small role="status">{cloudStatus[cloud.phase]}</small>
+        {['pending', 'unavailable', 'local-conflict', 'too-large'].includes(cloud.phase) &&
+          <button type="button" onClick={() => sync.current?.retry(platform)}>{cloud.phase === 'pending' ? '同步到云端' : '重试云同步'}</button>}
+      </div>}
+      {!publicationContext?.projectId && publicationContext?.scopeHeaders &&
+        <small role="status">文案保存在本机，工程保存到云端后可同步。</small>}
+      {cloud?.phase === 'conflict' && <section className="ve-publication-cloud-compare" aria-label="云端文案冲突">
+        <small role="status">本机文案与云端版本不同，请比对后选择。</small>
+        <div>
+          <strong>本机文案</strong>
+          {title && <p>{title}</p>}
+          <p>{output || '正文为空'}</p>
+          <button type="button" disabled={needsChoice || Object.hasOwn(unsaved, platform)}
+            onClick={() => sync.current?.choose(platform, 'local')}>保留本机并同步</button>
+        </div>
+        <div>
+          <strong>云端文案</strong>
+          {cloud.item ? <>
+            {cloud.item.draft.title && <p>{cloud.item.draft.title}</p>}
+            <p>{videoPublicationText(cloud.item.draft) || '正文为空'}</p>
+            <button type="button" disabled={needsChoice || Object.hasOwn(unsaved, platform)}
+              onClick={() => sync.current?.choose(platform, 'remote')}>采用云端文案</button>
+          </> : <p>云端暂无此平台文案。</p>}
+        </div>
+      </section>}
       {!stored.ok && <small role="status">本机草稿暂不可读，已有文案不会被覆盖。</small>}
       {hasUnsaved && <div className="ve-publication-version">
         <small role="status">{unsavedPlatforms.map(key => platforms[key]).join('、')}文案未保存到本机。</small>
