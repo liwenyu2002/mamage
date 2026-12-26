@@ -132,7 +132,7 @@ export default function useProjectDetailGallery({
     ? { q: searchKeywordTrimmed, projectId, pageSize: 200, demo: readOnly,
       headers: readOnly ? undefined : workspaceHeaders(galleryUnitId) } : null,
     [accessLost, searchKeywordTrimmed, projectId, readOnly, galleryUnitId]);
-  const albumSearch = usePhotoSearchResults(albumSearchOptions, { delay: 360 });
+  const albumSearch = usePhotoSearchResults(albumSearchOptions);
   // A completed upload or edit refreshes whichever query is on screen at that moment.
   const activeAlbumSearch = useRef(null);
   useLayoutEffect(() => {

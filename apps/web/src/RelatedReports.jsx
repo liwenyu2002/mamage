@@ -4,28 +4,14 @@ import { GlassPopoverPanel } from './components/liquid-glass/glass-popover';
 import { Button } from './ui';
 import WriteFromArticle from './WriteFromArticle';
 import { AlbumArticleReader as Reader } from './activityDialogs';
-import { activityRequest } from './activityAssetsApi';
+import { searchReports, ReportSnippet } from './ReportSearch';
 import { useNavigationState } from './useNavigation';
 import useReportReader from './useReportReader';
 import useMaxWidth from './useMaxWidth';
-import collectRelatedReports from './collectRelatedReports';
 import './RelatedReports.css';
 
 const DISPLAY = 3;
 const ALBUMS = 2;
-
-function Snippet({ query, article }) {
-  const { excerpt, summary } = article;
-  const terms = /^https?:\/\//i.test(query) ? [] : query.toLowerCase().split(/\s+/).slice(0, 6);
-  const fields = [excerpt, summary].filter(Boolean).map(s => s.replace(/\s+/g, ' ').trim());
-  const text = fields.find(value => terms.some(word => value.toLowerCase().includes(word))) || fields[0];
-  if (!text) return null;
-  const lower = text.toLowerCase();
-  const term = terms.find(word => lower.includes(word));
-  const index = term ? lower.indexOf(term) : -1;
-  return <p>{index < 0 ? text : <>{text.slice(0, index)}<mark>{text.slice(index, index + term.length)}</mark>
-    {text.slice(index + term.length)}</>}</p>;
-}
 
 export default function RelatedReports({ query, scope, onOpenAlbum, onWrite }) {
   const reportListId = React.useId();
@@ -36,11 +22,10 @@ export default function RelatedReports({ query, scope, onOpenAlbum, onWrite }) {
   // App keys the component by query and workspace. A slow or unavailable
   // report service must never delay, replace or change photo results.
   React.useEffect(() => {
-    if (!query || query.length > 8192) return;
     const controller = new AbortController();
     const { signal } = controller;
-    activityRequest(`/search?preview=1&q=${encodeURIComponent(query)}`, { signal }).then(data => {
-      if (!signal.aborted) setResults(collectRelatedReports(data.events || [], query));
+    searchReports(query, signal).then(reports => {
+      if (!signal.aborted) setResults(reports);
     }).catch(() => { if (!signal.aborted) setResults([]); });
     return () => controller.abort();
   }, [query]);
@@ -67,7 +52,7 @@ export default function RelatedReports({ query, scope, onOpenAlbum, onWrite }) {
           </div>
           <h3 id={headingId}><button type="button" aria-haspopup="dialog" title={article.title} id={controlId(article, albums[0].projectId)}
             onClick={() => read(article, albums[0].projectId)}>{article.title}</button></h3>
-          <Snippet query={query} article={article} />
+          <ReportSnippet query={query} article={article} />
           <div className="related-reports__albums" data-expanded={expanded}>
             {(expanded ? albums : albums.slice(0, ALBUMS)).map(({ projectId, title, section, sectionName }, index) =>
               <button type="button" key={`${projectId}:${section}`} onClick={() => onOpenAlbum(projectId, section)}>

@@ -5,14 +5,12 @@ import { describeSearchFailure } from './services/searchFailure';
 const idle = { list: [], phase: 'idle', page: 1, loading: false, total: null, hasMore: false, search: null, error: null };
 
 // The caller memoizes the options for a submitted query and its workspace. Null suspends the search.
-export default function usePhotoSearchResults(options, { delay = 0 } = {}) {
+export default function usePhotoSearchResults(options) {
   const [result, setResult] = React.useState(idle);
   const active = React.useRef(null);
-  const timer = React.useRef();
 
   const load = React.useCallback(async (mode = 'strict', page = 1, previousPages = []) => {
     if (!options) return;
-    clearTimeout(timer.current);
     active.current?.abort();
     const controller = new AbortController();
     active.current = controller;
@@ -45,10 +43,9 @@ export default function usePhotoSearchResults(options, { delay = 0 } = {}) {
 
   React.useEffect(() => {
     if (!options) setResult(idle);
-    else if (delay) timer.current = setTimeout(load, delay);
     else void load();
-    return () => { clearTimeout(timer.current); active.current?.abort(); };
-  }, [options, delay, load]);
+    return () => active.current?.abort();
+  }, [options, load]);
 
   const state = options && result.owner === options ? result : idle;
   const refresh = React.useCallback(async ({ keepLoadedPages = false } = {}) => {

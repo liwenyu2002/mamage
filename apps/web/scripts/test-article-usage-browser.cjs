@@ -57,7 +57,7 @@ async function bundle() {
   return { html, files: new Map(output.map(item => ['/' + item.fileName, item])) };
 }
 
-async function scenario(browser, app, { mobile = false, items = articles, replies = [{ matches }] }, check) {
+async function scenario(browser, app, { mobile = false, items = articles, photos = project.photos, replies = [{ matches }] }, check) {
   const page = await browser.newPage({ viewport: mobile ? { width: 320, height: 568 } : { width: 1280, height: 800 },
     isMobile: mobile, hasTouch: mobile, serviceWorkers: 'block' });
   const calls = [], errors = [];
@@ -78,7 +78,7 @@ async function scenario(browser, app, { mobile = false, items = articles, replie
       const asset = app.files.get(p);
       if (asset) return route.fulfill({ contentType: p.endsWith('.css') ? 'text/css' : 'text/javascript',
         body: asset.code || asset.source });
-      if (p === '/api/projects/8') return route.fulfill({ json: project });
+      if (p === '/api/projects/8') return route.fulfill({ json: { ...project, photos } });
       if (p.startsWith(api)) calls.push(p.slice(api.length));
       if (p === api + 'articles') return route.fulfill({ json: { articles: items } });
       if (p === api + 'article-photos') {
@@ -163,6 +163,30 @@ async function main() {
   const browser = await chromium.launch();
   try {
     for (const mobile of [false, true]) await scenario(browser, app, { mobile }, verifyUsage);
+    const many = Array.from({ length: 42 }, (_, i) => photo(300 + i));
+    for (const mobile of [false, true]) await scenario(browser, app, {
+      mobile, photos: many, items: [{ ...first, edition: 'early' }, { ...first, id: 2, edition: 'later' }],
+      replies: [{ matches: [{ id: 1, state: 'ready', photoIds: many.map(photo => photo.id) },
+        { id: 2, state: 'ready', photoIds: [300] }] }],
+    }, async ({ page, usage, summary, calls }) => {
+      await summary.getByText('匹配 42 张').waitFor();
+      await summary.click();
+      const rows = usage.getByRole('group');
+      assert.equal(await rows.count(), 10);
+      assert.equal(await rows.first().getByRole('button', { name: /^查看匹配依据/ }).count(), 2,
+        'the same URL with two confirmed editions must preserve both sources');
+      await usage.getByRole('button', { name: '下一页刊用照片' }).click();
+      await usage.getByText('11–20 / 42', { exact: true }).waitFor();
+      await rows.first().getByText('IMG_310.jpg', { exact: true }).waitFor();
+      const query = usage.getByRole('searchbox', { name: '筛选刊用线索' });
+      await query.fill('IMg_34');
+      assert.equal(await rows.count(), 2);
+      assert.ok(await usage.evaluate(node => node.scrollWidth <= node.clientWidth + 1));
+      await rows.first().getByRole('button', { name: '预览本册照片：IMG_340.jpg' }).click();
+      await page.getByText('1 / 2 · 文章配图').waitFor();
+      assert.equal(new URL(page.url()).searchParams.get('photoId'), '340');
+      assert.deepEqual(calls, ['articles', 'article-photos']);
+    });
     const ready = { id: 1, state: 'ready', photoIds: [101] };
     await scenario(browser, app, {
       items: [first, second], replies: [{ matches: [ready, { id: 2, state: 'unavailable', photoIds: [102] }] }],

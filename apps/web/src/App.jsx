@@ -685,7 +685,8 @@ function AppSession() {
     currentUser.permissions.includes('ai.generate')
   );
   const [reportLookup, showReportLookup, closeReportLookup] = useNavigationLayer('reportLookup', previewScope);
-  const openReportLookup = canUseMediaStudio && listRoute && previewScope && !personalView && !workspaceSwitching
+  const openReportLookup = canUseMediaStudio && libraryRoute && !routeUrl.searchParams.has('sharedFolder') &&
+    previewScope && !personalView && !workspaceSwitching && !reviewingAlbumTransfer
     ? query => showReportLookup({ query }) : null;
 
   // Keep the handoff within this visit and workspace. No article text or

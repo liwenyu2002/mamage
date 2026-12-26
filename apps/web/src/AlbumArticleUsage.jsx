@@ -1,20 +1,30 @@
 import React from 'react';
-import { ChevronDown } from 'lucide-react';
+import { ChevronDown, ChevronLeft, ChevronRight } from 'lucide-react';
 import { getOriginalFilename } from './utils/photoMedia';
 
-function photoUsage(reports) {
+const PAGE = 10;
+
+function reportSource(article) {
+  const host = article.link && new URL(article.link).hostname;
+  const media = article.sourceLabel || article.channel;
+  return [media, host !== media && host].filter(Boolean).join(' · ') || '来源未注明';
+}
+
+export function photoUsage(reports) {
   const byPhoto = new Map();
   let pending = false, partial = false, unavailable = false;
   for (const { article, result } of reports) {
     if (result.state === 'pending') pending = true;
     if (result.state === 'partial' || result.missingPhotos) partial = true;
     if (result.state === 'unavailable' || result.state === 'error') unavailable = true;
+    // Several events can cite a single publication. Keep distinct pinned
+    // editions at the same address, even when their titles still match.
+    const key = article.link ? JSON.stringify([article.link, article.edition, article.title, article.publishedAt]) : article.id;
+    const source = reportSource(article);
     for (const index of result.matched) {
       if (!byPhoto.has(index)) byPhoto.set(index, new Map());
-      // One story can be linked through several events in the same album.
       const sources = byPhoto.get(index);
-      const key = article.link || article.id;
-      if (!sources.has(key)) sources.set(key, article);
+      if (!sources.has(key)) sources.set(key, { article, source });
     }
   }
   const sequence = [...byPhoto.keys()];
@@ -27,11 +37,8 @@ function photoUsage(reports) {
   return { byPhoto, sequence, status };
 }
 
-function ReportSource({ article, onRead }) {
-  const { title, sourceLabel, channel, publishedAt, link } = article;
-  const host = link && new URL(link).hostname;
-  const media = sourceLabel || channel;
-  const source = [media, host !== media && host].filter(Boolean).join(' · ') || '来源未注明';
+function ReportSource({ article, source, onRead }) {
+  const { title, publishedAt } = article;
   return <button type="button" className="article-usage__report" aria-haspopup="dialog"
     aria-label={`查看匹配依据：${source}《${title}》${publishedAt || ''}`} title={title}
     onClick={event => onRead(article, event.currentTarget)}>
@@ -39,6 +46,50 @@ function ReportSource({ article, onRead }) {
     <span>{title}</span>
     {publishedAt && <time>{publishedAt}</time>}
   </button>;
+}
+
+export function PhotoReportSources({ entries, onRead }) {
+  return [...entries.values()].map(entry => <ReportSource key={entry.article.id} {...entry} onRead={onRead} />);
+}
+
+function UsageList({ byPhoto, sequence, photos, onPreview, onRead }) {
+  const [offset, setOffset] = React.useState(0);
+  const [query, setQuery] = React.useState('');
+  const many = sequence.length > PAGE;
+  const filtered = React.useMemo(() => {
+    const term = query.toLowerCase().trim();
+    if (!many || !term) return sequence;
+    const includes = value => value?.toLowerCase().includes(term);
+    return sequence.filter(index => includes(getOriginalFilename(photos[index])) ||
+      [...byPhoto.get(index).values()].some(({ article, source }) => includes(article.title) || includes(source)));
+  }, [byPhoto, sequence, photos, many, query]);
+  const start = offset < filtered.length ? offset : 0;
+  const end = Math.min(start + PAGE, filtered.length);
+  return <>
+    {many && <div className="article-usage__filter">
+      <input type="search" aria-label="筛选刊用线索" placeholder="文件名、报道或来源" value={query}
+        onChange={event => { setQuery(event.target.value); setOffset(0); }} />
+      <div>
+        <button type="button" aria-label="上一页刊用照片" disabled={!start}
+          onClick={() => setOffset(start - PAGE)}><ChevronLeft size={16} /></button>
+        <span role="status">{filtered.length ? `${start + 1}–${end} / ${filtered.length}` : '未找到匹配照片'}</span>
+        <button type="button" aria-label="下一页刊用照片" disabled={end === filtered.length}
+          onClick={() => setOffset(end)}><ChevronRight size={16} /></button>
+      </div>
+    </div>}
+    {filtered.slice(start, end).map((index, n) => {
+      const photo = photos[index];
+      const name = getOriginalFilename(photo) || `照片 ${start + n + 1}`;
+      return <div key={index} className="article-usage__photo" role="group" aria-label={name}>
+        <button type="button" className="article-usage__preview" aria-label={`预览本册照片：${name}`}
+          aria-haspopup="dialog" title={name} onClick={() => onPreview(index, filtered)}>
+          <img src={photo.thumbSrc} alt="" loading="lazy" decoding="async" />
+          <span>{name}</span>
+        </button>
+        <div><PhotoReportSources entries={byPhoto.get(index)} onRead={onRead} /></div>
+      </div>;
+    })}
+  </>;
 }
 
 export default function AlbumArticleUsage({ reports, photos, onPreview, onRead }) {
@@ -56,21 +107,7 @@ export default function AlbumArticleUsage({ reports, photos, onPreview, onRead }
       {expanded && <>
         <p>仅统计已确认报道与本册的同图匹配，同一张照片只计一次。匹配不代表已获授权。
           {sequence.length > 0 && '点击报道查看依据。'}</p>
-        {sequence.map((index, n) => {
-          const photo = photos[index];
-          const name = getOriginalFilename(photo) || `照片 ${n + 1}`;
-          return <div key={index} className="article-usage__photo" role="group" aria-label={name}>
-            <button type="button" className="article-usage__preview" aria-label={`预览本册照片：${name}`}
-              aria-haspopup="dialog" title={name} onClick={() => onPreview(index, sequence)}>
-              <img src={photo.thumbSrc} alt="" loading="lazy" decoding="async" />
-              <span>{name}</span>
-            </button>
-            <div>
-              {[...byPhoto.get(index).values()].map(article =>
-                <ReportSource key={article.id} article={article} onRead={onRead} />)}
-            </div>
-          </div>;
-        })}
+        <UsageList byPhoto={byPhoto} sequence={sequence} photos={photos} onPreview={onPreview} onRead={onRead} />
       </>}
     </div>
   </div>;

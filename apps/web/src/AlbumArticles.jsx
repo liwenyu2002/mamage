@@ -6,6 +6,7 @@ import { GlassPopoverPanel } from './components/liquid-glass/glass-popover';
 import { Button } from './ui';
 import { AlbumArticleReader } from './activityDialogs';
 import AlbumArticleUsage from './AlbumArticleUsage';
+import { searchReports, ReportSnippet } from './ReportSearch';
 import AlbumArticleEdit, { ArticleUndo } from './AlbumArticleEdit';
 import ArticleAlbumSuggestions, { useArticleAlbums } from './ArticleAlbumSuggestions';
 import { activityRequest, isArticleAccessDenied } from './activityAssetsApi';
@@ -44,7 +45,7 @@ function articleDetails(article) {
   return { ...article, link: publicArticleUrl(article.url || ''), meta };
 }
 
-function ArticleCard({ article, result, photos, onPreview, onRead, onRemove, relatedAlbums }) {
+function ArticleCard({ article, result, query, photos, onPreview, onRead, onRemove, relatedAlbums }) {
   const { matched } = result;
   const { link, meta } = article;
   const metaId = React.useId();
@@ -63,8 +64,9 @@ function ArticleCard({ article, result, photos, onPreview, onRead, onRemove, rel
       <span id={metaId} title={meta}>{source}
         {article.publishedAt && <>{source && ' · '}<time>{article.publishedAt}</time></>}
         {article.sectionName && ` · ${article.sectionName}`}</span>
-      <span role="status">{matchText(result)}</span>
+      {!query && <span role="status">{matchText(result)}</span>}
     </p>
+    {query && <ReportSnippet article={article} query={query} />}
     {matched.length > 0 && <div className="album-articles__photos">
       {matched.slice(0, PREVIEWS).map((index, n) => <button type="button" key={index}
         aria-label={`预览《${article.title}》配图 ${n + 1}，共 ${matched.length} 张`}
@@ -78,11 +80,11 @@ function ArticleCard({ article, result, photos, onPreview, onRead, onRemove, rel
   </article>;
 }
 
-function useArticles(projectId, enabled, reviewing, photos, revision) {
+function useArticles(projectId, enabled, reviewing, photos, revision, query) {
   const [list, setList] = React.useState({});
   const lastRead = React.useRef(null);
-  const photoIds = React.useMemo(() => enabled
-    ? photos.map(photo => `${getPhotoRecordId(photo)}:${photo.timelineSectionId ?? ''}`).join(',') : '', [enabled, photos]);
+  const photoIds = React.useMemo(() => enabled && !query
+    ? photos.map(photo => `${getPhotoRecordId(photo)}:${photo.timelineSectionId ?? ''}`).join(',') : '', [enabled, photos, query]);
 
   React.useEffect(() => {
     if (!enabled) {
@@ -92,7 +94,7 @@ function useArticles(projectId, enabled, reviewing, photos, revision) {
     }
     // Restore the list and its permissions together, only after validating the cache.
     const last = lastRead.current;
-    if (last?.projectId === projectId && last.revision === revision && last.photoIds === photoIds && last.until > Date.now()) {
+    if (last?.projectId === projectId && last.query === query && last.revision === revision && last.photoIds === photoIds && last.until > Date.now()) {
       setList(last.list);
       return;
     }
@@ -103,7 +105,18 @@ function useArticles(projectId, enabled, reviewing, photos, revision) {
     let until;
     setList({});
     return pollWhileVisible(async signal => {
-      if (!next) {
+      // A filtered photo page is never the album manifest. Read only the
+      // matching reports and locate photos on demand in the article reader.
+      if (query) {
+        const reports = await searchReports(query, signal, projectId);
+        if (signal.aborted) return null;
+        const articles = reports.flatMap(({ article, albums }) => {
+          const album = albums.find(item => String(item.projectId) === String(projectId));
+          return album ? [articleDetails({ ...article, sectionName: album.sectionName })] : [];
+        });
+        next = { projectId, articles, query };
+        setList(next);
+      } else if (!next) {
         const { articles: items, canReview, canSuggestAlbums, pendingWeb, editableEvents = [] } =
           await activityRequest(root + 'articles', { signal });
         if (signal.aborted) return null;
@@ -113,7 +126,7 @@ function useArticles(projectId, enabled, reviewing, photos, revision) {
         setList(next);
         until = Date.now() + 21 * 60_000; // Allow a final read after the server's 20-minute limit.
       }
-      if (next.articles.length) {
+      if (!query && next.articles.length) {
         const data = await activityRequest(root + 'article-photos', { signal }).catch(error => {
           // A previous album may still be using both workers. Respect other rate limits.
           if (error.status === 429 && error.details?.error === 'MATCH_BUSY') return { pending: true };
@@ -129,13 +142,13 @@ function useArticles(projectId, enabled, reviewing, photos, revision) {
         next = { ...next, matches: new Map(data.matches.map(row => [String(row.id), row])) };
         setList(next);
       }
-      lastRead.current = { projectId, photoIds, revision, list: next, until: Date.now() + 60_000 };
+      lastRead.current = { projectId, photoIds, revision, query, list: next, until: Date.now() + 60_000 };
       return null;
     }, null, error => {
       if (isArticleAccessDenied(error)) setList({ failed: true });
       else setList(prev => ({ ...prev, failed: true }));
     });
-  }, [projectId, enabled, reviewing, photoIds, revision]);
+  }, [projectId, enabled, reviewing, photoIds, revision, query]);
   return list;
 }
 
@@ -144,12 +157,12 @@ function ArticleList({ list, reports, photos, onPreview, onReview, onRead, onEdi
   const relatedAlbums = useArticleAlbums(list.projectId, list.canSuggestAlbums, articles);
   if (!articles) return <p role="status">{failed ? '文章暂时无法加载' : '加载中…'}</p>;
   if (!articles.length) return <p className="album-articles__empty">
-    <span role="status">暂无相关文章</span>
+    <span role="status">{list.query ? '本册没有匹配的报道' : '暂无相关文章'}</span>
     {canReview === true && onReview && <Button size="small" aria-haspopup="dialog" onClick={onReview}>查找报道</Button>}
   </p>;
   return <>
-    <AlbumArticleUsage reports={reports} photos={photos} onPreview={onPreview} onRead={onRead} />
-    {reports.map(({ article, result }) => <ArticleCard key={article.id} article={article} photos={photos} onRead={onRead}
+    {!list.query && <AlbumArticleUsage reports={reports} photos={photos} onPreview={onPreview} onRead={onRead} />}
+    {reports.map(({ article, result }) => <ArticleCard key={article.id} query={list.query} article={article} photos={photos} onRead={onRead}
       relatedAlbums={relatedAlbums}
       onRemove={canReview === true && list.editableEvents.some(item => item.id === article.eventId) ? onEdit : null}
       result={result} onPreview={onPreview} />)}
@@ -159,7 +172,7 @@ function ArticleList({ list, reports, photos, onPreview, onReview, onRead, onEdi
   </>;
 }
 
-export default function AlbumArticles({ projectId, scope, compact, photos, onPreview, previewing, reviewing, toggleRef, onReview, onWrite }) {
+export default function AlbumArticles({ projectId, scope, compact, query, photos, onPreview, previewing, reviewing, toggleRef, onReview, onWrite }) {
   const id = React.useId();
   const [manualOpen, setOpen] = useNavigationState('articleRail', null);
   const [visit, openReader, closeReader] = useNavigationLayer('albumReader', scope);
@@ -167,9 +180,9 @@ export default function AlbumArticles({ projectId, scope, compact, photos, onPre
   const [removed, setRemoved] = React.useState(null);
   const [revision, refresh] = React.useReducer(n => n + 1, 0);
   const opener = React.useRef(null);
-  const automatic = manualOpen == null && !compact && photos.length > 0;
+  const automatic = manualOpen == null && !compact && Boolean(query || photos.length);
   const enabled = !reviewing && (automatic || manualOpen === true || visit?.projectId === projectId);
-  const list = useArticles(projectId, enabled, reviewing, photos, revision);
+  const list = useArticles(projectId, enabled, reviewing, photos, revision, query);
   const reading = enabled && visit?.projectId === projectId && list.articles?.find(item => item.id === visit.assetId);
   React.useEffect(() => {
     if (enabled && visit && !reading && (list.articles || list.failed)) closeReader();
@@ -270,6 +283,6 @@ export default function AlbumArticles({ projectId, scope, compact, photos, onPre
     {editing && <AlbumArticleEdit {...editing} projectId={projectId} onSaved={saved}
       onClose={stale => { setEditing(null); if (stale) refresh(); }} />}
     {reading && <AlbumArticleReader key={reading.id} projectId={projectId} article={reading}
-      matchImage={matchImage} previewing={previewing} onWrite={onWrite} onRefreshMatches={refresh} visit={visit} onClose={closeReader} />}
+      matchImage={query ? undefined : matchImage} locateMatchedPhotos={Boolean(query)} previewing={previewing} onWrite={onWrite} onRefreshMatches={refresh} visit={visit} onClose={closeReader} />}
   </>;
 }

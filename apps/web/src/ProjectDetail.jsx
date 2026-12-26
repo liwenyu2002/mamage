@@ -38,6 +38,7 @@ import AlbumFormModal from './AlbumFormModal';
 import AlbumActionBar from './AlbumActionBar';
 import AlbumFunctionsPopover from './AlbumFunctionsPopover';
 import AlbumArticles from './AlbumArticles';
+import AlbumSearchInput from './AlbumSearchInput';
 import AlbumTimelineRail from './AlbumTimelineRail';
 import AlbumSelectionBar from './AlbumSelectionBar';
 import AlbumRecommendationReview from './AlbumRecommendationReview';
@@ -3982,14 +3983,7 @@ function ProjectDetailInner({
             <SearchScopeHeading title={searchKeywordTrimmed || '当前相册内检索'}
               description={searchKeywordTrimmed ? '当前相册内检索' : undefined} />
             {!onFocusHeaderSearch && <div className="detail-search-row">
-              <Input
-              className="detail-search-input"
-              value={searchKeyword}
-              onChange={setSearchKeyword}
-              placeholder="描述画面、人物或质量要求"
-              prefix={<IconSearch />}
-              showClear />
-            
+              <AlbumSearchInput query={searchKeyword} entryKey={route.entry.key} onSubmit={setSearchKeyword} />
               <Button
               className="detail-search-close"
               icon={<IconClose />}
@@ -4105,9 +4099,10 @@ function ProjectDetailInner({
         canSelect={canSelectRecommendations} onExit={exitRecommendationReview} />}
 
       <div className="detail-gallery-layout">
-      {activityProjectId && !detailSearchVisible && !recommendationReview &&
+      {activityProjectId && (!detailSearchVisible || searchKeywordTrimmed) && !albumSearch.unconfirmed && !recommendationReview &&
         !selectingGallery && !uploadMode && !onlyOwnUploads && mediaFilter !== 'video' &&
-        <AlbumArticles key={`${activityProjectId}:${shareUnitId}:${currentUser.id}:${compactArticles}`}
+        <AlbumArticles key={`${activityProjectId}:${shareUnitId}:${currentUser.id}:${compactArticles}:${searchKeywordTrimmed}`}
+          query={searchKeywordTrimmed}
           compact={compactArticles} previewing={viewerVisible} reviewing={Boolean(activityAssetsFrom)} toggleRef={articlesToggleRef}
           onReview={() => setActivityAssetsFrom('articles')}
           scope={reportScope} onWrite={onWriteReport}

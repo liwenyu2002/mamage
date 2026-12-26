@@ -728,6 +728,68 @@ async function main() {
       assert.equal(await input.inputValue(), '');
       await page.locator('.detail-gallery').waitFor();
     },
+    async albumReportSearch(page) {
+      const requests = [];
+      const album = { projectId: 1, title: 'Campus Album' };
+      const report = { id: 81, title: '社团专访', url: 'https://example.org/news/81', excerpt: '青舟社成员参观了实验室。' };
+      await page.route('**/api/photos/search?**', route => route.fulfill({ json: { list: [], total: 0 } }));
+      await page.route('**/api/activity-assets/search?**', route => {
+        const params = new URL(route.request().url()).searchParams;
+        requests.push([params.get('q'), params.get('projectId'), params.get('preview')]);
+        return route.fulfill({ json: { events: params.get('q') !== '青舟社' ? [] : [
+          { id: 80, name: '开放日', albums: [album], reports: [report] },
+          { id: 90, name: '开放日', albums: [{ ...album, projectId: 2 }],
+            reports: [{ ...report, id: 91, title: '别册同名报道' }] },
+        ] } });
+      });
+      await page.route('**/api/activity-assets/albums/1/articles/81', route => route.fulfill({ json: {
+        blocks: [{ type: 'paragraph', text: '成员们交流了项目进展。' }],
+      } }));
+      let lookups = 0;
+      await page.route('**/api/activity-assets/albums/1/article-photos**', route => {
+        lookups++;
+        return route.fulfill({ json: { matches: {} } });
+      });
+      await page.goto(base + '/?projectId=1');
+      await page.locator('.detail-gallery').waitFor();
+      const input = page.locator('.mamage-nav-search-input');
+      await input.fill('青舟社');
+      await page.getByRole('button', { name: '按报道找相册' }).waitFor();
+      await input.press('Enter');
+      const result = page.getByRole('button', { name: report.title, exact: true });
+      await result.waitFor();
+      assert.deepEqual(requests, [['青舟社', '1', '1']]);
+      assert.equal(await page.getByText('别册同名报道').count(), 0);
+      assert.equal(await page.locator('.report-snippet mark').innerText(), '青舟社');
+      await result.click();
+      await page.getByText('成员们交流了项目进展。').waitFor();
+      await page.getByRole('button', { name: '用于写稿' }).waitFor();
+      await page.goBack();
+      await page.getByText('成员们交流了项目进展。').waitFor({ state: 'detached' });
+      await result.waitFor();
+      assert.equal(await input.inputValue(), '青舟社');
+      assert.equal(lookups, 0, 'Reading an album search result must not start a batch match on filtered photos');
+      const inline = page.locator('.detail-search-input input');
+      await inline.dispatchEvent('compositionstart');
+      await inline.fill('jie');
+      await inline.press('Enter');
+      await inline.fill('结束');
+      await inline.dispatchEvent('compositionend');
+      await inline.press('Enter');
+      await result.waitFor({ state: 'detached' });
+      await page.waitForFunction(() => new URL(location.href).searchParams.get('q') === '结束');
+      await page.waitForLoadState('networkidle');
+      assert.deepEqual(requests.slice(1), [['结束', '1', '1']]);
+      await page.setViewportSize({ width: 390, height: 844 });
+      await page.goto(base + '/?projectId=1&q=' + encodeURIComponent('青舟社'));
+      const articles = page.getByRole('button', { name: '相关文章', exact: true });
+      await articles.waitFor();
+      assert.equal(await articles.getAttribute('aria-expanded'), 'false');
+      assert.equal(requests.length, 2, 'The mobile rail waits for an explicit open');
+      await articles.click();
+      await result.waitFor();
+      assert.deepEqual(requests.slice(2), [['青舟社', '1', '1']]);
+    },
     async searchWorkspaceBootstrap(page) {
       for (const mode of ['known', 'legacy', 'workspace-unavailable']) {
         let releaseLookup, sawLookup;
