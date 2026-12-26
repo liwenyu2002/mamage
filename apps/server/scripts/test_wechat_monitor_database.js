@@ -1,14 +1,16 @@
-// Explicitly opt-in, loopback-only integration checks. Never points at production.
+// npm run test:workspace:isolated -- test_wechat_monitor_database
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
-if (process.env.MAMAGE_WECHAT_MONITOR_DB_TEST !== '1') throw Error('Set MAMAGE_WECHAT_MONITOR_DB_TEST=1 to test the isolated monitor database');
-const settings = JSON.parse(fs.readFileSync(path.resolve(__dirname, '../../../.local/news-live-backend-20261025/sandbox.private.json'), 'utf8'));
-if (settings.database !== 'mamage_news_sandbox') throw Error('Refusing a non-sandbox database');
-const testDatabase = 'mamage_wechat_monitor_test_' + crypto.randomBytes(6).toString('hex');
-Object.assign(process.env, { DB_HOST: '127.0.0.1', DB_PORT: '13362', DB_USER: 'news_sandbox', DB_PASSWORD: settings.password,
-  DB_NAME: testDatabase, JWT_SECRET: settings.jwt, ORGANIZATION_UNITS_ACTIVE: '1', WECHAT_MONITOR_ENABLED: '0' });
+const { test } = require('node:test');
+const mysql = require('mysql2/promise');
+const { mysqlFixtureOptions } = require('../../../scripts/verify-workspace-db.cjs');
+
+const options = mysqlFixtureOptions();
+const testDatabase = options.database;
+process.env.ORGANIZATION_UNITS_ACTIVE = '1';
+process.env.WECHAT_MONITOR_ENABLED = '0';
 const { pool } = require('../db');
 const { makeStore, scopeFor } = require('../lib/wechat_monitor_store');
 const { createWorker } = require('../lib/wechat_monitor_worker');
@@ -31,14 +33,9 @@ function rawAnalysis(article, candidates) {
     seriesCandidates: [{ name: '观察计划', confidence: 0.9, evidence: ['观察计划'] }],
     related: candidates.slice(0, 1).map(other => ({ articleId: other.id, kind: 'writing_pattern', summary: '两篇均以问题引入行动，适用于实践活动叙述。', ownEvidence: [quote], otherEvidence: [quote] })) };
 }
-async function main() {
-  const mysql = require('mysql2/promise');
-  administration = await mysql.createConnection({ socketPath: path.resolve(__dirname, '../../../.local/news-live-backend-20261025/mysql.sock'),
-    user: 'root', password: settings.rootPassword });
-  await administration.query(`CREATE DATABASE ${testDatabase} CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci`);
-  await administration.query(`GRANT ALL ON ${testDatabase}.* TO 'news_sandbox'@'127.0.0.1'`);
-  const migration = await mysql.createConnection({ host: '127.0.0.1', port: 13362, user: 'news_sandbox', password: settings.password,
-    database: testDatabase, multipleStatements: true });
+async function main(t) {
+  t.after(() => pool.end());
+  const migration = await mysql.createConnection(options);
   try {
     await migration.query(fs.readFileSync(path.join(__dirname, 'migrations/20261025_001_wechat_monitor.sql'), 'utf8'));
     await migration.query('CREATE TABLE ai_jobs (id BIGINT PRIMARY KEY AUTO_INCREMENT,status VARCHAR(16) NOT NULL)');
@@ -84,11 +81,12 @@ async function main() {
     worker = createWorker(workerOptions);
     await store.enqueueFetch(account, 'https://mp.weixin.qq.com/s/transient');
     await store.enqueueFetch(account, 'https://mp.weixin.qq.com/s/challenge');
-    const engine2 = createWorker({ pool, clock: () => now, isLeader: () => true, canDispatch: () => true, fetchPage: async () => { throw Error('A second worker must not fetch while the lock is owned'); } });
+    const unexpectedFetch = async () => { throw Error('A second worker must not fetch while the lock is owned'); };
+    const engine2 = createWorker({ ...workerOptions, fetchPage: unexpectedFetch, fetchArticle: unexpectedFetch });
     const ownedSourceLock = await require('../lib/job_lock').acquireJobLock(pool, `wechat-monitor:${testDatabase}:source`);
     const ownedLearningLock = await require('../lib/job_lock').acquireJobLock(pool, `wechat-monitor:${testDatabase}:learning`);
     assert.equal(await engine2.pump(), false); await ownedSourceLock.release(); await ownedLearningLock.release(); await engine2.stop();
-    const pressurePaused = createWorker({ pool, isLeader: () => true, canDispatch: () => false });
+    const pressurePaused = createWorker({ ...workerOptions, canDispatch: () => false });
     assert.equal(await pressurePaused.pump(), false); await pressurePaused.stop();
     for (let count = 0; count < 70; count++) {
       now += 20000; await worker.pump();
@@ -306,7 +304,7 @@ async function main() {
     assert.notDeepEqual((await (await call(`/articles/${original.id}`)).json()).blocks, oldVersion.blocks);
     const [events] = await pool.query('SELECT COUNT(*) AS count FROM wechat_monitor_job_events e JOIN wechat_monitor_jobs j ON j.id=e.job_id WHERE j.scope_key=?', [scope]);
     assert.ok(events[0].count > 5);
-    console.log(JSON.stringify({ passed: true, database: testDatabase, productionChanged: false,
+    console.log(JSON.stringify({ passed: true, isolatedFixture: true,
       idempotentBootstrap: true, snapshots: true, transientRetry: true, verificationStop: true, distributedLock: true,
       detailedLearning: true, relatedArticles: true, seriesAndScenes: true, workspaceIsolation: true, administratorControls: true,
       atomicQueueAndArticle: true, atomicInitialization: true, archivedSpaceSuspendsWork: true,
@@ -316,18 +314,7 @@ async function main() {
     await independentWorker?.stop();
     await worker?.stop();
     if (server) { server.closeAllConnections(); await new Promise(resolve => server.close(resolve)); }
-    await pool.end();
-    await cleanupDatabase();
   }
 }
-let administration;
-async function cleanupDatabase() {
-  if (!administration) return;
-  const db = administration; administration = null;
-  try {
-    if (!/^mamage_wechat_monitor_test_[0-9a-f]{12}$/.test(testDatabase)) throw Error('Refusing cleanup outside the disposable test database');
-    await db.query(`REVOKE ALL ON ${testDatabase}.* FROM 'news_sandbox'@'127.0.0.1'`);
-    await db.query(`DROP DATABASE ${testDatabase}`);
-  } finally { await db.end(); }
-}
-main().catch(async error => { console.error(error.stack); process.exitCode = 1; await pool.end().catch(() => {}); await cleanupDatabase(); });
+
+test('WeChat monitoring, worker recovery and workspace isolation on MySQL', { timeout: 120000 }, main);

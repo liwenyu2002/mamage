@@ -96,8 +96,25 @@ function eventClaim(raw, heading) {
 }
 
 function eventClaims(title, lines) {
-  const lead = lines.slice(0, 4).map(line => eventClaim(line, /^#{1,6}\s/.test(line)));
-  return [eventClaim(title, true), ...lead].filter(Boolean);
+  const heading = eventClaim(title, true);
+  const lead = lines.slice(0, 4).map(line => eventClaim(line, /^#{1,6}\s/.test(line))).filter(Boolean);
+  return [
+    ...(heading ? [{ ...heading, target: 'title' }] : []),
+    ...lead.map(claim => ({ ...claim, target: 'body' })),
+  ];
+}
+
+function findEventDates(title, markdown, eventName) {
+  const lead = [];
+  for (const line of sentences(markdown)) {
+    lead.push(line);
+    if (lead.length === 4) break;
+  }
+  const expected = eventClaim(string(eventName), true);
+  return eventClaims(title, lead).filter(claim => claim.date && (
+    !expected?.kind || GENERIC.has(expected.kind) || !claim.kind || GENERIC.has(claim.kind)
+    || (claim.kind === expected.kind && !differentStem(claim.stem, expected.stem))
+  ));
 }
 
 function differentStem(a, b) {
@@ -129,49 +146,53 @@ function checkEvents(draft, sources, add) {
   if (numbered.length && (!number || !unit)) return;
 
   // 活动日期只取结构化字段或明确的举办句。原文日期与字段冲突也放弃比较。
-  const dates = refs.filter(ref => ref.date && !ref.metadata && (!ref.stem || ref.kind === kind));
+  const dates = refs.filter(ref => ref.date && !ref.metadata && !ref.report.summaryOnly && !ref.report.stale
+    && (!ref.stem || ref.kind === kind));
   for (const { report, lines } of sources) {
     const iso = string(report.eventDate);
     const parts = iso.match(/^(\d{4})-(\d\d)-(\d\d)$/);
     if (!parts || !lines.length) continue;
     const date = dateParts(parts);
     if (!date) continue;
-    const lead = dates.find(ref => ref.report === report && !ref.metadata);
-    const evidence = lead?.raw || string(report.eventName);
-    dates.push({ report, raw: '活动日期 ' + iso + '　' + evidence, date, metadata: true, lead });
+    dates.push({ raw: '活动档案日期 ' + iso, date, metadata: true, evidenceSource: 'activity_record' });
   }
   const day = unique(dates.map(ref => ref.date.day));
   const years = dates.filter(ref => ref.date.year);
   const year = unique(years.map(ref => ref.date.year));
-  const dated = years.find(ref => !ref.metadata) || years.find(ref => ref.lead) || years[0] || dates[0];
 
   for (const claim of draft) {
-    const { raw, date } = claim;
+    const { raw, date, target } = claim;
     if (kind && claim.kind && !GENERIC.has(claim.kind)) {
       if (claim.kind !== kind) {
         if (claim.kind !== '代表大会' && kind !== '代表大会' && (claim.number || claim.stem.length >= 2)) {
           const ref = full || named[0];
-          add('activity_name', claim.name, ref.name, '请核对活动全称', raw, ref);
+          add('activity_name', claim.name, ref.name, '请核对活动全称', raw, ref, target);
         }
         continue;
       }
       if (full && differentStem(claim.stem, full.stem)) {
         const schools = [claim.stem, full.stem].every(s => /(?:大学|学院|学校|中学)$/.test(s));
         if (schools || (claim.stem.length >= 2 && full.stem.length >= 2 && (claim.number || !/代会$/.test(kind)))) {
-          add('activity_name', claim.name, full.name, '请核对活动全称', raw, full);
+          add('activity_name', claim.name, full.name, '请核对活动全称', raw, full, target);
         }
         continue;
       }
       if (number && claim.number && claim.unit === unit && claim.number !== number) {
-        add('activity_edition', claim.name, numbered[0].name, '请核对活动届次或期次', raw, numbered[0]);
+        add('activity_edition', claim.name, numbered[0].name, '请核对活动届次或期次', raw, numbered[0], target);
         // 已匹配同一活动主体且有举办动作时，日期与届次是两条独立陈述。
         if (!claim.stem || !full) continue;
       }
     }
     if (!date || !day || (years.length && !year)) continue;
     if (claim.stem && claim.kind !== kind) continue;
-    if (date.day !== day || (date.year && year && date.year !== year)) {
-      add('activity_date', date.found, year ? year + '-' + day : dated.date.found, '请核对活动举办日期', raw, dated);
+    const wrongYear = date.year && year && date.year !== year;
+    if (date.day !== day || wrongYear) {
+      // Only cite an original that explicitly supplies the part in dispute.
+      const dated = dates.find(ref => !ref.metadata && (!wrongYear || ref.date.year === year))
+        || dates.find(ref => ref.metadata);
+      const expect = year ? year + '-' + day : dated.date.found;
+      const message = dated.metadata ? `请核对活动举办日期（活动档案：${expect}）` : '请核对活动举办日期';
+      add('activity_date', date.found, expect, message, raw, dated, target);
     }
   }
 }
@@ -187,6 +208,7 @@ const roles = new RegExp(ROLE_GROUPS.flat().join('|'), 'g');
 const groupOf = role => ROLE_GROUPS.find(group => group.includes(role));
 const NAME = /^[\p{Script=Han}]{2,4}$/u;
 const SURNAME = /^[赵钱孙李周吴郑王冯陈褚卫蒋沈韩杨朱秦尤许何吕施张孔曹严华金魏陶姜谢邹喻柏水窦章云苏潘葛奚范彭郎鲁韦马苗方俞任袁柳鲍史唐费薛雷贺倪汤滕殷罗毕郝安常傅齐康余顾孟黄穆萧尹姚邵汪祁毛戴宋熊纪舒董梁杜阮蓝闵季贾江童郭林钟徐邱高夏蔡田樊胡霍万卢莫房解应丁邓洪包左石崔吉龚程邢裴陆翁段侯龙黎白廖叶曾谭肖赖文易武向付温欧于梅杭辛靳岳刘邵丁龚马兰邝严]/;
+const HISTORICAL_SPEECH = /回顾|往届|历届|上[届期]|去年|当年|此前|曾于|曾在|[12]\d{3}年(?:前|时)/;
 const SPEECH = /(?:在(?:致辞|讲话|发言|演讲|报告|交流|分享|致词)(?:中|时)|随后|还|则|也)?(?:明确|特别|进一步)?(?:表示|指出|强调|提出|提到|谈到|说道|说|认为|呼吁|要求|分享道|介绍道|寄语|坦言)/;
 const AFTER_NAME = /(?:出席|参加|到场|主持|致辞|致词|讲话|发言|作|发表|宣读|带领|应邀|为|向|与|和|等|在|上台|代表|介绍|围绕|分享|受邀|到会|参会|[，,、。：:（(]|$)/;
 
@@ -220,24 +242,26 @@ function people(raw, known) {
 
   const speeches = [];
   function record(label, content) {
-    // “李明、王华共同表示”及引述他人发言均不能确定唯一说话人。
-    if (/[、与及和]|转述|引用|援引|共同|分别|代为/.test(label) || /引用|转述|正如|曾说|所说/.test(content)) return;
+    // Attributed words from another occasion or someone else's quotation cannot resolve this speaker.
+    if (HISTORICAL_SPEECH.test(label) || /转述|引用|援引|代为/.test(label) || /引用|转述|正如|曾说|所说/.test(content)) return;
     const parts = label.split(roles);
-    const name = parts.at(-1) || parts[0];
-    if (!plausibleName(name, known)) return;
+    const candidate = parts.at(-1) || parts[0];
+    const ambiguous = /[、与及和]|共同|分别/.test(label) || !plausibleName(candidate, known);
     const body = content.replace(/^[，,：:]/, '').replace(/^[“「"]([^”」"]+)[”」"].*$/, '$1');
     const clauses = body.replace(/[。：:！!？?、；;“”「」"]/g, '').split(/[，,]/);
     const key = clauses.join('');
     if (key.length < 8 || !/[\p{Script=Han}]{4}/u.test(key)) return;
-    speeches.push({ name, key, clauses, raw });
+    const org = parts.length > 1 ? parts[0] : '';
+    speeches.push({ name: ambiguous ? null : candidate, org, key, clauses, raw });
   }
   const front = text.match(SPEECH) || text.match(/[:：](?=[“「"])/);
-  if (front) {
+  if (front && !/^[“「"]/.test(text)) {
     // “某某作表态发言，表示……”只沿同一句的明确发言动作向前找姓名。
-    const label = text.slice(0, front.index)
+    const prefix = text.slice(0, front.index);
+    const label = prefix
       .replace(/(?:作|做)了?(?:表态|交流|主题|代表)?发言[，,]$/, '')
       .split(/[，,：:]/).pop();
-    record(label, text.slice(front.index + front[0].length));
+    if (!HISTORICAL_SPEECH.test(prefix)) record(label, text.slice(front.index + front[0].length));
   }
   const reverse = text.match(/^[“「"]([^”」"]+)[”」"][，,]?([^，,。]{2,36})[。！]?$/);
   if (reverse) {
@@ -258,13 +282,23 @@ function consensus(items, key, field) {
   return index;
 }
 
-function checkPeople(draft, sources, known, add) {
+function checkPeople(draft, sources, known, add, sourceMaterials) {
   const bindings = [], speeches = [];
   for (const { report, lines } of sources) {
-    for (const line of [string(report.title), ...lines]) {
+    for (const item of people(string(report.title), known).bindings) bindings.push({ ...item, report });
+    for (const line of lines) {
       const parsed = people(line, known);
       for (const item of parsed.bindings) bindings.push({ ...item, report });
-      for (const item of parsed.speeches) speeches.push({ ...item, report });
+      if (!report.summaryOnly && !report.stale) {
+        for (const item of parsed.speeches) speeches.push({ ...item, report });
+      }
+    }
+  }
+  for (const material of sourceMaterials || []) {
+    for (const line of sentences(string(material))) {
+      for (const speech of people(line, known).speeches) {
+        speeches.push({ ...speech, evidenceSource: 'writing_material' });
+      }
     }
   }
   const byPerson = consensus(bindings, 'name', 'role');
@@ -280,13 +314,24 @@ function checkPeople(draft, sources, known, add) {
       }
     }
   }
-  const bySpeech = consensus([...speeches, ...excerpts], 'key', 'name');
+  const bySpeech = new Map();
+  for (const speech of [...speeches, ...excerpts]) {
+    const current = bySpeech.get(speech.key);
+    if (current === undefined) bySpeech.set(speech.key, speech);
+    else if (!current || current.name !== speech.name || (current.org && speech.org && current.org !== speech.org)) {
+      bySpeech.set(speech.key, null);
+    } else if (speech.evidenceSource === 'writing_material' && current.evidenceSource !== 'writing_material') {
+      bySpeech.set(speech.key, { ...speech, org: speech.org || current.org });
+    } else if (!current.org && speech.org) {
+      bySpeech.set(speech.key, { ...current, org: speech.org });
+    }
+  }
   const posts = new Map();
   for (const { role, report } of bindings) {
     if (!posts.has(report)) posts.set(report, new Set());
     posts.get(report).add(role);
   }
-  for (const line of draft) {
+  for (const { line, target } of draft) {
     const parsed = people(line, known);
     for (const claim of parsed.bindings) {
       const ref = byPerson.get(claim.name);
@@ -298,12 +343,19 @@ function checkPeople(draft, sources, known, add) {
       const swap = posts.get(ref.report).has(claim.role);
       const representative = [role, claim.role].every(value => /^(学生|教师)代表$/.test(value));
       if (!samePost && !representative && !(swap && groupOf(role) === groupOf(claim.role))) continue;
-      add('activity_role', claim.phrase, ref.phrase, '请核对嘉宾职务或身份', line, ref);
+      add('activity_role', claim.phrase, ref.phrase, '请核对嘉宾职务或身份', line, ref, target);
     }
     for (const claim of parsed.speeches) {
       const ref = bySpeech.get(claim.key);
-      if (ref && ref.name !== claim.name) {
-        add('activity_speaker', claim.name, ref.name, '请核对这段发言的归属', line, ref);
+      if (ref === undefined) continue;
+      const differentOrg = ref?.org && claim.org && ref.org !== claim.org;
+      if (!ref?.name || !claim.name || differentOrg || byOrg.get(claim.name) === null) {
+        if (sourceMaterials) add('activity_speaker_uncertain', claim.name || claim.raw, undefined,
+          '发言人存在歧义，请核对署名和原始记录', line, undefined, target);
+      } else if (ref.name !== claim.name) {
+        const message = ref.evidenceSource === 'writing_material'
+          ? `请核对这段发言的归属（原始材料署名：${ref.name}）` : '请核对这段发言的归属';
+        add('activity_speaker', claim.name, ref.name, message, line, ref, target);
       }
     }
   }
@@ -315,34 +367,42 @@ function excerpt(raw, anchor) {
   return (start ? '…' : '') + raw.slice(start, start + 158) + (start + 158 < raw.length ? '…' : '');
 }
 
-function checkActivityClaims({ title, markdown, reports, personNames } = {}) {
-  // 不截断证据集后再推断一致性，以免遗漏另一篇中的反证。
-  if (!Array.isArray(reports) || !reports.length || reports.length > 32) return [];
+function scopedReportSources(reports) {
+  // 不截断报道后再推断一致性，以免遗漏另一篇中的反证。人工材料仍可独立核对。
+  if (!Array.isArray(reports) || reports.length > 32) return [];
   const sources = [];
   let budget = 320000;
   for (const report of reports) {
     if (!report || !report.assetId) continue;
     const text = string(report.text);
     if (string(report.title).length > 400 || string(report.eventName).length > 200 || (budget -= text.length) < 0) return [];
-    if (!text.trim() && !string(report.title).trim()) continue;
-    sources.push({ report, lines: [...sentences(text)] });
+    if (text.trim() || string(report.title).trim()) sources.push({ report, lines: [...sentences(text)] });
   }
-  if (!sources.length || new Set(sources.map(({ report }) => report.eventId)).size > 1) return [];
+  return new Set(sources.map(({ report }) => report.eventId)).size > 1 ? [] : sources;
+}
+
+function checkActivityClaims({ title, markdown, reports = [], personNames, sourceMaterials } = {}) {
+  const sources = scopedReportSources(reports);
+  if (!sources.length && !sourceMaterials?.length) return [];
   const known = new Set(Array.isArray(personNames) ? personNames.slice(0, 200).filter(n => typeof n === 'string' && NAME.test(n)) : []);
   const heading = string(title).slice(0, 300);
   const lines = [...sentences(string(markdown).slice(0, 24000)
     .replace(/!\[[^\]\n]{0,300}\]\([^\n)]{0,1024}\)|https?:\/\/\S+/g, ''))];
   const issues = [], seen = new Set();
-  function add(type, found, expect, message, raw, ref) {
-    const key = [type, found, expect].join('|');
+  function add(type, found, expect, message, raw, ref, target) {
+    const key = [target, type, found, expect].join('|');
     if (seen.has(key) || issues.length >= MAX_ISSUES) return;
     seen.add(key);
-    issues.push({ type, found, expect, message, snippet: excerpt(raw, found),
-      assetId: ref.report.assetId, evidence: excerpt(ref.raw, ref.name || expect) });
+    issues.push({ type, target, found, message, snippet: excerpt(raw, found),
+      ...(expect !== undefined && { expect }),
+      ...(ref?.report && { assetId: ref.report.assetId }),
+      ...(ref?.evidenceSource && { evidenceSource: ref.evidenceSource }),
+      ...(ref && { evidence: excerpt(ref.raw, ref.name || expect) }) });
   }
   checkEvents(eventClaims(heading, lines), sources, add);
-  checkPeople([heading, ...lines], sources, known, add);
+  const draft = [{ line: heading, target: 'title' }, ...lines.map(line => ({ line, target: 'body' }))];
+  checkPeople(draft, sources, known, add, sourceMaterials);
   return issues;
 }
 
-module.exports = { checkActivityClaims };
+module.exports = { checkActivityClaims, findEventDates };

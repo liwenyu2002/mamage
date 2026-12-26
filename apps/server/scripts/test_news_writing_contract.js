@@ -21,6 +21,12 @@ const connection = {
   },
 };
 mock('../db', { pool: { getConnection: async () => connection, query: async (sql, [id, unitId, workspaceId, orgId] = []) => {
+  if (sql.includes('FROM org_presets') && id === 71) {
+    return [[{ forbidden_words: '["全校第一"]' }]];
+  }
+  if (sql.includes('SELECT ph.id,')) {
+    return [id.map(photoId => ({ id: photoId, organization_id: 10, unit_id: 2, photographer_id: 7 }))];
+  }
   if (sql.includes('UPDATE ai_jobs') && sql.includes('wechatDraftDiscarded')) {
     assert.match(sql, /j\.user_id=b\.user_id AND j\.unit_id <=> b\.unit_id/);
     assert.match(sql, /b\.id=\? AND b\.user_id=\? AND b\.unit_id <=> \?/);
@@ -64,7 +70,8 @@ mock('../lib/ai_job_worker', {
 });
 mock('../lib/news_preview_renderer', {});
 mock('../lib/workspace_access', { ...require('../lib/workspace_access'),
-  resolveWorkspace: async (req) => ({ enabled: Boolean(req.unitId), unitId: req.unitId, orgId: 10 }), sendWorkspaceError: () => false });
+  resolveWorkspace: async (req) => ({ enabled: Boolean(req.unitId), unitId: req.unitId, orgId: 10, userId: req.user.id,
+    role: 'contributor' }), sendWorkspaceError: () => false });
 mock('../lib/channel_templates', { ...require('../lib/channel_templates'), getActiveTemplates: async () => [
   { channel_key: 'press_release', name: '官网新闻' }, { channel_key: 'weibo', name: '微博' },
 ] });
@@ -261,4 +268,74 @@ test('discard removes a WeChat draft only from its own workspace recovery', asyn
   assert.deepEqual((await callRoute('/recoverable-drafts', own)).body.items, []);
   assert.equal((await callRoute('/batches/:batchId', { ...own, query: { recover: '1' } })).statusCode, 404);
   assert.equal((await callRoute('/batches/:batchId', own)).body.jobs[0].result.title, '待恢复的稿件');
+});
+
+test('manual review locates preset forbidden words in the edited title and body independently', async () => {
+  const title = '🏅全校第一';
+  const markdown = '我们是全校第一';
+  const review = (body, orgId = 71) => callRoute('/check', {
+    method: 'post', user: { id: 7, organization_id: orgId }, body,
+  });
+  const expectedTitle = { word: '全校第一', target: 'title', index: 2, snippet: title };
+  const expectedBody = { word: '全校第一', target: 'body', index: 3, snippet: markdown };
+
+  const response = await review({ title, markdown });
+  assert.equal(response.statusCode, 200);
+  assert.equal(response.body.reviewRequired, true);
+  assert.deepEqual(response.body.forbiddenHits, [expectedTitle, expectedBody]);
+  const legacy = await review({ markdown });
+  assert.equal(legacy.statusCode, 200);
+  assert.deepEqual(legacy.body.forbiddenHits, [expectedBody]);
+  const titleOnly = await review({ title });
+  assert.equal(titleOnly.statusCode, 200);
+  assert.deepEqual(titleOnly.body.forbiddenHits, [expectedTitle]);
+  const otherOrg = await review({ title, markdown, forbiddenWords: ['全校第一'] }, 72);
+  assert.equal(otherOrg.statusCode, 200);
+  assert.deepEqual(otherOrg.body.forbiddenHits, []);
+});
+
+test('reporter review keeps original material and activity archive provenance distinct', () => {
+  const spoken = '青年应当在实践中锤炼过硬本领';
+  const original = '王芳表示：“' + spoken + '。”';
+  const draft = '李华表示：“' + spoken + '。”';
+  const report = { assetId: 7, eventId: 4, title: '星河论坛举行', eventName: '星河论坛',
+    eventDate: '2026-07-14', text: '师生参加现场交流。', url: 'https://example.test/article' };
+  const reviewed = buildFactCheck({
+    markdown: '7月15日，星河论坛举行。' + draft,
+    formSnapshot: { interviewText: original },
+    evidence: { reports: [report], status: 'available', mode: 'selected' },
+  });
+  const speaker = reviewed.issues.find(issue => issue.type === 'activity_speaker');
+  assert.equal(speaker?.evidence, original);
+  assert.equal(speaker?.evidenceSource, 'writing_material');
+  assert.equal(speaker?.assetId, undefined);
+  const date = reviewed.issues.find(issue => issue.type === 'activity_date');
+  assert.equal(date?.evidenceSource, 'activity_record');
+  assert.equal(date?.assetId, undefined);
+  assert.equal(reviewed.activity.sources[0].url, report.url);
+  const fromSummary = buildFactCheck({ markdown: draft,
+    evidence: { reports: [{ ...report, summaryOnly: true, text: original }] } });
+  assert(fromSummary.issues.some(issue => issue.type === 'unsupported_quote'));
+  assert(!fromSummary.issues.some(issue => issue.type === 'activity_speaker'));
+});
+
+test('fact review stays bounded with a full synthetic source set', t => {
+  const spoken = '青年应当在实践中锤炼过硬本领';
+  const line = '师生围绕现场实践、课程安排和后续交流深入讨论。';
+  const reports = Array.from({ length: 6 }, (_, index) => ({
+    eventId: 4, assetId: index + 1, title: '星河论坛举行', eventName: '星河论坛',
+    text: line.repeat(Math.floor(20000 / line.length)),
+  }));
+  const materials = line.repeat(Math.floor(97000 / line.length)) + '王芳表示：“' + spoken + '。”';
+  const markdown = '李华表示：“' + spoken + '。”' + line.repeat(Math.floor(24000 / line.length) - 2);
+  const times = [];
+  for (let i = 0; i < 5; i++) {
+    const start = performance.now();
+    const result = buildFactCheck({ markdown, formSnapshot: { sourceMaterial: materials }, evidence: { reports } });
+    times.push(performance.now() - start);
+    assert.deepEqual(result.issues.map(issue => issue.type), ['activity_speaker']);
+  }
+  const median = times.sort((a, b) => a - b)[2];
+  t.diagnostic(`217k source chars, 24k draft chars, median ${median.toFixed(1)} ms`);
+  assert.ok(median < 1000, `fact check exceeded the 1 s budget: ${median.toFixed(1)} ms`);
 });

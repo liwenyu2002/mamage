@@ -103,14 +103,40 @@ test('unfiled or individually shared photos do not produce album records or clue
   assert.equal(prepareMaterialReview({}, '', null).photosWithoutAlbumInfo, 0);
 });
 
-test('caption, OCR and album metadata can supply a photo-only draft, but times and names alone cannot', () => {
-  assert.equal(hasWritingPhotoEvidence({ photos: [{ ocrText: '交流纪实' }] }), true);
-  assert.equal(hasWritingPhotoEvidence({ photos: [{ captureTime: '2026-11-25', faceNames: ['候选名'], photographerName: '摄影者' }] }), false);
-  assert.equal(hasHumanNewsMaterial({ location: '报告厅' }, ''), true);
+test('photo-only drafts require substantive authorized album notes, captions or OCR', () => {
+  for (const evidence of [
+    { albums: [{ title: '图片归档', description: '学生展示项目。' }] },
+    { photos: [{ description: '讲者在投影前讲解方案。' }] },
+    { photos: [{ detailedDescription: '近景中，几名身穿外套的学生讨论方案。' }] },
+    { photos: [{ ocrText: '低碳校园研究交流会' }] },
+  ]) assert.equal(hasWritingPhotoEvidence(evidence), true, JSON.stringify(evidence));
+  for (const evidence of [
+    { photos: [{ ocrText: '交流纪实' }] },
+    { photos: [{ captureTime: '2026-11-25', faceNames: ['候选名'], photographerName: '摄影者' }] },
+    { photos: [{ title: '工作坊_DSC01.jpg', ocrText: '工作坊_DSC01.jpg', tags: ['讲座'] }] },
+    { photos: [{ detailedDescription: '镜头展示身穿训练服的人，背景摆有实验器材，右边一人手持话筒。' }] },
+    { photos: [{ detailedDescription: '画面中主要展示两名穿黑色外套的人，桌上放着发言稿。' }] },
+    { albums: [{ title: '低碳校园交流会', eventDate: '2026-11-25', tags: ['讨论'], timeline: [{ name: '展示' }] }] },
+    { albums: [{ title: '低碳校园交流会', description: '低碳校园交流会' }] },
+    { albums: [{ description: '2026-11-25，第一报告厅。' }] },
+  ]) assert.equal(hasWritingPhotoEvidence(evidence), false, JSON.stringify(evidence));
   assert.equal(hasHumanNewsMaterial({ sourceMaterial: '  ', contentOutline: '不是素材' }, ''), false);
   assert.match(photoReferenceTopic(context), /低碳校园研究交流会/);
   assert.doesNotMatch(photoReferenceTopic(context), /2026-11-25/);
   assert.throws(() => prepareMaterialReview({ sourceMaterial: 'x'.repeat(20001) }, '', null), { status: 413 });
+});
+
+test('only a concrete activity name, writing notes or interview can satisfy the manual draft gate', () => {
+  for (const form of [
+    { eventDate: '2026-11-25' }, { location: '报告厅' }, { organizer: '学生会' }, { participants: '张老师' },
+    { eventDate: '2026-11-25', location: '报告厅', organizer: '学生会', participants: '张老师' },
+    { eventName: '未命名活动', location: '报告厅' }, { eventName: '2026年11月25日' },
+  ]) assert.equal(hasHumanNewsMaterial(form, ''), false, JSON.stringify(form));
+  for (const form of [
+    { eventName: '秋日拾光' }, { eventName: '新生交流会' }, { eventName: 'ACT 2026' },
+    { sourceMaterial: '签到。' }, { highlights: '师生合影。', location: '报告厅' },
+  ]) assert.equal(hasHumanNewsMaterial(form, ''), true, JSON.stringify(form));
+  assert.equal(hasHumanNewsMaterial({ participants: '张老师' }, '收队。'), true);
 });
 
 test('route uses authorized photos and the AI quota, never trusting client metadata or returning raw model errors', async () => {

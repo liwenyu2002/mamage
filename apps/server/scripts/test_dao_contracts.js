@@ -189,7 +189,7 @@ test('ai_news.requeueJob 只接纳失败任务的当前重试版本', async () =
     assert.equal(placeholders(sql), params.length);
     assert.match(sql, /SET status = \?, error = NULL, started_at = NULL, finished_at = NULL/);
     assert.match(sql, /retry_count = retry_count \+ 1/);
-    assert.match(sql, /WHERE status = 'failed' AND retry_count = \? AND id = \?/);
+    assert.match(sql, /WHERE status = 'failed' AND failure_code IS NULL AND retry_count = \? AND id = \?/);
     assert.doesNotMatch(sql, /tokens_used|cost_estimate/);
   }
 });

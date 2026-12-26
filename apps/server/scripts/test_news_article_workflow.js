@@ -15,12 +15,17 @@ function createDatabase() {
   db.function('NOW', () => new Date().toISOString());
   db.exec(`
     CREATE TABLE users (id INTEGER PRIMARY KEY, role TEXT, organization_id INTEGER,
-      active_unit_id INTEGER, view_organization_photos INTEGER);
-    INSERT INTO users VALUES (7, 'editor', 20, NULL, 1);
+      active_unit_id INTEGER, view_organization_photos INTEGER, name TEXT);
+    INSERT INTO users VALUES (7, 'editor', 20, NULL, 1, 'fixture editor');
+    CREATE TABLE face_search_grants (organization_id INTEGER, user_id INTEGER, college_wide INTEGER, can_manage INTEGER);
     CREATE TABLE organization_units (id INTEGER, organization_id INTEGER, archived_at TEXT);
     CREATE TABLE organization_unit_memberships (unit_id INTEGER, user_id INTEGER, role TEXT, removed_at TEXT);
     CREATE TABLE organization_admin_grants (organization_id INTEGER, user_id INTEGER);
     CREATE TABLE projects (id INTEGER, organization_id INTEGER, unit_id INTEGER, restricted_to_user_id INTEGER);
+    CREATE TABLE photos (id INTEGER PRIMARY KEY, project_id INTEGER, organization_id INTEGER, unit_id INTEGER,
+      timeline_section_id INTEGER, title TEXT, original_filename TEXT, description TEXT, description_source TEXT,
+      detailed_description TEXT, ocr_text TEXT, tags TEXT, tags_source TEXT, capture_time TEXT, type TEXT,
+      url TEXT, playback_url TEXT, photographer_id INTEGER);
     CREATE TABLE activity_events (id INTEGER, scope_key TEXT);
     CREATE TABLE activity_albums (event_id INTEGER, project_id INTEGER, detached INTEGER);
     CREATE TABLE activity_assets (id INTEGER, event_id INTEGER, source_url TEXT, state TEXT, article_id INTEGER, revision_id INTEGER);
@@ -39,7 +44,9 @@ function createDatabase() {
     CREATE TABLE ai_jobs (id INTEGER PRIMARY KEY, user_id INTEGER, project_id INTEGER, unit_id INTEGER,
       status TEXT, model TEXT, prompt_text TEXT, options TEXT, client_request_id TEXT, batch_id INTEGER, channel_key TEXT,
       created_at TEXT, started_at TEXT, finished_at TEXT, error TEXT, tokens_used INTEGER, cost_estimate REAL,
-      organization_id INTEGER, retry_count INTEGER NOT NULL DEFAULT 0);
+      organization_id INTEGER, retry_count INTEGER NOT NULL DEFAULT 0, dispatch_started_at TEXT, failure_code TEXT);
+    CREATE TABLE ai_news_job_receipts (user_id INTEGER, operation TEXT, request_key TEXT, organization_id INTEGER,
+      unit_id INTEGER, request_hash TEXT, job_id INTEGER, PRIMARY KEY(user_id, operation, request_key));
     CREATE TABLE ai_results (id INTEGER PRIMARY KEY, job_id INTEGER, title TEXT, subtitle TEXT, markdown TEXT,
       html TEXT, placeholders TEXT, extra TEXT, created_at TEXT);
   `);
@@ -149,7 +156,7 @@ async function createWorkflow(t) {
   const originalEnvironment = Object.fromEntries(Object.keys(modelEnvironment).map(key => [key, process.env[key]]));
   Object.assign(process.env, modelEnvironment);
 
-  let leader = false, beforeWake = () => {}, weiboRecovery = 0;
+  let leader = false, beforeWake = () => {}, beforeReply = () => {}, weiboRecovery = 0;
   let wechatMarkdown = '# 公众号稿件\n\n现场交流。';
   const socialReply = Promise.withResolvers();
   const wechatReply = Promise.withResolvers();
@@ -183,6 +190,7 @@ async function createWorkflow(t) {
         assert.deepEqual([system.role, user.role], ['system', 'user']);
         const channel = /请按照〈([^〉]+)〉/.exec(user.content)?.[1];
         modelCalls.push({ channel, system: system.content, user: user.content, budget: request.max_tokens, model: request.model });
+        await beforeReply(channel);
         assert.ok(Object.hasOwn(responses, channel), `Unexpected model route: ${channel}`);
         return { choices: [{ finish_reason: 'stop', message: { content: await responses[channel]() } }],
           usage: { total_tokens: channel === '微博' ? 50 : 10 } };
@@ -244,6 +252,7 @@ async function createWorkflow(t) {
     startWorker() { leader = true; worker.start(); },
     pauseWorker() { leader = false; },
     setWechatMarkdown(markdown) { wechatMarkdown = markdown; },
+    beforeModelReply(callback) { beforeReply = callback; },
     failWake() { beforeWake = () => { throw new Error('fixture wake failure'); }; },
     restoreWake() { beforeWake = () => {}; },
   };
@@ -481,7 +490,7 @@ test('HTTP matrix work reaches the model per channel and polling exposes only ge
     const waiting = fixture.worker.runJobNow(pending);
     const failed = assert.rejects(waiting, { code: denied.body.code, message: denied.body.message });
     try {
-      await until(() => db.prepare("SELECT id FROM ai_jobs WHERE id=? AND status='running'").get(pending), 'job waiting for a model slot');
+      await until(() => fixture.locks.size === 1, 'job holding its lock while waiting for a model slot');
       db.prepare("UPDATE activity_assets SET state='pending' WHERE id=41").run();
     } finally { release(); }
     await failed;
@@ -502,13 +511,16 @@ test('HTTP matrix work reaches the model per channel and polling exposes only ge
     assert.equal(count('ai_results'), resultsBefore + 1, 'the withdrawn source did not produce a draft');
 
     db.prepare("UPDATE activity_assets SET state='linked' WHERE id=41").run();
-    assert.equal((await request(`/jobs/${pending}/retry`, {}, scope)).status, 200);
+    assert.deepEqual(await request(`/jobs/${pending}/retry`, {}, scope), denied);
+    const fresh = await submit(payloadWith([first, second]), scope);
+    assert.equal(fresh.status, 202);
     db.prepare("UPDATE organization_unit_memberships SET role='viewer' WHERE user_id=7").run();
-    await assert.rejects(fixture.worker.runJobNow(pending), { code: denied.body.code, message: denied.body.message });
-    assert.equal(modelCalls.length, before[3] + 1, 'worker checks current membership even after an authorized retry');
+    await assert.rejects(fixture.worker.runJobNow(fresh.body.jobs[0].jobId), { code: denied.body.code });
+    assert.equal(modelCalls.length, before[3] + 1, 'worker checks current membership before dispatch');
   });
 
   await t.test('a recovered matrix resubmits its channel settings and keeps WeChat review slots disabled', async () => {
+    db.exec("DELETE FROM organization_unit_memberships; DELETE FROM organization_units");
     const form = { sourceMaterial: '学生现场交流心得。', noteMode: 'recap', contentTemplate: 'auto', reviewCredits: false };
     const channels = ['wechat_article', 'xiaohongshu'];
     const settings = { wechat_article: { usage: '公众号校园报道', tone: '平实', targetWords: 1370 },
@@ -544,5 +556,144 @@ test('HTTP matrix work reaches the model per channel and polling exposes only ge
     const completed = await request(`/batches/${regenerated.body.batchId}?recover=1`);
     assert.equal(completed.body.recovery.form.reviewCredits, false);
     assert.equal(completed.body.jobs.find(job => job.jobId === wechatJob).result.markdown, saved.markdown);
+  });
+
+  await t.test('standalone and retry requests replay a scoped durable receipt without new reservations', async () => {
+    const body = { clientRequestId: 'single-stable-receipt', form: { sourceMaterial: '同学展示作品。' } };
+    let before = quota().jobs_used;
+    const [one, two] = await Promise.all([request('/generate', body), request('/generate', body)]);
+    assert.equal(one.status, 202);
+    assert.deepEqual(two, one);
+    assert.equal(quota().jobs_used, before + 1);
+    assert.equal((await request('/generate', { ...body, form: { sourceMaterial: '另一次展示。' } })).status, 409);
+    assert.equal((await request('/generate', body, { 'x-fixture-unit': '6' })).status, 409);
+    db.prepare('UPDATE ai_jobs SET client_request_id=? WHERE id=?').run('legacy-standalone-key', one.body.jobId);
+    assert.equal((await request('/generate', { ...body, clientRequestId: 'legacy-standalone-key' })).status, 409);
+    assert.equal(quota().jobs_used, before + 1);
+
+    const batch = await submit({ channels: ['weibo'], form: { sourceMaterial: '同学展示作品。' } });
+    assert.equal(batch.status, 202);
+    const id = batch.body.jobs[0].jobId;
+    const retryPath = `/jobs/${id}/retry`;
+    db.prepare("UPDATE ai_jobs SET status='failed' WHERE id=?").run(id);
+    before = quota().jobs_used;
+    const headers = { 'Idempotency-Key': 'same-retry-receipt' };
+    const [retry, duplicate] = await Promise.all([request(retryPath, {}, headers), request(retryPath, {}, headers)]);
+    assert.equal(retry.status, 200);
+    assert.deepEqual(duplicate, retry);
+    db.prepare("UPDATE ai_jobs SET status='failed' WHERE id=?").run(id);
+    assert.deepEqual(await request(retryPath, {}, headers), retry, 'replay remains safe even after the new attempt fails');
+    assert.equal(quota().jobs_used, before + 1);
+    assert.equal(db.prepare('SELECT retry_count FROM ai_jobs WHERE id=?').get(id).retry_count, 1);
+  });
+
+  await t.test('gallery removal and off-link report withdrawal block retry, recovery and provider use', async () => {
+    db.exec(`INSERT INTO photos(id,organization_id,description,type,original_filename,photographer_id)
+      VALUES (90,20,'学生展示自制模型。','image','IMG90.jpg',7)`);
+    const gallery = { channels: ['wechat_article'], form: { sourceMaterial: '这是用户手填的要点。' }, selectedPhotos: [{ id: 90 }] };
+    const galleryBatch = await submit(gallery);
+    assert.equal(galleryBatch.status, 202);
+    const galleryJob = galleryBatch.body.jobs[0].jobId;
+    const waiting = await submit(gallery);
+    assert.equal(waiting.status, 202);
+    const pendingId = waiting.body.jobs[0].jobId;
+    db.prepare('DELETE FROM photos WHERE id=?').run(90);
+    assert.equal((await submit(gallery)).status, 404);
+    db.prepare("UPDATE ai_jobs SET status='failed' WHERE id=?").run(galleryJob);
+    const before = { jobs: quota().jobs_used, calls: modelCalls.length };
+    assert.equal((await request(`/jobs/${galleryJob}/retry`, { clientRequestId: 'revoked-photo-retry' })).status, 409);
+    await assert.rejects(fixture.worker.runJobNow(pendingId), { code: 'ACTIVITY_SOURCE_UNAVAILABLE' });
+    const recoverGallery = await request(`/batches/${galleryBatch.body.batchId}?recover=1`);
+    assert.equal(recoverGallery.status, 200);
+    assert.equal(recoverGallery.body.recovery.sourceStatus, 'unavailable');
+    assert.equal(recoverGallery.body.recovery.sourceKind, 'gallery');
+    const verifyGallery = await request(`/batches/${galleryBatch.body.batchId}?progress=1&verifySources=1`);
+    assert.equal(verifyGallery.body.jobs[0].sourceKind, 'gallery');
+    assert.equal(verifyGallery.body.jobs[0].retryable, false);
+    assert.equal(recoverGallery.body.recovery.form.sourceMaterial, gallery.form.sourceMaterial);
+    assert.deepEqual(recoverGallery.body.recovery.selectedPhotoIds, []);
+    assert.equal(recoverGallery.body.jobs[0].retryable, false);
+    assert.equal(quota().jobs_used, before.jobs);
+    assert.equal(modelCalls.length, before.calls);
+
+    db.exec(`INSERT INTO projects VALUES (34,20,NULL,NULL);
+      INSERT INTO activity_events VALUES (25,'20:0');
+      INSERT INTO activity_albums VALUES (25,34,0);
+      INSERT INTO activity_assets VALUES (46,25,'https://example.invalid/off-link','linked',NULL,NULL)`);
+    const ref = { eventId: 25, assetId: 46, url: 'https://example.invalid/off-link' };
+    const report = { channels: ['wechat_article'], form: {
+      sourceMaterial: '只有导入报道的正文，链接已经从材料里移走。', activitySources: [ref], highlights: '保留独立手填要点。',
+    } };
+    const reportBatch = await submit(report);
+    assert.equal(reportBatch.status, 202);
+    const reportJob = reportBatch.body.jobs[0].jobId;
+    await fixture.worker.runJobNow(reportJob);
+    const usable = await request(`/batches/${reportBatch.body.batchId}?recover=1`);
+    assert.deepEqual(usable.body.recovery.form.activitySources, [ref]);
+    const verifyReport = () => request(`/batches/${reportBatch.body.batchId}?progress=1&verifySources=1&received=${reportJob}`);
+    const verified = await verifyReport();
+    assert.equal(verified.status, 200);
+    assert.equal(verified.body.jobs[0].result, null);
+    assert.equal(verified.body.jobs[0].errorCode, undefined);
+    assert.equal(verified.body.recovery, undefined);
+    db.exec("UPDATE activity_assets SET state='pending' WHERE id=46");
+    const revoked = await verifyReport();
+    assert.equal(revoked.body.jobs[0].errorCode, 'ACTIVITY_SOURCE_UNAVAILABLE');
+    assert.equal(revoked.body.jobs[0].sourceKind, 'activity');
+    assert.equal(revoked.body.jobs[0].retryable, false);
+    assert.equal(revoked.body.jobs[0].result, null);
+    assert.doesNotMatch(JSON.stringify(revoked.body), /只有导入报道的正文|off-link/);
+    const withdrawn = await request(`/batches/${reportBatch.body.batchId}?recover=1`);
+    assert.equal(withdrawn.status, 200);
+    assert.equal(withdrawn.body.recovery.sourceStatus, 'unavailable');
+    assert.deepEqual(withdrawn.body.recovery.form, { sourceMaterial: '', activitySources: [], highlights: '保留独立手填要点。' });
+    assert.equal(withdrawn.body.jobs[0].result, null);
+    assert.equal((await request(`/jobs/${reportJob}`)).body.result, null);
+    assert.equal((await request(`/jobs/${reportJob}/references`)).status, 409);
+    assert.match(db.prepare('SELECT form_snapshot FROM ai_job_batches WHERE id=?').get(reportBatch.body.batchId).form_snapshot,
+      /只有导入报道的正文/, 'recovery filters the response without deleting stored drafts');
+  });
+
+  await t.test('a worker taking over an uncertain paid call cannot re-dispatch or charge a retry', async () => {
+    const made = await submit({ channels: ['press_release'], form: { sourceMaterial: '学生展示方案。' } });
+    assert.equal(made.status, 202);
+    const id = made.body.jobs[0].jobId;
+    const arrived = Promise.withResolvers(), releaseReply = Promise.withResolvers();
+    fixture.beforeModelReply(() => { arrived.resolve(); return releaseReply.promise; });
+    const before = { calls: modelCalls.length, quota: { ...quota() } };
+    const lost = assert.rejects(fixture.worker.runJobNow(id), { code: 'MODEL_OUTCOME_UNKNOWN' });
+    try {
+      await arrived.promise;
+      assert.ok(db.prepare('SELECT dispatch_started_at FROM ai_jobs WHERE id=?').get(id).dispatch_started_at);
+      fixture.locks.clear();
+    } finally {
+      releaseReply.resolve();
+      fixture.beforeModelReply(() => {});
+    }
+    await lost;
+    assert.equal(await fixture.worker.runJobNow(id), null);
+    const failed = await request(`/jobs/${id}`);
+    assert.equal(failed.body.status, 'failed');
+    assert.equal(failed.body.errorCode, 'MODEL_OUTCOME_UNKNOWN');
+    assert.equal(failed.body.retryable, false);
+    assert.equal((await request(`/jobs/${id}/retry`, { clientRequestId: 'uncertain-retry' })).status, 409);
+    assert.equal(modelCalls.length, before.calls + 1);
+    assert.deepEqual({ ...quota() }, before.quota);
+  });
+
+  await t.test('legacy running or unscoped jobs do not become new paid work', async () => {
+    const make = () => submit({ channels: ['press_release'], form: { sourceMaterial: '学生展示方案。' } });
+    const [running, unscoped] = [await make(), await make()];
+    const abandoned = running.body.jobs[0].jobId;
+    const unknown = unscoped.body.jobs[0].jobId;
+    db.prepare("UPDATE ai_jobs SET status='running' WHERE id=?").run(abandoned);
+    db.prepare('UPDATE ai_jobs SET organization_id=NULL WHERE id=?').run(unknown);
+    const calls = modelCalls.length;
+    await fixture.worker.runJobNow(abandoned);
+    await assert.rejects(fixture.worker.runJobNow(unknown), { code: 'ACTIVITY_SOURCE_UNAVAILABLE' });
+    assert.equal((await request(`/jobs/${abandoned}`)).body.errorCode, 'MODEL_OUTCOME_UNKNOWN');
+    assert.equal((await request(`/jobs/${unknown}`)).status, 404);
+    assert.equal(modelCalls.length, calls);
+    assert.equal(db.prepare('SELECT org_id FROM ai_usage_quota WHERE org_id=0').get(), undefined);
   });
 });

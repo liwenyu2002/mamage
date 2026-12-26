@@ -27,12 +27,13 @@ test('a batch and an edited draft use the same authorized evidence, including ti
     INSERT INTO activity_assets(id,event_id,channel,title,source_url,url_hash,state)
       VALUES(1,1,'公众号','共青团春山学院第一次代表大会胜利召开',?,'1','linked');
     INSERT INTO activity_article_archives(asset_id,blocks,plain_text) VALUES (1,'[]',?);
-    CREATE TABLE ai_job_batches(id INT,user_id INT,unit_id INT,status TEXT,form_snapshot JSON,selected_photo_ids JSON);
-    INSERT INTO ai_job_batches VALUES(1,7,20,'succeeded',?,'[]');
-    CREATE TABLE ai_jobs(id INT,batch_id INT,channel_key TEXT,status TEXT);
-    INSERT INTO ai_jobs VALUES(1,1,'press_release','succeeded'),(2,1,'wechat_article','succeeded');
-    CREATE TABLE ai_results(id INT,job_id INT,title TEXT,markdown TEXT);
-    INSERT INTO ai_results VALUES(1,1,?,?),(2,2,?,?)`,
+    CREATE TABLE ai_job_batches(id INT,user_id INT,unit_id INT,organization_id INT,status TEXT,form_snapshot JSON,selected_photo_ids JSON);
+    INSERT INTO ai_job_batches VALUES(1,7,20,10,'succeeded',?,'[]');
+    CREATE TABLE ai_jobs(id INT,batch_id INT,user_id INT,unit_id INT,organization_id INT,channel_key TEXT,status TEXT);
+    INSERT INTO ai_jobs VALUES(1,1,7,20,10,'press_release','succeeded'),(2,1,7,20,10,'wechat_article','succeeded');
+    CREATE TABLE IF NOT EXISTS org_presets(org_id INT,is_default INT,forbidden_words JSON);
+    CREATE TABLE ai_results(id INT,job_id INT,title TEXT,markdown TEXT,subtitle TEXT,placeholders JSON,extra JSON);
+    INSERT INTO ai_results (id,job_id,title,markdown) VALUES(1,1,?,?),(2,2,?,?)`,
   [url, text, JSON.stringify(form), title, markdown, title, markdown]);
 
   async function invoke(path, body, space = workspace) {
@@ -57,12 +58,12 @@ test('a batch and an edited draft use the same authorized evidence, including ti
   assert.equal(edited.activity.mode, 'photos');
   assert.deepEqual(edited.issues, jobs[0].result.factCheck.issues);
   assert.equal((await invoke('/check', { photoIds: [0] })).statusCode, 400);
-  const hidden = await poll({ ...workspace, unitId: 30 });
-  assert.equal(hidden[0].result.factCheck.activity.status, 'unavailable');
+  const hidden = await invoke('/batches/:batchId', {}, { ...workspace, unitId: 30 });
+  assert.equal(hidden.statusCode, 404);
   assert.ok(!JSON.stringify(hidden).includes(url));
   await db.query("UPDATE activity_assets SET state='excluded' WHERE id=1");
   const withdrawn = await poll();
-  assert.equal(withdrawn[0].result.factCheck.activity.status, 'unavailable');
-  assert.deepEqual(withdrawn[0].result.factCheck.issues, []);
+  assert.equal(withdrawn[0].result, null);
+  assert.equal(withdrawn[0].errorCode, 'ACTIVITY_SOURCE_UNAVAILABLE');
   assert.ok(!JSON.stringify(withdrawn).includes(url));
 }));

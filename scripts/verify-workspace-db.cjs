@@ -15,11 +15,21 @@ const externalImportFixtures = new Set(['test_external_import_jobs_db', 'test_pr
 const mysqlFixtures = new Map([
   ['test_ai_news_migration_009_mysql', 'test_ai_news_migration_009_mysql.js'],
   ['test_photo_upload_receipts_010_mysql', 'test_photo_upload_receipts_010_mysql.js'],
+  ['test_ai_news_migration_011_mysql', 'test_ai_news_migration_011_mysql.js'],
   ['test_project_photo_page', 'test_project_photo_page.js'],
   ['test_album_desktop_homepage_mysql', 'test_album_desktop_homepage_mysql.cjs'],
   ['test_workspace_join_mysql', 'test_workspace_join_mysql.cjs'],
   [collegeWindowSuite, 'test_college_window_mysql.cjs'],
+  ['test_group_rescue', 'test_group_rescue.js'],
+  ['test_iam_mysql', 'test_iam_mysql.js'],
+  ['test_wechat_monitor_database', 'test_wechat_monitor_database.js'],
   ...[...externalImportFixtures].map(name => [name, name + '.js']),
+]);
+const mysqlFixturePrivileges = new Map([
+  ['test_ai_news_migration_011_mysql', 'SELECT, INSERT, UPDATE, DELETE, CREATE, ALTER'],
+  ['test_wechat_monitor_database', 'SELECT, INSERT, UPDATE, DELETE, CREATE'],
+  ['test_group_rescue', 'SELECT, INSERT, UPDATE, DELETE, CREATE, TRIGGER'],
+  ['test_iam_mysql', 'SELECT, INSERT, UPDATE, DELETE, CREATE, REFERENCES'],
 ]);
 const suites = ['test_migration_recovery_mysql', 'test_workspace_access', 'test_workspace_share', 'test_workspace_copy',
   'test_workspace_internal_share_route', 'test_workspace_video_assets', 'test_workspace_desktop', ...mysqlFixtures.keys(),
@@ -219,7 +229,9 @@ async function main() {
         // The child owns the fixture tables but cannot access another schema.
         const migrated = externalImportFixtures.has(test);
         const triggers = test === collegeWindowSuite || migrated ? ', TRIGGER' : '';
-        await conn.query(`GRANT SELECT, INSERT, UPDATE, DELETE, CREATE, ALTER, INDEX, DROP, REFERENCES${triggers} ON ??.* TO ?@'%'`, [
+        const privileges = mysqlFixturePrivileges.get(test) ??
+          `SELECT, INSERT, UPDATE, DELETE, CREATE, ALTER, INDEX, DROP, REFERENCES${triggers}`;
+        await conn.query(`GRANT ${privileges} ON ??.* TO ?@'%'`, [
           database.replaceAll('_', '\\_'), user,
         ]);
         const fixtureEnv = {

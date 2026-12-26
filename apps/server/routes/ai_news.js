@@ -6,7 +6,7 @@ const { pool } = require('../db');
 const { readJsonColumn } = require('../lib/json_column');
 const { withTransaction } = require('../lib/db_transaction');
 const { validCreationKey } = require('../lib/queries/editor_creation');
-const { enqueueJob, runJobNow } = require('../lib/ai_job_worker');
+const { enqueueJob, runJobNow, OUTCOME_UNKNOWN } = require('../lib/ai_job_worker');
 const { requirePermission } = require('../lib/permissions');
 const {
   positiveId, resolveWorkspace, sendWorkspaceError, listReadablePhotos,
@@ -18,7 +18,7 @@ const { getNewsGenerationAvailability, WECHAT_PHOTO_EVIDENCE_MESSAGE, NEWS_CHANN
 const quota = require('../lib/ai_quota');
 const { checkAndReserveQuota } = quota;
 const { checkFacts, checkForbiddenWords, generateCaptions, hasDraftQuantity } = require('../lib/news_fact_check');
-const { loadActivityEvidence, selectedSources, explicitActivitySources, assertActivitySources,
+const { loadActivityEvidence, selectedSources, explicitActivitySources, assertNewsSourceAccess, snapshotNewsSources, readJobNewsSources,
   assertJobActivitySources, ACTIVITY_SOURCE_UNAVAILABLE } = require('../lib/news_activity_evidence');
 const { checkActivityClaims } = require('../lib/news_activity_claims');
 const { normalizeContentTemplate, omitReviewPlaceholders } = require('../lib/wechat_content_template');
@@ -229,7 +229,7 @@ function buildFactCheck({ title, markdown, formSnapshot, personNames, forbiddenW
   const materials = [...writtenMaterials, ...reports.filter(report => !report.summaryOnly && !report.stale).map(report => report.text)];
   const factResult = checkFacts({ title, markdown, form: source, personNames: personNames || [], sourceText: materials.join('\n'),
     numberEvidence: { materials, photoOcr } });
-  const forbiddenResult = checkForbiddenWords(markdown, forbiddenWords || []);
+  const forbiddenResult = checkForbiddenWords({ title, markdown }, forbiddenWords || []);
   const result = { issues: factResult.issues, forbiddenHits: forbiddenResult.hits, reviewRequired: true };
   if (evidence) {
     // Never return whole archives in a batch poll or a draft snapshot.
@@ -387,7 +387,41 @@ async function wakeCommittedNewsJob(jobId) {
 
 function sendActivitySourceError(res, error) {
   if (error.code !== ACTIVITY_SOURCE_UNAVAILABLE) return false;
-  res.status(409).json({ code: error.code, message: error.message });
+  res.status(409).json({ code: error.code, message: error.message,
+    ...(error.kind && error.kind !== 'activity' && { sourceKind: error.kind }) });
+  return true;
+}
+
+async function unavailableNewsSources(check) {
+  try {
+    await check();
+    return null;
+  } catch (error) {
+    if (error.code === ACTIVITY_SOURCE_UNAVAILABLE) return error;
+    throw error;
+  }
+}
+
+function newsRequestKey(req) {
+  const header = req.get?.('Idempotency-Key');
+  const key = req.body?.clientRequestId ?? header;
+  if (!validCreationKey(key) || (header !== undefined && header !== key)) {
+    throw Object.assign(new Error('写稿请求编号无效。'), { code: 'INVALID_NEWS_REQUEST_KEY' });
+  }
+  return key;
+}
+
+async function replayNewsJobReceipt(res, { scope, operation, requestKey, requestHash }) {
+  if (!requestKey) return false;
+  const receipt = await aiNewsDao.findNewsJobReceipt(pool, { ...scope, operation, requestKey });
+  if (!receipt) return false;
+  if (!ownsNewsRecord(receipt, scope) || receipt.request_hash !== requestHash) {
+    res.status(409).json({ message: '请求编号已用于另一份写稿请求，请重新提交。' });
+  } else if (operation === 'generate') {
+    res.status(202).json({ jobId: receipt.job_id, status: 'pending', estimatedSeconds: 5 });
+  } else {
+    res.json({ jobId: receipt.job_id, status: 'pending' });
+  }
   return true;
 }
 
@@ -396,9 +430,18 @@ router.post('/generate', requirePermission('ai.generate'), async (req, res) => {
   try {
     const body = req.body || {};
     const projectId = body.projectId || null;
-    const clientRequestId = body.clientRequestId || null;
+    const clientRequestId = newsRequestKey(req);
     const options = { ...body.options, activitySources: explicitActivitySources(body.form?.activitySources) };
     const sync = (req.query && req.query.sync === 'true') || options.sync || false;
+    const scope = newsScope(req, await resolveWorkspace(req));
+    const { clientRequestId: _requestId, ...payload } = body;
+    const receipt = { scope, operation: 'generate', requestKey: clientRequestId,
+      requestHash: clientRequestId ? batchRequestHash({ payload, sync: Boolean(sync) }) : null };
+    if (await replayNewsJobReceipt(res, receipt)) return;
+    if (clientRequestId && await aiNewsDao.hasLegacyGenerateKey(pool, { ...scope, requestKey: clientRequestId })) {
+      if (await replayNewsJobReceipt(res, receipt)) return;
+      return res.status(409).json({ message: '此编号已用于旧版写稿任务，无法安全重放。请先查看原任务。' });
+    }
     const { workspace, selectedPhotos, photoContext } = await hydrateNewsPhotoContext(req, body);
     const form = body.form || {};
     const interviewText = body.interviewText || '';
@@ -434,16 +477,22 @@ router.post('/generate', requirePermission('ai.generate'), async (req, res) => {
 
     if (prompt.length > MAX_FULLPROMPT_CHARS) return res.status(413).json({ code: 4135, message: '素材总量过长，请精简后提交' });
     options.selectedPhotos = selectedPhotos.map(photo => ({ id: photo.id, photographerId: photo.photographerId || null }));
-    const scope = newsScope(req, workspace);
+    options.newsSourceScope = snapshotNewsSources(photoContext, selectedPhotos, projectId);
     const availability = getNewsGenerationAvailability();
     if (!availability.generationAvailable) return res.status(503).json({ message: availability.reason });
-    const insertResult = await withTransaction(pool, async conn => {
-      await assertActivitySources(conn, workspace, options.activitySources);
-      await checkAndReserveQuota(scope.organizationId, 1, conn);
-      return aiNewsDao.insertJob(conn, { ...scope, projectId, model: options.model, prompt, options, clientRequestId });
-    });
-
-    const jobId = insertResult.insertId;
+    let jobId;
+    try {
+      jobId = await withTransaction(pool, async conn => {
+        await assertNewsSourceAccess(conn, workspace, { activitySources: options.activitySources });
+        const job = await aiNewsDao.insertJob(conn, { ...scope, projectId, model: options.model, prompt, options, clientRequestId });
+        if (clientRequestId) await aiNewsDao.insertNewsJobReceipt(conn, { ...receipt, ...scope, jobId: job.insertId });
+        await checkAndReserveQuota(scope.organizationId, 1, conn);
+        return job.insertId;
+      });
+    } catch (error) {
+      if (error.code === 'ER_DUP_ENTRY' && await replayNewsJobReceipt(res, receipt)) return;
+      throw error;
+    }
 
     if (sync) {
       try {
@@ -456,7 +505,7 @@ router.post('/generate', requirePermission('ai.generate'), async (req, res) => {
         const onePot = { markdown: result.markdown, photos, title: result.title || null, subtitle: result.subtitle || null, html: result.html || null };
         return res.json({ jobId, status: 'succeeded', result: onePot });
       } catch (e) {
-        if (e.code === ACTIVITY_SOURCE_UNAVAILABLE) {
+        if (e.code === ACTIVITY_SOURCE_UNAVAILABLE || (OUTCOME_UNKNOWN && e.code === OUTCOME_UNKNOWN)) {
           return res.status(409).json({ jobId, status: 'failed', code: e.code, message: e.message });
         }
         console.error('sync generate error', e);
@@ -470,6 +519,7 @@ router.post('/generate', requirePermission('ai.generate'), async (req, res) => {
   } catch (e) {
     if (sendActivitySourceError(res, e)) return;
     if (sendWorkspaceError(res, e)) return;
+    if (e.code === 'INVALID_NEWS_REQUEST_KEY') return res.status(400).json({ message: e.message });
     if (e.statusCode === 429) return res.status(429).json({ code: 4290, message: e.message });
     console.error('POST /api/ai/news/generate error', e);
     res.status(500).json({ code: 5000, message: 'Internal server error' });
@@ -478,16 +528,21 @@ router.post('/generate', requirePermission('ai.generate'), async (req, res) => {
 
 // GET /api/ai/news/jobs/:jobId
 router.get('/jobs/:jobId', requirePermission('ai.generate'), async (req, res) => {
+  res.set('Cache-Control', 'private, no-store');
   try {
     const id = parseInt(req.params.jobId, 10);
     if (!id) return res.status(400).json({ code: 4001, message: 'invalid job id' });
     const job = await aiNewsDao.findJob(pool, id);
     if (!job) return res.status(404).json({ code: 4041, message: 'job not found' });
 
-    const scope = newsScope(req, await resolveWorkspace(req));
+    const workspace = await resolveWorkspace(req);
+    const scope = newsScope(req, workspace);
     if (!ownsNewsRecord(job, scope)) return res.status(404).json({ code: 4041, message: 'job not found' });
 
-    const result = await aiNewsDao.findLatestResult(pool, id);
+    const storedResult = await aiNewsDao.findLatestResult(pool, id);
+    const sourceError = storedResult && await unavailableNewsSources(() =>
+      assertJobActivitySources(pool, job, readJsonColumn(job.options, {}), workspace));
+    const result = sourceError ? null : storedResult;
 
     let photos = [];
     if (result && result.placeholders) {
@@ -505,7 +560,9 @@ router.get('/jobs/:jobId', requirePermission('ai.generate'), async (req, res) =>
       startedAt: job.started_at,
       finishedAt: job.finished_at,
       result: result ? { markdown: result.markdown, photos, title: result.title || null, subtitle: result.subtitle || null, html: result.html || null } : null,
-      error: job.error || null
+      error: sourceError?.message || job.error || null,
+      ...(sourceError?.kind && { sourceKind: sourceError.kind }),
+      ...((sourceError || job.failure_code) && { errorCode: sourceError?.code || job.failure_code, retryable: false })
     });
   } catch (e) {
     console.error('GET /api/ai/news/jobs/:jobId error', e);
@@ -515,6 +572,7 @@ router.get('/jobs/:jobId', requirePermission('ai.generate'), async (req, res) =>
 
 // Reference provenance belongs to the original job, not the currently selected input materials.
 router.get('/jobs/:jobId/references', requirePermission('ai.generate'), async (req, res) => {
+  res.set('Cache-Control', 'private, no-store');
   try {
     const id = positiveId(req.params.jobId);
     if (!id) return res.status(400).json({ message: '任务编号无效' });
@@ -526,9 +584,15 @@ router.get('/jobs/:jobId/references', requirePermission('ai.generate'), async (r
     let snapshot;
     try { snapshot = typeof row.form_snapshot === 'string' ? JSON.parse(row.form_snapshot) : row.form_snapshot; }
     catch { snapshot = null; }
+    const options = readJsonColumn(row.options, {});
+    const sourceError = await unavailableNewsSources(() => assertNewsSourceAccess(pool, workspace, {
+      activitySources: snapshot?.activitySources ?? options?.activitySources,
+      sources: snapshot?.newsSourceScope || readJobNewsSources(row, options, recoveryPhotoIds(row.selected_photo_ids)),
+    }));
+    if (sourceError) return sendActivitySourceError(res, sourceError);
     const references = Array.isArray(snapshot?.usedReferenceArticles) ? snapshot.usedReferenceArticles
       : usedReferenceSnapshot(snapshot, row.prompt_text);
-    return res.set('Cache-Control', 'private, no-store').json({ references });
+    return res.json({ references });
   } catch (error) {
     if (sendWorkspaceError(res, error)) return;
     console.error('GET /api/ai/news/jobs/:jobId/references error', error.code || error.message);
@@ -699,6 +763,8 @@ router.post('/generate/batch', requirePermission('ai.generate'), async (req, res
       interviewText: String(interviewText), writingRequirements, channelSettings,
       referenceSelectionStatus: selectedReferences.status,
       usedReferenceArticles: usedReferenceSnapshot(selectedReferences.form, selectedReferences.text) };
+    const newsSourceScope = snapshotNewsSources(photoContext, selectedPhotos, projectId);
+    formSnapshotToStore.newsSourceScope = newsSourceScope;
     delete formSnapshotToStore.selectedPhotos; // Photo IDs are stored on the batch; names for fact checks come from the editor.
     if (sources.length) formSnapshotToStore.activitySources = sources;
     else delete formSnapshotToStore.activitySources;
@@ -713,7 +779,7 @@ router.post('/generate/batch', requirePermission('ai.generate'), async (req, res
           selectedPhotoIds: selectedPhotos.map(photo => photo.id), status: 'pending', clientRequestId: clientRequestId ?? null, requestHash,
         });
         const batchId = batchInsert.insertId;
-        await assertActivitySources(connection, workspace, sources);
+        await assertNewsSourceAccess(connection, workspace, { activitySources: sources });
         await checkAndReserveQuota(scope.organizationId, channels.length, connection);
         const jobs = [];
 
@@ -726,7 +792,7 @@ router.post('/generate/batch', requirePermission('ai.generate'), async (req, res
           const photoBudget = Math.min(selectedPhotos.length, getChannelPhotoLimit(template));
           const defaultTokens = Number(template.default_max_tokens) || policy?.defaultTokens || 1600;
           const maxTokens = Math.min(8000, Math.max(defaultTokens, words * 2 + photoBudget * 80 + 400));
-          const jobOptions = { batchChannelKey: channelKey, maxTokens, activitySources: sources,
+          const jobOptions = { batchChannelKey: channelKey, maxTokens, activitySources: sources, newsSourceScope,
             selectedPhotos: selectedPhotos.map(p => ({ id: p.id, photographerId: p.photographerId || null })) };
           if (channelKey !== 'xiaohongshu') jobOptions.newsPlainTextEmoji = permittedEmoji;
           if (channelKey === 'wechat_article') {
@@ -796,7 +862,7 @@ function isRecoverableWechatJob(job) {
   } catch (_) { return true; }
 }
 
-function batchRecovery(formSnapshot, storedIds, jobRows, reviewCredits) {
+function batchRecovery(formSnapshot, storedIds, jobRows, reviewCredits, sourceError) {
   const form = {};
   for (const key of ['sourceMaterial', 'eventName', 'eventDate', 'location', 'organizer', 'participants', 'highlights',
     'usage', 'tone', 'targetWords', 'writingMode', 'contentTemplate', 'contentOutline']) {
@@ -805,10 +871,17 @@ function batchRecovery(formSnapshot, storedIds, jobRows, reviewCredits) {
   if (['', 'recap', 'notice', 'invitation'].includes(formSnapshot.noteMode)) form.noteMode = formSnapshot.noteMode;
   if (Number.isFinite(formSnapshot.targetWords)) form.targetWords = formSnapshot.targetWords;
   if (typeof reviewCredits === 'boolean') form.reviewCredits = reviewCredits;
-  const sources = selectedSources(formSnapshot);
-  if (sources.length) form.activitySources = sources;
+  if (sourceError?.kind === 'activity' || sourceError?.kind === 'scope') {
+    // Imported reports and manual notes share this legacy field without separable ranges.
+    form.sourceMaterial = '';
+    form.activitySources = [];
+  } else {
+    const sources = explicitActivitySources(formSnapshot.activitySources);
+    if (sources.length) form.activitySources = sources;
+  }
   const channelSettings = normalizeChannelSettings(formSnapshot.channelSettings, jobRows.map(job => job.channel_key));
-  return { form, selectedPhotoIds: recoveryPhotoIds(storedIds),
+  return { form, selectedPhotoIds: sourceError ? [] : recoveryPhotoIds(storedIds),
+    ...(sourceError && { sourceStatus: 'unavailable', sourceMessage: sourceError.message, sourceKind: sourceError.kind }),
     ...(Object.keys(channelSettings).length && { channelSettings }),
     interviewText: typeof formSnapshot.interviewText === 'string' ? formSnapshot.interviewText : '',
     writingRequirements: typeof formSnapshot.writingRequirements === 'string' ? formSnapshot.writingRequirements : '',
@@ -833,7 +906,8 @@ router.get('/batches/:batchId', requirePermission('ai.generate'), async (req, re
     const batch = progressOnly ? await aiNewsDao.findBatchProgress(pool, id) : await aiNewsDao.findBatch(pool, id);
     if (!batch) return res.status(404).json({ code: 4041, message: 'batch not found' });
 
-    const scope = newsScope(req, await resolveWorkspace(req));
+    const workspace = await resolveWorkspace(req);
+    const scope = newsScope(req, workspace);
     if (!ownsNewsRecord(batch, scope)) return res.status(404).json({ code: 4041, message: 'batch not found' });
 
     const jobRows = progressOnly ? await aiNewsDao.listBatchJobProgress(pool, id) : await aiNewsDao.listBatchJobs(pool, id);
@@ -850,10 +924,25 @@ router.get('/batches/:batchId', requirePermission('ai.generate'), async (req, re
     const resultRows = await aiNewsDao.listLatestJobResults(pool, resultJobs.map(job => job.id));
     const resultsByJobId = new Map(resultRows.map(result => [String(result.job_id), result]));
 
-    // 已确认的稿件只返回状态。首次给该客户端交付稿件时才读取核验材料。
-    const material = progressOnly && resultRows.length ? await aiNewsDao.findBatchDraftMaterial(pool, id) : batch;
+    // Reopening a draft verifies access even for results already on the device.
+    // Do not re-send or re-check the entire text of an acknowledged article.
+    const verifySources = recovering || resultRows.length > 0 || (progressOnly && req.query.verifySources === '1');
+    const material = progressOnly && verifySources ? await aiNewsDao.findBatchDraftMaterial(pool, id) : batch;
     if (!material) return res.status(404).json({ code: 4041, message: 'batch not found' });
     const formSnapshot = readJsonColumn(material.form_snapshot, {}) || {};
+    const sourceError = verifySources ? await unavailableNewsSources(async () => {
+      if (formSnapshot.newsSourceScope) {
+        await assertNewsSourceAccess(pool, workspace, { activitySources: formSnapshot.activitySources, sources: formSnapshot.newsSourceScope });
+      } else if (jobRows.length) {
+        const record = progressOnly ? await aiNewsDao.findJob(pool, jobRows[0].id) : jobRows[0];
+        if (!ownsNewsRecord(record, scope)) throw new Error('Missing scoped legacy job');
+        const options = readJsonColumn(record.options, {});
+        await assertNewsSourceAccess(pool, workspace, {
+          activitySources: formSnapshot.activitySources ?? options?.activitySources,
+          sources: readJobNewsSources(record, options, recoveryPhotoIds(material.selected_photo_ids)),
+        });
+      }
+    }) : null;
     const wechatJob = jobRows.find(job => job.channel_key === 'wechat_article');
     const wechatOptions = readJsonColumn(wechatJob?.options, {});
     let reviewCredits = typeof formSnapshot.reviewCredits === 'boolean' ? formSnapshot.reviewCredits
@@ -871,7 +960,7 @@ router.get('/batches/:batchId', requirePermission('ai.generate'), async (req, re
     const jobs = [];
     let evidence, photoOcr, selectedPhotoIds;
     for (const job of jobRows) {
-      const result = resultsByJobId.get(String(job.id));
+      const result = sourceError ? null : resultsByJobId.get(String(job.id));
       const markdown = result?.markdown && job.channel_key === 'wechat_article' && reviewCredits === false
         ? omitReviewPlaceholders(result.markdown) : result?.markdown;
 
@@ -913,7 +1002,9 @@ router.get('/batches/:batchId', requirePermission('ai.generate'), async (req, re
         createdAt: job.created_at,
         startedAt: job.started_at,
         finishedAt: job.finished_at,
-        error: job.error || null,
+        error: sourceError?.message || job.error || null,
+        ...(sourceError?.kind && { sourceKind: sourceError.kind }),
+        ...((sourceError || job.failure_code) && { errorCode: sourceError?.code || job.failure_code, retryable: false }),
         result: result ? {
           title: result.title || null,
           subtitle: result.subtitle || null,
@@ -955,7 +1046,7 @@ router.get('/batches/:batchId', requirePermission('ai.generate'), async (req, re
     }
 
     res.json({ batchId: batch.id, status: aggregated, createdAt: batch.created_at, jobs,
-      ...(recovering ? { recovery: batchRecovery(formSnapshot, material.selected_photo_ids, jobRows, reviewCredits) } : {}) });
+      ...(recovering ? { recovery: batchRecovery(formSnapshot, material.selected_photo_ids, jobRows, reviewCredits, sourceError) } : {}) });
   } catch (e) {
     if (sendWorkspaceError(res, e)) return;
     console.error('GET /api/ai/news/batches/:batchId error', e);
@@ -976,9 +1067,13 @@ router.post('/jobs/:jobId/retry', requirePermission('ai.generate'), async (req, 
     const scope = newsScope(req, workspace);
     if (!ownsNewsRecord(job, scope)) return res.status(404).json({ code: 4041, message: 'job not found' });
 
+    const receipt = { scope, operation: 'retry', requestKey: newsRequestKey(req), requestHash: batchRequestHash({ jobId: id }) };
+    if (await replayNewsJobReceipt(res, receipt)) return;
+
     if (job.status !== 'failed') {
       return res.status(409).json({ code: 4091, message: `job status is ${job.status}, only failed jobs can be retried` });
     }
+    if (job.failure_code) return res.status(409).json({ code: job.failure_code, message: job.error });
 
     const options = readJsonColumn(job.options, {});
     if (options?.requiresWechatPhotoEvidence) return res.status(422).json({ message: WECHAT_PHOTO_EVIDENCE_MESSAGE });
@@ -988,12 +1083,26 @@ router.post('/jobs/:jobId/retry', requirePermission('ai.generate'), async (req, 
 
     const availability = getNewsGenerationAvailability();
     if (!availability.generationAvailable) return res.status(503).json({ message: availability.reason });
-    const updated = await withTransaction(pool, async conn => {
-      await assertJobActivitySources(conn, job, options, workspace);
-      const requeued = await aiNewsDao.requeueJob(conn, id, job.retry_count);
-      if (requeued) await checkAndReserveQuota(scope.organizationId, 1, conn);
-      return requeued;
-    });
+    let updated, sourceError;
+    try {
+      updated = await withTransaction(pool, async conn => {
+        sourceError = await unavailableNewsSources(() => assertJobActivitySources(conn, job, options, workspace));
+        if (sourceError) {
+          await aiNewsDao.blockNewsRetry(conn, { jobId: id, retryCount: job.retry_count, code: sourceError.code, message: sourceError.message });
+          return false;
+        }
+        if (receipt.requestKey) await aiNewsDao.insertNewsJobReceipt(conn, { ...receipt, ...scope, jobId: id });
+        if (!await aiNewsDao.requeueJob(conn, id, job.retry_count)) {
+          throw Object.assign(new Error('Job retry state changed'), { code: 'NEWS_RETRY_CHANGED' });
+        }
+        await checkAndReserveQuota(scope.organizationId, 1, conn);
+        return true;
+      });
+    } catch (error) {
+      if (error.code === 'ER_DUP_ENTRY' && await replayNewsJobReceipt(res, receipt)) return;
+      if (error.code !== 'NEWS_RETRY_CHANGED') throw error;
+    }
+    if (sourceError && sendActivitySourceError(res, sourceError)) return;
     if (!updated) {
       return res.status(409).json({ code: 4091, message: 'job status changed, only failed jobs can be retried' });
     }
@@ -1002,6 +1111,7 @@ router.post('/jobs/:jobId/retry', requirePermission('ai.generate'), async (req, 
     res.json({ jobId: id, status: 'pending' });
   } catch (e) {
     if (sendActivitySourceError(res, e) || sendWorkspaceError(res, e)) return;
+    if (e.code === 'INVALID_NEWS_REQUEST_KEY') return res.status(400).json({ message: e.message });
     if (e.statusCode === 429) return res.status(429).json({ code: 4290, message: e.message });
     console.error('POST /api/ai/news/jobs/:jobId/retry error', e);
     res.status(500).json({ code: 5000, message: 'Internal server error' });

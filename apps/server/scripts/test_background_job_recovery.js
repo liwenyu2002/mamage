@@ -1,6 +1,8 @@
 const assert = require('node:assert/strict');
 const mock = (name,exports)=>{const id=require.resolve(name);require.cache[id]={id,filename:id,loaded:true,exports};};
-const locks=new Map(), jobs=new Map([[1,{id:1,status:'running',prompt_text:'test',options:{},user_id:7}]]), results=[];
+const locks = new Map(), jobs = new Map(), results = [];
+const job = id => ({ id, status: 'pending', prompt_text: 'test', options: {}, user_id: 7, organization_id: 2 });
+jobs.set(1, job(1));
 let modelCalls=0, allowModel, scanCalls=0, allowScan, resets=0;
 let contestedItem = false, itemReads = 0, itemClaims = 0;
 const imported={id:3,project_id:9,organization_id:2,unit_id:1,provider:'photoplus',status:'queued',scan_status:'pending',source_url:'https://example.test/album'};
@@ -8,7 +10,17 @@ async function query(sql,p=[]) {
   if(sql.startsWith('SELECT * FROM ai_jobs'))return [[structuredClone(jobs.get(p[0]))].filter(Boolean)];
   if(sql.startsWith('SELECT id FROM ai_jobs'))return [[...jobs.values()].filter(j=>['pending','running'].includes(j.status)).map(j=>({id:j.id}))];
   if(sql.startsWith('SELECT * FROM ai_results'))return [results.filter(r=>r.job_id===p[0])];
-  if(sql.startsWith('UPDATE ai_jobs')){jobs.get(p.at(-1)).status=p[0];return [{affectedRows:1}];}
+  if (sql.startsWith("UPDATE ai_jobs SET status='running'")) {
+    const record = jobs.get(p[0]);
+    if (record.status !== 'pending' || record.dispatch_started_at) return [{ affectedRows: 0 }];
+    Object.assign(record, { status: 'running', dispatch_started_at: new Date() });
+    return [{ affectedRows: 1 }];
+  }
+  if (sql.startsWith("UPDATE ai_jobs SET status='failed'")) {
+    Object.assign(jobs.get(p[2]), { status: 'failed', failure_code: p[0], error: p[1] });
+    return [{ affectedRows: 1 }];
+  }
+  if(sql.startsWith('UPDATE ai_jobs SET status = ?')){jobs.get(p.at(-1)).status=p[0];return [{affectedRows:1}];}
   if(sql.startsWith('INSERT INTO ai_results')){results.push({job_id:p[0],title:p[1],placeholders:p[5]});return [{insertId:results.length}];}
   if(sql.startsWith('SELECT organization_id FROM users'))return [[{organization_id:2}]];
   if(sql.startsWith('SELECT * FROM external_import_jobs'))return [['queued','running'].includes(imported.status)?[{...imported}]:[]];
@@ -41,10 +53,18 @@ const pool={query,async getConnection(){
   },async beginTransaction(){},async commit(){},async rollback(){},release(){}};
 }};
 mock('../db',{pool});
-mock('../ai_function/ai_for_news/ai_for_news',{generateFromPrompt:async()=>{
+mock('../ai_function/ai_for_news/ai_for_news',{getNewsGenerationAvailability: () => ({ generationAvailable: true }), generateFromPrompt:async()=>{
   modelCalls++;await new Promise(resolve=>{allowModel=resolve;});return {title:'Recovered',markdown:'News',placeholders:[],tokens:0};
 }});
 mock('../lib/channel_templates',{getTemplateByKey:async()=>null});
+// Source authorization and withdrawal are exercised in test_news_article_workflow.
+mock('../lib/news_activity_evidence', {
+  ACTIVITY_SOURCE_UNAVAILABLE: 'ACTIVITY_SOURCE_UNAVAILABLE',
+  assertJobActivitySources: async (_db, row) => {
+    assert.equal(row.organization_id, 2);
+    assert.equal(row.user_id, 7);
+  },
+});
 mock('../lib/ai_quota',{acquire:async()=>{},release:()=>{},recordTokens:async()=>{}});
 const worker=require('../lib/ai_job_worker');
 const until=async check=>{for(let i=0;i<200;i++){if(check())return;await new Promise(r=>setTimeout(r,5));}throw Error('Test condition timed out');};
@@ -57,7 +77,12 @@ const until=async check=>{for(let i=0;i<200;i++){if(check())return;await new Pro
   jobs.get(1).status='running';
   await worker.processJob(1);
   assert.equal(jobs.get(1).status,'succeeded');assert.equal(modelCalls,1,'recover stored results without paying twice');
-  jobs.set(2,{...jobs.get(1),id:2,status:'pending'});
+  jobs.set(3, { ...job(3), status: 'running', dispatch_started_at: new Date() });
+  await worker.processJob(3);
+  assert.equal(jobs.get(3).status, 'failed');
+  assert.equal(jobs.get(3).failure_code, 'MODEL_OUTCOME_UNKNOWN');
+  assert.equal(modelCalls, 1, 'a lost running call must not cross the paid dispatch boundary twice');
+  jobs.set(2, job(2));
   await worker.pump();await until(()=>modelCalls===2);allowModel();await until(()=>jobs.get(2).status==='succeeded');
   await until(()=>locks.size===0);
   mock('../routes/upload',{});mock('../lib/cos_storage',{});

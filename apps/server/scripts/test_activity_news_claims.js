@@ -24,10 +24,13 @@ function one(issues, type, assetId) {
   return issue;
 }
 
-test('团代会简称不带届次时，引用确有正式名称的那篇，标题与导语去重', () => {
+test('团代会简称不带届次时，引用确有正式名称的那篇，分别标记标题与导语，同一字段内去重', () => {
   const title = '共青团春山学院第二次代表大会胜利召开';
   const other = { ...congress, assetId: 30, title: '团代会快讯', text: '团代会在礼堂召开。' };
-  const issue = one(check(title + '。', [other, congress], title), 'activity_edition', 31);
+  const issues = check(title + '。' + title + '。', [other, congress], title);
+  assert.deepEqual(issues.map(hit => [hit.type, hit.assetId, hit.target]),
+    [['activity_edition', 31, 'title'], ['activity_edition', 31, 'body']]);
+  const [issue] = issues;
   assert.equal(issue.found, '共青团春山学院第二次代表大会');
   assert.match(issue.expect, /第一次代表大会/);
   assert.ok([congress.title, congress.text].some(line => line.includes(issue.evidence)));
@@ -240,6 +243,9 @@ test('人工原始材料可核对发言，往届、摘要和过期报道不替�
   assert.equal(manual[0]?.type, 'activity_speaker');
   assert.equal(manual[0]?.evidence, original);
   assert.equal(manual[0]?.assetId, undefined);
+  assert.deepEqual(checkActivityClaims({ title: markdown, markdown, sourceMaterials: [original] })
+    .map(issue => [issue.type, issue.target, issue.evidenceSource]),
+  [['activity_speaker', 'title', 'writing_material'], ['activity_speaker', 'body', 'writing_material']]);
   for (const report of [article('去年，' + original), { ...article(original), summaryOnly: true },
     { ...article(original), stale: true }]) {
     const issues = checkActivityClaims({ markdown, sourceMaterials: [markdown], reports: [report] });

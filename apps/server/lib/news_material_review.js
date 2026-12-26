@@ -79,11 +79,47 @@ function photoSources(context, albumInfo = selectedAlbumInfo(context)) {
 }
 
 function hasHumanNewsMaterial(form, interviewText) {
-  return humanSources(form, interviewText).length > 0;
+  if ([form.sourceMaterial, form.highlights, interviewText].some(cleanText)) return true;
+  // Dates, locations and names of organizers or attendees supplement a story.
+  const eventName = cleanText(form.eventName);
+  const genericName = /^(?:活动|本次活动|未命名(?:活动)?|无标题|待定|待填写)[。.!！?？…]*$/u;
+  const dateOnly = /^[\p{N}\s年月日号时分秒/.:：–—-]+$/u;
+  return /\p{L}/u.test(eventName) && !genericName.test(eventName) && !dateOnly.test(eventName);
+}
+
+const activityActions = [
+  '讲解|演示|展示|汇报|分享|授课|讲座|演讲|发言|研讨|讨论|提问|答疑|问答|点评|辩论|座谈|对谈|采访|宣讲|交流会|工作坊',
+  '排练|演出|表演|朗诵|训练|比赛|竞赛|投票|表决|颁奖|签约|参观|开幕|闭幕',
+  '调试|组装|搭建|制作|绘制|测量|采样|种植|清扫|发放|捐赠|募捐|志愿服务|义诊|义卖',
+];
+const activityContent = new RegExp(`(?:${activityActions.join('|')})(?!服|衫|鞋|裤|器材|道具|稿|席)`, 'u');
+const experimentContent = /(?:做|进行|开展)(?:了)?实验|实验(?:步骤|操作)/u;
+const englishActivityContent = /\b(?:workshop|seminar|symposium|panel discussion|present(?:ed|ing)|demonstrat(?:ed|ing)|discuss(?:ed|ing))\b/i;
+const imageFilename = /^[^\r\n。！？：，]+\.(?:jpe?g|png|heic|webp|tiff?|raw|mp4|mov)$/i;
+const visualPresentation = /(?:镜头|画面|图|照片|图片|构图|背景|布景|器材|穿着|衣着|服饰)(?:中|里|内)?(?:主要|正在|清晰地?|着重|只)?展示/gu;
+
+function hasActivityContent(value, metadata = []) {
+  const text = cleanText(value);
+  if (!text || metadata.some(item => cleanText(item) === text)
+      || imageFilename.test(value.trim())) return false;
+  const content = text.replace(visualPresentation, '');
+  return activityContent.test(content) || experimentContent.test(content) || englishActivityContent.test(content);
 }
 
 function hasWritingPhotoEvidence(context) {
-  return photoSources(context).some(source => source.reportable);
+  // Titles, tags, timeline labels and face observations supply context only.
+  return (context?.albums || []).some(album => hasActivityContent(album.description, [album.title])) ||
+    (context?.photos || []).some(photo => [photo.description, photo.detailedDescription, photo.ocrText]
+      .some(value => hasActivityContent(value, [photo.originalFilename])));
+}
+
+function assessNewsDraftMaterial(form, interviewText, photoContext, fullPrompt) {
+  if (form.writingMode === 'rewrite' && !cleanText(form.sourceMaterial)) {
+    return { message: '请先粘贴需要润色的原稿。' };
+  }
+  if (hasHumanNewsMaterial(form, interviewText) || cleanText(fullPrompt)) return { photoOnly: false };
+  if (hasWritingPhotoEvidence(photoContext)) return { photoOnly: true };
+  return { message: '现有材料不足以起稿。请补充一句活动要点，或选择有现场内容的照片。' };
 }
 
 function photoReferenceTopic(context) {
@@ -148,4 +184,5 @@ async function reviewNewsMaterial({ entries, longSources, prompt }, { request = 
   return { groups: groupMaterial([...entries, ...extracted]), tokens: response.tokens };
 }
 
-module.exports = { hasHumanNewsMaterial, hasWritingPhotoEvidence, photoReferenceTopic, prepareMaterialReview, reviewNewsMaterial };
+module.exports = { hasHumanNewsMaterial, hasWritingPhotoEvidence, assessNewsDraftMaterial, photoReferenceTopic,
+  prepareMaterialReview, reviewNewsMaterial };

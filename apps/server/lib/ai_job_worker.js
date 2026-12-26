@@ -1,20 +1,32 @@
 const { pool } = require('../db');
-const { generateFromPrompt, NEWS_CHANNEL_UNAVAILABLE_MESSAGE } = require('../ai_function/ai_for_news/ai_for_news');
+const { generateFromPrompt, getNewsGenerationAvailability, NEWS_CHANNEL_UNAVAILABLE_MESSAGE,
+  WECHAT_PHOTO_EVIDENCE_MESSAGE } = require('../ai_function/ai_for_news/ai_for_news');
 const { getTemplateByKey } = require('./channel_templates');
 const { acquire, release, recordTokens } = require('./ai_quota');
 const { acquireJobLock } = require('./job_lock');
-const { addJobTokens } = require('./queries/ai_news');
+const { addJobTokens, startNewsDispatch, failNewsJob } = require('./queries/ai_news');
 const { assertJobActivitySources, ACTIVITY_SOURCE_UNAVAILABLE } = require('./news_activity_evidence');
 const running = new Set();
 let started = false;
 let pumping = false;
 let ticker;
 let stopping = false;
+const OUTCOME_UNKNOWN = 'MODEL_OUTCOME_UNKNOWN';
+const outcomeUnknown = '上次模型调用结果未确认。任务已停止，请联系管理员核对用量。';
+const rejectedOutput = new Set([
+  '模型返回的渠道稿件格式异常，请重试。',
+  '模型未返回有效正文，请重试',
+  '模型未返回有效内容，请重试',
+  '模型输出格式异常（可能被截断），请重试或降低目标字数',
+  '模型调用失败（稿件输出被截断，请减少目标字数或配图数量后重试），请稍后重试',
+]);
 
 async function processJob(jobId, heldLock = null) {
   const lock = heldLock || await acquireJobLock(pool, `ai-news:${jobId}`);
   if (!lock) return null;
   const db = lock.connection;
+  let dispatched = false;
+  let withdrawnDuringCall;
   try {
     const [rows] = await db.query('SELECT * FROM ai_jobs WHERE id = ?', [jobId]);
     if (!rows || rows.length === 0) return;
@@ -22,12 +34,19 @@ async function processJob(jobId, heldLock = null) {
     if (!['pending', 'running'].includes(job.status)) return null;
     const [saved] = await db.query('SELECT * FROM ai_results WHERE job_id = ? ORDER BY id DESC LIMIT 1', [jobId]);
     if (saved.length) {
-      await db.query('UPDATE ai_jobs SET status = ?, error = NULL, finished_at = NOW() WHERE id = ?', ['succeeded', jobId]);
+      const { readJsonColumn } = require('./json_column');
+      await assertJobActivitySources(db, job, readJsonColumn(job.options, {}));
+      await lock.assertOwned();
+      await db.query('UPDATE ai_jobs SET status = ?, error = NULL, failure_code = NULL, finished_at = NOW() WHERE id = ?', ['succeeded', jobId]);
       return { ...saved[0], placeholders: typeof saved[0].placeholders === 'string'
         ? JSON.parse(saved[0].placeholders || '[]') : (saved[0].placeholders || []) };
     }
 
-    await db.query('UPDATE ai_jobs SET status = ?, error = NULL, started_at = NOW() WHERE id = ?', ['running', jobId]);
+    if (job.status === 'running' || job.dispatch_started_at) {
+      await lock.assertOwned();
+      await failNewsJob(db, jobId, OUTCOME_UNKNOWN, outcomeUnknown);
+      return null;
+    }
 
     // call AI — accept options stored as JSON string or already-parsed object
     let options = {};
@@ -50,7 +69,6 @@ async function processJob(jobId, heldLock = null) {
 
     let usageRecorded = false;
     const recordUsage = async tokens => {
-      // Legacy jobs with unproven provenance use the unassigned ledger.
       const orgId = job.organization_id;
       await lock.assertOwned();
       await db.beginTransaction();
@@ -61,6 +79,12 @@ async function processJob(jobId, heldLock = null) {
         usageRecorded = true;
       } catch (error) {
         await db.rollback().catch(() => null);
+        throw error;
+      }
+      // The adapter acknowledges each metered reply before it may retry a malformed response.
+      try { await assertJobActivitySources(db, job, options); }
+      catch (error) {
+        if (error.code === ACTIVITY_SOURCE_UNAVAILABLE) withdrawnDuringCall = error;
         throw error;
       }
     };
@@ -76,6 +100,19 @@ async function processJob(jobId, heldLock = null) {
         console.warn('[ai_job_worker] activity source check failed', jobId, error.code || error.name);
         throw new Error('暂时无法核验活动报道，请稍后重试。');
       }
+      if (options.requiresWechatPhotoEvidence) {
+        throw Object.assign(new Error(WECHAT_PHOTO_EVIDENCE_MESSAGE),
+          { code: ACTIVITY_SOURCE_UNAVAILABLE });
+      }
+      if (!options.purpose || options.purpose === 'paragraph-rewrite') {
+        const availability = getNewsGenerationAvailability();
+        if (!availability.generationAvailable) throw new Error(availability.reason);
+      }
+      await lock.assertOwned();
+      // Commit the dispatch boundary before crossing into the provider. A replacement
+      // worker can recover a result, but cannot assume a running call is safe to repeat.
+      if (!await startNewsDispatch(db, jobId)) return null;
+      dispatched = true;
       result = options.purpose === 'wechat-layout'
         ? await require('./wechat_layout').generateLayout({ options })
         : options.purpose === 'wechat-revision' ? await require('./news_revision').generateRevision({ options })
@@ -106,6 +143,7 @@ async function processJob(jobId, heldLock = null) {
     }
 
     if (!usageRecorded && result.tokens) await recordUsage(result.tokens);
+    await assertJobActivitySources(db, job, options);
     await lock.assertOwned();
     await db.beginTransaction();
     await db.query(
@@ -127,13 +165,18 @@ async function processJob(jobId, heldLock = null) {
 
     console.log('[ai_job_worker] job succeeded', jobId);
     return result;
-  } catch (e) {
+  } catch (error) {
+    const e = withdrawnDuringCall || error;
     await db.rollback().catch(() => null);
     console.error('[ai_job_worker] job failed', jobId, e && e.stack ? e.stack : e);
+    const sourceBlocked = e?.code === ACTIVITY_SOURCE_UNAVAILABLE;
+    const ambiguous = dispatched && !sourceBlocked && !rejectedOutput.has(e?.message);
     try {
       await lock.assertOwned();
-      await db.query('UPDATE ai_jobs SET status = ?, error = ?, finished_at = NOW() WHERE id = ?', ['failed', String(e && e.message || e), jobId]);
+      await failNewsJob(db, jobId, sourceBlocked ? ACTIVITY_SOURCE_UNAVAILABLE : ambiguous ? OUTCOME_UNKNOWN : null,
+        ambiguous ? outcomeUnknown : String(e?.message || e));
     } catch (ee) {}
+    if (ambiguous) throw Object.assign(new Error(outcomeUnknown, { cause: e }), { code: OUTCOME_UNKNOWN });
     throw e;
   } finally { await lock.release(); }
 }
@@ -187,4 +230,4 @@ async function stop() {
   await require('./runtime_lifecycle').waitForIdle(() => !pumping && running.size === 0);
 }
 
-module.exports = { enqueueJob, runJobNow, processJob, start, pump, stop };
+module.exports = { enqueueJob, runJobNow, processJob, start, pump, stop, OUTCOME_UNKNOWN };

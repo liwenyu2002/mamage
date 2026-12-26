@@ -2,7 +2,8 @@
 // Evidence is read once per check (once per batch response across all channels).
 const { withTransaction } = require('./db_transaction');
 const { scopeFor } = require('./wechat_monitor_store');
-const { resolveWorkspace, WorkspaceAccessError } = require('./workspace_access');
+const { resolveWorkspace, WorkspaceAccessError, requirePhotosAccess, requireProjectAccess } = require('./workspace_access');
+const { getFacePermissions } = require('./face_access');
 const { workspacePermission } = require('./access_policy');
 const { readJsonColumn } = require('./json_column');
 const { visibleConfirmedSources } = require('./queries/activity_writing');
@@ -18,9 +19,11 @@ const positive = value => (typeof value === 'string' || typeof value === 'number
 const unavailable = () => ({ status: 'unavailable', reports: [] });
 
 const ACTIVITY_SOURCE_UNAVAILABLE = 'ACTIVITY_SOURCE_UNAVAILABLE';
-function sourceUnavailable() {
-  return Object.assign(new Error('有活动报道无法用于写稿，请删除旧报道及引用，或重新选取可用报道后提交。'), {
-    code: ACTIVITY_SOURCE_UNAVAILABLE,
+function sourceUnavailable(kind = 'activity') {
+  const message = kind === 'activity' ? '有活动报道无法用于写稿，请删除旧报道及引用，或重新选取可用报道后提交。'
+    : '图库材料或写稿权限已变化，请重新选择有权使用的材料后提交。';
+  return Object.assign(new Error(message), {
+    code: ACTIVITY_SOURCE_UNAVAILABLE, kind,
   });
 }
 
@@ -52,29 +55,66 @@ async function assertActivitySources(db, workspace, refs) {
   })) throw sourceUnavailable();
 }
 
+function snapshotNewsSources(photoContext, selectedPhotos = [], projectId) {
+  return {
+    photoIds: [...new Set([...selectedPhotos, ...(photoContext?.photos || [])].map(photo => Number(photo.id)).filter(positive))],
+    albumIds: [...new Set([projectId, ...(photoContext?.albums || []).map(album => album.id)].map(Number).filter(positive))],
+    faceSearch: (photoContext?.photos || []).some(photo => photo.people?.length > 0 || photo.faceNames?.length > 0),
+  };
+}
+
+function legacyPhotoContext(prompt) {
+  const section = '\n<<<SRC photo_context>>>\n';
+  const start = typeof prompt === 'string' ? prompt.lastIndexOf(section) : -1;
+  if (start < 0 || !prompt.endsWith('\n<<<END photo_context>>>')) return null;
+  const context = readJsonColumn(prompt.slice(start + section.length, -'\n<<<END photo_context>>>'.length), null);
+  if (context?.version !== 1 || !Array.isArray(context.albums) || !Array.isArray(context.photos)) throw sourceUnavailable('gallery');
+  return context;
+}
+
+function readJobNewsSources(job, options, oldPhotoIds = []) {
+  return options?.newsSourceScope || snapshotNewsSources(legacyPhotoContext(job.prompt_text),
+    [...(options?.selectedPhotos || []), ...oldPhotoIds.map(id => ({ id }))], job.project_id);
+}
+
+async function assertNewsSourceAccess(db, workspace, { activitySources, sources }) {
+  await assertActivitySources(db, workspace, explicitActivitySources(activitySources));
+  if (!sources) return;
+  const req = { workspace };
+  try {
+    if (sources.photoIds.length) await requirePhotosAccess(req, sources.photoIds, 'read', db);
+    for (const id of sources.albumIds) await requireProjectAccess(req, id, 'read', db);
+    if (sources.faceSearch && !(await getFacePermissions(workspace, db)).search) throw sourceUnavailable('gallery');
+  } catch (error) {
+    if (error instanceof WorkspaceAccessError && error.status < 500) throw sourceUnavailable('gallery');
+    throw error;
+  }
+}
+
 async function assertJobActivitySources(db, job, options, workspace) {
   let raw = options?.activitySources;
-  if (raw === undefined && job.batch_id) {
-    const legacy = await findLegacyJobActivitySources(db, job);
+  let legacy;
+  if (job.batch_id && (raw === undefined || !options?.newsSourceScope)) {
+    legacy = await findLegacyJobActivitySources(db, job);
     if (!legacy) throw sourceUnavailable();
-    raw = readJsonColumn(legacy.activitySources, undefined);
+    if (raw === undefined) raw = readJsonColumn(legacy.activitySources, undefined);
   }
-  const refs = explicitActivitySources(raw);
-  if (!refs.length) return;
   if (!workspace) {
     const user = await findRequestUser(db, job.user_id);
-    if (!user || Number(user.organization_id) !== Number(job.organization_id)) throw sourceUnavailable();
+    if (!job.organization_id || !user || Number(user.organization_id) !== Number(job.organization_id)) throw sourceUnavailable('scope');
     try {
       workspace = await resolveWorkspace({ user, get: () => String(job.unit_id ?? 'legacy') }, db);
     } catch (error) {
-      if (error instanceof WorkspaceAccessError && error.status < 500) throw sourceUnavailable();
+      if (error instanceof WorkspaceAccessError && error.status < 500) throw sourceUnavailable('scope');
       throw error;
     }
-    if (!workspacePermission(workspace, 'ai.generate', false)) throw sourceUnavailable();
+    if (!workspacePermission(workspace, 'ai.generate', false)) throw sourceUnavailable('scope');
   }
   if (Number(workspace.orgId) !== Number(job.organization_id) ||
-      (workspace.unitId ?? null) !== (job.unit_id == null ? null : Number(job.unit_id))) throw sourceUnavailable();
-  await assertActivitySources(db, workspace, refs);
+      (workspace.unitId ?? null) !== (job.unit_id == null ? null : Number(job.unit_id))) throw sourceUnavailable('scope');
+  const oldPhotoIds = readJsonColumn(legacy?.selected_photo_ids, []) || [];
+  const sources = readJobNewsSources({ ...job, project_id: job.project_id ?? legacy?.project_id }, options, oldPhotoIds);
+  await assertNewsSourceAccess(db, workspace, { activitySources: raw, sources });
 }
 
 // IDs are hints, not authorization. The link must still be a separate line in
@@ -143,4 +183,4 @@ async function loadActivityEvidence(pool, req, form, photoIds, batch) {
 }
 
 module.exports = { loadActivityEvidence, evidenceFor, selectedSources, explicitActivitySources, assertActivitySources,
-  assertJobActivitySources, ACTIVITY_SOURCE_UNAVAILABLE };
+  assertJobActivitySources, assertNewsSourceAccess, snapshotNewsSources, readJobNewsSources, ACTIVITY_SOURCE_UNAVAILABLE };

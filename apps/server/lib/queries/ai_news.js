@@ -29,7 +29,8 @@ async function listLatestJobResults(db, jobIds) {
 
 async function findJobForReferences(db, { jobId, userId }) {
   const [rows] = await db.query(
-    `SELECT j.user_id, j.unit_id, j.organization_id, j.prompt_text, b.form_snapshot FROM ai_jobs j
+    `SELECT j.user_id, j.unit_id, j.organization_id, j.project_id, j.prompt_text, j.options,
+            b.form_snapshot, b.selected_photo_ids FROM ai_jobs j
        JOIN ai_job_batches b ON b.id = j.batch_id AND b.user_id = j.user_id
         AND b.organization_id = j.organization_id AND b.unit_id <=> j.unit_id
       WHERE j.id = ? AND j.user_id = ? LIMIT 1`, [jobId, userId]);
@@ -54,7 +55,7 @@ async function findBatchProgress(db, batchId) {
 
 async function listBatchJobProgress(db, batchId) {
   const [rows] = await db.query(
-    `SELECT id, user_id, organization_id, unit_id, channel_key, status, created_at, started_at, finished_at, error
+    `SELECT id, user_id, organization_id, unit_id, channel_key, status, created_at, started_at, finished_at, error, failure_code
        FROM ai_jobs WHERE batch_id = ? ORDER BY id ASC`, [batchId]);
   return rows || [];
 }
@@ -82,21 +83,58 @@ async function findJobReviewCredits(db, jobId, { userId, organizationId, unitId 
 
 async function findLegacyJobActivitySources(db, job) {
   const [rows] = await db.query(
-    `SELECT JSON_EXTRACT(form_snapshot, '$.activitySources') AS activitySources FROM ai_job_batches
+    `SELECT JSON_EXTRACT(form_snapshot, '$.activitySources') AS activitySources, selected_photo_ids, project_id FROM ai_job_batches
        WHERE id = ? AND user_id = ? AND organization_id <=> ? AND unit_id <=> ?`,
     [job.batch_id, job.user_id, job.organization_id ?? null, job.unit_id ?? null]);
   return rows[0];
 }
 
+async function findNewsJobReceipt(db, { userId, operation, requestKey }) {
+  const [rows] = await db.query(
+    'SELECT user_id, organization_id, unit_id, request_hash, job_id FROM ai_news_job_receipts WHERE user_id=? AND operation=? AND request_key=?',
+    [userId, operation, requestKey]);
+  return rows[0];
+}
+
+async function insertNewsJobReceipt(db, { userId, operation, requestKey, organizationId, unitId, requestHash, jobId }) {
+  await db.query(
+    'INSERT INTO ai_news_job_receipts (user_id, operation, request_key, organization_id, unit_id, request_hash, job_id) VALUES (?, ?, ?, ?, ?, ?, ?)',
+    [userId, operation, requestKey, organizationId, unitId, requestHash, jobId]);
+}
+
+async function hasLegacyGenerateKey(db, { userId, requestKey }) {
+  const [rows] = await db.query(
+    `SELECT 1 FROM ai_jobs WHERE user_id=? AND client_request_id=? AND batch_id IS NULL
+      AND JSON_EXTRACT(options, '$.purpose') IS NULL LIMIT 1`, [userId, requestKey]);
+  return rows.length > 0;
+}
+
+async function blockNewsRetry(db, { jobId, retryCount, code, message }) {
+  await db.query(
+    "UPDATE ai_jobs SET failure_code=?, error=? WHERE id=? AND status='failed' AND retry_count=? AND failure_code IS NULL",
+    [code, message, jobId, retryCount]);
+}
+
+async function startNewsDispatch(db, jobId) {
+  const [result] = await db.query(
+    "UPDATE ai_jobs SET status='running', started_at=NOW(), dispatch_started_at=NOW(), error=NULL, failure_code=NULL WHERE id=? AND status='pending' AND dispatch_started_at IS NULL",
+    [jobId]);
+  return result.affectedRows === 1;
+}
+
+async function failNewsJob(db, jobId, failureCode, message) {
+  await db.query(
+    "UPDATE ai_jobs SET status='failed', finished_at=NOW(), failure_code=?, error=? WHERE id=? AND status IN ('pending','running')",
+    [failureCode, message, jobId]);
+}
+
 async function listRecoverableWechatDrafts(db, { userId, unitId, organizationId }) {
   const [rows] = await db.query(
     `SELECT b.id AS batchId, j.id AS jobId, j.status, b.created_at AS createdAt,
-        COALESCE(NULLIF(r.title, ''), NULLIF(JSON_UNQUOTE(JSON_EXTRACT(b.form_snapshot,'$.eventName')), ''),
-          LEFT(JSON_UNQUOTE(JSON_EXTRACT(b.form_snapshot,'$.sourceMaterial')), 80)) AS title
+        NULLIF(JSON_UNQUOTE(JSON_EXTRACT(b.form_snapshot,'$.eventName')), '') AS title
        FROM ai_job_batches b
        JOIN ai_jobs j ON j.batch_id=b.id AND j.user_id=b.user_id AND j.unit_id <=> b.unit_id AND j.organization_id = b.organization_id
          AND j.channel_key='wechat_article'
-       LEFT JOIN ai_results r ON r.id=(SELECT rr.id FROM ai_results rr WHERE rr.job_id=j.id ORDER BY rr.id DESC LIMIT 1)
        WHERE b.user_id=? AND b.unit_id <=> ? AND b.organization_id=? AND j.status IN ('pending','running','succeeded','failed')
          AND COALESCE(JSON_UNQUOTE(JSON_EXTRACT(j.options,'$.wechatDraftDiscarded')), '0') <> '1'
          AND NOT EXISTS (
@@ -140,8 +178,9 @@ async function finishBatch(db, { batchId, status, finished }) {
 
 async function requeueJob(db, jobId, retryCount) {
   const [result] = await db.query(
-    `UPDATE ai_jobs SET status = ?, error = NULL, started_at = NULL, finished_at = NULL, retry_count = retry_count + 1
-      WHERE status = 'failed' AND retry_count = ? AND id = ?`, ['pending', retryCount, jobId]);
+    `UPDATE ai_jobs SET status = ?, error = NULL, started_at = NULL, finished_at = NULL,
+        dispatch_started_at = NULL, failure_code = NULL, retry_count = retry_count + 1
+      WHERE status = 'failed' AND failure_code IS NULL AND retry_count = ? AND id = ?`, ['pending', retryCount, jobId]);
   return result.affectedRows;
 }
 
@@ -149,6 +188,7 @@ module.exports = {
   insertJob, findJob, findLatestResult, listLatestJobResults, findJobForReferences, findBatch, listBatchJobs,
   findBatchProgress, listBatchJobProgress, findBatchDraftMaterial, findLegacyJobActivitySources, findJobReviewCredits,
   listPresets, listForbiddenWords, finishBatch, requeueJob, listRecoverableWechatDrafts, discardRecoverableWechatDraft,
+  findNewsJobReceipt, insertNewsJobReceipt, hasLegacyGenerateKey, blockNewsRetry, startNewsDispatch, failNewsJob,
 };
 
 async function findDefaultPreset(db, orgId) {

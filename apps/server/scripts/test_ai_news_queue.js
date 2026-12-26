@@ -55,15 +55,19 @@ function setup(t) {
     ALTER TABLE ai_jobs ADD COLUMN retry_count INTEGER NOT NULL DEFAULT 0;
     ALTER TABLE ai_job_batches ADD COLUMN created_at TEXT DEFAULT 'batch time';
     ALTER TABLE ai_job_batches ADD COLUMN finished_at TEXT;
+    ALTER TABLE ai_job_batches ADD COLUMN project_id INTEGER;
     ALTER TABLE ai_job_batches ADD COLUMN form_snapshot TEXT;
     ALTER TABLE ai_job_batches ADD COLUMN selected_photo_ids TEXT;
     ALTER TABLE ai_jobs ADD COLUMN created_at TEXT DEFAULT 'job time';
     ALTER TABLE ai_jobs ADD COLUMN options TEXT;
     ALTER TABLE ai_jobs ADD COLUMN prompt_text TEXT;
+    ALTER TABLE ai_jobs ADD COLUMN failure_code TEXT;
+    ALTER TABLE ai_jobs ADD COLUMN dispatch_started_at TEXT;
     CREATE TABLE org_presets (org_id INTEGER, is_default INTEGER, forbidden_words TEXT);
     CREATE TABLE projects (id INTEGER, unit_id INTEGER, restricted_to_user_id INTEGER);
     CREATE TABLE photos (id INTEGER, project_id INTEGER, organization_id INTEGER, photographer_id INTEGER, unit_id INTEGER,
       url TEXT, playback_url TEXT, type TEXT, ocr_text TEXT);
+    INSERT INTO photos VALUES (42, NULL, 10, 7, 20, 'allowed.jpg', NULL, 'image', NULL);
     CREATE TABLE ai_results (id INTEGER PRIMARY KEY, job_id INTEGER, title TEXT, markdown TEXT, placeholders TEXT, extra TEXT);
     INSERT INTO ai_results VALUES
       (1, 11, '旧新闻稿', '旧稿。', NULL, NULL),
@@ -285,13 +289,14 @@ test('batch delivery and edited review use only currently readable gallery image
   const queue = setup(t);
   queue.db.exec(`
     INSERT INTO projects VALUES (1, 20, NULL);
+    DELETE FROM photos WHERE id=42;
     INSERT INTO photos VALUES
       (42, 1, 10, 7, 20, 'allowed.jpg', NULL, 'image', '到场人数120人。不可回传的 OCR 原文。'),
       (43, 1, 11, 7, 20, 'other-org.jpg', NULL, 'image', '到场人数130人。'),
       (44, 1, 10, 8, 20, 'other-owner.jpg', NULL, 'image', '到场人数140人。'),
       (45, 1, 10, 7, 20, 'video.jpg', 'file.mp4', 'image', '到场人数150人。');
     UPDATE ai_jobs SET status='succeeded' WHERE id=12;
-    UPDATE ai_job_batches SET selected_photo_ids='[42,43,44,45]' WHERE id=1;
+    UPDATE ai_job_batches SET selected_photo_ids='[42]' WHERE id=1;
     UPDATE ai_results SET markdown='到场人数120人。' WHERE id=3;
     INSERT INTO ai_results (job_id, title, markdown) VALUES (12, '渠道二', '到场人数120人。');
   `);
@@ -323,7 +328,8 @@ test('batch delivery and edited review use only currently readable gallery image
   queue.db.exec('UPDATE projects SET restricted_to_user_id=8 WHERE id=1');
   assert.deepEqual((await check({ markdown, photoIds })).body.issues.map(issue => issue.type), ['unsupported_number']);
   const withdrawn = await poll('1', pollOptions);
-  assert.deepEqual(withdrawn.body.jobs[0].result.factCheck.issues.map(issue => issue.type), ['unsupported_number']);
+  assert.equal(withdrawn.body.jobs[0].result, null);
+  assert.equal(withdrawn.body.jobs[0].retryable, false);
 
   queue.sqlReads.length = 0;
   const received = await poll('1', { ...workspace, query: { progress: '1', received: '11,12' } });

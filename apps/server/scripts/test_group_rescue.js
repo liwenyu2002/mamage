@@ -1,9 +1,8 @@
-// node --test apps/server/scripts/test_group_rescue.js
-// All media/model responses are synthetic. MySQL is disposable and socket-only.
+// npm run test:workspace:isolated -- test_group_rescue
+// All media and model responses are synthetic.
 const assert = require('node:assert/strict');
 const fs = require('node:fs/promises');
 const path = require('node:path');
-const { spawn, execFileSync } = require('node:child_process');
 const { once } = require('node:events');
 const { setTimeout: pause } = require('node:timers/promises');
 const { test } = require('node:test');
@@ -11,10 +10,9 @@ const express = require('express');
 const jwt = require('jsonwebtoken');
 const mysql = require('mysql2/promise');
 const sharp = require('sharp');
+const { mysqlFixtureOptions } = require('../../../scripts/verify-workspace-db.cjs');
 
 const schema = `
-  CREATE DATABASE group_rescue_test;
-  USE group_rescue_test;
   CREATE TABLE users (id INT PRIMARY KEY, organization_id INT, role VARCHAR(30),
     active_unit_id INT, view_organization_photos INT);
   CREATE TABLE role_permissions (role VARCHAR(30), permission VARCHAR(30));
@@ -38,42 +36,6 @@ const schema = `
   INSERT INTO projects (id, organization_id, unit_id, admin_id) VALUES (20,2,NULL,7), (21,2,60,7);
 `;
 
-async function openMysql(t) {
-  const root = await fs.mkdtemp('/tmp/mamage-group-rescue-db-');
-  const datadir = path.join(root, 'data');
-  const socketPath = path.join(root, 'db.sock');
-  const binary = process.env.MAMAGE_TEST_MYSQLD || 'mysqld';
-  let server, connection, pool;
-  t.after(async () => {
-    await pool?.end();
-    await connection?.end();
-    if (server?.pid && server.exitCode === null && server.signalCode === null) {
-      const exited = once(server, 'exit');
-      server.kill('SIGTERM');
-      await exited;
-    }
-    await fs.rm(root, { recursive: true, force: true });
-  });
-  execFileSync(binary, ['--no-defaults', '--initialize-insecure', '--datadir=' + datadir], { timeout: 90000, stdio: 'ignore' });
-  server = spawn(binary, ['--no-defaults', '--datadir=' + datadir, '--socket=' + socketPath,
-    '--skip-networking', '--mysqlx=OFF', '--skip-log-bin'], { stdio: 'ignore' });
-  let error;
-  server.on('error', failure => { error = failure; });
-  for (let attempt = 0; attempt < 100; attempt += 1) {
-    if (error) throw error;
-    assert.equal(server.exitCode, null, 'Disposable MySQL stopped during startup');
-    try {
-      connection = await mysql.createConnection({ socketPath, user: 'root', multipleStatements: true });
-      break;
-    } catch (_) { await pause(100); }
-  }
-  assert.ok(connection, 'Disposable MySQL did not start');
-  await connection.query(schema);
-  await connection.query(await fs.readFile(path.join(__dirname, 'migrations/20261013_003_shared_runtime.sql'), 'utf8'));
-  pool = mysql.createPool({ socketPath, user: 'root', database: 'group_rescue_test' });
-  return pool;
-}
-
 const names = ['base', 'manual', 'library', 'patch-fails', 'unselected', 'image-missing', 'other-unit'];
 const mediaPath = name => '/uploads/fixture/' + name + '.jpg';
 async function seed(pool) {
@@ -90,14 +52,17 @@ async function seed(pool) {
 }
 
 test('records only applied patches and authorizes each source on a fresh result read', { timeout: 120000 }, async t => {
-  const pool = await openMysql(t);
-  Object.assign(process.env, { DB_HOST: '127.0.0.1', DB_NAME: 'group_rescue_test',
-    UPLOAD_BASE_URL: 'http://127.0.0.1:1/api/image', INTERNAL_UPLOAD_BASE_URL: 'http://127.0.0.1:1/api/image',
-    JWT_SECRET: 'group-rescue-test-local-only', MEDIA_URL_SECRET: 'group-rescue-test-local-only',
-    MAMAGE_DISTRIBUTED_RUNTIME: '0' });
-  const realDb = require('../db');
-  await realDb.pool.end();
-  realDb.pool = pool;
+  const options = mysqlFixtureOptions();
+  const connection = await mysql.createConnection(options);
+  try {
+    await connection.query(schema);
+    await connection.query(await fs.readFile(path.join(__dirname, 'migrations/20261013_003_shared_runtime.sql'), 'utf8'));
+  } finally {
+    await connection.end();
+  }
+
+  const { pool } = require('../db');
+  t.after(() => pool.end());
   await seed(pool);
 
   const storage = require('../lib/cos_storage');
