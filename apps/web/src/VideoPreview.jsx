@@ -1,18 +1,34 @@
 import React from 'react';
 import { clamp, clipFraming, clipSourceTime, normalizeTransition, timelineItemIndex, videoGain } from '../../server/lib/editor_shared/videoTimeline.mjs';
+import { sharesPreviewClock } from './utils/videoPreviewAudio.mjs';
 
 const blank = item => item?.clip.kind === 'blank';
+const failed = media => media?.error && !media.crossOrigin;
 
-function PreviewMedia({ audio, url, index, mediaRef, context, time, speed = 1, gain, playing, primary, style, onChange, onLimited }) {
+function PreviewMedia({ audio, url, index, mediaRef, context, time, speed = 1, gain, playing, primary, style, onChange, onLimited, onPlaybackEvent, preload = 'auto' }) {
   const element = React.useRef(null);
   const aligned = React.useRef(null);
+  const wasPlaying = React.useRef(false);
   const graph = React.useRef(null);
   const [native, setNative] = React.useState(false);
   const bind = React.useCallback(node => {
-    if (!node) element.current?.pause();
+    const previous = element.current;
     element.current = node;
-    if (!audio) mediaRef(index, node);
-  }, [audio, index, mediaRef]);
+    if (previous && previous !== node) {
+      previous.pause();
+      queueMicrotask(() => {
+        if (element.current === previous) return;
+        previous.removeAttribute('src');
+        previous.load();
+      });
+    }
+  }, []);
+  React.useLayoutEffect(() => {
+    if (audio) return undefined;
+    const node = element.current;
+    mediaRef(index, node);
+    return () => mediaRef(index, null);
+  }, [audio, index, mediaRef, native]);
 
   React.useLayoutEffect(() => {
     const media = element.current;
@@ -41,7 +57,7 @@ function PreviewMedia({ audio, url, index, mediaRef, context, time, speed = 1, g
 
   const sync = React.useCallback(() => {
     const media = element.current;
-    if (!media) return;
+    if (!media || media.error) return;
     const level = !native && graph.current?.media === media ? graph.current.level : null;
     if (level) level.gain.value = gain;
     if (native && playing && gain > 1) onLimited('gain');
@@ -50,11 +66,13 @@ function PreviewMedia({ audio, url, index, mediaRef, context, time, speed = 1, g
     if (!playing) media.pause();
     if (!media.readyState) return;
     media.playbackRate = speed;
-    if (aligned.current !== media || Math.abs(media.currentTime - time) > (playing ? (primary ? 0.22 : 0.12) : 0.025)) {
+    if (aligned.current !== media || (playing && !wasPlaying.current) ||
+        Math.abs(media.currentTime - time) > (playing ? (primary ? 0.22 : 0.12) : 0.025)) {
       aligned.current = media;
       const position = Math.min(time, media.duration || time);
       if (Math.abs(media.currentTime - position) > 0.001) media.currentTime = position;
     }
+    wasPlaying.current = playing;
     if (playing && media.paused) media.play().catch(error => {
       if (error.name !== 'AbortError' && media === element.current) onLimited(primary ? 'master' : 'playback');
     });
@@ -67,11 +85,12 @@ function PreviewMedia({ audio, url, index, mediaRef, context, time, speed = 1, g
   };
   const mediaProps = {
     ref: bind, crossOrigin: native ? undefined : 'anonymous',
-    src: url, preload: 'auto', onLoadedMetadata: notify, onLoadedData: onChange,
-    onCanPlay: onChange, onSeeked: onChange, onWaiting: onChange,
+    src: url, preload, onLoadedMetadata: notify, onLoadedData: onChange,
+    onCanPlay: onChange, onSeeked: onChange, onWaiting: onPlaybackEvent, onPlaying: onPlaybackEvent, onSeeking: onChange,
+    onEnded: onChange,
     onError: () => {
       if (!native) setNative(true);
-      else onLimited(primary ? 'master' : 'playback');
+      else if (audio) onLimited('playback');
       onChange();
     },
   };
@@ -110,12 +129,22 @@ export default React.forwardRef(function VideoPreview({
   const [context, setContext] = React.useState(null);
   const [audioLimited, setAudioLimited] = React.useState(false);
   const [playbackLimited, setPlaybackLimited] = React.useState(false);
+  const [canMix, setCanMix] = React.useState(false);
+  const [reload, setReload] = React.useState(null);
+  const waiting = React.useRef(new WeakSet());
+  const retainedAudio = React.useRef(new Set());
   const [, refresh] = React.useReducer(count => count + 1, 0);
   const reduced = navigator.connection?.saveData === true || navigator.hardwareConcurrency === 1 || navigator.hardwareConcurrency === 2;
   const byId = React.useMemo(() => new Map(sources.map(source => [source.id, source])), [sources]);
   const { current, overlap, layers } = getPreviewFrame(offsets, byId, playhead, reduced, playing);
   const outgoing = overlap && !reduced && layers[0] !== current ? layers[0] : null;
   const master = outgoing && (blank(outgoing.part) || outgoing.url) ? outgoing : current;
+  const masterVideo = media.current.get(master?.slot);
+  const masterKey = master && `${master.part.clip.id}:${master.url}`;
+  const masterFailed = failed(masterVideo);
+  const masterMissing = !master || (!master.url && !blank(master.part));
+  const clockReady = blank(master?.part) || (masterVideo && masterVideo.readyState >= 3 &&
+    !masterVideo.paused && !masterVideo.seeking && !waiting.current.has(masterVideo));
   const frameAvailable = layer => {
     const video = media.current.get(layer.slot);
     return blank(layer.part) || (!!video && video.readyState >= 2 && !video.seeking && Math.abs(video.currentTime - layer.time) < 0.17);
@@ -128,6 +157,13 @@ export default React.forwardRef(function VideoPreview({
   const mediaRef = React.useCallback((index, node) => {
     if (node) media.current.set(index, node);
     else media.current.delete(index);
+    refresh();
+  }, []);
+  const onPlaybackEvent = React.useCallback(event => {
+    const video = event.currentTarget;
+    if (event.type === 'waiting') waiting.current.add(video);
+    else waiting.current.delete(video);
+    refresh();
   }, []);
   const active = React.useRef(null);
   active.current = { master, playhead, overlap };
@@ -140,12 +176,13 @@ export default React.forwardRef(function VideoPreview({
         const Audio = window.AudioContext || window.webkitAudioContext;
         if (!Audio) return setAudioLimited(true);
         const audio = contextRef.current ||= new Audio();
+        setCanMix(true);
         audio.resume().then(() => {
           if (contextRef.current !== audio) return;
           if (audio.state === 'running') setContext(audio);
-          else setAudioLimited(true);
-        }, () => setAudioLimited(true));
-      } catch { setAudioLimited(true); }
+          else { setCanMix(false); setAudioLimited(true); }
+        }, () => { setCanMix(false); setAudioLimited(true); });
+      } catch { setCanMix(false); setAudioLimited(true); }
     },
   }), []);
   React.useEffect(() => () => {
@@ -159,6 +196,8 @@ export default React.forwardRef(function VideoPreview({
 
   React.useEffect(() => {
     if (!playing) return undefined;
+    if (masterFailed || masterMissing) { onStop(false); return undefined; }
+    if (!clockReady && !masterVideo?.ended) return undefined;
     let frame;
     let previous = performance.now();
     let published = previous;
@@ -174,6 +213,7 @@ export default React.forwardRef(function VideoPreview({
       const elapsed = clamp((now - previous) / 1000, 0, 0.1);
       previous = now;
       const video = media.current.get(slot);
+      if (failed(video)) { onStop(false); return; }
       const speed = clamp(part.clip.speed || 1, 0.25, 4);
       let time = playhead;
       if (blank(part)) time = blankTime += elapsed;
@@ -191,7 +231,7 @@ export default React.forwardRef(function VideoPreview({
     };
     frame = window.requestAnimationFrame(tick);
     return () => window.cancelAnimationFrame(frame);
-  }, [duration, onStop, onTime, playing]);
+  }, [clockReady, duration, masterFailed, masterMissing, masterKey, masterVideo?.ended, onStop, onTime, playing]);
 
   const onLimited = React.useCallback(reason => {
     if (reason === 'gain') setAudioLimited(true);
@@ -202,14 +242,31 @@ export default React.forwardRef(function VideoPreview({
   }, [onStop]);
   const safeAudio = (gain, url) => playing && gain > 1 && !!url;
   const highGain = layers.some(layer => layer === master && safeAudio(videoGain(layer.part.clip), layer.url));
-  const previewAudio = playing ? audioClips.filter(clip => {
+  let sharedGain = 0;
+  const previewAudio = audioClips.flatMap((clip, index) => {
+    const url = byId.get(clip.sourceId)?.url;
     const start = Number(clip.timelineStart) || 0;
-    return playhead >= start && playhead < start + Number(clip.outPoint) - Number(clip.inPoint);
-  }) : [];
-  const needsGain = highGain || previewAudio.some(clip => safeAudio(videoGain(clip, 0.35), byId.get(clip.sourceId)?.url));
+    const end = start + Number(clip.outPoint) - Number(clip.inPoint ?? 0);
+    const gain = videoGain(clip, 0.35);
+    if (!url || !gain || playhead < start || playhead >= Math.min(end, duration)) return [];
+    const key = `${clip.id || index}:${url}`;
+    // Reuse the original media request only when the entire A1 section has
+    // the same source clock. Independent cuts, delays and transitions keep their own player.
+    if (canMix && master?.url === url && masterVideo?.crossOrigin === 'anonymous' &&
+        sharesPreviewClock(clip, master.part, offsets[master.slot + 1], duration)) {
+      sharedGain += gain;
+      return [];
+    }
+    return playing || retainedAudio.current.has(key) ? [{ key, url, gain, time: (Number(clip.inPoint) || 0) + playhead - start }] : [];
+  });
+  React.useLayoutEffect(() => {
+    retainedAudio.current = new Set(previewAudio.map(({ key }) => key));
+  }, [previewAudio]);
+  const needsGain = highGain || previewAudio.some(track => safeAudio(track.gain, track.url));
 
   const limits = [
     overlap && !blend && '转场预览暂受限，导出保留转场',
+    playing && !clockReady && !masterFailed && '正在缓冲片段',
     needsGain && audioLimited && '音量预览最高 100%，导出保留设定音量',
     playbackLimited && '部分素材暂无法播放，请重试',
   ].filter(Boolean);
@@ -224,27 +281,31 @@ export default React.forwardRef(function VideoPreview({
       const visible = blend ? layer === current || layer === outgoing : layer === master;
       const opacity = blend && layer === current ? incomingOpacity : 1;
       const level = blend ? (layer === current ? progress : 1 - progress) : Number(layer === master);
-      return <React.Fragment key={`${part.clip.id}:${url}`}>
+      const key = `${part.clip.id}:${url}`;
+      return <React.Fragment key={key + (reload?.key === key ? ':' + reload.count : '')}>
         {solid && layer === current && <div className="ve-preview-transition-solid" style={{
           background: transition === 'flash' ? '#fff' : '#000', opacity: Math.min(1, 2 * progress),
         }} />}
         {blank(part) ? <div className="ve-preview-blank" aria-label={visible ? '留白黑场' : undefined}
           style={{ visibility: visible ? 'visible' : 'hidden', opacity }} />
-          : url && <PreviewMedia {...{ url, index: slot, mediaRef, context, time, onLimited }} onChange={refresh}
+          : url && <PreviewMedia {...{ url, index: slot, mediaRef, context, time, onLimited, onPlaybackEvent }} onChange={refresh}
             primary={master === layer} playing={playing && (layer === master || (layer === current && !!outgoing))}
-            speed={clamp(part.clip.speed || 1, 0.25, 4)} gain={videoGain(part.clip) * level}
+            speed={clamp(part.clip.speed || 1, 0.25, 4)} gain={videoGain(part.clip) * level + (layer === master ? sharedGain : 0)}
             style={{ objectFit: framing.fit, objectPosition: `${framing.x * 100}% ${framing.y * 100}%`,
               visibility: visible ? 'visible' : 'hidden', opacity }} />}
       </React.Fragment>;
     })}
-    {previewAudio.map((clip, index) => {
-      const url = byId.get(clip.sourceId)?.url;
-      const time = (Number(clip.inPoint) || 0) + playhead - (Number(clip.timelineStart) || 0);
-      return url && <PreviewMedia key={`${clip.id || index}:${url}`} audio {...{ url, context, time, onLimited }}
-        playing gain={videoGain(clip, 0.35)} onChange={refresh} />;
-    })}
+    {previewAudio.map(({ key, ...track }) => <PreviewMedia key={key} audio {...track} {...{ context, onLimited }}
+      playing={Boolean(playing && clockReady && !masterFailed)} preload={playing ? 'auto' : 'none'} onChange={refresh} />)}
     {caption && <div className="ve-preview-caption">{caption.text}</div>}
     {!blank(current?.part) && <div className="ve-preview-safe" />}
     {limits.length > 0 && <small className="ve-preview-limits" role="status">{limits.join('；')}</small>}
+    {masterFailed && <div className="ve-preview-retry">
+      <p role="status">当前片段加载失败，播放已停止</p>
+      <button type="button" onClick={() => {
+        setPlaybackLimited(false);
+        setReload(previous => ({ key: masterKey, count: (previous?.count || 0) + 1 }));
+      }}>重新加载片段</button>
+    </div>}
   </div>;
 });
