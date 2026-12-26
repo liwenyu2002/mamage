@@ -1071,19 +1071,23 @@ test('both sync directions offer competing paragraph edits and preserve independ
   assert.equal(restored.doc[0].html, '内容稿改动');
 });
 
-test('cropped photo writeback keeps stable identity, caption, alternative text and gallery without copying image bytes', () => {
+test('cropped photo writeback preserves gallery versions and rejects local-only crops without losing draft content', () => {
   const group = imageGroupMarker({ galleryId: 'side-by-side', galleryColumns: 1 });
   const article = { title: '活动', markdown: `原稿\n\n${group}![旧图题](PHOTO:31)\n\n${group}![第二张](PHOTO:32)`,
     photos: [{ id: 31, url: '/shared.jpg' }, { id: 32, url: '/shared.jpg' }] };
   const source = freezeContent(article);
   const layout = materializeLayout(source, templateLayout(source.source, THEME_PRESETS.minimal));
   const bytes = 'data:image/jpeg;base64,' + 'A'.repeat(128 * 1024);
-  const cropped = { ...layout.doc[1], src: bytes, originalImageSrc: '/shared.jpg', caption: '新[图题]',
+  const galleryCrop = '/api/image/uploads/crop-31.jpg?ma=authorized';
+  const cropped = { ...layout.doc[1], src: galleryCrop, originalImageSrc: '/shared.jpg', caption: '新[图题]',
     altText: '人物站在会场', galleryStyle: 'manual-gallery', manualStyle: true };
   layout.doc[1] = cropped;
   const next = writeLayoutToContent(article, layout);
   assert.doesNotMatch(JSON.stringify(next.snapshot), /data:image/);
-  assert.match(next.snapshot.article.markdown, /\/shared\.jpg#mamage-photo=31/);
+  assert.ok(next.snapshot.article.markdown.includes(`${galleryCrop}#mamage-photo=31`));
+  assert.doesNotMatch(next.snapshot.article.markdown, /\/shared\.jpg#mamage-photo=31/);
+  assert.match(next.snapshot.article.markdown, /\/shared\.jpg#mamage-photo=32/);
+  assert.equal(next.snapshot.article.photos.find(photo => Number(photo.id) === 31).url, galleryCrop);
   const images = next.snapshot.source.doc.filter(block => block.type === 'imageCard');
   assert.deepEqual(images.map(block => [block.photoId, block.galleryId, block.galleryColumns]), [
     [31, 'side-by-side', 1], [32, 'side-by-side', 1],
@@ -1100,11 +1104,23 @@ test('cropped photo writeback keeps stable identity, caption, alternative text a
   images.map(({ uid, ...block }) => block));
   const storage = workflowDraftForStorage({ stage: 'content', confirmed: next.snapshot, styled: next.layout });
   assert.deepEqual(storage.confirmed, next.snapshot);
-  assert.equal(storage.styled, null);
+  assert.deepEqual(storage.styled, next.layout);
   assert.doesNotMatch(JSON.stringify(storage), /data:image/);
   const later = freezeContent({ ...next.snapshot.article, markdown: next.snapshot.article.markdown.replace('原稿', '后续文字') });
   assert.deepEqual(mergeContentIntoLayout(later, next.layout).doc[1], cropped);
-  assert.throws(() => writeLayoutToContent(null, { doc: [{ ...cropped, photoId: undefined, originalImageSrc: undefined }] }), /缺少可复用的原图地址/);
+  const localCrop = { ...cropped, src: bytes };
+  const localLayout = { ...layout, doc: layout.doc.map(block => block.uid === cropped.uid ? localCrop : block) };
+  const before = JSON.stringify({ article, layout: localLayout });
+  const unavailable = /排版裁切版本无法回写.*本次未更新内容稿，排版稿仍保留/;
+  assert.throws(() => writeLayoutToContent(article, localLayout), unavailable);
+  assert.equal(JSON.stringify({ article, layout: localLayout }), before);
+  const localWorkflow = workflowDraftForStorage({ stage: 'styled', confirmed: source, styled: localLayout });
+  assert.deepEqual(localWorkflow.confirmed, source);
+  assert.equal(localWorkflow.styled, null);
+  assert.doesNotMatch(JSON.stringify(localWorkflow), /data:image/);
+  const withoutSource = { ...localCrop, photoId: undefined, originalImageSrc: undefined };
+  assert.throws(() => writeLayoutToContent(null, { doc: [withoutSource] }), unavailable);
+  assert.throws(() => writeLayoutToContent(null, { doc: [{ ...withoutSource, src: '' }] }), /缺少可复用的原图地址/);
 });
 
 test('createHistory snapshot/restore keeps the undo stack across reloads', () => {
