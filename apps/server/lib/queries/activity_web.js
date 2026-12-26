@@ -4,7 +4,7 @@ const { assess, COPY_BODY_LIMIT } = require('../activity_web_policy');
 const { loadExclusions, wasExcluded } = require('../activity_candidate_feedback');
 const { isRejectedEdition } = require('../activity_web_feedback');
 const { MIN_POLL_MS, ATTEMPT_PENDING, NO_QUERY, storedFailure, pendingFailure, pollState } = require('../activity_web_schedule');
-const { albumSample, webPhoto } = require('./activity_web_album');
+const { albumSample, albumDay, webPhoto } = require('./activity_web_album');
 const { albumContext, datedEvent, readRefs, supportFor } = require('../activity_web_context');
 
 // A private property on an existing block preserves the legacy reference array
@@ -14,8 +14,17 @@ const metadataSql = (column, path = '') => `JSON_EXTRACT(${column},'${evidencePa
 const evidenceSql = (path, blocks = 'w.blocks', refs = 'v.photo_refs') =>
   `COALESCE(${metadataSql(blocks, path)},JSON_EXTRACT(${refs},'$${path}'))`;
 
-const pendingEvidence = (event, alias) => `NOT EXISTS (
-  SELECT 1 FROM activity_assets a WHERE a.event_id=${event} AND a.source_url=${alias}.source_url)
+// URL hashes are indexed per event. Keep the protocol equivalence outside the
+// bounded similarity history, without reading every association for that event.
+const otherProtocol = url => url.replace(/^https?:/, protocol => protocol === 'https:' ? 'http:' : 'https:');
+const sourceUnassociated = (event, url) => `NOT EXISTS (
+  SELECT 1 FROM activity_assets a WHERE a.event_id=${event} AND a.url_hash IN (
+    SHA2(${url},256), SHA2(CASE WHEN LEFT(${url},6)='https:'
+      THEN CONCAT('http:',SUBSTRING(${url},7))
+      WHEN LEFT(${url},5)='http:' THEN CONCAT('https:',SUBSTRING(${url},6))
+    END,256)
+  ))`;
+const pendingEvidence = (event, alias) => `${sourceUnassociated(event, alias + '.source_url')}
   AND NOT EXISTS (SELECT 1 FROM activity_web_reviews r WHERE r.candidate_key=${alias}.candidate_key)`;
 
 function splitEvidence({ refs, ...metadata }) {
@@ -201,10 +210,11 @@ async function history(db, job) {
 async function unseen(db, job, links) {
   if (!links.length) return [];
   const urls = links.map(row => row.url);
+  const hashes = urls.flatMap(url => [hash(url), hash(otherProtocol(url))]);
   const [rows] = await db.query('SELECT source_url AS url FROM activity_web_candidates WHERE ' + whereCandidate +
-    ' AND source_url IN (?) UNION SELECT source_url FROM activity_assets WHERE event_id=? AND source_url IN (?)',
-  [...values(job), urls, job.eventId, urls]);
-  const seen = new Set(rows.map(row => row.url));
+    ' AND source_url IN (?) UNION SELECT source_url FROM activity_assets WHERE event_id=? AND url_hash IN (?)',
+  [...values(job), urls, job.eventId, hashes]);
+  const seen = new Set(rows.flatMap(({ url }) => [url, otherProtocol(url)]));
   return links.filter(row => !seen.has(row.url));
 }
 
@@ -352,7 +362,7 @@ async function listPending(db, ctx, options, { exclusions, manualUrl } = {}) {
     `) t JOIN activity_web_candidates w ON w.project_id=t.projectId AND w.scope_key=t.scopeKey
       AND w.event_id IN (0,t.eventId) AND w.fingerprint=t.fingerprint
       LEFT JOIN activity_web_photo_evidence v ON v.candidate_key=w.candidate_key
-      WHERE NOT EXISTS (SELECT 1 FROM activity_assets a WHERE a.event_id=t.eventId AND a.source_url=w.source_url)
+      WHERE ${sourceUnassociated('t.eventId', 'w.source_url')}
       ${manualUrl ? 'AND w.source_url=?' : ''}
       ORDER BY w.discovered_at DESC,w.candidate_key LIMIT 60`,
   [...jobs.flatMap(values), ...(manualUrl ? [manualUrl] : [])]);
@@ -374,7 +384,8 @@ async function listPending(db, ctx, options, { exclusions, manualUrl } = {}) {
     // removed photograph no longer contributes to its old recommendation.
     if (photoRefs != null) {
       if (!contexts.has(job)) {
-        const context = albumContext(await albumSample(db, job));
+        const photos = await albumSample(db, job);
+        const context = albumContext(photos, !job.event.date && photos.length ? await albumDay(db, job) : null);
         const rejected = !manualUrl && exclusions.get(eventId)?.size ? await rejectedEditions(db, job) : [];
         contexts.set(job, { context, rejected });
       }

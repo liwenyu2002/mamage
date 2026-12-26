@@ -13,16 +13,15 @@ const photos = [1, 2, 3, 4].map(id => ({
   id, thumbUrl: 'thumb-' + id, sectionId: id <= 2 ? 11 : 12, day: date,
   sectionName: id <= 2 ? '水下声学报告' : '潜航器实操', ocrText: '高校海洋装备论坛\n会场联系信息',
 }));
-const context = albumContext(photos);
+const context = albumContext(photos, date);
 const signal = ids => supportFor(context, plainText, ids, date).signals;
 
-test('多张照片的一致日期可补缺，零散日期和重复照片不能改变活动时间', () => {
+test('采用整册统计日期补缺并保留活动原日期，不从配图样本另行推断', () => {
   const undated = { name: event.name, organization };
   assert.equal(datedEvent(undated, context).date, date);
   assert.equal(datedEvent({ ...event, date: '2026-05-30' }, context).date, '2026-05-30');
   assert.equal(datedEvent({ ...undated, name: '2025 交流日' }, context).date, undefined);
-  const two = photos.slice(0, 2);
-  assert.equal(albumContext([...two, photos[0], { ...photos[0], id: 8 }]).day, null);
+  assert.equal(datedEvent(undated, albumContext(photos)).date, undefined);
   const mixed = photos.map(p => p.id < 3 ? p : { ...p, day: '2026-06-15' });
   assert.equal(albumContext(mixed).day, null);
   assert.equal(supportFor(albumContext(mixed), plainText, [1, 3], date).signals.photos, 1);

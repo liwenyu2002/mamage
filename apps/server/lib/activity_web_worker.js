@@ -9,7 +9,7 @@ const { configuredWebScopes, deepseekKey } = require('./activity_web_config');
 const { createDeepseek } = require('./activity_web_deepseek');
 const dao = require('./queries/activity_web');
 const { isRejectedEdition } = require('./activity_web_feedback');
-const { albumSample } = require('./queries/activity_web_album');
+const { albumSample, albumDay } = require('./queries/activity_web_album');
 const { albumContext, datedEvent, evidenceRecord, evidenceRefs, readRefs, supportFor } = require('./activity_web_context');
 const { MAX_VISUAL_IMAGES, visualMatches } = require('./activity_web_visual');
 
@@ -224,7 +224,8 @@ async function runBatch({ db, scopes, provider, active = () => true, clock = Dat
       const remaining = job.due !== false && budget && await dao.remaining(db, scope, chinaDay(now), config.dailyLimit);
       if (!remaining && !job.localDue && !job.photoChanged) continue;
       const photos = await albumSample(db, job);
-      const context = albumContext(photos);
+      const needsDay = photos.length && (!job.event.date || remaining);
+      const context = albumContext(photos, needsDay ? await albumDay(db, job) : null);
       const event = datedEvent(job.event, context);
       const history = remaining && active() ? await dao.history(db, job) : null;
       const query = history ? buildQuery(event, history.confirmed, job.round, context) : null;

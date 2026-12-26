@@ -1,5 +1,6 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
+const { createHash } = require('node:crypto');
 const { Readable } = require('node:stream');
 const { sandbox, addPhotoFields, activityDbTest } = require('./test_activity_assets_mysql');
 const { configuredWebScopes, deepseekKey } = require('../lib/activity_web_config');
@@ -65,6 +66,7 @@ function offlinePoll(t, { now, event, photos = [], lastSuccess = 0, createdAt = 
     previous.unshift(...accepted);
   });
   const db = { async query(sql) {
+    if (sql.includes('WITH distinctPhotos AS')) return [[{ day: event.date }]];
     assert.match(sql, /WITH numbered AS/);
     return [photos];
   } };
@@ -246,6 +248,8 @@ test('a charged interruption survives a restart and new photos until the 12h flo
   const sqlite = new DatabaseSync(':memory:');
   sqlite.function('GREATEST', (a, b) => Math.max(a, b));
   sqlite.function('FLOOR', Math.floor);
+  sqlite.function('SHA2', (value, _bits) => value == null ? null : createHash('sha256').update(value).digest('hex'));
+  sqlite.function('CONCAT', (a, b) => a + b);
   sqlite.function('DATEDIFF', (a, b) => (Date.parse(a) - Date.parse(b)) / 86400000);
   sqlite.function('UNIX_TIMESTAMP', value => Date.parse(value) / 1000);
   sqlite.function('DATE_FORMAT', (value, _format) => value);
@@ -258,7 +262,7 @@ test('a charged interruption survives a restart and new photos until the 12h flo
     CREATE TABLE photos (id, project_id, timeline_section_id,type DEFAULT 'image',organization_id DEFAULT 10,
       unit_id DEFAULT 20,playback_url,url,thumb_url,activity_media_version DEFAULT 0,updated_at DEFAULT '2026-06-01');
     CREATE TABLE activity_history (id,event_id,asset_id,action,created_at);
-    CREATE TABLE activity_assets (id,event_id,state,source_url,published_at);
+    CREATE TABLE activity_assets (id,event_id,state,source_url,published_at,url_hash);
     CREATE TABLE activity_web_candidates (scope_key,project_id,event_id,fingerprint,source_url,candidate_key,blocks,discovered_at);
     CREATE TABLE activity_web_reviews (asset_id,candidate_key);
     CREATE TABLE activity_web_photo_evidence (candidate_key,photo_refs);
@@ -279,7 +283,7 @@ test('a charged interruption survives a restart and new photos until the 12h flo
     async rollback() { sqlite.exec('ROLLBACK'); },
     async query(sql, args) {
       if (/SELECT w.title,w.source_url|WITH numbered AS|SELECT w.candidate_key AS reportKey/.test(sql)) return [[]];
-      const dialect = sql.replace('LEFT(album.description,2000)', 'SUBSTR(album.description,1,2000)')
+      const dialect = sql.replace(/LEFT\(([\w.]+),(\d+)\)/g, 'SUBSTR($1,1,$2)')
         .replace('ON DUPLICATE KEY UPDATE', 'ON CONFLICT(scope_key,project_id,event_id) DO UPDATE SET')
         .replace(/VALUES\((\w+)\)/g, 'excluded.$1');
       const statement = sqlite.prepare(dialect);
@@ -1150,6 +1154,53 @@ test('untimed list and confirmation require an eligible photo in the event secti
         await api(route + '/assets', decision, 409);
         await db.query('UPDATE photos SET timeline_section_id=11 WHERE id=1');
         await api(route + '/assets', decision);
+      } finally { db.release(); }
+    }, new Map(), null, new Map(), null, scopes);
+  });
+
+test('a manually removed link suppresses its HTTPS alias beyond the history window and from cached suggestions',
+  activityDbTest, () => {
+    const scopes = scopesFor(config);
+    return sandbox(async (pool, base) => {
+      const db = await pool.getConnection(), api = apiFor(base);
+      const rail = '/albums/1/articles', older = 'http://news.example.org/removed', alias = 'https://news.example.org/removed';
+      try {
+        await seed(db);
+        const linked = await api(rail, { url: older, title: '手工报道', channel: '其他' });
+        const { editableEvents: [event] } = await api(rail);
+        const binding = { eventId: event.id, version: event.version };
+        const removed = await fetch(base + '/api/activity-assets' + rail + '/' + linked.id, {
+          method: 'DELETE', headers: { 'content-type': 'application/json' }, body: JSON.stringify(binding),
+        });
+        assert.equal(removed.status, 200);
+        await db.query('INSERT INTO activity_assets (event_id,channel,title,source_url,url_hash,state) VALUES ?', [
+          Array.from({ length: 60 }, (_, i) => [event.id, '其他', '补充报道' + i,
+            'https://fixture.example.org/other/' + i, 'fixture' + i, 'pending']),
+        ]);
+        const [job] = await targets(db, '10:20', config, { projectId: 1, eventId: event.id });
+        assert.equal((await history(db, job)).previous.some(item => item.url === older), false);
+        const visited = [];
+        const run = await runBatch({ db, scopes, clock: () => Date.parse('2026-06-04T01:00:00Z'),
+          provider: {
+            search: async () => [alias, url].map(link => ({ title, url: link, publishedAt: date })),
+            verify: async () => [{ index: 0, sameEvent: true, evidence: lead }],
+          },
+          fetchArticle: async row => {
+            visited.push(row.url);
+            return { blocks: [{ type: 'paragraph', text: body }] };
+          },
+        });
+        assert.equal(run.added, 1);
+        assert.deepEqual(visited, [url]);
+        const staleKey = '7'.repeat(64);
+        await db.query(`INSERT INTO activity_web_candidates
+          (candidate_key,scope_key,project_id,event_id,fingerprint,title,source_url,published_at,reason,plain_text,blocks,partial,discovered_at)
+          VALUES(?, '10:20',1,?,?,?,?,?,?,?,'[]',0,1)`,
+        [staleKey, event.id, job.fingerprint, title, alias, date, lead, body]);
+        const route = '/events/' + event.id;
+        assert.deepEqual((await api(route + '/candidates')).candidates.map(item => item.url), [url]);
+        await api(route + '/assets', { reportKey: staleKey, state: 'linked' }, 409);
+        assert.equal((await api(rail, { ...binding, url: older, previousState: 'excluded' })).id, linked.id);
       } finally { db.release(); }
     }, new Map(), null, new Map(), null, scopes);
   });

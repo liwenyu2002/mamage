@@ -1,7 +1,7 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const { sandbox, addPhotoFields, activityDbTest } = require('./test_activity_assets_mysql');
-const { albumSample } = require('../lib/queries/activity_web_album');
+const { albumSample, albumDay } = require('../lib/queries/activity_web_album');
 
 const job = { scope: '10:20', projectId: 1, sectionId: null };
 const ids = rows => rows.map(row => row.id);
@@ -100,4 +100,40 @@ test('over 256 sections get distinct, repeatable picks across the timeline, favo
   const omitted = sections.find(([id]) => !rows.some(row => row.sectionId === id))[0];
   await db.query('DELETE FROM photos WHERE timeline_section_id=? AND id<>?', [omitted, omitted * 10 + 1]);
   assert.ok(ids(await albumSample(db, job)).includes(omitted * 10 + 1));
+}));
+
+test('whole-album date uses photo counts while visual sampling stays balanced across sections', activityDbTest, () => sandbox(async db => {
+  await addPhotoFields(db);
+  const major = '2026-06-01', minor = '2026-06-08';
+  await db.query('INSERT INTO project_timeline_sections(id,project_id,name) VALUES ?',
+    [Array.from({ length: 10 }, (_, i) => [100 + i, 1, '合成环节' + i])]);
+  await db.query('INSERT INTO photos(id,project_id,timeline_section_id,thumb_url,capture_time) VALUES ?',
+    [Array.from({ length: 1080 }, (_, i) => [i + 1, 1, i < 900 ? 100 : 101 + Math.floor((i - 900) / 20),
+      'fixture-' + i, i < 900 ? major : minor])]);
+  const sample = await albumSample(db, job);
+  assert.equal(sample.length, 256);
+  assert.equal(sample.filter(photo => photo.day === minor).length, 180);
+  assert.equal(await albumDay(db, job), major);
+  assert.equal(await albumDay(db, { ...job, sectionId: 101 }), minor);
+}));
+
+test('date votes only count distinct eligible media in the selected workspace and scope', activityDbTest, () => sandbox(async db => {
+  await addPhotoFields(db);
+  const day = '2026-06-01', other = '2026-06-02';
+  await db.query(`INSERT INTO photos(id,project_id,timeline_section_id,thumb_url,url,capture_time,organization_id,unit_id,type)
+    VALUES (1,1,11,'a.jpg',NULL,?,10,20,'image'),(2,1,11,NULL,'b.jpg',?,10,20,'image'),
+      (3,1,11,'c.jpg',NULL,?,10,20,'image'),(4,1,11,'missing-date.jpg',NULL,NULL,10,20,'image'),
+      (5,1,11,'a.jpg',NULL,?,10,20,'image'),(6,1,11,'video.jpg','clip.mp4',?,10,20,'image'),
+      (7,1,11,'other-org.jpg',NULL,?,11,20,'image'),(8,1,11,'other-unit.jpg',NULL,?,10,30,'image'),
+      (9,1,21,'foreign-section.jpg',NULL,?,10,20,'image'),(10,2,21,'other-album.jpg',NULL,?,10,20,'image')`,
+  [day, day, day, day, other, other, other, other, other]);
+  assert.equal(await albumDay(db, job), day);
+  assert.equal(await albumDay(db, { ...job, sectionId: 21 }), null);
+  assert.equal(await albumDay(db, { ...job, scope: '10:30' }), null);
+  await db.query('UPDATE photos SET capture_time=? WHERE id=5', [other]);
+  assert.equal(await albumDay(db, job), null, 'conflicting thumbnail copies do not vote');
+  await db.query('UPDATE photos SET capture_time=? WHERE id=5', [day]);
+  await db.query("INSERT INTO photos(id,project_id,thumb_url,type) VALUES(11,1,'unknown.jpg','image')");
+  assert.equal(await albumDay(db, job), null, 'undated eligible photos count toward the threshold');
+  assert.equal(await albumDay(db, { ...job, sectionId: 11 }), day);
 }));

@@ -14,15 +14,14 @@ const topics = [
   ['运动会', /运动会/], ['典礼', /典礼/], ['展览', /展览|开幕展/],
 ];
 
-function albumContext(photos) {
-  const byId = new Map(), sections = new Map(), dates = new Map(), lines = new Map();
+function albumContext(photos, day = null) {
+  const byId = new Map(), sections = new Map(), lines = new Map();
   const thumbnails = new Set();
   for (const photo of photos) {
     if (byId.has(photo.id) || !photo.thumbUrl || thumbnails.has(photo.thumbUrl)) continue;
     thumbnails.add(photo.thumbUrl);
     const { id, sectionId, thumbUrl, day } = photo;
     if (sectionId != null) sections.set(sectionId, compact(photo.sectionName));
-    if (day) dates.set(day, (dates.get(day) || 0) + 1);
     // One sign printed twice in a single photograph is one observation.
     const distinct = new Set((photo.ocrText || '').slice(0, 512).split(/[\n\r|丨。]+/).map(compact));
     for (const text of distinct) {
@@ -34,7 +33,6 @@ function albumContext(photos) {
   const recurring = [...lines].filter(([, n]) => n >= 2).sort((a, b) => b[1] - a[1])
     .slice(0, 12).map(([text]) => text);
   const agenda = [...new Set([...sections.values()].filter(s => s.length >= 3 && !neutral.test(s)))];
-  const day = [...dates].find(([, n]) => n >= 3 && n >= 0.7 * byId.size)?.[0] || null;
   const topic = topics.find(([, pattern]) => recurring.some(line => pattern.test(line)))?.[0];
   return { byId, sections, recurring, agenda, day, topic };
 }
