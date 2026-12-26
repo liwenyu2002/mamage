@@ -54,3 +54,13 @@ export function useNavigationScroll(contentRef) {
     // eslint-disable-next-line react-hooks/exhaustive-deps -- 只在历史条目切换时恢复滚动
   }, [route.entry.key]);
 }
+
+// The layer's value lives in this tab only. Back and Forward restore its
+// history position. Neither operation persists private data in history.state.
+export function useNavigationLayer(name, scope) {
+  useNavigation();
+  const nav = getNavigation();
+  const open = React.useCallback(value => nav.pushLayer(name, scope, value), [name, scope, nav]);
+  const close = React.useCallback(() => nav.closeLayer(name, scope), [name, scope, nav]);
+  return [nav.layer(name, scope), open, close];
+}

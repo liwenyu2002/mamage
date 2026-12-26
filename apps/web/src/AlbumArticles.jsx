@@ -1,4 +1,5 @@
 import React from 'react';
+import { useNavigationLayer, useNavigationState } from './useNavigation';
 import { createPortal } from 'react-dom';
 import { ArrowUpRight, Newspaper, PanelRightClose, Plus, Trash2, X } from 'lucide-react';
 import { GlassPopoverPanel } from './components/liquid-glass/glass-popover';
@@ -7,7 +8,7 @@ import { AlbumArticleReader } from './activityDialogs';
 import AlbumArticleUsage from './AlbumArticleUsage';
 import AlbumArticleEdit, { ArticleUndo } from './AlbumArticleEdit';
 import ArticleAlbumSuggestions, { useArticleAlbums } from './ArticleAlbumSuggestions';
-import { activityRequest } from './activityAssetsApi';
+import { activityRequest, isArticleAccessDenied } from './activityAssetsApi';
 import { pollWhileVisible } from './services/visiblePolling';
 import { publicArticleUrl } from './utils/activityIntelImport';
 import { getMediaKind, getPhotoRecordId } from './utils/photoMedia';
@@ -131,7 +132,7 @@ function useArticles(projectId, enabled, reviewing, photos, revision) {
       lastRead.current = { projectId, photoIds, revision, list: next, until: Date.now() + 60_000 };
       return null;
     }, null, error => {
-      if ([401, 403, 404].includes(error.status)) setList({ failed: true });
+      if (isArticleAccessDenied(error)) setList({ failed: true });
       else setList(prev => ({ ...prev, failed: true }));
     });
   }, [projectId, enabled, reviewing, photoIds, revision]);
@@ -158,17 +159,21 @@ function ArticleList({ list, reports, photos, onPreview, onReview, onRead, onEdi
   </>;
 }
 
-export default function AlbumArticles({ projectId, compact, photos, onPreview, previewing, reviewing, toggleRef, onReview, onWrite }) {
+export default function AlbumArticles({ projectId, scope, compact, photos, onPreview, previewing, reviewing, toggleRef, onReview, onWrite }) {
   const id = React.useId();
-  const [manualOpen, setOpen] = React.useState(null);
-  const [reading, setReading] = React.useState(null);
+  const [manualOpen, setOpen] = useNavigationState('articleRail', null);
+  const [visit, openReader, closeReader] = useNavigationLayer('albumReader', scope);
   const [editing, setEditing] = React.useState(null);
   const [removed, setRemoved] = React.useState(null);
   const [revision, refresh] = React.useReducer(n => n + 1, 0);
   const opener = React.useRef(null);
   const automatic = manualOpen == null && !compact && photos.length > 0;
-  const enabled = !reviewing && (automatic || manualOpen === true);
+  const enabled = !reviewing && (automatic || manualOpen === true || visit?.projectId === projectId);
   const list = useArticles(projectId, enabled, reviewing, photos, revision);
+  const reading = enabled && visit?.projectId === projectId && list.articles?.find(item => item.id === visit.assetId);
+  React.useEffect(() => {
+    if (enabled && visit && !reading && (list.articles || list.failed)) closeReader();
+  }, [enabled, visit, reading, list.articles, list.failed, closeReader]);
   const open = enabled && (manualOpen === true || Boolean(list.articles?.length));
   const indexes = React.useMemo(() => {
     const map = new Map();
@@ -185,7 +190,7 @@ export default function AlbumArticles({ projectId, compact, photos, onPreview, p
 
   function read(article, button) {
     opener.current = button;
-    setReading(article);
+    openReader({ projectId, assetId: article.id, position: 0 });
   }
   function edit(article, button) {
     opener.current = button;
@@ -265,6 +270,6 @@ export default function AlbumArticles({ projectId, compact, photos, onPreview, p
     {editing && <AlbumArticleEdit {...editing} projectId={projectId} onSaved={saved}
       onClose={stale => { setEditing(null); if (stale) refresh(); }} />}
     {reading && <AlbumArticleReader key={reading.id} projectId={projectId} article={reading}
-      matchImage={matchImage} previewing={previewing} onWrite={onWrite} onRefreshMatches={refresh} onClose={() => setReading(null)} />}
+      matchImage={matchImage} previewing={previewing} onWrite={onWrite} onRefreshMatches={refresh} visit={visit} onClose={closeReader} />}
   </>;
 }

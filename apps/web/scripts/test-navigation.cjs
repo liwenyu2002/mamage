@@ -136,3 +136,53 @@ test('navigation recovers metadata removed by legacy authentication cleanup', ()
   assert.equal(nav.getSnapshot().url, '/about');
   assert.ok(nav.getSnapshot().entry.previous.key);
 });
+
+test('article visits return to the exact reader without serializing the query or leaking into another workspace', async () => {
+  const { nav, win, api } = setup('/?q=forum');
+  const scope = {}, other = {};
+  const read = () => nav.layer('reader', scope);
+  const search = { query: 'private-query' };
+  const article = { projectId: 31, assetId: 52, position: 0 };
+  assert.equal(nav.pushLayer('lookup', scope, search), true);
+  assert.equal(nav.pushLayer('reader', scope, article), true);
+  const entry = nav.getSnapshot().entry;
+  assert.equal(win.history.length, 3);
+  assert.equal(nav.getSnapshot().url, '/?q=forum');
+  assert.equal(nav.layer('lookup', scope), search);
+  assert.equal(read(), article);
+  assert.equal(nav.layer('reader', other), null);
+  assert.ok(!JSON.stringify(win.history.state).includes('private-query'));
+  assert.ok(!JSON.stringify(win.history.state).includes('assetId'));
+  article.position = 1600;
+  api.openMediaRoute(5, 'previewId');
+  assert.equal(read(), article);
+  assert.equal(nav.closeLayer('reader', scope), false, 'an overlay does not dismiss a child route');
+  api.closeMediaRoute('previewId'); await tick();
+  assert.equal(nav.getSnapshot().entry.key, entry.key);
+  nav.navigate('/wechat');
+  assert.equal(read(), null);
+  assert.equal(nav.closeLayer('reader', scope), false, 'late close cannot travel away from writing');
+  win.history.back(); await tick();
+  assert.equal(read().position, 1600);
+  assert.equal(nav.closeLayer('reader', other), false);
+  assert.equal(nav.closeLayer('reader', scope), true);
+  await tick();
+  assert.equal(read(), null);
+  assert.equal(nav.layer('lookup', scope), search);
+  win.history.forward(); await tick();
+  assert.equal(read(), article);
+  win.history.back(); await tick();
+  win.history.back(); await tick();
+  assert.equal(nav.layer('lookup', scope), null);
+});
+
+test('same-location dialogs honor navigation blockers and normal navigation still ignores a duplicate URL', () => {
+  const { nav, win } = setup('/?projectId=2');
+  const unblock = nav.block(() => false);
+  assert.equal(nav.pushLayer('reader', null, { assetId: 2 }), false);
+  assert.equal(win.history.length, 1);
+  unblock();
+  assert.equal(nav.navigate('/?projectId=2'), false);
+  assert.equal(nav.pushLayer('reader', null, { assetId: 2 }), true);
+  assert.equal(win.history.length, 2);
+});

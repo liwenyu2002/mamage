@@ -5,6 +5,8 @@ import { Button } from './ui';
 import WriteFromArticle from './WriteFromArticle';
 import { AlbumArticleReader as Reader } from './activityDialogs';
 import { activityRequest } from './activityAssetsApi';
+import { useNavigationState } from './useNavigation';
+import useReportReader from './useReportReader';
 import useMaxWidth from './useMaxWidth';
 import collectRelatedReports from './collectRelatedReports';
 import './RelatedReports.css';
@@ -25,13 +27,12 @@ function Snippet({ query, article }) {
     {text.slice(index + term.length)}</>}</p>;
 }
 
-export default function RelatedReports({ query, onOpenAlbum, onWrite }) {
+export default function RelatedReports({ query, scope, onOpenAlbum, onWrite }) {
   const reportListId = React.useId();
-  const [results, setResults] = React.useState([]);
-  const [reading, setReading] = React.useState(null);
-  const [expanded, setExpanded] = React.useState(false);
+  const [results, setResults] = React.useState(null);
+  const { read, controlId, reader } = useReportReader('relatedReader', scope, results);
+  const [expanded, setExpanded] = useNavigationState('relatedReportsExpanded', false);
   const limit = useMaxWidth(660) ? 1 : DISPLAY;
-  const opener = React.useRef(null);
   // App keys the component by query and workspace. A slow or unavailable
   // report service must never delay, replace or change photo results.
   React.useEffect(() => {
@@ -39,12 +40,12 @@ export default function RelatedReports({ query, onOpenAlbum, onWrite }) {
     const controller = new AbortController();
     const { signal } = controller;
     activityRequest(`/search?preview=1&q=${encodeURIComponent(query)}`, { signal }).then(data => {
-      if (!signal.aborted && Array.isArray(data.events)) setResults(collectRelatedReports(data.events, query));
-    }).catch(() => { /* The explicit report lookup remains available with retry. */ });
+      if (!signal.aborted) setResults(collectRelatedReports(data.events || [], query));
+    }).catch(() => { if (!signal.aborted) setResults([]); });
     return () => controller.abort();
   }, [query]);
 
-  if (!results.length) return null;
+  if (!results?.length) return null;
   const visible = expanded ? results : results.slice(0, limit);
   const more = results.length > limit || results.some(hit => hit.albums.length > ALBUMS);
   return <section className="related-reports" aria-label="相关报道">
@@ -64,10 +65,8 @@ export default function RelatedReports({ query, onOpenAlbum, onWrite }) {
             <small>{article.meta}</small>
             <WriteFromArticle article={article} onWrite={onWrite} />
           </div>
-          <h3 id={headingId}><button type="button" aria-haspopup="dialog" title={article.title} onClick={event => {
-            opener.current = event.currentTarget;
-            setReading({ article, projectId: albums[0].projectId, albums });
-          }}>{article.title}</button></h3>
+          <h3 id={headingId}><button type="button" aria-haspopup="dialog" title={article.title} id={controlId(article, albums[0].projectId)}
+            onClick={() => read(article, albums[0].projectId)}>{article.title}</button></h3>
           <Snippet query={query} article={article} />
           <div className="related-reports__albums" data-expanded={expanded}>
             {(expanded ? albums : albums.slice(0, ALBUMS)).map(({ projectId, title, section, sectionName }, index) =>
@@ -80,10 +79,6 @@ export default function RelatedReports({ query, onOpenAlbum, onWrite }) {
         </GlassPopoverPanel>;
       })}
     </div>
-    {reading && <Reader {...reading} locateMatchedPhotos onWrite={onWrite}
-      onClose={() => {
-        setReading(null);
-        requestAnimationFrame(() => opener.current?.focus({ preventScroll: true }));
-      }} />}
+    {reader && <Reader {...reader} locateMatchedPhotos onWrite={onWrite} />}
   </section>;
 }

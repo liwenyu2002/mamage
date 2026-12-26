@@ -1,7 +1,7 @@
 import React from 'react';
 import { createPortal } from 'react-dom';
 import { ArrowUpRight, BookOpen, ZoomIn, X } from 'lucide-react';
-import { activityRequest } from './activityAssetsApi';
+import { activityRequest, isArticleAccessDenied } from './activityAssetsApi';
 import useArticlePhotoLookup, { articlePhotoPath, imageMatches } from './useArticlePhotoLookup';
 import { GlassPopoverPanel } from './components/liquid-glass/glass-popover';
 import { request } from './services/request';
@@ -72,7 +72,7 @@ function ArticleImage({ path, block, caption, match, onPreview }) {
   const media = url
     ? <img src={url} alt={alt || ''} decoding="async" style={{ aspectRatio: `auto ${ratio}` }}
       onError={() => setUrl('')} />
-    : <span className="album-reader__placeholder">
+    : <span className="album-reader__placeholder" style={url === null ? { aspectRatio: ratio } : undefined}>
       {url === null ? '正在加载配图…' : '配图暂时无法显示'}
     </span>;
   return <figure ref={frame}>
@@ -119,7 +119,43 @@ function ArticleBlocks({ path, blocks, matchImage, onPreview, partialImages }) {
   });
 }
 
-function ArticleReader({ projectId, article, albums, onAlbumChange, matchImage, locateMatchedPhotos = false,
+// Images and the original article layout can finish mounting after the
+// text. Keep the saved position until it fits or the reader takes over.
+function useReaderPosition(body, visit, ready) {
+  React.useLayoutEffect(() => {
+    if (!visit || !ready) return;
+    const element = body.current;
+    const target = visit.position;
+    let restoring = target > 0;
+    const observer = new ResizeObserver(restore);
+    function stop() {
+      restoring = false;
+      observer.disconnect();
+    }
+    function restore() {
+      if (!restoring) return;
+      element.scrollTop = target;
+      if (Math.abs(element.scrollTop - target) < 1) stop();
+    }
+    function save() {
+      if (!restoring) visit.position = element.scrollTop;
+    }
+    if (restoring) observer.observe(element.firstElementChild);
+    restore();
+    const timer = restoring ? setTimeout(stop, 5000) : null;
+    const actions = ['wheel', 'touchstart', 'pointerdown', 'keydown'];
+    actions.forEach(event => element.addEventListener(event, stop, { passive: true }));
+    element.addEventListener('scroll', save, { passive: true });
+    return () => {
+      stop();
+      clearTimeout(timer);
+      actions.forEach(event => element.removeEventListener(event, stop));
+      element.removeEventListener('scroll', save);
+    };
+  }, [body, visit, ready]);
+}
+
+function ArticleReader({ visit, projectId, article, albums, onAlbumChange, matchImage, locateMatchedPhotos = false,
   previewing, onClose, onWrite, onRefreshMatches }) {
   const titleId = React.useId();
   const dialog = React.useRef(null);
@@ -131,6 +167,7 @@ function ArticleReader({ projectId, article, albums, onAlbumChange, matchImage, 
   const [unavailableMatches, setUnavailableMatches] = React.useState(new Set());
   const [previewError, setPreviewError] = React.useState(false);
   const [detail, setDetail] = React.useState(null);
+  useReaderPosition(body, visit, Boolean(detail && !detail.failed));
   const [archiveResult, setArchiveResult] = React.useState(null);
   const [attempt, setAttempt] = React.useState(0);
   const path = `/albums/${projectId}/articles/${article.id}`;
@@ -153,7 +190,7 @@ function ArticleReader({ projectId, article, albums, onAlbumChange, matchImage, 
       if (!signal.aborted) setDetail(data);
     }).catch(error => {
       if (signal.aborted) return;
-      const accessDenied = [401, 403, 404].includes(error.status) || error.code === 'AUTH_SESSION_CHANGED';
+      const accessDenied = isArticleAccessDenied(error);
       setDetail({ failed: true, accessDenied });
     });
     return () => controller.abort();
@@ -213,7 +250,7 @@ function ArticleReader({ projectId, article, albums, onAlbumChange, matchImage, 
     } catch (error) {
       if (!signal.aborted) {
         setUnavailableMatches(previous => new Set(previous).add(match.key));
-        const denied = [401, 403, 404].includes(error.status) || error.code === 'AUTH_SESSION_CHANGED';
+        const denied = isArticleAccessDenied(error);
         setPreviewError(denied ? 'denied' : error.message === 'MATCH_CHANGED' ? 'changed' : 'failed');
         body.current?.focus({ preventScroll: true });
       }
@@ -320,5 +357,11 @@ export default function AlbumArticleReader(props) {
   // Swapping albums starts with a fresh permission check. The previous
   // image URLs and any pending navigation are disposed with the reader.
   return <ArticleReader key={`${projectId}:${props.article.id}`} {...props} projectId={projectId} albums={albums}
-    onAlbumChange={value => setChoice({ article: props.article, value })} />;
+    onAlbumChange={value => {
+      if (props.visit) {
+        props.visit.projectId = value;
+        props.visit.position = 0;
+      }
+      setChoice({ article: props.article, value });
+    }} />;
 }

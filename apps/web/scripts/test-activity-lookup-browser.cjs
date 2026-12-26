@@ -72,7 +72,8 @@ async function setup(page, app, allowed, { video = false } = {}) {
         blocks: [{ type: 'paragraph', text: '已确认的春季圆桌记录' }] } });
       if (p.endsWith('/albums/72/articles/33')) return revokedAlbum
         ? route.fulfill({ status: 404, json: { code: 'ACTIVITY_NOT_FOUND', message: '该报道已不可用' } })
-        : route.fulfill({ json: { blocks: [{ type: 'paragraph', text: '融媒体相册正文：' + archiveQuery }] } });
+        : route.fulfill({ json: { blocks: [{ type: 'paragraph', text: '融媒体相册正文：' + archiveQuery },
+          ...Array.from({ length: 60 }, (_, i) => ({ type: 'paragraph', text: '圆桌交流段落 ' + i }))] } });
       if (p.endsWith('/albums/73/articles/37')) return route.fulfill({ json: {
         blocks: [{ type: 'paragraph', text: '已确认的总相册记录' }] } });
       if (p.endsWith('/search')) return route.fulfill({ json: { events: [{ ...event, reports: [
@@ -240,6 +241,7 @@ async function verifySearch(page, allowed, { calls, finishOld }) {
 }
 
 async function verifyReportLookup(page, { calls, revokeAlbum }) {
+  calls.length = 0;
   const original = '未提交的采访草稿';
   const field = page.getByRole('textbox', { name: '写作材料', exact: true });
   await page.goto(origin + '/function/news');
@@ -292,6 +294,49 @@ async function verifyReportLookup(page, { calls, revokeAlbum }) {
   await append.click();
   await preview.waitFor({ state: 'detached' });
   assert.equal(await field.inputValue(), original + '\n\n单篇总相册材料');
+}
+
+async function verifyReportReturn(page, { calls }) {
+  await page.goto(origin + '/?q=' + encodeURIComponent('起始查询'));
+  const find = button(page.locator('.app-search-page__header'), '按报道找相册');
+  await find.click();
+  const lookup = page.getByRole('dialog', { name: '按报道找相册' });
+  const reader = page.getByRole('dialog', { name: '春季论坛报道' });
+  const read = button(lookup, '阅读正文：融媒体相册');
+  const body = reader.getByRole('region', { name: '文章正文' });
+  const input = lookup.getByRole('textbox');
+  await input.fill(archiveQuery);
+  await input.press('Enter');
+  await lookup.getByText('正文提及' + archiveQuery).first().waitFor();
+  await read.click();
+  await reader.getByText('圆桌交流段落 59').waitFor();
+  await body.evaluate(el => new Promise(resolve => {
+    el.addEventListener('scroll', () => resolve(), { once: true });
+    el.scrollTop = 850;
+  }));
+  const state = await page.evaluate(() => JSON.stringify(history.state));
+  assert.ok([archiveQuery, reportUrl, '春季论坛报道', '圆桌交流段落'].every(word => !state.includes(word)));
+  await button(reader, '用于写稿').click();
+  const preview = page.getByRole('dialog', { name: '预览活动资料' });
+  await preview.getByText('单篇圆桌记录', { exact: true }).waitFor();
+  calls.length = 0;
+  await page.goBack();
+  await reader.getByText('圆桌交流段落 59').waitFor();
+  assert.ok(calls.some(([path, q]) => path === '/search' && q === archiveQuery));
+  assert.ok(calls.some(([path]) => path === '/albums/72/articles/33'), '按返回后重新核对当前授权');
+  assert.equal(await body.evaluate(el => el.scrollTop), 850);
+  await page.goBack();
+  await lookup.waitFor();
+  assert.equal(await input.inputValue(), archiveQuery);
+  assert.ok(await read.evaluate(el => el === document.activeElement));
+  await page.goForward();
+  await reader.getByText('圆桌交流段落 59').waitFor();
+  assert.equal(await body.evaluate(el => el.scrollTop), 850);
+  await button(reader, '关闭').click();
+  await lookup.waitFor();
+  await page.goBack();
+  await lookup.waitFor({ state: 'detached' });
+  await find.waitFor();
 }
 
 async function verifyWriter(page, { calls }) {
@@ -523,6 +568,7 @@ async function main() {
       if (allowed && (lookupOnly || full)) {
         const page = await browser.newPage({ viewport: { width, height: 720 }, isMobile: width === 320, hasTouch: width === 320 });
         const fixture = await setup(page, app, allowed);
+        await verifyReportReturn(page, fixture);
         await verifyReportLookup(page, fixture);
         fixture.verify();
         await page.close();

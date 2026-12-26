@@ -136,7 +136,8 @@ test('report reader rechecks a cached photo match before locating it in its own 
         { projectId: 72, title: '融媒体相册', sectionId: 5, sectionName: '圆桌环节' }], reports: [{ ...report, id: 1 }] }] } });
     if (endpoint === '/albums/72/article-photos') {
       calls.push({ album: 72, ...Object.fromEntries(url.searchParams) });
-      return route.fulfill({ json: { matches: [{ id: 1, state: 'ready', photoIds: [] }] } });
+      const state = url.searchParams.has('cached') ? 'ready' : 'partial';
+      return route.fulfill({ json: { matches: [{ id: 1, state, photoIds: [] }] } });
     }
     if (endpoint === '/albums/71/articles/1' || endpoint === '/albums/72/articles/1') return route.fulfill({
       json: { blocks: [{ type: 'image', key, alt: '本册关联图' }, { type: 'image', key: 'e'.repeat(64), alt: '无匹配图' }] },
@@ -165,11 +166,22 @@ test('report reader rechecks a cached photo match before locating it in its own 
   await page.getByRole('option', { name: /融媒体相册.*圆桌环节/ }).click();
   await dialog.getByText('未找到相同照片', { exact: true }).waitFor();
   assert.equal(await match.count(), 0, 'switching must discard the previous photo links');
+  const retry = dialog.getByRole('button', { name: '查找本册照片' });
+  await retry.click();
+  await dialog.getByText('部分配图暂时无法比对', { exact: true }).waitFor();
+  await retry.waitFor();
+  await page.goBack();
+  await dialog.waitFor({ state: 'detached' });
+  await page.goForward();
+  await dialog.getByText('未找到相同照片', { exact: true }).waitFor();
+  assert.equal(await match.count(), 0);
+  assert.match(await select.innerText(), /融媒体相册/);
   await select.click();
   await page.getByRole('option', { name: '会务相册' }).click();
   await match.click();
   await page.waitForURL(url => url.searchParams.get('projectId') === '71' && url.searchParams.get('focusPhotoId') === '99');
   await dialog.waitFor({ state: 'detached' });
   assert.deepEqual(calls, [{ cached: '1', assetId: '1' }, { album: 72, cached: '1', assetId: '1' },
+    { album: 72, assetId: '1' }, { album: 72, cached: '1', assetId: '1' },
     { cached: '1', assetId: '1' }, { cached: '1', assetId: '1' }]);
 });

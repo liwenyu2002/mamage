@@ -3,6 +3,9 @@ const STATE_KEY = 'mamageNavigation';
 export function createNavigation(win) {
   const listeners = new Set(), blockers = new Set();
   const scrollPositions = new Map();
+  // Only an opaque entry key travels with history. Report searches and
+  // reading positions belong to the current tab and workspace instance.
+  const layers = new Map();
   let sequence = 0, snapshot, recovering = false, travelling = false;
   const href = () => win.location.pathname + win.location.search + win.location.hash;
   const id = () => `${Date.now().toString(36)}-${++sequence}`;
@@ -47,17 +50,22 @@ export function createNavigation(win) {
   win.addEventListener('scroll', captureScroll, { passive: true });
   win.addEventListener('pagehide', persistScroll);
 
-  const navigate = (target, { replace = false, keepScroll = false, skipBlockers = false, initialViews = {} } = {}) => {
+  const navigate = (target, { replace = false, keepScroll = false, skipBlockers = false, initialViews = {}, layer } = {}) => {
     const url = new URL(target, win.location.href);
     if (url.origin !== win.location.origin) throw new Error('Navigation must stay on this site');
     const next = url.pathname + url.search + url.hash;
-    if (next === href()) return false;
+    if (next === href() && !layer) return false;
     if (travelling || (!skipBlockers && !allowed(next, replace ? 'replace' : 'push'))) return false;
     persistScroll();
     const current = ensureMeta();
     const entry = replace ? current : { key: id(), position: current.position + 1,
       previous: { key: current.key, url: href() }, views: { ...(keepScroll ? current.views : {}), ...initialViews }, scroll: keepScroll ? current.scroll : { x: 0, y: 0 } };
+    if (layer) entry.views[layer.name] = entry.key;
     win.history[replace ? 'replaceState' : 'pushState']({ ...(replace ? win.history.state : {}), [STATE_KEY]: entry }, '', next);
+    if (layer) {
+      layers.set(entry.key, layer);
+      if (layers.size > 80) layers.delete(layers.keys().next().value);
+    }
     publish(replace ? 'replace' : 'push');
     return true;
   };
@@ -72,6 +80,18 @@ export function createNavigation(win) {
     getSnapshot: () => snapshot,
     subscribe: listener => { listeners.add(listener); return () => listeners.delete(listener); },
     navigate, back,
+    pushLayer: (name, scope, value) => navigate(href(), { keepScroll: true, layer: { name, scope, value } }),
+    layer: (name, scope) => {
+      const current = layers.get(snapshot.entry.views?.[name]);
+      return current?.name === name && current.scope === scope ? current.value : null;
+    },
+    closeLayer: (name, scope) => {
+      const entry = snapshot.entry;
+      const current = layers.get(entry.key);
+      if (!current || current.name !== name || current.scope !== scope || entry.previous?.url !== href()) return false;
+      back(href());
+      return true;
+    },
     block: callback => { blockers.add(callback); return () => blockers.delete(callback); },
     setView: (name, value) => {
       const current = ensureMeta();

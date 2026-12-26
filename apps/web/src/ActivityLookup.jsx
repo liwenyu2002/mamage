@@ -4,6 +4,7 @@ import { Button, Input, Modal, SegmentedControl, Select } from './ui';
 import { AlbumArticleReader } from './activityDialogs';
 import WriteFromArticle from './WriteFromArticle';
 import collectRelatedReports from './collectRelatedReports';
+import useReportReader from './useReportReader';
 import useFocusAfterRender from './ui/useFocusAfterRender';
 import { activityRequest } from './activityAssetsApi.js';
 import { parseRecordId } from './utils/recordId';
@@ -88,7 +89,7 @@ function EventResult({ event, onOpenAlbum, onPreview, photoDetails, photoCount }
   </article>;
 }
 
-function ReportResult({ lookupId, article, albums, onRead, onOpenAlbum, onWrite }) {
+function ReportResult({ lookupId, controlId, article, albums, onRead, onOpenAlbum, onWrite }) {
   const headingId = `${lookupId}-report-${article.eventId}-${article.id}`;
   return <article className="activity-lookup-event activity-lookup-hit" aria-labelledby={headingId}>
     <h3 id={headingId} className="activity-lookup-report"><ReportLink title={article.title} url={article.link} /></h3>
@@ -97,22 +98,21 @@ function ReportResult({ lookupId, article, albums, onRead, onOpenAlbum, onWrite 
     <WriteFromArticle article={article} onWrite={onWrite} />
     <ul className="activity-lookup-destinations">
       {albums.map(({ projectId, title, section, sectionName }) => {
-        const controlId = `${headingId}-read-${projectId}`;
         return <li key={projectId}>
           <Button className="activity-lookup-album" onDemand
             onClick={() => onOpenAlbum(projectId, section)}>
             <Images size={16} aria-hidden="true" /><span>{title}<small>{sectionName || '整册'}</small></span>
             <ChevronRight size={16} aria-hidden="true" />
           </Button>
-          <Button id={controlId} size="small" aria-haspopup="dialog" aria-label={`阅读正文：${title}`}
-            onClick={() => onRead({ projectId, article, controlId, albums })}>阅读正文</Button>
+          <Button id={controlId(article, projectId)} size="small" aria-haspopup="dialog" aria-label={`阅读正文：${title}`}
+            onClick={() => onRead(article, projectId)}>阅读正文</Button>
         </li>;
       })}
     </ul>
   </article>;
 }
 
-export default function ActivityLookup({ initialQuery = '', intent, photoIds = [], onClose, onOpenAlbum, onWrite, onAppend, materialLength = 0, materialLimit }) {
+export default function ActivityLookup({ scope, onSearch, initialQuery = '', intent, photoIds = [], onClose, onOpenAlbum, onWrite, onAppend, materialLength = 0, materialLimit }) {
   const lookupId = React.useId();
   const writing = Boolean(onAppend);
   const photos = writing ? photoIds.join(',') : '';
@@ -121,7 +121,6 @@ export default function ActivityLookup({ initialQuery = '', intent, photoIds = [
   const [keyword, setKeyword] = React.useState(initialQuery);
   const [search, setSearch] = React.useState(!direct && (writing || initialQuery) ? { q: initialQuery } : null);
   const [lookupResults, setResults] = React.useState(null);
-  const [reading, setReading] = React.useState(null);
   const [selected, setSelected] = React.useState(() => direct
     ? { id: parseRecordId(intent.eventId), name: intent.name || '活动报道', assetId: parseRecordId(intent.assetId) }
     : null);
@@ -140,6 +139,8 @@ export default function ActivityLookup({ initialQuery = '', intent, photoIds = [
     new Map((matchedPhotos || []).map(photo => [photo.photoId, photo])), [matchedPhotos]);
   const byReport = mode === 'search';
   const archiveResults = byReport && !writing;
+  const { read, controlId, reader } = useReportReader('lookupReader', scope, archiveResults && results
+    ? results.reports || [] : null);
   const canSearch = !byReport || Boolean(keyword.trim());
   const searchLabel = byReport ? '报道标题、正文、要点或链接' : '活动名称';
 
@@ -221,6 +222,7 @@ export default function ActivityLookup({ initialQuery = '', intent, photoIds = [
   function submit() {
     if (!canSearch) return;
     setResults(null);
+    if (archiveResults) onSearch?.(keyword.trim());
     setSearch({ q: keyword.trim() });
   }
 
@@ -260,13 +262,7 @@ export default function ActivityLookup({ initialQuery = '', intent, photoIds = [
       onClick={confirmAppend}>{checking ? '正在核对资料…' : '追加到写作材料'}</Button>
   </>;
 
-  if (reading) {
-    return <AlbumArticleReader projectId={reading.projectId} article={reading.article} albums={reading.albums}
-      locateMatchedPhotos onWrite={onWrite} onClose={() => {
-        setReading(null);
-        focusAfterRender(() => document.getElementById(reading.controlId));
-      }} />;
-  }
+  if (reader) return <AlbumArticleReader {...reader} locateMatchedPhotos onWrite={onWrite} />;
 
   return <Modal visible lockBackground className="activity-lookup"
     title={selected ? '预览活动资料' : writing ? '取用活动资料' : '按报道找相册'}
@@ -329,7 +325,7 @@ export default function ActivityLookup({ initialQuery = '', intent, photoIds = [
         : results.error ? <p role="alert">{results.error}</p>
         : archiveResults ? (results.reports.length ? <>
           {results.reports.map(({ article, albums }) => <ReportResult key={`${article.eventId}:${article.id}`}
-            lookupId={lookupId} article={article} albums={albums} onRead={setReading} onOpenAlbum={onOpenAlbum} onWrite={onWrite} />)}
+            lookupId={lookupId} controlId={controlId} article={article} albums={albums} onRead={read} onOpenAlbum={onOpenAlbum} onWrite={onWrite} />)}
           {results.reports.length === REPORT_PREVIEW_LIMIT &&
             <p role="status">最多展示 {REPORT_PREVIEW_LIMIT} 篇报道，可用更具体的关键词缩小范围。</p>}
         </> : <p role="status">未找到匹配的已确认报道</p>)

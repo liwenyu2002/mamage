@@ -36,7 +36,7 @@ import { Building2, LogOut, UserRound, UsersRound, Wrench } from 'lucide-react';
 import { GlassAccountMenu, HeaderDisplaySettings, HeaderNavigationMenu, useViewerAppearance } from './ui/Glass';
 import UiZoomControl, { useUiZoom, applyDocumentZoom } from './UiZoomControl';
 import { IconChevronLeft, IconChevronRight, IconPlus } from './ui/icons';
-import useNavigation, { useNavigationScroll } from './useNavigation';
+import useNavigation, { useNavigationLayer, useNavigationScroll } from './useNavigation';
 import { getNavigation, navigate, goBack, navigatePhotoSearch, openMediaRoute, closeMediaRoute } from './utils/navigation';
 import AppLoadingState from './ui/AppLoadingState';
 import AlbumHeaderInfo from './ui/AlbumHeaderInfo';
@@ -155,7 +155,6 @@ function AppSession() {
   const [loading, setLoading] = React.useState(false);
   const [error, setError] = React.useState(null);
   const [keyword, setKeyword] = React.useState('');
-  const [reportLookup, setReportLookup] = React.useState(null);
   const [writingFrom, setWritingFrom] = React.useState(null);
   const [searchSuggestion] = React.useState(() => {
     let previous;
@@ -667,7 +666,6 @@ function AppSession() {
     setCurrentProjectId(projectId);
     setPendingOpenPhotoId(projectId ? params.get('photoId') : null);
     setKeyword(params.get('q') || '');
-    setReportLookup(null);
     setFolderSearchRequest(null);
     resetHeaderPanel();
   }, [route.url, currentUser, globalQuery, resetHeaderPanel]);
@@ -685,8 +683,9 @@ function AppSession() {
     Array.isArray(currentUser.permissions) &&
     currentUser.permissions.includes('ai.generate')
   );
+  const [reportLookup, showReportLookup, closeReportLookup] = useNavigationLayer('reportLookup', previewScope);
   const openReportLookup = canUseMediaStudio && listRoute && previewScope && !personalView && !workspaceSwitching
-    ? query => setReportLookup({ query, scope: previewScope }) : null;
+    ? query => showReportLookup({ query }) : null;
 
   // Keep the handoff within this visit and workspace. No article text or
   // source links in browser history, and no edits until the writer confirms.
@@ -1238,7 +1237,7 @@ function AppSession() {
               onProjectHeaderChange={setActiveProjectHeader}
               onFocusHeaderSearch={isMobileHeader ? focusHeaderSearch : undefined}
               onShareAlbum={!isDemoPath && canShareWorkspace ? openAlbumShare : null}
-              onWriteReport={openWriting}
+              reportScope={previewScope} onWriteReport={openWriting}
               shareUnitId={workspaceInfo?.activeUnitId}
               albumCopyReceipt={albumCopyReceipt} />
             }
@@ -1257,7 +1256,7 @@ function AppSession() {
             </header>
 
             {openReportLookup && !photoSearch.unconfirmed && <LazySilent>
-              <RelatedReports key={JSON.stringify([previewScope, globalQuery])} query={globalQuery.trim()} onWrite={openWriting}
+              <RelatedReports key={JSON.stringify([previewScope, globalQuery])} query={globalQuery.trim()} scope={previewScope} onWrite={openWriting}
                 onOpenAlbum={(projectId, activitySectionId) => handleSelectProject(projectId, null, { activitySectionId })} />
             </LazySilent>}
             {!photoSearchLoading && <SearchCriteria search={photoSearchMeta} />}
@@ -1449,13 +1448,11 @@ function AppSession() {
       {stationAlbumCopy && <LazySilent><AlbumPhotoTransferDialog {...stationAlbumCopy}
         onClose={() => setStationAlbumCopy(null)}
         onComplete={receipt => setAlbumCopyReceipt({ ...receipt, userId: currentUser?.id })} /></LazySilent>}
-      {openReportLookup && reportLookup?.scope === previewScope &&
+      {openReportLookup && reportLookup &&
         <LazyPanel title="正在打开活动检索">
-          <ActivityLookup initialQuery={reportLookup.query} onWrite={openWriting} onClose={() => setReportLookup(null)}
-            onOpenAlbum={(projectId, activitySectionId) => {
-              setReportLookup(null);
-              handleSelectProject(projectId, null, { activitySectionId });
-            }} />
+          <ActivityLookup initialQuery={reportLookup.query} scope={previewScope} onWrite={openWriting}
+            onSearch={query => { reportLookup.query = query; }} onClose={closeReportLookup}
+            onOpenAlbum={(projectId, activitySectionId) => handleSelectProject(projectId, null, { activitySectionId })} />
         </LazyPanel>}
       {workspacePanelOpen ?
       <LazySilent>

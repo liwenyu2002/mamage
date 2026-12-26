@@ -1,5 +1,5 @@
 import React from 'react';
-import { activityRequest } from './activityAssetsApi';
+import { activityRequest, isArticleAccessDenied } from './activityAssetsApi';
 import { pollWhileVisible } from './services/visiblePolling';
 
 export const articlePhotoPath = (albumId, articleId, cached = true) =>
@@ -57,7 +57,7 @@ export default function useArticlePhotoLookup({ active, projectId, articleId, de
         const partial = row.state === 'partial';
         const label = count ? `本册匹配 ${count} 张${partial ? '（部分）' : ''}`
           : row.state === 'ready' ? '未找到相同照片' : '部分配图暂时无法比对';
-        show({ label, images });
+        show({ label, images, retry: !count || partial });
       } else if (data?.state === 'failed') {
         const label = { MATCH_TIMEOUT: '查找超时', MATCH_BUSY: '配图匹配繁忙', MATCH_CHANGED: '相册或报道已更新' }[data.error];
         show({ label: label || '暂时无法比对配图', retry: true, retryAfterMs: data.retryAfterMs });
@@ -70,7 +70,7 @@ export default function useArticlePhotoLookup({ active, projectId, articleId, de
       }
       return null;
     }, null, error => {
-      if ([401, 403, 404].includes(error.status) || error.code === 'AUTH_SESSION_CHANGED') show({});
+      if (isArticleAccessDenied(error)) show({});
       else show({ label: error.status === 429 ? '配图匹配繁忙' : '暂时无法比对配图', retry: true });
     });
   }, [active, detail, projectId, articleId, request]);
