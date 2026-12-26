@@ -9,11 +9,21 @@ const COLOR_NAMES = { 黑: 'black', 白: 'white', 灰: 'gray', 红: 'red', 橙: 
 const ACTIVITY_NAMES = { 发言: 'speech', 演讲: 'speech', 讲话: 'speech', 致辞: 'speech',
   合影: 'group_photo', 合照: 'group_photo', 集体照: 'group_photo', 颁奖: 'award', 授奖: 'award',
   签约: 'signing', 签署协议: 'signing' };
+const GARMENTS = {
+  outerwear: /外套|夹克|羽绒服|大衣|风衣|棉衣|棉服|\b(?:coat|jacket|parka)\b/i,
+  shirt: /衬衫|button[- ]?down|collared shirt|dress shirt/i,
+  tshirt: /t恤|短袖|t[- ]?shirt/i,
+  dress: /连衣裙|\bdress\b(?! shirt)/i,
+  skirt: /(?<!连衣)裙子|\bskirt\b/i,
+};
 
 function visualCondition(term) {
   const value = String(term || '').trim();
-  const clothing = value.match(/^(?:穿(?:着|的)?|身穿)?(墨绿|深绿|浅绿|藏蓝|深蓝|浅蓝|卡其|[黑白灰红橙黄绿蓝紫粉棕褐米])(?:色)?(?:的)?(?:衣服|衣|服装|上衣|外套|衬衫|T恤|短袖|连衣裙|裙子)$/i);
-  if (clothing) return { kind: 'color', value: COLOR_NAMES[clothing[1]] };
+  const clothing = value.match(/^(?:穿(?:着|的)?|身穿)?(墨绿|深绿|浅绿|藏蓝|深蓝|浅蓝|卡其|[黑白灰红橙黄绿蓝紫粉棕褐米])(?:色)?(?:的)?(衣服|衣|服装|上衣|外套|夹克|羽绒服|大衣|风衣|棉衣|棉服|衬衫|T恤|短袖|连衣裙|裙子)$/i);
+  if (clothing) {
+    const garment = Object.keys(GARMENTS).find(kind => GARMENTS[kind].test(clothing[2]));
+    return { kind: 'color', value: COLOR_NAMES[clothing[1]], ...(garment ? { garment } : {}) };
+  }
   return ACTIVITY_NAMES[value] ? { kind: 'activity', value: ACTIVITY_NAMES[value] } : null;
 }
 
@@ -55,15 +65,10 @@ function compileVisualConditions(plan, people, { semantic = false, activities = 
     [plan.excludeTerms || [], negative, remainingExcludeTerms]]) {
     for (const term of terms) {
       const recognized = visualCondition(term);
-      let condition = unnamed ? (recognized?.kind === 'color' ? recognized : null)
+      const condition = unnamed ? (recognized?.kind === 'color' ? recognized : null)
         : (recognized?.kind !== 'activity' || activities ? recognized : null)
           || (semantic || heldObjectRelation(term) ? { kind: 'assertion', value: String(term),
             key: assertionKey(heldObjectRelation(term) ? `held-object-reviewed-v1:${term}` : term) } : null);
-      if (unnamed && condition) {
-        const garment = /外套$/.test(term) ? 'outerwear' : /衬衫$/.test(term) ? 'shirt'
-          : /(?:T恤|短袖)$/i.test(term) ? 'tshirt' : /(?:连衣裙|裙子)$/.test(term) ? 'dress' : null;
-        if (garment) condition = { ...condition, garment };
-      }
       if (!condition) remainder.push(term);
       else if (!conditions.some(item => item.kind === condition.kind && item.value === condition.value && item.garment === condition.garment)) conditions.push(condition);
     }
@@ -94,17 +99,16 @@ function judgeEvidence(request, raw, { allowMulticolor = false } = {}) {
         if (evidence.visibility !== 'clear' || !evidence.colors.length || (!allowMulticolor && evidence.colors.length !== 1)) { uncertain = true; continue; }
         matches = evidence.colors.includes(condition.value);
         if (matches && condition.garment) {
-          const upper = String(raw.profile?.clothing?.upper || '').toLowerCase();
-          const garments = {
-            outerwear: /外套|夹克|羽绒服|大衣|风衣|棉衣|棉服|\b(?:coat|jacket|parka)\b/,
-            shirt: /衬衫|button[- ]?down|collared shirt|dress shirt/,
-            tshirt: /t恤|短袖|t[- ]?shirt/,
-            dress: /连衣裙|\bdress\b(?! shirt)/,
-          };
-          if (!garments[condition.garment]?.test(upper)) {
-            if (Object.values(garments).some(pattern => pattern.test(upper))) matches = false;
-            else { uncertain = true; continue; }
+          const upper = String(raw.profile?.clothing?.upper || '');
+          const garments = Object.keys(GARMENTS).filter(kind => GARMENTS[kind].test(upper));
+          // A single colour does not identify a garment or tell us which layer it belongs to.
+          const namedColors = [...upper.matchAll(/([黑白灰红橙黄绿蓝紫粉棕褐米])色|\b(black|white|gr[ae]y|red|orange|yellow|green|blue|purple|pink|brown|beige)\b/gi)]
+            .map(([, chinese, english]) => chinese ? COLOR_NAMES[chinese] : english.toLowerCase().replace('grey', 'gray'));
+          if (garments.length !== 1 || (garments[0] === condition.garment && namedColors.some(color => color !== condition.value))) {
+            uncertain = true;
+            continue;
           }
+          matches = garments[0] === condition.garment;
         }
       } else if (condition.kind === 'activity') {
         const state = evidence.activities[condition.value];

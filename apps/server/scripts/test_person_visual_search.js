@@ -32,6 +32,18 @@ test('clothing queries use person-bound evidence, not whole-image text or backgr
   assert.equal(judgeEvidence(request, null), 'unknown');
 });
 
+test('named garment searches require evidence for the garment and its colour on the same person', () => {
+  const request = compileVisualConditions({ mustTerms: ['红色外套'], people: ['甲老师'] }, [subject]);
+  assert.deepEqual(request.positive, [{ kind: 'color', value: 'red', garment: 'outerwear' }]);
+  const colorOnly = { ...evidence, colors: ['red'] };
+  const withClothing = upper => ({ ...colorOnly, profile: { clothing: { upper } } });
+  assert.equal(judgeEvidence(request, colorOnly), 'unknown');
+  assert.equal(judgeEvidence(request, withClothing('红色T恤')), 'reject');
+  assert.equal(judgeEvidence(request, withClothing('白色外套，内搭红色T恤')), 'unknown');
+  assert.equal(judgeEvidence(request, withClothing('白色外套')), 'unknown');
+  assert.equal(judgeEvidence(request, withClothing('红色夹克')), 'match');
+});
+
 test('negation requires positive visible evidence; missing, hidden and ambiguous never mean non-black', () => {
   const request = compileVisualConditions({ mustTerms: [], excludeTerms: ['黑色衣服'], people: ['甲老师'] }, [subject]);
   assert.equal(judgeEvidence(request, evidence), 'match');

@@ -23,7 +23,10 @@ test('stream frames and media links honor the live recipient workspace', async t
   sqlite.function('SUBSTRING_INDEX', (value, delimiter, count) => value.split(delimiter).slice(0, count).join(delimiter));
   sqlite.function('CHAR_LENGTH', value => value?.length ?? null);
   sqlite.function('LOCATE', (needle, value) => value?.indexOf(needle) + 1 || 0);
+  sqlite.function('REGEXP_REPLACE', (value, _pattern, replacement) => value?.replace(/\s+/gu, replacement) ?? null);
   sqlite.function('regexp', (pattern, value) => Number(new RegExp(pattern).test(value)));
+  sqlite.function('IF', (condition, yes, no) => condition ? yes : no);
+  sqlite.function('JSON_CONTAINS', (json, value) => Number(JSON.parse(json).includes(JSON.parse(value))));
   sqlite.exec(`
     CREATE TABLE users (id INTEGER, role TEXT, organization_id INTEGER, active_unit_id INTEGER,
       view_organization_photos INTEGER, name TEXT, nickname TEXT, student_no TEXT);
@@ -95,6 +98,7 @@ test('stream frames and media links honor the live recipient workspace', async t
   stub('../db', { pool: { query: db.query, getConnection: async () => db }, UPLOAD_BASE_URL: uploadBase,
     buildUploadUrl: raw => uploadBase + raw, buildInternalMediaUrl: raw => raw });
   stub('../config/keys', { JWT_SECRET: secret, UPLOAD_BASE_URL: uploadBase });
+  stub('../lib/structured_text_model', { textModelConfig: () => ({}) });
   const app = express();
   let onBatch;
   app.use((req, res, next) => {
@@ -152,7 +156,7 @@ test('stream frames and media links honor the live recipient workspace', async t
     assert.equal(await mediaAccess(raw), true);
   }
 
-  const namedQuery = 'mediaType=image&q=' + encodeURIComponent('林岚 青舟社');
+  const namedQuery = 'mediaType=image&q=' + encodeURIComponent('林岚 青舟社活动');
   queries.length = 0;
   const named = await stream(namedQuery);
   const person = { id: '91', name: '林岚', photoCount: 2 };
@@ -165,7 +169,7 @@ test('stream frames and media links honor the live recipient workspace', async t
   const otherUnit = await (await get('/photos/search?' + namedQuery, 24)).json();
   assert.equal(otherUnit.total, 0);
   assert.deepEqual(otherUnit.search.matchedPeople, []);
-  const privateOnly = await (await get('/photos/search?mediaType=image&q=' + encodeURIComponent('周晓 青舟社'))).json();
+  const privateOnly = await (await get('/photos/search?mediaType=image&q=' + encodeURIComponent('周晓 青舟社活动'))).json();
   assert.equal(privateOnly.total, 0);
   assert.deepEqual(privateOnly.search.matchedPeople, []);
 
@@ -192,4 +196,39 @@ test('stream frames and media links honor the live recipient workspace', async t
   assert.equal(resultIds(lostPermission).length, 2);
   assert.deepEqual(lostPermission.at(-1), { type: 'error', status: 403 }, 'scope is checked before completion too');
   assert.equal(await mediaAccess(recovery.list[0].url), false);
+
+  onBatch = null;
+  sqlite.exec(`
+    INSERT INTO role_permissions VALUES ('viewer','photos.view');
+    ALTER TABLE projects ADD COLUMN event_date TEXT;
+    ALTER TABLE projects ADD COLUMN created_at TEXT;
+    UPDATE projects SET name='青舟青年发展协会年度交流会', description='简称：青舟社',
+      tags='["QZYA"]', event_date='2026-03-15' WHERE id IN (1,2);
+    INSERT INTO projects (id,organization_id,unit_id,name,event_date,created_at)
+      VALUES (3,1,29,'青舟青年发展协会年度交流会',NULL,'2025-03-15'),
+        (4,1,29,'其他会议','2026-03-15',NULL),
+        (5,2,29,'青舟青年发展协会年度交流会','2026-03-15',NULL);
+    INSERT INTO internal_shares VALUES
+      (5,1,NULL,NULL,NULL,29,23,7,'read','album',3),
+      (6,1,NULL,NULL,NULL,29,23,7,'read','album',4);
+    INSERT INTO face_persons VALUES (95,'P95','Alice  Chen',1,'2026-01-01'),(96,'P96','林岚',2,'2026-01-01');
+    INSERT INTO photo_faces VALUES (4,95,1,'confirmed'),(30,91,1,'confirmed'),(40,91,1,'confirmed'),(50,96,2,'confirmed');
+  `);
+  for (const [id, org, project] of [[30, 1, 3], [40, 1, 4], [50, 2, 5]]) addPhoto.run(id, org, project, `/uploads/units/29/${id}.jpg`);
+  sqlite.exec(`UPDATE photos SET created_at='2026-03-15' WHERE id IN (1,2,30,40,50);
+    UPDATE photos SET description='提到青舟青年发展协会年度交流会、青舟社和QZYA' WHERE id=40`);
+  const search = (q, extra = '') => stream('smart=1&mediaType=image&q=' + encodeURIComponent(q) + extra);
+  const title = '青舟青年发展协会年度交流会';
+  queries.length = 0;
+  const exact = await search('林岚　' + title);
+  assert.deepEqual(resultIds(exact).flat().sort((a,b) => a-b), [1,2,30]);
+  assert.equal(queries.filter(({ sql }) => sql.includes('FROM face_persons fp\n')).length, 1);
+  assert.equal(queries.filter(({ sql }) => sql.includes(' AS relevanceScore')).length, 1);
+  for (const q of ['林岚 2026年 ' + title, '林岚 青舟社', '林岚 QZYA']) {
+    assert.deepEqual(resultIds(await search(q)).flat().sort((a,b) => a-b), [1,2], q);
+  }
+  assert.deepEqual(resultIds(await search('ALICE　 CHEN ' + title)), [[4]]);
+  assert.deepEqual(resultIds(await search('林岚 ' + title, '&projectId=1')).flat().sort((a,b) => a-b), [1,2]);
+  sqlite.exec("UPDATE internal_shares SET revoked_at='2026-03-16' WHERE id=1");
+  assert.deepEqual(resultIds(await search('林岚 2026年 ' + title)), []);
 });

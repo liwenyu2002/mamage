@@ -46,6 +46,21 @@ mock('../lib/search_visual_index', { ...require('../lib/search_visual_index'),
   reviewCandidates: async request => visualReview(request) });
 const { searchPhotos } = require('../lib/photo_search');
 
+test('named album intent keeps the album year and garment even when the model splits the name or generalizes clothing', () => {
+  const q = 'ALICE　 CHEN 2026年 青舟青年发展协会年度交流会 穿红色外套';
+  const plan = resolveSearchIntent(q, {
+    people: ['Alice Chen'], projects: ['青舟青年发展协会年度交流会'],
+    mustTerms: ['Alice', 'Chen', '红色衣服'], dateFrom: '2026-01-01', dateTo: '2026-12-31',
+    termGroups: [['红色外套', '红色衣服', '红色夹克']],
+  }, [{ id: 21, name: 'Alice Chen' }]);
+  assert.deepEqual(plan.people, ['Alice Chen']);
+  assert.equal(plan.albumYear, 2026);
+  assert.equal(plan.dateFrom, null);
+  assert.equal(plan.dateTo, null);
+  assert.deepEqual(plan.mustTerms, ['红色外套']);
+  assert.deepEqual(plan.termGroups, [['红色外套', '红色夹克']]);
+});
+
 test('quality search uses mutually exclusive stored-label buckets with the same score cutoffs as album culling', async () => {
   for (const quality of ['medium', 'rejected', 'recommended']) {
     reset({ quality });
@@ -353,7 +368,7 @@ test('registry lookup counts only name-matched people without materializing all 
   assert.match(registry.sql, /pr.restricted_to_user_id = \?/);
   assert.ok(registry.sql.includes("pfc.status NOT IN ('rejected', 'deleted', 'legacy_blocked')"));
   assert.ok(registry.sql.includes('fp.organization_id = ?'));
-  assert.ok(registry.sql.includes('LOCATE(LOWER(TRIM(fp.name)), ?) > 0'));
+  assert.match(registry.sql, /LOCATE\(LOWER\(REGEXP_REPLACE\(TRIM\(fp\.name\)/);
   assert.ok(registry.sql.includes('ORDER BY photoCount DESC, updated_at DESC'));
   assert.deepEqual(registry.params, [2, 7, 47, 2, '红衣服的甲老师']);
 });

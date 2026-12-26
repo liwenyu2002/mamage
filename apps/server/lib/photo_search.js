@@ -9,7 +9,8 @@ const { pool } = require('../db');
 const { buildMediaUrl } = require('./media_access');
 const { describePhotoSearchPlan, interpretPhotoSearch, extractNegatedClothing, normalizePhotoSearchPlan } = require('./ai_photo_search');
 const { usableFaceSql } = require('./face_result_policy');
-const { splitEditorPickQuery, resolveSearchIntent, equivalents, canResolvePhotoSearchLocally } = require('./photo_search_intent');
+const { splitEditorPickQuery, resolveSearchIntent, equivalents, canResolvePhotoSearchLocally,
+  nameKey, spaceNormalized } = require('./photo_search_intent');
 const { compileVisualConditions } = require('./person_visual_evidence');
 const { visualSearchEnabled, reviewCandidates } = require('./search_visual_index');
 const { qualityFilter } = require('./photo_quality_policy');
@@ -168,12 +169,30 @@ function fieldGroupMatch(terms, sqlExpression) {
   return clauses.length ? { sql: `(${clauses.join(' OR ')})`, params } : null;
 }
 
+function albumMatch(terms) {
+  const clauses = [];
+  const params = [];
+  for (const term of uniqueStrings(terms, 4)) {
+    const text = term.toLowerCase();
+    const literal = text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const latin = /^[a-z0-9 -]+$/.test(text);
+    const title = latin ? "LOWER(COALESCE(pr.name, '')) REGEXP ?" : contains('pr.name');
+    const delimiter = '[,，、/／]';
+    const alias = `(?:^|[\\s，。;；(（])(?:(?:活动|相册|组织)?(?:简称|全称|别名|缩写)|alias(?:es)?|abbreviation)\\s*[:：]\\s*(?:[^,，、/／;；。\\r\\n]{1,60}${delimiter}\\s*){0,7}${literal}\\s*(?:${delimiter}|[;；。\\r\\n)）]|$)`;
+    clauses.push(`(${title}
+      OR COALESCE(JSON_CONTAINS(IF(JSON_VALID(pr.tags), LOWER(CAST(pr.tags AS CHAR)), '[]'), JSON_QUOTE(?)), 0) = 1
+      OR LOWER(COALESCE(pr.description, '')) REGEXP ?)`);
+    params.push(latin ? `(^|[^a-z0-9])${literal}([^a-z0-9]|$)` : `%${escapeLikeToken(text)}%`, text, alias);
+  }
+  return clauses.length ? { sql: `(pr.organization_id <=> p.organization_id AND (${clauses.join(' OR ')}))`, params } : null;
+}
+
 async function findPeople(orgId, query, photoScope) {
   if (!query) return [];
   const where = [orgId === null ? 'fp.organization_id IS NULL' : 'fp.organization_id = ?', "COALESCE(fp.name, '') <> ''"];
   const params = orgId === null ? [] : [orgId];
-  where.push('CHAR_LENGTH(TRIM(fp.name)) >= 2 AND LOCATE(LOWER(TRIM(fp.name)), ?) > 0');
-  params.push(query.toLowerCase());
+  where.push("CHAR_LENGTH(TRIM(fp.name)) >= 2 AND LOCATE(LOWER(REGEXP_REPLACE(TRIM(fp.name), '[[:space:]　]+', ' ')), ?) > 0");
+  params.push(nameKey(query));
   try {
     const [rows] = await pool.query(
       `SELECT id, personNo, name, photoCount FROM (
@@ -194,7 +213,7 @@ async function findPeople(orgId, query, photoScope) {
     return (rows || []).map((row) => ({
       id: Number(row.id),
       personNo: row.personNo || null,
-      name: String(row.name || '').trim(),
+      name: spaceNormalized(row.name),
       photoCount: Number(row.photoCount) || 0,
     })).filter((row) => row.id && row.name);
   } catch (error) {
@@ -204,9 +223,9 @@ async function findPeople(orgId, query, photoScope) {
 }
 
 function rowsMatchingPersonTerm(rows, term) {
-  const needle = String(term || '').trim().toLowerCase();
+  const needle = nameKey(term);
   if (!needle) return [];
-  const exact = rows.filter((row) => row.name.toLowerCase() === needle);
+  const exact = rows.filter((row) => nameKey(row.name) === needle);
   if (exact.length) return exact;
   return [];
 }
@@ -296,7 +315,7 @@ async function searchPhotos(options = {}) {
   checkActive();
   const rawQuery = String(options.q || '').trim().slice(0, MAX_QUERY_LEN);
   const filenameQuery = isMediaFilenameQuery(rawQuery);
-  const { remaining: query, editorPick } = filenameQuery ? { remaining: rawQuery } : splitEditorPickQuery(rawQuery);
+  const { remaining: query, editorPick } = filenameQuery ? { remaining: rawQuery } : splitEditorPickQuery(spaceNormalized(rawQuery));
   const page = Math.max(1, Math.floor(Number(options.page) || 1));
   const pageSize = Math.max(1, Math.min(MAX_PAGE_SIZE, Math.floor(Number(options.pageSize) || 20)));
   const offset = (page - 1) * pageSize;
@@ -322,7 +341,7 @@ async function searchPhotos(options = {}) {
   checkActive();
   const plan = filenameQuery
     ? { ...interpreted.plan, unknownPeople: [], identityUncertain: false, faceSearchUnavailable: false }
-    : resolveSearchIntent(query, interpreted.plan, peopleRows, { faceSearchAllowed });
+    : resolveSearchIntent(query, interpreted.plan, peopleRows, { faceSearchAllowed, localTerms: !interpreted.aiUsed });
   const mediaFilter = mediaTypeWhere(options.mediaType);
   const conflictingMedia = mediaFilter && plan.mediaType !== 'all' && plan.mediaType !== options.mediaType;
   const videoOnly = plan.mediaType === 'video' || options.mediaType === 'video';
@@ -343,7 +362,7 @@ async function searchPhotos(options = {}) {
     uniqueStrings(plan.shouldTerms, 12).map((term) => stripMatchedPersonNames(term, matchedPeople)),
     12
   ).filter((term) => !matchedNames.has(term.toLowerCase()));
-  const hasMetadataFilter = Boolean(plan.dateFrom || plan.dateTo || plan.projects.length
+  const hasMetadataFilter = Boolean(plan.dateFrom || plan.dateTo || plan.albumYear || plan.projects.length
     || plan.timelineSections.length || plan.photographers.length);
   const hasStructuredFilter = editorPick || plan.mediaType !== 'all' || plan.personCount === 1
     || plan.quality !== 'any' || hasMetadataFilter || plan.excludeTerms.length;
@@ -358,6 +377,9 @@ async function searchPhotos(options = {}) {
   const visualRequest = !options.collegeWindow && !filenameQuery && visualSearchEnabled(options) && !videoOnly && !plan.faceSearchUnavailable && !plan.identityUncertain
     && !plan.unknownPeople.length ? compileVisualConditions({ ...plan, mustTerms: showingRelated ? [] : mustTerms }, matchedPeople,
       { semantic: process.env.SEARCH_VISUAL_SEMANTIC_ENABLED === '1', anonymous: process.env.PHOTO_PERSON_OBSERVATIONS_ENABLED === '1' }) : null;
+  if (options.visualPollPersonId && visualRequest?.personId !== options.visualPollPersonId) {
+    throw new WorkspaceAccessError('SEARCH_SCOPE_CHANGED', 403);
+  }
   let visual = null;
 
   const mediaCondition = mediaFilter || mediaTypeWhere(plan.mediaType);
@@ -381,8 +403,13 @@ async function searchPhotos(options = {}) {
     whereParams.push(plan.dateTo);
   }
 
-  const projectMatch = fieldGroupMatch(plan.projects, 'pr.name');
+  const projectMatch = albumMatch(plan.projects);
   if (projectMatch) { where.push(projectMatch.sql); whereParams.push(...projectMatch.params); }
+  if (plan.albumYear) {
+    const date = 'COALESCE(pr.event_date, DATE(pr.created_at))';
+    where.push(`${date} >= ? AND ${date} < ?`);
+    whereParams.push(`${plan.albumYear}-01-01`, `${plan.albumYear + 1}-01-01`);
+  }
   const timelineMatch = fieldGroupMatch(plan.timelineSections, 'pts.name');
   if (timelineMatch) { where.push(timelineMatch.sql); whereParams.push(...timelineMatch.params); }
   const photographerMatch = fieldGroupMatch(plan.photographers, "CONCAT_WS(' ', u.name, u.nickname, u.student_no)");
@@ -437,12 +464,12 @@ async function searchPhotos(options = {}) {
       where.push('1 = 0');
     } else if (plan.peopleMode === 'all') {
       personGroups.forEach((group) => {
-        where.push(`EXISTS (SELECT 1 FROM photo_faces pf_person WHERE pf_person.photo_id = p.id AND pf_person.person_id IN (?) AND ${usableFaceSql('pf_person')})`);
+        where.push(`EXISTS (SELECT 1 FROM photo_faces pf_person WHERE pf_person.photo_id = p.id AND pf_person.organization_id <=> p.organization_id AND pf_person.person_id IN (?) AND ${usableFaceSql('pf_person')})`);
         whereParams.push(group.map((row) => row.id));
       });
     } else {
       const ids = matchedPeople.map((row) => row.id);
-      where.push(`EXISTS (SELECT 1 FROM photo_faces pf_person WHERE pf_person.photo_id = p.id AND pf_person.person_id IN (?) AND ${usableFaceSql('pf_person')})`);
+      where.push(`EXISTS (SELECT 1 FROM photo_faces pf_person WHERE pf_person.photo_id = p.id AND pf_person.organization_id <=> p.organization_id AND pf_person.person_id IN (?) AND ${usableFaceSql('pf_person')})`);
       whereParams.push(ids);
     }
     if (plan.peopleOnly && matchedPeople.length) {
@@ -662,6 +689,7 @@ async function searchPhotos(options = {}) {
         personCount: plan.personCount,
         photographers: plan.photographers,
         projects: plan.projects,
+        ...(plan.albumYear ? { albumYear: plan.albumYear } : {}),
         timelineSections: plan.timelineSections,
         mediaType: plan.mediaType,
         quality: plan.quality,
@@ -721,11 +749,20 @@ async function searchPhotos(options = {}) {
     }
     checkActive();
   };
-  await recheckResults([]);
-  await notify({ type: 'status', phase: 'searching', search: makeResult([], null).search });
+  if (!options.visualPollPersonId) {
+    await recheckResults([]);
+    await notify({ type: 'status', phase: 'searching', search: makeResult([], null).search });
+  }
   // Rank the authorized page once so inserts, deletions or reanalysis cannot shift later frames.
   const rows = await readPageRows();
   const knownTotal = rows.length < pageSize && (offset === 0 || rows.length) ? offset + rows.length : undefined;
+  if (options.visualPollPersonId) {
+    // Polling publishes a complete page. Read and format it before the single live
+    // authorization check, then send all of its frames together.
+    const result = makeResult(await enrichRows(rows), await countTotal(knownTotal));
+    await recheckResults(result.list);
+    return result;
+  }
   const list = [];
   // Verification refreshes publish only a complete page on the client. Enrich once,
   // while keeping the same bounded frame size and disconnect handling.

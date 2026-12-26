@@ -316,6 +316,7 @@ function describePhotoSearchPlan(plan, matchedPeople = []) {
   if (plan.personCount === 1) chips.push('单人照');
   if (plan.mustTerms.length) chips.push(`内容：${plan.mustTerms.join('、')}`);
   if (plan.projects.length) chips.push(`相册：${plan.projects.join('、')}`);
+  if (plan.albumYear) chips.push(`相册年份：${plan.albumYear}年`);
   if (plan.timelineSections.length) chips.push(`环节：${plan.timelineSections.join('、')}`);
   if (plan.photographers.length) chips.push(`摄影师：${plan.photographers.join('、')}`);
   if (plan.mediaType === 'image') chips.push('只看照片');
