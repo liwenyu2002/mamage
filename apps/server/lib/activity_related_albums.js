@@ -3,7 +3,7 @@ const { withTransaction } = require('./db_transaction');
 const { buildMediaUrl } = require('./media_access');
 const { hash, parsed, invalid } = require('./wechat_monitor_content');
 const { id } = require('./activity_values');
-const { loadArchives, enrich } = require('./activity_article_archive');
+const { loadArchives } = require('./activity_article_archive');
 const { articleBody } = require('./activity_web_policy');
 const { BEFORE, AFTER, mentionsAlbum } = require('./activity_candidates');
 const { createRelatedMatcher } = require('./activity_related_photos');
@@ -17,9 +17,32 @@ const SCAN_TTL_MS = 12 * 3600_000;
 const stale = () => invalid('ACTIVITY_CHANGED', '相册或文章已变化，请刷新后再试', 409);
 // A first approval can create the target's event. Other stories keep their
 // evidence, but an open confirmation must still see the new destination.
-const targetKey = row => hash([row.projectId, row.title, row.day]);
+const targetKey = row => hash([row.projectId, row.title, row.day, row.eventName || row.title]);
 const photoKey = row => hash([row.projectId, row.id, row.thumbUrl, row.sectionId, row.day]);
 const days = (a, b) => (Date.parse(a) - Date.parse(b)) / 86400000;
+const nameKey = value => String(value || '').normalize('NFKC').toLowerCase().replace(/[^\p{L}\p{N}]/gu, '');
+
+function compatibleTarget(source, target) {
+  if (source.day && target.day && source.day.slice(0, 4) !== target.day.slice(0, 4)) return false;
+  if (target.eventDay && ((target.albumDay && target.albumDay !== target.eventDay) ||
+      (source.eventDay && source.eventDay !== target.eventDay))) return false;
+  return !target.eventName || nameKey(target.eventName) === nameKey(target.title) ||
+    Boolean(source.eventDay && source.eventDay === target.eventDay && nameKey(source.eventName) === nameKey(target.eventName));
+}
+
+function hasExplicitDay(sentence, day) {
+  const dates = sentence.normalize('NFKC').matchAll(/(?<!\d)(\d{4})(?:年(\d{1,2})月(\d{1,2})[日号]|[./-](\d{1,2})[./-](\d{1,2})(?!\d))/g);
+  return [...dates].some(([, year, month, date, isoMonth, isoDate]) =>
+    [year, (month || isoMonth).padStart(2, '0'), (date || isoDate).padStart(2, '0')].join('-') === day);
+}
+
+function matchesText(source, target, sentences) {
+  if (!target.day || (source.eventDay && source.eventDay !== target.day)) return false;
+  // A month and day can borrow a year only from the source occurrence or
+  // the existing publication window, never from an otherwise unrelated target.
+  const dated = source.day || source.publishedAt ? sentences : sentences.filter(s => hasExplicitDay(s, target.day));
+  return mentionsAlbum(target, source, dated);
+}
 
 async function authorize(db, ctx, projectId, write) {
   const project = await activities.album(db, ctx, projectId, write);
@@ -41,22 +64,23 @@ async function sources(db, ctx, project, assetId) {
     if (!article.archive && article.illustrationUrls?.length) {
       article.archive = { partial: true, blocks: article.illustrationUrls.map(url => ({ type: 'image', url })) };
     }
-    const fingerprint = hash([ctx.scope, projectId, event.id, day, event.albums, article.id, article.title,
-      article.publishedAt, article.url, article.archive?.blocks]);
-    return { ...article, projectId, day, fingerprint };
+    const fingerprint = hash([2, ctx.scope, projectId, event.id, event.name, event.date, day, event.albums, article.id, article.title,
+      article.publishedAt, article.url, article.revisionId, article.intelId, article.webId,
+      article.archive?.blocks, article.archive?.imageKeys]);
+    return { ...article, projectId, day, eventDay: event.date, eventName: event.name, fingerprint };
   });
 }
 
 // Date narrows the thumbnail search, but is never evidence by itself.
 async function discover(db, ctx, source, match, readImage, signal) {
-  const targets = await dao.targets(db, ctx, source);
+  const targets = (await dao.targets(db, ctx, source)).filter(target => compatibleTarget(source, target));
   const blocks = source.archive.blocks;
   const text = articleBody(blocks.map(b => b.text || '').join('\n'));
   const sentences = text.split(/[\n。！？；]+/).filter(Boolean);
   const results = new Map();
   let incomplete = false;
   for (const target of targets) {
-    if (mentionsAlbum(target, source, sentences)) {
+    if (matchesText(source, target, sentences)) {
       results.set(target.projectId, { projectId: target.projectId, key: targetKey(target), photos: [] });
     }
   }
@@ -76,7 +100,8 @@ async function discover(db, ctx, source, match, readImage, signal) {
       byId.set(photo.id, photo);
     }
     const matches = rows.length ? await match({
-      scope: ctx.scope, article: source, albums: [...albums.values()], readImage, signal,
+      scope: ctx.scope, article: source, albums: [...albums.values()],
+      readImage: (scope, url, imageSignal) => readImage(scope, url, imageSignal, source.id), signal,
       onIncomplete: () => { incomplete = true; },
     }) : [];
     for (const { projectId, photoIds } of matches) {
@@ -91,31 +116,41 @@ async function discover(db, ctx, source, match, readImage, signal) {
 
 // Treat the cache as hints only. Revalidate visibility, binding, dismissal,
 // edition and photo membership both for display and on final confirmation.
+function scanResult(scan) {
+  const result = parsed(scan.matches, []);
+  return Array.isArray(result?.items) ? result : { items: Array.isArray(result) ? result : [] };
+}
+
 async function visible(db, ctx, source, scan, targetId) {
-  if (!scan || scan.fingerprint !== source.fingerprint || scan.next_run <= Date.now()) return [];
-  const matches = parsed(scan.matches, []).filter(m => !targetId || m.projectId === targetId);
-  if (!matches.length) return [];
+  const suggestions = [];
+  let invalidated = false;
+  if (!scan || scan.fingerprint !== source.fingerprint || scan.next_run <= Date.now()) return { suggestions, invalidated };
+  const matches = scanResult(scan).items.filter(m => !targetId || m.projectId === targetId);
+  if (!matches.length) return { suggestions, invalidated };
   const targets = await dao.targets(db, ctx, source, matches.map(m => m.projectId));
   const live = new Map(targets.map(t => [t.projectId, t]));
   const ids = matches.flatMap(m => m.photos.map(p => p.id));
   const rows = await dao.photos(db, ctx, [...live.keys()], { ids, lock: !!targetId });
   const evidence = new Map(rows.map(p => [p.id, p]));
-  const suggestions = [];
   for (const item of matches) {
     const target = live.get(item.projectId);
-    if (!target || targetKey(target) !== item.key ||
-      item.photos.some(p => !evidence.has(p.id) || photoKey(evidence.get(p.id)) !== p.key)) continue;
-    const version = hash([source.fingerprint, item, target.eventId]);
+    if (!target) continue; // A dismissal or access change does not warrant another scan.
+    if (!compatibleTarget(source, target) || targetKey(target) !== item.key ||
+        item.photos.some(p => !evidence.has(p.id) || photoKey(evidence.get(p.id)) !== p.key)) {
+      invalidated = true;
+      continue;
+    }
+    const version = hash([source.fingerprint, item, target.eventId, target.eventDay, target.albumDay]);
     if (targetId) suggestions.push({ ...target, version });
     else {
       const previews = item.photos.slice(0, 3).map(({ id }) => ({
         id, thumbUrl: buildMediaUrl(evidence.get(id).thumbUrl, { userId: ctx.workspace.userId, photoId: id }),
       }));
       suggestions.push({ assetId: source.id, projectId: target.projectId, title: target.title,
-        count: item.photos.length, version, previews });
+        day: target.day, count: item.photos.length, version, previews });
     }
   }
-  return suggestions;
+  return { suggestions, invalidated };
 }
 
 async function review(db, ctx, projectId, assetId, body) {
@@ -131,13 +166,14 @@ async function review(db, ctx, projectId, assetId, body) {
   const [source] = await sources(db, ctx, projects.get(projectId), assetId);
   if (!source) throw stale();
   const scan = (await dao.scans(db, projectId, [assetId], true)).get(assetId);
-  const [target] = await visible(db, ctx, source, scan, targetId);
+  const { suggestions: [target] } = await visible(db, ctx, source, scan, targetId);
   if (!target || target.version !== body.version) throw stale();
   if (body.action === 'link') {
     let { eventId } = target;
     if (eventId) {
       const event = await activities.getEvent(db, ctx, eventId, true);
-      if (event.albums.length !== 1 || event.albums[0].projectId !== targetId || event.albums[0].sectionId != null) throw stale();
+      if (event.albums.length !== 1 || event.albums[0].projectId !== targetId || event.albums[0].sectionId != null ||
+          event.name !== target.eventName || event.date !== target.eventDay) throw stale();
     } else {
       if (await assets.hasBinding(db, targetId)) throw stale();
       ({ id: eventId } = await activities.attach(db, ctx, targetId, { name: target.title, date: target.day }));
@@ -153,19 +189,20 @@ function createRelatedAlbums({ pool, readImage, match = createRelatedMatcher() }
   // results immediately and poll for the remaining work while the page is open.
   let busy = false;
 
+  function store(source, key, items, incomplete) {
+    const checkedAt = Date.now();
+    return dao.finish(pool, source, key, { items, checkedAt, incomplete },
+      checkedAt + (incomplete ? RETRY_MS : SCAN_TTL_MS));
+  }
+
   async function run(ctx, { source, key }) {
     try {
-      // Share the reader's in-flight fetch for a confirmed feed excerpt. When
-      // it becomes a full archive, the next poll reads its new fingerprint.
-      const previous = source.archive;
-      if (source.intelId) await enrich(pool, source);
-      if (source.archive !== previous) return await dao.finish(pool, source, key, [], 0);
       const { matches, incomplete } = source.archive
         ? await discover(pool, ctx, source, match, readImage, AbortSignal.timeout(90000)) : { matches: [] };
-      await dao.finish(pool, source, key, matches, Date.now() + (incomplete ? RETRY_MS : SCAN_TTL_MS));
+      await store(source, key, matches, incomplete);
     } catch (error) {
       console.warn('[activity-album-scan]', error.code || error.name);
-      await dao.finish(pool, source, key, [], Date.now() + RETRY_MS).catch(() => {});
+      await store(source, key, [], true).catch(() => {});
     } finally { busy = false; }
   }
 
@@ -178,24 +215,38 @@ function createRelatedAlbums({ pool, readImage, match = createRelatedMatcher() }
         const scans = await dao.scans(db, projectId, articles.map(a => a.id));
         const suggestions = [];
         let pending = false;
+        let retryAt = Infinity;
         for (const source of articles) {
           const scan = scans.get(source.id);
-          if (scan?.fingerprint === source.fingerprint && scan.next_run > Date.now()) {
-            if (scan.matches == null) pending = true;
-            else suggestions.push(...await visible(db, ctx, source, scan));
-          } else {
-            pending = true;
-            if (!busy) {
-              busy = true;
-              job = { source, key: randomUUID() };
-              if (!await dao.claim(db, source, job.key, Date.now())) {
-                job = null;
-                busy = false;
-              }
+          const now = Date.now();
+          let invalidatedScanKey;
+          if (scan?.fingerprint === source.fingerprint && scan.next_run > now) {
+            if (scan.matches == null) {
+              pending = true;
+              continue;
+            }
+            const cached = scanResult(scan);
+            const live = await visible(db, ctx, source, scan);
+            suggestions.push(...live.suggestions);
+            if (cached.incomplete) retryAt = Math.min(retryAt, scan.next_run);
+            if (live.invalidated) {
+              const due = Math.min(scan.next_run, cached.checkedAt + RETRY_MS);
+              if (due <= now) invalidatedScanKey = scan.scan_key;
+              else if (due > now) retryAt = Math.min(retryAt, due);
+            }
+            if (!invalidatedScanKey) continue;
+          }
+          pending = true;
+          if (!busy) {
+            busy = true;
+            job = { source, key: randomUUID() };
+            if (!await dao.claim(db, source, job.key, now, invalidatedScanKey)) {
+              job = null;
+              busy = false;
             }
           }
         }
-        return { pending, suggestions };
+        return { pending, suggestions, ...(Number.isFinite(retryAt) && { retryAfterMs: Math.max(1, retryAt - Date.now()) }) };
       });
       if (job) setImmediate(() => run(ctx, job));
       return response;

@@ -1,8 +1,14 @@
 const sharp = require('sharp');
+const { createHash } = require('node:crypto');
+const { withTransaction } = require('./db_transaction');
+const { openPublicHttps } = require('./public_remote_fetch');
+const { fetchWebContent } = require('./activity_article_content');
+const { signature } = require('./activity_article_archive');
 const { hash } = require('./wechat_monitor_content');
-const { readThumbnail } = require('./read_thumbnail');
 const { downloadIllustration } = require('./activity_article_photos');
 const { downloadWebImage } = require('./activity_web_source');
+const { mapConcurrent } = require('./editor_shared/mapConcurrent.mjs');
+const { lockArchiveCapture, insertArchivedImages } = require('./queries/activity_assets');
 
 function downloadSource(url, signal) {
   const host = new URL(url).hostname;
@@ -10,98 +16,91 @@ function downloadSource(url, signal) {
     ? downloadIllustration(url, signal) : downloadWebImage(url, signal);
 }
 
-const maxBytes = 8 * 1024 * 1024;
-async function encode(source) {
+const maxImageBytes = 8 * 1024 * 1024;
+const archiveBytes = 4 * 1024 * 1024;
+const maxArchiveImages = 32;
+const maxArchivedImageBytes = 768 * 1024;
+
+async function encode(source, limit = maxImageBytes, signal) {
   const still = sharp(source, { limitInputPixels: 24000000 });
-  // WeChat banners often open on a white frame. Bound the total decoded
-  // animation as well as the size of the stored WebP.
-  if (source.subarray(0, 3).toString() === 'GIF') {
-    const { width, height, pages } = await still.metadata();
+  const metadata = await still.metadata();
+  if (!['jpeg', 'png', 'webp', 'gif', 'heif'].includes(metadata.format)) throw Error('INVALID_IMAGE');
+  signal?.throwIfAborted();
+  // WeChat banners often open on a white frame. Bound decoded animation as well as output bytes.
+  if (metadata.format === 'gif') {
+    const { width, height, pages } = metadata;
     if (pages > 1 && pages <= 240 && width * height * pages <= 48000000) {
       const animated = await sharp(source, { animated: true, limitInputPixels: 48000000 })
         .resize({ width: 1080, height: 1080, fit: 'inside', withoutEnlargement: true })
         .webp({ quality: 84, effort: 1 }).toBuffer();
-      if (animated.length <= maxBytes) return animated;
+      if (animated.length <= limit) return animated;
     }
   }
-  const bytes = await still.rotate()
-    .resize({ width: 2048, height: 8192, fit: 'inside', withoutEnlargement: true })
-    .webp({ quality: 90 }).toBuffer();
-  if (bytes.length > maxBytes) throw Error('IMAGE_TOO_LARGE');
-  return bytes;
+
+  const sizes = limit === maxImageBytes
+    ? [[2048, 8192, 90]]
+    : [[1600, 8192, 82], [1120, 6144, 70], [800, 4096, 58], [600, 3072, 46]];
+  for (const [width, height, quality] of sizes) {
+    signal?.throwIfAborted();
+    const bytes = await still.clone().rotate().resize({ width, height, fit: 'inside', withoutEnlargement: true })
+      .webp({ quality, effort: 2 }).toBuffer();
+    if (bytes.length <= limit) return bytes;
+  }
+  throw Error('IMAGE_TOO_LARGE');
 }
 
-// Both the matcher and reader request exactly the same private copy. Its key
-// cannot be served through the public uploads URL, or reused across workspaces.
-function createArticleImages({ storage = require('./cos_storage'), download = downloadSource } = {}) {
-  const active = new Map();
-  async function load(key, url, signal) {
-    if (storage.isConfigured()) {
-      try { return await readThumbnail({ thumbUrl: key }, signal, storage); }
-      catch (error) {
-        if (error.code !== 'ENOENT' && error.name !== 'NoSuchKey' && error.$metadata?.httpStatusCode !== 404) throw error;
-      }
-    }
-    signal.throwIfAborted();
-    const source = await download(url, signal);
-    signal.throwIfAborted();
-    const bytes = await encode(source);
-    signal.throwIfAborted();
-    if (storage.isConfigured()) {
-      await storage.uploadBuffer(key, bytes, { contentType: 'image/webp', cacheControl: 'private, no-store', signal });
-    }
-    signal.throwIfAborted();
-    return bytes;
-  }
-  return async (scope, url, signal) => {
-    signal?.throwIfAborted();
-    const oldKey = 'private/activity-articles/' + hash([scope, url]) + '.webp';
-    const gif = /(?:\.gif|[?&]wx_fmt=gif)(?:[?&#]|$)/i.test(url);
-    const key = gif ? 'private/activity-articles/' + hash([scope, url, 'animated']) + '.webp' : oldKey;
-    let entry = active.get(key);
-    if (!entry) {
-      const controller = new AbortController();
-      const deadline = AbortSignal.any([controller.signal, AbortSignal.timeout(15000)]);
-      const result = load(key, url, deadline).catch(error => {
-        deadline.throwIfAborted();
-        if (!gif || !storage.isConfigured()) throw error;
-        // A publisher may have removed the source since the original import.
-        return readThumbnail({ thumbUrl: oldKey }, deadline, storage);
-      }).finally(() => active.delete(key));
-      entry = { controller, deadline, result, readers: 0 };
-      active.set(key, entry);
-    }
-    entry.deadline.throwIfAborted();
-    entry.readers++;
-    let released = false, abort;
-    function release() {
-      if (released) return;
-      released = true;
-      entry.readers--;
-    }
+function archiveImageUrls(blocks) {
+  return [...new Set(blocks.filter(block => block.type === 'image').map(block => block.url))];
+}
+
+function sampleUrls(urls) {
+  if (urls.length <= maxArchiveImages) return urls;
+  return Array.from({ length: maxArchiveImages }, (_, i) =>
+    urls[Math.round(i * (urls.length - 1) / (maxArchiveImages - 1))]);
+}
+
+// Confirmation is the only time a version may capture bytes. A legacy URL cache
+// is unsuitable as evidence even when the publisher still uses the same URL.
+function createArchiveCapture({
+  verify = (article, signal) => fetchWebContent(article, (url, options) => openPublicHttps(url, { ...options, signal })),
+  download = downloadSource,
+} = {}) {
+  let activeCaptures = 0;
+  return async (pool, scope, article, authorize) => {
+    const urls = archiveImageUrls(article.blocks);
+    const missing = () => ({ saved: 0, missing: urls.length });
+    if (!urls.length || activeCaptures >= 2) return missing();
+    activeCaptures++;
     try {
-      if (!signal) return await entry.result;
-      const cancelled = new Promise((_, reject) => {
-        abort = () => {
-          release();
-          // Keep the last caller's read slot until the underlying load exits.
-          if (entry.readers === 0) entry.controller.abort(signal.reason);
-          else reject(signal.reason);
-        };
-        signal.addEventListener('abort', abort, { once: true });
-        if (signal.aborted) abort();
+      const signal = AbortSignal.timeout(12000);
+      const current = await verify(article, signal).catch(() => null);
+      if (signal.aborted || !current || current.partial || signature(current.blocks) !== signature(article.blocks)) return missing();
+
+      const selected = sampleUrls(urls);
+      // Share the storage budget across the edition so early images cannot crowd out later ones.
+      const bytesPerImage = Math.min(maxArchivedImageBytes, Math.floor(archiveBytes / selected.length));
+      const captured = await mapConcurrent(selected, 3, async url => {
+        try {
+          signal.throwIfAborted();
+          const source = await download(url, signal);
+          signal.throwIfAborted();
+          const bytes = await encode(source, bytesPerImage, signal);
+          signal.throwIfAborted();
+          return [article.id, hash(url), createHash('sha256').update(bytes).digest('hex'), bytes];
+        } catch { return null; }
       });
-      const bytes = await Promise.race([entry.result, cancelled]);
-      signal.throwIfAborted();
-      return bytes;
-    } catch (error) {
-      signal?.throwIfAborted();
-      throw error;
-    } finally {
-      if (abort) signal.removeEventListener('abort', abort);
-      release();
-    }
+      const images = captured.filter(Boolean);
+      if (!images.length) return missing();
+
+      // Fetch and encode outside the transaction. Lock only to recheck the approval and insert the bytes.
+      const saved = await withTransaction(pool, async db => {
+        if (authorize && !(await authorize(db))) return 0;
+        if (!await lockArchiveCapture(db, scope, article)) return 0;
+        return insertArchivedImages(db, article.id, images);
+      });
+      return { saved, missing: urls.length - saved };
+    } finally { activeCaptures--; }
   };
 }
 
-module.exports = { createArticleImages, readImage: createArticleImages() };
+module.exports = { archiveImageUrls, encodeArchiveImage: encode, createArchiveCapture, captureArchiveImages: createArchiveCapture() };

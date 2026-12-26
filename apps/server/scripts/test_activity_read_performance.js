@@ -13,8 +13,7 @@ function measure(db) {
   const reads = [];
   return { reads, conn: { async query(sql, params) {
     const result = await db.query(sql, params);
-    reads.push({ sql, rows: result[0].length, bytes: Buffer.byteLength(JSON.stringify(result[0])),
-      paramBytes: Buffer.byteLength(JSON.stringify(params ?? [])) });
+    reads.push({ sql, rows: result[0].length, bytes: Buffer.byteLength(JSON.stringify(result[0])) });
     return result;
   } } };
 }
@@ -86,54 +85,50 @@ test('legacy preview hydrates only possible body hits and retains scope, edition
     await db.query('INSERT INTO activity_article_archives(asset_id,blocks,plain_text) VALUES ?',
       [entries.map(({ id, report }) => [id, JSON.stringify([report.blocks[1]]), ''])]);
 
-    const query = '旧闻补救线索';
-    const old = measure(db), current = measure(db);
-    const previous = await dao.legacyReportCandidates(old.conn, fixture, query, [...reports.keys()]);
-    const { events } = await activities.search(current.conn, fixture, query, { reports: true, preview: true });
-    assert.equal(previous.length, 295, 'old catalog membership loaded every visible legacy archive');
-    assert.deepEqual(events.map(event => event.id), [250, 190, 130, 70]);
-    assert.ok(events.every(event => event.reports[0].excerpt.includes(query)));
-    assert.deepEqual(current.reads.map(read => read.rows), [4, 4]);
-    assert.ok(current.reads[0].bytes * 50 < old.reads[0].bytes);
-    const queryBytes = ({ bytes, paramBytes }) => bytes + paramBytes;
-    assert.ok(queryBytes(current.reads[0]) * 10 < queryBytes(old.reads[0]));
-    console.log('300 legacy copies: hydrated rows %d → %d, legacy SQL params and results bytes %d → %d',
-      old.reads[0].rows, current.reads[0].rows, queryBytes(old.reads[0]), queryBytes(current.reads[0]));
-
     const root = base + '/api/activity-assets';
-    const params = new URLSearchParams({ q: query });
-    const explicit = await (await fetch(root + '/search?' + params)).json();
-    assert.deepEqual(explicit.events.map(event => event.id), events.map(event => event.id));
-    assert.ok(explicit.events.every(event => event.linkedCount === 1));
-    const miss = measure(db);
-    assert.deepEqual(await activities.search(miss.conn, fixture, '并不存在的检索词', { reports: true, preview: true }), { events: [] });
-    assert.deepEqual(miss.reads.map(read => read.rows), [0, 0]);
-    const preview = await (await fetch(root + '/search?preview=1&' + params)).json();
-    assert.deepEqual(preview.events, events);
-    const mixed = await (await fetch(root + '/search?preview=1&q=' + encodeURIComponent('归档活动 70 ' + query))).json();
-    assert.deepEqual(mixed.events.map(event => event.id), [70]);
-    const foreign = await (await fetch(root + '/search?preview=1&' + params, { headers: { 'x-test-unit': '30' } })).json();
-    assert.deepEqual(foreign.events, []);
-    const [[unrepaired]] = await db.query('SELECT plain_text FROM activity_article_archives WHERE asset_id=70');
-    assert.equal(unrepaired.plain_text, '');
-    const detail = await (await fetch(root + '/albums/1/articles/70')).json();
-    assert.match(detail.blocks[0].text, /旧闻补救线索/);
+    const request = async (q, preview = true, headers) => {
+      const res = await fetch(root + '/search?' + new URLSearchParams({ q, ...(preview && { preview: '1' }) }), { headers });
+      assert.equal(res.status, 200);
+      return (await res.json()).events;
+    };
+    // A catalog entry alone cannot identify the edition of an image-only archive.
+    const unpinned = measure(db);
+    const { events } = await activities.search(unpinned.conn, fixture, '旧闻补救线索', { reports: true, preview: true });
+    assert.deepEqual(events, []);
+    assert.deepEqual(unpinned.reads.map(read => read.rows), [0, 0]);
 
-    // A pinned legacy revision can supply text even when the catalog contains
-    // no hit and the raw HTML contains an encoded form of the search term.
+    // The pinned edition has verified text even though JSON contains an HTML
+    // entity and neither the searchable column nor the catalog contains it.
     const pinned = catalog[1];
-    await db.query('UPDATE activity_assets SET article_id=1,revision_id=1 WHERE id=11');
+    await db.query('UPDATE activity_assets SET article_id=1,revision_id=1,source_url=? WHERE id IN (11,69)', [pinned.url]);
+    await db.query('UPDATE activity_article_archives SET blocks=? WHERE asset_id=69', [JSON.stringify([pinned.blocks[1]])]);
     await db.query('UPDATE wechat_monitor_articles SET source_url=? WHERE id=1', [pinned.url]);
     await db.query("UPDATE wechat_monitor_revisions SET blocks=?,plain_text='' WHERE id=1",
       [JSON.stringify(['<p>编码&#25214;旧文</p>', '<img src="' + pinned.blocks[1].url + '">'])]);
-    const encoded = encodeURIComponent('编码找旧文');
-    const pinnedPreview = await (await fetch(root + '/search?preview=1&q=' + encoded)).json();
-    assert.deepEqual(pinnedPreview.events.map(event => event.id), [11]);
-    assert.match(pinnedPreview.events[0].reports[0].excerpt, /编码找旧文/);
+    const current = measure(db);
+    const query = '编码找旧文';
+    const { events: hits } = await activities.search(current.conn, fixture, query, { reports: true, preview: true });
+    assert.deepEqual(hits.map(event => event.id), [11]);
+    assert.match(hits[0].reports[0].excerpt, /编码找旧文/);
+    assert.deepEqual(current.reads.map(read => read.rows), [1, 1]);
+    console.log('300 legacy copies: one authorized pinned manifest returned in two SQL statements');
+    assert.deepEqual(await request(query), hits);
+    const titled = await request('零一大讲堂 ' + query);
+    assert.deepEqual(titled.map(event => event.id), [11]);
+    assert.deepEqual(await request(query, true, { 'x-test-unit': '30' }), []);
+    const [[unrepaired]] = await db.query('SELECT plain_text FROM activity_article_archives WHERE asset_id=11');
+    assert.equal(unrepaired.plain_text, '');
+    const detail = await (await fetch(root + '/albums/1/articles/11')).json();
+    assert.match(detail.blocks[0].text, /编码找旧文/);
+    // With the same pinned body searchable directly, explicit search still
+    // returns the legacy shape and counts.
+    const explicit = await request(query, false);
+    assert.deepEqual(explicit.map(event => event.id), [11]);
+    assert.equal(explicit[0].linkedCount, 1);
   }, new Map(), undefined, new Map([[ctx.scope, reports]]));
 });
 
-test('article images recheck whole-event access and return just the selected URL from the archive', activityDbTest, () => sandbox(async (db, base) => {
+test('article images recheck whole-event access and return just the selected saved bytes from the archive', activityDbTest, () => sandbox(async (db, base) => {
   await db.query(`INSERT INTO activity_events(id,scope_key,name,created_by) VALUES (10,'10:20','活动',7);
     INSERT INTO activity_albums(event_id,project_id) VALUES (10,1);
     INSERT INTO activity_assets(id,event_id,state,channel,title,source_url,url_hash)
@@ -141,11 +136,14 @@ test('article images recheck whole-event access and return just the selected URL
   const images = Array.from({ length: 30 }, (_, index) => ({ type: 'image', url: 'https://fixture.invalid/图' + index }));
   const blocks = JSON.stringify([{ type: 'paragraph', text: '示'.repeat(160000) }, ...images]);
   await db.query('INSERT INTO activity_article_archives(asset_id,blocks,plain_text) VALUES (8,?,?)', [blocks, '原文']);
+  const digest = bytes => require('node:crypto').createHash('sha256').update(bytes).digest('hex');
+  await db.query('INSERT INTO activity_article_archive_images VALUES ?',
+    [images.map(({ url }) => [8, hash(url), digest(Buffer.from(url)), Buffer.from(url)])]);
   const before = measure(db), after = measure(db);
   for (const { url } of images) {
     const legacy = await activities.articles(before.conn, ctx, 1, false, 8);
     assert.ok(legacy.archive.blocks.some(block => block.url === url));
-    assert.equal(await activities.articleImage(after.conn, ctx, 1, 8, hash(url)), url);
+    assert.deepEqual(await activities.articleImage(after.conn, ctx, 1, 8, hash(url)), Buffer.from(url));
   }
   assert.equal(before.reads.length, 150);
   assert.equal(after.reads.length, 120);
@@ -159,9 +157,21 @@ test('article images recheck whole-event access and return just the selected URL
   await db.query('INSERT INTO activity_albums(event_id,project_id) VALUES (10,4)');
   assert.equal((await fetch(path)).status, 404);
   assert.equal((await fetch(path, { headers: { 'x-test-user': '8' } })).status, 200);
+  await db.query("INSERT INTO activity_events(id,scope_key,name,created_by) VALUES (11,'10:20','另一本相册',8)");
+  await require('../lib/queries/activity_related_albums').copyArticle(db, ctx, { id: 8, eventId: 10 }, 11);
+  const [[copy]] = await db.query('SELECT id FROM activity_assets WHERE event_id=11');
+  await db.query("UPDATE activity_assets SET state='excluded' WHERE id=8");
+  assert.equal((await fetch(path, { headers: { 'x-test-user': '8' } })).status, 404);
+  assert.deepEqual(await dao.archivedImage(db, ctx.scope, copy.id, hash(images[0].url)), Buffer.from(images[0].url));
+  const [[retained]] = await db.query('SELECT COUNT(*) AS count FROM activity_article_archive_images WHERE asset_id=8');
+  assert.equal(retained.count, images.length, 'excluded sources retain their recoverable reading copy');
+  await db.query('DELETE FROM activity_events WHERE id=10');
+  const [[purged]] = await db.query('SELECT COUNT(*) AS count FROM activity_article_archive_images WHERE asset_id=8');
+  assert.equal(purged.count, 0, 'permanent deletion cascades to the original image bytes');
+  assert.deepEqual(await dao.archivedImage(db, ctx.scope, copy.id, hash(images[0].url)), Buffer.from(images[0].url));
   console.log('30 image lookups: queries %d → %d, DAO row bytes %d → %d',
     before.reads.length, after.reads.length, transferred(before.reads), transferred(after.reads));
-}, new Map(), undefined, new Map(), async (_scope, url) => Buffer.from(url)));
+}));
 
 test('material version confirmation keeps permissions and skips the full selected archive on a hit', activityDbTest, () => sandbox(async (db, base) => {
   await db.query(`INSERT INTO activity_events(id,scope_key,name,created_by) VALUES (10,'10:20','活动',7);

@@ -1,5 +1,5 @@
-const { parsed, hash, invalid } = require('./wechat_monitor_content');
-const { assertAllowedWechatUrl, fetchWechatArticleHtml } = require('./wechat_article_source');
+const { parsed, hash } = require('./wechat_monitor_content');
+const { assertAllowedWechatUrl } = require('./wechat_article_source');
 const { wechatContent } = require('./activity_article_content');
 const dao = require('./queries/activity_assets');
 
@@ -34,36 +34,34 @@ function fromRevision(article, snapshot) {
   return { blocks: paragraphs(snapshot.plainText), partial: true };
 }
 
-const imageList = blocks => [...new Set(blocks.filter(b => b.type === 'image').map(b => b.url))];
+const imageOrder = blocks => blocks.filter(b => b.type === 'image').map(b => b.url);
 const signature = blocks => hash(blocks.map(b => [b.type, b.url, b.text, b.alt]));
+const imageOnly = blocks => blocks.length > 0 && blocks.every(b => b.type === 'image' && !b.alt);
 
-// Old development snapshots sometimes contain only the distinct image URLs,
-// including no text at all. Never replace different text or a different gallery.
-function compatible(current, source) {
-  if (current.blocks.every(b => b.type === 'image' && !b.alt)) {
-    return current.blocks.length > 0 && source.blocks.some(b => b.text) &&
-      hash(imageList(current.blocks)) === hash(imageList(source.blocks));
+function verifiedRecovery(current, pinned) {
+  if (imageOnly(current.blocks) && pinned?.blocks.some(b => b.text) &&
+      hash(imageOrder(current.blocks)) === hash(imageOrder(pinned.blocks))) return pinned;
+  if (pinned?.layout && !pinned.partial && signature(current.blocks) === signature(pinned.blocks)) {
+    return { ...pinned, blocks: current.blocks, partial: current.partial };
   }
-  return source.layout && !source.partial && signature(current.blocks) === signature(source.blocks);
 }
 
-function verifiedRecovery(article, current, snapshot, report) {
-  const sources = [];
-  if (snapshot?.url === article.url) sources.push(fromRevision(article, snapshot));
-  if (report?.publisher && report.title === article.title && report.publishedAt === article.publishedAt) sources.push(report);
-  const matches = sources.filter(item => compatible(current, item));
-  return matches.find(item => item.layout) || matches[0];
-}
-
-function legacySearchText(article, report) {
+function recoverPinnedArchiveText(article) {
   const current = { blocks: parsed(article.savedBlocks, []) };
-  const snapshot = article.revisionBlocks && { url: article.url, blocks: article.revisionBlocks };
-  const source = verifiedRecovery(article, current, snapshot, report);
-  return source ? plainText(source.blocks) : '';
+  // revisionBlocks is joined by the pinned revision ID in the search DAO.
+  const pinned = article.revisionBlocks && fromRevision(article, { blocks: article.revisionBlocks });
+  const source = verifiedRecovery(current, pinned);
+  return source ? { original: plainText(source.blocks), partial: Boolean(source.partial) } : null;
 }
 
-async function restoreLayout(db, article, current, snapshot, report) {
-  const source = verifiedRecovery(article, current, snapshot, report);
+function legacySearchText(article) {
+  return recoverPinnedArchiveText(article)?.original || '';
+}
+
+async function restoreLayout(db, article, current, snapshot) {
+  const pinned = article.revisionId != null && String(snapshot?.id) === String(article.revisionId) &&
+    snapshot.url === article.url ? fromRevision(article, snapshot) : null;
+  const source = verifiedRecovery(current, pinned);
   if (!source) return current;
   const { blocks, layout, partial = false } = source;
   const [result] = await db.query(`UPDATE activity_article_archives c JOIN activity_assets a ON a.id=c.asset_id
@@ -75,10 +73,11 @@ async function restoreLayout(db, article, current, snapshot, report) {
 
 // The caller has already checked every album binding and the linked state.
 // No external reads inside this transaction, including during confirmation.
-async function loadArchives(db, ctx, articles, { includeLayout = false, persist = true } = {}) {
+async function loadArchives(db, ctx, articles, { includeLayout = false, persist = true, capture = false, approvedReport } = {}) {
   if (!articles.length) return;
   const [rows] = await db.query(`SELECT a.id,c.blocks,c.partial,${includeLayout ? 'c.wechat_layout AS layout,' : ''}
       w.blocks AS webBlocks,w.partial AS webPartial,w.wechat_layout AS webLayout,i.id AS currentFeed,
+      (SELECT JSON_ARRAYAGG(p.image_key) FROM activity_article_archive_images p WHERE p.asset_id=a.id) AS imageKeys,
       IF(c.asset_id IS NULL,COALESCE(i.original_text,i.plain_text),NULL) AS feedText
     FROM activity_assets a
     LEFT JOIN activity_article_archives c ON c.asset_id=a.id
@@ -91,19 +90,22 @@ async function loadArchives(db, ctx, articles, { includeLayout = false, persist 
     WHERE a.id IN (?) AND a.state='linked'`, [ctx.scope, ctx.scope, articles.map(a => a.id)]);
   const stored = new Map(rows.map(row => [row.id, row]));
   const needsLayout = a => includeLayout && !stored.get(a.id)?.layout && a.url.startsWith('https://mp.weixin.qq.com/s');
-  const snapshots = await dao.articleSnapshots(db, ctx.scope, articles.filter(a => !stored.get(a.id)?.blocks || needsLayout(a)));
+  const snapshots = await dao.articleSnapshots(db, ctx.scope, articles.filter(a => a.revisionId && (!stored.get(a.id)?.blocks || needsLayout(a))));
   for (const article of articles) {
     const row = stored.get(article.id);
     if (!row) continue;
     if (article.intelId && !row.currentFeed) article.stale = true;
-    const snapshot = snapshots.get(article.revisionId || article.url);
-    const report = ctx.reports?.get(article.url);
+    const snapshot = snapshots.get(article.revisionId);
+    const report = approvedReport?.url === article.url ? approvedReport : null;
     if (snapshot && !row.blocks) {
       article.revisionId = snapshot.id;
       article.blocks = snapshot.blocks;
-    } else if (report && !report.publisher) {
-      article.illustrationUrls = report.illustrationUrls;
-      article.reportKey = report.reportKey;
+    } else {
+      const configured = ctx.reports?.get(article.url);
+      if (configured && !configured.publisher) {
+        article.illustrationUrls = configured.illustrationUrls;
+        article.reportKey = configured.reportKey;
+      }
     }
     let content;
     if (row.blocks) content = { blocks: parsed(row.blocks, []), partial: !!row.partial, ...(row.layout && { layout: row.layout }) };
@@ -115,41 +117,20 @@ async function loadArchives(db, ctx, articles, { includeLayout = false, persist 
     if (!content?.blocks.length) continue;
     if (!row.blocks && persist) await save(db, article.id, content);
     if (persist && !content.layout && needsLayout(article)) {
-      content = await restoreLayout(db, article, content, row.blocks ? snapshot : null, report);
+      content = await restoreLayout(db, article, content, row.blocks ? snapshot : null);
     }
-    article.archive = content;
+    if (imageOnly(content.blocks)) content.partial = true;
+    article.archive = { ...content, imageKeys: parsed(row.imageKeys, []).sort() };
+    if (capture && !row.blocks && !content.partial && content.blocks.some(b => b.text) && imageOrder(content.blocks).length) {
+      article.capture = { id: article.id, url: article.url, title: article.title, blocks: content.blocks };
+    }
   }
 }
 
-async function archiveLinked(db, ctx, eventId, assetId) {
-  await loadArchives(db, ctx, await dao.linkedArticles(db, ctx.scope, [eventId], assetId));
+async function archiveLinked(db, ctx, eventId, assetId, options) {
+  const rows = await dao.linkedArticles(db, ctx.scope, [eventId], assetId);
+  await loadArchives(db, ctx, rows, options);
+  return rows[0]?.capture;
 }
 
-const active = new Map();
-// Only a reviewed WeChat feed entry can be enriched live. No user-provided
-// URL or query parameter can initiate a request to an arbitrary host.
-async function enrich(db, article) {
-  if (!article.intelId || article.stale || article.revisionId || article.unavailable ||
-      (article.archive && !article.archive.partial)) return;
-  let url;
-  try { url = assertAllowedWechatUrl(article.url).href; } catch { return; }
-  const key = hash([article.id, url, article.title]);
-  if (!active.has(key)) {
-    const pending = fetchWechatArticleHtml(url).then(({ html }) => wechatContent(article, html))
-      .catch(() => null).finally(() => active.delete(key));
-    active.set(key, pending);
-  }
-  const content = await active.get(key);
-  if (!content?.blocks.length || content.partial) return;
-  await save(db, article.id, content);
-  article.archive = content;
-}
-
-function imageSource(article, key) {
-  const block = /^[0-9a-f]{64}$/.test(key) && article.archive?.blocks.find(b =>
-    b.type === 'image' && hash(b.url) === key);
-  if (!block) throw invalid('IMAGE_NOT_FOUND', '找不到对应配图', 404);
-  return block.url;
-}
-
-module.exports = { loadArchives, archiveLinked, enrich, imageSource, legacySearchText };
+module.exports = { loadArchives, archiveLinked, legacySearchText, recoverPinnedArchiveText, signature };

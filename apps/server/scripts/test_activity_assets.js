@@ -59,7 +59,6 @@ test('按链接关联全网报道只检索一次，并保存候选来源和正�
     [/^INSERT INTO activity_web_reviews/, {}, [13, reportKey]],
     [/SELECT a.id, a.event_id AS eventId/, [{ id: 13, url }], ['10:20', [2], 13]],
     [/w.blocks AS webBlocks/, [{ id: 13, webBlocks: JSON.stringify(blocks) }], ['10:20', '10:20', [13]]],
-    [/^SELECT r.id, r.blocks/, [], ['10:20', [null], [url]]],
     [/^INSERT INTO activity_article_archives/, {}, [JSON.stringify(blocks), plainText, null, 0, 13]],
     [/^INSERT INTO activity_history/, {}, [2, 7, 'linked', null, null, 13]],
   ]);

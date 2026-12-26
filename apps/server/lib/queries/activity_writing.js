@@ -20,7 +20,14 @@ const confirmed = `FROM activity_assets a JOIN activity_events e ON e.id=a.event
 const usableLink = "a.state='linked' AND (a.article_id IS NULL OR r.id IS NOT NULL)";
 const linked = `e.scope_key=? AND e.id=? AND ${usableLink}`;
 const archiveJoin = 'LEFT JOIN activity_article_archives c ON c.asset_id=a.id';
-const texts = 'c.plain_text AS archiveText, r.plain_text AS revisionText';
+const recoverable = `r.id IS NOT NULL AND BINARY m.source_url=BINARY a.source_url
+  AND JSON_LENGTH(c.blocks)>0 AND r.blocks IS NOT NULL
+  AND COALESCE(NULLIF(TRIM(c.plain_text),''),NULLIF(TRIM(r.plain_text),'')) IS NULL`;
+const texts = `c.plain_text AS archiveText, r.plain_text AS revisionText,
+  IF(${recoverable},c.blocks,NULL) AS savedBlocks, IF(${recoverable},r.blocks,NULL) AS revisionBlocks`;
+// Select JSON only for the legacy fallback. Conditional requests compare its
+// digest alongside the ordinary text hashes without transferring the blocks.
+const legacyDigest = `IF(${recoverable},SHA2(CONCAT(SHA2(c.blocks,256),SHA2(r.blocks,256)),256),NULL) AS legacyDigest`;
 const materialFields = `a.id, a.title, a.source_url AS url, a.channel, a.summary,
     DATE_FORMAT(a.published_at,'%Y-%m-%d') AS publishedAt, a.state,
     ((a.article_id IS NOT NULL AND NOT (a.revision_id <=> m.current_revision_id))
@@ -30,7 +37,7 @@ const reviewJoins = `LEFT JOIN activity_intel_reviews ir ON ir.asset_id=a.id
 
 // Never resolve an unpinned URL to today's article, even for a local monitor.
 async function confirmedText(db, scope, eventId, assetId) {
-  const [rows] = await db.query(`SELECT ${texts}, c.partial ${confirmed} ${archiveJoin}
+  const [rows] = await db.query(`SELECT a.source_url AS url, ${texts}, c.partial ${confirmed} ${archiveJoin}
     WHERE ${linked} AND a.id=?`, [scope, eventId, assetId]);
   return rows[0];
 }
@@ -38,7 +45,7 @@ async function confirmedText(db, scope, eventId, assetId) {
 async function confirmedMaterial(db, scope, eventId, assetId, { digestOnly = false } = {}) {
   const content = digestOnly
     ? 'SHA2(c.plain_text,256) AS archiveDigest, SHA2(r.plain_text,256) AS revisionDigest' : texts;
-  const [rows] = await db.query(`SELECT ${materialFields}, c.partial, ${content}
+  const [rows] = await db.query(`SELECT ${materialFields}, c.partial, ${content}, ${legacyDigest}
     ${confirmed} ${archiveJoin} ${reviewJoins} WHERE ${linked} AND a.id=?`, [scope, eventId, assetId]);
   return rows[0];
 }

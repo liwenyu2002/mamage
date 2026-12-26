@@ -4,7 +4,7 @@ const { Readable } = require('node:stream');
 const sharp = require('sharp');
 const { hash } = require('../lib/wechat_monitor_content');
 const { createMatcher } = require('../lib/activity_article_photos');
-const { createArticleImages } = require('../lib/activity_article_images');
+const { encodeArchiveImage } = require('../lib/activity_article_images');
 const { extractFullArticleFromHtml } = require('../lib/wechat_article_import');
 const { assetUrl } = require('../lib/activity_web_source');
 const { fetchReportBlocks, fetchWebContent, wechatContent, forReader, validateBlocks } = require('../lib/activity_article_content');
@@ -167,8 +167,7 @@ test('standalone SVG posters yield only verified raster URLs and bounded long-im
   }
   assert.deepEqual(validateBlocks([{ type: 'image', url: src, width: 1, height: 1000000 }]), [{ type: 'image', url: src }]);
   const synthetic = await sharp({ create: { width: 800, height: 6400, channels: 3, background: '#126' } }).png().toBuffer();
-  const read = createArticleImages({ storage: { isConfigured: () => false }, download: async () => synthetic });
-  const { width, height } = await sharp(await read('10:20', content.blocks[1].url)).metadata();
+  const { width, height } = await sharp(await encodeArchiveImage(synthetic)).metadata();
   assert.deepEqual([width, height], [800, 6400]);
 });
 
@@ -190,37 +189,9 @@ test('animated WeChat headers survive conversion even if the opening frame is bl
   const source = await sharp(Buffer.from([255, 255, 255, 22, 38, 64]), {
     raw: { width: 1, height: 2, channels: 3, pageHeight: 1 },
   }).gif({ delay: [50, 100] }).toBuffer();
-  const image = 'https://mmbiz.qpic.cn/header/640?wx_fmt=gif';
-  const read = createArticleImages({ storage: { isConfigured: () => false }, download: async () => source });
-  const result = await sharp(await read('10:20', image)).metadata();
+  const result = await sharp(await encodeArchiveImage(source)).metadata();
   assert.equal(result.format, 'webp');
   assert.equal(result.pages, 2);
-});
-
-test('private reading images are coalesced within a workspace and isolated across workspaces', async () => {
-  const bytes = await sharp({ create: { width: 4, height: 6, channels: 3, background: '#126' } }).png().toBuffer();
-  const cached = new Map();
-  let requests = 0;
-  const readImage = createArticleImages({ storage: {
-    isConfigured: () => true, keyFromUrlOrPath: k => k, isSafeKey: k => /^private\/activity-articles\/[0-9a-f]{64}\.webp$/.test(k),
-    async getObject(key) {
-      if (!cached.has(key)) throw Object.assign(Error(), { name: 'NoSuchKey' });
-      return { Body: Readable.from([cached.get(key)]) };
-    },
-    async uploadBuffer(key, content, options) {
-      assert.equal(options.cacheControl, 'private, no-store');
-      cached.set(key, content);
-    },
-  }, download: async () => { requests++; return bytes; } });
-  const image = url + '.jpg';
-  const [a, b] = await Promise.all([readImage('10:20', image), readImage('10:20', image)]);
-  assert.deepEqual(a, b);
-  assert.equal((await sharp(a).metadata()).format, 'webp');
-  assert.deepEqual(await readImage('10:20', image), a);
-  assert.equal(requests, 1);
-  await readImage('10:30', image);
-  assert.equal(requests, 2);
-  assert.equal(cached.size, 2);
 });
 
 test('a missing first image never shifts the photo association on a following image', async () => {

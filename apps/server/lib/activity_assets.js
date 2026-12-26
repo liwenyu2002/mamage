@@ -7,7 +7,7 @@ const { id, field, date, assetValues, normalizeUrl, materialText } = require('./
 const { albumClues, findCandidates, readCandidate, rankCandidates } = require('./activity_candidates');
 const { suggestions } = require('./activity_intel_matches');
 const { loadExclusions, wasExcluded } = require('./activity_candidate_feedback');
-const { loadArchives, archiveLinked, imageSource, legacySearchText } = require('./activity_article_archive');
+const { loadArchives, archiveLinked, legacySearchText } = require('./activity_article_archive');
 
 const missing = () => invalid('ACTIVITY_NOT_FOUND', '找不到对应活动或相册', 404);
 const denied = () => invalid('ACTIVITY_READ_ONLY', '需要所有关联相册的信息编辑权限', 403);
@@ -60,7 +60,7 @@ async function list(db, ctx, options) {
   if (options.eventId) return events;
   const ids = events.map(e => e.id);
   const counts = await dao.counts(db, ctx.scope, ids);
-  const reports = options.reports && await dao.reportsByEvent(db, ctx.scope, ids, options.query, options.legacyBodies);
+  const reports = options.reports && await dao.reportsByEvent(db, ctx, ids, options.query, options.legacyBodies);
   return events.map(event => ({ ...event, linkedCount: counts.get(event.id) || 0,
     ...(reports && { reports: reports.get(event.id) || [] }) }));
 }
@@ -193,17 +193,10 @@ async function articleImage(db, ctx, projectId, assetId, key) {
   if (!eventId) throw missing();
   await getEvent(db, ctx, eventId);
   if (/^[0-9a-f]{64}$/.test(key)) {
-    const image = await dao.archivedImage(db, assetId, key);
-    if (image?.url) return image.url;
-    if (!image) {
-      // Old linked assets can resolve through their pinned revision or
-      // stored feed snapshot before an archive exists.
-      const rows = await dao.linkedArticles(db, ctx.scope, [eventId], assetId);
-      await loadArchives(db, ctx, rows);
-      if (rows.length) return imageSource(rows[0], key);
-    }
+    const bytes = await dao.archivedImage(db, ctx.scope, assetId, key);
+    if (bytes) return bytes;
   }
-  throw invalid('IMAGE_NOT_FOUND', '找不到对应配图', 404);
+  throw invalid('IMAGE_NOT_FOUND', '该配图未存档或已不可用', 404);
 }
 
 async function attach(db, ctx, projectId, body) {
@@ -350,17 +343,18 @@ async function addToEvent(db, ctx, event, body, selected) {
   return insertAsset(db, ctx, eventId, assetValues(source), state, {
     articleId, revisionId, intelId: body.intelId != null && source.intelId, version: source.version,
     webKey: body.reportKey && source.fromWeb && body.reportKey,
+    approvedReport: body.reportKey && !source.fromWeb ? source : undefined,
   });
 }
 
 async function insertAsset(db, ctx, eventId, a, state,
-  { articleId = null, revisionId = null, intelId, version, webKey } = {}) {
+  { articleId = null, revisionId = null, intelId, version, webKey, approvedReport } = {}) {
   const assetId = await dao.createAsset(db, eventId, a, { state, articleId, revisionId, urlHash: hash(a.url) });
   if (intelId) await dao.recordIntelReview(db, assetId, intelId, version);
   if (webKey) await web.recordReview(db, assetId, webKey);
-  if (state === 'linked') await archiveLinked(db, ctx, eventId, assetId);
-  await dao.record(db, ctx, eventId, state, { assetId });
-  return { id: assetId, state };
+  const archiveCapture = state === 'linked' ? await archiveLinked(db, ctx, eventId, assetId, { capture: true, approvedReport }) : undefined;
+  const approvalId = await dao.record(db, ctx, eventId, state, { assetId });
+  return { id: assetId, state, ...(archiveCapture && { archiveCapture: { ...archiveCapture, eventId, approvalId } }) };
 }
 
 async function update(db, ctx, eventId, assetId, { state, previousState }) {
@@ -371,14 +365,14 @@ async function update(db, ctx, eventId, assetId, { state, previousState }) {
   if (!(a.state === 'pending' ? ['linked', 'excluded'].includes(state) : state === 'pending')) {
     throw invalid('INVALID_STATE', '请先恢复为待核对，再确认或排除');
   }
-  return changeState(db, ctx, eventId, assetId, state);
+  return changeState(db, ctx, eventId, assetId, state, { capture: a.state === 'pending' });
 }
 
-async function changeState(db, ctx, eventId, assetId, state) {
+async function changeState(db, ctx, eventId, assetId, state, options) {
   await dao.setAssetState(db, eventId, assetId, state);
-  if (state === 'linked') await archiveLinked(db, ctx, eventId, assetId);
-  await dao.record(db, ctx, eventId, state, { assetId });
-  return { id: assetId, state };
+  const archiveCapture = state === 'linked' ? await archiveLinked(db, ctx, eventId, assetId, options) : undefined;
+  const approvalId = await dao.record(db, ctx, eventId, state, { assetId });
+  return { id: assetId, state, ...(archiveCapture && { archiveCapture: { ...archiveCapture, eventId, approvalId } }) };
 }
 
 async function articleTarget(db, ctx, projectId, body) {

@@ -3,7 +3,6 @@ const { test } = require('node:test');
 const { EventEmitter } = require('node:events');
 const { PassThrough } = require('node:stream');
 const { setImmediate: nextTurn, setTimeout: delay } = require('node:timers/promises');
-const { createArticleImages } = require('../lib/activity_article_images');
 const { createMatcher, download } = require('../lib/activity_article_photos');
 const { createRelatedMatcher } = require('../lib/activity_related_photos');
 
@@ -46,36 +45,6 @@ test('cancelled batches bound hung reads across rounds and recover when those re
   assert.equal(signals.length, 7);
 });
 
-test('shared storage streaming survives one cancelled caller and stops on the last cancellation', async () => {
-  let body, storageSignal;
-  let loads = 0;
-  const images = createArticleImages({ storage: {
-    isConfigured: () => true, keyFromUrlOrPath: key => key, isSafeKey: () => true,
-    async getObject(_key, { signal }) {
-      loads++;
-      storageSignal = signal;
-      body = new PassThrough();
-      return { Body: body };
-    },
-  } });
-  const first = new AbortController(), second = new AbortController();
-  const a = images(scope, url, first.signal), b = images(scope, url, second.signal);
-  first.abort();
-  await assert.rejects(a, { name: 'AbortError' });
-  assert.equal(loads, 1);
-  assert.equal(storageSignal.aborted, false);
-  assert.equal(body.destroyed, false);
-  second.abort();
-  await assert.rejects(b, { name: 'AbortError' });
-  assert.equal(storageSignal.aborted, true);
-  assert.equal(body.destroyed, true);
-
-  const c = images(scope, url);
-  body.end(Buffer.from('recovered'));
-  assert.deepEqual(await c, Buffer.from('recovered'));
-  assert.equal(loads, 2);
-});
-
 test('a background gallery read is cancelled on its own deadline', { timeout: 1000 }, async () => {
   const match = createMatcher({ readTimeoutMs: 10, async readThumbnail(_photo, signal) {
     return new Promise((_, reject) => {
@@ -113,28 +82,6 @@ test('related scans flag exhausted reads and retry when capacity returns', async
   await nextTurn();
   await match(input);
   assert.equal(reads, 10);
-});
-
-test('the shared image deadline destroys the storage body and permits a retry', async t => {
-  const deadline = new AbortController();
-  const timeouts = t.mock.method(AbortSignal, 'timeout', () => deadline.signal);
-  let body, reads = 0;
-  const images = createArticleImages({ storage: {
-    isConfigured: () => true, keyFromUrlOrPath: key => key, isSafeKey: () => true,
-    async getObject() { reads++; body = new PassThrough(); return { Body: body }; },
-  } });
-  const result = images(scope, url + '?wx_fmt=gif');
-  await nextTurn();
-  deadline.abort();
-  await assert.rejects(result, { name: 'AbortError' });
-  assert.equal(reads, 1, 'aborted GIF load must not start a second storage read');
-  assert.equal(body.destroyed, true);
-  assert.equal(timeouts.mock.calls[0].arguments[0], 15000);
-  timeouts.mock.restore();
-
-  const retry = images(scope, url + '?wx_fmt=gif');
-  body.end(Buffer.from('recovered GIF'));
-  assert.deepEqual(await retry, Buffer.from('recovered GIF'));
 });
 
 test('illustration cancellation reaches the HTTPS request before it has headers', async t => {

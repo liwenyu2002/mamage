@@ -34,14 +34,22 @@ async function seed(db) {
   await db.query(sql('20260708_002_project_timeline_sections').split(';')[0]);
   await db.query("INSERT INTO project_timeline_sections(id,project_id,name) VALUES (11,1,'第16期'),(12,1,'第13期'),(21,2,'其他环节')");
   await db.query(sql('20261025_001_wechat_monitor'));
-  for (let i = 0; i < 2; i++) await db.query(sql('20261226_001_activity_assets'));
-  for (let i = 0; i < 2; i++) await db.query(sql('20261226_002_activity_intelligence'));
-  for (let i = 0; i < 2; i++) await db.query(sql('20261226_003_activity_article_archives'));
-  for (let i = 0; i < 2; i++) await db.query(sql('20261226_004_activity_web'));
-  for (let i = 0; i < 2; i++) await db.query(sql('20261226_005_activity_web_photos'));
-  for (let i = 0; i < 2; i++) await db.query(sql('20261226_006_activity_related_albums'));
-  for (let i = 0; i < 2; i++) await db.query(sql('20261226_007_activity_article_layout'));
-  for (let i = 0; i < 2; i++) await db.query(sql('20261226_008_activity_web_layout'));
+  // All activity suites share this schema, including fixtures which only exercise the reader.
+  const activityMigrations = [
+    '20261226_001_activity_assets',
+    '20261226_002_activity_intelligence',
+    '20261226_003_activity_article_archives',
+    '20261226_004_activity_web',
+    '20261226_005_activity_web_photos',
+    '20261226_006_activity_related_albums',
+    '20261226_007_activity_article_layout',
+    '20261226_008_activity_web_layout',
+    '20261226_012_activity_article_images',
+  ];
+  for (const name of activityMigrations) {
+    await db.query(sql(name));
+    await db.query(sql(name));
+  }
   await db.query(`ALTER TABLE projects ADD COLUMN event_date DATE NULL, ADD COLUMN description TEXT NULL,
     ADD COLUMN created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP;
     CREATE TABLE photos(id INT PRIMARY KEY, project_id INT, timeline_section_id INT, capture_time DATE, KEY(project_id));`);
@@ -74,7 +82,17 @@ async function sandbox(run, intelFeeds = new Map(), matchArticlePhotos, reports 
     const app = express();
     app.use(express.json());
     const { createRouter } = require('../routes/activity_assets');
-    app.use('/api/activity-assets', createRouter({ pool: db, intelFeeds, matchArticlePhotos, reports, readImage, webScopes,
+    const captureArchiveImages = async (pool, scope, article) => {
+      const urls = [...new Set(article.blocks.filter(block => block.type === 'image').map(block => block.url))];
+      if (!readImage) return { saved: 0, missing: urls.length };
+      const digest = value => crypto.createHash('sha256').update(value).digest('hex');
+      for (const url of urls) {
+        const bytes = await readImage(scope, url);
+        await pool.query('INSERT INTO activity_article_archive_images VALUES (?,?,?,?)', [article.id, digest(url), digest(bytes), bytes]);
+      }
+      return { saved: urls.length, missing: 0 };
+    };
+    app.use('/api/activity-assets', createRouter({ pool: db, intelFeeds, matchArticlePhotos, reports, captureArchiveImages, webScopes,
       matchRelatedPhotos,
       requirePermission: (req, res, next) => req.get('x-test-denied') ? res.sendStatus(403) : next(),
       resolveWorkspace: req => ({ userId: Number(req.get('x-test-user') || 7), enabled: true, orgId: 10, ownPhotosOnly: !!req.get('x-test-own'),
@@ -403,14 +421,14 @@ if (require.main === module) test('a WeChat reading copy restores only a verifie
     const root = base + '/api/activity-assets';
     const reader = root + '/albums/1/articles/1';
     const read = async () => (await fetch(reader)).json();
-    const manifest = [{ type: 'image', url: image }];
+    const manifest = [{ type: 'image', url: image }, { type: 'image', url: image }];
     await db.query(`INSERT INTO activity_events (id,scope_key,name,event_date,created_by) VALUES (1,'10:20','大会','2025-09-23',7);
       INSERT INTO activity_albums (event_id,project_id) VALUES (1,1);
       INSERT INTO activity_assets (id,event_id,article_id,revision_id,channel,title,source_url,url_hash,published_at,state)
         VALUES (1,1,1,1,'公众号',?,?,'1','2025-10-10','linked');
       UPDATE wechat_monitor_revisions SET blocks=?,plain_text='' WHERE id=1;
       INSERT INTO activity_article_archives(asset_id,blocks,plain_text) VALUES (1,?,'')`,
-    [title, url, JSON.stringify(['<img src="' + image + '">']), JSON.stringify(manifest)]);
+    [title, url, JSON.stringify(wechatBlocks), JSON.stringify(manifest)]);
     assert.equal((await fetch(reader, { headers: { 'x-test-unit': '30' } })).status, 404);
     const query = root + '/search?q=' + encodeURIComponent('独立检索词');
     const [[before]] = await db.query('SELECT blocks,plain_text,wechat_layout FROM activity_article_archives WHERE asset_id=1');
@@ -444,7 +462,7 @@ if (require.main === module) test('a WeChat reading copy restores only a verifie
     }
     await db.query(`UPDATE activity_article_archives SET wechat_layout=NULL,blocks=?,plain_text='' WHERE asset_id=1;
       UPDATE wechat_monitor_revisions SET blocks=?,plain_text='从同一版本保留的纯文本' WHERE id=1`,
-    [JSON.stringify(manifest), JSON.stringify(['<img src="' + image + '">'])]);
+    [JSON.stringify(manifest), JSON.stringify(wechatBlocks.filter(block => block.startsWith('<img')))]);
     const partial = await read();
     assert.equal(partial.partial, true);
     assert.equal(partial.blocks[0].text, '从同一版本保留的纯文本');

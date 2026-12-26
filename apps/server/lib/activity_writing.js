@@ -3,6 +3,7 @@ const dao = require('./queries/activity_writing');
 const { unitRoleAllows } = require('./access_policy');
 const { id, materialText } = require('./activity_values');
 const { hash, invalid } = require('./wechat_monitor_content');
+const { recoverPinnedArchiveText } = require('./activity_article_archive');
 
 async function forPhotos(db, ctx, photoIds, { requireAll = false } = {}) {
   const parts = typeof photoIds === 'string' ? photoIds.split(',', 31) : [];
@@ -37,8 +38,11 @@ async function archivedSource(db, ctx, eventId, assetId) {
 
 function originalText(saved) {
   const archived = Boolean(saved.archiveText?.trim());
-  const original = archived ? saved.archiveText : saved.revisionText;
-  return { original, hasOriginal: Boolean(original?.trim()), partial: archived && Boolean(saved.partial) };
+  const recovery = !archived && !saved.revisionText?.trim() && saved.savedBlocks
+    ? recoverPinnedArchiveText(saved) : null;
+  const original = archived ? saved.archiveText : recovery?.original || saved.revisionText;
+  return { original, hasOriginal: Boolean(original?.trim()),
+    partial: archived ? Boolean(saved.partial) : Boolean(recovery?.partial) };
 }
 
 const reportMissing = () => invalid('ACTIVITY_NOT_FOUND', '找不到对应报道', 404);
@@ -47,7 +51,7 @@ const textDigest = text => typeof text === 'string' ? hash(text) : null;
 function sourceVersion(event, asset, archiveDigest, revisionDigest) {
   return hash([event.id, event.name, event.date, asset.id, asset.title, asset.url,
     asset.channel, asset.summary, asset.publishedAt, Boolean(asset.stale), Boolean(asset.partial),
-    archiveDigest, revisionDigest]);
+    archiveDigest, revisionDigest, ...(asset.legacyDigest ? [asset.legacyDigest] : [])]);
 }
 
 async function material(db, ctx, eventId, query = {}) {

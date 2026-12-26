@@ -86,13 +86,15 @@ function illustrations(html, live = false) {
   return { urls: [...urls], skipped };
 }
 
-async function source(article, enrich) {
+async function source(article, enrich, archivedOnly) {
   if (article.unavailable) return null;
   if (enrich && article.intelId) await enrich(article);
   if (article.archive) {
     const urls = [...new Set(article.archive.blocks.filter(b => b.type === 'image').map(b => b.url))];
-    return { urls, skipped: article.archive.partial };
+    const saved = new Set(article.archive.imageKeys);
+    return { urls, skipped: article.archive.partial || archivedOnly && urls.some(url => !saved.has(hash(url))) };
   }
+  if (archivedOnly) return null;
   if (article.illustrationUrls !== undefined) return { urls: article.illustrationUrls, skipped: false };
   if (article.revisionId) {
     if (article.url != null) assertAllowedWechatUrl(article.url);
@@ -172,15 +174,25 @@ function best(candidates) {
   return first[2];
 }
 
-async function match({ articles, photos, enrich, readImage, scope }, deps, signal) {
-  const sources = await mapConcurrent(articles, 2, a => source(a, enrich).catch(() => null), signal);
-  const urls = [...new Set(sources.flatMap(s => s?.urls || []))].slice(0, MAX_ILLUSTRATIONS);
+async function match({ articles, photos, enrich, readImage, readArchived, scope }, deps, signal) {
+  const sources = await mapConcurrent(articles, 2, a => source(a, enrich, Boolean(readArchived)).catch(() => null), signal);
+  const byteKey = (url, index) => readArchived ? JSON.stringify([articles[index].id, url]) : url;
+  const wanted = new Map();
+  sources.forEach((item, index) => {
+    const saved = new Set(articles[index].archive?.imageKeys);
+    for (const url of item?.urls || []) {
+      if (!readArchived || saved.has(hash(url))) wanted.set(byteKey(url, index), { url, index });
+    }
+  });
   const images = new Map();
-  if (photos.length) await mapConcurrent(urls, 3, async url => {
+  if (photos.length) await mapConcurrent([...wanted].slice(0, MAX_ILLUSTRATIONS), 3, async ([key, { url, index }]) => {
     try {
-      const bytes = await deps.readIllustration(s => readImage ? readImage(scope, url, s) : deps.download(url, s), signal);
+      const bytes = await deps.readIllustration(s => {
+        if (readArchived) return readArchived(scope, url, s, articles[index].id);
+        return readImage ? readImage(scope, url, s) : deps.download(url, s);
+      }, signal);
       signal.throwIfAborted();
-      images.set(url, await reduceImage(bytes));
+      if (bytes) images.set(key, await reduceImage(bytes));
     } catch (error) {
       if (error?.code === 'PHOTO_READ_BUSY') throw error;
       // Inaccessible images must not count as negative matches.
@@ -188,16 +200,18 @@ async function match({ articles, photos, enrich, readImage, scope }, deps, signa
   }, signal);
 
   const queries = [], positions = new Map();
+  const positionKey = (sectionId, url, index) => JSON.stringify([sectionId, byteKey(url, index)]);
   const rows = articles.map(({ id, sectionId }, i) => {
     const s = sources[i];
     const indexes = [];
     for (const url of s?.urls || []) {
-      if (!images.has(url)) continue;
-      const key = [sectionId, url].join(':');
+      const data = images.get(byteKey(url, i));
+      if (!data) continue;
+      const key = positionKey(sectionId, url, i);
       if (!positions.has(key)) {
         if (queries.length >= MAX_ILLUSTRATIONS) continue;
         positions.set(key, queries.length);
-        queries.push({ section: sectionId, group: i, data: images.get(url) });
+        queries.push({ section: sectionId, group: i, data });
       }
       indexes.push(positions.get(key));
     }
@@ -238,10 +252,10 @@ async function match({ articles, photos, enrich, readImage, scope }, deps, signa
     const section = articles[i].sectionId;
     if (state === 'ready' && missed.size && (section == null || missed.has(section))) state = 'partial';
     const result = { id, state, photoIds: [...new Set(indexes.map(n => hits[n]).filter(Boolean))] };
-    if (readImage && result.photoIds.length) {
+    if ((readImage || readArchived) && result.photoIds.length) {
       result.imageMatches = {};
       for (const url of sources[i].urls) {
-        const hit = hits[positions.get([section, url].join(':'))];
+        const hit = hits[positions.get(positionKey(section, url, i))];
         if (hit) result.imageMatches[hash(url)] = hit;
       }
     }
@@ -289,7 +303,7 @@ function articleMatchKey(scope, projectId, article, photoManifest) {
   return hash([scope, projectId, article.id, article.revisionId, article.intelId, article.version,
     article.reportKey, article.url, article.sectionId, article.unavailable, article.illustrationUrls,
     article.archive?.blocks.filter(block => block.type === 'image').map(block => block.url),
-    article.archive?.partial, photoManifest]);
+    article.archive?.partial, article.archive?.imageKeys, photoManifest]);
 }
 
 // Coalesce simultaneous views. Cache only IDs and status, never the photos themselves.
@@ -315,7 +329,7 @@ function createMatcher(overrides = {}) {
       const entry = articleMatches.get(cacheKey(article));
       return entry?.expires > Date.now() ? [entry.match] : [];
     }) };
-    const key = hash([scope, projectId, !!input.readImage, articles.map(cacheKey), photos]);
+    const key = hash([scope, projectId, !!input.readImage, !!input.readArchived, articles.map(cacheKey), photos]);
     let item = cache.get(key);
     if (!item || item.expires <= Date.now()) {
       if (active >= 2) throw Object.assign(Error('配图匹配繁忙'), { status: 429, code: 'MATCH_BUSY' });

@@ -1,0 +1,74 @@
+const assert = require('node:assert/strict');
+const { test } = require('node:test');
+const { sandbox, activityDbTest } = require('./test_activity_assets_mysql');
+const { hash } = require('../lib/wechat_monitor_content');
+
+test('search preserves independently approved copies with the same title and URL', activityDbTest, () => sandbox(async (db, base) => {
+  const title = '同一标题';
+  const url = 'https://fixture.invalid/shared-report';
+  await db.query(`INSERT INTO activity_events(id,scope_key,name,created_by) VALUES
+      (10,'10:20','主册活动',7),(20,'10:20','分册活动',7);
+    INSERT INTO activity_albums(event_id,project_id) VALUES (10,1),(20,2);
+    INSERT INTO activity_assets(id,event_id,state,channel,title,source_url,url_hash,published_at)
+      VALUES (101,10,'linked','其他',?,?,?,'2026-03-01'),(102,20,'linked','其他',?,?,?,'2026-03-01')`,
+  [title, url, hash(url), title, url, hash(url)]);
+  const bodies = ['主册确认正文。主册分册联查。', '分册确认正文。主册分册联查。'];
+  await db.query('INSERT INTO activity_article_archives(asset_id,blocks,plain_text) VALUES ?',
+    [bodies.map((text, index) => [101 + index, JSON.stringify([{ type: 'paragraph', text }]), text])]);
+
+  const root = base + '/api/activity-assets';
+  const preview = query => root + '/search?' + new URLSearchParams({ q: query, preview: '1' });
+  for (const query of [title, url, '主册', '分册']) {
+    const { events } = await (await fetch(preview(query))).json();
+    assert.deepEqual(events.map(event => [event.id, event.albums[0].projectId, event.reports[0].id]),
+      [[20, 2, 102], [10, 1, 101]]);
+  }
+  for (const [index, body] of bodies.entries()) {
+    const projectId = index + 1, assetId = 101 + index, eventId = projectId * 10;
+    const otherAssetId = 102 - index;
+    const reader = await (await fetch(root + `/albums/${projectId}/articles/${assetId}`)).json();
+    assert.equal(reader.blocks[0].text, body);
+    const material = await (await fetch(root + `/events/${eventId}/material?assetId=${assetId}`)).json();
+    assert.ok(material.text.endsWith(body));
+    assert.equal((await fetch(root + `/albums/${projectId}/articles/${otherAssetId}`)).status, 404);
+    assert.equal((await fetch(root + `/events/${eventId}/material?assetId=${otherAssetId}`)).status, 404);
+  }
+
+  await db.query('INSERT INTO activity_albums(event_id,project_id) VALUES (20,4)');
+  const { events } = await (await fetch(preview(title))).json();
+  assert.deepEqual(events.map(event => event.reports[0].id), [101], 'partial album access must hide the whole edition');
+}));
+
+test('album names combine with report keywords only through live, authorized bindings', activityDbTest, () => sandbox(async (db, base) => {
+  await db.query(`UPDATE projects SET name=CASE id WHEN 1 THEN '青峦图集' WHEN 2 THEN '北岭图集'
+      WHEN 3 THEN '跨组图集' WHEN 4 THEN '私有图集' ELSE name END;
+    INSERT INTO activity_events(id,scope_key,name,created_by) VALUES
+      (10,'10:20','同名研讨',7),(20,'10:20','同名研讨',7),(30,'10:30','同名研讨',7);
+    INSERT INTO activity_albums(event_id,project_id,detached) VALUES
+      (10,1,0),(10,4,1),(20,2,0),(30,3,0);
+    INSERT INTO activity_assets(id,event_id,state,channel,title,source_url,url_hash) VALUES
+      (41,10,'linked','其他','同名稿','https://fixture.invalid/first','a'),
+      (42,20,'linked','其他','同名稿','https://fixture.invalid/second','a'),
+      (43,10,'pending','其他','待核准','https://fixture.invalid/draft','b'),
+      (44,30,'linked','其他','同名稿','https://fixture.invalid/outside','a');
+    INSERT INTO activity_article_archives(asset_id,blocks,plain_text) VALUES
+      (41,'[]','林岚说明海潮关键词'),(42,'[]','另一场同名活动'),(43,'[]','候审专属原文'),
+      (44,'[]','林岚说明海潮关键词')`);
+  const root = base + '/api/activity-assets/search?';
+  for (const preview of [false, true]) {
+    const search = async (q) => {
+      const res = await fetch(root + new URLSearchParams({ q, ...(preview && { preview: '1' }) }));
+      assert.equal(res.status, 200);
+      return (await res.json()).events;
+    };
+    const [hit] = await search('青峦图集 林岚 海潮关键词');
+    assert.equal(hit.id, 10);
+    assert.deepEqual(hit.albums.map(album => album.projectId), [1]);
+    assert.deepEqual(hit.reports.map(report => report.url), ['https://fixture.invalid/first']);
+    for (const q of ['北岭图集 林岚 海潮关键词', '私有图集 林岚 海潮关键词',
+      '跨组图集 林岚 海潮关键词', '青峦图集 候审专属原文']) assert.deepEqual(await search(q), []);
+  }
+  await db.query('UPDATE projects SET restricted_to_user_id=8 WHERE id=1');
+  const revoked = await fetch(root + new URLSearchParams({ q: '青峦图集 林岚', preview: '1' }));
+  assert.deepEqual((await revoked.json()).events, []);
+}));

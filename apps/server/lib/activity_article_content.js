@@ -186,10 +186,21 @@ async function fetchReportBlocks(report, open = openPublicHttps) {
   return blocks;
 }
 
-function forReader({ blocks, partial, summary, layout }) {
-  return { summary, ...(layout && { layout }), blocks: blocks.map(block => block.type === 'image'
-    ? { type: 'image', key: hash(block.url), ...(block.alt && { alt: block.alt }), ...imageDimensions(block) }
-    : { type: block.type, text: block.text }), ...(partial && { partial: true }) };
+function forReader({ blocks, partial, summary, layout, imageKeys }) {
+  const saved = imageKeys && new Set(imageKeys);
+  const imageCounts = new Map();
+  const output = blocks.map(block => {
+    if (block.type !== 'image') return { type: block.type, text: block.text };
+    const key = hash(block.url);
+    const imageStatus = saved && (saved.has(key) ? 'saved' : 'missing');
+    if (imageStatus) imageCounts.set(key, imageStatus);
+    return { type: 'image', key, ...(imageStatus && { imageStatus }), ...(block.alt && { alt: block.alt }),
+      ...imageDimensions(block) };
+  });
+  const missing = [...imageCounts.values()].filter(status => status === 'missing').length;
+  const images = imageCounts.size ? { saved: imageCounts.size - missing, missing } : null;
+  return { summary, ...(layout && { layout }), blocks: output, ...(images && { images }),
+    ...((partial || missing > 0) && { partial: true }) };
 }
 
 module.exports = { validateBlocks, wechatContent, fetchWebContent, fetchReportBlocks, forReader };

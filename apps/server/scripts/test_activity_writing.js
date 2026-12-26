@@ -188,3 +188,57 @@ test('photo scope, confirmed sources and pinned revisions in isolated MySQL', ac
   assert.match(archived.text, /已存档正文/);
   assert.doesNotMatch(archived.text, /财务实务/);
 }));
+
+test('material recovers only the approved legacy revision and revalidates it on confirmation', activityDbTest, () => sandbox(async (db, base) => {
+  const url = 'https://mp.weixin.qq.com/s/demo-1';
+  const image = 'https://mmbiz.qpic.cn/album/640?wx_fmt=jpeg';
+  const oldText = '旧版原文锚点', currentText = '同链接新版本锚点';
+  const html = text => JSON.stringify(['<p>' + text + '</p>', '<img src="' + image + '">']);
+  const manifest = JSON.stringify([{ type: 'image', url: image }]);
+  await db.query(`INSERT INTO activity_events(id,scope_key,name,created_by) VALUES
+      (10,'10:20','旧活动',7),(20,'10:20','新活动',7),(30,'10:20','待核对活动',7),(40,'10:20','来源不一致活动',7);
+    INSERT INTO activity_albums(event_id,project_id) VALUES (10,1),(20,2),(30,1),(40,1);
+    INSERT INTO activity_assets (id,event_id,state,channel,title,source_url,url_hash,article_id,revision_id)
+      VALUES (51,10,'linked','公众号','同标题',?,'a',1,1),
+      (52,20,'linked','公众号','同标题',?,'a',1,3),
+      (53,30,'pending','公众号','同标题',?,'a',1,1),
+      (54,40,'linked','公众号','来源不一致','https://mp.weixin.qq.com/s/different-link','b',1,1);
+    UPDATE wechat_monitor_revisions SET blocks=?,plain_text='' WHERE id=1;
+    INSERT INTO wechat_monitor_revisions (id,article_id,content_hash,blocks,plain_text,style_blocks,visual_features,metadata)
+      VALUES (3,1,'3',?,'','[]','{}','{}');
+    UPDATE wechat_monitor_articles SET current_revision_id=3 WHERE id=1;`,
+  [url, url, url, html(oldText), html(currentText)]);
+  await db.query('INSERT INTO activity_article_archives(asset_id,blocks,plain_text) VALUES ?',
+    [[51, 52, 53, 54].map(id => [id, manifest, ''])]);
+  const root = base + '/api/activity-assets';
+  const match = await fetch(root + '/search?' + new URLSearchParams({ preview: '1', q: oldText }));
+  assert.deepEqual((await match.json()).events.map(event => event.reports[0].id), [51]);
+
+  const endpoint = (eventId, assetId, ifVersion) => root + '/events/' + eventId + '/material?' +
+    new URLSearchParams({ assetId, versioned: '1', ...(ifVersion && { ifVersion }) });
+  const request = async (eventId, assetId, version) => {
+    const response = await fetch(endpoint(eventId, assetId, version));
+    assert.equal(response.status, 200);
+    return response.json();
+  };
+  const [old, current] = await Promise.all([request(10, 51), request(20, 52)]);
+  assert.equal(old.hasOriginal, true);
+  assert.equal(current.hasOriginal, true);
+  assert.ok(old.text.endsWith(oldText));
+  assert.ok(current.text.endsWith(currentText));
+  assert.notEqual(old.version, current.version);
+  assert.deepEqual(await request(10, 51, old.version), { unchanged: true });
+  assert.equal((await request(40, 54)).hasOriginal, false);
+  assert.equal((await fetch(endpoint(30, 53))).status, 404);
+  assert.equal((await fetch(endpoint(20, 51))).status, 404);
+  assert.deepEqual((await db.query('SELECT DISTINCT plain_text FROM activity_article_archives'))[0], [{ plain_text: '' }]);
+
+  // Changing the pinned data in the fixture must invalidate the handoff digest.
+  await db.query('UPDATE wechat_monitor_revisions SET blocks=? WHERE id=1', [html('夹具变更的旧版正文')]);
+  const changed = await request(10, 51, old.version);
+  assert.notEqual(changed.version, old.version);
+  assert.ok(changed.text.endsWith('夹具变更的旧版正文'));
+  await db.query('UPDATE projects SET restricted_to_user_id=8 WHERE id=1');
+  assert.equal((await fetch(endpoint(10, 51, changed.version))).status, 404);
+  assert.equal((await fetch(endpoint(20, 52, current.version))).status, 200);
+}));

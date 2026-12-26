@@ -11,8 +11,10 @@ const { forPerson } = require('../lib/activity_person');
 const { insertAccessAudit } = require('../lib/queries/faces');
 const { matchArticlePhotos } = require('../lib/activity_article_photos');
 const { forReader } = require('../lib/activity_article_content');
-const { enrich } = require('../lib/activity_article_archive');
-const { readImage } = require('../lib/activity_article_images');
+const { workspacePermission } = require('../lib/access_policy');
+const { archiveImageUrls, captureArchiveImages } = require('../lib/activity_article_images');
+const { archivedImage } = require('../lib/queries/activity_assets');
+const { hash } = require('../lib/wechat_monitor_content');
 const { createRelatedAlbums } = require('../lib/activity_related_albums');
 const { configuredFeeds } = require('../lib/activity_intel_config');
 const { configuredReports } = require('../lib/activity_reports');
@@ -23,15 +25,16 @@ function createRouter(dependencies = {}) {
   const feeds = dependencies.intelFeeds || configuredFeeds();
   const reports = dependencies.reports || configuredReports();
   const webScopes = dependencies.webScopes || configuredWebScopes();
-  const images = dependencies.readImage || readImage;
-  const related = createRelatedAlbums({ pool: db, readImage: images, match: dependencies.matchRelatedPhotos });
-  const loadContent = article => enrich(db, article);
+  const capture = dependencies.captureArchiveImages || captureArchiveImages;
+  const resolveActivityWorkspace = dependencies.resolveWorkspace || resolveWorkspace;
+  const readArchived = (scope, url, _signal, assetId) => archivedImage(db, scope, assetId, hash(url));
+  const related = createRelatedAlbums({ pool: db, readImage: readArchived, match: dependencies.matchRelatedPhotos });
   const router = express.Router();
   router.use(dependencies.requirePermission || requirePermission('ai.generate'));
   router.use(async (req, res, next) => {
     res.set('Cache-Control', 'private, no-store');
     try {
-      const workspace = await (dependencies.resolveWorkspace || resolveWorkspace)(req, db);
+      const workspace = await resolveActivityWorkspace(req, db);
       const scope = scopeFor(workspace);
       req.activity = { workspace, scope, reports: reports.get(scope), web: webScopes.get(scope),
         intelKeys: [...(feeds.get(scope)?.keys() || [])].sort() };
@@ -40,10 +43,32 @@ function createRouter(dependencies = {}) {
   });
 
   // Keep the access checks and the data they authorize in the same snapshot.
-  const run = (fn, status = 200) => async (req, res, next) => {
+  const run = (fn, status = 200, captureImages = false) => async (req, res, next) => {
     try {
       const result = await withTransaction(db, conn => fn(conn, req.activity, req.params, req.body || {}, req.query));
-      res.status(status).json(result);
+      if (!captureImages) return res.status(status).json(result);
+      const { archiveCapture, ...response } = result;
+      if (archiveCapture) {
+        const scope = req.activity.scope;
+        try {
+          response.images = await capture(db, scope, archiveCapture, async conn => {
+            try {
+              // Resolve again without the request's cached workspace after the public reads.
+              const workspace = await resolveActivityWorkspace({ user: req.user, get: req.get.bind(req) }, conn);
+              if (scopeFor(workspace) !== scope || !workspacePermission(workspace, 'ai.generate', false)) return false;
+              await activities.getEvent(conn, { workspace, scope }, archiveCapture.eventId, true);
+              return true;
+            } catch (error) {
+              if (error.status >= 400 && error.status < 500) return false;
+              throw error;
+            }
+          });
+        } catch (error) {
+          console.warn('[activity-archive-images]', error.code || error.name);
+          response.images = { saved: 0, missing: archiveImageUrls(archiveCapture.blocks).length };
+        }
+      }
+      res.status(status).json(response);
     } catch (error) { next(error); }
   };
   router.get('/albums/:projectId', run((conn, ctx, p) => activities.forAlbum(conn, ctx, id(p.projectId))));
@@ -55,7 +80,7 @@ function createRouter(dependencies = {}) {
   router.post('/albums/:projectId/articles/:assetId/related-albums', run((conn, ctx, p, body) =>
     related.review(conn, ctx, id(p.projectId), id(p.assetId), body)));
   router.post('/albums/:projectId/articles', run((conn, ctx, p, body) =>
-    activities.linkArticle(conn, ctx, id(p.projectId), body), 201));
+    activities.linkArticle(conn, ctx, id(p.projectId), body), 201, true));
   router.delete('/albums/:projectId/articles/:assetId', run((conn, ctx, p, body) =>
     activities.unlinkArticle(conn, ctx, id(p.projectId), id(p.assetId), body)));
   const readingCopy = (req, options) => withTransaction(db, conn => activities.articles(conn, req.activity,
@@ -63,16 +88,14 @@ function createRouter(dependencies = {}) {
   router.get('/albums/:projectId/articles/:assetId', async (req, res, next) => {
     try {
       const article = await readingCopy(req, { includeLayout: true });
-      await loadContent(article);
-      res.json(forReader({ blocks: [], summary: article.summary, ...article.archive }));
+      res.json(forReader({ blocks: [], summary: article.summary, partial: !article.archive, ...article.archive }));
     } catch (error) { next(error); }
   });
   router.get('/albums/:projectId/articles/:assetId/images/:key', async (req, res, next) => {
     try {
-      const url = await withTransaction(db, conn => activities.articleImage(conn, req.activity,
+      const bytes = await withTransaction(db, conn => activities.articleImage(conn, req.activity,
         id(req.params.projectId), id(req.params.assetId), req.params.key));
       if (res.destroyed) return;
-      const bytes = await images(req.activity.scope, url);
       res.set('X-Content-Type-Options', 'nosniff').type('image/webp').send(bytes);
     } catch (error) { next(error); }
   });
@@ -86,7 +109,7 @@ function createRouter(dependencies = {}) {
       // Release the connection before fetching thumbnails or comparing images.
       if (res.destroyed) return;
       res.json(await (dependencies.matchArticlePhotos || matchArticlePhotos)(
-        { ...input, enrich: loadContent, readImage: images }, { background: true, ...(cachedOnly && { cachedOnly }) }));
+        { ...input, readArchived }, { background: true, ...(cachedOnly && { cachedOnly }) }));
     } catch (error) { next(error); }
   });
   router.post('/albums/:projectId/events', run((conn, ctx, p, body) => activities.attach(conn, ctx, id(p.projectId), body), 201));
@@ -106,9 +129,9 @@ function createRouter(dependencies = {}) {
   router.get('/events/:eventId', run((conn, ctx, p) => activities.detail(conn, ctx, id(p.eventId))));
   router.get('/events/:eventId/candidates', run((conn, ctx, p) => activities.candidates(conn, ctx, id(p.eventId))));
   router.get('/events/:eventId/material', run((conn, ctx, p, body, q) => writing.material(conn, ctx, id(p.eventId), q)));
-  router.post('/events/:eventId/assets', run((conn, ctx, p, body) => activities.add(conn, ctx, id(p.eventId), body), 201));
+  router.post('/events/:eventId/assets', run((conn, ctx, p, body) => activities.add(conn, ctx, id(p.eventId), body), 201, true));
   router.patch('/events/:eventId/assets/:assetId', run((conn, ctx, p, body) =>
-    activities.update(conn, ctx, id(p.eventId), id(p.assetId), body)));
+    activities.update(conn, ctx, id(p.eventId), id(p.assetId), body), 200, true));
 
   router.use((error, req, res, next) => {
     if (sendWorkspaceError(res, error)) return;

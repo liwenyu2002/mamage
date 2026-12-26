@@ -6,7 +6,30 @@ const { hash } = require('../wechat_monitor_content');
 // resurrect a removed link, or distribute a story to a third album by accident.
 async function targets(db, { scope, workspace: w }, source, ids) {
   if (ids && !ids.length) return [];
-  const [rows] = await db.query(`SELECT t.id AS projectId,t.name AS title,b.event_id AS eventId,
+  const [rows] = await db.query(`WITH dismissed AS (
+      SELECT DISTINCT h.project_id
+      FROM activity_events old_event
+      JOIN activity_history h ON h.event_id=old_event.id AND h.action='dismiss_album'
+      JOIN activity_assets old ON old.id=h.asset_id AND old.event_id=old_event.id
+      JOIN activity_assets source ON source.id=? AND source.event_id=?
+      LEFT JOIN activity_intel_reviews oi ON oi.asset_id=old.id
+      LEFT JOIN activity_intel_reviews si ON si.asset_id=source.id
+      LEFT JOIN activity_web_reviews ow ON ow.asset_id=old.id
+      LEFT JOIN activity_web_reviews sw ON sw.asset_id=source.id
+      LEFT JOIN activity_article_archives oa ON oa.asset_id=old.id
+      LEFT JOIN activity_article_archives sa ON sa.asset_id=source.id
+      WHERE old_event.scope_key=? AND h.project_id IS NOT NULL
+        AND (old.id=source.id
+          OR (old.article_id=source.article_id AND old.revision_id=source.revision_id)
+          OR (oi.intel_id=si.intel_id AND oi.version=si.version)
+          OR ow.candidate_key=sw.candidate_key
+          OR (old.url_hash=source.url_hash AND JSON_LENGTH(sa.blocks)>0 AND oa.blocks=sa.blocks
+            AND old.article_id IS NULL AND source.article_id IS NULL
+            AND oi.asset_id IS NULL AND si.asset_id IS NULL AND ow.asset_id IS NULL AND sw.asset_id IS NULL))
+    )
+    SELECT t.id AS projectId,t.name AS title,b.event_id AS eventId,e.name AS eventName,
+      DATE_FORMAT(t.event_date,'%Y-%m-%d') AS albumDay,
+      DATE_FORMAT(e.event_date,'%Y-%m-%d') AS eventDay,
       DATE_FORMAT(COALESCE(e.event_date,t.event_date),'%Y-%m-%d') AS day
     FROM projects t
     LEFT JOIN activity_albums b ON b.project_id=t.id AND b.detached=0
@@ -21,10 +44,9 @@ async function targets(db, { scope, workspace: w }, source, ids) {
       AND NOT EXISTS (SELECT 1 FROM activity_albums x WHERE x.project_id=t.id AND x.event_id=?)
       AND NOT EXISTS (SELECT 1 FROM activity_albums x JOIN activity_assets a ON a.event_id=x.event_id
         WHERE x.project_id=t.id AND a.url_hash=?)
-      AND NOT EXISTS (SELECT 1 FROM activity_history h WHERE h.event_id=? AND h.asset_id=?
-        AND h.project_id=t.id AND h.action='dismiss_album')
-    ORDER BY t.id`, [scope, w.orgId, w.unitId, source.projectId, ...(ids ? [ids] : []),
-    source.eventId, hash(source.url), source.eventId, source.id]);
+      AND NOT EXISTS (SELECT 1 FROM dismissed d WHERE d.project_id=t.id)
+    ORDER BY t.id`, [source.id, source.eventId, scope, scope, w.orgId, w.unitId, source.projectId,
+    ...(ids ? [ids] : []), source.eventId, hash(source.url)]);
   return rows;
 }
 
@@ -60,20 +82,21 @@ async function photos(db, { workspace: w }, projectIds, { ids, lock, window } = 
 
 async function scans(db, projectId, ids, lock = false) {
   if (!ids.length) return new Map();
-  const [rows] = await db.query(`SELECT asset_id,fingerprint,next_run,matches FROM activity_album_scans
+  const [rows] = await db.query(`SELECT asset_id,fingerprint,scan_key,next_run,matches FROM activity_album_scans
     WHERE source_project_id=? AND asset_id IN (?) ${lock ? 'FOR UPDATE' : ''}`, [projectId, ids]);
   return new Map(rows.map(row => [row.asset_id, row]));
 }
 
 // A process crash only delays the next attempt. An expired worker cannot
 // replace a more recent result even when the article has not changed.
-async function claim(db, { id, projectId, fingerprint }, key, now) {
+async function claim(db, { id, projectId, fingerprint }, key, now, invalidatedScanKey = null) {
   await db.query(`INSERT INTO activity_album_scans
     (asset_id,source_project_id,fingerprint,scan_key,next_run) VALUES (?,?,?,?,0)
     ON DUPLICATE KEY UPDATE asset_id=asset_id`, [id, projectId, fingerprint, key]);
   const [changed] = await db.query(`UPDATE activity_album_scans SET fingerprint=?,scan_key=?,next_run=?,matches=NULL
-    WHERE asset_id=? AND source_project_id=? AND (fingerprint<>? OR next_run<=?)`,
-  [fingerprint, key, now + 120000, id, projectId, fingerprint, now]);
+    WHERE asset_id=? AND source_project_id=? AND (fingerprint<>? OR next_run<=?
+      ${invalidatedScanKey ? 'OR (scan_key=? AND matches IS NOT NULL)' : ''})`,
+  [fingerprint, key, now + 120000, id, projectId, fingerprint, now, ...(invalidatedScanKey ? [invalidatedScanKey] : [])]);
   return changed.affectedRows === 1;
 }
 
@@ -96,6 +119,8 @@ async function copyArticle(db, ctx, article, eventId) {
     SELECT ?,candidate_key FROM activity_web_reviews WHERE asset_id=?`, ids);
   await db.query(`INSERT INTO activity_article_archives(asset_id,blocks,plain_text,partial,wechat_layout)
     SELECT ?,blocks,plain_text,partial,wechat_layout FROM activity_article_archives WHERE asset_id=?`, ids);
+  await db.query(`INSERT INTO activity_article_archive_images(asset_id,image_key,content_hash,bytes)
+    SELECT ?,image_key,content_hash,bytes FROM activity_article_archive_images WHERE asset_id=?`, ids);
   await record(db, ctx, eventId, 'linked', { assetId: result.insertId });
 }
 
