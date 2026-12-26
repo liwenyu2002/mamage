@@ -119,7 +119,7 @@ function buildRevisionRequest(body, { photoContext = null } = {}) {
     while (start > 0 && !/[。！？!?；;\n]/.test(block.text[start - 1])) start--;
     while (end < block.text.length && !/[。！？!?；;\n]/.test(block.text[end])) end++;
     if (end < block.text.length && block.text[end] !== '\n') end++;
-    if (target.start < start || target.end > end || /[\[\]*_`<>]/.test(block.text.slice(target.start, target.end))) {
+    if (target.start < start || target.end > end || /[[\]*_`<>]/.test(block.text.slice(target.start, target.end))) {
       throw invalid('修改范围不能超出当前句或覆盖复杂格式');
     }
     originalSelection = { uid: selected.uid, start: selected.start, end: selected.end,

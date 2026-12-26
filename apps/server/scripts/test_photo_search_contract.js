@@ -185,8 +185,8 @@ test('generic single-person photos use an exact usable-face count, never literal
     const count = queries.find(query => query.sql.startsWith('SELECT COUNT(*) AS total'));
     assert.match(count.sql, /SELECT COUNT\(\*\) FROM photo_faces pf_count/);
     assert.match(count.sql, /pf_count\.organization_id = p\.organization_id/);
-    assert.match(count.sql, /JSON_CONTAINS\(p.tags, '\"单人\"'\)/);
-    assert.match(count.sql, /JSON_CONTAINS\(p.tags, '\"多人\"'\)/);
+    assert.match(count.sql, /JSON_CONTAINS\(p.tags, '"单人"'\)/);
+    assert.match(count.sql, /JSON_CONTAINS\(p.tags, '"多人"'\)/);
     assert.match(count.sql, /legacy_blocked/);
     assert.match(count.sql, /\) = \?/);
     assert.ok(count.params.includes(1));

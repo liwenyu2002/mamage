@@ -124,7 +124,7 @@ function parseWhisperTimestamp(value) {
 function cleanTranscriptText(value) {
   return String(value || '')
     .replace(/\s+/g, ' ')
-    .replace(/^\s*[\[（(](?:blank[_\s-]*audio|music|silence|静音)[\]）)]\s*$/i, '')
+    .replace(/^\s*[[（(](?:blank[_\s-]*audio|music|silence|静音)[\]）)]\s*$/i, '')
     .trim();
 }
 

@@ -63,7 +63,7 @@ function subject(name) {
 
 // 只解析标题或导语的主活动，过滤往届回顾、报名、分会场、发布信息及区间日期。
 function eventClaim(raw, heading) {
-  let text = compact(raw).replace(/^[【\[][^】\]]{1,12}[】\]]|^.{1,10}[|｜]/, '').replace(/[。！!]+$/, '');
+  let text = compact(raw).replace(/^[【[][^】\]]{1,12}[】\]]|^.{1,10}[|｜]/, '').replace(/[。！!]+$/, '');
   if (/回顾|追溯|往届|历届|上届|上一[次届期]|上期|去年|曾于|此前|当年|以来|筹备|报名|发布|报道|消息|预告|拟于|将于|计划|分论坛|闭幕|为期|暨|[“”「」]/.test(text)) return null;
   const dates = [...text.matchAll(DATE)];
   if (dates.length > 1 || /[日号][-—~至到、]|[月日~-]\d+日至/.test(text)) return null;

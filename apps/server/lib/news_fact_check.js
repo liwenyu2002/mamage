@@ -73,9 +73,9 @@ function detectNameIssues(markdown, personNames) {
 function parseFormDate(raw) {
   if (!raw) return null;
   const s = String(raw).trim();
-  let m = s.match(/(\d{1,4})[-\/年](\d{1,2})[-\/月](\d{1,2})/);
+  let m = s.match(/(\d{1,4})[-/年](\d{1,2})[-/月](\d{1,2})/);
   if (m) return { year: +m[1], month: +m[2], day: +m[3] };
-  m = s.match(/(\d{1,4})[-\/年](\d{1,2})月?$/);
+  m = s.match(/(\d{1,4})[-/年](\d{1,2})月?$/);
   if (m) return { year: +m[1], month: +m[2] };
   m = s.match(/^(\d{4})$/);
   if (m) return { year: +m[1] };

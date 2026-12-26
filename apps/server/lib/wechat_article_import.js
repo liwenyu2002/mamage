@@ -318,7 +318,7 @@ function cleanContainer($, $container) {
 // (2) 分块后丢弃纯空白块。两处口径必须一致，否则会出现"因为只看文本判定要下钻，
 // 但下钻后又因为图片被当空块丢弃"的自相矛盾。
 function isEffectiveNode($el, $) {
-  const text = $el.text().replace(/[\s ]+/g, '');
+  const text = $el.text().replace(/\s+/g, '');
   if (text.length > 0) return true;
   if ($el.is('img') || $el.find('img').length > 0) return true;
   let hasBackgroundImage = false;

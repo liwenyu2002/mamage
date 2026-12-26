@@ -18,13 +18,13 @@ async function main() {
   assert.equal((await get('health/ready')).sandbox, true);
   let overview;
   const deadline = Date.now() + (process.argv.includes('--wait') ? 300000 : 0);
-  do {
+  for (;;) {
     overview = await get('wechat-monitor/overview');
     const pending = overview.jobs.filter(job => ['pending', 'running', 'retry'].includes(job.status) && ['fetch', 'analyze', 'summarize'].includes(job.kind));
     if (!pending.length || Date.now() >= deadline) break;
     console.log(JSON.stringify({ waitingForExistingQueue: true, accounts: overview.accounts.map(account => ({ name: account.name, articles: account.articleCount, analyzed: account.analyzedCount })), pending }));
     await delay(15000);
-  } while (true);
+  }
   assert.equal(overview.accounts.length, 2);
   const articles = [];
   for (let page = 1; page <= 100; page++) {

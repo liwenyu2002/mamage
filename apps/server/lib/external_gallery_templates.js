@@ -4,7 +4,7 @@ const OpenAI = require('openai');
 const { pool } = require('../db');
 const { parsePublicHttpsUrl, openPublicHttps, readLimitedText } = require('./public_remote_fetch');
 
-const SAFE_SELECTOR = /^[\w.#\[\]="' >_-]{1,160}$/;
+const SAFE_SELECTOR = /^[\w.#[\]="' >_-]{1,160}$/;
 const IMAGE_ATTRS = new Set(['src', 'data-src', 'data-original', 'data-url', 'data-lazy-src', 'data-image']);
 
 function routeKey(url) {

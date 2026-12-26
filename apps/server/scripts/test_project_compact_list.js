@@ -14,7 +14,7 @@ const workspaceAccess = require('../lib/workspace_access');
 async function fixture(t) {
   const sql = new DatabaseSync(':memory:');
   sql.function('SUBSTRING_INDEX', (value, delimiter, count) => value.split(delimiter).slice(0, count).join(delimiter));
-  sql.function('REGEXP', (pattern, value) => Number(new RegExp(pattern.replaceAll('[[:space:]]', '\s')).test(value)));
+  sql.function('REGEXP', (pattern, value) => Number(new RegExp(pattern.replaceAll('[[:space:]]', '\\s')).test(value)));
   sql.function('JSON_TYPE', input => typeof JSON.parse(input) === 'string' ? 'STRING' : 'ARRAY');
   sql.function('JSON_UNQUOTE', input => typeof JSON.parse(input) === 'string' ? JSON.parse(input) : input);
   sql.function('JSON_CONTAINS', (input, value) => Number(JSON.parse(input)?.includes(JSON.parse(value)) || false));
@@ -106,6 +106,9 @@ async function fixture(t) {
 
 test('紧凑列表读取本页可见计数、保留旧响应与封面排序，禁止权限及缓存回退', async t => {
   const f = await fixture(t);
+  const whitespace = f.sql.prepare("SELECT ? REGEXP '^[[:space:]]+$' AS matched");
+  assert.equal(whitespace.get(' \t\n').matched, 1);
+  assert.equal(whitespace.get('ss').matched, 0);
   const legacy = await f.list('full', { compact: false });
   const readStart = f.reads.length;
   const compact = await f.list('full');

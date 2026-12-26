@@ -470,7 +470,7 @@ function normalizeArray(value) {
 
 function cleanTag(value) {
   const tag = String(value || '')
-    .replace(/[\[\]{}"']/g, '')
+    .replace(/[[\]{}"']/g, '')
     .replace(/[，,。；;：:]/g, '')
     .trim();
   if (!tag) return '';

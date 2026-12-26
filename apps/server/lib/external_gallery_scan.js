@@ -42,7 +42,7 @@ function photoPlusAssetQuality(value) {
   const url = new URL(asset);
   let processing = `${url.pathname} ${url.searchParams.get('x-oss-process') || ''}`;
   try { processing = decodeURIComponent(processing); } catch (_) { /* preserve malformed percent literals */ }
-  return /(?:watermark[\/,]|[-:]wm[-:])/i.test(processing)
+  return /(?:watermark[/,]|[-:]wm[-:])/i.test(processing)
     ? 'watermarked_original_view' : 'original_view';
 }
 

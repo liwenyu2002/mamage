@@ -123,7 +123,7 @@ function normalizedList(value, max = 8, itemLimit = 32) {
       const raw = item && typeof item === 'object'
         ? (item.name || item.label || item.text || item.value || '')
         : item;
-      return cleanText(raw, itemLimit).replace(/[\[\]{}"']/g, '');
+      return cleanText(raw, itemLimit).replace(/[[\]{}"']/g, '');
     })
     .filter(Boolean))).slice(0, max);
 }
