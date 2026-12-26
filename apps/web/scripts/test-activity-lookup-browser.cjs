@@ -128,7 +128,8 @@ async function setup(page, app, allowed, { video = false } = {}) {
           if (url.searchParams.get('assetId') !== '33') errors.push('取用了错误的文章');
           return route.fulfill({ json: { text: '单篇圆桌记录', title: '春季论坛报道', url: reportUrl, hasOriginal: true } });
         }
-        return route.fulfill({ json: { text: material } });
+        const sources = [{ id: 33, title: '春季论坛报道', url: reportUrl }];
+        return route.fulfill({ json: url.searchParams.has('catalog') ? { sources } : { text: material, sources } });
       }
       if (p.endsWith('/events/26/material')) return route.fulfill({ json: { text: '' } });
       errors.push('未预期的调用 ' + p);
@@ -338,7 +339,8 @@ async function verifyReportLookup(page, { calls, revokeAlbum, handoffChecks, pho
 
   const expectedMaterial = [original, handoffParagraphs[1], reportUrl].join('\n\n');
   assert.equal(await field.inputValue(), expectedMaterial);
-  assert.deepEqual(handoffChecks, [null, 'matches', 'matches', handoffVersion]);
+  assert.deepEqual(handoffChecks.slice(0, 2), [null, 'matches']);
+  assert.deepEqual(handoffChecks.slice(2).sort(), [handoffVersion, 'matches'].sort());
   assert.deepEqual(photoReads, [[102, 101, 103, 104, 105], [102, 101]]);
   const readDraft = text => Object.values(localStorage).map(raw => {
     try { return JSON.parse(raw); } catch { return null; }
@@ -423,8 +425,12 @@ async function verifyWriter(page, { calls }) {
   await byReport.fill('圆桌交流');
   await byReport.press('Enter');
   await preview.first().click();
-  await page.getByText(material, { exact: true }).waitFor();
+  const showAll = button(page, '预览全部要点');
+  await showAll.waitFor();
   assert.deepEqual(calls.slice(-2), [['/search', '圆桌交流'], ['/events/24/material', null]]);
+  assert.equal(await page.getByText(material, { exact: true }).count(), 0);
+  await showAll.click();
+  await page.getByText(material, { exact: true }).waitFor();
   await checkWidth(page.getByRole('dialog', { name: '预览活动资料' }));
   assert.equal(await field.inputValue(), original);
   await page.keyboard.press('Escape');
@@ -457,6 +463,9 @@ async function verifyMaterialBoundary(page) {
     await page.getByText(`${prefix.length} 字 / ${limit}`, { exact: true }).waitFor();
     await button(page, '取用活动资料').click();
     await page.getByRole('article', { name: '春季论坛', exact: true }).getByRole('button', { name: '预览资料' }).click();
+    // The one-click action itself must enforce the limit when no preview was loaded.
+    if (excess) await button(dialog, '追加到写作材料').click();
+    else await button(dialog, '预览全部要点').click();
     await dialog.getByText(material, { exact: true }).waitFor();
     const expected = excess ? '超出 1 字，请先选择一篇报道' : `追加后 ${limit} / ${limit} 字`;
     const count = dialog.locator('.activity-lookup-count');

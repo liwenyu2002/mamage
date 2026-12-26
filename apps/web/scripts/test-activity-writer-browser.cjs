@@ -119,9 +119,10 @@ async function verify(browser, app, width) {
         const assetId = url.searchParams.get('assetId');
         const ifVersion = url.searchParams.get('ifVersion');
         if (url.searchParams.get('versioned') !== '1') errors.push('资料请求缺少版本协商');
-        if (url.searchParams.get('sources') === '1') return route.fulfill({ json: {
-          text: '两篇报道要点', sources: [{ id: 123, title: '论坛报道'.repeat(30), channel: '官网', stale: true }, { id: 124, title: '次日报道' }],
-        } });
+        if (url.searchParams.get('sources') === '1') {
+          const sources = [{ id: 123, title: '论坛报道'.repeat(30), channel: '官网', stale: true }, { id: 124, title: '次日报道' }];
+          return route.fulfill({ json: url.searchParams.has('catalog') ? { sources } : { text: '两篇报道要点', sources } });
+        }
         if (assetId === '124') return route.fulfill({ json: { text: summary, title: '次日报道', hasOriginal: false } });
         if (assetId === '123') {
           const preview = changed ? {
@@ -243,14 +244,30 @@ async function verify(browser, app, width) {
   assert.equal(await partial.getByText('开场.JPG', { exact: true }).count(), 0);
   assert.equal(await partial.getByText('会务相册 · 开幕', { exact: true }).count(), 0);
   assert.equal(await dialog.getByText(/刊用需核对报道配图/).count(), 1);
+  const beforeCatalog = calls.length;
   await button(full, '预览资料').click();
-  await dialog.getByText('两篇报道要点').waitFor();
+  await range.waitFor();
+  assert.deepEqual(calls.slice(beforeCatalog), [materialPath + '?versioned=1&sources=1&catalog=1']);
+  assert.equal(await dialog.getByText('两篇报道要点').count(), 0);
   assert.equal(await dialog.getByText(/刊用需核对报道配图/).count(), 1);
   assert.equal(await dialog.getByText('覆盖所选 2 / 2 张照片', { exact: true }).count(), 1);
   assert.equal(await range.getByRole('option', { name: '活动全部要点' }).count(), 1);
   assert.equal(await range.inputValue(), '');
-  await range.selectOption('123');
+  const beforeSwitch = calls.length;
+  await page.clock.install();
+  await page.clock.pauseAt(new Date(Date.now() + 1000));
+  for (const value of ['123', '124', '123']) {
+    await range.evaluate((select, id) => {
+      select.value = id;
+      select.dispatchEvent(new Event('change', { bubbles: true }));
+    }, value);
+    await page.clock.runFor(30);
+  }
+  assert.deepEqual(calls.slice(beforeSwitch), [], 'each intermediate selection stays local');
+  await page.clock.runFor(120);
+  await page.clock.resume();
   await dialog.getByText(original, { exact: true }).waitFor();
+  assert.deepEqual(calls.slice(beforeSwitch), [article], 'rapid A → B → A issues one full-text request');
   assert.ok(await append.isDisabled());
   const multipleAlbums = dialog.getByRole('region', { name: '本册匹配照片' });
   await button(multipleAlbums, '同时选用本册匹配照片').click();
@@ -314,7 +331,12 @@ async function verify(browser, app, width) {
   await excerpt.waitFor({ state: 'hidden' });
   await dialog.getByText(/已选摘录/).waitFor();
   pending = Promise.withResolvers();
+  const versionRead = page.waitForRequest(request => request.url().includes('ifVersion=' + originalVersion));
+  const matchRead = page.waitForResponse(response => response.url().includes('/article-photos?cached=1&assetId=123'));
+  const beforeConfirmation = photoReads.length;
   await append.click();
+  await Promise.all([versionRead, matchRead]);
+  assert.equal(photoReads.length, beforeConfirmation, 'match and version overlap, originals wait for both');
   await button(dialog, '正在核对资料…').waitFor();
   await field.evaluate(el => {
     Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(el, '其他操作刚追加的材料');

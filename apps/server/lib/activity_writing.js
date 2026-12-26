@@ -84,9 +84,11 @@ async function material(db, ctx, eventId, query = {}) {
     ? query.ifVersion : null;
   const event = await activities.getEvent(db, ctx, eventId);
   if (assetId === null) {
-    const linked = await dao.linkedSources(db, ctx.scope, event.id);
+    const catalogOnly = query.catalog === '1';
+    const linked = await dao.linkedSources(db, ctx.scope, event.id, { catalogOnly });
     const sources = linked.map(({ id, title, url, channel, publishedAt, stale }) =>
       ({ id, title, url, channel, publishedAt, stale: Boolean(stale) }));
+    if (catalogOnly) return { sources };
     const text = materialText(event, linked);
     if (!versioned) return { text, sources };
     const version = hash([event.id, text, sources]);

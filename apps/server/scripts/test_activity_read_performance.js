@@ -249,6 +249,41 @@ test('archive image lookup preserves legacy albums without unit bindings', activ
   await assert.rejects(activities.articleImage(db, legacy, 1, 8, hash(image)), { code: 'ACTIVITY_NOT_FOUND' });
 }));
 
+test('the material catalog omits archived content and every request rechecks event access', async () => {
+  let allowed = true;
+  const seeded = Array.from({ length: 100 }, (_, index) => ({
+    id: index + 1, title: '报道 ' + index, url: 'https://fixture.invalid/' + index,
+    channel: '其他', publishedAt: '2026-01-01', stale: 0,
+  }));
+  const { conn, reads } = measure({ async query(sql, params) {
+    if (sql.includes('AS bindingCount')) return [allowed
+      ? [{ eventId: 10, eventName: '活动', id: 1, name: '相册', bindingCount: 1 }]
+      : []];
+    assert.match(sql, /a.state='linked'/);
+    assert.deepEqual(params, [ctx.scope, 10]);
+    return [/a\.summary/.test(sql) ? seeded.map(source => ({
+      ...source, state: 'linked', summary: '原稿要点'.repeat(225),
+    })) : seeded];
+  } });
+  const query = { sources: '1', versioned: '1' };
+  const catalog = await material(conn, ctx, 10, { ...query, catalog: '1' });
+  assert.deepEqual(catalog, { sources: seeded.map(source => ({ ...source, stale: false })) });
+  assert.doesNotMatch(reads.at(-1).sql, /a\.summary|plain_text|\.blocks/);
+  const entire = await material(conn, ctx, 10, query);
+  assert.ok(entire.text.includes('原稿要点'));
+  assert.deepEqual(entire.sources, catalog.sources);
+  const catalogBytes = Buffer.byteLength(JSON.stringify(catalog));
+  const fullBytes = Buffer.byteLength(JSON.stringify(entire));
+  assert.ok(catalogBytes * 10 < fullBytes);
+  console.log('100 reports: source catalog %d bytes, complete material %d bytes', catalogBytes, fullBytes);
+  assert.deepEqual(reads.map(row => row.rows), [1, 100, 1, 100]);
+
+  allowed = false;
+  await assert.rejects(material(conn, ctx, 10, { ...query, catalog: '1' }), { code: 'ACTIVITY_NOT_FOUND' });
+  await assert.rejects(material(conn, ctx, 10, query), { code: 'ACTIVITY_NOT_FOUND' });
+  assert.deepEqual(reads.slice(-2).map(row => row.rows), [0, 0], 'revocation never reads the source or material rows');
+});
+
 test('material version confirmation keeps permissions and skips the full selected archive on a hit', activityDbTest, () => sandbox(async (db, base) => {
   await db.query(`INSERT INTO activity_events(id,scope_key,name,created_by) VALUES (10,'10:20','活动',7);
     INSERT INTO activity_albums(event_id,project_id) VALUES (10,1)`);

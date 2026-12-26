@@ -29,10 +29,11 @@ const texts = `c.plain_text AS archiveText, r.plain_text AS revisionText,
 // Select JSON only for the legacy fallback. Conditional requests compare its
 // digest alongside the ordinary text hashes without transferring the blocks.
 const legacyDigest = `IF(${recoverable},SHA2(CONCAT(SHA2(c.blocks,256),SHA2(r.blocks,256)),256),NULL) AS legacyDigest`;
-const materialFields = `a.id, a.title, a.source_url AS url, a.channel, a.summary,
-    DATE_FORMAT(a.published_at,'%Y-%m-%d') AS publishedAt, a.state,
+const sourceFields = `a.id, a.title, a.source_url AS url, a.channel,
+    DATE_FORMAT(a.published_at,'%Y-%m-%d') AS publishedAt,
     ((a.article_id IS NOT NULL AND NOT (a.revision_id <=> m.current_revision_id))
       OR (ir.asset_id IS NOT NULL AND NOT (ir.version <=> ia.version))) AS stale`;
+const materialFields = sourceFields + ', a.summary, a.state';
 const reviewJoins = `LEFT JOIN activity_intel_reviews ir ON ir.asset_id=a.id
     LEFT JOIN activity_intel_articles ia ON ia.id=ir.intel_id AND ia.scope_key=e.scope_key`;
 
@@ -52,11 +53,11 @@ async function confirmedMaterial(db, scope, eventId, assetId, { digestOnly = fal
   return rows[0];
 }
 
-async function linkedSources(db, scope, eventId, { assetIds, limit } = {}) {
+async function linkedSources(db, scope, eventId, { assetIds, limit, catalogOnly = false } = {}) {
   if (assetIds && !assetIds.length) return [];
   const filter = assetIds ? ' AND a.id IN (?)' : '';
   const max = limit === undefined ? '' : ' LIMIT ?';
-  const [rows] = await db.query(`SELECT ${materialFields} ${confirmed} ${reviewJoins}
+  const [rows] = await db.query(`SELECT ${catalogOnly ? sourceFields : materialFields} ${confirmed} ${reviewJoins}
     WHERE ${linked}${filter} ORDER BY a.published_at DESC,a.id DESC${max}`,
     [scope, eventId, ...(assetIds ? [assetIds] : []), ...(limit === undefined ? [] : [limit])]);
   return rows;

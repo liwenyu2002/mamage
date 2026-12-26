@@ -14,6 +14,7 @@ import { parseRecordId } from './utils/recordId';
 import './ActivityLookup.css';
 
 const REPORT_PREVIEW_LIMIT = 24;
+const SOURCE_SWITCH_DELAY = 120;
 const SEARCH_MODES = [{ value: 'events', label: '按活动名' }, { value: 'search', label: '按报道' }];
 
 function ReportLink({ title, url }) {
@@ -138,7 +139,7 @@ export default function ActivityLookup({ scope, onSearch, initialQuery = '', int
     ? { id: parseRecordId(intent.eventId), name: intent.name || '活动报道', assetId: parseRecordId(intent.assetId),
       albums: [{ projectId: intent.projectId }] }
     : null);
-  const [sources, setSources] = React.useState([]);
+  const [catalog, setCatalog] = React.useState(null);
   const [checking, setChecking] = React.useState(false);
   const [excerptDraft, setExcerptDraft] = React.useState(null);
   const [excerptOpen, setExcerptOpen] = React.useState(false);
@@ -182,49 +183,98 @@ export default function ActivityLookup({ scope, onSearch, initialQuery = '', int
     return () => controller.abort();
   }, [mode, search, byPhoto, photos, archiveResults, headers]);
 
+  const eventId = selected?.id;
   const assetId = selected?.assetId;
-  const path = selected && `/events/${selected.id}/material?versioned=1&${assetId ? `assetId=${assetId}` : 'sources=1'}`;
+  const path = eventId && '/events/' + eventId + '/material?versioned=1&' + (assetId ? 'assetId=' + assetId : 'sources=1');
   React.useEffect(() => {
-    if (!selected) return;
-    if (!selected.id || (direct && !assetId)) {
+    if (!eventId || direct) return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    activityRequest('/events/' + eventId + '/material?versioned=1&sources=1&catalog=1', { signal, headers }).then(data => {
+      if (signal.aborted) return;
+      setCatalog(data);
+      // Older servers may ignore catalog=1 and return the complete preview.
+      if (typeof data.text === 'string') setPreview(data);
+    }, error => {
+      if (!signal.aborted) setCatalog({ error: error.message || '报道目录加载失败，请重试' });
+    });
+    return () => controller.abort();
+  }, [eventId, direct, headers]);
+
+  React.useEffect(() => {
+    if (!direct && !assetId) return;
+    if (!eventId || !assetId) {
       setPreview({ error: '报道链接无效，请重新选择' });
       return;
     }
     const controller = new AbortController();
     const { signal } = controller;
-    activityRequest(path, { signal, headers }).then(data => {
-      if (signal.aborted) return;
-      if (!assetId) setSources(data.sources || []);
-      setPreview(data);
+    const load = () => activityRequest(path, { signal, headers }).then(data => {
+      if (!signal.aborted) setPreview(data);
     }, error => {
       if (!signal.aborted) setPreview({ error: error.message || '资料加载失败，请重试' });
     });
-    return () => controller.abort();
-  }, [selected, path, direct, assetId, headers]);
+    // Keep navigation to one specific report immediate. In the chooser,
+    // let rapid option changes settle before starting a full-text request.
+    const timer = direct ? null : setTimeout(load, SOURCE_SWITCH_DELAY);
+    if (direct) void load();
+    return () => {
+      clearTimeout(timer);
+      controller.abort();
+    };
+  }, [eventId, path, direct, assetId, headers]);
 
   // A link may have been removed or its confirmed version replaced during preview.
-  async function confirmAppend() {
-    if (confirmation.current || !suffix || overLimit) return;
+  async function confirmAppend(previewOnly = false) {
+    if (confirmation.current || (!canUseAll && (!suffix || overLimit))) return;
     const controller = new AbortController();
+    const { signal } = controller;
+    const options = { signal, headers };
     confirmation.current = controller;
     setChecking(true);
     setAppendError('');
     try {
+      const ids = chosenPhotos?.ids || [];
+      const projectId = chosenPhotos?.projectId;
+      const verifyPath = preview?.version ? path + '&ifVersion=' + encodeURIComponent(preview.version) : path;
+      const [latest, matching] = await Promise.all([
+        activityRequest(verifyPath, options),
+        ids.length ? readActivityPhotoMatches(projectId, assetId, options).catch(error => ({ error })) : null,
+      ]);
+      if (signal.aborted) return;
+      if (latestDraft.current.headers !== headers) {
+        setAppendError('当前工作空间已变化，请重新打开资料');
+        return;
+      }
+      const unchanged = preview?.version && latest.unchanged === true;
+      if (preview && !preview.error && !unchanged && (latest.text !== preview.text || latest.title !== preview.title || latest.url !== preview.url ||
+          latest.stale !== preview.stale || latest.hasOriginal !== preview.hasOriginal || latest.partial !== preview.partial ||
+          (preview.version && (latest.version || ids.length) && latest.version !== preview.version))) {
+        if (!assetId) setCatalog({ sources: latest.sources || [] });
+        setPreview({ ...latest, changed: true });
+        return;
+      }
+      const confirmed = unchanged ? preview : latest;
+      const addition = suffix || (confirmed.text?.trim() ? separator + confirmed.text : '');
+      if (previewOnly || !addition || materialLength + addition.length > materialLimit) {
+        setPreview(confirmed);
+        return;
+      }
       let additions = [];
-      if (chosenPhotos?.ids.length) {
+      if (ids.length) {
         try {
-          const options = { signal: controller.signal, headers };
-          const { projectId, ids } = chosenPhotos;
-          const current = await readActivityPhotoMatches(projectId, assetId, options);
+          if (matching.error) throw matching.error;
           const picked = new Set(ids);
-          const currentOrder = current.ids.filter(id => picked.has(id));
+          const currentOrder = matching.ids.filter(id => picked.has(id));
           if (currentOrder.length !== ids.length || currentOrder.some((id, index) => id !== ids[index])) {
             throw Error('本册匹配已变化，请重新选择照片');
           }
+          // Read the selected originals under the current grant only after
+          // both the archived version and the ordered matches have passed.
           additions = await readActivityMatchedPhotos(projectId, ids, options);
           if (additions.length !== ids.length) throw Error('部分照片已不可用，请重新选择');
         } catch (error) {
-          if (!controller.signal.aborted) {
+          if (!signal.aborted) {
             setPhotoDraft(null);
             resetPhotos();
             setAppendError(error.message || '本册匹配照片无法复核，请重新选择');
@@ -232,18 +282,7 @@ export default function ActivityLookup({ scope, onSearch, initialQuery = '', int
           return;
         }
       }
-      const verifyPath = preview.version ? `${path}&ifVersion=${encodeURIComponent(preview.version)}` : path;
-      const latest = await activityRequest(verifyPath, { signal: controller.signal, headers });
-      if (controller.signal.aborted) return;
-      const unchanged = preview.version && latest.unchanged === true;
-      if (!unchanged && (latest.text !== preview.text || latest.title !== preview.title || latest.url !== preview.url ||
-          latest.stale !== preview.stale || latest.hasOriginal !== preview.hasOriginal || latest.partial !== preview.partial ||
-          (preview.version && (latest.version || additions.length) && latest.version !== preview.version))) {
-        if (!assetId) setSources(latest.sources || []);
-        setPreview({ ...latest, changed: true });
-        return;
-      }
-      const confirmed = unchanged ? preview : latest;
+      if (signal.aborted) return;
       const selectedSources = assetId ? [{ id: assetId, url: confirmed.url }] : confirmed.sources || [];
       if (latestDraft.current.headers !== headers) {
         setAppendError('当前工作空间已变化，请重新打开资料');
@@ -253,16 +292,17 @@ export default function ActivityLookup({ scope, onSearch, initialQuery = '', int
         setAppendError('写作材料已变化，请核对后重新追加');
         return;
       }
-      const accepted = latestDraft.current.onAppend(suffix, selectedSources.map(source => ({
-        eventId: selected.id, assetId: source.id, url: source.url,
+      const accepted = latestDraft.current.onAppend(addition, selectedSources.map(source => ({
+        eventId, assetId: source.id, url: source.url,
       })), additions);
       if (accepted !== false) onClose();
       else setAppendError('稿件或配图数量已变化，请核对后重新追加');
     } catch (error) {
-      if (!controller.signal.aborted) setPreview({ error: error.message || '资料已不可用，请重新选择' });
+      if (!signal.aborted) setPreview({ error: error.message || '资料已不可用，请重新选择' });
     } finally {
       if (confirmation.current === controller) confirmation.current = null;
-      if (!controller.signal.aborted) setChecking(false);
+      if (!signal.aborted) setChecking(false);
+      controller.abort();
     }
   }
 
@@ -288,12 +328,15 @@ export default function ActivityLookup({ scope, onSearch, initialQuery = '', int
 
   function backToResults() {
     setAppendError('');
-    setSources([]);
+    setCatalog(null);
     setSelected(null);
     setPreview(null);
     focusAfterRender(() => document.getElementById(`activity-preview-${selected.id}`));
   }
 
+  const sources = catalog?.sources || [];
+  const loading = direct || assetId ? !preview : !catalog;
+  const canUseAll = !assetId && !direct && (!preview || preview.error) && sources.length > 0;
   const text = preview?.text;
   const separator = materialLength ? '\n\n' : '';
   const fullLength = materialLength + separator.length + (text?.length || 0);
@@ -317,8 +360,8 @@ export default function ActivityLookup({ scope, onSearch, initialQuery = '', int
           : `追加后 ${total} / ${materialLimit} 字`}
     </span>}
     {direct ? <Button onClick={onClose}>取消</Button> : <Button disabled={checking} onClick={backToResults}>返回选择</Button>}
-    <Button type="primary" disabled={!suffix || overLimit || checking}
-      onClick={confirmAppend}>{checking ? '正在核对资料…' : '追加到写作材料'}</Button>
+    <Button type="primary" disabled={(!canUseAll && !suffix) || overLimit || checking}
+      onClick={() => confirmAppend()}>{checking ? '正在核对资料…' : '追加到写作材料'}</Button>
   </>;
 
   if (reader) return <AlbumArticleReader {...reader} locateMatchedPhotos onWrite={onWrite} />;
@@ -326,7 +369,7 @@ export default function ActivityLookup({ scope, onSearch, initialQuery = '', int
   return <><Modal visible lockBackground className="activity-lookup"
     title={selected ? '预览活动资料' : writing ? '取用活动资料' : '按报道找相册'}
     onCancel={onClose} footer={footer || null}>
-    {selected ? <section className="activity-lookup-preview" aria-busy={!preview}>
+    {selected ? <section className="activity-lookup-preview" aria-busy={loading || checking}>
       <h3 tabIndex={-1} ref={previewHeading}>{selected.name}</h3>
       {selected.date && <time className="activity-lookup-meta" dateTime={selected.date}>{selected.date}</time>}
       {byPhoto && <>
@@ -353,10 +396,11 @@ export default function ActivityLookup({ scope, onSearch, initialQuery = '', int
           {preview.stale && ' · 原文已更新，使用确认时的版本'}</p>
       </>}
       {preview?.changed && <p role="alert">资料已变化，请重新核对后追加</p>}
-      {!preview ? <p role="status">正在加载已确认资料…</p>
-        : preview.error ? <p role="alert">{preview.error}</p>
+      {loading ? <p role="status">正在加载已确认资料…</p>
+        : (preview?.error || catalog?.error) ? <p role="alert">{preview?.error || catalog?.error}</p>
         : text?.trim() ? <p className="activity-lookup-text">{text}</p>
-          : <p role="status">暂无已确认资料可追加</p>}
+          : canUseAll ? <Button size="small" disabled={checking} onClick={() => confirmAppend(true)}>预览全部要点</Button>
+            : <p role="status">暂无已确认资料可追加</p>}
       {appendError && <p role="alert">{appendError}</p>}
       {body && <div className="activity-lookup-actions">
         <Button size="small" disabled={checking} onClick={() => setExcerptOpen(true)}>选段追加</Button>
