@@ -4,8 +4,8 @@ export const startExternalImport = (data) => request('/api/external-imports/jobs
   method: 'POST', data, timeoutMs: 20000,
 });
 
-export const listExternalImports = (projectId, signal) => request('/api/external-imports/jobs', {
-  data: { projectId }, signal, timeoutMs: 15000, retryGateway: true,
+export const listExternalImports = (projectId, signal, view) => request('/api/external-imports/jobs', {
+  data: { projectId, view }, signal, timeoutMs: 15000, retryGateway: true,
 });
 
 export const getExternalImport = (jobId, signal) => request(`/api/external-imports/jobs/${jobId}`, {

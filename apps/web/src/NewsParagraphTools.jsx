@@ -4,6 +4,7 @@ import './NewsParagraphTools.css';
 import { Button } from './ui';
 import { IconChevronRight, IconSparkleAI } from './ui/icons';
 import { request } from './services/request';
+import { pollEditorJob } from './services/editorJobPolling';
 
 function readSaved(key) {
   try {
@@ -48,26 +49,18 @@ export default function NewsParagraphTools({ markdown, form, confirmedNames, int
   }, [open, markdown, sources]);
   React.useEffect(() => {
     if (!pending) return;
-    const controller = new AbortController();
-    let timer;
-    const poll = async () => {
-      try {
-        if (!document.hidden) {
-          const job = await request(pending.jobId ? `/api/ai/news/jobs/${pending.jobId}`
-            : `/api/ai/news/rewrites/${pending.clientRequestId}`, { signal: controller.signal });
-          if (controller.signal.aborted) return;
-          if (job.status === 'succeeded' && typeof job.result?.markdown === 'string') {
-            setProposal({ ...pending, proposal: job.result.markdown }); setPending(null); setOpen(true); setError(''); return;
-          }
-          if (['failed', 'cancelled'].includes(job.status)) {
-            setError(job.error || '局部改写未完成，原文已保留'); setPending(null); return;
-          }
-        }
-      } catch (e) { if (!controller.signal.aborted && !(e.status === 404 && !pending.jobId)) setError(e.message || '正在恢复任务状态'); }
-      if (!controller.signal.aborted) timer = setTimeout(poll, document.hidden ? 10000 : 2000);
-    };
-    void poll();
-    return () => { controller.abort(); clearTimeout(timer); };
+    const path = pending.jobId ? `/api/ai/news/jobs/${pending.jobId}` : `/api/ai/news/rewrites/${pending.clientRequestId}`;
+    return pollEditorJob(path, {
+      skipHidden: true,
+      onResult(result) {
+        if (typeof result?.markdown !== 'string') return false;
+        setProposal({ ...pending, proposal: result.markdown }); setPending(null); setOpen(true); setError(''); return true;
+      },
+      onFailed(error) { setError(error || '局部改写未完成，原文已保留'); setPending(null); },
+      onError(error) {
+        if (error.status !== 404 || pending.jobId) setError(error.message || '正在恢复任务状态');
+      },
+    });
   }, [pending]);
   const selected = report?.paragraphs?.find(item => item.id === selectedId) || report?.paragraphs?.[0];
   const submitSnapshot = async snapshot => {

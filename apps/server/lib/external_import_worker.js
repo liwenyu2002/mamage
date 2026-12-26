@@ -145,10 +145,10 @@ async function importItem(job, item) {
   const attribution = sourceAttribution(job, item);
   const nextKeys = upload.buildObjectKeys(job.project_id, item.filename, '', 'image', job.unit_id);
   const keys = await withTransaction(pool, conn => prepareImportAttempt(conn, { job, item, keys: nextKeys, attribution }));
-  if (!keys) return false;
+  if (!keys) return { needsThrottle: false };
   const needsCleanup = Boolean(keys.retiredKeys?.length);
   if (needsCleanup) await storage.deleteObjects(keys.retiredKeys).catch(() => null);
-  if (keys.skipped) return needsCleanup;
+  if (keys.skipped) return { needsThrottle: needsCleanup };
   item.object_key = keys.originalKey;
   let insertedId = keys.photoId;
   let thumb = null;
@@ -178,7 +178,7 @@ async function importItem(job, item) {
     }
     setImmediate(() => upload.appendPhotoIdToProjectBestEffort(job.project_id, insertedId).catch(() => null));
   } catch (err) { console.warn('[external-import] post-upload dispatch failed:', err?.message); }
-  return true;
+  return { needsThrottle: true };
 }
 
 async function scanJob(job, shouldStop, lock = null) {
@@ -284,9 +284,9 @@ async function runJob(job, lock = null) {
         continue;
       }
       item.attempt_count = Number(item.attempt_count) + 1;
-      let needsPause = true;
+      let needsThrottle = true;
       try {
-        needsPause = await importItem(job, item);
+        ({ needsThrottle } = await importItem(job, item));
       } catch (err) {
         const code = failureCode(err);
         const rateLimited = code === 'SOURCE_RATE_LIMIT';
@@ -305,7 +305,7 @@ async function runJob(job, lock = null) {
         }
         if (retry) await sleep(1000 * item.attempt_count);
       }
-      if (needsPause) {
+      if (needsThrottle) {
         localItems = 0;
         await sleep(ITEM_PAUSE_MS);
       } else {

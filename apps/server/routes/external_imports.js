@@ -1,9 +1,9 @@
 const express = require('express');
 const { pool } = require('../db');
 const { requirePermission, hasPermissionForUserId } = require('../lib/permissions');
-const { requireProjectAccess, resolveWorkspace, sendWorkspaceError } = require('../lib/workspace_access');
+const { requireProjectAccess, resolveWorkspace, sendWorkspaceError, WorkspaceAccessError } = require('../lib/workspace_access');
 const { buildMediaUrl } = require('../lib/media_access');
-const { createJob } = require('../lib/external_import_jobs');
+const { createJob, resumeJob } = require('../lib/external_import_jobs');
 const importDao = require('../lib/queries/external_imports');
 const worker = require('../lib/external_import_worker');
 
@@ -90,12 +90,6 @@ async function findJob(req, id) {
   return { job, access: await jobAccess(req, job) };
 }
 
-const RESUMABLE = new Set(['cancelled', 'paused', 'completed_with_errors']);
-
-function notResumable() {
-  return Object.assign(new Error('当前任务无需继续'), { status: 409, code: 'JOB_NOT_RESUMABLE' });
-}
-
 router.post('/jobs', requirePermission('upload.photo'), async (req, res) => {
   const projectId = validId(req.body?.projectId);
   if (!projectId) return res.status(400).json({ error: 'INVALID_PROJECT', message: '请选择目标相册' });
@@ -112,7 +106,13 @@ router.get('/jobs', requirePermission('photos.view'), async (req, res) => {
   try {
     const access = await permissions(req, projectId);
     const scope = { projectId, ownPhotosOnly: access.ownPhotosOnly, userId: access.workspaceUserId };
-    const rows = await importDao.listProjectJobs(pool, scope);
+    const view = req.query.view;
+    const sourceAccess = { ownPhotosOnly: Boolean(scope.ownPhotosOnly), canSeeUrl: access.canSeeUrl };
+    if (view === 'jobs') {
+      const rows = await importDao.listProjectJobs(pool, scope);
+      return res.json({ jobs: rows.map(row => serializeJob(row, access)), sourceAccess });
+    }
+    const rows = view === 'sources' ? null : await importDao.listProjectJobs(pool, scope);
     const sourceKey = `${projectId}:${access.organizationId}:${scope.ownPhotosOnly ? scope.userId : 'all'}`;
     const sourceRows = await sharePendingRead(sourceReads, sourceKey, () => importDao.listAttributedSources(pool, scope));
     const sources = sourceRows.map((row) => {
@@ -124,7 +124,8 @@ router.get('/jobs', requirePermission('photos.view'), async (req, res) => {
         startedAt: row.started_at, photoCount: Number(row.photo_count),
       };
     });
-    return res.json({ jobs: rows.map((row) => serializeJob(row, access)), sources });
+    if (view === 'sources') return res.json({ sources, sourceAccess });
+    return res.json({ jobs: rows.map(row => serializeJob(row, access)), sources });
   } catch (err) { return handleError(res, err); }
 });
 
@@ -195,43 +196,17 @@ router.post('/jobs/:id/resume', requirePermission('photos.view'), async (req, re
   const id = validId(req.params.id);
   if (!id) return res.status(400).json({ error: 'INVALID_JOB' });
   try {
-    // Gate unauthorized callers before taking locks, then repeat the checks on the transaction connection.
-    const initial = await importDao.findJob(pool, id);
-    if (!initial) throw Object.assign(new Error('转存任务不存在'), { status: 404 });
-    const initialAccess = await jobAccess(req, initial, pool, { includeSourceUrl: false });
-    await requireProjectAccess(req, initial.project_id, 'upload');
-    if (!initialAccess.canAdmin && Number(initial.requested_by) !== Number(req.user.id)) {
-      return res.status(403).json({ error: 'FORBIDDEN' });
-    }
-    if (!RESUMABLE.has(initial.status)) throw notResumable();
-
-    const conn = await pool.getConnection();
-    try {
-      await conn.beginTransaction();
-      // Ingestion takes the same job-to-project lock order.
-      const job = await importDao.findJob(conn, id, { forUpdate: true });
-      if (!job) throw Object.assign(new Error('转存任务不存在'), { status: 404 });
-      await importDao.lockProject(conn, job.project_id);
-      const currentRequest = Object.assign(Object.create(req), { workspace: null });
-      const access = await jobAccess(currentRequest, job, conn, { includeSourceUrl: false });
-      const project = await requireProjectAccess(currentRequest, job.project_id, 'upload', conn);
-      if (!access.canAdmin && Number(job.requested_by) !== Number(req.user.id)) {
+    await resumeJob(id, async (job, db) => {
+      const beforeLock = db === pool;
+      const currentRequest = beforeLock ? req : Object.assign(Object.create(req), { workspace: null });
+      const access = await jobAccess(currentRequest, job, db, { includeSourceUrl: false });
+      const project = await requireProjectAccess(currentRequest, job.project_id, 'upload', db);
+      if (!access.canAdmin && Number(job.requested_by) !== Number(access.userId)) {
+        if (beforeLock) throw new WorkspaceAccessError('FORBIDDEN');
         throw Object.assign(new Error('没有继续转存权限'), { status: 403, code: 'FORBIDDEN' });
       }
-      if (Number(project.organization_id) !== Number(job.organization_id)
-          || Number(project.unit_id || 0) !== Number(job.unit_id || 0)) {
-        throw Object.assign(new Error('相册工作区已变更'), { status: 409, code: 'PROJECT_CHANGED' });
-      }
-      if (!RESUMABLE.has(job.status)) throw notResumable();
-      const others = await importDao.findConflictingJobs(conn, { projectId: job.project_id, jobId: id });
-      if (others.length) throw Object.assign(new Error('当前相册已有其他转存任务'), { status: 409 });
-      if (!await importDao.requeueJob(conn, id)) throw notResumable();
-      await importDao.resetFailedItems(conn, id);
-      await conn.commit();
-    } catch (err) {
-      await conn.rollback().catch(() => null);
-      throw err;
-    } finally { conn.release(); }
+      return project;
+    });
     worker.wake();
     return res.json({ ok: true });
   } catch (err) { return handleError(res, err); }

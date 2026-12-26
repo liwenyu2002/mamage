@@ -3,6 +3,7 @@ import { createClientRequestId } from './utils/clientRequestId';
 import { Button, TextArea } from './ui';
 import { IconSparkleAI, IconClose } from './ui/icons';
 import { request } from './services/request';
+import { pollEditorJob } from './services/editorJobPolling';
 import { revisionSource, revisionPhotoReferences, applyRevision, revisionTarget, contextualRevisionTarget, requiresExactSelection, revisionContinuation, REVISION_ACTIONS } from './utils/newsRevision';
 import { contentSignature } from './utils/wechatWorkflow';
 import { floatingPosition } from './utils/newsEditorSelection';
@@ -120,42 +121,32 @@ export default function NewsDraftChat({ article, storageKey, disabled, onApply, 
   }, [pending, proposal, context, question, remember]);
   React.useEffect(() => {
     if (!pending || submitting) return undefined;
-    const controller = new AbortController();
-    let timer, misses = 0;
-    const poll = async () => {
-      try {
-        const response = await request(`/api/wechat-compositions/revision/${pending.clientRequestId}`, { signal: controller.signal });
-        if (controller.signal.aborted) return;
-        if (response.status === 'succeeded' && response.result?.plan) {
-          if (response.result.plan.questions?.length) {
-            setQuestion(response.result.plan.questions.join('\n'));
-            setPending(null); setProposal(null); setError(''); return;
-          }
-          let result;
-          try { result = applyRevision(pending.working || pending.base, response.result.plan); }
-          catch (failure) { setError(failure.message); setPending(null); return; }
-          let continuationTarget = null, continuationError = '';
-          try { continuationTarget = revisionContinuation(pending, response.result.plan, result); }
-          catch (failure) { continuationError = failure.message; }
-          setProposal({ ...result, base: pending.base, instruction: pending.instruction, mode: pending.mode, target: pending.target,
-            anchor: pending.anchor, label: pending.label,
-            highlight: pending.highlight,
-            changes: response.result.plan.blocks.filter(block => pending.source.blocks.find(old => old.uid === block.uid)?.text !== block.text)
-              .map(block => ({ ...block, original: pending.source.blocks.find(old => old.uid === block.uid)?.text || '' })),
-            continuationTarget, continuationError }); setPending(null); setError(''); return;
+    return pollEditorJob(`/api/wechat-compositions/revision/${pending.clientRequestId}`, {
+      onResult(result) {
+        const plan = result?.plan;
+        if (!plan) return false;
+        if (plan.questions?.length) {
+          setQuestion(plan.questions.join('\n'));
+          setPending(null); setProposal(null); setError(''); return true;
         }
-        if (['failed', 'cancelled'].includes(response.status)) { setError(response.error || '改稿未完成，原稿已保留'); setPending(null); return; }
-        misses = 0;
-      } catch (failure) {
-        if (controller.signal.aborted) return;
-        if ([401, 403].includes(failure.status)) { setError('无法读取此账号或空间的改稿任务'); return; }
-        if (failure.status === 404 && ++misses >= 3) { setError('任务尚未确认，可重试提交同一条要求'); return; }
-        setError('正在重新连接，原稿已保留');
-      }
-      if (!controller.signal.aborted) timer = setTimeout(poll, document.hidden ? 10000 : 2000);
-    };
-    poll();
-    return () => { controller.abort(); clearTimeout(timer); };
+        let revised;
+        try { revised = applyRevision(pending.working || pending.base, plan); }
+        catch (failure) { setError(failure.message); setPending(null); return true; }
+        let continuationTarget = null, continuationError = '';
+        try { continuationTarget = revisionContinuation(pending, plan, revised); }
+        catch (failure) { continuationError = failure.message; }
+        setProposal({ ...revised, base: pending.base, instruction: pending.instruction, mode: pending.mode, target: pending.target,
+          anchor: pending.anchor, label: pending.label, highlight: pending.highlight,
+          changes: plan.blocks.filter(block => pending.source.blocks.find(old => old.uid === block.uid)?.text !== block.text)
+            .map(block => ({ ...block, original: pending.source.blocks.find(old => old.uid === block.uid)?.text || '' })),
+          continuationTarget, continuationError });
+        setPending(null); setError(''); return true;
+      },
+      onFailed(error) { setError(error || '改稿未完成，原稿已保留'); setPending(null); },
+      onForbidden: () => setError('无法读取此账号或空间的改稿任务'),
+      onMissingReceipt: () => setError('任务尚未确认，可重试提交同一条要求'),
+      onError: () => setError('正在重新连接，原稿已保留'),
+    });
   }, [pending, epoch, submitting]);
   const submit = async snapshot => {
     if (busy.current || disabled) return;

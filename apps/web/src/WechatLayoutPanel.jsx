@@ -4,6 +4,7 @@ import DOMPurify from 'dompurify';
 import { Button, Modal, TextArea, SegmentedControl } from './ui';
 import { IconSparkleAI, IconChevronLeft } from './ui/icons';
 import { request } from './services/request';
+import { pollEditorJob } from './services/editorJobPolling';
 import { THEME_PRESETS, WECHAT_THEMES, BUILTIN_BLOCKS_BY_ID, applyBlock } from './wechat/themes';
 import { normalizeLayoutLibrary, templateLayout, captureStyleSource, buildStyleTrial, mergeContentIntoLayout, layoutArtwork, materializeLayout } from './utils/wechatWorkflow';
 import { docToHtml, docToPlainText } from './wechat/docModel';
@@ -153,39 +154,27 @@ export default function WechatLayoutPanel({ headers, confirmed, current, existin
       remember(null);
       return undefined;
     }
-    const controller = new AbortController();
-    let timer, misses = 0;
-    const poll = async () => {
-      try {
-        const response = await request(`/api/wechat-compositions/layout/${pending.clientRequestId}`, { signal: controller.signal, headers });
-        if (controller.signal.aborted) return;
-        if (response.status === 'succeeded' && response.result?.plan) {
-          const library = await request('/api/wechat-style/blocks', { signal: controller.signal, headers });
-          if (controller.signal.aborted) return;
-          const plan = { ...response.result.plan, imageLayout: pending.imageLayout || 'auto' };
-          const normalized = normalizeLayoutLibrary(library.blocks || []);
-          const result = { plan, library: normalized, assets: pending.assets, brandSetId: pending.brandSetId, source: pending.confirmed.source,
-            confirmedSignature: pending.confirmed.signature, at: Date.now() };
-          setFinished(result);
-          try { if (finishedKey) localStorage.setItem(finishedKey, JSON.stringify(result)); }
-          catch { setError('排版已完成，但本机未能保存。请在离开前试排'); }
-          remember(null);
-          return;
-        }
-        if (['failed', 'cancelled'].includes(response.status)) {
-          setError(response.error || 'AI 排版未完成，原稿已保留'); remember(null); return;
-        }
-        misses = 0;
-      } catch (failure) {
-        if (controller.signal.aborted) return;
-        if ([401, 403].includes(failure.status)) { setError('账号或空间已变化，无法读取此排版任务'); return; }
-        if (failure.status === 404 && ++misses >= 3) { setError('尚未确认任务是否提交。可重试同一任务，不会重复创建。'); return; }
-        setError('暂时无法读取排版状态，后台任务仍保留');
-      }
-      if (!controller.signal.aborted) timer = setTimeout(poll, document.hidden ? 10000 : 2000);
-    };
-    poll();
-    return () => { controller.abort(); clearTimeout(timer); };
+    return pollEditorJob(`/api/wechat-compositions/layout/${pending.clientRequestId}`, {
+      headers,
+      async onResult(result, signal) {
+        if (!result?.plan) return false;
+        const library = await request('/api/wechat-style/blocks', { signal, headers });
+        if (signal.aborted) return true;
+        const plan = { ...result.plan, imageLayout: pending.imageLayout || 'auto' };
+        const normalized = normalizeLayoutLibrary(library.blocks || []);
+        const receipt = { plan, library: normalized, assets: pending.assets, brandSetId: pending.brandSetId, source: pending.confirmed.source,
+          confirmedSignature: pending.confirmed.signature, at: Date.now() };
+        setFinished(receipt);
+        try { if (finishedKey) localStorage.setItem(finishedKey, JSON.stringify(receipt)); }
+        catch { setError('排版已完成，但本机未能保存。请在离开前试排'); }
+        remember(null);
+        return true;
+      },
+      onFailed(error) { setError(error || 'AI 排版未完成，原稿已保留'); remember(null); },
+      onForbidden: () => setError('账号或空间已变化，无法读取此排版任务'),
+      onMissingReceipt: () => setError('尚未确认任务是否提交。可重试同一任务，不会重复创建。'),
+      onError: () => setError('暂时无法读取排版状态，后台任务仍保留'),
+    });
     // pending is an immutable request snapshot, so a changed brief never changes an in-flight job.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [pending, epoch, jobKey, submitting, headers]);

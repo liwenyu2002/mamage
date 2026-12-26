@@ -3,7 +3,10 @@ const { requireProjectAccess } = require('./workspace_access');
 const { parsePhotoPlusUrl } = require('./external_gallery_scan');
 const { parseAlltuuUrl } = require('./external_gallery_alltuu');
 const { parsePublicHttpsUrl } = require('./public_remote_fetch');
+const { withTransaction } = require('./db_transaction');
+const importDao = require('./queries/external_imports');
 const PENDING_IMPORT_TITLE_KEY = '_pendingExternalImportTitle';
+const RESUMABLE = new Set(['cancelled', 'paused', 'completed_with_errors']);
 
 function sourceFromUrl(rawUrl) {
   const photoPlus = parsePhotoPlusUrl(rawUrl);
@@ -62,6 +65,40 @@ async function createJob(req, projectId, rawUrl) {
     await conn.rollback().catch(() => null);
     throw err;
   } finally { conn.release(); }
+}
+
+function notResumable() {
+  return Object.assign(new Error('当前任务无需继续'), { status: 409, code: 'JOB_NOT_RESUMABLE' });
+}
+
+async function requireResumeJob(db, id, options) {
+  const job = await importDao.findJob(db, id, options);
+  if (!job) throw Object.assign(new Error('转存任务不存在'), { status: 404 });
+  return job;
+}
+
+async function resumeJob(id, authorize) {
+  // Reject unauthorized requests before taking locks, then reauthorize using the transaction connection.
+  const initial = await requireResumeJob(pool, id);
+  await authorize(initial, pool);
+  if (!RESUMABLE.has(initial.status)) throw notResumable();
+
+  await withTransaction(pool, async conn => {
+    // Ingestion takes the same job-to-project lock order.
+    const job = await requireResumeJob(conn, id, { forUpdate: true });
+    await importDao.lockProject(conn, job.project_id);
+    const project = await authorize(job, conn);
+    if (Number(project.organization_id) !== Number(job.organization_id)
+        || Number(project.unit_id || 0) !== Number(job.unit_id || 0)) {
+      throw Object.assign(new Error('相册工作区已变更'), { status: 409, code: 'PROJECT_CHANGED' });
+    }
+    if (!RESUMABLE.has(job.status)) throw notResumable();
+    const others = await importDao.findConflictingJobs(conn, { projectId: job.project_id, jobId: id });
+    if (others.length) throw Object.assign(new Error('当前相册已有其他转存任务'), { status: 409 });
+    const requeued = (await importDao.requeueJob(conn, id)) === 1;
+    if (!requeued) throw notResumable();
+    await importDao.resetFailedItems(conn, id);
+  });
 }
 
 function cleanSectionName(value, fallback) {
@@ -149,4 +186,4 @@ async function ingestBatch(job, photos, info = {}) {
   } finally { conn.release(); }
 }
 
-module.exports = { PENDING_IMPORT_TITLE_KEY, sourceFromUrl, insertJob, createJob, updateImportMetadata, ingestBatch };
+module.exports = { PENDING_IMPORT_TITLE_KEY, sourceFromUrl, insertJob, createJob, resumeJob, updateImportMetadata, ingestBatch };

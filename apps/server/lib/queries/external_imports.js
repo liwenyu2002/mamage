@@ -1,5 +1,5 @@
 // 外部导入任务（external_import_jobs / external_import_items）dao。
-// 权限判定与错误码留在 routes/external_imports.js。
+// 权限与业务状态由路由和业务层判定。
 async function findJob(db, jobId, { forUpdate = false } = {}) {
   const [rows] = await db.query(
     `SELECT * FROM external_import_jobs WHERE id = ? LIMIT 1${forUpdate ? ' FOR UPDATE' : ''}`, [jobId]);
@@ -109,7 +109,7 @@ async function requeueJob(conn, jobId) {
     `UPDATE external_import_jobs SET status = 'queued', cancel_requested = 0, retry_after = NULL,
        scan_status = IF(scan_status = 'completed', 'completed', 'pending'), scan_error_code = NULL,
        finished_at = NULL WHERE id = ? AND status IN ('cancelled', 'paused', 'completed_with_errors')`, [jobId]);
-  return result.affectedRows === 1;
+  return Number(result.affectedRows);
 }
 
 module.exports = {
