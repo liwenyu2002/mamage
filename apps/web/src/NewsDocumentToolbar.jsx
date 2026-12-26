@@ -49,7 +49,7 @@ export default function NewsDocumentToolbar({
       {onCheck && <Button size="small" theme="borderless" onClick={onCheck}
         aria-label="核对当前稿" loading={checking} disabled={busy || empty}>核对<span className="news-copy-label-long">当前稿</span></Button>}
       <TransferManuscript source={channel} home={home} content={content} photos={photos} note={note}
-        disabled={busy || (empty && !note?.photos.length)} onTransfer={onTransfer} />
+        disabled={busy} onTransfer={onTransfer} />
       {note && <DeliveryButton key={channel} note={note} workspaceId={workspaceId} platform={channel} />}
       {channel === 'wechat_article' && <Button size="small" type="primary" disabled={busy || empty}
         onClick={onCompose}>确认内容，选择样式</Button>}

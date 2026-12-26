@@ -22,7 +22,7 @@ function load(filename) {
   return instance.exports;
 }
 
-const { normalizeManuscriptHandoff } = load('src/utils/manuscriptHandoff.js');
+const { manuscriptTopics, normalizeManuscriptHandoff } = load('src/utils/manuscriptHandoff.js');
 const { freezeContent } = load('src/utils/wechatWorkflow.js');
 const { editorDocument, editorPhotoGroups } = load('src/utils/newsEditorModel.js');
 const photo = (id, fields = {}) => ({ id, url: `/api/image/${id}.jpg`, ...fields });
@@ -112,4 +112,12 @@ test('caption edits and explicit removals survive a social cover change and retu
   assert.deepEqual(first.photos.map(p => [p.id, p.caption]), [[2, '甲 & 乙 [对话]'], [1, '']]);
   const second = normalizeManuscriptHandoff({ photos: first.photos, deliveryPhotoIds: [1, 2], appendUnplaced: true });
   assert.deepEqual(imageCards(second).map(p => [p.photoId, p.caption]), [[1, ''], [2, '甲 & 乙 [对话]']]);
+});
+
+test('handoff topics keep the supplied order, with an explicit empty list overriding legacy metadata', () => {
+  const legacy = { extra: { hashtags: ['旧话题'] } };
+  assert.deepEqual(manuscriptTopics(legacy), ['旧话题']);
+  assert.deepEqual(manuscriptTopics({ ...legacy, hashtags: ['第二话题', '第一话题'] }), ['第二话题', '第一话题']);
+  assert.deepEqual(manuscriptTopics({ ...legacy, hashtags: [] }), []);
+  assert.equal(manuscriptTopics({}), undefined);
 });

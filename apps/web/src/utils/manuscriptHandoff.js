@@ -1,9 +1,31 @@
-import { articleImages, changeArticleBlock, resolveNewsPhotos } from './newsArticle';
+import { articleBodyMarkdown, articleImages, changeArticleBlock, resolveNewsPhotos } from './newsArticle';
 import { getPhotoId } from './photoMedia';
 import {
   indexArticlePhotoReferences, NEWS_PHOTO_LIMIT, newsPhotoUrls, normalizeNewsPhoto, withArticleDescriptions,
 } from './newsPhotoSelection';
 import { parseRecordId } from './recordId';
+import { newsPlainText } from './newsPlainText';
+import { topicNames } from './socialNote';
+
+export function manuscriptTopics(draft) {
+  // An explicit empty list overrides older metadata after the author removes all topics.
+  const topics = Array.isArray(draft.hashtags) ? draft.hashtags : draft.extra?.hashtags;
+  return Array.isArray(topics) ? topicNames(topics) : undefined;
+}
+
+export function manuscriptMaterialText(draft) {
+  return [draft.title, draft.plain ? draft.text ?? draft.markdown
+    : newsPlainText(articleBodyMarkdown(draft.markdown, draft.title))].filter(Boolean).join('\n\n');
+}
+
+export function manuscriptAvailability(draft) {
+  const material = Boolean(manuscriptMaterialText(draft).trim());
+  const gallery = Boolean(draft.photos?.length);
+  const topics = draft.target === 'social' && Boolean(manuscriptTopics(draft)?.length);
+  const inlineImages = draft.target === 'article' && !material && !gallery &&
+    articleImages(draft.markdown).some(({ href }) => /^(?:https?:\/\/|\/[^/])/i.test(href || ''));
+  return { material, edit: material || gallery || topics || inlineImages };
+}
 
 export function plainTextToManuscriptMarkdown(text) {
   return text.replace(/[\\`*_[\]<>~|!&]/g, '\\$&')

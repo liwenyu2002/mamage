@@ -11,6 +11,7 @@ import { getComposition, saveComposition } from './services/wechatCompositionSer
 import './newsWriter.css';
 import WechatLayoutPanel from './WechatLayoutPanel';
 import { ManuscriptChoice, materialText } from './NewsIntake';
+import { manuscriptTopics } from './utils/manuscriptHandoff';
 import WechatDraftBackups from './WechatDraftBackups';
 import { RestoredLayoutDraft } from './wechat/useComposerDraftQueue';
 
@@ -127,8 +128,9 @@ export default function WechatWorkspaceWriting({ currentUser, workspaceId, view,
       const sourceMaterial = mode === 'material' ? materialText(draft) : '';
       if (sourceMaterial.length > 20000) { Toast.warning('材料超过 20000 字，请先精简或直接编辑'); return false; }
       const photos = draft.photos || [];
+      const hashtags = manuscriptTopics(draft);
       const wechat = { title: draft.title || '', markdownText: draft.markdown, manual: true, photos,
-        extra: draft.extra || {}, generatedHtml: '', factCheck: null };
+        extra: { ...draft.extra, ...(hashtags && { hashtags }) }, generatedHtml: '', factCheck: null };
       return openArticle({
         channelContent: mode === 'edit' ? { wechat_article: wechat } : {},
         formValues: { ...(draft.asDocument ? draft.formValues : {}), ...(mode === 'material' ? { sourceMaterial } : {}) },

@@ -3,7 +3,7 @@ import { FileInput, PenLine, ArrowRightLeft } from 'lucide-react';
 import { Button, Modal, Toast } from './ui';
 import { CHANNELS, isSocialChannel, MEDIA_STUDIO_PLATFORMS } from './utils/mediaPlatforms';
 import { articleBodyMarkdown } from './utils/newsArticle';
-import { normalizeManuscriptHandoff, plainTextToManuscriptMarkdown } from './utils/manuscriptHandoff';
+import { manuscriptAvailability, manuscriptMaterialText, manuscriptTopics, normalizeManuscriptHandoff, plainTextToManuscriptMarkdown } from './utils/manuscriptHandoff';
 import { newsPlainText } from './utils/newsPlainText';
 import './NewsIntake.css';
 
@@ -99,13 +99,12 @@ function ManuscriptPreview({ body }) {
 export function ManuscriptChoice({ draft, incoming, busy, hasDraft, material = '', onUse, close, selectedPhotos, workspaceId, saveError }) {
   const [matches, setMatches] = React.useState(() => new Map());
   const Review = draft.review?.Review;
-  const textOnlyEmpty = !draft.title?.trim() && !draft.markdown.trim();
-  const materialEmpty = draft.plain
-    ? !draft.title?.trim() && !(draft.text ?? draft.markdown).trim()
-    : textOnlyEmpty;
+  const availability = React.useMemo(() => manuscriptAvailability(draft), [draft]);
+  const canEdit = availability.edit || matches.size > 0;
+  const hashtags = manuscriptTopics(draft);
   const omitted = (draft.omittedImages || 0) - matches.size;
   const take = mode => {
-    if (busy) return;
+    if (busy || !(mode === 'material' ? availability.material : canEdit)) return;
     if (!Review) {
       if (onUse(draft, mode) !== false) close();
       return;
@@ -115,13 +114,16 @@ export function ManuscriptChoice({ draft, incoming, busy, hasDraft, material = '
     const doc = draft.review.apply(ids);
     const converted = normalizeManuscriptHandoff({ markdown: doc.markdown, photos: confirmed });
     if (!converted.ok) { Toast.warning(converted.message); return; }
-    if (onUse({ name: draft.name, title: doc.title, markdown: converted.markdown, photos: converted.photos }, mode) !== false) close();
+    const confirmedDraft = { name: draft.name, title: doc.title, markdown: converted.markdown, photos: converted.photos };
+    const confirmedAvailability = manuscriptAvailability(confirmedDraft);
+    if (!(mode === 'material' ? confirmedAvailability.material : confirmedAvailability.edit)) return;
+    if (onUse(confirmedDraft, mode) !== false) close();
   };
   return <Modal visible title={incoming ? `取用${incoming.name}稿件` : '导入文稿'} width={528} onCancel={close}
       footer={<div className="news-import-actions">
         <Button theme="borderless" onClick={close}>取消</Button>
-        <Button disabled={busy || materialEmpty} onClick={() => take('material')}>{material.trim() ? '追加为材料' : '用作材料'}</Button>
-        <Button type="primary" disabled={busy || (textOnlyEmpty && !draft.photos?.length && !matches.size)} onClick={() => take('edit')}>{hasDraft ? '替换本稿' : '直接编辑'}</Button>
+        <Button disabled={busy || !availability.material} onClick={() => take('material')}>{material.trim() ? '追加为材料' : '用作材料'}</Button>
+        <Button type="primary" disabled={busy || !canEdit} onClick={() => take('edit')}>{hasDraft ? '替换本稿' : '直接编辑'}</Button>
       </div>}>
       <div className="news-import-preview">
         <strong>{draft.title || draft.name}</strong>
@@ -132,6 +134,7 @@ export function ManuscriptChoice({ draft, incoming, busy, hasDraft, material = '
           有 {draft.tableLayoutWarnings} 个表格的行列或合并布局无法完整导入。已按原顺序保留可读取的内容，请核对。
         </span>}
         <ManuscriptPreview body={draft.text ?? draft.markdown} />
+        {hashtags?.length > 0 && <span>带入话题：{hashtags.join('、')}</span>}
         {Review && <Review images={draft.review.images} workspaceId={workspaceId} selectedPhotos={selectedPhotos}
           matches={matches} onChange={setMatches} />}
         {omitted > 0 && <span>{Review ? `未确认的 ${omitted} 张配图将略过。` : `已略过 ${omitted} 张文档配图，可从相册重新选图。`}</span>}
@@ -142,62 +145,75 @@ export function ManuscriptChoice({ draft, incoming, busy, hasDraft, material = '
     </Modal>;
 }
 
-export function TransferManuscript({ source, home, content, note, photos, onTransfer, disabled }) {
-  const [open, setOpen] = React.useState(false);
-  if (!onTransfer) return null;
-  const transfer = destination => {
-    const social = isSocialChannel(source);
-    const text = social ? note.text : articleBodyMarkdown(content.markdownText, content.title);
-    const name = CHANNELS.find(item => item.key === source)?.name || '当前';
-    if (destination.editor === 'video') {
-      const excerpt = social ? text : newsPlainText(text);
-      if (!excerpt.trim()) { Toast.info('文稿没有可取用的正文'); return; }
-      if (onTransfer(destination, { title: social ? note.title : content.title, text: excerpt, name, takenAt: Date.now() })) setOpen(false);
-      return;
-    }
-    const socialDestination = isSocialChannel(destination.key);
-    const addGalleryBlocks = social && !socialDestination;
-    // Only transfer published pictures. A source album can still hold images
-    // which an editor deliberately removed from the document.
-    const converted = normalizeManuscriptHandoff({
-      markdown: addGalleryBlocks ? plainTextToManuscriptMarkdown(text) : social ? '' : text,
-      photos: social ? note.photos : content.photos,
-      selectedPhotos: photos,
-      deliveryPhotoIds: social ? content.extra?.deliveryPhotoIds ?? note.photos.map(p => p.id) : [],
-      appendUnplaced: addGalleryBlocks,
-      reportUnlinkedImages: !social && source !== 'wechat_article' && socialDestination,
-    });
-    if (!converted.ok) { Toast.warning(converted.message); return; }
-    const title = social ? note.title : content.title || '';
-    const hashtags = note ? note.hashtags : content.extra?.hashtags;
-    const markdown = social && socialDestination ? text : converted.markdown;
-    const hasTopics = socialDestination && hashtags?.length;
-    if (!title.trim() && !converted.photos.length && !hasTopics &&
-        !(social ? text.trim() : newsPlainText(markdown))) {
-      Toast.info('没有可转入的正文或图库配图');
-      return;
-    }
-    const article = {
-      title, markdown, photos: converted.photos, name, unlinkedImages: converted.unlinkedImages,
+const videoDestination = MEDIA_STUDIO_PLATFORMS.find(item => item.editor === 'video');
+const destinationType = channel => channel.editor === 'video' ? 'video' : isSocialChannel(channel.key) ? 'social' : 'article';
+
+function prepareTransfer({ source, content, note, photos, open }) {
+  // The layout editor serializes its canvas lazily. Keep that work outside its typing path.
+  if (!open && content.read) return null;
+  const social = Boolean(note);
+  const title = (social ? note.title : content.title) || '';
+  if (!open && (title.trim() || note?.text.trim())) return null;
+  const text = social ? note.text : articleBodyMarkdown(content.markdownText, title);
+  const excerpt = social ? text : newsPlainText(text);
+  if (!open && excerpt.trim()) return null;
+  const hashtags = manuscriptTopics(note || content);
+
+  const name = CHANNELS.find(item => item.key === source)?.name || '当前';
+  const options = {
+    photos: social ? note.photos : content.photos,
+    selectedPhotos: photos,
+    deliveryPhotoIds: social ? content.extra?.deliveryPhotoIds ?? note.photos.map(p => p.id) : [],
+    reportUnlinkedImages: !social && source !== 'wechat_article',
+  };
+  const gallery = normalizeManuscriptHandoff({ ...options, markdown: social ? '' : text });
+  const article = social ? normalizeManuscriptHandoff({
+    ...options, markdown: plainTextToManuscriptMarkdown(text), appendUnplaced: true,
+  }) : gallery;
+  function prepare(target, converted) {
+    if (!converted.ok) return { error: converted.message };
+    const draft = {
+      target, title, markdown: social && target === 'social' ? text : converted.markdown,
+      photos: converted.photos, name, unlinkedImages: target === 'social' ? converted.unlinkedImages : undefined,
       text, plain: social, hashtags,
     };
-    if (onTransfer(destination, article)) setOpen(false);
+    return manuscriptAvailability(draft).edit ? { draft } : null;
+  }
+  return {
+    article: prepare('article', article),
+    social: prepare('social', gallery),
+    video: excerpt.trim() ? { draft: { title, text: excerpt, name } } : null,
   };
+}
+
+export function TransferManuscript({ source, home, content, note, photos, onTransfer, disabled }) {
+  const [open, setOpen] = React.useState(false);
+  const destinations = [...CHANNELS.filter(item => item.key !== home && item.key !== source), videoDestination];
+  const prepared = React.useMemo(() => onTransfer && (!disabled || open)
+    ? prepareTransfer({ source, content, note, photos, open })
+    : null, [source, content, note, photos, open, onTransfer, disabled]);
+  if (!onTransfer) return null;
+  const available = prepared ? destinations.filter(item => prepared[destinationType(item)]) : destinations;
+  function transfer(destination) {
+    const option = prepared?.[destinationType(destination)];
+    if (disabled || !option) return;
+    if (option.error) { Toast.warning(option.error); return; }
+    const draft = destination.editor === 'video' ? { ...option.draft, takenAt: Date.now() } : option.draft;
+    if (onTransfer(destination, draft)) setOpen(false);
+  }
   return <>
     <Button size="small" theme="borderless" className="news-tool-secondary" title="转到其他平台" aria-label="转到其他平台"
-      icon={<ArrowRightLeft size={16} />} disabled={disabled} onClick={() => setOpen(true)}><span>转到其他平台</span></Button>
+      icon={<ArrowRightLeft size={16} />} disabled={disabled || !available.length} onClick={() => setOpen(true)}><span>转到其他平台</span></Button>
     {open && <Modal visible title="选一个编辑台" width={414} onCancel={() => setOpen(false)} footer={null}>
       <div className="news-transfer-list">
-        <p>图文稿可带上文字和配图，视频文案可摘选正文。</p>
-        {CHANNELS.filter(item => item.key !== home && item.key !== source).map(item =>
-          <Button key={item.key} onClick={() => transfer(item)}>{item.name}</Button>)}
-        {(!note || note.text.trim()) &&
-          <Button onClick={() => transfer(MEDIA_STUDIO_PLATFORMS.find(item => item.editor === 'video'))}>视频发布文案</Button>}
+        {available.length ? <p>图文稿可带上文字和配图，视频文案可摘选正文。</p>
+          : <p role="status">{content.read?.().message || '当前稿件没有可转出的内容'}</p>}
+        {available.map(item => <Button key={item.key} disabled={disabled} onClick={() => transfer(item)}>
+          {item.editor === 'video' ? '视频发布文案' : item.name}
+        </Button>)}
       </div>
     </Modal>}
   </>;
 }
 
-export function materialText(draft) {
-  return [draft.title, draft.plain ? draft.text ?? draft.markdown : newsPlainText(articleBodyMarkdown(draft.markdown, draft.title))].filter(Boolean).join('\n\n');
-}
+export { manuscriptMaterialText as materialText };

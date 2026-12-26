@@ -30,7 +30,7 @@ import { isSocialChannel } from './utils/mediaPlatforms';
 import { NOTE_MODES, assignmentFor, changeNoteMode, channelSettings, resolveAssignment } from './utils/newsAssignment';
 import { socialNote, editSocialNote, socialDeliveryText } from './utils/socialNote';
 import { newsPlainText } from './utils/newsPlainText';
-import { normalizeManuscriptHandoff } from './utils/manuscriptHandoff';
+import { manuscriptTopics, normalizeManuscriptHandoff } from './utils/manuscriptHandoff';
 import { ImportManuscript, materialText } from './NewsIntake';
 import NewsSocialEditor from './NewsSocialEditor';
 import NewsDocumentToolbar from './NewsDocumentToolbar';
@@ -787,8 +787,9 @@ const NewsWriter = ({ activityIntent, incoming, onDismiss, onTransfer, initialCh
       const title = draft.title || (!draft.plain ? articleTitle(draft.markdown) : '') || '';
       const pictures = replacing || incomingPhotos.length ? incomingPhotos : selectedPhotos;
       const replaceOptions = replacing || incomingPhotos.length ? { replacingPhotos: selectedPhotos } : undefined;
+      const hashtags = manuscriptTopics(draft);
       const initial = { ...emptyChannelContent(), manual: true, title, markdownText: draft.markdown,
-        photos: pictures, extra: draft.hashtags ? { hashtags: draft.hashtags } : {} };
+        photos: pictures, extra: hashtags ? { hashtags } : {} };
       let imported = initial;
       if (social) {
         const note = socialNote(initial, key, pictures);

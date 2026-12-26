@@ -888,3 +888,99 @@ test('纯图稿可接力并保留封面和 ZIP 顺序，须确认替换，撤销
   assert.equal(await archive.file('图题.txt').async('string'), '图片/01_封面：新封面\n\n图片/02：第二张图');
   assert.ok(archive.file('图片/01_封面.png') && archive.file('图片/02.png'));
 });
+
+test('仅话题可转到社交稿，清空后备用照片与旧话题都不会恢复', async t => {
+  const note = draftWith('xiaohongshu', [testImage(7)]);
+  const content = note.channelContent.xiaohongshu;
+  Object.assign(content, { title: '', markdownText: '' });
+  content.extra.deliveryPhotoIds = [];
+  const weiboKey = draftBase + ':weibo';
+  const page = await setup(t, { drafts: [[noteKey, note]] });
+  await page.goto(origin + '/function/xiaohongshu');
+  const send = button(page, '转到其他平台');
+  await send.waitFor();
+  assert.equal(await send.isDisabled(), true);
+  const topic = textbox(page, '添加话题');
+  await topic.fill('已确认话题');
+  await topic.press('Enter');
+  await send.click();
+  const destinations = page.getByRole('dialog', { name: '选一个编辑台' });
+  assert.equal(await button(destinations, '工作简报').count(), 0);
+  assert.equal(await button(destinations, '公众号推文').count(), 0);
+  assert.equal(await button(destinations, '视频发布文案').count(), 0);
+  await button(destinations, '微博').click();
+  const incoming = page.getByRole('dialog', { name: '取用小红书笔记稿件' });
+  await incoming.getByText('带入话题：已确认话题', { exact: true }).waitFor();
+  const useMaterial = button(incoming, '用作材料');
+  assert.equal(await useMaterial.isDisabled(), true);
+  await useMaterial.dispatchEvent('click');
+  assert.equal(await incoming.isVisible(), true);
+  assert.equal(await incoming.getByText(/图库照片/).count(), 0);
+  await button(incoming, '直接编辑').click();
+  await page.reload();
+  assert.equal(await textbox(page, '微博正文').inputValue(), '');
+  await button(page, '移除话题 已确认话题').click();
+  assert.equal(await send.isDisabled(), true);
+  await send.dispatchEvent('click');
+  assert.equal(await destinations.count(), 0);
+  const read = () => page.evaluate(key => JSON.parse(localStorage.getItem(key)).channelContent.weibo, weiboKey);
+  await page.waitForFunction(key => JSON.parse(localStorage.getItem(key))?.channelContent?.weibo?.extra?.hashtags?.length === 0, weiboKey);
+  await page.reload();
+  assert.equal(await send.isDisabled(), true);
+  assert.deepEqual((await read()).extra.deliveryPhotoIds, []);
+  assert.deepEqual((await read()).extra.hashtags, []);
+});
+
+test('仅标题的新闻稿可接到简报作为稿件或写作材料，视频仍要求正文', async t => {
+  const news = draftWith('press_release');
+  news.channelContent.press_release.markdownText = '';
+  const briefKey = draftBase + ':report_brief';
+  const page = await setup(t, { drafts: [[newsKey, news]] });
+  await page.goto(origin + '/function/news');
+  await button(page, '转到其他平台').click();
+  const destinations = page.getByRole('dialog', { name: '选一个编辑台' });
+  assert.equal(await button(destinations, '视频发布文案').count(), 0);
+  await button(destinations, '工作简报').click();
+  const incoming = page.getByRole('dialog', { name: '取用新闻稿稿件' });
+  await incoming.getByText(exampleTitle, { exact: true }).waitFor();
+  await button(incoming, '用作材料').click();
+  assert.equal(await textbox(page, '写作材料').inputValue(), exampleTitle);
+  assert.equal(await textbox(page, '稿件标题').count(), 0);
+
+  await switchPlatform(page, '新闻稿', 'news');
+  await button(page, '转到其他平台').click();
+  await button(destinations, '工作简报').click();
+  await button(incoming, '直接编辑').click();
+  await page.reload();
+  assert.equal(await readTitle(page), exampleTitle);
+  const draft = await page.evaluate(key => JSON.parse(localStorage.getItem(key)).channelContent.report_brief, briefKey);
+  assert.equal(draft.markdownText, '');
+  assert.deepEqual(draft.photos, []);
+});
+
+test('小红书经公众号编辑和刷新再转微博，复制全文保留独立话题和顺序', async t => {
+  const note = draftWith('xiaohongshu');
+  note.channelContent.xiaohongshu.extra.hashtags = ['待删话题', '第二话题', '第一话题'];
+  const page = await setup(t, { drafts: [[noteKey, note]] });
+  await page.goto(origin + '/function/xiaohongshu');
+  await button(page, '移除话题 待删话题').click();
+
+  const wechat = await transfer(page, '公众号推文', 'wechat-composer', '取用小红书笔记稿件', exampleTitle, exampleText);
+  await button(wechat, '直接编辑').click();
+  const revised = '公众号编辑后补充了校友的现场交流。';
+  await (await markdownField(page)).fill(revised);
+  await page.waitForFunction(({ workflowBase, articlePrefix, revised }) => {
+    const id = JSON.parse(localStorage.getItem(workflowBase + ':active-article'));
+    return JSON.parse(localStorage.getItem(articlePrefix + id))?.channelContent?.wechat_article?.markdownText === revised;
+  }, { workflowBase, articlePrefix, revised });
+  await page.reload();
+
+  const weibo = await transfer(page, '微博', 'weibo', '取用公众号推文稿件', exampleTitle, revised);
+  await button(weibo, '直接编辑').click();
+  await page.evaluate(() => Object.defineProperty(navigator, 'clipboard', {
+    configurable: true, value: { writeText: async value => { window.copiedHandoff = value; } },
+  }));
+  await button(page, '复制全文').click();
+  const copied = await page.waitForFunction(() => window.copiedHandoff).then(result => result.jsonValue());
+  assert.equal(copied, [exampleTitle, revised, '#第二话题# #第一话题#'].join('\n\n'));
+});
