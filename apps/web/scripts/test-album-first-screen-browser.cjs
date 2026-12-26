@@ -22,9 +22,11 @@ let browser;
 before(async () => { browser = await chromium.launch(); });
 after(async () => { await browser?.close(); });
 
-async function fixture(t, { width = 1440, groups = [], workspaceDelay = 0, holdImages = false } = {}) {
+async function fixture(t, {
+  width = 1440, height = 844, groups = [], catalog = albums, folderStyle = 'glass', workspaceDelay = 0, holdImages = false,
+} = {}) {
   const mobile = width <= 430;
-  const page = await browser.newPage({ viewport: { width, height: 844 }, isMobile: mobile, hasTouch: mobile,
+  const page = await browser.newPage({ viewport: { width, height }, isMobile: mobile, hasTouch: mobile,
     reducedMotion: 'reduce', serviceWorkers: 'block' });
   let releaseImages;
   const imageGate = new Promise(resolve => { releaseImages = resolve; });
@@ -37,10 +39,10 @@ async function fixture(t, { width = 1440, groups = [], workspaceDelay = 0, holdI
   });
   page.setDefaultTimeout(10000);
   page.on('pageerror', error => errors.push(error.message));
-  await page.addInitScript(() => {
+  await page.addInitScript(style => {
     localStorage.setItem('mamage_jwt_token', 'offline-fixture');
-    localStorage.setItem('mamage-folder-style:v1:67', 'glass');
-  });
+    localStorage.setItem('mamage-folder-style:v1:67', style);
+  }, folderStyle);
   await page.route('**/*', async route => {
     const request = route.request();
     const { origin: requestedOrigin, pathname } = new URL(request.url());
@@ -68,10 +70,10 @@ async function fixture(t, { width = 1440, groups = [], workspaceDelay = 0, holdI
       return route.fulfill({ json: { enabled: true, activeUnitId: 2, units: [{ id: 2, name: '夹具工作组', role: 'editor' }] } });
     }
     if (pathname === '/api/album-desktop') return route.fulfill({ json: {
-      albums, groups, sharedAlbums: [], sharedFolders: [], canOrganize: true, workspaceRevision: 1, userRevision: 1,
+      albums: catalog, groups, sharedAlbums: [], sharedFolders: [], canOrganize: true, workspaceRevision: 1, userRevision: 1,
       preferences: { pins: [], recentItems: [], colors: {} }, scope: { userId: 67, organizationId: 1, unitId: 2 },
     } });
-    if (pathname === '/api/projects/list') return route.fulfill({ json: { list: albums, total: albums.length, hasMore: false } });
+    if (pathname === '/api/projects/list') return route.fulfill({ json: { list: catalog, total: catalog.length, hasMore: false } });
     const preview = pathname.match(/^\/api\/projects\/(\d+)\/previews$/);
     if (preview) return route.fulfill({ json: { list: Array.from({ length: 21 }, (_, i) => ({
       id: Number(preview[1]) * 100 + i, thumbUrl: `/api/image/preview-${preview[1]}-${i}.svg`,
@@ -184,3 +186,138 @@ for (const width of [390, 1440]) {
     await last.locator('img').evaluate(img => img.decode());
   });
 }
+
+
+const catalogFixture = (count, folderSize = 0) => Array.from({ length: count }, (_, index) => {
+  const id = 1001 + index;
+  const image = '/api/image/catalog-' + id + '-0.svg';
+  return { id, name: '目录相册 ' + id, count: 40, unitId: 2, image, coverThumbUrl: image,
+    ...(folderSize && { groups: ['directory-' + Math.floor(index / folderSize)] }),
+    previewImages: Array.from({ length: 4 }, (_, n) => ({
+      id: id * 10 + n, type: 'normal', thumbUrl: '/api/image/catalog-' + id + '-' + n + '.svg',
+    })),
+  };
+});
+const baselineOnly = process.env.MAMAGE_CARD_BASELINE === '1';
+
+async function cardLayout(card) {
+  return card.evaluate(node => ['.project-card__cover-image', '.project-card__thumb-grid'].map(selector => {
+    const box = node.querySelector(selector).getBoundingClientRect();
+    return [box.width, box.height];
+  }));
+}
+
+for (const width of [1440, 390]) {
+  test(`thumbnail budget keeps the album mosaic during scroll and pagination (${width}px)`, async t => {
+    const { page, hits, releaseImages } = await fixture(t, { width, height: width === 1440 ? 900 : 844,
+      catalog: catalogFixture(48), holdImages: true });
+    const requests = () => hits.filter(({ pathname }) => pathname.startsWith('/api/image/catalog-')).map(({ pathname }) => pathname);
+    const requestedAlbums = () => new Set(requests().map(url => Number(url.match(/catalog-(\d+)-/)[1])));
+    const cards = page.locator('.project-card');
+    const waitForMosaic = index => page.waitForFunction(i => {
+      const card = document.querySelectorAll('.project-card')[i];
+      const images = card && [...card.querySelectorAll('.project-card__img')];
+      return images?.length === 4 && images.every(img => img.naturalWidth > 0);
+    }, index);
+    await page.goto(origin, { waitUntil: 'domcontentloaded' });
+    await cards.nth(23).waitFor();
+    assert.equal(await cards.count(), 24);
+    const reserved = await cardLayout(cards.first());
+    releaseImages();
+    await waitForMosaic(0);
+    await page.waitForTimeout(300);
+    const visible = await cards.evaluateAll(nodes => nodes.filter(node => {
+      const box = node.getBoundingClientRect();
+      return box.bottom > 0 && box.top < innerHeight;
+    }).length);
+    const cold = requests().length;
+    const coldAlbums = requestedAlbums().size;
+    assert.deepEqual(await cardLayout(cards.first()), reserved);
+    if (!baselineOnly) {
+      assert.ok(coldAlbums <= visible + 4, 'only a small lookahead beyond the visible cards');
+      assert.ok(cold <= 4 * visible + 4, 'lookahead only fetches the next row of primary covers');
+      assert.equal(await cards.nth(23).locator('.project-card__cover-image img').getAttribute('src'), null);
+    }
+
+    await cards.nth(13).scrollIntoViewIfNeeded();
+    await waitForMosaic(13);
+    const scrolled = requests().length;
+    if (!baselineOnly) assert.ok(scrolled > cold, 'scrolling assigns source URLs to newly visible cards');
+    await cards.nth(23).scrollIntoViewIfNeeded();
+    await waitForMosaic(23);
+    const more = page.getByRole('button', { name: '加载更多', exact: true });
+    await more.click();
+    await cards.nth(47).waitFor();
+    assert.equal(await cards.count(), 48);
+    await cards.nth(24).scrollIntoViewIfNeeded();
+    await waitForMosaic(24);
+    await page.waitForTimeout(250);
+    const appended = [...requestedAlbums()].filter(id => id >= 1025).length;
+    if (!baselineOnly) assert.ok(appended > 0 && appended < 24, 'pagination must not preload another full page');
+    const firstMosaic = requests().filter(url => url.includes('catalog-1001-'));
+    await cards.first().scrollIntoViewIfNeeded();
+    await waitForMosaic(0);
+    assert.deepEqual(await cardLayout(cards.first()), reserved);
+    assert.deepEqual(requests().filter(url => url.includes('catalog-1001-')), firstMosaic, 'returning to a card keeps its loaded URLs');
+    assert.equal(hits.filter(({ pathname }) => /\/previews$/.test(pathname)).length, 0,
+      'seeded mosaics do not prefetch preview metadata without interaction');
+    t.diagnostic(JSON.stringify({ width, visible, cold, coldAlbums, scrolled, appended, layout: reserved }));
+  });
+}
+
+test('thumbnail budget retains glass folder covers and defers covers outside the viewport', async t => {
+  const groups = Array.from({ length: 16 }, (_, index) => ({
+    ...folder('directory-' + index, '目录文件夹 ' + index),
+    projectIds: Array.from({ length: 4 }, (_, n) => 1001 + index * 4 + n),
+  }));
+  const { page, hits, releaseImages } = await fixture(t, { groups, catalog: catalogFixture(64, 4), holdImages: true });
+  const covers = page.locator('.acp-collection');
+  const coverRequests = () => hits.filter(({ pathname }) => /^\/api\/image\/catalog-.*-0\.svg$/.test(pathname));
+  const hasImages = index => page.waitForFunction(i => {
+    const images = [...(document.querySelectorAll('.acp-collection')[i]?.querySelectorAll('.acp-fan-cover img') || [])];
+    return images.length === 4 && images.every(img => img.naturalWidth > 0);
+  }, index);
+  await page.goto(origin, { waitUntil: 'domcontentloaded' });
+  await covers.nth(15).waitFor();
+  const reserved = await covers.first().locator('.acp-fan-stage').boundingBox();
+  releaseImages();
+  await hasImages(0);
+  await page.waitForTimeout(300);
+  const cold = coverRequests().length;
+  if (!baselineOnly) {
+    assert.ok(cold < 64);
+    assert.equal(await covers.nth(15).locator('.acp-fan-cover img[src]').count(), 0);
+  }
+  await covers.nth(15).scrollIntoViewIfNeeded();
+  await hasImages(15);
+  if (!baselineOnly) assert.ok(coverRequests().length > cold);
+  await covers.first().scrollIntoViewIfNeeded();
+  const restored = await covers.first().locator('.acp-fan-stage').boundingBox();
+  assert.deepEqual([restored.width, restored.height], [reserved.width, reserved.height]);
+  await hasImages(0);
+  t.diagnostic(JSON.stringify({ folderCoversOnOpen: cold, folderCoversAfterScroll: coverRequests().length }));
+});
+
+
+test('thumbnail budget respects the classic folder column scroll container', async t => {
+  const count = 48;
+  const group = { ...folder('directory-0', '分栏夹具'), projectIds: Array.from({ length: count }, (_, i) => 1001 + i) };
+  const { page, hits } = await fixture(t, { groups: [group], catalog: catalogFixture(count, count), folderStyle: 'classic' });
+  await page.goto(origin, { waitUntil: 'domcontentloaded' });
+  await page.getByRole('button', { name: '浏览文件夹 分栏夹具', exact: true }).click();
+  const thumbs = page.locator('.acp-column-album-thumb img');
+  await thumbs.last().waitFor();
+  const ready = index => page.waitForFunction(i => document.querySelectorAll('.acp-column-album-thumb img')[i]?.naturalWidth > 0, index);
+  const coverRequests = () => hits.filter(({ pathname }) => /^\/api\/image\/catalog-.*-0\.svg$/.test(pathname));
+  await ready(0);
+  await page.waitForTimeout(300);
+  const cold = coverRequests().length;
+  if (!baselineOnly) {
+    assert.ok(cold < count / 2);
+    assert.equal(await thumbs.last().getAttribute('src'), null);
+  }
+  await thumbs.last().scrollIntoViewIfNeeded();
+  await ready(count - 1);
+  if (!baselineOnly) assert.ok(coverRequests().length > cold);
+  t.diagnostic(JSON.stringify({ columnCoversOnOpen: cold, columnCoversAfterScroll: coverRequests().length }));
+});

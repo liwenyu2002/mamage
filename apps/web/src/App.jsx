@@ -22,7 +22,7 @@ import { hasIamHandoff, finishIamLogin, forwardIamRootCallback } from './service
 import { hasOidcHandoff, finishOidcLogin } from './services/oidcLogin';
 import { buildAlbumUploadUrl, readAlbumUploadIntent, rememberAlbumUploadIntent, storedAlbumUploadIntent, clearAlbumUploadIntent } from './utils/albumUploadLink';
 import PrivacyPage from './PrivacyPage';
-import { fetchProjectList, createProject } from './services/projectService';
+import { fetchProjectList, createProject, startProjectGalleryOpening } from './services/projectService';
 import usePhotoSearchResults from './usePhotoSearchResults';
 import { fetchWorkspaces, setActiveWorkspace } from './services/workspaceService';
 import { resolveAssetUrl } from './services/request';
@@ -988,6 +988,32 @@ function AppSession() {
   const projectToolbar = <ProjectLibraryToolbar sort={projectSort} dateFilter={projectDateFilter}
   onSortChange={handleProjectSortSelect} onDateFilterChange={handleProjectDateFilterChange} />;
 
+  const uploadWorkspacePending = Boolean(albumUploadIntent?.unitId &&
+  Number(workspaceInfo?.activeUnitId) !== Number(albumUploadIntent.unitId));
+  const galleryOpening = React.useRef(null);
+  const galleryOpeningChecked = React.useRef(false);
+  const galleryUnit = workspaceHeaders(workspaceInfo?.activeUnitId === undefined
+    ? currentUser?.activeUnitId : workspaceInfo.activeUnitId)['x-mamage-unit-id'];
+  const openingKey = !authLoading && currentUser?.id && !personalView && currentProjectId &&
+    !isDemoPath && pageWorkspaceId !== undefined && !uploadWorkspacePending && !reviewingAlbumTransfer &&
+    routeUrl.pathname === '/' && routeUrl.searchParams.get('projectId') === String(currentProjectId)
+    ? JSON.stringify([currentProjectId, currentUser.id, stationOrganization, pageWorkspaceId, galleryUnit]) : null;
+  const openingBlocked = Boolean(routeQuery.trim() || albumUploadIntent || routeUrl.searchParams.has('upload'));
+  React.useLayoutEffect(() => () => {
+    galleryOpening.current?.cancel();
+    galleryOpening.current = null;
+    galleryOpeningChecked.current = false;
+  }, [openingKey]);
+  // Start alongside the lazy detail without changing its Suspense boundary.
+  React.useLayoutEffect(() => {
+    if (workspaceSwitching) galleryOpening.current?.cancel();
+    if (!openingKey || galleryOpeningChecked.current) return;
+    galleryOpeningChecked.current = true;
+    if (!openingBlocked && !workspaceSwitching) {
+      galleryOpening.current = startProjectGalleryOpening(currentProjectId, galleryUnit);
+    }
+  }, [openingKey, openingBlocked, workspaceSwitching, currentProjectId, galleryUnit]);
+
   if (authLoading) {
     return (
       <div style={{ width: '100%', height: '100vh', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
@@ -1028,8 +1054,6 @@ function AppSession() {
   const columnWorkspace = !personalView && folderStyle === 'classic' && !currentProjectId && selectedNav === 'projects' && !photoSearchMode && currentUser && !isDemoPath;
   const workspaceHasCreateDock = selectedNav === 'projects' && !photoSearchMode && Boolean(currentUser);
   const showCreateAlbum = !personalView && !isDemoPath && !currentProjectId && !workspaceHasCreateDock && canAll('projects.create');
-  const uploadWorkspacePending = Boolean(albumUploadIntent?.unitId &&
-  Number(workspaceInfo?.activeUnitId) !== Number(albumUploadIntent.unitId));
   const appFooter = <footer className="mamage-footer" style={{ textAlign: 'center' }}>
     MaMage 校园图库 © {new Date().getFullYear()} ·{' '}
     <button type="button" onClick={handleNavigatePrivacy}
@@ -1224,6 +1248,7 @@ function AppSession() {
           <LazyPanel title="正在加载相册">
               {uploadWorkspacePending || (!isDemoPath && pageWorkspaceId === undefined) ? <AppLoadingState title="正在打开相册" /> : <ProjectDetail
               key={`project-${currentProjectId}:${isDemoPath ? 'demo' : pageWorkspaceId ?? 'legacy'}${reviewingAlbumTransfer ? `:${route.entry.key}` : ''}`}
+              galleryOpening={galleryOpening}
               projectId={currentProjectId}
               stationSelectionRef={stationSelectionRef}
               compactHeader={albumMobileHeader}

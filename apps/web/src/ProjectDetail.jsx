@@ -425,7 +425,8 @@ function ProjectDetailInner({
   reportScope, onWriteReport,
   shareUnitId,
   albumCopyReceipt,
-  stationSelectionRef
+  stationSelectionRef,
+  galleryOpening
 }) {
   const route = useNavigation();
   const routeParams = new URL(route.url, window.location.origin).searchParams;
@@ -528,7 +529,7 @@ function ProjectDetailInner({
     reloadGalleryFromServer, refreshAfterAlbumEdit, editGalleryRows, reconcileGalleryRows, appendImportedPhotos,
     albumSearchOptions, albumSearch, hasAlbumSearch, refreshAlbumSearch, importCursorRows,
   } = useProjectDetailGallery({
-    projectId, galleryUnitId, readOnly, reviewingTransfer, searchKeywordTrimmed,
+    projectId, galleryUnitId, readOnly, reviewingTransfer, searchKeywordTrimmed, galleryOpening,
     rememberAlbumPhotos, beforePublish: beforeGalleryPublish, beforeReadSettles: beforeGalleryReadSettles, prioritizeFirstThumbnails,
   });
   const DISABLE_UPLOAD_FEATURE = readOnly || !albumReady;

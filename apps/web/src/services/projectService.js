@@ -3,6 +3,8 @@ import { request } from './request';
 import { getToken, sessionHeaders, subscribeSessionChange, tabWorkspaceHeaders } from './sessionToken';
 import { parseRecordId } from '../utils/recordId';
 
+export const PROJECT_GALLERY_TIMEOUT_MS = 12000;
+
 async function fetchLatestProjects(limit = 4) {
   return request('/api/projects', {
     method: 'GET',
@@ -62,7 +64,48 @@ function abortReason(signal) {
   return signal.reason ?? new DOMException('请求已取消', 'AbortError');
 }
 
-async function getProjectGallery(id, { onFirstPage, beforeContinuation, demo = false, includeFaces = demo, timeoutMs, signal, headers, cache } = {}) {
+function readGalleryPage(id, photoPageSize, photoCursor, { timeoutMs, signal, headers, cache }) {
+  return request(`/api/projects/${id}`, {
+    method: 'GET', data: { includeFaces: 0, photoView: 'gallery', photoPageSize, photoCursor },
+    timeoutMs, signal, headers, cache: cache ?? 'no-store',
+  });
+}
+
+// The committed album entry owns page one until the detail loader claims it.
+// Continuations, validation and publication still run in getProjectGallery.
+export function startProjectGalleryOpening(id, unit) {
+  const projectId = parseRecordId(id);
+  const token = getToken();
+  const binding = tabWorkspaceHeaders(token);
+  if (!projectId || !token || !unit || binding?.['x-mamage-unit-id'] !== unit) return null;
+
+  const controller = new AbortController();
+  const abort = () => controller.abort();
+  const headers = sessionHeaders(token, { 'x-mamage-unit-id': unit });
+  const unsubscribe = subscribeSessionChange(abort);
+  const read = readGalleryPage(projectId, 96, undefined, {
+    headers, signal: controller.signal, timeoutMs: PROJECT_GALLERY_TIMEOUT_MS,
+  }).finally(unsubscribe);
+  // A rejected page is delivered to the same error handling after the chunk loads.
+  void read.catch(() => {});
+  let claimed = false;
+  return {
+    cancel() { if (!claimed) abort(); },
+    claim(requestedId, requestedHeaders, signal) {
+      if (claimed || controller.signal.aborted || requestedId !== projectId ||
+        token !== getToken() || binding !== tabWorkspaceHeaders(token) ||
+        Object.keys(requestedHeaders).length !== Object.keys(headers).length ||
+        !Object.keys(headers).every(key => requestedHeaders[key] === headers[key])) return null;
+      claimed = true;
+      if (signal.aborted) abort();
+      else signal.addEventListener('abort', abort, { once: true });
+      return read.finally(() => signal.removeEventListener('abort', abort));
+    },
+  };
+}
+
+async function getProjectGallery(id, { onFirstPage, beforeContinuation, demo = false, includeFaces = demo,
+  timeoutMs, signal, headers, cache, opening } = {}) {
   if (demo || includeFaces) return getProjectById(id, { demo, includeFaces, timeoutMs, signal, headers, cache });
 
   const projectId = parseRecordId(id);
@@ -86,9 +129,8 @@ async function getProjectGallery(id, { onFirstPage, beforeContinuation, demo = f
   };
   function readPage(photoPageSize, photoCursor) {
     requireCurrentScope();
-    return request(`/api/projects/${id}`, {
-      method: 'GET', data: { includeFaces: 0, photoView: 'gallery', photoPageSize, photoCursor },
-      timeoutMs, signal: controller.signal, headers: fixedHeaders, cache: cache ?? 'no-store',
+    return readGalleryPage(id, photoPageSize, photoCursor, {
+      timeoutMs, signal: controller.signal, headers: fixedHeaders, cache,
     });
   }
 
@@ -108,7 +150,13 @@ async function getProjectGallery(id, { onFirstPage, beforeContinuation, demo = f
       await beforeContinuation?.(controller.signal);
       return readPage(512, cursor);
     };
-    return await Promise.race([collectProjectGallery(projectId, readPage, readContinuation, onFirstPage, requireCurrentScope), cancelled]);
+    const readFirst = () => {
+      requireCurrentScope();
+      const prepared = cache == null || cache === 'no-store'
+        ? opening?.claim(projectId, fixedHeaders, controller.signal) : null;
+      return prepared || readPage(96);
+    };
+    return await Promise.race([collectProjectGallery(projectId, readFirst, readContinuation, onFirstPage, requireCurrentScope), cancelled]);
   } finally {
     clearInterval(scopeTimer);
     unsubscribe();
@@ -118,7 +166,7 @@ async function getProjectGallery(id, { onFirstPage, beforeContinuation, demo = f
 }
 
 async function collectProjectGallery(projectId, readFirstPage, readContinuation, onFirstPage, requireCurrentScope) {
-  const detail = await readFirstPage(96);
+  const detail = await readFirstPage();
   requireCurrentScope();
   // Older backends ignore the pagination query and return the full album.
   if (!Object.hasOwn(detail ?? {}, 'photoPage')) return detail;

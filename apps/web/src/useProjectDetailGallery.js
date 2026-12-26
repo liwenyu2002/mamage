@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { getProjectGallery } from './services/projectService';
+import { getProjectGallery, PROJECT_GALLERY_TIMEOUT_MS } from './services/projectService';
 import { rawAccountRequest } from './services/accountService';
 import { getToken, tabWorkspaceHeaders } from './services/sessionToken';
 import { resolveAssetUrl } from './services/request';
@@ -9,7 +9,6 @@ import { isAlbumReviewImage } from './utils/albumRecommendationReview';
 import { Toast } from './ui';
 import usePhotoSearchResults from './usePhotoSearchResults';
 
-const PROJECT_DETAIL_TIMEOUT_MS = 12000;
 const PHOTOGRAPHER_LOOKUP_DELAY_MS = 200;
 const EMPTY_ROWS = { metas: [], images: [] };
 
@@ -115,7 +114,7 @@ export function albumPhotographerName(photo) {
 // Owns one mounted album scope. Search can replace the visible rows while the
 // authorized album snapshot is still loading or being refreshed.
 export default function useProjectDetailGallery({
-  projectId, galleryUnitId, readOnly, reviewingTransfer, searchKeywordTrimmed,
+  projectId, galleryUnitId, readOnly, reviewingTransfer, searchKeywordTrimmed, galleryOpening,
   rememberAlbumPhotos, beforePublish, beforeReadSettles, prioritizeFirstThumbnails,
 }) {
   const [galleryPhase, setGalleryPhase] = useState('loading');
@@ -346,7 +345,8 @@ export default function useProjectDetailGallery({
     let giveFirstPageHeadStart = false;
     try {
       const detail = await getProjectGallery(projectId, {
-        demo: readOnly, includeFaces: false, timeoutMs: PROJECT_DETAIL_TIMEOUT_MS, signal, headers,
+        demo: readOnly, includeFaces: false, timeoutMs: PROJECT_GALLERY_TIMEOUT_MS, signal, headers,
+        opening: !retry && !reviewingTransfer && !gallerySnapshot.current ? galleryOpening?.current : undefined,
         cache: reviewingTransfer ? 'no-store' : undefined,
         beforeContinuation: async continuationSignal => {
           await waitForGalleryVisibility(continuationSignal);
@@ -389,7 +389,7 @@ export default function useProjectDetailGallery({
     } finally {
       if (pendingReadEdits.current === edits) pendingReadEdits.current = null;
     }
-  }, [projectId, readOnly, galleryUnitId, reviewingTransfer, buildImagesAndMetas,
+  }, [projectId, readOnly, galleryUnitId, reviewingTransfer, galleryOpening, buildImagesAndMetas,
     publishGallery, setGalleryStatus, fillPhotographerNames, revokeGallery, isAlbumReady, beforeReadSettles, prioritizeFirstThumbnails, rememberAlbumPhotos]);
 
   useLayoutEffect(() => {

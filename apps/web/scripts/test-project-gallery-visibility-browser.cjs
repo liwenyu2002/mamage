@@ -14,14 +14,22 @@ const photo = (id, photographerId) => ({
   url: '/fixture.svg', thumbUrl: '/fixture.svg', width: 320, height: 200, photographerId,
 });
 const album = { id: 1, name: '可见性夹具', unitId: 1 };
+const openingCatalog = { albums: [{ ...album, count: 2, image: '/fixture.svg', previewImages: [] }],
+  groups: [], sharedAlbums: [], sharedFolders: [], preferences: { pins: [], colors: {} },
+  scope: { userId: actor.id, organizationId: actor.organization_id, unitId: actor.activeUnitId } };
+const openingAlbumButton = page => page.getByRole('button', { name: '打开相册 可见性夹具', exact: true });
+const isDetailChunk = endpoint => /^\/bundle\.project-detail\.[^.]+\.js$/.test(endpoint);
 const card = (page, id) => page.locator(`.detail-photo-item[data-photo-id="${id}"]`);
 const visible = (page, value) => page.evaluate(value => window.fixtureVisibility(value), value);
 
 let browser;
-before(async () => { browser = await chromium.launch(); });
+before(async () => {
+  browser = await chromium.launch({ args: ['--disable-background-networking',
+    '--proxy-server=http://127.0.0.1:9', '--host-resolver-rules=MAP * ~NOTFOUND'] });
+});
 after(async () => { await browser?.close(); });
 
-async function fixture(t, { project, author, media } = {}) {
+async function fixture(t, { project, author, media, beforeAsset } = {}) {
   const context = await browser.newContext({ viewport: { width: 1440, height: 960 }, serviceWorkers: 'block' });
   const page = await context.newPage();
   const reads = [], authors = [], errors = [];
@@ -65,11 +73,116 @@ async function fixture(t, { project, author, media } = {}) {
     if (endpoint === '/fixture.svg') return route.fulfill({ contentType: 'image/svg+xml',
       body: '<svg xmlns="http://www.w3.org/2000/svg" width="320" height="200"/>' });
     if (endpoint.startsWith('/api/')) return route.fulfill({ json: {} });
-    const asset = path.join(dist, endpoint === '/' ? 'index.html' : endpoint);
+    const asset = path.join(dist, endpoint === '/' || endpoint === '/demo' ? 'index.html' : endpoint);
     if (!asset.startsWith(dist + path.sep) || !fs.existsSync(asset) || !fs.statSync(asset).isFile()) return route.abort();
+    await beforeAsset?.(endpoint);
     return route.fulfill({ path: asset });
   });
   return { page, reads, authors, open: suffix => page.goto(origin + '/?projectId=1' + (suffix || '')) };
+}
+
+test('an album click starts one first page while its detail chunk is still loading', async t => {
+  const loadingChunk = Promise.withResolvers();
+  const allowChunk = Promise.withResolvers();
+  t.after(() => allowChunk.resolve());
+  const f = await fixture(t, {
+    beforeAsset(endpoint) {
+      if (!isDetailChunk(endpoint)) return;
+      loadingChunk.resolve();
+      return allowChunk.promise;
+    },
+    media(url) {
+      if (url.pathname === '/api/album-desktop') return { json: openingCatalog };
+    },
+    project(cursor) {
+      if (!cursor) {
+        return { json: { ...album, photos: [{ ...photo(11, 7), photographerName: '夹具' }],
+          photoPage: { total: 2, nextCursor: 'next' } } };
+      }
+      return { json: { id: album.id, photos: [{ ...photo(12, 7), photographerName: '夹具' }],
+        photoPage: { total: 2, nextCursor: null } } };
+    },
+  });
+  await f.page.goto(origin);
+  const open = openingAlbumButton(f.page);
+  await open.hover();
+  assert.deepEqual(f.reads, []);
+  const received = f.page.waitForResponse(res => new URL(res.url()).pathname === '/api/projects/1', { timeout: 4000 });
+  await open.click();
+  await loadingChunk.promise;
+  // The first response may arrive while the chunk is held, but continuation belongs to the mounted gallery.
+  await received;
+  assert.deepEqual(f.reads, [null]);
+  assert.equal(await card(f.page, 11).count(), 0);
+  allowChunk.resolve();
+  await card(f.page, 11).waitFor();
+  await visible(f.page, 'visible');
+  await card(f.page, 12).waitFor();
+  assert.deepEqual(f.reads, [null, 'next']);
+});
+
+test('leaving an album before the detail chunk mounts cancels the opening request', async t => {
+  const allowChunk = Promise.withResolvers();
+  const allowPage = Promise.withResolvers();
+  t.after(() => { allowChunk.resolve(); allowPage.resolve(); });
+  const f = await fixture(t, {
+    beforeAsset: endpoint => isDetailChunk(endpoint) ? allowChunk.promise : undefined,
+    media: url => url.pathname === '/api/album-desktop' ? { json: openingCatalog } : undefined,
+    async project(cursor) {
+      assert.equal(cursor, null);
+      await allowPage.promise;
+      // The browser already cancelled this request after Back.
+      return { json: { ...album, photos: [photo(11, 7)], photoPage: { total: 1, nextCursor: null } } };
+    },
+  });
+  await f.page.goto(origin);
+  const started = f.page.waitForRequest(req => new URL(req.url()).pathname === '/api/projects/1');
+  const failed = f.page.waitForEvent('requestfailed', req => new URL(req.url()).pathname === '/api/projects/1');
+  await openingAlbumButton(f.page).click();
+  await started;
+  await f.page.goBack();
+  assert.match((await failed).failure()?.errorText || '', /abort|cancel/i);
+  assert.deepEqual(f.reads, [null]);
+  await openingAlbumButton(f.page).waitFor();
+});
+
+for (const { name, url, demo } of [
+  { name: 'search', url: '/?projectId=1&q=fixture-search', demo: false },
+  { name: 'read-only demo', url: '/demo?projectId=1', demo: true },
+]) {
+  test(`a direct ${name} link preserves its original gallery read`, async t => {
+    const loadingChunk = Promise.withResolvers();
+    const allowChunk = Promise.withResolvers();
+    t.after(() => allowChunk.resolve());
+    const row = { ...photo(11, 7), photographerName: '夹具' };
+    const f = await fixture(t, {
+      beforeAsset(endpoint) {
+        if (!isDetailChunk(endpoint)) return;
+        loadingChunk.resolve();
+        return allowChunk.promise;
+      },
+      project: () => ({ json: { ...album, photos: [row] } }),
+      media(url) {
+        if (url.pathname === '/api/photos/search') return { json: { list: [row], total: 1 } };
+      },
+    });
+    const firstRead = f.page.waitForRequest(req => new URL(req.url()).pathname === '/api/projects/1');
+    const albumSearch = !demo && f.page.waitForRequest(req => {
+      const requestUrl = new URL(req.url());
+      return requestUrl.pathname === '/api/photos/search' && requestUrl.searchParams.get('projectId') === '1';
+    });
+    await f.page.goto(origin + url, { waitUntil: 'domcontentloaded' });
+    await loadingChunk.promise;
+    await f.page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    assert.deepEqual(f.reads, []);
+    allowChunk.resolve();
+    const params = new URL((await firstRead).url()).searchParams;
+    assert.equal(params.get('demo'), demo ? '1' : null);
+    assert.equal(params.get('photoPageSize'), demo ? null : '96');
+    if (albumSearch) assert.equal(new URL((await albumSearch).url()).searchParams.get('q'), 'fixture-search');
+    await card(f.page, 11).waitFor();
+    assert.deepEqual(f.reads, [null]);
+  });
 }
 
 test('viewer reuses a live signature, renews after expiry and drops the source on revocation', async t => {

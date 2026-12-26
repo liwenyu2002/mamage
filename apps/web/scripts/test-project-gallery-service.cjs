@@ -34,7 +34,7 @@ function fixture(...replies) {
       return typeof reply === 'function' ? reply(options) : reply;
     } };
   });
-  return { load: module.exports.getProjectGallery, calls, session };
+  return { load: module.exports.getProjectGallery, start: module.exports.startProjectGalleryOpening, calls, session };
 }
 
 const cursor = 'fwd+80/+=';
@@ -91,6 +91,68 @@ test('supports an old full response, a one-page album, demo, and explicit faces'
     assert.deepEqual(calls[0].data, data);
     if (options.cache) assert.equal(calls[0].cache, options.cache);
   }
+});
+
+test('a committed opening hands page one to the gallery without starting continuation early', async () => {
+  const first = Promise.withResolvers();
+  const { load, start, calls, session } = fixture(() => first.promise, page([2], null, 2));
+  session.setToken('fixture-editor');
+  session.bindTabWorkspace({ 'x-mamage-unit-id': '3' });
+  assert.equal(start(21, '4'), null);
+  assert.equal(calls.length, 0);
+  const opening = start(21, '3');
+  first.resolve(page([7], cursor, 2));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(calls.map(call => call.data.photoPageSize), [96]);
+
+  const shown = Promise.withResolvers();
+  const resume = Promise.withResolvers();
+  const gallery = load(21, { opening, headers: { 'x-mamage-unit-id': '3' }, async onFirstPage(detail) {
+    shown.resolve(detail);
+    await resume.promise;
+  } });
+  assert.deepEqual(ids((await shown.promise).photos), [7]);
+  opening.cancel();
+  assert.equal(calls[0].signal.aborted, false, 'ownership has passed to the gallery');
+  resume.resolve();
+  assert.deepEqual(ids((await gallery).photos), [7, 2]);
+  assert.deepEqual(calls.map(call => call.data.photoPageSize), [96, 512]);
+});
+
+test('aborts unclaimed openings and adopted reads on navigation, and does not use another workspace response', async () => {
+  for (const phase of ['unclaimed', 'claimed', 'workspace']) {
+    const first = Promise.withResolvers();
+    const { load, start, calls, session } = fixture(() => first.promise, page([2], null, 1));
+    session.setToken('fixture-editor');
+    session.bindTabWorkspace({ 'x-mamage-unit-id': '3' });
+    const opening = start(21, '3');
+    if (phase === 'claimed') {
+      const controller = new AbortController();
+      const failed = assert.rejects(load(21, { opening, signal: controller.signal,
+        headers: { 'x-mamage-unit-id': '3' } }), { name: 'AbortError' });
+      controller.abort();
+      await failed;
+    } else if (phase === 'unclaimed') {
+      opening.cancel();
+    }
+    assert.equal(calls[0].signal.aborted, phase !== 'workspace');
+    first.resolve(page([7], 'must-not-request', 2));
+    session.bindTabWorkspace({ 'x-mamage-unit-id': '4' });
+    const result = await load(21, { opening, headers: { 'x-mamage-unit-id': '4' } });
+    assert.deepEqual(ids(result.photos), [2]);
+    assert.deepEqual(calls.map(call => [call.headers['x-mamage-unit-id'], call.data.photoPageSize]), [['3', 96], ['4', 96]]);
+  }
+});
+
+test('a denied opening uses the usual gallery error path without a second request', async () => {
+  const denied = Object.assign(new Error('access withdrawn'), { status: 403 });
+  const { load, start, calls, session } = fixture(denied);
+  session.setToken('fixture-editor');
+  session.bindTabWorkspace({ 'x-mamage-unit-id': '3' });
+  const opening = start(21, '3');
+  await new Promise(resolve => setImmediate(resolve));
+  await assert.rejects(load(21, { opening, headers: { 'x-mamage-unit-id': '3' } }), error => error === denied);
+  assert.equal(calls.length, 1);
 });
 
 test('rejects repeated or cycling cursors, missing pages, and mismatched project IDs', async () => {
