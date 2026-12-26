@@ -5,6 +5,7 @@ const { chromium } = createRequire(path.resolve(__dirname, '../../server/package
 const root = path.resolve(__dirname, '..');
 const origin = 'http://activity.test';
 const reportUrl = 'https://news.example.org/post?id=123&source=资料+整理#正文';
+const archiveQuery = '档案专属词';
 const material = '活动要点\n来源：官网新闻 · 春季论坛报道\n' + reportUrl + 'a'.repeat(160);
 
 // Build the real application in memory. No local env, sign-in or backend is needed.
@@ -43,6 +44,7 @@ async function setup(page, app, allowed, { video = false } = {}) {
   };
   const revisedReport = { ...videoReport, text: '复核后的春季圆桌记录。', version: 'b'.repeat(64) };
   const old = Promise.withResolvers();
+  let revokedAlbum = false;
   await page.route('**/*', async route => {
     const req = route.request(), url = new URL(req.url()), p = url.pathname;
     if (url.origin !== origin) return route.abort();
@@ -58,15 +60,19 @@ async function setup(page, app, allowed, { video = false } = {}) {
       if (q === '出错') return route.fulfill({ status: 400, json: { error: 'invalid', message: '查询暂不可用' } });
       if (q === '无匹配') return route.fulfill({ json: { events: [] } });
       if (p.endsWith('/search') && url.searchParams.get('preview') === '1') {
-        const report = { id: 33, title: '春季论坛报道', url: reportUrl, channel: '官网新闻',
-          publishedAt: '2026-03-22', excerpt: '3 月 21 日举办春季论坛报道中提及的圆桌交流。' };
+        const report = { id: 33, title: q === '旧查询' ? '过期结果' : '春季论坛报道', url: reportUrl, channel: '官网新闻',
+          publishedAt: '2026-03-22', excerpt: q === archiveQuery ? '正文提及' + archiveQuery : '3 月 21 日举办春季论坛报道中提及的圆桌交流。' };
         return route.fulfill({ json: { events: [
           { ...event, id: 27, name: '主会场', albums: [{ projectId: 73, title: '总相册' }], reports: [{ ...report, id: 37 }] },
           { ...event, name: '春季论坛报道', reports: [report] },
+          ...(q === archiveQuery ? [{ id: 29, name: '无有效绑定的活动', albums: [], reports: [{ ...report, id: 39 }] }] : []),
         ] } });
       }
       if (p.endsWith('/albums/71/articles/33')) return route.fulfill({ json: {
         blocks: [{ type: 'paragraph', text: '已确认的春季圆桌记录' }] } });
+      if (p.endsWith('/albums/72/articles/33')) return revokedAlbum
+        ? route.fulfill({ status: 404, json: { code: 'ACTIVITY_NOT_FOUND', message: '该报道已不可用' } })
+        : route.fulfill({ json: { blocks: [{ type: 'paragraph', text: '融媒体相册正文：' + archiveQuery }] } });
       if (p.endsWith('/albums/73/articles/37')) return route.fulfill({ json: {
         blocks: [{ type: 'paragraph', text: '已确认的总相册记录' }] } });
       if (p.endsWith('/search')) return route.fulfill({ json: { events: [{ ...event, reports: [
@@ -111,7 +117,7 @@ async function setup(page, app, allowed, { video = false } = {}) {
     ] } });
     return route.fulfill({ json: { list: [], total: 0 } });
   });
-  return { calls, videoChecks, videoReport, revisedReport, finishOld: old.resolve, verify() {
+  return { calls, videoChecks, videoReport, revisedReport, finishOld: old.resolve, revokeAlbum: () => { revokedAlbum = true; }, verify() {
     assert.deepEqual(errors, []);
     assert.ok(units.every(unit => unit === '11'), '活动资料请求应绑定当前空间');
     assert.deepEqual(writes, [], '查找、预览与追加均不得提交写稿任务');
@@ -157,7 +163,7 @@ async function verifySearch(page, allowed, { calls, finishOld }) {
     await reader.waitFor({ state: 'detached' });
     calls.length = 0;
     await resultLookup.click();
-    await page.getByRole('link', { name: '春季论坛报道' }).waitFor();
+    await page.getByRole('dialog', { name: '按报道找相册' }).getByRole('link', { name: '春季论坛报道' }).first().waitFor();
     assert.deepEqual(calls, [['/search', '春季论坛报道']]);
     await page.keyboard.press('Escape');
     calls.length = 0;
@@ -184,7 +190,7 @@ async function verifySearch(page, allowed, { calls, finishOld }) {
   else await entry.click();
   const dialog = page.getByRole('dialog', { name: '按报道找相册' });
   const input = dialog.getByRole('textbox');
-  const link = dialog.getByRole('link', { name: '春季论坛报道' });
+  const link = dialog.getByRole('link', { name: '春季论坛报道' }).first();
   await link.waitFor();
   assert.equal(await link.getAttribute('href'), reportUrl);
   assert.deepEqual(calls, [['/search', reportUrl]]);
@@ -206,6 +212,7 @@ async function verifySearch(page, allowed, { calls, finishOld }) {
   finishOld();
   await page.waitForFunction(() => new Promise(resolve => requestAnimationFrame(() => resolve(true))));
   assert.equal(await link.count(), 1);
+  assert.equal(await dialog.getByRole('link', { name: '过期结果' }).count(), 0);
   assert.deepEqual(calls.map(call => call[1]), [reportUrl, '出错', '无匹配', '旧查询', '主讲人']);
   await checkWidth(dialog);
   await dialog.getByRole('button', { name: /融媒体相册.*圆桌交流/ }).click();
@@ -230,6 +237,61 @@ async function verifySearch(page, allowed, { calls, finishOld }) {
   if (page.viewportSize().width <= 768) await button(rail, '展开完整时间轴').waitFor();
   else await button(rail, '收起时间轴').click();
   assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+}
+
+async function verifyReportLookup(page, { calls, revokeAlbum }) {
+  const original = '未提交的采访草稿';
+  const field = page.getByRole('textbox', { name: '写作材料', exact: true });
+  await page.goto(origin + '/function/news');
+  await field.fill(original);
+  await page.waitForFunction(value => Object.values(localStorage).some(item => item.includes(value)), original);
+
+  await page.goto(origin + '/?q=' + encodeURIComponent('起始查询'));
+  await button(page.locator('.app-search-page__header'), '按报道找相册').click();
+  const lookup = page.getByRole('dialog', { name: '按报道找相册' });
+  const input = lookup.getByRole('textbox');
+  await input.fill(archiveQuery);
+  await input.press('Enter');
+  await lookup.getByText('正文提及' + archiveQuery).first().waitFor();
+  assert.equal(await lookup.getByRole('article').count(), 2);
+  assert.equal(await lookup.getByRole('link', { name: '春季论坛报道' }).count(), 2);
+  const copy = lookup.getByRole('article').filter({ has: button(page, '阅读正文：融媒体相册') });
+  const read = button(copy, '阅读正文：融媒体相册');
+  const reader = page.getByRole('dialog', { name: '春季论坛报道' });
+  assert.equal(await copy.getByRole('link').getAttribute('href'), reportUrl);
+  assert.equal(await copy.getByRole('button', { name: /融媒体相册.*圆桌交流/ }).count(), 1);
+  assert.ok(calls.every(([path]) => path === '/search'), '搜索结果不应提前加载正文或材料');
+  const searchCalls = calls.length;
+  await read.click();
+  await reader.getByText('融媒体相册正文：' + archiveQuery).waitFor();
+  assert.equal(await lookup.count(), 0, '同一时间只展示一层对话框');
+  await checkWidth(reader);
+  assert.equal(await reader.getByRole('link', { name: '打开原文' }).getAttribute('href'), reportUrl);
+  assert.deepEqual(calls.slice(searchCalls), [['/albums/72/articles/33', null]]);
+  await page.keyboard.press('Escape');
+  await lookup.waitFor();
+  assert.equal(await input.inputValue(), archiveQuery);
+  assert.ok(await read.evaluate(el => el === document.activeElement));
+  assert.equal(calls.length, searchCalls + 1, '从阅读返回时保留结果，不重查');
+
+  revokeAlbum();
+  await read.click();
+  await reader.getByRole('alert').getByText('正文暂时无法加载').waitFor();
+  assert.equal(await button(reader, '用于写稿').count(), 0);
+  assert.equal(await reader.getByRole('link', { name: '打开原文' }).count(), 0);
+  assert.deepEqual(calls.slice(searchCalls + 1), [['/albums/72/articles/33', null]], '撤权后不回退到其他相册');
+  await button(reader, '关闭').click();
+
+  const other = lookup.getByRole('article').filter({ has: button(page, '阅读正文：总相册') });
+  await button(other, '用于写稿').click();
+  await page.waitForURL(origin + '/function/news');
+  const preview = page.getByRole('dialog', { name: '预览活动资料' });
+  await preview.getByText('单篇总相册材料', { exact: true }).waitFor();
+  assert.equal(await field.inputValue(), original);
+  const append = button(preview, '追加到写作材料');
+  await append.click();
+  await preview.waitFor({ state: 'detached' });
+  assert.equal(await field.inputValue(), original + '\n\n单篇总相册材料');
 }
 
 async function verifyWriter(page, { calls }) {
@@ -455,8 +517,18 @@ async function main() {
   try {
     const boundaryOnly = process.argv.includes('--material-boundary');
     const videoOnly = process.argv.includes('--video-handoff');
-    const full = !boundaryOnly && !videoOnly;
+    const lookupOnly = process.argv.includes('--report-lookup');
+    const full = !boundaryOnly && !videoOnly && !lookupOnly;
     for (const [width, allowed] of (full ? [[1280, false], [1280, true], [320, true]] : [[1280, true], [320, true]])) {
+      if (allowed && (lookupOnly || full)) {
+        const page = await browser.newPage({ viewport: { width, height: 720 }, isMobile: width === 320, hasTouch: width === 320 });
+        const fixture = await setup(page, app, allowed);
+        await verifyReportLookup(page, fixture);
+        fixture.verify();
+        await page.close();
+        console.log('按报道找相册验证通过', { width });
+      }
+      if (lookupOnly) continue;
       if (!videoOnly) {
         const page = await browser.newPage({ viewport: { width, height: 720 }, isMobile: width === 320, hasTouch: width === 320 });
         const fixture = await setup(page, app, allowed);

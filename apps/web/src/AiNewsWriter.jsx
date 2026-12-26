@@ -38,7 +38,7 @@ import useNewsCapabilities from './useNewsCapabilities';
 import useNewsDraftStorage from './useNewsDraftStorage';
 import { downloadBlob } from './utils/downloadBlob';
 import NewsPhotoPicker from './NewsPhotoPicker';
-import ActivityLookup from './ActivityLookup';
+import { ActivityLookup } from './activityDialogs';
 import NewsFactReview from './NewsFactReview';
 import NewsPreviewDownload from './NewsPreviewDownload';
 import NewsMaterialReview from './NewsMaterialReview';

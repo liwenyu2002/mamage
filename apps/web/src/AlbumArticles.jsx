@@ -3,7 +3,7 @@ import { createPortal } from 'react-dom';
 import { ArrowUpRight, Newspaper, PanelRightClose, Plus, Trash2, X } from 'lucide-react';
 import { GlassPopoverPanel } from './components/liquid-glass/glass-popover';
 import { Button } from './ui';
-import AlbumArticleReader from './AlbumArticleReader';
+import { AlbumArticleReader } from './activityDialogs';
 import AlbumArticleUsage from './AlbumArticleUsage';
 import AlbumArticleEdit, { ArticleUndo } from './AlbumArticleEdit';
 import ArticleAlbumSuggestions, { useArticleAlbums } from './ArticleAlbumSuggestions';

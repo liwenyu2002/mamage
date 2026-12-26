@@ -91,3 +91,13 @@
   color: inherit;
   background: transparent;
 }
+
+.activity-lookup-hit p { margin: 0; }
+.activity-lookup-hit .activity-lookup-report > span:first-child { font: inherit; color: inherit; }
+.activity-lookup-destinations { display: grid; gap: 4px; width: 100%; margin: 0; padding: 0; }
+.activity-lookup-destinations li {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 4px;
+}

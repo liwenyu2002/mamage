@@ -256,7 +256,7 @@ function ArticleReader({ projectId, article, matchImage, locateMatchedPhotos = f
       ref={dialog} tabIndex={-1} aria-labelledby={titleId} onKeyDown={handleKey}>
       <div className="mamage-modal-header">
         <span><BookOpen size={17} aria-hidden="true" />文章阅读</span>
-        <WriteFromArticle article={{ ...article, projectId }} onWrite={onWrite} />
+        <WriteFromArticle article={{ ...article, projectId }} onWrite={detail?.accessDenied ? undefined : onWrite} />
         {canOpenOriginal && <a className="album-reader__original" href={original} target="_blank" rel="noopener noreferrer">
           打开原文<ArrowUpRight size={14} aria-hidden="true" />
         </a>}

@@ -1,6 +1,6 @@
 import React from 'react';
 import { Button, Toast } from './ui';
-import ActivityLookup from './ActivityLookup';
+import { ActivityLookup } from './activityDialogs';
 import { ExcerptDialog } from './NewsExcerpt';
 import { readVideoActivityAlbums, readVideoActivityReport, videoActivityReport } from './utils/videoActivitySources';
 

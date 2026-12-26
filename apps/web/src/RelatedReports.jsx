@@ -3,12 +3,12 @@ import { Images, Newspaper } from 'lucide-react';
 import { GlassPopoverPanel } from './components/liquid-glass/glass-popover';
 import { Button } from './ui';
 import WriteFromArticle from './WriteFromArticle';
+import { AlbumArticleReader as Reader } from './activityDialogs';
 import { activityRequest } from './activityAssetsApi';
 import useMaxWidth from './useMaxWidth';
 import collectRelatedReports from './collectRelatedReports';
 import './RelatedReports.css';
 
-const Reader = React.lazy(() => import('./AlbumArticleReader'));
 const DISPLAY = 3;
 const ALBUMS = 2;
 
@@ -80,10 +80,10 @@ export default function RelatedReports({ query, onOpenAlbum, onWrite }) {
         </GlassPopoverPanel>;
       })}
     </div>
-    {reading && <React.Suspense fallback={null}><Reader {...reading} locateMatchedPhotos onWrite={onWrite}
+    {reading && <Reader {...reading} locateMatchedPhotos onWrite={onWrite}
       onClose={() => {
         setReading(null);
         requestAnimationFrame(() => opener.current?.focus({ preventScroll: true }));
-      }} /></React.Suspense>}
+      }} />}
   </section>;
 }

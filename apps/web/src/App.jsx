@@ -1451,7 +1451,7 @@ function AppSession() {
         onComplete={receipt => setAlbumCopyReceipt({ ...receipt, userId: currentUser?.id })} /></LazySilent>}
       {openReportLookup && reportLookup?.scope === previewScope &&
         <LazyPanel title="正在打开活动检索">
-          <ActivityLookup initialQuery={reportLookup.query} onClose={() => setReportLookup(null)}
+          <ActivityLookup initialQuery={reportLookup.query} onWrite={openWriting} onClose={() => setReportLookup(null)}
             onOpenAlbum={(projectId, activitySectionId) => {
               setReportLookup(null);
               handleSelectProject(projectId, null, { activitySectionId });
