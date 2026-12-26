@@ -1,8 +1,9 @@
 import { mapConcurrent } from '../../../server/lib/editor_shared/mapConcurrent.mjs';
 import { getMediaKind } from '../../../server/lib/editor_shared/mediaKind.mjs';
-import { assertCurrentSession, getToken, sessionHeaders, subscribeSessionChange } from '../services/sessionToken.js';
+import { assertCurrentSession, getToken, sessionHeaders, subscribeSessionChange, tabWorkspaceHeaders } from '../services/sessionToken.js';
 import { downloadBlob } from './downloadBlob.js';
 import { readImageFile } from './imageFile.js';
+import { ORIGINAL_FETCH, PHOTO_SOURCE_BATCH, galleryOriginalId, photoAddress, requestOriginalBatch } from './galleryOriginals.js';
 import { parseRecordId } from './recordId.js';
 import { workspaceHeaders } from './workspaceHeaders.mjs';
 
@@ -10,34 +11,24 @@ const MAX_PHOTOS = 30;
 const MAX_IMAGE_BYTES = 16 * 1024 * 1024;
 const MAX_MEDIA_BYTES = 96 * 1024 * 1024;
 const MAX_TEXT_BYTES = 512 * 1024;
-const FETCH_POLICY = { mode: 'same-origin', redirect: 'error', cache: 'no-store', referrerPolicy: 'no-referrer' };
 let delivering = false;
 let awaitingArchiveRelease = false;
 
-async function loadPhotoSources(ids, headers, signal, token) {
-  if (!ids.length) return [];
-  const response = await fetch('/api/photos/delivery-sources', {
-    ...FETCH_POLICY, method: 'POST', credentials: 'same-origin', headers, signal,
-    body: JSON.stringify({ photoIds: ids }),
-  });
-  if (!response.ok) {
-    response.body?.cancel().catch(() => {});
-    throw new Error(`无法获取照片（HTTP ${response.status}）`);
+async function loadPhotoSources(selections, headers, signal, check) {
+  const galleryIds = [...selections.keys()].filter(Number.isSafeInteger);
+  const signed = new Map();
+  for (let start = 0; start < galleryIds.length; start += PHOTO_SOURCE_BATCH) {
+    check();
+    const batch = galleryIds.slice(start, start + PHOTO_SOURCE_BATCH);
+    const urls = await requestOriginalBatch(batch, headers, signal);
+    check();
+    urls.forEach((url, i) => {
+      const id = batch[i];
+      if (!url) throw new Error(`第 ${selections.get(id).index + 1} 张照片缺少同源原图地址`);
+      signed.set(id, url);
+    });
   }
-  const { items } = await response.json();
-  assertCurrentSession(token);
-  if (signal.aborted) throw abortReason(signal);
-  if (!Array.isArray(items) || items.length !== ids.length) throw new Error('服务未返回完整的照片清单');
-  const { origin } = window.location;
-  return items.map((source, index) => {
-    const url = typeof source?.url === 'string' ? new URL(source.url, origin) : null;
-    if (parseRecordId(source?.id) !== ids[index] || !url || url.origin !== origin || url.username || url.password ||
-        !url.pathname.startsWith('/api/image/') || url.hash || !url.searchParams.has('ma') ||
-        url.searchParams.get('original') !== '1') {
-      throw new Error(`第 ${index + 1} 张照片缺少同源原图地址`);
-    }
-    return url.pathname + url.search;
-  });
+  return [...selections.keys()].map(id => signed.get(id) || id);
 }
 
 function abortReason(signal) {
@@ -139,9 +130,43 @@ export async function downloadMediaDelivery({ title, body, photos, platform, wor
     }
     if (captions.length) textFiles.push(['图题.txt', captions.join('\n\n')]);
   }
+  return saveArchive({ ids, textFiles, title, platform, nameFor: imageEntryStem, encoder, workspaceId, signal, onProgress });
+}
+
+function layoutSource(photo, index) {
+  const source = photo?.url || photo?.fullUrl || photo?.thumbUrl || photo?.thumbSrc || photo?.thumb || photo?.src;
+  if (typeof source !== 'string' || !source || /^PHOTO:/i.test(source)) {
+    throw new Error(`第 ${index + 1} 张配图缺少地址，请补图后再下载`);
+  }
+  if (/^data:image\//i.test(source)) return source;
+  const id = galleryOriginalId(source, photo.photoId);
+  if (id) return id;
+  const address = photoAddress(source);
+  // Layouts can also contain embedded crops and imported illustrations.
+  // Do not carry account headers, credentials or referrers to their hosts.
+  if (address && (address.origin === window.location.origin || address.protocol === 'https:')) {
+    return address.href;
+  }
+  if (source.startsWith('blob:') && new URL(source).origin === window.location.origin) return source;
+  throw new Error(`第 ${index + 1} 张配图地址不可用`);
+}
+
+export async function downloadImagePack({ photos, baseName, workspaceId, signal, onProgress }) {
+  if (!Array.isArray(photos) || !photos.length) throw new Error('没有可下载的图片');
+  if (photos.length >= 65535) throw new Error('图片数量超过 ZIP 上限');
+  const digits = Math.max(2, String(photos.length).length);
+  return saveArchive({
+    ids: Array.from(photos, layoutSource), title: String(baseName || '公众号'), platform: '图片',
+    textFiles: [], encoder: new TextEncoder(), nameFor: i => '图' + String(i + 1).padStart(digits, '0'),
+    workspaceId, signal, onProgress,
+  });
+}
+
+async function saveArchive({ ids, textFiles, title, platform, nameFor, encoder, workspaceId, signal, onProgress }) {
   const unitId = workspaceId == null || workspaceId === 'legacy' ? null : parseRecordId(workspaceId);
   if (workspaceId != null && workspaceId !== 'legacy' && !unitId) throw new Error('工作空间无效');
   const token = getToken();
+  const workspace = tabWorkspaceHeaders(token);
   if (!token) throw new Error('请先登录后再下载');
   if (delivering) throw new Error('已有图文包正在打包');
   if (awaitingArchiveRelease) {
@@ -159,6 +184,7 @@ export async function downloadMediaDelivery({ title, body, photos, platform, wor
   const leave = () => cancel(new DOMException('已离开页面，取消打包', 'AbortError'));
   const check = () => {
     assertCurrentSession(token);
+    if (workspace !== tabWorkspaceHeaders(token)) throw new Error('工作空间已切换，请重新打包');
     if (controller.signal.aborted) throw cancellation;
   };
   delivering = true;
@@ -183,7 +209,7 @@ export async function downloadMediaDelivery({ title, body, photos, platform, wor
 
     let done = 0, mediaBytes = 0;
     onProgress?.({ done, total: ids.length });
-    const sources = await loadPhotoSources(uniqueIds, headers, controller.signal, token);
+    const sources = await loadPhotoSources(selections, headers, controller.signal, check);
     const images = await mapConcurrent(sources, 3, async (url, sourceIndex) => {
       const id = uniqueIds[sourceIndex];
       const { index, count } = selections.get(id);
@@ -192,7 +218,8 @@ export async function downloadMediaDelivery({ title, body, photos, platform, wor
         let crc = 0xffffffff;
         // The proxy URL carries its own capability, so the byte request omits the session credentials.
         const { blob, format } = await readImageFile(url, {
-          ...FETCH_POLICY, credentials: 'omit', signal: controller.signal, maxBytes: MAX_IMAGE_BYTES,
+          ...ORIGINAL_FETCH, mode: typeof id === 'string' ? 'cors' : 'same-origin', credentials: 'omit',
+          signal: controller.signal, maxBytes: MAX_IMAGE_BYTES,
           onBytes(bytes, chunk) {
             check();
             // Repeated entries share a read but each consumes part of the archive budget.
@@ -228,7 +255,7 @@ export async function downloadMediaDelivery({ title, body, photos, platform, wor
     const byId = new Map(images);
     for (const [index, id] of ids.entries()) {
       const { blob, format, crc } = byId.get(id);
-      files.push({ name: `${imageEntryStem(index)}.${format}`, blob, crc });
+      files.push({ name: `${nameFor(index)}.${format}`, blob, crc });
     }
     check();
     const archive = createZipBlob(files, encoder);

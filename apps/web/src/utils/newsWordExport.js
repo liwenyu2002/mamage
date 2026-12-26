@@ -1,7 +1,6 @@
 import { getToken, assertCurrentSession, sessionHeaders, tabWorkspaceHeaders } from '../services/sessionToken.js';
 import { requestDeadline } from '../services/requestDeadline';
-import { parseRecordId } from './recordId.js';
-import { hasAsciiControl } from './asciiControl';
+import { ORIGINAL_FETCH, PHOTO_SOURCE_BATCH, galleryOriginalId, photoAddress, photoPlacementId, requestOriginalBatch } from './galleryOriginals.js';
 import { downloadBlob } from './downloadBlob.js';
 import { readImageFile } from './imageFile.js';
 import { parseNewsMarkdown } from './newsMarkdown.js';
@@ -54,9 +53,7 @@ const PX_PER_PT = 96 / 72;
 const MAX_IMAGE_WIDTH_PX = Math.round(550 * PX_PER_PT);
 const PAGE_CONTENT_WIDTH = 11906 - 2 * 1440; // docx 默认 A4 页面，单位为 twip
 const CELL_PADDING = 120;
-const PHOTO_SOURCE_BATCH = 30;
 const PHOTO_SOURCE_ERRORS = new Set(['PHOTO_NOT_FOUND', 'PHOTO_ORIGINAL_UNAVAILABLE', 'PHOTOS_ONLY']);
-const ORIGINAL_FETCH = { mode: 'same-origin', redirect: 'error', cache: 'no-store', referrerPolicy: 'no-referrer' };
 
 // ============================================================
 // 1. 纯解析逻辑：markdown → blocks（DOM 无关，selfcheck 直接验证）
@@ -281,30 +278,8 @@ function readWordTable(table, numbering, href) {
 // 2. 浏览器专属：图片抓取 / 尺寸测量 / 触发下载（依赖 fetch/Image/document）
 // ============================================================
 
-function photoAddress(value) {
-  if (typeof value !== 'string' || !value || hasAsciiControl(value) || /[\s\\]/.test(value)) return null;
-  try {
-    const url = new URL(value, window.location.origin);
-    return ['http:', 'https:'].includes(url.protocol) && !url.username && !url.password ? url : null;
-  } catch { return null; }
-}
-
-function photoPlacementId(url) {
-  const ids = new URLSearchParams(url.hash.slice(1)).getAll('mamage-photo');
-  return ids.length === 1 ? parseRecordId(ids[0]) : null;
-}
-
-function isManagedOriginal(url) {
-  return url?.origin === window.location.origin && url.pathname.startsWith('/api/image/')
-    && url.pathname !== '/api/image/' && url.searchParams.getAll('ma').length === 1 && Boolean(url.searchParams.get('ma'));
-}
-
 function refreshPhotoId(block, photosMap) {
-  const source = resolveImageSource(block, photosMap);
-  const address = photoAddress(source);
-  // An explicit PHOTO token can be resolved even when the legacy caller has no URL.
-  if (block.photoId && (!source || isManagedOriginal(address))) return parseRecordId(block.photoId);
-  return isManagedOriginal(address) ? photoPlacementId(address) : null;
+  return galleryOriginalId(resolveImageSource(block, photosMap), block.photoId);
 }
 
 function galleryIds(blocks, photosMap) {
@@ -330,34 +305,22 @@ async function loadOriginals(ids, session, checkScope) {
   async function readBatch(batch) {
     checkScope();
     const deadline = requestDeadline(undefined, 10000);
-    let result, ok;
+    let urls, code;
     try {
-      const response = await fetch('/api/photos/delivery-sources', {
-        ...ORIGINAL_FETCH, method: 'POST', credentials: 'same-origin', headers,
-        signal: deadline.signal, body: JSON.stringify({ photoIds: batch }),
-      });
-      ok = response.ok;
-      result = await response.json();
-    } catch { /* Unavailable photos retain their text placeholders. */ }
+      urls = await requestOriginalBatch(batch, headers, deadline.signal);
+    } catch (error) { code = error.code; }
     finally { deadline.close(); }
     checkScope();
-    if (!ok) {
-      // The original manifest is all-or-nothing. Isolate unavailable IDs
-      // without replaying a failed workspace/session request.
-      if (batch.length > 1 && PHOTO_SOURCE_ERRORS.has(result?.error)) {
+    if (!urls) {
+      // Split only a failed photo selection, never a session or workspace error.
+      if (batch.length > 1 && PHOTO_SOURCE_ERRORS.has(code)) {
         const middle = Math.ceil(batch.length / 2);
         await readBatch(batch.slice(0, middle));
         await readBatch(batch.slice(middle));
       }
       return;
     }
-    if (!Array.isArray(result?.items) || result.items.length !== batch.length ||
-      result.items.some((item, index) => parseRecordId(item?.id) !== batch[index])) return;
-    for (const item of result.items) {
-      const url = photoAddress(item?.url);
-      if (isManagedOriginal(url) && !url.hash && url.searchParams.getAll('original').length === 1 &&
-        url.searchParams.get('original') === '1') sources.set(parseRecordId(item.id), url.pathname + url.search);
-    }
+    urls.forEach((url, index) => { if (url) sources.set(batch[index], url); });
   }
   for (let start = 0; start < ids.length; start += PHOTO_SOURCE_BATCH) {
     await readBatch(ids.slice(start, start + PHOTO_SOURCE_BATCH));

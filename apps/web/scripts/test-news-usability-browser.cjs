@@ -114,6 +114,7 @@ async function verifyDraftImagePack(browser, base) {
   const { context, blocked } = await newOfflineContext(browser, base, { permissions: ['clipboard-read', 'clipboard-write'] });
   try {
     const page = await context.newPage();
+    await page.addInitScript(() => localStorage.setItem('mamage_jwt_token', 'offline-image-pack'));
     page.setDefaultTimeout(9000);
     await page.goto(fixtureURL(base, { channel: 'wechat' }));
     const src = id => `/__news-qa/images/${id}.jpg`;
@@ -130,7 +131,28 @@ async function verifyDraftImagePack(browser, base) {
       selectedPhotos: photos, selectedChannels: ['wechat_article'], activeChannelKey: 'wechat_article',
       formValues: { sourceMaterial: '活动现场记录' },
     });
+    // A signed thumbnail may already have expired when a saved draft is opened.
+    const stale = '/api/image/uploads/1683.jpg?ma=expired';
+    const thumb = photos[2].url;
+    photos[2].url = stale;
     await seed(markdownText);
+    photos[2].url = thumb;
+    await page.evaluate(source => {
+      const fetch = window.fetch;
+      window.packReads = [];
+      window.fetch = async (url, options = {}) => {
+        if (url === '/api/photos/delivery-sources') {
+          window.packReads.push(JSON.parse(options.body).photoIds);
+          return Response.json({ items: [{ id: 1683, url: '/api/image/uploads/1683.jpg?ma=fresh&original=1' }] });
+        }
+        if (url.includes('/api/image/uploads/1683.jpg')) {
+          window.packReads.push(url);
+          if (url === '/api/image/uploads/1683.jpg?ma=fresh&original=1') return fetch(source, options);
+          return new Response('', { status: 403 });
+        }
+        return fetch(url, options);
+      };
+    }, thumb);
     const source = page.locator('details.news-source-editor');
     await source.locator('summary').click();
     await source.getByRole('button', { name: '复制 HTML', exact: true }).click();
@@ -151,19 +173,27 @@ async function verifyDraftImagePack(browser, base) {
     const downloads = [];
     page.on('download', file => downloads.push(file));
     const pack = page.getByRole('button', { name: '图片包', exact: true });
-    await pack.evaluate(el => { el.click(); el.click(); });
-    await page.getByText('已将 4 张图片交给浏览器下载', { exact: true }).waitFor();
-    assert.deepEqual(downloads.map(file => file.suggestedFilename()),
-      ['编辑选图_图1.jpg', '编辑选图_图2.webp', '编辑选图_图3.jpg', '编辑选图_图4.jpg']);
+    const [downloaded] = await Promise.all([
+      page.waitForEvent('download'),
+      pack.evaluate(el => { el.click(); el.click(); }),
+      page.getByText('已打包 4 张图片，按正文顺序编号', { exact: true }).waitFor(),
+    ]);
+    assert.equal(downloaded.suggestedFilename(), '编辑选图-图片.zip');
+    assert.deepEqual(await page.evaluate(() => window.packReads), [
+      [1683], '/api/image/uploads/1683.jpg?ma=fresh&original=1',
+    ]);
+    const zip = await require('jszip').loadAsync(fs.readFileSync(await downloaded.path()), { checkCRC32: true });
+    const names = ['图01.jpg', '图02.webp', '图03.jpg', '图04.jpg'];
+    assert.deepEqual(Object.keys(zip.files), names);
     for (const [i, id] of [1683, 1685, 1682, 1683].entries()) {
       const expected = id === 1685 ? webp : await (await context.request.get(base + src(id))).body();
-      assert.deepEqual(fs.readFileSync(await downloads[i].path()), expected);
+      assert.deepEqual(await zip.file(names[i]).async('nodebuffer'), expected);
     }
     await seed('![已取到](PHOTO:1683)\n\n![待补](PHOTO:999)');
     await page.getByRole('tab', { name: '预览', exact: true }).click();
     await pack.click();
     await page.getByText('第 2 张配图缺少地址，请补图后再下载', { exact: true }).waitFor();
-    assert.equal(downloads.length, 4);
+    assert.equal(downloads.length, 1);
     await page.goto(fixtureURL(base));
     await seedDraftOnReload(page, pressKey, {
       channelContent: { press_release: { title: '编辑选图', markdownText, photos } },
@@ -193,7 +223,7 @@ async function verifyDraftImagePack(browser, base) {
     await page.getByRole('tab', { name: '预览', exact: true }).click();
     await page.evaluate(() => localStorage.removeItem('mamage_jwt_token'));
     await pack.click();
-    await page.getByText('登录账号已切换', { exact: true }).waitFor();
+    await page.getByText('请先登录后再下载', { exact: true }).waitFor();
     assert.equal(downloads.length, beforeSwitch);
     assert.deepEqual(blocked, []);
   } finally { await context.close(); }

@@ -2,9 +2,9 @@ const assert = require('node:assert/strict');
 const { test } = require('node:test');
 const { setImmediate: turn } = require('node:timers/promises');
 const JSZip = require('jszip');
-const { downloadMediaDelivery } = require('../src/utils/mediaDelivery.js');
+const { downloadMediaDelivery, downloadImagePack } = require('../src/utils/mediaDelivery.js');
 const { imageFileFromResponse, readImageFile } = require('../src/utils/imageFile.js');
-const { setToken, TOKEN_KEY } = require('../src/services/sessionToken.js');
+const { bindTabWorkspace, setToken, TOKEN_KEY } = require('../src/services/sessionToken.js');
 
 const jpeg = id => Uint8Array.from([0xff, 0xd8, 0xff, id]);
 const proxy = id => '/api/image/uploads/' + id + '.jpg?ma=fixture&original=1';
@@ -12,7 +12,7 @@ const response = id => new Response(jpeg(id), { headers: { 'Content-Type': 'imag
 const photos = [8, 3, 17].map(id => ({ id, url: 'https://untrusted.test/discard-me' }));
 const input = { title: '一张封面/图', body: '正文\n第二段 🌿', photos, platform: 'xiaohongshu', workspaceId: 23 };
 
-function fixture(t, { read = id => response(id), scheduleRelease = task => task(), source = ids => Response.json({
+function fixture(t, { read = id => response(id), readPlacement, scheduleRelease = task => task(), source = ids => Response.json({
   items: ids.map(id => ({ id, url: proxy(id) })),
 }) } = {}) {
   const values = new Map([[TOKEN_KEY, 'fake-session']]);
@@ -41,9 +41,14 @@ function fixture(t, { read = id => response(id), scheduleRelease = task => task(
   t.mock.method(URL, 'revokeObjectURL', url => revoked.push(url));
   t.mock.method(globalThis, 'fetch', async (path, options) => {
     requests.push({ path, options });
-    assert.equal(options.mode, 'same-origin');
     assert.equal(options.redirect, 'error');
     assert.equal(options.referrerPolicy, 'no-referrer');
+    if (readPlacement && options.mode === 'cors') {
+      assert.equal(options.credentials, 'omit');
+      assert.equal(options.headers, undefined);
+      return readPlacement(path);
+    }
+    assert.equal(options.mode, 'same-origin');
     if (path === '/api/photos/delivery-sources') {
       assert.equal(options.headers.Authorization, 'Bearer fake-session');
       assert.equal(options.headers['x-mamage-unit-id'], '23');
@@ -410,4 +415,84 @@ test('too many photos and unsafe inputs fail before requesting data', async t =>
   setToken(null);
   await assert.rejects(downloadMediaDelivery(input), /先登录/);
   assert.deepEqual(f.requests, []);
+});
+
+test('公众号只下载一个按文中位置编号的 ZIP，过期签名按图库 ID 合并刷新', async t => {
+  const f = fixture(t);
+  const data = [
+    { photoId: 8, url: '/api/image/uploads/8.jpg?ma=expired' },
+    { url: '/api/image/uploads/3.jpg?ma=expired#mamage-photo=3', kind: 'image' },
+    { url: '/api/image/uploads/8.jpg?ma=old#mamage-photo=8', kind: 'bg' },
+  ];
+  assert.equal(await downloadImagePack({ baseName: 'ICAIS/纪要', photos: data, workspaceId: 23 }), 3);
+  assert.deepEqual(f.downloads, ['ICAIS_纪要-图片.zip']);
+  assert.deepEqual(f.requests.map(req => req.path), ['/api/photos/delivery-sources', proxy(8), proxy(3)]);
+  assert.deepEqual(JSON.parse(f.requests[0].options.body).photoIds, [8, 3]);
+  const zip = await JSZip.loadAsync(await f.blobs[0].arrayBuffer(), { checkCRC32: true });
+  assert.deepEqual(Object.keys(zip.files), ['图01.jpg', '图02.jpg', '图03.jpg']);
+  for (const [index, id] of [8, 3, 8].entries()) {
+    assert.deepEqual(await zip.file('图0' + (index + 1) + '.jpg').async('uint8array'), jpeg(id));
+  }
+});
+
+test('公众号缺图、撤权或工作空间变化时不生成不完整的 ZIP', async t => {
+  const paused = Promise.withResolvers();
+  const f = fixture(t, { read: async id => { if (id === 3) await paused.promise; return response(id); } });
+  const photos = [{ photoId: 8, url: proxy(8) }, { photoId: 3, url: proxy(3) }];
+  const pack = { photos, workspaceId: 23 };
+  await assert.rejects(downloadImagePack({ ...pack, photos: [...photos, { url: 'PHOTO:999' }] }), /第 3 张配图/);
+  assert.equal(f.requests.length, 0);
+  const unbind = bindTabWorkspace({ 'x-mamage-unit-id': '23' });
+  const ongoing = downloadImagePack(pack);
+  await turn();
+  unbind();
+  paused.resolve();
+  await assert.rejects(ongoing, /工作空间/);
+  assert.deepEqual(f.downloads, []);
+});
+
+test('公众号一张失败时指出原文序号，重试可一次下载全部图片', async t => {
+  let revoked = true;
+  const f = fixture(t, { read: id => id === 3 && revoked ? new Response('', { status: 403 }) : response(id) });
+  const pack = { photos: [8, 8, 3].map(photoId => ({ url: proxy(photoId), photoId })), workspaceId: 23 };
+  await assert.rejects(downloadImagePack(pack), /第 3 张/);
+  assert.deepEqual(f.downloads, []);
+  revoked = false;
+  assert.equal(await downloadImagePack(pack), 3);
+  assert.equal(f.downloads.length, 1);
+});
+
+test('公众号长文超过一批时，每 30 张复核一次，图片编号保留跨批次的复用位置', async t => {
+  const f = fixture(t);
+  const photos = Array.from({ length: 63 }, (_, index) => ({ photoId: index + 1, url: proxy(index + 1) }));
+  photos.splice(31, 0, photos[3]);
+  assert.equal(await downloadImagePack({ photos, workspaceId: 23 }), 64);
+  const batches = f.requests.filter(r => r.path === '/api/photos/delivery-sources')
+    .map(r => JSON.parse(r.options.body).photoIds);
+  assert.deepEqual(batches.map(batch => batch.length), [30, 30, 3]);
+  assert.deepEqual(batches.flat(), Array.from({ length: 63 }, (_, i) => i + 1));
+  assert.equal(f.requests.length, 3 + 63);
+  const zip = await JSZip.loadAsync(await f.blobs[0].arrayBuffer(), { checkCRC32: true });
+  assert.equal(Object.keys(zip.files).length, 64);
+  for (const index of [0, 29, 30, 31, 32, 63]) {
+    const n = String(index + 1).padStart(2, '0');
+    assert.deepEqual(await zip.file('图' + n + '.jpg').async('uint8array'), jpeg(photos[index].photoId));
+  }
+});
+
+test('排版裁切和外部插图保留各自像素，外站拿不到凭证、来源页或工作区', async t => {
+  const crop = 'data:image/jpeg;base64,' + Buffer.from(jpeg(9)).toString('base64');
+  const illustration = 'https://example.test/guide.jpg#mamage-photo=8';
+  const f = fixture(t, { readPlacement(url) {
+    if (url === crop) return response(9);
+    assert.equal(url, illustration);
+    return response(12);
+  } });
+  const photos = [crop, illustration, proxy(8)].map(url => ({ url, photoId: 8 }));
+  await downloadImagePack({ photos, workspaceId: 23 });
+  const zip = await JSZip.loadAsync(await f.blobs[0].arrayBuffer(), { checkCRC32: true });
+  for (const [i, id] of [9, 12, 8].entries()) {
+    assert.deepEqual(await zip.file('图0' + (i + 1) + '.jpg').async('uint8array'), jpeg(id));
+  }
+  assert.deepEqual(f.requests.map(r => r.path), ['/api/photos/delivery-sources', crop, illustration, proxy(8)]);
 });

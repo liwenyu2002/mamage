@@ -1,0 +1,54 @@
+import { hasAsciiControl } from './asciiControl.js';
+import { parseRecordId } from './recordId.js';
+
+export const ORIGINAL_FETCH = { mode: 'same-origin', redirect: 'error', cache: 'no-store', referrerPolicy: 'no-referrer' };
+export const PHOTO_SOURCE_BATCH = 30;
+
+export function photoAddress(value) {
+  if (typeof value !== 'string' || !value || hasAsciiControl(value) || /[\s\\]/.test(value)) return null;
+  try {
+    const url = new URL(value, window.location.origin);
+    return ['http:', 'https:'].includes(url.protocol) && !url.username && !url.password ? url : null;
+  } catch { return null; }
+}
+
+export function photoPlacementId(url) {
+  const ids = new URLSearchParams(url.hash.slice(1)).getAll('mamage-photo');
+  return ids.length === 1 ? parseRecordId(ids[0]) : null;
+}
+
+function managed(url) {
+  return url?.origin === window.location.origin && url.pathname.startsWith('/api/image/')
+    && url.pathname !== '/api/image/' && url.searchParams.getAll('ma').length === 1 && Boolean(url.searchParams.get('ma'));
+}
+
+// A cropped, embedded or external rendition must keep its own pixels even
+// when the editor also knows which gallery item it was derived from.
+export function galleryOriginalId(value, explicitId) {
+  if (!value && explicitId) return parseRecordId(explicitId);
+  const url = photoAddress(value);
+  if (!managed(url)) return null;
+  return explicitId ? parseRecordId(explicitId) : photoPlacementId(url);
+}
+
+// Validate the whole ordered manifest before accepting any response URL.
+// A Word export can keep a placeholder. A ZIP requires all entries.
+export async function requestOriginalBatch(ids, headers, signal) {
+  const response = await fetch('/api/photos/delivery-sources', {
+    ...ORIGINAL_FETCH, method: 'POST', credentials: 'same-origin', headers, signal,
+    body: JSON.stringify({ photoIds: ids }),
+  });
+  if (!response.ok) {
+    const result = await response.json().catch(() => null);
+    throw Object.assign(new Error(`无法获取照片（HTTP ${response.status}）`), { code: result?.error });
+  }
+  const { items } = await response.json();
+  if (!Array.isArray(items) || items.length !== ids.length ||
+      items.some((item, i) => parseRecordId(item?.id) !== ids[i])) throw new Error('服务未返回完整的照片清单');
+  return items.map(item => {
+    const url = photoAddress(item.url);
+    if (!managed(url) || url.hash || url.searchParams.getAll('original').length !== 1 ||
+        url.searchParams.get('original') !== '1') return null;
+    return url.pathname + url.search;
+  });
+}

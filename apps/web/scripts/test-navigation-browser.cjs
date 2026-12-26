@@ -3556,10 +3556,13 @@ async function main() {
       page.on('request', request => {
         if (request.resourceType() === 'fetch' && request.url().includes('/api/image/test.jpg')) sources.push(new URL(request.url()).search);
       });
+      const archive = page.waitForEvent('download');
       await menu.getByRole('menuitem', { name: '下载图片包', exact: true }).click();
-      await page.getByText('已将 3 张图片交给浏览器下载', { exact: true }).waitFor();
-      assert.deepEqual(sources, ['?header', '?imported', '?background']);
-      assert.deepEqual(files.map(file => file.suggestedFilename().match(/图\d+\.jpg$/)?.[0]), ['图1.jpg', '图2.jpg', '图3.jpg']);
+      await page.getByText('已打包 3 张图片，按正文顺序编号', { exact: true }).waitFor();
+      const zip = await require('jszip').loadAsync(fs.readFileSync(await (await archive).path()), { checkCRC32: true });
+      assert.deepEqual(sources.slice().sort(), ['?background', '?header', '?imported']);
+      assert.deepEqual(Object.keys(zip.files), ['图01.jpg', '图02.jpg', '图03.jpg']);
+      assert.equal(files.length, 1);
 
       await publishing.getByRole('button', { name: '手机预览', exact: true }).click();
       const qrDialog = page.getByRole('dialog', { name: '手机预览', exact: true });

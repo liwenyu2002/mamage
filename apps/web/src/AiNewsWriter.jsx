@@ -17,7 +17,7 @@ import useNewsBatchProgress from './useNewsBatchProgress';
 import { newsDraftKey, importLegacyNewsDraft, formatNewsDate, recordNewsEdit, stepNewsEdit, isNewsBatchDone,
 restoreNewsForm, canSubmitNewsMaterial, withoutAlbumDefaults, newsMaterialReviewInput, splitNewsDraft,
 newsGenerationBase, newsGenerationConflicts, withoutActivityReviews } from './utils/newsWriterState';
-import { mergeNewsPhotos, NEWS_PHOTO_LIMIT, withArticleDescriptions } from './utils/newsPhotoSelection';
+import { indexArticlePhotoReferences, mergeNewsPhotos, NEWS_PHOTO_LIMIT, withArticleDescriptions } from './utils/newsPhotoSelection';
 import { getMediaKind } from './services/transferStore';
 import { wechatImportKey } from './utils/wechatDraftState';
 import { copyText } from './utils/clipboard';
@@ -696,9 +696,11 @@ const NewsWriter = ({ activityIntent, incoming, onDismiss, onTransfer, initialCh
     }
   };
 
-  const [downloadingImages, downloadImages] = useNewsImageDownload();
-  const handleSaveActiveImages = () =>
-    downloadImages(currentArticleHtml(), activeContent.title || '图片');
+  const [downloadingImages, downloadImages] = useNewsImageDownload(workspaceId);
+  const handleSaveActiveImages = () => {
+    const photoIdFor = indexArticlePhotoReferences([...selectedPhotos, ...(articlePhotos || [])]);
+    return downloadImages(currentArticleHtml(), activeContent.title || '图片', photoIdFor);
+  };
 
   const handleExportWord = async () => {
     try {

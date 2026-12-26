@@ -1228,7 +1228,7 @@ function WechatComposer({ currentUser, workspaceId, initialArticle = null, activ
     }
   }, [previewInfo]);
 
-  const [downloadingImages, downloadImages] = useNewsImageDownload();
+  const [downloadingImages, downloadImages] = useNewsImageDownload(workspaceId);
   const handleDownloadPack = () => downloadImages(listLayoutPhotos(doc), title || 'wechat');
 
   const handleCopyMarkdown = React.useCallback(async () => {
