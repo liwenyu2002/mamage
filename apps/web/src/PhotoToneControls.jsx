@@ -27,9 +27,19 @@ export default function PhotoToneControls({ draft, analysis, busy, facesLoading,
     onHoldOriginal(false);
     if (event.pointerId != null && event.currentTarget.hasPointerCapture(event.pointerId)) event.currentTarget.releasePointerCapture(event.pointerId);
   };
+  const renderControl = ([key, label, min = -100, max = 100, step = 1]) => {
+    const value = Number(Number(draft[key] || 0).toFixed(2));
+    return <div className={`tone-control tone-control--${key}`} key={key}>
+      <input id={`tone-value-${key}`} className="tone-number" type="number" aria-label={`${label}数值`} min={min} max={max} step={step} value={value} disabled={saving}
+        onFocus={onGestureStart} onBlur={onGestureEnd} onChange={e => onChange(key, e.target.value)} />
+      <EditorRange id={`tone-${key}`} label={key === 'exposure' ? `${label} EV` : label}
+        min={min} max={max} step={step} value={value} disabled={saving}
+        onLabelDoubleClick={() => onChange(key, 0)} onGestureStart={onGestureStart} onGestureEnd={onGestureEnd}
+        onChange={next => onChange(key, next)} />
+    </div>;
+  };
   const groups = [
-    ['明暗', [['exposure', '曝光', -4, 4, 0.05],
-      ['contrast', '对比度'], ['highlights', '高光'], ['shadows', '阴影'], ['whites', '白色色阶'], ['blacks', '黑色色阶']]],
+    ['明暗', [['contrast', '对比度'], ['highlights', '高光'], ['shadows', '阴影'], ['whites', '白色色阶'], ['blacks', '黑色色阶']]],
     ['白平衡', [['temperature', '色温'], ['tint', '色调']]],
     ['色彩', [['vibrance', '自然饱和度'], ['saturation', '饱和度']]],
     ['肤色', [['skinSaturation', '肤色饱和度'], ['skinBrightness', '肤色亮度']]],
@@ -42,9 +52,10 @@ export default function PhotoToneControls({ draft, analysis, busy, facesLoading,
         <button type="button" className="tone-icon" aria-label="关闭调色" title="关闭调色" onClick={onClose}><IconClose /></button>
       </header>
       <div className="tone-editor-body">
+        {mode === 'tone' && renderControl(['exposure', '曝光', -4, 4, 0.05])}
         <div className="tone-edit-modes" role="tablist" aria-label="编辑工具">
-          <button role="tab" type="button" aria-selected={mode === 'tone'} disabled={saving} onClick={() => onMode('tone')}><SlidersHorizontal size={16} />调色</button>
-          <button role="tab" type="button" aria-selected={mode === 'crop'} disabled={saving} onClick={() => onMode('crop')}><Crop size={16} />裁切与旋转</button>
+          <button role="tab" type="button" aria-selected={mode === 'tone'} disabled={saving} onClick={() => onMode('tone')}><SlidersHorizontal size={16} /><span>调色</span></button>
+          <button role="tab" type="button" aria-selected={mode === 'crop'} disabled={saving} onClick={() => onMode('crop')}><Crop size={16} /><span>裁切与旋转</span></button>
         </div>
         {sourceSize && <div className="tone-source-size">原图 {sourceSize.width} × {sourceSize.height}<span>{outputSize && `${outputSize.width} × ${outputSize.height}`}</span></div>}
         <div className="tone-chart" aria-label="亮度直方图">{histogram}
@@ -52,7 +63,7 @@ export default function PhotoToneControls({ draft, analysis, busy, facesLoading,
         </div>
         <div className="tone-editor-tools">
           <div className="tone-compare" role="group" aria-label="原图对照">
-            <button type="button" aria-pressed={comparison === 'side'} onClick={() => { onMode('tone'); onCompare(comparison === 'side' ? 'adjusted' : 'side'); }}><Columns2 size={14} />双图对比</button>
+            <button type="button" aria-pressed={comparison === 'side'} onClick={() => { onMode('tone'); onCompare(comparison === 'side' ? 'adjusted' : 'side'); }}><Columns2 size={14} /><span>双图对比</span></button>
             <button type="button" aria-pressed={comparison === 'split'} onClick={() => { onMode('tone'); onCompare(comparison === 'split' ? 'adjusted' : 'split'); }}>划线对比</button>
           </div>
           <button type="button" className="tone-icon" title="撤销" aria-label="撤销调色" disabled={!canUndo || saving} onClick={onUndo}><IconChevronLeft /></button>
@@ -101,17 +112,7 @@ export default function PhotoToneControls({ draft, analysis, busy, facesLoading,
         {mode === 'tone' && groups.map(([title, controls]) => (
           <fieldset className="tone-group" key={title} disabled={saving}>
             <legend>{title}</legend>
-            {controls.map(([key, label, min = -100, max = 100, step = 1]) => {
-              const value = Number(Number(draft[key] || 0).toFixed(2));
-              return <div className={`tone-control tone-control--${key}`} key={key}>
-                <input id={`tone-value-${key}`} className="tone-number" type="number" aria-label={`${label}数值`} min={min} max={max} step={step} value={value}
-                  onFocus={onGestureStart} onBlur={onGestureEnd} onChange={e => onChange(key, e.target.value)} />
-                <EditorRange id={`tone-${key}`} label={key === 'exposure' ? `${label} EV` : label}
-                  min={min} max={max} step={step} value={value} disabled={saving}
-                  onLabelDoubleClick={() => onChange(key, 0)} onGestureStart={onGestureStart} onGestureEnd={onGestureEnd}
-                  onChange={next => onChange(key, next)} />
-              </div>;
-            })}
+            {controls.map(renderControl)}
           </fieldset>
         ))}
       </div>

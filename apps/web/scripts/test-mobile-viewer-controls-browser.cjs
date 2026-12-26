@@ -66,6 +66,60 @@ function setKeyboardHeight(page, height) {
   }, height);
 }
 
+async function assertToneLayout(tone, keyboardOpen = false) {
+  for (const [locale, labels] of [
+    ['zh-CN', null],
+    ['en', ['Edit photo', 'Unsaved changes', 'Exposure compensation (EV)', 'Color adjustments', 'Crop and rotate', 'Compare side by side', 'Auto lighting', 'Reset adjustments', 'Save changes']],
+    ['de', ['Foto bearbeiten', 'Nicht gespeicherte Änderungen', 'Belichtungskorrektur in Lichtwerten (EV)', 'Farbanpassungen', 'Zuschneiden und drehen', 'Nebeneinander vergleichen', 'Automatische Belichtung', 'Einstellungen zurücksetzen', 'Änderungen speichern']],
+  ]) {
+    const { heights, ...layout } = await tone.evaluate((panel, { locale, labels }) => {
+      // Exercise translated text lengths without changing the app's locale or handlers.
+      const nodes = [
+        '.tone-editor-title h2', '.tone-editor-title span', '#tone-exposure label',
+        '.tone-edit-modes button:first-child span', '.tone-edit-modes button:last-child span',
+        '.tone-compare button:first-child span', '.tone-editor-footer button:first-child',
+        '.tone-editor-footer button:nth-child(2)', '.tone-save',
+      ].map(selector => panel.querySelector(selector).firstChild);
+      const originals = nodes.map(node => node.data);
+      const originalLang = panel.lang;
+      const body = panel.querySelector('.tone-editor-body');
+      const scrollTop = body.scrollTop;
+      try {
+        panel.lang = locale;
+        if (labels) nodes.forEach((node, i) => { node.data = labels[i]; });
+        body.scrollTop = 0;
+        const bounds = body.getBoundingClientRect();
+        const exposure = panel.querySelector('#tone-exposure').getBoundingClientRect();
+        const number = panel.querySelector('#tone-value-exposure').getBoundingClientRect();
+        const text = document.createRange();
+        text.selectNodeContents(nodes[2]);
+        const save = panel.querySelector('.tone-save');
+        const button = save.getBoundingClientRect();
+        const viewport = window.visualViewport;
+        return {
+          heights: { exposure: exposure.height, body: bounds.height, footer: button.height },
+          exposureVisible: exposure.top >= bounds.top && exposure.bottom <= bounds.bottom,
+          labelFits: [...text.getClientRects()].every(rect => rect.right <= number.left || rect.bottom <= number.top),
+          bodyFits: body.scrollWidth <= body.clientWidth + 1,
+          footerFits: save.parentElement.scrollWidth <= save.parentElement.clientWidth + 1,
+          saveReachable: button.height >= 44 && button.top >= viewport.offsetTop &&
+            button.bottom <= viewport.offsetTop + viewport.height &&
+            save.contains(document.elementFromPoint(button.x + button.width / 2, button.y + button.height / 2)),
+        };
+      } finally {
+        nodes.forEach((node, i) => { node.data = originals[i]; });
+        panel.lang = originalLang;
+        body.scrollTop = scrollTop;
+      }
+    }, { locale, labels });
+    assert.deepEqual(layout, {
+      exposureVisible: true, labelFits: true, bodyFits: true, footerFits: true,
+      // The disabled save button is expected to remain visible and have a touch target.
+      saveReachable: true,
+    }, `${locale}, keyboard ${keyboardOpen ? 'open' : 'closed'}: ${JSON.stringify(heights)}`);
+  }
+}
+
 async function verifyTone(page, viewer, keyboardHeight, renders, saves) {
   const toolbar = viewer.getByRole('toolbar', { name: '媒体操作' });
   const button = toolbar.getByRole('button', { name: '调色', exact: true });
@@ -76,6 +130,10 @@ async function verifyTone(page, viewer, keyboardHeight, renders, saves) {
   const image = await canvas.boundingBox();
   assert.ok(image.height >= 136 && image.width >= 208, `调色预览尺寸 ${JSON.stringify(image)}`);
   assert.ok(await canvas.evaluate(visibleHit));
+  await assertToneLayout(tone);
+  const exposureSlider = tone.getByRole('slider', { name: '曝光 EV' });
+  await tone.getByRole('spinbutton', { name: '曝光数值' }).press('Tab');
+  assert.equal(await exposureSlider.evaluate(el => document.activeElement === el), true);
 
   await tone.getByRole('tab', { name: '裁切与旋转' }).tap();
   await tone.getByRole('button', { name: '1:1', exact: true }).tap();
@@ -114,6 +172,7 @@ async function verifyTone(page, viewer, keyboardHeight, renders, saves) {
   await page.waitForFunction(() => !document.querySelector('.tone-save').disabled);
   assert.ok(await exposure.evaluate(visibleHit));
   assert.ok(await save.evaluate(visibleHit));
+  await assertToneLayout(tone, true);
   assert.ok((await canvas.boundingBox()).height >= 72, '键盘打开时仍能看到调色照片');
   await Promise.all([
     page.waitForResponse(response => new URL(response.url()).pathname === '/api/photos/101' &&
