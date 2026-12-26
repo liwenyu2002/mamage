@@ -1,6 +1,11 @@
 // Keep clipboard compatibility transformations separate from the canvas and preview.
 import { copyContent } from '../utils/clipboard';
-import { docToHtmlRaw, safeLayoutHref, sanitizeWechatHtml, unproxyWeChatImages } from './docModel';
+import { dequoteWeChatCssUrls, docToHtmlRaw, safeLayoutHref, sanitizeWechatHtml, unproxyWeChatImages } from './docModel';
+import { galleryDeliveryUrl, galleryOriginalId, isGalleryImageAddress, photoAddress, PHOTO_SOURCE_BATCH,
+  requestOriginalBatch, withGalleryPhotoId } from '../utils/galleryOriginals';
+import { assertCurrentSession, getToken, sessionHeaders, tabWorkspaceHeaders } from '../services/sessionToken';
+import { requestDeadline } from '../services/requestDeadline';
+import { wechatSampleReference } from './sampleReferences';
 import { isPlaceholderImage } from './imagePlaceholders';
 
 function clipboardTemplate(html) {
@@ -33,18 +38,46 @@ function copyPicture(node, src) {
   return image;
 }
 
+// Flatten a positioned single raster without discarding its viewBox clipping.
+function clippedSvgImage(svg) {
+  const images = svg.querySelectorAll('image');
+  if (images.length !== 1) return null;
+  const image = images[0];
+  const box = (svg.getAttribute('viewBox') || '').trim().split(/[ ,]+/).map(Number);
+  const x = Number(image.getAttribute('x') || 0), y = Number(image.getAttribute('y') || 0);
+  const width = Number(image.getAttribute('width')), height = Number(image.getAttribute('height'));
+  // Preserve complex clipping/coordinate transforms in their native form.
+  if (svg.matches('[transform],[mask],[clip-path]') || svg.querySelector('[transform],[mask],[clip-path]')) return false;
+  if (box.length !== 4 || ![...box, x, y, width, height].every(Number.isFinite) ||
+      Math.min(box[2], box[3], width, height) <= 0) return x || y ? false : null;
+  if (x === box[0] && y === box[1] && width === box[2] && height === box[3]) return null;
+  if (svg.querySelector('text,foreignObject,animate,set')) return false;
+  return { image, left: 100 * (x - box[0]) / box[2], top: 100 * (y - box[1]) / box[3],
+    width: 100 * width / box[2], height: 100 * height / box[3], ratio: 100 * box[3] / box[2] };
+}
+
 function flattenSvg(svg) {
   const section = svg.ownerDocument.createElement('section');
+  const crop = clippedSvgImage(svg);
+  if (crop === false) return false;
+  if (crop) section.style.cssText = `position:relative;overflow:hidden;width:100%;height:0;padding-top:${crop.ratio}%;`;
   function copy(node, parent) {
     const { localName: tag } = node;
     if (SVG_METADATA.has(tag)) return;
     if (tag === 'img' || tag === 'image') {
       const src = (node.getAttribute('src') || node.getAttribute('href') || node.getAttribute('xlink:href') || '').trim();
-      if (COPY_IMAGE_SRC.test(src)) parent.append(copyPicture(node, src));
+      if (COPY_IMAGE_SRC.test(src)) {
+        const image = copyPicture(node, src);
+        if (crop?.image === node) {
+          image.style.cssText = `position:absolute;display:block;max-width:none;left:${crop.left}%;top:${crop.top}%;width:${crop.width}%;height:${crop.height}%;`;
+          image.style.objectFit = node.getAttribute('preserveAspectRatio') === 'none' ? 'fill' : 'contain';
+        }
+        parent.append(image);
+      }
       return;
     }
     const background = backgroundPhoto(node);
-    if (background) parent.append(copyPicture(node, background));
+    if (background && tag !== 'a') parent.append(copyPicture(node, background));
     if (tag === 'text') {
       if (!node.textContent.trim()) return;
       const paragraph = svg.ownerDocument.createElement('p');
@@ -62,11 +95,17 @@ function flattenSvg(svg) {
     if (tag === 'a') {
       container = svg.ownerDocument.createElement('a');
       container.setAttribute('href', node.getAttribute('href') || node.getAttribute('xlink:href') || '');
+      if (background) container.append(copyPicture(node, background));
     }
     for (const child of node.children) copy(child, container);
     if (container !== parent && container.childNodes.length) parent.append(container);
   }
-  copy(svg, section);
+  const frame = crop ? svg.ownerDocument.createElement('section') : section;
+  if (crop) {
+    frame.style.cssText = 'position:absolute;top:0;left:0;right:0;bottom:0;';
+    section.append(frame);
+  }
+  copy(svg, frame);
   const pictures = [...section.querySelectorAll('img')];
   // A known translating carousel may repeat its first frame as the last frame.
   // Never deduplicate ordinary photos or separate backgrounds by URL.
@@ -74,21 +113,35 @@ function flattenSvg(svg) {
   if (svg.querySelector('animateTransform[type="translate"][repeatCount="indefinite"]') && pictures.length > 2
       && first.dataset.gallerySlot !== undefined && first.dataset.gallerySlot === last.dataset.gallerySlot
       && first.getAttribute('src') === last.getAttribute('src')) last.remove();
-  if (!section.childNodes.length) return false;
+  if (!frame.childNodes.length) return false;
   svg.replaceWith(section);
   return true;
 }
 
-function preserveClipboardBlocks(fragment) {
-  let flattenedSvg = false;
+function preserveClipboardBlocks(fragment, raw) {
+  let flattenedSvg = false, retainedSvgCrop = false;
   for (const svg of fragment.querySelectorAll('svg')) {
-    if (fragment.contains(svg) && !svg.parentElement?.closest('svg') && flattenSvg(svg)) flattenedSvg = true;
+    if (!fragment.contains(svg) || svg.parentElement?.closest('svg')) continue;
+    if (flattenSvg(svg)) flattenedSvg = true;
+    else if (clippedSvgImage(svg) === false) retainedSvgCrop = true;
   }
   for (const node of fragment.querySelectorAll('[style]')) {
     if (node.closest('svg') || node.localName === 'img') continue;
     const background = backgroundPhoto(node);
     if (!background) continue;
-    const style = node.getAttribute('style').replace(BACKGROUND_IMAGE, '').replace(/^;\s*/, '');
+    const originalStyle = node.getAttribute('style');
+    if (raw && /(?:^|;)\s*background-(?:size|position)\s*:/i.test(originalStyle)) {
+      // These hidden images are sizing placeholders, not image placements.
+      for (const image of node.querySelectorAll('img[style]')) {
+        let owner = image.parentElement;
+        while (owner && !backgroundPhoto(owner)) owner = owner.parentElement;
+        if (owner === node && /(?:^|;)\s*(?:opacity\s*:\s*0(?:\.0+)?|visibility\s*:\s*hidden)\s*(?:!important\s*)?(?:;|$)/i.test(image.getAttribute('style'))) {
+          image.remove();
+        }
+      }
+      continue;
+    }
+    const style = originalStyle.replace(BACKGROUND_IMAGE, '').replace(/^;\s*/, '');
     node.setAttribute('style', style);
     node.prepend(copyPicture(node, background));
   }
@@ -97,7 +150,7 @@ function preserveClipboardBlocks(fragment) {
       paragraph.append(fragment.ownerDocument.createElement('br'));
     }
   }
-  return flattenedSvg;
+  return { flattenedSvg, retainedSvgCrop };
 }
 
 function comparableImageUrl(value) {
@@ -126,25 +179,36 @@ function compareRunImages(expected, actual) {
 }
 
 const imageSourcesIn = node => [...node.querySelectorAll('img')].map(img => img.getAttribute('src')?.trim() || '');
+const rawImageSourcesIn = node => [...node.querySelectorAll('img,image,[style]')].flatMap(element => {
+  if (element.closest('defs,mask,clipPath,symbol')) return [];
+  if (element.localName === 'img') return [element.getAttribute('src')?.trim() || ''];
+  if (element.localName === 'image') return [element.getAttribute('href') || element.getAttribute('xlink:href') || ''];
+  const background = backgroundPhoto(element);
+  return background ? [background] : [];
+});
 const hasTemplatePlaceholder = html => /\{\{[^}]+\}\}/.test(html);
 const visibleText = text => String(text ?? '').replace(/\s+/g, '');
 
-function restoreImageLinks(node, items, includeNative = false) {
+function restoreImageLinks(node, items, includeNative = false, markGallery = false) {
   const bySource = new Map();
   for (const { block } of items) {
     if (block?.type !== 'imageCard') continue;
     const source = comparableImageUrl(block.src);
     if (!bySource.has(source)) bySource.set(source, []);
-    bySource.get(source).push(safeLayoutHref(block.linkHref));
+    bySource.get(source).push(block);
   }
   const selector = includeNative ? 'img[src],image,[data-gallery-slot][style]' : 'img[src]';
   for (const image of node.querySelectorAll(selector)) {
     const src = image.getAttribute('src') || (image.localName === 'image'
       ? image.getAttribute('href') || image.getAttribute('xlink:href') : backgroundPhoto(image));
     const slot = image.getAttribute('data-gallery-slot');
-    const href = includeNative && slot !== null && src
-      ? safeLayoutHref(items[Number(slot)]?.block?.linkHref)
-      : bySource.get(comparableImageUrl(src))?.shift();
+    const block = includeNative && slot !== null && src
+      ? items[Number(slot)]?.block : bySource.get(comparableImageUrl(src))?.shift();
+    if (markGallery && block?.photoId && src) {
+      const identified = withGalleryPhotoId(src, block.photoId);
+      if (identified !== src) setClipboardImageUrl(image, identified);
+    }
+    const href = safeLayoutHref(block?.linkHref);
     if (!href) continue;
     const existing = image.closest('a');
     if (existing && node.contains(existing)) {
@@ -177,29 +241,57 @@ function restoreClipboardDescriptions(node, items) {
   }
 }
 
-function resolveClipboardUrls(html, origin) {
-  const template = clipboardTemplate(html);
-  for (const node of template.content.querySelectorAll('img[src],a[href]')) {
-    const attribute = node.localName === 'img' ? 'src' : 'href';
-    const value = node.getAttribute(attribute).trim();
-    if (!/^\/(?!\/)/.test(value)) continue;
-    try {
-      const url = new URL(value, origin);
-      if (url.origin === origin) node.setAttribute(attribute, url.href);
-    } catch { /* Leave an invalid link for the export check to flag. */ }
+function clipboardImageUrl(element) {
+  if (element.localName === 'img') return element.getAttribute('src')?.trim() || '';
+  if (element.localName === 'image') return (element.getAttribute('href') || element.getAttribute('xlink:href') || '').trim();
+  return backgroundPhoto(element);
+}
+
+function setClipboardImageUrl(element, url) {
+  if (element.localName === 'img') {
+    element.setAttribute('src', url);
+    element.removeAttribute('srcset');
+  } else if (element.localName === 'image') {
+    element.setAttribute('href', url);
+    element.removeAttribute('xlink:href');
+  } else {
+    element.setAttribute('style', element.getAttribute('style').replace(BACKGROUND_IMAGE,
+      (match, first, second, third) => match.replace(first ?? second ?? third, () => url)));
   }
-  return template.innerHTML;
+}
+
+function resolveClipboardLinks(root, base) {
+  for (const anchor of root.querySelectorAll('a[href],a[xlink\\:href]')) {
+    const href = (anchor.getAttribute('href') || anchor.getAttribute('xlink:href') || '').trim();
+    if (!href || (href.startsWith('#') && base === window.location.href) || /^(mailto|tel):/i.test(href)) continue;
+    try {
+      const url = new URL(href, base);
+      if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || /[\\\u0000-\u001f\u007f]/.test(href)) throw Error();
+      anchor.setAttribute('href', url.href);
+    } catch { anchor.removeAttribute('href'); }
+    anchor.removeAttribute('xlink:href');
+  }
+}
+
+function resolveRawLinks(root, block) {
+  const sample = block?.kind === 'raw' && wechatSampleReference(block.sampleReference);
+  if (sample) resolveClipboardLinks(root, sample.sourceUrl);
 }
 
 export function renderLinkedWechatPreview(doc, options, asFragment = false) {
+  return renderNativeLayout(doc, options, asFragment);
+}
+
+function renderNativeLayout(doc, options, asFragment, markGallery = false) {
   const { html, runs, grouped, pageStyle } = docToHtmlRaw(doc, { ...options, trackDelivery: true });
-  if (!doc.some(block => block.type === 'imageCard' && safeLayoutHref(block.linkHref))) return sanitizeWechatHtml(html, asFragment);
+  if (!markGallery && !doc.some(block => block.type === 'imageCard' && safeLayoutHref(block.linkHref))) return sanitizeWechatHtml(html, asFragment);
   const template = clipboardTemplate('<section></section>');
   const article = template.content.firstElementChild;
   article.style.cssText = pageStyle;
   for (const [index, { items }] of runs.entries()) {
     const run = clipboardTemplate(grouped[index]);
-    restoreImageLinks(run.content, items, true);
+    if (markGallery) resolveRawLinks(run.content, items[0].block);
+    restoreImageLinks(run.content, items, true, markGallery);
     article.append(run.content);
   }
   return sanitizeWechatHtml(template.innerHTML, asFragment);
@@ -225,14 +317,16 @@ function clipboardArticle(doc, options) {
     const run = article.ownerDocument.createElement('section');
     run.dataset.mmDeliveryRun = String(runIndex);
     run.innerHTML = unproxyWeChatImages(grouped[runIndex]);
-    const flattenedSvg = preserveClipboardBlocks(run);
-    const sources = items[0].block?.kind === 'raw' ? imageSourcesIn(run)
+    const raw = items[0].block?.kind === 'raw';
+    resolveRawLinks(run, items[0].block);
+    const { flattenedSvg, retainedSvgCrop } = preserveClipboardBlocks(run, raw);
+    const sources = raw ? rawImageSourcesIn(run)
       : items.flatMap(({ block }) => block?.type === 'imageCard' ? [block.src] : []);
     for (const image of run.querySelectorAll('img')) {
       if (isPlaceholderImage(image.getAttribute('src')?.trim())) image.remove();
     }
     article.append(run);
-    return { sources, flattenedSvg };
+    return { sources, flattenedSvg, retainedSvgCrop, raw };
   });
   const safe = sanitizeWechatHtml(template.innerHTML, true);
   template.content.replaceChildren(safe);
@@ -241,8 +335,8 @@ function clipboardArticle(doc, options) {
   for (const node of [...template.content.firstElementChild.children]) {
     const runIndex = Number(node.dataset.mmDeliveryRun);
     const { items } = runs[runIndex];
-    const { sources, flattenedSvg } = expected[runIndex];
-    let urls = imageSourcesIn(node);
+    const { sources, flattenedSvg, retainedSvgCrop, raw } = expected[runIndex];
+    let urls = raw ? rawImageSourcesIn(node) : imageSourcesIn(node);
     let { missing, duplicate, reordered } = compareRunImages(sources, urls);
     const hasPlaceholder = hasTemplatePlaceholder(node.innerHTML);
     let simplifiedStyle = false;
@@ -269,12 +363,12 @@ function clipboardArticle(doc, options) {
         simplifiedStyle = true;
       }
     }
-    restoreImageLinks(node, items);
     if (!missing && (simplifiedStyle || (!duplicate && !reordered))) restoreClipboardDescriptions(node, items);
+    restoreImageLinks(node, items, false, true);
     imageSources.push(...urls);
     imageCount += sources.length;
-    if (missing || hasPlaceholder || simplifiedStyle || flattenedSvg) diagnostics.push({
-      index: items[0].index, missingImages: missing, hasPlaceholder, simplifiedStyle, flattenedSvg,
+    if (missing || hasPlaceholder || simplifiedStyle || flattenedSvg || retainedSvgCrop) diagnostics.push({
+      index: items[0].index, missingImages: missing, hasPlaceholder, simplifiedStyle, flattenedSvg, retainedSvgCrop,
     });
     node.replaceWith(...node.childNodes);
   }
@@ -286,7 +380,91 @@ function clipboardArticle(doc, options) {
  * HTML 由调用方完成渲染与清洗。写入前补齐站内路径，跨站粘贴时仍指向原站点。
  * Secure origins use Async Clipboard; HTTP uses an explicit selection/copy fallback.
  */
+const MISSING_GALLERY_SOURCE = new Set(['PHOTO_NOT_FOUND', 'PHOTO_ORIGINAL_UNAVAILABLE', 'PHOTOS_ONLY']);
+
+async function prepareClipboardHtml(html) {
+  const template = clipboardTemplate(html);
+  resolveClipboardLinks(template.content, window.location.href);
+  const images = [...template.content.querySelectorAll('img,image,[style]')].flatMap(element => {
+    const src = clipboardImageUrl(element);
+    return src ? [{ element, src, address: photoAddress(src), id: galleryOriginalId(src) }] : [];
+  });
+  const placements = new Map();
+  for (const [index, image] of images.entries()) {
+    if (!isGalleryImageAddress(image.address) || !image.address.searchParams.has('ma')) continue;
+    if (!image.id) throw Object.assign(new Error(`第 ${index + 1} 张配图无法核对图库编号，请重新选图后再复制`),
+      { code: 'WECHAT_CLIPBOARD_PHOTO_UNAVAILABLE', positions: [index + 1] });
+    if (!placements.has(image.id)) placements.set(image.id, []);
+    placements.get(image.id).push({ ...image, index });
+  }
+
+  const token = getToken(), binding = tabWorkspaceHeaders(token);
+  const isCurrent = () => token === getToken() && binding === tabWorkspaceHeaders(token);
+  if (placements.size) {
+    if (!token) throw new Error('登录已失效，请重新登录后再复制');
+    const check = () => {
+      assertCurrentSession(token);
+      if (!isCurrent()) throw new Error('工作空间已切换，请重新复制');
+    };
+    const ids = [...placements.keys()];
+    const headers = sessionHeaders(token, { 'Content-Type': 'application/json' });
+    const deadline = requestDeadline(undefined, 12000);
+    function unavailable(batch) {
+      const positions = batch.flatMap(id => placements.get(id).map(image => image.index + 1)).sort((a, b) => a - b);
+      return Object.assign(new Error(`第 ${positions.join('、')} 张图库配图无法核对或已失效，请在画布重新选图后再复制`),
+        { code: 'WECHAT_CLIPBOARD_PHOTO_UNAVAILABLE', positions });
+    }
+    async function refresh(batch) {
+      check();
+      let urls;
+      try { urls = await requestOriginalBatch(batch, headers, deadline.signal); }
+      catch (error) {
+        check();
+        if (batch.length === 1 || !MISSING_GALLERY_SOURCE.has(error.code)) throw unavailable(batch);
+        const middle = Math.ceil(batch.length / 2);
+        await refresh(batch.slice(0, middle));
+        await refresh(batch.slice(middle));
+        return;
+      }
+      check();
+      batch.forEach((id, index) => {
+        if (!urls[index]) throw unavailable([id]);
+        for (const { element, src } of placements.get(id)) {
+          setClipboardImageUrl(element, withGalleryPhotoId(galleryDeliveryUrl(urls[index], src), id));
+        }
+      });
+    }
+    try {
+      for (let start = 0; start < ids.length; start += PHOTO_SOURCE_BATCH) {
+        await refresh(ids.slice(start, start + PHOTO_SOURCE_BATCH));
+      }
+    } finally { deadline.close(); }
+  }
+  for (const { element, id } of images) {
+    const src = clipboardImageUrl(element);
+    if (/^\/(?!\/)/.test(src)) setClipboardImageUrl(element, new URL(src, window.location.origin).href);
+    if (id && placements.has(id) && ['img', 'image'].includes(element.localName)) {
+      // Pasting must use the renewed rendition, not a competing lazy source.
+      for (const name of ['data-src', 'data-original', 'data-srcset']) element.removeAttribute(name);
+      if (element.localName === 'img' && element.parentElement?.localName === 'picture') {
+        for (const alternate of element.parentElement.querySelectorAll(':scope > source')) alternate.remove();
+      }
+    }
+  }
+  return { html: template.innerHTML, isCurrent };
+}
+
 export async function copyWechatRichText({ html, plainText }) {
-  await copyContent({ html: resolveClipboardUrls(String(html || ''), window.location.origin), plainText: String(plainText || '') });
+  const prepared = await prepareClipboardHtml(String(html || ''));
+  if (!prepared.isCurrent()) throw new Error('工作空间已切换，请重新复制');
+  await copyContent({ ...prepared, plainText: String(plainText || '') });
   return { ok: true };
+}
+
+export async function copyWechatSvgSource(doc, options) {
+  const layout = renderNativeLayout(doc, options, false, true);
+  if (hasTemplatePlaceholder(layout)) throw new Error('仍有未替换的模板占位符，先在画布中补全再复制');
+  const prepared = await prepareClipboardHtml(unproxyWeChatImages(layout));
+  if (!prepared.isCurrent()) throw new Error('工作空间已切换，请重新复制');
+  await copyContent({ plainText: dequoteWeChatCssUrls(prepared.html), isCurrent: prepared.isCurrent });
 }

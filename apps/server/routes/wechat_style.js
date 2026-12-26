@@ -95,7 +95,7 @@ router.post('/import-article', requirePermission('ai.generate'), async (req, res
 
     let result;
     try {
-      result = extractFullArticleFromHtml(html);
+      result = extractFullArticleFromHtml(html, { sourceUrl: finalUrl });
     } catch (e) {
       // 解析器目前唯一会 throw 的场景：找不到 #js_content 容器，或内容超出体积上限
       return res.status(422).json({ code: 4221, message: (e && e.message) || '不是有效的公众号文章页' });

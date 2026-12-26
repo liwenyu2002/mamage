@@ -173,12 +173,31 @@ function testBackgroundWrapperPreserved() {
   console.log('[test_article_import] background-wrapper preserved OK (含 reset-then-override + 反面钻穿)');
 }
 
+function testRelativeLinksAndLinkedSvg() {
+  const sourceUrl = 'https://mp.weixin.qq.com/s/fixture/article';
+  const src = 'https://mmbiz.qpic.cn/fixture/640';
+  const html = '<div id="js_content"><p><a href="/s/next">下一篇</a><a href="?page=2">第二页</a>' +
+    '<a href="https://name@example.test/s/no">无效链接</a></p>' +
+    '<svg viewBox="0 0 20 20"><a href="/s/crop"><image href="' + src +
+    '" x="-20" width="40" height="20" aria-label="裁切图"></image></a></svg>' +
+    '<svg viewBox="0 0 40 20"><a href="/s/flat"><image href="' + src +
+    '" width="40" height="20" aria-label="整图"></image></a></svg></div>';
+  const { blocks, imageCount } = extractFullArticleFromHtml(html, { sourceUrl });
+  assert.equal(imageCount, 2);
+  assert.match(blocks[0], /href="https:\/\/mp\.weixin\.qq\.com\/s\/next"/);
+  assert.match(blocks[0], /href="https:\/\/mp\.weixin\.qq\.com\/s\/fixture\/article\?page=2"/);
+  assert.doesNotMatch(blocks[0], /name@example/);
+  assert.match(blocks[1], /viewBox="0 0 20 20".*href="https:\/\/mp\.weixin\.qq\.com\/s\/crop".*x="-20"/s);
+  assert.match(blocks[2], /<a href="https:\/\/mp\.weixin\.qq\.com\/s\/flat"><img[^>]+alt="整图"/);
+}
+
 function main() {
   testMainFixture();
   testMetaFallback();
   testNoContainerThrows();
   testOverMaxBlocksMerged();
   testBackgroundWrapperPreserved();
+  testRelativeLinksAndLinkedSvg();
   console.log('[test_article_import] ALL PASS');
 }
 

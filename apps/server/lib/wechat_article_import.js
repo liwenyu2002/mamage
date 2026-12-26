@@ -111,15 +111,17 @@ function normalizeImages($, $root) {
   });
 }
 
-// href 只信任 http/https；javascript:/weixin:// 等伪协议或空 href 直接剥掉属性本身
-// （保留 <a> 标签结构，只是它不再是可点击链接）。
-function sanitizeLinks($, $root) {
+// Imported relative links belong to the article, not the workstation.
+function sanitizeLinks($, $root, sourceUrl) {
   $root.find('a').each((_, a) => {
-    const $a = $(a);
-    const href = $a.attr('href');
-    if (!href || !/^https?:\/\//i.test(href.trim())) {
-      $a.removeAttr('href');
-    }
+    const anchor = $(a);
+    const href = (anchor.attr('href') || anchor.attr('xlink:href') || '').trim();
+    anchor.removeAttr('href').removeAttr('xlink:href');
+    if (!href || /[\\\u0000-\u001f\u007f]/.test(href)) return;
+    try {
+      const url = new URL(href, sourceUrl);
+      if (['http:', 'https:'].includes(url.protocol) && !url.username && !url.password) anchor.attr('href', url.href);
+    } catch { /* Keep the anchor label even when there is no safe destination. */ }
   });
 }
 
@@ -277,6 +279,16 @@ function flattenStandaloneSvgPictures($, root) {
     const images = svg.find('image').filter((_, image) => !$(image).parents('defs,clipPath,mask,pattern,symbol').length);
     if (!images.length || svg.parents('svg').length || svg.find('text,foreignObject').text().trim() ||
         svg.find('img,[style*="url("]').addBack('[style*="url("]').length) return;
+    const viewBox = String(svg.attr('viewBox') || svg.attr('viewbox') || '').trim().split(/[ ,]+/).map(Number);
+    const keepsGeometry = images.toArray().some(image => {
+      const node = $(image);
+      const { width, height } = imageDimensions(image.attribs);
+      const fourth = viewBox.length === 4 && viewBox.every(Number.isFinite);
+      return Number.parseFloat(node.attr('x')) || Number.parseFloat(node.attr('y')) ||
+        (fourth && (viewBox[0] || viewBox[1] || width !== viewBox[2] || height !== viewBox[3])) ||
+        node.add(node.parentsUntil(svg)).toArray().some(element => ['clip-path', 'mask', 'transform']
+          .some(attribute => $(element).attr(attribute) || new RegExp('(?:^|;)\\s*' + attribute + '\\s*:', 'i').test($(element).attr('style') || '')));
+    });
     const raster = [];
     for (const image of images.toArray()) {
       try {
@@ -285,26 +297,39 @@ function flattenStandaloneSvgPictures($, root) {
           if (/\.svgz?$/i.test(new URL(url).pathname)) throw Error('UNSUPPORTED_IMAGE');
           return url;
         });
-        if (!src) continue;
+        if (!src) {
+          if (keepsGeometry) $(image).remove();
+          continue;
+        }
+        if (keepsGeometry) {
+          $(image).attr('href', src).removeAttr('xlink:href');
+          for (const name of LAZY_SRC_ATTR_NAMES) $(image).removeAttr(name);
+          raster.push(image);
+          continue;
+        }
         const { width, height } = imageDimensions(image.attribs);
         const img = $('<img>').attr('src', src);
-        const alt = image.attribs.alt || (images.length === 1 && svg.children('title').first().text().trim());
+        const alt = image.attribs.alt || image.attribs['aria-label'] || (images.length === 1 && svg.children('title').first().text().trim());
         if (alt) img.attr('alt', alt);
         if (width && height) img.attr({ width: String(width), height: String(height), style: 'height:auto' });
-        raster.push(img[0]);
-      } catch { partial = true; }
+        const link = $(image).parentsUntil(svg, 'a[href]').first().attr('href');
+        raster.push(link ? $('<a>').attr('href', link).append(img)[0] : img[0]);
+      } catch {
+        if (keepsGeometry) $(image).remove();
+        partial = true;
+      }
     }
-    svg.replaceWith(raster);
+    if (!keepsGeometry || !raster.length) svg.replaceWith(raster);
   });
   return partial;
 }
 
-function cleanContainer($, $container) {
+function cleanContainer($, $container, sourceUrl) {
   const $clone = $container.clone();
   stripComments($, $clone);
   $clone.find(REMOVE_TAGS_SELECTOR).remove();
   normalizeImages($, $clone);
-  sanitizeLinks($, $clone);
+  sanitizeLinks($, $clone, sourceUrl);
   cleanHiddenStyles($, $clone);
   const partial = flattenStandaloneSvgPictures($, $clone);
   promoteLazyBackgroundImages($, $clone); // 必须早于属性白名单：data-lazy-bgimg 随后会被白名单删除
@@ -320,7 +345,7 @@ function cleanContainer($, $container) {
 function isEffectiveNode($el, $) {
   const text = $el.text().replace(/\s+/g, '');
   if (text.length > 0) return true;
-  if ($el.is('img') || $el.find('img').length > 0) return true;
+  if ($el.is('img') || $el.find('img,svg image[href],svg image[xlink\\:href]').length > 0) return true;
   let hasBackgroundImage = false;
   $el.find('*').addBack().each((_, n) => {
     if (hasBackgroundImage) return;
@@ -443,7 +468,7 @@ function groupOverlappingNodes(blockNodes, $) {
  * extractFullArticleFromHtml(html) -> { title, author, blocks, imageCount, blockCount }
  * blocks: string[]，每个元素是一个顶层内容块的 outerHTML；不做网络请求。
  */
-function extractFullArticleFromHtml(html) {
+function extractFullArticleFromHtml(html, { sourceUrl } = {}) {
   if (!html || typeof html !== 'string') {
     throw new Error('不是有效的公众号文章页');
   }
@@ -458,8 +483,8 @@ function extractFullArticleFromHtml(html) {
   const author = ($('#js_name').first().text().trim())
     || ($('meta[name="author"]').attr('content') || '').trim();
 
-  const { root: $cleaned, partial } = cleanContainer($, $container);
-  const imageCount = $cleaned.find('img').length;
+  const { root: $cleaned, partial } = cleanContainer($, $container, sourceUrl);
+  const imageCount = $cleaned.find('img,svg image[href],svg image[xlink\\:href]').length;
 
   const $contentRoot = drillToContentLevel($cleaned, $);
   const blockNodes = orderedBlockNodes($, $contentRoot);

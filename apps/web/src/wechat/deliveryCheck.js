@@ -46,7 +46,8 @@ export function inspectClipboardOutput({ html, imageCount, diagnostics, imageSou
     missingImages: diagnostics ? diagnostics.reduce((total, item) => total + item.missingImages, 0)
       : Math.max(0, imageCount - urls.length),
     hasPlaceholder: diagnostics ? diagnostics.some(item => item.hasPlaceholder) : PLACEHOLDER.test(html),
-    imageProblems: [...new Set(urls.map(imageProblem).filter(Boolean))],
+    imageProblems: [...new Set([...urls.map(imageProblem).filter(Boolean),
+      ...(diagnostics?.some(item => item.retainedSvgCrop) ? ['复杂 SVG 裁切保留了原样式，普通粘贴可能丢失'] : [])])],
   };
 }
 
@@ -151,7 +152,7 @@ export function checkDelivery({ doc, title, digest, titleLimit, digestLimit, ren
   const rendered = renderClipboardArticle(doc, renderOptions);
   const output = inspectClipboardOutput(rendered);
   bodyProblems.push(...output.imageProblems.filter(problem => !imageProblems.has(problem)));
-  for (const { index, missingImages, hasPlaceholder, simplifiedStyle, flattenedSvg } of rendered.diagnostics) {
+  for (const { index, missingImages, hasPlaceholder, simplifiedStyle, flattenedSvg, retainedSvgCrop } of rendered.diagnostics) {
     const problems = [];
     if (missingImages) problems.push(`${missingImages} 张图片未进入复制内容`);
     if (hasPlaceholder && !blockIssues.get(index)?.problems.includes('有占位文字待填写')) {
@@ -159,6 +160,7 @@ export function checkDelivery({ doc, title, digest, titleLimit, digestLimit, ren
     }
     if (simplifiedStyle) problems.push('原样式无法完整保留稿件内容，复制时改用兼容排版');
     if (flattenedSvg) problems.push('复制时会把 SVG 转为静态图文');
+    if (retainedSvgCrop) problems.push('复杂 SVG 裁切保留了原样式，普通粘贴可能丢失');
     addBlockIssue(index, labels[index], problems);
   }
   if (bodyProblems.length) issues.push({ target: 'body', label: '正文', problems: bodyProblems });

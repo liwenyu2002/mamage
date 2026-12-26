@@ -20,14 +20,17 @@ async function bundle() {
       resolveId(id) { if (id === input) return input; },
       load(id) {
         if (id === input) return `
-          import { renderClipboardArticle, copyWechatRichText } from './wechatExport';
+          import { renderClipboardArticle, copyWechatRichText, copyWechatSvgSource } from './wechatExport';
           import { buildWechatMobilePreview } from './wechatMobilePreview';
           import { semanticLayoutExport } from './layoutSemanticExport';
           import { docToPlainText } from './docModel';
           import { checkDelivery } from './deliveryCheck';
           import { freezeContent, templateLayout, materializeLayout } from '../utils/wechatWorkflow';
           import { THEME_PRESETS } from './themes';
-          window.fixture = { renderClipboardArticle, copyWechatRichText, docToPlainText, checkDelivery,
+          import { bindTabWorkspace, setToken } from '../services/sessionToken';
+          setToken('synthetic-session');
+          bindTabWorkspace({ 'x-mamage-unit-id': '23' });
+          window.fixture = { renderClipboardArticle, copyWechatRichText, copyWechatSvgSource, docToPlainText, checkDelivery,
             freezeContent, templateLayout, materializeLayout, THEME_PRESETS, buildWechatMobilePreview, semanticLayoutExport };
         `;
       },
@@ -46,7 +49,8 @@ test('WeChat rich-text export retains article semantics in an offline clipboard 
   const context = await browser.newContext({ serviceWorkers: 'block' });
   await context.grantPermissions(['clipboard-read', 'clipboard-write'], { origin: source });
   await context.grantPermissions(['clipboard-read', 'clipboard-write'], { origin: target });
-  const errors = [], requested = [];
+  const errors = [], requested = [], manifests = [];
+  const denied = new Set();
   await context.route('**/*', route => {
     const url = new URL(route.request().url());
     if (url.pathname === '/' && [source, target].includes(url.origin)) {
@@ -54,6 +58,15 @@ test('WeChat rich-text export retains article semantics in an offline clipboard 
         (url.origin === source ? '<script type="module" src="/fixture.js"></script>' : '') });
     }
     if (url.href === source + '/fixture.js') return route.fulfill({ contentType: 'application/javascript', body: script });
+    if (url.origin === source && url.pathname === '/api/photos/delivery-sources') {
+      const { photoIds } = route.request().postDataJSON();
+      manifests.push(photoIds);
+      assert.equal(route.request().headers()['x-mamage-unit-id'], '23');
+      if (photoIds.some(id => denied.has(id))) return route.fulfill({ status: 404, json: { error: 'PHOTO_NOT_FOUND' } });
+      return route.fulfill({ json: { items: photoIds.map(id => ({
+        id, url: '/api/image/' + id + '.png?ma=renewed-fixture&original=1',
+      })) } });
+    }
     if (url.origin === source && url.pathname.startsWith('/api/image/')) {
       requested.push(url.pathname + url.search);
       return route.fulfill({ contentType: 'image/png', body: png });
@@ -207,7 +220,7 @@ test('WeChat rich-text export retains article semantics in an offline clipboard 
         captions: photos.map(photo => root.content.textContent.includes(photo.caption)), missing: output.diagnostics.some(item => item.missingImages) };
     });
     assert.deepEqual(result.pictures, ['展板全景', '展板细节', '作者填写的替代文字', ''].map(alt => [
-      source + '/api/image/52.png?ma=fixture#mamage-photo=52', alt,
+      source + '/api/image/52.png?ma=renewed-fixture#mamage-photo=52', alt,
     ]));
     assert.deepEqual(result.captions, [true, true, true, true]);
     assert.equal(result.missing, false);
@@ -297,4 +310,79 @@ test('WeChat rich-text export retains article semantics in an offline clipboard 
     assert.equal(result.originalLength, 700000);
   });
   assert.deepEqual(errors, []);
+  await t.test('raw links use the source article and cropped SVG keeps the image link and viewport', async () => {
+    await page.goto(source);
+    await page.waitForFunction(() => window.fixture);
+    const details = await page.evaluate(async () => {
+      const { renderClipboardArticle, copyWechatRichText } = window.fixture;
+      const sampleReference = { sourceUrl: 'https://mp.weixin.qq.com/s/source/article' };
+      const doc = [{ uid: 'raw', kind: 'raw', sampleReference,
+        html: '<p><a href="?x=2">原文</a></p><svg viewBox="0 0 20 20"><a href="/s/join">'
+          + '<image href="/api/image/1.png" width="40" height="20" x="-20" aria-label="报名图"></image></a></svg>' }];
+      const output = renderClipboardArticle(doc);
+      const template = document.createElement('template');
+      await copyWechatRichText({ html: output.html, plainText: '原文和报名图' });
+      const [item] = await navigator.clipboard.read();
+      template.innerHTML = await (await item.getType('text/html')).text();
+      const img = template.content.querySelector('img');
+      return { links: [...template.content.querySelectorAll('a')].map(anchor => anchor.getAttribute('href')),
+        crop: [img.style.left, img.style.width, img.style.height], count: output.imageCount, alt: img.alt };
+    });
+    assert.deepEqual(details, {
+      links: ['https://mp.weixin.qq.com/s/source/article?x=2', 'https://mp.weixin.qq.com/s/join'],
+      crop: ['-100%', '200%', '100%'], count: 1, alt: '报名图',
+    });
+  });
+
+  await t.test('raw crop backgrounds retain sizing and ignore hidden placeholder images', async () => {
+    const details = await page.evaluate(() => {
+      const output = window.fixture.renderClipboardArticle([{ uid: 'poster', kind: 'raw', html:
+        '<section style="background-image:url(/api/image/1.png);background-size:40px 20px;background-position:right center">'
+        + '<img src="/api/image/placeholder.png" style="opacity:0"><img src="/api/image/2.png"></section>' }]);
+      return { html: output.html, sources: output.imageSources, imageCount: output.imageCount };
+    });
+    assert.match(details.html, /background-image:url/);
+    assert.match(details.html, /background-position:right center/);
+    assert.doesNotMatch(details.html, /placeholder/);
+    assert.deepEqual(details.sources, ['/api/image/1.png', '/api/image/2.png']);
+    assert.equal(details.imageCount, 2);
+  });
+
+  await t.test('SVG source preserves authored picture links and uses a current authorized display or original URL', async () => {
+    const { text } = await page.evaluate(async () => {
+      const result = window.fixture.freezeContent({
+        title: '测试', photos: [{ id: 52, url: '/api/image/52.png?ma=old-fixture&original=1' }],
+        markdown: '[![报名](PHOTO:52)](https://public.fixture/apply)',
+      });
+      await window.fixture.copyWechatSvgSource(result.source.doc);
+      return { text: await navigator.clipboard.readText() };
+    });
+    assert.match(text, /href="https:\/\/public\.fixture\/apply"/);
+    assert.match(text, /https:\/\/wechat-export\.fixture\/api\/image\/52\.png\?ma=renewed-fixture&amp;original=1#mamage-photo=52/);
+    assert.doesNotMatch(text, /old-fixture/);
+  });
+
+  await t.test('a revoked gallery source identifies the missing occurrence and leaves the clipboard untouched', async () => {
+    manifests.length = 0;
+    denied.add(53);
+    try {
+      const result = await page.evaluate(async () => {
+        const { copyWechatRichText, renderClipboardArticle } = window.fixture;
+        const previous = await navigator.clipboard.readText();
+        const doc = [52, 53, 53].map((id, index) => ({ uid: String(index), kind: 'styled', type: 'imageCard',
+          src: '/api/image/' + id + '.png?ma=old-fixture', photoId: id }));
+        try {
+          await copyWechatRichText({ html: renderClipboardArticle(doc).html, plainText: '不得写入' });
+          return { copied: true };
+        } catch (error) {
+          return { message: error.message, positions: error.positions, unchanged: await navigator.clipboard.readText() === previous };
+        }
+      });
+      assert.match(result.message, /第 2、3 张图库配图/);
+      assert.deepEqual(result.positions, [2, 3]);
+      assert.equal(result.unchanged, true);
+      assert.deepEqual(manifests, [[52, 53], [52], [53]]);
+    } finally { denied.delete(53); }
+  });
+
 });

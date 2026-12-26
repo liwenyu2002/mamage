@@ -29,7 +29,7 @@ import {
   isArchiveChangedError, isArchiveLimitError, getArchiveLimitFromError,
 } from './services/wechatCompositionService';
 import { THEME_PRESETS, BUILTIN_BLOCKS_BY_ID, applyBlock } from './wechat/themes';
-import { copyWechatRichText, renderClipboardArticle, renderClipboardPreview, renderLinkedWechatPreview } from './wechat/wechatExport';
+import { copyWechatRichText, copyWechatSvgSource, renderClipboardArticle, renderClipboardPreview, renderLinkedWechatPreview } from './wechat/wechatExport';
 import { buildWechatMobilePreview, PREVIEW_SIZE_MESSAGE } from './wechat/wechatMobilePreview';
 import { checkDelivery, checkDeliveryCovers, inspectClipboardOutput } from './wechat/deliveryCheck';
 import { useNewsImageDownload } from './wechat/useNewsImageDownload';
@@ -43,7 +43,7 @@ import ImageEditorModal from './wechat/ImageEditorModal';
 import ArticlePreviewModal from './wechat/ArticlePreviewModal';
 import RawImagesModal from './wechat/RawImagesModal';
 import useComposerFavorites from './wechat/useComposerFavorites';
-import { makeUid, markdownToDoc, docToHtml, docToPreview, docToPlainText, rawBlockPreview, sanitizeRawHtml, sanitizeParaHtml, replaceRawPhotoSrc, listRawPhotos, listLayoutPhotos, listRawPhotoGroups, unproxyWeChatImages, dequoteWeChatCssUrls } from './wechat/docModel';
+import { makeUid, markdownToDoc, docToPreview, docToPlainText, rawBlockPreview, sanitizeRawHtml, sanitizeParaHtml, replaceRawPhotoSrc, listRawPhotos, listLayoutPhotos, listRawPhotoGroups } from './wechat/docModel';
 import { ARTICLE_TEMPLATES, draftPlaceholders, fillTemplateDraft } from './wechat/articleTemplates';
 import TemplatePanel from './wechat/TemplatePanel';
 import PhotoPickerModal from './wechat/PhotoPickerModal';
@@ -1299,21 +1299,14 @@ function WechatComposer({ currentUser, workspaceId, initialArticle = null, activ
     }
   }, [docHasContent, doc]);
 
-  // 「复制·SVG 源码版」：保留 SVG 交互(不展平)、图片还原 mmbiz 原链，以纯文本源码复制。
-  // 公众号编辑器直接 Ctrl+V 会被粘贴净化剥掉 SVG；需用 135小助手/壹伴 的「编辑源代码」入口
-  // 或 F12「Edit as HTML」把这段源码注入 DOM（绕开粘贴净化，免认证）。后台白名单在保存时仍会
-  // 对 SVG 二次过滤(去 id/class、图片须素材库链接等)，故本模式主要面向已发布=已合规的全文复现内容。
+  // Source export keeps interactive SVG, links and approved image variants.
   const handleCopySvgSource = React.useCallback(async () => {
     if (!docHasContent) { Toast.warning('画布还是空的，先从样式库插入内容'); return; }
     try {
       const missing = missingRequiredFields(docToPlainText(doc));
       if (missing.length) { Toast.warning(`请先处理待补项：${missing.join('、')}`); return; }
-      const { html } = docToHtml(doc, renderOptions);
-      // 保留 SVG；还原 mmbiz 原链；去掉 url() 引号(公众号白名单:带引号的背景图会被整段过滤)
-      const src = dequoteWeChatCssUrls(unproxyWeChatImages(html));
-      if (/\{\{[^}]+\}\}/.test(src)) { Toast.warning('仍有未替换的模板占位符，先在画布中补全再复制'); return; }
-      await copyText(src);
-      Toast.success('已复制 SVG 源码。请用「135小助手/壹伴」的“编辑源代码”入口或 F12“Edit as HTML”粘贴注入（不要直接粘正文）');
+      await copyWechatSvgSource(doc, renderOptions);
+      Toast.success('已复制 SVG 源码，请粘贴到支持 HTML 源码的编辑器。');
     } catch (e) {
       Toast.error(e && e.message ? e.message : '复制失败');
     }
