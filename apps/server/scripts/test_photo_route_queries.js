@@ -118,3 +118,14 @@ test('deletion and timeline assignment lock scoped photos, and moving to unassig
   assert.match(update.sql, /SET timeline_section_id = \? WHERE id IN \(\?\) AND organization_id <=> \?/);
   assert.deepEqual(update.params, [null, ids, 2]);
 });
+
+test('section selection filters authorized gallery rows before the cursor limit', async () => {
+  const db = database();
+  const options = { ...galleryOptions, album: { unit_id: 8 }, projectId: 91, mediaType: 'image', paged: true, cursor: 15 };
+  await photos.listGalleryPhotos(db, { ...options, timelineSectionId: 3 });
+  await photos.listGalleryPhotos(db, { ...options, timelineSectionId: null });
+  assert.match(db.calls[0].sql, /p\.timeline_section_id = \? AND pts\.project_id = p\.project_id AND p\.id < \?/);
+  assert.deepEqual(db.calls[0].params, [2, 8, 47, 91, 3, 15, 47, 11]);
+  assert.match(db.calls[1].sql, /p\.timeline_section_id IS NULL AND p\.id < \?/);
+  assert.deepEqual(db.calls[1].params, [2, 8, 47, 91, 15, 47, 11]);
+});

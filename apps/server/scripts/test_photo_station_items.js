@@ -113,6 +113,13 @@ async function fixture(t) {
   });
   const origin = 'http://127.0.0.1:' + server.address().port;
   return { queries, sqlite, db,
+    async gallery(query) {
+      queries.length = 0;
+      const response = await fetch(origin + '/api/photos?' + new URLSearchParams(query), {
+        headers: { Authorization: 'Bearer ' + jwt.sign({ id: 7 }, secret), 'x-mamage-unit-id': '23' },
+      });
+      return { status: response.status, body: await response.json() };
+    },
     async request(photoIds, { unit = 23, userId = 7, memo = false, legacyNews = false } = {}) {
       queries.length = 0;
       const endpoint = legacyNews ? '/api/photos?ids=' + encodeURIComponent(photoIds.join(',')) : '/api/photos/station-items';
@@ -235,4 +242,47 @@ test('station-items uses the live workspace authorization and short photo-bound 
     }
     assert.equal((await f.request(Array(201).fill(41))).status, 413);
   });
+
+  await t.test('gallery section pagination validates the album and filters before the cursor', async () => {
+    f.sqlite.function('SUBSTRING_INDEX', (value, separator, count) => String(value ?? '').split(separator).slice(0, count).join(separator));
+    f.sqlite.function('regexp', (pattern, value) => Number(new RegExp(pattern, 'i').test(value ?? '')));
+    f.sqlite.exec(`
+      ALTER TABLE projects ADD COLUMN admin_id INTEGER;
+      ALTER TABLE project_timeline_sections ADD COLUMN name TEXT;
+      ALTER TABLE project_timeline_sections ADD COLUMN sort_order INTEGER;
+      ALTER TABLE photos ADD COLUMN uuid TEXT;
+      ALTER TABLE photos ADD COLUMN title TEXT;
+      ALTER TABLE photos ADD COLUMN description_source TEXT;
+      ALTER TABLE photos ADD COLUMN tags_source TEXT;
+      ALTER TABLE photos ADD COLUMN ai_status TEXT;
+      ALTER TABLE photos ADD COLUMN ai_error TEXT;
+      ALTER TABLE photos ADD COLUMN ai_started_at TEXT;
+      ALTER TABLE photos ADD COLUMN ai_finished_at TEXT;
+      ALTER TABLE photos ADD COLUMN ai_score REAL;
+      ALTER TABLE photos ADD COLUMN ai_quality TEXT;
+      INSERT INTO project_timeline_sections VALUES (80,1,NULL,'目标环节',0),(81,4,NULL,'外组环节',0);
+      UPDATE photos SET timeline_section_id=80 WHERE id IN (100,101,102,103);
+      UPDATE photos SET photographer_id=8 WHERE id=103;
+      UPDATE photos SET type='video' WHERE id=102;
+      UPDATE photos SET timeline_section_id=81 WHERE id=104;
+    `);
+    const options = { projectId: '1', cursor: '', mediaType: 'image', limit: '1' };
+    const section = { ...options, timelineSectionId: '80' };
+    const first = await f.gallery({ ...section, includeTimelineSections: '1' });
+    assert.equal(first.status, 200, JSON.stringify(first.body));
+    assert.deepEqual(first.body.list.map(row => row.id), [101]);
+    assert.deepEqual(first.body.timelineSections.map(({ id, name }) => [id, name]), [[80, '目标环节']]);
+    assert.equal(first.body.nextCursor, '101');
+    const next = await f.gallery({ ...section, cursor: first.body.nextCursor });
+    assert.deepEqual(next.body.list.map(row => row.id), [100]);
+    assert.equal(next.body.hasMore, false);
+    assert.equal(next.body.timelineSections, undefined);
+    assert.equal((await f.gallery({ ...options, timelineSectionId: '81' })).body.list.length, 0);
+    assert.equal((await f.gallery({ ...options, projectId: '2', timelineSectionId: '80' })).status, 404);
+    assert.equal((await f.gallery({ ...options, timelineSectionId: 'bad' })).status, 400);
+    const unassigned = await f.gallery({ ...options, timelineSectionId: 'unassigned' });
+    assert.equal(unassigned.body.list[0].timelineSectionId, null);
+    assert.ok(Array.isArray((await f.gallery({ projectId: '1', limit: '1' })).body));
+  });
+
 });

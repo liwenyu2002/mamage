@@ -13,6 +13,7 @@ import { getAll as getTransferAll } from './services/transferStore';
 import { readableStationPhotos, STATION_PHOTO_BATCH_SIZE } from './services/newsStationPhotos';
 import { getPhotoTimelineSectionId, getPhotoTimelineSectionLabel, normalizeTimelineSections } from './utils/albumTimeline';
 import { projectPreviewSourceKey } from './utils/projectPreviewPhotos';
+import { parseRecordId } from './utils/recordId';
 import { NEWS_PHOTO_LIMIT, normalizeNewsPhoto, mergeNewsPhotos } from './utils/newsPhotoSelection';
 import './NewsPhotoPicker.css';
 
@@ -50,8 +51,9 @@ function timelineKey(photo) {
   return id ? 'id:' + id : name ? 'name:' + name : 'unassigned';
 }
 
-function albumTimeline(album, photos) {
-  const sections = normalizeTimelineSections(album?.timelineSections ?? album?.timeline_sections ?? album?.meta?.timelineSections);
+function albumTimeline(album, photos, availableSections) {
+  const sections = normalizeTimelineSections(availableSections ??
+    album?.timelineSections ?? album?.timeline_sections ?? album?.meta?.timelineSections);
   const options = new Map(sections.map(section => [section.id ? 'id:' + section.id : 'name:' + section.name, section.name]));
   for (const photo of photos) {
     const name = getPhotoTimelineSectionLabel(photo, sections);
@@ -166,6 +168,7 @@ function ScopedNewsPhotoPicker({ workspaceId, photos, materialPhotos, onConfirm,
     { value: 'station', label: '中转站' },
   ];
   const [album, setAlbum] = React.useState(null);
+  const [albumSections, setAlbumSections] = React.useState(undefined);
   const [keyword, setKeyword] = React.useState('');
   const [section, setSection] = React.useState('all');
   const [limitNotice, setLimitNotice] = React.useState(false);
@@ -175,23 +178,33 @@ function ScopedNewsPhotoPicker({ workspaceId, photos, materialPhotos, onConfirm,
   const headers = React.useMemo(() => workspaceHeaders(workspaceId), [workspaceId]);
   const browsingAlbums = source === 'albums' && !album;
   const albumPages = useAlbumPages(keyword, { enabled: browsingAlbums, headers });
+  const filteredSection = albumSections && section !== 'all'
+    ? section === 'unassigned' ? section : section.startsWith('id:') ? parseRecordId(section.slice(3)) || undefined : undefined
+    : undefined;
   const loadPhotos = React.useCallback(async (page, signal, cursor) => {
     if (source === 'materials') return { list: materials };
     if (source === 'station') {
       return loadStationPage(stationPhotos, page, workspaceId, signal);
     }
-    const result = await fetchAlbumMediaPage(album.id, { mediaType: 'image', limit: 40, cursor, signal, headers });
+    const includeTimelineSections = page === 1 && filteredSection === undefined;
+    const result = await fetchAlbumMediaPage(album.id, { mediaType: 'image', limit: 40, cursor, signal, headers,
+      timelineSectionId: filteredSection, includeTimelineSections });
+    if (!signal.aborted && includeTimelineSections) setAlbumSections(result.timelineSections);
     return { ...result, list: result.list.map(photo => normalizeNewsPhoto(photo, album)).filter(Boolean) };
-  }, [source, album, headers, materials, stationPhotos, workspaceId]);
+  }, [source, album, headers, materials, stationPhotos, workspaceId, filteredSection]);
   const photoPages = usePagedItems(loadPhotos, { enabled: !browsingAlbums });
   const pages = browsingAlbums ? albumPages : photoPages;
   const { items: rows, hasMore, busy } = pages;
-  const sections = React.useMemo(() => album ? albumTimeline(album, rows) : new Map(), [album, rows]);
+  const sections = React.useMemo(() => album ? albumTimeline(album, rows, albumSections) : new Map(), [album, rows, albumSections]);
   const hasTimeline = sections.size > 0 || album?.timelineEnabled === true || album?.meta?.timelineEnabled === true;
-  const visibleRows = React.useMemo(() => section === 'all' ? rows : rows.filter(photo => timelineKey(photo) === section), [rows, section]);
+  const localSectionFilter = section !== 'all' && filteredSection === undefined;
+  // A request may reach an older server during a rolling update.
+  const visibleRows = React.useMemo(() => section === 'all' ? rows : rows.filter(photo => timelineKey(photo) === section),
+    [rows, section]);
 
   const openAlbum = next => {
     setAlbum(next);
+    setAlbumSections(undefined);
     setSection('all');
     setKeyword('');
   };
@@ -251,7 +264,7 @@ function ScopedNewsPhotoPicker({ workspaceId, photos, materialPhotos, onConfirm,
               {[...sections].map(([key, name]) => <option key={key} value={key}>{name}</option>)}
               <option value="unassigned">未归类</option>
             </select></label>
-            {hasMore && <span>仅筛选已加载的照片</span>}
+            {hasMore && localSectionFilter && <span>仅筛选已加载的照片</span>}
           </div>}
         </> : null}
         <div className={`news-picker-grid${browsingAlbums ? '' : ' is-photos'}`} aria-busy={busy}>

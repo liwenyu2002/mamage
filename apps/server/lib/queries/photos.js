@@ -43,7 +43,7 @@ function browsingUnitId(workspace, album) {
 }
 
 async function listGalleryPhotos(db, {
-  orgId, workspace, album, projectId, type, mediaType, paged, cursor, random, limit, includeVideoAnalysis,
+  orgId, workspace, album, projectId, type, mediaType, paged, cursor, random, limit, includeVideoAnalysis, timelineSectionId,
 }) {
   const where = ['p.organization_id <=> ?'];
   const params = [orgId];
@@ -69,6 +69,11 @@ async function listGalleryPhotos(db, {
   if (projectId) {
     where.push('p.project_id = ?');
     params.push(projectId);
+  }
+  if (timelineSectionId === null) where.push('p.timeline_section_id IS NULL');
+  else if (timelineSectionId !== undefined) {
+    where.push('p.timeline_section_id = ? AND pts.project_id = p.project_id');
+    params.push(timelineSectionId);
   }
   if (paged && cursor) {
     where.push('p.id < ?');

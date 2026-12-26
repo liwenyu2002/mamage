@@ -23,6 +23,7 @@ const { recordSearchTelemetry } = require('../lib/search_telemetry');
 const { createPhotoSearchStream } = require('../lib/photo_search_stream');
 const { revalidateSearchScope, readAlbumAnalysisProgress, resolveFolderSearchScope, resolveWorkspaceSearchScope } = require('../lib/photo_search_scope');
 const photosDao = require('../lib/queries/photos');
+const { listTimelineSectionsByProjects } = require('../lib/queries/projects');
 const { parseRecordId } = require('../lib/record_id');
 const { listPhotoTransferTargets, transferPhotos } = require('../lib/photo_album_transfer');
 const {
@@ -482,7 +483,13 @@ router.get('/', requirePermission('photos.view'), async (req, res) => {
     const random = req.query.random === '1' || req.query.random === 'true';
     const paged = req.query.cursor !== undefined;
     const cursor = parseRecordId(req.query.cursor);
-    if (paged && (random || !parseRecordId(req.query.projectId) || req.query.cursor !== '' && !cursor)) {
+    const rawSection = req.query.timelineSectionId;
+    const timelineSectionId = rawSection === undefined ? undefined
+      : rawSection === 'unassigned' ? null : parseRecordId(rawSection);
+    const includeTimelineSections = req.query.includeTimelineSections === '1';
+    if (((rawSection !== undefined || includeTimelineSections) && !paged) ||
+        (rawSection !== undefined && rawSection !== 'unassigned' && !timelineSectionId) ||
+        (paged && (random || !parseRecordId(req.query.projectId) || (req.query.cursor !== '' && !cursor)))) {
       return res.status(400).json({ error: 'INVALID_MEDIA_PAGE' });
     }
     const workspace = await resolveWorkspace(req);
@@ -491,7 +498,7 @@ router.get('/', requirePermission('photos.view'), async (req, res) => {
     const orgId = req.user?.organization_id == null ? null : parseInt(req.user.organization_id, 10);
     const rows = await photosDao.listGalleryPhotos(pool, {
       orgId, workspace, album: scopedProject, projectId, type, mediaType: req.query.mediaType,
-      paged, cursor, random, limit, includeVideoAnalysis,
+      paged, cursor, random, limit, includeVideoAnalysis, timelineSectionId,
     });
 
     const hasMore = paged && rows.length > limit;
@@ -503,7 +510,9 @@ router.get('/', requirePermission('photos.view'), async (req, res) => {
       videoAnalysis: readAnalysisJson(photo.videoAnalysis),
     }));
     const list = await attachVideoProcessingState(mapped, { db: pool });
-    res.json(paged ? { list, hasMore, nextCursor: hasMore ? String(list.at(-1).id) : null } : list);
+    const timelineSections = includeTimelineSections ? await listTimelineSectionsByProjects(pool, [scopedProject.id]) : undefined;
+    res.json(paged ? { list, hasMore, nextCursor: hasMore ? String(list.at(-1).id) : null,
+      ...(includeTimelineSections && { timelineSections }) } : list);
   } catch (err) {
     if (sendWorkspaceError(res, err)) return;
     console.error('GET /api/photos error:', err);

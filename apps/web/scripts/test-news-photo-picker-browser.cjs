@@ -56,11 +56,11 @@ before(async () => {
 });
 after(async () => { await browser?.close(); });
 
-async function fixture(t, options = {}, readStation = ids => ids.map(id => picture(id, 2)), legacyStatus) {
+async function fixture(t, options = {}, readStation = ids => ids.map(id => picture(id, 2)), legacyStatus, serverTimeline = false) {
   const page = await browser.newPage({ reducedMotion: 'reduce', serviceWorkers: 'block', ...options });
   t.after(() => page.close());
   page.setDefaultTimeout(5000);
-  const photoPages = [], originals = [], otherRequests = [], stationReads = [];
+  const photoPages = [], originals = [], otherRequests = [], stationReads = [], sectionPages = [];
   await page.route('**/*', route => {
     const request = route.request();
     const url = new URL(request.url());
@@ -94,6 +94,23 @@ async function fixture(t, options = {}, readStation = ids => ids.map(id => pictu
       }
       const album = url.searchParams.get('projectId'), cursor = url.searchParams.get('cursor');
       photoPages.push([album, cursor, url.searchParams.get('limit'), request.headers()['x-mamage-unit-id']]);
+      if (serverTimeline && album === '3') {
+        const section = url.searchParams.get('timelineSectionId');
+        const include = url.searchParams.get('includeTimelineSections') === '1';
+        sectionPages.push([section, cursor, include]);
+        const sections = [{ id: 7, name: '开场' }, { id: 8, name: '颁奖' }];
+        const photos = [
+          ...Array.from({ length: 200 }, (_, index) => picture(400 - index, 3, 7)),
+          ...Array.from({ length: 42 }, (_, index) => picture(150 - index, 3, 8)),
+          picture(10, 3, null),
+        ];
+        const requestedSection = serverTimeline === 'mixed' && !cursor ? null : section;
+        const matching = photos.filter(photo => (!cursor || photo.id < Number(cursor)) &&
+          (requestedSection === null || (requestedSection === 'unassigned' ? photo.timelineSectionId == null : String(photo.timelineSectionId) === requestedSection)));
+        const list = matching.slice(0, 40), hasMore = matching.length > list.length;
+        return route.fulfill({ json: { list, hasMore, nextCursor: hasMore ? String(list.at(-1).id) : null,
+          ...(include && { timelineSections: sections }) } });
+      }
       const list = album === '3' ? (cursor ? [picture(160, 3)] : Array.from({ length: 40 }, (_, index) => picture(200 - index, 3)))
         : album === '2' ? [picture(60, 2)] : cursor ? [picture(88, 1, 8), picture(87, 1, 9)]
           : [picture(90, 1, 7), picture(89, 1, 7, false)];
@@ -114,7 +131,7 @@ async function fixture(t, options = {}, readStation = ids => ids.map(id => pictu
   const pick = id => dialog.getByRole('button', { name: '选择照片 ' + id, exact: true });
   const selected = dialog.getByRole('list', { name: '已选照片' });
   const order = () => selected.getByRole('listitem').evaluateAll(items => items.map(item => Number(item.dataset.photoId)));
-  return { page, dialog, pick, selected, order, photoPages, originals, otherRequests, stationReads };
+  return { page, dialog, pick, selected, order, photoPages, originals, otherRequests, stationReads, sectionPages };
 }
 
 test('timeline filters loaded pages, selections survive changing albums, and originals load only on demand', async t => {
@@ -307,4 +324,41 @@ test('existing bulk selection, paging and clearing keep the 30-photo limit and a
   await dialog.getByRole('button', { name: '清空选择', exact: true }).click();
   await pick(160).click();
   assert.deepEqual(await order(), [160]);
+});
+
+
+test('a late real section opens directly and pages only its own photos', async t => {
+  const { dialog, pick, order, sectionPages } = await fixture(t, {}, undefined, undefined, true);
+  await dialog.getByRole('button', { name: /长相册/ }).click();
+  await pick(400).waitFor();
+  await pick(400).click();
+  const section = dialog.getByRole('combobox', { name: '时间线环节' });
+  await section.selectOption({ label: '颁奖' });
+  await pick(150).click();
+  assert.equal(await pick(400).count(), 0);
+  const more = dialog.getByRole('button', { name: '加载更多', exact: true });
+  await more.click();
+  await pick(109).click();
+  assert.equal(await more.count(), 0);
+  assert.deepEqual(sectionPages, [[null, '', true], ['8', '', false], ['8', '111', false]]);
+  await section.selectOption({ label: '未归类' });
+  await pick(10).click();
+  assert.equal(await pick(109).count(), 0);
+  assert.deepEqual(sectionPages.at(-1), ['unassigned', '', false]);
+  assert.deepEqual(await order(), [400, 150, 109, 10]);
+});
+
+
+test('an older server answering a section request cannot add unrelated photos', async t => {
+  const { dialog, pick, order, sectionPages } = await fixture(t, {}, undefined, undefined, 'mixed');
+  await dialog.getByRole('button', { name: /长相册/ }).click();
+  await pick(400).waitFor();
+  await dialog.getByRole('combobox', { name: '时间线环节' }).selectOption({ label: '颁奖' });
+  await dialog.getByText('已加载的照片中暂无此环节，可继续加载。', { exact: true }).waitFor();
+  assert.equal(await pick(400).count(), 0);
+  assert.equal(await dialog.getByRole('button', { name: '选择本页' }).isDisabled(), true);
+  await dialog.getByRole('button', { name: '加载更多' }).click();
+  await pick(150).click();
+  assert.deepEqual(sectionPages, [[null, '', true], ['8', '', false], ['8', '361', false]]);
+  assert.deepEqual(await order(), [150]);
 });
