@@ -109,6 +109,9 @@ async function main() {
 if (require.main === module) main().catch(error => {
   const messages = new Map([
     ['DEV_SNAPSHOT_UNAVAILABLE', '无法识别运行中的开发副本，请先启动本地开发服务。'],
+    ['DEV_SNAPSHOT_LEGACY', '旧版开发服务不报告运行中的副本。请确认原快照编号，用当前工作树脚本重启后再导入。'],
+    ['DEV_CONTROL_OTHER_WORKTREE', '本地服务属于另一工作树，请从其工作树运行导入。'],
+    ['DEV_CONTROL_OWNER_UNVERIFIED', '无法核验旧版开发服务的工作树，请从原终端确认并重启后再导入。'],
     ['DEV_SNAPSHOT_MISMATCH', '指定的快照与运行中的开发副本不一致。'],
   ]);
   console.error(messages.get(error.message) || '离线导入失败，请检查本地 JSON、公众号订阅和当前开发副本的 MySQL。');

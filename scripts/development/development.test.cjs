@@ -6,7 +6,7 @@ const os = require('node:os');
 const path = require('node:path');
 const { once } = require('node:events');
 const { options, receive } = require('./sync.cjs');
-const { catalog, version, socket, snapshotRequest, serverRequire } = require('./paths.cjs');
+const { root, catalog, version, socket, snapshotRequest, serverRequire } = require('./paths.cjs');
 const { environment } = require('./database.cjs');
 const { localStorage } = require('./storage.cjs');
 const { localPlugin } = require('./web.cjs');
@@ -189,7 +189,8 @@ test('offline intel uses the private socket, production feed keys and only proje
   const mysqlPid = 12345;
   fs.writeFileSync(pidFile, mysqlPid + '\n');
   const profile = { ...active, mysqlPid };
-  let reply = JSON.stringify({ id: profile.id, mysqlPid });
+  const owner = {worktree:fs.realpathSync(root), pid:process.pid};
+  let reply = JSON.stringify({ id: profile.id, mysqlPid, ...owner });
   const control = net.createServer(client => {
     client.once('data', data => {
       assert.equal(data.toString(), snapshotRequest);
@@ -272,8 +273,10 @@ test('offline intel uses the private socket, production feed keys and only proje
 
   const priorConnections = connections;
   reply = ''; // Older control sockets close the connection without a profile reply.
-  await assert.rejects(run(), /DEV_SNAPSHOT_UNAVAILABLE/);
-  reply = JSON.stringify({ id: 'empty', mysqlPid });
+  await assert.rejects(run(), /DEV_SNAPSHOT_LEGACY/);
+  reply = JSON.stringify({ id: profile.id, mysqlPid, ...owner, worktree:base });
+  await assert.rejects(run(), /DEV_CONTROL_OTHER_WORKTREE/);
+  reply = JSON.stringify({ id: 'empty', mysqlPid, ...owner });
   await assert.rejects(run(), /INVALID_IMPORT/);
   assert.equal(connections, priorConnections);
 });

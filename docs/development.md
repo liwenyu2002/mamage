@@ -20,7 +20,7 @@ npm run setup
 npm run dev
 ```
 
-打开 [本机图库](http://127.0.0.1:5188/)，浏览器标题带有“本地开发”，开发账号自动登录。前端使用项目原有的 Vite 和 React 入口，支持热更新。API 在 [8000 端口](http://127.0.0.1:8000/api/health/ready)运行，后端变更后重启。两个服务都只监听本机。终端按 Ctrl+C 或另开终端运行 `npm run dev:stop` 可一起停止三个进程。
+打开 [本机图库](http://127.0.0.1:5188/)，浏览器标题带有“本地开发”，开发账号自动登录。前端使用项目原有的 Vite 和 React 入口，支持热更新。API 在 [8000 端口](http://127.0.0.1:8000/api/health/ready)运行，后端变更后重启。两个服务都只监听本机。在原终端按 Ctrl+C，或从启动它的同一工作树运行 `npm run dev:stop`，可一起停止三个进程。
 
 - 没有副本时会初始化空白空间。普通启动只读本机文件，按仓库的 SQL 和迁移初始化独立 MySQL，通过 Unix 套接字连接，不使用系统 3306 服务。
 - 每个副本首次启动只导入一次。相册、目录、标签等编辑保存在该副本的开发库，新上传的文件另存到同版本的本机目录。服务重启保留改动。编辑和删除不会改动原始快照。
@@ -50,7 +50,9 @@ npm run dev -- --snapshot="$SNAPSHOT_ID"
 npm run dev -- --snapshot=empty
 ```
 
-一次只能运行一个实例。临时指定编号不会改变下次默认启动的版本。以后先在本机副本复现问题、修改、验证，再按下方流程另行发布。
+同一用户的工作树共享控制套接字、MySQL 和端口，一次只能运行一个实例。新版 `dev:stop` 核对运行会话所属工作树，拒绝停止其他工作树。遇到旧版时，通过本机 `lsof` 核验套接字进程和工作目录后仍可使用同一命令。无法核验时，在原启动终端按 Ctrl+C。用当前检出的命令管理新版会话，旧脚本的无归属停止请求已停用。
+
+如果旧版会话无法报告快照编号，从原启动命令或日志确认编号，再重启同一副本。显式传 `--snapshot` 时不会更新默认指针，因此 `current` 不能作为运行版本的证明。以后先在本机副本复现问题、修改、验证，再按下方流程另行发布。
 
 ### 在开发副本核对推文推荐
 
@@ -121,6 +123,16 @@ MAMAGE_ACTIVITY_TEST_SOCKET="$HOME/.local/share/mamage/development/db.sock" npm 
 
 ## 验证与发布
 
+安装依赖后，根目录 `npm test` 运行开发、API、前端审计和发布脚本回归。前端审计保留登录、上传、导航和媒体下载等单测，无需安装 Chromium。`bash scripts/ci.sh` 还会运行工程门禁和前端构建。
+
+Vite 代理和热更新的浏览器回归由 GitHub Actions 显式运行。需要在本机复现时，从仓库根目录执行以下命令。测试使用自己的回环端口和模拟 API。
+
+```bash
+export PLAYWRIGHT_BROWSERS_PATH="$PWD/.local/playwright"
+(cd apps/server && npx playwright install chromium)
+npm --prefix apps/web run test:dev-server
+```
+
 ```bash
 bash scripts/ci.sh
 npm run test:workspace:isolated
@@ -131,7 +143,7 @@ npm run deploy
 
 发布只接受 `main` 上已提交、工作区干净的版本。它推送 GitHub 和 Gitee，在学校服务器构建并测试容器，备份数据库后切换 Kubernetes 服务，再检查相册、文件夹与图片请求。失败保留健康过渡实例并停止发布，不自动回退数据库或跨权限迁移回退旧代码。
 
-隔离数据库测试使用本机 `mysqld`（可用 `MAMAGE_TEST_MYSQLD` 指定二进制），或通过 `-- --docker` 启动与 CI 相同的临时容器。不连接生产库；需要不含 `apps/server/.env` 的检出目录。门禁范围和更新命令见[工程约定](engineering-standards.md)。
+隔离数据库测试使用本机 `mysqld`（可用 `MAMAGE_TEST_MYSQLD` 指定二进制），或通过 `-- --docker` 启动与 CI 相同的临时容器。Docker 模式接受本机 Unix socket 和 Windows 本机命名管道，支持使用这些端点的 Docker Desktop、rootless 和 Colima context。按 `DOCKER_CONTEXT`、`DOCKER_HOST`、当前 context 的优先级解析端点。测试需要不含 `apps/server/.env` 的检出目录。门禁范围和更新命令见[工程约定](engineering-standards.md)。
 
 同步维护 `liwenyu2002/mamage` 与校内 `Levy/MaMage`。旧的 `mamage-web` 与 `mamage-server` 仓库保留作迁移前的历史参考，旧发布任务已停用。
 

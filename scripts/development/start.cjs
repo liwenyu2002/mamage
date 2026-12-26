@@ -3,26 +3,13 @@ const net = require('node:net');
 const fs = require('node:fs');
 const { once } = require('node:events');
 const { parseArgs } = require('node:util');
-const { init, selected, server, catalog, controlPath, snapshotRequest } = require('./paths.cjs');
+const { init, selected, root, server, catalog, controlPath } = require('./paths.cjs');
+const { inspectControl, stopControl, serveControl, assertWorktree } = require('./control.cjs');
 const { environment, launch, prepare } = require('./database.cjs');
 const { seed } = require('./seed.cjs');
 const { startWeb } = require('./web.cjs');
 
 let daemon, api, vite, stopping, control;
-
-async function running(shutdown) {
-  const client = net.createConnection(controlPath);
-  try { await once(client, 'connect'); }
-  catch (error) {
-    if (['ECONNREFUSED', 'ENOENT'].includes(error.code)) return false;
-    throw error;
-  }
-  if (shutdown) {
-    client.write('stop');
-    await once(client, 'close');
-  } else client.end();
-  return true;
-}
 
 async function stopChild(child) {
   if (!child?.pid || child.exitCode !== null || child.signalCode !== null) return;
@@ -48,12 +35,18 @@ function monitor(child, label) {
 }
 async function start() {
   const { values } = parseArgs({ options: { api: { type: 'boolean' }, stop: { type: 'boolean' }, snapshot: { type: 'string' } } });
+  const worktree = fs.realpathSync(root);
   if (values.stop) {
-    console.log(await running(true) ? 'MaMage 本地服务已停止' : '未发现运行中的本地服务');
+    console.log(await stopControl(controlPath, worktree) ? 'MaMage 本地服务已停止' : '未发现运行中的本地服务');
     return;
   }
   init();
-  if (await running(false)) throw Error('本地服务正在运行，切换副本前请先运行 npm run dev:stop');
+  const existing = await inspectControl(controlPath);
+  if (existing) {
+    if (!existing.worktree) throw Error('检测到旧版 MaMage dev。请在其工作树运行 npm run dev:stop，或在原启动终端按 Ctrl+C。');
+    assertWorktree(existing, worktree);
+    throw Error('当前工作树的本地服务正在运行，切换副本前请先运行 npm run dev:stop');
+  }
   const profile = selected(values.snapshot);
   const data = catalog(profile);
   const env = environment(profile);
@@ -73,20 +66,18 @@ async function start() {
   }
   // Only the process that owns the private MySQL instance can replace a stale control socket.
   if (fs.existsSync(controlPath) && fs.lstatSync(controlPath).isSocket()) fs.unlinkSync(controlPath);
-  control = net.createServer(client => {
-    client.on('error', () => client.destroy());
-    client.once('data', data => {
-      const request = data.toString();
-      if (request === 'stop') void stop(0);
-      else if (request === snapshotRequest && !stopping) {
-        client.end(JSON.stringify({ id: profile.id, mysqlPid: daemon.pid }));
-      } else client.end();
-    });
-  });
+  const status = () => stopping ? null : { id:profile.id, mysqlPid:daemon.pid, worktree, pid:process.pid };
+  control = net.createServer(client => serveControl(client, status, () => { void stop(0); }));
   control.listen(controlPath);
   await once(control, 'listening');
 }
 start().catch(error => {
-  console.error('开发环境启动失败', error.code || error.message, error.stack?.split('\n').find(s => s.includes('scripts/development/')));
+  const messages = {
+    DEV_CONTROL_OTHER_WORKTREE: 'MaMage dev 属于另一工作树。请在原启动终端停止，或切到对应工作树运行 npm run dev:stop。',
+    DEV_CONTROL_OWNER_UNVERIFIED: '无法核验旧版 dev 的所属工作树，请在原启动终端按 Ctrl+C。',
+    DEV_CONTROL_OWNER_CHANGED: '控制会话发生变化，请重新确认工作树或在原启动终端停止。',
+  };
+  if (messages[error.message]) console.error(messages[error.message]);
+  else console.error('开发环境启动失败', error.code || error.message, error.stack?.split('\n').find(s => s.includes('scripts/development/')));
   void stop(1);
 });

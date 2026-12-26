@@ -1,9 +1,8 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const os = require('node:os');
-const net = require('node:net');
 const { createRequire } = require('node:module');
-const { text } = require('node:stream/consumers');
+const { snapshotRequest, inspectControl, legacyOwner, assertWorktree } = require('./control.cjs');
 
 const root = path.resolve(__dirname, '../..');
 const server = path.join(root, 'apps/server');
@@ -11,7 +10,6 @@ const web = path.join(root, 'apps/web');
 const home = path.join(os.userInfo().homedir, '.local/share/mamage/development');
 const socket = path.join(home, 'db.sock');
 const controlPath = path.join(home, 'control.sock');
-const snapshotRequest = '?';
 const serverRequire = createRequire(path.join(server, 'package.json'));
 const webRequire = createRequire(path.join(web, 'package.json'));
 
@@ -38,26 +36,26 @@ function selected(id) {
 }
 async function runningSnapshot(id, base = home) {
   if (id !== undefined) version(id, base);
-  const client = net.createConnection(path.join(base, 'control.sock'));
-  client.setTimeout(2000, () => client.destroy(Error('Control socket timed out')));
-  let profile, mysqlPid;
+  const control = path.join(base, 'control.sock');
+  let reply, profile;
   try {
-    client.write(snapshotRequest);
-    const reply = JSON.parse(await text(client));
+    reply = await inspectControl(control);
+    if (reply && !Object.hasOwn(reply, 'id')) throw Error('DEV_SNAPSHOT_LEGACY');
     profile = version(reply.id, base);
-    mysqlPid = reply.mysqlPid;
-    if (!Number.isSafeInteger(mysqlPid) || mysqlPid <= 0) throw Error('Invalid MySQL PID');
-  } catch {
+    if (!Number.isSafeInteger(reply.mysqlPid) || reply.mysqlPid <= 0) throw Error('Invalid MySQL PID');
+  } catch (error) {
+    if (error.message === 'DEV_SNAPSHOT_LEGACY') throw error;
     throw Error('DEV_SNAPSHOT_UNAVAILABLE');
   }
+  assertWorktree(reply.worktree ? reply : legacyOwner(control), fs.realpathSync(root));
   if (id !== undefined && id !== profile.id) throw Error('DEV_SNAPSHOT_MISMATCH');
-  return { ...profile, mysqlPid };
+  return { ...profile, mysqlPid:reply.mysqlPid };
 }
 function catalog({ id, snapshot }) {
   if (id === 'empty') return { unit: { organization: 'MaMage', name: '开发空间' }, photos: [], groups: [], projects: [], sections: [] };
   return JSON.parse(fs.readFileSync(path.join(snapshot, 'catalog.json'), 'utf8'));
 }
 module.exports = {
-  server, web, home, socket, controlPath, snapshotRequest, serverRequire, webRequire,
+  root, server, web, home, socket, controlPath, snapshotRequest, serverRequire, webRequire,
   init, version, selected, runningSnapshot, catalog,
 };
