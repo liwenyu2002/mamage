@@ -29,7 +29,7 @@ function albumContext(photos) {
       if (text.length < 6 || text.length > 64 || !heading.test(text)) continue;
       lines.set(text, (lines.get(text) || 0) + 1);
     }
-    byId.set(id, { sectionId, day, ref: hash([id, sectionId, thumbUrl]), version: Number(photo.photoVersion) || 0 });
+    byId.set(id, { sectionId, day, ref: hash([id, sectionId, thumbUrl]), version: Number(photo.photoVersion) || 0, legacyVersion: photo.legacyPhotoVersion == null ? null : Number(photo.legacyPhotoVersion) });
   }
   const recurring = [...lines].filter(([, n]) => n >= 2).sort((a, b) => b[1] - a[1])
     .slice(0, 12).map(([text]) => text);
@@ -46,14 +46,16 @@ function evidenceRefs(evidence) {
 // Keep historical reference hashes readable while pinning new comparisons to photo versions.
 function evidenceRecord(context, refs) {
   const versions = new Map([...context.byId.values()].map(photo => [photo.ref, photo.version]));
-  return { refs, versions: refs.map(ref => versions.get(ref)), sample: hash([...context.byId.values()]) };
+  const sample = [...context.byId.values()].map(({ sectionId, day, ref, version }) => [sectionId, day, ref, version]);
+  return { refs, versions: refs.map(ref => versions.get(ref)), mediaVersion: 1, sample: hash(sample) };
 }
 
 function readRefs(context, evidence) {
-  const current = new Map([...context.byId].map(([id, photo]) => [photo.ref, { id, version: photo.version }]));
+  const current = new Map([...context.byId].map(([id, photo]) => [photo.ref, { id, ...photo }]));
   return evidenceRefs(evidence).slice(0, 6).flatMap((ref, i) => {
     const photo = current.get(ref);
-    return photo && (Array.isArray(evidence) || evidence.versions?.[i] === photo.version) ? [photo.id] : [];
+    const version = evidence.mediaVersion ? photo?.version : photo?.legacyVersion;
+    return photo && (Array.isArray(evidence) || evidence.versions?.[i] === version) ? [photo.id] : [];
   });
 }
 

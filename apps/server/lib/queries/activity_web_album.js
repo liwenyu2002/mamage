@@ -38,7 +38,8 @@ async function albumSample(db, job) {
     )
     SELECT /*+ MAX_EXECUTION_TIME(5000) */ p.id, p.thumb_url AS thumbUrl, s.id AS sectionId, s.name AS sectionName,
       DATE_FORMAT(p.capture_time,'%Y-%m-%d') AS day, LEFT(p.ocr_text,512) AS ocrText,
-      UNIX_TIMESTAMP(p.updated_at)*1000 AS photoVersion
+      p.activity_media_version AS photoVersion,
+      CASE WHEN p.activity_media_version=0 THEN UNIX_TIMESTAMP(p.updated_at)*1000 END AS legacyPhotoVersion
     FROM picks a
     JOIN numbered n ON n.sectionId <=> a.sectionId AND n.pos=a.targetPos
     STRAIGHT_JOIN photos p ON p.id=n.id

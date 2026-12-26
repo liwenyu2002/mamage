@@ -1,9 +1,44 @@
 const { createHash } = require('node:crypto');
 const { acquireJobLock } = require('./job_lock');
+const { chinaDay } = require('./activity_candidates');
 
 const HOUR = 3600000, DAY = 24 * HOUR, WEEK = 7 * DAY;
 const MIN_POLL_MS = 12 * HOUR;
 const LOCK = 'activity-web-search';
+
+// Keep the persisted attempt flags readable across worker versions.
+const ATTEMPT_PENDING = 8, NO_QUERY = 16;
+const storedFailure = job => job.noQuery ? NO_QUERY : job.failures;
+const pendingFailure = job => ATTEMPT_PENDING + job.failures;
+
+function pollState(row, fingerprint, now) {
+  const inherited = !row.fingerprint && fingerprint === row.baseFingerprint;
+  const same = fingerprint === row.fingerprint;
+  const sameBase = fingerprint === row.baseFingerprint;
+  const baseNewer = sameBase && (inherited || Number(row.baseSuccess) > Number(row.lastSuccess));
+  const flags = Number(baseNewer ? row.baseFailures : same ? row.failures : 0);
+  const lastSuccess = Number(baseNewer ? row.baseSuccess : same ? row.lastSuccess : 0);
+  const lastNovelAt = Math.max(Number(sameBase ? row.baseNovel : 0), Number(same ? row.lastNovelAt : 0));
+  const nextRun = Number(baseNewer ? row.baseNext : row.nextRun) || 0;
+  const lastPhoto = baseNewer ? row.basePhoto : row.lastPhoto;
+  const approvalAt = Number(row.approvalAt) || 0;
+  const photoChanged = lastSuccess > 0 && Boolean(row.photoChanged);
+  const noQuery = flags === NO_QUERY;
+  const baseReserved = sameBase && Number(row.baseFailures) % NO_QUERY >= ATTEMPT_PENDING && row.baseNext > now;
+  const boundReserved = same && Number(row.failures) % NO_QUERY >= ATTEMPT_PENDING && row.nextRun > now;
+  const available = (!lastSuccess || lastSuccess <= now - MIN_POLL_MS) && !baseReserved && !boundReserved;
+  const dueWithoutApproval = nextRun <= now || (!flags && photoChanged) || (noQuery && photoChanged);
+  const approvalOnly = !dueWithoutApproval && !flags && approvalAt > lastSuccess;
+  const due = available && (dueWithoutApproval || approvalOnly);
+  return { inherited, due, nextRun, approvalAt, photoChanged, lastPhoto, noQuery, lastSuccess, lastNovelAt, approvalOnly,
+    localDue: Boolean(row.localDue), lastVisualAt: Number(row.lastVisualAt) || 0,
+    lastVisualPhoto: Number(row.lastVisualPhoto) || 0, pollFingerprint: row.fingerprint || (inherited ? fingerprint : null),
+    round: Number(baseNewer ? row.baseRound : same ? row.roundNo : 0), failures: flags % ATTEMPT_PENDING };
+}
+
+function recentPublication(day, lastSuccess, now) {
+  return Boolean(day && lastSuccess && day >= chinaDay(lastSuccess) && day <= chinaDay(now));
+}
 
 // A new report briefly raises the rate by its own clock. Repeated matches
 // must not move lastNovelAt.
@@ -73,4 +108,5 @@ function createScheduler({ pool, isLeader = () => true, runBatch, intervalMs = 3
   return { start, stop, pump };
 }
 
-module.exports = { MIN_POLL_MS, nextPoll, createScheduler };
+module.exports = { MIN_POLL_MS, ATTEMPT_PENDING, NO_QUERY, storedFailure, pendingFailure,
+  pollState, recentPublication, nextPoll, createScheduler };

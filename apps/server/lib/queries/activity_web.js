@@ -1,20 +1,39 @@
 const { hash, parsed } = require('../wechat_monitor_content');
 const { chinaDay, albumClues } = require('../activity_candidates');
-const { assess } = require('../activity_web_policy');
+const { assess, COPY_BODY_LIMIT } = require('../activity_web_policy');
 const { loadExclusions, wasExcluded } = require('../activity_candidate_feedback');
 const { isRejectedEdition } = require('../activity_web_feedback');
-const { MIN_POLL_MS } = require('../activity_web_schedule');
+const { MIN_POLL_MS, ATTEMPT_PENDING, NO_QUERY, storedFailure, pendingFailure, pollState } = require('../activity_web_schedule');
 const { albumSample, webPhoto } = require('./activity_web_album');
 const { albumContext, datedEvent, readRefs, supportFor } = require('../activity_web_context');
 
-// The scheduler caps consecutive failures at seven. The next bit marks a
-// charged attempt whose finish transaction has not committed.
-const ATTEMPT_PENDING = 8;
-const NO_QUERY = 16;
+// A private property on an existing block preserves the legacy reference array
+// and block order. Both archive signatures and reader DTOs use explicit block fields.
+const evidencePath = '$[0].activityWebEvidence';
+const metadataSql = (column, path = '') => `JSON_EXTRACT(${column},'${evidencePath}${path}')`;
+const evidenceSql = (path, blocks = 'w.blocks', refs = 'v.photo_refs') =>
+  `COALESCE(${metadataSql(blocks, path)},JSON_EXTRACT(${refs},'$${path}'))`;
+
+const pendingEvidence = (event, alias) => `NOT EXISTS (
+  SELECT 1 FROM activity_assets a WHERE a.event_id=${event} AND a.source_url=${alias}.source_url)
+  AND NOT EXISTS (SELECT 1 FROM activity_web_reviews r WHERE r.candidate_key=${alias}.candidate_key)`;
+
+function splitEvidence({ refs, ...metadata }) {
+  return { refs, metadata };
+}
+
+function withEvidence(blocks, metadata) {
+  return [{ ...blocks[0], activityWebEvidence: metadata }, ...blocks.slice(1)];
+}
+
+function readEvidence(raw, metadata) {
+  const refs = parsed(raw, []);
+  return Array.isArray(refs) && metadata ? { ...parsed(metadata, {}), refs } : refs;
+}
 
 // Also used when presenting and accepting candidates. Re-evaluate the exact
 // scope, public album, current section and event on every read.
-async function targets(db, scope, config, { now, limit, projectId, eventId, eventIds } = {}) {
+async function targets(db, scope, config, { now, limit, projectId, eventId, eventIds, localOnly = false } = {}) {
   const [org, unit] = scope.split(':').map(Number);
   const params = [scope, org, unit, scope];
   const where = [];
@@ -28,6 +47,22 @@ async function targets(db, scope, config, { now, limit, projectId, eventId, even
     AND (p.timeline_section_id IS NULL OR EXISTS (
       SELECT 1 FROM project_timeline_sections ps WHERE ps.id=p.timeline_section_id AND ps.project_id=album.id))
     AND ${webPhoto}`;
+  const baseApplies = '(w.fingerprint IS NULL OR w.fingerprint=base.fingerprint)';
+  const latestSuccess = `GREATEST(COALESCE(w.last_success,0),COALESCE(CASE WHEN ${baseApplies} THEN base.last_success END,0))`;
+  const baseNewer = `(${baseApplies} AND (w.fingerprint IS NULL OR base.last_success>w.last_success))`;
+  const localChanged = `COALESCE(w.last_visual_photo,base.last_visual_photo,0)<>f.id OR EXISTS (
+    SELECT 1 FROM photos p WHERE ${photoScope}
+      AND p.activity_media_version>COALESCE(w.last_visual_at,base.last_visual_at,0)
+      AND p.activity_media_version<=?
+  )`;
+  const visualRetry = `EXISTS (SELECT 1 FROM activity_web_candidates candidate
+    JOIN activity_web_photo_evidence visual ON visual.candidate_key=candidate.candidate_key
+    WHERE candidate.scope_key=albumScope.scopeKey AND candidate.project_id=album.id
+      AND candidate.event_id IN (0,COALESCE(e.id,0))
+      AND candidate.fingerprint=COALESCE(w.fingerprint,base.fingerprint)
+      AND CAST(JSON_UNQUOTE(${evidenceSql('.retryAt', 'candidate.blocks', 'visual.photo_refs')}) AS UNSIGNED)<=?
+      AND ${pendingEvidence('COALESCE(e.id,0)', 'candidate')}
+  )`;
   const [rows] = await db.query(`SELECT * FROM (
     SELECT album.id AS projectId, UNIX_TIMESTAMP(album.created_at)*1000 AS createdAt,
       COALESCE(e.id,0) AS eventId, COALESCE(e.name,album.name) AS name, s.name AS sectionName, s.id AS sectionId,
@@ -35,64 +70,72 @@ async function targets(db, scope, config, { now, limit, projectId, eventId, even
       DATE_FORMAT(COALESCE(e.event_date,IF(b.section_id IS NULL,album.event_date,NULL)),'%Y-%m-%d') AS eventDate,
       w.fingerprint,w.round_no AS roundNo,w.failures,w.last_success AS lastSuccess,w.last_novel AS lastNovelAt,
       w.next_run AS nextRun,w.last_photo AS lastPhoto,
+      COALESCE(w.last_visual_at,base.last_visual_at,0) AS lastVisualAt,
+      COALESCE(w.last_visual_photo,base.last_visual_photo,0) AS lastVisualPhoto,
       base.fingerprint AS baseFingerprint,base.round_no AS baseRound,base.failures AS baseFailures,
       base.last_success AS baseSuccess,base.last_novel AS baseNovel,base.last_photo AS basePhoto,base.next_run AS baseNext,
-      ${timed ? `(f.id<>COALESCE(w.last_photo,base.last_photo,0) OR EXISTS (
+      ${timed ? `${latestSuccess} AS latestSuccess,
+      CASE WHEN ${baseNewer} THEN COALESCE(base.next_run,0) ELSE COALESCE(w.next_run,0) END AS effectiveNext,
+      CASE WHEN ${baseNewer} THEN COALESCE(base.failures,0) ELSE COALESCE(w.failures,0) END AS effectiveFailures,
+      ((${latestSuccess})>0 AND ((${localChanged}) OR (${visualRetry}
+        AND EXISTS (SELECT 1 FROM photos p WHERE ${photoScope} AND NULLIF(p.thumb_url,'') IS NOT NULL)))) AS localDue,
+      (f.id<>COALESCE(CASE WHEN ${baseNewer} THEN base.last_photo END,
+        w.last_photo,base.last_photo,0) OR EXISTS (
         SELECT 1 FROM photos p WHERE ${photoScope}
-          AND p.updated_at>FROM_UNIXTIME(COALESCE(w.last_success,base.last_success,0)/1000)
-          AND p.updated_at<=FROM_UNIXTIME(?/1000)
+          AND p.activity_media_version>(${latestSuccess}) AND p.activity_media_version<=?
       )) AS photoChanged,
       (SELECT MAX(UNIX_TIMESTAMP(h.created_at)*1000) FROM activity_history h
         JOIN activity_assets a ON a.id=h.asset_id AND a.event_id=h.event_id AND a.state='linked'
         WHERE h.event_id=e.id AND h.action='linked'
-          AND h.created_at>FROM_UNIXTIME(COALESCE(w.last_success,base.last_success,0)/1000)
+          AND h.created_at>FROM_UNIXTIME((${latestSuccess})/1000)
           AND h.created_at<=FROM_UNIXTIME(?/1000)
+          AND a.published_at IS NOT NULL
+          AND DATEDIFF(a.published_at,'1970-01-01')>=FLOOR(((${latestSuccess})+28800000)/86400000)
+          AND a.published_at<=?
           AND NOT EXISTS (SELECT 1 FROM activity_history earlier WHERE earlier.event_id=h.event_id
             AND earlier.asset_id=h.asset_id AND earlier.action='linked' AND earlier.id<h.id)
-          AND (base.fingerprint IS NULL OR NOT EXISTS (
+          AND NOT EXISTS (SELECT 1 FROM activity_web_reviews review
+            JOIN activity_web_candidates candidate ON candidate.candidate_key=review.candidate_key
+            LEFT JOIN activity_web_photo_evidence visual ON visual.candidate_key=review.candidate_key
+            WHERE review.asset_id=a.id AND JSON_UNQUOTE(COALESCE(${metadataSql('candidate.blocks', '.textCopy')},
+              JSON_EXTRACT(visual.photo_refs,'$.textCopy')))='true')
+          AND NOT EXISTS (
             SELECT 1 FROM activity_web_candidates old WHERE old.scope_key=e.scope_key AND old.project_id=album.id
-              AND old.event_id=0 AND old.fingerprint=base.fingerprint AND old.source_url=a.source_url
-          ))
-      ) AS approvalAt` : '0 AS photoChanged,NULL AS approvalAt'}
-    FROM projects album
+              AND b.section_id IS NULL AND old.event_id=0
+              AND (old.fingerprint=base.fingerprint OR old.fingerprint=w.fingerprint) AND old.source_url=a.source_url
+          )
+      ) AS approvalAt` : '0 AS localDue,0 AS photoChanged,NULL AS approvalAt'}
+    FROM projects album CROSS JOIN (SELECT ? AS scopeKey) albumScope
     LEFT JOIN activity_albums b ON b.project_id=album.id AND b.detached=0
     LEFT JOIN activity_events e ON e.id=b.event_id
     LEFT JOIN project_timeline_sections s ON s.id=b.section_id AND s.project_id=album.id
-    JOIN photos f ON f.id=(SELECT p.id FROM photos p WHERE ${timed ? photoScope :
-      'p.project_id=album.id AND (b.section_id IS NULL OR p.timeline_section_id=b.section_id)'} ORDER BY p.id DESC LIMIT 1)
-    LEFT JOIN activity_web_polls w ON w.project_id=album.id AND w.event_id=COALESCE(b.event_id,0) AND w.scope_key=?
-    LEFT JOIN activity_web_polls base ON w.project_id IS NULL AND b.event_id IS NOT NULL AND b.section_id IS NULL
+    JOIN photos f ON f.id=(SELECT p.id FROM photos p WHERE ${photoScope} ORDER BY p.id DESC LIMIT 1)
+    LEFT JOIN activity_web_polls w ON w.project_id=album.id AND w.event_id=COALESCE(b.event_id,0) AND w.scope_key=albumScope.scopeKey
+    LEFT JOIN activity_web_polls base ON b.event_id IS NOT NULL AND b.section_id IS NULL
       AND base.scope_key=e.scope_key AND base.project_id=album.id AND base.event_id=0
+      AND (w.fingerprint IS NOT NULL OR (e.name=album.name
+        AND (e.event_date IS NULL OR album.event_date IS NULL OR e.event_date=album.event_date)))
     WHERE album.organization_id=? AND album.unit_id=? AND album.restricted_to_user_id IS NULL
       AND (e.scope_key=? OR b.event_id IS NULL) AND (b.section_id IS NULL OR s.id IS NOT NULL)
     ${where.map(condition => ' AND ' + condition).join('')}
-  ) jobs` + (timed ? ` WHERE COALESCE(lastSuccess,baseSuccess,0)<=?
-    AND (COALESCE(baseFailures,0) % ${NO_QUERY}<${ATTEMPT_PENDING} OR baseNext<=?)
-    AND (COALESCE(nextRun,0)<=? OR (failures=0 AND (photoChanged OR approvalAt IS NOT NULL))
-      OR (failures=${NO_QUERY} AND photoId<>lastPhoto))
-    ORDER BY COALESCE(nextRun,0),createdAt DESC,projectId DESC,eventId LIMIT ?` : ''),
-  timed ? [now, now, ...params, Math.max(0, now - MIN_POLL_MS), now, now, limit] : params);
+  ) jobs` + (timed ? ` WHERE ${localOnly ? 'localDue' : `(localDue OR (
+    latestSuccess<=?
+    AND (fingerprint<>baseFingerprint OR COALESCE(baseFailures,0) % ${NO_QUERY}<${ATTEMPT_PENDING} OR baseNext<=?)
+    AND (COALESCE(failures,0) % ${NO_QUERY}<${ATTEMPT_PENDING} OR nextRun<=?)
+    AND (fingerprint IS NULL OR effectiveNext<=? OR (effectiveFailures=0 AND (photoChanged OR approvalAt IS NOT NULL))
+      OR (effectiveFailures=${NO_QUERY} AND photoChanged))
+  ))`}
+    ORDER BY ${localOnly ? 'lastVisualAt' : 'effectiveNext, lastVisualAt'},createdAt DESC,projectId DESC,eventId LIMIT ?` : ''),
+  timed ? [now, now, now, now, chinaDay(now), ...params,
+    ...(localOnly ? [] : [Math.max(0, now - MIN_POLL_MS), now, now, now]), limit] : params);
   return rows.map(row => {
     // Only the inferred date may leave this process, never the description or photo metadata.
     const date = row.eventDate || albumClues({ name: row.name, albumDescription: row.albumDescription }).date || null;
     const event = { organization: config.organization, name: row.name, date, sectionName: row.sectionName };
     const sectionId = row.sectionId == null ? null : Number(row.sectionId);
     const fingerprint = hash(sectionId == null ? event : [event, sectionId]);
-    const inherited = !row.fingerprint && fingerprint === row.baseFingerprint;
-    const same = fingerprint === row.fingerprint;
-    const failures = Number(inherited ? row.baseFailures : same ? row.failures : 0);
-    const lastSuccess = Number(inherited ? row.baseSuccess : same ? row.lastSuccess : 0);
-    const lastNovelAt = Number(inherited ? row.baseNovel : same ? row.lastNovelAt : 0);
-    const nextRun = Number(inherited ? row.baseNext : row.nextRun) || 0;
-    const approvalAt = Number(row.approvalAt) || 0;
-    const photoChanged = lastSuccess > 0 && Boolean(row.photoChanged);
-    const due = !inherited || nextRun <= now || (!failures && (photoChanged || approvalAt > lastSuccess)) ||
-      (failures === NO_QUERY && Number(row.photoId) !== Number(row.basePhoto));
     return { scope, projectId: Number(row.projectId), eventId: Number(row.eventId), sectionId, photoId: row.photoId,
-      createdAt: Number(row.createdAt), event, fingerprint, inherited, due, nextRun, approvalAt, photoChanged,
-      lastPhoto: inherited ? row.basePhoto : row.lastPhoto,
-      round: Number(inherited ? row.baseRound : same ? row.roundNo : 0), failures: failures % ATTEMPT_PENDING,
-      lastSuccess, lastNovelAt, noQuery: failures === NO_QUERY };
+      createdAt: Number(row.createdAt), event, fingerprint, ...pollState(row, fingerprint, now) };
   });
 }
 
@@ -124,15 +167,33 @@ async function confirmedByEvent(db, scope, ids) {
   return out;
 }
 
+// Match the same beginning, middle and ending used for in-memory copies.
+function comparisonText(column) {
+  const width = COPY_BODY_LIMIT / 3;
+  return `CASE WHEN CHAR_LENGTH(${column})<=${COPY_BODY_LIMIT} THEN ${column}
+    ELSE CONCAT(LEFT(${column},${width}),SUBSTRING(${column},1+FLOOR((CHAR_LENGTH(${column})-${width})/2),${width}),
+      RIGHT(${column},${width})) END`;
+}
+
 async function history(db, job) {
-  const [seen] = await db.query(`SELECT title,source_url AS url,LEFT(plain_text,3000) AS plainText
-    FROM activity_web_candidates WHERE ` + whereCandidate + ' ORDER BY discovered_at DESC LIMIT 60', values(job));
-  const [assets] = job.eventId ? await db.query(`SELECT a.title,a.source_url AS url,LEFT(c.plain_text,3000) AS plainText
+  const [seen] = await db.query(`SELECT w.title,w.source_url AS url,${comparisonText('w.plain_text')} AS plainText,
+    JSON_EXTRACT(w.blocks,'$[*].url') AS imageUrls,v.photo_refs AS photoRefs
+    FROM activity_web_candidates w LEFT JOIN activity_web_photo_evidence v ON v.candidate_key=w.candidate_key
+    WHERE w.scope_key=? AND w.project_id=? AND w.event_id IN (0,?) AND w.fingerprint=?
+    ORDER BY w.discovered_at DESC,w.candidate_key LIMIT 60`, values(job));
+  const [assets] = job.eventId ? await db.query(`SELECT a.id AS assetId,a.state,a.title,a.source_url AS url,DATE_FORMAT(a.published_at,'%Y-%m-%d') AS publishedAt,
+    ${comparisonText('c.plain_text')} AS plainText,JSON_EXTRACT(c.blocks,'$[*].url') AS imageUrls,v.photo_refs AS photoRefs,
+    (SELECT MIN(UNIX_TIMESTAMP(h.created_at)*1000) FROM activity_history h
+      WHERE h.event_id=a.event_id AND h.asset_id=a.id AND h.action='linked') AS approvedAt
     FROM activity_assets a JOIN activity_events e ON e.id=a.event_id
     LEFT JOIN activity_article_archives c ON c.asset_id=a.id
+    LEFT JOIN activity_web_reviews r ON r.asset_id=a.id
+    LEFT JOIN activity_web_photo_evidence v ON v.candidate_key=r.candidate_key
     WHERE a.event_id=? AND e.scope_key=? ORDER BY a.id DESC LIMIT 60`, [job.eventId, job.scope]) : [[]];
   const confirmed = (await confirmedByEvent(db, job.scope, [job.eventId].filter(Boolean))).get(job.eventId) || [];
-  return { confirmed, previous: [...assets, ...seen] };
+  const previous = [...assets, ...seen].map(row => ({ ...row,
+    imageUrls: parsed(row.imageUrls, []), photoRefs: parsed(row.photoRefs, []) }));
+  return { confirmed, previous };
 }
 
 // The similarity window is bounded, but an old URL must never cause another
@@ -174,36 +235,67 @@ async function refreshableCandidates(db, job, sample, now) {
     LEFT JOIN activity_web_photo_evidence v ON v.candidate_key=w.candidate_key
     WHERE w.scope_key=? AND w.project_id=? AND w.event_id IN (0,?) AND w.fingerprint=?
       AND JSON_SEARCH(w.blocks,'one','image',NULL,'$[*].type') IS NOT NULL
-      AND (COALESCE(JSON_UNQUOTE(JSON_EXTRACT(v.photo_refs,'$.sample')),'')<>?
-        OR CAST(JSON_UNQUOTE(JSON_EXTRACT(v.photo_refs,'$.retryAt')) AS UNSIGNED)<=?)
-      AND NOT EXISTS (SELECT 1 FROM activity_assets a WHERE a.event_id=? AND a.source_url=w.source_url)
-      AND NOT EXISTS (SELECT 1 FROM activity_web_reviews r WHERE r.candidate_key=w.candidate_key)
-    ORDER BY w.discovered_at DESC,w.candidate_key LIMIT 2`, [...values(job), sample, now, job.eventId]);
-  return rows.map(row => ({ ...row, blocks: parsed(row.blocks, []), photoRefs: parsed(row.photoRefs, []) }));
+      AND (COALESCE(JSON_UNQUOTE(${evidenceSql('.sample')}),'')<>?
+        OR CAST(JSON_UNQUOTE(${evidenceSql('.retryAt')}) AS UNSIGNED)<=?)
+      AND ${pendingEvidence('?', 'w')}
+    ORDER BY w.discovered_at DESC,w.candidate_key LIMIT 3`, [...values(job), sample, now, job.eventId]);
+  return rows.map(row => {
+    const blocks = parsed(row.blocks, []);
+    return { ...row, blocks, photoRefs: readEvidence(row.photoRefs, blocks[0]?.activityWebEvidence) };
+  });
+}
+
+async function writePhotoEvidence(db, key, evidence) {
+  const { refs, metadata } = splitEvidence(evidence);
+  await db.query(`UPDATE activity_web_candidates SET blocks=JSON_SET(blocks,'${evidencePath}',CAST(? AS JSON))
+    WHERE candidate_key=?`, [JSON.stringify(metadata), key]);
+  await db.query(`INSERT INTO activity_web_photo_evidence(candidate_key,photo_refs)
+    VALUES (?,?) ON DUPLICATE KEY UPDATE photo_refs=VALUES(photo_refs)`, [key, JSON.stringify(refs)]);
 }
 
 async function savePhotoEvidence(db, job, changes) {
-  await db.beginTransaction();
-  try {
-    for (const { reportKey, evidence } of changes) {
-      const [rows] = await db.query(`SELECT w.candidate_key FROM activity_web_candidates w
-        WHERE w.scope_key=? AND w.project_id=? AND w.event_id IN (0,?) AND w.fingerprint=? AND w.candidate_key=?
-          AND NOT EXISTS (SELECT 1 FROM activity_assets a WHERE a.event_id=? AND a.source_url=w.source_url)
-          AND NOT EXISTS (SELECT 1 FROM activity_web_reviews r WHERE r.candidate_key=w.candidate_key)
-        FOR UPDATE`, [...values(job), reportKey, job.eventId]);
-      if (rows.length) await db.query(`INSERT INTO activity_web_photo_evidence(candidate_key,photo_refs)
-        VALUES (?,?) ON DUPLICATE KEY UPDATE photo_refs=VALUES(photo_refs)`, [reportKey, JSON.stringify(evidence)]);
-    }
-    await db.commit();
-  } catch (error) { await db.rollback(); throw error; }
+  for (const { reportKey, evidence } of changes) {
+    const [rows] = await db.query(`SELECT w.candidate_key FROM activity_web_candidates w
+      WHERE w.scope_key=? AND w.project_id=? AND w.event_id IN (0,?) AND w.fingerprint=? AND w.candidate_key=?
+        AND ${pendingEvidence('?', 'w')} FOR UPDATE`, [...values(job), reportKey, job.eventId]);
+    if (rows.length) await writePhotoEvidence(db, reportKey, evidence);
+  }
+}
+
+// Find transitional rows without holding any locks across the scope scan.
+async function legacyPhotoEvidence(db, scope) {
+  const [rows] = await db.query(`SELECT w.candidate_key AS reportKey
+    FROM activity_web_candidates w JOIN activity_web_photo_evidence v ON v.candidate_key=w.candidate_key
+    WHERE w.scope_key=? AND JSON_TYPE(JSON_EXTRACT(v.photo_refs,'$.refs'))='ARRAY'
+      AND JSON_TYPE(JSON_EXTRACT(w.blocks,'$[0]'))='OBJECT'
+    ORDER BY w.discovered_at DESC,w.candidate_key LIMIT 20`, [scope]);
+  return rows;
+}
+
+async function normalizePhotoEvidence(db, scope, rows) {
+  for (const { reportKey } of rows) {
+    const [[row]] = await db.query(`SELECT v.photo_refs AS photoRefs
+      FROM activity_web_candidates w JOIN activity_web_photo_evidence v ON v.candidate_key=w.candidate_key
+      WHERE w.candidate_key=? AND w.scope_key=? FOR UPDATE`, [reportKey, scope]);
+    const evidence = parsed(row?.photoRefs, {});
+    if (Array.isArray(evidence.refs)) await writePhotoEvidence(db, reportKey, evidence);
+  }
 }
 
 // Materialize the inherited schedule without inheriting the old row's quota charge.
 async function inheritBoundPoll(db, job, now) {
   await db.query(`INSERT INTO activity_web_polls
-    (scope_key,project_id,event_id,fingerprint,next_run,last_success,last_novel,last_photo,round_no,failures,quota_day,quota_used)
-    VALUES (?,?,?,?,?,?,?,?,?,?,?,0) ON DUPLICATE KEY UPDATE fingerprint=fingerprint`,
-  [...values(job), job.nextRun, job.lastSuccess, job.lastNovelAt, job.lastPhoto, job.round, job.noQuery ? NO_QUERY : job.failures, chinaDay(now)]);
+    (scope_key,project_id,event_id,fingerprint,next_run,last_success,last_novel,last_photo,round_no,failures,quota_day,quota_used,
+      last_visual_at,last_visual_photo)
+    VALUES (?,?,?,?,?,?,?,?,?,?,?,0,?,?) ON DUPLICATE KEY UPDATE fingerprint=fingerprint`,
+  [...values(job), job.nextRun, job.lastSuccess, job.lastNovelAt, job.lastPhoto, job.round, storedFailure(job), chinaDay(now),
+    job.lastVisualAt, job.lastVisualPhoto]);
+}
+
+async function markVisualProgress(db, job, checkedAt) {
+  await db.query(`UPDATE activity_web_polls SET last_visual_at=?,last_visual_photo=?
+    WHERE scope_key=? AND project_id=? AND event_id=? AND fingerprint=?`,
+  [checkedAt, job.photoId, job.scope, job.projectId, job.eventId, job.pollFingerprint]);
 }
 
 // Charge before the external request. If finish never commits, the durable
@@ -214,7 +306,7 @@ async function reserve(db, job, now) {
     VALUES (?,?,?,?,?,?,?,?,1) ON DUPLICATE KEY UPDATE
       quota_used=IF(quota_day=VALUES(quota_day),quota_used+1,1),quota_day=VALUES(quota_day),
       last_photo=VALUES(last_photo),next_run=VALUES(next_run),failures=VALUES(failures)`,
-  [...values(job), now + MIN_POLL_MS, chinaDay(now), job.photoId, ATTEMPT_PENDING + job.failures]);
+  [...values(job), now + MIN_POLL_MS, chinaDay(now), job.photoId, pendingFailure(job)]);
 }
 
 async function finish(db, job, now, nextRun, accepted, charged) {
@@ -222,14 +314,16 @@ async function finish(db, job, now, nextRun, accepted, charged) {
   try {
     for (const item of accepted) {
       const key = hash([...values(job), item.url]);
+      const blocks = item.photoEvidence && item.blocks.length
+        ? withEvidence(item.blocks, splitEvidence(item.photoEvidence).metadata) : item.blocks;
       await db.query(`INSERT INTO activity_web_candidates
         (scope_key,project_id,event_id,fingerprint,candidate_key,title,source_url,published_at,reason,plain_text,blocks,partial,discovered_at,wechat_layout)
         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON DUPLICATE KEY UPDATE candidate_key=candidate_key`,
       [...values(job), key, item.title, item.url, item.publishedAt, item.evidence,
-        item.plainText, JSON.stringify(item.blocks), item.partial ? 1 : 0, now, item.layout || null]);
+        item.plainText, JSON.stringify(blocks), item.partial ? 1 : 0, now, item.layout || null]);
       if (item.photoRefs) {
         await db.query(`INSERT INTO activity_web_photo_evidence(candidate_key,photo_refs)
-          VALUES (?,?) ON DUPLICATE KEY UPDATE candidate_key=candidate_key`, [key, JSON.stringify(item.photoEvidence || item.photoRefs)]);
+          VALUES (?,?) ON DUPLICATE KEY UPDATE candidate_key=candidate_key`, [key, JSON.stringify(item.photoRefs)]);
       }
     }
     await db.query(`INSERT INTO activity_web_polls
@@ -237,7 +331,7 @@ async function finish(db, job, now, nextRun, accepted, charged) {
       VALUES (?,?,?,?,?,?,?,?,?,?,?,?) ON DUPLICATE KEY UPDATE fingerprint=VALUES(fingerprint),next_run=VALUES(next_run),
       last_photo=VALUES(last_photo),
       last_success=VALUES(last_success),last_novel=VALUES(last_novel),round_no=VALUES(round_no),failures=VALUES(failures)`,
-    [...values(job), nextRun, job.lastSuccess, job.lastNovelAt, job.round, job.noQuery ? NO_QUERY : job.failures, chinaDay(now), charged ? 1 : 0, job.photoId]);
+    [...values(job), nextRun, job.lastSuccess, job.lastNovelAt, job.round, storedFailure(job), chinaDay(now), charged ? 1 : 0, job.photoId]);
     await db.commit();
   } catch (error) { await db.rollback(); throw error; }
 }
@@ -251,7 +345,7 @@ async function listPending(db, ctx, options, { exclusions, manualUrl } = {}) {
   const [rows] = await db.query(`SELECT t.eventId,t.projectId,w.candidate_key AS reportKey,w.title,w.source_url AS url,
     DATE_FORMAT(w.published_at,'%Y-%m-%d') AS publishedAt,w.reason AS evidence,LEFT(w.plain_text,12000) AS plainText,
     IF(w.partial=0 AND CHAR_LENGTH(w.plain_text)<=12000,1,0) AS completeText,
-    v.photo_refs AS photoRefs,w.discovered_at AS discoveredAt,w.partial,
+    v.photo_refs AS photoRefs,${metadataSql('w.blocks')} AS photoMetadata,w.discovered_at AS discoveredAt,w.partial,
     CASE WHEN v.photo_refs IS NOT NULL AND w.partial=0 AND CHAR_LENGTH(w.plain_text)<=12000
       THEN JSON_LENGTH(JSON_SEARCH(w.blocks,'all','image',NULL,'$[*].type')) END AS imageCount FROM (` +
     jobs.map(() => 'SELECT ? AS scopeKey, ? AS projectId, ? AS eventId, ? AS fingerprint').join(' UNION ALL ') +
@@ -268,7 +362,7 @@ async function listPending(db, ctx, options, { exclusions, manualUrl } = {}) {
   // A newly confirmed edition can invalidate earlier hits. Recheck the stored
   // literal quote against today's references before counting, listing or saving.
   const seen = new Set(), pending = [], contexts = new Map();
-  for (const { eventId: rawId, projectId, evidence, plainText, completeText, photoRefs, discoveredAt, partial, imageCount, ...item } of rows) {
+  for (const { eventId: rawId, projectId, evidence, plainText, completeText, photoRefs, photoMetadata, discoveredAt, partial, imageCount, ...item } of rows) {
     const eventId = Number(rawId);
     const key = eventId + ':' + item.url;
     if (seen.has(key) || (!manualUrl && wasExcluded(exclusions.get(eventId),
@@ -286,7 +380,7 @@ async function listPending(db, ctx, options, { exclusions, manualUrl } = {}) {
       }
       const { context, rejected } = contexts.get(job);
       event = datedEvent(event, context);
-      const support = supportFor(context, plainText, readRefs(context, parsed(photoRefs, [])), event.date);
+      const support = supportFor(context, plainText, readRefs(context, readEvidence(photoRefs, photoMetadata)), event.date);
       if (isRejectedEdition(event, { ...item, plainText, partial, imageCount, discoveredAt }, support, rejected)) continue;
       signals = support.signals;
     }
@@ -319,4 +413,4 @@ async function recordReview(db, assetId, key) {
   await db.query('INSERT INTO activity_web_reviews(asset_id,candidate_key) VALUES (?,?)', [assetId, key]);
 }
 
-module.exports = { targets, inheritBoundPoll, refreshableCandidates, savePhotoEvidence, history, unseen, rejectedEditions, reserve, remaining, finish, recommendations, pendingCounts, recordReview };
+module.exports = { targets, inheritBoundPoll, refreshableCandidates, savePhotoEvidence, markVisualProgress, legacyPhotoEvidence, normalizePhotoEvidence, history, unseen, rejectedEditions, reserve, remaining, finish, recommendations, pendingCounts, recordReview };

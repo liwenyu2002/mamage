@@ -1,6 +1,6 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { albumContext, datedEvent, supportFor, readRefs } = require('../lib/activity_web_context');
+const { albumContext, datedEvent, supportFor, evidenceRecord, readRefs } = require('../lib/activity_web_context');
 const { buildQuery, assess } = require('../lib/activity_web_policy');
 
 const date = '2026-06-01', organization = '海岚大学';
@@ -83,4 +83,21 @@ test('同一环节的两张图还需重复活动文字或正文中的有序流�
   assert.deepEqual(readRefs(context, refs), [1, 3]);
   const changed = albumContext([{ ...photos[0], sectionId: null }, { ...photos[2], thumbUrl: 'other' }]);
   assert.deepEqual(readRefs(changed, refs), []);
+});
+
+
+test('pre-upgrade evidence compares the legacy timestamp and newly pinned refs use the media version', () => {
+  const base = { id: 1, thumbUrl: 'media-fixture.jpg', sectionId: null };
+  const legacy = albumContext([{ ...base, photoVersion: 0, legacyPhotoVersion: 42 }]);
+  const [photo] = legacy.byId.values();
+  const legacyRecord = { refs: [photo.ref], versions: [42] };
+  assert.deepEqual(readRefs(legacy, legacyRecord), [1]);
+  const pinned = evidenceRecord(legacy, [photo.ref]);
+  const metadataEdit = albumContext([{ ...base, photoVersion: 0, legacyPhotoVersion: 43 }]);
+  assert.deepEqual(readRefs(metadataEdit, pinned), [1]);
+  assert.equal(evidenceRecord(metadataEdit, []).sample, pinned.sample);
+  const replaced = albumContext([{ ...base, photoVersion: 44 }]);
+  assert.deepEqual(readRefs(replaced, legacyRecord), []);
+  assert.deepEqual(readRefs(replaced, pinned), []);
+  assert.deepEqual(readRefs(replaced, [photo.ref]), [1]);
 });

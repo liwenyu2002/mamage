@@ -364,11 +364,12 @@ function linkKey(raw) {
   } catch { return null; }
 }
 
+const COPY_BODY_LIMIT = 12000;
 const compact = text => text.normalize('NFKC').toLowerCase().replace(/[^\p{L}\p{N}]/gu, '');
 const original = row => typeof row?.plainText === 'string' ? row.plainText : '';
 function copyText(body) {
-  if (body.length <= TEXT_LIMIT) return compact(body);
-  const width = Math.floor(TEXT_LIMIT / 3), middle = Math.floor((body.length - width) / 2);
+  if (body.length <= COPY_BODY_LIMIT) return compact(body);
+  const width = COPY_BODY_LIMIT / 3, middle = Math.floor((body.length - width) / 2);
   return compact(body.slice(0, width) + body.slice(middle, middle + width) + body.slice(-width));
 }
 
@@ -390,28 +391,30 @@ function coverage(index, text, size) {
   return hits / total;
 }
 
-function isDuplicate(row, previousRows) {
-  if (!Array.isArray(previousRows) || !previousRows.length) return false;
-  const previous = previousRows.slice(0, 60);
-  const link = linkKey(row?.url);
-  if (link && previous.some(old => linkKey(old?.url) === link)) return true;
+function* textCopies(row, previous) {
   const raw = original(row), body = copyText(raw);
-  if (body.length < 12) return false;
+  if (body.length < 12) return;
   const title = compact(typeof row?.title === 'string' ? row.title.slice(0, 512) : '');
   let grams, headline;
-  return previous.some(old => {
-    const priorText = original(old);
-    // History queries may retain only the beginning of a long article.
-    const prefix = Math.min(raw.length, priorText.length);
-    if (prefix >= 1000 && prefix <= 2 * TEXT_LIMIT && (raw.startsWith(priorText) || priorText.startsWith(raw))) return true;
-    const other = copyText(priorText);
+  function matchesText(old) {
+    const other = copyText(original(old));
     const shorter = Math.min(body.length, other.length);
     if (shorter < 12 || shorter < Math.max(body.length, other.length) * 0.65) return false;
     if (body === other && shorter >= 24) return true;
     grams ??= shingles(body, 5);
     const forward = coverage(grams, other, 5);
     if (forward < 0.7) return false;
-    const common = Math.min(forward, coverage(shingles(other, 5), body, 5));
+    const reverse = shingles(other, 5);
+    if (shorter >= TEXT_LIMIT) {
+      // Long shared introductions must not drown out a different middle or ending.
+      const weakPart = (text, index) => {
+        const third = Math.floor(text.length / 3);
+        return [text.slice(0, third), text.slice(third, third * 2), text.slice(third * 2)]
+          .some(part => coverage(index, part, 5) < .64);
+      };
+      if (weakPart(body, reverse) || weakPart(other, grams)) return false;
+    }
+    const common = Math.min(forward, coverage(reverse, body, 5));
     if (shorter >= 40 && common >= 0.84) return true;
     if (common < 0.7 || (shorter < 24 && body !== other)) return false;
     // Similar headlines only strengthen a text match. A new story about the
@@ -421,7 +424,15 @@ function isDuplicate(row, previousRows) {
     headline ??= shingles(title, 2);
     return title.includes(prior) || prior.includes(title) ||
       Math.min(coverage(headline, prior, 2), coverage(shingles(prior, 2), title, 2)) >= 0.65;
-  });
+  }
+  for (const old of previous) if (matchesText(old)) yield old;
 }
 
-module.exports = { buildQuery, assess, isDuplicate, articleBody };
+function isDuplicate(row, previousRows) {
+  if (!Array.isArray(previousRows) || !previousRows.length) return false;
+  const previous = previousRows.slice(0, 60);
+  const link = linkKey(row?.url);
+  return Boolean(link && previous.some(old => linkKey(old?.url) === link)) || !textCopies(row, previous).next().done;
+}
+
+module.exports = { buildQuery, assess, isDuplicate, articleBody, linkKey, textCopies, COPY_BODY_LIMIT };

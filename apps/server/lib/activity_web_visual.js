@@ -4,7 +4,7 @@ const { assetUrl, publicUrl, downloadWebImage } = require('./activity_web_source
 const { readThumbnail } = require('./read_thumbnail');
 const { articleBody } = require('./activity_web_policy');
 
-const PER_BATCH = 16;
+const MAX_VISUAL_IMAGES = 16;
 const READ_TIMEOUT = 8000;
 const BATCH_TIMEOUT = 45000;
 const ARCHIVAL = /资料图|历史图|往[年届期]|去年|历届|示意图|配图与.*无关|仅供参考|file photo|stock photo|previous (?:year|edition)/i;
@@ -27,7 +27,7 @@ function illustrations(page) {
   return [...urls];
 }
 
-function articlesFor(pages, sectionId) {
+function articlesFor(pages, sectionId, budget) {
   const rows = new Map();
   for (const page of pages.slice(0, 4)) {
     if (!Array.isArray(page?.blocks) || rows.has(page.url)) continue;
@@ -38,13 +38,13 @@ function articlesFor(pages, sectionId) {
   }
   // Share the same budget fairly. A long article can use spare slots to
   // establish a repeating publisher stamp across eight or more illustrations.
-  let remaining = PER_BATCH;
-  for (let i = 0; i < PER_BATCH && remaining; i++) {
+  let remaining = budget;
+  for (let i = 0; i < budget && remaining; i++) {
     for (const row of rows.values()) {
       if (remaining && i < row.urls.length) { row.count++; remaining--; }
     }
   }
-  return Array.from(rows, ([id, { urls, count }]) => {
+  return Array.from(rows).filter(([, row]) => row.count > 0).map(([id, { urls, count }]) => {
     // Sample evenly, keeping both the lead photo and the closing group shot.
     const blocks = Array.from({ length: count }, (_, i) => {
       const index = count === 1 ? 0 : Math.round(i * (urls.length - 1) / (count - 1));
@@ -75,8 +75,9 @@ async function interruptible(signal, run) {
   finally { signal.removeEventListener('abort', abort); }
 }
 
-async function visualMatches({ scope, projectId, sectionId, photos, pages, active = () => true, onIncomplete }, deps = {}) {
+async function visualMatches({ scope, projectId, sectionId, photos, pages, active = () => true, onIncomplete, imageBudget = MAX_VISUAL_IMAGES, onImageSlots }, deps = {}) {
   const hits = new Map();
+  onImageSlots?.(0);
   const controller = new AbortController();
   const { signal } = controller;
   function check() {
@@ -94,7 +95,9 @@ async function visualMatches({ scope, projectId, sectionId, photos, pages, activ
     album.set(photo.id, { id: photo.id, thumbUrl: photo.thumbUrl, sectionId: photo.sectionId });
   }
   if (!album.size) return hits;
-  const articles = articlesFor(pages, sectionId);
+  const budget = Math.min(MAX_VISUAL_IMAGES, Math.max(0, Math.floor(imageBudget) || 0));
+  const articles = articlesFor(pages, sectionId, budget);
+  onImageSlots?.(articles.reduce((count, article) => count + article.archive.blocks.length, 0));
   if (!articles.length) return hits;
 
   const download = deps.downloadWebImage || deps.download || downloadWebImage;
@@ -139,4 +142,4 @@ async function visualMatches({ scope, projectId, sectionId, photos, pages, activ
   return hits;
 }
 
-module.exports = { visualMatches };
+module.exports = { MAX_VISUAL_IMAGES, visualMatches };

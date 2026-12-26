@@ -68,6 +68,7 @@ async function addPhotoFields(db) {
   await db.query(`ALTER TABLE photos ADD COLUMN organization_id INT DEFAULT 10, ADD COLUMN unit_id INT DEFAULT 20,
     ADD COLUMN thumb_url TEXT, ADD COLUMN url TEXT, ADD COLUMN type TEXT, ADD COLUMN playback_url TEXT,
     ADD COLUMN ocr_text TEXT`);
+  await db.query(sql('20261226_014_activity_web_progress'));
 }
 
 async function sandbox(run, intelFeeds = new Map(), matchArticlePhotos, reports = new Map(), readImage, webScopes, matchRelatedPhotos, captureOverride) {
@@ -494,6 +495,7 @@ if (require.main === module) test('removed report blocks automatic copies in its
   ] });
   const webConfig = { organization: '海岚大学', projects: [1, 2], dailyLimit: 2 };
   await sandbox(async (db, base) => {
+    await addPhotoFields(db);
     await db.query('INSERT INTO photos(id,project_id) VALUES (11,1),(12,2)');
     async function api(path, method = 'GET', body, status = 200) {
       const res = await fetch(base + '/api/activity-assets' + path, {

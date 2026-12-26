@@ -254,14 +254,16 @@ test('跨平台同文转载和轻改标题去重，同活动同标题、同导�
     ({ title, url: 'https://other.example.org/' + i, plainText: '独立的文章' })), report]));
 });
 
-test('长文可以用库中保留的正文前段去重，同导语和结尾的不同专题不能合并', () => {
+test('长文使用分段正文去重，单独的前缀或共用结尾不能证明同稿', () => {
   const intro = Array.from({ length: 90 }, (_, i) => lead + '第' + i + '组，').join('');
   const ending = '此文来自学校新闻中心，欢迎关注校园资讯。'.repeat(100);
   const article = { ...report, plainText: intro + '研究人员介绍了声学浮标的工作原理。'.repeat(150) + ending };
   for (const limit of [1600, 3000]) {
-    assert.ok(isDuplicate(article, [{ plainText: article.plainText.slice(0, limit), title: '海洋观测实验报道' }]));
+    assert.equal(isDuplicate(article, [{ plainText: article.plainText.slice(0, limit), title: '海洋观测实验报道' }]), false);
   }
   const other = { title, plainText: intro + '参加本次活动的志愿者讲述了布展的经过。'.repeat(150) + ending };
+  assert.equal(isDuplicate(other, [{ ...article, plainText: article.plainText.slice(0, 3000) }]), false);
+  assert.ok(isDuplicate({ ...article, url: 'https://mirror.example.org/recap' }, [article]));
   assert.equal(isDuplicate(other, [article]), false);
   assert.equal(isDuplicate(article, [other]), false);
 });
