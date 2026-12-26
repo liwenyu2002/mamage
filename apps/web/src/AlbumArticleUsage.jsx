@@ -43,6 +43,7 @@ function ReportSource({ article, source, onRead }) {
     aria-label={`查看匹配依据：${source}《${title}》${publishedAt || ''}`} title={title}
     onClick={event => onRead(article, event.currentTarget)}>
     <strong>{source}</strong>
+    <ChevronRight size={15} aria-hidden="true" />
     <span>{title}</span>
     {publishedAt && <time>{publishedAt}</time>}
   </button>;
@@ -72,6 +73,20 @@ export function PhotoPublications({ usage, index, list, enabled, checked, onChec
   </section>;
 }
 
+// Collapse consecutive photos only if the exact set of editions is identical.
+// Traversal stays in the same order as the viewer, including after filtering.
+function publicationGroups(page, byPhoto) {
+  const groups = [];
+  for (const index of page) {
+    const entries = byPhoto.get(index);
+    const key = JSON.stringify(Array.from(entries.keys()));
+    const previous = groups.at(-1);
+    if (previous?.key === key) previous.photos.push(index);
+    else groups.push({ key, entries, photos: [index] });
+  }
+  return groups;
+}
+
 function UsageList({ byPhoto, sequence, photos, onPreview, onRead }) {
   const [offset, setOffset] = React.useState(0);
   const [query, setQuery] = React.useState('');
@@ -85,6 +100,8 @@ function UsageList({ byPhoto, sequence, photos, onPreview, onRead }) {
   }, [byPhoto, sequence, photos, many, query]);
   const start = offset < filtered.length ? offset : 0;
   const end = Math.min(start + PAGE, filtered.length);
+  const groups = publicationGroups(filtered.slice(start, end), byPhoto);
+  const filename = index => getOriginalFilename(photos[index]) || `照片 ${index + 1}`;
   return <>
     {many && <div className="article-usage__filter">
       <input type="search" aria-label="筛选刊用线索" placeholder="文件名、报道或来源" value={query}
@@ -97,16 +114,21 @@ function UsageList({ byPhoto, sequence, photos, onPreview, onRead }) {
           onClick={() => setOffset(end)}><ChevronRight size={16} /></button>
       </div>
     </div>}
-    {filtered.slice(start, end).map((index, n) => {
-      const photo = photos[index];
-      const name = getOriginalFilename(photo) || `照片 ${start + n + 1}`;
-      return <div key={index} className="article-usage__photo" role="group" aria-label={name}>
-        <button type="button" className="article-usage__preview" aria-label={`预览本册照片：${name}`}
-          aria-haspopup="dialog" title={name} onClick={() => onPreview(index, filtered)}>
-          <img src={photo.thumbSrc} alt="" loading="lazy" decoding="async" />
-          <span>{name}</span>
-        </button>
-        <div><PhotoReportSources entries={byPhoto.get(index)} onRead={onRead} /></div>
+    {groups.map(({ entries, photos: indexes }) => {
+      const grouped = indexes.length > 1;
+      const sources = <div><PhotoReportSources entries={entries} onRead={onRead} /></div>;
+      return <div key={indexes[0]} className="article-usage__photo" data-grouped={grouped}
+        role="group" aria-label={grouped ? `同一组报道的 ${indexes.length} 张照片` : filename(indexes[0])}>
+        {grouped && sources}
+        <div className="article-usage__previews">
+          {indexes.map(index => <button type="button" className="article-usage__preview" key={index}
+            aria-label={`预览本册照片：${filename(index)}`} aria-haspopup="dialog" title={filename(index)}
+            onClick={() => onPreview(index, filtered)}>
+            <img src={photos[index].thumbSrc} alt="" loading="lazy" decoding="async" />
+            <span>{filename(index)}</span>
+          </button>)}
+        </div>
+        {!grouped && sources}
       </div>;
     })}
   </>;

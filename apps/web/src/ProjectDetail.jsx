@@ -4916,6 +4916,9 @@ function ProjectDetailInner({
                           className={`viewer-info-card${editable ? ' is-editable' : ''}${currentViewerIsVideo ? ' has-video-semantic' : ''}${currentViewerIsVideo && viewerVideoAnalysisExpanded ? ' is-expanded' : ''}`}
                           onClick={(e) => e.stopPropagation()}>
                           
+                          {activityProjectId && !currentViewerIsVideo && !detailSearchVisible &&
+                            viewerDetailsVisible && !viewerToneVisible && !viewerToneLoading &&
+                            <div ref={setPublicationOutlet} className="viewer-publication-slot" />}
                           {editable ?
                           <PhotoMetadataEditor editor={photoEditor} photo={meta} /> :
                           null}
@@ -5012,8 +5015,6 @@ function ProjectDetailInner({
 
                           <div className="viewer-semantic-panel">
                                {searchKeywordTrimmed && <SearchMatchEvidence evidence={meta.matchEvidence} />}
-                               {activityProjectId && !detailSearchVisible && viewerDetailsVisible && !viewerToneVisible &&
-                            !viewerToneLoading && <div ref={setPublicationOutlet} className="viewer-publication-slot" />}
                                {pending && !hasDesc && !hasTags &&
                             <div className="viewer-analysis-pending">
                                    <span className="detail-analysis-dot" />

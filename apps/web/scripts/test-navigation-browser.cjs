@@ -789,6 +789,17 @@ async function main() {
       await articles.click();
       await result.waitFor();
       assert.deepEqual(requests.slice(2), [['青舟社', '1', '1']]);
+      assert.equal(await page.locator('.album-articles__count').innerText(), '1 篇');
+      const bounds = await page.evaluate(() => {
+        const panel = document.querySelector('.album-articles');
+        const gallery = document.querySelector('.detail-gallery');
+        const empty = gallery.querySelector('.photo-search-empty');
+        return {
+          inFlow: panel.getBoundingClientRect().bottom <= gallery.getBoundingClientRect().top,
+          centered: !empty || Math.abs(empty.getBoundingClientRect().width - gallery.clientWidth) < 12,
+        };
+      });
+      assert.deepEqual(bounds, { inFlow: true, centered: true });
     },
     async searchWorkspaceBootstrap(page) {
       for (const mode of ['known', 'legacy', 'workspace-unavailable']) {

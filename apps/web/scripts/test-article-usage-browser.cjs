@@ -216,7 +216,11 @@ async function main() {
       await summary.getByText('匹配 42 张').waitFor();
       await summary.click();
       const rows = usage.getByRole('group');
-      assert.equal(await rows.count(), 10);
+      const thumbnails = usage.getByRole('button', { name: /^预览本册照片/ });
+      assert.equal(await thumbnails.count(), 10);
+      assert.equal(await rows.count(), 2, 'group only consecutive photos citing the exact same editions');
+      assert.equal(await rows.last().getByRole('button', { name: /^查看匹配依据/ }).count(), 1);
+      assert.equal(await rows.last().getByRole('button', { name: /^预览本册照片/ }).count(), 9);
       assert.equal(await rows.first().getByRole('button', { name: /^查看匹配依据/ }).count(), 2,
         'the same URL with two confirmed editions must preserve both sources');
       await usage.getByRole('button', { name: '下一页刊用照片' }).click();
@@ -224,7 +228,8 @@ async function main() {
       await rows.first().getByText('IMG_310.jpg', { exact: true }).waitFor();
       const query = usage.getByRole('searchbox', { name: '筛选刊用线索' });
       await query.fill('IMg_34');
-      assert.equal(await rows.count(), 2);
+      assert.equal(await thumbnails.count(), 2);
+      assert.equal(await rows.count(), 1);
       assert.ok(await usage.evaluate(node => node.scrollWidth <= node.clientWidth + 1));
       await rows.first().getByRole('button', { name: '预览本册照片：IMG_340.jpg' }).click();
       await page.getByText('1 / 2 · 文章配图').waitFor();

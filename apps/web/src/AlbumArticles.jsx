@@ -1,7 +1,7 @@
 import React from 'react';
 import { useNavigationLayer, useNavigationState } from './useNavigation';
 import { createPortal } from 'react-dom';
-import { ArrowUpRight, Newspaper, PanelRightClose, Plus, Trash2, X } from 'lucide-react';
+import { ArrowUpRight, ChevronDown, Newspaper, PanelRightClose, Plus, Trash2, X } from 'lucide-react';
 import { GlassPopoverPanel } from './components/liquid-glass/glass-popover';
 import { Button } from './ui';
 import { AlbumArticleReader } from './activityDialogs';
@@ -49,7 +49,7 @@ function ArticleCard({ article, result, query, photos, onPreview, onRead, onRemo
   const { matched } = result;
   const { link, meta } = article;
   const metaId = React.useId();
-  const source = article.sourceLabel || article.channel;
+  const source = article.sourceLabel || (query && link && new URL(link).hostname) || article.channel;
   return <article>
     <div className="album-articles__heading">
       <h3><button type="button" aria-haspopup="dialog" aria-describedby={metaId} title={article.title}
@@ -244,9 +244,12 @@ export default function AlbumArticles({ projectId, scope, compact, query, photos
     return { photoId, preview: () => onPreview(index, sequence) };
   }
 
+  // Keep a compact search result in the page flow, even with zero photos.
+  const inline = Boolean(compact && query);
+  const floating = compact && !inline;
   // On phones the panel floats over the grid. Dismiss without stealing Escape from the photo viewer.
   React.useEffect(() => {
-    if (!compact || !open || previewing || modalOpen) return;
+    if (!floating || !open || previewing || modalOpen) return;
     const panel = toggleRef.current?.closest('.album-articles');
     const outside = event => {
       if (panel?.contains(event.target)) return;
@@ -259,11 +262,11 @@ export default function AlbumArticles({ projectId, scope, compact, query, photos
     };
     document.addEventListener('click', outside, true);
     return () => document.removeEventListener('click', outside, true);
-  }, [compact, open, previewing, modalOpen, toggleRef, setOpen]);
+  }, [floating, open, previewing, modalOpen, toggleRef, setOpen]);
 
   if (reviewing) return null;
   const panel = <GlassPopoverPanel className="album-articles" role="region" aria-label="相关文章" data-compact={compact}
-    data-open={open} inert={modalOpen} onKeyDown={event => {
+    data-inline={inline} data-open={open} inert={modalOpen} onKeyDown={event => {
       if (open && !previewing && !modalOpen && event.key === 'Escape') {
         event.stopPropagation();
         setOpen(false);
@@ -274,8 +277,10 @@ export default function AlbumArticles({ projectId, scope, compact, query, photos
       <button className="album-articles__toggle" type="button" ref={toggleRef} aria-expanded={open} aria-controls={id}
         aria-label="相关文章" title={open ? '收起相关文章' : '展开相关文章'} onClick={() => setOpen(!open)}>
         <Newspaper size={16} aria-hidden="true" />
-        <span>{compact && !open ? '文章' : '相关文章'}</span>
-        {open && (compact ? <X size={17} /> : <PanelRightClose size={16} />)}
+        <span>{floating && !open ? '文章' : '相关文章'}</span>
+        {query && open && list.articles && <span className="album-articles__count">{list.articles.length} 篇</span>}
+        {inline ? <ChevronDown size={16} aria-hidden="true" /> :
+          open && (compact ? <X size={17} /> : <PanelRightClose size={16} />)}
       </button>
       {open && list.canReview === true && <button type="button" title="添加相关文章" aria-label="添加相关文章"
         className="album-articles__add" aria-haspopup="dialog" onClick={event => edit(null, event.currentTarget)}>
@@ -289,7 +294,7 @@ export default function AlbumArticles({ projectId, scope, compact, query, photos
     </div>
   </GlassPopoverPanel>;
   return <>
-    {compact ? createPortal(panel, document.body) : panel}
+    {floating ? createPortal(panel, document.body) : panel}
     {showInspector && createPortal(<PhotoPublications usage={usage} list={list} index={indexes.get(inspector.photoId)}
       enabled={enabled} checked={checked} onCheck={() => checkPhoto(true)} onRead={readFromPhoto} />, inspector.outlet)}
     {editing && <AlbumArticleEdit {...editing} projectId={projectId} onSaved={saved}
