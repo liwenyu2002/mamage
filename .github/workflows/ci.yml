@@ -5,8 +5,26 @@ on:
   pull_request:
 permissions:
   contents: read
+env:
+  PLAYWRIGHT_BROWSERS_PATH: ${{ github.workspace }}/.local/playwright
 jobs:
   verify:
+    needs: [verify-checks, web-build, web-plan, browser, web-fixtures, workspace-integration]
+    if: ${{ always() }}
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Require all checks, integration tests and browser suites
+        env:
+          CHECKS: ${{ toJSON(needs) }}
+        run: |
+          python3 - <<'PY'
+          import json, os, sys
+          results = json.loads(os.environ["CHECKS"])
+          for name, check in results.items():
+              print(name, check["result"])
+          sys.exit(any(check["result"] != "success" for check in results.values()))
+          PY
+  verify-checks:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -23,19 +41,29 @@ jobs:
         working-directory: apps/server
       - name: Provide Chinese text metrics for Chromium
         run: sudo apt-get install -y --no-install-recommends fonts-noto-cjk
-      - run: bash scripts/ci.sh
+      - run: bash scripts/ci.sh --skip-build
       - run: npm --prefix apps/server run test:external-gallery
-      - run: node scripts/test-project-hardening-browser.cjs
-        working-directory: apps/web
-      - run: npm run test:permissions-browser
-        working-directory: apps/web
-      - run: npm run test:iam-browser
-        working-directory: apps/web
-      - run: node apps/web/scripts/test-iam-qr-browser.cjs
       - run: node scripts/install-helm.cjs
       - run: npm run test:k8s
         env:
           HELM_BIN: ${{ github.workspace }}/.local/tools/linux-amd64/helm
+  web-build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.22.3'
+          cache: npm
+          cache-dependency-path: apps/web/package-lock.json
+      - run: npm ci --no-audit --no-fund
+        working-directory: apps/web
+      - run: npm run build
+        env:
+          MAMAGE_CHECK_WEB_BUDGETS: '1'
       - name: Package the web build for browser verification
         run: |
           tar -C apps/web/dist -czf web.tar.gz .
@@ -43,21 +71,40 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: web-${{ github.sha }}
+          overwrite: true
           path: |
             web.tar.gz
             web.sha256
           if-no-files-found: error
           retention-days: 14
+  web-plan:
+    runs-on: ubuntu-24.04
+    outputs:
+      dist: ${{ steps.plan.outputs.dist }}
+      fixtures: ${{ steps.plan.outputs.fixtures }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.22.3'
+      - id: plan
+        run: |
+          node apps/web/scripts/run-regression.cjs --check
+          for kind in dist fixtures; do
+            matrix="$(node apps/web/scripts/run-regression.cjs --matrix "$kind")"
+            printf '%s=%s\n' "$kind" "$matrix" >> "$GITHUB_OUTPUT"
+          done
   browser:
-    needs: verify
+    needs: [web-build, web-plan]
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     strategy:
       fail-fast: false
-      matrix:
-        suite: [folder-sharing, navigation, photo-geometry, activity-assets, glass-fallback]
+      matrix: ${{ fromJSON(needs.web-plan.outputs.dist) }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
       - uses: actions/setup-node@v4
         with:
           node-version: '22.22.3'
@@ -69,6 +116,8 @@ jobs:
       - run: npx playwright install --with-deps chromium
         working-directory: apps/server
       - run: sudo apt-get install -y --no-install-recommends fonts-noto-cjk
+      - if: matrix.ffmpeg
+        run: sudo apt-get install -y --no-install-recommends ffmpeg
       - uses: actions/download-artifact@v4
         with:
           name: web-${{ github.sha }}
@@ -76,22 +125,43 @@ jobs:
           sha256sum -c web.sha256
           mkdir -p apps/web/dist
           tar -xzf web.tar.gz -C apps/web/dist
-      - if: matrix.suite != 'activity-assets'
-        run: node apps/web/scripts/test-${{ matrix.suite }}-browser.cjs
-      - if: matrix.suite == 'activity-assets'
-        run: |
-          npm --prefix apps/web run test:activity-assets
-          node apps/web/scripts/test-news-writer-switch-browser.cjs
-      - if: matrix.suite == 'folder-sharing'
-        run: |
-          node apps/web/scripts/test-album-desktop-workspace-browser.cjs
-          node apps/web/scripts/test-public-share-selection-browser.cjs
-          node apps/web/scripts/test-share-original-browser.cjs
-      - if: matrix.suite == 'photo-geometry'
-        run: node apps/web/scripts/test-gallery-image-loading-browser.cjs
+      - run: npm --prefix apps/web run test:regression -- "$WEB_SUITE"
+        env:
+          WEB_SUITE: ${{ matrix.suite }}
+  web-fixtures:
+    needs: web-plan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.web-plan.outputs.fixtures) }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.22.3'
+          cache: npm
+          cache-dependency-path: |
+            apps/server/package-lock.json
+            apps/web/package-lock.json
+      - run: npm run setup
+      - if: matrix.chromium
+        run: npx playwright install --with-deps chromium
+        working-directory: apps/server
+      - if: matrix.chromium
+        run: sudo apt-get install -y --no-install-recommends fonts-noto-cjk
+      - if: matrix.ffmpeg
+        run: sudo apt-get install -y --no-install-recommends ffmpeg
+      - run: npm --prefix apps/web run test:regression -- "$WEB_SUITE"
+        env:
+          WEB_SUITE: ${{ matrix.suite }}
   workspace-integration:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        mysql: ['8.4', '9.6']
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -104,6 +174,8 @@ jobs:
       - name: Install the video renderer and photo matcher
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg python3-opencv
       - run: node --test apps/server/scripts/test_video_render.js
-      - run: npm run test:workspace:isolated -- --docker
+      - run: node --test scripts/verify-workspace-db.test.cjs
+      - run: exec node scripts/verify-workspace-db.cjs --docker --strict-opencv --mysql-version="$MYSQL_VERSION"
         env:
+          MYSQL_VERSION: ${{ matrix.mysql }}
           IMAGE_SIMILARITY_PYTHON_PATH: /usr/bin/python3
