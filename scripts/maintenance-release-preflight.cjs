@@ -13,6 +13,18 @@ const filenamePattern = /^[0-9]{8}_[0-9]{3}_[A-Za-z0-9_]+\.sql$/;
 const digestPattern = /^[a-f0-9]{64}$/;
 const news009 = '20261226_009_ai_news_receipts_and_scope.sql';
 const upload010 = '20261226_010_photo_upload_receipts.sql';
+const news011 = '20261226_011_ai_news_dispatch_and_receipts.sql';
+const archive012 = '20261226_012_activity_article_images.sql';
+const migrationPolicies = new Map([
+  [news009, 'maintenance-window'],
+  [upload010, 'upload-overlap'],
+  [news011, 'maintenance-window'],
+  [archive012, 'archive-write-overlap'],
+]);
+
+function maintenanceMigrations(names) {
+  return [...names].filter(name => migrationPolicies.get(name) === 'maintenance-window');
+}
 
 function committedMigrations(sha) {
   if (!commitPattern.test(sha || '')) throw Error('Use a full committed SHA');
@@ -60,25 +72,38 @@ function assessRelease({ baseline, candidate, applied, candidateSha, worktree = 
   const ordered = [...candidate.keys()].sort((a,b) => a.localeCompare(b));
   const newInCandidate = ordered.filter(name => !baseline.has(name));
   const pending = ordered.filter(name => !ledger.has(name));
-  const changedApplied = ordered.filter(name => ledger.has(name) && baseline.has(name) && baseline.get(name) !== candidate.get(name));
+  const differsFromBaseline = name => baseline.get(name) !== candidate.get(name);
+  const changedApplied = ordered.filter(name => ledger.has(name) && baseline.has(name) && differsFromBaseline(name));
   const appliedNotInCandidate = applied.filter(name => !candidate.has(name)).sort();
-  const activates = name => candidate.has(name) && (!ledger.has(name) || baseline.get(name) !== candidate.get(name));
-  const news = activates(news009);
-  const upload = activates(upload010);
+  const migrationChecks = ordered.filter(name => migrationPolicies.has(name) && (!ledger.has(name) || differsFromBaseline(name)))
+    .map(name => ({ migration:name, policy:migrationPolicies.get(name) }));
+  const requiredMaintenance = maintenanceMigrations(migrationChecks.map(check => check.migration));
+  const unclassifiedMigrations = ordered.filter(name => differsFromBaseline(name) && !migrationPolicies.has(name));
+  const maintenanceWindow = requiredMaintenance.length > 0;
+  const uploadOverlapReview = migrationChecks.some(check => check.migration === upload010);
+  const archiveWriteOverlapReview = migrationChecks.some(check => check.migration === archive012);
   const backupVerified = typeof evidence?.backup?.databaseSHA256 === 'string' && digestPattern.test(evidence.backup.databaseSHA256)
     && evidence.backup.databaseSHA256 === evidence.backup.restoredDatabaseSHA256;
   const missingEvidence = [];
-  if (news && !backupVerified) missingEvidence.push('same-backup-restore');
-  if (news && evidence?.news?.writesStopped !== true) missingEvidence.push('old-news-writes-stopped');
-  if (news && evidence?.news?.workersStopped !== true) missingEvidence.push('old-news-workers-stopped');
-  if (upload && !['disabled', 'drained', 'verified-compatible'].includes(evidence?.upload?.overlap)) {
+  if (maintenanceWindow && !backupVerified) missingEvidence.push('same-backup-restore');
+  if (maintenanceWindow && evidence?.news?.writesStopped !== true) missingEvidence.push('old-news-writes-stopped');
+  if (maintenanceWindow && evidence?.news?.workersStopped !== true) missingEvidence.push('old-news-workers-stopped');
+  if (requiredMaintenance.includes(news011) && evidence?.news?.workerHandoff !== 'drained-and-fenced') {
+    missingEvidence.push('legacy-news-worker-handoff');
+  }
+  if (uploadOverlapReview && !['disabled', 'drained', 'verified-compatible'].includes(evidence?.upload?.overlap)) {
     missingEvidence.push('keyed-upload-overlap-reviewed');
   }
-  const blocked = worktree || pending.length || changedApplied.length || appliedNotInCandidate.length || missingEvidence.length;
+  if (archiveWriteOverlapReview && evidence?.archiveImages?.writesDrained !== true) {
+    missingEvidence.push('legacy-archive-image-writes-drained');
+  }
+  const blocked = worktree || pending.length || changedApplied.length || appliedNotInCandidate.length
+    || unclassifiedMigrations.length || missingEvidence.length;
   return {
     candidate: worktree ? 'worktree-preview' : candidateSha,
-    status: blocked ? 'review-required' : news ? 'maintenance-evidence-consistent' : 'no-blocker-in-supplied-evidence',
-    newInCandidate, pending, changedApplied, appliedNotInCandidate, maintenanceWindow: news, uploadOverlapReview: upload, missingEvidence,
+    status: blocked ? 'review-required' : maintenanceWindow ? 'maintenance-evidence-consistent' : 'no-blocker-in-supplied-evidence',
+    newInCandidate, pending, changedApplied, appliedNotInCandidate, unclassifiedMigrations,
+    migrationChecks, maintenanceWindow, maintenanceMigrations:requiredMaintenance, uploadOverlapReview, archiveWriteOverlapReview, missingEvidence,
   };
 }
 
@@ -102,4 +127,4 @@ if (require.main === module) {
   try { process.exitCode = main(process.argv.slice(2)); }
   catch (error) { console.error(error.message); process.exitCode = 1; }
 }
-module.exports = { assessRelease };
+module.exports = { assessRelease, maintenanceMigrations, news009, news011 };

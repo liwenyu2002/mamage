@@ -5,6 +5,8 @@ const { assessRelease } = require('./maintenance-release-preflight.cjs');
 const older = '20261226_008_activity_web_layout.sql';
 const news = '20261226_009_ai_news_receipts_and_scope.sql';
 const upload = '20261226_010_photo_upload_receipts.sql';
+const dispatch = '20261226_011_ai_news_dispatch_and_receipts.sql';
+const archive = '20261226_012_activity_article_images.sql';
 const candidateSha = 'a'.repeat(40);
 const digest = 'b'.repeat(64);
 const baseline = new Map([[older,'unchanged']]);
@@ -45,6 +47,51 @@ test('010 alone requests an overlap decision without imposing a maintenance wind
   assert.equal(report.uploadOverlapReview, true);
 });
 
+test('lists all four migration policies and keeps pending SQL as an independent blocker', () => {
+  const all = new Map([[archive,'archive'], [dispatch,'dispatch'], ...candidate]);
+  const evidence = {...approvedFacts,
+    news:{...approvedFacts.news, workerHandoff:'drained-and-fenced'}, archiveImages:{writesDrained:true}};
+  const report = assess({candidate:all, evidence});
+  assert.deepEqual(report.migrationChecks, [
+    {migration:news, policy:'maintenance-window'}, {migration:upload, policy:'upload-overlap'},
+    {migration:dispatch, policy:'maintenance-window'}, {migration:archive, policy:'archive-write-overlap'},
+  ]);
+  assert.deepEqual(report.maintenanceMigrations, [news, dispatch]);
+  assert.deepEqual(report.pending, [news, upload, dispatch, archive]);
+  assert.deepEqual(report.missingEvidence, []);
+  assert.equal(report.status, 'review-required');
+  assert.equal(assess({candidate:all, evidence, applied:[older,news,upload,dispatch,archive]}).status,
+    'maintenance-evidence-consistent');
+});
+
+test('011 alone requires drained and fenced legacy workers even if its SQL is already applied', () => {
+  const next = new Map([...candidate,[dispatch,'dispatch']]);
+  const applied = [older,news,upload,dispatch];
+  const options = {baseline:candidate, candidate:next, applied};
+  const report = assess({...options, evidence:approvedFacts});
+  assert.deepEqual(report.pending, []);
+  assert.deepEqual(report.maintenanceMigrations, [dispatch]);
+  assert.deepEqual(report.missingEvidence, ['legacy-news-worker-handoff']);
+  assert.equal(report.status, 'review-required');
+  const evidenceWith = workerHandoff => ({...approvedFacts, news:{...approvedFacts.news, workerHandoff}});
+  assert.equal(assess({...options, evidence:evidenceWith('drained')}).status, 'review-required');
+  assert.equal(assess({...options, evidence:evidenceWith('drained-and-fenced')}).status, 'maintenance-evidence-consistent');
+  assert.equal(assess({...options, baseline:next}).status, 'no-blocker-in-supplied-evidence');
+});
+
+test('012 alone gates affected archive writes while leaving the news maintenance window off', () => {
+  const next = new Map([...baseline,[archive,'archive']]);
+  const options = {candidate:next, applied:[older,archive]};
+  const report = assess(options);
+  assert.equal(report.maintenanceWindow, false);
+  assert.equal(report.archiveWriteOverlapReview, true);
+  assert.deepEqual(report.missingEvidence, ['legacy-archive-image-writes-drained']);
+  assert.equal(report.status, 'review-required');
+  assert.equal(assess({...options, evidence:{candidate:candidateSha, archiveImages:{writesDrained:true}}}).status,
+    'no-blocker-in-supplied-evidence');
+  assert.equal(assess({...options, baseline:next}).archiveWriteOverlapReview, false);
+});
+
 test('rejects mismatched evidence and never treats uncommitted SQL as release evidence', () => {
   assert.throws(() => assess({evidence:{...approvedFacts,candidate:'c'.repeat(40)}}), /exact committed candidate/);
   assert.throws(() => assess({worktree:true,evidence:approvedFacts}), /exact committed candidate/);
@@ -62,4 +109,13 @@ test('reports edited applied SQL and ledger divergence without treating them as 
   assert.deepEqual(report.appliedNotInCandidate,[unknown]);
   assert.equal(report.status,'review-required');
   assert.throws(() => assess({applied:[older,older]}), /unique migration filenames/);
+});
+
+test('an unclassified new migration cannot get a green result from the ledger alone', () => {
+  const unknown = '20261226_013_future.sql';
+  const report = assess({candidate:new Map([...baseline,[unknown,'new']]), applied:[older,unknown]});
+  assert.deepEqual(report.pending, []);
+  assert.deepEqual(report.unclassifiedMigrations, [unknown]);
+  assert.equal(report.maintenanceWindow, false);
+  assert.equal(report.status, 'review-required');
 });

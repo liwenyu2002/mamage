@@ -3,9 +3,12 @@ const path = require('node:path');
 const os = require('node:os');
 const assert = require('node:assert/strict');
 const cp = require('node:child_process');
+const { createHash, randomBytes } = require('node:crypto');
 const { isDeepStrictEqual } = require('node:util');
-const { listMigrationFiles } = require('../apps/server/lib/migration_files');
+const { listMigrationFiles, MIGRATIONS_DIR } = require('../apps/server/lib/migration_files');
+const { maintenanceMigrations, news009, news011 } = require('./maintenance-release-preflight.cjs');
 const { containerdTargets, dockerConfig, verifyContainerdConfig } = require('./release-retention.cjs');
+const { GiB, bytes, databaseSizeSQL, imageStorage, checkImageImport, checkWebAssets } = require('./release-capacity.cjs');
 const { assertNoTransitionGuards, releaseCapacity, trafficLabel, releaseName } = require('./deploy-kubernetes.cjs');
 
 function merge(base, override) {
@@ -20,9 +23,83 @@ function assertReleaseMigrations(applied, directory) {
   const expected = listMigrationFiles(directory);
   assert.ok(expected.length, 'No migration files found in candidate release');
   const recorded = new Set(applied);
+  const removed = maintenanceMigrations(applied).filter(file => !expected.includes(file));
+  if (removed.length) throw Error('Ordinary release cannot roll back across maintenance migrations: ' + removed.join(', '));
   const missing = expected.filter(file => !recorded.has(file));
   if (missing.length) throw Error('Apply and separately verify candidate database migrations before releasing: ' + missing.join(', '));
 }
+
+const newsWorker = 'lib/ai_job_worker.js';
+const newsQueries = 'lib/queries/ai_news.js';
+const workerContracts = {
+  [news009]: {
+    [newsWorker]: ['job.organization_id'],
+    [newsQueries]: ['organization_id, client_request_id, request_hash'],
+  },
+  [news011]: {
+    [newsWorker]: ['MODEL_OUTCOME_UNKNOWN', 'job.dispatch_started_at', 'await startNewsDispatch('],
+    [newsQueries]: ['dispatch_started_at IS NULL', 'INSERT INTO ai_news_job_receipts'],
+  },
+};
+
+function workerRequirements(directory = MIGRATIONS_DIR) {
+  return maintenanceMigrations(listMigrationFiles(directory)).map(migration => {
+    const markers = workerContracts[migration];
+    assert.ok(markers, 'No online worker compatibility check defined for ' + migration);
+    const digest = createHash('sha256').update(fs.readFileSync(path.join(directory, migration))).digest('hex');
+    return {migration,digest,markers};
+  });
+}
+
+// Executed with Node in the running API container. Read packaged files only.
+function incompatibleWorkerMigrations(directory, requirements) {
+  const fs = require('node:fs');
+  const path = require('node:path');
+  const { createHash } = require('node:crypto');
+  return requirements.filter(({migration,digest,markers}) => {
+    try {
+      const sql = fs.readFileSync(path.join(directory,'scripts/migrations',migration));
+      return createHash('sha256').update(sql).digest('hex') !== digest ||
+        Object.entries(markers).some(([file, tokens]) => {
+          const source = fs.readFileSync(path.join(directory,file), 'utf8');
+          return tokens.some(token => !source.includes(token));
+        });
+    } catch (error) {
+      if (error.code === 'ENOENT') return true;
+      throw error;
+    }
+  }).map(({migration}) => migration);
+}
+
+function assertCompatibleApiWorkers({ json, kube, release, deployment, requirements }) {
+  if (!requirements.length) return;
+  const migrations = requirements.map(({migration}) => migration).join(', ');
+  const fail = detail => { throw Error(`Maintenance window required for ${migrations}. ${detail}`); };
+  const packagedApi = spec => {
+    const api = spec.containers.find(c => c.name === 'api');
+    if (!api?.securityContext?.readOnlyRootFilesystem || api.volumeMounts?.some(({mountPath}) =>
+      mountPath === '/' || mountPath === '/app' || mountPath.startsWith('/app/'))) return null;
+    return api;
+  };
+  const image = packagedApi(deployment.spec.template.spec)?.image;
+  if (!/@sha256:[a-f0-9]{64}$/.test(image || '')) fail('Serving API template must use a digest-pinned image with packaged code');
+  const labels = 'app.kubernetes.io/instance=' + release + ',app.kubernetes.io/component=api';
+  const pods = json('get', 'pods', '-l', labels).items;
+  if (!pods.length || pods.length !== deployment.spec.replicas) fail('Cannot verify every serving API replica');
+  const source = `console.log(JSON.stringify((${incompatibleWorkerMigrations.toString()})('/app', ${JSON.stringify(requirements)})))`;
+  for (const pod of pods) {
+    const status = pod.status?.containerStatuses?.find(c => c.name === 'api');
+    const name = pod.metadata.name;
+    if (pod.metadata.deletionTimestamp || packagedApi(pod.spec)?.image !== image || !status?.containerID || !status.imageID ||
+        !status.ready || !status.state?.running) fail('Unverified or mixed API replica: ' + name);
+    let incompatible;
+    try { incompatible = JSON.parse(kube('exec','pod/' + name,'-c','api','--','node','-e',source)); }
+    catch { fail('Could not verify worker code in ' + name); }
+    if (!Array.isArray(incompatible) || incompatible.length) fail('Incompatible worker code in ' + name);
+  }
+}
+
+const candidateTag = sha => `release-${sha.slice(0,12)}-${Date.now()}-${randomBytes(8).toString('hex')}`;
 
 function importReleaseImage(run, logRun, component, tag) {
   const repository = 'mamage-' + component;
@@ -117,10 +194,15 @@ function buildReleaseApi(run, logRun, { apiBase, compatibility, sha, tag }) {
     build('api-build', '.refresh', image, ['--pull=false', '--build-arg', 'API_IMAGE=' + apiBase]);
     return;
   }
+  if (!compatibility) {
+    build('api-build', '', image);
+    return;
+  }
   const base = image + '-base';
   build('api-build', '', base);
-  if (compatibility) build('api-compatible-build', '.compat', image, ['--build-arg', 'API_IMAGE=' + base]);
-  else run('sudo', ['docker', 'tag', base, image]);
+  build('api-compatible-build', '.compat', image, ['--build-arg', 'API_IMAGE=' + base]);
+  // Only this attempt owns the temporary tag. Keep all candidate and baseline tags.
+  run('sudo', ['docker', 'image', 'rm', '--no-prune', base]);
 }
 
 // Keep the temporary selector key outside Helm's recorded manifest. Server-side
@@ -128,7 +210,7 @@ function buildReleaseApi(run, logRun, { apiBase, compatibility, sha, tag }) {
 const guardedHelmFlags = help => /^\s+--server-side\s/m.test(help) ? ['--server-side=false'] : [];
 
 async function switchRelease({ release, sha, images, guards, kube, json, writePod, waitFor, checkWebHandoff, webAssetsClaim,
-  apiAutoscaling, upgrade, verify, save }) {
+  apiAutoscaling, verifyBaselineApi, upgrade, verify, save }) {
   assertNoTransitionGuards(json, release);
   const components = ['api', 'web'];
   const name = component => releaseName(release) + '-' + component;
@@ -152,6 +234,7 @@ async function switchRelease({ release, sha, images, guards, kube, json, writePo
   const capacity = releaseCapacity(json, release);
   for (const component of components) {
     const deployment = json('get', 'deployment', name(component));
+    if (component === 'api') verifyBaselineApi?.(deployment);
     const spec = structuredClone(deployment.spec.template.spec);
     const app = spec.containers.find(container => container.name === component);
     assert.ok(app, 'Missing app container: ' + component);
@@ -311,14 +394,15 @@ async function switchRelease({ release, sha, images, guards, kube, json, writePo
   }
 }
 
-function stagedSourceParent({ root, home, sha, stageId }) {
+function stagedSourceParent({ root, home, sha, stageId, allowMissingSource = false }) {
   assert.ok(/^[a-f0-9]{40}-\d{13}-[a-f0-9]{16}$/.test(stageId) && stageId.startsWith(sha+'-'), 'Invalid source stage ID');
   const releases = path.join(home, 'mamage-releases');
   const parent = path.join(releases, stageId);
   assert.equal(root, path.join(parent, 'source'), 'Source stage path does not match this release');
   for (const dir of [releases, parent, root]) {
-    const stat = fs.lstatSync(dir);
-    assert.ok(stat.isDirectory() && stat.uid === process.getuid() && fs.realpathSync(dir) === dir, 'Unsafe source stage directory');
+    const stat = fs.lstatSync(dir, {throwIfNoEntry:false});
+    if (!stat && dir === root && allowMissingSource) continue;
+    assert.ok(stat?.isDirectory() && stat.uid === process.getuid() && fs.realpathSync(dir) === dir, 'Unsafe source stage directory');
   }
   const marker = path.join(parent, '.source-stage');
   const stat = fs.lstatSync(marker);
@@ -329,13 +413,14 @@ function stagedSourceParent({ root, home, sha, stageId }) {
 
 function cleanStagedSource({ root, home, sha, stageId, archive, guards, retentionHealthy }) {
   if (!stageId || guards.length || !retentionHealthy) return false;
-  stagedSourceParent({ root, home, sha, stageId });
+  stagedSourceParent({ root, home, sha, stageId, allowMissingSource:true });
   assert.ok(!fs.existsSync(path.join(archive, 'attention.json')), 'Release requires investigation');
   const receipt = JSON.parse(fs.readFileSync(path.join(archive, 'receipt.json'), 'utf8'));
   assert.ok(receipt.dataVerified === true && receipt.sha === sha && receipt.stageId === stageId && receipt.archive === archive,
     'Successful receipt does not match this source stage');
   const current = JSON.parse(fs.readFileSync(path.join(home, 'mamage-deploy/current-kubernetes-release.json'), 'utf8'));
   assert.deepEqual(current, receipt, 'Source stage has no matching published release pointer');
+  if (!fs.lstatSync(root, {throwIfNoEntry:false})) return false;
   fs.rmSync(root, {recursive:true});
   return true;
 }
@@ -349,9 +434,8 @@ async function main(sha = process.argv[2], options = JSON.parse(process.argv[3])
   const valuesDirectory = stageId === undefined ? root : stagedSourceParent({ root, home, sha, stageId });
   const archive = path.join(home, 'mamage-deploy/releases', sha + '-' + Date.now());
   const lock = path.join(home, 'mamage-deploy/kubernetes-release.lock');
-  fs.mkdirSync(archive, { recursive: true, mode: 0o700 });
+  fs.mkdirSync(path.dirname(archive), { recursive: true, mode: 0o700 });
   const lockFd = fs.openSync(lock, 'wx', 0o600);
-  fs.writeFileSync(lockFd, JSON.stringify({ pid: process.pid, sha, archive }));
   const save = (name, data) => fs.writeFileSync(path.join(archive, name), typeof data === 'string' ? data : JSON.stringify(data, null, 2), { mode: 0o600 });
   const run = (file, args, opts = {}) => cp.execFileSync(file, args, { cwd: root, encoding: 'utf8', maxBuffer: 32 * 1024 ** 2, ...opts });
   const kube = (...args) => run('sudo', ['k3s', 'kubectl', '-n', options.namespace, ...args]);
@@ -378,10 +462,23 @@ async function main(sha = process.argv[2], options = JSON.parse(process.argv[3])
     }
     throw Error(failure);
   };
+  let archiveCreated = false;
   try {
+    fs.mkdirSync(archive, { mode: 0o700 });
+    archiveCreated = true;
+    fs.writeFileSync(lockFd, JSON.stringify({ pid: process.pid, sha, archive }));
     if (stageId) save('source-stage.json', { stageId, path:root });
     assertNoTransitionGuards(json, options.release);
-    releaseCapacity(json, options.release);
+    const requirements = workerRequirements();
+    const verifyBaselineApi = deployment => assertCompatibleApiWorkers({
+      json,kube,release:options.release,deployment,requirements
+    });
+    if (requirements.length) {
+      assert.deepEqual(incompatibleWorkerMigrations(path.join(root,'apps/server'), requirements), [],
+        'Candidate is missing required maintenance worker compatibility');
+      verifyBaselineApi(json('get', 'deployment', apiName));
+    }
+    const capacity = releaseCapacity(json, options.release);
     const helmFlags = guardedHelmFlags(helm('upgrade', '--help'));
     const beforeValues = JSON.parse(helm('get', 'values', options.release, '-n', options.namespace, '--all', '-o', 'json'));
     const override = options.values ? JSON.parse(fs.readFileSync(path.join(valuesDirectory, 'release-values.private.json'), 'utf8')) : {};
@@ -389,11 +486,17 @@ async function main(sha = process.argv[2], options = JSON.parse(process.argv[3])
     assertCandidateCapacity(next);
     next.config = { ...next.config, MAMAGE_RELEASE_SHA: sha };
     const dockerRoot = run('sudo', ['docker', 'info', '--format', '{{.DockerRootDir}}']).trim();
+    const storage = (...args) => run('sudo', ['-n', ...args]);
+    const imagePaths = imageStorage(storage);
     assert.ok(path.isAbsolute(dockerRoot), 'Cannot identify Docker storage directory');
     const disk = fs.statfsSync(archive);
     const dockerFree = Number(run('sudo', ['-n', 'df', '-B1', '--output=avail', '--', dockerRoot]).trim().split('\n').at(-1));
     assert.ok(Number(disk.bavail) * Number(disk.bsize) >= 12 * 1024 ** 3, 'Need 12 GiB available at ' + archive);
     assert.ok(dockerFree >= 12 * 1024 ** 3, 'Need 12 GiB available at ' + dockerRoot);
+    const webName = releaseName(options.release) + '-web';
+    const assetDirectory = path.join(root, 'release-web');
+    const webGuards = Math.max(capacity.web.guards, next.web.replicaCount);
+    checkWebAssets(kube, webName, assetDirectory, webGuards);
     const { version: helmRevision } = JSON.parse(helm('status', options.release, '-n', options.namespace, '-o', 'json'));
     assert.ok(Number.isSafeInteger(helmRevision) && helmRevision > 0, 'Cannot identify baseline Helm revision');
     save('helm-revision-before.json', { revision: helmRevision });
@@ -407,7 +510,8 @@ async function main(sha = process.argv[2], options = JSON.parse(process.argv[3])
       console.log(JSON.stringify(rows.map(row=>row.filename)));await pool.end();
     })().catch(e=>{console.error(e.code);process.exitCode=1})`));
     assertReleaseMigrations(applied);
-    const tag = 'release-' + sha.slice(0, 12);
+    const tag = candidateTag(sha);
+    save('candidate-tag.json', {tag});
     const localBase = (reference, component) => {
       const id = run('sudo', ['docker', 'image', 'inspect', reference, '--format', '{{.Id}}']).trim();
       assert.match(id, /^sha256:[a-f0-9]{64}$/);
@@ -438,6 +542,10 @@ async function main(sha = process.argv[2], options = JSON.parse(process.argv[3])
     const imageFiles = manifest(run('sudo', ['docker', 'run', '--rm', '--network=none', '--read-only',
       '-w', '/usr/share/nginx/html', '--entrypoint', listFiles[0], 'mamage-web:' + tag, ...listFiles.slice(1)]));
     assert.equal(imageFiles, artifactFiles, 'Web image file list or content differs from CI');
+    const databaseBytes = bytes(JSON.parse(node(`const {pool}=require('./db');
+      pool.query(${JSON.stringify(databaseSizeSQL)}).then(([[row]])=>console.log(JSON.stringify(row.bytes)))
+        .catch(e=>{console.error(e.code||e.name);process.exitCode=1}).finally(()=>pool.end());`)), 'current database size');
+    checkImageImport(storage, imagePaths, archive, tag, Math.max(GiB, 2 * databaseBytes));
     const images = {};
     for (const component of ['api', 'web']) {
       console.log('Importing verified ' + component + ' image');
@@ -454,9 +562,11 @@ async function main(sha = process.argv[2], options = JSON.parse(process.argv[3])
         'bash', '-o', 'pipefail', '-ec', `export MYSQL_PWD="$MYSQL_ROOT_PASSWORD"; mysqldump -uroot --single-transaction --quick --no-tablespaces --set-gtid-purged=OFF --hex-blob ${db} | gzip -1`], { stdio: ['ignore', dumpFd, 'inherit'], timeout: 300000 });
     } finally { fs.closeSync(dumpFd); }
     run('gzip', ['-t', path.join(archive, 'database-before.sql.gz')]);
+    checkWebAssets(kube, webName, assetDirectory, Math.max(releaseCapacity(json, options.release).web.guards, webGuards));
     await switchRelease({
       release: options.release, sha, images, guards, kube, json, waitFor, save,
       apiAutoscaling: next.api.autoscaling ? next.api : null,
+      verifyBaselineApi,
       webAssetsClaim: next.persistence.webAssets.existingClaim || releaseName(options.release) + '-webassets',
       checkWebHandoff: guard => verifyWebHandoff(kube, guard, artifactFiles),
       writePod: (pod, dryRun) => run('sudo', ['k3s', 'kubectl', '-n', options.namespace, 'create', '-f', '-',
@@ -508,6 +618,7 @@ async function main(sha = process.argv[2], options = JSON.parse(process.argv[3])
       catch { /* The warning is already in the release output. */ }
     }
   } catch (error) {
+    if (!archiveCreated) throw error;
     save('attention.json', { error: error.message, guards, action: 'Review traffic-recovery.json, Service selectors and EndpointSlices. Keep healthy guards until the reviewed Helm revision or a forward repair is serving. Do not restore the database or roll back across permission migrations.' });
     throw Error('Release stopped; inspect private logs in ' + archive + ': ' + error.message);
   } finally { fs.closeSync(lockFd); fs.unlinkSync(lock); }
@@ -515,5 +626,6 @@ async function main(sha = process.argv[2], options = JSON.parse(process.argv[3])
 if (require.main === module) main().catch(error => { console.error(error.message); process.exitCode = 1; });
 module.exports = {
   main, merge, assertReleaseMigrations, importReleaseImage, switchRelease, releaseStageValues, verifyWebHandoff, endpointsReady,
-  buildReleaseApi, guardedHelmFlags, assertCandidateCapacity, cleanStagedSource
+  buildReleaseApi, guardedHelmFlags, assertCandidateCapacity, cleanStagedSource, candidateTag,
+  workerRequirements, incompatibleWorkerMigrations, assertCompatibleApiWorkers
 };

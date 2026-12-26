@@ -4,7 +4,7 @@ const {createHash} = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
 const os = require('node:os');
-const {plan,inspect} = require('./release-retention.cjs');
+const {plan,inspect,retireDumps} = require('./release-retention.cjs');
 const digestOf = content => 'sha256:'+createHash('sha256').update(content).digest('hex');
 const layerOf = id => digestOf('layer:'+id);
 const manifest = id => JSON.stringify({config:{digest:id},layers:[{digest:layerOf(id)}]})+'\n';
@@ -105,6 +105,51 @@ test('image cleanup can resume when a previous tag was still referenced', t=>{
   assert.deepEqual(plan(root).retry.map(r=>r.sha),[records[0].sha]);
 });
 
+test('retirement preserves the dump on ENOSPC and resumes after a failed unlink', t=>{
+  const {root,records} = fixture(t);
+  const archive = records[1].archive;
+  const dump = path.join(archive,'database-before.sql.gz');
+  const marker = path.join(archive,'snapshot-retired.json');
+  const backup = {checked:true,createdAt:new Date().toISOString()};
+  const write = fs.writeFileSync;
+  const failWrite = t.mock.method(fs,'writeFileSync',(file,...args)=>{
+    if (Number.isInteger(file)) throw Object.assign(Error('ENOSPC'), {code:'ENOSPC'});
+    return write(file,...args);
+  });
+  assert.throws(()=>retireDumps(root,plan(root),backup), /ENOSPC/);
+  failWrite.mock.restore();
+  assert.equal(fs.readFileSync(dump,'utf8'),'abc');
+  assert.equal(fs.existsSync(marker),false);
+  assert.ok(!fs.readdirSync(archive).some(name=>name.startsWith('snapshot-retired')));
+
+  const unlink = fs.unlinkSync;
+  const failUnlink = t.mock.method(fs,'unlinkSync',(file)=>{
+    if (file === dump) throw Error('interrupted deletion');
+    return unlink(file);
+  });
+  assert.throws(()=>retireDumps(root,plan(root),backup), /interrupted deletion/);
+  failUnlink.mock.restore();
+  const saved = fs.readFileSync(marker,'utf8');
+  assert.equal(fs.readFileSync(dump,'utf8'),'abc');
+  assert.ok(plan(root).expire.some(r=>r.archive===archive));
+  assert.ok(!plan(root).retry.some(r=>r.archive===archive));
+  retireDumps(root,plan(root),backup);
+  retireDumps(root,plan(root),backup);
+  assert.equal(fs.readFileSync(marker,'utf8'),saved);
+  assert.ok(plan(root).retry.some(r=>r.archive===archive));
+});
+
+test('a retirement marker cannot authorize deletion of a replacement snapshot', t=>{
+  const {root,records} = fixture(t);
+  const archive = records[1].archive;
+  const dump = path.join(archive,'database-before.sql.gz');
+  const backup = {checked:true,createdAt:new Date().toISOString()};
+  retireDumps(root,plan(root),backup);
+  fs.writeFileSync(dump,'replacement');
+  assert.throws(()=>retireDumps(root,plan(root),backup), /Invalid snapshot retirement marker/);
+  assert.equal(fs.readFileSync(dump,'utf8'),'replacement');
+});
+
 test('legacy receipts never nominate removals or let retention skip the immediate rollback release', t=>{
   const {root, records} = fixture(t);
   const makeLegacy = (record, current = false) => {
@@ -120,8 +165,9 @@ test('legacy receipts never nominate removals or let retention skip the immediat
   assert.throws(()=>plan(root),/lacks verified Docker config IDs/);
 });
 
-function liveFixture(t) {
+function liveFixture(t, prepare = () => {}) {
   const {root, records} = fixture(t);
+  prepare(records);
   const mediaType = 'application/vnd.oci.image.manifest.v1+json';
   const images = records.flatMap(r=>Object.values(r.images));
   const dockerTags = new Map(images.map(i=>[i.repository+':'+i.tag,i.dockerConfigId]));
@@ -162,6 +208,75 @@ function liveFixture(t) {
   const result = () => inspect(root, options, execute);
   return {root, records, dockerTags, revisions, targets, blobs, stored, result};
 }
+
+test('an older scoped attempt at the protected SHA uses its own exact tag and preserves legacy rollback', t=>{
+  const {records,result} = liveFixture(t, records=>{
+    const [old,,,current] = records;
+    const previousArchive = old.archive;
+    old.sha = current.sha;
+    old.archive = path.join(path.dirname(previousArchive), old.sha + '-1700000000001');
+    fs.renameSync(previousArchive,old.archive);
+    for (const image of Object.values(old.images)) image.tag = current.images.api.tag + '-1700000000001-abcdef0123456789';
+    fs.writeFileSync(path.join(old.archive,'receipt.json'),JSON.stringify(old));
+  });
+  const {inventory,remove} = result();
+  assert.deepEqual(inventory.keep.map(r=>r.archive),[records[3].archive,records[2].archive]);
+  assert.ok(remove.some(({ref})=>ref==='mamage-web:'+records[0].images.web.tag));
+  assert.ok(!remove.some(({ref})=>ref==='mamage-web:'+records[3].images.web.tag));
+});
+
+test('restore preflight checks extraction peak, MySQL limit and the real emptyDir device independently', t=>{
+  const {GiB, checkRestoreCapacity} = require('./release-capacity.cjs');
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mamage-kubelet-'));
+  t.after(()=>fs.rmSync(root,{recursive:true,force:true}));
+  const emptyDir = root+'/pods/fixture-uid/volumes/kubernetes.io~empty-dir/tmp';
+  const now = Date.parse('2026-12-26T08:00:00Z');
+  const ready = {type:'Ready',status:'True'};
+  const node = {metadata:{name:'fixture'},spec:{},status:{conditions:[ready,{type:'DiskPressure',status:'False'}]}};
+  const pod = {metadata:{name:'api-pod',uid:'fixture-uid'},spec:{nodeName:'fixture'},status:{
+    conditions:[ready],containerStatuses:[{name:'api',containerID:'containerd://'+'a'.repeat(64)}]
+  }};
+  const cron = {spec:{suspend:false,jobTemplate:{spec:{template:{spec:{volumes:[
+    {name:'work',emptyDir:{sizeLimit:'4Gi'}}
+  ]}}}}}};
+  const receipt = {database:2 * GiB,backup:GiB,at:'2026-12-26T07:00:00Z',verified:true};
+  let free = 10 * GiB;
+  const kube = (...args) => {
+    if (args[0] === 'exec') {
+      assert.deepEqual(args.slice(0,7), ['exec','api-pod','-c','api','--','node','-e']);
+      return JSON.stringify(receipt);
+    }
+    assert.equal(args[0],'get');
+    switch (args[1]) {
+      case 'cronjob': return JSON.stringify(cron);
+      case 'nodes': return JSON.stringify({items:[node]});
+      case 'pods': return JSON.stringify({items:[pod]});
+      default: assert.fail('Unexpected read: ' + args.join(' '));
+    }
+  };
+  const run = (...args) => {
+    if (args[0] === 'k3s') {
+      assert.deepEqual(args, ['k3s','crictl','inspect','a'.repeat(64)]);
+      return JSON.stringify({status:{mounts:[{containerPath:'/tmp',hostPath:emptyDir}]}});
+    }
+    assert.equal(args.at(-1),emptyDir);
+    if (args[0] === 'stat') return '1';
+    assert.equal(args[0],'df');
+    return 'Avail\n' + free;
+  };
+  const check = () => checkRestoreCapacity(run,kube,'school',now);
+  check();
+  receipt.backup = 1.5 * GiB;
+  assert.throws(check,/Backup work emptyDir limit/);
+  receipt.backup = GiB;
+  receipt.database = 5 * GiB;
+  assert.throws(check,/MySQL drill emptyDir limit/);
+  receipt.database = 2 * GiB;
+  free = 4 * GiB;
+  assert.throws(check,/Kubelet emptyDir filesystem/);
+  free = 5 * GiB;
+  check();
+});
 
 test('legacy image identity requires both matching revisions and manifests without modifying the receipts', t=>{
   const {root, records, revisions, targets, result} = liveFixture(t);

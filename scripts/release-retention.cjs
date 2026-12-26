@@ -4,13 +4,14 @@ const fs = require('node:fs');
 const path = require('node:path');
 const os = require('node:os');
 const assert = require('node:assert/strict');
-const { createHash } = require('node:crypto');
+const { isDeepStrictEqual } = require('node:util');
+const { createHash, randomBytes } = require('node:crypto');
 const { execFileSync } = require('node:child_process');
 
 const components = ['api', 'web'];
 const sha256 = /^sha256:[a-f0-9]{64}$/;
 const dump = r => path.join(r.archive, 'database-before.sql.gz');
-const tag = (r, c) => 'mamage-' + c + ':release-' + r.sha.slice(0,12);
+const tag = (r, c) => r.images[c].repository + ':' + r.images[c].tag;
 const stat = file => fs.lstatSync(file, {throwIfNoEntry:false});
 function safe(file) {
   const s = stat(file);
@@ -23,9 +24,12 @@ function read(file) {
 function valid(r, archive) {
   return r?.dataVerified === true && r.archive === archive && typeof r.sha === 'string'
     && /^[a-f0-9]{40}$/.test(r.sha) && path.basename(archive).startsWith(r.sha + '-')
-    && Number.isFinite(Date.parse(r.at)) && components.every(c => {
+    && Number.isFinite(Date.parse(r.at)) && r.images?.api?.tag === r.images?.web?.tag && components.every(c => {
       const image = r.images?.[c];
-      return image && image.repository + ':' + image.tag === tag(r,c) && sha256.test(image.digest);
+      const prefix = 'release-' + r.sha.slice(0,12);
+      return image?.repository === 'mamage-' + c && typeof image.tag === 'string'
+        && image.tag.startsWith(prefix) && /^(?:-\d{13}-[a-f0-9]{16})?$/.test(image.tag.slice(prefix.length))
+        && sha256.test(image.digest);
     });
 }
 const hasConfigIds = r => components.every(c => sha256.test(r.images[c].dockerConfigId));
@@ -80,14 +84,44 @@ function verifyContainerdConfig(run, target, config, contentDigests = () => cont
   }
 }
 
-function hasRetiredSnapshot(r) {
-  const file = path.join(r.archive,'snapshot-retired.json');
-  if (stat(dump(r)) || !safe(file)) return false;
+const retirementFile = r => path.join(r.archive,'snapshot-retired.json');
+const snapshotIdentity = ({dev,ino,size,mtimeMs}) => ({dev,ino,size,mtimeMs});
+function validRetirement(r) {
+  const file = retirementFile(r);
+  if (!safe(file)) return false;
   let marker;
   try { marker = read(file); }
   catch { return false; }
-  return marker?.sha === r.sha && [marker.at, marker.backup]
-    .every(value => typeof value === 'string' && Number.isFinite(Date.parse(value)));
+  if (marker?.sha !== r.sha || ![marker.at, marker.backup]
+    .every(value => typeof value === 'string' && Number.isFinite(Date.parse(value)))) return false;
+  const snapshot = stat(dump(r));
+  return !snapshot || isDeepStrictEqual(marker.snapshot, snapshotIdentity(snapshot));
+}
+
+const hasRetiredSnapshot = r => !stat(dump(r)) && validRetirement(r);
+
+function recordRetirement(r, backup) {
+  const file = retirementFile(r);
+  if (!stat(file)) {
+    const temp = file + '.' + randomBytes(8).toString('hex');
+    const fd = fs.openSync(temp,'wx',0o600);
+    try {
+      try {
+        fs.writeFileSync(fd, JSON.stringify({sha:r.sha,at:new Date().toISOString(),backup:backup.createdAt,
+          snapshot:snapshotIdentity(stat(dump(r)))}));
+        fs.fsyncSync(fd);
+      } finally { fs.closeSync(fd); }
+      // Publish only a complete marker under the host release lock.
+      fs.renameSync(temp,file);
+    } finally {
+      if (stat(temp)) fs.unlinkSync(temp);
+    }
+  }
+  assert.ok(validRetirement(r), 'Invalid snapshot retirement marker: ' + file);
+  const dir = fs.openSync(r.archive,'r');
+  try { fs.fsyncSync(dir); }
+  finally { fs.closeSync(dir); }
+  assert.ok(validRetirement(r), 'Snapshot changed while recording retirement: ' + file);
 }
 
 function plan(root, resolveLegacy) {
@@ -131,9 +165,10 @@ function plan(root, resolveLegacy) {
     assert.ok(hasConfigIds(r) || components.every(c => sha256.test(legacyConfigIds[r.archive]?.[c])),
       'Protected release receipt lacks verified Docker config IDs');
     assert.ok(safe(dump(r)), 'Missing protected database snapshot');
-    blocked.add(r.sha.slice(0,12));
   }
-  const eligible = records.filter(r=>!blocked.has(r.sha.slice(0,12)) && Date.parse(r.at)<Date.parse(previous.at));
+  const protectedTags = new Set(keep.flatMap(r => components.map(c => tag(r,c))));
+  const eligible = records.filter(r=>!blocked.has(r.sha.slice(0,12)) && Date.parse(r.at)<Date.parse(previous.at)
+    && components.every(c => !protectedTags.has(tag(r,c))));
   const expire = eligible.filter(r=>safe(dump(r)));
   const retry = eligible.filter(hasRetiredSnapshot);
   return {keep,expire,retry,legacyConfigIds,bytes:expire.reduce((sum,r)=>sum+stat(dump(r)).size,0)};
@@ -144,12 +179,9 @@ function retireDumps(root, approved, backup) {
   assert.ok(backup.checked && age >= 0 && age < 36 * 3600000, 'A recent verified offsite backup is required');
   assert.deepEqual(plan(root, r => approved.legacyConfigIds[r.archive]),approved,'Release inventory changed, repeat the review');
   for (const r of approved.expire) {
-    assert.ok(!stat(path.join(r.archive,'snapshot-retired.json')));
     assert.ok(safe(dump(r)) && !stat(path.join(r.archive,'attention.json')) && !stat(path.join(r.archive,'.keep')));
+    recordRetirement(r, backup);
     fs.unlinkSync(dump(r));
-    fs.writeFileSync(path.join(r.archive,'snapshot-retired.json'),JSON.stringify({
-      sha:r.sha,at:new Date().toISOString(),backup:backup.createdAt
-    }), {mode:0o600,flag:'wx'});
   }
 }
 
@@ -203,9 +235,10 @@ function inspect(root, options, execute = execFileSync) {
       inUse.add(ref.split('/').at(-1));
     }
   }
-  const verifyPair = (ref, id, target) => {
+  const verifyPair = (ref, id, target, sha) => {
     const config = dockerConfig(run, ref);
     assert.equal(config.id, id, 'Docker config ID changed: '+ref);
+    assert.equal(config.revision, sha, 'Docker revision changed: '+ref);
     verifyContainerdConfig(run, target, config, contentDigests);
   };
   for (const r of inventory.keep) for (const c of components) {
@@ -213,7 +246,7 @@ function inspect(root, options, execute = execFileSync) {
     const id = configId(r,c);
     assert.equal(images.get(ref), id, 'Missing rollback image: '+ref);
     assert.equal(target?.digest, image.digest, 'Missing containerd rollback image: '+ref);
-    if (!inventory.legacyConfigIds[r.archive]) verifyPair(ref, id, target);
+    if (!inventory.legacyConfigIds[r.archive]) verifyPair(ref, id, target, r.sha);
   }
   const remove = [];
   for (const r of [...inventory.expire,...inventory.retry]) for (const c of components) {
@@ -221,7 +254,7 @@ function inspect(root, options, execute = execFileSync) {
     if (!id || images.get(ref) !== id || inUse.has(id) || inUse.has(digest) || inUse.has(ref)) continue;
     const target = targetFor(image);
     if (target?.digest !== digest) continue;
-    if (!inventory.legacyConfigIds[r.archive]) verifyPair(ref, id, target);
+    if (!inventory.legacyConfigIds[r.archive]) verifyPair(ref, id, target, r.sha);
     remove.push({ref,id,sha:r.sha});
   }
   return { inventory, remove };
@@ -294,8 +327,10 @@ if (require.main === module) {
   try {
     fs.writeFileSync(fd,JSON.stringify({pid:process.pid,retention:true}));
     if (drill) {
-      const disk = fs.statfsSync(os.homedir());
-      assert.ok(disk.bavail*disk.bsize >= 18*1024**3, 'Need space for an isolated restore');
+      const run = (...args) => execFileSync('sudo',['-n',...args],
+        {encoding:'utf8',timeout:120000,maxBuffer:16*1024*1024});
+      const kube = (...args) => run('k3s','kubectl','-n',options.namespace,...args);
+      require('./release-capacity.cjs').checkRestoreCapacity(run, kube, options.release);
       console.log(JSON.stringify(require('./verify-release-backup.cjs').verify(options,true)));
     } else console.log(JSON.stringify(maintain(options,apply)));
   } finally {fs.closeSync(fd);fs.unlinkSync(lock);}

@@ -8,8 +8,10 @@ const os = require('node:os');
 const { quote, targetOptions, releasePreflight, trafficLabel } = require('./deploy-kubernetes.cjs');
 const {
   main, merge, assertReleaseMigrations, importReleaseImage, switchRelease, releaseStageValues, verifyWebHandoff, endpointsReady,
-  buildReleaseApi, guardedHelmFlags, assertCandidateCapacity, cleanStagedSource
+  buildReleaseApi, guardedHelmFlags, assertCandidateCapacity, cleanStagedSource, candidateTag,
+  workerRequirements, incompatibleWorkerMigrations, assertCompatibleApiWorkers
 } = require('./deploy-kubernetes-remote.cjs');
+const { news009, news011 } = require('./maintenance-release-preflight.cjs');
 test('deployment uses the school cluster, validates targets and only accepts immutable native bases', () => {
   assert.equal(targetOptions({}).host, 'ubuntu@10.1.131.37');
   for (const env of [{ MAMAGE_DEPLOY_HOST: 'host;exit' }, { MAMAGE_NAMESPACE: '../db' }, { MAMAGE_COMPAT_BASE_IMAGE: 'api:latest' }]) {
@@ -41,7 +43,82 @@ test('preflight checks the candidate migration list against the live database le
     write('new.SQL');
     assert.throws(() => assertReleaseMigrations(['old.sql'], dir), /new\.SQL/);
     assert.doesNotThrow(() => assertReleaseMigrations(['old.sql', 'new.SQL', 'later.sql'], dir));
+    assert.throws(() => assertReleaseMigrations(['old.sql','new.SQL',news011], dir), /cannot roll back across maintenance migrations/);
   } finally { fs.rmSync(dir, {recursive:true, force:true}); }
+});
+
+function workerFixture(t) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(),'mamage-worker-compat-'));
+  t.after(() => fs.rmSync(root,{recursive:true,force:true}));
+  const directory = path.join(root,'scripts/migrations');
+  const write = (file,content) => {
+    file = path.join(root,file);
+    fs.mkdirSync(path.dirname(file),{recursive:true});
+    fs.writeFileSync(file,content);
+  };
+  for (const name of [news009,news011]) write('scripts/migrations/'+name,'SELECT 1;');
+  const writeWorker = (compatible, extra = '') => {
+    write('lib/ai_job_worker.js', compatible
+      ? "async function run(job) { if (job.dispatch_started_at) throw Error('MODEL_OUTCOME_UNKNOWN'); await startNewsDispatch(job.organization_id); }" + extra
+      : 'async function run(job) { await startJob(job.organization_id); }');
+    write('lib/queries/ai_news.js',
+      "const scope = 'organization_id, client_request_id, request_hash'; " +
+      "const dispatch = 'dispatch_started_at IS NULL'; const receipts = 'INSERT INTO ai_news_job_receipts';");
+  };
+  return {root,directory,write,writeWorker};
+}
+
+function runningApiFixture() {
+  const image = 'mamage-api@sha256:'+'a'.repeat(64);
+  const spec = {containers:[{name:'api',image,securityContext:{readOnlyRootFilesystem:true}}]};
+  const deployment = {spec:{replicas:2,template:{spec}}};
+  const pods = ['api-a','api-b'].map(name=>({metadata:{name},spec:structuredClone(spec),status:{
+    containerStatuses:[{name:'api',ready:true,imageID:image,containerID:'containerd://'+name,state:{running:{}}}]
+  }}));
+  return {deployment,pods};
+}
+
+test('applied 011 still blocks an old worker even when its image contains the exact SQL', t=>{
+  const {root,directory,writeWorker,write} = workerFixture(t);
+  const requirements = workerRequirements(directory);
+  assert.doesNotThrow(()=>assertReleaseMigrations([news009,news011],directory));
+  writeWorker(false);
+  assert.deepEqual(incompatibleWorkerMigrations(root,requirements),[news011]);
+  writeWorker(true,'\n// a newer compatible revision');
+  assert.deepEqual(incompatibleWorkerMigrations(root,requirements),[]);
+  write('scripts/migrations/'+news011,'SELECT 2;');
+  assert.deepEqual(incompatibleWorkerMigrations(root,requirements),[news011]);
+});
+
+test('only a settled compatible API baseline can roll forward after maintenance', t=>{
+  const newer = workerFixture(t), legacy = workerFixture(t);
+  newer.writeWorker(true);
+  legacy.writeWorker(false);
+  const requirements = workerRequirements(newer.directory);
+  const {deployment,pods} = runningApiFixture();
+  let lastPodRoot = legacy.root;
+  const probes = [];
+  const check = () => assertCompatibleApiWorkers({deployment,requirements,release:'school',
+    json: (...args) => {
+      assert.deepEqual(args,['get','pods','-l','app.kubernetes.io/instance=school,app.kubernetes.io/component=api']);
+      return {items:pods};
+    },
+    kube: (...args) => {
+      assert.deepEqual(args.slice(2,7),['-c','api','--','node','-e']);
+      probes.push(args[1]);
+      const root = args[1] === 'pod/api-a' ? newer.root : lastPodRoot;
+      return execFileSync(process.execPath,['-e',args[7].replace("('/app',", '(' + JSON.stringify(root) + ',')],{encoding:'utf8'});
+    }
+  });
+  assert.throws(check,/Maintenance window required.*Incompatible worker code in api-b/);
+  lastPodRoot = newer.root;
+  probes.length = 0;
+  check();
+  assert.deepEqual(probes,['pod/api-a','pod/api-b']);
+  pods[1].spec.containers[0].image = 'mamage-api@sha256:'+'b'.repeat(64);
+  assert.throws(check,/mixed API replica: api-b/);
+  deployment.spec.template.spec.containers[0].image = 'mamage-api:mutable';
+  assert.throws(check,/digest-pinned image/);
 });
 
 test('publish requires a successful main push for the exact revision and both mirror tips', () => {
@@ -96,6 +173,7 @@ test('successful release removes only its disposable source and Web tree', t => 
   const {options, evidence, pointer} = stagedSourceFixture(t);
   assert.equal(cleanStagedSource(options), true);
   assert.ok(!fs.existsSync(options.root));
+  assert.equal(cleanStagedSource(options), false);
   for (const file of [...evidence, pointer, path.join(options.archive, 'receipt.json')]) assert.ok(fs.existsSync(file));
 });
 
@@ -418,6 +496,47 @@ test('release preflight blocks a previous guard already labeled for traffic befo
   assert.equal(execute.mock.callCount(), 1);
 });
 
+test('remote main blocks a legacy worker before ledger, Docker, Helm or guard changes', async t => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'mamage-worker-gate-'));
+  t.after(() => fs.rmSync(home,{recursive:true,force:true}));
+  t.mock.method(os, 'homedir', () => home);
+  const {deployment,pods} = runningApiFixture();
+  const calls = [];
+  t.mock.method(require('node:child_process'), 'execFileSync', (file,args) => {
+    assert.equal(file,'sudo');
+    assert.deepEqual(args.slice(0,4),['k3s','kubectl','-n','fixture']);
+    const [command,resource,argument] = args.slice(4);
+    calls.push([command,resource]);
+    if (command === 'exec') {
+      assert.equal(resource,'pod/api-a');
+      return JSON.stringify([news009]);
+    }
+    assert.equal(command,'get');
+    if (resource === 'pods') return JSON.stringify({items:argument === '-l' ? pods : []});
+    if (resource === 'endpointslice') return JSON.stringify({items:[]});
+    if (resource === 'service') return JSON.stringify({spec:{selector:{}}});
+    assert.equal(resource,'deployment');
+    return JSON.stringify(deployment);
+  });
+  await assert.rejects(main('a'.repeat(40), {namespace:'fixture',release:'school',runId:1,webSHA256:'0'.repeat(64)}),
+    /Maintenance window required.*Incompatible worker code in api-a/);
+  assert.equal(calls.filter(([command])=>command==='exec').length,1);
+});
+
+test('worker compatibility is rechecked before any guard admission or traffic change', async () => {
+  const {options, events} = rolloutFixture();
+  let checked = false;
+  options.verifyBaselineApi = deployment => {
+    assert.equal(deployment.spec.template.spec.containers[0].name,'api');
+    checked = true;
+    throw Error('API baseline changed since build');
+  };
+  await assert.rejects(switchRelease(options), /API baseline changed since build/);
+  assert.ok(checked);
+  assert.deepEqual(events,[]);
+  assert.deepEqual(options.guards,[]);
+});
+
 test('pre-switch recheck blocks even a lingering guard endpoint when the pod list is clear', async () => {
   const {options, events} = rolloutFixture();
   options.json = (_get, kind, flag, selector) => {
@@ -460,10 +579,10 @@ test('Helm 4 selects client-side merging to preserve the temporary selector key 
 });
 
 test('full, full-compatible, and refresh API builds all stamp the current OCI revision', () => {
-  const sha = 'a'.repeat(40), tag = 'release-' + sha.slice(0,12), image = 'mamage-api:' + tag;
-  for (const [options, expected, retag] of [
-    [{}, [['api-build','',image+'-base']], true],
-    [{compatibility:true}, [['api-build','',image+'-base'],['api-compatible-build','.compat',image]], false],
+  const sha = 'a'.repeat(40), tag = candidateTag(sha), image = 'mamage-api:' + tag;
+  for (const [options, expected, cleanup] of [
+    [{}, [['api-build','',image]], false],
+    [{compatibility:true}, [['api-build','',image+'-base'],['api-compatible-build','.compat',image]], true],
     [{apiBase:'mamage-api:verified-base'}, [['api-build','.refresh',image]], false]
   ]) {
     const builds = [], tags = [];
@@ -474,8 +593,81 @@ test('full, full-compatible, and refresh API builds all stamp the current OCI re
       builds.push([log,args[args.indexOf('-f')+1],args[args.indexOf('-t')+1]]);
     }, {sha,tag,...options});
     assert.deepEqual(builds, expected.map(([log,suffix,target]) => [log,'deploy/docker/Dockerfile.api'+suffix,target]));
-    assert.deepEqual(tags, retag ? [['sudo','docker','tag',image+'-base',image]] : []);
+    assert.deepEqual(tags, cleanup ? [['sudo','docker','image','rm','--no-prune',image+'-base']] : []);
   }
+});
+
+test('same-commit retries use different image and intermediate tags even in the same millisecond', t => {
+  t.mock.method(Date, 'now', () => 1700000000000);
+  const sha = 'a'.repeat(40);
+  const first = candidateTag(sha);
+  const second = candidateTag(sha);
+  assert.match(first, /^release-aaaaaaaaaaaa-1700000000000-[a-f0-9]{16}$/);
+  assert.notEqual(first, second);
+  assert.notEqual(first + '-base', second + '-base');
+});
+
+test('an archive timestamp collision preserves the prior evidence and releases the lock', async t => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'mamage-release-collision-'));
+  t.after(() => fs.rmSync(home,{recursive:true,force:true}));
+  t.mock.method(os, 'homedir', () => home);
+  t.mock.method(Date, 'now', () => 1700000000000);
+  const sha = 'a'.repeat(40);
+  const archive = path.join(home,'mamage-deploy','releases',sha+'-1700000000000');
+  fs.mkdirSync(archive,{recursive:true});
+  fs.writeFileSync(path.join(archive,'receipt.json'),'prior-receipt');
+  const execute = t.mock.method(require('node:child_process'), 'execFileSync', () => assert.fail('No external commands expected'));
+  await assert.rejects(main(sha,{namespace:'fixture',release:'school',runId:1,webSHA256:'0'.repeat(64)}), {code:'EEXIST'});
+  assert.equal(execute.mock.callCount(),0);
+  assert.deepEqual(fs.readdirSync(archive),['receipt.json']);
+  assert.equal(fs.readFileSync(path.join(archive,'receipt.json'),'utf8'),'prior-receipt');
+  assert.ok(!fs.existsSync(path.join(home,'mamage-deploy','kubernetes-release.lock')));
+});
+
+test('K3s import and archive checks add peak bytes when paths share a device', () => {
+  const { GiB, imageStorage, checkImageImport } = require('./release-capacity.cjs');
+  const root = '/k3s-custom/containerd';
+  const snapshots = root + '/io.containerd.snapshotter.v1.overlayfs';
+  const content = root + '/io.containerd.content.v1.content';
+  const archive = '/release-archive';
+  const devices = {[snapshots]:'1',[content]:'1',[archive]:'1'};
+  const free = {[snapshots]:9*GiB,[content]:9*GiB,[archive]:9*GiB};
+  const run = (...args) => {
+    const directory = args.at(-1);
+    if (args[0] === 'df') return 'Avail\n' + free[directory];
+    if (args[0] === 'stat') return devices[directory];
+    if (args[0] === 'docker') return String(2 * GiB);
+    assert.deepEqual(args, ['k3s','crictl','imagefsinfo']);
+    return JSON.stringify({imageFilesystems:[{fsId:{mountpoint:snapshots}}]});
+  };
+  const storage = imageStorage(run);
+  assert.deepEqual(storage, {snapshots:[snapshots],content:[content]});
+  assert.throws(() => checkImageImport(run, storage, archive, 'candidate', 2 * GiB), /K3s image content.*unpacked layers.*release archive/);
+  devices[content] = '2';
+  checkImageImport(run, storage, archive, 'candidate', 2 * GiB);
+  free[content] = 4 * GiB;
+  assert.throws(() => checkImageImport(run, storage, archive, 'candidate', 2 * GiB), /K3s image content/);
+});
+
+test('Web volume preflight measures the mounted claim and reserves overlapping guard copies', t => {
+  const { checkWebAssets } = require('./release-capacity.cjs');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mamage-assets-'));
+  t.after(() => fs.rmSync(dir, {recursive:true,force:true}));
+  for (const name of ['bundle.kept.js','bundle.new.js','index.html']) {
+    fs.writeFileSync(path.join(dir,name), Buffer.alloc(1024 ** 2));
+  }
+  let free = 17 * 1024;
+  const kube = (...args) => {
+    assert.deepEqual(args.slice(0,5), ['exec','deployment/school-mamage-web','-c','web','--']);
+    assert.equal(args.at(-1), '/var/cache/mamage-assets');
+    if (args[5] === 'ls') return 'bundle.kept.js\n';
+    assert.equal(args[5], 'df');
+    return 'Filesystem 1024-blocks Used Available Capacity Mounted on\n/pvc 20000 1000 ' + free + ' 5% /var/cache/mamage-assets';
+  };
+  checkWebAssets(kube, 'school-mamage-web', dir, 1);
+  assert.throws(() => checkWebAssets(kube, 'school-mamage-web', dir, 2), /Web assets PVC/);
+  free = 18 * 1024;
+  checkWebAssets(kube, 'school-mamage-web', dir, 2);
 });
 
 test('candidate endpoints join before the guards detach, and both guards survive final verification', async () => {
