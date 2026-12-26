@@ -147,7 +147,15 @@ async function verifyDraftImagePack(browser, base) {
         }
         if (url.includes('/api/image/uploads/1683.jpg')) {
           window.packReads.push(url);
-          if (url === '/api/image/uploads/1683.jpg?ma=fresh') return fetch(source, options);
+          if (url === '/api/image/uploads/1683.jpg?ma=fresh') {
+            if (window.holdImagePack) return new Promise((_, reject) => {
+              options.signal.addEventListener('abort', () => {
+                window.cancelledPhotoRead = true;
+                reject(options.signal.reason);
+              }, { once: true });
+            });
+            return fetch(source, options);
+          }
           return new Response('', { status: 403 });
         }
         return fetch(url, options);
@@ -173,6 +181,18 @@ async function verifyDraftImagePack(browser, base) {
     const downloads = [];
     page.on('download', file => downloads.push(file));
     const pack = page.getByRole('button', { name: '图片包', exact: true });
+    await page.evaluate(() => { window.holdImagePack = true; });
+    await pack.click();
+    const cancel = page.getByRole('button', { name: '取消打包 2/4', exact: true });
+    await cancel.waitFor();
+    // Moving from the preview back to the draft keeps the same in-flight archive visible.
+    await page.getByRole('tab', { name: '编辑', exact: true }).click();
+    await cancel.click();
+    await page.waitForFunction(() => window.cancelledPhotoRead);
+    await page.getByRole('tab', { name: '预览', exact: true }).click();
+    await pack.waitFor();
+    assert.equal(downloads.length, 0);
+    await page.evaluate(() => { window.holdImagePack = false; window.packReads = []; });
     const [downloaded] = await Promise.all([
       page.waitForEvent('download'),
       pack.evaluate(el => { el.click(); el.click(); }),

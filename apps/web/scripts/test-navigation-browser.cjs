@@ -3551,6 +3551,26 @@ async function main() {
       assert.match(copied, /画册/);
       assert.doesNotMatch(copied, /\?background/);
       await more.click();
+      await page.evaluate(() => {
+        const fetch = window.fetch;
+        window.fetch = (url, options) => {
+          if (!String(url).endsWith('/api/image/test.jpg?imported')) return fetch(url, options);
+          window.fetch = fetch;
+          return new Promise((_, reject) => {
+            options.signal.addEventListener('abort', () => {
+              window.railPackCancelled = true;
+              reject(options.signal.reason);
+            }, { once: true });
+          });
+        };
+      });
+      await menu.getByRole('menuitem', { name: '下载图片包', exact: true }).click();
+      const pending = publishing.getByRole('button', { name: '更多，正在打包图片', exact: true });
+      await pending.getByText('2/3', { exact: true }).waitFor();
+      await pending.press('Enter');
+      await menu.getByRole('menuitem', { name: '取消打包 2/3', exact: true }).press('Enter');
+      await page.waitForFunction(() => window.railPackCancelled);
+      await more.click();
       const files = [], sources = [];
       page.on('download', file => files.push(file));
       page.on('request', request => {

@@ -2,6 +2,7 @@ import React from 'react';
 import { CaptionsOff, Check, FileDown, Redo2, Undo2 } from 'lucide-react';
 import { Button, SegmentedControl } from './ui';
 import { TransferManuscript } from './NewsIntake';
+import { CancelArchive } from './useMediaArchive';
 import { DeliveryButton } from './NewsSocialEditor';
 
 const views = [{ value: 'preview', label: '预览' }, { value: 'editor', label: '编辑' }];
@@ -23,7 +24,7 @@ function WordButton({ onExport }) {
 
 export default function NewsDocumentToolbar({
   content, note, photos, channel, home, workspaceId, view, onView, busy, chars, onStep,
-  showCaptionControl, onClearCaptions, onCopyTitle, onCopyBody, onTransfer, onWord, onCompose, onCheck, checking,
+  imageArchive, showCaptionControl, onClearCaptions, onCopyTitle, onCopyBody, onTransfer, onWord, onCompose, onCheck, checking,
 }) {
   const empty = !content.markdownText?.trim();
   const xhs = channel === 'xiaohongshu';
@@ -50,6 +51,7 @@ export default function NewsDocumentToolbar({
         aria-label="核对当前稿" loading={checking} disabled={busy || empty}>核对<span className="news-copy-label-long">当前稿</span></Button>}
       <TransferManuscript source={channel} home={home} content={content} photos={photos} note={note}
         disabled={busy} onTransfer={onTransfer} />
+      {imageArchive && (view !== 'preview' || channel !== 'wechat_article') && <CancelArchive task={imageArchive} />}
       {note && <DeliveryButton key={channel} note={note} workspaceId={workspaceId} platform={channel} />}
       {channel === 'wechat_article' && <Button size="small" type="primary" disabled={busy || empty}
         onClick={onCompose}>确认内容，选择样式</Button>}

@@ -51,6 +51,7 @@ import WechatContentTemplatePicker from './WechatContentTemplatePicker';
 import WechatReferencePicker from './WechatReferencePicker';
 import { referenceFindings } from './utils/wechatReferences';
 import { NewsInsights, NewsReferencePanel } from './NewsInsights';
+import { CancelArchive } from './useMediaArchive';
 import { useNewsImageDownload } from './wechat/useNewsImageDownload';
 
 
@@ -1361,7 +1362,7 @@ const NewsWriter = ({ activityIntent, incoming, onDismiss, onTransfer, initialCh
                   showCaptionControl={!!(inlineDocImages || selectedPhotos.length || activeContent.photos?.length)}
                   onClearCaptions={captionlessMarkdown !== activeContent.markdownText ? clearImageCaptions : null}
                   onCopyTitle={handleCopyXhsTitle} onCopyBody={handleCopyBodyWithHashtags}
-                  onTransfer={sendToPlatform} onWord={handleExportWord} onCompose={openComposer}
+                  imageArchive={downloadingImages} onTransfer={sendToPlatform} onWord={handleExportWord} onCompose={openComposer}
                   checking={isCheckingFacts} onCheck={showInsights ? null : handleCheckFacts} />}
 
                 <div className={`news-document-layout${showInsights ? ' has-insights' : ''}${selectedReference ? ' has-reference' : ''}`}>
@@ -1423,7 +1424,9 @@ const NewsWriter = ({ activityIntent, incoming, onDismiss, onTransfer, initialCh
                             }
                           </article>
                           <div className="news-paper-footer"><span>{visibleChars} 字</span>
-                            {activeChannelKey === 'wechat_article' ? <Button size="small" theme="borderless" icon={<IconDownload />} loading={downloadingImages} onClick={handleSaveActiveImages}>图片包</Button> : null}
+                            {activeChannelKey === 'wechat_article' && (downloadingImages
+                              ? <CancelArchive task={downloadingImages} />
+                              : <Button size="small" theme="borderless" icon={<IconDownload />} onClick={handleSaveActiveImages}>图片包</Button>)}
                             <NewsPreviewDownload articleRef={previewContentRef} headers={scopeHeaders} title={activeContent.title}
                               html={finalPreviewHtml} disabled={!finalPreviewHtml} />
                           </div>

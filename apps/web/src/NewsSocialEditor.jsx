@@ -1,4 +1,5 @@
 import React from 'react';
+import { CancelArchive, useMediaArchive } from './useMediaArchive';
 import NewsExcerpt from './NewsExcerpt';
 import { ArrowLeft, ArrowRight, Check, Download, ImagePlus, X } from 'lucide-react';
 import { Button, Modal, Toast } from './ui';
@@ -31,37 +32,9 @@ function DeliveryNotes({ note, platform, bodyLength }) {
 }
 
 export function DeliveryButton({ note, workspaceId, platform }) {
-  const running = React.useRef(null);
-  const [status, setStatus] = React.useState(null);
-  React.useEffect(() => () => {
-    const request = running.current;
-    running.current = null;
-    request?.abort();
-  }, [workspaceId, platform]);
-  async function save() {
-    if (running.current) return;
-    const controller = new AbortController();
-    running.current = controller;
-    setStatus({ done: 0, total: note.photos.length });
-    try {
-      const { downloadMediaDelivery } = await import(/* webpackChunkName: "media-delivery" */ './utils/mediaDelivery');
-      const count = await downloadMediaDelivery({
-        ...socialDeliveryText(note), photos: note.photos, platform, workspaceId,
-        signal: controller.signal, onProgress: progress => {
-          if (running.current === controller) setStatus(progress);
-        },
-      });
-      if (!controller.signal.aborted) Toast.success(`已打包文案和 ${count} 张照片`);
-    } catch (error) {
-      if (!controller.signal.aborted) Toast.error(error.message || '打包失败，请重试');
-    } finally {
-      if (running.current === controller) {
-        running.current = null;
-        setStatus(null);
-      }
-    }
-  }
-  if (status) return <Button size="small" onClick={() => running.current?.abort()}>取消打包 {status.done}/{status.total}</Button>;
+  const [task, start] = useMediaArchive(workspaceId, platform);
+  const save = () => start(() => ({ ...socialDeliveryText(note), photos: note.photos }));
+  if (task) return <CancelArchive task={task} />;
   return <Button size="small" type="primary" icon={<Download size={15} />} disabled={!note.body && !note.title && !note.photos.length}
     title="按顺序打包照片、标题和正文" onClick={save}>下载图文包</Button>;
 }

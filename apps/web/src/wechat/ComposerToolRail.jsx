@@ -1,6 +1,7 @@
 import React from 'react';
 import { ChartColumn, ClipboardCheck, Code, Copy, Download, Ellipsis, Eye, FileUp, LayoutGrid, Link, LoaderCircle,
-  ScanLine, SlidersHorizontal, Smartphone, Text } from 'lucide-react';
+  ScanLine, SlidersHorizontal, Smartphone, Text, X } from 'lucide-react';
+import { ArchiveCount } from '../useMediaArchive';
 import { computeDocStats } from './docModel.js';
 import NumInput from './NumInput.jsx';
 import { EditorToggle } from '../ui/EditorControls';
@@ -88,6 +89,7 @@ export default function ComposerToolRail({
   const pageBg = page && page.bg || '';
   const pagePad = page && page.paddingX != null ? Number(page.paddingX) : 0;
 
+  const archive = publish.downloadPending;
   const stats = React.useMemo(() => computeDocStats(doc), [doc]);
 
   const toggleTool = (t) => setOpenTool((cur) => cur === t ? null : t);
@@ -127,7 +129,8 @@ export default function ComposerToolRail({
             <RailButton label="手机预览" shortLabel="扫码" icon={Smartphone} busy={publish.mobilePending}
               onClick={() => runPublish(publish.mobilePreview)} />
           </> : null}
-          <RailButton label="更多" icon={Ellipsis} aria-haspopup="menu" aria-controls={openTool === 'more' ? menuId : undefined}
+          <RailButton label={archive ? <ArchiveCount task={archive} /> : '更多'} name={archive ? '更多，正在打包图片' : '更多'}
+            icon={archive ? Download : Ellipsis} aria-haspopup="menu" aria-controls={openTool === 'more' ? menuId : undefined}
             aria-expanded={compact ? Boolean(openTool) : openTool === 'more'}
             onClick={() => compact && openTool ? setOpenTool(null) : toggleTool('more')} />
         </div>
@@ -141,9 +144,11 @@ export default function ComposerToolRail({
           </button> : null}
           {(compact ? COMPACT_ACTIONS : MORE_ACTIONS).filter(({ key }) => key !== 'samples' || publish.samples).map(({ key, tool, label, icon: Icon, disabled }) => (
             <button type="button" className="ctr-menu-item" role="menuitem" tabIndex={-1} key={tool || key}
-              disabled={disabled || (key === 'download' && publish.downloadPending) || (key === 'mobilePreview' && publish.mobilePending)}
-              onClick={() => tool ? setOpenTool(tool) : runPublish(publish[key], true)}>
-              <Icon size={16} aria-hidden="true" /><span>{label}</span>
+              disabled={disabled || (key === 'mobilePreview' && publish.mobilePending)}
+              onClick={() => tool ? setOpenTool(tool) : runPublish(key === 'download' && archive ? archive.cancel : publish[key], true)}>
+              {key === 'download' && archive
+                ? <><X size={16} aria-hidden="true" /><span>取消打包 <ArchiveCount task={archive} /></span></>
+                : <><Icon size={16} aria-hidden="true" /><span>{label}</span></>}
             </button>
           ))}
         </div> : null}
