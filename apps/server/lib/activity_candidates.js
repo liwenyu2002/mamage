@@ -129,6 +129,79 @@ function albumClues(event) {
   return { title, date: known.date || descriptionDate(lead, names, heading) };
 }
 
+// 只认完整英文名与中文长名紧接、活动类型相符的双语写法。缩写、年份、
+// 分隔符或不同类型的主副标题都仍须按原名匹配。
+function bilingualName(name) {
+  const pair = name.match(/^(?:[A-Z][a-z]+ ){2,5}([A-Z][a-z]+)(\p{Script=Han}{7,24})$/u);
+  if (!pair) return null;
+  const [, kind, chinese] = pair;
+  const types = { Dialogue: '对话', Forum: '论坛', Summit: '峰会', Conference: '大会' };
+  return types[kind] && chinese.endsWith(types[kind]) && topic(chinese) ? chinese : null;
+}
+
+// 保留原始空格分出的完整题头。副题只允许切一次，切出的两段均须有辨识度。
+function sloganEvidence(name) {
+  const pair = name.match(/^(\p{Script=Han}{5,16}) (\p{Script=Han}{7,16})$/u);
+  if (!pair || !topic(pair[1])) return null;
+  const [, slogan, theme] = pair;
+  const splits = [];
+  for (let i = 4; i <= theme.length - 3; i++) {
+    const parts = [theme.slice(0, i), theme.slice(i)];
+    if (parts.every(topic)) splits.push(parts);
+  }
+  return (title, body, day) => {
+    if (!title.replace(/^[“「【"]/, '').startsWith(slogan + '·')) return null;
+    const lead = body.slice(0, 600);
+    if (!dateEvidence([lead], day) || [...lead.matchAll(DATE)].length !== 1) return null;
+    const parts = splits.find(words => words.every(word => lead.includes(word)));
+    return parts && '标题以“' + slogan + '”起句，正文同日提及“' + parts.join('”“') + '”';
+  };
+}
+
+function plenaryEvidence(code, year) {
+  // fold 会合并年份两侧的空格。年份须紧随独立缩写，允许其后接 Day 2。
+  const prefix = '(?<![a-z0-9_])' + code;
+  const tag = new RegExp(prefix + year + '(?:Day\\d+)?(?![a-z0-9_])', 'i');
+  const conflict = new RegExp(prefix + '(?!' + year + ')(?:19|20)\\d{2}', 'i');
+  const venue = new RegExp(prefix + '(?:' + year + ')?\\)?主会场', 'i');
+  const other = /分会|分论坛|平行论坛|专题论坛|开放日/;
+  return (title, body) => {
+    const label = title.match(tag);
+    if (!label || other.test(title) || conflict.test(title + '\n' + body)) return null;
+    const reason = '标题含“' + code + ' ' + year + '”，';
+    const after = title.slice(label.index + label[0].length);
+    const report = after.match(/^\)?(?:\p{Script=Han}{0,20}大会|主会场)?(?:隆重|正式|盛大|圆满|胜利)?(开幕|闭幕|落幕|(?<=大会)综述|主旨报告|主旨演讲|主会场高端圆桌)/u);
+    if (report) return reason + '标题报道大会' + report[1];
+    // 人物报道须明确署名本届大会，并在同句把大会与主旨环节关联起来。
+    const round = title.includes('圆桌');
+    if (!round && (/对话|论坛|专访/.test(title) || (title[label.index - 1] !== '@' && !title.includes('主旨')))) return null;
+    for (const sentence of body.split(/[。!?;]/)) {
+      if (other.test(sentence) || /将于|即将|预告|报名|往届|去年|提到|提及/.test(sentence)) continue;
+      const mention = sentence.match(tag);
+      if (round && (mention || venue.test(sentence))) {
+        if (/主会场.{0,80}圆桌|圆桌.{0,40}主会场/.test(sentence)) return reason + '正文明确主会场圆桌';
+        if (/开幕.{0,40}圆桌/.test(sentence)) return reason + '正文明确开幕环节圆桌';
+        if (sentence.includes('高端圆桌') && venue.test(body)) return reason + '正文明确本届高端圆桌与主会场';
+      } else if (!round && mention) {
+        const context = sentence.slice(mention.index + mention[0].length);
+        const talk = context.match(/^.{0,24}?(?:大会|主会场).{0,90}?(主旨(?:报告|演讲|分享|发言))/);
+        if (talk) return reason + '正文明确大会' + talk[1];
+      }
+    }
+    return null;
+  };
+}
+
+function albumEvidence(event, year) {
+  const name = clean(event.name).normalize('NFKC');
+  const hall = name.match(/^([A-Z]{3,12})\s*主会场(?:\s*[-_—]?\s*会务拍摄)?$/);
+  if (hall) return { check: plenaryEvidence(hall[1], year), plenary: true };
+  const alias = bilingualName(name);
+  if (alias) return { check: title => title.includes(alias) && '标题完整提及双语册名中的“' + alias + '”' };
+  const check = sloganEvidence(name);
+  return check && { check };
+}
+
 function clues(event) {
   const { date, title } = albumClues(event);
   const name = fold(event.name), section = fold(event.sectionName), album = fold(event.albumTitle);
@@ -149,7 +222,9 @@ function clues(event) {
   const until = last == null ? Infinity : last + (AFTER + 1) * DAY - 1;
   const extra = [part, collection].filter(term => term && !subject.name.includes(term.name));
   if (extra.length === 2 && part.name === collection.name) extra.pop();
-  return { required, extra, issues, year, day, from, until,
+  const alternative = event.date && !event.dateFromDescription && event.sectionId == null && !section &&
+    !title && required.length === 1 && !issues.size && !editions(album).size && albumEvidence(event, year);
+  return { required, extra, issues, year, day, from, until, alternative,
     heading: title && topicName(title), inferred: date && (!event.date || event.dateFromDescription) };
 }
 
@@ -205,8 +280,8 @@ function candidate(row, reason) {
     summary: excerpt(row.summary || bodyText(row), 200), reason };
 }
 
-function match(clue, row) {
-  const { required, extra, issues, day, year } = clue;
+function match(clue, row, captureDays) {
+  const { required, extra, issues, day, year, alternative } = clue;
   let published;
   try { published = row.publishedAt ? dateTimestamp(row.publishedAt) : null; } catch { return null; }
   if (published != null && (published < clue.from || published > clue.until)) return null;
@@ -214,7 +289,7 @@ function match(clue, row) {
   const fields = [row.title, row.summary, bodyText(row)].map(fold);
   const names = fields.map(letters);
   const reasons = [];
-  let source = 0;
+  let source = 0, fallback = false;
   if (clue.heading) {
     // 描述补全的正式名称必须在标题中完整命中。正文不能补齐标题缺少的编号。
     if (topicName(reportTitle(fields[0])).toLowerCase() !== clue.heading.toLowerCase()) return null;
@@ -222,7 +297,14 @@ function match(clue, row) {
   } else {
     for (const term of required) {
       const index = names.findIndex(text => term.pattern.test(text));
-      if (index < 0) return null;
+      // 主会场也可能只是分会报道中的背景，原名命中仍要核对本届和报道主体。
+      if (index < 0 || alternative?.plenary) {
+        if (!alternative || offset < 0 || /预告|报名|预约|倒计时|即将|将于|明日|议程|预热|前瞻|在即/.test(fields[0])) return null;
+        const evidence = alternative.check(fields[0], fields[2], day);
+        if (!evidence) return null;
+        reasons.push(evidence);
+        if (index < 0) { fallback = true; continue; }
+      }
       reasons.push(`${['标题', '摘要', '正文'][index]}提及“${term.name}”`);
       source = Math.max(source, index);
     }
@@ -236,13 +318,23 @@ function match(clue, row) {
   const years = fields[0].match(YEAR) || fields[source].match(YEAR);
   if (year && years && !years.some(item => item.startsWith(year))) return null;
   const sameDate = dateEvidence(fields, day);
-  if (sameDate === false) return null;
+  let captureDay;
+  if (sameDate === false) {
+    // 仅整册连续拍摄可为后续会期作证。不能用发稿日或同系列不同期补齐。
+    if (issues.size || !captureDays?.length || /预告|报名|即将|将于/.test(fields[0])) return null;
+    captureDay = captureDays.find(date => {
+      const stamp = dateTimestamp(date);
+      return date.startsWith(year) && published >= stamp && dateEvidence(fields, stamp) === true;
+    });
+    if (!captureDay) return null;
+    reasons.push('文中日期与本册连续拍摄日一致（' + captureDay + '）');
+  }
   if (clue.inferred) reasons.push(`相册描述推测活动日为${chinaDay(day)}，待核对`);
   if (sameDate) {
     const [, m, d] = chinaDay(day).split('-');
     reasons.push(`文中日期与活动日一致（${Number(m)}月${Number(d)}日）`);
   }
-  let score = [6, 4, 3][source] + (sameDate ? 8 : 0);
+  let score = [6, 4, 3][source] + (sameDate ? 8 : captureDay ? 6 : 0);
   for (const term of extra) {
     if (names.some(text => term.pattern.test(text))) {
       reasons.push(`同时提及“${term.name}”`);
@@ -251,11 +343,11 @@ function match(clue, row) {
   }
   if (offset != null) reasons.push(offset === 0 ? '活动当天发布' : `活动${offset < 0 ? '前' : '后'} ${Math.abs(offset)} 天发布`);
   if (day == null) reasons.push('活动日期待核对');
-  return { score, distance: offset == null ? Infinity : Math.abs(offset), reason: reasons.join('，') };
+  return { fallback, score, captureDay, distance: offset == null ? Infinity : Math.abs(offset), reason: reasons.join('，') };
 }
 
-function rankCandidates(event, rows, excludedUrls) {
-  return rank(clues(event), rows, excludedUrls);
+function rankCandidates(event, rows, excludedUrls, options) {
+  return rank(clues(event), rows, excludedUrls, options);
 }
 
 // For reverse discovery require both pieces of evidence in one sentence.
@@ -274,23 +366,29 @@ function mentionsAlbum({ title, day }, article, sentences) {
   });
 }
 
-function rank(clue, rows, excludedUrls = new Set()) {
+function rank(clue, rows, excludedUrls = new Set(), { captureDays, duplicate } = {}) {
   if (!clue) return [];
   const matches = [];
   for (const row of rows) {
-    const evidence = match(clue, row);
+    const evidence = match(clue, row, captureDays);
     if (!evidence) continue;
     const item = candidate(row, evidence.reason);
-    if (item && !excludedUrls.has(item.url)) matches.push({ ...evidence, item });
+    if (item && evidence.captureDay) item.captureDay = evidence.captureDay;
+    if (item && !excludedUrls.has(item.url)) matches.push({ ...evidence, item, row });
   }
-  matches.sort((a, b) => b.score - a.score || a.distance - b.distance ||
+  matches.sort((a, b) => a.fallback - b.fallback || b.score - a.score || a.distance - b.distance ||
     (b.item.publishedAt || '').localeCompare(a.item.publishedAt || '') ||
     (b.item.articleId ?? b.item.intelId ?? 0) - (a.item.articleId ?? a.item.intelId ?? 0) ||
     (b.item.revisionId || 0) - (a.item.revisionId || 0) ||
     (a.item.reportKey || '').localeCompare(b.item.reportKey || ''));
   const best = new Map();
-  for (const { item } of matches) {
-    if (!best.has(item.url)) best.set(item.url, item);
+  const prior = [];
+  for (const { item, row } of matches) {
+    // Keep the strongest version of a syndicated story before applying the
+    // result cap so a flood of reprints cannot displace independent reports.
+    if (best.has(item.url) || duplicate?.(row, prior)) continue;
+    best.set(item.url, item);
+    prior.push(row);
     if (best.size === RESULT_LIMIT) break;
   }
   return [...best.values()];

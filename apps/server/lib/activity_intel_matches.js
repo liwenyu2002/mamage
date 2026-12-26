@@ -1,5 +1,6 @@
 const { BEFORE, AFTER, ALBUM_DESCRIPTION_LIMIT, TEXT_LIMIT, chinaDay, albumClues, rankCandidates } = require('./activity_candidates');
 const { hash, dateTimestamp, parsed } = require('./wechat_monitor_content');
+const { isDuplicate } = require('./activity_web_policy');
 
 const DAY = 86400000;
 const shift = (day, delta) => chinaDay(dateTimestamp(day) + delta * DAY);
@@ -49,10 +50,31 @@ async function targets(db, scope, keys, today, { projectId, eventIds } = {}) {
     const { date } = event;
     const from = shift(date || today, date ? -BEFORE : -44);
     const to = date ? shift(date, AFTER) : today;
-    const fingerprint = hash([keys, event, sectionId, photoId, from, to]);
-    return { projectId, eventId: eventId || 0, event, from, to, fingerprint, changed: row.previous && row.previous !== fingerprint,
+    const wholeConference = !!date && date === row.albumDate && sectionId == null &&
+      (!eventName || eventName === albumTitle) && /大会|论坛|对话|主会场|峰会|年会|研讨会/.test(name);
+    const fingerprint = hash(['reports-v2', keys, event, sectionId, photoId, from, to, wholeConference]);
+    return { projectId, eventId: eventId || 0, event, from, to, fingerprint, wholeConference,
+      changed: row.previous && row.previous !== fingerprint,
       cached: row.previous === fingerprint ? parsed(row.suggestions, []) : null };
   });
+}
+
+// Do not widen the publication window. Require a short unbroken series of
+// well-supported dates starting on the stated day, never just two outliers.
+async function laterDays(db, target) {
+  if (!target.wholeConference) return [];
+  const [days] = await db.query(`SELECT DATE_FORMAT(capture_time,'%Y-%m-%d') AS shotDay, COUNT(*) AS n
+    FROM photos WHERE project_id=? AND capture_time IS NOT NULL GROUP BY shotDay ORDER BY shotDay LIMIT 8`,
+  [target.projectId]);
+  if (days.length < 2 || days.length > 7 ||
+      days.some(({ shotDay, n }, i) => n < 3 || shotDay !== shift(target.event.date, i))) return [];
+  return days.slice(1).map(row => row.shotDay);
+}
+
+// Different reports often share a title, a short intro or a common abstract.
+// Only collapse substantial copies, and keep the original decision per event.
+function repeated(row, prior) {
+  return row.plainText?.length >= 200 && isDuplicate(row, prior.filter(other => other.plainText?.length >= 200));
 }
 
 // Read a bounded excerpt per article. Keep the two sides of the event date
@@ -67,7 +89,8 @@ async function recommend(db, scope, keys, target) {
         UNION ALL (${columns} ORDER BY published_at ASC,id ASC LIMIT 180)`,
     [scope, keys, from, shift(event.date, -1), scope, keys, event.date, to])
     : await db.query(`${columns} ORDER BY published_at DESC,id DESC LIMIT 270`, [scope, keys, from, to]);
-  return rankCandidates(event, rows);
+  if (!rows.length) return [];
+  return rankCandidates(event, rows, undefined, { captureDays: await laterDays(db, target), duplicate: repeated });
 }
 
 async function refresh(db, scope, keys, pending, limit = 50) {
@@ -75,7 +98,7 @@ async function refresh(db, scope, keys, pending, limit = 50) {
   for (const target of pending) {
     if (target.cached) continue;
     const found = await recommend(db, scope, keys, target);
-    const refs = found.map(({ intelId, version, reason }) => ({ intelId, version, reason }));
+    const refs = found.map(({ intelId, version, reason, captureDay }) => ({ intelId, version, reason, captureDay }));
     const data = [scope, target.fingerprint, target.from, target.to, JSON.stringify(refs)];
     await db.query(`INSERT INTO activity_intel_matches
       (project_id,event_id,scope_key,fingerprint,from_day,to_day,suggestions) VALUES (?,?,?,?,?,?,?)
@@ -99,24 +122,39 @@ async function suggestions(db, ctx, options) {
     // A just-created event can immediately reuse the previously downloaded
     // reports. Never issue an external request on behalf of an album reader.
     if (!target.cached) target.cached = await recommend(db, scope, keys, target);
+    else if (target.cached.some(item => item.captureDay)) {
+      // Deletion or EXIF correction can leave the last photo ID unchanged.
+      const days = await laterDays(db, target);
+      target.cached = target.cached.filter(item => !item.captureDay || days.includes(item.captureDay));
+    }
     for (const item of target.cached) ids.add(item.intelId);
   }
   if (!ids.size) return groups;
   const [articles] = await db.query(`SELECT id AS intelId, version, channel, title, source_url AS url,
-    DATE_FORMAT(published_at,'%Y-%m-%d') AS publishedAt,summary
+    DATE_FORMAT(published_at,'%Y-%m-%d') AS publishedAt,summary,SUBSTR(plain_text,1,${TEXT_LIMIT}) AS plainText
     FROM activity_intel_articles WHERE scope_key=? AND feed_key IN (?) AND id IN (?)`, [scope, keys, [...ids]]);
   const index = new Map(articles.map(item => [Number(item.intelId), item]));
   const [known] = eventIds.size ? await db.query(
-    'SELECT event_id,source_url FROM activity_assets WHERE event_id IN (?)', [[...eventIds]]) : [[]];
-  const seen = new Set(known.map(row => row.event_id + ':' + row.source_url));
+    `SELECT a.event_id,a.source_url AS url,a.title,
+       SUBSTR(COALESCE(r.plain_text,i.plain_text),1,${TEXT_LIMIT}) AS plainText
+     FROM activity_assets a LEFT JOIN activity_article_archives r ON a.id=r.asset_id
+     LEFT JOIN activity_intel_reviews v ON v.asset_id=a.id
+     LEFT JOIN activity_intel_articles i ON i.id=v.intel_id AND i.version=v.version AND i.scope_key=? AND i.feed_key IN (?)
+     WHERE a.event_id IN (?)`, [scope, keys, [...eventIds]]) : [[]];
+  const seen = new Set(known.map(row => row.event_id + ':' + row.url));
+  const history = new Map();
   for (const { eventId, cached } of selected) {
     const group = groups.get(eventId) || [];
+    if (!history.has(eventId)) history.set(eventId, known.filter(row => row.event_id === eventId));
+    const prior = history.get(eventId);
     for (const { intelId, version, reason } of cached) {
       const row = index.get(intelId);
       if (!row || row.version !== version || group.length === 20) continue;
       const key = eventId + ':' + row.url;
-      if (seen.has(key)) continue;
-      group.push({ ...row, reason });
+      if (seen.has(key) || repeated(row, prior)) continue;
+      const { plainText, ...preview } = row;
+      group.push({ ...preview, reason });
+      prior.push(row);
       seen.add(key);
     }
     groups.set(eventId, group);

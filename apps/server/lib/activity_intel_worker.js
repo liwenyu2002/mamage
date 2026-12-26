@@ -216,4 +216,4 @@ function start(isLeader) {
   instance.start();
 }
 
-module.exports = { createWorker, duePages, start, stop: () => instance?.stop() };
+module.exports = { saveArticles, createWorker, duePages, start, stop: () => instance?.stop() };

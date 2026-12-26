@@ -119,6 +119,98 @@ test('复合活动名允许主副标题分开出现，缺少分场主题的整�
   assert.deepEqual(ids(rankCandidates(session, rows)), [1, 2]);
 });
 
+const dialogue = { name: 'North Latitude Dialogue北纬诺贝巅峰对话', date: event.date };
+const hall = { name: 'ICAIS 主会场-会务拍摄', date: event.date };
+const festival = { name: '才聚中关村 社会实践嘉年华', date: event.date };
+const coverage = (title, plainText = '') => article(1, { title, plainText });
+
+test('双语整册优先原名，只以标题中完整中文长名补召回，不截断跨语言复合活动', () => {
+  const title = '教育何为？| 北纬诺贝巅峰对话 @ICAIS 2026 Day 2';
+  const result = rankCandidates(dialogue, [
+    coverage(title), article(2, { title: dialogue.name }),
+    article(3, { title: '2026 文字季｜北纬诺贝巅峰对话', plainText: '9月23日举行。' }),
+  ]);
+  assert.deepEqual(ids(result), [2, 3, 1]);
+  assert.match(result[0].reason, /North Latitude Dialogue/);
+  assert.match(result[2].reason, /标题.*北纬诺贝巅峰对话/);
+  assert.deepEqual(rankCandidates(dialogue, [
+    coverage('香港青年大会暨北纬诺贝科学巅峰对话', '北纬诺贝巅峰对话曾在京举办。'),
+    coverage('香港青年大会暨北纬诺贝巅峰对话', '11月1日举办'),
+    coverage('大会综述', '9月23日，北纬诺贝巅峰对话举行。'),
+    coverage('北纬诺贝巅峰对话 @ICAIS 2025 Day 2'), coverage('北纬诺贝巅峰对话活动预告'),
+  ]), []);
+  for (const prefix of ['ICAIS ', 'ICAIS 2026 · ', 'Global Youth Forum', 'North Latitude Dialogue · ']) {
+    assert.deepEqual(rankCandidates({ ...dialogue, name: prefix + '北纬诺贝巅峰对话' },
+      [coverage('北纬诺贝巅峰对话')]), []);
+  }
+  assert.equal(rankCandidates({ ...dialogue, name: 'Green Ocean Forum深海生态青年论坛' },
+    [coverage('深海生态青年论坛在海边举办')]).length, 1);
+});
+
+test('主会场仅采信当届大会报道或有明确归属的圆桌和主旨，不从嘉宾履历取年份', () => {
+  const rows = [
+    ['第二届科学家大会（ICAIS 2026）开幕'],
+    ['ICAIS 2026国际科学家大会圆满落幕'],
+    ['ICAIS 2026 大会综述'],
+    ['圆桌实录 @ ICAIS 2026', 'ICAIS 2026大会举办高端圆桌。9月23日，大会（ICAIS）主会场迎来嘉宾。'],
+    ['智能的疆域｜高端圆桌 @ICAIS 2026', '科学家大会（ICAIS 2026）开幕环节举行圆桌论坛。'],
+    ['科学探索 @ICAIS 2026', '在ICAIS 2026国际科学家大会上，2025年获奖者带来主旨分享。'],
+    ['脑机接口 @ICAIS 2026', 'ICAIS 2026科学家大会上，嘉宾带来主旨报告。'],
+    ['协作 @ ICAIS 2026 Day 2', 'ICAIS 2026大会上，嘉宾发表主旨演讲。'],
+    ['ICAIS 2026 主会场高端圆桌'],
+  ].map(([title, plainText], i) => article(i + 1, { title, plainText }));
+  const result = rankCandidates(hall, rows);
+  assert.deepEqual(ids(result).sort(), [1, 2, 3, 4, 5, 6, 7, 8, 9]);
+  assert.match(result.find(row => row.articleId === 6).reason, /ICAIS 2026.*正文.*主旨分享/);
+  assert.equal(rankCandidates({ ...hall, name: 'OCEAN 主会场' }, [coverage('OCEAN 2026 闭幕')]).length, 1);
+});
+
+test('会场名在正文顺带出现、其他场次、预告、非独立缩写或其他年份不能证明主会场', () => {
+  const mention = 'ICAIS主会场也有活动。ICAIS 2026大会上，嘉宾带来主旨报告。';
+  const rows = ['ICAISLAND 2026开幕', 'XICAIS 2026开幕', 'ICAIS 20260开幕', 'ICAIS 大会开幕',
+    'ICAIS 2025开幕', 'ICAIS 2026分会场开幕', 'ICAIS 2026分论坛主旨演讲', 'ICAIS 2026大会暨企业家开放日',
+    'ICAIS 2026大会开幕直播预告', 'ICAIS 2026大会开幕报名', '青年对话 @ICAIS 2026 分论坛',
+    '校园新闻', '青年代表亮相 ICAIS 2026', 'ICAIS 2026大会花絮', 'ICAIS 2026开幕在即',
+    '巅峰对话 @ICAIS 2026', 'ICAIS 2026大会主旨报告（青年分会）',
+  ].map(title => coverage(title, mention));
+  rows.push(coverage('青年分享 @ICAIS 2026', 'ICAIS 2026大会分论坛上发表主旨演讲。'),
+    coverage('青年分享 @ICAIS 2026', 'ICAIS 2026大会开幕。另一个论坛上发表主旨演讲。'),
+    coverage('青年分享 @ICAIS 2026', 'ICAIS 2025大会上发表主旨演讲。'),
+    coverage('圆桌实录 @ICAIS 2026', 'ICAIS 2026分会场举办圆桌。'),
+    coverage('圆桌实录 @ICAIS 2026', 'ICAIS 2026高端圆桌。另一个峰会的主会场在海边。'),
+    coverage('圆桌实录 @ICAIS 2026', '另一场大会开幕式上举行圆桌。'),
+    coverage('ICAIS 2026大会开幕', '9月24日举行。'),
+    coverage('青年分享 @ICAIS 2026', '校园交流。\n往期回顾\n' + mention));
+  for (const row of rows) assert.deepEqual(rankCandidates(hall, [row]), [], row.title);
+});
+
+test('整册题头、正文同日和完整副题两段缺一不可，不能从摘要或推荐栏拼接', () => {
+  const title = '“才聚中关村·实践育新锐”活动圆满举行';
+  const text = '9月23日，实习活动举行。嘉年华现场，同学们参加社会实践。';
+  const [item] = rankCandidates(festival, [coverage(title, text)]);
+  assert.match(item.reason, /标题.*才聚中关村.*正文.*社会实践.*嘉年华.*9月23日/);
+  assert.deepEqual(rankCandidates(festival, [
+    coverage('“才聚中关·实践育新锐”', text), coverage('实践育新锐', '才聚中关村。' + text),
+    coverage(title, '9月23日，社会实践活动举行。'), coverage(title, '9月23日，实习实践嘉年华举行。'),
+    coverage(title, '9月23日，社会服务与教学实践嘉年华举行。'),
+    coverage(title, '社会实践嘉年华举行。'), coverage(title, '9月24日，社会实践嘉年华举行。'),
+    coverage(title, '9月23日开展社会实践。9月24日举办嘉年华。'),
+    coverage(title, '9月23日，社会实践。\n推荐阅读\n嘉年华'), article(2, { title, summary: text }),
+  ]), []);
+  assert.equal(rankCandidates({ ...festival, name: '星光映山河 天文观测体验营' },
+    [coverage('星光映山河·仰望星空', '9月23日，体验营组织天文观测。')]).length, 1);
+});
+
+test('补召回仅限有明确日期、无具体分区、无正式描述标题和期次约束的整册', () => {
+  for (const [album, row] of [[dialogue, coverage('北纬诺贝巅峰对话')], [hall, coverage('ICAIS 2026开幕')],
+    [festival, coverage('才聚中关村·实践育新锐', '9月23日，嘉年华开幕，社会实践启动。')]]) {
+    for (const change of [{ date: null }, { dateFromDescription: true }, { sectionId: 7 }, { sectionName: '开幕式' },
+      { albumDescription: album.name + '圆满举行' }, { name: album.name + '第二场' }, { albumTitle: '第三届专题' }]) {
+      assert.deepEqual(rankCandidates({ ...album, ...change }, [row]), [], JSON.stringify(change));
+    }
+  }
+});
+
 test('正文末尾的往期推荐既不能证明本场，也不应覆盖本场的期次', () => {
   const rows = [
     article(1, { title: '校园招聘会', plainText: '岗位介绍\n推荐阅读：零一大讲堂第16期' }),

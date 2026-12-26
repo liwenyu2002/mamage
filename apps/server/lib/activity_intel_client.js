@@ -197,4 +197,4 @@ async function fetchPage({ feed, from, to, cursor, operationId, token, fetchImpl
   return { items, nextCursor, skipped: page.items.length - items.length };
 }
 
-module.exports = { fetchPage, validateFeed };
+module.exports = { project, fetchPage, validateFeed };

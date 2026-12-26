@@ -4,11 +4,13 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { options, receive } = require('./sync.cjs');
-const { catalog, version, socket, serverRequire } = require('./paths.cjs');
+const { home, catalog, version, socket, serverRequire } = require('./paths.cjs');
 const { environment } = require('./database.cjs');
 const { localStorage } = require('./storage.cjs');
 const { localPlugin } = require('./web.cjs');
 const { cacheReport, wechatReport, indexFile, imageFile } = require('./reports.cjs');
+
+const { importIntel, localFeeds } = require('./intel.cjs');
 
 function sandbox(t) {
   const base = fs.mkdtempSync(path.join(os.tmpdir(), 'mamage-dev-test-'));
@@ -174,4 +176,77 @@ test('auto-login is restricted to local same-origin POSTs', () => {
   assert.equal(request({ ...headers, origin: 'https://other.invalid' }), 403);
   assert.equal(request({ ...headers, host: 'other.invalid' }), 403);
   assert.equal(request({ ...headers, 'x-local-session': undefined }), 403);
+});
+
+test('offline intel uses the private socket, production feed keys and only projected WeChat articles', async t => {
+  const base = sandbox(t);
+  const profile = version('20261226100000000', base);
+  const feed = { kind: 'wechat', keyword: 'ICAIS', account: '学院', sourceId: 'news' };
+  const row = { title: 'ICAIS 大会', post_url: 'https://mp.weixin.qq.com/s/report?scene=1&token=PRIVATE#top',
+    published_at: '2025-07-14T18:00:00Z', source_id: 'news', content_text: '大会召开',
+    author_display_name: '作者', authorization: 'Bearer PRIVATE', cookie: 'PRIVATE' };
+  const writes = [], calls = [];
+  const connect = async options => {
+    assert.deepEqual(options, { socketPath: socket, user: 'root', database: profile.database });
+    return {
+      async query(sql, params) {
+        if (sql.startsWith('SELECT @@')) return [[{ dir: path.join(home, 'mysql'), offline: 1, db: profile.database }]];
+        if (sql.includes('FROM activity_intel_articles')) return [[]];
+        if (sql.startsWith('INSERT INTO activity_intel_articles')) writes.push(params);
+        else assert.match(sql, /^DELETE FROM activity_intel_matches/);
+      },
+      async beginTransaction() { calls.push('begin'); },
+      async commit() { calls.push('commit'); },
+      async rollback() { calls.push('rollback'); },
+      async end() { calls.push('end'); },
+    };
+  };
+  const wrongDb = async () => ({
+    async query() { return [[{ dir: path.join(home, 'mysql'), offline: 1, db: 'another_profile' }]]; },
+    async end() {},
+  });
+  await assert.rejects(importIntel(profile, { batches: [{ feed, items: [row] }] }, wrongDb), /UNEXPECTED_MYSQL/);
+  assert.equal(localFeeds(profile).size, 0);
+  const second = { kind: 'wechat', keyword: '大会' };
+  const batch = { feed, items: [row, { ...row, source_id: 'other' }, { ...row, title: '无关' },
+    { ...row, post_url: 'https://mp.weixin.qq.com/s?signature=PRIVATE' },
+    { ...row, content_text: 'Authorization: Bearer PRIVATE' }] };
+  assert.deepEqual(await importIntel(profile, { batches: [batch, { feed: second, items: [row] }] }, connect),
+    { accepted: 2, skipped: 4 });
+  assert.deepEqual(calls, ['begin', 'commit', 'end']);
+  const expected = serverRequire('./lib/activity_intel_config').subscriptions({
+    ACTIVITY_INTEL_ENABLED: '1', ACTIVITY_INTEL_FEEDS: JSON.stringify({ '1:1': [feed, second] }),
+  });
+  assert.deepEqual(localFeeds(profile), expected);
+  assert.deepEqual(writes.map(values => values.slice(0, 2)), [...expected.get('1:1').keys()].map(key => ['1:1', key]));
+  assert.deepEqual(writes[0].slice(4, 10), ['公众号', row.title, 'https://mp.weixin.qq.com/s/report',
+    '2025-07-15', '大会召开', '大会召开']);
+  assert.doesNotMatch(JSON.stringify(writes), /PRIVATE|scene=|作者/);
+  const file = path.join(profile.overlay, 'intel-feeds.json');
+  assert.equal(fs.statSync(file).mode & 0o077, 0);
+  assert.doesNotMatch(fs.readFileSync(file, 'utf8'), /PRIVATE|post_url/);
+  assert.equal(localFeeds(version('20261226100000001', base)).size, 0);
+  await importIntel(profile, { batches: [batch] }, connect);
+  assert.deepEqual(localFeeds(profile), expected);
+
+  const failing = async options => ({ ...await connect(options), async commit() { throw Error('failed'); } });
+  await assert.rejects(importIntel(profile, { batches: [{ feed: { kind: 'wechat', account: '学院' }, items: [row] }] }, failing));
+  assert.deepEqual(calls.slice(-3), ['begin', 'rollback', 'end']);
+  assert.deepEqual(localFeeds(profile), expected);
+  assert.deepEqual(fs.readdirSync(profile.overlay), ['intel-feeds.json']);
+});
+
+test('invalid offline subscriptions and empty profiles never open MySQL', async t => {
+  const base = sandbox(t);
+  const profile = version('20261226100000000', base);
+  const batch = { feed: { kind: 'wechat', keyword: '大会' }, items: [] };
+  let connections = 0;
+  const connect = () => { connections++; throw Error('unexpected connection'); };
+  for (const feed of [{ ...batch.feed, token: 'PRIVATE' }, { kind: 'wechat' },
+    { kind: 'wechat', keyword: 'Bearer PRIVATE' }, { kind: 'official', sourceId: 'news' }]) {
+    await assert.rejects(importIntel(profile, { batches: [batch, { feed, items: [] }] }, connect));
+  }
+  await assert.rejects(importIntel(version('empty', base), { batches: [batch] }, connect));
+  assert.equal(connections, 0);
+  assert.equal(fs.existsSync(profile.overlay), false);
 });

@@ -24,6 +24,17 @@ net.Socket.prototype.connect = function (...args) {
   return connect.apply(this, args);
 };
 
+// The router captures configuredFeeds on load. Keep the collector disabled
+// even if startup is called in a future version of the development server.
+process.env.ACTIVITY_INTEL_ENABLED = '0';
+const intel = serverRequire('./lib/activity_intel_config');
+const { localFeeds } = require('./intel.cjs');
+let feeds = new Map();
+try { feeds = localFeeds(profile); } catch {
+  console.error('[activity-intel] 本地订阅文件无效，已停用候选读取');
+}
+intel.configuredFeeds = () => feeds;
+
 const storage = serverRequire('./lib/cos_storage');
 Object.assign(storage, localStorage(profile, storage));
 const matcher = serverRequire('./lib/activity_article_photos');

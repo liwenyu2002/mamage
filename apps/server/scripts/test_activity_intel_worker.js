@@ -190,6 +190,38 @@ integration('new article reaches existing event without opening it; only review 
   assert.equal((await pool.query('SELECT COUNT(*) AS n FROM activity_intel_articles'))[0][0].n, 2);
 });
 
+integration('连续拍摄日支持大会后续报道，保留独立稿件并合并同稿异链，不套用到分场', async (pool, api) => {
+  const name = '星海计算大会';
+  await pool.query("UPDATE project_timeline_sections SET name='主会场' WHERE id=11");
+  await pool.query(`UPDATE projects SET name=?,event_date='2025-09-23' WHERE id=1;
+    INSERT INTO photos VALUES (1,1,11,'2025-09-23'),(2,1,11,'2025-09-23'),(3,1,11,'2025-09-23'),
+      (4,1,11,'2025-09-24'),(5,1,11,'2025-09-24'),(6,1,11,'2025-09-24')`, [name]);
+  const { id } = await api('/albums/1/events', { name, date: '2025-09-23' }, 201);
+  const story = (key, day, body) => ({ ...article, title: name + '现场', url: article.url + '-' + key,
+    plainText: '9月' + day + '日，' + name + '举办。' + body.repeat(50) });
+  const result = page(...Array.from({ length: 22 }, (_, i) => story('reprint-' + i, 23, '开幕致辞和报告')),
+    story(1, 23, '开幕致辞和报告'), story(2, 24, '专家交流和讨论'),
+    { ...story(3, 24, '专家交流和讨论'), title: name + '再聚首' }, story(4, 25, '隔日其他场次'));
+  const worker = createWorker({ ...options, pool, clock, pull: async () => result });
+  await worker.pump();
+  const candidates = async event => (await api('/events/' + event + '/candidates')).candidates.filter(c => c.intelId);
+  const first = await candidates(id);
+  assert.equal(first.length, 2);
+  assert.ok(first.some(item => item.reason.includes('连续拍摄日一致（2025-09-24）')));
+  assert.ok(first.every(item => !('plainText' in item) && !('captureDay' in item)));
+  await pool.query('DELETE FROM photos WHERE id=4');
+  assert.deepEqual((await candidates(id)).map(item => item.url), [article.url + '-1']);
+  await pool.query("INSERT INTO photos VALUES (7,1,11,'2025-09-24')");
+  const later = (await candidates(id)).find(item => item.url !== article.url + '-1');
+  await api('/events/' + id + '/assets', { intelId: later.intelId, version: later.version, state: 'excluded' }, 201);
+  // A reprint must remain suppressed even when its preferred URL changes.
+  await pool.query('DELETE FROM activity_intel_matches');
+  await pool.query("UPDATE activity_intel_articles SET published_at='2025-10-11' WHERE id=?", [later.intelId]);
+  assert.deepEqual((await candidates(id)).map(item => item.url), [article.url + '-1']);
+  const part = await api('/albums/1/events', { name, sectionId: 11, date: '2025-09-23' }, 201);
+  assert.deepEqual((await candidates(part.id)).map(item => item.url), [article.url + '-1']);
+});
+
 integration('late photo triggers history, reuses local reports on a new binding, never sends private metadata', async (pool, api) => {
   let now = Date.parse('2026-01-03T08:00:00+08:00');
   const sent = [];
