@@ -58,6 +58,7 @@ import { articleBodyMarkdown } from './utils/newsArticle';
 import { MAX_WECHAT_GROUP_PHOTOS } from './utils/newsImageGroups';
 import useWechatDraftRecovery from './useWechatDraftRecovery';
 import useComposerDraftQueue from './wechat/useComposerDraftQueue';
+import useComposerStyleDrawer from './wechat/useComposerStyleDrawer';
 import { createComposerHistory } from './wechat/composerHistory';
 import { layoutSampleReferences, wechatSampleReference } from './wechat/sampleReferences';
 import { IconSparkleAI, IconEditStroked, IconTrash } from './ui/icons';
@@ -221,6 +222,7 @@ function WechatComposer({ currentUser, workspaceId, initialArticle = null, activ
   const stationPhotos = useComposerStationPhotos(pickerOpen, currentUser?.id, workspaceId);
   const isMobile = useMaxWidth(768);
   const compact = useMaxWidth(520);
+  const narrowStyles = useMaxWidth(968);
   const [digestOpen, setDigestOpen] = React.useState(false);
 
   // ── 画布文档（v3 编辑主源）────────────────────────────────
@@ -618,20 +620,11 @@ function WechatComposer({ currentUser, workspaceId, initialArticle = null, activ
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // 窄屏样式抽屉是最上层 fixed 面板：支持 Esc 关闭，避免只能靠“应用样式”才能退出。
-  const closeStyleDrawer = React.useCallback(() => {
-    setLibraryOpen(false);
-    if (compact) styleToggleRef.current?.focus({ preventScroll: true });
-  }, [compact]);
-  React.useEffect(() => {
-    if (!libraryOpen) return undefined;
-    if (compact) styleCloseRef.current?.focus({ preventScroll: true });
-    const onKeyDown = event => {
-      if (event.key === 'Escape' && !event.defaultPrevented && !isComposingKey(event) && !hasOpenModal()) closeStyleDrawer();
-    };
-    document.addEventListener('keydown', onKeyDown);
-    return () => document.removeEventListener('keydown', onKeyDown);
-  }, [libraryOpen, compact, closeStyleDrawer]);
+  const closeStyleDrawer = React.useCallback(() => setLibraryOpen(false), []);
+  const styleDrawerId = React.useId();
+  const styleDrawerOpen = active && view === 'editor' && narrowStyles && libraryOpen;
+  const styleDrawer = useComposerStyleDrawer(styleDrawerOpen, Boolean(importResult || pendingStyle || aiImageOpen),
+    closeStyleDrawer, styleToggleRef, styleCloseRef);
 
   // 编辑器改动即标脏（供"保存/离开确认"判断）。整批程序化装载（载入文件/新建/复位）由 loadingRef 跳过；
   // 首帧也跳过（loadingRef 初值 true），避免挂载即被标脏。一次载入会同步 setTitle/setDoc 等多个 state，
@@ -1647,7 +1640,7 @@ function WechatComposer({ currentUser, workspaceId, initialArticle = null, activ
     <div className="wxc-canvas-toolbar">
       <div className="wxc-canvas-toolbar-left">
         {/* 窄屏打开左侧样式面板的入口 */}
-        <Button ref={styleToggleRef} size="small" className="wxc-lib-toggle-mobile" aria-expanded={libraryOpen}
+        <Button ref={styleToggleRef} size="small" className="wxc-lib-toggle-mobile" aria-expanded={libraryOpen} aria-controls={styleDrawerId}
           onClick={() => setLibraryOpen(value => !value)}>{compact ? '样式' : libraryOpen ? '收起样式面板' : '样式面板'}</Button>
         {!guided ? <Text type="secondary" className="wxc-canvas-tip">点左侧样式插入，点画布块直接编辑</Text> : null}
       </div>
@@ -1820,22 +1813,26 @@ function WechatComposer({ currentUser, workspaceId, initialArticle = null, activ
         <div className="wxc-workspace">
           {!compact ? canvasToolbar : null}
           {/* 桌面随画布吸顶，窄屏由样式面板按钮打开抽屉。 */}
-          {libraryOpen ? <div className="wxc-side-backdrop" aria-hidden="true" onClick={closeStyleDrawer} /> : null}
-          <aside className={`wxc-side-lib${libraryOpen ? ' is-open' : ''}`}>
-            <button ref={styleCloseRef} type="button" className="wxc-side-close" aria-label="关闭样式面板" onClick={closeStyleDrawer}>×</button>
-            <div className="wxc-side-toptabs" role="tablist" aria-label="面板切换">
-              {[['style', '样式'], ['album', '相册'], ['tpl', '模板'], ['fav', '收藏']].map(([key, name]) => (
-                <button
-                  key={key}
-                  type="button"
-                  role="tab"
-                  aria-selected={sideTab === key}
-                  className={`wxc-side-toptab${sideTab === key ? ' is-active' : ''}`}
-                  onClick={() => switchSideTab(key)}
-                >
-                  {name}
-                </button>
-              ))}
+          {styleDrawerOpen ? <div className="wxc-side-backdrop" aria-hidden="true" onClick={closeStyleDrawer} /> : null}
+          <aside {...styleDrawer} id={styleDrawerId} className={`wxc-side-lib${styleDrawerOpen ? ' is-open' : ''}`}
+            role={styleDrawerOpen ? 'dialog' : undefined} aria-modal={styleDrawerOpen || undefined}
+            aria-label={styleDrawerOpen ? '样式面板' : undefined}>
+            <div className="wxc-side-head">
+              <button ref={styleCloseRef} type="button" className="wxc-side-close" aria-label="关闭样式面板" onClick={closeStyleDrawer}>×</button>
+              <div className="wxc-side-toptabs" role="tablist" aria-label="面板切换">
+                {[['style', '样式'], ['album', '相册'], ['tpl', '模板'], ['fav', '收藏']].map(([key, name]) => (
+                  <button
+                    key={key}
+                    type="button"
+                    role="tab"
+                    aria-selected={sideTab === key}
+                    className={`wxc-side-toptab${sideTab === key ? ' is-active' : ''}`}
+                    onClick={() => switchSideTab(key)}
+                  >
+                    {name}
+                  </button>
+                ))}
+              </div>
             </div>
             {visitedTabs.album && (
               <div className="wxc-tabpane" style={sideTab === 'album' ? undefined : { display: 'none' }}>

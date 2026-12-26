@@ -42,6 +42,7 @@ const suites = {
   } },
   'operations': { dist: {
     'mobile-upload-browser': 'MAMAGE_WEB_DIST',
+    'wechat-style-drawer-browser': 'NAV_DIST',
     'user-access-admin-browser': 'MAMAGE_WEB_DIST',
     'import-status-recovery-browser': 'MAMAGE_WEB_DIST',
     'person-face-intent-browser': 'MAMAGE_WEB_DIST',
