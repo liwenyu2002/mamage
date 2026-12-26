@@ -6,6 +6,7 @@ const { chromium } = createRequire(path.resolve(__dirname, '../../server/package
 const root = path.resolve(__dirname, '..');
 const origin = 'http://album.test';
 const api = '/api/activity-assets/albums/8/';
+const readMatches = ['articles', 'article-photos'];
 const imageKey = 'a'.repeat(64);
 const photo = id => ({ id, originalFilename: 'IMG_' + id + '.jpg', url: '/p/' + id + '.jpg', thumbUrl: '/p/' + id + '.jpg' });
 const project = { id: 8, unitId: 11, name: '论坛', photos: [101, 102, 103, 104].map(photo) };
@@ -89,6 +90,7 @@ async function scenario(browser, app, { mobile = false, openRail = true, items =
       if (p === api + 'article-photos') {
         const reply = replies.shift();
         if (reply === undefined) errors.push('unexpected comparison');
+        if (typeof reply === 'function') return reply().then(response => route.fulfill(response));
         return route.fulfill(reply ? { json: reply } : { status: 503, json: {} });
       }
       if (p === api + 'articles/1') return route.fulfill({ json: { blocks: [
@@ -143,9 +145,12 @@ async function verifyUsage({ page, rail, usage, summary, calls, mobile }) {
   await page.keyboard.press('ArrowRight');
   await viewer.getByText('2 / 3 · 文章配图').waitFor();
   assert.equal(new URL(page.url()).searchParams.get('photoId'), '101');
+  if (!mobile) await viewer.getByRole('region', { name: '这张照片的刊用线索' }).waitFor();
   await viewer.getByRole('button', { name: '关闭', exact: true }).click();
   await sources.first().waitFor();
-  assert.deepEqual(calls, ['articles', 'article-photos']);
+  const expected = mobile ? readMatches : [...readMatches, ...readMatches];
+  assert.deepEqual(calls, expected);
+  assert.equal(await summary.getAttribute('aria-expanded'), 'true');
   await activate(sources.first());
   const reader = page.getByRole('dialog', { name: first.title });
   await reader.getByRole('button', { name: '预览本册照片：开幕合影' }).waitFor();
@@ -160,15 +165,19 @@ async function verifyUsage({ page, rail, usage, summary, calls, mobile }) {
   await activate(toggle);
   await activate(toggle);
   await summary.getByText('匹配 3 张（部分）').waitFor();
-  assert.deepEqual(calls, ['articles', 'article-photos', 'articles/1', 'articles/1/images/' + imageKey]);
+  assert.deepEqual(calls, [...expected, 'articles/1', 'articles/1/images/' + imageKey]);
 }
 
 async function main() {
   const app = await bundle();
   const browser = await chromium.launch();
   try {
-    for (const mobile of [false, true]) await scenario(browser, app, { mobile }, verifyUsage);
-    for (const mobile of [false, true]) await scenario(browser, app, { mobile }, async ({ page, summary, usage, calls }) => {
+    for (const mobile of [false, true]) await scenario(browser, app, {
+      mobile, replies: Array.from({ length: mobile ? 1 : 2 }, () => ({ matches })),
+    }, verifyUsage);
+    for (const mobile of [false, true]) await scenario(browser, app, {
+      mobile, replies: Array.from({ length: 3 }, () => ({ matches })),
+    }, async ({ page, summary, usage, calls }) => {
       await summary.getByText('匹配 3 张（部分）').waitFor();
       await summary.click();
       await usage.getByRole('button', { name: '预览本册照片：IMG_103.jpg' }).click();
@@ -178,7 +187,7 @@ async function main() {
       await panel.waitFor();
       assert.equal(await panel.getByRole('button').count(), 2);
       assert.ok(await panel.evaluate(node => node.scrollWidth <= node.clientWidth + 1));
-      assert.deepEqual(calls, ['articles', 'article-photos']);
+      assert.deepEqual(calls, [...readMatches, ...readMatches], 'Opening the inspector performs one new check');
       await panel.getByRole('button', { name: /论坛现场/ }).click();
       const reader = page.getByRole('dialog', { name: first.title });
       await reader.getByRole('img', { name: '开幕合影' }).waitFor();
@@ -198,7 +207,8 @@ async function main() {
       await viewer.getByText('3 / 3 · 文章配图').waitFor();
       await panel.getByRole('button', { name: /嘉宾访谈/ }).waitFor();
       assert.equal(await panel.getByRole('button').count(), 1);
-      assert.deepEqual(calls, ['articles', 'article-photos', 'articles/1', 'articles/1/images/' + imageKey]);
+      assert.deepEqual(calls, [...readMatches, ...readMatches, 'articles/1', 'articles/1/images/' + imageKey, ...readMatches],
+        'Returning to the inspector performs one new check, with no further reads on slide changes');
     });
     await scenario(browser, app, { mobile: true, openRail: false }, async ({ page, calls, details }) => {
       await page.locator('[data-photo-id="101"] img').first().tap();
@@ -216,14 +226,16 @@ async function main() {
       await show.tap();
       await ocr.waitFor();
       await hide.tap();
+      const reopened = page.waitForResponse(response => new URL(response.url()).pathname === '/api/photos/101');
       await show.tap();
+      await reopened;
       await ocr.waitFor();
-      assert.deepEqual(details, [{ id: 101, workspace: '11' }], '同图折叠再展开复用本次已读详情');
+      assert.deepEqual(details, Array(2).fill({ id: 101, workspace: '11' }), '同图重新展开复核一次详情');
       await viewer.getByRole('button', { name: '下一张', exact: true }).tap();
       await ocr.waitFor();
       await ocr.tap();
       await viewer.getByText('论坛 102', { exact: true }).waitFor();
-      assert.deepEqual(details, [{ id: 101, workspace: '11' }, { id: 102, workspace: '11' }]);
+      assert.deepEqual(details, [...Array(2).fill({ id: 101, workspace: '11' }), { id: 102, workspace: '11' }]);
       assert.deepEqual(calls, [], '查看详情不触发文章比对');
     });
     await scenario(browser, app, { mobile: true, openRail: false }, async ({ page, calls }) => {
@@ -240,11 +252,38 @@ async function main() {
       await viewer.getByText('部分报道尚未完成比对').waitFor();
       assert.equal(await viewer.getByRole('button', { name: /论坛现场/ }).count(), 0);
     });
+    const denied = Promise.withResolvers();
+    try {
+      await scenario(browser, app, { mobile: true, replies: [{ matches }, { matches }, () => denied.promise] },
+        async ({ page, usage, summary, calls }) => {
+          await summary.getByText('匹配 3 张（部分）').waitFor();
+          await summary.tap();
+          await usage.getByRole('button', { name: '预览本册照片：IMG_103.jpg' }).tap();
+          const viewer = page.getByRole('dialog', { name: '媒体查看器' });
+          const publication = viewer.getByRole('region', { name: '这张照片的刊用线索' });
+          const show = viewer.getByRole('button', { name: '显示信息', exact: true });
+          await show.tap();
+          await publication.waitFor();
+          await viewer.getByRole('button', { name: '隐藏信息', exact: true }).tap();
+          assert.deepEqual(calls, [...readMatches, ...readMatches]);
+          const inspecting = page.waitForRequest(request => new URL(request.url()).pathname === api + 'article-photos');
+          await show.tap();
+          await inspecting;
+          assert.equal(await publication.count(), 0, '旧匹配在复核期间不可操作');
+          denied.resolve({ status: 403, json: { error: 'FORBIDDEN' } });
+          await viewer.getByText('刊用线索暂不可用').waitFor();
+          assert.equal(await publication.count(), 0);
+          assert.equal(await usage.getByRole('button', { name: /查看匹配依据/ }).count(), 0);
+          assert.deepEqual(calls, [...readMatches, ...readMatches, ...readMatches]);
+        });
+    } finally { denied.resolve({ status: 403, json: { error: 'FORBIDDEN' } }); }
     const many = Array.from({ length: 42 }, (_, i) => photo(300 + i));
     for (const mobile of [false, true]) await scenario(browser, app, {
       mobile, photos: many, items: [{ ...first, edition: 'early' }, { ...first, id: 2, edition: 'later' }],
-      replies: [{ matches: [{ id: 1, state: 'ready', photoIds: many.map(photo => photo.id) },
-        { id: 2, state: 'ready', photoIds: [300] }] }],
+      replies: Array.from({ length: mobile ? 1 : 2 }, () => ({
+        matches: [{ id: 1, state: 'ready', photoIds: many.map(photo => photo.id) },
+          { id: 2, state: 'ready', photoIds: [300] }],
+      })),
     }, async ({ page, usage, summary, calls }) => {
       await summary.getByText('匹配 42 张').waitFor();
       await summary.click();
@@ -267,7 +306,8 @@ async function main() {
       await rows.first().getByRole('button', { name: '预览本册照片：IMG_340.jpg' }).click();
       await page.getByText('1 / 2 · 文章配图').waitFor();
       assert.equal(new URL(page.url()).searchParams.get('photoId'), '340');
-      assert.deepEqual(calls, ['articles', 'article-photos']);
+      if (!mobile) await page.getByRole('region', { name: '这张照片的刊用线索' }).waitFor();
+      assert.deepEqual(calls, mobile ? readMatches : [...readMatches, ...readMatches]);
     });
     const ready = { id: 1, state: 'ready', photoIds: [101] };
     await scenario(browser, app, {

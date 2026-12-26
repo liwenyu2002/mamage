@@ -417,6 +417,9 @@ async function verifyArticles(page, data, { width, articles }) {
   await page.keyboard.press('ArrowRight');
   await viewer.getByText(many ? '4 / 5 · 文章配图' : '2 / 2 · 文章配图').waitFor();
   assert.equal(new URL(page.url()).searchParams.get('photoId'), many ? '104' : '101');
+  if (!mobile) {
+    await viewer.getByRole('region', { name: '这张照片的刊用线索' }).waitFor();
+  }
   await button(viewer, '关闭').click();
   await toggle.click();
   assert.equal(await list.getByRole('link').count(), 0);
@@ -432,7 +435,9 @@ async function verifyArticles(page, data, { width, articles }) {
     assert.ok((await gallery.boundingBox()).width > grid.width);
   }
   assert.equal(await toggle.getAttribute('aria-expanded'), 'false');
-  assert.deepEqual(data.calls.map(item => item.path), ['/albums/8/articles', '/albums/8/article-photos']);
+  const read = ['/albums/8/articles', '/albums/8/article-photos'];
+  assert.deepEqual(data.calls.map(item => item.path), mobile ? read : [...read, ...read],
+    'Only opening the visible inspector adds one read. Flipping slides and reopening the rail reuse it.');
 }
 
 async function verifyRelatedPreviews(page, data, card) {
