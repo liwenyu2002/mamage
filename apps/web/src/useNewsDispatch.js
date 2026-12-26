@@ -22,7 +22,7 @@ function storeAfterLeaving(key, previousBatchId, update) {
 
 // A POST can finish after a platform switch. Attach it to the latest mounted
 // instance of the same draft, or merge its tracking fields into that draft only.
-export default function useNewsDispatch({ draftKey, headers, progress, snapshot, storeDraft, onNewBatch, onError, onStart }) {
+export default function useNewsDispatch({ draftKey, headers, progress, snapshot, storeDraft, flush, onNewBatch, onError, onStart }) {
   const localKey = React.useRef({});
   const key = draftKey || localKey.current;
   const receiver = React.useRef(null);
@@ -52,6 +52,7 @@ export default function useNewsDispatch({ draftKey, headers, progress, snapshot,
         onError({ error, retry, sources });
         return false;
       }
+      if (!update) return false;
       const draft = update(snapshot.current || {});
       progress.restoreBatchTracking(draft);
       if (!retry) onNewBatch();
@@ -88,12 +89,17 @@ export default function useNewsDispatch({ draftKey, headers, progress, snapshot,
     onStart();
     progress.beginSubmission(startedAt);
     try {
+      if (!flush()) throw new Error('草稿尚未保存，未提交新任务。请保留当前页面并检查草稿保存状态。');
       const receipt = await submit();
+      if (!receipt) {
+        pending.receive?.({ previousBatchId });
+        return;
+      }
       const update = build(receipt, startedAt);
       const saved = pending.receive
         ? pending.receive({ update, retry, previousBatchId })
         : storeAfterLeaving(draftKey, previousBatchId, update);
-      if (saved) receipt.acknowledge();
+      if (saved) await receipt.acknowledge().catch(() => {});
     } catch (error) {
       pending.receive?.({ error, retry, sources, previousBatchId });
     } finally {
@@ -101,8 +107,9 @@ export default function useNewsDispatch({ draftKey, headers, progress, snapshot,
     }
   }
 
+  const confirmNew = () => window.confirm('是否确认发起新的 AI 任务？新任务会另计用量，已有任务可能仍在处理。');
   const generate = (payload, generationBase) => dispatch(
-    () => startBatch(payload, headers, draftKey),
+    () => startBatch(payload, headers, draftKey, { knownReceipt: batchId, confirmNew }),
     (receipt, startedAt) => draft => ({
       ...draft, batchId: receipt.batchId, batchStatus: 'pending', generationStartedAt: startedAt,
       channelJobs: Object.fromEntries(receipt.jobs.map(({ channelKey, jobId }) =>
@@ -116,7 +123,7 @@ export default function useNewsDispatch({ draftKey, headers, progress, snapshot,
     const job = channelJobs[channelKey];
     if (!canRetryNewsJob(job) || !job.jobId || !batchId) return;
     return dispatch(
-      () => retryJob(job.jobId, headers, draftKey, job.retryCount),
+      () => retryJob(job.jobId, headers, draftKey, job.retryCount, confirmNew),
       (receipt, startedAt) => draft => ({
         ...draft, batchStatus: 'pending', generationStartedAt: startedAt,
         channelJobs: { ...draft.channelJobs, [channelKey]: { jobId: job.jobId, status: receipt.status, error: null, retryCount: receipt.retryCount ?? job.retryCount } },

@@ -1,147 +1,224 @@
 const assert = require('node:assert/strict');
-const { test } = require('node:test');
-const { randomUUID, getRandomValues } = require('node:crypto');
 const path = require('node:path');
-const vm = require('node:vm');
-const { transformFileSync } = require('@babel/core');
+const { createRequire } = require('node:module');
+const { test } = require('node:test');
 
-const utils = path.resolve(__dirname, '../src/utils');
-const code = filename => transformFileSync(path.join(utils, filename), {
-  babelrc: false, configFile: false,
-  plugins: [require.resolve('@babel/plugin-transform-modules-commonjs')],
-}).code;
-const submissionCode = code('newsSubmission.js');
-const idCode = code('clientRequestId.js');
-const scope = 'mamage.aiNewsWriter.draft.v2:7:11:press_release';
-const manuscript = { form: { sourceMaterial: '开放日现场采访'.repeat(4000), eventName: '校园开放日' },
-  selectedPhotos: [{ id: 4 }, { id: 2 }], channels: ['press_release'] };
+const root = path.resolve(__dirname, '..');
+const { chromium } = createRequire(path.join(root, '../server/package.json'))('playwright');
+const origin = 'http://news-submission.fixture';
+const scope = 'writer:7:11:press_release';
+const chatKey = 'writer:7:11:article:chat';
+const article = '学生参观校园。'.repeat(300) + '\n\n' + '随后举行讨论。'.repeat(300);
 
-function sessionStorage() {
-  const values = new Map();
-  return { values, getItem: key => values.get(key) ?? null,
-    setItem: (key, value) => values.set(key, value), removeItem: key => values.delete(key) };
+async function bundle() {
+  const { build } = await import('vite');
+  const input = path.join(root, 'src/news-submission-fixture.jsx');
+  const { output } = await build({
+    root, configFile: false, envFile: false, publicDir: false, logLevel: 'error',
+    build: { write: false, rolldownOptions: { input } },
+    plugins: [{
+      name: 'news-submission-fixture',
+      resolveId: id => id === input ? id : null,
+      load: id => id === input ? `
+        import React from 'react';
+        import { createRoot } from 'react-dom/client';
+        import NewsDraftChat from './NewsDraftChat';
+        import { startBatch } from './services/newsMatrixService';
+        import { prepareNewsSubmission } from './utils/newsSubmission';
+        const markdown = ${JSON.stringify(article)};
+        const article = { title: '活动', markdown };
+        const selection = { markdown, text: '学生参观校园。', uid: 'b-0', start: 0, end: 7 };
+        const payload = { form: { sourceMaterial: markdown }, channels: ['press_release'], selectedPhotos: [{ id: 4 }] };
+        window.prepare = prepareNewsSubmission;
+        window.start = async ({ key, knownReceipt, confirm, change, acknowledge } = {}) => {
+          window.confirmations = 0;
+          const result = await startBatch(change ? { ...payload, writingRequirements: '保留原话' } : payload,
+            { 'X-Mamage-Unit-Id': '11' }, key || '${scope}',
+            { knownReceipt, confirmNew: () => { window.confirmations++; return confirm; } });
+          if (acknowledge) await result.acknowledge();
+          return result?.batchId ?? null;
+        };
+        if (location.search === '?chat') {
+          createRoot(document.getElementById('root')).render(<NewsDraftChat article={article} selection={selection}
+            storageKey="${chatKey}" />);
+        }
+      ` : null,
+    }],
+  });
+  return {
+    entry: '/' + output.find(file => file.isEntry).fileName,
+    files: new Map(output.map(file => ['/' + file.fileName, file.code || file.source])),
+  };
 }
 
-function page(storage, crypto) {
-  const ids = { exports: {} }, submission = { exports: {} };
-  const context = vm.createContext({ crypto, TextEncoder });
-  Object.defineProperty(context, 'sessionStorage', { get: () => typeof storage === 'function' ? storage() : storage });
-  context.require = name => {
-    assert.equal(name, '../services/httpError.mjs');
-    return require(path.resolve(utils, name));
-  };
-  context.exports = ids.exports;
-  vm.runInContext(idCode, context);
-  context.require = name => {
-    assert.equal(name, './clientRequestId');
-    return ids.exports;
-  };
-  context.exports = submission.exports;
-  vm.runInContext(submissionCode, context);
-  return { ...submission.exports,
-    getNewsSubmissionId: (...args) => submission.exports.prepareNewsSubmission(...args).clientRequestId };
-}
+test('paid news submissions keep a durable, scoped request ID', { timeout: 25000 }, async t => {
+  const assets = await bundle();
+  const browser = await chromium.launch();
+  t.after(() => browser.close());
 
-test('unchanged input reuses its request ID after no response, refresh and switching scopes', () => {
-  const storage = sessionStorage();
-  const first = page(storage, { randomUUID });
-  const id = first.getNewsSubmissionId(scope, manuscript);
-  assert.equal(first.prepareNewsSubmission(scope, manuscript).replay, true);
-  assert.equal(first.getNewsSubmissionId(scope, manuscript), id);
-  for (const other of [
-    'mamage.aiNewsWriter.draft.v2:8:11:press_release',
-    'mamage.aiNewsWriter.draft.v2:7:12:press_release',
-    'mamage.aiNewsWriter.draft.v2:7:11:xiaohongshu',
-  ]) assert.notEqual(first.getNewsSubmissionId(other, manuscript), id);
-  const refreshed = page(storage, { getRandomValues });
-  assert.equal(refreshed.getNewsSubmissionId(scope, {
-    channels: manuscript.channels, selectedPhotos: manuscript.selectedPhotos,
-    form: { eventName: manuscript.form.eventName, sourceMaterial: manuscript.form.sourceMaterial },
-  }), id);
-  for (const value of storage.values.values()) {
-    assert.ok(value.length < 150);
-    assert.deepEqual(Object.keys(JSON.parse(value)).sort(), ['fingerprint', 'requestId']);
-    assert.doesNotMatch(value, /开放日|sourceMaterial|selectedPhotos/);
+  async function fixture(t, handle, search = '') {
+    const context = await browser.newContext();
+    t.after(() => context.close());
+    await context.route('**/*', route => {
+      const req = route.request(), url = new URL(req.url());
+      if (url.origin !== origin) return route.abort();
+      if (req.isNavigationRequest()) return route.fulfill({ contentType: 'text/html', body:
+        `<!doctype html><meta charset="utf-8"><div id="root"></div><script type="module" src="${assets.entry}"></script>` });
+      if (assets.files.has(url.pathname)) return route.fulfill({
+        contentType: 'application/javascript', body: assets.files.get(url.pathname),
+      });
+      return handle(route, url.pathname);
+    });
+    return async () => {
+      const page = await context.newPage();
+      page.setDefaultTimeout(4000);
+      await page.goto(origin + search);
+      await page.waitForFunction(() => window.start);
+      return page;
+    };
   }
-});
 
-test('changes and success rotate the ID, and a late receipt cannot clear a newer request', () => {
-  const storage = sessionStorage();
-  const editor = page(storage, { randomUUID });
-  const first = editor.getNewsSubmissionId(scope, manuscript);
-  const edited = { ...manuscript, selectedPhotos: [...manuscript.selectedPhotos].reverse() };
-  const second = editor.getNewsSubmissionId(scope, edited);
-  assert.notEqual(first, second);
-  editor.completeNewsSubmission(scope, first);
-  assert.equal(editor.getNewsSubmissionId(scope, edited), second);
-  editor.completeNewsSubmission(scope, second);
-  assert.equal(storage.values.size, 0);
-  const third = page(storage).getNewsSubmissionId(scope, edited);
-  assert.notEqual(third, second);
-  assert.match(third, /^request-/);
-});
+  await t.test('lost response, simultaneous tabs and stale tabs after acknowledgement share one billable request', async t => {
+    const jobs = new Map(), ids = [];
+    const open = await fixture(t, route => {
+      const id = route.request().postDataJSON().clientRequestId;
+      ids.push(id);
+      if (!jobs.has(id)) jobs.set(id, jobs.size + 1);
+      if (ids.length === 1) return route.abort('internetdisconnected');
+      return route.fulfill({ status: 202, json: {
+        batchId: jobs.get(id), jobs: [{ jobId: jobs.get(id), channelKey: 'press_release' }],
+      } });
+    });
+    const [a, b, c] = await Promise.all([open(), open(), open()]);
+    await assert.rejects(a.evaluate(() => window.start()));
+    assert.deepEqual(await Promise.all([
+      b.evaluate(() => window.start({ acknowledge: true })),
+      c.evaluate(() => window.start()),
+    ]), [1, 1]);
+    assert.equal(await a.evaluate(() => window.start()), 1);
+    assert.equal(new Set(ids).size, 1);
+    assert.equal(await b.evaluate(() => window.start({ knownReceipt: 1 })), null);
+    assert.equal(await c.evaluate(() => window.start({ change: true })), null);
+    assert.equal(jobs.size, 1);
+    assert.equal(await b.evaluate(() => window.start({ knownReceipt: 1, confirm: true })), 2);
+    assert.equal(await a.evaluate(() => window.start({ key: 'writer:8:11:press_release' })), 3);
+    assert.equal(await a.evaluate(() => window.start({ key: 'writer:7:12:press_release' })), 4);
+    assert.equal(jobs.size, 4);
 
-test('storage access denied falls back to page memory on HTTP without crypto', () => {
-  const editor = page(() => { throw new Error('SecurityError'); });
-  const first = editor.getNewsSubmissionId(scope, manuscript);
-  assert.match(first, /^request-/);
-  assert.equal(editor.getNewsSubmissionId(scope, manuscript), first);
-  editor.completeNewsSubmission(scope, first);
-  assert.notEqual(editor.getNewsSubmissionId(scope, manuscript), first);
-});
+    const records = await a.evaluate(async () => {
+      const db = await new Promise(resolve => {
+        const opening = indexedDB.open('mamage-ai-submissions', 1);
+        opening.onsuccess = () => resolve(opening.result);
+      });
+      return new Promise(resolve => {
+        const read = db.transaction('receipts').objectStore('receipts').getAll();
+        read.onsuccess = () => { db.close(); resolve(read.result); };
+      });
+    });
+    assert.doesNotMatch(JSON.stringify(records), /学生|sourceMaterial|channels|selectedPhotos/);
+  });
 
-test('a temporary write failure does not reuse the stale persisted ID', () => {
-  const backing = sessionStorage();
-  const editor = page(backing, { getRandomValues });
-  const first = editor.getNewsSubmissionId(scope, manuscript);
-  const originalSet = backing.setItem;
-  backing.setItem = () => { throw new Error('QuotaExceededError'); };
-  const edited = { ...manuscript, writingRequirements: '保留当事人的原话' };
-  const second = editor.getNewsSubmissionId(scope, edited);
-  assert.notEqual(second, first);
-  assert.equal(editor.getNewsSubmissionId(scope, edited), second);
-  assert.equal(JSON.parse(backing.values.values().next().value).requestId, first);
-  backing.setItem = originalSet;
-  assert.equal(editor.getNewsSubmissionId(scope, edited), second);
-  assert.equal(page(backing).getNewsSubmissionId(scope, edited), second);
-});
+  await t.test('first clicks race safely and a legacy retry retains its original expected version', async t => {
+    const open = await fixture(t, route => route.abort());
+    const [a, b] = await Promise.all([open(), open()]);
+    const prepare = page => page.evaluate(() => window.prepare('scope:race', { source: '内容' }));
+    const results = await Promise.all([prepare(a), prepare(b)]);
+    assert.equal(results[0].clientRequestId, results[1].clientRequestId);
+    assert.equal(results.filter(result => result.replay).length, 1);
+    const old = await a.evaluate(() => {
+      sessionStorage.setItem('mamage.news-submission.v1:scope:retry', JSON.stringify({
+        fingerprint: 'af63ac4c86019afc', requestId: 'legacy-receipt', expectedRetryCount: 0,
+      }));
+      return window.prepare('scope:retry', 1, { expectedRetryCount: 4 });
+    });
+    assert.deepEqual(old, { clientRequestId: 'legacy-receipt', expectedRetryCount: 0, replay: true });
+    assert.deepEqual(await b.evaluate(() => window.prepare('scope:retry', 1, { expectedRetryCount: 4 })), old);
+  });
 
-test('failed removal suppresses the completed ID, including after storage recovers', () => {
-  const backing = sessionStorage();
-  const editor = page(backing, { randomUUID });
-  const first = editor.getNewsSubmissionId(scope, manuscript);
-  const originalRemove = backing.removeItem;
-  backing.removeItem = () => { throw new Error('SecurityError'); };
-  editor.completeNewsSubmission(scope, first);
-  backing.removeItem = originalRemove;
-  assert.notEqual(editor.getNewsSubmissionId(scope, manuscript), first);
-});
+  await t.test('blocked shared storage stops before any batch POST', async t => {
+    const posts = [];
+    const open = await fixture(t, route => { posts.push(route.request().url()); return route.abort(); });
+    const page = await open();
+    await page.evaluate(() => { indexedDB.open = () => { throw new DOMException('full', 'QuotaExceededError'); }; });
+    await assert.rejects(page.evaluate(() => window.start()), /无法保存 AI 请求回执/);
+    assert.deepEqual(posts, []);
+  });
 
-test('invalid stored records or missing scopes cannot reuse a request ID', () => {
-  const backing = sessionStorage();
-  const editor = page(backing, { randomUUID });
-  const first = editor.getNewsSubmissionId(scope, manuscript);
-  const key = backing.values.keys().next().value;
-  backing.setItem(key, '{broken');
-  assert.notEqual(editor.getNewsSubmissionId(scope, manuscript), first);
-  assert.notEqual(editor.getNewsSubmissionId(null, manuscript), editor.getNewsSubmissionId(null, manuscript));
-  assert.equal(backing.values.size, 1);
-});
+  await t.test('changing accounts while acquiring an intent stops before the POST', async t => {
+    const posts = [];
+    const open = await fixture(t, route => { posts.push(route.request().url()); return route.abort(); });
+    const page = await open();
+    await page.evaluate(() => {
+      localStorage.setItem('mamage_jwt_token', 'fixture-account-7');
+      const openDB = indexedDB.open.bind(indexedDB);
+      indexedDB.open = (...args) => {
+        const opening = openDB(...args);
+        opening.addEventListener('success', () => localStorage.setItem('mamage_jwt_token', 'fixture-account-8'), { once: true });
+        return opening;
+      };
+    });
+    await assert.rejects(page.evaluate(() => window.start()), /登录账号已切换/);
+    assert.deepEqual(posts, []);
+  });
 
-test('replaying an unacknowledged retry reuses its original version, including zero or legacy absence', () => {
-  for (const count of [undefined, 0, 3]) {
-    const storage = sessionStorage();
-    const key = scope + ':retry:904';
-    const job = { jobId: '904' };
-    const original = page(storage, { randomUUID }).prepareNewsSubmission(key, job, count);
-    const reopened = page(storage, { randomUUID });
-    const retry = reopened.prepareNewsSubmission(key, job, 4);
-    assert.equal(retry.clientRequestId, original.clientRequestId);
-    assert.equal(retry.expectedRetryCount, count);
-    assert.equal(retry.replay, true);
-    reopened.completeNewsSubmission(key, retry.clientRequestId);
-    const next = reopened.prepareNewsSubmission(key, job, 4);
-    assert.notEqual(next.clientRequestId, original.clientRequestId);
-    assert.equal(next.expectedRetryCount, 4);
-  }
+  await t.test('long revision cannot POST with a full draft store and recovers a lost POST via its original ID', async t => {
+    const posts = [], reads = [];
+    let statusUnavailable = false;
+    const open = await fixture(t, (route, url) => {
+      if (route.request().method() === 'POST') {
+        posts.push(route.request().postDataJSON());
+        return route.abort('internetdisconnected');
+      }
+      reads.push(url);
+      return statusUnavailable ? route.fulfill({ status: 503, json: {} })
+        : route.fulfill({ json: { status: 'pending' } });
+    }, '?chat');
+    const page = await open();
+    await page.evaluate(key => {
+      const setItem = Storage.prototype.setItem;
+      Storage.prototype.setItem = function (name, value) {
+        if (this === localStorage && name === key) throw new DOMException('full', 'QuotaExceededError');
+        setItem.call(this, name, value);
+      };
+      window.allowDraftWrites = () => { Storage.prototype.setItem = setItem; };
+    }, chatKey);
+    const instruction = page.getByRole('textbox', { name: '改稿要求' });
+    const send = page.getByRole('button', { name: '发送', exact: true });
+    await instruction.fill('请润色这句话');
+    await send.click();
+    await page.getByText('无法保存改稿进度', { exact: false }).waitFor();
+    assert.equal(await instruction.inputValue(), '请润色这句话');
+    assert.equal(posts.length, 0);
+    await page.evaluate(() => window.allowDraftWrites());
+    await send.click();
+    await page.waitForFunction(key => JSON.parse(localStorage.getItem(key))?.pending, chatKey);
+    await page.getByRole('button', { name: '重试改稿任务' }).waitFor();
+    assert.equal(posts.length, 1);
+    await page.reload();
+    await page.getByText('后台改稿中').waitFor();
+    statusUnavailable = true;
+    const reopened = await open();
+    await reopened.getByText('后台改稿中').waitFor();
+    assert.equal(posts.length, 1);
+    assert.ok(reads.length >= 1);
+    assert.ok(reads.every(url => url.endsWith('/' + posts[0].clientRequestId)));
+
+    const retry = reopened.getByRole('button', { name: '重试改稿任务' });
+    await retry.waitFor();
+    await retry.click();
+    await retry.waitFor();
+    assert.equal(posts.length, 2);
+    assert.equal(posts[0].clientRequestId, posts[1].clientRequestId);
+    reopened.once('dialog', dialog => dialog.dismiss());
+    const newTask = reopened.getByRole('button', { name: '另发新任务' });
+    await newTask.click();
+    // Cancelling confirmation leaves the previous intent in place.
+    await retry.waitFor();
+    assert.equal(posts.length, 2);
+    reopened.once('dialog', dialog => dialog.accept());
+    await newTask.click();
+    await retry.waitFor();
+    assert.equal(posts.length, 3);
+    assert.notEqual(posts[0].clientRequestId, posts[2].clientRequestId);
+  });
 });

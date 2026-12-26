@@ -188,7 +188,7 @@ test('editor jobs retain their polling and receipt recovery behavior', { timeout
     await entered.promise;
     await page.getByRole('button', { name: '切组' }).evaluate(button => button.click());
     await page.locator('button[data-scope="2"]').waitFor();
-    await page.waitForFunction(() => localStorage.getItem('group-2:chat'));
+    assert.equal(await page.evaluate(() => localStorage.getItem('group-2:chat')), null);
     await page.getByText('后台改稿中').waitFor({ state: 'detached' });
     reply.resolve();
     await responded.promise;

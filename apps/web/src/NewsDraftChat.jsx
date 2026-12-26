@@ -1,5 +1,6 @@
 import React from 'react';
-import { createClientRequestId } from './utils/clientRequestId';
+import { prepareNewsSubmission, completeNewsSubmission } from './utils/newsSubmission';
+import { assertCurrentSession, getToken, sessionHeaders } from './services/sessionToken';
 import { Button, TextArea } from './ui';
 import { IconSparkleAI, IconClose } from './ui/icons';
 import { request } from './services/request';
@@ -14,17 +15,18 @@ import PreviewBody from './ui/PreviewBody';
 export const NewsRevisionEnvironment = React.createContext('api');
 function read(key, execution) {
   try {
-    const saved = key ? JSON.parse(localStorage.getItem(key) || 'null') || {} : {};
-    if (saved.execution === execution) return saved;
+    const raw = key ? localStorage.getItem(key) : null;
+    const saved = JSON.parse(raw) || {};
+    if (saved.execution === execution) return { ...saved, raw };
     if (key && (saved.pending || saved.proposal)) localStorage.setItem(`${key}:before-execution-scope`, JSON.stringify(saved));
-  } catch { /* A stale suggestion must never prevent opening the manuscript. */ }
-  return {};
+    return { raw };
+  } catch { return {}; }
 }
 function proposalPreview(markdown) {
   return DOMPurify.sanitize(parseNewsMarkdown(markdown), { FORBID_TAGS: ['img'], RETURN_DOM_FRAGMENT: true });
 }
 
-export default function NewsDraftChat({ article, storageKey, disabled, onApply, selection, onHighlightChange }) {
+export default function NewsDraftChat({ article, storageKey, headers, disabled, onApply, selection, onHighlightChange }) {
   const execution = React.useContext(NewsRevisionEnvironment);
   const [initial] = React.useState(() => read(storageKey, execution));
   const [pending, setPending] = React.useState(initial.pending || null);
@@ -43,6 +45,10 @@ export default function NewsDraftChat({ article, storageKey, disabled, onApply, 
   const [submitting, setSubmitting] = React.useState(false);
   const [epoch, setEpoch] = React.useState(0);
   const busy = React.useRef(false);
+  const savedRaw = React.useRef(initial.raw);
+  const settled = React.useRef(null);
+  const knownReceipt = React.useRef(initial.pending ? null : initial.context?.clientRequestId);
+  const receiptKey = storageKey && `${storageKey}:revision:${execution}`;
   const alive = React.useRef(true);
   const current = proposal && contentSignature(article) === contentSignature(proposal.base);
   const working = React.useMemo(() => current ? { ...article, title: proposal.title, markdown: proposal.markdown } : article, [article, current, proposal]);
@@ -111,25 +117,38 @@ export default function NewsDraftChat({ article, storageKey, disabled, onApply, 
     };
   }, [open, place]);
   React.useLayoutEffect(() => { if (open) place(); }, [open, anchor, place]);
-  React.useEffect(() => { alive.current = true; return () => { alive.current = false; }; }, []);
+  React.useLayoutEffect(() => { alive.current = true; return () => { alive.current = false; }; }, []);
   const remember = React.useCallback(value => {
-    if (!storageKey) return;
+    if (!storageKey) return false;
     try {
-      localStorage.setItem(storageKey, JSON.stringify({ version: 2, execution, ...value }));
+      if (localStorage.getItem(storageKey) !== savedRaw.current) throw new Error('Draft changed');
+      const raw = JSON.stringify({ version: 2, execution, ...value });
+      localStorage.setItem(storageKey, raw);
+      savedRaw.current = raw;
       setStorageFailed(false);
+      return true;
     } catch {
       setStorageFailed(true);
+      return false;
     }
   }, [storageKey, execution]);
   React.useEffect(() => {
-    if (!pending) remember({ proposal, context, question });
-  }, [pending, proposal, context, question, remember]);
+    if (pending || (!proposal && !context && !question && !settled.current)) return;
+    if (remember({ proposal, context, question }) && settled.current) {
+      const id = settled.current;
+      knownReceipt.current = id;
+      settled.current = null;
+      completeNewsSubmission(receiptKey, id, id).catch(() => {});
+    }
+  }, [pending, proposal, context, question, receiptKey, remember]);
   React.useEffect(() => {
     if (!pending || submitting) return undefined;
     return pollEditorJob(`/api/wechat-compositions/revision/${pending.clientRequestId}`, {
+      headers,
       onResult(result) {
         const plan = result?.plan;
         if (!plan) return false;
+        settled.current = pending.clientRequestId;
         if (plan.questions?.length) {
           setQuestion(plan.questions.join('\n'));
           setPending(null); setProposal(null); setError(''); return true;
@@ -147,30 +166,58 @@ export default function NewsDraftChat({ article, storageKey, disabled, onApply, 
           continuationTarget, continuationError });
         setPending(null); setError(''); return true;
       },
-      onFailed(error) { setError(error || '改稿未完成，原稿已保留'); setPending(null); },
+      onFailed(error) {
+        settled.current = pending.clientRequestId;
+        setError(error || '改稿未完成，原稿已保留');
+        setPending(null);
+      },
       onForbidden: () => setError('无法读取此账号或空间的改稿任务'),
       onMissingReceipt: () => setError('任务尚未确认，可重试提交同一条要求'),
       onError: () => setError('正在重新连接，原稿已保留'),
     });
-  }, [pending, epoch, submitting]);
-  const submit = async snapshot => {
+  }, [pending, epoch, headers, submitting]);
+  const submit = async (snapshot, newIntent = false) => {
     if (busy.current || disabled) return;
     busy.current = true; setSubmitting(true); setError('');
+    const token = getToken();
     try {
-      // Persist before sending so a reload can recover the same idempotent request.
-      remember({ pending: snapshot });
-      setPending(snapshot); setProposal(null); setContext(snapshot); setQuestion('');
-      await request('/api/wechat-compositions/revision', { method: 'POST', data: {
-        source: snapshot.source, instruction: snapshot.instruction, clientRequestId: snapshot.clientRequestId,
+      const data = {
+        source: snapshot.source, instruction: snapshot.instruction,
         mode: snapshot.mode || 'custom', target: snapshot.target || null, originalSelection: snapshot.originalSelection || null, conversation: snapshot.conversation || [],
         form: { ...snapshot.base.formValues, confirmedParticipantNames: snapshot.base.participantChips || [] }, interviewText: snapshot.base.interviewText || '',
         selectedPhotos: revisionPhotoReferences(snapshot.working || snapshot.base),
-      } });
-      if (alive.current) setEpoch(value => value + 1);
+      };
+      const intent = await prepareNewsSubmission(receiptKey, data, {
+        knownReceipt: knownReceipt.current,
+        previousRequestId: snapshot.clientRequestId,
+        replaceRequestId: newIntent ? snapshot.clientRequestId : undefined,
+        confirmNew: () => alive.current && token === getToken() && (newIntent || !snapshot.clientRequestId) &&
+          window.confirm('是否确认发起新的 AI 改稿？新任务会另计用量，已有任务可能仍在处理。'),
+      });
+      if (!intent || !alive.current) return;
+      assertCurrentSession(token);
+      if (!newIntent && snapshot.clientRequestId && intent.clientRequestId !== snapshot.clientRequestId) {
+        setError('这份稿件的改稿任务已在其他页面变更，请重新打开草稿。');
+        return;
+      }
+      const next = { ...snapshot, clientRequestId: intent.clientRequestId };
+      // Keep the existing draft recovery snapshot durable before any network write.
+      if (!remember({ pending: next })) {
+        setError('无法保存改稿进度。请重新打开草稿，或释放浏览器存储后重试。');
+        return;
+      }
+      setPending(next); setProposal(null); setContext(next); setQuestion(''); setInstruction('');
+      await request('/api/wechat-compositions/revision', {
+        method: 'POST', headers: sessionHeaders(token, headers), data: { ...data, clientRequestId: next.clientRequestId },
+      });
+      if (alive.current && token === getToken()) setEpoch(value => value + 1);
     } catch (failure) {
-      if (alive.current) {
+      if (alive.current && token === getToken()) {
         setError(failure.message || '暂未确认改稿任务，原稿已保留');
-        if (failure.status && failure.status < 500) setPending(null);
+        if ([400, 413, 422].includes(failure.status)) {
+          setPending(null);
+          setInstruction(snapshot.instruction);
+        }
       }
     } finally { busy.current = false; if (alive.current) setSubmitting(false); }
   };
@@ -200,9 +247,7 @@ export default function NewsDraftChat({ article, storageKey, disabled, onApply, 
       const snapshot = { base: article, working: sourceArticle === article ? undefined : sourceArticle, source: fullSource, instruction: instruction.trim() || (followUp ? actionLabel : ''), mode: requestMode, target, originalSelection,
         highlight: followUp ? proposal.highlight : answering ? context.highlight : selection,
         anchor, label: followUp ? proposal.label : answering ? context.label : selection?.text ? `已选 ${selection.ranges?.length || 1} 段 · ${selection.text.length} 字` : '当前段落',
-        conversation,
-        clientRequestId: createClientRequestId() };
-      setInstruction('');
+        conversation };
       submit(snapshot);
     } catch (failure) { setError(failure.message); }
   };
@@ -226,7 +271,10 @@ export default function NewsDraftChat({ article, storageKey, disabled, onApply, 
     {question ? <p className="news-chat-question" role="status">{question}</p> : null}
     {error ? <p className="news-input-error" role="alert">{error}</p> : null}
     {storageFailed && <p className="news-input-error" role="status">浏览器未能保存这次改稿，离开页面前请先采用或复制建议。</p>}
-    {pending && error ? <Button size="small" disabled={submitting || disabled} onClick={() => submit(pending)}>重试改稿任务</Button> : null}
+    {pending && error ? <>
+      <Button size="small" disabled={submitting || disabled} onClick={() => submit(pending)}>重试改稿任务</Button>
+      <Button size="small" theme="borderless" disabled={submitting || disabled} onClick={() => submit(pending, true)}>另发新任务</Button>
+    </> : null}
     {proposal && scope === 'proposal' ? <div className="news-chat-proposal">
       <div className="news-chat-proposal-preview" aria-label="修改建议">
         {(proposal.changes || [{ text: proposal.markdown }]).map((change, index) => <div key={index} className="news-chat-comparison">

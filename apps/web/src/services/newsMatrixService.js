@@ -2,6 +2,7 @@
 // AI 创作矩阵服务层：渠道元数据常量 + 批次生成/轮询/重试。
 // 全部走 services/request（自带 token 头 + JSON 序列化），与后端 /api/ai/news/* 契约对齐。
 import { request } from './request';
+import { assertCurrentSession, getToken, sessionHeaders } from './sessionToken';
 import { prepareNewsSubmission, completeNewsSubmission } from '../utils/newsSubmission';
 import { imageFileFromResponse } from '../utils/imageFile';
 
@@ -16,35 +17,36 @@ const DEFAULT_CHANNEL_KEYS = CHANNELS
   .filter((c) => Array.isArray(c.defaultFor) && c.defaultFor.includes('campus'))
   .map((c) => c.key);
 
-// Keep a request key across a lost response and only retire it after the editor has
-// recorded the receipt. An explicit retry is a different intent from the batch POST.
-async function submitNewsRequest({ path, data, identity = data, headers, key, valid, retryCount }) {
-  const { clientRequestId, replay, expectedRetryCount } = prepareNewsSubmission(key, identity, retryCount);
-  const acknowledge = () => completeNewsSubmission(key, clientRequestId);
-  try {
-    const receipt = await request(path, {
-      method: 'POST', data: { ...data, clientRequestId, expectedRetryCount }, headers, timeoutMs: 60000,
-    });
-    if (!valid(receipt)) throw new Error('未收到完整的写稿回执，请重试');
-    return { ...receipt, replay, acknowledge };
-  } catch (error) {
-    if (error.status >= 400 && error.status < 500 && ![408, 429].includes(error.status)) acknowledge();
-    throw error;
-  }
+// Keep the same ID through a lost response, including from another tab.
+async function submitNewsRequest({ path, data, identity = data, headers, key, valid, retryCount, knownReceipt, confirmNew }) {
+  const token = getToken();
+  const intent = await prepareNewsSubmission(key, identity, {
+    expectedRetryCount: retryCount, knownReceipt,
+    confirmNew: () => token === getToken() && confirmNew?.(),
+  });
+  if (!intent) return null;
+  assertCurrentSession(token);
+  const { clientRequestId, replay, expectedRetryCount } = intent;
+  const receipt = await request(path, {
+    method: 'POST', data: { ...data, clientRequestId, expectedRetryCount }, headers: sessionHeaders(token, headers), timeoutMs: 60000,
+  });
+  assertCurrentSession(token);
+  if (!valid(receipt)) throw new Error('未收到完整的写稿回执，请重试');
+  return { ...receipt, replay, acknowledge: () => completeNewsSubmission(key, clientRequestId, receipt.batchId || receipt.jobId) };
 }
 
-function startBatch(payload, headers, draftKey) {
+function startBatch(payload, headers, draftKey, { knownReceipt, confirmNew } = {}) {
   return submitNewsRequest({
-    path: '/api/ai/news/generate/batch', data: payload, headers, key: draftKey,
+    path: '/api/ai/news/generate/batch', data: payload, headers, key: draftKey, knownReceipt, confirmNew,
     valid: receipt => receipt?.batchId && Array.isArray(receipt.jobs) && receipt.jobs.length > 0 &&
       receipt.jobs.every(job => job?.jobId && job.channelKey),
   });
 }
 
-function retryJob(jobId, headers, draftKey, expectedRetryCount) {
+function retryJob(jobId, headers, draftKey, expectedRetryCount, confirmNew) {
   return submitNewsRequest({
     path: `/api/ai/news/jobs/${encodeURIComponent(jobId)}/retry`,
-    identity: { jobId: String(jobId) }, retryCount: expectedRetryCount, data: {}, headers,
+    identity: { jobId: String(jobId) }, retryCount: expectedRetryCount, data: {}, headers, confirmNew,
     key: draftKey ? `${draftKey}:retry:${jobId}` : undefined,
     valid: receipt => String(receipt?.jobId) === String(jobId) && Boolean(receipt?.status),
   });

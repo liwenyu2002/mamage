@@ -264,7 +264,7 @@ const NewsWriter = ({ activityIntent, incoming, onDismiss, onTransfer, initialCh
   const { batchId, batchStatus, channelJobs, generationStartedAt, trackingError, generationBaseRef,
     restoreBatchTracking, reconnect, revalidating } = progress;
   const { isGenerating, isSubmitting, generate, retryChannel } = useNewsDispatch({
-    draftKey: DRAFT_STORAGE_KEY, headers: scopeHeaders, progress, snapshot: draftSnapshotRef, storeDraft,
+    draftKey: DRAFT_STORAGE_KEY, headers: scopeHeaders, progress, snapshot: draftSnapshotRef, storeDraft, flush,
     onStart: () => setSourceFailure(null),
     onNewBatch: () => setResults(previous => ({ ...previous, pendingResults: {}, processedJobIds: [] })),
     onError: handleSubmissionError,
@@ -1232,7 +1232,7 @@ const NewsWriter = ({ activityIntent, incoming, onDismiss, onTransfer, initialCh
                     {activeContent.markdownText && !capabilities.generationDisabled && ['wechat_article', 'press_release', 'report_brief'].includes(activeChannelKey) ? <NewsDraftChat
                         key={`${DRAFT_STORAGE_KEY}:${activeChannelKey}:chat`} article={articleSnapshot} disabled={isGenerating} selection={editSelection}
                         onHighlightChange={setEditHighlight}
-                        storageKey={DRAFT_STORAGE_KEY ? `${DRAFT_STORAGE_KEY}:${activeChannelKey}:chat` : null}
+                        storageKey={DRAFT_STORAGE_KEY ? `${DRAFT_STORAGE_KEY}:${activeChannelKey}:chat` : null} headers={scopeHeaders}
                         onApply={(proposal) => updateChannelContent(activeChannelKey, (base) => {
                           if (base.markdownText !== proposal.base.markdown || (base.title || '') !== proposal.base.title) return base;
                           return { ...base, title: proposal.title, markdownText: proposal.markdown, generatedHtml: '', factCheck: null };
