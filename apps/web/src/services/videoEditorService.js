@@ -167,8 +167,8 @@ async function deleteVideoProject(id) {
   return videoRequest(`/video-projects/${id}`, { method: 'DELETE' });
 }
 
-async function startVideoRender(projectId, options = {}, headers) {
-  return videoRequest(`/video-projects/${projectId}/render`, { method: 'POST', data: options, headers });
+async function startVideoRender(projectId, options = {}, headers, signal) {
+  return videoRequest(`/video-projects/${projectId}/render`, { method: 'POST', data: options, headers, signal, timeoutMs: 25000 });
 }
 
 async function getVideoRender(jobId, headers) {

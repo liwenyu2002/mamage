@@ -507,7 +507,7 @@ test('editor exports mixed album footage and recovers playback and separate plat
             source_kind: 'production',
           }))),
         });
-        return route.fulfill({ json: { job: { id: '1', status: 'completed', progress: 100, outputUrl: '/album-portrait.mp4',
+        return route.fulfill({ json: { job: { id: '1', projectId: '1', status: 'completed', progress: 100, outputUrl: '/album-portrait.mp4',
           stage: result.captionWarning || '字幕已烧录，可选字幕轨已保留',
         } } });
       }

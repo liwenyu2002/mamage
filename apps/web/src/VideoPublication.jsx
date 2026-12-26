@@ -1,5 +1,6 @@
 import React from 'react';
 import { Modal, Toast } from './ui';
+import VideoEditorModal from './VideoEditorModal';
 import { copyText } from './utils/clipboard';
 import { formatVideoSemanticTime } from './utils/videoTime';
 import { collectVideoPublicationEvidence, initialVideoPublicationDraft, videoPublicationPlatforms as platforms,
@@ -218,7 +219,7 @@ export default function VideoPublication({ storageKey, offsets, sources, spokenC
     return copy(value, message);
   }
 
-  return <Modal visible title="发布文案" width={620} onCancel={close} okText={isXiaohongshu ? '复制正文与话题' : '复制文案'}
+  return <VideoEditorModal visible title="发布文案" width={620} onCancel={close} okText={isXiaohongshu ? '复制正文与话题' : '复制文案'}
     okButtonProps={{ disabled: !output }}
     onOk={() => copyDraft(output, isXiaohongshu ? '已复制小红书正文与话题' : `已复制${platforms[platform]}文案`)}>
     <div className="ve-publication">
@@ -333,5 +334,5 @@ export default function VideoPublication({ storageKey, offsets, sources, spokenC
         </li>)}</ul>
       </details>}
     </div>
-  </Modal>;
+  </VideoEditorModal>;
 }

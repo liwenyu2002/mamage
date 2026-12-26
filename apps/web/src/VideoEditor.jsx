@@ -3,6 +3,8 @@ import { workspaceHeaders } from './utils/workspaceHeaders.mjs';
 import { getVideoTranscript } from '../../server/lib/editor_shared/videoEvidence.mjs';
 import { prepareRoughCutSources } from '../../server/lib/editor_shared/roughCutSources.mjs';
 import VideoTrackEditor from './VideoTrackEditor';
+import VideoSourceReconnect from './VideoSourceReconnect';
+import { canReconnectVideoSource, videoSourceIdentity } from './utils/videoSourceIdentity.mjs';
 import { buildOffsets, captionRange, clamp, clipDuration, clipFraming, isCaptionAtTail, renderLimitMessage, tailCaptionRange, timelineDuration, timelineItemIndex, trackClips, transcriptCaptions, videoCanvas, videoCaptionSegments } from '../../server/lib/editor_shared/videoTimeline.mjs';
 import VideoPreview from './VideoPreview';
 import useVideoRenderHistory from './useVideoRenderHistory';
@@ -10,6 +12,7 @@ import VideoRenderPublications from './VideoRenderPublications';
 import { changedCreationReceipt, createClientRequestId } from './utils/clientRequestId';
 import { downloadBlob } from './utils/downloadBlob.js';
 import { promoteVideoPublicationDraft, videoPublicationKey } from './utils/videoPublicationDraft.mjs';
+import { useVideoRenderSubmission } from './hooks/useVideoRenderSubmission';
 import { videoCutFingerprint, videoRenderHistoryKey, readVideoRenderHistory, rememberVideoRender } from './utils/videoDeliveryVersion.mjs';
 import { mapConcurrent } from '../../server/lib/editor_shared/mapConcurrent.mjs';
 import { getMediaThumbnail, getMediaKind } from './utils/photoMedia';
@@ -32,7 +35,6 @@ import {
   createVideoProject,
   getVideoProject,
   updateVideoProject,
-  startVideoRender,
   getVideoRender,
   cancelVideoRender,
   listProductionProjectMedia,
@@ -242,6 +244,11 @@ function serializableProject(project) {
   };
 }
 
+function hasUnsyncedTimelineMedia({ clips, audioClips, sources }) {
+  const synced = new Set(sources.filter(source => source.assetId || source.productionPhotoId).map(source => source.id));
+  return [...clips, ...audioClips].some(clip => !isBlankClip(clip) && !synced.has(clip.sourceId));
+}
+
 function projectFingerprint(project) {
   const snapshot = { ...project };
   delete snapshot.updatedAt;
@@ -270,6 +277,10 @@ function ScopedVideoEditor({ userId, workspaceId, IncomingPublication, incoming,
 
   const previewRef = React.useRef(null);
   const fileInputRef = React.useRef(null);
+  const reconnectInputRef = React.useRef(null);
+  const reconnectTarget = React.useRef(null);
+  const readingFiles = React.useRef(null);
+  const [reconnectPrompt, setReconnectPrompt] = React.useState(null);
   const sourcesRef = React.useRef([]);
   const [projectName, setProjectName] = React.useState('未命名视频工程');
   const [sources, setSources] = React.useState([]);
@@ -337,6 +348,9 @@ function ScopedVideoEditor({ userId, workspaceId, IncomingPublication, incoming,
   const [future, setFuture] = React.useState([]);
   const projectIdRef = React.useRef(null);
   const savePromiseRef = React.useRef(null);
+  const { submit: submitRender, pending: pendingRender } = useVideoRenderSubmission(
+    videoRenderHistoryKey(userId, workspaceId, projectId));
+  const renderSubmission = React.useRef(null);
   const lastServerFingerprintRef = React.useRef('');
   const autoSaveMountedRef = React.useRef(false);
   const skipAutoSaveRef = React.useRef(false);
@@ -357,6 +371,8 @@ function ScopedVideoEditor({ userId, workspaceId, IncomingPublication, incoming,
     setAiBusy(false); setProjectImportBusy(false); setUploadingCount(0);
     setProjectPickerOpen(false); setProjectSearch(''); setIsPlaying(false); setTrackEdit(null); setTranscriptId(null); setCaptionDraft('');
     setPublicationScope(null);
+    setReconnectPrompt(null);
+    reconnectTarget.current = null;
     setRestoredPlayback(null);
     for (const source of sourcesRef.current) if (source.url?.startsWith('blob:')) URL.revokeObjectURL(source.url);
     skipAutoSaveRef.current = synced ? 'saved' : 'local';
@@ -470,12 +486,9 @@ function ScopedVideoEditor({ userId, workspaceId, IncomingPublication, incoming,
   const spokenCaptions = React.useMemo(() => transcriptCaptions(offsets), [offsets]);
   const previewCaptions = React.useMemo(() => videoCaptionSegments(captions, spokenCaptions, duration), [captions, spokenCaptions, duration]);
   const renderLimit = React.useMemo(() => renderLimitMessage({ clips, audioClips, captions }), [clips, audioClips, captions]);
-  const hasUnrenderableClips = React.useMemo(() => [...clips, ...audioClips].some((clip) => {
-    if (isBlankClip(clip)) return false;
-    const source = sources.find((item) => item.id === clip.sourceId);
-    return !source || !(source.assetId || source.productionPhotoId);
-  }), [clips, audioClips, sources]);
-  const selectedClip = React.useMemo(() => clips.find((clip) => clip.id === selectedClipId) || null, [clips, selectedClipId]);
+  const hasUnrenderableClips = React.useMemo(() => hasUnsyncedTimelineMedia({ clips, audioClips, sources }), [clips, audioClips, sources]);
+  const selectedClipIndex = React.useMemo(() => clips.findIndex(clip => clip.id === selectedClipId), [clips, selectedClipId]);
+  const selectedClip = clips[selectedClipIndex] || null;
   const activeInfo = offsets[Math.max(0, timelineItemIndex(offsets, playhead))];
   const selectedFraming = clipFraming(selectedClip);
   const selectedSpokenCaption = selectedClip ? spokenCaptions.find(caption => caption.clipId === selectedClip.id) : null;
@@ -523,45 +536,96 @@ function ScopedVideoEditor({ userId, workspaceId, IncomingPublication, incoming,
     }
   };
 
-  const importFiles = React.useCallback(async files => {
+  const askSourceReconnect = React.useCallback((source, options, signal) => new Promise(resolve => {
+    if (signal.aborted) { resolve(false); return; }
+    const onAbort = () => resolve(false);
+    signal.addEventListener('abort', onAbort, { once: true });
+    setReconnectPrompt({ id: source.id, name: source.name, options, choose: value => {
+      signal.removeEventListener('abort', onAbort);
+      if (signal.aborted) return;
+      setReconnectPrompt(null);
+      resolve(value);
+    } });
+  }), []);
+
+  const importFiles = React.useCallback(async (files, targetId) => {
     const list = Array.from(files || []).filter(file => getMediaKind({ type: file.type, url: file.name }) === 'video');
     if (!list.length) return Toast.warning('请选择视频文件');
+    if (readingFiles.current && !readingFiles.current.aborted) return Toast.info('请先完成当前导入');
     const signal = workSignal();
-    const loaded = [];
+    readingFiles.current = signal;
+    const temporaryUrls = new Set();
+    const usable = [];
+    const replaced = new Map();
     try {
-      await mapConcurrent(list, 4, async (file, index) => {
-        try { loaded[index] = { file, source: await readVideoFile(file, signal) }; }
-        catch (error) { if (!signal.aborted) Toast.warning(error.message); }
+      const loaded = await mapConcurrent(list, 4, async file => {
+        try {
+          const source = await readVideoFile(file, signal);
+          temporaryUrls.add(source.url);
+          return { file, source: { ...source, ...await videoSourceIdentity(file) } };
+        } catch (error) {
+          if (!signal.aborted) Toast.warning(error.message);
+          return null;
+        }
       }, signal);
-    } catch (error) { if (!signal.aborted) throw error; }
-    if (signal.aborted) {
-      loaded.forEach(({ source }) => URL.revokeObjectURL(source.url));
+      if (signal.aborted) return;
+      for (const entry of loaded.filter(Boolean)) {
+        const { source } = entry;
+        const candidates = sourcesRef.current.filter(item => canReconnectVideoSource(item) && !replaced.has(item.id) &&
+          (targetId ? item.id === targetId : item.name === source.name && (!item.size || item.size === source.size)));
+        if (targetId && !candidates.length) {
+          Toast.warning('缺失素材已变化，请重新选择');
+          continue;
+        }
+        const timeline = snapshotRef.current();
+        const options = candidates.map(item => {
+          const videoPositions = timeline.clips.flatMap((clip, i) => clip.sourceId === item.id ? [i + 1] : []);
+          const requiredDuration = [...timeline.clips, ...timeline.audioClips].reduce((end, clip) =>
+            clip.sourceId === item.id ? Math.max(end, Number(clip.outPoint) || 0) : end, 0);
+          const label = [item.name, formatTime(item.duration), videoPositions.length ? `V1 片段 ${videoPositions.join('、')}`
+            : `素材 ${sourcesRef.current.indexOf(item) + 1}`, item.fileModifiedAt ? new Date(item.fileModifiedAt).toLocaleString() : ''].filter(Boolean).join(' · ');
+          return { id: item.id, label, compatible: source.duration > 0 && source.duration + 0.05 >= requiredDuration };
+        });
+        const exact = source.fileFingerprint ? candidates.filter(item => item.fileFingerprint === source.fileFingerprint) : [];
+        const automatic = exact.length === 1 && options.some(option => option.id === exact[0].id && option.compatible);
+        const chosen = automatic ? exact[0].id : candidates.length ? await askSourceReconnect(source, options, signal) : null;
+        if (signal.aborted) return;
+        if (chosen === false) continue;
+        if (chosen) {
+          const previous = candidates.find(item => item.id === chosen);
+          if (!sourcesRef.current.includes(previous)) {
+            Toast.warning('缺失素材已变化，请重新选择');
+            continue;
+          }
+          source.id = previous.id;
+          replaced.set(previous.id, previous);
+        }
+        usable.push(entry);
+      }
+      if (!usable.length) return;
+      pushHistory();
+      setSources(previous => {
+        const merged = new Map(previous.map(source => [source.id, source]));
+        for (const { source } of usable) merged.set(source.id, source);
+        return [...merged.values()];
+      });
+      setClips(previous => {
+        const next = previous.slice();
+        for (const { source } of usable) {
+          if (!next.some(clip => clip.sourceId === source.id) && !replaced.has(source.id)) next.push({ id: uid('clip'), sourceId: source.id,
+            inPoint: 0, outPoint: source.duration, speed: 1, transition: next.length ? 'cut' : 'none' });
+        }
+        return next;
+      });
+      for (const { source } of usable) temporaryUrls.delete(source.url);
+      for (const previous of replaced.values()) if (previous.url?.startsWith('blob:')) URL.revokeObjectURL(previous.url);
+    } catch (error) {
+      if (!signal.aborted) Toast.warning(error.message || '导入视频失败');
       return;
+    } finally {
+      temporaryUrls.forEach(url => URL.revokeObjectURL(url));
+      if (readingFiles.current === signal) readingFiles.current = null;
     }
-    const usable = loaded.filter(Boolean);
-    if (!usable.length) return;
-    const offline = sourcesRef.current.filter(source => source.offline && !source.pendingUploadSession);
-    for (const { source } of usable) {
-      const matches = offline.filter(item => item.name === source.name && (!item.size || item.size === source.size));
-      if (matches.length === 1) {
-        source.id = matches[0].id;
-        offline.splice(offline.indexOf(matches[0]), 1);
-      }
-    }
-    pushHistory();
-    setSources(previous => {
-      const merged = new Map(previous.map(source => [source.id, source]));
-      for (const { source } of usable) merged.set(source.id, source);
-      return [...merged.values()];
-    });
-    setClips(previous => {
-      const next = previous.slice();
-      for (const { source } of usable) {
-        if (!next.some(clip => clip.sourceId === source.id)) next.push({ id: uid('clip'), sourceId: source.id,
-          inPoint: 0, outPoint: source.duration, speed: 1, transition: next.length ? 'cut' : 'none' });
-      }
-      return next;
-    });
     setSelectedSourceId(usable[0].source.id);
     setUploadingCount(count => count + usable.length);
     Toast.success(`已导入 ${usable.length} 个视频素材，正在上传`);
@@ -582,8 +646,10 @@ function ScopedVideoEditor({ userId, workspaceId, IncomingPublication, incoming,
         patchSource(source.id, error.directUploadCompletionUnknown ? { uploadPhase: 'unconfirmed' } : { uploadPhase: 'failed', pendingUploadSession: null });
         Toast.warning(`${source.name} · ${error.userMessage || error.message || '上传失败'}`);
       } finally { if (!signal.aborted) setUploadingCount(count => Math.max(0, count - 1)); }
+    }, signal).catch(error => {
+      if (!signal.aborted) Toast.warning(error.message || '上传视频失败');
     });
-  }, [workSignal, scopeHeaders, pushHistory, patchSource, acceptUpload]);
+  }, [workSignal, scopeHeaders, pushHistory, patchSource, acceptUpload, askSourceReconnect]);
 
   const addSourceToTimeline = React.useCallback((source, requestedIndex, cue) => {
     if (!source || !source.duration) return;
@@ -834,7 +900,7 @@ function ScopedVideoEditor({ userId, workspaceId, IncomingPublication, incoming,
     setSelectedClipId(right.id);
   }, [clips, offsets, playhead, selectedClipId, pushHistory]);
 
-  const reorderClipAt = React.useCallback((clipId, requestedIndex) => {
+  const reorderClipAt = React.useCallback((clipId, requestedIndex, follow = false) => {
     const from = clips.findIndex((clip) => clip.id === clipId);
     if (from < 0) return;
     let to = clamp(requestedIndex, 0, clips.length);
@@ -844,8 +910,13 @@ function ScopedVideoEditor({ userId, workspaceId, IncomingPublication, incoming,
     const next = clips.slice();
     const [moved] = next.splice(from, 1);
     next.splice(to, 0, moved);
-    setClips(normalizeClipTransitions(next));
+    const ordered = normalizeClipTransitions(next);
+    setClips(ordered);
     setSelectedClipId(clipId);
+    if (follow) {
+      setIsPlaying(false);
+      setPlayhead(buildOffsets(ordered)[to].start);
+    }
   }, [clips, pushHistory]);
 
   const getTimelineDropIndex = React.useCallback((event) => {
@@ -906,10 +977,10 @@ function ScopedVideoEditor({ userId, workspaceId, IncomingPublication, incoming,
   }), [projectName, aspectRatio, sources, clips, audioClips, captions, sourceProjects, brief, targetDuration, editStyle]);
   const latestDraft = React.useRef(draft);
   latestDraft.current = draft;
-  const checkingDelivery = publicationScope === draftKey || Boolean(renderJob?.localCut);
+  const checkingDelivery = publicationScope === draftKey || Boolean(renderJob?.localCut || pendingRender);
   const cutFingerprint = React.useMemo(() => checkingDelivery ? videoCutFingerprint(draft) : null, [checkingDelivery, draft]);
   const draftFingerprint = React.useMemo(() => projectFingerprint(draft), [draft]);
-  const version = !conflict && projectId && draftFingerprint === lastServerFingerprintRef.current ? cloudVersion.current : null;
+  const version = !conflict && !hasUnrenderableClips && projectId && draftFingerprint === lastServerFingerprintRef.current ? cloudVersion.current : null;
   const currentCut = { fingerprint: cutFingerprint, version };
   const currentCutLabel = version ? `当前剪辑 v${version}` : cloudVersion.current
     ? `当前为本机剪辑（最近保存 v${cloudVersion.current}）` : '当前剪辑未保存到服务端';
@@ -930,8 +1001,16 @@ function ScopedVideoEditor({ userId, workspaceId, IncomingPublication, incoming,
     } catch { return false; }
   }, [draftKey]);
 
-  const saveProject = React.useCallback(({ silent = false, asCopy = false } = {}) => {
+  const saveProject = React.useCallback(({ silent = false, asCopy = false, forRender = false } = {}) => {
     if (conflict && !asCopy) return Promise.resolve(null);
+    if (hasUnsyncedTimelineMedia(latestDraft.current)) {
+      const local = persistDraft(latestDraft.current, projectIdRef.current, false, conflict);
+      setAutoSaveStatus(local ? 'media-local' : 'unsaved');
+      if (!silent) Toast.warning(local
+        ? '剪辑进度已留在本机。请先同步时间线素材，再保存云端工程。'
+        : '剪辑进度尚未保存，请保留此页并重试。');
+      return Promise.resolve(null);
+    }
     if (asCopy) {
       generation.current++; savePromiseRef.current = null;
       creationKey.current = null; cloudVersion.current = null; projectIdRef.current = null; lastServerFingerprintRef.current = '';
@@ -947,7 +1026,7 @@ function ScopedVideoEditor({ userId, workspaceId, IncomingPublication, incoming,
       if (!current()) return null;
       let id = projectIdRef.current;
       if (id && fingerprint === lastServerFingerprintRef.current) {
-        if (!silent) Toast.info('工程已经是最新状态');
+        if (!silent && !forRender) Toast.info('工程已经是最新状态');
         return { id, version: cloudVersion.current };
       }
       setAutoSaveStatus('saving');
@@ -988,7 +1067,10 @@ function ScopedVideoEditor({ userId, workspaceId, IncomingPublication, incoming,
         if (!id || !silent) listVideoProjects(scopeHeaders).then(list => {
           if (current()) setProjects(list.projects || []);
         }).catch(() => {});
-        if (!silent) Toast.success('剪辑工程已保存到服务端');
+        if (!silent) {
+          if (hasUnsyncedTimelineMedia(latestDraft.current)) Toast.warning('云端已保存上一版。当前时间线仍有素材尚未同步。');
+          else Toast.success('剪辑工程已保存到服务端');
+        }
         return { id: savedId, version: cloudVersion.current };
       } catch (error) {
         if (!current()) return null;
@@ -1005,12 +1087,12 @@ function ScopedVideoEditor({ userId, workspaceId, IncomingPublication, incoming,
         return null;
       }
     };
-    if (!silent) setCloudBusy(true);
+    if (!silent && !forRender) setCloudBusy(true);
     const task = (savePromiseRef.current || Promise.resolve()).then(save);
     savePromiseRef.current = task;
     return task.finally(() => {
       if (savePromiseRef.current === task) savePromiseRef.current = null;
-      if (current() && !silent) setCloudBusy(false);
+      if (current() && !silent && !forRender) setCloudBusy(false);
     });
   }, [persistDraft, scopeHeaders, conflict, userId, workspaceId]);
 
@@ -1020,8 +1102,9 @@ function ScopedVideoEditor({ userId, workspaceId, IncomingPublication, incoming,
     skipAutoSaveRef.current = false;
     const fingerprint = draftFingerprint;
     if (restored) lastServerFingerprintRef.current = restored === 'saved' ? fingerprint : '';
-    const synced = Boolean(projectIdRef.current && fingerprint === lastServerFingerprintRef.current);
+    const synced = !hasUnrenderableClips && Boolean(projectIdRef.current && fingerprint === lastServerFingerprintRef.current);
     const local = restored === 'idle' || persistDraft(draft, projectIdRef.current, synced, conflict);
+    if (hasUnrenderableClips) { setAutoSaveStatus(local ? 'media-local' : 'unsaved'); return; }
     if (conflict) { setAutoSaveStatus(local ? 'local' : 'unsaved'); return; }
     if (synced || restored) {
       setAutoSaveStatus(synced ? 'saved' : restored === 'local' ? (local ? 'local' : 'unsaved') : 'idle');
@@ -1031,7 +1114,7 @@ function ScopedVideoEditor({ userId, workspaceId, IncomingPublication, incoming,
     if (uploadingCount) return;
     const timer = setTimeout(() => saveProject({ silent: true }), 1800);
     return () => clearTimeout(timer);
-  }, [draft, draftFingerprint, uploadingCount, persistDraft, saveProject, conflict]);
+  }, [draft, draftFingerprint, hasUnrenderableClips, uploadingCount, persistDraft, saveProject, conflict]);
 
   const newProject = React.useCallback(() => {
     restoreProject({ clips: [] }, [], false);
@@ -1078,38 +1161,46 @@ function ScopedVideoEditor({ userId, workspaceId, IncomingPublication, incoming,
   });
 
   const canBurnCaptions = previewCaptions.length > 0;
+  const sameRender = pendingRender && pendingRender.expectedVersion === version &&
+    pendingRender.fingerprint === cutFingerprint && pendingRender.burnCaptions === (canBurnCaptions && burnCaptions);
   const startRender = React.useCallback(async () => {
     if (!clips.length) return Toast.warning('时间线为空，无法导出');
     if (uploadingCount) return Toast.warning('素材仍在上传，请稍候');
     if (hasUnrenderableClips) return Toast.warning('时间线上有素材尚未上传，无法用 FFmpeg 导出');
     if (renderLimit) return Toast.warning(renderLimit);
     const signal = workSignal();
+    if (renderSubmission.current === signal) return;
+    renderSubmission.current = signal;
     renderViewRequest.current++;
     setSelectedRender(null);
     setCloudBusy(true);
     try {
       const project = latestDraft.current;
-      const receipt = await saveProject();
+      const receipt = await saveProject({ forRender: true });
       if (!receipt || signal.aborted) return;
       const fingerprint = videoCutFingerprint(project);
-      const response = await startVideoRender(receipt.id, {
+      const historyKey = videoRenderHistoryKey(userId, workspaceId, receipt.id);
+      const response = await submitRender(historyKey, receipt.id, {
         expectedVersion: receipt.version, publicationCutFingerprint: fingerprint,
         aspectRatio: project.aspectRatio, preset: 'veryfast', crf: 23,
         burnCaptions: canBurnCaptions && burnCaptions,
-      }, scopeHeaders);
-      if (signal.aborted || projectIdRef.current !== receipt.id) return;
+      }, scopeHeaders, signal);
+      if (!response || signal.aborted || projectIdRef.current !== receipt.id) return;
       const entry = { id: response.job.id, version: receipt.version, fingerprint };
-      const stored = rememberVideoRender(videoRenderHistoryKey(userId, workspaceId, receipt.id), entry, localRenderEntries);
+      const stored = rememberVideoRender(historyKey, entry, localRenderEntries);
       setLocalRenderEntries(stored);
       setRenderJob({ ...response.job, localCut: entry });
-      Toast.success('FFmpeg 导出任务已提交');
+      Toast.success(response.replayed ? '已找回上次提交的导出任务' : 'FFmpeg 导出任务已提交');
     } catch (error) {
       if (signal.aborted) return;
       if (error.status === 409 && error.message === 'VIDEO_PROJECT_CHANGED') setConflict('changed');
       else Toast.error(error.message || '提交导出失败');
     }
-    finally { if (!signal.aborted) setCloudBusy(false); }
-  }, [clips, hasUnrenderableClips, renderLimit, uploadingCount, saveProject, scopeHeaders, workSignal,
+    finally {
+      if (renderSubmission.current === signal) renderSubmission.current = null;
+      if (!signal.aborted) setCloudBusy(false);
+    }
+  }, [submitRender, clips, hasUnrenderableClips, renderLimit, uploadingCount, saveProject, scopeHeaders, workSignal,
     userId, workspaceId, localRenderEntries, canBurnCaptions, burnCaptions]);
 
   const viewSavedRender = async entry => {
@@ -1320,6 +1411,7 @@ function ScopedVideoEditor({ userId, workspaceId, IncomingPublication, incoming,
   const saveStatusText = autoSaveStatus === 'unsaved' ? '工程尚未保存，请保留此页并重试'
     : autoSaveStatus === 'local' ? '本机草稿，可保存到服务端' : uploadingCount > 0
     ? `素材上传中，完成后自动保存（${uploadingCount}）`
+    : autoSaveStatus === 'media-local' ? '剪辑进度仅保存在本机，时间线素材尚未同步'
     : autoSaveStatus === 'pending'
       ? '有修改，等待自动保存…'
       : autoSaveStatus === 'saving'
@@ -1387,8 +1479,13 @@ function ScopedVideoEditor({ userId, workspaceId, IncomingPublication, incoming,
           setTranscriptId(null); setPlayhead(duration); setIsPlaying(false);
           Toast.success('已加入原话片段和字幕，可在 T1 校对');
         }} />}
+      {reconnectPrompt && <VideoSourceReconnect key={reconnectPrompt.id} name={reconnectPrompt.name}
+        options={reconnectPrompt.options} onChoose={reconnectPrompt.choose} />}
       {trackEdit && <VideoTrackEditor {...trackEdit} duration={duration} onClose={() => setTrackEdit(null)}
         onApply={changeTrackItem} onRemove={() => changeTrackItem(null)} />}
+      {pendingRender && !cloudBusy && <p role="status" className="ve-limit-notice">
+        未收到导出回执。{sameRender ? '再次点击导出会核对上次的任务。' : '剪辑或导出设置已变化，再次导出将新建任务。'}
+      </p>}
       {renderLimit && <p role="status" className="ve-limit-notice">{renderLimit}</p>}
       {conflict && <div className="ve-save-conflict" role="alert">
         <span>{conflict === 'missing' ? '云端工程已删除或不可用。' : '另一位编辑已保存了新版本。'}当前剪辑可以另存为新工程。</span>
@@ -1406,6 +1503,12 @@ function ScopedVideoEditor({ userId, workspaceId, IncomingPublication, incoming,
               <button type="button" onClick={() => fileInputRef.current && fileInputRef.current.click()}>＋ 本地</button>
             </span>
             <input ref={fileInputRef} type="file" accept="video/*,.mp4,.mov,.m4v,.webm" multiple hidden onChange={(event) => { importFiles(event.target.files); event.target.value = ''; }} />
+            <input ref={reconnectInputRef} type="file" accept="video/*,.mp4,.mov,.m4v,.webm" hidden onChange={event => {
+              const target = reconnectTarget.current;
+              reconnectTarget.current = null;
+              if (target?.signal.aborted === false) void importFiles(event.target.files, target.id);
+              event.target.value = '';
+            }} />
           </div>
           {projectPickerOpen ? (
             <section className="ve-project-picker">
@@ -1476,11 +1579,17 @@ function ScopedVideoEditor({ userId, workspaceId, IncomingPublication, incoming,
                 <span className="ve-media-meta">
                   <strong>{source.name}</strong>
                   {source.origin === 'production' ? <em>相册 · {source.productionProjectName}</em> : <em>本地上传</em>}
-                  <small>{source.processingStatus === 'transcoding' ? '视频转码中' : source.offline ? '素材离线' : aiBusy === 'analysis' && source.analysisState === 'running' ? '正在理解全片时间线…' : source.analysisState === 'failed' ? (source.analysisError || '全程分析失败') : source.analysis ? videoAnalysisLabel(source.analysis) : '双击添加'}</small>
+                  <small>{source.processingStatus === 'transcoding' ? '视频转码中' : source.uploadPhase === 'failed' ? '上传失败 · 从「＋ 本地」重新选择原文件'
+                    : source.offline ? '素材离线' : aiBusy === 'analysis' && source.analysisState === 'running' ? '正在理解全片时间线…' : source.analysisState === 'failed' ? (source.analysisError || '全程分析失败') : source.analysis ? videoAnalysisLabel(source.analysis) : '双击添加'}</small>
                 </span>
               </button>
               {getVideoTranscript(source.analysis)?.segments?.length > 0 && <button type="button" className="ve-transcript-open"
                 aria-label={'从「' + source.name + '」按原话选段'} onClick={() => { setTranscriptId(source.id); setIsPlaying(false); }}>按原话选段</button>}
+              {canReconnectVideoSource(source) && <button type="button" className="ve-check-upload ve-reconnect-source"
+                aria-label={`重连缺失素材 ${source.name}`} onClick={() => {
+                  reconnectTarget.current = { id: source.id, signal: workSignal() };
+                  reconnectInputRef.current?.click();
+                }}>重连缺失素材</button>}
               {['unconfirmed', 'checking'].includes(source.uploadPhase) && source.pendingUploadSession &&
                 <button type="button" className="ve-check-upload" aria-label={'核对上传 ' + source.name}
                   disabled={source.uploadPhase === 'checking'} onClick={() => checkUpload(source)}>
@@ -1525,6 +1634,13 @@ function ScopedVideoEditor({ userId, workspaceId, IncomingPublication, incoming,
               </div>
               <label>时间线缩放 <input type="range" min="5" max="48" value={zoom} onChange={(event) => setZoom(Number(event.target.value))} /></label>
             </div>
+            {clips.length > 1 && <div className="ve-timeline-reorder" role="group" aria-label="调整片段顺序">
+              <span aria-live="polite">{selectedClip ? `片段 ${selectedClipIndex + 1} / ${clips.length}` : '选择片段后排序'}</span>
+              <button type="button" disabled={selectedClipIndex <= 0}
+                onClick={() => reorderClipAt(selectedClipId, selectedClipIndex - 1, true)}>前移片段</button>
+              <button type="button" disabled={!selectedClip || selectedClipIndex === clips.length - 1}
+                onClick={() => reorderClipAt(selectedClipId, selectedClipIndex + 2, true)}>后移片段</button>
+            </div>}
             <div className="ve-timeline-scroll">
               <div className="ve-timeline" style={{ width: timelineWidth }} onClick={(event) => {
                 if (event.target.closest('.ve-clip')) return;

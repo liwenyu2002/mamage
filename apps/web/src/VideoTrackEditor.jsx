@@ -1,5 +1,5 @@
 import React from 'react';
-import { Modal } from './ui';
+import VideoEditorModal from './VideoEditorModal';
 import { captionRange } from '../../server/lib/editor_shared/videoTimeline.mjs';
 
 export default function VideoTrackEditor({ kind, clip, duration, onApply, onRemove, onClose }) {
@@ -15,7 +15,7 @@ export default function VideoTrackEditor({ kind, clip, duration, onApply, onRemo
   const valid = transcript ? Boolean(text.trim()) : validStart && (caption ? text.trim() && finish > time && finish <= duration
     : volume !== '' && Number.isFinite(level) && level >= 0 && level <= 400);
   const label = transcript ? '原话字幕' : caption ? '字幕' : '背景音频';
-  return <Modal visible title={(transcript ? '校对' : '编辑') + label} okText="应用" width={400} onCancel={onClose}
+  return <VideoEditorModal visible title={(transcript ? '校对' : '编辑') + label} okText="应用" width={400} onCancel={onClose}
     okButtonProps={{ disabled: !valid }} onOk={() => {
       if (!valid) return;
       if (transcript) { onApply({ text: text.trim() }); return; }
@@ -36,5 +36,5 @@ export default function VideoTrackEditor({ kind, clip, duration, onApply, onRemo
       {!valid && <small role="status">{transcript ? '请填写字幕内容' : !validStart ? '开始时间须在主视频时间线内' : caption ? '请填写字幕，结束时间须晚于开始时间且不超过片尾' : '音量范围为 0 至 400%'}</small>}
       <button type="button" className="ve-track-remove" onClick={onRemove}>删除{label}</button>
     </div>
-  </Modal>;
+  </VideoEditorModal>;
 }

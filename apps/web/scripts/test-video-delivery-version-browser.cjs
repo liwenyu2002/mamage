@@ -57,7 +57,7 @@ test('edits distinguish delivery versions, preserve old copies and MP4s, and all
     const context = await browser.newContext();
     const page = await context.newPage();
     page.setDefaultTimeout(4500);
-    const errors = [], saves = [], jobs = [], renderedVersions = [];
+    const errors = [], saves = [], jobs = [], renderedVersions = [], renderRequests = [];
     page.on('pageerror', error => errors.push(error.message));
     let version = 1;
     await context.addInitScript(key => {
@@ -99,14 +99,20 @@ test('edits distinguish delivery versions, preserve old copies and MP4s, and all
         return route.fulfill({ json: { project: { id: '42', version: ++version } } });
       }
       if (pathname === '/api/video-projects/42/render') {
-        const { expectedVersion, publicationCutFingerprint } = req.postDataJSON();
+        const payload = req.postDataJSON();
+        const { expectedVersion, publicationCutFingerprint } = payload;
+        renderRequests.push(payload);
+        if (renderRequests.length === 2) {
+          return route.fulfill({ json: { job: { ...jobs[0], status: 'queued', outputUrl: null }, replayed: true } });
+        }
         assert.equal(expectedVersion, version);
         assert.match(publicationCutFingerprint, /^[a-f0-9]{1,16}$/);
         renderedVersions.push(version);
         const job = { id: String(jobs.length + 1), projectId: '42', status: 'completed', progress: 100,
           outputUrl: `/cut-v${version}.mp4`, options: { projectVersion: version } };
         jobs.push(job);
-        return route.fulfill({ json: { job: jobs.length === 1 ? { ...job, status: 'queued', outputUrl: null } : job } });
+        if (jobs.length === 1) return route.abort('connectionreset');
+        return route.fulfill({ json: { job } });
       }
       const job = jobs.find(item => pathname === `/api/video-projects/renders/${item.id}`);
       return job ? route.fulfill({ json: { job } }) : route.abort();
@@ -118,7 +124,13 @@ test('edits distinguish delivery versions, preserve old copies and MP4s, and all
     const download = page.getByRole('link', { name: '下载 MP4' });
     await page.goto(origin);
     await button('FFmpeg 导出').click();
+    await page.getByText(/未收到导出回执.*核对上次/).waitFor();
+    await page.reload();
+    await page.getByText(/未收到导出回执.*核对上次/).waitFor();
+    await button('FFmpeg 导出').click();
     await download.waitFor();
+    assert.deepEqual(renderRequests[1], renderRequests[0]);
+    assert.match(renderRequests[0].clientRequestId, /^[a-zA-Z0-9_-]{1,64}$/);
     assert.equal(await download.getAttribute('href'), '/cut-v1.mp4');
     await page.getByText('导出自剪辑 v1 · 画面与当前剪辑一致').waitFor();
     await button('发布文案').click();
@@ -164,6 +176,7 @@ test('edits distinguish delivery versions, preserve old copies and MP4s, and all
     await button('复制旧版文案').click();
     assert.equal(await page.evaluate(() => window.copied), original);
     assert.deepEqual(renderedVersions, [1, 2]);
+    assert.notEqual(renderRequests[2].clientRequestId, renderRequests[0].clientRequestId);
     assert.ok(saves.every(payload => !JSON.stringify(payload).includes('手动选中的稿件段落')));
     const second = await context.newPage();
     second.setDefaultTimeout(4500);
