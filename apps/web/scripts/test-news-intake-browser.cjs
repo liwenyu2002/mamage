@@ -156,8 +156,8 @@ async function mockWordPhotoPermissions(page, lookup) {
     const request = route.request();
     assert.equal(request.method(), 'POST');
     assert.equal(request.headers()['x-mamage-unit-id'], '82');
-    const { photoIds } = request.postDataJSON();
-    await route.fulfill({ json: { items: photoIds.flatMap(id => lookup(id) || []) } });
+    const { photoIds, projection } = request.postDataJSON();
+    await route.fulfill({ json: { items: photoIds.flatMap(id => lookup(id, projection) || []) } });
   });
 }
 
@@ -286,6 +286,7 @@ test('手机 Word 导入一键比对本稿配图，仍可更换候选、逐图�
   await button(review, '更换候选照片').click();
   await button(picker, '移除照片 52').click();
   await button(picker, '使用所选照片').click();
+  await picker.waitFor({ state: 'hidden' });
   assert.equal(await button(review, '匹配图库照片 52').count(), 0);
   const candidate = button(review, '匹配图库照片 53');
   assert.equal(await candidate.getAttribute('aria-pressed'), 'false');
@@ -312,6 +313,8 @@ test('手机 Word 导入一键比对本稿配图，仍可更换候选、逐图�
 test('Word 配图权限撤回时不确认，重试采用新核验的本地或外部地址', async () => offlineWriter(async page => {
   const externalUrl = 'https://gallery.example.invalid/fresh/52.png';
   const galleryPhoto = { id: 52, projectId: 33, url: '/api/image/52.png?ma=expired' };
+  let photoRevoked = false;
+  let pickerLookups = 0;
   let approvedUrl, stationLookups = 0, detailLookups = 0, deniedMedia = 0;
   await page.route(externalUrl, route => route.fulfill({ contentType: 'image/png', body: wordPhoto }));
   await page.route('**/api/image/52.png?ma=expired', route => {
@@ -321,10 +324,11 @@ test('Word 配图权限撤回时不确认，重试采用新核验的本地或外
   await page.route('**/fixture-media/52.png', route => route.fulfill({ contentType: 'image/png', body: wordPhoto }));
   await page.route('**/api/projects/list**', route => route.fulfill({ json: { list: [{ id: 33, projectName: '含过期照片的相册' }] } }));
   await page.route('**/api/photos?**', route => route.fulfill({ json: { list: [galleryPhoto] } }));
-  await mockWordPhotoPermissions(page, id => {
+  await mockWordPhotoPermissions(page, (id, projection) => {
     assert.equal(id, 52);
-    stationLookups++;
-    return null;
+    if (projection === 'editor') pickerLookups++;
+    else stationLookups++;
+    return photoRevoked ? null : galleryPhoto;
   });
   await page.route('**/api/photos/52', route => {
     assert.equal(route.request().method(), 'GET');
@@ -341,6 +345,8 @@ test('Word 配图权限撤回时不确认，重试采用新核验的本地或外
   await picker.getByText('含过期照片的相册', { exact: true }).click();
   await button(picker, '选择照片 52').click();
   await button(picker, '使用所选照片').click();
+  await picker.waitFor({ state: 'hidden' });
+  photoRevoked = true;
   const candidate = button(dialog, '匹配图库照片 52');
   await dialog.getByText('请点选对应照片，也可略过。', { exact: true }).waitFor();
   assert.ok(deniedMedia > 0);
@@ -364,6 +370,7 @@ test('Word 配图权限撤回时不确认，重试采用新核验的本地或外
   const md = (await savedDraft(page, body)).channelContent.press_release.markdownText;
   assert.ok(md.includes(externalUrl));
   assert.doesNotMatch(md, /ma=expired/);
+  assert.equal(pickerLookups, 1);
   assert.equal(stationLookups, 3);
   assert.equal(detailLookups, 3);
 }));

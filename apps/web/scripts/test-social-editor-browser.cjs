@@ -38,7 +38,8 @@ async function bundle() {
 }
 
 async function mockRequests(page, fixture, bytes, channel) {
-  const errors = [], submissions = [], deliveries = [], albumReads = [];
+  const errors = [], submissions = [], deliveries = [], albumReads = [], confirmations = [];
+  const revoked = new Set();
   let polls = 0;
   page.on('pageerror', error => errors.push(error.message));
   await page.route('**/*', async route => {
@@ -55,13 +56,25 @@ async function mockRequests(page, fixture, bytes, channel) {
       body: asset.code || asset.source });
 
     const id = Number(pathname.match(/^\/api\/image\/(?:photo|thumb|delivery)-(\d+)\.png$/)?.[1]);
-    if (bytes.has(id)) return route.fulfill({ contentType: 'image/png', body: bytes.get(id) });
+    if (bytes.has(id)) return revoked.has(id) ? route.fulfill({ status: 403 })
+      : route.fulfill({ contentType: 'image/png', body: bytes.get(id) });
     if (req.headers()['x-mamage-unit-id'] !== '82') errors.push('Missing workspace header for ' + pathname);
     if (req.headers().authorization !== 'Bearer ' + token) errors.push('Missing fixture token for ' + pathname);
     if (pathname === '/api/projects/list') return route.fulfill({ json: { list: [album], total: 1, hasMore: false } });
     if (pathname === '/api/photos' && req.method() === 'GET') {
       albumReads.push([Number(url.searchParams.get('projectId')), url.searchParams.get('mediaType')]);
       return route.fulfill({ json: { list: photos, hasMore: false } });
+    }
+    if (pathname === '/api/photos/station-items' && req.method() === 'POST') {
+      const { photoIds, projection } = req.postDataJSON();
+      confirmations.push({ photoIds, projection });
+      if (projection !== 'editor') return route.fulfill({ status: 400, json: { error: 'INVALID_PROJECTION' } });
+      const byId = new Map(photos.map(photo => [photo.id, photo]));
+      const items = photoIds.filter(id => byId.has(id) && !revoked.has(id)).map(id => {
+        const photo = byId.get(id);
+        return { ...photo, url: photo.url + '?ma=editor-fixture', thumbUrl: photo.thumbUrl + '?ma=editor-fixture' };
+      });
+      return route.fulfill({ json: { items } });
     }
     if (pathname === '/api/ai/news/capabilities') {
       return route.fulfill({ json: { generationAvailable: true, channels: [{ key: 'xiaohongshu' }, { key: 'weibo' }] } });
@@ -92,7 +105,16 @@ async function mockRequests(page, fixture, bytes, channel) {
     errors.push('Unexpected ' + req.method() + ' ' + pathname);
     return route.fulfill({ status: 404, json: {} });
   });
-  return { errors, submissions, deliveries, albumReads, polls: () => polls };
+  return { errors, submissions, deliveries, albumReads, confirmations, revoked, polls: () => polls };
+}
+
+async function confirmPhotos(page, picker, photoIds) {
+  const confirmation = page.waitForResponse(response =>
+    new URL(response.url()).pathname === '/api/photos/station-items' && response.request().method() === 'POST');
+  await picker.getByRole('button', { name: '使用所选照片', exact: true }).click();
+  const response = await confirmation;
+  assert.equal(response.status(), 200);
+  assert.deepEqual(response.request().postDataJSON(), { photoIds, projection: 'editor' });
 }
 
 async function selectFromAlbum(page, trigger) {
@@ -106,7 +128,7 @@ async function selectFromAlbum(page, trigger) {
   [initial[0], initial[1]] = [initial[1], initial[0]];
   assert.deepEqual(await picker.getByRole('list', { name: '已选照片' }).locator('li').evaluateAll(rows =>
     rows.map(row => Number(row.dataset.photoId))), initial);
-  await picker.getByRole('button', { name: '使用所选照片', exact: true }).click();
+  await confirmPhotos(page, picker, initial);
   await picker.waitFor({ state: 'hidden' });
   return initial;
 }
@@ -273,11 +295,67 @@ async function verifyAdvisories(page, mock, channel, bytes) {
   const picker = page.getByRole('dialog', { name: '选择活动照片' });
   await picker.getByRole('button', { name: /校园开放日相册/ }).click();
   await picker.getByRole('button', { name: '选择照片 101', exact: true }).click();
-  await picker.getByRole('button', { name: '使用所选照片', exact: true }).click();
+  await confirmPhotos(page, picker, [101]);
+  await picker.waitFor({ state: 'hidden' });
   await advisory.getByText(/写作参考/).waitFor();
   assert.equal(await advisory.getByText('当前无配图', { exact: false }).count(), 0);
   await field.fill('一张图也能交付。');
   assert.equal(await advisory.count(), 0);
+  assert.deepEqual(mock.errors, []);
+}
+
+async function verifyRevokedPhotos(page, mock, channel) {
+  const button = name => page.getByRole('button', { name, exact: true });
+  const editor = page.getByRole('tabpanel', { name: '编辑稿件' });
+  const picker = page.getByRole('dialog', { name: '选择活动照片' });
+  const pictureGroup = editor.getByRole('group', { name: '图片顺序' });
+  const field = editor.getByRole('textbox', { name: channel === 'weibo' ? '微博正文' : '笔记正文' });
+  const body = '已编辑的开放日记录，撤权核对期间应继续保留。';
+  const key = 'mamage.aiNewsWriter.draft.v2:71:82:' + channel;
+  const visibleOrder = () => imageIds(pictureGroup.getByRole('img'));
+  const openAlbum = async () => {
+    await editor.getByRole('button', { name: '从图库选图', exact: true }).click();
+    await picker.getByRole('button', { name: /校园开放日相册/ }).click();
+  };
+  const select = id => picker.getByRole('button', { name: '选择照片 ' + id, exact: true }).click();
+  const waitSaved = expected => page.waitForFunction(({ key, channel, body, expected }) => {
+    const draft = JSON.parse(localStorage.getItem(key) || '{}').channelContent?.[channel];
+    return draft?.markdownText === body && String(draft.extra?.deliveryPhotoIds) === String(expected);
+  }, { key, channel, body, expected });
+
+  await page.goto(origin + '/function/' + channel);
+  await button('直接写稿').click();
+  await field.fill(body);
+  await openAlbum();
+  await select(101);
+  await confirmPhotos(page, picker, [101]);
+  await picker.waitFor({ state: 'hidden' });
+  await waitSaved([101]);
+  assert.deepEqual(await visibleOrder(), [101]);
+
+  await openAlbum();
+  await select(102);
+  await select(103);
+  // Album rows and thumbnail were already available. Only the final workspace
+  // projection sees that photo 102 is no longer authorized.
+  mock.revoked.add(102);
+  await confirmPhotos(page, picker, [101, 102, 103]);
+  await picker.getByRole('alert').getByText('原第 2 张照片在当前小组已不可用，已移除。请核对剩余选择后继续。').waitFor();
+  assert.deepEqual(await picker.getByRole('list', { name: '已选照片' }).locator('li').evaluateAll(rows =>
+    rows.map(row => Number(row.dataset.photoId))), [101, 103]);
+  assert.deepEqual(await visibleOrder(), [101]);
+  await waitSaved([101]);
+
+  await confirmPhotos(page, picker, [101, 103]);
+  await picker.waitFor({ state: 'hidden' });
+  await waitSaved([101, 103]);
+  await page.reload();
+  await pictureGroup.getByRole('img').nth(1).waitFor();
+  assert.deepEqual(await visibleOrder(), [101, 103]);
+  assert.deepEqual(await pictureGroup.getByRole('img').evaluateAll(nodes =>
+    nodes.map(img => new URL(img.src).searchParams.get('ma'))), ['editor-fixture', 'editor-fixture']);
+  assert.equal(await field.inputValue(), body);
+  assert.deepEqual(mock.confirmations, [[101], [101, 102, 103], [101, 103]].map(photoIds => ({ photoIds, projection: 'editor' })));
   assert.deepEqual(mock.errors, []);
 }
 
@@ -363,6 +441,7 @@ async function main() {
       ['xiaohongshu', 'ai', 1200], ['weibo', 'manual', 1200],
       ['xiaohongshu', 'advisories', 390], ['weibo', 'advisories', 390],
       ['xiaohongshu', 'text-reimport', 390], ['weibo', 'text-reimport', 1200],
+      ['xiaohongshu', 'permission-revoked', 390],
     ]) {
       const context = await browser.newContext({ viewport: { width, height: 844 }, isMobile: width < 500,
         hasTouch: width < 500, reducedMotion: 'reduce', serviceWorkers: 'block' });
@@ -374,6 +453,7 @@ async function main() {
         const mock = await mockRequests(page, fixture, bytes, channel);
         if (mode === 'advisories') await verifyAdvisories(page, mock, channel, bytes);
         else if (mode === 'text-reimport') await verifyTextReimport(page, mock, channel, bytes);
+        else if (mode === 'permission-revoked') await verifyRevokedPhotos(page, mock, channel);
         else await verify(page, mock, { channel, mode, width }, bytes);
         console.log('PASS', channel, mode, width);
       } catch (error) {
