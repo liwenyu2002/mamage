@@ -259,13 +259,15 @@ async function previewReports(db, { scope, workspace }, query, legacyBodies) {
   const visible = visibleEvents(workspace);
   const prepared = reportBody(legacyBodies);
   const filter = reportFilter(query, true, prepared.text, workspace);
-  // Limit authorized reports before projecting excerpts and album destinations.
+  const exactQuery = query.replace(/\s+/g, ' ');
+  // Rank exact titles before applying the cap, then project authorized destinations.
   const positions = filter.terms.map(() => `NULLIF(LOCATE(?,${prepared.text}),0)`).join(',');
   const [rows] = await db.query(`WITH visible_events AS (${visible.sql}), matches AS (
-    SELECT a.id,a.event_id FROM visible_events v JOIN activity_events e ON e.id=v.id
+    SELECT a.id,a.event_id,TRIM(REGEXP_REPLACE(a.title,'[[:space:]]+',' '))=? AS exact_title
+    FROM visible_events v JOIN activity_events e ON e.id=v.id
     JOIN activity_assets a ON a.event_id=e.id ${prepared.joins}
     WHERE a.state='linked' AND ${available} AND ${filter.sql}
-    ORDER BY a.published_at DESC,a.id DESC LIMIT 24
+    ORDER BY exact_title DESC,a.published_at DESC,a.id DESC LIMIT 24
   ), album_destinations AS (
     SELECT b.event_id, JSON_ARRAYAGG(JSON_OBJECT('projectId',p.id,'title',p.name,
       'sectionId',b.section_id,'sectionName',s.name)) AS albums
@@ -276,7 +278,7 @@ async function previewReports(db, { scope, workspace }, query, legacyBodies) {
     GROUP BY b.event_id
   )
   SELECT a.event_id, e.name AS eventName, DATE_FORMAT(e.event_date,'%Y-%m-%d') AS eventDate,
-    IF(ROW_NUMBER() OVER (PARTITION BY a.event_id ORDER BY a.published_at DESC,a.id DESC)=1,
+    IF(ROW_NUMBER() OVER (PARTITION BY a.event_id ORDER BY matches.exact_title DESC,a.published_at DESC,a.id DESC)=1,
       destinations.albums,NULL) AS albums,
     a.id, a.title, a.source_url AS url, a.channel,
     DATE_FORMAT(a.published_at,'%Y-%m-%d') AS publishedAt,
@@ -285,8 +287,9 @@ async function previewReports(db, { scope, workspace }, query, legacyBodies) {
   FROM matches JOIN activity_assets a ON a.id=matches.id
   JOIN activity_events e ON e.id=matches.event_id
   JOIN album_destinations destinations ON destinations.event_id=matches.event_id ${prepared.joins}
-  ORDER BY e.event_date DESC,e.id DESC,a.published_at DESC,a.id DESC`,
-  [scope, ...visible.params, scope, ...prepared.params, ...filter.params,
+  ORDER BY MAX(matches.exact_title) OVER (PARTITION BY a.event_id) DESC,
+    e.event_date DESC,e.id DESC,matches.exact_title DESC,a.published_at DESC,a.id DESC`,
+  [scope, ...visible.params, exactQuery, scope, ...prepared.params, ...filter.params,
     ...filter.terms.slice().reverse(), scope, ...prepared.params]);
   const events = new Map();
   for (const { event_id, eventName, eventDate, albums, ...report } of rows) {
@@ -317,16 +320,26 @@ async function lockArchiveCapture(db, scope, article) {
     WHERE c.asset_id=? AND a.event_id=? AND a.state='linked' AND e.scope_key=? AND a.source_url=?
       AND c.blocks=CAST(? AS JSON) FOR UPDATE`, [article.id, article.eventId, scope, article.url, JSON.stringify(article.blocks)]);
   if (!archives.length) return false;
-  const [history] = await db.query(`SELECT id FROM activity_history
-    WHERE event_id=? AND asset_id=? ORDER BY id DESC LIMIT 1 FOR UPDATE`, [article.eventId, article.id]);
-  return history.length > 0 && String(history[0].id) === String(article.approvalId);
+  const approvalId = await archiveApprovalId(db, article.eventId, article.id, true);
+  return approvalId != null && String(approvalId) === String(article.approvalId);
 }
 
-async function insertArchivedImages(db, assetId, images) {
+async function archiveApprovalId(db, eventId, assetId, lock = false) {
+  const [history] = await db.query(`SELECT id,action FROM activity_history
+    WHERE event_id=? AND asset_id=? AND action IN ('linked','pending','excluded')
+    ORDER BY id DESC LIMIT 1${lock ? ' FOR UPDATE' : ''}`, [eventId, assetId]);
+  return history[0]?.action === 'linked' ? history[0].id : null;
+}
+
+async function archivedImageInventory(db, assetId) {
+  const [rows] = await db.query(`SELECT image_key AS imageKey,OCTET_LENGTH(bytes) AS imageBytes
+    FROM activity_article_archive_images WHERE asset_id=? FOR UPDATE`, [assetId]);
+  return rows;
+}
+
+async function insertArchivedImages(db, images) {
   await db.query(`INSERT INTO activity_article_archive_images(asset_id,image_key,content_hash,bytes)
     VALUES ? ON DUPLICATE KEY UPDATE image_key=image_key`, [images]);
-  const [rows] = await db.query('SELECT COUNT(*) AS count FROM activity_article_archive_images WHERE asset_id=?', [assetId]);
-  return Number(rows[0].count);
 }
 
 async function archivedImage(db, scope, assetId, key) {
@@ -430,5 +443,5 @@ async function record(db, ctx, eventId, action, { projectId = null, sectionId = 
 
 module.exports = { visibleEvents, project, hasBinding, lockSection, hasDifferentVisibility, createEventIfAbsent, bindAlbum, detachAlbum,
   byUrl, lockIntelVersion, createAsset, recordIntelReview, setAssetState,
-  eventRows, counts, reportsByEvent, previewReports, legacyReportCandidates, linkedArticleEvent, archivedImage, lockArchiveCapture, insertArchivedImages,
+  eventRows, counts, reportsByEvent, previewReports, legacyReportCandidates, linkedArticleEvent, archivedImage, lockArchiveCapture, archiveApprovalId, archivedImageInventory, insertArchivedImages,
   assets, record, excludedCandidateSources, linkedArticles, articleSnapshots, albumThumbnails };

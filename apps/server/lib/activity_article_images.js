@@ -1,6 +1,7 @@
 const sharp = require('sharp');
 const { createHash } = require('node:crypto');
 const { withTransaction } = require('./db_transaction');
+const { normalizeUrl } = require('./activity_values');
 const { openPublicHttps } = require('./public_remote_fetch');
 const { fetchWebContent } = require('./activity_article_content');
 const { signature } = require('./activity_article_archive');
@@ -8,7 +9,7 @@ const { hash } = require('./wechat_monitor_content');
 const { downloadIllustration } = require('./activity_article_photos');
 const { downloadWebImage } = require('./activity_web_source');
 const { mapConcurrent } = require('./editor_shared/mapConcurrent.mjs');
-const { lockArchiveCapture, insertArchivedImages } = require('./queries/activity_assets');
+const { lockArchiveCapture, archivedImageInventory, insertArchivedImages } = require('./queries/activity_assets');
 
 function downloadSource(url, signal) {
   const host = new URL(url).hostname;
@@ -20,6 +21,7 @@ const maxImageBytes = 8 * 1024 * 1024;
 const archiveBytes = 4 * 1024 * 1024;
 const maxArchiveImages = 32;
 const maxArchivedImageBytes = 768 * 1024;
+const minArchivedImageBytes = 1024;
 
 async function encode(source, limit = maxImageBytes, signal) {
   const still = sharp(source, { limitInputPixels: 24000000 });
@@ -59,27 +61,49 @@ function sampleUrls(urls) {
     urls[Math.round(i * (urls.length - 1) / (maxArchiveImages - 1))]);
 }
 
-// Confirmation is the only time a version may capture bytes. A legacy URL cache
-// is unsuitable as evidence even when the publisher still uses the same URL.
+function archiveImagePlan({ blocks, imageKeys = [], imageBytes = 0 }) {
+  const urls = archiveImageUrls(blocks);
+  const stored = new Set(imageKeys);
+  const saved = urls.filter(url => stored.has(hash(url))).length;
+  const bytesLeft = Math.max(0, archiveBytes - imageBytes);
+  const attempts = Math.max(0, Math.min(maxArchiveImages - stored.size, Math.floor(bytesLeft / minArchivedImageBytes)));
+  const pending = sampleUrls(urls).filter(url => !stored.has(hash(url))).slice(0, attempts);
+  return { saved, missing: urls.length - saved, pending, bytesLeft };
+}
+
+function archiveImageResult(article, reason = 'incomplete') {
+  const { saved, missing, pending } = archiveImagePlan(article);
+  if (!missing) return { saved, missing };
+  if (article.unverified) return { saved, missing, reason: 'archive_unverified', retryable: false };
+  const retryable = pending.length > 0 && !['source_changed', 'access_changed'].includes(reason);
+  return { saved, missing, reason: pending.length ? reason : 'limit', retryable };
+}
+
+// Read only the publisher and addresses in the approved copy. Never reuse a mutable URL cache.
 function createArchiveCapture({
-  verify = (article, signal) => fetchWebContent(article, (url, options) => openPublicHttps(url, { ...options, signal })),
+  verify = (article, signal) => fetchWebContent(article, (url, options) => openPublicHttps(url, {
+    ...options, signal, validateUrl: next => {
+      if (new URL(normalizeUrl(next.href)).search !== next.search) throw Error('INVALID_ARCHIVE_SOURCE');
+      return options.validateUrl?.(next);
+    },
+  })),
   download = downloadSource,
 } = {}) {
-  let activeCaptures = 0;
+  const active = new Set();
   return async (pool, scope, article, authorize) => {
-    const urls = archiveImageUrls(article.blocks);
-    const missing = () => ({ saved: 0, missing: urls.length });
-    if (!urls.length || activeCaptures >= 2) return missing();
-    activeCaptures++;
+    const { pending, bytesLeft } = archiveImagePlan(article);
+    const key = JSON.stringify([scope, article.id]);
+    if (!pending.length || article.unverified) return archiveImageResult(article);
+    if (active.size >= 2 || active.has(key)) return archiveImageResult(article, 'busy');
+    active.add(key);
     try {
       const signal = AbortSignal.timeout(12000);
       const current = await verify(article, signal).catch(() => null);
-      if (signal.aborted || !current || current.partial || signature(current.blocks) !== signature(article.blocks)) return missing();
+      if (signal.aborted || !current || current.partial) return archiveImageResult(article, 'source_unavailable');
+      if (signature(current.blocks) !== signature(article.blocks)) return archiveImageResult(article, 'source_changed');
 
-      const selected = sampleUrls(urls);
-      // Share the storage budget across the edition so early images cannot crowd out later ones.
-      const bytesPerImage = Math.min(maxArchivedImageBytes, Math.floor(archiveBytes / selected.length));
-      const captured = await mapConcurrent(selected, 3, async url => {
+      const bytesPerImage = Math.min(maxArchivedImageBytes, Math.floor(bytesLeft / pending.length));
+      const captured = await mapConcurrent(pending, 3, async url => {
         try {
           signal.throwIfAborted();
           const source = await download(url, signal);
@@ -90,17 +114,30 @@ function createArchiveCapture({
         } catch { return null; }
       });
       const images = captured.filter(Boolean);
-      if (!images.length) return missing();
+      if (!images.length) return archiveImageResult(article);
 
-      // Fetch and encode outside the transaction. Lock only to recheck the approval and insert the bytes.
-      const saved = await withTransaction(pool, async db => {
-        if (authorize && !(await authorize(db))) return 0;
-        if (!await lockArchiveCapture(db, scope, article)) return 0;
-        return insertArchivedImages(db, article.id, images);
+      // Check the edition, permission and remaining budget again under a short write lock.
+      const inventory = await withTransaction(pool, async db => {
+        if (authorize && !(await authorize(db))) return null;
+        if (!await lockArchiveCapture(db, scope, article)) return null;
+        const stored = await archivedImageInventory(db, article.id);
+        const keys = new Set(stored.map(row => row.imageKey));
+        let imageBytes = stored.reduce((sum, row) => sum + Number(row.imageBytes), 0);
+        const inserts = [];
+        for (const row of images) {
+          if (keys.has(row[1]) || keys.size >= maxArchiveImages || imageBytes + row[3].length > archiveBytes) continue;
+          keys.add(row[1]);
+          imageBytes += row[3].length;
+          inserts.push(row);
+        }
+        if (inserts.length) await insertArchivedImages(db, inserts);
+        return { imageKeys: [...keys], imageBytes };
       });
-      return { saved, missing: urls.length - saved };
-    } finally { activeCaptures--; }
+      if (!inventory) return archiveImageResult(article, 'access_changed');
+      return archiveImageResult({ ...article, ...inventory });
+    } finally { active.delete(key); }
   };
 }
 
-module.exports = { archiveImageUrls, encodeArchiveImage: encode, createArchiveCapture, captureArchiveImages: createArchiveCapture() };
+module.exports = { archiveImagePlan, archiveImageResult, encodeArchiveImage: encode, createArchiveCapture,
+  captureArchiveImages: createArchiveCapture() };

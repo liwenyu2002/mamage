@@ -78,6 +78,7 @@ async function loadArchives(db, ctx, articles, { includeLayout = false, persist 
   const [rows] = await db.query(`SELECT a.id,c.blocks,c.partial,${includeLayout ? 'c.wechat_layout AS layout,' : ''}
       w.blocks AS webBlocks,w.partial AS webPartial,w.wechat_layout AS webLayout,i.id AS currentFeed,
       (SELECT JSON_ARRAYAGG(p.image_key) FROM activity_article_archive_images p WHERE p.asset_id=a.id) AS imageKeys,
+      ${capture ? '(SELECT SUM(OCTET_LENGTH(p.bytes)) FROM activity_article_archive_images p WHERE p.asset_id=a.id) AS imageBytes,' : ''}
       IF(c.asset_id IS NULL,COALESCE(i.original_text,i.plain_text),NULL) AS feedText
     FROM activity_assets a
     LEFT JOIN activity_article_archives c ON c.asset_id=a.id
@@ -121,8 +122,10 @@ async function loadArchives(db, ctx, articles, { includeLayout = false, persist 
     }
     if (imageOnly(content.blocks)) content.partial = true;
     article.archive = { ...content, imageKeys: parsed(row.imageKeys, []).sort() };
-    if (capture && !row.blocks && !content.partial && content.blocks.some(b => b.text) && imageOrder(content.blocks).length) {
-      article.capture = { id: article.id, url: article.url, title: article.title, blocks: content.blocks };
+    if (capture && (row.blocks || persist) && imageOrder(content.blocks).length) {
+      article.capture = { id: article.id, url: article.url, title: article.title, blocks: content.blocks,
+        imageKeys: article.archive.imageKeys, imageBytes: Number(row.imageBytes) || 0,
+        unverified: Boolean(content.partial) || !content.blocks.some(b => b.text) };
     }
   }
 }

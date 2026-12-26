@@ -27,6 +27,7 @@ async function bundle() {
           import { createAppRoot } from './createAppRoot';
           import { setToken, bindTabWorkspace } from './services/sessionToken';
           import Reader from './AlbumArticleReader';
+          import AlbumArticleEdit from './AlbumArticleEdit';
           const root = createAppRoot();
           setToken('reader-fixture-session');
           bindTabWorkspace({ 'x-mamage-unit-id': '8' });
@@ -40,6 +41,8 @@ async function bundle() {
               preview: () => { window.localPreviews++; },
             } : null : undefined}
             onClose={() => root.render(null)} />);
+          window.openArchiveForm = () => root.render(<AlbumArticleEdit projectId={8} events={[]}
+            onSaved={() => root.render(null)} onClose={() => root.render(null)} />);
           window.openReader(1);
         `;
       },
@@ -63,12 +66,15 @@ function setup(page, { html, files }) {
     2: { images: { saved: 1, missing: 0 }, blocks: [text, savedBlock],
       layout: `<p>${text.text}</p><img data-article-image="${kept}">` },
     3: { images: { saved: 0, missing: 1 }, partial: true, blocks: [text, missingBlock, caption] },
+    6: { images: { saved: 0, missing: 1 }, partial: true, archiveRetry: { eventId: 10 },
+      blocks: [text, { ...savedBlock, imageStatus: 'missing' }] },
   };
   const requests = [];
   const external = [];
   let allowed = true;
   let photoId = 27;
   let deniedImage = false;
+  let retryCalls = 0;
   const ready = page.route('**/*', async route => {
     const request = route.request();
     const url = new URL(request.url());
@@ -80,9 +86,19 @@ function setup(page, { html, files }) {
     const file = files.get(url.pathname);
     if (file) return route.fulfill({ contentType: file.type === 'chunk' ? 'text/javascript' : 'text/css', body: file.code ?? file.source });
     requests.push(url.pathname + url.search);
-    assert.equal(request.method(), 'GET');
     assert.equal(request.headers().authorization, 'Bearer reader-fixture-session');
     assert.equal(request.headers()['x-mamage-unit-id'], '8');
+    if (url.pathname === '/api/activity-assets/albums/8/articles' && request.method() === 'POST') {
+      return route.fulfill({ status: 201, json: { id: 6, eventId: 10, state: 'linked',
+        images: { saved: 0, missing: 1, reason: 'busy', retryable: true } } });
+    }
+    if (url.pathname === '/api/activity-assets/events/10/assets/6' && request.method() === 'PATCH') {
+      assert.deepEqual(request.postDataJSON(), { action: 'retryArchiveImages' });
+      retryCalls++;
+      detail[6] = { images: { saved: 1, missing: 0 }, blocks: [text, savedBlock] };
+      return route.fulfill({ json: { images: detail[6].images } });
+    }
+    assert.equal(request.method(), 'GET');
     const reading = /^\/api\/activity-assets\/albums\/8\/articles\/(\d+)(?:\/images\/([a-f0-9]+))?$/.exec(url.pathname);
     if (reading) {
       const [, id, key] = reading;
@@ -103,7 +119,9 @@ function setup(page, { html, files }) {
     throw Error('Unexpected fixture request: ' + url.pathname);
   });
   return { ready, requests, external, revoke() { allowed = false; }, move() { photoId = 57; },
-    denyImage(value) { deniedImage = value; } };
+    resetArchive() { detail[6] = { images: { saved: 0, missing: 1 }, partial: true, archiveRetry: { eventId: 10 },
+      blocks: [text, { ...savedBlock, imageStatus: 'missing' }] }; },
+    denyImage(value) { deniedImage = value; }, retryCalls: () => retryCalls };
 }
 
 async function verify(page, fixture, width) {
@@ -180,6 +198,26 @@ async function verify(page, fixture, width) {
   assert.equal(await reader.getByRole('link', { name: '打开原文' }).count(), 0);
   await reader.getByRole('button', { name: '重试' }).click();
   assert.equal(await reader.getByRole('link', { name: '打开原文' }).count(), 0);
+  await page.evaluate(() => window.openArchiveForm());
+  const form = page.getByRole('dialog', { name: '添加相关文章' });
+  await form.getByLabel('原文链接').fill(source);
+  await form.getByLabel('报道标题').fill('已确认报道');
+  await form.getByRole('button', { name: '添加并关联' }).click();
+  const confirmed = page.getByRole('dialog', { name: '报道已关联' });
+  await confirmed.getByText(/归档繁忙/).waitFor();
+  await confirmed.getByRole('button', { name: '重试配图' }).click();
+  await confirmed.getByText('配图已存档', { exact: true }).waitFor();
+  await confirmed.getByRole('button', { name: '完成' }).click();
+  assert.equal(api.retryCalls(), 1);
+
+  api.resetArchive();
+  api.denyImage(false);
+  await page.evaluate(() => window.openReader(6));
+  await reader.getByText('配图未存档（1 张）').waitFor();
+  await reader.getByRole('button', { name: '重试配图' }).click();
+  await reader.getByRole('img', { name: '开幕照片' }).waitFor();
+  assert.equal(await reader.getByRole('button', { name: '重试配图' }).count(), 0);
+  assert.equal(api.retryCalls(), 2);
   const imageRequests = api.requests.filter(url => url.includes('/images/'));
   assert.ok(imageRequests.length >= 3);
   assert.ok(imageRequests.every(url => url.endsWith(kept)));

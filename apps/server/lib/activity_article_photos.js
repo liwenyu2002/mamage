@@ -3,6 +3,7 @@ const path = require('node:path');
 const cheerio = require('cheerio');
 const sharp = require('sharp');
 const { mapConcurrent } = require('./editor_shared/mapConcurrent.mjs');
+const { normalizeUrl } = require('./activity_values');
 const { openPublicHttps } = require('./public_remote_fetch');
 const { fetchWechatArticleHtml, assertAllowedWechatUrl } = require('./wechat_article_source');
 const { unwrapProxyUrl } = require('./wechat_image_rehost');
@@ -56,6 +57,7 @@ function isWechatImageSource(url) {
 function checkImage(url) {
   if (url.protocol !== 'https:' || !isWechatImageSource(url)
     || url.port || url.username || url.password) throw Error('UNSUPPORTED_IMAGE');
+  if (new URL(normalizeUrl(url.href)).search !== url.search) throw Error('UNSUPPORTED_IMAGE');
 }
 
 function wechatImageUrl(src) {

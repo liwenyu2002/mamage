@@ -159,7 +159,11 @@ async function articles(db, ctx, projectId, withPhotos = false, assetId = null, 
 
   if (assetId && !rows.length) throw missing();
   await loadArchives(db, ctx, rows, options);
-  if (assetId) return rows[0];
+  if (assetId) {
+    rows[0].canEditArchive = bindings.get(Number(rows[0].eventId)) && editable(ctx.workspace, project) &&
+      events.some(event => event.id === Number(rows[0].eventId) && event.canEdit);
+    return rows[0];
+  }
   const sections = new Set();
   for (const article of rows) {
     const binding = bindings.get(Number(article.eventId));
@@ -404,7 +408,7 @@ async function linkArticle(db, ctx, projectId, body) {
     if (!body.previousState) throw existing.state === 'excluded'
       ? invalid('ARTICLE_EXCLUDED', '该链接曾被移除。恢复后将沿用原有标题和存档。', 409)
       : invalid('ARTICLE_PENDING', '该链接已在待核对列表中。确认后将使用已有记录。', 409);
-    return changeState(db, ctx, eventId, existing.id, 'linked');
+    return changeState(db, ctx, eventId, existing.id, 'linked', { capture: true });
   }
   // Reuse a matching source's snapshot and provenance. Never fetch a pasted URL
   // or accept source IDs, HTML, or image URLs from the form.

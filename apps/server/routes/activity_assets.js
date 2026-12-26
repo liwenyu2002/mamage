@@ -12,9 +12,10 @@ const { insertAccessAudit } = require('../lib/queries/faces');
 const { matchArticlePhotos } = require('../lib/activity_article_photos');
 const { forReader } = require('../lib/activity_article_content');
 const { workspacePermission } = require('../lib/access_policy');
-const { archiveImageUrls, captureArchiveImages } = require('../lib/activity_article_images');
-const { archivedImage } = require('../lib/queries/activity_assets');
-const { hash } = require('../lib/wechat_monitor_content');
+const { archiveImageResult, captureArchiveImages } = require('../lib/activity_article_images');
+const { archivedImage, archiveApprovalId } = require('../lib/queries/activity_assets');
+const { archiveLinked } = require('../lib/activity_article_archive');
+const { hash, invalid } = require('../lib/wechat_monitor_content');
 const { createRelatedAlbums } = require('../lib/activity_related_albums');
 const { configuredFeeds } = require('../lib/activity_intel_config');
 const { configuredReports } = require('../lib/activity_reports');
@@ -49,6 +50,7 @@ function createRouter(dependencies = {}) {
       if (!captureImages) return res.status(status).json(result);
       const { archiveCapture, ...response } = result;
       if (archiveCapture) {
+        response.eventId = archiveCapture.eventId;
         const scope = req.activity.scope;
         try {
           response.images = await capture(db, scope, archiveCapture, async conn => {
@@ -65,7 +67,7 @@ function createRouter(dependencies = {}) {
           });
         } catch (error) {
           console.warn('[activity-archive-images]', error.code || error.name);
-          response.images = { saved: 0, missing: archiveImageUrls(archiveCapture.blocks).length };
+          response.images = archiveImageResult(archiveCapture);
         }
       }
       res.status(status).json(response);
@@ -83,14 +85,16 @@ function createRouter(dependencies = {}) {
     activities.linkArticle(conn, ctx, id(p.projectId), body), 201, true));
   router.delete('/albums/:projectId/articles/:assetId', run((conn, ctx, p, body) =>
     activities.unlinkArticle(conn, ctx, id(p.projectId), id(p.assetId), body)));
-  const readingCopy = (req, options) => withTransaction(db, conn => activities.articles(conn, req.activity,
-    id(req.params.projectId), false, id(req.params.assetId), options));
-  router.get('/albums/:projectId/articles/:assetId', async (req, res, next) => {
-    try {
-      const article = await readingCopy(req, { includeLayout: true });
-      res.json(forReader({ blocks: [], summary: article.summary, partial: !article.archive, ...article.archive }));
-    } catch (error) { next(error); }
-  });
+  router.get('/albums/:projectId/articles/:assetId', run(async (conn, ctx, p) => {
+    const article = await activities.articles(conn, ctx, id(p.projectId), false, id(p.assetId),
+      { includeLayout: true, capture: true });
+    const data = forReader({ blocks: [], summary: article.summary, partial: !article.archive, ...article.archive });
+    if (article.canEditArchive && article.capture && archiveImageResult(article.capture).retryable &&
+        await archiveApprovalId(conn, article.eventId, article.id) != null) {
+      data.archiveRetry = { eventId: article.eventId };
+    }
+    return data;
+  }));
   router.get('/albums/:projectId/articles/:assetId/images/:key', async (req, res, next) => {
     try {
       const bytes = await withTransaction(db, conn => activities.articleImage(conn, req.activity,
@@ -130,8 +134,15 @@ function createRouter(dependencies = {}) {
   router.get('/events/:eventId/candidates', run((conn, ctx, p) => activities.candidates(conn, ctx, id(p.eventId))));
   router.get('/events/:eventId/material', run((conn, ctx, p, body, q) => writing.material(conn, ctx, id(p.eventId), q)));
   router.post('/events/:eventId/assets', run((conn, ctx, p, body) => activities.add(conn, ctx, id(p.eventId), body), 201, true));
-  router.patch('/events/:eventId/assets/:assetId', run((conn, ctx, p, body) =>
-    activities.update(conn, ctx, id(p.eventId), id(p.assetId), body), 200, true));
+  router.patch('/events/:eventId/assets/:assetId', run(async (conn, ctx, p, body) => {
+    const eventId = id(p.eventId), assetId = id(p.assetId);
+    if (body.action !== 'retryArchiveImages') return activities.update(conn, ctx, eventId, assetId, body);
+    await activities.getEvent(conn, ctx, eventId, true);
+    const approvalId = await archiveApprovalId(conn, eventId, assetId);
+    const archive = approvalId != null && await archiveLinked(conn, ctx, eventId, assetId, { capture: true, persist: false });
+    if (!archive) throw invalid('ARCHIVE_IMAGES_UNAVAILABLE', '这篇报道暂无可重试的已确认图文存档', 409);
+    return { id: assetId, state: 'linked', archiveCapture: { ...archive, eventId, approvalId } };
+  }, 200, true));
 
   router.use((error, req, res, next) => {
     if (sendWorkspaceError(res, error)) return;

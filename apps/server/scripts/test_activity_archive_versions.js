@@ -25,7 +25,12 @@ function fixture() {
       if (sql.includes('FROM activity_history')) {
         const [eventId, id] = params;
         const article = assets.get(id);
-        return [article?.eventId === eventId ? [{ id: article.approvalId }] : []];
+        return [article?.eventId === eventId ? [{ id: article.approvalId, action: article.linked ? 'linked' : 'excluded' }] : []];
+      }
+      if (sql.includes('SELECT image_key AS imageKey')) {
+        const prefix = params[0] + ':';
+        return [[...images].filter(([key]) => key.startsWith(prefix)).map(([key, image]) =>
+          ({ imageKey: key.slice(prefix.length), imageBytes: image.bytes.length }))];
       }
       if (sql.includes('FOR UPDATE')) {
         assert.match(sql, /a.state='linked'.*e.scope_key=.*a.source_url=/s);
@@ -43,7 +48,6 @@ function fixture() {
         }
         return [{}];
       }
-      if (sql.startsWith('SELECT COUNT')) return [[{ count: [...images.keys()].filter(key => key.startsWith(params[0] + ':')).length }]];
       assert.match(sql, /SHA2\(image.url,256\)=p.image_key/);
       const [key, id, workspace] = params;
       const asset = assets.get(id);
@@ -90,7 +94,7 @@ test('changed source, deadline and unlinked confirmation cannot seed missing ima
     verify: async () => ({ blocks: [paragraph('已确认正文'), b, a] }),
     download: async () => { rounds++; },
   });
-  assert.deepEqual(await capture(state.pool, scope, article), { saved: 0, missing: 2 });
+  assert.deepEqual(await capture(state.pool, scope, article), { saved: 0, missing: 2, reason: 'source_changed', retryable: false });
   assert.equal(rounds, 0);
   const controller = new AbortController();
   t.mock.method(AbortSignal, 'timeout', () => controller.signal);
@@ -98,7 +102,7 @@ test('changed source, deadline and unlinked confirmation cannot seed missing ima
     verify: async () => ({ blocks: article.blocks }),
     download: async () => { rounds++; controller.abort(); throw controller.signal.reason; },
   });
-  assert.deepEqual(await expired(state.pool, scope, article), { saved: 0, missing: 2 });
+  assert.deepEqual(await expired(state.pool, scope, article), { saved: 0, missing: 2, reason: 'incomplete', retryable: true });
   assert.equal(rounds, 1);
   const removed = createArchiveCapture({
     verify: async () => ({ blocks: article.blocks }),
@@ -108,7 +112,7 @@ test('changed source, deadline and unlinked confirmation cannot seed missing ima
     },
   });
   t.mock.restoreAll();
-  assert.deepEqual(await removed(state.pool, scope, article), { saved: 0, missing: 2 });
+  assert.deepEqual(await removed(state.pool, scope, article), { saved: 0, missing: 2, reason: 'access_changed', retryable: false });
   assert.equal(state.images.size, 0);
 });
 
@@ -129,7 +133,7 @@ test('a 21-image article archives the closing photo and reports missing unique p
       return address === photos[1].url ? detailed : png;
     },
   });
-  assert.deepEqual(await capture(state.pool, scope, article), { saved: 20, missing: 1 });
+  assert.deepEqual(await capture(state.pool, scope, article), { saved: 20, missing: 1, reason: 'incomplete', retryable: true });
   assert.deepEqual(requested, photos.map(block => block.url));
   assert.ok(await dao.archivedImage(state.conn, scope, 1, hash(photos.at(-1).url)));
   const stored = [...state.images.values()];
@@ -157,9 +161,68 @@ test('an over-limit article samples the whole gallery while storing at most 32 U
     active--;
     return png;
   } });
-  assert.deepEqual(await capture(state.pool, scope, article), { saved: 32, missing: 28 });
+  assert.deepEqual(await capture(state.pool, scope, article), { saved: 32, missing: 28, reason: 'limit', retryable: false });
   assert.equal(maxActive, 3);
   for (const block of [photos[0], photos.at(-1)]) assert.ok(await dao.archivedImage(state.conn, scope, 1, hash(block.url)));
+});
+
+test('the third archive and duplicate work report busy; retry downloads only missing images', async () => {
+  const state = fixture();
+  const items = [1, 2, 3].map(id => ({
+    id, eventId: id, approvalId: id, url, blocks: [paragraph('正文'), a, b], linked: true, scope,
+  }));
+  for (const item of items) state.assets.set(item.id, item);
+  const first = Buffer.from(await sharp({ create: { width: 8, height: 8, channels: 3, background: 'red' } }).png().toBuffer());
+  const changed = Buffer.from(await sharp({ create: { width: 8, height: 8, channels: 3, background: 'blue' } }).png().toBuffer());
+  const ready = Promise.withResolvers(), release = Promise.withResolvers();
+  let started = 0, allowB = false;
+  const reads = [];
+  const capture = createArchiveCapture({
+    async verify(item) {
+      if (++started === 2) ready.resolve();
+      await release.promise;
+      return { blocks: item.blocks };
+    },
+    async download(url) {
+      reads.push(url);
+      if (url === b.url && !allowB) throw Error('offline');
+      return allowB ? changed : first;
+    },
+  });
+  const running = items.slice(0, 2).map(article => capture(state.pool, scope, article));
+  await ready.promise;
+  try {
+    for (const item of [items[0], items[2]]) {
+      assert.deepEqual(await capture(state.pool, scope, item), { saved: 0, missing: 2, reason: 'busy', retryable: true });
+    }
+    assert.equal(started, 2);
+  } finally { release.resolve(); }
+  await Promise.all(running);
+  assert.deepEqual(await capture(state.pool, scope, items[2]), { saved: 1, missing: 1, reason: 'incomplete', retryable: true });
+  const old = await dao.archivedImage(state.conn, scope, 3, hash(a.url));
+  reads.length = 0;
+  allowB = true;
+  assert.deepEqual(await capture(state.pool, scope, { ...items[2], imageKeys: [hash(a.url)], imageBytes: old.length }),
+    { saved: 2, missing: 0 });
+  assert.deepEqual(reads, [b.url]);
+  assert.deepEqual(await dao.archivedImage(state.conn, scope, 3, hash(a.url)), old);
+});
+
+test('retry blocks credential-bearing and private sources before a network request', async t => {
+  const dns = t.mock.method(require('node:dns').promises, 'lookup', async () => [{ address: '127.0.0.1', family: 4 }]);
+  const https = t.mock.method(require('node:https'), 'request', () => { throw Error('must not open a connection'); });
+  const capture = createArchiveCapture({ download: async () => assert.fail('unverified pages must not download images') });
+  const article = { id: 1, eventId: 1, approvalId: 1, title: '正文', blocks: [paragraph('已确认正文'), a] };
+  const pool = { getConnection: async () => assert.fail('unverified pages must not write') };
+  for (const unsafe of ['https://127.0.0.1/private', 'https://private.example.org/article',
+    'https://user:pass@example.org/article', 'https://news.example.org/article?token=private-value']) {
+    assert.deepEqual(await capture(pool, scope, { ...article, url: unsafe }),
+      { saved: 0, missing: 1, reason: 'source_unavailable', retryable: true });
+  }
+  assert.deepEqual(await capture(pool, scope, { ...article, url, unverified: true }),
+    { saved: 0, missing: 1, reason: 'archive_unverified', retryable: false });
+  assert.equal(dns.mock.calls.length, 1);
+  assert.equal(https.mock.calls.length, 0);
 });
 
 test('legacy repair needs a pinned revision and preserves repeated image order', async t => {
@@ -238,13 +301,63 @@ test('capture does not hold a database lock during download or write after a new
       await dao.setAssetState(db, article.eventId, article.id, 'linked');
       const laterApproval = await dao.record(db, context, article.eventId, 'linked', { assetId: article.id });
       resume.resolve();
-      assert.deepEqual(await pending, { saved: 0, missing: 1 });
+      assert.deepEqual(await pending, { saved: 0, missing: 1, reason: 'access_changed', retryable: false });
       assert.equal(await dao.archivedImage(db, scope, article.id, hash(a.url)), undefined);
 
       const reapproved = { ...article, approvalId: laterApproval };
-      assert.deepEqual(await capture(db, scope, reapproved, async () => false), { saved: 0, missing: 1 });
+      assert.deepEqual(await capture(db, scope, reapproved, async () => false), { saved: 0, missing: 1, reason: 'access_changed', retryable: false });
       assert.equal(await dao.archivedImage(db, scope, article.id, hash(a.url)), undefined);
       assert.deepEqual(await capture(db, scope, reapproved, async () => true), { saved: 1, missing: 0 });
       assert.equal((await sharp(await dao.archivedImage(db, scope, article.id, hash(a.url))).metadata()).format, 'webp');
     } finally { resume.resolve(); }
   }));
+
+test('confirmation and authorized retry supplement a stored edition without replacing bytes or accepting URLs',
+  { ...activityDbTest, timeout: 8000 }, async () => {
+    const png = await sharp({ create: { width: 8, height: 8, channels: 3, background: 'red' } }).png().toBuffer();
+    const stored = await encodeArchiveImage(png);
+    const blocks = [paragraph('已确认正文'), a, b];
+    const reads = [];
+    const capture = createArchiveCapture({
+      verify: async article => ({ blocks: article.blocks }),
+      download: async address => { reads.push(address); return png; },
+    });
+    let busy = true;
+    await sandbox(async (db, base) => {
+      const root = base + '/api/activity-assets';
+      const path = root + '/events/1/assets/1';
+      const reader = root + '/albums/1/articles/1';
+      const send = (body, headers = {}) => fetch(path, { method: 'PATCH',
+        headers: { 'content-type': 'application/json', ...headers }, body: JSON.stringify(body) });
+      await db.query(`INSERT INTO activity_events(id,scope_key,name,created_by) VALUES (1,?,'离线会务',7);
+        INSERT INTO activity_albums(event_id,project_id) VALUES (1,1);
+        INSERT INTO activity_assets(id,event_id,channel,title,source_url,url_hash,state)
+          VALUES (1,1,'公众号','离线正文',?,?,'pending');
+        INSERT INTO activity_article_archives(asset_id,blocks,plain_text) VALUES (1,?,'已确认正文');
+        INSERT INTO activity_article_archive_images VALUES (1,?,?,?)`,
+      [scope, url, hash(url), JSON.stringify(blocks), hash(a.url), digest(stored), stored]);
+      const linked = await send({ state: 'linked', previousState: 'pending' });
+      assert.equal(linked.status, 200);
+      assert.deepEqual((await linked.json()).images, { saved: 1, missing: 1, reason: 'busy', retryable: true });
+      const status = await (await fetch(reader)).json();
+      assert.deepEqual(status.archiveRetry, { eventId: 1 });
+      busy = false;
+      const retry = { action: 'retryArchiveImages', url: 'http://127.0.0.1/private', blocks: [] };
+      assert.equal((await send(retry, { 'x-test-role': 'viewer' })).status, 403);
+      assert.equal((await send(retry, { 'x-test-unit': '30' })).status, 404);
+      assert.equal((await (await fetch(reader, { headers: { 'x-test-role': 'viewer' } })).json()).archiveRetry, undefined);
+      assert.deepEqual(reads, []);
+      const result = await send(retry);
+      assert.equal(result.status, 200);
+      assert.deepEqual((await result.json()).images, { saved: 2, missing: 0 });
+      assert.deepEqual(reads, [b.url]);
+      assert.deepEqual(await dao.archivedImage(db, scope, 1, hash(a.url)), stored);
+      assert.deepEqual((await (await send(retry)).json()).images, { saved: 2, missing: 0 });
+      assert.deepEqual(reads, [b.url]);
+      await send({ state: 'pending', previousState: 'linked' });
+      assert.equal((await send(retry)).status, 409);
+      assert.deepEqual(reads, [b.url]);
+    }, new Map(), undefined, new Map(), undefined, undefined, undefined, (pool, workspace, article, authorize) =>
+      busy ? { saved: article.imageKeys.length, missing: 1, reason: 'busy', retryable: true }
+        : capture(pool, workspace, article, authorize));
+  });

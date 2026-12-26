@@ -3,6 +3,7 @@ import AlbumFormModal from './AlbumFormModal';
 import { Button, Input } from './ui';
 import GlassSelect from './ui/GlassSelect';
 import { activityRequest } from './activityAssetsApi';
+import ArticleArchiveRetry, { archiveImageMessage } from './ArticleArchiveRetry';
 import { publicArticleUrl } from './utils/activityIntelImport';
 import './ActivityAssetsPanel.css';
 
@@ -23,6 +24,7 @@ export default function AlbumArticleEdit({ projectId, events, article, onClose, 
   const [title, setTitle] = React.useState('');
   const [link, setLink] = React.useState('');
   const [notice, setNotice] = React.useState(null);
+  const [archive, setArchive] = React.useState(null);
   const [busy, setBusy] = React.useState(false);
   const pending = React.useRef(null);
   React.useEffect(() => () => pending.current?.abort(), []);
@@ -44,11 +46,13 @@ export default function AlbumArticleEdit({ projectId, events, article, onClose, 
     const scope = target ? { eventId: target.id, version: target.version } : {};
     const path = `/albums/${projectId}/articles`;
     try {
-      await activityRequest(article ? path + '/' + article.id : path, {
+      const result = await activityRequest(article ? path + '/' + article.id : path, {
         method: article ? 'DELETE' : 'POST', signal: controller.signal,
         body: article ? scope : { ...scope, url, title: title.trim(), channel: channelFor(url), previousState },
       });
-      if (!controller.signal.aborted) onSaved(article && { ...scope, url: article.url, previousState: 'excluded' });
+      if (controller.signal.aborted) return;
+      if (result?.images?.missing > 0) setArchive(result);
+      else onSaved(article && { ...scope, url: article.url, previousState: 'excluded' });
     } catch (err) {
       if (controller.signal.aborted) return;
       const code = err.details?.error;
@@ -60,6 +64,13 @@ export default function AlbumArticleEdit({ projectId, events, article, onClose, 
       if (!controller.signal.aborted) setBusy(false);
     }
   }
+
+  if (archive) return <AlbumFormModal visible title="报道已关联" width={430} className="activity-assets-panel"
+    onCancel={() => onSaved()} footer={<Button onClick={() => onSaved()}>完成</Button>}>
+    <p role="status">{archiveImageMessage(archive.images) || '配图已存档'}</p>
+    <ArticleArchiveRetry eventId={archive.eventId} assetId={archive.id} images={archive.images}
+      onResult={images => setArchive(previous => ({ ...previous, images }))} />
+  </AlbumFormModal>;
 
   const close = () => { if (!pending.current) onClose(notice?.stale); };
   return <AlbumFormModal visible title={article ? '移除关联' : '添加相关文章'} width={430}
@@ -101,6 +112,7 @@ export default function AlbumArticleEdit({ projectId, events, article, onClose, 
 export function ArticleUndo({ projectId, removed, onRestore }) {
   const [busy, setBusy] = React.useState(false);
   const [error, setError] = React.useState('');
+  const [archive, setArchive] = React.useState(null);
   const pending = React.useRef(null);
   React.useEffect(() => () => pending.current?.abort(), []);
   async function restore() {
@@ -109,8 +121,10 @@ export function ArticleUndo({ projectId, removed, onRestore }) {
     pending.current = controller;
     setBusy(true);
     try {
-      await activityRequest(`/albums/${projectId}/articles`, { method: 'POST', body: removed, signal: controller.signal });
-      if (!controller.signal.aborted) onRestore();
+      const result = await activityRequest(`/albums/${projectId}/articles`, { method: 'POST', body: removed, signal: controller.signal });
+      if (controller.signal.aborted) return;
+      if (result?.images?.missing > 0) setArchive(result);
+      else onRestore();
     } catch (err) {
       if (!controller.signal.aborted) setError(err.message || '暂时无法撤销');
     } finally {
@@ -118,6 +132,12 @@ export function ArticleUndo({ projectId, removed, onRestore }) {
       if (!controller.signal.aborted) setBusy(false);
     }
   }
+  if (archive) return <div className="album-articles__undo">
+    <span role="status">已恢复关联 · {archiveImageMessage(archive.images) || '配图已存档'}</span>
+    <ArticleArchiveRetry eventId={archive.eventId} assetId={archive.id} images={archive.images}
+      onResult={images => setArchive(previous => ({ ...previous, images }))} />
+    <Button size="small" theme="borderless" onClick={() => onRestore()}>完成</Button>
+  </div>;
   return <p className="album-articles__undo">
     <span role="status">{error || '已移除关联'}</span>
     <Button size="small" theme="borderless" onClick={restore} loading={busy}>撤销</Button>

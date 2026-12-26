@@ -72,3 +72,20 @@ test('album names combine with report keywords only through live, authorized bin
   const revoked = await fetch(root + new URLSearchParams({ q: '青峦图集 林岚', preview: '1' }));
   assert.deepEqual((await revoked.json()).events, []);
 }));
+
+test('exact approved titles rank above recent mentions before the preview cap', activityDbTest, () => sandbox(async (db, base) => {
+  const query = '海潮专题报道';
+  const ids = Array.from({ length: 26 }, (_, index) => index + 1);
+  await db.query('INSERT INTO activity_events(id,scope_key,name,created_by) VALUES ?',
+    [ids.map(id => [id, '10:20', '活动 ' + id, 7])]);
+  await db.query('INSERT INTO activity_albums(event_id,project_id) VALUES ?',
+    [ids.map(id => [id, id === 26 ? 4 : 1])]);
+  await db.query(`INSERT INTO activity_assets(id,event_id,state,channel,title,source_url,url_hash,published_at,summary)
+    VALUES ?`, [ids.map(id => [id, id, 'linked', '其他', id === 1 || id === 26 ? query : '新报道 ' + id,
+    'https://fixture.invalid/' + id, hash(String(id)), id === 1 ? '2025-01-01' : '2026-01-01', id === 1 ? '' : query])]);
+  const res = await fetch(base + '/api/activity-assets/search?' + new URLSearchParams({ preview: '1', q: query }));
+  assert.equal(res.status, 200);
+  const reports = (await res.json()).events.flatMap(event => event.reports);
+  assert.deepEqual(reports.map(report => report.id), [1, ...ids.slice(2, 25).reverse()]);
+  assert.equal(reports[0].title, query);
+}));

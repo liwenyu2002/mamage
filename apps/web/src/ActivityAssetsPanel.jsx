@@ -7,6 +7,7 @@ import { GlassTabs } from './components/liquid-glass/glass-tabs';
 import AlbumFormModal from './AlbumFormModal';
 import ArticleAlbumSuggestions, { useArticleAlbums } from './ArticleAlbumSuggestions';
 import ActivityIntelImport from './ActivityIntelImport';
+import ArticleArchiveRetry, { archiveImageMessage } from './ArticleArchiveRetry';
 import { activityRequest } from './activityAssetsApi.js';
 import { copyText } from './utils/clipboard';
 import './ActivityAssetsPanel.css';
@@ -412,7 +413,7 @@ export default function ActivityAssetsPanel({ projectId, albumTitle, albumDate, 
       setTab(nextTab);
       setScreen(screen === 'remove' ? 'add' : 'reports');
       setAddMode('existing');
-      setNotice({ message });
+      setNotice({ message, images: result?.images, assetId: result?.id, archiveEventId: result?.eventId || eventId });
       refresh();
       content.current?.focus({ preventScroll: true });
     } catch (error) {
@@ -530,7 +531,10 @@ export default function ActivityAssetsPanel({ projectId, albumTitle, albumDate, 
   }
 
   const footer = <>
-    {notice && <span className="activity-notice" role={notice.error ? 'alert' : 'status'}>{notice.message}</span>}
+    {notice && <span className="activity-notice" role={notice.error ? 'alert' : 'status'}>{notice.message}{notice.images?.missing > 0 && ` · ${archiveImageMessage(notice.images)}`}</span>}
+    {notice?.images?.missing > 0 && <ArticleArchiveRetry eventId={notice.archiveEventId} assetId={notice.assetId}
+      images={notice.images} onResult={images => setNotice(previous => previous && ({ ...previous, images,
+        message: images?.missing ? previous.message : '配图已存档' }))} />}
     {hasFormAction && <span ref={setFormActions} />}
     {reviewing && detail && <>
       {canEdit && <Button icon={<Link2 />} disabled={busy} onClick={() => navigate('manual')}>补充报道</Button>}

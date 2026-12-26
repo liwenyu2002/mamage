@@ -5,6 +5,7 @@ import { activityRequest } from './activityAssetsApi';
 import { GlassPopoverPanel } from './components/liquid-glass/glass-popover';
 import { request } from './services/request';
 import { Button } from './ui';
+import ArticleArchiveRetry, { archiveImageMessage } from './ArticleArchiveRetry';
 import WriteFromArticle from './WriteFromArticle';
 import { cycleDialogTab, useModalFocus } from './ui/dialogFocus';
 import { isComposingKey } from './utils/keyboard';
@@ -125,6 +126,7 @@ function ArticleReader({ projectId, article, matchImage, locateMatchedPhotos = f
   const [unavailableMatches, setUnavailableMatches] = React.useState(new Set());
   const [previewError, setPreviewError] = React.useState(false);
   const [detail, setDetail] = React.useState(null);
+  const [archiveResult, setArchiveResult] = React.useState(null);
   const [attempt, setAttempt] = React.useState(0);
   const path = `/albums/${projectId}/articles/${article.id}`;
   const matchPath = `/albums/${projectId}/article-photos?cached=1&assetId=${encodeURIComponent(article.id)}`;
@@ -269,6 +271,14 @@ function ArticleReader({ projectId, article, matchImage, locateMatchedPhotos = f
               ? `仅部分配图已存档（${imageCounts.saved}/${imageCounts.saved + imageCounts.missing} 张）`
               : `配图未存档（${imageCounts.missing} 张）`}
           </p>}
+          {detail?.archiveRetry && imageCounts?.missing > 0 && <div className="album-reader__image-note">
+            {archiveResult?.reason && <span role="status">{archiveImageMessage(archiveResult)}</span>}
+            <ArticleArchiveRetry eventId={detail.archiveRetry.eventId} assetId={article.id}
+              images={archiveResult || { retryable: true }} onResult={images => {
+                setArchiveResult(images);
+                if (images?.saved > imageCounts.saved) setAttempt(n => n + 1);
+              }} />
+          </div>}
           {previewError && <p role="status" className="album-reader__archive-note">本册照片已不可用，请刷新相册后再试。</p>}
           {renderBody()}
         </article>
