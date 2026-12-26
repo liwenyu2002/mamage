@@ -120,7 +120,8 @@ async function listSceneryAlbumPhotos(db, { orgId, workspace, random, limit }) {
   return rows || [];
 }
 
-async function findPhotoForDisplay(db, photoId, orgId) {
+async function findPhotoForDisplay(db, photoId, { workspace, projectId, unitId }) {
+  const owner = photoOwnerFilter(workspace, 'p');
   const [rows] = await db.query(
     `SELECT ${PHOTO_BROWSING_COLUMNS}${PHOTO_AI_COLUMNS}, p.public_download_url AS publicDownloadUrl,
             p.detailed_description AS detailedDescription, p.ocr_text AS ocrText,
@@ -128,7 +129,8 @@ async function findPhotoForDisplay(db, photoId, orgId) {
        FROM photos p
        ${PHOTO_BROWSING_JOINS}
        ${VIDEO_ANALYSIS_JOIN}
-      WHERE p.id = ? AND p.organization_id <=> ? LIMIT 1`, [photoId, orgId]);
+      WHERE p.id = ? AND p.organization_id <=> ? AND p.project_id <=> ? AND p.unit_id <=> ?${owner.sql}
+      LIMIT 1`, [photoId, workspace.orgId, projectId, unitId, ...owner.params]);
   return rows?.[0];
 }
 

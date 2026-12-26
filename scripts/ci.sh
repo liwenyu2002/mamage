@@ -38,6 +38,7 @@ server_regressions=(
   apps/server/scripts/test_news_preview_renderer.js
   apps/server/scripts/test_photo_delivery_integration.js
   apps/server/scripts/test_photo_route_queries.js
+  apps/server/scripts/test_photo_detail_access.js
   apps/server/scripts/test_photo_station_items.js
   apps/server/scripts/test_stream_search_media_scope.js
   apps/server/scripts/test_photo_upload_receipts.js

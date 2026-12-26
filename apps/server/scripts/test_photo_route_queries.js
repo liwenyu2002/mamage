@@ -92,14 +92,14 @@ test('scenery albums scope by project unit and keep the original random and rece
 test('detail and media lookups keep organization scope and their distinct projections', async () => {
   const row = { id: 11, url: 'uploads/full.jpg', thumb_url: 'uploads/thumb.jpg' };
   const db = database(() => [[row]]);
-  assert.equal(await photos.findPhotoForDisplay(db, 11, 2), row);
+  assert.equal(await photos.findPhotoForDisplay(db, 11, { workspace: { ...workspace, orgId: 2 }, projectId: 89, unitId: 8 }), row);
   assert.equal(await photos.readPhotoMediaInOrganization(db, 11, null), row);
   const [detail, media] = db.calls;
-  assert.deepEqual(detail.params, [11, 2]);
+  assert.deepEqual(detail.params, [11, 2, 89, 8, 47]);
   assert.deepEqual(media.params, [11, null]);
   assert.match(detail.sql, /p\.source_attribution AS sourceAttribution/);
   assert.match(detail.sql, /pvs\.analysis_json AS videoAnalysis/);
-  assert.match(detail.sql, /WHERE p\.id = \? AND p\.organization_id <=> \? LIMIT 1/);
+  assert.match(detail.sql, /WHERE p\.id = \? AND p\.organization_id <=> \? AND p\.project_id <=> \? AND p\.unit_id <=> \? AND p\.photographer_id = \?/);
   assert.match(media.sql, /WHERE id = \? AND organization_id <=> \? LIMIT 1/);
 });
 

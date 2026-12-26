@@ -32,11 +32,18 @@ const {
 } = require('../lib/workspace_access');
 
 router.param('id', async (req, res, next, value) => {
+  const readingDetail = req.route?.path === '/:id' && (req.method === 'GET' || req.method === 'HEAD');
+  if (readingDetail) {
+    res.set('Cache-Control', 'private, no-store');
+    res.vary('Authorization');
+    res.vary('x-mamage-unit-id');
+  }
   try {
     if (!/^\d+$/.test(String(value)) || !Number.isSafeInteger(Number(value)) || Number(value) <= 0) return res.status(400).json({ error: 'INVALID_PHOTO_ID' });
     await populateReqUserFromAuthIfPresent(req);
     const action = req.method === 'PATCH' ? 'metadata' : req.method === 'DELETE' ? 'edit' : 'read';
-    await requirePhotoAccess(req, Number(value), action);
+    const readablePhoto = await requirePhotoAccess(req, Number(value), action);
+    if (readingDetail) res.locals.readablePhoto = readablePhoto;
     next();
   } catch (err) {
     if (!sendWorkspaceError(res, err)) next(err);
@@ -1377,16 +1384,20 @@ router.get('/:id/direct-url', requirePermission('photos.view'), async (req, res)
 // GET /api/photos/:id
 router.get('/:id', requirePermission('photos.view'), async (req, res) => {
   try {
-    const id = parseInt(req.params.id, 10);
-    if (Number.isNaN(id)) return res.status(400).json({ error: 'invalid id' });
-
-    const orgId = req.user && (req.user.organization_id !== undefined && req.user.organization_id !== null) ? parseInt(req.user.organization_id, 10) : null;
-    const p = await photosDao.findPhotoForDisplay(pool, id, orgId);
-    if (!p) return res.status(404).json({ error: 'photo not found' });
+    const readable = res.locals.readablePhoto;
+    if (!readable) return res.status(404).json({ error: 'PHOTO_NOT_FOUND' });
+    const id = Number(req.params.id);
+    const workspace = await resolveWorkspace(req);
+    const projectId = readable.project_id ?? null;
+    // A collection grant may allow delivery of a photo without granting its album.
+    const album = projectId === null ? null : await requireProjectAccess(req, projectId, 'read');
+    const unitId = album ? album.unit_id ?? null : readable.unit_id ?? null;
+    const p = await photosDao.findPhotoForDisplay(pool, id, { workspace, projectId, unitId });
+    if (!p) return res.status(404).json({ error: 'PHOTO_NOT_FOUND' });
 
     function resolveUrl(raw) {
       if (!raw) return null;
-      return buildMediaUrl(raw, { userId: req.user && req.user.id, photoId: p.id });
+      return buildMediaUrl(raw, { userId: req.user.id, photoId: p.id, workspaceId: workspace.unitId });
     }
 
     let sourceAttribution = null;
@@ -1445,6 +1456,10 @@ router.get('/:id', requirePermission('photos.view'), async (req, res) => {
     const [result] = await attachVideoProcessingState([response], { db: pool });
     res.json(result);
   } catch (err) {
+    if (err instanceof WorkspaceAccessError && err.status === 404) {
+      return res.status(404).json({ error: 'PHOTO_NOT_FOUND' });
+    }
+    if (sendWorkspaceError(res, err)) return;
     console.error('GET /api/photos/:id error:', err && err.stack ? err.stack : err);
     res.status(500).json({ error: 'Internal server error' });
   }
