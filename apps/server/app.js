@@ -88,7 +88,7 @@ const runtime = createRuntimeLifecycle({
     if (distributed()) await coordinator.stopDispatch();
     requeueTimers.forEach(timer => { clearTimeout(timer); clearInterval(timer); });
     await Promise.all([
-      ...['organization_copy_worker', 'external_import_worker', 'ai_job_worker', 'ai_tags_worker', 'face_auto_worker', 'image_similarity', 'search_visual_worker', 'wechat_monitor_worker']
+      ...['organization_copy_worker', 'external_import_worker', 'ai_job_worker', 'ai_tags_worker', 'face_auto_worker', 'image_similarity', 'search_visual_worker', 'wechat_monitor_worker', 'activity_intel_worker']
         .map(name => require(`./lib/${name}`).stop()),
       uploadRouter.stopBackgroundTasks(), videoProjectsRouter.stopBackgroundTasks(), photosRouter.stopBackgroundTasks(),
     ]);
@@ -282,6 +282,7 @@ function startBackgroundWorkers() {
   require('./lib/external_import_worker').start();
   require('./lib/ai_job_worker').start();
   require('./lib/wechat_monitor_worker').start();
+  require('./lib/activity_intel_worker').start(() => !distributed() || coordinator.isLeader());
   require('./lib/face_auto_worker').start();
 
   // AI 打标队列是纯内存的：重启后把 pending/running 孤儿重新入队。

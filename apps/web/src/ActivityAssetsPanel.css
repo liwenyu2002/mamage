@@ -59,6 +59,20 @@
 .activity-assets-panel .activity-muted,
 .activity-assets-panel .activity-meta { color: var(--glass-control-muted); font-size: 12px; }
 .activity-assets-panel .activity-meta { display: flex; flex-wrap: wrap; gap: 4px 12px; }
+.activity-assets-panel .activity-hints {
+  padding: 8px 12px;
+  background: var(--glass-control-fill);
+  border-radius: var(--mamage-control-radius);
+  font-size: 13px;
+}
+.activity-assets-panel .activity-hints summary { cursor: pointer; font-weight: 600; }
+.activity-assets-panel .activity-hints .activity-report { margin-top: 10px; }
+.activity-assets-panel .activity-hints .activity-summary {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+}
 .activity-assets-panel .activity-empty { padding-block: 24px; color: var(--glass-control-muted); text-align: center; }
 .activity-assets-panel .activity-note {
   padding: 8px 12px;

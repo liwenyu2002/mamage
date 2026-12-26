@@ -108,12 +108,17 @@ function bodyText(row) {
 }
 
 function candidate(row, reason) {
-  const articleId = Number(row.articleId), revisionId = Number(row.revisionId);
+  const identity = row.intelId != null
+    ? { intelId: Number(row.intelId), version: row.version }
+    : { articleId: Number(row.articleId), revisionId: Number(row.revisionId) };
   const title = excerpt(row.title, 255);
-  if (!validId(articleId) || !validId(revisionId) || !title) return null;
+  if (!title) return null;
+  if (row.intelId != null) {
+    if (!validId(identity.intelId) || !/^[0-9a-f]{64}$/.test(identity.version)) return null;
+  } else if (!validId(identity.articleId) || !validId(identity.revisionId)) return null;
   let url;
   try { url = normalizeUrl(row.url); } catch { return null; }
-  return { articleId, revisionId, title, url, channel: row.channel, publishedAt: row.publishedAt || null,
+  return { ...identity, title, url, channel: row.channel, publishedAt: row.publishedAt || null,
     summary: excerpt(row.summary || bodyText(row), 200), reason };
 }
 
@@ -173,7 +178,8 @@ function rank(clue, rows, excludedUrls = new Set()) {
   }
   matches.sort((a, b) => b.score - a.score || a.distance - b.distance ||
     (b.item.publishedAt || '').localeCompare(a.item.publishedAt || '') ||
-    b.item.articleId - a.item.articleId || b.item.revisionId - a.item.revisionId);
+    (b.item.articleId ?? b.item.intelId) - (a.item.articleId ?? a.item.intelId) ||
+    (b.item.revisionId || 0) - (a.item.revisionId || 0));
   const best = new Map();
   for (const { item } of matches) {
     if (!best.has(item.url)) best.set(item.url, item);
@@ -223,4 +229,4 @@ async function readCandidate(db, scope, articleId, revisionId) {
   return row ? candidate(monitorRow(row), '当前工作空间的公众号文章，版本已核对') : null;
 }
 
-module.exports = { findCandidates, readCandidate, rankCandidates };
+module.exports = { findCandidates, readCandidate, rankCandidates, chinaDay, BEFORE, AFTER };

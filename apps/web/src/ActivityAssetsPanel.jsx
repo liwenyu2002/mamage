@@ -27,6 +27,25 @@ function scopeLabel(event) {
   return event.sectionId == null ? '整册' : event.sectionName || '环节待核实';
 }
 
+function uniqueReports(items, assets = []) {
+  // The two sources have independent IDs but can recommend the same URL.
+  const keys = ({ articleId, intelId, url }) => [
+    articleId != null && `article-${articleId}`, intelId != null && `intel-${intelId}`, url,
+  ].filter(Boolean);
+  const known = new Set(assets.flatMap(keys));
+  return items.filter(item => {
+    const ids = keys(item);
+    if (ids.some(id => known.has(id))) return false;
+    ids.forEach(id => known.add(id));
+    return true;
+  });
+}
+
+function reportKey(item) {
+  if (item.id != null) return `asset-${item.id}`;
+  return item.intelId != null ? `intel-${item.intelId}-${item.version}` : `article-${item.articleId}-${item.revisionId}`;
+}
+
 function AlbumNames({ albums }) {
   return albums.length > 0 && <p className="activity-muted">
     关联相册 · {albums.map(album => album.title + (album.sectionId == null ? '' : `（${scopeLabel(album)}）`)).join('、')}
@@ -96,12 +115,19 @@ function AddEvent({ album, albumTitle, albumDate, initialQuery, busy, onSubmit, 
   const [date, setDate] = React.useState(albumDate);
   const [sectionId, setSectionId] = React.useState(null);
   const nameId = React.useId();
+  const hints = album.canEdit && !album.events.length && Array.isArray(album.intelHints)
+    ? uniqueReports(album.intelHints) : [];
   return <>
     <div className="activity-row">
       <strong>{album.events.length ? '添加场次' : '本册还没有关联场次'}</strong>
       {album.events.length > 0 && <Button size="small" theme="borderless" disabled={busy} onClick={onCancel}>返回资料</Button>}
     </div>
     <p className="activity-muted">{albumTitle} · 同一场次下的相册共用报道和核对结果。</p>
+    {hints.length > 0 && <details className="activity-hints">
+      <summary>情报引擎推荐 · {hints.length} 条</summary>
+      <p className="activity-muted">请先选对场次，再逐条核对。关联场次不会自动确认报道。</p>
+      {hints.map(item => <Report key={item.url} item={item} preview />)}
+    </details>}
     <GlassTabs className="activity-tabs" aria-label="添加场次方式" value={mode}
       onValueChange={next => { if (!busy) setMode(next); }}
       options={[{ value: 'existing', label: '关联已有场次' }, { value: 'new', label: '新建场次' }]} />
@@ -192,14 +218,14 @@ function ManualReport({ busy, onSubmit, onCancel }) {
   </>;
 }
 
-function Report({ item, canEdit, busy, onReview }) {
+function Report({ item, preview, canEdit, busy, onReview }) {
   const link = reportLink(item.url);
   const review = item.state || 'pending';
   return <article className="activity-report">
     <div className="activity-meta">
       <span>{item.channel}</span>
       {item.publishedAt && <span>{item.publishedAt} 发布</span>}
-      {!item.articleId && <span>手动补充</span>}
+      {item.intelId != null ? <span>情报引擎</span> : !preview && !item.articleId && <span>手动补充</span>}
     </div>
     <h3>{link ? <a href={link.href} target="_blank" rel="noopener noreferrer">
       {item.title} <ExternalLink size={14} aria-hidden="true" />
@@ -230,10 +256,9 @@ function Reports({ assets, suggestions, tab, onTab, onRetry, ...reviewProps }) {
       {!linked.length && <p className="activity-empty">暂无已确认的报道</p>}
     </>;
   }
-  const known = new Set(assets.map(asset => asset.articleId).filter(Boolean));
   const pending = assets.filter(item => item.state === 'pending');
   const groups = {
-    pending: [...pending, ...(suggestions?.candidates || []).filter(item => !known.has(item.articleId))],
+    pending: [...pending, ...uniqueReports(suggestions?.candidates || [], assets)],
     linked: assets.filter(item => item.state === 'linked'),
     excluded: assets.filter(item => item.state === 'excluded'),
   };
@@ -246,8 +271,7 @@ function Reports({ assets, suggestions, tab, onTab, onRetry, ...reviewProps }) {
       }))} />
     {current === 'pending' && (!suggestions ? <p role="status">正在查找推荐报道…</p>
       : suggestions.error && <Retry message={suggestions.error} onRetry={onRetry} />)}
-    {groups[current].map(item => <Report key={item.id ? `asset-${item.id}` : `article-${item.articleId}-${item.revisionId}`}
-      item={item} {...reviewProps} />)}
+    {groups[current].map(item => <Report key={reportKey(item)} item={item} {...reviewProps} />)}
     {!groups[current].length && (current !== 'pending' || suggestions?.candidates) &&
       <p className="activity-empty">暂无{states[current]}的报道</p>}
   </>;
@@ -297,18 +321,29 @@ export default function ActivityAssetsPanel({ projectId, albumTitle, albumDate, 
     const controller = new AbortController();
     const { signal } = controller;
     activityRequest(`/events/${eventId}`, { signal }).then(result => {
-      if (!signal.aborted) setDetail(result);
+      if (signal.aborted) return;
+      setDetail(result);
+      // The detail may revoke access that the album still grants in the picker.
+      if (!result.canEdit) setAlbum(prev => prev && ({
+        ...prev, events: prev.events.map(item => item.id === eventId ? { ...item, canEdit: false } : item),
+      }));
     }).catch(err => {
       if (!signal.aborted) setReadError(err.message || '未能加载场次资料');
     });
-    if (!mayReview) return () => controller.abort();
+    return () => controller.abort();
+  }, [eventId, adding]);
+
+  React.useEffect(() => {
+    if (!canEdit || adding) return undefined;
+    const controller = new AbortController();
+    const { signal } = controller;
     activityRequest(`/events/${eventId}/candidates`, { signal }).then(result => {
       if (!signal.aborted) setSuggestions(result);
     }).catch(err => {
       if (!signal.aborted) setSuggestions({ error: err.message || '未能加载推荐报道' });
     });
     return () => controller.abort();
-  }, [eventId, adding, mayReview]);
+  }, [eventId, adding, canEdit]);
 
   React.useEffect(() => () => pending.current?.abort(), []);
 
@@ -368,9 +403,14 @@ export default function ActivityAssetsPanel({ projectId, albumTitle, albumDate, 
 
   function review(item, state) {
     const path = `/events/${eventId}/assets`;
-    const action = item.id
-      ? signal => activityRequest(`${path}/${item.id}`, { method: 'PATCH', body: { state, previousState: item.state }, signal })
-      : signal => activityRequest(path, { method: 'POST', body: { articleId: item.articleId, revisionId: item.revisionId, state }, signal });
+    function action(signal) {
+      if (item.id != null) return activityRequest(`${path}/${item.id}`, {
+        method: 'PATCH', body: { state, previousState: item.state }, signal,
+      });
+      const body = item.intelId != null ? { intelId: item.intelId, version: item.version, state }
+        : { articleId: item.articleId, revisionId: item.revisionId, state };
+      return activityRequest(path, { method: 'POST', body, signal });
+    }
     save(action, state === 'pending' ? '已恢复为待核对' : `报道${states[state]}`, item.state || 'pending');
   }
 
@@ -430,15 +470,23 @@ export default function ActivityAssetsPanel({ projectId, albumTitle, albumDate, 
       onSubmit={body => save(signal => activityRequest(`/albums/${projectId}/events`, { method: 'POST', body, signal }),
         body.eventId ? '已关联场次' : '已新建并关联场次')} />;
     if (!current) return <p className="activity-empty">本册还没有关联场次</p>;
+    function intelLabel(event) {
+      const editable = event.id === eventId ? canEdit : album.canEdit && event.canEdit;
+      return editable && Number.isFinite(event.intelCount) && event.intelCount > 0
+        ? `情报待核对 ${event.intelCount} 条` : '';
+    }
+    const singleIntel = reviewing && album.events.length === 1 && intelLabel(current);
     return <>
       {album.events.length > 1 && reviewing
         ? <GlassSelect aria-label="选择场次" value={eventId} disabled={busy}
           onChange={id => navigate('reports', id)}
-          options={album.events.map(item => ({ value: item.id, label: [item.name, item.date, scopeLabel(item)].filter(Boolean).join(' · ') }))} />
+          options={album.events.map(item => ({
+            value: item.id, label: [item.name, intelLabel(item), item.date, scopeLabel(item)].filter(Boolean).join(' · '),
+          }))} />
         : <h3>{current.name}</h3>}
       <div className="activity-context">
         <div className="activity-row">
-          <p>{current.date || '活动日期未填'} · {scopeLabel(current)}</p>
+          <p>{current.date || '活动日期未填'} · {scopeLabel(current)}{singleIntel && ` · ${singleIntel}`}</p>
           {canEdit && reviewing && <Button theme="borderless" size="small" disabled={busy}
             onClick={() => navigate('remove')}>解除关联</Button>}
         </div>

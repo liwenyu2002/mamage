@@ -8,6 +8,12 @@ const project = { id: 8, name: '秋季论坛', eventDate: '2026-09-23', photos: 
 const section = { id: 17, name: '圆桌交流' };
 const report = { title: '论坛回顾 · ' + 'A'.repeat(90), url: 'https://example.org/review', channel: '公众号',
   articleId: 7, revisionId: 32, publishedAt: '2026-10-10', summary: '迟发报道' };
+const hint = { title: '秋季论坛开幕', url: 'https://example.org/forum', channel: '官网新闻',
+  publishedAt: '2026-09-24', summary: '开幕式要点', reason: '活动名称与日期吻合' };
+const intelReports = [
+  { ...hint, intelId: 7, version: 'a'.repeat(64) },
+  { ...hint, intelId: 8, version: 'b'.repeat(64), title: '圆桌交流实录', url: 'https://example.org/talk' },
+];
 const material = '论坛回顾\n来源 https://example.org/review';
 
 // Render the album and its real controls without starting a dev server or loading local env files.
@@ -41,12 +47,13 @@ async function bundle() {
   return { html, files: new Map(output.map(item => ['/' + item.fileName, item])) };
 }
 
-function fixture() {
+function fixture({ intel, readOnly }) {
   const calls = [];
   const first = { id: 21, name: '第一场', date: null, canEdit: true, sectionId: 9, needsReview: true,
     sectionName: '原环节已删除，待重新选定', linkedCount: 0 };
-  const second = { id: 22, name: '只读场次', canEdit: false, date: '2026-02-01', sectionId: null, linkedCount: 1 };
-  const album = { canEdit: true, sections: [section], events: [first] };
+  const second = { id: 22, name: '只读场次', canEdit: false, date: '2026-02-01', sectionId: null, linkedCount: 1, intelCount: 99 };
+  const album = { canEdit: !readOnly, sections: [section], events: intel ? [] : [first] };
+  if (intel) album.intelHints = [hint, { ...hint }];
   const assets = [];
   let rejectNext = false;
   function respond(url, method, body) {
@@ -61,6 +68,10 @@ function fixture() {
       if (route === '/events/22') return { ...second, albums: [], assets: [
         { ...report, id: 14, state: 'linked', stale: true }, { ...report, id: 15, title: '不可见报道', state: 'pending' },
       ] };
+      if (route === '/events/23') return { id: 23, canEdit: false, assets: [], albums: [] };
+      // Include reviewed rows and duplicates to exercise client-side merging across sources.
+      if (route === '/events/21/candidates' && intel) return { candidates: [report, ...intelReports,
+        { ...intelReports[0], url: 'https://example.org/updated' }, { ...intelReports[1], intelId: 9, url: report.url }] };
       if (route === '/events/21/candidates') return { candidates: assets.some(item => item.articleId) ? [] :
         [{ ...report, reason: '活动名称和时间吻合' }] };
       if (route === '/events/21') return { ...first, albums: [], assets };
@@ -75,15 +86,21 @@ function fixture() {
     if (method === 'POST' && route === '/albums/8/events') {
       if (body.eventId) {
         album.events = [{ ...first, needsReview: false, sectionId: body.sectionId, sectionName: section.name }];
+        if (intel) album.events[0].intelCount = intelReports.length;
         return { id: body.eventId };
       }
-      album.events.push({ id: 30, ...body, linkedCount: 0, canEdit: true }, second);
+      album.events.push({ id: 30, ...body, linkedCount: 0, canEdit: true }, second,
+        { id: 23, name: '权限变更场次', canEdit: true, intelCount: 2 });
       return { id: 30 };
     }
     if (method === 'POST' && route === '/events/21/assets') {
       if (rejectNext) { rejectNext = false; throw Error('此链接已收录'); }
       const id = assets.length + 1;
-      assets.push(body.articleId ? { ...report, id, state: body.state } : { ...body, id, state: 'pending' });
+      if (body.intelId) {
+        const { version, ...source } = intelReports.find(item => item.intelId === body.intelId);
+        assets.push({ ...source, id, state: body.state });
+        album.events[0].intelCount--;
+      } else assets.push(body.articleId ? { ...report, id, state: body.state } : { ...body, id, state: 'pending' });
       return { id };
     }
     if (method === 'PATCH' && route.startsWith('/events/21/assets/')) {
@@ -99,8 +116,9 @@ function fixture() {
 
 const button = (scope, name) => scope.getByRole('button', { name, exact: true });
 const tab = (scope, name) => scope.getByRole('radio', { name, exact: true });
-async function setup(page, app, { allowed, unitId, visible }) {
-  const data = fixture();
+async function setup(page, app, scenario) {
+  const { allowed, unitId, visible } = scenario;
+  const data = fixture(scenario);
   const errors = [];
   page.on('pageerror', error => errors.push(error.message));
   page.setDefaultTimeout(6000);
@@ -140,12 +158,71 @@ async function checkFit(dialog) {
     const box = element.getBoundingClientRect();
     const body = element.querySelector('.mamage-modal-body');
     // Glass canvases intentionally extend past the edge. Check the actual controls.
-    const controls = [...element.querySelectorAll('button, a, textarea')].map(control => control.getBoundingClientRect())
+    const controls = [...element.querySelectorAll('button, a, textarea, summary')].map(control => control.getBoundingClientRect())
       .filter(rect => rect.width > 0);
     return [box.left, innerWidth - box.right, box.top, innerHeight - box.bottom,
       body.clientWidth - body.scrollWidth, ...controls.map(rect => Math.min(rect.left - box.left, box.right - rect.right))];
   });
   assert.ok(metrics.every(value => value >= -1), '弹层越界 ' + JSON.stringify(metrics));
+}
+
+async function verifyIntel(page, data, readOnly) {
+  const dialog = page.getByRole('dialog', { name: '活动资料', exact: true });
+  const writes = () => data.calls.filter(item => item.method !== 'GET');
+  await dialog.getByText('本册还没有关联场次').waitFor();
+  if (readOnly) {
+    assert.equal(await dialog.locator('details').count(), 0);
+    assert.deepEqual(data.calls.map(call => call.path), ['/albums/8']);
+    return;
+  }
+  const preview = dialog.locator('details');
+  const summary = preview.locator('summary');
+  assert.equal(await summary.innerText(), '情报引擎推荐 · 1 条');
+  assert.equal(await preview.getAttribute('open'), null);
+  await tab(dialog, '新建场次').click();
+  await summary.click();
+  await preview.getByText(/先选对场次.*不会自动确认/).waitFor();
+  assert.equal(await preview.getByRole('link', { name: hint.title }).getAttribute('href'), hint.url);
+  for (const text of [hint.channel, hint.publishedAt, hint.summary, hint.reason]) await preview.getByText(text).waitFor();
+  assert.doesNotMatch(await preview.innerText(), /手动补充|排除/);
+  assert.equal(await preview.getByRole('button').count(), 0);
+  await checkFit(dialog);
+  await summary.click();
+  await tab(dialog, '关联已有场次').click();
+  assert.deepEqual(writes(), []);
+  await button(dialog, '关联 第一场').click();
+  await tab(dialog, '待核对 3').waitFor();
+  await dialog.getByText(/情报待核对 2 条/).waitFor();
+  assert.deepEqual(writes(), [{ method: 'POST', path: '/albums/8/events', body: { eventId: 21, sectionId: null } }]);
+  assert.equal(await dialog.getByText('情报引擎', { exact: true }).count(), 2);
+  await checkFit(dialog);
+  await button(dialog, '添加场次').click();
+  await button(dialog, '已关联 第一场').waitFor();
+  assert.equal(await preview.count(), 0);
+  await button(dialog, '返回资料').click();
+
+  for (const [item, action, state, target, remaining] of [
+    [intelReports[0], '确认', 'linked', '已确认 1', 2],
+    [intelReports[1], '排除', 'excluded', '已排除 1', 1],
+  ]) {
+    const card = dialog.getByRole('article').filter({ hasText: item.title });
+    await button(card, action).click();
+    await tab(dialog, '待核对 ' + remaining).waitFor();
+    assert.deepEqual(writes().at(-1), { method: 'POST', path: '/events/21/assets',
+      body: { intelId: item.intelId, version: item.version, state } });
+    await tab(dialog, target).click();
+    await card.getByText('情报引擎').waitFor();
+    assert.doesNotMatch(await card.innerText(), /手动补充/);
+    await tab(dialog, '待核对 ' + remaining).click();
+  }
+  await dialog.getByText(report.title).waitFor();
+  assert.doesNotMatch(await dialog.innerText(), /情报待核对/);
+  await tab(dialog, '已确认 1').click();
+  await button(dialog, '撤销确认').click();
+  await tab(dialog, '待核对 2').click();
+  assert.deepEqual(writes().at(-1), { method: 'PATCH', path: '/events/21/assets/1',
+    body: { previousState: 'linked', state: 'pending' } });
+  assert.equal(await dialog.getByText('情报引擎', { exact: true }).count(), 1);
 }
 
 async function verify(page, data) {
@@ -225,6 +302,7 @@ async function verify(page, data) {
   await tab(dialog, '待核对 2').waitFor();
   assert.deepEqual(lastWrite().body, { title: '修订后标题', url: imported.url, channel: '官网新闻',
     summary: imported.snippet, publishedAt: imported.published_at });
+  await dialog.getByText('手动补充').waitFor();
   await button(dialog.getByRole('article').filter({ hasText: '修订后标题' }), '确认').click();
   await tab(dialog, '已确认 1').click();
   assert.equal(lastWrite().path, '/events/21/assets/2');
@@ -240,10 +318,19 @@ async function verify(page, data) {
   await dialog.getByText('暂无待核对的报道').waitFor();
   assert.deepEqual(lastWrite().body, { name: project.name, date: project.eventDate, sectionId: null });
   await dialog.getByRole('combobox', { name: '选择场次' }).click();
+  assert.doesNotMatch(await page.getByRole('option', { name: /只读场次/ }).innerText(), /情报待核对/);
+  await page.getByRole('option', { name: /权限变更场次.*情报待核对 2 条/ }).click();
+  await dialog.getByText('暂无已确认的报道').waitFor();
+  assert.equal(data.calls.some(call => call.path === '/events/23/candidates'), false);
+  assert.doesNotMatch(await dialog.innerText(), /情报待核对/);
+  await dialog.getByRole('combobox', { name: '选择场次' }).click();
   await page.getByRole('option', { name: /只读场次/ }).click();
   await dialog.getByText(/原文已更新/).waitFor();
   assert.equal(data.calls.some(call => call.path === '/events/22/candidates'), false);
   assert.doesNotMatch(await dialog.innerText(), /待核对|已排除|不可见报道|补充报道|解除关联|撤销确认/);
+  await dialog.getByRole('combobox', { name: '选择场次' }).click();
+  assert.doesNotMatch(await page.getByRole('option', { name: /权限变更场次/ }).innerText(), /情报待核对/);
+  await page.getByRole('option', { name: /只读场次/ }).click();
   await checkFit(dialog);
   await page.evaluate(() => { navigator.clipboard.writeText = async () => { throw Error('用户拒绝'); }; });
   await button(dialog, '复制写稿素材').click();
@@ -264,13 +351,16 @@ async function main() {
       { width: 320, allowed: true, unitId: 12, visible: false },
       { width: 1280, allowed: true, unitId: '11', visible: true },
       { width: 320, allowed: true, unitId: null, visible: true },
+      { width: 320, allowed: true, unitId: 11, visible: true, intel: true },
+      { width: 1280, allowed: true, unitId: 11, visible: true, intel: true, readOnly: true },
     ]) {
       const { width, visible } = scenario;
       const page = await browser.newPage({ viewport: { width, height: width === 320 ? 568 : 800 },
         isMobile: width === 320, hasTouch: width === 320, reducedMotion: width === 320 ? 'reduce' : 'no-preference' });
       try {
         const data = await setup(page, app, scenario);
-        if (visible) await verify(page, data);
+        if (scenario.intel) await verifyIntel(page, data, scenario.readOnly);
+        else if (visible) await verify(page, data);
         assert.deepEqual(data.errors, []);
         console.log('活动资料相册组件通过', scenario);
       } finally { await page.close(); }

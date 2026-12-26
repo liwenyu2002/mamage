@@ -4,7 +4,7 @@
   "description": "",
   "main": "index.js",
   "scripts": {
-    "test:activity-assets": "node --test scripts/test_activity_candidates.js scripts/test_activity_assets_mysql.js",
+    "test:activity-assets": "node --test scripts/test_activity_candidates.js scripts/test_activity_assets_mysql.js scripts/test_activity_intel_client.js scripts/test_activity_intel_worker.js",
     "start": "node app.js",
     "lint": "eslint .",
     "dev:news-sandbox": "node scripts/news_sandbox.js",

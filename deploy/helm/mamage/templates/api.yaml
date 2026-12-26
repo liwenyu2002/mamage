@@ -62,6 +62,9 @@ spec:
             - { name: ORGANIZATION_UNITS_ACTIVE, value: "1" }
             - { name: MEDIA_URL_SIGNING, value: "1" }
             - { name: AI_VALIDATE_ON_STARTUP, value: "0" }
+            {{- if eq .Values.config.ACTIVITY_INTEL_ENABLED "1" }}
+            - { name: ACTIVITY_INTEL_TOKEN_FILE, value: /run/mamage-intel/token }
+            {{- end }}
             - { name: FFMPEG_PATH, value: /usr/bin/ffmpeg }
             - { name: FFPROBE_PATH, value: /usr/bin/ffprobe }
             - { name: UPLOAD_ABS_DIR, value: /data/uploads }
@@ -115,7 +118,17 @@ spec:
             - { name: data, mountPath: /data }
             - { name: tmp, mountPath: /tmp }
             - { name: shm, mountPath: /dev/shm }
+            {{- if eq .Values.config.ACTIVITY_INTEL_ENABLED "1" }}
+            - { name: activity-intel, mountPath: /run/mamage-intel, readOnly: true }
+            {{- end }}
       volumes:
+        {{- if eq .Values.config.ACTIVITY_INTEL_ENABLED "1" }}
+        - name: activity-intel
+          secret:
+            secretName: {{ include "mamage.name" . }}-activity-intel
+            optional: true
+            items: [{ key: token, path: token, mode: 288 }]
+        {{- end }}
         - name: data
           persistentVolumeClaim:
             claimName: {{ default (printf "%s-data" (include "mamage.name" .)) .Values.persistence.data.existingClaim | quote }}

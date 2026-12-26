@@ -4,6 +4,7 @@ const { metadataEditScope, canAccessProject } = require('./workspace_access');
 const { hash, invalid } = require('./wechat_monitor_content');
 const { id, field, date, assetValues, normalizeUrl, materialText } = require('./activity_values');
 const { findCandidates, readCandidate } = require('./activity_candidates');
+const { suggestions } = require('./activity_intel_matches');
 
 const missing = () => invalid('ACTIVITY_NOT_FOUND', '找不到对应活动或相册', 404);
 const denied = () => invalid('ACTIVITY_READ_ONLY', '需要所有关联相册的信息编辑权限', 403);
@@ -66,10 +67,16 @@ async function forAlbum(db, ctx, projectId) {
   const project = await album(db, ctx, projectId);
   const sections = await listTimelineSectionsByProjects(db, [projectId]);
   const events = await list(db, ctx, { projectId });
-  return { canEdit: editable(ctx.workspace, project), sections: sections.map(({ id, name }) => ({ id, name })),
+  const canEdit = editable(ctx.workspace, project);
+  const ids = events.filter(e => e.canEdit).map(e => e.id);
+  const intel = canEdit && (!events.length || ids.length)
+    ? await suggestions(db, ctx, events.length ? { eventIds: ids } : { projectId }) : new Map();
+  return { canEdit, sections: sections.map(({ id, name }) => ({ id, name })),
+    ...(intel.has(0) && { intelHints: intel.get(0) }),
     events: events.map(({ albums, ...event }) => {
       const { sectionId, sectionName, needsReview } = albums.find(a => a.projectId === projectId);
-      return { ...event, sectionId, sectionName, needsReview };
+      return { ...event, sectionId, sectionName, needsReview,
+        ...(intel.has(event.id) && { intelCount: intel.get(event.id).length }) };
     }) };
 }
 
@@ -139,13 +146,26 @@ async function candidates(db, ctx, eventId) {
   const rows = await findCandidates(db, ctx.scope, { id: event.id, name: event.name, date: event.date,
     albumTitle: event.albums.map(a => a.title).join(' '),
     sectionName: event.albums.filter(a => !a.needsReview && a.sectionName).map(a => a.sectionName).join(' ') }, urls);
-  return { candidates: rows.filter(c => !articles.has(c.articleId)) };
+  const local = rows.filter(c => !articles.has(c.articleId));
+  const intel = await suggestions(db, ctx, { eventIds: [eventId] });
+  const localUrls = new Set(local.map(c => c.url));
+  return { candidates: [...local, ...(intel.get(eventId) || []).filter(c => !localUrls.has(c.url))] };
 }
 
 async function add(db, ctx, eventId, body) {
   await getEvent(db, ctx, eventId, true);
   let state = 'pending', articleId = null, revisionId = null, source = body;
-  if (body.articleId != null) {
+  if (body.intelId != null) {
+    const intelId = id(body.intelId);
+    if (body.articleId != null || !['linked', 'excluded'].includes(body.state)) throw invalid('INVALID_STATE', '请选择确认或排除');
+    const intel = await suggestions(db, ctx, { eventIds: [eventId] });
+    source = intel.get(eventId)?.find(row => row.intelId === intelId && row.version === body.version);
+    if (!source) throw changed();
+    const [[current]] = await db.query('SELECT version FROM activity_intel_articles WHERE scope_key=? AND id=? FOR UPDATE',
+      [ctx.scope, intelId]);
+    if (current?.version !== source.version) throw changed();
+    state = body.state;
+  } else if (body.articleId != null) {
     articleId = id(body.articleId);
     revisionId = id(body.revisionId);
     if (!['linked', 'excluded'].includes(body.state)) throw invalid('INVALID_STATE', '请选择确认或排除');
@@ -158,6 +178,10 @@ async function add(db, ctx, eventId, body) {
     (event_id,article_id,revision_id,channel,title,source_url,url_hash,published_at,summary,state)
     VALUES (?,?,?,?,?,?,?,?,?,?)`,
   [eventId, articleId, revisionId, a.channel, a.title, a.url, hash(a.url), a.publishedAt, a.summary, state]);
+  if (body.intelId != null) {
+    await db.query('INSERT INTO activity_intel_reviews(asset_id,intel_id,version) VALUES (?,?,?)',
+      [result.insertId, source.intelId, source.version]);
+  }
   await dao.record(db, ctx, eventId, state, { assetId: result.insertId });
   return { id: result.insertId, state };
 }

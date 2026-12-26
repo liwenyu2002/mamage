@@ -71,9 +71,14 @@ async function reportsByEvent(db, scope, eventIds, query) {
 async function assets(db, scope, eventId, assetId = null, lock = false) {
   const [rows] = await db.query(`SELECT a.id, a.title, a.source_url AS url, a.channel, a.summary,
       DATE_FORMAT(a.published_at,'%Y-%m-%d') AS publishedAt, a.state, a.article_id AS articleId, a.revision_id AS revisionId,
-      (a.article_id IS NOT NULL AND NOT (a.revision_id <=> m.current_revision_id)) AS stale
-    FROM activity_assets a ${articleJoin} WHERE a.event_id=? AND ${available} ${assetId ? 'AND a.id=?' : ''}
-    ORDER BY a.published_at DESC,a.id DESC${lock ? ' FOR UPDATE' : ''}`, [scope, eventId, ...(assetId ? [assetId] : [])]);
+      ir.intel_id AS intelId,
+      ((a.article_id IS NOT NULL AND NOT (a.revision_id <=> m.current_revision_id))
+        OR (ir.asset_id IS NOT NULL AND NOT (ir.version <=> ia.version))) AS stale
+    FROM activity_assets a ${articleJoin}
+    LEFT JOIN activity_intel_reviews ir ON ir.asset_id=a.id
+    LEFT JOIN activity_intel_articles ia ON ia.id=ir.intel_id AND ia.scope_key=?
+    WHERE a.event_id=? AND ${available} ${assetId ? 'AND a.id=?' : ''}
+    ORDER BY a.published_at DESC,a.id DESC${lock ? ' FOR UPDATE' : ''}`, [scope, scope, eventId, ...(assetId ? [assetId] : [])]);
   return rows.map(a => ({ ...a, stale: Boolean(a.stale) }));
 }
 

@@ -6,16 +6,19 @@ const { resolveWorkspace, sendWorkspaceError } = require('../lib/workspace_acces
 const { scopeFor } = require('../lib/wechat_monitor_store');
 const { id } = require('../lib/activity_values');
 const activities = require('../lib/activity_assets');
+const { configuredFeeds } = require('../lib/activity_intel_config');
 
 function createRouter(dependencies = {}) {
   const db = dependencies.pool || pool;
+  const feeds = dependencies.intelFeeds || configuredFeeds();
   const router = express.Router();
   router.use(dependencies.requirePermission || requirePermission('ai.generate'));
   router.use(async (req, res, next) => {
     res.set('Cache-Control', 'private, no-store');
     try {
       const workspace = await (dependencies.resolveWorkspace || resolveWorkspace)(req, db);
-      req.activity = { workspace, scope: scopeFor(workspace) };
+      const scope = scopeFor(workspace);
+      req.activity = { workspace, scope, intelKeys: [...(feeds.get(scope)?.keys() || [])].sort() };
       next();
     } catch (error) { next(error); }
   });

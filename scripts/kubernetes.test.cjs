@@ -63,6 +63,22 @@ test('rendered deployments keep singleton strategy, separate probes, retained vo
   assert.ok(rendered.resources.filter(r => r.kind === 'PersistentVolumeClaim').every(r => r.metadata.annotations['helm.sh/resource-policy'] === 'keep'));
 });
 
+test('activity sync mounts its own read-only credential only on the enabled API', () => {
+  const apiPod = result => component(result.resources, 'api').spec.template.spec;
+  assert.ok(!apiPod(render()).volumes.some(v => v.name === 'activity-intel'));
+  const rendered = render({ config: { ACTIVITY_INTEL_ENABLED: '1',
+    ACTIVITY_INTEL_FEEDS: JSON.stringify({ '10:20': [{ kind: 'wechat', keyword: '校园新闻' }] }) } });
+  assert.equal(rendered.status, 0, rendered.stderr);
+  const api = apiPod(rendered);
+  const mount = api.containers[0].volumeMounts.find(v => v.name === 'activity-intel');
+  assert.ok(mount.readOnly);
+  const { secret } = api.volumes.find(v => v.name === mount.name);
+  assert.equal(secret.secretName, 'migration-mamage-activity-intel');
+  assert.deepEqual(secret.items, [{ key: 'token', path: 'token', mode: 0o440 }]);
+  assert.equal(api.containers[0].env.find(v => v.name === 'ACTIVITY_INTEL_TOKEN_FILE').value, mount.mountPath + '/token');
+  assert.ok(!component(rendered.resources, 'web').spec.template.spec.volumes.some(v => v.name === mount.name));
+});
+
 test('dangerous deployment options, secrets in ConfigMaps and accidental unknown keys are rejected', () => {
   for (const values of [
     { api: { replicaCount: 2 } }, { api: { autoscaling: true } }, { api: { strategy: 'RollingUpdate' } },

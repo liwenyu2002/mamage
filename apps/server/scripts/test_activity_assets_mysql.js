@@ -19,6 +19,9 @@ async function seed(db) {
   await db.query("INSERT INTO project_timeline_sections(id,project_id,name) VALUES (11,1,'第16期'),(12,1,'第13期'),(21,2,'其他环节')");
   await db.query(sql('20261025_001_wechat_monitor'));
   for (let i = 0; i < 2; i++) await db.query(sql('20261226_001_activity_assets'));
+  for (let i = 0; i < 2; i++) await db.query(sql('20261226_002_activity_intelligence'));
+  await db.query(`ALTER TABLE projects ADD COLUMN event_date DATE NULL;
+    CREATE TABLE photos(id INT PRIMARY KEY, project_id INT, timeline_section_id INT, capture_time DATE, KEY(project_id));`);
   for (const [n, scope] of [[1, '10:20'], [2, '10:30']]) {
     await db.query(`INSERT INTO wechat_monitor_articles (id,account_id,scope_key,canonical_key,source_url,title,author,
       published_at,identity_status,current_revision_id,first_seen_at,last_seen_at)
@@ -29,7 +32,7 @@ async function seed(db) {
   }
 }
 
-async function sandbox(run) {
+async function sandbox(run, intelFeeds = new Map()) {
   if (!socketPath || !path.isAbsolute(socketPath) || !fs.statSync(socketPath).isSocket()) throw Error('A local test socket is required');
   const name = 'mamage_activity_test_' + crypto.randomBytes(8).toString('hex');
   const conn = { socketPath, user: 'root', charset: 'utf8mb4' };
@@ -42,7 +45,7 @@ async function sandbox(run) {
     const app = express();
     app.use(express.json());
     const { createRouter } = require('../routes/activity_assets');
-    app.use('/api/activity-assets', createRouter({ pool: db,
+    app.use('/api/activity-assets', createRouter({ pool: db, intelFeeds,
       requirePermission: (req, res, next) => req.get('x-test-denied') ? res.sendStatus(403) : next(),
       resolveWorkspace: req => ({ userId: Number(req.get('x-test-user') || 7), enabled: true, orgId: 10,
         unitId: Number(req.get('x-test-unit') || 20), role: req.get('x-test-role') || 'manager' }) }));
