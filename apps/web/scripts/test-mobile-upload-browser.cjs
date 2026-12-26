@@ -674,16 +674,16 @@ async function refreshRecovery() {
       assert.deepEqual(Object.keys(JSON.parse(saved)[0]).sort(), ['expires', 'fingerprint', 'id', 'scope', 'section', 'shared', 'version']);
       assert.doesNotMatch(saved, /fixture|\.png|Bearer/);
       const otherTab = await context.newPage();
-      try {
-        await otherTab.goto(base + '/?projectId=9001');
-        assert.equal(await otherTab.evaluate(key => sessionStorage.getItem(key), storageKey), null);
-        await otherTab.getByRole('navigation', { name: '相册底部操作' })
-          .getByRole('button', { name: '上传照片或视频', exact: true }).click();
-        const otherModal = otherTab.getByRole('dialog', { name: '上传照片与视频' });
-        await otherModal.getByText(/上传需人工核对/).waitFor();
-        assert.equal(await otherModal.getByRole('button', { name: '重新选择原照片' }).count(), 0);
-        assert.equal(posts.length, 2);
-      } finally { await otherTab.close(); }
+      await otherTab.goto(base + '/?projectId=9001');
+      assert.equal(await otherTab.evaluate(key => sessionStorage.getItem(key), storageKey), null);
+      await otherTab.getByRole('navigation', { name: '相册底部操作' })
+        .getByRole('button', { name: '上传照片或视频', exact: true }).click();
+      const otherModal = otherTab.getByRole('dialog', { name: '上传照片与视频' });
+      await otherModal.getByText(/上传需人工核对/).waitFor();
+      await otherModal.getByText(/仍有照片可能正在上传/).waitFor();
+      assert.equal(await otherModal.getByRole('button', { name: '重新选择原照片' }).count(), 0);
+      assert.ok(await otherModal.getByRole('button', { name: '放弃恢复', exact: true }).isDisabled());
+      assert.equal(posts.length, 2);
       await page.reload();
       unblock();
       await open();
@@ -729,6 +729,9 @@ async function refreshRecovery() {
       assert.equal(posts.length, 3);
       assert.deepEqual(posts[2], posts[1]);
       assert.equal(records.size, 2);
+      await otherModal.getByText(/上传需人工核对/).waitFor({ state: 'hidden' });
+      await otherModal.getByRole('button', { name: '添加照片或视频', exact: true }).waitFor();
+      await otherTab.close();
       assert.equal(await page.evaluate(key => sessionStorage.getItem(key), storageKey), null);
       await page.evaluate(({ storageKey, saved }) => {
         const [legacy] = JSON.parse(saved);

@@ -1012,7 +1012,9 @@ async function uploadOrdinaryPhoto(file, formData, signature, scope, options) {
   if (selectedRecovery?.samePage && (!previous?.needsReceipt || previous.id !== selectedRecovery.id || section !== '')) {
     throw pendingPhotoReceipt(new Error('原上传已失效，请先在相册中核对'));
   }
-  if (!previous && !recoveryRecord && canRecover) recoveryScope.assertNewUpload();
+  if (!previous?.active && !previous?.needsReceipt && !recoveryRecord && canRecover) {
+    recoveryScope.assertNewUpload();
+  }
   if (recoveryRecord && (!canRecover || recoveryRecord.section !== section
       || (previous && previous.id !== recoveryRecord.id))) {
     throw pendingPhotoReceipt(new Error('请在原工作区和环节核对上传'));
@@ -1025,6 +1027,7 @@ async function uploadOrdinaryPhoto(file, formData, signature, scope, options) {
   const controller = new AbortController();
   const { signal } = controller;
   ordinaryPhotoRequests.set(file, intent);
+  let touchMarker;
   async function send() {
     for (let attempt = 0; ; attempt++) {
       signal.throwIfAborted();
@@ -1034,10 +1037,10 @@ async function uploadOrdinaryPhoto(file, formData, signature, scope, options) {
       try {
         if (canRecover && !intent.journalChecked) {
           if (recoveryRecord) {
-            const saved = recoveryScope.read()?.find(item => item.id === recoveryRecord.id);
+            const saved = recoveryScope.readReceipt(recoveryRecord.id);
             if (saved?.version !== 2 || !saved.fingerprint || saved.section !== section
                 || await recoveryScope.fingerprint(file) !== saved.fingerprint
-                || !recoveryScope.read()?.some(item => item.id === saved.id && item.fingerprint === saved.fingerprint)) {
+                || recoveryScope.readReceipt(saved.id)?.fingerprint !== saved.fingerprint) {
               throw Object.assign(new Error('恢复记录已失效或文件不匹配，请核对原环节'), { uploadRecoveryMismatch: true });
             }
             signal.throwIfAborted();
@@ -1045,18 +1048,25 @@ async function uploadOrdinaryPhoto(file, formData, signature, scope, options) {
             intent.journalSaved = true;
           } else {
             // Record the pending receipt even when this browser cannot hash the file.
-            intent.journalSaved = recoveryScope.remember(intent.id, null, section);
+            intent.journalSaved = recoveryScope.remember(intent.id, null, section, true);
             if (intent.journalSaved && recoveryScope.canFingerprint(file)) {
               void recoveryScope.fingerprint(file).then(digest => recoveryScope.completeFingerprint(intent.id, digest));
             }
           }
           intent.journalChecked = true;
         }
-        const receipt = await uploadViaApi(formData, { ...options, file, headers: scope.headers, signal, scope });
+        if (intent.journalSaved) touchMarker ??= recoveryScope.track(intent.id);
+        touchMarker?.();
+        const receipt = await uploadViaApi(formData, { ...options, file, headers: scope.headers, signal, scope,
+          onProgress(event) {
+            touchMarker?.();
+            options.onProgress?.(event);
+          },
+        });
         intent.needsReceipt = true;
         signal.throwIfAborted();
         assertPhotoUploadScope(scope);
-        if (intent.journalSaved) recoveryScope?.forget(new Set([intent.id]));
+        if (intent.journalSaved) recoveryScope?.finish(intent.id);
         if (ordinaryPhotoRequests.get(file) === intent) ordinaryPhotoRequests.delete(file);
         return receipt;
       } catch (error) {
@@ -1091,7 +1101,7 @@ async function uploadOrdinaryPhoto(file, formData, signature, scope, options) {
   intent.controller = controller;
   intent.active = Promise.resolve().then(send).catch(error => {
     if (!intent.needsReceipt && intent.journalSaved) {
-      recoveryScope?.forget(new Set([intent.id]));
+      recoveryScope?.finish(intent.id);
       delete intent.journalChecked;
       delete intent.journalSaved;
     }

@@ -688,7 +688,7 @@ test('a same-page unclassified receipt can be confirmed without moving the photo
   assert.equal(staging.applyResults(result), 0);
 });
 
-test('tabs share only unresolved markers and can deliberately upload the same file after acknowledgement', async t => {
+function sharedPhotoStorage(t) {
   const restore = name => {
     const descriptor = Object.getOwnPropertyDescriptor(globalThis, name);
     t.after(() => descriptor ? Object.defineProperty(globalThis, name, descriptor) : delete globalThis[name]);
@@ -696,16 +696,28 @@ test('tabs share only unresolved markers and can deliberately upload the same fi
   restore('sessionStorage');
   restore('localStorage');
   const firstTab = new Map(), secondTab = new Map(), local = new Map();
-  let tab = firstTab;
-  const storage = values => ({
+  let tab = firstTab, sessionFull = false, enumerated = 0;
+  const storage = (values, shared = false) => ({
     get length() { return values.size; },
-    key: i => [...values.keys()][i] ?? null,
+    key(i) {
+      if (shared) enumerated++;
+      return [...values.keys()][i] ?? null;
+    },
     getItem: key => values.get(key) ?? null,
-    setItem: (key, value) => values.set(key, value),
+    setItem(key, value) {
+      if (!shared && sessionFull) throw Object.assign(new Error('storage quota'), { name: 'QuotaExceededError' });
+      values.set(key, value);
+    },
     removeItem: key => values.delete(key),
   });
   Object.defineProperty(globalThis, 'sessionStorage', { configurable: true, get: () => storage(tab) });
-  Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: storage(local) });
+  Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: storage(local, true) });
+  return { firstTab, secondTab, local, use: value => { tab = value; },
+    fillSession: () => { sessionFull = true; }, countScans: () => enumerated };
+}
+
+test('tabs share only unresolved markers and can deliberately upload the same file after acknowledgement', async t => {
+  const { firstTab, secondTab, local, use } = sharedPhotoStorage(t);
   const first = harness(), second = harness(), scope = recovery.photoUploadRecoveryScope(7, 2, 1, 7, 'fixture');
   const file = newPhoto();
   first.ctx.reply = () => { throw timeout(); };
@@ -716,7 +728,7 @@ test('tabs share only unresolved markers and can deliberately upload the same fi
   const shared = JSON.stringify([...local]);
   for (const secret of [own.id, digest, '7:2:1:7', 'fixture', file.name]) assert.ok(!shared.includes(secret));
 
-  tab = secondTab;
+  use(secondTab);
   const [foreign] = scope.read();
   assert.equal(foreign.manualOnly, true);
   assert.equal(recovery.canReplayPhotoUpload(foreign), false);
@@ -730,13 +742,13 @@ test('tabs share only unresolved markers and can deliberately upload the same fi
   assert.equal(second.posts.length, 0);
   assert.equal(second.direct.length, 0);
 
-  tab = firstTab;
+  use(firstTab);
   first.ctx.reply = () => success(29);
   await first.ctx.uploadPhotos({ file, projectId: 7 }, { recoveryScope: scope });
   assert.equal(first.posts.at(-1).id, own.id);
   assert.equal(local.size, 0);
 
-  tab = secondTab;
+  use(secondTab);
   assert.deepEqual(scope.read(), []);
   await second.ctx.uploadPhotos({ file: newPhoto(), projectId: 7 }, { recoveryScope: scope });
   assert.equal(second.direct.length, 1, 'confirmed photos may be deliberately selected again');
@@ -745,12 +757,138 @@ test('tabs share only unresolved markers and can deliberately upload the same fi
   await freshOrdinary.ctx.uploadPhotos({ file: newPhoto(), projectId: 7 }, { recoveryScope: scope });
   assert.notEqual(freshOrdinary.posts[0].id, own.id, 'a deliberate new selection gets a new receipt key');
 
-  tab = firstTab;
+  use(firstTab);
   const waiting = createClientRequestId();
   assert.equal(scope.remember(waiting, digest, ''), true);
-  tab = secondTab;
+  use(secondTab);
   assert.ok(scope.forget(new Set(scope.read().map(record => record.id))));
-  tab = firstTab;
+  use(firstTab);
   assert.deepEqual(scope.read(), [], 'discard from the other tab must not resurrect the local copy');
   assert.equal(local.size, 0);
+});
+
+
+test('session quota preserves the shared marker and same-page acknowledgement clears it', async t => {
+  const storage = sharedPhotoStorage(t);
+  storage.fillSession();
+  const original = recovery.photoUploadRecoveryScope(7, 2, 1, 7, 'fixture');
+  const other = recovery.photoUploadRecoveryScope(7, 2, 1, 7, 'fixture');
+  const first = harness(), second = harness();
+  const file = newPhoto();
+  const upload = (client, scope, file) => client.ctx.uploadPhotos({ file, projectId: 7 }, { recoveryScope: scope });
+  first.ctx.reply = () => { throw timeout(); };
+  await assert.rejects(upload(first, original, file), { uploadReceiptPending: true });
+  assert.equal(storage.firstTab.size, 0);
+  assert.equal(storage.local.size, 1);
+  storage.use(storage.secondTab);
+  assert.equal(other.read()[0].manualOnly, true);
+  await assert.rejects(upload(second, other, newPhoto()), /待核对/);
+  assert.equal(second.posts.length, 0);
+
+  storage.use(storage.firstTab);
+  first.ctx.reply = () => success(77);
+  assert.equal((await upload(first, original, file)).id, 77);
+  assert.equal(first.posts.at(-1).id, first.posts[0].id);
+  storage.use(storage.secondTab);
+  assert.deepEqual(other.read(), []);
+});
+
+test('scoped writes and receipt acknowledgement do not enumerate unrelated storage keys', t => {
+  const storage = sharedPhotoStorage(t);
+  const scope = recovery.photoUploadRecoveryScope(7, 2, 1, 7, 'fixture');
+  for (let i = 0; i < 2000; i++) storage.local.set('unrelated:' + i, '1');
+  for (let i = 0; i < 54; i++) {
+    const id = createClientRequestId();
+    scope.remember(id, '1'.repeat(64), '');
+    assert.equal(scope.readReceipt(id).id, id);
+    scope.finish(id);
+  }
+  assert.equal(storage.local.size, 2000);
+  assert.equal(storage.countScans(), 0);
+  scope.assertNewUpload();
+  assert.equal(storage.countScans(), 2000, 'fresh uploads inspect the origin only once');
+});
+
+test('selected discard leaves other in-flight markers intact, including when the notice is stale', async t => {
+  const storage = sharedPhotoStorage(t);
+  const first = recovery.photoUploadRecoveryScope(7, 2, 1, 7, 'fixture');
+  const second = recovery.photoUploadRecoveryScope(7, 2, 1, 7, 'fixture');
+  first.remember(createClientRequestId(), null, '');
+  storage.use(storage.secondTab);
+  const olderSelection = new Set(second.read().map(record => record.id));
+  storage.use(storage.firstTab);
+  const {ctx} = harness(), file = newPhoto();
+  const started = Promise.withResolvers(), release = Promise.withResolvers();
+  ctx.reply = async () => { started.resolve(); await release.promise; return success(88); };
+  const uploading = ctx.uploadPhotos({file, projectId: 7}, {recoveryScope: first});
+  await started.promise;
+  storage.use(storage.secondTab);
+  let notices = second.read();
+  assert.equal(notices.length, 2);
+  assert.equal(notices.filter(record => record.active).length, 1);
+  assert.equal(second.forget(new Set(notices.map(record => record.id))), false);
+  assert.ok(second.forget(olderSelection));
+  notices = second.read();
+  assert.equal(notices.length, 1);
+  assert.equal(notices[0].active, true);
+  assert.throws(() => second.assertNewUpload(), /待核对/);
+
+  storage.use(storage.firstTab);
+  release.resolve();
+  assert.equal((await uploading).id, 88);
+  storage.use(storage.secondTab);
+  assert.deepEqual(second.read(), []);
+});
+
+
+test('a timed-out request cannot be discarded from another tab until its in-flight lease expires', async t => {
+  const storage = sharedPhotoStorage(t);
+  const now = Date.now();
+  const clock = t.mock.method(Date, 'now', () => now);
+  const first = recovery.photoUploadRecoveryScope(7, 2, 1, 7, 'fixture');
+  const second = recovery.photoUploadRecoveryScope(7, 2, 1, 7, 'fixture');
+  const {ctx} = harness();
+  ctx.reply = () => { throw timeout(); };
+  await assert.rejects(ctx.uploadPhotos({file: newPhoto(), projectId: 7}, {recoveryScope: first}), { uploadReceiptPending: true });
+
+  storage.use(storage.secondTab);
+  const [record] = second.read();
+  assert.equal(record.active, true);
+  assert.equal(second.forget(new Set([record.id])), false);
+  clock.mock.mockImplementation(() => record.activeUntil + 1);
+  assert.equal(second.read()[0].active, undefined);
+  assert.ok(second.forget(new Set([record.id])));
+  assert.deepEqual(second.read(), []);
+});
+
+test('a definite 429 does not let a staged retry bypass another tab’s pending receipt', async t => {
+  const storage = sharedPhotoStorage(t);
+  const firstScope = recovery.photoUploadRecoveryScope(7, 2, 1, 7, 'fixture');
+  const secondScope = recovery.photoUploadRecoveryScope(7, 2, 1, 7, 'fixture');
+  const stagedTab = harness(), otherTab = harness();
+  const staged = newPhoto(), other = newPhoto();
+  const fields = { projectId: 7, timelineSectionId: '3' };
+  stagedTab.ctx.reply = () => ({ status: 429, responseText: '{"error":"RATE_LIMITED"}' });
+  const sendStaged = file => stagedTab.ctx.uploadPhotos({ ...fields, file }, { recoveryScope: firstScope });
+  await assert.rejects(sendStaged(staged), { status: 429 });
+  assert.equal(firstScope.read().length, 0);
+  assert.equal(stagedTab.posts.length, 1);
+
+  storage.use(storage.secondTab);
+  otherTab.ctx.reply = () => { throw timeout(); };
+  const sendOther = () => otherTab.ctx.uploadPhotos({ ...fields, file: other }, { recoveryScope: secondScope });
+  await assert.rejects(sendOther(), { uploadReceiptPending: true });
+
+  storage.use(storage.firstTab);
+  stagedTab.ctx.reply = () => success(89);
+  await assert.rejects(sendStaged(newPhoto()), /待核对/);
+  await assert.rejects(sendStaged(staged), /待核对/);
+  assert.equal(stagedTab.posts.length, 1);
+
+  storage.use(storage.secondTab);
+  otherTab.ctx.reply = () => success(77);
+  await sendOther();
+  storage.use(storage.firstTab);
+  assert.equal((await sendStaged(staged)).id, 89);
+  assert.equal(stagedTab.posts.length, 2);
 });

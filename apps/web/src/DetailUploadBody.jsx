@@ -3,13 +3,26 @@ import { AlbumMediaPicker } from './AlbumFormModal';
 import StagedMediaPreview from './StagedMediaPreview';
 import UploadProgressSummary, { UploadReceiptNotice, UploadReviewNotice } from './UploadProgressSummary';
 import { isExternalFileDrag } from './utils/photoDrag';
+import { canReplayPhotoUpload } from './services/photoUploadRecovery';
 
 export default function DetailUploadBody({
   isMobile, sections, selectedId, onSelect, staging, uploading, progress, projectId, onPick, onFiles, onRemove,
-  recoveryCount, manualRecoveryCount, recoveryHint, selectingRecovery, onRecover, onDiscardRecovery,
+  recoveryScope, recoveryCount: initialRecoveryCount, manualRecoveryCount: initialManualCount,
+  recoveryHint, selectingRecovery, onRecover, onDiscardRecovery,
 }) {
   const { rows, review, assign, previewFailed } = staging;
   const recoveryInput = React.useRef(null);
+  const [liveRecovery, setLiveRecovery] = React.useState(null);
+  React.useEffect(() => {
+    if (!initialRecoveryCount && !initialManualCount) {
+      setLiveRecovery(null);
+      return undefined;
+    }
+    return recoveryScope?.watch(setLiveRecovery);
+  }, [recoveryScope, initialRecoveryCount, initialManualCount]);
+  const recoveryCount = liveRecovery ? liveRecovery.filter(canReplayPhotoUpload).length : initialRecoveryCount;
+  const manualRecoveryCount = liveRecovery ? liveRecovery.length - recoveryCount : initialManualCount;
+  const hasActiveRecovery = liveRecovery?.some(record => record.active);
   const hasRecovery = recoveryCount > 0 || manualRecoveryCount > 0;
   const [dropTarget, setDropTarget] = React.useState(null);
   const selectedRow = React.useRef(null);
@@ -106,7 +119,9 @@ export default function DetailUploadBody({
             </>}
             {manualRecoveryCount > 0 && <p>{manualRecoveryCount} 条上传需人工核对，可能来自其他标签页，或已超过恢复时限。请到原相册核对后再放弃恢复。</p>}
             {recoveryHint && <p>{recoveryHint}</p>}
-            <button type="button" disabled={uploading || selectingRecovery} onClick={onDiscardRecovery}>放弃恢复</button>
+            {hasActiveRecovery && <p>仍有照片可能正在上传或等待确认，请等原标签页完成后再清除恢复记录。</p>}
+            <button type="button" disabled={uploading || selectingRecovery || hasActiveRecovery}
+              onClick={() => onDiscardRecovery(liveRecovery?.map(record => record.id))}>放弃恢复</button>
           </div>
         )}
         {!uploading && !hasRecovery && (

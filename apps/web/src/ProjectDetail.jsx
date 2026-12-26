@@ -1321,18 +1321,20 @@ function ProjectDetailInner({
     }
   }, [add, recoveryScope, readActiveUploadRecovery, staged]);
 
-  const discardPhotoRecovery = React.useCallback(() => {
+  const discardPhotoRecovery = React.useCallback((visibleIds) => {
     if (uploadInFlight.current || selectingRecovery || getToken() !== recoveryScope?.token) return;
-    if (!window.confirm('放弃核对前，请确认原环节是否已有这些照片。放弃只会清除本页恢复记录。')) return;
-    if (!recoveryScope.forget(new Set(recoveryRecords.map(item => item.id)))) {
-      Toast.warning('无法清除恢复记录，请检查浏览器存储权限');
+    if (!window.confirm('请先在原相册核对这些照片。放弃后，同一浏览器的其他标签页也会清除这些待核对记录。仍在上传的记录会保留。')) return;
+    const selectedIds = new Set(visibleIds ?? recoveryRecords.map(item => item.id));
+    if (!recoveryScope.forget(selectedIds)) {
+      const active = readActiveUploadRecovery()?.some(item => item.active && selectedIds.has(item.id));
+      Toast.warning(active ? '还有照片正在上传或等待确认，请稍后再清除恢复记录' : '无法清除恢复记录，请检查浏览器存储权限');
       return;
     }
     clear();
     setRecoveryRecords([]);
     setRecoveryHint('');
     setUploadProgress(null);
-  }, [clear, recoveryRecords, recoveryScope, selectingRecovery]);
+  }, [clear, readActiveUploadRecovery, recoveryRecords, recoveryScope, selectingRecovery]);
 
   const cancelUpload = React.useCallback(() => {
     recoverySelection.current = null;
@@ -4474,6 +4476,7 @@ function ProjectDetailInner({
             staging={staging} uploading={uploading} progress={uploadProgress} projectId={projectId}
             onPick={() => fileInputRef.current?.click()} onFiles={handleFilesSelected}
             onRemove={key => { remove(key); setUploadProgress(null); }}
+            recoveryScope={recoveryScope}
             recoveryCount={recoveryRecords.filter(canReplayPhotoUpload).length}
             manualRecoveryCount={recoveryRecords.filter(record => !canReplayPhotoUpload(record)).length}
             recoveryHint={recoveryHint} selectingRecovery={selectingRecovery}
