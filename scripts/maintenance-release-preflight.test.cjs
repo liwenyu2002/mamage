@@ -1,6 +1,6 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
-const { assessRelease } = require('./maintenance-release-preflight.cjs');
+const { assessRelease, photoIndex013 } = require('./maintenance-release-preflight.cjs');
 
 const older = '20261226_008_activity_web_layout.sql';
 const news = '20261226_009_ai_news_receipts_and_scope.sql';
@@ -118,4 +118,18 @@ test('an unclassified new migration cannot get a green result from the ledger al
   assert.deepEqual(report.unclassifiedMigrations, [unknown]);
   assert.equal(report.maintenanceWindow, false);
   assert.equal(report.status, 'review-required');
+});
+
+
+test('013 is an online index and code rollback can retain the applied index', () => {
+  const indexed = new Map([...baseline,[photoIndex013,'index']]);
+  const applied = [older,photoIndex013];
+  const next = assess({candidate:indexed,applied});
+  assert.equal(next.status, 'no-blocker-in-supplied-evidence');
+  assert.deepEqual(next.migrationChecks, [{migration:photoIndex013, policy:'online-index'}]);
+  assert.equal(next.maintenanceWindow, false);
+  assert.deepEqual(assess({candidate:indexed}).pending, [photoIndex013]);
+  const rollback = assess({baseline:indexed,candidate:baseline,applied});
+  assert.equal(rollback.status, 'no-blocker-in-supplied-evidence');
+  assert.deepEqual(rollback.retainedOnlineMigrations, [photoIndex013]);
 });

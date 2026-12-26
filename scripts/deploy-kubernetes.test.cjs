@@ -9,9 +9,11 @@ const { quote, targetOptions, releasePreflight, trafficLabel } = require('./depl
 const {
   main, merge, assertReleaseMigrations, importReleaseImage, switchRelease, releaseStageValues, verifyWebHandoff, endpointsReady,
   buildReleaseApi, guardedHelmFlags, assertCandidateCapacity, cleanStagedSource, candidateTag,
-  workerRequirements, incompatibleWorkerMigrations, assertCompatibleApiWorkers
+  workerRequirements, incompatibleWorkerMigrations, assertCompatibleApiWorkers,
+  assertDatabaseTarget, assertGuardDatabaseTarget, verifyDatabaseReplicas, assertReleaseSourceCompatibility
 } = require('./deploy-kubernetes-remote.cjs');
-const { news009, news011 } = require('./maintenance-release-preflight.cjs');
+const { assertLegacyHandoff } = require('./deploy-remote.cjs');
+const { news009, upload010, news011, archive012, photoIndex013 } = require('./maintenance-release-preflight.cjs');
 test('deployment uses the school cluster, validates targets and only accepts immutable native bases', () => {
   assert.equal(targetOptions({}).host, 'ubuntu@10.1.131.37');
   for (const env of [{ MAMAGE_DEPLOY_HOST: 'host;exit' }, { MAMAGE_NAMESPACE: '../db' }, { MAMAGE_COMPAT_BASE_IMAGE: 'api:latest' }]) {
@@ -43,11 +45,14 @@ test('preflight checks the candidate migration list against the live database le
     write('new.SQL');
     assert.throws(() => assertReleaseMigrations(['old.sql'], dir), /new\.SQL/);
     assert.doesNotThrow(() => assertReleaseMigrations(['old.sql', 'new.SQL', 'later.sql'], dir));
-    assert.throws(() => assertReleaseMigrations(['old.sql','new.SQL',news011], dir), /cannot roll back across maintenance migrations/);
+    for (const protectedMigration of [news009, upload010, news011, archive012]) {
+      assert.throws(() => assertReleaseMigrations(['old.sql','new.SQL',protectedMigration], dir), /cannot roll back across protected migrations/);
+    }
+    assert.doesNotThrow(() => assertReleaseMigrations(['old.sql','new.SQL',photoIndex013], dir));
   } finally { fs.rmSync(dir, {recursive:true, force:true}); }
 });
 
-function workerFixture(t) {
+function workerFixture(t, migrations = [news009, news011]) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(),'mamage-worker-compat-'));
   t.after(() => fs.rmSync(root,{recursive:true,force:true}));
   const directory = path.join(root,'scripts/migrations');
@@ -56,7 +61,7 @@ function workerFixture(t) {
     fs.mkdirSync(path.dirname(file),{recursive:true});
     fs.writeFileSync(file,content);
   };
-  for (const name of [news009,news011]) write('scripts/migrations/'+name,'SELECT 1;');
+  for (const name of migrations) write('scripts/migrations/'+name,'SELECT 1;');
   const writeWorker = (compatible, extra = '') => {
     write('lib/ai_job_worker.js', compatible
       ? "async function run(job) { if (job.dispatch_started_at) throw Error('MODEL_OUTCOME_UNKNOWN'); await startNewsDispatch(job.organization_id); }" + extra
@@ -65,7 +70,16 @@ function workerFixture(t) {
       "const scope = 'organization_id, client_request_id, request_hash'; " +
       "const dispatch = 'dispatch_started_at IS NULL'; const receipts = 'INSERT INTO ai_news_job_receipts';");
   };
-  return {root,directory,write,writeWorker};
+  const writeOverlap = ({ upload = true, archive = true } = {}) => {
+    write('routes/upload.js', upload
+      ? 'await uploadDao.claimPhotoUpload(); await uploadDao.finishPhotoUpload();' : '');
+    write('lib/queries/upload.js', 'INSERT INTO photo_upload_receipts');
+    write('lib/activity_article_archive.js', 'FROM activity_article_archive_images');
+    write('lib/activity_article_images.js', 'await insertArchivedImages(');
+    write('lib/queries/activity_assets.js', 'INSERT INTO activity_article_archive_images');
+    write('lib/queries/activity_related_albums.js', archive ? 'INSERT INTO activity_article_archive_images' : '');
+  };
+  return {root,directory,write,writeWorker,writeOverlap};
 }
 
 function runningApiFixture() {
@@ -110,7 +124,7 @@ test('only a settled compatible API baseline can roll forward after maintenance'
       return execFileSync(process.execPath,['-e',args[7].replace("('/app',", '(' + JSON.stringify(root) + ',')],{encoding:'utf8'});
     }
   });
-  assert.throws(check,/Maintenance window required.*Incompatible worker code in api-b/);
+  assert.throws(check,/Ordinary release requires compatible API replicas.*Incompatible API code in api-b/);
   lastPodRoot = newer.root;
   probes.length = 0;
   check();
@@ -119,6 +133,78 @@ test('only a settled compatible API baseline can roll forward after maintenance'
   assert.throws(check,/mixed API replica: api-b/);
   deployment.spec.template.spec.containers[0].image = 'mamage-api:mutable';
   assert.throws(check,/digest-pinned image/);
+});
+
+test('010 and 012 require compatible write paths even with identical SQL and an applied ledger', t => {
+  const current = workerFixture(t, [upload010, archive012]);
+  const older = workerFixture(t, [upload010, archive012]);
+  current.writeOverlap();
+  const requirements = workerRequirements(current.directory);
+  assert.doesNotThrow(() => assertReleaseMigrations([upload010, archive012], current.directory));
+  older.writeOverlap({ upload:false });
+  assert.deepEqual(incompatibleWorkerMigrations(older.root, requirements), [upload010]);
+  older.writeOverlap({ archive:false });
+  assert.deepEqual(incompatibleWorkerMigrations(older.root, requirements), [archive012]);
+  assert.throws(() => assertReleaseSourceCompatibility(current.root, older.root), new RegExp(archive012));
+  assert.throws(() => assertReleaseSourceCompatibility(older.root, current.root), new RegExp(archive012));
+  older.writeOverlap();
+  current.write('scripts/migrations/' + photoIndex013, 'SELECT 1;');
+  assert.doesNotThrow(() => assertReleaseSourceCompatibility(older.root, current.root));
+});
+
+test('legacy deployment and rollback check every PM2 API process against the target release', t => {
+  const old = workerFixture(t, []);
+  const next = workerFixture(t, [upload010, archive012, photoIndex013]);
+  next.writeOverlap();
+  const process = fixture => ({name:'mamage-server',pm2_env:{pm_cwd:fixture.root}});
+  assert.throws(() => assertLegacyHandoff([process(old)], next.root), /separate handoff/);
+  assert.throws(() => assertLegacyHandoff([process(next)], old.root), /separate handoff/);
+  assert.throws(() => assertLegacyHandoff([process(next),process(old)], next.root), /separate handoff/);
+  assert.doesNotThrow(() => assertLegacyHandoff([process(next),process(next)], next.root));
+});
+
+test('database target uses Secret precedence and permits a rotated Secret for the same endpoint', () => {
+  const encoded = value => Buffer.from(value).toString('base64');
+  const baseline = {host:'db.fixture', port:3306, database:'workspace'};
+  const data = {DB_HOST:encoded('db.fixture'), DB_NAME:encoded('workspace')};
+  assert.doesNotThrow(() => assertDatabaseTarget({existingSecret:'rotated', config:{DB_HOST:'ignored'}}, {data}, baseline));
+  assert.throws(() => assertDatabaseTarget({config:{}}, {data:{...data, DB_NAME:encoded('other')}}, baseline), /cannot change the database/);
+  assert.throws(() => assertDatabaseTarget({config:{DB_PORT:'3307'}}, {data}, baseline), /cannot change the database/);
+});
+
+test('a changed Secret or ConfigMap cannot silently redirect a fresh API guard', () => {
+  const baseline = {host:'db.fixture', port:3306, database:'workspace'};
+  const {deployment} = runningApiFixture();
+  deployment.spec.template.spec.containers[0].envFrom = [
+    {configMapRef:{name:'config'}}, {secretRef:{name:'runtime'}}
+  ];
+  const state = {
+    config:{data:{DB_HOST:'db.fixture', DB_NAME:'old-config'}},
+    runtime:{data:{DB_NAME:Buffer.from('workspace').toString('base64')}}
+  };
+  const json = (_get, _resource, name) => state[name];
+  assert.doesNotThrow(() => assertGuardDatabaseTarget(json, deployment, baseline));
+  state.config.data.DB_HOST = 'other.fixture';
+  assert.throws(() => assertGuardDatabaseTarget(json, deployment, baseline), /guard would use a different database/);
+});
+
+test('database verification rejects mismatched servers and ledgers across API replicas', () => {
+  const pods = ['api-a','api-b'].map(name => ({metadata:{name}}));
+  const env = {DB_HOST:'db.fixture',DB_NAME:'workspace'};
+  const serverUuid = 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa';
+  const state = {database:'workspace', env, serverUuid, applied:[news009,news011]};
+  const responses = {'pod/api-a':state, 'pod/api-b':{...state, applied:[news011,news009]}};
+  const kube = (...args) => {
+    assert.deepEqual(args.slice(2,7), ['-c','api','--','node','-e']);
+    assert.match(args[7], /SELECT DATABASE\(\) AS database, @@server_uuid/);
+    return 'db fixture diagnostic\n' + JSON.stringify(responses[args[1]]);
+  };
+  const baseline = verifyDatabaseReplicas(kube, pods);
+  assert.equal(baseline.serverUuid, serverUuid);
+  responses['pod/api-b'] = {...state, serverUuid:'bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb'};
+  assert.throws(() => verifyDatabaseReplicas(kube, pods, baseline), /disagree on database identity/);
+  responses['pod/api-b'] = {...state, applied:[news009]};
+  assert.throws(() => verifyDatabaseReplicas(kube, pods, baseline), /migration ledger/);
 });
 
 test('publish requires a successful main push for the exact revision and both mirror tips', () => {
@@ -519,8 +605,46 @@ test('remote main blocks a legacy worker before ledger, Docker, Helm or guard ch
     return JSON.stringify(deployment);
   });
   await assert.rejects(main('a'.repeat(40), {namespace:'fixture',release:'school',runId:1,webSHA256:'0'.repeat(64)}),
-    /Maintenance window required.*Incompatible worker code in api-a/);
+    /Ordinary release requires compatible API replicas.*Incompatible API code in api-a/);
   assert.equal(calls.filter(([command])=>command==='exec').length,1);
+});
+
+test('remote main rejects a redirected candidate database before building or starting guards', async t => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'mamage-db-gate-'));
+  t.after(() => fs.rmSync(home,{recursive:true,force:true}));
+  t.mock.method(os, 'homedir', () => home);
+  const {deployment,pods} = runningApiFixture();
+  deployment.spec.template.spec.containers[0].envFrom = [{secretRef:{name:'baseline'}}];
+  const baselineData = {DB_HOST:Buffer.from('db.fixture').toString('base64'), DB_NAME:Buffer.from('workspace').toString('base64')};
+  const applied = fs.readdirSync(path.resolve(__dirname, '../apps/server/scripts/migrations')).filter(file => file.endsWith('.sql'));
+  const calls = [];
+  t.mock.method(require('node:child_process'), 'execFileSync', (file,args) => {
+    assert.equal(file,'sudo');
+    if (args.includes('helm')) {
+      assert.ok(args.includes('get') || args.includes('--help'));
+      return JSON.stringify({existingSecret:'candidate', api:{replicaCount:1}, web:{replicaCount:1}});
+    }
+    assert.deepEqual(args.slice(0,4),['k3s','kubectl','-n','fixture']);
+    const [command,resource,argument] = args.slice(4);
+    calls.push([command,resource,argument]);
+    if (command === 'exec') {
+      const probe = args.at(-1);
+      if (!probe.includes('SELECT DATABASE()')) return '[]';
+      return JSON.stringify({ env:{DB_HOST:'db.fixture',DB_NAME:'workspace'}, database:'workspace',
+        serverUuid:'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa', applied });
+    }
+    assert.equal(command,'get');
+    if (resource === 'pods') return JSON.stringify({items:argument === '-l' ? pods : []});
+    if (['endpointslice','hpa'].includes(resource)) return JSON.stringify({items:[]});
+    if (resource === 'service') return JSON.stringify({spec:{selector:{}}});
+    if (resource === 'secret') return JSON.stringify({data:argument === 'baseline' ? baselineData :
+      {...baselineData, DB_HOST:Buffer.from('other.fixture').toString('base64')}});
+    assert.equal(resource,'deployment');
+    return JSON.stringify(deployment);
+  });
+  await assert.rejects(main('a'.repeat(40), {namespace:'fixture',release:'school',runId:1,webSHA256:'0'.repeat(64)}),
+    /cannot change the database endpoint or schema/);
+  assert.deepEqual(calls.filter(([,resource])=>resource==='secret').map(([, , name])=>name), ['baseline','candidate']);
 });
 
 test('worker compatibility is rechecked before any guard admission or traffic change', async () => {
@@ -535,6 +659,22 @@ test('worker compatibility is rechecked before any guard admission or traffic ch
   assert.ok(checked);
   assert.deepEqual(events,[]);
   assert.deepEqual(options.guards,[]);
+});
+
+test('database identity is verified before either API guards or candidate replicas take traffic', async () => {
+  for (const failGuard of [true, false]) {
+    const {options, routed} = rolloutFixture();
+    let checks = 0;
+    options.verifyApiDatabase = pods => {
+      checks++;
+      if (checks === 1) assert.ok(pods.every(pod => pod.metadata.name.includes('-release-')));
+      else assert.ok(pods.every(pod => !pod.metadata.name.includes('-release-')));
+      if ((checks === 1) === failGuard) throw Error('Database identity mismatch');
+    };
+    await assert.rejects(switchRelease(options), /Database identity mismatch/);
+    assert.equal(checks, failGuard ? 1 : 2);
+    assert.equal(routed('api').some(pod => pod.metadata.name === apiGuard), !failGuard);
+  }
 });
 
 test('pre-switch recheck blocks even a lingering guard endpoint when the pod list is clear', async () => {

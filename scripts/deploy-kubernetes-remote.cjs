@@ -6,7 +6,7 @@ const cp = require('node:child_process');
 const { createHash, randomBytes } = require('node:crypto');
 const { isDeepStrictEqual } = require('node:util');
 const { listMigrationFiles, MIGRATIONS_DIR } = require('../apps/server/lib/migration_files');
-const { maintenanceMigrations, news009, news011 } = require('./maintenance-release-preflight.cjs');
+const { guardSensitiveMigrations, news009, upload010, news011, archive012 } = require('./maintenance-release-preflight.cjs');
 const { containerdTargets, dockerConfig, verifyContainerdConfig } = require('./release-retention.cjs');
 const { GiB, bytes, databaseSizeSQL, imageStorage, checkImageImport, checkWebAssets } = require('./release-capacity.cjs');
 const { assertNoTransitionGuards, releaseCapacity, trafficLabel, releaseName } = require('./deploy-kubernetes.cjs');
@@ -23,8 +23,8 @@ function assertReleaseMigrations(applied, directory) {
   const expected = listMigrationFiles(directory);
   assert.ok(expected.length, 'No migration files found in candidate release');
   const recorded = new Set(applied);
-  const removed = maintenanceMigrations(applied).filter(file => !expected.includes(file));
-  if (removed.length) throw Error('Ordinary release cannot roll back across maintenance migrations: ' + removed.join(', '));
+  const removed = guardSensitiveMigrations(applied).filter(file => !expected.includes(file));
+  if (removed.length) throw Error('Ordinary release cannot roll back across protected migrations: ' + removed.join(', '));
   const missing = expected.filter(file => !recorded.has(file));
   if (missing.length) throw Error('Apply and separately verify candidate database migrations before releasing: ' + missing.join(', '));
 }
@@ -36,16 +36,26 @@ const workerContracts = {
     [newsWorker]: ['job.organization_id'],
     [newsQueries]: ['organization_id, client_request_id, request_hash'],
   },
+  [upload010]: {
+    'routes/upload.js': ['await uploadDao.claimPhotoUpload(', 'await uploadDao.finishPhotoUpload('],
+    'lib/queries/upload.js': ['INSERT INTO photo_upload_receipts'],
+  },
   [news011]: {
     [newsWorker]: ['MODEL_OUTCOME_UNKNOWN', 'job.dispatch_started_at', 'await startNewsDispatch('],
     [newsQueries]: ['dispatch_started_at IS NULL', 'INSERT INTO ai_news_job_receipts'],
   },
+  [archive012]: {
+    'lib/activity_article_archive.js': ['FROM activity_article_archive_images'],
+    'lib/activity_article_images.js': ['await insertArchivedImages('],
+    'lib/queries/activity_assets.js': ['INSERT INTO activity_article_archive_images'],
+    'lib/queries/activity_related_albums.js': ['INSERT INTO activity_article_archive_images'],
+  },
 };
 
 function workerRequirements(directory = MIGRATIONS_DIR) {
-  return maintenanceMigrations(listMigrationFiles(directory)).map(migration => {
+  return guardSensitiveMigrations(listMigrationFiles(directory)).map(migration => {
     const markers = workerContracts[migration];
-    assert.ok(markers, 'No online worker compatibility check defined for ' + migration);
+    assert.ok(markers, 'No online API compatibility check defined for ' + migration);
     const digest = createHash('sha256').update(fs.readFileSync(path.join(directory, migration))).digest('hex');
     return {migration,digest,markers};
   });
@@ -71,10 +81,19 @@ function incompatibleWorkerMigrations(directory, requirements) {
   }).map(({migration}) => migration);
 }
 
+function assertReleaseSourceCompatibility(baseline, candidate) {
+  const migrations = dir => path.join(dir, 'scripts/migrations');
+  const requirements = [baseline, candidate].flatMap(dir => workerRequirements(migrations(dir)));
+  for (const dir of [baseline, candidate]) {
+    const incompatible = new Set(incompatibleWorkerMigrations(dir, requirements));
+    if (incompatible.size) throw Error('Incompatible API write contracts require a separate handoff: ' + [...incompatible].join(', '));
+  }
+}
+
 function assertCompatibleApiWorkers({ json, kube, release, deployment, requirements }) {
   if (!requirements.length) return;
   const migrations = requirements.map(({migration}) => migration).join(', ');
-  const fail = detail => { throw Error(`Maintenance window required for ${migrations}. ${detail}`); };
+  const fail = detail => { throw Error(`Ordinary release requires compatible API replicas for ${migrations}. Use the documented maintenance or write handoff when crossing an incompatible version. ${detail}`); };
   const packagedApi = spec => {
     const api = spec.containers.find(c => c.name === 'api');
     if (!api?.securityContext?.readOnlyRootFilesystem || api.volumeMounts?.some(({mountPath}) =>
@@ -95,8 +114,86 @@ function assertCompatibleApiWorkers({ json, kube, release, deployment, requireme
     let incompatible;
     try { incompatible = JSON.parse(kube('exec','pod/' + name,'-c','api','--','node','-e',source)); }
     catch { fail('Could not verify worker code in ' + name); }
-    if (!Array.isArray(incompatible) || incompatible.length) fail('Incompatible worker code in ' + name);
+    if (!Array.isArray(incompatible) || incompatible.length) fail('Incompatible API code in ' + name);
   }
+}
+
+function databaseTarget(env) {
+  const host = env.DB_HOST || '127.0.0.1';
+  const rawPort = env.DB_PORT || '3306';
+  const port = Number(rawPort);
+  const database = env.DB_NAME || 'mamage';
+  assert.ok(typeof host === 'string' && host.trim() === host && !/\s/.test(host) &&
+    /^\d+$/.test(rawPort) && Number.isInteger(port) && port > 0 && port <= 65535 &&
+    /^[a-zA-Z0-9_]+$/.test(database), 'Invalid database target');
+  return { host, port, database };
+}
+
+const databaseKeys = ['DB_HOST', 'DB_PORT', 'DB_NAME'];
+
+function assertDatabaseTarget(values, secret, baseline) {
+  const env = { ...values.config };
+  for (const key of databaseKeys) {
+    if (Object.hasOwn(secret.data || {}, key)) env[key] = Buffer.from(secret.data[key], 'base64').toString('utf8');
+  }
+  assert.ok(isDeepStrictEqual(databaseTarget(env), baseline),
+    'Ordinary release cannot change the database endpoint or schema. Use a separate maintenance cutover.');
+}
+
+function assertGuardDatabaseTarget(json, deployment, baseline) {
+  const api = deployment.spec.template.spec.containers.find(container => container.name === 'api');
+  assert.ok(api, 'Missing API container in the guard template');
+  const env = {};
+  for (const source of api.envFrom || []) {
+    const keys = databaseKeys.filter(key => key.startsWith(source.prefix || ''));
+    if (!keys.length) continue;
+    const ref = source.secretRef || source.configMapRef;
+    const data = json('get', source.secretRef ? 'secret' : 'configmap', ref.name).data || {};
+    for (const key of keys) {
+      const sourceKey = key.slice(source.prefix?.length || 0);
+      if (Object.hasOwn(data, sourceKey)) {
+        env[key] = source.secretRef ? Buffer.from(data[sourceKey], 'base64').toString('utf8') : data[sourceKey];
+      }
+    }
+  }
+  for (const { name, value, valueFrom } of api.env || []) {
+    if (!databaseKeys.includes(name)) continue;
+    assert.ok(!valueFrom, 'Could not verify a dynamic database target in the guard template');
+    env[name] = value;
+  }
+  assert.ok(isDeepStrictEqual(databaseTarget(env), baseline), 'Restarting the API guard would use a different database target');
+}
+
+const databaseStateQuery = `
+  const {pool} = require('./db');
+  (async () => {
+    const [[identity]] = await pool.query('SELECT DATABASE() AS database, @@server_uuid AS serverUuid');
+    const [rows] = await pool.query('SELECT filename FROM schema_migrations');
+    console.log(JSON.stringify({ ...identity, env: {
+      DB_HOST: process.env.DB_HOST, DB_PORT: process.env.DB_PORT, DB_NAME: process.env.DB_NAME
+    }, applied: rows.map(row => row.filename) }));
+  })().catch(error => { console.error(error.code); process.exitCode = 1; }).finally(() => pool.end());
+`;
+
+function readDatabaseState(kube, pod) {
+  const output = kube('exec', 'pod/' + pod, '-c', 'api', '--', 'node', '-e', databaseStateQuery);
+  const row = JSON.parse(output.trim().split('\n').at(-1));
+  const target = databaseTarget(row.env);
+  assert.ok(row.database === target.database && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(row.serverUuid),
+    'API database identity could not be verified');
+  assert.ok(Array.isArray(row.applied), 'API migration ledger could not be verified');
+  return { target, serverUuid: row.serverUuid, applied: [...row.applied].sort() };
+}
+
+function verifyDatabaseReplicas(kube, pods, baseline) {
+  assert.ok(pods.length, 'No API replicas available for the database check');
+  let expected = baseline;
+  for (const pod of pods) {
+    const state = readDatabaseState(kube, pod.metadata.name);
+    if (!expected) expected = state;
+    assert.ok(isDeepStrictEqual(state, expected), 'API replicas disagree on database identity or migration ledger');
+  }
+  return expected;
 }
 
 const candidateTag = sha => `release-${sha.slice(0,12)}-${Date.now()}-${randomBytes(8).toString('hex')}`;
@@ -210,7 +307,7 @@ function buildReleaseApi(run, logRun, { apiBase, compatibility, sha, tag }) {
 const guardedHelmFlags = help => /^\s+--server-side\s/m.test(help) ? ['--server-side=false'] : [];
 
 async function switchRelease({ release, sha, images, guards, kube, json, writePod, waitFor, checkWebHandoff, webAssetsClaim,
-  apiAutoscaling, verifyBaselineApi, upgrade, verify, save }) {
+  apiAutoscaling, verifyBaselineApi, verifyApiDatabase, upgrade, verify, save }) {
   assertNoTransitionGuards(json, release);
   const components = ['api', 'web'];
   const name = component => releaseName(release) + '-' + component;
@@ -334,6 +431,7 @@ async function switchRelease({ release, sha, images, guards, kube, json, writePo
     };
     const candidateFailure = 'Candidate pods are not all ready or old pods are still present: ' + component;
     await waitFor(candidatePodsReady, candidateFailure);
+    if (component === 'api') verifyApiDatabase?.(candidates);
     // Keep the old guard selected until the Service actually publishes the new endpoint.
     guardEndpoints(component);
     setSelector(component, pinned(component), selectors[component]);
@@ -353,6 +451,7 @@ async function switchRelease({ release, sha, images, guards, kube, json, writePo
       guards.push(pod.metadata.name);
     }
     kube('wait', '--for=condition=Ready', ...guards.map(guard => 'pod/' + guard), '--timeout=300s');
+    verifyApiDatabase?.(guardNames.api.map(name => ({ metadata: { name } })));
     const currentCapacity = releaseCapacity(json, release);
     for (const component of components) {
       assert.ok(currentCapacity[component].guards <= guardNames[component].length, 'Guard capacity changed before handoff: ' + component);
@@ -470,13 +569,13 @@ async function main(sha = process.argv[2], options = JSON.parse(process.argv[3])
     if (stageId) save('source-stage.json', { stageId, path:root });
     assertNoTransitionGuards(json, options.release);
     const requirements = workerRequirements();
-    const verifyBaselineApi = deployment => assertCompatibleApiWorkers({
+    const verifyBaselineCompatibility = deployment => assertCompatibleApiWorkers({
       json,kube,release:options.release,deployment,requirements
     });
     if (requirements.length) {
       assert.deepEqual(incompatibleWorkerMigrations(path.join(root,'apps/server'), requirements), [],
-        'Candidate is missing required maintenance worker compatibility');
-      verifyBaselineApi(json('get', 'deployment', apiName));
+        'Candidate is missing a required API write contract');
+      verifyBaselineCompatibility(json('get', 'deployment', apiName));
     }
     const capacity = releaseCapacity(json, options.release);
     const helmFlags = guardedHelmFlags(helm('upgrade', '--help'));
@@ -484,6 +583,19 @@ async function main(sha = process.argv[2], options = JSON.parse(process.argv[3])
     const override = options.values ? JSON.parse(fs.readFileSync(path.join(valuesDirectory, 'release-values.private.json'), 'utf8')) : {};
     const next = merge(beforeValues, override);
     assertCandidateCapacity(next);
+    const apiLabels = 'app.kubernetes.io/instance=' + options.release + ',app.kubernetes.io/component=api';
+    const baselinePods = () => json('get', 'pods', '-l', apiLabels).items;
+    const database = verifyDatabaseReplicas(kube, baselinePods());
+    assertGuardDatabaseTarget(json, json('get', 'deployment', apiName), database.target);
+    assertReleaseMigrations(database.applied);
+    const verifyCandidateTarget = () => assertDatabaseTarget(next, json('get', 'secret', next.existingSecret), database.target);
+    verifyCandidateTarget();
+    const verifyBaselineApi = deployment => {
+      verifyBaselineCompatibility(deployment);
+      verifyDatabaseReplicas(kube, baselinePods(), database);
+      assertGuardDatabaseTarget(json, deployment, database.target);
+      verifyCandidateTarget();
+    };
     next.config = { ...next.config, MAMAGE_RELEASE_SHA: sha };
     const dockerRoot = run('sudo', ['docker', 'info', '--format', '{{.DockerRootDir}}']).trim();
     const storage = (...args) => run('sudo', ['-n', ...args]);
@@ -503,13 +615,7 @@ async function main(sha = process.argv[2], options = JSON.parse(process.argv[3])
     save('values-before.private.json', beforeValues);
     const secret = json('get', 'secret', beforeValues.existingSecret);
     save('runtime-secret-before.private.json', secret);
-    const db = Buffer.from(secret.data.DB_NAME, 'base64').toString();
-    if (!/^[a-zA-Z0-9_]+$/.test(db)) throw Error('Invalid database name');
-    const applied = JSON.parse(node(`const {pool}=require('./db');(async()=>{
-      const [rows]=await pool.query('SELECT filename FROM schema_migrations');
-      console.log(JSON.stringify(rows.map(row=>row.filename)));await pool.end();
-    })().catch(e=>{console.error(e.code);process.exitCode=1})`));
-    assertReleaseMigrations(applied);
+    const db = database.target.database;
     const tag = candidateTag(sha);
     save('candidate-tag.json', {tag});
     const localBase = (reference, component) => {
@@ -555,6 +661,9 @@ async function main(sha = process.argv[2], options = JSON.parse(process.argv[3])
     const before = snapshot(); save('protected-before.json', before);
     const databasePod = json('get', 'pods').items.find(p => p.spec.containers.some(c => /mamage-mysql/.test(c.image)) && p.status.phase === 'Running');
     if (!databasePod) throw Error('Database pod not found');
+    const backupServerUuid = kube('exec', databasePod.metadata.name, '--', 'sh', '-ec',
+      'export MYSQL_PWD="$MYSQL_ROOT_PASSWORD"; mysql -uroot --batch --skip-column-names -e "SELECT @@server_uuid"').trim();
+    assert.equal(backupServerUuid, database.serverUuid, 'Backup pod does not serve the database verified by the API');
     console.log('Backing up the live database before switch');
     const dumpFd = fs.openSync(path.join(archive, 'database-before.sql.gz'), 'w', 0o600);
     try {
@@ -566,7 +675,7 @@ async function main(sha = process.argv[2], options = JSON.parse(process.argv[3])
     await switchRelease({
       release: options.release, sha, images, guards, kube, json, waitFor, save,
       apiAutoscaling: next.api.autoscaling ? next.api : null,
-      verifyBaselineApi,
+      verifyBaselineApi, verifyApiDatabase: pods => verifyDatabaseReplicas(kube, pods, database),
       webAssetsClaim: next.persistence.webAssets.existingClaim || releaseName(options.release) + '-webassets',
       checkWebHandoff: guard => verifyWebHandoff(kube, guard, artifactFiles),
       writePod: (pod, dryRun) => run('sudo', ['k3s', 'kubectl', '-n', options.namespace, 'create', '-f', '-',
@@ -619,7 +728,7 @@ async function main(sha = process.argv[2], options = JSON.parse(process.argv[3])
     }
   } catch (error) {
     if (!archiveCreated) throw error;
-    save('attention.json', { error: error.message, guards, action: 'Review traffic-recovery.json, Service selectors and EndpointSlices. Keep healthy guards until the reviewed Helm revision or a forward repair is serving. Do not restore the database or roll back across permission migrations.' });
+    save('attention.json', { error: error.message, guards, action: 'Review traffic-recovery.json, Service selectors and EndpointSlices. Keep healthy guards until the reviewed Helm revision or a forward repair is serving. Keep the database unchanged and verify the migration write contracts before any code rollback.' });
     throw Error('Release stopped; inspect private logs in ' + archive + ': ' + error.message);
   } finally { fs.closeSync(lockFd); fs.unlinkSync(lock); }
 }
@@ -627,5 +736,6 @@ if (require.main === module) main().catch(error => { console.error(error.message
 module.exports = {
   main, merge, assertReleaseMigrations, importReleaseImage, switchRelease, releaseStageValues, verifyWebHandoff, endpointsReady,
   buildReleaseApi, guardedHelmFlags, assertCandidateCapacity, cleanStagedSource, candidateTag,
-  workerRequirements, incompatibleWorkerMigrations, assertCompatibleApiWorkers
+  workerRequirements, incompatibleWorkerMigrations, assertCompatibleApiWorkers,
+  assertDatabaseTarget, assertGuardDatabaseTarget, verifyDatabaseReplicas, assertReleaseSourceCompatibility
 };

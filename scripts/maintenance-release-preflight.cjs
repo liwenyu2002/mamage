@@ -15,15 +15,23 @@ const news009 = '20261226_009_ai_news_receipts_and_scope.sql';
 const upload010 = '20261226_010_photo_upload_receipts.sql';
 const news011 = '20261226_011_ai_news_dispatch_and_receipts.sql';
 const archive012 = '20261226_012_activity_article_images.sql';
+const photoIndex013 = '20261226_013_photo_owner_pagination_index.sql';
 const migrationPolicies = new Map([
   [news009, 'maintenance-window'],
   [upload010, 'upload-overlap'],
   [news011, 'maintenance-window'],
   [archive012, 'archive-write-overlap'],
+  [photoIndex013, 'online-index'],
 ]);
 
 function maintenanceMigrations(names) {
   return [...names].filter(name => migrationPolicies.get(name) === 'maintenance-window');
+}
+
+// Ordinary releases restart old API code in guards, so both versions must
+// implement every write contract. Online index changes add no write contract.
+function guardSensitiveMigrations(names) {
+  return [...names].filter(name => migrationPolicies.has(name) && migrationPolicies.get(name) !== 'online-index');
 }
 
 function committedMigrations(sha) {
@@ -97,12 +105,14 @@ function assessRelease({ baseline, candidate, applied, candidateSha, worktree = 
   if (archiveWriteOverlapReview && evidence?.archiveImages?.writesDrained !== true) {
     missingEvidence.push('legacy-archive-image-writes-drained');
   }
-  const blocked = worktree || pending.length || changedApplied.length || appliedNotInCandidate.length
+  const retainedOnlineMigrations = appliedNotInCandidate.filter(name => migrationPolicies.get(name) === 'online-index');
+  const blocked = worktree || pending.length || changedApplied.length ||
+    appliedNotInCandidate.some(name => !retainedOnlineMigrations.includes(name))
     || unclassifiedMigrations.length || missingEvidence.length;
   return {
     candidate: worktree ? 'worktree-preview' : candidateSha,
     status: blocked ? 'review-required' : maintenanceWindow ? 'maintenance-evidence-consistent' : 'no-blocker-in-supplied-evidence',
-    newInCandidate, pending, changedApplied, appliedNotInCandidate, unclassifiedMigrations,
+    newInCandidate, pending, changedApplied, appliedNotInCandidate, retainedOnlineMigrations, unclassifiedMigrations,
     migrationChecks, maintenanceWindow, maintenanceMigrations:requiredMaintenance, uploadOverlapReview, archiveWriteOverlapReview, missingEvidence,
   };
 }
@@ -127,4 +137,4 @@ if (require.main === module) {
   try { process.exitCode = main(process.argv.slice(2)); }
   catch (error) { console.error(error.message); process.exitCode = 1; }
 }
-module.exports = { assessRelease, maintenanceMigrations, news009, news011 };
+module.exports = { assessRelease, guardSensitiveMigrations, news009, upload010, news011, archive012, photoIndex013 };

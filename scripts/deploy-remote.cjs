@@ -5,6 +5,7 @@ const crypto = require('node:crypto');
 const { execFileSync } = require('node:child_process');
 const { createRequire } = require('node:module');
 const { revision, replaceLink, readLink, dumpDatabase, processConfig, assertNoDataLoss, restorePlan, assertDiskSpace } = require('./deploy-lib.cjs');
+const { assertReleaseMigrations, assertReleaseSourceCompatibility } = require('./deploy-kubernetes-remote.cjs');
 const { checkPublish } = require('./check-publish.cjs');
 const home = os.homedir();
 const repo = path.join(home, 'mamage');
@@ -12,7 +13,7 @@ const data = path.join(home, 'mamage-data');
 const current = path.join(data, 'current');
 const lock = path.join(data, 'deploy.lock');
 const env = { ...process.env, PATH: `${home}/.local/bin:${home}/.npm-global/bin:/opt/homebrew/bin:/usr/bin:/bin` };
-const pm2 = require(path.join(home, '.npm-global/lib/node_modules/pm2'));
+let pm2;
 const pm = (method, ...args) => new Promise((resolve, reject) => pm2[method](...args, (e, r) => e ? reject(e) : resolve(r)));
 const run = (file, args, cwd) => execFileSync(file, args, { cwd, env, stdio: 'inherit' });
 const git = (...args) => execFileSync('git', ['-C', repo, ...args], { env, encoding: 'utf8' }).trim();
@@ -25,6 +26,14 @@ async function healthy(url) {
     await sleep(1000);
   }
   throw Error(`Health check failed: ${url}`);
+}
+
+function assertLegacyHandoff(processes, target) {
+  const active = processes.filter(proc => proc.name === 'mamage-server');
+  if (!target || !active.length || active.some(proc => !proc.pm2_env?.pm_cwd)) {
+    throw Error('Cannot identify both source and target API releases for the migration handoff');
+  }
+  for (const proc of active) assertReleaseSourceCompatibility(proc.pm2_env.pm_cwd, target);
 }
 
 async function restore(previous) {
@@ -49,6 +58,7 @@ async function restore(previous) {
 }
 
 async function main() {
+  pm2 = require(path.join(home, '.npm-global/lib/node_modules/pm2'));
   fs.mkdirSync(data, { recursive: true });
   try { fs.mkdirSync(lock); } catch (e) { if (e.code === 'EEXIST') throw Error('Another deployment is running; do not remove its lock'); throw e; }
   let pool;
@@ -61,6 +71,7 @@ async function main() {
         throw Error('This release was already rolled back');
       }
       const previous = JSON.parse(fs.readFileSync(path.join(last.backup, 'previous.json'), 'utf8'));
+      assertLegacyHandoff(await pm('list'), previous.processes.find(proc => proc.name === 'mamage-server')?.cwd);
       await restore(previous);
       save(path.join(data, 'last-rollback.json'), { from: last.release, at: new Date().toISOString() });
       console.log('Previous code restored; database was not rolled back.');
@@ -103,6 +114,9 @@ async function main() {
     const counts = async () => (await pool.query(`SELECT p.organization_id,p.unit_id,
       COUNT(DISTINCT p.id) AS albums,COUNT(ph.id) AS photos FROM projects p
       LEFT JOIN photos ph ON ph.project_id=p.id GROUP BY p.organization_id,p.unit_id ORDER BY p.organization_id,p.unit_id`))[0];
+    const [applied] = await pool.query('SELECT filename FROM schema_migrations');
+    assertReleaseMigrations(applied.map(row => row.filename), path.join(server, 'scripts/migrations'));
+    assertLegacyHandoff(await pm('list'), server);
     const before = await counts();
     save(path.join(backup, 'counts.json'), before);
     const [folders] = await pool.query('SELECT * FROM album_desktop_workspaces');
@@ -124,6 +138,7 @@ async function main() {
       }
     }
     const processes = await pm('list');
+    assertLegacyHandoff(processes, server);
     const api = processes.find(p => p.name === 'mamage-server');
     const face = processes.find(p => p.name === 'mamage-face-service');
     if (!api || !face) throw Error('Expected API and face services are missing');
@@ -168,4 +183,5 @@ async function main() {
     fs.rmdirSync(lock);
   }
 }
-main().then(() => process.exit(0)).catch(error => { console.error(error.message); process.exit(1); });
+if (require.main === module) main().then(() => process.exit(0)).catch(error => { console.error(error.message); process.exit(1); });
+module.exports = { assertLegacyHandoff };
