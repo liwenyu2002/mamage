@@ -12,7 +12,7 @@ import { editorDocument, editorMarkdown, editorSelection, setEditorBlockStyle, e
 import { editorPhotoDropPlacement } from './utils/newsEditorPhotoDrag';
 import { MAX_WECHAT_GROUP_PHOTOS, draftGalleryColumns } from './utils/newsImageGroups';
 import { beginDrag, registerDropZone } from './wechat/pointerDrag';
-import NewsPhotoPicker from './NewsPhotoPicker';
+import { NewsPhotoPicker } from './newsDialogs';
 import NewsBlockControls from './NewsBlockControls';
 import NewsSourcePhoto from './NewsSourcePhoto';
 import { findNewsFactLocation } from './utils/newsFactLocation';

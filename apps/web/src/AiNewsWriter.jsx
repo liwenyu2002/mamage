@@ -38,7 +38,7 @@ import NewsDocumentToolbar from './NewsDocumentToolbar';
 import useNewsCapabilities from './useNewsCapabilities';
 import useNewsDraftStorage from './useNewsDraftStorage';
 import { downloadBlob } from './utils/downloadBlob';
-import NewsPhotoPicker from './NewsPhotoPicker';
+import { NewsPhotoPicker, NewsResultComparison } from './newsDialogs';
 import { ActivityLookup } from './activityDialogs';
 import NewsFactReview from './NewsFactReview';
 import NewsPreviewDownload from './NewsPreviewDownload';
@@ -52,7 +52,6 @@ import { NewsInsights, NewsReferencePanel } from './NewsInsights';
 import { listRawPhotos } from './wechat/docModel';
 import { useNewsImageDownload } from './wechat/useNewsImageDownload';
 
-const NewsResultComparison = React.lazy(() => import('./NewsResultComparison'));
 
 // 渠道状态中文标签（ai_jobs.status 取值集：pending/running/succeeded/failed/cancelled）
 const CHANNEL_STATUS_LABEL = {
@@ -1249,11 +1248,8 @@ const NewsWriter = ({ activityIntent, incoming, onDismiss, onTransfer, initialCh
               </div>
             </Modal>
 
-            {comparisonOpen ? <React.Suspense fallback={<Modal visible title="对照生成稿" onCancel={() => setComparison(null)}
-              footer={null}><p role="status">正在打开对照…</p></Modal>}>
-              <NewsResultComparison current={activeContent} generated={comparisonDraft} channel={activeChannelKey}
-                selectedPhotos={selectedPhotos} onClose={() => setComparison(null)} />
-            </React.Suspense> : null}
+            {comparisonOpen && <NewsResultComparison current={activeContent} generated={comparisonDraft} channel={activeChannelKey}
+              selectedPhotos={selectedPhotos} onClose={() => setComparison(null)} />}
             <div className="news-result-pane" onKeyDown={(event) => {
               if (event.defaultPrevented || event.nativeEvent.isComposing || event.target.closest('.news-context-chat') || !(event.ctrlKey || event.metaKey)) return;
               const key = event.key.toLowerCase();

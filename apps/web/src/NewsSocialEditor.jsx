@@ -3,7 +3,7 @@ import NewsExcerpt from './NewsExcerpt';
 import { ArrowLeft, ArrowRight, Check, Download, ImagePlus, X } from 'lucide-react';
 import { Button, Modal, Toast } from './ui';
 import PhotoImage from './PhotoImage';
-import NewsPhotoPicker from './NewsPhotoPicker';
+import { NewsPhotoPicker } from './newsDialogs';
 import { isComposingKey } from './utils/keyboard';
 import { findSocialFactLocation } from './utils/newsFactLocation';
 import { displayTopic, inlineTopicMatches, parseTopics, socialDeliveryText, topicNames } from './utils/socialNote';
