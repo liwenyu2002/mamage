@@ -23,7 +23,7 @@
   },
   "dependenciesMeta": {},
   "scripts": {
-    "test:activity-assets": "node --test scripts/test-activity-intel-import.cjs && node scripts/test-activity-assets-panel-browser.cjs && node scripts/test-activity-lookup-browser.cjs && node scripts/test-activity-writer-browser.cjs",
+    "test:activity-assets": "node --test scripts/test-activity-intel-import.cjs && node scripts/test-activity-assets-panel-browser.cjs && node scripts/test-activity-lookup-browser.cjs && node scripts/test-activity-writer-browser.cjs && node scripts/test-person-activities-browser.cjs && node scripts/test-article-usage-browser.cjs",
     "start": "vite",
     "dev:full": "MAMAGE_BACKEND_URL=http://localhost:8000 vite",
     "build": "webpack --mode production",

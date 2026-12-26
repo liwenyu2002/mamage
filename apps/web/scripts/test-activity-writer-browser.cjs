@@ -57,11 +57,21 @@ async function bundle() {
 async function verify(browser, app, width) {
   const page = await browser.newPage({ viewport: { width, height: 720 } });
   page.setDefaultTimeout(5000);
-  const errors = [], calls = [];
+  const errors = [], calls = [], reviews = [];
   let removed = false, matched = false, changed = false, pending;
   page.on('pageerror', error => errors.push(error.message));
   await page.route('**/*', route => {
     const req = route.request(), url = new URL(req.url()), p = url.pathname;
+    if (url.origin === origin && req.method() === 'POST' && p === '/api/ai/news/check') {
+      reviews.push(req.postDataJSON());
+      const source = { assetId: 123, title: '官网论坛活动报道', channel: '官网', url: 'https://news.test/post' };
+      return route.fulfill({ json: reviews.length === 1 ? {
+        issues: [{ type: 'activity_speaker', message: '请核对这段发言的归属', found: '李明', expect: '周雨',
+          assetId: 123, snippet: '李明表示，大家要坚持学习。', evidence: '周雨表示，大家要坚持学习。' }],
+        forbiddenHits: [{ word: '测试用词', snippet: '普通规则提醒' }],
+        activity: { status: 'available', mode: 'selected', sources: [source] },
+      } : { activity: { status: 'ambiguous', sources: [] }, issues: [] } });
+    }
     if (req.method() !== 'GET') errors.push(req.method() + ' ' + p);
     if (url.origin !== origin) return route.abort();
     if (req.isNavigationRequest()) return route.fulfill({ contentType: 'text/html', body: app.html });
@@ -120,6 +130,29 @@ async function verify(browser, app, width) {
   await page.waitForFunction(() => JSON.parse(localStorage.fixture).formValues.sourceMaterial.includes('确认时的原文'));
   assert.equal(await page.evaluate(() => JSON.parse(localStorage.fixture).channelContent.press_release.markdownText), '已有正文');
   assert.equal(await dialog.count(), 0);
+  const review = page.getByRole('region', { name: '稿件核对' });
+  const check = button(page, '核对当前稿');
+  await check.click();
+  await review.getByText(/周雨表示/).waitFor();
+  assert.equal(reviews[0].title, '旧标题');
+  assert.deepEqual(reviews[0].photoIds, [34, 35]);
+  assert.deepEqual(reviews[0].form.activitySources, [{ eventId: 24, assetId: 123, url: 'https://news.test/post' }]);
+  assert.equal(await review.getByRole('link').first().getAttribute('href'), 'https://news.test/post');
+  assert.ok(await review.evaluate(el => el.scrollWidth <= el.clientWidth));
+  await page.waitForFunction(() => localStorage.fixture.includes('普通规则提醒'));
+  assert.ok(!await page.evaluate(() => localStorage.fixture.includes('周雨表示') || localStorage.fixture.includes('官网论坛活动报道')));
+  await button(review, '收起').click();
+  await button(page, '展开待核对项').click();
+  await field.fill('删除引用');
+  await review.getByText('普通规则提醒').waitFor();
+  assert.equal(await review.getByRole('link').count(), 0);
+  assert.equal(await review.getByText(/周雨表示/).count(), 0);
+  await page.waitForFunction(() => JSON.parse(localStorage.fixture).formValues.sourceMaterial === '删除引用');
+  assert.ok(!await page.evaluate(() => localStorage.fixture.includes('周雨表示')));
+  await check.click();
+  await review.getByText(/涉及多个场次/).waitFor();
+  assert.equal(reviews[1].form.activitySources, undefined);
+  assert.equal(await review.getByRole('link').count(), 0);
 
   await page.goto(origin + '/direct');
   await dialog.getByText(original, { exact: true }).waitFor();

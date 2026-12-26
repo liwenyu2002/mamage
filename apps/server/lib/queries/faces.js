@@ -26,12 +26,13 @@ async function countUsablePhotoFaces(db, photoId, { lock = false } = {}) {
 }
 
 /** 人脸检索审计写入（每次访问记一条） */
-async function insertAccessAudit(db, { orgId, unitId, userId, photoId = null }) {
+async function insertAccessAudit(db, { orgId, unitId, userId, photoId = null, personId = null }) {
+  const person = Number.isSafeInteger(personId) && personId > 0;
   await db.query(
     `INSERT INTO organization_access_audit
        (organization_id, unit_id, user_id, action, resource_type, resource_id)
-     VALUES (?, ?, ?, 'face.search', 'photo', ?)`,
-    [orgId, unitId, userId, Number.isSafeInteger(photoId) ? photoId : null]);
+     VALUES (?, ?, ?, 'face.search', ?, ?)`,
+    [orgId, unitId, userId, person ? 'person' : 'photo', person ? personId : (Number.isSafeInteger(photoId) ? photoId : null)]);
 }
 
 /** 取下一个人物编号（组织内自增，行锁保护） */

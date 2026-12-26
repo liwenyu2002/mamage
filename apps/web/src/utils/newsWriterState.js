@@ -92,8 +92,31 @@ export function newsMaterialReviewInput(form, photos, interviewText) {
 }
 
 export const NEWS_EDIT_LIMIT = 10;
+// The server checks access to each archive on every review. Keep ordinary
+// warnings with the draft, but never save excerpts or restore them via undo.
+function withoutReport(content) {
+  if (!content?.factCheck?.activity) return content;
+  const { activity, ...check } = content.factCheck;
+  check.issues = (check.issues || []).filter(issue => !issue.assetId);
+  return { ...content, factCheck: check };
+}
+
+export function withoutActivityReviews(draft) {
+  let { channelContent, pendingResults } = draft;
+  for (const [key, content] of Object.entries(channelContent)) {
+    const clean = withoutReport(content);
+    if (clean !== content) channelContent = { ...channelContent, [key]: clean };
+  }
+  for (const [key, pending] of Object.entries(pendingResults)) {
+    const result = withoutReport(pending.result);
+    if (result !== pending.result) pendingResults = { ...pendingResults, [key]: { ...pending, result } };
+  }
+  return channelContent === draft.channelContent && pendingResults === draft.pendingResults
+    ? draft : { ...draft, channelContent, pendingResults };
+}
+
 function newsVersion(content, now) {
-  const { history, redoHistory, editGroup, editAt, ...version } = content;
+  const { history, redoHistory, editGroup, editAt, ...version } = withoutReport(content);
   return { ...version, savedAt: now };
 }
 export function archiveNewsContent(content, now = Date.now()) {

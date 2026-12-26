@@ -2,9 +2,19 @@ const assert = require('node:assert/strict');
 const { test } = require('node:test');
 const { sandbox, addPhotoFields } = require('./test_activity_assets_mysql');
 const { forPhotos, material } = require('../lib/activity_writing');
+const { loadActivityEvidence, selectedSources } = require('../lib/news_activity_evidence');
 const activities = require('../lib/activity_assets');
 
 const ctx = { scope: '10:20', workspace: { enabled: true, orgId: 10, unitId: 20, role: 'manager', userId: 7 } };
+
+test('only explicit source IDs with an intact source link can select a report', () => {
+  const ref = { eventId: 1, assetId: 12, url: 'https://example.org/b' };
+  const sourceMaterial = '要点\n' + ref.url + '\n其他材料';
+  const raws = [null, { ...ref, assetId: [12] }, { ...ref, eventId: -1 }, ref, { ...ref, text: '伪造' }];
+  assert.deepEqual(selectedSources({ sourceMaterial, activitySources: raws }), [ref]);
+  assert.deepEqual(selectedSources({ sourceMaterial: ref.url + '/other', activitySources: raws }), []);
+  assert.deepEqual(selectedSources({ sourceMaterial, monitorReferences: [ref] }), []);
+});
 
 test('invalid selectors fail before querying or falling back to all reports', async () => {
   for (const value of ['', undefined, ['1'], '1,,2', '1,0', '1.2', '9007199254740992', Array(31).fill(1).join(',')]) {
@@ -91,6 +101,37 @@ test('photo scope, confirmed sources and pinned revisions in isolated MySQL', {
   assert.deepEqual(await ids('35', { ...ctx.workspace, ownPhotosOnly: true }), []);
   assert.deepEqual(await ids('36'), [6]);
   assert.deepEqual(await ids('37,38,39'), []);
+  const evidence = (form, photos = [], batch) => loadActivityEvidence(db, ctx, form, photos, batch);
+  const form = { sourceMaterial: '首篇要点\nhttps://mp.weixin.qq.com/s/demo-1',
+    activitySources: [{ eventId: 1, assetId: 11, url: 'https://mp.weixin.qq.com/s/demo-1' }] };
+  const noted = await evidence(form, [34, 36]);
+  assert.equal(noted.mode, 'selected');
+  assert.equal(noted.reports.length, 1);
+  assert.match(noted.reports[0].text, /财务实务/);
+  assert.ok(noted.reports[0].stale);
+  assert.doesNotMatch(noted.reports[0].text, /更新后的内容/);
+  assert.equal((await evidence(form, [], { unit_id: 30 })).status, 'unavailable');
+  assert.equal((await evidence({}, [34])).status, 'ambiguous');
+  assert.equal((await evidence({}, [35, 36])).status, 'ambiguous');
+  assert.equal(await evidence({}, [35, 38]), null);
+  assert.equal(await evidence({}, [37, 38, 39]), null);
+  const other = { eventId: 2, assetId: 15, url: 'https://example.org' };
+  assert.equal((await evidence({ sourceMaterial: form.sourceMaterial + '\n' + other.url,
+    activitySources: [...form.activitySources, other] })).status, 'ambiguous');
+  const extra = Array.from({ length: 7 }, (_, i) => ({
+    eventId: 1, assetId: 30 + i, url: 'https://example.org/extra-' + i,
+  }));
+  const refs = [...form.activitySources, ...extra, other];
+  assert.equal((await evidence({ sourceMaterial: refs.map(r => r.url).join('\n'),
+    activitySources: refs })).status, 'ambiguous', '跨场次判断须覆盖第六篇之后的来源');
+  for (const [assetId, url] of [[12, 'https://wrong.test'], [13, 'https://example.org/c'], [14, 'https://example.org/d']]) {
+    const ref = { assetId, url, eventId: 1 };
+    assert.deepEqual((await evidence({ sourceMaterial: url, activitySources: [ref] })).reports, []);
+  }
+  await db.query("UPDATE activity_assets SET summary='整册现场记录' WHERE event_id=2");
+  const inferred = await evidence({}, [35]);
+  assert.equal(inferred.mode, 'photos');
+  assert.deepEqual(inferred.reports.map(r => [r.text, r.summaryOnly]), [['整册现场记录', true]]);
   await db.query('DELETE FROM project_timeline_sections WHERE id=11');
   assert.deepEqual(await ids('34'), [2]);
 

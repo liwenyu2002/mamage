@@ -7,6 +7,8 @@ const { scopeFor } = require('../lib/wechat_monitor_store');
 const { id } = require('../lib/activity_values');
 const activities = require('../lib/activity_assets');
 const writing = require('../lib/activity_writing');
+const { forPerson } = require('../lib/activity_person');
+const { insertAccessAudit } = require('../lib/queries/faces');
 const { matchArticlePhotos } = require('../lib/activity_article_photos');
 const { forReader } = require('../lib/activity_article_content');
 const { enrich, imageSource } = require('../lib/activity_article_archive');
@@ -84,8 +86,16 @@ function createRouter(dependencies = {}) {
   });
   router.post('/albums/:projectId/events', run((conn, ctx, p, body) => activities.attach(conn, ctx, id(p.projectId), body), 201));
   router.delete('/albums/:projectId/events/:eventId', run((conn, ctx, p) => activities.detach(conn, ctx, id(p.projectId), id(p.eventId))));
-  router.get('/events', run((conn, ctx, p, body, q) => q.photoIds !== undefined
-    ? writing.forPhotos(conn, ctx, q.photoIds) : activities.search(conn, ctx, q.q, { attachMode: q.attach === '1' })));
+  router.get('/events', run(async (conn, ctx, p, body, q) => {
+    if (q.personId !== undefined) {
+      const personId = id(q.personId);
+      const result = await forPerson(conn, ctx, personId);
+      await insertAccessAudit(conn, { ...ctx.workspace, personId });
+      return result;
+    }
+    if (q.photoIds !== undefined) return writing.forPhotos(conn, ctx, q.photoIds);
+    return activities.search(conn, ctx, q.q, { attachMode: q.attach === '1' });
+  }));
   router.get('/search', run((conn, ctx, p, body, q) =>
     activities.search(conn, ctx, q.q, { reports: true, preview: q.preview === '1' })));
   router.get('/events/:eventId', run((conn, ctx, p) => activities.detail(conn, ctx, id(p.eventId))));

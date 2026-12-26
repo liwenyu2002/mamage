@@ -120,7 +120,10 @@ export default function ActivityLookup({ initialQuery = '', intent, photoIds = [
         setPreview({ ...latest, changed: true });
         return;
       }
-      onAppend(suffix);
+      const selectedSources = assetId ? [{ id: assetId, url: latest.url }] : latest.sources || [];
+      onAppend(suffix, selectedSources.map(source => ({
+        eventId: selected.id, assetId: source.id, url: source.url,
+      })));
       onClose();
     } catch (error) {
       if (!controller.signal.aborted) setPreview({ error: error.message || '资料已不可用，请重新选择' });

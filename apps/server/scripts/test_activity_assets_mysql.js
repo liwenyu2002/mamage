@@ -121,6 +121,11 @@ if (require.main === module) test('activity assets: migration, review, recovery,
   await api(root + '/material?assetId=' + excluded.id, 'GET', undefined, 404);
   await api(path, 'PATCH', confirm, 403, member);
   await api(path, 'PATCH', confirm);
+  const sourceName = async () => (await api('/albums/1/articles')).articles.find(a => a.id === excluded.id).sourceLabel;
+  assert.equal(await sourceName(), '测试');
+  await db.query("UPDATE wechat_monitor_articles SET identity_status='name_matched' WHERE id=1");
+  assert.equal(await sourceName(), undefined, '未核实的账号名称不作为刊用来源');
+  await db.query("UPDATE wechat_monitor_articles SET identity_status='biz_verified' WHERE id=1");
   const text = (await api(root + '/material')).text;
   assert.match(text, /财务底层逻辑/);
   assert.doesNotMatch(text, /伪造/);
@@ -162,6 +167,7 @@ if (require.main === module) test('activity assets: migration, review, recovery,
   assert.equal(result.events[0].albums.length, 2);
   assert.equal(result.events[0].reports.length, 1);
   await db.query('UPDATE wechat_monitor_articles SET current_revision_id=NULL WHERE id=1');
+  assert.equal(await sourceName(), undefined, '其他版本的署名不能替代存档来源');
   assert.match((await api(root + '/material')).text, /原文已有更新/);
   await db.query('DELETE FROM project_timeline_sections WHERE id=11');
   const album = (await api('/albums/1')).events.find(e => e.id === id);

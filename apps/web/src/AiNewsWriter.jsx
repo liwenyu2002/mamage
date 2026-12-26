@@ -11,7 +11,7 @@ import { CHANNELS, startBatch, getBatch, retryJob, renderNewsPreview } from './s
 import { pollNewsBatch } from './services/newsBatchPolling';
 import { newsDraftKey, importLegacyNewsDraft, formatNewsDate, recordNewsEdit, stepNewsEdit, isNewsBatchDone,
 restoreNewsForm, hasNewsSource, withoutAlbumDefaults, newsMaterialReviewInput, splitNewsDraft,
-newsGenerationBase, newsGenerationConflicts } from './utils/newsWriterState';
+newsGenerationBase, newsGenerationConflicts, withoutActivityReviews } from './utils/newsWriterState';
 import { mergeNewsPhotos, newsAlbumDefaults, NEWS_PHOTO_LIMIT, withArticleDescriptions } from './utils/newsPhotoSelection';
 import { getAll as getTransferPhotos, getMediaKind, canDragStationPhotos } from './services/transferStore';
 import { wechatImportKey } from './utils/wechatDraftState';
@@ -24,6 +24,7 @@ import { countVisibleChars, normalizeDraftMarkdown, renderNewsPreviewHtml } from
 import { toPng } from 'html-to-image';
 import NewsPhotoPicker from './NewsPhotoPicker';
 import ActivityLookup from './ActivityLookup';
+import NewsFactReview from './NewsFactReview';
 import NewsMaterialReview from './NewsMaterialReview';
 import NewsArticleEditor from './NewsArticleEditor';
 import NewsDraftChat from './NewsDraftChat';
@@ -41,14 +42,6 @@ const CHANNEL_STATUS_LABEL = {
   succeeded: '已完成',
   failed: '失败',
   cancelled: '已取消'
-};
-
-// 事实校验 issue.type 中文化（后端 lib/news_fact_check.js 的四类可比对项）
-const FACT_ISSUE_TYPE_LABEL = {
-  name: '人名',
-  date: '日期',
-  location: '地点',
-  number: '数字'
 };
 
 const CHANNEL_USAGE = {
@@ -79,11 +72,21 @@ const INITIAL_FORM_VALUES = {
   };
 
 function emptyChannelContent() {
-  // factCheck 形状约定为 { issues: [{type,expect,found,snippet}], forbiddenHits: [{word,snippet}] }（后端未挂载前为 null）
   return { title: '', subtitle: '', markdownText: '', generatedHtml: '', extra: {}, photos: [], factCheck: null, references: null };
 }
 const EMPTY_CHANNEL_CONTENT = emptyChannelContent();
 const pendingDispatches = new Map();
+
+function retainedSources(form, material, added = []) {
+  const saved = Array.isArray(form.activitySources) ? form.activitySources : [];
+  if (!saved.length && !added.length) return undefined;
+  const links = new Set(material.split(/\r?\n/).map(line => line.trim()));
+  const refs = new Map();
+  for (const ref of [...saved, ...added]) {
+    if (ref?.url && links.has(ref.url)) refs.set(ref.assetId, ref);
+  }
+  return refs.size ? [...refs.values()] : undefined;
+}
 
 function resultContent({ result, cleaned, jobId, title }) {
   return {
@@ -464,7 +467,7 @@ const NewsWriter = ({ activityIntent, initialChannelKey = null, currentUser, wor
       processedJobIds, generationBase: generationBaseRef.current, pendingResults,
       savedAt: Date.now()
     };
-    draftSnapshotRef.current = payload;
+    draftSnapshotRef.current = withoutActivityReviews(payload);
     const t = setTimeout(() => {
       try { storeDraft(draftSnapshotRef.current); } catch { /* Storage failure is reported by storeDraft. */ }
     }, 350);
@@ -634,6 +637,12 @@ const NewsWriter = ({ activityIntent, initialChannelKey = null, currentUser, wor
   const reportedParticipants = [...new Set([...toNameList(reportedForm.participants), ...participantChips])].join('、');
   const materialLength = String(formValues.sourceMaterial || '').length;
   const materialInput = newsMaterialReviewInput({ ...reportedForm, participants: reportedParticipants }, selectedPhotos, interviewText);
+  const activityPhotoIds = [...new Set(selectedPhotos.filter(photo => photo && !photo.uploadPlaceholder && getMediaKind(photo) === 'image')
+    .map(getPhotoId).filter(Boolean))].slice(0, NEWS_PHOTO_LIMIT);
+  const activityPhotoKey = activityPhotoIds.join(',');
+  React.useLayoutEffect(() => {
+    setResults(withoutActivityReviews);
+  }, [formValues.sourceMaterial, activityPhotoKey]);
 
   const receiveDispatch = React.useCallback(({ update, error, retry }) => {
     setIsSubmitting(false);
@@ -794,18 +803,30 @@ const NewsWriter = ({ activityIntent, initialChannelKey = null, currentUser, wor
   join(' ');
 
   const [isCheckingFacts, setIsCheckingFacts] = React.useState(false);
+  const reviewVersion = React.useRef(0);
+  React.useLayoutEffect(() => {
+    reviewVersion.current++;
+  }, [formValues, selectedPhotos, participantChips, interviewText, workspaceId, activeContent.title, activeContent.markdownText, activeChannelKey]);
   const handleCheckFacts = async () => {
     if (isCheckingFacts) return;
     const channel = activeChannelKey;
     const markdown = activeContent.markdownText;
+    const version = reviewVersion.current;
     setIsCheckingFacts(true);
     try {
       const factCheck = await request('/api/ai/news/check', { headers: scopeHeaders, method: 'POST', timeoutMs: 15000, data: {
-          markdown, form: { ...formValues, eventDate: formatNewsDate(formValues.eventDate), interviewText },
+          title: activeContent.title, markdown, photoIds: activityPhotoIds,
+          form: { ...reportedForm, eventDate: formatNewsDate(reportedForm.eventDate), interviewText },
           personNames: participantChips
         } });
-      if (mountedRef.current) updateChannelContent(channel, (base) =>
-      base.markdownText === markdown ? { ...base, factCheck } : base);
+      if (!mountedRef.current) return;
+      if (version !== reviewVersion.current) {
+        Toast.info('稿件或材料已更改，请重新核对');
+        return;
+      }
+      updateChannelContent(channel, (base) => base.markdownText === markdown ? { ...base, factCheck } : base, { record: false });
+      setCollapsedWarnings(prev => ({ ...prev, [channel]: false }));
+      if (!hasFactIssues({ factCheck }) && !factCheck.activity) Toast.info('本次规则检查未发现需提醒的内容');
     } catch (error) {
       Toast.error(error.message || '核对失败，请稍后重试');
     } finally {
@@ -1196,8 +1217,11 @@ const NewsWriter = ({ activityIntent, initialChannelKey = null, currentUser, wor
   </div>;
   const canUseActivities = workspaceId !== undefined && Array.isArray(currentUser?.permissions)
     && currentUser.permissions.includes('ai.generate');
-  const appendActivity = suffix => {
-    setFormValues(previous => ({ ...previous, sourceMaterial: (previous.sourceMaterial || '') + suffix }));
+  const appendActivity = (suffix, sources) => {
+    setFormValues(previous => {
+      const sourceMaterial = (previous.sourceMaterial || '') + suffix;
+      return { ...previous, sourceMaterial, activitySources: retainedSources(previous, sourceMaterial, sources) };
+    });
     setInputError('');
     setSourceOpen(true);
     requestAnimationFrame(() => {
@@ -1251,8 +1275,7 @@ const NewsWriter = ({ activityIntent, initialChannelKey = null, currentUser, wor
           {photoPickerOpen ? <NewsPhotoPicker workspaceId={workspaceId} photos={selectedPhotos} onConfirm={acceptPhotos} onClose={() => setPhotoPickerOpen(false)} /> : null}
           {canUseActivities && draftReady && activityLookup && !isGenerating &&
             <ActivityLookup intent={activityLookup.intent}
-              photoIds={[...new Set(selectedPhotos.filter(photo => photo && !photo.uploadPlaceholder && getMediaKind(photo) === 'image')
-                .map(getPhotoId).filter(Boolean))].slice(0, NEWS_PHOTO_LIMIT)}
+              photoIds={activityPhotoIds}
               materialLength={materialLength} materialLimit={MATERIAL_LIMIT}
               onAppend={appendActivity} onClose={() => setActivityLookup(null)} />}
           <div className="news-workspace" data-source-open={!hasManuscript || sourceOpen}>
@@ -1286,7 +1309,10 @@ const NewsWriter = ({ activityIntent, initialChannelKey = null, currentUser, wor
                 <TextArea id="news-source-material" className={`news-material-input${shortSupplement ? ' news-material-input--supplement' : ''}`}
                 aria-label={isWechat ? '详细信息补充' : '写作材料'} value={formValues.sourceMaterial || ''}
                 aria-invalid={Boolean(inputError)} aria-describedby={inputError ? 'news-input-error' : undefined}
-                onChange={(value) => {setFormValues((previous) => ({ ...previous, sourceMaterial: value }));setInputError('');}}
+                onChange={value => {
+                  setFormValues(previous => ({ ...previous, sourceMaterial: value, activitySources: retainedSources(previous, value) }));
+                  setInputError('');
+                }}
                 rows={shortSupplement ? 3 : 5} placeholder={formValues.writingMode === 'rewrite' ?
                 '粘贴需要润色的新闻稿原文……' :
                 isWechat ? '例如：活动时间、地点、参与人员或现场经过' :
@@ -1615,32 +1641,8 @@ const NewsWriter = ({ activityIntent, initialChannelKey = null, currentUser, wor
                         })}
                     </div> : null}
 
-                    {/* 校验标红：事实核对/禁用词命中列表，可点「忽略」折叠（不删除数据，仅隐藏本渠道的提示条） */}
-                    {hasFactIssues(activeContent) && !collapsedWarnings[activeChannelKey] ?
-                      <div style={{ marginBottom: 14, padding: '10px 12px', borderRadius: 8, border: '1px solid rgba(220,38,38,0.35)', background: 'rgba(220,38,38,0.06)' }}>
-                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
-                          <strong style={{ fontSize: 13, color: '#b91c1c' }}>待核对：规则提醒不代表已判定有误</strong>
-                          <Button size="small" theme="borderless" onClick={() => setCollapsedWarnings((prev) => ({ ...prev, [activeChannelKey]: true }))}>收起</Button>
-                        </div>
-                        <ul style={{ margin: '8px 0 0', paddingLeft: 18, fontSize: 12.5, color: '#7f1d1d', lineHeight: 1.7 }}>
-                          {(activeContent.factCheck?.issues || []).map((iss, idx) =>
-                          <li key={`issue-${idx}`}>
-                              {iss.message || `${FACT_ISSUE_TYPE_LABEL[iss.type] || iss.type}：素材为「${iss.expect}」，正文出现「${iss.found}」`}
-                              {iss.snippet ? <span style={{ color: '#991b1b' }}>（原文：…{iss.snippet}…）</span> : null}
-                            </li>
-                          )}
-                          {(activeContent.factCheck?.forbiddenHits || activeContent.factCheck?.hits || []).map((hit, idx) =>
-                          <li key={`forbidden-${idx}`}>
-                              禁用词：命中「{hit.word}」
-                              {hit.snippet ? <span style={{ color: '#991b1b' }}>（原文：…{hit.snippet}…）</span> : null}
-                            </li>
-                          )}
-                        </ul>
-                      </div> :
-                      null}
-                    {hasFactIssues(activeContent) && collapsedWarnings[activeChannelKey] ?
-                      <Button size="small" theme="borderless" onClick={() => setCollapsedWarnings((previous) => ({ ...previous, [activeChannelKey]: false }))}>展开待核对项</Button> :
-                      null}
+                    <NewsFactReview check={activeContent.factCheck} collapsed={collapsedWarnings[activeChannelKey]}
+                      onCollapse={value => setCollapsedWarnings(prev => ({ ...prev, [activeChannelKey]: value }))} />
 
                       <>
                       {documentView === 'editor' ? <div className="news-markdown-editor" role="tabpanel" aria-label="编辑稿件">

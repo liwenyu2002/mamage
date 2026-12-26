@@ -126,6 +126,8 @@ async function linkedArticles(db, scope, eventIds, assetId = null, lock = false)
   if (!eventIds.length) return [];
   const [rows] = await db.query(`SELECT a.id, a.event_id AS eventId, a.title, a.channel, a.source_url AS url, a.summary,
       DATE_FORMAT(a.published_at,'%Y-%m-%d') AS publishedAt, r.id AS revisionId,
+      CASE WHEN m.identity_status='biz_verified' AND r.id=m.current_revision_id
+        THEN NULLIF(TRIM(m.author),'') END AS publisher,
       ir.intel_id AS intelId,wr.asset_id AS webId
     FROM activity_assets a ${articleJoin}
     LEFT JOIN activity_intel_reviews ir ON ir.asset_id=a.id

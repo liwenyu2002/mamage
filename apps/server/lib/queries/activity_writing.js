@@ -5,7 +5,7 @@ const { mediaTypeWhere } = require('./photos');
 async function visiblePhotos(db, workspace, ids) {
   const projects = projectListScope(workspace, 'pr');
   const owner = photoOwnerFilter(workspace, 'p');
-  const [rows] = await db.query(`SELECT DISTINCT p.project_id AS projectId, p.timeline_section_id AS sectionId
+  const [rows] = await db.query(`SELECT p.id AS photoId, p.project_id AS projectId, p.timeline_section_id AS sectionId
     FROM photos p JOIN projects pr ON pr.id=p.project_id AND pr.organization_id=p.organization_id
     WHERE p.id IN (?) AND p.organization_id=? AND p.unit_id <=> ?
       AND ${projects.sql} ${owner.sql} AND ${mediaTypeWhere('image')}`,

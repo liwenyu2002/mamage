@@ -96,6 +96,7 @@ import FindMeModal from './FindMeModal';
 import { faceSplitSelection } from './utils/faceSplitSelection';
 import FaceThumbnail, { FaceSplitGroups, SplitFaceButton } from './FaceThumbnail';
 import PersonFaceReview from './PersonFaceReview';
+import PersonActivities from './PersonActivities';
 import useFocusAfterRender from './ui/useFocusAfterRender';
 import { thumbnailRegion } from '../../server/lib/editor_shared/faceAvatarRegion.mjs';
 import FacePersonMerge, { FaceLabelChoice } from './FacePersonMerge';
@@ -415,6 +416,8 @@ function normalizeFacePerson(payload, sourceFace) {
 
   return {
     personId,
+    // The viewer may seed personId from a cached face or cluster before the profile arrives.
+    profilePersonId: profile && hasIdentity && !data.profilePending ? parseRecordId(identity) : null,
     faceId,
     personName,
     employeeNo: person.employeeNo || '', department: person.department || '', title: person.title || '',
@@ -3783,6 +3786,8 @@ function ProjectDetailInner({
   const activityProjectId = !readOnly && !loading && !error && resolvedProject && inCurrentUnit &&
     Array.isArray(currentUser?.permissions) && currentUser.permissions.includes('ai.generate')
     ? parseRecordId(projectId) : null;
+  const canReadPersonActivities = activityProjectId && currentUser.permissions.includes('photos.view')
+    && currentUser.permissions.includes('faces.view') && currentUser.facePermissions?.search !== false;
   const closeAndRunAlbumAction = action => () => {
     setActionSheetOpen(false);
     action();
@@ -4549,6 +4554,11 @@ function ProjectDetailInner({
                     </PersonFaceReview>);
 
                 })() : null}
+
+                  {facePersonVisible && !faceSplitMode && !faceMergeVisible && !facePersonLoading && !facePersonData.readFailed
+                    && canReadPersonActivities && facePersonData.profilePersonId && <PersonActivities
+                      key={`${currentUser.id}:${shareUnitId}:${activityProjectId}:${facePersonData.profilePersonId}`}
+                      personId={facePersonData.profilePersonId} onLeave={closeFacePersonModal} />}
 
                   {!faceSplitMode && !faceMergeVisible && relatedPhotos.length > 0 ?
                 <div className="person-sheet-grid">

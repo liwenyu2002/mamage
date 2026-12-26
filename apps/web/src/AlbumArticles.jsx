@@ -4,40 +4,54 @@ import { ArrowUpRight, Newspaper, PanelRightClose, Plus, Trash2, X } from 'lucid
 import { GlassPopoverPanel } from './components/liquid-glass/glass-popover';
 import { Button } from './ui';
 import AlbumArticleReader from './AlbumArticleReader';
+import AlbumArticleUsage from './AlbumArticleUsage';
 import AlbumArticleEdit, { ArticleUndo } from './AlbumArticleEdit';
 import ArticleAlbumSuggestions, { useArticleAlbums } from './ArticleAlbumSuggestions';
 import { activityRequest } from './activityAssetsApi';
 import { pollWhileVisible } from './services/visiblePolling';
 import { publicArticleUrl } from './utils/activityIntelImport';
-import { getPhotoRecordId } from './utils/photoMedia';
+import { getMediaKind, getPhotoRecordId } from './utils/photoMedia';
 import './AlbumArticles.css';
 
-function matchText(result, count) {
-  if (!result) return '正在匹配配图…';
+function matchText(result) {
+  const count = result.matched.length;
+  if (result.state === 'pending') return '正在匹配配图…';
   if (result.state === 'unavailable') return '暂时无法读取配图';
   if (result.state === 'empty') return '原文没有配图';
   if (result.state === 'error') return '暂时无法匹配';
   if (count) return `本册匹配 ${count} 张${result.state === 'partial' ? '（部分）' : ''}`;
-  if (result.state === 'partial' || result.photoIds?.length) return '部分图片暂无法比对';
+  if (result.state === 'partial' || result.missingPhotos) return '部分图片暂无法比对';
   return '本册未找到同图';
 }
 
 const PREVIEWS = 3;
 
-function matchedIndexes(result, indexes) {
-  return (result?.photoIds || []).map(id => indexes.get(String(id))).filter(i => i != null);
+function resolveMatch(list, article, indexes) {
+  const result = list.matches?.get(String(article.id));
+  if (!result) return { state: list.failed || list.matches ? 'error' : 'pending', matched: [] };
+  const { state, photoIds, imageMatches } = result;
+  if (['empty', 'unavailable', 'pending'].includes(state)) return { state, matched: [] };
+  if (!['ready', 'partial'].includes(state) || !Array.isArray(photoIds)) return { state: 'error', matched: [] };
+  const ids = new Set(photoIds.map(String));
+  const matched = Array.from(ids, id => indexes.get(id)).filter(i => i != null);
+  return { state, matched, imageMatches, missingPhotos: matched.length < ids.size };
 }
 
-function ArticleCard({ article, result, indexes, photos, onPreview, onRead, onRemove, relatedAlbums }) {
-  const matched = matchedIndexes(result, indexes);
-  const link = publicArticleUrl(article.url || '');
-  const metaId = React.useId();
+function articleDetails(article) {
   const source = article.sourceLabel || article.channel;
   const meta = [source, article.publishedAt, article.sectionName].filter(Boolean).join(' · ');
+  return { ...article, link: publicArticleUrl(article.url || ''), meta };
+}
+
+function ArticleCard({ article, result, photos, onPreview, onRead, onRemove, relatedAlbums }) {
+  const { matched } = result;
+  const { link, meta } = article;
+  const metaId = React.useId();
+  const source = article.sourceLabel || article.channel;
   return <article>
     <div className="album-articles__heading">
       <h3><button type="button" aria-haspopup="dialog" aria-describedby={metaId} title={article.title}
-        onClick={event => onRead({ ...article, link, meta }, event.currentTarget)}>{article.title}</button></h3>
+        onClick={event => onRead(article, event.currentTarget)}>{article.title}</button></h3>
       {link && <a href={link} title="打开原文" aria-label={`打开《${article.title}》原文`}
         aria-describedby={metaId} target="_blank" rel="noopener noreferrer"><ArrowUpRight size={17} aria-hidden="true" /></a>}
       {onRemove && <button type="button" className="album-articles__remove" aria-haspopup="dialog"
@@ -48,7 +62,7 @@ function ArticleCard({ article, result, indexes, photos, onPreview, onRead, onRe
       <span id={metaId} title={meta}>{source}
         {article.publishedAt && <>{source && ' · '}<time>{article.publishedAt}</time></>}
         {article.sectionName && ` · ${article.sectionName}`}</span>
-      <span role="status">{matchText(result, matched.length)}</span>
+      <span role="status">{matchText(result)}</span>
     </p>
     {matched.length > 0 && <div className="album-articles__photos">
       {matched.slice(0, PREVIEWS).map((index, n) => <button type="button" key={index}
@@ -92,7 +106,8 @@ function useArticles(projectId, enabled, reviewing, photos, revision) {
         const { articles: items, canReview, canSuggestAlbums, pendingWeb, editableEvents = [] } =
           await activityRequest(root + 'articles', { signal });
         if (signal.aborted) return null;
-        const linked = items.filter(item => item.state == null || item.state === 'linked');
+        // The album endpoint normally omits state and only returns linked articles.
+        const linked = items.filter(item => item.state == null || item.state === 'linked').map(articleDetails);
         next = { projectId, articles: linked, canReview, canSuggestAlbums, pendingWeb, editableEvents };
         setList(next);
         until = Date.now() + 21 * 60_000; // Allow a final read after the server's 20-minute limit.
@@ -110,7 +125,7 @@ function useArticles(projectId, enabled, reviewing, photos, revision) {
           delay = Math.min(6000, delay + 1000);
           return wait;
         }
-        next = { ...next, matches: new Map(data.matches.map(row => [row.id, row])) };
+        next = { ...next, matches: new Map(data.matches.map(row => [String(row.id), row])) };
         setList(next);
       }
       lastRead.current = { projectId, photoIds, revision, list: next, until: Date.now() + 60_000 };
@@ -123,8 +138,8 @@ function useArticles(projectId, enabled, reviewing, photos, revision) {
   return list;
 }
 
-function ArticleList({ list, photos, indexes, onPreview, onReview, onRead, onEdit }) {
-  const { articles, canReview, matches, failed } = list;
+function ArticleList({ list, reports, photos, onPreview, onReview, onRead, onEdit }) {
+  const { articles, canReview, failed } = list;
   const relatedAlbums = useArticleAlbums(list.projectId, list.canSuggestAlbums, articles);
   if (!articles) return <p role="status">{failed ? '文章暂时无法加载' : '加载中…'}</p>;
   if (!articles.length) return <p className="album-articles__empty">
@@ -132,10 +147,11 @@ function ArticleList({ list, photos, indexes, onPreview, onReview, onRead, onEdi
     {canReview === true && onReview && <Button size="small" aria-haspopup="dialog" onClick={onReview}>查找报道</Button>}
   </p>;
   return <>
-    {articles.map(article => <ArticleCard key={article.id} article={article} photos={photos} indexes={indexes} onRead={onRead}
+    <AlbumArticleUsage reports={reports} photos={photos} onPreview={onPreview} onRead={onRead} />
+    {reports.map(({ article, result }) => <ArticleCard key={article.id} article={article} photos={photos} onRead={onRead}
       relatedAlbums={relatedAlbums}
       onRemove={canReview === true && list.editableEvents.some(item => item.id === article.eventId) ? onEdit : null}
-      result={matches?.get(article.id) || (failed || matches ? { state: 'error' } : null)} onPreview={onPreview} />)}
+      result={result} onPreview={onPreview} />)}
     {list.pendingWeb > 0 && onReview && <Button size="small" theme="borderless" aria-haspopup="dialog" onClick={onReview}>
       核对新报道 · {list.pendingWeb}
     </Button>}
@@ -154,8 +170,18 @@ export default function AlbumArticles({ projectId, compact, photos, onPreview, p
   const enabled = !reviewing && (automatic || manualOpen === true);
   const list = useArticles(projectId, enabled, reviewing, photos, revision);
   const open = enabled && (manualOpen === true || Boolean(list.articles?.length));
-  const indexes = React.useMemo(() => new Map(list.matches ? photos.map((photo, i) => [getPhotoRecordId(photo), i]) : []),
-    [photos, list.matches]);
+  const indexes = React.useMemo(() => {
+    const map = new Map();
+    if (list.matches) photos.forEach((photo, i) => {
+      const id = getPhotoRecordId(photo);
+      if (id && getMediaKind(photo) === 'image') map.set(id, i);
+    });
+    return map;
+  }, [photos, list.matches]);
+  const reports = React.useMemo(() => (list.articles || []).map(article => ({
+    article,
+    result: resolveMatch(list, article, indexes),
+  })), [list, indexes]);
 
   function read(article, button) {
     opener.current = button;
@@ -181,8 +207,8 @@ export default function AlbumArticles({ projectId, compact, photos, onPreview, p
   }, [modalOpen, toggleRef]);
 
   // Matching can finish after the reader opens. Use the same filtered order as the card.
-  const result = reading && list.matches?.get(reading.id);
-  const sequence = matchedIndexes(result, indexes);
+  const result = reading && reports.find(report => report.article.id === reading.id)?.result;
+  const sequence = result?.matched || [];
   function matchImage(key) {
     const photoId = result?.imageMatches?.[key];
     const index = indexes.get(String(photoId));
@@ -230,7 +256,7 @@ export default function AlbumArticles({ projectId, compact, photos, onPreview, p
     </div>
     <div className="album-articles__list" id={id} hidden={!open}>
       {open && removed && <ArticleUndo key={removed.url} projectId={projectId} removed={removed} onRestore={saved} />}
-      {open && <ArticleList list={list} photos={photos} indexes={indexes} onPreview={onPreview} onReview={onReview}
+      {open && <ArticleList list={list} reports={reports} photos={photos} onPreview={onPreview} onReview={onReview}
         onRead={read} onEdit={edit} />}
     </div>
   </GlassPopoverPanel>;

@@ -21,7 +21,7 @@ function load(relativePath) {
 }
 const { newsDraftKey, importLegacyNewsDraft, formatNewsDate, archiveNewsContent,
   hasNewsSource, newsMaterialFromForm, restoreNewsForm, recordNewsEdit, stepNewsEdit, NEWS_EDIT_LIMIT,
-  splitNewsDraft } = load('src/utils/newsWriterState.js');
+  splitNewsDraft, withoutActivityReviews } = load('src/utils/newsWriterState.js');
 const { pollNewsBatch } = load('src/services/newsBatchPolling.js');
 const { normalizeNewsPhoto, mergeNewsPhotos, newsAlbumDefaults } = load('src/utils/newsPhotoSelection.js');
 const { wechatDraftKey, wechatAiDraftKey, wechatImportKey, hasWechatDraft } = load('src/utils/wechatDraftState.js');
@@ -556,6 +556,19 @@ test('manual and AI edits share exactly ten undo steps, redo is bounded and snap
   content = stepNewsEdit(content, 'undo');
   content = recordNewsEdit(content, { ...content, title: '新标题', markdownText: '新的手动修改' });
   assert.equal(content.redoHistory.length, 0, 'a new branch cannot redo the abandoned edit');
+});
+
+test('drafts, pending results and undo omit temporary archive evidence but retain ordinary checks', () => {
+  const check = { issues: [{ type: 'name' }], forbiddenHits: [{ word: '禁用词' }] };
+  const content = { title: '原稿', factCheck: { ...check, activity: { sources: [{ title: '报道' }] },
+    issues: [...check.issues, { type: 'activity_role', assetId: 1, evidence: '摘录' }] } };
+  const draft = { channelContent: { news: content }, pendingResults: { wechat: { result: content } } };
+  const saved = withoutActivityReviews(draft);
+  assert.deepEqual(saved.channelContent.news.factCheck, check);
+  assert.deepEqual(saved.pendingResults.wechat.result.factCheck, check);
+  assert.equal(saved, withoutActivityReviews(saved));
+  assert.ok(content.factCheck.activity);
+  assert.deepEqual(stepNewsEdit(recordNewsEdit(content, { title: '新稿' }), 'undo').factCheck, check);
 });
 
 test('typing coalesces within one paragraph but separate actions, AI adoption and undo begin new groups', () => {
