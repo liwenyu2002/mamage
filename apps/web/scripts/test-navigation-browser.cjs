@@ -761,7 +761,10 @@ async function main() {
       assert.deepEqual(requests, [['青舟社', '1', '1']]);
       assert.equal(await page.getByText('别册同名报道').count(), 0);
       assert.equal(await page.locator('.report-snippet mark').innerText(), '青舟社');
-      await result.click();
+      const fromEmpty = page.getByRole('button', { name: '查看 1 篇相关文章', exact: true });
+      await fromEmpty.waitFor();
+      assert.equal(await page.getByText('没有匹配的照片', { exact: true }).count(), 0);
+      await fromEmpty.click();
       await page.getByText('成员们交流了项目进展。').waitFor();
       await page.getByRole('button', { name: '用于写稿' }).waitFor();
       await page.goBack();
@@ -783,23 +786,22 @@ async function main() {
       await page.setViewportSize({ width: 390, height: 844 });
       await page.goto(base + '/?projectId=1&q=' + encodeURIComponent('青舟社'));
       const articles = page.getByRole('button', { name: '相关文章', exact: true });
+      assert.equal(await fromEmpty.count(), 0);
       await articles.waitFor();
       assert.equal(await articles.getAttribute('aria-expanded'), 'false');
       assert.equal(requests.length, 2, 'The mobile rail waits for an explicit open');
       await articles.click();
       await result.waitFor();
       assert.deepEqual(requests.slice(2), [['青舟社', '1', '1']]);
+      await page.locator('.detail-gallery .photo-search-empty').waitFor({ state: 'detached' });
+      assert.equal(await fromEmpty.count(), 0, 'inline articles already contain the actionable report');
       assert.equal(await page.locator('.album-articles__count').innerText(), '1 篇');
       const bounds = await page.evaluate(() => {
         const panel = document.querySelector('.album-articles');
         const gallery = document.querySelector('.detail-gallery');
-        const empty = gallery.querySelector('.photo-search-empty');
-        return {
-          inFlow: panel.getBoundingClientRect().bottom <= gallery.getBoundingClientRect().top,
-          centered: !empty || Math.abs(empty.getBoundingClientRect().width - gallery.clientWidth) < 12,
-        };
+        return panel.getBoundingClientRect().bottom <= gallery.getBoundingClientRect().top;
       });
-      assert.deepEqual(bounds, { inFlow: true, centered: true });
+      assert.ok(bounds, 'move report hits inline above the gallery on a phone');
     },
     async searchWorkspaceBootstrap(page) {
       for (const mode of ['known', 'legacy', 'workspace-unavailable']) {

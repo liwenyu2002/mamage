@@ -172,7 +172,7 @@ function ArticleList({ list, reports, usage, photos, onPreview, onReview, onRead
   </>;
 }
 
-export default function AlbumArticles({ projectId, scope, compact, query, photos, inspector, onPreview, previewing, reviewing, toggleRef, onReview, onWrite }) {
+export default function AlbumArticles({ projectId, scope, compact, query, onSearchReports, photos, inspector, onPreview, previewing, reviewing, toggleRef, onReview, onWrite }) {
   const id = React.useId();
   const [manualOpen, setOpen] = useNavigationState('articleRail', null);
   const [visit, openReader, closeReader] = useNavigationLayer('albumReader', scope);
@@ -213,10 +213,25 @@ export default function AlbumArticles({ projectId, scope, compact, query, photos
       inspector.remember();
     }
   }
-  function read(article, button) {
+  const read = React.useCallback((article, button) => {
     opener.current = button;
     openReader({ projectId, assetId: article.id, position: 0 });
-  }
+  }, [openReader, projectId]);
+
+  // A report-only hit is useful even when no photo metadata matched the
+  // query. Reuse the visible rail without issuing an additional request.
+  React.useEffect(() => {
+    const count = list.articles?.length;
+    if (!onSearchReports || !open || !query || list.query !== query || !count) return;
+    onSearchReports({ query, count, inline: compact, show(button) {
+      if (count === 1) read(list.articles[0], button);
+      else {
+        toggleRef.current?.focus({ preventScroll: true });
+        toggleRef.current?.scrollIntoView({ block: 'center' });
+      }
+    } });
+    return () => onSearchReports(null);
+  }, [onSearchReports, open, query, list, read, toggleRef, compact]);
   function edit(article, button) {
     opener.current = button;
     setEditing({ article, events: list.editableEvents });

@@ -46,12 +46,16 @@ function albumAnalysisMessage(search) {
   return `本相册可见的 ${visiblePhotos} 张照片中，有 ${pendingPhotos} 张正在等待或进行画面分析。`;
 }
 
-export function SearchEmpty({ search, scoped = false, unconfirmed = false }) {
-  if (unconfirmed || search?.relatedAvailable || albumAnalysisMessage(search)
+export function SearchEmpty({ search, scoped = false, unconfirmed = false, reports }) {
+  if (reports?.inline || unconfirmed || search?.relatedAvailable || albumAnalysisMessage(search)
     || (search?.visual && !search.visual.coverageComplete)) return null;
   return <Empty className="photo-search-empty" description={<>
     <IconSearch aria-hidden="true" />
-    <strong>{scoped ? '此范围内没有匹配的照片' : '没有匹配的照片'}</strong>
+    {reports ? <>
+      <strong>照片信息中没有直接匹配项</strong>
+      <Button size="small" aria-haspopup={reports.count === 1 ? 'dialog' : undefined}
+        onClick={event => reports.show(event.currentTarget)}>查看 {reports.count} 篇相关文章</Button>
+    </> : <strong>{scoped ? '此范围内没有匹配的照片' : '没有匹配的照片'}</strong>}
   </>} />;
 }
 

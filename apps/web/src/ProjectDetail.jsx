@@ -626,6 +626,7 @@ function ProjectDetailInner({
       { preventScroll: true });
   };
   const articlesToggleRef = React.useRef(null);
+  const [reportHits, setReportHits] = React.useState(null);
 
   // edit modal
   const [editVisible, setEditVisible] = React.useState(false);
@@ -4126,7 +4127,7 @@ function ProjectDetailInner({
       {activityProjectId && (!detailSearchVisible || searchKeywordTrimmed) && !albumSearch.unconfirmed && !recommendationReview &&
         !selectingGallery && !uploadMode && !onlyOwnUploads && mediaFilter !== 'video' &&
         <AlbumArticles key={`${activityProjectId}:${shareUnitId}:${currentUser.id}:${compactArticles}:${searchKeywordTrimmed}`}
-          query={searchKeywordTrimmed}
+          query={searchKeywordTrimmed} onSearchReports={setReportHits}
           compact={compactArticles} previewing={viewerVisible} reviewing={Boolean(activityAssetsFrom)} toggleRef={articlesToggleRef}
           onReview={() => setActivityAssetsFrom('articles')}
           scope={reportScope} onWrite={onWriteReport}
@@ -4167,7 +4168,8 @@ function ProjectDetailInner({
 
         {!loading && !error && images.length === 0 && searching ? <SearchSkeleton square /> : null}
         {!recommendationReview && (albumReady || (canBrowse && albumSearchOptions)) && !searching && !searchError && !images.length &&
-          (searchKeywordTrimmed ? <SearchEmpty search={searchMeta} unconfirmed={albumSearch.unconfirmed} /> : <Empty description="该项目暂无图片" />)}
+          (searchKeywordTrimmed ? <SearchEmpty search={searchMeta} unconfirmed={albumSearch.unconfirmed}
+            reports={reportHits?.query === searchKeywordTrimmed ? reportHits : null} /> : <Empty description="该项目暂无图片" />)}
 
         {!recommendationReview && albumReady && images.length > 0 && mediaFilteredIndexes.length === 0 &&
         <div style={{ width: '100%', display: 'flex', justifyContent: 'center', padding: '60px 0' }}>
