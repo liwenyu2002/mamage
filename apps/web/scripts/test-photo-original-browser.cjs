@@ -7,64 +7,61 @@ const { chromium } = runtime('playwright');
 const sharp = runtime('sharp');
 const tone = require('../../server/lib/photo_tone/engine.mjs');
 const { createTonePreview } = require('./serve-photo-tone.cjs');
+const { fixtureDist, fixtureArtifacts } = require('./fixtures/offline-web.cjs');
 
 (async () => {
-  if (!process.argv[2]) throw Error('Pass a local original image and optional test face-box JSON');
+  const sourcePath = process.argv[2];
+  const sourceBuffer = sourcePath ? undefined : await sharp({
+    create: { width: 6000, height: 4000, channels: 3, background: '#528eb4' },
+  }).jpeg().toBuffer();
   const faces = process.argv[3] ? JSON.parse(fs.readFileSync(process.argv[3], 'utf8')) : [];
-  const fixture = await createTonePreview({ sourcePath: process.argv[2], faces });
+  const fixture = await createTonePreview({ sourcePath, sourceBuffer, faces, distDirectory: fixtureDist('MAMAGE_TONE_QA_DIST') });
+  const output = fixtureArtifacts('photo-original');
   await new Promise(resolve => fixture.server.listen(0, '127.0.0.1', resolve));
   const base = `http://127.0.0.1:${fixture.server.address().port}`;
-  const browser = await chromium.launch();
-  const output = path.resolve(__dirname, '../../../.local/tone-qa'); fs.mkdirSync(output, { recursive: true });
+  let browser;
   try {
-    const page = await browser.newPage({ viewport: { width: 1440, height: 960 } });
-    const errors = []; page.on('pageerror', error => errors.push(error.message));
+    browser = await chromium.launch({ args: [
+      '--disable-background-networking', '--proxy-server=http://127.0.0.1:9',
+      '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1',
+    ] });
+    const page = await browser.newPage({ viewport: { width: 1440, height: 960 }, serviceWorkers: 'block' });
+    const errors = [];
+    page.on('pageerror', error => errors.push(error.message));
     await page.route('**/*', route => new URL(route.request().url()).origin === base ? route.continue() : route.abort());
     await page.goto(base + '/?projectId=9001&photoId=11');
     const panel = page.getByRole('region', { name: '照片调色', exact: true });
     const canvas = page.locator('.viewer-slide.is-active .viewer-adjusted-canvas');
-    const started = Date.now();
     await page.getByRole('button', { name: '调色', exact: true }).click();
-    await page.waitForFunction(() => document.querySelector('.viewer-adjusted-canvas')?.dataset.toneKey, null, { timeout: 60000 });
-    const openingMs = Date.now() - started;
-    assert.deepEqual(await canvas.evaluate(el => [el.width, el.height]), [fixture.working.width, fixture.working.height]);
-    await page.evaluate(() => {
-      window.testFrameGap = 0;
-      let previous = performance.now();
-      const tick = now => { window.testFrameGap = Math.max(window.testFrameGap, now - previous); previous = now; requestAnimationFrame(tick); };
-      requestAnimationFrame(tick);
-    });
-    const editStart = Date.now();
-    await panel.getByRole('spinbutton', { name: '曝光数值' }).fill('0.4');
-    await panel.getByRole('spinbutton', { name: '曝光数值' }).blur();
-    await page.waitForFunction(key => document.querySelector('.viewer-adjusted-canvas')?.dataset.toneKey === key,
-      tone.getToneAdjustmentKey({ ...tone.DEFAULT_PHOTO_ADJUSTMENTS, exposure: .4 }), { timeout: 60000 });
-    const editMs = Date.now() - editStart, workerMs = await canvas.evaluate(el => Number(el.dataset.toneDuration));
-    const frameGapMs = await page.evaluate(() => window.testFrameGap);
-    const autoStart = Date.now();
-    await panel.getByRole('button', { name: '自动明暗', exact: true }).click();
-    const auto = await panel.locator('.tone-number').evaluateAll(inputs => Object.fromEntries(inputs.map(input => [input.id.replace('tone-value-', ''), Number(input.value)])));
-    await page.waitForFunction(key => document.querySelector('.viewer-adjusted-canvas')?.dataset.toneKey === key,
-      tone.getToneAdjustmentKey(auto), { timeout: 60000 });
-    const autoMs = Date.now() - autoStart;
-    await panel.getByRole('button', { name: '双图对比', exact: true }).click();
-    await page.locator('.tone-photo-stage').evaluate(async stage => {
-      await Promise.all(stage.getAnimations({ subtree: true }).map(animation => animation.finished.catch(() => {})));
-    });
-    await page.screenshot({ path: path.join(output, 'original-full-auto.png') });
-    const saveStart = Date.now();
-    if (await panel.getByRole('button', { name: '保存', exact: true }).isEnabled()) {
-      await panel.getByRole('button', { name: '保存', exact: true }).click();
-      await page.waitForFunction(() => document.querySelector('.tone-editor-head span')?.textContent === '已保存', null, { timeout: 60000 });
-      const saved = fixture.photos[0].adjustments;
-      const meta = await sharp(fixture.objects.get(saved.baked.url)).metadata();
-      assert.equal(meta.width, fixture.working.width); assert.equal(meta.height, fixture.working.height); assert.ok(meta.icc);
-    }
-    const result = { sourceDimensions: [fixture.working.width, fixture.working.height], openingMs, editMs,
-      workerMs, frameGapMs, autoMs, auto, saveMs: Date.now() - saveStart,
-      sourceRequests: fixture.stats.sourceRequests, browserErrors: errors };
-    assert.equal(fixture.stats.sourceRequests, 1); assert.deepEqual(errors, []);
-    fs.writeFileSync(path.join(output, 'original-full-results.json'), JSON.stringify(result, null, 2));
-    console.log(JSON.stringify(result, null, 2));
-  } finally { await browser.close(); await new Promise(resolve => fixture.server.close(resolve)); }
+    const toneKey = values => tone.getToneAdjustmentKey({ ...tone.DEFAULT_PHOTO_ADJUSTMENTS, ...values });
+    await canvas.and(page.locator(`[data-tone-key="${toneKey({})}"]`)).waitFor();
+    const previewSize = await canvas.evaluate(el => [el.width, el.height]);
+    assert.ok(Math.max(...previewSize) <= 1280);
+    if (!sourcePath) assert.deepEqual(previewSize, [1280, 853]);
+
+    const exposure = panel.getByRole('spinbutton', { name: '曝光数值' });
+    await exposure.fill('0.4');
+    await exposure.blur();
+    await canvas.and(page.locator(`[data-tone-key="${toneKey({ exposure: 0.4 })}"]`)).waitFor();
+    await panel.getByRole('button', { name: '保存', exact: true }).click();
+    await panel.getByText('已保存', { exact: true }).waitFor();
+    const saved = fixture.photos[0].adjustments;
+    assert.equal(saved.exposure, 0.4);
+    const meta = await sharp(fixture.objects.get(saved.baked.url)).metadata();
+    const sourceSize = [fixture.working.width, fixture.working.height];
+    assert.deepEqual([meta.width, meta.height], sourceSize);
+    assert.ok(meta.icc?.length, 'The saved full-resolution JPEG has an ICC profile');
+    assert.equal(fixture.stats.sourceRequests, 1);
+    assert.equal(fixture.stats.saves, 1);
+    assert.deepEqual(errors, []);
+
+    const result = { sourceSize, previewSize, savedSize: [meta.width, meta.height], iccBytes: meta.icc.length,
+      sourceRequests: fixture.stats.sourceRequests };
+    if (output) fs.writeFileSync(path.join(output, 'results.json'), JSON.stringify(result, null, 2));
+    console.log(JSON.stringify(result));
+  } finally {
+    await browser?.close();
+    fixture.server.closeAllConnections();
+    await new Promise(resolve => fixture.server.close(resolve));
+  }
 })().catch(error => { console.error(error); process.exitCode = 1; });

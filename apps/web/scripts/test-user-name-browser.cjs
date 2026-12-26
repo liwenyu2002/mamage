@@ -2,7 +2,8 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs'), path = require('node:path'), http = require('node:http');
 const { createRequire } = require('node:module');
 const { chromium } = createRequire(path.resolve(__dirname, '../../server/package.json'))('playwright');
-const dist = path.resolve(process.env.MAMAGE_USER_NAME_DIST || path.join(__dirname, '../dist')), artifacts = process.env.MAMAGE_USER_NAME_QA_DIR;
+const dist = path.resolve(process.env.MAMAGE_USER_NAME_DIST || process.env.MAMAGE_WEB_DIST || path.join(__dirname, '../dist'));
+const artifacts = process.env.MAMAGE_USER_NAME_QA_DIR;
 
 async function main() {
   if (artifacts) fs.mkdirSync(artifacts, { recursive: true });
@@ -17,13 +18,17 @@ async function main() {
   const browser = await chromium.launch(), base = `http://127.0.0.1:${server.address().port}`, cases = [];
   try {
     for (const width of [320, 390, 1024, 1100, 1440, 1920, 2560]) for (const name of ['李文宇', '欧阳思远', 'Alexandria Montgomery']) {
-      const context = await browser.newContext({ viewport: { width, height: 900 } });
+      const context = await browser.newContext({ viewport: { width, height: 900 }, serviceWorkers: 'block' });
       const errors = [], writes = [];
       try {
         await context.addInitScript(() => localStorage.setItem('mamage_jwt_token', 'isolated-user-name-fixture'));
-        await context.route('**/api/**', route => {
-          const req = route.request(), p = new URL(req.url()).pathname, send = json => route.fulfill({ json });
+        await context.route('**/*', route => {
+          const req = route.request(), url = new URL(req.url());
+          if (['blob:', 'data:'].includes(url.protocol)) return route.continue();
+          if (url.origin !== base) return route.abort();
+          const p = url.pathname, send = json => route.fulfill({ json });
           if (!['GET', 'HEAD', 'OPTIONS'].includes(req.method())) { writes.push(p); return route.abort(); }
+          if (!p.startsWith('/api/')) return route.continue();
           if (p === '/api/users/me') return send({ id: 7, name, displayName: 'Nickname', email: 'student@example.invalid', role: 'admin',
             permissions: ['projects.view', 'projects.create', 'photos.view', 'ai.generate'], workspaceEnabled: true, activeUnitId: 1 });
           if (p === '/api/workspaces') return send({ enabled: true, activeUnitId: 1, units: [{ id: 1, name: '学工与融媒体中心', role: 'manager' }] });

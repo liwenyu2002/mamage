@@ -160,6 +160,16 @@ function mysqlFixtureOptions(env = process.env) {
   return { host, port, user, password, database, charset: 'utf8mb4', multipleStatements: true, connectTimeout: 1000 };
 }
 
+// A failed fixture still needs its diagnostics, not a full disposable InnoDB
+// instance. Only touch this invocation's directory, after mysqld has exited.
+function finishScratch(directory, passed) {
+  if (passed) {
+    fs.rmSync(directory, { recursive: true, force: true });
+    return;
+  }
+  fs.rmSync(path.join(directory, 'data'), { recursive: true, force: true });
+}
+
 async function main(signal) {
   const args = process.argv.slice(2);
   const containerized = args.includes('--docker');
@@ -355,8 +365,12 @@ async function main(signal) {
       await exit; clearTimeout(timer);
     }
     if (socketDirectory) fs.rmSync(socketDirectory, { recursive: true, force: true });
-    if (passed) fs.rmSync(directory, { recursive: true, force: true });
-    else console.error(`Failed verification logs retained locally: ${directory}`);
+    try { finishScratch(directory, passed); }
+    catch (error) {
+      if (passed) throw error;
+      console.error('Isolated database cleanup failed', error.code);
+    }
+    if (!passed) console.error(`Failed verification logs retained locally: ${directory}`);
   }
 }
 
@@ -364,4 +378,4 @@ if (require.main === module) withCancellation(main).catch(error => {
   console.error(error.message);
   process.exitCode = error.exitCode ?? 1;
 });
-module.exports = { localDocker, mysqlFixtureOptions, mysqlImage, withCancellation, withMysqlContainer };
+module.exports = { finishScratch, localDocker, mysqlFixtureOptions, mysqlImage, withCancellation, withMysqlContainer };

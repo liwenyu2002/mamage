@@ -19,16 +19,18 @@ async function download(page, button, directory, name) {
 }
 
 (async () => {
-  const directory = path.resolve(__dirname, '../../../.local/personal-workspace-qa'); fs.mkdirSync(directory, { recursive: true });
+  const directory = path.resolve(process.env.MAMAGE_PERSONAL_WORKSPACE_QA_DIR || path.join(__dirname, '../../../.local/personal-workspace-qa'));
+  fs.mkdirSync(directory, { recursive: true });
+  const dist = process.env.MAMAGE_PERSONAL_DIST || process.env.MAMAGE_WEB_DIST;
   const browser = await chromium.launch();
   try {
     for (const width of [1440, 390, 320]) {
-      const preview = await createPersonalPreview(process.env.MAMAGE_PERSONAL_DIST ? { dist: process.env.MAMAGE_PERSONAL_DIST } : {}), contexts = [];
+      const preview = await createPersonalPreview(dist ? { dist: path.resolve(dist) } : {}), contexts = [];
       const errors = [], leaked = [];
       try {
         const pages = [];
         for (let role = 0; role < 3; role++) {
-          const context = await browser.newContext({ viewport: { width, height: width < 700 ? 844 : 1000 }, hasTouch: width < 700 }); contexts.push(context);
+          const context = await browser.newContext({ viewport: { width, height: width < 700 ? 844 : 1000 }, hasTouch: width < 700, serviceWorkers: 'block' }); contexts.push(context);
           await context.route('**/*', route => {
             const url = new URL(route.request().url());
             if (['blob:', 'data:'].includes(url.protocol) || preview.urls.includes(url.origin)) return route.continue();

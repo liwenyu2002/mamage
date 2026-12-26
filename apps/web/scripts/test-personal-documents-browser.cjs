@@ -7,7 +7,8 @@ const { chromium } = runtime('playwright'), sharp = runtime('sharp');
 const { PDFDocument, PDFName, PDFRawStream, PDFArray } = require('pdf-lib');
 const JSZip = require('jszip');
 const { createPersonalPreview } = require('./serve-personal-workspace.cjs');
-const directory = path.resolve(__dirname, '../../../.local/personal-documents-qa');
+const directory = path.resolve(process.env.MAMAGE_PERSONAL_DOCUMENTS_QA_DIR || path.join(__dirname, '../../../.local/personal-documents-qa'));
+const dist = process.env.MAMAGE_PERSONAL_DIST || process.env.MAMAGE_WEB_DIST;
 
 async function choose(page, label, option) {
   await page.getByRole('combobox', { name: label, exact: true }).click();
@@ -62,7 +63,8 @@ async function checkPdf(file, prefix, imageMode = false) {
   const browser = await chromium.launch();
   try {
     for (const width of [1440, 390, 320]) {
-      const preview = await createPersonalPreview(process.env.MAMAGE_PERSONAL_DIST ? { dist: process.env.MAMAGE_PERSONAL_DIST } : {}), context = await browser.newContext({ viewport: { width, height: width < 700 ? 844 : 1000 }, hasTouch: width < 700 });
+      const preview = await createPersonalPreview(dist ? { dist: path.resolve(dist) } : {});
+      const context = await browser.newContext({ viewport: { width, height: width < 700 ? 844 : 1000 }, hasTouch: width < 700, serviceWorkers: 'block' });
       const errors = [], leaked = [];
       await context.route('**/*', route => {
         const url = new URL(route.request().url());

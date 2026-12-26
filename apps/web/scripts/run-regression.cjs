@@ -5,9 +5,10 @@ const { createRequire } = require('node:module');
 const path = require('node:path');
 
 const web = path.resolve(__dirname, '..');
+const sharedDist = names => Object.fromEntries(names.map(name => [name, 'MAMAGE_WEB_DIST']));
 const test = name => 'test-' + name + (path.extname(name) ? '' : '.cjs');
 const suites = {
-  'node': { files: ['activity-intel-import', 'manuscript-handoff', 'media-delivery', 'news-submission', 'news-station-photos', 'photo-upload-intent', 'project-gallery-service', 'similarity-photos', 'social-note', 'transfer-store', 'video-delivery-version.mjs', 'video-publication.mjs'], node: true },
+  'node': { files: ['activity-intel-import', 'album-organization', 'news-preview-server', 'personal-annotations', 'personal-image-layout', 'manuscript-handoff', 'media-delivery', 'news-submission', 'news-station-photos', 'photo-upload-intent', 'project-gallery-service', 'similarity-photos', 'social-note', 'transfer-store', 'video-delivery-version.mjs', 'video-publication.mjs'], node: true },
   'workspace-fixtures': { files: ['album-desktop-workspace-browser', 'gallery-image-loading-browser', 'project-gallery-browser', 'public-share-selection-browser', 'station-drag-scope-browser', 'station-shared-preview-workspace-browser'] },
   'activity': { files: ['activity-assets-panel-browser', 'activity-lookup-browser', 'activity-writer-browser', 'activity-material-browser', 'activity-source-handoff-browser', 'person-activities-browser', 'article-usage-browser'] },
   'article': { files: ['news-export-browser', 'news-fact-location', 'news-intake-browser', 'news-photo-picker-browser', 'read-manuscript', 'social-editor-browser', 'news-article-typing-performance', 'word-photo-matches'] },
@@ -17,7 +18,19 @@ const suites = {
   'news-desk': { files: ['news-usability-browser', 'news-task-recovery-hooks-browser'] },
   'article-access': { files: ['album-article-reader-browser', 'article-album-scope-browser', 'public-share-management-browser'] },
   'tooling': { files: ['dev-server', 'project-hardening-browser'], repoConfig: true },
-  'navigation': { dist: { 'navigation-browser': 'NAV_DIST', 'search-suggestion-browser': 'MAMAGE_SEARCH_QA_DIST' } },
+  'navigation': { dist: { 'navigation-browser': 'NAV_DIST' } },
+  'people': { dist: sharedDist(['user-name-browser', 'account-password', 'personal-documents-browser', 'personal-workspace-browser']),
+    outputs: ['MAMAGE_PERSONAL_DOCUMENTS_QA_DIR', 'MAMAGE_PERSONAL_WORKSPACE_QA_DIR'] },
+  'folders': { dist: {
+    'album-header-browser': 'ALBUM_HEADER_DIST', 'shared-album-folders-browser': 'MAMAGE_SHARE_FOLDER_QA_DIST',
+    'album-organization-browser': 'MAMAGE_ORGANIZATION_DIST',
+    ...sharedDist(['department-share-browser', 'album-library-ux-browser', 'album-desktop-dock-browser']),
+  }, flags: { 'album-header-browser': ['--path'] }, outputs: ['ALBUM_HEADER_ARTIFACTS'] },
+  'editor-controls': { files: [
+    'news-draft-setup-browser', 'wechat-entry-browser', 'wechat-layout-loading', 'news-block-controls', 'news-editor-selection',
+  ], repoConfig: true },
+  'editorial': { files: ['news-insights-browser', 'wechat-monitor-browser'], repoConfig: true },
+  'photo-tools': { dist: sharedDist(['media-download-browser', 'media-viewer-browser', 'photo-original-browser', 'photo-tone-browser']) },
   'station': { dist: { 'station-find-browser': 'STATION_FIND_DIST', 'mobile-station-safe-area-browser': 'NAV_DIST' } },
   'sharing': { dist: { 'folder-sharing-browser': 'MAMAGE_FOLDER_SHARE_QA_DIST', 'share-original-browser': 'MAMAGE_SHARE_QA_DIST' }, ffmpeg: true },
   'browse': { dist: {
@@ -25,6 +38,7 @@ const suites = {
     'mobile-navigation-browser': 'MAMAGE_WEB_DIST',
     'college-window-browser': 'MAMAGE_WEB_DIST',
     'scoped-search': 'MAMAGE_WEB_DIST',
+    'search-suggestion-browser': 'MAMAGE_SEARCH_QA_DIST',
   } },
   'operations': { dist: {
     'mobile-upload-browser': 'MAMAGE_WEB_DIST',
@@ -43,12 +57,15 @@ const suites = {
     'group-rescue-browser': 'MAMAGE_GROUP_RESCUE_DIST', 'album-recommendation-browser': 'ALBUM_REVIEW_DIST',
     'album-transfer-browser': 'ALBUM_TRANSFER_DIST', 'similarity-locate-browser': 'MAMAGE_SIMILARITY_QA_DIST',
     'video-download-browser': 'MAMAGE_VIDEO_QA_DIST', 'shared-albums-browser': 'MAMAGE_SHARE_QA_DIST',
-  }, ffmpeg: true },
+  }, ffmpeg: true, outputs: ['ALBUM_REVIEW_EVIDENCE', 'ALBUM_TRANSFER_ARTIFACTS'] },
   'viewer': { dist: {
     'photo-focus-browser': 'MAMAGE_FOCUS_QA_DIST', 'photo-inspector-browser': 'MAMAGE_VIEWER_QA_DIST',
     'viewer-tone-consistency-browser': 'MAMAGE_TONE_QA_DIST',
   } },
-  'appearance': { dist: { 'photo-geometry-browser': null, 'glass-fallback-browser': 'MAMAGE_GLASS_DIST' } },
+  'appearance': { dist: {
+    ...sharedDist(['photo-geometry-browser', 'glass-library-browser', 'embedded-webview-browser']),
+    'glass-fallback-browser': 'MAMAGE_GLASS_DIST',
+  } },
   'access': { dist: {
     'access-policy-browser': 'MAMAGE_ACCESS_QA_DIST', 'iam-login-browser': 'MAMAGE_IAM_QA_DIST', 'iam-qr-browser': 'MAMAGE_IAM_QA_DIST',
   } },
@@ -66,15 +83,7 @@ const manual = {
     'intranet-entry', 'transfer-dock-browser',
   ],
   'legacy individual regression': [
-    'account-password', 'album-desktop-dock-browser', 'album-dock-browser', 'album-header-browser',
-    'album-library-ux-browser', 'album-organization-browser', 'album-organization',
-    'department-share-browser', 'media-download-browser',
-    'media-viewer-browser', 'news-draft-setup-browser', 'news-insights-browser', 'photo-original-browser',
-    'project-detail-integration', 'shared-album-folders-browser',
-    'wechat-entry-browser', 'wechat-layout-loading', 'user-name-browser',
-    'embedded-webview-browser', 'glass-library-browser', 'photo-tone-browser',
-    'personal-annotations', 'personal-documents-browser', 'personal-image-layout', 'personal-workspace-browser',
-    'news-block-controls', 'news-editor-selection', 'news-preview-server', 'wechat-monitor-browser',
+    'album-dock-browser', 'project-detail-integration',
   ],
 };
 
@@ -139,7 +148,7 @@ function run(suite) {
   env.PLAYWRIGHT_BROWSERS_PATH ||= path.resolve(web, '../../.local/playwright');
   const baseArgs = ['--require', __filename];
   const tasks = spec.node ? [['--test', ...spec.files.map(name => path.join('scripts', test(name)))]] :
-    (spec.files || Object.keys(spec.dist)).map(name => [path.join('scripts', test(name))]);
+    (spec.files || Object.keys(spec.dist)).map(name => [path.join('scripts', test(name)), ...(spec.flags?.[name] || [])]);
   let failed = false;
   for (const args of tasks) {
     const filename = path.basename(args[0]);
@@ -148,7 +157,7 @@ function run(suite) {
       throw new Error(`${filename} reads apps/web/dist directly. Run it with the CI artifact in the default checkout location.`);
     }
     const start = Date.now();
-    const output = suite === 'album-tools' ? mkdtempSync(path.join(tmpdir(), 'mamage-album-qa-')) : null;
+    const output = spec.outputs ? mkdtempSync(path.join(tmpdir(), 'mamage-' + suite + '-')) : null;
     let result;
     try {
       result = spawnSync(process.execPath, [...baseArgs, ...args], {
@@ -156,7 +165,7 @@ function run(suite) {
         timeout: (suite === 'navigation' ? 12 : 7) * 60_000, killSignal: 'SIGKILL',
         env: {
           ...env, ...(distVariable ? { [distVariable]: dist } : {}),
-          ...(output ? { ALBUM_REVIEW_EVIDENCE: output, ALBUM_TRANSFER_ARTIFACTS: output } : {}),
+          ...(output ? Object.fromEntries(spec.outputs.map(name => [name, output])) : {}),
         },
       });
     } finally {

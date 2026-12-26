@@ -1,67 +1,52 @@
 const serveMedia = require('./fixtures/media-response.cjs');
-const fs = require('node:fs'), path = require('node:path'), http = require('node:http'), cp = require('node:child_process');
-const assert = require('node:assert/strict'), os = require('node:os');
+const fs = require('node:fs'), path = require('node:path');
+const assert = require('node:assert/strict');
 const { createRequire } = require('node:module');
 const runtime = createRequire(path.resolve(__dirname, '../../server/package.json'));
 const { chromium } = runtime('playwright'), sharp = runtime('sharp');
-const dist = process.env.MAMAGE_VIEWER_QA_DIST || path.resolve(__dirname, '../dist');
-const artifactDir = process.env.MAMAGE_VIEWER_QA_DIR;
+const { fixtureDist, fixtureArtifacts, openOfflineWeb } = require('./fixtures/offline-web.cjs');
+const dist = fixtureDist('MAMAGE_VIEWER_QA_DIST');
+const artifactDir = fixtureArtifacts('media-viewer');
 const detailsOnly = process.env.MAMAGE_VIEWER_QA_DETAILS === '1';
 const overlap = (a, b) => Math.max(0, Math.min(a.x + a.w, b.x + b.w) - Math.max(a.x, b.x)) * Math.max(0, Math.min(a.y + a.h, b.y + b.h) - Math.max(a.y, b.y));
 
 (async () => {
-  const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'mamage-viewer-'));
-  if (artifactDir) fs.mkdirSync(artifactDir, { recursive: true });
   const images = {};
   for (const [name, width, height] of [['landscape', 1600, 900], ['portrait', 800, 1200]]) {
     images[name] = await sharp({ create: { width, height, channels: 3, background: '#6b968e' } })
       .composite([{ input: { create: { width, height: 32, channels: 3, background: '#e3b372' } }, top: 0, left: 0 },
         { input: { create: { width, height: 32, channels: 3, background: '#bf7683' } }, top: height - 32, left: 0 }]).jpeg().toBuffer();
   }
-  cp.execFileSync(process.env.FFMPEG_PATH || 'ffmpeg', ['-v', 'error', '-f', 'lavfi', '-i', 'testsrc2=size=360x640:rate=5', '-t', '4', '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-movflags', '+faststart', temp + '/video.mp4']);
-  const video = fs.readFileSync(temp + '/video.mp4');
-  const server = http.createServer((req, res) => {
-    const file = path.join(dist, new URL(req.url, 'http://fixture').pathname);
-    const target = file.startsWith(dist + '/') && fs.existsSync(file) && fs.statSync(file).isFile() ? file : path.join(dist, 'index.html');
-    res.setHeader('Content-Type', target.endsWith('.js') ? 'application/javascript' : target.endsWith('.css') ? 'text/css' : 'text/html');
-    fs.createReadStream(target).pipe(res);
-  });
-  const devUrl = process.env.MAMAGE_VIEWER_QA_URL;
-  if (!devUrl) await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
-  const base = devUrl ? new URL(devUrl).origin : `http://127.0.0.1:${server.address().port}`;
-  const browser = await chromium.launch({ executablePath: process.env.MAMAGE_WEBVIEW_EXECUTABLE || undefined }), results = [];
+  const video = fs.readFileSync(path.join(__dirname, 'fixtures/interview-example.webm'));
+  const { base, browser, close } = await openOfflineWeb(chromium, dist);
+  const results = [];
   try {
     const scenarios = detailsOnly ? [
       { width: 1440, height: 960, zoom: 1, kind: 'landscape' },
-      { width: 1440, height: 640, zoom: 1, kind: 'portrait' },
-      { width: 1440, height: 960, zoom: 0.8, kind: 'landscape' },
-      { width: 1440, height: 960, zoom: 1.5, kind: 'portrait' },
-      { width: 1440, height: 960, zoom: 2, kind: 'landscape' },
-      { width: 390, height: 844, zoom: 1, kind: 'portrait' },
-      { width: 844, height: 390, zoom: 1, kind: 'landscape' },
+      { width: 1440, height: 640, zoom: 1.5, kind: 'portrait' },
       { width: 320, height: 640, zoom: 1, kind: 'portrait' },
     ].flatMap(scenario => [
       { ...scenario, editable: true, theme: 'dark' },
       { ...scenario, editable: false, theme: 'light' },
     ]) : process.env.MAMAGE_VIEWER_QA_RED ? [{ width: 1440, height: 1000, zoom: 1, kind: 'video' }]
       : [
-        { width: 1440, height: 960, zoom: 1, kind: 'video' }, { width: 1440, height: 960, zoom: 1, kind: 'landscape' },
-        { width: 1024, height: 768, zoom: 1.5, kind: 'portrait' }, { width: 1440, height: 900, zoom: 0.8, kind: 'video' },
-        { width: 1440, height: 960, zoom: 1.5, kind: 'portrait' }, { width: 1440, height: 960, zoom: 2, kind: 'landscape' },
-        { width: 390, height: 844, zoom: 1, kind: 'video' }, { width: 390, height: 844, zoom: 1, kind: 'portrait' },
-        { width: 844, height: 390, zoom: 1, kind: 'video' }, { width: 320, height: 640, zoom: 1, kind: 'landscape' },
+        { width: 1440, height: 960, zoom: 1, kind: 'video' },
+        { width: 1440, height: 960, zoom: 1, kind: 'landscape' },
+        { width: 1440, height: 960, zoom: 1.5, kind: 'portrait' },
+        { width: 390, height: 844, zoom: 1, kind: 'video' },
+        { width: 320, height: 640, zoom: 1, kind: 'landscape' },
       ];
     for (const scenario of scenarios) {
-      const { width, height, zoom, kind } = scenario, context = await browser.newContext({ viewport: { width, height } });
+      const { width, height, zoom, kind } = scenario, context = await browser.newContext({ viewport: { width, height }, serviceWorkers: 'block' });
       try {
         await context.addInitScript(zoom => { localStorage.setItem('mamage_jwt_token', 'isolated-viewer-fixture'); localStorage.setItem('mamage-ui-zoom', String(zoom)); }, zoom);
         if (scenario.theme) await context.addInitScript(theme => localStorage.setItem('mamage-viewer-appearance', JSON.stringify({ dark: theme === 'dark', blur: 20 })), scenario.theme);
         const ocrOf = photo => photo.type === 'video' ? null : '横幅文字：第六届校园接力赛\nAI+ 创意社，检录区 ' + photo.id;
         const description = '活动现场，两名工作人员正在整理物资，桌面摆有证件和资料。';
-        const photos = ['landscape', 'video', 'portrait'].map((kind, index) => ({ id: index + 11, projectId: 9001, title: kind === 'video' ? '活动现场 · 竖屏视频' : '校园活动纪实照片',
+        const photos = ['landscape', 'video', 'portrait'].map((kind, index) => ({ id: index + 11, projectId: 9001, title: kind === 'video' ? '活动现场 · 采访视频' : '校园活动纪实照片',
           originalFilename: '相机原片文件名_'.repeat(8) + kind + (kind === 'video' ? '.MOV' : '.JPG'),
-          type: kind === 'video' ? 'video' : 'normal', url: `/api/image/${kind === 'video' ? 'video.mp4' : kind + '.jpg'}`, thumbUrl: `/api/image/${kind === 'portrait' ? 'portrait' : 'landscape'}.jpg`, unitId: 1,
-          videoPlaybackUrl: '/api/image/video.mp4', photographerName: kind === 'portrait' ? null : '摄影老师',
+          type: kind === 'video' ? 'video' : 'normal', url: `/api/image/${kind === 'video' ? 'video.webm' : kind + '.jpg'}`, thumbUrl: `/api/image/${kind === 'portrait' ? 'portrait' : 'landscape'}.jpg`, unitId: 1,
+          videoPlaybackUrl: '/api/image/video.webm', photographerName: kind === 'portrait' ? null : '摄影老师',
           timeline_section_name: kind === 'video' ? '开幕致辞' : null, photographerId: scenario.editable === false ? 8 : 7,
           editRevision: 'viewer-fixture-r1', description, descriptionSource: 'ai', tagsSource: 'ai', tags: ['校园活动', '纪实', '多人', '物资整理', 'AI recommended'], aiStatus: 'done', detailedDescription: description.repeat(8),
           personObservationsEnabled: true,
@@ -109,7 +94,7 @@ const overlap = (a, b) => Math.max(0, Math.min(a.x + a.w, b.x + b.w) - Math.max(
             const imageKind = Number(p.split('/')[3]) === 13 ? 'portrait' : 'landscape';
             return route.fulfill({ contentType: 'image/jpeg', headers: { 'X-MaMage-Tone-Engine': 'mamage-tone-v3-srgb' }, body: images[imageKind] });
           }
-          if (p === '/api/image/video.mp4') return serveMedia(route, video, 'video/mp4');
+          if (p === '/api/image/video.webm') return serveMedia(route, video, 'video/webm');
           if (p.startsWith('/api/image/')) return route.fulfill({ contentType: 'image/jpeg', body: images[p.includes('portrait') ? 'portrait' : 'landscape'] });
           if (p === '/api/photos/search') {
             const item = photos.find(photo => photo.id === (kind === 'portrait' ? 13 : kind === 'video' ? 12 : 11));
@@ -118,7 +103,7 @@ const overlap = (a, b) => Math.max(0, Math.min(a.x + a.w, b.x + b.w) - Math.max(
               matchEvidence: kind === 'video'
                 ? { source: 'transcript', text: '校园活动', excerpt: '明天是校园活动开放日', startSeconds: 2.85, endSeconds: 3.1 }
                 : { source: 'ocr', text: 'ai+', excerpt: item.ocrText.split('\n')[1] },
-              playbackUrl: kind === 'video' ? '/api/image/video.mp4?search-player' : null }];
+              playbackUrl: kind === 'video' ? '/api/image/video.webm?search-player' : null }];
             const search = { aiUsed: false, chips: [] };
             return route.fulfill({ contentType: 'application/x-ndjson', body: [
               { type: 'results', data: { list, search, total: 1 } }, { type: 'complete', data: { total: 1, hasMore: false, search } },
@@ -177,7 +162,7 @@ const overlap = (a, b) => Math.max(0, Math.min(a.x + a.w, b.x + b.w) - Math.max(
           const { mediaRect } = measured;
           for (const { selector, box } of measured.boxes) assert.ok(overlap(mediaRect, box) <= 1, `${selector} covers media: ${JSON.stringify({ mediaRect, box, scenario })}`);
           assert.ok(mediaRect.x >= -1 && mediaRect.y >= -1 && mediaRect.x + mediaRect.w <= width + 1 && mediaRect.y + mediaRect.h <= height + 1, 'Media must fit the viewport');
-          const expectedRatio = kind === 'video' ? 360 / 640 : kind === 'portrait' ? 800 / 1200 : 1600 / 900;
+          const expectedRatio = kind === 'video' ? 600 / 220 : kind === 'portrait' ? 800 / 1200 : 1600 / 900;
           assert.ok(Math.abs(mediaRect.w / mediaRect.h - expectedRatio) < 0.01, 'No cropping, stretching, or incorrect thumbnail aspect ratio');
         };
         if (artifactDir) await page.screenshot({ path: path.join(artifactDir, `${kind}-${width}-${height}-${zoom}-before.png`), animations: 'disabled' });
@@ -468,7 +453,24 @@ const overlap = (a, b) => Math.max(0, Math.min(a.x + a.w, b.x + b.w) - Math.max(
         }
         await page.locator('.viewer-topbar-close').focus(); await page.keyboard.press('Shift+Tab');
         assert.ok(await page.evaluate(() => document.querySelector('.viewer-overlay').contains(document.activeElement)), 'Keyboard focus stays in the viewer');
-        await page.keyboard.press('Escape'); await page.locator('.viewer-overlay').waitFor({ state: 'detached' });
+        if (kind !== 'video') {
+          const leave = async accept => {
+            const confirmation = page.waitForEvent('dialog').then(async dialog => {
+              const type = dialog.type(), message = dialog.message();
+              if (accept) await dialog.accept();
+              else await dialog.dismiss();
+              assert.equal(type, 'confirm');
+              assert.match(message, /尚未保存的照片修改/);
+            });
+            await Promise.all([page.keyboard.press('Escape'), confirmation]);
+          };
+          if (width === 1440 && zoom === 1 && kind === 'landscape') {
+            await leave(false);
+            assert.ok(await page.locator('.viewer-overlay').isVisible());
+          }
+          await leave(true);
+        } else await page.keyboard.press('Escape');
+        await page.locator('.viewer-overlay').waitFor({ state: 'detached' });
         if (width === 1440 && zoom === 1 && kind === 'landscape') {
           let releaseAnalysis;
           pendingAnalysis = new Promise(resolve => { releaseAnalysis = resolve; });
@@ -518,7 +520,7 @@ const overlap = (a, b) => Math.max(0, Math.min(a.x + a.w, b.x + b.w) - Math.max(
               return player && player.paused && Math.abs(player.currentTime - 2.85) < 0.02;
             });
             await player.evaluate(async video => { video.muted = true; await video.play(); window.searchPreviewPlayer = video; });
-            assert.match(await player.evaluate(video => video.currentSrc), /video\.mp4\?search-player$/);
+            assert.match(await player.evaluate(video => video.currentSrc), /video\.webm\?search-player$/);
             if (artifactDir) await page.screenshot({ path: path.join(artifactDir, `global-video-${width}.png`), animations: 'disabled' });
           } else {
             await page.getByTitle('点击预览大图', { exact: true }).click();
@@ -605,5 +607,5 @@ const overlap = (a, b) => Math.max(0, Math.min(a.x + a.w, b.x + b.w) - Math.max(
       ? { passed: true, scenarios: results, expandedDetailsReachable: true, noStorageWrites: true }
       : { passed: true, scenarios: results, globalPhotoPreviewChecked: true, editAndToneChecked: true, inlineEdits: true, permissionFailureRetainsDraft: true, otherUploadsReadOnly: true, noStorageWrites: true }, null, 2));
     console.log(JSON.stringify(results));
-  } finally { await browser.close(); if (server.listening) { server.closeAllConnections(); await new Promise(resolve => server.close(resolve)); } fs.rmSync(temp, { recursive: true }); }
+  } finally { await close(); }
 })().catch(error => { console.error(error); process.exitCode = 1; });

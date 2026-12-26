@@ -1,8 +1,5 @@
 const assert = require('node:assert/strict');
-const path = require('node:path');
-const { createRequire } = require('node:module');
-const { createServer, output, root } = require('./serve-news-usability.cjs');
-const { chromium } = createRequire(path.join(root, '../server/package.json'))('playwright');
+const { openOfflineWorkbench, afterLayout } = require('./test-news-draft-setup-browser.cjs');
 const draftKey = 'mamage.aiNewsWriter.draft.v2:900003:900003';
 const first = '学校在报告厅举行学生实践交流。';
 const second = '教师结合项目进展提出建议，师生共同讨论下一步。';
@@ -28,20 +25,17 @@ async function select(page, start, end, crossParagraph = false) {
     const selection = getSelection(); selection.removeAllRanges(); selection.addRange(range);
     document.dispatchEvent(new Event('selectionchange'));
   }, { start, end, crossParagraph });
-  await page.waitForTimeout(180); await page.keyboard.press('Shift');
+  // A keyboard selection gesture reopens the same range after Escape dismissed it.
+  await afterLayout(page);
+  await page.keyboard.press('Shift');
   await page.getByRole('dialog', { name: 'AI 就地改稿', exact: true }).waitFor();
 }
 
 async function main() {
-  const config = require('../webpack.config')({}, { mode: 'development' });
-  await new Promise((resolve, reject) => require('webpack')({ ...config, context: root, entry: './scripts/fixtures/news-usability.jsx',
-    devtool: false, output: { ...config.output, path: path.join(output, 'dist') }, optimization: { splitChunks: false } }, (error, stats) =>
-    error || stats.hasErrors() ? reject(error || Error(stats.toString({ all: false, errors: true }))) : resolve()));
-  const server = createServer(); await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
-  const browser = await chromium.launch();
+  const { base, newContext, close } = await openOfflineWorkbench('news-editor-selection');
   try {
     for (const width of [1440, 390]) {
-      const context = await browser.newContext({ viewport: { width, height: 960 } });
+      const context = await newContext({ viewport: { width, height: 960 } });
       try {
         const page = await context.newPage(), errors = [];
         page.on('pageerror', error => errors.push(error.message));
@@ -57,7 +51,7 @@ async function main() {
             title: '旧模拟建议', markdown: '不应恢复', base: { title: '学生实践交流', markdown }, changes: [{ text: '旧模拟建议' }],
           } }));
         }, { draftKey, markdown, width });
-        await page.goto(`http://127.0.0.1:${server.address().port}/?channel=wechat`);
+        await page.goto(base + '/?channel=wechat');
         await page.getByRole('textbox', { name: '正文段落 1', exact: true }).waitFor();
         assert.equal(await page.getByRole('button', { name: '查看修改建议', exact: true }).count(), 0, 'old unscoped mock suggestions are not resumed');
         const saved = await page.evaluate(key => JSON.parse(localStorage.getItem(key)).channelContent.wechat_article, draftKey);
@@ -65,13 +59,13 @@ async function main() {
         const highlight = page.locator('.news-ai-selection');
         await page.getByRole('textbox', { name: '正文段落 1', exact: true }).click();
         await page.keyboard.press('ArrowRight');
-        await page.waitForTimeout(200);
+        await page.waitForFunction(() => window.getSelection()?.isCollapsed);
+        await afterLayout(page);
         assert.equal(await page.getByRole('dialog', { name: 'AI 就地改稿', exact: true }).count(), 0, 'ordinary clicks and caret movement never open AI');
         await select(page, 0, 2);
         await page.getByRole('textbox', { name: '改稿要求', exact: true }).fill('写清楚是什么学校');
         assert.deepEqual(await highlight.allTextContents(), ['学校']);
         assert.equal(await highlight.evaluate(element => getComputedStyle(element).backgroundColor === 'rgba(0, 0, 0, 0)'), false);
-        await page.screenshot({ path: path.join(output, `selection-input-${width}.png`), fullPage: true });
         await page.getByRole('button', { name: '关闭 AI 浮窗', exact: true }).click();
         assert.equal(await highlight.count(), 0);
         assert.equal(await page.getByRole('textbox', { name: '正文段落 1', exact: true }).textContent(), first);
@@ -117,6 +111,6 @@ async function main() {
         console.log(JSON.stringify({ width, passed: true, legacySuggestionDiscarded: true, persistentSelection: true }));
       } finally { await context.close(); }
     }
-  } finally { await browser.close(); await new Promise(resolve => server.close(resolve)); }
+  } finally { await close(); }
 }
 main().catch(error => { console.error(error.stack); process.exitCode = 1; });

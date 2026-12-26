@@ -185,3 +185,23 @@ test('cancellation during a Docker pull leaves no fixture and uses the signal ex
     () => assert.fail('unexpected verification')), source), { exitCode: 130 });
   assert.deepEqual(calls, ['pull']);
 });
+
+test('failed isolated databases retain diagnostics and release only the current data directory', t => {
+  const fs = require('node:fs');
+  const path = require('node:path');
+  const { finishScratch } = require('./verify-workspace-db.cjs');
+  const root = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'workspace-fixture-cleanup-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const current = path.join(root, 'current'), neighbor = path.join(root, 'neighbor');
+  for (const item of [current, neighbor]) {
+    fs.mkdirSync(path.join(item, 'data'), { recursive: true });
+    fs.writeFileSync(path.join(item, 'data', 'ibdata1'), 'test');
+    fs.writeFileSync(path.join(item, 'mysql.log'), 'keep');
+  }
+  finishScratch(current, false);
+  assert.equal(fs.readFileSync(path.join(current, 'mysql.log'), 'utf8'), 'keep');
+  assert.equal(fs.existsSync(path.join(current, 'data')), false);
+  finishScratch(current, true);
+  assert.equal(fs.existsSync(current), false);
+  assert.equal(fs.readFileSync(path.join(neighbor, 'data', 'ibdata1'), 'utf8'), 'test');
+});

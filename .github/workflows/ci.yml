@@ -125,7 +125,7 @@ jobs:
           sha256sum -c web.sha256
           mkdir -p apps/web/dist
           tar -xzf web.tar.gz -C apps/web/dist
-      - run: npm --prefix apps/web run test:regression -- "$WEB_SUITE"
+      - run: exec bash scripts/ci-loopback.sh npm --prefix apps/web run test:regression -- "$WEB_SUITE"
         env:
           WEB_SUITE: ${{ matrix.suite }}
   web-fixtures:
@@ -152,9 +152,55 @@ jobs:
         run: sudo apt-get install -y --no-install-recommends fonts-noto-cjk
       - if: matrix.ffmpeg
         run: sudo apt-get install -y --no-install-recommends ffmpeg
-      - run: npm --prefix apps/web run test:regression -- "$WEB_SUITE"
+      - name: Verify the loopback-only boundary
+        id: loopback
+        if: matrix.suite == 'node'
         env:
           WEB_SUITE: ${{ matrix.suite }}
+        run: |
+          bash scripts/ci-loopback.sh node - "$HOME" "$PATH" "$PLAYWRIGHT_BROWSERS_PATH" <<'NODE'
+          const assert = require('node:assert/strict');
+          const { execFileSync } = require('node:child_process');
+          const { once } = require('node:events');
+          const { appendFileSync } = require('node:fs');
+          const { createServer } = require('node:http');
+
+          async function check() {
+            const [home, path, browsers] = process.argv.slice(2);
+            assert.notEqual(process.getuid(), 0);
+            assert.equal(process.env.HOME, home);
+            assert.equal(process.env.PATH, path);
+            assert.equal(process.env.PLAYWRIGHT_BROWSERS_PATH, browsers);
+            assert.equal(process.env.WEB_SUITE, 'node');
+            const links = JSON.parse(execFileSync('/usr/sbin/ip', ['-j', 'link', 'show']));
+            assert.deepEqual(links.map(link => link.ifname), ['lo']);
+            assert.ok(links[0].flags.includes('UP'));
+
+            const server = createServer((_, response) => response.end('ok'));
+            server.listen(0, '127.0.0.1');
+            try {
+              await once(server, 'listening');
+              const response = await fetch(`http://127.0.0.1:${server.address().port}`, { signal: AbortSignal.timeout(3000) });
+              assert.equal(await response.text(), 'ok');
+              appendFileSync(process.env.GITHUB_OUTPUT, 'verified=true\n');
+            } finally {
+              server.closeAllConnections();
+              server.close();
+            }
+          }
+
+          check().catch(error => { console.error(error); process.exitCode = 1; });
+          NODE
+      - name: Run web fixture tests offline
+        run: |
+          if [[ "$WEB_SUITE" == node && "$LOOPBACK_VERIFIED" != true ]]; then
+            echo 'Loopback verification did not reach the Actions step output.' >&2
+            exit 1
+          fi
+          exec bash scripts/ci-loopback.sh npm --prefix apps/web run test:regression -- "$WEB_SUITE"
+        env:
+          WEB_SUITE: ${{ matrix.suite }}
+          LOOPBACK_VERIFIED: ${{ steps.loopback.outputs.verified }}
   workspace-integration:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
@@ -171,9 +217,11 @@ jobs:
           cache-dependency-path: apps/server/package-lock.json
       - run: npm ci --no-audit --no-fund
         working-directory: apps/server
-      - name: Install the video renderer and photo matcher
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg python3-opencv
+      - name: Install the video renderer, subtitle fonts and photo matcher
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg fontconfig fonts-noto-cjk fonts-liberation python3-opencv
       - run: node --test apps/server/scripts/test_video_render.js
+        env:
+          MAMAGE_REQUIRE_LIBASS_TEST: '1'
       - run: node --test scripts/verify-workspace-db.test.cjs
       - run: exec node scripts/verify-workspace-db.cjs --docker --strict-opencv --mysql-version="$MYSQL_VERSION"
         env:

@@ -1,28 +1,15 @@
 const assert = require('node:assert/strict');
-const fs = require('node:fs'), path = require('node:path');
-const { createRequire } = require('node:module');
-const { createServer, root } = require('./serve-news-usability.cjs');
-const { chromium } = createRequire(path.join(root, '../server/package.json'))('playwright');
-const output = path.resolve(root, '../../.local/wechat-entry-qa');
+const { openOfflineWorkbench, afterLayout } = require('./test-news-draft-setup-browser.cjs');
 const manualKey = 'wechat-composer-draft.v2:900003:900003';
 const aiKey = `${manualKey}:ai`;
 const old = { id: 401, name: '原有推文', title: '原有推文标题', draftKind: 'layout',
   doc: [{ uid: 'old-paragraph', kind: 'para', html: '原有正文不能丢失。' }], updatedAt: new Date().toISOString() };
 
 async function main() {
-  fs.mkdirSync(output, { recursive: true });
-  const config = require('../webpack.config')({}, { mode: 'development' });
-  await new Promise((resolve, reject) => require('webpack')({ ...config, context: root,
-    entry: './scripts/fixtures/news-usability.jsx', devtool: false,
-    output: { ...config.output, path: path.join(output, 'dist') }, optimization: { splitChunks: false } }, (error, stats) =>
-    error || stats.hasErrors() ? reject(error || Error(stats.toString({ all: false, errors: true }))) : resolve()));
-  const browser = await chromium.launch(process.env.PLAYWRIGHT_CHANNEL ? { channel: process.env.PLAYWRIGHT_CHANNEL } : {});
-  const server = createServer({ syntheticImages: true, distDirectory: path.join(output, 'dist') });
-  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
-  const base = `http://127.0.0.1:${server.address().port}`;
+  const { base, newContext, close } = await openOfflineWorkbench('wechat-entry-browser');
   try {
     for (const width of [1440, 390]) {
-      const context = await browser.newContext({ viewport: { width, height: 960 } }), page = await context.newPage(), errors = [];
+      const context = await newContext({ viewport: { width, height: 960 } }), page = await context.newPage(), errors = [];
       page.on('pageerror', error => errors.push(error.message));
       try {
         await page.addInitScript(old => {
@@ -36,15 +23,24 @@ async function main() {
         const create = page.getByRole('button', { name: '新建推文', exact: true });
         await create.waitFor();
         await page.getByTitle('打开「原有推文」', { exact: true }).click();
-        assert.equal(await page.locator('#wxc-title-input').inputValue(), old.title);
-        await page.getByRole('button', { name: '← 文件管理', exact: true }).click();
+        const manualTitle = page.locator('#wxc-title-input');
+        const files = page.getByRole('button', { name: '← 文件管理', exact: true });
+        assert.equal(await manualTitle.inputValue(), old.title);
+        await manualTitle.fill('将丢弃的临时标题');
+        await files.click();
+        const discard = page.getByRole('dialog', { name: '有未保存的更改', exact: true });
+        await discard.getByRole('button', { name: '取消', exact: true }).click();
+        assert.equal(await manualTitle.inputValue(), '将丢弃的临时标题');
+        await files.click();
+        await discard.getByRole('button', { name: '不保存离开', exact: true }).click();
+        assert.equal(await page.getByTitle('打开「原有推文」', { exact: true }).count(), 1);
         await create.click();
         const chooser = page.getByRole('dialog', { name: '新建推文', exact: true });
         await chooser.waitFor();
+        await afterLayout(page);
         assert.equal(await chooser.getByRole('button', { name: 'AI 工作流', exact: true }).count(), 1);
         assert.equal(await chooser.getByRole('button', { name: '自定义编辑台', exact: true }).count(), 1);
         assert.ok(await chooser.locator('svg').evaluateAll(nodes => nodes.every(node => node.getBoundingClientRect().width <= 24)));
-        await page.screenshot({ path: path.join(output, `choose-${width}.png`), fullPage: true });
         await chooser.getByRole('button', { name: '自定义编辑台', exact: true }).click();
         await page.locator('#wxc-title-input').fill('手动创建的推文');
         await page.getByRole('button', { name: '保存到文件', exact: true }).click();
@@ -59,6 +55,11 @@ async function main() {
         await page.getByRole('button', { name: '添加活动照片', exact: true }).click();
         const picker = page.getByRole('dialog');
         await picker.getByRole('button', { name: /学生实践交流/ }).click();
+        const more = picker.getByRole('button', { name: '加载更多', exact: true });
+        await more.click();
+        await picker.getByRole('button', { name: '选择照片 9201', exact: true }).waitFor();
+        assert.equal(await picker.getByRole('button', { name: /^选择照片 \d+$/ }).count(), 42);
+        assert.equal(await picker.getByRole('button', { name: '选择照片 9211', exact: true }).count(), 0);
         for (const id of [9201,9202]) await picker.getByRole('button', { name: '选择照片 ' + id, exact: true }).click();
         await picker.getByRole('button', { name: '使用所选照片' }).click();
         if (width === 1440) await page.getByRole('textbox', { name: '详细信息补充', exact: true }).fill('学校举行学生实践交流，学生分享项目过程，老师现场点评。');
@@ -68,18 +69,17 @@ async function main() {
         if (width === 1440) assert.match(evidence, /人工补充/);
         const source = page.getByRole('button', { name: '查看照片 2', exact: true });
         await source.scrollIntoViewIfNeeded();
-        await page.screenshot({ path: path.join(output, `material-sources-${width}.png`) });
         await source.focus();
         await source.press('Enter');
         const preview = page.getByRole('dialog', { name: '照片预览' });
         await preview.waitFor();
+        await preview.locator('img[src*="fresh=1"]').waitFor();
         assert.match(await preview.locator('img').getAttribute('src'), /1682\.jpg\?original=1&fresh=1$/);
         await preview.locator('img').evaluate(image => image.decode());
         assert.equal(await preview.locator('img').getAttribute('alt'), '编辑刚核实的活动现场画面');
         const info = preview.getByRole('button', { name: '显示信息', exact: true });
         if (await info.count()) await info.click();
         assert.deepEqual(await preview.locator('.viewer-metadata-source').allInnerTexts(), ['图注 · 人工编辑', '标签 · AI 生成']);
-        await page.screenshot({ path: path.join(output, `material-photo-${width}.png`) });
         await page.keyboard.press('Escape');
         await preview.waitFor({ state: 'hidden' });
         assert.ok(await source.evaluate(button => document.activeElement === button));
@@ -100,7 +100,14 @@ async function main() {
         assert.equal(await report.getByText('待复核的候选人物', { exact: true }).count(), 0);
         assert.equal(await page.evaluate(() => window.__materialReviewCalls), 2);
         if (width === 1440) assert.match(await page.getByRole('textbox', { name: '详细信息补充' }).inputValue(), /老师现场点评/);
-        await page.getByRole('button', { name: '生成初稿', exact: true }).click();
+        const generate = page.getByRole('button', { name: '生成初稿', exact: true });
+        await generate.click();
+        if (width === 390) {
+          await page.getByRole('alert').filter({ hasText: '现有图库材料不足以起稿' }).waitFor();
+          assert.equal(await page.getByRole('textbox', { name: '稿件标题', exact: true }).count(), 0);
+          await page.getByRole('textbox', { name: '详细信息补充', exact: true }).fill('学校举行学生实践交流，学生分享项目过程。');
+          await generate.click();
+        }
         await page.getByRole('textbox', { name: '稿件标题', exact: true }).waitFor();
         if (width === 1440) {
           await page.getByRole('button', { name: '补充材料 / 重新生成' }).click();
@@ -122,9 +129,9 @@ async function main() {
         const trialButton = page.getByRole('button', { name: '整篇试排', exact: true });
         const trial = page.getByRole('dialog', { name: '整篇试排', exact: true });
         await trialButton.click();
+        await trial.locator('article img').nth(1).waitFor();
         assert.match(await trial.locator('article').innerText(), /学生分享实践项目/);
         assert.equal(await trial.locator('article img').count(), 2);
-        await trial.screenshot({ path: path.join(output, 'article-trial-' + width + '.png') });
         await trial.getByRole('button', { name: '取消试排' }).click();
         assert.equal(await page.locator('#wxc-title-input').count(), 0);
         await trialButton.click();
@@ -160,6 +167,8 @@ async function main() {
         const back = page.getByRole('button', { name: '回到草稿库', exact: true });
         await back.click();
         await create.click();
+        // Returning to the library exposes the independently parked manual draft.
+        await discard.getByRole('button', { name: '不保存离开', exact: true }).click();
         await chooser.getByRole('button', { name: 'AI 工作流', exact: true }).click();
         assert.equal(await page.getByRole('textbox', { name: '详细信息补充', exact: true }).inputValue(), '');
         assert.equal(await page.getByRole('textbox', { name: '稿件标题', exact: true }).count(), 0);
@@ -194,15 +203,15 @@ async function main() {
         assert.deepEqual(await page.evaluate(() => JSON.parse(localStorage.getItem('wechat-composer-draft'))),
           { title: '旧版未保存推文', markdown: '保留旧版未保存的正文。' });
         assert.deepEqual(errors, []);
+        await afterLayout(page);
         assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1));
         console.log(JSON.stringify({ width, originalEntry: true, customSaved: true, aiWorkflow: true,
           independentDrafts: true, reloadAndReturn: true, legacyDraftRetained: true }));
       } catch (error) {
-        await page.screenshot({ path: path.join(output, `failure-${width}.png`), fullPage: true });
         console.error(JSON.stringify({ width, dialogs: await page.getByRole('dialog').allTextContents(), errors }));
         throw error;
       } finally { await context.close(); }
     }
-  } finally { await browser.close(); server.closeAllConnections(); await new Promise(resolve => server.close(resolve)); }
+  } finally { await close(); }
 }
 main().catch(error => { console.error(error); process.exitCode = 1; });

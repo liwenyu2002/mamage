@@ -7,6 +7,7 @@ const { chromium } = runtime('playwright');
 const sharp = runtime('sharp');
 const tone = require('../../server/lib/photo_tone/engine.mjs');
 const { createTonePreview } = require('./serve-photo-tone.cjs');
+const { fixtureDist, fixtureArtifacts } = require('./fixtures/offline-web.cjs');
 
 (async () => {
   let sourceBuffer;
@@ -23,15 +24,18 @@ const { createTonePreview } = require('./serve-photo-tone.cjs');
   // Explicit test geometry, not a new model inference or production face record.
   const faces = [{ left: 0.43, top: 0.34, width: 0.23, height: 0.18, normalized: true, score: 0.99 }];
   const fixture = await createTonePreview({ sourcePath: process.env.MAMAGE_TONE_TEST_PHOTO, sourceBuffer, faces, faceDelay: 100,
-    distDirectory: process.env.MAMAGE_TONE_QA_DIST });
+    distDirectory: fixtureDist('MAMAGE_TONE_QA_DIST') });
   await new Promise(resolve => fixture.server.listen(0, '127.0.0.1', resolve));
   const base = `http://127.0.0.1:${fixture.server.address().port}`;
-  const browser = await chromium.launch();
-  const output = path.resolve(__dirname, '../../../.local/tone-qa'); fs.mkdirSync(output, { recursive: true });
+  const browser = await chromium.launch({ args: [
+    '--disable-background-networking', '--proxy-server=http://127.0.0.1:9',
+    '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1',
+  ] });
+  const output = fixtureArtifacts('photo-tone');
   const results = [];
   try {
     for (const [width, height, dark] of [[1440, 960, false], [390, 844, true], [320, 640, false]]) {
-      const context = await browser.newContext({ viewport: { width, height }, hasTouch: width < 700, acceptDownloads: true });
+      const context = await browser.newContext({ viewport: { width, height }, hasTouch: width < 700, acceptDownloads: true, serviceWorkers: 'block' });
       try {
         await context.route('**/*', route => new URL(route.request().url()).origin === base ? route.continue() : route.abort());
         await context.addInitScript(dark => localStorage.setItem('mamage-viewer-appearance', JSON.stringify({ dark, blur: 20 })), dark);
@@ -78,7 +82,7 @@ const { createTonePreview } = require('./serve-photo-tone.cjs');
         assert.deepEqual(await beforeCanvas.evaluate(el => Array.from(el.getContext('2d').getImageData(0, 0, el.width, el.height).data).filter((_, i) => i % 1009 === 0)), neutral);
         const left = await beforeCanvas.boundingBox(), right = await canvas.boundingBox();
         assert.ok(left.width > 20 && right.width > 20 && left.x + left.width <= right.x + 1, 'Both images fit side by side');
-        await page.screenshot({ path: path.join(output, `dual-${width}.png`), animations: 'disabled' });
+        if (output) await page.screenshot({ path: path.join(output, `dual-${width}.png`), animations: 'disabled' });
         await panel.getByRole('button', { name: '双图对比', exact: true }).click(); await waitView('adjusted');
         const hold = panel.getByRole('button', { name: '按住看原图', exact: true });
         await hold.scrollIntoViewIfNeeded();
@@ -132,7 +136,7 @@ const { createTonePreview } = require('./serve-photo-tone.cjs');
         }
         assert.equal(new URL(page.url()).searchParams.get('photoId'), '11', 'Divider drag must not swipe to another photo');
         assert.equal(await page.locator('.viewer-slide.is-active img').getAttribute('alt'), fixture.photos[0].description || fixture.photos[0].title);
-        await page.screenshot({ path: path.join(output, `compare-${width}.png`), animations: 'disabled' });
+        if (output) await page.screenshot({ path: path.join(output, `compare-${width}.png`), animations: 'disabled' });
         await hold.focus(); await page.keyboard.down(' '); await waitView('original');
         await page.keyboard.up(' '); await waitView('split');
         await assertSplit(width < 700 ? 30 : draggedPercent);
@@ -175,7 +179,7 @@ const { createTonePreview } = require('./serve-photo-tone.cjs');
         assert.equal(fixture.photos[0].adjustments.skinBrightness, 30);
         assert.equal(fixture.photos[0].adjustments.skinSaturation, -25);
         await panel.getByRole('slider', { name: '肤色亮度', exact: true }).scrollIntoViewIfNeeded();
-        await page.screenshot({ path: path.join(output, `skin-${width}.png`), animations: 'disabled' });
+        if (output) await page.screenshot({ path: path.join(output, `skin-${width}.png`), animations: 'disabled' });
         await panel.locator('.tone-editor-body').evaluate(el => { el.scrollTop = 0; });
         await page.waitForTimeout(550);
         const bounds = await panel.evaluate(el => {
@@ -189,14 +193,15 @@ const { createTonePreview } = require('./serve-photo-tone.cjs');
           return r.top >= body.top && r.bottom <= body.bottom;
         });
         assert.ok(exposureVisible, `Exposure is visible without scrolling at ${width}x${height}`);
-        await page.screenshot({ path: path.join(output, `tone-${width}-${dark ? 'dark' : 'light'}.png`), animations: 'disabled' });
+        if (output) await page.screenshot({ path: path.join(output, `tone-${width}-${dark ? 'dark' : 'light'}.png`), animations: 'disabled' });
         if (width === 1440) {
           await panel.getByRole('spinbutton', { name: '曝光数值' }).fill('1');
           await waitTone({ ...values, exposure: 1 });
           const downloadEvent = page.waitForEvent('download');
           await page.getByRole('button', { name: '下载', exact: true }).click();
-          const download = await downloadEvent; await download.saveAs(path.join(output, 'current-adjustment.jpg'));
-          assert.ok((await sharp(path.join(output, 'current-adjustment.jpg')).metadata()).icc);
+          const download = await downloadEvent;
+          assert.ok((await sharp(await download.path()).metadata()).icc);
+          if (output) await download.saveAs(path.join(output, 'current-adjustment.jpg'));
           assert.equal(fixture.photos[0].adjustments.exposure, 0.7, 'Downloading a draft does not silently save it');
           page.once('dialog', dialog => dialog.accept());
           await page.reload();
@@ -216,7 +221,7 @@ const { createTonePreview } = require('./serve-photo-tone.cjs');
         results.push({ width, height, dark, renderMs, maxPixelError, browserErrors: errors.length });
       } finally { await context.close(); }
     }
-    fs.writeFileSync(path.join(output, 'results.json'), JSON.stringify(results, null, 2));
+    if (output) fs.writeFileSync(path.join(output, 'results.json'), JSON.stringify(results, null, 2));
     console.log(JSON.stringify(results, null, 2));
-  } finally { await browser.close(); await new Promise(resolve => fixture.server.close(resolve)); }
+  } finally { await browser.close(); fixture.server.closeAllConnections(); await new Promise(resolve => fixture.server.close(resolve)); }
 })().catch(error => { console.error(error); process.exitCode = 1; });

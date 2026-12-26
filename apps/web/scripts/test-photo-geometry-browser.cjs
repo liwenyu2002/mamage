@@ -1,5 +1,5 @@
 const assert = require('node:assert/strict');
-const fs = require('node:fs');
+const { fixtureDist, fixtureArtifacts } = require('./fixtures/offline-web.cjs');
 const path = require('node:path');
 const { createRequire } = require('node:module');
 const runtime = createRequire(path.resolve(__dirname, '../../server/package.json'));
@@ -16,11 +16,11 @@ const { createTonePreview } = require('./serve-photo-tone.cjs');
     pixels[i] = x * 240 / width; pixels[i + 1] = y * 240 / height; pixels[i + 2] = 60;
   }
   const sourceBuffer = await sharp(pixels, { raw: { width, height, channels: 3 } }).png().toBuffer();
-  const fixture = await createTonePreview({ sourceBuffer });
+  const fixture = await createTonePreview({ sourceBuffer, distDirectory: fixtureDist('MAMAGE_TONE_QA_DIST') });
   await new Promise(resolve => fixture.server.listen(0, '127.0.0.1', resolve));
   const base = `http://127.0.0.1:${fixture.server.address().port}`;
   const browser = await chromium.launch();
-  const output = path.resolve(__dirname, '../../../.local/tone-qa'); fs.mkdirSync(output, { recursive: true });
+  const output = fixtureArtifacts('crop');
   try {
     for (const viewport of [{ width: 1440, height: 960 }, { width: 390, height: 844 }, { width: 320, height: 640 }]) {
       fixture.photos[0].adjustments = null;
@@ -54,7 +54,7 @@ const { createTonePreview } = require('./serve-photo-tone.cjs');
         const angle = panel.getByRole('spinbutton', { name: '旋转角度数值' });
         await angle.fill('12.5'); await angle.blur();
         await panel.getByRole('button', { name: '4:3', exact: true }).click();
-        await page.screenshot({ path: path.join(output, `crop-${viewport.width}.png`), animations: 'disabled' });
+        if (output) await page.screenshot({ path: path.join(output, `crop-${viewport.width}.png`), animations: 'disabled' });
         const bounds = await canvas.boundingBox(), panelBounds = await panel.boundingBox();
         assert.ok(bounds.width > 20 && bounds.height > 20 && bounds.x >= -1 && bounds.y >= -1);
         if (viewport.width < 700) assert.ok(bounds.y + bounds.height <= panelBounds.y + 1, 'Crop canvas never hides under the editor');

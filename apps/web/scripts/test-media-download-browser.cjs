@@ -3,7 +3,9 @@ const assert = require('node:assert/strict');
 const { createRequire } = require('node:module');
 const runtime = createRequire(path.resolve(__dirname, '../../server/package.json'));
 const { chromium } = runtime('playwright'), sharp = runtime('sharp');
-const dist = process.env.MAMAGE_MEDIA_QA_DIST || path.resolve(__dirname, '../dist');
+const { fixtureDist, fixtureArtifacts } = require('./fixtures/offline-web.cjs');
+const dist = fixtureDist('MAMAGE_MEDIA_QA_DIST');
+const output = fixtureArtifacts('media-download');
 
 (async () => {
   const image = await sharp({ create: { width: 480, height: 320, channels: 3, background: '#83aca2' } }).jpeg().toBuffer();
@@ -31,21 +33,28 @@ const dist = process.env.MAMAGE_MEDIA_QA_DIST || path.resolve(__dirname, '../dis
   });
   await new Promise(resolve => storage.listen(0, '127.0.0.1', resolve));
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
-  const base = `http://127.0.0.1:${server.address().port}`, storageBase = `http://127.0.0.1:${storage.address().port}`, browser = await chromium.launch();
+  const base = `http://127.0.0.1:${server.address().port}`, storageBase = `http://127.0.0.1:${storage.address().port}`;
+  let browser;
   const results = [];
   try {
+    browser = await chromium.launch({ args: [
+      '--disable-background-networking', '--proxy-server=http://127.0.0.1:9',
+      '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1',
+    ] });
     const cases = process.env.MAMAGE_MEDIA_QA_RED ? [{ kind: 'single-video', width: 1440, mode: 'denied' }]
       : ['single-video', 'single-photo', 'poster-video', 'camera-mov'].flatMap(kind => [1440, 390].map(width => ({ kind, width, mode: 'denied' })))
         .concat(['working', 'cors', 'refresh', 'preflight', 'eligibility'].map((mode, i) => ({ kind: 'single-video', width: i % 2 ? 390 : 1440, mode })));
     for (const { kind, width, mode } of cases) {
-      const context = await browser.newContext({ viewport: { width, height: 960 }, acceptDownloads: true });
+      const context = await browser.newContext({ viewport: { width, height: 960 }, acceptDownloads: true, serviceWorkers: 'block' });
+      await context.route('**/*', route => [base, storageBase].includes(new URL(route.request().url()).origin)
+        ? route.continue() : route.abort());
       await context.addInitScript(() => {
         localStorage.setItem('mamage_jwt_token', 'isolated-download-fixture'); window.__downloadTargets = []; window.__downloadOrigins = [];
         document.addEventListener('click', event => { const a = event.target.closest?.('a'); if (a?.download) { window.__downloadTargets.push(a.target); window.__downloadOrigins.push(new URL(a.href).origin); } }, true);
       });
-      const photos = [11].map((id, i) => ({
-        id, projectId: 9001, type: kind === 'single-video' || (kind === 'mixed' && i === 0) ? 'video' : 'normal',
-        url: `/api/image/original-${id}.${kind === 'single-video' || (kind === 'mixed' && i === 0) ? 'mp4' : 'jpg'}?ma=expired-fixture`,
+      const photos = [11].map(id => ({
+        id, projectId: 9001, type: kind === 'single-video' ? 'video' : 'normal',
+        url: `/api/image/original-${id}.${kind === 'single-video' ? 'mp4' : 'jpg'}?ma=expired-fixture`,
         thumbUrl: '/api/image/thumb.jpg', title: '下载验收', photographerId: 7, aiStatus: 'done',
       }));
       if (kind === 'poster-video') photos[0].playbackUrl = '/api/image/interview.mp4?ma=expired-fixture';
@@ -55,6 +64,7 @@ const dist = process.env.MAMAGE_MEDIA_QA_DIST || path.resolve(__dirname, '../dis
       const apiCalls = []; let eligibilityCalls = 0, signatureCalls = 0;
       await context.route('**/api/**', async route => {
         const req = route.request(), url = new URL(req.url()), p = url.pathname; apiCalls.push(p);
+        if (url.origin !== base) return route.fallback();
         if (p.startsWith('/api/image/')) {
           if (req.isNavigationRequest()) return route.continue();
           return route.fulfill({ contentType: 'image/jpeg', body: image });
@@ -112,9 +122,10 @@ const dist = process.env.MAMAGE_MEDIA_QA_DIST || path.resolve(__dirname, '../dis
       if (mode === 'refresh') assert.equal(signatureCalls, 2);
       results.push({ kind, width, mode, popups: popups.length, files: downloads.length, direct: expectsDirect, passed: true }); await context.close();
     }
+    if (output) fs.writeFileSync(path.join(output, 'results.json'), JSON.stringify(results, null, 2));
     console.log(JSON.stringify(results));
   } finally {
-    await browser.close(); server.closeAllConnections(); storage.closeAllConnections();
+    await browser?.close(); server.closeAllConnections(); storage.closeAllConnections();
     await new Promise(resolve => server.close(resolve)); await new Promise(resolve => storage.close(resolve));
   }
 })().catch(error => { console.error(error); process.exitCode = 1; });
