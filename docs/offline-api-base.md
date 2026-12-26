@@ -1,6 +1,6 @@
 # 离线 API 基础镜像与中文字幕验收
 
-旧学校 API 基础镜像可能在 `check-api-base.cjs before` 阶段因 `Dockerfile.api changed` 被拒绝。当前配方新增了 fontconfig、Noto CJK 和 libass 能力检查。旧镜像的构建配方摘要保留原值。配方匹配也只证明构建输入匹配，实际字形仍须用镜像内的 FFmpeg 烧录并解码核验。
+旧学校固定底座若使用仓库记录的旧配方，会在 `check-api-base.cjs before` 阶段报 `Dockerfile.api changed`，早于 npm 和字幕预检。当前普通底座配方安装 fontconfig、Noto CJK，并检查 FFmpeg 的 libass 字幕滤镜。新兼容底座继承这些文件和 `/opt/playwright`，再加上针对基线 x86-64 编译的 libvips、libheif 和 Sharp 扩展。兼容底座保存两份配方供刷新核对。实际字形须用镜像内的 FFmpeg 烧录并解码验收。
 
 `Dockerfile.api.refresh` 保留配方、原生依赖锁、Sharp 和 Playwright 浏览器预检。随后以 API 用户运行断网的中文字幕预检，最后在 npm 整理后再次核对原生运行时。字幕探针使用合成的「一、十、三」，检查字形笔画及烧录后的视频流。
 
@@ -53,7 +53,9 @@ docker run --rm --network none --read-only --tmpfs /tmp:mode=1777,size=256m \
   --cap-drop ALL --entrypoint node "mamage-api:offline-proof-${revision}" scripts/verify_container_runtime.js
 ```
 
-出现 `ENOTCACHED` 时，先用同一候选 lockfile 在获准构建机准备并重新验证对应完整底座。真实发布脚本仍使用既有刷新入口，当前未传 `API_REFRESH_OFFLINE`。上面的额外验收用断网构建和 npm 严格离线模式检验底座是否自给。任何配方、运行时、锁文件或中文字幕验收失败都应阻止使用该底座。
+离线刷新复用底座的 `node_modules`，按候选 lockfile 整理纯 JS 依赖。新增的必需包若未安装且缓存缺少对应 tarball，npm 严格离线模式会报 `ENOTCACHED`。出现该错误时，先用候选 lockfile 在获准构建机准备完整底座，再复跑验证。涉及 Sharp、Playwright 或其他受保护原生依赖的锁变更，须走完整基座构建。
+
+上面的额外验收同时使用 `--network=none` 和 `API_REFRESH_OFFLINE=1`。正式发布脚本沿用原刷新入口，当前未传离线参数。配方、运行时、锁文件或中文字幕验收失败时应停止使用该底座。
 
 ## 交付与可信摘要
 
@@ -74,4 +76,4 @@ sha256sum api-base.tar > api-base.tar.sha256
 
 - 先按实际文件系统检查 Docker 根、构建工作区和归档目录的剩余空间。兼容编译期间要同时容纳普通镜像、原生编译中间产物、兼容镜像及导出 tar。接收方同时预留 tar、解包和加载层的空间。
 - 发布侧 `build-budget.json` 区分刷新、冷构建和兼容编译，并分别保留 1、5、12 GiB 构建工作空间，另计镜像估算、兼容中间镜像、K3s 内容与解包副本、数据库快照和每个文件系统的余量。共盘合计。失败重试以当前剩余空间计算，参考已记录产物大小。构建之后仍按实际镜像大小复核。归档传输空间须在发布预算之外单独纳入它所在的文件系统。
-- 可先在 CI 增补 `node --test deploy/docker/check-api-base.test.cjs`。现有 Containers 工作流可在其 API 普通和兼容镜像构建后各加一个断网刷新步骤，并复用上述只读容器验收。兼容 job 保持单独的受限 CPU 验收。单测与隔离验证均只产生验收证据，pin 交接单独审核。
+- Containers 的普通 API 任务运行离线单测、同锁断网刷新和缺包负例。手动开启 `compatibility` 的任务额外用新兼容底座完成同锁断网刷新，检查刷新的字幕和原生编解码，并用该底座跑缺包负例。负例仅在临时上下文加一个缺失的必需纯 JS 依赖，要求 npm 对该 tarball 报 `ENOTCACHED`。配方不匹配、构建网络错误或任意其他失败都无法使负例通过。目标级 CPU 验收和固定摘要交接由单独流程完成。

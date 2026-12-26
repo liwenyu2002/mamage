@@ -25,6 +25,9 @@ jobs:
         component: [api, web]
     steps:
       - uses: actions/checkout@v4
+      - name: Test offline API refresh fixtures
+        if: matrix.component == 'api'
+        run: node --test deploy/docker/check-api-base.test.cjs
       - name: Build Linux image without publishing
         run: docker build -f deploy/docker/Dockerfile.${{ matrix.component }} -t mamage-${{ matrix.component }}:test .
       - name: Check API native and browser dependencies
@@ -34,7 +37,7 @@ jobs:
       - name: Verify an offline API refresh from this build
         if: matrix.component == 'api'
         run: |
-          docker build --network=none -f deploy/docker/Dockerfile.api.refresh \
+          docker build --pull=false --network=none -f deploy/docker/Dockerfile.api.refresh \
             --build-arg API_IMAGE=mamage-api:test --build-arg API_REFRESH_OFFLINE=1 -t mamage-api:refresh-test .
           docker run --rm --network none --read-only --tmpfs /tmp --cap-drop ALL \
             --entrypoint node mamage-api:refresh-test scripts/verify_container_runtime.js
@@ -50,6 +53,36 @@ jobs:
           docker run --rm --network none --read-only --tmpfs /tmp --cap-drop ALL --entrypoint node mamage-api:compat-test scripts/test_compatible_image_runtime.js
           docker run --rm --network none --read-only --tmpfs /tmp --cap-drop ALL --entrypoint node mamage-api:compat-test scripts/verify_container_runtime.js
           docker run --rm --network none --read-only --tmpfs /tmp --cap-drop ALL --entrypoint node mamage-api:compat-test scripts/test_migration_files.js
+      - name: Verify an offline API refresh from the compatible base
+        if: matrix.component == 'api' && inputs.compatibility
+        run: |
+          docker build --pull=false --network=none -f deploy/docker/Dockerfile.api.refresh \
+            --build-arg API_IMAGE=mamage-api:compat-test --build-arg API_REFRESH_OFFLINE=1 -t mamage-api:compat-refresh-test .
+          docker run --rm --network none --read-only --tmpfs /tmp --cap-drop ALL \
+            --entrypoint node mamage-api:compat-refresh-test scripts/verify_container_runtime.js
+          docker run --rm --network none --read-only --tmpfs /tmp --cap-drop ALL \
+            --entrypoint node mamage-api:compat-refresh-test scripts/test_compatible_image_runtime.js
+      - name: Reject an uncached npm overlay dependency during offline refresh
+        if: matrix.component == 'api'
+        env:
+          REFRESH_BASE: ${{ inputs.compatibility && 'mamage-api:compat-test' || 'mamage-api:test' }}
+        run: |
+          stage="$(mktemp -d)"
+          trap 'rm -rf -- "$stage"' EXIT
+          node deploy/docker/offline-refresh-fixture.cjs "$stage/context"
+          if docker build --pull=false --network=none --progress=plain \
+            --build-arg "API_IMAGE=$REFRESH_BASE" --build-arg API_REFRESH_OFFLINE=1 \
+            -f "$stage/context/deploy/docker/Dockerfile.api.refresh" "$stage/context" >"$stage/build.log" 2>&1; then
+            cat "$stage/build.log"
+            echo 'Offline refresh unexpectedly installed an uncached dependency' >&2
+            exit 1
+          fi
+          if ! grep -Eq 'npm (error|ERR!) code ENOTCACHED' "$stage/build.log" ||
+            ! grep -Fq 'https://registry.invalid/mamage-ci-offline-overlay-probe-1.0.0.tgz' "$stage/build.log"; then
+            cat "$stage/build.log"
+            echo 'Expected npm to reject the fixture dependency with ENOTCACHED' >&2
+            exit 1
+          fi
   compatible-database:
     if: github.event_name == 'workflow_dispatch' && inputs.compatibility
     runs-on: ubuntu-latest
