@@ -105,18 +105,24 @@ async function buildRenderSpec(project, assetRows, options = {}) {
     error.code = 'NO_RENDERABLE_CLIPS';
     throw error;
   }
-  const audioClips = trackClips(project, 'audio').map(clip => {
+  let silentGalleryAudioClips = 0;
+  const audioClips = trackClips(project, 'audio').flatMap(clip => {
     const requestedId = String(clip.assetId || clip.asset_id || sourceAliases.get(String(clip.sourceId)) || clip.sourceId || '');
     const asset = assets.get(requestedId);
     if (!asset?.storage_path || !fs.existsSync(asset.storage_path)) throw new Error('音频片段的素材不可用');
-    if (!Number(asset.has_audio)) throw new Error('选取的素材没有音轨');
+    if (!Number(asset.has_audio)) {
+      // Old drafts may already contain an A1 clip from before gallery audio was verified.
+      if (asset.source_kind !== 'production' || asset.has_audio !== 0) throw new Error('选取的素材没有音轨');
+      silentGalleryAudioClips++;
+      return [];
+    }
     const duration = Number(asset.duration_seconds) || 0;
     const inPoint = clamp(clip.inPoint !== undefined ? clip.inPoint : clip.start, 0, duration);
     const outPoint = clamp(clip.outPoint !== undefined ? clip.outPoint : clip.end, inPoint, duration);
     if (outPoint - inPoint < 0.08) throw new Error('音频片段的有效时长不足 0.08 秒');
-    return { asset, inPoint, outPoint, timelineStart: Math.max(0, Number(clip.timelineStart) || 0), volume: clamp(clip.volume === undefined ? 0.35 : clip.volume, 0, 4) };
+    return [{ asset, inPoint, outPoint, timelineStart: Math.max(0, Number(clip.timelineStart) || 0), volume: clamp(clip.volume === undefined ? 0.35 : clip.volume, 0, 4) }];
   });
-  return { clips, audioClips, canvas: videoCanvas(project, options) };
+  return { clips, audioClips, silentGalleryAudioClips, canvas: videoCanvas(project, options) };
 }
 
 function srtTime(totalMs) {
@@ -160,7 +166,7 @@ async function hardCaptionFilter(content) {
 }
 
 async function renderProject({ project, assetRows, outputPath, options = {}, onProgress, signalRef }) {
-  const { clips, audioClips, canvas } = await buildRenderSpec(project, assetRows, options);
+  const { clips, audioClips, silentGalleryAudioClips, canvas } = await buildRenderSpec(project, assetRows, options);
   fs.mkdirSync(path.dirname(outputPath), { recursive: true });
   const args = ['-hide_banner', '-y'];
   clips.forEach((clip) => {
@@ -289,7 +295,7 @@ async function renderProject({ project, assetRows, outputPath, options = {}, onP
   } finally {
     if (captionDir) await fs.promises.rm(captionDir, { recursive: true, force: true }).catch(() => {});
   }
-  return { outputPath, duration: expectedDuration, canvas, captionsBurned, captionWarning };
+  return { outputPath, duration: expectedDuration, canvas, captionsBurned, captionWarning, silentGalleryAudioClips };
 }
 
 module.exports = { probeVideo, renderProject, buildRenderSpec, normalizeProjectClips };

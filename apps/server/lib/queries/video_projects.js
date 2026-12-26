@@ -215,13 +215,13 @@ async function setAssetProbe(db, { id, userId, metadata }) {
 module.exports.setAssetProbe = setAssetProbe;
 
 /** 生产素材（相册视频）按组织范围取原片和播放代理 */
-async function findProductionVideoSources(db, { photoIds, orgClause, params }) {
+async function findProductionVideoSources(db, { photoIds, orgId }) {
   const [rows] = await db.query(
     `SELECT p.id, p.url, p.playback_url, p.title, p.type
        FROM photos p
       WHERE p.id IN (${photoIds.map(() => '?').join(',')})
-        AND ${orgClause}
-        AND ${VIDEO_MEDIA_SQL}`, params);
+        AND p.organization_id <=> ?
+        AND ${VIDEO_MEDIA_SQL}`, [...photoIds, orgId]);
   return rows || [];
 }
 

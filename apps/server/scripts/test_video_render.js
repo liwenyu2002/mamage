@@ -26,6 +26,30 @@ function peakBetween(samples, start, end) {
   return peak;
 }
 
+test('export keeps a silent gallery picture from an old draft with an invalid A1 clip', async t => {
+  const dir = workDir(t);
+  const input = path.join(dir, 'silent-gallery.mp4');
+  const outputPath = path.join(dir, 'gallery-export.mp4');
+  execFileSync(ffmpeg, ['-v', 'error', '-f', 'lavfi', '-i', 'color=green:s=128x72:d=1',
+    '-c:v', 'libx264', '-preset', 'ultrafast', input], { timeout: 10000 });
+  const params = {
+    project: {
+      clips: [{ sourceId: 'gallery', inPoint: 0, outPoint: 1 }],
+      audioClips: [{ sourceId: 'gallery', inPoint: 0, outPoint: 1 }],
+    },
+    assetRows: [{ id: 'gallery', storage_path: input, duration_seconds: 1, has_audio: 0, source_kind: 'production' }],
+    outputPath, options,
+  };
+  const result = await renderProject(params);
+  assert.equal(result.silentGalleryAudioClips, 1);
+  assert.equal(params.project.audioClips.length, 1, 'render does not change the old draft');
+  assert.equal((await probeVideo(outputPath)).duration, 1);
+  const pixel = execFileSync(ffmpeg, ['-v', 'error', '-i', outputPath, '-map', '0:v:0',
+    '-vf', 'crop=2:2:159:159', '-frames:v', '1', '-pix_fmt', 'rgb24', '-f', 'rawvideo', 'pipe:1'], { timeout: 10000 });
+  assert.ok(pixel[1] > pixel[0] + 80 && pixel[1] > pixel[2] + 80, 'the original green picture remains');
+  await assert.rejects(renderProject({ ...params, assetRows: [{ ...params.assetRows[0], source_kind: undefined }] }), /没有音轨/);
+});
+
 test('main and A1 audio keep a late source start after trimming, speed and timeline placement', async t => {
   const dir = workDir(t);
   const input = path.join(dir, 'delayed-audio.mkv');

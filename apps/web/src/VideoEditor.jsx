@@ -686,25 +686,25 @@ function ScopedVideoEditor({ userId, workspaceId, IncomingPublication, incoming,
   const addSelectedSourceAsAudio = React.useCallback(async () => {
     const source = sources.find((item) => item.id === selectedSourceId);
     if (!source) return Toast.warning('请先在媒体区选择一个素材');
-    let hasAudio = source.hasAudio;
-    if (source.assetId) {
-      const signal = workSignal();
-      const pending = { signal, sourceId: source.id };
-      setAudioProbe(pending);
-      try {
-        hasAudio = await probeVideoAssetAudio(source.assetId, { headers: scopeHeaders, signal });
-        if (signal.aborted || !sourcesRef.current.some(item => item.id === source.id && item.assetId === source.assetId)) return;
-        if (typeof hasAudio !== 'boolean') return Toast.warning('暂时无法确认此素材的音轨，请稍后重试');
-      } catch {
-        if (!signal.aborted) Toast.warning('暂时无法确认此素材的音轨，请稍后重试');
-        return;
-      } finally {
-        setAudioProbe(current => current === pending ? null : current);
-      }
-    } else if (!source.productionPhotoId) {
+    const { assetId, productionPhotoId } = source;
+    if (!assetId && !productionPhotoId) {
       return Toast.warning('请先确认素材已上传，再添加音轨');
     }
-    if (hasAudio === false) return Toast.warning('这个素材没有音频轨');
+    const signal = workSignal();
+    const pending = { signal };
+    setAudioProbe(pending);
+    try {
+      const hasAudio = await probeVideoAssetAudio({ assetId, productionPhotoId }, { headers: scopeHeaders, signal });
+      if (signal.aborted || !sourcesRef.current.some(item => item.id === source.id &&
+        item.assetId === assetId && item.productionPhotoId === productionPhotoId)) return;
+      if (hasAudio === false) return Toast.warning('这个素材没有音频轨');
+      if (hasAudio !== true) return Toast.warning('暂时无法确认此素材的音轨，请稍后重试');
+    } catch {
+      if (!signal.aborted) Toast.warning('暂时无法确认此素材的音轨，请稍后重试');
+      return;
+    } finally {
+      setAudioProbe(current => current === pending ? null : current);
+    }
     pushHistory();
     setAudioClips((previous) => [...previous, {
       id: uid('audio'), sourceId: source.id, assetId: source.assetId,

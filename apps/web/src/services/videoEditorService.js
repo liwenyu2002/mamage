@@ -17,9 +17,10 @@ async function listVideoAssets(headers, { signal } = {}) {
   return videoRequest('/video-projects/assets', { headers, signal });
 }
 
-export async function probeVideoAssetAudio(assetId, { headers, signal } = {}) {
+export async function probeVideoAssetAudio({ assetId, productionPhotoId }, { headers, signal } = {}) {
   const { hasAudio } = await videoRequest('/video-projects/assets', {
-    data: { probeAudioFor: assetId }, headers, signal, cache: 'no-store', timeoutMs: 12000,
+    data: productionPhotoId ? { probeGalleryAudioFor: productionPhotoId } : { probeAudioFor: assetId },
+    headers, signal, cache: 'no-store', timeoutMs: 12000,
   });
   return hasAudio;
 }

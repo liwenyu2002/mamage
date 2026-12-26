@@ -165,18 +165,70 @@ const renderDto = (row) => ({
   createdAt: row.created_at, startedAt: row.started_at, finishedAt: row.finished_at,
 });
 
+function galleryVideoPaths(photo) {
+  return {
+    storage_path: photo?.url || photo?.playback_url,
+    usesPlaybackProxy: !photo?.url,
+    playbackPath: photo?.url && photo.playback_url !== photo.url ? photo.playback_url : null,
+  };
+}
+
+function isMissingVideoObject(error) {
+  return error?.name === 'NoSuchKey' || error?.name === 'NotFound' || error?.$metadata?.httpStatusCode === 404;
+}
+
+async function probeAssetAudio(asset, timeout) {
+  const input = await videoStorage.analysisInput(asset, { expires: 60 });
+  const metadata = await probeVideo(input, { timeout });
+  if (!metadata.width || !metadata.height) throw new Error('VIDEO_TRACK_UNVERIFIED');
+  return metadata.hasAudio;
+}
+
+async function probeGalleryAudio(asset) {
+  if (!asset.playbackPath) return probeAssetAudio(asset, 8000);
+  try {
+    return await probeAssetAudio(asset, 4000);
+  } catch (error) {
+    // Only inspect the proxy when the original is confirmed missing, just like export.
+    if (path.isAbsolute(asset.storage_path) && fs.existsSync(asset.storage_path)) throw error;
+    let missing = isMissingVideoObject(error);
+    if (!missing) {
+      try {
+        await cosStorage.headObject(asset.storage_path, { signal: AbortSignal.timeout(1200) });
+      } catch (headError) {
+        missing = isMissingVideoObject(headError);
+      }
+    }
+    if (!missing) throw error;
+    return probeAssetAudio({ ...asset, storage_path: asset.playbackPath }, 4000);
+  }
+}
+
 router.get('/assets', requirePermission('ai.generate'), async (req, res) => {
   try {
-    const scope = workspaceUnitScope(await resolveWorkspace(req));
-    if (req.query.probeAudioFor !== undefined) {
-      const id = req.query.probeAudioFor;
-      if (typeof id !== 'string' || !/^\d{1,20}$/.test(id)) return res.status(400).json({ error: 'INVALID_VIDEO_ASSET_ID' });
-      const asset = await videoDao.findAsset(pool, { id, userId: req.user.id, scope });
-      if (!asset) return res.status(404).json({ error: 'VIDEO_ASSET_NOT_FOUND' });
+    const workspace = await resolveWorkspace(req);
+    const scope = workspaceUnitScope(workspace);
+    const { probeAudioFor, probeGalleryAudioFor } = req.query;
+    if (probeAudioFor !== undefined || probeGalleryAudioFor !== undefined) {
+      const gallery = probeGalleryAudioFor !== undefined;
+      const id = gallery ? probeGalleryAudioFor : probeAudioFor;
+      if (typeof id !== 'string' || !/^\d{1,20}$/.test(id) ||
+        (gallery && (probeAudioFor !== undefined || !Number.isSafeInteger(Number(id)) || Number(id) < 1))) {
+        return res.status(400).json({ error: 'INVALID_VIDEO_ASSET_ID' });
+      }
+      let asset;
+      if (gallery) {
+        const photoIds = [Number(id)];
+        await requirePhotosAccess(req, photoIds, 'read');
+        const [photo] = await videoDao.findProductionVideoSources(pool, { photoIds, orgId: workspace.orgId });
+        asset = { id, ...galleryVideoPaths(photo) };
+      } else {
+        asset = await videoDao.findAsset(pool, { id, userId: req.user.id, scope });
+      }
+      if (!asset?.storage_path) return res.status(404).json({ error: 'VIDEO_ASSET_NOT_FOUND' });
       try {
-        const input = await videoStorage.analysisInput(asset, { expires: 60 });
-        const metadata = await probeVideo(input, { timeout: 8000 });
-        if (metadata.width && metadata.height) return res.json({ hasAudio: metadata.hasAudio });
+        const hasAudio = gallery ? await probeGalleryAudio(asset) : await probeAssetAudio(asset, 8000);
+        return res.json({ hasAudio });
       } catch {
         // A failed or timed-out probe is not evidence that the file is silent.
       }
@@ -475,10 +527,7 @@ async function loadProductionRenderAssets(project, projectRow, userId) {
     }, photoIds, 'read');
   }
   const orgId = projectRow.org_id === null || projectRow.org_id === undefined ? null : Number(projectRow.org_id);
-  const orgClause = orgId === null ? 'p.organization_id IS NULL' : 'p.organization_id = ?';
-  const params = [...photoIds];
-  if (orgId !== null) params.push(orgId);
-  const rows = await videoDao.findProductionVideoSources(pool, { photoIds, orgClause, params });
+  const rows = await videoDao.findProductionVideoSources(pool, { photoIds, orgId });
   const byId = new Map(rows.map((row) => [String(row.id), row]));
   const assets = [];
   for (const source of sources) {
@@ -492,9 +541,7 @@ async function loadProductionRenderAssets(project, projectRow, userId) {
     assets.push({
       id: String(source.id),
       name: String(photo.title || source.name || `视频 ${photo.id}`).slice(0, 255),
-      storage_path: photo.url || photo.playback_url,
-      usesPlaybackProxy: !photo.url,
-      playbackPath: photo.playback_url && photo.playback_url !== photo.url ? photo.playback_url : null,
+      ...galleryVideoPaths(photo),
       mime_type: normalizeVideoMime(source.type, photo.title) || 'video/mp4',
       file_size: Number(source.size) || 0,
       duration_seconds: Number(source.duration) || 0,
@@ -515,8 +562,7 @@ async function materializeRenderAssets(assets, workDir, userId, signalRef) {
     try {
       localPath = await videoStorage.materializeAsset(asset, workDir);
     } catch (error) {
-      const missing = error?.name === 'NoSuchKey' || error?.name === 'NotFound' || error?.$metadata?.httpStatusCode === 404;
-      if (signalRef.canceled || !missing || !asset.playbackPath || usesPlaybackProxy) throw error;
+      if (signalRef.canceled || !isMissingVideoObject(error) || !asset.playbackPath || usesPlaybackProxy) throw error;
       localPath = await videoStorage.materializeAsset({ ...asset, id: `proxy-${asset.id}`, storage_path: asset.playbackPath }, workDir);
       usesPlaybackProxy = true;
     }
@@ -603,6 +649,7 @@ async function runRender({ jobId, userId, projectRow, projectId, options }) {
     }
     const stage = ['导出完成',
       localAssets.some(asset => asset.usesPlaybackProxy) && '部分原片不可用，使用播放代理',
+      render.silentGalleryAudioClips > 0 && `已跳过 ${render.silentGalleryAudioClips} 段无声相册 A1`,
       render.captionWarning || (render.captionsBurned && '字幕已烧录，可选字幕轨已保留'),
     ].filter(Boolean).join(' · ');
     const completed = await videoDao.completeRenderJob(pool, { jobId, status: 'completed', stage, outputPath: stored.key });

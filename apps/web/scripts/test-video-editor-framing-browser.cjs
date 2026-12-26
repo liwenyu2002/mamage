@@ -174,6 +174,8 @@ test('editor exports mixed album footage and recovers playback and separate plat
     const errors = [], publicationChunks = [], savedPayloads = [];
     let playbackReady = false, albumPlaybackReady = false, savedProject, exportOptions;
     const audioProbeInputs = [null, portraitFile, videoFile];
+    const galleryAudioProbes = [];
+    const galleryFiles = new Map([['21', videoFile], ['22', portraitFile]]);
     page.on('pageerror', error => errors.push(error.message));
     await page.route('**/*', async route => {
       const url = new URL(route.request().url());
@@ -195,6 +197,12 @@ test('editor exports mixed album footage and recovers playback and separate plat
         return input
           ? route.fulfill({ json: { hasAudio: (await probeVideo(input)).hasAudio } })
           : route.fulfill({ status: 422, json: { error: 'VIDEO_AUDIO_UNVERIFIED' } });
+      }
+      if (url.pathname === '/api/video-projects/assets' && url.searchParams.has('probeGalleryAudioFor')) {
+        const photo = url.searchParams.get('probeGalleryAudioFor');
+        galleryAudioProbes.push(photo);
+        assert.equal(route.request().headers()['x-mamage-unit-id'], '15');
+        return route.fulfill({ json: { hasAudio: (await probeVideo(galleryFiles.get(photo))).hasAudio } });
       }
       if (url.pathname === '/api/video-projects/assets') return route.fulfill({ json: {
         assets: playbackReady ? [{ id: '8', assetId: '8', url: '/ready.webm' }] : [],
@@ -223,9 +231,10 @@ test('editor exports mixed album footage and recovers playback and separate plat
         exportOptions = route.request().postDataJSON();
         const result = await renderProject({
           project: savedProject, outputPath, options: exportOptions,
-          assetRows: [videoFile, portraitFile].map((storage_path, index) => ({
-            id: 'production-42-' + (21 + index), storage_path, duration_seconds: 3, has_audio: 0,
-          })),
+          assetRows: await Promise.all([...galleryFiles].map(async ([id, storage_path]) => ({
+            id: 'production-42-' + id, storage_path, duration_seconds: 3, has_audio: Number((await probeVideo(storage_path)).hasAudio),
+            source_kind: 'production',
+          }))),
         });
         return route.fulfill({ json: { job: { id: '1', status: 'completed', progress: 100, outputUrl: '/album-portrait.mp4',
           stage: result.captionWarning || '字幕已烧录，可选字幕轨已保留',
@@ -428,6 +437,15 @@ test('editor exports mixed album footage and recovers playback and separate plat
     assert.equal(await page.locator('.ve-media-card').count(), 2, 'still photos are excluded from the video timeline');
     await page.getByRole('button', { name: /现场横拍/ }).dblclick();
     await page.getByRole('button', { name: /现场竖拍/ }).dblclick();
+    assert.deepEqual(galleryAudioProbes, [], 'loading the album and adding V1 clips do not probe audio');
+    await addAudio.click();
+    await page.getByText('这个素材没有音频轨', { exact: true }).waitFor();
+    assert.equal(await audioTrack.count(), 0);
+    await page.getByRole('button', { name: /现场竖拍.*00:00 到/ }).waitFor();
+    await page.locator('.ve-media-card').filter({ hasText: '现场横拍' }).click();
+    await addAudio.click();
+    await audioTrack.filter({ hasText: '现场横拍' }).waitFor();
+    assert.deepEqual(galleryAudioProbes, ['22', '21']);
     await page.getByRole('button', { name: '9:16', exact: true }).click();
     await page.getByLabel('画面构图').selectOption('cover');
     await page.getByPlaceholder(/添加字幕/).fill('现场采访：原话字幕');
@@ -437,6 +455,7 @@ test('editor exports mixed album footage and recovers playback and separate plat
     await burnCaptions.check();
     await page.getByRole('button', { name: 'FFmpeg 导出' }).click();
     await page.getByRole('link', { name: '下载 MP4' }).waitFor();
+    assert.deepEqual(savedProject.tracks.find(track => track.id === 'A1').clips.map(clip => clip.sourceId), ['production-42-21']);
     assert.equal(exportOptions.burnCaptions, true);
     await page.getByText(/已保留.*字幕轨|字幕已烧录/).waitFor();
     const exported = JSON.parse(execFileSync(process.env.FFPROBE_PATH || 'ffprobe', [
