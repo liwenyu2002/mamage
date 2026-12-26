@@ -134,21 +134,35 @@ async function findPhotoForDisplay(db, photoId, { workspace, projectId, unitId }
   return rows?.[0];
 }
 
-/** 取照片原始文件行（同组织范围）；photoId 为空或跨组织时返回 null */
+// A photo-level share authorizes delivery, but attached rows must still
+// agree with their current album's organization and owning workspace.
+const PHOTO_SOURCE_ALBUM_JOIN = `LEFT JOIN projects pr ON pr.id = p.project_id
+  AND pr.organization_id <=> p.organization_id AND pr.unit_id <=> p.unit_id`;
+const PHOTO_SOURCE_ALBUM_MATCH = '(p.project_id IS NULL OR pr.id IS NOT NULL)';
+
 async function findScopedPhotoSource(db, id, orgId) {
-  let sql = 'SELECT id, url, thumb_url AS thumbUrl, public_download_url AS publicDownloadUrl, playback_url AS playbackUrl,'
-    + ' title, type, adjustments FROM photos WHERE id = ?';
-  const params = [id];
-  if (orgId === null) sql += ' AND organization_id IS NULL';
-  else { sql += ' AND organization_id = ?'; params.push(orgId); }
-  sql += ' LIMIT 1';
-  const [rows] = await db.query(sql, params);
-  return rows && rows.length ? rows[0] : null;
+  const [[row]] = await db.query(
+    `SELECT p.id, p.url, p.thumb_url AS thumbUrl, p.public_download_url AS publicDownloadUrl,
+       p.playback_url AS playbackUrl, p.title, p.type, p.adjustments
+     FROM photos p ${PHOTO_SOURCE_ALBUM_JOIN}
+     WHERE p.id = ? AND p.organization_id <=> ? AND ${PHOTO_SOURCE_ALBUM_MATCH} LIMIT 1`, [id, orgId]);
+  return row || null;
+}
+
+async function listDownloadPhotoRows(db, ids, orgId) {
+  const [rows] = await db.query(
+    `SELECT p.id, p.url, p.playback_url, p.title, p.type, p.adjustments,
+       p.project_id AS projectId, pr.name AS projectName, ts.name AS sectionName
+     FROM photos p ${PHOTO_SOURCE_ALBUM_JOIN}
+     LEFT JOIN project_timeline_sections ts ON ts.id = p.timeline_section_id AND ts.project_id = p.project_id
+     WHERE p.id IN (?) AND p.organization_id <=> ? AND ${PHOTO_SOURCE_ALBUM_MATCH}`, [ids, orgId]);
+  return rows;
 }
 
 async function listOriginalPhotoSources(db, ids, orgId) {
   const [rows] = await db.query(
-    'SELECT id, url, type, playback_url FROM photos WHERE id IN (?) AND organization_id <=> ?', [ids, orgId]);
+    `SELECT p.id, p.url, p.type, p.playback_url FROM photos p ${PHOTO_SOURCE_ALBUM_JOIN}
+     WHERE p.id IN (?) AND p.organization_id <=> ? AND ${PHOTO_SOURCE_ALBUM_MATCH}`, [ids, orgId]);
   return rows;
 }
 
@@ -217,7 +231,8 @@ async function updateProjectPhotoIds(conn, projectId, photoIds) {
 
 async function readPhotoMediaInOrganization(db, id, orgId) {
   const [[photo]] = await db.query(
-    'SELECT id, title, url, thumb_url FROM photos WHERE id = ? AND organization_id <=> ? LIMIT 1', [id, orgId]
+    `SELECT p.id, p.title, p.url, p.thumb_url FROM photos p ${PHOTO_SOURCE_ALBUM_JOIN}
+     WHERE p.id = ? AND p.organization_id <=> ? AND ${PHOTO_SOURCE_ALBUM_MATCH} LIMIT 1`, [id, orgId]
   );
   return photo;
 }
@@ -260,7 +275,7 @@ async function listSceneryPhotos(db, workspace, { before, limit }) {
 
 module.exports = {
   readPhotoMediaInOrganization, listSceneryPhotos,
-  VIDEO_MEDIA_SQL, mediaTypeWhere, findScopedPhotoSource, listOriginalPhotoSources, listStationPhotoDetails,
+  VIDEO_MEDIA_SQL, mediaTypeWhere, findScopedPhotoSource, listDownloadPhotoRows, listOriginalPhotoSources, listStationPhotoDetails,
   listGalleryPhotos, listSceneryAlbumPhotos, findPhotoForDisplay,
   deletePhotosByIds, lockPhotosForDeletion, lockPhotosForSectionAssignment, assignPhotosToTimelineSection,
   lockProjectPhotoIds,

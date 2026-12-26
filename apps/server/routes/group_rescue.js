@@ -10,6 +10,7 @@ const { editableSourceUrl } = require('../lib/photo_tone/artifacts.cjs');
 router.use((_req, res, next) => {
   res.setHeader('Cache-Control', 'private, no-store');
   res.vary('Authorization');
+  res.vary('x-mamage-unit-id');
   next();
 });
 
@@ -53,11 +54,11 @@ router.post('/', requirePermission('photos.edit'), requirePermission('photos.vie
   return res.json({ ok: true, jobId });
 }));
 
-function photoPreview(photo, userId, url = photo.url || photo.thumb_url) {
+function photoPreview(photo, workspace, url = photo.url || photo.thumb_url) {
   return {
     photoId: photo.id,
     title: photo.title,
-    originalUrl: editableSourceUrl(buildMediaUrl(url, { photoId: photo.id, userId })),
+    originalUrl: editableSourceUrl(buildMediaUrl(url, { photoId: photo.id, userId: workspace.userId, workspaceId: workspace.unitId })),
   };
 }
 
@@ -70,7 +71,7 @@ async function sourcePreview(req, source, workspace, mediaIdentity) {
   const photo = await readPhotoMediaInOrganization(pool, source.photoId, workspace.orgId);
   if (!photo) return null;
   const url = [photo.url, photo.thumb_url].find(path => path && mediaIdentity(path) === source.mediaKey);
-  return url ? { ...photoPreview(photo, workspace.userId, url), thumbnailOnly: url !== photo.url } : null;
+  return url ? { ...photoPreview(photo, workspace, url), thumbnailOnly: url !== photo.url } : null;
 }
 
 router.get('/results/:resultPhotoId', requirePermission('photos.edit'), requirePermission('photos.view'), handler(async (req, res) => {
@@ -93,8 +94,8 @@ router.get('/results/:resultPhotoId', requirePermission('photos.edit'), requireP
   ]);
   return res.json({
     result: {
-      ...photoPreview(photo, workspace.userId),
-      thumbUrl: buildMediaUrl(photo.thumb_url, { photoId: photo.id, userId: workspace.userId }),
+      ...photoPreview(photo, workspace),
+      thumbUrl: buildMediaUrl(photo.thumb_url, { photoId: photo.id, userId: workspace.userId, workspaceId: workspace.unitId }),
       replacedCount: receipt.references.reduce((total, ref) => total + ref.replacedCount, 0),
     },
     base,

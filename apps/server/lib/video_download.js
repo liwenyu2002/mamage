@@ -2,6 +2,7 @@ const { getMediaKind, mediaDownloadName, countMediaItems } = require('./editor_s
 const { storedVideoFile } = require('./video_semantic_source');
 const crypto = require('node:crypto');
 const { parseRecordId } = require('./record_id');
+const { listDownloadPhotoRows } = require('./queries/photos');
 const { finished } = require('node:stream/promises');
 const { boundedMediaStream, isMediaErrorDocument } = require('./media_read_stream');
 const { ZipFile } = require('yazl');
@@ -72,9 +73,7 @@ function createVideoDownloads({ pool, storage, requirePhotosAccess, buildMediaUr
   async function rowsFor(req, input, videosOnly = true) {
     const ids = videosOnly ? parseVideoIds(input, maxIds) : parseZipIds(input, maxIds);
     await requirePhotosAccess(req, ids, 'read');
-    const [rows] = await pool.query(`SELECT p.id, p.url, p.playback_url, p.title, p.type, p.adjustments, p.project_id AS projectId, pr.name AS projectName, ts.name AS sectionName
-      FROM photos p LEFT JOIN projects pr ON pr.id=p.project_id
-      LEFT JOIN project_timeline_sections ts ON ts.id=p.timeline_section_id WHERE p.id IN (?) AND p.organization_id <=> ?`, [ids, req.user?.organization_id ?? null]);
+    const rows = await listDownloadPhotoRows(pool, ids, req.user?.organization_id ?? null);
     const byId = new Map(rows.map(row => [Number(row.id), row]));
     return ids.map(id => {
       const raw = byId.get(id);

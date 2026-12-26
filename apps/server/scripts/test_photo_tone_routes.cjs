@@ -2,6 +2,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const vm = require('node:vm');
+const { Readable } = require('node:stream');
 const express = require('express');
 const sharp = require('sharp');
 const photoTone = require('../lib/photo_tone/engine.mjs');
@@ -17,20 +18,26 @@ async function fixture({ denied = false, saved = false } = {}) {
     row.adjustments = { version: 3, exposure: .5, baked: { photoId: 11, revision,
       url: `uploads/photo-edits/11/${revision}/image.jpg`, thumbUrl: `uploads/photo-edits/11/${revision}/thumb.webp`, width: 120, height: 80 } };
   }
-  const calls = { reads: 0, access: [], urls: [] };
+  const calls = { reads: 0, access: [], urls: [], signedScopes: [] };
   const router = express.Router();
   const context = {
-    router, photoTone, ...renderer, ...require('../lib/photo_tone/artifacts.cjs'), Buffer, URL, console,
+    router, process: { env: {} }, photoTone, ...renderer, ...require('../lib/photo_tone/artifacts.cjs'), Buffer, URL, console,
     photosDao: require('../lib/queries/photos'),
     pool: { query: async (_sql, params) => [params[0] === 11 && params[1] === 8 ? [row] : []] },
     requirePermission: () => (_req, _res, next) => next(),
     populateReqUserFromAuthIfPresent: async () => {},
     requirePhotoAccess: async (_req, id, action) => {
       calls.access.push({ id, action });
+      const requested = _req.get('x-mamage-unit-id');
+      _req.workspace = { unitId: requested === 'legacy' ? null : Number(requested ?? 12) };
       if (denied) throw Object.assign(new Error('denied'), { status: 403 });
     },
     sendWorkspaceError: (res, err) => { res.status(err.status || 500).json({ error: err.message }); return true; },
-    buildMediaUrl: url => url,
+    buildMediaUrl: (url, scope) => { calls.signedScopes.push(scope.workspaceId); return url; },
+    buildInternalMediaUrl: url => url,
+    fetch: async () => ({
+      ok: true, headers: { get: name => name === 'content-type' ? 'image/png' : null }, body: Readable.from([original]),
+    }),
     clampNumber: photoTone.clamp,
     RENDER_SOURCE_TIMEOUT_MS: 20000, RENDER_MAX_SOURCE_BYTES: 128 * 1024 ** 2,
     fetchImageBufferFromUrl: async url => { calls.reads++; calls.urls.push(url); return { buffer: url.includes('photo-edits/') ? edited : original }; },
@@ -68,6 +75,24 @@ test('working pixels and rendered exports carry the same engine and an sRGB prof
     const image = await sharp(Buffer.from(await rendered.arrayBuffer())).metadata();
     assert.equal(image.width, 320); assert.ok(image.icc);
     assert.deepEqual(f.calls.access, [{ id: 11, action: 'read' }, { id: 11, action: 'read' }]);
+  } finally { await f.close(); }
+});
+
+test('pixel and rendered previews sign for the admitted workspace, including legacy', async () => {
+  const f = await fixture();
+  try {
+    const headers = { 'x-mamage-unit-id': '23' };
+    for (const suffix of ['pixel-source?variant=working', 'pixel-source?variant=thumb']) {
+      const response = await fetch(f.base + '/photos/11/' + suffix, { headers });
+      assert.equal(response.status, 200);
+      await response.arrayBuffer();
+    }
+    const legacy = await fetch(f.base + '/photos/11/rendered', {
+      method: 'POST', headers: { 'x-mamage-unit-id': 'legacy' },
+    });
+    assert.equal(legacy.status, 200);
+    await legacy.arrayBuffer();
+    assert.deepEqual(f.calls.signedScopes, [23, 23, null]);
   } finally { await f.close(); }
 });
 

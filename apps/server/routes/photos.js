@@ -423,7 +423,9 @@ function resolvePhotoSourceTargetUrl(req, row, variant = 'original') {
   const requested = String(variant || 'original').toLowerCase();
   const raw = requested === 'thumb' ? (row.thumbUrl || row.url) : (row.url || row.thumbUrl);
   if (!raw) return '';
-  const built = editableSourceUrl(buildMediaUrl(raw, { userId: req.user && req.user.id, photoId: row.id }));
+  const built = editableSourceUrl(buildMediaUrl(raw, {
+    userId: req.user?.id, photoId: row.id, workspaceId: req.workspace?.unitId ?? null,
+  }));
   return /^https?:\/\//i.test(built)
     ? built
     : `${req.protocol}://${req.get('host')}${String(built).startsWith('/') ? built : `/${built}`}`;
@@ -1281,14 +1283,8 @@ router.get('/:id/pixel-source', requirePermission('photos.view'), async (req, re
       res.setHeader('X-MaMage-Source-Height', String(working.height));
       return res.send(working.buffer);
     }
-    const raw = variant === 'original' ? (row.url || row.thumbUrl) : (row.thumbUrl || row.url);
-    if (!raw) return res.status(404).json({ error: 'photo source not found' });
-
-    const built = editableSourceUrl(/^https?:\/\//i.test(String(raw)) ? String(raw)
-      : buildMediaUrl(raw, { userId: req.user && req.user.id, photoId: row.id }));
-    const targetUrl = /^https?:\/\//i.test(built)
-      ? built
-      : `${req.protocol}://${req.get('host')}${String(built).startsWith('/') ? built : `/${built}`}`;
+    const targetUrl = resolvePhotoSourceTargetUrl(req, row, variant);
+    if (!targetUrl) return res.status(404).json({ error: 'photo source not found' });
     const response = await fetch(buildInternalMediaUrl(targetUrl), {
       timeout: Math.max(1000, Number(process.env.PHOTO_PIXEL_SOURCE_TIMEOUT_MS || 15000)),
       headers: { 'User-Agent': 'MaMage pixel analyzer' },
@@ -1524,7 +1520,9 @@ router.patch('/:id', requirePermission('photos.edit'), async (req, res) => {
 
     const p = await photosDao.findPhotoDetail(pool, id);
     if (!p) return res.status(404).json({ error: 'photo not found' });
-    const resolve = raw => buildMediaUrl(raw, { userId: req.user.id, photoId: p.id });
+    const resolve = raw => buildMediaUrl(raw, {
+      userId: req.user.id, photoId: p.id, workspaceId: req.workspace?.unitId ?? null,
+    });
     res.json({
       id: p.id,
       projectId: p.projectId || null,

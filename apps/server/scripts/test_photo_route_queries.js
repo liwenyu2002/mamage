@@ -100,7 +100,8 @@ test('detail and media lookups keep organization scope and their distinct projec
   assert.match(detail.sql, /p\.source_attribution AS sourceAttribution/);
   assert.match(detail.sql, /pvs\.analysis_json AS videoAnalysis/);
   assert.match(detail.sql, /WHERE p\.id = \? AND p\.organization_id <=> \? AND p\.project_id <=> \? AND p\.unit_id <=> \? AND p\.photographer_id = \?/);
-  assert.match(media.sql, /WHERE id = \? AND organization_id <=> \? LIMIT 1/);
+  assert.match(media.sql, /pr\.organization_id <=> p\.organization_id AND pr\.unit_id <=> p\.unit_id/);
+  assert.match(media.sql, /WHERE p\.id = \? AND p\.organization_id <=> \? AND \(p\.project_id IS NULL OR pr\.id IS NOT NULL\) LIMIT 1/);
 });
 
 test('deletion and timeline assignment lock scoped photos, and moving to unassigned keeps the same scope', async () => {

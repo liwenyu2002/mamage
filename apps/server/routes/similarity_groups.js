@@ -47,10 +47,10 @@ function tryParseEmbedding(raw) {
     return null;
 }
 
-function projectPhotoSimilarityScope(workspace, project, orgId = workspace.orgId, scoped = workspace.enabled) {
+function projectPhotoSimilarityScope(workspace, project) {
     return {
-        orgId, scoped,
-        unitId: scoped ? project?.unit_id || null : null,
+        orgId: workspace.orgId, scoped: true,
+        unitId: project?.unit_id ?? null,
         photographerId: workspace.ownPhotosOnly ? workspace.userId : null,
     };
 }
@@ -249,14 +249,16 @@ router.get('/groups/simple', async (req, res) => {
 
         const projectId = req.query.projectId ? Number(req.query.projectId) : null;
         if (!projectId) return res.status(400).json({ error: 'projectId is required' });
-        const workspace = await resolveWorkspace(req);
-        const project = workspace.enabled ? await requireProjectAccess(req, projectId, 'read') : null;
-        const orgId = getScopedOrgIdFromReq(req);
-        const anonymousLegacyScope = !isAuthed && process.env.ORGANIZATION_UNITS_ACTIVE === '1';
-        if (anonymousLegacyScope && !await simDao.isLegacyProjectInOrganization(pool, { projectId, orgId })) {
-            return res.status(404).json({ error: 'Project not found' });
+        let scope;
+        if (isAuthed) {
+            scope = await requireProjectPhotoSimilarityScope(req, projectId);
+        } else {
+            const orgId = getScopedOrgIdFromReq(req);
+            if (!orgId || !await simDao.isLegacyProjectInOrganization(pool, { projectId, orgId })) {
+                return res.status(404).json({ error: 'Project not found' });
+            }
+            scope = projectPhotoSimilarityScope({ orgId }, null);
         }
-        const scope = projectPhotoSimilarityScope(workspace, project, orgId, workspace.enabled || anonymousLegacyScope);
 
         // 推荐默认值
         const modelName = 'resnet50';

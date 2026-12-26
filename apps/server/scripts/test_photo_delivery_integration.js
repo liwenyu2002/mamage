@@ -47,12 +47,12 @@ async function fixture(t) {
     CREATE TABLE organization_unit_memberships (unit_id INTEGER, user_id INTEGER, role TEXT, removed_at TEXT);
     INSERT INTO organization_unit_memberships VALUES (23,7,'viewer',NULL), (24,7,'viewer',NULL), (23,8,'viewer',NULL);
     CREATE TABLE organization_admin_grants (organization_id INTEGER, user_id INTEGER);
-    CREATE TABLE projects (id INTEGER PRIMARY KEY, unit_id INTEGER, name TEXT, restricted_to_user_id INTEGER);
-    INSERT INTO projects VALUES (1,23,'普通相册',NULL), (2,23,'他人的受限相册',8), (3,23,'本人的受限相册',7);
+    CREATE TABLE projects (id INTEGER PRIMARY KEY, organization_id INTEGER, unit_id INTEGER, name TEXT, restricted_to_user_id INTEGER);
+    INSERT INTO projects VALUES (1,1,23,'普通相册',NULL), (2,1,23,'他人的受限相册',8), (3,1,23,'本人的受限相册',7);
     CREATE TABLE photos (id INTEGER PRIMARY KEY, organization_id INTEGER, unit_id INTEGER, project_id INTEGER,
       photographer_id INTEGER, type TEXT, url TEXT, thumb_url TEXT, public_download_url TEXT, playback_url TEXT,
       adjustments TEXT, title TEXT, timeline_section_id INTEGER);
-    CREATE TABLE project_timeline_sections (id INTEGER, name TEXT);
+    CREATE TABLE project_timeline_sections (id INTEGER, project_id INTEGER, name TEXT);
     CREATE TABLE internal_shares (organization_id INTEGER, revoked_at TEXT, expires_at TEXT, folder_share_id INTEGER,
       mode TEXT, target_unit_id INTEGER, target_user_id INTEGER, source_unit_id INTEGER, share_type TEXT,
       project_id INTEGER, id INTEGER);
@@ -168,7 +168,7 @@ test('the registered photo handler, signed proxy and browser ZIP honor photo and
       const { items } = await res.clone().json();
       assert.deepEqual(items.map(item => item.id), ids);
       assert.ok(items.every(item => item.url.startsWith('/api/image/') && item.url.endsWith('&original=1')));
-      assert.equal(f.queries.filter(({ sql }) => sql.includes('SELECT id, url, type, playback_url')).length, 1);
+      assert.equal(f.queries.filter(({ sql }) => sql.includes('SELECT p.id, p.url, p.type, p.playback_url')).length, 1);
       assert.equal(f.queries.filter(({ sql }) => sql.includes('SELECT ph.id, ph.project_id')).length, 1);
     };
     assert.equal(await downloadMediaDelivery(zipInput(ids)), 30);
@@ -211,6 +211,11 @@ test('the registered photo handler, signed proxy and browser ZIP honor photo and
     const shared = await f.post(endpoint, { photoIds: [100] }, 24);
     assert.equal(shared.status, 200);
     const alternateSource = (await shared.json()).items[0].url;
+    f.sqlite.exec('UPDATE photos SET unit_id=29 WHERE id=100');
+    const misplaced = await f.post(endpoint, { photoIds: [100] }, 24);
+    assert.equal(misplaced.status, 404);
+    assert.deepEqual(await misplaced.json(), { error: 'PHOTO_NOT_FOUND' });
+    f.sqlite.exec('UPDATE photos SET unit_id=23 WHERE id=100');
     f.sqlite.exec('UPDATE organization_unit_memberships SET removed_at=\'now\' WHERE unit_id=23 AND user_id=7');
     assert.equal((await f.get(source)).status, 403);
     const alternate = await f.get(alternateSource);

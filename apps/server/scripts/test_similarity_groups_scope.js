@@ -80,25 +80,34 @@ test('groups and pairs bind the authorized project unit and own-photo filter usi
   assert.equal(app.calls.length, 2);
   assert.deepEqual(app.calls[0], app.calls[1]);
   const { sql, params } = app.calls[0];
-  assert.match(sql, /p\.project_id = \? AND e\.model_name = \? AND p\.organization_id = \?/);
+  assert.match(sql, /p\.project_id = \? AND e\.model_name = \? AND p\.organization_id <=> \?/);
   assert.match(sql, /p\.unit_id = \?/);
   assert.match(sql, /p\.photographer_id = \?/);
   assert.ok(!sql.includes(modelName));
   assert.deepEqual(params, [1, modelName, 2, 3, 17]);
 });
 
-test('legacy scopes retain their null-unit and unscoped compatibility branches', async () => {
-  const legacy = fixture({ projectUnit: null });
-  await legacy.get('/groups');
-  assert.match(legacy.calls[0].sql, /p\.unit_id IS NULL/);
-  assert.doesNotMatch(legacy.calls[0].sql, /photographer_id/);
-  assert.deepEqual(legacy.calls[0].params, [1, 'resnet50', 2]);
+test('legacy albums still return their groups, excluding numbered units and unauthorized albums', async () => {
+  const reader = fixture({ enabled: false, projectUnit: null, ownPhotosOnly: true });
+  assert.deepEqual((await reader.get('/groups')).body.groups, [[11, 12]]);
+  assert.deepEqual((await reader.get('/pairs')).body.pairs, [{ a: 11, b: 12, score: 1 }]);
+  assert.deepEqual((await reader.get('/groups/simple')).body.groups, [[11, 12]]);
+  assert.equal(reader.accessChecks, 3);
+  for (const query of reader.calls.slice(0, 2)) {
+    assert.match(query.sql, /p\.unit_id IS NULL/);
+    assert.match(query.sql, /p\.photographer_id = \?/);
+    assert.deepEqual(query.params, [1, 'resnet50', 2, 17]);
+  }
+  for (const query of reader.calls.slice(2)) {
+    assert.match(query.sql, /p\.unit_id <=> \?/);
+    assert.match(query.sql, /p\.photographer_id = \?/);
+    assert.deepEqual(query.params.slice(0, 5), [1, 2, 'resnet50', null, 17]);
+  }
 
-  const unscoped = fixture({ enabled: false, projectUnit: null, ownPhotosOnly: true });
-  await unscoped.get('/pairs');
-  assert.doesNotMatch(unscoped.calls[0].sql, /unit_id/);
-  assert.match(unscoped.calls[0].sql, /p\.photographer_id = \?/);
-  assert.deepEqual(unscoped.calls[0].params, [1, 'resnet50', 2, 17]);
+  const hidden = fixture({ enabled: false, projectAllowed: false });
+  assert.equal((await hidden.get('/groups/simple')).statusCode, 404);
+  assert.equal(hidden.accessChecks, 1);
+  assert.deepEqual(hidden.calls, []);
 });
 
 test('permission and project denial prevent embedding reads', async () => {
@@ -144,10 +153,13 @@ test('anonymous demo checks its organization and legacy album before reading the
   assert.deepEqual(legacy.calls[1].params, [1, 42, 'resnet50', null]);
 
   process.env.ORGANIZATION_UNITS_ACTIVE = '0';
-  const fallback = fixture({ auth: false, enabled: false, demo: true, projectFound: false });
+  const missingWhileDisabled = fixture({ auth: false, enabled: false, demo: true, projectFound: false });
+  assert.equal((await missingWhileDisabled.get('/groups/simple')).statusCode, 404);
+  assert.equal(missingWhileDisabled.calls.length, 1);
+  const fallback = fixture({ auth: false, enabled: false, demo: true, projectUnit: null });
   assert.deepEqual((await fallback.get('/groups/simple')).body.groups, [[11, 12]]);
-  assert.doesNotMatch(fallback.calls[0].sql, /projects|unit_id/);
-  assert.deepEqual(fallback.calls[0].params, [1, 42, 'resnet50']);
+  assert.match(fallback.calls[1].sql, /p\.unit_id <=> \?/);
+  assert.deepEqual(fallback.calls[1].params, [1, 42, 'resnet50', null]);
 
   const anonymous = fixture({ auth: false, enabled: false });
   assert.equal((await anonymous.get('/groups/simple')).statusCode, 401);

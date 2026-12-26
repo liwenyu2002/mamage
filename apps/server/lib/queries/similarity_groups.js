@@ -6,7 +6,7 @@ async function listProjectPhotoEmbeddings(db, { projectId, modelName, orgId, sco
     `SELECT p.id AS photo_id, e.embedding
      FROM ai_image_embeddings e
      JOIN photos p ON e.photo_id = p.id
-     WHERE p.project_id = ? AND e.model_name = ? AND p.organization_id = ?
+     WHERE p.project_id = ? AND e.model_name = ? AND p.organization_id <=> ?
        ${unitFilter}
        ${ownPhotosOnly ? 'AND p.photographer_id = ?' : ''}`,
     [projectId, modelName, orgId, ...(projectUnitId ? [projectUnitId] : []), ...(ownPhotosOnly ? [photographerId] : [])]
