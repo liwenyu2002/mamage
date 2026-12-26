@@ -297,8 +297,12 @@ function AppSession() {
   const previewScope = React.useMemo(() => !isDemoPath && currentUser?.id && pageWorkspaceId !== undefined
     ? { userId: currentUser.id, organizationId: currentUser.organization_id, unitId: pageWorkspaceId } : undefined,
   [currentUser?.id, currentUser?.organization_id, pageWorkspaceId, isDemoPath]);
-  const listScope = React.useMemo(() => ({ demo: isDemoPath, scope: previewScope, user: currentUser, workspaceRevision }),
-    [isDemoPath, previewScope, currentUser, workspaceRevision]);
+  // Demo albums use the public catalog even when account details arrive later.
+  const projectListUser = isDemoPath ? null : currentUser;
+  const projectListRevision = isDemoPath ? 0 : workspaceRevision;
+  const listScope = React.useMemo(() => ({
+    demo: isDemoPath, scope: previewScope, user: projectListUser, workspaceRevision: projectListRevision,
+  }), [isDemoPath, previewScope, projectListUser, projectListRevision]);
   const projectRequest = React.useRef(null);
   const projectListVersion = React.useRef(0);
   const searchOptions = React.useMemo(() => {
@@ -350,7 +354,6 @@ function AppSession() {
     return { from: '', to: '' };
   });
 
-  const projectListUser = isDemoPath ? null : currentUser;
   const projectListWorkspace = isDemoPath ? null : pageWorkspaceId;
   const loadProjects = React.useCallback(async (kw = '', page = 1, pageSize = PROJECT_PAGE_SIZE) => {
     projectRequest.current?.abort();

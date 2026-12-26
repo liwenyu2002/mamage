@@ -19,7 +19,7 @@ let browser;
 before(async () => { browser = await chromium.launch(); });
 after(async () => { await browser?.close(); });
 
-async function fixture(t, { width = 1440, album = catalog, previewStatus = 200, desktopStatus = 200 } = {}) {
+async function fixture(t, { width = 1440, album = catalog, previewStatus = 200, desktopStatus = 200, waitForUser } = {}) {
   const page = await browser.newPage({ viewport: { width, height: 900 }, isMobile: width <= 430,
     hasTouch: width <= 430, reducedMotion: 'reduce', serviceWorkers: 'block' });
   page.setDefaultTimeout(10000);
@@ -43,10 +43,13 @@ async function fixture(t, { width = 1440, album = catalog, previewStatus = 200, 
     if (pathname.startsWith('/api/image/')) return route.fulfill({
       contentType: 'image/svg+xml', body: '<svg xmlns="http://www.w3.org/2000/svg" width="640" height="480"/>',
     });
-    if (pathname === '/api/users/me') return route.fulfill({ json: {
-      id: 7, name: '夹具用户', role: 'editor', activeUnitId: 2, organization_id: 1,
-      permissions: ['photos.view', 'projects.view'],
-    } });
+    if (pathname === '/api/users/me') {
+      await waitForUser;
+      return route.fulfill({ json: {
+        id: 7, name: '夹具用户', role: 'editor', activeUnitId: 2, organization_id: 1,
+        permissions: ['photos.view', 'projects.view'],
+      } });
+    }
     if (pathname === '/api/workspaces') return route.fulfill({ json: {
       enabled: true, activeUnitId: 2, units: [{ id: 2, name: '夹具小组', role: 'editor' }],
     } });
@@ -146,13 +149,26 @@ test('新版桌面展开预览返回 404 时不再探测旧照片接口', async 
 });
 
 for (const route of ['/?q=校园', '/demo']) test(`${route} 保留项目列表分页`, async t => {
-  const { page, calls } = await fixture(t);
+  const demo = route === '/demo';
+  const account = Promise.withResolvers();
+  t.after(account.resolve);
+  const { page, calls } = await fixture(t, { waitForUser: demo ? account.promise : undefined });
+  const firstPage = demo && page.waitForResponse(response => {
+    const url = new URL(response.url());
+    return url.pathname === '/api/projects/list' && url.searchParams.get('page') === '1';
+  });
   await page.goto(origin + route);
+  if (demo) {
+    // The public list can complete before the signed-in account is known.
+    await firstPage;
+    await page.getByText('正在检查登录状态', { exact: true }).waitFor();
+    account.resolve();
+  }
   await page.getByRole('article', { name: '相册列表第1页' }).waitFor();
   await page.getByRole('button', { name: '下一页', exact: true }).click();
   await page.getByRole('article', { name: '相册列表第2页' }).waitFor();
   const requests = calls.filter(url => url.pathname === '/api/projects/list');
   assert.deepEqual(requests.map(url => url.searchParams.get('page')), ['1', '2']);
-  assert.ok(requests.every(url => route === '/demo' ? url.searchParams.get('demo') === '1' : url.searchParams.get('keyword') === '校园'));
+  assert.ok(requests.every(url => demo ? url.searchParams.get('demo') === '1' : url.searchParams.get('keyword') === '校园'));
   assert.ok(calls.every(url => url.pathname !== '/api/album-desktop'));
 });

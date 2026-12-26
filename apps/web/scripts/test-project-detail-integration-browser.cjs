@@ -103,7 +103,7 @@ async function main() {
     const widths = process.env.MAMAGE_DETAIL_QA_WIDTH ? [Number(process.env.MAMAGE_DETAIL_QA_WIDTH)] : [1440, 390];
     const scopes = process.env.MAMAGE_DETAIL_QA_SCOPE ? [process.env.MAMAGE_DETAIL_QA_SCOPE] : ['own', 'unit', 'organization', 'none'];
     for (const width of widths) for (const scope of scopes) {
-      const context = await browser.newContext({ viewport: { width, height: 900 } });
+      const context = await browser.newContext({ viewport: { width, height: 900 }, serviceWorkers: 'block' });
       const errors = [], unexpected = [], writes = [], visualFindings = [];
       const timeline = scope === 'unit';
       const workspace = { userId: 7, orgId: 2, enabled: true, unitId: 1,
@@ -123,10 +123,17 @@ async function main() {
       const similar = [
         ['并列第一 A', 84], ['并列第一 B', 84], ['尚未评分', null],
         ['已加推荐', 70, ['推荐']], ['本人较低分', 63], ['同组较低分', 60],
-      ].map(([title, aiScore, tags = []], index) => ({
-        ...photos[0], id: 201 + index, photographerId: index === 5 ? 8 : 7, title, aiScore, tags,
-        ...(index === 0 ? {aiQuality:{tier:'recommended',dims:{sharpness:86},reason:'主体清晰，发言动作完整'}} : {}),
-      }));
+      ].map(([title, aiScore, tags = []], index) => {
+        const id = 201 + index;
+        return { ...photos[0], id, photographerId: index === 5 ? 8 : 7, title, aiScore, tags,
+          url: `/api/image/${id}.jpg`, thumbUrl: `/api/image/${id}.jpg`,
+          ...(index === 0 ? {aiQuality:{tier:'recommended',dims:{sharpness:86},reason:'主体清晰，发言动作完整'}} : {}) };
+      });
+      photos.push(...similar);
+      const lateSimilar = { ...similar[0], id: 207, title: '新加入的相似照片',
+        url: '/api/image/207.jpg', thumbUrl: '/api/image/207-thumb.jpg' };
+      const similarityReads = [];
+      let rejectSimilarityBatch = scope === 'none';
       let project = { id: 9001, title: 'Integration album', name: 'Integration album', adminId: 7, unitId: 1,
         description: 'Original description', eventDate: '2026-10-30', tags: ['original'], timelineEnabled: timeline,
         timelineSections: timeline ? [{ id: 21, name: 'Opening', sortOrder: 0 }, { id: 22, name: 'Closing', sortOrder: 1 }] : [] };
@@ -238,6 +245,30 @@ async function main() {
               url: '/api/image/91.jpg', thumbUrl: '/api/image/91.jpg', aiStatus: 'skipped' };
             photos = [photo, ...photos]; return send(photo);
           }
+          if (p === '/api/photos/station-items' && req.method() === 'POST') {
+            const { photoIds } = req.postDataJSON();
+            const unit = req.headers()['x-mamage-unit-id'];
+            if (req.headers().authorization !== 'Bearer isolated-project-detail-integration') {
+              return route.fulfill({ status: 401, json: { error: 'Missing Authorization Bearer token' } });
+            }
+            if (unit !== '1') return route.fulfill({ status: 403, json: { error: 'UNIT_FORBIDDEN' } });
+            if (photoIds.includes(lateSimilar.id)) {
+              similarityReads.push({ method: 'POST', photoIds, unit });
+              if (rejectSimilarityBatch) {
+                rejectSimilarityBatch = false;
+                return route.fulfill({ status: 403, json: { error: 'UNIT_FORBIDDEN' } });
+              }
+            }
+            return send({ items: photoIds.flatMap(id => {
+              const photo = photos.find(item => item.id === id);
+              if (!photo) return [];
+              const video = photo.type === 'video';
+              return [{ id, projectId: photo.projectId, projectTitle: project.name, originalFilename: photo.title,
+                url: photo.url, thumbUrl: photo.thumbUrl, playbackUrl: null,
+                mediaType: video ? 'video' : 'image', mimeType: video ? 'video/mp4' : 'image/jpeg',
+                ...(video ? {} : { description: null, tags: photo.tags || [] }) }];
+            }) });
+          }
           if (!['GET', 'HEAD', 'OPTIONS'].includes(req.method())) {
             unexpected.push(`${req.method()} ${p}`); return route.fulfill({ status: 500, json: { error: 'UNEXPECTED_WRITE' } });
           }
@@ -258,12 +289,24 @@ async function main() {
             }
             sectionReads.push(200);
             if (holdSectionRetry) await holdSectionRetry.promise;
-            return send(req.frame().page() === page ? snapshot() : {...snapshot(), images:[...photos,...similar]});
+            return send(snapshot());
           }
           if (p === '/api/photos') return send({ list: photos, total: photos.length });
-          if (/^\/api\/photos\/\d+$/.test(p)) return send([...photos, ...similar].find(photo => photo.id === Number(p.split('/').at(-1))) || {});
+          if (/^\/api\/photos\/\d+$/.test(p)) {
+            const photo = photos.find(item => item.id === Number(p.split('/').at(-1)));
+            return photo ? send(photo) : route.fulfill({ status: 404, json: { error: 'Photo not found' } });
+          }
           if (p === '/api/projects/import-status') return send({ statuses: {} });
-          if (p === '/api/similarity/groups/simple') return send({ groups: [similar.map(photo => photo.id)] });
+          if (p === '/api/similarity/groups/simple' && req.method() === 'GET') {
+            const projectId = url.searchParams.get('projectId');
+            const unit = req.headers()['x-mamage-unit-id'];
+            similarityReads.push({ method: 'GET', projectId, unit });
+            if (projectId !== '9001' || unit !== '1') return route.fulfill({ status: 404, json: { error: 'Project not found' } });
+            // The latest grouping can include a photo added after the initial album snapshot.
+            if (!photos.some(photo => photo.id === lateSimilar.id)) photos.push(lateSimilar);
+            return send({ modelName: 'resnet50', threshold: 0.6, minSize: 2, mode: 'clique',
+              groups: [similar.map(photo => photo.id), [11, lateSimilar.id]] });
+          }
           return send([]);
         });
         page = await context.newPage(); page.setDefaultTimeout(8000);
@@ -312,26 +355,43 @@ async function main() {
         await functions.click();
         await page.getByRole('button', { name: '查看相似照片', exact: true }).click();
         const comparison = page.getByRole('dialog', { name: '相似照片分组', exact: true });
-        await comparison.locator('.similarity-thumb').nth(5).waitFor();
+        const ranked = comparison.locator('.similarity-group').first();
+        const late = comparison.getByRole('link', { name: '打开照片 新加入的相似照片', exact: true });
+        if (scope === 'none') {
+          const retry = comparison.getByRole('button', { name: '重试', exact: true });
+          await retry.waitFor();
+          assert.equal(await comparison.locator('.similarity-thumb').count(), 0, 'Denied hydration cannot expose earlier rows');
+          await retry.click();
+        }
+        await late.locator('img[src$="/207-thumb.jpg"]').waitFor();
+        await late.locator('img').evaluate(img => img.decode());
+        assert.equal(await late.getAttribute('href'), '/?projectId=9001&focusPhotoId=207');
+        assert.equal(await ranked.locator('.similarity-thumb').count(), 6);
+        assert.equal(await comparison.locator('.similarity-group').last().locator('.similarity-thumb-ai').count(), 0);
+        const groupRead = { method: 'GET', projectId: '9001', unit: '1' };
+        const batchRead = { method: 'POST', photoIds: [207], unit: '1' };
+        assert.deepEqual(similarityReads, [...(scope === 'none' ? [groupRead, batchRead] : []), groupRead, batchRead, groupRead]);
         if (scope === 'unit') {
-          const top = comparison.locator('.similarity-thumb').first();
+          const top = ranked.locator('.similarity-thumb').first();
           const reason = top.locator('summary[aria-label*="选片依据"]');
           await reason.focus(); await reason.press('Enter');
           assert.ok(await top.getByText('主体清晰，发言动作完整', {exact:false}).isVisible());
           await page.screenshot({path:path.join(output, 'similarity-reason-' + width + '.png'), animations:'disabled'});
           await reason.press('Enter');
-          const preview = top.getByRole('link', {name:'打开照片 并列第一 A', exact:true});
-          assert.equal(await preview.getAttribute('href'), '/?projectId=9001&focusPhotoId=201');
-          const opened = context.waitForEvent('page');
-          await preview.focus(); await preview.press('Enter');
-          const target = await opened;
-          await target.locator('.detail-photo-item.is-photo-focused[data-photo-id="201"]').waitFor();
-          await target.close();
+          const locate = top.getByRole('link', { name: '打开原册并定位 并列第一 A', exact: true });
+          assert.equal(await locate.getAttribute('href'), '/?projectId=9001&focusPhotoId=201');
+          const [target] = await Promise.all([
+            context.waitForEvent('page', { timeout: 8000 }), locate.press('Enter'),
+          ]);
+          try {
+            await target.locator('.detail-photo-item.is-photo-focused[data-photo-id="201"]').waitFor({ timeout: 8000 });
+          } finally { await target.close(); }
           assert.ok(await comparison.isVisible());
         }
         const bulk = comparison.getByRole('button', { name: '批量选择', exact: true });
         if (scope === 'none') {
           assert.equal(await bulk.count(), 0);
+          assert.equal(await comparison.locator('.similarity-thumb-delete').count(), 0);
         } else {
           await bulk.click();
           await comparison.locator('.similarity-group-keepbest').click();
@@ -370,8 +430,9 @@ async function main() {
         const rendered = await sharp(await dock.screenshot({ animations: 'disabled' })).stats();
         assert.ok(rendered.channels.some(channel => channel.stdev > 5), 'Dock screenshot must have visible controls');
         if (width > 1024 && ['own', 'unit'].includes(scope)) {
+          const beforeDrop = photos.length;
           await dragPhotoToStation(page, picture);
-          assert.equal(photos.length, 5, 'The album count must not change on drop into the station');
+          assert.equal(photos.length, beforeDrop, 'The album count must not change on drop into the station');
           assert.deepEqual(writes, []);
         }
         const select = () => dock.getByRole('button', { name: /^选择$|^完成选择/ });
@@ -431,11 +492,12 @@ async function main() {
           await confirmation.getByRole('button', { name: '取消', exact: true }).click();
           assert.equal(writes.length, 0, 'Cancelling does not delete');
           rejectDelete = true;
+          const beforeDelete = photos.length;
           await remove.click(); await confirmation.getByRole('button', { name: '删除所选内容', exact: true }).click();
           await confirmation.waitFor({ state: 'hidden' });
           assert.equal(writes.length, 1, '403 must not retry through a legacy endpoint');
           assert.deepEqual(writes[0], { kind: 'delete', path: '/api/photos/delete', method: 'POST', body: { photoIds: ids } });
-          assert.equal(photos.length, 5, 'Rejected deletion preserves media');
+          assert.equal(photos.length, beforeDelete, 'Rejected deletion preserves media');
           assert.equal(await check(11).isChecked(), true, 'Rejected deletion preserves selection');
           await remove.click(); await confirmation.getByRole('button', { name: '删除所选内容', exact: true }).click();
           await confirmation.waitFor({ state: 'hidden' });
