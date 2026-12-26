@@ -61,7 +61,7 @@ async function bundle() {
   files: new Map(output.map(file => ['/' + file.fileName, file])) };
 }
 
-async function withDraft(browser, app, layout, mobile, verify, { content = savedContent, layoutDirty = false } = {}) {
+async function withDraft(browser, app, layout, mobile, verify, { content = savedContent, layoutDirty = false, galleryImage } = {}) {
   const page = await browser.newPage({ viewport: { width: mobile ? 390 : 1280, height: 840 },
     isMobile: mobile, hasTouch: mobile, reducedMotion: 'reduce' });
   page.setDefaultTimeout(8000);
@@ -77,6 +77,10 @@ async function withDraft(browser, app, layout, mobile, verify, { content = saved
       const request = route.request(), url = new URL(request.url());
       if (url.origin !== origin) return route.abort();
       if (request.isNavigationRequest()) return route.fulfill({ contentType: 'text/html', body: app.html });
+      if (galleryImage && url.pathname.startsWith('/api/image/')) {
+        return url.pathname + url.search === galleryImage.url
+          ? route.fulfill({ contentType: 'image/png', body: galleryImage.bytes }) : route.fulfill({ status: 403 });
+      }
       const file = app.files.get(url.pathname);
       if (file) return route.fulfill({ contentType: file.type === 'chunk' ? 'application/javascript' : 'text/css',
         body: file.code || file.source });
@@ -127,16 +131,18 @@ async function main() {
     const sharp = requireServer('sharp');
     const crop = await sharp({ create: { width: 9, height: 7, channels: 3, background: '#ed6534' } }).png().toBuffer();
     const cropUrl = 'data:image/png;base64,' + crop.toString('base64');
-    const originalUrl = '/fixture/original.jpg?ma=old';
+    const originalUrl = '/api/image/uploads/original.jpg?ma=old';
     const originalPhotos = [{ id: 25, url: originalUrl }];
-    const originalArticle = { title: '活动图文', markdown: `裁切前正文。\n\n![展览现场](${originalUrl})`, photos: originalPhotos };
+    const originalArticle = { title: '活动图文', markdown: `裁切前正文。\n\n![展览现场](${originalUrl})\n\n原来的结尾。`, photos: originalPhotos };
+    const editedMarkdown = originalArticle.markdown.replace('原来的结尾。', '内容稿已经单独编辑了结尾。');
     const originalContent = { ...savedContent, selectedPhotos: originalPhotos,
-      channelContent: { wechat_article: { title: originalArticle.title, markdownText: originalArticle.markdown,
+      channelContent: { wechat_article: { title: originalArticle.title, markdownText: editedMarkdown,
         manual: true, photos: originalPhotos } } };
     const croppedLayout = { title: originalArticle.title, v: 5, dirty: true,
-      sourceDocument: { ...originalArticle, contentOrder: ['opening', 'photo-25'] }, doc: [
+      sourceDocument: { ...originalArticle, contentOrder: ['opening', 'photo-25', 'ending'] }, doc: [
         { uid: 'opening', kind: 'para', html: '排版稿更新了现场文字。' },
         photo(25, '展览现场', { src: cropUrl, originalImageSrc: originalUrl }),
+        { uid: 'ending', kind: 'para', html: '原来的结尾。' },
       ] };
     const cropOptions = { content: originalContent, layoutDirty: true };
     await withDraft(browser, app, croppedLayout, false, async page => {
@@ -154,7 +160,7 @@ async function main() {
         flow: JSON.parse(localStorage.getItem(flowKey)),
       }), { layoutKey, contentKey, flowKey: flowBase + ':article:' + id });
       assert.equal(state.layout.doc[1].src, cropUrl);
-      assert.equal(state.content.channelContent.wechat_article.markdownText, originalArticle.markdown);
+      assert.equal(state.content.channelContent.wechat_article.markdownText, editedMarkdown);
       assert.equal(state.flow.stage, 'styled');
       assert.ok(!state.flow.pendingContent);
 
@@ -167,12 +173,12 @@ async function main() {
       await image.waitFor();
       assert.equal(await image.getAttribute('src'), cropUrl);
       const restored = await page.evaluate(key => JSON.parse(localStorage.getItem(key)).channelContent.wechat_article.markdownText, contentKey);
-      assert.equal(restored, originalArticle.markdown);
+      assert.equal(restored, editedMarkdown);
     }, cropOptions);
 
-    const galleryCrop = '/fixture/gallery-crop.png?ma=fresh';
+    const galleryCrop = '/api/image/uploads/gallery-crop.png?ma=fresh';
     const savedCropLayout = { ...croppedLayout, doc: [
-      croppedLayout.doc[0], { ...croppedLayout.doc[1], src: galleryCrop },
+      croppedLayout.doc[0], { ...croppedLayout.doc[1], src: galleryCrop }, croppedLayout.doc[2],
     ] };
     await withDraft(browser, app, savedCropLayout, false, async page => {
       await page.getByRole('button', { name: '文字回写内容稿', exact: true }).click();
@@ -183,7 +189,14 @@ async function main() {
       const saved = await page.evaluate(key => JSON.parse(localStorage.getItem(key)).channelContent.wechat_article, contentKey);
       assert.match(saved.markdownText, /gallery-crop\.png\?ma=fresh/);
       assert.doesNotMatch(saved.markdownText, /original\.jpg|data:image/);
-    }, cropOptions);
+      assert.match(saved.markdownText, /内容稿已经单独编辑了结尾。/);
+      const image = page.locator('.news-markdown-editor img[src*="gallery-crop.png"]');
+      await image.waitFor();
+      assert.deepEqual(await image.evaluate(async img => {
+        await img.decode();
+        return [img.naturalWidth, img.naturalHeight];
+      }), [9, 7]);
+    }, { ...cropOptions, galleryImage: { url: galleryCrop, bytes: crop } });
 
     const raw = { uid: 'raw', kind: 'raw', html: '<h2>复刻小节</h2><p>复刻内容 <a href="/fixture/ref">材料</a></p>'
       + '<p><a href="/fixture/linked"><img alt="已选图" src="/fixture/unused.jpg"></a><img src="/fixture/raw.jpg"></p>'
@@ -209,7 +222,6 @@ async function main() {
     for (const [block, message] of [
       [photo(undefined, '外部照片', { src: 'https://other.invalid/photo.jpg' }), /图片无法随稿带走/],
       [photo(25, '裁切图', { imgStyle: { aspect: '16:9' } }), /裁切效果无法随稿带走/],
-      [photo(22, '同图重复', { uid: 'repeat' }), /只能出现一次/],
     ]) {
       await withDraft(browser, app, { ...draft, doc: [...draft.doc, block] }, false, async page => {
         await choose(page, '小红书笔记');
@@ -217,6 +229,14 @@ async function main() {
         assert.equal(await page.evaluate(() => window.handoff), undefined);
       });
     }
+    await withDraft(browser, app, { ...draft, doc: [...draft.doc, photo(22, '同图异图题', { uid: 'repeat' })] }, false, async page => {
+      await page.getByRole('button', { name: '转到其他平台', exact: true }).click();
+      const destinations = page.getByRole('dialog', { name: '选一个编辑台' });
+      await destinations.getByRole('button', { name: '新闻稿', exact: true }).waitFor();
+      await destinations.getByRole('button', { name: '小红书笔记', exact: true }).click();
+      await page.getByRole('alert').getByText(/图题不同.*只能出现一次/).waitFor();
+      assert.equal(await page.evaluate(() => window.handoff), undefined);
+    });
     await withDraft(browser, app, draft, false, async page => {
       const field = page.locator('#wxc-title-input');
       await field.waitFor();

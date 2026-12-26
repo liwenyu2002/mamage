@@ -195,6 +195,14 @@ async function verifyMerge(page) {
     layout.doc[1] = { ...layout.doc[1], src: '/crop/opening.jpg', originalImageSrc: '/image/shared.jpg', caption: '排版新图题' };
     layout.doc[3] = { ...layout.doc[3], src: '/crop/roundtable.jpg', originalImageSrc: '/image/shared.jpg' };
     const before = JSON.stringify(layout);
+    const galleryWriteback = writeLayoutToContent(article, layout).snapshot.article.markdown;
+    const localLayout = { ...layout, doc: layout.doc.map(block => block.uid === first
+      ? { ...block, src: 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAACklEQVR4nGMAAQAABQABDQottAAAAABJRU5ErkJggg==' } : block) };
+    const editedArticle = { ...article, markdown: article.markdown.replace('结语。', '内容稿已编辑的结语。') };
+    const beforeLocal = JSON.stringify([localLayout, editedArticle]);
+    let localError;
+    try { writeLayoutToContent(editedArticle, localLayout); }
+    catch (error) { localError = error.message; }
     const edited = freezeContent({ ...article, markdown: article.markdown.replace('![开幕图题](/image/shared.jpg)\n\n', '') });
     let conflict;
     try { mergeContentIntoLayout(edited, layout); }
@@ -202,10 +210,14 @@ async function verifyMerge(page) {
     const images = choice => mergeContentIntoLayout(edited, layout, { photos: { [first]: choice } })
       .doc.filter(block => block.type === 'imageCard').map(({ uid, caption, src }) => ({ uid, caption, src }));
     return { markdown: writeback.snapshot.article.markdown, beforeUnchanged: before === JSON.stringify(layout),
+      galleryWriteback, localError, localUnchanged: beforeLocal === JSON.stringify([localLayout, editedArticle]),
       conflict, first, second, keep: images('layout'), remove: images('content') };
   });
   assert.equal(result.markdown, '请看[活动页面](https://campus.test/event?a=1&b=2)，**周五**前提交。\n\n只修改第二段。');
   assert.equal(result.beforeUnchanged, true);
+  assert.equal(result.galleryWriteback, '开幕。\n\n![排版新图题](/crop/opening.jpg)\n\n圆桌。\n\n![圆桌图题](/crop/roundtable.jpg)\n\n结语。');
+  assert.match(result.localError, /第 2 块的排版裁切版本无法回写.*本次未更新内容稿/);
+  assert.equal(result.localUnchanged, true);
   assert.equal(result.conflict.code, 'PHOTO_EDIT_CONFLICT');
   assert.deepEqual(result.conflict.rows.map(({ uid, content }) => [uid, content]), [[result.first, null]]);
   const second = { uid: result.second, caption: '圆桌图题', src: '/crop/roundtable.jpg' };
