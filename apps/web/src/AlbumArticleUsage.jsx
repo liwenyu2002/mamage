@@ -34,7 +34,7 @@ export function photoUsage(reports) {
   else if (pending) status = '待比对';
   else if (partial) status = '比对不完整';
   else if (unavailable) status = '比对暂不可用';
-  return { byPhoto, sequence, status };
+  return { byPhoto, sequence, status, incomplete };
 }
 
 function ReportSource({ article, source, onRead }) {
@@ -48,8 +48,28 @@ function ReportSource({ article, source, onRead }) {
   </button>;
 }
 
-export function PhotoReportSources({ entries, onRead }) {
+function PhotoReportSources({ entries, onRead }) {
   return [...entries.values()].map(entry => <ReportSource key={entry.article.id} {...entry} onRead={onRead} />);
+}
+
+// The details panel is inside the viewer's focus trap. Only show exact
+// photo matches, and only fetch on request when the article rail is folded.
+export function PhotoPublications({ usage, index, list, enabled, checked, onCheck, onRead }) {
+  const entries = usage.byPhoto.get(index);
+  if (!enabled) return <button className="viewer-publications__check" type="button"
+    onClick={onCheck}>查找刊用报道</button>;
+  if (!checked && !entries) return null;
+  if (!entries) {
+    if (!list.articles || usage.incomplete) {
+      return <span role="status">{list.failed ? '刊用线索暂不可用' :
+        !list.articles || usage.status === '待比对' ? '正在比对刊用照片…' : '部分报道尚未完成比对'}</span>;
+    }
+    return <span role="status">暂未找到使用这张照片的报道</span>;
+  }
+  return <section className="article-usage viewer-publications" aria-label="这张照片的刊用线索">
+    <h3>刊用线索 <span>{entries.size} 篇{usage.incomplete ? '（部分）' : ''}</span></h3>
+    <PhotoReportSources entries={entries} onRead={onRead} />
+  </section>;
 }
 
 function UsageList({ byPhoto, sequence, photos, onPreview, onRead }) {
@@ -92,10 +112,10 @@ function UsageList({ byPhoto, sequence, photos, onPreview, onRead }) {
   </>;
 }
 
-export default function AlbumArticleUsage({ reports, photos, onPreview, onRead }) {
+export default function AlbumArticleUsage({ usage, photos, onPreview, onRead }) {
   const [expanded, setExpanded] = React.useState(false);
   const id = React.useId();
-  const { byPhoto, sequence, status } = React.useMemo(() => photoUsage(reports), [reports]);
+  const { byPhoto, sequence, status } = usage;
   return <div className="article-usage">
     <button type="button" className="article-usage__toggle" aria-expanded={expanded} aria-controls={id}
       onClick={() => setExpanded(!expanded)}>

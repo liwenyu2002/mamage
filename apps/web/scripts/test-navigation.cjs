@@ -186,3 +186,30 @@ test('same-location dialogs honor navigation blockers and normal navigation stil
   assert.equal(nav.pushLayer('reader', null, { assetId: 2 }), true);
   assert.equal(win.history.length, 2);
 });
+
+test('reading a report from photo details respects edit blockers and returns to the same photo', async () => {
+  const { nav, win, api } = setup('/?projectId=2&q=forum');
+  const scope = {}, article = { assetId: 18 };
+  api.openMediaRoute(23);
+  const from = nav.getSnapshot().entry.key;
+  const show = () => nav.pushLayer('reader', scope, article, { omitParams: ['photoId'] });
+  const unblock = nav.block(next => next.includes('photoId='));
+  assert.equal(show(), false);
+  unblock();
+  assert.equal(show(), true);
+  assert.equal(nav.getSnapshot().url, '/?projectId=2&q=forum');
+  assert.equal(nav.layer('reader', scope), article);
+  api.openMediaRoute(44);
+  assert.equal(nav.closeLayer('reader', scope), false);
+  api.closeMediaRoute();
+  await tick();
+  assert.equal(nav.closeLayer('reader', scope), true);
+  await tick();
+  assert.equal(nav.getSnapshot().entry.key, from);
+  assert.equal(win.location.searchParams.get('photoId'), '23');
+  assert.equal(nav.layer('reader', scope), null);
+  win.history.forward(); await tick();
+  assert.equal(nav.layer('reader', scope), article);
+  nav.navigate('/?projectId=3', { replace: true });
+  assert.equal(nav.closeLayer('reader', scope), false);
+});

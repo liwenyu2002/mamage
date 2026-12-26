@@ -57,7 +57,7 @@ async function bundle() {
   return { html, files: new Map(output.map(item => ['/' + item.fileName, item])) };
 }
 
-async function scenario(browser, app, { mobile = false, items = articles, photos = project.photos, replies = [{ matches }] }, check) {
+async function scenario(browser, app, { mobile = false, openRail = true, items = articles, photos = project.photos, replies = [{ matches }] }, check) {
   const page = await browser.newPage({ viewport: mobile ? { width: 320, height: 568 } : { width: 1280, height: 800 },
     isMobile: mobile, hasTouch: mobile, serviceWorkers: 'block' });
   const calls = [], errors = [];
@@ -100,7 +100,7 @@ async function scenario(browser, app, { mobile = false, items = articles, photos
     await toggle.waitFor();
     if (mobile) {
       assert.deepEqual(calls, []);
-      await toggle.tap();
+      if (openRail) await toggle.tap();
     }
     const usage = rail.locator('.article-usage');
     const summary = usage.getByRole('button', { name: /照片刊用线索/ });
@@ -163,6 +163,50 @@ async function main() {
   const browser = await chromium.launch();
   try {
     for (const mobile of [false, true]) await scenario(browser, app, { mobile }, verifyUsage);
+    for (const mobile of [false, true]) await scenario(browser, app, { mobile }, async ({ page, summary, usage, calls }) => {
+      await summary.getByText('匹配 3 张（部分）').waitFor();
+      await summary.click();
+      await usage.getByRole('button', { name: '预览本册照片：IMG_103.jpg' }).click();
+      const viewer = page.getByRole('dialog', { name: '媒体查看器' });
+      if (mobile) await viewer.getByRole('button', { name: '显示信息' }).tap();
+      const panel = viewer.getByRole('region', { name: '这张照片的刊用线索' });
+      await panel.waitFor();
+      assert.equal(await panel.getByRole('button').count(), 2);
+      assert.ok(await panel.evaluate(node => node.scrollWidth <= node.clientWidth + 1));
+      assert.deepEqual(calls, ['articles', 'article-photos']);
+      await panel.getByRole('button', { name: /论坛现场/ }).click();
+      const reader = page.getByRole('dialog', { name: first.title });
+      await reader.getByRole('img', { name: '开幕合影' }).waitFor();
+      assert.equal(new URL(page.url()).searchParams.has('photoId'), false);
+      assert.equal(await viewer.count(), 0);
+      await reader.getByRole('button', { name: '关闭', exact: true }).click();
+      await viewer.getByText('1 / 3 · 文章配图').waitFor();
+      assert.equal(new URL(page.url()).searchParams.get('photoId'), '103');
+      await panel.waitFor();
+      await page.keyboard.press('ArrowRight');
+      await viewer.getByText('2 / 3 · 文章配图').waitFor();
+      assert.equal(await panel.getByRole('button').count(), 1);
+      await panel.getByRole('button', { name: /论坛现场/ }).waitFor();
+      await page.keyboard.press('ArrowRight');
+      await viewer.getByText('3 / 3 · 文章配图').waitFor();
+      await panel.getByRole('button', { name: /嘉宾访谈/ }).waitFor();
+      assert.equal(await panel.getByRole('button').count(), 1);
+      assert.deepEqual(calls, ['articles', 'article-photos', 'articles/1', 'articles/1/images/' + imageKey]);
+    });
+    await scenario(browser, app, { mobile: true, openRail: false }, async ({ page, calls }) => {
+      await page.locator('[data-photo-id="101"] img').first().tap();
+      const viewer = page.getByRole('dialog', { name: '媒体查看器' });
+      await viewer.getByRole('button', { name: '显示信息' }).tap();
+      const check = viewer.getByRole('button', { name: '查找刊用报道' });
+      await check.waitFor();
+      assert.deepEqual(calls, [], 'Opening the info panel alone should not trigger an expensive scan');
+      await check.tap();
+      await viewer.getByRole('button', { name: /论坛现场/ }).waitFor();
+      assert.deepEqual(calls, ['articles', 'article-photos']);
+      await page.keyboard.press('ArrowRight');
+      await viewer.getByText('部分报道尚未完成比对').waitFor();
+      assert.equal(await viewer.getByRole('button', { name: /论坛现场/ }).count(), 0);
+    });
     const many = Array.from({ length: 42 }, (_, i) => photo(300 + i));
     for (const mobile of [false, true]) await scenario(browser, app, {
       mobile, photos: many, items: [{ ...first, edition: 'early' }, { ...first, id: 2, edition: 'later' }],

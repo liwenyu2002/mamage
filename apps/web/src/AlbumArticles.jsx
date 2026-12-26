@@ -5,7 +5,7 @@ import { ArrowUpRight, Newspaper, PanelRightClose, Plus, Trash2, X } from 'lucid
 import { GlassPopoverPanel } from './components/liquid-glass/glass-popover';
 import { Button } from './ui';
 import { AlbumArticleReader } from './activityDialogs';
-import AlbumArticleUsage from './AlbumArticleUsage';
+import AlbumArticleUsage, { PhotoPublications, photoUsage } from './AlbumArticleUsage';
 import { searchReports, ReportSnippet } from './ReportSearch';
 import AlbumArticleEdit, { ArticleUndo } from './AlbumArticleEdit';
 import ArticleAlbumSuggestions, { useArticleAlbums } from './ArticleAlbumSuggestions';
@@ -152,7 +152,7 @@ function useArticles(projectId, enabled, reviewing, photos, revision, query) {
   return list;
 }
 
-function ArticleList({ list, reports, photos, onPreview, onReview, onRead, onEdit }) {
+function ArticleList({ list, reports, usage, photos, onPreview, onReview, onRead, onEdit }) {
   const { articles, canReview, failed } = list;
   const relatedAlbums = useArticleAlbums(list.projectId, list.canSuggestAlbums, articles);
   if (!articles) return <p role="status">{failed ? '文章暂时无法加载' : '加载中…'}</p>;
@@ -161,7 +161,7 @@ function ArticleList({ list, reports, photos, onPreview, onReview, onRead, onEdi
     {canReview === true && onReview && <Button size="small" aria-haspopup="dialog" onClick={onReview}>查找报道</Button>}
   </p>;
   return <>
-    {!list.query && <AlbumArticleUsage reports={reports} photos={photos} onPreview={onPreview} onRead={onRead} />}
+    {!list.query && <AlbumArticleUsage usage={usage} photos={photos} onPreview={onPreview} onRead={onRead} />}
     {reports.map(({ article, result }) => <ArticleCard key={article.id} query={list.query} article={article} photos={photos} onRead={onRead}
       relatedAlbums={relatedAlbums}
       onRemove={canReview === true && list.editableEvents.some(item => item.id === article.eventId) ? onEdit : null}
@@ -172,7 +172,7 @@ function ArticleList({ list, reports, photos, onPreview, onReview, onRead, onEdi
   </>;
 }
 
-export default function AlbumArticles({ projectId, scope, compact, query, photos, onPreview, previewing, reviewing, toggleRef, onReview, onWrite }) {
+export default function AlbumArticles({ projectId, scope, compact, query, photos, inspector, onPreview, previewing, reviewing, toggleRef, onReview, onWrite }) {
   const id = React.useId();
   const [manualOpen, setOpen] = useNavigationState('articleRail', null);
   const [visit, openReader, closeReader] = useNavigationLayer('albumReader', scope);
@@ -181,13 +181,16 @@ export default function AlbumArticles({ projectId, scope, compact, query, photos
   const [revision, refresh] = React.useReducer(n => n + 1, 0);
   const opener = React.useRef(null);
   const automatic = manualOpen == null && !compact && Boolean(query || photos.length);
-  const enabled = !reviewing && (automatic || manualOpen === true || visit?.projectId === projectId);
+  const [checked, checkPhoto] = useNavigationState('checkPublication', false);
+  const showInspector = !query && previewing && inspector?.outlet && inspector.photoId;
+  const railEnabled = automatic || manualOpen === true || visit?.projectId === projectId;
+  const enabled = !reviewing && (railEnabled || Boolean(showInspector && checked));
   const list = useArticles(projectId, enabled, reviewing, photos, revision, query);
   const reading = enabled && visit?.projectId === projectId && list.articles?.find(item => item.id === visit.assetId);
   React.useEffect(() => {
     if (enabled && visit && !reading && (list.articles || list.failed)) closeReader();
   }, [enabled, visit, reading, list.articles, list.failed, closeReader]);
-  const open = enabled && (manualOpen === true || Boolean(list.articles?.length));
+  const open = railEnabled && enabled && (manualOpen === true || Boolean(list.articles?.length));
   const indexes = React.useMemo(() => {
     const map = new Map();
     if (list.matches) photos.forEach((photo, i) => {
@@ -201,6 +204,13 @@ export default function AlbumArticles({ projectId, scope, compact, query, photos
     result: resolveMatch(list, article, indexes),
   })), [list, indexes]);
 
+  const usage = React.useMemo(() => photoUsage(reports), [reports]);
+
+  function readFromPhoto(article) {
+    if (openReader({ projectId, assetId: article.id, position: 0 }, { omitParams: ['photoId'] })) {
+      inspector.remember();
+    }
+  }
   function read(article, button) {
     opener.current = button;
     openReader({ projectId, assetId: article.id, position: 0 });
@@ -274,12 +284,14 @@ export default function AlbumArticles({ projectId, scope, compact, query, photos
     </div>
     <div className="album-articles__list" id={id} hidden={!open}>
       {open && removed && <ArticleUndo key={removed.url} projectId={projectId} removed={removed} onRestore={saved} />}
-      {open && <ArticleList list={list} reports={reports} photos={photos} onPreview={onPreview} onReview={onReview}
+      {open && <ArticleList list={list} reports={reports} usage={usage} photos={photos} onPreview={onPreview} onReview={onReview}
         onRead={read} onEdit={edit} />}
     </div>
   </GlassPopoverPanel>;
   return <>
     {compact ? createPortal(panel, document.body) : panel}
+    {showInspector && createPortal(<PhotoPublications usage={usage} list={list} index={indexes.get(inspector.photoId)}
+      enabled={enabled} checked={checked} onCheck={() => checkPhoto(true)} onRead={readFromPhoto} />, inspector.outlet)}
     {editing && <AlbumArticleEdit {...editing} projectId={projectId} onSaved={saved}
       onClose={stale => { setEditing(null); if (stale) refresh(); }} />}
     {reading && <AlbumArticleReader key={reading.id} projectId={projectId} article={reading}

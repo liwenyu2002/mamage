@@ -714,6 +714,8 @@ function ProjectDetailInner({
   }, [viewerVisible, albumSearchOptions, refreshAlbumSearch]);
   const [viewerDetailsVisible, setViewerDetailsVisible] = React.useState(() => typeof window !== 'undefined' && window.innerWidth > 900);
   const viewerInfoButtonRef = React.useRef(null);
+  const [publicationOutlet, setPublicationOutlet] = React.useState(null);
+  const publicationOrigin = React.useRef(null);
   const viewerAppearance = useViewerAppearance();
   const [viewerDirection, setViewerDirection] = React.useState(1);
   const currentViewerIsVideo = React.useMemo(() => isVideoMeta(photoMetas?.[viewerIndex]), [photoMetas, viewerIndex]);
@@ -3336,14 +3338,24 @@ function ProjectDetailInner({
       }
       return;
     }
-    if ((!viewerVisible || viewerIndex !== idx) && !openViewerAt(idx)) return;
+    if (!viewerVisible || viewerIndex !== idx) {
+      if (!openViewerAt(idx)) return;
+      // Back from a publication restores the filtered sequence as well as the
+      // image. A refreshed gallery may have reordered or removed its photos.
+      const origin = publicationOrigin.current;
+      if (origin?.key === route.entry.key && origin.projectId === projectId) {
+        const positions = new Map(photoMetas.map((photo, i) => [getPhotoRecordId(photo), i]));
+        const indexes = origin.photoIds.map(id => positions.get(id)).filter(i => i !== undefined);
+        if (indexes.includes(idx)) setViewerSeq({ label: origin.label, indexes });
+      }
+    }
     const targetPhotoId = getPhotoRecordId(photoMetas[idx]);
     missingAutoOpenKey.current = '';
     lastAutoOpenedPhotoKeyRef.current = key;
     if (typeof onInitialOpenPhotoHandled === 'function') {
       onInitialOpenPhotoHandled(targetPhotoId);
     }
-  }, [routeProjectId, routePhotoId, initialOpenPhotoSrc, canBrowse, gallerySettled, searching, photoMetas, projectId, openViewerAt, onInitialOpenPhotoHandled, viewerVisible, viewerIndex]);
+  }, [route.entry.key, routeProjectId, routePhotoId, initialOpenPhotoSrc, canBrowse, gallerySettled, searching, photoMetas, projectId, openViewerAt, onInitialOpenPhotoHandled, viewerVisible, viewerIndex]);
 
   const closeViewer = React.useCallback(() => {
     if (new URLSearchParams(window.location.search).has('photoId')) {
@@ -4106,6 +4118,15 @@ function ProjectDetailInner({
           compact={compactArticles} previewing={viewerVisible} reviewing={Boolean(activityAssetsFrom)} toggleRef={articlesToggleRef}
           onReview={() => setActivityAssetsFrom('articles')}
           scope={reportScope} onWrite={onWriteReport}
+          inspector={publicationOutlet && {
+            outlet: publicationOutlet, photoId: currentViewerPhotoId,
+            remember: () => {
+              publicationOrigin.current = viewerSeq && {
+                key: route.entry.key, projectId, label: viewerSeq.label,
+                photoIds: viewerSeq.indexes.map(index => getPhotoRecordId(photoMetas[index])).filter(Boolean),
+              };
+            },
+          }}
           projectId={activityProjectId} photos={photoMetas} onPreview={(index, indexes) => {
             if (openViewerAt(index)) setViewerSeq({ label: '文章配图', indexes });
           }} />}
@@ -4988,6 +5009,8 @@ function ProjectDetailInner({
 
                           <div className="viewer-semantic-panel">
                                {searchKeywordTrimmed && <SearchMatchEvidence evidence={meta.matchEvidence} />}
+                               {activityProjectId && !detailSearchVisible && viewerDetailsVisible && !viewerToneVisible &&
+                            !viewerToneLoading && <div ref={setPublicationOutlet} className="viewer-publication-slot" />}
                                {pending && !hasDesc && !hasTags &&
                             <div className="viewer-analysis-pending">
                                    <span className="detail-analysis-dot" />

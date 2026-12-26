@@ -60,7 +60,7 @@ export function useNavigationScroll(contentRef) {
 export function useNavigationLayer(name, scope) {
   useNavigation();
   const nav = getNavigation();
-  const open = React.useCallback(value => nav.pushLayer(name, scope, value), [name, scope, nav]);
+  const open = React.useCallback((value, options) => nav.pushLayer(name, scope, value, options), [name, scope, nav]);
   const close = React.useCallback(() => nav.closeLayer(name, scope), [name, scope, nav]);
   return [nav.layer(name, scope), open, close];
 }

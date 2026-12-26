@@ -80,7 +80,12 @@ export function createNavigation(win) {
     getSnapshot: () => snapshot,
     subscribe: listener => { listeners.add(listener); return () => listeners.delete(listener); },
     navigate, back,
-    pushLayer: (name, scope, value) => navigate(href(), { keepScroll: true, layer: { name, scope, value } }),
+    pushLayer: (name, scope, value, { omitParams = [] } = {}) => {
+      // An article opened from a photo replaces the visible dialog, but Back
+      // must still restore that photo. Run the normal unsaved-edits blockers.
+      const target = omitParams.length ? withoutParams(href(), omitParams) : href();
+      return navigate(target, { keepScroll: true, layer: { name, scope, value, target } });
+    },
     layer: (name, scope) => {
       const current = layers.get(snapshot.entry.views?.[name]);
       return current?.name === name && current.scope === scope ? current.value : null;
@@ -88,7 +93,7 @@ export function createNavigation(win) {
     closeLayer: (name, scope) => {
       const entry = snapshot.entry;
       const current = layers.get(entry.key);
-      if (!current || current.name !== name || current.scope !== scope || entry.previous?.url !== href()) return false;
+      if (!current || current.name !== name || current.scope !== scope || current.target !== href() || !entry.previous) return false;
       back(href());
       return true;
     },

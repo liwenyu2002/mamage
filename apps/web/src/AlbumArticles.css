@@ -325,3 +325,38 @@ body:has(.detail-gallery-layout > .album-articles[data-open="true"]) .station-la
   .album-articles__toggle[aria-expanded="false"] { min-height: 44px; justify-content: center; }
   .album-articles__toggle[aria-expanded="false"] span { display: none; }
 }
+
+.viewer-publication-slot:empty { display: none; }
+.viewer-publication-slot {
+  pointer-events: auto;
+  min-width: 0;
+  font-size: 12px;
+  line-height: 1.45;
+}
+.viewer-publication-slot > [role="status"] { color: var(--glass-control-muted); }
+.viewer-publications {
+  padding: 6px 8px;
+  color: inherit;
+}
+.viewer-publications h3 {
+  margin: 0;
+  padding: 4px;
+  font-size: 13px;
+  font-weight: 600;
+}
+.viewer-publications h3 span { color: var(--glass-control-muted); font-size: 12px; font-weight: 400; }
+.viewer-publications__check {
+  border: 0;
+  background: transparent;
+  font: inherit;
+  min-height: 36px;
+  padding: 0;
+  color: inherit;
+  cursor: pointer;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+.viewer-publication-slot button:focus-visible { outline: 2px solid var(--glass-focus); outline-offset: 1px; }
+@media (max-width: 900px) {
+  .viewer-publication-slot button { min-height: 44px; }
+}
