@@ -180,6 +180,7 @@ export default function NewsDraftChat({ article, storageKey, headers, disabled, 
     if (busy.current || disabled) return;
     busy.current = true; setSubmitting(true); setError('');
     const token = getToken();
+    let submittedId;
     try {
       const data = {
         source: snapshot.source, instruction: snapshot.instruction,
@@ -207,6 +208,7 @@ export default function NewsDraftChat({ article, storageKey, headers, disabled, 
         return;
       }
       setPending(next); setProposal(null); setContext(next); setQuestion(''); setInstruction('');
+      submittedId = next.clientRequestId;
       await request('/api/wechat-compositions/revision', {
         method: 'POST', headers: sessionHeaders(token, headers), data: { ...data, clientRequestId: next.clientRequestId },
       });
@@ -214,7 +216,9 @@ export default function NewsDraftChat({ article, storageKey, headers, disabled, 
     } catch (failure) {
       if (alive.current && token === getToken()) {
         setError(failure.message || '暂未确认改稿任务，原稿已保留');
-        if ([400, 413, 422].includes(failure.status)) {
+        const sourceUnavailable = failure.details?.code === 'ACTIVITY_SOURCE_UNAVAILABLE';
+        if (sourceUnavailable && submittedId) settled.current = submittedId;
+        if (sourceUnavailable || [400, 413, 422].includes(failure.status)) {
           setPending(null);
           setInstruction(snapshot.instruction);
         }

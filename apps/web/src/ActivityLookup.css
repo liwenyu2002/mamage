@@ -113,3 +113,13 @@
 .activity-lookup-coverage ul ul { display: grid; gap: 2px; }
 .activity-lookup-coverage ul ul li { display: flex; flex-wrap: wrap; gap: 0 8px; }
 .activity-lookup-photo-id { color: var(--glass-control-muted); font-size: 13px; }
+
+@media (max-width: 768px) {
+  .activity-lookup-mask {
+    top: var(--activity-viewport-top);
+    bottom: auto;
+    height: var(--activity-viewport-height);
+  }
+
+  .activity-lookup-mask > .activity-lookup { max-height: 100%; }
+}

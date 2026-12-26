@@ -174,6 +174,11 @@ function ScopedNewsPhotoPicker({ workspaceId, photos, materialPhotos, onConfirm,
   const [limitNotice, setLimitNotice] = React.useState(false);
   const [preview, setPreview] = React.useState(null);
   const clearRef = React.useRef(null);
+  const confirmingRequest = React.useRef(null);
+  const [confirming, setConfirming] = React.useState(false);
+  const [confirmNotice, setConfirmNotice] = React.useState('');
+  const [unavailableIds, setUnavailableIds] = React.useState([]);
+  React.useLayoutEffect(() => () => confirmingRequest.current?.abort(), []);
   const selectedOrder = React.useMemo(() => new Map(selected.map((photo, index) => [photo.id, index + 1])), [selected]);
   const headers = React.useMemo(() => workspaceHeaders(workspaceId), [workspaceId]);
   const browsingAlbums = source === 'albums' && !album;
@@ -199,8 +204,9 @@ function ScopedNewsPhotoPicker({ workspaceId, photos, materialPhotos, onConfirm,
   const hasTimeline = sections.size > 0 || album?.timelineEnabled === true || album?.meta?.timelineEnabled === true;
   const localSectionFilter = section !== 'all' && filteredSection === undefined;
   // A request may reach an older server during a rolling update.
-  const visibleRows = React.useMemo(() => section === 'all' ? rows : rows.filter(photo => timelineKey(photo) === section),
-    [rows, section]);
+  const visibleRows = React.useMemo(() => browsingAlbums ? rows : rows.filter(photo =>
+    !unavailableIds.includes(photo.id) && (section === 'all' || timelineKey(photo) === section)),
+  [browsingAlbums, rows, section, unavailableIds]);
 
   const openAlbum = next => {
     setAlbum(next);
@@ -208,24 +214,73 @@ function ScopedNewsPhotoPicker({ workspaceId, photos, materialPhotos, onConfirm,
     setSection('all');
     setKeyword('');
   };
+  const resetConfirmation = () => {
+    confirmingRequest.current?.abort();
+    confirmingRequest.current = null;
+    setConfirming(false);
+    setConfirmNotice('');
+  };
+  const confirm = async () => {
+    if (confirmingRequest.current) return;
+    if (!selected.length) { onConfirm([]); return; }
+    const controller = new AbortController();
+    confirmingRequest.current = controller;
+    setConfirming(true);
+    setConfirmNotice('');
+    let current;
+    try {
+      current = await readableStationPhotos(selected, { workspaceId, signal: controller.signal, requireScopedProjection: true });
+    } catch {
+      if (!controller.signal.aborted) setConfirmNotice('暂时无法核对所选照片，请重试。');
+      return;
+    } finally {
+      if (confirmingRequest.current === controller) {
+        confirmingRequest.current = null;
+        if (!controller.signal.aborted) setConfirming(false);
+      }
+    }
+    if (controller.signal.aborted) return;
+    const currentIds = new Set(current.map(photo => photo.id));
+    const removed = selected.flatMap((photo, index) => currentIds.has(photo.id) ? [] : [{ id: photo.id, position: index + 1 }]);
+    setSelected(current);
+    setLimitNotice(false);
+    if (removed.length) {
+      setUnavailableIds(previous => [...previous, ...removed.map(photo => photo.id)]);
+      const positions = removed.map(photo => photo.position).join('、');
+      const prompt = current.length ? '请核对剩余选择后继续。' : '请重新选图，或确认清空。';
+      setConfirmNotice(`原第 ${positions} 张照片在当前小组已不可用，已移除。${prompt}`);
+      return;
+    }
+    onConfirm(current);
+  };
+
   const remove = id => {
+    resetConfirmation();
     setSelected(previous => previous.filter(photo => photo.id !== id));
     setLimitNotice(false);
   };
   const choose = photo => {
     if (selectedOrder.has(photo.id)) remove(photo.id);
-    else if (selected.length < NEWS_PHOTO_LIMIT) { setSelected(previous => mergeNewsPhotos(previous, [photo])); setLimitNotice(false); }
+    else if (selected.length < NEWS_PHOTO_LIMIT) {
+      resetConfirmation();
+      setSelected(previous => mergeNewsPhotos(previous, [photo]));
+      setLimitNotice(false);
+    }
     else setLimitNotice(true);
   };
-  const move = (id, position) => setSelected(previous => {
-    const index = previous.findIndex(photo => photo.id === id);
-    if (index < 0 || index === position) return previous;
-    const next = [...previous];
-    const [moved] = next.splice(index, 1);
-    next.splice(position, 0, moved);
-    return next;
-  });
+  const move = (id, position) => {
+    resetConfirmation();
+    setSelected(previous => {
+      const index = previous.findIndex(photo => photo.id === id);
+      if (index < 0 || index === position) return previous;
+      const next = [...previous];
+      const [moved] = next.splice(index, 1);
+      next.splice(position, 0, moved);
+      return next;
+    });
+  };
   const selectVisible = () => {
+    resetConfirmation();
     setLimitNotice(selected.length + visibleRows.filter(photo => !selectedOrder.has(photo.id)).length > NEWS_PHOTO_LIMIT);
     setSelected(previous => mergeNewsPhotos(previous, visibleRows));
   };
@@ -236,10 +291,11 @@ function ScopedNewsPhotoPicker({ workspaceId, photos, materialPhotos, onConfirm,
     <Modal visible className="news-photo-picker" title="选择活动照片" width={820} onCancel={onClose} footer={
       <div className="news-picker-bottom">
         <SelectedPhotos photos={selected} onMove={move} onRemove={remove} onPreview={setPreview} clearRef={clearRef} />
+        {confirmNotice && <p role="alert" className="news-picker-message">{confirmNotice}</p>}
         <div className="news-picker-footer">
           <span role="status">已选 {selected.length} / {NEWS_PHOTO_LIMIT} 张{limitNotice ? '，已达上限' : ''}</span>
-          <Button ref={clearRef} theme="borderless" onClick={() => { setSelected([]); setLimitNotice(false); }}>清空选择</Button>
-          <Button type="primary" onClick={() => onConfirm(selected)}>使用所选照片</Button>
+          <Button ref={clearRef} theme="borderless" onClick={() => { resetConfirmation(); setSelected([]); setLimitNotice(false); }}>清空选择</Button>
+          <Button type="primary" loading={confirming} onClick={confirm}>使用所选照片</Button>
         </div>
       </div>}>
       <div className="news-picker">

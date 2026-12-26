@@ -85,12 +85,25 @@ async function material(db, ctx, eventId, query = {}) {
   const event = await activities.getEvent(db, ctx, eventId);
   if (assetId === null) {
     const catalogOnly = query.catalog === '1';
-    const linked = await dao.linkedSources(db, ctx.scope, event.id, { catalogOnly });
+    const attributed = versioned && query.attribute === '1' && !catalogOnly;
+    const linked = await dao.linkedSources(db, ctx.scope, event.id, { catalogOnly, withVersions: attributed });
     const sources = linked.map(({ id, title, url, channel, publishedAt, stale }) =>
       ({ id, title, url, channel, publishedAt, stale: Boolean(stale) }));
     if (catalogOnly) return { sources };
     const text = materialText(event, linked);
     if (!versioned) return { text, sources };
+    if (attributed && linked.length) {
+      const firstStart = text.indexOf('\n\n', event.name.length) + 2;
+      let nextStart = firstStart;
+      linked.forEach((asset, index) => {
+        // materialText places a blank line before each report's material.
+        const fragment = materialText(event, [asset]).slice(firstStart);
+        const start = nextStart;
+        const end = start + fragment.length;
+        Object.assign(sources[index], { start, end, version: sourceVersion(event, asset, asset.archiveDigest, asset.revisionDigest) });
+        nextStart = end + 2;
+      });
+    }
     const version = hash([event.id, text, sources]);
     return version === ifVersion ? { unchanged: true } : { text, sources, version };
   }
@@ -109,4 +122,4 @@ async function material(db, ctx, eventId, query = {}) {
     ...(versioned && { version: sourceVersion(event, asset, textDigest(asset.archiveText), textDigest(asset.revisionText)) }) };
 }
 
-module.exports = { forPhotos, material, archivedSources };
+module.exports = { forPhotos, material, archivedSources, sourceVersion };

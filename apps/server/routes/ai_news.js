@@ -18,7 +18,7 @@ const { getNewsGenerationAvailability, WECHAT_PHOTO_EVIDENCE_MESSAGE, NEWS_CHANN
 const quota = require('../lib/ai_quota');
 const { checkAndReserveQuota } = quota;
 const { checkFacts, checkForbiddenWords, generateCaptions, hasDraftQuantity } = require('../lib/news_fact_check');
-const { loadActivityEvidence, selectedSources, explicitActivitySources, assertNewsSourceAccess, snapshotNewsSources, readJobNewsSources, PHOTO_CONTEXT_MARKER,
+const { loadActivityEvidence, selectedSources, explicitActivitySources, assertNewsSourceAccess, snapshotNewsSources, readJobNewsSources, needsPhotoProjectSnapshot, PHOTO_CONTEXT_MARKER,
   assertJobActivitySources, ACTIVITY_SOURCE_UNAVAILABLE } = require('../lib/news_activity_evidence');
 const { checkActivityClaims } = require('../lib/news_activity_claims');
 const { normalizeContentTemplate, omitReviewPlaceholders } = require('../lib/wechat_content_template');
@@ -588,7 +588,8 @@ router.get('/jobs/:jobId/references', requirePermission('ai.generate'), async (r
     const options = readJsonColumn(row.options, {});
     const sourceError = await unavailableNewsSources(() => assertNewsSourceAccess(pool, workspace, {
       activitySources: snapshot?.activitySources ?? options?.activitySources,
-      sources: snapshot?.newsSourceScope || readJobNewsSources(row, options, recoveryPhotoIds(row.selected_photo_ids)),
+      sources: readJobNewsSources(row, snapshot?.newsSourceScope ? { ...options, newsSourceScope: snapshot.newsSourceScope } : options,
+        recoveryPhotoIds(row.selected_photo_ids)),
     }));
     if (sourceError) return sendActivitySourceError(res, sourceError);
     const references = Array.isArray(snapshot?.usedReferenceArticles) ? snapshot.usedReferenceArticles
@@ -931,7 +932,7 @@ router.get('/batches/:batchId', requirePermission('ai.generate'), async (req, re
     const sourceError = verifySources ? await unavailableNewsSources(async () => {
       const [activitySources] = readJsonColumn(sourceProjection.activitySourceFlags, []) || [];
       const sources = readJsonColumn(sourceProjection.newsSourceScope, null);
-      if (sources) {
+      if (sources && !needsPhotoProjectSnapshot(sources)) {
         await assertNewsSourceAccess(pool, workspace, { activitySources, sources });
       } else if (jobRows.length) {
         const record = await aiNewsDao.findLegacyBatchSourceJob(pool, id, jobRows[0].id, scope, PHOTO_CONTEXT_MARKER);
@@ -942,7 +943,7 @@ router.get('/batches/:batchId', requirePermission('ai.generate'), async (req, re
           sources: readJobNewsSources({
             project_id: record.project_id ?? sourceProjection.project_id,
             prompt_text: record.photoContextTail == null ? null : PHOTO_CONTEXT_MARKER + record.photoContextTail,
-          }, options, recoveryPhotoIds(sourceProjection.selected_photo_ids)),
+          }, sources ? { ...options, newsSourceScope: sources } : options, recoveryPhotoIds(sourceProjection.selected_photo_ids)),
         });
       }
     }) : null;

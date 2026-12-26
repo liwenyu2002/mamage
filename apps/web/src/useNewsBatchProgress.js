@@ -43,12 +43,12 @@ export default function useNewsBatchProgress(headers, processedJobIds, onResults
     return () => activePoll.current?.abort();
   }, [scope]);
 
-  const restoreBatchTracking = React.useCallback((draft, { revalidate = Boolean(draft.revalidateNewsSources) } = {}) => {
+  const restoreBatchTracking = React.useCallback((draft, { revalidate = Boolean(draft.revalidateNewsSources), suspend = false } = {}) => {
     activePoll.current?.abort();
     generationBaseRef.current = draft.generationBase || {};
     setTracking({ id: draft.batchId || null, scope: currentScope.current, revalidate });
     const status = draft.batchStatus === 'unavailable' ? '' : draft.batchStatus;
-    setBatchStatus(status || (draft.batchId ? 'pending' : ''));
+    setBatchStatus(suspend ? 'unavailable' : status || (draft.batchId ? 'pending' : ''));
     setChannelJobs(draft.channelJobs || {});
     setGeneration({ scope: currentScope.current, startedAt: draft.generationStartedAt || (draft.batchId ? Date.now() : null) });
     setTrackingError('');

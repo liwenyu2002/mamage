@@ -180,7 +180,10 @@ async function verify(browser, app, width) {
   await review.getByText(/周雨表示/).waitFor();
   assert.equal(reviews[0].title, '旧标题');
   assert.deepEqual(reviews[0].photoIds, [34, 35]);
-  assert.deepEqual(reviews[0].form.activitySources, [{ eventId: 24, assetId: 123, url: 'https://news.test/post' }]);
+  assert.deepEqual(reviews[0].form.activitySources, [{
+    eventId: 24, assetId: 123, url: 'https://news.test/post', title: '论坛报道', version: originalVersion,
+    excerpts: ['论坛报道\n出处：官网', '确认时的原文'],
+  }]);
   assert.equal(await review.getByRole('link').first().getAttribute('href'), 'https://news.test/post');
   assert.ok(await review.evaluate(el => el.scrollWidth <= el.clientWidth));
   await page.waitForFunction(() => localStorage.fixture.includes('普通规则提醒'));
@@ -353,7 +356,10 @@ async function verify(browser, app, width) {
   const saved = await page.evaluate(() => JSON.parse(localStorage.fixture));
   assert.deepEqual(saved.selectedPhotos.map(photo => String(photo.id)), ['34', '35', 'local-file', '43', '41']);
   assert.deepEqual(saved.selectedPhotos.slice(-2).map(photo => photo.url), ['/original-43.jpg', '/original-41.jpg']);
-  assert.deepEqual(saved.formValues.activitySources, [{ eventId: 24, assetId: 123, url: 'https://news.test/post' }]);
+  assert.deepEqual(saved.formValues.activitySources, [{
+    eventId: 24, assetId: 123, url: 'https://news.test/post', title: '论坛报道', version: originalVersion,
+    excerpts: ['第一段原文。\n\n第三段原文。'],
+  }]);
   assert.equal(saved.channelContent.press_release.markdownText, '已有正文');
   assert.deepEqual(errors, []);
   await page.close();

@@ -96,6 +96,17 @@ window.fetch = async (url, options = {}) => {
     }
     return json({ list: target.searchParams.get('keyword') ? [] : [album], hasMore: false });
   }
+  if (pathname === '/api/photos/station-items' && options.method === 'POST') {
+    if (new Headers(options.headers).get('X-Mamage-Unit-Id') !== String(workspaceId)) return json({}, 403);
+    const { photoIds } = JSON.parse(options.body);
+    const items = window.__denyMaterialSource ? [] : photoIds.flatMap(id => {
+      const photo = photos.find(item => item.id === id && item.type !== 'video');
+      return photo ? [{ ...photo, projectTitle: album.projectName, eventDate: album.eventDate,
+        url: photo.url + '&fresh=1', description: '编辑刚核实的活动现场画面', descriptionSource: 'editor',
+        tags: ['活动'], tagsSource: 'ai' }] : [];
+    });
+    return json({ items });
+  }
   const detail = /^\/api\/photos\/(\d+)$/.exec(pathname);
   if (detail) {
     if (new Headers(options.headers).get('X-Mamage-Unit-Id') !== String(workspaceId)) return json({}, 403);

@@ -285,18 +285,28 @@ async function findJobByClientRequestId(db, { userId, clientRequestId }) {
 }
 
 /** 排版任务回查（带 unit 与 options 过滤） */
-async function findLayoutJob(db, { userId, clientRequestId, unitId, purpose, orgScope, organizationId }) {
+async function findLayoutJob(db, { userId, clientRequestId, unitId, purpose, orgScope, organizationId, includeResult = true }) {
   const revisionSources = purpose === 'wechat-revision' ? `,
       CASE WHEN j.status='succeeded' THEN JSON_EXTRACT(j.options,'$.newsSourceScope') END AS newsSourceScope,
-      CASE WHEN j.status='succeeded' AND JSON_EXTRACT(j.options,'$.newsSourceScope') IS NULL THEN j.prompt_text END AS prompt_text` : '';
+      CASE WHEN j.status='succeeded' AND (JSON_EXTRACT(j.options,'$.newsSourceScope') IS NULL OR
+        (JSON_LENGTH(JSON_EXTRACT(j.options,'$.newsSourceScope.photoIds')) > 0 AND
+         JSON_EXTRACT(j.options,'$.newsSourceScope.photoProjects') IS NULL)) THEN j.prompt_text END AS prompt_text` : '';
+  const result = includeResult ? ',r.extra' : '';
+  const join = includeResult ? ' LEFT JOIN ai_results r ON r.job_id=j.id' : '';
+  const order = includeResult ? ' ORDER BY r.id DESC' : '';
   const [rows] = await db.query(
-    `SELECT j.id,j.status,j.error,j.failure_code,r.extra${revisionSources} FROM ai_jobs j LEFT JOIN ai_results r ON r.job_id=j.id
+    `SELECT j.id,j.status,j.error,j.failure_code${result}${revisionSources} FROM ai_jobs j${join}
       WHERE j.user_id=? AND j.client_request_id=? AND j.unit_id <=> ?
         AND JSON_UNQUOTE(JSON_EXTRACT(j.options,'$.purpose'))=?
         AND JSON_UNQUOTE(JSON_EXTRACT(j.options,'$.organizationScope'))=?
-        AND (j.organization_id IS NULL OR j.organization_id <=> ?) ORDER BY r.id DESC LIMIT 1`,
+        AND (j.organization_id IS NULL OR j.organization_id <=> ?) ${order} LIMIT 1`,
     [userId, clientRequestId, unitId, purpose, orgScope, organizationId]);
   return rows && rows.length ? rows[0] : null;
+}
+
+async function readLayoutJobResult(db, jobId) {
+  const [rows] = await db.query('SELECT extra FROM ai_results WHERE job_id=? ORDER BY id DESC LIMIT 1', [jobId]);
+  return rows[0]?.extra;
 }
 
 async function listStyleBlocksForLayout(db, { orgId, unitScopeSql, params }) {
@@ -319,6 +329,7 @@ async function findParagraphRewriteJob(db, { userId, clientRequestId, unitId, or
 
 module.exports.findJobByClientRequestId = findJobByClientRequestId;
 module.exports.findLayoutJob = findLayoutJob;
+module.exports.readLayoutJobResult = readLayoutJobResult;
 module.exports.listStyleBlocksForLayout = listStyleBlocksForLayout;
 module.exports.findParagraphRewriteJob = findParagraphRewriteJob;
 

@@ -19,6 +19,7 @@ function Source({ source }) {
 function ActivitySources({ activity }) {
   if (!activity) return null;
   if (activity.status === 'ambiguous') return <p>材料涉及多个场次，未合并核对。可在「取用活动资料」中选择本场报道。</p>;
+  if (activity.status === 'source_changed') return <p>引用报道已更新或无法取用，请移除旧摘录后重新选取报道。</p>;
   if (!activity.sources?.length) return <p>关联报道暂不可用，本次只检查了稿件和写作材料。</p>;
   return <details>
     <summary><BookOpen size={14} aria-hidden="true" />

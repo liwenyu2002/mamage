@@ -116,7 +116,9 @@ test('material append uses conditional confirmation, rereads changed previews, a
       await page.getByRole('dialog').waitFor({ state: 'detached' });
       assert.deepEqual(await page.evaluate(() => window.appended), {
         text: mode === 'excerpt' ? original + '\n\n' + report.url : mode === 'changed' ? revised : original,
-        sources: [{ eventId: 10, assetId: 1, url: report.url }],
+        sources: [{ eventId: 10, assetId: 1, url: report.url, ...(mode !== 'legacy' && {
+          title: report.title, version: mode === 'changed' ? secondVersion : firstVersion, excerpts: [mode === 'changed' ? revised : original],
+        }) }],
       });
       assert.ok(requests.every(request => request.versioned === '1' && request.assetId === '1'));
       assert.deepEqual(requests.map(request => request.ifVersion),
@@ -195,4 +197,21 @@ test('report reader rechecks a cached photo match before locating it in its own 
   assert.deepEqual(calls, [{ cached: '1', assetId: '1' }, { album: 72, cached: '1', assetId: '1' },
     { album: 72, assetId: '1' }, { album: 72, cached: '1', assetId: '1' },
     { cached: '1', assetId: '1' }, { cached: '1', assetId: '1' }]);
+});
+
+test('identical excerpts are not appended twice, URL edits retain the pin and removing A preserves B', () => {
+  const { appendActivityMaterial, detachActivitySource, editSourceMaterial } = require('../src/utils/newsSourceLinks.js');
+  const a = { eventId: 10, assetId: 1, url: report.url, version: firstVersion, excerpts: ['A 摘录'] };
+  const b = { eventId: 10, assetId: 2, url: report.url, version: secondVersion, excerpts: ['B 摘录'] };
+  const add = (form, ref) => appendActivityMaterial(form, '\n\n' + ref.excerpts[0] + '\n\n' + ref.url, [ref]);
+  const both = add(add({ sourceMaterial: '手填材料' }, a), b);
+  assert.deepEqual(add(both, a), both);
+  assert.equal(add(both, { ...a, version: secondVersion }), null);
+  const edited = editSourceMaterial(both, both.sourceMaterial.replaceAll(report.url, '编辑过的链接'));
+  assert.deepEqual(edited.activitySources, [a, b]);
+  const detached = detachActivitySource(both, a);
+  assert.deepEqual(detached.activitySources, [b]);
+  assert.doesNotMatch(detached.sourceMaterial, /A 摘录/);
+  assert.match(detached.sourceMaterial, /B 摘录/);
+  assert.ok(detached.sourceMaterial.includes(b.url));
 });

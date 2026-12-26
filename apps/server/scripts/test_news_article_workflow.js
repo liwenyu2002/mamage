@@ -64,6 +64,7 @@ function createDatabase() {
       .replaceAll('IN (?)', () => `IN (${lists.next().value.map(() => '?').join(', ')})`)
       .replace(/ FOR UPDATE$/, '')
       .replaceAll('<=>', 'IS')
+      .replaceAll('BINARY ', '')
       .replace('ON DUPLICATE KEY UPDATE tokens_used = tokens_used + VALUES(tokens_used)',
         'ON CONFLICT(org_id, period) DO UPDATE SET tokens_used = tokens_used + excluded.tokens_used')
       .replace('ON DUPLICATE KEY UPDATE org_id = org_id', 'ON CONFLICT(org_id, period) DO NOTHING');
@@ -466,7 +467,7 @@ test('HTTP matrix work reaches the model per channel and polling exposes only ge
       const rejection = await submit(payloadWith([second, source]), headers);
       assert.equal(rejection.status, 409);
       assert.equal(rejection.body.code, 'ACTIVITY_SOURCE_UNAVAILABLE');
-      assert.match(rejection.body.message, /删除旧报道及引用，或重新选取/);
+      assert.match(rejection.body.message, /移除旧摘录及引用，或重新选取/);
       denied ??= rejection;
       assert.deepEqual(rejection, denied, 'mixed inputs and different authorization failures have the same public response');
     }
@@ -730,7 +731,7 @@ test('HTTP matrix work reaches the model per channel and polling exposes only ge
         INSERT INTO photos(id,project_id,organization_id,unit_id,description,type,original_filename,photographer_id)
         VALUES (91,35,20,6,'授权期间可见的图片说明。','image','fixture.jpg',7)`);
       const source = { title: '活动', blocks: [{ uid: 'b-1', type: 'image', text: '图注', photoId: 91 }] };
-      const photoContext = { version: 1, photos: [{ id: 91, description: '授权期间可见的图片说明。' }], albums: [{ id: 35 }] };
+      const photoContext = { version: 1, photos: [{ id: 91, projectId: 35, description: '授权期间可见的图片说明。' }], albums: [{ id: 35 }] };
       const input = revision.buildRevisionRequest({ source, instruction: '核对图注' }, { photoContext });
       const pending = [];
       for (const legacy of [true, false]) {
@@ -805,5 +806,120 @@ test('HTTP matrix work reaches the model per channel and polling exposes only ge
     assert.equal((await request(`/jobs/${unknown}`)).status, 404);
     assert.equal(modelCalls.length, calls);
     assert.equal(db.prepare('SELECT org_id FROM ai_usage_quota WHERE org_id=0').get(), undefined);
+  });
+  await t.test('updated archive fingerprints block generation, execution, fact evidence and saved results', async () => {
+    fixture.pauseWorker();
+    await until(() => fixture.locks.size === 0, 'worker lock release before versioned submissions');
+    const { sourceVersion } = require('../lib/activity_writing');
+    const { hash } = require('../lib/wechat_monitor_content');
+    db.function('DATE_FORMAT', (value, format) => value);
+    db.function('SHA2', (value, bits) => value == null ? null : hash(value));
+    db.function('JSON_LENGTH', value => value == null ? null : JSON.parse(value).length);
+    db.exec(`
+      ALTER TABLE activity_events ADD COLUMN name TEXT;
+      ALTER TABLE activity_events ADD COLUMN event_date TEXT;
+      ALTER TABLE activity_assets ADD COLUMN title TEXT;
+      ALTER TABLE activity_assets ADD COLUMN channel TEXT;
+      ALTER TABLE activity_assets ADD COLUMN published_at TEXT;
+      ALTER TABLE activity_assets ADD COLUMN summary TEXT;
+      ALTER TABLE wechat_monitor_articles ADD COLUMN current_revision_id INTEGER;
+      ALTER TABLE wechat_monitor_articles ADD COLUMN source_url TEXT;
+      ALTER TABLE wechat_monitor_revisions ADD COLUMN plain_text TEXT;
+      ALTER TABLE wechat_monitor_revisions ADD COLUMN blocks TEXT;
+      CREATE TABLE activity_article_archives (asset_id INTEGER, plain_text TEXT, blocks TEXT, partial INTEGER);
+      CREATE TABLE activity_intel_reviews (asset_id INTEGER, intel_id INTEGER, version INTEGER);
+      CREATE TABLE activity_intel_articles (id INTEGER, scope_key TEXT, version INTEGER);
+      INSERT INTO organization_units VALUES (6, 20, NULL);
+      INSERT INTO organization_unit_memberships VALUES (6, 7, 'contributor', NULL);
+      INSERT INTO activity_events VALUES (40, '20:6', '同一场论坛', NULL);
+      INSERT INTO activity_albums VALUES (40, 31, 0);
+      INSERT INTO activity_assets VALUES
+        (61, 40, 'https://fixture.invalid/a', 'linked', NULL, NULL, '报道 A', '官网', NULL, NULL),
+        (62, 40, 'https://fixture.invalid/b', 'linked', NULL, NULL, '报道 B', '官网', NULL, NULL);
+      INSERT INTO activity_article_archives VALUES (61,'旧摘录 A','[]',0), (62,'摘录 B','[]',0);
+    `);
+    const refs = ['a', 'b'].map((name, index) => {
+      const assetId = 61 + index, url = 'https://fixture.invalid/' + name;
+      const excerpt = index ? '摘录 B' : '旧摘录 A';
+      const version = sourceVersion({ id: 40, name: '同一场论坛', date: null },
+        { id: assetId, url, title: '报道 ' + name.toUpperCase(), channel: '官网', summary: null, publishedAt: null },
+        hash(excerpt), null);
+      return { eventId: 40, assetId, url, version, excerpts: [excerpt] };
+    });
+    const form = { sourceMaterial: '旧摘录 A\n\n摘录 B', activitySources: refs };
+    const payload = { channels: ['press_release'], form };
+    const modelBefore = modelCalls.length;
+    const queued = await submit(payload, scope);
+    assert.equal(queued.status, 202);
+    const jobId = queued.body.jobs[0].jobId;
+    db.prepare("UPDATE activity_article_archives SET plain_text='新版 A' WHERE asset_id=61").run();
+    assert.equal((await submit(payload, scope)).body.code, 'ACTIVITY_SOURCE_UNAVAILABLE');
+    const fact = await request('/check', { title: '核对活动', markdown: '草稿', form }, scope);
+    assert.equal(fact.body.activity.status, 'source_changed');
+    const workerReads = fixture.sourceQueries.length;
+    await assert.rejects(fixture.worker.runJobNow(jobId), { code: 'ACTIVITY_SOURCE_UNAVAILABLE', kind: 'activity' });
+    assert.deepEqual(fixture.sourceQueries.slice(workerReads), [['20:6', 20, 6, 7, [40], [61, 62]]]);
+    assert.equal(modelCalls.length, modelBefore);
+    db.prepare("UPDATE ai_jobs SET status='succeeded' WHERE id=?").run(jobId);
+    db.prepare("INSERT INTO ai_results (job_id, markdown) VALUES (?, '先前生成的稿件')").run(jobId);
+    const recovered = await request('/batches/' + queued.body.batchId + '?progress=1&verifySources=1', undefined, scope);
+    assert.equal(recovered.body.jobs[0].errorCode, 'ACTIVITY_SOURCE_UNAVAILABLE');
+    assert.equal(recovered.body.jobs[0].result, null);
+    assert.equal((await submit({ ...payload, form: { sourceMaterial: '摘录 B', activitySources: [refs[1]] } }, scope)).status, 202);
+  });
+  await t.test('same-scope gallery moves block modern and legacy receipts before and after generation', async () => {
+    db.function('DATE_FORMAT', value => value);
+    db.function('CHAR_LENGTH', value => value?.length ?? null);
+    db.function('SUBSTRING_INDEX', (value, marker, count) => {
+      assert.equal(count, -1);
+      return value?.split(marker).at(-1) ?? null;
+    });
+    db.exec(`ALTER TABLE projects ADD COLUMN admin_id INTEGER;
+      ALTER TABLE projects ADD COLUMN name TEXT; ALTER TABLE projects ADD COLUMN description TEXT;
+      ALTER TABLE projects ADD COLUMN tags TEXT; ALTER TABLE projects ADD COLUMN event_date TEXT;
+      CREATE TABLE project_timeline_sections(id INTEGER,project_id INTEGER,name TEXT,section_time TEXT,sort_order INTEGER);
+      INSERT INTO organization_units VALUES (73,20,NULL);
+      INSERT INTO organization_unit_memberships VALUES (73,7,'contributor',NULL);
+      INSERT INTO projects(id, organization_id, unit_id, name) VALUES (71,20,73,'合成册 71'),(72,20,73,'合成册 72');
+      INSERT INTO photos(id,project_id,organization_id,unit_id,description,type,original_filename,photographer_id)
+      VALUES (171,71,20,73,'原片','image','a.jpg',7),(172,72,20,73,'次片','image','b.jpg',7),(173,71,20,73,'保留片','image','c.jpg',7)`);
+    const scope = { 'x-fixture-unit': '73' };
+    const make = async clientRequestId => {
+      const accepted = await submit({ clientRequestId, channels: ['wechat_article'], form: { sourceMaterial: '人工核实的材料。' },
+        selectedPhotos: [171, 172, 173].map(id => ({ id })) }, scope);
+      assert.equal(accepted.status, 202);
+      return { batchId: accepted.body.batchId, jobId: accepted.body.jobs[0].jobId };
+    };
+    const recover = batchId => request(`/batches/${batchId}?recover=1&summary=1`, undefined, scope);
+    const modern = await make('project-binding-modern');
+    const legacy = await make('project-binding-legacy');
+    db.prepare("UPDATE ai_job_batches SET form_snapshot=JSON_REMOVE(form_snapshot,'$.newsSourceScope.photoProjects') WHERE id=?").run(legacy.batchId);
+    db.prepare("UPDATE ai_jobs SET options=JSON_REMOVE(options,'$.newsSourceScope.photoProjects') WHERE id=?").run(legacy.jobId);
+    assert.deepEqual((await recover(legacy.batchId)).body.recovery.selectedPhotoIds, [171, 172, 173]);
+    const noEvidence = await make('project-binding-no-provenance');
+    db.prepare("UPDATE ai_jobs SET prompt_text='旧稿无图册上下文' WHERE id=?").run(noEvidence.jobId);
+    db.prepare("UPDATE ai_job_batches SET form_snapshot=JSON_REMOVE(form_snapshot,'$.newsSourceScope.photoProjects') WHERE id=?").run(noEvidence.batchId);
+    const unverified = (await recover(noEvidence.batchId)).body.recovery;
+    assert.equal(unverified.sourceStatus, 'unavailable');
+    assert.equal(unverified.form.sourceMaterial, '人工核实的材料。');
+    assert.deepEqual(unverified.selectedPhotoIds, []);
+    const calls = modelCalls.length;
+    db.prepare('UPDATE photos SET project_id=72 WHERE id=171').run();
+    for (const { jobId, batchId } of [modern, legacy]) {
+      const recovery = (await recover(batchId)).body.recovery;
+      assert.equal(recovery.sourceStatus, 'unavailable');
+      assert.deepEqual(recovery.selectedPhotoIds, []);
+      assert.equal(recovery.form.sourceMaterial, '人工核实的材料。');
+      await assert.rejects(fixture.worker.runJobNow(jobId), { code: 'ACTIVITY_SOURCE_UNAVAILABLE' });
+    }
+    assert.equal(modelCalls.length, calls);
+
+    db.prepare('UPDATE photos SET project_id=71 WHERE id=171').run();
+    const during = await make('project-binding-during');
+    fixture.beforeModelReply(() => { db.prepare('UPDATE photos SET project_id=72 WHERE id=171').run(); });
+    try { await assert.rejects(fixture.worker.runJobNow(during.jobId), { code: 'ACTIVITY_SOURCE_UNAVAILABLE' }); }
+    finally { fixture.beforeModelReply(() => {}); }
+    assert.equal(modelCalls.length, calls + 1);
+    assert.equal(db.prepare('SELECT COUNT(*) n FROM ai_results WHERE job_id=?').get(during.jobId).n, 0);
   });
 });

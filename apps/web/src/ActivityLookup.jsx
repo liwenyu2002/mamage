@@ -9,6 +9,7 @@ import { NEWS_PHOTO_LIMIT } from './utils/newsPhotoSelection';
 import collectRelatedReports from './collectRelatedReports';
 import useReportReader from './useReportReader';
 import useFocusAfterRender from './ui/useFocusAfterRender';
+import { observeVisualViewport, readVisualViewport } from './ui/visualViewport';
 import { activityRequest } from './activityAssetsApi.js';
 import { parseRecordId } from './utils/recordId';
 import './ActivityLookup.css';
@@ -164,6 +165,21 @@ export default function ActivityLookup({ scope, onSearch, initialQuery = '', int
   const archiveResults = byReport && !writing;
   const { read, controlId, reader } = useReportReader('lookupReader', scope, archiveResults && results
     ? results.reports || [] : null);
+  const lookupVisible = !reader;
+  const [viewport, setViewport] = React.useState(null);
+  React.useLayoutEffect(() => {
+    if (!lookupVisible) return undefined;
+    const update = () => {
+      const { height, top } = readVisualViewport();
+      const constrained = top > 0 || height < window.innerHeight - 1;
+      setViewport(previous => {
+        if (!constrained) return null;
+        return previous?.height === height && previous.top === top ? previous : { height, top };
+      });
+    };
+    update();
+    return observeVisualViewport(update);
+  }, [lookupVisible]);
   const canSearch = !byReport || Boolean(keyword.trim());
   const searchLabel = byReport ? '报道标题、正文、要点或链接' : '活动名称';
 
@@ -185,7 +201,7 @@ export default function ActivityLookup({ scope, onSearch, initialQuery = '', int
 
   const eventId = selected?.id;
   const assetId = selected?.assetId;
-  const path = eventId && '/events/' + eventId + '/material?versioned=1&' + (assetId ? 'assetId=' + assetId : 'sources=1');
+  const path = eventId && '/events/' + eventId + '/material?versioned=1&' + (assetId ? 'assetId=' + assetId : 'sources=1&attribute=1');
   React.useEffect(() => {
     if (!eventId || direct) return;
     const controller = new AbortController();
@@ -283,7 +299,9 @@ export default function ActivityLookup({ scope, onSearch, initialQuery = '', int
         }
       }
       if (signal.aborted) return;
-      const selectedSources = assetId ? [{ id: assetId, url: confirmed.url }] : confirmed.sources || [];
+      const selectedSources = assetId ? [{
+        id: assetId, url: confirmed.url, title: confirmed.title, version: confirmed.version,
+      }] : confirmed.sources || [];
       if (latestDraft.current.headers !== headers) {
         setAppendError('当前工作空间已变化，请重新打开资料');
         return;
@@ -292,11 +310,23 @@ export default function ActivityLookup({ scope, onSearch, initialQuery = '', int
         setAppendError('写作材料已变化，请核对后重新追加');
         return;
       }
-      const accepted = latestDraft.current.onAppend(addition, selectedSources.map(source => ({
-        eventId, assetId: source.id, url: source.url,
-      })), additions);
-      if (accepted !== false) onClose();
-      else setAppendError('稿件或配图数量已变化，请核对后重新追加');
+      const refs = selectedSources.map(source => {
+        const ref = { eventId, assetId: source.id, url: source.url };
+        if (!source.version) return ref;
+        const fragment = assetId ? addition.trim() : confirmed.text.slice(source.start, source.end);
+        // Keep the editable excerpts separately from their URL. Removing a
+        // reference only removes its exact text, never a neighboring report.
+        const excerpts = fragment.replace(/\r\n/g, '\n').split('\n').reduce((parts, line) => {
+          if (line.trim() === source.url) parts.push([]);
+          else parts.at(-1).push(line);
+          return parts;
+        }, [[]]).map(lines => lines.join('\n').trim()).filter(Boolean);
+        return { ...ref, title: source.title, version: source.version, excerpts };
+      });
+      const accepted = latestDraft.current.onAppend(addition, refs, additions);
+      if (accepted === false || typeof accepted === 'string') {
+        setAppendError(accepted || '稿件或配图数量已变化，请核对后重新追加');
+      } else onClose();
     } catch (error) {
       if (!signal.aborted) setPreview({ error: error.message || '资料已不可用，请重新选择' });
     } finally {
@@ -367,6 +397,8 @@ export default function ActivityLookup({ scope, onSearch, initialQuery = '', int
   if (reader) return <AlbumArticleReader {...reader} locateMatchedPhotos onWrite={onWrite} />;
 
   return <><Modal visible lockBackground className="activity-lookup"
+    maskClassName={viewport ? 'activity-lookup-mask' : undefined}
+    maskStyle={viewport ? { '--activity-viewport-height': `${viewport.height}px`, '--activity-viewport-top': `${viewport.top}px` } : undefined}
     title={selected ? '预览活动资料' : writing ? '取用活动资料' : '按报道找相册'}
     onCancel={onClose} footer={footer || null}>
     {selected ? <section className="activity-lookup-preview" aria-busy={loading || checking}>

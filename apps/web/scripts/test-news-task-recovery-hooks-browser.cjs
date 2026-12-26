@@ -22,10 +22,12 @@ async function bundle() {
         import { createAppRoot } from './createAppRoot';
         import useNewsBatchProgress from './useNewsBatchProgress';
         import useWechatDraftRecovery from './useWechatDraftRecovery';
+        import AiNewsWriter from './AiNewsWriter';
         window.events = { opened: [], delivered: [], revoked: [] };
         function Fixture() {
           const [scope, setScope] = React.useState('21');
           const [received, setReceived] = React.useState([]);
+          const [editorDraft, setEditorDraft] = React.useState(null);
           const headers = React.useMemo(() => ({ 'X-Mamage-Unit-Id': scope, Authorization: 'Bearer fixture-only' }), [scope]);
           const tracking = useNewsBatchProgress(headers, received, jobs => {
             window.events.delivered.push(jobs);
@@ -36,6 +38,7 @@ async function bundle() {
           });
           const recovery = useWechatDraftRecovery('fixture:' + scope, (draft, id) => {
             window.events.opened.push({ draft, id });
+            if (location.search === '?editor') setEditorDraft(draft);
           }, null, headers);
           React.useLayoutEffect(() => {
             window.actions = {
@@ -49,7 +52,8 @@ async function bundle() {
               drafts: recovery.drafts.map(item => item.key), busy: Boolean(recovery.busy),
             };
           });
-          return null;
+          return editorDraft ? <AiNewsWriter currentUser={{ id: 7 }} workspaceId={scope} initialChannelKey="wechat_article"
+            draftStorageKey={'fixture-editor:' + scope} initialDraft={editorDraft} /> : null;
         }
         createAppRoot().render(<Fixture />);
       ` : null,
@@ -72,7 +76,7 @@ test('news tracking and recovery hooks', { timeout: 35000 }, async t => {
   const browser = await chromium.launch();
   t.after(() => browser.close());
 
-  async function pageFor(t, handle, local) {
+  async function pageFor(t, handle, local, search = '') {
     const page = await browser.newPage();
     t.after(() => page.close());
     page.setDefaultTimeout(6000);
@@ -86,10 +90,90 @@ test('news tracking and recovery hooks', { timeout: 35000 }, async t => {
       if (asset) return route.fulfill({ contentType: 'application/javascript', body: asset.code || asset.source });
       return handle(route, url, req.headers()['x-mamage-unit-id']);
     });
-    await page.goto(origin);
+    await page.goto(origin + search);
     await page.waitForFunction(() => window.actions);
     return page;
   }
+
+  const unpublished = {
+    formValues: { sourceMaterial: '手工写的材料。' }, selectedChannels: [wechat],
+    channelContent: { [wechat]: { title: '手工稿', markdownText: '手工正文。', manual: true } },
+    selectedPhotos: [{ id: 10, projectId: 71, projectTitle: '陈旧相册', url: '/old-image-10.jpg' },
+      { id: 11, projectId: 72, description: '陈旧图注', url: '/old-image-11.jpg' },
+      { id: 12, projectId: 71, url: '/old-image-12.jpg' }],
+  };
+  const stationPhoto = (id, projectId) => ({ id, projectId, url: `/fresh-${id}.jpg`, projectTitle: '当前相册' });
+  const openLocalDraft = async page => {
+    await page.waitForFunction(() => window.view.drafts.includes('fixture:21'));
+    await page.evaluate(() => { void window.actions.open('fixture:21'); void window.actions.open('fixture:21'); });
+    await page.waitForFunction(() => window.events.opened.length === 1);
+  };
+
+  await t.test('unpublished draft checks one scoped photo batch and flags moved and unavailable originals', async t => {
+    const reads = [];
+    const page = await pageFor(t, (route, url, unit) => {
+      if (url.pathname === '/api/photos/station-items') {
+        reads.push({ unit, ...route.request().postDataJSON() });
+        return route.fulfill({ json: { items: [stationPhoto(10, 72), stationPhoto(11, 72)] } });
+      }
+      if (url.pathname.endsWith('/recoverable-drafts')) return route.fulfill({ json: { items: [] } });
+      return route.fulfill({ status: 404, json: {} });
+    }, unpublished, '?editor');
+    await openLocalDraft(page);
+    const [{ draft }] = await page.evaluate(() => window.events.opened);
+    assert.deepEqual(reads, [{ unit: '21', projection: 'editor', photoIds: [10, 11, 12] }]);
+    assert.deepEqual(draft.channelContent, unpublished.channelContent);
+    assert.deepEqual(draft.selectedPhotos.map(photo => [photo.id, photo.url, photo.description]), [[11, '/fresh-11.jpg', '']]);
+    assert.deepEqual(draft.photoRecovery.moved, [{ id: 10, projectId: 72 }]);
+    assert.deepEqual(draft.photoRecovery.unavailable, [12]);
+    const notice = page.getByRole('alert', { name: '恢复配图核对' });
+    await notice.getByText('1 张配图已迁册，请核对后重新选择。').waitFor();
+    await notice.getByRole('button', { name: '核对并重新选择配图' }).waitFor();
+  });
+
+  await t.test('a temporary photo read failure preserves the manuscript and retries once on demand', async t => {
+    let reads = 0;
+    const page = await pageFor(t, (route, url) => {
+      if (url.pathname === '/api/photos/station-items') {
+        if (++reads === 1) return route.fulfill({ status: 503, json: {} });
+        return route.fulfill({ json: { items: [stationPhoto(10, 71)] } });
+      }
+      if (url.pathname.endsWith('/recoverable-drafts')) return route.fulfill({ json: { items: [] } });
+      return route.fulfill({ status: 404, json: {} });
+    }, { ...unpublished, selectedPhotos: unpublished.selectedPhotos.slice(0, 1) }, '?editor');
+    await openLocalDraft(page);
+    const [{ draft }] = await page.evaluate(() => window.events.opened);
+    assert.equal(draft.channelContent[wechat].markdownText, '手工正文。');
+    assert.deepEqual(draft.selectedPhotos, []);
+    assert.deepEqual(draft.photoRecovery.retry, [{ id: 10, projectId: 71 }]);
+    const retry = page.getByRole('button', { name: '重试核对配图' });
+    await retry.waitFor();
+    assert.equal(reads, 1);
+    await retry.evaluate(button => { button.click(); button.click(); });
+    await retry.waitFor({ state: 'detached' });
+    await page.waitForFunction(() => JSON.parse(localStorage.getItem('fixture-editor:21')).selectedPhotos[0]?.url === '/fresh-10.jpg');
+    const saved = await page.evaluate(() => JSON.parse(localStorage.getItem('fixture-editor:21')));
+    assert.equal(saved.channelContent[wechat].markdownText, '手工正文。');
+    assert.equal(reads, 2);
+  });
+
+  await t.test('switching workspace drops a late local photo recovery result', async t => {
+    const entered = Promise.withResolvers(), release = Promise.withResolvers();
+    t.after(() => release.resolve());
+    const page = await pageFor(t, async (route, url) => {
+      if (url.pathname !== '/api/photos/station-items') return route.fulfill({ json: { items: [] } });
+      entered.resolve();
+      await release.promise;
+      return route.fulfill({ json: { items: [stationPhoto(10, 71)] } }).catch(() => {});
+    }, unpublished);
+    await page.waitForFunction(() => window.view.drafts.includes('fixture:21'));
+    await page.evaluate(() => { void window.actions.open('fixture:21'); });
+    await entered.promise;
+    await page.evaluate(() => window.actions.setScope('22'));
+    await page.waitForFunction(() => window.view.scope === '22' && !window.view.busy);
+    release.resolve();
+    assert.deepEqual(await page.evaluate(() => window.events.opened), []);
+  });
 
   await t.test('offline polling reconnects and keeps failure codes and revoked acknowledged job identities', async t => {
     const reads = [];

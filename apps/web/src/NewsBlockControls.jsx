@@ -1,6 +1,7 @@
 import React from 'react';
 import { createPortal } from 'react-dom';
 import { IconPlus, IconChevronRight, IconTrash, IconSparkleAI, IconMoreStroked, IconSimilarStack, IconInfoEdit } from './ui/icons';
+import { observeVisualViewport, readVisualViewport } from './ui/visualViewport';
 import { floatingPosition } from './utils/newsEditorSelection';
 import { editorPhotoGroups } from './utils/newsEditorModel';
 import { MAX_WECHAT_GROUP_PHOTOS } from './utils/newsImageGroups';
@@ -54,11 +55,7 @@ export default function NewsBlockControls({ editorRef, revision, resolvePhotoId,
   React.useLayoutEffect(() => {
     if (!menu) { setPosition(null); return undefined; }
     const place = () => {
-      const viewport = window.visualViewport;
-      setPosition(floatingPosition(menu.anchor, { width: 244, height: panel.current?.offsetHeight || 326 }, {
-        width: viewport?.width || innerWidth, height: viewport?.height || innerHeight,
-        left: viewport?.offsetLeft || 0, top: viewport?.offsetTop || 0,
-      }));
+      setPosition(floatingPosition(menu.anchor, { width: 244, height: panel.current?.offsetHeight || 326 }, readVisualViewport()));
     };
     place();
     const outside = event => {
@@ -77,9 +74,15 @@ export default function NewsBlockControls({ editorRef, revision, resolvePhotoId,
     };
     const observer = new ResizeObserver(place); if (panel.current) observer.observe(panel.current);
     document.addEventListener('pointerdown', outside); document.addEventListener('keydown', escape);
-    document.addEventListener('scroll', scroll, true); window.addEventListener('resize', place);
-    return () => { observer.disconnect(); document.removeEventListener('pointerdown', outside); document.removeEventListener('keydown', escape);
-      document.removeEventListener('scroll', scroll, true); window.removeEventListener('resize', place); };
+    document.addEventListener('scroll', scroll, true);
+    const stopObservingViewport = observeVisualViewport(place);
+    return () => {
+      stopObservingViewport();
+      observer.disconnect();
+      document.removeEventListener('pointerdown', outside);
+      document.removeEventListener('keydown', escape);
+      document.removeEventListener('scroll', scroll, true);
+    };
   }, [menu]);
   const act = (action, value) => { onAction(action, menu, value); setMenu(null); };
   const gaps = layout.blocks.flatMap((block, index) => {

@@ -350,7 +350,9 @@ async function verifyReportLookup(page, { calls, revokeAlbum, handoffChecks, pho
   assert.deepEqual(saved.selectedPhotos.map(photo => [Number(photo.id), photo.url]), [
     [102, '/original-102.jpg'], [101, '/original-101.jpg'],
   ]);
-  assert.deepEqual(saved.formValues.activitySources, [{ eventId: 27, assetId: 37, url: reportUrl }]);
+  assert.deepEqual(saved.formValues.activitySources, [{
+    eventId: 27, assetId: 37, url: reportUrl, title: '春季论坛报道', version: handoffVersion, excerpts: [handoffParagraphs[1]],
+  }]);
 }
 
 async function verifyReportReturn(page, { calls }) {

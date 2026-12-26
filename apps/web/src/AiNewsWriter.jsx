@@ -9,11 +9,13 @@ import { Layout, Input, TextArea, Modal, SegmentedControl, DatePicker, Button, T
 import NewsChannelSettings from './NewsChannelSettings';
 import NewsAlbumSuggestions from './NewsAlbumSuggestions';
 import ActivitySourceReview, { ActivityReferences, isActivitySourceUnavailable } from './ActivitySourceReview';
-import { detachActivitySource, editSourceMaterial } from './utils/newsSourceLinks';
+import { appendActivityMaterial, detachActivitySource, editSourceMaterial } from './utils/newsSourceLinks';
 import useNewsDispatch, { canRetryNewsJob } from './useNewsDispatch';
 import { CHANNELS, checkNewsFacts,
   getNewsJobReferences } from './services/newsMatrixService';
 import useNewsBatchProgress from './useNewsBatchProgress';
+import { recheckDraftPhotos } from './services/wechatRecoveryPhotosService';
+import { getToken } from './services/sessionToken';
 import { newsDraftKey, importLegacyNewsDraft, formatNewsDate, recordNewsEdit, stepNewsEdit, isNewsBatchDone,
 restoreNewsForm, canSubmitNewsMaterial, withoutAlbumDefaults, newsMaterialReviewInput, splitNewsDraft,
 newsGenerationBase, newsGenerationConflicts, withoutActivityReviews } from './utils/newsWriterState';
@@ -165,6 +167,15 @@ const NewsWriter = ({ activityIntent, incoming, onDismiss, onTransfer, initialCh
   const [selectedPhotos, setSelectedPhotos] = React.useState([]);
   const [overrides, setOverrides] = React.useState({});
   const [sourceFailure, setSourceFailure] = React.useState(null);
+  const [photoRecovery, setPhotoRecovery] = React.useState(null);
+  const [checkingRecoveryPhotos, setCheckingRecoveryPhotos] = React.useState(false);
+  const recoveryPhotoRequest = React.useRef(null);
+  const recoveryPhotoToken = React.useRef(getToken());
+  const recoveryPhotoPicker = React.useRef(false);
+  React.useLayoutEffect(() => () => {
+    recoveryPhotoRequest.current?.abort();
+    recoveryPhotoRequest.current = null;
+  }, [scopeHeaders, currentUser?.id, DRAFT_STORAGE_KEY]);
   const [photoPickerOpen, setPhotoPickerOpen] = React.useState(false);
   const [activityLookup, setActivityLookup] = React.useState(() => activityIntent ? { intent: activityIntent } : null);
   const [sourceOpen, setSourceOpen] = React.useState(false);
@@ -350,6 +361,10 @@ const NewsWriter = ({ activityIntent, incoming, onDismiss, onTransfer, initialCh
     }
     skipNextAutoSaveRef.current = true;
     draftSnapshotRef.current = null;
+    recoveryPhotoRequest.current?.abort();
+    recoveryPhotoRequest.current = null;
+    setCheckingRecoveryPhotos(false);
+    setPhotoRecovery(null);
     setSelectedPhotos([]);
     setOverrides({});
     setSourceFailure(null);
@@ -438,7 +453,11 @@ const NewsWriter = ({ activityIntent, incoming, onDismiss, onTransfer, initialCh
       if (draft.sourceStatus === 'unavailable') {
         setSourceFailure({ message: draft.sourceMessage, sources: draft.formValues?.activitySources, sourceKind: draft.sourceKind });
       }
-      restoreBatchTracking(draft, { revalidate });
+      setPhotoRecovery(draft.photoRecovery || null);
+      const suspend = Boolean(draft.batchId && String(draft.photoRecovery?.blockedBatchId) === String(draft.batchId));
+      const trackingDraft = suspend ? { ...draft, channelJobs: Object.fromEntries(Object.entries(draft.channelJobs || {})
+        .map(([channel, job]) => [channel, { ...job, retryable: false }])) } : draft;
+      restoreBatchTracking(trackingDraft, { revalidate, suspend });
     } catch {
       Toast.warning('本机草稿无法读取，原始记录已保留');
     } finally {
@@ -462,6 +481,7 @@ const NewsWriter = ({ activityIntent, incoming, onDismiss, onTransfer, initialCh
       referenceArticle,
       interviewText,
       selectedPhotos,
+      ...(photoRecovery && { photoRecovery }),
       channelSettings: overrides,
       selectedChannels,
       channelContent,
@@ -479,6 +499,7 @@ const NewsWriter = ({ activityIntent, incoming, onDismiss, onTransfer, initialCh
   referenceArticle,
   interviewText,
   selectedPhotos,
+  photoRecovery,
   overrides,
   selectedChannels,
   channelContent,
@@ -487,6 +508,30 @@ const NewsWriter = ({ activityIntent, incoming, onDismiss, onTransfer, initialCh
   participantChips,
   batchId, batchStatus, channelJobs, generationStartedAt, pendingResults, processedJobIds, draftReady, publish, generationBaseRef]
   );
+  const retryRecoveryPhotos = async () => {
+    if (!photoRecovery?.retry?.length || recoveryPhotoRequest.current || recoveryPhotoToken.current !== getToken()) return;
+    const controller = new AbortController();
+    recoveryPhotoRequest.current = controller;
+    setCheckingRecoveryPhotos(true);
+    try {
+      const checked = await recheckDraftPhotos(photoRecovery.retry, controller.signal, scopeHeaders);
+      if (controller.signal.aborted || recoveryPhotoRequest.current !== controller) return;
+      setSelectedPhotos(previous => mergeNewsPhotos(previous, checked.photos));
+      const moved = [...(photoRecovery.moved || []), ...checked.moved];
+      const unavailable = [...(photoRecovery.unavailable || []), ...checked.unavailable];
+      const recoveredBatch = photoRecovery.blockedBatchId;
+      const held = moved.length || unavailable.length || photoRecovery.batchNeedsNewSelection;
+      setPhotoRecovery(held ? { ...photoRecovery, moved, unavailable, retry: [] } : null);
+      if (!held && recoveredBatch && String(recoveredBatch) === String(batchId)) reconnect();
+    } catch (error) {
+      if (!controller.signal.aborted && error.code !== 'AUTH_SESSION_CHANGED') Toast.warning('暂时无法核对配图，请重试');
+    } finally {
+      if (recoveryPhotoRequest.current === controller) {
+        recoveryPhotoRequest.current = null;
+        setCheckingRecoveryPhotos(false);
+      }
+    }
+  };
   const participantCandidates = React.useMemo(() => {
     const names = [];
     (selectedPhotos || []).forEach((p) => {
@@ -905,15 +950,15 @@ const NewsWriter = ({ activityIntent, incoming, onDismiss, onTransfer, initialCh
   const canUseActivities = workspaceId !== undefined && Array.isArray(currentUser?.permissions)
     && currentUser.permissions.includes('ai.generate');
   const appendActivity = (suffix, sources, photos = []) => {
-    if (!draftReady || isGenerating || !canUseActivities || materialLength + suffix.length > MATERIAL_LIMIT) return false;
+    if (!draftReady || isGenerating || !canUseActivities) return false;
+    const next = appendActivityMaterial(formValues, suffix, sources);
+    if (!next) return '材料中已有这篇报道的其他版本，请先移除旧引用及摘录';
+    if (next.sourceMaterial.length > MATERIAL_LIMIT) return false;
     const attached = new Set(selectedPhotos.map(getPhotoId).filter(Boolean));
     const additions = mergeNewsPhotos([], photos).filter(photo => !attached.has(getPhotoId(photo)));
     if (additions.length && selectedPhotos.length + additions.length > NEWS_PHOTO_LIMIT) return false;
     if (additions.length) setSelectedPhotos([...selectedPhotos, ...additions]);
-    setFormValues(previous => {
-      const sourceMaterial = (previous.sourceMaterial || '') + suffix;
-      return editSourceMaterial(previous, sourceMaterial, sources);
-    });
+    setFormValues(next);
     setInputError('');
     setSourceOpen(true);
     requestAnimationFrame(() => {
@@ -923,7 +968,7 @@ const NewsWriter = ({ activityIntent, incoming, onDismiss, onTransfer, initialCh
       field.setSelectionRange(field.value.length, field.value.length);
       field.scrollTop = field.scrollHeight;
     });
-    Toast.success(additions.length ? `已追加材料和 ${additions.length} 张照片` : '已追加到写作材料');
+    Toast.success(additions.length ? `已追加材料和 ${additions.length} 张照片` : next.sourceMaterial === formValues.sourceMaterial ? '这段摘录已在写作材料中' : '已追加到写作材料');
   };
   const shortSupplement = isWechat && formValues.writingMode !== 'rewrite';
 
@@ -954,6 +999,26 @@ const NewsWriter = ({ activityIntent, incoming, onDismiss, onTransfer, initialCh
             <span>{CHANNELS.find((channel) => channel.key === key)?.name}生成失败，原稿已保留{job.error ? `：${String(job.error).slice(0, 140)}` : ''}</span>
             {canRetryNewsJob(job) && <Button size="small" disabled={revalidating} onClick={() => handleRetryChannel(key)}>重试</Button>}
           </div>) : null}
+        {photoRecovery && (photoRecovery.moved?.length || photoRecovery.unavailable?.length || photoRecovery.retry?.length ||
+          (photoRecovery.batchNeedsNewSelection && String(photoRecovery.blockedBatchId) === String(batchId))) ? (
+          <div className="news-reconnect" role="alert" aria-label="恢复配图核对">
+            {photoRecovery.moved?.length ? <details>
+              <summary>{photoRecovery.moved.length} 张配图已迁册，请核对后重新选择。</summary>
+              <ul>{photoRecovery.moved.map(photo => <li key={photo.id}>
+                原片 #{photo.id} {photo.projectId ? `现属相册 #${photo.projectId}` : '当前无所属相册'}
+              </li>)}</ul>
+            </details> : null}
+            {photoRecovery.unavailable?.length ? <span>{photoRecovery.unavailable.length} 张配图当前不可用。正文已保留。</span> : null}
+            {photoRecovery.batchNeedsNewSelection && String(photoRecovery.blockedBatchId) === String(batchId) ?
+              <span>原生成结果暂不恢复，核对配图后可发起新的生成。</span> : null}
+            {photoRecovery.retry?.length ? <><span>暂时无法核对原配图。正文已保留。</span>
+              <Button size="small" disabled={checkingRecoveryPhotos || isGenerating} onClick={retryRecoveryPhotos}>重试核对配图</Button></> : null}
+            <Button size="small" disabled={checkingRecoveryPhotos || isGenerating} onClick={() => {
+              recoveryPhotoPicker.current = true;
+              setPhotoPickerOpen(true);
+            }}>核对并重新选择配图</Button>
+          </div>
+        ) : null}
         {saveError && !onDraftSaved && <div className="news-reconnect" role="alert">
           <span>{saveError === 'conflict' ? '本机已有其他版本，未覆盖。本页修改还未保存。' : '本机保存失败，请先备份稿件。'}</span>
           <Button size="small" onClick={() => {
@@ -979,7 +1044,15 @@ const NewsWriter = ({ activityIntent, incoming, onDismiss, onTransfer, initialCh
 
       <Content>
         <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-          {photoPickerOpen ? <NewsPhotoPicker workspaceId={workspaceId} photos={selectedPhotos} onConfirm={acceptPhotos} onClose={() => setPhotoPickerOpen(false)} /> : null}
+          {photoPickerOpen ? <NewsPhotoPicker workspaceId={workspaceId} photos={selectedPhotos} onConfirm={photos => {
+            if (recoveryPhotoPicker.current) {
+              recoveryPhotoPicker.current = false;
+              setPhotoRecovery(previous => previous?.blockedBatchId ? {
+                blockedBatchId: previous.blockedBatchId, batchNeedsNewSelection: true,
+              } : null);
+            }
+            acceptPhotos(photos);
+          }} onClose={() => { recoveryPhotoPicker.current = false; setPhotoPickerOpen(false); }} /> : null}
           {canUseActivities && draftReady && activityLookup && !isGenerating &&
             <ActivityLookup intent={activityLookup.intent}
               photoIds={activityPhotoIds} headers={scopeHeaders}

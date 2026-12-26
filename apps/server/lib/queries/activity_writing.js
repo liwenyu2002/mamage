@@ -29,6 +29,8 @@ const texts = `c.plain_text AS archiveText, r.plain_text AS revisionText,
 // Select JSON only for the legacy fallback. Conditional requests compare its
 // digest alongside the ordinary text hashes without transferring the blocks.
 const legacyDigest = `IF(${recoverable},SHA2(CONCAT(SHA2(c.blocks,256),SHA2(r.blocks,256)),256),NULL) AS legacyDigest`;
+const digests = 'SHA2(c.plain_text,256) AS archiveDigest, SHA2(r.plain_text,256) AS revisionDigest';
+const versionFields = 'c.partial, ' + digests + ', ' + legacyDigest;
 const sourceFields = `a.id, a.title, a.source_url AS url, a.channel,
     DATE_FORMAT(a.published_at,'%Y-%m-%d') AS publishedAt,
     ((a.article_id IS NOT NULL AND NOT (a.revision_id <=> m.current_revision_id))
@@ -46,27 +48,31 @@ async function confirmedTexts(db, scope, eventId, assetIds) {
 }
 
 async function confirmedMaterial(db, scope, eventId, assetId, { digestOnly = false } = {}) {
-  const content = digestOnly
-    ? 'SHA2(c.plain_text,256) AS archiveDigest, SHA2(r.plain_text,256) AS revisionDigest' : texts;
+  const content = digestOnly ? digests : texts;
   const [rows] = await db.query(`SELECT ${materialFields}, c.partial, ${content}, ${legacyDigest}
     ${confirmed} ${archiveJoin} ${reviewJoins} WHERE ${linked} AND a.id=?`, [scope, eventId, assetId]);
   return rows[0];
 }
 
-async function linkedSources(db, scope, eventId, { assetIds, limit, catalogOnly = false } = {}) {
+async function linkedSources(db, scope, eventId, { assetIds, limit, catalogOnly = false, withVersions = false } = {}) {
   if (assetIds && !assetIds.length) return [];
   const filter = assetIds ? ' AND a.id IN (?)' : '';
   const max = limit === undefined ? '' : ' LIMIT ?';
-  const [rows] = await db.query(`SELECT ${catalogOnly ? sourceFields : materialFields} ${confirmed} ${reviewJoins}
+  const fields = catalogOnly ? sourceFields : materialFields;
+  const [rows] = await db.query(`SELECT ${fields}${withVersions ? ', ' + versionFields : ''}
+    ${confirmed} ${reviewJoins} ${withVersions ? archiveJoin : ''}
     WHERE ${linked}${filter} ORDER BY a.published_at DESC,a.id DESC${max}`,
     [scope, eventId, ...(assetIds ? [assetIds] : []), ...(limit === undefined ? [] : [limit])]);
   return rows;
 }
 
-async function visibleConfirmedSources(db, { scope, workspace }, { eventIds, assetIds }) {
+async function visibleConfirmedSources(db, { scope, workspace }, { eventIds, assetIds, withVersions = false }) {
   const visible = visibleEvents(workspace, eventIds);
-  const [rows] = await db.query(`SELECT a.id, a.event_id AS eventId, a.source_url AS url
+  const fields = withVersions ? materialFields + ', ' + versionFields +
+    ", e.name AS eventName, DATE_FORMAT(e.event_date,'%Y-%m-%d') AS eventDate" : 'a.id, a.source_url AS url';
+  const [rows] = await db.query(`SELECT ${fields}, a.event_id AS eventId
     ${confirmed} JOIN (${visible.sql}) visible ON visible.id=e.id
+    ${withVersions ? archiveJoin + ' ' + reviewJoins : ''}
     WHERE a.id IN (?) AND ${usableLink}`, [scope, ...visible.params, assetIds]);
   return rows;
 }

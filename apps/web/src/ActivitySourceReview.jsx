@@ -27,7 +27,7 @@ export function ActivityReferences({ sources, onDetach, disabled }) {
           </div>
           <span>{url}</span>
           {confirming === id && <section>
-            <p>{shared ? '其他报道仍引用此链接。' : '会移除单独成行的来源链接。'}保留材料中的文字，请检查并删去不再使用的摘录。</p>
+            <p>{shared ? '其他报道仍引用此链接。' : '会移除单独成行的来源链接。'}{source.excerpts?.length ? '同时移除仍与所选原文一致的摘录，手工改过的文字请自行核对。' : '保留材料中的文字，请检查并删去不再使用的摘录。'}</p>
             <Button size="small" onClick={() => setConfirming(null)}>取消</Button>
             <Button size="small" type="danger" disabled={disabled} onClick={() => {
               setConfirming(null);
@@ -45,7 +45,7 @@ export default function ActivitySourceReview({ error, message, sourceKind, sourc
   const gallery = sourceKind === 'gallery';
   const unavailable = gallery || sourceKind === 'scope';
   const tip = unavailable ? '图库材料或写稿权限已变化，原稿已保留。请核对工作空间和选图。'
-    : '部分报道已无法取用，原稿已保留。请移除失效报道的摘录和引用，再生成新稿。';
+    : '部分报道已更新或无法取用，原稿已保留。请移除旧摘录和引用，再重新选取报道。';
   return <section id="news-sources-warning" className="news-sources-warning" tabIndex={-1} aria-label="活动报道可用性">
     <p role="alert">{tip}</p>
     {!unavailable && sources.length > 0 && <div>

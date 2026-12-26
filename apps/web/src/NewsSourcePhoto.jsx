@@ -1,21 +1,22 @@
-import { workspaceHeaders } from './utils/workspaceHeaders.mjs';
 import React from 'react';
 import PhotoPreviewOverlay from './PhotoPreviewOverlay';
-import { getPhotoById } from './services/photoQueryService';
+import { readableStationPhotos } from './services/newsStationPhotos';
 import { resolveAssetUrl } from './services/request';
 
-export default function NewsSourcePhoto({ id, label, workspaceId, caption, onEditCaption, onClose }) {
+export default function NewsSourcePhoto(props) {
+  return <ScopedNewsSourcePhoto key={JSON.stringify([props.workspaceId, props.id])} {...props} />;
+}
+
+function ScopedNewsSourcePhoto({ id, label, workspaceId, caption, onEditCaption, onClose }) {
   const [state, setState] = React.useState(null);
   const [attempt, retry] = React.useReducer(value => value + 1, 0);
   React.useEffect(() => {
     const controller = new AbortController();
     setState(null);
-    getPhotoById(id, { signal: controller.signal, timeoutMs: 10000,
-      headers: workspaceHeaders(workspaceId) })
-      .then(photo => {
+    readableStationPhotos([{ id }], { workspaceId, signal: controller.signal, requireScopedProjection: true })
+      .then(([photo]) => {
         if (controller.signal.aborted) return;
-        if (Number(photo?.id) !== id || !(photo.url || photo.thumbUrl)) throw new Error('Missing photo source');
-        setState({ photo });
+        setState(photo ? { photo } : { message: '这张照片已移除或当前没有查看权限' });
       })
       .catch(error => {
         if (controller.signal.aborted) return;

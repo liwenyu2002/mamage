@@ -10,7 +10,7 @@ const { linkedSources, visibleConfirmedSources } = require('./queries/activity_w
 const { findLegacyJobActivitySources, listNewsSourceAlbums, listSharedNewsSourceAlbumIds } = require('./queries/ai_news');
 const { findRequestUser } = require('./queries/users');
 const { getEvent } = require('./activity_assets');
-const { forPhotos, archivedSources } = require('./activity_writing');
+const { forPhotos, archivedSources, sourceVersion } = require('./activity_writing');
 
 const PHOTO_CONTEXT_MARKER = '\n<<<SRC photo_context>>>\n';
 const MAX_REPORTS = 6;
@@ -21,7 +21,7 @@ const unavailable = () => ({ status: 'unavailable', reports: [] });
 
 const ACTIVITY_SOURCE_UNAVAILABLE = 'ACTIVITY_SOURCE_UNAVAILABLE';
 function sourceUnavailable(kind = 'activity') {
-  const message = kind === 'activity' ? '有活动报道无法用于写稿，请删除旧报道及引用，或重新选取可用报道后提交。'
+  const message = kind === 'activity' ? '活动报道已更新、删除或不可用，请移除旧摘录及引用，或重新选取报道后提交。'
     : '图库材料或写稿权限已变化，请重新选择有权使用的材料后提交。';
   return Object.assign(new Error(message), {
     code: ACTIVITY_SOURCE_UNAVAILABLE, kind,
@@ -37,8 +37,15 @@ function explicitActivitySources(raw) {
   for (const ref of raw) {
     if (!positive(ref?.eventId) || !positive(ref.assetId) || typeof ref.url !== 'string' ||
         !ref.url.trim() || ref.url.length > 2048) throw sourceUnavailable();
+    const { version, excerpts } = ref;
+    if (version !== undefined && (typeof version !== 'string' || !/^[a-f0-9]{64}$/.test(version))) throw sourceUnavailable();
+    if (excerpts !== undefined && (!Array.isArray(excerpts) || excerpts.some(text => typeof text !== 'string') ||
+        excerpts.reduce((size, text) => size + text.length, 0) > MAX_CHARS)) throw sourceUnavailable();
     const eventId = Number(ref.eventId), assetId = Number(ref.assetId);
-    refs.set(JSON.stringify([eventId, assetId, ref.url]), { eventId, assetId, url: ref.url });
+    const key = JSON.stringify([eventId, assetId, ref.url, version ?? null]);
+    const previous = refs.get(key);
+    refs.set(key, { eventId, assetId, url: ref.url, ...(version && { version }),
+      ...((excerpts || previous?.excerpts) && { excerpts: [...new Set([...(previous?.excerpts || []), ...(excerpts || [])])] }) });
   }
   return [...refs.values()];
 }
@@ -48,20 +55,39 @@ async function assertActivitySources(db, workspace, refs) {
   if (!workspace.orgId || (workspace.enabled && !workspace.unitId)) throw sourceUnavailable();
   const eventIds = [...new Set(refs.map(ref => ref.eventId))];
   const assetIds = [...new Set(refs.map(ref => ref.assetId))];
-  const rows = await visibleConfirmedSources(db, { workspace, scope: scopeFor(workspace) }, { eventIds, assetIds });
+  const rows = await visibleConfirmedSources(db, { workspace, scope: scopeFor(workspace) },
+    { eventIds, assetIds, withVersions: refs.some(ref => ref.version) });
   const assets = new Map(rows.map(row => [Number(row.id), row]));
   if (refs.some(ref => {
     const row = assets.get(ref.assetId);
-    return !row || Number(row.eventId) !== ref.eventId || row.url !== ref.url;
+    if (!row || Number(row.eventId) !== ref.eventId || row.url !== ref.url) return true;
+    return ref.version && sourceVersion({ id: ref.eventId, name: row.eventName, date: row.eventDate },
+      row, row.archiveDigest, row.revisionDigest) !== ref.version;
   })) throw sourceUnavailable();
 }
 
 function snapshotNewsSources(photoContext, selectedPhotos = [], projectId) {
+  const photos = [...selectedPhotos, ...(photoContext?.photos || [])];
+  const photoProjects = new Map();
+  for (const photo of photos) {
+    if (!positive(photo.id) || !Object.hasOwn(photo, 'projectId')) continue;
+    const id = Number(photo.id);
+    if (photo.projectId !== null && !positive(photo.projectId)) throw sourceUnavailable('gallery');
+    const album = photo.projectId === null ? null : Number(photo.projectId);
+    if (photoProjects.has(id) && photoProjects.get(id) !== album) throw sourceUnavailable('gallery');
+    photoProjects.set(id, album);
+  }
   return {
-    photoIds: [...new Set([...selectedPhotos, ...(photoContext?.photos || [])].map(photo => Number(photo.id)).filter(positive))],
+    photoIds: [...new Set(photos.map(photo => Number(photo.id)).filter(positive))],
+    // Ownership is checked even when a collection share grants only the photo.
+    photoProjects: [...photoProjects],
     albumIds: [...new Set([projectId, ...(photoContext?.albums || []).map(album => album.id)].map(Number).filter(positive))],
     faceSearch: (photoContext?.photos || []).some(photo => photo.people?.length > 0 || photo.faceNames?.length > 0),
   };
+}
+
+function needsPhotoProjectSnapshot(sources) {
+  return Boolean(sources?.photoIds?.length && !Array.isArray(sources.photoProjects));
 }
 
 function legacyPhotoContext(prompt) {
@@ -74,19 +100,25 @@ function legacyPhotoContext(prompt) {
 }
 
 function readJobNewsSources(job, options, oldPhotoIds = []) {
-  if (options?.newsSourceScope) return options.newsSourceScope;
+  const recorded = options?.newsSourceScope;
+  if (recorded && !needsPhotoProjectSnapshot(recorded)) return recorded;
+  let context;
   if (options?.purpose === 'wechat-revision') {
     // Legacy revisions embedded server-hydrated evidence in a JSON prompt.
     const prompt = readJsonColumn(job.prompt_text ?? options.revision?.prompt, null);
-    const context = prompt?.photoContext;
+    context = prompt?.photoContext;
     if (!Array.isArray(prompt?.source?.blocks) || (context != null &&
       (context.version !== 1 || !Array.isArray(context.albums) || !Array.isArray(context.photos)))) {
       throw sourceUnavailable('gallery');
     }
-    return snapshotNewsSources(context);
-  }
-  return snapshotNewsSources(legacyPhotoContext(job.prompt_text),
+  } else context = legacyPhotoContext(job.prompt_text);
+  const recovered = snapshotNewsSources(context,
     [...(options?.selectedPhotos || []), ...oldPhotoIds.map(id => ({ id }))], job.project_id);
+  if (!recorded) return recovered;
+  return { ...recorded, photoProjects: recovered.photoProjects,
+    photoIds: [...new Set([...recorded.photoIds.map(Number), ...recovered.photoIds])],
+    albumIds: [...new Set([...recorded.albumIds.map(Number), ...recovered.albumIds])],
+    faceSearch: recorded.faceSearch || recovered.faceSearch };
 }
 
 async function assertNewsSourceAlbums(db, workspace, albumIds) {
@@ -121,11 +153,21 @@ async function assertNewsSourceAlbums(db, workspace, albumIds) {
 }
 
 async function assertNewsSourceAccess(db, workspace, { activitySources, sources }) {
-  await assertActivitySources(db, workspace, explicitActivitySources(activitySources));
+  await assertActivitySources(db, workspace, explicitActivitySources(activitySources ?? sources?.activitySources));
   if (!sources) return;
   const req = { workspace };
   try {
-    if (sources.photoIds.length) await requirePhotosAccess(req, sources.photoIds, 'read', db);
+    if (sources.photoIds.length) {
+      const rows = await requirePhotosAccess(req, sources.photoIds, 'read', db);
+      const pairs = sources.photoProjects;
+      if (!Array.isArray(pairs) || pairs.some(pair => !Array.isArray(pair) || pair.length !== 2 ||
+          !positive(pair[0]) || (pair[1] !== null && !positive(pair[1])))) throw sourceUnavailable('gallery');
+      const ownership = new Map(pairs.map(([id, album]) => [Number(id), album === null ? null : Number(album)]));
+      if (ownership.size !== pairs.length || rows.some(row => !ownership.has(Number(row.id)) ||
+          ownership.get(Number(row.id)) !== (row.project_id == null ? null : Number(row.project_id)))) {
+        throw sourceUnavailable('gallery');
+      }
+    }
     await assertNewsSourceAlbums(db, workspace, sources.albumIds);
     if (sources.faceSearch && !(await getFacePermissions(workspace, db)).search) throw sourceUnavailable('gallery');
   } catch (error) {
@@ -160,23 +202,28 @@ async function assertJobActivitySources(db, job, options, workspace) {
   await assertNewsSourceAccess(db, workspace, { activitySources: raw, sources });
 }
 
-// IDs are hints, not authorization. The link must still be a separate line in
-// the editable material and match the database record at review time.
+// Versioned references survive URL edits. Legacy unversioned notes still
+// require the URL to select their archive as evidence.
 function selectedSources(form) {
   if (!Array.isArray(form?.activitySources) || typeof form.sourceMaterial !== 'string') return [];
   const lines = new Set(form.sourceMaterial.split(/\r?\n/).map(line => line.trim()));
   const selected = new Map();
   for (const ref of form.activitySources) {
     if (!positive(ref?.eventId) || !positive(ref.assetId) || typeof ref.url !== 'string'
-      || !ref.url || ref.url.length > 2048 || !lines.has(ref.url)) continue;
+      || !ref.url || ref.url.length > 2048 || (!ref.version && !lines.has(ref.url))) continue;
     // Keep the complete set until the event check. A reference after the
     // reading limit may be the only one that belongs to another event.
-    selected.set(ref.eventId + ':' + ref.assetId, { eventId: Number(ref.eventId), assetId: Number(ref.assetId), url: ref.url });
+    selected.set(ref.eventId + ':' + ref.assetId, { eventId: Number(ref.eventId), assetId: Number(ref.assetId), url: ref.url,
+      ...(ref.version && { version: ref.version }) });
   }
   return [...selected.values()];
 }
 
-async function evidenceFor(db, ctx, refs, photoIds) {
+async function evidenceFor(db, ctx, refs, photoIds, { validate = refs.filter(ref => ref.version) } = {}) {
+  await assertActivitySources(db, ctx.workspace, validate);
+  // An off-link legacy reference is still checked. It doesn't authorize
+  // selecting unrelated evidence by photos when every URL was removed.
+  if (validate.length && !refs.length) return unavailable();
   let eventId;
   if (refs.length) {
     eventId = refs[0].eventId;
@@ -214,20 +261,22 @@ async function evidenceFor(db, ctx, refs, photoIds) {
 }
 
 async function loadActivityEvidence(pool, req, form, photoIds, batch) {
-  const refs = selectedSources(form);
-  if (!refs.length && !photoIds.length) return null;
   try {
+    const validate = explicitActivitySources(form?.activitySources);
+    if (!validate.length && !photoIds.length) return null;
+    const refs = selectedSources(form);
     const workspace = await resolveWorkspace(req, pool);
     if (batch && (Number(batch.unit_id) || null) !== (workspace.enabled ? workspace.unitId : null)) return unavailable();
     const ctx = { workspace, scope: scopeFor(workspace) };
-    return await withTransaction(pool, db => evidenceFor(db, ctx, refs, photoIds));
+    return await withTransaction(pool, db => evidenceFor(db, ctx, refs, photoIds, { validate }));
   } catch (error) {
     // Removed links, a workspace switch, or an unavailable archive must not
     // prevent the owner from seeing the draft or its ordinary checks.
+    if (error.code === ACTIVITY_SOURCE_UNAVAILABLE) return { status: 'source_changed', reports: [] };
     if (!error.status) console.warn('[news] activity review unavailable', error.code || error.name);
     return unavailable();
   }
 }
 
 module.exports = { loadActivityEvidence, evidenceFor, selectedSources, explicitActivitySources, assertActivitySources,
-  assertJobActivitySources, assertNewsSourceAccess, snapshotNewsSources, readJobNewsSources, PHOTO_CONTEXT_MARKER, ACTIVITY_SOURCE_UNAVAILABLE };
+  assertJobActivitySources, assertNewsSourceAccess, snapshotNewsSources, readJobNewsSources, needsPhotoProjectSnapshot, PHOTO_CONTEXT_MARKER, ACTIVITY_SOURCE_UNAVAILABLE };

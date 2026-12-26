@@ -41,6 +41,7 @@ function fixture(read, { bound = true } = {}) {
       case './transferStore': return { getStationScopeKey: () => scope, MAX_COUNT: 1000 };
       case '../utils/photoMedia':
       case './photoMedia': return photoMedia;
+      case './galleryOriginals.js': return require('../src/utils/galleryOriginals.js');
       case '../utils/workspaceHeaders.mjs': return { workspaceHeaders };
       case '../utils/newsPhotoSelection': return selection.exports;
       case './stationItems': return { readStationItems(...args) {
@@ -103,13 +104,27 @@ test('older servers use bounded GET batches with the same scope and server-only 
   const ids = Array.from({ length: 32 }, (_, i) => i + 1);
   assert.deepEqual(f.calls.map(({ url, method = 'GET', data }) => [url, method, data]), [
     ['/api/photos/station-items', 'POST', { photoIds: ids }],
-    ['/api/photos', 'GET', { ids: ids.slice(0, 30).join(',') }],
-    ['/api/photos', 'GET', { ids: ids.slice(30).join(',') }],
+    ['/api/photos', 'GET', { ids: ids.slice(0, 30).join(','), projection: 'station' }],
+    ['/api/photos', 'GET', { ids: ids.slice(30).join(','), projection: 'station' }],
   ]);
   assert.ok(f.calls.every(call => call.headers['x-mamage-unit-id'] === '23' && call.cache === 'no-store'));
   assert.deepEqual(result.map(item => item.id), Array.from({ length: 16 }, (_, i) => 2 * i + 1));
   assert.ok(result.every(item => item.projectTitle === '' && item.eventDate === null && !item.originalFilename &&
-    item.description === '本次授权的说明'));
+    item.description === '' && item.projectId === null));
+});
+
+test('confirmation requires proof the legacy endpoint applied the same projection', async () => {
+  const options = { workspaceId: 23, requireScopedProjection: true };
+  const oldServer = fixture(async url => {
+    if (url.endsWith('station-items')) throw Object.assign(new Error('missing route'), { status: 404 });
+    return { list: [row(5, { description: '需裁剪的旧说明' })] };
+  });
+  await assert.rejects(oldServer.read([old(5)], options), /无法核对照片权限/);
+  const current = fixture(async url => {
+    if (url.endsWith('station-items')) throw Object.assign(new Error('missing route'), { status: 404 });
+    return { projection: 'station', list: [row(5, { projectTitle: '当前相册' })] };
+  });
+  assert.equal((await current.read([old(5)], options))[0].projectTitle, '当前相册');
 });
 
 test('fallback is limited to a missing route or unsupported method, never an empty permission response or error', async () => {
@@ -132,7 +147,7 @@ test('fallback is limited to a missing route or unsupported method, never an emp
   assert.equal((await f.read([old(5)], { workspaceId: 23 }))[0].id, 5);
   assert.deepEqual(f.calls.map(({ url, method = 'GET', data }) => [url, method, data]), [
     ['/api/photos/station-items', 'POST', { photoIds: [5] }],
-    ['/api/photos', 'GET', { ids: '5' }],
+    ['/api/photos', 'GET', { ids: '5', projection: 'station' }],
   ]);
 });
 

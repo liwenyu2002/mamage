@@ -29,7 +29,7 @@ mock('../lib/workspace_access', {
   resolveWorkspace: async req => req.workspace,
 });
 const router = require('../routes/ai_news');
-const { requireProjectAccess } = require('../lib/workspace_access');
+const { requirePhotosAccess, requireProjectAccess } = require('../lib/workspace_access');
 const { assertNewsSourceAccess } = require('../lib/news_activity_evidence');
 
 function setup(t) {
@@ -91,6 +91,10 @@ function setup(t) {
     UPDATE ai_job_batches SET form_snapshot='{"sourceMaterial":"恢复材料","referenceSelectionStatus":"none"}',
       selected_photo_ids='[42]' WHERE id=2;
   `);
+  db.prepare('UPDATE ai_jobs SET prompt_text=? WHERE id=21').run(
+    '旧稿材料\n<<<SRC photo_context>>>\n' + JSON.stringify({ version: 1, photos: [{ id: 42, projectId: null }], albums: [] })
+    + '\n<<<END photo_context>>>',
+  );
   const resultReads = [];
   const enqueued = [];
   fixture = {
@@ -321,6 +325,14 @@ test('batched album verification preserves individual album ACLs and live recipi
       assert.equal(batchAllowed, individuallyAllowed, `album ${id} / ${JSON.stringify(w)}`);
     }
   }
+  queue.db.exec("UPDATE photos SET project_id=7, unit_id=30 WHERE id=42; INSERT INTO internal_share_items VALUES (5,42)");
+  const collectionOnly = { photoIds: [42], photoProjects: [[42, 7]], albumIds: [] };
+  await assertNewsSourceAccess(db, workspace, { sources: collectionOnly });
+  await assert.rejects(readBatch(workspace, [7]), { kind: 'gallery' });
+  queue.db.exec('UPDATE photos SET project_id=9 WHERE id=42');
+  assert.equal((await requirePhotosAccess({ workspace }, [42], 'read', db))[0].project_id, 9);
+  await assert.rejects(assertNewsSourceAccess(db, workspace, { sources: collectionOnly }), { kind: 'gallery' });
+
   queue.db.exec("UPDATE folder_shares SET revoked_at='2026-01-01' WHERE id=1");
   await assert.rejects(readBatch(workspace, [1, 2, 3, 8]), { kind: 'gallery' });
 });
@@ -427,7 +439,8 @@ test('batch delivery and edited review use only currently readable gallery image
       (44, 1, 10, 8, 20, 'other-owner.jpg', NULL, 'image', '到场人数140人。'),
       (45, 1, 10, 7, 20, 'video.jpg', 'file.mp4', 'image', '到场人数150人。');
     UPDATE ai_jobs SET status='succeeded' WHERE id=12;
-    UPDATE ai_job_batches SET selected_photo_ids='[42]' WHERE id=1;
+    UPDATE ai_job_batches SET selected_photo_ids='[42]',
+      form_snapshot='{"newsSourceScope":{"photoIds":[42],"photoProjects":[[42,1]],"albumIds":[1]}}' WHERE id=1;
     UPDATE ai_results SET markdown='到场人数120人。' WHERE id=3;
     INSERT INTO ai_results (job_id, title, markdown) VALUES (12, '渠道二', '到场人数120人。');
   `);

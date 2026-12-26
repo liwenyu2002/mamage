@@ -6,7 +6,7 @@ const { chromium } = createRequire(path.resolve(__dirname, '../../server/package
 
 const root = path.resolve(__dirname, '..');
 const origin = 'http://127.0.0.1:41731';
-const picture = (id, projectId, section, thumb = true) => ({
+const picture = (id, projectId, section, thumb = id !== 89) => ({
   id, projectId, timelineSectionId: section, timelineSectionName: { 7: '开场', 8: '颁奖', 9: '复盘' }[section],
   title: '照片 ' + id, url: '/original/' + id + '.svg', thumbUrl: thumb ? '/thumb/' + id + '.svg' : null,
 });
@@ -26,6 +26,7 @@ before(async () => {
           import React from 'react';
           import { createRoot } from 'react-dom/client';
           import NewsPhotoPicker from './NewsPhotoPicker';
+          import NewsSourcePhoto from './NewsSourcePhoto';
           import { addMany, getAll, setStationUser } from './services/transferStore';
           import { readableStationPhotos } from './services/newsStationPhotos';
           import './newsWriter.css';
@@ -38,6 +39,9 @@ before(async () => {
             <NewsPhotoPicker workspaceId={workspaceId} photos={[]} materialPhotos={materialPhotos}
               onClose={() => { window.closedPicker = true; }}
               onConfirm={photos => { window.confirmed = photos; }} />
+          );
+          window.renderSource = (id, workspaceId = 8) => root.render(
+            <NewsSourcePhoto id={id} workspaceId={workspaceId} label="核对配图原图" caption="稿件手写图题" onEditCaption={() => {}} />
           );
           window.renderPicker();
         `;
@@ -61,7 +65,7 @@ async function fixture(t, options = {}, readStation = ids => ids.map(id => pictu
   t.after(() => page.close());
   page.setDefaultTimeout(5000);
   const photoPages = [], originals = [], otherRequests = [], stationReads = [], sectionPages = [];
-  await page.route('**/*', route => {
+  await page.route('**/*', async route => {
     const request = route.request();
     const url = new URL(request.url());
     if (url.origin !== origin) return route.abort();
@@ -81,7 +85,7 @@ async function fixture(t, options = {}, readStation = ids => ids.map(id => pictu
       const workspace = request.headers()['x-mamage-unit-id'];
       stationReads.push({ method: 'POST', ids: photoIds, workspace });
       if (legacyStatus) return route.fulfill({ status: legacyStatus, json: {} });
-      const items = readStation(photoIds, workspace);
+      const items = await readStation(photoIds, workspace);
       return route.fulfill(items ? { json: { items } } : { status: 503, json: { error: '暂时无法核对照片' } });
     }
     if (url.pathname === '/api/photos') {
@@ -90,7 +94,8 @@ async function fixture(t, options = {}, readStation = ids => ids.map(id => pictu
         const ids = url.searchParams.get('ids').split(',').map(Number);
         const workspace = request.headers()['x-mamage-unit-id'];
         stationReads.push({ method: 'GET', ids, workspace });
-        return route.fulfill({ json: { list: readStation(ids, workspace) } });
+        assert.equal(url.searchParams.get('projection'), 'station');
+        return route.fulfill({ json: { projection: 'station', list: await readStation(ids, workspace) } });
       }
       const album = url.searchParams.get('projectId'), cursor = url.searchParams.get('cursor');
       photoPages.push([album, cursor, url.searchParams.get('limit'), request.headers()['x-mamage-unit-id']]);
@@ -169,6 +174,7 @@ test('timeline filters loaded pages, selections survive changing albums, and ori
   await preview.getByRole('button', { name: '关闭', exact: true }).click();
   assert.deepEqual(originals, ['/original/89.svg']);
   await dialog.getByRole('button', { name: '使用所选照片' }).click();
+  await page.waitForFunction(() => Array.isArray(window.confirmed));
   assert.deepEqual(await page.evaluate(() => window.confirmed.map(({ id, url }) => [id, url])),
     [90, 89, 88, 60, 59].map(id => [id, '/original/' + id + '.svg']));
 });
@@ -200,6 +206,7 @@ test('station only offers scoped readable photos in batches and leaves persisted
   await dialog.getByRole('status').filter({ hasText: '3 / 30' }).waitFor();
   assert.deepEqual(await order(), [502, 503, 531]);
   await dialog.getByRole('button', { name: '使用所选照片' }).click();
+  await page.waitForFunction(() => Array.isArray(window.confirmed));
   assert.deepEqual(await page.evaluate(() => window.confirmed.map(photo => photo.url)),
     [502, 503, 531].map(id => '/original/current-' + id + '.svg'));
   assert.deepEqual(originals, []);
@@ -254,8 +261,11 @@ for (const status of [404, 405]) {
     await dialog.getByRole('button', { name: '中转站', exact: true }).click();
     await pick(59).click();
     await dialog.getByRole('button', { name: '使用所选照片' }).click();
+    await page.waitForFunction(() => Array.isArray(window.confirmed));
     assert.deepEqual(await page.evaluate(() => window.confirmed.map(photo => photo.url)), ['/original/59.svg']);
     assert.deepEqual(stationReads, [
+      { method: 'POST', ids: [59], workspace: '8' },
+      { method: 'GET', ids: [59], workspace: '8' },
       { method: 'POST', ids: [59], workspace: '8' },
       { method: 'GET', ids: [59], workspace: '8' },
     ]);
@@ -286,6 +296,7 @@ test('mouse, keyboard and removal update the same selection order', async t => {
   assert.deepEqual(await order(), [89]);
   assert.equal(await pick(90).getAttribute('aria-pressed'), 'false');
   await dialog.getByRole('button', { name: '使用所选照片' }).click();
+  await page.waitForFunction(() => Array.isArray(window.confirmed));
   assert.deepEqual(await page.evaluate(() => window.confirmed.map(photo => photo.id)), [89]);
 });
 
@@ -361,4 +372,90 @@ test('an older server answering a section request cannot add unrelated photos', 
   await pick(150).click();
   assert.deepEqual(sectionPages, [[null, '', true], ['8', '', false], ['8', '361', false]]);
   assert.deepEqual(await order(), [150]);
+});
+
+test('confirmation rechecks one ordered batch, reports revoked photos, and uses the moved album', async t => {
+  let moved = false;
+  const { page, dialog, pick, order, stationReads } = await fixture(t, {}, ids =>
+    [...ids].reverse().flatMap(id => moved && id === 501 ? [] : [{
+      ...picture(id, moved && id === 502 ? 3 : 2),
+      projectTitle: moved && id === 502 ? '新相册' : '旧相册',
+      eventDate: moved && id === 502 ? '2026-12-26' : '2026-12-25',
+    }]));
+  await page.evaluate(rows => window.addStationPhotos(rows), [501, 502, 503].map(id => picture(id, 2)));
+  await dialog.getByRole('button', { name: '中转站', exact: true }).click();
+  for (const id of [503, 501, 502]) await pick(id).click();
+  moved = true;
+  const confirm = dialog.getByRole('button', { name: '使用所选照片' });
+  await confirm.click();
+  await dialog.getByRole('alert').getByText(/原第 2 张照片在当前小组已不可用/).waitFor();
+  assert.equal(await page.evaluate(() => window.confirmed), undefined);
+  assert.deepEqual(await order(), [503, 502]);
+  assert.equal(await pick(501).count(), 0);
+  assert.deepEqual(stationReads.at(-1), { method: 'POST', ids: [503, 501, 502], workspace: '8' });
+  await confirm.click();
+  await page.waitForFunction(() => Array.isArray(window.confirmed));
+  assert.deepEqual(await page.evaluate(() => window.confirmed.map(({ id, projectId, projectTitle, eventDate }) =>
+    [id, projectId, projectTitle, eventDate])), [[503, 2, '旧相册', '2026-12-25'], [502, 3, '新相册', '2026-12-26']]);
+  assert.deepEqual(stationReads.at(-1), { method: 'POST', ids: [503, 502], workspace: '8' });
+});
+
+test('confirmation ignores delayed authorization after a workspace switch', async t => {
+  const started = Promise.withResolvers();
+  const settle = Promise.withResolvers();
+  t.after(settle.resolve);
+  const { page, dialog, pick, order, stationReads } = await fixture(t, {}, async (ids, workspace) => {
+    if (workspace === '8') { started.resolve(); await settle.promise; }
+    return ids.map(id => picture(id, Number(workspace)));
+  });
+  await dialog.getByRole('button', { name: /会议一/ }).click();
+  await pick(90).click();
+  await dialog.getByRole('button', { name: '使用所选照片' }).click();
+  await started.promise;
+  const failure = page.waitForEvent('requestfailed', { predicate: req => req.url().endsWith('/station-items') });
+  await page.evaluate(() => window.renderPicker(9));
+  await failure;
+  settle.resolve();
+  assert.deepEqual(await order(), []);
+  assert.equal(await page.evaluate(() => window.confirmed), undefined);
+  await dialog.getByRole('button', { name: /会议一/ }).click();
+  await pick(90).click();
+  await dialog.getByRole('button', { name: '使用所选照片' }).click();
+  await page.waitForFunction(() => Array.isArray(window.confirmed));
+  assert.deepEqual(stationReads.map(({ workspace }) => workspace), ['8', '9']);
+  assert.equal(await page.evaluate(() => window.confirmed[0].projectId), 9);
+});
+
+test('a shared single photo can be checked without private fields and disappears after revocation', async t => {
+  const { page, otherRequests, stationReads } = await fixture(t, {}, (ids, workspace) =>
+    workspace === '8' ? ids.map(id => ({ ...picture(id, 2), projectTitle: null, originalFilename: null })) : []);
+  await page.evaluate(() => window.renderSource(51));
+  const preview = page.getByRole('dialog', { name: '照片预览' });
+  await preview.locator('img[src="/original/51.svg"]').waitFor();
+  await preview.getByText('稿件手写图题', { exact: true }).waitFor();
+  assert.equal(await preview.getByText('暂无描述', { exact: true }).count(), 1);
+  assert.deepEqual(stationReads, [{ method: 'POST', ids: [51], workspace: '8' }]);
+  await page.evaluate(() => window.renderSource(51, 9));
+  await preview.getByText('这张照片已移除或当前没有查看权限', { exact: true }).waitFor();
+  assert.equal(await preview.locator('img').count(), 0);
+  assert.equal(await preview.getByText('稿件手写图题').count(), 0);
+  assert.deepEqual(otherRequests, []);
+});
+
+test('a failed confirmation keeps the current selection available for retry', async t => {
+  let fail = true;
+  const { page, dialog, pick, order, stationReads } = await fixture(t, {}, ids =>
+    fail ? null : ids.map(id => picture(id, 1)));
+  await dialog.getByRole('button', { name: /会议一/ }).click();
+  await pick(90).click();
+  const confirm = dialog.getByRole('button', { name: '使用所选照片' });
+  await confirm.click();
+  await dialog.getByRole('alert').getByText('暂时无法核对所选照片，请重试。').waitFor();
+  assert.deepEqual(await order(), [90]);
+  assert.equal(await page.evaluate(() => window.confirmed), undefined);
+  fail = false;
+  await confirm.click();
+  await page.waitForFunction(() => Array.isArray(window.confirmed));
+  assert.deepEqual(stationReads.map(({ ids }) => ids), [[90], [90]]);
+  assert.deepEqual(await page.evaluate(() => window.confirmed.map(({ id }) => id)), [90]);
 });

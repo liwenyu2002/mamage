@@ -23,6 +23,7 @@ const db = { query: async (sql, args) => {
   if (sql.includes('FROM org_presets')) return [[]];
   if (sql.startsWith('SELECT user_id, organization_id, unit_id, request_hash')) return [[receipts.get(args.join(':'))].filter(Boolean)];
   if (sql.startsWith('SELECT id,options')) return [[]];
+  if (sql.startsWith('SELECT extra FROM ai_results WHERE job_id=')) return [[{ extra: completedRevision?.extra }]];
   if (sql.startsWith('SELECT j.id,j.status,j.error')) return [completedRevision ? [completedRevision] : []];
   if (sql.startsWith('INSERT INTO ai_news_job_receipts')) {
     const [user_id, operation, key, organization_id, unit_id, request_hash, job_id] = args;
@@ -214,7 +215,7 @@ test('revision delivery rechecks withdrawn photos in current and legacy receipts
   assert.equal(accepted.statusCode, 202);
   const prompt = jobs.at(-1)[5];
   const { newsSourceScope } = JSON.parse(jobs.at(-1)[6]);
-  assert.deepEqual(newsSourceScope, { photoIds: [1], albumIds: [10], faceSearch: true });
+  assert.deepEqual(newsSourceScope, { photoIds: [1], photoProjects: [[1, 10]], albumIds: [10], faceSearch: true });
   const handler = wechat.stack.find(layer => layer.route?.path === '/revision/:clientRequestId').route.stack.at(-1).handle;
   const get = async () => {
     const res = { statusCode: 200, set() { return this; }, status(value) { this.statusCode = value; return this; },
@@ -223,7 +224,9 @@ test('revision delivery rechecks withdrawn photos in current and legacy receipts
     return res.body;
   };
   try {
-    for (const source of [{ newsSourceScope: JSON.stringify(newsSourceScope) }, { prompt_text: prompt }]) {
+    for (const source of [{ newsSourceScope: JSON.stringify(newsSourceScope) },
+      { newsSourceScope: JSON.stringify({ ...newsSourceScope, photoProjects: undefined }), prompt_text: prompt },
+      { prompt_text: prompt }]) {
       completedRevision = { id: accepted.body.jobId, status: 'succeeded', extra: { plan: '合成旧配图内容' }, ...source };
       photoShared = true;
       assert.equal((await get()).status, 'succeeded');
