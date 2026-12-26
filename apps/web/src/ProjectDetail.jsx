@@ -16,7 +16,7 @@ import PhotoTagPreview from './PhotoTagPreview';
 import DetailUploadBody from './DetailUploadBody';
 import useUploadStaging, { acceptedUploadFiles, stagedFilesBySection, uploadFileGroups, MOBILE_MEDIA_ACCEPT, DESKTOP_MEDIA_ACCEPT } from './useUploadStaging';
 import { mergeAlbumPhotoMetadata } from './utils/albumPhotoMetadata';
-import { getPhotoRecordId, getOriginalFilename, getMediaKind as getMediaTypeFromItem, isImageUrl, mediaDownloadName, videoFileSource } from './utils/photoMedia';
+import { getPhotoRecordId, getOriginalFilename, getMediaKind as getMediaTypeFromItem, isImageUrl, albumDownloadBase, mediaDownloadName, videoFileSource } from './utils/photoMedia';
 import { ViewerInfoButton, ViewerInfoPanel, ViewerOriginalButton } from './ui/ViewerControls';
 import { createPhotoFaceRead } from './services/photoFaceRead';
 import useAlbumSelection from './useAlbumSelection';
@@ -61,7 +61,6 @@ import {
   IconGridView,
 
   IconSearch,
-  IconTrash,
   IconDownload,
   IconShare,
   IconSliders,
@@ -591,12 +590,12 @@ function ProjectDetailInner({
   const [selectingRecovery, setSelectingRecovery] = React.useState(false);
   const [recoveryHint, setRecoveryHint] = React.useState('');
   const recoverySelection = React.useRef(null);
-  const uploadToken = getToken();
+  const albumSessionToken = getToken();
   const uploadUserId = currentUser?.id;
   const uploadOrgId = currentUser?.organization_id ?? currentUser?.organizationId;
   const recoveryScope = React.useMemo(() => readOnly ? null
-    : photoUploadRecoveryScope(uploadUserId, uploadOrgId, galleryUnitId, projectId, uploadToken),
-  [readOnly, uploadUserId, uploadOrgId, galleryUnitId, projectId, uploadToken]);
+    : photoUploadRecoveryScope(uploadUserId, uploadOrgId, galleryUnitId, projectId, albumSessionToken),
+  [readOnly, uploadUserId, uploadOrgId, galleryUnitId, projectId, albumSessionToken]);
   React.useEffect(() => () => { recoverySelection.current = null; }, [recoveryScope]);
   const uploadLinkHandled = React.useRef(false);
   const staging = useUploadStaging();
@@ -610,10 +609,10 @@ function ProjectDetailInner({
     const controller = new AbortController();
     uploadScopeGuard.current = controller;
     const unsubscribe = subscribeSessionChange(() => {
-      if (getToken() !== uploadToken) controller.abort();
+      if (getToken() !== albumSessionToken) controller.abort();
     });
     return () => { unsubscribe(); controller.abort(); };
-  }, [uploadToken, uploadUserId, uploadOrgId, galleryUnitId, projectId, readOnly]);
+  }, [albumSessionToken, uploadUserId, uploadOrgId, galleryUnitId, projectId, readOnly]);
   const [uploadProgress, setUploadProgress] = React.useState(null);
   const [externalImportVisible, setExternalImportVisible] = React.useState(false);
   const [externalImportRefreshKey, setExternalImportRefreshKey] = React.useState(0);
@@ -791,8 +790,19 @@ function ProjectDetailInner({
     }
   }, [faceSplitConfirming]);
   const [photoAnalysisPendingMap, setPhotoAnalysisPendingMap] = React.useState({});
-  const photoPolling = React.useMemo(() => createPhotoStatusPolling(getPhotoById),
-    [projectId, readOnly, currentUser?.id, shareUnitId]);
+  // The detail page is keyed by album and workspace. Keep background reads
+  // on this tab's original session even during a sign-in or workspace change.
+  const photoPolling = React.useMemo(() => {
+    const headers = workspaceHeaders(galleryUnitId);
+    return createPhotoStatusPolling((id, options) => {
+      assertCurrentSession(albumSessionToken);
+      const workspace = tabWorkspaceHeaders(albumSessionToken);
+      if (workspace && workspace['x-mamage-unit-id'] !== headers['x-mamage-unit-id']) {
+        throw Object.assign(Error('相册所属工作空间已切换'), { code: 'AUTH_SESSION_CHANGED' });
+      }
+      return getPhotoById(id, { ...options, headers });
+    });
+  }, [albumSessionToken, galleryUnitId]);
   const viewerVideoRef = React.useRef(null);
   const pendingVideoSeek = React.useRef(null);
   const [viewerVideoAnalysisMap, setViewerVideoAnalysisMap] = React.useState({});
@@ -849,7 +859,8 @@ function ProjectDetailInner({
   const isMobile = useMaxWidth(768);
   const compactArticles = compactHeader || isMobile;
   const viewerPointerRef = React.useRef({ active: false, pointerId: null, startX: 0, startY: 0 });
-  const setSearchKeyword = value => navigatePhotoSearch(value, { replace: routeParams.has('q') });
+  const hasSearch = routeParams.has('q');
+  const setSearchKeyword = React.useCallback(value => navigatePhotoSearch(value, { replace: hasSearch }), [hasSearch]);
   const [searchOpen, setSearchOpen] = React.useState(false);
   const searching = Boolean(albumSearchOptions && albumSearch.loading);
   const searchError = albumSearchOptions ? albumSearch.error : null;
@@ -923,7 +934,7 @@ function ProjectDetailInner({
   }, [actionSheetOpen]);
 
 
-  React.useEffect(() => accessLost ? undefined : photoPolling.attach(), [photoPolling, accessLost]);
+  React.useEffect(() => accessLost || readOnly ? undefined : photoPolling.attach(), [photoPolling, accessLost, readOnly]);
 
   const applyImportedSourceTitle = React.useCallback((sourceTitle) => {
     setProject((prev) => {
@@ -1342,7 +1353,7 @@ function ProjectDetailInner({
   const performUploadGroups = React.useCallback(async (groupedFiles, filesForProgress, fromStaging = false, recoveryFiles) => {
     if (!isAlbumReady() || !projectId || uploadInFlight.current) return;
     const uploadScope = photoUploadScope(uploadScopeGuard.current?.signal);
-    if (uploadScope.token !== uploadToken || (uploadScope.workspace || 'legacy') !== String(galleryUnitId || 'legacy')
+    if (uploadScope.token !== albumSessionToken || (uploadScope.workspace || 'legacy') !== String(galleryUnitId || 'legacy')
         || uploadScope.signal?.aborted) {
       Toast.warning('上传身份已切换，请回到原账号和工作区重试');
       return;
@@ -1354,7 +1365,7 @@ function ProjectDetailInner({
     const shouldAutoCollapseForVideoProcessing = filesForProgress.length > 0 && filesForProgress.every((file) => isVideoMeta(file));
     try {
       const handleProgress = (event) => {
-        if (uploadScope.signal?.aborted || getToken() !== uploadToken) return;
+        if (uploadScope.signal?.aborted || getToken() !== albumSessionToken) return;
         if (event && event.phase === 'video-processing') {
           upsertVideoUploadPlaceholder(event, 'processing');
           if (shouldAutoCollapseForVideoProcessing) {
@@ -1368,7 +1379,7 @@ function ProjectDetailInner({
       };
       const results = await uploadFileGroups(groupedFiles, { projectId, onProgress: handleProgress,
         recoveryScope, recoveryRecords: recoveryFiles, uploadScope });
-      if (uploadScope.signal?.aborted || getToken() !== uploadToken) return;
+      if (uploadScope.signal?.aborted || getToken() !== albumSessionToken) return;
       const saved = recoveryScope?.read();
       const remainingIds = saved && new Set(saved.map(record => record.id));
       const remainingRecovery = remainingIds
@@ -1423,7 +1434,7 @@ function ProjectDetailInner({
   upsertVideoUploadPlaceholder,
   removeVideoUploadPlaceholder,
   scheduleAnalysisPolling,
-  reloadGalleryFromServer, refreshAlbumSearch, hasAlbumSearch, isAlbumReady, recoveryScope, recoveryRecords, uploadToken, galleryUnitId]
+  reloadGalleryFromServer, refreshAlbumSearch, hasAlbumSearch, isAlbumReady, recoveryScope, recoveryRecords, albumSessionToken, galleryUnitId]
   );
 
   const confirmUpload = React.useCallback(async () => {
@@ -1882,20 +1893,6 @@ function ProjectDetailInner({
     return normalizePhotoAdjustments(photoId && photoAdjustmentsMap[photoId] || meta?.adjustments || DEFAULT_PHOTO_ADJUSTMENTS);
   }, [photoAdjustmentsMap]);
 
-  const buildDownloadBaseName = React.useCallback((meta, index) => {
-    if (isVideoMeta(meta)) {
-      const parts = [...new Set([project?.name || project?.title,
-      meta?.timelineSectionName, meta?.title || meta?.name].filter(Boolean).
-      map((value) => String(value).replace(/\.[a-z0-9]{2,8}$/i, '')))];
-      const chars = Array.from(parts.join('_').replace(/[\u0000-\u001f\u007f\\/:*?"<>|]/g, '_').replace(/^[. ]+|[. ]+$/g, ''));
-      while (new TextEncoder().encode(chars.join('')).byteLength > 180) chars.pop();
-      return `${chars.join('') || 'MaMage_video'}_${meta?.id || index + 1}`;
-    }
-    return String(meta?.title || meta?.name || `photo-${meta?.id || index + 1}`).
-    replace(/[\\/:*?"<>|]/g, '_').
-    slice(0, 64) || `photo-${index + 1}`;
-  }, [project]);
-
   const canvasToBlob = React.useCallback((canvas, type = 'image/jpeg', quality = 0.94) => new Promise((resolve, reject) => {
     canvas.toBlob((blob) => {
       if (blob) resolve(blob);else
@@ -1933,7 +1930,7 @@ function ProjectDetailInner({
     const url = file?.url;
     if (!url) throw new Error('无法获取媒体资源');
     const adjustments = options.adjustments || getDownloadAdjustmentForMeta(meta);
-    const baseName = buildDownloadBaseName(meta, index);
+    const baseName = albumDownloadBase(meta, index, project);
 
     if (video || options.forceOriginal || isDefaultPhotoAdjustments(adjustments)) {
       const photoId = getPhotoRecordId(meta);
@@ -1967,7 +1964,7 @@ function ProjectDetailInner({
       if (objectUrl) URL.revokeObjectURL(objectUrl);
     }
   }, [
-  buildDownloadBaseName,
+  project,
   canvasToBlob,
   fetchDownloadPixelSource,
   fetchRenderedPhotoBlob,
@@ -2146,7 +2143,7 @@ function ProjectDetailInner({
     return undefined;
   }, [focusPhotoId, gallerySettled, project, projectId, viewerVisible, initialOpenPhotoId, mediaFilter, onlyOwnUploads,
   searchKeywordTrimmed, mediaFilteredIndexes, visiblePhotoCount, focusIndex,
-  setGalleryRenderLimit, setMediaFilter, setOnlyOwnUploads]);
+  setGalleryRenderLimit, setMediaFilter, setOnlyOwnUploads, setSearchKeyword]);
   const useTimelineGallery = Boolean(uploadTimelineEnabled && uploadTimelineSections.length && !searchKeywordTrimmed && !recommendationReview);
   const timelineIndex = React.useMemo(() => {
     if (!useTimelineGallery) return null;

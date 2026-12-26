@@ -348,9 +348,12 @@ test('concurrent status checks share one photo detail and only the final consume
 });
 
 test('denials, deleted photos and exhausted retries stay dormant until scope change or explicit cancel', async () => {
-  for (const status of [401, 403, 404, 503]) {
+  for (const status of [401, 403, 404, 503, 'AUTH_SESSION_CHANGED']) {
     let reads = 0, finished = 0;
-    const poller = await createPoller(async () => { reads++; throw Object.assign(Error('fixture'), { status }); });
+    const poller = await createPoller(async () => {
+      reads++;
+      throw Object.assign(Error('fixture'), typeof status === 'number' ? { status } : { code: status });
+    });
     const detach = poller.attach();
     const watch = () => poller.start('playback', 27, () => assert.fail('no data'), () => finished++);
     watch();
@@ -362,4 +365,19 @@ test('denials, deleted photos and exhausted retries stay dormant until scope cha
     assert.equal(watch(), true);
     detachAgain();
   }
+});
+
+test('download titles use one extension and keep Chinese, dates and complete UTF-8 characters', async () => {
+  const { albumDownloadBase, mediaDownloadName } = await import('../../server/lib/editor_shared/mediaKind.mjs');
+  const photo = albumDownloadBase({ name: 'DON_8759.JPG' }, 1);
+  assert.equal(mediaDownloadName(photo, { url: '/images/1.jpg?download=1' }), 'DON_8759.jpg');
+  assert.equal(albumDownloadBase({ name: '活动.12.26' }, 1), '活动.12.26');
+  assert.equal(albumDownloadBase({ title: ' ../活动\n现场\\照:片.jpeg ' }, 4), '_活动_现场_照_片');
+  assert.equal(albumDownloadBase({ name: ' . ' }, 3), 'photo-4');
+  const video = { id: 8, name: '发言.MOV', timelineSectionName: '闭幕会', mediaType: 'video' };
+  const full = albumDownloadBase(video, 2, { name: '2026.07.08 团代会' });
+  assert.equal(mediaDownloadName(full, { url: '/8.mp4', variant: 'playback' }), '2026.07.08 团代会_闭幕会_发言_8_播放版.mp4');
+  const long = albumDownloadBase(video, 2, { name: '会'.repeat(59) + '🎞' });
+  assert.equal(long, '会'.repeat(59) + '_8');
+  assert.equal(Buffer.from(long).toString(), long);
 });

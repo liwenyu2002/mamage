@@ -42,6 +42,20 @@ export function mediaFileExtension(url, fallback = '') {
   } catch { return fallback; }
 }
 
+// Leave room for the ID, playback qualifier and extension on byte-limited filesystems.
+export function albumDownloadBase(item, index, project) {
+  const title = item?.title || item?.name;
+  const video = getMediaKind(item) === 'video';
+  const parts = video ? [project?.name || project?.title, item?.timelineSectionName, title] : [title];
+  const clean = parts.filter(Boolean).map(value =>
+    String(value).trim().replace(imagePath, '').replace(videoPath, '').replace(/[\p{Cc}\\/:*?"<>|]/gu, '_'));
+  const name = [...new Set(clean)].filter(Boolean).join('_').replace(/^[. ]+|[. ]+$/g, '');
+  const { read } = new globalThis.TextEncoder().encodeInto(name, new Uint8Array(180));
+  const stem = name.slice(0, read).replace(/[. ]+$/, '');
+  if (video) return `${stem || 'MaMage_video'}_${item?.id || index + 1}`;
+  return stem || `photo-${item?.id || index + 1}`;
+}
+
 export function mediaDownloadName(base, file, fallback = '') {
   return base + (file.variant === 'playback' ? '_播放版' : '') + mediaFileExtension(file.url, fallback);
 }

@@ -13,7 +13,7 @@ export function createPhotoStatusPolling(loadPhoto, policies = PHOTO_STATUS_POLI
 
   function finishAttempt(job, photo, error) {
     if (jobs.get(job.key) !== job) return;
-    const denied = [401, 403, 404].includes(Number(error?.status ?? error?.statusCode));
+    const denied = error?.code === 'AUTH_SESSION_CHANGED' || [401, 403, 404].includes(Number(error?.status ?? error?.statusCode));
     let done = false;
     if (!error) {
       try { done = job.apply(photo); }

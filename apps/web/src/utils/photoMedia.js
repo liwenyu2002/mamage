@@ -1,5 +1,5 @@
 import { getMediaKind } from '../../../server/lib/editor_shared/mediaKind.mjs';
-export { getMediaKind, isImageUrl, countMediaItems, mediaFileExtension, mediaDownloadName, videoFileSource } from '../../../server/lib/editor_shared/mediaKind.mjs';
+export { getMediaKind, isImageUrl, countMediaItems, mediaFileExtension, albumDownloadBase, mediaDownloadName, videoFileSource } from '../../../server/lib/editor_shared/mediaKind.mjs';
 import { parseRecordId as parsePhotoId } from './recordId';
 export { parsePhotoId };
 
