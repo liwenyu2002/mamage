@@ -1,12 +1,8 @@
 const assert = require('node:assert/strict');
-const fs = require('node:fs');
-const os = require('node:os');
 const path = require('node:path');
 const { createRequire } = require('node:module');
-const { createServer, root } = require('./serve-news-usability.cjs');
-const requireServer = createRequire(path.join(root, '../server/package.json'));
-const { chromium } = requireServer('playwright');
-const sharp = requireServer('sharp');
+const { openObservationFixture } = require('./fixtures/wechat-observation.cjs');
+const sharp = createRequire(path.resolve(__dirname, '../../server/package.json'))('sharp');
 const dimensions = { headline: '标题策略', lead: '导语与切口', narrative: '叙事与视角', paragraphs: '段落层级', language: '语言修辞', images: '图文编排', ending: '结尾互动', editorial: '品牌辨识' };
 const evidence = '从一个问题开始，再用行动回应';
 const analysis = { summary: '以问题引出实践行动，邀请读者分享自己的观察。', dimensions: Object.fromEntries(Object.keys(dimensions).map(key => [key, { finding: '先引出问题，再交代行动。', evidence: [evidence] }])),
@@ -26,15 +22,8 @@ const account = { id: 1, name: '测试公众号 A', enabled: true, state: 'watch
 const failedFixture = { ...articles[0], id: 4, title: '分析失败的测试文章', summary: '', analysis: null, analysisState: 'failed',
   analysisError: { code: 'ANALYSIS_INVALID', message: '测试：分析证据不合格，已停止重试' } };
 async function main() {
-  process.chdir(root);
-  const output = fs.mkdtempSync(path.join(os.tmpdir(), 'mamage-monitor-browser-'));
   const originalImage = await sharp({ create: { width: 24, height: 16, channels: 3, background: '#7592a2' } }).jpeg().toBuffer();
-  const config = require('../webpack.config')({}, { mode: 'development' });
-  await new Promise((resolve, reject) => require('webpack')({ ...config, context: root, entry: './scripts/fixtures/wechat-monitor.jsx', devtool: false,
-    output: { ...config.output, path: path.join(output, 'dist') }, optimization: { splitChunks: false } }, (error, stats) =>
-    error || stats.hasErrors() ? reject(error || Error(stats.toString({ all: false, errors: true }))) : resolve()));
-  const server = createServer({ distDirectory: path.join(output, 'dist') }); await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
-  const browser = await chromium.launch();
+  const { base, browser, close } = await openObservationFixture('wechat-monitor');
   try {
     for (const width of [1440, 390]) {
       const context = await browser.newContext({ viewport: { width, height: 1000 }, hasTouch: width === 390, isMobile: width === 390 });
@@ -44,6 +33,9 @@ async function main() {
       page.setDefaultTimeout(7000);
       page.on('pageerror', error => errors.push(error.message));
       let allowed = true, enabled = true, additionalArticle = false, failOverview = false, failedArticle = false, articleReads = 0, newerJobs = false;
+      const watchedVersions = [];
+      const detailReads = [];
+      let currentRevision = 1, currentAnalysis = 1;
       const taskRows = Array.from({ length: 75 }, (_, index) => ({ id: 75 - index, accountId: 1, kind: 'fetch', status: 'blocked', attempts: 1,
         error: index === 0 ? '来源要求验证，已暂停此项采集' : `历史任务 ${75 - index} 的来源验证记录`, errorCode: 'SOURCE_VERIFICATION_REQUIRED' }));
       await page.route('**/api/wechat-monitor/**', async route => {
@@ -55,13 +47,23 @@ async function main() {
           return route.fulfill({ json: pathname.endsWith('/import') ? { queued: 1, duplicates: 2 } : { queued: true } });
         }
         if (pathname === '/overview' && failOverview) return route.fulfill({ status: 503, json: { message: '本地测试连接暂时断开' } });
-        if (pathname === '/overview') return route.fulfill({ json: { accounts: [{ ...account, enabled, articleCount: additionalArticle ? 3 : 2 }, { ...account, id: 2, name: '测试公众号 B' }], canManage: allowed,
+        if (pathname === '/overview') watchedVersions.push(url.searchParams.get('articleId'));
+        if (pathname === '/overview') return route.fulfill({ json: {
+          ...(url.searchParams.get('articleId') === '1' ? {
+            articleVersion: { id: 1, available: true, revisionId: currentRevision, analysisId: currentAnalysis },
+          } : {}),
+          accounts: [{ ...account, enabled, articleCount: additionalArticle ? 3 : 2 }, { ...account, id: 2, name: '测试公众号 B' }], canManage: allowed,
           engineEnabled: true, budget: { paused: false, unlimited: true, usedTokens: 9000000, limitTokens: null, resetAt: null },
           scenes: { events: '活动报道' }, dimensions, jobs: [{ status: 'blocked', count: newerJobs ? 76 : 75 }],
           schedule: { label: '每天 09:00 / 21:00', times: ['09:00', '21:00'], timezone: 'Asia/Shanghai', source: 'default' } } });
         if (pathname === '/articles') { articleReads++; return route.fulfill({ json: { items: [...articles,
           ...(additionalArticle ? [{ ...articles[0], id: 3, title: '后台新增的测试文章' }] : []), ...(failedArticle ? [failedFixture] : [])], hasMore: false } }); }
-        if (pathname.startsWith('/articles/')) return route.fulfill({ json: [...articles, failedFixture].find(article => String(article.id) === pathname.split('/').at(-1)) });
+        if (pathname.startsWith('/articles/')) {
+          const id = Number(pathname.split('/').at(-1));
+          detailReads.push(id);
+          const article = [...articles, failedFixture].find(item => item.id === id);
+          return route.fulfill({ json: id === 1 ? { ...article, revisionId: currentRevision, analysisId: currentAnalysis } : article });
+        }
         if (pathname === '/groups') return route.fulfill({ json: { items: [{ id: 3, kind: 'series', name: '观察计划', state: 'supported', count: 2, summary: { summary: analysis.summary } },
           { id: 4, kind: 'series', name: 'AI共创营', state: 'candidate', count: 1, summary: null }] } });
         if (pathname === '/groups/4') return route.fulfill({ json: { id: 4, name: 'AI共创营', kind: 'series', state: 'candidate', count: 1,
@@ -79,7 +81,7 @@ async function main() {
         if (pathname === '/jobs/75/events') return route.fulfill({ json: { items: [{ attempt: 1, status: 'blocked', createdAt: Date.now(), error: '测试来源验证，已停止自动重试' }] } });
         throw Error('Unexpected request: ' + pathname);
       });
-      await page.goto(`http://127.0.0.1:${server.address().port}/`);
+      await page.goto(base);
       await page.getByText('1 项正文任务受限或失败，目录检查正常不代表正文已收录。', { exact: true }).first().waitFor();
       await page.getByRole('button', { name: /观察计划｜测试内容 1/ }).waitFor();
       assert.equal(articleReads, 1, 'A cold monitor opens with one article-list GET');
@@ -96,7 +98,6 @@ async function main() {
       await page.getByRole('button', { name: /观察计划｜测试内容 1/ }).click();
       await page.getByRole('heading', { name: '标题策略', exact: true }).waitFor();
       assert.equal(await page.locator('iframe[title="逆向文章预览"]').count(), 0);
-      await page.screenshot({ path: path.join(output, `monitor-analysis-${width}.png`), fullPage: true });
       await page.getByRole('button', { name: '逆向原文', exact: true }).click();
       const frame = page.frameLocator('iframe[title="逆向文章预览"]');
       await frame.getByText(evidence, { exact: true }).waitFor();
@@ -109,8 +110,25 @@ async function main() {
       assert.doesNotMatch(srcdoc, /<script|__unsafe/);
       await frame.locator('img').evaluate(image => image.decode());
       assert.ok(await frame.locator('img').evaluate(image => image.naturalWidth > 0));
-      await page.screenshot({ path: path.join(output, `monitor-original-${width}.png`), fullPage: true });
       assert.equal(await page.evaluate(() => Boolean(window.__unsafe)), false);
+      assert.deepEqual(detailReads, [1]);
+      const watch = () => page.waitForResponse(response => {
+        const url = new URL(response.url());
+        return url.pathname.endsWith('/overview') && url.searchParams.get('articleId') === '1';
+      });
+      await Promise.all([watch(), page.clock.runFor(15001)]);
+      assert.equal(watchedVersions.at(-1), '1');
+      assert.deepEqual(detailReads, [1], 'an unchanged revision must not reload the article body');
+      currentRevision = 999;
+      await page.clock.runFor(15001);
+      await page.getByText(/版本 999/).waitFor();
+      assert.deepEqual(detailReads, [1, 1], 'a new revision with stable overview counts reloads only the open article');
+      currentAnalysis = 2;
+      await Promise.all([page.waitForResponse(response => response.url().endsWith('/articles/1')),
+        page.clock.runFor(15001)]);
+      assert.deepEqual(detailReads, [1, 1, 1], 'a new analysis can update the same article revision');
+      await Promise.all([watch(), page.clock.runFor(15001)]);
+      assert.deepEqual(detailReads, [1, 1, 1]);
       await page.getByRole('button', { name: '相似文章 1', exact: true }).click();
       await page.getByRole('button', { name: '相关测试文章', exact: true }).click();
       await page.locator('.wxm-detail').getByRole('heading', { name: '观察计划｜测试内容 2', exact: true }).waitFor();
@@ -134,7 +152,6 @@ async function main() {
       await page.getByText('历史任务 1 的来源验证记录（已刷新）', { exact: false }).waitFor();
       assert.equal(await page.getByText('新任务 76 的来源验证记录', { exact: false }).count(), 0,
         'polling new jobs preserves the older cursor page instead of replacing it with the latest page');
-      await page.screenshot({ path: path.join(output, `monitor-task-history-${width}.png`), fullPage: true });
       await page.getByRole('button', { name: '上一页任务', exact: true }).click();
       await page.getByText('新任务 76 的来源验证记录', { exact: false }).waitFor();
       await page.getByRole('button', { name: '下一页任务', exact: true }).click();
@@ -184,6 +201,6 @@ async function main() {
         stableTaskCursorDuringPolling: true }));
       await context.close();
     }
-  } finally { await browser.close(); await new Promise(resolve => server.close(resolve)); }
+  } finally { await close(); }
 }
 main().catch(error => { console.error(error.stack); process.exitCode = 1; });

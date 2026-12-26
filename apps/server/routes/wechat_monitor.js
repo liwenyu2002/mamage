@@ -21,7 +21,14 @@ function createRouter(dependencies = {}) {
   const id = value => { const number = Number(value); if (!Number.isSafeInteger(number) || number < 1) throw invalid('INVALID_ID', '编号无效'); return number; };
   const wake = () => { if (!dependencies.noWorker) require('../lib/wechat_monitor_worker').start(); };
   router.get('/overview', wrap(async (req, res) => {
-    res.json({ ...await store.overview(req.monitorScope), canManage: workspacePolicy(req.monitorWorkspace).canManageMembers,
+    const articleId = req.query.articleId === undefined ? null : id(req.query.articleId);
+    const [overview, version] = await Promise.all([
+      store.overview(req.monitorScope),
+      articleId === null ? null : monitorDao.findArticleVersion(db, { scopeKey: req.monitorScope, articleId }),
+    ]);
+    res.set('Cache-Control', 'private, no-store').json({ ...overview,
+      ...(articleId === null ? {} : { articleVersion: { id: articleId, available: Boolean(version), ...version } }),
+      canManage: workspacePolicy(req.monitorWorkspace).canManageMembers,
       engineEnabled: process.env.WECHAT_MONITOR_ENABLED === '1', dimensions: learning.DIMENSIONS,
       presets: PRESETS.map(item => ({ key: item.key, name: item.name, since: item.since, indexes: item.indexes, identityEvidence: item.identityEvidence })) });
   }));
@@ -77,9 +84,10 @@ function createRouter(dependencies = {}) {
   router.get('/articles/:id', wrap(async (req, res) => {
     const source = await store.article(req.monitorScope, id(req.params.id));
     const relations = await monitorDao.listArticleRelations(db, { scopeKey: req.monitorScope, articleId: source.id });
-    res.json({ id: source.id, accountId: Number(source.account_id), title: source.title, author: source.author,
+    res.set('Cache-Control', 'private, no-store').json({ id: source.id, accountId: Number(source.account_id), title: source.title, author: source.author,
       publishedAt: Number(source.published_at), sourceUrl: source.source_url, identityStatus: source.identity_status,
-      revisionId: source.revisionId, blocks: source.blocks, text: source.text, styleBlocks: source.styleBlocks,
+      revisionId: source.revisionId, analysisId: source.analysis_id == null ? null : Number(source.analysis_id),
+      blocks: source.blocks, text: source.text, styleBlocks: source.styleBlocks,
       visualFeatures: source.visualFeatures, metadata: parsed(source.metadata), analysis: source.analysis, analysisState: source.analysisState,
       analysisError: source.analysisError,
       relations: relations.map(row => ({ id: Number(row.article_low) === source.id ? Number(row.article_high) : Number(row.article_low),

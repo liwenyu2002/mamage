@@ -21,11 +21,15 @@ export default function WechatReferencePicker({ workspaceId, selected, onChange 
       .finally(() => { if (!controller.signal.aborted) setLoading(false); });
     return () => controller.abort();
   }, [open, page, search, headers]);
-  const begin = () => { setChecked((selected || []).map(item => item.id)); setOpen(true); };
+  const begin = () => { setChecked(selected || []); setOpen(true); };
+  const checkedIds = new Set(checked.map(item => item.id));
+  const visibleIds = new Set(items.map(item => item.id));
+  const offPage = checked.filter(item => !visibleIds.has(item.id));
+  const remove = id => setChecked(previous => previous.filter(item => item.id !== id));
   const confirm = async () => {
     if (busy) return; setBusy(true); setError('');
     try {
-      const details = await Promise.all(checked.map(id => request(`/api/wechat-monitor/articles/${id}`, { headers })));
+      const details = await Promise.all(checked.map(({ id }) => request(`/api/wechat-monitor/articles/${id}`, { headers })));
       if (details.some(item => item.analysisState !== 'ready' || !item.analysis?.summary)) throw Error('所选文章尚未完成分析，请选择已分析的文章');
       const values = details.map(item => ({ id: item.id, revisionId: item.revisionId, title: item.title, analysis: {
         summary: item.analysis.summary, lessons: (Array.isArray(item.analysis.lessons) ? item.analysis.lessons : [])
@@ -52,11 +56,18 @@ export default function WechatReferencePicker({ workspaceId, selected, onChange 
         <Input aria-label="搜索参考文章" value={query} onChange={setQuery} placeholder="搜索标题" /><Button size="small" onClick={() => { setPage(1); setSearch(query.trim()); }}>搜索</Button>
       </form>
       {error ? <p className="news-input-error" role="alert">{error}</p> : null}
+      {offPage.length ? <div className="news-reference-list" role="group" aria-label="其他已选参考">
+        {offPage.map(item => <label key={item.id}>
+          <input type="checkbox" checked disabled={busy} onChange={() => remove(item.id)} />
+          <span><strong>{item.title}</strong><small>不在当前结果中 · 可取消选择</small></span>
+        </label>)}
+      </div> : null}
       <div className="news-reference-list">{loading ? <p role="status">正在读取参考文章</p> : items.map(item => <label key={item.id}>
-        <input type="checkbox" disabled={item.analysisState !== 'ready'} checked={checked.includes(item.id)} onChange={event => {
-          const checked = event.target.checked;
-          setChecked(previous => checked ? [...previous, item.id] : previous.filter(id => id !== item.id));
-        }} />
+        <input type="checkbox" disabled={busy || (item.analysisState !== 'ready' && !checkedIds.has(item.id))}
+          checked={checkedIds.has(item.id)} onChange={event => {
+            if (event.target.checked) setChecked(previous => [...previous, item]);
+            else remove(item.id);
+          }} />
         <span><strong>{item.title}</strong><small>{item.author} · {item.analysisState === 'ready' ? '已分析' : '分析未完成'}</small></span>
       </label>)}{!loading && !items.length && !error ? <p>暂无参考文章</p> : null}</div>
       <div className="news-reference-pages"><Button size="small" disabled={page === 1} onClick={() => setPage(value => value - 1)}>上一页</Button>

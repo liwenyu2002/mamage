@@ -42,6 +42,16 @@ async function listArticles(db, { scopeKey, accountId, scene, titleQuery, protoc
   return rows || [];
 }
 
+async function findArticleVersion(db, { scopeKey, articleId }) {
+  const [[row]] = await db.query(
+    'SELECT current_revision_id, current_analysis_id FROM wechat_monitor_articles WHERE scope_key=? AND id=?',
+    [scopeKey, articleId]);
+  return row?.current_revision_id ? {
+    revisionId: Number(row.current_revision_id),
+    analysisId: row.current_analysis_id == null ? null : Number(row.current_analysis_id),
+  } : null;
+}
+
 async function listArticleRelations(db, { scopeKey, articleId }) {
   const [rows] = await db.query(
     `SELECT r.*,a.title AS low_title,b.title AS high_title FROM wechat_monitor_relations r
@@ -95,6 +105,6 @@ async function retryJob(db, { scopeKey, jobId }) {
 }
 
 module.exports = {
-  updateAccountConfig, enqueueRegroupJobs, countAnalyzedArticles, listArticles, listArticleRelations,
+  updateAccountConfig, enqueueRegroupJobs, countAnalyzedArticles, listArticles, findArticleVersion, listArticleRelations,
   listGroups, findGroup, listJobs, listJobEvents, retryJob,
 };

@@ -185,6 +185,16 @@ async function main(t) {
     const list = await (await call('/articles')).json(); assert.equal(list.items.length, 4);
     assert.equal(list.items.every(item => item.analysisState === 'ready'), true);
     const detail = await (await call('/articles/' + original.id)).json(); assert.ok(detail.blocks.length); assert.equal(detail.analysis.scene, 'events');
+    const overview = await (await call('/overview')).json();
+    assert.equal(Object.hasOwn(overview, 'articleVersion'), false);
+    const versionPath = `/overview?articleId=${original.id}`;
+    const response = await call(versionPath);
+    assert.match(response.headers.get('cache-control'), /private, no-store/);
+    assert.deepEqual((await response.json()).articleVersion, {
+      id: Number(original.id), available: true, revisionId: detail.revisionId, analysisId: detail.analysisId,
+    });
+    const otherOverview = await (await call(versionPath, { headers: { 'x-test-space': 'other' } })).json();
+    assert.deepEqual(otherOverview.articleVersion, { id: Number(original.id), available: false });
     const revisionPath = `/articles/${original.id}/revisions/${originalArticle.revisionId}`;
     const historical = await (await call(revisionPath)).json();
     assert.equal(historical.revisionId, originalArticle.revisionId); assert.deepEqual(historical.blocks, originalArticle.blocks);

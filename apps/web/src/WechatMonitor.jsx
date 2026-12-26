@@ -54,14 +54,20 @@ function ArticleDetail({ article, dimensions, onBack, onArticle }) {
 }
 // Keep the last successful result in this mounted workspace only. URL changes
 // never render the previous result, even before the request effect runs.
-function useMonitorRead(api, path, active, refresh, revision) {
+function useMonitorRead(api, path, active, refresh, revision, articleVersion) {
+  const currentRevision = articleVersion?.revisionId;
+  const currentAnalysis = articleVersion?.analysisId;
+  const unavailable = articleVersion?.available === false;
   const [result, setResult] = React.useState(null);
   const latest = React.useRef(null);
   React.useEffect(() => {
-    if (!active || !path) return undefined;
+    if (!active || !path || unavailable) return undefined;
     const previous = latest.current;
-    if (previous?.path === path && previous.refresh === refresh &&
-        previous.revision === revision && Date.now() - previous.at < FRESH_MS) return undefined;
+    if (previous?.path === path && previous.refresh === refresh && previous.revision === revision) {
+      const fresh = currentRevision === undefined ? Date.now() - previous.at < FRESH_MS
+        : previous.data.revisionId === currentRevision && previous.data.analysisId === currentAnalysis;
+      if (fresh) return undefined;
+    }
     const controller = new AbortController();
     api(path, { signal: controller.signal }).then(data => {
       if (controller.signal.aborted) return;
@@ -74,7 +80,8 @@ function useMonitorRead(api, path, active, refresh, revision) {
       setResult({ path, refresh, revision, error: errorMessage(failure) });
     });
     return () => controller.abort();
-  }, [api, path, active, refresh, revision]);
+  }, [api, path, active, refresh, revision, currentRevision, currentAnalysis, unavailable]);
+  if (unavailable) return { data: null, error: '这篇文章已移除或当前没有查看权限', loading: false };
   const current = result?.path === path ? result : null;
   return { data: current?.data, error: current?.error, loading: !current };
 }
@@ -101,6 +108,9 @@ function ScopedMonitor({ workspaceId, active }) {
   const [eventsFor, setEventsFor] = React.useState(null);
   const [dataRevision, setDataRevision] = React.useState(0);
   const lastOverview = React.useRef(null);
+  const articleId = tab === 'articles' ? detailId : null;
+  const watchedArticle = React.useRef(articleId);
+  React.useLayoutEffect(() => { watchedArticle.current = articleId; }, [articleId]);
   React.useEffect(() => {
     if (!active) return undefined;
     const controller = new AbortController();
@@ -112,7 +122,9 @@ function ScopedMonitor({ workspaceId, active }) {
       if (previous?.refresh === refresh && startedAt - previous.at < FRESH_MS) return;
       running = true;
       try {
-        const result = await api('/overview', { signal: controller.signal });
+        const watched = watchedArticle.current;
+        const path = watched === null ? '/overview' : '/overview?' + new URLSearchParams({ articleId: watched });
+        const result = await api(path, { signal: controller.signal });
         if (controller.signal.aborted) return;
         const signature = JSON.stringify([result.accounts.map(item => [item.id, item.articleCount, item.analyzedCount, item.identityVerified]), result.jobs]);
         if (previous?.refresh === refresh && (previous.failed || previous.signature !== signature)) {
@@ -142,7 +154,9 @@ function ScopedMonitor({ workspaceId, active }) {
     : tab === 'groups' ? '/groups' : '/jobs?' + new URLSearchParams({ ...(accountId ? { accountId } : {}), ...(jobStatus ? { status: jobStatus } : {}),
       ...(jobCursors[page - 1] ? { before: jobCursors[page - 1] } : {}) });
   const list = useMonitorRead(api, listPath, active, refresh, dataRevision);
-  const detail = useMonitorRead(api, detailId ? `/${tab === 'groups' ? 'groups' : 'articles'}/${detailId}` : null, active, refresh, dataRevision);
+  const articleVersion = articleId != null && overview?.articleVersion?.id === articleId ? overview.articleVersion : undefined;
+  const detail = useMonitorRead(api, detailId ? `/${tab === 'groups' ? 'groups' : 'articles'}/${detailId}` : null,
+    active, refresh, dataRevision, articleVersion);
   const history = useMonitorRead(api, eventsFor && tab === 'jobs' ? `/jobs/${eventsFor}/events` : null, active, refresh, dataRevision);
   const { loading } = list;
   const hasMore = Boolean(list.data?.hasMore);
@@ -249,7 +263,8 @@ function ScopedMonitor({ workspaceId, active }) {
               {item.support.map(support => <div key={support.articleId}><button type="button" className="wxm-inline-link" onClick={() => { setTab('articles'); setDetailId(support.articleId); }}>{group.members.find(member => member.id === support.articleId)?.title || `文章 ${support.articleId}`}</button><Evidence values={[support.quote]} /></div>)}</section>)}
               {group.summary.differences?.length ? <section><h3>差异与反例边界</h3>{group.summary.differences.map((item, index) => <p key={index}>{item}</p>)}</section> : null}</> : <p className="wxm-empty">尚未形成多篇证据支持的总结</p>}
             <section><h3>样本文章</h3>{group.members.map(item => <button className="wxm-inline-link" type="button" key={item.id} onClick={() => { setTab('articles'); setDetailId(item.id); }}>{item.title}</button>)}</section>
-          </div> : <p role="status" className="wxm-empty">正在读取详情…</p>}</div> : null}
+          </div> : detail.error ? <Button size="small" theme="borderless" icon={<IconChevronLeft />}
+            onClick={() => setDetailId(null)}>返回</Button> : <p role="status" className="wxm-empty">正在读取详情…</p>}</div> : null}
       </div>
     </> : null}
   </div>;
