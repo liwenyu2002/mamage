@@ -2,6 +2,7 @@ import FolderBreadcrumb from './FolderBreadcrumb';
 import CardActionMenu from './CardActionMenu';
 // Shared column navigation; all writes stay in the permission-aware workspace controller.
 import React from 'react';
+import useAlbumThumbnailVisibility from '../useAlbumThumbnailVisibility';
 import { childFolders, directFolderAlbums } from './folderTree';
 import CardSharingStatus from '../CardSharingStatus';
 import { IconChevronLeft, IconChevronRight, IconPlus, IconStar,
@@ -16,6 +17,12 @@ import './folderViewport.css';
 
 function FolderGlyph({ color }) {
   return <span className="acp-column-folder-glyph" style={color && color !== '#ffffff' ? { '--folder-row-color': color } : undefined} aria-hidden="true" />;
+}
+
+function AlbumColumnImage({ src, alt = '' }) {
+  const image = React.useRef(null);
+  const { shouldLoad } = useAlbumThumbnailVisibility(image);
+  return <img ref={image} src={shouldLoad ? src : undefined} alt={alt} loading="lazy" decoding="async" draggable={false} />;
 }
 
 export default function FolderColumns({ groups, albums, sharedAlbums = [], sharedFolders = [], sharesByParent, onPlaceSharedFolder,
@@ -202,7 +209,7 @@ export default function FolderColumns({ groups, albums, sharedAlbums = [], share
                   {rowMenu(entry, <button type="button" className="acp-column-shortcut-main" aria-label={`${selecting ? '选择置顶' : '打开置顶'} ${entry.item.name}`} title={entry.item.name}
                     disabled={selecting && !selectable(entry)} aria-pressed={selecting ? checked(entry) : undefined}
                     {...(selecting ? {} : entry.kind === 'folder' ? getFolderDragProps(entry.item) : getAlbumDragProps(entry.item))} onClick={() => openPin(entry)}>
-                    {entry.kind === 'folder' ? <FolderGlyph color={colors[entry.item.id]} /> : <span className="acp-column-album-thumb">{entry.item.image ? <img src={entry.item.image} alt="" draggable={false} decoding="async" /> : <IconSimilarStack />}</span>}
+                    {entry.kind === 'folder' ? <FolderGlyph color={colors[entry.item.id]} /> : <span className="acp-column-album-thumb">{entry.item.image ? <AlbumColumnImage src={entry.item.image} /> : <IconSimilarStack />}</span>}
                     <span className="acp-column-row-copy"><span className="acp-column-row-name">{entry.item.name}</span><CardSharingStatus item={entry.item} type={entry.kind === 'folder' ? '文件夹' : '相册'} /></span><span className="acp-column-pin"><IconStar /></span>
                   </button>, true)}
                 </div>)}
@@ -230,7 +237,7 @@ export default function FolderColumns({ groups, albums, sharedAlbums = [], share
                   aria-description={shareDescription || undefined}
                   title={`${item.name} · ${count} ${sharedFolder ? '个相册' : folder ? '项' : '张照片'}${shareDescription ? `\n${shareDescription}` : ''}`} onClick={() => choose(entry, columnIndex)}
                   onDoubleClick={() => { if (!selecting && !folder) onOpen(item); }} onKeyDown={event => onRowKeyDown(event, entry, columnIndex, rowIndex, entries)}>
-                  {folder ? <FolderGlyph color={localFolder ? colors[item.id] : undefined} /> : <span className="acp-column-album-thumb">{item.image ? <img src={item.image} alt="" loading="lazy" decoding="async" draggable={false} /> : <IconSimilarStack />}</span>}
+                  {folder ? <FolderGlyph color={localFolder ? colors[item.id] : undefined} /> : <span className="acp-column-album-thumb">{item.image ? <AlbumColumnImage src={item.image} /> : <IconSimilarStack />}</span>}
                   <span className="acp-column-row-copy"><span className="acp-column-row-name">{item.name}</span><CardSharingStatus item={item} type={folder ? '文件夹' : '相册'} /></span>
                   {pinned && <span className="acp-column-pin" aria-label="已置顶"><IconStar /></span>}
                   {folder && <IconChevronRight className="acp-column-chevron" />}
@@ -245,7 +252,7 @@ export default function FolderColumns({ groups, albums, sharedAlbums = [], share
       })}
       {chosenAlbum ? <aside className="acp-column-inspector" ref={element => { panelRefs.current[columns.length] = element; }} aria-label="选中相册预览">
         <header className="acp-column-heading"><span>相册预览</span><IconSimilarStack /></header>
-        <div className="acp-column-album-preview"><button className="acp-column-cover" type="button" onClick={() => onOpen(chosenAlbum)} aria-label={`打开相册 ${chosenAlbum.name}`}>{chosenAlbum.image ? <img src={chosenAlbum.image} alt={chosenAlbum.name} decoding="async" /> : <IconSimilarStack />}</button>
+        <div className="acp-column-album-preview"><button className="acp-column-cover" type="button" onClick={() => onOpen(chosenAlbum)} aria-label={`打开相册 ${chosenAlbum.name}`}>{chosenAlbum.image ? <AlbumColumnImage src={chosenAlbum.image} alt={chosenAlbum.name} /> : <IconSimilarStack />}</button>
           <h3>{chosenAlbum.name}</h3><CardSharingStatus item={chosenAlbum} />
           <button className="acp-column-open" type="button" onClick={() => onOpen(chosenAlbum)}>打开相册<IconChevronRight /></button>
           <dl><div><dt>照片</dt><dd>{chosenAlbum.count} 张</dd></div><div><dt>更新时间</dt><dd>{chosenAlbum.time || (chosenAlbum.updatedAt ? new Date(chosenAlbum.updatedAt).toLocaleDateString() : '暂无')}</dd></div><div><dt>所在文件夹</dt><dd>{chosenAlbum.groups.map(id => groups.find(group => group.id === id)?.name).filter(Boolean).join('、') || '未归类'}</dd></div></dl>

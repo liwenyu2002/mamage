@@ -4,6 +4,7 @@ import GroupSymbol from './GroupSymbol';
 import CardActionMenu from './CardActionMenu';
 import { Checkbox } from '../components/liquid-glass/controls/Checkbox';
 import React from 'react';
+import useAlbumThumbnailVisibility from '../useAlbumThumbnailVisibility';
 import { IconPlus, IconChevronRight, IconGridView, IconListView, IconStar, IconSimilarStack, IconSliders, IconGroupRescue, IconShare } from '../ui/icons';
 import { childFolders, directFolderAlbums, folderAlbumCount, folderById, folderPath, groupAlbums, folderPreviewItems, ROOT_DROP_ID } from './folderTree';
 import CardSharingStatus from '../CardSharingStatus';
@@ -55,6 +56,7 @@ export function CollectionCard({ group, groups = EMPTY, albums = EMPTY, sharedCh
   });
   const { expanded, activeIndex, folderTarget } = fan;
   const cardRef = fan.cardProps.ref;
+  const { shouldLoad } = useAlbumThumbnailVisibility(cardRef);
   const active = covers[activeIndex];
   React.useEffect(() => { if (selecting || isAlbumDragging) setMenuOpen(false); }, [selecting, isAlbumDragging]);
   React.useLayoutEffect(() => {
@@ -89,7 +91,7 @@ export function CollectionCard({ group, groups = EMPTY, albums = EMPTY, sharedCh
             <span className="acp-fan-folder-copy"><span className="acp-fan-folder-topline"><GroupSymbol group={item} /><small>{entry.childCount + entry.albumCount} 项</small></span>
               <strong title={item.name}>{item.name}</strong><span className="acp-fan-folder-foot"><span>文件夹</span><IconChevronRight /></span></span>
           </> : <>
-            <FolderCoverImage src={item.image} />
+            <FolderCoverImage src={shouldLoad ? item.image : undefined} />
             {!summary && <span className="acp-fan-album-stamp" aria-hidden="true"><IconSimilarStack /><span>{item.count}</span></span>}</>}</button>;
         })}
       {!covers.length && <span className="acp-fan-empty"><GroupSymbol group={group} /></span>}
@@ -98,7 +100,7 @@ export function CollectionCard({ group, groups = EMPTY, albums = EMPTY, sharedCh
     {previewItems.length > 9 && <span className="acp-fan-overflow">+{previewItems.length - 9}</span>}
     <div className="acp-collection-glass">
       <div className="acp-collection-frost" aria-hidden="true">{covers.slice(0, 3).map(({ kind, item }) => kind === 'folder' ?
-        <span key={`folder:${item.id}`} style={{ background: folderColors[item.id] || DEFAULT_COLLECTION_COLOR }} /> : <img src={item.image} alt="" key={`album:${item.id}`} loading="lazy" draggable={false} />)}</div>
+        <span key={`folder:${item.id}`} style={{ background: folderColors[item.id] || DEFAULT_COLLECTION_COLOR }} /> : <img src={shouldLoad ? item.image : undefined} alt="" key={`album:${item.id}`} loading="lazy" decoding="async" draggable={false} />)}</div>
       <button {...sortDragProps} {...fan.footerProps} className="acp-collection-label" disabled={preview}
       aria-label={`打开文件夹 ${group.name}`} aria-description={shareDescription || undefined} title={shareDescription || undefined}
       onClick={() => { fan.collapse(); onSelect(group.id); }}>
@@ -132,12 +134,14 @@ export function AlbumShortcut({ album, group, sharedChildCount = 0, groups = EMP
   const coverLimit = group?.layout === 'panorama' ? 1 : 2;
   const images = summary ? summary.covers.slice(0, coverLimit)
     : (group ? items.slice(0, coverLimit) : [album]).map(item => item.image).filter(Boolean);
+  const mediaRef = React.useRef(null);
+  const { shouldLoad } = useAlbumThumbnailVisibility(mediaRef);
   const description = summary ? `共享文件夹 · ${summary.albumCount} 册` : undefined;
   return <article {...sortDropProps} className={`acp-shortcut acp-shortcut-${group?.layout || 'album'}${selecting ? ' is-selecting' : ''}${group && dropTargetId === group.id ? ' is-drop-target' : ''}`} style={{ '--acp-accent': group?.color || '#515c67', '--acp-tint': group?.tint || '#e6e9ec' }}>
     <button type="button" className="acp-shortcut-open" {...sortDragProps} data-collection-id={group?.id} title={selecting ? name : `${name}${description ? `\n${description}` : ''}\n拖拽调整顺序`}
     tabIndex={selecting ? -1 : undefined} aria-pressed={selecting ? selected : undefined} aria-label={selecting ? `选择置顶 ${name}` : group ? `打开文件夹 ${name}` : `打开 ${name}`}
     onClick={() => selecting ? onToggle?.() : group ? onSelect(group.id) : onOpen(album)}>
-      <span className="acp-shortcut-media">{childCount ? <GroupSymbol group={group} /> : <span className="acp-shortcut-thumbs">{images.map((src, index) => <img src={src} alt="" key={index} draggable={false} />)}</span>}
+      <span className="acp-shortcut-media" ref={mediaRef}>{childCount ? <GroupSymbol group={group} /> : <span className="acp-shortcut-thumbs">{images.map((src, index) => <img src={shouldLoad ? src : undefined} alt="" key={index} loading="lazy" decoding="async" draggable={false} />)}</span>}
         {group && <span className="acp-shortcut-symbol"><GroupSymbol group={group} /></span>}</span>
       <span className="acp-shortcut-copy"><strong>{name}</strong><span className="acp-shortcut-meta"><small>{description ?? (group ? childCount ? `${childCount} 个子文件夹 · ${items.length} 册` : `文件夹 · ${items.length} 册` : `相册 · ${album.count} 张`)}</small>
         <CardSharingStatus item={group || album} type={group ? '文件夹' : '相册'} /></span></span>

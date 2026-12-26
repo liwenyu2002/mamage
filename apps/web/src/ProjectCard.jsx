@@ -1,5 +1,6 @@
 // src/ProjectCard.jsx
 import React from 'react';
+import useAlbumThumbnailVisibility from './useAlbumThumbnailVisibility';
 import { fetchProjectPreviews, PROJECT_PREVIEW_LIMIT } from './services/projectPreviewService';
 import { resolveAssetUrl } from './services/request';
 import { pickProjectPreviewSrc as pickThumbSrc, projectPreviewSourceKey, findProjectPreviewPhotoId } from './utils/projectPreviewPhotos';
@@ -107,8 +108,11 @@ function ProjectCard({
     if (!src) return;
     setFailedMap((prev) => (prev[src] ? prev : { ...prev, [src]: true }));
   };
-  const [isVisible, setIsVisible] = React.useState(false);
   const cardRef = React.useRef(null);
+  const { shouldLoad: loadCover, nearViewport } = useAlbumThumbnailVisibility(cardRef, {
+    trackExit: previewsEnabled && !previewsOnIntent && !previewSeeded,
+  });
+  const { shouldLoad: loadThumbnails } = useAlbumThumbnailVisibility(cardRef, { inViewportOnly: true });
   const emptyAlbum = count != null && Number(count) === 0;
   const canExtendSeed = previewSeeded && previewPhotos.length > 0 &&
     (count == null || Number(count) > previewPhotos.length);
@@ -121,7 +125,7 @@ function ProjectCard({
   const previewFailed = failedPreviewKey === previewKey;
   const diverseThumbs = previewResult?.key === previewKey && previewsEnabled ? previewResult.list : null;
   const shouldFetchPreviews = previewSeeded ? previewExpanded && canExtendSeed :
-    previewExpanded || (!previewsOnIntent && isVisible);
+    previewExpanded || (!previewsOnIntent && nearViewport);
 
   React.useEffect(() => {
     setPreviewResult(null);
@@ -178,20 +182,6 @@ function ProjectCard({
     };
   }, [onHoverIntent]);
 
-  React.useEffect(() => {
-    const node = cardRef.current;
-    if (previewsOnIntent) return undefined;
-    if (!node || typeof IntersectionObserver === 'undefined') {
-      setIsVisible(true);
-      return undefined;
-    }
-    const isMobile = typeof window !== 'undefined' && window.innerWidth <= 768;
-    const observer = new IntersectionObserver((entries) => {
-      setIsVisible(entries.some((entry) => entry.isIntersecting));
-    }, { rootMargin: isMobile ? '120px 0px' : '180px 0px' });
-    observer.observe(node);
-    return () => observer.disconnect();
-  }, [previewsOnIntent]);
 
   const pickByMaxId = () => {
     const candidates = [];
@@ -232,6 +222,7 @@ function ProjectCard({
   const visiblePreviewCount = previewExpanded ? others.length : Math.min(3, others.length);
   const previewColumns = Math.min(10, Math.max(1, visiblePreviewCount));
   const previewRows = Math.ceil(visiblePreviewCount / previewColumns);
+  const previewIntent = previewExpanded || Boolean(hoverPreview);
   const activeSource = previewSources.includes(hoverPreview) ? hoverPreview : previewSources[0];
   const activeIndex = previewSources.indexOf(activeSource);
   const coverSources = uniqueSources([previewSources[0], activeSource]);
@@ -263,7 +254,7 @@ function ProjectCard({
         onPointerEnter={expandFromCover ? event => { if (event.pointerType === 'mouse') setPreviewExpanded(true); } : undefined}
         onFocus={expandFromCover ? event => { if (event.target.matches(':focus-visible')) setPreviewExpanded(true); } : undefined}>
         <span className="project-card__cover-image" id={mediaId} data-active-preview={activeIndex}>
-          {coverSources.map((src) => <img key={src} src={src} alt="" loading="lazy" decoding="async" draggable={false}
+          {coverSources.map((src) => <img key={src} src={loadCover || previewIntent ? src : undefined} alt="" loading="lazy" decoding="async" draggable={false}
             className={`project-card__img${loadedMap[src] ? ' is-ready' : ''}${src === visibleCover ? ' is-active' : ''}`}
             onLoad={() => markLoaded(src)} onError={() => markFailed(src)} />)}
           {!previewSources.length && <span className="project-card__cover-empty"><IconGridView /><span>暂无照片</span></span>}
@@ -316,7 +307,9 @@ function ProjectCard({
             if (onPreviewOpen) onPreviewOpen({ photoId, src });
             else onClick?.();
           }}>
-          <img src={index < visiblePreviewCount ? src : undefined} data-preview-src={src} alt="" loading={previewExpanded ? 'eager' : 'lazy'} decoding="async" draggable={false}
+          <img src={((loadThumbnails || previewIntent) && index < visiblePreviewCount) || loadedMap[src] ? src : undefined}
+            data-preview-src={src} alt="" loading={previewExpanded ? 'eager' : 'lazy'}
+            fetchPriority={previewExpanded ? 'auto' : 'low'} decoding="async" draggable={false}
             className={`project-card__img${loadedMap[src] ? ' is-ready' : ''}`}
             onLoad={() => markLoaded(src)} onError={() => markFailed(src)} />
         </button>)}
