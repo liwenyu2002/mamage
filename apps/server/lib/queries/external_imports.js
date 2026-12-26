@@ -1,7 +1,8 @@
 // 外部导入任务（external_import_jobs / external_import_items）dao。
 // 权限判定与错误码留在 routes/external_imports.js。
-async function findJob(db, jobId) {
-  const [rows] = await db.query('SELECT * FROM external_import_jobs WHERE id = ? LIMIT 1', [jobId]);
+async function findJob(db, jobId, { forUpdate = false } = {}) {
+  const [rows] = await db.query(
+    `SELECT * FROM external_import_jobs WHERE id = ? LIMIT 1${forUpdate ? ' FOR UPDATE' : ''}`, [jobId]);
   return rows && rows.length ? rows[0] : null;
 }
 
@@ -67,10 +68,12 @@ async function listSections(db, projectId) {
 
 async function listIssuesPage(db, { jobId, afterItemId, limit = 101 }) {
   const [rows] = await db.query(
-    `SELECT id, filename, status, error_code AS errorCode
-       FROM external_import_items WHERE job_id = ? AND id > ?
-        AND (status = 'failed' OR (status = 'skipped' AND error_code IS NOT NULL))
-      ORDER BY id LIMIT ?`, [jobId, afterItemId, limit]);
+    `(SELECT id, filename, status, error_code AS errorCode FROM external_import_items
+       WHERE job_id = ? AND status = 'failed' AND id > ? ORDER BY id LIMIT ?)
+     UNION ALL
+     (SELECT id, filename, status, error_code AS errorCode FROM external_import_items
+       WHERE job_id = ? AND status = 'skipped' AND id > ? AND error_code IS NOT NULL ORDER BY id LIMIT ?)
+     ORDER BY id LIMIT ?`, [jobId, afterItemId, limit, jobId, afterItemId, limit, limit]);
   return rows || [];
 }
 
@@ -102,10 +105,11 @@ async function resetFailedItems(conn, jobId) {
 }
 
 async function requeueJob(conn, jobId) {
-  await conn.query(
+  const [result] = await conn.query(
     `UPDATE external_import_jobs SET status = 'queued', cancel_requested = 0, retry_after = NULL,
        scan_status = IF(scan_status = 'completed', 'completed', 'pending'), scan_error_code = NULL,
-       finished_at = NULL WHERE id = ?`, [jobId]);
+       finished_at = NULL WHERE id = ? AND status IN ('cancelled', 'paused', 'completed_with_errors')`, [jobId]);
+  return result.affectedRows === 1;
 }
 
 module.exports = {

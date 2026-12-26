@@ -38,8 +38,9 @@ async function createJob(req, projectId, rawUrl) {
   const conn = await pool.getConnection();
   try {
     await conn.beginTransaction();
-    const project = await requireProjectAccess(req, projectId, 'upload', conn);
+    // Establish the read snapshot only after taking the project lock shared with resume.
     await conn.query('SELECT id FROM projects WHERE id = ? FOR UPDATE', [projectId]);
+    const project = await requireProjectAccess(req, projectId, 'upload', conn);
     const [active] = await conn.query(
       "SELECT id, source_url FROM external_import_jobs WHERE project_id = ? AND status IN ('queued', 'running', 'paused') ORDER BY id DESC LIMIT 1",
       [projectId]

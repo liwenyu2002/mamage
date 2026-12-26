@@ -46,6 +46,8 @@ server_regressions=(
   apps/server/scripts/test_project_queries.js
   apps/server/scripts/test_similarity_groups_scope.js
   apps/server/scripts/test_upload_external_import_queries.js
+  apps/server/scripts/test_external_import_pacing.js
+  apps/server/scripts/test_external_import_polling.js
   apps/server/scripts/test_wechat_monitor_lists.js
 )
 export PLAYWRIGHT_BROWSERS_PATH="${PLAYWRIGHT_BROWSERS_PATH:-$PWD/.local/playwright}"

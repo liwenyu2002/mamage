@@ -8,6 +8,20 @@ const importDao = require('../lib/queries/external_imports');
 const worker = require('../lib/external_import_worker');
 
 const router = express.Router();
+const progressReads = new Map();
+const sourceReads = new Map();
+const MAX_SHARED_READS = 128;
+
+// Per-process request coalescing only. Each caller authorizes independently and the next poll reads fresh data.
+async function sharePendingRead(reads, key, read) {
+  if (reads.has(key)) return reads.get(key);
+  if (reads.size >= MAX_SHARED_READS) return read();
+  const pending = Promise.resolve().then(read);
+  reads.set(key, pending);
+  try { return await pending; }
+  finally { if (reads.get(key) === pending) reads.delete(key); }
+}
+
 
 router.post('/scan', requirePermission('upload.photo'), (_req, res) => {
   res.status(410).json({ error: 'CLIENT_OUTDATED', message: '转存流程已升级，请刷新页面后重试' });
@@ -28,21 +42,23 @@ function handleError(res, err) {
   });
 }
 
-async function permissions(req, projectId) {
-  await requireProjectAccess(req, projectId, 'read');
+async function permissions(req, projectId, db = pool, { includeSourceUrl = true } = {}) {
+  const project = await requireProjectAccess(req, projectId, 'read', db);
   let canSeeUrl = false;
-  try {
-    await requireProjectAccess(req, projectId, 'metadata');
-    canSeeUrl = await hasPermissionForUserId(req.user.id, 'projects.update');
-  } catch (_) { /* album readers only see the source domain */ }
-  const workspace = await resolveWorkspace(req);
+  if (includeSourceUrl) {
+    try {
+      await requireProjectAccess(req, projectId, 'metadata', db);
+      canSeeUrl = await hasPermissionForUserId(req.user.id, 'projects.update');
+    } catch (_) { /* album readers only see the source domain */ }
+  }
+  const workspace = await resolveWorkspace(req, db);
   let canManageProject = false;
-  try { await requireProjectAccess(req, projectId, 'manage'); canManageProject = true; }
+  try { await requireProjectAccess(req, projectId, 'manage', db); canManageProject = true; }
   catch (_) { /* shared readers cannot manage the source album */ }
   const canAdmin = workspace.collegeAdmin || (workspace.enabled && canManageProject)
     || (!workspace.enabled && ['admin', 'superadmin'].includes(String(req.user.role)));
   return { canSeeUrl, canAdmin, userId: req.user.id,
-    ownPhotosOnly: workspace.ownPhotosOnly, workspaceUserId: workspace.userId };
+    ownPhotosOnly: workspace.ownPhotosOnly, workspaceUserId: workspace.userId, organizationId: project?.organization_id };
 }
 
 function serializeJob(row, access) {
@@ -60,14 +76,24 @@ function serializeJob(row, access) {
   };
 }
 
-async function findJob(req, id) {
-  const job = await importDao.findJob(pool, id);
-  if (!job) throw Object.assign(new Error('转存任务不存在'), { status: 404 });
-  const access = await permissions(req, job.project_id);
+async function jobAccess(req, job, db = pool, options) {
+  const access = await permissions(req, job.project_id, db, options);
   if (access.ownPhotosOnly && Number(job.requested_by) !== Number(access.userId)) {
     throw Object.assign(new Error('转存任务不存在'), { status: 404 });
   }
-  return { job, access };
+  return access;
+}
+
+async function findJob(req, id) {
+  const job = await importDao.findJob(pool, id);
+  if (!job) throw Object.assign(new Error('转存任务不存在'), { status: 404 });
+  return { job, access: await jobAccess(req, job) };
+}
+
+const RESUMABLE = new Set(['cancelled', 'paused', 'completed_with_errors']);
+
+function notResumable() {
+  return Object.assign(new Error('当前任务无需继续'), { status: 409, code: 'JOB_NOT_RESUMABLE' });
 }
 
 router.post('/jobs', requirePermission('upload.photo'), async (req, res) => {
@@ -87,7 +113,8 @@ router.get('/jobs', requirePermission('photos.view'), async (req, res) => {
     const access = await permissions(req, projectId);
     const scope = { projectId, ownPhotosOnly: access.ownPhotosOnly, userId: access.workspaceUserId };
     const rows = await importDao.listProjectJobs(pool, scope);
-    const sourceRows = await importDao.listAttributedSources(pool, scope);
+    const sourceKey = `${projectId}:${access.organizationId}:${scope.ownPhotosOnly ? scope.userId : 'all'}`;
+    const sourceRows = await sharePendingRead(sourceReads, sourceKey, () => importDao.listAttributedSources(pool, scope));
     const sources = sourceRows.map((row) => {
       let domain = '';
       try { domain = new URL(row.source_url).hostname; } catch (_) { /* old record */ }
@@ -106,9 +133,13 @@ router.get('/jobs/:id', requirePermission('photos.view'), async (req, res) => {
   if (!id) return res.status(400).json({ error: 'INVALID_JOB' });
   try {
     const { job, access } = await findJob(req, id);
-    const counts = await importDao.countItemsByStatus(pool, id);
-    const issues = await importDao.listIssuesPage(pool, { jobId: id, afterItemId: 0, limit: 20 });
-    const activeFileName = await importDao.findActiveItemName(pool, id);
+    const progressKey = JSON.stringify([id, job.status, job.updated_at, job.cancel_requested]);
+    const { counts, issues, activeFileName } = await sharePendingRead(progressReads, progressKey, async () => {
+      const counts = await importDao.countItemsByStatus(pool, id);
+      const issues = await importDao.listIssuesPage(pool, { jobId: id, afterItemId: 0, limit: 20 });
+      const activeFileName = await importDao.findActiveItemName(pool, id);
+      return { counts, issues, activeFileName };
+    });
     return res.json({
       ...serializeJob(job, access),
       counts: Object.fromEntries(counts.map((row) => [row.status, Number(row.count)])),
@@ -164,20 +195,38 @@ router.post('/jobs/:id/resume', requirePermission('photos.view'), async (req, re
   const id = validId(req.params.id);
   if (!id) return res.status(400).json({ error: 'INVALID_JOB' });
   try {
-    const { job, access } = await findJob(req, id);
-    await requireProjectAccess(req, job.project_id, 'upload');
-    if (!access.canAdmin && Number(job.requested_by) !== Number(req.user.id)) return res.status(403).json({ error: 'FORBIDDEN' });
-    if (!['cancelled', 'paused', 'completed_with_errors'].includes(job.status)) {
-      return res.status(409).json({ error: 'JOB_NOT_RESUMABLE', message: '当前任务无需继续' });
+    // Gate unauthorized callers before taking locks, then repeat the checks on the transaction connection.
+    const initial = await importDao.findJob(pool, id);
+    if (!initial) throw Object.assign(new Error('转存任务不存在'), { status: 404 });
+    const initialAccess = await jobAccess(req, initial, pool, { includeSourceUrl: false });
+    await requireProjectAccess(req, initial.project_id, 'upload');
+    if (!initialAccess.canAdmin && Number(initial.requested_by) !== Number(req.user.id)) {
+      return res.status(403).json({ error: 'FORBIDDEN' });
     }
+    if (!RESUMABLE.has(initial.status)) throw notResumable();
+
     const conn = await pool.getConnection();
     try {
       await conn.beginTransaction();
+      // Ingestion takes the same job-to-project lock order.
+      const job = await importDao.findJob(conn, id, { forUpdate: true });
+      if (!job) throw Object.assign(new Error('转存任务不存在'), { status: 404 });
       await importDao.lockProject(conn, job.project_id);
+      const currentRequest = Object.assign(Object.create(req), { workspace: null });
+      const access = await jobAccess(currentRequest, job, conn, { includeSourceUrl: false });
+      const project = await requireProjectAccess(currentRequest, job.project_id, 'upload', conn);
+      if (!access.canAdmin && Number(job.requested_by) !== Number(req.user.id)) {
+        throw Object.assign(new Error('没有继续转存权限'), { status: 403, code: 'FORBIDDEN' });
+      }
+      if (Number(project.organization_id) !== Number(job.organization_id)
+          || Number(project.unit_id || 0) !== Number(job.unit_id || 0)) {
+        throw Object.assign(new Error('相册工作区已变更'), { status: 409, code: 'PROJECT_CHANGED' });
+      }
+      if (!RESUMABLE.has(job.status)) throw notResumable();
       const others = await importDao.findConflictingJobs(conn, { projectId: job.project_id, jobId: id });
       if (others.length) throw Object.assign(new Error('当前相册已有其他转存任务'), { status: 409 });
+      if (!await importDao.requeueJob(conn, id)) throw notResumable();
       await importDao.resetFailedItems(conn, id);
-      await importDao.requeueJob(conn, id);
       await conn.commit();
     } catch (err) {
       await conn.rollback().catch(() => null);
@@ -195,6 +244,7 @@ router.post('/sources/:id/hide', requirePermission('projects.update'), async (re
     const { job } = await findJob(req, id);
     await requireProjectAccess(req, job.project_id, 'metadata');
     await importDao.hideSource(pool, { projectId: job.project_id, sourceUrl: job.source_url });
+    for (const key of sourceReads.keys()) if (key.startsWith(`${job.project_id}:`)) sourceReads.delete(key);
     return res.json({ ok: true });
   } catch (err) { return handleError(res, err); }
 });

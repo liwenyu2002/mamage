@@ -4,7 +4,8 @@ const jwt = require('jsonwebtoken');
 const { mysqlFixtureOptions } = require('../../../scripts/verify-workspace-db.cjs');
 mysqlFixtureOptions();
 const worker = require.resolve('../lib/external_import_worker');
-require.cache[worker] = { id: worker, filename: worker, loaded: true, exports: { wake() {} } };
+let workerWakes = 0;
+require.cache[worker] = { id: worker, filename: worker, loaded: true, exports: { wake() { workerWakes++; } } };
 const { pool } = require('../db');
 const { JWT_SECRET } = require('../config/keys');
 const { createJob, ingestBatch, updateImportMetadata } = require('../lib/external_import_jobs');
@@ -82,8 +83,55 @@ async function main() {
     const stop = await fetch(`${base}/jobs/${jobId}/cancel`, { method: 'POST', headers });
     assert.equal(stop.status, 200);
     await pool.query("UPDATE external_import_jobs SET status = 'cancelled' WHERE id = ?", [jobId]);
-    const resume = await fetch(`${base}/jobs/${jobId}/resume`, { method: 'POST', headers });
-    assert.equal(resume.status, 200);
+    const gate = await pool.getConnection();
+    const query = pool.query;
+    const deadline = AbortSignal.timeout(5000);
+    const wakesBefore = workerWakes;
+    let initialReads = 0;
+    let releaseInitialReads;
+    const bothReadCancelled = new Promise((resolve, reject) => {
+      releaseInitialReads = resolve;
+      deadline.addEventListener('abort', () => reject(deadline.reason), { once: true });
+    });
+    try {
+      await gate.beginTransaction();
+      await gate.query('SELECT id FROM external_import_jobs WHERE id = ? FOR UPDATE', [jobId]);
+      pool.query = async function (sql, params) {
+        const result = await query.call(this, sql, params);
+        if (sql === 'SELECT * FROM external_import_jobs WHERE id = ? LIMIT 1' && params[0] === jobId) {
+          assert.equal(result[0][0].status, 'cancelled');
+          if (++initialReads === 2) releaseInitialReads();
+        }
+        return result;
+      };
+      const responses = Promise.all([1, 2].map(() =>
+        fetch(`${base}/jobs/${jobId}/resume`, { method: 'POST', headers, signal: deadline })));
+      // Observe both reads before allowing either transaction to update the job.
+      responses.catch(() => {});
+      await bothReadCancelled;
+      await gate.commit();
+      const [accepted, rejected] = (await responses).sort((a, b) => a.status - b.status);
+      assert.equal(accepted.status, 200);
+      assert.equal(rejected.status, 409);
+      assert.equal((await rejected.json()).error, 'JOB_NOT_RESUMABLE');
+      assert.equal(workerWakes - wakesBefore, 1);
+    } finally {
+      pool.query = query;
+      await gate.rollback().catch(() => null);
+      gate.release();
+    }
+    // Mixed issue statuses still return a single ID-ordered page, excluding ordinary skipped duplicates.
+    await pool.query(`UPDATE external_import_items SET
+      status = CASE provider_photo_id WHEN '2' THEN 'skipped' WHEN '4' THEN 'skipped' ELSE 'failed' END,
+      error_code = CASE WHEN provider_photo_id = '2' THEN NULL ELSE 'TEST_ERROR' END
+      WHERE job_id = ? AND provider_photo_id IN ('1','2','3','4')`, [jobId]);
+    const issuesResponse = await fetch(`${base}/jobs/${jobId}/issues`, { headers });
+    assert.equal(issuesResponse.status, 200);
+    const issueRows = (await issuesResponse.json()).issues;
+    assert.deepEqual(issueRows.map(row => [row.filename, row.status]),
+      [['photo-1.jpg', 'failed'], ['photo-3.jpg', 'failed'], ['photo-4.jpg', 'skipped']]);
+    const nextIssues = await fetch(`${base}/jobs/${jobId}/issues?afterItemId=${issueRows[0].id}`, { headers });
+    assert.deepEqual((await nextIssues.json()).issues.map(row => row.filename), ['photo-3.jpg', 'photo-4.jpg']);
     const hide = await fetch(`${base}/sources/${jobId}/hide`, { method: 'POST', headers });
     assert.equal(hide.status, 200);
 

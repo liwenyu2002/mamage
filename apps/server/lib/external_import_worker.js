@@ -17,6 +17,8 @@ const MAX_SOURCE_BYTES = 500 * 1024 * 1024;
 const MAX_PREVIEW_BYTES = 20 * 1024 * 1024;
 const SOURCE_TIMEOUT_MS = 120000;
 const MAX_ACTIVE_JOBS = 2;
+const ITEM_PAUSE_MS = 150;
+const LOCAL_ITEM_BURST = 25;
 const RETRYABLE_ITEM_CODES = new Set(['TRANSFER_FAILED', 'SOURCE_EXPIRED', 'SOURCE_REDIRECT']);
 const MIME_BY_EXTENSION = {
   jpg: 'image/jpeg', jpeg: 'image/jpeg', png: 'image/png', webp: 'image/webp',
@@ -143,9 +145,10 @@ async function importItem(job, item) {
   const attribution = sourceAttribution(job, item);
   const nextKeys = upload.buildObjectKeys(job.project_id, item.filename, '', 'image', job.unit_id);
   const keys = await withTransaction(pool, conn => prepareImportAttempt(conn, { job, item, keys: nextKeys, attribution }));
-  if (!keys) return;
-  if (keys.retiredKeys?.length) await storage.deleteObjects(keys.retiredKeys).catch(() => null);
-  if (keys.skipped) return;
+  if (!keys) return false;
+  const needsCleanup = Boolean(keys.retiredKeys?.length);
+  if (needsCleanup) await storage.deleteObjects(keys.retiredKeys).catch(() => null);
+  if (keys.skipped) return needsCleanup;
   item.object_key = keys.originalKey;
   let insertedId = keys.photoId;
   let thumb = null;
@@ -175,6 +178,7 @@ async function importItem(job, item) {
     }
     setImmediate(() => upload.appendPhotoIdToProjectBestEffort(job.project_id, insertedId).catch(() => null));
   } catch (err) { console.warn('[external-import] post-upload dispatch failed:', err?.message); }
+  return true;
 }
 
 async function scanJob(job, shouldStop, lock = null) {
@@ -243,6 +247,12 @@ async function runJob(job, lock = null) {
   const scanPromise = scanning
     ? scanJob(job, () => stopScan, lock).catch(error => { scanError = error; }).finally(() => { scanning = false; })
     : Promise.resolve();
+  let localItems = 0;
+  async function paceLocalItems() {
+    if (++localItems < LOCAL_ITEM_BURST) return;
+    localItems = 0;
+    await sleep(ITEM_PAUSE_MS);
+  }
   try {
     while (true) {
       if (scanError) throw scanError;
@@ -255,7 +265,7 @@ async function runJob(job, lock = null) {
         await pool.query("UPDATE external_import_jobs SET status = 'cancelled', finished_at = NOW() WHERE id = ?", [job.id]);
         break;
       }
-      if (state.status === 'paused') { stopScan = true; break; }
+      if (state.status !== 'running') { stopScan = true; break; }
       // Resumed jobs already contain old signed URLs; refresh them before claiming an item.
       if (refreshExistingAssets) {
         if (scanning) { await sleep(600); continue; }
@@ -269,16 +279,24 @@ async function runJob(job, lock = null) {
       }
       const item = items[0];
       const [claim] = await pool.query("UPDATE external_import_items SET status = 'running', attempt_count = attempt_count + 1 WHERE id = ? AND status = 'pending'", [item.id]);
-      if (!claim.affectedRows) continue;
+      if (!claim.affectedRows) {
+        await paceLocalItems();
+        continue;
+      }
       item.attempt_count = Number(item.attempt_count) + 1;
+      let needsPause = true;
       try {
-        await importItem(job, item);
+        needsPause = await importItem(job, item);
       } catch (err) {
         const code = failureCode(err);
         const rateLimited = code === 'SOURCE_RATE_LIMIT';
         const retry = item.attempt_count < 3 && RETRYABLE_ITEM_CODES.has(code);
         const status = retry || rateLimited ? 'pending' : code === 'UNSUPPORTED_RAW' ? 'skipped' : 'failed';
-        if (!await recordImportFailure(pool, item, status, code)) continue;
+        if (!await recordImportFailure(pool, item, status, code)) {
+          await sleep(ITEM_PAUSE_MS);
+          localItems = 0;
+          continue;
+        }
         console.warn('[external-import] item failed', { jobId: job.id, itemId: item.id, code });
         if (rateLimited) {
           stopScan = true;
@@ -287,7 +305,12 @@ async function runJob(job, lock = null) {
         }
         if (retry) await sleep(1000 * item.attempt_count);
       }
-      await sleep(150);
+      if (needsPause) {
+        localItems = 0;
+        await sleep(ITEM_PAUSE_MS);
+      } else {
+        await paceLocalItems();
+      }
     }
   } finally {
     stopScan = true;
@@ -297,7 +320,7 @@ async function runJob(job, lock = null) {
   if (lock) await lock.assertOwned();
   const [stateRows] = await pool.query('SELECT status, cancel_requested, scan_status FROM external_import_jobs WHERE id = ?', [job.id]);
   const state = stateRows[0];
-  if (!state || state.status === 'paused' || state.status === 'cancelled') return;
+  if (!state || state.status !== 'running') return;
   if (state.cancel_requested) {
     await pool.query("UPDATE external_import_jobs SET status = 'cancelled', finished_at = NOW() WHERE id = ?", [job.id]);
     return;
