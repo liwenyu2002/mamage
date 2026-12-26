@@ -42,6 +42,59 @@ function assertReleaseMigrations(applied, directory) {
   if (missing.length) throw Error('Apply and separately verify candidate database migrations before releasing: ' + missing.join(', '));
 }
 
+function snapshotRowsByKey(rows, fields) {
+  return new Map(rows.map(row => [JSON.stringify(fields.map(field => row[field])), row]));
+}
+
+function assertProtectedSnapshot(before, after) {
+  if (isDeepStrictEqual(before, after)) return;
+
+  const changes = [];
+  if (Array.isArray(before?.counts) && Array.isArray(after?.counts) && !isDeepStrictEqual(before.counts, after.counts)) {
+    const fields = ['organization_id', 'unit_id'];
+    const previous = snapshotRowsByKey(before.counts, fields);
+    const current = snapshotRowsByKey(after.counts, fields);
+    const groups = new Set([...previous.keys(), ...current.keys()]);
+    for (const metric of ['albums', 'photos']) {
+      let increased = 0, decreased = 0;
+      for (const group of groups) {
+        const oldCount = Number(previous.get(group)?.[metric] ?? 0);
+        const newCount = Number(current.get(group)?.[metric] ?? 0);
+        if (newCount > oldCount) increased++;
+        if (newCount < oldCount) decreased++;
+      }
+      if (increased || decreased) changes.push(`${metric} (groups increased=${increased}, decreased=${decreased})`);
+    }
+    if (!changes.length) changes.push('album and photo count rows differ with no measured count delta');
+  }
+
+  for (const [collection, label, key] of [
+    ['folders', 'album folders', 'unit_key'],
+    ['grants', 'face-search grants', 'user_id']
+  ]) {
+    const oldRows = before?.[collection], newRows = after?.[collection];
+    if (!Array.isArray(oldRows) || !Array.isArray(newRows) || isDeepStrictEqual(oldRows, newRows)) continue;
+    const previous = snapshotRowsByKey(oldRows, ['organization_id', key]);
+    const current = snapshotRowsByKey(newRows, ['organization_id', key]);
+    let added = 0, missing = 0, updated = 0;
+    for (const [id, row] of current) {
+      if (!previous.has(id)) added++;
+      else if (!isDeepStrictEqual(previous.get(id), row)) updated++;
+    }
+    for (const id of previous.keys()) {
+      if (!current.has(id)) missing++;
+    }
+    changes.push(added || missing || updated ? `${label} (added=${added}, missing=${missing}, updated=${updated})`
+      : `${label} rows differ with no measured row delta`);
+  }
+
+  const summary = changes.join('; ') || 'snapshot structure differs';
+  throw Error('Protected data snapshots differ during release: ' + summary + '. ' +
+    'Concurrent writes can cause these differences. The snapshots alone cannot confirm or rule out data loss. ' +
+    'Check traffic-recovery.json, then correlate the affected collections with authorized write and worker logs ' +
+    'for the rollout window and review the private baseline if needed. Never restore the production database automatically.');
+}
+
 const newsWorker = 'lib/ai_job_worker.js';
 const newsQueries = 'lib/queries/ai_news.js';
 const workerContracts = {
@@ -809,7 +862,7 @@ async function main(sha = process.argv[2], options = JSON.parse(process.argv[3])
           path.join(root, 'deploy/helm/mamage'), '-n', options.namespace, '-f', path.join(archive, 'values-' + stage + '.private.json'), '--wait', '--timeout=300s'], 360000);
       },
       verify: () => {
-        assert.deepEqual(snapshot(), before, 'Protected data changed during release; inspect, never restore the production database automatically');
+        assertProtectedSnapshot(before, snapshot());
         assert.equal(json('get', 'pod', databasePod.metadata.name).metadata.uid, databasePod.metadata.uid, 'Database pod unexpectedly changed');
         run('curl', ['--fail', '--silent', '--max-time', '15', next.publicURL + '/api/health/ready']);
         const liveIndex = run('curl', ['--fail', '--silent', '--max-time', '15', next.publicURL + '/']);
@@ -860,5 +913,6 @@ module.exports = {
   main, merge, assertReleaseMigrations, importReleaseImage, switchRelease, releaseStageValues, verifyWebHandoff, endpointsReady,
   buildReleaseApi, guardedHelmFlags, assertCandidateCapacity, cleanStagedSource, candidateTag,
   workerRequirements, incompatibleWorkerMigrations, assertCompatibleApiWorkers,
-  assertDatabaseTarget, assertGuardDatabaseTarget, readDatabaseState, verifyDatabaseReplicas, assertReleaseSourceCompatibility
+  assertDatabaseTarget, assertGuardDatabaseTarget, readDatabaseState, verifyDatabaseReplicas, assertReleaseSourceCompatibility,
+  assertProtectedSnapshot
 };

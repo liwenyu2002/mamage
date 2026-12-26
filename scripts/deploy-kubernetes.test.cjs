@@ -11,7 +11,8 @@ const {
   main, merge, assertReleaseMigrations, importReleaseImage, switchRelease, releaseStageValues, verifyWebHandoff, endpointsReady,
   buildReleaseApi, guardedHelmFlags, assertCandidateCapacity, cleanStagedSource, candidateTag,
   workerRequirements, incompatibleWorkerMigrations, assertCompatibleApiWorkers,
-  assertDatabaseTarget, assertGuardDatabaseTarget, verifyDatabaseReplicas, assertReleaseSourceCompatibility
+  assertDatabaseTarget, assertGuardDatabaseTarget, verifyDatabaseReplicas, assertReleaseSourceCompatibility,
+  assertProtectedSnapshot
 } = require('./deploy-kubernetes-remote.cjs');
 const { assertLegacyHandoff } = require('./deploy-remote.cjs');
 const { news009, upload010, news011, archive012, photoIndex013 } = require('./maintenance-release-preflight.cjs');
@@ -34,6 +35,44 @@ test('shell quoting preserves literal arguments without expansion and release va
 test('release captures effective Helm defaults, not just explicitly overridden values', () => {
   const source = fs.readFileSync(require.resolve('./deploy-kubernetes-remote.cjs'), 'utf8');
   assert.match(source, /helm\('get', 'values', options.release, '-n', options.namespace, '--all', '-o', 'json'\)/);
+});
+
+test('snapshot diagnostics count changes by collection without exposing protected values', () => {
+  const hash = 'a'.repeat(64);
+  const before = {
+    counts: [
+      {organization_id: 583102, unit_id: null, albums: 2, photos: 9},
+      {organization_id: 583102, unit_id: 583201, albums: 2, photos: 11}
+    ],
+    folders: [
+      {organization_id: 583102, unit_key: 'private-folder-key', revision: 1, sha: hash},
+      {organization_id: 583102, unit_key: 'private-missing-folder', revision: 1, sha: hash}
+    ],
+    grants: [{organization_id: 583102, user_id: 583301, granted_by: 583401, college_wide: 0}]
+  };
+  assert.doesNotThrow(() => assertProtectedSnapshot(before, structuredClone(before)));
+
+  const after = structuredClone(before);
+  after.counts[0].photos = 10;
+  after.counts[1].photos = 10; // Equal totals across groups must still show both directions.
+  after.counts[1].albums = 1;
+  after.folders[0].sha = 'b'.repeat(64);
+  after.folders.splice(1, 1, {organization_id: 583102, unit_key: 'private-added-folder', revision: 1, sha: hash});
+  after.grants[0].college_wide = 1;
+  assert.throws(() => assertProtectedSnapshot(before, after), error => {
+    assert.match(error.message, /albums \(groups increased=0, decreased=1\)/);
+    assert.match(error.message, /photos \(groups increased=1, decreased=1\)/);
+    assert.match(error.message, /album folders \(added=1, missing=1, updated=1\)/);
+    assert.match(error.message, /face-search grants \(added=0, missing=0, updated=1\)/);
+    assert.match(error.message, /cannot confirm or rule out data loss.*traffic-recovery\.json/);
+    for (const output of [error.message, error.stack, JSON.stringify(error)]) {
+      assert.doesNotMatch(output, /583[0-9]{3}|private-(?:folder|missing|added)|a{64}|b{64}/);
+    }
+    return true;
+  });
+
+  const reordered = {...before, folders: before.folders.toReversed()};
+  assert.throws(() => assertProtectedSnapshot(before, reordered), /album folders rows differ with no measured row delta/);
 });
 
 test('preflight checks the candidate migration list against the live database ledger', () => {
@@ -958,6 +997,29 @@ test('active HPA reserves its configured ceiling and a late failure rolls back t
   assert.deepEqual(evidence['guard-capacity.json'], {api:{replicas:2,guards:3},web:{replicas:2,guards:2}});
   assert.deepEqual(routed('api').map(pod=>pod.metadata.name), [apiGuard,apiGuard+'-2',apiGuard+'-3']);
   assert.deepEqual(routed('web').map(pod=>pod.metadata.name), [webGuard,webGuard+'-2']);
+});
+
+test('an upload-only snapshot change still restores both guards and skips release completion', async () => {
+  const {options, routed, evidence} = rolloutFixture();
+  const before = {
+    counts: [{organization_id: 1, unit_id: null, albums: 2, photos: 10}],
+    folders: [],
+    grants: []
+  };
+  const after = structuredClone(before);
+  after.counts[0].photos++;
+  options.verify = () => assertProtectedSnapshot(before, after);
+  options.complete = () => assert.fail('Unexpected release completion');
+  await assert.rejects(switchRelease(options), error => {
+    assert.match(error.message, /photos \(groups increased=1, decreased=0\).*Concurrent writes/);
+    assert.doesNotMatch(error.message, /albums \(|album folders \(|face-search grants \(/);
+    return true;
+  });
+  assert.deepEqual(routed('api').map(pod => pod.metadata.name), [apiGuard]);
+  assert.deepEqual(routed('web').map(pod => pod.metadata.name), [webGuard]);
+  assert.deepEqual(evidence['traffic-recovery.json'], [
+    {component: 'web', serving: [webGuard]}, {component: 'api', serving: [apiGuard]}
+  ]);
 });
 
 test('HPA scale-up and a same-name replacement stay off the API Service until their UIDs are verified', async () => {
