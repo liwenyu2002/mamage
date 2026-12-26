@@ -9,6 +9,9 @@ const events = [];
 const inserts = [];
 let failJob = false;
 let discarded = false;
+let hasLegacyPhotoContext = true;
+const oldPhotoContext = { version: 1, photos: [{ id: 101, projectId: 71 }, { id: 102, projectId: null }], albums: [{ id: 71 }] };
+const legacyPhotoContextTail = JSON.stringify(oldPhotoContext) + '\n<<<END photo_context>>>';
 const connection = {
   beginTransaction: async () => events.push('begin'),
   commit: async () => events.push('commit'),
@@ -20,12 +23,18 @@ const connection = {
     return [{ insertId: inserts.length + 100 }];
   },
 };
-mock('../db', { pool: { getConnection: async () => connection, query: async (sql, [id, unitId, workspaceId, orgId] = []) => {
+mock('../db', { pool: { getConnection: async () => connection, query: async (sql, values = []) => {
+  const [id, unitId, workspaceId, orgId] = values;
   if (sql.includes('FROM org_presets') && id === 71) {
     return [[{ forbidden_words: '["全校第一"]' }]];
   }
   if (sql.includes('SELECT ph.id,')) {
-    return [id.map(photoId => ({ id: photoId, organization_id: 10, unit_id: 2, photographer_id: 7 }))];
+    return [id.map(photoId => ({ id: photoId, project_id: photoId === 101 ? 71 : null,
+      organization_id: 10, unit_id: 2, photographer_id: 7 }))];
+  }
+  if (sql.startsWith('SELECT id, unit_id, restricted_to_user_id FROM projects')) {
+    assert.deepEqual(values, [[71], 10]);
+    return [[{ id: 71, unit_id: 2, restricted_to_user_id: null }]];
   }
   if (sql.includes('UPDATE ai_jobs') && sql.includes('wechatDraftDiscarded')) {
     assert.match(sql, /j\.user_id=b\.user_id AND j\.unit_id <=> b\.unit_id/);
@@ -49,7 +58,13 @@ mock('../db', { pool: { getConnection: async () => connection, query: async (sql
       form_snapshot: { sourceMaterial: '原始材料', interviewText: '原有采访', writingRequirements: '保持原语气',
         selectedPhotos: [{ id: 101, faceNames: ['不可从任务记录恢复的识别字段'] }] } }]];
   }
-  if ((workspaceId === 301 || workspaceId === 303) && sql.includes('AS photoContextTail')) return [[{}]];
+  if (sql.includes('AS photoContextTail')) {
+    if (workspaceId === 301) return [[{}]];
+    if (workspaceId === 303) {
+      assert.deepEqual(values.slice(2), [303, 203, 7, 10, 2]);
+      return [[{ photoContextTail: hasLegacyPhotoContext ? legacyPhotoContextTail : null }]];
+    }
+  }
   if (id === 201 && sql.includes('FROM ai_jobs')) {
     return [[{ id: 301, user_id: 7, organization_id: 10, channel_key: 'press_release', status: 'succeeded' }]];
   }
@@ -252,8 +267,28 @@ test('draft recovery is restricted to its creator and current workspace', async 
   assert.deepEqual(own.body.recovery, { form: { sourceMaterial: '原始材料' },
     selectedPhotoIds: [101, 102], interviewText: '原有采访', writingRequirements: '保持原语气', participantChips: [] });
   assert.equal(own.body.jobs[0].status, 'succeeded');
+  assert.equal(own.body.jobs[0].result.markdown, '# 待恢复的稿件\n\n正文。');
   assert.equal((await open(8, 2)).statusCode, 404);
   assert.equal((await open(7, 3)).statusCode, 404);
+});
+
+test('a legacy draft without saved photo ownership retains manual material only', async () => {
+  hasLegacyPhotoContext = false;
+  try {
+    const own = await callRoute('/batches/:batchId', {
+      user: { id: 7 }, unitId: 2, params: { batchId: '203' }, query: { recover: '1' },
+    });
+    assert.equal(own.statusCode, 200);
+    assert.deepEqual(own.body.recovery.form, { sourceMaterial: '原始材料' });
+    assert.equal(own.body.recovery.interviewText, '原有采访');
+    assert.equal(own.body.recovery.writingRequirements, '保持原语气');
+    assert.equal(own.body.recovery.sourceStatus, 'unavailable');
+    assert.equal(own.body.recovery.sourceKind, 'gallery');
+    assert.deepEqual(own.body.recovery.selectedPhotoIds, []);
+    assert.equal(own.body.jobs[0].result, null);
+  } finally {
+    hasLegacyPhotoContext = true;
+  }
 });
 
 test('discard removes a WeChat draft only from its own workspace recovery', async () => {
