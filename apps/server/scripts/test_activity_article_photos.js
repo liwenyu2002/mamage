@@ -6,7 +6,7 @@ const path = require('node:path');
 const { EventEmitter } = require('node:events');
 const { Readable } = require('node:stream');
 const sharp = require('sharp');
-const { sandbox, activityDbTest } = require('./test_activity_assets_mysql');
+const { sandbox, addPhotoFields, activityDbTest } = require('./test_activity_assets_mysql');
 const { createMatcher, createArticlePhotoLookup, illustrations, best, normalizeReportImages, downloadReportImage, download } =
   require('../lib/activity_article_photos');
 const { createSharedStore } = require('../lib/shared_runtime_state');
@@ -397,6 +397,74 @@ test('two APIs share the album job and deliver its separate approved hits only t
   assert.deepEqual(calls, [2001]);
 });
 
+test('an unchanged visible revision reuses a lease, a new one supersedes a pending or failed album', async () => {
+  const store = createSharedStore('album-visible-revisions', { enabled: false });
+  const first = await lookupFixture(1).load(true);
+  const release = Promise.withResolvers(), calls = [];
+  let visibleId = 1, reads = 0;
+  const load = async withPhotos => {
+    const input = { ...first, photos: undefined, photoRevision: { count: 1, checksum: visibleId } };
+    if (withPhotos(input)) {
+      reads++;
+      input.photos = [{ ...first.photos[0], id: visibleId }];
+    }
+    return input;
+  };
+  const lookup = createArticlePhotoLookup({ store, matcher: async input => {
+    const photoId = input.photos[0].id;
+    calls.push(photoId);
+    if (photoId === 1) await release.promise;
+    if (photoId === 2) throw Error('temporary error');
+    return { matches: [{ id: 1, state: 'ready', photoIds: [photoId] }] };
+  } });
+  const poll = () => lookup.album(first, load);
+  try {
+    assert.equal((await poll()).pending, true);
+    assert.equal((await poll()).pending, true);
+    assert.equal(reads, 1);
+    visibleId = 2;
+    assert.equal((await poll()).pending, true);
+    assert.deepEqual(calls, [1, 2]);
+    await assert.rejects(waitForLookup(poll), { status: 422 });
+    await assert.rejects(poll(), { status: 422 });
+    assert.equal(reads, 2, 'temporary failure does not rescan the gallery');
+    visibleId = 3;
+    assert.deepEqual((await waitForLookup(poll)).matches[0].photoIds, [3]);
+  } finally { release.resolve(); }
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual((await poll()).matches[0].photoIds, [3]);
+  assert.deepEqual(calls, [1, 2, 3]);
+});
+
+test('assembling an album cannot renew an old hit in memory or on another API instance', async () => {
+  const tiny = await sharp({ create: { width: 8, height: 8, channels: 3, background: 'red' } }).png().toBuffer();
+  const fixture = lookupFixture(2);
+  const first = await fixture.load(true);
+  const second = { ...first.articles[0], id: 2 };
+  const album = { ...first, articles: [second, ...first.articles], readArchived: async () => tiny };
+  const store = createSharedStore('album-hit-expiry', { enabled: false });
+  let time = Date.now(), comparisons = 0;
+  const now = () => time;
+  const matcher = createMatcher({ now, readThumbnail: async () => tiny, async compare(queries) {
+    comparisons++;
+    return queries.map(() => [[.98, true, 1]]);
+  } });
+  const local = createArticlePhotoLookup({ matcher, store, now });
+  const other = createArticlePhotoLookup({ matcher: async () => assert.fail('cached polls never start work'), store, now });
+  const read = api => api(fixture.identity, fixture.load, { cachedOnly: true });
+  const poll = () => local.album(first, async shouldRead =>
+    shouldRead(album) ? album : { ...album, photos: undefined });
+  await matcher({ ...first, readArchived: album.readArchived }, { background: true, wait: true });
+  time += 3599000;
+  assert.deepEqual((await waitForLookup(poll)).matches.map(row => row.id), [2, 1]);
+  assert.equal((await read(other)).state, 'ready');
+  time += 1001;
+  assert.equal((await read(other)).state, 'miss');
+  assert.equal((await read(local)).state, 'miss');
+  assert.deepEqual((await waitForLookup(poll)).matches.map(row => row.id), [2, 1]);
+  assert.equal(comparisons, 3);
+});
+
 test('different visible event sets cannot displace each other and old album work cannot publish over a newer revision', async () => {
   const store = createSharedStore('album-claim-fencing', { enabled: false });
   const fixture = lookupFixture(1);
@@ -703,9 +771,8 @@ test('a recurring gallery corner stamp can differ, a changed subject or one-off 
 test('album article endpoints respect workspace, source revision, own photos, video and deleted sections', activityDbTest, async () => {
   const requests = [];
   await sandbox(async (db, base) => {
-    await db.query(`ALTER TABLE photos ADD COLUMN organization_id INT DEFAULT 10, ADD COLUMN unit_id INT DEFAULT 20,
-      ADD COLUMN photographer_id INT DEFAULT 7, ADD COLUMN thumb_url TEXT, ADD COLUMN url TEXT, ADD COLUMN type TEXT,
-      ADD COLUMN playback_url TEXT;
+    await addPhotoFields(db);
+    await db.query(`ALTER TABLE photos ADD COLUMN photographer_id INT DEFAULT 7;
       INSERT INTO photos(id,project_id,timeline_section_id,photographer_id,type) VALUES
         (1,1,11,7,'image'), (2,1,11,8,'image'), (3,1,12,7,'image'), (4,1,11,7,'video'), (5,2,11,7,'image');
       INSERT INTO activity_events (id,scope_key,name,created_by) VALUES (1,'10:20','一场',7);
@@ -758,6 +825,53 @@ test('album article endpoints respect workspace, source revision, own photos, vi
   });
 });
 
+test('pending album claims follow only visible changes in the bound section', activityDbTest, async t => {
+  const dao = require('../lib/queries/activity_assets');
+  const readManifest = dao.albumThumbnails;
+  const reads = [], comparisons = [];
+  const release = Promise.withResolvers();
+  t.mock.method(dao, 'albumThumbnails', async (...args) => {
+    const photos = await readManifest(...args);
+    reads.push(photos.map(row => row.id));
+    return photos;
+  });
+  const matcher = async input => {
+    const ids = input.photos.map(row => row.id);
+    comparisons.push(ids);
+    if (comparisons.length === 1) await release.promise;
+    return { matches: [{ id: 1, photoIds: ids, state: 'ready' }] };
+  };
+  await sandbox(async (db, base) => {
+    await addPhotoFields(db);
+    await db.query(`ALTER TABLE photos ADD COLUMN photographer_id INT DEFAULT 7;
+      INSERT INTO photos(id,project_id,timeline_section_id,photographer_id,type) VALUES
+        (1,1,11,7,'image'),(2,1,11,8,'image'),(3,1,12,7,'image'),(4,1,11,7,'video');
+      INSERT INTO activity_events(id,scope_key,name,created_by) VALUES(1,'10:20','发布会',7);
+      INSERT INTO activity_albums(event_id,project_id,section_id) VALUES(1,1,11);
+      INSERT INTO activity_assets(id,event_id,article_id,revision_id,channel,title,source_url,url_hash,state)
+        VALUES(1,1,1,1,'公众号','会后发布','https://mp.weixin.qq.com/s/news','a','linked');`);
+    const read = async () => {
+      const response = await fetch(base + '/api/activity-assets/albums/1/article-photos', { headers: { 'x-test-own': '1' } });
+      assert.equal(response.status, 200);
+      return response.json();
+    };
+    try {
+      assert.equal((await read()).pending, true);
+      await db.query("UPDATE photos SET thumb_url='/fixture/replaced' WHERE id IN (2,3,4)");
+      await db.query("UPDATE photos SET ocr_text='改正文字' WHERE id=1");
+      assert.equal((await read()).pending, true);
+      assert.deepEqual(reads, [[1]], 'metadata, videos and other users or sections cannot invalidate the lease');
+      await db.query("INSERT INTO photos(id,project_id,timeline_section_id,type) VALUES(5,1,11,'image')");
+      assert.deepEqual((await waitForLookup(read)).matches[0].photoIds, [1, 5]);
+      await db.query('UPDATE photos SET timeline_section_id=11 WHERE id=3');
+      assert.deepEqual((await waitForLookup(read)).matches[0].photoIds, [1, 3, 5]);
+      await db.query('DELETE FROM photos WHERE id=1');
+      assert.deepEqual((await waitForLookup(read)).matches[0].photoIds, [3, 5]);
+      assert.deepEqual(comparisons, [[1], [1, 5], [1, 3, 5], [3, 5]]);
+    } finally { release.resolve(); }
+  }, new Map(), matcher);
+});
+
 test('single article HTTP keeps cold reads and polling off the album manifest and rejects stale delivery', activityDbTest, async t => {
   const dao = require('../lib/queries/activity_assets');
   const readManifest = dao.albumThumbnails;
@@ -778,9 +892,8 @@ test('single article HTTP keeps cold reads and polling off the album manifest an
     return { matches: [{ id: 1, photoIds: [1], state: 'ready', imageMatches: { [hash(src)]: 1 } }] };
   };
   await sandbox(async (db, base) => {
-    await db.query(`ALTER TABLE photos ADD COLUMN organization_id INT DEFAULT 10, ADD COLUMN unit_id INT DEFAULT 20,
-      ADD COLUMN photographer_id INT, ADD COLUMN thumb_url TEXT, ADD COLUMN url TEXT, ADD COLUMN type TEXT,
-      ADD COLUMN playback_url TEXT;
+    await addPhotoFields(db);
+    await db.query(`ALTER TABLE photos ADD COLUMN photographer_id INT;
       INSERT INTO activity_events(id,scope_key,name,created_by) VALUES(1,'10:20','夹具',7);
       INSERT INTO activity_albums(event_id,project_id) VALUES(1,1);
       INSERT INTO activity_assets(id,event_id,channel,title,source_url,url_hash,state)
@@ -815,9 +928,11 @@ test('single article HTTP keeps cold reads and polling off the album manifest an
       assert.equal((await (await api('')).json()).pending, true);
       assert.equal((await waitForLookup(read)).state, 'ready');
       await db.query('UPDATE photos SET updated_at=DATE_ADD(updated_at, INTERVAL 1 SECOND) WHERE id=1');
+      assert.equal((await read()).state, 'ready', 'ordinary edits do not change the visual evidence');
+      await db.query("UPDATE photos SET thumb_url='/fixture/replaced' WHERE id=1");
       assert.deepEqual(await read(), { matches: [], state: 'miss' });
       assert.deepEqual(await read(), { matches: [], state: 'miss' });
-      assert.deepEqual(manifests, Array(7).fill(2000));
+      assert.deepEqual(manifests, Array(8).fill(2000));
       await db.query('INSERT INTO activity_albums(event_id,project_id) VALUES(1,4)');
       assert.equal((await api()).status, 404);
       assert.equal(jobs, 2);

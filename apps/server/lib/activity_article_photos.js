@@ -9,7 +9,7 @@ const { fetchWechatArticleHtml, assertAllowedWechatUrl } = require('./wechat_art
 const { unwrapProxyUrl } = require('./wechat_image_rehost');
 const { hash, parsed } = require('./wechat_monitor_content');
 const { readThumbnail } = require('./read_thumbnail');
-const { MAX_JOB_MS, articleScopeKey, articleMatchKey, sectionManifests, createArticlePhotoLookup } = require('./activity_photo_lookup');
+const { MAX_JOB_MS, matchLifetime, articleScopeKey, articleMatchKey, sectionManifests, createArticlePhotoLookup } = require('./activity_photo_lookup');
 const { lanes, withComparisonSlot } = require('./activity_photo_batches');
 
 
@@ -287,6 +287,8 @@ async function matchBeforeDeadline(input, deps, signal) {
 // Coalesce simultaneous views. Cache only IDs and status, never the photos themselves.
 // Each request has already rechecked access and supplied its own visible photo manifest.
 function createMatcher(overrides = {}) {
+  const now = overrides.now || Date.now;
+  const deadlines = new WeakMap();
   const readTimeout = overrides.readTimeoutMs ?? READ_TIMEOUT;
   const deps = { readThumbnail, download: downloadIllustration, compare, ...overrides,
     readIllustration: limitPhotoReads(6, readTimeout), readGallery: limitPhotoReads(8, readTimeout) };
@@ -301,13 +303,13 @@ function createMatcher(overrides = {}) {
     if (cachedOnly) return { matches: articles.flatMap(article => {
       const [version, manifest] = cacheKey(article);
       const entry = articleMatches.get(scopeKey(article));
-      return entry?.expiresAt > Date.now() && entry.version === version && entry.manifest === manifest ? [entry.match] : [];
+      return entry?.expiresAt > now() && entry.version === version && entry.manifest === manifest ? [entry.match] : [];
     }) };
     const versions = articles.map(cacheKey);
     const photoOrder = hash(photos);
     const key = hash([scope, projectId, !!input.readImage, !!input.readArchived, versions, photoOrder]);
     let item = cache.get(key);
-    if (!item || item.expires <= Date.now()) {
+    if (!item || item.expires <= now()) {
       // Removing an article must leave the gallery batches and illustration
       // budget unchanged. The verifier treats each article's images as one group.
       const sameSection = articles.every(article => article.sectionId === articles[0]?.sectionId);
@@ -317,7 +319,7 @@ function createMatcher(overrides = {}) {
       const existing = sharedKeys.map((sharedKey, index) => {
         const entry = articleMatches.get(scopeKey(articles[index]));
         if (entry?.version === versions[index][0] && entry.photoOrder === photoOrder &&
-            entry.match.state === 'ready' && entry.expiresAt > Date.now()) return Promise.resolve(entry.match);
+            entry.match.state === 'ready' && entry.expiresAt > now()) return Promise.resolve(entry.match);
         return articleJobs.get(sharedKey)?.promise;
       });
       const missing = articles.flatMap((article, index) => existing[index] ? [] : [{ article, index }]);
@@ -352,8 +354,14 @@ function createMatcher(overrides = {}) {
       }
       item.result = Promise.all(existing).then(matches => {
         const result = { matches };
-        item.expires = Date.now() + (result.matches.some(r => ['partial', 'unavailable'].includes(r.state)) ? 120000 : 3600000);
+        const finished = now();
+        item.expires = finished + matchLifetime(result);
         for (const [index, match] of result.matches.entries()) {
+          // A reused row keeps its original deadline, even when joined
+          // into a new set of articles or published to a different API.
+          const expiresAt = deadlines.get(match) ?? finished + matchLifetime({ matches: [match] });
+          deadlines.set(match, expiresAt);
+          item.expires = Math.min(item.expires, expiresAt);
           // A delivered hit can be verified against its own section even if
           // the multi-section job could not be shared. Joining another job
           // still requires the entire ordered gallery and illustration budget.
@@ -361,17 +369,18 @@ function createMatcher(overrides = {}) {
           const [version, manifest] = versions[index];
           const articleKey = scopeKey(articles[index]);
           const previous = articleMatches.get(articleKey);
-          if (previous?.version === version && previous.manifest === manifest && previous.expiresAt > Date.now() &&
+          if (previous?.version === version && previous.manifest === manifest && previous.expiresAt > now() &&
               previous.match.state === 'ready' && match.state !== 'ready') continue;
           articleMatches.delete(articleKey);
           articleMatches.set(articleKey, { version, match, manifest,
-            photoOrder: input.readArchived && articles.length > 1 && !share ? null : photoOrder, expiresAt: item.expires });
+            photoOrder: input.readArchived && articles.length > 1 && !share ? null : photoOrder, expiresAt });
           if (articleMatches.size > 256) articleMatches.delete(articleMatches.keys().next().value);
         }
+        deadlines.set(result, item.expires);
         return result;
       }).catch(cause => {
         // Keep a terminal failure long enough for polling readers to observe it.
-        if (background) item.expires = Date.now() + 30_000;
+        if (background) item.expires = now() + 30_000;
         else cache.delete(key);
         throw Object.assign(Error('配图匹配暂不可用', { cause }), { status: 422, code: 'MATCH_UNAVAILABLE' });
       });
@@ -380,6 +389,7 @@ function createMatcher(overrides = {}) {
     if (background && !wait && item.expires === Infinity) return { pending: true, matches: [] };
     return item.result;
   };
+  run.expiresAt = result => deadlines.get(result);
   run.cachedArticle = key => articleMatches.get(key);
   run.forgetCachedArticle = (key, entry) => {
     if (articleMatches.get(key) === entry) articleMatches.delete(key);

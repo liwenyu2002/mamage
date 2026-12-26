@@ -425,14 +425,32 @@ async function articleSnapshots(db, scope, articles) {
   return snapshots;
 }
 
-async function albumThumbnails(db, w, projectId, sections) {
-  const [rows] = await db.query(`SELECT p.id, p.thumb_url AS thumbUrl, p.timeline_section_id AS sectionId,
-      CAST(p.updated_at AS CHAR) AS mediaRevision
-    FROM photos p WHERE p.project_id=? AND p.organization_id=? AND p.unit_id <=> ?
+function thumbnailScope(w, projectId, sections) {
+  const whole = sections.includes(null);
+  return {
+    sql: `FROM photos p WHERE p.project_id=? AND p.organization_id=? AND p.unit_id <=> ?
       ${w.ownPhotosOnly ? 'AND p.photographer_id=?' : ''}
-      ${sections.includes(null) ? '' : 'AND p.timeline_section_id IN (?)'}
-      AND ${mediaTypeWhere('image')} ORDER BY p.id`, [projectId, w.orgId, w.unitId,
-    ...(w.ownPhotosOnly ? [w.userId] : []), ...(sections.includes(null) ? [] : [sections])]);
+      ${whole ? '' : 'AND p.timeline_section_id IN (?)'}
+      AND ${mediaTypeWhere('image')}`,
+    params: [projectId, w.orgId, w.unitId, ...(w.ownPhotosOnly ? [w.userId] : []), ...(whole ? [] : [sections])],
+  };
+}
+
+// A cheap change hint for a pending or failed claim. Never use it to deliver
+// results. Ready hits require the full, ordered manifest from the same scope.
+async function albumPhotoRevision(db, w, projectId, sections) {
+  const { sql, params } = thumbnailScope(w, projectId, sections);
+  const check = 'CRC32(JSON_ARRAY(p.id,p.timeline_section_id,p.activity_media_version))';
+  const [[row]] = await db.query(`SELECT COUNT(*) AS count, BIT_XOR(${check}) AS checksum, SUM(${check}) AS total
+    ${sql}`, params);
+  return row;
+}
+
+async function albumThumbnails(db, w, projectId, sections) {
+  const { sql, params } = thumbnailScope(w, projectId, sections);
+  const [rows] = await db.query(`SELECT p.id, p.thumb_url AS thumbUrl, p.timeline_section_id AS sectionId,
+      CAST(p.activity_media_version AS CHAR) AS mediaRevision
+    ${sql} ORDER BY p.id`, params);
   return rows;
 }
 
@@ -445,4 +463,4 @@ async function record(db, ctx, eventId, action, { projectId = null, sectionId = 
 module.exports = { visibleEvents, project, hasBinding, lockSection, hasDifferentVisibility, createEventIfAbsent, bindAlbum, detachAlbum,
   byUrl, lockIntelVersion, createAsset, recordIntelReview, setAssetState,
   eventRows, counts, reportsByEvent, previewReports, legacyReportCandidates, linkedArticleEvent, archivedImage, lockArchiveCapture, archiveApprovalId, archivedImageInventory, insertArchivedImages,
-  assets, record, excludedCandidateSources, linkedArticles, articleSnapshots, albumThumbnails };
+  assets, record, excludedCandidateSources, linkedArticles, articleSnapshots, albumPhotoRevision, albumThumbnails };

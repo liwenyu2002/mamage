@@ -4,7 +4,7 @@ const { hash } = require('./wechat_monitor_content');
 const { prepareArticle } = require('./activity_report_images');
 
 const MAX_JOB_MS = 20 * 60_000;
-const MATCH_VERSION = 2;
+const MATCH_VERSION = 3;
 
 function articleScopeKey({ scope, projectId, ownPhotoUserId, assetId }) {
   return hash([MATCH_VERSION, scope, projectId, ownPhotoUserId ?? null, assetId]);
@@ -38,13 +38,28 @@ const lookupKey = input => input.articles.length && articleMatchKey(input, prepa
 // Two editors may see the same photos but have different sets of linked
 // events. Do not allow one list to keep replacing the other editor's claim.
 const albumKey = identity => articleScopeKey({ ...identity, assetId: ['album', identity.viewerUserId ?? null] });
-const albumVersions = input => input.articles.map(article => articleMatchKey(input, prepareArticle(article)));
-const lifetime = data => data.matches.some(row => ['partial', 'unavailable'].includes(row.state)) ? MATCH_FAILURE_TTL : 3600000;
+// Keep IDs, versions, section manifests and results in one record. SQL JSON
+// object keys need not round-trip in insertion order. Use this request's order.
+function albumRecords(input) {
+  return input.articles.map(article => ({
+    id: article.id, sectionId: article.sectionId, version: articleMatchKey(input, prepareArticle(article)),
+  }));
+}
+function groupRecords(records, result, manifestFor) {
+  const matches = new Map(result?.matches.map(row => [String(row.id), row]));
+  return Object.fromEntries(records.map(({ id, version, sectionId }) => [
+    version, result ? { id, manifest: manifestFor(sectionId), match: matches.get(String(id)) } : { id },
+  ]));
+}
+const matchLifetime = data => data.matches.some(row => ['partial', 'unavailable'].includes(row.state)) ? MATCH_FAILURE_TTL : 3600000;
 
 // Store only the job lease and verified IDs. With distributed runtime enabled,
 // polling on another API instance observes the same lease and result.
 function createArticlePhotoLookup({ db, matcher, store = createSharedStore('activity-article-photo-match', { db }), now = Date.now }) {
   let active = 0, pruneAt = 0;
+  // A local result can already be almost an hour old. Publishing its IDs
+  // to another replica must not grant them another full lifetime.
+  const expiry = data => Math.min(matcher.expiresAt?.(data) ?? Infinity, now() + matchLifetime(data));
 
   function status(entry) {
     const time = now();
@@ -121,13 +136,13 @@ function createArticlePhotoLookup({ db, matcher, store = createSharedStore('acti
   async function album(identity, load, { canStart = () => true } = {}) {
     const key = albumKey(identity);
     const entry = status(await store.get(key));
-    let versions;
+    let records, version;
     const input = await load(metadata => {
-      versions = albumVersions(metadata);
-      return !entry || entry.state === 'ready' || hash(versions) !== entry.version;
+      records = albumRecords(metadata);
+      version = hash([records, metadata.photoRevision]);
+      return !entry || entry.state === 'ready' || version !== entry.version;
     });
     if (!input.articles.length) return { matches: [] };
-    const version = hash(versions);
     if (entry?.version === version) {
       if (entry.state === 'pending') return pendingResult;
       if (entry.state === 'failed') {
@@ -136,12 +151,14 @@ function createArticlePhotoLookup({ db, matcher, store = createSharedStore('acti
       }
     }
     const manifest = hash(input.photos);
-    if (entry?.version === version && manifest === entry.manifest) return entry.data;
-    return start(key, entry, { version, versions }, canStart, async () => {
+    if (entry?.version === version && manifest === entry.manifest) {
+      return { matches: records.map(record => entry.articles[record.version]?.match).filter(Boolean) };
+    }
+    return start(key, entry, { version, articles: groupRecords(records) }, canStart, async () => {
       const data = await matcher(input, { background: true, wait: true });
-      const section = sectionManifests(input.photos);
-      const manifests = input.articles.map(article => article.sectionId == null ? manifest : section(article.sectionId));
-      return { state: 'ready', manifest, manifests, data, expiresAt: now() + lifetime(data) };
+      const sections = sectionManifests(input.photos);
+      const articles = groupRecords(records, data, section => section == null ? manifest : sections(section));
+      return { state: 'ready', manifest, articles, expiresAt: expiry(data) };
     });
   }
 
@@ -153,13 +170,13 @@ function createArticlePhotoLookup({ db, matcher, store = createSharedStore('acti
       if (entry?.state !== 'pending') group = status(await store.get(albumKey(identity)));
     } catch (error) { stateError = error; }
     const localVersion = () => matcher.cachedArticle?.(key);
-    const groupIndex = version => group?.versions?.indexOf(version) ?? -1;
+    const albumArticle = version => group?.articles?.[version];
     const mayHaveResult = entry?.state === 'ready' || group?.state === 'ready' || localVersion()?.expiresAt > now();
     const input = await load(mayHaveResult ? candidate => {
       const version = lookupKey(candidate);
       const local = localVersion();
       return (entry?.state === 'ready' && entry.version === version) ||
-        (group?.state === 'ready' && groupIndex(version) >= 0) ||
+        (group?.state === 'ready' && albumArticle(version)) ||
         (local?.version === version && local.expiresAt > now());
     } : false);
     const version = lookupKey(input);
@@ -174,9 +191,9 @@ function createArticlePhotoLookup({ db, matcher, store = createSharedStore('acti
       const sharedValid = sameVersion && entry?.state === 'ready' && manifest === entry.manifest;
       if (sharedValid && entry.data.matches.every(row => row.state === 'ready')) return { ...entry.data, state: 'ready' };
       if (localValid && local.match.state === 'ready') return { matches: [local.match], state: 'ready' };
-      const index = groupIndex(version);
-      if (group?.state === 'ready' && index >= 0 && group.manifests[index] === manifest) {
-        const match = group.data.matches[index];
+      const row = albumArticle(version);
+      if (group?.state === 'ready' && row?.manifest === manifest) {
+        const match = row.match;
         if (match?.id === article.id && (match.state === 'ready' || Object.keys(match.imageMatches || {}).length)) {
           return { matches: [match], state: 'ready' };
         }
@@ -189,7 +206,7 @@ function createArticlePhotoLookup({ db, matcher, store = createSharedStore('acti
       });
     }
     if (sameVersion && entry?.state === 'pending') return pendingResult;
-    if (group?.state === 'pending' && groupIndex(version) >= 0) return pendingResult;
+    if (group?.state === 'pending' && albumArticle(version)) return pendingResult;
     if (sameVersion && entry?.state === 'failed') return failure(entry);
     if (!article.archive?.imageKeys?.length) return emptyResult('unavailable');
     if (cachedOnly || !canStart()) return emptyResult('miss');
@@ -209,10 +226,10 @@ function createArticlePhotoLookup({ db, matcher, store = createSharedStore('acti
       if (lookupKey(current) !== claim.version || hash(current.photos) !== manifest) {
         throw Object.assign(Error('报道或照片清单已变化'), { code: 'MATCH_CHANGED' });
       }
-      return { state: 'ready', manifest, data, expiresAt: now() + lifetime(data) };
+      return { state: 'ready', manifest, data, expiresAt: expiry(data) };
     });
   }
   return Object.assign(lookup, { album });
 }
 
-module.exports = { MAX_JOB_MS, articleScopeKey, articleMatchKey, sectionManifests, createArticlePhotoLookup };
+module.exports = { MAX_JOB_MS, matchLifetime, articleScopeKey, articleMatchKey, sectionManifests, createArticlePhotoLookup };

@@ -175,6 +175,9 @@ async function articles(db, ctx, projectId, withPhotos = false, assetId = null, 
   }
   const input = { scope: ctx.scope, projectId, articles: rows,
     ownPhotoUserId: ctx.workspace.ownPhotosOnly ? ctx.workspace.userId : null };
+  if (sections.size && typeof withPhotos === 'function') {
+    input.photoRevision = await dao.albumPhotoRevision(db, ctx.workspace, projectId, [...sections]);
+  }
   if (typeof withPhotos !== 'function' || withPhotos(input)) {
     input.photos = sections.size ? await dao.albumThumbnails(db, ctx.workspace, projectId, [...sections]) : [];
   }
