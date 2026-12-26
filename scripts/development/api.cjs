@@ -1,9 +1,9 @@
 const fs = require('node:fs');
-const path = require('node:path');
 const http = require('node:http');
 const { serverRequire, init, socket, version, catalog } = require('./paths.cjs');
 const { localStorage } = require('./storage.cjs');
-const { indexFile, imageFile } = require('./reports.cjs');
+const { indexFile } = require('./reports.cjs');
+const { installArticleSources } = require('./article-sources.cjs');
 
 init();
 const profile = version(process.env.MAMAGE_DEV_PROFILE);
@@ -37,17 +37,8 @@ intel.configuredFeeds = () => feeds;
 
 const storage = serverRequire('./lib/cos_storage');
 Object.assign(storage, localStorage(profile, storage));
-const matcher = serverRequire('./lib/activity_article_photos');
 process.env.ACTIVITY_REPORTS_FILE = fs.existsSync(indexFile(profile)) ? indexFile(profile) : '';
-const article = catalog(profile).article;
-const download = async (url, signal) => {
-  const index = article?.urls.indexOf(url) ?? -1;
-  const file = index < 0 ? imageFile(profile, url) : path.join(profile.snapshot, 'article', String(index));
-  return fs.promises.readFile(file, { signal });
-};
-matcher.matchArticlePhotos = matcher.createMatcher({ download });
-const reader = serverRequire('./lib/activity_article_images');
-reader.readImage = reader.createArticleImages({ download });
+installArticleSources(profile, catalog(profile).article);
 
 const { app, runtime } = serverRequire('./app');
 const server = http.createServer((req, res) => {

@@ -12,6 +12,7 @@ const { localStorage } = require('./storage.cjs');
 const { localPlugin } = require('./web.cjs');
 const { cacheReport, wechatReport, indexFile, imageFile } = require('./reports.cjs');
 
+const { localArticleSources, installArticleSources } = require('./article-sources.cjs');
 const { importIntel, localFeeds, runImport } = require('./intel.cjs');
 
 function sandbox(t) {
@@ -37,6 +38,11 @@ test('editorial report cache is per snapshot, validates first and publishes only
   const index = indexFile(profile);
   const { configuredReports } = serverRequire('./lib/activity_reports');
   assert.deepEqual(configuredReports(index).get('1:1').get(report.url).illustrationUrls, [image]);
+  const local = localArticleSources(profile);
+  assert.equal((await local.verify(report)).title, report.title);
+  assert.equal(await local.verify({ url: report.url + '?changed=1' }), null);
+  assert.equal((await local.download(image)).toString(), 'cached');
+  await assert.rejects(local.download('file:///etc/hosts'), /Unknown local/);
   const saved = fs.readFileSync(index, 'utf8');
   await assert.rejects(cacheReport(profile, { ...report, illustrationUrls: [image.replace('q2.', 'q3.')] },
     async () => { throw Error('unavailable'); }));
@@ -77,6 +83,36 @@ test('verified WeChat reports keep only selected article images, in original ord
   assert.doesNotMatch(item.layout, /https?:|wx-img/);
   assert.throws(() => normalizeReport({ ...report, wechatBlocks: ['<p>不同内容</p>'] }), /REPORT_CONTENT_CHANGED/);
   assert.equal(normalizeReport({ ...report, wechatBlocks: undefined, layout: '<script></script>' }).layout, undefined);
+});
+
+test('isolated API wires the actual matcher and archive factories to this snapshot only', async t => {
+  const profile = version('20261226100000000', sandbox(t));
+  const url = 'https://mp.weixin.qq.com/s/demo';
+  const img = 'https://mmbiz.qpic.cn/example/640';
+  const reading = { blocks: [{ type: 'paragraph', text: '开幕' }, { type: 'image', url: img }] };
+  const source = { url, urls: [img], reading };
+  fs.mkdirSync(path.join(profile.snapshot, 'article'), { recursive: true });
+  fs.writeFileSync(path.join(profile.snapshot, 'article', '0'), 'first');
+  const local = localArticleSources(profile, source);
+  assert.deepEqual(await local.verify(source), reading);
+  assert.equal((await local.download(img)).toString(), 'first');
+  await assert.rejects(local.download(img, AbortSignal.abort()), { name: 'AbortError' });
+  await assert.rejects(localArticleSources(version('empty', profile.base)).download(img), /Unknown local/);
+
+  // Use the installed factories without replacing the process-wide exports in the tests.
+  const modules = new Map();
+  installArticleSources(profile, source, name => {
+    const copy = { ...serverRequire(name) };
+    modules.set(name, copy);
+    return copy;
+  });
+  const matcher = modules.get('./lib/activity_article_photos').matchArticlePhotos;
+  const capture = modules.get('./lib/activity_article_images').captureArchiveImages;
+  assert.deepEqual(await matcher({ articles: [], photos: [] }, { cachedOnly: true }), { matches: [] });
+  const changed = await capture(null, '1:1', { id: 1, url, blocks: [
+    { type: 'paragraph', text: '闭幕' }, { type: 'image', url: img },
+  ] });
+  assert.equal(changed.reason, 'source_changed', 'the URL cannot stand in for a different edition');
 });
 
 test('a second album reading a seeded revision retains WeChat text, formatting and image order', () => {

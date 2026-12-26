@@ -48,6 +48,21 @@ async function seedArticle(db, article, project) {
   }
 }
 
+// The generated fixture predates activity_history. A link_album entry records
+// a suggestion, not the linked state of the original article. Seed only the
+// exact dev-admin fixture, never user-created associations or a later decision.
+async function seedArticleHistory(db, article) {
+  if (!article) return;
+  await db.query(`INSERT INTO activity_history(event_id,actor_id,action,project_id,asset_id)
+    SELECT a.event_id,1,'linked',al.project_id,a.id FROM activity_assets a
+    JOIN activity_events e ON e.id=a.event_id
+    JOIN activity_albums al ON al.event_id=e.id
+    WHERE a.id=1 AND a.event_id=1 AND e.scope_key='1:1' AND e.created_by=1
+      AND a.article_id=? AND a.revision_id=1 AND a.state='linked' AND a.source_url=? AND al.project_id=?
+      AND NOT EXISTS(SELECT 1 FROM activity_history h WHERE h.asset_id=a.id AND h.event_id=e.id
+        AND h.action IN ('linked','excluded','pending'))`, [article.id, article.url, article.projectId]);
+}
+
 async function seed(db, profile) {
   await db.query('CREATE TABLE IF NOT EXISTS dev_seed (id VARCHAR(24) PRIMARY KEY)');
   const [rows] = await db.query('SELECT id FROM dev_seed');
@@ -56,6 +71,8 @@ async function seed(db, profile) {
     // Only fix that generated path. Never overwrite local uploads or real posters.
     await db.query(`UPDATE photos SET url=CONCAT('/uploads/units/1/snapshot/',id,'.mp4')
       WHERE type='video' AND thumb_url IS NULL AND url=CONCAT('/uploads/units/1/snapshot/',id,'.jpg')`);
+    if (rows.length !== 1 || rows[0].id !== profile.id) throw Error('Unexpected development snapshot');
+    await seedArticleHistory(db, catalog(profile).article);
     return;
   }
   const { unit, projects, photos, groups, sections, article } = catalog(profile);
@@ -88,7 +105,10 @@ async function seed(db, profile) {
         capture_time,created_at,photographer_id,organization_id,unit_id) VALUES ?`, [records]);
     }
     await db.query('INSERT INTO album_desktop_workspaces (organization_id,unit_key,state) VALUES (1,1,?)', [JSON.stringify({ groups })]);
-    if (article) await seedArticle(db, article, projects.find(p => p.id === article.projectId));
+    if (article) {
+      await seedArticle(db, article, projects.find(p => p.id === article.projectId));
+      await seedArticleHistory(db, article);
+    }
     await db.query('INSERT INTO dev_seed (id) VALUES (?)', [profile.id]);
     await db.commit();
     console.log('本地初始化完成', projects.length, '本相册', photos.length, '条媒体');
